@@ -106,14 +106,14 @@ def check_entry(entry: dict, index: dict[str, tuple[str, dict]]) -> list[str]:
     elif given:
         errs.append(f"decision {i}: {', '.join(given)} only go with action 'change'")
     if sec == "overlays" and act == "change":
-        from .profiles import TAKE_SET_KEYS  # noqa: PLC0415
+        from .setkeys import is_safe_set_key  # noqa: PLC0415
 
         owner = e.get("owner", "")
-        bad = [k for k in entry.get("params") or {} if f"{owner}.{k}" not in TAKE_SET_KEYS]
+        bad = [k for k in entry.get("params") or {} if not is_safe_set_key(f"{owner}.{k}")]
         if bad:
             errs.append(
                 f"decision {i}: {', '.join(f'{owner}.{k}' for k in bad)}: not a profile key a take may set "
-                "(rushes.profiles.TAKE_SET_KEYS)"
+                "(rushes.setkeys.SAFE_SET_KEYS)"
             )
     return errs
 

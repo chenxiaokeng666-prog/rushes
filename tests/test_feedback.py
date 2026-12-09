@@ -636,29 +636,21 @@ UNSAFE = [
     ("picture.lut", "/etc/passwd"),
     ("picture.eq", "contrast=2"),
     ("audio.music", "/etc/x.wav"),
-    ("package.title", "anything"),
 ]
 
 
 @pytest.mark.parametrize(("key", "value"), UNSAFE)
 def test_take_profile_refuses_keys_outside_the_allowlist(ctx_factory, key, value):
     from rushes.pipeline import Ctx
-    from rushes.profiles import TAKE_SET_KEYS, known_keys
+    from rushes.profiles import known_keys
+    from rushes.setkeys import is_safe_set_key
 
-    assert key in known_keys() and key not in TAKE_SET_KEYS
+    assert key in known_keys() and not is_safe_set_key(key)
     ctx = ctx_factory()
     _edits(ctx.take, profile={key: value})
     with pytest.raises(RushesError) as e:
         Ctx(take=ctx.take, outdir=ctx.outdir, profile=ctx.profile)
     assert e.value.kind == "usage" and key in e.value.message and "edits.json" in e.value.message
-
-
-def test_take_set_keys_are_known_and_not_path_url_or_env_typed():
-    from rushes.profiles import TAKE_SET_KEYS, known_keys
-
-    assert TAKE_SET_KEYS <= known_keys()
-    bad = ("llm.", "hardware.", "publish.", "plugins.", "scan.", "qa.", "lint.", "stages.", "brand_values.", "package.")
-    assert not [k for k in TAKE_SET_KEYS if k.startswith(bad) or k.endswith(("_env", "_dir", "_path", "url", "lut"))]
 
 
 @pytest.mark.parametrize("param", ["api_key_env", "engine", "params"])

@@ -329,144 +329,31 @@ def known_keys() -> set[str]:
     return ks
 
 
-# The only profile keys a take's edits.json ``profile`` may set (per-take values, written by ``rushes feedback apply``
-# or by hand). edits.json can come from an agent or a third party, so this is the reviewed allowlist of creative and
-# quality keys from the agent tools (D1b ``AGENT_SET_KEYS``) minus ``package.*`` (title, tags and hashtags go into
-# upload metadata). Never ``llm.*``, ``hardware.*``, ``publish.*``, ``plugins.*``, safety gates (``scan.*``, ``qa.*``,
-# ``lint.*``, ``stages.skip``) or a key whose value is a path, URL, glob, template name, raw ffmpeg argument or
-# environment variable name. Adding a key needs the same review.
-TAKE_SET_KEYS: frozenset[str] = frozenset(
-    {
-        # transcript sentence building and retakes
-        "transcribe.sentence_gap",
-        "retakes.enabled",
-        "retakes.min_shared_words",
-        "retakes.filler_words",
-        "retakes.cut_fragments",
-        # chapters
-        "plan.chapters",
-        "plan.chapter_every",
-        "plan.chapter_min_gap",
-        "plan.min_chapters",
-        # cut
-        "cut.engine",
-        "cut.max_pause",
-        "cut.pre_roll",
-        "cut.post_roll",
-        "cut.min_piece",
-        "cut.fade_ms",
-        "cut.silence_db",
-        "cut.max_cuts_per_min",
-        # picture
-        "picture.layout",
-        "picture.pip_corner",
-        "picture.pip_size",
-        "picture.pip_margin",
-        "picture.fit",
-        "picture.denoise",
-        # audio levels and the voice chain
-        "audio.target_lufs",
-        "audio.true_peak",
-        "audio.highpass",
-        "audio.denoise",
-        "audio.compress",
-        "audio.deess",
-        "audio.music_duck_db",
-        "audio.chain",
-        "audio.eq",
-        "audio.deplosive",
-        "audio.expander",
-        "audio.deesser",
-        "audio.duck_db",
-        "audio.duck_attack",
-        "audio.duck_release",
-        # matte, skin, bokeh
-        "matte.enabled",
-        "skin.enabled",
-        "skin.strength",
-        "skin.redness",
-        "skin.protect_beard",
-        "bokeh.enabled",
-        "bokeh.strength",
-        "bokeh.keep_sharp",
-        "bokeh.grain",
-        "bokeh.face_sharpen",
-        # graphics options
-        "graphics.enabled",
-        "graphics.link_cards",
-        "graphics.chapter_cards",
-        "graphics.min_gap",
-        "graphics.hold",
-        # camera overlay
-        "camoverlay.enabled",
-        "camoverlay.style",
-        "camoverlay.size",
-        "camoverlay.margin",
-        "camoverlay.face_share",
-        "camoverlay.busy",
-        "camoverlay.calm_ratio",
-        "camoverlay.min_dwell",
-        "camoverlay.hide_busy",
-        "camoverlay.morph_s",
-        "camoverlay.shadow",
-        # captions
-        "captions.burn",
-        "captions.style",
-        "captions.max_chars",
-        "captions.lines",
-        "captions.size",
-        "captions.position",
-        "captions.outline",
-        "captions.srt",
-        "captions.vtt",
-        "captions.max_cps",
-        "captions.place",
-        "captions.candidates",
-        "captions.busy",
-        "captions.halo_above",
-        # render size and the working files
-        "render.width",
-        "render.height",
-        "render.fps",
-        "render.export_timeline",
-        "render.mezzanine",
-        "render.keep_mezzanine",
-        # thumbnails, shorts (the package keys are left out: upload metadata)
-        "thumbnails.count",
-        "thumbnails.text",
-        "thumbnails.max_words",
-        "shorts.count",
-        "shorts.min_s",
-        "shorts.max_s",
-        "shorts.fit",
-    }
-)
-
-
 def with_take_values(prof: Profile, values: dict[str, Any], where: str) -> Profile:
     """``prof`` with per-take values (edits.json ``profile``: ``{"<dotted key>": value}``) layered last, after
     ``--set``. Each key must be a known profile key, and a value must not add a validation error the profile did not
     already have. Returns a new Profile (``prof`` is unchanged). A bad key or value is a usage error naming ``where``."""
     from .contract import RushesError  # noqa: PLC0415
+    from .setkeys import is_safe_set_key  # noqa: PLC0415
 
     if not values:
         return prof
     known = known_keys()
     for k in values:
         if k not in known:
-            hint = difflib.get_close_matches(k, sorted(TAKE_SET_KEYS), n=1)
+            hint = difflib.get_close_matches(k, sorted(known), n=1)
             raise RushesError(
                 "usage",
                 f"{where}: profile: unknown key '{k}'",
                 fix=f"in {where} profile: " + (f"did you mean '{hint[0]}'?" if hint else "see docs/profile-reference.md"),
                 file=where,
             )
-        if k not in TAKE_SET_KEYS:
+        if not is_safe_set_key(k):
             raise RushesError(
                 "usage",
                 f"{where}: profile: '{k}' cannot be set per take",
                 fix=f"remove '{k}' from {where} profile; set it in the profile or with --set (a take may set only "
-                "creative and quality keys: rushes.profiles.TAKE_SET_KEYS)",
+                "creative and quality keys: rushes.setkeys.SAFE_SET_KEYS)",
                 file=where,
             )
     for k in values:

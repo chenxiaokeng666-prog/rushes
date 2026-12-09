@@ -89,8 +89,8 @@ You can write them by hand too:
   `"end": true` for the end card).
 - `profile: {"camoverlay.style": "circle"}`: per-take profile values, layered after `--set` for every command on the
   take (overriding a `--set` key logs a warning). edits.json may come from an agent or someone else, so only the
-  reviewed creative and quality keys in `rushes.profiles.TAKE_SET_KEYS` are accepted: never `llm.*`, `hardware.*`,
-  `publish.*`, `plugins.*`, `package.*`, the safety gates (`scan.*`, `qa.*`, `lint.*`, `stages.skip`) or a key whose
+  reviewed creative and quality keys in `rushes.setkeys.SAFE_SET_KEYS` are accepted (the same list agents and serve
+  clients use): never `llm.*`, `hardware.*`, `publish.*`, `plugins.*`, the safety gates (`scan.*`, `qa.*`, `lint.*`, `stages.skip`) or a key whose
   value is a path, URL, template name, raw ffmpeg argument or environment variable name. Any other key, or a wrong
   type, is a usage error naming `edits.json`. An overlay `change` is held to the same list.
 - The captions stage is keyed on the `captions` overrides alone (copied to `work/edits_captions.json`), so other
