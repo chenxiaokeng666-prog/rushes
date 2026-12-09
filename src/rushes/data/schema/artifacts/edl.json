@@ -23,8 +23,8 @@
           "src1": {"type": "number", "minimum": 0},
           "out0": {"type": "number", "minimum": 0},
           "out1": {"type": "number", "minimum": 0},
-          "f0": {"type": "integer", "minimum": 0, "description": "round(out0 * out_fps)"},
-          "f1": {"type": "integer", "minimum": 0, "description": "round(out1 * out_fps)"},
+          "f0": {"type": "integer", "minimum": 0, "description": "first output frame, round(out0 * out_fps) with Python round-half-even; the stored value is authoritative (render cuts by it, never recomputes it)"},
+          "f1": {"type": "integer", "minimum": 0, "description": "end output frame (exclusive), round(out1 * out_fps) with Python round-half-even; authoritative: the piece has exactly f1 - f0 frames (always > 0)"},
           "sids": {"type": "array", "items": {"type": "integer"}}
         }
       }

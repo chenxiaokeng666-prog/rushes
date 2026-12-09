@@ -83,6 +83,36 @@ MODULES = {
 }
 
 
+# Pixel-changing stages that can write the mezzanine, in layer order (DESIGN 6 question 7, ADR 0006). The last enabled
+# one writes work/mezz/<piece>.mkv for every piece it processes (skin alone -> skin; skin + bokeh -> bokeh composites the
+# retouched subject over the blurred plate). Matte writes alpha only; camoverlay and graphics write alpha overlay clips
+# registered in work/overlays.json, never the mezzanine. A new pixel-changing stage is added here at its layer position.
+MEZZANINE_STAGES: list[str] = ["skin", "bokeh"]
+MEZZ_DIR = "mezz"
+
+
+def mezzanine_writer(ctx: "Ctx") -> str | None:
+    """The stage that writes the mezzanine for this profile: the last enabled one of MEZZANINE_STAGES, else None.
+
+    Enabled means ``<stage>.enabled = true`` and not listed in ``stages.skip``. None means the render fast path."""
+    skip = set(ctx.p("stages.skip") or [])
+    on = [n for n in MEZZANINE_STAGES if n not in skip and bool(ctx.p(f"{n}.enabled", False))]
+    return on[-1] if on else None
+
+
+def writes_mezzanine(ctx: "Ctx", stage_name: str) -> bool:
+    """True when ``stage_name`` must write work/mezz/<piece>.mkv (it is the last enabled pixel-changing stage)."""
+    return mezzanine_writer(ctx) == stage_name
+
+
+def mezzanine_path(ctx: "Ctx", k: int) -> Path:
+    """work/mezz/<piece>.mkv for piece index ``k`` of the EDL: FFV1, exactly f1 - f0 frames at the output rate."""
+    return ctx.w(MEZZ_DIR) / f"{k:04d}.mkv"
+
+
+MEZZANINE_KEYS = ["stages.skip", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]
+
+
 class StageFailed(RushesError):
     """A stage could not finish. ``kind`` and ``fix`` reach the JSON envelope."""
 

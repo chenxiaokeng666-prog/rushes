@@ -115,6 +115,8 @@ audio_bitrate = "320k"
 intro = ""
 outro = ""
 export_timeline = true
+mezzanine = "ffv1"
+keep_mezzanine = false
 
 [qa]
 loudness_tolerance = 1.0

@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from .util import log, which
@@ -219,6 +220,45 @@ def encoder_args(accel: str, enc: str, quality: int = 20) -> tuple[list[str], li
     if enc == "libsvtav1":
         return [], [], ["-c:v", enc, "-crf", str(quality + 10), "-preset", "8"]
     return [], [], ["-c:v", enc, "-crf", str(quality), "-preset", "medium", "-pix_fmt", "yuv420p"]
+
+
+@dataclass(frozen=True)
+class EncoderChoice:
+    """One video encoder with its ffmpeg arguments: the delivery encode (lossy, hardware or CPU) or the mezzanine."""
+
+    accel: str
+    encoder: str
+    pre: tuple[str, ...] = ()  # before the first -i (e.g. -vaapi_device)
+    vf_tail: tuple[str, ...] = ()  # appended to the video filter chain (e.g. format=nv12,hwupload)
+    cargs: tuple[str, ...] = ()  # codec arguments, starting with -c:v
+    lossless: bool = False
+    pix_fmt: str | None = None
+
+    @classmethod
+    def delivery(cls, accel: str, enc: str, quality: int = 20) -> "EncoderChoice":
+        pre, tail, cargs = encoder_args(accel, enc, quality)
+        return cls(accel, enc, tuple(pre), tuple(tail), tuple(cargs))
+
+
+MEZZANINE_CODECS = ("ffv1", "prores")
+
+
+def mezzanine_encoder(kind: str = "ffv1", pix_fmt: str = "yuv420p") -> EncoderChoice:
+    """Lossless FFV1 (intra-only, sliced, CRC-checked) or, when asked, ProRes 422 HQ (near-lossless, one more generation)."""
+    if kind == "prores":
+        return EncoderChoice(
+            "cpu", "prores_ks", cargs=("-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0"), pix_fmt="yuv422p10le"
+        )
+    if kind != "ffv1":
+        raise ValueError(f"unknown mezzanine codec {kind!r} (known: {', '.join(MEZZANINE_CODECS)})")
+    cargs = ("-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "4", "-slicecrc", "1")
+    return EncoderChoice("cpu", "ffv1", cargs=cargs, lossless=True, pix_fmt=pix_fmt)
+
+
+def mezzanine_pix_fmt(source_pix_fmt: str | None) -> str:
+    """yuv420p, or the source's own pixel format when it carries more than 8 bits (10-bit footage stays 10-bit)."""
+    f = source_pix_fmt or ""
+    return f if re.search(r"(9|10|12|14|16)(le|be)$", f) else "yuv420p"
 
 
 def pick_encoder(pref: str, codec: str = "h264", caps: dict | None = None) -> tuple[str, str]:

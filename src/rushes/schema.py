@@ -194,6 +194,18 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Also write an editable timeline (OpenTimelineIO .otio when installed, else an EDL) next to the master.",
             {},
         ),
+        "mezzanine": (
+            S,
+            "Codec of the per-piece mezzanine and the composite window parts: ffv1 (lossless, in Matroska) or prores "
+            "(ProRes 422 HQ, near-lossless, adds one generation). The delivery encode is the only lossy one with ffv1.",
+            {"enum": ["ffv1", "prores"]},
+        ),
+        "keep_mezzanine": (
+            B,
+            "Keep work/mezz/ and work/render/ (mezzanine pieces, window parts, joined picture) after the master passes "
+            "QA; false deletes them to bound disk use (the range cache still serves heavy stages on a re-run).",
+            {},
+        ),
     },
     "qa": {
         "loudness_tolerance": (F, "Master integrated loudness must be within this many LU of the target.", {"minimum": 0}),

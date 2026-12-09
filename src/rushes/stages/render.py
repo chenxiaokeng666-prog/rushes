@@ -1,166 +1,173 @@
-"""render: the master. One ffmpeg pass: frame-accurate select of the kept pieces, the picture plan (look, fit, camera
-picture-in-picture), burned captions, the finished audio, and the fastest working encoder with automatic CPU fallback."""
+"""render: the master (ADR 0006, DESIGN 10.15).
+
+Fast path (``render.fastpath``) when no mezzanine stage is enabled and no overlay is registered: the v0.1 single pass.
+Window path otherwise: per-piece mezzanine (written by the last enabled pixel-changing stage, ``pipeline.mezzanine_writer``)
+or source reads with the picture plan, composite windows split where the overlay set changes, captions last per window,
+lossless FFV1 parts joined with explicit durations, one delivery encode. Both are frame-exact: the master has
+``sum(f1 - f0) = round(runtime * fps)`` frames, checked here (a mismatch fails the stage with ``gate_failed``).
+"""
 
 from __future__ import annotations
 
-import subprocess
+import shutil
 from pathlib import Path
 
 from ..artifacts import read_artifact, write_artifact
-from ..hardware import ENCODERS, encoder_args, pick_encoder
-from ..media import probe, video_stream
-from ..pipeline import Ctx, StageFailed, stage
-from ..util import log, run
-from .picture import fit_chain
+from ..hardware import ENCODERS, EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt, pick_encoder
+from ..media import count_frames, fps_rational, probe, video_stream
+from ..pipeline import MEZZ_DIR, MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_path, mezzanine_writer, stage
+from ..render import fastpath
+from ..render.compose import Source, WindowSources, compose_window, concat_windows, encode_delivery
+from ..render.windows import limit_runs, split_windows
+from ..timeline import from_dicts
+from ..util import log
+
+RENDER_DIR = "render"  # work/render/: window parts, the joined picture, filter scripts
+MAX_RUNS = 8  # pieces (open decoders) per window part
 
 
-def select_expr(pieces: list[dict], offset: float = 0.0) -> str:
-    return "+".join(f"between(t,{p['src0'] + offset:.4f},{p['src1'] + offset - 0.0005:.4f})" for p in pieces)
+def load_overlays(ctx: Ctx) -> list[dict]:
+    """The overlay manifest (work/overlays.json), or none."""
+    f = ctx.w("overlays.json")
+    return list(read_artifact(f, "overlays").get("overlays") or []) if f.exists() else []
 
 
-def video_graph(
-    pieces: list[dict],
-    fps: float,
-    plan: dict,
-    ass: Path | None,
-    fontsdir: str | None,
-    out_fps: float,
-    cam_input: bool,
-    main_offset: float = 0.0,
-) -> str:
-    W, H = plan["width"], plan["height"]
-    g = [
-        f"[0:v]fps={fps:.6f},select='{select_expr(pieces, main_offset)}',setpts=N/({fps:.6f}*TB)"
-        + "".join("," + f for f in plan["pre"])
-        + "[in]",
-        fit_chain(plan["fit"], W, H),
-    ]
-    last = "out"
-    if cam_input and plan.get("pip"):
-        pp = plan["pip"]
-        cw = int(W * pp["size"]) // 2 * 2
-        m = int(W * pp["margin"])
-        x = {"bottom-right": f"W-w-{m}", "bottom-left": f"{m}", "top-right": f"W-w-{m}", "top-left": f"{m}"}[pp["corner"]]
-        y = {"bottom-right": f"H-h-{m}", "bottom-left": f"H-h-{m}", "top-right": f"{m}", "top-left": f"{m}"}[pp["corner"]]
-        g.append(
-            f"[1:v]fps={fps:.6f},select='{select_expr(pieces, pp['offset'])}',setpts=N/({fps:.6f}*TB),scale={cw}:-2:flags=lanczos[cam]"
-        )
-        g.append(f"[out][cam]overlay={x}:{y}:eof_action=pass[pip]")
-        last = "pip"
-    tail = []
-    if ass is not None:
-        a = str(ass).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-        tail.append(f"ass='{a}'" + (f":fontsdir='{fontsdir}'" if fontsdir else ""))
-    if out_fps:
-        tail.append(f"fps={out_fps}")
-    tail.append("format=yuv420p")
-    g.append(f"[{last}]" + ",".join(tail) + "[v]")
-    return ";".join(g)
+def _inputs(ctx: Ctx) -> list[Path]:
+    fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "overlays.json", MEZZ_DIR]
+    clips = []
+    try:
+        clips = [Path(o["clip"]) for o in load_overlays(ctx) if o.get("clip")]
+    except Exception:  # noqa: BLE001 - a broken manifest is reported by the stage itself
+        clips = []
+    return [ctx.w(f) for f in fixed] + clips
 
 
-def encode(ctx: Ctx, graph: str, inputs: list[list[str]], audio: Path, runtime: float, dst: Path) -> dict:
-    accel_pref = ctx.p("hardware.accel", "auto")
+def _delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
     codec = ctx.p("hardware.codec", "h264")
     q = int(ctx.p("hardware.quality", 20))
-    tries = [pick_encoder(accel_pref, codec, ctx.caps)]
-    if tries[0][0] != "cpu":
-        tries.append(("cpu", ENCODERS["cpu"][codec]))
-    gf = ctx.w("render.filter")
-    last_err = ""
-    for accel, enc in tries:
-        pre, vf_tail, cargs = encoder_args(accel, enc, q)
-        gtxt = graph if not vf_tail else graph.replace("format=yuv420p[v]", "format=yuv420p," + ",".join(vf_tail) + "[v]")
-        gf.write_text(gtxt)
-        cmd = ["ffmpeg", "-v", "error", "-y", *pre]
-        for i in inputs:
-            cmd += i
-        cmd += [
-            "-i",
-            str(audio),
-            "-filter_complex_script",
-            str(gf),
-            "-map",
-            "[v]",
-            "-map",
-            f"{len(inputs)}:a",
-            *cargs,
-            "-c:a",
-            "aac",
-            "-b:a",
-            ctx.p("render.audio_bitrate", "320k"),
-            "-ar",
-            "48000",
-            "-t",
-            f"{runtime:.4f}",
-            "-movflags",
-            "+faststart",
-            str(dst),
-        ]
-        log(f"render: encoding with {enc} ({accel})")
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode == 0:
-            return {"accel": accel, "encoder": enc}
-        last_err = r.stderr[-1500:]
-        log(f"render: {enc} failed; " + ("falling back to CPU" if accel != "cpu" else "no fallback left"))
-    raise StageFailed(f"ffmpeg render failed:\n{last_err}")
+    accel, enc = pick_encoder(ctx.p("hardware.accel", "auto"), codec, ctx.caps)
+    tries = [EncoderChoice.delivery(accel, enc, q)]
+    if accel != "cpu":
+        tries.append(EncoderChoice.delivery("cpu", ENCODERS["cpu"][codec], q))
+    return tries
 
 
-def join_bumpers(ctx: Ctx, master: Path, intro: str, outro: str) -> None:
-    """Prepend/append intro and outro clips, conformed to the master's size, rate and audio format."""
-    parts = [Path(p).expanduser() for p in (intro,) if p] + [master] + [Path(p).expanduser() for p in (outro,) if p]
-    for p in parts:
-        if not p.exists():
-            raise StageFailed(f"bumper not found: {p}")
-    W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
-    vs = video_stream(probe(master))
-    fps = vs.get("avg_frame_rate", "30/1")
-    g = []
-    for i in range(len(parts)):
-        g.append(
-            f"[{i}:v]scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,fps={fps},setsar=1,format=yuv420p[v{i}];"
-            f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo[a{i}]"
-        )
-    g.append("".join(f"[v{i}][a{i}]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=1:a=1[v][a]")
-    tmp = master.with_name("master_bumpers.mp4")
-    cmd = ["ffmpeg", "-v", "error", "-y"]
-    for p in parts:
-        cmd += ["-i", str(p)]
-    run(
-        cmd
-        + [
-            "-filter_complex",
-            ";".join(g),
-            "-map",
-            "[v]",
-            "-map",
-            "[a]",
-            "-c:v",
-            "libx264",
-            "-crf",
-            "18",
-            "-preset",
-            "medium",
-            "-c:a",
-            "aac",
-            "-b:a",
-            ctx.p("render.audio_bitrate", "320k"),
-            "-movflags",
-            "+faststart",
-            tmp,
-        ]
+def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, writer: str | None) -> dict:
+    """Mezzanine/source pieces -> windows (overlays, captions last) -> FFV1 parts -> join -> one delivery encode."""
+    fps = float(edl.get("out_fps") or ing["fps"])
+    r = fps_rational(fps)
+    f = float(r)
+    pieces = from_dicts(edl["pieces"], fps)
+    off = float(ing.get("offsets", {}).get("main", 0.0))
+    base: list[tuple[int, Source]] = []
+    mezz_used = 0
+    for k, p in enumerate(pieces):
+        if p.frames <= 0:
+            continue
+        m = mezzanine_path(ctx, k)
+        if m.exists():
+            got = count_frames(m)
+            if got != p.frames:
+                raise StageFailed(
+                    f"mezzanine {m.name} has {got} frames; piece {k} needs exactly {p.frames}",
+                    kind="gate_failed",
+                    fix=f"re-run the {writer or 'mezzanine'} stage (it must write f1 - f0 frames per piece)",
+                )
+            base.append((p.f0, Source(str(m), 0, p.frames)))
+            mezz_used += 1
+        else:
+            base.append((p.f0, Source(ing["main"], max(0, round((p.src0 + off) * f)), p.frames)))
+    cam = None
+    if plan.get("pip") and ing.get("cam"):
+        co = float(plan["pip"].get("offset", 0.0))
+        cam = [(p.f0, Source(ing["cam"], max(0, round((p.src0 + co) * f)), p.frames)) for p in pieces if p.frames > 0]
+    overlays = load_overlays(ctx)
+    src_pix = video_stream(probe(ing["main"])).get("pix_fmt")
+    enc = mezzanine_encoder(ctx.p("render.mezzanine", "ffv1"), mezzanine_pix_fmt(src_pix))
+    sources = WindowSources(
+        fps=fps,
+        rate=f"{r.numerator}/{r.denominator}",
+        width=int(plan["width"]),
+        height=int(plan["height"]),
+        pix_fmt=enc.pix_fmt or "yuv420p",
+        base=base,
+        overlays={str(o["id"]): o for o in overlays},
+        pre=list(plan.get("pre") or []),
+        fit=plan.get("fit", "pad"),
+        cam=cam,
+        pip=plan.get("pip") if cam else None,
+        fontsdir=ctx.p("brand_values.font_dir") or None,
     )
-    tmp.replace(master)
+    rd = ctx.w(RENDER_DIR)
+    for old in rd.glob("window_*"):
+        old.unlink()
+    windows = split_windows(float(edl["runtime"]), fps, overlays)
+    windows = limit_runs(windows, [p.f0 for p in pieces], fps, int(MAX_RUNS))  # bounded decoders per window
+    frames = sum(w.frames for w in windows)
+    parts = []
+    for i, w in enumerate(windows):
+        dst = rd / f"window_{i:04d}.mkv"
+        compose_window(w, sources, ass, enc, dst)
+        parts.append((dst, w.frames))
+    joined = rd / "joined.mkv"
+    concat_windows(parts, fps, joined)
+    dst, used, last = ctx.o("master.mp4"), None, None
+    for choice in _delivery_choices(ctx):
+        log(f"render: delivery encode with {choice.encoder} ({choice.accel})")
+        try:
+            encode_delivery(
+                joined, ctx.w("mix.wav"), choice, dst, fps=fps, frames=frames, audio_bitrate=ctx.p("render.audio_bitrate", "320k")
+            )
+            used = {"accel": choice.accel, "encoder": choice.encoder}
+            break
+        except StageFailed as e:
+            last = e
+            log(f"render: {choice.encoder} failed; " + ("falling back to CPU" if choice.accel != "cpu" else "no fallback left"))
+    if used is None:
+        raise last or StageFailed("delivery encode failed")
+    if not ctx.p("render.keep_mezzanine", False):
+        shutil.rmtree(rd, ignore_errors=True)
+    return {
+        "encoder": used,
+        "path": "windows",
+        "windows": len(windows),
+        "mezzanine": enc.encoder,
+        "mezzanine_writer": writer,
+        "mezzanine_pieces": mezz_used,
+        "frames": frames,
+    }
+
+
+def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None) -> dict:
+    fps = float(edl.get("out_fps") or ing["fps"])
+    pieces = from_dicts(edl["pieces"], fps)
+    inputs = [["-i", ing["main"]]]
+    cam = bool(plan.get("pip") and ing.get("cam"))
+    if cam:
+        inputs.append(["-i", ing["cam"]])
+    graph = fastpath.video_graph(
+        pieces,
+        fps,
+        plan,
+        ass,
+        ctx.p("brand_values.font_dir") or None,
+        cam,
+        float(ing.get("offsets", {}).get("main", 0.0)),
+    )
+    frames = sum(p.frames for p in pieces if p.frames > 0)
+    used = fastpath.encode(ctx, graph, inputs, ctx.w("mix.wav"), fps, frames, ctx.o("master.mp4"))
+    return {"encoder": used, "path": "fast", "frames": frames}
 
 
 @stage(
     "render",
-    reads=["render", "hardware", "captions.burn", "brand_values.font_dir"],
-    inputs=["work/edl.json", "work/picture.json", "work/captions.ass", "work/mix.wav", "work/ingest.json"],
+    reads=["render", "hardware", "captions.burn", "brand_values.font_dir", *MEZZANINE_KEYS],
+    inputs=_inputs,
     outputs=["out/master.mp4"],
     tool="ffmpeg",
 )
 def render(ctx: Ctx) -> None:
-    """Render the master: kept pieces, picture plan, burned captions, finished audio; GPU encoder with CPU fallback."""
+    """Render the master: kept pieces frame-exact, picture plan, overlays, captions last, one delivery encode."""
     ing, edl, plan = (
         read_artifact(ctx.w("ingest.json"), "ingest"),
         read_artifact(ctx.w("edl.json"), "edl"),
@@ -169,36 +176,37 @@ def render(ctx: Ctx) -> None:
     burn = (
         bool(ctx.p("captions.burn", True))
         and ctx.w("captions.ass").exists()
-        and read_artifact(ctx.w("words_out.json"), "words_out")
+        and bool(read_artifact(ctx.w("words_out.json"), "words_out"))
     )
-    inputs = [["-i", ing["main"]]]
-    cam = bool(plan.get("pip") and ing.get("cam"))
-    if cam:
-        inputs.append(["-i", ing["cam"]])
-    graph = video_graph(
-        edl["pieces"],
-        ing["fps"],
-        plan,
-        ctx.w("captions.ass") if burn else None,
-        ctx.p("brand_values.font_dir") or None,
-        float(ctx.p("render.fps", 0) or 0),
-        cam,
-        float(ing.get("offsets", {}).get("main", 0.0)),
-    )
+    ass = ctx.w("captions.ass") if burn else None
+    writer = mezzanine_writer(ctx)
+    if writer is None and not load_overlays(ctx):
+        info = fast_path(ctx, ing, edl, plan, ass)
+    else:
+        info = window_path(ctx, ing, edl, plan, ass, writer)
     dst = ctx.o("master.mp4")
-    used = encode(ctx, graph, inputs, ctx.w("mix.wav"), edl["runtime"], dst)
+    got = count_frames(dst)
+    if got != info["frames"]:
+        raise StageFailed(
+            f"master has {got} frames; the EDL needs exactly {info['frames']} (sum of f1 - f0)",
+            kind="gate_failed",
+            fix="report a bug with work/edl.json and the render filter script in work/",
+        )
     if ctx.p("render.intro") or ctx.p("render.outro"):
-        join_bumpers(ctx, dst, ctx.p("render.intro"), ctx.p("render.outro"))
+        fastpath.join_bumpers(ctx, dst, ctx.p("render.intro"), ctx.p("render.outro"))
     pr = probe(dst)
     vs = video_stream(pr)
-    info = {
+    out = {
         "file": str(dst),
         "runtime": float(pr["format"]["duration"]),
         "width": vs["width"],
         "height": vs["height"],
-        "encoder": used,
         "captions_burned": bool(burn),
         "pieces": len(edl["pieces"]),
+        "expected_frames": round(float(edl["runtime"]) * float(edl.get("out_fps") or ing["fps"])),
+        **info,
     }
-    write_artifact(ctx.o("master.json"), "master", info)
-    log(f"render: {dst.name} {info['width']}x{info['height']} {info['runtime']:.1f}s via {used['encoder']}")
+    write_artifact(ctx.o("master.json"), "master", out)
+    log(
+        f"render: {dst.name} {out['width']}x{out['height']} {out['frames']} frames via {info['encoder']['encoder']} ({info['path']} path)"
+    )

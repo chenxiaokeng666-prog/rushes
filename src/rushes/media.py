@@ -71,9 +71,30 @@ def detect_vfr(path: str | Path, stream: dict | None = None, packets: int = 300,
     return rate_gap > 0.01 or jitter > spread, ev
 
 
+def count_frames(p: str | Path) -> int:
+    """Video frames in a file, counted from packets (no decode): exact for intra-only FFV1 and for H.264/HEVC/AV1."""
+    raw = out(
+        [
+            *("ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets"),
+            *("-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", p),
+        ]
+    )
+    return int(raw.strip().strip(",") or 0)
+
+
+def fps_rational(fps: float) -> Fraction:
+    """The exact rate behind a float frame rate: 29.97002997 -> 30000/1001, 25.0 -> 25/1 (denominator at most 1001)."""
+    return Fraction(fps).limit_denominator(1001)
+
+
 def cfr_filter(fps: float) -> str:
-    """The conform to constant frame rate, applied at the first decode that needs frames (render, picture stages)."""
-    return f"fps={fps:.6f}"
+    """The conform to constant frame rate, applied at the first decode that needs frames (render, picture stages).
+
+    The rate is exact (``fps=30000/1001``), so the output timebase is one frame: after this filter a frame's PTS is
+    its frame index, and ``trim=start_pts=a:end_pts=b`` cuts frames ``[a, b)`` exactly, with or without input seeking.
+    """
+    r = fps_rational(fps)
+    return f"fps={r.numerator}/{r.denominator}"
 
 
 def r128(path: str | Path) -> dict:

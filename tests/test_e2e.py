@@ -7,6 +7,7 @@ import jsonschema
 import pytest
 
 from rushes.cli import main
+from rushes.media import count_frames
 from rushes.pipeline import Ctx, load_state, run
 from rushes.profiles import load
 
@@ -41,6 +42,8 @@ def test_sample_take_end_to_end(sample_take, tmp_path):
     schema = Path(__file__).resolve().parents[1] / "src" / "rushes" / "data" / "schema" / "artifacts" / "edl.json"
     jsonschema.validate(edl, json.loads(schema.read_text()))
     assert sum(p["f1"] - p["f0"] for p in edl["pieces"]) == round(edl["runtime"] * edl["out_fps"])
+    assert count_frames(out / "out" / "master.mp4") == sum(p["f1"] - p["f0"] for p in edl["pieces"])  # frame-exact master
+    assert qa["gates"]["frame_count"]
     assert edl["runtime"] < edl["source_duration"] * 0.75  # pauses, retakes, filler and editor talk removed
     assert {2, 4, 6} <= set(edl["cut_sentences"])  # the false start, "Um." and "let me say that again"
     meta = json.loads((out / "out" / "meta.json").read_text())

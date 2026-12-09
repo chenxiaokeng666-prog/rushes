@@ -10,11 +10,12 @@ import re
 
 from ..artifacts import read_artifact, write_artifact
 from ..pipeline import Ctx, stage
+from ..render.fastpath import cut_chain, encode, piece_starts
+from ..timeline import frame_pieces
 from ..util import log, norm_words, run
 from .captions import build_subs, caption_cfg, chunk_words
 from .cut import out_time
 from .picture import fit_chain
-from .render import encode, select_expr
 
 CONN = re.compile(r"^(and|so|but|this|that|it|which|also|then|or|because)\b", re.I)
 REFS = re.compile(r"\b(as i said|earlier|like i mentioned|that one|this one|these|those)\b", re.I)
@@ -126,8 +127,10 @@ def shorts(ctx: Ctx) -> None:
         a_ = str(ass).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
         fd = ctx.p("brand_values.font_dir")
         main_off = float(ing.get("offsets", {}).get("main", 0.0))
+        sp = frame_pieces([(x["src0"], x["src1"]) for x in sub], fps)  # frame-exact, like the master
         graph = (
-            f"[0:v]fps={fps:.6f},select='{select_expr(sub, main_off)}',setpts=N/({fps:.6f}*TB)"
+            cut_chain("0:v", piece_starts(sp, fps, main_off), fps, "cut", "m")
+            + ";[cut]null"
             + "".join("," + f for f in plan["pre"])
             + "[in];"
             + fit_chain(S["fit"], W, H)
@@ -136,7 +139,7 @@ def shorts(ctx: Ctx) -> None:
             + ",format=yuv420p[v]"
         )
         dst = ctx.o(f"short_{k}.mp4")
-        used = encode(ctx, graph, [["-i", ing["main"]]], aud, T1 - T0, dst)
+        used = encode(ctx, graph, [["-i", ing["main"]]], aud, fps, sum(x.frames for x in sp), dst)
         res.append(dict(win, file=str(dst), encoder=used, title=(win["text"].split(".")[0][:90]).strip()))
         log(f"shorts: short_{k}.mp4 {T1 - T0:.1f}s (score {win['score']})")
     if not wins:

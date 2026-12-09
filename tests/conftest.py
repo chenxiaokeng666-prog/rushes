@@ -23,3 +23,18 @@ def has_ffmpeg() -> bool:
 
 
 os.environ.setdefault("RUSHES_VALIDATE_ARTIFACTS", "1")  # CI validates every artifact write
+
+
+@pytest.fixture
+def ctx_factory(tmp_path: Path):
+    """A Ctx on a bare profile holding only the given flat keys (plus hardware.accel and plugins.allow)."""
+    from rushes.pipeline import Ctx
+    from rushes.profiles import Profile
+
+    def make(**values):
+        prof = Profile(name="t", path=tmp_path / "t.toml", values={"hardware.accel": "auto", "plugins.allow": [], **values})
+        take = tmp_path / "take"
+        take.mkdir(exist_ok=True)
+        return Ctx(take=take, outdir=take / "_rushes" / "t", profile=prof)
+
+    return make

@@ -298,7 +298,16 @@ def cmd_publish(args: argparse.Namespace) -> int:
     outdir = _outdir(take, prof.name, args.out)
     meta_p = outdir / "out" / "meta.json"
     qa_p = outdir / "out" / "qa.json"
-    if not meta_p.exists() or not qa_p.exists() or not jload(qa_p).get("pass"):
+    if qa_p.exists() and jload(qa_p).get("pass") is not True:  # DESIGN 10.15: a failed gate keeps the master, never ships it
+        failed = jload(qa_p).get("failed") or []
+        raise RushesError(
+            "gate_failed",
+            f"publish refused: the master failed its QA gates {failed} (out/qa.json pass is not true)",
+            stage="qa",
+            file="out/qa.json",
+            fix="read out/qa.json, fix the failing gate (profile keys or edits), re-run, then publish",
+        )
+    if not meta_p.exists() or not qa_p.exists():
         raise RushesError(
             "usage",
             "publish needs a passed run (out/qa.json pass) and out/meta.json; run `rushes run` first",

@@ -171,6 +171,17 @@ def timeline(pieces: list[dict], fps: float = 30.0, rush: str = "primary") -> fl
     return pieces[-1]["out1"] if pieces else 0.0
 
 
+def place(pieces: list[dict], fps: float, rush: str = "primary") -> list[dict]:
+    """``timeline`` without zero-frame pieces: a piece that rounds to no output frame is dropped and the rest re-placed
+    (dropping one shifts the later ones, so repeat until none is empty). Frame counts still sum to the runtime."""
+    while True:
+        timeline(pieces, fps, rush)
+        keep = [p for p in pieces if p["f1"] > p["f0"]]
+        if len(keep) == len(pieces):
+            return pieces
+        pieces = keep
+
+
 def validate(
     pieces: list[dict], words: list[dict], kept_sids: set[int], sents: list[dict], E: dict
 ) -> tuple[list[str], list[str]]:
@@ -305,7 +316,10 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     if not pieces:
         raise StageFailed("the edit is empty (everything was cut); check edits.json, [retakes] and the transcript")
     out_fps = float(ctx.p("render.fps", 0) or 0) or float(ing["fps"])  # frame indices at the output rate
-    total = timeline(pieces, out_fps)
+    pieces = place(pieces, out_fps)  # no piece with zero output frames
+    if not pieces:
+        raise StageFailed("the edit is empty (every kept piece is shorter than one frame)")
+    total = pieces[-1]["out1"]
     if eng == "words":
         rej, warn = validate(pieces, words, kept, sents, E)
     else:

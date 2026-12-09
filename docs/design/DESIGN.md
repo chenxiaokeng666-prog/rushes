@@ -215,7 +215,7 @@ can answer are in section 18.
 
 10. *v0.1 drops caption words that straddle a piece edge* (`captions.output_words` keeps only words fully inside a
     piece, within 10 ms). With Whisper's back-to-back word times a kept word can straddle the edge and vanish from the
-    captions while still audible. Decision: a word belongs to a piece if more than half of it lies inside (matches the
+    captions while still audible. Decision: a word belongs to a piece if at least half of it lies inside (matches the
     fix proposed in the video-use review), and audio and captions use the same rule. Property-tested.
 11. *v0.1 cache keys miss imported code and tool versions* (`pipeline._code_hash` hashes the stage module and
     `util.py` only). Decision: ADR 0005.
@@ -319,7 +319,7 @@ Every JSON artifact carries `"schema": "rushes.<name>/<n>"` and has a JSON Schem
 | `work/edl.json` | `rushes.edl/2` | cut (+ scan) | pieces `{rush, src0, src1, out0, out1, f0, f1}`, kept and cut sentence ids with reasons, chapters in output time, fps, runtime |
 | `work/scan.json`, `work/redact.json` | `rushes.scan/1`, `rushes.redact/1` | scan | hits with source and action; blur boxes `{rush, t0, t1, x, y, w, h}` |
 | `work/matte/<piece>.mkv` | | matte | FFV1 gray16 alpha per piece (also in the range cache) |
-| `work/mezzanine/<piece>.mkv` | | bokeh / picture chain | processed picture per piece |
+| `work/mezz/<piece>.mkv` | | last enabled pixel stage (skin, bokeh) | processed picture per piece, FFV1, exactly `f1 - f0` frames |
 | `work/overlays.json` | `rushes.overlays/1` | camoverlay, graphics, zoom | overlay manifest: `{id, kind, out0, out1, box (normalised), clip, z}` |
 | `work/audio.json`, `work/mix.wav` | `rushes.audio/2` | audio | every chain step's measurements and the audio gates |
 | `work/captions.json`, `out/captions.srt`, `.vtt`, `work/captions.ass` | `rushes.captions/1` | captions | cues in output time with chosen baseline and the boxes avoided |
@@ -587,7 +587,7 @@ Kept from v0.1 with these changes:
 - **cut:** word-boundary pieces with pre/post roll (v0.1); **new** auto-editor's asymmetric margin semantics and
   minimum clip/cut (`cut.margin_before`, `cut.margin_after`, `cut.min_clip`, `cut.min_cut`), and in v0.3 optional
   speed-up of long inactive stretches instead of cutting (`cut.inactive = "cut" | "speed"`, `cut.inactive_speed`),
-  following the auto-editor skill; frame indices `f0/f1` on every piece; the >50 % word-inclusion rule.
+  following the auto-editor skill; frame indices `f0/f1` on every piece; the at-least-half word-inclusion rule (share >= 0.5).
 - **Time model:** in v0.2 every piece plays at 1:1 speed; `f0/f1` are frame indices at the **output** frame rate
   (`render.fps`, or the primary rush's rate when 0); secondary rushes are conformed to that rate at ingest. The
   `cut.inactive = "speed"` option arrives in v0.3 with a per-piece `speed` field, `atempo` audio (pitch preserved),
@@ -744,14 +744,15 @@ of the frame; SFX for card in/out are optional CC0 sounds placed by the audio st
 v0.1 chunking (phrase breaks, never ending on a function word, max characters, lines) and styles (`clean`,
 `highlight`). **New:** placement that avoids faces, registered overlays and busy UI by walking candidate baselines
 (ported); a soft halo instead of a box when the background is bright; per-word highlight in brand colours for vertical
-formats; >50 % word-inclusion rule; output-time offsets property-tested. Burned last inside each composite window.
+formats; at-least-half word-inclusion rule; output-time offsets property-tested. Burned last inside each composite window.
 
 - **Gates (qa):** reading speed <= `captions.max_cps`; line length; cue gaps; no caption word that is not in kept audio;
   no caption box overlapping an overlay box.
 
 ### 10.15 render (picture)
 
-ADR 0006. Fast path (no mezzanine stages enabled): the v0.1 single ffmpeg pass. Full path: per-piece mezzanine reads
+ADR 0006. Fast path (no mezzanine stage enabled and no overlay registered): the v0.1 single ffmpeg pass, cutting by
+frame index like the full path. Full path: per-piece mezzanine reads
 with the picture filter plan, frame-exact piece lengths, composite windows split where the overlay set changes, captions
 last per window, one encode per window, stream-copy concat with explicit durations, audio muxed, intro/outro joined.
 Encoder picked per ADR 0011 with CPU fallback.
@@ -895,10 +896,10 @@ minimal code, then refactor. No completion claim without the command output past
 
 1. *Invariant*: for any ordered, non-overlapping pieces and fps, the sum of per-piece frame counts equals
    `round(runtime * fps)` and every piece starts on `round(out0 * fps)`.
-2. *Roundtrip*: for any time inside a kept piece, take time -> output time -> take time is the identity (within half a
-   frame).
+2. *Roundtrip*: for any time inside a kept piece, take time -> output time -> take time is the identity (within
+   1e-5 s).
 3. *Invariant*: caption cues are monotonic, non-overlapping, within `[0, runtime]`, and every caption word is a kept
-   word under the >50 % rule.
+   word under the at-least-half rule (share >= 0.5).
 4. *Roundtrip*: chunking then joining the chunk words gives the input words in order.
 5. *Roundtrip*: EDL -> OTIO -> EDL preserves pieces at frame precision.
 6. *Identity and override*: merging an empty child profile gives the parent; for every key, `explain` reports the last

@@ -33,8 +33,8 @@ PTS-shifted overlays and output-timeline caption offsets.
    encoder producing clean GOP boundaries.
 5. **Audio** is built once on the **Voice track** with 30 ms fades at every piece edge (equal-power), finished and
    gated independently, then muxed.
-6. **Captions** are computed in **Output time** from the **Edit decision list**; a word belongs to a caption only if more
-   than half of it lies inside a kept **Piece** (fixes the video-use defect where a removed word leaked into a caption).
+6. **Captions** are computed in **Output time** from the **Edit decision list**; a word belongs to a caption when at
+   least half of it lies inside a kept **Piece** (fixes the video-use defect where a removed word leaked into a caption).
 
 ## Alternatives considered
 - **Keep one ffmpeg pass and add matting as a pre-pass over whole Rushes**: simplest, but mattes footage that is cut

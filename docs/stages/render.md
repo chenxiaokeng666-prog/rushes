@@ -4,11 +4,28 @@
 
 ## What it does
 
-Renders the master video in one ffmpeg pass. The pass selects the kept pieces frame-accurately, applies the picture plan (look, fit, optional camera overlay), burns the captions, muxes the finished audio, and encodes with the fastest encoder that works on the machine. Because everything happens in one pass, the picture is encoded once. Optional intro and outro clips are joined afterwards.
+Renders the master video. Every kept piece is cut by frame index on a stream conformed to a constant frame rate (the
+exact output rate, e.g. `30000/1001`): a piece starts on source frame `round(src0 x fps)` and lasts exactly `f1 - f0`
+frames, so the master always has `sum(f1 - f0) = round(runtime x fps)` frames (checked; a mismatch fails with
+`gate_failed`). Two paths:
 
-## v0.1 status
+- **Fast path** (no mezzanine stage enabled, no overlay in `work/overlays.json`): one ffmpeg pass. The kept pieces, the
+  picture plan (look, fit, optional camera picture-in-picture), burned captions and the finished audio go to the
+  fastest encoder that works on the machine. The picture is encoded once.
+- **Window path** (a pixel-changing stage such as skin or bokeh is enabled, or overlays are registered): the last
+  enabled pixel-changing stage writes `work/mezz/<piece>.mkv` (FFV1, exactly `f1 - f0` frames); pieces without one are
+  read from the source. The output is split into windows wherever the set of active overlays changes. Each window reads
+  its pieces through the picture plan, adds the camera picture-in-picture, composites only its own overlays bottom to
+  top (each shifted so its own frame 0 lands on its start), burns the captions last in output time, and is written as
+  a lossless FFV1 part. The parts are stream-copied together with explicit durations and encoded once for delivery
+  with the audio muxed in.
 
-**Full.** Single-pass render, GPU encoder with automatic CPU fallback, bumpers, timeline export (done in `cut`). Motion-graphics overlays (lower thirds, link cards, callouts) rendered with HyperFrames as alpha layers are on the roadmap.
+Optional intro and outro clips are joined afterwards (re-encoded).
+
+## v0.2 status
+
+Fast path and window path, frame-exact. Overlays come from `work/overlays.json` (`{id, kind, out0, out1, box, clip, z}`,
+box normalised to the frame); the stages that register them (camoverlay, graphics) arrive later in v0.2.
 
 ## Why this tool
 
@@ -29,7 +46,7 @@ Alternatives:
 
 ## Profile keys it reads
 
-`[render]`, `[hardware]`, `captions.burn`, `brand_values.font_dir`.
+`[render]`, `[hardware]`, `captions.burn`, `brand_values.font_dir`, `stages.skip`, `skin.enabled`, `bokeh.enabled` (which stage writes the mezzanine).
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -40,6 +57,8 @@ Alternatives:
 | `render.intro` | `""` | Intro clip joined before the edit. |
 | `render.outro` | `""` | Outro clip joined after the edit. |
 | `render.export_timeline` | `true` | Read by `cut`, which writes the timeline. |
+| `render.mezzanine` | `"ffv1"` | Mezzanine and window-part codec: `ffv1` (lossless) or `prores` (ProRes 422 HQ, one more near-lossless generation). |
+| `render.keep_mezzanine` | `false` | Keep `work/mezz/` and `work/render/` after the master passes QA. |
 | `hardware.accel` | `"auto"` | `auto`, `cpu`, `cuda`, `rocm`, `vulkan`, `vaapi`, `qsv`, `amf`, `metal`, `videotoolbox`, `directml`, `openvino`. |
 | `hardware.codec` | `"h264"` | `h264`, `hevc` or `av1`. |
 | `hardware.quality` | `20` | CRF, CQ or QP scale; lower is better. 18 to 22 is visually lossless for most footage. |
@@ -50,9 +69,10 @@ Intro and outro clips are conformed to the master size and frame rate and re-enc
 
 ## Inputs and outputs
 
-- Input: `work/edl.json`, `work/picture.json`, `work/captions.ass`, `work/mix.wav`, `work/ingest.json`.
+- Input: `work/edl.json`, `work/picture.json`, `work/captions.ass`, `work/mix.wav`, `work/ingest.json`, and when present `work/overlays.json` (with its clips) and `work/mezz/`.
 - `out/master.mp4`: the master (faststart MP4, AAC audio).
-- `out/master.json`: file, runtime, size, encoder used, whether captions were burned, piece count.
+- `out/master.json`: file, runtime, size, encoder used, whether captions were burned, piece count, path (`fast` or `windows`), frames, and on the window path the window count, mezzanine codec and writer.
+- `work/render/` (window path): `window_NNNN.mkv` parts, `joined.mkv`, their filter scripts.
 - `work/render.filter`: the ffmpeg filter graph, useful when debugging a look.
 
 ## GPU and hardware

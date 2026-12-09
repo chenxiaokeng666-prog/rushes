@@ -4,7 +4,7 @@
 
 ## What it does
 
-Runs deterministic checks on the finished master. If any gate fails, the stage fails and the run stops: nothing is derived from a failing master. It writes a JSON report and a contact sheet (a grid of frames) so a person or a model can glance at the whole video quickly.
+Runs deterministic checks on the finished master. If any gate fails, the stage fails and the run stops: nothing is derived from a failing master. The run exits 1 with `kind: gate_failed`; `out/master.mp4` stays on disk for inspection and `rushes publish` refuses it. When the master passes and `render.keep_mezzanine` is false, `work/mezz/` and `work/render/` are deleted. It writes a JSON report and a contact sheet (a grid of frames) so a person or a model can glance at the whole video quickly.
 
 ## v0.1 status
 
@@ -17,6 +17,7 @@ Every gate is a measurement against a number, so the same master always gets the
 | Gate | What it checks |
 |---|---|
 | `resolution` | Master size equals `render.width` x `render.height`. |
+| `frame_count` | The master has exactly the EDL's frames (sum of `f1 - f0`, which is `round(runtime x fps)`); skipped when an intro or outro is joined. |
 | `av_sync` | Video and audio durations differ by no more than `qa.av_sync_ms`. |
 | `loudness` | Integrated loudness within `qa.loudness_tolerance` LU of `audio.target_lufs`. |
 | `true_peak` | True peak at or below `qa.max_true_peak`. |

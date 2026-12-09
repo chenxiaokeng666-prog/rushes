@@ -17,7 +17,7 @@ Uploads the passed master (or one of the shorts) to YouTube, then sets the thumb
 - `public` needs `--confirm-public` on the command line, even if the profile says `public`.
 - Scheduled publishing (`publish.publish_at`) only works with `private`.
 - Titles and descriptions containing `<` or `>` are refused, as is an empty title.
-- It refuses to run unless `out/qa.json` passed and `out/meta.json` exists.
+- It refuses to run unless `out/qa.json` passed and `out/meta.json` exists; a failed gate is refused with `kind: gate_failed`.
 
 Not available through the API, so they stay manual: end screens, cards, and Test and Compare thumbnails.
 
@@ -46,7 +46,7 @@ Alternatives:
 
 - Input: `out/meta.json`, `out/qa.json`, `out/master.mp4`, and optionally `out/thumbnail_1.jpg` and `out/captions.srt`. With `--short N`, `out/shorts.json` and the Nth clip.
 - Output: a line with the video id, the privacy read back and the privacy requested (or JSON with `--json`). `--dry-run` prints the request body and uploads nothing.
-- Exit codes: 0 on success, 2 when there is no passed run or no shorts, 3 when the upload is refused or the privacy read-back differs.
+- Exit codes: 0 on success, 1 (`gate_failed`) when `out/qa.json` says the master failed its gates, 2 when there is no finished run or no shorts, 4 (`publish_refused`) when the upload is refused or the privacy read-back differs.
 
 ## Setup
 

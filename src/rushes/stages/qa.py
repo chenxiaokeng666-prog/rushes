@@ -1,6 +1,6 @@
 """qa: deterministic gates on the master. A failed gate stops the run: nothing is derived from a failing master.
 
-Gates: resolution, A/V duration match, integrated loudness and true peak (measured on the delivered AAC), no clipping,
+Gates: resolution, frame count (master frames == sum of piece frames), A/V duration match, integrated loudness and true peak (measured on the delivered AAC), no clipping,
 no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean, EDL valid,
 caption lint, content lint on the captions. Writes out/qa.json and a contact sheet.
 """
@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 
 from ..artifacts import read_artifact, write_artifact
 from ..audiolab import measure
 from ..lint import lint_text
-from ..media import detect_runs, probe
-from ..pipeline import Ctx, StageFailed, stage
+from ..media import count_frames, detect_runs, probe
+from ..pipeline import MEZZ_DIR, Ctx, StageFailed, stage
+from ..timeline import from_dicts
 from ..util import log, run
 
 
@@ -43,7 +45,10 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
 
 @stage(
     "qa",
-    reads=["qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"],
+    reads=[
+        *("qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"),
+        *("render.intro", "render.outro", "render.keep_mezzanine"),
+    ],
     inputs=["out/master.mp4", "work/edl.json", "work/scan.json", "work/captions.json"],
     outputs=["out/qa.json"],
     tool="ffmpeg",
@@ -96,6 +101,12 @@ def qa(ctx: Ctx) -> None:
             g[f"platform_{name}"] = dur <= float(plat["max_duration_s"])
     edl = read_artifact(ctx.w("edl.json"), "edl")
     g["edl_valid"] = not edl.get("reject")
+    if not (ctx.p("render.intro") or ctx.p("render.outro")):  # bumpers add their own frames
+        fps = float(edl.get("out_fps") or edl.get("fps") or 30.0)
+        want = sum(p.frames for p in from_dicts(edl["pieces"], fps))
+        got = count_frames(F)
+        info["frame_count"] = {"value": got, "expected": want, "runtime_frames": round(float(edl["runtime"]) * fps)}
+        g["frame_count"] = got == want
     scan = read_artifact(ctx.w("scan.json"), "scan") if ctx.w("scan.json").exists() else {"review": []}
     g["scan_clean"] = not scan.get("review")
     cj = read_artifact(ctx.w("captions.json"), "captions") if ctx.w("captions.json").exists() else {"lint": []}
@@ -112,6 +123,9 @@ def qa(ctx: Ctx) -> None:
         contact_sheet(str(F), str(ctx.o("contact.jpg")), dur)
     res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": str(F)}
     write_artifact(ctx.o("qa.json"), "qa", res)
+    if not failed and not ctx.p("render.keep_mezzanine", False):  # ADR 0006: the mezzanine goes once the master passed
+        for d in (MEZZ_DIR, "render"):
+            shutil.rmtree(ctx.w(d), ignore_errors=True)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
         raise StageFailed(

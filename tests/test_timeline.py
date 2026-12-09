@@ -42,11 +42,14 @@ def words_and_pieces(draw) -> tuple[list[dict], list[Piece]]:
     spans = draw(pieces_strategy(max_size=6))
     end = spans[-1][1] + 1.0
     n = draw(st.integers(0, 25))
-    words = []
-    for i in range(n):
-        t0 = draw(st.floats(0, end, allow_nan=False))
+    words, t = [], draw(st.floats(0, 2, allow_nan=False))
+    for i in range(n):  # speech: ordered, non-overlapping words (gaps may be zero)
+        t0 = t + draw(st.floats(0, 1.0, allow_nan=False))
         d = draw(st.floats(0.01, 1.5, allow_nan=False))
         words.append({"i": i, "w": f"w{i}", "t0": t0, "t1": t0 + d})
+        t = t0 + d
+        if t > end:
+            break
     return words, frame_pieces(spans, draw(st.sampled_from(FPS)))
 
 
@@ -64,12 +67,12 @@ def test_frames_sum_to_runtime(spans, fps):
     assert ps[0].out0 == 0.0 and all(a.out1 == b.out0 and a.f1 == b.f0 for a, b in zip(ps, ps[1:]))
     assert all(p.rush == "primary" for p in ps)
     assert all(abs((p.out1 - p.out0) - (p.src1 - p.src0)) < 1e-5 for p in ps)  # 1:1 speed in v0.2
+    assert all(abs(p.frames - (p.src1 - p.src0) * fps) <= 1 for p in ps)  # each piece within one frame of its length
 
 
 @settings(max_examples=150, deadline=None)
-@given(pieces_strategy(), st.floats(0, 1))
-def test_take_output_roundtrip(spans, u):
-    fps = 30.0
+@given(pieces_strategy(), st.floats(0, 1), st.sampled_from(FPS))
+def test_take_output_roundtrip(spans, u, fps):
     ps = frame_pieces(spans, fps)
     k = min(int(u * len(ps)), len(ps) - 1)
     frac = min(u * len(ps) - k, 0.999)  # strictly inside: a cut instant belongs to two pieces
@@ -78,7 +81,7 @@ def test_take_output_roundtrip(spans, u):
     o = to_output(ps, t)
     assert o is not None and p.out0 - 1e-6 <= o <= p.out1 + 1e-6
     back = to_take(ps, o)
-    assert back is not None and abs(back - t) <= 0.5 / fps
+    assert back is not None and abs(back - t) <= 1e-5
 
 
 def test_mapping_outside_pieces_is_none():
@@ -93,8 +96,11 @@ def test_mapping_outside_pieces_is_none():
 def test_caption_words_are_majority_inside(wp):
     words, ps = wp
     got = words_in_pieces(words, ps)
-    for t0, t1, _w in got:
+    by_w = {w["w"]: w for w in words}
+    for t0, t1, w in got:
         assert t1 > t0 and 0 <= t0 and t1 <= ps[-1].out1
+        assert abs((t1 - t0) - _inside(by_w[w], ps)) <= 1e-5  # output length == kept part of the word
+    assert all(a[1] <= b[0] + 1e-5 and a[0] < b[0] for a, b in zip(got, got[1:]))  # ordered, non-overlapping
     kept = {w for _, _, w in got}
     for w in words:  # kept iff at least half of the word lies inside kept pieces
         assert (w["w"] in kept) == (_inside(w, ps) + 1e-9 >= 0.5 * (w["t1"] - w["t0"]))
@@ -202,3 +208,34 @@ def test_vfr_source_conformed_and_frames_sum(tmp_path):
         a = round(p.src0 * fps)
         got += _count_frames(cfr, f"trim=start_frame={a}:end_frame={a + p.f1 - p.f0}")
     assert got == round(ps[-1].out1 * fps)
+
+
+@st.composite
+def tiny_spans(draw) -> tuple[list[tuple[float, float]], float]:
+    """Kept spans with some shorter than one frame (they round to zero output frames)."""
+    parts = draw(
+        st.lists(
+            st.tuples(st.floats(0, 1, allow_nan=False), st.one_of(st.floats(0.001, 0.05), st.floats(0.05, 3))),
+            min_size=1,
+            max_size=12,
+        )
+    )
+    return _spans(parts, draw(st.floats(0, 5, allow_nan=False))), draw(st.sampled_from(FPS))
+
+
+@settings(max_examples=200, deadline=None)
+@given(tiny_spans())
+def test_zero_frame_pieces_dropped(case):
+    """build_edl places pieces with cut.place: no piece with zero output frames survives, frames still sum exactly."""
+    from rushes.stages.cut import place
+
+    spans, fps = case
+    pieces = place([{"src0": a, "src1": b, "sids": []} for a, b in spans], fps)
+    assert all(p["f1"] > p["f0"] for p in pieces)
+    if pieces:
+        assert pieces[0]["out0"] == 0.0 and all(a["out1"] == b["out0"] for a, b in zip(pieces, pieces[1:]))
+        assert sum(p["f1"] - p["f0"] for p in pieces) == round(pieces[-1]["out1"] * fps)
+    kept = {(p["src0"], p["src1"]) for p in pieces}
+    for a, b in spans:  # only zero-frame pieces are dropped
+        if round((b - a) * fps) >= 2:
+            assert (a, b) in kept
