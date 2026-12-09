@@ -36,6 +36,16 @@ licence decision), `profile_version` and migrations (with the first key rename).
   feedback (approve/reject/notes) that re-runs only the affected stages, and staged sign-off (cut -> look -> package)
   before the expensive final render; CLI/JSON first, optional local review page. Design note:
   [docs/design/review-loop.md](docs/design/review-loop.md).
+- desktop app (exploration): a spike on a UI version of Rushes, built on the review loop: live progress, a draft
+  player with decisions, before/after per stage, profile edits with instant draft feedback, and the user's own agent
+  session (Claude Code first, provider-neutral) running inside it as one pane of glass. Local web UI plus Tauri is the
+  leading shape; the engine stays headless and the CLI can do everything the UI does. Design note:
+  [docs/design/desktop-app.md](docs/design/desktop-app.md).
+
+## Needs the maintainer
+
+- PyPI account owning `rushes` with 2FA and a trusted publisher (open decision 5): needed before the first PyPI release.
+- A dedicated test YouTube channel and OAuth client for publishing integration tests (open decision 6): needed for v0.4.
 
 ## Later
 

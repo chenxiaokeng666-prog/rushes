@@ -645,11 +645,11 @@ helper refuses an input with a detected face).
 
 - [ ] Steps as standard. Commit: `feat(qa): picture, overlay and audio gates; review pack for agents`.
 
-#### Task V13: non-commercial matting plugin package (gated on open decision 4)
+#### Task V13: non-commercial matting plugin package (decision 4 resolved: ship)
 
-**Blocked (2026-12-09):** open decision 4 (DESIGN.md section 18) is not decided. V13 is skipped in the v0.2 run;
-the matting benchmark lists matanyone2 as "not run". Unblock: the maintainer decides decision 4, then this task runs
-as written.
+**Unblocked (2026-12-09):** decision 4 resolved (ship the wrapper as a separate opt-in package, never a dependency,
+licence printed on install and in every qa.json that used it). Runs as written: model mocked in tests, one real run on
+a GPU for the matting benchmark row.
 
 **Files:** create `plugins/rushes-matanyone2/` (own `pyproject.toml`, Apache-2.0 wrapper code, README with the model's
 licence terms, `rushes-engine-matanyone2` entry point implementing the subprocess protocol: SAM 3 first-frame mask or a
@@ -676,6 +676,19 @@ caching), `CHANGELOG.md` (`[0.2.0]`), `pyproject.toml` (version, extras `matte`,
 - [ ] Steps as standard. Commit: `release: 0.2.0`.
 
 ---
+
+### Public flip at v0.2 (decision 2, resolved 2026-12-09)
+
+Quiet: no announcement (Show HN at v1.0). Preconditions, in order:
+
+1. `v0.2.0` tagged; the demo clip embedded in the README.
+2. `scripts/scrub_check.sh --history` passes: no author references or secrets in any blob or commit message of any
+   commit, only noreply commit emails; gitleaks over the full history passes in CI.
+3. The maintainer runs a final manual scrub, then flips visibility.
+4. GitHub description includes "video pipeline" (decision 1), for example "Rushes: an open, agent-first video
+   pipeline that turns raw takes into finished videos". Topics: video-editing, ffmpeg, video-pipeline, agents.
+
+The trademark search (decision 1) happens before the v1.0 launch, not before this flip.
 
 ## Milestone v0.3: formats
 
@@ -715,6 +728,20 @@ gives structured feedback and signs off cut, look and package before the expensi
 | R4 partial re-runs | applying feedback re-runs only the affected stages via stage fingerprints and the range cache | moving one graphic re-runs graphics + compose only; rejecting one cut re-runs cut and downstream, matte ranges served from cache |
 | R5 staged sign-off | `rushes signoff cut|look|package` recorded with the approved fingerprints; final render refuses without all three for the current fingerprints (`--no-signoff` overrides) | a change after sign-off invalidates only the sign-offs whose fingerprints changed |
 | R6 local review page | optional `rushes review --serve` (127.0.0.1 only, no network calls) playing the draft beside the decision list, writing `feedback.json` | page binds to loopback only; feedback written equals the CLI schema |
+
+### v0.3 track: desktop app spike (exploration, after the review loop)
+
+Design note: [desktop-app.md](desktop-app.md). Explore a desktop app that is a UI version of Rushes: whether it unlocks
+visual iteration in the review step and lets the creator watch progress while the video is made. Sequenced after
+R1-R4; the engine stays headless and every UI or agent action stays possible via CLI/JSON. The app hosts the
+user's own agent session (single pane of glass) through a provider-neutral `agent` port.
+
+| Task | Deliverable | Acceptance test |
+|---|---|---|
+| D1 progress events | structured per-stage/per-piece event stream (start, progress, preview written, gate, done, error) in the contract, on stdout with `--json` | events validate against the contract schema; a full sample-take run emits start and done for every stage |
+| D1b agent-session adapter | `agent` port with a Claude Code adapter first: the app launches the user's own logged-in CLI (`claude -p`, stream-json, or the Agent SDK as the user's client) with Rushes exposed as tools (MCP server or JSON-over-stdio); never stores or proxies credentials, never shares a subscription; terms check for third-party apps before any public release | a fake agent adapter drives the sample take through the same CLI/JSON surface as a headless run and produces identical files; no credential is read or written by Rushes; terms check recorded |
+| D2 spike prototype | clickable prototype (recommended shape: local web UI from `rushes serve`, 127.0.0.1 only, wrapped in Tauri) on a real public-domain take, with the agent session inside it: live progress, draft + decision list, approve/reject, a note, partial re-run | latency from click to updated draft measured on CPU for a moved graphic, a rejected cut and a profile key change; a full in-app session (agent first pass, two rounds of visual feedback with partial re-runs, sign-off) with time per round; shell install size and memory per OS tried |
+| D3 go / no-go | written decision: shape (thin CLI client, local web UI + Tauri, or native toolkit), packaging per OS, licence check, engine work needed | decision recorded as an ADR; nothing in the UI that the CLI cannot do |
 
 **Definition of done v0.3:** four new formats run end to end on CPU (synthetic takes in CI, public-domain takes in the
 nightly), each with a tutorial or how-to page; zoom and multicam have property tests; no new non-permissive dependency
