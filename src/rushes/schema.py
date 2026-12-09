@@ -237,7 +237,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         "crossfade_ms": (
             F,
             "Length of the equal-power crossfade at each join (ms), audio.joins = crossfade.",
-            {"minimum": 2, "maximum": 100},
+            {"minimum": 2, "maximum": 30},
         ),
         "duck_hold": (
             F,
@@ -544,7 +544,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_pause_floor": (
             F,
             "Voice chain pause-floor gate: room tone in the pauses (10th percentile of frames 120 ms from any word) "
-            "must be at or below this (dBFS).",
+            "must be at or below this (dBFS, per channel: the stereo mix and the delivered master carry the voice centred, "
+            "3 dB under its mono level).",
             {"maximum": 0},
         ),
         "matte_stability": (

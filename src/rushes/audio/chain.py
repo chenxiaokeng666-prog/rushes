@@ -57,6 +57,7 @@ EXPANDER_MAX = 8.0  # dB: the most the expander may take (DESIGN 10.5)
 LEVEL_LOSS = 2.0  # dB: loudness the leveler and peak catcher typically take, made up by the later linear gain
 FLOOR_MARGIN = 1.0  # dB: aim this far under the pause-floor gate
 CENTRE = float(np.sqrt(0.5))  # the mono voice centred in the stereo master: -3 dB per channel, loudness unchanged
+SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
 CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
 
 DEFAULTS: dict = {
@@ -366,7 +367,7 @@ def solve_gain(mix: np.ndarray, sr: int, target: float, tp: float) -> float:
 # ---- music bed and SFX bus --------------------------------------------------------------------------------------------
 
 
-def speech_activity(x: np.ndarray, sr: int, words: Words | None, pad: float = 0.1) -> np.ndarray:
+def speech_activity(x: np.ndarray, sr: int, words: Words | None, pad: float = SPEECH_PAD) -> np.ndarray:
     """Per control block: the voice is speaking (words widened by ``pad``; without words, within 30 dB of loud speech)."""
     step = step_of(sr)
     nb = -(-len(x) // step)
@@ -414,17 +415,18 @@ def _load_stereo(path: Path, sr: int) -> np.ndarray:
     return np.stack([m, m], 1)
 
 
-def music_bed(path: Path, voice: np.ndarray, sr: int, act: np.ndarray, C: dict) -> tuple[np.ndarray, dict]:
+def music_bed(path: Path, voice: np.ndarray, sr: int, act: np.ndarray, C: dict, pad: float = 0.0) -> tuple[np.ndarray, dict]:
     """The bed (stereo, ``(n, 2)``) looped to the voice's length, ``music_duck_db - duck_db`` under the voice, ducked
     ``duck_db`` while it speaks. Pauses shorter than ``duck_hold`` s keep it ducked (``hold_gaps``) before the
-    ``duck_attack`` / ``duck_release`` ballistics, so it never swells in a breath."""
+    ``duck_attack`` / ``duck_release`` ballistics, so it never swells in a breath. ``pad``: how far ``act`` was widened
+    on each side of the words (``speech_activity``), so ``duck_hold`` measures the real pause between words."""
     y = _load_stereo(path, sr)
     y = np.tile(y, (-(-len(voice) // max(1, len(y))), 1))[: len(voice)]
     duck = float(C["duck_db"])
     want = integrated_loudness(voice, sr) - (float(C["music_duck_db"]) - duck)
     g0 = want - integrated_loudness(y, sr)
     hold = float(C.get("duck_hold", 0.0))
-    held = hold_gaps(act, round(hold / STEP_S) - 1)
+    held = hold_gaps(act, round(max(0.0, hold - 2 * pad) / STEP_S) - 1)
     env = ballistics(np.where(held, -duck, 0.0), STEP_S, float(C["duck_attack"]), float(C["duck_release"]))
     g = undb(to_samples(env, len(y), step_of(sr)))
     return (y * np.float32(undb(g0)) * g[:, None]).astype(np.float32), {
@@ -541,7 +543,8 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     S["voice_bus"] = {"gain_db": round(gv, 2), "M_p95": round(vm95, 1)}
     beds = []
     if C["music"]:
-        bed, S["music"] = music_bed(Path(C["music"]).expanduser(), vbus, sr, speech_activity(vbus, sr, words), C)
+        act = speech_activity(vbus, sr, words)
+        bed, S["music"] = music_bed(Path(C["music"]).expanduser(), vbus, sr, act, C, pad=SPEECH_PAD if words else 0.0)
         beds.append(bed)
         steps.append(
             f"music bed {S['music']['file']} (stereo), ducked {S['music']['duck_db']:g} dB under speech, "

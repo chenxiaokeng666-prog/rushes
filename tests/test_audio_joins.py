@@ -83,31 +83,63 @@ def test_fade_mode_dips_to_silence():
     assert min(_min_rms_db(y, j) for j in _join_samples(pieces)) < FLOOR_DB - 20
 
 
-@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(
-    spans=st.lists(st.tuples(st.floats(0.0, 0.6), st.floats(0.004, 0.8)), min_size=1, max_size=6),
-    mode=st.sampled_from(["crossfade", "roomtone", "fade"]),
-)
-def test_every_piece_keeps_its_length(spans, mode):
-    """Output length == the sum of each piece's own sample count, whatever the pieces (tiny, contiguous, at the edges):
-    picture timing is unchanged by the join."""
+def _spans(draw_spans: list[tuple[float, float]], total: float, min_len: float, min_gap: float) -> list[tuple[float, float]]:
+    """Ordered, non-overlapping, non-contiguous source spans from (gap, length) pairs, inside ``total`` seconds."""
+    t, out = 0.0, []
+    for gap, d in draw_spans:
+        a = round(t + max(gap, min_gap if out else 0.0), 4)
+        b = round(a + max(d, min_len), 4)
+        if b > total:
+            break
+        out.append((a, b))
+        t = b
+    return out
+
+
+SPANS = st.lists(st.tuples(st.floats(0.0, 0.5), st.floats(0.0, 0.7)), min_size=1, max_size=6)
+
+
+@settings(max_examples=40, deadline=None, derandomize=True, suppress_health_check=[HealthCheck.too_slow])
+@given(spans=SPANS, mode=st.sampled_from(["crossfade", "roomtone", "fade"]), xf=st.sampled_from([4.0, 10.0, 30.0]))
+def test_outside_the_join_windows_the_source_is_untouched(spans, mode, xf):
+    """Every output sample farther than the join window from a cut (and from the head and tail fades) is the source
+    sample itself; the output has exactly each piece's own sample count."""
     from rushes.stages.audio import splice_pcm
 
     x = _take(4.0)
-    t, sp = 0.0, []
-    for gap, d in spans:
-        a = round(min(t + gap, 3.9), 4)
-        b = round(min(a + d, 4.0), 4)
-        if b - a < 0.002:
-            continue
-        sp.append((a, b))
-        t = b
+    sp = _spans(spans, 4.0, 0.003, 0.002)
     if not sp:
         return
     pieces = _pieces(sp)
-    y = splice_pcm(x, SR, pieces, mode=mode, crossfade_ms=10, fade_ms=30)
-    assert len(y) == sum(round(p["src1"] * SR) - round(p["src0"] * SR) for p in pieces)
-    assert np.isfinite(y).all() and np.abs(y).max() <= np.abs(x).max() * 1.5 + 1e-6
+    y = splice_pcm(x, SR, pieces, mode=mode, crossfade_ms=xf, fade_ms=30)
+    ref = np.concatenate([x[round(a * SR) : round(b * SR)] for a, b in sp])
+    assert len(y) == len(ref)
+    w = round(max(xf, 30.0) / 1000 * SR)  # the widest window any mode touches around a cut (fade_ms 30 or 2 handles)
+    keep = np.ones(len(y), bool)
+    keep[:w] = keep[len(y) - w :] = False
+    for j in _join_samples(pieces):
+        keep[max(0, j - w) : j + w] = False
+    np.testing.assert_array_equal(y[keep], ref[keep])
+
+
+@settings(max_examples=30, deadline=None, derandomize=True, suppress_health_check=[HealthCheck.too_slow])
+@given(spans=SPANS)
+def test_crossfade_keeps_noise_power_constant(spans):
+    """On uncorrelated noise the equal-power crossfade keeps the power across every join within +-1 dB."""
+    from rushes.stages.audio import splice_pcm
+
+    rng = np.random.default_rng(5)
+    x = (rng.standard_normal(4 * SR) * 0.05).astype(np.float32)
+    sp = _spans(spans, 4.0, 0.1, 0.01)
+    if len(sp) < 2:
+        return
+    pieces = _pieces(sp)
+    y = splice_pcm(x, SR, pieces, mode="crossfade", crossfade_ms=20, fade_ms=30)
+    h = round(0.01 * SR)
+    p0 = float((x.astype(np.float64) ** 2).mean())
+    for j in _join_samples(pieces):
+        pj = float((y[j - h : j + h].astype(np.float64) ** 2).mean())
+        assert abs(10 * np.log10(pj / p0)) <= 1.0, (j, 10 * np.log10(pj / p0))
 
 
 def test_contiguous_pieces_pass_through():
@@ -120,6 +152,20 @@ def test_contiguous_pieces_pass_through():
     a, b = round(1.0 * SR), round(2.25 * SR)
     mid = slice(round(0.05 * SR), len(y) - round(0.05 * SR))
     np.testing.assert_array_equal(y[mid], x[a:b][mid])
+
+
+def test_join_without_a_handle_fades_instead_of_butt_splicing():
+    """A piece that starts at the source's first sample has no handle before it: that join gets short in-piece fades
+    (no step), not a hard cut between unrelated samples."""
+    from rushes.stages.audio import splice_pcm
+
+    t = np.arange(2 * SR) / SR
+    x = (0.5 * np.sin(2 * np.pi * 220 * t) + 0.3).astype(np.float32)  # DC offset: a butt splice would step
+    pieces = _pieces([(1.0, 1.5), (0.0, 0.5)])
+    y = splice_pcm(x, SR, pieces, mode="crossfade", crossfade_ms=10, fade_ms=30)
+    j = _join_samples(pieces)[0]
+    assert abs(y[j - 1]) < 0.01 and abs(y[j]) < 0.01
+    assert np.abs(np.diff(y[j - 480 : j + 480])).max() < 0.05
 
 
 def test_tiny_pieces_clamp_the_crossfade():
@@ -234,13 +280,26 @@ def _rms_db_series(y: np.ndarray, win: int = round(0.05 * SR)) -> np.ndarray:
     return 20 * np.log10(np.sqrt((y[:k].astype(np.float64).reshape(-1, win) ** 2).mean(1)) + 1e-12)
 
 
-def test_hold_gaps_fills_only_short_gaps():
+@settings(max_examples=200, deadline=None)
+@given(act=st.lists(st.booleans(), max_size=60), max_gap=st.integers(-1, 12))
+def test_hold_gaps_properties(act, max_gap):
+    """A superset of the input; it fills exactly the inner inactive runs of at most ``max_gap`` blocks (whole runs);
+    the edges are untouched."""
     from rushes.audio.chain import hold_gaps
 
-    act = np.array([0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0], bool)
-    out = hold_gaps(act, 3)
-    assert out.tolist() == [0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0]  # the 2-block gap held; the 5-block gap and the edges not
-    assert hold_gaps(act, 0).tolist() == act.tolist()
+    a = np.array(act, bool)
+    out = hold_gaps(a, max_gap)
+    assert out.shape == a.shape and (out | a).tolist() == out.tolist()  # superset
+    on = np.flatnonzero(a)
+    if not on.size:
+        assert out.tolist() == a.tolist()
+        return
+    assert not out[: on[0]].any() and not out[on[-1] + 1 :].any()  # edges untouched
+    for i in range(len(on) - 1):
+        gap = slice(on[i] + 1, on[i + 1])
+        n = on[i + 1] - on[i] - 1
+        if n:
+            assert out[gap].all() == (0 < n <= max_gap) and out[gap].any() == out[gap].all()
 
 
 def test_duck_holds_through_a_short_gap_and_releases_in_a_long_one(tmp_path):
@@ -257,6 +316,21 @@ def test_duck_holds_through_a_short_gap_and_releases_in_a_long_one(tmp_path):
     assert lv[(t > 2.0) & (t < 2.6)].max() <= ducked + 1.0, "the duck released inside a 0.6 s pause"
     assert lv[(t > 6.0) & (t < 6.9)].min() >= ducked + 8.0, "a long pause must still let the bed up"
     assert info["duck_hold"] == 1.2
+
+
+def test_duck_hold_measures_the_real_gap_between_words(tmp_path):
+    """Through finish's padded speech mask, 1.2 s means a 1.2 s pause between words: 1.1 s held, 1.3 s released (the
+    padded mask alone would hold it, its gap being 0.2 s shorter)."""
+    from rushes.audio.chain import DEFAULTS, SPEECH_PAD, music_bed, speech_activity
+
+    voice, words = _voice_with_gaps([(2.0, 3.1), (5.0, 6.3)], dur=8.0)
+    act = speech_activity(voice, SR, words)
+    bed, _ = music_bed(_bed_file(tmp_path), voice, SR, act, {**DEFAULTS, "duck_hold": 1.2}, pad=SPEECH_PAD)
+    lv = _rms_db_series(bed)
+    t = (np.arange(len(lv)) + 0.5) * 0.05
+    ducked = np.median(lv[(t > 1.0) & (t < 1.9)])
+    assert lv[(t > 2.0) & (t < 3.1)].max() <= ducked + 1.0, "a 1.1 s pause must stay ducked"
+    assert lv[(t > 5.6) & (t < 6.2)].max() >= ducked + 6.0, "a 1.3 s pause must release"
 
 
 def test_without_hold_the_bed_swells_in_the_short_gap(tmp_path):

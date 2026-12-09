@@ -6,7 +6,7 @@
 
 Cuts the master audio to the edit list, finishes the voice, optionally mixes a ducked music bed and placed sound effects, and brings the result to a loudness target under a true-peak ceiling. It then measures the output and applies the gates. The result is `work/mix.wav`, which `render` muxes into the master with the one AAC encode.
 
-**Joins** (`audio.joins`, both chains). `crossfade` (default): at every join between pieces that do not touch in the source, the outgoing piece runs on into its handle and the incoming one starts early in its own. They overlap for `audio.crossfade_ms` (10 ms) around the cut with equal-power (quarter-sine) gains. The room tone on the two sides is uncorrelated, so its power stays constant: a cut never drops to digital silence. Every piece keeps exactly its own sample count, so picture timing and the frame-count and A/V gates do not move. Handles clamp to a third of each piece, and pieces that touch in the source pass through untouched. `roomtone`: the `cut.fade_ms` fades, with the take's own room tone laid under each fade at the complementary power. The room tone is the quietest pause frames, at least 120 ms from any word, joined by sine-window overlap-add (`rushes.audio.chain.room_tone`). `fade`: the v0.1 fades to and from silence. The head and tail of the edit fade from and to silence in every mode.
+**Joins** (`audio.joins`, both chains). `crossfade` (default): at every join between pieces that do not touch in the source, the outgoing piece runs on into its handle and the incoming one starts early in its own. They overlap for `audio.crossfade_ms` (10 ms) around the cut with equal-power (quarter-sine) gains. The room tone on the two sides is uncorrelated, so its power stays constant: a cut never drops to digital silence. Every piece keeps exactly its own sample count, so picture timing and the frame-count and A/V gates do not move. Handles clamp to a third of each piece, and pieces that touch in the source pass through untouched. Where no handle fits (a piece at the very start or end of the source), that join gets short in-piece fades instead of a butt splice. `roomtone`: the `cut.fade_ms` fades, with the take's own room tone laid under each fade at the complementary power. The room tone is the quietest pause frames, at least 120 ms from any word, joined by sine-window overlap-add (`rushes.audio.chain.room_tone`). `fade`: the v0.1 fades to and from silence. The head and tail of the edit fade from and to silence in every mode.
 
 Two chains, picked by `audio.chain`:
 
@@ -22,13 +22,13 @@ Two chains, picked by `audio.chain`:
 8. Leveler (`audio.compress`): a slow RMS 2:1 at the working level (20 ms attack, 300 ms release, soft knee).
 9. Peak catcher: a look-ahead limiter set so that peaks end 14 dB over the loudness that is left. Never more than the ceiling allows.
 10. Linear gain to `audio.target_lufs` (no dynamic loudness normalisation, so nothing pumps).
-11. Music bed (`audio.music`, kept stereo; a mono file goes on both channels): looped to length, sitting `music_duck_db - duck_db` under the voice. It ducks another `duck_db` while the voice speaks, using the words as the speech mask. Pauses shorter than `duck_hold` (1.2 s) are held ducked, so the bed does not swell in every breath; it rises only in real gaps. Then the `duck_attack` and `duck_release` ballistics.
+11. Music bed (`audio.music`, kept stereo; a mono file goes on both channels): looped to length, sitting `music_duck_db - duck_db` under the voice. It ducks another `duck_db` while the voice speaks, using the words as the speech mask. Pauses between words shorter than `duck_hold` (1.2 s, measured between the words, not the padded speech mask) are held ducked, so the bed does not swell in every breath; it rises only in real gaps. Then the `duck_attack` and `duck_release` ballistics.
 12. SFX bus: each event is measured on its own (max momentary loudness) and placed a set distance under the voice's 95th-percentile momentary loudness.
 13. Master: a stereo bus, with the mono voice and SFX centred at -3 dB per channel (the same pan law ffmpeg uses, so loudness is unchanged) and the beds as they are. Then a linear gain solved with the limiter in the loop, so it lands within 0.05 LU of the target, then a linked 4x-oversampled look-ahead true-peak limiter at `audio.true_peak` - 0.1 dB as a safety that should rarely act.
 
 Loudness is measured with ITU-R BS.1770-4 in numpy and checked against pyloudnorm in the tests.
 
-**`simple`**: the v0.1 chain, unchanged except for timing. Its afftdn and trim-limiter latencies are now taken back, so the audio stays on the picture. It runs high-pass, denoise (only when the room tone needs it), the optional ffmpeg de-esser (`audio.deess`), a gentle 2:1 leveller, an optional music bed with sidechain ducking, two-pass loudness normalisation, measurement, and one linear trim if the loudness is still off.
+**`simple`**: the v0.1 chain, unchanged except for timing. Its afftdn and trim-limiter latencies are now taken back, so the audio stays on the picture. It runs high-pass, denoise (only when the room tone needs it), the optional ffmpeg de-esser (`audio.deess`), a gentle 2:1 leveller, an optional music bed with sidechain ducking, two-pass loudness normalisation, measurement, and one linear trim if the loudness is still off. Its output is then centred in stereo (-3 dB per channel, loudness kept) and measured there, so its levels are per channel like qa's. Its music bed is the v0.1 sidechain duck: mono, no hold. The stereo bed and the duck hold (PF8) need `audio.chain = "voice"`.
 
 ## Gates
 
@@ -89,7 +89,7 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 | `audio.target_lufs` | `"platform"` | Integrated loudness of the master (LUFS); `platform` = the platform file's (youtube: -14). |
 | `audio.true_peak` | `-1.5` | True-peak ceiling of the mix (dBTP), under the delivered ceiling. |
 | `audio.joins` | `"crossfade"` | `crossfade`, `roomtone` or `fade` (v0.1): how pieces join. |
-| `audio.crossfade_ms` | `10.0` | Equal-power crossfade length at each join (ms). |
+| `audio.crossfade_ms` | `10.0` | Equal-power crossfade length at each join (ms, 2-30). |
 | `audio.highpass` | `70.0` | High-pass filter in Hz for rumble; 0 is off. |
 | `audio.chain` | `"voice"` | `voice` (measured finish chain) or `simple` (v0.1). |
 | `audio.denoise` | `"auto"` | `auto`, `off`, `deepfilternet` or `afftdn`. |
@@ -115,7 +115,7 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 ## Inputs and outputs
 
 - Input: `work/voice.wav`, `work/edl.json`, and `work/words.json` if present (used to measure room tone in pauses).
-- `work/mix.wav`: the finished audio, 48 kHz; stereo from the voice chain (voice centred), mono from the simple chain. `render` delivers stereo AAC (`-ac 2`, `render.audio_bitrate` 384k); a mono mix is upmixed at -3 dB per channel, so its loudness is kept.
+- `work/mix.wav`: the finished audio, 48 kHz; stereo, the voice centred at -3 dB per channel (both chains). `render` delivers stereo AAC (`-ac 2`, `render.audio_bitrate` 384k); any mono audio is upmixed at -3 dB per channel, so its loudness is kept.
 - `work/audio.json`: measurements before and after (integrated loudness, true peak, loudness range, crest, crest999, window crest, band balance, room-tone floor, clipped samples), every chain stage's numbers (`stages`), the master limiter's share of time in gain reduction (`limiter_share`), the steps applied, and the gate results.
 - Intermediate files: `work/voice_edit.wav`; voice chain: `work/voice_bus.wav`, `work/fx_bus.wav`; simple chain: `work/voice_clean.wav`, `work/voice_music.wav`.
 

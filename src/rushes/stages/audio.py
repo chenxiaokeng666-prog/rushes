@@ -109,9 +109,14 @@ def splice_pcm(
         if a1 == b0:
             continue  # contiguous in the source: already continuous
         hj = min(h, lens[i] // 3, lens[i + 1] // 3, a1, len(x) - b0)
-        if hj <= 0:
-            continue
         j = int(offs[i + 1])
+        if hj <= 0:  # no handle on one side (the source's edge): short in-piece fades rather than a butt splice
+            fo, fi = min(2 * h, lens[i] // 3), min(2 * h, lens[i + 1] // 3)
+            if fo > 0:
+                y[j - fo : j] *= _ramp(fo, False)
+            if fi > 0:
+                y[j : j + fi] *= _ramp(fi, True)
+            continue
         th = (np.arange(2 * hj) + 0.5) / (2 * hj) * (np.pi / 2)
         y[j - hj : j + hj] = x[b0 - hj : b0 + hj] * np.cos(th) + x[a1 - hj : a1 + hj] * np.sin(th)
     head = min(2 * h, lens[0] // 3)
@@ -129,7 +134,7 @@ def splice(
     fade_ms: int,
     dst: Path,
     *,
-    joins: str = "fade",
+    joins: str = "crossfade",
     crossfade_ms: float = 10.0,
     words: list[tuple[float, float]] | None = None,
 ) -> None:
@@ -221,6 +226,16 @@ def _align(ref: Path, out: Path) -> None:
     lag = max(0, lag_samples(x, y, sr, max_lag=_MAX_LAG, both=False))
     y = y[lag : lag + len(x)]
     sf.write(str(out), np.pad(y, [(0, len(x) - len(y))] + [(0, 0)] * (y.ndim - 1)), sr, subtype="FLOAT")
+
+
+def _centre(path: Path) -> None:
+    """A mono file -> stereo with the signal centred at -3 dB per channel (ffmpeg's mono -> stereo pan law: integrated
+    loudness unchanged), in place. Stereo files are left alone."""
+    import soundfile as sf  # noqa: PLC0415
+
+    x, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    if x.shape[1] == 1:
+        sf.write(str(path), np.repeat(x * np.float32(voice_chain.CENTRE), 2, 1), sr, subtype="FLOAT")
 
 
 def _buses(voice: Path, ctx: Ctx) -> None:
@@ -437,6 +452,9 @@ def audio(ctx: Ctx) -> None:
         tmp.replace(ctx.w("mix.wav"))
         fin = measure(ctx.w("mix.wav"), words)
         rep["steps"].append(f"linear trim {g:+.2f} dB")
+    _centre(ctx.w("mix.wav"))  # stereo like the voice chain and the delivery, so every level here is per channel, as qa's
+    fin = measure(ctx.w("mix.wav"), words)
+    rep["steps"].append("stereo, centred (-3 dB per channel, loudness kept)")
     tol, tpmax = float(ctx.p("qa.loudness_tolerance", 1.0)), float(ctx.p("qa.max_true_peak", -1.0))
     rep["out"] = fin
     rep["gates"] = {

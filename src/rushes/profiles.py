@@ -22,6 +22,7 @@ from typing import Any
 import jsonschema
 
 from .schema import BRAND, SPEC, TOP, json_schema
+from .util import log
 
 DATA = Path(__file__).resolve().parent / "data"
 BUILTIN = DATA / "profiles"
@@ -204,31 +205,38 @@ def load(
             if validate_it:
                 raise
             prof.platforms[plat] = {"error": str(e)}
-    _from_platform(prof, extra, validate_it)
+    _from_platform(prof, extra)
     return prof
 
 
-# Profile keys that may say "platform": the value comes from the first listed platform file that gives the field.
+# Profile keys that may say "platform": the value comes from the platform that sets the loudness (the first listed one
+# that gives loudness_reference_lufs), so the LUFS target and the true-peak gate always come from the same file.
 PLATFORM_KEYS = {"audio.target_lufs": "loudness_reference_lufs", "qa.max_true_peak": "true_peak_dbtp"}
+# when no listed platform gives the field: speech-friendly long-form defaults, with a WARNING naming the fix
+PLATFORM_FALLBACK = {"audio.target_lufs": -16.0, "qa.max_true_peak": -1.0}
 
 
-def _from_platform(prof: Profile, extra: list[str] | None, strict: bool) -> None:
-    """Resolve ``"platform"`` values at load, so stages, qa and the cache keys only ever see numbers and ``explain``
-    names the platform file as the source."""
+def _from_platform(prof: Profile, extra: list[str] | None) -> None:
+    """Resolve ``"platform"`` values at load (strict or not), so stages, qa and the cache keys only ever see numbers and
+    ``explain`` names the source. Both keys come from the first listed platform that gives ``loudness_reference_lufs``;
+    a field that platform lacks (or no such platform at all) falls back to ``PLATFORM_FALLBACK`` with a WARNING."""
+    num = lambda v: isinstance(v, int | float) and not isinstance(v, bool)  # noqa: E731
+    hit = next((n for n, d in prof.platforms.items() if num(d.get("loudness_reference_lufs"))), None)
     for key, field_ in PLATFORM_KEYS.items():
         if prof.values.get(key) != "platform":
             continue
-        hit = next((n for n, d in prof.platforms.items() if isinstance(d.get(field_), int | float)), None)
-        if hit is None:
-            if strict:
-                names = ", ".join(prof.platforms) or "none"
-                raise ProfileError(
-                    f'{key} = "platform" (from {prof.source.get(key, "?")}), but no listed platform ({names}) gives '
-                    f"{field_}: set {key} to a number in the profile, or list a platform that has it"
-                )
+        if hit is not None and num(prof.platforms[hit].get(field_)):
+            prof.values[key] = float(prof.platforms[hit][field_])
+            prof.source[key] = str(find(hit, extra, sub="platforms"))
             continue
-        prof.values[key] = float(prof.platforms[hit][field_])
-        prof.source[key] = str(find(hit, extra, sub="platforms"))
+        fb = PLATFORM_FALLBACK[key]
+        where = f"platform {hit}" if hit else "no listed platform (" + (", ".join(prof.platforms) or "none") + ")"
+        log(
+            f'WARNING: profile {prof.name}: {key} = "platform", but {where} gives {field_}; using {fb:g}. '
+            f"Set {key} to a number in the profile to choose it."
+        )
+        prof.values[key] = fb
+        prof.source[key] = f"default ({field_} not given by any listed platform)"
 
 
 def _find_in(name: str, dirs: list[Path]) -> Path:
