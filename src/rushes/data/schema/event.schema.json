@@ -22,6 +22,8 @@
         "progress",
         "preview",
         "gate",
+        "considering",
+        "decided",
         "done",
         "error",
         "run_end"
@@ -115,7 +117,7 @@
     },
     "message": {
       "type": "string",
-      "description": "progress: short human text; error / run_end (could not start): what went wrong."
+      "description": "progress: short human text; considering / decided: what is being decided; error / run_end (could not start): what went wrong."
     },
     "path": {
       "type": "string",
@@ -165,6 +167,45 @@
         "null"
       ],
       "description": "run_end: the stage that failed, null when ok."
+    },
+    "candidates": {
+      "type": "array",
+      "description": "considering / decided: the options under evaluation (stage-defined objects or values)."
+    },
+    "criteria": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "considering / decided: what the options are judged on."
+    },
+    "scores": {
+      "type": "array",
+      "description": "considering / decided: a score or evidence per candidate, in candidate order."
+    },
+    "chosen": {
+      "description": "decided: the chosen option (null when every candidate was rejected)."
+    },
+    "reason": {
+      "type": "string",
+      "description": "decided: why, in one line."
+    },
+    "rejected": {
+      "type": "array",
+      "description": "decided: the options not taken."
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "decided: 0-1."
+    },
+    "decision_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "decided: the R2 decision id (rushes.decision-id/1, e.g. move:0123456789), reversible; null when nothing was placed."
     }
   },
   "additionalProperties": false,
@@ -395,6 +436,54 @@
               "stage_failed",
               "usage"
             ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "considering"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "candidates"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "decided"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "reason"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
           }
         }
       }

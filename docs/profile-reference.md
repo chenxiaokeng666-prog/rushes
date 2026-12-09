@@ -195,6 +195,15 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `min_gap` | number | 0.. | Seconds at least between two link cards (a mention too soon waits for the next one). |
 | `hold` | number | 0.5..60 | Seconds a card stays, clamped to its template's hold window. |
 
+## [moves]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `style` | string | `subtle`, `energetic`, `off` | moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min and max_upscale. |
+| `max_per_min` | number | 0..30 | moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow the cut). 0 = the style's preset (subtle 3, energetic 8). |
+| `max_upscale` | number | 0..2 | moves: the largest effective upscale (scale / source pixels per output pixel) a move may add past the source resolution; qa fails above it. 0 = the style's preset (subtle 1.10, energetic 1.15). A 4K source on a 1080p master has 2x headroom, so its moves stay lossless. |
+| `over_headroom` | string | `cap`, `warn` | moves: cap (scale at most headroom x max_upscale) or warn (keep the planned scale; qa reports the upscale and fails above max_upscale). |
+
 ## [camoverlay]
 
 | Key | Type | Allowed | What it does |

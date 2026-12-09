@@ -5,7 +5,7 @@ Stages run in layers, most fundamental first, and nothing is derived from a mast
   1 source   ingest -> analyze (face track, screen activity)
   2 words    transcribe -> retakes -> plan -> cut (EDL, validated)
   3 safety   scan (secrets / personal data on what is kept) before any pixels are finished
-  4 picture  picture -> audio -> matte -> skin -> bokeh -> camoverlay -> graphics -> captions -> render (the master)
+  4 picture  picture -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> render (the master)
   5 gate     qa (deterministic gates on the master)
   6 derived  package -> thumbnails -> shorts        (publish is a separate, explicit command)
 
@@ -49,6 +49,7 @@ STAGE_NAMES = [
     "matte",
     "skin",
     "bokeh",
+    "moves",
     "camoverlay",
     "graphics",
     "captions",
@@ -71,6 +72,7 @@ LAYERS = {
     "matte": "picture",
     "skin": "picture",
     "bokeh": "picture",
+    "moves": "picture",
     "camoverlay": "picture",
     "graphics": "picture",
     "captions": "picture",
@@ -93,6 +95,7 @@ MODULES = {
     "matte": "matte",
     "skin": "skin",
     "bokeh": "bokeh",
+    "moves": "moves",
     "camoverlay": "camoverlay",
     "graphics": "graphics",
     "captions": "captions",

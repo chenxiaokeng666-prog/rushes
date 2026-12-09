@@ -1,0 +1,108 @@
+"""The moves stage: work/moves.json, agent-mind events, profile defaults, keys with moves off."""
+
+import io
+import json
+
+import pytest
+
+from rushes.artifacts import read_artifact, write_artifact
+from rushes.events import Events, check_sequence
+from rushes.pipeline import Ctx, cache_key, load_stages, run_stage
+from rushes.profiles import load
+
+from .test_moves import face_track, make_pieces, words_for
+
+
+def _run_folder(tmp_path, overrides=(), profile="talking-head", src=(1920, 1080)):
+    take = tmp_path / "take"
+    take.mkdir(exist_ok=True)
+    prof = load(profile, hardware="cpu", overrides=["render.width=1920", "render.height=1080", *overrides])
+    ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
+    pieces = make_pieces([12.0, 3.0, 3.0, 4.0, 3.0])
+    ing = {"main": str(take / "main.mp4"), "duration": 40.0, "fps": 30.0, "offsets": {}, "width": src[0], "height": src[1]}
+    ing |= {"codec": "h264", "rotation": 0, "audio_streams": 1, "audio_file": None, "warnings": []}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    edl = {"engine": "words", "fps": 30.0, "out_fps": 30.0, "source": ing["main"], "pieces": pieces}
+    edl |= {"runtime": pieces[-1]["out1"], "chapters": [], "cut_sentences": [], "kept_sentences": list(range(5))}
+    edl |= {"source_duration": 40.0, "reject": [], "warnings": []}
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    faces = face_track(pieces)
+    rush = {"rush": "main.mp4", "offset": 0.0, "samples": len(faces), "face_engine": "face/fake", "face_reason": None}
+    rush |= {"faces": faces, "activity": [], "scenes": []}
+    rush["face_stats"] = {"samples": len(faces), "found": 1.0, "present": 1.0, "median_box": faces[0]["box"]}
+    rush["frontal"] = {"share": 1.0, "of_faces": 1.0, "yaw_max": 0.35, "pitch_max": 0.5}
+    an = {"fps": 2.0, "width": 480, "rushes": {"main": rush}}
+    write_artifact(ctx.w("analysis.json"), "analysis", an)
+    write_artifact(ctx.w("words.json"), "words", words_for(pieces, first={1: "never"}))
+    write_artifact(
+        ctx.w("picture.json"), "picture", {"layout": "single", "fit": "crop", "pre": [], "width": 1920, "height": 1080}
+    )
+    return ctx
+
+
+def _events(ctx):
+    buf = io.StringIO()
+    ctx.events = Events(sinks=[buf], throttle_s=0.0, work_file=False)
+    ctx.events.start_run(ctx.outdir, ["moves"], take=str(ctx.take), profile="t")
+    assert run_stage(ctx, load_stages()["moves"])
+    ctx.events.end_run(True, None)
+    evs = [json.loads(x) for x in buf.getvalue().splitlines()]
+    assert check_sequence(evs) == []
+    return evs
+
+
+@pytest.fixture(autouse=True)
+def _validate(monkeypatch):
+    monkeypatch.setenv("RUSHES_VALIDATE_ARTIFACTS", "1")  # artifacts and events checked against their schemas
+
+
+def test_stage_writes_moves_and_agent_mind_events(tmp_path):
+    ctx = _run_folder(tmp_path)
+    evs = _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    assert doc["style"] == "subtle" and doc["moves"]
+    kinds = {m["kind"] for m in doc["moves"]}
+    assert {"push-in", "punch-in"} <= kinds
+    cons = [e for e in evs if e["type"] == "considering"]
+    dec = [e for e in evs if e["type"] == "decided"]
+    assert len(cons) == len(dec) >= len(doc["moves"])
+    assert {e["decision_id"] for e in dec if e.get("decision_id")} == {m["id"] for m in doc["moves"]}
+    for e in dec:
+        assert e["reason"] and "confidence" in e
+    for e in cons:
+        assert e["candidates"] and e["criteria"]
+
+
+def test_off_writes_no_moves_and_no_decisions(tmp_path):
+    ctx = _run_folder(tmp_path, ["moves.style=off"])
+    evs = _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    assert doc["moves"] == [] and doc["cuts"] == []
+    assert not [e for e in evs if e["type"] in ("considering", "decided")]
+
+
+def test_profile_defaults():
+    assert load("talking-head").get("moves.style") == "subtle"
+    assert load("screen-tutorial").get("moves.style") == "subtle"
+    assert load("short-vertical").get("moves.style") == "energetic"
+    assert load("gameplay").get("moves.style") == "off"
+    assert load("base").get("moves.over_headroom") == "cap"
+
+
+def test_no_other_stage_reads_a_moves_key():
+    for name, st in load_stages().items():
+        if name != "moves":
+            assert not any(r == "moves" or r.startswith("moves.") for r in st.reads), name
+
+
+def test_moves_keys_change_no_other_stage_key(tmp_path):
+    """Changing any moves key re-keys only the moves stage before render (render and qa key on moves.json)."""
+    stages = load_stages()
+    a = _run_folder(tmp_path, ["moves.style=off"])
+    over = ["render.width=1920", "render.height=1080", "moves.style=energetic", "moves.max_per_min=5"]
+    prof = load("talking-head", hardware="cpu", overrides=[*over, "moves.over_headroom=warn", "moves.max_upscale=1.2"])
+    b = Ctx(take=a.take, outdir=a.outdir, profile=prof)  # the same run folder, other moves keys
+    upstream = [n for n in stages if n not in ("moves", "render", "qa", "package", "thumbnails", "shorts")]
+    for n in upstream:
+        assert cache_key(a, stages[n]) == cache_key(b, stages[n]), n
+    assert cache_key(a, stages["moves"]) != cache_key(b, stages["moves"])

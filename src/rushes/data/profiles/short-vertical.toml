@@ -2,7 +2,7 @@
 description = "Vertical short-form video (9:16), punchy pacing, word-highlight captions"
 extends = "talking-head"
 platforms = ["shorts", "tiktok", "reels"]
-changelog = ["0.1: initial built-in profile"]
+changelog = ["0.1: initial built-in profile", "0.3: energetic camera moves (moves.style)"]
 
 [cut]
 max_pause = 0.45
@@ -34,3 +34,6 @@ count = 1
 
 [shorts]
 count = 0
+
+[moves]
+style = "energetic"         # vertical pacing: bigger punch-ins, more pushes (the 9:16 crop of 16:9 has headroom)

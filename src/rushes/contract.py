@@ -149,6 +149,8 @@ _EVENT_MEANING = {
     "progress": "`fraction`, `piece` of `pieces`, `frames`, `fps`, `eta_s`, `message` (each when known)",
     "preview": "a file to look at: `path` (relative to the run folder), `kind` (image / video), `piece`",
     "gate": "one quality gate: `gate`, `ok`, `warn_only`",
+    "considering": "agent mind: options a stage weighs: `message`, `candidates`, `criteria`, `scores`",
+    "decided": "agent mind: the choice: `message`, `reason`, `chosen`, `rejected`, `confidence`, `decision_id` (R2 id)",
     "done": "terminal: `secs`, `cache` (`hit`, `miss` or `skip`)",
     "error": "terminal: `kind` (an error kind above), `message`, `fix`, `secs`",
     "run_end": "`ok`, `failed` (the stage, or null), `secs`; a run that could not start (`locked`): `kind`, `message`, `fix`",
