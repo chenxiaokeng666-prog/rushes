@@ -582,3 +582,21 @@ def test_release_models_clears_the_birefnet_session():
         assert _session.cache_info().currsize == 1
         release_models()
         assert _session.cache_info().currsize == 0
+
+
+@pytest.mark.parametrize(("backend", "low"), [("cpu", True), ("cuda", False), ("rocm", False), ("directml", False)])
+def test_birefnet_low_memory_session_only_on_cpu(backend, low):
+    # low-memory options save RAM on CPU but cost about 2.3x per inference on CUDA (540 vs 230 ms); a remote worker
+    # runs the same engine with its local GPU backend, so it gets the GPU rule too
+    from rushes.engines.matte_birefnet import _session
+
+    seen = {}
+    _session.cache_clear()
+    with pytest.MonkeyPatch.context() as mp:
+        from rushes import hardware
+
+        mp.setattr(hardware, "ort_session", lambda model, providers, **k: seen.update(providers=providers, **k))
+        _session("m.onnx", backend)
+    _session.cache_clear()
+    assert seen["providers"] == [backend]
+    assert seen["low_memory"] is low
