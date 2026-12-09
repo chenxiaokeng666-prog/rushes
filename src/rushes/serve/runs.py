@@ -23,6 +23,7 @@ from ..cache import RunLock
 from ..contract import RushesError
 
 KILL_GRACE_S = 5.0
+KEEP_ENDED = 50  # ended runs kept for GET /api/runs; older ones are dropped and their logs closed
 LIVE = ("running", "paused")
 
 
@@ -44,6 +45,10 @@ class Run:
     log: Any = None  # the run's stderr: an unnamed temporary file (a pipe nobody reads could stall the run)
     cancelled: bool = False
     done: threading.Event = field(default_factory=threading.Event)
+    # Signals and state changes happen under ``lock``. ``exited`` is set (under the lock) once the process has exited
+    # but before it is reaped, so its pid and process group cannot have been reused while ``exited`` is false.
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    exited: bool = False
 
     def view(self) -> dict:
         return {
@@ -128,6 +133,7 @@ class Runs:
             if w_fd is not None:
                 os.close(w_fd)
             self._runs[run.run_id] = run
+            self._prune()
         out: list[bytes] = []
         readers = [threading.Thread(target=lambda: out.append(run.proc.stdout.read()), daemon=True)]
         if r_fd is not None:
@@ -136,6 +142,13 @@ class Runs:
             t.start()
         threading.Thread(target=self._wait, args=(run, readers, out), daemon=True).start()
         return run
+
+    def _prune(self) -> None:
+        ended = sorted((r for r in self._runs.values() if r.done.is_set()), key=lambda r: r.started)
+        for r in ended[: max(0, len(ended) - KEEP_ENDED)]:
+            del self._runs[r.run_id]
+            if r.log is not None:
+                r.log.close()
 
     def _events(self, run: Run, fd: int) -> None:
         with open(fd, encoding="utf-8", errors="replace") as f:
@@ -149,6 +162,13 @@ class Runs:
                 run.last_event = ev
 
     def _wait(self, run: Run, readers: list[threading.Thread], out: list[bytes]) -> None:
+        if hasattr(os, "waitid"):  # wait for the exit without reaping: the pid stays ours until `exited` is set
+            try:
+                os.waitid(os.P_PID, run.proc.pid, os.WEXITED | os.WNOWAIT)
+            except ChildProcessError:
+                pass
+        with run.lock:
+            run.exited = True
         rc = run.proc.wait()
         for t in readers:
             t.join(timeout=10)
@@ -156,50 +176,58 @@ class Runs:
             run.envelope = json.loads((out[0] if out else b"").decode() or "null")
         except ValueError:
             run.envelope = None
-        run.exit_code, run.ended = rc, time.time()
-        run.state = "cancelled" if run.cancelled else ("done" if rc == 0 else "failed")
-        run.done.set()
+        with run.lock:
+            run.exit_code, run.ended = rc, time.time()
+            run.state = "cancelled" if run.cancelled else ("done" if rc == 0 else "failed")
+            run.done.set()
 
     def _signal(self, run: Run, sig: int) -> None:
+        """Signal the run's process group; the caller holds ``run.lock``. Never after the process exited."""
+        if run.exited:
+            return
         try:
             os.killpg(run.proc.pid, sig)
         except ProcessLookupError:
             pass
 
     def _need_live(self, run: Run, action: str) -> None:
-        if run.state not in LIVE:
+        if run.state not in LIVE or run.exited:
             raise RushesError("locked", f"run {run.run_id} already ended ({run.state}); cannot {action}", fix="start a new run")
 
     def cancel(self, run: Run, grace_s: float = KILL_GRACE_S) -> Run:
-        self._need_live(run, "cancel")
-        run.cancelled = True
-        if os.name != "posix":
-            run.proc.terminate()
-        else:
-            self._signal(run, signal.SIGTERM)
-            if run.state == "paused":
-                self._signal(run, signal.SIGCONT)  # a stopped process cannot handle SIGTERM
+        with run.lock:
+            self._need_live(run, "cancel")
+            run.cancelled = True
+            if os.name != "posix":
+                run.proc.terminate()
+            else:
+                self._signal(run, signal.SIGTERM)
+                if run.state == "paused":
+                    self._signal(run, signal.SIGCONT)  # a stopped process cannot handle SIGTERM
 
-            def kill() -> None:
-                if not run.done.wait(grace_s):
-                    self._signal(run, signal.SIGKILL)
+                def kill() -> None:
+                    if not run.done.wait(grace_s):
+                        with run.lock:
+                            self._signal(run, signal.SIGKILL)
 
-            threading.Thread(target=kill, daemon=True).start()
-        run.state = "cancelled"
+                threading.Thread(target=kill, daemon=True).start()
+            run.state = "cancelled"
         return run
 
     def pause(self, run: Run) -> Run:
-        self._need_live(run, "pause")
         self._posix("pause")
-        self._signal(run, signal.SIGSTOP)
-        run.state = "paused"
+        with run.lock:
+            self._need_live(run, "pause")
+            self._signal(run, signal.SIGSTOP)
+            run.state = "paused"
         return run
 
     def resume(self, run: Run) -> Run:
-        self._need_live(run, "resume")
         self._posix("resume")
-        self._signal(run, signal.SIGCONT)
-        run.state = "running"
+        with run.lock:
+            self._need_live(run, "resume")
+            self._signal(run, signal.SIGCONT)
+            run.state = "running"
         return run
 
     @staticmethod

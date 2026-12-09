@@ -73,7 +73,7 @@ def test_run_argv_and_finish(root, fake, monkeypatch):
     assert v["exit_code"] == 0 and v["envelope"]["ok"] is True and v["events_run"] == "fake-1"
     argv = json.loads(argv_file.read_text())
     assert argv[:4] == ["run", str((root / "take1").resolve()), "--profile", "talking-head"]
-    assert "--from" in argv and "--to" in argv and "--no-signoff" in argv and "cut.max_pause=0.6" in argv
+    assert "--from" in argv and "--to" in argv and "--no-signoff" in argv and "--set=cut.max_pause=0.6" in argv
     assert argv[-2] == "--events" and argv[-3] == "--json"
     assert c.get("/api/runs", headers=AUTH).json()["data"][0]["run_id"] == run["run_id"]
 
@@ -99,7 +99,7 @@ def test_run_409_when_locked(root, fake):
     assert r.status_code == 202
     r2 = c.post("/api/takes/take1/run", json={}, headers=AUTH)  # our own live run holds it
     assert r2.status_code == 409 and r2.json()["error"]["kind"] == "locked"
-    c.post(f"/api/runs/{r.json()['data']['run_id']}/cancel", headers=AUTH)
+    c.post(f"/api/runs/{r.json()['data']['run_id']}/cancel", json={}, headers=AUTH)
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc"), reason="POSIX signals and /proc (Linux)")
@@ -111,7 +111,7 @@ def test_pause_resume_cancel(root, fake):
     run = c.post("/api/takes/take1/run", json={}, headers=AUTH).json()["data"]
     rid, pid = run["run_id"], run["pid"]
     _wait(c, rid, lambda v: v["events_run"] == "fake-1")
-    assert c.post(f"/api/runs/{rid}/pause", headers=AUTH).json()["data"]["state"] == "paused"
+    assert c.post(f"/api/runs/{rid}/pause", json={}, headers=AUTH).json()["data"]["state"] == "paused"
 
     def state():
         with open(f"/proc/{pid}/stat") as f:
@@ -121,16 +121,16 @@ def test_pause_resume_cancel(root, fake):
     while state() != "T" and time.time() - t0 < 5:  # the stop is delivered asynchronously
         time.sleep(0.02)
     assert state() == "T"
-    assert c.post(f"/api/runs/{rid}/resume", headers=AUTH).json()["data"]["state"] == "running"
-    c.post(f"/api/runs/{rid}/pause", headers=AUTH)
-    r = c.post(f"/api/runs/{rid}/cancel", headers=AUTH)  # a paused run is continued so it can take the SIGTERM
+    assert c.post(f"/api/runs/{rid}/resume", json={}, headers=AUTH).json()["data"]["state"] == "running"
+    c.post(f"/api/runs/{rid}/pause", json={}, headers=AUTH)
+    r = c.post(f"/api/runs/{rid}/cancel", json={}, headers=AUTH)  # a paused run is continued so it can take the SIGTERM
     assert r.status_code == 200 and r.json()["data"]["state"] == "cancelled"
     v = _wait(c, rid, lambda v: v["ended"] is not None)
     assert v["state"] == "cancelled" and v["exit_code"] != 0
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
-    assert c.post(f"/api/runs/{rid}/cancel", headers=AUTH).status_code == 409
-    assert c.post(f"/api/runs/{rid}/pause", headers=AUTH).status_code == 409
+    assert c.post(f"/api/runs/{rid}/cancel", json={}, headers=AUTH).status_code == 409
+    assert c.post(f"/api/runs/{rid}/pause", json={}, headers=AUTH).status_code == 409
     assert c.get("/api/runs/nope", headers=AUTH).status_code == 404
 
 
@@ -245,3 +245,78 @@ def test_draft_run_argv(root, fake, monkeypatch):
     _wait(c, r.json()["data"]["run_id"], lambda v: v["state"] == "done")
     argv = json.loads(argv_file.read_text())
     assert argv[argv.index("--tier") + 1] == "draft" and argv[argv.index("--height") + 1] == "720" and "--events" not in argv
+
+
+# ------------------------------------------------------------------------------------------------ fix round 1
+
+
+def test_control_after_exit_never_signals(root, fake, monkeypatch):
+    """Once the process has exited (even before it is reaped and the state flips), pause / resume / cancel refuse and
+    send no signal: the pid and process group may belong to someone else by then."""
+    monkeypatch.setenv("FAKE_SLEEP", "0")
+    c = make_client(root)
+    fake(c)
+    rid = c.post("/api/takes/take1/run", json={}, headers=AUTH).json()["data"]["run_id"]
+    _wait(c, rid, lambda v: v["state"] == "done")
+    run = c.app.state.runs.get(rid)
+    sent = []
+    monkeypatch.setattr("os.killpg", lambda pgid, sig: sent.append(sig))
+    for action in ("pause", "resume", "cancel"):
+        r = c.post(f"/api/runs/{rid}/{action}", json={}, headers=AUTH)
+        assert r.status_code == 409 and r.json()["error"]["kind"] == "locked", action
+    run.state = "running"  # the window the review found: exited, not yet marked done
+    assert run.exited
+    assert c.post(f"/api/runs/{rid}/pause", json={}, headers=AUTH).status_code == 409
+    assert sent == [] and run.state == "running"
+
+
+def test_ended_runs_are_pruned_and_logs_closed(root, fake, monkeypatch):
+    import rushes.serve.runs as R
+
+    monkeypatch.setattr(R, "KEEP_ENDED", 2)
+    monkeypatch.setenv("FAKE_SLEEP", "0")
+    c = make_client(root)
+    fake(c)
+    runs, ids = c.app.state.runs, []
+    for _ in range(4):
+        rid = c.post("/api/takes/take1/run", json={}, headers=AUTH).json()["data"]["run_id"]
+        _wait(c, rid, lambda v: v["state"] == "done")
+        ids.append(rid)
+    first = ids[0]
+    kept = [r["run_id"] for r in c.get("/api/runs", headers=AUTH).json()["data"]]
+    assert first not in kept and ids[-1] in kept and len(kept) <= 3
+    assert runs.get(first) is None
+
+
+def test_ws_connections_capped_per_take(root):
+    from contextlib import ExitStack
+
+    from starlette.websockets import WebSocketDisconnect
+
+    import rushes.serve.app as A
+
+    work = root / "take1" / "_rushes" / "talking-head" / "work"
+    work.mkdir(parents=True)
+    (work / "events.ndjson").write_text(_ev("r1", 0, "run_start", None))
+    c = make_client(root)
+    with ExitStack() as stack:
+        for _ in range(A.WS_PER_TAKE):
+            ws = stack.enter_context(c.websocket_connect("/api/events/take1", headers=WS))
+            ws.receive_text()
+        with pytest.raises(WebSocketDisconnect) as e:
+            with c.websocket_connect("/api/events/take1", headers=WS) as ws:
+                ws.receive_text()
+        assert e.value.code == 1013
+    with c.websocket_connect("/api/events/take1", headers=WS) as ws:  # freed when they close
+        assert json.loads(ws.receive_text())["seq"] == 0
+
+
+def test_ws_drops_a_runaway_line(root, monkeypatch):
+    import rushes.serve.app as A
+
+    monkeypatch.setattr(A, "WS_MAX_LINE", 1000)
+    work = root / "take1" / "_rushes" / "talking-head" / "work"
+    work.mkdir(parents=True)
+    (work / "events.ndjson").write_text(_ev("r1", 0, "run_start", None) + "x" * 5000 + "\n" + _ev("r1", 1))
+    with make_client(root).websocket_connect("/api/events/take1", headers=WS) as ws:
+        assert [json.loads(ws.receive_text())["seq"] for _ in range(2)] == [0, 1]
