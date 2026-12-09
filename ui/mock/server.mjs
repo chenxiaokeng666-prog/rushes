@@ -107,11 +107,13 @@ function listTakes() {
       const profiles = exists(rr) ? fs.readdirSync(rr).filter((p) => fs.statSync(path.join(rr, p)).isDirectory()) : [];
       const videos = fs.readdirSync(dir).filter((f) => /\.(mp4|mov|mkv|m4v)$/i.test(f));
       const mock = exists(path.join(dir, 'mock.json')) ? readJson(path.join(dir, 'mock.json')) : {};
+      if (!videos.length && mock.sources) videos.push(...mock.sources.map((x) => x.file));
       if (!videos.length && mock.master) videos.push(path.basename(mock.master));
       return {
         take: d.name,
         path: dir,
         videos,
+        ...(mock.sources ? { sources: mock.sources } : {}),
         profiles,
         runs: profiles.map((p) => {
           const r = path.join(rr, p);

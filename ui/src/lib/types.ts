@@ -36,8 +36,26 @@ export interface Take {
   take: string;
   path: string;
   videos: string[];
+  /** Per-source detail when the server knows it (multi-file takes: camera, screen, program). */
+  sources?: Source[];
   profiles: string[];
   runs: TakeRun[];
+}
+
+export type SourceRole = 'main' | 'cam' | 'screen' | 'program' | 'audio' | 'other';
+
+export interface Source {
+  file: string;
+  role: SourceRole;
+  duration?: number | null;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  /** ingest: roles from work/ingest.json; name: guessed from the file name before ingest. */
+  from?: 'ingest' | 'name';
+  size?: number | null;
+  audio?: number | null;
+  offset?: number | null;
 }
 
 export type RunState = 'running' | 'paused' | 'done' | 'failed' | 'cancelled';

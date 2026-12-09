@@ -18,3 +18,7 @@ node ui/mock/make-fixture.mjs examples-copy/sample-take talking-head ui/mock/fix
 | `work/peaks.json` | audio peaks of the master | CC0-1.0 |
 
 The master video is not copied: `mock.json` points the mock at `examples/sample-take/take.mp4`.
+
+`root/obs-take/` is a metadata-only stand-in for a multi-file OBS-style take (camera, screen and program
+recordings): `mock.json` lists the sources with roles, sizes and durations; no media is committed. It exists so the
+take list and the run view are tested on a take with more than one file.

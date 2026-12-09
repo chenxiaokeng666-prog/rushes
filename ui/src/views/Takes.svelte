@@ -46,6 +46,8 @@
     img.dataset.fallback = '1';
     img.src = app.client.live(t.take, p, 'render', 0);
   }
+  import SourceList from '../components/SourceList.svelte';
+  import { takeSources } from '../lib/sources';
 </script>
 
 <header class="bar">
@@ -85,7 +87,8 @@
           </button>
           <div class="meta">
             <h2 title={t.take}>{t.take}</h2>
-            <p>{t.videos.length} video{t.videos.length === 1 ? '' : 's'}{#if t.profiles.length}{` · ${t.profiles.join(', ')}`}{/if}</p>
+            <p>{t.videos.length} file{t.videos.length === 1 ? '' : 's'}{#if t.profiles.length}{` · ${t.profiles.join(', ')}`}{/if}</p>
+            {#if t.videos.length > 1 || t.sources?.length}<div class="srcs"><SourceList sources={takeSources(t)} compact /></div>{/if}
           </div>
           <div class="acts">
             {#if run}
@@ -126,6 +129,7 @@
   .meta { padding: 0 6px; }
   .meta h2 { font-size: var(--fs-lg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .meta p { color: var(--c-muted); font-size: var(--fs-sm); }
+  .srcs { margin-top: 8px; }
   .acts { display: flex; gap: 8px; align-items: center; padding: 0 4px 4px; }
   .line { height: 14px; margin: 0 6px; }
   .line.short { width: 50%; }

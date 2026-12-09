@@ -3,7 +3,8 @@
 import { app } from './app.svelte';
 import { emptyRun, reduce, type RunView } from './runModel';
 import { agentReduce, emptyAgent, type AgentView } from './agentModel';
-import type { Edl, Feedback, Peaks, Run, RushesEvent, Status, WordsOut } from './types';
+import type { Edl, Feedback, Peaks, Run, RushesEvent, Source, Status, WordsOut } from './types';
+import { takeSources } from './sources';
 import { emptyFeedback, fromFeedback, toFeedback, type FeedbackState } from './reviewModel';
 import { ApiError } from './api';
 
@@ -15,6 +16,7 @@ export class Session {
   conn = $state<Conn>('connecting');
   status = $state<Status | null>(null);
   words = $state<WordsOut | null>(null);
+  sources = $state<Source[]>([]);
   edl = $state<Edl | null>(null);
   peaks = $state<Peaks | null>(null);
   active = $state<Run | null>(null);
@@ -108,12 +110,17 @@ export class Session {
 
   async refresh(): Promise<void> {
     const c = app.client;
-    const [status, words, edl, peaks] = await Promise.allSettled([
+    const [status, words, edl, peaks, takes] = await Promise.allSettled([
       c.status(this.take, this.profile),
       c.words(this.take, this.profile),
       c.edl(this.take, this.profile),
       c.peaks(this.take, this.profile, 1600),
+      c.takes(),
     ]);
+    if (takes.status === 'fulfilled') {
+      const t = takes.value.find((x) => x.take === this.take);
+      if (t) this.sources = takeSources(t);
+    }
     if (status.status === 'fulfilled') {
       this.status = status.value;
       const secs: Record<string, number> = {};

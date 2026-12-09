@@ -74,6 +74,7 @@
     if (st.frame) return app.client.live(s.take, s.profile, name, st.frame.seq);
     return null;
   };
+  import SourceList from '../components/SourceList.svelte';
 </script>
 
 {#if !r.run && s.conn === 'live' && !s.status}
@@ -154,6 +155,13 @@
             </ul>
           {/if}
         </section>
+
+        {#if s.sources.length}
+          <section class="panel card" aria-label="Sources">
+            <header><span class="label">Sources</span><div class="sp"></div><span class="muted num">{s.sources.length} file{s.sources.length === 1 ? '' : 's'}</span></header>
+            <SourceList sources={s.sources} />
+          </section>
+        {/if}
 
         <section class="panel card gates">
           <header><span class="label">Gates</span><div class="sp"></div><span class="num muted">{r.gates.length ? `${r.gates.length - gatesBad - gatesWarn} passed${gatesWarn ? ` · ${gatesWarn} warn` : ''}${gatesBad ? ` · ${gatesBad} failed` : ''}` : 'none yet'}</span></header>
