@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.mezz/1",
+  "title": "Mezzanine manifest (work/mezz.json)",
+  "description": "Written by the mezzanine writer (the last enabled pixel-changing stage) for every EDL piece (key: the piece index, 4 digits): either the file in work/mezz/ with exactly the piece's frames at the output rate and its range cache key, or the reason the piece was left to the source. The render reads work/mezz only when a writer is enabled, and only the pieces listed here.",
+  "type": "object",
+  "required": [
+    "schema",
+    "writer",
+    "rate",
+    "pieces"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.mezz/1"
+    },
+    "writer": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The stage that wrote the mezzanine (skin, bokeh)."
+    },
+    "rate": {
+      "type": "string",
+      "pattern": "^[0-9]+/[0-9]+$",
+      "description": "The exact output rate every piece is at, e.g. 30000/1001."
+    },
+    "pieces": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[0-9]{4,}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "frames"
+        ],
+        "properties": {
+          "frames": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The piece's frames (f1 - f0 at the output rate)."
+          },
+          "file": {
+            "type": "string",
+            "description": "File name in work/mezz/."
+          },
+          "cache_key": {
+            "type": "string",
+            "description": "Range cache key the render restores the file from after qa removed work/mezz."
+          },
+          "skipped": {
+            "type": "string",
+            "description": "Why the writer left this piece to the source (e.g. no face in it)."
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "file"
+            ]
+          },
+          {
+            "required": [
+              "skipped"
+            ]
+          }
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

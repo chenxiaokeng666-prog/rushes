@@ -91,7 +91,7 @@ MODULES = {
 
 
 # Pixel-changing stages that can write the mezzanine, in layer order (DESIGN 6 question 7, ADR 0006). The last enabled
-# one writes work/mezz/<piece>.mkv for every piece it processes (skin alone -> skin; skin + bokeh -> bokeh composites the
+# one writes work/mezz/<piece>.mkv for every piece it processes and the manifest work/mezz.json (``rushes.mezzanine``) (skin alone -> skin; skin + bokeh -> bokeh composites the
 # retouched subject over the blurred plate). Matte writes alpha only; camoverlay and graphics write alpha overlay clips
 # registered in work/overlays/<stage>.json, never the mezzanine. A new pixel-changing stage is added here at its layer position.
 MEZZANINE_STAGES: list[str] = ["skin", "bokeh"]
@@ -113,8 +113,11 @@ def writes_mezzanine(ctx: "Ctx", stage_name: str) -> bool:
 
 
 def mezzanine_path(ctx: "Ctx", k: int) -> Path:
-    """work/mezz/<piece>.mkv for piece index ``k`` of the EDL: FFV1, exactly f1 - f0 frames at the output rate."""
-    return ctx.w(MEZZ_DIR) / f"{k:04d}.mkv"
+    """work/mezz/<piece>.mkv for piece index ``k`` of the EDL: exactly f1 - f0 frames at the output rate (written
+    through ``rushes.mezzanine.write_piece``, listed in work/mezz.json)."""
+    from .mezzanine import piece_path  # noqa: PLC0415
+
+    return piece_path(ctx, k)
 
 
 MEZZANINE_KEYS = ["stages.skip", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]

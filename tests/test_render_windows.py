@@ -11,6 +11,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from rushes import mezzanine
 from rushes.artifacts import write_artifact
 from rushes.cli import main
 from rushes.media import count_frames, probe, video_stream
@@ -276,15 +277,22 @@ def test_no_double_encode_generation(tmp_path, monkeypatch, mezz_codec, bumpers)
     ctx, edl = _full_ctx(tmp_path, **values)
     fps = edl["out_fps"]
     p0 = edl["pieces"][0]
-    mezz = ctx.w("mezz")
-    mezz.mkdir()
-    # a stub pixel stage wrote piece 0's mezzanine: FFV1, exactly f1 - f0 frames, frame-exact from the source
+    monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "usercache"))
+    # a stub pixel stage wrote piece 0's mezzanine: exactly f1 - f0 frames, frame-exact from the source; 1 and 2 skipped
     a = round(p0["src0"] * fps)
+    piece0 = tmp_path / "piece0.mkv"
     _ff(
         *("-i", ctx.take / "take.mp4", "-vf", f"fps=30000/1001,trim=start_frame={a}:end_frame={a + p0['f1'] - p0['f0']},negate"),
         *(("-c:v", "ffv1") if mezz_codec == "ffv1" else ("-c:v", "prores_ks", "-profile:v", "3")),
-        *("-an", mezz / "0000.mkv"),
+        *("-an", piece0),
     )
+    ctx.stage = "skin"
+    entries = {"0000": mezzanine.write_piece(ctx, 0, piece0, p0["f1"] - p0["f0"], fps, {"test": mezz_codec})}
+    for k in (1, 2):
+        p = edl["pieces"][k]
+        entries[f"{k:04d}"] = mezzanine.skip_piece(p["f1"] - p["f0"], "no face")
+    mezzanine.write_manifest(ctx, fps, entries)
+    ctx.stage = None
     clip = ctx.w("ov.mkv")
     _counter_clip(clip, 40, rate="30000/1001")
     ovs = [
@@ -336,6 +344,7 @@ def test_no_double_encode_generation(tmp_path, monkeypatch, mezz_codec, bumpers)
         assert bf == 30 + 15
     assert count_frames(ctx.o("master.mp4")) == want + bf
     assert master["path"] == "windows" and master["frames"] == want + bf and master["mezzanine_writer"] == "skin"
+    assert master["mezzanine_pieces"] == 1
     pr = probe(ctx.o("master.mp4"))
     v = video_stream(pr)
     a = next(x for x in pr["streams"] if x["codec_type"] == "audio")

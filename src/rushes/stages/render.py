@@ -12,11 +12,13 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+from .. import mezzanine
 from .. import overlays as overlays_mod
 from ..artifacts import read_artifact, write_artifact
+from ..contract import RushesError
 from ..hardware import ENCODERS, EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt, pick_encoder
 from ..media import Colour, audio_streams, count_frames, fps_rational, output_colour, probe, video_stream
-from ..pipeline import MEZZ_DIR, MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_path, mezzanine_writer, stage
+from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_writer, stage
 from ..render import fastpath
 from ..render.compose import (
     Source,
@@ -41,7 +43,9 @@ def load_overlays(ctx: Ctx) -> list[dict]:
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", MEZZ_DIR]
+    fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json"]
+    if mezzanine_writer(ctx):  # keyed on the writer's manifest, never on what happens to sit in work/mezz
+        fixed.append(mezzanine.MANIFEST)
     clips = []
     try:
         clips = [Path(o["clip"]) for o in load_overlays(ctx) if o.get("clip")]
@@ -91,17 +95,21 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
     off = float(ing.get("offsets", {}).get("main", 0.0))
     base: list[tuple[int, Source]] = []
     mezz_used = 0
+    try:  # work/mezz only when a writer is enabled, and only the pieces its manifest lists
+        mezz = mezzanine.resolve(ctx, writer, pieces, fps) if writer else {}
+    except RushesError as e:
+        raise StageFailed(e.message, fix=e.fix) from None
     for k, p in enumerate(pieces):
         if p.frames <= 0:
             continue
-        m = mezzanine_path(ctx, k)
-        if m.exists():
+        m = mezz.get(k)
+        if m is not None:
             got = count_frames(m)
             if got != p.frames:
                 raise StageFailed(
                     f"mezzanine {m.name} has {got} frames; piece {k} needs exactly {p.frames}",
                     kind="gate_failed",
-                    fix=f"re-run the {writer or 'mezzanine'} stage (it must write f1 - f0 frames per piece)",
+                    fix=f"re-run the {writer} stage: every per-piece writer produces f1 - f0 frames at the output rate",
                 )
             base.append((p.f0, Source(str(m), 0, p.frames)))
             mezz_used += 1
