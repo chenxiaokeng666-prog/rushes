@@ -1,0 +1,111 @@
+"""Properties of the temporal alpha filter and the guided upsample (V1)."""
+
+import numpy as np
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from hypothesis.extra import numpy as hnp
+
+from rushes.picture.alpha import feather, guided_upsample, temporal_filter
+
+_unit = st.floats(0.0, 1.0, width=32)
+_frame = hnp.arrays(np.float32, (12, 16), elements=_unit)
+
+
+@st.composite
+def const_alpha(draw):
+    return np.full((12, 16), draw(_unit), dtype=np.float32)
+
+
+@st.composite
+def alpha_sequences(draw):
+    n = draw(st.integers(1, 6))
+    return [draw(_frame) for _ in range(n)]
+
+
+@given(const_alpha(), st.floats(0, 1), _frame)
+def test_constant_matte_is_fixed_point(a, s, luma):
+    out = list(temporal_filter([a] * 5, [luma] * 5, s))
+    assert len(out) == 5
+    assert all(np.allclose(x, a, atol=1 / 255) for x in out)
+
+
+@settings(deadline=None)
+@given(alpha_sequences(), st.floats(0, 1))
+def test_output_in_unit_interval(seq, s):
+    lumas = [np.full_like(seq[0], 0.5) for _ in seq]
+    for x in temporal_filter(seq, lumas, s):
+        assert x.dtype == np.float32 and x.shape == seq[0].shape
+        assert x.min() >= 0.0 and x.max() <= 1.0
+
+
+def test_static_input_change_bounded():
+    rng = np.random.default_rng(1)
+    base = np.zeros((64, 64), np.float32)
+    base[16:48, 16:48] = 1.0
+    luma = np.full((64, 64), 0.4, np.float32)
+    raw = [np.clip(base + rng.normal(0, 0.15, base.shape), 0, 1).astype(np.float32) for _ in range(40)]
+    out = list(temporal_filter(raw, [luma] * 40, 1.0))
+
+    def mean_delta(seq):
+        return float(np.mean([np.abs(b - a).mean() for a, b in zip(seq[1:-1], seq[2:])]))
+
+    before, after = mean_delta(raw), mean_delta(out)
+    assert after <= 0.5 * before, (before, after)
+
+
+def _disc(shape, cx, cy, r):
+    yy, xx = np.mgrid[: shape[0], : shape[1]]
+    d = np.hypot(xx - cx, yy - cy)
+    return np.clip(r + 0.5 - d, 0, 1).astype(np.float32)
+
+
+def _centroid(a):
+    yy, xx = np.mgrid[: a.shape[0], : a.shape[1]]
+    s = a.sum()
+    return (xx * a).sum() / s, (yy * a).sum() / s
+
+
+def test_motion_never_lags():
+    shape = (96, 128)
+    truth = [(20 + 3 * t, 48) for t in range(30)]
+    frames = [_disc(shape, x, y, 12) for x, y in truth]
+    out = list(temporal_filter(frames, frames, 1.0))
+    for (tx, ty), a in zip(truth, out):
+        cx, cy = _centroid(a)
+        assert abs(cx - tx) <= 1.0 and abs(cy - ty) <= 1.0
+
+
+def test_guided_upsample_respects_clamp():
+    rng = np.random.default_rng(3)
+    lo = np.clip(_disc((40, 60), 30, 20, 10) + rng.normal(0, 0.1, (40, 60)), 0, 1).astype(np.float32)
+    guide = rng.random((80, 120)).astype(np.float32)
+    for g in (guide, np.stack([guide] * 3, axis=-1)):
+        out = guided_upsample(lo, g, r=3, eps=1e-3)
+        assert out.shape == (80, 120) and out.dtype == np.float32
+        from scipy import ndimage as ndi
+
+        lo_min = ndi.minimum_filter(lo, size=3)
+        lo_max = ndi.maximum_filter(lo, size=3)
+        up = lambda x: ndi.zoom(x, 2, order=1)  # noqa: E731
+        # clamp is evaluated with the same bilinear upsample the module uses
+        assert (out >= up(lo_min) - 1e-4).all() and (out <= up(lo_max) + 1e-4).all()
+        assert out.min() >= 0 and out.max() <= 1
+
+
+def test_guided_upsample_follows_guide_edge():
+    """The upsampled edge snaps to the full-resolution luma edge, inside the clamp."""
+    hi = np.zeros((64, 64), np.float32)
+    hi[:, 33:] = 1.0  # true edge at x=33
+    lo = np.zeros((32, 32), np.float32)
+    lo[:, 16:] = 1.0  # coarse edge at x=32 (hi coords)
+    out = guided_upsample(lo, hi, r=2, eps=1e-4)
+    assert out[:, 32].mean() < 0.5 < out[:, 34].mean()
+
+
+def test_feather_blurs_and_preserves_range():
+    a = np.zeros((32, 32), np.float32)
+    a[:, 16:] = 1.0
+    f = feather(a, 0.8)
+    assert f.dtype == np.float32 and 0 <= f.min() and f.max() <= 1
+    assert 0 < f[16, 15] < 1 and abs(f.sum() - a.sum()) < 1.0
+    assert np.array_equal(feather(a, 0), a)
