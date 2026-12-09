@@ -105,10 +105,12 @@ A line that is not a JSON object, or an exit without a result, is a `protocol` e
 not have (typed results reject unknown fields: no extras for debugging, log them to stderr instead) and a path outside
 the job folder are `protocol` errors, and a `unit = "range"` plugin is cached per frame range like a built-in engine. A manifest may carry `terms`
 (the licence in plain words): Rushes logs a one-line licence banner whenever it loads the plugin, prints the terms
-in full on stderr itself the first time it loads that plugin on a machine (a marker in its user cache; the plugin's
-own stderr is captured, so a notice printed there is never seen), and copies them into `qa.json`. A matte plugin
+in full on stderr itself the first time it loads that plugin on a machine (a marker in its user cache, written even when stderr goes nowhere;
+the plugin's own stderr is captured, so a notice printed there is never seen), and copies them into `qa.json`. A matte plugin
 that declares `first_frame_mask: true` gets `seed_mask` filled in by Rushes (its `seed` param: `auto` mattes the
-range's first frame with the best built-in engine, `mask` takes `seed_mask`, a file inside the take folder). The
+range's first frame with the best built-in engine at its own defaults, `mask` takes `seed_mask`, a file inside the
+take folder). The range cache keys what the seed is made from (the mask file's content, or the seed engine's id and
+fingerprint) through the port's `key` hook, so editing the mask or installing a better seed engine re-runs the range. The
 plugin gets a scrubbed environment (PATH, HOME, locale and GPU variables, its own `RUSHES_ENGINE_<NAME>_*` settings,
 and on Windows what a program needs to start), and bulk data travels as files in `out_dir`. A profile that names an
 installed plugin without `plugins.allow` gets `licence_blocked` (the plugin is not started). Examples:

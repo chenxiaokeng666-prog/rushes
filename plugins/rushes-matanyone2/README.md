@@ -65,7 +65,8 @@ They are shown at first use instead, and recorded wherever the model's output go
 - `rushes-engine-matanyone2 --fetch-weights` prints them and downloads nothing until you add `--accept-licence`;
 - `rushes-engine-matanyone2 --licence` prints the full text; `--check` prints the terms the first time it runs;
 - the first time Rushes loads the plugin on a machine (a run whose profile allows it, or `rushes bench` naming it),
-  Rushes itself prints the terms on stderr, even with `RUSHES_QUIET=1` (once; a marker in Rushes' user cache). The
+  Rushes itself prints the terms on stderr, even with `RUSHES_QUIET=1` (once; a marker in Rushes' user cache, written
+  even when stderr goes nowhere, such as a service or a redirected job: the banner and qa.json still carry the terms). The
   plugin's own protocol requests print nothing: Rushes captures their stderr;
 - Rushes logs a one-line licence banner every time it loads the plugin, and copies the terms into the `plugins`
   block of every `qa.json` (and every `rushes bench` result) the engine took part in.
@@ -110,7 +111,7 @@ max_size = 1080                   # MatAnyone 2 works at a short side of at most
 
 | `matte.params` | default | meaning |
 |---|---|---|
-| `seed` | `auto` | first-frame mask. `auto`: Rushes mattes each range's first frame with its best built-in engine (BiRefNet, else MediaPipe) and thresholds it at 0.5; `mask`: the image `seed_mask` names; `sam3`: SAM 3 (opt-in, unverified) |
+| `seed` | `auto` | first-frame mask. `auto`: Rushes mattes each range's first frame with its best built-in engine (BiRefNet, else MediaPipe) at that engine's own defaults (your `matte.params` are this plugin's and never reach it) and thresholds it at 0.5; `mask`: the image `seed_mask` names; `sam3`: SAM 3 (opt-in, unverified) |
 | `seed_mask` | `""` | with `seed = "mask"`: a first-frame mask image (white = subject), a path relative to the take folder |
 | `max_size` | 1080 | short side (px) MatAnyone 2 runs at; 0 = full size (about 22 GB of GPU memory at 2K) |
 | `warmup` | 10 | first-frame refinement passes |
