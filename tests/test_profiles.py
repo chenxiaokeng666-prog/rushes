@@ -123,3 +123,40 @@ def test_bokeh_without_matte_is_a_profile_error():
         P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=false"])
     assert "bokeh.enabled" in str(e.value) and "matte.enabled = true" in str(e.value)
     assert not P.validate(P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=true"]))
+
+
+MEDIAPIPE_BOKEH = ["bokeh.enabled=true", "matte.enabled=true", 'matte.engine="matte/mediapipe"']
+
+
+def test_bokeh_over_mediapipe_warns_not_errors():
+    """Blur over the coarse CPU matte risks the bokeh_band_range gate: a warning that names the gate and the fix, never
+    a profile error (the profile loads and validates)."""
+    prof = P.load("talking-head", overrides=MEDIAPIPE_BOKEH)
+    assert not P.validate(prof)
+    ws = P.warnings(prof)
+    assert len(ws) == 1
+    w = ws[0]
+    assert "bokeh_band_range" in w and "matte/mediapipe" in w
+    assert "matte/birefnet" in w and "GPU" in w and "remote worker" in w
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        ["bokeh.enabled=true", "matte.enabled=true"],  # birefnet (the default engine)
+        ["bokeh.enabled=false", "matte.enabled=true", 'matte.engine="matte/mediapipe"'],  # no blur: the matte is fine
+        [],
+    ],
+)
+def test_no_bokeh_warning_over_birefnet_or_without_bokeh(overrides):
+    assert P.warnings(P.load("talking-head", overrides=overrides)) == []
+
+
+def test_profile_validate_json_carries_the_warning(capsys):
+    from rushes.cli import main
+
+    rc = main(["profile", "validate", "talking-head", *[x for o in MEDIAPIPE_BOKEH for x in ("--set", o)], "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 0 and env["ok"] is True and env["data"]["errors"] == []
+    assert any("bokeh_band_range" in w for w in env["warnings"])
+    assert env["data"]["warnings"] == env["warnings"]

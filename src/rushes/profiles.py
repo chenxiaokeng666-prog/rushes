@@ -276,6 +276,26 @@ def validate(prof: Profile) -> list[str]:
     return errs
 
 
+COARSE_MATTES = ("matte/mediapipe",)  # mattes made at low resolution: soft, wide edges
+
+
+def warnings(prof: Profile) -> list[str]:
+    """Settings that are valid but risky: shown by ``profile validate`` and ``run``, never an error.
+
+    Background blur over a coarse matte (``matte/mediapipe``) risks the ``bokeh_band_range`` qa gate: its soft edge is
+    wide and the blur composite leaves out-of-range pixels in it (docs/how-to/background-blur.md)."""
+    out = []
+    engine = str(prof.get("matte.engine") or "")
+    if prof.get("bokeh.enabled") and prof.get("matte.enabled") and engine in COARSE_MATTES:
+        src = prof.source.get("matte.engine", "?")
+        out.append(
+            f"bokeh.enabled over matte.engine = {engine} (in {src}) risks the bokeh_band_range qa gate: the coarse "
+            "matte's soft edge leaves out-of-range pixels in the blur's band. For a blurred master that must pass qa, "
+            "use matte/birefnet, on a GPU or a remote worker (docs/how-to/background-blur.md)"
+        )
+    return out
+
+
 def explain(prof: Profile) -> list[tuple[str, Any, str]]:
     base = str((BUILTIN / "base.toml").resolve())
     rows = []
