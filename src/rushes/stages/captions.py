@@ -12,6 +12,7 @@ import pysubs2
 
 from ..lint import captions as lint_captions
 from ..pipeline import Ctx, stage
+from ..timeline import from_dicts, words_in_pieces
 from ..util import jload, jsave, log
 
 STOP = set(
@@ -24,19 +25,8 @@ def bare(w: str) -> str:
 
 
 def output_words(words: list[dict], pieces: list[dict]) -> list[list]:
-    """[[t0, t1, text]] in output time for every word that lies fully inside a kept piece."""
-    ow = []
-    for w in words:
-        for p in pieces:
-            if p["src0"] - 0.01 <= w["t0"] and w["t1"] <= p["src1"] + 0.01:
-                ow.append(
-                    [
-                        round(p["out0"] + max(0.0, w["t0"] - p["src0"]), 3),
-                        round(p["out0"] + min(w["t1"], p["src1"]) - p["src0"], 3),
-                        w["w"],
-                    ]
-                )
-                break
+    """[[t0, t1, text]] in output time for every word at least half inside kept pieces (timeline.words_in_pieces)."""
+    ow = [[round(t0, 3), round(t1, 3), w] for t0, t1, w in words_in_pieces(words, from_dicts(pieces))]
     for i, w in enumerate(ow[:-1]):  # a word before a long break (cut tail) closes the sentence
         if ow[i + 1][0] - w[1] > 1.0 and not re.search(r"[.?!,;:]$", w[2]) and ow[i + 1][2][:1].isupper():
             w[2] += "."

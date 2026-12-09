@@ -19,7 +19,7 @@ Maps the transcript words onto output time, groups them into readable caption ch
   - a chunk never ends on a function word ("and", "the", "of"); the word moves to the next chunk;
   - tiny or function-word-only chunks join a neighbour;
   - a cue holds for a beat after its last word and never overlaps the next cue.
-- Words are taken only from kept pieces, so captions follow the cut. A word that starts a sentence after a cut gets a capital letter.
+- A word is captioned only when at least half of it lies inside kept pieces (its times are clipped to the kept part), so captions follow the cut and a mostly-cut word never leaks in. A word that starts a sentence after a cut gets a capital letter.
 - The `highlight` style writes one ASS event per word state, which gives a stable per-word highlight for vertical video.
 
 Alternatives:

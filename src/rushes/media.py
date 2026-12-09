@@ -40,6 +40,42 @@ def fps_of(stream: dict) -> float:
     return f if f > 0 else 30.0
 
 
+def _rate(r: str | None) -> float:
+    try:
+        return float(Fraction(r or "0/1"))
+    except (ZeroDivisionError, ValueError):
+        return 0.0
+
+
+def detect_vfr(path: str | Path, stream: dict | None = None, packets: int = 300, spread: float = 0.1) -> tuple[bool, dict]:
+    """Variable frame rate? True when the container rate (r_frame_rate) and the average rate disagree by more than 1 %,
+    or when frame durations over the first ``packets`` frames spread by more than ``spread`` of their median
+    (less one timebase tick of rounding). Returns the verdict and the evidence."""
+    vs = stream if stream is not None else video_stream(probe(path))
+    if vs is None:
+        return False, {}
+    r, avg = _rate(vs.get("r_frame_rate")), _rate(vs.get("avg_frame_rate"))
+    raw = out(
+        [
+            *("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time"),
+            *("-of", "csv=p=0", "-read_intervals", f"%+#{packets}", path),
+        ]
+    )
+    pts = sorted(float(x) for x in (s.strip(",") for s in raw.split()) if re.fullmatch(r"-?[\d.]+", x))
+    d = sorted(b - a for a, b in zip(pts, pts[1:]) if b > a)
+    med = d[len(d) // 2] if d else 0.0
+    tick = _rate(vs.get("time_base"))  # one timebase tick of rounding is not variation (1 ms in Matroska)
+    jitter = max(0.0, d[-1] - d[0] - tick) / med if med > 0 else 0.0
+    rate_gap = abs(r - avg) / avg if r > 0 and avg > 0 else 0.0
+    ev = {"r_frame_rate": round(r, 4), "avg_frame_rate": round(avg, 4), "duration_spread": round(jitter, 4)}
+    return rate_gap > 0.01 or jitter > spread, ev
+
+
+def cfr_filter(fps: float) -> str:
+    """The conform to constant frame rate, applied at the first decode that needs frames (render, picture stages)."""
+    return f"fps={fps:.6f}"
+
+
 def r128(path: str | Path) -> dict:
     """EBU R128 integrated loudness, LRA, true peak and momentary/short-term series via ffmpeg ebur128."""
     e = stderr_of(

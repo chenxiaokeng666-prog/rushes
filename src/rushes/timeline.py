@@ -1,0 +1,106 @@
+"""Timeline: the kept pieces of a take placed on the output, frame-exact (ADR 0006).
+
+Time model (v0.2): every piece plays at 1:1 speed. ``src0``/``src1`` are take (source) seconds, ``out0``/``out1`` are
+output seconds, cumulative over the kept pieces, and ``f0``/``f1`` are frame indices at the **output** frame rate:
+``f0 = round(out0 * fps)``, ``f1 = round(out1 * fps)``. Consecutive pieces share their boundary (``out1`` of one is
+``out0`` of the next), so frame counts ``f1 - f0`` telescope and always sum to ``round(runtime * fps)``: rendering
+pieces separately and concatenating them never drifts against the voice.
+
+A word belongs to the output when at least ``min_share`` (default half) of its duration lies inside kept pieces; its
+output times are clipped to the piece(s) it lands in. A word that spans a cut between two kept pieces maps to one
+contiguous output interval, because the pieces are adjacent on the output.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+_EPS = 1e-6  # tolerance at piece edges, in seconds (far below one frame)
+_NDIGITS = 6  # output times are stored to the microsecond, so JSON round-trips them exactly
+
+
+@dataclass(frozen=True)
+class Piece:
+    rush: str
+    src0: float
+    src1: float
+    out0: float
+    out1: float
+    f0: int
+    f1: int
+
+    @property
+    def frames(self) -> int:
+        return self.f1 - self.f0
+
+
+def frame_pieces(spans: list[tuple[float, float]], fps: float, rush: str = "primary") -> list[Piece]:
+    """Kept source spans (in order) -> pieces placed back to back on the output with frame indices at ``fps``."""
+    if fps <= 0:
+        raise ValueError(f"fps must be positive, got {fps}")
+    pieces: list[Piece] = []
+    t = 0.0
+    for a, b in spans:
+        if b <= a:
+            raise ValueError(f"empty or reversed span ({a}, {b})")
+        out1 = round(t + (b - a), _NDIGITS)
+        pieces.append(Piece(rush, a, b, t, out1, round(t * fps), round(out1 * fps)))
+        t = out1
+    return pieces
+
+
+def to_output(pieces: list[Piece], t_take: float) -> float | None:
+    """Take time -> output time; None when the instant was cut. At a source instant shared by two pieces, the first."""
+    for p in pieces:
+        if p.src0 - _EPS <= t_take <= p.src1 + _EPS:
+            return min(p.out1, max(p.out0, p.out0 + (t_take - p.src0)))
+    return None
+
+
+def to_take(pieces: list[Piece], t_out: float) -> float | None:
+    """Output time -> take time; None outside the output. At a cut instant, the next piece (its first frame shows)."""
+    for i, p in enumerate(pieces):
+        last = i == len(pieces) - 1
+        if p.out0 - _EPS <= t_out and (t_out < p.out1 or (last and t_out <= p.out1 + _EPS)):
+            return min(p.src1, max(p.src0, p.src0 + (t_out - p.out0)))
+    return None
+
+
+def words_in_pieces(words: list[dict], pieces: list[Piece], min_share: float = 0.5) -> list[list]:
+    """Words ``{w, t0, t1}`` in take time -> ``[[t0_out, t1_out, w]]`` for every word at least ``min_share`` inside.
+
+    Output times are clipped to the kept part of the word. A zero-length word is kept when its instant is kept.
+    """
+    out: list[list] = []
+    for w in words:
+        a, b = float(w["t0"]), float(w["t1"])
+        if b <= a:
+            o = to_output(pieces, a)
+            if o is not None:
+                out.append([round(o, _NDIGITS), round(o, _NDIGITS), w["w"]])
+            continue
+        hits = [(p, max(a, p.src0), min(b, p.src1)) for p in pieces if min(b, p.src1) > max(a, p.src0)]
+        inside = sum(z - y for _p, y, z in hits)
+        if not hits or inside + 1e-9 < min_share * (b - a):
+            continue
+        (p0, y0, _z0), (p1, _y1, z1) = hits[0], hits[-1]
+        t0 = max(p0.out0, p0.out0 + (y0 - p0.src0))
+        t1 = min(p1.out1, p1.out0 + (z1 - p1.src0))
+        out.append([round(t0, _NDIGITS), round(t1, _NDIGITS), w["w"]])
+    return out
+
+
+def from_dicts(pieces: list[dict], fps: float = 30.0) -> list[Piece]:
+    """EDL piece dicts -> Pieces. v0.1 EDLs lack ``rush``/``f0``/``f1``; those are derived from the output times."""
+    return [
+        Piece(
+            str(p.get("rush", "primary")),
+            float(p["src0"]),
+            float(p["src1"]),
+            float(p["out0"]),
+            float(p["out1"]),
+            int(p["f0"]) if "f0" in p else round(float(p["out0"]) * fps),
+            int(p["f1"]) if "f1" in p else round(float(p["out1"]) * fps),
+        )
+        for p in pieces
+    ]

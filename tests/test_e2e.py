@@ -1,7 +1,9 @@
 """End-to-end: the CC0 sample take through every stage on CPU, then the cache behaviour."""
 
 import json
+from pathlib import Path
 
+import jsonschema
 import pytest
 
 from rushes.cli import main
@@ -36,6 +38,9 @@ def test_sample_take_end_to_end(sample_take, tmp_path):
     qa = json.loads((out / "out" / "qa.json").read_text())
     assert qa["pass"], qa["failed"]
     edl = json.loads((out / "work" / "edl.json").read_text())
+    schema = Path(__file__).resolve().parents[1] / "src" / "rushes" / "data" / "schema" / "artifacts" / "edl.json"
+    jsonschema.validate(edl, json.loads(schema.read_text()))
+    assert sum(p["f1"] - p["f0"] for p in edl["pieces"]) == round(edl["runtime"] * edl["out_fps"])
     assert edl["runtime"] < edl["source_duration"] * 0.75  # pauses, retakes, filler and editor talk removed
     assert {2, 4, 6} <= set(edl["cut_sentences"])  # the false start, "Um." and "let me say that again"
     meta = json.loads((out / "out" / "meta.json").read_text())

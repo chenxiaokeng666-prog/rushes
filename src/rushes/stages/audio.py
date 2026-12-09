@@ -13,11 +13,12 @@ from pathlib import Path
 
 from ..audiolab import measure
 from ..pipeline import Ctx, StageFailed, stage
+from ..timeline import from_dicts, words_in_pieces
 from ..util import jload, jsave, log, run, stderr_of, which
 
 
-def splice(src: Path, pieces: list[dict], fade_ms: int, dst: Path) -> None:
-    """Concatenate the kept pieces of src with a short fade at every cut (no clicks)."""
+def splice_graph(pieces: list[dict], fade_ms: int) -> str:
+    """The filter graph that concatenates the kept pieces with a fade at every cut, never longer than a third of a piece."""
     f = fade_ms / 1000
     parts, labels = [], []
     for i, p in enumerate(pieces):
@@ -28,7 +29,12 @@ def splice(src: Path, pieces: list[dict], fade_ms: int, dst: Path) -> None:
             f"afade=t=in:d={fd:.4f},afade=t=out:st={max(0.0, d - fd):.4f}:d={fd:.4f}[a{i}]"
         )
         labels.append(f"[a{i}]")
-    graph = ";".join(parts) + ";" + "".join(labels) + f"concat=n={len(pieces)}:v=0:a=1[out]"
+    return ";".join(parts) + ";" + "".join(labels) + f"concat=n={len(pieces)}:v=0:a=1[out]"
+
+
+def splice(src: Path, pieces: list[dict], fade_ms: int, dst: Path) -> None:
+    """Concatenate the kept pieces of src with a short fade at every cut (no clicks)."""
+    graph = splice_graph(pieces, fade_ms)
     gf = dst.with_suffix(".filter")
     gf.write_text(graph)
     run(
@@ -83,14 +89,7 @@ def loudnorm_2pass(src: Path, dst: Path, I: float, TP: float, pre: str = "") -> 
 def _words_out(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
     if not ctx.w("words.json").exists():
         return []
-    ws = jload(ctx.w("words.json"))
-    out = []
-    for w in ws:
-        for p in pieces:
-            if p["src0"] <= w["t0"] and w["t1"] <= p["src1"]:
-                out.append((p["out0"] + w["t0"] - p["src0"], p["out0"] + w["t1"] - p["src0"]))
-                break
-    return out
+    return [(t0, t1) for t0, t1, _w in words_in_pieces(jload(ctx.w("words.json")), from_dicts(pieces))]
 
 
 @stage(

@@ -9,7 +9,7 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import fftconvolve
 
-from ..media import AUDIO_EXT, VIDEO_EXT, audio_streams, fps_of, probe, video_stream
+from ..media import AUDIO_EXT, VIDEO_EXT, audio_streams, detect_vfr, fps_of, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..util import jsave, log, run
 
@@ -85,7 +85,20 @@ def ingest(ctx: Ctx) -> None:
         "rotation": int((vs.get("tags") or {}).get("rotate", 0) or 0),
         "audio_streams": len(aud),
         "offsets": {},
+        "warnings": [],
     }
+    # Variable frame rate (phone footage): recorded here; the conform to CFR at the average rate (info["fps"]) happens
+    # at the first decode that needs frames (media.cfr_filter), and every piece's frame maths uses that rate.
+    vfr, ev = detect_vfr(main, vs)
+    info["vfr"] = vfr
+    info["frame_rate_probe"] = ev
+    if vfr:
+        msg = (
+            f"{main.name} has a variable frame rate (container {ev['r_frame_rate']} fps, average {ev['avg_frame_rate']} fps,"
+            f" frame duration spread {ev['duration_spread']:.0%}); conformed to constant {info['fps']:.3f} fps"
+        )
+        info["warnings"].append(msg)
+        log("ingest: WARNING: " + msg)
     src_audio = ext_audio or main
     if not ext_audio and not aud:
         raise StageFailed(f"{main.name} has no audio stream and no [ingest] audio file was found")

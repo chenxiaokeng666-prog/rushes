@@ -18,6 +18,7 @@ from pathlib import Path
 
 from ..lint import chapters as lint_chapters
 from ..pipeline import Ctx, StageFailed, stage
+from ..timeline import frame_pieces, from_dicts, to_output
 from ..util import jload, jsave, log, run, stderr_of, which
 
 CUT_FLAGS = {"retake", "filler", "editor", "fragment", "false_start", "tangent", "aside_to_editor", "scan"}
@@ -162,13 +163,11 @@ def merge_small(pieces: list[dict], E: dict, forbidden: list[tuple[float, float]
     return out
 
 
-def timeline(pieces: list[dict]) -> float:
-    t = 0.0
-    for p in pieces:
-        p["out0"] = round(t, 4)
-        t += p["src1"] - p["src0"]
-        p["out1"] = round(t, 4)
-    return round(t, 4)
+def timeline(pieces: list[dict], fps: float = 30.0, rush: str = "primary") -> float:
+    """Place the pieces on the output (timeline.frame_pieces): adds rush, out0, out1 and output-rate frames f0, f1."""
+    for p, q in zip(pieces, frame_pieces([(p["src0"], p["src1"]) for p in pieces], fps, rush)):
+        p.update(rush=q.rush, out0=q.out0, out1=q.out1, f0=q.f0, f1=q.f1)
+    return pieces[-1]["out1"] if pieces else 0.0
 
 
 def validate(
@@ -211,10 +210,7 @@ def validate(
 
 
 def out_time(pieces: list[dict], t: float) -> float | None:
-    for p in pieces:
-        if p["src0"] - 1e-6 <= t <= p["src1"] + 1e-6:
-            return p["out0"] + (t - p["src0"])
-    return None
+    return to_output(from_dicts(pieces), t)
 
 
 def chapters_out(
@@ -307,7 +303,8 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
     if not pieces:
         raise StageFailed("the edit is empty (everything was cut); check edits.json, [retakes] and the transcript")
-    total = timeline(pieces)
+    out_fps = float(ctx.p("render.fps", 0) or 0) or float(ing["fps"])  # frame indices at the output rate
+    total = timeline(pieces, out_fps)
     if eng == "words":
         rej, warn = validate(pieces, words, kept, sents, E)
     else:
@@ -317,8 +314,10 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     if ch_probs:
         warn.append("chapters dropped: " + "; ".join(ch_probs))
     edl = {
+        "schema": "rushes.edl/2",
         "engine": eng,
         "fps": ing["fps"],
+        "out_fps": out_fps,
         "source": ing["main"],
         "pieces": pieces,
         "runtime": total,
@@ -345,7 +344,7 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
 
 @stage(
     "cut",
-    reads=["cut", "plan.chapter_min_gap", "plan.min_chapters", "render.export_timeline"],
+    reads=["cut", "plan.chapter_min_gap", "plan.min_chapters", "render.export_timeline", "render.fps"],
     inputs=["work/ingest.json", "work/words.json", "work/sentences.json", "work/flags.json", "work/plan.json"],
     outputs=["work/edl.json"],
     tool="ffmpeg",
