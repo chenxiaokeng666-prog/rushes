@@ -58,4 +58,4 @@ With `--events -` stdout holds the events, then the envelope as the last line, o
 | `gate` | one quality gate: `gate`, `ok`, `warn_only` |
 | `done` | terminal: `secs`, `cache` (`hit`, `miss` or `skip`) |
 | `error` | terminal: `kind` (an error kind above), `message`, `fix`, `secs` |
-| `run_end` | `ok`, `failed` (the stage, or null), `secs` |
+| `run_end` | `ok`, `failed` (the stage, or null), `secs`; a run that could not start (`locked`): `kind`, `message`, `fix` |

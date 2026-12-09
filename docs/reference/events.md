@@ -11,18 +11,27 @@ serves the same schema under `data.events.json_schema`.
 | Target | How | stdout |
 |---|---|---|
 | `work/events.ndjson` | every run, always | unchanged |
-| `--events -` | stdout | events as JSON lines, then the envelope as the **last line** (one line) |
-| `--events fd:N` | an inherited file descriptor (a pipe an app opened) | the envelope alone, as without `--events` |
-| `--events PATH` | a file (truncated) | the envelope alone |
+| `--events -` | stdout | events as JSON lines, then the envelope as the **last line** (one line), with or without `--json` |
+| `--events fd:N` | an inherited file descriptor (a pipe an app opened; not 1 or 2, use `-` for stdout) | the envelope alone, as without `--events` |
+| `--events PATH` | a file, appended to (never truncated; runs differ by `run`) | the envelope alone |
 
 `--events` is opt-in and separate from `--json`. Callers that read stdout as one envelope keep working, because
-`run` is a stable command. With `--events -` every stdout line is one JSON object: events carry
-`"schema": "rushes.event/1"`, and the envelope is the line with `rushes_json`. Logs stay on stderr.
+`run` is a stable command. With `--events -` every stdout line is one JSON object, even without `--json`: events carry
+`"schema": "rushes.event/1"`, and the envelope is the line with `rushes_json`. Logs and the human `OK` / `FAILED`
+lines go to stderr.
 
 `work/events.ndjson` holds the **current or latest run**. It is truncated when a run starts, under the run lock. A
 reader that attaches late, such as a UI opened in the middle of a run or an agent resuming a session, reads the file
 from the top and then follows it. Each line is flushed as it is written. The run is over when a `run_end` line
 appears. Earlier runs are summarised in `state.json`, and their events are not kept.
+
+A run that is killed (SIGKILL, power loss) leaves no `run_end`. A reader that sees no new line for a while should check
+whether the run is still alive: the run holds an exclusive lock on `<run folder>/.lock` (`flock`), and the lock frees
+itself when the process exits, so a lock that can be taken means the run is gone.
+
+A run that cannot start because another run holds the folder (`locked`) writes nothing to `work/events.ndjson` (that
+file belongs to the run holding the lock). On `--events` targets it emits `run_start` and then `run_end` with
+`ok: false`, `kind: "locked"`, `message` and `fix`.
 
 ## A run
 
@@ -56,7 +65,7 @@ Every event has `schema`, `type`, `seq`, `t` (Unix seconds), `run` and `stage` (
 | `gate` | `gate` (the name in `out/qa.json`, or `render.frame_count` / `render.av_duration`), `ok`, `warn_only` |
 | `done` | `secs`, `cache`: `hit` (cached result reused), `miss` (the stage ran), `skip` (`stages.skip`); `note` |
 | `error` | `kind` (an [error kind](cli.md#error-kinds-and-exit-codes)), `message`, `fix`, `secs` |
-| `run_end` | `ok`, `failed` (the stage, or `null`), `secs` |
+| `run_end` | `ok`, `failed` (the stage, or `null`), `secs`; when the run could not start: `kind` (`locked`), `message`, `fix` |
 
 New optional fields may be added within version 1. A change to an existing field, or a new required field, means
 `rushes.event/2`.
@@ -72,8 +81,8 @@ New optional fields may be added within version 1. A change to an existing field
 | other stages | `start` and `done` / `error` only | | |
 
 Without a `fraction`, `piece` of `pieces` gives one. `fps` comes from `frames` and the stage's elapsed time, and `eta_s`
-from `fraction` and the elapsed time. Progress is throttled to one event every 0.2 s per stage. The last piece and
-`fraction: 1` always get through.
+from `fraction` and the elapsed time. Durations, fps, ETA and the throttle use a monotonic clock; only `t` is wall
+time. Progress is throttled to one event every 0.2 s per stage. The last piece and `fraction: 1` always get through.
 
 ## Reading the stream
 
@@ -96,6 +105,10 @@ From a pipe, which keeps stdout for the envelope: open a pipe, pass the write en
 `pass_fds` in Python), and read the other end.
 
 From the run folder, as a late reader: read `work/events.ndjson`, then follow it (`tail -f`) until `run_end`.
+
+Read a live stream (stdout or a pipe) continuously. Events are written synchronously, so a reader that stops reading
+fills the pipe buffer (64 KiB on Linux) and then blocks the run until it reads again. A reader that closes the pipe
+does not block the run: its sink is dropped. The work file never blocks.
 
 ## For stage authors
 
