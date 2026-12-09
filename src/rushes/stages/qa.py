@@ -1,6 +1,8 @@
 """qa: deterministic gates on the master. A failed gate stops the run: nothing is derived from a failing master.
 
 Gates: resolution, frame count (master frames == sum of piece frames), A/V duration match, integrated loudness and true peak (measured on the delivered AAC), no clipping,
+with ``audio.chain = "voice"`` the voice dynamics gates (``crest`` and ``pause_floor`` measured on the delivered AAC,
+``limiter`` = the master limiter's share of time in gain reduction from work/audio.json),
 no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean, EDL valid,
 caption lint, content lint on the captions, and, when the matte stage ran, matte stability and empty-matte gates
 (``matte_stability``, ``matte_empty``). Writes out/qa.json and a contact sheet.
@@ -13,7 +15,7 @@ import re
 import shutil
 
 from ..artifacts import read_artifact, write_artifact
-from ..audiolab import measure
+from ..audiolab import dynamics_gates, measure
 from ..lint import lint_text
 from ..media import count_frames, detect_runs, probe
 from ..pipeline import MEZZ_DIR, Ctx, StageFailed, stage
@@ -50,8 +52,12 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     reads=[
         *("qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"),
         "render.keep_mezzanine",
+        "audio.chain",
     ],
-    inputs=["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json", "work/matte.json"],
+    inputs=[
+        *("out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"),
+        *("work/matte.json", "work/audio.json"),
+    ],
     outputs=["out/qa.json"],
     tool="ffmpeg",
 )
@@ -84,6 +90,11 @@ def qa(ctx: Ctx) -> None:
     g["loudness"] = abs(m["I"] - target) <= float(Q["loudness_tolerance"])
     g["true_peak"] = m["TP"] <= float(Q["max_true_peak"])
     g["no_clipping"] = m["clipped"] == 0
+    if ctx.p("audio.chain") == "voice":  # the voice dynamics gates, on the delivered AAC
+        aj = read_artifact(ctx.w("audio.json"), "audio") if ctx.w("audio.json").exists() else {}
+        share = aj.get("limiter_share")
+        g |= dynamics_gates(m, share, float(Q["min_crest"]), float(Q["max_limiter_share"]), float(Q["max_pause_floor"]))
+        info["loudness"] |= {"crest999": m.get("crest999"), "limiter_share": share}
     vf = f"scale=320:-2,blackdetect=d={max(0.1, float(Q['max_black'])):.2f}:pix_th=0.06"
     if float(Q["max_freeze"]) > 0:
         vf += f",freezedetect=n=0.002:d={float(Q['max_freeze']):.2f}"

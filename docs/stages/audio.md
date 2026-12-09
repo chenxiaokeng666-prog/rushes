@@ -4,13 +4,48 @@
 
 ## What it does
 
-Cuts the master audio to the edit list with a short fade at every cut (no clicks), cleans the voice, optionally mixes a ducked music bed, and normalises the result to a loudness target with a true-peak ceiling. It then measures the output and applies the gates. The result is `work/mix.wav`, which `render` muxes into the master.
+Cuts the master audio to the edit list with a short fade at every cut (no clicks), finishes the voice, optionally mixes a ducked music bed and placed sound effects, and brings the result to a loudness target under a true-peak ceiling. It then measures the output and applies the gates. The result is `work/mix.wav`, which `render` muxes into the master with the one AAC encode.
 
-Chain, in order: high-pass, denoise (only when the room tone needs it), optional de-esser, a gentle 2:1 leveller, optional music bed with ducking, two-pass loudness normalisation, measurement, and one linear trim if the loudness is still off.
+Two chains, picked by `audio.chain`:
+
+**`voice`** (default): the measured voice finish chain in `rushes.audio.chain`, written in numpy/scipy. Every threshold is relative to the take, so a quiet take and a hot take are treated the same:
+
+1. Pre-gain to a -23 LUFS working level.
+2. High-pass at `audio.highpass` Hz (3rd-order Butterworth, 18 dB/octave).
+3. De-plosive (`audio.deplosive`): only the band under 150 Hz is turned down, and only when it bursts 6 dB over its own 95th percentile, by at most 10 dB. The voice's fundamental also lives in that band, which is why the band's own level is the reference.
+4. Denoise, only when the room tone in the pauses (at the working level) is above -62 dBFS: DeepFilterNet when its `deep-filter` binary is installed, else ffmpeg `afftdn`. The reduction is 4-12 dB, scaled to the excess. Its latency is measured and removed, so the voice stays on its words.
+5. Downward expander (`audio.expander`): 2:1 below a threshold 12 dB over the measured room tone, at most -8 dB. It opens 6 ms early, holds 50 ms and closes over about 60 ms, so pauses get quieter without a gate's chop.
+6. Static EQ (`audio.eq`, flat by default): peaking bells `[Hz, Q, gain dB]`.
+7. De-esser (`audio.deesser`): a split band found from the take's own most sibilant frames (their spectral centroid, about ±0.43 octave). It acts when the band exceeds loud speech minus 6 dB, at 3:1 and at most -8 dB.
+8. Leveler (`audio.compress`): a slow RMS 2:1 at the working level (20 ms attack, 300 ms release, soft knee).
+9. Peak catcher: a look-ahead limiter set so that peaks end 14 dB over the loudness that is left. Never more than the ceiling allows.
+10. Linear gain to `audio.target_lufs` (no dynamic loudness normalisation, so nothing pumps).
+11. Music bed (`audio.music`): looped to length, sitting `music_duck_db - duck_db` under the voice. It ducks another `duck_db` while the voice speaks, using the words as the speech mask, with `duck_attack` and `duck_release` ballistics.
+12. SFX bus: each event is measured on its own (max momentary loudness) and placed a set distance under the voice's 95th-percentile momentary loudness.
+13. Master: a linear gain solved with the limiter in the loop, so it lands within 0.05 LU of the target, then a 4x-oversampled look-ahead true-peak limiter at `audio.true_peak` - 0.1 dB as a safety that should rarely act.
+
+Loudness is measured with ITU-R BS.1770-4 in numpy and checked against pyloudnorm in the tests.
+
+**`simple`**: the v0.1 chain, unchanged. It runs high-pass, denoise (only when the room tone needs it), the optional ffmpeg de-esser (`audio.deess`), a gentle 2:1 leveller, an optional music bed with sidechain ducking, two-pass loudness normalisation, measurement, and one linear trim if the loudness is still off.
+
+## Gates
+
+With the voice chain, `audio` gates the finished mix (and `qa` gates the delivered AAC again):
+
+| Gate | Passes when | Key |
+|---|---|---|
+| `integrated` | Integrated loudness is within the tolerance of the target. | `qa.loudness_tolerance` |
+| `true_peak` | True peak is at or below the limit. | `qa.max_true_peak` |
+| `crest` | Voice crest (sample peak, and the median over 400 ms windows, against speech RMS) is at least the minimum. Natural speech is 13-16 dB; limiter-flattened speech is 8-10 dB. | `qa.min_crest` |
+| `limiter` | The master limiter takes more than 0.5 dB off for less than this share of the time. | `qa.max_limiter_share` |
+| `pause_floor` | Room tone in the pauses (10th percentile of 50 ms frames at least 120 ms from any word) is at or below the limit. | `qa.max_pause_floor` |
+| `no_clipping` | No sample reaches full scale. | |
+
+A failing gate stops the run with the measured values. Gate names listed in `qa.warn_only` only warn.
 
 ## v0.1 status
 
-**Full for the voice chain, loudness and gates.** DeepFilterNet is used when its `deep-filter` binary is installed. Planned: LSP Plugins (LV2 compressors and expanders) as an optional plugin chain, and a speech-activity mask for ducking instead of the sidechain compressor.
+**Full.** The voice chain and its gates are in place, and the v0.1 chain remains available as `simple`. Planned: Silero VAD for the speech mask when no words are available (until then the voice level is used), and LSP Plugins as an optional plugin chain.
 
 ## Why this tool
 
@@ -18,7 +53,9 @@ Chain, in order: high-pass, denoise (only when the room tone needs it), optional
 - **DeepFilterNet** (MIT or Apache-2.0, code and weights) removes steady noise without chopping speech. It runs far faster than real time on one CPU core.
 - **ffmpeg-normalize** (MIT) does the two-pass EBU R128 normalisation when installed. Without it, a two-pass ffmpeg `loudnorm` run in linear mode is used.
 
-Denoise `auto` measures the room tone relative to speech loudness. If it is quiet enough (below about -45 dB relative), no denoise is applied. Otherwise DeepFilterNet is used when present, else ffmpeg `afftdn`.
+Denoise `auto` measures the room tone. In the voice chain it is measured in the pauses at the -23 LUFS working level, and denoise runs only above -62 dBFS. In the simple chain it is measured relative to speech loudness, and denoise runs only above -45 dB. Either way, DeepFilterNet is used when present, else ffmpeg `afftdn`.
+
+- **numpy/scipy** (BSD-3-Clause) carry the voice chain: zero-phase band splits, envelopes and ballistics at 1 ms, and a look-ahead limiter on 4x-oversampled peaks. Each stage is a small function you can read and test.
 
 Loudness target: YouTube's reference is about -14 LUFS and it turns loud audio down but never quiet audio up. The default here is -16 LUFS, which keeps more dynamics for speech. Set `audio.target_lufs = -14` if you prefer to match the reference.
 
@@ -39,30 +76,39 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 
 ## Profile keys it reads
 
-`[audio]`, `cut.fade_ms`, `qa.loudness_tolerance`, `qa.max_true_peak`.
+`[audio]`, `cut.fade_ms`, `qa.loudness_tolerance`, `qa.max_true_peak`, `qa.min_crest`, `qa.max_limiter_share`, `qa.max_pause_floor`, `qa.warn_only`.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `audio.target_lufs` | `-16.0` | Integrated loudness of the master (LUFS). |
 | `audio.true_peak` | `-1.5` | True-peak ceiling (dBTP). |
 | `audio.highpass` | `70.0` | High-pass filter in Hz for rumble; 0 is off. |
+| `audio.chain` | `"voice"` | `voice` (measured finish chain) or `simple` (v0.1). |
 | `audio.denoise` | `"auto"` | `auto`, `off`, `deepfilternet` or `afftdn`. |
-| `audio.compress` | `true` | Gentle 2:1 speech leveller before normalisation. |
-| `audio.deess` | `false` | ffmpeg de-esser on the voice. |
+| `audio.compress` | `true` | Gentle 2:1 speech leveller (both chains). |
+| `audio.deess` | `false` | simple chain: ffmpeg de-esser on the voice. |
+| `audio.deplosive` | `true` | voice chain: dynamic dip under 150 Hz on pops. |
+| `audio.expander` | `true` | voice chain: downward expander for quieter pauses. |
+| `audio.eq` | `[]` | voice chain: static EQ bells `[Hz, Q, gain dB]`; flat by default. |
+| `audio.deesser` | `true` | voice chain: split-band de-esser on the take's own sibilance band. |
+| `audio.duck_db` | `12.0` | voice chain: how far the music dips while the voice speaks. |
+| `audio.duck_attack` | `0.05` | voice chain: ducking attack (s). |
+| `audio.duck_release` | `0.5` | voice chain: ducking release (s). |
 | `audio.music` | `""` | Path to a music bed; empty is none. Record its licence yourself. |
 | `audio.music_duck_db` | `18.0` | Music level under speech, in dB below the voice. |
 | `cut.fade_ms` | `30` | Fade at every cut. |
 | `qa.loudness_tolerance` | `1.0` | Output must be within this many LU of the target. |
 | `qa.max_true_peak` | `-1.0` | Output true peak must be at or below this. |
+| `qa.min_crest` | `9.0` | voice chain: minimum voice crest (dB). |
+| `qa.max_limiter_share` | `0.05` | voice chain: most time the master limiter may be in gain reduction. |
+| `qa.max_pause_floor` | `-55.0` | voice chain: loudest allowed room tone in the pauses (dBFS). |
 
 ## Inputs and outputs
 
 - Input: `work/voice.wav`, `work/edl.json`, and `work/words.json` if present (used to measure room tone in pauses).
 - `work/mix.wav`: the finished audio, 48 kHz mono.
-- `work/audio.json`: measurements before and after (integrated loudness, true peak, loudness range, crest factor, room-tone floor, clipped samples), the steps applied, and the gate results.
-- Intermediate files: `work/voice_edit.wav`, `work/voice_clean.wav`, `work/voice_music.wav`.
-
-The stage fails when the integrated loudness misses the tolerance, the true peak is above the limit, or any sample clips.
+- `work/audio.json`: measurements before and after (integrated loudness, true peak, loudness range, crest, crest999, window crest, band balance, room-tone floor, clipped samples), every chain stage's numbers (`stages`), the master limiter's share of time in gain reduction (`limiter_share`), the steps applied, and the gate results.
+- Intermediate files: `work/voice_edit.wav`; voice chain: `work/voice_bus.wav`, `work/fx_bus.wav`; simple chain: `work/voice_clean.wav`, `work/voice_music.wav`.
 
 ## GPU and hardware
 
@@ -74,6 +120,7 @@ CPU only. The hardware table lists `cpu` as the single backend for this stage.
 rushes run <take> --profile talking-head --only audio
 rushes run <take> --profile talking-head --set audio.target_lufs=-14 --only audio
 rushes run <take> --profile talking-head --set audio.denoise=deepfilternet --only audio
+rushes run <take> --profile talking-head --set audio.chain='"simple"' --only audio
 rushes run <take> --profile talking-head --set audio.music=./bed.wav --set audio.music_duck_db=16 --only audio
 ```
 

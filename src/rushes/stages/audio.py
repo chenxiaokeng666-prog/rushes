@@ -1,6 +1,9 @@
 """audio: cut the master audio to the EDL (with click-free fades) and finish the voice to a loudness target.
 
-Chain: high-pass -> denoise (DeepFilterNet when installed, else ffmpeg afftdn; only when the room tone needs it) ->
+``audio.chain = "voice"`` (the default in the base profile): the measured voice finish chain in ``rushes.audio.chain``
+(numpy/scipy; DESIGN 10.5), gated on loudness, true peak, voice crest, master-limiter share, pause floor and clipping.
+
+``audio.chain = "simple"`` (the v0.1 chain, unchanged): high-pass -> denoise (DeepFilterNet when installed, else ffmpeg afftdn; only when the room tone needs it) ->
 optional de-esser -> gentle 2:1 leveller -> optional ducked music bed -> two-pass loudness normalisation with a true-peak
 ceiling (ffmpeg-normalize when installed, else ffmpeg loudnorm) -> measured and gated.
 """
@@ -12,7 +15,8 @@ import shutil
 from pathlib import Path
 
 from ..artifacts import read_artifact, write_artifact
-from ..audiolab import measure
+from ..audio import chain as voice_chain
+from ..audiolab import dynamics_gates, measure
 from ..pipeline import Ctx, StageFailed, stage
 from ..timeline import from_dicts, words_in_pieces
 from ..util import log, run, stderr_of, which
@@ -93,9 +97,57 @@ def _words_out(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
     return [(t0, t1) for t0, t1, _w in words_in_pieces(read_artifact(ctx.w("words.json"), "words"), from_dicts(pieces))]
 
 
+def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> None:
+    """The measured voice finish chain and its gates (crest on the voice bus; the rest on the finished mix)."""
+    if A.get("denoise") == "deepfilternet" and not which("deep-filter"):
+        raise StageFailed(
+            "audio denoise deepfilternet: the deep-filter binary is not on PATH (see docs/stages/audio.md)",
+            kind="missing_tool",
+            fix="install deep-filter or set [audio] denoise to a built-in engine",
+        )
+    rep = voice_chain.finish(edit, words, {**A, "sfx": []}, ctx.work)
+    fin, target = rep["out"], float(A["target_lufs"])
+    tol, tpmax = float(ctx.p("qa.loudness_tolerance", 1.0)), float(ctx.p("qa.max_true_peak", -1.0))
+    lim = dict(
+        min_crest=float(ctx.p("qa.min_crest", 9.0)),
+        max_limiter=float(ctx.p("qa.max_limiter_share", 0.05)),
+        max_floor=float(ctx.p("qa.max_pause_floor", -55.0)),
+    )
+    dv, dm = dynamics_gates(rep["voice"], rep["limiter_share"], **lim), dynamics_gates(fin, None, **lim)
+    rep["gates"] = {
+        "integrated": abs(fin["I"] - target) <= tol,
+        "true_peak": fin["TP"] <= tpmax,
+        "crest": dv["crest"],
+        "limiter": dv["limiter"],
+        "pause_floor": dm["pause_floor"],
+        "no_clipping": fin["clipped"] == 0,
+    }
+    warn_only = set(ctx.p("qa.warn_only") or [])
+    failed = [k for k, ok in rep["gates"].items() if not ok and k not in warn_only]
+    rep["pass"] = not failed
+    write_artifact(ctx.w("audio.json"), "audio", rep)
+    v = rep["voice"]
+    log(
+        f"audio (voice chain): {rep['in']['I']:.1f} -> {fin['I']:.1f} LUFS, TP {fin['TP']:.1f} dBTP, "
+        f"crest {v.get('crest')}/{v.get('crest_med')} dB, limiter {rep['limiter_share'] * 100:.2f} %, "
+        f"pause floor {fin.get('floor_pause')} dBFS"
+    )
+    if failed:
+        raise StageFailed(
+            f"audio gates failed: {failed} (measured I={fin['I']}, TP={fin['TP']}, crest={v.get('crest')}/"
+            f"{v.get('crest_med')}, limiter={rep['limiter_share']}, pause floor={fin.get('floor_pause')})",
+            kind="gate_failed",
+            fix="read work/audio.json and adjust [audio] (target loudness, true peak, denoise, expander) or the qa "
+            "thresholds, then re-run",
+        )
+
+
 @stage(
     "audio",
-    reads=["audio", "cut.fade_ms", "qa.loudness_tolerance", "qa.max_true_peak"],
+    reads=[
+        *("audio", "cut.fade_ms", "qa.loudness_tolerance", "qa.max_true_peak"),
+        *("qa.min_crest", "qa.max_limiter_share", "qa.max_pause_floor", "qa.warn_only"),
+    ],
     inputs=["work/voice.wav", "work/edl.json", "work/words.json"],
     outputs=["work/mix.wav", "work/audio.json"],
     tool="ffmpeg",
@@ -107,6 +159,8 @@ def audio(ctx: Ctx) -> None:
     edit = ctx.w("voice_edit.wav")
     splice(ctx.w("voice.wav"), edl["pieces"], int(ctx.p("cut.fade_ms", 30)), edit)
     words = _words_out(ctx, edl["pieces"])
+    if A.get("chain", "simple") == "voice":
+        return _voice(ctx, A, edit, words)
     before = measure(edit, words)
     rep: dict = {"in": before, "steps": []}
     cur = edit

@@ -179,6 +179,45 @@ SPEC: dict[str, dict[str, tuple]] = {
         "deess": (B, "ffmpeg deesser on the voice.", {}),
         "music": (S, "Path to a music bed (licence recorded in the take's manifest); empty = none.", {}),
         "music_duck_db": (F, "Music level under speech, in dB below the voice.", {"minimum": 0, "maximum": 40}),
+        "chain": (
+            S,
+            "voice = the measured voice finish chain (pre-gain to -23 LUFS, high-pass, de-plosive, conditional denoise, "
+            "expander, EQ, de-esser, leveler, peak catcher, gain solve with a true-peak limiter; dynamics gates); "
+            "simple = the v0.1 ffmpeg chain (high-pass, denoise, deess, compress, loudnorm).",
+            {"enum": ["voice", "simple"]},
+        ),
+        "eq": (
+            L,
+            "voice chain: static EQ bells as [Hz, Q, gain dB], e.g. [[250, 1.0, -2.0]] for a 2 dB cut at 250 Hz. Flat by "
+            "default: measure the take's band balance first (the bands in work/audio.json) before adding any.",
+            {"items": {"type": L, "items": {"type": "number"}, "minItems": 3, "maxItems": 3}},
+        ),
+        "deplosive": (
+            B,
+            "voice chain: dip the band under 150 Hz when it bursts 6 dB over its own 95th percentile (p/b pops); "
+            "vowels, whose fundamental lives in that band too, are not touched.",
+            {},
+        ),
+        "expander": (
+            B,
+            "voice chain: downward expander (2:1, at most -8 dB) below 12 dB over the measured room tone; quieter "
+            "pauses without a gate's chop.",
+            {},
+        ),
+        "deesser": (
+            B,
+            "voice chain: split-band de-esser on the take's own sibilance band (found from its most sibilant frames), "
+            "acting 6 dB under loud speech, 3:1, at most -8 dB. (audio.deess is the simple chain's.)",
+            {},
+        ),
+        "duck_db": (
+            F,
+            "voice chain: how far the music bed dips while the voice speaks (dB); between phrases it sits "
+            "music_duck_db - duck_db under the voice.",
+            {"minimum": 0, "maximum": 40},
+        ),
+        "duck_attack": (F, "voice chain: music ducking attack (s).", {"minimum": 0.001, "maximum": 2}),
+        "duck_release": (F, "voice chain: music ducking release (s).", {"minimum": 0.01, "maximum": 5}),
     },
     "matte": {
         "enabled": (
@@ -242,6 +281,24 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_pause": (F, "Longest pause left between words in the master (s).", {"minimum": 0}),
         "contact_sheet": (B, "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance.", {}),
         "warn_only": (L, "Gate names that warn instead of failing.", {"items": {"type": S}}),
+        "min_crest": (
+            F,
+            "Voice chain crest gate: the voice's crest (sample peak and 400 ms window median over speech RMS) must be at "
+            "least this (dB). Natural speech is 13-16; limiter-flattened speech 8-10.",
+            {"minimum": 0},
+        ),
+        "max_limiter_share": (
+            F,
+            "Voice chain limiter gate: the master limiter may be in gain reduction (> 0.5 dB) at most this share of the "
+            "time (0.05 = 5 %).",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "max_pause_floor": (
+            F,
+            "Voice chain pause-floor gate: room tone in the pauses (10th percentile of frames 120 ms from any word) "
+            "must be at or below this (dBFS).",
+            {"maximum": 0},
+        ),
         "matte_stability": (
             F,
             "matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses "

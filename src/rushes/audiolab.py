@@ -3,8 +3,13 @@
 I / LRA / TP / M_max   EBU R128 integrated loudness, loudness range, true peak, max momentary loudness (ffmpeg ebur128)
 crest, crest_med       transient peak vs speech RMS; crest_med = median over 400 ms speech windows. Natural close-mic
                        speech: 14-20 dB raw, 10-14 dB well processed, < 8 dB sounds squashed
+crest999               like crest, with the 99.9th percentile of |x| in speech frames as the peak (robust to one stray peak)
+bands                  speech-frame energy per band relative to the 400-1k band (dB): boom < 120 Hz ... air 9-16 kHz
 floor, floor_pause     noise floor (quietest 10 % of 50 ms frames); floor_pause = room tone away from any word
 clipped                samples at full scale
+
+Also: ``momentary_series`` (400 ms loudness every 100 ms), ``window_crest``, ``band_balance``, ``limiter_share`` (share of
+time a limiter is in gain reduction, from its input and output) and ``dynamics_gates`` (crest, limiter, pause floor).
 """
 
 from __future__ import annotations
@@ -15,6 +20,17 @@ import numpy as np
 import soundfile as sf
 
 from .media import r128
+
+BANDS = [
+    ("boom", 20, 120),
+    ("warm", 120, 200),
+    ("mud", 200, 400),
+    ("body", 400, 1000),
+    ("lowmid", 1000, 2000),
+    ("harsh", 2000, 5000),
+    ("sib", 5000, 9000),
+    ("air", 9000, 16000),
+]
 
 
 def db(x: float) -> float:
@@ -33,6 +49,69 @@ def pause_mask(nfr: int, n: int, sr: int, words: list[tuple[float, float]], gap:
     for a, b in words:
         ok &= ~((c > a - gap) & (c < b + gap))
     return ok
+
+
+def window_crest(fr: np.ndarray, act: np.ndarray, per: int = 8) -> float | None:
+    """Median over windows of ``per`` speech frames (8 x 50 ms = 400 ms) of sample peak / RMS, dB; None without speech.
+
+    Natural speech is about 13-16 dB; a limiter pinning every syllable pulls it to 8-10 dB."""
+    k = len(fr) // per * per
+    if not k:
+        return None
+    w = fr[:k].reshape(-1, per * fr.shape[1])
+    a = act[:k].reshape(-1, per).all(1)
+    if not a.any():
+        return None
+    pk = np.abs(w[a]).max(1)
+    rms = np.sqrt((w[a].astype(np.float64) ** 2).mean(1)) + 1e-12
+    return round(float(np.median(20 * np.log10(pk / rms + 1e-12))), 2)
+
+
+def band_balance(sp: np.ndarray, sr: int) -> dict[str, float]:
+    """Speech energy per band relative to the 400-1000 Hz body band (dB); bands above Nyquist are left out."""
+    from scipy import signal  # noqa: PLC0415
+
+    if sp.size < 4096:
+        return {}
+    f, p = signal.welch(sp, sr, nperseg=4096)
+    e = {k: float(p[(f >= a) & (f < b)].sum()) for k, a, b in BANDS if b <= sr / 2}
+    body = e.get("body", 0.0) + 1e-30
+    return {k: round(float(10 * np.log10(v / body + 1e-20)), 1) for k, v in e.items()}
+
+
+def momentary_series(path: str | Path) -> list[float]:
+    """Momentary loudness (400 ms) every 100 ms, LUFS (ffmpeg ebur128)."""
+    return r128(path)["M"]
+
+
+def limiter_share(before: np.ndarray, after: np.ndarray, sr: int, ms: float = 1.0) -> float:
+    """Share of the live time (input block peak > -60 dBFS) a limiter takes more than 0.5 dB off, per ``ms`` block.
+
+    The gain curve is smooth, so inside 1 ms the in/out peak ratio is the gain."""
+    n = max(1, round(sr * ms / 1000))
+    k = min(len(before), len(after)) // n * n
+    if not k:
+        return 0.0
+    pb = np.abs(before[:k]).reshape(-1, n).max(1) + 1e-9
+    pa = np.abs(after[:k]).reshape(-1, n).max(1) + 1e-9
+    live = pb > 1e-3
+    if not live.any():
+        return 0.0
+    return float((20 * np.log10(pb[live] / pa[live]) > 0.5).mean())
+
+
+def dynamics_gates(
+    m: dict, limiter: float | None, min_crest: float = 9.0, max_limiter: float = 0.05, max_floor: float = -55.0
+) -> dict[str, bool]:
+    """The voice dynamics gates on a ``measure`` result: crest (sample peak and 400 ms window median) >= ``min_crest``,
+    limiter in gain reduction < ``max_limiter`` of the time (None = not measured), pause floor <= ``max_floor``."""
+    cm = m.get("crest_med")
+    fl = m.get("floor_pause")
+    return {
+        "crest": m.get("crest", 0.0) >= min_crest and (cm is None or cm >= min_crest),
+        "limiter": limiter is None or limiter < max_limiter,
+        "pause_floor": fl is None or fl <= max_floor,
+    }
 
 
 def measure(path: str | Path, words: list[tuple[float, float]] | None = None) -> dict:
@@ -64,13 +143,12 @@ def measure(path: str | Path, words: list[tuple[float, float]] | None = None) ->
         "clipped": int((np.abs(x) >= 0.999).sum()),
         "speech_frac": round(float(act.mean()), 3),
     }
-    k8 = len(fr) // 8 * 8
-    if k8:
-        w8 = fr[:k8].reshape(-1, 8 * n)
-        a8 = act[:k8].reshape(-1, 8).all(1)
-        if a8.any():
-            cw = 20 * np.log10(np.abs(w8[a8]).max(1) / (np.sqrt((w8[a8].astype(np.float64) ** 2).mean(1)) + 1e-12) + 1e-12)
-            res["crest_med"] = round(float(np.median(cw)), 2)
+    if sp.size:
+        res["crest999"] = round(db(np.percentile(np.abs(sp), 99.9)) - db(rms_sp), 2)
+    cm = window_crest(fr, act)
+    if cm is not None:
+        res["crest_med"] = cm
+    res["bands"] = band_balance(sp, sr)
     if words:
         pm = pause_mask(len(frms), n, sr, words) & (frms > 1e-5)
         res["floor_pause"] = round(float(np.percentile(fdb[pm], 10)), 1) if pm.sum() >= 4 else None

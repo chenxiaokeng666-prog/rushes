@@ -141,6 +141,14 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `deess` | boolean |  | ffmpeg deesser on the voice. |
 | `music` | string |  | Path to a music bed (licence recorded in the take's manifest); empty = none. |
 | `music_duck_db` | number | 0..40 | Music level under speech, in dB below the voice. |
+| `chain` | string | `voice`, `simple` | voice = the measured voice finish chain (pre-gain to -23 LUFS, high-pass, de-plosive, conditional denoise, expander, EQ, de-esser, leveler, peak catcher, gain solve with a true-peak limiter; dynamics gates); simple = the v0.1 ffmpeg chain (high-pass, denoise, deess, compress, loudnorm). |
+| `eq` | array |  | voice chain: static EQ bells as [Hz, Q, gain dB], e.g. [[250, 1.0, -2.0]] for a 2 dB cut at 250 Hz. Flat by default: measure the take's band balance first (the bands in work/audio.json) before adding any. |
+| `deplosive` | boolean |  | voice chain: dip the band under 150 Hz when it bursts 6 dB over its own 95th percentile (p/b pops); vowels, whose fundamental lives in that band too, are not touched. |
+| `expander` | boolean |  | voice chain: downward expander (2:1, at most -8 dB) below 12 dB over the measured room tone; quieter pauses without a gate's chop. |
+| `deesser` | boolean |  | voice chain: split-band de-esser on the take's own sibilance band (found from its most sibilant frames), acting 6 dB under loud speech, 3:1, at most -8 dB. (audio.deess is the simple chain's.) |
+| `duck_db` | number | 0..40 | voice chain: how far the music bed dips while the voice speaks (dB); between phrases it sits music_duck_db - duck_db under the voice. |
+| `duck_attack` | number | 0.001..2 | voice chain: music ducking attack (s). |
+| `duck_release` | number | 0.01..5 | voice chain: music ducking release (s). |
 
 ## [matte]
 
@@ -189,6 +197,9 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `max_pause` | number | 0.. | Longest pause left between words in the master (s). |
 | `contact_sheet` | boolean |  | Write out/contact.jpg (one frame every few seconds) for a quick human or model glance. |
 | `warn_only` | array |  | Gate names that warn instead of failing. |
+| `min_crest` | number | 0.. | Voice chain crest gate: the voice's crest (sample peak and 400 ms window median over speech RMS) must be at least this (dB). Natural speech is 13-16; limiter-flattened speech 8-10. |
+| `max_limiter_share` | number | 0..1 | Voice chain limiter gate: the master limiter may be in gain reduction (> 0.5 dB) at most this share of the time (0.05 = 5 %). |
+| `max_pause_floor` | number | ..0 | Voice chain pause-floor gate: room tone in the pauses (10th percentile of frames 120 ms from any word) must be at or below this (dBFS). |
 | `matte_stability` | number | 0..1 | matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses 0.5 per frame on static-camera frames (0.010 = 1 %). |
 | `matte_min_area` | number | 0..1 | matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face. |
 

@@ -99,6 +99,14 @@ compress = true
 deess = false
 music = ""
 music_duck_db = 18.0
+chain = "voice"
+eq = []
+deplosive = true
+expander = true
+deesser = true
+duck_db = 12.0
+duck_attack = 0.05
+duck_release = 0.5
 
 [matte]
 enabled = false
@@ -140,6 +148,9 @@ av_sync_ms = 100.0
 max_pause = 1.2
 contact_sheet = true
 warn_only = []
+min_crest = 9.0
+max_limiter_share = 0.05
+max_pause_floor = -55.0
 matte_stability = 0.010
 matte_min_area = 0.02
 
