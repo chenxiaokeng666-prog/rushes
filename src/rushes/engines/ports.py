@@ -161,6 +161,13 @@ def validate_manifest_fields(m: Mapping[str, Any]) -> None:
         raise ValueError(f"params_schema is not a valid JSON Schema: {e.message}") from e
 
 
+def engine_fingerprint(m: Manifest, backend: str) -> str:
+    """`BoundEngine.fingerprint` for a manifest: id, version, weights (by content when on disk), backend class."""
+    weights = [fhash([w]) if Path(w).exists() else w for w in m.weights]
+    blob = {"id": m.id, "version": m.version, "weights": weights, "backend": backend_class(backend)}
+    return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
+
+
 @dataclass
 class EngineCtx:
     backend: str
@@ -250,6 +257,7 @@ class Port(Generic[Req, Res]):
         core: bool = True,
         result: type | None = None,
         prepare: Callable[[Any, EngineCtx, Manifest], Any] | None = None,
+        key: Callable[[Any, EngineCtx, Manifest], dict | None] | None = None,
     ):
         if family in PORTS:
             raise ValueError(f"a port for {family!r} already exists; use rushes.engines.port({family!r})")
@@ -258,6 +266,9 @@ class Port(Generic[Req, Res]):
         self.result = result
         # prepare(req, ctx, manifest) -> req: what Rushes adds to a request before a plugin gets it (a matte seed mask)
         self.prepare = prepare
+        # key(req, ctx, manifest) -> dict | None: range-cache key material for what prepare will add (None: nothing),
+        # computed before the cache is asked, so a changed input to prepare is a miss
+        self.key = key
         self._engines: dict[str, Engine] = {}
         PORTS[family] = self
 
@@ -378,10 +389,7 @@ class BoundEngine:
         The external tool fingerprint (ADR 0005) is not part of it yet: the manifest has no tool-version field, so an
         engine that depends on an external program's version folds it into ``version``.
         """
-        m = self.manifest
-        weights = [fhash([w]) if Path(w).exists() else w for w in m.weights]
-        blob = {"id": m.id, "version": m.version, "weights": weights, "backend": backend_class(backend or self.backend)}
-        return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
+        return engine_fingerprint(self.manifest, backend or self.backend)
 
     def record(self, ctx: Ctx) -> dict[str, Any]:
         """This stage's in-memory record in ``ctx.state`` (merged into state.json by the runner)."""

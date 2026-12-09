@@ -302,7 +302,9 @@ def terms_marker(m: Manifest) -> Path:
 def announce(m: Manifest, via: str) -> None:
     """The licence banner of a loaded plugin, one log line every time; the first time a plugin with terms (a
     non-commercial licence, say) is loaded on this machine, Rushes also prints the terms on stderr itself, even when
-    quiet: the plugin's own stderr is captured, so a notice there would never be seen."""
+    quiet: the plugin's own stderr is captured, so a notice there would never be seen. The marker is written even
+    when stderr goes nowhere (a service, a redirected job): the terms are also in the log banner, in qa.json and in
+    every bench result, so they are recorded wherever the output goes."""
     log(f"licence: {m.id} {m.version} ({m.licence}), opted in via {via}" + (f": {m.terms}" if m.terms else ""))
     if not m.terms:
         return

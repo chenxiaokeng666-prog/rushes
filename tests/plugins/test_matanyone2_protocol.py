@@ -193,7 +193,8 @@ def test_mask_seed_is_a_file_confined_to_the_take(clip, tmp_path):
     assert a[:, :20].min() > 0.7 and a[:, 30:].max() == 0
     outside = _mask_png(tmp_path / "outside.png", slice(0, 12))
     (take / "link.png").symlink_to(outside)
-    for bad in ("../outside.png", str(outside), "link.png", "masks/missing.png", ""):
+    for bad in ("../outside.png", str(outside), "link.png", "masks/missing.png", "", "C:x.png", "C:\\x.png",
+                "\\\\host\\share\\x.png", "masks\\..\\..\\outside.png", "/etc/passwd"):  # fmt: skip
         with pytest.raises(EngineError) as e:
             engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), _ectx(tmp_path, take=take, seed="mask", seed_mask=bad))
         assert e.value.kind == "bad_input" and "seed_mask" in e.value.message, bad
@@ -372,6 +373,67 @@ def test_rushes_run_mattes_with_the_plugin_seeded_by_a_builtin_engine(tmp_path, 
     state = json.loads(next((tmp_path / "out").rglob("state.json")).read_text())
     used = state["stages"]["matte"]["engines"]
     assert [e["engine"] for e in used] == ["matte/matanyone2"] and "NON-COMMERCIAL" in used[0]["terms"]
+
+
+def _cached_run(ctx: Ctx, clip: Path) -> tuple[np.ndarray, dict]:
+    bound = select("matte", ctx)
+    res = bound.run(MatteReq(rush=clip, f0=6, f1=12, fps=30.0), ctx)
+    return next(read_alpha(res.alpha)), dict(bound.record(ctx)["range_cache"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper")
+def test_editing_the_seed_mask_file_runs_the_range_again(tmp_path, on_path, clip):
+    """seed = mask: the range cache keys the mask file's content, not only its path."""
+    vals = {"matte.engine": "matte/matanyone2", "plugins.allow": ["matte/matanyone2"], "matte.params.seed": "mask",
+            "matte.params.seed_mask": "masks/first.png"}  # fmt: skip
+    _mask_png(tmp_path / "take" / "masks" / "first.png", slice(0, 12))
+    a1, c1 = _cached_run(_ctx(tmp_path, **vals), clip)
+    a2, c2 = _cached_run(_ctx(tmp_path, **vals), clip)
+    assert (c1, c2) == ({"hits": 0, "misses": 1}, {"hits": 1, "misses": 0})  # unchanged mask: a hit
+    assert np.array_equal(a1, a2)
+    _mask_png(tmp_path / "take" / "masks" / "first.png", slice(36, 48))  # edited in place, same path
+    a3, c3 = _cached_run(_ctx(tmp_path, **vals), clip)
+    assert c3 == {"hits": 0, "misses": 1} and a3[:, 80:].min() > 0.7 and a3[:, :50].max() == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper")
+def test_a_different_auto_seed_engine_changes_the_cache_key(tmp_path, on_path, clip, monkeypatch):
+    from rushes.engines import matte as matte_mod
+
+    vals = {"matte.engine": "matte/matanyone2", "plugins.allow": ["matte/matanyone2"]}
+    a1, c1 = _cached_run(_ctx(tmp_path, **vals), clip)
+    _, c2 = _cached_run(_ctx(tmp_path, **vals), clip)
+    assert (c1["misses"], c2["hits"]) == (1, 1)
+    MATTE.register(_strip_engine("matte/seed-right", side="right"))  # a better seed engine is installed
+    try:
+        monkeypatch.setattr(matte_mod, "SEED_ENGINES", ("matte/seed-right", "matte/seed-left"))
+        a3, c3 = _cached_run(_ctx(tmp_path, **vals), clip)
+    finally:
+        MATTE._engines.pop("matte/seed-right", None)
+    assert c3 == {"hits": 0, "misses": 1} and a3[:, 80:].min() > 0.7 and a1[:, 80:].max() == 0
+
+
+def test_engines_without_a_seed_keep_their_cache_key(ctx_factory, monkeypatch, clip):
+    """The port's key hook adds material only for engines that declare first_frame_mask."""
+    from rushes.engines.matte import fake_engine
+    from rushes.range_cache import RangeCache
+
+    seen: list[dict] = []
+    real = RangeCache.key
+
+    def spy(self, rh, f0, f1, fp, material, **kw):  # noqa: ANN001, ANN202
+        seen.append(material)
+        return real(self, rh, f0, f1, fp, material, **kw)
+
+    monkeypatch.setattr(RangeCache, "key", spy)
+    MATTE.register(fake_engine(id="matte/fake-key"))
+    try:
+        ctx = ctx_factory(**{"matte.engine": "matte/fake-key", "stages.skip": []})
+        ctx.stage = "matte"
+        select("matte", ctx).run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), ctx)
+    finally:
+        MATTE._engines.pop("matte/fake-key", None)
+    assert seen and all(set(m) == {"params", "req", "pad"} for m in seen)
 
 
 # ------------------------------------------------------------------------------------------------ the command line
