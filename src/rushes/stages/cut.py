@@ -18,7 +18,7 @@ from pathlib import Path
 
 from ..artifacts import read_artifact, write_artifact
 from ..lint import chapters as lint_chapters
-from ..pipeline import Ctx, StageFailed, stage
+from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
 from ..timeline import frame_pieces, from_dicts, to_output
 from ..util import jload, log, run, stderr_of, which
 
@@ -360,7 +360,7 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
 @stage(
     "cut",
     reads=["cut", "plan.chapter_min_gap", "plan.min_chapters", "render.export_timeline", "render.fps"],
-    inputs=["work/ingest.json", "work/words.json", "work/sentences.json", "work/flags.json", "work/plan.json"],
+    inputs=["work/ingest.json", "work/words.json", "work/sentences.json", "work/flags.json", "work/plan.json", TAKE_EDITS],
     outputs=["work/edl.json"],
     tool="ffmpeg",
 )

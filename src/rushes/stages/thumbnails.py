@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from ..artifacts import read_artifact, write_artifact
-from ..pipeline import Ctx, stage
+from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..util import log, run, which
 
 
@@ -123,7 +123,7 @@ def compose(frame: Image.Image, text: str, fpath: str | None, accent: str) -> tu
 @stage(
     "thumbnails",
     reads=["thumbnails", "brand_values"],
-    inputs=["work/edl.json", "work/ingest.json", "out/meta.json"],
+    inputs=["work/edl.json", "work/ingest.json", "out/meta.json", TAKE_EDITS],
     outputs=["out/thumbnails.json"],
     tool="ffmpeg",
 )

@@ -37,6 +37,35 @@
       "items": {
         "type": "string"
       }
+    },
+    "files": {
+      "type": "object",
+      "description": "Files under work/ and out/ a stage wrote: relative path -> {stage, key (the producer's stage key when it wrote the file), id [size, mtime_ns]}. A consumer's input fingerprint is the producer's key while the file is unchanged (ADR 0005).",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "stage",
+          "key",
+          "id"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "id": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "additionalProperties": false
+      }
     }
   },
   "additionalProperties": true

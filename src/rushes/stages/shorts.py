@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 
 from ..artifacts import read_artifact, write_artifact
-from ..pipeline import Ctx, stage
+from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..render.fastpath import cut_chain, encode, piece_starts
 from ..timeline import frame_pieces
 from ..util import log, norm_words, run
@@ -60,7 +60,10 @@ def find_windows(spans: list[dict], min_s: float, max_s: float, count: int) -> l
 @stage(
     "shorts",
     reads=["shorts", "captions", "brand_values", "hardware", "picture", "platforms"],
-    inputs=["work/edl.json", "work/words_out.json", "work/mix.wav", "work/picture.json", "work/sentences.json", "out/qa.json"],
+    inputs=[
+        *("work/edl.json", "work/ingest.json", "work/words_out.json", "work/mix.wav", "work/picture.json"),
+        *("work/sentences.json", "out/qa.json", TAKE_EDITS),
+    ],
     outputs=["out/shorts.json"],
     tool="ffmpeg",
 )

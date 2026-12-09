@@ -48,7 +48,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     except Exception:  # noqa: BLE001 - a broken manifest is reported by the stage itself
         clips = []
     bumpers = [Path(v).expanduser() for v in (ctx.p("render.intro"), ctx.p("render.outro")) if v]
-    return [ctx.w(f) for f in fixed] + clips + bumpers
+    return [ctx.w(f) for f in fixed] + clips + bumpers + [ctx.take / "edits.json"]  # redact (V10) reads edits.json
 
 
 def _delivery_choices(ctx: Ctx) -> list[EncoderChoice]:

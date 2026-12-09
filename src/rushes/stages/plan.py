@@ -6,7 +6,7 @@ import re
 
 from ..artifacts import read_artifact, write_artifact
 from ..llm import LLMError, Provider, ask_json
-from ..pipeline import Ctx, stage
+from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..util import log, norm_words
 
 STOP = set("a an the and or but so of to in on at for with my your our this that it is was i we you they he she".split())
@@ -39,7 +39,7 @@ def rule_chapters(sents: list[dict], cut: set[int], every: float) -> list[dict]:
 @stage(
     "plan",
     reads=["plan", "llm", "retakes.enabled"],
-    inputs=["work/sentences.json", "work/flags.json"],
+    inputs=["work/sentences.json", "work/flags.json", TAKE_EDITS],
     outputs=["work/plan.json"],
 )
 def plan(ctx: Ctx) -> None:

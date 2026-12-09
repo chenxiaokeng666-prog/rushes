@@ -29,8 +29,10 @@ It never reads global state, never prompts, and raises `StageFailed` with an act
 
 ## Caching
 
-A stage's cache key is a hash of: its source code, the files listed in `inputs` (size + first/last MiB), the
-profile values of the keys in `reads`, and the take's `edits.json` for cut/plan/scan. A stage re-runs when its key
+A stage's cache key is a hash of: its source code, the files listed in `inputs`, the profile values of the keys in
+`reads`, and the take's `edits.json` for the stages that declare it (`TAKE_EDITS`: plan, cut, scan, render,
+thumbnails, shorts). A rush is hashed in full; a file a stage wrote is keyed by its producer's stage key, recorded in
+`state.json` `files` (a file changed since, by hand, falls back to size + first/last MiB). A stage re-runs when its key
 changes or an output is missing. Changing `captions.max_chars` therefore re-runs captions, render, qa and the derived
 stages, but not transcription, cut or audio. `--force` ignores the cache; `--only`, `--from` and `--to` select stages.
 

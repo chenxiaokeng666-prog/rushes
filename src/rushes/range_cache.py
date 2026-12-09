@@ -42,7 +42,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .cache import atomic_write, rush_hash
+from .cache import atomic_write, hashes_memo, rush_hash
 from .util import fhash, log
 
 if TYPE_CHECKING:
@@ -361,7 +361,7 @@ def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
     pad = math.ceil(m.overlap_s * fps - 1e-9) if m.overlap_s > 0 else 0
     p0, p1 = max(0, f0 - pad), f1 + pad
     lead, keep = f0 - p0, f1 - f0
-    rh = rush_hash(rush, ctx.outdir.parent / "hashes.json")
+    rh = rush_hash(rush, hashes_memo(ctx.outdir))
     material = {"params": bound.params(ctx), "req": _req_extras(req), "pad": pad}
     cap = ctx.p("cache.range_max_gb")
     cache = RangeCache(default_root(), DEFAULT_MAX_GB if cap is None else float(cap))

@@ -23,6 +23,9 @@ input files made of size plus the first and last MiB. Three gaps appear once pic
 - **Input fingerprint**: Rushes in the **Take** are hashed in full once with BLAKE2b (stdlib) and memoised in
   `<run folder>/../hashes.json` by (path, size, mtime_ns, inode); intermediate artifacts keep the cheap
   size + head/tail fingerprint because Rushes wrote them and they change only through a stage.
+  Amended (v0.2 fix wave): an artifact is keyed by its producer's recorded stage key (`state.json` `files`: stage,
+  key, size and mtime), which catches a same-size rewrite in the middle of a large file; a file changed since its
+  producer wrote it falls back to the size + head/tail key.
 - **Range cache** for `unit = "range"` engines: results are stored content-addressed under
   `~/.cache/rushes/range/<engine>/<key>.<ext>`, keyed by (rush hash, start frame, end frame, engine fingerprint,
   params). The stage asks for the **Pieces** of the **Edit decision list** (plus `overlap_s` handles) and only missing

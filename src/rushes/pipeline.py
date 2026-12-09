@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .artifacts import read_artifact, stale_reason, write_artifact
-from .cache import RunLock, rush_hashes, stage_key
+from .cache import RunLock, hashes_memo, rush_hashes, stage_key
 from .contract import RushesError
 from .profiles import Profile
 from .util import fhash, jload, log, now, stderr_of
@@ -119,6 +119,11 @@ def mezzanine_path(ctx: "Ctx", k: int) -> Path:
 MEZZANINE_KEYS = ["stages.skip", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]
 
 
+# A stage input in the take folder: the edits file people and agents write (``inputs=[..., TAKE_EDITS]``). Every stage
+# that calls ``ctx.edits()`` declares it, so editing edits.json re-runs exactly those stages.
+TAKE_EDITS = "<take>/edits.json"
+
+
 class StageFailed(RushesError):
     """A stage could not finish. ``kind`` and ``fix`` reach the JSON envelope."""
 
@@ -143,7 +148,7 @@ class Stage:
     def input_paths(self, ctx: "Ctx") -> list[Path]:
         if callable(self.inputs):
             return list(self.inputs(ctx))
-        return [ctx.outdir / p for p in self.inputs]
+        return [ctx.take / p.removeprefix("<take>/") if p.startswith("<take>/") else ctx.outdir / p for p in self.inputs]
 
 
 REGISTRY: dict[str, Stage] = {}
@@ -267,17 +272,37 @@ def _engine_fp(ctx: Ctx, st: Stage) -> str | None:
         return f"unavailable:{e.kind}"
 
 
-def _input_fps(ctx: Ctx, paths: list[Path]) -> list[str]:
-    """Rushes (files in the take folder, not written by a stage) are hashed in full; artifacts keep the cheap key."""
-    memo = ctx.outdir.parent / "hashes.json"
+def _file_id(p: Path) -> list[int] | None:
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    return [st.st_size, st.st_mtime_ns] if p.is_file() else None
+
+
+def _input_fps(ctx: Ctx, paths: list[Path], consumer: str | None = None) -> list[str]:
+    """Input fingerprints (ADR 0005). Rushes (files outside the run folder) are hashed in full. A file a stage wrote is
+    keyed by the producer's recorded stage key (``state.json`` ``files``), as long as the file is still the one that
+    stage wrote (same size and mtime); otherwise, and for a stage's own earlier output (scan rewrites edl.json), the
+    cheap size + head/tail content key."""
     paths = [Path(p) for p in paths]
     is_rush = [p.is_file() and not p.is_relative_to(ctx.outdir) for p in paths]
-    hashes = iter(rush_hashes([p for p, r in zip(paths, is_rush) if r], memo))
-    return [f"{p.name}:{next(hashes)}" if r else fhash([p]) for p, r in zip(paths, is_rush)]
+    hashes = iter(rush_hashes([p for p, r in zip(paths, is_rush) if r], hashes_memo(ctx.outdir)))
+    produced = load_state(ctx).get("files") or {}
+    out = []
+    for p, r in zip(paths, is_rush):
+        if r:
+            out.append(f"{p.name}:{next(hashes)}")
+            continue
+        rec = produced.get(p.relative_to(ctx.outdir).as_posix()) if p.is_relative_to(ctx.outdir) else None
+        if rec and rec.get("stage") != consumer and rec.get("key") and rec.get("id") == _file_id(p):
+            out.append(f"{p.name}:{rec['stage']}:{rec['key']}")
+        else:
+            out.append(fhash([p]))
+    return out
 
 
 def cache_key(ctx: Ctx, st: Stage) -> str:
-    extra = [ctx.take / "edits.json"] if st.name in ("cut", "plan", "scan") else []
     return stage_key(
         st.name,
         st.version,
@@ -285,8 +310,35 @@ def cache_key(ctx: Ctx, st: Stage) -> str:
         _engine_fp(ctx, st),
         tool_fingerprint(st.tool),
         ctx.profile.subset(st.reads),
-        _input_fps(ctx, st.input_paths(ctx) + extra),
+        _input_fps(ctx, st.input_paths(ctx), st.name),
     )
+
+
+def _snapshot(ctx: Ctx) -> dict[str, list[int]]:
+    """``relative path -> [size, mtime_ns]`` of every file under work/ and out/ (what a stage may have written)."""
+    snap: dict[str, list[int]] = {}
+    for top in ("work", "out"):
+        d = ctx.outdir / top
+        if not d.is_dir():
+            continue
+        for f in d.rglob("*"):
+            fid = _file_id(f)
+            if fid is not None:
+                snap[f.relative_to(ctx.outdir).as_posix()] = fid
+    return snap
+
+
+def _record_produced(ctx: Ctx, name: str, key: str, before: dict[str, list[int]]) -> None:
+    """Every file the stage wrote (new or changed since ``before``) is recorded as produced by it under ``key``."""
+    after = _snapshot(ctx)
+    st = load_state(ctx)
+    files = st.setdefault("files", {})
+    for rel, fid in after.items():
+        if before.get(rel) != fid:
+            files[rel] = {"stage": name, "key": key, "id": fid}
+    for rel in [r for r in files if r not in after]:
+        del files[rel]
+    write_artifact(state_path(ctx), "state", st)
 
 
 def state_path(ctx: Ctx) -> Path:
@@ -303,6 +355,7 @@ def load_state(ctx: Ctx) -> dict:
         "stages": {},
         "history": [],
         "notes": [],
+        "files": {},
     }
     if not p.exists():
         return fresh
@@ -348,6 +401,7 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         log(f"{st.name}: cached")
         return True
     mark(ctx, st.name, "running")
+    before = _snapshot(ctx)
     t = time.time()
     log(f"{st.name}: start")
     ctx.stage = st.name
@@ -373,7 +427,9 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     info = {**ctx.state["stages"].get(st.name, {}), **info}  # engine, backend, fallbacks recorded by ctx.engines
     if ok:
         # post-run key: a stage may rewrite an input (scan -> edl)
-        mark(ctx, st.name, "done", key=cache_key(ctx, st), secs=secs, **info)
+        key = cache_key(ctx, st)
+        mark(ctx, st.name, "done", key=key, secs=secs, **info)
+        _record_produced(ctx, st.name, key, before)
         log(f"{st.name}: done in {secs}s")
     else:
         mark(ctx, st.name, "failed", key=None, secs=secs, error=(err or "")[:2000], **info)

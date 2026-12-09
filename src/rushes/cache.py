@@ -94,6 +94,11 @@ def _blake_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def hashes_memo(outdir: Path) -> Path:
+    """Where full rush hashes are memoised for a run folder: ``<take>/_rushes/hashes.json``, shared by its profiles."""
+    return Path(outdir).parent / "hashes.json"
+
+
 def rush_hashes(paths: list[Path], memo: Path) -> list[str]:
     """Full-file hashes for ``paths``; the memo is read once and rewritten once, only if something changed."""
     memo = Path(memo)

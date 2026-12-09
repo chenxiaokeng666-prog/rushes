@@ -11,7 +11,7 @@ import re
 import subprocess
 
 from ..artifacts import read_artifact, write_artifact
-from ..pipeline import Ctx, StageFailed, stage
+from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
 from ..util import log, run, which
 
 SECRETS = [
@@ -112,7 +112,9 @@ def ocr_frames(ctx: Ctx, edl: dict) -> list[dict]:
     return hits
 
 
-@stage("scan", reads=["scan"], inputs=["work/edl.json", "work/sentences.json"], outputs=["work/scan.json"], tool="ffmpeg")
+@stage(
+    "scan", reads=["scan"], inputs=["work/edl.json", "work/sentences.json", TAKE_EDITS], outputs=["work/scan.json"], tool="ffmpeg"
+)
 def scan(ctx: Ctx) -> None:
     """Secrets and personal data in the kept transcript (and optionally on screen, via OCR), before any picture work."""
     if not ctx.p("scan.enabled", True):

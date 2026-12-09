@@ -216,3 +216,94 @@ def test_rush_hashes_reads_memo_once(tmp_path, monkeypatch):
     assert len(set(hs)) == 3 and len(writes) == 1
     cache.rush_hashes(fs, memo)
     assert len(writes) == 1
+
+
+# ---------------------------------------------------------------------------------------------------- producer keys
+
+
+def _stages(write_big):
+    """Two throwaway stages: ``a`` writes work/a.bin (3 MB, the middle depends on profile key x.v), ``b`` reads it."""
+    from rushes.pipeline import Stage
+
+    ran: list[str] = []
+
+    def a(ctx):
+        ran.append("a")
+        write_big(ctx.w("a.bin"), int(ctx.p("x.v")))
+
+    def b(ctx):
+        ran.append("b")
+        ctx.w("b.json").write_text(json.dumps({"size": ctx.w("a.bin").stat().st_size}))
+
+    sa = Stage("a", a, ["x.v"], [], ["work/a.bin"], "", module="rushes.pipeline")
+    sb = Stage("b", b, [], ["work/a.bin"], ["work/b.json"], "", module="rushes.pipeline")
+    return sa, sb, ran
+
+
+def _big(path, v):
+    data = bytearray(3 << 20)
+    data[len(data) // 2] = v  # same size, same first and last MB: only the middle differs
+    path.write_bytes(bytes(data))
+
+
+def test_artifact_input_keyed_on_its_producer(ctx_factory):
+    """A stage-produced input is fingerprinted by the key its producer recorded, not by size + head/tail bytes."""
+    from rushes.pipeline import load_state, run_stage
+
+    sa, sb, ran = _stages(_big)
+    ctx = ctx_factory(**{"x.v": 1})
+    assert run_stage(ctx, sa) and run_stage(ctx, sb)
+    files = load_state(ctx)["files"]
+    assert files["work/a.bin"]["stage"] == "a" and files["work/a.bin"]["key"] == load_state(ctx)["stages"]["a"]["key"]
+    ctx.profile.values["x.v"] = 2  # a re-runs; its output differs only in the middle of a 3 MB file
+    ran.clear()
+    assert run_stage(ctx, sa) and run_stage(ctx, sb)
+    assert ran == ["a", "b"]
+    ran.clear()
+    assert run_stage(ctx, sa) and run_stage(ctx, sb)
+    assert ran == []  # nothing changed: both cached
+
+
+def test_hand_edited_artifact_falls_back_to_content(ctx_factory):
+    from rushes.pipeline import run_stage
+
+    sa, sb, ran = _stages(_big)
+    ctx = ctx_factory(**{"x.v": 1})
+    assert run_stage(ctx, sa) and run_stage(ctx, sb)
+    ctx.w("a.bin").write_bytes(b"edited by hand")  # no stage wrote this: its recorded producer no longer vouches for it
+    ran.clear()
+    assert run_stage(ctx, sb)
+    assert ran == ["b"]
+
+
+def test_stage_rewriting_its_own_input_stays_cached(ctx_factory):
+    """scan rewrites edl.json (policy cut): its own rewrite must not invalidate it on the next run."""
+    from rushes.pipeline import Stage, run_stage
+
+    ran: list[str] = []
+
+    def rewrite(ctx):
+        ran.append("s")
+        f = ctx.w("e.json")
+        f.write_text(json.dumps({"n": json.loads(f.read_text())["n"] + 1}))
+
+    s = Stage("s", rewrite, [], ["work/e.json"], ["work/e.json"], "", module="rushes.pipeline")
+    ctx = ctx_factory()
+    ctx.w("e.json").write_text('{"n": 0}')
+    assert run_stage(ctx, s) and run_stage(ctx, s)
+    assert ran == ["s"]
+
+
+def test_edits_file_is_a_declared_input():
+    from rushes.pipeline import TAKE_EDITS, load_stages
+
+    st_ = load_stages()
+    for name in ("plan", "cut", "scan", "thumbnails", "shorts"):
+        assert TAKE_EDITS in st_[name].inputs, name
+
+
+def test_render_keyed_on_edits_file(ctx_factory):
+    from rushes.pipeline import load_stages
+
+    ctx = ctx_factory()
+    assert ctx.take / "edits.json" in load_stages()["render"].input_paths(ctx)
