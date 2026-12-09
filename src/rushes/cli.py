@@ -583,9 +583,9 @@ def cmd_contract(args: argparse.Namespace) -> int:
     if getattr(args, "markdown", False):
         from .contract import contract_markdown  # noqa: PLC0415
 
-        sys.stdout.write(contract_markdown())
+        sys.stdout.write(contract_markdown(build_parser()))
         return 0
-    c = contract()
+    c = contract(build_parser())
     _out(
         args,
         c,
