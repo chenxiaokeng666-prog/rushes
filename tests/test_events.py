@@ -351,3 +351,28 @@ def test_events_to_fd_keep_stdout_one_envelope(sample_run, capfd):
         evs = [json.loads(x) for x in f.read().splitlines()]
     assert rc == 0 and json.loads(capfd.readouterr().out)["ok"] is True  # stdout: the indented envelope alone
     assert check_sequence(evs) == [] and [e["type"] for e in evs] == ["run_start", "start", "done", "run_end"]
+
+
+# ------------------------------------------------------------------------------------------------ per-piece stages
+
+from .test_matte import _ctx as _matte_ctx  # noqa: E402
+from .test_matte import _ramp_clip, fake_matte  # noqa: E402, F401 (fixture)
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_matte_reports_progress_per_piece(ctx_factory, tmp_path, fake_matte):  # noqa: F811
+    """A per-piece stage reports each piece (skipped ones too) through ctx.events; the last reaches fraction 1."""
+    from rushes.pipeline import load_stages, run_stage
+
+    fake_matte()
+    ctx, _ = _matte_ctx(ctx_factory, _ramp_clip(tmp_path / "take.mp4"), 2.0, [(0.2, 0.8), (1.2, 1.9)], present=lambda t: t < 1.0)
+    buf = io.StringIO()
+    ctx.events = Events(sinks=[buf], throttle_s=0.0, work_file=False)
+    ctx.events.start_run(ctx.outdir, ["matte"], take=str(ctx.take), profile="t")
+    assert run_stage(ctx, load_stages()["matte"])
+    ctx.events.end_run(True, None)
+    evs = _lines(buf)
+    assert check_sequence(evs) == []
+    prog = [e for e in evs if e["type"] == "progress"]
+    assert [(e["piece"], e["pieces"]) for e in prog] == [(0, 2), (1, 2)]
+    assert prog[-1]["fraction"] == 1.0 and prog[0]["fraction"] == 0.5 and prog[-1]["frames"] > prog[0]["frames"] > 0
