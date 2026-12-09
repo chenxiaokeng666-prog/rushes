@@ -20,7 +20,8 @@ and polish a very specific, singular file that's for that type of video." Format
   whole list; `profile explain` shows that.)
 - `src/rushes/schema.py` is the single source of truth for keys; the JSON Schema and `docs/profile-reference.md` are
   generated from it and a test fails when they drift.
-- New: every profile file may carry `profile_version = N` (absent = 1). The loader migrates older files in memory with
+- New (planned, not implemented in v0.2; it lands with the first key rename): every profile file may carry
+  `profile_version = N` (absent = 1). The loader migrates older files in memory with
   ordered, tested migration functions and warns; `rushes profile migrate <name>` rewrites the file and appends a
   `changelog` line. Keys are only added in minor releases; a rename ships as a migration plus one release of
   deprecation warnings (api-and-interface-design: prefer addition over modification; Hyrum's law).

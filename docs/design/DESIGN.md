@@ -497,7 +497,7 @@ v0.1's `rushes.llm` stays the only path to a model. Additions:
 ADR 0001. v0.1 already implements most of this; additions are marked **new**.
 
 **File.** TOML. Top-level keys: `name`, `description`, `extends`, `brand`, `platforms`, `changelog`,
-**`profile_version`** (new, default 1), **`plugins`** (new, `{allow = ["matte/matanyone2"]}`). Sections per stage
+**`profile_version`** (planned, not in v0.2: see "Versioning and migration"), **`plugins`** (new, `{allow = ["matte/matanyone2"]}`). Sections per stage
 (`[cut]`, `[audio]`, `[matte]` ...), each with an `enabled` key where the stage is optional, an `engine` key where
 the stage has a port, and `[<stage>.params]` for engine parameters (validated against the engine's schema).
 
@@ -520,7 +520,10 @@ than 180 days; QA reads safe zones, limits and loudness references from them; pa
 suggestions (v0.1). **New:** schema entries carry `since` (version added) and optional `deprecated` (replacement key),
 which drive warnings and the reference docs.
 
-**Versioning and migration (new).** `profile_version` increments when a key is renamed or changes meaning. Migrations
+**Versioning and migration (planned; not implemented in v0.2).** v0.2 renames no key, so there is nothing to migrate
+yet and the loader does not accept a `profile_version` key (an unknown top-level key is a profile error). The first
+release that renames a key or changes its meaning adds `profile_version` (absent = 1) together with its first
+migration. Then: `profile_version` increments when a key is renamed or changes meaning. Migrations
 are pure functions `migrate_vN_to_vN1(dict) -> dict`, run in order in memory with a warning; `rushes profile migrate`
 rewrites the file and appends a changelog line. Property tests: migrations are idempotent and their output validates.
 

@@ -41,6 +41,20 @@ def test_cli_profile_invalid_exit_2(tmp_path, capsys):
     assert env["ok"] is False and env["error"]["kind"] == "profile_invalid"
 
 
+def test_cli_reference_doc_in_sync(capsys):
+    """docs/reference/cli.md is generated from the contract (commands, tiers, flags, error kinds, exit codes)."""
+    from pathlib import Path
+
+    from rushes.contract import contract_markdown
+
+    md = contract_markdown()
+    assert "| `run` | stable |" in md and "| `missing_tool` | 127 |" in md and "--confirm-public" in md
+    doc = Path(__file__).resolve().parent.parent / "docs" / "reference" / "cli.md"
+    assert doc.read_text() == md, "run: rushes contract --markdown > docs/reference/cli.md"
+    assert main(["contract", "--markdown"]) == 0
+    assert capsys.readouterr().out == md
+
+
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 def test_run_json_failed_stage_has_fix(sample_run, capfd):
     rc = main(

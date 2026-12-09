@@ -476,6 +476,11 @@ def cmd_review(args: argparse.Namespace) -> int:
 
 
 def cmd_contract(args: argparse.Namespace) -> int:
+    if getattr(args, "markdown", False):
+        from .contract import contract_markdown  # noqa: PLC0415
+
+        sys.stdout.write(contract_markdown())
+        return 0
     c = contract()
     _out(
         args,
@@ -625,6 +630,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("contract", help="the JSON contract: commands, flags, error kinds, exit codes")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--markdown", action="store_true", help="the contract as the docs/reference/cli.md page")
     p.set_defaults(fn=cmd_contract)
     return ap
 

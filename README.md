@@ -64,6 +64,7 @@ non-interactive, every result is a file, and every model output is checked by co
 
 ```bash
 pip install "rushes[asr]"          # adds faster-whisper; or use whisper.cpp (docs/stages/transcribe.md)
+                                   # extras: matte, face, graphics, ocr, publish (docs/hardware.md)
 rushes doctor                      # ffmpeg, encoders that actually work, GPUs, optional tools
 rushes run ./my-take --profile talking-head
 ```
@@ -149,19 +150,29 @@ the concept is in [docs/profiles.md](docs/profiles.md).
 
 ## Tools per stage
 
-| Stage | Default | Alternatives / plugins | v0.1 |
+| Stage | Default | Alternatives / plugins | v0.2 |
 |---|---|---|---|
 | Transcribe | whisper.cpp, faster-whisper (MIT) | sidecar transcript; WhisperX, Parakeet (roadmap); CrisperWhisper (plugin, non-commercial weights) | full |
 | Retakes and filler | Rushes retake detector (deterministic) + optional LLM | | full |
 | Cut | word-boundary EDL; ffmpeg silencedetect; auto-editor (Unlicense) | | full |
-| Safety scan | built-in patterns, gitleaks (MIT), RapidOCR (Apache-2.0) | Presidio (roadmap) | simple |
-| Audio | ffmpeg chain, DeepFilterNet (MIT/Apache), ffmpeg-normalize (MIT) | LSP plugins (plugin) | full |
-| Captions | pysubs2 (MIT) + libass (ISC) | HyperFrames caption blocks (roadmap) | full |
-| Picture | ffmpeg (fit, denoise, LUT, grade) | BiRefNet matte via rembg, skin retouch, auto-zoom (roadmap) | simple |
-| Render | ffmpeg, GPU encoder auto-pick with CPU fallback | HyperFrames motion graphics (roadmap); Remotion (plugin, source-available) | full |
-| QA | ffmpeg ebur128 / blackdetect / freezedetect, Rushes gates | VMAF, lip-sync check (roadmap) | full |
-| Package / thumbnails / shorts | Rushes packager, frame picker + scorecard, window finder | subject reframing with RF-DETR / MediaPipe (roadmap) | simple |
+| Safety scan | built-in patterns, gitleaks (MIT), RapidOCR (Apache-2.0); on-screen secrets blurred | Presidio (roadmap) | full |
+| Audio | ffmpeg voice chain (de-plosive, expander, de-esser, compression, loudness), DeepFilterNet (MIT/Apache), ffmpeg-normalize (MIT) | LSP plugins (plugin) | full |
+| Matte | BiRefNet (MIT, ONNX Runtime; model picked for your hardware), MediaPipe selfie (Apache-2.0) | MatAnyone 2 (plugin, non-commercial; not built yet) | full |
+| Skin | Rushes frequency separation on a MediaPipe face mesh (no generative model) | | full |
+| Background blur | Rushes bokeh: clean plate, disc blur in linear light, edge-aware composite; Video Depth Anything Small (Apache-2.0) for depth | | full |
+| Camera overlay | Rushes corner scorer + ffmpeg composite (rounded, circle, cut-out) | | full |
+| Motion graphics | HyperFrames (Apache-2.0, pinned): lower thirds, link, chapter and end cards | Remotion (plugin, source-available) | full |
+| Captions | pysubs2 (MIT) + libass (ISC), placed clear of faces and overlays | HyperFrames caption blocks (roadmap) | full |
+| Picture | ffmpeg (fit, denoise, LUT, grade) | auto-zoom (roadmap) | simple |
+| Render | ffmpeg, GPU encoder auto-pick with CPU fallback, lossless mezzanine for pixel stages | | full |
+| QA | ffmpeg ebur128 / blackdetect / freezedetect, Rushes gates (matte, skin, bokeh, overlays) | VMAF (informational), lip-sync check (roadmap) | full |
+| Thumbnails | real frames, matte cut-out, HTML templates, 320 px scorecard with RapidOCR | | full |
+| Package / shorts | Rushes packager, window finder | subject reframing with RF-DETR / MediaPipe (roadmap) | simple |
 | Publish | google-api-python-client (Apache-2.0), private by default | other platforms via the Publisher interface (roadmap) | full (YouTube) |
+
+Heavy engines can run on another machine's GPU over the LAN ([remote workers](docs/remote-workers.md)); `rushes bench
+matte` measures speed, memory, stability and halo per engine and backend
+([benchmark](docs/explanation/matting-benchmark.md)).
 
 The full registry (88 components with licence tier, hardware backends and update source) is
 [components/registry.yaml](components/registry.yaml), rendered as [docs/components/](docs/components/README.md).
@@ -186,8 +197,11 @@ never code, and stop when out/qa.json passes. Do not publish.
 
 ## Status
 
-Alpha. The CLI, the profile format and the stage contract are usable today; some stages are simple working versions
-with the stronger tool on the roadmap (marked above and in each stage page). See [ROADMAP.md](ROADMAP.md) and
+Alpha, version 0.2. The CLI, the JSON contract (`rushes contract --json`), the profile format and the stage contract
+are usable today. 0.2 adds the picture stages: subject matte, skin evening, background blur, camera overlay, motion
+graphics, thumbnail cut-outs and on-screen redaction, each with its own qa gates. Some stages are still simple working
+versions with the stronger tool on the roadmap (marked above and in each stage page). Next is 0.3: more formats
+(podcast, gameplay, vertical-first, screen zoom) and a fast review loop. See [ROADMAP.md](ROADMAP.md) and
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Contributing

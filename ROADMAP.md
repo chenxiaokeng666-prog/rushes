@@ -4,20 +4,29 @@ The detailed design and the phased plan (v0.2 visual quality, v0.3 formats, v0.4
 launch) are in [docs/design/DESIGN.md](docs/design/DESIGN.md) and [docs/design/PLAN.md](docs/design/PLAN.md). This page
 is the short summary.
 
-v0.1 runs end to end on CPU. Stages marked **simple** work today with a basic implementation; the stronger pick from
-the component registry is next.
+The plan with every task and its acceptance test is [docs/design/PLAN.md](docs/design/PLAN.md); this page tracks
+what has shipped and what is next. Released versions and their changes: [CHANGELOG.md](CHANGELOG.md).
 
-## v0.2
+## v0.1 (shipped)
 
-- picture: background blur with a BiRefNet matte (via rembg, explicit MIT model, never the non-commercial default) plus
-  a temporal alpha filter; deterministic skin evening (frequency separation, no generative models).
-- screen recordings: auto-zoom from speech + OCR targets, spring camera with dead zone; optional cursor/click log.
-- shorts: subject-tracking reframe (MediaPipe / RF-DETR Apache sizes, One-Euro smoothing).
-- thumbnails: subject cut-out and HTML templates rendered headless; feed-size OCR in the scorecard.
-- motion graphics: HyperFrames overlay layers (lower thirds, link cards, end cards) rendered as alpha and composited by ffmpeg.
-- scan: Presidio PII on transcript and OCR text.
-- ingest: multi-device drift check (audalign).
-- transcribe: WhisperX alignment, Parakeet via onnx-asr for fast CPU ASR.
+The whole pipeline end to end on CPU: ingest, transcribe, retakes, plan, cut, safety scan, picture, audio, captions,
+render, qa, package, thumbnails, shorts, and private-by-default YouTube publishing. Stages marked **simple** in the
+README and the stage pages work with a basic implementation.
+
+## v0.2: foundations and visual quality (shipped)
+
+- Foundations: the versioned JSON envelope and `rushes contract`, engine ports with backend probing and CPU fallback,
+  per-piece range cache, hardware plan in `rushes doctor`, model store with hashes, pinned Node tools, remote GPU
+  workers over the LAN, `rushes bench`, `rushes review`.
+- Picture: BiRefNet and MediaPipe mattes with a temporal filter, skin evening (never generative), background blur
+  with an optional depth model, camera overlay for screen formats, HyperFrames motion graphics, captions placed clear
+  of faces and overlays, on-screen secret redaction, thumbnail cut-outs with feed-size scorecards.
+- Sound: the voice chain (de-plosive, expander, de-esser, compression, loudness) with crest, limiter and A/V offset
+  gates.
+
+Not in v0.2, moved on: auto-zoom for screen recordings (v0.3 T9), subject-tracking reframe for shorts (v0.3 T8),
+Presidio PII (v0.3 T13), audalign drift (v0.3 T0), WhisperX alignment (v0.3 T1), the MatAnyone 2 plugin (waits on a
+licence decision), `profile_version` and migrations (with the first key rename).
 
 ## v0.3
 
@@ -33,6 +42,6 @@ the component registry is next.
 - podcast: diarization (pyannote) and a speaker-driven camera switcher.
 - gameplay: game/voice separation and a highlight scorer.
 - music video: beat tracking (beat_this) and cut-to-beat.
-- QA: VMAF against the mezzanine, lip-sync offset check.
+- QA: VMAF against the composed picture (today informational, against the mezzanine), lip-sync offset check.
 - publish: TikTok, Instagram, LinkedIn, Vimeo publishers (draft/private by default).
 - analytics: retention-to-edit learner that tunes profile defaults from real audience data.
