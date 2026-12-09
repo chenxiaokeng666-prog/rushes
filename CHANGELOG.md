@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Structured feedback (`rushes.feedback/1`, `rushes feedback apply`): `<take>/feedback.json` approves, rejects or changes review-pack decisions by id (pinned `rev`/`key`); the structured parts map deterministically onto `edits.json` (new optional `captions`, `graphics` and per-take `profile` fields) with every change reported by its source id; unknown ids and key mismatches are usage errors, changed revs are conflicts unless `--force`; notes and free text are listed for the agent (`--propose`: LLM proposals, validated, never applied); an applied-log in the run folder makes re-applying a no-op. Docs in `docs/how-to/feedback.md`.
 - Progress events (`rushes.event/1`, `rushes.events`): `rushes run` emits run_start, per stage start / progress (fraction, piece, frames, fps, ETA) / preview / gate and exactly one done (cache hit, miss or skip) or error, then run_end, to `work/events.ndjson` on every run and, with `--events -|fd:N|PATH`, to stdout (envelope as the last line, compact), a file descriptor or a file. Schema in `src/rushes/data/schema/event.schema.json` and `rushes contract --json` (`events`); stages report through `ctx.events`; docs in `docs/reference/events.md`.
 
 ## [0.2.0] - 2026-12-09
