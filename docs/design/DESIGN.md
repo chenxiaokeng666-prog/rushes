@@ -993,11 +993,10 @@ Only decisions that change what gets built and that the evidence cannot settle. 
 2. **When to flip the repository public, and when to launch.** *Recommendation:* flip public quietly when v0.2 is
    done (issues and early users start), announce with Show HN at v1.0 on a weekday between 12:00 and 17:00 UTC, with
    one secondary channel. Alternative: stay private until v1.0.
-3. **Demo footage with a person.** The matting, skin and bokeh demo needs a person on camera; the contributing rules
-   say no identifiable person without a written release. Options: (a) US-government public-domain footage of a
-   speaker (legal, but uses a real person's likeness in a product demo), (b) commission a short CC0 clip with a
-   signed release, (c) volunteers with releases, (d) no person in the demo (screen tutorial and graphics only).
-   *Recommendation:* (b), a small paid one-off within the project budget, or (d) if no spend is wanted.
+3. **Demo footage with a person.** *Resolved 2026-12-09: public-domain/CC footage, never the author.* The demo uses a
+   raw, uncut answer from a NASA public-domain interview plus a NASA visualization as screen b-roll; no name, title or
+   logo of the speaker in Rushes graphics, and a "NASA does not endorse Rushes" credit line. Sources, licence evidence,
+   rejected candidates and the storyboard: `docs/design/demo-plan.md`.
 4. **Ship the non-commercial matting plugin wrapper from this repository?** The wrapper code would be Apache-2.0; the
    model it drives is not. *Recommendation:* yes, as a separately installed package in `plugins/rushes-matanyone2/`,
    never a dependency of `rushes`, with the licence terms printed on install and in every qa.json that used it.
@@ -1037,8 +1036,8 @@ questions were settled here as the designer's call)*:
   files are migrated forever: `edits.json` v1 and profiles without `profile_version` keep loading.
 - *Joining windows.* Windows are composited into lossless FFV1 parts, stream-copied together, then encoded once for
   delivery with the chosen encoder (ADR 0006). This costs disk, not quality, and works with every hardware encoder.
-- *Benchmark footage.* Until open decision 3 is settled, v0.2 picture work is verified on a synthetic scene and a
-  public-domain clip without an identifiable person; the person-clip rows of the matte report are marked pending.
+- *Benchmark footage.* v0.2 picture work is verified on a synthetic scene and on the public-domain interview trim from
+  `docs/design/demo-plan.md` (open decision 3, resolved).
 
 **Left to the builder:** Exact internal helper names; the order of tasks inside a milestone
 where PLAN.md marks them independent; numeric defaults not given here (set from the benchmark clip and recorded in the

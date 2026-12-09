@@ -485,8 +485,8 @@ fps, peak RSS, stability, halo score, wall time).
 **Tests:** `test_bench_with_fake_engines_reports_all_fields`.
 
 **Acceptance:** the report page contains a table with mediapipe and birefnet on CPU and one GPU backend, and a
-side-by-side still (hair, hand, chair edge) per engine. Blocked on open decision 3 (demo footage) only for the person
-clip; use a public-domain clip with a person if the maintainer approves, else a synthetic test scene and say so.
+side-by-side still (hair, hand, chair edge) per engine. The person clip is the public-domain NASA interview trim chosen
+in `docs/design/demo-plan.md` (open decision 3, resolved: public-domain/CC footage, never the author).
 
 - [ ] Steps as standard. Commit: `feat(bench): engine benchmark command and matting report`.
 
@@ -727,7 +727,7 @@ read back; an analytics report on fixture data; every publisher refuses public w
 | L1 stability contract | ADR 0012 tiers applied; `rushes_json` frozen at 1; deprecations cleared | contract test diff against v0.4 shows only additions for stable commands |
 | L2 profile packs | `rushes profile pack` export/import; community pack convention | a pack round-trips; `--profile-path` consumes it |
 | L3 docs site | MkDocs Material on GitHub Pages; Diataxis layout complete; generated reference; drift check in CI | link check passes; every stage has reference + how-to; tutorials run verbatim in CI (doc tests) |
-| L4 demo assets | 12-20 s before/after MP4 under 10 MB (1280x720, burned captions, silent-friendly), animated WebP fallback, CLI SVG cast, PNG poster, `demo/SOURCES.md`; gallery of three profiles | footage CC0/public domain per open decision 3; metadata stripped (`-map_metadata -1`); scrub check on media tags passes |
+| L4 demo assets | 12-20 s before/after MP4 under 10 MB (1280x720, burned captions, silent-friendly), animated WebP fallback, CLI SVG cast, PNG poster, `demo/SOURCES.md`; gallery of three profiles | footage per `docs/design/demo-plan.md` (open decision 3 resolved: public-domain/CC footage, never the author), credit line in the caption; metadata stripped (`-map_metadata -1`); scrub check on media tags passes |
 | L5 README final | 180-240 lines: logo, one-line definition, 5 badges, nav row, demo, two-line install + agent setup prompt, why, quickstart, how it works, profiles, tools table, comparison (verified cells), status, contributing, licence | a newcomer follows it verbatim in a clean container on Linux and macOS |
 | L6 packaging | PyPI trusted publishing (open decision 5), provenance attestations, `pipx`/`uv tool install rushes` on Linux/macOS/Windows | install + `rushes doctor` + sample run on each OS in CI |
 | L7 release readiness | open-sourcing workflow: full-history secrets audit (gitleaks over all commits, Actions logs, releases), readiness script clean, branch protection/rulesets, required checks, secret scanning + push protection, Discussions, issue labels, 15-30 labelled issues with >= 5 good first issues | readiness script reports no unexplained gaps; audit report attached to the release PR |
