@@ -92,6 +92,30 @@ def test_halo_score_grows_with_background_in_the_edge_band():
 
 
 @ffmpeg_only
+def test_bench_never_forks_a_multi_threaded_parent(clip, fakes, tmp_path):
+    """Each row runs in a spawned process (no os.fork from a parent with threads: Python warns, and it can deadlock);
+    the child reports its own peak RSS (getrusage RUSAGE_SELF), not pages inherited from the parent."""
+    import threading
+    import warnings
+
+    from rushes.bench import bench
+
+    fakes("disc", "matte/fake-threads")
+    stop = threading.Event()
+    t = threading.Thread(target=stop.wait, daemon=True)
+    t.start()
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = bench("matte", ["matte/fake-threads"], clip, tmp_path / "bench")
+    finally:
+        stop.set()
+    assert not [w for w in caught if "fork" in str(w.message)], [str(w.message) for w in caught]
+    (row,) = res["rows"]
+    assert row["status"] == "ok" and 0 < row["peak_rss_gb"] < 4
+
+
+@ffmpeg_only
 def test_bench_writes_partial_json_after_each_engine(clip, fakes, tmp_path, monkeypatch):
     """A stopped run keeps the finished rows: after engine one the JSON file already exists with that row."""
     import rushes.bench as b
@@ -125,6 +149,7 @@ class FakeClient:
             "engines": {engine_id: {"version": version, "backends": list(backends)}},
         }
         self.jobs: dict[str, object] = {}
+        self.engine = None
 
     def health(self, max_age=30.0):
         from rushes.engines import EngineError
@@ -145,9 +170,9 @@ class FakeClient:
         from rushes.engines.remote import decode_value, encode_value
 
         self.root.mkdir(parents=True, exist_ok=True)
-        with open(self.root / "runs.log", "a") as f:  # bench forks: the parent only sees files
+        with open(self.root / "runs.log", "a") as f:  # bench runs each row in a child process: the parent only sees files
             f.write(msg["backend"] + "\n")
-        eng = MATTE._engines[msg["engine"]]
+        eng = self.engine or MATTE._engines[msg["engine"]]  # pickled along: the child has no test registrations
         req = decode_value(msg["req"], lambda kind, ref: self.clip, ("rushes.",))
         job = "ab" * 8
         root = self.root / job
@@ -169,8 +194,10 @@ class FakeClient:
 @pytest.fixture
 def worker(clip, tmp_path):
     def make(engine_id, **kw):
+        from rushes.engines.matte import MATTE
+
         c = FakeClient(engine_id, **kw)
-        c.clip, c.root = clip, tmp_path / "worker"
+        c.clip, c.root, c.engine = clip, tmp_path / "worker", MATTE._engines.get(engine_id)
         c.runs_log = c.root / "runs.log"
         return c
 

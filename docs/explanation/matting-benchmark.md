@@ -9,7 +9,7 @@ rushes bench matte --clip nasa-giss-interview_raw_1080p.mp4 --start 8 --seconds 
 ```
 
 The clip, its licence and its sha256 are in `examples/bench/MANIFEST.md` (it ships as a release asset, not in git).
-Each engine runs in its own forked process, so its peak memory is its own and an out-of-memory kill is a row, not a
+Each engine runs in its own spawned process, so its peak memory is its own and an out-of-memory kill is a row, not a
 crash. A backend an engine lists but that cannot run on the machine is reported as "not run", never dropped. When a
 remote worker is configured (`RUSHES_REMOTE_URL`, see [remote workers](../remote-workers.md); `--no-remote` or
 `hardware.remote = "off"` ignores it), the bench adds one `remote:<backend>` row per backend the worker offers for the

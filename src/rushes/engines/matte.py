@@ -321,4 +321,21 @@ def fake_engine(pattern: str = "disc", *, id: str = "matte/fake") -> FnEngine:  
         overlap_s=OVERLAP_S,
         mem_gb=0.1,
     )
-    return FnEngine(m, run)
+    return _FakeEngine(m, run, pattern)
+
+
+class _FakeEngine(FnEngine):
+    """`fake_engine`'s result; it pickles as its recipe, so a spawned process (``rushes bench``) can rebuild it."""
+
+    def __init__(self, manifest: Manifest, fn, pattern: str):
+        super().__init__(manifest, fn)
+        self.pattern = pattern
+
+    def __reduce__(self):
+        return (_rebuild_fake, (self.pattern, self.manifest))
+
+
+def _rebuild_fake(pattern: str, manifest: Manifest) -> FnEngine:
+    eng = fake_engine(pattern, id=manifest.id)
+    eng.manifest = manifest
+    return eng

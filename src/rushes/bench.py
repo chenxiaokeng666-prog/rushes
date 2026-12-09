@@ -1,9 +1,10 @@
 """``rushes bench``: speed, memory, stability and halo of every engine and backend of a stage on one clip.
 
 ``bench("matte", engines, clip, out)`` runs each engine (and each backend that passes its probe, CPU last) on the
-same frame range of the clip, **each in its own forked process**, so the peak resident memory (``wait4``'s
-``ru_maxrss`` of that process, ffmpeg children not included) belongs to that engine alone and an out-of-memory kill
-is a row, not a crash. A backend listed in an engine's manifest that does not pass its probe here (no GPU execution
+same frame range of the clip, **each in its own spawned process** (never forked: the parent may have threads), so the
+peak resident memory (the child's own ``getrusage(RUSAGE_SELF)`` ``ru_maxrss``, ffmpeg children not included) belongs
+to that engine alone and an out-of-memory kill is a row, not a crash. The child rebuilds the engine from its registry
+id (or unpickles it, for engines made in the parent such as test fakes). A backend listed in an engine's manifest that does not pass its probe here (no GPU execution
 provider) is a ``not_run`` row with the reason, never dropped (DESIGN 19). Quality is measured on the alpha each
 engine wrote, in this process:
 
@@ -23,10 +24,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
 import os
+import pickle
 import sys
 import time
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +39,7 @@ import numpy as np
 from .contract import RushesError
 from .engines import EngineCtx, EngineError, port
 from .engines.ports import Engine
-from .engines.remote import worker_for
+from .engines.remote import Client, RemoteEngine, config_from_env, worker_for
 from .engines.select import probed_backends
 from .media import fps_rational, probe, video_stream
 from .picture.halo import halo_score
@@ -102,10 +106,64 @@ def clip_info(clip: Path, start: float, seconds: float | None) -> dict[str, Any]
     }
 
 
-def _job(eng: Engine, req: Any, backend: str, params: dict, scratch: Path, dst: Path, result: Path) -> None:
-    """The forked child: run the engine once, move its alpha to ``dst``, write ``result`` as JSON."""
+@dataclass(frozen=True)
+class EngineRef:
+    """What a spawned bench child needs to rebuild the engine: the engine object itself when it pickles (test fakes),
+    else its registry id, plus the remote wrapping (``client`` when one was injected, else built from the env)."""
+
+    family: str
+    id: str
+    engine: Engine | None = None
+    remote: bool = False
+    client: Any = None
+
+    @classmethod
+    def of(cls, eng: Engine, family: str) -> EngineRef:
+        inner = getattr(eng, "inner", None)
+        remote = isinstance(eng, RemoteEngine) and inner is not None
+        base = inner if remote else eng
+        try:
+            pickle.dumps(base)
+            obj: Engine | None = base
+        except Exception:  # noqa: BLE001 - a registered engine is found again by id in the child
+            obj = None
+        client = getattr(eng, "client", None) if remote else None
+        if client is not None:
+            try:
+                pickle.dumps(client)
+            except Exception:  # noqa: BLE001 - a client from the env is rebuilt from the env in the child
+                client = None
+        return cls(family, base.manifest.id, obj, remote, client)
+
+    def build(self) -> Engine:
+        eng = self.engine if self.engine is not None else _engine(self.family, self.id)
+        if not self.remote:
+            return eng
+        client = self.client
+        if client is None:
+            cfg = config_from_env(os.environ)
+            if cfg is None:
+                raise EngineError("unavailable", "the remote worker configuration is gone (RUSHES_REMOTE_URL)")
+            client = Client(cfg)
+        return RemoteEngine(eng, client)
+
+
+def _peak_rss_gb() -> float | None:
+    """This process's own peak resident memory (``getrusage(RUSAGE_SELF)``), or None where it is not available."""
+    try:
+        import resource  # noqa: PLC0415
+    except ImportError:
+        return None
+    m = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return m / 1e9 if sys.platform == "darwin" else m * 1024 / 1e9
+
+
+def _job(ref: EngineRef, req: Any, backend: str, params: dict, scratch: Path, dst: Path, result: Path) -> None:
+    """The spawned child: run the engine once, move its alpha to ``dst``, write ``result`` as JSON (with its own peak
+    RSS)."""
     doc: dict[str, Any]
     try:
+        eng = ref.build()
         resolve = getattr(eng, "resolve_params", None)
         full = {**eng.manifest.param_defaults(), **params}
         why = ""
@@ -124,40 +182,34 @@ def _job(eng: Engine, req: Any, backend: str, params: dict, scratch: Path, dst: 
     except BaseException as e:  # noqa: BLE001 - the parent records any failure as a row
         traceback.print_exc()
         doc = {"ok": False, "kind": "failed", "message": f"{type(e).__name__}: {e}"}
+    doc["peak_rss_gb"] = _peak_rss_gb()
     result.write_text(json.dumps(doc, default=str))
 
 
-def _isolated(eng: Engine, req: Any, backend: str, params: dict, work: Path, dst: Path) -> tuple[dict, float | None]:
-    """Run ``_job`` in a forked process (in this one without ``os.fork``); returns (its result, peak RSS in GB)."""
+def _isolated(ref: EngineRef, req: Any, backend: str, params: dict, work: Path, dst: Path) -> tuple[dict, float | None]:
+    """Run ``_job`` in a freshly spawned process (never ``os.fork``: the parent may have threads, and a forked child
+    would count the parent's pages as its own); returns (its result, its peak RSS in GB)."""
     work.mkdir(parents=True, exist_ok=True)
     result = work / "result.json"
     result.unlink(missing_ok=True)
     scratch = work / "scratch"
     scratch.mkdir(exist_ok=True)
-    if not hasattr(os, "fork"):
-        _job(eng, req, backend, params, scratch, dst, result)
-        return json.loads(result.read_text()), None
     sys.stdout.flush()
     sys.stderr.flush()
-    pid = os.fork()
-    if pid == 0:  # child
-        code = 1
-        try:
-            _job(eng, req, backend, params, scratch, dst, result)
-            code = 0
-        finally:
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os._exit(code)
-    _, status, usage = os.wait4(pid, 0)
-    peak = usage.ru_maxrss * 1024 / 1e9 if sys.platform != "darwin" else usage.ru_maxrss / 1e9
+    proc = multiprocessing.get_context("spawn").Process(
+        target=_job, args=(ref, req, backend, params, scratch, dst, result), name="rushes-bench"
+    )
+    proc.start()
+    proc.join()
     if result.exists():
-        return json.loads(result.read_text()), peak
-    if os.WIFSIGNALED(status):
-        sig = os.WTERMSIG(status)
+        doc = json.loads(result.read_text())
+        return doc, doc.pop("peak_rss_gb", None)
+    code = proc.exitcode or 0
+    if code < 0:
+        sig = -code
         why = "killed by the kernel (SIGKILL), out of memory under the memory cap" if sig == 9 else f"signal {sig}"
-        return {"ok": False, "kind": "oom" if sig == 9 else "failed", "message": why}, peak
-    return {"ok": False, "kind": "failed", "message": f"worker exited with status {os.WEXITSTATUS(status)}"}, peak
+        return {"ok": False, "kind": "oom" if sig == 9 else "failed", "message": why}, None
+    return {"ok": False, "kind": "failed", "message": f"worker exited with status {code}"}, None
 
 
 def measure(clip: Path, alpha: Path, f0: int, f1: int, fps: float) -> dict[str, Any]:
@@ -261,7 +313,7 @@ def bench(
             slug = f"{m.id.split('/')[-1]}-{b_slug}" + (f"-{params['model']}" if "model" in params else "")
             dst = out / "alpha" / f"{slug}.mkv"
             log(f"bench: {m.id} on {b} {info['frames']} frames")
-            res, peak = _isolated(run_eng, req, b, params, out / "work" / slug, dst)
+            res, peak = _isolated(EngineRef.of(run_eng, MATTE.family), req, b, params, out / "work" / slug, dst)
             if not res["ok"]:
                 status = "oom" if res["kind"] == "oom" else "failed"
                 row = _blank(m.id, b, status, f"{res['kind']}: {res['message']}", params)
