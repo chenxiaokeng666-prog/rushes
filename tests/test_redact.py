@@ -310,6 +310,49 @@ def test_manual_redact_box_applied(ctx_factory, tmp_path):
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_blur_box_on_rotated_footage_uses_the_display_size(tmp_path):
+    """A phone clip stored 320x180 with rotation metadata decodes as 180x320 (ffmpeg auto-rotates, like the OCR stills),
+    so the normalised box must be placed on the decoded size, not the stored one."""
+    from rushes.hardware import mezzanine_encoder
+    from rushes.render.compose import Source, WindowSources, compose_window
+    from rushes.render.windows import split_windows
+
+    coded = tmp_path / "coded.mkv"
+    textured_clip(coded, seconds=1)
+    src = tmp_path / "phone.mov"
+    ff("-display_rotation", "90", "-i", coded, "-c", "copy", src)
+    assert R.frame_size(src) == (H, W)
+
+    def gray(f):
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(f), "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True
+        ).stdout
+        return np.frombuffer(raw, np.uint8).reshape(-1, W, H)
+
+    shown = gray(src)[0]  # the patch where ffmpeg shows it: find it, then blur exactly there
+    ys, xs = np.nonzero(np.abs(shown.astype(int) - 90) > 3)
+    box = {"x": xs.min() / H, "y": ys.min() / W, "w": (xs.max() + 1 - xs.min()) / H, "h": (ys.max() + 1 - ys.min()) / W}
+    pseudo = R.as_windows([{"t0": 0.0, "t1": 1.0, **box}], *R.frame_size(src))
+    (w,) = split_windows(1.0, 30, pseudo)
+    S = WindowSources(
+        30.0,
+        "30",
+        H,
+        W,
+        "yuv420p",
+        [(0, Source(str(src), 0, 30))],
+        {},
+        redact={o["id"]: o for o in pseudo},
+        src_size=R.frame_size(src),
+    )
+    dst = tmp_path / "w.mkv"
+    compose_window(w, S, None, mezzanine_encoder("ffv1", "yuv420p"), dst)
+    out = gray(dst)[0]
+    region = (slice(ys.min() + 4, ys.max() - 3), slice(xs.min() + 4, xs.max() - 3))
+    assert lap_var(out[region]) < 0.1 * lap_var(shown[region])
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 def test_blurred_region_loses_detail(tmp_path):
     from rushes.hardware import mezzanine_encoder
     from rushes.render.compose import Source, WindowSources, compose_window

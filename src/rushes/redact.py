@@ -64,6 +64,16 @@ def blur_filters(inp: str, out: str, box: dict, w: int, h: int, tag: str, enable
     ]
 
 
+def frame_size(path) -> tuple[int, int]:
+    """The size the boxes are normalised to: the source frame as ffmpeg decodes it, after its automatic rotation (the
+    OCR stills and the render's decode are both rotated; ingest's stored width and height are not)."""
+    from pathlib import Path  # noqa: PLC0415
+
+    from .engines.face import display_size  # noqa: PLC0415
+
+    return display_size(Path(path))
+
+
 def load(ctx: Ctx) -> list[dict]:
     """The boxes of ``work/redact.json`` (empty when the file is missing)."""
     f = ctx.w("redact.json")
