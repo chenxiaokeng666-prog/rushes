@@ -57,6 +57,13 @@ rushes run ./take
 `hardware.accel = "cpu"` keeps everything local. `hardware.accel = "cuda"` (or another model backend) uses the worker
 only when it offers that backend.
 
+Two profile keys control the worker per profile; the URL and the token stay in the environment, never in a profile:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `hardware.remote` | `"auto"` | `auto` uses the worker when `RUSHES_REMOTE_URL` is set. `off` keeps every engine on this machine, even with the variable set. |
+| `hardware.remote_families` | `[]` | Families the worker may run, e.g. `["matte"]`. Empty = every family with a GPU backend. With `RUSHES_REMOTE_FAMILIES` also set, a family must be in both. |
+
 ## Worker options
 
 | Option | Default | Meaning |

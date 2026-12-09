@@ -37,7 +37,8 @@ Configuration (environment; the token never goes in a profile):
     RUSHES_REMOTE_WAKE_TIMEOUT   seconds (default 180). A machine that does not come up means local backends.
 
 ``hardware.accel = "cpu"`` keeps everything local; ``hardware.accel = "cuda"`` (or another model backend) uses the
-worker only for that backend.
+worker only for that backend. The profile can switch the worker off (``hardware.remote = "off"``, which wins over the
+environment) or name the families it may run (``hardware.remote_families``, intersected with RUSHES_REMOTE_FAMILIES).
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -476,15 +477,29 @@ class RemoteEngine:
 
 
 def wrap(
-    engine: Engine, backends: tuple[str, ...], accel: str, env: Mapping[str, str] = os.environ
+    engine: Engine,
+    backends: tuple[str, ...],
+    accel: str,
+    env: Mapping[str, str] = os.environ,
+    *,
+    remote: str = "auto",
+    families: Sequence[str] | None = None,
 ) -> tuple[Engine, tuple[str, ...]]:
-    """``(engine, backends)`` with the configured worker's backend first, or unchanged when no worker applies."""
+    """``(engine, backends)`` with the configured worker's backend first, or unchanged when no worker applies.
+
+    ``remote`` and ``families`` are the profile's ``hardware.remote`` / ``hardware.remote_families``: ``off`` keeps
+    every engine local whatever the environment says; a non-empty family list restricts on top of
+    ``RUSHES_REMOTE_FAMILIES`` (a family must be in both)."""
+    if remote == "off":
+        return engine, backends
     try:
         cfg = config_from_env(env)
     except ValueError:
         return engine, backends
     m = engine.manifest
     if cfg is None or m.isolation != "inproc" or (cfg.families is not None and m.family not in cfg.families):
+        return engine, backends
+    if families and m.family not in families:
         return engine, backends
     if not any(b != "cpu" for b in m.backends):
         return engine, backends  # a CPU-only engine gains nothing remotely

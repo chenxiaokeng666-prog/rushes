@@ -52,7 +52,8 @@ Windows DirectML: `pip install "rushes[directml]"`.
 
 A box without a good GPU can send heavy engines (matting, depth) to a desktop's GPU on the same network: run
 `python -m rushes.worker serve` there and set `RUSHES_REMOTE_URL` here. Engines try `remote:<backend>` first and fall
-back to local backends. See [remote-workers.md](remote-workers.md).
+back to local backends. `hardware.remote = "off"` in a profile keeps that profile local even with the variable set, and
+`hardware.remote_families` limits which families go out. See [remote-workers.md](remote-workers.md).
 
 ## Notes
 

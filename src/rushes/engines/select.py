@@ -129,7 +129,8 @@ def select(family: str, ctx: Ctx) -> BoundEngine:
     eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
     from .remote import wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
 
-    eng, backends = wrap(eng, backends, accel)
+    remote = ctx.p("hardware.remote", "auto") or "auto"
+    eng, backends = wrap(eng, backends, accel, remote=remote, families=ctx.p("hardware.remote_families") or None)
     bound = BoundEngine(eng, backends)
     check_params(port, bound, ctx)
     return bound

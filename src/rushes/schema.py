@@ -38,6 +38,19 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM).",
             {"minimum": 0},
         ),
+        "remote": (
+            S,
+            "Remote GPU worker (docs/remote-workers.md): auto uses the worker named by RUSHES_REMOTE_URL when one is set; "
+            "off keeps every engine on this machine, whatever the environment says. The URL and token stay in "
+            "environment variables, never in a profile.",
+            {"enum": ["auto", "off"]},
+        ),
+        "remote_families": (
+            L,
+            'Engine families the remote worker may run, e.g. ["matte"]. Empty = every family with a GPU backend; '
+            "RUSHES_REMOTE_FAMILIES, when set, restricts further (a family must be in both).",
+            {"items": {"type": S}},
+        ),
     },
     "plugins": {
         "allow": (

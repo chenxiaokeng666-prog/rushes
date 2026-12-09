@@ -302,7 +302,7 @@ def analyze_rush(ctx: Ctx, rush: Path, role: str, offset: float, bound, reason: 
 
 @stage(
     "analyze",
-    reads=["analyze", "face", "plugins.allow", "hardware.accel"],
+    reads=["analyze", "face", "plugins.allow", "hardware.accel", "hardware.remote", "hardware.remote_families"],
     inputs=_inputs,
     outputs=["work/analysis.json"],
     tool="ffmpeg",

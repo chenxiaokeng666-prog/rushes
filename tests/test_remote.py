@@ -428,3 +428,33 @@ def test_worker_holds_keep_awake_only_while_a_job_runs(worker_factory, src, tmp_
     assert events == []  # health checks never hold the machine awake
     eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
     assert events == ["hold", "release"]
+
+
+# ---------------------------------------------------------------------------------------------- profile keys
+def test_profile_remote_off_wins_over_env(worker_factory, ctx_factory, monkeypatch):
+    w = worker_factory()
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.remote": "off"})
+    assert select("fake", ctx).backends == ("cuda", "cpu")
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.remote": "auto"})
+    assert select("fake", ctx).backends[0] == "remote:cuda"
+
+
+def test_profile_remote_families_restricts(worker_factory, ctx_factory, monkeypatch):
+    w = worker_factory()
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.remote_families": ["matte"]})
+    assert "remote:cuda" not in select("fake", ctx).backends
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.remote_families": ["fake"]})
+    assert select("fake", ctx).backends[0] == "remote:cuda"
+    # both restrict: the env list and the profile list must both name the family
+    monkeypatch.setenv("RUSHES_REMOTE_FAMILIES", "matte")
+    assert "remote:cuda" not in select("fake", ctx).backends
+
+
+def test_profile_remote_keys_without_env_change_nothing(ctx_factory, monkeypatch):
+    monkeypatch.delenv("RUSHES_REMOTE_URL", raising=False)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.remote": "auto", "hardware.remote_families": ["fake"]})
+    assert select("fake", ctx).backends == ("cuda", "cpu")

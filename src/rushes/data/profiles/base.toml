@@ -13,6 +13,8 @@ accel = "auto"
 codec = "h264"
 quality = 20
 max_memory_gb = 0
+remote = "auto"
+remote_families = []
 
 [plugins]
 allow = []
