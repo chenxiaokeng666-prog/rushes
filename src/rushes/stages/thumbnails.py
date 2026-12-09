@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 
@@ -40,19 +39,20 @@ DIR = "thumbs"
 FACE_NEAR_S = 0.6  # a pick uses the face track sample at most this far away
 
 
-MATTE_FP = "thumbs_matte.json"  # the cut-out's matte engine fingerprint, as a key input (see `_matte_fp_file`)
+MATTE_FP = "thumbs_matte.fp"  # the cut-out's matte engine fingerprint, as a key input (see `_matte_fp_file`)
 
 
 def _matte_fp_file(ctx: Ctx) -> Path:
-    """``work/thumbs_matte.json``: the fingerprint of the matte engine the cut-out would use (id, version, weights,
-    backend class). The stage key holds one engine family's fingerprint (``thumbnails``); the cut-out is a second
-    engine, so its fingerprint enters the key as this small input file, rewritten only when it changes."""
+    """``work/thumbs_matte.fp`` (one text line, not an artifact): the fingerprint of the matte engine the cut-out
+    would use (id, version, weights, backend class). The stage key holds one engine family's fingerprint
+    (``thumbnails``); the cut-out is a second engine, so its fingerprint enters the key as this small input file,
+    rewritten only when it changes."""
     try:
         fp = ctx.engines.select("matte").fingerprint()
     except RushesError as e:
         fp = f"unavailable:{e.kind}"
     f = ctx.w(MATTE_FP)
-    body = json.dumps({"matte": fp}) + "\n"
+    body = f"matte {fp}\n"
     if not f.is_file() or f.read_text() != body:
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(body)

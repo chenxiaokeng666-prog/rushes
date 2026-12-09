@@ -125,7 +125,7 @@ Every candidate is scored at full size and at 320 px wide (the feed tile, saved 
 
 - Inputs: `work/edl.json`, `work/ingest.json`, `work/analysis.json`, `work/thumb_text.json`, `work/redact.json`, `work/words.json` (all
   optional except the first two), `out/meta.json`, `edits.json`, the templates, runtime and bundled fonts, the brand
-  font files (`brand_values.font_dir`), and `work/thumbs_matte.json`: the fingerprint of the matte engine the cut-out
+  font files (`brand_values.font_dir`), and `work/thumbs_matte.fp`: the fingerprint of the matte engine the cut-out
   uses (id, version, weights, backend class), so a new matte engine or model re-runs the stage.
 - `out/thumbnail_1.jpg`, `out/thumbnail_2.jpg`, ...: the candidates, best first.
 - `out/thumbnails.json` (`rushes.thumbnails/2`): one card per candidate, best first. Each card holds the scorecard,
