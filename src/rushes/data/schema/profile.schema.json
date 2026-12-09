@@ -945,6 +945,18 @@
      "description": "matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face.",
      "minimum": 0,
      "maximum": 1
+    },
+    "overlay_margin": {
+     "type": "number",
+     "description": "overlay_safe gate: every overlay box (camera picture-in-picture, graphics) keeps at least this share of the frame clear on each side; vertical masters also keep clear of each vertical platform's UI bands.",
+     "minimum": 0,
+     "maximum": 0.25
+    },
+    "min_vmaf": {
+     "type": "number",
+     "description": "vmaf gate (only when ffmpeg has libvmaf): the lowest VMAF of any mezzanine piece against the same master frames must be at least this. Shipped in warn_only.",
+     "minimum": 0,
+     "maximum": 100
     }
    }
   },

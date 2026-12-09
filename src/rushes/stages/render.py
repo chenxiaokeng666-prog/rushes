@@ -154,11 +154,12 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
         compose_window(w, sources, ass, enc, dst)
         parts.append((dst, w.frames))
     audio_segments: list[tuple[Path | None, int]] = [(ctx.w("mix.wav"), edit_frames)]
-    bumper_frames = 0
+    bumper_frames = intro_frames = 0
     for role, clip in _bumpers(ctx):  # intro/outro: lossless parts at the head/tail, audio joined as PCM
         n = conform_bumper(clip, sources, enc, rd / f"{role}.mkv")
         bumper_frames += n
         if role == "intro":
+            intro_frames = n
             parts.insert(0, (rd / f"{role}.mkv", n))
             audio_segments.insert(0, (clip, n))
         else:
@@ -202,6 +203,7 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
         "mezzanine_pieces": mezz_used,
         "frames": frames,
         "bumper_frames": bumper_frames,
+        "intro_frames": intro_frames,
     }
 
 
@@ -224,7 +226,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)
     used = fastpath.encode(ctx, graph, inputs, ctx.w("mix.wav"), fps, frames, ctx.o("master.mp4"), colour)
-    return {"encoder": used, "path": "fast", "frames": frames, "bumper_frames": 0}
+    return {"encoder": used, "path": "fast", "frames": frames, "bumper_frames": 0, "intro_frames": 0}
 
 
 def in_source_order(pieces: list[dict]) -> bool:

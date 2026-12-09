@@ -233,6 +233,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `max_pause_floor` | number | ..0 | Voice chain pause-floor gate: room tone in the pauses (10th percentile of frames 120 ms from any word) must be at or below this (dBFS). |
 | `matte_stability` | number | 0..1 | matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses 0.5 per frame on static-camera frames (0.010 = 1 %). |
 | `matte_min_area` | number | 0..1 | matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face. |
+| `overlay_margin` | number | 0..0.25 | overlay_safe gate: every overlay box (camera picture-in-picture, graphics) keeps at least this share of the frame clear on each side; vertical masters also keep clear of each vertical platform's UI bands. |
+| `min_vmaf` | number | 0..100 | vmaf gate (only when ffmpeg has libvmaf): the lowest VMAF of any mezzanine piece against the same master frames must be at least this. Shipped in warn_only. |
 
 ## [package]
 

@@ -174,12 +174,14 @@ max_freeze = 0.0
 av_sync_ms = 100.0
 max_pause = 1.2
 contact_sheet = true
-warn_only = ["pause_floor"]  # until real-take evidence: the audio report says what a failing take would need
+warn_only = ["pause_floor", "vmaf"]  # pause_floor: until real-take evidence; vmaf warns (DESIGN 10.15)
 min_crest = 9.0
 max_limiter_share = 0.05
 max_pause_floor = -55.0
 matte_stability = 0.010
 matte_min_area = 0.02
+overlay_margin = 0.02
+min_vmaf = 90.0
 
 [package]
 llm = false

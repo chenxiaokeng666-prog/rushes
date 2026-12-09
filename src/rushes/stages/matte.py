@@ -38,7 +38,7 @@ from ..engines.matte import TAIL_CLONE, MatteReq, read_alpha, release_models
 from ..media import probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..range_cache import piece_range
-from ..timeline import load_pieces
+from ..timeline import load_pieces, output_fps
 from ..util import log
 
 DIR = "matte"
@@ -210,7 +210,7 @@ def matte(ctx: Ctx) -> None:
     rush_path, offset = (placed[0][1], placed[0][2]) if placed else (Path(ing[role]), 0.0)
     if video_stream(probe(rush_path)) is None:
         raise StageFailed(f"matte: {rush_path.name} has no video stream", fix="check the camera file; re-run ingest")
-    out_fps = float(edl.get("out_fps") or edl.get("fps") or ing.get("fps") or 30.0)
+    out_fps = output_fps(edl, ing)
     n_rush = rush_frames(rush_path, out_fps)
     analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
     rush = ((analysis or {}).get("rushes") or {}).get(role)

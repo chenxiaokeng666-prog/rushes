@@ -1,0 +1,206 @@
+"""qa v0.2: picture-layer gates through the stages' own gate functions, overlay gates, VMAF when available, the
+bumper-aware audio offset, the engines/plugins/licences block, and the `rushes review` pack."""
+
+import json
+import sys
+import types
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from rushes.artifacts import write_artifact
+
+from .conftest import has_ffmpeg
+
+QA_KEYS = {"qa.matte_stability": 0.01, "qa.matte_min_area": 0.02, "qa.overlay_margin": 0.02, "qa.min_vmaf": 90.0}
+
+
+# ------------------------------------------------------------------------------------------------ picture layer
+
+
+def test_picture_layer_calls_skin_gates_when_present(ctx_factory):
+    from rushes.stages.qa import picture_layer_gates
+
+    ctx = ctx_factory(**QA_KEYS)
+    ok = {"frames": 10, "face_frames": 10, "change_mean": 0.002, "texture": 1.0, "shimmer": 0.0004, "outside_changed": 0}
+    doc = {"rush": "take.mp4", "reason": None, "pieces": {"0000": ok, "0001": ok | {"texture": 0.5}}}
+    write_artifact(ctx.w("skin.json"), "skin", doc)
+    g, info = picture_layer_gates(ctx, ctx.profile.section("qa"))
+    assert g["skin_texture"] is False and g["skin_change_mean"] is True
+    assert info["skin"]["failing"] == ["0001"]
+    assert not any(k.startswith("matte_") for k in g)  # no matte.json: no matte gates
+
+
+def test_picture_layer_calls_bokeh_gates_when_module_present(ctx_factory, monkeypatch):
+    from rushes.stages import qa
+
+    calls = []
+
+    def bokeh_gates(doc):
+        calls.append(doc)
+        return {"bokeh_halo": False}, {"bokeh": {"failing": ["0000"]}}
+
+    monkeypatch.setitem(sys.modules, "rushes.stages.bokeh", types.SimpleNamespace(bokeh_gates=bokeh_gates))
+    ctx = ctx_factory(**QA_KEYS)
+    ctx.w("bokeh.json").write_text(json.dumps({"pieces": {"0000": {"halo": 9.0}}}))
+    g, info = qa.picture_layer_gates(ctx, ctx.profile.section("qa"))
+    assert g == {"bokeh_halo": False} and calls and calls[0]["pieces"]["0000"]["halo"] == 9.0
+    assert info["bokeh"]["failing"] == ["0000"]
+
+
+def test_picture_layer_without_its_stage_module_records_a_reason(ctx_factory, monkeypatch):
+    from rushes.stages import qa
+
+    monkeypatch.setitem(sys.modules, "rushes.stages.bokeh", None)  # import raises ImportError
+    ctx = ctx_factory(**QA_KEYS)
+    ctx.w("bokeh.json").write_text(json.dumps({"pieces": {}}))
+    g, info = qa.picture_layer_gates(ctx, ctx.profile.section("qa"))
+    assert g == {} and "not checked" in info["picture_gates"]["bokeh"]
+
+
+# ------------------------------------------------------------------------------------------------ overlays
+
+
+def _ov(id_, t0, t1, x, y, w, h):
+    return {"id": id_, "kind": "graphic", "owner": "graphics", "out0": t0, "out1": t1, "box": {"x": x, "y": y, "w": w, "h": h}}
+
+
+def test_overlay_over_a_caption_fails():
+    from rushes.stages.qa import overlay_gates
+
+    ovs = [_ov("g1", 1.0, 3.0, 0.3, 0.7, 0.4, 0.2)]
+    clear = [{"t0": 0.0, "t1": 2.0, "box": [0.2, 0.1, 0.6, 0.1]}]
+    hit = [{"t0": 2.5, "t1": 4.0, "box": [0.2, 0.75, 0.6, 0.1]}]
+    later = [{"t0": 3.0, "t1": 4.0, "box": [0.2, 0.75, 0.6, 0.1]}]  # same place, after the overlay ended
+    assert overlay_gates(ovs, clear + later, 1920, 1080, 0.02, [])[0]["overlay_captions"] is True
+    g, info = overlay_gates(ovs, clear + hit, 1920, 1080, 0.02, [])
+    assert g["overlay_captions"] is False
+    assert info["overlays"]["caption_hits"][0]["overlay"] == "g1"
+
+
+def test_overlays_overlapping_each_other_fail():
+    from rushes.stages.qa import overlay_gates
+
+    a = _ov("cam-0001", 0.0, 5.0, 0.7, 0.05, 0.25, 0.3)
+    b = _ov("g1", 4.0, 6.0, 0.6, 0.2, 0.3, 0.2)  # overlaps a in space and in 4..5 s
+    c = _ov("g2", 5.0, 7.0, 0.7, 0.05, 0.25, 0.3)  # a's place, after a ended
+    assert overlay_gates([a, c], [], 1920, 1080, 0.02, [])[0]["overlay_overlap"] is True
+    g, info = overlay_gates([a, b, c], [], 1920, 1080, 0.02, [])
+    assert g["overlay_overlap"] is False
+    assert {"a": "cam-0001", "b": "g1"} in [{k: p[k] for k in ("a", "b")} for p in info["overlays"]["overlaps"]]
+
+
+def test_overlay_outside_the_safe_zone_fails():
+    from rushes.stages.qa import overlay_gates
+
+    inside = _ov("g1", 0.0, 1.0, 0.05, 0.05, 0.2, 0.2)
+    edge = _ov("g2", 2.0, 3.0, 0.79, 0.85, 0.2, 0.14)  # 1 % from the right edge: outside a 2 % margin
+    assert overlay_gates([inside], [], 1920, 1080, 0.02, [])[0]["overlay_safe"] is True
+    g, info = overlay_gates([inside, edge], [], 1920, 1080, 0.02, [])
+    assert g["overlay_safe"] is False and info["overlays"]["unsafe"] == ["g2"]
+    # a vertical master also keeps clear of the platform UI (safe_bottom_px at 1080x1920)
+    low = _ov("g3", 0.0, 1.0, 0.1, 0.8, 0.5, 0.1)  # bottom at 0.9 of the height: inside the bottom 300 px band
+    plats = [{"aspect": "9:16", "safe_bottom_px": 300, "safe_right_px": 120}]
+    assert overlay_gates([low], [], 1920, 1080, 0.02, plats)[0]["overlay_safe"] is True  # horizontal: not applied
+    assert overlay_gates([low], [], 1080, 1920, 0.02, plats)[0]["overlay_safe"] is False
+
+
+def test_no_overlays_no_overlay_gates():
+    from rushes.stages.qa import overlay_gates
+
+    assert overlay_gates([], [{"t0": 0, "t1": 1, "box": [0, 0, 1, 1]}], 1920, 1080, 0.02, []) == ({}, {})
+
+
+# ------------------------------------------------------------------------------------------------ VMAF
+
+
+def test_vmaf_not_available_is_recorded_never_a_failure(monkeypatch):
+    from rushes.stages import qa
+
+    monkeypatch.setattr(qa, "vmaf_available", lambda: False)
+    g, info = qa.vmaf_result(None, None, 90.0)
+    assert g == {} and info["vmaf"].startswith("not available")
+
+
+def test_vmaf_below_the_threshold_fails(monkeypatch):
+    from rushes.stages import qa
+
+    monkeypatch.setattr(qa, "vmaf_available", lambda: True)
+    log = "[Parsed_libvmaf_4 @ 0x1] VMAF score: 87.512\n"
+    assert qa.parse_vmaf(log) == pytest.approx(87.512)
+    g, info = qa.vmaf_result([87.512, 95.0], "work/mezz", 90.0)
+    assert g == {"vmaf": False} and info["vmaf"]["min"] == pytest.approx(87.512)
+    assert qa.vmaf_result([95.0], "work/mezz", 90.0)[0] == {"vmaf": True}
+    assert qa.vmaf_result([], None, 90.0)[1]["vmaf"].startswith("not checked")
+
+
+# ------------------------------------------------------------------------------------------------ audio offset
+
+
+def _tone_bursts(sr: int, secs: float, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal(int(sr * secs)).astype(np.float32) * 0.1
+    env = (np.sin(np.arange(x.size) / sr * 2 * np.pi * 1.3) > 0).astype(np.float32)
+    return x * env
+
+
+def test_audio_offset_is_measured_after_an_intro(tmp_path):
+    from rushes.stages.qa import audio_offset_ms, audio_offset_skip
+
+    sr = 16000
+    voice = _tone_bursts(sr, 4.0, 1)
+    intro = _tone_bursts(sr, 1.5, 2)
+    sf.write(tmp_path / "ref.wav", voice, sr)
+    sf.write(tmp_path / "master.wav", np.concatenate([intro, voice]), sr)
+    assert abs(audio_offset_ms(tmp_path / "ref.wav", tmp_path / "master.wav", skip_s=1.5)) < 1.0
+    # the intro length comes from master.json (intro_frames at the output rate); an old master without it is a reason
+    assert audio_offset_skip({"bumper_frames": 45, "intro_frames": 45}, 30.0) == 1.5
+    assert audio_offset_skip({"bumper_frames": 0}, 30.0) == 0.0
+    assert isinstance(audio_offset_skip({"bumper_frames": 45}, 30.0), str)
+
+
+# ------------------------------------------------------------------------------------------------ engines and licences
+
+
+def test_qa_lists_plugins_and_licences():
+    from rushes.stages.qa import engines_block
+
+    state = {
+        "stages": {
+            "ingest": {"status": "done"},
+            "transcribe": {"status": "done"},
+            "matte": {
+                "status": "done",
+                "engines": [
+                    {"family": "matte", "engine": "matte/birefnet", "licence": "MIT", "isolation": "inproc", "backend": "cpu",
+                     "version": "3"},
+                    {"family": "matte", "engine": "matte/rvm", "licence": "GPL-3.0-only", "isolation": "subprocess",
+                     "backend": "cuda", "version": "1.0"},
+                ],
+            },
+            "skin": {"status": "skipped"},
+        }
+    }  # fmt: skip
+    tools = {"ingest": "ffmpeg", "transcribe": "ffmpeg", "matte": "ffmpeg", "skin": "ffmpeg"}
+    extra = {"transcribe": [{"engine": "faster-whisper", "version": "small int8", "backend": "cpu"}]}
+    block = engines_block(state, tools, extra, lambda tool: "ffmpeg version 7.1.6")
+    eng = block["engines"]
+    by = {(e["stage"], e["engine"]): e for e in eng}
+    assert by[("matte", "matte/birefnet")]["licence"] == "MIT" and by[("matte", "matte/birefnet")]["backend"] == "cpu"
+    assert by[("matte", "matte/birefnet")]["version"] == "3"
+    assert by[("ingest", "ffmpeg")]["version"] == "ffmpeg version 7.1.6" and "LGPL" in by[("ingest", "ffmpeg")]["licence"]
+    assert by[("transcribe", "faster-whisper")]["licence"].startswith("MIT")  # licence from the component registry
+    assert not any(e["stage"] == "skin" for e in eng)  # only stages that ran
+    plugins = block["plugins"]
+    assert [p["engine"] for p in plugins] == ["matte/rvm"]
+    assert plugins[0]["licence"] == "GPL-3.0-only" and "plugins.allow" in plugins[0]["terms"]
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_sample_run_qa_has_engines_block(sample_run):
+    qa = json.loads((sample_run.out / "out" / "qa.json").read_text())
+    assert qa["pass"], qa["failed"]
+    assert any(e["engine"] == "ffmpeg" and e["stage"] == "render" and e["licence"] for e in qa["engines"])
+    assert qa["plugins"] == []
+    assert "vmaf" in qa["info"]  # recorded either way
