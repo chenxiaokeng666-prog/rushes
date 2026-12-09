@@ -1,0 +1,31 @@
+<!doctype html>
+<!-- Rushes built-in template thumbnail/text-behind (Apache-2.0). text-behind: headline over the frame, the subject cut-out layered above it. -->
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="fonts.css">
+<style>
+  html, body { margin: 0; background: transparent; }
+  #root { position: absolute; inset: 0; overflow: hidden; font-family: var(--font); }
+  #bg, #subject { display: block; }
+  #panel { z-index: 1; }
+  #callout { z-index: 2; overflow: hidden; }
+  .word { font-family: var(--font); font-weight: 700; line-height: normal; white-space: pre; color: var(--text);
+    -webkit-text-stroke: var(--stroke-w) var(--stroke); paint-order: stroke fill; }
+  .word.accent { color: var(--accent); }
+  .word { letter-spacing: 0; }
+  .rushes-mask .word { -webkit-text-stroke: 0; text-shadow: none; }
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="2" data-width="1280" data-height="720">
+  <img id="bg" alt="">
+  <div id="panel"></div>
+  <div id="callout"><img alt=""></div>
+  <div id="text"></div>
+  <img id="subject" alt="">
+</div>
+<script src="vars.js"></script>
+<script src="rushes-thumb.js"></script>
+</body>
+</html>

@@ -1,195 +1,276 @@
-"""thumbnails: real frames from the kept footage, picked by sharpness and exposure, with optional text, plus a
-deterministic scorecard (word count, WCAG contrast, legibility at feed size). No generated faces, ever.
+"""thumbnails: real frames, real cut-outs, HTML templates, a feed-size scorecard (DESIGN 10.17, ADR 0010).
 
-v0.1: frame picker + text layout + scorecard. Roadmap: subject cut-out (BiRefNet via rembg, explicit model) and HTML
-templates rendered headless; see docs/stages/thumbnails.md.
+1. **Pick** (`rushes.thumbs.pick`): frames inside the kept pieces with eye contact relative to the take's median pose,
+   a good face size and sharpness, from the analyze stage's face track; frames inside a redaction window
+   (``work/redact.json``, when present) are never candidates. With no face in the take, sharp, well-exposed frames.
+2. **Cut out** (`rushes.thumbs.cutout`): the subject of each picked frame through the ``matte`` port on one still,
+   when the frame has a face and a matte engine can run; otherwise the candidate is a text layout (the reason is
+   recorded).
+3. **Compose** (`rushes.thumbs.layout`) one candidate per template in ``thumbnails.templates`` (different templates
+   for different candidates), rendered by the ``thumbnails`` port (``thumbnails.engine``: HyperFrames still, else
+   Pillow) with a mask pass that locates every glyph.
+4. **Score** (`rushes.thumbs.score`) at full size and at 320 px; candidates are ranked (passing first, then score) and
+   written as ``out/thumbnail_1.jpg`` (the best) ... with ``out/thumbnails.json``. Faces are never generated,
+   restored, relit or upscaled.
 """
 
 from __future__ import annotations
 
-import subprocess
+import json
+import shutil
+from pathlib import Path
+from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 from ..artifacts import read_artifact, write_artifact
+from ..contract import RushesError
+from ..engines.thumbnail_render import ThumbReq, font_file
 from ..pipeline import TAKE_EDITS, Ctx, stage
-from ..util import log, run, which
+from ..templates import BUILTIN_DIR, FONTS_DIR, load_spec, resolve
+from ..templates.lint import lint_template
+from ..thumbs.cutout import cutout
+from ..thumbs.layout import build, decode_words, occlusion, public_words
+from ..thumbs.pick import pick_frames
+from ..thumbs.score import FEED_W, scorecard
+from ..util import log, run
+
+DIR = "thumbs"
+FACE_NEAR_S = 0.6  # a pick uses the face track sample at most this far away
 
 
-def frame_scores(src: str, times: list[float], w: int = 320) -> list[dict]:
-    out = []
-    for t in times:
-        raw = subprocess.run(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-ss",
-                f"{t:.2f}",
-                "-i",
-                src,
-                "-frames:v",
-                "1",
-                "-vf",
-                f"scale={w}:-2,format=gray",
-                "-f",
-                "rawvideo",
-                "-",
-            ],
-            capture_output=True,
-        ).stdout
-        if not raw:
-            continue
-        h = len(raw) // w
-        g = np.frombuffer(raw[: h * w], np.uint8).reshape(h, w).astype(np.float32)
-        lap = g[1:-1, 1:-1] * 4 - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]
-        sharp = float(lap.var())
-        mean = float(g.mean())
-        expo = 1.0 - abs(mean - 120) / 120
-        out.append(
-            {
-                "t": round(t, 2),
-                "sharpness": round(sharp, 1),
-                "exposure": round(expo, 3),
-                "score": round(np.log1p(sharp) * max(expo, 0.05), 3),
-            }
-        )
+def _inputs(ctx: Ctx) -> list[Path]:
+    names = ("edl", "ingest", "analysis", "thumb_text", "redact")
+    tpl = sorted(p for p in (BUILTIN_DIR / "thumbnail").rglob("*") if p.is_file())
+    tpl += sorted(p for p in (BUILTIN_DIR / "_runtime").iterdir() if p.is_file())
+    tpl += sorted(p for p in FONTS_DIR.iterdir() if p.is_file())
+    return [ctx.w(f"{n}.json") for n in names] + [ctx.o("meta.json"), ctx.take / TAKE_EDITS.removeprefix("<take>/")] + tpl
+
+
+def _read_json(p: Path) -> Any:
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+# ------------------------------------------------------------------------------------------------- which times
+def _out_windows_to_src(pieces: list[dict], t0: float, t1: float) -> list[tuple[float, float]]:
+    """Output seconds [t0, t1) -> source (take) second windows, through the EDL pieces."""
+    out, at = [], 0.0
+    for p in pieces:
+        o0 = float(p.get("out0", at))
+        o1 = float(p.get("out1", o0 + p["src1"] - p["src0"]))
+        at = o1
+        a, b = max(t0, o0), min(t1, o1)
+        if b > a:
+            out.append((p["src0"] + a - o0, p["src0"] + b - o0))
     return out
 
 
-def font_path(name: str | None, font_dir: str | None) -> str | None:
-    from pathlib import Path  # noqa: PLC0415
-
-    if font_dir and Path(font_dir).is_dir():
-        fs = sorted(Path(font_dir).glob("*.[ot]tf"))
-        bold = [f for f in fs if "bold" in f.name.lower()]
-        if bold or fs:
-            return str((bold or fs)[0])
-    if which("fc-match"):
-        p = subprocess.run(
-            ["fc-match", "-f", "%{file}", f"{name or 'DejaVu Sans'}:bold"], capture_output=True, text=True
-        ).stdout.strip()
-        if p:
-            return p
-    return None
+def redaction_windows(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
+    """Take-time windows that show something redacted (``work/redact.json``, ``rushes.redact/1``, read defensively:
+    a missing or unreadable file redacts nothing)."""
+    doc = _read_json(ctx.w("redact.json"))
+    boxes = doc.get("boxes") if isinstance(doc, dict) else None
+    out: list[tuple[float, float]] = []
+    for b in boxes or []:
+        try:
+            out += _out_windows_to_src(pieces, float(b["t0"]), float(b["t1"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
 
 
-def luminance(rgb: tuple) -> float:
-    c = [x / 255 for x in rgb[:3]]
-    c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
-    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+def usable(t: float, pieces: list[dict], redacted: list[tuple[float, float]], margin: float = 0.2) -> bool:
+    kept = any(p["src0"] + margin <= t <= p["src1"] - margin for p in pieces)
+    return kept and not any(a - margin <= t <= b + margin for a, b in redacted)
 
 
-def contrast(a: tuple, b: tuple) -> float:
-    la, lb = sorted((luminance(a), luminance(b)), reverse=True)
-    return round((la + 0.05) / (lb + 0.05), 2)
+def candidate_analysis(ctx: Ctx, edl: dict, ing: dict, redacted: list[tuple[float, float]]) -> dict:
+    """The main rush's analysis limited to usable times (kept, not redacted); a 1 s grid when there is no analysis."""
+    ana = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else {}
+    main = dict(((ana.get("rushes") or {}).get("main")) or {})
+    off = float((ing.get("offsets") or {}).get("main", main.get("offset", 0.0)) or 0.0)
+    pieces = edl["pieces"]
+    if not main:
+        grid = [{"t": round(t, 3), "value": 0.0} for p in pieces for t in np.arange(p["src0"] + 0.5, p["src1"], 1.0)]
+        main = {"rush": Path(ing["main"]).name, "offset": off, "faces": [], "activity": grid, "face_reason": "no analysis"}
+    main["faces"] = [s for s in main.get("faces") or [] if usable(float(s["t"]), pieces, redacted)]
+    main["activity"] = [a for a in main.get("activity") or [] if usable(float(a["t"]), pieces, redacted)]
+    return {"fps": ana.get("fps", 1.0), "rushes": {"main": main}}
 
 
-def compose(frame: Image.Image, text: str, fpath: str | None, accent: str) -> tuple[Image.Image, dict]:
-    W, H = frame.size
-    im = frame.convert("RGB")
-    card: dict = {"words": len(text.split()) if text else 0}
-    if not text:
-        return im, card
-    d = ImageDraw.Draw(im)
-    size = int(H * 0.16)
-    font = ImageFont.truetype(fpath, size) if fpath else ImageFont.load_default(size=size)
-    while d.textlength(text.upper(), font=font) > W * 0.9 and size > 20:
-        size = int(size * 0.92)
-        font = ImageFont.truetype(fpath, size) if fpath else ImageFont.load_default(size=size)
-    txt = text.upper()
-    tw = d.textlength(txt, font=font)
-    x, y = int(W * 0.05), int(H * 0.08)
-    region = np.asarray(im.crop((x, y, int(x + tw), y + size)).convert("RGB")).reshape(-1, 3).mean(0)
-    fill = (255, 255, 255)
-    stroke = (0, 0, 0)
-    d.text((x, y), txt, font=font, fill=fill, stroke_width=max(2, size // 14), stroke_fill=stroke)
-    a = accent.lstrip("#")
-    d.rectangle(
-        (x, y + size + int(size * 0.12), x + int(tw * 0.35), y + size + int(size * 0.2)),
-        fill=tuple(int(a[i : i + 2], 16) for i in (0, 2, 4)),
-    )
-    card.update(
-        {
-            "contrast_vs_background": contrast(fill, tuple(region)),
-            "text_px_at_168x94": round(size * 94 / H, 1),
-            "text_width_share": round(tw / W, 2),
-        }
-    )
-    return im, card
+def _face_at(track: list[dict], take_t: float) -> list[float] | None:
+    near = [s for s in track if s.get("box") and abs(float(s["t"]) - take_t) <= FACE_NEAR_S]
+    return min(near, key=lambda s: abs(float(s["t"]) - take_t))["box"] if near else None
 
 
-@stage(
-    "thumbnails",
-    reads=["thumbnails", "brand_values"],
-    inputs=["work/edl.json", "work/ingest.json", "out/meta.json", TAKE_EDITS],
-    outputs=["out/thumbnails.json"],
-    tool="ffmpeg",
-)
-def thumbnails(ctx: Ctx) -> None:
-    """Pick the sharpest, best-exposed real frames from the kept footage, add text, score each against fixed rules."""
-    T = ctx.profile.section("thumbnails")
-    n = int(T["count"])
-    if n <= 0:
-        write_artifact(ctx.o("thumbnails.json"), "thumbnails", [])
-        return
-    edl, ing = read_artifact(ctx.w("edl.json"), "edl"), read_artifact(ctx.w("ingest.json"), "ingest")
-    off = float(ing.get("offsets", {}).get("main", 0.0))  # master-audio time -> main video file time
-    times = []
-    for p in edl["pieces"]:
-        t = p["src0"] + off + 0.4
-        while t < p["src1"] + off - 0.2:
-            times.append(t)
-            t += max(1.5, edl["runtime"] / 60)
-    sc = sorted(frame_scores(ing["main"], times[:200]), key=lambda s: -s["score"])
-    picks: list[dict] = []
-    for s in sc:
-        if all(abs(s["t"] - q["t"]) >= 5 for q in picks):
-            picks.append(s)
-        if len(picks) == n:
-            break
-    text = T["text"]
-    if text == "auto":
+def _text(ctx: Ctx, T: dict) -> str:
+    text = str(T["text"])
+    ed = (ctx.edits().get("thumbnail") or {}) if (ctx.take / "edits.json").exists() else {}
+    if ed.get("text"):
+        text = str(ed["text"])
+    elif text == "auto":
         tt = read_artifact(ctx.w("thumb_text.json"), "thumb_text") if ctx.w("thumb_text.json").exists() else []
         if tt:
             text = tt[0]
         else:  # no model copy: the title, if short enough to read at feed size
-            title = (read_artifact(ctx.o("meta.json"), "meta").get("snippet") or {}).get("title", "")
+            meta = read_artifact(ctx.o("meta.json"), "meta") if ctx.o("meta.json").exists() else {}
+            title = (meta.get("snippet") or {}).get("title", "")
             text = title if len(title.split()) <= int(T["max_words"]) else ""
-    words = text.split()[: int(T["max_words"])]
-    text = " ".join(words)
+    return " ".join(text.split()[: int(T["max_words"])])
+
+
+def _grab(src: str, t: float, dst: Path) -> Path:
+    run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-ss", f"{max(0.0, t):.3f}", "-i", src, "-frames:v", "1", str(dst)])
+    return dst
+
+
+# ------------------------------------------------------------------------------------------------- the stage
+@stage(
+    "thumbnails",
+    reads=[
+        "thumbnails",
+        "brand_values",
+        "matte",
+        "plugins.allow",
+        "hardware.accel",
+        "hardware.remote",
+        "hardware.remote_families",
+    ],
+    inputs=_inputs,
+    outputs=["out/thumbnails.json"],
+    tool="ffmpeg",
+    engine="thumbnails",
+)
+def thumbnails(ctx: Ctx) -> None:
+    """Real frames, real cut-outs, HTML templates; every candidate scored at feed size and ranked."""
+    T = ctx.profile.section("thumbnails")
+    n = int(T["count"])
+    work = ctx.w(DIR)
+    shutil.rmtree(work, ignore_errors=True)
+    for old in ctx.o("thumbnails.json").parent.glob("thumbnail_*.jpg"):
+        old.unlink()
+    if n <= 0:
+        write_artifact(ctx.o("thumbnails.json"), "thumbnails", [])
+        return
+    work.mkdir(parents=True)
+    W, H = int(T["width"]), int(T["height"])
+    edl, ing = read_artifact(ctx.w("edl.json"), "edl"), read_artifact(ctx.w("ingest.json"), "ingest")
+    redacted = redaction_windows(ctx, edl["pieces"])
+    ana = candidate_analysis(ctx, edl, ing, redacted)
+    main = ana["rushes"]["main"]
+    off = float(main.get("offset") or 0.0)
+    rush = Path(ing["main"])
+    picks = pick_frames(ana, rush, n)
+    ed = (ctx.edits().get("thumbnail") or {}) if (ctx.take / "edits.json").exists() else {}
+    if ed.get("frame") is not None and usable(float(ed["frame"]), edl["pieces"], redacted):
+        picks = [float(ed["frame"]) + off, *[p for p in picks if abs(p - float(ed["frame"]) - off) > 0.5]][:n]
+    no_frame_reason = None
+    if not picks:
+        no_frame_reason = "every candidate frame is inside a redaction window" if redacted else "no usable frame"
+        log(f"thumbnails: {no_frame_reason}; text layouts on a plain surface")
+    text = _text(ctx, T)
     B = ctx.profile.section("brand_values")
-    fp = font_path(B.get("font"), B.get("font_dir"))
+    family, fdir = str(B.get("font") or ""), str(B.get("font_dir") or "")
+    font = font_file(family, fdir)
+    accent = B.get("accent_color") or None
+    names = list(T["templates"])
+    if not names:
+        raise RushesError("profile_invalid", "thumbnails.templates is empty", fix='e.g. ["thumbnail/split"]')
+    tdirs = []
+    for name in names:
+        d = resolve(name)
+        errs = lint_template(d)
+        if errs:
+            raise RushesError("stage_failed", f"template {name} fails the lint: {errs[0]}", fix="fix the template")
+        tdirs.append((name, d, load_spec(d)))
+    engine = ctx.engines.select("thumbnails")
+    face_track = [s for s in main.get("faces") or [] if s.get("box")]
+    matte, matte_reason = None, None
+    if face_track and picks:
+        try:
+            matte = ctx.engines.select("matte")
+        except RushesError as e:
+            matte_reason = f"no matte engine: {e.message}"
+    base_reason = main.get("face_reason") or ("no face in the kept footage" if not face_track else None)
+    cuts: dict[float, tuple[Path, dict] | None] = {}
     cards = []
-    for i, s in enumerate(picks, 1):
-        raw = ctx.w(f"thumb_src_{i}.png")
-        run(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-y",
-                "-ss",
-                f"{s['t']:.2f}",
-                "-i",
-                ing["main"],
-                "-frames:v",
-                "1",
-                "-vf",
-                f"scale={T['width']}:{T['height']}:force_original_aspect_ratio=increase,crop={T['width']}:{T['height']}",
-                raw,
-            ]
-        )
-        im, card = compose(Image.open(raw), text, fp, B.get("accent_color") or "#FFD400")
-        dst = ctx.o(f"thumbnail_{i}.jpg")
-        im.save(dst, quality=92)
-        card.update(file=str(dst), source_t=s["t"], sharpness=s["sharpness"], exposure=s["exposure"])
-        card["pass"] = (
-            card["words"] <= int(T["max_words"])
-            and card.get("contrast_vs_background", 21) >= 3.0
-            and card.get("text_px_at_168x94", 99) >= 9
+    for i in range(n):
+        name, tdir, spec = tdirs[i % len(tdirs)]
+        t = picks[i % len(picks)] if picks else None
+        cdir = work / f"cand_{i + 1}"
+        frame_img, subject, face_px, cut_info, reason = None, None, None, None, no_frame_reason or base_reason
+        if t is not None:
+            fpath = _grab(str(rush), t, work / f"frame_{t:.3f}.png")
+            frame_img = Image.open(fpath).convert("RGB")
+            fw, fh = frame_img.size
+            box = _face_at(face_track, t - off)
+            if box is not None:
+                face_px = [box[0] * fw, box[1] * fh, box[2] * fw, box[3] * fh]
+                if matte is None:
+                    reason = matte_reason or "no matte engine"
+                else:
+                    if t not in cuts:
+                        try:
+                            cuts[t] = cutout(fpath, matte)
+                        except RushesError as e:
+                            cuts[t] = None
+                            log(f"thumbnails: cut-out at {t:.2f} s failed: {e.message}")
+                    got = cuts[t]
+                    if got is None or got[1].get("reason"):
+                        reason = (got[1].get("reason") if got else None) or "the cut-out failed"
+                    else:
+                        subject = Image.open(got[0])
+                        cut_info = {k: v for k, v in got[1].items() if k != "file"} | {"file": str(got[0])}
+                        if got[1].get("face"):
+                            face_px = got[1]["face"]
+                        reason = None
+            elif not reason:
+                reason = "no face at this frame"
+        scene, assets = build(spec, frame_img, subject, face_px, text, cdir, W, H, font=font, accent=accent)
+        res = engine.run(ThumbReq(tdir, scene, assets, W, H, family, fdir), ctx)
+        words = decode_words(res.mask, scene)
+        png = cdir / "thumb.png"
+        shutil.copyfile(res.png, png)
+        shutil.rmtree(Path(res.png).parent, ignore_errors=True)
+        spec_s = {"text": text, "max_words": T["max_words"], "min_contrast": T["min_contrast"], "face_range": T["face_range"]}
+        card = scorecard(png, words, spec_s | {"face_box": scene["face_box"]})
+        sub_a = np.asarray(Image.open(assets["subject.png"]))[..., 3] / 255.0 if scene.get("subject") else None
+        occ = occlusion(words, sub_a) if scene["depth"] == "behind" else scene["occlusion"]
+        if occ["max_letter_hidden"] > 0.30 or occ["first_letter_hidden"] > 0:
+            card["pass"] = False
+            card["fails"].append("occlusion")
+        feed = cdir / "feed_320.jpg"
+        im = Image.open(png)
+        im.resize((FEED_W, round(H * FEED_W / W)), Image.LANCZOS).save(feed, quality=92)
+        card.update(
+            template=name,
+            layout=scene["layout"],
+            depth=scene["depth"],
+            occlusion=occ,
+            engine=engine.manifest.id,
+            text=text,
+            source_t=round(t, 3) if t is not None else None,
+            cutout=cut_info,
+            face_reason=reason if scene["layout"] == "text" else None,
+            callout=scene.get("callout"),
+            word_boxes=public_words(words),
+            _png=str(png),
+            _feed=str(feed),
         )
         cards.append(card)
+    cards.sort(key=lambda c: (c["pass"], c["score"]), reverse=True)
+    for k, c in enumerate(cards, 1):
+        dst = ctx.o(f"thumbnail_{k}.jpg")
+        Image.open(c.pop("_png")).convert("RGB").save(dst, quality=92)
+        feed = ctx.w(DIR) / f"thumbnail_{k}_320.jpg"
+        shutil.move(c.pop("_feed"), feed)
+        c["file"], c["feed"] = str(dst), str(feed)
     write_artifact(ctx.o("thumbnails.json"), "thumbnails", cards)
-    log(f"thumbnails: {len(cards)} candidates" + (f", text '{text}'" if text else ""))
+    passed = sum(c["pass"] for c in cards)
+    log(
+        f"thumbnails: {len(cards)} candidates ({passed} pass), engine {engine.manifest.id}" + (f", text '{text}'" if text else "")
+    )

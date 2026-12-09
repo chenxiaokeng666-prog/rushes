@@ -191,6 +191,10 @@ width = 1280
 height = 720
 text = "auto"
 max_words = 4
+engine = "auto"
+templates = ["thumbnail/split", "thumbnail/text-behind", "thumbnail/screen-callout"]
+face_range = [0.20, 0.55]
+min_contrast = 4.5
 
 [shorts]
 count = 1

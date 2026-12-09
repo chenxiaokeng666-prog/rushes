@@ -37,6 +37,8 @@ BLUR_TEXT_MAX = 10.0
 BLUR_SURFACE_MAX = 20.0
 BLUR_FULL_FRAME = (18.0, 20.0)
 MIN_CONTRAST = 4.5
+STILL_KIND = "thumbnail"  # still templates (rushes.thumbs): no motion, no exit, the still runtime
+STILL_ENGINE_FILES = ("fonts.css", "vars.js", "rushes-thumb.js")
 
 _REMOTE = re.compile(r"https?://[^\s\"'<>)]+", re.I)
 _NAMESPACE_OK = ("http://www.w3.org/",)  # XML namespaces are identifiers, not fetched
@@ -65,9 +67,14 @@ def lint_template(d: Path) -> list[str]:
     for p, txt in texts.items():
         errs += _remote(p.relative_to(d).as_posix(), txt)
     html = texts[html_p]
-    errs += _refs(d, html_p, html)
+    try:
+        spec = json.loads(texts[spec_p])
+    except ValueError as e:
+        spec = e
+    still = isinstance(spec, dict) and spec.get("kind") == STILL_KIND
+    errs += _refs(d, html_p, html, STILL_ENGINE_FILES if still else ENGINE_FILES)
     errs += _fonts(html)
-    errs += _root(html)
+    errs += _root(html, still)
     for p, txt in texts.items():
         if p.suffix.lower() in (".html", ".htm", ".css", ".js", ".mjs"):
             for rx, what in _LINEAR:
@@ -75,10 +82,10 @@ def lint_template(d: Path) -> list[str]:
                     errs.append(
                         f"{p.name}: linear ease ({what}: {m.group(0).strip()!r}); use power4.out arrivals and power4.in exits"
                     )
-    try:
-        spec = json.loads(texts[spec_p])
-    except ValueError as e:
-        return [*errs, f"params.json: not valid JSON: {e}"]
+    if isinstance(spec, ValueError):
+        return [*errs, f"params.json: not valid JSON: {spec}"]
+    if still:
+        return errs + _still_spec(spec, accent_text=accent_is_text(html))
     errs += _spec(spec if isinstance(spec, dict) else {}, accent_text=accent_is_text(html))
     return errs
 
@@ -103,7 +110,7 @@ def _remote(name: str, txt: str) -> list[str]:
     return out
 
 
-def _refs(d: Path, html_p: Path, html: str) -> list[str]:
+def _refs(d: Path, html_p: Path, html: str, engine_files: tuple[str, ...] = ENGINE_FILES) -> list[str]:
     out = []
     for m in _REFS.finditer(html):
         ref = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
@@ -112,9 +119,9 @@ def _refs(d: Path, html_p: Path, html: str) -> list[str]:
         path = ref.split("#")[0].split("?")[0]
         if path.startswith("/") or re.match(r"^[a-z]:", path, re.I) or ".." in Path(path).parts:
             out.append(f"{html_p.name}: reference {ref!r} must stay inside the template folder")
-        elif path not in ENGINE_FILES and not path.startswith("fonts/") and not (d / path).is_file():
+        elif path not in engine_files and not path.startswith("fonts/") and not (d / path).is_file():
             out.append(f"{html_p.name}: reference {ref!r} names a missing file")
-    for f in ENGINE_FILES:
+    for f in engine_files:
         if f not in html:
             out.append(f"{html_p.name}: must include {f} (written by the engine)")
     return out
@@ -131,15 +138,47 @@ def _fonts(html: str) -> list[str]:
     return out
 
 
-def _root(html: str) -> list[str]:
+def _root(html: str, still: bool = False) -> list[str]:
     m = re.search(r"<[^>]*\bdata-composition-id\s*=\s*[\"'][^\"']+[\"'][^>]*>", html)
     if not m:
         return ["index.html: no composition root (an element with data-composition-id)"]
     errs = [
         f"index.html: composition root lacks {a}" for a in ("data-width", "data-height", "data-duration") if a not in m.group(0)
     ]
-    if not re.search(r"<[^>]*\bdata-exit\b[^>]*>", html):
+    if not still and not re.search(r"<[^>]*\bdata-exit\b[^>]*>", html):  # a still has no exit
         errs.append("index.html: no exit wrapper (data-exit): the parts must leave as one group")
+    return errs
+
+
+def _still_spec(spec: dict, accent_text: bool = False) -> list[str]:
+    """A still (thumbnail) template: no motion, hold or anchors; a ``layout`` of shares of the canvas instead."""
+    errs = [f"params.json: missing {k!r}" for k in ("kind", "params", "layout", "colors") if k not in spec]
+    if errs:
+        return errs
+    for name, sch in (spec.get("params") or {}).items():
+        dv = sch.get("default") if isinstance(sch, dict) else None
+        if not isinstance(dv, str):
+            errs.append(f"params.json: params.{name} needs a string default")
+        elif "://" in dv:
+            errs.append(f"params.json: params.{name} default {dv!r} must not carry a URL scheme")
+    lay = spec.get("layout") or {}
+    tb = lay.get("text")
+    if not isinstance(tb, dict):
+        errs.append("params.json: layout.text (the headline box) is missing")
+    else:
+        for k in ("x", "y", "w", "h"):
+            _within(errs, f"layout.text.{k}", tb.get(k), 0.0, 1.0)
+        _within(errs, "layout.text.max_size", tb.get("max_size", 0.14), 0.02, 0.4)
+        if isinstance(tb.get("x"), (int, float)) and isinstance(tb.get("w"), (int, float)) and tb["x"] + tb["w"] > 1.0001:
+            errs.append("params.json: layout.text runs off the canvas")
+    for k in ("cx", "cy", "h"):
+        _within(errs, f"layout.face.{k}", (lay.get("face") or {}).get(k, 0.5), 0.0, 1.0)
+    if lay.get("depth", "flat") not in ("flat", "behind"):
+        errs.append(f"params.json: layout.depth {lay.get('depth')!r} must be flat or behind")
+    if lay.get("panel"):
+        if lay["panel"].get("side") not in ("left", "right", "top", "bottom"):
+            errs.append("params.json: layout.panel.side must be left, right, top or bottom")
+    errs += _contrast(spec.get("colors") or {}, accent_text)
     return errs
 
 

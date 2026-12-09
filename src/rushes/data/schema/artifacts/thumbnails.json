@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.thumbnails/2",
   "title": "Thumbnail candidates (out/thumbnails.json)",
-  "description": "Candidates with their scorecards.",
+  "description": "Candidates with their scorecards, best first (out/thumbnail_1.jpg is items[0]).",
   "type": "object",
   "required": [
     "schema",
@@ -21,9 +21,50 @@
             "type": "string"
           },
           "source_t": {
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Rush time of the real frame; null for a text layout on a plain surface (no usable frame)."
           },
           "pass": {
+            "type": "boolean"
+          },
+          "feed": {
+            "type": "string",
+            "description": "The candidate at feed size (320 px wide)."
+          },
+          "template": {
+            "type": "string"
+          },
+          "layout": {
+            "enum": [
+              "subject",
+              "text"
+            ],
+            "description": "subject = a real cut-out of the speaker; text = no face or no cut-out."
+          },
+          "score": {
+            "type": "number"
+          },
+          "ocr_320": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "contrast_min": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "face_h": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "corner_clear": {
             "type": "boolean"
           }
         },
