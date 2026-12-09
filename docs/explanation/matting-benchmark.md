@@ -22,7 +22,7 @@ no GPU execution provider. CPU rows ran under an 8 GB memory cap.
 | matte/mediapipe | cpu | 300 | 5.07 | 5.92 (0.8, **not met**) | 0.5 GB | 0.054 % | 0.288 | |
 | matte/birefnet (general-lite, the CPU choice) | cpu | 300 | 0.135 | 222 (15, **not met**) | 6.5 GB | 0.039 % | 0.278 | 37 min for 10 s of video |
 | matte/birefnet (portrait) | cpu | - | - | not met | - | - | - | not run on CPU: exceeds the 8 GB cap (about 17 s per frame) |
-| matte/birefnet (portrait) | cuda, RTX 5080 | - | 1.81 (551 ms/frame, warm) | - | - | - | - | measured by the remote-worker integration test, not by `rushes bench`; re-measured after that backend is merged. IoU 0.99999 against the CPU alpha |
+| matte/birefnet (portrait) | cuda, RTX 5080 | - | 1.81 (551 ms/frame, warm) | 16.6 (1.5, **not met**) | - | - | - | measured by the remote-worker integration test, not by `rushes bench`; re-measured after that backend is merged. IoU 0.99999 against the CPU alpha |
 | matte/birefnet | gpu | - | - | not met | - | - | - | this machine: not run, no GPU execution provider |
 
 The RTF budgets are the DESIGN 13 figures for 1080p30 (mediapipe 0.8 on CPU, BiRefNet 15 on CPU, 1.5 on a discrete
