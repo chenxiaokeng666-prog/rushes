@@ -9,6 +9,7 @@
   rushes models list|fetch|path [id]                hash-verified model weights (fetch is the only download)
   rushes review <take-dir> --profile ...            review pack for agents: strips at each cut, gate table
   rushes signoff cut|look|package|status <take-dir>  staged sign-off before the final render (review.signoff)
+  rushes review-pack <take-dir> --profile ...       every decision of the edit with a stable id (work/draft/review.json)
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
   rushes tools install|status hyperframes           pinned Node tools (install is a network use; run never is)
@@ -545,6 +546,26 @@ def cmd_signoff(args: argparse.Namespace) -> int:
         lines.append(f"  {r['group']:<8} {r['state']:<9} {r['at'] or '':<21} {why}")
     lines.append(f"render gate: {'on' if data['enforced'] else 'off'} (review.signoff)")
     _out(args, data, "\n".join(lines))
+
+
+def cmd_review_pack(args: argparse.Namespace) -> int:
+    from . import review_pack  # noqa: PLC0415
+    from .overlays import live  # noqa: PLC0415
+    from .pipeline import Ctx  # noqa: PLC0415
+
+    take = Path(args.take).resolve()
+    prof = _load(args)
+    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
+    p = review_pack.build(
+        ctx.outdir,
+        Path(args.dest).resolve() if args.dest else None,
+        take=take,
+        max_chars=int(prof.get("captions.max_chars", 32)),
+        lines=int(prof.get("captions.lines", 1)),
+        live=lambda owner: live(ctx, owner),
+    )
+    counts = ", ".join(f"{v} {k}" for k, v in p["counts"].items())
+    _out(args, p, f"review pack: {p['path']} ({counts})", warnings=p["warnings"])
     return 0
 
 
@@ -694,6 +715,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", help="free text kept with the sign-off")
     p.add_argument("--sample", help="what was reviewed (look: the sample of pieces judged at full quality)")
     p.set_defaults(fn=cmd_signoff)
+
+    p = sub.add_parser(
+        "review-pack",
+        help="write work/draft/review.json + review.md: cuts, chapters, captions, graphics, overlays with stable decision ids",
+    )
+    p.add_argument("take")
+    common(p)
+    p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.add_argument("--dest", help="folder for review.json and review.md (default <run>/work/draft)")
+    p.set_defaults(fn=cmd_review_pack)
 
     p = sub.add_parser("cache", help="per-piece range cache of heavy engines: info, or gc (prune least recently used)")
     p.add_argument("action", choices=["info", "gc"])

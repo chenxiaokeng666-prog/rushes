@@ -38,3 +38,27 @@ def test_output_words_map_and_capitalise():
     ow = output_words(words, pieces)
     assert [w[2] for w in ow] == ["Hello", "world."]
     assert abs(ow[0][0] - 0.2) < 1e-6 and abs(ow[1][0] - 1.0) < 1e-6
+
+
+def test_cue_records_carry_their_source_word_range():
+    from rushes.stages.captions import cue_records, source_indices
+
+    words = [
+        {"i": 0, "w": "hello", "t0": 1.0, "t1": 1.3},
+        {"i": 1, "w": "cut", "t0": 2.0, "t1": 2.2},
+        {"i": 2, "w": "big", "t0": 4.0, "t1": 4.2},
+        {"i": 3, "w": "world.", "t0": 4.3, "t1": 4.6},
+    ]
+    pieces = [{"src0": 0.8, "src1": 1.6, "out0": 0.0, "out1": 0.8}, {"src0": 3.8, "src1": 4.7, "out0": 0.8, "out1": 1.7}]
+    ow = output_words(words, pieces)
+    idx = source_indices(words, pieces)
+    assert idx == [0, 2, 3] and len(idx) == len(ow)
+    chunks = chunk_words(ow, 6, 1)
+    recs = cue_records(chunks, idx, 6, 1)
+    assert [(r["w0"], r["w1"]) for r in recs] == [(0, 2), (3, 3)]  # word 1 was cut: the first cue skips it
+    assert (
+        recs[0]["text"] == "Hello big"
+        and recs[1]["text"] == "world."
+        and recs[0]["t0"] == ow[0][0]
+        and recs[-1]["t1"] == cue_end(chunks, 1)
+    )

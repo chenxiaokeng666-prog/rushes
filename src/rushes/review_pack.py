@@ -1,0 +1,684 @@
+"""``rushes review-pack``: every reviewable decision of an edit with a stable id (review-loop.md, point 2).
+
+The pack is ``work/draft/review.json`` (``rushes.review_pack/1``) plus ``review.md``, a readable summary. It lists the
+kept pieces (``cut:``), the sentences the edit left out (``removed:``), chapters (``chapter:``), caption cues
+(``caption:``), graphics (``graphic:<kind>:``) and the other overlays (``overlay:<kind>:``), each with its source and
+output times. Feedback refers to decisions by these ids.
+
+Scheme ``rushes.decision-id/1`` (docs/reference/review-pack.md). Every entry has two hashes:
+
+- ``id`` answers *which decision*: ``<kind>:<h>``, ``h`` the first 10 hex digits of SHA-256 over the canonical JSON of
+  the decision's ``key``, a take-time anchor only (never output time, never list position):
+  cut = rush + source span; removed = the sentence's span; chapter = the plan's sentence (its start word);
+  caption = the source word it starts on; graphic = kind + the word (or sentence, or the end) it is tied to;
+  overlay = owner + kind + source start.
+- ``rev`` answers *what it is now*: 8 hex digits over everything a person can change about it (text, title, params,
+  box, placement, duration, end ...). Editing a caption's text keeps its id and changes its rev.
+
+Distinct keys whose hashes share a prefix all get longer hashes until they differ (as git abbreviates); only truly
+identical keys are numbered ``-2``, ``-3`` ..., ordered by rev. Neither depends on position. Each entry carries its
+``key``, so a consumer can refuse an id whose anchor no longer matches. Entries with no take-time anchor (outside
+every piece) have ``anchor: "out"`` and ``src: null``.
+
+The pack reads only files a run already wrote; it never runs a stage. Entries from a file older than the current
+``work/edl.json`` (a stage that has not re-run since the cut changed) are marked ``stale``. ``rushes review``
+(``out/review/``: filmstrips at each cut, the gate table) is a different artifact for checking a finished master.
+"""
+
+from __future__ import annotations
+
+import bisect
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+from typing import Callable
+
+from .artifacts import read_artifact, write_artifact
+from .contract import RushesError
+from .timeline import _EPS, Piece, from_dicts, output_fps
+from .util import jload
+
+ID_SCHEME = "rushes.decision-id/1"
+HASH_LEN = 10  # hex digits of an id hash (lengthened on a clash)
+REV_LEN = 8
+KINDS = ("cuts", "removed", "chapters", "captions", "graphics", "overlays")
+PREFIX = {"cuts": "cut", "removed": "removed", "chapters": "chapter", "captions": "caption"}
+SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
+DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
+
+
+def ms(t: float) -> int:
+    """Seconds -> integer milliseconds. The rounding edge sits at x.4863 ms, not x.5: frame instants of 29.97 and
+    59.94 fps land on exact half milliseconds, where float noise would otherwise round either way."""
+    return math.floor(t * 1000 + 0.4863)
+
+
+def canon(x: object) -> str:
+    return json.dumps(x, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def digest(x: object) -> str:
+    return hashlib.sha256(canon(x).encode()).hexdigest()
+
+
+def decision_key(kind: str, key: list | tuple, n: int | None = None) -> str:
+    """``<kind>:<first n (default HASH_LEN) hex digits of sha256(canonical JSON of key)>``."""
+    return f"{kind}:{digest(list(key))[: n or HASH_LEN]}"
+
+
+def rev_of(props: object) -> str:
+    return digest(props)[:REV_LEN]
+
+
+def norm_kind(kind: object) -> str:
+    """A kind as it appears in an id: lower case, ``[a-z0-9-]`` only (never ':')."""
+    return re.sub(r"[^a-z0-9]+", "-", str(kind).lower()).strip("-") or "item"
+
+
+def text_key(text: str) -> str:
+    return " ".join(re.findall(r"\w+", str(text).casefold()))
+
+
+class Anchors:
+    """Output frames and times -> take time, for anchoring decisions that live in output time."""
+
+    def __init__(self, pieces: list[Piece], fps: float, words: list[dict] | None = None):
+        self.pieces, self.fps = pieces, float(fps)
+        ws = sorted((float(w["t0"]), float(w["t1"])) for w in words or [])
+        self.starts = [a for a, _ in ws]
+        self.ends = [b for _, b in ws]
+
+    def piece_of_out(self, t_out: float) -> Piece | None:
+        """The piece showing output time ``t_out``, as ``timeline.to_take`` picks it (at a cut instant: the next)."""
+        for i, p in enumerate(self.pieces):
+            last = i == len(self.pieces) - 1
+            if p.out0 - _EPS <= t_out and (t_out < p.out1 or (last and t_out <= p.out1 + _EPS)):
+                return p
+        return None
+
+    def take_of_out(self, t_out: float) -> tuple[str, float] | None:
+        """Output time -> (rush, take time), rush and time from the same piece."""
+        p = self.piece_of_out(t_out)
+        return None if p is None else (p.rush, min(p.src1, max(p.src0, p.src0 + (t_out - p.out0))))
+
+    def _piece_of_frame(self, f: int, end: bool) -> Piece | None:
+        for p in self.pieces:
+            if (p.f0 < f <= p.f1) if end else (p.f0 <= f < p.f1):
+                return p
+        return None
+
+    def src_of_frame(self, f: int, end: bool = False) -> tuple[str, float] | None:
+        """Take time of output frame ``f`` (``end``: the frame a span ends on belongs to the piece it closes). Integer
+        frame offsets inside the piece, so the value is bit-identical while that piece is unchanged."""
+        p = self._piece_of_frame(int(f), end)
+        return None if p is None else (p.rush, p.src0 + (int(f) - p.f0) / self.fps)
+
+    def at_frame(self, f: int, end: bool = False) -> tuple[str, int] | None:
+        s = self.src_of_frame(f, end)
+        return None if s is None else (s[0], ms(s[1]))
+
+    def word_at(self, t: float, tol: float = SNAP_TOL) -> float | None:
+        """The start of the source word at take time ``t``: the word that contains it (the latest start at or before
+        ``t + tol`` whose end is not before ``t - tol``; its start may lie before a piece when the word is clipped),
+        else the next word to start. None past the last word or without words."""
+        k = bisect.bisect_right(self.starts, t + tol) - 1
+        if k >= 0 and self.ends[k] >= t - tol:
+            return self.starts[k]
+        return self.starts[k + 1] if k + 1 < len(self.starts) else None
+
+    def snap_ms(self, t: float, tol: float = SNAP_TOL) -> int:
+        """ms of the word at take time ``t``; without words the time itself, past the last word on a 100 ms grid."""
+        if not self.starts:
+            return ms(t)
+        w = self.word_at(t, tol)
+        return ms(w) if w is not None else 100 * math.floor(t * 10 + 0.4863)
+
+    def snap(self, rush: str, t: float, tol: float = SNAP_TOL) -> tuple[str, int]:
+        """(rush, ms) of the word at ``t`` (``snap_ms``)."""
+        return (rush, self.snap_ms(t, tol))
+
+    def at_out(self, t_out: float, tol: float = SNAP_TOL) -> tuple[str, int] | None:
+        s = self.take_of_out(t_out)
+        return None if s is None else self.snap(s[0], s[1], tol)
+
+    def at_graphic(self, f0: int) -> tuple[str, int] | None:
+        """A graphic's first frame -> the word it opens on (half a frame of slack: the graphics stage rounds its start
+        to the output frame grid). For graphics.json files without the stage's own ``anchor``."""
+        s = self.src_of_frame(f0)
+        return None if s is None else self.snap(s[0], s[1], 0.5 / self.fps + 0.001)
+
+
+def caption_cues(words_out: list[list], max_chars: int, lines: int) -> list[dict]:
+    """The captions stage's cues (``t0``, ``t1``, ``text``) rebuilt from the output-time words, chunked as the stage
+    does. Only for captions.json files without their own ``cues`` list (older runs)."""
+    from .stages.captions import chunk_words, cue_records  # noqa: PLC0415
+
+    chunks = chunk_words(words_out, int(max_chars), int(lines))
+    return [{k: c[k] for k in ("t0", "t1", "text")} for c in cue_records(chunks, [], max_chars, lines)]
+
+
+# ------------------------------------------------------------------------------------------------ ids
+def assign_ids(entries: list[dict], prefix_of: Callable[[dict], str]) -> None:
+    """Give each entry ``id`` from its ``key``. Distinct keys get the shortest hash (at least HASH_LEN digits) that
+    tells them apart from every other key under the same prefix. Identical keys (true duplicates) are numbered in
+    the order of their ``_ord``, a stable ordinal nobody edits (where they start on the output, the stage's own
+    id), so editing one duplicate never moves a ``-N`` to the other; ``rev`` only breaks a full tie."""
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for e in entries:
+        groups.setdefault((prefix_of(e), canon(e["key"])), []).append(e)
+    full = {g: digest(json.loads(g[1])) for g in groups}
+    n = dict.fromkeys(groups, HASH_LEN)
+    while True:
+        seen: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        for g in groups:
+            seen.setdefault((g[0], full[g][: n[g]]), []).append(g)
+        clash = [gs for gs in seen.values() if len(gs) > 1]
+        if not clash:
+            break
+        for gs in clash:
+            for g in gs:
+                n[g] += 1
+    for g, es in groups.items():
+        base = f"{g[0]}:{full[g][: n[g]]}"
+        for k, e in enumerate(sorted(es, key=lambda e: (canon(e.get("_ord")), e["rev"])), 1):
+            e["id"] = base if k == 1 else f"{base}-{k}"
+
+
+def _r(x: float) -> float:
+    return round(float(x), 6)
+
+
+def pack(
+    edl: dict,
+    *,
+    words: list[dict] | None = None,
+    sentences: list[dict] | None = None,
+    cues: list[dict] | None = None,
+    placement: list[dict] | None = None,
+    graphics: list[dict] | None = None,
+    overlays: list[dict] | None = None,
+    plan: list[dict] | None = None,
+    flags: dict | None = None,
+    edits_cut: set[int] | None = None,
+    stale: set[str] | None = None,
+) -> dict:
+    """The review pack of one edit (pure: no file access).
+
+    ``cues``: caption cues in output time (``captions.json`` ``cues``, with source words ``w0``/``w1``, or
+    ``caption_cues``); ``placement``: the placed boxes, one per cue; ``graphics``: ``graphics.json`` cues;
+    ``overlays``: the registered overlays of other stages (each with ``owner``); ``plan``: ``plan.json`` chapters;
+    ``flags``: ``flags.json`` (sid -> flags); ``edits_cut``: sentence ids ``edits.json`` cuts; ``stale``: the
+    sections whose source file is older than the EDL (``captions``, ``graphics``, ``overlays:<owner>``)."""
+    from .stages.cut import CUT_FLAGS, plan_sentence  # noqa: PLC0415
+
+    fps = output_fps(edl)
+    pieces = from_dicts(edl["pieces"], fps)
+    an = Anchors(pieces, fps, words)
+    S = {int(s["id"]): s for s in sentences or []}
+    W = {int(w.get("i", k)): w for k, w in enumerate(words or [])}
+    stale = set(stale or ())
+    warnings: list[str] = []
+
+    def entry(key: list, rev_props: object, anchor: str, **fields: object) -> dict:
+        return {"key": key, "rev": rev_of(rev_props), "anchor": anchor, **fields}
+
+    cuts = []
+    for p, raw in zip(pieces, edl["pieces"]):
+        sids = [int(x) for x in raw.get("sids") or []]
+        e = entry(
+            [p.rush, ms(p.src0), ms(p.src1)],
+            [sids],
+            "take",
+            rush=p.rush,
+            src0=_r(p.src0),
+            src1=_r(p.src1),
+            out0=_r(p.out0),
+            out1=_r(p.out1),
+            f0=p.f0,
+            f1=p.f1,
+            frames=p.frames,
+            sids=sids,
+            stale=False,
+        )
+        if S and sids:
+            e["text"] = " ".join(str(S[s].get("text", "")) for s in sids if s in S)
+        cuts.append(e)
+
+    # removed: every sentence not in the kept list (the words engine keeps all but the cut ones; the silence and
+    # auto-editor engines keep a sentence only when it lies wholly inside a piece), with why it is out
+    kept = {int(x) for x in edl.get("kept_sentences") or []}
+    out_sids = sorted(set(S) - kept) if "kept_sentences" in edl else sorted(int(x) for x in edl.get("cut_sentences") or [])
+    flags = {int(k): list(v) for k, v in (flags or {}).items()}
+    removed = []
+    for sid in out_sids:
+        s = S.get(sid)
+        if s is None:
+            continue
+        why = sorted(set(flags.get(sid, [])) & CUT_FLAGS)
+        if sid in (edits_cut or set()):
+            why.append("edits.json")
+        if not why:
+            why = [f"not wholly inside a kept piece ({edl.get('engine', 'cut')} engine)"]
+        removed.append(
+            entry(
+                [ms(float(s["t0"])), ms(float(s["t1"]))],
+                [str(s.get("text", "")), why],
+                "take",
+                sid=sid,
+                src0=_r(s["t0"]),
+                src1=_r(s["t1"]),
+                text=str(s.get("text", "")),
+                reasons=why,
+                stale=False,
+            )
+        )
+    removed.sort(key=lambda e: (e["src0"], e["sid"]))
+
+    chapters = []
+    for c in edl.get("chapters") or []:
+        psid = plan_sentence(c, plan or [], kept) if plan else c.get("id")
+        s = S.get(int(psid)) if psid is not None else None
+        if s is not None:
+            t = float(s["t0"])
+            key, src, anchor = [ms(t)], _r(t), "take"
+        elif psid is not None:
+            key, src, anchor = ["sid", int(psid)], None, "sentence"
+        else:
+            key, src, anchor = ["out", ms(float(c["t"])), str(c["title"])], None, "out"
+        chapters.append(
+            entry(
+                key,
+                [str(c["title"]), c.get("id")],
+                anchor,
+                t=_r(c["t"]),
+                title=str(c["title"]),
+                sid=c.get("id"),
+                plan_sid=psid,
+                src=src,
+                stale=False,
+                _ord=[_r(c["t"]), c.get("id")],
+            )
+        )
+    chapters.sort(key=lambda e: e["t"])
+
+    cues = list(cues or [])
+    placed = list(placement or [])
+    if placed and len(placed) != len(cues):
+        warnings.append(f"caption placement has {len(placed)} boxes for {len(cues)} cues: placement left out")
+        placed = []
+    captions = []
+    for i, c in enumerate(cues):
+        w0 = W.get(int(c["w0"])) if c.get("w0") is not None else None
+        if w0 is not None:
+            t = float(w0["t0"])
+            at: int | None = ms(t)
+        else:
+            snapped = an.at_out(float(c["t0"]))
+            at = snapped[1] if snapped else None
+        pl = {k: placed[i][k] for k in ("baseline", "style", "box") if k in placed[i]} if placed else None
+        key = [at] if at is not None else ["out", ms(float(c["t0"]))]
+        e = entry(
+            key,
+            [" ".join(str(c["text"]).split()), c.get("w1"), pl],
+            "take" if at is not None else "out",
+            t0=_r(c["t0"]),
+            t1=_r(c["t1"]),
+            src=at / 1000 if at is not None else None,
+            text=str(c["text"]),
+            stale="captions" in stale,
+            _ord=[_r(c["t0"]), c.get("w0"), i],
+        )
+        if pl is not None:
+            e["placement"] = pl
+        captions.append(e)
+    captions.sort(key=lambda e: e["t0"])
+
+    gfx = []
+    for g in graphics or []:
+        kind = norm_kind(g["kind"])
+        a = g.get("anchor") or {}
+        anchor = "take"
+        if a.get("end"):
+            key, src, anchor = [kind, "end"], None, "end"
+        elif "sid" in a and int(a["sid"]) in S:
+            t = float(S[int(a["sid"])]["t0"])
+            key, src = [kind, ms(t), *([int(a["k"])] if "k" in a else [])], _r(t)
+        elif "sid" in a:
+            key, src, anchor = [kind, "sid", int(a["sid"]), *([int(a["k"])] if "k" in a else [])], None, "sentence"
+        elif "t" in a:
+            m = an.snap_ms(float(a["t"]))
+            key, src = [kind, m], m / 1000
+        else:
+            at = an.at_graphic(int(g["f0"]))
+            key, src = ([kind, at[1]], at[1] / 1000) if at else ([kind, "out", int(g["f0"])], None)
+            anchor = "take" if at else "out"
+        box = g.get("box")
+        gfx.append(
+            entry(
+                key,
+                [str(g.get("template", "")), g.get("params") or {}, _box(box), int(g["f1"]) - int(g["f0"])],
+                anchor=anchor,
+                kind=kind,
+                template=str(g.get("template", "")),
+                params=g.get("params") or {},
+                out0=_r(g["out0"]),
+                out1=_r(g["out1"]),
+                f0=int(g["f0"]),
+                f1=int(g["f1"]),
+                src=src,
+                box=box,
+                ref=str(g.get("id", "")),
+                clip=g.get("clip"),
+                stale="graphics" in stale,
+                _ord=[int(g["f0"]), str(g.get("id", ""))],
+            )
+        )
+    gfx.sort(key=lambda e: (e["f0"], e["kind"], e["key"] and canon(e["key"])))
+
+    ovs = []
+    for o in overlays or []:
+        f0, f1 = round(float(o["out0"]) * fps), round(float(o["out1"]) * fps)
+        a0, a1 = an.at_frame(f0), an.at_frame(f1, end=True)
+        box = o.get("box")
+        kind, owner = norm_kind(o.get("kind", "overlay")), str(o.get("owner", ""))
+        key = [owner, kind, a0[0], a0[1]] if a0 else [owner, kind, "out", f0]
+        ovs.append(
+            entry(
+                key,
+                [list(a1) if a1 else ["out", f1], _box(box), _box(o.get("content"))],
+                "take" if a0 else "out",
+                kind=kind,
+                owner=owner,
+                out0=_r(o["out0"]),
+                out1=_r(o["out1"]),
+                src0=a0[1] / 1000 if a0 else None,
+                src1=a1[1] / 1000 if a1 else None,
+                **({"box": box} if box else {}),
+                ref=str(o.get("id", "")),
+                stale=f"overlays:{owner}" in stale,
+                _ord=[_r(o["out0"]), str(o.get("id", ""))],
+            )
+        )
+    ovs.sort(key=lambda e: (e["out0"], e["owner"], canon(e["key"])))
+
+    out = {"cuts": cuts, "removed": removed, "chapters": chapters, "captions": captions, "graphics": gfx, "overlays": ovs}
+    for name, entries in out.items():
+        if name in PREFIX:
+            assign_ids(entries, lambda e, p=PREFIX[name]: p)
+        else:
+            base = "graphic" if name == "graphics" else "overlay"
+            assign_ids(entries, lambda e, b=base: f"{b}:{e['kind']}")
+        for k, e in enumerate(entries, 1):
+            e["n"] = k
+    return {
+        "id_scheme": ID_SCHEME,
+        "out_fps": fps,
+        "runtime": _r(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)),
+        "source_duration": _r(edl.get("source_duration") or 0.0),
+        "counts": {k: len(v) for k, v in out.items()},
+        **{k: [_order(e) for e in v] for k, v in out.items()},
+        "warnings": warnings,
+    }
+
+
+def _box(b: dict | None) -> list[float] | None:
+    return [round(float(b.get(k, 0.0)), 4) for k in ("x", "y", "w", "h")] if b else None
+
+
+_FIRST = ("id", "rev", "n", "anchor", "key")
+
+
+def _order(e: dict) -> dict:
+    return {**{k: e[k] for k in _FIRST}, **{k: v for k, v in e.items() if k not in _FIRST and k != "_ord"}}
+
+
+# ------------------------------------------------------------------------------------------------ files
+def _opt(work: Path, name: str, artifact: str, inputs: list[str], missing: list[str], why: str):  # noqa: ANN202
+    p = work / f"{name}.json"
+    if not p.exists():
+        missing.append(f"work/{name}.json ({why})")
+        return None
+    inputs.append(f"work/{name}.json")
+    return read_artifact(p, artifact)
+
+
+def _state(run: Path) -> dict:
+    try:
+        st = jload(run / "state.json")
+    except (OSError, ValueError):
+        return {}
+    return st if isinstance(st, dict) else {}
+
+
+DEFAULT_PRODUCER = {"work/captions.json": "captions", "work/words_out.json": "captions", "work/graphics.json": "graphics"}
+
+
+def stale_against_edl(run: Path, rel: str, state: dict) -> tuple[bool, str, str]:
+    """Is ``rel`` (a stage output) older than the current ``work/edl.json``? Returns (stale, producing stage, how).
+
+    1. ``inputs``: the producing stage recorded the fingerprint of ``work/edl.json`` it last ran on
+       (``state.json`` ``stages.<stage>.inputs``); stale when that differs from the fingerprint now (the same
+       ``run_file_fp`` the cache key uses). A forced re-run of the cut that rewrites an identical EDL under the same
+       key leaves its consumers fresh, as their cache does.
+    2. ``mtime``: runs from before stages recorded their inputs: the file is older than edl.json."""
+    from .pipeline import run_file_fp  # noqa: PLC0415
+
+    files = state.get("files") or {}
+    rec = files.get(rel) if isinstance(files.get(rel), dict) else {}
+    stage = str(rec.get("stage") or DEFAULT_PRODUCER.get(rel) or Path(rel).stem)
+    edl = run / "work" / "edl.json"
+    got = ((state.get("stages") or {}).get(stage) or {}).get("inputs")
+    if isinstance(got, dict) and "work/edl.json" in got:
+        return got["work/edl.json"] != run_file_fp(run, files, edl, stage), stage, "inputs"
+    p = run / rel
+    return p.exists() and p.stat().st_mtime_ns < edl.stat().st_mtime_ns, stage, "mtime"
+
+
+def build(
+    run: Path,
+    dest: Path | None = None,
+    *,
+    take: Path | None = None,
+    max_chars: int = 32,
+    lines: int = 1,
+    live: Callable[[str], bool] | None = None,
+) -> dict:
+    """Read a run folder's work files, write ``<dest>/review.json`` and ``<dest>/review.md`` (``dest`` defaults to
+    ``<run>/work/draft``) and return the pack with ``path`` and ``summary``. ``take`` is the take folder (its
+    ``edits.json`` names sentences a person cut); ``max_chars``/``lines`` rebuild caption cues for runs whose
+    captions.json has no cue list; ``live(owner)`` filters overlay files the way the render does. Needs
+    ``work/edl.json``; everything else is optional and listed under ``missing`` when absent."""
+    run = Path(run)
+    work = run / "work"
+    edl_path = work / "edl.json"
+    if not edl_path.exists():
+        raise RushesError(
+            "usage",
+            f"no edit to review: {edl_path} not found",
+            fix="run the pipeline up to the cut first: rushes run <take> --to cut (or rushes draft <take>)",
+            file=str(edl_path),
+        )
+    inputs, missing, warnings = ["work/edl.json"], [], []
+    edl = read_artifact(edl_path, "edl")
+    words = _opt(work, "words", "words", inputs, missing, "caption and graphic anchors fall back to snapped times")
+    sentences = _opt(work, "sentences", "sentences", inputs, missing, "no sentence text or removed sentences")
+    plan = _opt(work, "plan", "plan", inputs, missing, "chapters are anchored on their first kept sentence")
+    flags = _opt(work, "flags", "flags", inputs, missing, "removed sentences carry no retake reasons")
+    cap = _opt(work, "captions", "captions", inputs, missing, "no caption cues or placement")
+    gfx = _opt(work, "graphics", "graphics", inputs, missing, "no graphics")
+    edits_cut: set[int] = set()
+    if take is not None and (Path(take) / "edits.json").exists():
+        edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
+        inputs.append("<take>/edits.json")
+
+    state = _state(run)
+    stale: set[str] = set()
+
+    def check(rel: str, section: str, what: str) -> None:
+        old, stage, how = stale_against_edl(run, rel, state)
+        if old:
+            stale.add(section)
+            why = "ran on an older work/edl.json" if how == "inputs" else "is older than work/edl.json"
+            warnings.append(
+                f"{rel} ({stage} stage) {why}: its {what} are marked stale; refresh them with "
+                f"`rushes run <take> --profile <profile> --force --only {stage}`"
+            )
+
+    cues = (cap or {}).get("cues")
+    cap_src = "work/captions.json"
+    if cap is not None and cues is None:
+        wp = work / "words_out.json"
+        if wp.exists():
+            cues = caption_cues(read_artifact(wp, "words_out"), max_chars, lines)
+            inputs.append("work/words_out.json")
+            cap_src = "work/words_out.json"
+            warnings.append(
+                "captions.json has no cue list (written by an older rushes): cues rebuilt from words_out.json with "
+                f"captions.max_chars={max_chars}, lines={lines}; ids anchor on snapped times; re-run captions for exact cues"
+            )
+    if cues:
+        check(cap_src, "captions", "captions")
+    if gfx and gfx.get("cues"):
+        check("work/graphics.json", "graphics", "graphics")
+    placement = ((cap or {}).get("placement") or {}).get("cues") or None
+    ovs = []
+    odir = work / "overlays"
+    for f in sorted(odir.glob("*.json")) if odir.is_dir() else []:
+        if f.stem == "graphics" or (live is not None and not live(f.stem)):
+            continue  # graphics are listed from graphics.json, with their template and text
+        rel = f"work/overlays/{f.name}"
+        inputs.append(rel)
+        got = [dict(o, owner=o.get("owner") or f.stem) for o in read_artifact(f, "overlays").get("overlays") or []]
+        if got:
+            check(rel, f"overlays:{f.stem}", f"{f.stem} overlays")
+        ovs += got
+    p = pack(
+        edl,
+        words=words,
+        sentences=sentences,
+        cues=cues,
+        placement=placement if cues else None,
+        graphics=(gfx or {}).get("cues") if gfx else None,
+        overlays=ovs,
+        plan=(plan or {}).get("chapters") if plan else None,
+        flags=flags,
+        edits_cut=edits_cut,
+        stale=stale,
+    )
+    dest = Path(dest) if dest else work / DRAFT_DIR
+    draft = sorted((work / DRAFT_DIR).glob("*.mp4")) if (work / DRAFT_DIR).is_dir() else []
+    review_md = run / "out" / "review" / "review.md"
+    p["warnings"] = warnings + p["warnings"]
+    p["inputs"] = inputs
+    p["missing"] = missing
+    p["links"] = {
+        "draft": str(draft[0].relative_to(run)) if draft else None,
+        "review": str(review_md.relative_to(run)) if review_md.exists() else None,
+    }
+    dest.mkdir(parents=True, exist_ok=True)
+    write_artifact(dest / "review.json", "review_pack", p)
+    (dest / "review.md").write_text(markdown(p))
+    return {**p, "path": str(dest / "review.json"), "summary": str(dest / "review.md")}
+
+
+# ------------------------------------------------------------------------------------------------ summary
+def _tc(t: float) -> str:
+    m, s = divmod(max(0.0, float(t)), 60)
+    return f"{int(m)}:{s:06.3f}"
+
+
+def _cell(s: object, n: int = 70) -> str:
+    t = str(s).replace("\n", " / ").replace("|", "\\|")
+    return t if len(t) <= n else t[: n - 1] + "…"
+
+
+def _idc(e: dict) -> str:
+    return f"`{e['id']}`" + (" (stale)" if e.get("stale") else "")
+
+
+def markdown(p: dict) -> str:
+    """``review.md``: the decisions as tables, ids first, for a person or an agent reading the draft."""
+    c = p["counts"]
+    L = [
+        "# Review pack",
+        "",
+        f"Runtime {_tc(p['runtime'])} at {p['out_fps']:g} fps. Decision ids ({p['id_scheme']}) name a decision and stay "
+        "the same across re-runs while its anchor does; refer to them in feedback. `n` is only a position.",
+        "",
+        " · ".join(f"{k}: {v}" for k, v in c.items()),
+        "",
+    ]
+    if p.get("links", {}).get("draft"):
+        L += [f"Draft: `{p['links']['draft']}`", ""]
+    if p.get("links", {}).get("review"):
+        L += [f"Filmstrips at each cut and the gate table: `{p['links']['review']}` (`rushes review`)", ""]
+    for w in p.get("warnings") or []:
+        L.append(f"> warning: {w}")
+    for m in p.get("missing") or []:
+        L.append(f"> missing: {m}")
+    if p.get("warnings") or p.get("missing"):
+        L.append("")
+
+    def table(title: str, head: list[str], rows: list[list]) -> None:
+        if not rows:
+            return
+        L.extend([f"## {title}", "", "| " + " | ".join(head) + " |", "|" + "---|" * len(head)])
+        L.extend("| " + " | ".join(_cell(x) for x in r) + " |" for r in rows)
+        L.append("")
+
+    table(
+        "Cuts (kept pieces)",
+        ["n", "id", "output", "source", "text"],
+        [
+            [
+                e["n"],
+                _idc(e),
+                f"{_tc(e['out0'])}-{_tc(e['out1'])}",
+                f"{e['rush']} {_tc(e['src0'])}-{_tc(e['src1'])}",
+                e.get("text", ""),
+            ]
+            for e in p["cuts"]
+        ],
+    )
+    table(
+        "Removed sentences",
+        ["n", "id", "source", "why", "text"],
+        [[e["n"], _idc(e), f"{_tc(e['src0'])}-{_tc(e['src1'])}", ", ".join(e["reasons"]), e["text"]] for e in p["removed"]],
+    )
+    table("Chapters", ["n", "id", "output", "title"], [[e["n"], _idc(e), _tc(e["t"]), e["title"]] for e in p["chapters"]])
+    table(
+        "Graphics",
+        ["n", "id", "output", "template", "text"],
+        [
+            [
+                e["n"],
+                _idc(e),
+                f"{_tc(e['out0'])}-{_tc(e['out1'])}",
+                e["template"],
+                " / ".join(str(v) for v in e["params"].values()),
+            ]
+            for e in p["graphics"]
+        ],
+    )
+    table(
+        "Overlays",
+        ["n", "id", "output", "owner", "box"],
+        [
+            [
+                e["n"],
+                _idc(e),
+                f"{_tc(e['out0'])}-{_tc(e['out1'])}",
+                e["owner"],
+                ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
+            ]
+            for e in p["overlays"]
+        ],
+    )
+    table(
+        "Captions",
+        ["n", "id", "output", "text"],
+        [[e["n"], _idc(e), f"{_tc(e['t0'])}-{_tc(e['t1'])}", e["text"]] for e in p["captions"]],
+    )
+    return "\n".join(L).rstrip() + "\n"
