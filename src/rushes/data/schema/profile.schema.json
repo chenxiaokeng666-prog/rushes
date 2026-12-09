@@ -469,14 +469,18 @@
    "additionalProperties": false,
    "properties": {
     "target_lufs": {
-     "type": "number",
-     "description": "Integrated loudness of the master (LUFS). -14 matches YouTube's reference; -16 keeps more dynamics for speech.",
+     "type": [
+      "number",
+      "string"
+     ],
+     "description": "Integrated loudness of the master (LUFS), or \"platform\": the first listed platform's loudness reference (youtube: -14, its playback reference). -16 keeps more dynamics for speech.",
      "minimum": -31,
-     "maximum": -5
+     "maximum": -5,
+     "pattern": "^platform$"
     },
     "true_peak": {
      "type": "number",
-     "description": "True-peak ceiling (dBTP).",
+     "description": "True-peak ceiling of the mix (dBTP); keep it about 0.5 dB under qa.max_true_peak, the delivered ceiling, for the AAC encode's overshoot.",
      "minimum": -9,
      "maximum": 0
     },
@@ -966,7 +970,7 @@
     },
     "audio_bitrate": {
      "type": "string",
-     "description": "AAC bitrate of the master."
+     "description": "AAC bitrate of the master (stereo; YouTube recommends 384k)."
     },
     "intro": {
      "type": "string",
@@ -1004,9 +1008,13 @@
      "minimum": 0
     },
     "max_true_peak": {
-     "type": "number",
-     "description": "Master true peak must be at or below this (dBTP).",
-     "maximum": 0
+     "type": [
+      "number",
+      "string"
+     ],
+     "description": "Master true peak must be at or below this (dBTP), or \"platform\": the first listed platform's true_peak_dbtp (youtube: -1.0).",
+     "maximum": 0,
+     "pattern": "^platform$"
     },
     "max_black": {
      "type": "number",

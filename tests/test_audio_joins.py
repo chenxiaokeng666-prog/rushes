@@ -195,3 +195,147 @@ def test_stage_crossfades_by_default(ctx_factory):
     assert len(e) == sum(round(p["src1"] * SR) - round(p["src0"] * SR) for p in pieces)
     for j in _join_samples(pieces):
         assert _min_rms_db(e, j) >= _floor_db(x) - 3.0
+
+
+# ---- PF8: music bed ---------------------------------------------------------------------------------------------------
+
+
+def _voice_with_gaps(gaps: list[tuple[float, float]], dur: float = 8.0) -> tuple[np.ndarray, list[tuple[float, float]]]:
+    """A steady 'voice' (harmonic tone) with silent gaps, and its words: 0.3 s words back to back outside the gaps."""
+    t = np.arange(int(dur * SR)) / SR
+    x = 0.1 * sum(np.sin(2 * np.pi * 150 * k * t) / k for k in range(1, 6))
+    words, s = [], 0.5
+    while s < dur - 0.5:
+        g = next((g for g in gaps if g[0] <= s < g[1]), None)
+        if g:
+            s = g[1]
+            continue
+        e = min(s + 0.3, next((g[0] for g in gaps if g[0] > s), dur - 0.5))
+        words.append((round(s, 4), round(e, 4)))
+        s = e
+    act = np.zeros(len(x), bool)
+    for a, b in words:
+        act[int(a * SR) : int(b * SR)] = True
+    return (x * act).astype(np.float32), words
+
+
+def _bed_file(tmp_path, dur: float = 4.0) -> object:
+    """A stereo bed: different noise in each channel (a wide image), constant level."""
+    rng = np.random.default_rng(7)
+    y = (rng.standard_normal((int(dur * SR), 2)) * 0.05).astype(np.float32)
+    p = tmp_path / "bed.wav"
+    sf.write(p, y, SR, subtype="FLOAT")
+    return p
+
+
+def _rms_db_series(y: np.ndarray, win: int = round(0.05 * SR)) -> np.ndarray:
+    y = y if y.ndim == 1 else np.sqrt((y.astype(np.float64) ** 2).mean(1))
+    k = len(y) // win * win
+    return 20 * np.log10(np.sqrt((y[:k].astype(np.float64).reshape(-1, win) ** 2).mean(1)) + 1e-12)
+
+
+def test_hold_gaps_fills_only_short_gaps():
+    from rushes.audio.chain import hold_gaps
+
+    act = np.array([0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0], bool)
+    out = hold_gaps(act, 3)
+    assert out.tolist() == [0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0]  # the 2-block gap held; the 5-block gap and the edges not
+    assert hold_gaps(act, 0).tolist() == act.tolist()
+
+
+def test_duck_holds_through_a_short_gap_and_releases_in_a_long_one(tmp_path):
+    """A planted 0.6 s pause inside speech: the bed stays ducked (no release); a 2.5 s pause still lets it come up."""
+    from rushes.audio.chain import DEFAULTS, music_bed, speech_activity
+
+    voice, words = _voice_with_gaps([(2.0, 2.6), (4.5, 7.0)], dur=8.0)
+    C = {**DEFAULTS, "duck_hold": 1.2}
+    bed, info = music_bed(_bed_file(tmp_path), voice, SR, speech_activity(voice, SR, words), C)
+    assert bed.ndim == 2 and bed.shape == (len(voice), 2)
+    lv = _rms_db_series(bed)
+    t = (np.arange(len(lv)) + 0.5) * 0.05
+    ducked = np.median(lv[(t > 1.0) & (t < 1.9)])
+    assert lv[(t > 2.0) & (t < 2.6)].max() <= ducked + 1.0, "the duck released inside a 0.6 s pause"
+    assert lv[(t > 6.0) & (t < 6.9)].min() >= ducked + 8.0, "a long pause must still let the bed up"
+    assert info["duck_hold"] == 1.2
+
+
+def test_without_hold_the_bed_swells_in_the_short_gap(tmp_path):
+    """The pumping PF8 removes: hold 0 releases in the 0.6 s gap."""
+    from rushes.audio.chain import DEFAULTS, music_bed, speech_activity
+
+    voice, words = _voice_with_gaps([(2.0, 2.6)], dur=5.0)
+    bed, _ = music_bed(_bed_file(tmp_path), voice, SR, speech_activity(voice, SR, words), {**DEFAULTS, "duck_hold": 0.0})
+    lv = _rms_db_series(bed)
+    t = (np.arange(len(lv)) + 0.5) * 0.05
+    assert lv[(t > 2.0) & (t < 2.6)].max() > np.median(lv[(t > 1.0) & (t < 1.9)]) + 3.0
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_finish_mix_is_stereo_with_the_voice_centred_and_the_bed_wide(tmp_path):
+    """The master bus is stereo: voice centred (L == R without a bed), the bed's L-R difference survives the mix."""
+    from rushes.audio.chain import finish
+
+    voice, words = _voice_with_gaps([(2.0, 2.6)], dur=6.0)
+    rng = np.random.default_rng(3)
+    voice = (voice + rng.standard_normal(len(voice)).astype(np.float32) * 1e-4).astype(np.float32)
+    sf.write(tmp_path / "v.wav", voice, SR, subtype="FLOAT")
+    finish(tmp_path / "v.wav", words, {"denoise": "off"}, tmp_path / "dry")
+    dry, _ = sf.read(tmp_path / "dry" / "mix.wav", dtype="float32", always_2d=True)
+    assert dry.shape[1] == 2
+    np.testing.assert_array_equal(dry[:, 0], dry[:, 1])
+    finish(tmp_path / "v.wav", words, {"denoise": "off", "music": str(_bed_file(tmp_path))}, tmp_path / "wet")
+    wet, _ = sf.read(tmp_path / "wet" / "mix.wav", dtype="float32", always_2d=True)
+    assert wet.shape[1] == 2
+    side = wet[:, 0] - wet[:, 1]
+    assert np.sqrt((side.astype(np.float64) ** 2).mean()) > 1e-3  # the stereo image of the bed is still there
+    vb, _ = sf.read(tmp_path / "wet" / "voice_bus.wav", dtype="float32", always_2d=True)
+    assert vb.shape[1] == 1  # the voice bus stays mono
+
+
+def test_stereo_loudness_and_linked_limiter():
+    """BS.1770 sums channel powers: a mono signal centred at -3 dB per channel measures what the mono does; the limiter
+    applies one linked gain to both channels."""
+    from rushes.audio.dsp import integrated_loudness, limit, true_peak_db
+
+    rng = np.random.default_rng(1)
+    m = (rng.standard_normal(SR * 3) * 0.1).astype(np.float32)
+    st_ = np.stack([m, m], 1) * np.float32(np.sqrt(0.5))
+    assert abs(integrated_loudness(st_, SR) - integrated_loudness(m, SR)) < 0.02
+    lr = np.stack([m, 0.3 * m], 1)
+    y, gr = limit(lr, SR, -12.0)
+    assert y.shape == lr.shape and true_peak_db(y, SR) <= -11.9
+    ratio = y[:, 1] / np.where(np.abs(y[:, 0]) > 1e-4, y[:, 0], np.nan)
+    assert np.nanmax(np.abs(ratio - 0.3)) < 1e-3  # linked: the image does not move
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_delivery_is_stereo_aac_384k(tmp_path):
+    """encode_delivery writes 2-channel AAC at the profile bitrate (base: 384k): a mono mix is upmixed, a stereo one
+    keeps its difference."""
+    import subprocess
+
+    from rushes.hardware import EncoderChoice
+    from rushes.media import audio_streams, probe
+    from rushes.profiles import load
+    from rushes.render.compose import encode_delivery
+
+    assert load("base").get("render.audio_bitrate") == "384k"
+    pic = tmp_path / "p.mkv"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=1", "-c:v", "ffv1", pic], check=True
+    )
+    rng = np.random.default_rng(2)
+    lr = (rng.standard_normal((SR, 2)) * 0.1).astype(np.float32)
+    for name, a in (("mono", lr[:, 0]), ("stereo", lr)):
+        wav = tmp_path / f"{name}.wav"
+        sf.write(wav, a, SR, subtype="FLOAT")
+        out = tmp_path / f"{name}.mp4"
+        encode_delivery(pic, wav, EncoderChoice.delivery("cpu", "libx264", 23), out, fps=30.0, frames=30, audio_bitrate="384k")
+        s = audio_streams(probe(out))[0]
+        assert int(s["channels"]) == 2, name
+        dec = tmp_path / f"{name}_dec.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", out, "-c:a", "pcm_f32le", dec], check=True)
+        d, _ = sf.read(dec, dtype="float32", always_2d=True)
+        side = np.sqrt(((d[:, 0] - d[:, 1]).astype(np.float64) ** 2).mean())
+        mid = np.sqrt(((d[:, 0] + d[:, 1]).astype(np.float64) ** 2).mean())
+        assert (side > 0.5 * mid) if name == "stereo" else (side < 0.1 * mid), (name, side, mid)  # AAC: ~-24 dB residue

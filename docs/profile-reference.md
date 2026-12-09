@@ -137,8 +137,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `target_lufs` | number | -31..-5 | Integrated loudness of the master (LUFS). -14 matches YouTube's reference; -16 keeps more dynamics for speech. |
-| `true_peak` | number | -9..0 | True-peak ceiling (dBTP). |
+| `target_lufs` | number or string | -31..-5 or `platform` | Integrated loudness of the master (LUFS), or "platform": the first listed platform's loudness reference (youtube: -14, its playback reference). -16 keeps more dynamics for speech. |
+| `true_peak` | number | -9..0 | True-peak ceiling of the mix (dBTP); keep it about 0.5 dB under qa.max_true_peak, the delivered ceiling, for the AAC encode's overshoot. |
 | `highpass` | number | 0..300 | High-pass filter (Hz) for rumble; 0 = off. |
 | `denoise` | string | `auto`, `off`, `deepfilternet`, `afftdn` | auto = DeepFilterNet if installed, else ffmpeg afftdn; off; deepfilternet; afftdn. |
 | `compress` | boolean |  | Gentle speech leveller (2:1) before loudness normalisation. |
@@ -238,7 +238,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `width` | integer | 16.. | Master width in pixels. |
 | `height` | integer | 16.. | Master height in pixels. |
 | `fps` | number | 0.. | Master frame rate; 0 = keep the source rate. |
-| `audio_bitrate` | string |  | AAC bitrate of the master. |
+| `audio_bitrate` | string |  | AAC bitrate of the master (stereo; YouTube recommends 384k). |
 | `intro` | string |  | Path to an intro clip joined before the edit (empty = none). |
 | `outro` | string |  | Path to an outro clip joined after the edit (empty = none). |
 | `export_timeline` | boolean |  | Also write an editable timeline (OpenTimelineIO .otio when installed, else an EDL) next to the master. |
@@ -250,7 +250,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `loudness_tolerance` | number | 0.. | Master integrated loudness must be within this many LU of the target. |
-| `max_true_peak` | number | ..0 | Master true peak must be at or below this (dBTP). |
+| `max_true_peak` | number or string | ..0 or `platform` | Master true peak must be at or below this (dBTP), or "platform": the first listed platform's true_peak_dbtp (youtube: -1.0). |
 | `max_black` | number | 0.. | Longest allowed black run (s) outside the last 3 s. |
 | `max_freeze` | number | 0.. | Longest allowed frozen-picture run (s); 0 = do not check. |
 | `av_sync_ms` | number | 0.. | Maximum audio/video duration difference (ms). |

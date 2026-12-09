@@ -192,11 +192,17 @@ SPEC: dict[str, dict[str, tuple]] = {
     },
     "audio": {
         "target_lufs": (
-            F,
-            "Integrated loudness of the master (LUFS). -14 matches YouTube's reference; -16 keeps more dynamics for speech.",
-            {"minimum": -31, "maximum": -5},
+            [F, S],
+            'Integrated loudness of the master (LUFS), or "platform": the first listed platform\'s loudness reference '
+            "(youtube: -14, its playback reference). -16 keeps more dynamics for speech.",
+            {"minimum": -31, "maximum": -5, "pattern": "^platform$"},
         ),
-        "true_peak": (F, "True-peak ceiling (dBTP).", {"minimum": -9, "maximum": 0}),
+        "true_peak": (
+            F,
+            "True-peak ceiling of the mix (dBTP); keep it about 0.5 dB under qa.max_true_peak, the delivered ceiling, "
+            "for the AAC encode's overshoot.",
+            {"minimum": -9, "maximum": 0},
+        ),
         "highpass": (F, "High-pass filter (Hz) for rumble; 0 = off.", {"minimum": 0, "maximum": 300}),
         "denoise": (
             S,
@@ -474,7 +480,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         "width": (I, "Master width in pixels.", {"minimum": 16}),
         "height": (I, "Master height in pixels.", {"minimum": 16}),
         "fps": (F, "Master frame rate; 0 = keep the source rate.", {"minimum": 0}),
-        "audio_bitrate": (S, "AAC bitrate of the master.", {}),
+        "audio_bitrate": (S, "AAC bitrate of the master (stereo; YouTube recommends 384k).", {}),
         "intro": (S, "Path to an intro clip joined before the edit (empty = none).", {}),
         "outro": (S, "Path to an outro clip joined after the edit (empty = none).", {}),
         "export_timeline": (
@@ -497,7 +503,12 @@ SPEC: dict[str, dict[str, tuple]] = {
     },
     "qa": {
         "loudness_tolerance": (F, "Master integrated loudness must be within this many LU of the target.", {"minimum": 0}),
-        "max_true_peak": (F, "Master true peak must be at or below this (dBTP).", {"maximum": 0}),
+        "max_true_peak": (
+            [F, S],
+            'Master true peak must be at or below this (dBTP), or "platform": the first listed platform\'s '
+            "true_peak_dbtp (youtube: -1.0).",
+            {"maximum": 0, "pattern": "^platform$"},
+        ),
         "max_black": (F, "Longest allowed black run (s) outside the last 3 s.", {"minimum": 0}),
         "max_freeze": (F, "Longest allowed frozen-picture run (s); 0 = do not check.", {"minimum": 0}),
         "av_sync_ms": (F, "Maximum audio/video duration difference (ms).", {"minimum": 0}),
@@ -668,6 +679,10 @@ BRAND: dict[str, tuple] = {
 }
 
 
+def _tname(t: str | list[str]) -> str:
+    return " or ".join(t) if isinstance(t, list) else t
+
+
 def _prop(t: tuple) -> dict[str, Any]:
     typ, desc, extra = t
     return {"type": typ, "description": desc, **extra}
@@ -741,14 +756,16 @@ def reference_markdown(ports: list[Port] | None = None) -> str:
         "|---|---|---|",
     ]
     for k, (t, d, _) in TOP.items():
-        lines.append(f"| `{k}` | {t} | {d} |")
+        lines.append(f"| `{k}` | {_tname(t)} | {d} |")
     for sec, keys in SPEC.items():
         lines += ["", f"## [{sec}]", "", "| Key | Type | Allowed | What it does |", "|---|---|---|---|"]
         for k, (t, d, extra) in keys.items():
             allowed = ", ".join(f"`{e}`" for e in extra.get("enum", [])) or (
                 f"{extra.get('minimum', '')}..{extra.get('maximum', '')}" if "minimum" in extra or "maximum" in extra else ""
             )
-            lines.append(f"| `{k}` | {t} | {allowed} | {d.replace('|', '/')} |")
+            if "pattern" in extra and isinstance(t, list):
+                allowed = " or ".join(x for x in (allowed, "`" + extra["pattern"].strip("^$") + "`") if x)
+            lines.append(f"| `{k}` | {_tname(t)} | {allowed} | {d.replace('|', '/')} |")
     for port in _ports(ports):
         params = port.params_schema()["properties"]
         if not params:

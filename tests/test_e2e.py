@@ -29,6 +29,13 @@ def test_sample_take_end_to_end(sample_run):
     assert sum(p["f1"] - p["f0"] for p in edl["pieces"]) == round(edl["runtime"] * edl["out_fps"])
     assert count_frames(out / "out" / "master.mp4") == sum(p["f1"] - p["f0"] for p in edl["pieces"])  # frame-exact master
     assert qa["gates"]["frame_count"]
+    # PF7/PF8: YouTube long-form loudness from the platform file, measured on the delivered master; stereo AAC
+    from rushes.media import audio_streams, probe
+
+    loud = qa["info"]["loudness"]
+    assert loud["target"] == -14.0 and abs(loud["I"] - -14.0) <= 0.5 and loud["TP"] <= -1.0, loud
+    a = audio_streams(probe(out / "out" / "master.mp4"))[0]
+    assert int(a["channels"]) == 2 and a["codec_name"] == "aac", a
     assert edl["runtime"] < edl["source_duration"] * 0.75  # pauses, retakes, filler and editor talk removed
     assert {2, 4, 6} <= set(edl["cut_sentences"])  # the false start, "Um." and "let me say that again"
     meta = json.loads((out / "out" / "meta.json").read_text())

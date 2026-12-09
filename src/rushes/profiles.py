@@ -204,7 +204,31 @@ def load(
             if validate_it:
                 raise
             prof.platforms[plat] = {"error": str(e)}
+    _from_platform(prof, extra, validate_it)
     return prof
+
+
+# Profile keys that may say "platform": the value comes from the first listed platform file that gives the field.
+PLATFORM_KEYS = {"audio.target_lufs": "loudness_reference_lufs", "qa.max_true_peak": "true_peak_dbtp"}
+
+
+def _from_platform(prof: Profile, extra: list[str] | None, strict: bool) -> None:
+    """Resolve ``"platform"`` values at load, so stages, qa and the cache keys only ever see numbers and ``explain``
+    names the platform file as the source."""
+    for key, field_ in PLATFORM_KEYS.items():
+        if prof.values.get(key) != "platform":
+            continue
+        hit = next((n for n, d in prof.platforms.items() if isinstance(d.get(field_), int | float)), None)
+        if hit is None:
+            if strict:
+                names = ", ".join(prof.platforms) or "none"
+                raise ProfileError(
+                    f'{key} = "platform" (from {prof.source.get(key, "?")}), but no listed platform ({names}) gives '
+                    f"{field_}: set {key} to a number in the profile, or list a platform that has it"
+                )
+            continue
+        prof.values[key] = float(prof.platforms[hit][field_])
+        prof.source[key] = str(find(hit, extra, sub="platforms"))
 
 
 def _find_in(name: str, dirs: list[Path]) -> Path:

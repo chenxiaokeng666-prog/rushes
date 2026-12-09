@@ -123,3 +123,38 @@ def test_bokeh_without_matte_is_a_profile_error():
         P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=false"])
     assert "bokeh.enabled" in str(e.value) and "matte.enabled = true" in str(e.value)
     assert not P.validate(P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=true"]))
+
+
+# ---- PF7: long-form loudness comes from the platform file --------------------------------------------------------------
+
+
+def test_loudness_target_from_the_platform_file():
+    """base says "platform": YouTube long-form resolves to the platform file's -14 LUFS / -1.0 dBTP, and explain names
+    the platform file as the source (no number duplicated in the profiles)."""
+    for name in ("base", "talking-head", "vlog", "screen-tutorial"):
+        prof = P.load(name)
+        assert prof.get("audio.target_lufs") == -14.0, name
+        assert prof.get("qa.max_true_peak") == -1.0, name
+        assert prof.source["audio.target_lufs"].endswith("platforms/youtube.toml"), prof.source["audio.target_lufs"]
+    yt = tomllib.loads((P.BUILTIN / "platforms" / "youtube.toml").read_text())
+    assert yt["loudness_reference_lufs"] == -14.0 and yt["true_peak_dbtp"] == -1.0
+    assert tomllib.loads((P.BUILTIN / "base.toml").read_text())["audio"]["target_lufs"] == "platform"
+
+
+def test_explicit_loudness_wins_over_the_platform(tmp_path):
+    assert P.load("short-vertical").get("audio.target_lufs") == -14.0
+    prof = P.load("base", overrides=["audio.target_lufs=-16"])
+    assert prof.get("audio.target_lufs") == -16 and prof.source["audio.target_lufs"] == "--set"
+
+
+def test_platform_loudness_without_a_platform_is_an_error(tmp_path):
+    (tmp_path / "noplat.toml").write_text('platforms = []\n[audio]\ntarget_lufs = "platform"\n')
+    with pytest.raises(P.ProfileError) as e:
+        P.load("noplat", [str(tmp_path)])
+    assert "audio.target_lufs" in str(e.value) and "loudness_reference_lufs" in str(e.value)
+
+
+def test_platform_word_is_the_only_string_allowed(tmp_path):
+    (tmp_path / "bad.toml").write_text('[audio]\ntarget_lufs = "loud"\n')
+    errs = P.validate(P.load("bad", [str(tmp_path)], validate_it=False))
+    assert any("audio.target_lufs" in e for e in errs)
