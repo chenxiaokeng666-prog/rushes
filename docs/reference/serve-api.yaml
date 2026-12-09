@@ -1,9 +1,11 @@
 # The `rushes serve` local API (v0.3 D2). Owner of this file: the D2-API task; the web UI builds against it.
 #
 # Changes from the shared sketch (.superpowers gui-api-sketch), and why:
-#  1. Token: besides `Authorization: Bearer` and `?t=`, a valid `?t=` on any GET sets the cookie `rushes_t`
-#     (HttpOnly, SameSite=Strict, Path=/), so the UI's relative asset, media and WebSocket URLs work without
-#     repeating the token. Every route, the static UI included, needs one of the three (web-first ruling).
+#  1. Token: besides `Authorization: Bearer` and `?t=`, a valid `?t=` on any GET sets the cookie `rushes_t_<port>`
+#     (HttpOnly, SameSite=Strict, Path=/; no Secure: plain http on loopback / LAN), so the UI's relative asset, media
+#     and WebSocket URLs work without repeating the token. A page load (Sec-Fetch-Mode: navigate, or Accept text/html)
+#     with a valid ?t= answers 303 to the same URL without t. Every route, the static UI included, needs one of the
+#     three (web-first ruling). Every POST needs Content-Type: application/json (415 otherwise; `{}` for no body).
 #  2. Take ids are ONE path segment: a folder directly under --root. Profile, stage and media names are single safe
 #     segments too (^[A-Za-z0-9][A-Za-z0-9._-]*$). Anything else is 404 (confinement; nothing is revealed).
 #  3. Run control grew: GET /api/runs, POST /api/runs/{id}/cancel|pause|resume, POST /api/takes/{take}/rerun.
@@ -18,10 +20,14 @@
 #     draft video until one exists); /api/contract
 #     data.serve.capabilities.{feedback,draft} say whether they are live, so the UI can feature-detect.
 # 11. Bind: 127.0.0.1 by default; `--host` accepts loopback or a private LAN address only (RFC 1918, fc00::/7,
-#     fe80::/10). 0.0.0.0 and :: are refused (simpler and safer than checking every interface). Host / Origin accept
+#     not fe80::/10: no zone ids in browser URLs). 0.0.0.0 and :: are refused (simpler and safer than checking every interface). Host / Origin accept
 #     the bound address and, on loopback, localhost; nothing else.
 # 13. POST /api/takes/{take}/open {profile, what: out|run|take} opens the folder in the file manager ON THE SERVE HOST;
-#     only for a loopback client (else 403, the path in error.file). capabilities.open_folder is set per request.
+#     only for a loopback client (else 403 before anything else, no path disclosed); 503 missing_tool when there is
+#     no xdg-open. capabilities.open_folder is set per request.
+# 16. run / rerun `set` takes only rushes.setkeys.SAFE_SET_KEYS (400 naming any other key). No CORS for any other
+#     origin (no --allow-origin): the desktop shell loads the UI from the server's URL. Event sockets: 8 per take and
+#     profile (close 1013 past that). Ended runs past 50 are dropped from /api/runs.
 # 14. Events (rushes.event/1, additive): `frame` {stage, path: work/live/<stage>.jpg, kind: frame|matte|overlay,
 #     t_out?, piece?} and `device` {stage, backend: cpu|gpu:<name>|remote:<machine>, engine?}, both in-stage.
 # 15. GET /api/takes items carry `sources` (file, role, numbers); /status stays the CLI's `rushes status` envelope.
@@ -34,7 +40,7 @@ info:
   summary: Local API of Rushes for the web UI and the desktop shell.
   description: |
     Started by `rushes serve [--root DIR] [--port 0] [--host ADDR] [--open]`. Bound to 127.0.0.1 unless --host names
-    a private LAN address. Every request carries the session token (Bearer header, `t` query or the `rushes_t`
+    a private LAN address. Every request carries the session token (Bearer header, `t` query or the `rushes_t_<port>`
     cookie). Host must be the bound address (or localhost on loopback) with the port; a request with an Origin must
     come from that same origin. No CORS. No network calls, no telemetry.
 
@@ -42,7 +48,7 @@ info:
     An endpoint that mirrors a CLI command runs that command's code and returns exactly the envelope it prints.
     HTTP status follows the envelope: ok 200 (202 for a started run); usage and profile_invalid 400; locked and
     gate_failed 409; missing_tool 503; R3 not merged 501; other errors 500. Guard refusals: 401 (token), 421 (Host),
-    403 (Origin), 404 (outside the root, or not there).
+    403 (Origin), 415 (a POST that is not application/json), 404 (outside the root, or not there).
 servers:
   - url: http://127.0.0.1:{port}
     variables:
@@ -123,7 +129,7 @@ paths:
               properties:
                 profile: {type: string}
                 stage: {type: string, description: one of `rushes stages`}
-                set: {type: array, items: {type: string, description: KEY=VALUE}}
+                set: {type: array, items: {type: string, description: "KEY=VALUE; KEY from rushes.setkeys.SAFE_SET_KEYS only"}}
                 no_signoff: {type: boolean}
       responses:
         "202": {$ref: "#/components/responses/RunStarted"}
@@ -370,13 +376,13 @@ components:
   securitySchemes:
     bearer: {type: http, scheme: bearer}
     query: {type: apiKey, in: query, name: t}
-    cookie: {type: apiKey, in: cookie, name: rushes_t}
+    cookie: {type: apiKey, in: cookie, name: rushes_t_8765, description: "rushes_t_<port>: named per port"}
   parameters:
     take: {name: take, in: path, required: true, description: "a folder directly under --root (one segment)", schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]*$"}}
     profile: {name: profile, in: query, schema: {type: string, default: talking-head, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"}}
     profile_path: {name: profile, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"}}
     run_id: {name: run_id, in: path, required: true, schema: {type: string}}
-    t: {name: t, in: query, description: session token (sets the rushes_t cookie), schema: {type: string}}
+    t: {name: t, in: query, description: session token (sets the rushes_t_<port> cookie; a page load is redirected without it), schema: {type: string}}
     range: {name: Range, in: header, schema: {type: string, example: bytes=0-1023}}
   responses:
     Envelope:
@@ -465,7 +471,7 @@ components:
         from: {type: string}
         to: {type: string}
         only: {type: array, items: {type: string}}
-        set: {type: array, items: {type: string, description: KEY=VALUE}}
+        set: {type: array, items: {type: string, description: "KEY=VALUE; KEY from rushes.setkeys.SAFE_SET_KEYS only"}}
         force: {type: boolean}
         no_signoff: {type: boolean}
     Run:
