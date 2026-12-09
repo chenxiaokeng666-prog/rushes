@@ -306,7 +306,7 @@ def _engine_fp(ctx: Ctx, st: Stage) -> str | None:
     if not st.engine or not stage_enabled(ctx, st):
         return None
     try:
-        bound = ctx.engines.select(st.engine)
+        bound = ctx.engines.select(st.engine, probe=True)  # never waits for (or fails on) a busy remote worker
         fp = bound.fingerprint()
         changed = bound.resolved_changes(ctx)  # "auto" values as resolved for the backend in front (remote included)
         return f"{fp}:{json.dumps(changed, sort_keys=True)}" if changed else fp
