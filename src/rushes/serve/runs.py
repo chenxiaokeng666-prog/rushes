@@ -96,7 +96,7 @@ class Runs:
     def live_for(self, outdir: Path) -> Run | None:
         return next((r for r in self.list() if r.outdir == outdir and r.state in LIVE), None)
 
-    def start(self, take: str, profile: str, outdir: Path, argv: list[str]) -> Run:
+    def start(self, take: str, profile: str, outdir: Path, argv: list[str], events: bool = True) -> Run:
         """Start ``rushes <argv> --json --events fd:N``. ``locked`` when this server or any process holds the folder."""
         with self._lock:
             mine = next((r for r in self._runs.values() if r.outdir == outdir and r.state in LIVE), None)
@@ -113,7 +113,7 @@ class Runs:
             run.log = tempfile.TemporaryFile()  # noqa: SIM115 (lives as long as the run record)
             cmd = [*self.prefix, *argv, "--json"]
             r_fd = w_fd = None
-            if os.name == "posix":
+            if os.name == "posix" and events:
                 r_fd, w_fd = os.pipe()
                 cmd += ["--events", f"fd:{w_fd}"]
             run.proc = subprocess.Popen(  # noqa: S603 (our own CLI, argv built from validated fields)

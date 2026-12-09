@@ -252,13 +252,16 @@ def test_feedback_501_with_fix(root):
         assert r.status_code == 501 and r.json()["error"]["fix"], path
 
 
-def test_draft_tier_501_until_r1(root):
+def test_draft_tier_body_rules(root):
+    from rushes.cli import build_parser
     from rushes.serve.spec import capabilities
 
-    if capabilities()["draft"]:
-        pytest.skip("R1 is merged")
-    r = make_client(root).post("/api/takes/take1/run", json={"tier": "draft"}, headers=AUTH)
-    assert r.status_code == 501
+    c = make_client(root)
+    if not capabilities(build_parser())["draft"]:
+        assert c.post("/api/takes/take1/run", json={"tier": "draft"}, headers=AUTH).status_code == 501
+        return
+    for body in ({"tier": "draft", "to": "cut"}, {"tier": "draft", "only": ["cut"]}, {"tier": "draft", "height": 1080}):
+        assert c.post("/api/takes/take1/run", json=body, headers=AUTH).status_code == 400, body
 
 
 def test_run_body_validated(root):

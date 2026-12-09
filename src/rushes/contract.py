@@ -118,10 +118,10 @@ def _command_info(p: argparse.ArgumentParser) -> dict:
     }
 
 
-def contract() -> dict:
-    from .cli import build_parser  # noqa: PLC0415
-
-    sub = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))  # noqa: SLF001
+def contract(parser: argparse.ArgumentParser) -> dict:
+    """The contract of ``parser`` (``rushes.cli.build_parser()``). The parser is passed in, never imported here: every
+    stage key fingerprints the modules ``pipeline`` imports (this one among them), and the CLI must not be one."""
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))  # noqa: SLF001
     helps = {c.dest: c.help for c in sub._choices_actions}  # noqa: SLF001
     cmds = {}
     for name, p in sub.choices.items():
@@ -135,15 +135,15 @@ def contract() -> dict:
         "exit_codes": EXIT,
         "commands": cmds,
         "events": events_contract(),
-        "serve": serve_contract(),
+        "serve": serve_contract(parser),
     }
 
 
-def serve_contract() -> dict:
+def serve_contract(parser: argparse.ArgumentParser) -> dict:
     """``rushes serve``: the local API's endpoints, the CLI command each mirrors, and what this build supports."""
     from .serve.spec import describe  # noqa: PLC0415 (standard library only: no web framework imported)
 
-    return describe()
+    return describe(parser)
 
 
 def events_contract() -> dict:
@@ -189,9 +189,9 @@ _KIND_MEANING = {
 }
 
 
-def contract_markdown() -> str:
-    """``docs/reference/cli.md``: the contract as a page (generated; a test keeps the file in sync)."""
-    c = contract()
+def contract_markdown(parser: argparse.ArgumentParser) -> str:
+    """``docs/reference/cli.md``: the contract of ``parser`` as a page (generated; a test keeps the file in sync)."""
+    c = contract(parser)
     L = [
         "# CLI reference",
         "",
@@ -211,6 +211,11 @@ def contract_markdown() -> str:
         flags = " ".join(f"`{f}`" for f in i["flags"] if f not in ("-h", "--help"))
         pos = " ".join(f"`{p}`" for p in i["positionals"]) or "-"
         L.append(f"| `{name}` | {i['tier']} | {pos} | {flags} | {(i['help'] or '').replace('|', '/')} |")
+    L += [
+        "",
+        "`rushes run --tier draft --json` is `rushes draft --json` under the `run` command: its `data` is the draft record",
+        "(`draft`, `video`, `placeholders`, `seconds`, ...), not the full tier's stage summary (ADR 0012 addendum).",
+    ]
     L += ["", "## Error kinds and exit codes", "", "| Kind | Exit code | Meaning |", "|---|---|---|"]
     for k in c["error_kinds"]:
         L.append(f"| `{k}` | {EXIT[k]} | {_KIND_MEANING.get(k, '')} |")

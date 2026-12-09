@@ -14,7 +14,8 @@
 #  7. New media: /media/{take}/{profile}/live/{stage}.jpg (the latest live frame, D1 `frame` events).
 #  8. beforeafter takes view=side|before|after (default side) and h (height, default 360, 120-1080); always PNG.
 #  9. Media and errors: a media error is a JSON v1 envelope with a fix (404 when the file is not there yet).
-# 10. Feedback (R3) and draft (R1) answer 501 / 404 with a fix until they merge; /api/contract
+# 10. Feedback (R3) answers 501 until it merges; the draft tier (R1, merged) runs with tier=draft (404 for the
+#     draft video until one exists); /api/contract
 #     data.serve.capabilities.{feedback,draft} say whether they are live, so the UI can feature-detect.
 # 11. Bind: 127.0.0.1 by default; `--host` accepts loopback or a private LAN address only (RFC 1918, fc00::/7,
 #     fe80::/10). 0.0.0.0 and :: are refused (simpler and safer than checking every interface). Host / Origin accept
@@ -459,7 +460,8 @@ components:
       type: object
       properties:
         profile: {type: string, default: talking-head}
-        tier: {enum: [full, draft], default: full, description: "draft needs R1 (501 until merged)"}
+        tier: {enum: [full, draft], default: full, description: "draft: rushes run --tier draft (R1; 501 when not in the build). A draft takes no from / to / only / no_signoff and streams no events"}
+        height: {enum: [480, 720], description: "draft only: the proxy height (default 480)"}
         from: {type: string}
         to: {type: string}
         only: {type: array, items: {type: string}}

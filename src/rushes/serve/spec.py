@@ -35,11 +35,10 @@ ENDPOINTS: list[tuple[str, str, str | None]] = [
 FEEDBACK_LIVE = False  # R3 (rushes feedback) is wired in once it merges; until then the endpoints answer 501
 
 
-def capabilities() -> dict:
-    """Feature flags the UI reads: feedback (R3) and the draft tier (R1) are live only once they are merged and wired."""
-    from ..cli import build_parser  # noqa: PLC0415
-
-    sub = next(a for a in build_parser()._actions if getattr(a, "choices", None) and hasattr(a, "_name_parser_map"))  # noqa: SLF001
+def capabilities(parser) -> dict:  # noqa: ANN001
+    """Feature flags the UI reads: feedback (R3) and the draft tier (R1) are live only once they are merged and wired.
+    ``parser`` is ``rushes.cli.build_parser()``, passed in: the CLI must stay out of every stage fingerprint."""
+    sub = next(a for a in parser._actions if getattr(a, "choices", None) and hasattr(a, "_name_parser_map"))  # noqa: SLF001
     run_flags = {s for a in sub.choices["run"]._actions for s in a.option_strings}  # noqa: SLF001
     return {
         "feedback": FEEDBACK_LIVE and "feedback" in sub.choices,
@@ -50,7 +49,7 @@ def capabilities() -> dict:
     }
 
 
-def describe() -> dict:
+def describe(parser) -> dict:  # noqa: ANN001
     return {
         "api": 1,
         "openapi": "docs/reference/serve-api.yaml",
@@ -58,5 +57,5 @@ def describe() -> dict:
         "auth": {"bearer": "Authorization: Bearer <token>", "query": "t", "cookie": "rushes_t"},
         "ready_line": ["url", "token", "port", "host", "root", "pid", "lan"],
         "endpoints": [{"method": m, "path": p, "command": c} for m, p, c in ENDPOINTS],
-        "capabilities": capabilities(),
+        "capabilities": capabilities(parser),
     }

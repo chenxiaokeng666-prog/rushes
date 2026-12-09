@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..hardware import ENCODERS, encoder_args, pick_encoder
+from ..hardware import ENCODERS, EncoderChoice, pick_encoder
 from ..media import Colour, fps_rational
 from ..pipeline import Ctx, StageFailed
 from ..stages.picture import fit_chain
@@ -77,6 +77,17 @@ def video_graph(
     return ";".join(g)
 
 
+def delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
+    """The profile's delivery encoders: ``hardware.accel`` picks the first, CPU follows a GPU encoder as the fallback."""
+    codec = ctx.p("hardware.codec", "h264")
+    q = int(ctx.p("hardware.quality", 20))
+    accel, enc = pick_encoder(ctx.p("hardware.accel", "auto"), codec, ctx.caps)
+    tries = [EncoderChoice.delivery(accel, enc, q)]
+    if accel != "cpu":
+        tries.append(EncoderChoice.delivery("cpu", ENCODERS["cpu"][codec], q))
+    return tries
+
+
 def encode(
     ctx: Ctx,
     graph: str,
@@ -86,21 +97,21 @@ def encode(
     frames: int,
     dst: Path,
     colour: Colour | None = None,
+    choices: list[EncoderChoice] | None = None,
+    audio_bitrate: str | None = None,
 ) -> dict:
-    """One pass: graph + finished audio -> dst, GPU encoder first, CPU fallback. Exactly ``frames`` video frames."""
-    accel_pref = ctx.p("hardware.accel", "auto")
-    codec = ctx.p("hardware.codec", "h264")
-    q = int(ctx.p("hardware.quality", 20))
-    tries = [pick_encoder(accel_pref, codec, ctx.caps)]
-    if tries[0][0] != "cpu":
-        tries.append(("cpu", ENCODERS["cpu"][codec]))
+    """One pass: graph + finished audio -> dst, GPU encoder first, CPU fallback. Exactly ``frames`` video frames.
+
+    ``choices`` and ``audio_bitrate`` replace the profile's encoders and bitrate (the draft tier, ``rushes.draft``)."""
+    if choices is None:
+        choices = delivery_choices(ctx)
     r = fps_rational(fps)
     rate = f"{r.numerator}/{r.denominator}"
     gf = ctx.w("render.filter")
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
     last_err = ""
-    for accel, enc in tries:
-        pre, vf_tail, cargs = encoder_args(accel, enc, q)
+    for ch in choices:
+        accel, enc, pre, vf_tail, cargs = ch.accel, ch.encoder, list(ch.pre), list(ch.vf_tail), list(ch.cargs)
         gtxt = graph if not vf_tail else graph.replace("format=yuv420p[v]", "format=yuv420p," + ",".join(vf_tail) + "[v]")
         gf.write_text(gtxt)
         cmd = ["ffmpeg", "-v", "error", "-y", *pre]
@@ -111,7 +122,7 @@ def encode(
             *cargs,
             *(colour.args() if colour else []),
             *("-r", rate, "-frames:v", str(frames)),
-            *("-c:a", "aac", "-b:a", ctx.p("render.audio_bitrate", "320k"), "-ar", "48000"),
+            *("-c:a", "aac", "-b:a", audio_bitrate or ctx.p("render.audio_bitrate", "320k"), "-ar", "48000"),
             *("-t", f"{frames / float(r):.6f}", "-movflags", "+faststart", str(tmp)),
         ]
         log(f"render: encoding with {enc} ({accel})")

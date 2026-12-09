@@ -46,7 +46,7 @@ and `contract`. The HTTP status follows the error kind:
 | 401 / 421 / 403 | no or wrong token / foreign Host / foreign Origin |
 | 404 | not there yet (the `fix` names the command that makes it), or outside the root |
 | 409 | `locked` (a run holds the folder), `gate_failed` |
-| 501 | not in this build: feedback (R3) until it merges, the draft tier (R1), pause on Windows |
+| 501 | not in this build: feedback (R3) until it merges, pause on Windows |
 | 503 | `missing_tool` (ffmpeg) |
 
 ## Endpoints in short

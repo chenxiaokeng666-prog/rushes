@@ -1,6 +1,7 @@
 """rushes serve: run control (start, 409 when locked, cancel, pause / resume, rerun) and the events WebSocket."""
 
 import json
+import os
 import sys
 import time
 
@@ -101,7 +102,7 @@ def test_run_409_when_locked(root, fake):
     c.post(f"/api/runs/{r.json()['data']['run_id']}/cancel", headers=AUTH)
 
 
-@pytest.mark.skipif(not hasattr(__import__("signal"), "SIGSTOP"), reason="POSIX signals")
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="POSIX signals and /proc (Linux)")
 def test_pause_resume_cancel(root, fake):
     import os
 
@@ -111,8 +112,15 @@ def test_pause_resume_cancel(root, fake):
     rid, pid = run["run_id"], run["pid"]
     _wait(c, rid, lambda v: v["events_run"] == "fake-1")
     assert c.post(f"/api/runs/{rid}/pause", headers=AUTH).json()["data"]["state"] == "paused"
-    with open(f"/proc/{pid}/stat") as f:
-        assert f.read().split(") ")[1][0] == "T"  # stopped
+
+    def state():
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split(") ")[1][0]
+
+    t0 = time.time()
+    while state() != "T" and time.time() - t0 < 5:  # the stop is delivered asynchronously
+        time.sleep(0.02)
+    assert state() == "T"
     assert c.post(f"/api/runs/{rid}/resume", headers=AUTH).json()["data"]["state"] == "running"
     c.post(f"/api/runs/{rid}/pause", headers=AUTH)
     r = c.post(f"/api/runs/{rid}/cancel", headers=AUTH)  # a paused run is continued so it can take the SIGTERM
@@ -221,3 +229,19 @@ def test_ws_forwards_unknown_event_types_verbatim(root):
     (work / "events.ndjson").write_text(line + "\n")
     with make_client(root).websocket_connect("/api/events/take1", headers=WS) as ws:
         assert ws.receive_text() == line
+
+
+def test_draft_run_argv(root, fake, monkeypatch):
+    from rushes.cli import build_parser
+    from rushes.serve.spec import capabilities
+
+    if not capabilities(build_parser())["draft"]:
+        pytest.skip("R1 not in this build")
+    monkeypatch.setenv("FAKE_SLEEP", "0")
+    c = make_client(root)
+    argv_file = fake(c)
+    r = c.post("/api/takes/take1/run", json={"tier": "draft", "height": 720}, headers=AUTH)
+    assert r.status_code == 202, r.text
+    _wait(c, r.json()["data"]["run_id"], lambda v: v["state"] == "done")
+    argv = json.loads(argv_file.read_text())
+    assert argv[argv.index("--tier") + 1] == "draft" and argv[argv.index("--height") + 1] == "720" and "--events" not in argv

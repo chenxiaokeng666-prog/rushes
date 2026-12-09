@@ -4,11 +4,12 @@
 import copy
 import json
 import os
+import random
 import re
 
 import jsonschema
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
 from rushes import review_pack as rp
@@ -416,8 +417,45 @@ def test_editing_a_decision_keeps_its_id_and_changes_its_rev(e, what, data):
     assert len(changed) == 1 and changed[0].split(":")[0] == what.split("-")[0]
 
 
+def _said_take(spans):
+    """Words and sentences of a take: ``spans`` lists each sentence's (start, words) and words are 0.123 s long with
+    0.05 s gaps (as ``make_take`` makes them)."""
+    words, sents = [], []
+    for sid, (t0, ws) in enumerate(spans):
+        w0 = len(words)
+        for k, w in enumerate(ws.split()):
+            a = round(t0 + k * 0.173, 3)
+            words.append({"w": w, "t0": a, "t1": round(a + 0.123, 3), "i": len(words)})
+        text = " ".join(w["w"] for w in words[w0:])
+        sents.append({"id": sid, "w0": w0, "w1": len(words) - 1, "t0": t0, "t1": words[-1]["t1"], "text": text})
+    return words, sents
+
+
+# found on main: cue 0 and three more cues on its start word, cue 0 shuffled to index 1 and a duplicate at index 10;
+# the duplicates were ordered by their ordinal's JSON text, where [.., 10] sorts before [.., 1]
+_TWO_DIGIT_ORDINALS = (
+    *_said_take(
+        [
+            (0.37, "alpha alpha."),
+            (1.316, "alpha alpha."),
+            (2.262, "alpha alpha."),
+            (3.208, "alpha alpha alpha alpha alpha charlie."),
+            (4.846, "alpha alpha alpha alpha alpha charlie."),
+            (6.484, "alpha alpha."),
+        ]
+    ),
+    7.43,
+    24.0,
+    24.0,
+    [0, 1, 2, 3, 4, 5],
+    [],
+    [],
+)
+
+
 @settings(max_examples=60, deadline=None)
 @given(edits(), st.integers(1, 3), st.randoms(use_true_random=False))
+@example(_TWO_DIGIT_ORDINALS, 3, random.Random(0))
 def test_ids_unique_and_independent_of_input_order(e, dup, rnd):
     base = build_inputs(e)
     extra = [dict(base["cues"][0], text=f"{base['cues'][0]['text']} {k}") for k in range(dup)]  # same start word
@@ -470,6 +508,17 @@ def test_identical_keys_are_numbered_by_their_ordinal_not_rev_or_position():
     rp.assign_ids(b, lambda e: "caption")
     by = lambda es: {e["_ord"][1]: e["id"] for e in es}  # noqa: E731
     assert by(a) == by(b) and by(a)["b"] == by(a)["a"] + "-2"
+
+
+def test_duplicate_ordinals_compare_as_numbers():
+    """Ordinals are compared value by value, numbers as numbers: [1] comes before [10] and [2], whatever the text."""
+    es = [{"key": [7], "rev": r, "_ord": o} for r, o in (("c", [0.5, 10]), ("a", [0.5, 1]), ("b", [0.5, 2]))]
+    rp.assign_ids(es, lambda e: "caption")
+    base = es[1]["id"]
+    assert [e["id"] for e in es] == [f"{base}-3", base, f"{base}-2"]
+    mixed = [{"key": [7], "rev": "x", "_ord": [1, None]}, {"key": [7], "rev": "y", "_ord": [1, "gfx-000"]}]
+    rp.assign_ids(mixed, lambda e: "caption")  # None and text in one place: no TypeError, a fixed order
+    assert mixed[1]["id"].endswith("-2")
 
 
 def _with_duplicates(base, n):
@@ -861,9 +910,10 @@ def test_review_pack_cli_json(tmp_path, capsys):
 
 
 def test_contract_lists_review_pack():
+    from rushes.cli import build_parser
     from rushes.contract import contract
 
-    c = contract()["commands"]["review-pack"]
+    c = contract(build_parser())["commands"]["review-pack"]
     assert {"--json", "--dest", "--out", "--profile"} <= set(c["flags"]) and c["positionals"] == ["take"] and c["tier"] == "beta"
 
 

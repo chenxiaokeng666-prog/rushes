@@ -310,9 +310,19 @@ def build_app(cfg: Config) -> Starlette:
         if tier not in ("full", "draft"):
             raise RushesError("usage", f"tier {tier!r}", fix='"tier": "full" or "draft"')
         if tier == "draft":
-            if not capabilities()["draft"]:
+            from ..cli import build_parser  # noqa: PLC0415
+
+            if not capabilities(build_parser())["draft"]:
                 raise NotImplementedError("the draft tier (R1) is not in this build")
+            if any(body.get(k) for k in ("from", "to", "only", "no_signoff")):
+                raise RushesError(
+                    "usage", "the draft tier runs its own stage set", fix="drop from, to, only and no_signoff for a draft"
+                )
             argv += ["--tier", "draft"]
+            if body.get("height") is not None:
+                if body["height"] not in (480, 720):
+                    raise RushesError("usage", f"height {body['height']!r}", fix='"height": 480 or 720')
+                argv += ["--height", str(body["height"])]
         return argv
 
     async def _start(request: Request, body: dict) -> Response:
@@ -321,7 +331,8 @@ def build_app(cfg: Config) -> Starlette:
         argv = _run_argv(t, body)
         prof = argv[argv.index("--profile") + 1]
         _, outdir = run_dir(take, prof)
-        run = await anyio.to_thread.run_sync(runs.start, take, prof, outdir, argv)
+        events = "--tier" not in argv  # the draft tier takes no --events (it runs its own stage set)
+        run = await anyio.to_thread.run_sync(runs.start, take, prof, outdir, argv, events)
         return _ok("serve run", run.view(), 202)
 
     @handle("serve run")
