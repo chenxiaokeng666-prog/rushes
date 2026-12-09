@@ -136,3 +136,62 @@ def test_sendcmd_lines_reproduce_the_path():
     frames = [math.ceil(t * 30.0) for t in times]
     assert frames == [0, 2, 3, 5]
     assert [int(r[3]) for r in rows] == [10, 12, 14, 20]
+
+
+# ---- layout: safe zones, re-placed overlays, the caption band ----------------------------------------------------------
+
+from rushes.shorts_layout import caption_band, place_overlays, safe_box  # noqa: E402
+
+PLATS = [
+    {"aspect": "9:16", "safe_bottom_px": 420, "safe_right_px": 120, "safe_top_px": 150},
+    {"aspect": "9:16", "safe_bottom_px": 300, "safe_right_px": 140},
+    {"aspect": "16:9"},
+]
+
+
+def test_safe_box_takes_the_strictest_vertical_platform():
+    x0, y0, x1, y1 = safe_box(1080, 1920, PLATS, margin=0.05)
+    assert (x0, y0) == (54, 150)
+    assert x1 == 1080 - 140 and y1 == 1920 - 420
+    assert 0.20 <= 420 / 1920 <= 0.25  # the bottom zone is in the 20-25 % band
+
+
+def test_caption_band_sits_above_the_bottom_zone_and_left_of_the_right_zone():
+    sb = safe_box(1080, 1920, PLATS)
+    band = caption_band(sb, 1080, 1920, size=0.045, lines=2)
+    assert band["baseline"] * 1920 <= sb[3]
+    assert band["top"] >= sb[1]
+    assert band["cx"] - band["max_w"] / 2 >= sb[0] and band["cx"] + band["max_w"] / 2 <= sb[2]
+
+
+boxes = st.tuples(st.floats(0, 0.9), st.floats(0, 0.9), st.floats(0.05, 1.0), st.floats(0.05, 1.0)).map(
+    lambda b: (b[0], b[1], min(b[2], 1 - b[0]), min(b[3], 1 - b[1]))
+)
+
+
+@settings(max_examples=80, deadline=None)
+@given(
+    ovs=st.lists(
+        st.tuples(boxes, st.sampled_from(["camera", "graphic"]), st.floats(0, 20), st.floats(0.5, 10)), min_size=1, max_size=4
+    )
+)
+def test_replaced_overlays_stay_out_of_the_safe_zones_and_keep_their_side(ovs):
+    W, H = 1080, 1920
+    sb = safe_box(W, H, PLATS)
+    band = caption_band(sb, W, H, size=0.045, lines=2)
+    src = [
+        {"id": f"o{i}", "kind": k, "out0": t, "out1": t + d, "box": {"x": b[0], "y": b[1], "w": b[2], "h": b[3]}}
+        for i, (b, k, t, d) in enumerate(ovs)
+    ]
+    placed = place_overlays(src, (1920, 1080), W, H, sb, band["top"])
+    assert [p["id"] for p in placed] == [o["id"] for o in src]
+    for p, o in zip(placed, src):
+        x, y, w, h = p["px"]
+        assert w >= 2 and h >= 2 and w % 2 == 0 and h % 2 == 0
+        assert x >= sb[0] and y >= sb[1] and x + w <= sb[2] and y + h <= sb[3], (p, sb)
+        assert y + h <= band["top"]  # never over the captions
+        if o["box"]["w"] < 0.6:  # a corner element keeps its side
+            left = o["box"]["x"] + o["box"]["w"] / 2 < 0.5
+            assert (x + w / 2 < W / 2) == left or w >= (sb[2] - sb[0]) - 2
+        if p["kind"] == "camera":
+            assert w <= 0.45 * W + 2
