@@ -344,6 +344,8 @@ class BoundEngine:
     backends: tuple[str, ...]
     backend: str = ""
     manifest: Manifest = field(init=False)
+    # backend -> (params before resolving, resolved params): a resolver runs once per backend for this binding
+    _resolved: dict[str, tuple[dict, dict]] = field(init=False, default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         self.manifest = self.engine.manifest
@@ -392,7 +394,6 @@ class BoundEngine:
         m = self.manifest
         rec = self.record(ctx)
         fallbacks = rec.setdefault("fallbacks", [])
-        params = self.params(ctx)
         root = ctx.work / "scratch"
         root.mkdir(parents=True, exist_ok=True)
         i = self.backends.index(self.backend)
@@ -402,6 +403,7 @@ class BoundEngine:
                 hit = lookup(b)
                 if hit is not None:
                     return hit, b, None
+            params = self.params(ctx, b)  # resolved for this backend: a fallback to CPU gets the CPU choice
             scratch = Path(tempfile.mkdtemp(prefix=m.id.replace("/", "-") + "-", dir=root))
             ectx = EngineCtx(backend=b, scratch=scratch, params=params, log=lambda s, _id=m.id: log(f"{_id}: {s}"))
             try:
@@ -424,8 +426,13 @@ class BoundEngine:
             self.note_engine(ctx, b)
             return res, b, scratch
 
-    def params(self, ctx: Ctx) -> dict[str, Any]:
-        """Defaults, then ``<family>.params`` keys this engine declares (other engines' keys are left out)."""
+    def params(self, ctx: Ctx, backend: str | None = None) -> dict[str, Any]:
+        """Defaults, then ``<family>.params`` keys this engine declares (other engines' keys are left out), then the
+        engine's resolver for ``backend`` (default the current one).
+
+        The resolver (hardware-dependent values such as ``model = "auto"``) runs once per backend for this binding, so
+        every piece of a stage gets the same choice even if what it measures changes meanwhile; the choice is recorded
+        once in the stage record (``resolved``), again only when a fallback moves to another backend."""
         m = self.manifest
         section = ctx.profile.section(f"{m.family}.params")
         props = (m.params_schema or {}).get("properties") or {}
@@ -435,7 +442,11 @@ class BoundEngine:
         resolve = getattr(self.engine, "resolve_params", None)
         if resolve is None:
             return params
-        resolved, why = resolve(params, self.backend)
-        if why:
-            self.record(ctx).setdefault("resolved", {})[m.id] = {"params": resolved, "why": why}
-        return resolved
+        b = backend or self.backend
+        memo = self._resolved.get(b)
+        if memo is None or memo[0] != params:
+            resolved, why = resolve(params, b)
+            memo = self._resolved[b] = (dict(params), dict(resolved))
+            if why:
+                self.record(ctx).setdefault("resolved", {})[m.id] = {"backend": b, "params": resolved, "why": why}
+        return dict(memo[1])

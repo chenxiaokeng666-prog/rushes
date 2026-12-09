@@ -350,8 +350,8 @@ def test_mediapipe_confidence_floor_is_removed():
     assert out[:3].max() == 0.0 and out[-3:].min() == 1.0 and out[3] == pytest.approx(0.5)
 
 
-def test_birefnet_auto_model_follows_backend_and_free_vram(ctx_factory, monkeypatch):
-    """ADR 0009 addendum: CPU or < 10 GB free -> general-lite, >= 10 GB -> portrait, >= 24 GB -> hr-matting; an
+def test_birefnet_auto_model_follows_backend_and_gpu_memory(ctx_factory, monkeypatch):
+    """ADR 0009 addendum: CPU or a GPU under 10 GB -> general-lite, >= 10 GB -> portrait, >= 24 GB -> hr-matting; an
     explicit model always wins; BoundEngine.params (cache keys, records) sees the resolved model."""
     from rushes import hardware
     from rushes.engines import BoundEngine
@@ -365,11 +365,11 @@ def test_birefnet_auto_model_follows_backend_and_free_vram(ctx_factory, monkeypa
         "hr-matting",
     ]
     assert auto_model("metal", 32.0)[0] == "hr-matting"  # metal means coreml for models
-    monkeypatch.setattr(hardware, "gpu_free_vram_gb", lambda b: 16.0)
+    monkeypatch.setattr(hardware, "gpu_vram_gb", lambda b: 16.0)
     ctx = ctx_factory(**{"matte.params.model": "auto"})
     gpu = BoundEngine(birefnet, ("cuda", "cpu"))
     assert gpu.params(ctx)["model"] == "portrait"
-    assert "16 GB free" in ctx.state["stages"]["matte"]["resolved"]["matte/birefnet"]["why"]
+    assert "16 GB >= 10 GB" in ctx.state["stages"]["matte"]["resolved"]["matte/birefnet"]["why"]
     assert BoundEngine(birefnet, ("cpu",)).params(ctx)["model"] == "general-lite"
     explicit = ctx_factory(**{"matte.params.model": "hr-matting"})
     assert BoundEngine(birefnet, ("cpu",)).params(explicit)["model"] == "hr-matting"
@@ -391,3 +391,194 @@ def test_doctor_plan_shows_resolved_matte_model(tmp_path):
     if m is None or m["engine"] is None:
         pytest.skip("onnxruntime is not installed")
     assert m["params"] == {"model": "general-lite"} and "auto on CPU" in m["why"]
+
+
+def test_auto_model_is_resolved_once_per_backend_and_again_on_fallback(ctx_factory, monkeypatch):
+    """The GPU memory probe answers 12 GB, then 4 GB (another job started): every piece keeps the first choice; a
+    fallback from cuda to cpu re-resolves with the CPU rule. The device asked is the one ONNX Runtime uses."""
+    from rushes import hardware
+    from rushes.engines import BoundEngine, EngineError, FnEngine
+    from rushes.engines.matte_birefnet import _resolve, birefnet
+
+    vram = iter([12.0, 4.0, 4.0])
+    probes: list[str] = []
+    monkeypatch.setattr(hardware, "gpu_vram_gb", lambda b: probes.append(b) or next(vram))
+    seen: list[tuple[str, str]] = []
+    gpu_gone = []
+
+    def run(req, ectx):  # noqa: ANN001, ANN202
+        seen.append((ectx.backend, ectx.params["model"]))
+        if ectx.backend == "cuda" and gpu_gone:
+            raise EngineError("unavailable", "the GPU went away")
+        return req
+
+    eng = FnEngine(birefnet.manifest, run)
+    eng.resolver(_resolve)
+    ctx = ctx_factory(**{"matte.params.model": "auto"})
+    bound = BoundEngine(eng, ("cuda", "cpu"))
+    for piece in range(2):
+        bound.attempt(piece, ctx)
+    assert seen == [("cuda", "portrait"), ("cuda", "portrait")] and probes == ["cuda"]
+    rec = ctx.state["stages"]["matte"]["resolved"]["matte/birefnet"]
+    assert rec["backend"] == "cuda" and rec["params"]["model"] == "portrait" and "device 0" in rec["why"]
+    gpu_gone.append(True)
+    seen.clear()
+    _, used, _ = bound.attempt(2, ctx)
+    assert used == "cpu" and seen == [("cuda", "portrait"), ("cpu", "general-lite")]
+    assert ctx.state["stages"]["matte"]["resolved"]["matte/birefnet"]["backend"] == "cpu"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,1")
+    assert hardware.ort_device("cuda") == "3" and hardware.ort_device("cpu") == "0"
+
+
+def test_static_flags_use_activity_without_a_face_track():
+    """No face engine: faces are ignored (every frame counts as having one) but a pan still is not static."""
+    from rushes.stages.matte import _frame_flags
+
+    rush = {"offset": 0.0, "face_engine": None, "faces": [], "scenes": []}
+    rush["activity"] = [{"t": 0.0, "value": 0.01}, {"t": 1.0, "value": 0.30}, {"t": 2.0, "value": 0.01}]
+    static, face = _frame_flags(rush, 0, 90, FPS, 0.0)
+    assert face == [True] * 90
+    assert all(static[:30]) and not any(static[30:60]) and all(static[60:])
+    # a camera rush 0.5 s ahead of the Take (offset +0.5): the activity of rush second 1 covers rush frames 30..59
+    shifted = dict(rush, offset=0.5, activity=[{"t": s - 0.5, "value": a["value"]} for s, a in enumerate(rush["activity"])])
+    static, _ = _frame_flags(shifted, 0, 90, FPS, 0.5)
+    assert all(static[:30]) and not any(static[30:60]) and all(static[60:])
+
+
+def _ramp(path: Path, seconds: float, rate: int, vfr: bool = False) -> Path:
+    """Like _ramp_clip at ``rate`` (2 levels a frame); ``vfr`` drops every fourth frame and keeps the timestamps (gaps:
+    a VFR file)."""
+    graph = f"nullsrc=s=160x90:r={rate},geq=lum='min(16+N*2\\,250)':cb=128:cr=128"
+    if vfr:
+        graph += ",select='not(eq(mod(n\\,4)\\,3))'"
+    args = ["-f", "lavfi", "-i", graph, "-t", seconds, "-c:v", "libx264", "-preset", "ultrafast", "-qp", 0]
+    _ff(*args, *(["-fps_mode", "vfr"] if vfr else []), "-pix_fmt", "yuv420p", path)
+    return path
+
+
+def _render_means(rush: Path, start: int, frames: int, fps: float) -> list[float]:
+    """Mean luma per frame of exactly what render's run_chain cuts for ``frames`` from index ``start`` (no seek)."""
+    from rushes.engines.matte import luma
+    from rushes.render.compose import run_chain
+
+    graph = run_chain("0:v", start, frames, fps, "o")
+    cmd = ["ffmpeg", "-v", "error", "-i", str(rush), "-filter_complex", graph, "-map", "[o]", "-fps_mode", "passthrough"]
+    raw = subprocess.run([*cmd, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+    n = len(raw) // (160 * 90 * 3)
+    return [float(luma(np.frombuffer(raw, np.uint8)[i * 43200 : (i + 1) * 43200].reshape(90, 160, 3)).mean()) for i in range(n)]
+
+
+def _set_rates(ctx, rush_fps: float, out_fps: float, spans) -> list:  # noqa: ANN001
+    """Re-time the EDL of a _ctx run folder: the rush at ``rush_fps``, pieces cut at ``out_fps``."""
+    from rushes.stages.cut import timeline
+
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") | {"fps": rush_fps}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    edl |= {"fps": out_fps, "out_fps": out_fps, "runtime": timeline(edl["pieces"], out_fps)}
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    return from_dicts(edl["pieces"], out_fps)
+
+
+@ffmpeg_only
+@pytest.mark.parametrize("rate,vfr", [(25, False), (30, True)], ids=["25fps-rush-at-30", "vfr-rush-at-30"])
+def test_alpha_is_at_the_output_rate_on_render_frames(ctx_factory, tmp_path, fake_matte, rate, vfr):
+    """Ruling: matte at the output rate. A 25 fps rush cut at 30 fps and a VFR rush: alpha frame i of a piece is the
+    picture render shows on output frame piece.f0 + i (the luma engine makes alpha = that frame's brightness)."""
+    fake_matte(pattern="luma")
+    main = _ramp(tmp_path / "take.mp4", 3.4, rate, vfr)
+    spans = [(0.1, 0.7), (1.13, 1.9), (2.3, 3.1)]  # the last one decodes after an input seek
+    ctx, _ = _ctx(ctx_factory, main, 3.4, spans)
+    pieces = _set_rates(ctx, float(rate), 30.0, spans)
+    assert run_stage(ctx, load_stages()["matte"])
+    doc = read_artifact(ctx.w("matte.json"), "matte")
+    for k, p in enumerate(pieces):
+        rec = doc["pieces"][f"{k:04d}"]
+        f = ctx.w("matte") / f"{k:04d}.mkv"
+        assert rec["fps"] == 30.0 and rec["frames"] == p.frames == count_frames(f)
+        assert video_stream(probe(f))["r_frame_rate"] == "30/1"
+        s0 = round(p.src0 * 30)
+        assert rec["src"] == [s0, s0 + p.frames]
+        got = [float(a.mean()) for a in read_alpha(f)]
+        want = _render_means(main, s0, p.frames, 30.0)
+        assert len(want) == p.frames
+        assert np.allclose(got, want, atol=0.5 / 255), (k, got[:5], want[:5])
+
+
+@ffmpeg_only
+def test_last_piece_ending_on_the_final_frame_clones_the_tail(ctx_factory, tmp_path, fake_matte):
+    """A piece that ends on (or up to 2 frames past) the rush's last frame is matted, its tail cloned like render's
+    tpad; one that needs more is skipped with a coverage reason, not failed."""
+    fake_matte(pattern="luma")
+    main = _ramp_clip(tmp_path / "take.mp4")  # 60 frames
+    ctx, edl = _ctx(ctx_factory, main, 2.0, [(1.0, 2.0), (1.0, 2.05), (1.5, 2.5)])
+    assert run_stage(ctx, load_stages()["matte"])
+    doc = read_artifact(ctx.w("matte.json"), "matte")
+    pieces = from_dicts(edl["pieces"], FPS)
+    for k in (0, 1):
+        p, rec = pieces[k], doc["pieces"][f"{k:04d}"]
+        assert "skipped" not in rec and rec["frames"] == p.frames == count_frames(ctx.w("matte") / f"{k:04d}.mkv")
+        got = [float(a.mean()) for a in read_alpha(ctx.w("matte") / f"{k:04d}.mkv")]
+        assert np.allclose(got, _render_means(main, 30, p.frames, FPS), atol=0.5 / 255)
+    assert pieces[1].frames > 30 and doc["pieces"]["0001"]["src"][1] > 60  # past the end: cloned frames
+    assert "outside the main rush" in doc["pieces"]["0002"]["skipped"]
+    assert not (ctx.w("matte") / "0002.mkv").exists()
+
+
+@ffmpeg_only
+def test_camera_that_starts_late_skips_the_pieces_before_it(ctx_factory, tmp_path, fake_matte):
+    """A cam rush that starts 1 s into the Take (offset -1): a piece before that is outside its coverage; a later piece
+    is matted from the cam's own frames (Take 1.2 s = cam frame 6)."""
+    fake_matte(pattern="luma")
+    main = _ramp_clip(tmp_path / "take.mp4", 3.0)
+    cam = _ramp_clip(tmp_path / "cam.mp4", 2.0)
+    ctx, edl = _ctx(ctx_factory, main, 3.0, [(0.2, 0.8), (1.2, 1.8)])
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") | {"cam": str(cam), "offsets": {"cam": -1.0}}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    assert run_stage(ctx, load_stages()["matte"])
+    doc = read_artifact(ctx.w("matte.json"), "matte")
+    assert doc["role"] == "cam" and doc["rush"] == "cam.mp4"
+    assert "before the cam rush starts" in doc["pieces"]["0000"]["skipped"]
+    rec = doc["pieces"]["0001"]
+    p = from_dicts(edl["pieces"], FPS)[1]
+    assert "skipped" not in rec and rec["src"] == [6, 6 + p.frames]
+    got = [float(a.mean()) for a in read_alpha(ctx.w("matte") / "0001.mkv")]
+    assert np.allclose(got, _render_means(cam, 6, p.frames, FPS), atol=0.5 / 255)
+
+
+@pytest.mark.slow
+@ffmpeg_only
+def test_mediapipe_selfie_variant(tmp_path):
+    """The single-class selfie segmenter runs too (mediapipe_model = "selfie"): exact frames, deterministic."""
+    from rushes.engines import EngineCtx
+    from rushes.engines.matte_mediapipe import mediapipe_matte, unavailable_reason
+
+    why = unavailable_reason("selfie")
+    if why:
+        pytest.skip(why)
+    clip = _sample_clip(tmp_path)
+    outs = []
+    for k in ("a", "b"):
+        scratch = tmp_path / k
+        scratch.mkdir()
+        params = {"mediapipe_model": "selfie", "temporal": 0.6}
+        res = mediapipe_matte.fn(MatteReq(clip, 0, 4, FPS), EngineCtx("cpu", scratch, params, lambda s: None))
+        assert res.frames == 4 == count_frames(res.alpha)
+        outs.append([a.tobytes() for a in read_alpha(res.alpha, raw=True)])
+    assert outs[0] == outs[1]
+
+
+def test_release_models_clears_the_birefnet_session():
+    from rushes.engines.matte import release_models
+    from rushes.engines.matte_birefnet import INPUT_SIZE, _session
+
+    assert INPUT_SIZE == {"hr-matting": 2048, "portrait": 1024, "general-lite": 1024}
+    _session.cache_clear()
+    with pytest.MonkeyPatch.context() as mp:
+        from rushes import hardware
+
+        mp.setattr(hardware, "ort_session", lambda *a, **k: object())
+        _session("m.onnx", "cpu")
+        assert _session.cache_info().currsize == 1
+        release_models()
+        assert _session.cache_info().currsize == 0

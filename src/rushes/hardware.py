@@ -438,25 +438,42 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
     return ort.InferenceSession(str(model), sess_options=opts, providers=names)
 
 
-def gpu_free_vram_gb(backend: str) -> float | None:
-    """Free memory in GB of the largest GPU behind a model backend (cuda: nvidia-smi; rocm: rocm-smi); None when unknown
-    (CPU, other backends, tools missing). Best effort, never raises."""
+# Environment variables that choose which GPUs a runtime sees; ONNX Runtime uses the first visible one (device 0).
+_VISIBLE_DEVICES = {"cuda": ("CUDA_VISIBLE_DEVICES",), "rocm": ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")}
+
+
+def ort_device(backend: str) -> str:
+    """The GPU an ONNX Runtime session on ``backend`` runs on, as ``nvidia-smi -i`` / ``rocm-smi -d`` take it.
+
+    `ort_session` sets no ``device_id``, so ONNX Runtime uses device 0 of the visible devices: the first entry of
+    ``CUDA_VISIBLE_DEVICES`` (``HIP_VISIBLE_DEVICES`` / ``ROCR_VISIBLE_DEVICES`` on ROCm) when set, else device 0. The
+    vendor tools number devices in PCI bus order; CUDA does too with ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` (on a machine with
+    two different GPUs, set it so both agree)."""
+    for var in _VISIBLE_DEVICES.get(model_backend(backend), ()):
+        first = (os.environ.get(var) or "").split(",")[0].strip()
+        if first:
+            return first
+    return "0"
+
+
+def gpu_vram_gb(backend: str) -> float | None:
+    """Total memory in GB of the GPU a model backend runs on (`ort_device`; cuda: nvidia-smi, rocm: rocm-smi); None when
+    unknown (CPU, other backends, tools missing). Total, not free: free memory changes from run to run, and a model
+    choice must not. Best effort, never raises."""
     b = model_backend(backend)
+    dev = ort_device(b)
     try:
         if b == "cuda" and which("nvidia-smi"):
-            out = _cmd(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+            out = _cmd(["nvidia-smi", "-i", dev, "--query-gpu=memory.total", "--format=csv,noheader,nounits"])
             vals = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", out)]
-            return max(vals) / 1024 if vals else None
+            return vals[0] / 1024 if vals else None
         if b == "rocm" and which("rocm-smi"):
-            out = _cmd(["rocm-smi", "--showmeminfo", "vram", "--json"])
-            cards = json.loads(out or "{}")
-            free = []
+            cards = json.loads(_cmd(["rocm-smi", "-d", dev, "--showmeminfo", "vram", "--json"]) or "{}")
             for c in cards.values():
-                tot = c.get("VRAM Total Memory (B)")
-                used = c.get("VRAM Total Used Memory (B)")
-                if tot is not None and used is not None:
-                    free.append((float(tot) - float(used)) / 1024**3)
-            return max(free) if free else None
+                tot = c.get("VRAM Total Memory (B)") if isinstance(c, dict) else None
+                if tot is not None:
+                    return float(tot) / 1024**3
+            return None
     except (ValueError, TypeError, AttributeError):
         return None
     return None

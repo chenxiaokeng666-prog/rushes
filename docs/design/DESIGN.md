@@ -199,7 +199,8 @@ can answer are in section 18.
    was found that beats it; MatAnyone 2 is better but non-commercial (ADR 0009).
 6. *Does hardware pick the matte engine?* No; hardware picks the backend only, so output does not depend on the machine
    (ADR 0011). A CPU-only user who finds BiRefNet slow switches the profile to `mediapipe` or accepts an overnight run;
-   `doctor` warns.
+   `doctor` warns. One exception: the default `matte.params.model = "auto"` picks which BiRefNet model by GPU memory
+   (ADR 0009 addendum 2026-12-09); naming a model makes the output machine-independent again.
 7. *Where does skin retouching sit relative to the matte, and who writes the mezzanine?* The matte is computed on the
    original rush (stable input) and writes alpha only. Rule: if any pixel-changing stage (skin, bokeh) is enabled, the
    render takes the mezzanine path, and the **last** enabled pixel-changing stage in layer order writes the mezzanine

@@ -362,13 +362,14 @@ def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
     p0, p1 = max(0, f0 - pad), f1 + pad
     lead, keep = f0 - p0, f1 - f0
     rh = rush_hash(rush, hashes_memo(ctx.outdir))
-    material = {"params": bound.params(ctx), "req": _req_extras(req), "pad": pad}
+    extras = _req_extras(req)
     cap = ctx.p("cache.range_max_gb")
     cache = RangeCache(default_root(), DEFAULT_MAX_GB if cap is None else float(cap))
     rec = bound.record(ctx)
     counts = rec.setdefault("range_cache", {"hits": 0, "misses": 0})
 
     def key_for(backend: str) -> str:
+        material = {"params": bound.params(ctx, backend), "req": extras, "pad": pad}  # resolved for this backend
         return cache.key(rh, f0, f1, bound.fingerprint(backend), material, engine=m.id)
 
     def lookup(backend: str) -> Any | None:

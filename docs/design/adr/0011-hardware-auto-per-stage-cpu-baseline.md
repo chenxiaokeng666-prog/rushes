@@ -19,6 +19,9 @@ has only CPUs.
 - Hardware selects the **Backend**, never the **Engine** or its parameters: the same **Profile** gives the same edit, the
   same captions and the same gates on any machine. (An `engine = "auto"` fallback by *availability* is allowed, follows
   a fixed documented order, and is recorded.)
+  One recorded exception: `matte.params.model = "auto"` picks the BiRefNet model from the backend and GPU memory,
+  since the heavier models do not fit smaller machines; it is resolved once per run, shown by `rushes doctor` and
+  overridden by naming a model (ADR 0009, addendum 2026-12-09).
 - CPU is the only backend CI tests end to end. Each GPU family gets a smoke test in a nightly or manual workflow on
   available runners, and `rushes doctor --json` output from users is the compatibility matrix.
 - Memory is a resource like compute: `hardware.max_memory_gb` (default: 60 % of RAM) bounds parallel workers per stage,

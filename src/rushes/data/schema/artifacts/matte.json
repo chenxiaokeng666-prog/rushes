@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.matte/1",
   "title": "Subject mattes (work/matte.json)",
-  "description": "Per EDL piece (key: the piece index, 4 digits, as in work/matte/<piece>.mkv): the engine and backend that made the alpha, its frame count (exactly the piece's frames) and two measurements the qa gates read. stability: mean share of pixels whose alpha crosses 0.5 between consecutive frames, over static-camera frames only (null when the piece has none). area: mean share of pixels with alpha >= 0.5 over frames where the face track has a face (null when it has none). A piece without a face is skipped: no alpha file, a reason in skipped.",
+  "description": "Per EDL piece (key: the piece index, 4 digits, as in work/matte/<piece>.mkv): the engine and backend that made the alpha, its rate and frame count (exactly the piece's frames, at the output rate) and two measurements the qa gates read. stability: mean share of pixels whose alpha crosses 0.5 between consecutive frames, over static-camera frames only (null when the piece has none). area: mean share of pixels with alpha >= 0.5 over frames where the face track has a face (null when it has none). A piece outside the rush's coverage or without a face is skipped: no alpha file, a reason in skipped.",
   "type": "object",
   "required": [
     "schema",
@@ -70,6 +70,7 @@
       "required": [
         "engine",
         "backend",
+        "fps",
         "frames",
         "stability",
         "area"
@@ -87,6 +88,11 @@
             "null"
           ]
         },
+        "fps": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Rate of the alpha file: the EDL's output rate (alpha frame i is output frame piece.f0 + i)."
+        },
         "frames": {
           "type": "integer",
           "minimum": 0,
@@ -95,12 +101,11 @@
         "src": {
           "type": "array",
           "items": {
-            "type": "integer",
-            "minimum": 0
+            "type": "integer"
           },
           "minItems": 2,
           "maxItems": 2,
-          "description": "Source frame range [f0, f1) of the rush (range cache key)."
+          "description": "Frame range [f0, f1) on the rush conformed to fps from its start, after the sync offset (range cache key); negative for a piece that starts before the rush."
         },
         "stability": {
           "type": [
@@ -120,7 +125,7 @@
         },
         "skipped": {
           "type": "string",
-          "description": "Why this piece has no alpha (e.g. no face in the face track)."
+          "description": "Why this piece has no alpha (outside the rush's coverage, or no face in the face track)."
         }
       },
       "additionalProperties": false

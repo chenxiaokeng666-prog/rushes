@@ -1,10 +1,11 @@
 """The ``matte`` port: a rush range in, a soft subject alpha out (DESIGN 8.6, 10.6, ADR 0009).
 
-``MatteReq(rush, f0, f1, fps, seed_mask)`` -> ``MatteRes(alpha, frames)``. ``f0``/``f1`` are **source** frame indices
-of the rush (end exclusive, at the rush's own rate ``fps``), from ``rushes.range_cache.piece_range``: output frame
-indices shift whenever an earlier piece changes, source ones do not, so a cached range survives edits elsewhere.
-``alpha`` is an FFV1 ``gray16le`` file at the rush's display size holding ``frames`` frames (the range clamped to the
-end of the rush); 0 = background, 65535 = subject.
+``MatteReq(rush, f0, f1, fps, seed_mask)`` -> ``MatteRes(alpha, frames)``. ``f0``/``f1`` index the rush's frames
+**after the constant frame rate conform at** ``fps`` (end exclusive): the grid render cuts on. The matte stage asks
+at the output rate, ``rushes.range_cache.piece_range(piece, out_fps, out_fps, offset)``: rush positions, not output
+positions, which shift whenever an earlier piece changes, so a cached range survives edits elsewhere. ``alpha`` is an
+FFV1 ``gray16le`` file at the rush's display size and rate ``fps`` holding ``frames`` frames (at most 2 past the end
+of the rush, cloned as render's ``tpad`` clones them); 0 = background, 65535 = subject.
 
 Matte engines are ``unit = "range"``: ``BoundEngine.run`` pads the request by ``overlap_s`` so the temporal filter is
 warm at a piece's first frame, serves cached ranges and trims the result to exactly ``f1 - f0`` frames.
@@ -37,6 +38,8 @@ FEATHER_PX_AT_1080P = 0.8  # Gaussian sigma in px at 1920 px wide; scaled to the
 GUIDED_EPS = 1e-3  # guided filter regularisation on 0..1 luma (smaller follows weaker edges)
 GUIDED_R_DIV = 192  # guided filter radius = low-res width / this (5 px at 1024 wide), at least 2
 OVERLAP_S = 0.5  # temporal context on each side of a piece (warms the temporal filter)
+TAIL_CLONE = 2  # frames cloned past the end of a rush, as render's run_chain (tpad) clones them
+PREROLL_S = 1.0  # decode starts this long before a range, so the conform grid is settled at its first frame
 
 TEMPORAL = {
     "temporal": {
@@ -52,7 +55,7 @@ TEMPORAL = {
 
 @dataclass(frozen=True)
 class MatteReq:
-    """``f0``/``f1``: **source** frame indices of ``rush`` at ``fps`` (end exclusive), not output frames.
+    """``f0``/``f1``: frame indices of ``rush`` conformed to ``fps`` from its start (end exclusive), not output frames.
 
     ``seed_mask``: an optional first-frame subject mask (a greyscale image) for engines that take one."""
 
@@ -79,6 +82,20 @@ class MatteRes:
 
 
 MATTE: Port[MatteReq, MatteRes] = Port("matte")
+
+# Callables that drop what engines keep between pieces (ONNX sessions); the stage calls `release_models` at its end.
+_RELEASE: list[Callable[[], None]] = []
+
+
+def on_release(fn: Callable[[], None]) -> Callable[[], None]:
+    """Register ``fn`` to run when the matte stage ends (free a cached model session)."""
+    _RELEASE.append(fn)
+    return fn
+
+
+def release_models() -> None:
+    for fn in _RELEASE:
+        fn()
 
 
 def _rate(vs: dict) -> float:
@@ -184,14 +201,19 @@ def _finish(proc: subprocess.Popen, what: str) -> None:
 
 # ------------------------------------------------------------------------------------------------- shared pipeline
 def decode_range(rush: Path, f0: int, f1: int, fps: float) -> Iterator[np.ndarray]:
-    """RGB frames ``[f0, f1)`` of ``rush`` at its display size (fewer when the rush ends first).
+    """RGB frames ``[f0, f1)`` of ``rush`` conformed to ``fps``, at its display size, exactly as render cuts them.
 
-    An accurate input seek to half a frame before ``f0`` (so rounding never lands on ``f0 - 1``), the same constant
-    frame rate conform render applies (`rushes.media.cfr_filter`), then at most ``f1 - f0`` frames."""
+    The conform (`rushes.media.cfr_filter`) runs on the rush's own timestamps from its start, so frame ``k`` is the one
+    render's ``run_chain`` takes for index ``k`` (VFR sources and rate changes included): the input seek lands
+    ``PREROLL_S`` before ``f0`` and ``setpts`` adds the seek back. Like render, up to ``TAIL_CLONE`` frames past the
+    end of the rush are clones of its last frame; fewer frames come out only beyond that."""
     w, h = display_size(rush)
-    ss = max(0.0, (f0 - 0.5) / fps) if f0 > 0 else 0.0
-    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{ss:.6f}", "-i", str(rush), "-map", "0:v:0", "-an"]
-    cmd += ["-vf", cfr_filter(fps), "-frames:v", str(f1 - f0), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    ss = max(0.0, f0 / fps - PREROLL_S)
+    seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
+    vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
+    vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS"
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(rush), "-map", "0:v:0", "-an", "-vf", vf]
+    cmd += ["-fps_mode", "passthrough", "-frames:v", str(f1 - f0), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     try:
         for buf in _frames_from(cmd, w * h * 3, f"ffmpeg could not decode {Path(rush).name}"):
             yield np.frombuffer(buf, np.uint8).reshape(h, w, 3)

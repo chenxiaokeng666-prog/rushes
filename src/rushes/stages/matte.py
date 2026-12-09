@@ -1,19 +1,27 @@
 """matte: a soft subject alpha for every kept piece that shows a face (DESIGN 10.6, ADR 0009).
 
 Runs the ``matte`` port (``matte.engine``; ``birefnet`` by default, ``mediapipe`` for speed) on the camera rush (the
-take's ``cam`` file when it has one, else ``main``), one EDL piece at a time. Each request is the piece's **source**
-frame range (`rushes.range_cache.piece_range`, after the rush's sync offset), so the range cache serves every piece an
-edit did not touch. Writes ``work/matte/<piece>.mkv`` (FFV1 gray16le, exactly the piece's frames, the rush's size) and
-``work/matte.json`` (``rushes.matte/1``).
+take's ``cam`` file when it has one, else ``main``), one EDL piece at a time, **at the output rate**: each request is
+the piece's frames on the rush conformed to ``out_fps`` from its start (`rushes.range_cache.piece_range(piece, out_fps,
+out_fps, offset)`, after the rush's sync offset), the grid render cuts on, so alpha frame ``i`` is the picture of output
+frame ``piece.f0 + i`` for any rush rate or VFR source. Rush positions do not move when an earlier piece changes, so the
+range cache serves every piece an edit did not touch. Writes ``work/matte/<piece>.mkv`` (FFV1 gray16le, exactly
+``piece.frames`` frames at ``out_fps``, the rush's size) and ``work/matte.json`` (``rushes.matte/1``, with the rate).
 
-Pieces where the analyze face track has no face at any sample are skipped with a recorded reason (a screen-only piece
-or a camera pointed away gets no matte, never an empty subject). Without a face track (analyze skipped or no face
-engine) every piece is matted. Off by default (``matte.enabled = false``): then only an empty record is written.
+Skipped with a recorded reason, never matted as an empty subject:
+
+- pieces outside the rush's coverage: starting before the rush does (a camera started late) or ending more than
+  ``TAIL_CLONE`` frames after its last frame (render clones at most that many);
+- pieces where the analyze face track has no face at any sample (screen-only pieces, a camera pointed away). Without a
+  face track (analyze skipped or no face engine) every covered piece is matted.
+
+Off by default (``matte.enabled = false``): then only an empty record is written.
 
 Two measurements per piece feed the qa gates (`matte_gates`): ``stability``, the mean share of pixels whose alpha
-crosses 0.5 between consecutive frames, counted only where the camera is static (no scene cut between the two frames
-and the analyze activity of that second at most ``STATIC_ACTIVITY``), and ``area``, the mean share of the frame with
-alpha >= 0.5 over frames whose face track sample has a face.
+crosses 0.5 between consecutive frames, counted only over **static** pairs (no scene cut between the two frames and
+the analyze activity of the rush second holding the frame at most ``STATIC_ACTIVITY``; with no analyze record every
+frame counts as static), and ``area``, the mean share of the frame with alpha >= 0.5 over frames whose nearest face
+track sample has a face (every frame without a face track).
 """
 
 from __future__ import annotations
@@ -26,8 +34,8 @@ from pathlib import Path
 import numpy as np
 
 from ..artifacts import read_artifact, write_artifact
-from ..engines.matte import MatteReq, read_alpha
-from ..media import fps_of, probe, video_stream
+from ..engines.matte import TAIL_CLONE, MatteReq, read_alpha, release_models
+from ..media import probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..range_cache import piece_range
 from ..timeline import load_pieces
@@ -98,13 +106,20 @@ def matte_gates(doc: dict, max_flicker: float, min_area: float) -> tuple[dict[st
 
 # ------------------------------------------------------------------------------------------------- the stage
 def _frame_flags(rush: dict | None, s0: int, n: int, fps: float, offset: float) -> tuple[list[bool], list[bool]]:
-    """Per frame of a range: (static camera, face present), from the analyze record of the rush (Take time)."""
+    """Per frame of a range on the rush at ``fps`` (frames ``s0 .. s0 + n``): (static camera, face present).
+
+    Static: the analyze activity of the rush second holding the frame (``floor(rush time)``) is at most
+    ``STATIC_ACTIVITY`` and no scene cut falls since the previous frame. Activity and cuts are used whenever there is
+    an analyze record; the face samples only when the record has a face track (``face_engine``), else every frame
+    counts as having a face. Without a record every frame is static and has a face."""
     if not rush:
         return [True] * n, [True] * n
-    faces = rush.get("faces") or []
-    act = {int(round(a["t"])): float(a["value"]) for a in rush.get("activity") or []}
-    cuts = sorted(float(s["t"]) for s in rush.get("scenes") or [])
-    times = [(s0 + i) / fps - offset for i in range(n)]
+    roff = float(rush.get("offset", offset) or 0.0)
+    act = {int(round(float(a["t"]) + roff)): float(a["value"]) for a in rush.get("activity") or []}  # rush seconds
+    cuts = sorted(float(s["t"]) for s in rush.get("scenes") or [])  # Take time
+    rush_t = [(s0 + i) / fps for i in range(n)]
+    times = [t - offset for t in rush_t]  # Take time
+    faces = (rush.get("faces") or []) if rush.get("face_engine") else []
     if faces:
         ft = np.array([s["t"] for s in faces], float)
         has = np.array([s["box"] is not None for s in faces], bool)
@@ -116,10 +131,35 @@ def _frame_flags(rush: dict | None, s0: int, n: int, fps: float, offset: float) 
         face = [True] * n
     static = []
     for i, t in enumerate(times):
-        moving = act.get(int(np.floor(t)), 0.0) > STATIC_ACTIVITY
+        moving = act.get(int(np.floor(rush_t[i] + 1e-9)), 0.0) > STATIC_ACTIVITY
         cut = i > 0 and any(times[i - 1] < c <= t for c in cuts)
         static.append(not moving and not cut)
     return static, face
+
+
+def rush_frames(path: Path, fps: float) -> int:
+    """Frames of a rush conformed to ``fps`` from its start: its video's end time (relative to the file's start, as
+    ffmpeg's timestamps are) times ``fps``, rounded."""
+    info = probe(path)
+    vs = video_stream(info) or {}
+    fmt = info.get("format") or {}
+    start = float(fmt.get("start_time") or 0.0)
+    v0 = float(vs.get("start_time") or start)
+    dur = vs.get("duration") or fmt.get("duration") or 0.0
+    return max(0, round((v0 - start + float(dur)) * fps))
+
+
+def _coverage(p, raw0: int, n_rush: int, role: str, fps: float) -> str | None:  # noqa: ANN001
+    """Why a piece's frames ``raw0 .. raw0 + p.frames`` (rush frames at ``fps``, before clamping) are not all on the
+    rush, or None. Up to ``TAIL_CLONE`` frames past its end are fine: render clones the last frame."""
+    if raw0 < 0:
+        return f"before the {role} rush starts ({raw0 / fps:+.2f} s on the rush; the take begins earlier than it)"
+    if raw0 + p.frames > n_rush + TAIL_CLONE:
+        return (
+            f"outside the {role} rush: needs frames {raw0}-{raw0 + p.frames} at {fps:g} fps, the rush has {n_rush}"
+            f" (+{TAIL_CLONE} cloned)"
+        )
+    return None
 
 
 def _has_face(rush: dict | None, t0: float, t1: float) -> bool | None:
@@ -168,39 +208,44 @@ def matte(ctx: Ctx) -> None:
     role = _role(ing)
     placed = load_pieces(ctx, role)
     rush_path, offset = (placed[0][1], placed[0][2]) if placed else (Path(ing[role]), 0.0)
-    vs = video_stream(probe(rush_path))
-    if vs is None:
+    if video_stream(probe(rush_path)) is None:
         raise StageFailed(f"matte: {rush_path.name} has no video stream", fix="check the camera file; re-run ingest")
-    fps = fps_of(vs)
-    out_fps = float(edl.get("out_fps") or edl.get("fps") or fps)
+    out_fps = float(edl.get("out_fps") or edl.get("fps") or ing.get("fps") or 30.0)
+    n_rush = rush_frames(rush_path, out_fps)
     analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
     rush = ((analysis or {}).get("rushes") or {}).get(role)
     face_track = bool(rush and rush.get("face_engine"))
     if not face_track:
-        log("matte: no face track for this rush (analyze skipped or no face engine); matting every piece")
+        log("matte: no face track for this rush (analyze skipped or no face engine); matting every covered piece")
     bound = ctx.engines.select("matte")
     out_dir.mkdir(parents=True, exist_ok=True)
     recs: dict[str, dict] = {}
-    for k, (p, _, _) in enumerate(placed):
-        key = f"{k:04d}"
-        s0, s1 = piece_range(p, fps, out_fps, offset=offset)
-        dst = out_dir / f"{key}.mkv"
-        if _has_face(rush, p.src0, p.src1) is False:
-            dst.unlink(missing_ok=True)
-            reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
-            recs[key] = {"engine": None, "backend": None, "frames": s1 - s0, "src": [s0, s1]}
-            recs[key] |= {"stability": None, "area": None, "skipped": reason}
-            log(f"matte: piece {key} skipped ({reason})")
-            continue
-        res = bound.run(MatteReq(rush=rush_path, f0=s0, f1=s1, fps=fps, seed_mask=None), ctx)
-        if int(res.frames) != s1 - s0:
-            raise StageFailed(f"matte: piece {key} has {res.frames} alpha frames, {s1 - s0} needed")
-        _link(Path(res.alpha), dst)
-        static, face = _frame_flags(rush if face_track else None, s0, s1 - s0, fps, offset)
-        stats = alpha_stats(dst, static, face)
-        recs[key] = {"engine": bound.manifest.id, "backend": bound.backend, "frames": s1 - s0}
-        recs[key] |= {"src": [s0, s1], **stats}
-        log(f"matte: piece {key} {s1 - s0} frames, stability {stats['stability']}, area {stats['area']}")
+    try:
+        for k, (p, _, _) in enumerate(placed):
+            key = f"{k:04d}"
+            raw0 = round((p.src0 + offset) * out_fps)
+            s0, s1 = piece_range(p, out_fps, out_fps, offset=offset)  # the output rate: s1 - s0 == p.frames
+            dst = out_dir / f"{key}.mkv"
+            reason = _coverage(p, raw0, n_rush, role, out_fps)
+            if reason is None and _has_face(rush, p.src0, p.src1) is False:
+                reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
+            if reason:
+                dst.unlink(missing_ok=True)
+                recs[key] = {"engine": None, "backend": None, "fps": out_fps, "frames": p.frames, "src": [raw0, raw0 + p.frames]}
+                recs[key] |= {"stability": None, "area": None, "skipped": reason}
+                log(f"matte: piece {key} skipped ({reason})")
+                continue
+            res = bound.run(MatteReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps, seed_mask=None), ctx)
+            if int(res.frames) != p.frames:
+                raise StageFailed(f"matte: piece {key} has {res.frames} alpha frames; the piece has {p.frames}")
+            _link(Path(res.alpha), dst)
+            static, face = _frame_flags(rush, s0, p.frames, out_fps, offset)
+            stats = alpha_stats(dst, static, face)
+            recs[key] = {"engine": bound.manifest.id, "backend": bound.backend, "fps": out_fps, "frames": p.frames}
+            recs[key] |= {"src": [s0, s1], **stats}
+            log(f"matte: piece {key} {p.frames} frames, stability {stats['stability']}, area {stats['area']}")
+    finally:
+        release_models()  # ONNX sessions are big (several GB on CPU): not kept past the stage
     for f in out_dir.glob("*.mkv"):
         if f.stem not in recs or recs[f.stem].get("skipped"):
             f.unlink(missing_ok=True)

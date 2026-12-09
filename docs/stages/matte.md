@@ -5,13 +5,20 @@
 ## What it does
 
 For every kept piece of the edit, a soft alpha of the person on camera: `work/matte/<piece>.mkv`, FFV1 `gray16le`,
-exactly the piece's frames at the rush's own size (0 = background, 65535 = subject). Skin retouch, background blur
+exactly the piece's frames at the **output rate**, at the rush's own size (0 = background, 65535 = subject). Skin retouch, background blur
 (bokeh), cut-out camera overlays and thumbnail cut-outs read it. The camera rush is the take's camera file when it has
 one, else the main file; pieces are mapped to it with its sync offset.
 
-Per piece, the engine is asked for the piece's **source** frame range (padded by half a second on each side so the
-temporal filter is warm at the first frame). Results are cached per range in the user cache folder, so after an edit
-only the pieces whose source range changed are matted again (`cache.range_max_gb` caps the cache).
+Per piece, the engine is asked for the piece's frames on the camera rush **conformed to the output rate** from the
+rush's start: the same constant-frame-rate grid render cuts on, so alpha frame `i` is the picture of output frame
+`f0 + i` whatever the rush's own rate (a 25 fps camera in a 30 fps edit, a variable-frame-rate phone recording). The
+range is padded by half a second on each side so the temporal filter is warm at the first frame. Results are cached
+per range in the user cache folder, keyed on rush positions (which do not move when an earlier piece changes), so
+after an edit only the changed pieces are matted again (`cache.range_max_gb` caps the cache).
+
+A piece must lie on the camera rush: one that starts before the rush does (a camera started after the main
+recording) or ends more than 2 frames after its last frame is **skipped** with a reason. Up to 2 frames past the end
+are clones of the last frame, as render clones them.
 
 Every engine's raw matte goes through the same steps: inference at low resolution, a guided-filter upsample against the
 full-resolution luma that may only move the edge inside the low-resolution matte's own 3x3 band (no dark-hair smear),
@@ -34,11 +41,14 @@ Memory per worker on CPU (measured at 1080p): `matte/mediapipe` about 0.5 GB; `m
 the activations (an estimated 24 GB), so on a CPU-only machine with less memory than that choose `portrait` or
 `general-lite`. `rushes doctor` plans workers from the engine's `mem_gb`.
 
-`matte.params.model = "auto"` (ADR 0009 addendum) picks the BiRefNet model from the backend and measured memory: CPU,
-or a GPU whose free memory is unknown or under 10 GB, gets `general-lite` (measured 6.2 GB peak, clean edges); a GPU
-with 10 GB or more free gets `portrait`; 24 GB or more gets `hr-matting`. A model named explicitly always wins.
-`rushes doctor` shows the resolved model and why; the run records it in `state.json` (`resolved`), and the range cache
-is keyed on the resolved model. `matte/mediapipe` stays the fast preview engine.
+`matte.params.model = "auto"` (ADR 0009 addendum) picks the BiRefNet model from the backend and the **total** memory
+of the GPU ONNX Runtime runs on (device 0 of `CUDA_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES`, else device 0): CPU, or a
+GPU whose memory is unknown or under 10 GB, gets `general-lite` (measured 6.2 GB peak, clean edges); 10 GB or more gets
+`portrait`; 24 GB or more gets `hr-matting`. Total, not free, memory: the choice is the same on every run of a machine.
+It is made once per stage and backend, so every piece of a run gets the same model; a fallback from a GPU to the CPU
+switches to the CPU choice. A model named explicitly always wins. `rushes doctor` shows the resolved model and why; the
+run records it once in `state.json` (`resolved`), and the range cache is keyed on the resolved model. With several
+different GPUs set `CUDA_DEVICE_ORDER=PCI_BUS_ID` so CUDA and `nvidia-smi` number them alike. `matte/mediapipe` stays the fast preview engine.
 
 `matte.engine` names the engine (`matte/birefnet`, or the short name `birefnet`; `auto` takes the first one whose
 runtime is installed). An engine that cannot run fails the stage with the fix.
@@ -56,10 +66,18 @@ runtime is installed). An engine that cannot run fails the stage with the fix.
 
 ## Writes
 
-`work/matte/<piece>.mkv` and `work/matte.json` (`rushes.matte/1`): per piece the engine, backend, frames, source range,
-`stability` (mean share of pixels whose alpha crosses 0.5 between consecutive frames, on static-camera frames: no scene
-cut and analyze activity at most 0.04 in that second) and `area` (mean share of the frame with alpha >= 0.5 on frames
-with a face), or `skipped` with the reason.
+`work/matte/<piece>.mkv` and `work/matte.json` (`rushes.matte/1`): per piece the engine, backend, rate (`fps`, the
+output rate), frames, rush frame range, `stability` and `area`, or `skipped` with the reason.
+
+- **Static shot** (what `stability` counts): a pair of consecutive frames where no scene cut from analyze falls between
+  them and the analyze activity (mean absolute luma difference per second, 0..1) of the rush second holding the frame
+  is at most 0.04. A seated talking head measures about 0.005-0.03; a pan, a zoom or a handheld camera measures more
+  and is left out, since the subject's edge legitimately moves there. Activity is used whenever analyze ran, with or
+  without a face engine; with no analysis at all every frame counts as static.
+- `stability`: the mean share of pixels whose alpha crosses 0.5 between the two frames of a static pair (null when
+  the piece has none).
+- `area`: the mean share of the frame with alpha >= 0.5 on frames whose nearest face-track sample has a face (every
+  frame when there is no face track).
 
 ## Gates (in qa)
 

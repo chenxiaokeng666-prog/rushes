@@ -63,6 +63,8 @@ Measured on CPU at 1080p (public-domain benchmark clip, 8 GB memory cap): `gener
 (about 6.5 s a frame, stability 0.11 % of pixels per frame, clean edges); `portrait` needs about 7.6 GB for the ONNX
 session alone and was killed under the 8 GB cap; `hr-matting` takes a 2048 px input, about four times the activations
 (estimated 24 GB). So `matte.params.model` defaults to `auto`, resolved by the engine selection and the hardware plan:
-CPU, or a GPU with under 10 GB free (or unknown) -> `general-lite`; a GPU with 10 GB or more free -> `portrait`;
-24 GB or more -> `hr-matting`. A model named explicitly always wins. `rushes doctor` reports the resolved model and the
+CPU, or a GPU with under 10 GB (or unknown) -> `general-lite`; a GPU with 10 GB or more -> `portrait`; 24 GB or more
+-> `hr-matting`, counting the **total** memory of the GPU ONNX Runtime uses (device 0 of the visible devices), so the
+choice is the same on every run of a machine. It is resolved once per stage and backend (every piece of a run gets the
+same model; a fallback to CPU takes the CPU rule). A model named explicitly always wins. `rushes doctor` reports the resolved model and the
 reason; the range cache is keyed on the resolved model. `matte/mediapipe` stays the fast preview engine.
