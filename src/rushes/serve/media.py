@@ -59,7 +59,12 @@ def piece_at(edl: dict, at: float) -> tuple[int, dict]:
     )
 
 
-def _need(p: Path, what: str, fix: str) -> Path:
+def _need(run: Path, rel: str, what: str, fix: str) -> Path:
+    """``run/rel`` resolved inside the run folder (a symlink out of it counts as missing), when it is a file."""
+    try:
+        p = confine(run, rel)
+    except Refused:
+        raise NotThere(f"no {what}", fix) from None
     if not p.is_file():
         raise NotThere(f"no {what} yet", fix)
     return p
@@ -86,19 +91,18 @@ def before_after(root: Path, run: Path, stage: str, at: float, view: str, height
     after. ``rerun`` is the command that makes the run's files (for fixes)."""
     if stage not in PICTURE_STAGES:
         raise NotThere(f"stage {stage} has no picture of its own", f"use one of: {', '.join(PICTURE_STAGES)}")
-    edl_p = _need(run / "work" / "edl.json", "edit (work/edl.json)", f"{rerun} --to cut")
+    edl_p = _need(run, "work/edl.json", "edit (work/edl.json)", f"{rerun} --to cut")
     edl = jload(edl_p)
     k, piece = piece_at(edl, at)
     src = _source(root, run, str(edl.get("source") or ""))
     t_src = piece["src0"] + (at - piece["out0"])
     fps = float(edl.get("out_fps") or edl.get("fps") or 30)
     if stage == "render":
-        after, t_after = _need(run / "out" / "master.mp4", "master", rerun), at
+        after, t_after = _need(run, "out/master.mp4", "master", rerun), at
     elif stage == "draft":
-        after, t_after = _need(run / "work" / "draft" / "draft.mp4", "draft", f"{rerun} --tier draft (R1)"), at
+        after, t_after = _need(run, "work/draft/draft.mp4", "draft", f"{rerun} --tier draft"), at
     else:
-        mezz = run / "work" / "mezz" / f"{k:04d}.mkv"
-        after = _need(mezz, f"{stage} picture for piece {k} (work/mezz is removed after a passed master)",
+        after = _need(run, f"work/mezz/{k:04d}.mkv", f"{stage} picture for piece {k} (work/mezz is removed after a passed master)",
                       f"{rerun} --force --only {stage} --set render.keep_mezzanine=true")  # fmt: skip
         t_after = (round(at * fps) - int(piece["f0"])) / fps
     if view == "before":
@@ -119,46 +123,66 @@ def before_after(root: Path, run: Path, stage: str, at: float, view: str, height
 
 
 PEAK_RATE = 8000
+PEAK_BASE = 20000  # buckets kept in work/peaks.json; every request's n is folded down from these
 
 
 def peaks(run: Path, n: int, rerun: str) -> dict:
-    """Min / max per bucket over the master's audio (else the draft's), ``n`` buckets, cached in work/peaks.json."""
+    """Min / max per bucket over the master's audio (else the draft's): computed once at PEAK_BASE buckets, cached in
+    work/peaks.json, folded down to ``n`` buckets per request."""
     for rel in ("out/master.mp4", "work/draft/draft.mp4"):
-        src = run / rel
-        if src.is_file():
+        try:
+            src = _need(run, rel, rel, rerun)
             break
+        except NotThere:
+            continue
     else:
         raise NotThere("no master or draft to draw a waveform from", rerun)
     st = src.stat()
-    cache = run / "work" / "peaks.json"
-    stamp = {"source": rel, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "n": n}
+    stamp = {"source": rel, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "base": PEAK_BASE}
+    try:
+        cache = confine(run, "work/peaks.json")
+    except Refused:
+        raise NotThere("work/peaks.json leaves the run folder", "remove the link work/peaks.json") from None
+    doc = None
     if cache.is_file():
         try:
             doc = json.loads(cache.read_text())
-            if doc.get("stamp") == stamp:
-                return doc
         except ValueError:
-            pass
+            doc = None
+        if not isinstance(doc, dict) or doc.get("stamp") != stamp:
+            doc = None
+    if doc is None:
+        doc = _base_peaks(src, rel, stamp)
+        tmp = cache.with_name(".peaks.json.tmp")
+        tmp.write_text(json.dumps(doc, separators=(",", ":")))
+        tmp.replace(cache)
+    return {k: v for k, v in doc.items() if k != "stamp"} | {"peaks": fold(doc["peaks"], n)}
+
+
+def fold(base: list[list[float]], n: int) -> list[list[float]]:
+    """``base`` min / max pairs folded into ``n`` buckets (or fewer, when there are fewer)."""
+    if len(base) <= n:
+        return base
+    edges = np.linspace(0, len(base), n + 1).astype(int)
+    a = np.asarray(base, dtype=np.float32)
+    return [[round(float(a[i:j, 0].min()), 4), round(float(a[i:j, 1].max()), 4)] for i, j in zip(edges[:-1], edges[1:]) if j > i]
+
+
+def _base_peaks(src: Path, rel: str, stamp: dict) -> dict:
     cmd = [_ffmpeg(), "-v", "error", "-nostdin", "-i", str(src), "-vn", "-ac", "1", "-ar", str(PEAK_RATE), "-f", "s16le", "-"]
     r = subprocess.run(cmd, capture_output=True, timeout=600, check=False)  # noqa: S603
     if r.returncode != 0:
         raise RushesError("stage_failed", f"ffmpeg could not decode the audio of {rel}", fix="check the file plays")
     x = np.frombuffer(r.stdout, dtype="<i2").astype(np.float32) / 32768.0
-    duration = len(x) / PEAK_RATE
-    if len(x) == 0:
-        pk: list[list[float]] = []
-    else:
-        edges = np.linspace(0, len(x), min(n, len(x)) + 1).astype(int)
+    pk: list[list[float]] = []
+    if len(x):
+        edges = np.linspace(0, len(x), min(PEAK_BASE, len(x)) + 1).astype(int)
         pk = [[round(float(x[a:b].min()), 4), round(float(x[a:b].max()), 4)] for a, b in zip(edges[:-1], edges[1:]) if b > a]
-    doc = {
+    return {
         "schema": "rushes.peaks/1",
         "source": rel,
-        "duration": round(duration, 3),
+        "duration": round(len(x) / PEAK_RATE, 3),
         "rate": PEAK_RATE,
         "peaks": pk,
         "stamp": stamp,
     }
-    tmp = cache.with_name(".peaks.json.tmp")
-    tmp.write_text(json.dumps(doc, separators=(",", ":")))
-    tmp.replace(cache)
-    return doc

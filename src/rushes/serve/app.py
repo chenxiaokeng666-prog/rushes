@@ -15,7 +15,7 @@ import sys
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, parse_qsl, urlencode
 
 import anyio
 from starlette.applications import Starlette
@@ -26,7 +26,8 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..contract import RushesError, envelope
-from .guard import COOKIE, Refused, check_host, check_origin, confine, safe_name, token_ok
+from ..setkeys import is_safe_set_key
+from .guard import Refused, check_host, check_origin, confine, cookie_name, safe_name, token_ok
 from .runs import Runs
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mts"}
@@ -35,6 +36,9 @@ MEDIA_EXT = VIDEO_EXT | {".jpg", ".jpeg", ".png", ".webp", ".gif", ".wav", ".m4a
 STATUS = {"usage": 400, "profile_invalid": 400, "locked": 409, "gate_failed": 409, "missing_tool": 503}
 DEFAULT_PROFILE = "talking-head"
 FOLLOW_POLL_S = 0.15
+HEAVY_JOBS = 2
+WS_PER_TAKE = 8  # event sockets per take and profile
+WS_MAX_LINE = 1 << 20  # a partial events line longer than this is dropped (a broken writer must not grow memory)
 # The page URL carries ?t=<token>: never leak it in a Referer; no MIME sniffing; no framing by other sites.
 SECURITY_HEADERS = ((b"referrer-policy", b"no-referrer"), (b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"))
 
@@ -44,7 +48,7 @@ class Config:
     root: Path
     token: str
     hosts: frozenset[str]
-    allow_origins: tuple[str, ...] = ()
+    port: int = 0
     ui_dir: Path | None = None
     profile_paths: tuple[str, ...] = ()
     runs: Runs | None = field(default=None)
@@ -87,17 +91,18 @@ class Guard:
         if not check_host(headers.get("host"), self.cfg.hosts):
             return await self._refuse(scope, receive, send, 421, "the Host header is not this server's address")
         origin = headers.get("origin")
-        if not check_origin(origin, self.cfg.hosts, self.cfg.allow_origins):
+        if not check_origin(origin, self.cfg.hosts):  # same origin only: no CORS for anyone
             return await self._refuse(scope, receive, send, 403, f"Origin {origin} is not allowed")
         given_q = (query.get("t") or [None])[0]
         auth = headers.get("authorization", "")
         given_h = auth[7:].strip() if auth.lower().startswith("bearer ") else None
+        name = cookie_name(self.cfg.port)
         given_c = None
         if "cookie" in headers:
             c = SimpleCookie()
             try:
                 c.load(headers["cookie"])
-                given_c = c[COOKIE].value if COOKIE in c else None
+                given_c = c[name].value if name in c else None
             except Exception:  # noqa: BLE001 (a malformed cookie header is no token)
                 given_c = None
         token = self.cfg.token
@@ -105,11 +110,26 @@ class Guard:
             return await self._refuse(scope, receive, send, 401, "missing or wrong session token")
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        method = scope["method"]
+        if method == "POST" and not headers.get("content-type", "").lower().startswith("application/json"):
+            return await self._refuse(scope, receive, send, 415, "a POST must have Content-Type: application/json")
         add = list(SECURITY_HEADERS)
         if token_ok(given_q, token) and not token_ok(given_c, token):
-            add.append((b"set-cookie", f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict".encode()))
-        if origin and origin in self.cfg.allow_origins:
-            add += [(b"access-control-allow-origin", origin.encode()), (b"vary", b"Origin")]
+            add.append((b"set-cookie", f"{name}={token}; Path=/; HttpOnly; SameSite=Strict".encode()))
+        if token_ok(given_q, token) and method == "GET" and _navigation(headers):
+            # a page load with ?t=: set the cookie and send the browser to the same URL without the token, so it never
+            # sits in the address bar, the history or a bookmark
+            rest = urlencode(
+                [
+                    (k, v)
+                    for k, v in parse_qsl(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True)
+                    if k != "t"
+                ]
+            )
+            loc = scope.get("root_path", "") + scope["path"] + (f"?{rest}" if rest else "")
+            resp = Response(status_code=303, headers={"location": loc, "cache-control": "no-store"})
+            resp.raw_headers.extend(add)
+            return await resp(scope, receive, send)
 
         async def send_with(msg):  # noqa: ANN001
             if msg["type"] == "http.response.start":
@@ -126,6 +146,7 @@ class Guard:
             401: "open the URL the server printed (it carries ?t=<token>), or send Authorization: Bearer <token>",
             421: "use the address the server printed (127.0.0.1 or its LAN address, with the port)",
             403: "load the UI from the server's own address",
+            415: "send a JSON body with Content-Type: application/json (an empty object {} is fine)",
         }[status]
         resp = _err("serve", "usage", message, fix, status)
         await resp(scope, receive, send)
@@ -139,6 +160,8 @@ def build_app(cfg: Config) -> Starlette:
     root = Path(os.path.realpath(cfg.root))
     runs = cfg.runs or Runs(root)
     cfg.runs = runs
+    heavy = anyio.Semaphore(HEAVY_JOBS)  # ffmpeg work on GET (before / after, peaks): never more than this at once
+    sockets: dict[Path, int] = {}  # open event sockets per run folder
 
     def take_dir(take: str) -> Path:
         if not safe_name(take, spaces=True):
@@ -171,6 +194,13 @@ def build_app(cfg: Config) -> Starlette:
             return t, confine(t, "_rushes", prof)
         except Refused:
             raise _NotFound(f"run folder of {take}/{prof}") from None
+
+    def in_run(run: Path, rel: str, fix: str = "") -> Path:
+        """A file of the run folder, symlinks resolved: a link that leaves the run folder is 404, like a missing file."""
+        try:
+            return confine(run, rel)
+        except Refused:
+            raise _NotFound(rel, fix or "list takes with GET /api/takes") from None
 
     def rerun_cmd(take: str, prof: str) -> str:
         return f"rushes run {take} --profile {prof}"
@@ -212,6 +242,8 @@ def build_app(cfg: Config) -> Starlette:
 
     @handle("serve open")
     async def open_ep(request: Request) -> Response:
+        if not _loopback(request):  # nothing about the serve host's folders goes to another machine
+            return _err("serve open", "usage", "folders open only for a client on the serve host", "open the folder there", 403)
         take = request.path_params["take"]
         body = await _body(request)
         prof = profile_of(body.get("profile"))
@@ -225,15 +257,14 @@ def build_app(cfg: Config) -> Starlette:
             raise _NotFound(f"{take}/{prof}/{what}") from None
         if not target.is_dir():
             raise _NotFound(str(target), f"{rerun_cmd(take, prof)} (the folder is made by the first run)")
-        if not _loopback(request):
-            err = RushesError(
-                "usage",
-                f"the folder is on the serve host: {target}",
-                fix="copy the path; folders open only for a client on the same machine",
-                file=str(target),
-            )
-            return _json(envelope("serve open", False, {"path": str(target)}, err), 403)
-        launch_folder(target)
+        try:
+            launch_folder(target)
+        except FileNotFoundError as e:
+            raise RushesError(
+                "missing_tool",
+                f"no file manager opener ({e.filename or 'xdg-open'})",
+                fix="install xdg-utils, or open the path by hand",
+            ) from None
         return _ok("serve open", {"path": str(target)})
 
     @handle("status")
@@ -271,7 +302,7 @@ def build_app(cfg: Config) -> Starlette:
         ]
         for k in ("note", "sample"):
             if body.get(k) is not None:
-                argv += [f"--{k}", _text(body[k], k)]
+                argv.append(f"--{k}={_text(body[k], k)}")  # one token: a value starting with - stays a value
         return await cli(argv)
 
     @handle("feedback")
@@ -301,7 +332,14 @@ def build_app(cfg: Config) -> Starlette:
         for s in _list(body.get("set") or [], "set"):
             if "=" not in s or "\n" in s:
                 raise RushesError("usage", f"set entry {s!r} is not KEY=VALUE", fix='"set": ["cut.max_pause=0.6"]')
-            argv += ["--set", s]
+            key = s.split("=", 1)[0].strip()
+            if not is_safe_set_key(key):  # creative keys only: never network, credential, path or plugin keys
+                raise RushesError(
+                    "usage",
+                    f"{key} cannot be set over the API",
+                    fix="set it in the profile file, or run rushes run --set on the command line; the API takes the keys in rushes.setkeys.SAFE_SET_KEYS",
+                )
+            argv.append(f"--set={s}")
         if body.get("force"):
             argv.append("--force")
         if body.get("no_signoff"):
@@ -380,7 +418,7 @@ def build_app(cfg: Config) -> Starlette:
         take = request.path_params["take"]
         prof = profile_of(request.query_params.get("profile"))
         _, run = run_dir(take, prof)
-        p = run / "out" / "qa.json"
+        p = in_run(run, "out/qa.json", f"{rerun_cmd(take, prof)} --to qa")
         if not p.is_file():
             raise _NotFound("out/qa.json", f"{rerun_cmd(take, prof)} --to qa")
         return _ok("serve qa", json.loads(p.read_text()))
@@ -395,13 +433,15 @@ def build_app(cfg: Config) -> Starlette:
         if name == "peaks":
             n = _int(request.query_params.get("n"), 2000, 100, 20000, "n")
             try:
-                return _ok("serve data", await anyio.to_thread.run_sync(media.peaks, run, n, rerun_cmd(take, prof)))
+                async with heavy:
+                    doc = await anyio.to_thread.run_sync(media.peaks, run, n, rerun_cmd(take, prof))
+                return _ok("serve data", doc)
             except media.NotThere as e:
                 raise _NotFound(e.message, e.fix) from None
         rel = {"words": "work/words_out.json", "edl": "work/edl.json"}.get(name)
         if rel is None:
             raise _NotFound(f"data {name!r}", "use words, edl or peaks")
-        p = run / rel
+        p = in_run(run, rel, f"{rerun_cmd(take, prof)} --to cut")
         if not p.is_file():
             raise _NotFound(rel, f"{rerun_cmd(take, prof)} --to cut")
         return _ok("serve data", json.loads(p.read_text()))
@@ -422,13 +462,13 @@ def build_app(cfg: Config) -> Starlette:
     @handle("serve media")
     async def master_ep(request: Request) -> Response:
         take, prof, run = _media(request)
-        return _file(run / "out" / "master.mp4", "out/master.mp4", rerun_cmd(take, prof), request)
+        return _file(in_run(run, "out/master.mp4"), "out/master.mp4", rerun_cmd(take, prof), request)
 
     @handle("serve media")
     async def draft_ep(request: Request) -> Response:
         take, prof, run = _media(request)
         return _file(
-            run / "work" / "draft" / "draft.mp4",
+            in_run(run, "work/draft/draft.mp4"),
             "work/draft/draft.mp4",
             f"{rerun_cmd(take, prof)} --tier draft (R1: the draft tier)",
             request,
@@ -454,7 +494,7 @@ def build_app(cfg: Config) -> Starlette:
         if not safe_name(stage):
             raise _NotFound(f"live frame {stage!r}")
         return _file(
-            run / "work" / "live" / f"{stage}.jpg",
+            in_run(run, f"work/live/{stage}.jpg"),
             f"live frame of {stage}",
             "start a run; the long stages write one every second or two",
             request,
@@ -473,7 +513,8 @@ def build_app(cfg: Config) -> Starlette:
             raise RushesError("usage", f"view {view!r}", fix="view=side, before or after")
         h = _int(request.query_params.get("h"), 360, 120, 1080, "h")
         try:
-            png = await anyio.to_thread.run_sync(media.before_after, root, run, stage, at, view, h, rerun_cmd(take, prof))
+            async with heavy:
+                png = await anyio.to_thread.run_sync(media.before_after, root, run, stage, at, view, h, rerun_cmd(take, prof))
         except media.NotThere as e:
             raise _NotFound(e.message, e.fix) from None
         return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
@@ -488,6 +529,16 @@ def build_app(cfg: Config) -> Starlette:
         except (_NotFound, RushesError):
             await ws.close(code=1008)
             return
+        if sockets.get(run, 0) >= WS_PER_TAKE:
+            await ws.close(code=1013)  # try again later
+            return
+        sockets[run] = sockets.get(run, 0) + 1
+        try:
+            await _events_socket(ws, run)
+        finally:
+            sockets[run] -= 1
+
+    async def _events_socket(ws: WebSocket, run: Path) -> None:
         await ws.accept()
         path = run / "work" / "events.ndjson"
         async with anyio.create_task_group() as tg:
@@ -556,27 +607,43 @@ def build_app(cfg: Config) -> Starlette:
 async def _follow(ws: WebSocket, path: Path) -> None:
     """Send every complete line of ``path`` from the top, then follow it. A truncated or replaced file (a new run)
     is sent again from its top: the new run_start (seq 0) tells the client to reset."""
-    pos, head, buf = 0, b"", b""
+    pos, head, buf, skipping = 0, b"", b"", False
     while True:
         try:
+            if os.path.realpath(path) != str(path):  # a symlink (anywhere): not followed
+                raise FileNotFoundError(path)
             st = path.stat()
             with open(path, "rb") as f:
-                first = f.readline()
+                first = f.readline(WS_MAX_LINE)
                 if head and (st.st_size < pos or first != head):
-                    pos, head, buf = 0, b"", b""  # truncated by a new run: its run_start carries a new run id
+                    pos, head, buf, skipping = 0, b"", b"", False  # truncated by a new run: its run_start has a new run id
                 if not head and first.endswith(b"\n"):
                     head = first
                 f.seek(pos)
-                chunk = f.read()
+                chunk = f.read(WS_MAX_LINE)  # bounded per read; a backlog drains over the next polls
         except FileNotFoundError:
             chunk = b""
         if chunk:
             pos += len(chunk)
             *lines, buf = (buf + chunk).split(b"\n")
             for line in lines:
+                if skipping:  # the tail of a dropped runaway line
+                    skipping = False
+                    continue
                 if line.strip():
                     await ws.send_text(line.decode("utf-8", errors="replace"))
-        await anyio.sleep(FOLLOW_POLL_S)
+            if len(buf) > WS_MAX_LINE:
+                buf, skipping = b"", True  # a runaway partial line: dropped up to its newline
+        if len(chunk) < WS_MAX_LINE:
+            await anyio.sleep(FOLLOW_POLL_S)
+
+
+def _navigation(headers: dict[str, str]) -> bool:
+    """A browser page load (not a fetch, a <video> or an <img>)."""
+    mode = headers.get("sec-fetch-mode")
+    if mode is not None:
+        return mode == "navigate"
+    return "text/html" in headers.get("accept", "")
 
 
 def _loopback(request: Request) -> bool:
@@ -594,39 +661,50 @@ def launch_folder(path: Path) -> None:
     )  # noqa: S603
 
 
+def _inside(base: Path, *parts: str) -> Path | None:
+    """``confine`` for listings: the resolved path, or None when it leaves ``base`` (then it is left out)."""
+    try:
+        return confine(base, *parts)
+    except Refused:
+        return None
+
+
 def _takes(root: Path, runs: Runs) -> list[dict]:
     out = []
-    for d in sorted(root.iterdir()) if root.is_dir() else []:
-        if not d.is_dir() or not safe_name(d.name, spaces=True):
+    for entry in sorted(root.iterdir()) if root.is_dir() else []:
+        if not safe_name(entry.name, spaces=True):
             continue
-        try:
-            confine(root, d.name)
-        except Refused:
-            continue  # a symlink that leaves the root
-        media = sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXT | AUDIO_EXT)
+        d = _inside(root, entry.name)  # a take folder that is a symlink out of the root is not listed
+        if d is None or not d.is_dir():
+            continue
+        media = []
+        for p in sorted(d.iterdir()):
+            q = _inside(d, p.name) if p.suffix.lower() in VIDEO_EXT | AUDIO_EXT else None
+            if q is not None and q.is_file():  # a linked file outside the take is not probed or listed
+                media.append(p)
         videos = [p.name for p in media if p.suffix.lower() in VIDEO_EXT]
-        rr = d / "_rushes"
-        profiles = sorted(p.name for p in rr.iterdir() if p.is_dir() and safe_name(p.name)) if rr.is_dir() else []
+        rr = _inside(d, "_rushes")
+        names = sorted(p.name for p in rr.iterdir() if safe_name(p.name)) if rr is not None and rr.is_dir() else []
+        runs_dirs = {n: od for n in names if (od := _inside(rr, n)) is not None and od.is_dir()}
+        profiles = list(runs_dirs)
         if not videos and not profiles:
             continue
         rows = []
-        for prof in profiles:
-            od = rr / prof
-            st = _state(od)
-            live = runs.live_for(Path(os.path.realpath(od)))
+        for prof, od in runs_dirs.items():
+            live = runs.live_for(od)
             rows.append(
                 {
                     "profile": prof,
                     "outdir": str(od),
-                    "status": st,
-                    "master": (od / "out" / "master.mp4").is_file(),
-                    "draft": (od / "work" / "draft" / "draft.mp4").is_file(),
+                    "status": _state(od),
+                    "master": bool((f := _inside(od, "out/master.mp4")) and f.is_file()),
+                    "draft": bool((f := _inside(od, "work/draft/draft.mp4")) and f.is_file()),
                     "running": live.run_id if live else None,
                 }
             )
-        ingest = next((rr / p / "work" / "ingest.json" for p in profiles if (rr / p / "work" / "ingest.json").is_file()), None)
+        ingest = next((f for od in runs_dirs.values() if (f := _inside(od, "work/ingest.json")) and f.is_file()), None)
         srcs = _sources(media, ingest)
-        out.append({"take": d.name, "path": str(d), "videos": videos, "sources": srcs, "profiles": profiles, "runs": rows})
+        out.append({"take": entry.name, "path": str(d), "videos": videos, "sources": srcs, "profiles": profiles, "runs": rows})
     return out
 
 
@@ -697,8 +775,8 @@ def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
 
 
 def _state(od: Path) -> str:
-    p = od / "state.json"
-    if not p.is_file():
+    p = _inside(od, "state.json")
+    if p is None or not p.is_file():
         return "none"
     try:
         stages = json.loads(p.read_text()).get("stages", {})
@@ -706,7 +784,7 @@ def _state(od: Path) -> str:
         return "none"
     if any(v.get("status") == "failed" for v in stages.values()):
         return "failed"
-    return "done" if (od / "out" / "master.mp4").is_file() else "partial"
+    return "done" if (f := _inside(od, "out/master.mp4")) and f.is_file() else "partial"
 
 
 async def _body(request: Request) -> dict:

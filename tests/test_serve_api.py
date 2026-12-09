@@ -25,7 +25,7 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
 def make_client(root: Path, host: str = "127.0.0.1", client=("127.0.0.1", 50000), **kw) -> TestClient:
-    cfg = Config(root=root, token=TOKEN, hosts=allowed_hosts(host, PORT), **kw)
+    cfg = Config(root=root, token=TOKEN, hosts=allowed_hosts(host, PORT), port=PORT, **kw)
     hp = f"[{host}]:{PORT}" if ":" in host else f"{host}:{PORT}"
     return TestClient(build_app(cfg), base_url=f"http://{hp}", client=client)
 
@@ -71,11 +71,33 @@ def test_no_token_401(root):
 def test_token_by_header_query_and_cookie(root):
     c = make_client(root)
     assert c.get("/api/takes", headers=AUTH).status_code == 200
-    r = c.get(f"/?t={TOKEN}")
-    assert r.status_code == 200 and "rushes_t=" in r.headers["set-cookie"]
+    r = c.get(f"/api/takes?t={TOKEN}")  # a fetch (not a page load) with ?t= is answered and sets the cookie
+    assert r.status_code == 200 and f"rushes_t_{PORT}=" in r.headers["set-cookie"]
     assert "HttpOnly" in r.headers["set-cookie"] and "SameSite=Strict" in r.headers["set-cookie"]
     assert r.headers["referrer-policy"] == "no-referrer" and r.headers["x-content-type-options"] == "nosniff"
     assert c.get("/api/takes").status_code == 200  # the cookie now carries it
+
+
+def test_cookie_is_named_per_port(root):
+    c = make_client(root)
+    c.cookies.set("rushes_t", TOKEN)  # the unported name (or another port's) is not this server's cookie
+    c.cookies.set(f"rushes_t_{PORT + 1}", TOKEN)
+    assert c.get("/api/takes").status_code == 401
+
+
+def test_page_load_with_token_redirects_without_it(root):
+    c = make_client(root)
+    for headers in ({"Sec-Fetch-Mode": "navigate"}, {"Accept": "text/html,application/xhtml+xml"}):
+        c.cookies.clear()
+        r = c.get(f"/?t={TOKEN}&take=take1", headers=headers, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/?take=take1", headers
+        assert f"rushes_t_{PORT}={TOKEN}" in r.headers["set-cookie"] and r.headers["referrer-policy"] == "no-referrer"
+        assert c.get(r.headers["location"], headers=headers).status_code == 200
+    r = make_client(root).get(
+        f"/media/take1/talking-head/master?t={TOKEN}", headers={"Sec-Fetch-Mode": "no-cors"}, follow_redirects=False
+    )
+    assert r.status_code != 303  # a <video> request keeps ?t= as a fallback
+    assert make_client(root).get("/?t=wrong", headers={"Sec-Fetch-Mode": "navigate"}, follow_redirects=False).status_code == 401
 
 
 def test_bad_host_421(root):
@@ -94,10 +116,22 @@ def test_bad_origin_403(root):
     assert c.get("/api/takes", headers={**AUTH, "Origin": BASE}).status_code == 200
 
 
-def test_allowed_extra_origin_gets_cors(root):
-    c = make_client(root, allow_origins=("tauri://localhost",))
-    r = c.get("/api/takes", headers={**AUTH, "Origin": "tauri://localhost"})
-    assert r.status_code == 200 and r.headers["access-control-allow-origin"] == "tauri://localhost"
+def test_no_cors_for_any_other_origin(root):
+    c = make_client(root)
+    for o in ("tauri://localhost", "http://tauri.localhost"):
+        r = c.get("/api/takes", headers={**AUTH, "Origin": o})
+        assert r.status_code == 403 and "access-control-allow-origin" not in r.headers
+    r = c.options("/api/takes", headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "POST"})
+    assert r.status_code == 403 and "access-control-allow-origin" not in r.headers
+
+
+def test_post_needs_json_content_type(root):
+    c = make_client(root)
+    for ct in (None, "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"):
+        h = {**AUTH, **({"Content-Type": ct} if ct else {})}
+        r = c.post("/api/takes/take1/run", content=b"{}", headers=h)
+        assert r.status_code == 415, ct
+    assert c.post("/api/takes/take1/feedback", json={}, headers=AUTH).status_code == 501
 
 
 def test_lan_bind_hosts(root):
@@ -248,7 +282,7 @@ def test_feedback_501_with_fix(root):
         ("post", "/api/takes/take1/feedback"),
         ("post", "/api/takes/take1/feedback/apply"),
     ):
-        r = getattr(c, m)(path, headers=AUTH)
+        r = c.get(path, headers=AUTH) if m == "get" else c.post(path, json={}, headers=AUTH)
         assert r.status_code == 501 and r.json()["error"]["fix"], path
 
 
@@ -269,7 +303,7 @@ def test_run_body_validated(root):
     for body in ({"to": "nope"}, {"only": "cut"}, {"set": ["novalue"]}, {"tier": "x"}, {"profile": "../x"}):
         r = c.post("/api/takes/take1/run", json=body, headers=AUTH)
         assert r.status_code == 400, body
-    assert c.post("/api/takes/take1/run", content=b"[1]", headers=AUTH).status_code == 400
+    assert c.post("/api/takes/take1/run", content=b"[1]", headers={**AUTH, "Content-Type": "application/json"}).status_code == 400
     assert c.post("/api/takes/take1/rerun", json={"profile": "talking-head"}, headers=AUTH).status_code == 400
 
 
@@ -310,5 +344,94 @@ def test_open_folder(root, monkeypatch):
     assert c.post("/api/takes/..%2F..%2Fetc/open", json={"what": "take"}, headers=AUTH).status_code == 404
     lan = make_client(root, host="192.168.1.20", client=("192.168.1.30", 5000))
     r = lan.post("/api/takes/take1/open", json={"what": "out"}, headers=AUTH)
-    assert r.status_code == 403 and r.json()["error"]["file"] == str((run / "out").resolve())
+    assert r.status_code == 403 and str(run) not in r.text and r.json()["error"]["file"] is None  # nothing disclosed
+    r = lan.post("/api/takes/no-such-take/open", json={"what": "out"}, headers=AUTH)
+    assert r.status_code == 403  # the loopback check comes first: no probing of take names either
     assert len(opened) == 2
+
+    def missing(p):
+        raise FileNotFoundError(2, "No such file", "xdg-open")
+
+    monkeypatch.setattr(A, "launch_folder", missing)
+    r = c.post("/api/takes/take1/open", json={"what": "out"}, headers=AUTH)
+    assert r.status_code == 503 and r.json()["error"]["kind"] == "missing_tool"
+
+
+# ------------------------------------------------------------------------------------------------ fix round 1
+
+
+def test_set_keys_limited_to_the_safe_list(root):
+    """The llm exfiltration attack: --set llm.base_url + llm.api_key_env would send any server env var anywhere."""
+    c = make_client(root)
+    for bad in (
+        ["llm.base_url=http://evil.example", "llm.api_key_env=HOME"],
+        ['plugins.allow=["x"]'],
+        ["brand.logo=/etc/passwd"],
+        ['stages.skip=["qa"]'],
+    ):
+        r = c.post("/api/takes/take1/run", json={"set": bad}, headers=AUTH)
+        assert r.status_code == 400 and bad[0].split("=")[0] in r.json()["error"]["message"], bad
+        r = c.post("/api/takes/take1/rerun", json={"stage": "cut", "set": bad}, headers=AUTH)
+        assert r.status_code == 400, bad
+    assert c.get("/api/runs", headers=AUTH).json()["data"] == []  # nothing started
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_signoff_note_starting_with_a_dash_is_a_value(served):
+    c = make_client(served)
+    r = c.post("/api/takes/take/signoff/cut", json={"note": "--profile=evil", "sample": "-x"}, headers=AUTH)
+    assert r.status_code == 200, r.text
+    g = r.json()["data"]["groups"][0]
+    assert g["note"] == "--profile=evil" and g["sample"] == "-x"
+
+
+def _escape_links(root, tmp_path):
+    """Every file the API reads under a run folder, replaced by a symlink to a file outside the root."""
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "s.json").write_text('{"secret": true}')
+    (secret / "s.bin").write_bytes(b"SECRET")
+    run = root / "take1" / "_rushes" / "talking-head"
+    for rel, target in (
+        ("out/master.mp4", "s.bin"), ("work/draft/draft.mp4", "s.bin"), ("work/live/matte.jpg", "s.bin"),
+        ("out/qa.json", "s.json"), ("work/words_out.json", "s.json"), ("work/edl.json", "s.json"),
+        ("out/contact.jpg", "s.bin"), ("state.json", "s.json"),
+    ):  # fmt: skip
+        (run / rel).parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(secret / target, run / rel)
+    os.symlink(secret / "s.bin", root / "take1" / "linked.mp4")
+    return run
+
+
+def test_symlink_escape_refused_on_every_route(root, tmp_path):
+    _escape_links(root, tmp_path)
+    c = make_client(root)
+    for path in (
+        "/media/take1/talking-head/master",
+        "/media/take1/talking-head/draft",
+        "/media/take1/talking-head/live/matte.jpg",
+        "/media/take1/talking-head/preview/out/contact.jpg",
+        "/api/takes/take1/qa",
+        "/api/takes/take1/data/words",
+        "/api/takes/take1/data/edl",
+        "/api/takes/take1/data/peaks",
+        "/media/take1/talking-head/beforeafter/render?at=1",
+    ):
+        r = c.get(path, headers=AUTH)
+        assert r.status_code == 404, (path, r.status_code)
+        assert b"SECRET" not in r.content and b"secret" not in r.content, path
+    t = c.get("/api/takes", headers=AUTH).json()["data"][0]
+    assert "linked.mp4" not in t["videos"] and all(s["file"] != "linked.mp4" for s in t["sources"])
+    assert t["runs"][0]["master"] is False and t["runs"][0]["status"] == "none"
+
+
+def test_symlinked_run_folder_parts_refused(root, tmp_path):
+    """A link on a folder (work/ itself) is caught too: resolution covers every component."""
+    secret = tmp_path / "secretwork"
+    (secret / "live").mkdir(parents=True)
+    (secret / "live" / "x.jpg").write_bytes(b"SECRET")
+    run = root / "take1" / "_rushes" / "talking-head"
+    run.mkdir(parents=True)
+    os.symlink(secret, run / "work")
+    r = make_client(root).get("/media/take1/talking-head/live/x.jpg", headers=AUTH)
+    assert r.status_code == 404 and b"SECRET" not in r.content

@@ -141,7 +141,7 @@ def test_engine_run_reports_device(ctx_factory):
     ctx.stage = "matte"
 
     class M:
-        family, id, version, licence, isolation = "matte", "matte/fake", "1", "MIT", "inproc"
+        family, id, version, licence, isolation, terms = "matte", "matte/fake", "1", "MIT", "inproc", None
 
     b = BoundEngine.__new__(BoundEngine)
     b.engine, b.manifest = object(), M()

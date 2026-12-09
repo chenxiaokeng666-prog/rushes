@@ -112,6 +112,9 @@ def test_peaks_cached(served):
     m = cache.stat().st_mtime_ns
     assert c.get("/api/takes/take/data/peaks", params={"n": 500}, headers=AUTH).json()["data"] == d
     assert cache.stat().st_mtime_ns == m  # served from the cache
+    d100 = c.get("/api/takes/take/data/peaks", params={"n": 100}, headers=AUTH).json()["data"]
+    assert len(d100["peaks"]) == 100 and cache.stat().st_mtime_ns == m  # another n folds the cached base, no ffmpeg
+    assert min(lo for lo, _ in d100["peaks"]) == min(lo for lo, _ in d["peaks"])
     assert c.get("/api/takes/take/data/peaks", params={"n": 5}, headers=AUTH).status_code == 400
 
 
@@ -185,11 +188,29 @@ def test_draft_range_seeks_etag_and_cookie(obs_root):
     assert head.status_code == 200 and int(head.headers["content-length"]) == len(data) and head.content == b""
 
 
-def test_media_streams_from_disk():
-    """Media answers are FileResponse: read from disk in chunks, never loaded whole (a 2 GB source stays on disk)."""
-    import inspect
+def test_media_range_on_a_large_sparse_file(tmp_path):
+    """A 4 GiB master (sparse: no disk used) is served by Range from disk: the body is streamed in chunks and memory
+    stays flat, never the whole file."""
+    import tracemalloc
 
-    import rushes.serve.app as A
-
-    src = inspect.getsource(A)
-    assert "FileResponse(p" in src and ".read_bytes()" not in src
+    root = tmp_path / "root"
+    out = root / "take" / "_rushes" / "talking-head" / "out"
+    out.mkdir(parents=True)
+    (root / "take" / "take.mp4").write_bytes(b"\x00")
+    big = out / "master.mp4"
+    size = 4 << 30
+    with open(big, "wb") as f:
+        f.truncate(size)
+        f.seek(size - 4)
+        f.write(b"TAIL")
+    c = make_client(root)
+    tracemalloc.start()
+    r = c.get(f"{M}/master", headers={**AUTH, "Range": f"bytes={size - 4}-"})
+    assert r.status_code == 206 and r.content == b"TAIL" and r.headers["content-range"] == f"bytes {size - 4}-{size - 1}/{size}"
+    r = c.get(f"{M}/master", headers={**AUTH, "Range": "bytes=1000000000-1008388607"})  # 8 MiB from the middle
+    assert r.status_code == 206 and len(r.content) == 8 << 20
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 64 << 20, peak  # the response holds about one range, never the 4 GiB file
+    r = c.head(f"{M}/master", headers=AUTH)  # a full GET would stream the whole size; HEAD shows it is offered
+    assert r.status_code == 200 and int(r.headers["content-length"]) == size and r.headers["accept-ranges"] == "bytes"
