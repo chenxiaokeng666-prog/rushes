@@ -326,9 +326,10 @@ def test_review_without_a_master_is_a_usage_error(tmp_path, capsys):
 
 
 def test_contract_lists_review():
+    from rushes.cli import build_parser
     from rushes.contract import contract
 
-    c = contract()
+    c = contract(build_parser())
     assert "review" in c["commands"] and "--json" in c["commands"]["review"]["flags"]
 
 
