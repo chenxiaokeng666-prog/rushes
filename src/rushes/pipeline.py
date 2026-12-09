@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from .cache import RunLock, rush_hash, stage_key
+from .cache import RunLock, rush_hashes, stage_key
 from .contract import RushesError
 from .profiles import Profile
 from .util import fhash, jload, jsave, log, now, stderr_of
@@ -231,14 +231,10 @@ def _engine_fp(ctx: Ctx, st: Stage) -> str | None:
 def _input_fps(ctx: Ctx, paths: list[Path]) -> list[str]:
     """Rushes (files in the take folder, not written by a stage) are hashed in full; artifacts keep the cheap key."""
     memo = ctx.outdir.parent / "hashes.json"
-    out = []
-    for p in paths:
-        p = Path(p)
-        if p.is_file() and not p.is_relative_to(ctx.outdir):
-            out.append(f"{p.name}:{rush_hash(p, memo)}")
-        else:
-            out.append(fhash([p]))
-    return out
+    paths = [Path(p) for p in paths]
+    is_rush = [p.is_file() and not p.is_relative_to(ctx.outdir) for p in paths]
+    hashes = iter(rush_hashes([p for p, r in zip(paths, is_rush) if r], memo))
+    return [f"{p.name}:{next(hashes)}" if r else fhash([p]) for p, r in zip(paths, is_rush)]
 
 
 def cache_key(ctx: Ctx, st: Stage) -> str:

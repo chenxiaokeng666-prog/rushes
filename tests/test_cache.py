@@ -156,3 +156,63 @@ def test_old_state_schema_reruns_with_note(sample_take):
     ctx = Ctx(take=sample_take, outdir=outdir, profile=load("base", None, None, None))
     s = load_state(ctx)
     assert s["stages"] == {} and s["schema"] == 2 and s["notes"]
+
+
+def test_atomic_write_permissions(tmp_path):
+    import os
+
+    new = tmp_path / "n.json"
+    with atomic_write(new) as tmp:
+        tmp.write_text("1")
+    umask = os.umask(0)
+    os.umask(umask)
+    assert new.stat().st_mode & 0o777 == 0o666 & ~umask
+    old = tmp_path / "o.json"
+    old.write_text("x")
+    old.chmod(0o640)
+    with atomic_write(old) as tmp:
+        tmp.write_text("2")
+    assert old.stat().st_mode & 0o777 == 0o640
+
+
+def test_multi_hop_relative_import_and_third_party_excluded(tmp_path, monkeypatch):
+    pkg = tmp_path / "hoppkg"
+    (pkg / "sub").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("")
+    (pkg / "sub" / "__init__.py").write_text("")
+    (pkg / "leaf.py").write_text("V = 1\n")
+    (pkg / "mid.py").write_text("import json\nimport pytest\nfrom . import leaf\n")
+    (pkg / "sub" / "stage.py").write_text("from .. import mid\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    before = code_fingerprint("hoppkg.sub.stage")
+    (pkg / "leaf.py").write_text("V = 2\n")
+    assert code_fingerprint("hoppkg.sub.stage") != before
+    mods = set(cache.fingerprint_modules("hoppkg.sub.stage"))
+    assert {"hoppkg.sub.stage", "hoppkg.mid", "hoppkg.leaf"} <= mods
+    assert not {m for m in mods if not m.startswith("hoppkg")}
+
+
+def test_locked_error_names_holder_pid(tmp_path):
+    import os
+
+    with RunLock(tmp_path):
+        with pytest.raises(RushesError) as e:
+            RunLock(tmp_path).__enter__()
+    assert f"pid {os.getpid()}" in e.value.message
+    assert ".lock" not in e.value.fix
+
+
+def test_rush_hashes_reads_memo_once(tmp_path, monkeypatch):
+    fs = []
+    for i in range(3):
+        f = tmp_path / f"r{i}"
+        f.write_bytes(bytes([i]) * 10)
+        fs.append(f)
+    memo = tmp_path / "hashes.json"
+    writes = []
+    real = cache.atomic_write
+    monkeypatch.setattr(cache, "atomic_write", lambda p: (writes.append(p), real(p))[1])
+    hs = cache.rush_hashes(fs, memo)
+    assert len(set(hs)) == 3 and len(writes) == 1
+    cache.rush_hashes(fs, memo)
+    assert len(writes) == 1

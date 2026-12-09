@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import contextlib
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -16,6 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from .contract import RushesError
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+    import msvcrt
 
 _CHUNK = 1 << 20
 _SRC: dict[tuple[str, int, int], tuple[str, list[str]]] = {}  # (file, size, mtime_ns) -> (sha, imported modules)
@@ -55,8 +60,8 @@ def _read_source(path: Path, module: str) -> tuple[str, list[str]]:
     return _SRC[k]
 
 
-def code_fingerprint(module: str) -> str:
-    """sha of the module and every module of the same top-level package it imports, transitively."""
+def fingerprint_modules(module: str) -> dict[str, str]:
+    """module name -> source sha for ``module`` and every same-package module it imports, transitively."""
     root = module.split(".")[0]
     seen: dict[str, str] = {}
     todo = [module]
@@ -73,7 +78,12 @@ def code_fingerprint(module: str) -> str:
         parent = m.rpartition(".")[0]
         if parent:  # importing a.b.c runs a/__init__ and a/b/__init__
             todo.append(parent)
-    return hashlib.sha256(json.dumps(sorted(seen.items())).encode()).hexdigest()[:16]
+    return seen
+
+
+def code_fingerprint(module: str) -> str:
+    """sha of the module and every module of the same top-level package it imports, transitively."""
+    return hashlib.sha256(json.dumps(sorted(fingerprint_modules(module).items())).encode()).hexdigest()[:16]
 
 
 def _blake_file(path: Path) -> str:
@@ -84,26 +94,37 @@ def _blake_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def rush_hash(path: Path, memo: Path) -> str:
-    """blake2b-256 of the whole file, memoised in ``memo`` by (path, size, mtime_ns, inode)."""
-    path, memo = Path(path), Path(memo)
-    st = path.stat()
-    ident = [st.st_size, st.st_mtime_ns, st.st_ino]
+def rush_hashes(paths: list[Path], memo: Path) -> list[str]:
+    """Full-file hashes for ``paths``; the memo is read once and rewritten once, only if something changed."""
+    memo = Path(memo)
     table: dict[str, Any] = {}
     if memo.exists():
         try:
             table = json.loads(memo.read_text())
         except (OSError, ValueError):
             table = {}
-    hit = table.get(str(path.resolve()))
-    if hit and hit.get("id") == ident:
-        return hit["hash"]
-    digest = _blake_file(path)
-    table[str(path.resolve())] = {"id": ident, "hash": digest}
-    memo.parent.mkdir(parents=True, exist_ok=True)
-    with atomic_write(memo) as tmp:
-        tmp.write_text(json.dumps(table, indent=1))
-    return digest
+    out, dirty = [], False
+    for path in map(Path, paths):
+        st = path.stat()
+        ident = [st.st_size, st.st_mtime_ns, st.st_ino]
+        k = str(path.resolve())
+        hit = table.get(k)
+        if hit and hit.get("id") == ident:
+            out.append(hit["hash"])
+            continue
+        digest = _blake_file(path)
+        table[k] = {"id": ident, "hash": digest}
+        out.append(digest)
+        dirty = True
+    if dirty:
+        with atomic_write(memo) as tmp:
+            tmp.write_text(json.dumps(table, indent=1))
+    return out
+
+
+def rush_hash(path: Path, memo: Path) -> str:
+    """blake2b-256 of the whole file, memoised in ``memo`` by (path, size, mtime_ns, inode)."""
+    return rush_hashes([Path(path)], memo)[0]
 
 
 def stage_key(
@@ -127,9 +148,23 @@ def stage_key(
     return hashlib.sha256(json.dumps(blob, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+def _fsync_dir(d: Path) -> None:
+    if os.name != "posix":
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 @contextmanager
 def atomic_write(path: Path) -> Iterator[Path]:
-    """Yield a temp path next to ``path``; rename it into place only if the block finishes."""
+    """Yield a temp path next to ``path``; rename it into place only if the block finishes.
+
+    The result keeps the existing file's mode, or 0o666 & ~umask for a new one (mkstemp alone would make it 0600).
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -137,10 +172,18 @@ def atomic_write(path: Path) -> Iterator[Path]:
     tmp = Path(name)
     try:
         yield tmp
+        if path.exists():
+            mode = path.stat().st_mode & 0o7777
+        else:
+            umask = os.umask(0)
+            os.umask(umask)
+            mode = 0o666 & ~umask
         if tmp.is_file():
-            with open(tmp, "rb") as f:
+            os.chmod(tmp, mode)
+            with open(tmp, "r+b") as f:
                 os.fsync(f.fileno())
         os.replace(tmp, path)
+        _fsync_dir(path.parent)
     except BaseException:
         if tmp.is_dir():
             import shutil  # noqa: PLC0415
@@ -153,31 +196,47 @@ def atomic_write(path: Path) -> Iterator[Path]:
 
 
 class RunLock:
-    """Exclusive lock on ``<outdir>/.lock``; a second holder gets ``RushesError("locked")``."""
+    """Advisory exclusive lock on ``<outdir>/.lock``; a second holder gets ``RushesError("locked")``."""
 
     def __init__(self, outdir: Path):
         self.path = Path(outdir) / ".lock"
         self._fd: int | None = None
 
+    def _holder(self) -> str:
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(1)  # byte 0 is the Windows lock region
+                return f.read().decode(errors="replace").strip() or "unknown"
+        except OSError:
+            return "unknown"
+
     def __enter__(self) -> RunLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         except OSError:
             os.close(fd)
             raise RushesError(
                 "locked",
-                f"another rushes run holds {self.path}",
-                fix="wait for it to finish; if none is running, delete the .lock file in the run folder",
+                f"another rushes run (pid {self._holder()}) holds {self.path.parent}",
+                fix="wait for that run to finish; the lock frees itself when the process exits",
             ) from None
-        os.ftruncate(fd, 0)
+        os.ftruncate(fd, 1)
+        os.lseek(fd, 1, 0)
         os.write(fd, str(os.getpid()).encode())
         self._fd = fd
         return self
 
     def __exit__(self, *exc: object) -> None:
         if self._fd is not None:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            else:
+                os.lseek(self._fd, 0, 0)
+                msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
             os.close(self._fd)
             self._fd = None
