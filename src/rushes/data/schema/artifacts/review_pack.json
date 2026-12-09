@@ -1,0 +1,452 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.review_pack/1",
+  "title": "Review pack (work/draft/review.json)",
+  "description": "Every reviewable decision of an edit with a stable id (id scheme rushes.decision-id/1, see docs/reference/review-pack.md): kept pieces, removed sentences, chapters, caption cues, graphics and other overlays, with source and output times. Written by `rushes review-pack`; feedback refers to the ids.",
+  "type": "object",
+  "required": [
+    "schema",
+    "id_scheme",
+    "out_fps",
+    "runtime",
+    "counts",
+    "cuts",
+    "removed",
+    "chapters",
+    "captions",
+    "graphics",
+    "overlays",
+    "warnings"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.review_pack/1"
+    },
+    "id_scheme": {
+      "const": "rushes.decision-id/1"
+    },
+    "out_fps": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "runtime": {
+      "type": "number",
+      "minimum": 0
+    },
+    "source_duration": {
+      "type": "number",
+      "minimum": 0
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "cuts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "n",
+          "rush",
+          "src0",
+          "src1",
+          "out0",
+          "out1",
+          "f0",
+          "f1",
+          "frames",
+          "sids"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^cut:[0-9a-f]{7}(-[0-9]+)?$"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based position in output (or source) order; display only, never a reference"
+          },
+          "rush": {
+            "type": "string"
+          },
+          "src0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "src1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "out0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "out1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "f0": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "f1": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "frames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sids": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "removed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "n",
+          "sid",
+          "src0",
+          "src1",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^removed:[0-9a-f]{7}(-[0-9]+)?$"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based position in output (or source) order; display only, never a reference"
+          },
+          "sid": {
+            "type": "integer"
+          },
+          "src0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "src1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "chapters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "n",
+          "t",
+          "title"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^chapter:[0-9a-f]{7}(-[0-9]+)?$"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based position in output (or source) order; display only, never a reference"
+          },
+          "t": {
+            "type": "number",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "sid": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "captions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "n",
+          "t0",
+          "t1",
+          "src",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^caption:[0-9a-f]{7}(-[0-9]+)?$"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based position in output (or source) order; display only, never a reference"
+          },
+          "t0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "t1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "src": {
+            "type": "number",
+            "description": "take-time anchor (s): the source word the cue starts on"
+          },
+          "text": {
+            "type": "string"
+          },
+          "placement": {
+            "type": "object",
+            "properties": {
+              "baseline": {
+                "type": "number"
+              },
+              "style": {
+                "type": "string"
+              },
+              "box": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 4,
+                "maxItems": 4
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "graphics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "n",
+          "kind",
+          "template",
+          "params",
+          "out0",
+          "out1",
+          "f0",
+          "f1",
+          "src",
+          "ref"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^graphic:[a-z0-9-]+:[0-9a-f]{7}(-[0-9]+)?$"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based position in output (or source) order; display only, never a reference"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "template": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          },
+          "out0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "out1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "f0": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "f1": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "src": {
+            "type": "number"
+          },
+          "box": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "x",
+                  "y",
+                  "w",
+                  "h"
+                ],
+                "properties": {
+                  "x": {
+                    "type": "number"
+                  },
+                  "y": {
+                    "type": "number"
+                  },
+                  "w": {
+                    "type": "number"
+                  },
+                  "h": {
+                    "type": "number"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ref": {
+            "type": "string",
+            "description": "the graphics stage's own id (gfx-NNN-kind): positional, for finding the clip"
+          },
+          "clip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "overlays": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "n",
+          "kind",
+          "owner",
+          "out0",
+          "out1",
+          "src0",
+          "src1",
+          "box",
+          "ref"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^overlay:[A-Za-z0-9_-]+:[0-9a-f]{7}(-[0-9]+)?$"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based position in output (or source) order; display only, never a reference"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "out0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "out1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "src0": {
+            "type": "number"
+          },
+          "src1": {
+            "type": "number"
+          },
+          "box": {
+            "type": "object"
+          },
+          "ref": {
+            "type": "string",
+            "description": "the owning stage's overlay id (work/overlays/<owner>.json)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "run-folder files the pack was derived from"
+    },
+    "missing": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "optional inputs that were absent, with what that leaves out"
+    },
+    "links": {
+      "type": "object",
+      "properties": {
+        "draft": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "review": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
