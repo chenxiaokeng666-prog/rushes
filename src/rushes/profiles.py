@@ -327,3 +327,50 @@ def known_keys() -> set[str]:
         ks |= {f"{sec}.{k}" for k in keys}
     ks |= {f"brand_values.{k}" for k in BRAND}
     return ks
+
+
+def with_take_values(prof: Profile, values: dict[str, Any], where: str) -> Profile:
+    """``prof`` with per-take values (edits.json ``profile``: ``{"<dotted key>": value}``) layered last, after
+    ``--set``. Each key must be a known profile key, and a value must not add a validation error the profile did not
+    already have. Returns a new Profile (``prof`` is unchanged). A bad key or value is a usage error naming ``where``."""
+    from .contract import RushesError  # noqa: PLC0415
+    from .setkeys import is_safe_set_key  # noqa: PLC0415
+
+    if not values:
+        return prof
+    known = known_keys()
+    for k in values:
+        if k not in known:
+            hint = difflib.get_close_matches(k, sorted(known), n=1)
+            raise RushesError(
+                "usage",
+                f"{where}: profile: unknown key '{k}'",
+                fix=f"in {where} profile: " + (f"did you mean '{hint[0]}'?" if hint else "see docs/profile-reference.md"),
+                file=where,
+            )
+        if not is_safe_set_key(k):
+            raise RushesError(
+                "usage",
+                f"{where}: profile: '{k}' cannot be set per take",
+                fix=f"remove '{k}' from {where} profile; set it in the profile or with --set (a take may set only "
+                "creative and quality keys: rushes.setkeys.SAFE_SET_KEYS)",
+                file=where,
+            )
+    for k in values:
+        if prof.source.get(k) == "--set":
+            from .util import log  # noqa: PLC0415
+
+            log(f"warning: {where} profile sets {k}, overriding --set {k}={prof.values.get(k)!r}")
+    flat = {**prof.values, **copy.deepcopy(values)}
+    source = {**prof.source, **dict.fromkeys(values, where)}
+    out = Profile(name=prof.name, path=prof.path, values=flat, source=source, chain=list(prof.chain), platforms=prof.platforms)
+    before = set(validate(prof))
+    new = [e for e in validate(out) if e not in before]
+    if new:
+        raise RushesError(
+            "usage",
+            f"{where}: profile: " + "; ".join(new),
+            fix=f"fix the value(s) in {where} profile (keys and types: docs/profile-reference.md)",
+            file=where,
+        )
+    return out
