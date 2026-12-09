@@ -173,27 +173,36 @@ def enforced(ctx: Ctx) -> bool:
     return bool(ctx.p("review.signoff", False))
 
 
-def gate(ctx: Ctx) -> RushesError | None:
-    """Why the render may not start, or None: enforcement off (``review.signoff``), overridden (``--no-signoff``), or
-    all three signed for the current stage keys."""
-    if not enforced(ctx) or getattr(ctx, "no_signoff", False):
-        return None
+def holding(ctx: Ctx) -> list[dict]:
+    """The sign-offs that are not signed for the current stage keys (enforcement and ``--no-signoff`` aside)."""
     from .pipeline import load_state  # noqa: PLC0415
 
     rows = group_status(load(ctx.outdir), fingerprints(load_state(ctx)["stages"]))
-    bad = [r for r in rows if r["state"] != "signed"]
-    if not bad:
-        return None
-    parts = [
+    return [r for r in rows if r["state"] != "signed"]
+
+
+def describe(bad: list[dict]) -> str:
+    """``look (not signed); package (stale: captions changed)``."""
+    return "; ".join(
         r["group"] + (" (not signed)" if r["state"] == "unsigned" else f" (stale: {', '.join(r['changed'])} changed)")
         for r in bad
-    ]
+    )
+
+
+def gate(ctx: Ctx, *, override: bool = True) -> RushesError | None:
+    """Why the render may not start, or None: enforcement off (``review.signoff``), overridden (``--no-signoff``, unless
+    ``override=False``), or all three signed for the current stage keys."""
+    if not enforced(ctx) or (override and getattr(ctx, "no_signoff", False)):
+        return None
+    bad = holding(ctx)
+    if not bad:
+        return None
     first = bad[0]["group"]
     at = where(ctx)
     return RushesError(
         "gate_failed",
         f"review.signoff is on and the final render needs cut, look and package signed for the current stage keys: "
-        f"{'; '.join(parts)}",
+        f"{describe(bad)}",
         stage=GATED_STAGE,
         fix=f"review, then `rushes signoff {first} {at}` (see `rushes signoff status {at}`), or pass --no-signoff",
     )

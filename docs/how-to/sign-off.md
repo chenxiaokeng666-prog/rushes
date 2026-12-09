@@ -28,8 +28,11 @@ rushes run my-take --profile talking-head                  # the render starts
 ```
 
 Run `rushes run` straight away instead and it stops at the render with `gate_failed` (exit 1); the message names
-each sign-off that is missing or stale and the fix names the next command. `rushes run --no-signoff` renders anyway
-and writes a note in `state.json`.
+each sign-off that is missing or stale and the fix names the next command. The render is then `held` in
+`rushes status`: it keeps the stage key of the master already on disk (if any), so nothing about that master is
+forgotten, but `rushes publish` refuses while the render is held, because the current inputs no longer match it.
+`rushes run --no-signoff` renders anyway and writes a note in `state.json` saying whether the gate would have held the
+render, and why.
 
 `rushes signoff status my-take --profile talking-head` shows where you are:
 

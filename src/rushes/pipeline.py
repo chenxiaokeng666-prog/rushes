@@ -475,18 +475,28 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
 
 def _signoff_gate(ctx: Ctx) -> bool:
     """The render is about to run: with ``review.signoff`` on it needs cut, look and package signed for the current
-    stage keys (``rushes.signoff``), unless ``--no-signoff``. A refusal is recorded as the render's failure."""
+    stage keys (``rushes.signoff``), unless ``--no-signoff`` (noted, with what the gate would have said). A refusal
+    marks the render ``held`` and keeps its recorded key: the master on disk is still the one that key made."""
     from . import signoff  # noqa: PLC0415
 
-    if ctx.no_signoff and signoff.enforced(ctx):
+    if not signoff.enforced(ctx):
+        return True
+    if ctx.no_signoff:
+        bad = signoff.holding(ctx)
+        said = (
+            f"the gate would have held it: {signoff.describe(bad)}"
+            if bad
+            else "all three signed, the gate would not have held it"
+        )
         st = load_state(ctx)
-        st["notes"].append(f"{now()} render: started without sign-off (--no-signoff)")
+        st["notes"].append(f"{now()} render: started with --no-signoff; {said}")
         write_artifact(state_path(ctx), "state", st)
-        log("render: review.signoff is on; --no-signoff given, rendering without sign-off")
+        log(f"render: --no-signoff; {said}")
+        return True
     err = signoff.gate(ctx)
     if err is None:
         return True
-    mark(ctx, "render", "failed", key=None, error=err.message, kind=err.kind, fix=err.fix)
+    mark(ctx, "render", "held", error=err.message, kind=err.kind, fix=err.fix)
     log(f"render: held: {err.message}")
     return False
 

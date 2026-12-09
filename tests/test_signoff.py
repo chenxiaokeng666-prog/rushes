@@ -183,7 +183,9 @@ def test_gate_refuses_render_with_fix(tmp_path, monkeypatch):
     ok, calls, st = _gated_run(tmp_path, monkeypatch, "review.signoff=true", sign=("cut",))
     assert not ok and calls == []
     r = st["stages"]["render"]
-    assert r["status"] == "failed" and r["kind"] == "gate_failed"
+    assert r["status"] == "held" and r["kind"] == "gate_failed"
+    assert r["key"] == "k-render", "a held render keeps the key of the master on disk"
+    assert st["history"][-1]["stage"] == "render" and st["history"][-1]["status"] == "held"
     assert "look (not signed)" in r["error"] and "package (not signed)" in r["error"] and "cut (" not in r["error"]
     assert "rushes signoff look" in r["fix"] and "--no-signoff" in r["fix"]
 
@@ -213,9 +215,22 @@ def test_gate_names_the_stale_group_and_stage(tmp_path, monkeypatch):
 
 
 def test_no_signoff_overrides_and_notes(tmp_path, monkeypatch):
-    ok, calls, st = _gated_run(tmp_path, monkeypatch, "review.signoff=true", no_signoff=True)
+    ok, calls, st = _gated_run(tmp_path, monkeypatch, "review.signoff=true", sign=("cut",), no_signoff=True)
     assert ok and calls == ["render"]
-    assert any("--no-signoff" in n for n in st["notes"])
+    notes = [n for n in st["notes"] if "--no-signoff" in n]
+    assert len(notes) == 1
+    assert "the gate would have held it: look (not signed); package (not signed)" in notes[0]
+
+
+def test_no_signoff_note_when_the_gate_would_not_have_held(tmp_path, monkeypatch):
+    ok, calls, st = _gated_run(tmp_path, monkeypatch, "review.signoff=true", sign=signoff.ORDER, no_signoff=True)
+    assert ok and calls == ["render"]
+    assert any("--no-signoff" in n and "all three signed, the gate would not have held it" in n for n in st["notes"])
+
+
+def test_no_signoff_without_enforcement_writes_no_note(tmp_path, monkeypatch):
+    ok, _, st = _gated_run(tmp_path, monkeypatch, no_signoff=True)
+    assert ok and not any("--no-signoff" in n for n in st["notes"])
 
 
 # ------------------------------------------------------------------------------------------------- the CLI
@@ -281,6 +296,9 @@ def test_run_cli_refuses_then_renders_once_signed(tmp_path, monkeypatch, capsys)
     env = _env(capsys)
     assert env["ok"] is False and env["error"]["kind"] == "gate_failed" and env["error"]["stage"] == "render"
     assert f"rushes signoff cut {take} --profile talking-head --out {out}" in env["error"]["fix"]
+    assert env["data"]["stages"]["render"] == "held"
+    assert main(["status", str(take), "--out", str(out)]) == 0
+    assert any(line.split()[:2] == ["render", "held"] for line in capsys.readouterr().out.splitlines())
     assert main([*run, "--no-signoff"]) == 0
     assert _env(capsys)["ok"] is True
     for g in signoff.ORDER:
