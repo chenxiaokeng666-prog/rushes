@@ -2194,13 +2194,27 @@ models:
   name: Video Depth Anything Small (PyTorch weights)
   licence: Apache-2.0
   tier: core
-  used_by: bokeh depth
+  used_by: reference only (the depth/vda-small engine runs the ONNX export, video-depth-anything-small-onnx)
   files:
   - name: video_depth_anything_vits.pth
     url: https://huggingface.co/depth-anything/Video-Depth-Anything-Small/resolve/256875362cff76724b920335dfb4b29dd611f66e/video_depth_anything_vits.pth
     sha256: 13379300b739e659f076a59d52e9801bd8d38c541a7e71f73bbca4dcfb013609
     size: 116440756
   notes: Upstream publishes no ONNX; PyTorch only. Base and Large are CC-BY-NC-4.0 and are not registered. URL pinned to an HF commit.
+- id: video-depth-anything-small-onnx
+  name: Video Depth Anything Small ONNX (community export of the upstream Small checkpoint, dynamic size, fp32)
+  licence: Apache-2.0
+  tier: core
+  used_by: bokeh depth (depth/vda-small engine)
+  files:
+  - name: video-depth-anything-small-dynamic-fp32.onnx
+    url: https://huggingface.co/looplj/video-depth-anything-small-onnx/resolve/ff810849333df46d37ea18a885fc11689661fe96/video-depth-anything-small-dynamic-fp32.onnx
+    sha256: eb5926ad36741e911c43cb010cc2f74604aa524744feeaf57979c178ede4bb99
+    size: 116528885
+  notes: Format conversion of depth-anything/Video-Depth-Anything-Small (upstream checkpoint sha256 13379300b739...,
+    Apache-2.0; LICENSE and NOTICE kept in the export repo), not an upstream release; upstream publishes PyTorch weights
+    only. Input [1, 32, 3, H, W] (H, W multiples of 14), output [1, 32, H, W] relative disparity. URL pinned to an HF
+    commit. Base and Large stay unregistered (CC-BY-NC-4.0).
 - id: depth-anything-v2-small
   name: Depth Anything V2 Small ONNX (onnx-community export)
   licence: Apache-2.0
