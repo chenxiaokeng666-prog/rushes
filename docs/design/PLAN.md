@@ -647,6 +647,10 @@ helper refuses an input with a detected face).
 
 #### Task V13: non-commercial matting plugin package (gated on open decision 4)
 
+**Blocked (2026-12-09):** open decision 4 (DESIGN.md section 18) is not decided. V13 is skipped in the v0.2 run;
+the matting benchmark lists matanyone2 as "not run". Unblock: the maintainer decides decision 4, then this task runs
+as written.
+
 **Files:** create `plugins/rushes-matanyone2/` (own `pyproject.toml`, Apache-2.0 wrapper code, README with the model's
 licence terms, `rushes-engine-matanyone2` entry point implementing the subprocess protocol: SAM 3 first-frame mask or a
 user mask, MatAnyone 2 at `max_size` 1080, alpha out); `tests/plugins/test_matanyone2_protocol.py` (protocol only,
