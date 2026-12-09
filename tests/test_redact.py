@@ -12,6 +12,7 @@ import pytest
 
 from rushes import redact as R
 from rushes.artifacts import read_artifact, write_artifact
+from rushes.contract import RushesError
 from rushes.pipeline import StageFailed
 from rushes.stages import scan as scan_mod
 from rushes.timeline import frame_pieces
@@ -98,7 +99,9 @@ def test_ocr_hit_becomes_blur_box(ocr_ctx):
     assert min(x["t0"] for x in boxes) == pytest.approx(0.0)
     res = read_artifact(ocr_ctx.w("scan.json"), "scan")
     assert res["review"] == []  # blurred, so the run no longer fails
-    assert res["redacted"] and "ABCDEFGHIJKLMNOP" not in json.dumps(res)  # listed, masked, never the secret
+    assert res["redacted"][0]["masked"] == "[masked]" and "ABCDEFGHIJKLMNOP" not in json.dumps(
+        res
+    )  # listed, masked, never the secret
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
@@ -114,12 +117,117 @@ def test_hit_spanning_a_cut_is_split_per_piece():
     assert R.to_output_windows(ps, 4.2, 5.8) == []  # wholly in the cut part
 
 
-def test_fit_mapping_pad_and_crop():
-    full = {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
-    pad = R.map_box_fit(full, 1920, 1080, 1080, 1920, "pad")  # 16:9 into 9:16: letterboxed
-    assert pad["x"] == 0 and pad["w"] == 1 and pad["h"] == pytest.approx(1080 * (1080 / 1920) / 1920)
-    crop = R.map_box_fit({"x": 0.0, "y": 0.0, "w": 0.1, "h": 0.1}, 1920, 1080, 1080, 1920, "crop")
-    assert crop is None  # cropped away on the left edge of a vertical crop
+def test_unknown_source_size_fails_closed():
+    with pytest.raises(RushesError):
+        R.as_windows([{"t0": 0.0, "t1": 1.0, "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}], 0, 0)
+
+
+def test_box_at_the_frame_edge_stays_inside():
+    for box in (
+        {"x": 0.99, "y": 0.99, "w": 0.01, "h": 0.01},
+        {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0},
+        {"x": 1.0, "y": 1.0, "w": 0.0, "h": 0.0},
+    ):
+        x, y, w, h = R.pixel_box(box, 1921, 1081)
+        assert x >= 0 and y >= 0 and x + w <= 1920 and y + h <= 1080 and w >= 2 and h >= 2
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"rush": "main", "t0": 1, "t1": 2, "x": 0.1, "y": 0.1, "w": 0.2},
+        {"rush": "main", "t0": 2, "t1": 1, "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2},
+        {"rush": "main", "t0": 1, "t1": 2, "x": 0.9, "y": 0.1, "w": 0.3, "h": 0.2},
+        {"rush": "main", "t0": "a", "t1": 2, "x": 0, "y": 0, "w": 0.1, "h": 0.1},
+    ],
+)
+def test_bad_manual_box_is_a_stage_failure_with_a_fix(ctx_factory, tmp_path, entry):
+    ctx = ctx_factory(**{"scan.redact": True})
+    make_scan_inputs(ctx, src=str(tmp_path / "main.mkv"))
+    (ctx.take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "redact": [entry]}))
+    try:
+        scan_mod.scan(ctx)
+    except StageFailed as e:
+        assert e.fix and "redact" in e.message
+    except RushesError:
+        pass  # the edits schema itself refused it, also a usage error with a fix
+    else:
+        raise AssertionError("a bad redact entry must fail")
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_cut_policy_maps_redactions_through_the_rewritten_edl(ocr_ctx, monkeypatch):
+    """on_hit=cut: build_edl rewrites edl.json; the blur windows follow the new output times."""
+    from rushes.stages import cut as cut_mod
+
+    ocr_ctx.profile.values["scan.on_hit"] = "cut"
+    write_artifact(ocr_ctx.w("sentences.json"), "sentences", [{"id": 1, "t0": 1.0, "t1": 2.0, "text": f"the key is {FAKE_KEY}"}])
+
+    def fake_build_edl(ctx, extra_cut=None):  # the first piece (source 1-4) goes: only 6-8 remains, at output 0-2
+        edl = read_artifact(ctx.w("edl.json"), "edl")
+        ps = frame_pieces([(6.0, 8.0)], 30.0)
+        edl["pieces"] = [
+            {"rush": "main", "src0": p.src0, "src1": p.src1, "out0": p.out0, "out1": p.out1, "f0": p.f0, "f1": p.f1} for p in ps
+        ]
+        edl["runtime"] = 2.0
+        write_artifact(ctx.w("edl.json"), "edl", edl)
+        return edl
+
+    monkeypatch.setattr(cut_mod, "build_edl", fake_build_edl)
+    scan_mod.scan(ocr_ctx)
+    boxes = read_artifact(ocr_ctx.w("redact.json"), "redact")["boxes"]
+    assert [(b["t0"], b["t1"]) for b in boxes] == [(0.0, 2.0)]  # the old EDL would have put it at 3-5
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_blur_fit_background_is_blurred_too(tmp_path):
+    """fit=blur: the blurred-fill background is made from the source, so the redaction must be in it as well."""
+    from rushes.hardware import mezzanine_encoder
+    from rushes.render.compose import Source, WindowSources, compose_window
+    from rushes.render.windows import split_windows
+
+    src = tmp_path / "main.mkv"
+    textured_clip(src, seconds=1)
+    full = {"t0": 0.0, "t1": 1.0, "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
+    out = {}
+    for name, boxes in (("plain", []), ("blur", [full])):
+        pseudo = R.as_windows(boxes, W, H)
+        (w,) = split_windows(1.0, 30, pseudo)
+        S = WindowSources(
+            30.0,
+            "30",
+            180,
+            320,
+            "yuv420p",
+            [(0, Source(str(src), 0, 30))],
+            {},
+            fit="blur",
+            redact={o["id"]: o for o in pseudo},
+            src_size=(W, H),
+        )
+        compose_window(w, S, None, mezzanine_encoder("ffv1", "yuv420p"), tmp_path / f"{name}.mkv")
+        raw = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(tmp_path / f"{name}.mkv"),
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ],
+            capture_output=True,
+            check=True,
+        ).stdout
+        out[name] = np.frombuffer(raw, np.uint8).reshape(320, 180)
+    # the background strips (top and bottom of the 9:16 frame) differ once the source was blurred first
+    assert lap_var(out["blur"][:40]) <= lap_var(out["plain"][:40])
+    assert lap_var(out["blur"][140:180]) < 0.2 * lap_var(out["plain"][140:180])  # the foreground itself
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
@@ -142,10 +250,12 @@ def test_manual_redact_box_applied(ctx_factory, tmp_path):
     from rushes.render.compose import Source, WindowSources, compose_window
     from rushes.render.windows import split_windows
 
-    pseudo = R.as_windows([b], W, H, W, H, "pad")
+    pseudo = R.as_windows([b], W, H)
     ws = split_windows(2.0, 30, pseudo)
     assert [(w.f0, w.f1, len(w.overlays)) for w in ws] == [(0, 15, 0), (15, 45, 1), (45, 60, 0)]
-    S = WindowSources(30.0, "30", W, H, "yuv420p", [(0, Source(str(src), 15, 60))], {}, redact={o["id"]: o for o in pseudo})
+    S = WindowSources(
+        30.0, "30", W, H, "yuv420p", [(0, Source(str(src), 15, 60))], {}, redact={o["id"]: o for o in pseudo}, src_size=(W, H)
+    )
     enc = mezzanine_encoder("ffv1", "yuv420p")
     got = []
     for i, w in enumerate(ws):
@@ -171,9 +281,11 @@ def test_blurred_region_loses_detail(tmp_path):
     src = tmp_path / "main.mkv"
     textured_clip(src, seconds=1)
     box = {"x": 100 / W, "y": 60 / H, "w": 120 / W, "h": 40 / H}
-    pseudo = R.as_windows([{"t0": 0.0, "t1": 1.0, **box}], W, H, W, H, "pad")
+    pseudo = R.as_windows([{"t0": 0.0, "t1": 1.0, **box}], W, H)
     (w,) = split_windows(1.0, 30, pseudo)
-    S = WindowSources(30.0, "30", W, H, "yuv420p", [(0, Source(str(src), 0, 30))], {}, redact={o["id"]: o for o in pseudo})
+    S = WindowSources(
+        30.0, "30", W, H, "yuv420p", [(0, Source(str(src), 0, 30))], {}, redact={o["id"]: o for o in pseudo}, src_size=(W, H)
+    )
     dst = tmp_path / "w.mkv"
     compose_window(w, S, None, mezzanine_encoder("ffv1", "yuv420p"), dst)
     raw = lambda f: np.frombuffer(  # noqa: E731
@@ -249,3 +361,41 @@ def test_sample_take_master_is_blurred_by_edits_redact(sample_run):
     assert boxes and boxes[0]["t0"] == pytest.approx(p["out0"] + 1.0)
     assert lap_var(frame(p["out0"] + 2.0)[10:60, 10:200]) <= 0.1 * max(before, 1e-9)
     assert before > 5.0, before  # the region really had detail
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_shorts_are_blurred_too(sample_run):
+    """A redact box over the whole frame for the whole take: the short's picture (above its captions) is smooth."""
+    from rushes.cli import main
+
+    take, out = sample_run.take, sample_run.out
+    short = out / "out" / "short_1.mp4"
+
+    def top(path: Path) -> float:
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", "1.0", "-i", str(path), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        fr = np.frombuffer(raw, np.uint8)
+        h = fr.size // 1080 if fr.size % 1080 == 0 else 0
+        return lap_var(fr.reshape(h, 1080)[: h // 2])  # the top half: no captions there
+
+    before = top(short)
+    (take / "edits.json").write_text(
+        json.dumps({"redact": [{"rush": "main", "t0": 0.0, "t1": 600.0, "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}]})
+    )
+    args = [
+        "run",
+        str(take),
+        "--profile",
+        "talking-head",
+        "--hardware",
+        "cpu",
+        "--set",
+        "render.width=640",
+        "--set",
+        "render.height=360",
+    ]
+    assert main([*args, "--out", str(out), "--json"]) == 0
+    assert before > 1.0 and top(short) <= 0.1 * before

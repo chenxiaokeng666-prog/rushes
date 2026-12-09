@@ -45,7 +45,7 @@ The whole `[scan]` section.
 - `work/scan.json`: `{enabled, policy, hits, review}`. Each hit has a kind (`secret`, `pii`, `word`), the rule name, the matched text, and the sentence id or source time.
 - With `on_hit = "cut"` the stage rewrites `work/edl.json` without the hit sentences.
 - `work/redact.json`: `{boxes: [{rush, t0, t1, x, y, w, h, origin}]}`. Boxes are normalised to the source frame; `t0`/`t1` are **output** seconds (source time mapped through the EDL, so a hit that spans a cut becomes one box per kept piece). `origin` is `ocr` or `edits`. OCR boxes are padded by `scan.redact_pad`; boxes from `edits.json` are used as given.
-- `work/scan.json` also has `redacted`: the blurred hits with their rule and a masked match (`[20 chars masked]`); the secret text is not written for them. `qa` lists them under `info.redactions`.
+- `work/scan.json` also has `redacted`: the blurred hits with their rule and a masked match (the fixed placeholder `[masked]`: neither text nor length); the secret text is not written for them. `qa` lists them under `info.redactions`.
 - `work/scan_frames/` holds the frames used for OCR.
 
 `qa` fails the `scan_clean` gate when `review` is not empty. Matched secrets are written to `work/scan.json`, so treat the work folder as sensitive.
@@ -60,7 +60,7 @@ Add `redact` to `edits.json` (source seconds, normalised box). They are blurred 
 
 Only the main rush is blurred (`rush` is `main`, `primary` or the file name); boxes for other rushes are skipped with a note. v1 and v2 edits files both load.
 
-The render blurs each box per window (see [render](render.md)): the region is shrunk 24 times, scaled back up and Gaussian-blurred, after the picture plan and graphics and before the captions, so captions stay the last burned layer. Boxes are mapped through `picture.fit` (pad, crop, blur) to the output frame. Redaction boxes are not entries in the overlay manifest: captions may sit over a blurred region.
+The render blurs each box per window (see [render](render.md)): the region is shrunk 24 times, scaled back up and Gaussian-blurred, on the source picture before the picture plan and the fit (so pad, crop and the blurred-fill background all carry it), and so before graphics and captions: captions stay the last burned layer. Shorts apply the same boxes on their own frames, before their captions. Redaction boxes are not entries in the overlay manifest: captions may sit over a blurred region.
 
 Limits: on-screen redaction needs `scan.ocr = true`; a secret spoken in the transcript is not blurrable and still follows `scan.on_hit`. A secret split over two OCR lines has no box and still fails.
 

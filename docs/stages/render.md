@@ -23,7 +23,7 @@ frames, so the master always has `sum(f1 - f0) = round(runtime x fps)` frames (c
   (`range_cache.piece_range(p, out_fps, out_fps, offset)` through `media.cfr_filter(out_fps)`, so a 25 fps camera in a
   30 fps edit is converted once, at that decode). `rushes.mezzanine.write_piece` never converts: another rate or count
   is `gate_failed`, and render checks every piece's count again. The output is split into windows wherever the set of active overlays changes. Each window reads
-  its pieces through the picture plan, adds the camera picture-in-picture, blurs the redaction boxes of `work/redact.json` active in the window (24x down, up, Gaussian; windows also split where a box starts or ends), composites only its own overlays bottom to
+  its pieces through the picture plan, adds the camera picture-in-picture, blurs the redaction boxes of `work/redact.json` active in the window on each source piece before the picture plan and fit (24x down, up, Gaussian; windows also split where a box starts or ends), composites only its own overlays bottom to
   top (each shifted so its own frame 0 lands on its start), burns the captions last in output time, and is written as
   a lossless FFV1 part (always FFV1; `render.mezzanine` only sets what the pixel stages write). Intro and outro clips
   are conformed to FFV1 parts at the head and tail (plan size, exact rate, the master's colour) and their audio is

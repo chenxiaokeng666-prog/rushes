@@ -142,9 +142,8 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
     rd = ctx.w(RENDER_DIR)
     for old in [*rd.glob("window_*"), *rd.glob("intro*"), *rd.glob("outro*"), *rd.glob("joined*"), *rd.glob("audio*")]:
         old.unlink()
-    blur = redact_mod.as_windows(
-        redact_mod.load(ctx), int(ing.get("width") or 0), int(ing.get("height") or 0), sources.width, sources.height, sources.fit
-    )
+    sources.src_size = (int(ing.get("width") or 0), int(ing.get("height") or 0))
+    blur = redact_mod.as_windows(redact_mod.load(ctx), *sources.src_size)
     sources.redact = {str(o["id"]): o for o in blur}
     windows = split_windows(float(edl["runtime"]), fps, [*overlays, *blur])
     windows = limit_runs(windows, [p.f0 for p in pieces], fps, int(MAX_RUNS))  # bounded decoders per window

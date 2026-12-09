@@ -145,14 +145,31 @@ def ocr_frames(ctx: Ctx, edl: dict) -> list[dict]:
     return hits
 
 
-def _mask(match: str) -> str:
-    return f"[{len(match)} chars masked]"
+MASKED = "[masked]"  # a fixed placeholder: neither the text nor its length is kept
 
 
 def _is_main(rush: str, edl: dict) -> bool:
     from pathlib import Path  # noqa: PLC0415
 
     return rush in redact_mod.MAIN_NAMES or Path(rush).name == Path(edl["source"]).name
+
+
+def _bad_manual_box(r) -> str | None:
+    """What is wrong with a manual redact entry, or None."""
+    if not isinstance(r, dict):
+        return "must be an object"
+    for k in ("rush", "t0", "t1", "x", "y", "w", "h"):
+        if k not in r:
+            return f"missing {k!r}"
+    try:
+        t0, t1, x, y, w, h = (float(r[k]) for k in ("t0", "t1", "x", "y", "w", "h"))
+    except (TypeError, ValueError):
+        return "t0, t1, x, y, w and h must be numbers"
+    if not t1 > t0 >= 0:
+        return "t1 must be after t0 (both >= 0)"
+    if not (w > 0 and h > 0 and 0 <= x and 0 <= y and x + w <= 1 + 1e-9 and y + h <= 1 + 1e-9):
+        return "the box (x, y, w, h) must lie inside the frame, w and h > 0"
+    return None
 
 
 def build_redactions(ctx: Ctx, edl: dict, hits: list[dict], blur_hits: bool) -> list[dict]:
@@ -166,7 +183,14 @@ def build_redactions(ctx: Ctx, edl: dict, hits: list[dict], blur_hits: bool) -> 
         for a, b in redact_mod.to_output_windows(pieces, float(span[0]), float(span[1])):
             boxes.append({"rush": "main", "t0": a, "t1": b, **box, **extra})
 
-    for r in ctx.edits().get("redact") or []:
+    for i, r in enumerate(ctx.edits().get("redact") or []):
+        bad = _bad_manual_box(r)
+        if bad:
+            raise StageFailed(
+                f"edits.json redact[{i}]: {bad}",
+                fix='each redact entry is {"rush": "main", "t0": s, "t1": s, "x": 0..1, "y": 0..1, "w": 0..1, "h": 0..1} '
+                "with t1 after t0 and the box inside the frame",
+            )
         if not _is_main(str(r["rush"]), edl):
             log(f"scan: redact box for rush {r['rush']!r} skipped (only the main rush is blurred)")
             continue
@@ -212,11 +236,11 @@ def scan(ctx: Ctx) -> None:
         drop = {h["sentence"] for h in hits if "sentence" in h}
         log(f"scan: cutting sentences {sorted(drop)} (policy cut)")
         build_edl(ctx, extra_cut=drop)
+        edl = read_artifact(ctx.w("edl.json"), "edl")  # the redaction windows map through the EDL as rewritten
     boxes = build_redactions(ctx, edl, hits, blur)
     write_artifact(ctx.w("redact.json"), "redact", {"boxes": boxes})
     safe = [  # a blurred hit never keeps its text in the artifacts: the rule and what it was, masked
-        {"kind": h["kind"], "rule": h["rule"], "masked": _mask(h["match"]), "src_t": h["src_t"], "source": "ocr"}
-        for h in redacted
+        {"kind": h["kind"], "rule": h["rule"], "masked": MASKED, "src_t": h["src_t"], "source": "ocr"} for h in redacted
     ]
     hits = [h if h not in redacted else dict(safe[redacted.index(h)], blurred=True) for h in hits]
     res = {"enabled": True, "policy": policy, "hits": hits, "review": review if policy != "warn" else [], "redacted": safe}
