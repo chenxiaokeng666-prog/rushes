@@ -29,7 +29,6 @@ The pack reads only files a run already wrote; it never runs a stage. Entries fr
 from __future__ import annotations
 
 import bisect
-import hashlib
 import json
 import math
 import re
@@ -38,39 +37,14 @@ from typing import Callable
 
 from .artifacts import read_artifact, write_artifact
 from .contract import RushesError
+from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, canon, decision_key, digest, ms, rev_of  # noqa: F401
 from .timeline import _EPS, Piece, from_dicts, output_fps
 from .util import jload
 
-ID_SCHEME = "rushes.decision-id/1"
-HASH_LEN = 10  # hex digits of an id hash (lengthened on a clash)
-REV_LEN = 8
 KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays")
 PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
-
-
-def ms(t: float) -> int:
-    """Seconds -> integer milliseconds. The rounding edge sits at x.4863 ms, not x.5: frame instants of 29.97 and
-    59.94 fps land on exact half milliseconds, where float noise would otherwise round either way."""
-    return math.floor(t * 1000 + 0.4863)
-
-
-def canon(x: object) -> str:
-    return json.dumps(x, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def digest(x: object) -> str:
-    return hashlib.sha256(canon(x).encode()).hexdigest()
-
-
-def decision_key(kind: str, key: list | tuple, n: int | None = None) -> str:
-    """``<kind>:<first n (default HASH_LEN) hex digits of sha256(canonical JSON of key)>``."""
-    return f"{kind}:{digest(list(key))[: n or HASH_LEN]}"
-
-
-def rev_of(props: object) -> str:
-    return digest(props)[:REV_LEN]
 
 
 def norm_kind(kind: object) -> str:

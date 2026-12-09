@@ -45,8 +45,8 @@ Alternatives:
 | `cut.min_piece` | `0.6` | No kept piece shorter than this; shorter ones merge into a neighbour. |
 | `cut.fade_ms` | `30` | Audio fade at every cut, in ms. Applied by `audio`. |
 | `cut.silence_db` | `-35.0` | `silence` and `auto-editor` engines: level (dBFS) below which audio counts as silence. |
-| `cut.max_cuts_per_min` | `12.0` | Warn when there are more jump cuts per minute than this. |
-| `cut.fillers` | `"keep"` | `remove`: cut filler sounds (uh, um, er; per language) inside kept sentences. `keep`: list them in `work/trims.json` only. |
+| `cut.max_cuts_per_min` | `12.0` | Warn when there are more jump cuts per minute than this. Joins a word-level trim made are counted apart (`trims.json` `joins`, and the cut's log line), not here. |
+| `cut.fillers` | `"keep"` | `remove`: cut filler sounds (uh, um, er; per language) inside kept sentences. `keep`: list them in `work/trims.json` only. `talking-head` and `short-vertical` set `remove` (with `cut.false_starts`); `vlog` and the rest keep. |
 | `cut.repeats` | `"keep"` | Immediate repeats ("the the"): `keep` or `remove`. |
 | `cut.false_starts` | `"keep"` | An abandoned phrase restarted ("if you are, if you have"): `keep` or `remove`. |
 | `cut.filler_words` | `[]` | Extra words that count as fillers for this speaker (the built-in lists hold sounds only). |
@@ -76,14 +76,19 @@ Rules first and deterministic (`src/rushes/trims.py`):
   words, ending on a break (a comma or dash, a 0.15 s pause or a filler). With one restarted word the run is at most
   two words ("it's the, it's basically"), so "it's cold and it's wet" is never touched.
 
-Trims are found only inside sentences the cut keeps. They are cut only on aligned (or sidecar) word times
-(`transcribe.align`): whisper's own times can be a second off. The cut points are not the word times (aligned times
+Trims are found only inside sentences the cut keeps. They are cut only on aligned (or JSON sidecar) word times
+(`transcribe.align`): whisper's own times can be a second off, and `.srt`/`.vtt` sidecar words are only spread over
+their cue. Alignment is judged per word: a trim is cut only when its words and the kept word on each side say
+`aligned: true` (`work/words.json`); a chunk the aligner could not place keeps the recogniser's times and its trims
+stay (`why: unaligned`). The cut points are not the word times (aligned times
 mark letter onsets): each is the quietest 10 ms frame between the kept word and the removed sound, found in the voice
 envelope, nearest the kept speech, with `min_gap` of quiet left when there is room and the pause under `max_pause`.
-Touching trims are one removal. A kept stretch between removals shorter than `min_piece` keeps the later removal
+Touching trims are one removal, and no removed word may stay half or more (beyond a frame) outside it: else
+`why: tight`. A kept stretch between removals shorter than `min_piece` keeps the later removal
 (`why: min_piece`), so the edit never stutters. The audio stage fades every join (`fade_ms`, 30 ms) and the render
 extracts each piece and concatenates them losslessly, as for any cut. Captions leave the removed words out
-(`trimmed_words` in the EDL).
+(`trimmed_words` in the EDL). The validator rejects an EDL in which a removed word lies half or more inside the
+pieces (beyond two frames: refine's frame and the one frame snapping may add).
 
 **Every trim is a review decision.** `work/trims.json` (`rushes.trims/1`) lists every candidate, cut or not:
 
@@ -95,12 +100,21 @@ extracts each piece and concatenates them losslessly, as for any cut. Captions l
 | `words`, `w0`, `w1`, `t0`, `t1` | the removed words and their indices and times |
 | `action`, `why` | `cut`, or `keep` with `veto`, `profile`, `min_trim`, `min_piece`, `tight` or `unaligned` |
 | `cut0`, `cut1` | the source span actually removed (cut only) |
+| `vetoed_by` | the `keep_trims` entry that kept it when the words had moved (below) |
+
+and, for the whole file: `timing`, `kinds`, `removed_s`, `joins` (joins the cut trims made) and `unmatched_vetoes`.
 
 Keep one (veto) in `edits.json` by its anchor or id; only the cut and later stages re-run:
 
 ```json
 {"schema": "rushes.edits/2", "keep_trims": ["trim:main:3120-3160"]}
 ```
+
+A new transcription can move the words a little, and with them the anchor and id. An entry that names no candidate
+then falls back to a candidate of the same words whose ends moved by at most 150 ms: the old span and words come
+from the last `trims.json` (the item with that anchor or id, or the one the entry kept before, `vetoed_by`), or, for
+an anchor, from its own times when exactly one candidate is that near. An entry that still names nothing is logged
+and listed in `trims.json` `unmatched_vetoes`; it is never silently dropped.
 
 On the README demo take (NASA GSFC interview, 52.3 s; hand-labelled fixture in
 `tests/fixtures/disfluency/`): 13 candidates, every labelled filler and false start; 12 cut (one filler kept by
@@ -119,10 +133,11 @@ rushes run <take> --profile talking-head --set cut.engine=silence --set cut.sile
 rushes run <take> --profile talking-head --set cut.engine=auto-editor --only cut
 ```
 
-Remove fillers and false starts inside sentences:
+`talking-head` and `short-vertical` remove fillers and false starts inside sentences. Repeats too, or none of them:
 
 ```
-rushes run <take> --profile talking-head --set cut.fillers=remove --set cut.false_starts=remove --set cut.repeats=remove
+rushes run <take> --profile talking-head --set cut.repeats=remove
+rushes run <take> --profile talking-head --set cut.fillers=keep --set cut.false_starts=keep
 ```
 
 Override single decisions in `edits.json` in the take folder, using sentence ids from `work/transcript.txt`:

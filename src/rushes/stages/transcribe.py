@@ -36,34 +36,43 @@ def verbatim_prompt(ctx: Ctx) -> str | None:
     if mode == "off" or (mode == "auto" and not trims_wanted(ctx)):
         return None
     lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
-    return VERBATIM_PROMPTS.get(lang, VERBATIM_PROMPTS["en"] if lang == "auto" else None)
+    return VERBATIM_PROMPTS.get(lang)  # none for auto: a prompt in one language would steer the detection
 
 
-def align_mode(ctx: Ctx, engine: str) -> tuple[str, str]:
-    """(``ctc`` | ``none``, why). auto aligns recogniser output when word-level trims are on and alignment can run."""
+def sidecar_timing(path: Path) -> str:
+    """``sidecar`` for word-timed JSON (transcript.json, words.json): exact times. ``asr`` for .srt/.vtt, whose words are
+    spread evenly over each cue: never exact enough to cut inside a sentence on."""
+    return "sidecar" if path.suffix.lower() == ".json" else "asr"
+
+
+def align_mode(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str]:
+    """(``ctc`` | ``none``, why). auto aligns recogniser output (and cue-spread .srt/.vtt sidecar words) when word-level
+    trims are on and alignment can run; ``exact``: the words already have exact times (a JSON sidecar)."""
     from .. import align  # noqa: PLC0415
     from ..models import _entry, status  # noqa: PLC0415
 
     mode = str(ctx.p("transcribe.align", "auto"))
     if mode == "none" or engine == "none":
         return "none", "off"
-    if mode == "auto" and (engine == "sidecar" or not trims_wanted(ctx)):
+    if mode == "auto" and ((engine == "sidecar" and exact) or not trims_wanted(ctx)):
         return "none", "not needed"
     lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
     import importlib.util  # noqa: PLC0415
 
-    problem = None
+    problem, fix = None, f"rushes models fetch {align.MODEL_ID}"
     if lang not in align.LANGS:
         problem = f"no alignment model for language {lang!r} (have: {', '.join(align.LANGS)})"
+        fix = (
+            f"set transcribe.align = auto (or none) for this {lang!r} take: word-level trims then stay in; "
+            "or give exact word times in a transcript.json sidecar"
+        )
     elif not importlib.util.find_spec("onnxruntime"):
-        problem = 'onnxruntime is not installed (pip install "rushes[align]")'
+        problem, fix = 'onnxruntime is not installed (pip install "rushes[align]")', 'pip install "rushes[align]"'
     elif status(_entry(align.MODEL_ID, None)) != "fetched":
         problem = f"model not fetched (rushes models fetch {align.MODEL_ID})"
     if problem:
         if mode == "ctc":
-            raise StageFailed(
-                f"transcribe.align = ctc: {problem}", kind="missing_tool", fix=f"rushes models fetch {align.MODEL_ID}"
-            )
+            raise StageFailed(f"transcribe.align = ctc: {problem}", kind="missing_tool", fix=fix)
         log(f"transcribe: word-level trims want aligned word times, but {problem}; trims stay in")
         return "none", problem
     return "ctc", "ok"
@@ -262,8 +271,9 @@ def transcribe(ctx: Ctx) -> None:
         words = []
         log("transcribe: no ASR available; word-based stages fall back to silence detection (install rushes[asr] or whisper.cpp)")
     words.sort(key=lambda w: w["t0"])
-    timing = "sidecar" if eng == "sidecar" else "asr" if words else "none"
-    amode, _why = align_mode(ctx, eng) if words else ("none", "no words")
+    exact = eng == "sidecar" and side is not None and sidecar_timing(side) == "sidecar"
+    timing = "sidecar" if exact else "asr" if words else "none"
+    amode, _why = align_mode(ctx, eng, exact) if words else ("none", "no words")
     if amode == "ctc":
         words, timing = align_ctc(ctx, wav16, words), "aligned"
     for i, w in enumerate(words):

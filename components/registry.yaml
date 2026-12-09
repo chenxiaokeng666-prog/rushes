@@ -2134,8 +2134,10 @@ models:
     url: https://huggingface.co/Xenova/wav2vec2-base-960h/resolve/a19f851b3d42865797e410752b4c570c871e4825/onnx/model.onnx
     sha256: e46614273f03ff4b87923a965e417fa72004825522cb007c9c25633b8475490d
     size: 377887594
-  notes: ONNX export of facebook/wav2vec2-base-960h (Apache-2.0), the English model WhisperX aligns with. URL pinned to a
-    revision. fp32 on purpose; the int8 export moved word times by up to 0.66 s on the demo take.
+  notes: Licence source - the weights are facebook/wav2vec2-base-960h (https://huggingface.co/facebook/wav2vec2-base-960h,
+    Apache-2.0, model card licence field); this file is Xenova's ONNX export of them (Apache-2.0), the English model
+    WhisperX aligns with. URL pinned to a revision. fp32 on purpose; the int8 export moved word times by up to 0.66 s on
+    the demo take.
 - id: yunet
   name: YuNet face detector 2023mar (OpenCV Zoo)
   licence: MIT

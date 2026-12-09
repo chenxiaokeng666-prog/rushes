@@ -130,6 +130,9 @@ def auto_editor_pieces(src: Path, ctx: Ctx, E: dict, db: float) -> list[dict]:
     return [{"src0": c["offset"] / tb, "src1": (c["offset"] + c["dur"]) / tb, "sids": []} for c in track]
 
 
+SNAP_SLACK = 2 * trimlib.FRAME_SLACK  # refine's frame of slack, and the frame snap may widen a piece by
+
+
 def snap(pieces: list[dict], fps: float, duration: float) -> None:
     """Frame-accurate boundaries: start rounds down, end rounds up, never overlapping the next piece."""
     for i, p in enumerate(pieces):
@@ -184,9 +187,16 @@ def place(pieces: list[dict], fps: float, rush: str = "main") -> list[dict]:
 
 
 def validate(
-    pieces: list[dict], words: list[dict], kept_sids: set[int], sents: list[dict], E: dict, removed: set[int] | None = None
+    pieces: list[dict],
+    words: list[dict],
+    kept_sids: set[int],
+    sents: list[dict],
+    E: dict,
+    removed: set[int] | None = None,
+    trim_spans: list[tuple[float, float]] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """``removed``: indices of words a word-level trim takes out of a kept sentence (they must not be in the pieces)."""
+    """``removed``: indices of words a word-level trim takes out of a kept sentence: none may lie half or more inside
+    the pieces, beyond ``SNAP_SLACK`` (the frame ``rushes.trims.refine`` allows, and the frame ``snap`` may add)."""
     removed = removed or set()
     rej, warn = [], []
     for a, b in zip(pieces, pieces[1:]):
@@ -194,6 +204,12 @@ def validate(
             rej.append(f"pieces overlap at {b['src0']:.2f}s")
     if any(p["src1"] - p["src0"] < 0.12 for p in pieces):
         rej.append("stutter: a piece shorter than 120 ms")
+    for i in sorted(removed):
+        w = words[i]
+        inside = sum(max(0.0, min(p["src1"], w["t1"]) - max(p["src0"], w["t0"])) for p in pieces)
+        if inside - SNAP_SLACK >= 0.5 * (w["t1"] - w["t0"]) and w["t1"] > w["t0"]:
+            rej.append(f"removed word '{w['w']}' at {w['t0']:.2f}s is at least half inside the pieces")
+            break
     S = {s["id"]: s for s in sents}
     for sid in kept_sids:
         s = S[sid]
@@ -222,10 +238,19 @@ def validate(
     if inside:
         rej.append(f"{len(inside)} pauses above {E['max_pause']}s left inside pieces: {inside[:5]}")
     runtime = sum(p["src1"] - p["src0"] for p in pieces)
-    cpm = (len(pieces) - 1) / max(runtime / 60, 1e-6)
+    cpm = (len(pieces) - 1 - trim_joins(pieces, trim_spans)) / max(runtime / 60, 1e-6)  # trim joins: their own count
     if runtime > 60 and cpm > E["max_cuts_per_min"]:
         warn.append(f"{cpm:.1f} cuts per minute (profile cut.max_cuts_per_min = {E['max_cuts_per_min']})")
     return rej, warn
+
+
+def trim_joins(pieces: list[dict], spans: list[tuple[float, float]] | None) -> int:
+    """Joins a word-level trim made: consecutive pieces whose gap overlaps a trim's removal (``cut0``-``cut1``).
+    Reported on their own (trims.json ``joins``), not in the ``max_cuts_per_min`` warning, which is about cuts
+    between sentences."""
+    if not spans:
+        return 0
+    return sum(any(max(a["src1"], c0) < min(b["src0"], c1) for c0, c1 in spans) for a, b in zip(pieces, pieces[1:]))
 
 
 def out_time(pieces: list[dict], t: float) -> float | None:
@@ -312,15 +337,15 @@ TRIM_KEYS = (("filler", "fillers"), ("repeat", "repeats"), ("false_start", "fals
 
 def word_trims(
     ctx: Ctx, words: list[dict], sent_of: dict[int, int], kept: set[int], ed: dict, E: dict
-) -> tuple[list[dict], set[int], str]:
+) -> tuple[list[dict], set[int], str, list[str]]:
     """Fillers, repeats and false starts inside kept sentences (``rushes.trims``) -> (candidates, indices of the words
-    the active ones remove, word timing). Every candidate is listed; only the kinds the profile removes, not vetoed in
+    the active ones remove, word timing, edits.json ``keep_trims`` entries that name no trim). Every candidate is listed; only the kinds the profile removes, not vetoed in
     edits.json ``keep_trims``, on aligned (or sidecar) word times, are cut."""
     kinds = {k for k, key in TRIM_KEYS if ctx.p(f"cut.{key}", "keep") == "remove"}
     tr = read_artifact(ctx.w("transcribe.json"), "transcribe") if ctx.w("transcribe.json").exists() else {}
     timing = str(tr.get("timing") or ("sidecar" if tr.get("engine") == "sidecar" else "asr"))
     if not words:
-        return [], set(), timing
+        return [], set(), timing, []
     found = trimlib.detect(
         words,
         str(ctx.p("transcribe.language", "en")),
@@ -329,9 +354,26 @@ def word_trims(
         sent_of=sent_of,
     )
     found = [t for t in found if all(sent_of.get(k) in kept for k in range(t["w0"], t["w1"] + 1))]
-    trimlib.annotate(found, "main", keep={str(x) for x in ed.get("keep_trims", [])}, kinds=kinds)
+    previous = []
+    if ctx.w("trims.json").exists():  # the last run's trims: resolves vetoes whose words moved since (annotate)
+        try:
+            previous = read_artifact(ctx.w("trims.json"), "trims").get("items") or []
+        except Exception:  # noqa: BLE001 - a hint only; an unreadable old file just resolves nothing
+            previous = []
+    refs = [str(x) for x in ed.get("keep_trims", [])]
+    unmatched = trimlib.annotate(found, "main", keep=refs, kinds=kinds, previous=previous)
+    if unmatched:
+        log(
+            f"cut: {len(unmatched)} edits.json keep_trims entries name no trim (listed in trims.json unmatched_vetoes): "
+            + ", ".join(unmatched[:8])
+        )
     if not any(t["action"] == "cut" for t in found):
-        return found, set(), timing
+        return found, set(), timing, unmatched
+    if timing == "aligned":  # per word: a trim is cut only when its words and both neighbours aligned
+        for t in found:
+            near = range(max(0, t["w0"] - 1), min(len(words), t["w1"] + 2))
+            if t["action"] == "cut" and not all(words[k].get("aligned", True) for k in near):
+                t["action"], t["why"] = "keep", "unaligned"
     if timing not in ("aligned", "sidecar"):
         log(
             f"cut: word-level trims need aligned word times (transcript timing: {timing}); keeping them. "
@@ -340,7 +382,7 @@ def word_trims(
         for t in found:
             if t["action"] == "cut":
                 t["action"], t["why"] = "keep", "unaligned"
-        return found, set(), timing
+        return found, set(), timing, unmatched
     env = trimlib.envelope_file(ctx.w("voice.wav"), 0.01)
     trimlib.refine(
         found,
@@ -352,23 +394,23 @@ def word_trims(
         min_trim=float(ctx.p("cut.min_trim", 0.12)),
     )
     removed = {k for t in found if t["action"] == "cut" for k in range(t["w0"], t["w1"] + 1)}
-    return found, removed, timing
+    return found, removed, timing, unmatched
 
 
-def write_trims(ctx: Ctx, found: list[dict], timing: str) -> None:
-    keys = ("anchor", "id", "rush", "reason", "w0", "w1", "t0", "t1", "words", "action", "why", "cut0", "cut1")
+def write_trims(ctx: Ctx, found: list[dict], timing: str, joins: int = 0, unmatched: list[str] | None = None) -> None:
+    keys = ("anchor", "id", "rush", "reason", "w0", "w1", "t0", "t1", "words", "action", "why", "vetoed_by", "cut0", "cut1")
     items = [{k: t[k] for k in keys if k in t} for t in found]
     spans = sorted({(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"})
-    write_artifact(
-        ctx.w("trims.json"),
-        "trims",
-        {
-            "timing": timing,
-            "kinds": [k for k, key in TRIM_KEYS if ctx.p(f"cut.{key}", "keep") == "remove"],
-            "removed_s": round(sum(b - a for a, b in spans), 3),
-            "items": items,
-        },
-    )
+    doc = {
+        "timing": timing,
+        "kinds": [k for k, key in TRIM_KEYS if ctx.p(f"cut.{key}", "keep") == "remove"],
+        "removed_s": round(sum(b - a for a, b in spans), 3),
+        "joins": joins,
+        "items": items,
+    }
+    if unmatched:
+        doc["unmatched_vetoes"] = list(unmatched)
+    write_artifact(ctx.w("trims.json"), "trims", doc)
 
 
 def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
@@ -388,7 +430,9 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     kept = {s["id"] for s in sents if s["id"] not in cut}
     db = float(ctx.p("cut.silence_db", -35))
     sent_of = {i: s["id"] for s in sents for i in range(s["w0"], s["w1"] + 1)}
-    found, removed, timing = word_trims(ctx, words, sent_of, kept, ed, E) if eng == "words" else ([], set(), "none")
+    found, removed, timing, unmatched = (
+        word_trims(ctx, words, sent_of, kept, ed, E) if eng == "words" else ([], set(), "none", [])
+    )
     if eng == "words" and removed:
         pieces, removed = trimlib.apply(words, kept, sents, E, found, ing["duration"])
     elif eng == "words":
@@ -412,7 +456,8 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         raise StageFailed("the edit is empty (every kept piece is shorter than one frame)")
     total = pieces[-1]["out1"]
     if eng == "words":
-        rej, warn = validate(pieces, words, kept, sents, E, removed)
+        spans = [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
+        rej, warn = validate(pieces, words, kept, sents, E, removed, spans)
     else:
         rej, warn = [], []
         kept = {s["id"] for s in sents if any(p["src0"] - 0.01 <= s["t0"] and s["t1"] <= p["src1"] + 0.01 for p in pieces)}
@@ -438,14 +483,15 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     if removed:
         edl["trimmed_words"] = sorted(removed)  # word-level trims (work/trims.json): captions leave these words out
     write_artifact(ctx.w("edl.json"), "edl", edl)
-    write_trims(ctx, found, timing)
+    joins = trim_joins(pieces, [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"])
+    write_trims(ctx, found, timing, joins, unmatched)
     if ctx.p("render.export_timeline", True):
         if not write_otio(pieces, ing["fps"], ing["main"], ctx.o("timeline.otio")):
             write_cmx_edl(pieces, ing["fps"], Path(ing["main"]).name, ctx.o("timeline.edl"))
     log(
         f"cut ({eng}): {len(pieces)} pieces, {ing['duration']:.1f}s -> {total:.1f}s, {len(cut)} sentences cut, "
         f"{len(chs)} chapters"
-        + (f", {sum(t['action'] == 'cut' for t in found)} of {len(found)} word-level trims cut" if found else "")
+        + (f", {sum(t['action'] == 'cut' for t in found)} of {len(found)} word-level trims cut ({joins} joins)" if found else "")
         + (f"; warnings: {warn}" if warn else "")
     )
     if rej:

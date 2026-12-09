@@ -295,17 +295,22 @@ SPEECH = [
 VOWELS = [(0.5, 1.25), (1.45, 1.92), (2.3, 3.75)]
 
 
-def make_ctx(tmp_path, timing="aligned", **values):
+KEYS_OFF = {"cut.fillers": "keep", "cut.repeats": "keep", "cut.false_starts": "keep"}
+
+
+def make_ctx(tmp_path, timing="aligned", aligned=None, **values):
     import soundfile as sf
 
     from rushes.pipeline import Ctx
     from rushes.profiles import load
 
     prof = load("talking-head", hardware="cpu")
-    for k, v in values.items():
+    for k, v in {**KEYS_OFF, **values}.items():
         prof.values[k] = v
     ctx = Ctx(take=tmp_path, outdir=tmp_path / "run", profile=prof)
     words = [{"i": i, "w": w, "t0": a, "t1": b} for i, (w, a, b) in enumerate(SPEECH)]
+    for w, ok in zip(words, aligned or []):
+        w["aligned"] = ok
     sents = [{"id": 0, "t0": 0.5, "t1": 3.7, "w0": 0, "w1": len(words) - 1, "text": " ".join(w for w, _a, _b in SPEECH)}]
     ing = {"main": str(tmp_path / "take.mp4"), "duration": 4.5, "fps": 30.0}
     ctx.w("words.json").write_text(json.dumps({"schema": "rushes.words/1", "words": words}))
@@ -356,11 +361,11 @@ def test_keys_off_edl_unchanged(tmp_path, monkeypatch):
     from rushes.artifacts import read_artifact
     from rushes.stages import cut as cut_mod
 
-    ctx = make_ctx(tmp_path)  # profile default: every kind "keep"
+    ctx = make_ctx(tmp_path)  # every kind "keep"
     edl = cut_mod.build_edl(ctx)
     items = read_artifact(ctx.w("trims.json"), "trims")["items"]
     assert [(t["action"], t["why"]) for t in items] == [("keep", "profile")]  # listed for review, not cut
-    monkeypatch.setattr(cut_mod, "word_trims", lambda *a, **k: ([], set(), "aligned"))
+    monkeypatch.setattr(cut_mod, "word_trims", lambda *a, **k: ([], set(), "aligned", []))
     assert cut_mod.build_edl(ctx) == edl  # byte for byte what the cut did before word-level trims
 
 
@@ -382,16 +387,20 @@ def test_sample_take_keys_off_unchanged(sample_take, tmp_path, monkeypatch):
     from rushes.stages import cut as cut_mod
     from rushes.stages.transcribe import read_sidecar, sentences_from_words
 
-    ctx = Ctx(take=sample_take, outdir=tmp_path / "run", profile=load("talking-head", hardware="cpu"))
+    prof = load("talking-head", hardware="cpu")
+    prof.values.update(KEYS_OFF)
+    ctx = Ctx(take=sample_take, outdir=tmp_path / "run", profile=prof)
     words = read_sidecar(sample_take / "transcript.json")
     for i, w in enumerate(words):
         w["i"] = i
     ctx.w("words.json").write_text(json.dumps({"schema": "rushes.words/1", "words": words}))
     sents = sentences_from_words(words)
     ctx.w("sentences.json").write_text(json.dumps({"schema": "rushes.sentences/1", "sentences": sents}))
-    ctx.w("ingest.json").write_text(json.dumps({"main": str(sample_take / "take.mp4"), "duration": 49.5, "fps": 30.0}))
+    ctx.w("ingest.json").write_text(json.dumps({"main": "take.mp4", "duration": 49.5, "fps": 30.0}))
     edl = cut_mod.build_edl(ctx)
-    monkeypatch.setattr(cut_mod, "word_trims", lambda *a, **k: ([], set(), "sidecar"))
+    golden = json.loads((Path(__file__).parent / "fixtures" / "sample-take-edl-keys-off.json").read_text())
+    assert edl == golden  # built by the cut on main before W1 (tests/fixtures/sample-take-edl-keys-off.json)
+    monkeypatch.setattr(cut_mod, "word_trims", lambda *a, **k: ([], set(), "sidecar", []))
     assert cut_mod.build_edl(ctx) == edl
 
 
@@ -439,3 +448,162 @@ def test_review_pack_lists_trims_and_a_pack_id_vetoes(tmp_path):
     (f,) = q["trims"]
     assert f["id"] == e["id"] and f["rev"] != e["rev"] and f["action"] == "keep" and f["why"] == "veto"
     assert "Word-level trims" in (ctx.outdir / "work" / "draft" / "review.md").read_text()
+
+
+# --- fix round 1 ----------------------------------------------------------------------------------------------------
+
+
+def test_trim_next_to_an_unaligned_word_is_kept(tmp_path):
+    """Per-word alignment: a filler whose own word or a neighbour did not align is never cut, even when the take as a
+    whole says ``timing: aligned``; with every word aligned it is cut."""
+    from rushes.artifacts import read_artifact
+    from rushes.stages.cut import build_edl
+
+    n = len(SPEECH)
+    for bad in (2, 3, 4):  # "way", "uh,", "we"
+        ctx = make_ctx(tmp_path / str(bad), aligned=[k != bad for k in range(n)], **{"cut.fillers": "remove"})
+        edl = build_edl(ctx)
+        item = read_artifact(ctx.w("trims.json"), "trims")["items"][0]
+        assert (item["action"], item["why"]) == ("keep", "unaligned"), bad
+        assert len(edl["pieces"]) == 1
+    ctx = make_ctx(tmp_path / "ok", aligned=[True] * n, **{"cut.fillers": "remove"})
+    build_edl(ctx)
+    assert read_artifact(ctx.w("trims.json"), "trims")["items"][0]["action"] == "cut"
+
+
+def test_unmatched_vetoes_are_logged_and_listed(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr("rushes.util.QUIET", False)
+    from rushes.artifacts import read_artifact
+    from rushes.stages.cut import build_edl
+
+    ctx = make_ctx(tmp_path, **{"cut.fillers": "remove"})
+    refs = ["trim:main:9000-9100", "trim:0123456789"]
+    (tmp_path / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "keep_trims": refs}))
+    build_edl(ctx)
+    tr = read_artifact(ctx.w("trims.json"), "trims")
+    assert tr["unmatched_vetoes"] == refs
+    assert tr["items"][0]["action"] == "cut"
+    out = capsys.readouterr()
+    assert "keep_trims" in out.err + out.out and refs[0] in out.err + out.out
+
+
+def test_veto_survives_retimed_words_within_150ms(tmp_path):
+    """A veto by pack id still holds after a re-transcription moves the words by up to 150 ms (same words), and keeps
+    holding on later runs; an anchor shifted by 120 ms matches on its own."""
+    from rushes.artifacts import read_artifact
+    from rushes.stages.cut import build_edl
+
+    ctx = make_ctx(tmp_path, **{"cut.fillers": "remove"})
+    build_edl(ctx)
+    item = read_artifact(ctx.w("trims.json"), "trims")["items"][0]
+    (tmp_path / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "keep_trims": [item["id"]]}))
+    build_edl(ctx)
+    words = read_artifact(ctx.w("words.json"), "words")
+    for w in words:
+        w["t0"], w["t1"] = round(w["t0"] + 0.1, 3), round(w["t1"] + 0.1, 3)
+    ctx.w("words.json").write_text(json.dumps({"schema": "rushes.words/1", "words": words}))
+    for _ in range(2):
+        build_edl(ctx)
+        tr = read_artifact(ctx.w("trims.json"), "trims")
+        assert (tr["items"][0]["action"], tr["items"][0]["why"]) == ("keep", "veto")
+        assert tr.get("unmatched_vetoes", []) == []
+    # an anchor 120 ms off, no earlier trims.json to resolve it
+    ctx.w("trims.json").unlink()
+    (tmp_path / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "keep_trims": ["trim:main:1830-1880"]}))
+    build_edl(ctx)  # the filler now sits at 1.95-2.00
+    assert read_artifact(ctx.w("trims.json"), "trims")["items"][0]["why"] == "veto"
+    # 200 ms off: not the same trim
+    ctx.w("trims.json").unlink()
+    (tmp_path / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "keep_trims": ["trim:main:1750-1800"]}))
+    build_edl(ctx)
+    tr = read_artifact(ctx.w("trims.json"), "trims")
+    assert tr["items"][0]["action"] == "cut" and tr["unmatched_vetoes"] == ["trim:main:1750-1800"]
+
+
+def test_validator_rejects_a_removed_word_half_inside_a_piece():
+    from rushes.stages.cut import validate
+
+    words = words_of([("we", 0.5, 0.7), ("uh", 1.0, 1.4), ("go.", 1.8, 2.0)])
+    sents = [{"id": 0, "t0": 0.5, "t1": 2.0, "w0": 0, "w1": 2}]
+    E = {"max_pause": 0.75, "max_cuts_per_min": 99}
+    ok = [{"src0": 0.3, "src1": 0.9}, {"src0": 1.6, "src1": 2.2}]
+    assert validate(ok, words, {0}, sents, E, {1})[0] == []
+    half = [{"src0": 0.3, "src1": 1.3}, {"src0": 1.6, "src1": 2.2}]  # 0.3 of the 0.4 s word: half, plus two frames
+    assert any("removed word" in r for r in validate(half, words, {0}, sents, E, {1})[0])
+    edge = [{"src0": 0.3, "src1": 1.2}, {"src0": 1.6, "src1": 2.2}]  # half, but within the frame snap may add: fine
+    assert validate(edge, words, {0}, sents, E, {1})[0] == []
+
+
+def test_trim_joins_count_apart_from_cuts_per_minute():
+    from rushes.stages.cut import trim_joins, validate
+
+    # 14 sentences 6 s apart (70 s kept), a trim inside every one: 14 trim joins, 13 joins between sentences
+    spec, sents, pieces, removed = [], [], [], set()
+    for k in range(14):
+        t = 6.0 * k
+        base = len(spec)
+        spec += [("we", t + 0.5, t + 0.8), ("uh", t + 1.5, t + 1.7), ("go.", t + 2.4, t + 2.7)]
+        sents.append({"id": k, "t0": t + 0.5, "t1": t + 2.7, "w0": base, "w1": base + 2})
+        removed.add(base + 1)
+        pieces += [{"src0": t + 0.3, "src1": t + 1.3}, {"src0": t + 1.9, "src1": t + 5.9}]
+    words = words_of(spec)
+    E = {"max_pause": 0.75, "max_cuts_per_min": 12}  # 27 joins in 70 s = 23/min; without the trims' 14: 11.1/min
+    spans = [(6.0 * k + 1.35, 6.0 * k + 1.85) for k in range(14)]  # each trim's cut0-cut1
+    rej, warn = validate(pieces, words, set(range(14)), sents, E, removed, spans)
+    assert rej == [] and not any("cuts per minute" in w for w in warn)
+    assert trim_joins(pieces, spans) == 14
+    assert any("cuts per minute" in w for w in validate(pieces, words, set(range(14)), sents, E, removed)[1])  # uncounted
+    E["max_cuts_per_min"] = 10
+    assert any("cuts per minute" in w for w in validate(pieces, words, set(range(14)), sents, E, removed, spans)[1])
+
+
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(takes(), st.data())
+def test_property_random_kept_subsets_validate(take, data):
+    """Any subset of kept sentences, trims on: the validator finds nothing to reject."""
+    from rushes.stages.cut import merge_small, place, snap, validate
+    from rushes.stages.transcribe import sentences_from_words
+
+    words, duration = take
+    E = {"max_pause": 0.75, "pre_roll": 0.25, "post_roll": 0.32, "min_piece": 0.6, "max_cuts_per_min": 99}
+    sents = sentences_from_words(words)
+    kept = set(data.draw(st.lists(st.sampled_from([s["id"] for s in sents]), unique=True, min_size=1)))
+    sent_of = {i: s["id"] for s in sents for i in range(s["w0"], s["w1"] + 1)}
+    rng = np.random.default_rng(len(words))
+    env = np.full(round(duration / 0.01) + 1, -60.0) + rng.uniform(0, 3, round(duration / 0.01) + 1)
+    for w in words:
+        env[round(w["t0"] / 0.01) : round(w["t1"] / 0.01) + 1] = -20.0
+    found = trims.detect(words, "en", fillers=True, repeats=True, false_starts=True, sent_of=sent_of)
+    found = [t for t in found if all(sent_of.get(k) in kept for k in range(t["w0"], t["w1"] + 1))]
+    trims.annotate(found, "main")
+    trims.refine(found, words, env, 0.01, min_gap=0.12, max_pause=0.75)
+    pieces, removed = trims.apply(words, kept, sents, E, found, duration)
+    forbidden = [(w["t0"], w["t1"]) for w in words if sent_of.get(w["i"]) not in kept]
+    forbidden += [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
+    pieces = merge_small(pieces, E, forbidden)
+    snap(pieces, 30.0, duration)
+    pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
+    if not pieces:
+        return
+    pieces = place(pieces, 30.0)
+    rej, _warn = validate(pieces, words, kept, sents, E, removed)
+    assert rej == [], rej
+
+
+def test_cut_fingerprint_leaves_out_the_review_pack():
+    from rushes.cache import fingerprint_modules
+
+    mods = fingerprint_modules("rushes.stages.cut")
+    assert "rushes.review_pack" not in mods and "rushes.decision_id" in mods
+    assert len(mods) == 27  # 25 on main before W1, + rushes.trims and rushes.decision_id
+
+
+def test_pf5_profiles_remove_fillers_and_false_starts():
+    from rushes.profiles import load
+
+    for name in ("talking-head", "short-vertical"):
+        p = load(name, hardware="cpu")
+        assert (p.get("cut.fillers"), p.get("cut.false_starts"), p.get("cut.repeats")) == ("remove", "remove", "keep"), name
+    for name in ("base", "podcast-2cam", "screen-tutorial", "vlog", "gameplay"):
+        p = load(name, hardware="cpu")
+        assert (p.get("cut.fillers"), p.get("cut.false_starts")) == ("keep", "keep"), name

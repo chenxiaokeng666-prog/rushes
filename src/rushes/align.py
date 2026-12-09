@@ -9,6 +9,14 @@ at these times). The recogniser's own times stay in ``asr_t0``/``asr_t1``.
 
 Long takes are aligned in chunks of up to ``CHUNK_S`` seconds of words, each searched in a window ``MARGIN_S`` wider
 than the recogniser's times on both sides and never before the previous chunk's last aligned frame.
+
+The Viterbi always finds *a* path, even for words the audio does not hold. Each chunk is scored (``chunk_ok``): the
+mean log-probability of its letters at their spikes, and the share of spikes the model gives at least 0.5. Below
+either threshold the chunk keeps the recogniser's times and its words say ``aligned: false``; every word of an aligned
+chunk says ``aligned: true``. Measured on the README demo take: right words score -0.24 to -0.78 (91-94 % of spikes
+>= 0.5); shuffled, foreign or time-reversed words -5.5 to -8.6 (26-46 %); words shifted 8 s off their audio -3.8 to
+-4.1 (60-67 %). Fillers alone score low (the model was trained on read speech without them), so a single word's score
+is not used, only its chunk's.
 """
 
 from __future__ import annotations
@@ -26,6 +34,8 @@ RATE = 16000
 HOP = 320  # samples per output frame (20 ms)
 CHUNK_S = 25.0
 MARGIN_S = 2.5
+MIN_MEAN_LOGP = -2.0  # a chunk's mean letter log-probability at its spikes
+MIN_SURE = 0.75  # share of a chunk's spikes with probability >= 0.5
 VOCAB = ["<pad>", "<s>", "</s>", "<unk>", "|", *"ETAONIHSRDLUMWCFGYPBVK", "'", *"XJQZ"]
 _IDX = {c: i for i, c in enumerate(VOCAB)}
 BLANK = 0
@@ -74,6 +84,14 @@ def ctc_align(logp: np.ndarray, tokens: list[int], blank: int = BLANK) -> list[i
         if j == 0:
             break
     return frames if j == 0 else None
+
+
+def chunk_ok(logp: np.ndarray, frames: list[int], tokens: list[int]) -> bool:
+    """Whether a forced path is believable: see the module docstring (``MIN_MEAN_LOGP``, ``MIN_SURE``)."""
+    if not tokens:
+        return False
+    v = logp[np.asarray(frames), np.asarray(tokens)]
+    return float(v.mean()) >= MIN_MEAN_LOGP and float((v >= math.log(0.5)).mean()) >= MIN_SURE
 
 
 def onnx_emitter(model: Path, *, window_s: float = 20.0, context_s: float = 1.0, threads: int = 0) -> Emitter:
@@ -128,8 +146,10 @@ def _chunks(words: list[dict]) -> list[tuple[int, int]]:
 
 
 def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int = RATE) -> tuple[list[dict], int]:
-    """Words ``{w, t0, t1, ...}`` (recogniser times) -> (aligned copies, number of words aligned). Unaligned chunks keep
-    the recogniser's times; words without letters (numbers) sit between their aligned neighbours."""
+    """Words ``{w, t0, t1, ...}`` (recogniser times) -> (aligned copies, number of words aligned). Every copy carries
+    ``aligned`` (bool) and the recogniser's ``asr_t0``/``asr_t1``. Chunks that cannot be aligned or score too low
+    (``chunk_ok``) keep the recogniser's times; words without letters (numbers) sit between their aligned neighbours
+    (aligned when both are)."""
     if rate != RATE:
         raise ValueError(f"alignment needs {RATE} Hz audio, got {rate}")
     if not words:
@@ -137,7 +157,7 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
     logp = emit(samples)
     fs = HOP / RATE
     T = logp.shape[0]
-    out = [dict(w, asr_t0=w["t0"], asr_t1=w["t1"]) for w in words]
+    out = [dict(w, asr_t0=w["t0"], asr_t1=w["t1"], aligned=False) for w in words]
     done = [False] * len(out)
     floor_f = 0
     for a, b in _chunks(words):
@@ -151,14 +171,14 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
         if f1 <= f0:
             continue
         frames = ctc_align(logp[f0:f1], toks)
-        if frames is None:
+        if frames is None or not chunk_ok(logp[f0:f1], frames, toks):
             continue
         spans: dict[int, list[int]] = {}
         for k, fr in zip(owner, frames):
             spans.setdefault(k, []).append(f0 + fr)
         for k, fr in spans.items():
             out[k]["t0"], out[k]["t1"] = round(fr[0] * fs, 3), round((fr[-1] + 1) * fs, 3)
-            done[k] = True
+            done[k] = out[k]["aligned"] = True
         if spans:
             floor_f = max(fr[-1] for fr in spans.values()) + 1
     # words without letters (or in an unaligned chunk next to aligned ones): between their neighbours
@@ -167,6 +187,7 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
             continue
         prev = next((out[j]["t1"] for j in range(k - 1, -1, -1) if done[j]), None)
         nxt = next((out[j]["t0"] for j in range(k + 1, len(out)) if done[j]), None)
+        w["aligned"] = k > 0 and k + 1 < len(out) and done[k - 1] and done[k + 1]
         lo = prev if prev is not None else max(0.0, (nxt or w["t0"]) - (w["t1"] - w["t0"]))
         hi = nxt if nxt is not None else lo + (w["t1"] - w["t0"])
         w["t0"], w["t1"] = round(lo, 3), round(max(lo, hi), 3)

@@ -18,7 +18,7 @@ import re
 
 import numpy as np
 
-from .review_pack import decision_key, digest, ms
+from .decision_id import decision_key, digest, ms
 
 KINDS = ("filler", "repeat", "false_start")
 
@@ -181,10 +181,34 @@ def _matches(ref: str, rush: str, t0: float, t1: float) -> bool:
     return bool(m) and digest(key(rush, t0, t1)).startswith(m.group(1))
 
 
-def annotate(found: list[dict], rush: str, *, keep: set[str] | None = None, kinds: set[str] | None = None) -> None:
+FRAME_SLACK = 1 / 23.976  # one frame at the slowest common rate: what snapping a cut point may move it by
+VETO_SLACK = 0.15  # a veto still names a trim whose words moved by up to this much (same words)
+
+
+def _parse_anchor(ref: str) -> tuple[str, float, float] | None:
+    m = re.fullmatch(r"trim:([^:]+):(\d+)-(\d+)", ref)
+    return (m.group(1), int(m.group(2)) / 1000, int(m.group(3)) / 1000) if m else None
+
+
+def _near(t: dict, t0: float, t1: float) -> bool:
+    return abs(t["t0"] - t0) <= VETO_SLACK + 1e-9 and abs(t["t1"] - t1) <= VETO_SLACK + 1e-9
+
+
+def annotate(
+    found: list[dict],
+    rush: str,
+    *,
+    keep: set[str] | list[str] | None = None,
+    kinds: set[str] | None = None,
+    previous: list[dict] | None = None,
+) -> list[str]:
     """Add ``rush``, ``anchor``, ``id``, ``action`` and ``why`` (``veto`` from edits.json, ``profile`` for a kind the
-    profile keeps)."""
-    keep = keep or set()
+    profile keeps) -> the ``keep`` entries that name no candidate (``unmatched_vetoes``).
+
+    A veto names a trim by its anchor or pack id. When the words moved (a new transcription), it falls back to a
+    candidate of the same words whose ends moved by at most ``VETO_SLACK``: the old span comes from ``previous`` (the
+    last trims.json: the item with that anchor or id, or the one that veto kept), or, for an anchor, from the anchor's
+    own times. A vetoed item records the entry in ``vetoed_by``, so later runs still resolve it."""
     for t in found:
         t["rush"] = rush
         t["anchor"] = anchor(rush, t["t0"], t["t1"])
@@ -192,8 +216,30 @@ def annotate(found: list[dict], rush: str, *, keep: set[str] | None = None, kind
         t["action"], t["why"] = "cut", None
         if kinds is not None and t["reason"] not in kinds:
             t["action"], t["why"] = "keep", "profile"
-        elif any(_matches(r, rush, t["t0"], t["t1"]) for r in keep):
-            t["action"], t["why"] = "keep", "veto"
+    unmatched = []
+    for ref in dict.fromkeys(keep or ()):  # each once, in the order given
+        hits = [t for t in found if _matches(ref, rush, t["t0"], t["t1"])]
+        if not hits:
+            old = [
+                p
+                for p in previous or []
+                if p.get("vetoed_by") == ref or _matches(ref, str(p.get("rush", rush)), float(p["t0"]), float(p["t1"]))
+            ]
+            for p in old:
+                same = [norm(w) for w in p.get("words") or []]
+                hits += [t for t in found if [norm(w) for w in t["words"]] == same and _near(t, float(p["t0"]), float(p["t1"]))]
+            a = _parse_anchor(ref)
+            if not hits and a and a[0] == rush:
+                hits = [t for t in found if _near(t, a[1], a[2])]
+                hits = hits if len(hits) == 1 else []
+        if not hits:
+            unmatched.append(ref)
+        for t in hits:
+            if t["why"] != "profile":
+                t["action"], t["why"] = "keep", "veto"
+            if not _matches(ref, rush, t["t0"], t["t1"]):
+                t["vetoed_by"] = ref
+    return unmatched
 
 
 def _groups(found: list[dict]) -> list[list[dict]]:
@@ -235,8 +281,8 @@ def refine(
     envelope instead: ``cut0`` is the quietest frame between the kept word's end (plus ``TAIL``) and the first loud
     frame of the stretch, ``cut1`` the quietest between its last loud frame and the next kept word's onset (less
     ``HEAD``); among frames within 1 dB of the quietest, the one nearest the kept speech. When there is room,
-    ``min_gap / 2`` of quiet stays on each side of the join and the pause left stays under ``max_pause``. No room:
-    ``why: tight``; a removal shorter than ``min_trim``: ``why: min_trim``. The words a removal takes out are listed in
+    ``min_gap / 2`` of quiet stays on each side of the join and the pause left stays under ``max_pause``. No removed
+    word may stay half or more (plus ``FRAME_SLACK``) outside its removal. No room (or a word would): ``why: tight``; a removal shorter than ``min_trim``: ``why: min_trim``. The words a removal takes out are listed in
     the EDL (``trimmed_words``), so captions never show them whatever their aligned times say."""
     loud = _loud_level(env)
     end = len(env) * hop
@@ -264,7 +310,17 @@ def refine(
                 b_start = min(hi, max(b_start, nxt["t0"] - max_pause / 2))
             c0 = _quietest(env, hop, lo, a_end, prefer_late=False)
             c1 = _quietest(env, hop, b_start, hi, prefer_late=True)
-            if c1 - c0 < min_trim:
+            # whatever the envelope says (one with no quiet in it, or quieter inside the words than around them), no
+            # removed word may stay half or more outside the removal. One frame of slack: the aligner squeezes a
+            # filler's letters into two or three frames against its neighbour, a span that is not its sound. The
+            # cut's validator allows one frame more, for snapping, so what passes here passes there.
+            if any(
+                max(0.0, min(c0, w["t1"]) - w["t0"]) + max(0.0, w["t1"] - max(c1, w["t0"])) - FRAME_SLACK
+                >= 0.5 * (w["t1"] - w["t0"])
+                for w in words[w0 : w1 + 1]
+            ):
+                why = "tight"
+            elif c1 - c0 < min_trim:
                 why = "min_trim"
         for t in g:
             if why:

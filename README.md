@@ -131,10 +131,10 @@ target_lufs = -14.0
 
 | Built-in profile | For |
 |---|---|
-| `talking-head` | one person talking to camera |
+| `talking-head` | one person talking to camera; removes fillers and false starts inside sentences |
 | `screen-tutorial` | screen recording with voice-over, optional webcam picture-in-picture |
 | `vlog` | handheld footage with speech, looser pacing |
-| `short-vertical` | 9:16 short-form, punchy pacing, word-highlight captions |
+| `short-vertical` | 9:16 short-form, punchy pacing, word-highlight captions; removes fillers and false starts |
 | `podcast-2cam` | two-person podcast (v0.1: wide shot only, camera switching on the roadmap) |
 | `gameplay` | commentary over game capture (v0.1: silence tightening and captions) |
 

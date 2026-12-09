@@ -37,8 +37,8 @@ Whisper models tend to drop fillers and repeats, so filler handling does not rel
 | `transcribe.whisper_cpp_model` | `""` | Path to a ggml model for whisper.cpp. The environment variable `RUSHES_WHISPER_MODEL` overrides it. |
 | `transcribe.language` | `"en"` | Spoken language code, or `auto`. |
 | `transcribe.sentence_gap` | `1.6` | A pause longer than this (seconds) also ends a sentence once it has 4 or more words. |
-| `transcribe.verbatim` | `"auto"` | `on`: prime the recogniser with a disfluent prompt so it writes fillers ("uh", "um") down instead of dropping them and stretching the next word over them. `auto`: on when `cut.fillers`, `cut.repeats` or `cut.false_starts` is `remove`. `off`. |
-| `transcribe.align` | `"auto"` | `ctc`: force-align the words on the audio (wav2vec2-base-960h, Apache-2.0, on onnxruntime; English), 20 ms word onsets. `none`: the recogniser's times. `auto`: `ctc` when word-level trims are on and the model is fetched. |
+| `transcribe.verbatim` | `"auto"` | `on`: prime the recogniser with a disfluent prompt so it writes fillers ("uh", "um") down instead of dropping them and stretching the next word over them. `auto`: on when `cut.fillers`, `cut.repeats` or `cut.false_starts` is `remove`. `off`. No prompt for `transcribe.language = auto` (a prompt in one language would steer the detection). |
+| `transcribe.align` | `"auto"` | `ctc`: force-align the words on the audio (wav2vec2-base-960h, Apache-2.0, on onnxruntime; English), 20 ms word onsets. `none`: the recogniser's times. `auto`: `ctc` when word-level trims are on and the model is fetched (for a `.srt`/`.vtt` sidecar too; a JSON sidecar's times are taken as exact). |
 | `hardware.accel` | `"auto"` | Used to pick the faster-whisper device. |
 | `lint.proper` | `{}` | Spelling fixes applied to words: lower-case word to correct form. |
 
@@ -69,7 +69,20 @@ rushes models fetch wav2vec2-base-960h-onnx      # 378 MB, Apache-2.0
 ```
 
 Without them the transcript keeps the recogniser's times, `cut` lists the trims and keeps them (`why: unaligned`).
-Only English has an alignment model so far. Five seconds of CPU per minute of speech.
+Only English has an alignment model so far; `transcribe.align = ctc` on another language stops with a fix that names
+it (use `auto` and the trims stay in, or a `transcript.json` sidecar with exact times).
+
+The forced path is always *some* path, so each chunk (up to 25 s of words) is scored: the mean log-probability of its
+letters at their spikes (at least -2.0) and the share of spikes the model gives 0.5 or more (at least 75 %). On the
+demo take right words scored -0.24 to -0.78 with 91-94 % sure spikes; shuffled, foreign or time-reversed words -5.5
+to -8.6 (26-46 %); words 8 s off their audio -3.8 to -4.1 (60-67 %). A chunk below either bar keeps the recogniser's
+times; every word in `work/words.json` says `aligned: true` or `false` and keeps the recogniser's `asr_t0`/`asr_t1`.
+`transcribe.json` `timing` is `aligned` when alignment ran, `sidecar` for a JSON sidecar, `asr` for recogniser or
+`.srt`/`.vtt` times.
+
+Cost, measured on a 16-core box: about 5 s of CPU wall time per minute of take when the box is idle, 12 s on a busy
+one (5-12 min per hour of take). Peak memory about 1 GB (the model) plus about 30 MB per minute of take (the whole take
+is read and its emissions kept), so about 2.8 GB for an hour; streaming the audio is not done yet.
 
 ## GPU and hardware
 

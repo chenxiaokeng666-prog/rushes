@@ -142,3 +142,72 @@ def test_real_model_aligns_a_synthetic_tone_take():
     words = [{"w": "hello", "t0": 0.2, "t1": 0.6}, {"w": "there", "t0": 1.0, "t1": 1.5}]
     out, _n = align.align_words(x, words, align.onnx_emitter(path))
     assert all(a["t1"] <= b["t0"] for a, b in zip(out, out[1:]))
+
+
+# --- fix round 1: alignment quality, sidecar timing, prompts and hints ----------------------------------------------
+
+
+def test_misaligned_chunk_keeps_asr_times_and_is_marked():
+    """A chunk whose audio does not hold its words (the Viterbi still forces them somewhere) scores low: its words keep
+    the recogniser's times and carry ``aligned: false``; the good chunks are aligned and say so."""
+    truth = [(w, 1.0 + 1.5 * k) for k, w in enumerate(["one", "two", "three", "four"] * 10)]  # 60 s, 3+ chunks
+    asr = [{"w": w, "t0": t + 0.3, "t1": t + 0.6} for w, t in truth]
+    # the audio of the last 20 s says something else entirely
+    planted_words = [(w if t < 40 else "zebra", t) for w, t in truth]
+    out, n = align.align_words(np.zeros(16000 * 62, dtype=np.float32), asr, fake_emitter(planted_words, 3100))
+    bad = [w for w in out if w["asr_t0"] >= 40.3]
+    good = [w for w in out if w["asr_t0"] < 24]  # the first chunk (1.3-23.8 s); the second mixes both
+    assert bad and all(w["aligned"] is False and w["t0"] == w["asr_t0"] for w in bad)
+    assert good and all(w["aligned"] is True and abs(w["t0"] - (w["asr_t0"] - 0.3)) <= 0.021 for w in good)
+    assert n == sum(w["aligned"] for w in out) < len(out)
+
+
+def test_chunk_score_separates_right_and_wrong_words():
+    toks = align.tokens_of("one")
+    good = fake_emitter([("one", 0.4)], 60)(None)
+    wrong = fake_emitter([("zebra", 0.4)], 60)(None)
+    fr = align.ctc_align(good, toks)
+    assert align.chunk_ok(good, fr, toks)
+    assert not align.chunk_ok(wrong, align.ctc_align(wrong, toks), toks)
+
+
+def test_srt_and_vtt_sidecars_are_not_exact_times(ctx_factory, tmp_path):
+    from rushes.stages.transcribe import align_mode, sidecar_timing
+
+    assert sidecar_timing(tmp_path / "transcript.json") == "sidecar"
+    assert sidecar_timing(tmp_path / "words.json") == "sidecar"
+    assert sidecar_timing(tmp_path / "transcript.srt") == "asr"
+    assert sidecar_timing(tmp_path / "transcript.vtt") == "asr"
+    want = {"transcribe.language": "en", "transcribe.align": "auto", "cut.fillers": "remove"}
+    # an exact sidecar needs no alignment; cue-spread .srt/.vtt words do (here the model store is empty)
+    assert align_mode(ctx_factory(**want), "sidecar", exact=True) == ("none", "not needed")
+    mode, why = align_mode(ctx_factory(**want), "sidecar", exact=False)
+    assert mode == "none" and why != "not needed"
+
+
+def test_transcribe_marks_srt_sidecar_timing_asr(ctx_factory, monkeypatch):
+    from rushes.artifacts import read_artifact
+    from rushes.stages import transcribe as tr
+
+    ctx = ctx_factory(**{"transcribe.engine": "auto", "transcribe.language": "en"})
+    (ctx.take / "transcript.srt").write_text("1\n00:00:00,500 --> 00:00:02,000\nSo uh we go.\n")
+    ctx.w("voice.wav").write_bytes(b"")
+    tr.transcribe(ctx)
+    assert read_artifact(ctx.w("transcribe.json"), "transcribe")["timing"] == "asr"
+
+
+def test_verbatim_prompt_none_for_auto_language(ctx_factory):
+    from rushes.stages.transcribe import verbatim_prompt
+
+    on = {"transcribe.verbatim": "on", "cut.fillers": "remove"}
+    assert verbatim_prompt(ctx_factory(**on, **{"transcribe.language": "auto"})) is None
+    assert verbatim_prompt(ctx_factory(**on, **{"transcribe.language": "en-US"})) is not None
+
+
+def test_align_ctc_non_english_fix_names_the_language(ctx_factory):
+    from rushes.pipeline import StageFailed
+    from rushes.stages.transcribe import align_mode
+
+    with pytest.raises(StageFailed) as e:
+        align_mode(ctx_factory(**{"transcribe.language": "de", "transcribe.align": "ctc"}), "whisper.cpp")
+    assert "'de'" in str(e.value) and "models fetch" not in (e.value.fix or "") and "de" in e.value.fix
