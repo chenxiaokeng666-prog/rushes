@@ -345,8 +345,21 @@ def test_text_behind_reaches_behind_on_a_high_head_by_shrinking_or_zooming(tmp_p
     t = scene["tuck"]
     assert t["size"] < t["fit_size"] or t["zoom"] > 1.0
     assert 0.05 <= scene["occlusion"]["max_letter_hidden"] <= 0.30 and _glyphs_off_face(scene)
-    top = _behind(tmp_path / "top", top=0)  # the crown is cut by the frame: flat, with the reason recorded
-    assert top["depth"] == "flat" and "flat" in top["reasons"]["depth"]
+    assert t["where"] == "crown"
+    top = _behind(tmp_path / "top", top=0)  # the crown is cut by the frame: the last letters go behind a shoulder
+    assert top["depth"] == "behind" and top["tuck"]["where"].startswith("shoulder"), top["reasons"]
+    assert 0.05 <= top["occlusion"]["max_letter_hidden"] <= 0.30 and _glyphs_off_face(top)
+
+
+def test_text_behind_falls_back_flat_with_a_reason(tmp_path):
+    from rushes.thumbs.layout import build
+
+    frame = Image.new("RGB", (1920, 1080), (70, 90, 110))
+    sub = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+    ImageDraw.Draw(sub).rectangle((0, 0, 1920, 1080), fill=(60, 60, 160, 255))  # the subject fills the frame
+    spec = json.loads((BUILTIN_DIR / "thumbnail" / "text-behind" / "params.json").read_text())
+    scene, _ = build(spec, frame, sub, [880, 300, 180, 210], "Placeholder headline", tmp_path, W, H, font=FONT)
+    assert scene["depth"] == "flat" and "flat" in scene["reasons"]["depth"] and scene["tuck"] is None
 
 
 def test_face_frames_are_not_enlarged_past_one_and_a_half(tmp_path):
@@ -542,3 +555,14 @@ def test_scorecard_is_plain_json_from_numpy_results(tmp_path):
     json.dumps(card)  # no numpy bool / float32 left anywhere
     assert type(card["pass"]) is bool and type(card["corner_clear"]) is bool
     assert plain({"a": np.bool_(True), "b": [np.float32(1.5)], "c": np.arange(2)}) == {"a": True, "b": [1.5], "c": [0, 1]}
+
+
+def test_expression_weight_prefers_a_closed_mouth_and_rejects_blinks():
+    from rushes.thumbs.pick import expression_weight
+
+    ear, mar = (0.30, 0.02), (0.20, 0.05)  # a talker: the median mouth is mid-word
+    closed = expression_weight({"ear": 0.30, "mar": 0.05, "smile": None}, ear, mar)
+    usual = expression_weight({"ear": 0.30, "mar": 0.20, "smile": None}, ear, mar)
+    wide = expression_weight({"ear": 0.30, "mar": 0.35, "smile": None}, ear, mar)
+    assert closed > usual > wide > 0
+    assert expression_weight({"ear": 0.20, "mar": 0.05, "smile": None}, ear, mar) == 0.0  # under 0.75 x median: blink

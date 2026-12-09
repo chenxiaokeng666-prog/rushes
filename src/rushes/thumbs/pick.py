@@ -18,7 +18,10 @@ With a face track (the ``analyze`` stage):
    (points 13-14 over 78-308), smile the landmarker's mouthSmile blendshapes. The take's median and MAD of EAR and MAR
    come from a sparse sample of ``SAMPLE`` face frames plus the candidates. A candidate with EAR under ``EAR_REJECT``
    x median is rejected (a blink or a squint), the rest are weighted by ``clip(EAR / median, 0, 1)``; MAR above
-   median + 2 MAD (mid-word, mouth wide) is penalised ``MAR_PENALTY``; smile adds up to ``SMILE_BONUS``.
+   median + 2 MAD (mid-word, mouth wide) is penalised ``MAR_PENALTY``, and below that the mouth term rises as the mouth
+   closes (``MOUTH_SLOPE`` per MAD, between ``MOUTH_MIN`` and ``MOUTH_MAX``: a talker's median mouth is mid-word, so
+   "at rest" is below it); smile adds up to ``SMILE_BONUS``. Each candidate first moves to the best of ``NUDGE_S``
+   offsets by this weight (a mouth closes and opens within a word).
 4. Ranked by look x eyes x mouth x smile x pause x sharpness x exposure, spaced ``MIN_GAP_S``; each pick is then
    refined to the best of the ``REFINE`` source frames on either side by EAR (mouth penalty kept).
 
@@ -47,6 +50,9 @@ SCORE_W = 320  # sharpness is measured at this width
 MEASURE_W = 960  # frames are decoded this wide for the landmarker
 EAR_REJECT = 0.75
 MAR_PENALTY = 0.4
+MOUTH_SLOPE = 0.25  # per MAD of mouth opening: a closed mouth gains, an open one loses (a talker's median is mid-word)
+MOUTH_MIN, MOUTH_MAX = 0.5, 1.5
+NUDGE_S = (-0.4, -0.2, 0.0, 0.2, 0.4)  # each candidate also tries these offsets (mouths change within a word)
 SMILE_BONUS = 0.2
 PAUSE_BONUS = 1.25
 GAP_MIN_S = 0.12  # a pause between words at least this long counts
@@ -273,8 +279,11 @@ def expression_weight(m: dict | None, ear: tuple | None, mar: tuple | None) -> f
         if r < EAR_REJECT:
             return 0.0
         w *= float(np.clip(r, 0.0, 1.0))
-    if mar and m.get("mar") is not None and m["mar"] > mar[0] + 2 * mar[1]:
-        w *= MAR_PENALTY
+    if mar and m.get("mar") is not None:
+        rel = (m["mar"] - mar[0]) / mar[1]  # 0 = this speaker's usual mouth, negative = more closed
+        w *= float(np.clip(1.0 - MOUTH_SLOPE * rel, MOUTH_MIN, MOUTH_MAX))
+        if rel > 2:
+            w *= MAR_PENALTY
     if m.get("smile") is not None:
         w *= 1.0 + SMILE_BONUS * float(np.clip(m["smile"], 0.0, 1.0))
     return w
@@ -351,6 +360,16 @@ def _pick_faces(faces: list[dict], rush: Path, n: int, off: float, words: list[d
         ms = [m_at(t) for t in sample]
         ear = _stats([m["ear"] for m in ms if m and m.get("ear") is not None])
         mar = _stats([m["mar"] for m in ms if m and m.get("mar") is not None])
+    if meas and ear:
+        nudged = []
+        for lk, t in cand:
+            opts = [round(t + d, 3) for d in NUDGE_S if t + d >= 0]
+            best = max(
+                opts,
+                key=lambda u: (expression_weight(m_at(u), ear, mar) * (PAUSE_BONUS if pause_at(u, words) else 1.0), -abs(u - t)),
+            )
+            nudged.append((lk, best))
+        cand = nudged
     ranked = []
     for lk, t in cand:
         rgb = frame(t)

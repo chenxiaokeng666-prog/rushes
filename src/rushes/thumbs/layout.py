@@ -397,46 +397,62 @@ def clear_of_face(
 
 
 # ------------------------------------------------------------------------------------------------- the scene
-def _tuck_eval(lines: list[dict], font: str, sub_a: np.ndarray, face: list[float]) -> dict | None:
-    """Occlusion of a candidate tuck from per-letter crops: None when a glyph touches the face box, else
-    ``{max_letter_hidden, first_letter_hidden}``."""
+def _tuck_eval(masks: list, dy: float, sub_a: np.ndarray, face: list[float]) -> dict | None:
+    """Occlusion of a candidate tuck (letter crops from `letter_masks`, moved down ``dy`` px): None when a glyph
+    touches the face box or leaves the canvas, else ``{max_letter_hidden, first_letter_hidden}``."""
     H, W = sub_a.shape
     fx0, fy0 = int(face[0]), int(face[1])
     fx1, fy1 = int(np.ceil(face[0] + face[2])), int(np.ceil(face[1] + face[3]))
     worst, first = 0.0, 0.0
-    for _wi, li, x0, y0, cov in letter_masks(lines, font):
-        g = cov >= 128
-        n = int(g.sum())
-        if not n:
-            continue
+    d = int(round(dy))
+    for _wi, li, x0, y0, g, n in masks:
+        y0 += d
         h, w = g.shape
         X0, Y0, X1, Y1 = max(0, x0), max(0, y0), min(W, x0 + w), min(H, y0 + h)
-        if X1 <= X0 or Y1 <= Y0:
-            return None  # off the canvas
-        gc = g[Y0 - y0 : Y1 - y0, X0 - x0 : X1 - x0]
+        if X1 - X0 < w or Y1 - Y0 < h:
+            return None  # (partly) off the canvas
         a0, b0, a1, b1 = max(X0, fx0), max(Y0, fy0), min(X1, fx1), min(Y1, fy1)
-        if a1 > a0 and b1 > b0 and gc[b0 - Y0 : b1 - Y0, a0 - X0 : a1 - X0].any():
+        if a1 > a0 and b1 > b0 and g[b0 - Y0 : b1 - Y0, a0 - X0 : a1 - X0].any():
             return None  # a glyph on the face
-        hid = float((gc & (sub_a[Y0:Y1, X0:X1] > 0.5)).sum()) / n
+        hid = float((g & (sub_a[Y0:Y1, X0:X1] > 0.5)).sum()) / n
         worst = max(worst, hid)
         if li == 0:
             first = max(first, hid)
     return {"max_letter_hidden": round(worst, 4), "first_letter_hidden": round(first, 4)}
 
 
+def _tuck_places(tb: dict, fo: list[float], head: float | None, W: int, H: int) -> list[tuple[str, dict, float, float]]:
+    """Where a tucked headline may go for one view, best first: ``(where, text box, lowest baseline, highest
+    baseline)`` in px. ``crown``: the template's box, its last line behind the top of the head; ``shoulder-left`` /
+    ``shoulder-right``: a band beside the face, its last letters behind the shoulder line."""
+    out = []
+    if head is not None and fo[1] - head >= 0.02 * H:
+        out.append(("crown", tb, fo[1] - 0.02 * H, head))
+    gap = 0.03 * W
+    left = (fo[0] - gap) / W - TEXT_MARGIN
+    if left >= 0.22:
+        out.append(("shoulder-left", {**tb, "x": TEXT_MARGIN, "w": left, "align": "left"}, 0.97 * H, fo[1]))
+    right = 1 - TEXT_MARGIN - (fo[0] + fo[2] + gap) / W
+    if right >= 0.22:
+        x = (fo[0] + fo[2] + gap) / W
+        out.append(("shoulder-right", {**tb, "x": x, "w": right, "align": "right"}, 0.97 * H, fo[1]))
+    return out
+
+
 def tuck(
     text: str, font: str, tb: dict, size0: int, frame_size: tuple[int, int], subject: Image.Image, face: list[float],
     target: dict, W: int, H: int, face_max: float,
 ) -> dict | None:  # fmt: skip
-    """Search a text-behind placement: the headline's last line behind the crown of the head (never on the face box),
-    every letter at most ``MAX_HIDDEN`` hidden, at least one at least ``TUCK_MIN_HIDDEN``, first letters untouched.
-    Tries sizes from ``size0`` down to ``max(size0 / 2, TUCK_MIN_SIZE x H)``, then 1..``tb.lines`` lines, then extra
-    zoom towards the face (capped by ``MAX_ENLARGE`` and ``face_max``) to give the head more room, then the height.
-    Returns ``{s, ox, oy, lines, occlusion, bottom, tuck: {size, fit_size, zoom, lines}}`` or None."""
+    """Search a text-behind placement: the headline's last line behind the crown of the head, or beside the face with
+    its last letters behind the shoulder line (`_tuck_places`); never a glyph on the face box, every letter at most
+    ``MAX_HIDDEN`` hidden, at least one at least ``TUCK_MIN_HIDDEN``, first letters untouched. For each place in turn
+    it tries sizes from ``size0`` down to ``max(size0 / 2, TUCK_MIN_SIZE x H)``, 1..``tb.lines`` lines, extra zoom
+    towards the face (capped by ``MAX_ENLARGE`` and ``face_max``), then the height.
+    Returns ``{s, ox, oy, lines, occlusion, bottom, side, tuck: {where, size, fit_size, zoom, lines}}`` or None."""
     words = text.split()
     max_lines = max(1, int(tb.get("lines", 2)))
     floor = max(MIN_SIZE, int(max(0.5 * size0, TUCK_MIN_SIZE * H)))
-    views = []  # per zoom: transform, subject alpha, face box, head top
+    views = []  # per zoom: transform, subject alpha, face box, places
     seen = set()
     for z in TUCK_ZOOMS:
         s, ox, oy = transform(frame_size, W, H, face, target, zoom=z)
@@ -450,38 +466,43 @@ def tuck(
         sub_a = np.asarray(place(subject.convert("RGBA"), W, H, s, ox, oy))[..., 3].astype(np.float32) / 255.0
         cols = sub_a[:, int(max(0, fo[0])) : int(min(W, fo[0] + fo[2]))]
         rows = np.nonzero((cols > 0.5).any(axis=1))[0]
-        if not len(rows) or fo[1] - rows[0] < 0.02 * H:
-            continue  # no crown above the face to hide letters behind
-        views.append((z, s, ox, oy, sub_a, fo, float(rows[0])))
-    if not views:
-        return None
-    size = size0
-    while size >= floor:
-        f = load_font(font, size)
-        lh = line_height(f)
-        desc = f.getmetrics()[1]
-        for k in range(1, min(max_lines, len(words)) + 1):
-            lw = split_lines(words, k)
-            if max(f.getlength(" ".join(x)) for x in lw) > tb["w"] * W:
-                continue
-            for z, s, ox, oy, sub_a, fo, head in views:
-                # the last line's glyphs end around its baseline: put the baseline from the face top up to the crown
-                base = fo[1] - 0.02 * H
-                while base >= head:
-                    y = base - (lh - desc) - lh * (k - 1)
-                    if y < 0.02 * H:
-                        break
-                    lines = place_text(lw, size, font, tb, W, H, y=y)
-                    occ = _tuck_eval(lines, font, sub_a, fo)
-                    if (
-                        occ is not None
-                        and TUCK_MIN_HIDDEN <= occ["max_letter_hidden"] <= MAX_HIDDEN
-                        and occ["first_letter_hidden"] == 0.0
-                    ):
-                        found = {"s": s, "ox": ox, "oy": oy, "lines": lines, "occlusion": occ, "bottom": base + desc}
-                        return found | {"tuck": {"size": size, "fit_size": size0, "zoom": z, "lines": k}}
-                    base -= 0.006 * H
-        size = int(size * 0.92) if size > floor else floor - 1
+        views.append((z, s, ox, oy, sub_a, fo, _tuck_places(tb, fo, float(rows[0]) if len(rows) else None, W, H)))
+    for where in ("crown", "shoulder-left", "shoulder-right"):
+        size = size0
+        while size >= floor:
+            f = load_font(font, size)
+            lh = line_height(f)
+            desc = f.getmetrics()[1]
+            for k in range(1, min(max_lines, len(words)) + 1):
+                lw = split_lines(words, k)
+                width = max(f.getlength(" ".join(x)) for x in lw)
+                for z, s, ox, oy, sub_a, fo, places in views:
+                    for name, box, lo, hi in places:
+                        if name != where or width > box["w"] * W:
+                            continue
+                        lines0 = place_text(lw, size, font, box, W, H, y=0.0)
+                        masks = [
+                            (wi, li, x0, y0, c >= 128, int((c >= 128).sum())) for wi, li, x0, y0, c in letter_masks(lines0, font)
+                        ]
+                        masks = [m for m in masks if m[5]]
+                        base, step = lo, (0.006 if where == "crown" else 0.01) * H
+                        while base >= hi:
+                            y = base - (lh - desc) - lh * (k - 1)
+                            if y < 0.02 * H:
+                                break
+                            occ = _tuck_eval(masks, y, sub_a, fo)
+                            if (
+                                occ is not None
+                                and TUCK_MIN_HIDDEN <= occ["max_letter_hidden"] <= MAX_HIDDEN
+                                and occ["first_letter_hidden"] == 0.0
+                            ):
+                                lines = place_text(lw, size, font, box, W, H, y=y)
+                                side = {"crown": "top", "shoulder-left": "left", "shoulder-right": "right"}[where]
+                                found = {"s": s, "ox": ox, "oy": oy, "lines": lines, "occlusion": occ, "side": side}
+                                found |= {"bottom": base + desc, "box": box}
+                                return found | {"tuck": {"where": where, "size": size, "fit_size": size0, "zoom": z, "lines": k}}
+                            base -= step
+            size = int(size * 0.92) if size > floor else floor - 1
     return None
 
 
@@ -592,8 +613,13 @@ def build(
 
     if tucked:
         lines = tucked["lines"]
-        bottom = min(0.95, tucked["bottom"] / H)
-        panel = {"side": "top", "from": round(max(0.0, bottom - 0.06), 4), "to": round(min(1.0, bottom + PANEL_FADE), 4)}
+        tb = tucked["box"]
+        if tucked["side"] == "top":
+            far = min(0.95, tucked["bottom"] / H)
+            panel = {"side": "top", "from": round(max(0.0, far - 0.06), 4), "to": round(min(1.0, far + PANEL_FADE), 4)}
+        else:  # beside the face: the scrim covers the band and fades towards the speaker
+            far = tb["x"] + tb["w"] if tucked["side"] == "left" else 1 - tb["x"]
+            panel = {"side": tucked["side"], "from": round(min(0.95, far), 4), "to": round(min(1.0, far + PANEL_FADE), 4)}
         if not L.get("panel"):
             panel = None
     else:

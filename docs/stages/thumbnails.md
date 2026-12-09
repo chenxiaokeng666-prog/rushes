@@ -15,7 +15,8 @@ generated, restored, relit or upscaled (ADR 0010).
    take: MediaPipe Face Landmarker gives the eye aspect ratio (the smaller of the two eyes) and the inner-lip gap over
    the mouth width. Their medians and spreads come from a sparse sample of the take. A frame under 0.75 x the median
    eye opening (a blink or a squint) is rejected, the others are weighted by it; a mouth wider than median + 2 spreads
-   (mid-word) is penalised; a smile adds a little. Pauses between words and the moment after a sentence end (from
+   (mid-word) is penalised, and below that a more closed mouth scores higher (a talker's usual mouth is mid-word);
+   a smile adds a little. Each candidate first moves to the best of the frames 0.2 and 0.4 s either side. Pauses between words and the moment after a sentence end (from
    `work/words.json`) are preferred, since the mouth is at rest there. Picks are ranked with sharpness and exposure,
    at least 2 s apart, and each is refined to the best of the two source frames on either side by eye opening.
    Without MediaPipe a YuNet measure of eye openness stands in (the mouth is then not measured); with neither, only
@@ -35,8 +36,9 @@ generated, restored, relit or upscaled (ADR 0010).
    canvas would need more than 1.5x and the frame has a face, the candidate becomes a text layout on a plain surface
    with the reason recorded. Text never covers a face. If the template's text box would, the headline moves to the
    largest band clear of the face, and its scrim moves with it.
-   `text-behind` tucks the headline's last line behind the crown of the head (the subject layered over the text).
-   It searches, in order, the font size (from the fitted size down to half of it, or 8 % of the height), one or more
+   `text-behind` tucks the headline behind the speaker (the subject layered over the text): its last line behind
+   the crown of the head, or, when the crown has no room (a head near the top of the frame), in a band beside the
+   face with its last letters behind the shoulder line. For each place in turn it searches the font size (from the fitted size down to half of it, or 8 % of the height), one or more
    lines, extra zoom toward the face (within 1.5x and the top of `face_range`, giving the head more room), and the
    height. A placement counts only when every letter is at most 30 % hidden, at least one letter is 5 % hidden or
    more (otherwise it is not behind anything), the first letter of every word is untouched, and no glyph lies on the
