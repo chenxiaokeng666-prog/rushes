@@ -22,7 +22,9 @@ Pure functions the ``camoverlay`` stage strings together; no profile or run fold
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+import subprocess
+from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
 
 import numpy as np
 
@@ -276,3 +278,250 @@ def region_scores(frames: Iterable[np.ndarray], regions: dict[str, Sequence[floa
         ms.append(frame_measures(prev, f, regions))
         prev = f
     return combine(ms, regions)
+
+
+# ------------------------------------------------------------------------------------------------- styles
+def _rrect(w: int, h: int, r: float, inset: float = 0.0) -> np.ndarray:
+    """Coverage 0..1 of a rounded rectangle filling w x h (corner radius ``r``), shrunk by ``inset`` px: an analytic
+    signed distance per pixel centre, anti-aliased over one pixel."""
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    xx += 0.5
+    yy += 0.5
+    hw, hh = w / 2 - inset, h / 2 - inset
+    r = max(0.0, min(r - inset, hw, hh))
+    qx = np.abs(xx - w / 2) - (hw - r)
+    qy = np.abs(yy - h / 2) - (hh - r)
+    d = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0) - r
+    return np.clip(0.5 - d, 0, 1).astype(np.float32)
+
+
+def _radius(style: str, w: int, h: int) -> float:
+    return min(w, h) / 2 if style == "circle" else RADIUS * w
+
+
+def shape_alpha(style: str, w: int, h: int, matte: np.ndarray | None = None) -> np.ndarray:
+    """The overlay's coverage at w x h: the rounded rectangle or circle, or for ``cutout`` the matte (body carried to
+    the bottom edge, so the person never floats)."""
+    if style == "cutout":
+        if matte is None:
+            raise ValueError("the cutout style needs the matte's alpha")
+        a = np.clip(np.asarray(matte, np.float32), 0, 1).copy()
+        band = max(2, h // 60)
+        a[-band:, :] = np.maximum(a[-band:, :], a[-band - 1, :])
+        return a
+    return _rrect(w, h, _radius(style, w, h))
+
+
+def ring_alpha(style: str, w: int, h: int, W: int) -> np.ndarray | None:
+    """The faint white inset ring of the box styles (``RING_PX`` at 1080p, scaled with the frame width); None for the
+    cut-out."""
+    if style == "cutout":
+        return None
+    px = RING_PX * W / 1920
+    r = _radius(style, w, h)
+    return ((_rrect(w, h, r) - _rrect(w, h, r, inset=px)) * RING_ALPHA).astype(np.float32)
+
+
+def _resize(a: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    from PIL import Image  # noqa: PLC0415
+
+    if (a.shape[1], a.shape[0]) == size:
+        return a
+    if a.ndim == 2:
+        return np.asarray(Image.fromarray(a.astype(np.float32), "F").resize(size, Image.BILINEAR), np.float32)
+    chans = [np.asarray(Image.fromarray(a[..., c].astype(np.float32), "F").resize(size, Image.BILINEAR)) for c in range(3)]
+    return np.stack(chans, -1).astype(np.float32)
+
+
+def _shadow(A: np.ndarray, W: int) -> np.ndarray:
+    """Two-layer soft shadow from a coverage map: a wide soft lift and a tight contact shadow, both offset downwards.
+    Blurred at half resolution (the blur dominates the cost; a soft shadow loses nothing)."""
+    from scipy.ndimage import gaussian_filter, shift  # noqa: PLC0415
+
+    S = W / 1920
+    h, w = A.shape
+    small = _resize(A, (max(1, w // 2), max(1, h // 2)))
+    wide = gaussian_filter(shift(small, (3 * S, 0), order=1), 11 * S, truncate=3.0) * SHADOW
+    tight = gaussian_filter(shift(small, (1 * S, 0), order=1), 2 * S, truncate=3.0) * SHADOW * 0.5
+    sh = 1 - (1 - np.clip(wide, 0, 1)) * (1 - np.clip(tight, 0, 1))
+    return _resize(sh.astype(np.float32), (w, h))
+
+
+class Styler:
+    """Renders one span's frames: an RGBA canvas (the registered box) with the overlay at ``at``. The box styles'
+    shape, ring and full-visibility shadow are made once."""
+
+    def __init__(
+        self, style: str, size: tuple[int, int], canvas: tuple[int, int], at: tuple[int, int], W: int, shadow: bool = True
+    ):
+        if style not in STYLES:
+            raise ValueError(f"unknown camera overlay style {style!r}")
+        self.style, self.size, self.canvas, self.at, self.W, self.shadow = style, size, canvas, at, W, shadow
+        w, h = size
+        self.shape = None if style == "cutout" else shape_alpha(style, w, h)
+        self.ring = ring_alpha(style, w, h, W)
+        self._full: tuple[np.ndarray, np.ndarray] | None = None  # (A, shadow) at vis 1, box styles
+
+    def frame(self, cam: np.ndarray, vis: float = 1.0, matte: np.ndarray | None = None) -> np.ndarray:
+        cw, ch = self.canvas
+        out = np.zeros((ch, cw, 4), np.uint8)
+        if vis <= 0.002:
+            return out
+        w, h = self.size
+        if cam.shape[:2] != (h, w):
+            raise ValueError(f"camera frame is {cam.shape[1]}x{cam.shape[0]}, the overlay is {w}x{h}")
+        img = cam.astype(np.float32)
+        a = self.shape if self.shape is not None else shape_alpha("cutout", w, h, matte)
+        ring = self.ring
+        x, y = float(self.at[0]), float(self.at[1])
+        if self.style == "cutout":
+            y += (1 - vis) * (h * 1.06 + 40 * self.W / 1920)  # sinks below the bottom edge
+        elif vis < 1:  # box styles: 92 -> 100 % about the centre, fading in
+            s = POP_SCALE + (1 - POP_SCALE) * vis
+            nw, nh = max(1, round(w * s)), max(1, round(h * s))
+            x += (w - nw) / 2
+            y += (h - nh) / 2
+            img, a = _resize(img, (nw, nh)), _resize(a, (nw, nh)) * vis
+            ring = _resize(ring, (nw, nh)) * vis if ring is not None else None
+        if ring is not None:
+            img = img * (1 - ring[..., None]) + 255 * ring[..., None]
+        xi, yi = int(round(x)), int(round(y))
+        A = np.zeros((ch, cw), np.float32)
+        col = np.zeros((ch, cw, 3), np.float32)
+        hh, ww = a.shape
+        x0, y0, x1, y1 = max(0, xi), max(0, yi), min(cw, xi + ww), min(ch, yi + hh)
+        if x1 > x0 and y1 > y0:
+            A[y0:y1, x0:x1] = a[y0 - yi : y1 - yi, x0 - xi : x1 - xi]
+            col[y0:y1, x0:x1] = img[y0 - yi : y1 - yi, x0 - xi : x1 - xi]
+        if self.shadow:
+            if self.shape is not None and vis >= 1:
+                if self._full is None:
+                    self._full = (A, _shadow(A, self.W))
+                sh = self._full[1]
+            else:
+                sh = _shadow(A, self.W)
+            Ao = A + sh * (1 - A)
+        else:
+            Ao = A
+        col = col * (A / np.maximum(Ao, 1e-4))[..., None]  # straight alpha: the picture over a black shadow
+        out[..., :3] = np.clip(col + 0.5, 0, 255).astype(np.uint8)
+        out[..., 3] = np.clip(Ao * 255 + 0.5, 0, 255).astype(np.uint8)
+        return out
+
+
+def render_frame(
+    cam: np.ndarray,
+    style: str,
+    canvas: tuple[int, int],
+    at: tuple[int, int],
+    W: int,
+    vis: float = 1.0,
+    matte: np.ndarray | None = None,
+    shadow: bool = True,
+) -> np.ndarray:
+    """One RGBA frame (straight alpha, ``canvas`` w x h) with the overlay-sized camera picture ``cam`` drawn at ``at``
+    in ``style``; ``W`` is the output frame width (ring and shadow scale with it)."""
+    return Styler(style, (cam.shape[1], cam.shape[0]), canvas, at, W, shadow).frame(cam, vis, matte)
+
+
+# ------------------------------------------------------------------------------------------------- clips
+def _decode(src: dict, crop: Sequence[int], size: tuple[int, int], fps: float, pix: str) -> Iterator[np.ndarray]:
+    """``src["frames"]`` frames of ``src["path"]`` from frame ``src["f0"]`` on the file conformed to ``fps`` (render's
+    grid, as `rushes.engines.matte.decode_range`), cropped to ``crop`` and scaled to ``size``: RGB uint8 (``rgb24``,
+    converted with ``src["matrix"]``/``src["range"]``) or alpha float 0..1 (``gray16le``)."""
+    from ..engines.matte import PREROLL_S, TAIL_CLONE  # noqa: PLC0415
+    from ..media import cfr_filter  # noqa: PLC0415
+    from .skin import SWS_FLAGS  # noqa: PLC0415
+
+    f0, n = int(src["f0"]), int(src["frames"])
+    w, h = size
+    cx, cy, cw, chh = (int(v) for v in crop)
+    ss = max(0.0, f0 / fps - PREROLL_S)
+    seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
+    vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
+    vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f0 + n},setpts=PTS-STARTPTS,"
+    vf += f"crop={cw}:{chh}:{cx}:{cy},"
+    if pix == "rgb24":
+        m, r = src.get("matrix") or "bt709", src.get("range") or "tv"
+        vf += f"scale={w}:{h}:in_color_matrix={m}:in_range={r}:flags=area+{SWS_FLAGS},format=rgb24"
+        nbytes, dt, shape = w * h * 3, np.uint8, (h, w, 3)
+    else:
+        vf += f"scale={w}:{h}:flags=area,format=gray16le"
+        nbytes, dt, shape = w * h * 2, np.dtype("<u2"), (h, w)
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(src["path"]), "-map", "0:v:0", "-an", "-vf", vf]
+    cmd += ["-fps_mode", "passthrough", "-frames:v", str(n), "-f", "rawvideo", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert proc.stdout is not None
+    last = None
+    k = 0
+    try:
+        while k < n:
+            buf = proc.stdout.read(nbytes)
+            if len(buf) < nbytes:
+                break
+            a = np.frombuffer(buf, dt).reshape(shape)
+            last = a if pix == "rgb24" else a.astype(np.float32) / 65535
+            k += 1
+            yield last
+    finally:
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    while k < n:  # a short source (rush end): hold its last frame, or nothing at all
+        k += 1
+        yield last if last is not None else (np.zeros(shape, np.uint8) if pix == "rgb24" else np.zeros(shape, np.float32))
+
+
+def render_run(run: dict, cfg: dict, dst: Path) -> None:
+    """Write one span as an alpha clip: ProRes 4444 (10-bit 4:4:4 with a 16-bit alpha plane, BT.709 tagged) with
+    exactly ``sum(source frames)`` frames at ``run["fps"]``, the size of the registered box.
+
+    ``run``: ``style``; ``size`` [W, H] of the output frame; ``fps``; ``box`` [x, y, w, h] (output px, the clip's
+    extent); ``overlay`` [x, y, w, h] (the camera picture inside the box); ``crop`` [x, y, w, h] (camera px);
+    ``sources`` [{path, f0, frames, matrix?, range?, alpha?}] in output order (``alpha``: the matte file for the
+    cut-out, read from the same ``f0``); ``enter`` / ``exit`` (pop in / out). ``cfg``: ``morph_s``, ``shadow``."""
+    from ..media import count_frames, fps_rational  # noqa: PLC0415
+
+    W = int(run["size"][0])
+    fps = float(run["fps"])
+    _, _, bw, bh = (int(v) for v in run["box"])
+    ox, oy, ow, oh = (int(v) for v in run["overlay"])
+    style = run["style"]
+    n = sum(int(s["frames"]) for s in run["sources"])
+    styler = Styler(style, (ow, oh), (bw, bh), (ox, oy), W, bool(cfg.get("shadow", True)))
+    r = fps_rational(fps)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{bw}x{bh}"]
+    cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-"]
+    cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4444"]
+    cmd += ["-alpha_bits", "16", "-vendor", "apl0", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+    cmd += ["-color_range", "tv", "-an", str(tmp)]
+    enc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert enc.stdin is not None
+    dur, k = n / fps, 0
+    try:
+        for src in run["sources"]:
+            frames = _decode(src, run["crop"], (ow, oh), fps, "rgb24")
+            mattes = _decode({**src, "path": src["alpha"]}, run["crop"], (ow, oh), fps, "gray16le") if style == "cutout" else None
+            for cam in frames:
+                vis = visibility(k / fps, dur, bool(run.get("enter")), bool(run.get("exit")), float(cfg.get("morph_s", 0.35)))
+                m = next(mattes) if mattes is not None else None
+                enc.stdin.write(styler.frame(cam, vis, m).tobytes())
+                k += 1
+        enc.stdin.close()
+    except BaseException:
+        enc.kill()
+        enc.wait()
+        tmp.unlink(missing_ok=True)
+        raise
+    err = enc.stderr.read().decode(errors="replace") if enc.stderr else ""
+    if enc.wait() != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"camera overlay encode failed: {err.strip()[-500:]}")
+    got = count_frames(tmp)
+    if got != n:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"camera overlay clip has {got} frames, the span needs {n}")
+    tmp.replace(dst)

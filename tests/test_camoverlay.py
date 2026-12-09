@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+from pathlib import Path
+
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from rushes.media import count_frames, probe, video_stream
 from rushes.picture import camoverlay as C
+
+from .conftest import has_ffmpeg
+
+ffmpeg_only = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 
 CFG = {"busy": 0.05, "calm_ratio": 0.5, "min_dwell": 4.0, "hide_busy": 0.25, "morph_s": 0.35, "shadow": True}
 
@@ -207,3 +216,160 @@ def test_corner_scores_find_the_busy_corner():
     regions = {"right": (0.65, 0.6, 0.35, 0.4), "left": (0.0, 0.6, 0.35, 0.4)}
     s = C.region_scores(frames, regions)
     assert s["right"] > 0.25 and s["left"] < 0.01
+
+
+# ------------------------------------------------------------------------------------------------- styles
+GOLDEN = Path(__file__).parent / "golden" / "camoverlay_rounded.png"
+
+
+def ssim(a: np.ndarray, b: np.ndarray) -> float:
+    """Mean SSIM of two RGB images on luma (Gaussian window, sigma 1.5; Wang et al. 2004)."""
+    from scipy.ndimage import gaussian_filter
+
+    def luma(x: np.ndarray) -> np.ndarray:
+        return x[..., :3].astype(np.float64) @ np.array([0.299, 0.587, 0.114])
+
+    x, y = luma(a), luma(b)
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    mx, my = gaussian_filter(x, 1.5), gaussian_filter(y, 1.5)
+    vx = gaussian_filter(x * x, 1.5) - mx * mx
+    vy = gaussian_filter(y * y, 1.5) - my * my
+    cxy = gaussian_filter(x * y, 1.5) - mx * my
+    s = ((2 * mx * my + c1) * (2 * cxy + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))
+    return float(s.mean())
+
+
+def synthetic_camera(w: int, h: int) -> np.ndarray:
+    """A camera-like picture with no person in it: a warm gradient wall, a dark disc and a bright stripe."""
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = np.stack([120 + 80 * xx / w, 90 + 60 * yy / h, 70 + 40 * (1 - xx / w)], -1)
+    disc = (xx - 0.5 * w) ** 2 + (yy - 0.45 * h) ** 2 < (0.22 * h) ** 2
+    img[disc] = (60, 50, 45)
+    img[int(0.8 * h) : int(0.86 * h), :] = (230, 225, 210)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def synthetic_screen(w: int, h: int) -> np.ndarray:
+    """A screen-like frame: dark editor background with rows of light text bars."""
+    img = np.full((h, w, 3), (30, 32, 38), np.uint8)
+    for r in range(int(0.08 * h), h - 10, 22):
+        img[r : r + 8, 40 : 40 + (r * 37) % (w - 80)] = (180, 190, 200)
+    return img
+
+
+def over(base: np.ndarray, rgba: np.ndarray, x: int, y: int) -> np.ndarray:
+    out = base.astype(np.float32).copy()
+    h, w = rgba.shape[:2]
+    a = rgba[..., 3:4].astype(np.float32) / 255
+    out[y : y + h, x : x + w] = out[y : y + h, x : x + w] * (1 - a) + rgba[..., :3].astype(np.float32) * a
+    return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+
+def golden_scene() -> np.ndarray:
+    W, H = 640, 360
+    crop = (0, 0, 320, 180)
+    w, h = C.corner_size("rounded", crop, 0.22, W, H)
+    x, y = C.corner_xy("rounded", "right", w, h, 0.025, W, H)
+    bx, by, bw, bh = C.overlay_box(x, y, w, h, W, H)
+    rgba = C.render_frame(synthetic_camera(w, h), "rounded", (bw, bh), (x - bx, y - by), W)
+    return over(synthetic_screen(W, H), rgba, bx, by)
+
+
+def test_rounded_style_golden_still():
+    from PIL import Image
+
+    got = golden_scene()
+    if os.environ.get("RUSHES_UPDATE_GOLDEN") == "1":
+        GOLDEN.parent.mkdir(exist_ok=True)
+        Image.fromarray(got).save(GOLDEN)
+    want = np.asarray(Image.open(GOLDEN).convert("RGB"))
+    assert want.shape == got.shape
+    assert ssim(got, want) >= 0.99
+    assert ssim(got[180:, 320:], want[180:, 320:]) >= 0.99  # the quarter holding the overlay, so it is not diluted
+
+
+def test_shapes_ring_and_shadow():
+    a = C.shape_alpha("rounded", 200, 112)
+    assert a[56, 100] == 1.0 and a[0, 0] == 0.0 and 0 < a[0, 100] <= 1.0  # corners cut, edges anti-aliased
+    c = C.shape_alpha("circle", 100, 100)
+    assert c[50, 50] == 1.0 and c[2, 2] == 0.0 and c[0, 50] < 1.0
+    ring = C.ring_alpha("rounded", 422, 238, 1920)
+    row = ring[119]
+    assert 0 < row.max() <= C.RING_ALPHA + 1e-6
+    assert np.count_nonzero(row[:211] > 0.01) <= 3  # the border is at most 2 px wide at 1080p (+1 px anti-aliasing)
+    assert C.ring_alpha("cutout", 100, 100, 1920) is None
+    cam = np.full((112, 200, 3), 200, np.uint8)
+    fr = C.render_frame(cam, "rounded", (260, 172), (30, 30), 1920)
+    assert fr.shape == (172, 260, 4)
+    assert fr[86, 130, 3] == 255 and tuple(fr[86, 130, :3]) == (200, 200, 200)  # the picture itself is untouched
+    assert 0 < fr[145, 130, 3] < 255  # soft shadow below
+    assert fr[2, 2, 3] <= 2  # the shadow has faded out by the canvas edge
+    flat = C.render_frame(cam, "rounded", (260, 172), (30, 30), 1920, shadow=False)
+    assert flat[145, 130, 3] == 0
+    assert C.render_frame(cam, "rounded", (260, 172), (30, 30), 1920, vis=0.0)[..., 3].max() == 0
+    half = C.render_frame(cam, "rounded", (260, 172), (30, 30), 1920, vis=0.5)
+    assert 0 < half[86, 130, 3] < 255
+
+
+def test_cutout_frame_follows_the_matte():
+    cam = np.full((100, 80, 3), 150, np.uint8)
+    matte = np.zeros((100, 80), np.float32)
+    matte[30:, 20:60] = 1.0
+    fr = C.render_frame(cam, "cutout", (80, 130), (0, 30), 1920, matte=matte, shadow=False)
+    assert fr[30 + 60, 40, 3] == 255 and fr[30 + 60, 5, 3] == 0
+    assert fr[30 + 10, 40, 3] == 0  # no matte, no picture: the room is gone
+    with pytest.raises(ValueError):
+        C.render_frame(cam, "cutout", (80, 130), (0, 30), 1920)
+
+
+def _ff(*args) -> None:
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True, capture_output=True)
+
+
+def _alpha_of(path: Path, w: int, h: int, frame: int) -> np.ndarray:
+    raw = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-vf",
+            f"select=eq(n\\,{frame})",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+    ).stdout
+    return np.frombuffer(raw, np.uint8).reshape(h, w, 4)[..., 3]
+
+
+@ffmpeg_only
+def test_render_run_writes_exact_alpha_frames(tmp_path):
+    cam = tmp_path / "cam.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30", "-t", 2, "-pix_fmt", "yuv420p", cam)
+    run = {
+        "style": "rounded",
+        "size": [640, 360],
+        "fps": 30.0,
+        "box": [400, 230, 220, 120],
+        "overlay": [20, 20, 140, 80],
+        "crop": [40, 0, 240, 136],
+        "sources": [{"path": str(cam), "f0": 5, "frames": 20}, {"path": str(cam), "f0": 40, "frames": 13}],
+        "enter": True,
+        "exit": True,
+    }
+    dst = tmp_path / "cam-0000.mov"
+    C.render_run(run, CFG, dst)
+    assert count_frames(dst) == 33
+    vs = video_stream(probe(dst))
+    assert vs["codec_name"] == "prores" and "a" in vs["pix_fmt"].removeprefix("yuv")  # an alpha plane
+    a = _alpha_of(dst, 220, 120, 16)
+    assert a[60, 90] > 250 and a[2, 2] < 3  # mid-span: opaque picture, clear outside the shadow
+    assert _alpha_of(dst, 220, 120, 0).max() < 3  # pops in from nothing
