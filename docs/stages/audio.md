@@ -4,7 +4,9 @@
 
 ## What it does
 
-Cuts the master audio to the edit list with a short fade at every cut (no clicks), finishes the voice, optionally mixes a ducked music bed and placed sound effects, and brings the result to a loudness target under a true-peak ceiling. It then measures the output and applies the gates. The result is `work/mix.wav`, which `render` muxes into the master with the one AAC encode.
+Cuts the master audio to the edit list, finishes the voice, optionally mixes a ducked music bed and placed sound effects, and brings the result to a loudness target under a true-peak ceiling. It then measures the output and applies the gates. The result is `work/mix.wav`, which `render` muxes into the master with the one AAC encode.
+
+**Joins** (`audio.joins`, both chains). `crossfade` (default): at every join between pieces that do not touch in the source, the outgoing piece runs on into its handle and the incoming one starts early in its own. They overlap for `audio.crossfade_ms` (10 ms) around the cut with equal-power (quarter-sine) gains. The room tone on the two sides is uncorrelated, so its power stays constant: a cut never drops to digital silence. Every piece keeps exactly its own sample count, so picture timing and the frame-count and A/V gates do not move. Handles clamp to a third of each piece, and pieces that touch in the source pass through untouched. `roomtone`: the `cut.fade_ms` fades, with the take's own room tone laid under each fade at the complementary power. The room tone is the quietest pause frames, at least 120 ms from any word, joined by sine-window overlap-add (`rushes.audio.chain.room_tone`). `fade`: the v0.1 fades to and from silence. The head and tail of the edit fade from and to silence in every mode.
 
 Two chains, picked by `audio.chain`:
 
@@ -20,9 +22,9 @@ Two chains, picked by `audio.chain`:
 8. Leveler (`audio.compress`): a slow RMS 2:1 at the working level (20 ms attack, 300 ms release, soft knee).
 9. Peak catcher: a look-ahead limiter set so that peaks end 14 dB over the loudness that is left. Never more than the ceiling allows.
 10. Linear gain to `audio.target_lufs` (no dynamic loudness normalisation, so nothing pumps).
-11. Music bed (`audio.music`): looped to length, sitting `music_duck_db - duck_db` under the voice. It ducks another `duck_db` while the voice speaks, using the words as the speech mask, with `duck_attack` and `duck_release` ballistics.
+11. Music bed (`audio.music`, kept stereo; a mono file goes on both channels): looped to length, sitting `music_duck_db - duck_db` under the voice. It ducks another `duck_db` while the voice speaks, using the words as the speech mask. Pauses shorter than `duck_hold` (1.2 s) are held ducked, so the bed does not swell in every breath; it rises only in real gaps. Then the `duck_attack` and `duck_release` ballistics.
 12. SFX bus: each event is measured on its own (max momentary loudness) and placed a set distance under the voice's 95th-percentile momentary loudness.
-13. Master: a linear gain solved with the limiter in the loop, so it lands within 0.05 LU of the target, then a 4x-oversampled look-ahead true-peak limiter at `audio.true_peak` - 0.1 dB as a safety that should rarely act.
+13. Master: a stereo bus, with the mono voice and SFX centred at -3 dB per channel (the same pan law ffmpeg uses, so loudness is unchanged) and the beds as they are. Then a linear gain solved with the limiter in the loop, so it lands within 0.05 LU of the target, then a linked 4x-oversampled look-ahead true-peak limiter at `audio.true_peak` - 0.1 dB as a safety that should rarely act.
 
 Loudness is measured with ITU-R BS.1770-4 in numpy and checked against pyloudnorm in the tests.
 
@@ -61,7 +63,7 @@ Denoise `auto` measures the room tone. In the voice chain it is measured in the 
 
 - **numpy/scipy** (BSD-3-Clause) carry the voice chain: zero-phase band splits, envelopes and ballistics at 1 ms, and a look-ahead limiter on 4x-oversampled peaks. Each stage is a small function you can read and test.
 
-Loudness target: YouTube's reference is about -14 LUFS and it turns loud audio down but never quiet audio up. The default here is -16 LUFS, which keeps more dynamics for speech. Set `audio.target_lufs = -14` if you prefer to match the reference.
+Loudness target: `audio.target_lufs = "platform"` (the base default) takes the first listed platform's `loudness_reference_lufs`, and `qa.max_true_peak = "platform"` takes its `true_peak_dbtp`. For `youtube` that is -14 LUFS / -1.0 dBTP. YouTube turns loud audio down to about -14 but never turns quiet audio up, so a -16 master plays 2 dB quieter than its neighbours. `rushes profile explain` names the platform file as the source. A number in the profile wins; set `audio.target_lufs = -16` to keep more dynamics. `audio.true_peak` (-1.5) is the mix's limiter ceiling. It sits 0.5 dB under the delivered ceiling, as headroom for the AAC encode's inter-sample overshoot; qa gates the delivered master at `qa.max_true_peak`.
 
 Alternatives:
 
@@ -84,8 +86,10 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 
 | Key | Default | Meaning |
 |---|---|---|
-| `audio.target_lufs` | `-16.0` | Integrated loudness of the master (LUFS). |
-| `audio.true_peak` | `-1.5` | True-peak ceiling (dBTP). |
+| `audio.target_lufs` | `"platform"` | Integrated loudness of the master (LUFS); `platform` = the platform file's (youtube: -14). |
+| `audio.true_peak` | `-1.5` | True-peak ceiling of the mix (dBTP), under the delivered ceiling. |
+| `audio.joins` | `"crossfade"` | `crossfade`, `roomtone` or `fade` (v0.1): how pieces join. |
+| `audio.crossfade_ms` | `10.0` | Equal-power crossfade length at each join (ms). |
 | `audio.highpass` | `70.0` | High-pass filter in Hz for rumble; 0 is off. |
 | `audio.chain` | `"voice"` | `voice` (measured finish chain) or `simple` (v0.1). |
 | `audio.denoise` | `"auto"` | `auto`, `off`, `deepfilternet` or `afftdn`. |
@@ -98,11 +102,12 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 | `audio.duck_db` | `12.0` | voice chain: how far the music dips while the voice speaks. |
 | `audio.duck_attack` | `0.05` | voice chain: ducking attack (s). |
 | `audio.duck_release` | `0.5` | voice chain: ducking release (s). |
+| `audio.duck_hold` | `1.2` | voice chain: pauses shorter than this (s) keep the music ducked. |
 | `audio.music` | `""` | Path to a music bed; empty is none. Record its licence yourself. |
 | `audio.music_duck_db` | `18.0` | Music level under speech, in dB below the voice. |
-| `cut.fade_ms` | `30` | Fade at every cut. |
+| `cut.fade_ms` | `30` | Fade at every cut with `audio.joins` `roomtone` or `fade`. |
 | `qa.loudness_tolerance` | `1.0` | Output must be within this many LU of the target. |
-| `qa.max_true_peak` | `-1.0` | Output true peak must be at or below this. |
+| `qa.max_true_peak` | `"platform"` | Delivered true peak must be at or below this (youtube: -1.0). |
 | `qa.min_crest` | `9.0` | voice chain: minimum voice crest (dB). |
 | `qa.max_limiter_share` | `0.05` | voice chain: most time the master limiter may be in gain reduction. |
 | `qa.max_pause_floor` | `-55.0` | voice chain: loudest allowed room tone in the pauses (dBFS). |
@@ -110,7 +115,7 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 ## Inputs and outputs
 
 - Input: `work/voice.wav`, `work/edl.json`, and `work/words.json` if present (used to measure room tone in pauses).
-- `work/mix.wav`: the finished audio, 48 kHz mono.
+- `work/mix.wav`: the finished audio, 48 kHz; stereo from the voice chain (voice centred), mono from the simple chain. `render` delivers stereo AAC (`-ac 2`, `render.audio_bitrate` 384k); a mono mix is upmixed at -3 dB per channel, so its loudness is kept.
 - `work/audio.json`: measurements before and after (integrated loudness, true peak, loudness range, crest, crest999, window crest, band balance, room-tone floor, clipped samples), every chain stage's numbers (`stages`), the master limiter's share of time in gain reduction (`limiter_share`), the steps applied, and the gate results.
 - Intermediate files: `work/voice_edit.wav`; voice chain: `work/voice_bus.wav`, `work/fx_bus.wav`; simple chain: `work/voice_clean.wav`, `work/voice_music.wav`.
 
@@ -122,7 +127,7 @@ CPU only. The hardware table lists `cpu` as the single backend for this stage.
 
 ```
 rushes run <take> --profile talking-head --only audio
-rushes run <take> --profile talking-head --set audio.target_lufs=-14 --only audio
+rushes run <take> --profile talking-head --set audio.target_lufs=-16 --only audio
 rushes run <take> --profile talking-head --set audio.denoise=deepfilternet --only audio
 rushes run <take> --profile talking-head --set audio.chain='"simple"' --only audio
 rushes run <take> --profile talking-head --set audio.music=./bed.wav --set audio.music_duck_db=16 --only audio
