@@ -12,6 +12,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+from .. import overlays as overlays_mod
 from ..artifacts import read_artifact, write_artifact
 from ..hardware import ENCODERS, EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt, pick_encoder
 from ..media import Colour, audio_streams, count_frames, fps_rational, output_colour, probe, video_stream
@@ -35,20 +36,21 @@ MAX_RUNS = 8  # pieces (open decoders) per window part
 
 
 def load_overlays(ctx: Ctx) -> list[dict]:
-    """The overlay manifest (work/overlays.json), or none."""
-    f = ctx.w("overlays.json")
-    return list(read_artifact(f, "overlays").get("overlays") or []) if f.exists() else []
+    """Every stage's registered overlays (work/overlays/<stage>.json), merged."""
+    return overlays_mod.load(ctx)
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "overlays.json", MEZZ_DIR]
+    fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", MEZZ_DIR]
     clips = []
     try:
         clips = [Path(o["clip"]) for o in load_overlays(ctx) if o.get("clip")]
     except Exception:  # noqa: BLE001 - a broken manifest is reported by the stage itself
         clips = []
     bumpers = [Path(v).expanduser() for v in (ctx.p("render.intro"), ctx.p("render.outro")) if v]
-    return [ctx.w(f) for f in fixed] + clips + bumpers + [ctx.take / "edits.json"]  # redact (V10) reads edits.json
+    return (
+        [ctx.w(f) for f in fixed] + overlays_mod.files(ctx) + clips + bumpers + [ctx.take / "edits.json"]
+    )  # redact (V10) reads edits.json
 
 
 def _delivery_choices(ctx: Ctx) -> list[EncoderChoice]:

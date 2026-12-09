@@ -1,4 +1,4 @@
-"""Overlay manifest (work/overlays.json) and the v2 edits file."""
+"""Overlay manifests (work/overlays/<stage>.json) and the v2 edits file."""
 
 from __future__ import annotations
 
@@ -20,10 +20,11 @@ from .conftest import has_ffmpeg
 
 def test_register_and_query_overlap(ctx_factory):
     ctx = ctx_factory()
+    ctx.stage = "graphics"
     O.register(ctx, "a", "graphic", 1.0, 3.0, (0.0, 0.0, 0.2, 0.2), None, 0)
     O.register(ctx, "b", "camera", 2.0, 4.0, (0.5, 0.5, 0.25, 0.25), None, 2)
     O.register(ctx, "c", "graphic", 2.5, 3.5, (0.1, 0.1, 0.2, 0.2), None, 1)
-    doc = read_artifact(ctx.w("overlays.json"), "overlays")
+    doc = read_artifact(ctx.w("overlays") / "graphics.json", "overlays")
     assert doc["schema"] == "rushes.overlays/1"
     assert doc["overlays"][0]["box"] == {"x": 0.0, "y": 0.0, "w": 0.2, "h": 0.2}  # the shape render reads
     assert [o["id"] for o in O.active(ctx, 0.5)] == []
@@ -37,7 +38,7 @@ def test_register_and_query_overlap(ctx_factory):
     O.register(ctx, "a", "graphic", 5.0, 6.0, (0.0, 0.0, 0.3, 0.3), None, 0)
     assert [o["id"] for o in O.active(ctx, 1.5)] == []
     assert [o["id"] for o in O.active(ctx, 5.5)] == ["a"]
-    assert len(json.loads(ctx.w("overlays.json").read_text())["overlays"]) == 3
+    assert len(json.loads((ctx.w("overlays") / "graphics.json").read_text())["overlays"]) == 3
     assert not list(ctx.work.glob("*.tmp")) and not list(ctx.work.glob("*.part*"))
 
 
@@ -53,9 +54,56 @@ def test_register_and_query_overlap(ctx_factory):
 )
 def test_register_rejects_bad_ranges_and_boxes(ctx_factory, out0, out1, box):
     ctx = ctx_factory()
+    ctx.stage = "graphics"
     with pytest.raises(RushesError):
         O.register(ctx, "x", "graphic", out0, out1, box, None, 0)
-    assert not ctx.w("overlays.json").exists()
+    assert not O.files(ctx)
+
+
+def test_each_stage_owns_its_overlays(ctx_factory):
+    """One file per stage: a stage re-running drops only its own stale entries and never rewrites another's file."""
+    from rushes.pipeline import Stage, run_stage
+
+    ids = {"camoverlay": ["cam1", "cam2"], "graphics": ["lt1"]}
+
+    def make(name):
+        def fn(ctx):
+            for i, oid in enumerate(ids[name]):
+                O.register(ctx, oid, name, float(i), float(i) + 1, (0, 0, 0.2, 0.2), None, 0)
+
+        return Stage(name, fn, [f"{name}.n"], [], [f"work/overlays/{name}.json"], "", module="rushes.pipeline")
+
+    ctx = ctx_factory(**{"camoverlay.n": 2, "graphics.n": 1})
+    cam, gfx = make("camoverlay"), make("graphics")
+    assert run_stage(ctx, cam) and run_stage(ctx, gfx)
+    assert sorted(o["id"] for o in O.load(ctx)) == ["cam1", "cam2", "lt1"]
+    assert {o["owner"] for o in O.load(ctx)} == {"camoverlay", "graphics"}
+    gfx_file = ctx.w("overlays") / "graphics.json"
+    before = gfx_file.stat().st_mtime_ns
+    ids["camoverlay"] = ["cam1"]  # the camera stage now places one overlay: cam2 is stale and must vanish
+    ctx.profile.values["camoverlay.n"] = 1
+    assert run_stage(ctx, cam)
+    assert sorted(o["id"] for o in O.load(ctx)) == ["cam1", "lt1"]
+    assert gfx_file.stat().st_mtime_ns == before  # graphics' file untouched: its consumers' keys do not move
+    assert O.active(ctx, 0.5) and O.boxes_between(ctx, 0, 1)
+
+
+def test_skipped_stage_overlays_vanish(ctx_factory):
+    from rushes.pipeline import Stage, run_stage
+
+    def fn(ctx):
+        O.register(ctx, "g", "graphic", 0.0, 1.0, (0, 0, 0.2, 0.2), None, 0)
+
+    st = Stage("graphics", fn, [], [], ["work/overlays/graphics.json"], "", module="rushes.pipeline")
+    ctx = ctx_factory()
+    assert run_stage(ctx, st) and O.load(ctx)
+    ctx.profile.values["stages.skip"] = ["graphics"]
+    assert run_stage(ctx, st) and O.load(ctx) == []
+
+
+def test_register_outside_a_stage_is_an_error(ctx_factory):
+    with pytest.raises(RushesError):
+        O.register(ctx_factory(), "x", "graphic", 0.0, 1.0, (0, 0, 0.2, 0.2), None, 0)
 
 
 def test_edits_v2_fields_validate(ctx_factory):

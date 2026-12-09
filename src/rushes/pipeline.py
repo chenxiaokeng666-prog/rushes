@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from . import overlays
 from .artifacts import read_artifact, stale_reason, write_artifact
 from .cache import RunLock, hashes_memo, rush_hashes, stage_key
 from .contract import RushesError
@@ -92,7 +93,7 @@ MODULES = {
 # Pixel-changing stages that can write the mezzanine, in layer order (DESIGN 6 question 7, ADR 0006). The last enabled
 # one writes work/mezz/<piece>.mkv for every piece it processes (skin alone -> skin; skin + bokeh -> bokeh composites the
 # retouched subject over the blurred plate). Matte writes alpha only; camoverlay and graphics write alpha overlay clips
-# registered in work/overlays.json, never the mezzanine. A new pixel-changing stage is added here at its layer position.
+# registered in work/overlays/<stage>.json, never the mezzanine. A new pixel-changing stage is added here at its layer position.
 MEZZANINE_STAGES: list[str] = ["skin", "bokeh"]
 MEZZ_DIR = "mezz"
 
@@ -383,6 +384,7 @@ def mark(ctx: Ctx, name: str, status: str, **info: Any) -> None:
 def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     skip = ctx.p("stages.skip") or []
     if st.name in skip:
+        overlays.clear(ctx, st.name)  # a skipped stage shows no overlay
         mark(ctx, st.name, "skipped", note="stages.skip")
         log(f"{st.name}: skipped (profile stages.skip)")
         return True
@@ -401,6 +403,7 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         log(f"{st.name}: cached")
         return True
     mark(ctx, st.name, "running")
+    overlays.clear(ctx, st.name)  # the stage registers its overlays afresh: one it no longer places vanishes
     before = _snapshot(ctx)
     t = time.time()
     log(f"{st.name}: start")

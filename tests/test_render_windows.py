@@ -298,7 +298,7 @@ def test_no_double_encode_generation(tmp_path, monkeypatch, mezz_codec, bumpers)
             "z": 0,
         }
     ]
-    write_artifact(ctx.w("overlays.json"), "overlays", {"overlays": ovs})
+    write_artifact(ctx.w("overlays") / "graphics.json", "overlays", {"owner": "graphics", "overlays": ovs})
     write_artifact(ctx.w("words_out.json"), "words_out", [[0.1, 0.5, "hello"]])
     ctx.w("captions.ass").write_text(
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 180\n\n[Events]\n"

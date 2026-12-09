@@ -9,7 +9,7 @@ exact output rate, e.g. `30000/1001`): a piece starts on source frame `round(src
 frames, so the master always has `sum(f1 - f0) = round(runtime x fps)` frames (checked; a mismatch fails with
 `gate_failed`). Two paths:
 
-- **Fast path** (no mezzanine stage enabled, no overlay in `work/overlays.json`, no intro/outro, pieces in source
+- **Fast path** (no mezzanine stage enabled, no overlay in `work/overlays/<stage>.json`, no intro/outro, pieces in source
   order): one ffmpeg pass. The kept pieces, the
   picture plan (look, fit, optional camera picture-in-picture), burned captions and the finished audio go to the
   fastest encoder that works on the machine. The picture is encoded once.
@@ -34,7 +34,7 @@ ungated master.
 
 ## v0.2 status
 
-Fast path and window path, frame-exact. Overlays come from `work/overlays.json` (`{id, kind, out0, out1, box, clip, z}`,
+Fast path and window path, frame-exact. Overlays come from `work/overlays/<stage>.json` (`{id, kind, owner, out0, out1, box, clip, z}`, one file per registering stage, cleared when that stage starts,
 box normalised to the frame); the stages that register them (camoverlay, graphics) arrive later in v0.2.
 
 ## Why this tool
@@ -79,7 +79,7 @@ Intro and outro clips are conformed to the master size, frame rate and colour as
 
 ## Inputs and outputs
 
-- Input: `work/edl.json`, `work/picture.json`, `work/captions.ass`, `work/mix.wav`, `work/ingest.json`, and when present `work/overlays.json` (with its clips) and `work/mezz/`.
+- Input: `work/edl.json`, `work/picture.json`, `work/captions.ass`, `work/mix.wav`, `work/ingest.json`, and when present `work/overlays/<stage>.json` (with its clips) and `work/mezz/`.
 - `out/master.mp4`: the master (faststart MP4, AAC audio).
 - `out/master.json`: file, runtime, size, encoder used, whether captions were burned, piece count, path (`fast` or `windows`), frames, and on the window path the window count, mezzanine codec and writer.
 - `work/render/` (window path, kept only with `render.keep_mezzanine`): `window_NNNN.mkv` parts, `intro.mkv`/`outro.mkv`, `joined.ffconcat`, `audio_full.wav` (with bumpers), filter scripts.

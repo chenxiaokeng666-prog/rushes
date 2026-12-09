@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.overlays/1",
-  "title": "Overlay manifest (work/overlays.json)",
-  "description": "Overlays in output time (seconds), written by overlays.register: id, kind, out0 < out1, normalised box {x,y,w,h}, clip (video or still image), z (bottom to top).",
+  "title": "Overlay manifest of one stage (work/overlays/<stage>.json)",
+  "description": "Overlays one stage registered, in output time (seconds), written by overlays.register: id (unique across stages), kind, owner (the stage), out0 < out1, normalised box {x,y,w,h}, clip (video or still image), z (bottom to top). The render merges every stage's file.",
   "type": "object",
   "required": [
     "schema",
@@ -11,6 +11,11 @@
   "properties": {
     "schema": {
       "const": "rushes.overlays/1"
+    },
+    "owner": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The stage that registered these overlays (the file's name)."
     },
     "overlays": {
       "type": "array",
@@ -23,6 +28,10 @@
           },
           "kind": {
             "type": "string"
+          },
+          "owner": {
+            "type": "string",
+            "description": "The stage that registered it."
           },
           "out0": {
             "type": "number",

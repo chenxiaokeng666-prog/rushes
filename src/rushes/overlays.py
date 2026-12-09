@@ -1,8 +1,12 @@
-"""The overlay manifest (``work/overlays.json``, ``rushes.overlays/1``): every picture laid over the base in output time.
+"""Overlay manifests (``work/overlays/<stage>.json``, ``rushes.overlays/1``): every picture laid over the base in output
+time, one file per owning stage.
 
-Stages that add an overlay (camera picture-in-picture, graphics, caption placement) call ``register``; the render
-reads the manifest (windows split where the active set changes) and later stages ask ``active`` / ``boxes_between``
-where overlays sit, e.g. to keep captions clear of them. Boxes are normalised ``(x, y, w, h)`` of the frame.
+Stages that add an overlay (camera picture-in-picture, graphics, caption placement) call ``register`` while they run;
+the entry's owner is the running stage (``ctx.stage``) and it lands in that stage's own file. The pipeline clears a
+stage's file when the stage starts (and when it is skipped), so an overlay the stage no longer places vanishes, and
+one stage re-running never rewrites another's file (its consumers keep their cache keys). The render reads the merged
+set (windows split where the active set changes) and later stages ask ``active`` / ``boxes_between`` where overlays
+sit, e.g. to keep captions clear of them. Boxes are normalised ``(x, y, w, h)`` of the frame.
 """
 
 from __future__ import annotations
@@ -17,12 +21,38 @@ from .contract import RushesError
 if TYPE_CHECKING:
     from .pipeline import Ctx
 
-FILE = "overlays.json"
+DIR = "overlays"  # work/overlays/<owner>.json
 
 
-def _load(ctx: "Ctx") -> list[dict]:
-    f = ctx.w(FILE)
-    return list(read_artifact(f, "overlays").get("overlays") or []) if f.exists() else []
+def _file(ctx: "Ctx", owner: str) -> Path:
+    return ctx.w(DIR) / f"{owner}.json"
+
+
+def files(ctx: "Ctx") -> list[Path]:
+    """Every stage's overlay file, in owner order (what the render is keyed on)."""
+    d = ctx.w(DIR)
+    return sorted(d.glob("*.json")) if d.is_dir() else []
+
+
+def _read(f: Path) -> list[dict]:
+    return list(read_artifact(f, "overlays").get("overlays") or [])
+
+
+def load(ctx: "Ctx") -> list[dict]:
+    """All registered overlays, merged over the owning stages (each entry carries ``owner``). Ids are unique across
+    stages (a stage prefixes its own, e.g. ``cam-0003``); a clash is an internal error, never a silent replacement."""
+    out = [o for f in files(ctx) for o in _read(f)]
+    seen: dict[str, str] = {}
+    for o in out:
+        if o["id"] in seen:
+            raise RushesError("internal", f"overlay id {o['id']!r} registered by both {seen[o['id']]} and {o.get('owner')}")
+        seen[o["id"]] = str(o.get("owner"))
+    return out
+
+
+def clear(ctx: "Ctx", owner: str) -> None:
+    """Drop every overlay ``owner`` registered (the pipeline calls this when the stage starts or is skipped)."""
+    _file(ctx, owner).unlink(missing_ok=True)
 
 
 def register(
@@ -35,11 +65,14 @@ def register(
     clip: Path | None,
     z: int,
 ) -> None:
-    """Add (or replace, by ``id``) an overlay shown from output time ``out0`` to ``out1`` in ``box`` (x, y, w, h, each
-    0..1 of the frame). ``clip`` is a video or a still image, or None when the file comes later. A still is told apart
-    by file extension (.png .jpg .jpeg .webp .bmp) and looped at the output rate by the render.
+    """Add (or replace, by ``id``) an overlay of the running stage shown from output time ``out0`` to ``out1`` in ``box``
+    (x, y, w, h, each 0..1 of the frame). ``clip`` is a video or a still image, or None when the file comes later. A
+    still is told apart by file extension (.png .jpg .jpeg .webp .bmp) and looped at the output rate by the render.
 
-    Read-modify-write without a lock: not thread-safe, one stage registers at a time."""
+    Read-modify-write of the stage's own file: one stage registers at a time."""
+    owner = ctx.stage
+    if not owner:
+        raise RushesError("internal", "overlays.register is called by a running stage (ctx.stage is not set)")
     if not id:
         raise RushesError("internal", "overlay id must not be empty")
     if not (math.isfinite(out0) and math.isfinite(out1) and 0 <= out0 < out1):
@@ -50,24 +83,26 @@ def register(
     entry = {
         "id": id,
         "kind": kind,
+        "owner": owner,
         "out0": float(out0),
         "out1": float(out1),
         "box": {"x": x, "y": y, "w": w, "h": h},
         "clip": str(clip) if clip is not None else None,
         "z": int(z),
     }
-    items = [o for o in _load(ctx) if o.get("id") != id] + [entry]
-    write_artifact(ctx.w(FILE), "overlays", {"overlays": items})
+    f = _file(ctx, owner)
+    items = [o for o in (_read(f) if f.exists() else []) if o.get("id") != id] + [entry]
+    write_artifact(f, "overlays", {"owner": owner, "overlays": items})
 
 
 def active(ctx: "Ctx", t: float) -> list[dict]:
     """Overlays shown at output time ``t`` (``out0 <= t < out1``), bottom to top (z, then id)."""
-    on = [o for o in _load(ctx) if o["out0"] <= t < o["out1"]]
+    on = [o for o in load(ctx) if o["out0"] <= t < o["out1"]]
     return sorted(on, key=lambda o: (int(o.get("z", 0) or 0), str(o["id"])))
 
 
 def boxes_between(ctx: "Ctx", t0: float, t1: float) -> list[tuple]:
     """Boxes ``(x, y, w, h)`` of overlays visible at any time in ``[t0, t1)``, bottom to top."""
-    on = [o for o in _load(ctx) if o["out0"] < t1 and t0 < o["out1"] and o.get("box")]
+    on = [o for o in load(ctx) if o["out0"] < t1 and t0 < o["out1"] and o.get("box")]
     on.sort(key=lambda o: (int(o.get("z", 0) or 0), str(o["id"])))
     return [(o["box"]["x"], o["box"]["y"], o["box"]["w"], o["box"]["h"]) for o in on]

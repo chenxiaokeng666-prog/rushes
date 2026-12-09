@@ -208,7 +208,7 @@ can answer are in section 18.
 8. *Do we render the camera picture through the browser?* No. Measured 4x slower than real time at 4K on CPU; ffmpeg
    composites; the browser renders alpha graphics only (ADR 0008).
 9. *How do captions avoid the cam overlay and graphics?* Every overlay registers its box and time window in
-   `work/overlays.json`; the captions stage reads it plus the face track and picks the first clear baseline (ported
+   `work/overlays/<stage>.json`; the captions stage reads it plus the face track and picks the first clear baseline (ported
    placement). Lesson from OpenMontage: captions collided with picture-in-picture.
 
 **Round 3: correctness edges found in the code**
@@ -320,7 +320,7 @@ Every JSON artifact carries `"schema": "rushes.<name>/<n>"` and has a JSON Schem
 | `work/scan.json`, `work/redact.json` | `rushes.scan/1`, `rushes.redact/1` | scan | hits with source and action; blur boxes `{rush, t0, t1, x, y, w, h}` |
 | `work/matte/<piece>.mkv` | | matte | FFV1 gray16 alpha per piece (also in the range cache) |
 | `work/mezz/<piece>.mkv` | | last enabled pixel stage (skin, bokeh) | processed picture per piece, FFV1, exactly `f1 - f0` frames |
-| `work/overlays.json` | `rushes.overlays/1` | camoverlay, graphics, zoom | overlay manifest: `{id, kind, out0, out1, box (normalised), clip, z}` |
+| `work/overlays/<stage>.json` | `rushes.overlays/1` | camoverlay, graphics, zoom | overlay manifest: `{id, kind, out0, out1, box (normalised), clip, z}` |
 | `work/audio.json`, `work/mix.wav` | `rushes.audio/2` | audio | every chain step's measurements and the audio gates |
 | `work/captions.json`, `out/captions.srt`, `.vtt`, `work/captions.ass` | `rushes.captions/1` | captions | cues in output time with chosen baseline and the boxes avoided |
 | `out/master.mp4` | | render | the **Master** |
@@ -685,7 +685,7 @@ grain measured on flat background and re-added; optional face sharpen (unsharp, 
   never mid-sentence, after at least `min_dwell` seconds, when the other corner is calmer than `calm_ratio` of the
   busy one; when both corners are busy it ducks out. Morphs (0.35 s, cubic) between full-frame face and corner when a
   face piece is adjacent; pops otherwise.
-- **Output:** alpha overlay clips per run of screen pieces, boxes registered in `overlays.json` for caption avoidance.
+- **Output:** alpha overlay clips per run of screen pieces, boxes registered in `work/overlays/camoverlay.json` for caption avoidance.
 - **Gates:** overlay never overlaps a registered caption box or graphic; no moves mid-sentence; border <= 2 px at
   1080p equivalent.
 - **Tests:** corner chooser property tests (hysteresis: no move within `min_dwell`; deterministic), synthetic render
@@ -730,7 +730,7 @@ ADR 0008. Templates (`lower-third/*`, `link-card/*`, `chapter-card/*`, `end-card
 a parameter schema, rendered once per cue as alpha clips by the `graphics` port (HyperFrames pinned, telemetry off; or
 Remotion 4.x plugin). Cues come from rules (lower third at the first sentence; link card when a registered link phrase
 is spoken, at most once per link, at least 20 s apart; chapter card at each chapter) or the edits file. Placement
-avoids faces (face track) and the cam overlay; boxes go to `overlays.json`. Motion follows cut-the-curve: arrivals are
+avoids faces (face track) and the cam overlay; boxes go to `work/overlays/graphics.json`. Motion follows cut-the-curve: arrivals are
 waterfall entries (binary opacity, overlapping 1-2 frames, power4.out), exits are mirrored power4.in, travel about 12 %
 of the frame; SFX for card in/out are optional CC0 sounds placed by the audio stage's SFX bus.
 
