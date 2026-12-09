@@ -7,6 +7,9 @@ the variables Windows needs to start a program (``SYSTEMROOT``, ``TEMP``, ...), 
 settings and the names passed in ``env_allow``. A line that is not a JSON object, or an exit without a result, is a
 ``protocol`` error.
 
+A port may prepare a request before it goes out (``Port(prepare=...)``): the matte port seeds an engine that declares
+``first_frame_mask`` with a first-frame subject mask (`rushes.engines.matte.seed_request`).
+
 When the engine's port declares a typed result (``Port(result=MatteRes)``), ``res`` is turned into it: every field
 must be present (or have a default), and a ``Path`` field must name a file inside the job's scratch folder.
 """
@@ -14,11 +17,13 @@ must be present (or have a default), and a ``Path`` field must name a file insid
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +32,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from .. import util
 from ..util import log
 from .ports import ENGINE_ERROR_KINDS, PORTS, EngineCtx, EngineError, Manifest, port, validate_manifest_fields
 
@@ -122,6 +128,7 @@ class SubprocessEngine:
                 overlap_s=float(raw.get("overlap_s", 0.0)),
                 mem_gb=float(raw.get("mem_gb", 1.0)),
                 terms=str(raw.get("terms") or ""),
+                first_frame_mask=bool(raw.get("first_frame_mask", False)),
             )
         return self._manifest
 
@@ -135,7 +142,11 @@ class SubprocessEngine:
 
     def run(self, req: Any, ctx: EngineCtx) -> Any:
         ctx.scratch.mkdir(parents=True, exist_ok=True)
-        _ = self.manifest  # loads idle_timeout_s
+        m = self.manifest  # loads idle_timeout_s
+        _result_type(m.family)  # imports the core ports in a fresh process
+        prepare = PORTS[m.family].prepare if m.family in PORTS else None
+        if prepare is not None:
+            req = prepare(req, ctx, m)
         idle = self.idle_timeout_s
         payload = {**_jsonable(req), "out_dir": str(ctx.scratch.resolve())}
         msg = {"op": "run", "req": payload, "backend": ctx.backend, "params": _jsonable(ctx.params)}
@@ -282,11 +293,42 @@ def _kill(proc: subprocess.Popen) -> None:
         pass
 
 
-def discover(allow: set[str], *, path: str | None = None) -> list[SubprocessEngine]:
+def terms_marker(m: Manifest) -> Path:
+    """Rushes' own record that it showed ``m``'s terms on this machine (a new text shows again)."""
+    digest = hashlib.sha256(m.terms.encode()).hexdigest()[:12]
+    return util.user_cache_dir() / "plugins" / f"{m.id.replace('/', '-')}.terms-shown-{digest}"
+
+
+def announce(m: Manifest, via: str) -> None:
+    """The licence banner of a loaded plugin, one log line every time; the first time a plugin with terms (a
+    non-commercial licence, say) is loaded on this machine, Rushes also prints the terms on stderr itself, even when
+    quiet: the plugin's own stderr is captured, so a notice there would never be seen."""
+    log(f"licence: {m.id} {m.version} ({m.licence}), opted in via {via}" + (f": {m.terms}" if m.terms else ""))
+    if not m.terms:
+        return
+    marker = terms_marker(m)
+    if marker.exists():
+        return
+    name = m.id.split("/")[-1]
+    print(
+        f"\nrushes: {m.id} {m.version} is licensed {m.licence}, not under Rushes' licence. Its terms:\n  {m.terms}\n"
+        f"  Full text: rushes-engine-{name} --licence. Shown once on this machine ({marker}).\n",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(m.terms + "\n")
+    except OSError:
+        pass  # a read-only cache: the terms show again next time
+
+
+def discover(allow: set[str], *, path: str | None = None, via: str | None = "plugins.allow") -> list[SubprocessEngine]:
     """Register opted-in plugins found on PATH as ``rushes-engine-<name>`` (``<name>`` = the id after the family).
 
     Only ids in ``plugins.allow`` are looked up, so no executable runs unless a profile opted in to it. Each plugin
-    found is logged with its licence and terms (``Manifest.terms``), every time it is loaded.
+    found is announced (`announce`: its licence banner, and its terms the first time on this machine) as opted in via
+    ``via``; ``via=None`` loads it silently (a worker process of a command that already announced it).
     """
     found = []
     for eid in sorted(allow):
@@ -303,7 +345,7 @@ def discover(allow: set[str], *, path: str | None = None) -> list[SubprocessEngi
             port(eng.manifest.family).register(eng)
         except EngineError:
             continue
-        m = eng.manifest
-        log(f"plugin {m.id} {m.version} ({m.licence}), opted in via plugins.allow" + (f": {m.terms}" if m.terms else ""))
+        if via is not None:
+            announce(eng.manifest, via)
         found.append(eng)
     return found

@@ -81,7 +81,92 @@ class MatteRes:
         return replace(self, alpha=dst, frames=n)
 
 
-MATTE: Port[MatteReq, MatteRes] = Port("matte", result=MatteRes)
+SEED_ENGINES = ("matte/birefnet", "matte/mediapipe")  # seed = "auto": the first of these that runs, best first
+SEED_THRESHOLD = 0.5  # a seed alpha above this is subject
+
+
+def _take_file(take: Path | None, rel: object, eid: str) -> Path:
+    """``rel``, a file inside the take folder; anything else (absolute, ``..``, a link out, missing) is bad input."""
+    fix = "set matte.params.seed_mask to an image path relative to the take folder, e.g. masks/first-frame.png"
+    if not isinstance(rel, str) or not rel.strip():
+        raise EngineError("bad_input", f"{eid}: seed = 'mask' needs matte.params.seed_mask", fix=fix)
+    if take is None:
+        raise EngineError("bad_input", f"{eid}: seed_mask {rel!r} needs a take folder (rushes run)", fix=fix)
+    root = Path(take).resolve()
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts:
+        raise EngineError("bad_input", f"{eid}: seed_mask {rel!r} must be a path inside the take folder", fix=fix)
+    full = (root / p).resolve()
+    if not full.is_relative_to(root):
+        raise EngineError("bad_input", f"{eid}: seed_mask {rel!r} leads outside the take folder", fix=fix)
+    if not full.is_file():
+        raise EngineError("bad_input", f"{eid}: seed_mask {rel!r} not found in the take folder", fix=fix)
+    return full
+
+
+def _builtin_seed(req: MatteReq, ctx: EngineCtx, eid: str) -> Path:
+    """Matte the range's first frame with the first `SEED_ENGINES` engine that runs; write it thresholded at
+    `SEED_THRESHOLD` as ``seed-<engine>.png`` in the job folder."""
+    from PIL import Image  # noqa: PLC0415
+
+    if not Path(req.rush).is_file():
+        raise EngineError("bad_input", f"{eid}: {Path(req.rush).name} not found")
+    tried = []
+    for sid in SEED_ENGINES:
+        eng = MATTE.engines().get(sid)
+        if eng is None:
+            tried.append(f"{sid} not installed")
+            continue
+        backends = [b for b in dict.fromkeys((ctx.backend, "cpu")) if b in eng.manifest.backends]
+        for b in backends:
+            if not eng.probe(b):
+                tried.append(f"{sid} unavailable on {b}")
+                continue
+            scratch = ctx.scratch / f"seed-{sid.split('/')[-1]}-{b}"
+            scratch.mkdir(parents=True, exist_ok=True)
+            params, _ = eng.resolve_params(eng.manifest.param_defaults(), b) if hasattr(eng, "resolve_params") else ({}, "")
+            sctx = EngineCtx(backend=b, scratch=scratch, params=params, log=ctx.log, take=ctx.take)
+            try:
+                res = eng.run(MatteReq(rush=req.rush, f0=req.f0, f1=req.f0 + 1, fps=req.fps), sctx)
+                first = next(read_alpha(Path(res.alpha)))
+            except EngineError as e:
+                tried.append(f"{sid} on {b}: {e.kind}")
+                continue
+            except StopIteration:
+                tried.append(f"{sid} on {b}: no frame")
+                continue
+            mask = (first > SEED_THRESHOLD).astype(np.uint8) * 255
+            out = ctx.scratch / f"seed-{sid.split('/')[-1]}.png"
+            Image.fromarray(mask).save(out)
+            ctx.log(f"seeded frame {req.f0} with {sid} on {b} (alpha > {SEED_THRESHOLD})")
+            return out
+    raise EngineError(
+        "unavailable",
+        f"{eid}: no built-in matte engine could seed frame {req.f0} (seed = 'auto'): {'; '.join(tried) or 'none'}",
+        fix='fetch the BiRefNet or MediaPipe model (rushes models fetch), or set matte.params.seed = "mask" '
+        "and matte.params.seed_mask = a first-frame mask image in the take folder",
+    )
+
+
+def seed_request(req: MatteReq, ctx: EngineCtx, m: Manifest) -> MatteReq:
+    """The request an engine that declares ``first_frame_mask`` gets (``params.seed``):
+
+    - ``auto`` (default): the request's own ``seed_mask`` (``rushes bench --seed-mask``), else the range's first frame
+      matted by the best built-in engine available (`SEED_ENGINES`), thresholded at `SEED_THRESHOLD`;
+    - ``mask``: the request's ``seed_mask``, else ``params.seed_mask``, a file inside the take folder;
+    - anything else (``sam3``): unchanged; the engine seeds itself.
+    """
+    if not m.first_frame_mask:
+        return req
+    mode = ctx.params.get("seed", "auto")
+    if mode not in ("auto", "mask") or req.seed_mask is not None:
+        return req
+    if mode == "mask":
+        return replace(req, seed_mask=_take_file(ctx.take, ctx.params.get("seed_mask"), m.id))
+    return replace(req, seed_mask=_builtin_seed(req, ctx, m.id))
+
+
+MATTE: Port[MatteReq, MatteRes] = Port("matte", result=MatteRes, prepare=seed_request)
 
 # Callables that drop what engines keep between pieces (ONNX sessions); the stage calls `release_models` at its end.
 _RELEASE: list[Callable[[], None]] = []

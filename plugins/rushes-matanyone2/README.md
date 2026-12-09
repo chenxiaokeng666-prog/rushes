@@ -9,7 +9,7 @@ It is a separate, opt-in package: Rushes never depends on it, never imports it a
 |---|---|---|
 | This wrapper (the code in this folder) | Apache-2.0 (`LICENSE`) | use it for anything |
 | MatAnyone 2 code and weights (`matanyone2.pth`) | **S-Lab License 1.0, non-commercial** | non-commercial use and redistribution only; commercial use needs the authors' permission |
-| SAM 3 (the default first-frame mask) | SAM License (Meta, custom) | commercial use allowed, with a prohibited-use list; weights gated on Hugging Face |
+| SAM 3 (optional first-frame mask, `seed = "sam3"`) | SAM License (Meta, custom) | commercial use allowed, with a prohibited-use list; weights gated on Hugging Face |
 
 **MatAnyone 2 is for non-commercial use.** That covers what you make with it: a matte, and a video whose
 background effects used that matte, inherit the restriction. If you publish commercially (a monetised channel, client
@@ -63,10 +63,12 @@ hooks run in an isolated environment whose output the installer hides. So the te
 They are shown at first use instead, and recorded wherever the model's output goes:
 
 - `rushes-engine-matanyone2 --fetch-weights` prints them and downloads nothing until you add `--accept-licence`;
-- `rushes-engine-matanyone2 --licence` prints the full text;
-- the plugin's first request on a machine prints them to stderr (once; a marker file in its data folder);
-- Rushes logs them every time it loads the plugin, and copies them into the `plugins` block of every `qa.json` (and
-  every `rushes bench` result) the engine took part in.
+- `rushes-engine-matanyone2 --licence` prints the full text; `--check` prints the terms the first time it runs;
+- the first time Rushes loads the plugin on a machine (a run whose profile allows it, or `rushes bench` naming it),
+  Rushes itself prints the terms on stderr, even with `RUSHES_QUIET=1` (once; a marker in Rushes' user cache). The
+  plugin's own protocol requests print nothing: Rushes captures their stderr;
+- Rushes logs a one-line licence banner every time it loads the plugin, and copies the terms into the `plugins`
+  block of every `qa.json` (and every `rushes bench` result) the engine took part in.
 
 ## Install
 
@@ -85,8 +87,8 @@ rushes-engine-matanyone2 --check                                            # cu
 
 MatAnyone 2 is installed with `--no-deps` because its own package metadata also pulls its GUI, demo and training
 stack (PySide6, gradio, tensorboard, ...); the `model` extra lists what inference imports. Its build needs hatchling
-1.27 (newer versions reject a duplicate file in its `force-include` table). Optional: SAM 3 for the
-first-frame mask (`pip install git+https://github.com/facebookresearch/sam3`, then a Hugging Face login that accepted
+1.27 (newer versions reject a duplicate file in its `force-include` table). Optional and unverified (not run in
+Rushes' tests or benchmarks): SAM 3 for the first-frame mask with `seed = "sam3"` (`pip install git+https://github.com/facebookresearch/sam3`, then a Hugging Face login that accepted
 Meta's licence, or a local checkpoint in `RUSHES_ENGINE_MATANYONE2_SAM3_CHECKPOINT`).
 
 Put the environment's `bin` (`Scripts` on Windows) folder on PATH for Rushes, or link the one program into a PATH
@@ -108,7 +110,8 @@ max_size = 1080                   # MatAnyone 2 works at a short side of at most
 
 | `matte.params` | default | meaning |
 |---|---|---|
-| `seed` | `auto` | first-frame mask: `auto` = the request's seed mask when there is one, else SAM 3; `mask`; `sam3` |
+| `seed` | `auto` | first-frame mask. `auto`: Rushes mattes each range's first frame with its best built-in engine (BiRefNet, else MediaPipe) and thresholds it at 0.5; `mask`: the image `seed_mask` names; `sam3`: SAM 3 (opt-in, unverified) |
+| `seed_mask` | `""` | with `seed = "mask"`: a first-frame mask image (white = subject), a path relative to the take folder |
 | `max_size` | 1080 | short side (px) MatAnyone 2 runs at; 0 = full size (about 22 GB of GPU memory at 2K) |
 | `warmup` | 10 | first-frame refinement passes |
 | `erode_dilate` | 10 | px kernel of the dilate-then-erode on the first-frame mask |
@@ -129,7 +132,7 @@ rushes bench matte --clip clip.mp4 --engines matte/birefnet matte/matanyone2 --s
 
 Rushes starts `rushes-engine-matanyone2` once per frame range, writes one JSON request line and reads JSON lines back
 (the subprocess engine protocol, version 1: `manifest`, `probe`, `run`). For a run the plugin decodes the range with
-ffmpeg on exactly the frame grid Rushes renders on, makes the first-frame mask (yours, or SAM 3's best `person`),
+ffmpeg on exactly the frame grid Rushes renders on, takes the first-frame mask Rushes hands it (or asks SAM 3 for the best `person`, with `seed = "sam3"`),
 runs MatAnyone 2 as its own inference script does (warm-up on the first frame, then frame by frame with its memory),
 and writes the alpha as an FFV1 16-bit greyscale file in the job folder. A GPU failure is reported as `unavailable`,
 so Rushes moves on to the next backend (CPU last; slow, but it works).

@@ -58,9 +58,10 @@ TOLERANCE = 0.30
 FIELDS = ("frames", "wall_s", "fps", "rtf", "peak_rss_gb", "stability", "halo", "halo_p95", "area")
 
 
-def _engine(family: str, name: str) -> Engine:
+def _engine(family: str, name: str, *, announce: bool = True) -> Engine:
     """A registered engine by id or short name; a plugin (``rushes-engine-<name>`` on PATH) named on the bench command
-    line is loaded here: naming it is the opt-in, as ``plugins.allow`` is for a run."""
+    line is loaded here: naming it is the opt-in, as ``plugins.allow`` is for a run, with the same licence banner
+    (``announce``; the per-row worker processes load it again silently)."""
     from .engines import builtin_ports  # noqa: PLC0415
 
     builtin_ports()  # first: a spawned child starts with no engine imported, and port() would make a bare port
@@ -68,7 +69,7 @@ def _engine(family: str, name: str) -> Engine:
     if name not in engines and f"{family}/{name}" not in engines:
         from .engines.subprocess_adapter import discover  # noqa: PLC0415
 
-        discover({name if "/" in name else f"{family}/{name}"})
+        discover({name if "/" in name else f"{family}/{name}"}, via="the bench command line" if announce else None)
         engines = port(family).engines()
     for key in (name, f"{family}/{name}"):
         if key in engines:
@@ -147,7 +148,7 @@ class EngineRef:
         return cls(family, base.manifest.id, obj, remote, client)
 
     def build(self) -> Engine:
-        eng = self.engine if self.engine is not None else _engine(self.family, self.id)
+        eng = self.engine if self.engine is not None else _engine(self.family, self.id, announce=False)
         if not self.remote:
             return eng
         client = self.client

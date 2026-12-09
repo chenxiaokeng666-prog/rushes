@@ -34,8 +34,15 @@ PARAMS: dict[str, Any] = {
         "type": "string",
         "enum": ["auto", "mask", "sam3"],
         "default": "auto",
-        "description": "First-frame subject mask: auto = the request's seed mask when given, else SAM 3; mask = the "
-        "seed mask only; sam3 = always SAM 3.",
+        "description": "First-frame subject mask. auto: Rushes mattes the first frame of each range with its best "
+        "built-in engine (BiRefNet, else MediaPipe) and thresholds it at 0.5; mask: the image seed_mask names, a path "
+        "inside the take folder; sam3: SAM 3 with the text prompt (opt-in, gated weights, unverified). With auto and "
+        "mask the plugin only reads the mask Rushes hands it.",
+    },
+    "seed_mask": {
+        "type": "string",
+        "default": "",
+        "description": "seed = mask: a first-frame mask image (white = subject), relative to the take folder.",
     },
     "max_size": {
         "type": "integer",
@@ -82,6 +89,7 @@ def manifest() -> dict[str, Any]:
         "mem_gb": 6.0,
         "idle_timeout_s": 900,
         "terms": licence.TERMS,
+        "first_frame_mask": True,
     }
 
 
@@ -98,6 +106,8 @@ def _params(given: dict | None) -> dict[str, Any]:
         if k not in PARAMS:
             raise Failure("bad_input", f"unknown parameter {k!r}; known: {', '.join(PARAMS)}")
         p[k] = v
+    if not isinstance(p["seed_mask"], str):
+        raise Failure("bad_input", f"seed_mask must be a path string, got {p['seed_mask']!r}")
     if p["seed"] not in PARAMS["seed"]["enum"]:
         raise Failure("bad_input", f"seed must be one of {PARAMS['seed']['enum']}, got {p['seed']!r}")
     for k in ("max_size", "warmup", "erode_dilate"):
@@ -119,8 +129,8 @@ def run(req: dict, backend: str, params: dict, say) -> dict:  # noqa: ANN001
         raise Failure("unavailable", f"backend {backend} is not offered")
     p = _params(params)
     seed_path = req.get("seed_mask")
-    if p["seed"] == "mask" and not seed_path:
-        raise Failure("bad_input", "seed = 'mask' but the request carries no seed_mask")
+    if p["seed"] != "sam3" and not seed_path:
+        raise Failure("bad_input", f"seed = {p['seed']!r} but the request carries no seed_mask (Rushes provides it)")
     ok, why = model.runtime_status(backend)
     if not ok:
         raise Failure("unavailable", why)
@@ -190,7 +200,7 @@ def serve(stdin: TextIO, stdout: TextIO) -> int:
     if msg.get("rushes_engine") != PROTOCOL:
         say({"ok": False, "error": {"kind": "failed", "message": f"protocol {msg.get('rushes_engine')!r} not supported (1)"}})
         return 2
-    licence.first_run_notice()
+    # No licence notice here: Rushes captures this stderr, so it prints the terms itself on first load.
     op = msg.get("op")
     if op == "manifest":
         say({"ok": True, "manifest": manifest()})
@@ -234,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"weights: {p} (sha256 {model.WEIGHTS_SHA256})")
         return 0
     if "--check" in argv:
+        licence.first_run_notice()  # a person at a terminal: the terms once per machine
         for b in ("cuda", "cpu"):
             ok, why = model.runtime_status(b)
             print(f"{b}: {'available' if ok else 'not available: ' + why}")

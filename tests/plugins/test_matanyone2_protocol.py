@@ -17,8 +17,8 @@ import pytest
 
 from rushes.contract import RushesError
 from rushes.engines import EngineError, select
-from rushes.engines.matte import MATTE, MatteReq, MatteRes, read_alpha
-from rushes.engines.ports import EngineCtx
+from rushes.engines.matte import MATTE, MatteReq, MatteRes, read_alpha, run_matte
+from rushes.engines.ports import EngineCtx, FnEngine, Manifest
 from rushes.engines.subprocess_adapter import SubprocessEngine, settings_prefix
 from rushes.engines.testing import engine_contract
 from rushes.pipeline import Ctx
@@ -62,11 +62,48 @@ def clip(tmp_path_factory) -> Path:
     return p
 
 
-def _ectx(tmp_path: Path, backend: str = "cpu", **params) -> EngineCtx:
+def _ectx(tmp_path: Path, backend: str = "cpu", take: Path | None = None, **params) -> EngineCtx:
     scratch = tmp_path / f"scratch-{backend}"
     scratch.mkdir(exist_ok=True)
     p = {**engine().manifest.param_defaults(), **params}
-    return EngineCtx(backend=backend, scratch=scratch, params=p, log=lambda s: None)
+    return EngineCtx(backend=backend, scratch=scratch, params=p, log=lambda s: None, take=take)
+
+
+def _strip_engine(eid: str, side: str = "left", fail: str | None = None) -> FnEngine:
+    """A built-in-style matte engine whose alpha is one vertical third of the frame (or that fails with ``fail``)."""
+
+    def run(req: MatteReq, ctx: EngineCtx) -> MatteRes:
+        if fail:
+            raise EngineError(fail, f"{eid}: not here")
+
+        def infer(rgb: np.ndarray) -> np.ndarray:
+            a = np.zeros(rgb.shape[:2], np.float32)
+            w = rgb.shape[1]
+            if side == "left":
+                a[:, : w // 3] = 1.0
+            else:
+                a[:, 2 * w // 3 :] = 1.0
+            return a
+
+        return run_matte(req, ctx, infer, work_width=96)
+
+    m = Manifest(id=eid, family="matte", version="1", licence="MIT", isolation="inproc", backends=("cpu",),
+                 params_schema={"type": "object", "properties": {}}, unit="range", overlap_s=0.0, mem_gb=0.1)  # fmt: skip
+    return FnEngine(m, run)
+
+
+@pytest.fixture(autouse=True)
+def seed_engines(monkeypatch, tmp_path):
+    """The built-in engines that seed ``seed = "auto"`` (BiRefNet, MediaPipe) need model files the tests do not have:
+    a weightless "left third" engine stands in for them."""
+    from rushes.engines import matte as matte_mod
+
+    monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "usercache"))  # Rushes' marker of the terms it showed
+    eng = _strip_engine("matte/seed-left")
+    MATTE.register(eng)
+    monkeypatch.setattr(matte_mod, "SEED_ENGINES", ("matte/seed-left",))
+    yield eng
+    MATTE._engines.pop("matte/seed-left", None)
 
 
 def test_engine_contract_passes_with_model_mocked(clip):
@@ -79,7 +116,10 @@ def test_manifest_is_a_noncommercial_range_plugin():
     assert m.backends == ("cuda", "cpu") and m.overlap_s > 0
     assert m.licence == "LicenseRef-S-Lab-License-1.0"
     assert "NON-COMMERCIAL" in m.terms and "S-Lab License 1.0" in m.terms
-    assert m.param_defaults() == {"seed": "auto", "max_size": 1080, "warmup": 10, "erode_dilate": 10, "prompt": "person"}
+    assert m.param_defaults() == {
+        "seed": "auto", "seed_mask": "", "max_size": 1080, "warmup": 10, "erode_dilate": 10, "prompt": "person"
+    }  # fmt: skip
+    assert m.first_frame_mask is True
 
 
 def test_run_returns_typed_alpha_in_scratch(clip, tmp_path):
@@ -89,7 +129,7 @@ def test_run_returns_typed_alpha_in_scratch(clip, tmp_path):
     assert res.alpha.is_relative_to(ectx.scratch.resolve()) and res.alpha.suffix == ".mkv"
     frames = list(read_alpha(res.alpha))
     assert len(frames) == 10 and frames[0].shape == (54, 96)
-    assert frames[0][27, 48] > 0.7 and frames[0][2, 2] == 0  # the (fake SAM 3) subject in the middle, none at the corner
+    assert frames[0][27, 10] > 0.7 and frames[0][27, 80] == 0  # seeded by the built-in engine (left third)
 
 
 def test_model_output_on_stdout_never_breaks_the_protocol(clip, tmp_path, monkeypatch):
@@ -99,28 +139,92 @@ def test_model_output_on_stdout_never_breaks_the_protocol(clip, tmp_path, monkey
     assert isinstance(res, MatteRes) and res.frames == 3
 
 
-def test_user_seed_mask_is_used(clip, tmp_path):
+def _mask_png(path: Path, cols: slice) -> Path:
     from PIL import Image
 
     m = np.zeros((27, 48), np.uint8)  # half size: the plugin resizes a mask to the clip
-    m[:, :12] = 255
-    Image.fromarray(m).save(tmp_path / "seed.png")
-    for seed in ("auto", "mask"):
-        res = engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0, seed_mask=tmp_path / "seed.png"), _ectx(tmp_path, seed=seed))
+    m[:, cols] = 255
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(m).save(path)
+    return path
+
+
+def test_request_seed_mask_wins_for_auto_and_mask(clip, tmp_path):
+    """A request that carries a seed mask (rushes bench --seed-mask) uses it as is."""
+    seed = _mask_png(tmp_path / "seed.png", slice(18, 30))
+    for mode in ("auto", "mask"):
+        res = engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0, seed_mask=seed), _ectx(tmp_path, seed=mode))
         a = next(read_alpha(res.alpha))
-        assert a[:, :20].min() > 0.7 and a[:, 30:].max() == 0, seed  # the left strip, not the fake SAM 3 ellipse
+        assert a[:, 40:56].min() > 0.7 and a[:, :30].max() == 0 and a[:, 66:].max() == 0, mode
 
 
-def test_seed_mask_param_without_mask_is_bad_input(clip, tmp_path):
+def test_auto_seed_comes_from_the_best_builtin_engine(clip, tmp_path, monkeypatch):
+    """seed = "auto" (the default): Rushes mattes the range's first frame with the first built-in engine that runs,
+    thresholds it at 0.5 and hands the plugin that mask."""
+    from rushes.engines import matte as matte_mod
+
+    MATTE.register(_strip_engine("matte/seed-none", fail="unavailable"))
+    MATTE.register(_strip_engine("matte/seed-right", side="right"))
+    try:
+        monkeypatch.setattr(matte_mod, "SEED_ENGINES", ("matte/seed-none", "matte/seed-right", "matte/seed-left"))
+        res = engine().run(MatteReq(rush=clip, f0=4, f1=8, fps=30.0), _ectx(tmp_path))
+        a = next(read_alpha(res.alpha))
+        assert a[:, 80:].min() > 0.7 and a[:, :50].max() == 0  # the right third: the first engine that ran
+        assert list((tmp_path / "scratch-cpu").rglob("seed*.png"))  # written in the job folder, where the plugin may read
+    finally:
+        MATTE._engines.pop("matte/seed-none", None)
+        MATTE._engines.pop("matte/seed-right", None)
+
+
+def test_auto_seed_without_any_builtin_engine_is_unavailable(clip, tmp_path, monkeypatch):
+    from rushes.engines import matte as matte_mod
+
+    monkeypatch.setattr(matte_mod, "SEED_ENGINES", ("matte/not-installed",))
     with pytest.raises(EngineError) as e:
-        engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), _ectx(tmp_path, seed="mask"))
-    assert e.value.kind == "bad_input" and "seed_mask" in e.value.message
+        engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), _ectx(tmp_path))
+    assert e.value.kind == "unavailable" and "seed" in e.value.message and "seed_mask" in e.value.fix
+
+
+def test_mask_seed_is_a_file_confined_to_the_take(clip, tmp_path):
+    take = tmp_path / "take"
+    _mask_png(take / "masks" / "first.png", slice(0, 12))
+    ectx = _ectx(tmp_path, take=take, seed="mask", seed_mask="masks/first.png")
+    a = next(read_alpha(engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), ectx).alpha))
+    assert a[:, :20].min() > 0.7 and a[:, 30:].max() == 0
+    outside = _mask_png(tmp_path / "outside.png", slice(0, 12))
+    (take / "link.png").symlink_to(outside)
+    for bad in ("../outside.png", str(outside), "link.png", "masks/missing.png", ""):
+        with pytest.raises(EngineError) as e:
+            engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), _ectx(tmp_path, take=take, seed="mask", seed_mask=bad))
+        assert e.value.kind == "bad_input" and "seed_mask" in e.value.message, bad
+    with pytest.raises(EngineError) as e:  # no take folder (a bench run without --seed-mask)
+        engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), _ectx(tmp_path, seed="mask", seed_mask="masks/first.png"))
+    assert e.value.kind == "bad_input"
+
+
+def test_sam3_seed_is_opt_in_and_left_to_the_plugin(clip, tmp_path, monkeypatch):
+    from rushes.engines import matte as matte_mod
+
+    monkeypatch.setattr(matte_mod, "SEED_ENGINES", ())  # Rushes computes no seed for sam3
+    a = next(read_alpha(engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), _ectx(tmp_path, seed="sam3")).alpha))
+    assert a[27, 48] > 0.7 and a[2, 2] == 0  # the (fake) SAM 3 ellipse in the middle
+
+
+def test_plugin_alone_refuses_auto_without_a_seed_from_rushes(clip, tmp_path):
+    """The plugin never guesses: auto and mask need the mask Rushes provides; a request without one is bad input."""
+    msg = {"rushes_engine": 1, "op": "run", "backend": "cpu", "params": {"seed": "auto"},
+           "req": {"rush": str(clip), "f0": 0, "f1": 3, "fps": 30.0, "out_dir": str(tmp_path / "o")}}  # fmt: skip
+    (tmp_path / "o").mkdir()
+    r = subprocess.run([sys.executable, str(MOCKED)], input=json.dumps(msg) + "\n", capture_output=True, text=True,
+                       env={**os.environ, PREFIX + "HOME": str(tmp_path)})  # fmt: skip
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["ok"] is False and out["error"]["kind"] == "bad_input" and "seed" in out["error"]["message"]
 
 
 def test_no_person_found_is_bad_input(clip, tmp_path, monkeypatch):
     monkeypatch.setenv("MA2_MOCK_NO_PERSON", "1")
     with pytest.raises(EngineError) as e:
-        engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), _ectx(tmp_path))
+        engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), _ectx(tmp_path, seed="sam3"))
     assert e.value.kind == "bad_input" and "person" in e.value.message
 
 
@@ -239,6 +343,37 @@ def test_opted_in_run_records_licence_terms_for_qa(tmp_path, on_path, clip, monk
     json.dumps(plugins)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper")
+def test_rushes_run_mattes_with_the_plugin_seeded_by_a_builtin_engine(tmp_path, on_path, monkeypatch, capfd):
+    """End to end through ``rushes run``: the profile opts in, Rushes prints the terms, seeds every piece's range from
+    the built-in engine (seed = "auto") and the plugin mattes it; matte.json and the stage record name the plugin."""
+    import shutil
+
+    from rushes import util
+    from rushes.cli import main
+    from tests.conftest import SAMPLE, SAMPLE_ARGS
+
+    take = tmp_path / "take"
+    take.mkdir()
+    for f in ("take.mp4", "transcript.json"):
+        shutil.copy(SAMPLE / f, take / f)
+    monkeypatch.setenv("RUSHES_MODELS", str(tmp_path / "models"))  # no BiRefNet / MediaPipe model files here
+    monkeypatch.setattr(util, "QUIET", False)
+    sets = ["matte.enabled=true", "matte.engine='matte/matanyone2'", "plugins.allow=['matte/matanyone2']"]
+    args = ["run", str(take), *SAMPLE_ARGS, *[a for kv in sets for a in ("--set", kv)], "--to", "matte"]
+    rc = main([*args, "--out", str(tmp_path / "out")])
+    err = capfd.readouterr().err
+    assert rc == 0, err[-3000:]
+    assert "NON-COMMERCIAL" in err and "rushes-engine-matanyone2 --licence" in err  # Rushes printed the terms
+    assert "seeded frame" in err and "matte/seed-left" in err
+    doc = json.loads(next((tmp_path / "out").rglob("matte.json")).read_text())
+    done = [r for r in doc["pieces"].values() if not r.get("skipped")]
+    assert doc["engine"] == "matte/matanyone2" and done and all(r["engine"] == "matte/matanyone2" for r in done)
+    state = json.loads(next((tmp_path / "out").rglob("state.json")).read_text())
+    used = state["stages"]["matte"]["engines"]
+    assert [e["engine"] for e in used] == ["matte/matanyone2"] and "NON-COMMERCIAL" in used[0]["terms"]
+
+
 # ------------------------------------------------------------------------------------------------ the command line
 def _cli(*args: str, home: Path) -> subprocess.CompletedProcess:
     code = (
@@ -255,22 +390,38 @@ def test_licence_and_fetch_need_acceptance(tmp_path):
     assert r.returncode == 3 and "--accept-licence" in r.stdout and not (tmp_path / "matanyone2.pth").exists()
 
 
-def test_licence_notice_printed_on_first_run_only(tmp_path):
-    def manifest_call() -> subprocess.CompletedProcess:
-        code = "import sys; sys.path.insert(0, sys.argv[1]); from rushes_matanyone2.protocol import main; sys.exit(main([]))"
-        env = {**os.environ, PREFIX + "HOME": str(tmp_path)}
-        return subprocess.run(
-            [sys.executable, "-c", code, str(PLUGIN_SRC)],
-            input='{"rushes_engine": 1, "op": "manifest"}\n',
-            capture_output=True,
-            text=True,
-            env=env,
-        )
+def test_protocol_requests_never_print_or_mark_the_notice(tmp_path):
+    """Rushes captures a plugin's stderr, so a notice there would be invisible: protocol requests stay quiet and leave
+    the plugin's marker alone; Rushes prints the terms itself (test_rushes_prints_terms_on_first_load_only)."""
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); from rushes_matanyone2.protocol import main; sys.exit(main(sys.argv[2:]))"
+    )
+    env = {**os.environ, PREFIX + "HOME": str(tmp_path)}
+    r = subprocess.run([sys.executable, "-c", code, str(PLUGIN_SRC)], input='{"rushes_engine": 1, "op": "manifest"}\n',
+                       capture_output=True, text=True, env=env)  # fmt: skip
+    assert json.loads(r.stdout)["manifest"]["id"] == "matte/matanyone2"
+    assert "NON-COMMERCIAL" not in r.stderr and not (tmp_path / "licence-notice-shown").exists()
+    first = subprocess.run([sys.executable, "-c", code, str(PLUGIN_SRC), "--check"], capture_output=True, text=True, env=env)
+    second = subprocess.run([sys.executable, "-c", code, str(PLUGIN_SRC), "--check"], capture_output=True, text=True, env=env)
+    assert "NON-COMMERCIAL" in first.stderr and "NON-COMMERCIAL" not in second.stderr  # a person at a terminal: once
 
-    first, second = manifest_call(), manifest_call()
-    assert "NON-COMMERCIAL" in first.stderr and (tmp_path / "licence-notice-shown").exists()
-    assert "NON-COMMERCIAL" not in second.stderr
-    assert json.loads(second.stdout)["manifest"]["id"] == "matte/matanyone2"
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper")
+def test_rushes_prints_terms_on_first_load_only(tmp_path, on_path, monkeypatch, capfd):
+    """The first time Rushes loads an opted-in non-commercial plugin on a machine it prints the terms itself (even with
+    RUSHES_QUIET), and keeps a marker in its user cache; later loads print the one-line banner only."""
+    from rushes import util
+    from rushes.engines.subprocess_adapter import discover
+
+    monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "usercache"))
+    monkeypatch.setattr(util, "QUIET", True)
+    discover({"matte/matanyone2"})
+    err = capfd.readouterr().err
+    assert "NON-COMMERCIAL" in err and "matte/matanyone2" in err and "S-Lab" in err
+    assert list((tmp_path / "usercache" / "plugins").glob("*matanyone2*"))
+    MATTE._engines.pop("matte/matanyone2", None)
+    discover({"matte/matanyone2"})
+    assert "NON-COMMERCIAL" not in capfd.readouterr().err
 
 
 def test_settings_prefix():
@@ -279,11 +430,14 @@ def test_settings_prefix():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper")
-def test_bench_runs_the_plugin_with_a_seed_mask_and_records_its_licence(tmp_path, on_path, clip):
+def test_bench_runs_the_plugin_with_a_seed_mask_and_records_its_licence(tmp_path, on_path, clip, capsys, monkeypatch):
     """Naming the plugin on the bench command line is the opt-in; its rows and result carry its licence terms."""
     from PIL import Image
 
+    from rushes import util
     from rushes.bench import bench
+
+    monkeypatch.setattr(util, "QUIET", False)
 
     m = np.zeros((54, 96), np.uint8)
     m[10:50, 30:70] = 255
@@ -295,5 +449,6 @@ def test_bench_runs_the_plugin_with_a_seed_mask_and_records_its_licence(tmp_path
     assert rows["gpu"]["status"] == "not_run"  # cuda listed, no GPU here: a row, never dropped
     assert res["plugins"][0]["engine"] == "matte/matanyone2"
     assert 0.2 < rows["cpu"]["area"] < 0.4  # the seed box (about 31 % of the frame), not the fake SAM 3 ellipse
+    assert "licence: matte/matanyone2" in capsys.readouterr().err  # the same one-line banner as core engines
     on_disk = json.loads((tmp_path / "out" / "bench-matte.json").read_text())
     assert "NON-COMMERCIAL" in on_disk["plugins"][0]["terms"]

@@ -260,7 +260,10 @@ def test_inproc_gpu_exception_falls_back_to_cpu(ctx_factory):
     ctx = ctx_factory(**{"fake.engine": "fake/raises-on-gpu"})
     res = select("fake", ctx).run(FakeReq(value=2), ctx)
     assert res.ok and res.backend == "cpu"
-    assert ctx.state["stages"]["fake"]["fallbacks"] == [{"from": "cuda", "to": "cpu", "kind": "unavailable"}]
+    # the original exception type is kept in the fallback record (state.json, read by qa and review)
+    assert ctx.state["stages"]["fake"]["fallbacks"] == [
+        {"from": "cuda", "to": "cpu", "kind": "unavailable", "error": "RuntimeError"}
+    ]
 
 
 def test_inproc_exception_on_cpu_propagates_and_gpu_oom_maps(tmp_path):
