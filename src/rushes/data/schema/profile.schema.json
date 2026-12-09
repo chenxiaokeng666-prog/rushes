@@ -588,6 +588,32 @@
     }
    }
   },
+  "skin": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "Very faint deterministic skin evening on the camera's face (frequency separation, guided filter, redness pull; never generative). Writes the mezzanine unless bokeh is also on. Needs the face extra and rushes models fetch mediapipe-face-landmarker (mediapipe-selfie-multiclass sharpens the mask)."
+    },
+    "strength": {
+     "type": "number",
+     "description": "skin: blend of the retouch (0 = untouched; 0.5 faint, 1.0 light). Pores and the high-frequency band are never changed at any strength.",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "redness": {
+     "type": "number",
+     "description": "skin: share of a red spot's excess a* (over the surrounding skin) removed at full strength.",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "protect_beard": {
+     "type": "boolean",
+     "description": "skin: keep the jaw, chin and moustache region out of tone evening (a generic full-beard prior); the hair guard already keeps stubble untouched."
+    }
+   }
+  },
   "captions": {
    "type": "object",
    "additionalProperties": false,

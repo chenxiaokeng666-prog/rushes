@@ -156,6 +156,15 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 |---|---|---|---|
 | `enabled` | boolean |  | Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, bokeh and cut-out camera overlays; heavy (see matte.engine). |
 
+## [skin]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | Very faint deterministic skin evening on the camera's face (frequency separation, guided filter, redness pull; never generative). Writes the mezzanine unless bokeh is also on. Needs the face extra and rushes models fetch mediapipe-face-landmarker (mediapipe-selfie-multiclass sharpens the mask). |
+| `strength` | number | 0..1 | skin: blend of the retouch (0 = untouched; 0.5 faint, 1.0 light). Pores and the high-frequency band are never changed at any strength. |
+| `redness` | number | 0..1 | skin: share of a red spot's excess a* (over the surrounding skin) removed at full strength. |
+| `protect_beard` | boolean |  | skin: keep the jaw, chin and moustache region out of tone evening (a generic full-beard prior); the hair guard already keeps stubble untouched. |
+
 ## [captions]
 
 | Key | Type | Allowed | What it does |

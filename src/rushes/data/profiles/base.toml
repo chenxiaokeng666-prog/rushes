@@ -116,6 +116,12 @@ engine = "matte/birefnet"
 model = "auto"
 temporal = 0.6
 
+[skin]
+enabled = false
+strength = 0.5
+redness = 0.7
+protect_beard = false
+
 [captions]
 burn = true
 style = "clean"

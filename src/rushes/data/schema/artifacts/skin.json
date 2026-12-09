@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.skin/1",
+  "title": "Skin evening (work/skin.json)",
+  "description": "Per EDL piece (key: the piece index, 4 digits, as in work/skin/<piece>.mkv): the frames written (exactly the piece's frames, at the output rate), how many had a face, and four measurements the qa gates read, in full-scale units (1/255 = one 8-bit level). change_mean: mean absolute change over skin pixels (mask >= 0.5). texture: Laplacian variance of the luma in skin, retouched over source. shimmer: mean frame-to-frame change of the retouch layer over skin pixels. outside_changed: pixels changed where the mask is 0 (always 0). A piece outside the rush's coverage or without a face passes through: no file, a reason in skipped.",
+  "type": "object",
+  "required": [
+    "schema",
+    "rush",
+    "reason",
+    "pieces"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.skin/1"
+    },
+    "rush": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The rush retouched (file name), null when the stage did nothing."
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why no piece was retouched (skin disabled), else null."
+    },
+    "params": {
+      "type": "object",
+      "properties": {
+        "strength": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "redness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "protect_beard": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "models": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "The registry models that placed the mask (id:sha256 prefix); segmenter null when it was not available.",
+      "properties": {
+        "landmarker": {
+          "type": "string"
+        },
+        "segmenter": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "pieces": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[0-9]{4,}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/piece"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "piece": {
+      "type": "object",
+      "required": [
+        "frames"
+      ],
+      "properties": {
+        "frames": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Frames of the piece at the output rate."
+        },
+        "src": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "Frame range [f0, f1) on the rush conformed to the output rate, after the sync offset."
+        },
+        "face_frames": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Frames where the landmarker found the face (the others are copied unchanged)."
+        },
+        "change_mean": {
+          "type": "number",
+          "minimum": 0
+        },
+        "texture": {
+          "type": "number",
+          "minimum": 0
+        },
+        "shimmer": {
+          "type": "number",
+          "minimum": 0
+        },
+        "outside_changed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "string",
+          "description": "Why this piece passed through (outside the rush, no face in the track, no landmarks)."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

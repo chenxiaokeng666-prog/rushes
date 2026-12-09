@@ -1,0 +1,89 @@
+# skin
+
+**Layer:** picture (after matte, before captions). Off by default (`[skin] enabled = false`).
+
+## What it does
+
+A very faint complexion evening on the face of the person on camera: blotches and red spots calm down, pores, stubble,
+lines, eyes, brows and lips stay as they are. It is never generative (ADR 0010): models only place the mask; every
+changed pixel comes from classical filters on the frame itself, blended at a low strength.
+
+Per kept piece of the take's main rush (the picture the render builds the master from), at the **output rate** on the
+grid render cuts on (as [matte](matte.md)):
+
+1. **Decode** to RGB with the source's matrix and range and ffmpeg's accurate conversion flags (`accurate_rnd`,
+   `full_chroma_int`, `full_chroma_inp`). swscale's default rounding darkens a round trip by about 1.3 levels; with these
+   flags natural footage comes back within 0.1 level.
+2. **Landmarks**: MediaPipe face landmarker (478 points) on a copy at most 1280 px wide, smoothed over frames (EMA
+   0.55) and reset when the face jumps more than 1.5 % of its width, so the mask never lags.
+3. **Mask**: the face oval grown by 3 % of the face width, minus the eyes, brows, lips and nostrils (their hulls plus
+   1.75 %, hard zeros); with the selfie multiclass segmenter (every 5th frame, blended) times face-skin and minus hair;
+   minus anything with strong fine texture (the hair guard: stubble, brow hair, the hairline), with a threshold set
+   relative to the face's own median texture so a noisy or sharp camera keeps its skin covered; feathered (1.2 %) and
+   blended 50/50 with the previous frame's mask. `skin.protect_beard` also keeps the jaw, chin and moustache region out
+   of tone evening (a generic full-beard prior).
+4. **Frequency separation**: `low = Gaussian(I, 0.45 % of the face width, at least 1.5 px)`. `I - low` (pores,
+   stubble, lashes) is never modified.
+5. **Tone**: a self-guided filter on `low` (radius 2.2 % of the face width, eps 0.016^2) evens blotches and bumps and
+   keeps real edges; its change is low-passed again at the split scale, so it carries no grain and does not shimmer.
+6. **Redness**: in CIE Lab, a* is pulled toward the *local* skin mean (sigma 14 % of the face width) only where it is
+   redder, by `skin.redness` of the excess; a spot that is red and darker is lifted by half its deficit. The face's
+   overall colour never moves.
+7. `out = I + strength x (tone mask x d_tone + red mask x d_red)`; exactly `I` wherever the mask is 0.
+
+All radii are shares of the measured face width, so a 720p proxy, a 1080p camera and a 4K camera behave alike.
+
+Pass-through with a recorded reason, never a failure: a piece outside the rush (as matte), a piece where the analyze
+face track has no face at any sample (a screen-only piece, the camera pointed away), and a piece where the landmarker
+finds no face on any frame. Frames without a face inside a retouched piece are copied unchanged.
+
+When skin is the last enabled pixel-changing stage (bokeh off) it writes the **mezzanine** through
+`rushes.mezzanine.write_piece` / `skip_piece` / `write_manifest` (`work/mezz.json`); with bokeh on, bokeh reads
+`work/skin/<piece>.mkv` and writes the mezzanine. Retouched pieces are cached per source range, keyed on the rush hash,
+the range, the algorithm version, the strength, redness and beard keys, the models and the output format, so after an
+edit only changed pieces are retouched again.
+
+## Tools
+
+| Tool | Licence | Role |
+|---|---|---|
+| MediaPipe face landmarker (`rushes models fetch mediapipe-face-landmarker`) | Apache-2.0 | Required: places the mask. Needs the `face` extra (`pip install 'rushes[face]'`). |
+| MediaPipe selfie multiclass (`rushes models fetch mediapipe-selfie-multiclass`) | Apache-2.0 | Optional: face-skin and hair classes sharpen the mask; without it the oval and the hair guard bound it (`skin.json` says so). |
+| NumPy, SciPy, Pillow | BSD, BSD, HPND | The filters. No OpenCV. |
+
+Every open retouch model found is generative (GFPGAN, CodeFormer), so none is used.
+
+## Profile keys it reads
+
+| Key | Default | Meaning |
+|---|---|---|
+| `skin.enabled` | `false` | Run the stage. |
+| `skin.strength` | `0.5` | Blend of the retouch: 0 untouched, 0.5 faint, 1.0 light. |
+| `skin.redness` | `0.7` | Share of a red spot's excess a* removed at full strength. |
+| `skin.protect_beard` | `false` | Keep the jaw, chin and moustache region out of tone evening. |
+| `stages.skip`, `bokeh.enabled` | | Whether skin writes the mezzanine. |
+| `render.mezzanine` | `ffv1` | Codec of the pieces written. |
+| `cache.range_max_gb` | `20` | Range cache cap. |
+
+## Writes
+
+- `work/skin/<piece>.mkv`: exactly the piece's frames at the output rate, the rush's size, pixel format family and colour
+  tags.
+- `work/skin.json` (`rushes.skin/1`): per piece the frames, rush range, frames with a face and four measurements in
+  full-scale units (1/255 = one 8-bit level): `change_mean` (mean absolute change over skin, mask >= 0.5), `texture`
+  (Laplacian variance of the luma in skin, retouched over source), `shimmer` (mean frame-to-frame change of the
+  unrounded retouch layer over skin) and `outside_changed` (pixels changed where the mask is 0); or `skipped` with the
+  reason.
+- With skin as the writer: `work/mezz/<piece>.mkv` and `work/mezz.json`.
+
+## Gates (in qa)
+
+`skin_change_mean` (<= 1.0/255), `skin_texture` (>= 0.98), `skin_shimmer` (<= 0.25/255), `skin_outside` (0 pixels).
+The limits hold at the default strength; change and shimmer grow linearly with the strength, so above 0.5 their limits
+scale by strength / 0.5.
+
+## Speed
+
+On a 1080p interview (face about 200 px wide) one CPU process takes roughly 120-150 ms a frame (mask about 25 ms,
+retouch about 25 ms, landmarks about 25 ms, decode, encode and measurements the rest), about 4x real time. Pieces run
+one after another in one process; memory stays under 0.5 GB.

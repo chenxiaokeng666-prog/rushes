@@ -2146,6 +2146,17 @@ models:
     sha256: b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f
     size: 229746
   notes: Versioned path (float16/1); 'latest' served the same bytes on 2026-12-09.
+- id: mediapipe-face-landmarker
+  name: MediaPipe face landmarker (478-point mesh with iris, float16)
+  licence: Apache-2.0
+  tier: core
+  used_by: skin; places the skin mask (eyes, brows, lips, nostrils cut out)
+  files:
+  - name: face_landmarker.task
+    url: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+    sha256: 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
+    size: 3758596
+  notes: Versioned path (float16/1); 'latest' served the same bytes on 2026-12-09.
 - id: birefnet-portrait
   name: BiRefNet portrait ONNX (rembg release v0.0.0, epoch 150)
   licence: MIT

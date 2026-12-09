@@ -227,6 +227,32 @@ SPEC: dict[str, dict[str, tuple]] = {
             {},
         ),
     },
+    "skin": {
+        "enabled": (
+            B,
+            "Very faint deterministic skin evening on the camera's face (frequency separation, guided filter, redness "
+            "pull; never generative). Writes the mezzanine unless bokeh is also on. Needs the face extra and "
+            "rushes models fetch mediapipe-face-landmarker (mediapipe-selfie-multiclass sharpens the mask).",
+            {},
+        ),
+        "strength": (
+            F,
+            "skin: blend of the retouch (0 = untouched; 0.5 faint, 1.0 light). Pores and the high-frequency band are never "
+            "changed at any strength.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "redness": (
+            F,
+            "skin: share of a red spot's excess a* (over the surrounding skin) removed at full strength.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "protect_beard": (
+            B,
+            "skin: keep the jaw, chin and moustache region out of tone evening (a generic full-beard prior); the hair guard "
+            "already keeps stubble untouched.",
+            {},
+        ),
+    },
     "captions": {
         "burn": (B, "Burn captions into the master.", {}),
         "style": (

@@ -1,0 +1,378 @@
+"""skin: deterministic frequency-separation skin evening (DESIGN 10.7, ADR 0010: never generative)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from hypothesis.extra import numpy as hnp
+
+from rushes.artifacts import read_artifact, write_artifact
+from rushes.media import count_frames
+from rushes.picture.skin import FEATURES, IRIS, OVAL, SWS_FLAGS, retouch, rgb_in_filter, rgb_out_filter, skin_mask
+from rushes.pipeline import LAYERS, MEZZANINE_STAGES, STAGE_NAMES, load_stages, run_stage
+from rushes.timeline import from_dicts
+
+from .conftest import has_ffmpeg
+
+ffmpeg_only = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+SIZE = 240
+FW = 120.0  # face width in px of the synthetic face
+SKIN = np.array([200.0, 150.0, 125.0])
+
+
+# ------------------------------------------------------------------------------------------------- synthetic face
+def _ellipse(cx: float, cy: float, rx: float, ry: float, n: int) -> np.ndarray:
+    a = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    return np.stack([cx + rx * np.cos(a), cy + ry * np.sin(a)], 1)
+
+
+def _landmarks(cx: float = SIZE / 2, cy: float = SIZE / 2 + 10) -> np.ndarray:
+    """A 478-point MediaPipe-shaped mesh: the oval on an ellipse FW wide, eyes, brows and lips on small ellipses."""
+    lm = np.tile([cx, cy], (478, 1)).astype(np.float32)
+    lm[OVAL] = _ellipse(cx, cy, FW / 2, FW * 0.65, len(OVAL))
+    eye_l, eye_r = (cx + 0.2 * FW, cy - 0.12 * FW), (cx - 0.2 * FW, cy - 0.12 * FW)
+    parts = {
+        "eye_l": (*eye_l, 0.1 * FW, 0.04 * FW),
+        "eye_r": (*eye_r, 0.1 * FW, 0.04 * FW),
+        "brow_l": (eye_l[0], eye_l[1] - 0.12 * FW, 0.12 * FW, 0.025 * FW),
+        "brow_r": (eye_r[0], eye_r[1] - 0.12 * FW, 0.12 * FW, 0.025 * FW),
+        "lips": (cx, cy + 0.3 * FW, 0.17 * FW, 0.06 * FW),
+        "nostrils": (cx, cy + 0.12 * FW, 0.08 * FW, 0.03 * FW),
+    }
+    for name, idx in FEATURES.items():
+        x, y, rx, ry = parts[name]
+        lm[idx] = _ellipse(x, y, rx, ry, len(idx))
+    lm[IRIS[0]], lm[IRIS[1]] = eye_r, eye_l
+    return lm
+
+
+def _face(blotch: float = 18.0, texture: float = 3.0, seed: int = 0) -> np.ndarray:
+    """Background grey, a skin-coloured face with pore-scale noise and a soft red blotch on the left cheek."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:SIZE, 0:SIZE].astype(np.float64)
+    img = np.full((SIZE, SIZE, 3), 90.0)
+    cx, cy = SIZE / 2, SIZE / 2 + 10
+    inside = ((xx - cx) / (FW / 2)) ** 2 + ((yy - cy) / (FW * 0.65)) ** 2 <= 1
+    img[inside] = SKIN
+    bx, by = _cheek()
+    spot = np.exp(-((xx - bx) ** 2 + (yy - by) ** 2) / (2 * 5.0**2))
+    img += (spot * inside)[..., None] * np.array([blotch, -blotch / 3, -blotch / 3])
+    img += rng.normal(0, texture, (SIZE, SIZE, 1))  # luminance pores
+    return np.clip(np.rint(img), 0, 255).astype(np.uint8)
+
+
+def _cheek() -> tuple[float, float]:
+    return SIZE / 2 + 0.25 * FW, SIZE / 2 + 10 + 0.1 * FW
+
+
+def _disc_mask(cx: float, cy: float, r: float) -> np.ndarray:
+    yy, xx = np.mgrid[0:SIZE, 0:SIZE]
+    return (((xx - cx) ** 2 + (yy - cy) ** 2) <= r * r).astype(np.float32)
+
+
+def _laplacian_var(img: np.ndarray, m: np.ndarray) -> float:
+    from scipy import ndimage as ndi
+
+    y = img.astype(np.float64) @ [0.299, 0.587, 0.114]
+    return float(ndi.laplace(y)[m].var())
+
+
+def _redness(img: np.ndarray, core: np.ndarray, ring: np.ndarray) -> float:
+    a = img[..., 0].astype(np.float64) - img[..., 1]
+    return float(a[core].mean() - a[ring].mean())
+
+
+# ------------------------------------------------------------------------------------------------- the retouch
+@settings(max_examples=40, deadline=None)
+@given(
+    frame=hnp.arrays(np.uint8, (24, 32, 3)),
+    mask=hnp.arrays(np.float32, (24, 32), elements=st.floats(0, 1, width=32)),
+    face_w=st.floats(8, 400),
+    redness=st.floats(0, 1),
+)
+def test_strength_zero_is_identity(frame, mask, face_w, redness):
+    out = retouch(frame, mask, face_w, 0.0, redness)
+    assert out.dtype == frame.dtype and np.array_equal(out, frame)
+
+
+def test_high_frequency_texture_preserved():
+    img = _face()
+    m = _disc_mask(SIZE / 2, SIZE / 2 + 10, 0.4 * FW)
+    out = retouch(img, m, FW, 1.0, 0.7)
+    core = _disc_mask(SIZE / 2, SIZE / 2 + 10, 0.35 * FW) > 0
+    assert _laplacian_var(out, core) >= 0.98 * _laplacian_var(img, core)
+
+
+def test_low_frequency_blotch_reduced():
+    img = _face()
+    bx, by = _cheek()
+    m = _disc_mask(SIZE / 2, SIZE / 2 + 10, 0.45 * FW)
+    core = _disc_mask(bx, by, 3) > 0
+    ring = (_disc_mask(bx, by, 16) > 0) & ~(_disc_mask(bx, by, 11) > 0)
+    before = _redness(img, core, ring)
+    full = _redness(retouch(img, m, FW, 1.0, 0.7), core, ring)
+    default = _redness(retouch(img, m, FW, 0.5, 0.7), core, ring)
+    assert before > 10
+    assert full <= 0.7 * before  # the spot calms at full strength ...
+    assert full < default < before  # ... and less at the default: strength is a blend
+    clean = _disc_mask(SIZE / 2 - 0.25 * FW, SIZE / 2 + 10, 8) > 0  # the other cheek: no spot, no change in colour
+    out = retouch(img, m, FW, 1.0, 0.7).astype(np.float64)
+    assert np.abs(out[clean].mean(0) - img[clean].astype(np.float64).mean(0)).max() < 0.5
+
+
+def test_no_change_outside_mask():
+    img = _face()
+    m = _disc_mask(SIZE / 2, SIZE / 2 + 10, 0.45 * FW)
+    m[:, : SIZE // 2] = 0  # half the face is off limits
+    out = retouch(img, m, FW, 1.0, 1.0)
+    assert np.array_equal(out[m == 0], img[m == 0])
+    assert np.abs(out.astype(int) - img).sum() > 0
+    # the landmark mask never covers the eyes, brows, lips or nostrils, and nothing outside the face
+    lm = _landmarks()
+    mk = skin_mask(img, lm, None, None)
+    assert mk.shape == (SIZE, SIZE, 2) and mk.dtype == np.float32
+    tone, red = mk[..., 0], mk[..., 1]
+    for name, idx in FEATURES.items():
+        x, y = lm[idx].mean(0)
+        assert tone[round(y), round(x)] == 0 and red[round(y), round(x)] == 0, name
+    bx, by = _cheek()
+    assert tone[round(by), round(bx)] > 0.5 and red[round(by), round(bx)] > 0.5
+    assert tone[5, 5] == 0 and red[5, 5] == 0 and tone[SIZE - 3, SIZE // 2] == 0
+    out = retouch(img, mk, FW, 1.0, 1.0)
+    zero = (tone == 0) & (red == 0)
+    assert np.array_equal(out[zero], img[zero])
+
+
+def test_protect_beard_keeps_the_lower_face_out_of_tone_evening():
+    img = _face()
+    lm = _landmarks()
+    free = skin_mask(img, lm, None, None)
+    kept = skin_mask(img, lm, None, None, protect_beard=True)
+    chin = (round(SIZE / 2 + 10 + 0.5 * FW), round(SIZE / 2))
+    assert free[chin][0] > 0.3 and kept[chin][0] < 0.05
+    bx, by = _cheek()
+    assert kept[round(by - 0.15 * FW), round(bx)][0] > 0.5  # upper cheek unaffected
+
+
+def test_mask_follows_the_previous_frame_half_way():
+    img = _face()
+    lm = _landmarks()
+    cur = skin_mask(img, lm, None, None)
+    prev = np.zeros_like(cur)
+    eased = skin_mask(img, lm, None, prev)
+    assert np.allclose(eased, 0.5 * cur, atol=1e-6)
+
+
+# ------------------------------------------------------------------------------------------------- colour
+@ffmpeg_only
+def test_color_conversion_roundtrip_error_small(tmp_path):
+    """yuv -> rgb -> yuv -> rgb with the accurate flags stays within 0.1 level on natural (smooth) content; swscale's
+    default rounding shifts it by more than a level (the predecessor's darkening)."""
+    W, H = 320, 180
+    src = tmp_path / "s.mkv"
+    graph = f"nullsrc=s={W}x{H}:r=30,geq=lum='40+X/2':cb='100+Y/4':cr='150-X/8'"
+    _ff("-f", "lavfi", "-i", graph, "-frames:v", 3, "-pix_fmt", "yuv420p", "-c:v", "ffv1", src)
+    assert "accurate_rnd" in SWS_FLAGS and "full_chroma_int" in SWS_FLAGS and "full_chroma_inp" in SWS_FLAGS
+
+    def dec(f: Path, vf: str) -> np.ndarray:
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", f, "-vf", vf, "-f", "rawvideo", "-"], capture_output=True, check=True
+        ).stdout
+        return np.frombuffer(raw, np.uint8).astype(np.float64)
+
+    def enc(rgb: np.ndarray, vf: str, dst: Path) -> None:
+        cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", "30"]
+        subprocess.run([*cmd, "-i", "-", "-vf", vf, "-c:v", "ffv1", dst], input=rgb.astype(np.uint8).tobytes(), check=True)
+
+    r1 = dec(src, rgb_in_filter("bt709", "tv", "rgb24"))
+    enc(r1, rgb_out_filter("bt709", "tv", "yuv420p"), tmp_path / "o.mkv")
+    r2 = dec(tmp_path / "o.mkv", rgb_in_filter("bt709", "tv", "rgb24"))
+    assert np.abs(r2 - r1).mean() < 0.1
+    naive = lambda vf: vf.replace(f"flags={SWS_FLAGS}", "flags=bicubic")  # noqa: E731
+    enc(r1, naive(rgb_out_filter("bt709", "tv", "yuv420p")), tmp_path / "n.mkv")
+    r3 = dec(tmp_path / "n.mkv", naive(rgb_in_filter("bt709", "tv", "rgb24")))
+    assert np.abs(r3 - r1).mean() > 0.5
+
+
+# ------------------------------------------------------------------------------------------------- the stage
+FPS = 30.0
+
+
+def _ff(*args) -> None:
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True, capture_output=True)
+
+
+def _face_clip(path: Path, n: int) -> Path:
+    """n frames of the synthetic face (fresh pore noise per frame, as a camera's), lossless."""
+    frames = b"".join(_face(seed=i).tobytes() for i in range(n))
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{SIZE}x{SIZE}", "-r", "30"]
+    cmd += ["-i", "-", "-vf", rgb_out_filter("bt709", "tv", "yuv420p"), "-c:v", "ffv1", "-colorspace", "bt709", str(path)]
+    subprocess.run(cmd, input=frames, check=True, capture_output=True)
+    return path
+
+
+class FakeLandmarker:
+    """The synthetic face's mesh on every frame (scaled to the frame it is given)."""
+
+    calls = 0
+
+    def detect(self, rgb: np.ndarray, ts_ms: int) -> np.ndarray | None:
+        FakeLandmarker.calls += 1
+        return _landmarks() * (rgb.shape[1] / SIZE)
+
+    def close(self) -> None:
+        pass
+
+
+def _ctx(ctx_factory, main: Path, duration: float, spans, present=lambda t: True, **values):  # noqa: ANN001
+    from rushes.stages.cut import timeline
+
+    vals = {"skin.enabled": True, "skin.strength": 0.5, "skin.redness": 0.7, "skin.protect_beard": False}
+    ctx = ctx_factory(**{**vals, "stages.skip": [], **values})
+    ing = {"main": str(main), "cam": None, "audio_file": None, "duration": duration, "width": SIZE, "height": SIZE}
+    ing |= {"fps": FPS, "codec": "ffv1", "rotation": 0, "audio_streams": 0, "offsets": {}, "warnings": []}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    pieces = [{"src0": a, "src1": b, "sids": [i]} for i, (a, b) in enumerate(spans)]
+    runtime = timeline(pieces, FPS)
+    edl = {"engine": "words", "fps": FPS, "out_fps": FPS, "source": str(main), "pieces": pieces, "runtime": runtime}
+    edl |= {"source_duration": duration, "cut_sentences": [], "kept_sentences": list(range(len(spans))), "chapters": []}
+    edl |= {"reject": [], "warnings": []}
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    box = [0.25, 0.2, 0.5, 0.6]
+    faces = [
+        {"t": round(i / 5, 4), "box": box if present(i / 5) else None, "score": 0.9 if present(i / 5) else None}
+        | {"yaw": 0.0, "pitch": 0.0, "frontal": present(i / 5), "n": int(present(i / 5))}
+        for i in range(int(duration * 5))
+    ]
+    for f in faces:
+        if f["box"] is None:
+            f["yaw"] = f["pitch"] = None
+    have = [f for f in faces if f["box"]]
+    rush = {"rush": main.name, "offset": 0.0, "samples": len(faces), "size": [SIZE, SIZE], "face_engine": "face/fake"}
+    rush |= {"face_reason": None, "faces": faces, "scenes": [], "activity": []}
+    rush["face_stats"] = {
+        "samples": len(faces),
+        "found": len(have) / len(faces),
+        "present": len(have) / len(faces),
+        "median_box": box if have else None,
+        "jitter": 0.0 if have else None,
+    }
+    rush["frontal"] = {"share": len(have) / len(faces), "of_faces": 1.0 if have else 0.0, "yaw_max": 0.35, "pitch_max": 0.5}
+    write_artifact(ctx.w("analysis.json"), "analysis", {"fps": 5.0, "width": SIZE, "rushes": {"main": rush}})
+    return ctx, edl
+
+
+@pytest.fixture
+def fake_models(monkeypatch):
+    import rushes.stages.skin as mod
+
+    FakeLandmarker.calls = 0
+    monkeypatch.setattr(mod, "open_models", lambda ctx: (FakeLandmarker(), None, {"landmarker": "fake", "segmenter": None}))
+
+
+@pytest.fixture(autouse=True)
+def user_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "usercache"))
+
+
+def test_stage_is_registered_before_bokeh_in_the_picture_layer():
+    assert LAYERS["skin"] == "picture"
+    assert STAGE_NAMES.index("matte") < STAGE_NAMES.index("skin") < STAGE_NAMES.index("render")
+    assert MEZZANINE_STAGES.index("skin") < MEZZANINE_STAGES.index("bokeh")
+    s = load_stages()["skin"]
+    assert "skin" in s.reads and s.outputs == ["work/skin.json"]
+
+
+@ffmpeg_only
+def test_skin_disabled_writes_an_empty_record(ctx_factory, tmp_path, fake_models):
+    main = _face_clip(tmp_path / "take.mkv", 12)
+    ctx, _ = _ctx(ctx_factory, main, 0.4, [(0.0, 0.4)], **{"skin.enabled": False})
+    assert run_stage(ctx, load_stages()["skin"])
+    doc = read_artifact(ctx.w("skin.json"), "skin")
+    assert doc["pieces"] == {} and doc["reason"] == "skin.enabled = false"
+    assert FakeLandmarker.calls == 0 and not ctx.w("mezz.json").exists()
+
+
+@ffmpeg_only
+def test_skin_skips_pieces_without_face(ctx_factory, tmp_path, fake_models):
+    """Review focus 2: a piece where the camera shows nobody passes through with a reason; the stage never fails."""
+    main = _face_clip(tmp_path / "take.mkv", 30)
+    ctx, edl = _ctx(ctx_factory, main, 1.0, [(0.0, 0.4), (0.6, 1.0)], present=lambda t: t < 0.5)
+    assert run_stage(ctx, load_stages()["skin"])
+    doc = read_artifact(ctx.w("skin.json"), "skin")
+    assert "skipped" not in doc["pieces"]["0000"] and "no face" in doc["pieces"]["0001"]["skipped"]
+    man = read_artifact(ctx.w("mezz.json"), "mezz")
+    assert man["writer"] == "skin" and "no face" in man["pieces"]["0001"]["skipped"]
+    assert (ctx.w("mezz") / "0000.mkv").exists() and not (ctx.w("mezz") / "0001.mkv").exists()
+
+
+@ffmpeg_only
+def test_skin_stage_writes_exact_frames_and_gates(ctx_factory, tmp_path, fake_models):
+    from rushes.stages.skin import skin_gates
+
+    main = _face_clip(tmp_path / "take.mkv", 30)
+    ctx, edl = _ctx(ctx_factory, main, 1.0, [(0.1, 0.5), (0.6, 0.9)])
+    assert run_stage(ctx, load_stages()["skin"])
+    doc = read_artifact(ctx.w("skin.json"), "skin")
+    for k, p in enumerate(from_dicts(edl["pieces"], FPS)):
+        rec = doc["pieces"][f"{k:04d}"]
+        f = ctx.w("mezz") / f"{k:04d}.mkv"
+        assert count_frames(f) == p.frames == rec["frames"]
+        assert count_frames(ctx.w("skin") / f"{k:04d}.mkv") == p.frames
+        assert rec["face_frames"] == p.frames
+        assert 0 < rec["change_mean"] <= 1.0 / 255 and rec["texture"] >= 0.98
+        assert rec["shimmer"] <= 0.25 / 255 and rec["outside_changed"] == 0
+    g, info = skin_gates(doc)
+    assert g == {"skin_change_mean": True, "skin_texture": True, "skin_shimmer": True, "skin_outside": True}
+    assert info["skin"]["pieces"] == 2
+
+    # the corner of the picture (never skin) is the source's, within the colour round trip
+    def first(f: Path) -> np.ndarray:
+        raw = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                f,
+                "-vf",
+                rgb_in_filter("bt709", "tv", "rgb24"),
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-",
+            ],
+            capture_output=True,
+            check=True,
+        ).stdout
+        return np.frombuffer(raw, np.uint8).reshape(SIZE, SIZE, 3).astype(np.float64)
+
+    a = first(ctx.w("mezz") / "0001.mkv")
+    src = tmp_path / "src.mkv"
+    _ff("-i", main, "-vf", "trim=start_frame=18:end_frame=19", "-c:v", "ffv1", src)
+    b = first(src)
+    assert np.abs(a[:40, :40] - b[:40, :40]).mean() < 0.1
+    state = json.loads((ctx.outdir / "state.json").read_text())["stages"]["skin"]
+    assert state["status"] == "done"
+
+
+def test_skin_gates_fail_on_a_bad_piece():
+    from rushes.stages.skin import skin_gates
+
+    ok = {"frames": 10, "face_frames": 10, "change_mean": 0.002, "texture": 1.0, "shimmer": 0.0004, "outside_changed": 0}
+    doc = {"pieces": {"0000": ok, "0001": ok | {"texture": 0.9, "shimmer": 0.01}, "0002": {"frames": 5, "skipped": "x"}}}
+    g, info = skin_gates(doc)
+    assert g == {"skin_change_mean": True, "skin_texture": False, "skin_shimmer": False, "skin_outside": True}
+    assert info["skin"]["failing"] == ["0001"]
+    assert skin_gates({"pieces": {"0000": {"frames": 5, "skipped": "x"}}}) == ({}, {})
+    # change and shimmer grow with the strength: their limits scale above the default (0.5)
+    loud = {"pieces": {"0000": ok | {"change_mean": 1.6 / 255, "shimmer": 0.4 / 255}}}
+    assert not skin_gates(loud)[0]["skin_shimmer"] and not skin_gates(loud)[0]["skin_change_mean"]
+    assert all(skin_gates(loud | {"params": {"strength": 1.0, "redness": 0.7, "protect_beard": False}})[0].values())
