@@ -73,6 +73,39 @@
               }
             }
           },
+          "content": {
+            "type": "object",
+            "description": "The visible element inside box when box also holds transparent room (a camera card's shadow); qa's safe zone holds this one.",
+            "required": [
+              "x",
+              "y",
+              "w",
+              "h"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "x": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "y": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "w": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1
+              },
+              "h": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1
+              }
+            }
+          },
           "clip": {
             "type": [
               "string",

@@ -42,6 +42,20 @@ def test_register_and_query_overlap(ctx_factory):
     assert not list(ctx.work.glob("*.tmp")) and not list(ctx.work.glob("*.part*"))
 
 
+def test_register_keeps_the_visible_content_box(ctx_factory):
+    from rushes import overlays as O
+
+    ctx = ctx_factory()
+    ctx.stage = "camoverlay"
+    O.register(ctx, "cam", "camera", 0.0, 2.0, (0.7, 0.6, 0.3, 0.4), None, 10, content=(0.73, 0.65, 0.24, 0.3))
+    (o,) = O.load(ctx)
+    assert o["content"] == {"x": 0.73, "y": 0.65, "w": 0.24, "h": 0.3}
+    O.register(ctx, "cam2", "camera", 0.0, 2.0, (0.0, 0.0, 0.2, 0.2), None, 10)
+    assert "content" not in [x for x in O.load(ctx) if x["id"] == "cam2"][0]
+    with pytest.raises(RushesError, match="content"):
+        O.register(ctx, "cam3", "camera", 0.0, 2.0, (0.7, 0.6, 0.3, 0.4), None, 10, content=(0.6, 0.65, 0.24, 0.3))
+
+
 @pytest.mark.parametrize(
     "out0,out1,box",
     [

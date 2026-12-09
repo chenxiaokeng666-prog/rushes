@@ -121,6 +121,23 @@ def test_overlay_outside_the_safe_zone_fails():
     assert overlay_gates([low], [], 1080, 1920, 0.02, plats)[0]["overlay_safe"] is False
 
 
+def test_safe_zone_reads_the_visible_content_not_the_shadow_room():
+    """A camera card registers its box with room for a soft shadow that may reach the frame edge; the safe zone holds
+    the visible card (``content``), so the shadow room alone never fails it, and a card past the margin still does."""
+    from rushes.stages.qa import overlay_gates
+
+    shadow_to_edge = _ov("cam-0000", 0.0, 9.0, 0.724, 0.68, 0.276, 0.32)  # box ends at the frame edge
+    shadow_to_edge["content"] = {"x": 0.755, "y": 0.735, "w": 0.214, "h": 0.22}  # card ends 3 % from the edges
+    g, info = overlay_gates([shadow_to_edge], [], 1920, 1080, 0.02, [])
+    assert g["overlay_safe"] is True and info["overlays"]["unsafe"] == []
+    past = dict(shadow_to_edge, id="cam-0001", content={"x": 0.79, "y": 0.735, "w": 0.2, "h": 0.22})  # 1 % from the right
+    g, info = overlay_gates([past], [], 1920, 1080, 0.02, [])
+    assert g["overlay_safe"] is False and info["overlays"]["unsafe"] == ["cam-0001"]
+    # without content the whole box is held, as before
+    bare = _ov("g9", 0.0, 1.0, 0.724, 0.68, 0.276, 0.32)
+    assert overlay_gates([bare], [], 1920, 1080, 0.02, [])[0]["overlay_safe"] is False
+
+
 def test_no_overlays_no_overlay_gates():
     from rushes.stages.qa import overlay_gates
 

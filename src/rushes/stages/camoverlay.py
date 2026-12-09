@@ -311,7 +311,8 @@ def camoverlay(ctx: Ctx) -> None:
         except RuntimeError as e:
             raise StageFailed(f"camoverlay: span {oid}: {e}") from e
         box = (bx / W, by / H, bw / W, bh / H)
-        overlays.register(ctx, oid, "camera", first.out0, last.out1, box, dst, Z)
+        card = (x / W, y / H, w / W, h / H)  # the visible card; the box adds the shadow room
+        overlays.register(ctx, oid, "camera", first.out0, last.out1, box, dst, Z, content=card)
         ovs.append({"id": oid, "out0": first.out0, "out1": last.out1, "corner": side, "style": s, "pieces": sp["pieces"]})
         ovs[-1] |= {"frames": last.f1 - first.f0, "clip": str(dst), "box_px": [bx, by, bw, bh], "overlay_px": run["overlay"]}
         log(f"camoverlay: {oid} {first.out0:.2f}-{last.out1:.2f} s {s} {side} ({last.f1 - first.f0} frames)")

@@ -518,8 +518,9 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "overlay_margin": (
             F,
-            "overlay_safe gate: every overlay box (camera picture-in-picture, graphics) keeps at least this share of the "
-            "frame clear on each side; vertical masters also keep clear of each vertical platform's UI bands.",
+            "overlay_safe gate: every overlay (camera picture-in-picture, graphics) keeps at least this share of the "
+            "frame clear on each side, measured on its visible part (a camera card's shadow room may reach the edge); "
+            "vertical masters also keep clear of each vertical platform's UI bands.",
             {"minimum": 0, "maximum": 0.25},
         ),
         "min_vmaf": (

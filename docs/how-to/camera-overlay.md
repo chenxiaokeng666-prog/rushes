@@ -48,8 +48,9 @@ face fills), `shadow` and `morph_s` (the pop in and out) are in the [stage page]
 Every stage that draws over the picture registers its boxes in output time (`work/overlays/*.json`). Graphics place
 their cards clear of the camera box and of faces; captions pick a baseline clear of every registered box while it is
 on screen. Then qa checks the master: `overlay_captions` (no burned caption over an overlay while both show),
-`overlay_overlap` (no two overlays over each other) and `overlay_safe` (inside the title-safe margin and the
-platform's UI bands). A failure there fails the run.
+`overlay_overlap` (no two overlays over each other) and `overlay_safe` (the visible card inside the title-safe margin
+and the platform's UI bands; its soft shadow may run to the edge). A failure there fails the run. The `cutout` style
+stands on the bottom edge on purpose, so `overlay_safe` flags it today; use `rounded` or `circle` when qa must pass.
 
 ## When the camera is not shown
 

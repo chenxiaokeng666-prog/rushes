@@ -492,6 +492,11 @@ def test_overlay_registered_for_caption_avoidance(ctx_factory, tmp_path):
     b = o["box"]
     assert b["y"] > 0.5 and b["y"] + b["h"] <= 1.0 + 1e-9 and (b["x"] > 0.5 or b["x"] + b["w"] < 0.5)
     assert O.boxes_between(ctx, 1.0, 2.0) == [(b["x"], b["y"], b["w"], b["h"])]  # what captions ask
+    c = o["content"]  # the visible card, inside the box, clear of the frame edge by the profile margin
+    assert b["x"] <= c["x"] and b["y"] <= c["y"] and c["x"] + c["w"] <= b["x"] + b["w"] + 1e-9
+    assert c["y"] + c["h"] <= b["y"] + b["h"] + 1e-9
+    m = float(ctx.p("camoverlay.margin"))
+    assert min(c["x"], c["y"], 1 - c["x"] - c["w"], 1 - c["y"] - c["h"]) >= m - 1 / 640
     clip = Path(o["clip"])
     assert clip.exists() and count_frames(clip) == round(edl["runtime"] * SFPS)
     vs = video_stream(probe(clip))

@@ -72,10 +72,13 @@ def register(
     box: tuple[float, float, float, float],
     clip: Path | None,
     z: int,
+    content: tuple[float, float, float, float] | None = None,
 ) -> None:
     """Add (or replace, by ``id``) an overlay of the running stage shown from output time ``out0`` to ``out1`` in ``box``
     (x, y, w, h, each 0..1 of the frame). ``clip`` is a video or a still image, or None when the file comes later. A
     still is told apart by file extension (.png .jpg .jpeg .webp .bmp) and looped at the output rate by the render.
+    ``content`` is the visible element inside ``box`` when the box also holds transparent room (a camera card's soft
+    shadow); qa's safe zone holds ``content``, while caption avoidance and overlap keep using the whole ``box``.
 
     Read-modify-write of the stage's own file: one stage registers at a time."""
     owner = ctx.stage
@@ -88,6 +91,13 @@ def register(
     x, y, w, h = (float(v) for v in box)
     if not (0 <= x and 0 <= y and w > 0 and h > 0 and x + w <= 1 + 1e-9 and y + h <= 1 + 1e-9):
         raise RushesError("internal", f"overlay {id!r}: box {box} must lie inside the frame (x, y, w, h in 0..1, w and h > 0)")
+    extra = {}
+    if content is not None:
+        cx, cy, cw, ch = (float(v) for v in content)
+        e = 1e-9
+        if not (cw > 0 and ch > 0 and x - e <= cx and y - e <= cy and cx + cw <= x + w + e and cy + ch <= y + h + e):
+            raise RushesError("internal", f"overlay {id!r}: content {content} must lie inside its box {box}")
+        extra["content"] = {"x": cx, "y": cy, "w": cw, "h": ch}
     entry = {
         "id": id,
         "kind": kind,
@@ -97,7 +107,7 @@ def register(
         "box": {"x": x, "y": y, "w": w, "h": h},
         "clip": str(clip) if clip is not None else None,
         "z": int(z),
-    }
+    } | extra
     f = _file(ctx, owner)
     items = [o for o in (_read(f) if f.exists() else []) if o.get("id") != id] + [entry]
     write_artifact(f, "overlays", {"owner": owner, "overlays": items})

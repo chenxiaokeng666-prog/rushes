@@ -357,7 +357,8 @@ def overlay_gates(
     overlays: list[dict], cues: list[dict], W: int, H: int, margin: float, platforms: list[dict]
 ) -> tuple[Gates, dict]:
     """``overlay_captions`` (no caption cue box over an overlay box while both show), ``overlay_overlap`` (no two
-    overlays over each other at the same time) and ``overlay_safe`` (every overlay inside ``safe_zone``). Times are
+    overlays over each other at the same time) and ``overlay_safe`` (every overlay's visible ``content``, or its whole
+    box when it registered none, inside ``safe_zone``; a camera card's shadow room may reach the frame edge). Times are
     output seconds, boxes normalised ``(x, y, w, h)``. A full-frame overlay (a picture replacing the base) is exempt.
     No overlays, no gates."""
     ovs = [o for o in overlays if o.get("box") and not _full_frame(_box(o["box"]))]
@@ -366,7 +367,7 @@ def overlay_gates(
     sx0, sy0, sx1, sy1 = safe_zone(W, H, margin, platforms)
     unsafe = []
     for o in ovs:
-        x, y, w, h = _box(o["box"])
+        x, y, w, h = _box(o.get("content") or o["box"])
         if x < sx0 - EPS_EDGE or y < sy0 - EPS_EDGE or x + w > sx1 + EPS_EDGE or y + h > sy1 + EPS_EDGE:
             unsafe.append(o["id"])
     overlaps = []
