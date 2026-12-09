@@ -1,6 +1,7 @@
 """qa v0.2: picture-layer gates through the stages' own gate functions, overlay gates, VMAF when available, the
 bumper-aware audio offset, the engines/plugins/licences block, and the `rushes review` pack."""
 
+import importlib
 import json
 import sys
 import types
@@ -137,16 +138,31 @@ def test_vmaf_not_available_is_recorded_never_a_failure(monkeypatch):
     assert g == {} and info["vmaf"].startswith("not available")
 
 
-def test_vmaf_below_the_threshold_fails(monkeypatch):
+def test_vmaf_is_informational_never_a_gate(monkeypatch):
+    """The mezzanine is the picture before the grade, overlays and captions: a score against it is a hint, not a
+    quality gate, so it is reported with the reason and never fails or warns."""
     from rushes.stages import qa
 
     monkeypatch.setattr(qa, "vmaf_available", lambda: True)
     log = "[Parsed_libvmaf_4 @ 0x1] VMAF score: 87.512\n"
     assert qa.parse_vmaf(log) == pytest.approx(87.512)
     g, info = qa.vmaf_result([87.512, 95.0], "work/mezz", 90.0)
-    assert g == {"vmaf": False} and info["vmaf"]["min"] == pytest.approx(87.512)
-    assert qa.vmaf_result([95.0], "work/mezz", 90.0)[0] == {"vmaf": True}
+    assert g == {} and info["vmaf"]["min"] == pytest.approx(87.512) and info["vmaf"]["below_threshold"] is True
+    assert "informational" in info["vmaf"] and "captions" in info["vmaf"]["informational"]
+    assert qa.vmaf_result([95.0], "work/mezz", 90.0)[0] == {}
+    assert qa.vmaf_result([95.0], "work/mezz", 90.0)[1]["vmaf"]["below_threshold"] is False
     assert qa.vmaf_result([], None, 90.0)[1]["vmaf"].startswith("not checked")
+    g, info = qa.vmaf_result(None, None, 90.0, skip="the master is fitted with pad")
+    assert g == {} and info["vmaf"].startswith("not checked") and "pad" in info["vmaf"]
+
+
+def test_vmaf_skipped_when_the_fit_reshapes_the_picture():
+    from rushes.stages import qa
+
+    assert "pad" in qa.vmaf_skip_reason("pad", (1080, 1920), (1920, 1080))
+    assert "crop" in qa.vmaf_skip_reason("crop", (1080, 1080), (1920, 1080))
+    assert qa.vmaf_skip_reason("crop", (1280, 720), (1920, 1080)) is None  # same shape: the fit is only a scale
+    assert qa.vmaf_skip_reason("pad", (1280, 720), None) is not None  # no piece to look at
 
 
 # ------------------------------------------------------------------------------------------------ audio offset
@@ -172,6 +188,35 @@ def test_audio_offset_is_measured_after_an_intro(tmp_path):
     assert audio_offset_skip({"bumper_frames": 45, "intro_frames": 45}, 30.0) == 1.5
     assert audio_offset_skip({"bumper_frames": 0}, 30.0) == 0.0
     assert isinstance(audio_offset_skip({"bumper_frames": 45}, 30.0), str)
+
+
+def test_audio_offset_with_bumpers_is_stated_in_qa(ctx_factory, tmp_path):
+    """With an intro/outro joined, audio_offset is measured after the intro and qa info says the bumpers' own audio is
+    not checked; a master that cannot be measured (no intro_frames recorded) gives a notice, not a silent skip."""
+    from rushes.stages import qa
+
+    sr = 16000
+    voice, intro = _tone_bursts(sr, 4.0, 1), _tone_bursts(sr, 1.5, 2)
+    ctx = ctx_factory()
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    sf.write(ctx.w("voice_edit.wav"), voice, sr)
+    wav = tmp_path / "master.wav"
+    sf.write(wav, np.concatenate([intro, voice]), sr)
+    edl = {"fps": 30.0, "out_fps": 30.0}
+
+    def run(master_json):
+        r = qa.QARun(ctx=ctx, Q={"av_sync_ms": 40.0}, master=Path("unused.mp4"), probe={})
+        r._arts |= {"out/master.json": master_json, "work/edl.json": edl}
+        qa.audio_offset_check(r, wav)
+        return r
+
+    r = run({"bumper_frames": 45, "intro_frames": 45})
+    assert r.gates["audio_offset"] is True and r.notices == []
+    assert r.info["audio_offset_ms"]["after_intro_s"] == 1.5 and "not checked" in r.info["audio_offset_ms"]["bumpers"]
+    r = run({"bumper_frames": 45})
+    assert "audio_offset" not in r.gates and r.notices and r.notices[0].startswith("audio_offset: not checked")
+    r = run({"bumper_frames": 0})
+    assert "bumpers" not in r.info["audio_offset_ms"] and r.notices == []
 
 
 # ------------------------------------------------------------------------------------------------ engines and licences
@@ -314,3 +359,23 @@ def test_qa_inputs_include_words_and_voice_when_present(ctx_factory):
     ctx.w("voice_edit.wav").write_bytes(b"RIFF")
     paths = st.input_paths(ctx)
     assert ctx.w("words_out.json") in paths and ctx.w("voice_edit.wav") in paths
+
+
+@pytest.mark.parametrize("stage", ["skin", "bokeh"])
+def test_enabled_pixel_stage_that_changed_nothing_is_a_qa_notice(ctx_factory, stage):
+    """An enabled skin or bokeh stage that processed 0 pieces has no gates; qa must still say so (a notice)."""
+    from rushes.stages import qa as qa_mod
+
+    mod = importlib.import_module(f"rushes.stages.{stage}")
+    idle = {"rush": "main.mkv", "reason": None, "pieces": {"0000": {"frames": 30, "src": [0, 30], "skipped": "no face"}}}
+    (n,) = mod.notices(idle)
+    assert n.startswith(f"{stage}: enabled but no piece") and "no face" in n
+    assert mod.notices({"rush": None, "reason": f"{stage}.enabled = false", "pieces": {}}) == []
+    assert mod.notices({"rush": "main.mkv", "reason": None, "pieces": {"0000": {"frames": 30}}}) == []
+
+    ctx = ctx_factory()
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    write_artifact(ctx.w(f"{stage}.json"), stage, idle)
+    r = qa_mod.QARun(ctx=ctx, Q={}, master=Path("unused.mp4"), probe={})
+    qa_mod.notice_family(r)
+    assert any(x.startswith(f"{stage}: enabled but no piece") for x in r.notices)

@@ -45,13 +45,19 @@ All radii are shares of the measured face width, so a 720p proxy, a 1080p camera
 
 Pass-through with a recorded reason, never a failure: a piece outside the rush (as matte), a piece where the analyze
 face track has no face at any sample (a screen-only piece, the camera pointed away), and a piece where the landmarker
-finds no face on any frame. Frames without a face inside a retouched piece are copied unchanged.
+finds no face on any frame. Frames without a face inside a retouched piece are copied unchanged. When no piece at all was
+retouched, qa lists a notice (`skin: enabled but no piece was retouched (<reasons>)`) in `qa.json` `notices`.
 
 When skin is the last enabled pixel-changing stage (bokeh off) it writes the **mezzanine** through
 `rushes.mezzanine.write_piece` / `skip_piece` / `write_manifest` (`work/mezz.json`); with bokeh on, bokeh reads
 `work/skin/<piece>.mkv` and writes the mezzanine. Retouched pieces are cached per source range, keyed on the rush hash,
 the range, the algorithm version, the strength, redness and beard keys, the models and the output format, so after an
 edit only changed pieces are retouched again.
+
+**Screen plus camera takes.** Skin works on the main rush only. When the main rush is a screen recording and the
+person is on a separate camera rush (`screen-tutorial`, the camera shown by [camoverlay](camoverlay.md) or the pip
+layout), skin does not touch the camera picture: the screen pieces have no face and pass through, and the overlay
+shows the camera as recorded.
 
 ## Tools
 

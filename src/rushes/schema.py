@@ -183,7 +183,12 @@ SPEC: dict[str, dict[str, tuple]] = {
         "denoise": (S, "Video denoise (ffmpeg hqdn3d).", {"enum": ["off", "light", "medium"]}),
         "lut": (S, "Path to a .cube LUT applied to the main video (empty = none).", {}),
         "eq": (S, 'Extra ffmpeg eq filter arguments for a simple grade, e.g. "contrast=1.03:saturation=1.05".', {}),
-        "plugins": (L, 'Opt-in picture plugins (e.g. "bgblur", "skin"); see docs/stages/picture.md.', {"items": {"type": S}}),
+        "plugins": (
+            L,
+            "Reserved, keep empty. The former bgblur and skin entries are the bokeh and skin stages now (bokeh.enabled, "
+            "skin.enabled); listing them fails the picture stage with that fix.",
+            {"items": {"type": S}},
+        ),
     },
     "audio": {
         "target_lufs": (
@@ -281,7 +286,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         "enabled": (
             B,
             "Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge "
-            "decontamination; the subject's pixels are never changed). Needs matte.enabled; writes the mezzanine (over "
+            "decontamination; the subject's pixels are never changed). Needs matte.enabled (on without it is a profile "
+            "error); writes the mezzanine (over "
             "skin's retouch when skin is on). Depth comes from depth.engine (flat by default).",
             {},
         ),
@@ -518,8 +524,9 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "min_vmaf": (
             F,
-            "vmaf gate (only when ffmpeg has libvmaf): the lowest VMAF of any mezzanine piece against the same master "
-            "frames must be at least this. Shipped in warn_only.",
+            "VMAF (only when ffmpeg has libvmaf; informational, never a gate): qa.json info.vmaf flags below_threshold "
+            "when the lowest VMAF of any mezzanine piece against the same master frames is under this. Not measured "
+            "when the fit gives the master another shape than the mezzanine.",
             {"minimum": 0, "maximum": 100},
         ),
     },

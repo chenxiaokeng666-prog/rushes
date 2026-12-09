@@ -12,9 +12,9 @@ order:
 - ``thumbnails/hyperframes-still`` (Apache-2.0): the template's HTML rendered by the pinned, telemetry-free
   HyperFrames install (`rushes.tools`) as a two-frame PNG sequence: frame 1 the candidate, frame 2 the mask pass.
 - ``thumbnails/pillow`` (HPND): the same scene drawn with Pillow (no browser): always available, the fallback.
-- ``thumbnails/playwright``: registered as **not implemented**. HyperFrames already drives its own pinned
-  headless Chrome offline with network access blocked; a second browser stack would add nothing for still frames.
-  Selecting it reports ``unavailable`` and says so.
+Playwright is not an engine: HyperFrames already drives its own pinned headless Chrome offline with network access
+blocked, so a second browser stack would add nothing for still frames (it stays a registry component, not registered
+here).
 
 ``fake_engine()`` (not registered) fills flat colours and draws the mask, for tests. No engine generates, restores,
 relights or upscales anything: they composite the files they are given.
@@ -193,20 +193,6 @@ def pillow(req: ThumbReq, ctx: EngineCtx) -> ThumbRes:
     mask = ctx.scratch / "mask.png"
     draw_mask(req.scene, font_file(req.font_family, req.font_dir)).save(mask)
     return ThumbRes(out, mask)
-
-
-@THUMBS.engine("thumbnails/playwright", licence="Apache-2.0", backends=("cpu",), params={}, mem_gb=1.0)
-def playwright(req: ThumbReq, ctx: EngineCtx) -> ThumbRes:
-    raise EngineError(
-        "unavailable",
-        "thumbnails/playwright is not implemented: HyperFrames' pinned headless Chrome renders the same HTML offline",
-        fix="use thumbnails.engine = auto (hyperframes-still, else pillow)",
-    )
-
-
-@playwright.prober
-def _pw_probe(backend: str) -> bool:
-    return False
 
 
 # ------------------------------------------------------------------------------------------------- fake

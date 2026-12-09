@@ -609,3 +609,20 @@ def test_untagged_hd_yuv_bumper_keeps_its_colour(tmp_path):
     conform_bumper(intro, src, mezzanine_encoder("ffv1", "yuv420p"), part)
     y, u, v = _yuv_at(part, 1280, 720, 640, 360)
     assert abs(y - 63) <= 2 and abs(u - 102) <= 2 and abs(v - 240) <= 2, (y, u, v)
+
+
+@pytest.mark.parametrize(("plugin", "key"), [("bgblur", "bokeh.enabled"), ("skin", "skin.enabled"), ("glow", None)])
+def test_old_picture_plugins_point_to_their_stages(ctx_factory, plugin, key):
+    """picture.plugins once reserved bgblur and skin for v0.2; they are the bokeh and skin stages now, so a profile
+    that still lists them fails with the key to use instead of being silently skipped."""
+    from rushes.pipeline import StageFailed
+    from rushes.stages.picture import picture
+
+    ctx = ctx_factory(**{"picture.plugins": [plugin]})
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    ing = {"main": "x.mp4", "cam": None, "audio_file": None, "duration": 1.0, "width": 64, "height": 36, "fps": 30.0}
+    ing |= {"codec": "h264", "rotation": 0, "audio_streams": 0, "offsets": {}, "warnings": []}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    with pytest.raises(StageFailed) as e:
+        picture(ctx)
+    assert plugin in e.value.message and e.value.fix and (key is None or key in e.value.fix)

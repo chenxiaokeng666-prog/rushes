@@ -111,6 +111,43 @@ def test_ocr_hit_still_fails_with_redact_off(ocr_ctx):
         scan_mod.scan(ocr_ctx)
 
 
+class TimedOCR(FakeOCR):
+    """The key is on screen only for source seconds [on, off): the sample time is read from the frame's file name."""
+
+    def __init__(self, on: float, off: float):
+        self.on, self.off = on, off
+
+    def __call__(self, path: str):
+        t = float(Path(path).stem.split("_")[1])
+        return (
+            super().__call__(path)
+            if self.on <= t < self.off
+            else SimpleNamespace(txts=["Settings"], boxes=[[[0, 0], [50, 0], [50, 20], [0, 20]]])
+        )
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_text_appearing_between_samples_is_covered(ctx_factory, monkeypatch, tmp_path):
+    """Samples at 0.5, 3.5, 6.5, 9.5 s; the key shows from 1.0 to 6.0 s, so only the 3.5 s sample sees it. The blur
+    must still cover all of 1.0-6.0: a hit stands until the neighbouring samples, which did not see it."""
+    ctx = ctx_factory(**{"scan.ocr": True, "scan.secrets": True, "scan.pii": True, "scan.redact": True, "scan.redact_pad": 0.0})
+    src = tmp_path / "main.mkv"
+    ff("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=10", "-c:v", "ffv1", src)
+    make_scan_inputs(ctx, src=str(src), pieces=((0.0, 10.0),))
+    monkeypatch.setattr(scan_mod, "_ocr_engine", lambda: TimedOCR(1.0, 6.0))
+    scan_mod.scan(ctx)
+    boxes = read_artifact(ctx.w("redact.json"), "redact")["boxes"]
+    assert boxes
+    assert min(b["t0"] for b in boxes) <= 1.0 and max(b["t1"] for b in boxes) >= 6.0
+    # the windows leave no gap inside 1.0-6.0
+    ws = sorted((b["t0"], b["t1"]) for b in boxes)
+    reach = ws[0][1]
+    for a, b in ws[1:]:
+        assert a <= reach or a >= 6.0
+        reach = max(reach, b)
+    assert read_artifact(ctx.w("scan.json"), "scan")["review"] == []
+
+
 def test_hit_spanning_a_cut_is_split_per_piece():
     ps = frame_pieces([(1.0, 4.0), (6.0, 8.0)], 30.0)
     assert R.to_output_windows(ps, 3.5, 6.5) == [(2.5, 3.0), (3.0, 3.5)]
@@ -270,6 +307,49 @@ def test_manual_redact_box_applied(ctx_factory, tmp_path):
     assert box(got[0]) > 1000 and box(got[2]) > 1000  # outside the window: untouched
     assert box(got[1]) < 0.1 * box(got[0])  # inside: detail gone
     assert np.abs(got[1][:, 120:180, 0:90].astype(int) - 90).max() <= 2  # outside the box: untouched
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_blur_box_on_rotated_footage_uses_the_display_size(tmp_path):
+    """A phone clip stored 320x180 with rotation metadata decodes as 180x320 (ffmpeg auto-rotates, like the OCR stills),
+    so the normalised box must be placed on the decoded size, not the stored one."""
+    from rushes.hardware import mezzanine_encoder
+    from rushes.render.compose import Source, WindowSources, compose_window
+    from rushes.render.windows import split_windows
+
+    coded = tmp_path / "coded.mkv"
+    textured_clip(coded, seconds=1)
+    src = tmp_path / "phone.mov"
+    ff("-display_rotation", "90", "-i", coded, "-c", "copy", src)
+    assert R.frame_size(src) == (H, W)
+
+    def gray(f):
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(f), "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True
+        ).stdout
+        return np.frombuffer(raw, np.uint8).reshape(-1, W, H)
+
+    shown = gray(src)[0]  # the patch where ffmpeg shows it: find it, then blur exactly there
+    ys, xs = np.nonzero(np.abs(shown.astype(int) - 90) > 3)
+    box = {"x": xs.min() / H, "y": ys.min() / W, "w": (xs.max() + 1 - xs.min()) / H, "h": (ys.max() + 1 - ys.min()) / W}
+    pseudo = R.as_windows([{"t0": 0.0, "t1": 1.0, **box}], *R.frame_size(src))
+    (w,) = split_windows(1.0, 30, pseudo)
+    S = WindowSources(
+        30.0,
+        "30",
+        H,
+        W,
+        "yuv420p",
+        [(0, Source(str(src), 0, 30))],
+        {},
+        redact={o["id"]: o for o in pseudo},
+        src_size=R.frame_size(src),
+    )
+    dst = tmp_path / "w.mkv"
+    compose_window(w, S, None, mezzanine_encoder("ffv1", "yuv420p"), dst)
+    out = gray(dst)[0]
+    region = (slice(ys.min() + 4, ys.max() - 3), slice(xs.min() + 4, xs.max() - 3))
+    assert lap_var(out[region]) < 0.1 * lap_var(shown[region])
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")

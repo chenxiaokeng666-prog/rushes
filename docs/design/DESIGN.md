@@ -778,15 +778,16 @@ Encoder picked per ADR 0011 with CPU fallback.
 `out/master.mp4` stays on disk for inspection but `qa.json` says `"pass": false` and `publish` refuses it. No stage
 retries itself to pass a gate, and a gate failure never switches engine: the only automatic retries are engine
 fallbacks on `unavailable` or `oom` (ADR 0004) and solver iterations inside a stage (the loudness re-solve). Built-in
-profiles ship with `qa.warn_only = []` except `vmaf`, which warns when an ffmpeg with libvmaf is present. Warn-only
+profiles ship with `qa.warn_only = []`. Warn-only
 results are listed by `publish` before it uploads.
 
 ### 10.16 qa (gate)
 
 v0.1 gates (loudness, true peak, A/V, black, freeze, pauses, platform limits, scan, captions, lint) plus the new audio
 dynamics gates (10.5), matte stability and halo (10.6, 10.8), skin limits (10.7), overlay/caption collisions, frame
-count, the frozen-picture gate scoped to camera pieces, and **VMAF** against the mezzanine when an ffmpeg with libvmaf
-is available (Debian's build lacks it; skipped with a note otherwise). Writes `out/review/` (filmstrip + waveform at each
+count, and the frozen-picture gate scoped to camera pieces. **VMAF** against the mezzanine is recorded as information,
+not a gate, when an ffmpeg with libvmaf is available and the fit keeps the mezzanine's shape (Debian's build lacks it;
+skipped with a note otherwise). Writes `out/review/` (filmstrip + waveform at each
 cut, ±1.5 s) and the contact sheet. Records every engine, backend and plugin with its licence.
 
 ### 10.17 package, thumbnails, shorts (derived)

@@ -78,9 +78,10 @@ motion rules do not apply. The candidate is 1280x720 (`thumbnails.width`/`height
 |---|---|---|
 | `thumbnails/hyperframes-still` | Apache-2.0 | The template HTML rendered by the pinned, telemetry-free HyperFrames (`rushes tools install hyperframes`) as a two-frame PNG sequence: frame 1 the candidate, frame 2 the mask pass. About 3 s a candidate. |
 | `thumbnails/pillow` | HPND | The same scene drawn with Pillow (no browser). Always available; the fallback. |
-| `thumbnails/playwright` | Apache-2.0 | Not implemented: HyperFrames' pinned headless Chrome already renders the same HTML offline with page network blocked. Selecting it reports `unavailable`. |
 
-`auto` takes HyperFrames when it is installed, else Pillow. No generative, restoration, relighting or upscaling model
+`auto` takes HyperFrames when it is installed, else Pillow. Playwright is not registered as an engine: HyperFrames'
+pinned headless Chrome already renders the same HTML offline with page network blocked, so a second browser stack
+would add nothing for stills. No generative, restoration, relighting or upscaling model
 is registered, and a test checks this.
 
 ## Scorecard
@@ -123,7 +124,9 @@ Every candidate is scored at full size and at 320 px wide (the feed tile, saved 
 ## Inputs and outputs
 
 - Inputs: `work/edl.json`, `work/ingest.json`, `work/analysis.json`, `work/thumb_text.json`, `work/redact.json`, `work/words.json` (all
-  optional except the first two), `out/meta.json`, `edits.json`, and the templates, runtime and fonts.
+  optional except the first two), `out/meta.json`, `edits.json`, the templates, runtime and bundled fonts, the brand
+  font files (`brand_values.font_dir`), and `work/thumbs_matte.fp`: the fingerprint of the matte engine the cut-out
+  uses (id, version, weights, backend class), so a new matte engine or model re-runs the stage.
 - `out/thumbnail_1.jpg`, `out/thumbnail_2.jpg`, ...: the candidates, best first.
 - `out/thumbnails.json` (`rushes.thumbnails/2`): one card per candidate, best first. Each card holds the scorecard,
   plus `template`, `layout` (`subject` or `text`), `depth` and `depth_reason`, `engine`, `source_t` (rush time, `null` without a frame),

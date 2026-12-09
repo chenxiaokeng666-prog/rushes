@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -37,6 +36,7 @@ import numpy as np
 from .. import overlays
 from ..artifacts import read_artifact, write_artifact
 from ..engines.face import display_size, proxy_size
+from ..ffpipe import Pipe
 from ..media import fps_rational, output_colour, probe, video_stream
 from ..picture import camoverlay as C
 from ..pipeline import Ctx, StageFailed, stage
@@ -103,7 +103,7 @@ def screen_samples(path: Path, offset: float, last_t: float) -> Iterator[np.ndar
     vf = f"fps={r.numerator}/{r.denominator},scale={w}:{h}:flags=area,format=gray"
     cmd = ["ffmpeg", "-v", "error", "-nostdin", "-t", f"{until:.3f}", "-i", str(path), "-map", "0:v:0", "-an", "-sn"]
     cmd += ["-vf", vf, "-f", "rawvideo", "-"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = Pipe(cmd, stdout=True)  # stderr to a file: it can never fill a pipe and stall the stream
     assert proc.stdout is not None
     n = w * h
     try:
@@ -113,13 +113,9 @@ def screen_samples(path: Path, offset: float, last_t: float) -> Iterator[np.ndar
                 break
             yield np.frombuffer(buf, np.uint8).reshape(h, w)
     finally:
-        proc.stdout.close()
-        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-        if proc.poll() is None:
-            proc.kill()
-        code = proc.wait()
+        code, err = proc.stop()
     if code != 0:
-        raise RuntimeError(f"ffmpeg could not decode {path.name}: {err.strip()[-300:]}")
+        raise RuntimeError(f"ffmpeg could not decode {path.name}: {err[-300:]}")
 
 
 def group_scores(primary: Path, offset: float, spans: list[list[tuple[float, float]]], regions: dict) -> tuple[dict, str | None]:

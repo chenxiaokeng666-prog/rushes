@@ -8,13 +8,12 @@ Plans the look of the video: single camera or picture-in-picture, how a source w
 
 ## v0.1 status
 
-**Simple.** Layout, fit, denoise, LUT and eq are implemented. Planned, and not in v0.1:
+**Simple.** Layout, fit, denoise, LUT and eq are implemented. Background blur and skin evening are their own stages
+now: [bokeh](bokeh.md) (`bokeh.enabled = true`, with the subject matte of [matte](matte.md)) and [skin](skin.md)
+(`skin.enabled = true`). Planned: auto-zoom for screen recordings, driven by a cursor and click log.
 
-- Background blur with the subject matte from the [matte](matte.md) stage (BiRefNet ONNX with an **explicit** model name, plus a temporal alpha filter to stop edge flicker). rembg is not used: its default model (`bria-rmbg`) is non-commercial.
-- Deterministic skin evening (frequency separation), with no generative face models.
-- Auto-zoom for screen recordings, driven by a cursor and click log.
-
-`[picture] plugins` accepts `bgblur` and `skin` as reserved names. In v0.1 they are logged as skipped. Any other name fails the stage.
+`[picture] plugins` is reserved and should stay empty. The names it once reserved, `bgblur` and `skin`, fail the stage
+with the key to set instead (`bokeh.enabled` or `skin.enabled`); any other name fails too.
 
 ## Why this tool
 
@@ -47,13 +46,13 @@ Alternatives:
 | `picture.denoise` | `"off"` | `off`, `light` or `medium` (ffmpeg `hqdn3d`). |
 | `picture.lut` | `""` | Path to a `.cube` LUT applied to the main video. The stage fails if the file is missing. |
 | `picture.eq` | `""` | Extra ffmpeg `eq` arguments, for example `contrast=1.03:saturation=1.05`. |
-| `picture.plugins` | `[]` | Reserved: `bgblur`, `skin` (skipped in v0.1). |
+| `picture.plugins` | `[]` | Reserved, keep empty: `bgblur` and `skin` are now `bokeh.enabled` and `skin.enabled`. |
 | `render.width`, `render.height` | `1920`, `1080` | Canvas size. |
 
 ## Inputs and outputs
 
 - Input: `work/ingest.json` (camera file and its offset).
-- `work/picture.json`: layout, fit, the list of filters to apply first, canvas size, picture-in-picture geometry and camera offset, and any skipped plugins.
+- `work/picture.json`: layout, fit, the list of filters to apply first, canvas size, picture-in-picture geometry and camera offset (`plugins_skipped` is always empty).
 
 ## GPU and hardware
 

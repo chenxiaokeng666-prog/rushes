@@ -46,7 +46,6 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -56,6 +55,7 @@ from ..artifacts import read_artifact, write_artifact
 from ..cache import hashes_memo, rush_hash
 from ..engines.depth import DepthReq, read_depth, release_models
 from ..engines.matte import PREROLL_S, TAIL_CLONE, read_alpha
+from ..ffpipe import Pipe
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
 from ..picture.bokeh import band_range, defocus, edge_composite, grain_sigma, layered_blur, sharpen_face
@@ -125,7 +125,7 @@ def _planes(path: Path, f0: int, f1: int, fps: float, lay: Layout, size: tuple[i
     cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf]
     cmd += ["-fps_mode", "passthrough", "-frames:v", str(f1 - f0), "-f", "rawvideo", "-pix_fmt", lay.pix_fmt, "-"]
     n = lay.frame_bytes(w, h)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = Pipe(cmd, stdout=True)  # stderr to a file: it can never fill a pipe and stall the stream
     assert proc.stdout is not None
     try:
         while True:
@@ -134,16 +134,14 @@ def _planes(path: Path, f0: int, f1: int, fps: float, lay: Layout, size: tuple[i
                 break
             yield split_planes(buf, lay, w, h)
     finally:
-        proc.stdout.close()
-        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-        if proc.poll() is None:
-            proc.kill()
-        # -9: killed above; -13 / EPIPE: the consumer stopped reading early (the piece needed fewer frames)
-        if proc.wait() not in (0, -9, -13) and err and "Broken pipe" not in err:
-            log(f"bokeh: decode of {path.name}: {err.strip()[-300:]}")
+        code, err = proc.stop()
+        # -9: killed by stop; -13 / EPIPE: the consumer stopped reading early (the piece needed fewer frames)
+        if code not in (0, -9, -13) and err and "Broken pipe" not in err:
+            log(f"bokeh: decode of {path.name}: {err[-300:]}")
 
 
-def _encoder(dst: Path, size: tuple[int, int], fps: float, colour, lay: Layout, out_pix: str, kind: str) -> subprocess.Popen:  # noqa: ANN001
+def _encoder(dst: Path, size: tuple[int, int], fps: float, colour, lay: Layout, out_pix: str, kind: str) -> Pipe:  # noqa: ANN001
+    """FFV1 (or ``kind``) from raw planar YUV on stdin; stderr to a file (never a pipe), reported on failure."""
     w, h = size
     r = fps_rational(fps)
     enc = mezzanine_encoder(kind, out_pix)
@@ -155,7 +153,7 @@ def _encoder(dst: Path, size: tuple[int, int], fps: float, colour, lay: Layout, 
     if (enc.pix_fmt or out_pix) != lay.pix_fmt:
         cmd += ["-pix_fmt", enc.pix_fmt or out_pix]
     cmd += [*tags, "-an", str(dst)]
-    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    return Pipe(cmd, stdin=True)
 
 
 # ------------------------------------------------------------------------------------------------- one piece
@@ -292,15 +290,13 @@ def _bokeh_piece(
                 break
             n += 1
     except BaseException:
-        proc.kill()
-        proc.wait()
+        proc.abort()
         tmp.unlink(missing_ok=True)
         raise
-    proc.stdin.close()
-    err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-    if proc.wait() != 0:
+    code, err = proc.finish()
+    if code != 0:
         tmp.unlink(missing_ok=True)
-        raise StageFailed(f"bokeh: encoding {dst.name} failed: {err.strip()[-400:]}")
+        raise StageFailed(f"bokeh: encoding {dst.name} failed: {err[-400:]}")
     if n != frames:
         tmp.unlink(missing_ok=True)
         raise StageFailed(f"bokeh: piece {dst.stem} decoded {n} frames; the piece has {frames}", kind="gate_failed")
@@ -348,6 +344,18 @@ def _subject_changed(
 
 
 # ------------------------------------------------------------------------------------------------- gates
+def notices(doc: dict) -> list[str]:
+    """What qa reports from ``bokeh.json`` as notices (never a failure): the stage is on but blurred no piece, so
+    the master has none of the effect asked for (`bokeh_gates` has nothing to check then)."""
+    if doc.get("reason") == "bokeh.enabled = false":
+        return []
+    pieces = doc.get("pieces") or {}
+    if any(not p.get("skipped") for p in pieces.values()):
+        return []
+    why = doc.get("reason") or "; ".join(dict.fromkeys(str(p["skipped"]) for p in pieces.values())) or "no kept piece"
+    return [f"bokeh: enabled but no piece was blurred ({why})"]
+
+
 def bokeh_gates(doc: dict) -> tuple[dict[str, bool], dict]:
     """qa gates on ``bokeh.json`` for every blurred piece: ``bokeh_halo`` (halo score at most `HALO_MARGIN` over the
     source's on the same alpha; passes where nothing was measurable), ``bokeh_halo_p90`` (its 90th percentile at most
@@ -427,7 +435,10 @@ def _matte_reason(matte_doc: dict | None) -> str | None:
     if matte_doc.get("reason"):
         return f"no subject matte ({matte_doc['reason']})"
     if matte_doc.get("role") != "main":
-        return f"the matte is of the {matte_doc.get('role')} rush, not the main picture (a camera overlay blurs its own)"
+        return (
+            f"the matte is of the {matte_doc.get('role')} rush, not the main picture (bokeh blurs the main picture only; "
+            "the camera overlay's background is not blurred)"
+        )
     return None
 
 

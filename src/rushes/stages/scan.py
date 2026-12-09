@@ -77,7 +77,10 @@ def gitleaks(text: str) -> list[dict]:
         return []
 
 
-OCR_STEP = 3.0  # one frame every 3 s of kept footage; a hit stands for the seconds around its frame
+# One frame every 3 s of kept footage. A hit stands until the neighbouring samples (one step either side): text that
+# appears or goes away between two samples is then still covered. Finding the exact onset by bisection would cost
+# several OCR passes per edge; the conservative window costs nothing but some extra blur.
+OCR_STEP = 3.0
 OCR_WIDTH = 1280
 
 
@@ -133,9 +136,7 @@ def ocr_frames(ctx: Ctx, edl: dict) -> list[dict]:
                 box = _norm_box(boxes[k], w, h) if k < len(boxes) else None
                 for hit in scan_text(line, *scan_args):
                     found.add((hit["rule"], hit["match"]))
-                    hits.append(
-                        dict(hit, source="ocr", src_t=round(t, 2), span=[round(t - OCR_STEP / 2, 2), round(t + OCR_STEP / 2, 2)])
-                    )
+                    hits.append(dict(hit, source="ocr", src_t=round(t, 2), span=[round(t - OCR_STEP, 2), round(t + OCR_STEP, 2)]))
                     if box:
                         hits[-1]["box"] = box
             for hit in scan_text(" ".join(txts), *scan_args):  # patterns that cross lines: no box, so not blurrable

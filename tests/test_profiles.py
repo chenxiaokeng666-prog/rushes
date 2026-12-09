@@ -115,3 +115,11 @@ def test_reference_doc_independent_of_port_registration_order():
     PORTS["matte"] = real
     assert reference_markdown() == before
     assert list(json_schema()["properties"]) == list(schema_before["properties"])
+
+
+def test_bokeh_without_matte_is_a_profile_error():
+    """bokeh blurs behind the subject matte: on without matte it would pass every piece through, so refuse it."""
+    with pytest.raises(P.ProfileError) as e:
+        P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=false"])
+    assert "bokeh.enabled" in str(e.value) and "matte.enabled = true" in str(e.value)
+    assert not P.validate(P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=true"]))

@@ -265,6 +265,12 @@ def validate(prof: Profile) -> list[str]:
         if s not in STAGE_NAMES:
             hint = difflib.get_close_matches(s, STAGE_NAMES, n=1)
             errs.append(f"stages.skip: unknown stage '{s}'" + (f"; did you mean '{hint[0]}'?" if hint else ""))
+    if prof.get("bokeh.enabled") and not prof.get("matte.enabled"):
+        src = prof.source.get("bokeh.enabled", "?")
+        errs.append(
+            f"bokeh.enabled = true needs matte.enabled = true (in {src}): bokeh blurs behind the subject matte, and "
+            "without it every piece would pass through unchanged; set matte.enabled = true or bokeh.enabled = false"
+        )
     if prof.get("shorts.min_s", 0) > prof.get("shorts.max_s", 1e9):
         errs.append("shorts.min_s is larger than shorts.max_s")
     return errs

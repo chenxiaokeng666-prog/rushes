@@ -28,6 +28,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ..ffpipe import Pipe
+
 STYLES = ("rounded", "circle", "cutout")
 SIDES = ("right", "left")
 DEFAULT_SIDE = "right"
@@ -505,7 +507,7 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
     cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4444"]
     cmd += ["-alpha_bits", "16", "-vendor", "apl0", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
     cmd += ["-color_range", "tv", "-an", str(tmp)]
-    enc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    enc = Pipe(cmd, stdin=True)  # stderr to a file: it can never fill a pipe and stall the stream
     assert enc.stdin is not None
     dur, k = n / fps, 0
     try:
@@ -520,16 +522,14 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
                 m = next(mattes) if mattes is not None else None
                 enc.stdin.write(styler.frame(cam, vis, m).tobytes())
                 k += 1
-        enc.stdin.close()
     except BaseException:
-        enc.kill()
-        enc.wait()
+        enc.abort()
         tmp.unlink(missing_ok=True)
         raise
-    err = enc.stderr.read().decode(errors="replace") if enc.stderr else ""
-    if enc.wait() != 0:
+    code, err = enc.finish()
+    if code != 0:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"camera overlay encode failed: {err.strip()[-500:]}")
+        raise RuntimeError(f"camera overlay encode failed: {err[-500:]}")
     got = count_frames(tmp)
     if got != n:
         tmp.unlink(missing_ok=True)

@@ -9,7 +9,7 @@ rushes bench matte --clip nasa-giss-interview_raw_1080p.mp4 --start 8 --seconds 
 ```
 
 The clip, its licence and its sha256 are in `examples/bench/MANIFEST.md` (it ships as a release asset, not in git).
-Each engine runs in its own forked process, so its peak memory is its own and an out-of-memory kill is a row, not a
+Each engine runs in its own spawned process, so its peak memory is its own and an out-of-memory kill is a row, not a
 crash. A backend an engine lists but that cannot run on the machine is reported as "not run", never dropped. When a
 remote worker is configured (`RUSHES_REMOTE_URL`, see [remote workers](../remote-workers.md); `--no-remote` or
 `hardware.remote = "off"` ignores it), the bench adds one `remote:<backend>` row per backend the worker offers for the
@@ -22,7 +22,7 @@ selects only it. Its peak RSS is the Rushes client's, not the worker's.
 Clip: 1920x1080, 29.97 fps, seconds 8 to 18 of the clip (300 frames, 10.01 s). Machine: 24 logical CPUs, 60 GB RAM,
 no local GPU execution provider. CPU rows ran under an 8 GB memory cap. The remote row ran on a desktop RTX 5080
 reached over the local network (`RUSHES_REMOTE_URL`). That worker was an older build whose health did not yet name its
-machine (the bench printed "remote worker"); the GPU name in the table is the owner's, and newer workers report it.
+machine (the bench printed "remote worker"); the GPU name in the table was entered by hand from the worker machine's hardware, and newer workers report it.
 
 | engine | backend | frames | fps | RTF (budget) | peak RSS | stability | halo | note |
 |---|---|---|---|---|---|---|---|---|

@@ -15,11 +15,12 @@ family function there, or, for a picture-layer stage with its own ``<stage>_gate
   ``info.redactions``, masked), caption lint, content lint on the captions.
 - ``picture_layer_gates``: each picture stage's own gate function on its artifact when that stage ran (matte, skin,
   bokeh); never re-implemented here.
-- ``notice_family``: notices a stage reports (camoverlay), listed under ``notices``, never a failure.
+- ``notice_family``: notices a stage reports (camoverlay; skin and bokeh when on but nothing was processed), listed
+  under ``notices``, never a failure.
 - ``overlay_gates``: no overlay over a burned caption, no two overlays over each other at the same time, every overlay
   inside the frame's safe zone (``qa.overlay_margin``, plus the UI bands of vertical platforms).
-- ``vmaf_gates``: VMAF of the master against the mezzanine, only when ffmpeg has libvmaf; otherwise recorded as not
-  available, never a failure.
+- ``vmaf_family``: VMAF of the master against the mezzanine, only when ffmpeg has libvmaf and both have the same
+  shape; informational (``info.vmaf``), never a gate: the mezzanine is the picture before grade, overlays and captions.
 
 qa.json also lists every engine and external program each stage used (backend, version, licence) and every plugin
 with its licence terms (``engines``, ``plugins``). Writes out/qa.json and a contact sheet.
@@ -42,7 +43,7 @@ from typing import Any
 from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audiolab import dynamics_gates, lag_samples, measure
 from ..lint import lint_text
-from ..media import count_frames, detect_runs, probe
+from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
 from ..timeline import from_dicts, output_fps
 from ..util import log, out, run, stderr_of
@@ -144,23 +145,37 @@ def audio_offset_skip(master_json: dict, fps: float) -> float | str:
     return int(master_json["intro_frames"]) / float(fps)
 
 
+def audio_offset_check(r: QARun, wav: Path) -> None:
+    """The ``audio_offset`` gate on the delivered audio ``wav`` against the spliced source voice. With an intro/outro
+    joined it is measured after the intro, and ``info`` says the bumpers' own audio is not checked; when it cannot be
+    measured with bumpers (a render that did not record ``intro_frames``) qa lists a notice instead of skipping
+    silently."""
+    voice = r.ctx.w("voice_edit.wav")
+    skip = audio_offset_skip(r.master_json, r.fps)
+    if not voice.exists():
+        r.info["audio_offset_ms"] = "not checked (no spliced voice)"
+    elif isinstance(skip, str):
+        r.info["audio_offset_ms"] = skip
+        r.notices.append(f"audio_offset: {skip}")
+    else:
+        # the spliced source audio is in sync with the picture by construction: the delivered audio must line up with it
+        off = audio_offset_ms(voice, wav, skip_s=skip)
+        tol = min(float(r.Q["av_sync_ms"]), 500.0 / r.fps)
+        r.info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1), "after_intro_s": round(skip, 3)}
+        if r.master_json.get("bumper_frames"):
+            r.info["audio_offset_ms"]["bumpers"] = (
+                "measured on the edit after the intro; the intro and outro audio themselves are not checked"
+            )
+        r.gates["audio_offset"] = off is not None and abs(off) <= tol
+
+
 def sound_gates(r: QARun) -> None:
     ctx, Q = r.ctx, r.Q
     wav = ctx.w("qa_audio.wav")
     run(["ffmpeg", "-v", "error", "-y", "-i", r.master, "-map", "0:a:0", "-c:a", "pcm_f32le", wav])
     ow = r.words_out
     m = measure(wav, [(w[0], w[1]) for w in ow] or None)
-    skip = audio_offset_skip(r.master_json, r.fps)
-    if not ctx.w("voice_edit.wav").exists():
-        r.info["audio_offset_ms"] = "not checked (no spliced voice)"
-    elif isinstance(skip, str):
-        r.info["audio_offset_ms"] = skip
-    else:
-        # the spliced source audio is in sync with the picture by construction: the delivered audio must line up with it
-        off = audio_offset_ms(ctx.w("voice_edit.wav"), wav, skip_s=skip)
-        tol = min(float(Q["av_sync_ms"]), 500.0 / r.fps)
-        r.info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1), "after_intro_s": round(skip, 3)}
-        r.gates["audio_offset"] = off is not None and abs(off) <= tol
+    audio_offset_check(r, wav)
     wav.unlink()
     target = float(ctx.p("audio.target_lufs"))
     r.info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {
@@ -280,7 +295,12 @@ def picture_layer_family(r: QARun) -> None:
 # ------------------------------------------------------------------------------------------------ notices
 
 # Stages that report notices (never failures) from their artifact: ``<module>.<fn>(doc) -> list[str]``.
-NOTICE_SOURCES: list[StageGates] = [StageGates("camoverlay", "rushes.stages.camoverlay", "notices")]
+# skin and bokeh: on but nothing processed (their gates then have nothing to check, so say it here).
+NOTICE_SOURCES: list[StageGates] = [
+    StageGates("camoverlay", "rushes.stages.camoverlay", "notices"),
+    StageGates("skin", "rushes.stages.skin", "notices"),
+    StageGates("bokeh", "rushes.stages.bokeh", "notices"),
+]
 
 
 def notice_family(r: QARun) -> None:
@@ -412,16 +432,46 @@ def parse_vmaf(text: str) -> float | None:
     return float(m[-1]) if m else None
 
 
-def vmaf_result(scores: list[float] | None, ref: str | None, threshold: float) -> tuple[Gates, dict]:
-    """The ``vmaf`` gate (lowest piece score at least ``threshold``) from per-piece scores against ``ref``; without
-    libvmaf it is "not available" and without mezzanine pieces "not checked", neither a failure."""
+VMAF_NOTE = (
+    "informational, not a gate: the reference is the mezzanine piece, the picture before the grade, overlays and "
+    "captions the master carries, so a low score can mean those layers rather than encoding loss"
+)
+
+
+def vmaf_skip_reason(fit: str, master: tuple[int, int], piece: tuple[int, int] | None) -> str | None:
+    """Why VMAF is not measured, or None: the mezzanine and the master must have the same shape (within 1 %); with a
+    different shape the fit (pad, crop, blurred fill) puts different pixels where the reference has its own."""
+    if piece is None or not (piece[0] > 0 and piece[1] > 0):
+        return "no mezzanine piece to compare against"
+    if abs(master[0] / master[1] - piece[0] / piece[1]) > 0.01 * (master[0] / master[1]):
+        return f"the master is fitted with {fit} to another shape than the mezzanine ({piece[0]}x{piece[1]})"
+    return None
+
+
+def vmaf_result(scores: list[float] | None, ref: str | None, threshold: float, skip: str | None = None) -> tuple[Gates, dict]:
+    """``info.vmaf`` from per-piece scores against ``ref``: informational only (`VMAF_NOTE`), never a gate; the lowest
+    score is compared with ``threshold`` (``below_threshold``). Without libvmaf it is "not available"; with ``skip``
+    or without mezzanine pieces "not checked"."""
     if not vmaf_available():
         return {}, {"vmaf": "not available (this ffmpeg has no libvmaf filter); not a failure"}
+    if skip:
+        return {}, {"vmaf": f"not checked ({skip})"}
     if not scores:
         return {}, {"vmaf": "not checked (no mezzanine pieces to compare against)"}
     lo = min(scores)
     info = {"min": round(lo, 3), "mean": round(sum(scores) / len(scores), 3), "pieces": len(scores), "threshold": threshold}
-    return {"vmaf": lo >= threshold}, {"vmaf": info | {"reference": ref}}
+    return {}, {"vmaf": info | {"below_threshold": lo < threshold, "reference": ref, "informational": VMAF_NOTE}}
+
+
+def _first_piece_size(r: QARun) -> tuple[int, int] | None:
+    from ..mezzanine import load_manifest  # noqa: PLC0415
+
+    for e in ((load_manifest(r.ctx) or {}).get("pieces") or {}).values():
+        f = r.ctx.w(MEZZ_DIR) / str(e.get("file") or "")
+        if not e.get("skipped") and e.get("file") and f.exists():
+            vs = video_stream(probe(f)) or {}
+            return int(vs.get("width") or 0), int(vs.get("height") or 0)
+    return None
 
 
 def vmaf_scores(r: QARun) -> list[float]:
@@ -456,8 +506,12 @@ def vmaf_scores(r: QARun) -> list[float]:
 
 
 def vmaf_family(r: QARun) -> None:
-    scores = vmaf_scores(r) if vmaf_available() else None
-    g, info = vmaf_result(scores, f"work/{MEZZ_DIR}", float(r.Q.get("min_vmaf", 90.0)))
+    skip = scores = None
+    if vmaf_available():
+        fit = str(r.art("work/picture.json", "picture", {}).get("fit") or "the picture plan")
+        skip = vmaf_skip_reason(fit, r.size, _first_piece_size(r))
+        scores = None if skip else vmaf_scores(r)
+    g, info = vmaf_result(scores, f"work/{MEZZ_DIR}", float(r.Q.get("min_vmaf", 90.0)), skip)
     r.gates.update(g)
     r.info.update(info)
 
@@ -580,7 +634,7 @@ def _stage_extras(r: QARun) -> dict[str, list[dict]]:
 
 def _idle_stages(r: QARun) -> set[str]:
     """Stages that ran but did nothing: their artifact gives a reason and lists no piece or cue (disabled)."""
-    names = [e.artifact for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)] + ["graphics"]
+    names = list(dict.fromkeys(e.artifact for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES))) + ["graphics"]
     idle = set()
     for n in names:
         p = r.ctx.w(f"{n}.json")
@@ -637,7 +691,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
     fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json"]
-    fixed += [f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)]
+    fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     present = [p for f in ("work/words_out.json", "work/voice_edit.wav") if (p := ctx.outdir / f).exists()]
     return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
 

@@ -622,3 +622,12 @@ def test_grain_sigma_ignores_fine_background_texture():
     alpha = np.zeros((H, W), np.float32)
     assert grain_sigma(a, alpha) > 4.0
     assert 1.6 < grain_sigma(a, alpha, prev=b) < 2.5
+
+
+def test_cam_rush_matte_reason_says_the_camera_stays_unblurred():
+    """In a screen + camera take the matte is of the camera rush; bokeh works on the main picture only and nothing
+    blurs the camera overlay, so the reason must not claim the overlay blurs its own background."""
+    from rushes.stages.bokeh import _matte_reason
+
+    why = _matte_reason({"role": "cam", "reason": None, "pieces": {}})
+    assert "blurs its own" not in why and "not blurred" in why

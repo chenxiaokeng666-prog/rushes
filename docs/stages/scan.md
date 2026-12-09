@@ -8,7 +8,7 @@ Looks for secrets and personal data in what the edit keeps, before any picture w
 
 ## v0.1 status
 
-**Simple.** Built-in regular expressions, gitleaks when it is installed, and optional RapidOCR on kept frames. Microsoft Presidio for named-entity personal data (names, addresses) is on the roadmap. OCR looks at one frame every 3 seconds of kept footage, so a secret shown for less than that can be missed.
+**Simple.** Built-in regular expressions, gitleaks when it is installed, and optional RapidOCR on kept frames. Microsoft Presidio for named-entity personal data (names, addresses) is on the roadmap. OCR looks at one frame every 3 seconds of kept footage, so a secret shown for less than that can be missed. A hit is blurred from the sample before it to the sample after it (3 s either side), so text that appears or goes away between two samples is still covered; the cost is some extra blur around it.
 
 ## Why this tool
 
@@ -62,7 +62,7 @@ Only the main rush is blurred (`rush` is `main`, `primary` or the file name); bo
 
 The render blurs each box per window (see [render](render.md)): the region is shrunk 24 times, scaled back up and Gaussian-blurred, on the source picture before the picture plan and the fit (so pad, crop and the blurred-fill background all carry it), and so before graphics and captions: captions stay the last burned layer. Shorts apply the same boxes on their own frames, before their captions. Redaction boxes are not entries in the overlay manifest: captions may sit over a blurred region.
 
-Limits: on-screen redaction needs `scan.ocr = true`; a secret spoken in the transcript is not blurrable and still follows `scan.on_hit`. A secret split over two OCR lines has no box and still fails.
+Limits: on-screen redaction needs `scan.ocr = true`; a secret spoken in the transcript is not blurrable and still follows `scan.on_hit`. A secret split over two OCR lines has no box and still fails. The blur box is the text's place on the sampled frame: text that moves or scrolls (a terminal scrolling, a window being dragged) can leave the box between samples and stay sharp, so check such takes by eye or add manual boxes.
 
 ## GPU and hardware
 

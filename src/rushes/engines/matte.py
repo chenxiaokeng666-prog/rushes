@@ -20,7 +20,6 @@ Engines: ``matte/birefnet`` (``matte_birefnet``) and ``matte/mediapipe`` (``matt
 from __future__ import annotations
 
 import itertools
-import subprocess
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -28,6 +27,7 @@ from typing import ClassVar
 
 import numpy as np
 
+from ..ffpipe import Pipe
 from ..media import cfr_filter, fps_rational, probe, video_stream
 from ..picture.alpha import feather, guided_upsample, temporal_filter
 from .face import display_size
@@ -138,7 +138,7 @@ def write_alpha(path: Path, frames: Iterable[np.ndarray], size: tuple[int, int],
     cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", ALPHA_PIX_FMT, "-s", f"{w}x{h}"]
     cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-", "-c:v", "ffv1", "-level", "3", "-g", "1"]
     cmd += ["-pix_fmt", ALPHA_PIX_FMT, str(path)]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = Pipe(cmd, stdin=True)
     n = 0
     assert proc.stdin is not None
     try:
@@ -152,12 +152,8 @@ def write_alpha(path: Path, frames: Iterable[np.ndarray], size: tuple[int, int],
                 break  # ffmpeg stopped: _finish reports why
             n += 1
     except BaseException:
-        _abort(proc)
+        proc.abort()
         raise
-    try:
-        proc.stdin.close()
-    except BrokenPipeError:
-        pass
     _finish(proc, f"ffmpeg could not write {Path(path).name}")
     return n
 
@@ -165,7 +161,7 @@ def write_alpha(path: Path, frames: Iterable[np.ndarray], size: tuple[int, int],
 def _frames_from(cmd: list[str], size: int, what: str) -> Iterator[bytes]:
     """Fixed-size raw frames from an ffmpeg pipe. A consumer that stops early kills ffmpeg quietly; a failed decode
     raises ``EngineError(failed)`` once the stream ends."""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = Pipe(cmd, stdout=True)
     assert proc.stdout is not None
     try:
         while True:
@@ -174,29 +170,16 @@ def _frames_from(cmd: list[str], size: int, what: str) -> Iterator[bytes]:
                 break
             yield buf
     except BaseException:
-        _abort(proc)
+        proc.abort()
         raise
-    proc.stdout.close()
     _finish(proc, what)
 
 
-def _abort(proc: subprocess.Popen) -> None:
-    proc.kill()
-    for f in (proc.stdin, proc.stdout, proc.stderr):
-        if f:
-            try:
-                f.close()
-            except OSError:
-                pass
-    proc.wait()
-
-
-def _finish(proc: subprocess.Popen, what: str) -> None:
-    err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-    if proc.stderr:
-        proc.stderr.close()
-    if proc.wait() != 0:
-        raise EngineError("failed", f"{what}: {err.strip()[-400:]}")
+def _finish(proc: Pipe, what: str) -> None:
+    """Wait for the process (stderr went to a file, never a pipe); a failure raises with its stderr's tail."""
+    code, err = proc.finish()
+    if code != 0:
+        raise EngineError("failed", f"{what}: {err[-400:]}")
 
 
 # ------------------------------------------------------------------------------------------------- shared pipeline
@@ -321,4 +304,21 @@ def fake_engine(pattern: str = "disc", *, id: str = "matte/fake") -> FnEngine:  
         overlap_s=OVERLAP_S,
         mem_gb=0.1,
     )
-    return FnEngine(m, run)
+    return _FakeEngine(m, run, pattern)
+
+
+class _FakeEngine(FnEngine):
+    """`fake_engine`'s result; it pickles as its recipe, so a spawned process (``rushes bench``) can rebuild it."""
+
+    def __init__(self, manifest: Manifest, fn, pattern: str):
+        super().__init__(manifest, fn)
+        self.pattern = pattern
+
+    def __reduce__(self):
+        return (_rebuild_fake, (self.pattern, self.manifest))
+
+
+def _rebuild_fake(pattern: str, manifest: Manifest) -> FnEngine:
+    eng = fake_engine(pattern, id=manifest.id)
+    eng.manifest = manifest
+    return eng

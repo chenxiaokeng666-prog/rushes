@@ -94,6 +94,7 @@ def shorts(ctx: Ctx) -> None:
     W, H = int(S["width"]), int(S["height"])
     colour = output_colour(video_stream(probe(ing["main"])))  # the master's colour, tagged on every short
     boxes = redact_mod.load(ctx)
+    src_size = redact_mod.frame_size(ing["main"]) if boxes else (0, 0)  # decoded (rotated) size, like the OCR stills
     res = []
     for k, win in enumerate(wins, 1):
         T0, T1 = max(0.0, win["t0"] - 0.2), min(edl["runtime"], win["t1"] + 0.35)
@@ -138,7 +139,7 @@ def shorts(ctx: Ctx) -> None:
         fd = ctx.p("brand_values.font_dir")
         main_off = float(ing.get("offsets", {}).get("main", 0.0))
         sp = frame_pieces([(x["src0"], x["src1"]) for x in sub], fps)  # frame-exact, like the master
-        blur = redact_mod.short_graph(boxes, "bin", "bout", int(ing.get("width") or 0), int(ing.get("height") or 0), T0, T1, fps)
+        blur = redact_mod.short_graph(boxes, "bin", "bout", *src_size, T0, T1, fps)
         pre = "".join("," + f for f in plan["pre"])
         graph = (  # redaction blurs run on the source frame, before the plan and the fit
             cut_chain("0:v", piece_starts(sp, fps, main_off), fps, "cut", "m")

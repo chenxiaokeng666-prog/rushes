@@ -115,7 +115,8 @@ GENERATIVE = re.compile(r"diffus|stable|sdxl|flux|gan\b|esrgan|upscal|restor|gfp
 
 def test_never_calls_generative_or_upscale_on_face():
     ids = set(THUMBS.engines())
-    assert ids == {"thumbnails/hyperframes-still", "thumbnails/pillow", "thumbnails/playwright"}
+    # no stub that always reports unavailable: a second browser stack is not registered (see the stage page)
+    assert ids == {"thumbnails/hyperframes-still", "thumbnails/pillow"}
     for port in PORTS.values():
         for eid in port.engines():
             assert not GENERATIVE.search(eid), eid
@@ -566,3 +567,28 @@ def test_expression_weight_prefers_a_closed_mouth_and_rejects_blinks():
     wide = expression_weight({"ear": 0.30, "mar": 0.35, "smile": None}, ear, mar)
     assert closed > usual > wide > 0
     assert expression_weight({"ear": 0.20, "mar": 0.05, "smile": None}, ear, mar) == 0.0  # under 0.75 x median: blink
+
+
+def test_thumbnails_key_follows_brand_fonts_and_the_cutout_matte_engine(ctx_factory, tmp_path):
+    """The cut-out runs the matte engine and the text uses the brand fonts: both are part of the stage key."""
+    from dataclasses import replace
+
+    from rushes.pipeline import cache_key, load_stages
+
+    fonts = tmp_path / "brandfonts"
+    fonts.mkdir()
+    (fonts / "Brand.ttf").write_bytes(b"font v1")
+    eng = fake_matte("disc", id="matte/fake-key")
+    MATTE.register(eng)
+    try:
+        ctx = ctx_factory(**{"thumbnails.count": 1, "matte.engine": "matte/fake-key", "brand_values.font_dir": str(fonts)})
+        st = load_stages()["thumbnails"]
+        k1 = cache_key(ctx, st)
+        assert cache_key(ctx, st) == k1  # stable
+        eng.manifest = replace(eng.manifest, version="2")
+        k2 = cache_key(ctx, st)
+        assert k2 != k1  # a new matte engine version cuts the subject out differently
+        (fonts / "Brand.ttf").write_bytes(b"font v2")
+        assert cache_key(ctx, st) != k2  # a changed brand font file
+    finally:
+        MATTE._engines.pop(eng.manifest.id, None)  # noqa: SLF001
