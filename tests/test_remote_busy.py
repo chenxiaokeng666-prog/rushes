@@ -53,6 +53,30 @@ if "busytest/frames" not in PORT.engines():
         # this machine has no GPU (the fallback goes to cpu); the worker (its server threads) has CUDA
         return backend == "cpu" or threading.current_thread() is not threading.main_thread()
 
+    @PORT.engine(
+        "busytest/auto",
+        licence="MIT",
+        backends=("cuda", "cpu"),
+        params={"model": {"type": "string", "enum": ["auto", "small", "big"], "default": "auto"}},
+        version="1",
+    )
+    def auto_engine(req: FramesReq, ctx: EngineCtx) -> FramesRes:
+        return FramesRes(frames=req.f1 - req.f0, backend=ctx.backend)
+
+    @auto_engine.prober
+    def _probe_auto(backend: str) -> bool:
+        return backend == "cpu" or threading.current_thread() is not threading.main_thread()
+
+    @auto_engine.resolver
+    def _resolve_auto(params: dict, backend: str) -> tuple[dict, str]:
+        from rushes import hardware
+
+        if params.get("model", "auto") != "auto":
+            return params, ""
+        mem = hardware.gpu_vram_gb(backend) if backend != "cpu" else None
+        model = "big" if mem is not None and mem >= 12 else "small"
+        return {**params, "model": model}, f"auto: {mem} GB -> {model}"
+
 
 ENGINE = PORT.engines()["busytest/frames"]
 REQ = FramesReq(f0=0, f1=300, fps=30.0)  # 10 s of video
@@ -84,9 +108,20 @@ def ft(monkeypatch) -> FakeTime:
 class Gate:
     """503 pc_busy for ``paths`` while ``ft.t < busy_until``; otherwise forwards to ``upstream``."""
 
-    def __init__(self, upstream: str, ft: FakeTime, busy_until: float, *, paths=("/v1/run",), retry_after=300, how="both"):
+    def __init__(
+        self,
+        upstream: str,
+        ft: FakeTime,
+        busy_until: float,
+        *,
+        paths=("/v1/run",),
+        retry_after=300,
+        how="both",
+        queue=False,
+        code=503,
+    ):
         self.upstream, self.ft, self.busy_until, self.paths = upstream, ft, busy_until, paths
-        self.retry_after, self.how = retry_after, how
+        self.retry_after, self.how, self.queue, self.code = retry_after, how, queue, code
         self.waits: list[str | None] = []  # X-GPU-Wait of every request to a gated path
         self.refused = 0
         gate = self
@@ -101,13 +136,16 @@ class Gate:
                 body = self.rfile.read(n) if n else None
                 if path in gate.paths:
                     gate.waits.append(self.headers.get("X-GPU-Wait"))
+                    hold = int(self.headers.get("X-GPU-Wait") or 0)
+                    if gate.queue and gate.ft.t < gate.busy_until and gate.ft.t + hold >= gate.busy_until:
+                        gate.ft.t = gate.busy_until  # queued: held until the GPU is free (fake time passes)
                     if gate.ft.t < gate.busy_until:
                         gate.refused += 1
                         doc = {"error": "pc_busy", "reason": "the owner is gaming"}
                         if gate.how in ("both", "body"):
                             doc["retry_after"] = gate.retry_after
                         out = json.dumps(doc).encode()
-                        self.send_response(503)
+                        self.send_response(gate.code)
                         if gate.how in ("both", "header"):
                             self.send_header("Retry-After", str(gate.retry_after))
                         self.send_header("Content-Type", "application/json")
@@ -149,9 +187,10 @@ def setup(tmp_path, ft, monkeypatch):
         w = Worker(
             token=TOKEN,
             root=tmp_path / f"worker{len(stops)}",
-            engines=["busytest/frames"],
+            engines=["busytest/frames", "busytest/auto"],
             type_prefixes=("rushes.", "tests.", "test_remote_busy"),
             busy_check=worker_busy,
+            device_memory=lambda b: 16.0,
         )
         server = make_server(w, "127.0.0.1", 0)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -403,26 +442,110 @@ def test_fail_policy_on_health_busy_fails_selection(setup, ft, ctx_factory):
 
 
 # ---------------------------------------------------------------------------------------------- keys and the profile
-def test_policy_keys_do_not_change_stage_keys(setup, ft, ctx_factory):
+def _key_stage(engine: str = "busytest"):
     from rushes import pipeline
 
-    setup()
-    st = pipeline.Stage(
+    return pipeline.Stage(
         "busy",
         lambda c: None,
         reads=["busytest", "hardware.remote", "hardware.accel"],
         inputs=[],
         outputs=[],
         summary="",
-        engine="busytest",
+        engine=engine,
     )
+
+
+POLICIES = (("wait", 1800), ("fallback", 1800), ("fail", 0), ("wait", 60))
+
+
+@pytest.mark.parametrize("engine_id", ["busytest/frames", "busytest/auto"])
+def test_policy_keys_do_not_change_stage_keys(setup, ft, ctx_factory, engine_id):
+    """Free or busy worker, every policy: one key, computed without waiting (the busy worker's last health answer,
+    kept in the cache folder, stands in for its health: busytest/auto still resolves "big" for its 16 GB)."""
+    from rushes import pipeline
+
+    g = setup(paths=("/v1/health", "/v1/run"))
     keys = set()
-    for mode, wait in (("wait", 1800), ("fallback", 1800), ("fail", 0), ("wait", 60)):
-        ctx = ctx_factory(
-            **{"busytest.engine": "busytest/frames", "hardware.remote_busy": mode, "hardware.remote_wait_max": wait}
-        )
-        keys.add(pipeline.cache_key(ctx, st))
-    assert len(keys) == 1
+    for busy in (False, True):
+        if busy:
+            g.busy_until = ft.t + 10_000
+            rm.reset_clients()  # a new process: the worker is busy from its first health check on
+        for mode, wait in POLICIES:
+            vals = {"busytest.engine": engine_id, "hardware.remote_busy": mode, "hardware.remote_wait_max": wait}
+            keys.add(pipeline.cache_key(ctx_factory(**vals), _key_stage()))
+    assert len(keys) == 1 and ft.sleeps == []
+    assert next(iter(keys)) != pipeline.cache_key(
+        ctx_factory(**{"busytest.engine": engine_id, "hardware.remote": "off"}), _key_stage()
+    )
+
+
+def test_busy_key_without_a_known_health_keeps_the_gpu_class(setup, ft, ctx_factory):
+    """No earlier health answer (a fresh cache): the busy worker still counts as a gpu backend in the key."""
+    from rushes import pipeline
+
+    g = setup(paths=("/v1/health", "/v1/run"))
+    free = pipeline.cache_key(ctx_factory(**{"busytest.engine": "busytest/frames"}), _key_stage())
+    for f in rm.known_health_dir().glob("*.json"):
+        f.unlink()
+    rm.reset_clients()
+    g.busy_until = ft.t + 10_000
+    busy = pipeline.cache_key(ctx_factory(**{"busytest.engine": "busytest/frames"}), _key_stage())
+    assert busy == free and ft.sleeps == []
+
+
+@pytest.mark.parametrize("mode", ["wait", "fallback", "fail"])
+def test_cached_rerun_with_a_busy_worker_is_a_hit_without_waiting(setup, ft, ctx_factory, mode):
+    from rushes import pipeline
+
+    g = setup(paths=("/v1/health", "/v1/run"))
+    ran: list[str] = []
+
+    def fn(c):
+        ran.append(c.engines.select("busytest").run(REQ, c).backend)
+        (c.outdir / "work").mkdir(parents=True, exist_ok=True)
+        (c.outdir / "work" / "busy.txt").write_text("x")
+
+    st = pipeline.Stage("busy", fn, reads=["busytest"], inputs=[], outputs=["work/busy.txt"], summary="", engine="busytest")
+    vals = {"busytest.engine": "busytest/frames", "hardware.remote_busy": mode, "stages.skip": []}
+    ctx = ctx_factory(**vals)
+    assert pipeline.run_stage(ctx, st) and ran == ["cuda"]
+    g.busy_until = ft.t + 10_000
+    rm.reset_clients()
+    ctx = ctx_factory(**vals)
+    assert pipeline.run_stage(ctx, st)
+    assert ran == ["cuda"] and ft.sleeps == []  # a cache hit: nothing ran, nothing waited
+
+
+# ---------------------------------------------------------------------------------------------- queue time, minors
+def test_queue_time_at_a_gate_is_charged_to_the_budget(setup, ft, ctx_factory):
+    """A gate that honours X-GPU-Wait holds the request until the GPU is free, then answers: that time counts."""
+    g = setup(busy_until=500, queue=True)
+    ctx, _ = run_ctx(ctx_factory)
+    c = select("busytest", ctx)
+    assert c.run(REQ, ctx).backend == "cuda"
+    client = rm.shared_client(rm.config_from_env())
+    assert client.waited == pytest.approx(500) and ft.sleeps == [] and g.waits == ["1800"]
+    g.busy_until = ft.t + 1000
+    ctx2, _ = run_ctx(ctx_factory)
+    assert select("busytest", ctx2).run(REQ, ctx2).backend == "cuda"  # queued again, within the 1300 s left
+    assert g.waits[-1] == "1300" and client.waited == pytest.approx(1500)
+
+
+def test_429_busy_is_worker_busy(setup, ft):
+    g = setup(busy_until=600, code=429, retry_after=30)
+    c = rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN))
+    with pytest.raises(rm.WorkerBusy) as e:
+        c.run({"rushes_worker": 1}, lambda s: None)
+    assert e.value.retry_after == 30
+
+
+@pytest.mark.parametrize("how", ["header", "body"])
+def test_retry_after_zero_pauses_one_second(setup, ft, ctx_factory, how):
+    setup(busy_until=2, how=how, retry_after=0)
+    ctx, _ = run_ctx(ctx_factory)
+    assert select("busytest", ctx).run(REQ, ctx).backend == "cuda"
+    assert ft.sleeps == [1, 1]
 
 
 def test_profile_rejects_unknown_remote_busy(ctx_factory):
