@@ -22,6 +22,7 @@ to look things up, explanations for the reasons.
 | [agents.md](agents.md) | Drive Rushes from an AI agent |
 | [review.md](review.md) | Check an edit with `rushes review` (filmstrip + waveform at each cut, gate table) |
 | [how-to/sign-off.md](how-to/sign-off.md) | Sign off cut, look and package before the final render (`rushes signoff`) |
+| [how-to/feedback.md](how-to/feedback.md) | Give feedback on a draft by decision id (`feedback.json`, `rushes feedback apply`) |
 
 ## Reference
 

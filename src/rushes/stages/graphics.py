@@ -12,6 +12,10 @@ Cues (`cues`), all in output time and snapped to the output frame grid:
 - **end card** (``graphics.end_card``: ``template``, ``title``, ``subtitle``): over the last ``graphics.hold`` seconds;
 - the edits file's ``overlays`` (``{sid, kind, params}``): a card of that kind at sentence ``sid``.
 
+The edits file's ``graphics`` overrides (``{kind, sid?, k?, t?, end?, params?, hold?, place?, hide?}``, written by
+``rushes feedback apply``) match a cue by kind and anchor (`_override`): ``params`` merge into the card's, ``hold``
+replaces ``graphics.hold`` for it, ``place`` is tried first, ``hide`` skips it with the reason.
+
 A cue lasts ``graphics.hold`` seconds, clamped to its template's ``hold`` window and to the end of the video.
 
 Placement (`place`) tries the template's anchors in order and takes the first box that overlaps neither a face
@@ -90,6 +94,30 @@ def _sentence_start(sents: list[dict], pieces: list[Piece], sid: int) -> float |
     return None
 
 
+def _override(overrides: list[dict], kind: str, anchor: dict | None) -> dict | None:
+    """The edits.json ``graphics`` override of the cue of ``kind`` tied to ``anchor`` (the last that matches), or None.
+    A cue matches by kind (as the review pack writes it) and anchor: ``end``; ``sid`` with ``k``; ``t`` to the ms."""
+    from ..review_pack import ms, norm_kind  # noqa: PLC0415
+
+    if not anchor:
+        return None
+    hit = None
+    for o in overrides:
+        if norm_kind(o["kind"]) != norm_kind(kind):
+            continue
+        if o.get("end"):
+            ok = bool(anchor.get("end"))
+        elif "sid" in o:
+            ok = anchor.get("sid") == int(o["sid"]) and anchor.get("k") == o.get("k")
+        elif "t" in o:
+            ok = "t" in anchor and ms(float(anchor["t"])) == ms(float(o["t"]))
+        else:
+            ok = False
+        if ok:
+            hit = o
+    return hit
+
+
 def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
     edl = read_artifact(ctx.w("edl.json"), "edl")
     fps = output_fps(edl)
@@ -99,6 +127,8 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
     hold = float(ctx.p("graphics.hold", 5.0))
     out: list[dict] = []
     skipped: list[dict] = []
+    edits = ctx.edits() if (ctx.take / "edits.json").exists() else {}
+    overrides = edits.get("graphics") or []
 
     def add(
         kind: str,
@@ -115,11 +145,19 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
         if t0 is None:
             skipped.append({"kind": kind, "reason": f"{why}: not in the edit"})
             return False
+        ov = _override(overrides, kind, anchor) or {}
+        if ov.get("hide"):  # consumed: a hidden link card does not wait for the link's next mention
+            skipped.append({"kind": kind, "reason": f"{why}: hidden by edits.json", "t": round(t0, 3)})
+            return True
+        params = {**params, **(ov.get("params") or {})}
         tdir = resolve(template)
         spec = load_spec(tdir)
         h = spec.get("hold") or {}
         lo, hi = float(h.get("min", 1.0)), float(h.get("max", 30.0))
-        dur = min(max(hold, lo), hi)
+        dur = min(max(float(ov.get("hold", hold)), lo), hi)
+        anchors = list(spec.get("anchors") or ["bottom-left"])
+        if ov.get("place"):
+            anchors = [ov["place"], *[a for a in anchors if a != ov["place"]]]
         if end_at is not None:  # an end card ends with the video
             t0 = max(0.0, end_at - dur)
         f0, f1 = round(max(0.0, t0) * fps), min(round((t0 + dur) * fps), round(runtime * fps))
@@ -137,7 +175,7 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
                 "out0": round(f0 / fps, _NDIGITS),
                 "out1": round(f1 / fps, _NDIGITS),
                 "size": (float(spec["box"]["w"]), float(spec["box"]["h"])),
-                "anchors": list(spec.get("anchors") or ["bottom-left"]),
+                "anchors": anchors,
                 "why": why,
                 **({"anchor": anchor} if anchor else {}),
             }
@@ -212,7 +250,7 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
         )
 
     at_sid: dict[int, int] = {}  # cards per sentence so far, in edits.json order: two cards at one sentence differ
-    for o in (ctx.edits().get("overlays") or []) if (ctx.take / "edits.json").exists() else []:
+    for o in edits.get("overlays") or []:
         kind = str(o.get("kind") or "lower-third")
         params = dict(o.get("params") or {})
         template = str(params.pop("template", "") or f"{kind}/{style}")

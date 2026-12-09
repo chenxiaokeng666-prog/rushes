@@ -11,6 +11,7 @@
   rushes review <take-dir> --profile ...            review pack for agents: strips at each cut, gate table
   rushes signoff cut|look|package|status <take-dir>  staged sign-off before the final render (review.signoff)
   rushes review-pack <take-dir> --profile ...       every decision of the edit with a stable id (work/draft/review.json)
+  rushes feedback apply <take-dir> --profile ...    map <take>/feedback.json (decisions by id) onto edits.json
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
   rushes tools install|status hyperframes           pinned Node tools (install is a network use; run never is)
@@ -605,6 +606,31 @@ def cmd_review_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_feedback(args: argparse.Namespace) -> int:
+    from . import feedback  # noqa: PLC0415
+    from .pipeline import Ctx  # noqa: PLC0415
+
+    take = Path(args.take).resolve()
+    if not take.is_dir():
+        raise RushesError("usage", f"take folder not found: {take}", fix="pass the folder that holds the take's video file")
+    prof = _load(args)
+    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
+    d = feedback.apply_to_run(ctx, prof, force=args.force, dry_run=args.dry_run, llm=args.propose)
+    lines = [f"{'would apply' if d['dry_run'] else 'applied'} {len(d['applied'])}, approved {len(d['approved'])}, "]
+    lines[0] += f"already applied {len(d['already'])}, conflicts {len(d['conflicts'])}"
+    lines += [f"  {c['source']}: {c['op']} {c['path']} {json.dumps(c['value'])}" for c in d["changes"]]
+    fa = d["for_agent"]
+    lines += [f"  conflict {c['id']}: {c['message']}" for c in d["conflicts"]]
+    lines += [f"  not mapped {u['id']}: {u['reason']}" for u in fa["unmapped"]]
+    lines += [f"  note at {n['t']} s ({', '.join(n['near']) or 'nothing on screen'}): {n['text']}" for n in fa["notes"]]
+    lines += [f"  text: {fa['text']}"] if fa["text"] else []
+    lines += [f"  proposed {p['id']}: {p['action']}" for p in d["proposals"]]
+    if d["next"]:
+        lines.append(f"next: {d['next']}")
+    _out(args, d, "\n".join(lines), warnings=d["warnings"])
+    return 0
+
+
 def cmd_contract(args: argparse.Namespace) -> int:
     if getattr(args, "markdown", False):
         from .contract import contract_markdown  # noqa: PLC0415
@@ -775,6 +801,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
     p.add_argument("--dest", help="folder for review.json and review.md (default <run>/work/draft)")
     p.set_defaults(fn=cmd_review_pack)
+
+    p = sub.add_parser(
+        "feedback",
+        help="apply <take>/feedback.json (approve / reject / change by decision id) to edits.json, each change with its "
+        "id; a decision changed since review is a conflict: exit 0, listed in data.conflicts (check it)",
+    )
+    p.add_argument("action", choices=["apply"])
+    p.add_argument("take")
+    common(p)
+    p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.add_argument("--force", action="store_true", help="apply decisions whose rev changed since they were reviewed")
+    p.add_argument("--dry-run", action="store_true", help="report what would change, write nothing")
+    p.add_argument("--propose", action="store_true", help="ask the LLM port for proposals from notes and text (never applied)")
+    p.set_defaults(fn=cmd_feedback)
 
     p = sub.add_parser("cache", help="per-piece range cache of heavy engines: info, or gc (prune least recently used)")
     p.add_argument("action", choices=["info", "gc"])

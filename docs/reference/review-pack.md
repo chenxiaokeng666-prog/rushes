@@ -15,6 +15,8 @@ It writes two files, by default to `<run>/work/draft/`, where the draft video go
 `--json` prints the pack in the v1 envelope, plus `path` and `summary` (the two files). Writing the same pack twice
 gives identical bytes: there is no timestamp in it.
 
+To answer the pack decision by decision, see [how-to/feedback.md](../how-to/feedback.md) (`rushes feedback apply`).
+
 This is not the `rushes review` pack. That one ([review.md](../review.md)) is written to `out/review/` from a
 finished master: filmstrips and waveforms at each cut, the gate table and a contact sheet. When it exists, this pack
 links to it under `links.review`.
