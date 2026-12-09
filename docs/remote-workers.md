@@ -94,8 +94,26 @@ Why `wait` is the default: a worker is configured because the GPU is wanted, and
 Without a wait, a heavy engine such as BiRefNet silently becomes hours of CPU work that holds the machine. With a
 bounded wait, an unattended run still finishes.
 
+A few details:
+
+- **Queue time counts.** When a gate holds a request in its queue (`X-GPU-Wait`), the time until it answers counts
+  against `hardware.remote_wait_max`. Rushes measures it as the time to the answer's headers, because no answer says it
+  was queued. Later tries send only the seconds still left.
+- **No estimate at selection.** When the worker is already busy at the health check (the engine is chosen without it),
+  the notice has no frame count and no time estimate. The stage has not built a request yet.
+- **Only Ctrl-C stops a wait.** A wait can only be interrupted with Ctrl-C; the run then stops like any interrupted
+  run, and finished stages stay cached.
+
 The policy is never part of a stage key. It changes when and where a result is made, not the result (the backend class
-is in the key already). Changing it never re-runs a finished stage.
+is in the key already). Changing it never re-runs a finished stage. A busy worker never changes a key either:
+
+- Computing a key asks the worker's health once and never waits or fails.
+- When the worker answers busy, its last health answer stands in for it. That answer is kept in the user cache
+  folder, under `remote-health/`, one small file per worker URL, holding the engines, versions, machine label and GPU
+  memory, never the token.
+- So a finished GPU stage stays a cache hit while the worker is busy. This holds under every policy, including
+  `model = "auto"`, which resolves against the worker's GPU memory.
+- With no answer kept yet, the busy worker still counts as a GPU backend in the key.
 
 ## Worker options
 
