@@ -184,11 +184,22 @@ class FnEngine:
         self.manifest = manifest
         self.fn = fn
         self._probe: Callable[[str], bool] | None = None
+        self._resolve: Callable[[dict, str], tuple[dict, str]] | None = None
 
     def prober(self, fn: Callable[[str], bool]) -> Callable[[str], bool]:
         """Decorator: a live backend check (e.g. a one-tensor inference). Without one, every listed backend passes."""
         self._probe = fn
         return fn
+
+    def resolver(self, fn: Callable[[dict, str], tuple[dict, str]]) -> Callable[[dict, str], tuple[dict, str]]:
+        """Decorator: ``fn(params, backend) -> (params, why)`` turns hardware-dependent values (``"auto"``) into concrete
+        ones. `BoundEngine.params` applies it, so cache keys, records and `rushes doctor` see the resolved values."""
+        self._resolve = fn
+        return fn
+
+    def resolve_params(self, params: dict, backend: str) -> tuple[dict, str]:
+        """``(params, why)``: the resolver's choice, or the params unchanged and "" without one."""
+        return self._resolve(dict(params), backend) if self._resolve else (dict(params), "")
 
     def probe(self, backend: str) -> bool:
         if backend not in self.manifest.backends:
@@ -420,4 +431,11 @@ class BoundEngine:
         props = (m.params_schema or {}).get("properties") or {}
         closed = (m.params_schema or {}).get("additionalProperties") is False
         mine = {k: v for k, v in section.items() if k in props} if closed else section
-        return {**m.param_defaults(), **mine}
+        params = {**m.param_defaults(), **mine}
+        resolve = getattr(self.engine, "resolve_params", None)
+        if resolve is None:
+            return params
+        resolved, why = resolve(params, self.backend)
+        if why:
+            self.record(ctx).setdefault("resolved", {})[m.id] = {"params": resolved, "why": why}
+        return resolved

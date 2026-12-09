@@ -438,6 +438,30 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
     return ort.InferenceSession(str(model), sess_options=opts, providers=names)
 
 
+def gpu_free_vram_gb(backend: str) -> float | None:
+    """Free memory in GB of the largest GPU behind a model backend (cuda: nvidia-smi; rocm: rocm-smi); None when unknown
+    (CPU, other backends, tools missing). Best effort, never raises."""
+    b = model_backend(backend)
+    try:
+        if b == "cuda" and which("nvidia-smi"):
+            out = _cmd(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+            vals = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", out)]
+            return max(vals) / 1024 if vals else None
+        if b == "rocm" and which("rocm-smi"):
+            out = _cmd(["rocm-smi", "--showmeminfo", "vram", "--json"])
+            cards = json.loads(out or "{}")
+            free = []
+            for c in cards.values():
+                tot = c.get("VRAM Total Memory (B)")
+                used = c.get("VRAM Total Used Memory (B)")
+                if tot is not None and used is not None:
+                    free.append((float(tot) - float(used)) / 1024**3)
+            return max(free) if free else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return None
+
+
 def available_backends(caps: dict) -> list[str]:
     """Model-runtime backends the detected onnxruntime providers offer, best first, CPU last."""
     have = set(caps.get("onnxruntime_providers", []))
@@ -448,7 +472,10 @@ def available_backends(caps: dict) -> list[str]:
 # Backends no runner has confirmed yet (DESIGN 19, Hardware verification); everything else here has a real run behind it.
 UNTESTED_BACKENDS = frozenset({"cuda", "rocm", "coreml", "directml", "openvino", "mps"})
 # Engine id -> what is slow on CPU (DESIGN 13 budgets).
-SLOW_ON_CPU = {"matte/birefnet": "about 10-15x real time on CPU (DESIGN 13); a GPU backend avoids this"}
+SLOW_ON_CPU = {
+    "matte/birefnet": "about 6.5 s a frame with general-lite (about 200x real time at 30 fps, measured at 1080p); "
+    "a GPU backend avoids this, matte/mediapipe is about 0.25 s a frame"
+}
 # Families whose engines are not registered yet: engine and memory placeholders only (none left: matte has engines).
 PLACEHOLDER_FAMILIES: dict[str, dict] = {}
 
@@ -467,7 +494,15 @@ def stage_plan(profile, caps: dict) -> dict[str, dict]:  # noqa: ANN001
             continue
         try:
             eid, backends, man = plan_family(prt, profile, caps)
+            eng = prt.engines()[eid]
+            section = {k[len(fam) + 7 :]: v for k, v in profile.values.items() if k.startswith(f"{fam}.params.")}
+            props = (man.params_schema or {}).get("properties") or {}
+            params = {**man.param_defaults(), **{k: v for k, v in section.items() if k in props}}
+            resolved, why = getattr(eng, "resolve_params", lambda p, b: (p, ""))(params, backends[0])
             plan[fam] = _entry(eid, backends[0], man.mem_gb, cap_mem, cpus)
+            if why:
+                plan[fam]["params"] = {k: v for k, v in resolved.items() if params.get(k) != v}
+                plan[fam]["why"] = why
         except RushesError as e:
             plan[fam] = {"engine": None, "backend": None, "workers": 0, "warnings": [f"{fam}: {e}"]}
     for fam, ph in PLACEHOLDER_FAMILIES.items():

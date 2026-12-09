@@ -57,3 +57,12 @@ Background blur and cut-out camera overlays fail visibly at hair and hands. Evid
   static input, idempotent on a constant matte).
 - A benchmark clip (public-domain, single person, desk) and a matte comparison report are part of v0.2's definition of
   done; the default engine may change by a later ADR if a permissive model wins on that report.
+
+## Addendum (2026-12-09): default BiRefNet model depends on the hardware
+Measured on CPU at 1080p (public-domain benchmark clip, 8 GB memory cap): `general-lite` peaks at 6.2 GB per worker
+(about 6.5 s a frame, stability 0.11 % of pixels per frame, clean edges); `portrait` needs about 7.6 GB for the ONNX
+session alone and was killed under the 8 GB cap; `hr-matting` takes a 2048 px input, about four times the activations
+(estimated 24 GB). So `matte.params.model` defaults to `auto`, resolved by the engine selection and the hardware plan:
+CPU, or a GPU with under 10 GB free (or unknown) -> `general-lite`; a GPU with 10 GB or more free -> `portrait`;
+24 GB or more -> `hr-matting`. A model named explicitly always wins. `rushes doctor` reports the resolved model and the
+reason; the range cache is keyed on the resolved model. `matte/mediapipe` stays the fast preview engine.

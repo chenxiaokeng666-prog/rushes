@@ -510,12 +510,13 @@
       "model": {
        "type": "string",
        "enum": [
+        "auto",
         "hr-matting",
         "portrait",
         "general-lite"
        ],
-       "default": "hr-matting",
-       "description": "BiRefNet model, always named: hr-matting (2048 px input, best hair; slow on CPU), portrait (1024 px) or general-lite (1024 px, fastest). Fetch it first: rushes models fetch birefnet-<model>."
+       "default": "auto",
+       "description": "BiRefNet model: auto (CPU or a GPU with under 10 GB free -> general-lite; 10 GB or more -> portrait; 24 GB or more -> hr-matting), or one named explicitly (always wins): hr-matting (2048 px input, best hair), portrait (1024 px) or general-lite (1024 px, fastest). Fetch it first: rushes models fetch birefnet-<model>."
       },
       "temporal": {
        "type": "number",

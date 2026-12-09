@@ -246,6 +246,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         L.append(
             f"  {fam}: {e['engine']} on {e['backend'] or 'disabled'}" + (f", {e['workers']} workers" if e.get("workers") else "")
         )
+        if e.get("why"):
+            L.append(f"    {', '.join(f'{k} = {v}' for k, v in e.get('params', {}).items())} ({e['why']})")
         L.extend(f"    warning: {w}" for w in e["warnings"])
     print("\n".join(L))
     return 0 if caps["tools"]["ffmpeg"] else EXIT["missing_tool"]

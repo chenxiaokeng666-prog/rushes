@@ -33,13 +33,18 @@ MEM_GB = 9.0
 _MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 _STD = np.array([0.229, 0.224, 0.225], np.float32)
 
+# model = "auto" (ADR 0009 addendum): chosen from the backend and free GPU memory, measured peaks per worker.
+AUTO_PORTRAIT_VRAM_GB = 10.0  # portrait needs about 7.6 GB for the session at 1024 px
+AUTO_HR_VRAM_GB = 24.0  # hr-matting's 2048 px input needs about four times the activations
+
 PARAMS = {
     "model": {
         "type": "string",
-        "enum": list(MODELS),
-        "default": "hr-matting",
-        "description": "BiRefNet model, always named: hr-matting (2048 px input, best hair; slow on CPU), portrait "
-        "(1024 px) or general-lite (1024 px, fastest). Fetch it first: rushes models fetch birefnet-<model>.",
+        "enum": ["auto", *MODELS],
+        "default": "auto",
+        "description": "BiRefNet model: auto (CPU or a GPU with under 10 GB free -> general-lite; 10 GB or more -> "
+        "portrait; 24 GB or more -> hr-matting), or one named explicitly (always wins): hr-matting (2048 px input, best "
+        "hair), portrait (1024 px) or general-lite (1024 px, fastest). Fetch it first: rushes models fetch birefnet-<model>.",
     },
     **TEMPORAL,
 }
@@ -101,6 +106,8 @@ def birefnet_infer(sess) -> tuple[Infer, int]:  # noqa: ANN001
 )
 def birefnet(req: MatteReq, ctx: EngineCtx) -> MatteRes:
     name = str(ctx.params.get("model") or "")
+    if name == "auto":
+        name = auto_model(ctx.backend)[0]
     if name not in MODELS:
         raise EngineError(
             "bad_input",
@@ -117,3 +124,32 @@ def _probe(backend: str) -> bool:
     from ..hardware import ort_backend_available  # noqa: PLC0415
 
     return ort_backend_available(backend)
+
+
+def auto_model(backend: str, vram_gb: float | None = None) -> tuple[str, str]:
+    """``(model, why)`` for ``model = "auto"``: CPU, or a GPU whose free memory is unknown or under 10 GB ->
+    general-lite; 10 GB or more -> portrait; 24 GB or more -> hr-matting. ``vram_gb`` defaults to the measured free
+    memory of the backend's largest GPU (`rushes.hardware.gpu_free_vram_gb`)."""
+    from ..hardware import gpu_free_vram_gb, model_backend  # noqa: PLC0415
+
+    b = model_backend(backend)
+    if b == "cpu":
+        return "general-lite", "auto on CPU: general-lite, about 6.2 GB peak per worker; portrait and hr-matting do not fit"
+        " a typical CPU budget"
+    free = gpu_free_vram_gb(b) if vram_gb is None else vram_gb
+    if free is None:
+        return "general-lite", f"auto on {b}: free GPU memory unknown, so general-lite"
+    if free >= AUTO_HR_VRAM_GB:
+        return "hr-matting", f"auto on {b}: {free:.0f} GB free >= {AUTO_HR_VRAM_GB:.0f} GB, so hr-matting"
+    if free >= AUTO_PORTRAIT_VRAM_GB:
+        return "portrait", f"auto on {b}: {free:.0f} GB free >= {AUTO_PORTRAIT_VRAM_GB:.0f} GB, so portrait"
+    return "general-lite", f"auto on {b}: {free:.1f} GB free < {AUTO_PORTRAIT_VRAM_GB:.0f} GB, so general-lite"
+
+
+@birefnet.resolver
+def _resolve(params: dict, backend: str) -> tuple[dict, str]:
+    """``model = "auto"`` -> a concrete model for this backend; an explicit model always wins."""
+    if params.get("model", "auto") != "auto":
+        return params, ""
+    model, why = auto_model(backend)
+    return {**params, "model": model}, why

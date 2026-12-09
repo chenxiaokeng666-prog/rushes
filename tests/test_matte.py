@@ -193,7 +193,7 @@ def test_birefnet_never_uses_rembg_default_model():
 
     model = birefnet.manifest.params_schema["properties"]["model"]
     assert "bria-rmbg" not in model["enum"] and "u2net" not in model["enum"] and "" not in model["enum"]
-    assert model["default"] == "hr-matting"
+    assert model["default"] == "auto" and {"hr-matting", "portrait", "general-lite"} <= set(model["enum"])
     req = MatteReq(rush=Path("x.mp4"), f0=0, f1=1, fps=FPS, seed_mask=None)
     for bad in ("", "bria-rmbg"):
         with pytest.raises(EngineError) as e:
@@ -256,22 +256,12 @@ def test_mediapipe_engine_contract(tmp_path):
 @pytest.mark.slow
 @ffmpeg_only
 def test_birefnet_engine_contract(tmp_path):
-    import copy
-    import dataclasses
-
     from rushes.engines.matte_birefnet import birefnet, unavailable_reason
-    from rushes.engines.ports import FnEngine
 
-    # the contract runs the engine with its defaults; hr-matting (2048 px) needs about 24 GB on CPU, so the contract
-    # runs the same engine function with the 1024 px general-lite model as the default
-    why = unavailable_reason("general-lite")
+    why = unavailable_reason("general-lite")  # the default model "auto" is general-lite on CPU
     if why:
         pytest.skip(why)
-    schema = copy.deepcopy(birefnet.manifest.params_schema)
-    schema["properties"]["model"]["default"] = "general-lite"
-    lite = FnEngine(dataclasses.replace(birefnet.manifest, params_schema=schema), birefnet.fn)
-    lite.prober(birefnet._probe)
-    engine_contract(lite, MatteReq(rush=_sample_clip(tmp_path), f0=0, f1=2, fps=FPS, seed_mask=None))
+    engine_contract(birefnet, MatteReq(rush=_sample_clip(tmp_path), f0=0, f1=2, fps=FPS, seed_mask=None))
 
 
 def test_piece_ranges_follow_the_rush_role_and_sync_offset(ctx_factory, tmp_path):
@@ -358,3 +348,46 @@ def test_mediapipe_confidence_floor_is_removed():
 
     out = levels(np.array([0.0, 0.08, 0.12, 0.5, 0.88, 0.98, 1.0]))
     assert out[:3].max() == 0.0 and out[-3:].min() == 1.0 and out[3] == pytest.approx(0.5)
+
+
+def test_birefnet_auto_model_follows_backend_and_free_vram(ctx_factory, monkeypatch):
+    """ADR 0009 addendum: CPU or < 10 GB free -> general-lite, >= 10 GB -> portrait, >= 24 GB -> hr-matting; an
+    explicit model always wins; BoundEngine.params (cache keys, records) sees the resolved model."""
+    from rushes import hardware
+    from rushes.engines import BoundEngine
+    from rushes.engines.matte_birefnet import auto_model, birefnet
+
+    assert auto_model("cpu")[0] == "general-lite"
+    assert [auto_model("cuda", v)[0] for v in (None, 6.0, 12.0, 30.0)] == [
+        "general-lite",
+        "general-lite",
+        "portrait",
+        "hr-matting",
+    ]
+    assert auto_model("metal", 32.0)[0] == "hr-matting"  # metal means coreml for models
+    monkeypatch.setattr(hardware, "gpu_free_vram_gb", lambda b: 16.0)
+    ctx = ctx_factory(**{"matte.params.model": "auto"})
+    gpu = BoundEngine(birefnet, ("cuda", "cpu"))
+    assert gpu.params(ctx)["model"] == "portrait"
+    assert "16 GB free" in ctx.state["stages"]["matte"]["resolved"]["matte/birefnet"]["why"]
+    assert BoundEngine(birefnet, ("cpu",)).params(ctx)["model"] == "general-lite"
+    explicit = ctx_factory(**{"matte.params.model": "hr-matting"})
+    assert BoundEngine(birefnet, ("cpu",)).params(explicit)["model"] == "hr-matting"
+
+
+def test_doctor_plan_shows_resolved_matte_model(tmp_path):
+    from rushes import hardware
+    from rushes.engines import builtin_ports
+    from rushes.profiles import Profile
+
+    builtin_ports()
+    prof = Profile(
+        name="t",
+        path=tmp_path / "t.toml",
+        values={"hardware.accel": "cpu", "plugins.allow": [], "matte.engine": "matte/birefnet"},
+    )
+    caps = {"cpu_count": 8, "onnxruntime_providers": ["CPUExecutionProvider"], "gpus": {}}
+    m = hardware.stage_plan(prof, caps).get("matte")
+    if m is None or m["engine"] is None:
+        pytest.skip("onnxruntime is not installed")
+    assert m["params"] == {"model": "general-lite"} and "auto on CPU" in m["why"]

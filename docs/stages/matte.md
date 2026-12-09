@@ -26,13 +26,19 @@ face engine installed) every piece is matted.
 
 | Engine | Licence | Needs | Note |
 |---|---|---|---|
-| `matte/birefnet` | MIT (code and weights) | `onnxruntime` (`pip install 'rushes[matte]'`) and `rushes models fetch birefnet-<model>` | Default. `matte.params.model`: `hr-matting` (2048 px input, best hair, very heavy), `portrait` or `general-lite` (1024 px). Always named; rembg and its non-commercial default model are never used. Slow on CPU (seconds per frame); a GPU backend (CUDA, ROCm, CoreML, DirectML) is used when ONNX Runtime offers it. |
+| `matte/birefnet` | MIT (code and weights) | `onnxruntime` (`pip install 'rushes[matte]'`) and `rushes models fetch birefnet-<model>` | Default. `matte.params.model`: `auto` (default, see below), `hr-matting` (2048 px input, best hair, very heavy), `portrait` or `general-lite` (1024 px). Always a BiRefNet model; rembg and its non-commercial default model are never used. Slow on CPU (about 6.5 s a frame with general-lite); a GPU backend (CUDA, ROCm, CoreML, DirectML) is used when ONNX Runtime offers it. |
 | `matte/mediapipe` | Apache-2.0 | `mediapipe` (same extra) and `rushes models fetch mediapipe-selfie-multiclass` | Fast on CPU; softer at hair. Good enough for a small corner camera overlay. `matte.params.mediapipe_model`: `multiclass` (default) or `selfie`. |
 
 Memory per worker on CPU (measured at 1080p): `matte/mediapipe` about 0.5 GB; `matte/birefnet` 6-8 GB with the
 1024 px models (`general-lite` about 6.4 GB, `portrait` about 8 GB); `hr-matting` at 2048 px needs roughly four times
 the activations (an estimated 24 GB), so on a CPU-only machine with less memory than that choose `portrait` or
 `general-lite`. `rushes doctor` plans workers from the engine's `mem_gb`.
+
+`matte.params.model = "auto"` (ADR 0009 addendum) picks the BiRefNet model from the backend and measured memory: CPU,
+or a GPU whose free memory is unknown or under 10 GB, gets `general-lite` (measured 6.2 GB peak, clean edges); a GPU
+with 10 GB or more free gets `portrait`; 24 GB or more gets `hr-matting`. A model named explicitly always wins.
+`rushes doctor` shows the resolved model and why; the run records it in `state.json` (`resolved`), and the range cache
+is keyed on the resolved model. `matte/mediapipe` stays the fast preview engine.
 
 `matte.engine` names the engine (`matte/birefnet`, or the short name `birefnet`; `auto` takes the first one whose
 runtime is installed). An engine that cannot run fails the stage with the fix.
@@ -43,7 +49,7 @@ runtime is installed). An engine that cannot run fails the stage with the fix.
 |---|---|---|
 | `matte.enabled` | `false` | Run the stage. |
 | `matte.engine` | `matte/birefnet` | Engine id. |
-| `matte.params.model` | `hr-matting` | BiRefNet model. |
+| `matte.params.model` | `auto` | BiRefNet model (`auto`, `hr-matting`, `portrait`, `general-lite`). |
 | `matte.params.temporal` | `0.6` | Temporal filter strength, 0..1. |
 | `matte.params.mediapipe_model` | `multiclass` | MediaPipe segmenter. |
 | `cache.range_max_gb` | `20` | Range cache cap. |
