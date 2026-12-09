@@ -2,6 +2,7 @@
 
 Chunking rules (deterministic): phrases split at punctuation and natural pauses (> 0.28 s); at most max_chars per line;
 a chunk never ends on a function word (it moves to the next chunk); tiny or function-word-only chunks join a neighbour.
+The take's edits.json ``captions`` overrides (``{t, text?, hide?}``, `apply_overrides`) then change or hide single cues.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from ..artifacts import read_artifact, write_artifact
 from ..captions_place import frame_activity, place_cues
 from ..contract import RushesError
 from ..lint import captions as lint_captions
-from ..pipeline import Ctx, stage
+from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..timeline import from_dicts, output_fps, to_take, words_in_pieces
 from ..util import log
 
@@ -51,23 +52,72 @@ def source_indices(words: list[dict], pieces: list[dict]) -> list[int]:
     return [int(w.get("i", k)) for k, w in enumerate(words) if words_in_pieces([w], ps)]
 
 
-def cue_records(chunks: list[list[list]], src_idx: list[int], max_chars: int, lines: int) -> list[dict]:
-    """One record per cue for ``captions.json``: output ``t0``/``t1``, the shown ``text`` (rows joined by a newline)
-    and ``w0``/``w1``, the first and last source word (``words.json`` ``i``), which the review pack anchors on."""
+def chunk_spans(chunks: list[list[list]], src_idx: list[int]) -> list[tuple[int | None, int | None]]:
+    """``(w0, w1)`` per chunk: the first and last source word (``words.json`` ``i``) behind it."""
     out, k = [], 0
+    for c in chunks:
+        out.append((src_idx[k] if k < len(src_idx) else None, src_idx[k + len(c) - 1] if k + len(c) - 1 < len(src_idx) else None))
+        k += len(c)
+    return out
+
+
+def cue_records(
+    chunks: list[list[list]], src_idx: list[int], max_chars: int, lines: int, spans: list[tuple] | None = None
+) -> list[dict]:
+    """One record per cue for ``captions.json``: output ``t0``/``t1``, the shown ``text`` (rows joined by a newline)
+    and ``w0``/``w1``, the first and last source word (``words.json`` ``i``), which the review pack anchors on.
+    ``spans`` (from ``apply_overrides``) gives each chunk its source words when overrides changed the chunks."""
+    spans = spans if spans is not None else chunk_spans(chunks, src_idx)
+    out = []
     for ci, c in enumerate(chunks):
         rows = split_lines(c, int(max_chars), int(lines))
+        w0, w1 = spans[ci]
         out.append(
             {
                 "t0": c[0][0],
                 "t1": cue_end(chunks, ci),
                 "text": "\n".join(" ".join(x[2] for x in ln) for ln in rows),
-                "w0": src_idx[k] if k < len(src_idx) else None,
-                "w1": src_idx[k + len(c) - 1] if k + len(c) - 1 < len(src_idx) else None,
+                "w0": w0,
+                "w1": w1,
             }
         )
-        k += len(c)
     return out
+
+
+def apply_overrides(
+    chunks: list[list[list]], src_idx: list[int], words: list[dict], overrides: list[dict]
+) -> tuple[list[list[list]], list[tuple]]:
+    """edits.json ``captions`` (``{t, text?, hide?}``) applied to the chunks. An override matches the cue whose first
+    source word starts at take time ``t`` (to the millisecond, as the review pack's caption ``src``). ``hide`` drops
+    the cue; ``text`` replaces its words, spread evenly over the cue's span when the word count differs, so the ASS,
+    SRT/VTT, the lint and the cue list agree. The cue keeps its source span (``w0``/``w1``): its review-pack id
+    stays, its rev changes. Returns the chunks and their spans (for ``cue_records``)."""
+    spans = chunk_spans(chunks, src_idx)
+    if not overrides:
+        return chunks, spans
+    from ..review_pack import ms  # noqa: PLC0415
+
+    start = {int(w.get("i", k)): ms(float(w["t0"])) for k, w in enumerate(words)}
+    by_t = {ms(float(o["t"])): o for o in overrides}
+    out_c, out_s = [], []
+    for c, sp in zip(chunks, spans):
+        o = by_t.get(start.get(sp[0])) if sp[0] is not None else None
+        if o is not None and o.get("hide"):
+            continue
+        if o is not None and o.get("text"):
+            toks = str(o["text"]).split()
+            if len(toks) == len(c):
+                c = [[w[0], w[1], tok] for w, tok in zip(c, toks)]
+            else:
+                a, b = float(c[0][0]), float(c[-1][1])
+                d = (b - a) / len(toks)
+                c = [
+                    [round(a + i * d, 3), round(a + (i + 1) * d, 3) if i + 1 < len(toks) else b, tok]
+                    for i, tok in enumerate(toks)
+                ]
+        out_c.append(c)
+        out_s.append(sp)
+    return out_c, out_s
 
 
 def chunk_words(words: list[list], max_chars: int = 32, lines: int = 1) -> list[list[list]]:
@@ -234,6 +284,7 @@ PROBE_WIDTH = 320
 
 def _inputs(ctx: Ctx) -> list[Path]:
     paths = [ctx.w("edl.json"), ctx.w("words.json"), ctx.w("ingest.json"), ctx.w("analysis.json"), *overlays_mod.files(ctx)]
+    paths.append(ctx.take / TAKE_EDITS.removeprefix("<take>/"))  # caption overrides
     try:
         main = json.loads(ctx.w("ingest.json").read_text()).get("main")
     except (OSError, ValueError):
@@ -293,6 +344,8 @@ def captions(ctx: Ctx) -> None:
     cfg = caption_cfg(ctx, W, H)
     C = cfg["captions"]
     chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]))
+    ov = ctx.edits().get("captions") or []  # edits.json caption overrides (rushes feedback apply writes them)
+    chunks, spans = apply_overrides(chunks, source_indices(words, edl["pieces"]), words, ov)
     cue_list = [
         {
             "t0": c[0][0],
@@ -338,7 +391,7 @@ def captions(ctx: Ctx) -> None:
             "lint": probs,
             "ends_on_function_word": ends,
             "max_line": max((len(ln) for _, _, t in cues for ln in t.split("\n")), default=0),
-            "cues": cue_records(chunks, source_indices(words, edl["pieces"]), int(C["max_chars"]), int(C["lines"])),
+            "cues": cue_records(chunks, [], int(C["max_chars"]), int(C["lines"]), spans=spans),
             "placement": {
                 "mode": "auto" if auto else "off",
                 "lifted": sum(1 for p in placed or [] if p["baseline"] != float(C["position"])),
