@@ -61,6 +61,7 @@ export const LAYERS: Record<string, string> = {
 };
 
 const LOG_MAX = 200;
+const STAGE_EVENTS = new Set(['start', 'progress', 'device', 'frame', 'preview', 'gate', 'done', 'error']);
 
 export function emptyRun(): RunView {
   return {
@@ -109,7 +110,7 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
     return next;
   }
   const name = ev.stage;
-  if (!name) return next;
+  if (!name || !STAGE_EVENTS.has(ev.type)) return next;
   const prev = s.stages[name] ?? stage(name, s.order.length);
   const st: StageView = { ...prev };
   if (!s.stages[name]) next.order = [...s.order, name];

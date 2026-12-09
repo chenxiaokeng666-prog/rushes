@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-// @ts-expect-error: plain ESM script without types
 import { check, permissive } from '../../../scripts/licence_check_js.mjs';
 
 const script = path.resolve(__dirname, '../../../scripts/licence_check_js.mjs');

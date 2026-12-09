@@ -124,3 +124,11 @@ describe('run model', () => {
     expect(deviceLabel(undefined)).toEqual({ kind: 'cpu', name: 'CPU' });
   });
 });
+
+describe('run model and other event types', () => {
+  it('agent events do not create stages', () => {
+    seq = 0;
+    const s = reduceAll([start(['a']), { ...base(), type: 'now', stage: 'zzz', text: 'x' } as unknown as RushesEvent]);
+    expect(s.order).toEqual(['a']);
+  });
+});

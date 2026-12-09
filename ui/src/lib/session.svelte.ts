@@ -1,0 +1,200 @@
+// One take + profile: its live event stream (WebSocket, reconnecting), the run model, and the run data the views
+// draw from (status, words, EDL, peaks, the live run). Created by a view, closed when it unmounts.
+import { app } from './app.svelte';
+import { emptyRun, reduce, type RunView } from './runModel';
+import { agentReduce, emptyAgent, type AgentView } from './agentModel';
+import type { Edl, Feedback, Peaks, Run, RushesEvent, Status, WordsOut } from './types';
+import { emptyFeedback, fromFeedback, toFeedback, type FeedbackState } from './reviewModel';
+import { ApiError } from './api';
+
+export type Conn = 'connecting' | 'live' | 'retrying' | 'closed';
+
+export class Session {
+  run = $state<RunView>(emptyRun());
+  agent = $state<AgentView>(emptyAgent());
+  conn = $state<Conn>('connecting');
+  status = $state<Status | null>(null);
+  words = $state<WordsOut | null>(null);
+  edl = $state<Edl | null>(null);
+  peaks = $state<Peaks | null>(null);
+  active = $state<Run | null>(null);
+  lastSecs = $state<Record<string, number>>({});
+
+  // Feedback on the review pack (R3), shared by the review view and the agent panel, with undo / redo.
+  fb = $state<FeedbackState>(emptyFeedback());
+  /** Edits the feedback file cannot hold as approve / reject: proposed changes (cut points, caption timing, boxes). */
+  changes = $state<{ id: string; rev?: string; value: unknown; label: string }[]>([]);
+  fbAvailable = $state<boolean | null>(null);
+  private undoStack: { fb: FeedbackState; changes: Session['changes'] }[] = [];
+  private redoStack: { fb: FeedbackState; changes: Session['changes'] }[] = [];
+  canUndo = $state(false);
+  canRedo = $state(false);
+
+  private ws: WebSocket | null = null;
+  private closed = false;
+  private retry = 0;
+  private poll: ReturnType<typeof setInterval> | null = null;
+  private pending: RushesEvent[] = [];
+  private raf = 0;
+
+  constructor(
+    readonly take: string,
+    readonly profile: string,
+  ) {}
+
+  open(): void {
+    this.connect();
+    void this.refresh();
+    this.poll = setInterval(() => void this.refreshRun(), 2000);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.ws?.close();
+    if (this.poll) clearInterval(this.poll);
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.conn = 'closed';
+  }
+
+  private connect(): void {
+    if (this.closed) return;
+    this.conn = this.retry ? 'retrying' : 'connecting';
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(app.client.eventsUrl(this.take, this.profile));
+    } catch {
+      return this.reconnect();
+    }
+    this.ws = ws;
+    ws.onopen = () => {
+      this.conn = 'live';
+      this.retry = 0;
+    };
+    ws.onmessage = (m) => {
+      try {
+        this.pending.push(JSON.parse(String(m.data)) as RushesEvent);
+      } catch {
+        return;
+      }
+      // Batch a replay burst into one state change per frame.
+      if (!this.raf) this.raf = requestAnimationFrame(() => this.flush());
+    };
+    ws.onclose = () => this.reconnect();
+  }
+
+  private flush(): void {
+    this.raf = 0;
+    const batch = this.pending;
+    this.pending = [];
+    let r = this.run;
+    let a = this.agent;
+    let ended = false;
+    for (const e of batch) {
+      r = reduce(r, e);
+      a = agentReduce(a, e);
+      if (e.type === 'run_end' || (e.type === 'done' && ['cut', 'render', 'captions'].includes(e.stage))) ended = true;
+    }
+    this.run = r;
+    this.agent = a;
+    if (ended) void this.refresh();
+  }
+
+  private reconnect(): void {
+    if (this.closed) return;
+    this.conn = 'retrying';
+    const delay = Math.min(8000, 500 * 2 ** this.retry++);
+    setTimeout(() => this.connect(), delay);
+  }
+
+  async refresh(): Promise<void> {
+    const c = app.client;
+    const [status, words, edl, peaks] = await Promise.allSettled([
+      c.status(this.take, this.profile),
+      c.words(this.take, this.profile),
+      c.edl(this.take, this.profile),
+      c.peaks(this.take, this.profile, 1600),
+    ]);
+    if (status.status === 'fulfilled') {
+      this.status = status.value;
+      const secs: Record<string, number> = {};
+      for (const [k, v] of Object.entries(status.value.stages ?? {})) if (typeof v.secs === 'number') secs[k] = v.secs;
+      this.lastSecs = secs;
+    }
+    if (words.status === 'fulfilled') this.words = words.value;
+    if (edl.status === 'fulfilled') this.edl = edl.value;
+    if (peaks.status === 'fulfilled') this.peaks = peaks.value;
+    await this.refreshRun();
+  }
+
+  async refreshRun(): Promise<void> {
+    try {
+      const runs = await app.client.runs();
+      this.active = runs.find((r) => r.take === this.take && r.profile === this.profile && (r.state === 'running' || r.state === 'paused')) ?? null;
+    } catch {
+      /* the socket shows the connection state */
+    }
+  }
+
+  edit(fn: (fb: FeedbackState, changes: Session['changes']) => { fb: FeedbackState; changes: Session['changes'] }): void {
+    this.undoStack.push({ fb: this.fb, changes: this.changes });
+    if (this.undoStack.length > 200) this.undoStack.shift();
+    this.redoStack = [];
+    const next = fn(this.fb, this.changes);
+    this.fb = { ...next.fb, dirty: true };
+    this.changes = next.changes;
+    this.canUndo = true;
+    this.canRedo = false;
+  }
+  undo(): void {
+    const prev = this.undoStack.pop();
+    if (!prev) return;
+    this.redoStack.push({ fb: this.fb, changes: this.changes });
+    this.fb = { ...prev.fb, dirty: true };
+    this.changes = prev.changes;
+    this.canUndo = this.undoStack.length > 0;
+    this.canRedo = true;
+  }
+  redo(): void {
+    const next = this.redoStack.pop();
+    if (!next) return;
+    this.undoStack.push({ fb: this.fb, changes: this.changes });
+    this.fb = { ...next.fb, dirty: true };
+    this.changes = next.changes;
+    this.canUndo = true;
+    this.canRedo = this.redoStack.length > 0;
+  }
+
+  async loadFeedback(): Promise<void> {
+    try {
+      const f = await app.client.feedback(this.take, this.profile);
+      this.fb = fromFeedback(f);
+      this.changes = (f.entries ?? []).filter((e) => e.action === 'change').map((e) => ({ id: e.id, rev: e.rev, value: e.value, label: e.note ?? 'change' }));
+      this.fbAvailable = true;
+    } catch (e) {
+      this.fbAvailable = e instanceof ApiError && e.notYet ? false : null;
+    }
+  }
+
+  feedbackFile(): Feedback {
+    const f = toFeedback(this.fb);
+    for (const c of this.changes) f.entries.push({ id: c.id, ...(c.rev ? { rev: c.rev } : {}), action: 'change', value: c.value, note: c.label });
+    return f;
+  }
+
+  async saveFeedback(): Promise<boolean> {
+    try {
+      await app.client.saveFeedback(this.take, this.profile, this.feedbackFile());
+      this.fb = { ...this.fb, dirty: false };
+      return true;
+    } catch (e) {
+      if (e instanceof ApiError && e.notYet) this.fbAvailable = false;
+      app.error(e, 'Could not save the feedback');
+      return false;
+    }
+  }
+
+  /** Output duration known so far (EDL runtime, else the peaks' duration). */
+  get duration(): number {
+    return this.edl?.runtime ?? this.peaks?.duration ?? 0;
+  }
+}

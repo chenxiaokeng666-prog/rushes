@@ -1,0 +1,238 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { app } from '../lib/app.svelte';
+  import type { Session } from '../lib/session.svelte';
+  import { bindKeys } from '../lib/keys';
+  import { deviceLabel, fmtSecs, headline, runEta } from '../lib/runModel';
+  import Stepper from '../components/Stepper.svelte';
+  import LiveFrame from '../components/LiveFrame.svelte';
+  import Ring from '../components/Ring.svelte';
+  import Timeline from '../components/Timeline.svelte';
+  import Icon from '../components/Icon.svelte';
+  import EmptyState from '../components/EmptyState.svelte';
+  import BeforeAfter from '../components/BeforeAfter.svelte';
+
+  let { s }: { s: Session } = $props();
+  let selected = $state<string | null>(null);
+  let scrub = $state(0);
+  let strip = $state(true);
+
+  const r = $derived(s.run);
+  const cur = $derived(r.current ? r.stages[r.current] : null);
+  const focus = $derived(selected ? r.stages[selected] : cur);
+  const eta = $derived(runEta(r, s.lastSecs));
+  const overall = $derived(r.order.length ? (r.doneCount + (cur?.fraction ?? 0)) / r.order.length : null);
+  const gatesBad = $derived(r.gates.filter((g) => !g.ok && !g.warn_only).length);
+  const gatesWarn = $derived(r.gates.filter((g) => !g.ok && g.warn_only).length);
+  const devices = $derived(
+    r.order.map((n) => r.stages[n]).filter((st) => st.backend).map((st) => ({ stage: st.name, engine: st.engine, ...deviceLabel(st.backend) })),
+  );
+  const nowDevice = $derived(cur?.backend ? deviceLabel(cur.backend) : devices.length ? devices[devices.length - 1] : deviceLabel(null));
+  const lastFrameT = $derived.by(() => {
+    let best: { seq: number; t: number | null } | null = null;
+    for (const n of r.order) {
+      const f = r.stages[n].frame;
+      if (f && (!best || f.seq > best.seq)) best = { seq: f.seq, t: f.t_out };
+    }
+    return best?.t ?? null;
+  });
+  const PICTURE = new Set(['skin', 'bokeh', 'render']);
+
+  // The playhead follows the live frame while the run is going; scrubbing takes over until the next frame.
+  $effect(() => {
+    const t = lastFrameT;
+    if (t != null && !r.ended) scrub = t;
+  });
+
+  onMount(() =>
+    bindKeys([
+      { keys: 'F', what: 'Show or hide the stage strip', group: 'Run', run: () => (strip = !strip) },
+      { keys: 'R', what: 'Re-run the selected stage', group: 'Run', run: () => void rerun() },
+      { keys: 'ArrowLeft / ArrowRight', what: 'Select the previous or next stage', group: 'Run', run: (e) => step(e.key === 'ArrowLeft' ? -1 : 1) },
+    ]),
+  );
+
+  function step(d: number) {
+    const i = r.order.indexOf(selected ?? r.current ?? r.order[0]);
+    selected = r.order[Math.min(r.order.length - 1, Math.max(0, i + d))] ?? null;
+  }
+  async function rerun() {
+    const stage = selected ?? r.current;
+    if (!stage) return;
+    try {
+      await app.client.rerun(s.take, s.profile, stage);
+      app.toast('ok', `Re-running ${stage}`);
+      await s.refreshRun();
+    } catch (e) {
+      app.error(e, `Could not re-run ${stage}`);
+    }
+  }
+  const thumbFor = (name: string) => {
+    const st = r.stages[name];
+    const img = [...st.previews].reverse().find((p) => p.kind === 'image');
+    if (img) return app.client.preview(s.take, s.profile, img.path);
+    if (st.frame) return app.client.live(s.take, s.profile, name, st.frame.seq);
+    return null;
+  };
+</script>
+
+{#if !r.run && s.conn === 'live' && !s.status}
+  <div class="panel fill">
+    <EmptyState icon="play" title="This take has not run yet">
+      <p>Press <b>Run</b> at the top right. Every stage, its frames and the agent's choices appear here while it works.</p>
+    </EmptyState>
+  </div>
+{:else}
+  <div class="run">
+    {#if r.order.length}
+      <Stepper run={r} {selected} onselect={(n) => (selected = selected === n ? null : n)} />
+    {:else}
+      <div class="panel skeleton" style="height:76px"></div>
+    {/if}
+
+    <div class="grid">
+      <div class="left">
+        <LiveFrame {s} />
+        {#if strip && r.order.length}
+          <div class="strip" aria-label="Stage previews">
+            {#each r.order as name (name)}
+              {@const st = r.stages[name]}
+              {@const th = thumbFor(name)}
+              <button class="sc {st.status}" class:sel={selected === name} style="--c:var(--c-{st.layer})" onclick={() => (selected = selected === name ? null : name)}>
+                <span class="th">{#if th}<img src={th} alt="" loading="lazy" />{/if}</span>
+                <span class="nm"><b>{name}</b><span class="num">{st.status === 'done' ? (st.cache === 'hit' ? 'cached' : st.cache === 'skip' ? 'skip' : fmtSecs(st.secs)) : st.status === 'running' ? `${Math.round((st.fraction ?? 0) * 100)}%` : ''}</span></span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+      <div class="side">
+        {#if focus && selected}
+          <section class="panel card enter stagecard" aria-label="Stage {focus.name}">
+            <header><h3>{focus.name}</h3><span class="chip" style="color:var(--c-{focus.layer})">{focus.layer}</span><div class="sp"></div><button class="btn ghost icon sm" aria-label="Close" onclick={() => (selected = null)}><Icon name="x" /></button></header>
+            <dl>
+              <dt>Status</dt><dd>{focus.status}{focus.cache ? ` (${focus.cache === 'hit' ? 'cached' : focus.cache === 'skip' ? 'skipped' : 'ran'})` : ''}</dd>
+              {#if focus.secs != null}<dt>Took</dt><dd class="num">{fmtSecs(focus.secs)}</dd>{/if}
+              {#if focus.backend}<dt>Device</dt><dd>{deviceLabel(focus.backend).name}{focus.engine ? ` · ${focus.engine}` : ''}</dd>{/if}
+              {#if focus.message}<dt>Note</dt><dd>{focus.message}</dd>{/if}
+            </dl>
+            {#if focus.error}<p class="err"><b>{focus.error.kind}</b>: {focus.error.message}<br /><span class="mono">{focus.error.fix}</span></p>{/if}
+            {#if PICTURE.has(focus.name) && focus.status === 'done'}
+              <BeforeAfter take={s.take} profile={s.profile} stage={focus.name} at={scrub} compact />
+            {/if}
+            <button class="btn sm" disabled={!!s.active} onclick={rerun}><Icon name="rerun" />Re-run {focus.name} <span class="kbd">R</span></button>
+          </section>
+        {/if}
+
+        <section class="panel card now" aria-live="polite">
+          <Ring value={r.ended ? (r.ok ? 1 : overall) : overall} />
+          <div>
+            <h2>{cur ? headline(cur.name) : r.ended ? (r.ok ? 'All done' : `Stopped at ${r.failed ?? 'a stage'}`) : s.active ? 'Starting' : 'Idle'}</h2>
+            <p>
+              {#if cur}{cur.pieces ? `piece ${(cur.piece ?? 0) + 1} of ${cur.pieces} · ` : ''}{cur.layer} layer · stage {cur.index + 1} of {r.order.length}
+              {:else if r.ended}{r.doneCount} of {r.order.length} stages in {fmtSecs(r.secs)}
+              {:else}{r.doneCount} of {r.order.length} stages done{/if}
+            </p>
+          </div>
+          <div class="kv">
+            <div><small>Speed</small><b class="num">{cur?.fps ? `${cur.fps.toFixed(1)} fps` : '–'}</b></div>
+            <div><small>Stage left</small><b class="num">{cur?.eta_s != null ? fmtSecs(cur.eta_s) : cur ? 'estimating' : '–'}</b></div>
+            <div><small>Run left</small><b class="num">{eta != null ? fmtSecs(eta) : cur ? 'estimating' : '–'}</b></div>
+          </div>
+        </section>
+
+        <section class="panel card">
+          <header><span class="label">Device</span><div class="sp"></div><span class="chip dev {nowDevice.kind}">{nowDevice.kind === 'remote' ? 'remote' : nowDevice.kind === 'gpu' ? 'GPU' : 'CPU'}</span></header>
+          <div class="devrow">
+            <span class="devic {nowDevice.kind}"><Icon name={nowDevice.kind === 'remote' ? 'cloud' : 'chip'} size={18} /></span>
+            <div><b>{nowDevice.name}</b><p>{cur?.engine ?? (cur ? `${cur.name} on this machine` : 'waiting for a stage')}</p></div>
+          </div>
+          {#if devices.length}
+            <ul class="devs">
+              {#each devices.slice(-4) as d (d.stage)}<li><span>{d.stage}</span><span class="mono">{d.name}</span></li>{/each}
+            </ul>
+          {/if}
+        </section>
+
+        <section class="panel card gates">
+          <header><span class="label">Gates</span><div class="sp"></div><span class="num muted">{r.gates.length ? `${r.gates.length - gatesBad - gatesWarn} passed${gatesWarn ? ` · ${gatesWarn} warn` : ''}${gatesBad ? ` · ${gatesBad} failed` : ''}` : 'none yet'}</span></header>
+          {#if r.gates.length}
+            <ul>
+              {#each r.gates.slice(-6) as g, i (i)}
+                <li class:bad={!g.ok && !g.warn_only} class:warn={!g.ok && g.warn_only}><i></i>{g.gate.replace(/_/g, ' ')}<span>{g.ok ? 'ok' : g.warn_only ? 'warn only' : 'failed'}</span></li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="muted small">Quality gates report here as the render and QA check them.</p>
+          {/if}
+        </section>
+      </div>
+    </div>
+
+    <Timeline duration={s.duration} bind:time={scrub} peaks={s.peaks} words={s.words} pieces={s.edl?.pieces ?? []} wordsLit={r.ended || r.stages.captions?.status === 'done' ? null : (lastFrameT ?? -1)}>
+      {#snippet stagesLane()}
+        {#each r.order as name (name)}
+          {@const st = r.stages[name]}
+          <i class="seg {st.status}" style="--c:var(--c-{st.layer});--f:{st.fraction ?? 0}" title="{name}: {st.status}"></i>
+        {/each}
+      {/snippet}
+    </Timeline>
+  </div>
+{/if}
+
+<style>
+  .fill { flex: 1; }
+  .run { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 14px; height: 100%; min-height: 0; }
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; min-height: 0; }
+  .left { display: flex; flex-direction: column; gap: 12px; min-height: 0; min-width: 0; }
+  .left :global(.frame) { flex: 1 1 auto; min-height: 0; }
+  .side { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; }
+  .card { padding: 16px; }
+  .card header { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .sp { flex: 1; }
+  .muted { color: var(--c-muted); }
+  .small { font-size: var(--fs-sm); }
+  .now { display: grid; grid-template-columns: auto 1fr; gap: 14px 16px; align-items: center; }
+  .now h2 { font-size: var(--fs-xl); }
+  .now p { color: var(--c-muted); font-size: var(--fs-sm); margin-top: 2px; }
+  .kv { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .kv div { background: var(--c-raised); border: 1px solid var(--c-line); border-radius: var(--r-md); padding: 8px 10px; }
+  .kv small { display: block; color: var(--c-faint); font-size: var(--fs-xs); margin-bottom: 2px; }
+  .kv b { font-size: var(--fs-lg); font-weight: 600; }
+  .devrow { display: flex; gap: 12px; align-items: center; }
+  .devrow p { color: var(--c-muted); font-size: var(--fs-sm); }
+  .devic { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; background: var(--c-raised); color: var(--c-muted); }
+  .devic.remote, .devic.gpu { color: var(--c-picture); background: color-mix(in srgb, var(--c-picture) 14%, transparent); }
+  .chip.dev.remote, .chip.dev.gpu { color: var(--c-picture); }
+  .devs { list-style: none; margin: 10px 0 0; padding: 0; font-size: var(--fs-sm); }
+  .devs li { display: flex; justify-content: space-between; padding: 4px 0; color: var(--c-muted); border-top: 1px solid var(--c-line); }
+  .gates ul { list-style: none; margin: 0; padding: 0; }
+  .gates li { display: flex; align-items: center; gap: 10px; padding: 5px 0; text-transform: capitalize; }
+  .gates li i { width: 8px; height: 8px; border-radius: 50%; background: var(--c-ok); }
+  .gates li.warn i { background: var(--c-warn); }
+  .gates li.bad i { background: var(--c-bad); }
+  .gates li span { margin-left: auto; color: var(--c-muted); font-size: var(--fs-sm); text-transform: none; }
+  .stagecard dl { display: grid; grid-template-columns: 80px 1fr; gap: 4px 10px; margin: 0 0 12px; font-size: var(--fs-sm); }
+  .stagecard dt { color: var(--c-faint); }
+  .stagecard dd { margin: 0; }
+  .stagecard h3 { font-size: var(--fs-lg); }
+  .err { color: var(--c-bad); font-size: var(--fs-sm); margin-bottom: 10px; }
+  .strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; flex: none; }
+  .sc { flex: none; width: 128px; border-radius: var(--r-md); background: var(--c-surface); border: 1px solid var(--c-line); padding: 0; overflow: hidden; cursor: pointer; text-align: left; transition-property: border-color, opacity; transition-duration: var(--m-fast); }
+  .sc .th { display: block; height: 64px; background: linear-gradient(160deg, var(--c-raised), var(--c-surface)); }
+  .sc .th img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .sc.waiting { opacity: 0.55; }
+  .sc.waiting .th { background: repeating-linear-gradient(135deg, var(--c-raised) 0 8px, var(--c-surface) 8px 16px); }
+  .sc.running { border-color: var(--c); }
+  .sc.failed { border-color: var(--c-bad); }
+  .sc.sel { box-shadow: 0 0 0 2px var(--c-accent); }
+  .sc .nm { display: flex; justify-content: space-between; gap: 6px; padding: 6px 8px; font-size: var(--fs-sm); }
+  .sc .nm b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+  .sc .nm span { color: var(--c-faint); font-size: var(--fs-xs); }
+  .seg { flex: 1; height: 100%; border-radius: 4px; background: var(--c-raised); position: relative; overflow: hidden; }
+  .seg.done { background: color-mix(in srgb, var(--c) 80%, transparent); }
+  .seg.failed { background: var(--c-bad); }
+  .seg.running::after { content: ''; position: absolute; inset: 0 auto 0 0; width: calc(var(--f) * 100%); background: var(--c); transition: width var(--m-slow) var(--m-ease); }
+  .seg.running { box-shadow: inset 0 0 0 1px var(--c); }
+</style>

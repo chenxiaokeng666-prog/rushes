@@ -1,0 +1,31 @@
+// The autonomy dial: how much the run stops for the person. Every level maps to existing CLI flags, so the UI adds
+// no capability the CLI lacks:
+//   hands-off  -> rushes run --no-signoff            (never stops; the agent's choices are still all visible)
+//   guided     -> rushes run                         (the profile decides; the default)
+//   hands-on   -> rushes run --set review.signoff=true (holds the render until cut, look and package are signed)
+// Per-gate overrides (sign a group automatically) are kept here for the R4/R6 auto-sign endpoint; until it exists
+// they are shown as coming soon.
+import type { RunRequest } from './types';
+
+export type Autonomy = 'hands-off' | 'guided' | 'hands-on';
+
+const KEY = 'rushes.autonomy';
+
+class AutonomyState {
+  level = $state<Autonomy>((typeof localStorage !== 'undefined' && (localStorage.getItem(KEY) as Autonomy)) || 'guided');
+  set(v: Autonomy) {
+    this.level = v;
+    try {
+      localStorage.setItem(KEY, v);
+    } catch {
+      /* private mode */
+    }
+  }
+}
+export const autonomy = new AutonomyState();
+
+export function runRequestFor(profile: string, level: Autonomy = autonomy.level): RunRequest {
+  if (level === 'hands-off') return { profile, no_signoff: true };
+  if (level === 'hands-on') return { profile, set: ['review.signoff=true'] };
+  return { profile };
+}

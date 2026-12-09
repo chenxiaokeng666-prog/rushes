@@ -15,6 +15,11 @@ export interface Decision {
   stale: boolean;
 }
 
+export const KIND_COLOR: Record<DecisionKind, string> = {
+  cut: 'var(--c-source)', removed: 'var(--c-safety)', chapter: 'var(--c-derived)', graphic: 'var(--c-derived)',
+  overlay: 'var(--c-picture)', caption: 'var(--c-words)',
+};
+
 const ORDER: Record<DecisionKind, number> = { chapter: 0, cut: 1, removed: 2, graphic: 3, overlay: 4, caption: 5 };
 
 function trim(s: string, n = 140): string {
