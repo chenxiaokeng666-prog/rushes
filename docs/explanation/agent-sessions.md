@@ -37,19 +37,30 @@ untrusted and are narrower than the CLI. Every refusal is a `usage` envelope, an
 
 - **`set` is an allowlist** (`AGENT_SET_KEYS` in `rushes/agent/tools.py`): creative and quality keys only, such as cut
   timing, captions, retakes, chapters, picture layout, audio levels and the voice chain, matte, skin and bokeh, camera
-  overlay, graphics options, render size, shorts, thumbnail count and text, and the title and tags. Never `llm.*`
+  overlay, graphics options, render size, shorts, thumbnail count and text, and the title and tags. Values must be
+  finite (no `nan` or `inf`). Never `llm.*`
   (an endpoint plus `api_key_env` would send a credential anywhere), `hardware.*`, `publish.*`, `plugins.*`,
   `cache.*`, `ingest.*`, the safety gates (`scan.*`, `qa.*`, `lint.*`, `stages.skip`), or any key whose value is a
   path, URL, glob, template name, raw ffmpeg argument or environment variable name. A test checks every allowed key
   against the schema. Anything else belongs in a profile the user writes.
-- **Paths are confined** to the session folder (`rushes mcp --root`, which the adapters set to the session's working
-  folder). `take`, `out`, profile files and `profile_path` folders are resolved, symlinks included, and refused when
-  they land outside it (`..`, absolute paths elsewhere, a symlink out). A profile or hardware preset is either a bare
-  name on the normal profile search path (built-in or the user's own profiles) or a `.toml` file inside the folder.
+- **Paths are confined** to the session folder (`rushes mcp --root`, which the adapters set to the take or session
+  folder). `take` and `out` are resolved, symlinks included, and refused when they land outside it (`..`, absolute
+  paths elsewhere, a symlink out).
+- **Profiles are names, never files.** A profile or hardware preset is a bare name (letters, digits, `-`, `_`); there
+  is no `profile_path` argument. Each tool child runs through `rushes.agent.child`, which sets
+  `RUSHES_PROFILE_SEARCH=builtin,user`, so names resolve only in the built-in profiles and your own
+  `~/.config/rushes/profiles`, never in `./profiles`, a take folder or `RUSHES_PROFILE_PATH`. It also sets
+  `RUSHES_AGENT_GUARD=1`: any profile layer that is not built in (your config profiles, their `extends` chain, a
+  hardware preset) may not set `llm.*`, `publish.*`, `hardware.remote*` or any `*_env` key during an agent session;
+  such a profile fails with `profile_invalid`. Other keys in your own profiles (brand, ingest globs, intro, music)
+  stay usable, because they only read local files into the video.
 - **Processes are bounded.** Each tool child runs in its own process group with a timeout
-  (`RUSHES_AGENT_TOOL_TIMEOUT` seconds, default 7200). On timeout, on a cancelled call or when the server exits, the
-  group gets SIGTERM, then SIGKILL after a 10 s grace period, so ffmpeg and other grandchildren go too. Tool children
-  write their logs to the MCP server's stderr, which the agent program keeps in its own log.
+  (`RUSHES_AGENT_TOOL_TIMEOUT` seconds, default 7200). On timeout, on a cancelled call or when the server exits or
+  gets SIGTERM, the group gets SIGTERM, then SIGKILL once the leader has exited or after a 4 s grace, whichever comes
+  first, so ffmpeg and grandchildren that ignore SIGTERM go too. The server's 4 s window fits inside the agent
+  adapter's 10 s grace. If `rushes mcp` itself is SIGKILLed, on Linux each tool child has armed `PR_SET_PDEATHSIG`
+  and takes its whole group down; on macOS and Windows such a child runs until its command ends. Tool children write
+  their logs to the MCP server's stderr, which the agent program keeps in its own log.
 
 Why a child process per call: **parity**. An agent session and a headless run take the same code path, so they write
 the same files; a test drives the sample take through the MCP tools with the fake adapter and compares every file in
@@ -68,6 +79,11 @@ selected, with `rushes agent --adapter NAME` or the `RUSHES_AGENT` variable:
 |---|---|
 | `claude-code` (default) | your `claude` CLI (Claude Code), headless |
 | `fake` | no model: plays a JSON script of tool calls through a real MCP client against `rushes mcp` (tests, dry runs) |
+
+The fake's script is a JSON list of `[tool, arguments]`, or `{"calls": [...], "pass_env": ["NAME", ...]}`. The server
+it starts gets only the MCP SDK's safe default environment plus `RUSHES_*` and `XDG_*`; `pass_env` forwards further
+variables by name. The script is your own file, so a `pass_env` in it forwards whatever you list, credentials
+included: do not list one.
 
 Other agents (Codex CLI, a local model) fit the same port. No vendor code is in core: the MCP SDK is the optional
 extra `rushes[agent]` (`mcp`, MIT; its dependency tree is MIT, BSD-3-Clause, Apache-2.0, PSF-2.0 and MIT-0), and a
@@ -92,7 +108,9 @@ claude -p --output-format stream-json --verbose \
 ```
 
 with the prompt on stdin, in its own process group, stopped (SIGTERM, then SIGKILL) after `rushes agent --timeout`
-seconds (default 3600).
+seconds (default 3600). `claude` runs in a fresh, empty temporary folder (removed afterwards), not in the take, so no
+`CLAUDE.md` or `.claude/` folder in a take you were sent loads as project context; the take reaches the tools only
+through `--root`. A smoke run with a canary `CLAUDE.md` and a canary skill in the take confirmed neither loaded.
 
 - `--strict-mcp-config` ignores your other MCP servers.
 - `--setting-sources user` loads only your user-level settings: project and local settings (a `.claude/` folder or
