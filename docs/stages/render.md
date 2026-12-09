@@ -9,11 +9,11 @@ exact output rate, e.g. `30000/1001`): a piece starts on source frame `round(src
 frames, so the master always has `sum(f1 - f0) = round(runtime x fps)` frames (checked; a mismatch fails with
 `gate_failed`). Two paths:
 
-- **Fast path** (no mezzanine stage enabled, no overlay in `work/overlays/<stage>.json`, no intro/outro, pieces in source
+- **Fast path** (no mezzanine stage enabled, no overlay in `work/overlays/<stage>.json`, no redaction box in `work/redact.json`, no intro/outro, pieces in source
   order): one ffmpeg pass. The kept pieces, the
   picture plan (look, fit, optional camera picture-in-picture), burned captions and the finished audio go to the
   fastest encoder that works on the machine. The picture is encoded once.
-- **Window path** (a pixel-changing stage such as skin or bokeh is enabled, or overlays are registered): the last
+- **Window path** (a pixel-changing stage such as skin or bokeh is enabled, overlays are registered, or redaction boxes exist): the last
   enabled pixel-changing stage (the writer) writes `work/mezz/<piece>.mkv` and the manifest `work/mezz.json`
   (`rushes.mezz/1`: each piece written, with its range cache key, or skipped with a reason). Render reads `work/mezz`
   only when a writer is enabled, and only the pieces the manifest lists; skipped pieces are read from the source. A
@@ -23,7 +23,7 @@ frames, so the master always has `sum(f1 - f0) = round(runtime x fps)` frames (c
   (`range_cache.piece_range(p, out_fps, out_fps, offset)` through `media.cfr_filter(out_fps)`, so a 25 fps camera in a
   30 fps edit is converted once, at that decode). `rushes.mezzanine.write_piece` never converts: another rate or count
   is `gate_failed`, and render checks every piece's count again. The output is split into windows wherever the set of active overlays changes. Each window reads
-  its pieces through the picture plan, adds the camera picture-in-picture, composites only its own overlays bottom to
+  its pieces through the picture plan, adds the camera picture-in-picture, blurs the redaction boxes of `work/redact.json` active in the window on each source piece before the picture plan and fit (24x down, up, Gaussian; windows also split where a box starts or ends), composites only its own overlays bottom to
   top (each shifted so its own frame 0 lands on its start), burns the captions last in output time, and is written as
   a lossless FFV1 part (always FFV1; `render.mezzanine` only sets what the pixel stages write). Intro and outro clips
   are conformed to FFV1 parts at the head and tail (plan size, exact rate, the master's colour) and their audio is

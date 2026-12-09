@@ -2,7 +2,7 @@
 
 Every read conforms to CFR first (``media.cfr_filter``, exact rational rate, so a frame's PTS is its frame index) and
 cuts by frame index with ``trim=start_pts:end_pts``; input seeking (``-ss`` with ``-copyts``) only skips decoding and
-never moves a cut. Inside a window: base picture (mezzanine or source pieces, each through the picture filter plan),
+never moves a cut. Inside a window: base picture (mezzanine or source pieces, redaction blurs on the source frame first, then the picture filter plan),
 then the camera picture-in-picture, then the overlays bottom to top, each PTS-shifted so its own frame 0 lands on its
 ``out0``, then captions (ASS, output time) last. Windows are lossless FFV1 parts; the joined picture is encoded once.
 """
@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .. import redact as redact_mod
 from ..hardware import EncoderChoice
 from ..media import Colour, audio_streams, cfr_filter, count_frames, fps_rational, output_colour, probe, video_stream
 from ..pipeline import StageFailed
@@ -50,6 +51,8 @@ class WindowSources:
     pip: dict | None = None
     fontsdir: str | None = None
     colour: Colour | None = None  # decided once per render; None: untagged default for the output height
+    redact: dict[str, dict] = field(default_factory=dict)  # id -> blur box (redact.as_windows), box in source coordinates
+    src_size: tuple[int, int] | None = None  # source frame size the redaction boxes are normalised to
 
     @property
     def col(self) -> Colour:
@@ -137,7 +140,15 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         return which
 
     pre = "".join("," + f for f in S.pre)
-    base_chain = f"[in]null{pre}[pre];" + fit_chain(S.fit, W, H).replace("[in]", "[pre]")
+    blurs = [i for i in w.overlays if i in S.redact]
+    head, last = [], "in"  # redaction blurs run on the source picture, before the plan and the fit
+    if blurs:
+        if not S.src_size:
+            raise StageFailed("redaction boxes need the source size", kind="internal", fix="re-run the ingest stage")
+        for k, oid in enumerate(blurs):
+            head += redact_mod.blur_filters(last, f"rb{k}", S.redact[oid]["box"], *S.src_size, f"rd{k}")
+            last = f"rb{k}"
+    base_chain = ";".join([*head, f"[{last}]null{pre}[pre]"]) + ";" + fit_chain(S.fit, W, H).replace("[in]", "[pre]")
     cur = picture("base", base_chain)
     if S.cam and S.pip:
         pp = S.pip
@@ -148,7 +159,7 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         cam = picture("cam", f"[in]scale={cw}:-2:flags=lanczos,setsar=1[out]")
         g.append(f"[{cur}][{cam}]overlay={x}:{y}:eof_action=pass[pip]")
         cur = "pip"
-    for k, oid in enumerate(w.overlays):
+    for k, oid in enumerate(i for i in w.overlays if i not in S.redact):
         o = S.overlays[oid]
         clip = o.get("clip")
         if not clip or not Path(clip).exists():

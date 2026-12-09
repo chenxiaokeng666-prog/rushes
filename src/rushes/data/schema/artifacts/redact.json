@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.redact/1",
   "title": "Redaction boxes (work/redact.json)",
-  "description": "Blur boxes in normalised rush coordinates, written by the scan/redact stage.",
+  "description": "Blur boxes: x, y, w, h normalised to the source frame, t0 and t1 in OUTPUT seconds (already mapped through the EDL), written by the scan stage; the render applies them.",
   "type": "object",
   "required": [
     "schema"

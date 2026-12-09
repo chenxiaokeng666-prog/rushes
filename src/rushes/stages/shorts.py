@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from .. import redact as redact_mod
 from ..artifacts import read_artifact, write_artifact
 from ..media import output_colour, probe, video_stream
 from ..pipeline import TAKE_EDITS, Ctx, stage
@@ -66,7 +67,7 @@ def find_windows(spans: list[dict], min_s: float, max_s: float, count: int) -> l
     ],
     inputs=[
         *("work/edl.json", "work/ingest.json", "work/words_out.json", "work/mix.wav", "work/picture.json"),
-        *("work/sentences.json", "out/qa.json", TAKE_EDITS),
+        *("work/sentences.json", "work/redact.json", "out/qa.json", TAKE_EDITS),
     ],
     outputs=["out/shorts.json"],
     tool="ffmpeg",
@@ -92,6 +93,7 @@ def shorts(ctx: Ctx) -> None:
     plan = read_artifact(ctx.w("picture.json"), "picture")
     W, H = int(S["width"]), int(S["height"])
     colour = output_colour(video_stream(probe(ing["main"])))  # the master's colour, tagged on every short
+    boxes = redact_mod.load(ctx)
     res = []
     for k, win in enumerate(wins, 1):
         T0, T1 = max(0.0, win["t0"] - 0.2), min(edl["runtime"], win["t1"] + 0.35)
@@ -136,11 +138,11 @@ def shorts(ctx: Ctx) -> None:
         fd = ctx.p("brand_values.font_dir")
         main_off = float(ing.get("offsets", {}).get("main", 0.0))
         sp = frame_pieces([(x["src0"], x["src1"]) for x in sub], fps)  # frame-exact, like the master
-        graph = (
+        blur = redact_mod.short_graph(boxes, "bin", "bout", int(ing.get("width") or 0), int(ing.get("height") or 0), T0, T1, fps)
+        pre = "".join("," + f for f in plan["pre"])
+        graph = (  # redaction blurs run on the source frame, before the plan and the fit
             cut_chain("0:v", piece_starts(sp, fps, main_off), fps, "cut", "m")
-            + f";[cut]{colour.tag()}"
-            + "".join("," + f for f in plan["pre"])
-            + "[in];"
+            + (f";[cut]{colour.tag()}[bin];{';'.join(blur)};[bout]null{pre}[in];" if blur else f";[cut]{colour.tag()}{pre}[in];")
             + fit_chain(S["fit"], W, H)
             + f";[out]ass='{a_}'"
             + (f":fontsdir='{fd}'" if fd else "")

@@ -79,6 +79,8 @@ secrets = true
 pii = true
 words = []
 ocr = false
+redact = true
+redact_pad = 0.01
 on_hit = "fail"
 
 [picture]

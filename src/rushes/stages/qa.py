@@ -3,7 +3,8 @@
 Gates: resolution, frame count (master frames == sum of piece frames), A/V duration match, integrated loudness and true peak (measured on the delivered AAC), no clipping,
 ``audio_offset`` (the delivered audio against the spliced source voice, within half a frame), with ``audio.chain = "voice"`` the voice dynamics gates (``crest`` and ``pause_floor`` measured on the delivered AAC,
 ``limiter`` = the master limiter's share of time in gain reduction from work/audio.json),
-no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean, EDL valid,
+no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean (on-screen hits blurred by the render are listed under
+``info.redactions``, masked), EDL valid,
 caption lint, content lint on the captions, and, when the matte stage ran, matte stability and empty-matte gates
 (``matte_stability``, ``matte_empty``), and when the skin stage retouched a piece, the skin limits (``skin_change_mean``,
 ``skin_texture``, ``skin_shimmer``, ``skin_outside``). Writes out/qa.json and a contact sheet.
@@ -154,6 +155,8 @@ def qa(ctx: Ctx) -> None:
     g["frame_count"] = got == want
     scan = read_artifact(ctx.w("scan.json"), "scan") if ctx.w("scan.json").exists() else {"review": []}
     g["scan_clean"] = not scan.get("review")
+    if scan.get("redacted"):  # on-screen hits the render blurred: listed with what they were, masked, never the text
+        info["redactions"] = scan["redacted"][:50]
     cj = read_artifact(ctx.w("captions.json"), "captions") if ctx.w("captions.json").exists() else {"lint": []}
     info["caption_lint"] = cj.get("lint", [])[:20]
     info["caption_placement_warnings"] = (cj.get("placement") or {}).get("warnings", [])[:20]

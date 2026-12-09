@@ -154,6 +154,16 @@ SPEC: dict[str, dict[str, tuple]] = {
         "pii": (B, "Look for e-mail addresses, phone numbers and card numbers.", {}),
         "words": (L, "Extra words or phrases that must not be published (regexes, case-insensitive).", {"items": {"type": S}}),
         "ocr": (B, "Also OCR kept frames (needs the rushes[ocr] extra).", {}),
+        "redact": (
+            B,
+            "Blur a secret or personal datum found on screen (OCR) in the render instead of failing the run.",
+            {},
+        ),
+        "redact_pad": (
+            F,
+            "Margin added around a blurred on-screen hit, as a share of the frame.",
+            {"minimum": 0, "maximum": 0.2},
+        ),
         "on_hit": (
             S,
             "fail = stop before render; warn = report and continue; cut = drop the sentence and continue.",

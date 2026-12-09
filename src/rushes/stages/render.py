@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .. import mezzanine
 from .. import overlays as overlays_mod
+from .. import redact as redact_mod
 from ..artifacts import read_artifact, write_artifact
 from ..contract import RushesError
 from ..hardware import ENCODERS, EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt, pick_encoder
@@ -43,7 +44,7 @@ def load_overlays(ctx: Ctx) -> list[dict]:
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json"]
+    fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "redact.json"]
     if mezzanine_writer(ctx):  # keyed on the writer's manifest, never on what happens to sit in work/mezz
         fixed.append(mezzanine.MANIFEST)
     clips = []
@@ -54,7 +55,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     bumpers = [Path(v).expanduser() for v in (ctx.p("render.intro"), ctx.p("render.outro")) if v]
     return (
         [ctx.w(f) for f in fixed] + overlays_mod.files(ctx) + clips + bumpers + [ctx.take / "edits.json"]
-    )  # redact (V10) reads edits.json
+    )  # edits.json: redaction boxes are scan's (redact.json), keyed above
 
 
 def _delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
@@ -141,7 +142,10 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
     rd = ctx.w(RENDER_DIR)
     for old in [*rd.glob("window_*"), *rd.glob("intro*"), *rd.glob("outro*"), *rd.glob("joined*"), *rd.glob("audio*")]:
         old.unlink()
-    windows = split_windows(float(edl["runtime"]), fps, overlays)
+    sources.src_size = (int(ing.get("width") or 0), int(ing.get("height") or 0))
+    blur = redact_mod.as_windows(redact_mod.load(ctx), *sources.src_size)
+    sources.redact = {str(o["id"]): o for o in blur}
+    windows = split_windows(float(edl["runtime"]), fps, [*overlays, *blur])
     windows = limit_runs(windows, [p.f0 for p in pieces], fps, int(MAX_RUNS))  # bounded decoders per window
     edit_frames = sum(w.frames for w in windows)
     parts: list[tuple[Path, int]] = []
@@ -254,7 +258,13 @@ def render(ctx: Ctx) -> None:
     ass = ctx.w("captions.ass") if burn else None
     writer = mezzanine_writer(ctx)
     colour = output_colour(video_stream(probe(ing["main"])))
-    fast = writer is None and not load_overlays(ctx) and not _bumpers(ctx) and in_source_order(edl["pieces"])
+    fast = (
+        writer is None
+        and not load_overlays(ctx)
+        and not redact_mod.load(ctx)
+        and not _bumpers(ctx)
+        and in_source_order(edl["pieces"])
+    )
     rd = ctx.w(RENDER_DIR)
     try:
         info = fast_path(ctx, ing, edl, plan, ass, colour) if fast else window_path(ctx, ing, edl, plan, ass, writer, colour)
