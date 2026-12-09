@@ -111,6 +111,43 @@ def test_ocr_hit_still_fails_with_redact_off(ocr_ctx):
         scan_mod.scan(ocr_ctx)
 
 
+class TimedOCR(FakeOCR):
+    """The key is on screen only for source seconds [on, off): the sample time is read from the frame's file name."""
+
+    def __init__(self, on: float, off: float):
+        self.on, self.off = on, off
+
+    def __call__(self, path: str):
+        t = float(Path(path).stem.split("_")[1])
+        return (
+            super().__call__(path)
+            if self.on <= t < self.off
+            else SimpleNamespace(txts=["Settings"], boxes=[[[0, 0], [50, 0], [50, 20], [0, 20]]])
+        )
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_text_appearing_between_samples_is_covered(ctx_factory, monkeypatch, tmp_path):
+    """Samples at 0.5, 3.5, 6.5, 9.5 s; the key shows from 1.0 to 6.0 s, so only the 3.5 s sample sees it. The blur
+    must still cover all of 1.0-6.0: a hit stands until the neighbouring samples, which did not see it."""
+    ctx = ctx_factory(**{"scan.ocr": True, "scan.secrets": True, "scan.pii": True, "scan.redact": True, "scan.redact_pad": 0.0})
+    src = tmp_path / "main.mkv"
+    ff("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=10", "-c:v", "ffv1", src)
+    make_scan_inputs(ctx, src=str(src), pieces=((0.0, 10.0),))
+    monkeypatch.setattr(scan_mod, "_ocr_engine", lambda: TimedOCR(1.0, 6.0))
+    scan_mod.scan(ctx)
+    boxes = read_artifact(ctx.w("redact.json"), "redact")["boxes"]
+    assert boxes
+    assert min(b["t0"] for b in boxes) <= 1.0 and max(b["t1"] for b in boxes) >= 6.0
+    # the windows leave no gap inside 1.0-6.0
+    ws = sorted((b["t0"], b["t1"]) for b in boxes)
+    reach = ws[0][1]
+    for a, b in ws[1:]:
+        assert a <= reach or a >= 6.0
+        reach = max(reach, b)
+    assert read_artifact(ctx.w("scan.json"), "scan")["review"] == []
+
+
 def test_hit_spanning_a_cut_is_split_per_piece():
     ps = frame_pieces([(1.0, 4.0), (6.0, 8.0)], 30.0)
     assert R.to_output_windows(ps, 3.5, 6.5) == [(2.5, 3.0), (3.0, 3.5)]
