@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Web UI (`ui/`, ADR 0017): a Svelte 5 app served by `rushes serve`. The take list shows multi-file takes with each source's role. The run view follows a live run: a pipeline stepper, the live frame with caption words, a progress ring with ETA, the device, the gates, and a timeline with the waveform and cut points; you can pause, resume, cancel or re-run a stage. The review view has a player, decisions synced to the playhead (approve, reject, undo/redo), notes at the playhead, Cut / Look / Package sign-off, a before/after wipe, a direction box, look sliders, caption nudges, and cut and box editing recorded as proposed changes. An always-visible Agent panel and an autonomy dial sit alongside. Dark theme with WCAG AA contrast tested. A mock server (`ui/mock/`) drives Vitest and Playwright tests. CI checks the licences of the JS production dependencies (`scripts/licence_check_js.mjs`).
 - Progress events (`rushes.event/1`, `rushes.events`): `rushes run` emits run_start, per stage start / progress (fraction, piece, frames, fps, ETA) / preview / gate and exactly one done (cache hit, miss or skip) or error, then run_end, to `work/events.ndjson` on every run and, with `--events -|fd:N|PATH`, to stdout (envelope as the last line, compact), a file descriptor or a file. Schema in `src/rushes/data/schema/event.schema.json` and `rushes contract --json` (`events`); stages report through `ctx.events`; docs in `docs/reference/events.md`.
 
 ## [0.2.0] - 2026-12-09
