@@ -595,7 +595,11 @@ def test_cut_fingerprint_leaves_out_the_review_pack():
 
     mods = fingerprint_modules("rushes.stages.cut")
     assert "rushes.review_pack" not in mods and "rushes.decision_id" in mods
-    assert len(mods) == 27  # 25 on main before W1, + rushes.trims and rushes.decision_id
+    # 28 on main ec2dbe3 (26 + rushes.trims + rushes.decision_id); 34 when trims imported the review pack
+    assert len(mods) <= 30
+    import rushes.decision_id as leaf
+
+    assert "from ." not in Path(leaf.__file__).read_text()  # a leaf: standard library only
 
 
 def test_pf5_profiles_remove_fillers_and_false_starts():
