@@ -268,6 +268,7 @@ def render_draft(dctx: Ctx) -> dict:
         shutil.rmtree(dctx.w(RENDER_DIR), ignore_errors=True)
     got = count_frames(dst)
     if got != info["frames"]:
+        dst.unlink(missing_ok=True)  # a proxy that fails its frame gate is not left behind
         raise StageFailed(f"draft has {got} frames; the edit needs exactly {info['frames']}", kind="gate_failed")
     vs = video_stream(probe(dst))
     return {
@@ -302,7 +303,8 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
     cpu: dict[str, float] = {}
     c0 = cpu_seconds()
     with RunLock(ctx.outdir):
-        (dctx.outdir / VIDEO).unlink(missing_ok=True)  # a failed draft leaves no older proxy behind as if current
+        for stale in (VIDEO, RECORD):  # a failed draft leaves no older proxy (or its record) behind as if current
+            (dctx.outdir / stale).unlink(missing_ok=True)
         t, c = time.perf_counter(), cpu_seconds()
         ok = _run(sctx, None, None, force, list(SHARED_STAGES))
         ctx.failed = sctx.failed
@@ -311,16 +313,20 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
         timings["shared"], cpu["shared"] = round(time.perf_counter() - t, 2), round(cpu_seconds() - c, 2)
         with RunLock(dctx.outdir):
             t = time.perf_counter()
+            ctx.failed = "draft:seed"
             seed(sctx, dctx)
             if not _run(dctx, None, None, force, ["picture", "camoverlay"]):
                 _raise_failed(dctx, dctx.failed, ctx)
             full_size = (int(ctx.p("render.width")), int(ctx.p("render.height")))
+            ctx.failed = "draft:graphics"  # a failure below is reported under this name (the envelope's stage)
             placeholders = place_placeholders(dctx, full_size)
             if not _run(dctx, None, None, force, ["captions"]):
                 _raise_failed(dctx, dctx.failed, ctx)
             timings["subtree"] = round(time.perf_counter() - t, 2)
             t = time.perf_counter()
+            ctx.failed = "draft:render"
             video = render_draft(dctx)
+            ctx.failed = None
             timings["render"] = round(time.perf_counter() - t, 2)
     timings["total"], cpu["total"] = round(time.perf_counter() - t0, 2), round(cpu_seconds() - c0, 2)
     rec = {
@@ -349,4 +355,5 @@ def _raise_failed(c: Ctx, name: str | None, parent: Ctx | None = None) -> None:
         parent.failed = f"draft:{name}"
     kind = st.get("kind") if st.get("kind") in ERROR_KINDS else "stage_failed"
     where = "work/draft/state.json" if parent is not None else "state.json"
-    raise RushesError(kind, f"{name} failed: {st.get('error') or f'see {where}'}", fix=st.get("fix") or "", stage=name)
+    stage = f"draft:{name}" if parent is not None else name
+    raise RushesError(kind, f"{name} failed: {st.get('error') or f'see {where}'}", fix=st.get("fix") or "", stage=stage)

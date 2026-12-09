@@ -218,4 +218,47 @@ def test_draft_failure_is_an_envelope_and_leaves_no_proxy(sample_run, capsys):
     env = json.loads(capsys.readouterr().out)
     assert rc == 1 and not env["ok"] and env["error"]["stage"] == "scan" and env["error"]["fix"]
     assert not proxy.exists()  # no older proxy stays behind as if it were current
+    assert not (proxy.parent / "draft.json").exists()  # nor its record
     assert _snap(sample_run.out / "out") == out_before
+
+
+def _fail_args(sample_run) -> tuple[str, list[str]]:
+    return str(sample_run.take), [
+        "--hardware",
+        "cpu",
+        *(a for s in SAMPLE_SET for a in ("--set", s)),
+        "--out",
+        str(sample_run.out),
+    ]
+
+
+@e2e
+@pytest.mark.parametrize(("target", "stage"), [("render_draft", "draft:render"), ("place_placeholders", "draft:graphics")])
+def test_draft_step_failure_names_the_step(sample_run, capsys, monkeypatch, target, stage):
+    import rushes.draft as D
+    from rushes.pipeline import StageFailed
+
+    take, args = _fail_args(sample_run)
+    assert main(["draft", take, *args, "--json"]) == 0
+    proxy = Path(json.loads(capsys.readouterr().out)["data"]["draft"])
+
+    def boom(*a, **k):
+        raise StageFailed("planted failure", fix="planted fix")
+
+    monkeypatch.setattr(D, target, boom)
+    assert main(["draft", take, *args, "--json"]) == 1
+    env = json.loads(capsys.readouterr().out)
+    assert env["error"]["stage"] == stage and env["error"]["fix"] == "planted fix"
+    assert not proxy.exists() and not (proxy.parent / "draft.json").exists()
+
+
+@e2e
+def test_draft_frame_count_gate_removes_the_proxy(sample_run, capsys, monkeypatch):
+    import rushes.draft as D
+
+    take, args = _fail_args(sample_run)
+    monkeypatch.setattr(D, "count_frames", lambda p: 1)  # the encode "lost" frames
+    assert main(["draft", take, *args, "--json"]) == 1
+    env = json.loads(capsys.readouterr().out)
+    assert env["error"]["kind"] == "gate_failed" and env["error"]["stage"] == "draft:render"
+    assert not (draft_dir(_ctx(sample_run.take, sample_run.out)) / "draft.mp4").exists()
