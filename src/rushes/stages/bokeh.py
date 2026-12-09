@@ -1,0 +1,535 @@
+"""bokeh: clean-plate layered background blur with edge decontamination (DESIGN 10.8, ADR 0009, ADR 0010).
+
+Per kept piece of the ``main`` rush that has a subject matte, at the **output rate** on the grid render cuts on (as
+matte and skin). The base picture is ``work/skin/<piece>.mkv`` when skin retouched that piece, else the rush itself
+(`range_cache.piece_range(p, out_fps, out_fps, offset)` through `media.cfr_filter`), so the retouch is never lost.
+The base is decoded as its stored YUV planes (`rushes.picture.yuv`), never through an ffmpeg RGB round trip.
+
+1. **Plate** (`rushes.picture.plate`): up to `PLATE_SAMPLES` frames spread over the piece, at most `WORK_WIDTH` px
+   wide, give one clean plate (temporal median where the subject moved, push-pull fill elsewhere). A piece whose
+   camera moves (analyze activity) gets no shared plate: each frame's hole is push-pull filled from that frame.
+2. **Depth** (``depth.engine``, the ``depth`` port): ``depth/flat`` (default) blurs the whole plate at one strength;
+   ``depth/vda-small`` gives relative disparity, turned into per-pixel defocus behind the subject's plane, with objects
+   nearer than the subject by ``bokeh.keep_sharp`` of the span left sharp (`rushes.picture.bokeh.defocus`).
+3. **Blur** each frame's background (the frame outside the subject's hole, the plate inside it) in linear light with
+   disc kernels (`layered_blur`); the largest disc's diameter is ``bokeh.strength`` x 2.5 % of the frame width.
+4. **Composite** at full size with edge decontamination (`composite`), camera grain re-added where the blur removed
+   it (``bokeh.grain``; luma noise measured on flat background, seeded per source frame so a re-run is identical),
+   optional gentle face sharpen (``bokeh.face_sharpen``, default 0; never a model, ADR 0010).
+5. **Splice and encode**: the result goes back to the base's YUV layout and every stored sample of a pixel whose alpha
+   is exactly 1 is copied from the base (`rushes.picture.yuv.splice`) before the lossless encode, so the subject is
+   bit-exact the base's (outside the face-sharpen ellipse, when that is on).
+
+Writes ``work/bokeh/<piece>.mkv`` (exactly ``piece.frames`` frames at ``out_fps``) and, as the last pixel stage, the
+mezzanine through `rushes.mezzanine.write_piece` / `skip_piece` / `write_manifest`; ``work/bokeh.json``
+(``rushes.bokeh/1``) holds per piece the measurements the qa gates read (`bokeh_gates`): ``halo`` vs ``halo_source``
+(`rushes.picture.halo.halo_score` of the composite and of the source on the same alpha, every `HALO_EVERY` frames),
+``plate_flicker`` vs ``source_flicker`` (mean absolute frame difference of the blurred background and of the source
+over background pixels of static-camera frame pairs, at working size) and ``subject_changed`` (stored samples of
+alpha-1 pixels that differ from the base, counted on the **delivered file**).
+
+Pass-through with a recorded reason, never a failure (review focus 2): pieces without a matte (matte off, a matte for
+a separate camera rush, or a piece the matte skipped: no face, outside the rush) and pieces outside the rush. A
+passed-through piece that skin retouched still reaches the mezzanine: its skin file is delivered as it is.
+Off by default (``bokeh.enabled = false``): then only an empty record is written.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+from .. import mezzanine
+from ..artifacts import read_artifact, write_artifact
+from ..cache import hashes_memo, rush_hash
+from ..engines.depth import DepthReq, read_depth, release_models
+from ..engines.matte import PREROLL_S, TAIL_CLONE, read_alpha
+from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
+from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
+from ..picture.bokeh import composite, defocus, grain_sigma, layered_blur, sharpen_face
+from ..picture.halo import halo_score
+from ..picture.plate import clean_plate, edge_background, fill_background, grow_for, hole_mask, resize
+from ..picture.yuv import Layout, join_planes, layout, planar_fmt, rgb_to_yuv, splice, split_planes, yuv_to_rgb
+from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, stage, writes_mezzanine
+from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
+from ..timeline import load_pieces, output_fps
+from ..util import log
+from .matte import _coverage, _frame_flags, _has_face, rush_frames
+
+DIR = "bokeh"
+ALGO = "bokeh/1"  # bump when the plate, blur, composite or splice changes the pixels (range cache key)
+WORK_WIDTH = 960  # plate, depth, blur and the flicker measurements at most this wide (the blur hides the resolution)
+PLATE_SAMPLES = 48  # frames spread over a piece that build its clean plate
+MAX_COC_SHARE = 0.025  # the largest blur disc's diameter at strength 1, as a share of the frame width
+STATIC_SHARE = 0.5  # a piece shares one clean plate when at least this share of its frames is static-camera
+GRAIN_SAMPLES = 5  # frames whose noise is measured (median)
+HALO_EVERY = 5  # the halo score is measured on every 5th frame (full size)
+# qa gates (DESIGN 10.8): the composite's halo score may exceed the source's on the same alpha by at most HALO_MARGIN
+# (0..1 scale of picture.halo); the blurred background may not flicker more than the source's background (plus
+# FLICKER_EPS, rounding); no alpha-1 sample may differ from the base.
+HALO_MARGIN = 0.05
+FLICKER_EPS = 0.05 / 255
+
+
+def _inputs(ctx: Ctx) -> list[Path]:
+    paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json", "matte.json", "skin.json")]
+    try:
+        ing = json.loads(ctx.w("ingest.json").read_text())
+    except (OSError, ValueError):
+        return paths
+    return paths + ([Path(ing["main"])] if ing.get("main") and Path(ing["main"]).is_file() else [])
+
+
+def _sha(path: Path) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _link(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+# ------------------------------------------------------------------------------------------------- io
+def _planes(path: Path, f0: int, f1: int, fps: float, lay: Layout, size: tuple[int, int]):  # noqa: ANN202
+    """Stored YUV planes of frames ``[f0, f1)`` of ``path`` conformed to ``fps`` (render's grid, as
+    `engines.matte.decode_range`), in ``lay``'s pixel format (no conversion when the file already is)."""
+    w, h = size
+    ss = max(0.0, f0 / fps - PREROLL_S)
+    seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
+    vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
+    vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS"
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf]
+    cmd += ["-fps_mode", "passthrough", "-frames:v", str(f1 - f0), "-f", "rawvideo", "-pix_fmt", lay.pix_fmt, "-"]
+    n = lay.frame_bytes(w, h)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None
+    try:
+        while True:
+            buf = proc.stdout.read(n)
+            if len(buf) < n:
+                break
+            yield split_planes(buf, lay, w, h)
+    finally:
+        proc.stdout.close()
+        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+        if proc.poll() is None:
+            proc.kill()
+        if proc.wait() not in (0, -9) and err:
+            log(f"bokeh: decode of {path.name}: {err.strip()[-300:]}")
+
+
+def _encoder(dst: Path, size: tuple[int, int], fps: float, colour, lay: Layout, out_pix: str, kind: str) -> subprocess.Popen:  # noqa: ANN001
+    w, h = size
+    r = fps_rational(fps)
+    enc = mezzanine_encoder(kind, out_pix)
+    tags = ["-colorspace", colour.space, "-color_primaries", colour.primaries, "-color_trc", colour.trc]
+    tags += ["-color_range", colour.src_range]
+    # the raw input carries the same tags as the output, so ffmpeg inserts no range or matrix conversion
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", lay.pix_fmt, "-s", f"{w}x{h}", *tags]
+    cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-", *enc.cargs]
+    if (enc.pix_fmt or out_pix) != lay.pix_fmt:
+        cmd += ["-pix_fmt", enc.pix_fmt or out_pix]
+    cmd += [*tags, "-an", str(dst)]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+# ------------------------------------------------------------------------------------------------- one piece
+def _face_mask(box: list | None, size: tuple[int, int]) -> np.ndarray | None:
+    """A feathered ellipse on a normalised face box [x, y, w, h] (the analyze track), or None without a box."""
+    if not box:
+        return None
+    from scipy import ndimage as ndi  # noqa: PLC0415
+
+    W, H = size
+    x, y, bw, bh = box[0] * W, box[1] * H, box[2] * W, box[3] * H
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    e = ((xx - (x + bw / 2)) / (0.55 * bw)) ** 2 + ((yy - (y + 0.45 * bh)) / (0.65 * bh)) ** 2 <= 1.0
+    return np.clip(ndi.gaussian_filter(e.astype(np.float32), max(1.0, 0.08 * bw)), 0.0, 1.0)
+
+
+def _nearest_box(track: dict | None, t: float) -> list | None:
+    faces = (track or {}).get("faces") or []
+    if not faces:
+        return None
+    return min(faces, key=lambda s: abs(float(s["t"]) - t)).get("box")
+
+
+class _Flicker:
+    """Mean absolute frame difference over background pixels of static-camera frame pairs (0..1 units)."""
+
+    def __init__(self) -> None:
+        self.total = 0.0
+        self.n = 0
+        self.prev: np.ndarray | None = None
+
+    def add(self, img: np.ndarray, bg: np.ndarray, static: bool) -> None:
+        if self.prev is not None and static and bg.any():
+            self.total += float(np.abs(img - self.prev)[bg].mean())
+            self.n += 1
+        self.prev = img
+
+    def value(self) -> float | None:
+        return round(self.total / self.n, 7) if self.n else None
+
+
+def _bokeh_piece(
+    base: Path, b0: int, frames: int, fps: float, alpha: Path, depth: Path | None, dst: Path, p: dict, fmt: dict, ctx_info: dict
+) -> dict:
+    """Blur one piece's background into ``dst``; returns its record (the measurements)."""
+    size, colour, lay, out_pix, kind = fmt["size"], fmt["colour"], fmt["lay"], fmt["out_pix"], fmt["kind"]
+    W, H = size
+    work = (min(W, WORK_WIDTH), max(2, round(min(W, WORK_WIDTH) * H / W)))
+    grow = grow_for(work[0])
+    static, track, s0, t0 = ctx_info["static"], ctx_info["track"], ctx_info["s0"], ctx_info["t0"]
+    picks = set(np.linspace(0, frames - 1, min(frames, PLATE_SAMPLES)).round().astype(int).tolist())
+    gpicks = set(np.linspace(0, frames - 1, min(frames, GRAIN_SAMPLES)).round().astype(int).tolist())
+    rgb_of = lambda pl: yuv_to_rgb(*pl, colour.matrix, colour.src_range, lay)  # noqa: E731
+
+    # pass 1: plate samples, grain, the source's background flicker
+    samples, sample_a, sigmas = [], [], []
+    src_flicker = _Flicker()
+    prev = None
+    for i, (pl, a) in enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha))):
+        rgb = rgb_of(pl)
+        small, a_s = resize(rgb, work), resize(a, work)
+        if i in picks:
+            samples.append(small)
+            sample_a.append(a_s)
+        if i in gpicks and p["grain"]:
+            pair = prev is not None and i < len(static) and static[i] and static[i - 1]
+            sigmas.append(grain_sigma(rgb * 255.0, a, prev * 255.0 if pair else None))
+        prev = rgb if p["grain"] and (i + 1) in gpicks else None
+        src_flicker.add(small, ~hole_mask(a_s, grow), bool(static[i]) if i < len(static) else True)
+    still = sum(1 for s in static[:frames] if s) >= STATIC_SHARE * frames
+    plate = clean_plate(samples, sample_a, grow) if still and samples else None
+    del samples, sample_a
+    sigma = float(np.median(sigmas)) if sigmas else 0.0
+    max_coc = p["strength"] * MAX_COC_SHARE * work[0] / 2.0  # radius at working size
+
+    # pass 2: blur, composite, splice, encode
+    tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
+    proc = _encoder(tmp, size, fps, colour, lay, out_pix, kind)
+    assert proc.stdin is not None
+    plate_flicker = _Flicker()
+    halos: list[float] = []
+    halos_src: list[float] = []
+    focus = None
+    n = 0
+    maps = read_depth(depth) if depth is not None else None
+    try:
+        for i, (pl, a) in enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha))):
+            rgb = rgb_of(pl)
+            small, a_s = resize(rgb, work), resize(a, work)
+            t = near = None
+            if maps is not None:
+                d = next(maps, None)
+                if d is None:
+                    raise StageFailed(f"bokeh: the depth map of {dst.stem} ends at frame {i}; the piece has {frames}")
+                t, near, focus = defocus(resize(d, work), a_s, p["keep_sharp"], focus)
+            subject = a_s if near is None else np.maximum(a_s, near)
+            bg = fill_background(small, subject, plate, grow)
+            blurred = layered_blur(bg, t, max_coc)
+            plate_flicker.add(blurred, ~hole_mask(a_s, grow), bool(static[i]) if i < len(static) else True)
+            out_bg = resize(blurred, size)
+            if near is not None and (near > 0).any():
+                sw = resize(near, size)[..., None]
+                out_bg = sw * rgb + (1.0 - sw) * out_bg
+            else:
+                sw = None
+            if sigma > 0.0:
+                rng = np.random.default_rng([s0 + i, 7])
+                g = rng.normal(0.0, sigma / 255.0, (H, W)).astype(np.float32)
+                out_bg = out_bg + (g if sw is None else g * (1.0 - sw[..., 0]))[..., None]
+            out = composite(rgb, a, out_bg, edge_background(rgb, a, resize(bg, size)))
+            keep = a >= 1.0
+            if p["face_sharpen"] > 0:
+                m = _face_mask(_nearest_box(track, t0 + i / fps), size)
+                if m is not None:
+                    out = sharpen_face(out, m, p["face_sharpen"])
+                    keep &= m <= 0
+            out = np.clip(out, 0.0, 1.0)
+            planes = splice(rgb_to_yuv(out, colour.matrix, colour.src_range, lay), pl, keep, lay)
+            if i % HALO_EVERY == 0:
+                from ..picture.skin import luma  # noqa: PLC0415
+
+                ho, hs = halo_score(a, luma(out * 255.0) / 255.0), halo_score(a, luma(rgb * 255.0) / 255.0)
+                if ho is not None and hs is not None:
+                    halos.append(ho)
+                    halos_src.append(hs)
+            try:
+                proc.stdin.write(join_planes(*planes))
+            except BrokenPipeError:
+                break
+            n += 1
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        tmp.unlink(missing_ok=True)
+        raise
+    proc.stdin.close()
+    err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+    if proc.wait() != 0:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"bokeh: encoding {dst.name} failed: {err.strip()[-400:]}")
+    if n != frames:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"bokeh: piece {dst.stem} decoded {n} frames; the piece has {frames}", kind="gate_failed")
+    os.replace(tmp, dst)
+    changed = _subject_changed(dst, base, b0, frames, fps, alpha, fmt, p, track, t0)
+    return {
+        "plate": "median" if plate is not None else "fill",
+        "grain_sigma": round(sigma, 4),
+        "halo": round(float(np.mean(halos)), 5) if halos else None,
+        "halo_source": round(float(np.mean(halos_src)), 5) if halos_src else None,
+        "plate_flicker": plate_flicker.value(),
+        "source_flicker": src_flicker.value(),
+        "subject_changed": changed,
+    }
+
+
+def _subject_changed(
+    dst: Path, base: Path, b0: int, frames: int, fps: float, alpha: Path, fmt: dict, p: dict, track, t0: float
+) -> int:  # noqa: ANN001
+    """Stored samples of alpha-1 pixels (outside the face-sharpen ellipse) that differ between the **written** file and
+    the base: luma per pixel, chroma per block holding one. 0 means the subject is bit-exact."""
+    lay, size = fmt["lay"], fmt["size"]
+    if fmt["kind"] != "ffv1":
+        return 0  # ProRes is near-lossless by design: the splice cannot survive it, so nothing is promised
+    out = _planes(dst, 0, frames, fps, lay, size)
+    src = _planes(base, b0, b0 + frames, fps, lay, size)
+    changed = 0
+    for i, (po, pb, a) in enumerate(zip(out, src, read_alpha(alpha, raw=True))):
+        keep = a == 65535
+        if p["face_sharpen"] > 0:
+            m = _face_mask(_nearest_box(track, t0 + i / fps), size)
+            if m is not None:
+                keep &= m <= 0
+        if not keep.any():
+            continue
+        exp = splice(po, pb, keep, lay)
+        changed += sum(int(np.count_nonzero(x != y)) for x, y in zip(po, exp))
+    return changed
+
+
+# ------------------------------------------------------------------------------------------------- gates
+def bokeh_gates(doc: dict) -> tuple[dict[str, bool], dict]:
+    """qa gates on ``bokeh.json`` for every blurred piece: ``bokeh_halo`` (halo score at most `HALO_MARGIN` over the
+    source's on the same alpha; passes where nothing was measurable), ``bokeh_plate_flicker`` (the blurred background
+    flickers no more than the source's, plus `FLICKER_EPS`) and ``bokeh_subject`` (no alpha-1 sample changed in the
+    delivered file). No gates when no piece was blurred."""
+    done = {k: p for k, p in (doc.get("pieces") or {}).items() if not p.get("skipped")}
+    if not done:
+        return {}, {}
+
+    def halo_ok(p: dict) -> bool:
+        return p.get("halo") is None or p.get("halo_source") is None or p["halo"] <= p["halo_source"] + HALO_MARGIN
+
+    def flicker_ok(p: dict) -> bool:
+        a, b = p.get("plate_flicker"), p.get("source_flicker")
+        return a is None or b is None or a <= b + FLICKER_EPS
+
+    def subject_ok(p: dict) -> bool:
+        return int(p.get("subject_changed") or 0) == 0
+
+    checks = {"bokeh_halo": halo_ok, "bokeh_plate_flicker": flicker_ok, "bokeh_subject": subject_ok}
+    gates = {g: all(ok(p) for p in done.values()) for g, ok in checks.items()}
+    failing = sorted(k for k, p in done.items() if not all(ok(p) for ok in checks.values()))
+    excess = [
+        p["halo"] - p["halo_source"] for p in done.values() if p.get("halo") is not None and p.get("halo_source") is not None
+    ]
+    info = {
+        "bokeh": {
+            "pieces": len(done),
+            "worst_halo_excess": round(max(excess), 5) if excess else None,
+            "worst_plate_flicker": max((p.get("plate_flicker") or 0.0) for p in done.values()),
+            "limits": {"halo_margin": HALO_MARGIN, "flicker_eps": FLICKER_EPS},
+            "failing": failing,
+        }
+    }
+    return gates, info
+
+
+# ------------------------------------------------------------------------------------------------- the stage
+def _skin_piece(ctx: Ctx, skin_doc: dict | None, key: str) -> Path | None:
+    """work/skin/<piece>.mkv when skin retouched this piece (skin on, the piece not skipped, the file there)."""
+    if not skin_doc or skin_doc.get("reason") or not ctx.p("skin.enabled", False):
+        return None
+    rec = (skin_doc.get("pieces") or {}).get(key)
+    f = ctx.w("skin") / f"{key}.mkv"
+    return f if rec and not rec.get("skipped") and f.is_file() else None
+
+
+def _matte_reason(matte_doc: dict | None) -> str | None:
+    if matte_doc is None:
+        return "no subject matte (work/matte.json is missing: turn matte.enabled on)"
+    if matte_doc.get("reason"):
+        return f"no subject matte ({matte_doc['reason']})"
+    if matte_doc.get("role") != "main":
+        return f"the matte is of the {matte_doc.get('role')} rush, not the main picture (a camera overlay blurs its own)"
+    return None
+
+
+@stage(
+    "bokeh",
+    reads=[
+        *("bokeh", "depth", *MEZZANINE_KEYS, "render.mezzanine", "cache.range_max_gb"),
+        *("plugins.allow", "hardware.accel", "hardware.remote", "hardware.remote_families"),
+    ],
+    inputs=_inputs,
+    outputs=["work/bokeh.json"],
+    tool="ffmpeg",
+    engine="depth",
+)
+def bokeh(ctx: Ctx) -> None:
+    """Clean-plate layered background blur per kept piece with a subject matte, composited with edge decontamination."""
+    out_dir = ctx.w(DIR)
+    if not ctx.p("bokeh.enabled", False):
+        shutil.rmtree(out_dir, ignore_errors=True)
+        write_artifact(ctx.w("bokeh.json"), "bokeh", {"rush": None, "reason": "bokeh.enabled = false", "pieces": {}})
+        log("bokeh: disabled (bokeh.enabled = false)")
+        return
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    placed = load_pieces(ctx, "main")
+    rush_path, offset = (placed[0][1], placed[0][2]) if placed else (Path(ing["main"]), 0.0)
+    vs = video_stream(probe(rush_path))
+    if vs is None:
+        raise StageFailed(f"bokeh: {rush_path.name} has no video stream", fix="check the camera file; re-run ingest")
+    out_fps = output_fps(edl, ing)
+    n_rush = rush_frames(rush_path, out_fps)
+    analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
+    track = ((analysis or {}).get("rushes") or {}).get("main")
+    matte_doc = read_artifact(ctx.w("matte.json"), "matte") if ctx.w("matte.json").exists() else None
+    skin_doc = read_artifact(ctx.w("skin.json"), "skin") if ctx.w("skin.json").exists() else None
+    from ..engines.face import display_size  # noqa: PLC0415
+
+    out_pix = mezzanine_pix_fmt(vs.get("pix_fmt"))
+    fmt = {
+        "size": display_size(rush_path),
+        "colour": output_colour(vs),
+        "lay": layout(planar_fmt(out_pix)),
+        "out_pix": out_pix,
+        "kind": str(ctx.p("render.mezzanine", "ffv1") or "ffv1"),
+    }
+    params = {
+        "strength": float(ctx.p("bokeh.strength", 0.8)),
+        "keep_sharp": float(ctx.p("bokeh.keep_sharp", 0.1)),
+        "grain": bool(ctx.p("bokeh.grain", True)),
+        "face_sharpen": float(ctx.p("bokeh.face_sharpen", 0.0)),
+    }
+    writer = writes_mezzanine(ctx, "bokeh")
+    global_reason = _matte_reason(matte_doc)
+    if global_reason:
+        log(f"bokeh: {global_reason}; every piece passes through")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cap = ctx.p("cache.range_max_gb")
+    cache = RangeCache(default_root(), DEFAULT_MAX_GB if cap is None else float(cap))
+    recs: dict[str, dict] = {}
+    mezz: dict[str, dict] = {}
+    bound = None
+    rhash = None
+    try:
+        for k, (p, _, _) in enumerate(placed):
+            key = mezzanine.piece_name(k)
+            raw0 = round((p.src0 + offset) * out_fps)
+            s0, s1 = piece_range(p, out_fps, out_fps, offset=offset)
+            dst = out_dir / f"{key}.mkv"
+            skin_file = _skin_piece(ctx, skin_doc, key)
+            reason = global_reason
+            if reason is None:
+                reason = _coverage(p, raw0, n_rush, "main", out_fps) if p.frames > 0 else "empty piece"
+            if reason is None and _has_face(track, p.src0, p.src1) is False:
+                reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
+            mrec = ((matte_doc or {}).get("pieces") or {}).get(key)
+            alpha = ctx.w("matte") / f"{key}.mkv"
+            if reason is None:
+                if mrec is None:
+                    reason = "no matte for this piece (re-run matte)"
+                elif mrec.get("skipped"):
+                    reason = f"no matte for this piece: {mrec['skipped']}"
+                elif not alpha.is_file() or int(mrec.get("frames", -1)) != p.frames:
+                    raise StageFailed(
+                        f"bokeh: the matte of piece {key} is missing or stale (work/matte/{key}.mkv)",
+                        fix="re-run the matte stage: rushes run <take> --from matte --force",
+                    )
+            if reason:
+                dst.unlink(missing_ok=True)
+                recs[key] = {"frames": p.frames, "src": [s0, s1], "skipped": reason}
+                if writer and skin_file is not None:
+                    material = {"passthrough": "skin", "skin": _sha(skin_file)}
+                    mezz[key] = mezzanine.write_piece(ctx, k, skin_file, p.frames, out_fps, material) | {"passthrough": "skin"}
+                elif writer:
+                    mezz[key] = mezzanine.skip_piece(p.frames, reason)
+                log(f"bokeh: piece {key} passed through ({reason}){' with the skin retouch' if skin_file else ''}")
+                continue
+            if bound is None:
+                bound = ctx.engines.select("depth")
+                rhash = rush_hash(rush_path, hashes_memo(ctx.outdir))
+            dres = bound.run(DepthReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps), ctx)
+            if int(dres.frames) != p.frames:
+                raise StageFailed(f"bokeh: depth of piece {key} has {dres.frames} frames; the piece has {p.frames}")
+            depth = Path(dres.depth) if dres.depth is not None else None
+            base, b0 = (skin_file, 0) if skin_file is not None else (rush_path, s0)
+            material = {
+                "algo": ALGO,
+                **params,
+                "fps": str(fps_rational(out_fps)),
+                "base": _sha(skin_file) if skin_file is not None else [rhash, s0, s1],
+                "alpha": _sha(alpha),
+                "depth": [bound.manifest.id, _sha(depth) if depth is not None else None],
+                **{k_: str(v) for k_, v in fmt.items()},
+            }
+            ckey = cache.key(rhash or "", s0, s1, ALGO, material, engine="bokeh")
+            hit = cache.get(ckey)
+            meta = (cache.record(ckey) or {}).get("meta") if hit else None
+            rec = {"frames": p.frames, "src": [s0, s1], "base": "skin" if skin_file else "source"}
+            rec |= {"depth": bound.manifest.id, "backend": bound.backend}
+            if hit is not None and meta:
+                _link(hit, dst)
+                rec |= meta
+                log(f"bokeh: piece {key} from the range cache")
+            else:
+                info = {"static": _frame_flags(track, s0, p.frames, out_fps, offset)[0], "track": track, "s0": s0}
+                info["t0"] = p.src0
+                rec |= _bokeh_piece(base, b0, p.frames, out_fps, alpha, depth, dst, params, fmt, info)
+                scratch = ctx.w("scratch") / f"bokeh-{os.getpid()}-{key}.mkv"
+                _link(dst, scratch)
+                cache.put(
+                    ckey, scratch, meta={k_: rec[k_] for k_ in rec if k_ not in ("frames", "src", "base", "depth", "backend")}
+                )
+            recs[key] = rec
+            if writer:
+                mezz[key] = mezzanine.write_piece(ctx, k, dst, p.frames, out_fps, material | {"bokeh_key": ckey})
+            log(
+                f"bokeh: piece {key} {p.frames} frames ({rec['base']}, {rec['plate']} plate, {bound.manifest.id}): halo "
+                f"{rec['halo']} (source {rec['halo_source']}), flicker {rec['plate_flicker']} (source "
+                f"{rec['source_flicker']}), subject changed {rec['subject_changed']}"
+            )
+    finally:
+        release_models()
+    for f in out_dir.glob("*.mkv"):
+        if f.stem not in recs or recs[f.stem].get("skipped"):
+            f.unlink(missing_ok=True)
+    doc = {"rush": rush_path.name, "reason": None, "params": params, "depth": bound.manifest.id if bound else None}
+    doc["pieces"] = recs
+    write_artifact(ctx.w("bokeh.json"), "bokeh", doc)
+    if writer:
+        mezzanine.write_manifest(ctx, out_fps, mezz)
+    done = sum(1 for r in recs.values() if not r.get("skipped"))
+    log(f"bokeh: {done}/{len(recs)} piece(s) blurred at strength {params['strength']}")

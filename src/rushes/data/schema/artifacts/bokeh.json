@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.bokeh/1",
+  "title": "Background blur (work/bokeh.json)",
+  "description": "Per EDL piece (key: the piece index, 4 digits, as in work/bokeh/<piece>.mkv): the frames written (exactly the piece's frames, at the output rate), the base picture (skin's retouch or the source), the depth engine, and the measurements the qa gates read. halo / halo_source: picture.halo score (0..1) of the composite and of the source on the same alpha, mean over every 5th frame (null when no edge had a visible step). plate_flicker / source_flicker: mean absolute frame difference (0..1) of the blurred background and of the source's background over static-camera frame pairs (null without such pairs). subject_changed: stored YUV samples of alpha-1 pixels that differ from the base in the delivered file (0 = bit-exact). A piece without a matte, without a face or outside the rush passes through: no file, a reason in skipped.",
+  "type": "object",
+  "required": [
+    "schema",
+    "rush",
+    "reason",
+    "pieces"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.bokeh/1"
+    },
+    "rush": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The rush blurred (file name), null when the stage did nothing."
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why no piece was blurred (bokeh disabled), else null."
+    },
+    "params": {
+      "type": "object",
+      "properties": {
+        "strength": {
+          "type": "number",
+          "minimum": 0
+        },
+        "keep_sharp": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "grain": {
+          "type": "boolean"
+        },
+        "face_sharpen": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "depth": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The depth engine id used (null when no piece was blurred)."
+    },
+    "pieces": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[0-9]{4,}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/piece"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "piece": {
+      "type": "object",
+      "required": [
+        "frames"
+      ],
+      "properties": {
+        "frames": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Frames of the piece at the output rate."
+        },
+        "src": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "Frame range [f0, f1) on the rush conformed to the output rate, after the sync offset."
+        },
+        "base": {
+          "enum": [
+            "skin",
+            "source"
+          ],
+          "description": "skin: composited over work/skin/<piece>.mkv; source: over the rush."
+        },
+        "depth": {
+          "type": "string",
+          "description": "Depth engine id."
+        },
+        "backend": {
+          "type": "string",
+          "description": "Backend the depth engine ran on."
+        },
+        "plate": {
+          "enum": [
+            "median",
+            "fill"
+          ],
+          "description": "median: one clean plate for the piece (temporal median + push-pull); fill: per-frame push-pull (moving camera)."
+        },
+        "grain_sigma": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Camera luma noise re-added, 8-bit levels (0 = none)."
+        },
+        "halo": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "halo_source": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "plate_flicker": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "source_flicker": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "subject_changed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "string",
+          "description": "Why this piece passed through (no matte, no face, outside the rush)."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

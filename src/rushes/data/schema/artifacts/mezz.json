@@ -51,6 +51,10 @@
           "skipped": {
             "type": "string",
             "description": "Why the writer left this piece to the source (e.g. no face in it)."
+          },
+          "passthrough": {
+            "type": "string",
+            "description": "An earlier pixel stage whose piece file the writer delivered unchanged (bokeh passing skin's retouch of a piece it does not blur)."
           }
         },
         "oneOf": [

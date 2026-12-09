@@ -36,6 +36,9 @@ Every gate is a measurement against a number, so the same master always gets the
 | `skin_texture` | Only when skin ran: Laplacian variance of the luma in skin at least 98 % of the source's (pores kept). |
 | `skin_shimmer` | Only when skin ran: mean frame-to-frame change of the retouch layer in skin at most 0.25/255 (scaled like `skin_change_mean`). |
 | `skin_outside` | Only when skin ran: no pixel changed where the mask is 0. |
+| `bokeh_halo` | Only when the bokeh stage blurred pieces: the composite's halo score (normalised luminance step across the alpha edge band, `picture.halo`) at most 0.05 above the source's on the same alpha. |
+| `bokeh_plate_flicker` | Only when bokeh ran: the blurred background's mean frame difference on static-camera frames no higher than the source background's (+0.05/255). |
+| `bokeh_subject` | Only when bokeh ran: no stored sample of an alpha-1 pixel differs from the base in the delivered piece (outside the face-sharpen ellipse when that is on). |
 
 Alternatives:
 

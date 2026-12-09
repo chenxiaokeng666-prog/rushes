@@ -124,6 +124,16 @@ strength = 0.5
 redness = 0.7
 protect_beard = false
 
+[bokeh]
+enabled = false
+strength = 0.8
+keep_sharp = 0.1
+grain = true
+face_sharpen = 0.0
+
+[depth]
+engine = "depth/flat"
+
 [captions]
 burn = true
 style = "clean"
