@@ -648,7 +648,7 @@
     },
     "size": {
      "type": "number",
-     "description": "camoverlay: overlay width as a share of the frame width.",
+     "description": "camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across).",
      "minimum": 0.05,
      "maximum": 0.6
     },
@@ -657,6 +657,12 @@
      "description": "camoverlay: gap to the frame edges as a share of the frame width.",
      "minimum": 0,
      "maximum": 0.2
+    },
+    "face_share": {
+     "type": "number",
+     "description": "camoverlay: face height as a share of the rounded frame's height (the framing is relative to the face).",
+     "minimum": 0.1,
+     "maximum": 0.9
     },
     "busy": {
      "type": "number",

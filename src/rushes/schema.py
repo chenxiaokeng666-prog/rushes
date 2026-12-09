@@ -279,8 +279,17 @@ SPEC: dict[str, dict[str, tuple]] = {
             "stage, falls back to rounded per sentence group without one).",
             {"enum": ["rounded", "circle", "cutout"]},
         ),
-        "size": (F, "camoverlay: overlay width as a share of the frame width.", {"minimum": 0.05, "maximum": 0.6}),
+        "size": (
+            F,
+            "camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across).",
+            {"minimum": 0.05, "maximum": 0.6},
+        ),
         "margin": (F, "camoverlay: gap to the frame edges as a share of the frame width.", {"minimum": 0, "maximum": 0.2}),
+        "face_share": (
+            F,
+            "camoverlay: face height as a share of the rounded frame's height (the framing is relative to the face).",
+            {"minimum": 0.1, "maximum": 0.9},
+        ),
         "busy": (
             F,
             "camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the "

@@ -1,15 +1,18 @@
 """camoverlay: the camera over the primary rush in a bottom corner that keeps clear of the action (DESIGN 10.9).
 
-The camera is the take's ``cam`` rush, else ``main`` (a single-camera take). For ``main``, a piece the skin stage
-retouched (``work/skin/<piece>.mkv``, listed in ``skin.json``) is read from there, so the overlay shows the same
-face as the rest of the edit; every other piece is read from the rush. ``pieces[*].source`` records which.
+The camera is the take's ``cam`` rush. A take without one is skipped with a recorded reason (``needs a camera
+rush``): the primary rush is never drawn over itself. The skin stage retouches only ``main``, so the camera is always
+read from its own rush.
 
 Per kept piece: skipped with a reason when the camera rush does not cover it or the analyze face track shows no face
-in it (screen-only or camera turned away), never drawn as an empty frame. Consecutive drawn pieces are joined into
-sentence groups (`rushes.picture.camoverlay.sentence_groups`); each group's two bottom corners are scored on the
-primary rush (edge density + 4 x frame difference at 4 fps on a 480 px decode, the corner region mapped through
-``picture.fit``), the corner is chosen per group (`choose_corners`: ``busy``, ``calm_ratio``, ``min_dwell``,
-``hide_busy``), and consecutive groups on one corner in one style become one span.
+in it (screen-only or camera turned away), never drawn as an empty frame. When fewer than half the pieces are drawn,
+``warning`` says so (qa reports it as a notice). Consecutive drawn pieces are joined into sentence groups
+(`rushes.picture.camoverlay.sentence_groups`, never across a skipped piece); every group's two bottom corners are
+scored on the primary rush in one decode (edge density + 4 x frame difference at 4 fps, 480 px wide, stopping after
+the last group; the corner region mapped through ``picture.fit``; a screen that cannot be read is recorded in
+``score_error`` and scores calm), the corner is chosen once over all groups (`choose_corners`: ``busy``,
+``calm_ratio``, ``min_dwell``, ``hide_busy``; side and placement time carry through skipped pieces), and consecutive
+groups on one corner in one style, back to back, become one span.
 
 Styles: ``rounded``, ``circle`` and ``cutout``. The cut-out uses the matte stage's alpha (``work/matte/<piece>.mkv``,
 made on the same rush); a sentence group with any piece lacking a matte falls back to ``rounded`` with the reason in
@@ -25,12 +28,16 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
+from collections.abc import Iterator
 from pathlib import Path
+
+import numpy as np
 
 from .. import overlays
 from ..artifacts import read_artifact, write_artifact
-from ..engines.face import decode, display_size
-from ..media import output_colour, probe, video_stream
+from ..engines.face import display_size, proxy_size
+from ..media import fps_rational, output_colour, probe, video_stream
 from ..picture import camoverlay as C
 from ..pipeline import Ctx, StageFailed, stage
 from ..range_cache import piece_range
@@ -42,10 +49,13 @@ DIR = "camoverlay"
 SCORE_FPS = 4.0
 SCORE_WIDTH = 480
 Z = 10  # above the picture, below graphics
+WARN_SHARE = 0.5  # fewer drawn pieces than this share: a warning in camoverlay.json, a notice in qa
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json", "matte.json", "skin.json")]
+    # matte.json is keyed by the matte stage's own key (its rush, EDL, analysis, code and engine), which changes
+    # whenever its alpha files can, so the piece files need no fingerprint of their own.
+    paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json", "matte.json")]
     try:
         ing = json.loads(ctx.w("ingest.json").read_text())
     except (OSError, ValueError):
@@ -54,7 +64,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
 
 def _cfg(ctx: Ctx) -> dict:
-    keys = ("style", "size", "margin", "busy", "calm_ratio", "min_dwell", "hide_busy", "morph_s", "shadow")
+    keys = ("style", "size", "margin", "face_share", "busy", "calm_ratio", "min_dwell", "hide_busy", "morph_s", "shadow")
     return {k: ctx.p(f"camoverlay.{k}") for k in keys}
 
 
@@ -83,34 +93,77 @@ def to_source(region: tuple[float, float, float, float], src: tuple[int, int], o
     return x0, y0, max(0.0, x1 - x0), max(0.0, y1 - y0)
 
 
-def group_scores(primary: Path, offset: float, groups: list[dict], spans: list[list[tuple[float, float]]], regions: dict) -> dict:
-    """Corner scores per group: one streaming decode of the primary rush at ``SCORE_FPS``; each group is scored on the
-    samples inside its pieces' source spans (``spans[i]``, Take time), ``SCORE_TRIM`` in from each end."""
+def screen_samples(path: Path, offset: float, last_t: float) -> Iterator[np.ndarray]:
+    """Grey samples of the primary rush at ``SCORE_FPS`` on a grid from its start (sample ``k`` is rush time
+    ``k / SCORE_FPS``), at most ``SCORE_WIDTH`` wide, up to Take time ``last_t`` (rush time ``last_t + offset``):
+    the decode stops there instead of running to the end of a long recording."""
+    w, h = proxy_size(display_size(path), SCORE_WIDTH)
+    r = fps_rational(SCORE_FPS)
+    until = max(0.0, last_t + offset) + 2 / SCORE_FPS
+    vf = f"fps={r.numerator}/{r.denominator},scale={w}:{h}:flags=area,format=gray"
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-t", f"{until:.3f}", "-i", str(path), "-map", "0:v:0", "-an", "-sn"]
+    cmd += ["-vf", vf, "-f", "rawvideo", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None
+    n = w * h
+    try:
+        while True:
+            buf = proc.stdout.read(n)
+            if len(buf) < n:
+                break
+            yield np.frombuffer(buf, np.uint8).reshape(h, w)
+    finally:
+        proc.stdout.close()
+        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+        if proc.poll() is None:
+            proc.kill()
+        code = proc.wait()
+    if code != 0:
+        raise RuntimeError(f"ffmpeg could not decode {path.name}: {err.strip()[-300:]}")
+
+
+def group_scores(primary: Path, offset: float, spans: list[list[tuple[float, float]]], regions: dict) -> tuple[dict, str | None]:
+    """Corner scores per group from one decode of the primary rush (`screen_samples`); group ``i`` is scored on the
+    samples inside its pieces' source spans ``spans[i]`` (Take time), ``SCORE_TRIM`` in from each end. Returns the
+    scores and, when the screen could not be read, why (every corner then scores 0: calm)."""
     want: dict[int, list[int]] = {}
+    last = 0.0
     for i, sp in enumerate(spans):
         for a, b in sp:
             a, b = a + offset + C.SCORE_TRIM, b + offset - C.SCORE_TRIM
             if b <= a:
                 a = b = (a + b) / 2
-            for k in range(int(a * SCORE_FPS), int(b * SCORE_FPS) + 1):
+            for k in range(max(0, int(a * SCORE_FPS)), int(b * SCORE_FPS) + 1):
                 want.setdefault(k, []).append(i)
-    per: list[list[dict]] = [[] for _ in groups]
+            last = max(last, b - offset)
+    per: list[list[dict]] = [[] for _ in spans]
+    error = None
     prev = None
+    top = max(want) if want else -1
     try:
-        for k, f in enumerate(decode(primary, SCORE_FPS, SCORE_WIDTH, "gray")):
+        for k, f in enumerate(screen_samples(primary, offset, last)):
             if k in want:
                 m = C.frame_measures(prev, f, regions)
                 for i in want[k]:
                     per[i].append(m)
             prev = f
-    except Exception as e:  # noqa: BLE001 - a screen we cannot read leaves every corner calm, with a note
-        log(f"camoverlay: could not score corners on {primary.name} ({e}); every corner counts as calm")
+            if k >= top:
+                break
+    except Exception as e:  # noqa: BLE001 - recorded in camoverlay.json; the corners count as calm
+        error = f"could not score corners on {primary.name}: {e}"
+        log(f"camoverlay: {error}; every corner counts as calm")
+        per = [[] for _ in spans]
     out: dict[str, list[float]] = {s: [] for s in C.SIDES}
     for ms in per:
         sc = C.combine(ms, C.SIDES)
         for s in C.SIDES:
             out[s].append(sc[s])
-    return out
+    return out, error
+
+
+def notices(doc: dict) -> list[str]:
+    """What qa reports from ``camoverlay.json`` as notices (never a failure): the camera mostly lost."""
+    return [f"camoverlay: {doc['warning']}"] if doc.get("warning") else []
 
 
 @stage(
@@ -130,8 +183,11 @@ def camoverlay(ctx: Ctx) -> None:
     if style not in C.STYLES:
         raise StageFailed(f"camoverlay.style {style!r} is unknown", fix=f"use one of {', '.join(C.STYLES)}")
     ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    if not ing.get("cam"):
+        _empty(ctx, "needs a camera rush: the take has no camera file (ingest.cam), and the screen is never drawn over itself")
+        return
     edl = read_artifact(ctx.w("edl.json"), "edl")
-    role = "cam" if ing.get("cam") else "main"
+    role = "cam"
     placed = load_pieces(ctx, role)
     if not placed:
         _empty(ctx, "the edit has no pieces")
@@ -152,8 +208,6 @@ def camoverlay(ctx: Ctx) -> None:
         log("camoverlay: no face track for the camera (analyze skipped or no face engine); framing the whole picture")
     matte = _read(ctx, "matte")
     mattes = (matte or {}).get("pieces") or {} if (matte or {}).get("role") == role else {}
-    skin = _read(ctx, "skin") if role == "main" else None
-    skins = (skin or {}).get("pieces") or {}
 
     # per piece: drawn or skipped, its frames and source
     recs: dict[str, dict] = {}
@@ -170,13 +224,7 @@ def camoverlay(ctx: Ctx) -> None:
             continue
         s0, _ = piece_range(p, fps, fps, offset=cam_off)
         src = {"path": str(cam_path), "f0": s0, "frames": p.frames, "matrix": col.matrix, "range": col.src_range}
-        rec = {"frames": p.frames, "source": "rush"}
-        sk = ctx.w("skin") / f"{key}.mkv"
-        if skins.get(key) and not skins[key].get("skipped") and sk.exists():
-            skv = video_stream(probe(sk)) or {}
-            sc = output_colour(skv)
-            src |= {"path": str(sk), "f0": 0, "matrix": sc.matrix, "range": sc.src_range}
-            rec["source"] = "skin"
+        rec: dict = {"frames": p.frames}
         mf = ctx.w("matte") / f"{key}.mkv"
         if style == "cutout":
             if mattes.get(key) and not mattes[key].get("skipped") and mf.exists():
@@ -196,7 +244,8 @@ def camoverlay(ctx: Ctx) -> None:
             runs[-1].append(k)
         else:
             runs.append([k])
-    crops = {s: C.framing(track or {}, s, src_w, src_h) for s in {style, "rounded"}}
+    share = float(cfg["face_share"])
+    crops = {s: C.framing(track or {}, s, src_w, src_h, face_share=share) for s in {style, "rounded"}}
     geo = {}
     for s, crop in crops.items():
         w, h = C.corner_size(s, crop, float(cfg["size"]), W, H)
@@ -211,32 +260,36 @@ def camoverlay(ctx: Ctx) -> None:
     fit = str(ctx.p("picture.fit") or "pad")
     regions = {side: to_source(r, (mw, mh), (W, H), fit) for side, r in regions_out.items()}
 
-    all_groups: list[dict] = []
-    spans_out: list[dict] = []
+    # sentence groups over every drawn piece (never across a skipped one), scored in one decode, corners chosen once:
+    # the side and the last placement time carry through skipped pieces, so min_dwell holds across them
+    groups: list[dict] = []
     for run in runs:
-        groups = C.sentence_groups(
+        gs = C.sentence_groups(
             [{"out0": placed[k][0].out0, "out1": placed[k][0].out1, "sids": edl_pieces[k].get("sids") or []} for k in run]
         )
-        for g in groups:
+        for g in gs:
             g["pieces"] = [run[i] for i in g["pieces"]]
-        spans = [[(placed[k][0].src0, placed[k][0].src1) for k in g["pieces"]] for g in groups]
-        scores = group_scores(main_path, main_off, groups, spans, regions)
-        corners = C.choose_corners(groups, scores, cfg)
-        styles = []
-        for g in groups:
-            ok = style != "cutout" or all("fallback" not in recs[f"{k:04d}"] for k in g["pieces"])
-            styles.append(style if ok else "rounded")
-            for k in g["pieces"]:
-                r = recs[f"{k:04d}"]
-                r["style"] = styles[-1]
-                if style == "cutout" and not ok and "fallback" not in r:
-                    r["fallback"] = "another piece of its sentence group has no matte; the group is drawn rounded"
-        for i, (g, c) in enumerate(zip(groups, corners)):
-            all_groups.append({"t0": g["t0"], "t1": g["t1"], "pieces": g["pieces"], "corner": c, "style": styles[i]})
-            all_groups[-1]["scores"] = {s: scores[s][i] for s in C.SIDES}
-        for sp in C.spans(groups, corners, styles):
-            sp["pieces"] = [k for gi in sp["groups"] for k in groups[gi]["pieces"]]
-            spans_out.append(sp)
+        groups += gs
+    spans = [[(placed[k][0].src0, placed[k][0].src1) for k in g["pieces"]] for g in groups]
+    scores, score_error = group_scores(main_path, main_off, spans, regions) if groups else ({s: [] for s in C.SIDES}, None)
+    corners = C.choose_corners(groups, scores, cfg)
+    styles = []
+    for g in groups:
+        ok = style != "cutout" or all("fallback" not in recs[f"{k:04d}"] for k in g["pieces"])
+        styles.append(style if ok else "rounded")
+        for k in g["pieces"]:
+            r = recs[f"{k:04d}"]
+            r["style"] = styles[-1]
+            if style == "cutout" and not ok and "fallback" not in r:
+                r["fallback"] = "another piece of its sentence group has no matte; the group is drawn rounded"
+    all_groups = []
+    for i, (g, c) in enumerate(zip(groups, corners)):
+        all_groups.append({"t0": g["t0"], "t1": g["t1"], "pieces": g["pieces"], "corner": c, "style": styles[i]})
+        all_groups[-1]["scores"] = {s: scores[s][i] for s in C.SIDES}
+    spans_out = []
+    for sp in C.spans(groups, corners, styles):
+        sp["pieces"] = [k for gi in sp["groups"] for k in groups[gi]["pieces"]]
+        spans_out.append(sp)
 
     out_dir = ctx.w(DIR)
     shutil.rmtree(out_dir, ignore_errors=True)
@@ -265,6 +318,15 @@ def camoverlay(ctx: Ctx) -> None:
     for r in recs.values():
         r.pop("src", None)
     doc = {"reason": None, "style": style, "rush": cam_path.name, "role": role, "face_track": has_track}
+    if score_error:
+        doc["score_error"] = score_error
+    if len(drawn) < WARN_SHARE * len(recs):
+        why = sorted({r["skipped"].split(" for ")[0] for r in recs.values() if r.get("skipped")})
+        doc["warning"] = (
+            f"the camera shows in {len(drawn)} of {len(recs)} pieces ({'; '.join(why)}); the screen plays without it"
+            " elsewhere (picture.layout pip is off while camoverlay is on)"
+        )
+        log(f"camoverlay: WARNING {doc['warning']}")
     doc |= {"framing": {s: list(g["crop"]) for s, g in geo.items()}, "pieces": recs, "groups": all_groups, "overlays": ovs}
     write_artifact(ctx.w("camoverlay.json"), "camoverlay", doc)
     shown = sum(1 for g in all_groups if g["corner"] != "hidden")

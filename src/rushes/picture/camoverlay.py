@@ -3,8 +3,8 @@
 Pure functions the ``camoverlay`` stage strings together; no profile or run folder access here.
 
 - **Framing** is a static crop of the camera round the median face box of the analyze track (a camera framing, not a
-  tracker, so it never wobbles), sized relative to the face: the face fills ``ROUNDED_FACE_SHARE`` of a 16:9 rounded
-  frame, ``CIRCLE_FACE_SHARE`` of a circle; the cut-out takes a wide crop from above the head to the frame bottom.
+  tracker, so it never wobbles), sized relative to the face: the face fills ``face_share`` (profile key) of a 16:9
+  rounded frame, ``CIRCLE_FACE_SHARE`` of a circle; the cut-out takes a wide crop from above the head to the frame bottom.
 - **Corners**: pieces are joined into sentence groups (a new group starts where a piece shares no sentence with the one
   before), and the corner choice is made per group only, so the overlay never moves mid-sentence. Each group's two
   bottom corners get a score (edge density plus 4 x frame difference of the screen under the overlay); the overlay
@@ -34,9 +34,10 @@ DEFAULT_SIDE = "right"
 
 # Framing, relative to the median face box (so it fits any person, camera and distance).
 ROUNDED_ASPECT = 16 / 9
-ROUNDED_FACE_SHARE = 0.40  # face height / crop height in the rounded frame
+DEFAULT_FACE_SHARE = 0.50  # face height / crop height in the rounded frame (profile key camoverlay.face_share)
 ROUNDED_FACE_Y = 0.45  # the face centre sits this far down the rounded crop
 CIRCLE_FACE_SHARE = 0.42
+CIRCLE_SIZE = 0.7  # circle diameter / rounded width: about the rounded overlay's area, not ~1.8x it
 CIRCLE_FACE_Y = 0.46
 CUTOUT_WIDTH = 5.2  # crop width in face widths: the shoulders curve away inside the crop (no straight side cut)
 CUTOUT_HEAD = 1.15  # head room above the face centre, in face heights
@@ -77,10 +78,13 @@ def _fit(cx: float, top: float, w: float, h: float, src_w: int, src_h: int) -> t
     return x, y, wi, hi
 
 
-def framing(face_track: dict, style: str, src_w: int, src_h: int) -> tuple[int, int, int, int]:
+def framing(
+    face_track: dict, style: str, src_w: int, src_h: int, face_share: float = DEFAULT_FACE_SHARE
+) -> tuple[int, int, int, int]:
     """Static crop ``(x, y, w, h)`` in camera pixels round the median face box of an analyze rush record
     (``{"faces": [{"t", "box": [x, y, w, h] (0..1) | None}]}``). Without any face box: the whole picture for
-    ``rounded`` and ``cutout``, a centred square for ``circle``."""
+    ``rounded`` and ``cutout``, a centred square for ``circle``. ``face_share``: face height / crop height of the
+    rounded frame."""
     if style not in STYLES:
         raise ValueError(f"unknown camera overlay style {style!r} (known: {', '.join(STYLES)})")
     face = _median_face(face_track)
@@ -99,7 +103,7 @@ def framing(face_track: dict, style: str, src_w: int, src_h: int) -> tuple[int, 
     if style == "circle":
         s = fh / CIRCLE_FACE_SHARE
         return _fit(fx, fy - CIRCLE_FACE_Y * s, s, s, src_w, src_h)
-    h = fh / ROUNDED_FACE_SHARE
+    h = fh / max(0.05, float(face_share))
     return _fit(fx, fy - ROUNDED_FACE_Y * h, h * ROUNDED_ASPECT, h, src_w, src_h)
 
 
@@ -109,10 +113,12 @@ def _even(v: float) -> int:
 
 
 def corner_size(style: str, crop: Sequence[float], size: float, W: int, H: int) -> tuple[int, int]:
-    """Overlay size on the output: ``size`` of the frame width, the crop's aspect (a circle is square). Even."""
-    w = _even(size * W)
+    """Overlay size on the output: ``size`` of the frame width, the crop's aspect; a circle is ``CIRCLE_SIZE`` x that
+    across (about the same area as the rounded frame). Even."""
     if style == "circle":
-        return w, w
+        d = _even(CIRCLE_SIZE * size * W)
+        return d, d
+    w = _even(size * W)
     h = _even(w * float(crop[3]) / float(crop[2]))
     if style == "cutout" and h > CUTOUT_MAX_H * H:
         h = _even(CUTOUT_MAX_H * H)
@@ -185,15 +191,16 @@ def choose_corners(groups: list[dict], scores: dict[str, list[float]], cfg: dict
 
 
 def spans(groups: list[dict], corners: list[str], styles: list[str]) -> list[dict]:
-    """Consecutive shown groups on one corner in one style -> spans ``{t0, t1, corner, style, groups, enter, exit}``
-    (one overlay clip each). Every span pops in and out: the full-frame morph needs a face piece next to it, which v0.2
+    """Consecutive shown groups on one corner in one style, back to back in output time (a skipped piece between two
+    groups ends the span) -> spans ``{t0, t1, corner, style, groups, enter, exit}`` (one overlay clip each). Every span pops in and out: the full-frame morph needs a face piece next to it, which v0.2
     edits do not have."""
     out: list[dict] = []
     for i, (g, c, s) in enumerate(zip(groups, corners, styles)):
         if c == "hidden":
             continue
         last = out[-1] if out else None
-        if last and last["corner"] == c and last["style"] == s and last["groups"][-1] == i - 1:
+        joined = last and last["groups"][-1] == i - 1 and abs(last["t1"] - float(g["t0"])) < 1e-6
+        if joined and last["corner"] == c and last["style"] == s:
             last["t1"] = float(g["t1"])
             last["groups"].append(i)
         else:

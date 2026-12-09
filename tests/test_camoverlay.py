@@ -33,7 +33,9 @@ def test_framing_is_a_static_crop_round_the_median_face():
     x, y, w, h = C.framing(tr, "rounded", 1920, 1080)
     assert abs(w / h - 16 / 9) < 0.01
     assert abs((x + w / 2) - 0.5 * 1920) <= 1  # centred on the face
-    assert abs(h - 0.2 * 1080 / C.ROUNDED_FACE_SHARE) <= 2
+    assert abs(h - 0.2 * 1080 / 0.5) <= 2  # default face_share 0.50
+    _, _, w2, h2 = C.framing(tr, "rounded", 1920, 1080, face_share=0.4)
+    assert abs(h2 - 0.2 * 1080 / 0.4) <= 2 and h2 > h
     x, y, w, h = C.framing(tr, "circle", 1920, 1080)
     assert w == h and 0 <= x and x + w <= 1920 and 0 <= y and y + h <= 1080
     x, y, w, h = C.framing(tr, "cutout", 1920, 1080)
@@ -196,7 +198,8 @@ def test_visibility_pops_in_and_out_over_morph_s(t, expect):
 def test_corner_geometry():
     w, h = C.corner_size("rounded", (0, 0, 1600, 900), 0.22, 1920, 1080)
     assert (w, h) == (422, 238) and w % 2 == 0 and h % 2 == 0
-    assert C.corner_size("circle", (0, 0, 500, 500), 0.15, 1920, 1080) == (288, 288)
+    assert C.corner_size("circle", (0, 0, 500, 500), 0.22, 1920, 1080) == (296, 296)  # 0.7 x size: about the
+    # rounded overlay's area (pi/4 x 296^2 = 68.8k px against 422 x 238 = 100k px), no longer ~1.8x it
     x, y = C.corner_xy("rounded", "right", 422, 238, 0.025, 1920, 1080)
     assert (x, y) == (1920 - 48 - 422, 1080 - 48 - 238)
     assert C.corner_xy("rounded", "left", 422, 238, 0.025, 1920, 1080) == (48, 1080 - 48 - 238)
@@ -380,8 +383,8 @@ SFPS = 30.0
 FACE = [0.4, 0.25, 0.2, 0.35]
 
 
-def _busy_right_screen(path: Path) -> Path:
-    """A calm grey screen whose bottom-right corner flickers with noise (lossless, 6 s at 30 fps)."""
+def _busy_right_screen(path: Path, start: float = 0.0) -> Path:
+    """A calm grey screen whose bottom-right corner flickers with noise from ``start`` s (lossless, 6 s at 30 fps)."""
     rng = np.random.default_rng(3)
     proc = subprocess.Popen(
         [
@@ -405,9 +408,10 @@ def _busy_right_screen(path: Path) -> Path:
         ],
         stdin=subprocess.PIPE,
     )
-    for _ in range(180):
+    for i in range(180):
         f = np.full((180, 320), 90, np.uint8)
-        f[110:, 220:] = rng.integers(0, 255, (70, 100), dtype=np.uint8)
+        if i / 30 >= start:
+            f[110:, 220:] = rng.integers(0, 255, (70, 100), dtype=np.uint8)
         proc.stdin.write(f.tobytes())
     proc.stdin.close()
     assert proc.wait() == 0
@@ -415,13 +419,13 @@ def _busy_right_screen(path: Path) -> Path:
 
 
 def _stage_ctx(
-    ctx_factory, tmp_path, *, cam=True, present=lambda t: True, style="rounded", spans=None, sids=None, busy=False, **values
+    ctx_factory, tmp_path, *, cam=True, present=lambda t: True, style="rounded", spans=None, sids=None, busy=None, **values
 ):  # noqa: ANN001
     from rushes.artifacts import write_artifact
     from rushes.stages.cut import timeline
 
-    if busy:
-        main = _busy_right_screen(tmp_path / "screen.mkv")
+    if busy is not None:
+        main = _busy_right_screen(tmp_path / "screen.mkv", busy)
     else:
         main = tmp_path / "screen.mp4"
         _ff("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30", "-t", 6, "-pix_fmt", "yuv420p", main)
@@ -430,6 +434,7 @@ def _stage_ctx(
     vals = {"camoverlay.enabled": True, "camoverlay.style": style, "camoverlay.size": 0.22, "camoverlay.margin": 0.025}
     vals |= {"camoverlay.busy": 0.05, "camoverlay.calm_ratio": 0.5, "camoverlay.min_dwell": 4.0}
     vals |= {"camoverlay.hide_busy": 0.25, "camoverlay.morph_s": 0.35, "camoverlay.shadow": True}
+    vals |= {"camoverlay.face_share": 0.5}
     vals |= {"render.width": 640, "render.height": 360, "picture.fit": "pad", "stages.skip": []}
     ctx = ctx_factory(**{**vals, **values})
     ctx.stage = "camoverlay"
@@ -491,14 +496,14 @@ def test_overlay_registered_for_caption_avoidance(ctx_factory, tmp_path):
     assert clip.exists() and count_frames(clip) == round(edl["runtime"] * SFPS)
     vs = video_stream(probe(clip))
     assert (int(vs["width"]), int(vs["height"])) == (round(b["w"] * 640), round(b["h"] * 360))
-    assert all(not p.get("skipped") and p["source"] == "rush" for p in doc["pieces"].values())
+    assert all(not p.get("skipped") for p in doc["pieces"].values())
 
 
 @ffmpeg_only
 def test_busy_screen_corner_sends_the_overlay_to_the_calm_one(ctx_factory, tmp_path):
     from rushes import overlays as O
 
-    ctx, _ = _stage_ctx(ctx_factory, tmp_path, busy=True)
+    ctx, _ = _stage_ctx(ctx_factory, tmp_path, busy=0.0)
     doc = _run(ctx)
     g = doc["groups"][0]
     assert g["scores"]["right"] > 0.25 > 0.05 > g["scores"]["left"]
@@ -574,50 +579,6 @@ def test_no_face_at_all_skips_the_stage_with_a_reason(ctx_factory, tmp_path):
     ctx, _ = _stage_ctx(ctx_factory, tmp_path, present=lambda t: False)
     doc = _run(ctx)
     assert all("no face" in p["skipped"] for p in doc["pieces"].values()) and O.load(ctx) == []
-
-
-@ffmpeg_only
-def test_single_camera_take_prefers_the_skin_retouched_piece(ctx_factory, tmp_path):
-    from rushes.artifacts import write_artifact
-
-    ctx, edl = _stage_ctx(ctx_factory, tmp_path, cam=False)
-    p = edl["pieces"][0]
-    n = round(p["out1"] * SFPS)
-    sk = ctx.w("skin")
-    sk.mkdir(parents=True)
-    _ff("-f", "lavfi", "-i", "color=c=red:s=320x180:r=30", "-frames:v", n, "-c:v", "ffv1", sk / "0000.mkv")
-    recs = {"0000": {"frames": n, "src": [0, n]}, "0001": {"frames": 45, "src": [75, 120], "skipped": "no face"}}
-    recs["0002"] = {"frames": 45, "src": [120, 165], "skipped": "no face"}
-    write_artifact(
-        ctx.w("skin.json"), "skin", {"rush": "screen.mp4", "reason": None, "params": {}, "models": None, "pieces": recs}
-    )
-    doc = _run(ctx)
-    assert doc["role"] == "main"
-    assert doc["pieces"]["0000"]["source"] == "skin" and doc["pieces"]["0001"]["source"] == "rush"
-    o = doc["overlays"][0]
-    ox, oy, ow, oh = o["overlay_px"]
-    raw = subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-i",
-            o["clip"],
-            "-vf",
-            "select=eq(n\\,20)",
-            "-frames:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ],
-        check=True,
-        capture_output=True,
-    ).stdout
-    px = np.frombuffer(raw, np.uint8).reshape(o["box_px"][3], o["box_px"][2], 4)[oy + oh // 2, ox + ow // 2]
-    assert px[0] > 200 and px[1] < 40 and px[2] < 40  # the retouched (here: red) frames, not the source
 
 
 def test_disabled_writes_an_empty_record(ctx_factory, tmp_path):
@@ -710,3 +671,94 @@ def test_render_composites_the_camera_overlay_frame_exact(tmp_path):
     r, g, b = fr[y + h // 2, x + w // 2]
     assert r > 200 and g < 60 and b < 60  # the camera
     assert abs(fr[40, 40] - fr[40, 40].mean()).max() < 8 and 100 < fr[40, 40].mean() < 160  # the grey screen
+
+
+# ------------------------------------------------------------------------------------------------- fix round 1
+def test_no_camera_rush_skips_the_stage_with_a_reason(tmp_path):
+    """screen-tutorial on a take with no camera file: the screen is never drawn over itself."""
+    from rushes import overlays as O
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages.camoverlay import camoverlay
+
+    take = tmp_path / "take"
+    take.mkdir()
+    prof = load("screen-tutorial", hardware="cpu")
+    assert prof.get("camoverlay.enabled") is True
+    ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
+    ctx.stage = "camoverlay"
+    ing = {"main": str(take / "screen.mp4"), "cam": None, "duration": 4.0, "fps": 30.0, "offsets": {}, "warnings": []}
+    ing |= {"width": 320, "height": 180, "codec": "h264", "rotation": 0, "audio_streams": 1, "audio_file": None}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    camoverlay(ctx)
+    doc = read_artifact(ctx.w("camoverlay.json"), "camoverlay")
+    assert "needs a camera rush" in doc["reason"] and doc["overlays"] == [] and O.load(ctx) == []
+
+
+@ffmpeg_only
+@pytest.mark.parametrize("dwell,second", [(10.0, "right"), (0.0, "left")])
+def test_dwell_holds_across_a_skipped_piece(ctx_factory, tmp_path, dwell, second):
+    """Two runs split by a piece without a face; the second run's right corner is busy. The corner state (side and
+    placement time) carries through the gap, so with min_dwell 10 s the overlay may not jump left after it."""
+    ctx, _ = _stage_ctx(ctx_factory, tmp_path, busy=3.8, present=lambda t: not 2.2 <= t < 4.0, **{"camoverlay.min_dwell": dwell})
+    doc = _run(ctx)
+    assert doc["pieces"]["0001"].get("skipped"), doc["pieces"]
+    assert [(g["pieces"], g["corner"]) for g in doc["groups"]] == [([0], "right"), ([2], second)]
+    assert len(doc["overlays"]) == 2  # never one span across the gap
+
+
+@ffmpeg_only
+def test_corner_scoring_decodes_the_screen_once_and_stops_early(ctx_factory, tmp_path, monkeypatch):
+    from rushes.stages import camoverlay as S
+
+    calls = []
+    real = S.screen_samples
+
+    def spy(path, offset, last_t):  # noqa: ANN001
+        calls.append(last_t)
+        yield from real(path, offset, last_t)
+
+    monkeypatch.setattr(S, "screen_samples", spy)
+    ctx, _ = _stage_ctx(ctx_factory, tmp_path, present=lambda t: not 2.2 <= t < 4.0)  # two runs
+    _run(ctx)
+    assert len(calls) == 1 and calls[0] < 5.6
+    frames = list(real(tmp_path / "screen.mp4", 0.0, 1.0))  # a 6 s screen, samples up to 1 s only
+    assert 4 <= len(frames) <= 6 and frames[0].shape[1] <= S.SCORE_WIDTH
+
+
+@ffmpeg_only
+def test_unreadable_screen_is_recorded(ctx_factory, tmp_path, monkeypatch):
+    from rushes.stages import camoverlay as S
+
+    def broken(path, offset, last_t):  # noqa: ANN001
+        raise RuntimeError("cannot decode")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(S, "screen_samples", broken)
+    ctx, _ = _stage_ctx(ctx_factory, tmp_path)
+    doc = _run(ctx)
+    assert "cannot decode" in doc["score_error"] and doc["overlays"]
+
+
+@ffmpeg_only
+def test_mostly_lost_camera_warns_and_qa_notices_it(ctx_factory, tmp_path):
+    from rushes.stages.camoverlay import notices
+
+    ctx, _ = _stage_ctx(ctx_factory, tmp_path, present=lambda t: t < 1.0)  # only the first piece has a face
+    doc = _run(ctx)
+    assert "1 of 3" in doc["warning"]
+    assert notices(doc) == [f"camoverlay: {doc['warning']}"]
+    (tmp_path / "b").mkdir()
+    ok, _ = _stage_ctx(ctx_factory, tmp_path / "b")
+    assert notices(_run(ok)) == [] and "warning" not in _run(ok)
+
+
+def test_qa_reports_camoverlay_notices_without_failing():
+    import inspect
+
+    from rushes.pipeline import load_stages
+
+    st = load_stages()["qa"]
+    assert "work/camoverlay.json" in st.inputs
+    assert "camoverlay_notices" in inspect.getsource(st.fn) or "notices(" in inspect.getsource(st.fn)
