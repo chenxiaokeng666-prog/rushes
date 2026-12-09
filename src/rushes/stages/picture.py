@@ -34,7 +34,7 @@ def fit_chain(fit: str, w: int, h: int) -> str:
 
 @stage(
     "picture",
-    reads=["picture", "render.width", "render.height"],
+    reads=["picture", "render.width", "render.height", "camoverlay.enabled"],
     inputs=["work/ingest.json"],
     outputs=["work/picture.json"],
     tool="ffmpeg",
@@ -50,6 +50,9 @@ def picture(ctx: Ctx) -> None:
     layout = P["layout"]
     if layout == "pip" and not ing.get("cam"):
         log("picture: layout pip but no camera file was found; using single")
+        layout = "single"
+    if layout == "pip" and ctx.p("camoverlay.enabled", False):
+        log("picture: the camoverlay stage places the camera; layout pip becomes single")
         layout = "single"
     pre = []
     if P["denoise"] != "off":

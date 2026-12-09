@@ -373,3 +373,340 @@ def test_render_run_writes_exact_alpha_frames(tmp_path):
     a = _alpha_of(dst, 220, 120, 16)
     assert a[60, 90] > 250 and a[2, 2] < 3  # mid-span: opaque picture, clear outside the shadow
     assert _alpha_of(dst, 220, 120, 0).max() < 3  # pops in from nothing
+
+
+# ------------------------------------------------------------------------------------------------- the stage
+SFPS = 30.0
+FACE = [0.4, 0.25, 0.2, 0.35]
+
+
+def _busy_right_screen(path: Path) -> Path:
+    """A calm grey screen whose bottom-right corner flickers with noise (lossless, 6 s at 30 fps)."""
+    rng = np.random.default_rng(3)
+    proc = subprocess.Popen(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-s",
+            "320x180",
+            "-r",
+            "30",
+            "-i",
+            "-",
+            "-c:v",
+            "ffv1",
+            str(path),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    for _ in range(180):
+        f = np.full((180, 320), 90, np.uint8)
+        f[110:, 220:] = rng.integers(0, 255, (70, 100), dtype=np.uint8)
+        proc.stdin.write(f.tobytes())
+    proc.stdin.close()
+    assert proc.wait() == 0
+    return path
+
+
+def _stage_ctx(
+    ctx_factory, tmp_path, *, cam=True, present=lambda t: True, style="rounded", spans=None, sids=None, busy=False, **values
+):  # noqa: ANN001
+    from rushes.artifacts import write_artifact
+    from rushes.stages.cut import timeline
+
+    if busy:
+        main = _busy_right_screen(tmp_path / "screen.mkv")
+    else:
+        main = tmp_path / "screen.mp4"
+        _ff("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30", "-t", 6, "-pix_fmt", "yuv420p", main)
+    camf = tmp_path / "cam.mp4"
+    _ff("-f", "lavfi", "-i", "smptebars=s=320x180:r=30", "-t", 6, "-pix_fmt", "yuv420p", camf)
+    vals = {"camoverlay.enabled": True, "camoverlay.style": style, "camoverlay.size": 0.22, "camoverlay.margin": 0.025}
+    vals |= {"camoverlay.busy": 0.05, "camoverlay.calm_ratio": 0.5, "camoverlay.min_dwell": 4.0}
+    vals |= {"camoverlay.hide_busy": 0.25, "camoverlay.morph_s": 0.35, "camoverlay.shadow": True}
+    vals |= {"render.width": 640, "render.height": 360, "picture.fit": "pad", "stages.skip": []}
+    ctx = ctx_factory(**{**vals, **values})
+    ctx.stage = "camoverlay"
+    ing = {"main": str(main), "cam": str(camf) if cam else None, "audio_file": None, "duration": 6.0, "width": 320}
+    ing |= {"height": 180, "fps": SFPS, "codec": "h264", "rotation": 0, "audio_streams": 0, "offsets": {}, "warnings": []}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    spans = spans or [(0.0, 2.0), (2.5, 4.0), (4.0, 5.5)]
+    sids = sids or [[0], [1], [1, 2]]
+    pieces = [{"src0": a, "src1": b, "sids": s} for (a, b), s in zip(spans, sids)]
+    runtime = timeline(pieces, SFPS)
+    edl = {"engine": "words", "fps": SFPS, "out_fps": SFPS, "source": str(main), "pieces": pieces, "runtime": runtime}
+    edl |= {"source_duration": 6.0, "cut_sentences": [], "kept_sentences": [0, 1, 2], "chapters": []}
+    edl |= {"reject": [], "warnings": []}
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    faces = [{"t": i / 5, "box": FACE if present(i / 5) else None} for i in range(30)]
+    for f in faces:
+        f |= {"score": 0.9 if f["box"] else None, "yaw": None, "pitch": None, "frontal": bool(f["box"]), "n": int(bool(f["box"]))}
+    rec = {"rush": "x", "offset": 0.0, "samples": 30, "size": [320, 180], "face_engine": "face/fake", "face_reason": None}
+    rec |= {"faces": faces, "scenes": [], "activity": [{"t": float(s), "value": 0.01} for s in range(6)]}
+    rec["face_stats"] = {"samples": 30, "found": 1.0, "present": 1.0, "median_box": FACE, "jitter": 0.0}
+    rec["frontal"] = {"share": 1.0, "of_faces": 1.0, "yaw_max": 0.35, "pitch_max": 0.5}
+    write_artifact(ctx.w("analysis.json"), "analysis", {"fps": 5.0, "width": 320, "rushes": {("cam" if cam else "main"): rec}})
+    return ctx, edl
+
+
+def _run(ctx) -> dict:  # noqa: ANN001
+    from rushes.artifacts import read_artifact
+    from rushes.stages.camoverlay import camoverlay
+
+    camoverlay(ctx)
+    return read_artifact(ctx.w("camoverlay.json"), "camoverlay")
+
+
+def test_stage_is_registered_in_the_picture_layer():
+    from rushes.pipeline import LAYERS, STAGE_NAMES, load_stages
+
+    assert LAYERS["camoverlay"] == "picture"
+    assert STAGE_NAMES.index("skin") < STAGE_NAMES.index("camoverlay") < STAGE_NAMES.index("captions")
+    st = load_stages()["camoverlay"]
+    assert "camoverlay" in st.reads and st.outputs == ["work/camoverlay.json"]
+
+
+@ffmpeg_only
+def test_overlay_registered_for_caption_avoidance(ctx_factory, tmp_path):
+    from rushes import overlays as O
+
+    ctx, edl = _stage_ctx(ctx_factory, tmp_path)
+    doc = _run(ctx)
+    assert doc["role"] == "cam" and doc["style"] == "rounded"
+    assert [g["pieces"] for g in doc["groups"]] == [[0], [1, 2]]  # pieces 1 and 2 share sentence 1
+    ovs = O.load(ctx)
+    assert ovs and all(o["owner"] == "camoverlay" and o["kind"] == "camera" for o in ovs)
+    o = ovs[0]
+    assert o["out0"] == 0.0 and abs(o["out1"] - edl["runtime"]) < 1e-6  # calm synthetic screen: one span, one corner
+    b = o["box"]
+    assert b["y"] > 0.5 and b["y"] + b["h"] <= 1.0 + 1e-9 and (b["x"] > 0.5 or b["x"] + b["w"] < 0.5)
+    assert O.boxes_between(ctx, 1.0, 2.0) == [(b["x"], b["y"], b["w"], b["h"])]  # what captions ask
+    clip = Path(o["clip"])
+    assert clip.exists() and count_frames(clip) == round(edl["runtime"] * SFPS)
+    vs = video_stream(probe(clip))
+    assert (int(vs["width"]), int(vs["height"])) == (round(b["w"] * 640), round(b["h"] * 360))
+    assert all(not p.get("skipped") and p["source"] == "rush" for p in doc["pieces"].values())
+
+
+@ffmpeg_only
+def test_busy_screen_corner_sends_the_overlay_to_the_calm_one(ctx_factory, tmp_path):
+    from rushes import overlays as O
+
+    ctx, _ = _stage_ctx(ctx_factory, tmp_path, busy=True)
+    doc = _run(ctx)
+    g = doc["groups"][0]
+    assert g["scores"]["right"] > 0.25 > 0.05 > g["scores"]["left"]
+    assert {x["corner"] for x in doc["groups"]} == {"left"}  # first group starts on the calm side, then stays
+    assert all(o["box"]["x"] + o["box"]["w"] < 0.5 for o in O.load(ctx))
+
+
+@ffmpeg_only
+def test_hidden_groups_register_no_box(ctx_factory, tmp_path):
+    from rushes import overlays as O
+
+    ctx, _ = _stage_ctx(ctx_factory, tmp_path, **{"camoverlay.hide_busy": -1.0, "camoverlay.busy": 10.0})
+    doc = _run(ctx)
+    assert {g["corner"] for g in doc["groups"]} == {"hidden"} and O.load(ctx) == []
+
+
+@ffmpeg_only
+def test_cutout_style_uses_matte(ctx_factory, tmp_path):
+    from rushes.artifacts import write_artifact
+    from rushes.engines.matte import write_alpha
+
+    ctx, edl = _stage_ctx(ctx_factory, tmp_path, style="cutout")
+    md = ctx.w("matte")
+    md.mkdir(parents=True)
+    pieces = {}
+    for k, p in enumerate(edl["pieces"][:2]):  # piece 0002 has no matte
+        n = round(p["out1"] * SFPS) - round(p["out0"] * SFPS)
+        a = np.zeros((180, 320), np.float32)
+        a[:, 160:] = 1.0  # the subject is the right half of the camera picture
+        write_alpha(md / f"{k:04d}.mkv", [a] * n, (320, 180), SFPS)
+        pieces[f"{k:04d}"] = {"engine": "matte/fake", "backend": "cpu", "fps": SFPS, "frames": n, "src": [0, n]}
+        pieces[f"{k:04d}"] |= {"stability": 0.0, "area": 0.5}
+    doc = {"rush": "cam.mp4", "role": "cam", "engine": "matte/fake", "reason": None, "face_track": True, "pieces": pieces}
+    write_artifact(ctx.w("matte.json"), "matte", doc)
+    out = _run(ctx)
+    assert out["pieces"]["0000"]["style"] == "cutout" and out["pieces"]["0001"]["style"] == "rounded"
+    assert "matte" in out["pieces"]["0001"]["fallback"]  # its group holds a piece without a matte
+    assert out["pieces"]["0002"]["style"] == "rounded" and "no matte" in out["pieces"]["0002"]["fallback"]
+    cut = next(o for o in out["overlays"] if o["style"] == "cutout")
+    clip = Path(cut["clip"])
+    w, h = cut["box_px"][2], cut["box_px"][3]
+    ox, oy, ow, oh = cut["overlay_px"]
+    a = _alpha_of(clip, w, h, 20)
+    row = oy + oh // 2
+    assert a[row, ox + int(0.8 * ow)] > 250 and a[row, ox + int(0.2 * ow)] < 30  # follows the matte, not a box
+    assert oy + oh == h  # stands on the bottom edge
+
+
+@ffmpeg_only
+def test_cutout_without_any_matte_falls_back_to_rounded(ctx_factory, tmp_path):
+    ctx, _ = _stage_ctx(ctx_factory, tmp_path, style="cutout")
+    doc = _run(ctx)
+    assert {p["style"] for p in doc["pieces"].values()} == {"rounded"}
+    assert all("no matte" in p["fallback"] for p in doc["pieces"].values())
+
+
+@ffmpeg_only
+def test_pieces_without_a_face_are_skipped_with_a_reason(ctx_factory, tmp_path):
+    from rushes import overlays as O
+
+    ctx, edl = _stage_ctx(ctx_factory, tmp_path, present=lambda t: t < 2.2)
+    doc = _run(ctx)
+    assert not doc["pieces"]["0000"].get("skipped")
+    assert "no face" in doc["pieces"]["0001"]["skipped"] and "no face" in doc["pieces"]["0002"]["skipped"]
+    ovs = O.load(ctx)
+    assert len(ovs) == 1 and ovs[0]["out1"] == edl["pieces"][0]["out1"]
+
+
+@ffmpeg_only
+def test_no_face_at_all_skips_the_stage_with_a_reason(ctx_factory, tmp_path):
+    from rushes import overlays as O
+
+    ctx, _ = _stage_ctx(ctx_factory, tmp_path, present=lambda t: False)
+    doc = _run(ctx)
+    assert all("no face" in p["skipped"] for p in doc["pieces"].values()) and O.load(ctx) == []
+
+
+@ffmpeg_only
+def test_single_camera_take_prefers_the_skin_retouched_piece(ctx_factory, tmp_path):
+    from rushes.artifacts import write_artifact
+
+    ctx, edl = _stage_ctx(ctx_factory, tmp_path, cam=False)
+    p = edl["pieces"][0]
+    n = round(p["out1"] * SFPS)
+    sk = ctx.w("skin")
+    sk.mkdir(parents=True)
+    _ff("-f", "lavfi", "-i", "color=c=red:s=320x180:r=30", "-frames:v", n, "-c:v", "ffv1", sk / "0000.mkv")
+    recs = {"0000": {"frames": n, "src": [0, n]}, "0001": {"frames": 45, "src": [75, 120], "skipped": "no face"}}
+    recs["0002"] = {"frames": 45, "src": [120, 165], "skipped": "no face"}
+    write_artifact(
+        ctx.w("skin.json"), "skin", {"rush": "screen.mp4", "reason": None, "params": {}, "models": None, "pieces": recs}
+    )
+    doc = _run(ctx)
+    assert doc["role"] == "main"
+    assert doc["pieces"]["0000"]["source"] == "skin" and doc["pieces"]["0001"]["source"] == "rush"
+    o = doc["overlays"][0]
+    ox, oy, ow, oh = o["overlay_px"]
+    raw = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            o["clip"],
+            "-vf",
+            "select=eq(n\\,20)",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+    ).stdout
+    px = np.frombuffer(raw, np.uint8).reshape(o["box_px"][3], o["box_px"][2], 4)[oy + oh // 2, ox + ow // 2]
+    assert px[0] > 200 and px[1] < 40 and px[2] < 40  # the retouched (here: red) frames, not the source
+
+
+def test_disabled_writes_an_empty_record(ctx_factory, tmp_path):
+    from rushes import overlays as O
+
+    ctx = ctx_factory(**{"camoverlay.enabled": False})
+    ctx.stage = "camoverlay"
+    doc = _run(ctx)
+    assert doc["reason"] == "camoverlay.enabled = false" and doc["overlays"] == [] and O.load(ctx) == []
+
+
+@pytest.mark.parametrize("on,layout", [(True, "single"), (False, "pip")])
+def test_camera_overlay_replaces_the_pip_layout(ctx_factory, on, layout):
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.stages.picture import picture
+
+    vals = {"picture.layout": "pip", "picture.pip_corner": "bottom-right", "picture.pip_size": 0.2}
+    vals |= {"picture.pip_margin": 0.02, "picture.fit": "pad", "picture.denoise": "off", "picture.lut": ""}
+    vals |= {"picture.eq": "", "picture.plugins": [], "render.width": 640, "render.height": 360}
+    ctx = ctx_factory(**vals, **{"camoverlay.enabled": on})
+    ing = {"main": "s.mp4", "cam": "c.mp4", "audio_file": None, "duration": 6.0, "width": 320, "height": 180}
+    ing |= {"fps": 30.0, "codec": "h264", "rotation": 0, "audio_streams": 0, "offsets": {}, "warnings": []}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    picture(ctx)
+    assert read_artifact(ctx.w("picture.json"), "picture")["layout"] == layout
+
+
+@ffmpeg_only
+def test_render_composites_the_camera_overlay_frame_exact(tmp_path):
+    """camoverlay then render (window path) on the screen-tutorial profile: the master keeps every frame and shows the
+    camera (solid red here) in the bottom-right corner over the screen, the screen everywhere else."""
+    from rushes.artifacts import write_artifact
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages.camoverlay import camoverlay
+    from rushes.stages.cut import timeline
+    from rushes.stages.render import render
+
+    take = tmp_path / "take"
+    take.mkdir()
+    _ff(
+        *("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30", "-f", "lavfi", "-i", "sine=f=330:sample_rate=48000"),
+        *("-t", 4, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"),
+        take / "screen.mp4",
+    )
+    _ff("-f", "lavfi", "-i", "color=c=red:s=320x180:r=30", "-t", 4, "-pix_fmt", "yuv420p", take / "cam.mp4")
+    prof = load("screen-tutorial", hardware="cpu", overrides=["render.width=320", "render.height=180"])
+    ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
+    ing = {"main": str(take / "screen.mp4"), "cam": str(take / "cam.mp4"), "duration": 4.0, "fps": 30.0, "offsets": {}}
+    ing |= {"width": 320, "height": 180, "codec": "h264", "rotation": 0, "audio_streams": 1, "audio_file": None, "warnings": []}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    pieces = [{"src0": 0.2, "src1": 1.5, "sids": [0]}, {"src0": 2.0, "src1": 3.6, "sids": [1]}]
+    runtime = timeline(pieces, 30.0)
+    edl = {"engine": "words", "fps": 30.0, "out_fps": 30.0, "source": ing["main"], "pieces": pieces, "runtime": runtime}
+    edl |= {"source_duration": 4.0, "cut_sentences": [], "kept_sentences": [0, 1], "chapters": [], "reject": [], "warnings": []}
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    plan = {"layout": "single", "fit": "pad", "pre": [], "width": 320, "height": 180, "pip": None, "plugins_skipped": []}
+    write_artifact(ctx.w("picture.json"), "picture", plan)
+    _ff("-f", "lavfi", "-i", f"sine=f=220:sample_rate=48000:d={runtime}", "-c:a", "pcm_f32le", ctx.w("mix.wav"))
+    ctx.stage = "camoverlay"
+    camoverlay(ctx)  # no analysis.json: no face track, the whole camera picture is framed
+    ctx.stage = "render"
+    render(ctx)
+    master = ctx.o("master.mp4")
+    n = sum(p["f1"] - p["f0"] for p in edl["pieces"])
+    assert count_frames(master) == n
+    raw = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(master),
+            "-vf",
+            "select=eq(n\\,30)",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+    ).stdout
+    fr = np.frombuffer(raw, np.uint8).reshape(180, 320, 3).astype(int)
+    w, h = C.corner_size("rounded", (0, 0, 320, 180), 0.22, 320, 180)
+    x, y = C.corner_xy("rounded", "right", w, h, 0.025, 320, 180)
+    r, g, b = fr[y + h // 2, x + w // 2]
+    assert r > 200 and g < 60 and b < 60  # the camera
+    assert abs(fr[40, 40] - fr[40, 40].mean()).max() < 8 and 100 < fr[40, 40].mean() < 160  # the grey screen

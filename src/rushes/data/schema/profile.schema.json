@@ -629,6 +629,68 @@
     }
    }
   },
+  "camoverlay": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "Place the camera over the screen in a bottom corner that keeps clear of the action (screen formats); registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on."
+    },
+    "style": {
+     "type": "string",
+     "description": "camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte stage, falls back to rounded per sentence group without one).",
+     "enum": [
+      "rounded",
+      "circle",
+      "cutout"
+     ]
+    },
+    "size": {
+     "type": "number",
+     "description": "camoverlay: overlay width as a share of the frame width.",
+     "minimum": 0.05,
+     "maximum": 0.6
+    },
+    "margin": {
+     "type": "number",
+     "description": "camoverlay: gap to the frame edges as a share of the frame width.",
+     "minimum": 0,
+     "maximum": 0.2
+    },
+    "busy": {
+     "type": "number",
+     "description": "camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the overlay counts as busy.",
+     "minimum": 0
+    },
+    "calm_ratio": {
+     "type": "number",
+     "description": "camoverlay: the overlay moves only when the other corner scores below this share of its own.",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "min_dwell": {
+     "type": "number",
+     "description": "camoverlay: seconds the overlay stays in a corner before it may move (moves happen only between sentence groups).",
+     "minimum": 0
+    },
+    "hide_busy": {
+     "type": "number",
+     "description": "camoverlay: when both corners score above this, the overlay ducks out for that sentence group.",
+     "minimum": 0
+    },
+    "morph_s": {
+     "type": "number",
+     "description": "camoverlay: seconds of the eased pop in and out.",
+     "minimum": 0,
+     "maximum": 2
+    },
+    "shadow": {
+     "type": "boolean",
+     "description": "camoverlay: soft two-layer drop shadow under the overlay."
+    }
+   }
+  },
   "captions": {
    "type": "object",
    "additionalProperties": false,

@@ -27,6 +27,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | audio | picture | Cuts, cleans and levels the voice to a loudness target. | Full (with roadmap items) | [audio](audio.md) |
 | matte | picture | Soft subject alpha per kept piece with a face (matte port: BiRefNet or MediaPipe + temporal filter). Off by default. | Full (v0.2) | [matte](matte.md) |
 | skin | picture | Very faint deterministic skin evening on the face (frequency separation, guided filter, redness pull; never generative). Off by default. | Full (v0.2) | [skin](skin.md) |
+| camoverlay | picture | The camera over the screen in the calmer bottom corner (rounded, circle or cut-out), registered as overlays so captions and graphics avoid it. Off by default; on in screen-tutorial. | Full (v0.2) | [camoverlay](camoverlay.md) |
 | captions | picture | Readable caption chunks, styled ASS for burn-in, SRT and VTT. | Full | [captions](captions.md) |
 | render | picture | Renders the master in one ffmpeg pass. | Full | [render](render.md) |
 | qa | gate | Deterministic gates on the master. | Full | [qa](qa.md) |
@@ -42,7 +43,7 @@ Stages run in this order, most fundamental first.
 1. **source**: ingest, analyze.
 2. **words**: transcribe, retakes, plan, cut. These decide what is said and what is kept.
 3. **safety**: scan. It runs on what is kept, before any picture work.
-4. **picture**: picture, audio, matte, skin, captions, render. These build the master.
+4. **picture**: picture, audio, matte, skin, camoverlay, captions, render. These build the master.
 5. **gate**: qa. A failed gate stops the run.
 6. **derived**: package, thumbnails, shorts. `publish` is a separate command and never runs by itself.
 

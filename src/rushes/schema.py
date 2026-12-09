@@ -266,6 +266,45 @@ SPEC: dict[str, dict[str, tuple]] = {
             {},
         ),
     },
+    "camoverlay": {
+        "enabled": (
+            B,
+            "Place the camera over the screen in a bottom corner that keeps clear of the action (screen formats); "
+            "registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on.",
+            {},
+        ),
+        "style": (
+            S,
+            "camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte "
+            "stage, falls back to rounded per sentence group without one).",
+            {"enum": ["rounded", "circle", "cutout"]},
+        ),
+        "size": (F, "camoverlay: overlay width as a share of the frame width.", {"minimum": 0.05, "maximum": 0.6}),
+        "margin": (F, "camoverlay: gap to the frame edges as a share of the frame width.", {"minimum": 0, "maximum": 0.2}),
+        "busy": (
+            F,
+            "camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the "
+            "overlay counts as busy.",
+            {"minimum": 0},
+        ),
+        "calm_ratio": (
+            F,
+            "camoverlay: the overlay moves only when the other corner scores below this share of its own.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "min_dwell": (
+            F,
+            "camoverlay: seconds the overlay stays in a corner before it may move (moves happen only between sentence groups).",
+            {"minimum": 0},
+        ),
+        "hide_busy": (
+            F,
+            "camoverlay: when both corners score above this, the overlay ducks out for that sentence group.",
+            {"minimum": 0},
+        ),
+        "morph_s": (F, "camoverlay: seconds of the eased pop in and out.", {"minimum": 0, "maximum": 2}),
+        "shadow": (B, "camoverlay: soft two-layer drop shadow under the overlay.", {}),
+    },
     "captions": {
         "burn": (B, "Burn captions into the master.", {}),
         "style": (

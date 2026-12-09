@@ -479,8 +479,8 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
 
     ``run``: ``style``; ``size`` [W, H] of the output frame; ``fps``; ``box`` [x, y, w, h] (output px, the clip's
     extent); ``overlay`` [x, y, w, h] (the camera picture inside the box); ``crop`` [x, y, w, h] (camera px);
-    ``sources`` [{path, f0, frames, matrix?, range?, alpha?}] in output order (``alpha``: the matte file for the
-    cut-out, read from the same ``f0``); ``enter`` / ``exit`` (pop in / out). ``cfg``: ``morph_s``, ``shadow``."""
+    ``sources`` [{path, f0, frames, matrix?, range?, alpha?, alpha_f0?}] in output order (``alpha``: the matte file
+    for the cut-out, read from its frame ``alpha_f0``, default 0); ``enter`` / ``exit`` (pop in / out). ``cfg``: ``morph_s``, ``shadow``."""
     from ..media import count_frames, fps_rational  # noqa: PLC0415
 
     W = int(run["size"][0])
@@ -504,7 +504,10 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
     try:
         for src in run["sources"]:
             frames = _decode(src, run["crop"], (ow, oh), fps, "rgb24")
-            mattes = _decode({**src, "path": src["alpha"]}, run["crop"], (ow, oh), fps, "gray16le") if style == "cutout" else None
+            mattes = None
+            if style == "cutout":
+                alpha = {"path": src["alpha"], "f0": int(src.get("alpha_f0", 0)), "frames": src["frames"]}
+                mattes = _decode(alpha, run["crop"], (ow, oh), fps, "gray16le")
             for cam in frames:
                 vis = visibility(k / fps, dur, bool(run.get("enter")), bool(run.get("exit")), float(cfg.get("morph_s", 0.35)))
                 m = next(mattes) if mattes is not None else None
@@ -525,3 +528,11 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"camera overlay clip has {got} frames, the span needs {n}")
     tmp.replace(dst)
+
+
+def score_region(x: int, y: int, w: int, h: int, W: int, H: int) -> tuple[float, float, float, float]:
+    """The screen area a corner is scored on: the overlay plus 8 % of its width round it, normalised to the frame."""
+    p = 0.08 * w
+    x0, y0 = max(0.0, x - p), max(0.0, y - p)
+    x1, y1 = min(float(W), x + w + p), min(float(H), y + h + p)
+    return x0 / W, y0 / H, (x1 - x0) / W, (y1 - y0) / H
