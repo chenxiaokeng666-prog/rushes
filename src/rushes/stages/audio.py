@@ -97,6 +97,25 @@ def _words_out(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
     return [(t0, t1) for t0, t1, _w in words_in_pieces(read_artifact(ctx.w("words.json"), "words"), from_dicts(pieces))]
 
 
+_MAX_LAG = 8192  # samples: the most latency a denoiser may add
+
+
+def _align(ref: Path, out: Path) -> None:
+    """Shift ``out`` back by its measured latency against ``ref`` and trim it to ``ref``'s length (in place)."""
+    import numpy as np  # noqa: PLC0415
+    import soundfile as sf  # noqa: PLC0415
+
+    from ..audiolab import lag_samples  # noqa: PLC0415
+
+    x, sr = sf.read(str(ref), dtype="float32")
+    y, sr2 = sf.read(str(out), dtype="float32")
+    if sr2 != sr or x.ndim != y.ndim:
+        return
+    lag = max(0, lag_samples(x, y, sr, max_lag=_MAX_LAG, both=False))
+    y = y[lag : lag + len(x)]
+    sf.write(str(out), np.pad(y, [(0, len(x) - len(y))] + [(0, 0)] * (y.ndim - 1)), sr, subtype="FLOAT")
+
+
 def _buses(voice: Path, ctx: Ctx) -> None:
     """The simple chain's buses (declared outputs of the stage): the cleaned voice and a silent FX bus."""
     import soundfile as sf  # noqa: PLC0415
@@ -196,6 +215,7 @@ def audio(ctx: Ctx) -> None:
         d = ctx.w("df")
         d.mkdir(exist_ok=True)
         run(["deep-filter", "-o", d, cur], capture_output=True)
+        _align(cur, d / cur.name)
         cur = d / cur.name
         rep["steps"].append("denoise: DeepFilterNet")
     elif den == "afftdn":
@@ -208,7 +228,13 @@ def audio(ctx: Ctx) -> None:
     rep["steps"] += filters
     voice = ctx.w("voice_clean.wav")
     if filters:
-        run(["ffmpeg", "-v", "error", "-y", "-i", cur, "-af", ",".join(filters), "-c:a", "pcm_f32le", voice])
+        af = ",".join(filters)
+        lagged = den == "afftdn"
+        if lagged:  # afftdn delays its output by its window: pad the end so the tail survives, then shift it back
+            af = f"apad=pad_len={_MAX_LAG}," + af
+        run(["ffmpeg", "-v", "error", "-y", "-i", cur, "-af", af, "-c:a", "pcm_f32le", voice])
+        if lagged:
+            _align(cur, voice)
     else:
         shutil.copy(cur, voice)
     _buses(voice, ctx)
@@ -283,7 +309,7 @@ def audio(ctx: Ctx) -> None:
                 "-i",
                 ctx.w("mix.wav"),
                 "-af",
-                f"volume={g:.2f}dB,aresample=192000,alimiter=limit={10 ** ((tp - 0.3) / 20):.4f}:level=false,aresample=48000",
+                f"volume={g:.2f}dB,aresample=192000,alimiter=limit={10 ** ((tp - 0.3) / 20):.4f}:level=false:latency=true,aresample=48000",
                 "-c:a",
                 "pcm_f32le",
                 tmp,

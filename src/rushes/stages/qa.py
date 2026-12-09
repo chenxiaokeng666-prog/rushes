@@ -1,7 +1,7 @@
 """qa: deterministic gates on the master. A failed gate stops the run: nothing is derived from a failing master.
 
 Gates: resolution, frame count (master frames == sum of piece frames), A/V duration match, integrated loudness and true peak (measured on the delivered AAC), no clipping,
-with ``audio.chain = "voice"`` the voice dynamics gates (``crest`` and ``pause_floor`` measured on the delivered AAC,
+``audio_offset`` (the delivered audio against the spliced source voice, within half a frame), with ``audio.chain = "voice"`` the voice dynamics gates (``crest`` and ``pause_floor`` measured on the delivered AAC,
 ``limiter`` = the master limiter's share of time in gain reduction from work/audio.json),
 no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean, EDL valid,
 caption lint, content lint on the captions, and, when the matte stage ran, matte stability and empty-matte gates
@@ -13,15 +13,27 @@ from __future__ import annotations
 import math
 import re
 import shutil
+from pathlib import Path
 
 from ..artifacts import read_artifact, write_artifact
-from ..audiolab import dynamics_gates, measure
+from ..audiolab import dynamics_gates, lag_samples, measure
 from ..lint import lint_text
 from ..media import count_frames, detect_runs, probe
 from ..pipeline import MEZZ_DIR, Ctx, StageFailed, stage
 from ..timeline import from_dicts, output_fps
 from ..util import log, run
 from .matte import matte_gates
+
+
+def audio_offset_ms(ref: Path, delivered: Path) -> float | None:
+    """How late (ms; negative = early) ``delivered`` runs against ``ref``, by cross-correlation over the first 30 s."""
+    import soundfile as sf  # noqa: PLC0415
+
+    x, sr = sf.read(str(ref), dtype="float32", always_2d=True)
+    y, sr2 = sf.read(str(delivered), dtype="float32", always_2d=True)
+    if sr != sr2 or not len(x) or not len(y):
+        return None
+    return round(lag_samples(x.mean(1), y.mean(1), sr) * 1000 / sr, 2)
 
 
 def contact_sheet(src: str, dst: str, runtime: float) -> None:
@@ -82,6 +94,16 @@ def qa(ctx: Ctx) -> None:
     run(["ffmpeg", "-v", "error", "-y", "-i", F, "-map", "0:a:0", "-c:a", "pcm_f32le", wav])
     ow = read_artifact(ctx.w("words_out.json"), "words_out") if ctx.w("words_out.json").exists() else []
     m = measure(wav, [(w[0], w[1]) for w in ow] or None)
+    edl0 = read_artifact(ctx.w("edl.json"), "edl")
+    mj0 = read_artifact(ctx.o("master.json"), "master") if ctx.o("master.json").exists() else {}
+    if ctx.w("voice_edit.wav").exists() and not mj0.get("bumper_frames"):
+        # the spliced source audio is in sync with the picture by construction: the delivered audio must line up with it
+        off = audio_offset_ms(ctx.w("voice_edit.wav"), wav)
+        tol = min(float(Q["av_sync_ms"]), 500.0 / float(edl0.get("out_fps") or edl0.get("fps") or 30.0))
+        info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1)}
+        g["audio_offset"] = off is not None and abs(off) <= tol
+    else:
+        info["audio_offset_ms"] = "not checked (intro/outro joined, or no spliced voice)"
     wav.unlink()
     target = float(ctx.p("audio.target_lufs"))
     info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {

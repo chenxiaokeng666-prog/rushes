@@ -254,13 +254,19 @@ def test_simple_chain_unchanged(ctx_factory, monkeypatch):
     assert run_stage(ctx, load_stages()["audio"])
     f = _filters(calls)
     assert f[0].startswith("[0:a]atrim=start=0.0000:end=6.0000,asetpts=PTS-STARTPTS,afade=t=in:d=0.0300")
-    assert f[1:3] == [  # this quiet take's room tone sits close enough under its speech for v0.1's afftdn
-        "highpass=f=70.0:poles=2,afftdn=nr=10:nf=-50:tn=1,acompressor=threshold=-24dB:ratio=2:attack=20:release=300:knee=2.8:detection=rms:makeup=1",
+    assert f[1:3] == [  # this quiet take's room tone sits close enough under its speech for v0.1's afftdn (end padded
+        # so the tail survives the latency compensation)
+        "apad=pad_len=8192,highpass=f=70.0:poles=2,afftdn=nr=10:nf=-50:tn=1,acompressor=threshold=-24dB:ratio=2:attack=20:release=300:knee=2.8:detection=rms:makeup=1",
         "loudnorm=I=-16.0:TP=-1.5:LRA=11:<m>:<m>:<m>:<m>:<m>:linear=true,aresample=48000",
     ]
     assert len(f) == 3 or f[3].startswith("volume=")  # v0.1 adds one linear trim when loudnorm misses by > 0.5 LU
     rep = read_artifact(ctx.w("audio.json"), "audio")
     assert "loudness: ffmpeg loudnorm two-pass (linear)" in rep["steps"]
+    from rushes.audiolab import lag_samples
+
+    e, _ = sf.read(ctx.w("voice_edit.wav"), dtype="float32")
+    m, _ = sf.read(ctx.w("mix.wav"), dtype="float32")
+    assert len(m) == len(e) and lag_samples(e, m, SR) == 0  # afftdn's 25 ms latency is taken back
     assert set(rep["gates"]) == {"integrated", "true_peak", "no_clipping"}
     assert rep["pass"]
 
@@ -344,3 +350,39 @@ def test_denoise_keeps_the_voice_on_its_words(tmp_path):
     assert latency(x, y, SR) == 0
     short = x[: SR // 20]  # 50 ms: shorter than the search window
     assert latency(short, np.concatenate([np.zeros(300, np.float32), short]), SR) == 300
+
+
+def test_qa_audio_offset_catches_a_delayed_master(tmp_path):
+    """Synthetic clicks: a master whose audio runs 25 ms late (after one AAC encode) is caught; an aligned one is not."""
+    from rushes.stages.qa import audio_offset_ms
+
+    x = np.zeros(4 * SR, np.float32)
+    for k in range(7):
+        x[int((0.3 + 0.5 * k) * SR) : int((0.3 + 0.5 * k) * SR) + 48] = 0.5
+    sf.write(tmp_path / "ref.wav", x, SR, subtype="FLOAT")
+    for name, delay in (("ok", 0), ("late", 1200)):
+        y = np.concatenate([np.zeros(delay, np.float32), x])[: len(x)]
+        sf.write(tmp_path / f"{name}.wav", y, SR, subtype="FLOAT")
+        run_ = __import__("subprocess").run
+        run_(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                tmp_path / f"{name}.wav",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                tmp_path / f"{name}.m4a",
+            ],
+            check=True,
+        )
+        run_(
+            ["ffmpeg", "-v", "error", "-y", "-i", tmp_path / f"{name}.m4a", "-c:a", "pcm_f32le", tmp_path / f"{name}_d.wav"],
+            check=True,
+        )
+    assert abs(audio_offset_ms(tmp_path / "ref.wav", tmp_path / "ok_d.wav")) <= 1.0
+    assert audio_offset_ms(tmp_path / "ref.wav", tmp_path / "late_d.wav") == pytest.approx(25.0, abs=1.0)

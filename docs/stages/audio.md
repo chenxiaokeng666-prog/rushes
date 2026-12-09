@@ -26,7 +26,7 @@ Two chains, picked by `audio.chain`:
 
 Loudness is measured with ITU-R BS.1770-4 in numpy and checked against pyloudnorm in the tests.
 
-**`simple`**: the v0.1 chain, unchanged. It runs high-pass, denoise (only when the room tone needs it), the optional ffmpeg de-esser (`audio.deess`), a gentle 2:1 leveller, an optional music bed with sidechain ducking, two-pass loudness normalisation, measurement, and one linear trim if the loudness is still off.
+**`simple`**: the v0.1 chain, unchanged except for timing. Its afftdn and trim-limiter latencies are now taken back, so the audio stays on the picture. It runs high-pass, denoise (only when the room tone needs it), the optional ffmpeg de-esser (`audio.deess`), a gentle 2:1 leveller, an optional music bed with sidechain ducking, two-pass loudness normalisation, measurement, and one linear trim if the loudness is still off.
 
 ## Gates
 
@@ -40,6 +40,8 @@ With the voice chain, `audio` gates the finished mix (and `qa` gates the deliver
 | `limiter` | The master limiter takes more than 0.5 dB off for less than this share of the time. | `qa.max_limiter_share` |
 | `pause_floor` | Room tone in the pauses (10th percentile of 50 ms frames at least 120 ms from any word) is at or below the limit. | `qa.max_pause_floor` |
 | `no_clipping` | No sample reaches full scale. | |
+
+`qa` also checks `audio_offset` for both chains. It cross-correlates the delivered audio against the spliced source voice (`work/voice_edit.wav`), which is in sync with the picture by construction, and allows half a frame. It is skipped when an intro or outro is joined.
 
 A failing gate stops the run with the measured values. Gate names listed in `qa.warn_only` only warn.
 
