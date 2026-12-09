@@ -7,6 +7,7 @@ flags, generated from the argparse parsers, so docs and agents never depend on a
 from __future__ import annotations
 
 import argparse
+import contextvars
 import json
 import sys
 from typing import Any
@@ -80,9 +81,17 @@ def envelope(
     }
 
 
+# ``rushes.cli.call`` (the local API) collects the envelope here instead of stdout; per thread / task, never global.
+CAPTURE: contextvars.ContextVar[list | None] = contextvars.ContextVar("rushes_capture", default=None)
+
+
 def emit(env: dict, compact: bool = False) -> int:
     """Print the envelope as the only thing on stdout (``compact``: on one line, the last line after NDJSON events of
-    ``rushes run --events -``); return the process exit code."""
+    ``rushes run --events -``); return the process exit code. Under ``cli.call`` the envelope is captured instead."""
+    sink = CAPTURE.get()
+    if sink is not None:
+        sink.append(json.loads(json.dumps(env, default=str)))  # exactly what stdout would carry
+        return EXIT["ok"] if env["ok"] else EXIT[(env.get("error") or {}).get("kind") or "stage_failed"]
     sys.stdout.write(json.dumps(env, indent=None if compact else 1, default=str) + "\n")
     sys.stdout.flush()
     if env["ok"]:
@@ -126,7 +135,15 @@ def contract() -> dict:
         "exit_codes": EXIT,
         "commands": cmds,
         "events": events_contract(),
+        "serve": serve_contract(),
     }
+
+
+def serve_contract() -> dict:
+    """``rushes serve``: the local API's endpoints, the CLI command each mirrors, and what this build supports."""
+    from .serve.spec import describe  # noqa: PLC0415 (standard library only: no web framework imported)
+
+    return describe()
 
 
 def events_contract() -> dict:

@@ -17,6 +17,7 @@
   rushes bench matte --clip PATH [--engines ...]    speed, memory, stability and halo per engine and backend
 
   rushes contract                                   the JSON contract: commands, flags, error kinds, exit codes
+  rushes serve [--root DIR] [--open]                local API + web UI on 127.0.0.1 (token; extra rushes[serve])
 
 Every command takes --json: one envelope object on stdout, logs on stderr (see docs/agents.md).
 """
@@ -73,6 +74,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if s and s not in STAGE_NAMES:
             raise RushesError("usage", f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", fix="use one of `rushes stages`")
     ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof, no_signoff=args.no_signoff)
+    _sigterm_interrupts()  # a cancelled run (rushes serve, a process manager) still gets its error + run_end events
     human = not args.json
     if args.events == "-":
         args.json = True  # stdout carries only JSON lines: the events, then the compact envelope
@@ -110,6 +112,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         return emit(envelope("run", False, summary, err), compact=args.events == "-")
     print(f"FAILED: {ctx.outdir}\n{name}: {err.message}" + (f"\nfix: {err.fix}" if err.fix else ""), file=sys.stderr)
     return EXIT[err.kind]
+
+
+def _sigterm_interrupts() -> None:
+    import signal  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    def interrupt(signum: int, frame: object) -> None:
+        raise KeyboardInterrupt
+
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, interrupt)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -585,6 +598,12 @@ def cmd_contract(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .serve import serve  # noqa: PLC0415
+
+    return serve(args)
+
+
 class _Parser(argparse.ArgumentParser):
     """Usage errors become a RushesError so --json callers get an envelope; human mode keeps argparse's output."""
 
@@ -749,6 +768,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(fn=cmd_bench)
 
+    p = sub.add_parser(
+        "serve", help="local API and web UI for a folder of takes: 127.0.0.1 (or a private LAN address), session token"
+    )
+    p.add_argument("--root", default=".", help="folder whose subfolders are takes (default: the current folder)")
+    p.add_argument("--host", default="127.0.0.1", help="bind address: loopback (default) or a private LAN address")
+    p.add_argument("--port", type=int, default=0, help="port (default 0: a free one)")
+    p.add_argument("--open", action="store_true", help="open the default browser on the tokenised URL")
+    p.add_argument("--allow-origin", action="append", default=[], help="extra Origin to accept (tauri://localhost)")
+    p.add_argument("--ui", help="folder of the built web UI (default: the packaged one, else a placeholder page)")
+    p.add_argument("--profile-path", action="append", default=[], help="extra profile directory (repeatable)")
+    p.add_argument("--json", action="store_true", help="errors as a JSON envelope (the ready line is always JSON)")
+    p.set_defaults(fn=cmd_serve)
+
     p = sub.add_parser("contract", help="the JSON contract: commands, flags, error kinds, exit codes")
     p.add_argument("--json", action="store_true")
     p.add_argument("--markdown", action="store_true", help="the contract as the docs/reference/cli.md page")
@@ -763,22 +795,49 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(raw)
         return int(args.fn(args) or 0)
-    except ProfileError as e:
-        err = RushesError(
-            "profile_invalid", str(e), fix="run `rushes profile validate <name>` or `rushes profile explain <name>`"
-        )
-    except RushesError as e:
-        err = e
-    except KeyboardInterrupt:
-        err = RushesError("interrupted", "interrupted (Ctrl-C)", fix="re-run the command")
-    except Exception as e:  # noqa: BLE001
-        traceback.print_exc(file=sys.stderr)
-        err = RushesError("internal", str(e), fix="re-run without --json to see the traceback, or report a bug")
+    except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001
+        err = _as_error(e)
     if _Parser.json_mode:
         return emit(envelope(_command(args) if args else _argv_command(raw), False, {}, err), compact=_events_on_stdout(raw))
     prefix = {"profile_invalid": "profile error: ", "publish_refused": "publish refused: "}.get(err.kind, "")
     print(prefix + err.message, file=sys.stderr)
     return EXIT[err.envelope_kind]
+
+
+def _as_error(e: BaseException) -> RushesError:
+    if isinstance(e, ProfileError):
+        return RushesError(
+            "profile_invalid", str(e), fix="run `rushes profile validate <name>` or `rushes profile explain <name>`"
+        )
+    if isinstance(e, RushesError):
+        return e
+    if isinstance(e, KeyboardInterrupt):
+        return RushesError("interrupted", "interrupted (Ctrl-C)", fix="re-run the command")
+    traceback.print_exception(e, file=sys.stderr)
+    return RushesError("internal", str(e), fix="re-run without --json to see the traceback, or report a bug")
+
+
+def call(argv: list[str]) -> tuple[dict, int]:
+    """Run ``rushes <argv> --json`` in this process and return the envelope it would print and its exit code. The
+    local API (``rushes serve``) answers through this, so its JSON is the CLI's JSON by construction."""
+    from .contract import CAPTURE  # noqa: PLC0415
+
+    raw = [*argv, "--json"] if "--json" not in argv else list(argv)
+    _Parser.json_mode = True
+    sink: list[dict] = []
+    token = CAPTURE.set(sink)
+    args = None
+    try:
+        try:
+            args = build_parser().parse_args(raw)
+            rc = int(args.fn(args) or 0)
+        except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001
+            rc = emit(envelope(_command(args) if args else _argv_command(raw), False, {}, _as_error(e)))
+        if not sink:
+            rc = emit(envelope(_argv_command(raw), False, {}, RushesError("internal", "the command printed no envelope")))
+        return sink[-1], rc
+    finally:
+        CAPTURE.reset(token)
 
 
 def _argv_command(raw: list[str]) -> str:

@@ -1,0 +1,306 @@
+"""rushes serve: the guard over HTTP, confinement, CLI parity, sign-off, feedback 501, data, open-folder."""
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("starlette")
+pytest.importorskip("httpx")
+
+from starlette.testclient import TestClient  # noqa: E402
+
+from rushes.cli import main  # noqa: E402
+from rushes.serve.app import Config, build_app  # noqa: E402
+from rushes.serve.guard import allowed_hosts  # noqa: E402
+
+from .conftest import has_ffmpeg  # noqa: E402
+
+PORT = 8765
+TOKEN = "test-token-0123456789"
+BASE = f"http://127.0.0.1:{PORT}"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+def make_client(root: Path, host: str = "127.0.0.1", client=("127.0.0.1", 50000), **kw) -> TestClient:
+    cfg = Config(root=root, token=TOKEN, hosts=allowed_hosts(host, PORT), **kw)
+    hp = f"[{host}]:{PORT}" if ":" in host else f"{host}:{PORT}"
+    return TestClient(build_app(cfg), base_url=f"http://{hp}", client=client)
+
+
+@pytest.fixture
+def root(tmp_path):
+    r = tmp_path / "root"
+    (r / "take1").mkdir(parents=True)
+    (r / "take1" / "take.mp4").write_bytes(b"\x00" * 10)
+    return r
+
+
+@pytest.fixture
+def served(sample_run):
+    """The session's sample run laid out as a serve root: <root>/take/_rushes/talking-head."""
+    root = sample_run.take.parent
+    dst = sample_run.take / "_rushes" / "talking-head"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(sample_run.out), dst)
+    for junk in ("session.json",):
+        (root / junk).unlink(missing_ok=True)
+    return root
+
+
+# ------------------------------------------------------------------------------------------------ guard
+
+
+def test_no_token_401(root):
+    c = make_client(root)
+    for path in ("/api/takes", "/api/contract", "/", "/media/take1/talking-head/master"):
+        r = c.get(path)
+        assert r.status_code == 401, path
+        env = r.json()
+        assert env["rushes_json"] == 1 and env["ok"] is False and env["error"]["fix"]
+    assert c.get("/api/takes", headers={"Authorization": "Bearer nope"}).status_code == 401
+    assert c.get("/api/takes?t=nope").status_code == 401
+
+
+def test_token_by_header_query_and_cookie(root):
+    c = make_client(root)
+    assert c.get("/api/takes", headers=AUTH).status_code == 200
+    r = c.get(f"/?t={TOKEN}")
+    assert r.status_code == 200 and "rushes_t=" in r.headers["set-cookie"]
+    assert "HttpOnly" in r.headers["set-cookie"] and "SameSite=Strict" in r.headers["set-cookie"]
+    assert c.get("/api/takes").status_code == 200  # the cookie now carries it
+
+
+def test_bad_host_421(root):
+    c = make_client(root)
+    for host in ("evil.example", f"evil.example:{PORT}", "127.0.0.1:1", "localhost"):
+        assert c.get("/api/takes", headers={**AUTH, "Host": host}).status_code == 421, host
+    assert c.get("/api/takes", headers={**AUTH, "Host": f"localhost:{PORT}"}).status_code == 200
+
+
+def test_bad_origin_403(root):
+    c = make_client(root)
+    for o in ("http://evil.example", "null", f"http://127.0.0.1:{PORT + 1}", "tauri://localhost"):
+        r = c.get("/api/takes", headers={**AUTH, "Origin": o})
+        assert r.status_code == 403, o
+        assert "access-control-allow-origin" not in r.headers
+    assert c.get("/api/takes", headers={**AUTH, "Origin": BASE}).status_code == 200
+
+
+def test_allowed_extra_origin_gets_cors(root):
+    c = make_client(root, allow_origins=("tauri://localhost",))
+    r = c.get("/api/takes", headers={**AUTH, "Origin": "tauri://localhost"})
+    assert r.status_code == 200 and r.headers["access-control-allow-origin"] == "tauri://localhost"
+
+
+def test_lan_bind_hosts(root):
+    c = make_client(root, host="192.168.1.20", client=("192.168.1.30", 5000))
+    assert c.get("/api/takes", headers=AUTH).status_code == 200
+    assert c.get("/api/takes", headers={**AUTH, "Origin": f"http://192.168.1.20:{PORT}"}).status_code == 200
+    assert c.get("/api/takes", headers={**AUTH, "Host": f"127.0.0.1:{PORT}"}).status_code == 421
+    assert c.get("/api/takes", headers={**AUTH, "Origin": f"http://127.0.0.1:{PORT}"}).status_code == 403
+
+
+def test_static_ui_needs_token(tmp_path, root):
+    ui = tmp_path / "ui"
+    (ui / "assets").mkdir(parents=True)
+    (ui / "index.html").write_text("<html>ui</html>")
+    (ui / "assets" / "app.js").write_text("1")
+    c = make_client(root, ui_dir=ui)
+    assert c.get("/assets/app.js").status_code == 401
+    assert c.get(f"/?t={TOKEN}").text == "<html>ui</html>"
+    assert c.get("/assets/app.js").status_code == 200  # cookie
+
+
+# ------------------------------------------------------------------------------------------------ confinement
+
+
+def test_take_outside_root_refused(tmp_path, root):
+    secret = tmp_path / "secret"
+    (secret / "_rushes" / "talking-head" / "out").mkdir(parents=True)
+    (secret / "_rushes" / "talking-head" / "out" / "master.mp4").write_bytes(b"x")
+    os.symlink(secret, root / "linked")
+    c = make_client(root)
+    for path in (
+        "/api/takes/..%2Fsecret/status",
+        "/api/takes/%2e%2e/status",
+        "/api/takes/linked/status",
+        "/api/takes/_rushes/status",
+        "/media/linked/talking-head/master",
+        "/media/take1/..%2F..%2Fsecret/master",
+        "/media/take1/talking-head/preview/..%2F..%2F..%2Fsecret%2F_rushes%2Ftalking-head%2Fout%2Fmaster.mp4",
+        "/media/take1/talking-head/preview/out/../../../secret/_rushes/talking-head/out/master.mp4",
+    ):
+        r = c.get(path, headers=AUTH)
+        assert r.status_code in (404, 400), (path, r.status_code)
+        assert r.content != b"x"
+    takes = c.get("/api/takes", headers=AUTH).json()["data"]
+    assert [t["take"] for t in takes] == ["take1"]
+
+
+def test_profile_must_be_a_name(root):
+    c = make_client(root)
+    for p in ("../x", "x.toml", "/etc/passwd"):
+        r = c.get("/api/takes/take1/status", params={"profile": p}, headers=AUTH)
+        assert r.status_code == 400 and r.json()["error"]["kind"] == "usage", p
+
+
+def test_preview_only_media_under_out_or_work(root):
+    run = root / "take1" / "_rushes" / "talking-head"
+    (run / "out").mkdir(parents=True)
+    (run / "out" / "contact.jpg").write_bytes(b"jpg")
+    (run / "state.json").write_text("{}")
+    (run / "out" / "qa.json").write_text("{}")
+    c = make_client(root)
+    assert c.get("/media/take1/talking-head/preview/out/contact.jpg", headers=AUTH).content == b"jpg"
+    assert c.get("/media/take1/talking-head/preview/state.json", headers=AUTH).status_code == 404
+    assert c.get("/media/take1/talking-head/preview/out/qa.json", headers=AUTH).status_code == 404
+
+
+# ------------------------------------------------------------------------------------------------ parity with the CLI
+
+
+def _cli(argv, capsys) -> dict:
+    capsys.readouterr()
+    main([*argv, "--json"])
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_parity_with_cli(served, capsys):
+    c = make_client(served)
+    take = str(served / "take")
+    cases = [
+        ("/api/takes/take/status", ["status", take, "--profile", "talking-head"]),
+        ("/api/takes/take/review-pack", ["review-pack", take, "--profile", "talking-head"]),
+        ("/api/takes/take/signoff", ["signoff", "status", take, "--profile", "talking-head"]),
+        ("/api/contract", ["contract"]),
+    ]
+    for path, argv in cases:
+        got = c.get(path, headers=AUTH)
+        want = _cli(argv, capsys)
+        assert got.status_code == 200, (path, got.text[:300])
+        assert got.json() == want, path
+    takes = c.get("/api/takes", headers=AUTH).json()["data"]
+    assert takes[0]["take"] == "take" and takes[0]["runs"][0]["status"] == "done" and takes[0]["runs"][0]["master"]
+
+
+def test_contract_serve_section(root, capsys):
+    env = _cli(["contract"], capsys)
+    sv = env["data"]["serve"]
+    assert sv["capabilities"]["feedback"] is False and "draft" in sv["capabilities"]
+    paths = {(e["method"], e["path"]) for e in sv["endpoints"]}
+    assert ("GET", "/api/takes/{take}/status") in paths and ("WS", "/api/events/{take}") in paths
+    c = make_client(root, client=("192.168.1.30", 5000), host="192.168.1.20")
+    assert c.get("/api/contract", headers=AUTH).json()["data"]["serve"]["capabilities"]["open_folder"] is False
+    c = make_client(root)
+    assert c.get("/api/contract", headers=AUTH).json()["data"]["serve"]["capabilities"]["open_folder"] is True
+
+
+def test_openapi_lists_every_route(root):
+    import yaml
+
+    from rushes.serve.spec import ENDPOINTS
+
+    spec = yaml.safe_load((Path(__file__).resolve().parents[1] / "docs" / "reference" / "serve-api.yaml").read_text())
+    assert spec["openapi"].startswith("3.1")
+    app = make_client(root).app
+    routes = {r.path for r in app.routes if hasattr(r, "path") and r.path not in ("/", "")}
+    spec_paths = set(spec["paths"])
+    spec_paths |= {p.replace("{path}", "{path:path}") for p in spec_paths}
+    assert routes <= spec_paths, routes - spec_paths
+    for m, p, _ in ENDPOINTS:
+        assert p in spec["paths"], p
+        assert (m.lower() if m != "WS" else "get") in spec["paths"][p], (m, p)
+
+
+# ------------------------------------------------------------------------------------------------ sign-off, feedback
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_signoff_post_signs_and_409_when_locked(served):
+    from rushes.cache import RunLock
+
+    c = make_client(served)
+    r = c.post("/api/takes/take/signoff/cut", json={"profile": "talking-head", "note": "pieces ok"}, headers=AUTH)
+    assert r.status_code == 200, r.text
+    d = r.json()["data"]
+    assert d["signed"] == "cut" and d["groups"][0]["state"] == "signed" and d["groups"][0]["note"] == "pieces ok"
+    r = c.post("/api/takes/take/signoff/package", json={}, headers=AUTH)
+    assert r.status_code == 400 and r.json()["error"]["kind"] == "usage"  # out of order
+    with RunLock(served / "take" / "_rushes" / "talking-head"):
+        r = c.post("/api/takes/take/signoff/look", json={}, headers=AUTH)
+    assert r.status_code == 409 and r.json()["error"]["kind"] == "locked" and r.json()["error"]["fix"]
+    assert c.post("/api/takes/take/signoff/nope", json={}, headers=AUTH).status_code == 404
+
+
+def test_feedback_501_with_fix(root):
+    c = make_client(root)
+    for m, path in (
+        ("get", "/api/takes/take1/feedback"),
+        ("post", "/api/takes/take1/feedback"),
+        ("post", "/api/takes/take1/feedback/apply"),
+    ):
+        r = getattr(c, m)(path, headers=AUTH)
+        assert r.status_code == 501 and r.json()["error"]["fix"], path
+
+
+def test_draft_tier_501_until_r1(root):
+    from rushes.serve.spec import capabilities
+
+    if capabilities()["draft"]:
+        pytest.skip("R1 is merged")
+    r = make_client(root).post("/api/takes/take1/run", json={"tier": "draft"}, headers=AUTH)
+    assert r.status_code == 501
+
+
+def test_run_body_validated(root):
+    c = make_client(root)
+    for body in ({"to": "nope"}, {"only": "cut"}, {"set": ["novalue"]}, {"tier": "x"}, {"profile": "../x"}):
+        r = c.post("/api/takes/take1/run", json=body, headers=AUTH)
+        assert r.status_code == 400, body
+    assert c.post("/api/takes/take1/run", content=b"[1]", headers=AUTH).status_code == 400
+    assert c.post("/api/takes/take1/rerun", json={"profile": "talking-head"}, headers=AUTH).status_code == 400
+
+
+# ------------------------------------------------------------------------------------------------ data, qa, open
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_data_words_edl_qa(served):
+    c = make_client(served)
+    edl = c.get("/api/takes/take/data/edl", headers=AUTH).json()
+    assert edl["ok"] and edl["command"] == "serve data" and edl["data"]["pieces"]
+    words = c.get("/api/takes/take/data/words", headers=AUTH).json()["data"]
+    assert words["words"][0][2]
+    qa = c.get("/api/takes/take/qa", headers=AUTH).json()
+    assert qa["ok"] and qa["data"]
+    assert c.get("/api/takes/take/data/secrets", headers=AUTH).status_code == 404
+
+
+def test_data_missing_has_fix(root):
+    r = make_client(root).get("/api/takes/take1/data/edl", headers=AUTH)
+    assert r.status_code == 404 and "--to cut" in r.json()["error"]["fix"]
+
+
+def test_open_folder(root, monkeypatch):
+    import rushes.serve.app as A
+
+    opened = []
+    monkeypatch.setattr(A, "launch_folder", lambda p: opened.append(p))
+    run = root / "take1" / "_rushes" / "talking-head"
+    (run / "out").mkdir(parents=True)
+    c = make_client(root)
+    r = c.post("/api/takes/take1/open", json={"profile": "talking-head", "what": "out"}, headers=AUTH)
+    assert r.status_code == 200 and r.json()["data"]["path"] == str((run / "out").resolve())
+    assert opened == [(run / "out").resolve()]
+    r = c.post("/api/takes/take1/open", json={"what": "take"}, headers=AUTH)
+    assert r.status_code == 200 and opened[-1] == (root / "take1").resolve()
+    assert c.post("/api/takes/take1/open", json={"what": "/etc"}, headers=AUTH).status_code == 400
+    assert c.post("/api/takes/..%2F..%2Fetc/open", json={"what": "take"}, headers=AUTH).status_code == 404
+    lan = make_client(root, host="192.168.1.20", client=("192.168.1.30", 5000))
+    r = lan.post("/api/takes/take1/open", json={"what": "out"}, headers=AUTH)
+    assert r.status_code == 403 and r.json()["error"]["file"] == str((run / "out").resolve())
+    assert len(opened) == 2

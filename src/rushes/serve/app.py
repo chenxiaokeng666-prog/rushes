@@ -1,0 +1,700 @@
+"""The ``rushes serve`` application (Starlette): routes, the guard middleware and the events WebSocket.
+
+Every endpoint that mirrors a CLI command builds that command's argv and answers with ``cli.call``: the envelope
+``rushes <cmd> --json`` prints. docs/reference/serve-api.yaml is the spec; docs/reference/serve.md the guide.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ipaddress
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from http.cookies import SimpleCookie
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import anyio
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, Response
+from starlette.routing import Mount, Route, WebSocketRoute
+from starlette.staticfiles import StaticFiles
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+from ..contract import RushesError, envelope
+from .guard import COOKIE, Refused, check_host, check_origin, confine, safe_name, token_ok
+from .runs import Runs
+
+VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mts"}
+MEDIA_EXT = VIDEO_EXT | {".jpg", ".jpeg", ".png", ".webp", ".gif", ".wav", ".m4a", ".mp3"}
+STATUS = {"usage": 400, "profile_invalid": 400, "locked": 409, "gate_failed": 409, "missing_tool": 503}
+DEFAULT_PROFILE = "talking-head"
+FOLLOW_POLL_S = 0.15
+
+
+@dataclass
+class Config:
+    root: Path
+    token: str
+    hosts: frozenset[str]
+    allow_origins: tuple[str, ...] = ()
+    ui_dir: Path | None = None
+    profile_paths: tuple[str, ...] = ()
+    runs: Runs | None = field(default=None)
+
+
+def _json(env: dict, status: int | None = None) -> Response:
+    if status is None:
+        status = 200 if env["ok"] else STATUS.get((env.get("error") or {}).get("kind"), 500)
+    body = json.dumps(env, default=str)
+    return Response(body, status_code=status, media_type="application/json")
+
+
+def _err(command: str, kind: str, message: str, fix: str, status: int | None = None) -> Response:
+    return _json(envelope(command, False, {}, RushesError(kind, message, fix=fix)), status)
+
+
+def _ok(command: str, data: object, status: int = 200) -> Response:
+    return _json(envelope(command, True, data), status)  # type: ignore[arg-type]
+
+
+class _NotFound(Exception):
+    def __init__(self, what: str, fix: str = "list takes with GET /api/takes"):
+        self.what, self.fix = what, fix
+
+
+# ------------------------------------------------------------------------------------------------ guard middleware
+
+
+class Guard:
+    """Host (DNS rebinding), Origin and token on every HTTP request and WebSocket handshake, before any route."""
+
+    def __init__(self, app, cfg: Config):  # noqa: ANN001
+        self.app, self.cfg = app, cfg
+
+    async def __call__(self, scope, receive, send):  # noqa: ANN001
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        if not check_host(headers.get("host"), self.cfg.hosts):
+            return await self._refuse(scope, receive, send, 421, "the Host header is not this server's address")
+        origin = headers.get("origin")
+        if not check_origin(origin, self.cfg.hosts, self.cfg.allow_origins):
+            return await self._refuse(scope, receive, send, 403, f"Origin {origin} is not allowed")
+        given_q = (query.get("t") or [None])[0]
+        auth = headers.get("authorization", "")
+        given_h = auth[7:].strip() if auth.lower().startswith("bearer ") else None
+        given_c = None
+        if "cookie" in headers:
+            c = SimpleCookie()
+            try:
+                c.load(headers["cookie"])
+                given_c = c[COOKIE].value if COOKIE in c else None
+            except Exception:  # noqa: BLE001 (a malformed cookie header is no token)
+                given_c = None
+        token = self.cfg.token
+        if not any(token_ok(g, token) for g in (given_h, given_q, given_c)):
+            return await self._refuse(scope, receive, send, 401, "missing or wrong session token")
+        if scope["type"] == "http" and token_ok(given_q, token) and not token_ok(given_c, token):
+            cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict".encode()
+
+            async def send_cookie(msg):  # noqa: ANN001
+                if msg["type"] == "http.response.start":
+                    msg = dict(msg, headers=[*msg.get("headers", []), (b"set-cookie", cookie)])
+                await send(msg)
+
+            return await self.app(scope, receive, send_cookie)
+        extra = origin if origin and origin in self.cfg.allow_origins else None
+        if extra and scope["type"] == "http":
+
+            async def send_cors(msg):  # noqa: ANN001
+                if msg["type"] == "http.response.start":
+                    msg = dict(
+                        msg,
+                        headers=[*msg.get("headers", []), (b"access-control-allow-origin", extra.encode()), (b"vary", b"Origin")],
+                    )
+                await send(msg)
+
+            return await self.app(scope, receive, send_cors)
+        return await self.app(scope, receive, send)
+
+    async def _refuse(self, scope, receive, send, status: int, message: str):  # noqa: ANN001
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return None
+        fix = {
+            401: "open the URL the server printed (it carries ?t=<token>), or send Authorization: Bearer <token>",
+            421: "use the address the server printed (127.0.0.1 or its LAN address, with the port)",
+            403: "load the UI from the server's own address",
+        }[status]
+        resp = _err("serve", "usage", message, fix, status)
+        await resp(scope, receive, send)
+        return None
+
+
+# ------------------------------------------------------------------------------------------------ the app
+
+
+def build_app(cfg: Config) -> Starlette:
+    root = Path(os.path.realpath(cfg.root))
+    runs = cfg.runs or Runs(root)
+    cfg.runs = runs
+
+    def take_dir(take: str) -> Path:
+        if not safe_name(take, spaces=True):
+            raise _NotFound(f"take {take!r}")
+        try:
+            p = confine(root, take)
+        except Refused:
+            raise _NotFound(f"take {take!r}") from None
+        if not p.is_dir():
+            raise _NotFound(f"take {take!r}")
+        return p
+
+    def profile_of(value: str | None) -> str:
+        prof = value or DEFAULT_PROFILE
+        if not safe_name(prof) or "." in prof:
+            raise RushesError(
+                "usage",
+                f"profile {prof!r} is not a profile name",
+                fix="pass a name: GET /api/contract lists none; see `rushes profile list`",
+            )
+        return prof
+
+    def profile_flags() -> list[str]:
+        dirs = [*cfg.profile_paths, *([str(root / "profiles")] if (root / "profiles").is_dir() else [])]
+        return [x for d in dirs for x in ("--profile-path", d)]
+
+    def run_dir(take: str, prof: str) -> tuple[Path, Path]:
+        t = take_dir(take)
+        try:
+            return t, confine(t, "_rushes", prof)
+        except Refused:
+            raise _NotFound(f"run folder of {take}/{prof}") from None
+
+    def rerun_cmd(take: str, prof: str) -> str:
+        return f"rushes run {take} --profile {prof}"
+
+    async def cli(argv: list[str]) -> Response:
+        from ..cli import call  # noqa: PLC0415
+
+        env, _rc = await anyio.to_thread.run_sync(call, argv)
+        return _json(env)
+
+    def handle(command: str):  # noqa: ANN202
+        """Turn guard / usage exceptions of a handler into envelopes."""
+
+        def deco(fn):  # noqa: ANN001, ANN202
+            async def wrapped(request: Request) -> Response:
+                try:
+                    return await fn(request)
+                except _NotFound as e:
+                    return _err(command, "usage", f"not found: {e.what}", e.fix, 404)
+                except RushesError as e:
+                    return _json(envelope(command, False, {}, e))
+                except NotImplementedError as e:
+                    return _err(command, "usage", str(e), "not available on this platform", 501)
+
+            return wrapped
+
+        return deco
+
+    # -------------------------------------------------------------------------------- mirrors of CLI commands
+
+    @handle("contract")
+    async def contract_ep(request: Request) -> Response:
+        from ..cli import call  # noqa: PLC0415
+
+        env, _rc = await anyio.to_thread.run_sync(call, ["contract"])
+        if env["ok"]:  # the one per-request flag: the file manager opens on the serve host, so only for a local client
+            env["data"]["serve"]["capabilities"]["open_folder"] = _loopback(request)
+        return _json(env)
+
+    @handle("serve open")
+    async def open_ep(request: Request) -> Response:
+        take = request.path_params["take"]
+        body = await _body(request)
+        prof = profile_of(body.get("profile"))
+        what = body.get("what") or "out"
+        t, run = run_dir(take, prof)
+        try:
+            target = {"take": t, "run": run, "out": confine(run, "out")}[what]
+        except KeyError:
+            raise RushesError("usage", f"what {what!r}", fix='"what": "out", "run" or "take"') from None
+        except Refused:
+            raise _NotFound(f"{take}/{prof}/{what}") from None
+        if not target.is_dir():
+            raise _NotFound(str(target), f"{rerun_cmd(take, prof)} (the folder is made by the first run)")
+        if not _loopback(request):
+            err = RushesError(
+                "usage",
+                f"the folder is on the serve host: {target}",
+                fix="copy the path; folders open only for a client on the same machine",
+                file=str(target),
+            )
+            return _json(envelope("serve open", False, {"path": str(target)}, err), 403)
+        launch_folder(target)
+        return _ok("serve open", {"path": str(target)})
+
+    @handle("status")
+    async def status_ep(request: Request) -> Response:
+        take = request.path_params["take"]
+        t = take_dir(take)
+        return await cli(["status", str(t), "--profile", profile_of(request.query_params.get("profile")), *profile_flags()])
+
+    @handle("review-pack")
+    async def review_pack_ep(request: Request) -> Response:
+        t = take_dir(request.path_params["take"])
+        return await cli(["review-pack", str(t), "--profile", profile_of(request.query_params.get("profile")), *profile_flags()])
+
+    @handle("signoff status")
+    async def signoff_status_ep(request: Request) -> Response:
+        t = take_dir(request.path_params["take"])
+        return await cli(
+            ["signoff", "status", str(t), "--profile", profile_of(request.query_params.get("profile")), *profile_flags()]
+        )
+
+    @handle("signoff")
+    async def signoff_ep(request: Request) -> Response:
+        group = request.path_params["group"]
+        if group not in ("cut", "look", "package"):
+            raise _NotFound(f"sign-off group {group!r}", "use cut, look or package")
+        t = take_dir(request.path_params["take"])
+        body = await _body(request)
+        argv = [
+            "signoff",
+            group,
+            str(t),
+            "--profile",
+            profile_of(body.get("profile") or request.query_params.get("profile")),
+            *profile_flags(),
+        ]
+        for k in ("note", "sample"):
+            if body.get(k) is not None:
+                argv += [f"--{k}", _text(body[k], k)]
+        return await cli(argv)
+
+    @handle("feedback")
+    async def feedback_ep(request: Request) -> Response:
+        take_dir(request.path_params["take"])
+        return _err(
+            "feedback",
+            "usage",
+            "feedback (R3) is not in this build",
+            "wait for the R3 merge; GET /api/contract data.serve.capabilities.feedback says when it is live",
+            501,
+        )
+
+    # -------------------------------------------------------------------------------- runs
+
+    def _run_argv(t: Path, body: dict) -> list[str]:
+        from ..pipeline import STAGE_NAMES  # noqa: PLC0415
+        from .spec import capabilities  # noqa: PLC0415
+
+        prof = profile_of(body.get("profile"))
+        argv = ["run", str(t), "--profile", prof, *profile_flags()]
+        for k, flag in (("from", "--from"), ("to", "--to")):
+            if body.get(k):
+                argv += [flag, _stage(body[k], STAGE_NAMES)]
+        if body.get("only"):
+            argv += ["--only", *(_stage(s, STAGE_NAMES) for s in _list(body["only"], "only"))]
+        for s in _list(body.get("set") or [], "set"):
+            if "=" not in s or "\n" in s:
+                raise RushesError("usage", f"set entry {s!r} is not KEY=VALUE", fix='"set": ["cut.max_pause=0.6"]')
+            argv += ["--set", s]
+        if body.get("force"):
+            argv.append("--force")
+        if body.get("no_signoff"):
+            argv.append("--no-signoff")
+        tier = body.get("tier") or "full"
+        if tier not in ("full", "draft"):
+            raise RushesError("usage", f"tier {tier!r}", fix='"tier": "full" or "draft"')
+        if tier == "draft":
+            if not capabilities()["draft"]:
+                raise NotImplementedError("the draft tier (R1) is not in this build")
+            argv += ["--tier", "draft"]
+        return argv
+
+    async def _start(request: Request, body: dict) -> Response:
+        take = request.path_params["take"]
+        t = take_dir(take)
+        argv = _run_argv(t, body)
+        prof = argv[argv.index("--profile") + 1]
+        _, outdir = run_dir(take, prof)
+        run = await anyio.to_thread.run_sync(runs.start, take, prof, outdir, argv)
+        return _ok("serve run", run.view(), 202)
+
+    @handle("serve run")
+    async def run_ep(request: Request) -> Response:
+        return await _start(request, await _body(request))
+
+    @handle("serve run")
+    async def rerun_ep(request: Request) -> Response:
+        body = await _body(request)
+        if not body.get("stage"):
+            raise RushesError("usage", "rerun needs a stage", fix='{"profile": "talking-head", "stage": "captions"}')
+        return await _start(request, {**body, "only": [body["stage"]], "force": True, "from": None, "to": None, "tier": "full"})
+
+    @handle("serve runs")
+    async def runs_ep(request: Request) -> Response:
+        return _ok("serve runs", [r.view() for r in runs.list()])
+
+    def _run_of(request: Request):  # noqa: ANN202
+        run = runs.get(request.path_params["run_id"])
+        if run is None:
+            raise _NotFound(f"run {request.path_params['run_id']!r}", "list runs with GET /api/runs")
+        return run
+
+    @handle("serve runs")
+    async def run_get_ep(request: Request) -> Response:
+        return _ok("serve runs", _run_of(request).view())
+
+    def _control(action: str):  # noqa: ANN202
+        @handle(f"serve {action}")
+        async def ep(request: Request) -> Response:
+            run = _run_of(request)
+            getattr(runs, action)(run)
+            return _ok(f"serve {action}", run.view())
+
+        return ep
+
+    # -------------------------------------------------------------------------------- serve-only data
+
+    @handle("serve takes")
+    async def takes_ep(request: Request) -> Response:
+        return _ok("serve takes", await anyio.to_thread.run_sync(_takes, root, runs))
+
+    @handle("serve qa")
+    async def qa_ep(request: Request) -> Response:
+        take = request.path_params["take"]
+        prof = profile_of(request.query_params.get("profile"))
+        _, run = run_dir(take, prof)
+        p = run / "out" / "qa.json"
+        if not p.is_file():
+            raise _NotFound("out/qa.json", f"{rerun_cmd(take, prof)} --to qa")
+        return _ok("serve qa", json.loads(p.read_text()))
+
+    @handle("serve data")
+    async def data_ep(request: Request) -> Response:
+        from . import media  # noqa: PLC0415
+
+        take, name = request.path_params["take"], request.path_params["name"]
+        prof = profile_of(request.query_params.get("profile"))
+        _, run = run_dir(take, prof)
+        if name == "peaks":
+            n = _int(request.query_params.get("n"), 2000, 100, 20000, "n")
+            try:
+                return _ok("serve data", await anyio.to_thread.run_sync(media.peaks, run, n, rerun_cmd(take, prof)))
+            except media.NotThere as e:
+                raise _NotFound(e.message, e.fix) from None
+        rel = {"words": "work/words_out.json", "edl": "work/edl.json"}.get(name)
+        if rel is None:
+            raise _NotFound(f"data {name!r}", "use words, edl or peaks")
+        p = run / rel
+        if not p.is_file():
+            raise _NotFound(rel, f"{rerun_cmd(take, prof)} --to cut")
+        return _ok("serve data", json.loads(p.read_text()))
+
+    # -------------------------------------------------------------------------------- media
+
+    def _media(request: Request) -> tuple[str, str, Path]:
+        take, prof = request.path_params["take"], request.path_params["profile"]
+        profile_of(prof)
+        return take, prof, run_dir(take, prof)[1]
+
+    def _file(p: Path, what: str, fix: str, request: Request, no_store: bool = False) -> Response:
+        if not p.is_file():
+            raise _NotFound(what, fix)
+        headers = {"Cache-Control": "no-store"} if no_store else None
+        return FileResponse(p, headers=headers)
+
+    @handle("serve media")
+    async def master_ep(request: Request) -> Response:
+        take, prof, run = _media(request)
+        return _file(run / "out" / "master.mp4", "out/master.mp4", rerun_cmd(take, prof), request)
+
+    @handle("serve media")
+    async def draft_ep(request: Request) -> Response:
+        take, prof, run = _media(request)
+        return _file(
+            run / "work" / "draft" / "draft.mp4",
+            "work/draft/draft.mp4",
+            f"{rerun_cmd(take, prof)} --tier draft (R1: the draft tier)",
+            request,
+        )
+
+    @handle("serve media")
+    async def preview_ep(request: Request) -> Response:
+        take, prof, run = _media(request)
+        rel = request.path_params["path"]
+        try:
+            p = confine(run, rel)
+        except Refused:
+            raise _NotFound(f"preview {rel!r}") from None
+        top = p.relative_to(Path(os.path.realpath(run))).parts[:1] if p.is_relative_to(Path(os.path.realpath(run))) else ()
+        if top not in (("out",), ("work",)) or p.suffix.lower() not in MEDIA_EXT:
+            raise _NotFound(f"preview {rel!r}", "previews are images and videos under out/ or work/")
+        return _file(p, f"preview {rel}", rerun_cmd(take, prof), request)
+
+    @handle("serve media")
+    async def live_ep(request: Request) -> Response:
+        take, prof, run = _media(request)
+        stage = request.path_params["stage"]
+        if not safe_name(stage):
+            raise _NotFound(f"live frame {stage!r}")
+        return _file(
+            run / "work" / "live" / f"{stage}.jpg",
+            f"live frame of {stage}",
+            "start a run; the long stages write one every second or two",
+            request,
+            no_store=True,
+        )
+
+    @handle("serve media")
+    async def beforeafter_ep(request: Request) -> Response:
+        from . import media  # noqa: PLC0415
+
+        take, prof, run = _media(request)
+        stage = request.path_params["stage"]
+        at = _float(request.query_params.get("at"), "at")
+        view = request.query_params.get("view") or "side"
+        if view not in ("side", "before", "after"):
+            raise RushesError("usage", f"view {view!r}", fix="view=side, before or after")
+        h = _int(request.query_params.get("h"), 360, 120, 1080, "h")
+        try:
+            png = await anyio.to_thread.run_sync(media.before_after, root, run, stage, at, view, h, rerun_cmd(take, prof))
+        except media.NotThere as e:
+            raise _NotFound(e.message, e.fix) from None
+        return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    # -------------------------------------------------------------------------------- events
+
+    async def events_ws(ws: WebSocket) -> None:
+        try:
+            take = ws.path_params["take"]
+            prof = profile_of(ws.query_params.get("profile"))
+            _, run = run_dir(take, prof)
+        except (_NotFound, RushesError):
+            await ws.close(code=1008)
+            return
+        await ws.accept()
+        path = run / "work" / "events.ndjson"
+        async with anyio.create_task_group() as tg:
+
+            async def watch() -> None:
+                try:
+                    while (await ws.receive())["type"] != "websocket.disconnect":
+                        pass
+                finally:
+                    tg.cancel_scope.cancel()
+
+            tg.start_soon(watch)
+            try:
+                await _follow(ws, path)
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                pass
+            tg.cancel_scope.cancel()
+
+    # -------------------------------------------------------------------------------- UI
+
+    async def placeholder(request: Request) -> Response:
+        return HTMLResponse(_PLACEHOLDER)
+
+    routes = [
+        Route("/api/contract", contract_ep),
+        Route("/api/takes", takes_ep),
+        Route("/api/takes/{take}/status", status_ep),
+        Route("/api/takes/{take}/run", run_ep, methods=["POST"]),
+        Route("/api/takes/{take}/rerun", rerun_ep, methods=["POST"]),
+        Route("/api/runs", runs_ep),
+        Route("/api/runs/{run_id}", run_get_ep),
+        Route("/api/runs/{run_id}/cancel", _control("cancel"), methods=["POST"]),
+        Route("/api/runs/{run_id}/pause", _control("pause"), methods=["POST"]),
+        Route("/api/runs/{run_id}/resume", _control("resume"), methods=["POST"]),
+        WebSocketRoute("/api/events/{take}", events_ws),
+        Route("/api/takes/{take}/review-pack", review_pack_ep),
+        Route("/api/takes/{take}/feedback", feedback_ep, methods=["GET", "POST"]),
+        Route("/api/takes/{take}/feedback/apply", feedback_ep, methods=["POST"]),
+        Route("/api/takes/{take}/signoff", signoff_status_ep),
+        Route("/api/takes/{take}/signoff/{group}", signoff_ep, methods=["POST"]),
+        Route("/api/takes/{take}/qa", qa_ep),
+        Route("/api/takes/{take}/open", open_ep, methods=["POST"]),
+        Route("/api/takes/{take}/data/{name}", data_ep),
+        Route("/media/{take}/{profile}/master", master_ep),
+        Route("/media/{take}/{profile}/draft", draft_ep),
+        Route("/media/{take}/{profile}/preview/{path:path}", preview_ep),
+        Route("/media/{take}/{profile}/live/{stage}.jpg", live_ep),
+        Route("/media/{take}/{profile}/beforeafter/{stage}", beforeafter_ep),
+    ]
+    if cfg.ui_dir is not None and (cfg.ui_dir / "index.html").is_file():
+        routes.append(Mount("/", StaticFiles(directory=cfg.ui_dir, html=True), name="ui"))
+    else:
+        routes.append(Route("/", placeholder))
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: Starlette):  # noqa: ANN202
+        yield
+        runs.shutdown()  # no orphan run keeps a folder locked after the server stops
+
+    app = Starlette(routes=routes, lifespan=lifespan)
+    app.state.runs = runs
+    app.add_middleware(Guard, cfg=cfg)
+    return app
+
+
+async def _follow(ws: WebSocket, path: Path) -> None:
+    """Send every complete line of ``path`` from the top, then follow it. A truncated or replaced file (a new run)
+    is sent again from its top: the new run_start (seq 0) tells the client to reset."""
+    pos, head, buf = 0, b"", b""
+    while True:
+        try:
+            st = path.stat()
+            with open(path, "rb") as f:
+                first = f.readline()
+                if head and (st.st_size < pos or first != head):
+                    pos, head, buf = 0, b"", b""  # truncated by a new run: its run_start carries a new run id
+                if not head and first.endswith(b"\n"):
+                    head = first
+                f.seek(pos)
+                chunk = f.read()
+        except FileNotFoundError:
+            chunk = b""
+        if chunk:
+            pos += len(chunk)
+            *lines, buf = (buf + chunk).split(b"\n")
+            for line in lines:
+                if line.strip():
+                    await ws.send_text(line.decode("utf-8", errors="replace"))
+        await anyio.sleep(FOLLOW_POLL_S)
+
+
+def _loopback(request: Request) -> bool:
+    try:
+        return request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
+    except ValueError:
+        return False
+
+
+def launch_folder(path: Path) -> None:
+    """Open ``path`` in the OS file manager on this machine: an argument list, never a shell."""
+    cmd = {"darwin": ["open"], "win32": ["explorer"]}.get(sys.platform, ["xdg-open"])
+    subprocess.Popen(
+        [*cmd, str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
+    )  # noqa: S603
+
+
+def _takes(root: Path, runs: Runs) -> list[dict]:
+    out = []
+    for d in sorted(root.iterdir()) if root.is_dir() else []:
+        if not d.is_dir() or not safe_name(d.name, spaces=True):
+            continue
+        try:
+            confine(root, d.name)
+        except Refused:
+            continue  # a symlink that leaves the root
+        videos = sorted(p.name for p in d.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXT)
+        rr = d / "_rushes"
+        profiles = sorted(p.name for p in rr.iterdir() if p.is_dir() and safe_name(p.name)) if rr.is_dir() else []
+        if not videos and not profiles:
+            continue
+        rows = []
+        for prof in profiles:
+            od = rr / prof
+            st = _state(od)
+            live = runs.live_for(Path(os.path.realpath(od)))
+            rows.append(
+                {
+                    "profile": prof,
+                    "outdir": str(od),
+                    "status": st,
+                    "master": (od / "out" / "master.mp4").is_file(),
+                    "draft": (od / "work" / "draft" / "draft.mp4").is_file(),
+                    "running": live.run_id if live else None,
+                }
+            )
+        out.append({"take": d.name, "path": str(d), "videos": videos, "profiles": profiles, "runs": rows})
+    return out
+
+
+def _state(od: Path) -> str:
+    p = od / "state.json"
+    if not p.is_file():
+        return "none"
+    try:
+        stages = json.loads(p.read_text()).get("stages", {})
+    except ValueError:
+        return "none"
+    if any(v.get("status") == "failed" for v in stages.values()):
+        return "failed"
+    return "done" if (od / "out" / "master.mp4").is_file() else "partial"
+
+
+async def _body(request: Request) -> dict:
+    raw = await request.body()
+    if not raw.strip():
+        return {}
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        raise RushesError("usage", "the request body is not JSON", fix="send a JSON object") from None
+    if not isinstance(body, dict):
+        raise RushesError("usage", "the request body must be a JSON object", fix="send a JSON object")
+    return body
+
+
+def _text(v: object, name: str) -> str:
+    if not isinstance(v, str):
+        raise RushesError("usage", f"{name} must be a string", fix=f'"{name}": "..."')
+    return v
+
+
+def _list(v: object, name: str) -> list[str]:
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise RushesError("usage", f"{name} must be a list of strings", fix=f'"{name}": ["..."]')
+    return v
+
+
+def _stage(s: object, names: list[str]) -> str:
+    if s not in names:
+        raise RushesError("usage", f"unknown stage {s!r}", fix=f"use one of: {' '.join(names)}")
+    return s  # type: ignore[return-value]
+
+
+def _float(v: str | None, name: str) -> float:
+    try:
+        x = float(v)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise RushesError("usage", f"{name} must be a number of seconds", fix=f"?{name}=12.5") from None
+    if not (x >= 0 and x < 1e7):
+        raise RushesError("usage", f"{name} out of range", fix=f"?{name}=12.5")
+    return x
+
+
+def _int(v: str | None, default: int, lo: int, hi: int, name: str) -> int:
+    if v is None:
+        return default
+    try:
+        x = int(v)
+    except ValueError:
+        raise RushesError("usage", f"{name} must be an integer", fix=f"?{name}={default}") from None
+    if not lo <= x <= hi:
+        raise RushesError("usage", f"{name} must be {lo}-{hi}", fix=f"?{name}={default}")
+    return x
+
+
+_PLACEHOLDER = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Rushes</title>
+<meta name="color-scheme" content="dark light">
+<style>body{font:15px/1.5 system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem}code{font-size:90%}</style>
+</head><body>
+<h1>Rushes</h1>
+<p>The local API is running. The web UI is not built into this install.</p>
+<p>API: <a href="/api/takes">/api/takes</a>, <a href="/api/contract">/api/contract</a>.
+The spec is <code>docs/reference/serve-api.yaml</code>.</p>
+</body></html>
+"""

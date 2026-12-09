@@ -19,6 +19,10 @@
 # 11. Bind: 127.0.0.1 by default; `--host` accepts loopback or a private LAN address only (RFC 1918, fc00::/7,
 #     fe80::/10). 0.0.0.0 and :: are refused (simpler and safer than checking every interface). Host / Origin accept
 #     the bound address and, on loopback, localhost; nothing else.
+# 13. POST /api/takes/{take}/open {profile, what: out|run|take} opens the folder in the file manager ON THE SERVE HOST;
+#     only for a loopback client (else 403, the path in error.file). capabilities.open_folder is set per request.
+# 14. Events (rushes.event/1, additive): `frame` {stage, path: work/live/<stage>.jpg, kind: frame|matte|overlay,
+#     t_out?, piece?} and `device` {stage, backend: cpu|gpu:<name>|remote:<machine>, engine?}, both in-stage.
 # 12. Ready line on stdout: one JSON object {"url", "token", "port", "host", "root", "pid", "lan"}.
 openapi: 3.1.0
 info:
@@ -278,6 +282,23 @@ paths:
         - {name: n, in: query, schema: {type: integer, minimum: 100, maximum: 20000, default: 2000}}
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/open:
+    post:
+      tags: [serve]
+      summary: Open the take, run or out folder in the OS file manager on the serve host (loopback clients only)
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                profile: {type: string, default: talking-head}
+                what: {enum: [out, run, take], default: out}
+      responses:
+        "200": {description: "envelope, command serve open, data {path}", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "403": {description: "the client is not on the serve host: error.file holds the path (show it with a copy button)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
         "404": {$ref: "#/components/responses/Error"}
   /media/{take}/{profile}/master:
     get:
