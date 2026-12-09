@@ -393,8 +393,8 @@ def _lines(r: Any) -> Iterator[dict]:
 
 
 # ------------------------------------------------------------------------------------------------- the engine
-def remote_backends(engine: Engine, client: Client) -> tuple[str, ...]:
-    """``("remote:<b>",)`` for the worker's best GPU backend for this engine (same id and version), or ``()``."""
+def all_remote_backends(engine: Engine, client: Client) -> tuple[str, ...]:
+    """Every ``remote:<b>`` backend the worker offers for this engine (same id and version), GPU only, or ``()``."""
     try:
         h = client.health()
     except EngineError:
@@ -403,8 +403,51 @@ def remote_backends(engine: Engine, client: Client) -> tuple[str, ...]:
     info = (h.get("engines") or {}).get(m.id) or {}
     if info.get("version") != m.version:
         return ()
-    gpu = [b for b in info.get("backends") or () if b != "cpu" and b in ENGINE_BACKENDS]
-    return (PREFIX + gpu[0],) if gpu else ()
+    return tuple(PREFIX + b for b in info.get("backends") or () if b != "cpu" and b in ENGINE_BACKENDS)
+
+
+def remote_backends(engine: Engine, client: Client) -> tuple[str, ...]:
+    """``("remote:<b>",)`` for the worker's best GPU backend for this engine (same id and version), or ``()``."""
+    return all_remote_backends(engine, client)[:1]
+
+
+def machine_label(client: Client) -> str:
+    """The worker's machine as its health reports it (``machine``, a short text such as the GPU's name); never a
+    host name or address. ``"remote worker"`` when the worker does not say."""
+    try:
+        m = client.health().get("machine")
+    except EngineError:
+        return "remote worker"
+    return m.strip()[:80] if isinstance(m, str) and m.strip() else "remote worker"
+
+
+def worker_for(
+    engine: Engine,
+    *,
+    remote: str = "auto",
+    env: Mapping[str, str] = os.environ,
+    client: Client | None = None,
+) -> tuple[RemoteEngine, tuple[str, ...], str] | None:
+    """``(RemoteEngine, every remote backend it offers, machine label)`` for a configured worker, or None.
+
+    The same gate as `wrap` (``hardware.remote`` not ``off``, ``RUSHES_REMOTE_URL`` set, family allowed, in-process
+    engine with a GPU backend) but for every backend, not only the best: what ``rushes bench`` measures. ``client``
+    replaces the one built from the environment (tests)."""
+    if remote == "off":
+        return None
+    m = engine.manifest
+    if client is None:
+        try:
+            cfg = config_from_env(env)
+        except ValueError:
+            return None
+        if cfg is None or (cfg.families is not None and m.family not in cfg.families):
+            return None
+        client = Client(cfg)
+    if m.isolation != "inproc" or not any(b != "cpu" for b in m.backends):
+        return None
+    rb = all_remote_backends(engine, client)
+    return (RemoteEngine(engine, client), rb, machine_label(client)) if rb else None
 
 
 class RemoteEngine:

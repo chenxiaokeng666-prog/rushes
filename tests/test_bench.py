@@ -110,3 +110,153 @@ def test_bench_writes_partial_json_after_each_engine(clip, fakes, tmp_path, monk
     monkeypatch.setattr(b, "measure", spy)
     b.bench("matte", ["matte/fake-one", "matte/fake-two"], clip, out)
     assert seen == [[], ["matte/fake-one"]]
+
+
+# ------------------------------------------------------------------------------------------------- remote rows
+class FakeClient:
+    """A remote worker in memory: runs the wrapped fake engine on its own 'machine' folder, speaks Client's methods."""
+
+    def __init__(self, engine_id, backends=("cuda", "cpu"), version="1", machine="Test GPU 9000", up=True):
+        self.engine_id, self.up = engine_id, up
+        self.h = {
+            "rushes_worker": 1,
+            "busy": False,
+            "machine": machine,
+            "engines": {engine_id: {"version": version, "backends": list(backends)}},
+        }
+        self.jobs: dict[str, object] = {}
+
+    def health(self, max_age=30.0):
+        from rushes.engines import EngineError
+
+        if not self.up:
+            raise EngineError("unavailable", "worker down")
+        return self.h
+
+    def has_blob(self, sha):
+        return True
+
+    def put_blob(self, sha, path):  # pragma: no cover - has_blob is always True
+        raise AssertionError
+
+    def run(self, msg, on_log):
+        from rushes.engines import EngineCtx
+        from rushes.engines.matte import MATTE
+        from rushes.engines.remote import decode_value, encode_value
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        with open(self.root / "runs.log", "a") as f:  # bench forks: the parent only sees files
+            f.write(msg["backend"] + "\n")
+        eng = MATTE._engines[msg["engine"]]
+        req = decode_value(msg["req"], lambda kind, ref: self.clip, ("rushes.",))
+        job = "ab" * 8
+        root = self.root / job
+        root.mkdir(parents=True, exist_ok=True)
+        res = eng.run(req, EngineCtx(backend="cpu", scratch=root, params=msg["params"], log=on_log))
+        self.jobs[job] = root
+        return {"ok": True, "job": job, "res": encode_value(res, {}, files_root=root)}
+
+    def get_file(self, job, rel, dst):
+        import shutil
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(self.jobs[job] / rel, dst)
+
+    def delete_job(self, job):
+        pass
+
+
+@pytest.fixture
+def worker(clip, tmp_path):
+    def make(engine_id, **kw):
+        c = FakeClient(engine_id, **kw)
+        c.clip, c.root = clip, tmp_path / "worker"
+        c.runs_log = c.root / "runs.log"
+        return c
+
+    return make
+
+
+@ffmpeg_only
+def test_bench_adds_a_row_per_remote_backend_through_remote_engine(clip, fakes, worker, tmp_path, monkeypatch):
+    from rushes.bench import bench, table
+
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://10.0.0.7:9999/secret-host")  # must never reach the output
+    local = fakes("disc", "matte/fake-r", backends=("cuda", "rocm", "cpu"))
+    local.prober(lambda b: b == "cpu")  # no GPU here: only the worker has one
+    c = worker("matte/fake-r", backends=("cuda", "rocm", "cpu"))
+    out = tmp_path / "bench"
+    res = bench("matte", ["matte/fake-r"], clip, out, remote_client=c)
+    rows = {r["backend"]: r for r in res["rows"]}
+    assert set(rows) == {"remote:cuda", "remote:rocm", "cpu"}  # one per remote backend; no "gpu not run" row
+    assert c.runs_log.read_text().split() == ["cuda", "rocm"]  # the request really went through RemoteEngine -> client
+    r = rows["remote:cuda"]
+    assert r["status"] == "ok" and r["frames"] == 30 and r["fps"] > 0 and r["peak_rss_gb"] > 0
+    assert r["rtf"] == pytest.approx(r["wall_s"] / res["clip"]["seconds"], rel=1e-3)
+    assert r["stability"] == 0.0 and 0.0 <= r["halo"] <= 1.0 and r["machine"] == "Test GPU 9000"
+    assert "Test GPU 9000" in table(res)
+    assert r["budget_rtf"] is None  # a fake engine has no DESIGN 13 budget; the real one is held to the dgpu figure
+    blob = (out / "bench-matte.json").read_text() + table(res)
+    assert "10.0.0.7" not in blob and "secret-host" not in blob
+
+
+@ffmpeg_only
+def test_backend_filter_selects_only_the_remote_row(clip, fakes, worker, tmp_path):
+    from rushes.bench import bench
+
+    fakes("disc", "matte/fake-r", backends=("cuda", "cpu"))
+    c = worker("matte/fake-r")
+    res = bench("matte", ["matte/fake-r"], clip, tmp_path / "b", backends=["remote:cuda"], remote_client=c)
+    assert [(r["backend"], r["status"]) for r in res["rows"]] == [("remote:cuda", "ok")]
+
+
+@ffmpeg_only
+def test_no_remote_rows_when_off_unconfigured_or_unreachable(clip, fakes, worker, tmp_path, monkeypatch):
+    from rushes.bench import bench
+
+    monkeypatch.delenv("RUSHES_REMOTE_URL", raising=False)
+    gpu = fakes("disc", "matte/fake-r", backends=("cuda", "cpu"))
+    gpu.prober(lambda b: b == "cpu")
+    c = worker("matte/fake-r")
+    for kw in ({"remote": "off", "remote_client": c}, {}, {"remote_client": worker("matte/fake-r", up=False)}):
+        res = bench("matte", ["matte/fake-r"], clip, tmp_path / "b", **kw)
+        assert [r["backend"] for r in res["rows"]] == ["cpu", "gpu"]  # as before: cpu, plus the not-run gpu row
+    assert not c.runs_log.exists()
+
+
+@ffmpeg_only
+def test_remote_version_mismatch_and_cpu_only_engines_get_no_remote_row(clip, fakes, worker, tmp_path):
+    from rushes.bench import bench
+
+    fakes("disc", "matte/fake-v", backends=("cuda", "cpu"))
+    fakes("disc", "matte/fake-cpu")
+    res = bench("matte", ["matte/fake-v"], clip, tmp_path / "b", remote_client=worker("matte/fake-v", version="2"))
+    assert all(not r["backend"].startswith("remote:") for r in res["rows"])
+    res = bench("matte", ["matte/fake-cpu"], clip, tmp_path / "c", remote_client=worker("matte/fake-cpu"))
+    assert [r["backend"] for r in res["rows"]] == ["cpu"]
+
+
+def test_machine_label_never_a_host_name():
+    from rushes.engines.remote import machine_label
+
+    class C:
+        def __init__(self, h):
+            self.h = h
+
+        def health(self):
+            return self.h
+
+    assert machine_label(C({"machine": " NVIDIA RTX "})) == "NVIDIA RTX"
+    assert machine_label(C({})) == "remote worker"
+    assert machine_label(C({"machine": 5})) == "remote worker"
+
+
+def test_remote_cuda_row_is_held_to_the_discrete_gpu_budget():
+    from rushes.bench import _budget
+
+    row = {"engine": "matte/birefnet", "backend": "remote:cuda", "status": "ok", "rtf": 14.4}
+    _budget(row)
+    assert row["budget_rtf"] == 1.5 and row["budget_met"] is False
+    row = {"engine": "matte/birefnet", "backend": "remote:cuda", "status": "ok", "rtf": 1.4}
+    _budget(row)
+    assert row["budget_met"] is True

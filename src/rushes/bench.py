@@ -9,6 +9,9 @@ engine wrote, in this process:
 
 - ``fps`` = frames / ``wall_s`` (the engine run: decode, inference, filters, encode, and model load), ``rtf`` =
   ``wall_s`` / clip seconds (the unit of the DESIGN 13 budgets; ``budget_rtf`` is the 1080p30 CPU budget row).
+- A ``remote:<backend>`` row is the real end-to-end figure of ``rushes run`` against the worker: upload, inference and
+  download included, with the worker's machine as its health reports it (``machine``). Its ``peak_rss_gb`` is the
+  client's, not the worker's.
 - ``stability`` = mean share of pixels crossing 0.5 between consecutive frames, over pairs where the *source* barely
   changes (mean luma difference <= ``STATIC_DIFF``): the number the ``matte_stability`` gate reads.
 - ``halo`` = mean `rushes.picture.halo.halo_score` over every ``HALO_STRIDE``-th frame; ``area`` = mean subject share.
@@ -32,6 +35,7 @@ import numpy as np
 from .contract import RushesError
 from .engines import EngineCtx, EngineError, port
 from .engines.ports import Engine
+from .engines.remote import worker_for
 from .engines.select import probed_backends
 from .media import fps_rational, probe, video_stream
 from .picture.halo import halo_score
@@ -196,9 +200,8 @@ def _blank(engine: str, backend: str, status: str, reason: str, params: dict | N
 
 def _budget(row: dict[str, Any]) -> None:
     b = BUDGETS.get(row["engine"], {})
-    cls = "cpu" if row["backend"] == "cpu" else None
-    if row["backend"] != "cpu":
-        cls = "dgpu" if row["backend"] in ("cuda", "directml") else "igpu"
+    backend = row["backend"].removeprefix("remote:")  # a remote cuda row is held to the discrete-GPU budget
+    cls = "cpu" if backend == "cpu" else ("dgpu" if backend in ("cuda", "directml") else "igpu")
     row["budget_rtf"] = b.get(cls) if cls else None
     if row["budget_rtf"] is not None:  # a row that did not run is "not met", never dropped (DESIGN 19)
         row["budget_met"] = row["status"] == "ok" and row["rtf"] <= row["budget_rtf"] * (1 + TOLERANCE)
@@ -213,10 +216,15 @@ def bench(
     start: float = 0.0,
     seconds: float | None = None,
     backends: list[str] | None = None,
+    remote: str = "auto",
+    remote_client: Any = None,
 ) -> dict:
     """Benchmark ``engines`` (ids, or ``id:key=value,...`` with params) of ``stage`` on ``clip``; see the module doc.
 
-    ``start``/``seconds`` pick a sub-range of the clip (default all of it); ``backends`` restricts the backends."""
+    ``start``/``seconds`` pick a sub-range of the clip (default all of it); ``backends`` restricts the backends
+    (``remote:cuda`` selects the remote worker's row). A configured remote worker (``RUSHES_REMOTE_URL``, ``remote``
+    not ``"off"``) adds one ``remote:<backend>`` row per backend it offers for the engine, run through
+    ``RemoteEngine`` exactly as ``rushes run`` does; ``remote_client`` replaces the client built from the environment."""
     if stage != "matte":
         raise RushesError("usage", f"bench supports the matte stage, not {stage!r}", fix="rushes bench matte --clip ...")
     from .engines.matte import MATTE, MatteReq  # noqa: PLC0415
@@ -235,16 +243,25 @@ def bench(
         props = (m.params_schema or {}).get("properties") or {}
         params = {k: v for k, v in params.items() if k in props}
         ok = [b for b in probed_backends(eng) if not backends or b in backends]
+        runner: dict[str, tuple[Engine, str]] = {}  # backend -> (engine to run it on, machine label)
+        w = worker_for(eng, remote=remote, client=remote_client)
+        if w is not None:
+            rem_eng, rem_backends, label = w
+            rb = [b for b in rem_backends if not backends or b in backends]
+            runner |= {b: (rem_eng, label) for b in rb}
+            ok = rb + ok
         plan = ok + [b for b in ("gpu",) if not any(x != "cpu" for x in ok) and any(x != "cpu" for x in m.backends)]
         for b in plan:
             if b == "gpu":
                 rows.append(_blank(m.id, "gpu", "not_run", GPU_NOT_RUN, params))
                 _budget(rows[-1])
                 continue
-            slug = f"{m.id.split('/')[-1]}-{b}" + (f"-{params['model']}" if "model" in params else "")
+            run_eng, machine = runner.get(b, (eng, ""))
+            b_slug = b.replace(":", "-")
+            slug = f"{m.id.split('/')[-1]}-{b_slug}" + (f"-{params['model']}" if "model" in params else "")
             dst = out / "alpha" / f"{slug}.mkv"
             log(f"bench: {m.id} on {b} {info['frames']} frames")
-            res, peak = _isolated(eng, req, b, params, out / "work" / slug, dst)
+            res, peak = _isolated(run_eng, req, b, params, out / "work" / slug, dst)
             if not res["ok"]:
                 status = "oom" if res["kind"] == "oom" else "failed"
                 row = _blank(m.id, b, status, f"{res['kind']}: {res['message']}", params)
@@ -260,6 +277,8 @@ def bench(
                 row["alpha"] = str(dst.relative_to(out))
                 row |= measure(clip, dst, info["f0"], info["f1"], info["fps"])
                 row["budget_rtf"], row["budget_met"] = None, False
+            if machine:
+                row["machine"] = machine
             _budget(row)
             rows.append(row)
             log(f"bench: {m.id} on {b}: {row['status']} {row.get('fps')} fps, rss {row.get('peak_rss_gb')} GB")
@@ -286,17 +305,18 @@ def table(res: dict) -> str:
     for r in res["rows"]:
         model = (r.get("params") or {}).get("model") or (r.get("params") or {}).get("mediapipe_model")
         name = r["engine"] + (f" ({model})" if model else "")
+        backend = r["backend"] + (f", {r['machine']}" if r.get("machine") else "")
         if r["status"] != "ok":
             peak = f"{r['peak_rss_gb']:.1f} GB" if r.get("peak_rss_gb") else "-"
             lines.append(
-                f"| {name} | {r['backend']} | {r['status'].replace('_', ' ')}: {r['reason']} | - | not met | {peak} | - | - | - |"
+                f"| {name} | {backend} | {r['status'].replace('_', ' ')}: {r['reason']} | - | not met | {peak} | - | - | - |"
             )
             continue
         bud = f"{r['budget_rtf']:g} {'met' if r['budget_met'] else 'not met'}" if r["budget_rtf"] else "-"
         stab = "-" if r["stability"] is None else f"{r['stability'] * 100:.3f} %"
         halo = "-" if r["halo"] is None else f"{r['halo']:.3f}"
         lines.append(
-            f"| {name} | {r['backend']} | ok | {r['fps']:.2f} | {r['rtf']:.2f} ({bud}) | {r['peak_rss_gb']:.1f} GB | "
+            f"| {name} | {backend} | ok | {r['fps']:.2f} | {r['rtf']:.2f} ({bud}) | {r['peak_rss_gb']:.1f} GB | "
             f"{stab} | {halo} | {r['wall_s']:.0f} s |"
         )
     return head + "\n".join(lines)

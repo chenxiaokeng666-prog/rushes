@@ -135,6 +135,7 @@ class Worker:
         self.job_ttl_s = job_ttl_s
         self.keep_awake = keep_awake
         self.gpu = threading.Lock()  # one job at a time
+        self._machine: str | None = None
         self.blob_lock = threading.Lock()
         self.last_request = time.monotonic()
         self.running = 0
@@ -172,7 +173,27 @@ class Worker:
             for eid, eng in self.engines().items():
                 info[eid] = {"version": eng.manifest.version, "backends": [b for b in eng.manifest.backends if eng.probe(b)]}
             self._probed = (now, info)
-        return {"rushes_worker": PROTOCOL, "version": __version__, "busy": self.busy_check() or False, "engines": self._probed[1]}
+        return {
+            "rushes_worker": PROTOCOL,
+            "version": __version__,
+            "busy": self.busy_check() or False,
+            "machine": self.machine(),
+            "engines": self._probed[1],
+        }
+
+    def machine(self) -> str:
+        """The GPU's marketing name for ``rushes bench`` labels (never a host name); empty when it cannot be read."""
+        if self._machine is None:
+            name = ""
+            try:
+                p = subprocess.run(  # noqa: S603 - fixed command
+                    ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True, timeout=10
+                )
+                name = p.stdout.strip().splitlines()[0].strip() if p.returncode == 0 and p.stdout.strip() else ""
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            self._machine = name
+        return self._machine
 
     # ---- blobs
     def blob(self, sha: str) -> Path:

@@ -10,19 +10,26 @@ rushes bench matte --clip nasa-giss-interview_raw_1080p.mp4 --start 8 --seconds 
 
 The clip, its licence and its sha256 are in `examples/bench/MANIFEST.md` (it ships as a release asset, not in git).
 Each engine runs in its own forked process, so its peak memory is its own and an out-of-memory kill is a row, not a
-crash. A backend an engine lists but that cannot run on the machine is reported as "not run", never dropped.
+crash. A backend an engine lists but that cannot run on the machine is reported as "not run", never dropped. When a
+remote worker is configured (`RUSHES_REMOTE_URL`, see [remote workers](../remote-workers.md); `--no-remote` or
+`hardware.remote = "off"` ignores it), the bench adds one `remote:<backend>` row per backend the worker offers for the
+engine, run through the same path as `rushes run`, so the figures are end to end: upload, inference and download.
+The row is labelled with the machine the worker reports (never a host name or address), and `--backend remote:cuda`
+selects only it. Its peak RSS is the Rushes client's, not the worker's.
 
 ## Result
 
 Clip: 1920x1080, 29.97 fps, seconds 8 to 18 of the clip (300 frames, 10.01 s). Machine: 24 logical CPUs, 60 GB RAM,
-no GPU execution provider. CPU rows ran under an 8 GB memory cap.
+no local GPU execution provider. CPU rows ran under an 8 GB memory cap. The remote row ran on a desktop RTX 5080
+reached over the local network (`RUSHES_REMOTE_URL`). That worker was an older build whose health did not yet name its
+machine (the bench printed "remote worker"); the GPU name in the table is the owner's, and newer workers report it.
 
 | engine | backend | frames | fps | RTF (budget) | peak RSS | stability | halo | note |
 |---|---|---|---|---|---|---|---|---|
 | matte/mediapipe | cpu | 300 | 5.07 | 5.92 (0.8, **not met**) | 0.5 GB | 0.054 % | 0.288 | |
 | matte/birefnet (general-lite, the CPU choice) | cpu | 300 | 0.135 | 222 (15, **not met**) | 6.5 GB | 0.039 % | 0.278 | 37 min for 10 s of video |
 | matte/birefnet (portrait) | cpu | - | - | not met | - | - | - | not run on CPU: exceeds the 8 GB cap (about 17 s per frame) |
-| matte/birefnet (portrait) | cuda, RTX 5080 | - | 1.81 (551 ms/frame, warm) | 16.6 (1.5, **not met**) | - | - | - | measured by the remote-worker integration test, not by `rushes bench`; re-measured after that backend is merged. IoU 0.99999 against the CPU alpha |
+| matte/birefnet (portrait) | remote:cuda, RTX 5080 | 300 | 2.09 | 14.4 (1.5, **not met**) | 0.06 GB (client) | 0.042 % | 0.270 | remote worker over the LAN, includes upload/download |
 | matte/birefnet | gpu | - | - | not met | - | - | - | this machine: not run, no GPU execution provider |
 
 The RTF budgets are the DESIGN 13 figures for 1080p30 (mediapipe 0.8 on CPU, BiRefNet 15 on CPU, 1.5 on a discrete
@@ -35,7 +42,8 @@ clip; full-length BiRefNet belongs on a GPU.
 
 - **fps** = frames / wall time of the engine run (decode, model load, inference, filters, encode). **RTF** = wall
   time / clip seconds.
-- **peak RSS** = the engine process's peak resident memory (ffmpeg children not included).
+- **peak RSS** = the engine process's peak resident memory (ffmpeg children not included). For a `remote:` row this
+  is the client process, which only moves files and reads the alpha back; the worker's memory is not measured.
 - **stability** = mean share of pixels that cross 0.5 between two consecutive frames, over frame pairs where the
   source barely changes. Lower is steadier; it is what the `matte_stability` gate reads.
 - **halo** (`rushes.picture.halo.halo_score`) = how much of the source background the matte's edge band lets through.

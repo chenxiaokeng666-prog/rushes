@@ -370,7 +370,14 @@ def cmd_bench(args: argparse.Namespace) -> int:
     out = Path(args.out or "bench-out")
     engines = args.engines or ["matte/mediapipe", "matte/birefnet"]
     res = _bench.bench(
-        args.stage, engines, Path(args.clip), out, start=args.start, seconds=args.seconds, backends=args.backend or None
+        args.stage,
+        engines,
+        Path(args.clip),
+        out,
+        start=args.start,
+        seconds=args.seconds,
+        backends=args.backend or None,
+        remote="off" if args.no_remote else "auto",
     )
     if args.sheet:
         crops = {}
@@ -582,7 +589,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("stage", choices=["matte"])
     p.add_argument("--clip", required=True, help="the benchmark clip (see examples/bench/MANIFEST.md)")
     p.add_argument("--engines", nargs="+", help="engine ids, optionally with params: matte/birefnet:model=portrait")
-    p.add_argument("--backend", action="append", help="only this backend (repeatable)")
+    p.add_argument("--backend", action="append", help="only this backend (repeatable; remote:cuda = the remote worker's)")
+    p.add_argument("--no-remote", action="store_true", help="ignore RUSHES_REMOTE_URL: local backends only")
     p.add_argument("--start", type=float, default=0.0, help="first second of the sub-range (default 0)")
     p.add_argument("--seconds", type=float, help="length of the sub-range (default: to the end)")
     p.add_argument("--out", help="output folder for bench-<stage>.json and the alphas (default ./bench-out)")

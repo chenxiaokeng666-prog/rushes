@@ -76,6 +76,9 @@ Two profile keys control the worker per profile; the URL and the token stay in t
 | `--max-blob-gb` | `20` | Uploaded input files kept for reuse; the oldest are evicted first. |
 | `--root` | `<user cache>/rushes/worker` | Work folder: `blobs/` (inputs by sha256) and `jobs/` (one folder per job, deleted after the client fetches the result, or after an hour). |
 
+`GET /v1/health` includes `machine`, the GPU's name when `nvidia-smi` can read it; `rushes bench` uses it to label
+`remote:<backend>` rows (never a host name or address).
+
 `GET /v1/ping` needs no token and returns `{"ok": true}`: use it for supervisor health checks.
 
 ## How it works
