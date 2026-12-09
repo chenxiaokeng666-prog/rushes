@@ -20,8 +20,7 @@ unreachable, busy or fails. Results, cache keys and gates are the same as for a 
    Do not install `onnxruntime` (CPU) into the same environment: the two packages overwrite each other. The worker
    loads the CUDA and cuDNN libraries from those pip wheels at start, so no system CUDA install is needed.
 2. Fetch the models the engines need, on the worker: `rushes models fetch birefnet-portrait` (set `RUSHES_MODELS`
-   to choose where they go). Run it from a folder that holds `components/registry.yaml` (a source checkout) until the
-   registry ships inside the wheel.
+   to choose where they go). The model registry ships inside the package, so this works from any folder.
 3. Create a token (at least 16 characters) in a file only the worker's user can read:
    `python -c "import secrets; print(secrets.token_hex(32))" > worker-token`.
 4. Start it, bound to the LAN and limited to the client:

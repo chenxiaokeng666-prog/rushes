@@ -50,3 +50,42 @@ def test_bump_preserves_comments(tmp_path):
 def test_docs_generated():
     pages = deps.docs_markdown(deps.load(REG))
     assert "README.md" in pages and len(pages) > 10
+
+
+def _reg(p, tag: str):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(f"# {tag}\ncomponents: []\n")
+    return p
+
+
+def test_registry_path_prefers_the_installed_package(tmp_path, monkeypatch):
+    # an installed wheel: <site-packages>/rushes/data/registry.yaml, no checkout around it
+    pkg = tmp_path / "site-packages" / "rushes"
+    packaged = _reg(pkg / "data" / "registry.yaml", "packaged")
+    elsewhere = tmp_path / "somewhere"
+    _reg(elsewhere / "components" / "registry.yaml", "cwd")  # an unrelated folder must not shadow the package
+    monkeypatch.chdir(elsewhere)
+    assert deps.registry_path(pkg_dir=pkg) == packaged
+
+
+def test_registry_path_falls_back_to_the_source_checkout(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    pkg = checkout / "src" / "rushes"
+    pkg.mkdir(parents=True)
+    source = _reg(checkout / "components" / "registry.yaml", "source")
+    monkeypatch.chdir(tmp_path)
+    assert deps.registry_path(pkg_dir=pkg) == source
+
+
+def test_registry_path_last_resort_is_the_working_folder_then_a_clear_error(tmp_path, monkeypatch):
+    pkg = tmp_path / "a" / "b" / "rushes"
+    pkg.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    try:
+        deps.registry_path(pkg_dir=pkg)
+    except FileNotFoundError as e:
+        assert "registry.yaml" in str(e)
+    else:
+        raise AssertionError("expected FileNotFoundError")
+    cwd = _reg(tmp_path / "components" / "registry.yaml", "cwd")
+    assert deps.registry_path(pkg_dir=pkg) == cwd
