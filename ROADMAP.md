@@ -25,7 +25,8 @@ README and the stage pages work with a basic implementation.
   gates.
 
 Not in v0.2, moved on: auto-zoom for screen recordings (v0.3 T9), subject-tracking reframe for shorts (v0.3 T8),
-Presidio PII (v0.3 T13), audalign drift (v0.3 T0), WhisperX alignment (v0.3 T1), `profile_version` and migrations (with the first key rename).
+Presidio PII (v0.3 T13), audalign drift (v0.3 T0), WhisperX alignment (v0.3 T1), the MatAnyone 2 plugin (decided: ships
+as a separate opt-in package after 0.2.0), `profile_version` and migrations (with the first key rename).
 
 ## v0.3
 
@@ -35,6 +36,11 @@ Presidio PII (v0.3 T13), audalign drift (v0.3 T0), WhisperX alignment (v0.3 T1),
   feedback (approve/reject/notes) that re-runs only the affected stages, and staged sign-off (cut -> look -> package)
   before the expensive final render; CLI/JSON first, optional local review page. Design note:
   [docs/design/review-loop.md](docs/design/review-loop.md).
+- desktop app (exploration): a spike on a UI version of Rushes, built on the review loop: live progress, a draft
+  player with decisions, before/after per stage, profile edits with instant draft feedback, and the user's own agent
+  session (Claude Code first, provider-neutral) running inside it as one pane of glass. Local web UI plus Tauri is the
+  leading shape; the engine stays headless and the CLI can do everything the UI does. Design note:
+  [docs/design/desktop-app.md](docs/design/desktop-app.md).
 
 ## Needs the maintainer
 

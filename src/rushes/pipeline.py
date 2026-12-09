@@ -29,6 +29,7 @@ from . import overlays
 from .artifacts import read_artifact, stale_reason, write_artifact
 from .cache import RunLock, hashes_memo, rush_hashes, stage_key
 from .contract import RushesError
+from .events import Events
 from .profiles import Profile
 from .util import fhash, jload, log, now, stderr_of
 
@@ -216,6 +217,8 @@ class Ctx:
     state: dict = field(default_factory=lambda: {"stages": {}})  # this run's in-memory records, merged into state.json
     stage: str | None = None  # the stage running now
     failed: str | None = None  # the stage that failed in this run (``run`` stops there)
+    events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
+    no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
 
     @property
     def engines(self) -> "Engines":
@@ -325,12 +328,29 @@ def _input_fps(ctx: Ctx, paths: list[Path], consumer: str | None = None) -> list
         if r:
             out.append(f"{p.name}:{next(hashes)}")
             continue
-        rec = produced.get(p.relative_to(ctx.outdir).as_posix()) if p.is_relative_to(ctx.outdir) else None
-        if rec and rec.get("stage") != consumer and rec.get("key") and rec.get("id") == _file_id(p):
-            out.append(f"{p.name}:{rec['stage']}:{rec['key']}")
-        else:
-            out.append(fhash([p]))
+        out.append(run_file_fp(ctx.outdir, produced, p, consumer))
     return out
+
+
+def run_file_fp(outdir: Path, produced: dict, p: Path, consumer: str | None = None) -> str:
+    """The input fingerprint of a non-rush file ``p`` as ``consumer`` sees it (``_input_fps``): its producer's recorded
+    stage key while the file is still the one that stage wrote, else its content key."""
+    rec = produced.get(p.relative_to(outdir).as_posix()) if p.is_relative_to(outdir) else None
+    if rec and rec.get("stage") != consumer and rec.get("key") and rec.get("id") == _file_id(p):
+        return f"{p.name}:{rec['stage']}:{rec['key']}"
+    return fhash([p])
+
+
+def _run_inputs(ctx: Ctx, st: Stage) -> dict[str, str]:
+    """``relative path -> fingerprint`` of the run-folder inputs a stage ran on (recorded as ``inputs`` when it is
+    done), so a reader can tell whether an input changed since without computing a key."""
+    produced = load_state(ctx).get("files") or {}
+    paths = [Path(p) for p in st.input_paths(ctx)]
+    return {
+        p.relative_to(ctx.outdir).as_posix(): run_file_fp(ctx.outdir, produced, p, st.name)
+        for p in paths
+        if p.is_relative_to(ctx.outdir) and p.is_file()
+    }
 
 
 def cache_key(ctx: Ctx, st: Stage) -> str:
@@ -412,11 +432,13 @@ def mark(ctx: Ctx, name: str, status: str, **info: Any) -> None:
 
 
 def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
+    ctx.events.stage_start(st.name, LAYERS.get(st.name))  # every return below emits the terminal event (or run aborts it)
     skip = ctx.p("stages.skip") or []
     if st.name in skip:
         overlays.clear(ctx, st.name)  # a skipped stage shows no overlay
         mark(ctx, st.name, "skipped", note="stages.skip")
         log(f"{st.name}: skipped (profile stages.skip)")
+        ctx.events.done("skip", note="stages.skip")
         return True
     key = cache_key(ctx, st)
     prev = load_state(ctx)["stages"].get(st.name, {})
@@ -431,7 +453,10 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
             log(f"{st.name}: output unusable ({bad[0]}); re-running")
     if not force and prev.get("status") == "done" and prev.get("key") == key and have_outputs:
         log(f"{st.name}: cached")
+        ctx.events.done("hit")
         return True
+    if st.name == "render" and not _signoff_gate(ctx):
+        return False
     mark(ctx, st.name, "running")
     overlays.clear(ctx, st.name)  # the stage registers its overlays afresh: one it no longer places vanishes
     before = _snapshot(ctx)
@@ -461,27 +486,75 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     if ok:
         # post-run key: a stage may rewrite an input (scan -> edl)
         key = cache_key(ctx, st)
-        mark(ctx, st.name, "done", key=key, secs=secs, **info)
+        mark(ctx, st.name, "done", key=key, secs=secs, inputs=_run_inputs(ctx, st), **info)
         _record_produced(ctx, st.name, key, before)
         log(f"{st.name}: done in {secs}s")
+        ctx.events.done("miss")
     else:
         mark(ctx, st.name, "failed", key=None, secs=secs, error=(err or "")[:2000], **info)
         log(f"{st.name}: FAILED in {secs}s: {err}")
+        ctx.events.error(info.get("kind") or "stage_failed", err or "", info.get("fix") or "")
     return ok
 
 
+def _signoff_gate(ctx: Ctx) -> bool:
+    """The render is about to run: with ``review.signoff`` on it needs cut, look and package signed for the current
+    stage keys (``rushes.signoff``), unless ``--no-signoff`` (noted, with what the gate would have said). A refusal
+    marks the render ``held`` and keeps its recorded key: the master on disk is still the one that key made."""
+    from . import signoff  # noqa: PLC0415
+
+    if not signoff.enforced(ctx):
+        return True
+    if ctx.no_signoff:
+        bad = signoff.holding(ctx)
+        said = (
+            f"the gate would have held it: {signoff.describe(bad)}"
+            if bad
+            else "all three signed, the gate would not have held it"
+        )
+        st = load_state(ctx)
+        st["notes"].append(f"{now()} render: started with --no-signoff; {said}")
+        write_artifact(state_path(ctx), "state", st)
+        log(f"render: --no-signoff; {said}")
+        return True
+    err = signoff.gate(ctx)
+    if err is None:
+        return True
+    mark(ctx, "render", "held", error=err.message, kind=err.kind, fix=err.fix)
+    log(f"render: held: {err.message}")
+    return False
+
+
 def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool = False, only: list[str] | None = None) -> bool:
-    with RunLock(ctx.outdir):
+    lock = RunLock(ctx.outdir)
+    try:
+        lock.__enter__()
+    except RushesError as e:  # another run holds the folder: say so on the event stream, never touch its events file
+        names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]) : STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
+        ctx.events.refused(ctx.outdir, names, e, take=str(ctx.take), profile=ctx.profile.name)
+        raise
+    try:
         return _run(ctx, start, stop, force, only)
+    finally:
+        lock.__exit__(None, None, None)
 
 
 def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[str] | None) -> bool:
     stages = load_stages()
     names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]) : STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
     ctx.failed = None
-    for n in names:
-        ctx.failed = n
-        if not run_stage(ctx, stages[n], force=force and (not only or n in only)):
-            return False
-    ctx.failed = None
-    return True
+    ctx.events.start_run(ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name)
+    ok = False
+    try:
+        for n in names:
+            ctx.failed = n
+            if not run_stage(ctx, stages[n], force=force and (not only or n in only)):
+                return False
+        ctx.failed = None
+        ok = True
+        return True
+    except BaseException as e:  # the open stage gets its error event; the exception goes on to the CLI
+        ctx.events.abort(e)
+        raise
+    finally:
+        ctx.events.end_run(ok, ctx.failed)

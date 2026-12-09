@@ -721,8 +721,11 @@ def qa(ctx: Ctx) -> None:
     warn_only = set(Q.get("warn_only") or [])
     failed = [k for k, ok in g.items() if not ok and k not in warn_only]
     warned = [k for k, ok in g.items() if not ok and k in warn_only]
+    for k, ok in g.items():
+        ctx.events.gate(k, ok, warn_only=k in warn_only)
     if Q["contact_sheet"]:
         contact_sheet(str(F), str(ctx.o("contact.jpg")), r.duration)
+        ctx.events.preview(ctx.o("contact.jpg"))
     res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": str(F), **_engines(r)}
     if r.notices:
         res["notices"] = r.notices

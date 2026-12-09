@@ -48,6 +48,10 @@ rushes run ./my-take --profile my-show
 | A smaller GPU, or a CPU and patience | `matte/birefnet`, `auto` picks `general-lite` | about 6.5 s a frame on CPU: fine for a short clip, hours for a long take |
 | A CPU and a long take | `matte.engine = "matte/mediapipe"` | about 0.25 s a frame, softer at hair |
 
+The MediaPipe matte is good enough for the camera overlay's cut-out and for skin, but blur over it does not yet pass
+`bokeh_band_range` on the 1080p benchmark interview (its soft edge leaves out-of-range pixels in the band); for a
+blurred master that must pass qa, use BiRefNet.
+
 `model = "auto"` is resolved once per run for the backend in front (CPU, or a GPU's total memory: under 10 GB
 `general-lite`, 10 GB or more `portrait`, 24 GB or more `hr-matting`), and the stage record says which model ran and
 why. Set `matte.params.model` to pin one. No GPU here but one on another machine on your network:

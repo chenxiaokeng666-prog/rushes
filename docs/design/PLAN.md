@@ -729,6 +729,20 @@ gives structured feedback and signs off cut, look and package before the expensi
 | R5 staged sign-off | `rushes signoff cut|look|package` recorded with the approved fingerprints; final render refuses without all three for the current fingerprints (`--no-signoff` overrides) | a change after sign-off invalidates only the sign-offs whose fingerprints changed |
 | R6 local review page | optional `rushes review --serve` (127.0.0.1 only, no network calls) playing the draft beside the decision list, writing `feedback.json` | page binds to loopback only; feedback written equals the CLI schema |
 
+### v0.3 track: desktop app spike (exploration, after the review loop)
+
+Design note: [desktop-app.md](desktop-app.md). Explore a desktop app that is a UI version of Rushes: whether it unlocks
+visual iteration in the review step and lets the creator watch progress while the video is made. Sequenced after
+R1-R4; the engine stays headless and every UI or agent action stays possible via CLI/JSON. The app hosts the
+user's own agent session (single pane of glass) through a provider-neutral `agent` port.
+
+| Task | Deliverable | Acceptance test |
+|---|---|---|
+| D1 progress events | structured per-stage/per-piece event stream (start, progress, preview written, gate, done, error) in the contract, on stdout with `--json` | events validate against the contract schema; a full sample-take run emits start and done for every stage |
+| D1b agent-session adapter | `agent` port with a Claude Code adapter first: the app launches the user's own logged-in CLI (`claude -p`, stream-json, or the Agent SDK as the user's client) with Rushes exposed as tools (MCP server or JSON-over-stdio); never stores or proxies credentials, never shares a subscription; terms check for third-party apps before any public release | a fake agent adapter drives the sample take through the same CLI/JSON surface as a headless run and produces identical files; no credential is read or written by Rushes; the vendor-terms check is recorded as an open gate that must close before any public release |
+| D2 spike prototype | clickable prototype (recommended shape: local web UI from `rushes serve`, 127.0.0.1 only, wrapped in Tauri) on a real public-domain take, with the agent session inside it: live progress, draft + decision list, approve/reject, a note, partial re-run | latency from click to updated draft measured on CPU for a moved graphic, a rejected cut and a profile key change; a full in-app session (agent first pass, two rounds of visual feedback with partial re-runs, sign-off) with time per round; shell install size and memory per OS tried |
+| D3 go / no-go | written decision: shape (thin CLI client, local web UI + Tauri, or native toolkit), packaging per OS, licence check, engine work needed | decision recorded as an ADR; nothing in the UI that the CLI cannot do |
+
 **Definition of done v0.3:** four new formats run end to end on CPU (synthetic takes in CI, public-domain takes in the
 nightly), each with a tutorial or how-to page; zoom and multicam have property tests; no new non-permissive dependency
 in core.
