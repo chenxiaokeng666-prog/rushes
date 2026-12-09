@@ -51,6 +51,8 @@ rushes run ./take
 | `RUSHES_REMOTE_TOKEN` / `RUSHES_REMOTE_TOKEN_FILE` | The shared token, or a file holding it. Never put it in a profile. |
 | `RUSHES_REMOTE_FAMILIES` | Comma list of families to send, e.g. `matte,depth`. Default: every family whose engine has a GPU backend. |
 | `RUSHES_REMOTE_PROBE_TIMEOUT` | Seconds to wait for the worker's health check (default 10). Raise it when a proxy wakes the GPU machine first. |
+| `RUSHES_REMOTE_WAKE` | A command that wakes the worker's machine and starts the worker (Wake-on-LAN, a supervisor call). Run once when the worker does not answer; health is then retried. |
+| `RUSHES_REMOTE_WAKE_TIMEOUT` | Seconds to keep retrying after the wake command (default 180). |
 
 `hardware.accel = "cpu"` keeps everything local. `hardware.accel = "cuda"` (or another model backend) uses the worker
 only when it offers that backend.
@@ -84,6 +86,9 @@ only when it offers that backend.
   Network errors, a refused token, a busy worker or `unavailable`/`oom` on the worker's GPU move the run to the next
   backend, and the fallback is recorded.
 - **One job at a time** per worker. A second client waits for the GPU.
+- **Sleep.** On Windows the worker holds a "system required" power request while a job runs and releases it when the
+  job ends, so the machine cannot sleep mid-job and an idle worker never keeps it awake. If it sleeps or the worker
+  is stopped anyway, the broken connection counts as `unavailable` and the run falls back to local backends.
 
 Protocol reference (version 1): see the module docstring of `rushes.engines.remote`.
 
