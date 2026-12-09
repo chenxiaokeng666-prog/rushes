@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Picture: `picture.plugins` entries `bgblur` and `skin` (reserved for v0.2 and silently skipped) now fail the stage with the key to set instead (`bokeh.enabled`, `skin.enabled`); the stage page and the key's description say so.
 - QA: VMAF is informational, no longer a gate (its reference, the mezzanine, is the picture before grade, overlays and captions): `info.vmaf` records the scores, `qa.min_vmaf` as `threshold`, `below_threshold` and the reason; it is not measured when the fit gives the master another shape than the mezzanine; `vmaf` left the default `qa.warn_only`.
 - Thumbnails: the stage key now includes the brand font files and the fingerprint of the matte engine the cut-out uses (`work/thumbs_matte.json`, rewritten only when it changes).
 - Bench: each row runs in a spawned process instead of `os.fork()` (no fork from a multi-threaded parent, no DeprecationWarning under xdist); the child reports its own peak RSS (`getrusage(RUSAGE_SELF)`) and rebuilds the engine from its registry id (`EngineRef`; test fakes pickle as their recipe).

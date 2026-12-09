@@ -457,7 +457,7 @@
     },
     "plugins": {
      "type": "array",
-     "description": "Opt-in picture plugins (e.g. \"bgblur\", \"skin\"); see docs/stages/picture.md.",
+     "description": "Reserved, keep empty. The former bgblur and skin entries are the bokeh and skin stages now (bokeh.enabled, skin.enabled); listing them fails the picture stage with that fix.",
      "items": {
       "type": "string"
      }

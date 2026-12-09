@@ -1,9 +1,8 @@
 """picture: the video look, as a declarative filter plan the render stage applies in one pass.
 
-v0.1 (simple, working): layout (single / picture-in-picture camera), aspect fit (crop / pad / blurred fill), denoise
-(ffmpeg hqdn3d), a .cube LUT (ffmpeg lut3d) and an eq grade. Heavy per-frame plugins (background blur with BiRefNet
-mattes + a temporal alpha filter, deterministic skin retouch) are opt-in and listed in [picture] plugins; they are on the
-roadmap for v0.2 and documented in docs/stages/picture.md.
+Layout (single / picture-in-picture camera), aspect fit (crop / pad / blurred fill), denoise (ffmpeg hqdn3d), a .cube
+LUT (ffmpeg lut3d) and an eq grade. The heavy per-frame work once reserved as ``picture.plugins`` (``bgblur``,
+``skin``) is its own stages now (bokeh, skin): listing either in ``picture.plugins`` fails with the key to set.
 """
 
 from __future__ import annotations
@@ -14,9 +13,10 @@ from ..artifacts import read_artifact, write_artifact
 from ..pipeline import Ctx, StageFailed, stage
 from ..util import log
 
-KNOWN_PLUGINS = {
-    "bgblur": "v0.2 (BiRefNet matte via rembg + temporal alpha filter)",
-    "skin": "v0.2 (frequency-separation skin evening)",
+# picture.plugins once reserved these for v0.2; they shipped as their own stages, switched on by these keys.
+REPLACED_PLUGINS = {
+    "bgblur": "bokeh.enabled = true (with matte.enabled = true)",
+    "skin": "skin.enabled = true",
 }
 
 
@@ -44,9 +44,12 @@ def picture(ctx: Ctx) -> None:
     ing = read_artifact(ctx.w("ingest.json"), "ingest")
     P = ctx.profile.section("picture")
     for pl in P.get("plugins") or []:
-        if pl not in KNOWN_PLUGINS:
-            raise StageFailed(f"unknown picture plugin '{pl}' (known: {', '.join(KNOWN_PLUGINS)})")
-        log(f"picture: plugin '{pl}' is planned for {KNOWN_PLUGINS[pl]}; skipped in v0.1")
+        if pl in REPLACED_PLUGINS:
+            raise StageFailed(
+                f"picture.plugins '{pl}' is now its own stage",
+                fix=f"remove it from picture.plugins and set {REPLACED_PLUGINS[pl]}",
+            )
+        raise StageFailed(f"unknown picture plugin '{pl}' (there are none)", fix="set picture.plugins = []")
     layout = P["layout"]
     if layout == "pip" and not ing.get("cam"):
         log("picture: layout pip but no camera file was found; using single")

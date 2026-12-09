@@ -183,7 +183,12 @@ SPEC: dict[str, dict[str, tuple]] = {
         "denoise": (S, "Video denoise (ffmpeg hqdn3d).", {"enum": ["off", "light", "medium"]}),
         "lut": (S, "Path to a .cube LUT applied to the main video (empty = none).", {}),
         "eq": (S, 'Extra ffmpeg eq filter arguments for a simple grade, e.g. "contrast=1.03:saturation=1.05".', {}),
-        "plugins": (L, 'Opt-in picture plugins (e.g. "bgblur", "skin"); see docs/stages/picture.md.', {"items": {"type": S}}),
+        "plugins": (
+            L,
+            "Reserved, keep empty. The former bgblur and skin entries are the bokeh and skin stages now (bokeh.enabled, "
+            "skin.enabled); listing them fails the picture stage with that fix.",
+            {"items": {"type": S}},
+        ),
     },
     "audio": {
         "target_lufs": (

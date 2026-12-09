@@ -131,7 +131,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `denoise` | string | `off`, `light`, `medium` | Video denoise (ffmpeg hqdn3d). |
 | `lut` | string |  | Path to a .cube LUT applied to the main video (empty = none). |
 | `eq` | string |  | Extra ffmpeg eq filter arguments for a simple grade, e.g. "contrast=1.03:saturation=1.05". |
-| `plugins` | array |  | Opt-in picture plugins (e.g. "bgblur", "skin"); see docs/stages/picture.md. |
+| `plugins` | array |  | Reserved, keep empty. The former bgblur and skin entries are the bokeh and skin stages now (bokeh.enabled, skin.enabled); listing them fails the picture stage with that fix. |
 
 ## [audio]
 
