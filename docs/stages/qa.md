@@ -6,9 +6,15 @@
 
 Runs deterministic checks on the finished master. If any gate fails, the stage fails and the run stops: nothing is derived from a failing master. The run exits 1 with `kind: gate_failed`; `out/master.mp4` stays on disk for inspection and `rushes publish` refuses it. When the master passes and `render.keep_mezzanine` is false, `work/mezz/` and `work/render/` are deleted. It writes a JSON report and a contact sheet (a grid of frames) so a person or a model can glance at the whole video quickly.
 
-## v0.1 status
+The gates come in families, one function each in `rushes/stages/qa.py`, run in order from `GATE_FAMILIES`: master (size, frames, A/V), sound, picture detectors (black, freeze), edit and text, picture layers, notices, overlays, VMAF. A picture stage with its own gate function (`matte_gates`, `skin_gates`, `bokeh_gates`) is listed in `PICTURE_LAYER_GATES` and qa calls it on the stage's artifact when the stage ran; qa never re-implements those measurements. A stage that only reports (camoverlay) is listed in `NOTICE_SOURCES`; its notices go to `qa.json` `notices` and never fail the run.
 
-**Full** for the gates below. On the roadmap: VMAF (encode quality against the mezzanine, needs an ffmpeg built with libvmaf) and a lip-sync check (audio onsets against mouth motion).
+**Failure semantics** (DESIGN 10.15): a failed gate ends the run with exit 1 and `error.kind = "gate_failed"`; a gate named in `qa.warn_only` is listed under `warned` instead. No stage retries itself to pass a gate. A gate that cannot be measured on this machine (VMAF without libvmaf) is recorded in `info` as not available and is not a gate at all.
+
+For a review pack an agent can read (a filmstrip and waveform at each cut, the gate table, the transcript with flags), run `rushes review <take>` afterwards: see [../review.md](../review.md).
+
+## Status
+
+**Full** for the gates below. VMAF runs only with an ffmpeg built with libvmaf. On the roadmap: a lip-sync check (audio onsets against mouth motion).
 
 ## Why this tool
 
@@ -40,13 +46,17 @@ Every gate is a measurement against a number, so the same master always gets the
 | `bokeh_plate_flicker` | Only when bokeh ran: the blurred background's mean frame difference on static-camera frames no higher than the source background's (+0.05/255). |
 | `bokeh_halo_p90` | Only when bokeh ran: the 90th percentile of the per-pixel halo deviation at most 0.10 above the source's. |
 | `bokeh_band_range` | Only when bokeh ran: on every frame, at most 1e-4 of the soft band's pixels (0.02 <= alpha < 1) outside the local range of subject and blurred-background luma by more than 0.05, or clipped. |
+| `overlay_captions` | Only when overlays are registered and captions are burned: no caption cue box (`captions.json` placement) overlaps an overlay box while both are on screen. |
+| `overlay_overlap` | Only with overlays: no two overlay boxes (camera picture-in-picture, graphics) overlap while both are on screen. A full-frame overlay is exempt from the overlay gates. |
+| `overlay_safe` | Only with overlays: every box keeps `qa.overlay_margin` of the frame clear on each side and, on a vertical master, clear of each vertical platform's `safe_bottom_px` / `safe_right_px` band (stated at 1080x1920). |
+| `vmaf` | Only when ffmpeg has the libvmaf filter and a mezzanine was written: the lowest VMAF of any mezzanine piece against the same master frames (both at the master size) is at least `qa.min_vmaf`. Warn-only in the shipped profiles. Without libvmaf `info.vmaf` says "not available", never a failure. |
 | `bokeh_subject` | Only when bokeh ran: no stored sample of an alpha-1 pixel differs from the base in the delivered piece (outside the face-sharpen ellipse when that is on); skipped for a ProRes mezzanine. |
 
 Alternatives:
 
 | Tool | Licence | Note |
 |---|---|---|
-| ffmpeg-quality-metrics and VMAF | MIT; BSD-2-Clause-Patent | Roadmap. Debian's ffmpeg has no libvmaf filter, so a different build is needed. |
+| ffmpeg-quality-metrics and VMAF | MIT; BSD-2-Clause-Patent | qa calls ffmpeg's libvmaf filter directly when present. Debian's ffmpeg has no libvmaf filter, so a different build is needed. |
 | pyloudnorm | MIT | Loudness measurement alternative. |
 | A custom lip-sync model | varies | Roadmap; research-grade models have unclear weight licences. |
 
@@ -63,16 +73,20 @@ Alternatives:
 | `qa.av_sync_ms` | `100.0` | Maximum audio and video duration difference. |
 | `qa.max_pause` | `1.2` | Longest pause left between words in the master. |
 | `qa.contact_sheet` | `true` | Write `out/contact.jpg`. |
-| `qa.warn_only` | `[]` | Gate names that warn instead of failing. |
+| `qa.warn_only` | `["pause_floor", "vmaf"]` | Gate names that warn instead of failing. |
 | `qa.matte_stability` | `0.010` | matte_stability limit. |
 | `qa.matte_min_area` | `0.02` | matte_empty limit. |
+| `qa.overlay_margin` | `0.02` | overlay_safe: share of the frame each overlay keeps clear on every side. |
+| `qa.min_vmaf` | `90.0` | vmaf limit (only with libvmaf). |
 | `lint.banned` | `[]` | Regexes that must never appear in public text. |
 | `lint.soft` | marketing-words regex | Regexes reported but not failed. |
 
 ## Inputs and outputs
 
 - Input: `out/master.mp4`, `work/edl.json`, `work/scan.json`, `work/captions.json`, `work/words_out.json`.
-- `out/qa.json`: `pass`, per-gate results, `failed`, `warned`, and details (resolution, durations, loudness figures, black runs, long pauses, caption lint notes).
+- `out/qa.json`: `pass`, per-gate results, `failed`, `warned`, `notices`, and details (resolution, durations, loudness figures, black runs, long pauses, caption lint notes, overlay collisions, VMAF or why it was not measured). `audio_offset` is measured after the intro when one is joined (`master.json` `intro_frames`).
+- `out/qa.json` `engines`: one row per stage that ran and engine or external program it used: `stage`, `engine`, `family`, `backend` (for example `cpu`, `remote:cuda`, `encoder libx264`), `version`, `licence`, `isolation` (`inproc`, `subprocess`, `program`). Port engines (matte, face, depth, graphics) come from what `ctx.engines` recorded; external programs and ASR/cut engines get their licence from the component registry. Disabled stages list nothing.
+- `out/qa.json` `plugins`: every out-of-process plugin engine used (opted in through `plugins.allow`) with its licence and terms.
 - `out/contact.jpg`: contact sheet, one frame every few seconds.
 
 `rushes publish` refuses to run unless `out/qa.json` says `pass`.

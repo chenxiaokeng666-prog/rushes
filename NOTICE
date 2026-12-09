@@ -7,6 +7,7 @@ Third-party material included in this repository keeps its own licence:
   - skills/auto-editor/   Unlicense    (see skills/auto-editor/LICENSE and UPSTREAM.md)
   - skills/hyperframes/   Apache-2.0   (see skills/hyperframes/LICENSE and UPSTREAM.md; modified, see UPSTREAM.md)
   - skills/video-use/     MIT          (see skills/video-use/LICENSE and UPSTREAM.md)
+  - src/rushes/vendor/video_use/  MIT  (timeline_view.py from video-use; see LICENSE and UPSTREAM.md there)
   - skills/packaging/     MIT          (see skills/packaging/LICENSE and UPSTREAM.md)
   - examples/sample-take/ CC0-1.0      (see examples/sample-take/MANIFEST.md)
 

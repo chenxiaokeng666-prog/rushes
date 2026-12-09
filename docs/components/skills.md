@@ -44,7 +44,7 @@ Deep (87 files in hyperframes) with scripts and tests.
 - **Licence:** MIT
 - **Pinned:** `43cfc56`  **Update source:** `github-commits:browser-use/video-use`
 - **Repo:** https://github.com/browser-use/video-use  **Home:** https://github.com/browser-use/video-use
-- **Install:** `vendored in skills/video-use: RULES.md + helpers/timeline_view.py (commit 43cfc56)`
+- **Install:** `vendored in skills/video-use (RULES.md + helpers/timeline_view.py) and src/rushes/vendor/video_use (timeline_view.py for rushes review), commit 43cfc56`
 - **Used by:** plan, qa  **Formats:** all  **Hardware:** cpu
 - **Fallback:** n/a
 

@@ -10,6 +10,7 @@
 | [explanation/matting-benchmark.md](explanation/matting-benchmark.md) | A real `rushes bench matte` run: speed, memory, stability and halo per engine |
 | [remote-workers.md](remote-workers.md) | Run heavy engines on another machine's GPU over the LAN (`rushes.worker`) |
 | [agents.md](agents.md) | How an AI agent drives Rushes |
+| [review.md](review.md) | `rushes review`: the review pack (a filmstrip + waveform at each cut, gate table) |
 | [components/](components/README.md) | Every third-party component (generated from `components/registry.yaml`) |
 | [../ROADMAP.md](../ROADMAP.md) | What is simple in v0.1 and what comes next |
 | [design/DESIGN.md](design/DESIGN.md) | The design for v0.2 to v1.0: principles, architecture, every stage, budgets, risks |
