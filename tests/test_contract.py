@@ -110,6 +110,8 @@ def test_publish_refused_is_exit_4_json(sample_take, tmp_path, monkeypatch, caps
     out.mkdir(parents=True)
     (out / "qa.json").write_text('{"pass": true}')
     (out / "meta.json").write_text('{"snippet": {}}')
+    done = {"render": {"status": "done", "at": "2026-01-01T00:00:00Z"}, "qa": {"status": "done", "at": "2026-01-01T00:00:01Z"}}
+    (out.parent / "state.json").write_text(json.dumps({"schema": "rushes.state/2", "stages": done}))  # qa after render
 
     def refuse(*a, **k):
         raise PublishError("no")

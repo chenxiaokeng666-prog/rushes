@@ -325,6 +325,7 @@ def cmd_models(args: argparse.Namespace) -> int:
 
 def cmd_publish(args: argparse.Namespace) -> int:
     from .artifacts import read_artifact  # noqa: PLC0415
+    from .publish.gate import check_publishable  # noqa: PLC0415
     from .publish.youtube import PublishError, build_body, upload  # noqa: PLC0415
     from .util import jload  # noqa: PLC0415
 
@@ -332,20 +333,11 @@ def cmd_publish(args: argparse.Namespace) -> int:
     prof = _load(args)
     outdir = _outdir(take, prof.name, args.out)
     meta_p = outdir / "out" / "meta.json"
-    qa_p = outdir / "out" / "qa.json"
-    if qa_p.exists() and jload(qa_p).get("pass") is not True:  # DESIGN 10.15: a failed gate keeps the master, never ships it
-        failed = jload(qa_p).get("failed") or []
-        raise RushesError(
-            "gate_failed",
-            f"publish refused: the master failed its QA gates {failed} (out/qa.json pass is not true)",
-            stage="qa",
-            file="out/qa.json",
-            fix="read out/qa.json, fix the failing gate (profile keys or edits), re-run, then publish",
-        )
-    if not meta_p.exists() or not qa_p.exists():
+    check_publishable(outdir)  # gate_failed unless qa passed after the latest render (DESIGN 10.15)
+    if not meta_p.exists():
         raise RushesError(
             "usage",
-            "publish needs a passed run (out/qa.json pass) and out/meta.json; run `rushes run` first",
+            "publish needs out/meta.json (written by the package stage); run `rushes run` to the end first",
             fix=f"rushes run {args.take} --profile {prof.name}",
         )
     meta = jload(meta_p)

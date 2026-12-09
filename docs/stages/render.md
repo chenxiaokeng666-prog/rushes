@@ -9,7 +9,8 @@ exact output rate, e.g. `30000/1001`): a piece starts on source frame `round(src
 frames, so the master always has `sum(f1 - f0) = round(runtime x fps)` frames (checked; a mismatch fails with
 `gate_failed`). Two paths:
 
-- **Fast path** (no mezzanine stage enabled, no overlay in `work/overlays.json`): one ffmpeg pass. The kept pieces, the
+- **Fast path** (no mezzanine stage enabled, no overlay in `work/overlays.json`, no intro/outro, pieces in source
+  order): one ffmpeg pass. The kept pieces, the
   picture plan (look, fit, optional camera picture-in-picture), burned captions and the finished audio go to the
   fastest encoder that works on the machine. The picture is encoded once.
 - **Window path** (a pixel-changing stage such as skin or bokeh is enabled, or overlays are registered): the last
@@ -17,10 +18,19 @@ frames, so the master always has `sum(f1 - f0) = round(runtime x fps)` frames (c
   read from the source. The output is split into windows wherever the set of active overlays changes. Each window reads
   its pieces through the picture plan, adds the camera picture-in-picture, composites only its own overlays bottom to
   top (each shifted so its own frame 0 lands on its start), burns the captions last in output time, and is written as
-  a lossless FFV1 part. The parts are stream-copied together with explicit durations and encoded once for delivery
-  with the audio muxed in.
+  a lossless FFV1 part (always FFV1; `render.mezzanine` only sets what the pixel stages write). Intro and outro clips
+  are conformed to FFV1 parts at the head and tail (plan size, exact rate, the master's colour) and their audio is
+  joined to the mix as PCM. The parts are read as one ffconcat list with explicit durations and encoded once for
+  delivery; audio and picture must end within one frame of each other.
 
-Optional intro and outro clips are joined afterwards (re-encoded).
+**Colour** is decided once per render: the source's tags when it has a known matrix, otherwise BT.709 for HD (720 lines
+and up) and BT.601 (smpte170m) for SD, always limited range. Every picture run is tagged with it, RGB(A) overlays are
+converted into it, and the master carries `colorspace`, `color_primaries`, `color_trc` and `color_range`.
+
+**Render gates:** the master has exactly the planned frames (edit plus bumpers) and A/V durations within one frame.
+Render deletes `out/qa.json` when it starts and writes a failing one (`render.frame_count` or `render.av_duration`)
+when one of its gates fails, so `rushes publish` (which also needs render then qa done in `state.json`) never ships an
+ungated master.
 
 ## v0.2 status
 
@@ -58,21 +68,21 @@ Alternatives:
 | `render.outro` | `""` | Outro clip joined after the edit. |
 | `render.export_timeline` | `true` | Read by `cut`, which writes the timeline. |
 | `render.mezzanine` | `"ffv1"` | Mezzanine and window-part codec: `ffv1` (lossless) or `prores` (ProRes 422 HQ, one more near-lossless generation). |
-| `render.keep_mezzanine` | `false` | Keep `work/mezz/` and `work/render/` after the master passes QA. |
+| `render.keep_mezzanine` | `false` | Keep `work/mezz/` and `work/render/` after the master passes QA. With `false`, window parts go after every render and the mezzanine after a passed QA, so the next run re-runs the mezzanine stage (served from the range cache when its engine caches ranges) and the whole window render: cheap on disk, not free in time. |
 | `hardware.accel` | `"auto"` | `auto`, `cpu`, `cuda`, `rocm`, `vulkan`, `vaapi`, `qsv`, `amf`, `metal`, `videotoolbox`, `directml`, `openvino`. |
 | `hardware.codec` | `"h264"` | `h264`, `hevc` or `av1`. |
 | `hardware.quality` | `20` | CRF, CQ or QP scale; lower is better. 18 to 22 is visually lossless for most footage. |
 | `captions.burn` | `true` | Burn captions in. |
 | `brand_values.font_dir` | from the brand file | Font folder passed to libass. |
 
-Intro and outro clips are conformed to the master size and frame rate and re-encoded with libx264 (CRF 18), so the join step is always CPU.
+Intro and outro clips are conformed to the master size, frame rate and colour as lossless parts and go through the same single delivery encode.
 
 ## Inputs and outputs
 
 - Input: `work/edl.json`, `work/picture.json`, `work/captions.ass`, `work/mix.wav`, `work/ingest.json`, and when present `work/overlays.json` (with its clips) and `work/mezz/`.
 - `out/master.mp4`: the master (faststart MP4, AAC audio).
 - `out/master.json`: file, runtime, size, encoder used, whether captions were burned, piece count, path (`fast` or `windows`), frames, and on the window path the window count, mezzanine codec and writer.
-- `work/render/` (window path): `window_NNNN.mkv` parts, `joined.mkv`, their filter scripts.
+- `work/render/` (window path, kept only with `render.keep_mezzanine`): `window_NNNN.mkv` parts, `intro.mkv`/`outro.mkv`, `joined.ffconcat`, `audio_full.wav` (with bumpers), filter scripts.
 - `work/render.filter`: the ffmpeg filter graph, useful when debugging a look.
 
 ## GPU and hardware

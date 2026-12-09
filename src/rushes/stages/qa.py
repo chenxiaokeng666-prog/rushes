@@ -47,9 +47,9 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     "qa",
     reads=[
         *("qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"),
-        *("render.intro", "render.outro", "render.keep_mezzanine"),
+        "render.keep_mezzanine",
     ],
-    inputs=["out/master.mp4", "work/edl.json", "work/scan.json", "work/captions.json"],
+    inputs=["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"],
     outputs=["out/qa.json"],
     tool="ffmpeg",
 )
@@ -101,12 +101,13 @@ def qa(ctx: Ctx) -> None:
             g[f"platform_{name}"] = dur <= float(plat["max_duration_s"])
     edl = read_artifact(ctx.w("edl.json"), "edl")
     g["edl_valid"] = not edl.get("reject")
-    if not (ctx.p("render.intro") or ctx.p("render.outro")):  # bumpers add their own frames
-        fps = float(edl.get("out_fps") or edl.get("fps") or 30.0)
-        want = sum(p.frames for p in from_dicts(edl["pieces"], fps))
-        got = count_frames(F)
-        info["frame_count"] = {"value": got, "expected": want, "runtime_frames": round(float(edl["runtime"]) * fps)}
-        g["frame_count"] = got == want
+    mj = read_artifact(ctx.o("master.json"), "master") if ctx.o("master.json").exists() else {}
+    # every master: the edit's frames plus any intro/outro frames (master.json bumper_frames)
+    fps = float(edl.get("out_fps") or edl.get("fps") or 30.0)
+    want = sum(p.frames for p in from_dicts(edl["pieces"], fps)) + int(mj.get("bumper_frames") or 0)
+    got = count_frames(F)
+    info["frame_count"] = {"value": got, "expected": want, "runtime_frames": round(float(edl["runtime"]) * fps)}
+    g["frame_count"] = got == want
     scan = read_artifact(ctx.w("scan.json"), "scan") if ctx.w("scan.json").exists() else {"review": []}
     g["scan_clean"] = not scan.get("review")
     cj = read_artifact(ctx.w("captions.json"), "captions") if ctx.w("captions.json").exists() else {"lint": []}

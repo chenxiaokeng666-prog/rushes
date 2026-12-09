@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
@@ -95,6 +96,66 @@ def cfr_filter(fps: float) -> str:
     """
     r = fps_rational(fps)
     return f"fps={r.numerator}/{r.denominator}"
+
+
+# colour space -> (primaries, transfer, scale matrix name); the defaults when only the matrix is tagged
+_SPACES = {
+    "bt709": ("bt709", "bt709", "bt709"),
+    "smpte170m": ("smpte170m", "smpte170m", "smpte170m"),
+    "bt470bg": ("bt470bg", "smpte170m", "bt470"),
+    "bt2020nc": ("bt2020", "bt2020-10", "bt2020"),
+}
+
+
+@dataclass(frozen=True)
+class Colour:
+    """The master's colour, decided once per render: every picture run is tagged with it, every RGB(A) overlay is
+    converted into it, and the delivery encode carries it. Range is always limited (tv) on the output."""
+
+    space: str = "bt709"
+    primaries: str = "bt709"
+    trc: str = "bt709"
+    src_range: str = "tv"  # range of the source picture (pc sources are converted to tv)
+
+    @property
+    def matrix(self) -> str:
+        """The matrix name ``scale`` understands (``out_color_matrix``)."""
+        return _SPACES.get(self.space, ("", "", "bt709"))[2]
+
+    def setparams(self, rng: str = "tv") -> str:
+        return f"setparams=colorspace={self.space}:color_primaries={self.primaries}:color_trc={self.trc}:range={rng}"
+
+    def tag(self) -> str:
+        """Filter fragment for a picture run: tag the frames, convert full range to limited when needed."""
+        f = self.setparams(self.src_range)
+        return f + (",scale=out_range=tv,setparams=range=tv" if self.src_range == "pc" else "")
+
+    def to_rgb_overlay(self) -> str:
+        """Options for the ``scale`` that brings an overlay clip into this colour (RGB -> YUV with the right matrix)."""
+        return f"out_color_matrix={self.matrix}:out_range=tv"
+
+    def args(self) -> list[str]:
+        """Encoder tags (H.264/HEVC VUI, Matroska colour elements)."""
+        return [
+            *("-colorspace", self.space, "-color_primaries", self.primaries),
+            *("-color_trc", self.trc, "-color_range", "tv"),
+        ]
+
+
+def output_colour(stream: dict | None, height: int | None = None) -> Colour:
+    """The source's tags when it has a known matrix; untagged: BT.709 for HD (height >= 720), BT.601 (smpte170m) for SD."""
+    vs = stream or {}
+    rng = "pc" if vs.get("color_range") in ("pc", "jpeg", "full") else "tv"
+    space = vs.get("color_space")
+    if space not in _SPACES:
+        h = int(vs.get("height") or height or 1080)
+        space = "bt709" if h >= 720 else "smpte170m"
+        prim, trc, _m = _SPACES[space]
+        return Colour(space, prim, trc, rng)
+    prim, trc, _m = _SPACES[space]
+    tagged_p, tagged_t = vs.get("color_primaries"), vs.get("color_transfer")
+    ok = lambda v: bool(v) and v not in ("unknown", "reserved", "unspecified")  # noqa: E731
+    return Colour(space, tagged_p if ok(tagged_p) else prim, tagged_t if ok(tagged_t) else trc, rng)
 
 
 def r128(path: str | Path) -> dict:

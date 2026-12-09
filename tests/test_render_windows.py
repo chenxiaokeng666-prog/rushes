@@ -259,11 +259,21 @@ def _full_ctx(tmp_path: Path, **values) -> tuple[Ctx, dict]:
 
 
 @ffmpeg_only
-def test_no_double_encode_generation(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("mezz_codec", "bumpers"), [("ffv1", False), ("prores", True)])
+def test_no_double_encode_generation(tmp_path, monkeypatch, mezz_codec, bumpers):
     from rushes.render import ff
     from rushes.stages.render import render
 
-    ctx, edl = _full_ctx(tmp_path, **{"skin.enabled": True, "render.keep_mezzanine": True})
+    values = {"skin.enabled": True, "render.keep_mezzanine": True, "render.mezzanine": mezz_codec}
+    if bumpers:  # an intro (with audio) and an outro (no audio), other size and rate: parts of the same single encode
+        intro, outro = tmp_path / "intro.mp4", tmp_path / "outro.mov"
+        _ff(
+            *("-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:d=1", "-f", "lavfi", "-i", "sine=f=880:d=1"),
+            *("-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", intro),
+        )
+        _ff("-f", "lavfi", "-i", "color=c=blue:s=320x240:r=24:d=0.5", "-c:v", "qtrle", outro)
+        values |= {"render.intro": str(intro), "render.outro": str(outro)}
+    ctx, edl = _full_ctx(tmp_path, **values)
     fps = edl["out_fps"]
     p0 = edl["pieces"][0]
     mezz = ctx.w("mezz")
@@ -272,7 +282,8 @@ def test_no_double_encode_generation(tmp_path, monkeypatch):
     a = round(p0["src0"] * fps)
     _ff(
         *("-i", ctx.take / "take.mp4", "-vf", f"fps=30000/1001,trim=start_frame={a}:end_frame={a + p0['f1'] - p0['f0']},negate"),
-        *("-c:v", "ffv1", "-an", mezz / "0000.mkv"),
+        *(("-c:v", "ffv1") if mezz_codec == "ffv1" else ("-c:v", "prores_ks", "-profile:v", "3")),
+        *("-an", mezz / "0000.mkv"),
     )
     clip = ctx.w("ov.mkv")
     _counter_clip(clip, 40, rate="30000/1001")
@@ -311,12 +322,30 @@ def test_no_double_encode_generation(tmp_path, monkeypatch):
     assert Path(lossy[0][-1]).name.startswith("master")  # written atomically via master.part.mp4
     parts = sorted((ctx.w("render")).glob("window_*.mkv"))
     assert len(parts) == 3  # before, during and after the overlay
-    assert all(video_stream(probe(p))["codec_name"] == "ffv1" for p in parts)
+    assert not (ctx.w("render") / "joined.mkv").exists()  # the parts feed the encode directly (no joined copy)
+    extra = sorted((ctx.w("render")).glob("[io][nu]tro.mkv"))
+    assert len(extra) == (2 if bumpers else 0)
+    # window parts are FFV1 whatever render.mezzanine says (it governs what the pixel stages write)
+    assert all(video_stream(probe(p))["codec_name"] == "ffv1" for p in parts + extra)
     want = sum(p["f1"] - p["f0"] for p in edl["pieces"])
     assert want == round(edl["runtime"] * fps)
-    assert count_frames(ctx.o("master.mp4")) == want
     master = json.loads(ctx.o("master.json").read_text())
-    assert master["path"] == "windows" and master["frames"] == want and master["mezzanine_writer"] == "skin"
+    bf = sum(count_frames(p) for p in extra)
+    assert master["bumper_frames"] == bf and (bf > 0) == bumpers
+    if bumpers:  # 1 s at 25 fps -> 30 frames at 29.97; 0.5 s at 24 -> 15
+        assert bf == 30 + 15
+    assert count_frames(ctx.o("master.mp4")) == want + bf
+    assert master["path"] == "windows" and master["frames"] == want + bf and master["mezzanine_writer"] == "skin"
+    pr = probe(ctx.o("master.mp4"))
+    v = video_stream(pr)
+    a = next(x for x in pr["streams"] if x["codec_type"] == "audio")
+    assert abs(float(a["duration"]) - (want + bf) * 1001 / 30000) <= 1001 / 30000  # A/V within one frame
+    assert (v["color_space"], v["color_primaries"], v["color_transfer"], v["color_range"]) == (
+        "smpte170m",
+        "smpte170m",
+        "smpte170m",
+        "tv",
+    )  # untagged 320x180 source: BT.601 by convention, carried by every part and the delivery
 
 
 # ---------------------------------------------------------------------------------------------------- mezzanine owner
@@ -402,3 +431,93 @@ def test_failed_gate_keeps_master_and_publish_refuses(sample_take, tmp_path, cap
     rc = main(["publish", str(sample_take), "--hardware", "cpu", "--out", str(out), "--dry-run", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert rc == 1 and env["ok"] is False and env["error"]["kind"] == "gate_failed"
+
+
+# ---------------------------------------------------------------------------------------------------- colour
+
+
+def _yuv_at(path: Path, w: int, h: int, x: int, y: int) -> tuple[int, int, int]:
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    Y = np.frombuffer(raw[: w * h], np.uint8).reshape(h, w)
+    U = np.frombuffer(raw[w * h : w * h * 5 // 4], np.uint8).reshape(h // 2, w // 2)
+    V = np.frombuffer(raw[w * h * 5 // 4 : w * h * 3 // 2], np.uint8).reshape(h // 2, w // 2)
+    return int(Y[y, x]), int(U[y // 2, x // 2]), int(V[y // 2, x // 2])
+
+
+@ffmpeg_only
+def test_rgba_overlay_in_output_colour_and_master_tagged(tmp_path):
+    """Untagged HD base -> BT.709 limited: a pure red RGBA overlay lands as (63, 102, 240), and every tag is on."""
+    from rushes.hardware import EncoderChoice, mezzanine_encoder
+    from rushes.media import output_colour
+    from rushes.render.compose import Source, WindowSources, compose_window, encode_delivery
+
+    base = tmp_path / "base.mkv"
+    _ff("-f", "lavfi", "-i", "color=c=gray:s=1280x720:r=30:d=1", "-c:v", "ffv1", base)
+    assert "color_space" not in video_stream(probe(base))  # untagged
+    red = tmp_path / "red.mkv"
+    _ff("-f", "lavfi", "-i", "color=c=red:s=128x128:r=30:d=1", "-vf", "format=bgra", "-c:v", "ffv1", red)
+    colour = output_colour(video_stream(probe(base)))
+    assert (colour.space, colour.primaries, colour.trc) == ("bt709", "bt709", "bt709")
+    ov = {"id": "r", "kind": "graphic", "out0": 0, "out1": 1, "box": {"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5}, "clip": str(red)}
+    src = WindowSources(30.0, "30", 1280, 720, "yuv420p", [(0, Source(str(base), 0, 30))], {"r": ov}, colour=colour)
+    w = split_windows(1.0, 30, [ov])[0]
+    part = tmp_path / "w.mkv"
+    compose_window(w, src, None, mezzanine_encoder("ffv1", "yuv420p"), part)
+    y, u, v = _yuv_at(part, 1280, 720, 640, 360)
+    assert abs(y - 63) <= 2 and abs(u - 102) <= 2 and abs(v - 240) <= 2, (y, u, v)
+    vs = video_stream(probe(part))
+    assert (vs["color_space"], vs["color_range"]) == ("bt709", "tv")
+    wav = tmp_path / "a.wav"
+    _ff("-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "1", wav)
+    master = tmp_path / "m.mp4"
+    cpu = EncoderChoice.delivery("cpu", "libx264", 20)
+    encode_delivery(part, wav, cpu, master, fps=30.0, frames=30, colour=colour)
+    vs = video_stream(probe(master))
+    assert (vs["color_space"], vs["color_primaries"], vs["color_transfer"], vs["color_range"]) == ("bt709",) * 3 + ("tv",)
+
+
+# ---------------------------------------------------------------------------------------------------- publish
+
+
+@ffmpeg_only
+def test_publish_refused_when_render_gate_fails_after_a_pass(tmp_path, monkeypatch, capsys):
+    """A passing qa.json from an earlier master never vouches for a newer one whose render gate failed."""
+    import rushes.stages.render as R
+    from rushes.pipeline import load_stages, mark, run_stage
+
+    ctx, _edl = _full_ctx(tmp_path, **{"render.keep_mezzanine": False})
+    st = load_stages()["render"]
+    assert run_stage(ctx, st)
+    write_artifact(ctx.o("qa.json"), "qa", {"pass": True, "gates": {"frame_count": True}, "failed": []})
+    mark(ctx, "qa", "done")
+    (ctx.o("meta.json")).write_text(json.dumps({"snippet": {"title": "t"}, "status": {"privacyStatus": "private"}}))
+    pub = [
+        "publish",
+        str(ctx.take),
+        "--profile",
+        "talking-head",
+        "--hardware",
+        "cpu",
+        "--out",
+        str(ctx.outdir),
+        "--dry-run",
+        "--json",
+    ]
+    real = R.count_frames
+    monkeypatch.setattr(R, "count_frames", lambda p: real(p) + 1)  # the master comes out one frame long
+    assert not run_stage(ctx, st, force=True)
+    qa = json.loads(ctx.o("qa.json").read_text())
+    assert qa["pass"] is False and qa["failed"] == ["render.frame_count"]
+    assert ctx.o("master.mp4").exists()  # kept for inspection
+    rc = main(pub)
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 1 and env["error"]["kind"] == "gate_failed"
+    # also refused when qa.json passes but qa is older than the latest render
+    write_artifact(ctx.o("qa.json"), "qa", {"pass": True, "gates": {}, "failed": []})
+    rc = main(pub)
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 1 and env["error"]["kind"] == "gate_failed" and "render is failed" in env["error"]["message"]

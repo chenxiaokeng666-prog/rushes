@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..hardware import EncoderChoice
-from ..media import cfr_filter, count_frames, fps_rational
+from ..media import Colour, audio_streams, cfr_filter, count_frames, fps_rational, output_colour, probe
 from ..pipeline import StageFailed
 from ..stages.picture import fit_chain
 from . import ff
@@ -49,6 +49,11 @@ class WindowSources:
     cam: list[tuple[int, Source]] | None = None
     pip: dict | None = None
     fontsdir: str | None = None
+    colour: Colour | None = None  # decided once per render; None: untagged default for the output height
+
+    @property
+    def col(self) -> Colour:
+        return self.colour or output_colour(None, self.height)
 
     def runs(self, which: str, f0: int, f1: int) -> list[Source]:
         """The parts of the ``base`` or ``cam`` runs that fall in output frames ``[f0, f1)``, in order."""
@@ -72,13 +77,15 @@ def ass_filter(ass: Path, fontsdir: str | None) -> str:
     return f"ass='{_esc(ass)}'" + (f":fontsdir='{_esc(fontsdir)}'" if fontsdir else "")
 
 
-def run_chain(inp: str, start: int, frames: int, fps: float, out: str) -> str:
+def run_chain(inp: str, start: int, frames: int, fps: float, out: str, colour: Colour | None = None) -> str:
     """``[inp]`` -> exactly ``frames`` frames from index ``start`` of the CFR stream -> ``[out]`` (PTS from 0).
 
-    ``tpad`` clones the last frame so a run that ends on the file's last frame is never one frame short."""
+    ``tpad`` clones the last frame (at most 2) so a run that ends on the file's last frame (rounding) is never short;
+    ``colour`` tags the frames with the master's colour (and converts full range to limited)."""
+    tag = f",{colour.tag()}" if colour else ""
     return (
-        f"[{inp}]{cfr_filter(fps)},tpad=stop_mode=clone:stop={frames},"
-        f"trim=start_pts={start}:end_pts={start + frames},setpts=PTS-STARTPTS[{out}]"
+        f"[{inp}]{cfr_filter(fps)},tpad=stop_mode=clone:stop={min(frames, 2)},"
+        f"trim=start_pts={start}:end_pts={start + frames},setpts=PTS-STARTPTS{tag}[{out}]"
     )
 
 
@@ -110,7 +117,7 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         labels = []
         for k, r in enumerate(runs):  # per run: exact frames, then the plan (fit, LUT...) to a common W x H for concat
             i, pfx = add(r.path, r.start), f"{which}{k}_"
-            g.append(run_chain(f"{i}:v", r.start, r.frames, fps, f"{pfx}in"))
+            g.append(run_chain(f"{i}:v", r.start, r.frames, fps, f"{pfx}in", S.col))
             g.append(_labels(per_run, pfx))
             labels.append(f"[{pfx}out]")
         joined = "".join(labels)
@@ -145,7 +152,7 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         bx, by = round(float(box["x"]) * W), round(float(box["y"]) * H)
         g.append(
             f"[{i}:v]{cfr_filter(fps)},trim=start_pts={k0}:end_pts={k0 + n},{output_pts(S.rate, w.f0)},"
-            f"format=yuva420p,scale={bw}:{bh}:flags=lanczos[ov{k}]"
+            f"scale={bw}:{bh}:flags=lanczos:{S.col.to_rgb_overlay()},format=yuva420p[ov{k}]"
         )
         g.append(f"[{cur}][ov{k}]overlay={bx}:{by}:eof_action=pass:format=auto[c{k}]")
         cur = f"c{k}"
@@ -159,7 +166,7 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
     cmd = ["ffmpeg", "-v", "error", "-y", "-copyts", "-start_at_zero"]
     for i in inputs:
         cmd += i
-    cmd += ["-filter_complex_script", str(gf), "-map", "[v]", "-an", *enc.cargs]
+    cmd += ["-filter_complex_script", str(gf), "-map", "[v]", "-an", *enc.cargs, *S.col.args()]
     cmd += ["-pix_fmt", enc.pix_fmt or S.pix_fmt, "-fps_mode", "passthrough", "-frames:v", str(n), str(tmp)]
     r = ff.ffmpeg(cmd)
     if r.returncode != 0:
@@ -173,35 +180,98 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
 
 
 def concat_windows(parts: list[tuple[Path, int]], fps: float, dst: Path) -> None:
-    """Stream-copy the FFV1 window parts together; each entry carries its explicit duration (frames / fps)."""
-    lst = dst.with_suffix(".ffconcat")
+    """Join the lossless parts: an ffconcat list (``dst``) with each part's explicit duration (frames / fps), read by
+    the delivery encode as one stream (no joined copy on disk). Every part's frame count is checked first."""
     lines = ["ffconcat version 1.0"]
     for p, frames in parts:
+        got = count_frames(p)
+        if got != frames:
+            raise StageFailed(f"{Path(p).name} has {got} frames, the plan needs {frames}", kind="gate_failed")
         lines += [f"file '{str(Path(p).resolve())}'".replace("\\", "/"), f"duration {frames / fps:.9f}"]
-    lst.write_text("\n".join(lines) + "\n")
+    dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
-    r = ff.ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-map", "0:v", "-c", "copy", tmp])
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.replace(dst)
+
+
+def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: Path) -> int:
+    """An intro/outro clip as a lossless part like the windows: plan size (fit inside, padded), exact rate, the master's
+    colour and pixel format. Returns its frame count (counted, not assumed)."""
+    S = sources
+    W, H = S.width, S.height
+    vf = (
+        f"{cfr_filter(S.fps)},scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos:{S.col.to_rgb_overlay()},"
+        f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,{S.col.setparams()},"
+        f"format={enc.pix_fmt or S.pix_fmt}"
+    )
+    tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0:v:0", "-vf", vf, "-an", *enc.cargs, *S.col.args()]
+    cmd += ["-pix_fmt", enc.pix_fmt or S.pix_fmt, "-fps_mode", "passthrough", str(tmp)]
+    r = ff.ffmpeg(cmd)
     if r.returncode != 0:
         tmp.unlink(missing_ok=True)
-        raise StageFailed(f"joining the windows failed:\n{r.stderr[-1500:]}")
-    want, got = sum(f for _p, f in parts), count_frames(tmp)
-    if got != want:
+        raise StageFailed(f"conforming {src.name} failed:\n{r.stderr[-1500:]}")
+    n = count_frames(tmp)
+    if n <= 0:
         tmp.unlink(missing_ok=True)
-        raise StageFailed(f"joined picture has {got} frames, the windows add up to {want}", kind="gate_failed")
+        raise StageFailed(f"{src.name} has no video frames")
+    tmp.replace(dst)
+    return n
+
+
+def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, channels: int = 1) -> None:
+    """PCM audio for the whole master: each segment (a bumper's audio, the finished mix; None = silence) padded or cut
+    to exactly its frames' duration, sample boundaries placed cumulatively so nothing drifts. Encoded once later."""
+    sr = 48000
+    layout = "stereo" if channels >= 2 else "mono"
+    cmd = ["ffmpeg", "-v", "error", "-y"]
+    g, labels, done, k = [], [], 0, 0
+    total = 0
+    for path, frames in segments:
+        total += frames
+        end = round(total * sr / fps)
+        ns, done = end - done, end
+        if path is not None and audio_streams(probe(path)):
+            cmd += ["-i", str(path)]
+        else:
+            cmd += ["-f", "lavfi", "-i", f"anullsrc=r={sr}:cl={layout}"]
+        g.append(
+            f"[{k}:a]aresample={sr},aformat=sample_fmts=flt:sample_rates={sr}:channel_layouts={layout},"
+            f"apad,atrim=end_sample={ns},asetpts=N/SR/TB[a{k}]"
+        )
+        labels.append(f"[a{k}]")
+        k += 1
+    g.append("".join(labels) + f"concat=n={k}:v=0:a=1[a]")
+    tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
+    r = ff.ffmpeg([*cmd, "-filter_complex", ";".join(g), "-map", "[a]", "-c:a", "pcm_f32le", str(tmp)])
+    if r.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"joining the audio failed:\n{r.stderr[-1500:]}")
     tmp.replace(dst)
 
 
 def encode_delivery(
-    src: Path, audio: Path, enc: EncoderChoice, dst: Path, *, fps: float, frames: int, audio_bitrate: str = "320k"
+    src: Path,
+    audio: Path,
+    enc: EncoderChoice,
+    dst: Path,
+    *,
+    fps: float,
+    frames: int,
+    audio_bitrate: str = "320k",
+    colour: Colour | None = None,
 ) -> None:
-    """The single lossy encode: the joined picture (re-stamped on the exact CFR grid) plus the finished audio."""
+    """The single lossy encode: the lossless picture (an ffconcat list of parts, or one file), re-stamped on the
+    exact CFR grid, plus the finished audio padded or cut to the picture's duration; colour tags on the output."""
     r = fps_rational(fps)
     rate = f"{r.numerator}/{r.denominator}"
     vf = [f"setpts=N/({rate})/TB", "format=yuv420p", *enc.vf_tail]
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
-    cmd = ["ffmpeg", "-v", "error", "-y", *enc.pre, "-i", str(src), "-i", str(audio), "-map", "0:v", "-map", "1:a"]
-    cmd += ["-vf", ",".join(vf), *enc.cargs, "-r", rate, "-frames:v", str(frames)]
-    cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ar", "48000", "-t", f"{frames / float(r):.6f}"]
+    demux = ["-f", "concat", "-safe", "0"] if Path(src).suffix == ".ffconcat" else []
+    cmd = ["ffmpeg", "-v", "error", "-y", *enc.pre, *demux, "-i", str(src), "-i", str(audio), "-map", "0:v", "-map", "1:a"]
+    cmd += ["-vf", ",".join(vf), *enc.cargs, *(colour.args() if colour else []), "-r", rate, "-frames:v", str(frames)]
+    cmd += ["-af", "apad", "-c:a", "aac", "-b:a", audio_bitrate, "-ar", "48000", "-t", f"{frames / float(r):.6f}"]
     cmd += ["-movflags", "+faststart", str(tmp)]
     res = ff.ffmpeg(cmd)
     if res.returncode != 0:
