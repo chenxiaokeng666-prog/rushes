@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { waitIdle } from './util';
 
 // First in the file: it reads the recorded run, before any test here starts a new one.
 test('agent panel shows decisions with reasons from a recorded run (audit view)', async ({ page }) => {
@@ -9,9 +10,15 @@ test('agent panel shows decisions with reasons from a recorded run (audit view)'
   await expect(agent.getByRole('button', { name: 'Let the agent decide' })).toBeVisible();
 });
 
+test('after the run the agent waits for the review', async ({ page }) => {
+  await page.goto('#/take/sample-take/talking-head/review');
+  await expect(page.getByTestId('agent-now')).toContainText('Waiting for your review');
+});
+
 test('run view follows a live run: stages, frame, device, pause and cancel', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/run');
   await expect(page.getByLabel('Pipeline stages')).toBeVisible();
+  await waitIdle(page);
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   await expect(page.getByText('Live', { exact: true })).toBeVisible();
   // The mock replays the recorded run: a picture stage starts and reports its device and frames.
@@ -27,10 +34,21 @@ test('run view follows a live run: stages, frame, device, pause and cancel', asy
 
 test('agent panel: deciding between, and pick this instead', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/run');
+  await waitIdle(page);
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   const deciding = page.getByRole('region', { name: 'Deciding between' });
   await expect(deciding).toBeVisible({ timeout: 20_000 });
   await deciding.getByRole('button', { name: 'Pick this instead' }).first().click();
   await expect(page.getByRole('status').filter({ hasText: 'Asked the agent to use' })).toBeVisible();
   await page.getByRole('button', { name: 'Cancel' }).click();
+});
+
+// Here, not in review.spec: every test that starts a run lives in this file, so they never race for the folder.
+test('look sliders render a draft (polled, no events) and switch the player to it', async ({ page }) => {
+  await page.goto('#/take/sample-take/talking-head/review');
+  await waitIdle(page);
+  await page.getByRole('button', { name: 'Look', exact: true }).click();
+  await page.getByRole('button', { name: /Preview draft/ }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Draft ready' })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole('tab', { name: /Draft/ })).toHaveAttribute('aria-selected', 'true');
 });

@@ -17,7 +17,10 @@
   const pipelineNext = $derived(
     r.order.filter((n) => r.stages[n].status === 'waiting').slice(0, 3).map((n) => ({ text: headline(n), reason: `${n} after ${r.current ?? 'the current stage'}` })),
   );
-  const now = $derived(a.now ?? pipelineNow);
+  // Not live: a finished, cancelled or recorded run. Then the agent waits on the user, whatever the last `now` said.
+  const idle = $derived(r.ended || (!s.active && !r.current));
+  const waitingNow = $derived(a.waiting ?? (idle && r.run ? { on: 'user', text: r.ok === false ? 'Waiting for you: the run stopped' : 'Waiting for your review' } : null));
+  const now = $derived(waitingNow ? null : (a.now ?? pipelineNow));
   const next = $derived(a.next.length ? a.next : pipelineNext);
   const stages = $derived([...new Set(a.decisions.map((d) => d.stage).filter(Boolean))] as string[]);
   const shown = $derived(filter === 'all' ? a.decisions : a.decisions.filter((d) => d.stage === filter));
@@ -45,17 +48,16 @@
   <div class="scroll">
     <section>
       <h3 class="label">Now</h3>
-      {#if now}
-        <div class="now enter"><i class="pulse" aria-hidden="true"></i><div><b>{now.text}</b>{#if now.stage}<span class="st">{now.stage}</span>{/if}</div></div>
+      {#if waitingNow}
+        <div class="now wait enter" data-testid="agent-now"><Icon name="pause" size={14} /><div><b>{waitingNow.text}</b><span class="st">waiting on {waitingNow.on}</span></div></div>
+      {:else if now}
+        <div class="now enter" data-testid="agent-now"><i class="pulse" aria-hidden="true"></i><div><b>{now.text}</b>{#if now.stage}<span class="st">{now.stage}</span>{/if}</div></div>
       {:else}
         <p class="quiet">{r.ended ? (r.ok ? 'Finished. Nothing running.' : 'Stopped.') : 'Waiting for a run.'}</p>
       {/if}
-      {#if a.waiting}
-        <div class="waiting"><Icon name="pause" size={14} />Waiting on {a.waiting.on}: {a.waiting.text}</div>
-      {/if}
     </section>
 
-    {#if next.length || a.preparing.length}
+    {#if !waitingNow && (next.length || a.preparing.length)}
       <section>
         <h3 class="label">Up next</h3>
         <ol class="queue">
@@ -139,9 +141,10 @@
   section h3 { margin: 8px 0 8px; }
   .now { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: var(--r-md); background: var(--c-raised); border: 1px solid var(--c-line); }
   .now b { display: block; font-weight: 600; }
+  .now.wait { color: var(--c-warn); border-color: color-mix(in srgb, var(--c-warn) 35%, var(--c-line)); }
+  .now.wait b { color: var(--c-text); }
   .st { font-size: var(--fs-xs); color: var(--c-muted); }
   .pulse { width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: var(--c-accent); box-shadow: 0 0 0 4px var(--c-accent-soft); animation: pulse 1.6s ease-in-out infinite; flex: none; }
-  .waiting { margin-top: 8px; display: flex; gap: 8px; align-items: center; color: var(--c-warn); font-size: var(--fs-sm); }
   .quiet { color: var(--c-muted); font-size: var(--fs-sm); }
   .queue { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
   .queue li { display: flex; flex-direction: column; padding: 8px 10px; border-left: 2px solid var(--c-line); }

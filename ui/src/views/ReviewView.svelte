@@ -21,6 +21,7 @@
   let signoff = $state<SignoffStatus | null>(null);
   let source = $state<'draft' | 'master' | 'ba'>('master');
   let draftOk = $state(false);
+  let draftN = $state(0); // bumps the draft URL after a new draft render
   let baStage = $state('render');
   let video = $state<HTMLVideoElement | null>(null);
   let t = $state(0);
@@ -37,7 +38,7 @@
   const curD = $derived(cur >= 0 ? list[cur] : null);
   const duration = $derived(pack?.runtime ?? s.duration);
   const fps = $derived(pack?.out_fps ?? 30);
-  const src = $derived(source === 'draft' && draftOk ? app.client.media(s.take, s.profile, 'draft') : app.client.media(s.take, s.profile, 'master'));
+  const src = $derived(source === 'draft' && draftOk ? app.client.media(s.take, s.profile, 'draft', { n: draftN || undefined }) : app.client.media(s.take, s.profile, 'master'));
   const boxes = $derived(
     pack
       ? [
@@ -274,7 +275,7 @@
             {/each}
           </ul>
         {/if}
-        <ShapePanel {s} current={curD} {fps} />
+        <ShapePanel {s} current={curD} {fps} ondraft={() => { draftOk = true; draftN++; source = 'draft'; }} />
       </div>
 
       <DecisionList {list} current={cur} fb={s.fb} bind:kinds onseek={(d) => seek(d.t0 + 0.001)} {onvote} />
@@ -308,8 +309,10 @@
   .muted { color: var(--c-muted); }
   .grid { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 12px; min-height: 0; }
   .left { display: flex; flex-direction: column; gap: 10px; min-height: 0; min-width: 0; overflow: auto; }
+  .left > :global(*) { flex: none; }
+  .left > .player { flex: 1 1 0; min-height: 220px; display: flex; flex-direction: column; }
   .player { padding: 10px; }
-  .stage { position: relative; aspect-ratio: 16 / 9; max-height: 50vh; margin: 0 auto; border-radius: var(--r-lg); overflow: hidden; background: #05060c; }
+  .stage { position: relative; flex: 1 1 0; min-height: 0; aspect-ratio: 16 / 9; max-width: 100%; margin: 0 auto; border-radius: var(--r-lg); overflow: hidden; background: #05060c; }
   .stage :global(.ba) { margin: 0; height: 100%; }
   .stage :global(.ba .stack) { height: 100%; }
   video { width: 100%; height: 100%; display: block; object-fit: contain; outline: none; cursor: pointer; }

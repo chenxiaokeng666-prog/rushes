@@ -51,3 +51,15 @@ describe('agent model', () => {
     expect(s.seen).toBe(false);
   });
 });
+
+describe('agent after the run', () => {
+  it('run_end leaves the agent waiting for the review, unless a waiting event says otherwise', () => {
+    let a = agentReduce(emptyAgent(), { type: 'run_start', run: 'r' });
+    a = agentReduce(a, { type: 'now', run: 'r', text: 'Rendering the master', stage: 'render', t: 1, seq: 1 } as never);
+    const ended = agentReduce(a, { type: 'run_end', run: 'r', ok: true } as never);
+    expect(ended.now).toBeNull();
+    expect(ended.waiting?.text).toBe('Waiting for your review');
+    const told = agentReduce(agentReduce(a, { type: 'waiting', run: 'r', on: 'user', text: 'Sign off the look' } as never), { type: 'run_end', run: 'r', ok: true } as never);
+    expect(told.waiting?.text).toBe('Sign off the look');
+  });
+});

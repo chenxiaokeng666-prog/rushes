@@ -79,6 +79,8 @@ export interface Run {
 export interface RunRequest {
   profile?: string;
   tier?: 'full' | 'draft';
+  /** Draft proxy height (tier draft only; from/to/only/no_signoff are refused with a draft). */
+  height?: 480 | 720;
   from?: string;
   to?: string;
   only?: string[];

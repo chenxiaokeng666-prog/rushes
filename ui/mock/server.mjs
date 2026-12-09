@@ -292,6 +292,15 @@ async function startFrom(req, res, p, filterFn) {
   if (b.tier === 'draft' && !CAPS.draft) return fail(res, 501, 'serve run', 'usage', 'draft renders are not available yet (R1)', 'run the full tier');
   const busy = [...runs.values()].find((x) => x.take === p.take && x.profile === profile && ['running', 'paused'].includes(x.state));
   if (busy) return fail(res, 409, 'run', 'locked', 'another run holds the run folder', `wait for run ${busy.run_id} or cancel it`);
+  if (b.tier === 'draft') {
+    // R1: a draft run streams no events; it is polled through GET /api/runs/{id}.
+    if (['from', 'to', 'only', 'no_signoff'].some((k) => b[k] != null)) return fail(res, 400, 'serve run', 'usage', 'a draft run takes no from/to/only/no_signoff', 'send tier, height and set only');
+    const id = `${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}-${crypto.randomBytes(4).toString('hex')}`;
+    const d = { run_id: id, state: 'running', take: p.take, profile, argv: ['run', p.take, '--profile', profile, '--tier', 'draft'], pid: 40000 + runs.size, started: Date.now() / 1000, ended: null, exit_code: null, events_run: null, last_event: null, envelope: null, stderr_tail: '' };
+    runs.set(id, d);
+    setTimeout(() => finish(d, 'done', true), 2000 / Math.max(1, SPEED / 4));
+    return send(res, 202, env('serve run', view(d)));
+  }
   const r = startRun(p.take, profile, ['run', p.take, '--profile', profile], filterFn(b));
   if (!r) return fail(res, 400, 'serve run', 'usage', 'this fixture has no events to replay', 'build it with make-fixture.mjs');
   send(res, 202, env('serve run', view(r)));

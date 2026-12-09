@@ -102,7 +102,12 @@ export function agentReduce(s: AgentView, ev: { type: string; run?: string }): A
     case 'resolved':
       return { ...s, uncertain: s.uncertain.filter((u) => u.id !== str(e.id)) };
     case 'run_end':
-      return { ...s, now: null, waiting: null, next: [], preparing: [] };
+      // The run is over: the agent waits on the user. A `waiting` event after run_end (or one already set by the
+      // agent for the review) wins; this is the fallback when none comes.
+      return {
+        ...s, now: null, next: [], preparing: [], considering: null,
+        waiting: s.waiting && s.waiting.on === 'user' ? s.waiting : { on: 'user', text: e.ok === false ? 'Waiting for you: the run stopped' : 'Waiting for your review' },
+      };
     default:
       return s;
   }
