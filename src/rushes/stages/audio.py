@@ -1,4 +1,4 @@
-"""audio: cut the master audio to the EDL (with click-free fades) and finish the voice to a loudness target.
+"""audio: cut the master audio to the EDL (equal-power crossfades over room tone at every join) and finish the voice to a loudness target.
 
 ``audio.chain = "voice"`` (the default in the base profile): the measured voice finish chain in ``rushes.audio.chain``
 (numpy/scipy; DESIGN 10.5), gated on loudness, true peak, voice crest, master-limiter share, pause floor and clipping.
@@ -14,8 +14,11 @@ import json
 import shutil
 from pathlib import Path
 
+import numpy as np
+
 from ..artifacts import read_artifact, write_artifact
 from ..audio import chain as voice_chain
+from ..audio.chain import room_tone
 from ..audiolab import dynamics_gates, measure
 from ..pipeline import Ctx, StageFailed, stage
 from ..timeline import from_dicts, words_in_pieces
@@ -37,32 +40,141 @@ def splice_graph(pieces: list[dict], fade_ms: int) -> str:
     return ";".join(parts) + ";" + "".join(labels) + f"concat=n={len(pieces)}:v=0:a=1[out]"
 
 
-def splice(src: Path, pieces: list[dict], fade_ms: int, dst: Path) -> None:
-    """Concatenate the kept pieces of src with a short fade at every cut (no clicks)."""
-    graph = splice_graph(pieces, fade_ms)
-    gf = dst.with_suffix(".filter")
-    gf.write_text(graph)
-    run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-y",
-            "-i",
-            src,
-            "-filter_complex_script",
-            gf,
-            "-map",
-            "[out]",
-            "-ar",
-            "48000",
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_f32le",
-            dst,
-        ]
-    )
+JOINS = ("crossfade", "roomtone", "fade")
+
+
+def _bounds(pieces: list[dict], sr: int) -> list[tuple[int, int]]:
+    """Each piece's source samples: ``round(src * sr)`` at both ends, so the lengths sum exactly whatever the mode."""
+    return [(round(p["src0"] * sr), round(p["src1"] * sr)) for p in pieces]
+
+
+def _ramp(n: int, up: bool) -> np.ndarray:
+    """Linear 0 -> 1 (or 1 -> 0) over ``n`` samples, as ffmpeg's afade."""
+    r = (np.arange(n) + 0.5) / max(n, 1)
+    return (r if up else 1 - r).astype(np.float32)
+
+
+def splice_pcm(
+    x: np.ndarray,
+    sr: int,
+    pieces: list[dict],
+    *,
+    mode: str = "crossfade",
+    crossfade_ms: float = 10.0,
+    fade_ms: float = 30.0,
+    words: list[tuple[float, float]] | None = None,
+) -> np.ndarray:
+    """The kept pieces of ``x`` (mono, source time) joined end to end; every piece keeps exactly its own sample count,
+    so the picture's timing never moves.
+
+    ``crossfade``: at each join between pieces that do not touch in the source, the outgoing piece runs on into its
+    handle and the incoming one starts early in its own, overlapping ``crossfade_ms`` around the join with equal-power
+    (quarter-sine) gains: the room tone of both sides is uncorrelated, so its power stays constant and the join never
+    drops to silence. Handles clamp to the source and to a third of each piece. Pieces that touch are passed through.
+    ``roomtone``: the v0.1 fades (``fade_ms``) with the take's own room tone (``chain.room_tone``) under each fade at the
+    complementary power. ``fade``: the v0.1 fades to and from silence. The head and tail of the edit fade from and to
+    silence in every mode (no click)."""
+    x = np.asarray(x, np.float32)
+    x = x.mean(1) if x.ndim > 1 else x
+    bd = [(max(0, min(a, len(x))), max(0, min(b, len(x)))) for a, b in _bounds(pieces, sr)]
+    lens = [b - a for a, b in bd]
+    want = [round(p["src1"] * sr) - round(p["src0"] * sr) for p in pieces]
+    offs = np.concatenate([[0], np.cumsum(want)]).astype(int)
+    y = np.zeros(int(offs[-1]), np.float32)
+    for (a, b), o in zip(bd, offs[:-1], strict=True):
+        y[o : o + b - a] = x[a:b]
+    if not pieces:
+        return y
+    if mode in ("fade", "roomtone"):
+        rt = room_tone(x, sr, words, seconds=2.0) if mode == "roomtone" else None
+        rp = 0
+        for i, (L, o) in enumerate(zip(lens, offs[:-1], strict=True)):
+            fd = min(round(fade_ms / 1000 * sr), L // 3)
+            if fd <= 0:
+                continue
+            for up, s0 in ((True, o), (False, o + L - fd)):
+                g = _ramp(fd, up)
+                y[s0 : s0 + fd] *= g
+                inner = (up and i > 0) or (not up and i < len(pieces) - 1)
+                if rt is not None and inner and len(rt):
+                    k = (rp + np.arange(fd)) % len(rt)
+                    y[s0 : s0 + fd] += rt[k] * np.sqrt(np.clip(1 - g * g, 0, 1))
+                    rp += fd
+        return y
+    if mode != "crossfade":
+        raise ValueError(f"unknown join mode {mode!r} (one of {', '.join(JOINS)})")
+    h = round(crossfade_ms / 2000 * sr)
+    for i in range(len(pieces) - 1):
+        b0, a1 = bd[i][1], bd[i + 1][0]
+        if a1 == b0:
+            continue  # contiguous in the source: already continuous
+        hj = min(h, lens[i] // 3, lens[i + 1] // 3, a1, len(x) - b0)
+        j = int(offs[i + 1])
+        if hj <= 0:  # no handle on one side (the source's edge): short in-piece fades rather than a butt splice
+            fo, fi = min(2 * h, lens[i] // 3), min(2 * h, lens[i + 1] // 3)
+            if fo > 0:
+                y[j - fo : j] *= _ramp(fo, False)
+            if fi > 0:
+                y[j : j + fi] *= _ramp(fi, True)
+            continue
+        th = (np.arange(2 * hj) + 0.5) / (2 * hj) * (np.pi / 2)
+        y[j - hj : j + hj] = x[b0 - hj : b0 + hj] * np.cos(th) + x[a1 - hj : a1 + hj] * np.sin(th)
+    head = min(2 * h, lens[0] // 3)
+    if head > 0:
+        y[:head] *= np.sin((np.arange(head) + 0.5) / head * np.pi / 2) ** 2
+    tail = min(2 * h, lens[-1] // 3)
+    if tail > 0:
+        y[len(y) - tail :] *= np.cos((np.arange(tail) + 0.5) / tail * np.pi / 2) ** 2
+    return y
+
+
+def splice(
+    src: Path,
+    pieces: list[dict],
+    fade_ms: int,
+    dst: Path,
+    *,
+    joins: str = "crossfade",
+    crossfade_ms: float = 10.0,
+    words: list[tuple[float, float]] | None = None,
+) -> None:
+    """Concatenate the kept pieces of src (``joins``: see ``splice_pcm``); ``fade`` is the v0.1 ffmpeg splice."""
+    if joins == "fade":
+        graph = splice_graph(pieces, fade_ms)
+        gf = dst.with_suffix(".filter")
+        gf.write_text(graph)
+        run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                src,
+                "-filter_complex_script",
+                gf,
+                "-map",
+                "[out]",
+                "-ar",
+                "48000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_f32le",
+                dst,
+            ]
+        )
+        return
+    import soundfile as sf  # noqa: PLC0415
+
+    x, sr = sf.read(str(src), dtype="float32", always_2d=True)
+    x = x.mean(1)
+    if sr != 48000:
+        from scipy import signal  # noqa: PLC0415
+
+        x, sr = signal.resample_poly(x, 48000, sr).astype(np.float32), 48000
+    y = splice_pcm(x, sr, pieces, mode=joins, crossfade_ms=crossfade_ms, fade_ms=fade_ms, words=words)
+    sf.write(str(dst), y, sr, subtype="FLOAT")
 
 
 def loudnorm_2pass(src: Path, dst: Path, I: float, TP: float, pre: str = "") -> dict:
@@ -114,6 +226,16 @@ def _align(ref: Path, out: Path) -> None:
     lag = max(0, lag_samples(x, y, sr, max_lag=_MAX_LAG, both=False))
     y = y[lag : lag + len(x)]
     sf.write(str(out), np.pad(y, [(0, len(x) - len(y))] + [(0, 0)] * (y.ndim - 1)), sr, subtype="FLOAT")
+
+
+def _centre(path: Path) -> None:
+    """A mono file -> stereo with the signal centred at -3 dB per channel (ffmpeg's mono -> stereo pan law: integrated
+    loudness unchanged), in place. Stereo files are left alone."""
+    import soundfile as sf  # noqa: PLC0415
+
+    x, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    if x.shape[1] == 1:
+        sf.write(str(path), np.repeat(x * np.float32(voice_chain.CENTRE), 2, 1), sr, subtype="FLOAT")
 
 
 def _buses(voice: Path, ctx: Ctx) -> None:
@@ -185,11 +307,23 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> N
     tool="ffmpeg",
 )
 def audio(ctx: Ctx) -> None:
-    """Cut the master audio to the EDL with click-free fades, clean and level the voice, normalise to the target loudness."""
+    """Cut the master audio to the EDL (crossfaded joins, ``audio.joins``), clean and level the voice, normalise to the target loudness."""
     A = ctx.profile.section("audio")
     edl = read_artifact(ctx.w("edl.json"), "edl")
     edit = ctx.w("voice_edit.wav")
-    splice(ctx.w("voice.wav"), edl["pieces"], int(ctx.p("cut.fade_ms", 30)), edit)
+    joins = str(A.get("joins", "crossfade"))
+    src_words = None
+    if joins == "roomtone" and ctx.w("words.json").exists():  # the room tone comes from the take's own pauses
+        src_words = [(float(w["t0"]), float(w["t1"])) for w in read_artifact(ctx.w("words.json"), "words")]
+    splice(
+        ctx.w("voice.wav"),
+        edl["pieces"],
+        int(ctx.p("cut.fade_ms", 30)),
+        edit,
+        joins=joins,
+        crossfade_ms=float(A.get("crossfade_ms", 10.0)),
+        words=src_words,
+    )
     words = _words_out(ctx, edl["pieces"])
     if A.get("chain", "simple") == "voice":
         return _voice(ctx, A, edit, words)
@@ -318,6 +452,9 @@ def audio(ctx: Ctx) -> None:
         tmp.replace(ctx.w("mix.wav"))
         fin = measure(ctx.w("mix.wav"), words)
         rep["steps"].append(f"linear trim {g:+.2f} dB")
+    _centre(ctx.w("mix.wav"))  # stereo like the voice chain and the delivery, so every level here is per channel, as qa's
+    fin = measure(ctx.w("mix.wav"), words)
+    rep["steps"].append("stereo, centred (-3 dB per channel, loudness kept)")
     tol, tpmax = float(ctx.p("qa.loudness_tolerance", 1.0)), float(ctx.p("qa.max_true_peak", -1.0))
     rep["out"] = fin
     rep["gates"] = {
