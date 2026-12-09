@@ -113,10 +113,13 @@ def select(family: str, ctx: Ctx, choice: str | None = None) -> BoundEngine:
         discover(allow)
     port = PORTS.get(family)
     if port is None:
+        near = difflib.get_close_matches(family, list(PORTS), n=1)
         raise EngineError(
             "unavailable",
             f"no engines registered for {family}",
-            fix="install the extra or plugin that provides one, or skip the stage",
+            fix=(f"did you mean '{near[0]}'? (a profile section named {family!r} holds only engine and params keys)")
+            if near
+            else "install the extra or plugin that provides one, or skip the stage",
             stage=ctx.stage,
         )
     if not choice or choice == "auto":

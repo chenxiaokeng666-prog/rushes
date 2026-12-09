@@ -232,7 +232,8 @@ class Ctx:
         return self._caps
 
     def edits(self) -> dict:
-        """Human/agent overrides in the take folder: edits.json {"cut": [sentence ids], "keep": [ids], "chapters": [...]}."""
+        """Human/agent overrides in the take folder (edits.json, ``rushes.edits/2``: cut, keep, chapters, redact, overlays,
+        thumbnail, shorts). v1 files are migrated; unknown fields and bad values are usage errors."""
         f = self.take / "edits.json"
         return read_artifact(f, "edits") if f.exists() else {}
 

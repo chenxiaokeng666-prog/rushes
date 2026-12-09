@@ -247,6 +247,15 @@ def validate(prof: Profile) -> list[str]:
             continue
         src = prof.source.get(path, "?")
         errs.append(f"{path}: {e.message} (in {src})")
+    for top in tree:  # a plugin family section passes the schema; one spelled like a core section is a typo
+        if top in sections:
+            continue
+        hint = difflib.get_close_matches(top, sections, n=1, cutoff=0.8)
+        if hint:
+            src = next((s for kk, s in prof.source.items() if kk == top or kk.startswith(top + ".")), "?")
+            msg = f"{top}: unknown section (in {src}); did you mean '{hint[0]}'?"
+            if msg not in errs and not any(e.startswith(f"{top}: unknown section") for e in errs):
+                errs.append(msg)
     run_skip = prof.get("stages.skip") or []
     from .pipeline import STAGE_NAMES  # noqa: PLC0415
 

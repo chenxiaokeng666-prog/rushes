@@ -94,6 +94,13 @@ def output_pts(rate: str, f0: int) -> str:
     return f"setpts=(N+{f0})/({rate})/TB"
 
 
+STILL_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
+def _is_still(path: str) -> bool:
+    return Path(path).suffix.lower() in STILL_SUFFIXES
+
+
 def _input(path: str, start: int, fps: float) -> list[str]:
     t = start / fps - SEEK_MARGIN_S
     return (["-ss", f"{t:.6f}"] if t > 1.0 else []) + ["-i", path]
@@ -106,8 +113,9 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
     inputs: list[list[str]] = []
     g: list[str] = []
 
-    def add(path: str, start: int = 0) -> int:
-        inputs.append(_input(path, start, fps))
+    def add(path: str, start: int = 0, still: bool = False) -> int:
+        # a still image is looped at the output rate (no seek: every frame is the same picture)
+        inputs.append(["-loop", "1", "-framerate", S.rate, "-i", path] if still else _input(path, start, fps))
         return len(inputs) - 1
 
     def picture(which: str, per_run: str) -> str:
@@ -146,7 +154,7 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         if not clip or not Path(clip).exists():
             raise StageFailed(f"overlay {oid!r}: clip {clip!r} not found", fix="re-run the stage that registered the overlay")
         k0 = w.f0 - round(float(o["out0"]) * fps)  # the overlay's own frame 0 sits on its out0 (PTS shift)
-        i = add(str(clip), k0)
+        i = add(str(clip), k0, still=_is_still(str(clip)))
         box = o.get("box") or {"x": 0, "y": 0, "w": 1, "h": 1}
         bw, bh = max(2, round(float(box["w"]) * W / 2) * 2), max(2, round(float(box["h"]) * H / 2) * 2)
         bx, by = round(float(box["x"]) * W), round(float(box["y"]) * H)

@@ -40,7 +40,7 @@ the code.
 | File | Purpose |
 |---|---|
 | `profiles/<name>.toml` | the format: pacing, captions, sound, look, outputs |
-| `<take>/edits.json` | one-video overrides: `{"cut": [ids], "keep": [ids], "chapters": [{"id": n, "title": "..."}]}` |
+| `<take>/edits.json` | one-video overrides (`rushes.edits/2`; every field optional, v1 files still load): `{"cut": [ids], "keep": [ids], "chapters": [{"id": n, "title": "..."}], "redact": [{"rush": "a.mp4", "t0": 1.0, "t1": 2.5, "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.1}], "overlays": [{"sid": 4, "kind": "lower-third"}], "thumbnail": {"text": "...", "frame": 12.5}, "shorts": [{"from": 2, "to": 6}]}`. `redact` boxes are normalised blur boxes in source seconds, `overlays` are graphic cues by sentence id, `shorts` are sentence-id ranges. An unknown field is a usage error with a "did you mean" fix. |
 | `<take>/transcript.json` | a corrected transcript (`{"words": [{"w", "t0", "t1"}]}`), used instead of ASR |
 
 ## Using a model inside the pipeline

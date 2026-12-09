@@ -2,10 +2,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.overlays/1",
   "title": "Overlay manifest (work/overlays.json)",
-  "description": "Overlays in output time; the producing stages tighten this.",
+  "description": "Overlays in output time (seconds), written by overlays.register: id, kind, out0 < out1, normalised box {x,y,w,h}, clip (video or still image), z (bottom to top).",
   "type": "object",
   "required": [
-    "schema"
+    "schema",
+    "overlays"
   ],
   "properties": {
     "schema": {
@@ -17,23 +18,58 @@
         "type": "object",
         "properties": {
           "id": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
           "kind": {
             "type": "string"
           },
           "out0": {
-            "type": "number"
+            "type": "number",
+            "minimum": 0
           },
           "out1": {
-            "type": "number"
+            "type": "number",
+            "exclusiveMinimum": 0
           },
           "box": {
             "type": "object",
-            "additionalProperties": true
+            "required": [
+              "x",
+              "y",
+              "w",
+              "h"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "x": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "y": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "w": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1
+              },
+              "h": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1
+              }
+            }
           },
           "clip": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "video or still image (PNG, JPEG); null until the producing stage has written it"
           },
           "z": {
             "type": "integer"
@@ -43,7 +79,9 @@
           "id",
           "kind",
           "out0",
-          "out1"
+          "out1",
+          "box",
+          "z"
         ],
         "additionalProperties": true
       }

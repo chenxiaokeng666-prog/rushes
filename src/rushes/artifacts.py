@@ -9,6 +9,7 @@ old artifact without ``schema`` is returned as it is; user-authored files (``edi
 
 from __future__ import annotations
 
+import difflib
 import functools
 import json
 import os
@@ -79,6 +80,36 @@ def _check(name: str, doc: dict, where: str) -> None:
         raise RushesError(kind, f"{where}: {loc}: {e.message} ({len(errs)} problem(s))", fix=fix, file=where)
 
 
+def _edits_unknown_fields(doc: dict, where: str) -> None:
+    """Unknown top-level field names in an edits file are usage errors with a did-you-mean."""
+    known = list(_schema("edits")["properties"])
+    bad = [k for k in doc if k not in known]
+    if not bad:
+        return
+    hints = []
+    for k in bad:
+        near = difflib.get_close_matches(k, known, n=1)
+        hints.append(f"did you mean '{near[0]}'?" if near else f"known fields: {', '.join(known[1:])}")
+    raise RushesError(
+        "usage",
+        f"{where}: unknown field(s) {', '.join(repr(k) for k in bad)}",
+        fix=f"in {where}: " + "; ".join(f"{k!r}: {h}" for k, h in zip(bad, hints)),
+        file=where,
+    )
+
+
+def _edits_ranges(doc: dict, where: str) -> None:
+    """What a JSON Schema cannot say: ranges that run backwards (types are already checked)."""
+    for i, r in enumerate(doc.get("redact") or []):
+        if r["t1"] <= r["t0"]:
+            raise RushesError("usage", f"{where}: redact/{i}: t1 must be after t0", fix=f"fix {where} so t0 < t1", file=where)
+    for i, r in enumerate(doc.get("shorts") or []):
+        if r["to"] < r["from"]:
+            raise RushesError(
+                "usage", f"{where}: shorts/{i}: 'to' is before 'from'", fix=f"fix {where} so from <= to", file=where
+            )
+
+
 def write_artifact(path: Path, name: str, data: Any) -> None:
     """Stamp ``schema``, validate when RUSHES_VALIDATE_ARTIFACTS=1, write atomically."""
     sid = schema_id(name)
@@ -146,7 +177,11 @@ def read_artifact(path: Path, name: str) -> Any:
         )
     if int(gver) < current_version(name):
         doc = _migrate(name, doc, int(gver))
+    if name == "edits":
+        _edits_unknown_fields(doc, path.name)
     _check(name, doc, path.name)
+    if name == "edits":
+        _edits_ranges(doc, path.name)
     return doc[WRAP[name]] if name in WRAP else doc
 
 
