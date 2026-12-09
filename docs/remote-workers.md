@@ -111,6 +111,9 @@ Protocol reference (version 1): see the module docstring of `rushes.engines.remo
 ## Security notes
 
 - The token is compared in constant time, and every request except `/v1/ping` needs it.
+- The worker checks a request's parameters against the engine's own params schema before it runs anything (an unknown
+  key or a bad value is `bad_input`), and refuses a run request body over 8 MB (uploads go through the chunked blob
+  endpoint, at most 256 MB a chunk).
 - Request and result types are imported only from `rushes.*`. Result paths must stay inside the job folder, and the
   client refuses absolute paths or paths containing `..`.
 - Bind to a LAN address, restrict `--allow-ip`, and add a firewall rule scoped to the client. On Windows, give the

@@ -607,3 +607,37 @@ def test_remote_auto_is_resolved_in_the_request_record_and_keys(worker_factory, 
         st = Stage("remotetest", lambda c: None, ["remotetest"], [], [], "", module="rushes.pipeline", engine="remotetest")
         keys[gb] = cache_key(ctx, st)
     assert keys[16.0] != keys[8.0]
+
+
+# ---------------------------------------------------------------------------------------------- worker input checks
+@pytest.mark.parametrize("params", [{"suffix": 5}, {"suffix": "", "nope": 1}])
+def test_worker_checks_params_against_the_engine_schema(worker_factory, src, tmp_path, params):
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    ctx = ectx(tmp_path, "remote:cuda")
+    ctx = dataclasses.replace(ctx, params=params)
+    RUNS.clear()
+    with pytest.raises(EngineError) as e:
+        eng.run(CopyReq(src=src, times=1), ctx)
+    assert e.value.kind == "bad_input" and "params" in e.value.message
+    assert RUNS == []  # refused before the engine ran
+
+
+def test_worker_refuses_an_oversized_run_body(worker_factory):
+    import http.client
+    import json
+    import urllib.parse
+
+    from rushes import worker as wk
+
+    w = worker_factory()
+    u = urllib.parse.urlsplit(w.url)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    conn.putrequest("POST", "/v1/run")
+    conn.putheader("Authorization", f"Bearer {TOKEN}")
+    conn.putheader("Content-Length", str(wk.MAX_RUN_BODY + 1))
+    conn.endheaders()
+    conn.send(b"{}")  # the worker must answer from the header alone, never read (or wait for) the body
+    r = conn.getresponse()
+    assert r.status == 413 and json.loads(r.read())["error"]["kind"] == "bad_input"
+    conn.close()

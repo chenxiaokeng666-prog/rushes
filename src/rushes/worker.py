@@ -46,6 +46,7 @@ from .engines.remote import PROTOCOL, SHA_RE, decode_value, encode_value, safe_r
 
 HEARTBEAT_S = 15.0
 MAX_CHUNK = 256 << 20
+MAX_RUN_BODY = 8 << 20  # a run request is JSON with blob references, never file data: a few KB in practice
 JOB_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -307,6 +308,7 @@ class Worker:
 
         req = decode_value(msg.get("req"), path_for, self.type_prefixes)
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        self._check_params(eid, eng, params)
         ctx = EngineCtx(backend=backend, scratch=out, params=params, log=lambda s: emit({"log": str(s)[:500]}))
         try:
             with self.gpu, self.keep_awake():
@@ -327,6 +329,19 @@ class Worker:
             raise
         shutil.rmtree(inputs, ignore_errors=True)
         return {"ok": True, "job": jid, "res": wire}
+
+    @staticmethod
+    def _check_params(eid: str, eng: Any, params: dict) -> None:
+        """The engine's own params schema decides, as `select.check_params` does on the client: an unknown key or a bad
+        value is ``bad_input`` before anything runs (an authenticated client is still not trusted with the engine)."""
+        import jsonschema  # noqa: PLC0415
+
+        schema = eng.manifest.params_schema or {"type": "object"}
+        errs = sorted(jsonschema.Draft202012Validator(schema).iter_errors(params), key=str)
+        if errs:
+            e = errs[0]
+            where = ".".join(str(x) for x in e.absolute_path)
+            raise EngineError("bad_input", f"{eid}: params{'.' + where if where else ''}: {e.message}")
 
     def job_file(self, jid: str, rel: str) -> Path:
         if not JOB_RE.match(jid):
@@ -464,7 +479,13 @@ def make_server(worker: Worker, host: str, port: int) -> ThreadingHTTPServer:
             path, _ = self._route()
             if path != "/v1/run":
                 return self._json(404, {"ok": False, "error": {"kind": "bad_input", "message": "not found"}})
-            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if n < 0 or n > MAX_RUN_BODY:
+                self.close_connection = True  # the body is never read
+                return self._json(413, {"ok": False, "error": {"kind": "bad_input", "message": "run request too large"}})
             try:
                 msg = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
