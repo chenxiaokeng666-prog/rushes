@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Tooling: dev tools moved to a `dev` dependency group (with Hypothesis and ty), `ruff format`, prek hooks, Dependabot, CI actions pinned to commit SHAs with least-privilege permissions.
 - Docs: design document, phased plan to v1.0, glossary and 16 architecture decision records in `docs/design/`.
 
 ## [0.1.0] - unreleased

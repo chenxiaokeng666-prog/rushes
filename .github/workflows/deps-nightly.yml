@@ -2,22 +2,23 @@ name: Component updates
 on:
   schedule: [{cron: "17 6 * * *"}]
   workflow_dispatch:
-permissions: {contents: write, pull-requests: write}
+permissions: {}
 jobs:
   bump:
     runs-on: ubuntu-latest
+    permissions: {contents: write, pull-requests: write}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with: {python-version: "3.13"}
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fontconfig
-      - run: pip install -e ".[dev]"
+      - run: uv sync --group dev
       - name: Check every component
         id: check
         env: {GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"}
         run: |
-          rushes deps check --json > deps.json || true
-          python - <<'PY'
+          uv run rushes deps check --json > deps.json || true
+          uv run python - <<'PY'
           import json, os
           rows = json.load(open("deps.json"))
           out = [r for r in rows if r.get("status") == "outdated" and r.get("auto_bump")]
@@ -28,13 +29,13 @@ jobs:
           PY
       - name: Bump pins
         if: steps.check.outputs.ids != ''
-        run: for id in ${{ steps.check.outputs.ids }}; do rushes deps bump "$id"; done && rushes deps docs
+        run: for id in ${{ steps.check.outputs.ids }}; do uv run rushes deps bump "$id"; done && uv run rushes deps docs
       - name: Install bumped Python components and run the sample take through QA
         if: steps.check.outputs.ids != ''
-        run: pip install -e ".[dev]" --upgrade && pytest -q
+        run: uv sync --group dev --upgrade && uv run pytest -q
       - name: Open PR
         if: steps.check.outputs.ids != ''
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7.0.11
         with:
           branch: deps/nightly
           title: "deps: component updates"

@@ -50,7 +50,6 @@ rocm = ["onnxruntime-rocm>=1.18; platform_system == 'Linux'"]  # AMD ROCm EP (wh
 directml = ["onnxruntime-directml>=1.18; platform_system == 'Windows'"]
 apple = ["onnxruntime>=1.18"]                        # CoreML EP ships in the default macOS wheel
 all = ["rushes[asr,cut,audio,ocr,publish]"]
-dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
 rushes = "rushes.cli:main"
@@ -69,3 +68,6 @@ ignore = ["E501", "E731", "B905", "E702", "E701", "E741"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["e2e: end-to-end pipeline run on the sample take (needs ffmpeg)"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "hypothesis>=6.100", "ty"]

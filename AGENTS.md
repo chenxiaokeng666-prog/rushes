@@ -16,9 +16,11 @@ Instructions for AI coding agents working on this repository. (Agents that *use*
 ## Commands
 
 ```bash
-uv pip install -e ".[dev,asr]"
-ruff check src tests
-pytest -q                     # unit + e2e (needs ffmpeg); pytest -m "not e2e" for units only
+uv sync --group dev --extra asr
+uv run ruff check src tests
+uv run ruff format --check src tests
+uv run ty check src                  # non-blocking
+uv run pytest -q                     # unit + e2e (needs ffmpeg); pytest -m "not e2e" for units only
 scripts/scrub_check.sh        # must pass before every commit
 ```
 

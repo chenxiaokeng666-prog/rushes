@@ -2,38 +2,45 @@ name: CI
 on:
   push: {branches: [main]}
   pull_request:
-permissions: {contents: read}
+permissions: {}
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions: {contents: read}
     strategy:
       matrix: {python: ["3.11", "3.13"]}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: {fetch-depth: 0}
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with: {python-version: "${{ matrix.python }}"}
       - name: System tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fontconfig
       - name: Install
-        run: pip install -e ".[dev]"
+        run: uv sync --group dev
       - name: Lint
-        run: ruff check src tests
+        run: uv run ruff check src tests
+      - name: Format check
+        run: uv run ruff format --check src tests
+      - name: Type check (non-blocking)
+        run: uv run ty check src
+        continue-on-error: true
       - name: Scrub check
         run: scripts/scrub_check.sh
       - name: Tests (unit + end-to-end on the CC0 sample take, CPU)
-        run: pytest -q
+        run: uv run pytest -q
       - name: Upload e2e artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-${{ matrix.python }}
           path: /tmp/pytest-of-*/**/out/out/*.json
           if-no-files-found: ignore
   secrets:
     runs-on: ubuntu-latest
+    permissions: {contents: read}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: {fetch-depth: 0}
-      - uses: gitleaks/gitleaks-action@v2
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
         env: {GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"}

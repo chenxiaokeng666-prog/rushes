@@ -1,0 +1,9 @@
+# prek (https://github.com/j178/prek) hooks; run `prek install` once, or `prek run --all-files`.
+[[repos]]
+repo = "local"
+hooks = [
+  { id = "ruff-check", name = "ruff check", language = "system", entry = "uv run ruff check src tests", pass_filenames = false, types = ["python"] },
+  { id = "ruff-format", name = "ruff format", language = "system", entry = "uv run ruff format --check src tests", pass_filenames = false, types = ["python"] },
+  { id = "scrub-check", name = "scrub check", language = "system", entry = "scripts/scrub_check.sh", pass_filenames = false, always_run = true },
+  { id = "profile-schema-sync", name = "profile schema sync", language = "system", entry = "uv run pytest -q tests/test_profiles.py", pass_filenames = false, files = "^(src/rushes/(schema\\.py|data/)|docs/profile-reference\\.md)" },
+]
