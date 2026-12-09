@@ -59,9 +59,11 @@ function cookie(req, name) {
   }
   return null;
 }
+// Like serve: the session cookie is per port, so two servers on one host do not share it.
+const COOKIE = `rushes_t_${PORT}`;
 function authed(req, url) {
   const h = req.headers.authorization ?? '';
-  const given = h.startsWith('Bearer ') ? h.slice(7) : url.searchParams.get('t') ?? cookie(req, 'rushes_t');
+  const given = h.startsWith('Bearer ') ? h.slice(7) : url.searchParams.get('t') ?? cookie(req, COOKIE);
   if (!given) return false;
   const a = Buffer.from(given);
   const b = Buffer.from(TOKEN);
@@ -419,8 +421,15 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/' || url.pathname === '/index.html') return fail(res, 401, 'serve', 'usage', 'open the URL serve printed (with ?t=)', 'rushes serve --open');
     return fail(res, 401, 'serve', 'usage', 'missing or wrong token', 'send the session token');
   }
-  const cookieHeader = url.searchParams.get('t') ? { 'Set-Cookie': `rushes_t=${encodeURIComponent(TOKEN)}; HttpOnly; SameSite=Strict; Path=/` } : {};
-  if (cookieHeader['Set-Cookie']) res.setHeader('Set-Cookie', cookieHeader['Set-Cookie']);
+  // Like serve: a page load with ?t= sets the cookie and redirects (303) to the same URL without the token.
+  if (url.searchParams.get('t') && req.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/media/')) {
+    url.searchParams.delete('t');
+    res.writeHead(303, { 'Set-Cookie': `${COOKIE}=${encodeURIComponent(TOKEN)}; HttpOnly; SameSite=Strict; Path=/`, Location: url.pathname + url.search, 'Cache-Control': 'no-store' });
+    return res.end();
+  }
+  if (req.method === 'POST' && !/^application\/json\b/i.test(req.headers['content-type'] ?? '')) {
+    return fail(res, 415, 'serve', 'usage', 'POST bodies must be application/json', 'send Content-Type: application/json');
+  }
   const pv = /^\/media\/([^/]+)\/([^/]+)\/preview\/(.+)$/.exec(url.pathname);
   if (pv && req.method === 'GET') return preview(req, res, decodeURIComponent(pv[1]), decodeURIComponent(pv[2]), pv[3].split('/').map(decodeURIComponent).join('/'));
   for (const r of routes) {
