@@ -27,6 +27,7 @@ to look things up, explanations for the reasons.
 |---|---|
 | [reference/](reference/README.md) | Index of the generated reference pages |
 | [reference/cli.md](reference/cli.md) | Every command and flag, error kinds and exit codes (generated) |
+| [reference/events.md](reference/events.md) | The progress event stream of `rushes run`: types, fields, framing |
 | [profile-reference.md](profile-reference.md) | Every profile key (generated from the schema) |
 | [stages/](stages/README.md) | One page per stage: why this tool, alternatives, keys, inputs/outputs, gates, GPU backends |
 | [components/](components/README.md) | Every third-party component (generated from `components/registry.yaml`) |

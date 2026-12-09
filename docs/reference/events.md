@@ -1,0 +1,114 @@
+# Progress events (`rushes.event/1`)
+
+`rushes run` reports what it is doing as a stream of JSON objects, one per line: which stage started, how far it is,
+which preview it just wrote, each quality gate, and how each stage ended. The review loop, a desktop app and agent
+adapters read this stream instead of parsing logs. The JSON Schema is
+[`src/rushes/data/schema/event.schema.json`](../../src/rushes/data/schema/event.schema.json); `rushes contract --json`
+serves the same schema under `data.events.json_schema`.
+
+## Where the events go
+
+| Target | How | stdout |
+|---|---|---|
+| `work/events.ndjson` | every run, always | unchanged |
+| `--events -` | stdout | events as JSON lines, then the envelope as the **last line** (one line) |
+| `--events fd:N` | an inherited file descriptor (a pipe an app opened) | the envelope alone, as without `--events` |
+| `--events PATH` | a file (truncated) | the envelope alone |
+
+`--events` is opt-in and separate from `--json`. Callers that read stdout as one envelope keep working, because
+`run` is a stable command. With `--events -` every stdout line is one JSON object: events carry
+`"schema": "rushes.event/1"`, and the envelope is the line with `rushes_json`. Logs stay on stderr.
+
+`work/events.ndjson` holds the **current or latest run**. It is truncated when a run starts, under the run lock. A
+reader that attaches late, such as a UI opened in the middle of a run or an agent resuming a session, reads the file
+from the top and then follows it. Each line is flushed as it is written. The run is over when a `run_end` line
+appears. Earlier runs are summarised in `state.json`, and their events are not kept.
+
+## A run
+
+```
+run_start
+  start  ingest      ... done (cache hit | miss | skip)
+  start  transcribe  ... done
+  ...
+  start  render      progress* preview  done
+  start  qa          gate* preview      done | error
+run_end  (ok, failed)
+```
+
+Every `start` has exactly one terminal event, `done` or `error`, before the next stage starts. `progress`, `preview`
+and `gate` appear only between a stage's `start` and its terminal event. `seq` counts from 0 with no gaps, and every
+event of a run carries the same `run` id. A stage that fails ends with `error`, and the run stops there: `run_end` has
+`ok: false` and `failed` names the stage. An interruption (Ctrl-C) or an unexpected exception still gives the open
+stage its `error` event (`interrupted` or `internal`) and the run its `run_end`. `rushes.events.check_sequence(events)`
+checks all of this. It returns an empty list for a well-formed run.
+
+## Fields
+
+Every event has `schema`, `type`, `seq`, `t` (Unix seconds), `run` and `stage` (`null` on `run_start` and `run_end`).
+
+| Type | Fields |
+|---|---|
+| `run_start` | `stages` (this run's stages, in order), `take`, `outdir`, `profile` |
+| `start` | `layer` (source, words, safety, picture, gate, derived), `index` of `of` |
+| `progress` | each when known: `fraction` (0-1), `piece` of `pieces` (0-based: the piece just finished), `frames` (done so far), `fps`, `eta_s`, `message` |
+| `preview` | `path` (relative to the run folder), `kind` (`image` / `video`), `piece` |
+| `gate` | `gate` (the name in `out/qa.json`, or `render.frame_count` / `render.av_duration`), `ok`, `warn_only` |
+| `done` | `secs`, `cache`: `hit` (cached result reused), `miss` (the stage ran), `skip` (`stages.skip`); `note` |
+| `error` | `kind` (an [error kind](cli.md#error-kinds-and-exit-codes)), `message`, `fix`, `secs` |
+| `run_end` | `ok`, `failed` (the stage, or `null`), `secs` |
+
+New optional fields may be added within version 1. A change to an existing field, or a new required field, means
+`rushes.event/2`.
+
+## What the stages report
+
+| Stage | Progress | Previews | Gates |
+|---|---|---|---|
+| matte, skin, bokeh | every piece (skipped pieces too), with frames | - | - |
+| render | every window (the first 80 %), then the delivery encode; the single-pass fast path reports when its encode ends | `out/master.mp4` | its own failures (`render.frame_count`, `render.av_duration`) |
+| qa | - | `out/contact.jpg` | every gate, `warn_only` flagged |
+| thumbnails | - | each `out/thumbnail_<n>.jpg` | - |
+| other stages | `start` and `done` / `error` only | | |
+
+Without a `fraction`, `piece` of `pieces` gives one. `fps` comes from `frames` and the stage's elapsed time, and `eta_s`
+from `fraction` and the elapsed time. Progress is throttled to one event every 0.2 s per stage. The last piece and
+`fraction: 1` always get through.
+
+## Reading the stream
+
+From stdout:
+
+```python
+import json, subprocess
+
+p = subprocess.Popen(["rushes", "run", "take/", "--json", "--events", "-"], stdout=subprocess.PIPE, text=True)
+for line in p.stdout:
+    msg = json.loads(line)
+    if "rushes_json" in msg:  # the envelope: the last line
+        envelope = msg
+    elif msg["type"] == "progress":
+        print(msg["stage"], msg.get("fraction"), msg.get("eta_s"))
+p.wait()
+```
+
+From a pipe, which keeps stdout for the envelope: open a pipe, pass the write end with `--events fd:<n>` (and
+`pass_fds` in Python), and read the other end.
+
+From the run folder, as a late reader: read `work/events.ndjson`, then follow it (`tail -f`) until `run_end`.
+
+## For stage authors
+
+Stages report through `ctx.events`, which knows nothing about where events go:
+
+```python
+for k, piece in enumerate(pieces):
+    ...
+    ctx.events.progress(piece=k, pieces=len(pieces), frames=done_frames)
+ctx.events.preview(ctx.o("contact.jpg"))
+ctx.events.gate("frame_count", ok)
+```
+
+The runner emits `start`, `done` and `error` itself. Outside a run (unit tests, `rushes review`) every call does
+nothing. A sink that fails, for example a reader that went away, is dropped with a log line and never fails the run.
+CI (`RUSHES_VALIDATE_ARTIFACTS=1`) checks every event against the schema as it is emitted.
