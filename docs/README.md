@@ -20,6 +20,7 @@ to look things up, explanations for the reasons.
 | [remote-workers.md](remote-workers.md) | Run heavy engines on another machine's GPU over the LAN |
 | [agents.md](agents.md) | Drive Rushes from an AI agent |
 | [review.md](review.md) | Check an edit with `rushes review` (filmstrip + waveform at each cut, gate table) |
+| [how-to/sign-off.md](how-to/sign-off.md) | Sign off cut, look and package before the final render (`rushes signoff`) |
 
 ## Reference
 
