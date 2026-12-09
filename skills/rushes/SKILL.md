@@ -35,7 +35,10 @@ rushes run ./take --profile my-show --json
 ```
 
 The take folder holds the media. Output goes to `./take/_rushes/my-show/` (`work/` = decisions, `out/` = deliverables).
-Exit code 0 means every stage passed, including the QA gate. The JSON names the failed stage and the reason.
+Exit code 0 means every stage passed, including the QA gate. Every `--json` output is one envelope on stdout
+(`rushes_json`, `command`, `ok`, `data`, `error`, `warnings`); on failure `error` has `kind`, `message`, `stage`, `fix`
+(do the `fix`). Exit codes: 1 stage/gate failed, 2 usage or profile error, 4 publish refused, 127 missing tool.
+`rushes contract --json` lists all commands, flags, error kinds and exit codes.
 
 ## 4. Review cheaply (text first, images second)
 

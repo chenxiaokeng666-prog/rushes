@@ -7,8 +7,8 @@ in the loop at run time.
 
 1. `rushes doctor --json`: know what the machine can do.
 2. `rushes profile list --json`, pick the closest profile; `rushes profile new <name> --extends <closest>` for a new format.
-3. `rushes run <take> --profile <name> --json`: returns `{"ok": ..., "stages": {...}, "error": ...}`.
-4. On failure, read the error: it names the file and the fix. Typical fixes:
+3. `rushes run <take> --profile <name> --json`: returns the envelope below with the stage table in `data`.
+4. On failure, read `error`: it names the kind, the stage and the `fix`. Typical fixes:
    - scan found a secret in sentence 14 -> add `14` to `edits.json` `cut`, re-run;
    - QA `pauses` failed -> lower `cut.max_pause` in the profile, re-run;
    - audio gates failed -> check `work/audio.json`, adjust `[audio]`.
@@ -17,6 +17,22 @@ in the loop at run time.
 6. Iterate on the profile or `edits.json`, never on code. Each re-run only redoes affected stages.
 7. Stop when `out/qa.json` has `"pass": true`. Publishing is a human decision: `rushes publish` uploads private by
    default and refuses public without `--confirm-public`.
+
+## The JSON contract
+
+Every `--json` output is one object on stdout (logs go to stderr; nothing ever prompts):
+
+```json
+{"rushes_json": 1, "command": "run", "ok": false, "data": {...},
+ "error": {"kind": "stage_failed", "message": "...", "stage": "scan", "file": null, "fix": "add 14 to edits.json cut"},
+ "warnings": []}
+```
+
+`error.kind` is one of `usage`, `profile_invalid`, `missing_tool`, `stage_failed`, `gate_failed`, `engine_unavailable`,
+`licence_blocked`, `publish_refused`, `locked`, `internal`. Exit codes: 0 ok, 1 a stage or gate failed, 2 usage or
+profile error, 3 outdated components (`deps check --fail-outdated`), 4 publish refused, 5 locked, 127 missing external
+tool, 130 interrupted. `rushes contract --json` prints the commands, flags, error kinds and exit codes, generated from
+the code.
 
 ## Files an agent may edit
 

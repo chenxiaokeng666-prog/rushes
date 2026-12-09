@@ -120,7 +120,11 @@ def audio(ctx: Ctx) -> None:
         den = ("deepfilternet" if which("deep-filter") else "afftdn") if need else "off"
     if den == "deepfilternet":
         if not which("deep-filter"):
-            raise StageFailed("audio denoise deepfilternet: the deep-filter binary is not on PATH (see docs/stages/audio.md)")
+            raise StageFailed(
+                "audio denoise deepfilternet: the deep-filter binary is not on PATH (see docs/stages/audio.md)",
+                kind="missing_tool",
+                fix="install deep-filter or set [audio] denoise to a built-in engine",
+            )
         d = ctx.w("df")
         d.mkdir(exist_ok=True)
         run(["deep-filter", "-o", d, cur], capture_output=True)
@@ -232,4 +236,8 @@ def audio(ctx: Ctx) -> None:
         f"audio: {before['I']:.1f} -> {fin['I']:.1f} LUFS, TP {fin['TP']:.1f} dBTP, crest {fin.get('crest')} dB, steps {rep['steps']}"
     )
     if not rep["pass"]:
-        raise StageFailed(f"audio gates failed: {rep['gates']} (measured I={fin['I']}, TP={fin['TP']})")
+        raise StageFailed(
+            f"audio gates failed: {rep['gates']} (measured I={fin['I']}, TP={fin['TP']})",
+            kind="gate_failed",
+            fix="read work/audio.json and adjust [audio] (target loudness, true peak, denoise), then re-run",
+        )

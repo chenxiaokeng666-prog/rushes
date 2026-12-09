@@ -85,4 +85,4 @@ def test_publish_dry_run_is_private(sample_take, tmp_path):
         == 0
     )
     assert main(["publish", str(sample_take), "--hardware", "cpu", "--out", str(out), "--dry-run"]) == 0
-    assert main(["publish", str(sample_take), "--hardware", "cpu", "--out", str(out), "--dry-run", "--privacy", "public"]) == 3
+    assert main(["publish", str(sample_take), "--hardware", "cpu", "--out", str(out), "--dry-run", "--privacy", "public"]) == 4

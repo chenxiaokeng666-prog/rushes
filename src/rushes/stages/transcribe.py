@@ -109,7 +109,11 @@ def faster_whisper(ctx: Ctx, wav16: Path) -> list[dict]:
     try:
         from faster_whisper import WhisperModel  # noqa: PLC0415
     except ImportError as e:
-        raise StageFailed('faster-whisper is not installed: pip install "rushes[asr]"') from e
+        raise StageFailed(
+            'faster-whisper is not installed: pip install "rushes[asr]"',
+            kind="missing_tool",
+            fix='pip install "rushes[asr]" or put a transcript.json in the take folder',
+        ) from e
     device, ctype = asr_device(ctx.p("hardware.accel", "auto"), ctx.caps)
     root = os.environ.get("RUSHES_MODELS")
     log(f"transcribe: faster-whisper {ctx.p('transcribe.model')} on {device}/{ctype}")

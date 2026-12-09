@@ -8,7 +8,9 @@
   rushes deps check|bump|docs                       component registry and update tracker
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
 
-Every command takes --json for machine-readable output (agents).
+  rushes contract                                   the JSON contract: commands, flags, error kinds, exit codes
+
+Every command takes --json: one envelope object on stdout, logs on stderr (see docs/agents.md).
 """
 
 from __future__ import annotations
@@ -19,11 +21,20 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .contract import EXIT, RushesError, contract, emit, envelope
 from .profiles import ProfileError
 
 
-def _out(args: argparse.Namespace, data: object, text: str) -> None:
-    print(json.dumps(data, indent=1, default=str) if getattr(args, "json", False) else text)
+def _command(args: argparse.Namespace) -> str:
+    action = getattr(args, "action", None)
+    return f"{args.cmd} {action}" if action else args.cmd
+
+
+def _out(args: argparse.Namespace, data: object, text: str, warnings: list[str] | None = None) -> None:
+    if getattr(args, "json", False):
+        emit(envelope(_command(args), True, data, warnings=warnings))  # type: ignore[arg-type]
+    else:
+        print(text)
 
 
 def _outdir(take: Path, profile: str, out: str | None) -> Path:
@@ -41,13 +52,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     take = Path(args.take).resolve()
     if not take.is_dir():
-        print(f"take folder not found: {take}", file=sys.stderr)
-        return 2
+        raise RushesError("usage", f"take folder not found: {take}", fix="pass the folder that holds the take's video file")
     prof = _load(args)
     for s in (args.from_, args.to, *(args.only or [])):
         if s and s not in STAGE_NAMES:
-            print(f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", file=sys.stderr)
-            return 2
+            raise RushesError("usage", f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", fix="use one of `rushes stages`")
     ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
     ok = run(ctx, args.from_, args.to, args.force, args.only)
     st = load_state(ctx)
@@ -59,7 +68,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     }
     failed = [k for k, v in st["stages"].items() if v.get("status") == "failed"]
     if failed:
-        summary["error"] = st["stages"][failed[0]].get("error")
+        f = st["stages"][failed[0]]
+        summary["error"] = f.get("error")
+        err = RushesError(f.get("kind") or "stage_failed", f.get("error") or "", fix=f.get("fix") or "", stage=failed[0])
+        if args.json:
+            return emit(envelope("run", False, summary, err))
     _out(args, summary, f"{'OK' if ok else 'FAILED'}: {ctx.outdir}" + (f"\n{summary.get('error')}" if not ok else ""))
     return 0 if ok else 1
 
@@ -108,11 +121,10 @@ def cmd_profile(args: argparse.Namespace) -> int:
     if a == "new":
         dest = Path(args.dir or "profiles")
         p = P.new(args.name, args.extends or "talking-head", dest, args.description or "")
-        print(p)
+        _out(args, {"path": str(p)}, str(p))
         return 0
     if not args.name:
-        print("profile name required", file=sys.stderr)
-        return 2
+        raise RushesError("usage", "profile name required", fix=f"rushes profile {a} <name>")
     if a == "diff":
         pa, pb = P.load(args.name, args.profile_path), P.load(args.other, args.profile_path)
         rows = P.diff(pa, pb)
@@ -122,15 +134,20 @@ def cmd_profile(args: argparse.Namespace) -> int:
             "\n".join(f"{k:<32} {json.dumps(x):<30} {json.dumps(y)}" for k, x, y in rows) or "identical",
         )
         return 0
-    try:
-        prof = P.load(args.name, args.profile_path, args.hardware, args.set, validate_it=(a != "validate"))
-    except ProfileError as e:
-        print(e, file=sys.stderr)
-        return 1
+    prof = P.load(args.name, args.profile_path, args.hardware, args.set, validate_it=(a != "validate"))
     if a == "validate":
         errs = P.validate(prof)
-        _out(args, {"ok": not errs, "errors": errs}, "valid" if not errs else "\n".join(errs))
-        return 0 if not errs else 1
+        if errs and args.json:
+            return emit(
+                envelope(
+                    "profile validate",
+                    False,
+                    {"errors": errs},
+                    RushesError("profile_invalid", f"{len(errs)} profile error(s)", fix="; ".join(errs[:3])),
+                )
+            )
+        _out(args, {"errors": errs}, "valid" if not errs else "\n".join(errs))
+        return EXIT["profile_invalid"] if errs else 0
     if a == "show":
         _out(args, prof.tree(), "\n".join(f"{k} = {json.dumps(v)}" for k, v in sorted(prof.values.items())))
         return 0
@@ -144,7 +161,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
             "\n".join(f"{k:<32} {json.dumps(v)[:60]:<62} {s}" for k, v, s in rows),
         )
         return 0
-    return 2
+    raise RushesError("usage", f"unknown profile action {a}")
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -160,8 +177,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     }
     data = {"caps": caps, "suggested_hardware_profile": suggest_profile(caps), "plan": plan, "stage_backends": STAGE_BACKENDS}
     if args.json:
+        if not caps["tools"]["ffmpeg"]:
+            err = RushesError("missing_tool", "ffmpeg not found", fix="install ffmpeg 6+ and put it on PATH")
+            return emit(envelope("doctor", False, data, err))
         _out(args, data, "")
-        return 0 if caps["tools"]["ffmpeg"] else 1
+        return 0
     L = [f"rushes {__version__} on {caps['os']} {caps['machine']}, {caps['cpu_count']} CPUs"]
     L.append("GPUs: " + (", ".join(f"{k}: {'; '.join(v['devices'])}" for k, v in caps["gpus"].items()) or "none (CPU baseline)"))
     L.append(f"Vulkan: {'yes' if caps['vulkan'] else 'no'}   VAAPI device: {caps['vaapi_device'] or 'none'}")
@@ -190,7 +210,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     )
     L.append(f"with accel={accel}: " + "; ".join(f"{k}: {v}" for k, v in plan.items()))
     print("\n".join(L))
-    return 0 if caps["tools"]["ffmpeg"] else 1
+    return 0 if caps["tools"]["ffmpeg"] else EXIT["missing_tool"]
 
 
 def cmd_deps(args: argparse.Namespace) -> int:
@@ -198,8 +218,12 @@ def cmd_deps(args: argparse.Namespace) -> int:
 
     if args.action == "check":
         rows = deps.check(args.ids or None, args.tier or None)
+        outdated = args.fail_outdated and any(r["status"] == "outdated" for r in rows)
         if args.json:
-            print(json.dumps(rows, indent=1))
+            if outdated:
+                emit(envelope("deps check", False, rows, warnings=["components are outdated"]))
+            else:
+                _out(args, rows, "")
         else:
             for r in rows:
                 print(
@@ -208,30 +232,32 @@ def cmd_deps(args: argparse.Namespace) -> int:
                 )
             out = sum(r["status"] == "outdated" for r in rows)
             print(f"{len(rows)} components, {out} outdated, {sum(r['status'] == 'error' for r in rows)} errors")
-        return 3 if args.fail_outdated and any(r["status"] == "outdated" for r in rows) else 0
+        return EXIT["outdated"] if outdated else 0
     if args.action == "bump":
         if not args.ids:
-            print("deps bump <id> [--to VERSION]", file=sys.stderr)
-            return 2
+            raise RushesError("usage", "deps bump needs a component id", fix="rushes deps bump <id> [--to VERSION]")
+        done = []
         for cid in args.ids:
             to = args.to
             if not to:
                 r = deps.check([cid])[0]
                 to = r["latest"]
                 if not to:
-                    print(f"{cid}: no latest version found ({r.get('error', r['status'])})", file=sys.stderr)
-                    return 1
+                    raise RushesError(
+                        "internal", f"{cid}: no latest version found ({r.get('error', r['status'])})", fix="pass --to VERSION"
+                    )
             old, new = deps.bump(cid, to)
-            print(f"{cid}: {old} -> {new}")
+            done.append({"id": cid, "from": old, "to": new})
+        _out(args, done, "\n".join(f"{d['id']}: {d['from']} -> {d['to']}" for d in done))
         return 0
     if args.action == "docs":
         dest = Path(args.dir or "docs/components")
         dest.mkdir(parents=True, exist_ok=True)
         for name, md in deps.docs_markdown().items():
             (dest / name).write_text(md)
-        print(f"wrote {dest}")
+        _out(args, {"dir": str(dest)}, f"wrote {dest}")
         return 0
-    return 2
+    raise RushesError("usage", f"unknown deps action {args.action}")
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
@@ -244,14 +270,16 @@ def cmd_publish(args: argparse.Namespace) -> int:
     meta_p = outdir / "out" / "meta.json"
     qa_p = outdir / "out" / "qa.json"
     if not meta_p.exists() or not qa_p.exists() or not jload(qa_p).get("pass"):
-        print("publish needs a passed run (out/qa.json pass) and out/meta.json; run `rushes run` first", file=sys.stderr)
-        return 2
+        raise RushesError(
+            "usage",
+            "publish needs a passed run (out/qa.json pass) and out/meta.json; run `rushes run` first",
+            fix=f"rushes run {args.take} --profile {prof.name}",
+        )
     meta = jload(meta_p)
     if args.short:
         sh = jload(outdir / "out" / "shorts.json")
         if not sh:
-            print("no shorts in this run", file=sys.stderr)
-            return 2
+            raise RushesError("usage", "no shorts in this run", fix="drop --short or enable [shorts]")
         s = sh[args.short - 1]
         meta = dict(
             meta,
@@ -269,9 +297,21 @@ def cmd_publish(args: argparse.Namespace) -> int:
             return 0
         res = upload(meta, privacy, args.confirm_public)
     except PublishError as e:
-        print(f"publish refused: {e}", file=sys.stderr)
-        return 3
+        raise RushesError(
+            "publish_refused", str(e), fix="resolve the refusal (privacy, --confirm-public, credentials) and retry"
+        ) from e
     _out(args, res, f"uploaded {res['video_id']} privacy {res['read_back']} (requested {res['requested']})")
+    return 0
+
+
+def cmd_contract(args: argparse.Namespace) -> int:
+    c = contract()
+    _out(
+        args,
+        c,
+        "\n".join(f"{n:<10} [{i['tier']}] {' '.join(i['flags'])}" for n, i in c["commands"].items())
+        + f"\nerror kinds: {', '.join(c['error_kinds'])}",
+    )
     return 0
 
 
@@ -352,6 +392,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--short", type=int, help="upload short N instead of the master")
     p.add_argument("--dry-run", action="store_true", help="print the request body, upload nothing")
     p.set_defaults(fn=cmd_publish)
+
+    p = sub.add_parser("contract", help="the JSON contract: commands, flags, error kinds, exit codes")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_contract)
     return ap
 
 
@@ -360,5 +404,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.fn(args) or 0)
     except ProfileError as e:
-        print(f"profile error: {e}", file=sys.stderr)
-        return 2
+        err = RushesError(
+            "profile_invalid", str(e), fix="run `rushes profile validate <name>` or `rushes profile explain <name>`"
+        )
+    except RushesError as e:
+        err = e
+    except KeyboardInterrupt:
+        return EXIT["interrupted"]
+    if getattr(args, "json", False):
+        return emit(envelope(_command(args), False, {}, err))
+    prefix = {"profile_invalid": "profile error: ", "publish_refused": "publish refused: "}.get(err.kind, "")
+    print(prefix + err.message, file=sys.stderr)
+    return EXIT[err.kind]

@@ -146,6 +146,7 @@ def scan(ctx: Ctx) -> None:
     if review and policy == "fail":
         raise StageFailed(
             f"{len(review)} secret/personal-data hit(s) in the kept edit. Add the sentence ids to edits.json "
-            f'{{"cut": [...]}} in the take folder (or set [scan] on_hit = "cut"), then re-run. Details: work/scan.json'
+            f'{{"cut": [...]}} in the take folder (or set [scan] on_hit = "cut"), then re-run. Details: work/scan.json',
+            fix='add the flagged sentence ids to edits.json {"cut": [...]} in the take folder, or set [scan] on_hit = "cut", then re-run',
         )
     log(f"scan: {len(hits)} hit(s), policy {policy}")

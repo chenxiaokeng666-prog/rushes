@@ -112,4 +112,8 @@ def qa(ctx: Ctx) -> None:
     jsave(ctx.o("qa.json"), res)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
-        raise StageFailed(f"QA gates failed: {failed} (details: out/qa.json). Nothing is derived from a failing master.")
+        raise StageFailed(
+            f"QA gates failed: {failed} (details: out/qa.json). Nothing is derived from a failing master.",
+            kind="gate_failed",
+            fix="read out/qa.json, adjust the profile keys of the failing gate, re-run",
+        )

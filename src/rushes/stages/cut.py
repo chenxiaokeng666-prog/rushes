@@ -99,7 +99,9 @@ def silence_pieces(wav: Path, duration: float, E: dict, db: float) -> list[dict]
 
 def auto_editor_pieces(src: Path, ctx: Ctx, E: dict, db: float) -> list[dict]:
     if not which("auto-editor"):
-        raise StageFailed('cut engine auto-editor: install it (pip install "rushes[cut]")')
+        raise StageFailed(
+            'cut engine auto-editor: install it (pip install "rushes[cut]")', kind="missing_tool", fix='pip install "rushes[cut]"'
+        )
     thr = round(10 ** (db / 20), 4)
     v3 = ctx.w("auto-editor.v3")
     run(

@@ -53,7 +53,10 @@ def ingest(ctx: Ctx) -> None:
     files = media_files(ctx.take)
     videos = [f for f in files if f.suffix.lower() in VIDEO_EXT]
     if not videos:
-        raise StageFailed(f"no video files in {ctx.take} (looked for {', '.join(sorted(VIDEO_EXT))})")
+        raise StageFailed(
+            f"no video files in {ctx.take} (looked for {', '.join(sorted(VIDEO_EXT))})",
+            fix="put the take's video file in the take folder",
+        )
     cam_pat, aud_pat, main_pat = ctx.p("ingest.cam"), ctx.p("ingest.audio"), ctx.p("ingest.main")
     cam = pick(videos, cam_pat, set()) if cam_pat else None
     main = pick(videos, main_pat, {cam} if cam else set()) if main_pat else None

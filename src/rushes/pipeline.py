@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .contract import RushesError
 from .profiles import Profile
 from .util import fhash, jload, jsave, log, now, vhash
 
@@ -77,8 +78,11 @@ MODULES = {
 }
 
 
-class StageFailed(Exception):
-    pass
+class StageFailed(RushesError):
+    """A stage could not finish. ``kind`` and ``fix`` reach the JSON envelope."""
+
+    def __init__(self, message: str, kind: str = "stage_failed", fix: str = ""):
+        super().__init__(kind, message, fix=fix)
 
 
 @dataclass
@@ -223,17 +227,17 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     log(f"{st.name}: start")
     try:
         st.fn(ctx)
-        ok, err = True, None
+        ok, err, info = True, None, {}
     except StageFailed as e:
-        ok, err = False, str(e)
+        ok, err, info = False, str(e), {"kind": e.kind, "fix": e.fix}
     except Exception as e:  # noqa: BLE001
-        ok, err = False, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=6)}"
+        ok, err, info = False, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=6)}", {"kind": "internal", "fix": ""}
     secs = round(time.time() - t, 1)
     if ok:
         mark(ctx, st.name, "done", key=cache_key(ctx, st), secs=secs)  # post-run: a stage may rewrite an input (scan -> edl)
         log(f"{st.name}: done in {secs}s")
     else:
-        mark(ctx, st.name, "failed", key=None, secs=secs, error=(err or "")[:2000])
+        mark(ctx, st.name, "failed", key=None, secs=secs, error=(err or "")[:2000], **info)
         log(f"{st.name}: FAILED in {secs}s: {err}")
     return ok
 
