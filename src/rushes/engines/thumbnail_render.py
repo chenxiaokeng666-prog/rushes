@@ -35,6 +35,7 @@ from PIL import Image, ImageDraw, ImageFilter
 from .. import tools
 from ..templates import FONTS_DIR, RUNTIME_DIR
 from ..thumbs.layout import decode_words, draw_mask, draw_text, hex_rgba
+from ..thumbs.score import plain
 from .graphics import _font_css
 from .ports import EngineCtx, EngineError, FnEngine, Manifest, Port
 
@@ -171,7 +172,7 @@ def prepare_project(req: ThumbReq, dst: Path) -> None:
         shutil.rmtree(dst)
     shutil.copytree(req.template, dst)
     (dst / "fonts.css").write_text(_font_css({"font_family": req.font_family, "font_dir": req.font_dir}, dst))
-    js = json.dumps(req.scene, ensure_ascii=True).replace("</", "<\\/")
+    js = json.dumps(plain(req.scene), ensure_ascii=True).replace("</", "<\\/")
     (dst / "vars.js").write_text(f"window.RUSHES_VARS = {js};\n")
     shutil.copyfile(RUNTIME_DIR / THUMB_RUNTIME, dst / THUMB_RUNTIME)
     for name, src in req.assets.items():

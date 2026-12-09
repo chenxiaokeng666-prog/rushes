@@ -21,6 +21,7 @@ from rushes.engines.thumbnail_render import THUMBS, ThumbReq, decode_words
 from rushes.templates import BUILTIN_DIR, FONTS_DIR
 from rushes.templates.lint import lint_template
 from rushes.thumbs.cutout import cutout, upscale
+from rushes.thumbs.layout import draw_mask, occlusion
 from rushes.thumbs.pick import pick_frames
 from rushes.thumbs.score import scorecard
 
@@ -170,7 +171,7 @@ def test_pick_frames_eye_contact_relative_to_median_pose(tmp_path):
             rows.append(_row(t, -0.4, 0.1))
         else:
             rows.append(_row(t, 0.3 + 0.02 * np.sin(i), 0.05))
-    picks = pick_frames(_analysis(rows, offset=1.5), rush, 3)
+    picks = pick_frames(_analysis(rows, offset=1.5), rush, 3, measure=None)
     assert len(picks) == 3
     for p in picks:
         take_t = p - 1.5  # pick_frames answers in rush time
@@ -179,6 +180,49 @@ def test_pick_frames_eye_contact_relative_to_median_pose(tmp_path):
 
     none = pick_frames(_analysis([_row(i / 2, None, None) for i in range(80)]), rush, 2)
     assert len(none) == 2  # no face anywhere: sharp, well-exposed frames instead
+
+
+def _clip(tmp_path: Path, seconds: int = 40) -> Path:
+    rush = tmp_path / "take.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size=320x180:rate=10:duration={seconds}"]
+        + ["-pix_fmt", "yuv420p", rush],
+        check=True,
+    )
+    return rush
+
+
+def test_expression_ear_and_mar_from_landmarks():
+    from rushes.thumbs.pick import LEFT_EYE, RIGHT_EYE, expression
+
+    p = np.zeros((478, 2), np.float32)
+
+    def eye(idx, x0, open_):  # noqa: ANN001, ANN202
+        p1, p2, p3, p4, p5, p6 = idx
+        p[p1], p[p4] = (x0, 0), (x0 + 30, 0)
+        p[p2], p[p3] = (x0 + 10, -open_ / 2), (x0 + 20, -open_ / 2)
+        p[p6], p[p5] = (x0 + 10, open_ / 2), (x0 + 20, open_ / 2)
+
+    eye(LEFT_EYE, 0, 9)
+    eye(RIGHT_EYE, 60, 3)  # the more closed eye decides
+    p[78], p[308], p[13], p[14] = (0, 80), (50, 80), (25, 78), (25, 83)
+    m = expression(p, {"mouthSmileLeft": 0.4, "mouthSmileRight": 0.6})
+    assert m["ear"] == pytest.approx(3 / 30) and m["mar"] == pytest.approx(5 / 50) and m["smile"] == pytest.approx(0.5)
+
+
+@ffmpeg_only
+def test_pick_frames_rejects_blinks_and_open_mouths_and_prefers_pauses(tmp_path):
+    rush = _clip(tmp_path)
+    rows = [_row(i / 2, 0.3, 0.05) for i in range(80)]
+
+    def measure(t, rgb):  # noqa: ANN001, ANN202 - rush time; blinks 0-20 s, mouth wide open 20-30 s
+        return {"ear": 0.12 if t < 20 else 0.30, "mar": 0.6 if 20 <= t < 30 else 0.05, "smile": None}
+
+    picks = pick_frames(_analysis(rows), rush, 2, measure=measure)
+    assert len(picks) == 2 and all(p >= 30 for p in picks), picks  # eyes open and mouth at rest only after 30 s
+    words = [{"w": "a", "t0": 0.0, "t1": 35.0}, {"w": "b.", "t0": 35.6, "t1": 40.0}]  # one pause: 35.0-35.6
+    one = pick_frames(_analysis(rows), rush, 1, words=words, measure=lambda t, rgb: {"ear": 0.3, "mar": 0.05, "smile": None})
+    assert 34.9 <= one[0] <= 35.7, one  # the pause between words wins (mouth at rest)
 
 
 # ------------------------------------------------------------------------------------------------- cut-out
@@ -250,14 +294,79 @@ def test_pillow_engine_renders_png_and_word_mask(tmp_path):
         assert w["letters"][0]["char"] == w["text"][0] and len(w["letters"]) == len(w["text"])
 
 
+def _person(top: int, size: tuple[int, int] = (1920, 1080)) -> tuple[Image.Image, Image.Image, list[float]]:
+    """A synthetic speaker: hair-and-head ellipse from ``top``, shoulders below, the face box inside the head."""
+    frame = Image.new("RGB", size, (70, 90, 110))
+    sub = Image.new("RGBA", size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(sub)
+    cx = size[0] // 2
+    d.ellipse((cx - 120, top, cx + 120, top + 300), fill=(200, 160, 140, 255))
+    d.rectangle((cx - 260, top + 280, cx + 260, size[1]), fill=(60, 60, 160, 255))
+    return frame, sub, [cx - 90, top + 70, 180, 210]
+
+
+def _behind(tmp_path: Path, top: int, size: tuple[int, int] = (1920, 1080)) -> dict:
+    from rushes.thumbs.layout import build
+
+    frame, sub, face = _person(top, size)
+    spec = json.loads((BUILTIN_DIR / "thumbnail" / "text-behind" / "params.json").read_text())
+    return build(spec, frame, sub, face, "Placeholder headline", tmp_path, W, H, font=FONT, accent="#d9dde3")[0]
+
+
+def _glyphs_off_face(scene: dict) -> bool:
+    from rushes.thumbs.layout import letter_masks
+
+    fx, fy, fw, fh = scene["face_box"]
+    for _wi, _li, x0, y0, cov in letter_masks(scene["lines"], FONT):
+        ys, xs = np.nonzero(cov >= 128)
+        if len(xs) and ((xs + x0 >= fx) & (xs + x0 < fx + fw) & (ys + y0 >= fy) & (ys + y0 < fy + fh)).any():
+            return False
+    return True
+
+
 def test_text_behind_occlusion_rules(tmp_path):
-    scene, _ = _scene(tmp_path)
+    scene = _behind(tmp_path / "low", top=300)  # a low head: plenty of room above the crown
     occ = scene["occlusion"]
-    if scene["depth"] == "behind":
-        assert occ["max_letter_hidden"] <= 0.30
-        assert occ["first_letter_hidden"] == 0.0
-    else:
-        assert scene["depth"] == "flat"
+    assert scene["depth"] == "behind", scene["reasons"]
+    assert 0.0 < occ["max_letter_hidden"] <= 0.30 and occ["max_letter_hidden"] >= 0.05
+    assert occ["first_letter_hidden"] == 0.0
+    assert _glyphs_off_face(scene)  # crown and shoulders only, never the face
+    words = decode_words(draw_mask(scene, FONT), scene)  # the rendered mask agrees with the search
+    assert occlusion(words, _subject_alpha(tmp_path / "low"))["max_letter_hidden"] <= 0.31
+
+
+def _subject_alpha(d: Path) -> np.ndarray:
+    return np.asarray(Image.open(d / "subject.png"))[..., 3].astype(np.float32) / 255.0
+
+
+def test_text_behind_reaches_behind_on_a_high_head_by_shrinking_or_zooming(tmp_path):
+    scene = _behind(tmp_path / "high", top=60)  # the fitted size has no room over this crown
+    assert scene["depth"] == "behind", scene["reasons"]
+    t = scene["tuck"]
+    assert t["size"] < t["fit_size"] or t["zoom"] > 1.0
+    assert 0.05 <= scene["occlusion"]["max_letter_hidden"] <= 0.30 and _glyphs_off_face(scene)
+    top = _behind(tmp_path / "top", top=0)  # the crown is cut by the frame: flat, with the reason recorded
+    assert top["depth"] == "flat" and "flat" in top["reasons"]["depth"]
+
+
+def test_face_frames_are_not_enlarged_past_one_and_a_half(tmp_path):
+    from rushes.thumbs.layout import MAX_ENLARGE, build
+
+    frame, sub, face = _person(40, size=(640, 360))  # 2x to cover 1280x720
+    spec = json.loads((BUILTIN_DIR / "thumbnail" / "split" / "params.json").read_text())
+    scene, assets = build(spec, frame, sub, face, "Placeholder headline", tmp_path, W, H, font=FONT)
+    assert scene["layout"] == "text" and scene["subject"] is None and "enlarged" in scene["reasons"]["layout"]
+    ok, _ = build(spec, *_person(200, size=(960, 540)), "Placeholder headline", tmp_path / "ok", W, H, font=FONT)
+    assert ok["layout"] == "subject" and ok["zoom"] <= MAX_ENLARGE + 1e-6
+
+
+def test_text_behind_gets_the_pick_with_the_most_headroom():
+    from rushes.stages.thumbnails import assign_frames
+
+    track = [{"t": t, "box": [0.4, top, 0.2, 0.3]} for t, top in ((1.0, 0.05), (5.0, 0.30), (9.0, 0.15))]
+    flat, behind = {"layout": {}}, {"layout": {"depth": "behind"}}
+    got = assign_frames([flat, behind, flat], [1.0, 9.0, 5.0], track, 0.0)
+    assert got == [1.0, 5.0, 9.0]  # text-behind takes 5.0 (face lowest in frame), the rest keep rank order
 
 
 @pytest.mark.node
@@ -294,11 +403,11 @@ def _stage_ctx(ctx_factory, tmp_path: Path, face: bool, **values):  # noqa: ANN0
     main = ctx.take / "take.mp4"
     runtime = 12.0
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size=640x360:rate=10:duration={runtime}"]
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size=960x540:rate=10:duration={runtime}"]
         + ["-pix_fmt", "yuv420p", main],
         check=True,
     )
-    ing = {"main": str(main), "cam": None, "audio_file": None, "duration": runtime, "width": 640, "height": 360}
+    ing = {"main": str(main), "cam": None, "audio_file": None, "duration": runtime, "width": 960, "height": 540}
     ing |= {"fps": 10.0, "codec": "h264", "rotation": 0, "audio_streams": 0, "offsets": {}, "warnings": []}
     write_artifact(ctx.w("ingest.json"), "ingest", ing)
     pieces = [{"src0": 0.0, "src1": runtime, "sids": []}]
@@ -398,3 +507,38 @@ def test_thumbnails_never_pick_a_redacted_frame(ctx_factory, tmp_path):
     assert len(cards) == 3
     for c in cards:
         assert c["source_t"] is None and c["layout"] == "text" and "redaction" in c["face_reason"]
+
+
+@ffmpeg_only
+def test_thumbnails_redaction_across_a_cut_gap(ctx_factory, tmp_path):
+    from rushes.pipeline import load_stages, run_stage
+    from rushes.stages.cut import timeline
+    from rushes.stages.thumbnails import redaction_windows, usable
+
+    ctx = _stage_ctx(ctx_factory, tmp_path, face=False)
+    pieces = [{"src0": 0.0, "src1": 4.0, "sids": []}, {"src0": 8.0, "src1": 12.0, "sids": []}]
+    timeline(pieces, 10.0)  # src 0-4 -> out 0-4, src 8-12 -> out 4-8
+    edl = read_artifact(ctx.w("edl.json"), "edl") | {"pieces": pieces, "runtime": 8.0}
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    _redact(ctx, [(4.0, 6.0)])  # output 4-6 = source 8-10
+    win = redaction_windows(ctx, pieces)
+    assert win == [(pytest.approx(8.0), pytest.approx(10.0))]
+    assert not usable(9.0, pieces, win) and usable(11.0, pieces, win) and not usable(6.0, pieces, win)
+    assert run_stage(ctx, load_stages()["thumbnails"])
+    for c in read_artifact(ctx.o("thumbnails.json"), "thumbnails"):
+        t = c["source_t"]
+        assert t is not None and not 8.0 <= t <= 10.0 and not 4.0 < t < 8.0, t
+        assert json.loads(json.dumps(c)) == c  # plain JSON types only
+
+
+def test_scorecard_is_plain_json_from_numpy_results(tmp_path):
+    from rushes.thumbs.score import plain
+
+    im, words = _text_image("Placeholder", 96, (60, 60))
+    png = tmp_path / "t.png"
+    im.save(png)
+    words = [w | {"box": [np.int64(v) for v in w["box"]], "color": np.array(w["color"], np.uint8)} for w in words]
+    card = scorecard(png, words, _spec("Placeholder") | {"face_box": [np.float32(500), np.float32(300), 200.0, 260.0]})
+    json.dumps(card)  # no numpy bool / float32 left anywhere
+    assert type(card["pass"]) is bool and type(card["corner_clear"]) is bool
+    assert plain({"a": np.bool_(True), "b": [np.float32(1.5)], "c": np.arange(2)}) == {"a": True, "b": [1.5], "c": [0, 1]}

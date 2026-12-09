@@ -86,7 +86,8 @@ def glyphs_and_behind(arr: np.ndarray, word: dict) -> tuple[np.ndarray, np.ndarr
         mh, mw = min(m.shape[0], y1 - y0), min(m.shape[1], x1 - x0)
         glyph[y0 - Y0 : y0 - Y0 + mh, x0 - X0 : x0 - X0 + mw] = m[:mh, :mw]
     else:
-        col = np.asarray(word.get("color") or (255, 255, 255), np.float64)
+        c = word.get("color")
+        col = np.asarray((255, 255, 255) if c is None else c, np.float64)
         inner = np.zeros_like(glyph)
         inner[y0 - Y0 : y1 - Y0, x0 - X0 : x1 - X0] = True
         glyph = inner & (np.abs(region - col).sum(-1) <= GLYPH_TOL)
@@ -124,7 +125,7 @@ def norm_words(text: str) -> list[str]:
     return [w for w in (re.sub(r"[^\w]", "", t).lower() for t in text.split()) if w]
 
 
-@functools.lru_cache(maxsize=1)
+@functools.cache
 def _ocr_engine() -> Any:
     try:
         from rapidocr import RapidOCR  # noqa: PLC0415
@@ -141,7 +142,9 @@ def _read(eng: Any, img: Image.Image) -> set[str]:
 
 
 def ocr_feed(im: Image.Image, words: list[dict], want: list[str]) -> tuple[set[str] | None, str]:
-    """Tokens read from the 320 px tile, or None without an OCR engine. The text block alone is read first (a busy
+    """Tokens read from the 320 px tile, or None without an OCR engine. The tile is enlarged ``OCR_ZOOM`` (4x,
+    bicubic) before OCR: it adds no detail a viewer would not have, it only brings 3-10 px glyphs to the size the OCR
+    model was trained on, so a word that is unreadable in the feed stays unreadable. The text block alone is read first (a busy
     picture elsewhere confuses OCR more than it confuses a viewer), then inverted, then the whole tile; reading stops
     once every wanted word is found."""
     eng = _ocr_engine()
@@ -180,6 +183,19 @@ def clutter(im: Image.Image) -> float:
     gx = np.abs(np.diff(g, axis=1))[:-1, :]
     gy = np.abs(np.diff(g, axis=0))[:, :-1]
     return float((np.hypot(gx, gy) >= CLUTTER_GRAD).mean())
+
+
+def plain(v: Any) -> Any:
+    """``v`` with numpy scalars and arrays turned into Python bool/int/float/list (JSON-safe), recursively."""
+    if isinstance(v, dict):
+        return {str(k): plain(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [plain(x) for x in v]
+    if isinstance(v, np.ndarray):
+        return plain(v.tolist())
+    if isinstance(v, np.generic):
+        return v.item()
+    return v
 
 
 def scorecard(png: Path, words: list[dict], spec: dict) -> dict:
@@ -241,4 +257,4 @@ def scorecard(png: Path, words: list[dict], spec: dict) -> dict:
     card["pass"] = ok
     card["fails"] = fails
     card["score"] = round(2.0 * card["ocr_320"] + contrast_term + face_term - 4.0 * clut + (1.0 if ok else 0.0), 3)
-    return card
+    return plain(card)

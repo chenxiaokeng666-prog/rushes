@@ -10,11 +10,19 @@ generated, restored, relit or upscaled (ADR 0010).
 
 1. **Pick frames** (`rushes.thumbs.pick`). Frames come from the kept pieces only. With a face track from `analyze`,
    each face sample gets an eye-contact score measured against the take's **median** head pose. That handles a camera
-   beside the screen, where "looking at the viewer" is the pose the speaker holds most, not yaw 0. The best samples by
-   eye contact and face size are then ranked by sharpness and exposure, at least 2 s apart. A take with no face gets
-   sharp, well-exposed frames instead.
+   beside the screen, where "looking at the viewer" is the pose the speaker holds most, not yaw 0. The best sample of
+   each stretch of the take is then decoded and checked for **eyes open and mouth at rest**, again relative to this
+   take: MediaPipe Face Landmarker gives the eye aspect ratio (the smaller of the two eyes) and the inner-lip gap over
+   the mouth width. Their medians and spreads come from a sparse sample of the take. A frame under 0.75 x the median
+   eye opening (a blink or a squint) is rejected, the others are weighted by it; a mouth wider than median + 2 spreads
+   (mid-word) is penalised; a smile adds a little. Pauses between words and the moment after a sentence end (from
+   `work/words.json`) are preferred, since the mouth is at rest there. Picks are ranked with sharpness and exposure,
+   at least 2 s apart, and each is refined to the best of the two source frames on either side by eye opening.
+   Without MediaPipe a YuNet measure of eye openness stands in (the mouth is then not measured); with neither, only
+   pose, pauses and sharpness count. A take with no face gets sharp, well-exposed frames, preferring pauses.
 2. **Skip redacted moments.** A frame whose time falls inside a window of `work/redact.json` (on-screen secrets the
-   scan stage found) is never a candidate. If every frame is excluded, the candidates are text layouts on a plain
+   scan stage found) is never a candidate. The windows are mapped from output time back through the cut, and they
+   apply to every rush at that moment (deliberately over-excluding). If every frame is excluded, the candidates are text layouts on a plain
    surface, with the reason recorded.
 3. **Cut out the subject** (`rushes.thumbs.cutout`). This runs the `matte` port on one still, using any matte engine
    (BiRefNet or MediaPipe on CPU is fine for one frame). The edge is pulled in slightly. Light fringes are cleaned only
@@ -22,13 +30,21 @@ generated, restored, relit or upscaled (ADR 0010).
    no grade, relight or retouch.
 4. **Compose** (`rushes.thumbs.layout`). Rushes computes the geometry: where the frame, the scrim, the callout card,
    every word and the subject go. The template supplies the look. The frame is scaled to cover the canvas and zoomed
-   toward the template's face size, but never past 1:1 source pixels. Text never covers a face. If the template's
-   text box would, the headline moves to the largest band clear of the face, and its scrim moves with it.
-   `text-behind` tucks the headline behind the top of the head (the subject layered over the text). It follows two
-   occlusion rules: no letter more than 30 % hidden, and the first letter of a word never touched. When those rules
-   cannot hold, it lays out flat. `screen-callout` magnifies the most detailed region of the frame that is clear of
-   the speaker. The only path that enlarges a picture is `cutout.upscale` (Lanczos, no model), and it refuses any
-   region with a face, or any region when no face detector can run. The card is dropped when nothing is detailed
+   toward the template's face size. **Enlargement:** the whole frame may be resampled (plain Lanczos, no model and no
+   detail synthesis) up to 1.5x. ADR 0010 forbids generative or AI upscaling, not resampling. When covering the
+   canvas would need more than 1.5x and the frame has a face, the candidate becomes a text layout on a plain surface
+   with the reason recorded. Text never covers a face. If the template's text box would, the headline moves to the
+   largest band clear of the face, and its scrim moves with it.
+   `text-behind` tucks the headline's last line behind the crown of the head (the subject layered over the text).
+   It searches, in order, the font size (from the fitted size down to half of it, or 8 % of the height), one or more
+   lines, extra zoom toward the face (within 1.5x and the top of `face_range`, giving the head more room), and the
+   height. A placement counts only when every letter is at most 30 % hidden, at least one letter is 5 % hidden or
+   more (otherwise it is not behind anything), the first letter of every word is untouched, and no glyph lies on the
+   face box: crown and shoulders only. The scrim and stroke stay, so the scorecard's OCR and contrast still apply.
+   Of the picked frames, text-behind takes the one with the most headroom (the face lowest in the frame). When no
+   placement holds, it lays out flat, and `depth_reason` says why.
+   `screen-callout` magnifies the most detailed region of the frame that is clear of the speaker. Its crop is
+   enlarged through `cutout.upscale` (Lanczos, no model), which refuses any region with a face, or any region when no face detector can run. The card is dropped when nothing is detailed
    enough to call out.
 5. **Render** through the `thumbnails` port (`thumbnails.engine`). Each engine draws the candidate and a mask pass
    (each letter in a code colour), which locates every glyph.
@@ -104,11 +120,11 @@ Every candidate is scored at full size and at 320 px wide (the feed tile, saved 
 
 ## Inputs and outputs
 
-- Inputs: `work/edl.json`, `work/ingest.json`, `work/analysis.json`, `work/thumb_text.json`, `work/redact.json` (all
+- Inputs: `work/edl.json`, `work/ingest.json`, `work/analysis.json`, `work/thumb_text.json`, `work/redact.json`, `work/words.json` (all
   optional except the first two), `out/meta.json`, `edits.json`, and the templates, runtime and fonts.
 - `out/thumbnail_1.jpg`, `out/thumbnail_2.jpg`, ...: the candidates, best first.
 - `out/thumbnails.json` (`rushes.thumbnails/2`): one card per candidate, best first. Each card holds the scorecard,
-  plus `template`, `layout` (`subject` or `text`), `depth`, `engine`, `source_t` (rush time, `null` without a frame),
+  plus `template`, `layout` (`subject` or `text`), `depth` and `depth_reason`, `engine`, `source_t` (rush time, `null` without a frame),
   `cutout` (engine, coverage, boxes), `face_reason`, `callout`, `word_boxes` and `feed`.
 - `work/thumbs/`: each candidate's canvas files, frames, cut-outs and feed tiles.
 
@@ -132,6 +148,5 @@ rushes tools install hyperframes   # once, for the HTML engine
 
 ## Not yet
 
-- The blendshapes of the design (smile, blink) are not in the analysis track; face size and sharpness stand in.
 - Scoring at 168x94 and saliency (OpenCV spectral residual) are not implemented; 320x180 is the scored feed size.
 - No contact sheet; the feed tiles in `work/thumbs/` serve instead.

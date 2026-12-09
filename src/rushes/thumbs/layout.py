@@ -45,6 +45,10 @@ TEXT = "#ffffff"
 MAX_WORDS_CODED = 15  # word codes 16..240 in G
 MAX_LETTERS_CODED = 31  # letter codes 8..248 in B
 MIN_SIZE = 18
+MAX_ENLARGE = 1.5  # the whole frame may be resampled (Lanczos, no model) up to this factor; never past it with a face
+TUCK_MIN_HIDDEN = 0.05  # a tucked letter must really go behind the head (else it is not text-behind)
+TUCK_MIN_SIZE = 0.08  # the tuck search shrinks the headline down to this share of the height (or half its fit)
+TUCK_ZOOMS = (1.0, 1.12, 1.25, 1.4, 1.6)  # extra zoom towards the face the tuck may try (capped by MAX_ENLARGE, face_max)
 FACE_PAD = 0.15  # text keeps this share of the face box clear on every side
 PANEL_FADE = 0.14  # a moved scrim fades out over this share of the canvas past its text band
 TEXT_MARGIN = 0.04  # canvas margin of a band chosen to keep text off the face
@@ -148,22 +152,43 @@ def letter_offsets(word: str, font: ImageFont.FreeTypeFont) -> list[float]:
     return [font.getlength(word[:i]) for i in range(len(word))]
 
 
+def letter_masks(lines: list[dict], font_path: str) -> list[tuple[int, int, int, int, np.ndarray]]:
+    """Every letter of the headline as ``(word index, letter index, x0, y0, coverage)``: coverage is a uint8 crop of
+    the letter alone, drawn where the scene puts it (Pillow, anchor left-ascender, the same positions as the render)."""
+    out = []
+    wi = 0
+    for line in lines:
+        f = load_font(font_path, line["size"])
+        for word in line["words"]:
+            for li, (ch, dx) in enumerate(zip(word["text"], letter_offsets(word["text"], f))):
+                x, y = word["x"] + dx, line["y"]
+                b = f.getbbox(ch, anchor="la")
+                x0, y0 = int(np.floor(x + b[0])) - 1, int(np.floor(y + b[1])) - 1
+                w, h = int(np.ceil(x + b[2])) + 2 - x0, int(np.ceil(y + b[3])) + 2 - y0
+                if w <= 0 or h <= 0 or ch.isspace():
+                    continue
+                cov = Image.new("L", (w, h), 0)
+                ImageDraw.Draw(cov).text((x - x0, y - y0), ch, font=f, fill=255, anchor="la")
+                out.append((wi, li, x0, y0, np.asarray(cov)))
+            wi += 1
+    return out
+
+
 def draw_mask(scene: dict, font_path: str) -> Image.Image:
     """The mask pass with Pillow: each letter in its code colour, coverage in alpha, transparent elsewhere."""
     W, H = scene["width"], scene["height"]
     out = np.zeros((H, W, 4), np.uint8)
-    wi = 0
-    for line in scene["lines"]:
-        f = load_font(font_path, line["size"])
-        for word in line["words"]:
-            for li, (ch, dx) in enumerate(zip(word["text"], letter_offsets(word["text"], f))):
-                cov = Image.new("L", (W, H), 0)
-                ImageDraw.Draw(cov).text((word["x"] + dx, line["y"]), ch, font=f, fill=255, anchor="la")
-                c = np.asarray(cov)
-                take = c > out[..., 3]
-                out[take] = (255, code_g(wi), code_b(li), 0)
-                out[..., 3] = np.where(take, c, out[..., 3])
-            wi += 1
+    for wi, li, x0, y0, cov in letter_masks(scene["lines"], font_path):
+        cx0, cy0 = max(0, -x0), max(0, -y0)
+        X0, Y0 = max(0, x0), max(0, y0)
+        X1, Y1 = min(W, x0 + cov.shape[1]), min(H, y0 + cov.shape[0])
+        if X1 <= X0 or Y1 <= Y0:
+            continue
+        c = cov[cy0 : cy0 + Y1 - Y0, cx0 : cx0 + X1 - X0]
+        region = out[Y0:Y1, X0:X1]
+        take = c > region[..., 3]
+        region[take] = (255, code_g(wi), code_b(li), 0)
+        region[..., 3] = np.where(take, c, region[..., 3])
     return Image.fromarray(out, "RGBA")
 
 
@@ -267,15 +292,18 @@ def public_words(words: list[dict]) -> list[dict]:
 
 
 # ------------------------------------------------------------------------------------------------- placing the frame
-def transform(src: tuple[int, int], W: int, H: int, face: list[float] | None, target: dict) -> tuple[float, float, float]:
+def transform(
+    src: tuple[int, int], W: int, H: int, face: list[float] | None, target: dict, zoom: float = 1.0
+) -> tuple[float, float, float]:
     """(scale, ox, oy): source px -> canvas px (``x * scale + ox``). Covers the canvas; with a face, zoomed towards
-    ``target["h"]`` (never past 1:1 source pixels) and shifted so the face centre lands at ``target`` (cx, cy)."""
+    ``target["h"]`` times ``zoom`` (at most ``MAX_ENLARGE``: plain Lanczos resampling of the whole frame, ADR 0010
+    ruling) and shifted so the face centre lands at ``target`` (cx, cy), as far as the cover allows."""
     sw, sh = src
     s0 = max(W / sw, H / sh)
     s = s0
     if face:
-        want = float(target.get("h", 0.4)) * H / max(1.0, face[3])
-        s = min(max(s0, want), max(s0, 1.0))
+        want = float(target.get("h", 0.4)) * H / max(1.0, face[3]) * zoom
+        s = min(max(s0, want), max(s0, MAX_ENLARGE))
     dw, dh = sw * s, sh * s
     if face:
         fcx, fcy = face[0] + face[2] / 2, face[1] + face[3] / 2
@@ -369,6 +397,94 @@ def clear_of_face(
 
 
 # ------------------------------------------------------------------------------------------------- the scene
+def _tuck_eval(lines: list[dict], font: str, sub_a: np.ndarray, face: list[float]) -> dict | None:
+    """Occlusion of a candidate tuck from per-letter crops: None when a glyph touches the face box, else
+    ``{max_letter_hidden, first_letter_hidden}``."""
+    H, W = sub_a.shape
+    fx0, fy0 = int(face[0]), int(face[1])
+    fx1, fy1 = int(np.ceil(face[0] + face[2])), int(np.ceil(face[1] + face[3]))
+    worst, first = 0.0, 0.0
+    for _wi, li, x0, y0, cov in letter_masks(lines, font):
+        g = cov >= 128
+        n = int(g.sum())
+        if not n:
+            continue
+        h, w = g.shape
+        X0, Y0, X1, Y1 = max(0, x0), max(0, y0), min(W, x0 + w), min(H, y0 + h)
+        if X1 <= X0 or Y1 <= Y0:
+            return None  # off the canvas
+        gc = g[Y0 - y0 : Y1 - y0, X0 - x0 : X1 - x0]
+        a0, b0, a1, b1 = max(X0, fx0), max(Y0, fy0), min(X1, fx1), min(Y1, fy1)
+        if a1 > a0 and b1 > b0 and gc[b0 - Y0 : b1 - Y0, a0 - X0 : a1 - X0].any():
+            return None  # a glyph on the face
+        hid = float((gc & (sub_a[Y0:Y1, X0:X1] > 0.5)).sum()) / n
+        worst = max(worst, hid)
+        if li == 0:
+            first = max(first, hid)
+    return {"max_letter_hidden": round(worst, 4), "first_letter_hidden": round(first, 4)}
+
+
+def tuck(
+    text: str, font: str, tb: dict, size0: int, frame_size: tuple[int, int], subject: Image.Image, face: list[float],
+    target: dict, W: int, H: int, face_max: float,
+) -> dict | None:  # fmt: skip
+    """Search a text-behind placement: the headline's last line behind the crown of the head (never on the face box),
+    every letter at most ``MAX_HIDDEN`` hidden, at least one at least ``TUCK_MIN_HIDDEN``, first letters untouched.
+    Tries sizes from ``size0`` down to ``max(size0 / 2, TUCK_MIN_SIZE x H)``, then 1..``tb.lines`` lines, then extra
+    zoom towards the face (capped by ``MAX_ENLARGE`` and ``face_max``) to give the head more room, then the height.
+    Returns ``{s, ox, oy, lines, occlusion, bottom, tuck: {size, fit_size, zoom, lines}}`` or None."""
+    words = text.split()
+    max_lines = max(1, int(tb.get("lines", 2)))
+    floor = max(MIN_SIZE, int(max(0.5 * size0, TUCK_MIN_SIZE * H)))
+    views = []  # per zoom: transform, subject alpha, face box, head top
+    seen = set()
+    for z in TUCK_ZOOMS:
+        s, ox, oy = transform(frame_size, W, H, face, target, zoom=z)
+        key = (round(s, 4), round(ox), round(oy))
+        if key in seen:
+            continue
+        seen.add(key)
+        fo = [face[0] * s + ox, face[1] * s + oy, face[2] * s, face[3] * s]
+        if fo[3] / H > face_max:
+            break
+        sub_a = np.asarray(place(subject.convert("RGBA"), W, H, s, ox, oy))[..., 3].astype(np.float32) / 255.0
+        cols = sub_a[:, int(max(0, fo[0])) : int(min(W, fo[0] + fo[2]))]
+        rows = np.nonzero((cols > 0.5).any(axis=1))[0]
+        if not len(rows) or fo[1] - rows[0] < 0.02 * H:
+            continue  # no crown above the face to hide letters behind
+        views.append((z, s, ox, oy, sub_a, fo, float(rows[0])))
+    if not views:
+        return None
+    size = size0
+    while size >= floor:
+        f = load_font(font, size)
+        lh = line_height(f)
+        desc = f.getmetrics()[1]
+        for k in range(1, min(max_lines, len(words)) + 1):
+            lw = split_lines(words, k)
+            if max(f.getlength(" ".join(x)) for x in lw) > tb["w"] * W:
+                continue
+            for z, s, ox, oy, sub_a, fo, head in views:
+                # the last line's glyphs end around its baseline: put the baseline from the face top up to the crown
+                base = fo[1] - 0.02 * H
+                while base >= head:
+                    y = base - (lh - desc) - lh * (k - 1)
+                    if y < 0.02 * H:
+                        break
+                    lines = place_text(lw, size, font, tb, W, H, y=y)
+                    occ = _tuck_eval(lines, font, sub_a, fo)
+                    if (
+                        occ is not None
+                        and TUCK_MIN_HIDDEN <= occ["max_letter_hidden"] <= MAX_HIDDEN
+                        and occ["first_letter_hidden"] == 0.0
+                    ):
+                        found = {"s": s, "ox": ox, "oy": oy, "lines": lines, "occlusion": occ, "bottom": base + desc}
+                        return found | {"tuck": {"size": size, "fit_size": size0, "zoom": z, "lines": k}}
+                    base -= 0.006 * H
+        size = int(size * 0.92) if size > floor else floor - 1
+    return None
+
+
 def build(
     spec: dict,
     frame: Image.Image | None,
@@ -382,32 +498,49 @@ def build(
     font: str,
     accent: str | None = None,
     detect: Callable[[Image.Image], list | None] | None = None,
+    face_max: float = 0.55,
 ) -> tuple[dict, dict[str, Path]]:
     """The scene of one candidate and its canvas files (in ``workdir``). ``frame`` is the real frame (None: a plain
     surface, used when no frame may be shown), ``subject`` its cut-out (RGBA, same size) or None for a text layout,
-    ``face`` the face box ``[x, y, w, h]`` in frame pixels or None."""
+    ``face`` the face box ``[x, y, w, h]`` in frame pixels or None; ``face_max`` caps the face height share a
+    text-behind zoom may reach."""
     workdir.mkdir(parents=True, exist_ok=True)
     L = spec.get("layout") or {}
     colors = {"text": TEXT, "stroke": STROKE, "surface": SURFACE, **(spec.get("colors") or {})}
     colors["accent"] = accent or colors.get("accent") or TEXT
     assets: dict[str, Path] = {}
+    reasons: dict[str, str] = {}
+    if frame is not None and face is not None:
+        s0 = max(W / frame.size[0], H / frame.size[1])
+        if s0 > MAX_ENLARGE + 1e-6:  # never enlarge a face past plain resampling's limit
+            reasons["layout"] = f"the frame would be enlarged {s0:.2f}x (over {MAX_ENLARGE}x) with a face in it"
+            frame, face, subject = None, None, None
     use_subject = subject is not None and face is not None
     if frame is None:
         frame = Image.new("RGB", (W, H), hex_rgba(colors["surface"])[:3])
         face = None
-    s, ox, oy = transform(frame.size, W, H, face if use_subject or face else None, L.get("face") or {})
+
+    tb = dict(L.get("text") or {"x": 0.05, "y": 0.06, "w": 0.6, "h": 0.4, "max_size": 0.14, "lines": 2})
+    lines_w, size = fit_text(text, font, tb["w"] * W, tb["h"] * H, float(tb.get("max_size", 0.14)) * H, int(tb.get("lines", 2)))
+    tucked = None
+    if use_subject and L.get("depth") == "behind" and text.strip():
+        tucked = tuck(text, font, tb, size, frame.size, subject, face, L.get("face") or {}, W, H, face_max)
+        if tucked is None:
+            reasons["depth"] = "no tuck keeps every letter 5-30 % hidden, first letters and the face clear: flat"
+    if tucked:
+        s, ox, oy = tucked["s"], tucked["ox"], tucked["oy"]
+    else:
+        s, ox, oy = transform(frame.size, W, H, face, L.get("face") or {})
     bg = place(frame.convert("RGB"), W, H, s, ox, oy)
     assets["bg.png"] = workdir / "bg.png"
     bg.save(assets["bg.png"])
     face_out = (
         [round(face[0] * s + ox, 1), round(face[1] * s + oy, 1), round(face[2] * s, 1), round(face[3] * s, 1)] if face else None
     )
-    sub_alpha = None
     if use_subject:
         sub = place(subject.convert("RGBA"), W, H, s, ox, oy)
         assets["subject.png"] = workdir / "subject.png"
         sub.save(assets["subject.png"])
-        sub_alpha = np.asarray(sub)[..., 3].astype(np.float32) / 255.0
 
     callout, callout_reason = None, None
     if L.get("callout"):
@@ -457,16 +590,20 @@ def build(
         if callout is None:
             callout_reason = why
 
-    tb = dict(L.get("text") or {"x": 0.05, "y": 0.06, "w": 0.6, "h": 0.4, "max_size": 0.14, "lines": 2})
-    lines_w, size = fit_text(text, font, tb["w"] * W, tb["h"] * H, float(tb.get("max_size", 0.14)) * H, int(tb.get("lines", 2)))
-    tb0, lines_w0, size0 = dict(tb), lines_w, size  # the template's own box: text-behind tucks this one
-    if face_out and text.strip():
-        tb, lines_w, size = clear_of_face(text, font, tb, face_out, W, H, [callout] if callout else [])
-    lines = place_text(lines_w, size, font, tb, W, H) if text.strip() else []  # flat: never over the face
-    panel = L.get("panel")
-    if tb.get("side") and panel:  # the text moved to a band: its scrim goes with it
-        far = {"top": tb["y"] + tb["h"], "bottom": 1 - tb["y"], "left": tb["x"] + tb["w"], "right": 1 - tb["x"]}[tb["side"]]
-        panel = {"side": tb["side"], "from": round(min(0.95, far), 4), "to": round(min(1.0, far + PANEL_FADE), 4)}
+    if tucked:
+        lines = tucked["lines"]
+        bottom = min(0.95, tucked["bottom"] / H)
+        panel = {"side": "top", "from": round(max(0.0, bottom - 0.06), 4), "to": round(min(1.0, bottom + PANEL_FADE), 4)}
+        if not L.get("panel"):
+            panel = None
+    else:
+        if face_out and text.strip():
+            tb, lines_w, size = clear_of_face(text, font, tb, face_out, W, H, [callout] if callout else [])
+        lines = place_text(lines_w, size, font, tb, W, H) if text.strip() else []  # flat: never over the face
+        panel = L.get("panel")
+        if tb.get("side") and panel:  # the text moved to a band: its scrim goes with it
+            far = {"top": tb["y"] + tb["h"], "bottom": 1 - tb["y"], "left": tb["x"] + tb["w"], "right": 1 - tb["x"]}[tb["side"]]
+            panel = {"side": tb["side"], "from": round(min(0.95, far), 4), "to": round(min(1.0, far + PANEL_FADE), 4)}
     scene: dict[str, Any] = {
         "width": W,
         "height": H,
@@ -481,31 +618,11 @@ def build(
         "colors": colors,
         "stroke": float(L.get("stroke", STROKE_EM)),
         "face_box": face_out,
-        "depth": "flat",
+        "depth": "behind" if tucked else "flat",
         "layout": "subject" if use_subject else "text",
+        "zoom": round(s, 4),
+        "tuck": tucked["tuck"] if tucked else None,
+        "reasons": reasons,
+        "occlusion": tucked["occlusion"] if tucked else {"max_letter_hidden": 0.0, "first_letter_hidden": 0.0},
     }
-    occ = {"max_letter_hidden": 0.0, "first_letter_hidden": 0.0}
-    if use_subject and L.get("depth") == "behind" and lines:
-        # tuck the last line behind the top of the head, then move up until the occlusion rules hold
-        cols = sub_alpha[:, int(max(0, face_out[0])) : int(min(W, face_out[0] + face_out[2]))] if face_out else sub_alpha
-        rows = np.nonzero((cols > 0.5).any(axis=1))[0]
-        head = float(rows[0]) if len(rows) else H * 0.5
-        lh = line_height(load_font(font, size0))
-        y = head + float(L.get("tuck", 0.35)) * size0 - lh * len(lines_w0)
-        top = float(tb0.get("y", 0.03)) * H * 0.5
-        while y >= top:
-            scene["lines"] = place_text(lines_w0, size0, font, tb0, W, H, y=y)
-            words = decode_words(draw_mask(scene, font), scene)
-            occ = occlusion(words, sub_alpha)
-            if occ["max_letter_hidden"] <= MAX_HIDDEN and occ["first_letter_hidden"] == 0.0:
-                scene["depth"] = "behind"
-                scene["text_box"] = tb0
-                break
-            y -= 0.02 * H
-        if scene["depth"] != "behind":
-            scene["lines"] = lines
-            occ = {"max_letter_hidden": 0.0, "first_letter_hidden": 0.0}
-        else:
-            scene["panel"] = L.get("panel")  # tucked behind the head: the template's own scrim
-    scene["occlusion"] = occ
     return scene, assets

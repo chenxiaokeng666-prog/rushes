@@ -32,7 +32,7 @@ from ..templates.lint import lint_template
 from ..thumbs.cutout import cutout
 from ..thumbs.layout import build, decode_words, occlusion, public_words
 from ..thumbs.pick import pick_frames
-from ..thumbs.score import FEED_W, scorecard
+from ..thumbs.score import FEED_W, plain, scorecard
 from ..util import log, run
 
 DIR = "thumbs"
@@ -40,7 +40,7 @@ FACE_NEAR_S = 0.6  # a pick uses the face track sample at most this far away
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    names = ("edl", "ingest", "analysis", "thumb_text", "redact")
+    names = ("edl", "ingest", "analysis", "thumb_text", "redact", "words")
     tpl = sorted(p for p in (BUILTIN_DIR / "thumbnail").rglob("*") if p.is_file())
     tpl += sorted(p for p in (BUILTIN_DIR / "_runtime").iterdir() if p.is_file())
     tpl += sorted(p for p in FONTS_DIR.iterdir() if p.is_file())
@@ -63,7 +63,10 @@ def _out_windows_to_src(pieces: list[dict], t0: float, t1: float) -> list[tuple[
 
 def redaction_windows(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
     """Take-time windows that show something redacted: the boxes of ``work/redact.json`` (``rushes.redact/1``, output
-    seconds, `rushes.redact.load`; none when the file is missing) mapped back through the EDL pieces."""
+    seconds, `rushes.redact.load`; none when the file is missing) mapped back through the EDL pieces.
+
+    Deliberately over-excludes: a box carries the rush it was found on, but the window is applied to every rush's
+    frames at that time (a secret on the screen recording also keeps the camera frame of that moment out)."""
     out: list[tuple[float, float]] = []
     for b in redact.load(ctx):
         out += _out_windows_to_src(pieces, float(b["t0"]), float(b["t1"]))
@@ -110,6 +113,32 @@ def _text(ctx: Ctx, T: dict) -> str:
     return " ".join(text.split()[: int(T["max_words"])])
 
 
+def assign_frames(specs: list[dict], picks: list[float], track: list[dict], off: float) -> list[float | None]:
+    """The frame (rush time) of each candidate. Text-behind templates (``layout.depth = behind``) take the pick with
+    the most headroom (the highest face-box top in the frame, so the crown has room for the tucked words); the others
+    take the remaining picks in rank order. Picks are reused only when there are fewer picks than candidates."""
+    if not picks:
+        return [None] * len(specs)
+
+    def headroom(t: float) -> float:
+        box = _face_at(track, t - off)
+        return float(box[1]) if box else -1.0
+
+    out: list[float | None] = [None] * len(specs)
+    free = list(picks)
+    for i, sp in enumerate(specs):
+        if (sp.get("layout") or {}).get("depth") == "behind":
+            pool = free or list(picks)
+            best = max(pool, key=headroom)
+            out[i] = best
+            if best in free:
+                free.remove(best)
+    for i in range(len(specs)):
+        if out[i] is None:
+            out[i] = free.pop(0) if free else picks[i % len(picks)]
+    return out
+
+
 def _grab(src: str, t: float, dst: Path) -> Path:
     run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-ss", f"{max(0.0, t):.3f}", "-i", src, "-frames:v", "1", str(dst)])
     return dst
@@ -151,7 +180,8 @@ def thumbnails(ctx: Ctx) -> None:
     main = ana["rushes"]["main"]
     off = float(main.get("offset") or 0.0)
     rush = Path(ing["main"])
-    picks = pick_frames(ana, rush, n)
+    words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else None
+    picks = pick_frames(ana, rush, n, words=words)
     ed = (ctx.edits().get("thumbnail") or {}) if (ctx.take / "edits.json").exists() else {}
     if ed.get("frame") is not None and usable(float(ed["frame"]), edl["pieces"], redacted):
         picks = [float(ed["frame"]) + off, *[p for p in picks if abs(p - float(ed["frame"]) - off) > 0.5]][:n]
@@ -185,9 +215,10 @@ def thumbnails(ctx: Ctx) -> None:
     base_reason = main.get("face_reason") or ("no face in the kept footage" if not face_track else None)
     cuts: dict[float, tuple[Path, dict] | None] = {}
     cards = []
+    order = assign_frames([tdirs[i % len(tdirs)][2] for i in range(n)], picks, face_track, off)
     for i in range(n):
         name, tdir, spec = tdirs[i % len(tdirs)]
-        t = picks[i % len(picks)] if picks else None
+        t = order[i]
         cdir = work / f"cand_{i + 1}"
         frame_img, subject, face_px, cut_info, reason = None, None, None, None, no_frame_reason or base_reason
         if t is not None:
@@ -217,7 +248,10 @@ def thumbnails(ctx: Ctx) -> None:
                         reason = None
             elif not reason:
                 reason = "no face at this frame"
-        scene, assets = build(spec, frame_img, subject, face_px, text, cdir, W, H, font=font, accent=accent)
+        face_max = float(T["face_range"][1])
+        scene, assets = build(spec, frame_img, subject, face_px, text, cdir, W, H, font=font, accent=accent, face_max=face_max)
+        if scene["reasons"].get("layout"):
+            reason = scene["reasons"]["layout"]
         res = engine.run(ThumbReq(tdir, scene, assets, W, H, family, fdir), ctx)
         words = decode_words(res.mask, scene)
         png = cdir / "thumb.png"
@@ -237,6 +271,7 @@ def thumbnails(ctx: Ctx) -> None:
             template=name,
             layout=scene["layout"],
             depth=scene["depth"],
+            depth_reason=scene["reasons"].get("depth"),
             occlusion=occ,
             engine=engine.manifest.id,
             text=text,
@@ -256,7 +291,7 @@ def thumbnails(ctx: Ctx) -> None:
         feed = ctx.w(DIR) / f"thumbnail_{k}_320.jpg"
         shutil.move(c.pop("_feed"), feed)
         c["file"], c["feed"] = str(dst), str(feed)
-    write_artifact(ctx.o("thumbnails.json"), "thumbnails", cards)
+    write_artifact(ctx.o("thumbnails.json"), "thumbnails", plain(cards))
     passed = sum(c["pass"] for c in cards)
     log(
         f"thumbnails: {len(cards)} candidates ({passed} pass), engine {engine.manifest.id}" + (f", text '{text}'" if text else "")
