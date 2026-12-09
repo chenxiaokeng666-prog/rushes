@@ -4,6 +4,11 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Stage keys are pure: resolving `"auto"` params for a key or a profile check (`BoundEngine.resolved_changes`, `select.check_params`) no longer writes `resolved` into the run record (`BoundEngine.params(..., record=False)`); the record is written when the engine runs (range-cache hits included).
+- Thumbnails: the cut-out's key file `work/thumbs_matte.fp` also names the params the matte resolver changed (the concrete model behind `"auto"`); with no face in the take no matte engine is selected for the key at all; with `matte.enabled = false` the cut-out selects its matte engine with the remote worker off (`select(..., remote="off")`), so a run that did not ask for matting never asks a worker.
+- Remote "auto": the recorded reason for a worker's model choice no longer names this machine's ONNX Runtime device (`hardware.assumed_device_memory`).
+- ffpipe readers (camoverlay's screen decoder, bokeh's plane decoder) wait for ffmpeg's own exit code at a natural end of stream (`finish()`) and kill only when the consumer stops early (`stop()`); the streaming-`Popen` stderr check reads every module's syntax tree instead of a regex over a fixed list.
+
 - Docs: the remote worker is stated as the second network exception of `rushes run` (environment-configured, uploads whole rush files, token over plain HTTP unless a TLS proxy is in front) in DESIGN 8.1, 8.7 and the section 12 threat model, SECURITY.md and an ADR 0011 addendum; docs/remote-workers.md binds the example worker to a LAN address instead of `0.0.0.0`.
 - Overlays: `overlays.files/load/active/boxes_between` (and so render's composite and key, captions placement, graphics placement and qa's overlay gates) read only the files of stages live in the current profile (`overlays.live`: not in `stages.skip`, `<stage>.enabled` not false), so a file left by a stage that has since been disabled is not composited on `--from render` / `--only render`.
 - Remote worker hardening: `/v1/run` checks `params` against the engine's params schema before running (`bad_input` on an unknown key or a bad value) and refuses a request body over 8 MB (`MAX_RUN_BODY`, HTTP 413) without reading it.

@@ -430,6 +430,29 @@ def test_auto_model_is_resolved_once_per_backend_and_again_on_fallback(ctx_facto
     assert hardware.ort_device("cuda") == "3" and hardware.ort_device("cpu") == "0"
 
 
+def test_key_time_resolution_writes_no_record(ctx_factory, monkeypatch):
+    """resolved_changes (stage keys) and check_params (select) resolve "auto" without recording it; the
+    record appears when the engine runs, with the same choice."""
+    from rushes import hardware
+    from rushes.engines import BoundEngine, FnEngine, builtin_ports
+    from rushes.engines.matte_birefnet import _resolve, birefnet
+    from rushes.engines.ports import PORTS
+    from rushes.engines.select import check_params
+
+    builtin_ports()
+    monkeypatch.setattr(hardware, "gpu_vram_gb", lambda b: 16.0)
+    eng = FnEngine(birefnet.manifest, lambda req, ectx: req)
+    eng.resolver(_resolve)
+    ctx = ctx_factory(**{"matte.params.model": "auto"})
+    ctx.stage = "matte"
+    bound = BoundEngine(eng, ("cuda", "cpu"))
+    assert bound.resolved_changes(ctx) == {"model": "portrait"}
+    check_params(PORTS["matte"], bound, ctx)
+    assert "resolved" not in ctx.state.get("stages", {}).get("matte", {})
+    bound.attempt(0, ctx)
+    assert ctx.state["stages"]["matte"]["resolved"]["matte/birefnet"]["params"]["model"] == "portrait"
+
+
 def test_static_flags_use_activity_without_a_face_track():
     """No face engine: faces are ignored (every frame counts as having one) but a pan still is not static."""
     from rushes.stages.matte import _frame_flags

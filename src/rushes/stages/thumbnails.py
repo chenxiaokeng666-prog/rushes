@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from PIL import Image
 from .. import redact
 from ..artifacts import read_artifact, write_artifact
 from ..contract import RushesError
+from ..engines.ports import BoundEngine
 from ..engines.thumbnail_render import ThumbReq, font_file
 from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..templates import BUILTIN_DIR, FONTS_DIR, load_spec, resolve
@@ -42,17 +44,41 @@ FACE_NEAR_S = 0.6  # a pick uses the face track sample at most this far away
 MATTE_FP = "thumbs_matte.fp"  # the cut-out's matte engine fingerprint, as a key input (see `_matte_fp_file`)
 
 
+def _cutout_matte(ctx: Ctx) -> BoundEngine:
+    """The matte engine for the cut-out. With ``matte.enabled = false`` the profile never asked for matting, so a
+    remote worker is not consulted (``hardware.remote`` off for this selection): one still per candidate is cheap on
+    the local machine. With matte on, the profile's own remote settings apply, as for the matte stage."""
+    return ctx.engines.select("matte", remote=None if ctx.p("matte.enabled", False) else "off")
+
+
+def _cutout_unused(ctx: Ctx) -> str | None:
+    """Why no cut-out can run for this take (no face anywhere in the main rush's analysis track), else None. Read
+    leniently: an analysis that cannot be read counts as possibly having a face."""
+    f = ctx.w("analysis.json")
+    try:
+        main = (json.loads(f.read_text()).get("rushes") or {}).get("main") or {}
+    except (OSError, ValueError, AttributeError):
+        return None if f.exists() else "no analysis"
+    return None if any(s.get("box") for s in main.get("faces") or [] if isinstance(s, dict)) else "no face in the take"
+
+
 def _matte_fp_file(ctx: Ctx) -> Path:
     """``work/thumbs_matte.fp`` (one text line, not an artifact): the fingerprint of the matte engine the cut-out
-    would use (id, version, weights, backend class). The stage key holds one engine family's fingerprint
-    (``thumbnails``); the cut-out is a second engine, so its fingerprint enters the key as this small input file,
-    rewritten only when it changes."""
-    try:
-        fp = ctx.engines.select("matte").fingerprint()
-    except RushesError as e:
-        fp = f"unavailable:{e.kind}"
+    would use (id, version, weights, backend class) and the params its resolver changed (the concrete model behind
+    ``"auto"``). The stage key holds one engine family's fingerprint (``thumbnails``); the cut-out is a second engine,
+    so its fingerprint enters the key as this small input file, rewritten only when it changes. When no cut-out can
+    run (no face in the take) no matte engine is selected at all."""
+    why = _cutout_unused(ctx)
+    if why:
+        body = f"matte unused: {why}\n"
+    else:
+        try:
+            bound = _cutout_matte(ctx)
+            changed = bound.resolved_changes(ctx)
+            body = f"matte {bound.fingerprint()} {json.dumps(changed, sort_keys=True)}\n"
+        except RushesError as e:
+            body = f"matte unavailable:{e.kind}\n"
     f = ctx.w(MATTE_FP)
-    body = f"matte {fp}\n"
     if not f.is_file() or f.read_text() != body:
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(body)
@@ -232,7 +258,7 @@ def thumbnails(ctx: Ctx) -> None:
     matte, matte_reason = None, None
     if face_track and picks:
         try:
-            matte = ctx.engines.select("matte")
+            matte = _cutout_matte(ctx)
         except RushesError as e:
             matte_reason = f"no matte engine: {e.message}"
     base_reason = main.get("face_reason") or ("no face in the kept footage" if not face_track else None)

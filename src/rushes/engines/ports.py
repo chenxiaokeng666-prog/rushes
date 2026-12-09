@@ -344,8 +344,8 @@ class BoundEngine:
     backends: tuple[str, ...]
     backend: str = ""
     manifest: Manifest = field(init=False)
-    # backend -> (params before resolving, resolved params): a resolver runs once per backend for this binding
-    _resolved: dict[str, tuple[dict, dict]] = field(init=False, default_factory=dict, repr=False)
+    # backend -> (params before resolving, resolved params, why): a resolver runs once per backend for this binding
+    _resolved: dict[str, tuple[dict, dict, str]] = field(init=False, default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         self.manifest = self.engine.manifest
@@ -433,13 +433,14 @@ class BoundEngine:
             self.note_engine(ctx, b)
             return res, b, scratch
 
-    def params(self, ctx: Ctx, backend: str | None = None) -> dict[str, Any]:
+    def params(self, ctx: Ctx, backend: str | None = None, *, record: bool = True) -> dict[str, Any]:
         """Defaults, then ``<family>.params`` keys this engine declares (other engines' keys are left out), then the
         engine's resolver for ``backend`` (default the current one).
 
         The resolver (hardware-dependent values such as ``model = "auto"``) runs once per backend for this binding, so
-        every piece of a stage gets the same choice even if what it measures changes meanwhile; the choice is recorded
-        once in the stage record (``resolved``), again only when a fallback moves to another backend."""
+        every piece of a stage gets the same choice even if what it measures changes meanwhile. With ``record`` (a run)
+        the choice is written to the stage record (``resolved``), replaced when a fallback moves to another backend;
+        ``record=False`` (cache keys, profile checks) resolves without touching ``ctx.state``."""
         m = self.manifest
         params = self._given(ctx)
         resolve = getattr(self.engine, "resolve_params", None)
@@ -449,9 +450,9 @@ class BoundEngine:
         memo = self._resolved.get(b)
         if memo is None or memo[0] != params:
             resolved, why = resolve(params, b)
-            memo = self._resolved[b] = (dict(params), dict(resolved))
-            if why:
-                self.record(ctx).setdefault("resolved", {})[m.id] = {"backend": b, "params": resolved, "why": why}
+            memo = self._resolved[b] = (dict(params), dict(resolved), why)
+        if record and memo[2]:
+            self.record(ctx).setdefault("resolved", {})[m.id] = {"backend": b, "params": dict(memo[1]), "why": memo[2]}
         return dict(memo[1])
 
     def _given(self, ctx: Ctx) -> dict[str, Any]:
@@ -468,4 +469,4 @@ class BoundEngine:
         when it changed nothing: what a stage key adds to the profile values it already holds, so two machines (or a
         local GPU and a remote worker) that resolve "auto" differently never share a key."""
         given = self._given(ctx)
-        return {k: v for k, v in sorted(self.params(ctx, backend).items()) if given.get(k, object()) != v}
+        return {k: v for k, v in sorted(self.params(ctx, backend, record=False).items()) if given.get(k, object()) != v}

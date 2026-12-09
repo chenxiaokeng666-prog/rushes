@@ -582,6 +582,8 @@ def test_thumbnails_key_follows_brand_fonts_and_the_cutout_matte_engine(ctx_fact
     MATTE.register(eng)
     try:
         ctx = ctx_factory(**{"thumbnails.count": 1, "matte.engine": "matte/fake-key", "brand_values.font_dir": str(fonts)})
+        ctx.w("analysis.json").parent.mkdir(parents=True, exist_ok=True)  # a face in the take: the cut-out can run
+        ctx.w("analysis.json").write_text(json.dumps({"rushes": {"main": {"faces": [{"t": 1.0, "box": [0.4, 0.2, 0.2, 0.3]}]}}}))
         st = load_stages()["thumbnails"]
         k1 = cache_key(ctx, st)
         assert cache_key(ctx, st) == k1  # stable
@@ -592,3 +594,65 @@ def test_thumbnails_key_follows_brand_fonts_and_the_cutout_matte_engine(ctx_fact
         assert cache_key(ctx, st) != k2  # a changed brand font file
     finally:
         MATTE._engines.pop(eng.manifest.id, None)  # noqa: SLF001
+
+
+# ------------------------------------------------------------------------------------------------- the cut-out's key
+class _Bound:
+    def __init__(self, fp: str, changed: dict):
+        self.fp, self.changed = fp, changed
+
+    def fingerprint(self) -> str:
+        return self.fp
+
+    def resolved_changes(self, ctx) -> dict:  # noqa: ANN001
+        return self.changed
+
+
+def _key_ctx(ctx_factory, monkeypatch, faces: list, **values):
+    from rushes.engines.select import Engines
+    from rushes.stages import thumbnails as T
+
+    ctx = ctx_factory(**{"thumbnails.count": 3, "matte.enabled": False, **values})
+    ctx.w("analysis.json").parent.mkdir(parents=True, exist_ok=True)
+    ctx.w("analysis.json").write_text(json.dumps({"rushes": {"main": {"faces": faces}}}))
+    calls: list[dict] = []
+    bound = [_Bound("fp1", {})]
+
+    def spy(self, family, **kw):  # noqa: ANN001, ANN202
+        calls.append({"family": family, **kw})
+        return bound[0]
+
+    monkeypatch.setattr(Engines, "select", spy)
+    return T, ctx, calls, bound
+
+
+def test_thumbs_key_selects_no_matte_when_no_cutout_can_run(ctx_factory, monkeypatch):
+    """No face in the take: the cut-out never runs, so the key neither selects a matte engine nor asks a worker."""
+    T, ctx, calls, _ = _key_ctx(ctx_factory, monkeypatch, faces=[{"t": 0.0, "box": None}])
+    T._inputs(ctx)
+    assert calls == [] and ctx.w(T.MATTE_FP).read_text().startswith("matte unused")
+
+
+def test_thumbs_cutout_stays_local_unless_matte_is_enabled(ctx_factory, monkeypatch):
+    """matte.enabled = false: the cut-out (key and run) selects with the remote worker off; enabled: the profile's own
+    hardware.remote decides."""
+    face = [{"t": 1.0, "box": [0.4, 0.2, 0.2, 0.3]}]
+    T, ctx, calls, _ = _key_ctx(ctx_factory, monkeypatch, faces=face)
+    T._inputs(ctx)
+    assert calls == [{"family": "matte", "remote": "off"}]
+    T, ctx, calls, _ = _key_ctx(ctx_factory, monkeypatch, faces=face, **{"matte.enabled": True})
+    T._inputs(ctx)
+    assert calls == [{"family": "matte", "remote": None}]
+
+
+def test_thumbs_matte_fp_names_the_resolved_model(ctx_factory, monkeypatch):
+    """Two machines whose "auto" resolves to different models never share the thumbnails key."""
+    face = [{"t": 1.0, "box": [0.4, 0.2, 0.2, 0.3]}]
+    T, ctx, _, bound = _key_ctx(ctx_factory, monkeypatch, faces=face)
+    bound[0] = _Bound("fp1", {"model": "portrait"})
+    T._inputs(ctx)
+    a = ctx.w(T.MATTE_FP).read_text()
+    bound[0] = _Bound("fp1", {"model": "general-lite"})
+    T._inputs(ctx)
+    b = ctx.w(T.MATTE_FP).read_text()
+    assert "portrait" in a and "general-lite" in b and a != b

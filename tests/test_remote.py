@@ -585,6 +585,21 @@ def test_birefnet_auto_on_a_remote_worker_is_a_concrete_model(worker_factory):
         assert params["model"] == model
 
 
+def test_remote_auto_why_never_names_the_local_device(worker_factory, monkeypatch):
+    """The worker's GPU is chosen from its health; this machine's ONNX Runtime device (CUDA_VISIBLE_DEVICES here) has
+    nothing to do with it, so the recorded "why" must not name it."""
+    from rushes.engines import builtin_ports
+
+    builtin_ports()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+    biref = PORTS["matte"].engines()["matte/birefnet"]
+    rm.reset_clients()
+    w = worker_factory(device_memory=lambda b: 16.0)
+    params, why = rm.RemoteEngine(biref, rm.Client(cfg(w.url))).resolve_params({"model": "auto"}, "remote:cuda")
+    assert params["model"] == "portrait" and "16 GB" in why
+    assert "device" not in why, why
+
+
 def test_remote_auto_is_resolved_in_the_request_record_and_keys(worker_factory, ctx_factory, monkeypatch, tmp_path, src):
     """The worker runs the concrete model, the stage record names it (``resolved``), and the stage cache key differs
     between workers whose memory picks different models."""
@@ -607,6 +622,25 @@ def test_remote_auto_is_resolved_in_the_request_record_and_keys(worker_factory, 
         st = Stage("remotetest", lambda c: None, ["remotetest"], [], [], "", module="rushes.pipeline", engine="remotetest")
         keys[gb] = cache_key(ctx, st)
     assert keys[16.0] != keys[8.0]
+
+
+def test_cache_key_resolves_auto_without_touching_the_run_record(worker_factory, ctx_factory, monkeypatch):
+    """Computing a stage key resolves "auto" (the key names the concrete model) but writes nothing into ctx.state: the
+    record says which model ran only once an engine actually ran."""
+    from rushes.pipeline import Stage, cache_key
+
+    rm.reset_clients()
+    w = worker_factory(engines=["remotetest/auto"], device_memory=lambda b: 16.0)
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"remotetest.engine": "remotetest/auto", "remotetest.params.model": "auto"})
+    ctx.stage = "remotetest"
+    st = Stage("remotetest", lambda c: None, ["remotetest"], [], [], "", module="rushes.pipeline", engine="remotetest")
+    before = cache_key(ctx, st)
+    assert "resolved" not in ctx.state.get("stages", {}).get("remotetest", {})
+    ctx.state.clear()
+    assert cache_key(ctx, st) == before  # pure: the same key again, still no record
+    assert "resolved" not in ctx.state.get("stages", {}).get("remotetest", {})
 
 
 # ---------------------------------------------------------------------------------------------- worker input checks

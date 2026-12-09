@@ -155,7 +155,8 @@ def auto_model(backend: str, vram_gb: float | None = None) -> tuple[str, str]:
         return "general-lite", "auto on CPU: general-lite, about 6.2 GB peak per worker; portrait and hr-matting do not fit"
         " a typical CPU budget"
     mem = hardware.gpu_vram_gb(b) if vram_gb is None else vram_gb
-    dev = f"{b} device {hardware.ort_device(b)}"
+    # this machine's ONNX Runtime device; a remote worker's GPU (assumed memory from its health) is named by the caller
+    dev = b if hardware.assumed_device_memory(b) else f"{b} device {hardware.ort_device(b)}"
     if mem is None:
         return "general-lite", f"auto on {dev}: GPU memory unknown, so general-lite"
     if mem >= AUTO_HR_VRAM_GB:

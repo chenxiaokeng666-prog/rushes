@@ -500,6 +500,12 @@ def assume_device_memory(backend: str, gb: float | None) -> Iterator[None]:
         _ASSUMED_VRAM.reset(tok)
 
 
+def assumed_device_memory(backend: str) -> bool:
+    """True inside `assume_device_memory` for ``backend``: the GPU in question is another machine's, not one of ours."""
+    assumed = _ASSUMED_VRAM.get()
+    return assumed is not None and model_backend(backend) in assumed
+
+
 def gpu_vram_gb(backend: str) -> float | None:
     """Total memory in GB of the GPU a model backend runs on (`ort_device`; cuda: nvidia-smi, rocm: rocm-smi); None when
     unknown (CPU, other backends, tools missing). Total, not free: free memory changes from run to run, and a model

@@ -107,7 +107,9 @@ def plan_family(port: Port, profile, caps: dict | None = None):  # noqa: ANN001,
     return eng.manifest.id, backends, eng.manifest
 
 
-def select(family: str, ctx: Ctx) -> BoundEngine:
+def select(family: str, ctx: Ctx, *, remote: str | None = None) -> BoundEngine:
+    """The engine for ``family`` with its probed backends. ``remote`` overrides ``hardware.remote`` (``"off"``: never
+    ask a remote worker, for a use the profile did not switch on, such as the thumbnails cut-out with matte off)."""
     allow = set(ctx.p("plugins.allow") or [])
     if allow:
         from .subprocess_adapter import discover  # noqa: PLC0415
@@ -129,7 +131,7 @@ def select(family: str, ctx: Ctx) -> BoundEngine:
     eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
     from .remote import wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
 
-    remote = ctx.p("hardware.remote", "auto") or "auto"
+    remote = remote or ctx.p("hardware.remote", "auto") or "auto"
     eng, backends = wrap(eng, backends, accel, remote=remote, families=ctx.p("hardware.remote_families") or None)
     bound = BoundEngine(eng, backends)
     check_params(port, bound, ctx)
@@ -151,7 +153,7 @@ def check_params(port: Port, bound: BoundEngine, ctx: Ctx) -> None:
                 stage=ctx.stage,
             )
     m = bound.manifest
-    errs = sorted(jsonschema.Draft202012Validator(m.params_schema).iter_errors(bound.params(ctx)), key=str)
+    errs = sorted(jsonschema.Draft202012Validator(m.params_schema).iter_errors(bound.params(ctx, record=False)), key=str)
     if errs:
         e = errs[0]
         where = ".".join(str(x) for x in e.absolute_path)
@@ -169,5 +171,5 @@ class Engines:
     def __init__(self, ctx: Ctx):
         self._ctx = ctx
 
-    def select(self, family: str) -> BoundEngine:
-        return select(family, self._ctx)
+    def select(self, family: str, *, remote: str | None = None) -> BoundEngine:
+        return select(family, self._ctx, remote=remote)

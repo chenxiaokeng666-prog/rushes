@@ -26,7 +26,9 @@ generated, restored, relit or upscaled (ADR 0010).
    apply to every rush at that moment (deliberately over-excluding). If every frame is excluded, the candidates are text layouts on a plain
    surface, with the reason recorded.
 3. **Cut out the subject** (`rushes.thumbs.cutout`). This runs the `matte` port on one still, using any matte engine
-   (BiRefNet or MediaPipe on CPU is fine for one frame). The edge is pulled in slightly. Light fringes are cleaned only
+   (BiRefNet or MediaPipe on CPU is fine for one frame). With `matte.enabled = false` the cut-out stays on this
+   machine (a remote worker is never asked); with matte on, `hardware.remote*` apply as for the matte stage. The edge
+   is pulled in slightly. Light fringes are cleaned only
    where the matte is translucent (hair against a bright wall); skin and opaque edges stay exactly as filmed. There is
    no grade, relight or retouch.
 4. **Compose** (`rushes.thumbs.layout`). Rushes computes the geometry: where the frame, the scrim, the callout card,
@@ -126,7 +128,8 @@ Every candidate is scored at full size and at 320 px wide (the feed tile, saved 
 - Inputs: `work/edl.json`, `work/ingest.json`, `work/analysis.json`, `work/thumb_text.json`, `work/redact.json`, `work/words.json` (all
   optional except the first two), `out/meta.json`, `edits.json`, the templates, runtime and bundled fonts, the brand
   font files (`brand_values.font_dir`), and `work/thumbs_matte.fp`: the fingerprint of the matte engine the cut-out
-  uses (id, version, weights, backend class), so a new matte engine or model re-runs the stage.
+  uses (id, version, weights, backend class) and the concrete model behind `model = "auto"`, so a new matte engine or
+  model re-runs the stage. With no face in the take no cut-out can run, and no matte engine is selected for the key.
 - `out/thumbnail_1.jpg`, `out/thumbnail_2.jpg`, ...: the candidates, best first.
 - `out/thumbnails.json` (`rushes.thumbnails/2`): one card per candidate, best first. Each card holds the scorecard,
   plus `template`, `layout` (`subject` or `text`), `depth` and `depth_reason`, `engine`, `source_t` (rush time, `null` without a frame),
