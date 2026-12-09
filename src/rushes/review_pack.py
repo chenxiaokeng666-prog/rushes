@@ -161,6 +161,23 @@ def caption_cues(words_out: list[list], max_chars: int, lines: int) -> list[dict
 
 
 # ------------------------------------------------------------------------------------------------ ids
+def _ord_key(o: object) -> tuple:
+    """Sort key of an ordinal, value by value: numbers as numbers (never as JSON text, where 10 sorts before 1), and
+    None, numbers, text and anything else in that order where they meet in one place."""
+    items = o if isinstance(o, (list, tuple)) else [o]
+    out = []
+    for x in items:
+        if x is None:
+            out.append((0, 0.0, ""))
+        elif isinstance(x, (int, float)) and not isinstance(x, bool):
+            out.append((1, float(x), ""))
+        elif isinstance(x, str):
+            out.append((2, 0.0, x))
+        else:
+            out.append((3, 0.0, canon(x)))
+    return tuple(out)
+
+
 def assign_ids(entries: list[dict], prefix_of: Callable[[dict], str]) -> None:
     """Give each entry ``id`` from its ``key``. Distinct keys get the shortest hash (at least HASH_LEN digits) that
     tells them apart from every other key under the same prefix. Identical keys (true duplicates) are numbered in
@@ -183,7 +200,7 @@ def assign_ids(entries: list[dict], prefix_of: Callable[[dict], str]) -> None:
                 n[g] += 1
     for g, es in groups.items():
         base = f"{g[0]}:{full[g][: n[g]]}"
-        for k, e in enumerate(sorted(es, key=lambda e: (canon(e.get("_ord")), e["rev"])), 1):
+        for k, e in enumerate(sorted(es, key=lambda e: (_ord_key(e.get("_ord")), e["rev"])), 1):
             e["id"] = base if k == 1 else f"{base}-{k}"
 
 
