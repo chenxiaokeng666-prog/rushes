@@ -4,6 +4,10 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- `rushes serve` (extra `rushes[serve]`: starlette, uvicorn, websockets, segno, all BSD): the local API and web UI for a folder of takes. Binds 127.0.0.1 (or, opt-in, a private LAN address; 0.0.0.0 and :: refused), needs a per-process token (Bearer, `t=` or an HttpOnly SameSite=Strict cookie), checks Host and Origin, confines every path under `--root` with symlinks resolved, makes no network call. Each endpoint answers with the envelope of the CLI command it mirrors (`rushes.cli.call`); runs start as `rushes run --events fd:N` subprocesses with cancel, pause, resume and rerun; a WebSocket replays and follows `work/events.ndjson`; media with HTTP Range, live frames, before / after PNGs per stage and waveform peaks. Spec in `docs/reference/serve-api.yaml` (OpenAPI 3.1), guide in `docs/reference/serve.md`; `rushes contract --json` lists it under `serve`. Feedback (R3) and the draft tier (R1) answer 501 behind capability flags until they merge.
+- Events: `frame` (a live JPEG at `work/live/<stage>.jpg`, at most one per 1.5 s per stage; matte, skin, bokeh and render) and `device` (where a stage's engine runs: `cpu`, `gpu:<backend>`, `remote:<machine>`). `rushes run` treats SIGTERM like Ctrl-C, so a cancelled run still ends with `error` and `run_end`.
+- CI: `scripts/licence_check.py` checks the licences of an extra's installed dependency closure (the `serve` extra in CI).
+
 - Progress events (`rushes.event/1`, `rushes.events`): `rushes run` emits run_start, per stage start / progress (fraction, piece, frames, fps, ETA) / preview / gate and exactly one done (cache hit, miss or skip) or error, then run_end, to `work/events.ndjson` on every run and, with `--events -|fd:N|PATH`, to stdout (envelope as the last line, compact), a file descriptor or a file. Schema in `src/rushes/data/schema/event.schema.json` and `rushes contract --json` (`events`); stages report through `ctx.events`; docs in `docs/reference/events.md`.
 
 ## [0.2.0] - 2026-12-09
