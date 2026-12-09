@@ -103,6 +103,6 @@ def serve(args) -> int:  # noqa: ANN001
         import webbrowser  # noqa: PLC0415
 
         webbrowser.open(url)
-    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", ws="websockets", lifespan="on", proxy_headers=False))
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", ws="websockets-sansio", lifespan="on", proxy_headers=False))
     server.run(sockets=[sock])
     return 0

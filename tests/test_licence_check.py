@@ -11,12 +11,25 @@ lc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lc)
 
 
-@pytest.mark.parametrize("expr", ["MIT", "BSD-3-Clause", "Apache-2.0 OR MIT", "(Apache-2.0 OR BSD-3-Clause) AND MIT", "PSF-2.0", "Apache-2.0 WITH LLVM-exception"])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "MIT",
+        "BSD-3-Clause",
+        "Apache-2.0 OR MIT",
+        "(Apache-2.0 OR BSD-3-Clause) AND MIT",
+        "PSF-2.0",
+        "Apache-2.0 WITH LLVM-exception",
+    ],
+)
 def test_allowed(expr):
     assert lc.allowed(expr)
 
 
-@pytest.mark.parametrize("expr", [None, "", "GPL-3.0-only", "LGPL-2.1-or-later", "MIT AND GPL-2.0", "AGPL-3.0", "MPL-2.0", "Proprietary", "CC-BY-NC-4.0"])
+@pytest.mark.parametrize(
+    "expr",
+    [None, "", "GPL-3.0-only", "LGPL-2.1-or-later", "MIT AND GPL-2.0", "AGPL-3.0", "MPL-2.0", "Proprietary", "CC-BY-NC-4.0"],
+)
 def test_refused(expr):
     assert not lc.allowed(expr)
 
@@ -36,7 +49,10 @@ def test_licence_of_sources():
     assert lc.licence_of(_Dist(**{"License-Expression": "MIT"})) == "MIT"
     assert lc.licence_of(_Dist(Classifier=["License :: OSI Approved :: BSD License", "Topic :: X"])) == "BSD"
     assert lc.licence_of(_Dist(License="MIT License")) == "MIT"
-    assert lc.licence_of(_Dist(Classifier=["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"])) == "GNU General Public License v3 (GPLv3)"
+    assert (
+        lc.licence_of(_Dist(Classifier=["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"]))
+        == "GNU General Public License v3 (GPLv3)"
+    )
     assert lc.licence_of(_Dist()) is None
 
 

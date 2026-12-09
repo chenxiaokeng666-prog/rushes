@@ -23,6 +23,8 @@
 #     only for a loopback client (else 403, the path in error.file). capabilities.open_folder is set per request.
 # 14. Events (rushes.event/1, additive): `frame` {stage, path: work/live/<stage>.jpg, kind: frame|matte|overlay,
 #     t_out?, piece?} and `device` {stage, backend: cpu|gpu:<name>|remote:<machine>, engine?}, both in-stage.
+# 15. GET /api/takes items carry `sources` (file, role, numbers); /status stays the CLI's `rushes status` envelope.
+#     Media are streamed from disk (Range with 206, multi-range, If-Range / ETag, HEAD); sources are never served.
 # 12. Ready line on stdout: one JSON object {"url", "token", "port", "host", "root", "pid", "lan"}.
 openapi: 3.1.0
 info:
@@ -425,6 +427,22 @@ components:
         take: {type: string, description: the id (folder name)}
         path: {type: string}
         videos: {type: array, items: {type: string}}
+        sources:
+          type: array
+          description: "every video and audio file of the take with its role (multi-file takes such as an OBS recording)"
+          items:
+            type: object
+            properties:
+              file: {type: string}
+              role: {type: [string, "null"], description: "main | cam | audio from work/ingest.json once ingest ran; before that guessed from the name: cam*, screen*, program*, audio files; the largest other video is main"}
+              from: {enum: [ingest, name]}
+              size: {type: integer}
+              duration: {type: [number, "null"]}
+              width: {type: [integer, "null"]}
+              height: {type: [integer, "null"]}
+              fps: {type: [number, "null"]}
+              audio: {type: [integer, "null"], description: number of audio streams}
+              offset: {type: number, description: "sync offset in seconds from ingest (file time = master time + offset)"}
         profiles: {type: array, items: {type: string}, description: profiles that have a run folder (_rushes/<profile>)}
         runs:
           type: array

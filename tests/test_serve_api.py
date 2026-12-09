@@ -74,6 +74,7 @@ def test_token_by_header_query_and_cookie(root):
     r = c.get(f"/?t={TOKEN}")
     assert r.status_code == 200 and "rushes_t=" in r.headers["set-cookie"]
     assert "HttpOnly" in r.headers["set-cookie"] and "SameSite=Strict" in r.headers["set-cookie"]
+    assert r.headers["referrer-policy"] == "no-referrer" and r.headers["x-content-type-options"] == "nosniff"
     assert c.get("/api/takes").status_code == 200  # the cookie now carries it
 
 

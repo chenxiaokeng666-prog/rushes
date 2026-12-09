@@ -113,3 +113,83 @@ def test_peaks_cached(served):
     assert c.get("/api/takes/take/data/peaks", params={"n": 500}, headers=AUTH).json()["data"] == d
     assert cache.stat().st_mtime_ns == m  # served from the cache
     assert c.get("/api/takes/take/data/peaks", params={"n": 5}, headers=AUTH).status_code == 400
+
+
+# ------------------------------------------------------------------------------------------------ OBS-style multi-file take
+
+
+@pytest.fixture
+def obs_root(tmp_path):
+    """A synthetic take shaped like an OBS recording: cam.mkv, screen.mkv, program.mkv (tiny lavfi clips)."""
+    import subprocess
+
+    take = tmp_path / "root" / "obs-take"
+    take.mkdir(parents=True)
+    for name, size, rate in (("cam.mkv", "320x180", 30), ("screen.mkv", "640x360", 25), ("program.mkv", "480x270", 30)):
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=s={size}:r={rate}:d=2", "-f", "lavfi", "-i",
+                        "sine=d=2", "-shortest", "-c:v", "libx264", "-preset", "ultrafast", str(take / name)], check=True)  # fmt: skip
+    return tmp_path / "root"
+
+
+def test_sources_roles_before_and_after_ingest(obs_root):
+    c = make_client(obs_root)
+    t = c.get("/api/takes", headers=AUTH).json()["data"][0]
+    by = {s["file"]: s for s in t["sources"]}
+    assert {f: s["role"] for f, s in by.items()} == {"cam.mkv": "cam", "screen.mkv": "screen", "program.mkv": "program"}
+    assert by["screen.mkv"]["width"] == 640 and by["screen.mkv"]["fps"] == 25 and 1.9 < by["cam.mkv"]["duration"] < 2.2
+    assert all(s["from"] == "name" and s["size"] > 0 for s in t["sources"])
+    work = obs_root / "obs-take" / "_rushes" / "screen-tutorial" / "work"
+    work.mkdir(parents=True)
+    take = obs_root / "obs-take"
+    (work / "ingest.json").write_text(
+        json.dumps(
+            {"main": str(take / "program.mkv"), "cam": str(take / "cam.mkv"), "audio_file": None, "offsets": {"cam": 0.12}}
+        )
+    )
+    t = c.get("/api/takes", headers=AUTH).json()["data"][0]
+    by = {s["file"]: s for s in t["sources"]}
+    assert by["program.mkv"]["role"] == "main" and by["program.mkv"]["from"] == "ingest"
+    assert by["cam.mkv"]["role"] == "cam" and by["cam.mkv"]["offset"] == 0.12
+    assert by["screen.mkv"]["role"] == "screen" and t["profiles"] == ["screen-tutorial"]
+
+
+def test_draft_range_seeks_etag_and_cookie(obs_root):
+    """The draft (a proxy) streams with Range like the master: many seeks, If-Range, multi-range, HEAD, and the cookie
+    a <video> element sends instead of a Bearer header."""
+    from .test_serve_api import TOKEN
+
+    d = obs_root / "obs-take" / "_rushes" / "screen-tutorial" / "work" / "draft"
+    d.mkdir(parents=True)
+    data = bytes(range(256)) * 4096  # 1 MiB
+    (d / "draft.mp4").write_bytes(data)
+    c = make_client(obs_root)
+    url = "/media/obs-take/screen-tutorial/draft"
+    assert c.get(url).status_code == 401
+    assert c.get(f"/?t={TOKEN}").status_code == 200  # the page load sets the cookie; the <video> request carries it
+    first = c.get(url, headers={"Range": "bytes=0-1"})
+    assert first.status_code == 206 and first.headers["content-type"] == "video/mp4"
+    etag = first.headers["etag"]
+    for a, b in ((0, 99), (500_000, 500_999), (len(data) - 10, len(data) - 1), (12345, 12345)):
+        r = c.get(url, headers={"Range": f"bytes={a}-{b}"})
+        assert (
+            r.status_code == 206 and r.headers["content-range"] == f"bytes {a}-{b}/{len(data)}" and r.content == data[a : b + 1]
+        )
+    r = c.get(url, headers={"Range": "bytes=-100"})
+    assert r.status_code == 206 and r.content == data[-100:]
+    assert c.get(url, headers={"Range": "bytes=0-9", "If-Range": etag}).status_code == 206
+    stale = c.get(url, headers={"Range": "bytes=0-9", "If-Range": '"stale"'})
+    assert stale.status_code == 200 and len(stale.content) == len(data)
+    multi = c.get(url, headers={"Range": "bytes=0-9,100-109"})
+    assert multi.status_code == 206 and multi.headers["content-type"].startswith("multipart/byteranges")
+    head = c.head(url)
+    assert head.status_code == 200 and int(head.headers["content-length"]) == len(data) and head.content == b""
+
+
+def test_media_streams_from_disk():
+    """Media answers are FileResponse: read from disk in chunks, never loaded whole (a 2 GB source stays on disk)."""
+    import inspect
+
+    import rushes.serve.app as A
+
+    src = inspect.getsource(A)
+    assert "FileResponse(p" in src and ".read_bytes()" not in src

@@ -30,10 +30,13 @@ from .guard import COOKIE, Refused, check_host, check_origin, confine, safe_name
 from .runs import Runs
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mts"}
+AUDIO_EXT = {".wav", ".flac", ".m4a", ".mp3", ".aac", ".ogg", ".opus"}
 MEDIA_EXT = VIDEO_EXT | {".jpg", ".jpeg", ".png", ".webp", ".gif", ".wav", ".m4a", ".mp3"}
 STATUS = {"usage": 400, "profile_invalid": 400, "locked": 409, "gate_failed": 409, "missing_tool": 503}
 DEFAULT_PROFILE = "talking-head"
 FOLLOW_POLL_S = 0.15
+# The page URL carries ?t=<token>: never leak it in a Referer; no MIME sniffing; no framing by other sites.
+SECURITY_HEADERS = ((b"referrer-policy", b"no-referrer"), (b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"))
 
 
 @dataclass
@@ -100,28 +103,20 @@ class Guard:
         token = self.cfg.token
         if not any(token_ok(g, token) for g in (given_h, given_q, given_c)):
             return await self._refuse(scope, receive, send, 401, "missing or wrong session token")
-        if scope["type"] == "http" and token_ok(given_q, token) and not token_ok(given_c, token):
-            cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict".encode()
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        add = list(SECURITY_HEADERS)
+        if token_ok(given_q, token) and not token_ok(given_c, token):
+            add.append((b"set-cookie", f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict".encode()))
+        if origin and origin in self.cfg.allow_origins:
+            add += [(b"access-control-allow-origin", origin.encode()), (b"vary", b"Origin")]
 
-            async def send_cookie(msg):  # noqa: ANN001
-                if msg["type"] == "http.response.start":
-                    msg = dict(msg, headers=[*msg.get("headers", []), (b"set-cookie", cookie)])
-                await send(msg)
+        async def send_with(msg):  # noqa: ANN001
+            if msg["type"] == "http.response.start":
+                msg = dict(msg, headers=[*msg.get("headers", []), *add])
+            await send(msg)
 
-            return await self.app(scope, receive, send_cookie)
-        extra = origin if origin and origin in self.cfg.allow_origins else None
-        if extra and scope["type"] == "http":
-
-            async def send_cors(msg):  # noqa: ANN001
-                if msg["type"] == "http.response.start":
-                    msg = dict(
-                        msg,
-                        headers=[*msg.get("headers", []), (b"access-control-allow-origin", extra.encode()), (b"vary", b"Origin")],
-                    )
-                await send(msg)
-
-            return await self.app(scope, receive, send_cors)
-        return await self.app(scope, receive, send)
+        return await self.app(scope, receive, send_with)
 
     async def _refuse(self, scope, receive, send, status: int, message: str):  # noqa: ANN001
         if scope["type"] == "websocket":
@@ -597,7 +592,8 @@ def _takes(root: Path, runs: Runs) -> list[dict]:
             confine(root, d.name)
         except Refused:
             continue  # a symlink that leaves the root
-        videos = sorted(p.name for p in d.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXT)
+        media = sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXT | AUDIO_EXT)
+        videos = [p.name for p in media if p.suffix.lower() in VIDEO_EXT]
         rr = d / "_rushes"
         profiles = sorted(p.name for p in rr.iterdir() if p.is_dir() and safe_name(p.name)) if rr.is_dir() else []
         if not videos and not profiles:
@@ -617,7 +613,75 @@ def _takes(root: Path, runs: Runs) -> list[dict]:
                     "running": live.run_id if live else None,
                 }
             )
-        out.append({"take": d.name, "path": str(d), "videos": videos, "profiles": profiles, "runs": rows})
+        ingest = next((rr / p / "work" / "ingest.json" for p in profiles if (rr / p / "work" / "ingest.json").is_file()), None)
+        srcs = _sources(media, ingest)
+        out.append({"take": d.name, "path": str(d), "videos": videos, "sources": srcs, "profiles": profiles, "runs": rows})
+    return out
+
+
+_PROBES: dict[tuple, dict] = {}  # (path, size, mtime) -> probe summary: listing many takes stays cheap
+
+
+def _probe(p: Path) -> dict:
+    st = p.stat()
+    key = (str(p), st.st_size, st.st_mtime_ns)
+    if key not in _PROBES:
+        from ..media import audio_streams, fps_of, probe, video_stream  # noqa: PLC0415
+
+        try:
+            pr = probe(p)
+            vs = video_stream(pr)
+            info = {
+                "duration": round(float(pr.get("format", {}).get("duration") or 0), 3) or None,
+                "audio": len(audio_streams(pr)),
+            }
+            info |= (
+                {"width": vs.get("width"), "height": vs.get("height"), "fps": round(fps_of(vs), 3)}
+                if vs
+                else {"width": None, "height": None, "fps": None}
+            )
+        except Exception:  # noqa: BLE001 (an unreadable file is listed without its numbers)
+            info = {"duration": None, "width": None, "height": None, "fps": None, "audio": None}
+        _PROBES[key] = info
+    return _PROBES[key]
+
+
+def guess_role(name: str, is_video: bool) -> str | None:
+    n = name.lower()
+    for role in ("cam", "screen", "program"):
+        if n.startswith(role):
+            return role
+    return None if is_video else "audio"
+
+
+def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
+    """Every video and audio file of a take with its role: from the run's work/ingest.json when ingest ran (main, cam,
+    audio, with the sync offset), else guessed from the file name (cam*, screen*, program*; the largest other video is
+    main). Numbers from ffprobe, cached per file."""
+    roles: dict[str, str] = {}
+    offsets: dict = {}
+    if ingest is not None:
+        try:
+            ing = json.loads(ingest.read_text())
+            for role, key in (("main", "main"), ("cam", "cam"), ("audio", "audio_file")):
+                if ing.get(key):
+                    roles[Path(ing[key]).name] = role
+            offsets = ing.get("offsets") or {}
+        except ValueError:
+            pass
+    vids = [p for p in media if p.suffix.lower() in VIDEO_EXT]
+    if not roles:
+        rest = [p for p in vids if guess_role(p.name, True) is None]
+        if rest:
+            roles[max(rest, key=lambda p: p.stat().st_size).name] = "main"
+    out = []
+    for p in media:
+        role = roles.get(p.name) or guess_role(p.name, p.suffix.lower() in VIDEO_EXT)
+        row = {"file": p.name, "role": role, "size": p.stat().st_size, "from": "ingest" if p.name in roles and ingest else "name"}
+        row |= _probe(p)
+        if role in offsets:
+            row["offset"] = offsets[role]
+        out.append(row)
     return out
 
 

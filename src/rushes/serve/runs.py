@@ -6,17 +6,18 @@ and the final envelope, and pauses (SIGSTOP), resumes (SIGCONT) or cancels (SIGT
 
 from __future__ import annotations
 
-import collections
 import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from ..cache import RunLock
 from ..contract import RushesError
@@ -40,7 +41,7 @@ class Run:
     events_run: str | None = None
     last_event: dict | None = None
     envelope: dict | None = None
-    stderr: collections.deque = field(default_factory=lambda: collections.deque(maxlen=60))
+    log: Any = None  # the run's stderr: an unnamed temporary file (a pipe nobody reads could stall the run)
     cancelled: bool = False
     done: threading.Event = field(default_factory=threading.Event)
 
@@ -59,8 +60,15 @@ class Run:
             "events_run": self.events_run,
             "last_event": self.last_event,
             "envelope": self.envelope,
-            "stderr_tail": "".join(self.stderr)[-4000:],
+            "stderr_tail": self.stderr_tail(),
         }
+
+    def stderr_tail(self, n: int = 4000) -> str:
+        if self.log is None:
+            return ""
+        fd = self.log.fileno()
+        size = os.fstat(fd).st_size
+        return os.pread(fd, n, max(0, size - n)).decode(errors="replace")
 
 
 def _locked(outdir: Path) -> RushesError | None:
@@ -102,6 +110,7 @@ class Runs:
             if err:
                 raise err
             run = Run(uuid.uuid4().hex[:12], take, profile, outdir, list(argv))
+            run.log = tempfile.TemporaryFile()  # noqa: SIM115 (lives as long as the run record)
             cmd = [*self.prefix, *argv, "--json"]
             r_fd = w_fd = None
             if os.name == "posix":
@@ -112,16 +121,15 @@ class Runs:
                 cwd=self.cwd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=run.log,
                 pass_fds=(w_fd,) if w_fd is not None else (),
                 start_new_session=os.name == "posix",
             )
             if w_fd is not None:
                 os.close(w_fd)
             self._runs[run.run_id] = run
-        readers = [threading.Thread(target=self._stderr, args=(run,), daemon=True)]
         out: list[bytes] = []
-        readers.append(threading.Thread(target=lambda: out.append(run.proc.stdout.read()), daemon=True))
+        readers = [threading.Thread(target=lambda: out.append(run.proc.stdout.read()), daemon=True)]
         if r_fd is not None:
             readers.append(threading.Thread(target=self._events, args=(run, r_fd), daemon=True))
         for t in readers:
@@ -139,10 +147,6 @@ class Runs:
                 if ev.get("type") == "run_start":
                     run.events_run = ev.get("run")
                 run.last_event = ev
-
-    def _stderr(self, run: Run) -> None:
-        for line in iter(run.proc.stderr.readline, b""):
-            run.stderr.append(line.decode(errors="replace"))
 
     def _wait(self, run: Run, readers: list[threading.Thread], out: list[bytes]) -> None:
         rc = run.proc.wait()
