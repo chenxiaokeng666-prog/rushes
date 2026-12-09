@@ -22,10 +22,11 @@ every webcam blur) and leaves the old background in the hair as a rim. Bokeh avo
    than the subject by more than `bokeh.keep_sharp` of the depth span (a microphone) stay sharp.
 4. **Blur.** Each frame's background (the frame outside the subject, the plate behind them) is blurred in linear light
    with anti-aliased disc kernels: one blur per layer radius, each pixel between the two radii around its own circle
-   of confusion. The largest disc's diameter is `bokeh.strength` x 2.5 % of the frame width. Spot highlights (a lamp,
-   a glint) bloom softly into discs; large bright areas (a window) are not lifted.
+   of confusion. The largest disc's diameter is `bokeh.strength` x 2.5 % of the frame width. No highlight is lifted
+   (a lift glowed along window bars on real footage), so a clipped window stays exactly as bright as it was.
 5. **Composite.** On the soft edge the camera saw `I = a F + (1 - a) B_old`; bokeh writes `I + (1 - a)(B_new - B_old)`
-   with `B_old` the clean background under the edge, which is `a F + (1 - a) B_new`: no rim of the old background,
+   with `B_old` the background under the edge (filled at full size from the pixels just outside it; alpha below
+   0.02 counts as background), which is `a F + (1 - a) B_new`: no rim of the old background,
    no division by alpha. Where alpha is 1 the frame is untouched.
 6. **Grain.** The camera's noise (robust temporal and spatial estimates on flat background, the smaller one) is added
    back where the blur removed it (`bokeh.grain`), seeded per source frame so a re-run is identical.
@@ -84,7 +85,7 @@ changed in the delivered piece).
 
 ## Speed
 
-Measured on the NASA interview (1080p, 60 frames, CPU, flat depth): about 1 s a frame in one process (two decode
+Measured on the NASA interview (1080p, CPU, flat depth, 30 frames): about 1 s a frame in one process (two decode
 passes, plate, blur at 960 px, full-size composite, YUV splice, and the decode that checks the subject), peak 2.6 GB.
 That is well over the DESIGN 13 budget (1.5x real time on CPU); speeding up the full-size composite is open work.
 `vda-small` on CPU adds the model (see the task report figures); on a GPU or a remote worker it is small.
