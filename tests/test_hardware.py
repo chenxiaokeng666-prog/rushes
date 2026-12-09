@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 
 from rushes import hardware
 from rushes.cli import main
+from rushes.engines import EngineError
 from rushes.profiles import load
 
 CPU_ONLY = {
@@ -145,6 +146,9 @@ def test_ort_session_disables_cpu_arena(monkeypatch, tmp_path):
         def __init__(self, path, sess_options=None, providers=None):
             seen.update(path=path, arena=sess_options.enable_cpu_mem_arena, providers=providers)
 
+        def get_providers(self):
+            return seen["providers"]
+
     fake = types.SimpleNamespace(
         SessionOptions=Opts,
         InferenceSession=Sess,
@@ -160,6 +164,52 @@ def test_ort_session_disables_cpu_arena(monkeypatch, tmp_path):
     assert (o.enable_mem_pattern, o.graph_optimization_level, o.inter_op_num_threads) == (False, "off", 1)
     assert o.intra_op_num_threads == 8 and o.enable_cpu_mem_arena is False
     assert seen["providers"] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+def _fake_ort(monkeypatch, available: list[str], active: list[str] | None):
+    """A fake onnxruntime whose sessions report ``active`` providers (None: whatever was requested)."""
+
+    class Opts:
+        enable_cpu_mem_arena = True
+
+    class Sess:
+        def __init__(self, path, sess_options=None, providers=None):
+            self.providers = list(providers or [])
+
+        def get_providers(self):
+            return list(active) if active is not None else self.providers
+
+    fake = types.SimpleNamespace(SessionOptions=Opts, InferenceSession=Sess, get_available_providers=lambda: available)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+
+
+def test_ort_session_silent_cpu_fallback_is_unavailable(monkeypatch, tmp_path):
+    # CUDA is listed but its libraries are missing: onnxruntime quietly builds a CPU session
+    _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], ["CPUExecutionProvider"])
+    with pytest.raises(EngineError) as e:
+        hardware.ort_session(tmp_path / "m.onnx", ["cuda"])
+    assert e.value.kind == "unavailable"
+    assert "CUDAExecutionProvider" in str(e.value)
+
+
+def test_ort_session_gpu_provider_missing_is_unavailable(monkeypatch, tmp_path):
+    _fake_ort(monkeypatch, ["CPUExecutionProvider"], None)
+    with pytest.raises(EngineError) as e:
+        hardware.ort_session(tmp_path / "m.onnx", ["cuda"])
+    assert e.value.kind == "unavailable"
+
+
+def test_ort_session_accepts_requested_provider_and_cpu(monkeypatch, tmp_path):
+    _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], None)
+    assert hardware.ort_session(tmp_path / "m.onnx", ["cuda"]).get_providers()[0] == "CUDAExecutionProvider"
+    assert hardware.ort_session(tmp_path / "m.onnx", ["cpu"]).get_providers() == ["CPUExecutionProvider"]
+    # a later provider of the same backend (MIGraphX failed, ROCm ran) is still the GPU the caller asked for
+    _fake_ort(
+        monkeypatch,
+        ["MIGraphXExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"],
+        ["ROCMExecutionProvider", "CPUExecutionProvider"],
+    )
+    assert hardware.ort_session(tmp_path / "m.onnx", ["rocm"]).get_providers()[0] == "ROCMExecutionProvider"
 
 
 @pytest.mark.skipif(importlib.util.find_spec("onnxruntime") is None, reason="needs the matte extra (onnxruntime)")
