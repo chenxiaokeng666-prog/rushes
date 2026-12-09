@@ -272,8 +272,8 @@ def test_property_output_is_sum_of_pieces(take):
     assert abs(pieces[-1]["out1"] - total) < 1e-4
     assert sum(p["f1"] - p["f0"] for p in pieces) == round(pieces[-1]["out1"] * 30.0)
     # captions stay in sync: every kept word maps into the output with its own duration, no removed word does
-    out = words_in_pieces(words, from_dicts(pieces))
     kept = [w for w in words if w["i"] not in removed]
+    out = words_in_pieces(kept, from_dicts(pieces))  # as captions.output_words does with the EDL's trimmed_words
     assert len(out) == len(kept)
     for (t0, t1, text), w in zip(out, kept):
         assert text == w["w"] and abs((t1 - t0) - (w["t1"] - w["t0"])) < 1e-4
@@ -393,3 +393,28 @@ def test_sample_take_keys_off_unchanged(sample_take, tmp_path, monkeypatch):
     edl = cut_mod.build_edl(ctx)
     monkeypatch.setattr(cut_mod, "word_trims", lambda *a, **k: ([], set(), "sidecar"))
     assert cut_mod.build_edl(ctx) == edl
+
+
+def test_output_words_leave_trimmed_words_out():
+    from rushes.stages.captions import output_words
+
+    words = words_of([("we", 0.5, 0.7), ("uh", 0.75, 0.8), ("go.", 1.4, 1.7)])
+    pieces = [{"src0": 0.3, "src1": 0.9, "out0": 0.0, "out1": 0.6, "f0": 0, "f1": 18}]  # the filler's span sits inside
+    assert [w[2] for w in output_words(words, pieces)] == ["We", "uh."]
+    assert [w[2] for w in output_words(words, pieces, {1})] == ["We."]
+
+
+@pytest.mark.slow
+def test_demo_take_precision_recall():
+    """Score a real run against the hand-labelled demo take. Set RUSHES_DISFLUENCY_WORK to the run's work folder
+    (the footage is not in the repository; see the fixture's ``about``)."""
+    import os
+
+    work = os.environ.get("RUSHES_DISFLUENCY_WORK")
+    if not work:
+        pytest.skip("RUSHES_DISFLUENCY_WORK not set")
+    labels = json.loads(FIXTURE.read_text())["labels"]
+    items = json.loads((Path(work) / "trims.json").read_text())["items"]
+    assert len(items) >= len(labels)  # every labelled event is a candidate
+    s = trims.score([t for t in items if t["action"] == "cut"], labels)
+    assert s["all"]["precision"] >= 0.9 and s["all"]["recall"] >= 0.9, s

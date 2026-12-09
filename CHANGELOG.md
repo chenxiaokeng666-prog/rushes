@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Word-level cuts (W1): `cut.fillers`, `cut.repeats`, `cut.false_starts` (`keep` | `remove`, default `keep`) remove fillers, immediate repeats and false starts inside kept sentences, rules first (`rushes.trims`), at the quietest point between words, with `min_trim`, `min_gap` and `min_piece` guarding against choppy joins. Every candidate is a review decision in `work/trims.json` (`rushes.trims/1`: anchor `trim:<rush>:<ms0>-<ms1>`, review-pack id, reason, words, action) and `edits.json` `keep_trims` vetoes one. `transcribe.verbatim` primes the recogniser with a disfluent prompt; `transcribe.align = ctc` force-aligns words (wav2vec2-base-960h ONNX, model `wav2vec2-base-960h-onnx`, extra `rushes[align]`). Captions leave cut words out (EDL `trimmed_words`). The README demo take: 52.3 s -> 44.5 s, 12 of 13 labelled disfluencies cut.
 - Progress events (`rushes.event/1`, `rushes.events`): `rushes run` emits run_start, per stage start / progress (fraction, piece, frames, fps, ETA) / preview / gate and exactly one done (cache hit, miss or skip) or error, then run_end, to `work/events.ndjson` on every run and, with `--events -|fd:N|PATH`, to stdout (envelope as the last line, compact), a file descriptor or a file. Schema in `src/rushes/data/schema/event.schema.json` and `rushes contract --json` (`events`); stages report through `ctx.events`; docs in `docs/reference/events.md`.
 
 ## [0.2.0] - 2026-12-09

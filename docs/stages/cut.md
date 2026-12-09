@@ -46,6 +46,13 @@ Alternatives:
 | `cut.fade_ms` | `30` | Audio fade at every cut, in ms. Applied by `audio`. |
 | `cut.silence_db` | `-35.0` | `silence` and `auto-editor` engines: level (dBFS) below which audio counts as silence. |
 | `cut.max_cuts_per_min` | `12.0` | Warn when there are more jump cuts per minute than this. |
+| `cut.fillers` | `"keep"` | `remove`: cut filler sounds (uh, um, er; per language) inside kept sentences. `keep`: list them in `work/trims.json` only. |
+| `cut.repeats` | `"keep"` | Immediate repeats ("the the"): `keep` or `remove`. |
+| `cut.false_starts` | `"keep"` | An abandoned phrase restarted ("if you are, if you have"): `keep` or `remove`. |
+| `cut.filler_words` | `[]` | Extra words that count as fillers for this speaker (the built-in lists hold sounds only). |
+| `cut.max_false_start_words` | `5` | Longest abandoned run (words) that counts as a false start. |
+| `cut.min_trim` | `0.12` | A word-level removal shorter than this (s) stays. |
+| `cut.min_gap` | `0.2` | Quiet (s) left at a word-level join when there is room, half on each side. |
 | `plan.chapter_min_gap` | `10.0` | Chapters closer than this are dropped. |
 | `plan.min_chapters` | `3` | Fewer chapters than this are dropped entirely, with a warning. |
 | `render.export_timeline` | `true` | Also write an editable timeline next to the master. |
@@ -54,9 +61,50 @@ Alternatives:
 
 - Input: `work/ingest.json`, `work/words.json`, `work/sentences.json`, `work/flags.json`, `work/plan.json`, `edits.json` in the take folder.
 - `work/edl.json` (`rushes.edl/2`, schema in `src/rushes/data/schema/artifacts/edl.json`): `pieces` (`rush`, source start and end, output start and end, output-rate frame indices `f0`/`f1` whose differences sum exactly to the runtime in frames, sentence ids), `out_fps`, `runtime`, `cut_sentences`, `kept_sentences`, `chapters` (with output-time `t`), `warnings`, `reject`.
+- `work/trims.json` (`rushes.trims/1`): every word-level trim candidate (see above). `edl.json` gains `trimmed_words` (word indices) when a trim is cut.
 - `out/timeline.otio` when OpenTimelineIO is installed, otherwise `out/timeline.edl`.
 
 Which sentences are cut: those flagged by `retakes` (retake, filler, editor, fragment, false start, tangent, aside), plus `cut` ids from `edits.json`, plus sentences `scan` asked to drop, minus `keep` ids from `edits.json`.
+
+## Word-level trims: fillers, repeats, false starts
+
+Rules first and deterministic (`src/rushes/trims.py`):
+
+- **Fillers:** filler sounds per language (en, de, fr, es, it, pt, nl), plus `cut.filler_words`. A run of fillers is one trim.
+- **Repeats:** the same word or phrase twice in a row ("the the"), except grammatical doubles ("had had", "is is").
+- **False starts:** a run of at most `cut.max_false_start_words` words that the speaker restarts with the same 1-3
+  words, ending on a break (a comma or dash, a 0.15 s pause or a filler). With one restarted word the run is at most
+  two words ("it's the, it's basically"), so "it's cold and it's wet" is never touched.
+
+Trims are found only inside sentences the cut keeps. They are cut only on aligned (or sidecar) word times
+(`transcribe.align`): whisper's own times can be a second off. The cut points are not the word times (aligned times
+mark letter onsets): each is the quietest 10 ms frame between the kept word and the removed sound, found in the voice
+envelope, nearest the kept speech, with `min_gap` of quiet left when there is room and the pause under `max_pause`.
+Touching trims are one removal. A kept stretch between removals shorter than `min_piece` keeps the later removal
+(`why: min_piece`), so the edit never stutters. The audio stage fades every join (`fade_ms`, 30 ms) and the render
+extracts each piece and concatenates them losslessly, as for any cut. Captions leave the removed words out
+(`trimmed_words` in the EDL).
+
+**Every trim is a review decision.** `work/trims.json` (`rushes.trims/1`) lists every candidate, cut or not:
+
+| Field | Meaning |
+|---|---|
+| `anchor` | `trim:<rush>:<ms0>-<ms1>`: the removed words' take time, integer milliseconds (review-pack rounding) |
+| `id` | the review pack's id: `trim:` + 7 hex digits of SHA-256 over `[rush, ms0, ms1]` |
+| `reason` | `filler`, `repeat` or `false_start` |
+| `words`, `w0`, `w1`, `t0`, `t1` | the removed words and their indices and times |
+| `action`, `why` | `cut`, or `keep` with `veto`, `profile`, `min_trim`, `min_piece`, `tight` or `unaligned` |
+| `cut0`, `cut1` | the source span actually removed (cut only) |
+
+Keep one (veto) in `edits.json` by its anchor or id; only the cut and later stages re-run:
+
+```json
+{"schema": "rushes.edits/2", "keep_trims": ["trim:main:3120-3160"]}
+```
+
+On the README demo take (NASA GSFC interview, 52.3 s; hand-labelled fixture in
+`tests/fixtures/disfluency/`): 13 candidates, every labelled filler and false start; 12 cut (one filler kept by
+`min_piece`), precision 1.0, recall 0.92; 52.3 s -> 44.5 s; no click at any of the 11 joins.
 
 ## GPU and hardware
 
@@ -69,6 +117,12 @@ rushes run <take> --profile talking-head --only cut
 rushes run <take> --profile talking-head --set cut.max_pause=0.5 --only cut
 rushes run <take> --profile talking-head --set cut.engine=silence --set cut.silence_db=-38 --only cut
 rushes run <take> --profile talking-head --set cut.engine=auto-editor --only cut
+```
+
+Remove fillers and false starts inside sentences:
+
+```
+rushes run <take> --profile talking-head --set cut.fillers=remove --set cut.false_starts=remove --set cut.repeats=remove
 ```
 
 Override single decisions in `edits.json` in the take folder, using sentence ids from `work/transcript.txt`:

@@ -91,10 +91,11 @@ def loudnorm_2pass(src: Path, dst: Path, I: float, TP: float, pre: str = "") -> 
     return m
 
 
-def _words_out(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
+def _words_out(ctx: Ctx, pieces: list[dict], trimmed: set[int] | frozenset[int] = frozenset()) -> list[tuple[float, float]]:
     if not ctx.w("words.json").exists():
         return []
-    return [(t0, t1) for t0, t1, _w in words_in_pieces(read_artifact(ctx.w("words.json"), "words"), from_dicts(pieces))]
+    words = [w for k, w in enumerate(read_artifact(ctx.w("words.json"), "words")) if int(w.get("i", k)) not in trimmed]
+    return [(t0, t1) for t0, t1, _w in words_in_pieces(words, from_dicts(pieces))]
 
 
 _MAX_LAG = 8192  # samples: the most latency a denoiser may add
@@ -190,7 +191,7 @@ def audio(ctx: Ctx) -> None:
     edl = read_artifact(ctx.w("edl.json"), "edl")
     edit = ctx.w("voice_edit.wav")
     splice(ctx.w("voice.wav"), edl["pieces"], int(ctx.p("cut.fade_ms", 30)), edit)
-    words = _words_out(ctx, edl["pieces"])
+    words = _words_out(ctx, edl["pieces"], set(edl.get("trimmed_words") or []))
     if A.get("chain", "simple") == "voice":
         return _voice(ctx, A, edit, words)
     before = measure(edit, words)

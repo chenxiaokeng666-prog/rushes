@@ -37,6 +37,8 @@ Whisper models tend to drop fillers and repeats, so filler handling does not rel
 | `transcribe.whisper_cpp_model` | `""` | Path to a ggml model for whisper.cpp. The environment variable `RUSHES_WHISPER_MODEL` overrides it. |
 | `transcribe.language` | `"en"` | Spoken language code, or `auto`. |
 | `transcribe.sentence_gap` | `1.6` | A pause longer than this (seconds) also ends a sentence once it has 4 or more words. |
+| `transcribe.verbatim` | `"auto"` | `on`: prime the recogniser with a disfluent prompt so it writes fillers ("uh", "um") down instead of dropping them and stretching the next word over them. `auto`: on when `cut.fillers`, `cut.repeats` or `cut.false_starts` is `remove`. `off`. |
+| `transcribe.align` | `"auto"` | `ctc`: force-align the words on the audio (wav2vec2-base-960h, Apache-2.0, on onnxruntime; English), 20 ms word onsets. `none`: the recogniser's times. `auto`: `ctc` when word-level trims are on and the model is fetched. |
 | `hardware.accel` | `"auto"` | Used to pick the faster-whisper device. |
 | `lint.proper` | `{}` | Spelling fixes applied to words: lower-case word to correct form. |
 
@@ -48,11 +50,26 @@ Environment: `RUSHES_WHISPER_BIN` (path to `whisper-cli`), `RUSHES_WHISPER_MODEL
 - `work/words.json`: `{schema, words: [{i, w, t0, t1}]}`.
 - `work/sentences.json`: `{schema, sentences: [{id, w0, w1, t0, t1, text}]}`.
 - `work/transcript.txt`: one line per sentence, `[id] start-end text`. Use this to read sentence ids for `edits.json`.
-- `work/transcribe.json`: engine used and counts. `work/voice16.wav` is the 16 kHz copy fed to the engine.
+- `work/transcribe.json`: engine used, counts, `timing` (`aligned`, `asr`, `sidecar`, `none`) and `verbatim`. Aligned words keep the recogniser's times in `asr_t0`/`asr_t1`. `work/voice16.wav` is the 16 kHz copy fed to the engine.
 
 Sidecar formats: JSON as `[{"w", "t0", "t1"}]` or `{"words": [...]}`; SRT and VTT cue text is spread evenly across the cue, so word timing from those is approximate.
 
 If no engine is available the stage writes an empty transcript and logs a warning. Word-based stages then fall back to silence detection.
+
+## Verbatim words and aligned times (word-level cuts)
+
+Whisper drops most fillers and stretches the neighbouring words over them; on the README demo take (52.3 s, 11
+fillers, 2 false starts) whisper.cpp large-v3-turbo wrote 0 fillers and drifted up to 1.4 s from the audio. With
+`transcribe.verbatim` it wrote all 11, and the CTC alignment put every word back on its onset. Both are what
+`cut.fillers = "remove"` needs, so both switch on with it (`auto`). Alignment needs the model and onnxruntime:
+
+```
+pip install "rushes[align]"
+rushes models fetch wav2vec2-base-960h-onnx      # 378 MB, Apache-2.0
+```
+
+Without them the transcript keeps the recogniser's times, `cut` lists the trims and keeps them (`why: unaligned`).
+Only English has an alignment model so far. Five seconds of CPU per minute of speech.
 
 ## GPU and hardware
 

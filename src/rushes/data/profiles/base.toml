@@ -80,7 +80,7 @@ false_starts = "keep"
 filler_words = []
 max_false_start_words = 5
 min_trim = 0.12
-min_gap = 0.12
+min_gap = 0.2
 
 [scan]
 enabled = true

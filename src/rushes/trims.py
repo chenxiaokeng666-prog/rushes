@@ -36,8 +36,8 @@ _LEX = {
 _DOUBLES = {"en": {"had", "that", "is", "very", "really", "so", "no", "yes", "bye", "ha", "now", "many", "far", "long", "well"}}
 _BREAK = re.compile(r"[,;:\-–—…]$|\.\.\.$")
 BREAK_PAUSE = 0.15  # s: a pause this long before a restart counts as a break
-TAIL = 0.06  # s kept after a kept word's last letter onset (CTC spike), at least
-EDGE = 0.045  # s between a removed word and the cut point (> one frame at 24 fps, so snapping never re-includes it)
+TAIL = 0.08  # s kept after a kept word's last letter onset (CTC spike), at least
+HEAD = 0.03  # s kept before a kept word's first letter onset, at least
 
 
 def norm(w: str) -> str:
@@ -216,34 +216,46 @@ def refine(
     env: np.ndarray,
     hop: float,
     *,
-    min_gap: float = 0.12,
+    min_gap: float = 0.2,
     max_pause: float = 0.75,
     min_trim: float = 0.12,
 ) -> None:
-    """Set ``cut0``/``cut1`` of every active trim: the quietest envelope frame between the kept word before and the
-    first removed word (and between the last removed word and the kept word after). At least ``min_gap / 2`` (and
-    ``TAIL``) of quiet stays on each side, the quiet left at the join stays under ``max_pause`` when it can, and a
-    removed word is never within ``EDGE`` of a cut. Touching trims are one removal and share their cut points."""
+    """Set ``cut0``/``cut1`` of every active trim (touching trims are one removal and share them).
+
+    Between the kept word before and the kept word after, everything is removed speech or pause. Aligned times mark
+    letter onsets and the aligner squeezes fillers next to their neighbours, so the removed *sound* is found in the
+    envelope instead: ``cut0`` is the quietest frame between the kept word's end (plus ``TAIL``) and the first loud
+    frame of the stretch, ``cut1`` the quietest between its last loud frame and the next kept word's onset (less
+    ``HEAD``); among frames within 1 dB of the quietest, the one nearest the kept speech. When there is room,
+    ``min_gap / 2`` of quiet stays on each side of the join and the pause left stays under ``max_pause``. No room:
+    ``why: tight``; a removal shorter than ``min_trim``: ``why: min_trim``. The words a removal takes out are listed in
+    the EDL (``trimmed_words``), so captions never show them whatever their aligned times say."""
+    loud = _loud_level(env)
+    end = len(env) * hop
     for g in _groups(found):
         w0, w1 = g[0]["w0"], g[-1]["w1"]
         first, last = words[w0], words[w1]
         prev = words[w0 - 1] if w0 > 0 else None
         nxt = words[w1 + 1] if w1 + 1 < len(words) else None
-        side = max(min_gap / 2, TAIL)
-        lo_a = prev["t1"] + side if prev else max(0.0, first["t0"] - 0.5)
-        hi_a = first["t0"] - EDGE
-        lo_b = last["t1"] + EDGE
-        hi_b = nxt["t0"] - side if nxt else last["t1"] + 0.5
-        if prev and lo_a <= min(hi_a, prev["t1"] + max_pause / 2):
-            hi_a = min(hi_a, prev["t1"] + max_pause / 2)
-        if nxt and max(lo_b, nxt["t0"] - max_pause / 2) <= hi_b:
-            lo_b = max(lo_b, nxt["t0"] - max_pause / 2)
+        lo = prev["t1"] + TAIL if prev else max(0.0, first["t0"] - 0.5)
+        hi = nxt["t0"] - HEAD if nxt else min(end, last["t1"] + 0.5)
         why = None
-        if hi_a < lo_a or hi_b < lo_b:
+        if hi - lo < min_trim:
             why = "tight"
         else:
-            c0 = _quietest(env, hop, lo_a, hi_a, prefer_late=False)
-            c1 = _quietest(env, hop, lo_b, hi_b, prefer_late=True)
+            i0, i1 = max(0, math.ceil(lo / hop)), min(len(env) - 1, math.floor(hi / hop))
+            hot = np.flatnonzero(env[i0 : i1 + 1] > loud) if i1 >= i0 else np.array([], dtype=int)
+            a_end = (i0 + hot[0]) * hop if len(hot) else (lo + hi) / 2
+            b_start = (i0 + hot[-1] + 1) * hop if len(hot) else (lo + hi) / 2
+            a_end, b_start = max(lo, min(a_end, hi)), min(hi, max(b_start, lo))
+            if prev:
+                lo = max(lo, min(prev["t1"] + min_gap / 2, a_end))
+                a_end = max(lo, min(a_end, prev["t1"] + max_pause / 2))
+            if nxt:
+                hi = min(hi, max(nxt["t0"] - min_gap / 2, b_start))
+                b_start = min(hi, max(b_start, nxt["t0"] - max_pause / 2))
+            c0 = _quietest(env, hop, lo, a_end, prefer_late=False)
+            c1 = _quietest(env, hop, b_start, hi, prefer_late=True)
             if c1 - c0 < min_trim:
                 why = "min_trim"
         for t in g:
@@ -252,6 +264,14 @@ def refine(
                 t.pop("cut0", None), t.pop("cut1", None)
             else:
                 t["cut0"], t["cut1"] = c0, c1
+
+
+def _loud_level(env: np.ndarray) -> float:
+    """dB above which a frame counts as sound: 40 % of the way from the take's noise floor to its speech level."""
+    if not len(env):
+        return 0.0
+    floor, speech = float(np.percentile(env, 10)), float(np.percentile(env, 90))
+    return floor + 0.4 * (speech - floor)
 
 
 def subtract(pieces: list[dict], spans: list[tuple[float, float]]) -> list[dict]:

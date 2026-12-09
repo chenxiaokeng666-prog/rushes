@@ -331,7 +331,7 @@ def word_trims(
         words,
         env,
         0.01,
-        min_gap=float(ctx.p("cut.min_gap", 0.12)),
+        min_gap=float(ctx.p("cut.min_gap", 0.2)),
         max_pause=E["max_pause"],
         min_trim=float(ctx.p("cut.min_trim", 0.12)),
     )
@@ -419,6 +419,8 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         "reject": rej,
         "warnings": warn,
     }
+    if removed:
+        edl["trimmed_words"] = sorted(removed)  # word-level trims (work/trims.json): captions leave these words out
     write_artifact(ctx.w("edl.json"), "edl", edl)
     write_trims(ctx, found, timing)
     if ctx.p("render.export_timeline", True):

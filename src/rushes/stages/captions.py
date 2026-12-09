@@ -30,8 +30,10 @@ def bare(w: str) -> str:
     return re.sub(r"[^\w']", "", w).lower()
 
 
-def output_words(words: list[dict], pieces: list[dict]) -> list[list]:
-    """[[t0, t1, text]] in output time for every word at least half inside kept pieces (timeline.words_in_pieces)."""
+def output_words(words: list[dict], pieces: list[dict], trimmed: set[int] | frozenset[int] = frozenset()) -> list[list]:
+    """[[t0, t1, text]] in output time for every word at least half inside kept pieces (timeline.words_in_pieces),
+    except the words a word-level trim removed (the EDL's ``trimmed_words``)."""
+    words = [w for k, w in enumerate(words) if int(w.get("i", k)) not in trimmed] if trimmed else words
     ow = [[round(t0, 3), round(t1, 3), w] for t0, t1, w in words_in_pieces(words, from_dicts(pieces))]
     for i, w in enumerate(ow[:-1]):  # a word before a long break (cut tail) closes the sentence
         if ow[i + 1][0] - w[1] > 1.0 and not re.search(r"[.?!,;:]$", w[2]) and ow[i + 1][2][:1].isupper():
@@ -261,7 +263,7 @@ def captions(ctx: Ctx) -> None:
     """Output-time words, readable chunks, styled ASS for burn-in (placed clear of faces and overlays), SRT/VTT tracks and a lint report."""
     edl = read_artifact(ctx.w("edl.json"), "edl")
     words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
-    ow = output_words(words, edl["pieces"])
+    ow = output_words(words, edl["pieces"], set(edl.get("trimmed_words") or []))
     write_artifact(ctx.w("words_out.json"), "words_out", ow)
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
     cfg = caption_cfg(ctx, W, H)
