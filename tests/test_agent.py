@@ -146,40 +146,12 @@ def test_unknown_tool_and_bad_args_are_usage():
 
 
 # --------------------------------------------------------------------------------------- set allowlist, confinement
-_FORBIDDEN_SECTIONS = {"llm", "hardware", "publish", "plugins", "cache", "ingest", "stages", "scan", "qa", "lint", "brand"}
-# free text that only ends up in the video, its metadata or a word match (reviewed one by one)
-_TEXT_KEYS = {
-    "package.title",
-    "package.tags",
-    "package.hashtags",
-    "thumbnails.text",
-    "retakes.filler_words",
-}
-
-
-def test_agent_set_keys_are_reviewed_creative_keys():
-    import re
-
+def test_agent_set_keys_are_the_shared_reviewed_list():
+    """One list: the agent tools use rushes.setkeys (its schema review lives in tests/test_setkeys.py)."""
     from rushes.agent.tools import AGENT_SET_KEYS
-    from rushes.schema import SPEC
+    from rushes.setkeys import SAFE_SET_KEYS
 
-    assert len(AGENT_SET_KEYS) > 50
-    for key in AGENT_SET_KEYS:
-        sec, _, name = key.partition(".")
-        assert sec in SPEC and name in SPEC[sec], f"{key} is not a profile key"
-        typ, desc, extra = SPEC[sec][name]
-        assert sec not in _FORBIDDEN_SECTIONS, key
-        assert not name.endswith("_env") and "env" not in name.split("_"), key
-        assert typ != "object", key  # objects can hide paths and URLs (graphics.links, lower_third)
-        free = (typ == "string" and "enum" not in extra) or (
-            typ == "array" and extra.get("items", {}).get("type") == "string" and "enum" not in extra.get("items", {})
-        )
-        if free:
-            assert key in _TEXT_KEYS, f"{key}: free text must be reviewed"
-            for word in ("path", "url", "environment", "glob", "template", "ffmpeg", "file"):
-                assert not re.search(r"\b" + word, desc.lower()), (key, word)
-        elif typ == "array":
-            assert extra.get("items", {}).get("type") in ("number", "array"), key
+    assert AGENT_SET_KEYS is SAFE_SET_KEYS
 
 
 @pytest.mark.parametrize(

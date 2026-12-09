@@ -37,7 +37,8 @@ deliberately not a tool: it is the human's gate before the final render, and an 
 An agent's arguments can come from text it read (a transcript, an earlier tool result), so the tools treat them as
 untrusted and are narrower than the CLI. Every refusal is a `usage` envelope, and nothing starts before the checks pass.
 
-- **`set` is an allowlist** (`AGENT_SET_KEYS` in `rushes/agent/tools.py`): creative and quality keys only, such as cut
+- **`set` is an allowlist** (`SAFE_SET_KEYS` in `rushes/setkeys.py`, the one list shared with `edits.json` and
+  `rushes serve`): creative and quality keys only, such as cut
   timing, captions, retakes, chapters, picture layout, audio levels and the voice chain, matte, skin and bokeh, camera
   overlay, graphics options, render size, shorts, thumbnail count and text, and the title and tags. Values must be
   finite (no `nan` or `inf`). Never `llm.*`
@@ -53,13 +54,24 @@ untrusted and are narrower than the CLI. Every refusal is a `usage` envelope, an
   `RUSHES_PROFILE_SEARCH=builtin,user`, so names resolve only in the built-in profiles and your own
   `~/.config/rushes/profiles`, never in `./profiles`, a take folder or `RUSHES_PROFILE_PATH`. It also sets
   `RUSHES_AGENT_GUARD=1`: any profile layer that is not built in (your config profiles, their `extends` chain, a
-  hardware preset) may not set `llm.*`, `publish.*`, `hardware.remote*` or any `*_env` key during an agent session;
-  such a profile fails with `profile_invalid`. Other keys in your own profiles (brand, ingest globs, intro, music)
-  stay usable, because they only read local files into the video.
+  hardware preset) may not set `llm.*`, `hardware.remote*` (except `hardware.remote = "off"`, which keeps work on
+  this machine) or any `*_env` key during an agent session; such a profile fails with `profile_invalid`. A relative
+  `extends` in such a profile resolves against that profile's own folder, never the working folder, and must stay
+  inside the built-in or user profile folders. Other keys in your own profiles (brand, ingest globs, intro, music,
+  `publish.*`, which only the `rushes publish` command reads and no agent tool runs) stay usable, because they only
+  read local files into the video.
+- **`plugins.allow` in your own profile runs programs.** An engine id you list there makes Rushes start the matching
+  `rushes-engine-<name>` executable from your `PATH`, during an agent session too. Those are programs you installed
+  and opted in to; the agent cannot add to the list (`plugins.*` is not in the `set` allowlist), but a tool call that
+  reaches the stage starts them. Plugins run in their own session; a cancelled or timed-out call SIGKILLs each live
+  plugin's process group, and on Linux a plugin also dies with the tool child that started it (`PR_SET_PDEATHSIG`).
+- **Media stays in the take.** During an agent session the ingest stage refuses a media file in the take folder whose
+  resolved path is outside it (a symlink out), with `usage` and a fix.
 - **Processes are bounded.** Each tool child runs in its own process group with a timeout
   (`RUSHES_AGENT_TOOL_TIMEOUT` seconds, default 7200). On timeout, on a cancelled call or when the server exits or
   gets SIGTERM, the group gets SIGTERM, then SIGKILL once the leader has exited or after a 4 s grace, whichever comes
-  first, so ffmpeg and grandchildren that ignore SIGTERM go too. The server's 4 s window fits inside the agent
+  first, so ffmpeg and grandchildren that ignore SIGTERM go too. After a normal exit the group gets SIGKILL as well,
+  so nothing the command left running in the background outlives the call. The server's 4 s window fits inside the agent
   adapter's 10 s grace. If `rushes mcp` itself is SIGKILLed, on Linux each tool child has armed `PR_SET_PDEATHSIG`
   and takes its whole group down; on macOS and Windows such a child runs until its command ends. Tool children write
   their logs to the MCP server's stderr, which the agent program keeps in its own log.

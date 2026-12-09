@@ -10,7 +10,8 @@ stdio channel.
 The tools are narrower than the CLI, because an agent's arguments can come from text it read (a transcript, a tool
 result) and so must be treated as untrusted:
 
-- ``--set`` takes only the keys in ``AGENT_SET_KEYS``, a reviewed allowlist of creative and quality keys. Never
+- ``--set`` takes only the keys in ``AGENT_SET_KEYS`` (``rushes.setkeys.SAFE_SET_KEYS``), a reviewed allowlist of
+  creative and quality keys. Never
   ``llm.*`` (an endpoint plus ``api_key_env`` would send a credential anywhere), ``hardware.*``, ``publish.*``,
   ``plugins.*``, safety gates (``scan.*``, ``qa.*``, ``lint.*``, ``stages.skip``) or any key whose value is a path,
   URL, glob, template name, raw ffmpeg argument or environment variable name.
@@ -39,122 +40,15 @@ from typing import Any, Callable
 import jsonschema
 
 from ..contract import RushesError, envelope
+from ..setkeys import SAFE_SET_KEYS
 from . import procs
 
 DEFAULT_TOOL_TIMEOUT_S = 7200.0
 
-# The only profile keys an agent may override with `set`. Reviewed by hand: creative and quality choices whose values
-# are numbers, booleans, enums or plain text that stays in the video. Adding a key needs the same review (a test
-# checks each one exists in the schema and is not path, URL, glob or environment typed).
-AGENT_SET_KEYS: frozenset[str] = frozenset(
-    {
-        # transcript sentence building and retakes
-        "transcribe.sentence_gap",
-        "retakes.enabled",
-        "retakes.min_shared_words",
-        "retakes.filler_words",
-        "retakes.cut_fragments",
-        # chapters
-        "plan.chapters",
-        "plan.chapter_every",
-        "plan.chapter_min_gap",
-        "plan.min_chapters",
-        # cut
-        "cut.engine",
-        "cut.max_pause",
-        "cut.pre_roll",
-        "cut.post_roll",
-        "cut.min_piece",
-        "cut.fade_ms",
-        "cut.silence_db",
-        "cut.max_cuts_per_min",
-        # picture
-        "picture.layout",
-        "picture.pip_corner",
-        "picture.pip_size",
-        "picture.pip_margin",
-        "picture.fit",
-        "picture.denoise",
-        # audio levels and the voice chain
-        "audio.target_lufs",
-        "audio.true_peak",
-        "audio.highpass",
-        "audio.denoise",
-        "audio.compress",
-        "audio.deess",
-        "audio.music_duck_db",
-        "audio.chain",
-        "audio.eq",
-        "audio.deplosive",
-        "audio.expander",
-        "audio.deesser",
-        "audio.duck_db",
-        "audio.duck_attack",
-        "audio.duck_release",
-        # matte, skin, bokeh
-        "matte.enabled",
-        "skin.enabled",
-        "skin.strength",
-        "skin.redness",
-        "skin.protect_beard",
-        "bokeh.enabled",
-        "bokeh.strength",
-        "bokeh.keep_sharp",
-        "bokeh.grain",
-        "bokeh.face_sharpen",
-        # graphics options
-        "graphics.enabled",
-        "graphics.link_cards",
-        "graphics.chapter_cards",
-        "graphics.min_gap",
-        "graphics.hold",
-        # camera overlay
-        "camoverlay.enabled",
-        "camoverlay.style",
-        "camoverlay.size",
-        "camoverlay.margin",
-        "camoverlay.face_share",
-        "camoverlay.busy",
-        "camoverlay.calm_ratio",
-        "camoverlay.min_dwell",
-        "camoverlay.hide_busy",
-        "camoverlay.morph_s",
-        "camoverlay.shadow",
-        # captions
-        "captions.burn",
-        "captions.style",
-        "captions.max_chars",
-        "captions.lines",
-        "captions.size",
-        "captions.position",
-        "captions.outline",
-        "captions.srt",
-        "captions.vtt",
-        "captions.max_cps",
-        "captions.place",
-        "captions.candidates",
-        "captions.busy",
-        "captions.halo_above",
-        # render size and the working files
-        "render.width",
-        "render.height",
-        "render.fps",
-        "render.export_timeline",
-        "render.mezzanine",
-        "render.keep_mezzanine",
-        # package text, thumbnails, shorts
-        "package.title",
-        "package.tags",
-        "package.hashtags",
-        "thumbnails.count",
-        "thumbnails.text",
-        "thumbnails.max_words",
-        "shorts.count",
-        "shorts.min_s",
-        "shorts.max_s",
-        "shorts.fit",
-    }
-)
+# The only profile keys an agent may override with `set`: the one reviewed allowlist shared with edits.json and
+# `rushes serve` (rushes.setkeys, checked against the schema by tests/test_setkeys.py).
+AGENT_SET_KEYS: frozenset[str] = SAFE_SET_KEYS
+
 _BARE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")  # fullmatch: a profile or preset name (no /, no ., no newline)
 
 _PATH = {"type": "string", "minLength": 1, "pattern": "^[^-]"}  # never an option in disguise
@@ -350,7 +244,7 @@ def _check_set(items: list[str]) -> None:
         if key not in AGENT_SET_KEYS:
             raise _refuse(
                 f"set {key!r} is not allowed for agent tools",
-                fix="agents may set only creative and quality keys (rushes.agent.tools.AGENT_SET_KEYS); "
+                fix="agents may set only creative and quality keys (rushes.setkeys.SAFE_SET_KEYS); "
                 "other keys belong in a profile the user writes",
             )
         try:  # parsed the way the profile loader parses it
