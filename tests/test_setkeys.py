@@ -1,0 +1,43 @@
+"""The shared set-key allowlist (rushes.setkeys): every key is a reviewed, schema-backed creative or quality key."""
+
+import re
+
+import pytest
+
+_FORBIDDEN_SECTIONS = {"llm", "hardware", "publish", "plugins", "cache", "ingest", "stages", "scan", "qa", "lint", "brand"}
+# free text that only ends up in the video, its metadata or a word match (reviewed one by one)
+_TEXT_KEYS = {"package.title", "package.tags", "package.hashtags", "thumbnails.text", "retakes.filler_words"}
+
+
+def test_safe_set_keys_are_reviewed_creative_keys():
+    from rushes.schema import SPEC
+    from rushes.setkeys import SAFE_SET_KEYS
+
+    assert len(SAFE_SET_KEYS) > 50
+    for key in SAFE_SET_KEYS:
+        sec, _, name = key.partition(".")
+        assert sec in SPEC and name in SPEC[sec], f"{key} is not a profile key"
+        typ, desc, extra = SPEC[sec][name]
+        assert sec not in _FORBIDDEN_SECTIONS, key
+        assert not name.endswith("_env") and "env" not in name.split("_"), key
+        assert typ != "object", key  # objects can hide paths and URLs (graphics.links, lower_third)
+        free = (typ == "string" and "enum" not in extra) or (
+            typ == "array" and extra.get("items", {}).get("type") == "string" and "enum" not in extra.get("items", {})
+        )
+        if free:
+            assert key in _TEXT_KEYS, f"{key}: free text must be reviewed"
+            for word in ("path", "url", "environment", "glob", "template", "ffmpeg", "file"):
+                assert not re.search(r"\b" + word, desc.lower()), (key, word)
+        elif typ == "array":
+            assert extra.get("items", {}).get("type") in ("number", "array"), key
+
+
+@pytest.mark.parametrize(
+    "key", ["llm.provider", "llm.base_url", "llm.api_key_env", "hardware.accel", "hardware.remote", "publish.privacy",
+            "plugins.allow", "picture.lut", "audio.music", "render.intro", "ingest.main", "scan.enabled", "qa.max_pause",
+            "stages.skip", "graphics.links", "picture.eq", "transcribe.whisper_cpp_model", "retakes.editor_phrases"]
+)  # fmt: skip
+def test_dangerous_keys_are_not_safe(key):
+    from rushes.setkeys import is_safe_set_key
+
+    assert not is_safe_set_key(key)

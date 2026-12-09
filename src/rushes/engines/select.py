@@ -11,6 +11,7 @@ engine's own params schema checks ``<family>.params`` (``profile_invalid`` on a 
 from __future__ import annotations
 
 import difflib
+import shutil
 from typing import TYPE_CHECKING
 
 import jsonschema
@@ -41,10 +42,27 @@ def probed_backends(engine: Engine, accel: str = "auto") -> tuple[str, ...]:
     return tuple([b for b in ok if b != "cpu"] + [b for b in ok if b == "cpu"])
 
 
+def _refuse_installed_plugin(family: str, choice: str, allow: set[str], engines: dict, stage: str | None) -> None:
+    """``<family>.engine`` names an installed plugin (``rushes-engine-<name>`` on PATH) the profile did not opt in to:
+    ``licence_blocked``. The plugin is never started, so its manifest is not read."""
+    if choice == "auto" or choice in engines or f"{family}/{choice}" in engines:
+        return
+    eid = choice if "/" in choice else f"{family}/{choice}"
+    exe = f"rushes-engine-{eid.split('/')[-1]}"
+    if eid not in allow and shutil.which(exe):
+        raise RushesError(
+            "licence_blocked",
+            f"{family}.engine = {choice!r} is an installed plugin engine that is not opted in",
+            fix=f'read its licence ({exe} --licence), then add plugins.allow = ["{eid}"] to the profile',
+            stage=stage,
+        )
+
+
 def _resolve(port: Port, choice: str, allow: set[str], accel: str, stage: str | None, caps: dict | None = None):  # noqa: ANN202
     """The one resolver: (engine, probed backends) for a family, or a RushesError saying why not."""
     family = port.family
     engines = port.engines()
+    _refuse_installed_plugin(family, choice, allow, engines, stage)
     if not engines:
         raise EngineError(
             "unavailable",

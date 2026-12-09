@@ -448,6 +448,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         seconds=args.seconds,
         backends=args.backend or None,
         remote="off" if args.no_remote else "auto",
+        seed_mask=Path(args.seed_mask) if args.seed_mask else None,
     )
     if args.sheet:
         crops = {}
@@ -811,6 +812,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--start", type=float, default=0.0, help="first second of the sub-range (default 0)")
     p.add_argument("--seconds", type=float, help="length of the sub-range (default: to the end)")
     p.add_argument("--out", help="output folder for bench-<stage>.json and the alphas (default ./bench-out)")
+    p.add_argument("--seed-mask", help="first-frame subject mask (greyscale image) for engines that take one")
     p.add_argument("--sheet", help="also write a labelled side-by-side JPEG of crops from one frame")
     p.add_argument("--frame", type=int, help="sheet: source frame index (default: the middle of the range)")
     p.add_argument("--crop", action="append", help="sheet: name=x,y,w,h as fractions of the frame (repeatable)")
