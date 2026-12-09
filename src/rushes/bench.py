@@ -59,7 +59,14 @@ FIELDS = ("frames", "wall_s", "fps", "rtf", "peak_rss_gb", "stability", "halo", 
 
 
 def _engine(family: str, name: str) -> Engine:
+    """A registered engine by id or short name; a plugin (``rushes-engine-<name>`` on PATH) named on the bench command
+    line is loaded here: naming it is the opt-in, as ``plugins.allow`` is for a run."""
     engines = port(family).engines()
+    if name not in engines and f"{family}/{name}" not in engines:
+        from .engines.subprocess_adapter import discover  # noqa: PLC0415
+
+        discover({name if "/" in name else f"{family}/{name}"})
+        engines = port(family).engines()
     for key in (name, f"{family}/{name}"):
         if key in engines:
             return engines[key]
@@ -280,13 +287,16 @@ def bench(
     backends: list[str] | None = None,
     remote: str = "auto",
     remote_client: Any = None,
+    seed_mask: Path | None = None,
 ) -> dict:
     """Benchmark ``engines`` (ids, or ``id:key=value,...`` with params) of ``stage`` on ``clip``; see the module doc.
 
     ``start``/``seconds`` pick a sub-range of the clip (default all of it); ``backends`` restricts the backends
     (``remote:cuda`` selects the remote worker's row). A configured remote worker (``RUSHES_REMOTE_URL``, ``remote``
     not ``"off"``) adds one ``remote:<backend>`` row per backend it offers for the engine, run through
-    ``RemoteEngine`` exactly as ``rushes run`` does; ``remote_client`` replaces the client built from the environment."""
+    ``RemoteEngine`` exactly as ``rushes run`` does; ``remote_client`` replaces the client built from the environment.
+    ``seed_mask`` (a greyscale image of the first benched frame) goes to every engine as ``MatteReq.seed_mask``; engines
+    that need a first-frame mask (MatAnyone 2) use it, the others ignore it."""
     if stage != "matte":
         raise RushesError("usage", f"bench supports the matte stage, not {stage!r}", fix="rushes bench matte --clip ...")
     from .engines.matte import MATTE, MatteReq  # noqa: PLC0415
@@ -296,7 +306,9 @@ def bench(
         raise RushesError("usage", f"clip {clip.name} not found", fix="pass --clip PATH (see examples/bench/MANIFEST.md)")
     (out / "alpha").mkdir(parents=True, exist_ok=True)
     info = clip_info(clip, start, seconds)
-    req = MatteReq(rush=clip, f0=info["f0"], f1=info["f1"], fps=info["fps"])
+    if seed_mask is not None and not Path(seed_mask).is_file():
+        raise RushesError("usage", f"seed mask {Path(seed_mask).name} not found", fix="pass --seed-mask PATH (an image)")
+    req = MatteReq(rush=clip, f0=info["f0"], f1=info["f1"], fps=info["fps"], seed_mask=seed_mask)
     rows: list[dict[str, Any]] = []
     for spec in engines:
         name, params = parse_spec(spec)
@@ -341,6 +353,10 @@ def bench(
                 row["budget_rtf"], row["budget_met"] = None, False
             if machine:
                 row["machine"] = machine
+            if m.isolation == "subprocess":
+                row["licence"] = m.licence
+                if m.terms:
+                    row["terms"] = m.terms
             _budget(row)
             rows.append(row)
             log(f"bench: {m.id} on {b}: {row['status']} {row.get('fps')} fps, rss {row.get('peak_rss_gb')} GB")
@@ -350,6 +366,9 @@ def bench(
 
 def _write(out: Path, stage: str, info: dict, rows: list[dict]) -> dict:
     doc = {"stage": stage, "clip": info, "machine": _machine(), "rows": list(rows)}
+    plugins = sorted({(r["engine"], r["terms"]) for r in rows if r.get("terms")})
+    if plugins:  # a plugin's licence travels with every result it produced, as in qa.json
+        doc["plugins"] = [{"engine": e, "terms": t} for e, t in plugins]
     (out / f"bench-{stage}.json").write_text(json.dumps(doc, indent=2))
     return doc
 
@@ -358,6 +377,10 @@ def _machine() -> dict[str, Any]:
     from .hardware import max_memory_gb, total_ram_gb  # noqa: PLC0415
 
     return {"cpus": os.cpu_count(), "ram_gb": round(total_ram_gb(), 1), "max_memory_gb": round(max_memory_gb(0), 1)}
+
+
+def _gb(x: float | None) -> str:
+    return "-" if x is None else f"{x:.1f} GB"  # None: not measurable on this OS (Windows has no ru_maxrss)
 
 
 def table(res: dict) -> str:
@@ -378,7 +401,7 @@ def table(res: dict) -> str:
         stab = "-" if r["stability"] is None else f"{r['stability'] * 100:.3f} %"
         halo = "-" if r["halo"] is None else f"{r['halo']:.3f}"
         lines.append(
-            f"| {name} | {backend} | ok | {r['fps']:.2f} | {r['rtf']:.2f} ({bud}) | {r['peak_rss_gb']:.1f} GB | "
+            f"| {name} | {backend} | ok | {r['fps']:.2f} | {r['rtf']:.2f} ({bud}) | {_gb(r['peak_rss_gb'])} | "
             f"{stab} | {halo} | {r['wall_s']:.0f} s |"
         )
     return head + "\n".join(lines)

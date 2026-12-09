@@ -325,3 +325,12 @@ def test_gpu_placeholder_row_pins_no_budget():
     row = _blank("matte/birefnet", "cuda", "not_run", "no GPU", {})
     _budget(row)
     assert row["budget_rtf"] == 1.5 and row["budget_met"] is False
+
+
+def test_table_without_peak_rss():
+    """Windows has no ru_maxrss: an ok row with peak_rss_gb None prints "-" instead of failing."""
+    from rushes.bench import table
+
+    row = {"engine": "matte/x", "backend": "cuda", "status": "ok", "params": {}, "fps": 2.0, "rtf": 1.0, "budget_rtf": None,
+           "budget_met": False, "peak_rss_gb": None, "stability": 0.001, "halo": 0.2, "wall_s": 10.0}  # fmt: skip
+    assert "| - |" in table({"rows": [row]})

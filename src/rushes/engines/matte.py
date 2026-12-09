@@ -81,7 +81,7 @@ class MatteRes:
         return replace(self, alpha=dst, frames=n)
 
 
-MATTE: Port[MatteReq, MatteRes] = Port("matte")
+MATTE: Port[MatteReq, MatteRes] = Port("matte", result=MatteRes)
 
 # Callables that drop what engines keep between pieces (ONNX sessions); the stage calls `release_models` at its end.
 _RELEASE: list[Callable[[], None]] = []

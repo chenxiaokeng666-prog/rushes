@@ -111,6 +111,7 @@ class Manifest:
     unit: Literal["whole", "range"] = "whole"
     overlap_s: float = 0.0
     mem_gb: float = 1.0
+    terms: str = ""  # a plugin's licence terms in plain words: logged when it is loaded, copied into qa.json
 
     def check(self) -> None:
         """Raise ValueError unless the manifest is well formed (types, enums, a valid params JSON Schema)."""
@@ -140,6 +141,7 @@ def validate_manifest_fields(m: Mapping[str, Any]) -> None:
     w = m.get("weights", ())
     need(isinstance(w, (list, tuple)) and all(isinstance(x, str) for x in w), "weights must be a list of strings")
     need(m.get("unit", "whole") in ("whole", "range"), "unit must be whole or range")
+    need(isinstance(m.get("terms", ""), str), "terms must be a string")
     for k, lo in (("overlap_s", 0.0), ("mem_gb", 0.0)):
         v = m.get(k, 1.0)
         need(
@@ -230,13 +232,17 @@ PORTS: dict[str, Port] = {}
 
 
 class Port(Generic[Req, Res]):
-    """The engines of one stage family. ``core`` ports feed the committed profile schema; test ports do not."""
+    """The engines of one stage family. ``core`` ports feed the committed profile schema; test ports do not.
 
-    def __init__(self, family: str, *, core: bool = True):
+    ``result`` is the family's typed result (a dataclass): a subprocess engine's JSON ``res`` is turned into it, so a
+    plugin's result looks exactly like an in-process one (``None``: plugins return plain JSON)."""
+
+    def __init__(self, family: str, *, core: bool = True, result: type | None = None):
         if family in PORTS:
             raise ValueError(f"a port for {family!r} already exists; use rushes.engines.port({family!r})")
         self.family = family
         self.core = core
+        self.result = result
         self._engines: dict[str, Engine] = {}
         PORTS[family] = self
 
@@ -377,6 +383,8 @@ class BoundEngine:
             "isolation": m.isolation,
             "backend": backend,
         }
+        if m.terms:
+            entry["terms"] = m.terms
         if entry not in used:
             used.append(entry)
 
