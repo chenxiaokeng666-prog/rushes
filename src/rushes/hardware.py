@@ -49,6 +49,7 @@ ORT_PROVIDERS = {
     "rocm": "ROCMExecutionProvider",
     "directml": "DmlExecutionProvider",
     "metal": "CoreMLExecutionProvider",
+    "coreml": "CoreMLExecutionProvider",
     "openvino": "OpenVINOExecutionProvider",
     "cpu": "CPUExecutionProvider",
 }
@@ -304,3 +305,120 @@ def suggest_profile(caps: dict) -> str:
     if "intel" in g:
         return "intel"
     return "cpu"
+
+
+# --- memory-aware workers, ONNX sessions, per-stage plan (DESIGN 8.7, 13) ---------------------------------------
+
+
+def total_ram_gb() -> float:
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024**3
+    except (OSError, ValueError, AttributeError):
+        return 8.0
+
+
+def max_memory_gb(configured: float | None = 0, total_gb: float | None = None) -> float:
+    """`hardware.max_memory_gb`; 0 or unset means 60 % of physical RAM."""
+    if configured and configured > 0:
+        return float(configured)
+    return 0.6 * (total_gb if total_gb is not None else total_ram_gb())
+
+
+def workers_for(mem_gb: float, max_memory_gb: float, cpu_count: int) -> int:
+    """clamp(floor(max_memory_gb / mem_gb), 1, cpu_count): never zero, never more than the CPUs."""
+    cpus = max(1, int(cpu_count))
+    if mem_gb <= 0:
+        return cpus
+    fit = max_memory_gb // mem_gb
+    return max(1, cpus if fit >= cpus else int(fit))
+
+
+# backend -> ONNX Runtime execution providers, best first
+_BACKEND_PROVIDERS: dict[str, tuple[str, ...]] = {
+    "cuda": ("CUDAExecutionProvider",),
+    "rocm": ("MIGraphXExecutionProvider", "ROCMExecutionProvider"),
+    "coreml": ("CoreMLExecutionProvider",),
+    "metal": ("CoreMLExecutionProvider",),
+    "directml": ("DmlExecutionProvider",),
+    "openvino": ("OpenVINOExecutionProvider",),
+    "cpu": ("CPUExecutionProvider",),
+}
+
+
+def ort_provider_names(backends: list[str], available: list[str]) -> list[str]:
+    """Map backends to execution providers; drop unavailable ones (logged); CPU is always last."""
+    out: list[str] = []
+    for b in backends:
+        names = _BACKEND_PROVIDERS.get(b, (b,))  # a full provider name passes through
+        got = [n for n in names if n in available and n != "CPUExecutionProvider"]
+        if not got and b != "cpu" and not b.endswith("ExecutionProvider"):
+            log(f"hardware: onnxruntime has no provider for backend {b}; dropped")
+        out += [n for n in got if n not in out]
+    return out + ["CPUExecutionProvider"]
+
+
+def ort_session(model: Path, providers: list[str]):  # noqa: ANN201
+    """An ONNX Runtime session with the CPU memory arena disabled (about 0.4 GB saved per worker)."""
+    import onnxruntime as ort  # noqa: PLC0415 - optional extra
+
+    opts = ort.SessionOptions()
+    opts.enable_cpu_mem_arena = False
+    names = ort_provider_names(providers, ort.get_available_providers())
+    return ort.InferenceSession(str(model), sess_options=opts, providers=names)
+
+
+# Families whose engines are not registered yet; the plan still reports them from the profile keys.
+PLAN_FAMILIES: dict[str, dict] = {
+    "matte": {"default_engine": "birefnet", "onnx": True, "enabled_key": "matte.enabled"},
+}
+# Backends with a real run behind them. Everything else is "implemented, untested" (DESIGN 19, Hardware verification).
+CONFIRMED_BACKENDS = {"cpu", "vaapi"}
+CPU_RTF_WARNINGS = {"birefnet": "about 10-15x real time on CPU; a GPU backend or engine = mediapipe is much faster"}
+
+
+def _available_backends(caps: dict) -> list[str]:
+    have = set(caps.get("onnxruntime_providers", []))
+    out = [b for b in STAGE_BACKENDS["picture"]["onnx"] if b != "cpu" and ORT_PROVIDERS.get(b) in have]
+    if "MIGraphXExecutionProvider" in have and "rocm" not in out:
+        out.append("rocm")
+    return out + ["cpu"]
+
+
+def stage_plan(profile, caps: dict) -> dict[str, dict]:  # noqa: ANN001
+    """Per stage family: the engine and backend this machine would use, plus warnings (DESIGN 8.7)."""
+    accel = profile.get("hardware.accel", "auto") or "auto"
+    plan: dict[str, dict] = {}
+    cap_mem = max_memory_gb(profile.get("hardware.max_memory_gb", 0))
+    cpus = int(caps.get("cpu_count") or os.cpu_count() or 1)
+    fams: dict[str, dict] = {k: dict(v) for k, v in PLAN_FAMILIES.items()}
+    try:
+        from .engines import PORTS  # noqa: PLC0415
+
+        for fam, prt in PORTS.items():
+            if prt.core and prt.engines() and fam not in fams:
+                fams[fam] = {"default_engine": "auto", "onnx": False}
+    except ImportError:
+        pass
+    for fam, info in fams.items():
+        engine = profile.get(f"{fam}.engine", info["default_engine"]) or info["default_engine"]
+        warnings: list[str] = []
+        if profile.get(info.get("enabled_key", ""), True) is False:
+            plan[fam] = {"engine": engine, "backend": None, "enabled": False, "warnings": []}
+            continue
+        avail = _available_backends(caps)
+        backend = (accel if accel in avail else "cpu") if accel != "auto" else avail[0]
+        if accel not in ("auto", "cpu") and backend == "cpu":
+            warnings.append(f"{fam}: hardware.accel = {accel} is not available here; falling back to CPU")
+        if backend == "cpu" and engine in CPU_RTF_WARNINGS:
+            warnings.append(f"{fam} on CPU with {engine}: {CPU_RTF_WARNINGS[engine]}")
+        if backend not in CONFIRMED_BACKENDS:
+            warnings.append(f"{fam}: the {backend} path is implemented, untested (no runner has confirmed it yet)")
+        mem = 4.0 if fam == "matte" else 1.0
+        plan[fam] = {
+            "engine": engine,
+            "backend": backend,
+            "enabled": True,
+            "workers": workers_for(mem, cap_mem, cpus),
+            "warnings": warnings,
+        }
+    return plan

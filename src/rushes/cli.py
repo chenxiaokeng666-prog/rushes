@@ -168,7 +168,17 @@ def cmd_profile(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    from .hardware import STAGE_BACKENDS, asr_device, detect, ort_providers, pick_encoder, suggest_profile  # noqa: PLC0415
+    from .hardware import (  # noqa: PLC0415
+        STAGE_BACKENDS,
+        asr_device,
+        detect,
+        max_memory_gb,
+        ort_providers,
+        pick_encoder,
+        stage_plan,
+        suggest_profile,
+    )
+    from .profiles import load  # noqa: PLC0415
 
     caps = detect(probe_encoders=True)
     accel = args.accel or "auto"
@@ -178,12 +188,23 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "transcribe (faster-whisper)": "/".join(asr_device(accel, caps)),
         "models (onnxruntime)": ", ".join(ort_providers(accel, caps)),
     }
-    data = {"caps": caps, "suggested_hardware_profile": suggest_profile(caps), "plan": plan, "stage_backends": STAGE_BACKENDS}
+    prof = load(args.profile or "talking-head", None, None, [f"hardware.accel={accel}"] if args.accel else None)
+    stages = stage_plan(prof, caps)
+    budget = max_memory_gb(prof.get("hardware.max_memory_gb", 0))
+    plan_warnings = [w for v in stages.values() for w in v["warnings"]]
+    data = {
+        "caps": caps,
+        "suggested_hardware_profile": suggest_profile(caps),
+        "plan": plan,
+        "stage_backends": STAGE_BACKENDS,
+        "stage_plan": stages,
+        "max_memory_gb": round(budget, 1),
+    }
     if args.json:
         if not caps["tools"]["ffmpeg"]:
             err = RushesError("missing_tool", "ffmpeg not found", fix="install ffmpeg 6+ and put it on PATH")
             return emit(envelope("doctor", False, data, err))
-        _out(args, data, "")
+        _out(args, data, "", warnings=plan_warnings)
         return 0
     L = [f"rushes {__version__} on {caps['os']} {caps['machine']}, {caps['cpu_count']} CPUs"]
     L.append("GPUs: " + (", ".join(f"{k}: {'; '.join(v['devices'])}" for k, v in caps["gpus"].items()) or "none (CPU baseline)"))
@@ -212,6 +233,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"suggested hardware profile: {data['suggested_hardware_profile']}  (rushes run ... --hardware {data['suggested_hardware_profile']})"
     )
     L.append(f"with accel={accel}: " + "; ".join(f"{k}: {v}" for k, v in plan.items()))
+    L.append(f"memory budget per stage: {budget:.1f} GB (hardware.max_memory_gb, 0 = 60 % of RAM)")
+    L.append("per-stage plan:")
+    for fam, e in stages.items():
+        L.append(
+            f"  {fam}: {e['engine']} on {e['backend'] or 'disabled'}" + (f", {e['workers']} workers" if e.get("workers") else "")
+        )
+        L.extend(f"    warning: {w}" for w in e["warnings"])
     print("\n".join(L))
     return 0 if caps["tools"]["ffmpeg"] else EXIT["missing_tool"]
 
@@ -444,6 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--accel",
         choices=["auto", "cpu", "cuda", "rocm", "vulkan", "vaapi", "qsv", "amf", "metal", "videotoolbox", "directml", "openvino"],
     )
+    p.add_argument("--profile", help="profile whose stage plan to show (default talking-head)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_doctor)
 

@@ -29,6 +29,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `accel` | string | `auto`, `cpu`, `cuda`, `rocm`, `vulkan`, `vaapi`, `qsv`, `amf`, `metal`, `videotoolbox`, `directml`, `openvino` | Compute backend: auto picks the fastest working one per stage and falls back to CPU. |
 | `codec` | string | `h264`, `hevc`, `av1` | Delivery video codec for the master. |
 | `quality` | integer | 0..51 | Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage. |
+| `max_memory_gb` | number | 0.. | Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM). |
 
 ## [plugins]
 

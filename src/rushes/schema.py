@@ -33,6 +33,11 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage.",
             {"minimum": 0, "maximum": 51},
         ),
+        "max_memory_gb": (
+            F,
+            "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM).",
+            {"minimum": 0},
+        ),
     },
     "plugins": {
         "allow": (

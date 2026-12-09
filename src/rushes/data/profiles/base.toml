@@ -12,6 +12,7 @@ skip = []
 accel = "auto"
 codec = "h264"
 quality = 20
+max_memory_gb = 0
 
 [plugins]
 allow = []
