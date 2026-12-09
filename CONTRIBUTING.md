@@ -30,7 +30,7 @@ uv sync --group dev --extra asr          # dev tools live in a dependency group,
 uv run ruff check src tests
 uv run ruff format --check src tests     # `uv run ruff format src tests` to fix
 uv run ty check src                      # type check; non-blocking in CI for now
-uv run pytest -q                         # includes an end-to-end run on the CC0 sample take (needs ffmpeg)
+uv run pytest -q -n auto                 # parallel; one end-to-end run on the CC0 sample take per session (needs ffmpeg)
 scripts/scrub_check.sh
 uvx prek install                         # optional: run the same checks on every commit (prek.toml)
 ```

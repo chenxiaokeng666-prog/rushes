@@ -3,7 +3,6 @@
 import hashlib
 import http.server
 import json
-import socket
 import threading
 import urllib.parse
 from pathlib import Path
@@ -14,8 +13,6 @@ from rushes import models
 from rushes.cli import main
 from rushes.contract import EXIT, RushesError
 from rushes.engines.ports import is_permissive
-
-from .conftest import has_ffmpeg
 
 BLOB = b"rushes test weights " * 1000
 
@@ -42,7 +39,7 @@ def server(tmp_path):
             pass
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=lambda: srv.serve_forever(poll_interval=0.02), daemon=True).start()  # fast shutdown
     yield f"http://127.0.0.1:{srv.server_address[1]}"
     srv.shutdown()
 
@@ -179,30 +176,11 @@ def test_cli_list_path_fetch(server, store, monkeypatch, capsys):
 
 
 @pytest.mark.e2e
-@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
-def test_run_never_downloads(sample_take, tmp_path, monkeypatch):
-    """No in-process connection or DNS lookup during a run (attempts are recorded, so a swallowed error cannot hide one).
+def test_run_never_downloads(sample_run):
+    """No in-process connection or DNS lookup during the session's sample-take run, with an empty model store
+    (attempts are recorded, so a swallowed error cannot hide one; see conftest ``_build_sample_run``).
 
     Subprocesses (ffmpeg and friends) are not covered by this patch.
     """
-    attempts: list[str] = []
-
-    def record(name):
-        def refuse(*a, **k):
-            attempts.append(f"{name}{a[1:2] if name == 'connect' else a[:1]}")
-            raise OSError("network blocked by test")
-
-        return refuse
-
-    monkeypatch.setattr(socket.socket, "connect", record("connect"))
-    monkeypatch.setattr(socket.socket, "connect_ex", record("connect_ex"))
-    monkeypatch.setattr(socket, "create_connection", record("create_connection"))
-    monkeypatch.setattr(socket, "getaddrinfo", record("getaddrinfo"))
-    rc = main(
-        [
-            "run", str(sample_take), "--profile", "talking-head", "--hardware", "cpu", "--out", str(tmp_path / "out"),
-            "--set", "render.width=640", "--set", "render.height=360", "--json",
-        ]
-    )  # fmt: skip
-    assert rc == 0
-    assert attempts == []
+    assert sample_run.rc == 0
+    assert sample_run.network == []

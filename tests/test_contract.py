@@ -42,10 +42,10 @@ def test_cli_profile_invalid_exit_2(tmp_path, capsys):
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
-def test_run_json_failed_stage_has_fix(sample_take, tmp_path, capfd):
+def test_run_json_failed_stage_has_fix(sample_run, capfd):
     rc = main(
-        ["run", str(sample_take), "--hardware", "cpu", "--out", str(tmp_path / "o"), "--to", "scan",
-         "--set", 'scan.words=["Welcome"]', "--json"]
+        ["run", str(sample_run.take), "--hardware", "cpu", "--out", str(sample_run.out), "--to", "scan",
+         "--set", "render.width=640", "--set", "render.height=360", "--set", 'scan.words=["Welcome"]', "--json"]
     )  # fmt: skip
     assert rc == 1
     env = json.loads(capfd.readouterr().out)
@@ -70,9 +70,9 @@ def test_contract_command_json(capsys):
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
-def test_logs_go_to_stderr_only(sample_take, tmp_path, capfd, monkeypatch):
+def test_logs_go_to_stderr_only(sample_run, capfd, monkeypatch):
     monkeypatch.setattr("rushes.util.QUIET", False)
-    rc = main(["run", str(sample_take), "--hardware", "cpu", "--out", str(tmp_path / "o"), "--to", "ingest", "--json"])
+    rc = main(["run", str(sample_run.take), "--hardware", "cpu", "--out", str(sample_run.out), "--to", "ingest", "--json"])
     cap = capfd.readouterr()
     assert rc == 0
     assert json.loads(cap.out)["command"] == "run"

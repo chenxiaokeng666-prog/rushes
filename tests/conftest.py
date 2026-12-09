@@ -1,5 +1,10 @@
+import contextlib
+import io
+import json
 import os
 import shutil
+import socket
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -38,3 +43,84 @@ def ctx_factory(tmp_path: Path):
         return Ctx(take=take, outdir=take / "_rushes" / "t", profile=prof)
 
     return make
+
+
+# ------------------------------------------------------------------------------------------------ one sample-take run
+# The CC0 sample take goes through every stage once per test session (once per xdist worker group: the first worker
+# builds it under a file lock, the others reuse it). Tests get a private copy of the take and its run folder, so they
+# may re-run, corrupt or re-gate it freely. The run happens with the network blocked (every socket connect is recorded)
+# and an empty model store, so it also proves `rushes run` never downloads.
+SAMPLE_ARGS = ["--profile", "talking-head", "--hardware", "cpu", "--set", "render.width=640", "--set", "render.height=360"]
+
+
+@dataclass
+class SampleRun:
+    take: Path  # the take folder (take.mp4, transcript.json)
+    out: Path  # its run folder, every stage done
+    rc: int  # exit code of the session's `rushes run --json`
+    envelope: dict  # its JSON envelope
+    network: list[str]  # socket calls attempted during that run (must stay empty)
+
+
+def _blocked(calls: list[str]):
+    def refuse(name):
+        def f(*a, **k):
+            calls.append(f"{name}{a[1:2] if name == 'connect' else a[:1]}")
+            raise OSError("network blocked by the test session")
+
+        return f
+
+    return refuse
+
+
+def _build_sample_run(base: Path) -> None:
+    from rushes.cli import main
+
+    take = base / "take"
+    take.mkdir(parents=True)
+    for f in ("take.mp4", "transcript.json"):
+        shutil.copy(SAMPLE / f, take / f)
+    calls: list[str] = []
+    refuse = _blocked(calls)
+    buf = io.StringIO()
+    with pytest.MonkeyPatch.context() as mp, contextlib.redirect_stdout(buf):
+        mp.setenv("RUSHES_MODELS", str(base / "models"))  # an empty model store: nothing may be fetched
+        mp.setenv("RUSHES_CACHE", str(base / "usercache"))
+        mp.setenv("RUSHES_VALIDATE_ARTIFACTS", "1")
+        mp.setattr(socket.socket, "connect", refuse("connect"))
+        mp.setattr(socket.socket, "connect_ex", refuse("connect_ex"))
+        mp.setattr(socket, "create_connection", refuse("create_connection"))
+        mp.setattr(socket, "getaddrinfo", refuse("getaddrinfo"))
+        rc = main(["run", str(take), *SAMPLE_ARGS, "--out", str(base / "out"), "--json"])
+    (base / "session.json").write_text(json.dumps({"rc": rc, "envelope": json.loads(buf.getvalue()), "network": calls}))
+
+
+@pytest.fixture(scope="session")
+def _sample_run_base(tmp_path_factory) -> Path:
+    if not has_ffmpeg():
+        pytest.skip("needs ffmpeg")
+    root = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        root = root.parent  # shared by every worker of this session
+    base = root / "sample-run"
+    with open(root / "sample-run.lock", "w") as lock:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (base / "session.json").exists():
+            shutil.rmtree(base, ignore_errors=True)
+            _build_sample_run(base)
+    return base
+
+
+@pytest.fixture
+def sample_run(_sample_run_base, tmp_path, monkeypatch) -> SampleRun:
+    """A private copy of the session's finished sample-take run (take folder + run folder, mtimes kept), with the same
+    empty model store and user cache settings, so re-running a stage sees the engines the session run saw."""
+    dst = tmp_path / "sample"
+    shutil.copytree(_sample_run_base, dst, symlinks=True, ignore=shutil.ignore_patterns("usercache", "models", "*.lock"))
+    monkeypatch.setenv("RUSHES_MODELS", str(dst / "models"))
+    monkeypatch.setenv("RUSHES_CACHE", str(dst / "usercache"))
+    info = json.loads((dst / "session.json").read_text())
+    return SampleRun(dst / "take", dst / "out", info["rc"], info["envelope"], info["network"])

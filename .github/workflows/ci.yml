@@ -28,7 +28,7 @@ jobs:
       - name: Scrub check
         run: scripts/scrub_check.sh
       - name: Tests (unit + end-to-end on the CC0 sample take, CPU)
-        run: uv run pytest -q
+        run: uv run pytest -q -n auto
       - name: Upload e2e artifacts on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

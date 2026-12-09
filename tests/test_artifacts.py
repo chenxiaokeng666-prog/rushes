@@ -7,7 +7,6 @@ import jsonschema
 import pytest
 
 from rushes.artifacts import SCHEMA_DIR, artifact_names, read_artifact, write_artifact
-from rushes.cli import main
 from rushes.contract import RushesError
 
 from .conftest import has_ffmpeg
@@ -109,12 +108,9 @@ def test_missing_file_is_a_clear_error(tmp_path):
 
 @pytest.mark.e2e
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
-def test_every_golden_take_artifact_validates(sample_take, tmp_path, monkeypatch):
-    monkeypatch.setenv("RUSHES_VALIDATE_ARTIFACTS", "1")
-    out = tmp_path / "out"
-    rc = main(["run", str(sample_take), "--profile", "talking-head", "--hardware", "cpu", "--out", str(out),
-               "--set", "render.width=640", "--set", "render.height=360"])  # fmt: skip
-    assert rc == 0
+def test_every_golden_take_artifact_validates(sample_run):
+    out = sample_run.out  # the session run wrote every artifact with RUSHES_VALIDATE_ARTIFACTS=1
+    assert sample_run.rc == 0
     files = sorted(list((out / "work").glob("*.json")) + list((out / "out").glob("*.json")))
     assert len(files) >= 15
     names = set(artifact_names())
@@ -156,18 +152,16 @@ def test_non_object_data_rejected(tmp_path):
 
 @pytest.mark.e2e
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
-def test_corrupt_cache_artifact_reruns_stage(sample_take, tmp_path):
+def test_corrupt_cache_artifact_reruns_stage(sample_run):
     from rushes.pipeline import Ctx, load_state, run
     from rushes.profiles import load
 
-    out = tmp_path / "out"
-    ov = ["render.width=320", "render.height=180", "shorts.count=0", "thumbnails.count=1"]
-    prof = load("talking-head", hardware="cpu", overrides=ov)
-    ctx = Ctx(take=sample_take, outdir=out, profile=prof)
-    assert run(ctx)
+    out, take = sample_run.out, sample_run.take
+    prof = load("talking-head", hardware="cpu", overrides=["render.width=640", "render.height=360"])
+    ctx = Ctx(take=take, outdir=out, profile=prof)
     before = load_state(ctx)["stages"]
     (out / "work" / "plan.json").write_text("{not json")
-    assert run(Ctx(take=sample_take, outdir=out, profile=prof))
+    assert run(Ctx(take=take, outdir=out, profile=prof))
     st = load_state(ctx)
     assert st["stages"]["plan"]["at"] != before["plan"]["at"]
     assert any("plan" in n for n in st["notes"])

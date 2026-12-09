@@ -406,14 +406,16 @@ def _run(take: Path, out: Path, *extra: str) -> int:
 @pytest.mark.e2e
 @ffmpeg_only
 @pytest.mark.parametrize("rate", ["30", "30000/1001"])
-def test_fast_path_unchanged_for_v01_profiles(sample_take, tmp_path, rate):
-    if rate != "30":  # the same take re-timed to 29.97 fps: piece starts fall between source frames of a 30 fps grid
+def test_fast_path_unchanged_for_v01_profiles(sample_take, sample_run, tmp_path, rate):
+    if rate == "30":  # the session's sample-take run (30 fps source)
+        out = sample_run.out
+    else:  # the same take re-timed to 29.97 fps: piece starts fall between source frames of a 30 fps grid
         src = sample_take / "take.mp4"
         tmp = tmp_path / "t2997.mp4"
         _ff("-i", src, "-vf", f"fps={rate}", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "copy", tmp)
         tmp.replace(src)
-    out = tmp_path / "out"
-    assert _run(sample_take, out, "--to", "render") == 0
+        out = tmp_path / "out"
+        assert _run(sample_take, out, "--to", "render") == 0
     edl = json.loads((out / "work" / "edl.json").read_text())
     master = json.loads((out / "out" / "master.json").read_text())
     assert master["path"] == "fast" and not (out / "work" / "mezz").exists()
@@ -427,12 +429,12 @@ def test_fast_path_unchanged_for_v01_profiles(sample_take, tmp_path, rate):
 
 @pytest.mark.e2e
 @ffmpeg_only
-def test_failed_gate_keeps_master_and_publish_refuses(sample_take, tmp_path, capsys):
-    out = tmp_path / "out"
+def test_failed_gate_keeps_master_and_publish_refuses(sample_run, capsys):
+    out, sample_take = sample_run.out, sample_run.take
     rc = main(
         ["run", str(sample_take), "--profile", "talking-head", "--hardware", "cpu", "--out", str(out), "--json"]
         + ["--set", "render.width=640", "--set", "render.height=360", "--set", "qa.max_pause=0.01", "--to", "qa"]
-    )
+    )  # only qa re-runs (it reads qa.max_pause)
     env = json.loads(capsys.readouterr().out)
     assert rc == 1 and env["error"]["kind"] == "gate_failed"
     assert (out / "out" / "master.mp4").exists()  # kept for inspection

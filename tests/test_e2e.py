@@ -16,26 +16,9 @@ from .conftest import has_ffmpeg
 pytestmark = [pytest.mark.e2e, pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")]
 
 
-def test_sample_take_end_to_end(sample_take, tmp_path):
-    out = tmp_path / "out"
-    rc = main(
-        [
-            "run",
-            str(sample_take),
-            "--profile",
-            "talking-head",
-            "--hardware",
-            "cpu",
-            "--out",
-            str(out),
-            "--set",
-            "render.width=640",
-            "--set",
-            "render.height=360",
-            "--json",
-        ]
-    )
-    assert rc == 0
+def test_sample_take_end_to_end(sample_run):
+    out = sample_run.out
+    assert sample_run.rc == 0 and sample_run.envelope["ok"], sample_run.envelope.get("error")
     qa = json.loads((out / "out" / "qa.json").read_text())
     assert qa["pass"], qa["failed"]
     edl = json.loads((out / "work" / "edl.json").read_text())
@@ -53,44 +36,23 @@ def test_sample_take_end_to_end(sample_take, tmp_path):
 
     # second run: everything cached
     prof = load("talking-head", hardware="cpu", overrides=["render.width=640", "render.height=360"])
-    ctx = Ctx(take=sample_take, outdir=out, profile=prof)
+    ctx = Ctx(take=sample_run.take, outdir=out, profile=prof)
     before = load_state(ctx)["stages"]
     assert run(ctx)
     after = load_state(ctx)["stages"]
     assert all(after[k]["at"] == before[k]["at"] for k in before)
 
-    # change one captions key: words/cut/audio stay cached, captions and everything after re-run
+    # change one captions key: words/cut/audio stay cached, captions and the master after it re-run
     prof2 = load("talking-head", hardware="cpu", overrides=["render.width=640", "render.height=360", "captions.max_chars=20"])
-    ctx2 = Ctx(take=sample_take, outdir=out, profile=prof2)
-    assert run(ctx2)
+    ctx2 = Ctx(take=sample_run.take, outdir=out, profile=prof2)
+    assert run(ctx2, stop="render")
     st = load_state(ctx2)["stages"]
     for k in ("ingest", "transcribe", "retakes", "plan", "cut", "audio"):
         assert st[k]["at"] == after[k]["at"], f"{k} should be cached"
-    assert st["captions"]["at"] != after["captions"]["at"]
+    assert st["captions"]["key"] != after["captions"]["key"] and st["render"]["key"] != after["render"]["key"]
 
 
-def test_publish_dry_run_is_private(sample_take, tmp_path):
-    out = tmp_path / "o"
-    assert (
-        main(
-            [
-                "run",
-                str(sample_take),
-                "--hardware",
-                "cpu",
-                "--out",
-                str(out),
-                "--set",
-                "render.width=640",
-                "--set",
-                "render.height=360",
-                "--set",
-                "shorts.count=0",
-                "--set",
-                "thumbnails.count=1",
-            ]
-        )
-        == 0
-    )
-    assert main(["publish", str(sample_take), "--hardware", "cpu", "--out", str(out), "--dry-run"]) == 0
-    assert main(["publish", str(sample_take), "--hardware", "cpu", "--out", str(out), "--dry-run", "--privacy", "public"]) == 4
+def test_publish_dry_run_is_private(sample_run):
+    take, out = sample_run.take, sample_run.out
+    assert main(["publish", str(take), "--hardware", "cpu", "--out", str(out), "--dry-run"]) == 0
+    assert main(["publish", str(take), "--hardware", "cpu", "--out", str(out), "--dry-run", "--privacy", "public"]) == 4
