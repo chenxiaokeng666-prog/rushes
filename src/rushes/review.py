@@ -4,7 +4,8 @@
 - ``review.json``: the same as an index (cut times, windows, strip files);
 - ``cut_NNN.png``: a filmstrip + waveform at each cut, ``WINDOW_S`` either side, drawn by the vendored video-use
   ``timeline_view`` (word labels from the output-time transcript, pauses of 400 ms or more shaded); the cut sits at the
-  centre of its strip except within ``WINDOW_S`` of either end of the master (``review.json`` has the exact window);
+  centre of its strip except within ``WINDOW_S`` of either end of the master and is drawn as a thin red line across the
+  frames and the waveform (``review.json`` has the exact window);
 - ``gates.md`` / ``gates.json``: every qa gate with its status (pass, fail, warn) and the measurement behind it;
 - ``transcript.md``: each sentence with kept/cut and its retake flags;
 - ``contact.jpg``: the qa contact sheet (one frame every few seconds of the whole master).
@@ -129,12 +130,45 @@ def _words_file(words_out: list, intro_s: float, dst: Path) -> Path:
     return dst
 
 
-def strip(master: Path, t0: float, t1: float, dst: Path, words: Path | None, n_frames: int = STRIP_FRAMES) -> None:
-    """One filmstrip + waveform PNG of ``master`` from ``t0`` to ``t1`` (vendored video-use ``render_timeline``)."""
+# timeline_view's fixed layout: the filmstrip starts at y = 50 and is 180 px high; the waveform band spans y 250-470 and
+# starts at x = 50 on a canvas of colour CANVAS_BG.
+STRIP_Y0 = 50
+WAVE_Y = (250, 470)
+CANVAS_BG = (18, 18, 22)
+MARKER = (255, 64, 64)
+
+
+def mark_cut(png: Path, frac: float) -> int:
+    """Draw a thin vertical cut marker across the filmstrip and the waveform at ``frac`` (0..1) of the strip's time
+    range; return its x. The time axis is the waveform band, found on its top row (anything but the canvas colour)."""
+    from PIL import Image, ImageDraw  # noqa: PLC0415
+
+    im = Image.open(png).convert("RGB")
+    y = WAVE_Y[0] + 1
+    cols = [i for i in range(im.width) if im.getpixel((i, y)) != CANVAS_BG]
+    x0, x1 = (cols[0], cols[-1]) if cols else (50, im.width - 50)
+    x = int(round(x0 + min(max(frac, 0.0), 1.0) * (x1 - x0)))
+    ImageDraw.Draw(im).line((x, STRIP_Y0, x, WAVE_Y[1]), fill=MARKER, width=2)
+    im.save(png, "PNG", optimize=True)
+    return x
+
+
+def strip(
+    master: Path,
+    t0: float,
+    t1: float,
+    dst: Path,
+    words: Path | None,
+    n_frames: int = STRIP_FRAMES,
+    cut_t: float | None = None,
+) -> int | None:
+    """One filmstrip + waveform PNG of ``master`` from ``t0`` to ``t1`` (vendored video-use ``render_timeline``,
+    unmodified), with a cut marker at ``cut_t`` drawn on top; returns the marker's x."""
     from .vendor.video_use.timeline_view import render_timeline  # noqa: PLC0415
 
     with contextlib.redirect_stdout(sys.stderr):  # it prints progress; stdout belongs to the --json envelope
         render_timeline(video=master, start=t0, end=t1, out_path=dst, n_frames=n_frames, transcript=words)
+    return None if cut_t is None else mark_cut(dst, (cut_t - t0) / max(t1 - t0, 1e-6))
 
 
 def build(outdir: Path, warn_only: set[str] | None = None, n_frames: int = STRIP_FRAMES) -> dict:
@@ -166,7 +200,7 @@ def build(outdir: Path, warn_only: set[str] | None = None, n_frames: int = STRIP
         # the last frame starts one frame before the end: a seek past it decodes nothing
         t0, t1 = max(0.0, c["t"] - WINDOW_S), min(dur - 1.0 / fps, c["t"] + WINDOW_S)
         c |= {"n": i, "window": [round(t0, 3), round(t1, 3)], "file": f"cut_{i:03d}.png"}
-        strip(master, t0, t1, dest / c["file"], words, n_frames)
+        strip(master, t0, t1, dest / c["file"], words, n_frames, cut_t=c["t"])
     if words:
         words.unlink()
     contact = outdir / "out" / "contact.jpg"
@@ -223,7 +257,8 @@ def _review_md(ix: dict, table: dict) -> str:
         f"## Cuts ({len(ix['cuts'])})",
         "",
         "Each strip shows the master from the window start to its end: frames on top, the waveform with word labels "
-        "below, pauses of 400 ms or more shaded. The cut is at the centre unless the window is clipped at an end.",
+        "below, pauses of 400 ms or more shaded. The red line is the cut (at the centre unless the window is clipped "
+        "at an end).",
         "",
         "| cut | time (s) | window (s) | pieces | strip |",
         "|---|---|---|---|---|",

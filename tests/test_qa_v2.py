@@ -276,3 +276,41 @@ def test_vendored_timeline_view_keeps_its_licence():
     src = Path(tv.__file__).read_text()
     assert "MIT License" in src.split('"""')[0] and "Browser Use" in src.split('"""')[0]
     assert callable(tv.render_timeline)
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_review_strip_has_a_cut_marker(tmp_path):
+    import subprocess
+
+    from PIL import Image
+
+    from rushes.review import MARKER, WAVE_Y, strip
+
+    clip = tmp_path / "clip.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=4", "-f", "lavfi", "-i",
+         "sine=f=440:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(clip)],
+        check=True,
+    )  # fmt: skip
+    dst = tmp_path / "cut.png"
+    x = strip(clip, 0.5, 3.5, dst, None, 6, cut_t=1.25)  # a quarter of the way in
+    im = Image.open(dst).convert("RGB")
+    x0, x1 = 50, None  # the waveform band starts where the filmstrip does
+    row = [im.getpixel((i, WAVE_Y[0] + 1)) for i in range(im.width)]
+    x1 = max(i for i, p in enumerate(row) if p != (18, 18, 22) and p != MARKER)
+    assert abs(x - (x0 + 0.25 * (x1 - x0))) <= 2
+    for y in (60, 140, 200, WAVE_Y[0] + 10, (WAVE_Y[0] + WAVE_Y[1]) // 2, WAVE_Y[1] - 5):  # filmstrip and waveform
+        assert im.getpixel((x, y)) == MARKER, y
+    assert im.getpixel((x + 8, 140)) != MARKER  # thin
+
+
+def test_qa_inputs_include_words_and_voice_when_present(ctx_factory):
+    from rushes.pipeline import load_stages
+
+    ctx = ctx_factory()
+    st = load_stages()["qa"]
+    assert ctx.w("words_out.json") not in st.input_paths(ctx)
+    write_artifact(ctx.w("words_out.json"), "words_out", [[0.0, 0.5, "hi"]])
+    ctx.w("voice_edit.wav").write_bytes(b"RIFF")
+    paths = st.input_paths(ctx)
+    assert ctx.w("words_out.json") in paths and ctx.w("voice_edit.wav") in paths

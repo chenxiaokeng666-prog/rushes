@@ -14,7 +14,7 @@ meant for agents (and people) who want to check a cut without watching the whole
 | `contact.jpg` | The qa contact sheet: one frame every few seconds of the whole master |
 
 A cut is the start of each kept piece after the first, frame-exact in master time (an intro shifts every cut by its
-length). The cut sits at the centre of its strip unless it is within 1.5 s of either end of the master;
+length). A thin red line marks the cut across the frames and the waveform; it sits at the centre of its strip unless it is within 1.5 s of either end of the master;
 `review.json` has the exact window.
 
 The strips are drawn by `timeline_view` from [video-use](https://github.com/browser-use/video-use) (MIT), vendored

@@ -638,7 +638,8 @@ def _inputs(ctx: Ctx) -> list[Path]:
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
     fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json"]
     fixed += [f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)]
-    return [ctx.outdir / f for f in fixed] + overlays_mod.files(ctx)
+    present = [p for f in ("work/words_out.json", "work/voice_edit.wav") if (p := ctx.outdir / f).exists()]
+    return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
 
 
 @stage(
