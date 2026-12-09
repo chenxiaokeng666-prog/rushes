@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Thumbnails: the stage key now includes the brand font files and the fingerprint of the matte engine the cut-out uses (`work/thumbs_matte.json`, rewritten only when it changes).
 - Bench: each row runs in a spawned process instead of `os.fork()` (no fork from a multi-threaded parent, no DeprecationWarning under xdist); the child reports its own peak RSS (`getrusage(RUSAGE_SELF)`) and rebuilds the engine from its registry id (`EngineRef`; test fakes pickle as their recipe).
 - Skin and bokeh: `bokeh.enabled = true` without `matte.enabled = true` is now a profile error (it passed every piece through); an enabled skin or bokeh stage that processed no piece is reported by qa as a notice (`NOTICE_SOURCES`), since its gates then have nothing to check.
 - Redaction: render and shorts place blur boxes on the source frame as ffmpeg decodes it (after its automatic rotation, like the OCR stills; `redact.frame_size`), not ingest's stored width and height, so boxes land right on rotated phone footage.
