@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import __version__
-from .artifacts import read_artifact, write_artifact
+from .artifacts import read_artifact, schema_id, write_artifact
 from .contract import RushesError
 
 if TYPE_CHECKING:
@@ -48,7 +48,15 @@ def load(outdir: Path) -> dict:
     p = path(outdir)
     if not p.exists():
         return {"signoffs": {}, "history": []}
-    doc = read_artifact(p, "signoff")
+    doc = read_artifact(p, "signoff")  # a user file: bad JSON, a wrong schema id or shape is a usage error
+    if not isinstance(doc, dict) or doc.get("schema") != schema_id("signoff"):
+        # read_artifact passes a file without "schema" through as it is (old cache files); a sign-off record must have it
+        raise RushesError(
+            "usage",
+            f"{p.name}: not a rushes.signoff record (no schema, or not a JSON object)",
+            fix=f"delete {p} to clear every sign-off, then sign again",
+            file=p.name,
+        )
     doc.setdefault("signoffs", {})
     doc.setdefault("history", [])
     return doc

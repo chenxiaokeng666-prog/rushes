@@ -315,3 +315,51 @@ def test_contract_lists_signoff():
     assert "signoff" in c and {"--note", "--sample", "--out", "--json"} <= set(c["signoff"]["flags"])
     assert c["signoff"]["positionals"] == ["action", "take"]
     assert "--no-signoff" in c["run"]["flags"]
+
+
+# ------------------------------------------------------------------------------------------------- the file
+def test_schema_closes_history_and_caps_it():
+    schema = json.loads((SCHEMA_DIR / "signoff.json").read_text())
+    ok = {"schema": "rushes.signoff/1", "signoffs": {}, "history": [{"at": "t", "group": "cut", "action": "sign"}]}
+    jsonschema.validate(ok, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**ok, "history": [{"at": "t", "group": "cut", "action": "sign", "extra": 1}]}, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**ok, "history": ok["history"] * (signoff.HISTORY_MAX + 1)}, schema)
+    fps = signoff.fingerprints(_stages({}))
+    doc = signoff.sign({}, "cut", fps, at="t")
+    for _ in range(signoff.HISTORY_MAX + 5):
+        doc = signoff.sign(doc, "cut", fps, at="t")
+    assert len(doc["history"]) == signoff.HISTORY_MAX
+    jsonschema.validate({"schema": "rushes.signoff/1", **doc}, schema)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"schema": "rushes.signoff/1", "signoffs": {',  # not JSON
+        '["cut"]',  # not an object
+        '{"signoffs": {}}',  # no schema
+        '{"schema": "rushes.signoff/1", "signoffs": []}',  # wrong shape
+        '{"schema": "rushes.signoff/1", "signoffs": {"grade": {"at": "t", "stages": {}}}}',  # unknown group
+        '{"schema": "rushes.edits/2", "signoffs": {}}',  # another artifact
+    ],
+)
+def test_bad_signoff_file_is_a_usage_error(tmp_path, monkeypatch, text):
+    monkeypatch.delenv("RUSHES_VALIDATE_ARTIFACTS", raising=False)  # production: reads still check the file
+    (tmp_path / "signoff.json").write_text(text)
+    with pytest.raises(RushesError) as e:
+        signoff.load(tmp_path)
+    assert e.value.kind == "usage" and "signoff.json" in e.value.message and e.value.fix
+
+
+def test_bad_signoff_file_cli_exit_2(tmp_path, monkeypatch, capsys):
+    from rushes.cli import main
+
+    take, out = _cli_run_folder(tmp_path, monkeypatch)
+    (out / "signoff.json").write_text('["cut"]')
+    assert main(["signoff", "status", str(take), "--out", str(out), "--json"]) == 2
+    assert _env(capsys)["error"]["kind"] == "usage"
+    run = ["run", str(take), "--out", str(out), "--only", "render", "--force", "--set", "review.signoff=true", "--json"]
+    assert main(run) == 2
+    assert _env(capsys)["error"]["kind"] == "usage"

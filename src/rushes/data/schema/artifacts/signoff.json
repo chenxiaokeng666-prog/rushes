@@ -84,8 +84,10 @@
           "action": {
             "type": "string"
           }
-        }
-      }
+        },
+        "additionalProperties": false
+      },
+      "maxItems": 200
     }
   },
   "additionalProperties": false
