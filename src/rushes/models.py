@@ -53,8 +53,18 @@ def _files(m: dict) -> list[Path]:
     return [root / f["name"] for f in m["files"]]
 
 
+def _stamp(p: Path) -> Path:
+    return p.with_name(p.name + ".sha256")
+
+
 def _intact(p: Path, f: dict, *, deep: bool) -> bool:
+    """Right size and a stamp (written only after a verified fetch) that matches the pin; ``deep`` re-hashes the file."""
     if not p.is_file() or p.stat().st_size != f["size"]:
+        return False
+    try:
+        if _stamp(p).read_text().strip() != f["sha256"]:
+            return False
+    except OSError:
         return False
     return not deep or _sha256(p) == f["sha256"]
 
@@ -104,21 +114,31 @@ def _check_url(url: str) -> None:
         raise RushesError("usage", f"refusing non-https model url {url}", fix="registry urls must be https")
 
 
+class _HttpsOnly(urllib.request.HTTPRedirectHandler):
+    """Every redirect target goes through the same scheme check as the registry url."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        _check_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _download(f: dict, dest: Path, mid: str) -> None:
     _check_url(f["url"])
     req = urllib.request.Request(f["url"], headers={"user-agent": "rushes-models"})
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r, atomic_write(dest) as tmp:
+        with urllib.request.build_opener(_HttpsOnly).open(req, timeout=TIMEOUT_S) as r, atomic_write(dest) as tmp:
             h, n = hashlib.sha256(), 0
             with open(tmp, "wb") as out:
                 while chunk := r.read(CHUNK):
                     h.update(chunk)
                     n += len(chunk)
                     out.write(chunk)
+                    if n > f["size"]:
+                        break
             if n != f["size"]:
                 raise RushesError(
                     "stage_failed",
-                    f"{mid}: {f['name']} is {n} bytes, the registry pins {f['size']}; nothing stored",
+                    f"{mid}: {f['name']} is {'more than ' if n > f['size'] else ''}{n} bytes, the registry pins {f['size']}; nothing stored",
                     fix=f"retry `rushes models fetch {mid}`; if it persists upstream changed the file, run `rushes deps check`",
                 )
             if h.hexdigest() != f["sha256"]:
@@ -127,6 +147,9 @@ def _download(f: dict, dest: Path, mid: str) -> None:
                     f"{mid}: {f['name']} sha256 {h.hexdigest()} does not match the pinned {f['sha256']}; nothing stored",
                     fix="retry; if it persists upstream replaced the file, so the registry pin needs a reviewed update",
                 )
+        dest.with_name(dest.name + ".sha256").write_text(f["sha256"] + "\n")
+    except RushesError:
+        raise
     except urllib.error.HTTPError as e:
         if e.code in (404, 410):
             raise RushesError(
