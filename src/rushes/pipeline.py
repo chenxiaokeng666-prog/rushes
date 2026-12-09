@@ -218,6 +218,7 @@ class Ctx:
     stage: str | None = None  # the stage running now
     failed: str | None = None  # the stage that failed in this run (``run`` stops there)
     events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
+    no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
 
     @property
     def engines(self) -> "Engines":
@@ -437,6 +438,8 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         log(f"{st.name}: cached")
         ctx.events.done("hit")
         return True
+    if st.name == "render" and not _signoff_gate(ctx):
+        return False
     mark(ctx, st.name, "running")
     overlays.clear(ctx, st.name)  # the stage registers its overlays afresh: one it no longer places vanishes
     before = _snapshot(ctx)
@@ -475,6 +478,34 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         log(f"{st.name}: FAILED in {secs}s: {err}")
         ctx.events.error(info.get("kind") or "stage_failed", err or "", info.get("fix") or "")
     return ok
+
+
+def _signoff_gate(ctx: Ctx) -> bool:
+    """The render is about to run: with ``review.signoff`` on it needs cut, look and package signed for the current
+    stage keys (``rushes.signoff``), unless ``--no-signoff`` (noted, with what the gate would have said). A refusal
+    marks the render ``held`` and keeps its recorded key: the master on disk is still the one that key made."""
+    from . import signoff  # noqa: PLC0415
+
+    if not signoff.enforced(ctx):
+        return True
+    if ctx.no_signoff:
+        bad = signoff.holding(ctx)
+        said = (
+            f"the gate would have held it: {signoff.describe(bad)}"
+            if bad
+            else "all three signed, the gate would not have held it"
+        )
+        st = load_state(ctx)
+        st["notes"].append(f"{now()} render: started with --no-signoff; {said}")
+        write_artifact(state_path(ctx), "state", st)
+        log(f"render: --no-signoff; {said}")
+        return True
+    err = signoff.gate(ctx)
+    if err is None:
+        return True
+    mark(ctx, "render", "held", error=err.message, kind=err.kind, fix=err.fix)
+    log(f"render: held: {err.message}")
+    return False
 
 
 def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool = False, only: list[str] | None = None) -> bool:
