@@ -334,3 +334,14 @@ def test_table_without_peak_rss():
     row = {"engine": "matte/x", "backend": "cuda", "status": "ok", "params": {}, "fps": 2.0, "rtf": 1.0, "budget_rtf": None,
            "budget_met": False, "peak_rss_gb": None, "stability": 0.001, "halo": 0.2, "wall_s": 10.0}  # fmt: skip
     assert "| - |" in table({"rows": [row]})
+
+
+def test_engine_found_by_id_in_a_fresh_process():
+    """A spawned bench child (Windows: an engine that does not pickle) rebuilds a core engine by id with nothing
+    imported yet."""
+    import subprocess
+    import sys
+
+    code = "from rushes.bench import _engine; print(_engine('matte', 'matte/birefnet').manifest.id)"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert r.stdout.strip() == "matte/birefnet"

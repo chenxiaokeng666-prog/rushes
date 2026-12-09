@@ -61,6 +61,9 @@ FIELDS = ("frames", "wall_s", "fps", "rtf", "peak_rss_gb", "stability", "halo", 
 def _engine(family: str, name: str) -> Engine:
     """A registered engine by id or short name; a plugin (``rushes-engine-<name>`` on PATH) named on the bench command
     line is loaded here: naming it is the opt-in, as ``plugins.allow`` is for a run."""
+    from .engines import builtin_ports  # noqa: PLC0415
+
+    builtin_ports()  # first: a spawned child starts with no engine imported, and port() would make a bare port
     engines = port(family).engines()
     if name not in engines and f"{family}/{name}" not in engines:
         from .engines.subprocess_adapter import discover  # noqa: PLC0415
