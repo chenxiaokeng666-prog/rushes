@@ -34,10 +34,11 @@ PROTOCOL = 1
 DEFAULT_IDLE_TIMEOUT_S = 600.0
 POSIX = os.name == "posix"
 ENV_KEEP = {"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "LD_LIBRARY_PATH", "VK_ICD_FILENAMES"}
-# What a program needs to start on Windows (no secrets): the system folders, temp, the user profile folders, PATHEXT.
+# What a program needs to start on Windows (no secrets): the system folders, temp, the user profile folders, PATHEXT,
+# USERNAME (getpass.getuser() falls back to the POSIX-only pwd module without it; PyTorch calls it on import).
 ENV_KEEP_WINDOWS = {
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
-    "PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    "PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "USERNAME",
 }  # fmt: skip
 ENV_PREFIXES = ("LC_", "CUDA_", "NVIDIA_", "HIP_", "ROCR_", "HSA_", "GPU_")
 
