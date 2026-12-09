@@ -4,6 +4,7 @@ bumper-aware audio offset, the engines/plugins/licences block, and the `rushes r
 import json
 import sys
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -11,7 +12,7 @@ import soundfile as sf
 
 from rushes.artifacts import write_artifact
 
-from .conftest import has_ffmpeg
+from .conftest import SAMPLE_ARGS, has_ffmpeg
 
 QA_KEYS = {"qa.matte_stability": 0.01, "qa.matte_min_area": 0.02, "qa.overlay_margin": 0.02, "qa.min_vmaf": 90.0}
 
@@ -204,3 +205,53 @@ def test_sample_run_qa_has_engines_block(sample_run):
     assert any(e["engine"] == "ffmpeg" and e["stage"] == "render" and e["licence"] for e in qa["engines"])
     assert qa["plugins"] == []
     assert "vmaf" in qa["info"]  # recorded either way
+
+
+# ------------------------------------------------------------------------------------------------ review pack
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_review_pack_has_one_strip_per_cut(sample_run, capfd):
+    from rushes.cli import main
+    from rushes.timeline import from_dicts, output_fps
+
+    rc = main(["review", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--json"])
+    env = json.loads(capfd.readouterr().out)
+    assert rc == 0 and env["ok"], env
+    edl = json.loads((sample_run.out / "work" / "edl.json").read_text())
+    pieces = [p for p in from_dicts(edl["pieces"], output_fps(edl)) if p.frames > 0]
+    rev = sample_run.out / "out" / "review"
+    strips = sorted(rev.glob("cut_*.png"))
+    assert len(pieces) > 1 and len(strips) == len(pieces) - 1 == len(env["data"]["cuts"])
+    assert (rev / "contact.jpg").stat().st_size > 0
+    table = json.loads((rev / "gates.json").read_text())
+    assert table["pass"] is True and {r["name"] for r in table["gates"]} >= {"loudness", "frame_count"}
+    assert all(set(r) >= {"name", "pass", "warn_only", "status"} for r in table["gates"])
+    md = (rev / "gates.md").read_text()
+    assert "| frame_count |" in md
+    assert (rev / "review.md").exists()
+
+
+def test_review_without_a_master_is_a_usage_error(tmp_path, capsys):
+    from rushes.cli import main
+
+    take = tmp_path / "take"
+    take.mkdir()
+    rc = main(["review", str(take), "--out", str(tmp_path / "run"), "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 2 and env["error"]["kind"] == "usage" and "rushes run" in env["error"]["fix"]
+
+
+def test_contract_lists_review():
+    from rushes.contract import contract
+
+    c = contract()
+    assert "review" in c["commands"] and "--json" in c["commands"]["review"]["flags"]
+
+
+def test_vendored_timeline_view_keeps_its_licence():
+    import rushes.vendor.video_use.timeline_view as tv
+
+    src = Path(tv.__file__).read_text()
+    assert "MIT License" in src.split('"""')[0] and "Browser Use" in src.split('"""')[0]
+    assert callable(tv.render_timeline)

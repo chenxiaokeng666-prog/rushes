@@ -458,7 +458,13 @@ GATE_FAMILIES: list[Callable[[QARun], None]] = [
 
 # ------------------------------------------------------------------------------------------------ engines, licences
 
-REGISTRY_IDS = {"whisper.cpp": "whisper-cpp", "sidecar": None}  # engine names that differ from registry ids
+REGISTRY_IDS = {"whisper.cpp": "whisper-cpp"}  # engine names that differ from registry ids
+BUILTIN = {  # engines that are part of Rushes or not third-party code at all
+    "sidecar": "n/a (the take's own transcript file)",
+    "words": "Apache-2.0 (built into Rushes)",
+    "silence": "Apache-2.0 (built into Rushes, on ffmpeg silencedetect)",
+    "none": "n/a (nothing run)",
+}
 
 
 @functools.lru_cache(maxsize=1)
@@ -473,8 +479,9 @@ def _registry() -> dict[str, dict]:
 
 def registry_licence(name: str) -> tuple[str, list[str]]:
     """``(licence, licence_flags)`` of a component from the registry, ``("unknown", [])`` when it is not listed."""
-    rid = REGISTRY_IDS.get(name, name)
-    c = _registry().get(rid or "")
+    if name in BUILTIN:
+        return BUILTIN[name], []
+    c = _registry().get(REGISTRY_IDS.get(name, name))
     return (str(c.get("licence") or "unknown"), list(c.get("licence_flags") or [])) if c else ("unknown", [])
 
 
@@ -488,12 +495,17 @@ def plugin_terms(licence: str, flags: list[str]) -> str:
 
 
 def engines_block(
-    state: dict, tools: dict[str, str | None], extra: dict[str, list[dict]], fingerprint: Callable[[str], str | None]
+    state: dict,
+    tools: dict[str, str | None],
+    extra: dict[str, list[dict]],
+    fingerprint: Callable[[str], str | None],
+    idle: set[str] = frozenset(),  # type: ignore[assignment]
 ) -> dict:
     """``{"engines": [...], "plugins": [...]}`` for qa.json: per stage that ran (``state.json`` status done), each port
     engine it used (backend, version, licence, as ``ctx.engines`` recorded them), its external program (``tools``:
     version from ``fingerprint``, licence from the component registry) and stage-specific engines (``extra``). Engines
-    that ran out of process are also listed under ``plugins`` with their licence terms."""
+    that ran out of process are also listed under ``plugins`` with their licence terms. Stages in ``idle`` finished
+    without doing anything (disabled): no program row for them."""
     stages = state.get("stages") or {}
     order = [s for s in STAGE_NAMES if s in stages] + [s for s in stages if s not in STAGE_NAMES]
     engines: list[dict] = []
@@ -523,7 +535,7 @@ def engines_block(
             lic, _ = registry_licence(e["engine"])
             engines.append({"stage": s, "backend": None, "version": "unrecorded", "licence": lic, "isolation": "inproc"} | e)
         tool = tools.get(s)
-        if tool:
+        if tool and s not in idle:
             lic, _ = registry_licence(tool)
             engines.append(
                 {"stage": s, "engine": tool, "backend": "external program", "version": fingerprint(tool) or "unknown",
@@ -546,6 +558,20 @@ def _stage_extras(r: QARun) -> dict[str, list[dict]]:
     return found
 
 
+def _idle_stages(r: QARun) -> set[str]:
+    """Stages that ran but did nothing: their artifact gives a reason and lists no piece or cue (disabled)."""
+    names = [e.artifact for e in PICTURE_LAYER_GATES] + ["graphics"]
+    idle = set()
+    for n in names:
+        p = r.ctx.w(f"{n}.json")
+        if not p.exists():
+            continue
+        doc = json.loads(p.read_text())
+        if doc.get("reason") and not (doc.get("pieces") or doc.get("cues")):
+            idle.add(n)
+    return idle
+
+
 def _engines(r: QARun) -> dict:
     state = load_state(r.ctx)
     state.setdefault("stages", {})["qa"] = {"status": "done", **(r.ctx.state.get("stages", {}).get("qa") or {})}
@@ -557,7 +583,7 @@ def _engines(r: QARun) -> dict:
         extras["render"] = [
             e | {"version": tool_fingerprint("ffmpeg") or "unknown", "isolation": "program"} for e in extras["render"]
         ]
-    return engines_block(state, tools, extras, tool_fingerprint)
+    return engines_block(state, tools, extras, tool_fingerprint, _idle_stages(r))
 
 
 # ------------------------------------------------------------------------------------------------ the stage

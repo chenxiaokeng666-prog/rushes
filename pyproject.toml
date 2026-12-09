@@ -65,6 +65,7 @@ packages = ["src/rushes"]
 [tool.ruff]
 line-length = 130
 target-version = "py311"
+extend-exclude = ["src/rushes/vendor"]  # third-party code kept verbatim
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "I"]

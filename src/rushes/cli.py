@@ -7,6 +7,7 @@
   rushes doctor                                     hardware, accelerators and installed tools
   rushes deps check|bump|docs                       component registry and update tracker
   rushes models list|fetch|path [id]                hash-verified model weights (fetch is the only download)
+  rushes review <take-dir> --profile ...            review pack for agents: strips at each cut, gate table
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
   rushes tools install|status hyperframes           pinned Node tools (install is a network use; run never is)
@@ -454,6 +455,19 @@ def cmd_cache(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_review(args: argparse.Namespace) -> int:
+    from . import review  # noqa: PLC0415
+
+    take = Path(args.take).resolve()
+    prof = _load(args)
+    if args.frames < 1:
+        raise RushesError("usage", f"--frames must be at least 1, got {args.frames}", fix="rushes review <take> --frames 8")
+    ix = review.build(_outdir(take, prof.name, args.out), set(prof.get("qa.warn_only") or []), args.frames)
+    verdict = {True: "pass", False: "FAIL", None: "not run"}[ix["pass"]]
+    _out(args, ix, f"review pack: {ix['dir']} ({len(ix['cuts'])} cut strips, qa {verdict})")
+    return 0
+
+
 def cmd_contract(args: argparse.Namespace) -> int:
     c = contract()
     _out(
@@ -569,6 +583,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--short", type=int, help="upload short N instead of the master")
     p.add_argument("--dry-run", action="store_true", help="print the request body, upload nothing")
     p.set_defaults(fn=cmd_publish)
+
+    p = sub.add_parser(
+        "review", help="write out/review/: contact sheet, a filmstrip + waveform at each cut, gate table, transcript"
+    )
+    p.add_argument("take")
+    common(p)
+    p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.add_argument("--frames", type=int, default=8, help="frames per cut strip (default 8)")
+    p.set_defaults(fn=cmd_review)
 
     p = sub.add_parser("cache", help="per-piece range cache of heavy engines: info, or gc (prune least recently used)")
     p.add_argument("action", choices=["info", "gc"])
