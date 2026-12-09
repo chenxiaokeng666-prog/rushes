@@ -17,19 +17,30 @@ from ..contract import RushesError
 from . import AgentEvent, AgentResult, AgentSession
 
 # the server child inherits the SDK's safe default environment plus Rushes' own settings (cache, models, ...)
-_PASS_PREFIXES = ("RUSHES_", "XDG_", "PYTHON")
+_PASS_PREFIXES = ("RUSHES_", "XDG_")
 
 
 class FakeAgent:
     name = "fake"
 
-    def __init__(self, script: list[tuple[str, dict]] | None = None, server_command: list[str] | None = None):
+    def __init__(
+        self,
+        script: list[tuple[str, dict]] | None = None,
+        server_command: list[str] | None = None,
+        pass_env: list[str] | tuple[str, ...] = (),
+    ):
         self.script = [(str(t), dict(a or {})) for t, a in (script or [])]
         self.server_command = server_command
+        self.pass_env = tuple(pass_env)  # extra variable names for the server (tests: PYTHONPATH for an audit hook)
 
     @classmethod
     def from_file(cls, path: Path, **kw: Any) -> FakeAgent:
-        return cls([(t, a) for t, a in json.loads(Path(path).read_text())], **kw)
+        """A JSON list of [tool, arguments] calls, or {"calls": [...], "pass_env": [names]}."""
+        data = json.loads(Path(path).read_text())
+        if isinstance(data, dict):
+            kw.setdefault("pass_env", data.get("pass_env") or ())
+            data = data.get("calls") or []
+        return cls([(t, a) for t, a in data], **kw)
 
     def unavailable(self) -> str | None:
         try:
@@ -54,7 +65,7 @@ class FakeAgent:
             if on_event:
                 on_event(ev)
 
-        cmd = self.server_command or session.mcp_command or [sys.executable, "-m", "rushes", "mcp"]
+        cmd = self.server_command or session.mcp_command or [sys.executable, "-m", "rushes", "mcp", "--root", str(session.cwd)]
         try:
             error = anyio.run(self._play, cmd, Path(session.cwd), emit)
         except Exception as e:  # noqa: BLE001  (a broken server or pipe is the session's failure, reported, not raised)
@@ -74,7 +85,9 @@ class FakeAgent:
         from mcp.client.stdio import StdioServerParameters, get_default_environment, stdio_client  # noqa: PLC0415
 
         # only the names are scanned; only Rushes' own variables are read
-        env = get_default_environment() | {k: os.environ[k] for k in list(os.environ) if k.startswith(_PASS_PREFIXES)}
+        env = get_default_environment() | {
+            k: os.environ[k] for k in list(os.environ) if k.startswith(_PASS_PREFIXES) or k in self.pass_env
+        }
         params = StdioServerParameters(command=cmd[0], args=list(cmd[1:]), env=env, cwd=str(cwd))
         async with stdio_client(params) as (read, write), ClientSession(read, write) as s:
             await s.initialize()

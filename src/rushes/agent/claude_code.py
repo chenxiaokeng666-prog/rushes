@@ -1,13 +1,20 @@
-"""Claude Code adapter: runs the user's own `claude` CLI headless with the Rushes MCP server as its only tools.
+"""Claude Code adapter: runs the user's own `claude` CLI headless, with the Rushes MCP tools and no built-in tools.
 
 Flags as listed by `claude --help` (Claude Code 2.1.340; ``--max-turns`` is accepted there but not shown in the
 help): ``-p`` (print mode), ``--output-format stream-json`` with ``--verbose`` (one JSON message per line),
-``--mcp-config`` (inline JSON) with ``--strict-mcp-config`` (no other MCP server), ``--tools ""`` (no built-in tools:
-the agent can act only through Rushes), ``--allowedTools mcp__rushes`` (the Rushes tools run without a permission
-prompt), ``--max-turns``, ``--no-session-persistence`` and optionally ``--model``. The prompt goes on stdin, because
-the variadic flags would swallow a positional prompt.
+``--mcp-config`` (inline JSON) with ``--strict-mcp-config`` (no other MCP server), ``--setting-sources user`` (no
+project or local settings, so a ``.claude/`` folder or settings file in a take folder never loads without trust),
+``--tools ""`` (no built-in tools such as the shell or file edits), ``--allowedTools mcp__rushes`` (the Rushes tools run
+without a permission prompt), ``--max-turns``, ``--no-session-persistence`` and optionally ``--model``. The prompt
+goes on stdin, because the variadic flags would swallow a positional prompt.
 
-The child inherits this process's environment unchanged and does its own login; this module never looks at it.
+What still runs: the user's own user-level settings, including their hooks and user-level memory file, apply as in
+any `claude` session the user starts. So the model has no built-in tools, but it is not a sandbox: user-level hooks
+act with the user's rights.
+
+The child starts in its own process group with the session's environment unchanged, and does its own login; this
+module never looks at the environment. Past ``session.timeout_s`` (or on an error or Ctrl-C) the group is stopped:
+SIGTERM, then SIGKILL after a grace period.
 """
 
 from __future__ import annotations
@@ -21,20 +28,20 @@ from collections.abc import Iterable, Iterator
 from typing import Any, Callable
 
 from ..contract import RushesError
-from . import AgentEvent, AgentResult, AgentSession
+from . import AgentEvent, AgentResult, AgentSession, procs
 
 SERVER = "rushes"
 PREFIX = f"mcp__{SERVER}__"
 
 
 def mcp_config(session: AgentSession) -> dict[str, Any]:
-    cmd = session.mcp_command or [sys.executable, "-m", "rushes", "mcp"]
+    cmd = session.mcp_command or [sys.executable, "-m", "rushes", "mcp", "--root", str(session.cwd)]
     return {"mcpServers": {SERVER: {"type": "stdio", "command": cmd[0], "args": list(cmd[1:])}}}
 
 
 def build_argv(session: AgentSession, exe: str = "claude") -> list[str]:
     argv = [exe, "-p", "--output-format", "stream-json", "--verbose"]
-    argv += ["--mcp-config", json.dumps(mcp_config(session)), "--strict-mcp-config"]
+    argv += ["--mcp-config", json.dumps(mcp_config(session)), "--strict-mcp-config", "--setting-sources", "user"]
     argv += ["--tools", "", "--allowedTools", f"mcp__{SERVER}"]
     argv += ["--max-turns", str(int(session.max_turns)), "--no-session-persistence"]
     if session.model:
@@ -119,24 +126,38 @@ class ClaudeCode:
                 fix="install Claude Code and log in with `claude` once; Rushes never handles the login",
             )
         events: list[AgentEvent] = []
-        p = subprocess.Popen(build_argv(session, exe), cwd=session.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        p = procs.popen(build_argv(session, exe), cwd=session.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         assert p.stdin is not None and p.stdout is not None
+        expired = threading.Event()
+
+        def expire() -> None:
+            expired.set()
+            procs.stop_group(p)
+
+        watchdog = threading.Timer(session.timeout_s, expire)
+        watchdog.daemon = True
         finished = False
+        writer = threading.Thread(target=_send, args=(p.stdin, session.prompt), daemon=True)
         try:
-            writer = threading.Thread(target=_send, args=(p.stdin, session.prompt), daemon=True)
+            watchdog.start()
             writer.start()  # a thread, so an agent that talks before it has read its whole prompt cannot deadlock us
             for ev in parse_stream(p.stdout):
                 events.append(ev)
                 if on_event:
                     on_event(ev)
             finished = True
-        finally:  # a failing consumer (or Ctrl-C) never leaves the agent running
+        finally:  # a failing consumer, Ctrl-C or the timeout never leaves the agent (or its MCP server) running
+            watchdog.cancel()
             if not finished:
-                p.terminate()
+                procs.stop_group(p)
             p.stdout.close()
         rc = p.wait()
+        procs.forget(p)
         writer.join(timeout=5)
-        return _result(events, rc)
+        res = _result(events, rc)
+        if expired.is_set():
+            res.ok, res.error = False, f"the agent did not finish within {session.timeout_s:g} s and was stopped"
+        return res
 
 
 def _send(stdin: Any, text: str) -> None:

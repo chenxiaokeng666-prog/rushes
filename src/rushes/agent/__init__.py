@@ -36,6 +36,7 @@ class AgentSession:
     max_turns: int = 8
     model: str | None = None
     mcp_command: list[str] | None = None  # how the agent starts the Rushes MCP server (default: this Python, -m rushes mcp)
+    timeout_s: float = 3600.0  # the whole session; past it the agent's process group is stopped (SIGTERM, then SIGKILL)
 
 
 @dataclass

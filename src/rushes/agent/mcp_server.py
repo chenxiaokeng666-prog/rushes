@@ -3,15 +3,24 @@
 stdio only: the server opens no port and serves exactly the agent process that started it. Each tool call runs its
 `rushes ... --json` command line in a worker thread (``tools.call_tool``) and returns the envelope as JSON text and as
 structured content; a failed command is an MCP tool error carrying the same envelope.
+
+The session root (``--root``, default the current folder) confines every path argument. Tool children write their
+logs to this server's stderr. A cancelled call stops its child's process group; when the server exits (the client
+closed the pipe) or gets SIGTERM, every running child is stopped the same way (SIGTERM, SIGKILL after a grace).
 """
 
 from __future__ import annotations
 
 import json
+import os
+import signal
+import threading
+from pathlib import Path
 from typing import Any
 
 from .. import __version__
 from ..contract import RushesError
+from . import procs
 from .tools import call_tool, tool_table
 
 INSTRUCTIONS = (
@@ -34,8 +43,9 @@ def _sdk() -> Any:
     return anyio, types, Server, stdio_server
 
 
-def build_server() -> Any:
+def build_server(root: Path | None = None) -> Any:
     anyio, types, Server, _ = _sdk()
+    root = (root or Path.cwd()).resolve()
 
     async def list_tools(ctx: Any, params: Any) -> Any:
         return types.ListToolsResult(
@@ -43,7 +53,17 @@ def build_server() -> Any:
         )
 
     async def call(ctx: Any, params: Any) -> Any:
-        env = await anyio.to_thread.run_sync(call_tool, params.name, dict(params.arguments or {}))
+        started: list[Any] = []
+
+        def work() -> dict:
+            return call_tool(params.name, dict(params.arguments or {}), root=root, on_start=started.append)
+
+        try:
+            env = await anyio.to_thread.run_sync(work, abandon_on_cancel=True)
+        except anyio.get_cancelled_exc_class():
+            for p in started:  # the client cancelled the call: stop that child's group, not the server
+                threading.Thread(target=procs.stop_group, args=(p,), daemon=True).start()
+            raise
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(env, default=str))],
             structured_content=env,
@@ -53,13 +73,22 @@ def build_server() -> Any:
     return Server("rushes", version=__version__, instructions=INSTRUCTIONS, on_list_tools=list_tools, on_call_tool=call)
 
 
-def serve() -> None:
-    """Serve on stdin/stdout until the client closes the pipe."""
+def serve(root: Path | None = None) -> None:
+    """Serve on stdin/stdout until the client closes the pipe; running tool children never outlive the server."""
     anyio, _, _, stdio_server = _sdk()
-    server = build_server()
+    server = build_server(root)
+
+    def on_term(signum: int, frame: Any) -> None:
+        procs.stop_all()
+        os._exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, on_term)
 
     async def main() -> None:
         async with stdio_server() as (read, write):
             await server.run(read, write, server.create_initialization_options())
 
-    anyio.run(main)
+    try:
+        anyio.run(main)
+    finally:
+        procs.stop_all()

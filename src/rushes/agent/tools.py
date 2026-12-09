@@ -3,13 +3,29 @@
 ``argv_for`` maps a tool call to the command line a headless caller would type; ``call_tool`` runs it as a child
 process and returns its JSON envelope unchanged. The MCP server (``rushes mcp``) and every agent adapter use these two
 functions, so an agent session and a headless run take the same code path and write the same files. The child's
-stdout is captured (it holds only the envelope); its logs go to this process's stderr. Nothing a stage or ffmpeg
-prints can reach an MCP stdio channel.
+stdout is captured (it holds only the envelope); its logs go to this process's stderr (for ``rushes mcp``: the MCP
+server's stderr, which the agent program keeps in its own log). Nothing a stage or ffmpeg prints can reach an MCP
+stdio channel.
+
+The tools are narrower than the CLI, because an agent's arguments can come from text it read (a transcript, a tool
+result) and so must be treated as untrusted:
+
+- ``--set`` takes only the keys in ``AGENT_SET_KEYS``, a reviewed allowlist of creative and quality keys. Never
+  ``llm.*`` (an endpoint plus ``api_key_env`` would send a credential anywhere), ``hardware.*``, ``publish.*``,
+  ``plugins.*``, safety gates (``scan.*``, ``qa.*``, ``lint.*``, ``stages.skip``) or any key whose value is a path,
+  URL, glob, template name, raw ffmpeg argument or environment variable name.
+- Every path argument is resolved (symlinks too) and must lie under the session root (the folder the session runs
+  in); ``..`` escapes and absolute paths elsewhere are refused. A profile or hardware preset is a bare name on the
+  normal profile search path or a ``.toml`` file under the root.
+- Each child runs in its own process group with a timeout (``RUSHES_AGENT_TOOL_TIMEOUT`` seconds, default 7200);
+  on timeout or cancel the group gets SIGTERM, then SIGKILL after a grace period (``procs``).
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -19,6 +35,124 @@ from typing import Any, Callable
 import jsonschema
 
 from ..contract import RushesError, envelope
+from . import procs
+
+DEFAULT_TOOL_TIMEOUT_S = 7200.0
+
+# The only profile keys an agent may override with `set`. Reviewed by hand: creative and quality choices whose values
+# are numbers, booleans, enums or plain text that stays in the video. Adding a key needs the same review (a test
+# checks each one exists in the schema and is not path, URL, glob or environment typed).
+AGENT_SET_KEYS: frozenset[str] = frozenset(
+    {
+        # transcript sentence building and retakes
+        "transcribe.sentence_gap",
+        "retakes.enabled",
+        "retakes.min_shared_words",
+        "retakes.filler_words",
+        "retakes.editor_phrases",
+        "retakes.cut_fragments",
+        # chapters
+        "plan.chapters",
+        "plan.chapter_every",
+        "plan.chapter_min_gap",
+        "plan.min_chapters",
+        # cut
+        "cut.engine",
+        "cut.max_pause",
+        "cut.pre_roll",
+        "cut.post_roll",
+        "cut.min_piece",
+        "cut.fade_ms",
+        "cut.silence_db",
+        "cut.max_cuts_per_min",
+        # picture
+        "picture.layout",
+        "picture.pip_corner",
+        "picture.pip_size",
+        "picture.pip_margin",
+        "picture.fit",
+        "picture.denoise",
+        # audio levels and the voice chain
+        "audio.target_lufs",
+        "audio.true_peak",
+        "audio.highpass",
+        "audio.denoise",
+        "audio.compress",
+        "audio.deess",
+        "audio.music_duck_db",
+        "audio.chain",
+        "audio.eq",
+        "audio.deplosive",
+        "audio.expander",
+        "audio.deesser",
+        "audio.duck_db",
+        "audio.duck_attack",
+        "audio.duck_release",
+        # matte, skin, bokeh
+        "matte.enabled",
+        "skin.enabled",
+        "skin.strength",
+        "skin.redness",
+        "skin.protect_beard",
+        "bokeh.enabled",
+        "bokeh.strength",
+        "bokeh.keep_sharp",
+        "bokeh.grain",
+        "bokeh.face_sharpen",
+        # graphics options
+        "graphics.enabled",
+        "graphics.link_cards",
+        "graphics.chapter_cards",
+        "graphics.min_gap",
+        "graphics.hold",
+        # camera overlay
+        "camoverlay.enabled",
+        "camoverlay.style",
+        "camoverlay.size",
+        "camoverlay.margin",
+        "camoverlay.face_share",
+        "camoverlay.busy",
+        "camoverlay.calm_ratio",
+        "camoverlay.min_dwell",
+        "camoverlay.hide_busy",
+        "camoverlay.morph_s",
+        "camoverlay.shadow",
+        # captions
+        "captions.burn",
+        "captions.style",
+        "captions.max_chars",
+        "captions.lines",
+        "captions.size",
+        "captions.position",
+        "captions.outline",
+        "captions.srt",
+        "captions.vtt",
+        "captions.max_cps",
+        "captions.place",
+        "captions.candidates",
+        "captions.busy",
+        "captions.halo_above",
+        # render size and the working files
+        "render.width",
+        "render.height",
+        "render.fps",
+        "render.export_timeline",
+        "render.mezzanine",
+        "render.keep_mezzanine",
+        # package text, thumbnails, shorts
+        "package.title",
+        "package.tags",
+        "package.hashtags",
+        "thumbnails.count",
+        "thumbnails.text",
+        "thumbnails.max_words",
+        "shorts.count",
+        "shorts.min_s",
+        "shorts.max_s",
+        "shorts.fit",
+    }
+)
+_BARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")  # a profile or preset name on the search path (no / or .)
 
 _PATH = {"type": "string", "minLength": 1, "pattern": "^[^-]"}  # never an option in disguise
 _SETS = {"type": "array", "items": {"type": "string", "pattern": "^[^=-][^=]*=.*$"}, "description": "KEY=VALUE overrides"}
@@ -169,8 +303,55 @@ def tool_table() -> list[dict[str, Any]]:
     return [{"name": n, "description": TOOLS[n].description, "inputSchema": TOOLS[n].schema} for n in sorted(TOOLS)]
 
 
-def argv_for(tool: str, args: dict | None) -> list[str]:
-    """The `rushes` command line (without the program name) a tool call stands for; ``usage`` on a bad call."""
+def _refuse(msg: str, fix: str) -> RushesError:
+    return RushesError("usage", msg, fix=fix)
+
+
+def _inside(value: str, root: Path, what: str) -> str:
+    p = Path(value)
+    p = (p if p.is_absolute() else root / p).resolve()
+    if not p.is_relative_to(root):
+        raise _refuse(
+            f"{what} {value!r} is outside the session folder {root}",
+            fix="use a path inside the folder the agent session runs in",
+        )
+    return str(p)
+
+
+def _name_or_inside(value: str, root: Path, what: str) -> str:
+    return value if _BARE_NAME.match(value) else _inside(value, root, what)
+
+
+def _check_set(items: list[str]) -> None:
+    for item in items:
+        key = item.split("=", 1)[0].strip()
+        if key not in AGENT_SET_KEYS:
+            raise _refuse(
+                f"set {key!r} is not allowed for agent tools",
+                fix="agents may set only creative and quality keys (rushes.agent.tools.AGENT_SET_KEYS); "
+                "other keys belong in a profile the user writes",
+            )
+
+
+def confine(args: dict, root: Path) -> dict:
+    """Resolve and check every path-like argument against ``root``; refuse ``set`` keys outside the allowlist."""
+    a = dict(args)
+    for k in ("take", "out"):
+        if k in a:
+            a[k] = _inside(a[k], root, k)
+    for k in ("profile", "name", "hardware"):
+        if k in a:
+            a[k] = _name_or_inside(a[k], root, k)
+    if "profile_path" in a:
+        a["profile_path"] = [_inside(d, root, "profile_path") for d in a["profile_path"]]
+    _check_set(a.get("set", []))
+    return a
+
+
+def argv_for(tool: str, args: dict | None, root: Path | None = None) -> list[str]:
+    """The `rushes` command line (without the program name) a tool call stands for; ``usage`` on a bad call.
+
+    Paths come back resolved under ``root`` (default: the current folder)."""
     spec = TOOLS.get(tool)
     if spec is None:
         raise RushesError(
@@ -184,20 +365,58 @@ def argv_for(tool: str, args: dict | None) -> list[str]:
         raise RushesError(
             "usage", f"{tool}: {where}: {e.message}", fix=f"see the input schema of {tool} (`rushes mcp --list --json`)"
         ) from None
+    a = confine(a, (root or Path.cwd()).resolve())
     return [*spec.argv(a), "--json"]
 
 
-def call_tool(tool: str, args: dict | None, *, cwd: Path | None = None) -> dict:
-    """Run one tool call as `python -m rushes <argv>` and return its envelope (an error envelope on a bad call)."""
+def tool_timeout() -> float:
+    v = os.environ.get("RUSHES_AGENT_TOOL_TIMEOUT", "")
     try:
-        argv = argv_for(tool, args)
+        return float(v) if v else DEFAULT_TOOL_TIMEOUT_S
+    except ValueError:
+        return DEFAULT_TOOL_TIMEOUT_S
+
+
+def call_tool(
+    tool: str,
+    args: dict | None,
+    *,
+    root: Path | None = None,
+    timeout: float | None = None,
+    on_start: Callable[[subprocess.Popen], None] | None = None,
+) -> dict:
+    """Run one tool call as `python -m rushes <argv>` in ``root`` and return its envelope (an error envelope on a bad
+    call, a timeout or a child that printed no envelope). Nothing starts unless the call passes ``argv_for``."""
+    root = (root or Path.cwd()).resolve()
+    try:
+        argv = argv_for(tool, args, root)
     except RushesError as e:
         return envelope(tool, False, {}, e)
-    p = subprocess.run(
-        [sys.executable, "-m", "rushes", *argv], cwd=cwd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True
+    limit = timeout if timeout is not None else tool_timeout()
+    p = procs.popen(
+        [sys.executable, "-m", "rushes", *argv], cwd=root, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True
     )
     try:
-        env = json.loads(p.stdout)
+        if on_start:
+            on_start(p)
+        try:
+            out, _ = p.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            procs.stop_group(p)
+            p.communicate()
+            err = RushesError(
+                "stage_failed",
+                f"`rushes {' '.join(argv)}` did not finish within {limit:g} s and was stopped",
+                fix="raise RUSHES_AGENT_TOOL_TIMEOUT, or run fewer stages per call (from/to/only)",
+            )
+            return envelope(argv[0], False, {}, err)
+    except BaseException:
+        procs.stop_group(p)
+        raise
+    finally:
+        procs.forget(p)
+    try:
+        env = json.loads(out)
         if isinstance(env, dict) and "rushes_json" in env:
             return env
     except json.JSONDecodeError:
