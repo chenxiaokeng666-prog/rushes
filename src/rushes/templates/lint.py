@@ -15,6 +15,10 @@
   most 12 % of the frame, blur at most 10 px on text and 20 px on surfaces (18-20 px on a full-frame surface);
 - a hold window outside 0 < min <= max <= 60 s, a box outside the frame, an unknown anchor;
 - text contrast under 4.5 between ``colors.text`` and ``colors.surface`` (composited over black and over white).
+
+Still templates (``kind = "thumbnail"``, `rushes.thumbs`) have no motion, hold, anchors or exit wrapper: they need
+``rushes-thumb.js`` instead of ``rushes-motion.js`` and a ``layout`` block (text box and face target inside the canvas,
+``depth`` flat or behind, scrim side left/right/top/bottom); the network, reference, font and contrast rules are the same.
 """
 
 from __future__ import annotations

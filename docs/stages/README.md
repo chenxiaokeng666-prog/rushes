@@ -32,7 +32,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | render | picture | Renders the master in one ffmpeg pass. | Full | [render](render.md) |
 | qa | gate | Deterministic gates on the master. | Full | [qa](qa.md) |
 | package | derived | Title variants, description, chapters, tags, upload metadata. | Simple | [package](package.md) |
-| thumbnails | derived | Real frames, optional text, scorecard. | Simple | [thumbnails](thumbnails.md) |
+| thumbnails | derived | Real frames, real cut-outs, HTML templates, feed-size scorecard. | Full | [thumbnails](thumbnails.md) |
 | shorts | derived | Stand-alone 9:16 clips with word-highlight captions. | Simple | [shorts](shorts.md) |
 | publish | (command) | Uploads the passed master to YouTube, private by default. | Full for YouTube | [publish](publish.md) |
 
