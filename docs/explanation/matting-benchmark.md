@@ -45,7 +45,9 @@ rushes bench matte --clip nasa-giss-interview_raw_1080p.mp4 --start 8 --seconds 
 ```
 
 MatAnyone 2 has no DESIGN 13 budget: it is a plugin, not a default. It runs at about half BiRefNet portrait's speed
-on the same card and is slightly steadier (0.037 % against 0.042 % of pixels flipping on still frames). Its halo
+on the same card, with comparable stability (0.037 % against 0.042 % of pixels flipping on still frames; one clip, a
+difference this small is within run-to-run noise). It was seeded with BiRefNet's own first-frame mask, so the two
+start from the same subject outline. Its halo
 score is slightly worse (0.283 against 0.270) while its edges look cleaner in the stills: BiRefNet leaves a soft
 pale fringe of the bright window around the head and shoulders and MatAnyone 2 does not, but MatAnyone 2's edge is
 harder than the (slightly defocused) source edge, and the halo score charges a hard edge on a soft step as blend
