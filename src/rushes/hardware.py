@@ -44,15 +44,6 @@ ENCODERS = {
     "amf": {"h264": "h264_amf", "hevc": "hevc_amf", "av1": "av1_amf"},
     "cpu": {"h264": "libx264", "hevc": "libx265", "av1": "libsvtav1"},
 }
-ORT_PROVIDERS = {
-    "cuda": "CUDAExecutionProvider",
-    "rocm": "ROCMExecutionProvider",
-    "directml": "DmlExecutionProvider",
-    "metal": "CoreMLExecutionProvider",
-    "coreml": "CoreMLExecutionProvider",
-    "openvino": "OpenVINOExecutionProvider",
-    "cpu": "CPUExecutionProvider",
-}
 
 CACHE = Path(os.environ.get("RUSHES_CACHE", Path.home() / ".cache" / "rushes"))
 
@@ -278,10 +269,8 @@ def pick_encoder(pref: str, codec: str = "h264", caps: dict | None = None) -> tu
 
 def ort_providers(pref: str, caps: dict | None = None) -> list[str]:
     caps = caps if caps is not None else detect(probe_encoders=False)
-    have = caps.get("onnxruntime_providers", [])
     order = STAGE_BACKENDS["picture"]["onnx"] if pref == "auto" else [pref, "cpu"]
-    chosen = [ORT_PROVIDERS[a] for a in order if a in ORT_PROVIDERS and ORT_PROVIDERS[a] in have]
-    return chosen or ["CPUExecutionProvider"]
+    return ort_provider_names(order, caps.get("onnxruntime_providers", []))
 
 
 def asr_device(pref: str, caps: dict | None = None) -> tuple[str, str]:
@@ -310,15 +299,59 @@ def suggest_profile(caps: dict) -> str:
 # --- memory-aware workers, ONNX sessions, per-stage plan (DESIGN 8.7, 13) ---------------------------------------
 
 
-def total_ram_gb() -> float:
+def _read_int(path: str) -> int | None:
     try:
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024**3
+        txt = Path(path).read_text().strip()
+        return int(txt) if txt.isdigit() else None
+    except (OSError, ValueError):
+        return None
+
+
+def total_ram_gb(cgroup_root: str = "/sys/fs/cgroup") -> float:
+    """Physical RAM in GB (Linux: also capped by a cgroup v2 `memory.max` / v1 limit); 8 GB, logged, when unknown."""
+    sysname = platform.system()
+    host: float | None = None
+    try:
+        if sysname == "Windows":
+            import ctypes  # noqa: PLC0415
+
+            class _Mem(ctypes.Structure):
+                _fields_ = [  # noqa: RUF012
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _Mem()
+            st.dwLength = ctypes.sizeof(_Mem)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):  # type: ignore[attr-defined]
+                host = st.ullTotalPhys / 1024**3
+        elif sysname == "Darwin":
+            out = _cmd(["sysctl", "-n", "hw.memsize"]).strip()
+            host = int(out) / 1024**3 if out.isdigit() else None
+        else:
+            host = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024**3
     except (OSError, ValueError, AttributeError):
-        return 8.0
+        host = None
+    if host is None:
+        log("hardware: could not detect physical RAM; assuming 8 GB (set hardware.max_memory_gb to override)")
+        host = 8.0
+    if sysname == "Linux":
+        limits = [_read_int(f"{cgroup_root}/memory.max"), _read_int(f"{cgroup_root}/memory/memory.limit_in_bytes")]
+        caps = [v / 1024**3 for v in limits if v and v / 1024**3 < host]
+        if caps:
+            return min(caps)
+    return host
 
 
 def max_memory_gb(configured: float | None = 0, total_gb: float | None = None) -> float:
-    """`hardware.max_memory_gb`; 0 or unset means 60 % of physical RAM."""
+    """`hardware.max_memory_gb`; 0 or unset means 60 % of physical RAM (or of the container's limit)."""
     if configured and configured > 0:
         return float(configured)
     return 0.6 * (total_gb if total_gb is not None else total_ram_gb())
@@ -333,7 +366,7 @@ def workers_for(mem_gb: float, max_memory_gb: float, cpu_count: int) -> int:
     return max(1, cpus if fit >= cpus else int(fit))
 
 
-# backend -> ONNX Runtime execution providers, best first
+# backend -> ONNX Runtime execution providers, best first (the one place this mapping lives)
 _BACKEND_PROVIDERS: dict[str, tuple[str, ...]] = {
     "cuda": ("CUDAExecutionProvider",),
     "rocm": ("MIGraphXExecutionProvider", "ROCMExecutionProvider"),
@@ -367,58 +400,54 @@ def ort_session(model: Path, providers: list[str]):  # noqa: ANN201
     return ort.InferenceSession(str(model), sess_options=opts, providers=names)
 
 
-# Families whose engines are not registered yet; the plan still reports them from the profile keys.
-PLAN_FAMILIES: dict[str, dict] = {
-    "matte": {"default_engine": "birefnet", "onnx": True, "enabled_key": "matte.enabled"},
-}
-# Backends with a real run behind them. Everything else is "implemented, untested" (DESIGN 19, Hardware verification).
-CONFIRMED_BACKENDS = {"cpu", "vaapi"}
-CPU_RTF_WARNINGS = {"birefnet": "about 10-15x real time on CPU; a GPU backend or engine = mediapipe is much faster"}
-
-
-def _available_backends(caps: dict) -> list[str]:
+def available_backends(caps: dict) -> list[str]:
+    """Model-runtime backends the detected onnxruntime providers offer, best first, CPU last."""
     have = set(caps.get("onnxruntime_providers", []))
-    out = [b for b in STAGE_BACKENDS["picture"]["onnx"] if b != "cpu" and ORT_PROVIDERS.get(b) in have]
-    if "MIGraphXExecutionProvider" in have and "rocm" not in out:
-        out.append("rocm")
+    out = [b for b in STAGE_BACKENDS["picture"]["onnx"] if b != "cpu" and have & set(_BACKEND_PROVIDERS.get(b, ()))]
     return out + ["cpu"]
 
 
+# Backends no runner has confirmed yet (DESIGN 19, Hardware verification); everything else here has a real run behind it.
+UNTESTED_BACKENDS = frozenset({"cuda", "rocm", "coreml", "directml", "openvino", "mps"})
+# Engine id -> what is slow on CPU (DESIGN 13 budgets).
+SLOW_ON_CPU = {"matte/birefnet": "about 10-15x real time on CPU (DESIGN 13); a GPU backend avoids this"}
+# Families whose engines are not registered yet (matte arrives in V2): engine and memory placeholders only.
+PLACEHOLDER_FAMILIES: dict[str, dict] = {"matte": {"engine": "matte/birefnet", "mem_gb": 4.0}}
+
+
 def stage_plan(profile, caps: dict) -> dict[str, dict]:  # noqa: ANN001
-    """Per stage family: the engine and backend this machine would use, plus warnings (DESIGN 8.7)."""
-    accel = profile.get("hardware.accel", "auto") or "auto"
-    plan: dict[str, dict] = {}
+    """Per family: the engine id and backend this machine would use, workers and warnings (DESIGN 8.7)."""
+    from .contract import RushesError  # noqa: PLC0415
+    from .engines import PORTS  # noqa: PLC0415
+    from .engines.select import plan_family  # noqa: PLC0415
+
     cap_mem = max_memory_gb(profile.get("hardware.max_memory_gb", 0))
     cpus = int(caps.get("cpu_count") or os.cpu_count() or 1)
-    fams: dict[str, dict] = {k: dict(v) for k, v in PLAN_FAMILIES.items()}
-    try:
-        from .engines import PORTS  # noqa: PLC0415
-
-        for fam, prt in PORTS.items():
-            if prt.core and prt.engines() and fam not in fams:
-                fams[fam] = {"default_engine": "auto", "onnx": False}
-    except ImportError:
-        pass
-    for fam, info in fams.items():
-        engine = profile.get(f"{fam}.engine", info["default_engine"]) or info["default_engine"]
-        warnings: list[str] = []
-        if profile.get(info.get("enabled_key", ""), True) is False:
-            plan[fam] = {"engine": engine, "backend": None, "enabled": False, "warnings": []}
+    plan: dict[str, dict] = {}
+    for fam, prt in PORTS.items():
+        if not prt.core or not prt.engines():
             continue
-        avail = _available_backends(caps)
-        backend = (accel if accel in avail else "cpu") if accel != "auto" else avail[0]
-        if accel not in ("auto", "cpu") and backend == "cpu":
-            warnings.append(f"{fam}: hardware.accel = {accel} is not available here; falling back to CPU")
-        if backend == "cpu" and engine in CPU_RTF_WARNINGS:
-            warnings.append(f"{fam} on CPU with {engine}: {CPU_RTF_WARNINGS[engine]}")
-        if backend not in CONFIRMED_BACKENDS:
-            warnings.append(f"{fam}: the {backend} path is implemented, untested (no runner has confirmed it yet)")
-        mem = 4.0 if fam == "matte" else 1.0
-        plan[fam] = {
-            "engine": engine,
-            "backend": backend,
-            "enabled": True,
-            "workers": workers_for(mem, cap_mem, cpus),
-            "warnings": warnings,
-        }
+        try:
+            eid, backends, man = plan_family(prt, profile, caps)
+            plan[fam] = _entry(eid, backends[0], man.mem_gb, cap_mem, cpus)
+        except RushesError as e:
+            plan[fam] = {"engine": None, "backend": None, "workers": 0, "warnings": [f"{fam}: {e}"]}
+    for fam, ph in PLACEHOLDER_FAMILIES.items():
+        if fam in plan or (fam in PORTS and PORTS[fam].engines()):
+            continue
+        choice = profile.get(f"{fam}.engine", "auto") or "auto"
+        eid = ph["engine"] if choice == "auto" else (choice if "/" in choice else f"{fam}/{choice}")
+        accel = profile.get("hardware.accel", "auto") or "auto"
+        avail = available_backends(caps)
+        backend = avail[0] if accel == "auto" else (accel if accel in avail else "cpu")
+        plan[fam] = _entry(eid, backend, ph["mem_gb"], cap_mem, cpus)
     return plan
+
+
+def _entry(engine_id: str, backend: str, mem_gb: float, cap_mem: float, cpus: int) -> dict:
+    warnings: list[str] = []
+    if backend == "cpu" and engine_id in SLOW_ON_CPU:
+        warnings.append(f"{engine_id} on CPU: {SLOW_ON_CPU[engine_id]}")
+    if backend in UNTESTED_BACKENDS:
+        warnings.append(f"{engine_id} on {backend}: implemented, untested (no runner has confirmed this backend yet)")
+    return {"engine": engine_id, "backend": backend, "workers": workers_for(mem_gb, cap_mem, cpus), "warnings": warnings}

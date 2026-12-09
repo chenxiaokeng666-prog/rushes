@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import jsonschema
 
 from ..contract import RushesError
+from ..hardware import available_backends
 from ..util import log
 from .ports import ENGINE_BACKENDS, PORTS, BoundEngine, Engine, EngineError, Port
 
@@ -38,22 +39,17 @@ def probed_backends(engine: Engine, accel: str = "auto") -> tuple[str, ...]:
     return tuple([b for b in ok if b != "cpu"] + [b for b in ok if b == "cpu"])
 
 
-def select(family: str, ctx: Ctx) -> BoundEngine:
-    allow = set(ctx.p("plugins.allow") or [])
-    if allow:
-        from .subprocess_adapter import discover  # noqa: PLC0415
-
-        discover(allow)
-    port = PORTS.get(family)
-    if port is None or not port.engines():
+def _resolve(port: Port, choice: str, allow: set[str], accel: str, stage: str | None, caps: dict | None = None):  # noqa: ANN202
+    """The one resolver: (engine, probed backends) for a family, or a RushesError saying why not."""
+    family = port.family
+    engines = port.engines()
+    if not engines:
         raise EngineError(
             "unavailable",
             f"no engines registered for {family}",
             fix="install the extra or plugin that provides one, or skip the stage",
-            stage=ctx.stage,
+            stage=stage,
         )
-    engines = port.engines()
-    choice = ctx.p(f"{family}.engine", "auto") or "auto"
     if choice == "auto":
         cands = list(engines.values())
     elif choice in engines:
@@ -63,19 +59,19 @@ def select(family: str, ctx: Ctx) -> BoundEngine:
             "profile_invalid",
             f"{family}.engine = {choice!r} is not a known engine",
             fix=f"use auto or one of: {', '.join(engines)}",
-            stage=ctx.stage,
+            stage=stage,
         )
-    accel = ctx.p("hardware.accel", "auto") or "auto"
     blocked, unavailable = [], []
     for eng in cands:
         if not allowed(eng, allow):
             blocked.append(eng.manifest)
             continue
         backends = probed_backends(eng, accel)
+        if caps is not None:  # doctor: also honour what detection found on this machine
+            have = set(available_backends(caps))
+            backends = tuple(b for b in backends if b in have or b not in ENGINE_BACKENDS)
         if backends:
-            bound = BoundEngine(eng, backends)
-            check_params(port, bound, ctx)
-            return bound
+            return eng, backends
         unavailable.append(eng.manifest.id)
     if blocked and not unavailable:
         ids = ", ".join(f"{m.id} ({m.licence})" for m in blocked)
@@ -83,15 +79,50 @@ def select(family: str, ctx: Ctx) -> BoundEngine:
             "licence_blocked",
             f"{family}: plugin engine(s) not opted in: {ids}",
             fix=f'add the engine id to plugins.allow in the profile, e.g. plugins.allow = ["{blocked[0].id}"], after reading its licence',
-            stage=ctx.stage,
+            stage=stage,
         )
     raise EngineError(
         "unavailable",
         f"{family}: no backend passed its probe for {', '.join(unavailable)} (hardware.accel = {accel})"
         + (f"; not opted in: {', '.join(m.id for m in blocked)}" if blocked else ""),
         fix="set hardware.accel = auto or cpu, or install the engine's runtime",
-        stage=ctx.stage,
+        stage=stage,
     )
+
+
+def plan_family(port: Port, profile, caps: dict | None = None):  # noqa: ANN001, ANN201
+    """(engine id, probed backends, manifest) a run would use for this port: what `rushes doctor` reports.
+
+    Same licence gate, ``plugins.allow``, ``<family>.engine`` and ``hardware.accel`` rules as `select`; with ``caps``
+    (from `hardware.detect`) backends the machine does not offer are dropped too.
+    """
+    allow = set(profile.get("plugins.allow") or [])
+    choice = profile.get(f"{port.family}.engine", "auto") or "auto"
+    accel = profile.get("hardware.accel", "auto") or "auto"
+    eng, backends = _resolve(port, choice, allow, accel, None, caps)
+    return eng.manifest.id, backends, eng.manifest
+
+
+def select(family: str, ctx: Ctx) -> BoundEngine:
+    allow = set(ctx.p("plugins.allow") or [])
+    if allow:
+        from .subprocess_adapter import discover  # noqa: PLC0415
+
+        discover(allow)
+    port = PORTS.get(family)
+    if port is None:
+        raise EngineError(
+            "unavailable",
+            f"no engines registered for {family}",
+            fix="install the extra or plugin that provides one, or skip the stage",
+            stage=ctx.stage,
+        )
+    choice = ctx.p(f"{family}.engine", "auto") or "auto"
+    accel = ctx.p("hardware.accel", "auto") or "auto"
+    eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
+    bound = BoundEngine(eng, backends)
+    check_params(port, bound, ctx)
+    return bound
 
 
 def check_params(port: Port, bound: BoundEngine, ctx: Ctx) -> None:

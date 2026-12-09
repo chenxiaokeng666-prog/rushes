@@ -188,10 +188,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "transcribe (faster-whisper)": "/".join(asr_device(accel, caps)),
         "models (onnxruntime)": ", ".join(ort_providers(accel, caps)),
     }
-    prof = load(args.profile or "talking-head", None, None, [f"hardware.accel={accel}"] if args.accel else None)
-    stages = stage_plan(prof, caps)
-    budget = max_memory_gb(prof.get("hardware.max_memory_gb", 0))
-    plan_warnings = [w for v in stages.values() for w in v["warnings"]]
+    stages: dict = {}
+    plan_warnings: list[str] = []
+    prof = None
+    try:
+        prof = load(args.profile or "talking-head", None, None, [f"hardware.accel={accel}"] if args.accel else None)
+        stages = stage_plan(prof, caps)
+        plan_warnings = [w for v in stages.values() for w in v["warnings"]]
+    except ProfileError as e:
+        plan_warnings = [f"per-stage plan unavailable: profile {args.profile or 'talking-head'} is invalid: {e}"]
+    budget = max_memory_gb(prof.get("hardware.max_memory_gb", 0) if prof else 0)
     data = {
         "caps": caps,
         "suggested_hardware_profile": suggest_profile(caps),
@@ -235,6 +241,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     L.append(f"with accel={accel}: " + "; ".join(f"{k}: {v}" for k, v in plan.items()))
     L.append(f"memory budget per stage: {budget:.1f} GB (hardware.max_memory_gb, 0 = 60 % of RAM)")
     L.append("per-stage plan:")
+    L.extend(f"  warning: {w}" for w in plan_warnings if not stages)
     for fam, e in stages.items():
         L.append(
             f"  {fam}: {e['engine']} on {e['backend'] or 'disabled'}" + (f", {e['workers']} workers" if e.get("workers") else "")

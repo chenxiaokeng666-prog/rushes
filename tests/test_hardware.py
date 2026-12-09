@@ -51,8 +51,58 @@ def test_max_memory_default_is_sixty_percent_of_ram():
 def test_doctor_warns_cpu_birefnet():
     plan = hardware.stage_plan(load("talking-head"), CPU_ONLY)
     matte = plan["matte"]
-    assert matte["backend"] == "cpu"
+    assert matte["backend"] == "cpu" and matte["engine"] == "matte/birefnet"
     assert any("matte" in w and "CPU" in w for w in matte["warnings"])
+
+
+@pytest.fixture
+def matte_port():
+    from rushes.engines import PORTS, Port  # noqa: PLC0415
+
+    port = Port("matte", core=True)
+
+    @port.engine("matte/birefnet", licence="MIT", backends=("cuda", "cpu"), params={}, mem_gb=6.0)
+    def birefnet(req, ctx):
+        return None
+
+    yield port
+    del PORTS["matte"]
+
+
+def test_plan_uses_the_registered_engine_and_manifest(matte_port):
+    plan = hardware.stage_plan(load("talking-head"), CPU_ONLY)
+    m = plan["matte"]
+    assert (m["engine"], m["backend"]) == ("matte/birefnet", "cpu")  # caps have no CUDA provider: dropped
+    assert any("matte/birefnet on CPU" in w for w in m["warnings"])
+    assert m["workers"] == hardware.workers_for(6.0, hardware.max_memory_gb(0), 8)
+    gpu = {**CPU_ONLY, "onnxruntime_providers": ["CUDAExecutionProvider", "CPUExecutionProvider"]}
+    g = hardware.stage_plan(load("talking-head"), gpu)["matte"]
+    assert g["backend"] == "cuda" and any("implemented, untested" in w for w in g["warnings"])
+
+
+def test_plan_and_select_agree_on_engine_and_backends(matte_port, tmp_path):
+    from rushes.engines import select  # noqa: PLC0415
+    from rushes.engines.select import plan_family  # noqa: PLC0415
+    from rushes.pipeline import Ctx  # noqa: PLC0415
+    from rushes.profiles import Profile  # noqa: PLC0415
+
+    for accel in ("auto", "cpu", "vaapi", "cuda"):
+        prof = Profile(name="t", path=tmp_path / "t.toml", values={"hardware.accel": accel, "plugins.allow": []})
+        ctx = Ctx(take=tmp_path, outdir=tmp_path / "o", profile=prof)
+        bound = select("matte", ctx)
+        eid, backends, man = plan_family(matte_port, prof)
+        assert (eid, backends, man.mem_gb) == (bound.manifest.id, bound.backends, 6.0)
+    # an encoder-only accel value does not restrict model backends
+    assert plan_family(matte_port, prof)[1] == ("cuda", "cpu")
+    cpu = Profile(name="t", path=tmp_path / "t.toml", values={"hardware.accel": "vaapi", "plugins.allow": []})
+    assert plan_family(matte_port, cpu)[1] == ("cuda", "cpu")
+
+
+def test_plan_reports_unresolvable_family_as_warning(matte_port):
+    prof = load("talking-head")
+    object.__setattr__(prof, "values", {**prof.values, "matte.engine": "nope"})
+    m = hardware.stage_plan(prof, CPU_ONLY)["matte"]
+    assert m["engine"] is None and any("not a known engine" in w for w in m["warnings"])
 
 
 def test_plan_says_untested_for_unconfirmed_gpu_paths():
@@ -99,11 +149,46 @@ def test_ort_session_disables_cpu_arena(monkeypatch, tmp_path):
     assert seen["providers"] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
-def test_doctor_json_carries_stage_plan(capsys):
+def test_doctor_json_carries_stage_plan(capsys, monkeypatch):
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
-    assert "stage_plan" in env["data"] and "matte" in env["data"]["stage_plan"]
+    assert env["data"]["stage_plan"]["matte"]["backend"] == "cpu"
     assert env["data"]["max_memory_gb"] > 0
+    assert any("matte/birefnet on CPU" in w for w in env["warnings"])
+
+
+def test_doctor_bad_profile_is_a_warning_not_a_crash(capsys, monkeypatch):
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
+    main(["doctor", "--json", "--profile", "no-such-profile"])
+    env = json.loads(capsys.readouterr().out)
+    assert env["ok"] is True and env["data"]["caps"]["cpu_count"] == 8
+    assert any("per-stage plan unavailable" in w for w in env["warnings"])
+
+
+def test_memory_detection_respects_cgroup_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(hardware.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(hardware.os, "sysconf", lambda k: {"SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": 64 * 1024**3 // 4096}[k])
+    assert hardware.total_ram_gb(str(tmp_path)) == pytest.approx(64.0)
+    (tmp_path / "memory.max").write_text(str(4 * 1024**3))
+    assert hardware.total_ram_gb(str(tmp_path)) == pytest.approx(4.0)
+    (tmp_path / "memory.max").write_text("max")  # unlimited: host RAM
+    assert hardware.total_ram_gb(str(tmp_path)) == pytest.approx(64.0)
+
+
+def test_memory_detection_falls_back_and_logs(monkeypatch):
+    logged = []
+    monkeypatch.setattr(hardware, "log", logged.append)
+    monkeypatch.setattr(hardware.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(hardware, "_cmd", lambda *a, **k: "")
+    assert hardware.total_ram_gb() == 8.0
+    assert any("could not detect physical RAM" in m for m in logged)
+
+
+def test_memory_detection_macos_sysctl(monkeypatch):
+    monkeypatch.setattr(hardware.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(hardware, "_cmd", lambda *a, **k: str(16 * 1024**3) + "\n")
+    assert hardware.total_ram_gb() == pytest.approx(16.0)
 
 
 def test_max_memory_key_in_schema():
