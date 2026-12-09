@@ -305,6 +305,19 @@ def _ports(ports: list[Port] | None) -> list[Port]:
     return builtin_ports()
 
 
+# A section Rushes does not know is a plugin engine family: it may hold only `engine` and `params` (checked against
+# the plugin's own params schema when it is selected).
+PLUGIN_FAMILY: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "description": "A plugin engine family: engine id and its params.",
+    "properties": {
+        "engine": {"type": S, "description": "Plugin engine id (must also be in plugins.allow), or auto."},
+        "params": {"type": D, "description": "Plugin engine parameters."},
+    },
+}
+
+
 def _engine_key(family: str) -> dict[str, Any]:
     return {"type": S, "description": f"{family} engine id, or auto (the first allowed engine whose backend probe passes)."}
 
@@ -331,7 +344,7 @@ def json_schema(ports: list[Port] | None = None) -> dict[str, Any]:
         "$id": "https://rushes.dev/schema/profile.json",
         "title": "Rushes profile",
         "type": "object",
-        "additionalProperties": False,
+        "additionalProperties": PLUGIN_FAMILY,
         "properties": props,
     }
 

@@ -13,16 +13,20 @@ import dataclasses
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from .ports import ENGINE_ERROR_KINDS, EngineCtx, EngineError, Manifest, port
+from .ports import ENGINE_ERROR_KINDS, EngineCtx, EngineError, Manifest, port, validate_manifest_fields
 
 PROTOCOL = 1
+DEFAULT_IDLE_TIMEOUT_S = 600.0
+POSIX = os.name == "posix"
 ENV_KEEP = {"PATH", "HOME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "LD_LIBRARY_PATH", "VK_ICD_FILENAMES"}
 ENV_PREFIXES = ("LC_", "CUDA_", "NVIDIA_", "HIP_", "ROCR_", "HSA_", "GPU_")
 
@@ -45,33 +49,49 @@ def _jsonable(obj: Any) -> Any:
 
 
 class SubprocessEngine:
+    """An out-of-process engine. ``timeout`` bounds manifest and probe; a run may take any time but must print a
+    progress or result line at least every ``idle_timeout_s`` seconds (manifest field, default 600)."""
+
     def __init__(self, cmd: Sequence[str | Path], *, env_allow: Sequence[str] = (), timeout: float = 60.0):
         self.cmd = [str(c) for c in cmd]
         self.env_allow = tuple(env_allow)
-        self.timeout = timeout  # for manifest and probe; run has no time limit (long jobs checkpoint)
+        self.timeout = timeout
+        self.idle_timeout_s = DEFAULT_IDLE_TIMEOUT_S
         self._manifest: Manifest | None = None
+
+    @property
+    def name(self) -> str:
+        return Path(self.cmd[-1]).name
 
     @property
     def manifest(self) -> Manifest:
         if self._manifest is None:
             r = self._call({"op": "manifest"}, timeout=self.timeout)
+            m = r.get("manifest")
+            if not isinstance(m, dict):
+                raise EngineError("protocol", f"{self.name}: manifest reply without a manifest object")
+            raw: dict[str, Any] = {"params_schema": {"type": "object", "properties": {}}, **m, "isolation": "subprocess"}
             try:
-                m = dict(r["manifest"])
-                self._manifest = Manifest(
-                    id=str(m["id"]),
-                    family=str(m["family"]),
-                    version=str(m["version"]),
-                    licence=str(m["licence"]),
-                    isolation="subprocess",
-                    backends=tuple(m["backends"]),
-                    params_schema=dict(m.get("params_schema") or {"type": "object", "properties": {}}),
-                    weights=tuple(m.get("weights") or ()),
-                    unit=m.get("unit", "whole"),
-                    overlap_s=float(m.get("overlap_s", 0.0)),
-                    mem_gb=float(m.get("mem_gb", 1.0)),
-                )
-            except (KeyError, TypeError, ValueError) as e:
-                raise EngineError("protocol", f"{self.cmd[-1]}: bad manifest: {e!r}") from e
+                validate_manifest_fields(raw)
+                idle = raw.get("idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)
+                if not isinstance(idle, (int, float)) or isinstance(idle, bool) or idle <= 0:
+                    raise ValueError("idle_timeout_s must be a positive number")
+            except ValueError as e:
+                raise EngineError("protocol", f"{self.name}: bad manifest: {e}") from e
+            self.idle_timeout_s = float(idle)
+            self._manifest = Manifest(
+                id=raw["id"],
+                family=raw["family"],
+                version=raw["version"],
+                licence=raw["licence"],
+                isolation="subprocess",
+                backends=tuple(raw["backends"]),
+                params_schema=raw["params_schema"],
+                weights=tuple(raw.get("weights") or ()),
+                unit="range" if raw.get("unit") == "range" else "whole",
+                overlap_s=float(raw.get("overlap_s", 0.0)),
+                mem_gb=float(raw.get("mem_gb", 1.0)),
+            )
         return self._manifest
 
     def probe(self, backend: str) -> bool:
@@ -84,16 +104,32 @@ class SubprocessEngine:
 
     def run(self, req: Any, ctx: EngineCtx) -> Any:
         ctx.scratch.mkdir(parents=True, exist_ok=True)
+        _ = self.manifest  # loads idle_timeout_s
+        idle = self.idle_timeout_s
         payload = {**_jsonable(req), "out_dir": str(ctx.scratch.resolve())}
         msg = {"op": "run", "req": payload, "backend": ctx.backend, "params": _jsonable(ctx.params)}
-        r = self._call(msg, timeout=None, on_progress=lambda p: ctx.log(f"progress {p}"))
+        r = self._call(msg, timeout=idle, on_progress=lambda p: ctx.log(f"progress {p}"), timeout_kind="failed")
         if "res" not in r:
-            raise EngineError("protocol", f"{self.cmd[-1]}: result without res")
+            raise EngineError("protocol", f"{self.name}: result without res")
         return r["res"]
 
-    def _call(self, msg: dict, *, timeout: float | None, on_progress: Callable[[Any], None] | None = None) -> dict:
-        name = Path(self.cmd[-1]).name
+    def _call(
+        self,
+        msg: dict,
+        *,
+        timeout: float,
+        on_progress: Callable[[Any], None] | None = None,
+        timeout_kind: str = "unavailable",
+    ) -> dict:
+        """One request in, lines out until the result. ``timeout`` is the longest silence allowed on stdout."""
+        name = self.name
         with tempfile.TemporaryFile() as err:
+
+            def tail() -> str:
+                err.seek(0)
+                t = err.read()[-500:].decode(errors="replace").strip()
+                return f"; stderr: {t}" if t else ""
+
             try:
                 proc = subprocess.Popen(  # noqa: S603 - the command comes from an opted-in plugin
                     self.cmd,
@@ -101,19 +137,34 @@ class SubprocessEngine:
                     stdout=subprocess.PIPE,
                     stderr=err,
                     env=scrubbed_env(self.env_allow),
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    start_new_session=POSIX,
                 )
             except OSError as e:
                 raise EngineError("unavailable", f"{name}: cannot start: {e}") from e
-            timer = threading.Timer(timeout, proc.kill) if timeout else None
-            if timer:
-                timer.start()
+            last = [time.monotonic()]
+            timed_out = threading.Event()
+            done = threading.Event()
+
+            def watchdog() -> None:
+                while not done.wait(min(1.0, timeout / 4)):
+                    if time.monotonic() - last[0] > timeout:
+                        timed_out.set()
+                        _kill(proc)
+                        return
+
+            threading.Thread(target=watchdog, daemon=True).start()
             result: dict | None = None
             try:
                 assert proc.stdin and proc.stdout
-                proc.stdin.write(json.dumps({"rushes_engine": PROTOCOL, **msg}) + "\n")
-                proc.stdin.close()
+                try:
+                    proc.stdin.write(json.dumps({"rushes_engine": PROTOCOL, **msg}) + "\n")
+                    proc.stdin.close()
+                except BrokenPipeError as e:
+                    raise EngineError("protocol", f"{name}: closed stdin before reading the request{tail()}") from e
                 for line in proc.stdout:
+                    last[0] = time.monotonic()
                     if not line.strip():
                         continue
                     try:
@@ -121,32 +172,39 @@ class SubprocessEngine:
                     except json.JSONDecodeError:
                         obj = None
                     if not isinstance(obj, dict):
-                        raise EngineError("protocol", f"{name}: not a JSON object on stdout: {line[:200]!r}")
+                        raise EngineError("protocol", f"{name}: not a JSON object on stdout: {line[:200]!r}{tail()}")
                     if "ok" not in obj:
                         if "progress" in obj and on_progress:
                             on_progress(obj["progress"])
                         continue
                     result = obj
                     break
-            except BrokenPipeError as e:
-                raise EngineError("protocol", f"{name}: closed stdin before reading the request") from e
             finally:
-                if timer:
-                    timer.cancel()
-                if proc.poll() is None:
-                    proc.kill()
+                done.set()
+                _kill(proc)
                 proc.wait()
+            if timed_out.is_set() and result is None:
+                raise EngineError(timeout_kind, f"{name}: no output for {timeout:g} s during {msg['op']}; killed{tail()}")
             if result is None:
-                err.seek(0)
-                tail = err.read()[-500:].decode(errors="replace").strip()
-                raise EngineError(
-                    "protocol", f"{name}: exited ({proc.returncode}) without a result" + (f": {tail}" if tail else "")
-                )
-        if result.get("ok") is True:
-            return result
-        e = result.get("error") or {}
-        kind = str(e.get("kind")) if e.get("kind") in ENGINE_ERROR_KINDS else "protocol"
-        raise EngineError(kind, f"{name}: {e.get('message') or 'failed without a message'}")
+                raise EngineError("protocol", f"{name}: exited ({proc.returncode}) without a result{tail()}")
+            if result.get("ok") is True:
+                return result
+            e = result.get("error")
+            e = e if isinstance(e, dict) else {"message": str(e) if e is not None else ""}
+            kind = str(e.get("kind")) if e.get("kind") in ENGINE_ERROR_KINDS else "protocol"
+            raise EngineError(kind, f"{name}: {e.get('message') or 'failed without a message'}{tail()}")
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    """Kill the plugin and anything it started. On POSIX the whole process group goes, even after the plugin itself
+    exited (called before ``wait()``, so the group id cannot have been reused)."""
+    try:
+        if POSIX:
+            os.killpg(proc.pid, signal.SIGKILL)
+        elif proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
 
 
 def discover(allow: set[str], *, path: str | None = None) -> list[SubprocessEngine]:

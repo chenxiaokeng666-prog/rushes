@@ -218,9 +218,20 @@ def validate(prof: Profile) -> list[str]:
     """Clear, actionable errors: file, key, problem, and a did-you-mean for typos."""
     tree = prof.tree()
     errs = []
-    v = jsonschema.Draft202012Validator(json_schema())
+    schema = json_schema()
+    sections = list(schema["properties"])
+    v = jsonschema.Draft202012Validator(schema)
     for e in sorted(v.iter_errors(tree), key=lambda e: list(e.absolute_path)):
         path = ".".join(str(x) for x in e.absolute_path)
+        top = str(e.absolute_path[0]) if e.absolute_path else ""
+        if top and top not in sections:  # an unknown section is read as a plugin family; report it as a typo first
+            hint = difflib.get_close_matches(top, sections, n=1)
+            src = next((s for kk, s in prof.source.items() if kk == top or kk.startswith(top + ".")), "?")
+            msg = f"{top}: unknown section (in {src})" + (f"; did you mean '{hint[0]}'?" if hint else "")
+            msg += "; a plugin engine family section may hold only engine and params"
+            if msg not in errs:
+                errs.append(msg)
+            continue
         if e.validator == "additionalProperties":
             parent = path
             bad = [k for k in (e.instance or {}) if k not in (e.schema.get("properties") or {})]

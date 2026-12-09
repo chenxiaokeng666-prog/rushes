@@ -3,7 +3,21 @@
  "$id": "https://rushes.dev/schema/profile.json",
  "title": "Rushes profile",
  "type": "object",
- "additionalProperties": false,
+ "additionalProperties": {
+  "type": "object",
+  "additionalProperties": false,
+  "description": "A plugin engine family: engine id and its params.",
+  "properties": {
+   "engine": {
+    "type": "string",
+    "description": "Plugin engine id (must also be in plugins.allow), or auto."
+   },
+   "params": {
+    "type": "object",
+    "description": "Plugin engine parameters."
+   }
+  }
+ },
  "properties": {
   "name": {
    "type": "string",

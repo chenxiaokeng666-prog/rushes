@@ -2,12 +2,15 @@
 """A tiny engine speaking the Rushes subprocess protocol (stdlib only), for tests.
 
 Ops: manifest, probe (cpu only), run (value * params.gain, written to <out_dir>/out.txt, one progress line).
-Test switches: argv --family NAME, --garbage-manifest; req keys "garbage", "fail" (an error kind), "env".
+Test switches: argv --family NAME, --garbage-manifest, --bad-backends, --idle SECONDS; req keys "garbage", "bytes",
+"fail" (an error kind), "bad_error", "hang", "env".
 """
 
 import json
 import os
+import subprocess
 import sys
+import time
 
 FAMILY = sys.argv[sys.argv.index("--family") + 1] if "--family" in sys.argv else "fake"
 
@@ -24,16 +27,18 @@ for line in sys.stdin:
         if "--garbage-manifest" in sys.argv:
             print("hello, I am not JSON", flush=True)
             continue
+        idle = {"idle_timeout_s": float(sys.argv[sys.argv.index("--idle") + 1])} if "--idle" in sys.argv else {}
         say(
             {
                 "ok": True,
                 "manifest": {
+                    **idle,
                     "id": f"{FAMILY}/echo",
                     "family": FAMILY,
                     "version": "1.0",
                     "licence": "CC-BY-NC-4.0",
                     "isolation": "subprocess",
-                    "backends": ["cuda", "cpu"],
+                    "backends": "cpu" if "--bad-backends" in sys.argv else ["cuda", "cpu"],
                     "params_schema": {"type": "object", "properties": {"gain": {"type": "integer", "default": 1}}},
                 },
             }
@@ -45,7 +50,23 @@ for line in sys.stdin:
         if req.get("garbage"):
             print("{not json", flush=True)
             continue
+        if req.get("bytes"):
+            sys.stdout.buffer.write(b"\xff\xfe\x00garbage\n")
+            sys.stdout.flush()
+            continue
+        if req.get("bad_error"):
+            say({"ok": False, "error": "boom"})
+            continue
+        if req.get("hang"):
+            # a child in the same process group must die with us
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            with open(os.path.join(req["out_dir"], "child.pid"), "w") as f:
+                f.write(str(child.pid))
+            time.sleep(60)
+            continue
         if req.get("fail"):
+            sys.stderr.write("detail from stderr\n")
+            sys.stderr.flush()
             say({"ok": False, "error": {"kind": req["fail"], "message": "asked to fail"}})
             continue
         say({"progress": 0.5})

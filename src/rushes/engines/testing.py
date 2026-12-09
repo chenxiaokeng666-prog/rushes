@@ -49,6 +49,18 @@ def fake_flaky_gpu(req: FakeReq, ctx: EngineCtx) -> FakeRes:
     return _compute(req, ctx)
 
 
+@FAKE_PORT.engine("fake/raises-on-gpu", licence="MIT", backends=("cuda", "cpu"), params=_GAIN)
+def fake_raises_on_gpu(req: FakeReq, ctx: EngineCtx) -> FakeRes:
+    """Raises a plain runtime error on any GPU backend (an out-of-memory one when params.oom is set)."""
+    if ctx.backend != "cpu":
+        if ctx.params.get("oom"):
+            raise type("OutOfMemoryError", (RuntimeError,), {})("fake GPU out of memory")
+        raise RuntimeError(f"fake driver error on {ctx.backend}")
+    if req.value < -1:
+        raise RuntimeError("a bug on CPU stays a bug")
+    return _compute(req, ctx)
+
+
 def _normal(res: Any, scratch: Path) -> str:
     if dataclasses.is_dataclass(res) and not isinstance(res, type):
         res = dataclasses.asdict(res)

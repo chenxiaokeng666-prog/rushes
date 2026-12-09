@@ -1,16 +1,22 @@
 """Engine selection: the profile picks the engine, the licence gate filters, hardware picks the backend (ADR 0011).
 
 ``<family>.engine`` names an engine id, or ``auto`` for the first registered engine (registration order is the fixed,
-documented order) that passes the licence gate and has a backend whose probe passes. ``hardware.accel`` other than
-``auto`` restricts backends to that one plus CPU. Subprocess (plugin) engines run only when listed in ``plugins.allow``.
+documented order) that passes the licence gate and has a backend whose probe passes. ``hardware.accel`` set to a
+model-runtime backend (``ENGINE_BACKENDS``: cpu, cuda, rocm, ...) restricts engines to that one plus CPU; encoder-only
+values (vaapi, qsv, ...) do not. Subprocess (plugin) engines run only when listed in ``plugins.allow``. The selected
+engine's own params schema checks ``<family>.params`` (``profile_invalid`` on a bad or unknown key).
 """
 
 from __future__ import annotations
 
+import difflib
 from typing import TYPE_CHECKING
 
+import jsonschema
+
 from ..contract import RushesError
-from .ports import PORTS, BoundEngine, Engine, EngineError
+from ..util import log
+from .ports import ENGINE_BACKENDS, PORTS, BoundEngine, Engine, EngineError, Port
 
 if TYPE_CHECKING:
     from ..pipeline import Ctx
@@ -23,8 +29,11 @@ def allowed(engine: Engine, allow: set[str]) -> bool:
 
 def probed_backends(engine: Engine, accel: str = "auto") -> tuple[str, ...]:
     prefs = list(engine.manifest.backends)
-    if accel not in ("auto", "", None):
-        prefs = [b for b in prefs if b in (accel, "cpu")]
+    if accel in ENGINE_BACKENDS:
+        kept = [b for b in prefs if b in (accel, "cpu")]
+        if kept != prefs:
+            log(f"{engine.manifest.id}: hardware.accel = {accel} restricts backends to {', '.join(kept) or 'none'}")
+        prefs = kept
     ok = [b for b in prefs if engine.probe(b)]
     return tuple([b for b in ok if b != "cpu"] + [b for b in ok if b == "cpu"])
 
@@ -64,7 +73,9 @@ def select(family: str, ctx: Ctx) -> BoundEngine:
             continue
         backends = probed_backends(eng, accel)
         if backends:
-            return BoundEngine(eng, backends)
+            bound = BoundEngine(eng, backends)
+            check_params(port, bound, ctx)
+            return bound
         unavailable.append(eng.manifest.id)
     if blocked and not unavailable:
         ids = ", ".join(f"{m.id} ({m.licence})" for m in blocked)
@@ -81,6 +92,33 @@ def select(family: str, ctx: Ctx) -> BoundEngine:
         fix="set hardware.accel = auto or cpu, or install the engine's runtime",
         stage=ctx.stage,
     )
+
+
+def check_params(port: Port, bound: BoundEngine, ctx: Ctx) -> None:
+    """Unknown ``<family>.params`` keys (declared by no engine) and values the engine's schema rejects are profile errors."""
+    fam = port.family
+    section = ctx.profile.section(f"{fam}.params")
+    known = set(port.params_schema()["properties"])
+    for k in section:
+        if k not in known:
+            hint = difflib.get_close_matches(k, sorted(known), n=1)
+            raise RushesError(
+                "profile_invalid",
+                f"{fam}.params.{k}: no {fam} engine declares this parameter",
+                fix=(f"did you mean {fam}.params.{hint[0]}?" if hint else f"known: {', '.join(sorted(known)) or 'none'}"),
+                stage=ctx.stage,
+            )
+    m = bound.manifest
+    errs = sorted(jsonschema.Draft202012Validator(m.params_schema).iter_errors(bound.params(ctx)), key=str)
+    if errs:
+        e = errs[0]
+        where = ".".join(str(x) for x in e.absolute_path)
+        raise RushesError(
+            "profile_invalid",
+            f"{fam}.params{'.' + where if where else ''}: {e.message} (engine {m.id})",
+            fix=f"fix the value in the profile; {m.id} accepts: {', '.join(sorted((m.params_schema.get('properties') or {}))) or 'no params'}",
+            stage=ctx.stage,
+        )
 
 
 class Engines:

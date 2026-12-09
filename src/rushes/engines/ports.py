@@ -15,9 +15,12 @@ import hashlib
 import inspect
 import json
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Generic, Literal, Protocol, TypeVar
+
+import jsonschema
 
 from ..contract import ERROR_KINDS, RushesError
 from ..util import fhash, log
@@ -49,6 +52,9 @@ PERMISSIVE: frozenset[str] = frozenset(
 
 ENGINE_ERROR_KINDS: frozenset[str] = frozenset({"unavailable", "oom", "bad_input", "failed", "protocol"})
 FALLBACK_KINDS = ("unavailable", "oom")  # these try the next backend; the others fail the stage
+# Model-runtime backends an engine may list. hardware.accel restricts engines only to one of these; encoder-only
+# accel values (vaapi, qsv, amf, vulkan, videotoolbox, metal) leave engine backends alone.
+ENGINE_BACKENDS: frozenset[str] = frozenset({"cpu", "cuda", "rocm", "coreml", "directml", "openvino", "mps"})
 
 
 def is_permissive(licence: str) -> bool:
@@ -104,9 +110,47 @@ class Manifest:
     overlap_s: float = 0.0
     mem_gb: float = 1.0
 
+    def check(self) -> None:
+        """Raise ValueError unless the manifest is well formed (types, enums, a valid params JSON Schema)."""
+        validate_manifest_fields(self.__dict__)
+
     def param_defaults(self) -> dict[str, Any]:
         props = (self.params_schema or {}).get("properties") or {}
         return {k: v["default"] for k, v in props.items() if isinstance(v, dict) and "default" in v}
+
+
+def validate_manifest_fields(m: Mapping[str, Any]) -> None:
+    """Check a manifest's fields, from a Manifest or from a plugin's raw JSON. Raises ValueError."""
+
+    def need(ok: bool, what: str) -> None:
+        if not ok:
+            raise ValueError(what)
+
+    for k in ("id", "family", "version", "licence"):
+        need(isinstance(m.get(k), str) and bool(m[k]), f"{k} must be a non-empty string")
+    need(m["id"].startswith(m["family"] + "/"), f"id {m['id']!r} must be <family>/<name>")
+    need(m.get("isolation") in ("inproc", "subprocess"), "isolation must be inproc or subprocess")
+    b = m.get("backends")
+    need(
+        isinstance(b, (list, tuple)) and bool(b) and all(isinstance(x, str) and x for x in b),
+        "backends must be a list of strings",
+    )
+    w = m.get("weights", ())
+    need(isinstance(w, (list, tuple)) and all(isinstance(x, str) for x in w), "weights must be a list of strings")
+    need(m.get("unit", "whole") in ("whole", "range"), "unit must be whole or range")
+    for k, lo in (("overlap_s", 0.0), ("mem_gb", 0.0)):
+        v = m.get(k, 1.0)
+        need(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and (v > lo or (k == "overlap_s" and v == 0)),
+            f"{k} out of range",
+        )
+    ps = m.get("params_schema")
+    if not isinstance(ps, dict):
+        raise ValueError("params_schema must be an object")
+    try:
+        jsonschema.Draft202012Validator.check_schema(ps)
+    except jsonschema.SchemaError as e:
+        raise ValueError(f"params_schema is not a valid JSON Schema: {e.message}") from e
 
 
 @dataclass
@@ -127,7 +171,12 @@ class Engine(Protocol):
 
 
 class FnEngine:
-    """An in-process engine built by ``Port.engine``; calling it calls the function."""
+    """An in-process engine built by ``Port.engine``; calling it calls the function.
+
+    Errors: raise ``EngineError(kind)``. Anything else raised on a GPU backend (a driver or runtime error) counts as
+    ``unavailable`` (``oom`` if its type name contains ``OutOfMemory``), so the run moves to the next backend; on CPU
+    it propagates as a bug. ``MemoryError`` is ``oom`` everywhere.
+    """
 
     def __init__(self, manifest: Manifest, fn: Callable[[Any, EngineCtx], Any]):
         self.manifest = manifest
@@ -150,8 +199,15 @@ class FnEngine:
     def run(self, req: Any, ctx: EngineCtx) -> Any:
         try:
             return self.fn(req, ctx)
+        except EngineError:
+            raise
         except MemoryError as e:
             raise EngineError("oom", f"{self.manifest.id} ran out of memory on {ctx.backend}") from e
+        except Exception as e:
+            if ctx.backend == "cpu":
+                raise
+            kind = "oom" if "OutOfMemory" in type(e).__name__ else "unavailable"
+            raise EngineError(kind, f"{self.manifest.id} on {ctx.backend}: {type(e).__name__}: {e}") from e
 
     def __call__(self, req: Any, ctx: EngineCtx) -> Any:
         return self.fn(req, ctx)
@@ -164,6 +220,8 @@ class Port(Generic[Req, Res]):
     """The engines of one stage family. ``core`` ports feed the committed profile schema; test ports do not."""
 
     def __init__(self, family: str, *, core: bool = True):
+        if family in PORTS:
+            raise ValueError(f"a port for {family!r} already exists; use rushes.engines.port({family!r})")
         self.family = family
         self.core = core
         self._engines: dict[str, Engine] = {}
@@ -180,8 +238,12 @@ class Port(Generic[Req, Res]):
         overlap_s: float = 0.0,
         weights: tuple[str, ...] = (),
         mem_gb: float = 1.0,
+        version: str | None = None,
     ) -> Callable:
-        """Decorator for an in-process engine; ``params`` maps parameter name -> JSON Schema."""
+        """Decorator for an in-process engine; ``params`` maps parameter name -> JSON Schema.
+
+        ``version`` defaults to a hash of the function's source, so editing the engine changes its fingerprint.
+        """
 
         if unit not in ("whole", "range"):
             raise EngineError("failed", f"{id}: unit must be whole or range, not {unit!r}")
@@ -190,7 +252,7 @@ class Port(Generic[Req, Res]):
             m = Manifest(
                 id=id,
                 family=self.family,
-                version=_source_version(fn),
+                version=version or _source_version(fn),
                 licence=licence,
                 isolation="inproc",
                 backends=tuple(backends),
@@ -214,10 +276,12 @@ class Port(Generic[Req, Res]):
                 f"{m.id}: licence {m.licence} is not permissive, so it cannot run in process; ship it as a subprocess plugin",
                 fix="package the engine as a rushes-engine-* executable (see the subprocess protocol) and opt in via plugins.allow",
             )
-        if m.family != self.family or not m.id.startswith(self.family + "/"):
-            raise EngineError(
-                "failed", f"{m.id}: family {m.family!r} does not match port {self.family!r} (ids are <family>/<name>)"
-            )
+        if m.family != self.family:
+            raise EngineError("failed", f"{m.id}: family {m.family!r} does not match port {self.family!r}")
+        try:
+            m.check()
+        except ValueError as e:
+            raise EngineError("failed", f"{m.id}: bad manifest: {e}") from e
         self._engines[m.id] = engine
 
     def engines(self) -> dict[str, Engine]:
@@ -235,8 +299,8 @@ class Port(Generic[Req, Res]):
                     props[k] = v
         return {
             "type": "object",
-            "additionalProperties": False,
-            "description": f"Engine parameters for the {self.family} family; each engine reads the keys it declares.",
+            "description": f"Engine parameters for the {self.family} family; each engine reads the keys it declares "
+            "(plugin engines may add keys; the selected engine's own schema checks them at run time).",
             "properties": props,
         }
 
@@ -283,9 +347,9 @@ class BoundEngine:
         m = self.manifest
         key = ctx.stage or m.family
         rec = ctx.state.setdefault("stages", {}).setdefault(key, {})
-        rec.update(engine=m.id, licence=m.licence, isolation=m.isolation)
         fallbacks = rec.setdefault("fallbacks", [])
-        params = {**m.param_defaults(), **ctx.profile.section(f"{m.family}.params")}
+        used = rec.setdefault("engines", [])
+        params = self.params(ctx)
         root = ctx.work / "scratch"
         root.mkdir(parents=True, exist_ok=True)
         i = self.backends.index(self.backend)
@@ -305,5 +369,16 @@ class BoundEngine:
                     continue
                 e.stage = e.stage or ctx.stage
                 raise
-            rec["backend"] = b
+            entry = {"family": m.family, "engine": m.id, "licence": m.licence, "isolation": m.isolation, "backend": b}
+            if entry not in used:
+                used.append(entry)
             return res
+
+    def params(self, ctx: Ctx) -> dict[str, Any]:
+        """Defaults, then ``<family>.params`` keys this engine declares (other engines' keys are left out)."""
+        m = self.manifest
+        section = ctx.profile.section(f"{m.family}.params")
+        props = (m.params_schema or {}).get("properties") or {}
+        closed = (m.params_schema or {}).get("additionalProperties") is False
+        mine = {k: v for k, v in section.items() if k in props} if closed else section
+        return {**m.param_defaults(), **mine}

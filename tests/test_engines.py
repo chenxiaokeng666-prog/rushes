@@ -154,7 +154,8 @@ def test_engine_params_merged_into_profile_schema():
     v = jsonschema.Draft202012Validator(sch)
     assert not list(v.iter_errors({"fake": {"engine": "fake/ok", "params": {"gain": 3}}}))
     assert list(v.iter_errors({"fake": {"params": {"gain": "loud"}}}))
-    assert list(v.iter_errors({"fake": {"params": {"nonsense": 1}}}))
+    # unknown keys are left to the selected engine's own schema (plugins add params the core schema cannot know)
+    assert not list(v.iter_errors({"fake": {"params": {"nonsense": 1}}}))
     # test-only ports never leak into the committed schema
     assert "fake" not in json_schema()["properties"]
     assert json_schema()["properties"]["plugins"]["properties"]["allow"]["type"] == "array"
@@ -195,3 +196,130 @@ def test_state_json_records_fallbacks(ctx_factory):
     assert pipeline.run_stage(ctx, st)
     saved = json.loads((ctx.outdir / "state.json").read_text())
     assert saved["stages"]["engtest"]["fallbacks"] == [{"from": "cuda", "to": "cpu", "kind": "unavailable"}]
+
+
+def _ectx(tmp_path, log=None):
+    from rushes.engines import EngineCtx
+
+    return EngineCtx(backend="cpu", scratch=tmp_path / "scratch", params={}, log=log or (lambda s: None))
+
+
+def test_subprocess_non_dict_error_is_protocol(tmp_path):
+    with pytest.raises(EngineError) as e:
+        echo_engine().run({"value": 1, "bad_error": True}, _ectx(tmp_path))
+    assert e.value.kind == "protocol" and "boom" in e.value.message
+
+
+def test_subprocess_error_carries_stderr_tail(tmp_path):
+    with pytest.raises(EngineError) as e:
+        echo_engine().run({"value": 1, "fail": "failed"}, _ectx(tmp_path))
+    assert e.value.kind == "failed" and "detail from stderr" in e.value.message
+
+
+def test_subprocess_stray_bytes_are_protocol_error(tmp_path):
+    with pytest.raises(EngineError) as e:
+        echo_engine().run({"value": 1, "bytes": True}, _ectx(tmp_path))
+    assert e.value.kind == "protocol"
+
+
+def test_subprocess_bad_manifest_is_protocol_error():
+    with pytest.raises(EngineError) as e:
+        echo_engine("--bad-backends").manifest  # noqa: B018
+    assert e.value.kind == "protocol" and "backends" in e.value.message
+    assert echo_engine("--bad-backends").probe("cpu") is False
+
+
+def test_subprocess_run_inactivity_timeout_kills_group(tmp_path):
+    import os
+    import time
+
+    eng = echo_engine("--idle", "1")
+    t = time.monotonic()
+    with pytest.raises(EngineError) as e:
+        eng.run({"value": 1, "hang": True}, _ectx(tmp_path))
+    assert e.value.kind == "failed" and "no output for 1 s" in e.value.message
+    assert time.monotonic() - t < 15
+    pid = int((tmp_path / "scratch" / "child.pid").read_text())
+    for _ in range(50):  # the grandchild went with the process group
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("plugin's child process survived")
+
+
+def test_encoder_only_accel_does_not_restrict_engines(ctx_factory):
+    for accel in ("vaapi", "qsv", "vulkan", "videotoolbox"):
+        ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": accel})
+        assert select("fake", ctx).backend == "cuda", accel
+
+
+def test_inproc_gpu_exception_falls_back_to_cpu(ctx_factory):
+    ctx = ctx_factory(**{"fake.engine": "fake/raises-on-gpu"})
+    res = select("fake", ctx).run(FakeReq(value=2), ctx)
+    assert res.ok and res.backend == "cpu"
+    assert ctx.state["stages"]["fake"]["fallbacks"] == [{"from": "cuda", "to": "cpu", "kind": "unavailable"}]
+
+
+def test_inproc_exception_on_cpu_propagates_and_gpu_oom_maps(tmp_path):
+    from rushes.engines import EngineCtx
+
+    eng = PORT.engines()["fake/raises-on-gpu"]
+    with pytest.raises(RuntimeError):
+        eng.run(FakeReq(value=-5), EngineCtx("cpu", tmp_path, {}, lambda s: None))
+    with pytest.raises(EngineError) as e:
+        eng.run(FakeReq(value=1), EngineCtx("cuda", tmp_path, {"oom": True}, lambda s: None))
+    assert e.value.kind == "oom"
+
+
+def test_stage_records_every_engine_used(ctx_factory):
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+    select("fake", ctx).run(FakeReq(value=1), ctx)
+    select("fake", ctx).run(FakeReq(value=1), ctx)  # same engine again: one entry
+    ctx.profile.values["fake.engine"] = "fake/ok"
+    select("fake", ctx).run(FakeReq(value=1), ctx)
+    rec = ctx.state["stages"]["fake"]
+    assert [e["engine"] for e in rec["engines"]] == ["fake/flaky-gpu", "fake/ok"]
+    assert rec["engines"][0] == {
+        "family": "fake",
+        "engine": "fake/flaky-gpu",
+        "licence": "Apache-2.0",
+        "isolation": "inproc",
+        "backend": "cpu",
+    }
+
+
+def test_select_validates_params_against_engine_schema(ctx_factory):
+    with pytest.raises(RushesError) as e:
+        select("fake", ctx_factory(**{"fake.engine": "fake/ok", "fake.params.gain": "loud"}))
+    assert e.value.kind == "profile_invalid" and "gain" in e.value.message
+    with pytest.raises(RushesError) as e:
+        select("fake", ctx_factory(**{"fake.engine": "fake/ok", "fake.params.gian": 2}))
+    assert e.value.kind == "profile_invalid" and "gain" in e.value.fix
+    ctx = ctx_factory(**{"fake.engine": "fake/ok", "fake.params.gain": 3})
+    assert select("fake", ctx).run(FakeReq(value=2), ctx).value == 6
+
+
+def test_profile_allows_plugin_family_sections():
+    from rushes import profiles as P
+
+    prof = P.load("talking-head")
+    prof.values.update({"myplug.engine": "myplug/x", "myplug.params.steps": 4})
+    assert not P.validate(prof)
+    prof.values["myplug.colour"] = "red"
+    prof.values["captoins.burn"] = True
+    errs = P.validate(prof)
+    assert any(e.startswith("myplug: unknown section") for e in errs)
+    assert any("captoins" in e and "did you mean 'captions'" in e for e in errs)
+
+
+def test_engine_version_kwarg_and_duplicate_port():
+    eng = PORT.engines()["fake/ok"]
+    assert eng.manifest.version and len(eng.manifest.version) == 12
+    p = Port("vertest", core=False)
+    e2 = p.engine("vertest/a", licence="MIT", backends=("cpu",), params={}, version="2.1")(lambda r, c: r)
+    assert e2.manifest.version == "2.1"
+    with pytest.raises(ValueError):
+        Port("vertest")
