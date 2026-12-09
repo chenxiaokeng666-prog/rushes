@@ -1,0 +1,464 @@
+# The `rushes serve` local API (v0.3 D2). Owner of this file: the D2-API task; the web UI builds against it.
+#
+# Changes from the shared sketch (.superpowers gui-api-sketch), and why:
+#  1. Token: besides `Authorization: Bearer` and `?t=`, a valid `?t=` on any GET sets the cookie `rushes_t`
+#     (HttpOnly, SameSite=Strict, Path=/), so the UI's relative asset, media and WebSocket URLs work without
+#     repeating the token. Every route, the static UI included, needs one of the three (web-first ruling).
+#  2. Take ids are ONE path segment: a folder directly under --root. Profile, stage and media names are single safe
+#     segments too (^[A-Za-z0-9][A-Za-z0-9._-]*$). Anything else is 404 (confinement; nothing is revealed).
+#  3. Run control grew: GET /api/runs, POST /api/runs/{id}/cancel|pause|resume, POST /api/takes/{take}/rerun.
+#     Run state is running | paused | done | failed | cancelled (sketch: running | done | failed).
+#  4. POST /run answers 202 (not 200) with {run_id, state, pid}.
+#  5. GET /qa reads out/qa.json: there is no `rushes qa` command (`rushes review` writes files), so it is serve-only.
+#  6. New read-only data for the waveform, words and cut points: /api/takes/{take}/data/{words|edl|peaks}.
+#  7. New media: /media/{take}/{profile}/live/{stage}.jpg (the latest live frame, D1 `frame` events).
+#  8. beforeafter takes view=side|before|after (default side) and h (height, default 360, 120-1080); always PNG.
+#  9. Media and errors: a media error is a JSON v1 envelope with a fix (404 when the file is not there yet).
+# 10. Feedback (R3) and draft (R1) answer 501 / 404 with a fix until they merge; /api/contract
+#     data.serve.capabilities.{feedback,draft} say whether they are live, so the UI can feature-detect.
+# 11. Bind: 127.0.0.1 by default; `--host` accepts loopback or a private LAN address only (RFC 1918, fc00::/7,
+#     fe80::/10). 0.0.0.0 and :: are refused (simpler and safer than checking every interface). Host / Origin accept
+#     the bound address and, on loopback, localhost; nothing else.
+# 12. Ready line on stdout: one JSON object {"url", "token", "port", "host", "root", "pid", "lan"}.
+openapi: 3.1.0
+info:
+  title: rushes serve
+  version: "1"
+  summary: Local API of Rushes for the web UI and the desktop shell.
+  description: |
+    Started by `rushes serve [--root DIR] [--port 0] [--host ADDR] [--open]`. Bound to 127.0.0.1 unless --host names
+    a private LAN address. Every request carries the session token (Bearer header, `t` query or the `rushes_t`
+    cookie). Host must be the bound address (or localhost on loopback) with the port; a request with an Origin must
+    come from that same origin. No CORS. No network calls, no telemetry.
+
+    Every JSON answer is the v1 envelope of `rushes ... --json`: {rushes_json: 1, command, ok, data, error, warnings}.
+    An endpoint that mirrors a CLI command runs that command's code and returns exactly the envelope it prints.
+    HTTP status follows the envelope: ok 200 (202 for a started run); usage and profile_invalid 400; locked and
+    gate_failed 409; missing_tool 503; R3 not merged 501; other errors 500. Guard refusals: 401 (token), 421 (Host),
+    403 (Origin), 404 (outside the root, or not there).
+servers:
+  - url: http://127.0.0.1:{port}
+    variables:
+      port: {default: "8765", description: "printed on the ready line (port 0 picks a free one)"}
+security:
+  - bearer: []
+  - query: []
+  - cookie: []
+tags:
+  - {name: cli, description: mirrors a CLI command (parity-tested)}
+  - {name: serve, description: serve only (no CLI command)}
+  - {name: media, description: files with Range support}
+paths:
+  /:
+    get:
+      tags: [serve]
+      summary: The web UI (ui/dist when built, else a placeholder page). Static assets live under the same root.
+      parameters: [{$ref: "#/components/parameters/t"}]
+      responses:
+        "200": {description: HTML, content: {text/html: {}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/contract:
+    get:
+      tags: [cli]
+      summary: rushes contract --json (with data.serve)
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/takes:
+    get:
+      tags: [serve]
+      summary: "Take folders under --root: [{take, path, videos, profiles, runs: [{profile, outdir, status, master, draft, running}]}]"
+      responses:
+        "200":
+          description: envelope, command "serve takes"
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties:
+                      data: {type: array, items: {$ref: "#/components/schemas/Take"}}
+  /api/takes/{take}/status:
+    get:
+      tags: [cli]
+      summary: rushes status <take> --profile P --json (data = state.json)
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/run:
+    post:
+      tags: [cli]
+      summary: Start `rushes run <take> --json --events fd:N ...` in a subprocess
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RunRequest"}
+      responses:
+        "202": {$ref: "#/components/responses/RunStarted"}
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {description: "locked: a run already holds the run folder (envelope error.kind = locked, with fix)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+  /api/takes/{take}/rerun:
+    post:
+      tags: [cli]
+      summary: rushes run <take> --profile P --force --only <stage> (a run, like POST /run)
+      parameters: [{$ref: "#/components/parameters/take"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profile, stage]
+              properties:
+                profile: {type: string}
+                stage: {type: string, description: one of `rushes stages`}
+                set: {type: array, items: {type: string, description: KEY=VALUE}}
+                no_signoff: {type: boolean}
+      responses:
+        "202": {$ref: "#/components/responses/RunStarted"}
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/runs:
+    get:
+      tags: [serve]
+      summary: Runs started by this server (newest first)
+      responses:
+        "200":
+          description: envelope, command "serve runs"
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties: {data: {type: array, items: {$ref: "#/components/schemas/Run"}}}
+  /api/runs/{run_id}:
+    get:
+      tags: [serve]
+      summary: One run's state; `envelope` is the `rushes run --json` envelope once it ended
+      parameters: [{$ref: "#/components/parameters/run_id"}]
+      responses:
+        "200":
+          description: envelope, command "serve runs"
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - properties: {data: {$ref: "#/components/schemas/Run"}}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/runs/{run_id}/cancel:
+    post:
+      tags: [serve]
+      summary: SIGTERM to the run's process group (the open stage ends with error `interrupted`), SIGKILL after 5 s
+      parameters: [{$ref: "#/components/parameters/run_id"}]
+      responses:
+        "200": {description: "the run, state cancelled", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {description: the run already ended, content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+  /api/runs/{run_id}/pause:
+    post:
+      tags: [serve]
+      summary: SIGSTOP to the run's process group (state paused). POSIX only; 501 elsewhere
+      parameters: [{$ref: "#/components/parameters/run_id"}]
+      responses:
+        "200": {description: the run, content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "501": {$ref: "#/components/responses/Error"}
+  /api/runs/{run_id}/resume:
+    post:
+      tags: [serve]
+      summary: SIGCONT to the run's process group (state running)
+      parameters: [{$ref: "#/components/parameters/run_id"}]
+      responses:
+        "200": {description: the run, content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "501": {$ref: "#/components/responses/Error"}
+  /api/events/{take}:
+    get:
+      tags: [serve]
+      summary: "WebSocket. Each message is one rushes.event/1 object (text JSON) from work/events.ndjson"
+      description: |
+        Upgrade to WebSocket (token via `t` or the cookie; Origin checked). The server replays the file from the top,
+        then follows it. When the file is truncated (a new run started), it replays the new run from its top; the
+        new run_start (seq 0, a new `run` id) tells the client to reset. The socket stays open across runs until the
+        client closes it. A missing file is waited for.
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}, {$ref: "#/components/parameters/t"}]
+      responses:
+        "101": {description: Switching Protocols}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/takes/{take}/review-pack:
+    get:
+      tags: [cli]
+      summary: rushes review-pack <take> --profile P --json (R2; writes work/draft/review.json + review.md)
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/feedback:
+    get:
+      tags: [cli]
+      summary: The current feedback.json (R3). 501 with a fix until R3 merges (capabilities.feedback)
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "501": {$ref: "#/components/responses/Error"}
+    post:
+      tags: [cli]
+      summary: Write feedback.json (rushes.feedback/1). 501 until R3 merges
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/Feedback"}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "501": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/feedback/apply:
+    post:
+      tags: [cli]
+      summary: rushes feedback apply (R3). 501 until R3 merges
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "501": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/signoff:
+    get:
+      tags: [cli]
+      summary: rushes signoff status <take> --profile P --json
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+  /api/takes/{take}/signoff/{group}:
+    post:
+      tags: [cli]
+      summary: rushes signoff <cut|look|package> <take> --profile P [--note] [--sample] --json
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {name: group, in: path, required: true, schema: {enum: [cut, look, package]}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                profile: {type: string, default: talking-head}
+                note: {type: string}
+                sample: {type: string}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {description: "usage: out of order, or a stage not run (fix names the command)", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "409": {description: "locked: a run holds the folder", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+  /api/takes/{take}/qa:
+    get:
+      tags: [serve]
+      summary: out/qa.json (the qa stage's report); 404 with a fix before qa ran
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/data/{name}:
+    get:
+      tags: [serve]
+      summary: "Read-only run data for the waveform, words and cut points"
+      description: |
+        words: work/words_out.json (rushes.words_out/1: words in output time, [t0, t1, text]).
+        edl: work/edl.json (rushes.edl/2: kept pieces; cut points are each piece's out0 / out1).
+        peaks: {schema: "rushes.peaks/1", source, duration, rate, peaks: [[min, max], ...]} over the master (else the
+        draft) audio, `n` buckets (default 2000, 100-20000); computed once and cached in work/peaks.json.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: name, in: path, required: true, schema: {enum: [words, edl, peaks]}}
+        - {name: n, in: query, schema: {type: integer, minimum: 100, maximum: 20000, default: 2000}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/{profile}/master:
+    get:
+      tags: [media]
+      summary: out/master.mp4 (Range)
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile_path"}, {$ref: "#/components/parameters/range"}]
+      responses:
+        "200": {$ref: "#/components/responses/Video"}
+        "206": {$ref: "#/components/responses/Partial"}
+        "404": {$ref: "#/components/responses/Error"}
+        "416": {description: Range Not Satisfiable}
+  /media/{take}/{profile}/draft:
+    get:
+      tags: [media]
+      summary: work/draft/draft.mp4 (R1; Range). 404 with a fix while there is none
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile_path"}, {$ref: "#/components/parameters/range"}]
+      responses:
+        "200": {$ref: "#/components/responses/Video"}
+        "206": {$ref: "#/components/responses/Partial"}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/{profile}/preview/{path}:
+    get:
+      tags: [media]
+      summary: A file a D1 `preview` event names (path relative to the run folder, under out/ or work/; images and videos only)
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile_path"}
+        - {name: path, in: path, required: true, schema: {type: string, example: out/contact.jpg}}
+        - {$ref: "#/components/parameters/range"}
+      responses:
+        "200": {description: the file}
+        "206": {$ref: "#/components/responses/Partial"}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/{profile}/live/{stage}.jpg:
+    get:
+      tags: [media]
+      summary: work/live/<stage>.jpg, the latest live frame (D1 `frame` event); Cache-Control no-store
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile_path"}
+        - {name: stage, in: path, required: true, schema: {type: string}}
+      responses:
+        "200": {description: JPEG, content: {image/jpeg: {}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/{profile}/beforeafter/{stage}:
+    get:
+      tags: [media]
+      summary: "PNG: the source frame vs the stage's picture at output time `at`"
+      description: |
+        `at` is output time in seconds; the EDL maps it to its piece and source time. Stages with a picture:
+        render (out/master.mp4), skin and bokeh (their mezzanine piece in work/mezz/, while it exists), draft
+        (work/draft/draft.mp4, R1). Others: 404 with the list. view=side gives both side by side (before left),
+        before / after one frame. Frames are extracted with ffmpeg from local files.
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile_path"}
+        - {name: stage, in: path, required: true, schema: {type: string}}
+        - {name: at, in: query, required: true, schema: {type: number, minimum: 0}}
+        - {name: view, in: query, schema: {enum: [side, before, after], default: side}}
+        - {name: h, in: query, schema: {type: integer, minimum: 120, maximum: 1080, default: 360}}
+      responses:
+        "200": {description: PNG, content: {image/png: {}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer}
+    query: {type: apiKey, in: query, name: t}
+    cookie: {type: apiKey, in: cookie, name: rushes_t}
+  parameters:
+    take: {name: take, in: path, required: true, description: "a folder directly under --root (one segment)", schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]*$"}}
+    profile: {name: profile, in: query, schema: {type: string, default: talking-head, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"}}
+    profile_path: {name: profile, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"}}
+    run_id: {name: run_id, in: path, required: true, schema: {type: string}}
+    t: {name: t, in: query, description: session token (sets the rushes_t cookie), schema: {type: string}}
+    range: {name: Range, in: header, schema: {type: string, example: bytes=0-1023}}
+  responses:
+    Envelope:
+      description: v1 envelope (ok true)
+      content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+    Error:
+      description: v1 envelope (ok false) with error.kind, message and fix
+      content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+    Unauthorized:
+      description: no or wrong token (envelope, error.kind usage)
+      content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+    RunStarted:
+      description: envelope, command "serve run"; data is the Run (state running)
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Envelope"
+              - properties: {data: {$ref: "#/components/schemas/Run"}}
+    Video:
+      description: the whole file (Accept-Ranges bytes)
+      content: {video/mp4: {}}
+    Partial:
+      description: Partial Content (Content-Range)
+  schemas:
+    Envelope:
+      type: object
+      required: [rushes_json, command, ok, data, error, warnings]
+      properties:
+        rushes_json: {const: 1}
+        command: {type: string}
+        ok: {type: boolean}
+        data: {}
+        error:
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [kind, message, fix]
+              properties:
+                kind: {type: string, description: "an error kind of `rushes contract` (usage, locked, ...)"}
+                message: {type: string}
+                stage: {type: [string, "null"]}
+                file: {type: [string, "null"]}
+                fix: {type: string}
+        warnings: {type: array, items: {type: string}}
+    Take:
+      type: object
+      properties:
+        take: {type: string, description: the id (folder name)}
+        path: {type: string}
+        videos: {type: array, items: {type: string}}
+        profiles: {type: array, items: {type: string}, description: profiles that have a run folder (_rushes/<profile>)}
+        runs:
+          type: array
+          items:
+            type: object
+            properties:
+              profile: {type: string}
+              outdir: {type: string}
+              status: {type: string, description: "done | failed | partial | none: from state.json"}
+              master: {type: boolean}
+              draft: {type: boolean}
+              running: {type: [string, "null"], description: the run_id of this server's live run}
+    RunRequest:
+      type: object
+      properties:
+        profile: {type: string, default: talking-head}
+        tier: {enum: [full, draft], default: full, description: "draft needs R1 (501 until merged)"}
+        from: {type: string}
+        to: {type: string}
+        only: {type: array, items: {type: string}}
+        set: {type: array, items: {type: string, description: KEY=VALUE}}
+        force: {type: boolean}
+        no_signoff: {type: boolean}
+    Run:
+      type: object
+      required: [run_id, state, take, profile]
+      properties:
+        run_id: {type: string}
+        state: {enum: [running, paused, done, failed, cancelled]}
+        take: {type: string}
+        profile: {type: string}
+        argv: {type: array, items: {type: string}, description: "the rushes argv (after `rushes`)"}
+        pid: {type: [integer, "null"]}
+        started: {type: number}
+        ended: {type: [number, "null"]}
+        exit_code: {type: [integer, "null"]}
+        events_run: {type: [string, "null"], description: "the `run` id of its rushes.event/1 events"}
+        last_event: {type: [object, "null"]}
+        envelope: {oneOf: [{type: "null"}, {$ref: "#/components/schemas/Envelope"}]}
+        stderr_tail: {type: string, description: last lines of its log}
+    Feedback:
+      type: object
+      description: rushes.feedback/1 (R3)
+      properties:
+        entries:
+          type: array
+          items:
+            type: object
+            required: [id, action]
+            properties:
+              id: {type: string}
+              rev: {type: string}
+              action: {enum: [approve, reject, change]}
+              value: {}
+              note: {type: string}
+        notes:
+          type: array
+          items: {type: object, properties: {t_out: {type: number}, text: {type: string}}}
