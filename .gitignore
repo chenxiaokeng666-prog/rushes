@@ -16,3 +16,9 @@ token*.json
 
 # a packaged copy of components/registry.yaml belongs only in the built wheel
 src/rushes/data/registry.yaml
+
+# web UI (ui/)
+ui/node_modules/
+ui/dist/
+ui/test-results/
+ui/playwright-report/

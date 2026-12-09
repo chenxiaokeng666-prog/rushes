@@ -24,6 +24,7 @@ or rewrite one.
 | [0014](0014-python-tooling.md) | Keep hatchling; add uv dependency groups, ty, prek; ruff stays | Proposed |
 | [0015](0015-component-registry-and-nightly-bumps.md) | One component registry; nightly bump PRs gated on golden takes, with a cooldown | Accepted |
 | [0016](0016-no-personal-data-in-the-repository.md) | Nothing personal in the repository; private use lives in a separate overlay | Accepted |
+| [0017](0017-web-ui-svelte-web-first.md) | The UI is a Svelte 5 web app served by `rushes serve`; web first, a desktop shell later | Proposed |
 
 "Accepted" records what v0.1 already does. "Proposed" becomes "Accepted" when the maintainer approves
 [DESIGN.md](../DESIGN.md).
