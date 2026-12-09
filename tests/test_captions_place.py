@@ -122,3 +122,45 @@ def test_placed_cues_never_overlap_overlay_boxes(boxes, t0, dur, text):
         assert hit <= 1e-12 and not c.get("warning")
     else:
         assert c["warning"]
+
+
+# ------------------------------------------------------------------------------------------------ the stage
+import json  # noqa: E402
+
+import pytest  # noqa: E402
+
+from rushes.artifacts import write_artifact  # noqa: E402
+
+from .conftest import has_ffmpeg  # noqa: E402
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_stage_places_around_a_registered_overlay(sample_run):
+    from rushes.pipeline import Ctx, run
+    from rushes.profiles import load
+
+    out, take = sample_run.out, sample_run.take
+    prof = load("talking-head", hardware="cpu", overrides=["render.width=640", "render.height=360"])
+    base = json.loads((out / "work" / "captions.json").read_text())["placement"]
+    assert base["mode"] == "auto" and base["warnings"] == []
+    edl = json.loads((out / "work" / "edl.json").read_text())
+    ov = {
+        "id": "fake-1",
+        "kind": "graphic",
+        "owner": "fake",
+        "out0": 0.0,
+        "out1": float(edl["runtime"]),
+        "box": {"x": 0.0, "y": 0.7, "w": 1.0, "h": 0.3},
+        "clip": None,
+        "z": 1,
+    }
+    (out / "work" / "overlays").mkdir(exist_ok=True)
+    write_artifact(out / "work" / "overlays" / "fake.json", "overlays", {"owner": "fake", "overlays": [ov]})
+    assert run(Ctx(take=take, outdir=out, profile=prof), only=["captions"])
+    pl = json.loads((out / "work" / "captions.json").read_text())["placement"]
+    assert pl["cues"] and pl["lifted"] == len(pl["cues"])
+    assert all(c["box"][1] + c["box"][3] <= 0.7 + 1e-9 for c in pl["cues"])
+    ass = (out / "work" / "captions.ass").read_text()
+    ys = {int(x.split(")")[0].split(",")[1]) for x in ass.split("\\pos(")[1:]}
+    assert max(ys) < 0.7 * 360

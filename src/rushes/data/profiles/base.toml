@@ -135,6 +135,10 @@ outline = 0.035
 srt = true
 vtt = true
 max_cps = 21.0
+place = "auto"
+candidates = [0.82, 0.7, 0.16]
+busy = 0.06
+halo_above = 150
 
 [render]
 width = 1920

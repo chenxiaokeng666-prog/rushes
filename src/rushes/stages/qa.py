@@ -156,6 +156,7 @@ def qa(ctx: Ctx) -> None:
     g["scan_clean"] = not scan.get("review")
     cj = read_artifact(ctx.w("captions.json"), "captions") if ctx.w("captions.json").exists() else {"lint": []}
     info["caption_lint"] = cj.get("lint", [])[:20]
+    info["caption_placement_warnings"] = (cj.get("placement") or {}).get("warnings", [])[:20]
     g["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
     text = " ".join(w[2] for w in ow)
     hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
