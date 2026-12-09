@@ -314,6 +314,21 @@ def notice_family(r: QARun) -> None:
         log(f"qa: notice: {n}")
 
 
+def engine_notice_family(r: QARun) -> None:
+    """Notices engines recorded in the stage records (``state.json`` ``stages.<name>.notices``, e.g. ``remote_busy``:
+    a busy remote worker made a stage run on this machine): each message under ``notices`` (``<stage>: ...``) and the
+    full records under ``info.engine_notices``. Never a failure."""
+    found = []
+    for name, rec in (load_state(r.ctx).get("stages") or {}).items():
+        for n in rec.get("notices") or []:
+            if isinstance(n, dict) and n.get("message"):
+                found.append({"stage": name, **n})
+                r.notices.append(f"{name}: {n['message']}")
+                log(f"qa: notice: {name}: {n['message']}")
+    if found:
+        r.info["engine_notices"] = found
+
+
 # ------------------------------------------------------------------------------------------------ overlays
 
 Box = tuple[float, float, float, float]
@@ -526,6 +541,7 @@ GATE_FAMILIES: list[Callable[[QARun], None]] = [
     edit_gates,
     picture_layer_family,
     notice_family,
+    engine_notice_family,
     overlay_family,
     vmaf_family,
 ]

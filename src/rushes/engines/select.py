@@ -125,9 +125,10 @@ def plan_family(port: Port, profile, caps: dict | None = None):  # noqa: ANN001,
     return eng.manifest.id, backends, eng.manifest
 
 
-def select(family: str, ctx: Ctx, *, remote: str | None = None) -> BoundEngine:
+def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = False) -> BoundEngine:
     """The engine for ``family`` with its probed backends. ``remote`` overrides ``hardware.remote`` (``"off"``: never
-    ask a remote worker, for a use the profile did not switch on, such as the thumbnails cut-out with matte off)."""
+    ask a remote worker, for a use the profile did not switch on, such as the thumbnails cut-out with matte off).
+    ``probe`` is for cache keys: a busy remote worker is neither waited for nor failed on, and stays in front."""
     allow = set(ctx.p("plugins.allow") or [])
     if allow:
         from .subprocess_adapter import discover  # noqa: PLC0415
@@ -147,11 +148,23 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None) -> BoundEngine:
     choice = ctx.p(f"{family}.engine", "auto") or "auto"
     accel = ctx.p("hardware.accel", "auto") or "auto"
     eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
-    from .remote import wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
+    from .remote import policy_from, wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
 
     remote = remote or ctx.p("hardware.remote", "auto") or "auto"
-    eng, backends = wrap(eng, backends, accel, remote=remote, families=ctx.p("hardware.remote_families") or None)
+    notices: list[dict] = []
+    eng, backends = wrap(
+        eng,
+        backends,
+        accel,
+        remote=remote,
+        families=ctx.p("hardware.remote_families") or None,
+        policy=policy_from(ctx.p),  # hardware.remote_busy: never part of a stage key (the result does not depend on it)
+        notify=lambda s: ctx.events.progress(message=s),
+        notices=notices,
+        probe=probe,
+    )
     bound = BoundEngine(eng, backends)
+    bound.notices = notices
     check_params(port, bound, ctx)
     return bound
 
@@ -189,5 +202,5 @@ class Engines:
     def __init__(self, ctx: Ctx):
         self._ctx = ctx
 
-    def select(self, family: str, *, remote: str | None = None) -> BoundEngine:
-        return select(family, self._ctx, remote=remote)
+    def select(self, family: str, *, remote: str | None = None, probe: bool = False) -> BoundEngine:
+        return select(family, self._ctx, remote=remote, probe=probe)

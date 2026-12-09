@@ -340,14 +340,39 @@ def _move_anchor(inp: dict, what: str, i: int) -> dict:
         sid = q["edl"]["cut_sentences"][i]
         q["sentences"][sid] = {**q["sentences"][sid], "t0": q["sentences"][sid]["t0"] + 0.01}
     elif what == "overlay":  # starts a frame later
-        o = q["overlays"][i]
-        o["out0"] = round(o["out0"] + 1 / q["edl"]["out_fps"], 6)
+        # On the frame grid, not out0 + 1/fps: the render (render/windows.py) and the pack put an overlay on frame
+        # round(out0 * fps), and a piece's out0 can sit on a half frame (24 fps placed at 30 fps: 2.25 s = frame 67.5).
+        # There out0 + 1/fps rounds to the same frame 68, so the overlay shows on the same frames: not a real move.
+        o, fps = q["overlays"][i], q["edl"]["out_fps"]
+        o["out0"] = round((round(o["out0"] * fps) + 1) / fps, 6)
     return q
 
 
+def _take(spans: list[tuple[float, float]], ends: list[int]) -> tuple[list[dict], list[dict]]:
+    """Words and sentences from explicit (t0, t1) spans; ``ends`` are the last word index of each sentence."""
+    words = [{"w": "alpha" + ("." if i in ends else ""), "t0": a, "t1": b, "i": i} for i, (a, b) in enumerate(spans)]
+    sents, w0 = [], 0
+    for sid, w1 in enumerate(ends):
+        text = " ".join(w["w"] for w in words[w0 : w1 + 1])
+        sents.append({"id": sid, "w0": w0, "w1": w1, "t0": spans[w0][0], "t1": spans[w1][1], "text": text})
+        w0 = w1 + 1
+    return words, sents
+
+
+# Hypothesis counterexample: a 24 fps take rendered at 30 fps puts piece 2's start (the overlay's out0) on a half
+# output frame, 2.25 s = frame 67.5. A move of exactly 1/30 s rounded to the same frame 68 (render/windows.py).
+_HALF_FRAME_OVERLAY = _take(
+    [(0.37, 0.493), (0.543, 0.666), (1.316, 1.439), (1.489, 1.612), (1.662, 1.785), (1.835, 1.958), (2.008, 2.131)]
+    + [(2.781, 3.234), (3.284, 3.737), (4.387, 4.51), (4.56, 4.683), (5.333, 5.456), (5.506, 5.629)]
+    + [(6.279, 6.402), (6.452, 6.575)],
+    [1, 6, 8, 10, 12, 14],
+) + (7.225, 24.0, 30.0, [1, 2, 3], [], [2])
+
+
 @settings(max_examples=100, deadline=None)
-@given(edits(), st.sampled_from(ANCHOR_MOVES), st.data())
-def test_perturb_one_anchor_only_its_id_changes(e, what, data):
+@given(edits(), st.sampled_from(ANCHOR_MOVES), st.integers(0, 50))
+@example(e=_HALF_FRAME_OVERLAY, what="overlay", k=0)
+def test_perturb_one_anchor_only_its_id_changes(e, what, k):
     base = build_inputs(e)
     src = {
         "caption": base["cues"][:-1],  # never the last cue: its successor word must exist
@@ -357,7 +382,7 @@ def test_perturb_one_anchor_only_its_id_changes(e, what, data):
         "overlay": base["overlays"],
     }[what]
     assume(src)
-    i = data.draw(st.integers(0, len(src) - 1))
+    i = k % len(src)  # an index, not st.data(), so the counterexample above can be pinned with @example
     if what == "caption":
         assume(base["cues"][i]["w0"] < base["cues"][i]["w1"])  # the next word is in the same cue
     a, b = pack(**base), pack(**_move_anchor(base, what, i))

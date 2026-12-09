@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from rushes.engines.matte import MATTE, fake_engine
+from rushes.engines.remote import Client, RemoteConfig
 from rushes.picture.halo import halo_score
 
 from .conftest import has_ffmpeg
@@ -139,10 +140,12 @@ def test_bench_writes_partial_json_after_each_engine(clip, fakes, tmp_path, monk
 
 
 # ------------------------------------------------------------------------------------------------- remote rows
-class FakeClient:
-    """A remote worker in memory: runs the wrapped fake engine on its own 'machine' folder, speaks Client's methods."""
+class FakeClient(Client):
+    """A remote worker in memory: runs the wrapped fake engine on its own 'machine' folder; a `Client` whose network
+    methods are replaced (the busy policy, the wait budget and the rest come from Client)."""
 
     def __init__(self, engine_id, backends=("cuda", "cpu"), version="1", machine="Test GPU 9000", up=True):
+        super().__init__(RemoteConfig(url="http://fake-worker.invalid"))
         self.engine_id, self.up = engine_id, up
         self.h = {
             "rushes_worker": 1,
@@ -153,7 +156,7 @@ class FakeClient:
         self.jobs: dict[str, object] = {}
         self.engine = None
 
-    def health(self, max_age=30.0):
+    def health(self, max_age=30.0, *, wait_s=0):
         from rushes.engines import EngineError
 
         if not self.up:
@@ -166,7 +169,7 @@ class FakeClient:
     def put_blob(self, sha, path):  # pragma: no cover - has_blob is always True
         raise AssertionError
 
-    def run(self, msg, on_log):
+    def run(self, msg, on_log, *, wait_s=0):
         from rushes.engines import EngineCtx
         from rushes.engines.matte import MATTE
         from rushes.engines.remote import decode_value, encode_value
@@ -268,11 +271,12 @@ def test_remote_version_mismatch_and_cpu_only_engines_get_no_remote_row(clip, fa
 def test_machine_label_never_a_host_name():
     from rushes.engines.remote import machine_label
 
-    class C:
+    class C(Client):
         def __init__(self, h):
+            super().__init__(RemoteConfig(url="http://fake-worker.invalid"))
             self.h = h
 
-        def health(self):
+        def health(self, max_age=0.0, *, wait_s=0):
             return self.h
 
     assert machine_label(C({"machine": " NVIDIA RTX "})) == "NVIDIA RTX"

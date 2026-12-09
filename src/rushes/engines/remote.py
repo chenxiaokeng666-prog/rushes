@@ -40,6 +40,14 @@ Configuration (environment; the token never goes in a profile):
 ``hardware.accel = "cpu"`` keeps everything local; ``hardware.accel = "cuda"`` (or another model backend) uses the
 worker only for that backend. The profile can switch the worker off (``hardware.remote = "off"``, which wins over the
 environment) or name the families it may run (``hardware.remote_families``, intersected with RUSHES_REMOTE_FAMILIES).
+
+A **busy** worker (``WorkerBusy``: the worker's ``--busy-cmd`` refused the job, or a GPU gate in front of it answered
+503/429 with ``Retry-After`` / ``retry_after`` or a ``*busy*`` error) follows ``hardware.remote_busy``
+(`BusyPolicy`): ``wait`` (the default) retries with ``X-GPU-Wait: <seconds left>`` and sleeps ``retry_after`` between
+tries, for at most ``hardware.remote_wait_max`` seconds per process, then falls back loudly; ``fallback`` falls back at
+once, loudly; ``fail`` stops the stage with ``unavailable`` and no fallback. A loud fallback logs a WARNING, emits a
+progress event and records a ``remote_busy`` notice (with a CPU time estimate from the DESIGN 13 budgets) in the stage
+record, which qa lists. The policy is never part of a stage key: it changes when and where a result is made, not what.
 """
 
 from __future__ import annotations
@@ -56,12 +64,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ..util import log
+from ..contract import RushesError
+from ..util import log, user_cache_dir
 from .ports import ENGINE_BACKENDS, ENGINE_ERROR_KINDS, Engine, EngineCtx, EngineError, Manifest
 
 PROTOCOL = 1
@@ -69,6 +79,127 @@ PREFIX = "remote:"
 CHUNK_BYTES = 32 << 20
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 TYPE_PREFIXES: tuple[str, ...] = ("rushes.",)  # request/result types a worker may import
+BUSY_MODES = ("wait", "fallback", "fail")
+POLL_S = 60.0  # seconds between tries when a busy answer gives no retry_after
+_clock = time.monotonic  # the busy-wait clock and sleeper (tests replace them; nothing here sleeps in a test)
+_sleep = time.sleep
+_wall = time.time  # the kept health answer's ``saved_at`` and its age (tests replace it)
+KNOWN_MAX_AGE_S = 30 * 86400.0  # a kept health answer older than this is ignored (the worker's GPU may have changed)
+
+
+# ------------------------------------------------------------------------------------------------- busy
+class WorkerBusy(EngineError):
+    """The worker is there but busy (its owner is using the GPU): ``unavailable``, with the worker's ``reason`` and
+    ``retry_after`` (seconds, None when it did not say). `BusyPolicy` decides what a run does about it."""
+
+    def __init__(self, reason: str, retry_after: float | None = None):
+        super().__init__(
+            "unavailable",
+            f"remote worker busy: {reason}",
+            fix='wait for the worker and re-run, or set hardware.remote_busy = "wait" or "fallback"',
+        )
+        self.reason = reason
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True)
+class BusyPolicy:
+    """``hardware.remote_busy`` and ``hardware.remote_wait_max`` (seconds of waiting per process)."""
+
+    mode: str = "wait"
+    wait_max: float = 1800.0
+
+
+def policy_from(get: Callable[..., Any]) -> BusyPolicy:
+    """The busy policy from a profile getter (``ctx.p``); missing keys are the defaults, bad values ``profile_invalid``."""
+    mode = get("hardware.remote_busy", "wait") or "wait"
+    wait = get("hardware.remote_wait_max", 1800.0)
+    wait = 1800.0 if wait is None else wait
+    if mode not in BUSY_MODES:
+        raise RushesError(
+            "profile_invalid",
+            f"hardware.remote_busy = {mode!r} is not one of {', '.join(BUSY_MODES)}",
+            fix="use wait, fallback or fail",
+        )
+    if isinstance(wait, bool) or not isinstance(wait, (int, float)) or wait < 0:
+        raise RushesError("profile_invalid", f"hardware.remote_wait_max = {wait!r} must be seconds >= 0", fix="e.g. 1800")
+    return BusyPolicy(mode=mode, wait_max=float(wait))
+
+
+def busy_failure(e: WorkerBusy) -> EngineError:
+    """``hardware.remote_busy = "fail"``: a clean ``unavailable`` that does not fall back to local backends."""
+    err = EngineError(
+        "unavailable",
+        f"remote worker busy: {e.reason} (hardware.remote_busy = fail)",
+        fix='re-run when the worker is free; or set hardware.remote_busy = "wait" (waits up to hardware.remote_wait_max '
+        'seconds) or "fallback" (runs on this machine now), or hardware.remote = "off"',
+    )
+    err.fallback = False
+    return err
+
+
+def cpu_estimate_s(engine_id: str, backend: str, seconds: float | None) -> float | None:
+    """Seconds ``engine_id`` would take on ``backend`` for ``seconds`` of video at its DESIGN 13 budget (`budgets.BUDGETS`,
+    real-time factor of the backend's class), or None without a budget or a duration. A budget, not a measurement:
+    real hardware can be much slower."""
+    if seconds is None:
+        return None
+    from .budgets import BUDGETS  # noqa: PLC0415
+
+    b = backend.removeprefix(PREFIX)
+    cls = "cpu" if b == "cpu" else ("dgpu" if b in ("cuda", "directml") else "igpu")
+    rtf = (BUDGETS.get(engine_id) or {}).get(cls)
+    return round(rtf * seconds, 1) if rtf is not None else None
+
+
+def _span(req: Any) -> tuple[int | None, float | None]:
+    """``(frames, seconds)`` of a request with a frame range (``f0``, ``f1``, ``fps``), else ``(None, None)``."""
+    try:
+        frames, fps = int(req.f1) - int(req.f0), float(req.fps)
+    except (AttributeError, TypeError, ValueError):
+        return None, None
+    return (frames, frames / fps) if fps > 0 and frames >= 0 else (frames, None)
+
+
+def _human(s: float) -> str:
+    return f"{s:.0f} s" if s < 120 else (f"{s / 60:.1f} min" if s < 7200 else f"{s / 3600:.1f} h")
+
+
+def busy_notice(engine_id: str, req: Any, from_b: str, to_b: str, e: WorkerBusy, policy: BusyPolicy, waited: float) -> dict:
+    """The ``remote_busy`` notice for a stage record (and qa): what happened, why, and what it will cost."""
+    frames, secs = _span(req)
+    est = cpu_estimate_s(engine_id, to_b, secs)
+    how = f"waited {waited:.0f} s (hardware.remote_wait_max)" if policy.mode == "wait" else "hardware.remote_busy = fallback"
+    msg = f"remote worker busy ({e.reason}); {how}; running {engine_id} on {to_b} instead"
+    if frames is not None:
+        msg += f", {frames} frames"
+    if est is not None:
+        msg += f", about {_human(est)} at the DESIGN 13 budget (real {to_b} speed can be much slower)"
+    return {
+        "kind": "remote_busy",
+        "policy": policy.mode,
+        "engine": engine_id,
+        "from": from_b,
+        "to": to_b,
+        "reason": e.reason,
+        "waited_s": round(waited),
+        "frames": frames,
+        "estimate_s": est,
+        "message": msg,
+    }
+
+
+def known_health_dir() -> Path:
+    """Where the last health answer of each worker is kept (``<user cache>/remote-health``, one file per URL): while
+    the worker is busy it stands in for its health in cache keys, so a busy worker never changes a key."""
+    return user_cache_dir() / "remote-health"
+
+
+def wait_message(e: WorkerBusy, pause: float, left: float) -> str:
+    return (
+        f"waiting for the remote worker (busy: {e.reason}); retry in {pause:.0f} s, up to {left:.0f} s more "
+        "(hardware.remote_wait_max)"
+    )
 
 
 # ------------------------------------------------------------------------------------------------- config
@@ -228,21 +359,44 @@ class Client:
     """HTTP client for one worker. Network and HTTP failures become ``EngineError("unavailable")`` so the run falls
     back to local backends; a malformed reply is ``protocol``."""
 
-    def __init__(self, cfg: RemoteConfig, wake: Callable[[], None] | None = None):
+    def __init__(
+        self,
+        cfg: RemoteConfig,
+        wake: Callable[[], None] | None = None,
+        *,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
+    ):
         self.cfg = cfg
+        self._clock, self._sleep = clock, sleep  # None: the module's _clock / _sleep at call time
+        self.waited = 0.0  # seconds this client spent waiting for a busy worker (the per-process budget)
+        self.warned = False  # a busy fallback at selection time was already logged loudly
+        self._known: dict | None = None
         self.wake = wake if wake is not None else (command_waker(cfg.wake_cmd) if cfg.wake_cmd else None)
         self._woken = False
         self._health: tuple[float, dict] | None = None
         self._down: EngineError | None = None  # the worker did not answer health (after the wake): not asked again
         self._have: set[str] = set()
 
-    def _req(self, method: str, path: str, body: bytes | None = None, *, timeout: float, auth: bool = True):  # noqa: ANN202
+    def _req(self, method: str, path: str, body: bytes | None = None, *, timeout: float, auth: bool = True, wait_s: int = 0):  # noqa: ANN202
         headers = {"User-Agent": "rushes-remote/1"}
+        t0 = 0.0
+        if wait_s > 0:  # a GPU gate in front of the worker may queue the request until the GPU is free
+            headers["X-GPU-Wait"] = str(int(wait_s))
+            timeout += wait_s
+            t0 = self.now()
         if auth and self.cfg.token:
             headers["Authorization"] = f"Bearer {self.cfg.token}"
         if body is not None:
             headers["Content-Type"] = "application/octet-stream"
         req = urllib.request.Request(self.cfg.url + path, data=body, method=method, headers=headers)
+        try:
+            return self._open(req, method, path, timeout)
+        finally:
+            if wait_s > 0:  # time until the answer's headers: what a gate held the request in its queue (no marker
+                self.waited += max(0.0, self.now() - t0)  # says it queued; a worker that answers at once costs ~0)
+
+    def _open(self, req: urllib.request.Request, method: str, path: str, timeout: float):  # noqa: ANN202
         try:
             return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 - scheme checked in config_from_env
         except urllib.error.HTTPError as e:
@@ -263,6 +417,9 @@ class Client:
         msg = (err.get("message") if isinstance(err, dict) else None) or (info.get("message") if isinstance(info, dict) else None)
         msg = msg or (err if isinstance(err, str) else "") or e.reason
         kind = err.get("kind") if isinstance(err, dict) and err.get("kind") in ENGINE_ERROR_KINDS else None
+        busy = _busy_from_http(e, info, msg)
+        if busy is not None:
+            return busy
         if e.code in (401, 403):
             return EngineError(
                 "unavailable",
@@ -275,7 +432,100 @@ class Client:
             return EngineError("bad_input", "not found")
         return EngineError("unavailable", f"remote worker {method} {path.split('?')[0]}: HTTP {e.code} {msg}")
 
-    def health(self, max_age: float = math.inf) -> dict:
+    def now(self) -> float:
+        return (self._clock or _clock)()
+
+    def pause(self, s: float) -> None:
+        (self._sleep or _sleep)(s)
+
+    def left(self, policy: BusyPolicy) -> float:
+        """Seconds of waiting ``policy`` still allows this client (0 unless the mode is ``wait``)."""
+        return max(0.0, policy.wait_max - self.waited) if policy.mode == "wait" else 0.0
+
+    def while_busy(
+        self, fn: Callable[[int], Any], policy: BusyPolicy, on_wait: Callable[[WorkerBusy, float, float], None]
+    ) -> Any:
+        """``fn(wait_s)`` (one try; ``wait_s`` > 0 asks a gate to queue it that long), retried while the worker is busy
+        and the wait budget lasts: between tries, ``on_wait(err, pause, left)`` then a sleep of ``retry_after`` (or
+        `POLL_S`; at least 1 s), clamped to the budget left. The last `WorkerBusy` is raised when the budget is spent.
+        Time a gate held a request in its queue (``X-GPU-Wait``) is charged to the budget by `_req`."""
+        while True:
+            left = self.left(policy)
+            try:
+                return fn(int(left))
+            except WorkerBusy as e:
+                left = self.left(policy)  # the try itself may have waited in a gate's queue
+                if left <= 0:
+                    raise
+                pause = min(max(1.0, e.retry_after) if e.retry_after is not None else POLL_S, left)
+                on_wait(e, pause, left)
+                t0 = self.now()
+                self.pause(pause)
+                self.waited += max(pause, self.now() - t0)
+
+    def health_for(self, policy: BusyPolicy, on_wait: Callable[[WorkerBusy, float, float], None]) -> dict:
+        """`health`, waiting per ``policy`` while a gate in front of the worker answers busy. A busy answer kept from
+        earlier in this process is asked again only while the wait budget lasts."""
+
+        def once(wait_s: int) -> dict:
+            if isinstance(self._down, WorkerBusy) and wait_s > 0:
+                self._down = None  # the budget lasts: ask again
+            return self.health(wait_s=wait_s)
+
+        return self.while_busy(once, policy, on_wait)
+
+    def known(self) -> dict | None:
+        """This worker's last health answer kept in `known_health_dir` (from this or an earlier process), or None: no
+        file, a file that is not a well-formed answer (corrupt, another protocol), or one older than `KNOWN_MAX_AGE_S`."""
+        if self._known is None:
+            try:
+                doc = json.loads(self._known_file().read_text())
+            except (OSError, ValueError):
+                return None
+            self._known = doc if _known_ok(doc) else None
+        if self._known is not None and _wall() - self._known["saved_at"] > KNOWN_MAX_AGE_S:
+            self._known = None
+        return self._known
+
+    def _known_file(self) -> Path:
+        return known_health_dir() / f"{hashlib.sha256(self.cfg.url.encode()).hexdigest()[:16]}.json"
+
+    def _remember(self, h: dict) -> None:
+        """Keep ``h`` (engines, versions, machine label, GPU memory; never the token) for `known`: written atomically
+        through a private temp file (mode 0600, unique per process and thread, removed on any error)."""
+        keep = {
+            "rushes_worker": h.get("rushes_worker"),
+            "version": h.get("version"),
+            "machine": h.get("machine") if isinstance(h.get("machine"), str) else "",
+            "engines": h.get("engines") if isinstance(h.get("engines"), dict) else {},
+            "device_memory_gb": h.get("device_memory_gb") if isinstance(h.get("device_memory_gb"), dict) else {},
+            "saved_at": float(_wall()),
+        }
+        self._known = keep
+        f = self._known_file()
+        tmp = f.with_name(f".{f.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as out:
+                out.write(json.dumps(keep, sort_keys=True))
+            os.replace(tmp, f)
+        except OSError as e:  # a convenience for keys while the worker is busy: never fail over it
+            tmp.unlink(missing_ok=True)
+            log(f"remote: cannot keep the worker's health answer ({e})")
+
+    def health_or_known(self) -> dict:
+        """`health`; while the worker is busy, its last known answer (`known`) when there is one. What engine choice
+        and cache keys read, so a busy worker keeps its backends, model choice and keys."""
+        try:
+            return self.health()
+        except WorkerBusy:
+            k = self.known()
+            if k is None:
+                raise
+            return k
+
+    def health(self, max_age: float = math.inf, *, wait_s: int = 0) -> dict:
         """The worker's health, asked once per client by default (``max_age`` seconds to ask again): engine choice and
         cache keys see one answer for the whole run. When it does not answer and a wake hook is set, wake its machine
         once (per client) and retry until ``wake_timeout``; still nothing is ``unavailable``, and that answer is kept
@@ -283,18 +533,18 @@ class Client:
         if self._down is not None:
             raise self._down
         try:
-            return self._health_woken(max_age)
+            return self._health_woken(max_age, wait_s)
         except EngineError as e:
             if e.kind == "unavailable":
                 self._down = e
             raise
 
-    def _health_woken(self, max_age: float) -> dict:
+    def _health_woken(self, max_age: float, wait_s: int = 0) -> dict:
         try:
-            return self._health_once(max_age)
+            return self._health_once(max_age, wait_s)
         except EngineError as e:
-            if e.kind != "unavailable" or self.wake is None or self._woken or "token" in e.fix:
-                raise
+            if e.kind != "unavailable" or isinstance(e, WorkerBusy) or self.wake is None or self._woken or "token" in e.fix:
+                raise  # a busy worker is up: never woken
         self._woken = True
         log(f"remote: worker {self.cfg.url} not answering; waking its machine")
         self.wake()
@@ -303,15 +553,15 @@ class Client:
             try:
                 return self._health_once(max_age)
             except EngineError as e:
-                if e.kind != "unavailable" or time.monotonic() >= deadline:
+                if e.kind != "unavailable" or isinstance(e, WorkerBusy) or time.monotonic() >= deadline:
                     raise
             time.sleep(min(3.0, max(0.1, deadline - time.monotonic())))
 
-    def _health_once(self, max_age: float) -> dict:
+    def _health_once(self, max_age: float, wait_s: int = 0) -> dict:
         now = time.monotonic()
         if self._health and now - self._health[0] < max_age:
             return self._health[1]
-        with self._req("GET", "/v1/health", timeout=self.cfg.probe_timeout) as r:
+        with self._req("GET", "/v1/health", timeout=self.cfg.probe_timeout, wait_s=wait_s) as r:
             try:
                 h = json.loads(r.read())
             except ValueError as e:
@@ -322,6 +572,7 @@ class Client:
                 f"remote worker speaks protocol {h.get('rushes_worker') if isinstance(h, dict) else h!r}, not {PROTOCOL}",
             )
         self._health = (now, h)
+        self._remember(h)
         return h
 
     def has_blob(self, sha: str) -> bool:
@@ -351,8 +602,9 @@ class Client:
                     break
         self._have.add(sha)
 
-    def run(self, msg: dict, on_log: Callable[[str], None]) -> dict:
-        with self._req("POST", "/v1/run", json.dumps(msg).encode(), timeout=self.cfg.run_idle_timeout) as r:
+    def run(self, msg: dict, on_log: Callable[[str], None], *, wait_s: int = 0) -> dict:
+        body = json.dumps(msg).encode()
+        with self._req("POST", "/v1/run", body, timeout=self.cfg.run_idle_timeout, wait_s=wait_s) as r:
             for obj in self._broken_as_unavailable(_lines(r), "the run"):
                 if "ok" not in obj:
                     if isinstance(obj.get("log"), str):
@@ -362,6 +614,10 @@ class Client:
                     return obj
                 e = obj.get("error") if isinstance(obj.get("error"), dict) else {}
                 kind = e.get("kind") if e.get("kind") in ENGINE_ERROR_KINDS else "protocol"
+                text = str(e.get("message") or "")
+                if kind == "unavailable" and (e.get("busy") or text.startswith("worker busy: ")):  # --busy-cmd refused
+                    ra = e.get("retry_after")
+                    raise WorkerBusy(text.removeprefix("worker busy: "), float(ra) if _number(ra, zero=True) else None)
                 raise EngineError(
                     kind, f"remote worker: {e.get('message') or 'failed without a message'}", fix=e.get("fix") or ""
                 )
@@ -391,6 +647,44 @@ class Client:
                 r.read()
         except EngineError:
             pass  # the worker also deletes jobs nobody collected
+
+
+def _known_ok(doc: Any) -> bool:
+    """A kept health answer `Client.known` may use: this protocol, ``engines`` and ``device_memory_gb`` objects, a
+    ``machine`` text and a numeric ``saved_at``."""
+    return (
+        isinstance(doc, dict)
+        and doc.get("rushes_worker") == PROTOCOL
+        and isinstance(doc.get("engines"), dict)
+        and isinstance(doc.get("device_memory_gb"), dict)
+        and isinstance(doc.get("machine"), str)
+        and _number(doc.get("saved_at"), zero=True)
+    )
+
+
+def _number(v: Any, *, zero: bool = False) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and (v >= 0 if zero else v > 0)
+
+
+def _busy_from_http(e: urllib.error.HTTPError, info: Any, msg: str) -> WorkerBusy | None:
+    """A 503/429 that says the worker is busy (a ``Retry-After`` header, a ``retry_after`` field or an error naming
+    busy), as `WorkerBusy`; None for any other answer (a gate switched off, a machine that did not wake)."""
+    if e.code not in (429, 503):
+        return None
+    doc = info if isinstance(info, dict) else {}
+    ra: float | None = None
+    header = (e.headers.get("Retry-After") if e.headers else None) or ""
+    if header.strip().isdigit():
+        ra = float(header.strip())
+    elif _number(doc.get("retry_after"), zero=True):
+        ra = float(doc["retry_after"])
+    err = doc.get("error")
+    tag = err if isinstance(err, str) else (str(err.get("kind") or err.get("message") or "") if isinstance(err, dict) else "")
+    named = "busy" in tag.lower()
+    if ra is None and not named and not doc.get("busy"):
+        return None
+    reason = doc.get("reason") if isinstance(doc.get("reason"), str) and doc.get("reason") else (msg or "busy")
+    return WorkerBusy(str(reason)[:300], ra)
 
 
 _CLIENTS: dict[RemoteConfig, Client] = {}
@@ -428,7 +722,7 @@ def _lines(r: Any) -> Iterator[dict]:
 def all_remote_backends(engine: Engine, client: Client) -> tuple[str, ...]:
     """Every ``remote:<b>`` backend the worker offers for this engine (same id and version), GPU only, or ``()``."""
     try:
-        h = client.health()
+        h = client.health_or_known()
     except EngineError:
         return ()
     m = engine.manifest
@@ -447,7 +741,7 @@ def machine_label(client: Client) -> str:
     """The worker's machine as its health reports it (``machine``, a short text such as the GPU's name); never a
     host name or address. ``"remote worker"`` when the worker does not say."""
     try:
-        m = client.health().get("machine")
+        m = client.health_or_known().get("machine")
     except EngineError:
         return "remote worker"
     return m.strip()[:80] if isinstance(m, str) and m.strip() else "remote worker"
@@ -457,7 +751,7 @@ def device_memory_gb(client: Client, backend: str) -> float | None:
     """Total memory in GB of the worker's GPU for ``backend`` as its health reports it; None when the worker does not
     say (an older worker) or does not answer."""
     try:
-        mem = (client.health().get("device_memory_gb") or {}).get(backend)
+        mem = (client.health_or_known().get("device_memory_gb") or {}).get(backend)
     except (EngineError, AttributeError):
         return None
     return float(mem) if isinstance(mem, (int, float)) and not isinstance(mem, bool) and mem > 0 else None
@@ -493,11 +787,31 @@ def worker_for(
 
 
 class RemoteEngine:
-    """Wraps a local engine: ``remote:<b>`` backends run on the worker, every other backend runs the local engine."""
+    """Wraps a local engine: ``remote:<b>`` backends run on the worker, every other backend runs the local engine.
 
-    def __init__(self, inner: Engine, client: Client):
+    ``policy`` says what a busy worker means (default ``fallback``: raise at once, as before K2; `select` passes the
+    profile's), ``notify`` gets a line for the progress events, ``local`` are the local backends after the remote one
+    (the first is where a fallback goes, for the notice and its estimate)."""
+
+    def __init__(
+        self,
+        inner: Engine,
+        client: Client,
+        *,
+        policy: BusyPolicy | None = None,
+        notify: Callable[[str], None] | None = None,
+        local: Sequence[str] = (),
+    ):
         self.inner = inner
         self.client = client
+        self.policy = policy or BusyPolicy(mode="fallback")
+        self.notify = notify or (lambda s: None)
+        self.local = tuple(local)
+
+    def _on_wait(self, e: WorkerBusy, pause: float, left: float) -> None:
+        msg = wait_message(e, pause, left)
+        log(f"{self.manifest.id}: {msg}")
+        self.notify(msg)
 
     @property
     def manifest(self) -> Manifest:
@@ -531,6 +845,18 @@ class RemoteEngine:
     def run(self, req: Any, ctx: EngineCtx) -> Any:
         if not ctx.backend.startswith(PREFIX):
             return self.inner.run(req, ctx)
+        try:
+            return self.client.while_busy(lambda w: self._run_remote(req, ctx, w), self.policy, self._on_wait)
+        except WorkerBusy as e:
+            if self.policy.mode == "fail":
+                raise busy_failure(e) from e
+            to = self.local[0] if self.local else "a local backend"
+            e.notice = busy_notice(self.manifest.id, req, ctx.backend, to, e, self.policy, self.client.waited)
+            log(f"WARNING: {self.manifest.id}: {e.notice['message']}")
+            self.notify(e.notice["message"])
+            raise
+
+    def _run_remote(self, req: Any, ctx: EngineCtx, wait_s: int) -> Any:
         m = self.manifest
         blobs: dict[str, Path] = {}
         wire = encode_value(req, blobs)
@@ -546,7 +872,7 @@ class RemoteEngine:
             "params": ctx.params,
             "req": wire,
         }
-        r = self.client.run(msg, lambda s: ctx.log(f"remote: {s}"))
+        r = self.client.run(msg, lambda s: ctx.log(f"remote: {s}"), wait_s=wait_s)
         job = str(r.get("job") or "")
         if not re.fullmatch(r"[0-9a-f]{8,64}", job):
             raise EngineError("protocol", "remote worker result without a valid job id")
@@ -586,12 +912,22 @@ def wrap(
     *,
     remote: str = "auto",
     families: Sequence[str] | None = None,
+    policy: BusyPolicy | None = None,
+    notify: Callable[[str], None] | None = None,
+    notices: list[dict] | None = None,
+    probe: bool = False,
 ) -> tuple[Engine, tuple[str, ...]]:
     """``(engine, backends)`` with the configured worker's backend first, or unchanged when no worker applies.
 
     ``remote`` and ``families`` are the profile's ``hardware.remote`` / ``hardware.remote_families``: ``off`` keeps
     every engine local whatever the environment says; a non-empty family list restricts on top of
-    ``RUSHES_REMOTE_FAMILIES`` (a family must be in both)."""
+    ``RUSHES_REMOTE_FAMILIES`` (a family must be in both). ``policy`` (default ``fallback``) applies when the worker's
+    health answers busy: wait for it, or keep the engine local with a ``remote_busy`` notice appended to ``notices``
+    (logged and sent to ``notify`` once per process), or raise `busy_failure`.
+
+    ``probe`` (cache keys, `pipeline._engine_fp`): ask the health once, never wait, never fail. A busy worker keeps
+    its remote backend in front, from its last known health answer (or as ``remote:<accel or gpu>`` without one), so
+    a busy worker never changes a stage key: a cached re-run stays a hit, whatever the policy."""
     if remote == "off":
         return engine, backends
     try:
@@ -610,10 +946,41 @@ def wrap(
     acc = model_backend(accel or "auto")
     if acc == "cpu":
         return engine, backends
-    rem = RemoteEngine(engine, shared_client(cfg))
-    rb = remote_backends(engine, rem.client)
+    pol = policy or BusyPolicy(mode="fallback")
+    say = notify or (lambda s: None)
+    rem = RemoteEngine(engine, shared_client(cfg), policy=pol, notify=say, local=backends)
+    if probe:
+        try:
+            rem.client.health()
+        except WorkerBusy:
+            if rem.client.known() is None:  # nothing kept: still a GPU backend in the key
+                return _front(engine, rem, (PREFIX + (acc if acc in ENGINE_BACKENDS else "gpu"),), backends, acc)
+        except EngineError:
+            return engine, backends
+        return _front(engine, rem, remote_backends(engine, rem.client), backends, acc)
+    try:
+        rem.client.health_for(pol, rem._on_wait)
+    except WorkerBusy as e:
+        if pol.mode == "fail":
+            raise busy_failure(e) from e
+        n = busy_notice(m.id, None, PREFIX + (acc if acc in ENGINE_BACKENDS else "gpu"), backends[0], e, pol, rem.client.waited)
+        if notices is not None:
+            notices.append(n)
+        if not rem.client.warned:
+            rem.client.warned = True
+            log(f"WARNING: {m.id}: {n['message']}")
+            say(n["message"])
+        return engine, backends
+    except EngineError:
+        return engine, backends  # unreachable or refused: local backends, as before
+    return _front(engine, rem, remote_backends(engine, rem.client), backends, acc)
+
+
+def _front(
+    engine: Engine, rem: RemoteEngine, rb: tuple[str, ...], backends: tuple[str, ...], acc: str
+) -> tuple[Engine, tuple[str, ...]]:
+    """The remote backends ``rb`` (only ``remote:<acc>`` when ``hardware.accel`` names a model backend) in front of
+    the local ``backends``, through ``rem``; the plain engine when none is left."""
     if acc in ENGINE_BACKENDS:
         rb = tuple(b for b in rb if b == PREFIX + acc)
-    if not rb:
-        return engine, backends
-    return rem, rb + backends
+    return (rem, rb + backends) if rb else (engine, backends)
