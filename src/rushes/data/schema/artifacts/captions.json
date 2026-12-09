@@ -28,6 +28,46 @@
     },
     "max_line": {
       "type": "integer"
+    },
+    "cues": {
+      "type": "array",
+      "description": "One record per cue in output order: t0, t1 (output seconds), text (rows joined by a newline), w0, w1 (first and last source word, words.json i; the review pack anchors caption ids on w0).",
+      "items": {
+        "type": "object",
+        "required": [
+          "t0",
+          "t1",
+          "text",
+          "w0",
+          "w1"
+        ],
+        "properties": {
+          "t0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "t1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          },
+          "w0": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "w1": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
     }
   },
   "additionalProperties": true

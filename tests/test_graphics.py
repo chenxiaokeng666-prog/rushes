@@ -192,6 +192,7 @@ def test_graphic_avoids_face_and_camoverlay(ctx_factory, fake_graphics):
     assert run_stage(ctx, stages["graphics"])
     doc = read_artifact(ctx.w("graphics.json"), "graphics")
     assert [c["kind"] for c in doc["cues"]] == ["lower-third"]
+    assert doc["cues"][0]["anchor"] == {"sid": 0}  # kept for the review pack's decision id
     mine = [o for o in overlays.load(ctx) if o["owner"] == "graphics"]
     assert len(mine) == 1
     b = mine[0]["box"]
@@ -374,3 +375,27 @@ def test_hyperframes_lower_third_golden(tmp_path):
     assert ref.shape == still.shape
     score = _ssim(ref, still)
     assert score >= 0.98, f"SSIM {score:.4f} against {golden.name}"
+
+
+def test_cues_record_their_take_time_anchor(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    words = _said("hello and welcome all", 1.0) + _said("see the example docs page", 20.0)
+    sents = [{"id": 0, "t0": 1.0, "t1": 2.2, "text": "Hello."}, {"id": 1, "t0": 20.0, "t1": 21.5, "text": "Docs."}]
+    links = {"example docs": {"label": "Example docs", "url": "https://example.org/docs"}}
+    lt = {"template": "lower-third/clean", "at": "first_sentence", "title": "T", "subtitle": ""}
+    ec = {"template": "end-card/clean", "title": "Bye", "subtitle": ""}
+    ctx = _ctx(
+        ctx_factory,
+        words=words,
+        sentences=sents,
+        chapters=[{"t": 0.0, "title": "Intro", "id": 0}, {"t": 19.75, "title": "Docs", "id": 1}],
+        runtime=60.0,
+        **{"graphics.link_cards": True, "graphics.links": links, "graphics.chapter_cards": True},
+        **{"graphics.lower_third": lt, "graphics.end_card": ec},
+    )
+    got = {c["kind"]: c["anchor"] for c in cues(ctx)}
+    assert got["lower-third"] == {"sid": 0}
+    assert got["chapter-card"] == {"sid": 1}
+    assert got["link-card"] == {"t": pytest.approx(20.6)}  # take time of the mention's first word
+    assert got["end-card"] == {"end": True}

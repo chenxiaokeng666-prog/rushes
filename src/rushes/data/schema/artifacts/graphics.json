@@ -35,7 +35,15 @@
               "h": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
             }
           },
-          "clip": {"type": "string"}
+          "clip": {"type": "string"},
+          "anchor": {
+            "description": "What the cue is tied to in take time: a sentence (sid: lower third, chapter card, an edits.json overlay), the take time of a spoken word (t: link card) or the end of the video (end). The review pack anchors the graphic's decision id on it.",
+            "oneOf": [
+              {"type": "object", "required": ["sid"], "properties": {"sid": {"type": "integer"}}, "additionalProperties": false},
+              {"type": "object", "required": ["t"], "properties": {"t": {"type": "number"}}, "additionalProperties": false},
+              {"type": "object", "required": ["end"], "properties": {"end": {"const": true}}, "additionalProperties": false}
+            ]
+          }
         },
         "additionalProperties": false
       }

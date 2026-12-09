@@ -37,7 +37,7 @@ from ..media import count_frames
 from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
 from ..templates import BUILTIN_DIR, FONTS_DIR, fill_params, load_spec, resolve
 from ..templates.lint import MIN_CONTRAST, accent_is_text, lint_template, surface_contrast
-from ..timeline import Piece, from_dicts, output_fps, to_output, words_in_pieces
+from ..timeline import Piece, from_dicts, output_fps, to_output, to_take, words_in_pieces
 from ..util import log
 
 DIR = "graphics"
@@ -99,8 +99,11 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
     out: list[dict] = []
     skipped: list[dict] = []
 
-    def add(kind: str, template: str, params: dict, t0: float | None, why: str, end_at: float | None = None) -> bool:
-        """Append the cue; False (with the reason in ``skipped``) when it cannot be shown."""
+    def add(
+        kind: str, template: str, params: dict, t0: float | None, why: str, anchor: dict, end_at: float | None = None
+    ) -> bool:
+        """Append the cue; False (with the reason in ``skipped``) when it cannot be shown. ``anchor`` is what the cue
+        is tied to in take time (``{"sid"}``, ``{"t"}`` or ``{"end": True}``), kept for the review pack's ids."""
         if t0 is None:
             skipped.append({"kind": kind, "reason": f"{why}: not in the edit"})
             return False
@@ -128,6 +131,7 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
                 "size": (float(spec["box"]["w"]), float(spec["box"]["h"])),
                 "anchors": list(spec.get("anchors") or ["bottom-left"]),
                 "why": why,
+                "anchor": anchor,
             }
         )
         return True
@@ -136,7 +140,8 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
     lt = ctx.p("graphics.lower_third") or {}
     if lt.get("template") and lt.get("at", "first_sentence") == "first_sentence":
         title = lt.get("title") or ctx.p("brand_values.name") or ""
-        starts = [t for s in sents if (t := to_output(pieces, float(s["t0"]))) is not None]
+        starts = [(t, int(s["id"])) for s in sents if (t := to_output(pieces, float(s["t0"]))) is not None]
+        first = min(starts, default=None)
         if not title:
             skipped.append({"kind": "lower-third", "reason": "no title (graphics.lower_third.title or brand name)"})
         else:
@@ -144,8 +149,9 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
                 "lower-third",
                 lt["template"],
                 {"title": title, "subtitle": lt.get("subtitle", "")},
-                min(starts, default=None),
+                first[0] if first else None,
                 "first sentence",
+                {"sid": first[1] if first else -1},
             )
 
     if ctx.p("graphics.chapter_cards", False):
@@ -157,6 +163,9 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
                     {"eyebrow": f"Chapter {i}", "title": ch["title"]},
                     float(ch["t"]),
                     f"chapter {i}",
+                    {"sid": int(ch["id"])}
+                    if ch.get("id") is not None
+                    else {"t": round(to_take(pieces, float(ch["t"])) or 0.0, 6)},
                 )
 
     links = ctx.p("graphics.links") or {}
@@ -169,7 +178,11 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
                 continue
             ln = links[phrase] or {}
             params = {"label": ln.get("label") or phrase, "url": _display_url(ln.get("url", ""))}
-            if add("link-card", f"link-card/{style}", params, t, f"link {phrase!r}"):  # a skipped mention waits for the next
+            src = to_take(pieces, t)
+            anchor = {"t": round(src, 6)} if src is not None else {"end": True}
+            if add(
+                "link-card", f"link-card/{style}", params, t, f"link {phrase!r}", anchor
+            ):  # a skipped mention waits for the next
                 shown.add(phrase)
                 last = t
         for phrase in links:
@@ -181,7 +194,13 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
     ec = ctx.p("graphics.end_card") or {}
     if ec.get("template") and ec.get("title"):
         add(
-            "end-card", ec["template"], {"title": ec["title"], "subtitle": ec.get("subtitle", "")}, runtime, "end", end_at=runtime
+            "end-card",
+            ec["template"],
+            {"title": ec["title"], "subtitle": ec.get("subtitle", "")},
+            runtime,
+            "end",
+            {"end": True},
+            end_at=runtime,
         )
 
     for o in (ctx.edits().get("overlays") or []) if (ctx.take / "edits.json").exists() else []:
@@ -190,7 +209,8 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
         template = str(params.pop("template", "") or f"{kind}/{style}")
         if "url" in params:
             params["url"] = _display_url(params["url"])
-        add(kind, template, params, _sentence_start(sents, pieces, int(o["sid"])), f"edits.json sentence {o['sid']}")
+        sid = int(o["sid"])
+        add(kind, template, params, _sentence_start(sents, pieces, sid), f"edits.json sentence {sid}", {"sid": sid})
 
     out.sort(key=lambda c: (c["f0"], c["kind"]))
     for i, c in enumerate(out):
@@ -343,7 +363,7 @@ def graphics(ctx: Ctx) -> None:
             raise StageFailed(f"{clip.name}: {got} frames, the cue needs {n}", kind="gate_failed", fix="report the engine bug")
         overlays.register(ctx, c["id"], "graphic", c["out0"], c["out1"], box, clip, Z)
         bx = {"x": box[0], "y": box[1], "w": box[2], "h": box[3]}
-        keep = ("id", "kind", "template", "params", "f0", "f1", "out0", "out1")
+        keep = ("id", "kind", "template", "params", "f0", "f1", "out0", "out1", "anchor")
         done.append({**{k: c[k] for k in keep}, "frames": n, "box": bx, "clip": str(clip)})
         log(f"graphics: {c['id']} {c['out0']:.2f}-{c['out1']:.2f}s at ({box[0]:.2f}, {box[1]:.2f})")
     _record(ctx, {"engine": eng.manifest.id, "reason": None, "cues": done, "skipped": skipped})
