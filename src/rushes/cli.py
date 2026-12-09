@@ -15,6 +15,9 @@
   rushes bench matte --clip PATH [--engines ...]    speed, memory, stability and halo per engine and backend
 
   rushes contract                                   the JSON contract: commands, flags, error kinds, exit codes
+  rushes qa <take-dir> --profile ...                the QA verdict of a run (out/qa.json)
+  rushes mcp [--list]                               the Rushes tools over MCP on stdio (spike; rushes[agent])
+  rushes agent --prompt ... [--adapter claude-code] run your own logged-in agent CLI with the Rushes tools (spike)
 
 Every command takes --json: one envelope object on stdout, logs on stderr (see docs/agents.md).
 """
@@ -475,6 +478,76 @@ def cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_qa(args: argparse.Namespace) -> int:
+    from .util import jload  # noqa: PLC0415
+
+    take = Path(args.take).resolve()
+    prof = _load(args)
+    qa_p = _outdir(take, prof.name, args.out) / "out" / "qa.json"
+    if not qa_p.exists():
+        raise RushesError(
+            "usage", f"no QA result yet: {qa_p} is missing", fix=f"rushes run {args.take} --profile {prof.name}", file=str(qa_p)
+        )
+    qa = jload(qa_p)
+    data = {k: qa.get(k) for k in ("pass", "failed", "warned", "gates", "info")} | {"file": str(qa_p)}
+    verdict = "pass" if qa.get("pass") else f"FAIL {qa.get('failed') or []}"
+    _out(args, data, f"qa {verdict} ({qa_p})" + (f"; warned {qa['warned']}" if qa.get("warned") else ""))
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from .agent.tools import tool_table  # noqa: PLC0415
+
+    if args.list:
+        tools = tool_table()
+        _out(args, {"tools": tools}, "\n".join(f"{t['name']:<24} {t['description']}" for t in tools))
+        return 0
+    from .agent.mcp_server import serve  # noqa: PLC0415
+
+    serve()
+    return 0
+
+
+def cmd_agent(args: argparse.Namespace) -> int:
+    from .agent import AgentSession, get_adapter  # noqa: PLC0415
+
+    if args.max_turns < 1:
+        raise RushesError("usage", f"--max-turns must be at least 1, got {args.max_turns}", fix="rushes agent --max-turns 8 ...")
+    if args.script:
+        if (args.adapter or "") != "fake":
+            raise RushesError("usage", "--script is for the fake adapter", fix="rushes agent --adapter fake --script calls.json")
+        from .agent.fake import FakeAgent  # noqa: PLC0415
+
+        ad = FakeAgent.from_file(Path(args.script))
+    else:
+        ad = get_adapter(args.adapter)
+    why = ad.unavailable()
+    if why:
+        raise RushesError("missing_tool", f"agent adapter {ad.name}: {why}", fix="install it, or pick another with --adapter")
+    session = AgentSession(prompt=args.prompt, cwd=Path(args.cwd or ".").resolve(), max_turns=args.max_turns, model=args.model)
+
+    def show(ev) -> None:  # noqa: ANN001
+        if args.json:
+            return
+        if ev.kind == "text":
+            print(ev.data["text"])
+        elif ev.kind == "tool_use":
+            print(f"> {ev.data.get('tool') or ev.data.get('name')} {json.dumps(ev.data.get('input'))}", file=sys.stderr)
+
+    res = ad.run(session, on_event=show)
+    data = res.summary(ad.name)
+    if res.ok:
+        _out(args, data, f"agent {ad.name}: done, {len(res.tool_calls)} tool call(s)")
+        return 0
+    err = RushesError(
+        "stage_failed", f"agent {ad.name}: {res.error}", fix="read the events; re-run with a clearer prompt or more --max-turns"
+    )
+    if args.json:
+        return emit(envelope("agent", False, data, err))
+    print(err.message, file=sys.stderr)
+    return EXIT["stage_failed"]
+
+
 def cmd_contract(args: argparse.Namespace) -> int:
     if getattr(args, "markdown", False):
         from .contract import contract_markdown  # noqa: PLC0415
@@ -627,6 +700,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--crop", action="append", help="sheet: name=x,y,w,h as fractions of the frame (repeatable)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(fn=cmd_bench)
+
+    p = sub.add_parser("qa", help="the QA verdict of a take's run (out/qa.json): pass, failed and warned gates")
+    p.add_argument("take")
+    common(p)
+    p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.set_defaults(fn=cmd_qa)
+
+    p = sub.add_parser("mcp", help="serve the Rushes tools to an agent over MCP on stdio (spike; needs rushes[agent])")
+    p.add_argument("--list", action="store_true", help="print the tool table instead of serving")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_mcp)
+
+    p = sub.add_parser("agent", help="run your own logged-in agent CLI with the Rushes tools (spike)")
+    p.add_argument("--prompt", required=True, help="what to ask the agent")
+    p.add_argument("--adapter", help="claude-code (default; or RUSHES_AGENT) or fake")
+    p.add_argument("--max-turns", type=int, default=8, help="turn limit passed to the agent (default 8)")
+    p.add_argument("--model", help="model name passed to the agent program")
+    p.add_argument("--cwd", help="working folder of the session (default: the current folder)")
+    p.add_argument("--script", help="fake adapter: a JSON list of [tool, arguments] calls to play")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_agent)
 
     p = sub.add_parser("contract", help="the JSON contract: commands, flags, error kinds, exit codes")
     p.add_argument("--json", action="store_true")
