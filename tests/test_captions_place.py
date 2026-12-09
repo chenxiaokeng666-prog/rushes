@@ -1,0 +1,124 @@
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from rushes.captions_place import cue_box, place_cues
+
+W, H = 1920, 1080
+CFG = {
+    "place": "auto",
+    "position": 0.915,
+    "candidates": [0.82, 0.70, 0.16],
+    "busy": 0.06,
+    "halo_above": 150,
+    "size": 0.045,
+    "max_chars": 32,
+    "lines": 1,
+}
+
+
+def cue(t0=1.0, t1=2.0, text="A readable caption line"):
+    return {"t0": t0, "t1": t1, "text": text}
+
+
+def overlay(box, out0=0.0, out1=10.0, id="gfx-1"):
+    x, y, w, h = box
+    return {"id": id, "owner": "graphics", "out0": out0, "out1": out1, "box": {"x": x, "y": y, "w": w, "h": h}, "z": 1}
+
+
+def face(box, t0=0.0, t1=10.0, step=0.5):
+    n = int((t1 - t0) / step) + 1
+    return {"samples": [{"t": t0 + i * step, "box": list(box)} for i in range(n)]}
+
+
+def inter(a, b):
+    return max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])) * max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+
+
+def test_default_position_when_clear():
+    [c] = place_cues([cue()], {"samples": []}, [], None, CFG, W, H)
+    assert c["baseline"] == CFG["position"]
+    assert c["style"] == "plain"
+    assert not c.get("warning")
+
+
+def test_cue_moves_up_when_face_below():
+    f = face((0.4, 0.80, 0.2, 0.2))  # a face low in the frame, under the default caption
+    [c] = place_cues([cue()], f, [], None, CFG, W, H)
+    assert c["baseline"] < CFG["position"]
+    assert inter(c["box"], (0.4, 0.80, 0.2, 0.2)) == 0
+
+
+def test_cue_avoids_registered_overlay():
+    ov = overlay((0.25, 0.78, 0.5, 0.22))  # covers the default and the first alternative
+    [c] = place_cues([cue()], {"samples": []}, [ov], None, CFG, W, H)
+    assert c["baseline"] != CFG["position"]
+    assert inter(c["box"], (0.25, 0.78, 0.5, 0.22)) == 0
+    assert not c.get("warning")
+
+
+def test_overlay_outside_cue_window_is_ignored():
+    ov = overlay((0.25, 0.78, 0.5, 0.22), out0=5.0, out1=8.0)
+    [c] = place_cues([cue()], {"samples": []}, [ov], None, CFG, W, H)
+    assert c["baseline"] == CFG["position"]
+
+
+def test_bright_background_uses_halo():
+    [c] = place_cues([cue()], {"samples": []}, [], lambda t0, t1, box: {"busy": 0.0, "luma": 200.0}, CFG, W, H)
+    assert c["style"] == "halo"
+    [d] = place_cues([cue()], {"samples": []}, [], lambda t0, t1, box: {"busy": 0.0, "luma": 90.0}, CFG, W, H)
+    assert d["style"] == "plain"
+
+
+def test_busy_ui_lifts_caption_unless_a_face_is_on_screen():
+    def act(t0, t1, box):
+        return {"busy": 0.2 if box[1] > 0.75 else 0.0, "luma": 80.0}
+
+    [c] = place_cues([cue()], {"samples": []}, [], act, CFG, W, H)
+    assert c["baseline"] == 0.82 or c["box"][1] < 0.75
+    [d] = place_cues([cue()], face((0.4, 0.2, 0.2, 0.3)), [], act, CFG, W, H)
+    assert d["baseline"] == CFG["position"]  # a camera view: the busy-UI rule is for screen content only
+
+
+def test_no_clear_candidate_picks_least_overlap_and_warns():
+    ovs = [overlay((0.0, 0.0, 1.0, 1.0)), overlay((0.4, 0.8, 0.2, 0.2), id="gfx-2")]
+    [c] = place_cues([cue()], {"samples": []}, ovs, None, CFG, W, H)
+    assert c["warning"]
+    assert "overlap" in c["warning"]
+
+
+def test_place_off_keeps_the_fixed_position():
+    ov = overlay((0.25, 0.78, 0.5, 0.22))
+    [c] = place_cues([cue()], {"samples": []}, [ov], None, CFG | {"place": "off"}, W, H)
+    assert c["baseline"] == CFG["position"]
+
+
+_box = st.builds(
+    lambda x, y, w, h: (x, y, min(w, 1 - x), min(h, 1 - y)),
+    st.floats(0, 0.9),
+    st.floats(0, 0.9),
+    st.floats(0.05, 0.6),
+    st.floats(0.05, 0.6),
+)
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    boxes=st.lists(st.tuples(_box, st.floats(0, 5), st.floats(0.5, 5)), max_size=4),
+    t0=st.floats(0, 5),
+    dur=st.floats(0.3, 3),
+    text=st.text(alphabet="abcdefg ", min_size=3, max_size=40),
+)
+def test_placed_cues_never_overlap_overlay_boxes(boxes, t0, dur, text):
+    ovs = [overlay(b, a, a + d, id=f"o{i}") for i, (b, a, d) in enumerate(boxes) if min(b[2], b[3]) > 1e-6]
+    c0 = {"t0": t0, "t1": t0 + dur, "text": text}
+    [c] = place_cues([c0], {"samples": []}, ovs, None, CFG, W, H)
+    live = [o["box"] for o in ovs if o["out0"] < c0["t1"] and c0["t0"] < o["out1"]]
+    live = [(b["x"], b["y"], b["w"], b["h"]) for b in live]
+    clear_exists = any(
+        all(inter(cue_box(c0, base, CFG, W, H), b) <= 1e-12 for b in live) for base in [CFG["position"], *CFG["candidates"]]
+    )
+    hit = sum(inter(c["box"], b) for b in live)
+    if clear_exists:
+        assert hit <= 1e-12 and not c.get("warning")
+    else:
+        assert c["warning"]
