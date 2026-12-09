@@ -21,6 +21,7 @@ A wrong hash or size stores nothing (`stage_failed`). A plugin-tier model is ref
 | mediapipe-selfie-multiclass | Apache-2.0 | core | 16 MB |
 | mediapipe-selfie-segmenter | Apache-2.0 | core | 0.2 MB |
 | yunet | MIT | core | 0.2 MB |
+| mediapipe-face-detector | Apache-2.0 | core | 0.2 MB |
 | birefnet-portrait | MIT | core | 973 MB |
 | birefnet-general-lite | MIT | core | 224 MB |
 | birefnet-hr-matting | MIT | core | 1.1 GB |

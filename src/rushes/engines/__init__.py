@@ -21,7 +21,7 @@ from .ports import (
 from .select import Engines, select
 
 # Modules that define the ports and engines Rushes ships; their params go into the committed profile schema.
-CORE_MODULES: tuple[str, ...] = ()
+CORE_MODULES: tuple[str, ...] = ("rushes.engines.face",)
 
 
 def builtin_ports() -> list[Port]:

@@ -1,0 +1,182 @@
+"""analyze: face track (behind the face port) and screen activity per rush (DESIGN 10.2)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from rushes.artifacts import read_artifact, write_artifact
+from rushes.engines.face import FACE, FaceReq, fake_engine
+from rushes.engines.testing import engine_contract
+from rushes.pipeline import LAYERS, STAGE_NAMES, load_stages, run_stage
+
+from .conftest import SAMPLE, has_ffmpeg
+
+pytestmark = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+
+BOX = [0.4, 0.2, 0.2, 0.3]  # x, y, w, h (normalised)
+
+
+def _ff(*args) -> None:
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True, capture_output=True)
+
+
+def _clip(path: Path, graph: str, seconds: float) -> Path:
+    """A short H.264 clip from a lavfi filter graph, with a tone so ingest-shaped takes stay realistic."""
+    _ff(
+        *("-f", "lavfi", "-i", graph, "-f", "lavfi", "-i", "sine=f=330:sample_rate=48000"),
+        *("-t", seconds, "-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-pix_fmt", "yuv420p"),
+        *("-c:a", "aac", "-shortest", path),
+    )
+    return path
+
+
+def _ctx(ctx_factory, main: Path, duration: float, **values):
+    ctx = ctx_factory(**{"analyze.fps": 5, "analyze.width": 320, "analyze.face_engine": "auto", "stages.skip": [], **values})
+    ing = {"main": str(main), "cam": None, "audio_file": None, "duration": duration, "width": 320, "height": 180}
+    ing |= {"fps": 30.0, "codec": "h264", "rotation": 0, "audio_streams": 1, "offsets": {}, "warnings": []}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    return ctx
+
+
+@pytest.fixture
+def fake_face():
+    eng = fake_engine(BOX, outlier_every=7)
+    FACE.register(eng)
+    yield eng
+    FACE._engines.pop(eng.manifest.id, None)
+
+
+def test_stage_is_registered_in_the_source_layer():
+    assert STAGE_NAMES.index("analyze") == STAGE_NAMES.index("ingest") + 1
+    assert LAYERS["analyze"] == "source"
+    st = load_stages()["analyze"]
+    assert st.engine == "face" and "analyze" in st.reads and "face" in st.reads
+
+
+def test_analyze_with_fake_face_engine(ctx_factory, tmp_path, fake_face):
+    main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 3)
+    ctx = _ctx(ctx_factory, main, 3.0, **{"analyze.face_engine": "face/fake"})
+    assert run_stage(ctx, load_stages()["analyze"])
+    doc = read_artifact(ctx.w("analysis.json"), "analysis")  # validates against the schema
+    r = doc["rushes"]["main"]
+    assert r["face_engine"] == "face/fake" and r["face_reason"] is None
+    assert len(r["faces"]) == 15  # 3 s at 5 fps
+    # the median filter removes the fake's single-frame outliers: every sample of the track is the fake box
+    assert all(s["box"] == pytest.approx(BOX) for s in r["faces"])
+    assert r["face_stats"]["median_box"] == pytest.approx(BOX)
+    assert r["face_stats"]["found"] == 1.0 and r["face_stats"]["present"] == 1.0
+    assert r["frontal"]["share"] == 1.0 and all(s["frontal"] for s in r["faces"])
+    assert [a["t"] for a in r["activity"]] == [0.0, 1.0, 2.0]
+    assert all(a["value"] > 0 for a in r["activity"])  # testsrc2 moves
+    assert r["scenes"] == []
+    state = json.loads((ctx.outdir / "state.json").read_text())["stages"]["analyze"]
+    assert state["status"] == "done" and state["engines"][0]["engine"] == "face/fake"
+    assert not list((ctx.work / "scratch").glob("face-fake-*"))  # engine scratch cleaned up
+
+
+def test_activity_detects_scene_change(ctx_factory, tmp_path, fake_face):
+    graph = "testsrc2=size=320x180:rate=30:d=2[a];smptebars=size=320x180:rate=30:d=2[b];[a][b]concat=n=2:v=1:a=0"
+    main = _clip(tmp_path / "cut.mp4", graph, 4)
+    ctx = _ctx(ctx_factory, main, 4.0, **{"analyze.face_engine": "face/fake"})
+    assert run_stage(ctx, load_stages()["analyze"])
+    r = read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]
+    assert len(r["scenes"]) == 1, r["scenes"]
+    cut = r["scenes"][0]
+    assert abs(cut["t"] - 2.0) <= 1 / 30 + 1e-6 and abs(cut["frame"] - 60) <= 1
+    by_s = {a["t"]: a["value"] for a in r["activity"]}
+    assert by_s[2.0] > by_s[1.0] and by_s[2.0] > by_s[3.0]  # the cut is the busiest second
+
+
+def test_take_without_face_engine_records_reason(ctx_factory, tmp_path, monkeypatch):
+    """Review focus 2: no face extra installed (or no face visible) must not fail the stage."""
+    monkeypatch.setattr(FACE, "_engines", {})
+    main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 2)
+    ctx = _ctx(ctx_factory, main, 2.0)
+    assert run_stage(ctx, load_stages()["analyze"])
+    r = read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]
+    assert r["face_engine"] is None and r["face_reason"] and r["faces"] == []
+    assert r["face_stats"]["found"] == 0.0 and r["face_stats"]["median_box"] is None
+    assert r["frontal"]["share"] == 0.0 and len(r["activity"]) == 2
+
+
+def test_track_bridges_dropouts_and_drops_single_false_hits():
+    from rushes.stages.analyze import build_track
+
+    b = [*BOX, 0.9]
+    rows = [{"t": i / 5, "boxes": [b] if i not in (4, 12) else [], "yaw": 0.0, "pitch": 0.0} for i in range(10)]
+    rows += [
+        {"t": i / 5, "boxes": [[0.1, 0.1, 0.1, 0.1, 0.8]] if i == 12 else [], "yaw": 0.0, "pitch": 0.0} for i in range(10, 16)
+    ]
+    tr = build_track(rows, fps=5)
+    assert tr[4]["box"] == pytest.approx(BOX)  # one missed frame inside a run is bridged
+    assert tr[12]["box"] is None  # one isolated detection is not a face track
+    assert tr[15]["box"] is None
+
+
+def test_fake_face_engine_passes_engine_contract(tmp_path):
+    main = _clip(tmp_path / "c.mp4", "testsrc2=size=160x90:rate=10", 1)
+    engine_contract(fake_engine(BOX), FaceReq(rush=main, fps=5.0, width=160))
+
+
+def test_analysis_schema_rejects_bad_box(tmp_path):
+    from rushes.contract import RushesError
+
+    bad = {"fps": 5.0, "width": 960, "rushes": {"main": {"faces": [{"t": 0.0, "box": [0.1, 0.2], "frontal": False}]}}}
+    with pytest.raises(RushesError):
+        write_artifact(tmp_path / "analysis.json", "analysis", bad)
+
+
+def _face_rows(engine_id: str, clip: Path, fps: float = 5.0, width: int = 960) -> list[dict]:
+    from rushes.engines.ports import EngineCtx
+
+    eng = FACE.engines()[engine_id]
+    if not eng.probe("cpu"):
+        pytest.skip(f"{engine_id} unavailable (install the face extra and run `rushes models fetch`)")
+    scratch = clip.parent / f"scratch-{engine_id.replace('/', '-')}"
+    scratch.mkdir(exist_ok=True)
+    ectx = EngineCtx(backend="cpu", scratch=scratch, params=eng.manifest.param_defaults(), log=lambda s: None)
+    res = eng.run(FaceReq(rush=clip, fps=fps, width=width), ectx)
+    return [json.loads(line) for line in Path(res.path).read_text().splitlines()]
+
+
+def _check_engine_on_sample(engine_id: str, tmp_path: Path) -> None:
+    """The CC0 sample take is a synthetic picture with no person: the engine runs end to end and finds no face.
+
+    RUSHES_FACE_CLIP may point at a local clip with one person facing the camera (never committed): then at least
+    80 % of the samples must hold a face.
+    """
+    clip = tmp_path / "sample.mp4"
+    _ff("-i", SAMPLE / "take.mp4", "-t", 6, "-c", "copy", clip)
+    rows = _face_rows(engine_id, clip)
+    _check_rows(rows, 6.0)
+    assert sum(bool(r["boxes"]) for r in rows) == 0
+    person = os.environ.get("RUSHES_FACE_CLIP")
+    if person:
+        local = tmp_path / "person.mp4"
+        _ff("-i", person, "-t", 10, "-an", "-c", "copy", local)
+        rows = _face_rows(engine_id, local)
+        _check_rows(rows, 10.0)
+        assert sum(bool(r["boxes"]) for r in rows) / len(rows) >= 0.8
+
+
+def _check_rows(rows: list[dict], seconds: float, fps: float = 5.0) -> None:
+    assert abs(len(rows) - seconds * fps) <= 1
+    for r in rows:
+        assert set(r) >= {"t", "boxes", "yaw", "pitch"}
+        for b in r["boxes"]:
+            assert len(b) == 5 and all(0.0 <= v <= 1.0 for v in b)
+
+
+@pytest.mark.slow
+def test_mediapipe_engine_on_sample(tmp_path):
+    _check_engine_on_sample("face/mediapipe", tmp_path)
+
+
+@pytest.mark.slow
+def test_yunet_engine_on_sample(tmp_path):
+    _check_engine_on_sample("face/yunet", tmp_path)

@@ -43,6 +43,7 @@ cut = ["auto-editor>=29"]                           # Unlicense
 audio = ["ffmpeg-normalize>=1.30", "pyloudnorm>=0.1.1"]  # MIT, MIT
 matte = ["rembg[cpu]>=2.0.60"]                      # MIT (always with an explicit BiRefNet model)
 ocr = ["rapidocr>=3.0", "onnxruntime>=1.18"]        # Apache-2.0, MIT
+face = ["onnxruntime>=1.18", "mediapipe>=0.10.14"]  # MIT, Apache-2.0 (YuNet runs on onnxruntime; no OpenCV needed)
 publish = ["google-api-python-client>=2.100", "google-auth-oauthlib>=1.2"]  # Apache-2.0
 llm-anthropic = ["anthropic>=0.40"]                 # MIT
 cuda = ["faster-whisper>=1.1", "onnxruntime-gpu>=1.18"]   # NVIDIA: CTranslate2 CUDA + ONNX Runtime CUDA EP
@@ -67,7 +68,10 @@ ignore = ["E501", "E731", "B905", "E702", "E701", "E741"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["e2e: end-to-end pipeline run on the sample take (needs ffmpeg)"]
+markers = [
+  "e2e: end-to-end pipeline run on the sample take (needs ffmpeg)",
+  "slow: real models or long media; skipped when the model or extra is missing",
+]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6", "hypothesis>=6.100", "ty"]

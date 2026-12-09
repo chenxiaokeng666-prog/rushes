@@ -2135,6 +2135,17 @@ models:
     sha256: 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4
     size: 232589
   notes: URL pinned to an opencv_zoo commit.
+- id: mediapipe-face-detector
+  name: MediaPipe face detector (BlazeFace short range, float16)
+  licence: Apache-2.0
+  tier: core
+  used_by: face finding (face/mediapipe engine)
+  files:
+  - name: blaze_face_short_range.tflite
+    url: https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite
+    sha256: b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f
+    size: 229746
+  notes: Versioned path (float16/1); 'latest' served the same bytes on 2026-12-09.
 - id: birefnet-portrait
   name: BiRefNet portrait ONNX (rembg release v0.0.0, epoch 150)
   licence: MIT

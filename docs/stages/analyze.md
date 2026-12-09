@@ -1,0 +1,62 @@
+# analyze
+
+**Layer:** source (after ingest)
+
+## What it does
+
+For every rush with picture (the main file and, when there is one, the camera file), one decode makes a low-rate
+proxy: `[analyze] fps` samples per second, at most `[analyze] width` pixels wide. On that proxy it builds:
+
+- **A face track** through the `face` engine port: the largest face per sample, median-filtered over about one second.
+  A sample has a face when most of its window does (a single missed detection inside a run is bridged, a single stray
+  hit is dropped); its box, score, yaw and pitch are the window's medians. Each sample also says whether the face is
+  **frontal** (looking roughly at the camera).
+- **Screen activity**: the mean absolute luma difference between samples at half the proxy width, 0..1, averaged per
+  second of the rush.
+- **Scenes**: hard cuts, found where the difference jumps well above its neighbours and then refined to the exact
+  source frame by decoding only that stretch.
+
+Later stages share this instead of decoding again: matte skips pieces without a face, camoverlay frames the camera on
+the median face box and picks calm corners, captions avoid the face, thumbnails pick frontal frames, shorts reframe.
+
+A take with no face visible, or a machine without the face extra, is not an error: the track is empty and
+`face_reason` in `analysis.json` says why and how to fix it.
+
+## Engines
+
+| Engine | Licence | Needs | Note |
+|---|---|---|---|
+| `face/yunet` | MIT | `onnxruntime` (`pip install 'rushes[face]'`) and `rushes models fetch yunet` | Default under `auto`. YuNet 2023mar decoded in numpy; no OpenCV. The model has a fixed 640x640 input, so samples are letterboxed into it. |
+| `face/mediapipe` | Apache-2.0 | `mediapipe` (same extra) and `rushes models fetch mediapipe-face-detector` | BlazeFace short range: fast, but misses faces smaller than about a sixth of the frame. |
+
+`auto` takes the first one whose runtime and model are installed. `[face] params` sets `min_score` (default 0.6) and
+`nms` (0.3) for either engine.
+
+## Profile keys it reads
+
+| Key | Default | Meaning |
+|---|---|---|
+| `analyze.fps` | `5` | Samples per second. |
+| `analyze.width` | `960` | Proxy width in pixels (never upscaled); activity uses half of it. |
+| `analyze.face_engine` | `"auto"` | `face/yunet`, `face/mediapipe` or `auto`. Wins over `face.engine` unless `auto`. |
+
+It also reads `[face]`, `plugins.allow` and `hardware.accel` (engine choice).
+
+## Inputs and outputs
+
+- Input: `work/ingest.json` and the rushes it names (hashed in full for the cache key).
+- `work/analysis.json` (`rushes.analysis/1`): per rush role, `faces` (one entry per sample: take time `t`, `box`
+  `[x, y, w, h]` normalised or null, `score`, `yaw`, `pitch`, `frontal`), `face_stats` (`found`, `present`,
+  `median_box`, `jitter`), `frontal` (`share`, `of_faces`), `activity` (per second), `scenes` (`t`, source `frame`),
+  `face_engine` and `face_reason`. Times are take time: rush time minus the rush's sync offset.
+
+## GPU and hardware
+
+CPU. The cost is decoding each rush once; face finding on the 5 fps proxy is small next to it.
+
+## How to drive it
+
+```
+rushes run <take> --profile talking-head --only analyze
+rushes run <take> --profile talking-head --set analyze.face_engine='"face/mediapipe"' --only analyze
+```

@@ -161,6 +161,27 @@
     }
    }
   },
+  "analyze": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "fps": {
+     "type": "number",
+     "description": "Samples per second for the face track and screen activity (a low-rate proxy of each rush with picture).",
+     "exclusiveMinimum": 0,
+     "maximum": 60
+    },
+    "width": {
+     "type": "integer",
+     "description": "Proxy width in px for face finding (screen activity uses half of it); never upscaled.",
+     "minimum": 64
+    },
+    "face_engine": {
+     "type": "string",
+     "description": "face engine id (face/yunet, face/mediapipe) or auto: the first whose extra and model are installed; none installed = empty face tracks with the reason recorded, not a failure. Overrides face.engine unless auto."
+    }
+   }
+  },
   "transcribe": {
    "type": "object",
    "additionalProperties": false,
@@ -852,6 +873,36 @@
      "type": "integer",
      "description": "Maximum tokens per reply.",
      "minimum": 64
+    }
+   }
+  },
+  "face": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "engine": {
+     "type": "string",
+     "description": "face engine id, or auto (the first allowed engine whose backend probe passes)."
+    },
+    "params": {
+     "type": "object",
+     "description": "Engine parameters for the face family; each engine reads the keys it declares (plugin engines may add keys; the selected engine's own schema checks them at run time).",
+     "properties": {
+      "min_score": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 1,
+       "default": 0.6,
+       "description": "Detection confidence below which a face is ignored."
+      },
+      "nms": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 1,
+       "default": 0.3,
+       "description": "Overlap (IoU) above which two detections count as the same face."
+      }
+     }
     }
    }
   },

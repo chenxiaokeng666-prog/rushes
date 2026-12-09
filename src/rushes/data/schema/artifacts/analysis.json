@@ -2,19 +2,283 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.analysis/1",
   "title": "Rush analysis (work/analysis.json)",
-  "description": "Face boxes, frontal score, screen activity and scene changes per rush; tightened by the analyze stage.",
+  "description": "Per rush with picture (keyed by ingest role): a median-filtered face track from the face port, frontal share, screen activity per second and hard cuts. Times are Take time (rush time minus the rush's sync offset); boxes are [x, y, w, h] normalised to the frame.",
   "type": "object",
   "required": [
-    "schema"
+    "schema",
+    "fps",
+    "width",
+    "rushes"
   ],
   "properties": {
     "schema": {
       "const": "rushes.analysis/1"
     },
+    "fps": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Samples per second ([analyze] fps)."
+    },
+    "width": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Proxy width in px ([analyze] width)."
+    },
     "rushes": {
       "type": "object",
-      "additionalProperties": true
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]*$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/rush"
+      }
     }
   },
-  "additionalProperties": true
+  "additionalProperties": false,
+  "$defs": {
+    "unit": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "box": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/unit"
+      },
+      "minItems": 4,
+      "maxItems": 4,
+      "description": "[x, y, w, h], normalised to the frame."
+    },
+    "pose": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": -1,
+      "maximum": 1
+    },
+    "sample": {
+      "type": "object",
+      "required": [
+        "t",
+        "box",
+        "frontal"
+      ],
+      "properties": {
+        "t": {
+          "type": "number",
+          "description": "Take time, s."
+        },
+        "box": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/box"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The filtered box of the largest face, or null when this sample has no face."
+        },
+        "score": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/unit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "yaw": {
+          "$ref": "#/$defs/pose",
+          "description": "Nose position between the eyes, 0 = facing the camera, +1 = towards the image right."
+        },
+        "pitch": {
+          "$ref": "#/$defs/pose",
+          "description": "Nose position between eye line and mouth against the frontal midpoint, 0 = level, positive = head down."
+        },
+        "frontal": {
+          "type": "boolean"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Faces the engine found in this sample (before filtering)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "rush": {
+      "type": "object",
+      "required": [
+        "rush",
+        "offset",
+        "samples",
+        "face_engine",
+        "face_reason",
+        "faces",
+        "face_stats",
+        "frontal",
+        "activity",
+        "scenes"
+      ],
+      "properties": {
+        "rush": {
+          "type": "string",
+          "description": "File name of the rush."
+        },
+        "offset": {
+          "type": "number",
+          "description": "Sync offset from ingest: rush time = take time + offset."
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "size": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "Proxy width and height in px."
+        },
+        "face_engine": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Engine id that made the track; null when none could run."
+        },
+        "face_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why there is no face track (engine or model missing, with the fix); null when an engine ran."
+        },
+        "faces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sample"
+          }
+        },
+        "face_stats": {
+          "type": "object",
+          "required": [
+            "found",
+            "present",
+            "median_box"
+          ],
+          "properties": {
+            "samples": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "found": {
+              "$ref": "#/$defs/unit",
+              "description": "Share of samples where the engine found any face."
+            },
+            "present": {
+              "$ref": "#/$defs/unit",
+              "description": "Share of samples with a face in the filtered track."
+            },
+            "median_box": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/box"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "jitter": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Median move of the track's box centre between samples (frame-normalised)."
+            }
+          },
+          "additionalProperties": false
+        },
+        "frontal": {
+          "type": "object",
+          "required": [
+            "share"
+          ],
+          "properties": {
+            "share": {
+              "$ref": "#/$defs/unit",
+              "description": "Share of all samples with a frontal face."
+            },
+            "of_faces": {
+              "$ref": "#/$defs/unit",
+              "description": "Share of face samples that are frontal."
+            },
+            "yaw_max": {
+              "type": "number"
+            },
+            "pitch_max": {
+              "type": "number"
+            }
+          },
+          "additionalProperties": false
+        },
+        "activity": {
+          "type": "array",
+          "description": "Screen activity per second of the rush: mean absolute luma difference between samples, 0..1.",
+          "items": {
+            "type": "object",
+            "required": [
+              "t",
+              "value"
+            ],
+            "properties": {
+              "t": {
+                "type": "number"
+              },
+              "value": {
+                "$ref": "#/$defs/unit"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "scenes": {
+          "type": "array",
+          "description": "Hard cuts: the first frame of each new scene.",
+          "items": {
+            "type": "object",
+            "required": [
+              "t",
+              "frame"
+            ],
+            "properties": {
+              "t": {
+                "type": "number",
+                "description": "Take time, s."
+              },
+              "frame": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Source frame index in the rush."
+              },
+              "score": {
+                "$ref": "#/$defs/unit"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
 }

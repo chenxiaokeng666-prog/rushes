@@ -27,6 +27,11 @@ audio = ""
 audio_track = 0
 sync = "xcorr"
 
+[analyze]
+fps = 5
+width = 960
+face_engine = "auto"
+
 [transcribe]
 engine = "auto"
 model = "small"

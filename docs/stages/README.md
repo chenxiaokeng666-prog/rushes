@@ -1,6 +1,6 @@
 # Stage reference
 
-Rushes turns raw footage into a finished video in 14 stages plus an explicit `publish` command. Each stage has one job, reads a fixed set of profile keys, writes named files, and is cached on exactly those inputs. Edit one key and re-run: only the stages that read it (and the stages downstream of their outputs) run again.
+Rushes turns raw footage into a finished video in 15 stages plus an explicit `publish` command. Each stage has one job, reads a fixed set of profile keys, writes named files, and is cached on exactly those inputs. Edit one key and re-run: only the stages that read it (and the stages downstream of their outputs) run again.
 
 Every run writes to `<take>/_rushes/<profile>/`:
 
@@ -17,6 +17,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | Stage | Layer | What it does | v0.1 status | Page |
 |---|---|---|---|---|
 | ingest | source | Finds the media in the take, probes it, extracts the 48 kHz mono master audio, syncs extra files. | Full | [ingest](ingest.md) |
+| analyze | source | Face track (face port) and screen activity per rush, shared by later stages. | Full (v0.2) | [analyze](analyze.md) |
 | transcribe | words | Word-timed transcript and sentences (whisper.cpp, faster-whisper or a sidecar file). | Full | [transcribe](transcribe.md) |
 | retakes | words | Flags dropped takes, false starts, pure filler and talk aimed at the editor. | Full | [retakes](retakes.md) |
 | plan | words | Chapters and a topic line. | Simple | [plan](plan.md) |
@@ -36,7 +37,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 
 Stages run in this order, most fundamental first.
 
-1. **source**: ingest.
+1. **source**: ingest, analyze.
 2. **words**: transcribe, retakes, plan, cut. These decide what is said and what is kept.
 3. **safety**: scan. It runs on what is kept, before any picture work.
 4. **picture**: picture, audio, captions, render. These build the master.

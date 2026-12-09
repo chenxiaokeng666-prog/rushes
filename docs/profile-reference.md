@@ -53,6 +53,14 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `audio_track` | integer | 0.. | Audio stream index in the main file to use as the voice (0 = first). |
 | `sync` | string | `xcorr`, `none` | How extra files are synced to the main file: xcorr (audio cross-correlation) or none. |
 
+## [analyze]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `fps` | number | ..60 | Samples per second for the face track and screen activity (a low-rate proxy of each rush with picture). |
+| `width` | integer | 64.. | Proxy width in px for face finding (screen activity uses half of it); never upscaled. |
+| `face_engine` | string |  | face engine id (face/yunet, face/mediapipe) or auto: the first whose extra and model are installed; none installed = empty face tracks with the reason recorded, not a failure. Overrides face.engine unless auto. |
+
 ## [transcribe]
 
 | Key | Type | Allowed | What it does |
@@ -241,6 +249,13 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `api_key_env` | string |  | Environment variable holding the API key (never put keys in profiles). |
 | `timeout` | integer | 1.. | Request timeout in seconds. |
 | `max_tokens` | integer | 64.. | Maximum tokens per reply. |
+
+## [face.params]
+
+| Key | Type | What it does |
+|---|---|---|
+| `min_score` | number | Detection confidence below which a face is ignored. |
+| `nms` | number | Overlap (IoU) above which two detections count as the same face. |
 
 ## brand.toml `[brand]`
 
