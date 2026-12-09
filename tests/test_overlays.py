@@ -101,6 +101,27 @@ def test_skipped_stage_overlays_vanish(ctx_factory):
     assert run_stage(ctx, st) and O.load(ctx) == []
 
 
+def test_overlays_of_stages_not_run_in_this_config_are_ignored(ctx_factory):
+    """--from render / --only render never re-run camoverlay or graphics: files they left from an earlier config must
+    not be composited (or keyed, or avoided) once the stage is disabled or listed in stages.skip."""
+    from rushes.stages.render import load_overlays
+
+    ctx = ctx_factory(**{"camoverlay.enabled": True, "graphics.enabled": True})
+    for owner, oid in (("camoverlay", "cam1"), ("graphics", "lt1")):
+        ctx.stage = owner
+        O.register(ctx, oid, owner, 0.0, 1.0, (0, 0, 0.2, 0.2), None, 0)
+    ctx.stage = None
+    assert sorted(o["id"] for o in load_overlays(ctx)) == ["cam1", "lt1"]
+    ctx.profile.values["camoverlay.enabled"] = False  # turned off; its stage has not run since
+    assert [o["id"] for o in load_overlays(ctx)] == ["lt1"]
+    assert [f.stem for f in O.files(ctx)] == ["graphics"]
+    assert [o["id"] for o in O.active(ctx, 0.5)] == ["lt1"] and len(O.boxes_between(ctx, 0, 1)) == 1
+    ctx.profile.values["stages.skip"] = ["graphics"]
+    assert load_overlays(ctx) == [] and O.files(ctx) == []
+    ctx.profile.values.update({"camoverlay.enabled": True, "stages.skip": []})
+    assert len(load_overlays(ctx)) == 2  # the files themselves are kept: turning the stage back on re-runs it anyway
+
+
 def test_register_outside_a_stage_is_an_error(ctx_factory):
     with pytest.raises(RushesError):
         O.register(ctx_factory(), "x", "graphic", 0.0, 1.0, (0, 0, 0.2, 0.2), None, 0)

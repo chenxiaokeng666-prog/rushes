@@ -38,3 +38,19 @@ has only CPUs.
 ## Consequences
 - `rushes doctor` prints the per-stage plan and is the first command in every tutorial and agent skill.
 - Encoder output may differ bit-for-bit across backends; gates compare measured quality, not hashes.
+
+## Addendum (2026-12-09): remote workers are a backend, and a network exception
+A **Backend** may live on another machine: with `RUSHES_REMOTE_URL` set, an in-process engine with a GPU backend gets
+a `remote:<backend>` backend first (`rushes.engines.remote`, served by `python -m rushes.worker serve`), and the normal
+fallback moves to local backends, CPU last, when the worker is unreachable, busy or fails; the fallback is recorded.
+A remote GPU result counts as the `gpu` backend class. Hardware still never changes the result's meaning: the worker
+runs the same engine version, and `"auto"` parameters are resolved by the client against the device memory the
+worker's health reports (`device_memory_gb`), so the request, the cache keys and the stage record name the concrete
+model (unknown memory takes the engine's unknown-memory rule). A disabled stage's key holds no engine, and a run asks
+(and wakes) each worker at most once.
+
+This is the second exception to "`rushes run` makes no network call except a configured LLM endpoint" (DESIGN 8.1,
+12): it is configured only in the environment (the URL and token never go in a profile; `hardware.remote = "off"`
+overrides the environment), it uploads the engine's inputs including whole rush files, and the token travels in plain
+HTTP unless a TLS proxy is in front of the worker. The worker is meant for the user's own GPU machine on a trusted
+LAN, bound to a LAN address with `--allow-ip` and a scoped firewall rule (docs/remote-workers.md).

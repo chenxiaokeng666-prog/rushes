@@ -266,6 +266,7 @@ def test_no_double_encode_generation(tmp_path, monkeypatch, mezz_codec, bumpers)
     from rushes.stages.render import render
 
     values = {"skin.enabled": True, "render.keep_mezzanine": True, "render.mezzanine": mezz_codec}
+    values["graphics.enabled"] = True  # the hand-written graphics overlay below belongs to an enabled stage
     if bumpers:  # an intro (with audio) and an outro (no audio), other size and rate: parts of the same single encode
         intro, outro = tmp_path / "intro.mp4", tmp_path / "outro.mov"
         _ff(
@@ -555,6 +556,7 @@ def test_vfr_phone_footage_renders_frame_exact(tmp_path, path):
         *("-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", take / "phone.mp4"),
     )
     prof = load("talking-head", hardware="cpu", overrides=["render.width=320", "render.height=180"])
+    prof.values["graphics.enabled"] = True  # the windows path registers a graphics overlay below
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     ctx.stage = "ingest"
     ingest(ctx)

@@ -8,6 +8,10 @@ A remote worker is `python -m rushes.worker serve` on the GPU machine. On the ma
 `remote:<backend>` (for example `remote:cuda`), and falls back to the local backends (CPU last) when the worker is
 unreachable, busy or fails. Results, cache keys and gates are the same as for a local GPU run (ADR 0011).
 
+This is a network exception to "`rushes run` makes no network call": with the variable set, the engine's inputs,
+**whole rush files** included, are uploaded to the worker, and the token is sent over **plain HTTP** unless a TLS proxy
+is in front of it. Use it only with your own machine on a trusted local network (see Security notes below).
+
 ## Set up the worker (GPU machine)
 
 1. Install the **same Rushes version** as the client, plus the GPU runtime. NVIDIA on Windows or Linux:
@@ -26,7 +30,7 @@ unreachable, busy or fails. Results, cache keys and gates are the same as for a 
 4. Start it, bound to the LAN and limited to the client:
 
    ```bash
-   python -m rushes.worker serve --host 0.0.0.0 --port 8792 --token-file worker-token \
+   python -m rushes.worker serve --host 192.168.1.20 --port 8792 --token-file worker-token \
        --allow-ip 192.168.1.10 --engines matte/birefnet --idle-exit 1800
    ```
 
@@ -67,7 +71,7 @@ Two profile keys control the worker per profile; the URL and the token stay in t
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--host`, `--port` | `127.0.0.1`, `8792` | Address to bind. Use a LAN address or `0.0.0.0` with a firewall rule. |
+| `--host`, `--port` | `127.0.0.1`, `8792` | Address to bind: the worker machine's LAN address (never a public one). |
 | `--token-file` | required | The shared token. |
 | `--allow-ip` | any | Only these client addresses (repeatable). Add `127.0.0.1` for a local supervisor's health check. |
 | `--engines` | all core engines | Engine ids to offer. Plugins are never served. |
@@ -77,7 +81,8 @@ Two profile keys control the worker per profile; the URL and the token stay in t
 | `--root` | `<user cache>/rushes/worker` | Work folder: `blobs/` (inputs by sha256) and `jobs/` (one folder per job, deleted after the client fetches the result, or after an hour). |
 
 `GET /v1/health` includes `machine`, the GPU's name when `nvidia-smi` can read it; `rushes bench` uses it to label
-`remote:<backend>` rows (never a host name or address).
+`remote:<backend>` rows (never a host name or address). It also includes `device_memory_gb`, the total memory of the
+GPU per backend it offers (`null` when unknown), which the client uses to resolve `"auto"` parameters (below).
 
 `GET /v1/ping` needs no token and returns `{"ok": true}`: use it for supervisor health checks.
 
@@ -86,6 +91,12 @@ Two profile keys control the worker per profile; the URL and the token stay in t
 - **Same engine, same version.** The worker runs Rushes' own in-process engine. The client checks the engine id and
   its version (part of the cache fingerprint) against the worker's `/v1/health` before it sends anything. A different
   version is treated as "not offered".
+- **`"auto"` is resolved by the client, for the worker's GPU.** An engine parameter such as `matte.params.model =
+  "auto"` becomes a concrete value before the request is sent: the engine's own rule is applied to the device memory
+  the worker reports in `/v1/health` (BiRefNet: 10 GB or more picks `portrait`, 24 GB or more `hr-matting`). The
+  concrete value is what the worker runs, what the cache keys hold and what `state.json` records under `resolved`, so
+  two workers with different GPUs never share a cache entry. A worker that does not report its memory (an older
+  version) gets the engine's unknown-memory choice (BiRefNet: `general-lite`); update it, or name the model.
 - **Inputs once.** Files in a request are uploaded in chunks under their sha256 and reused by later requests, so a
   long rush is sent once even when it is processed in many ranges.
 - **Results as files.** The worker returns the result with file references, the client downloads them into the
@@ -104,6 +115,9 @@ Protocol reference (version 1): see the module docstring of `rushes.engines.remo
 ## Security notes
 
 - The token is compared in constant time, and every request except `/v1/ping` needs it.
+- The worker checks a request's parameters against the engine's own params schema before it runs anything (an unknown
+  key or a bad value is `bad_input`), and refuses a run request body over 8 MB (uploads go through the chunked blob
+  endpoint, at most 256 MB a chunk).
 - Request and result types are imported only from `rushes.*`. Result paths must stay inside the job folder, and the
   client refuses absolute paths or paths containing `..`.
 - Bind to a LAN address, restrict `--allow-ip`, and add a firewall rule scoped to the client. On Windows, give the

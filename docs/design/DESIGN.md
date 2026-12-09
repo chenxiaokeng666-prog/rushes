@@ -284,8 +284,14 @@ The full glossary is [GLOSSARY.md](GLOSSARY.md) *(domain-modeling)*. The terms t
               platform API (private by default, read back)
 ```
 
-No network is used by `rushes run` except an LLM endpoint the profile names (usually `127.0.0.1`). Model downloads,
-update checks and publishing are separate commands.
+No network is used by `rushes run` except an LLM endpoint the profile names (usually `127.0.0.1`) and, when the user
+configures one, a **remote worker** (8.7). Model downloads, update checks and publishing are separate commands.
+
+The remote worker is the second, opt-in exception: with `RUSHES_REMOTE_URL` set in the environment (never in a
+profile; `hardware.remote = "off"` overrides it), engines with a GPU backend send their inputs, whole rush files
+included, to `python -m rushes.worker serve` on another machine and fetch the results. The token travels in an
+`Authorization` header over plain HTTP unless a TLS proxy sits in front of the worker, so the worker belongs on a
+trusted local network (ADR 0011 addendum, docs/remote-workers.md).
 
 ### 8.2 Layers and stages
 
@@ -456,6 +462,13 @@ adds per-engine backend probes and a scheduler:
 - Memory-aware workers: `workers = clamp(floor(max_memory_gb / manifest.mem_gb), 1, cpu_count)`; ONNX sessions are
   created with the CPU memory arena disabled (predecessor lesson: about 0.4 GB saved per worker).
 - `rushes doctor --json` prints the per-stage plan, including warnings such as "matte on CPU: about 10-15x real time".
+- Remote workers (opt-in, environment-configured, ADR 0011 addendum): `RUSHES_REMOTE_URL` puts a `remote:<backend>`
+  backend (for example `remote:cuda`) in front of an in-process engine's local backends; the worker is another machine
+  running the same Rushes version, and the usual fallback moves to local backends when it is unreachable, busy or
+  fails. The client resolves `"auto"` parameters against the device memory the worker's health reports, so cache keys
+  and records name the concrete model. A run probes (and wakes) each worker at most once. This is a network exception
+  to 8.1: inputs, whole rush files included, are uploaded to the worker, and the bearer token crosses the network in
+  plain HTTP unless a TLS proxy is in front (docs/remote-workers.md).
 
 ### 8.8 LLM provider
 
@@ -833,7 +846,8 @@ cited, never copied.
 | Credential leakage | tokens in files with 0600 permissions or environment variables named in the profile; never printed, logged or written to run folders; gitleaks in CI |
 | Accidental public upload | private default, explicit privacy, read-back, `--confirm-public`, idempotent ledger (ADR 0013) |
 | Supply chain (hijacked release, unpinned npx) | pins everywhere; 7-day cooldown; licence re-check; sha256 for model weights; no `@latest`; CI actions pinned to SHAs with least privilege; zizmor and actionlint |
-| Data leaving the machine | `run` makes no network calls except a configured LLM endpoint; `doctor` warns for hosted providers; `--offline` makes any network attempt an error; no telemetry; HyperFrames telemetry disabled on every call |
+| Data leaving the machine | `run` makes no network calls except a configured LLM endpoint and, when `RUSHES_REMOTE_URL` is set, a remote worker; `doctor` warns for hosted providers; `--offline` makes any network attempt an error; no telemetry; HyperFrames telemetry disabled on every call |
+| A remote worker exposes rushes or its token | opt-in by environment only (`hardware.remote = "off"` wins); it receives whole rush files, so it is the user's own machine on a trusted LAN: bind a LAN address, `--allow-ip`, a firewall rule scoped to the client, never port-forwarded; the token goes in a 0600 file and is compared in constant time, but crosses the network in plain HTTP unless a TLS proxy is in front; the worker runs only Rushes' own in-process engines, checks params against the engine schema, caps request sizes and imports types only from `rushes.*` (docs/remote-workers.md) |
 | Personal data in the repository | scrub check in CI and pre-commit, CC0 media with manifests, metadata tag check (ADR 0016) |
 
 `SECURITY.md` (exists) gains the plugin trust statement and a private reporting path (GitHub private vulnerability

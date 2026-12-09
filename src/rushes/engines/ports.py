@@ -441,11 +441,7 @@ class BoundEngine:
         every piece of a stage gets the same choice even if what it measures changes meanwhile; the choice is recorded
         once in the stage record (``resolved``), again only when a fallback moves to another backend."""
         m = self.manifest
-        section = ctx.profile.section(f"{m.family}.params")
-        props = (m.params_schema or {}).get("properties") or {}
-        closed = (m.params_schema or {}).get("additionalProperties") is False
-        mine = {k: v for k, v in section.items() if k in props} if closed else section
-        params = {**m.param_defaults(), **mine}
+        params = self._given(ctx)
         resolve = getattr(self.engine, "resolve_params", None)
         if resolve is None:
             return params
@@ -457,3 +453,19 @@ class BoundEngine:
             if why:
                 self.record(ctx).setdefault("resolved", {})[m.id] = {"backend": b, "params": resolved, "why": why}
         return dict(memo[1])
+
+    def _given(self, ctx: Ctx) -> dict[str, Any]:
+        """Defaults, then the ``<family>.params`` keys this engine declares: the params before any resolver."""
+        m = self.manifest
+        section = ctx.profile.section(f"{m.family}.params")
+        props = (m.params_schema or {}).get("properties") or {}
+        closed = (m.params_schema or {}).get("additionalProperties") is False
+        mine = {k: v for k, v in section.items() if k in props} if closed else section
+        return {**m.param_defaults(), **mine}
+
+    def resolved_changes(self, ctx: Ctx, backend: str | None = None) -> dict[str, Any]:
+        """The params the resolver changed for ``backend`` (``{"model": "portrait"}`` for ``model = "auto"``), ``{}``
+        when it changed nothing: what a stage key adds to the profile values it already holds, so two machines (or a
+        local GPU and a remote worker) that resolve "auto" differently never share a key."""
+        given = self._given(ctx)
+        return {k: v for k, v in sorted(self.params(ctx, backend).items()) if given.get(k, object()) != v}

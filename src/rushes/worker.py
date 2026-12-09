@@ -46,6 +46,7 @@ from .engines.remote import PROTOCOL, SHA_RE, decode_value, encode_value, safe_r
 
 HEARTBEAT_S = 15.0
 MAX_CHUNK = 256 << 20
+MAX_RUN_BODY = 8 << 20  # a run request is JSON with blob references, never file data: a few KB in practice
 JOB_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -113,6 +114,7 @@ class Worker:
         allow_ips: Sequence[str] = (),
         job_ttl_s: float = 3600.0,
         keep_awake: Callable[[], Any] = keep_awake,
+        device_memory: Callable[[str], float | None] | None = None,
     ):
         if len(token) < 16:
             raise ValueError("the worker token must be at least 16 characters")
@@ -134,6 +136,7 @@ class Worker:
         self.allow_ips = set(allow_ips)
         self.job_ttl_s = job_ttl_s
         self.keep_awake = keep_awake
+        self.device_memory = device_memory  # backend -> total GB (None: unknown); default `hardware.gpu_vram_gb`
         self.gpu = threading.Lock()  # one job at a time
         self._machine: str | None = None
         self.blob_lock = threading.Lock()
@@ -172,14 +175,32 @@ class Worker:
             info = {}
             for eid, eng in self.engines().items():
                 info[eid] = {"version": eng.manifest.version, "backends": [b for b in eng.manifest.backends if eng.probe(b)]}
-            self._probed = (now, info)
+            mem = self._device_memory(sorted({b for e in info.values() for b in e["backends"] if b != "cpu"}))
+            self._probed = (now, {"engines": info, "device_memory_gb": mem})
         return {
             "rushes_worker": PROTOCOL,
             "version": __version__,
             "busy": self.busy_check() or False,
             "machine": self.machine(),
-            "engines": self._probed[1],
+            "engines": self._probed[1]["engines"],
+            "device_memory_gb": self._probed[1]["device_memory_gb"],
         }
+
+    def _device_memory(self, backends: list[str]) -> dict[str, float | None]:
+        """Total GPU memory per offered GPU backend (None: unknown), so a client resolves ``model = "auto"`` for this
+        machine's GPU, not its own, before the request and its cache key exist."""
+        if self.device_memory is None:
+            from .hardware import gpu_vram_gb  # noqa: PLC0415
+
+            self.device_memory = gpu_vram_gb
+        out: dict[str, float | None] = {}
+        for b in backends:
+            try:
+                gb = self.device_memory(b)
+            except Exception:  # noqa: BLE001 - unknown memory is a valid answer
+                gb = None
+            out[b] = round(float(gb), 2) if isinstance(gb, (int, float)) and gb > 0 else None
+        return out
 
     def machine(self) -> str:
         """The GPU's marketing name for ``rushes bench`` labels (never a host name); empty when it cannot be read."""
@@ -287,6 +308,7 @@ class Worker:
 
         req = decode_value(msg.get("req"), path_for, self.type_prefixes)
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        self._check_params(eid, eng, params)
         ctx = EngineCtx(backend=backend, scratch=out, params=params, log=lambda s: emit({"log": str(s)[:500]}))
         try:
             with self.gpu, self.keep_awake():
@@ -307,6 +329,19 @@ class Worker:
             raise
         shutil.rmtree(inputs, ignore_errors=True)
         return {"ok": True, "job": jid, "res": wire}
+
+    @staticmethod
+    def _check_params(eid: str, eng: Any, params: dict) -> None:
+        """The engine's own params schema decides, as `select.check_params` does on the client: an unknown key or a bad
+        value is ``bad_input`` before anything runs (an authenticated client is still not trusted with the engine)."""
+        import jsonschema  # noqa: PLC0415
+
+        schema = eng.manifest.params_schema or {"type": "object"}
+        errs = sorted(jsonschema.Draft202012Validator(schema).iter_errors(params), key=str)
+        if errs:
+            e = errs[0]
+            where = ".".join(str(x) for x in e.absolute_path)
+            raise EngineError("bad_input", f"{eid}: params{'.' + where if where else ''}: {e.message}")
 
     def job_file(self, jid: str, rel: str) -> Path:
         if not JOB_RE.match(jid):
@@ -444,7 +479,13 @@ def make_server(worker: Worker, host: str, port: int) -> ThreadingHTTPServer:
             path, _ = self._route()
             if path != "/v1/run":
                 return self._json(404, {"ok": False, "error": {"kind": "bad_input", "message": "not found"}})
-            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if n < 0 or n > MAX_RUN_BODY:
+                self.close_connection = True  # the body is never read
+                return self._json(413, {"ok": False, "error": {"kind": "bad_input", "message": "run request too large"}})
             try:
                 msg = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:

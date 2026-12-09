@@ -69,6 +69,35 @@ if "remotetest/copy" not in PORT.engines():
 ENGINE = PORT.engines()["remotetest/copy"]
 
 
+if "remotetest/auto" not in PORT.engines():
+
+    @PORT.engine(
+        "remotetest/auto",
+        licence="MIT",
+        backends=("cuda", "cpu"),
+        params={"model": {"type": "string", "enum": ["auto", "small", "big"], "default": "auto"}},
+        version="1",
+    )
+    def auto_engine(req: CopyReq, ctx: EngineCtx) -> CopyRes:
+        """Writes the model it was given: what the worker actually ran."""
+        out = ctx.scratch / "model.txt"
+        out.write_text(str(ctx.params.get("model")))
+        return CopyRes(out=out, size=0, backend=ctx.backend)
+
+    @auto_engine.resolver
+    def _auto_resolve(params: dict, backend: str) -> tuple[dict, str]:
+        from rushes import hardware
+
+        if params.get("model", "auto") != "auto":
+            return params, ""
+        mem = hardware.gpu_vram_gb(backend)
+        model = "big" if mem is not None and mem >= 12 else "small"
+        return {**params, "model": model}, f"auto: {mem} GB -> {model}"
+
+
+AUTO = PORT.engines()["remotetest/auto"]
+
+
 # ---------------------------------------------------------------------------------------------- fixtures
 class Running:
     def __init__(self, worker: Worker):
@@ -458,3 +487,157 @@ def test_profile_remote_keys_without_env_change_nothing(ctx_factory, monkeypatch
     monkeypatch.delenv("RUSHES_REMOTE_URL", raising=False)
     ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.remote": "auto", "hardware.remote_families": ["fake"]})
     assert select("fake", ctx).backends == ("cuda", "cpu")
+
+
+# ---------------------------------------------------------------------------------------------- test isolation
+def test_conftest_clears_remote_env():
+    """A developer's RUSHES_REMOTE_* (a real worker, a wake command) never reaches a test."""
+    import os
+
+    assert [k for k in os.environ if k.startswith("RUSHES_REMOTE_")] == []
+
+
+# ---------------------------------------------------------------------------------------------- cache keys and probes
+def _count_health(w: Running) -> list[int]:
+    calls: list[int] = []
+    real = w.worker.health
+
+    def counted() -> dict:
+        calls.append(1)
+        return real()
+
+    w.worker.health = counted
+    return calls
+
+
+def test_disabled_stage_key_makes_no_http_call(worker_factory, ctx_factory, monkeypatch):
+    """A disabled matte stage's cache key holds no engine fingerprint, so computing it never probes the worker."""
+    from rushes.pipeline import cache_key, load_stages
+
+    w = worker_factory()
+    calls = _count_health(w)
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    # the matte stage on the fake GPU engine (the real matte engines need the matte extra)
+    st = dataclasses.replace(load_stages()["matte"], engine="fake")
+    ctx = ctx_factory(**{"matte.enabled": False, "fake.engine": "fake/flaky-gpu"})
+    k1, k2 = cache_key(ctx, st), cache_key(ctx, st)
+    assert k1 == k2
+    assert calls == []
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")  # an unreachable worker gives the same key
+    assert cache_key(ctx, st) == k1
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    ctx = ctx_factory(**{"matte.enabled": True, "fake.engine": "fake/flaky-gpu"})
+    assert cache_key(ctx, st) != k1 and len(calls) == 1  # enabled: the engine (and the worker) is part of the key
+
+
+def test_one_health_probe_per_url_per_process(worker_factory, ctx_factory, monkeypatch):
+    """N selections (N cache keys) share one client per URL and its health answer: one probe, not N."""
+    w = worker_factory()
+    calls = _count_health(w)
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+    for _ in range(5):
+        assert select("fake", ctx).backends[0] == "remote:cuda"
+    assert len(calls) == 1
+
+
+def test_unreachable_worker_is_probed_and_woken_once(ctx_factory, monkeypatch, tmp_path):
+    """A worker that does not answer is asked (and its wake command run) once per process, not once per key."""
+    marker = tmp_path / "woken"
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("RUSHES_REMOTE_PROBE_TIMEOUT", "0.5")
+    monkeypatch.setenv("RUSHES_REMOTE_WAKE", f"sh -c 'echo x >> {marker}'")
+    monkeypatch.setenv("RUSHES_REMOTE_WAKE_TIMEOUT", "0.5")
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+    t0 = time.monotonic()
+    for _ in range(4):
+        assert select("fake", ctx).backends == ("cuda", "cpu")
+    assert marker.read_text().count("x") == 1
+    assert time.monotonic() - t0 < 4.0
+
+
+# ---------------------------------------------------------------------------------------------- model = "auto" remotely
+def test_health_reports_device_memory(worker_factory):
+    w = worker_factory(device_memory=lambda b: 16.0 if b == "cuda" else None)
+    assert w.worker.health()["device_memory_gb"] == {"cuda": 16.0}
+
+
+@pytest.mark.parametrize(("gb", "model"), [(16.0, "big"), (8.0, "small"), (None, "small")])
+def test_remote_resolves_auto_against_the_workers_memory(worker_factory, gb, model):
+    w = worker_factory(device_memory=lambda b: gb)
+    eng = rm.RemoteEngine(AUTO, rm.Client(cfg(w.url)))
+    params, why = eng.resolve_params({"model": "auto"}, "remote:cuda")
+    assert params == {"model": model} and why
+    assert eng.resolve_params({"model": "big"}, "remote:cuda") == ({"model": "big"}, "")  # explicit always wins
+
+
+def test_birefnet_auto_on_a_remote_worker_is_a_concrete_model(worker_factory):
+    from rushes.engines import builtin_ports
+
+    builtin_ports()
+    biref = PORTS["matte"].engines()["matte/birefnet"]
+    for gb, model in ((16.0, "portrait"), (32.0, "hr-matting"), (None, "general-lite")):
+        rm.reset_clients()
+        w = worker_factory(device_memory=lambda b, gb=gb: gb)
+        params, _ = rm.RemoteEngine(biref, rm.Client(cfg(w.url))).resolve_params({"model": "auto"}, "remote:cuda")
+        assert params["model"] == model
+
+
+def test_remote_auto_is_resolved_in_the_request_record_and_keys(worker_factory, ctx_factory, monkeypatch, tmp_path, src):
+    """The worker runs the concrete model, the stage record names it (``resolved``), and the stage cache key differs
+    between workers whose memory picks different models."""
+    from rushes.pipeline import Stage, cache_key
+
+    keys = {}
+    for gb, model in ((16.0, "big"), (8.0, "small")):
+        rm.reset_clients()
+        w = worker_factory(engines=["remotetest/auto"], device_memory=lambda b, gb=gb: gb)
+        monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+        monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+        ctx = ctx_factory(**{"remotetest.engine": "remotetest/auto", "remotetest.params.model": "auto"})
+        ctx.stage = "remotetest"
+        bound = select("remotetest", ctx)
+        assert bound.backend == "remote:cuda"
+        res = bound.run(CopyReq(src=src, times=1), ctx)
+        assert res.out.read_text() == model  # what the worker ran
+        rec = ctx.state["stages"]["remotetest"]["resolved"]["remotetest/auto"]
+        assert rec["backend"] == "remote:cuda" and rec["params"]["model"] == model
+        st = Stage("remotetest", lambda c: None, ["remotetest"], [], [], "", module="rushes.pipeline", engine="remotetest")
+        keys[gb] = cache_key(ctx, st)
+    assert keys[16.0] != keys[8.0]
+
+
+# ---------------------------------------------------------------------------------------------- worker input checks
+@pytest.mark.parametrize("params", [{"suffix": 5}, {"suffix": "", "nope": 1}])
+def test_worker_checks_params_against_the_engine_schema(worker_factory, src, tmp_path, params):
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    ctx = ectx(tmp_path, "remote:cuda")
+    ctx = dataclasses.replace(ctx, params=params)
+    RUNS.clear()
+    with pytest.raises(EngineError) as e:
+        eng.run(CopyReq(src=src, times=1), ctx)
+    assert e.value.kind == "bad_input" and "params" in e.value.message
+    assert RUNS == []  # refused before the engine ran
+
+
+def test_worker_refuses_an_oversized_run_body(worker_factory):
+    import http.client
+    import json
+    import urllib.parse
+
+    from rushes import worker as wk
+
+    w = worker_factory()
+    u = urllib.parse.urlsplit(w.url)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    conn.putrequest("POST", "/v1/run")
+    conn.putheader("Authorization", f"Bearer {TOKEN}")
+    conn.putheader("Content-Length", str(wk.MAX_RUN_BODY + 1))
+    conn.endheaders()
+    conn.send(b"{}")  # the worker must answer from the header alone, never read (or wait for) the body
+    r = conn.getresponse()
+    assert r.status == 413 and json.loads(r.read())["error"]["kind"] == "bad_input"
+    conn.close()

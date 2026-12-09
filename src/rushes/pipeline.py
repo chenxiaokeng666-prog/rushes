@@ -18,6 +18,7 @@ from __future__ import annotations
 import functools
 import importlib
 import inspect
+import json
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -279,11 +280,21 @@ def tool_fingerprint(tool: str | None) -> str | None:
     return f"{tool}: not found"
 
 
+def stage_enabled(ctx: Ctx, st: Stage) -> bool:
+    """False when the profile switches the stage off (``<stage>.enabled = false``); stages without the key are on."""
+    return ctx.p(f"{st.name}.enabled", True) is not False
+
+
 def _engine_fp(ctx: Ctx, st: Stage) -> str | None:
-    if not st.engine:
+    """The engine part of a stage key: None for a stage without an engine family, and for a disabled stage (it writes
+    an empty record and runs no engine), so its key never selects an engine or asks a remote worker anything."""
+    if not st.engine or not stage_enabled(ctx, st):
         return None
     try:
-        return ctx.engines.select(st.engine).fingerprint()
+        bound = ctx.engines.select(st.engine)
+        fp = bound.fingerprint()
+        changed = bound.resolved_changes(ctx)  # "auto" values as resolved for the backend in front (remote included)
+        return f"{fp}:{json.dumps(changed, sort_keys=True)}" if changed else fp
     except RushesError as e:
         return f"unavailable:{e.kind}"
 
@@ -300,7 +311,11 @@ def _input_fps(ctx: Ctx, paths: list[Path], consumer: str | None = None) -> list
     """Input fingerprints (ADR 0005). Rushes (files outside the run folder) are hashed in full. A file a stage wrote is
     keyed by the producer's recorded stage key (``state.json`` ``files``), as long as the file is still the one that
     stage wrote (same size and mtime); otherwise, and for a stage's own earlier output (scan rewrites edl.json), the
-    cheap size + head/tail content key."""
+    cheap size + head/tail content key.
+
+    Small JSON artifacts are deliberately not keyed by their content: several are indexes of binary files they do not
+    hash (matte.json lists work/matte/<piece>.mkv; camoverlay and bokeh read the alphas through it), so an index that
+    came out byte-identical over changed alphas must still re-run its consumers. The producer's key vouches for both."""
     paths = [Path(p) for p in paths]
     is_rush = [p.is_file() and not p.is_relative_to(ctx.outdir) for p in paths]
     hashes = iter(rush_hashes([p for p, r in zip(paths, is_rush) if r], hashes_memo(ctx.outdir)))
