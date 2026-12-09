@@ -277,6 +277,39 @@ SPEC: dict[str, dict[str, tuple]] = {
             {},
         ),
     },
+    "bokeh": {
+        "enabled": (
+            B,
+            "Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge "
+            "decontamination; the subject's pixels are never changed). Needs matte.enabled; writes the mezzanine (over "
+            "skin's retouch when skin is on). Depth comes from depth.engine (flat by default).",
+            {},
+        ),
+        "strength": (
+            F,
+            "bokeh: the largest blur disc's diameter as a share of 2.5 % of the frame width (0 = no blur, 0.8 a fast "
+            "lens at about a metre, 1.0 stronger).",
+            {"minimum": 0, "maximum": 1.5},
+        ),
+        "keep_sharp": (
+            F,
+            "bokeh with a depth engine: objects nearer than the subject by more than this share of the subject-to-"
+            "background depth span stay sharp (a microphone, a desk edge); unused with depth.engine = flat.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "grain": (
+            B,
+            "bokeh: add the camera's own noise (measured on flat background) back where the blur removed it, so the "
+            "background does not look plastic next to the face.",
+            {},
+        ),
+        "face_sharpen": (
+            F,
+            "bokeh: a very gentle unsharp mask on the face (fine detail only, clipped; never a model). 0 = off; 0.35 is "
+            "a typical gentle value. It is the only change bokeh may make to the subject.",
+            {"minimum": 0, "maximum": 1},
+        ),
+    },
     "graphics": {
         "enabled": (
             B,

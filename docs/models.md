@@ -26,6 +26,7 @@ A wrong hash or size stores nothing (`stage_failed`). A plugin-tier model is ref
 | birefnet-portrait | MIT | core | 973 MB |
 | birefnet-general-lite | MIT | core | 224 MB |
 | birefnet-hr-matting | MIT | core | 1.1 GB |
+| video-depth-anything-small-onnx | Apache-2.0 | core | 117 MB |
 | video-depth-anything-small | Apache-2.0 | core | 116 MB |
 | depth-anything-v2-small | Apache-2.0 | core | 99 MB |
 

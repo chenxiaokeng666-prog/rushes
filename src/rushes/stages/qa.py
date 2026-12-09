@@ -7,7 +7,8 @@ no black runs, optional frozen-picture check, no long pauses left, platform dura
 ``info.redactions``, masked), EDL valid,
 caption lint, content lint on the captions, and, when the matte stage ran, matte stability and empty-matte gates
 (``matte_stability``, ``matte_empty``), and when the skin stage retouched a piece, the skin limits (``skin_change_mean``,
-``skin_texture``, ``skin_shimmer``, ``skin_outside``). Writes out/qa.json and a contact sheet.
+``skin_texture``, ``skin_shimmer``, ``skin_outside``), and when the bokeh stage blurred a piece, its halo, plate flicker
+and subject gates (``bokeh_halo``, ``bokeh_plate_flicker``, ``bokeh_subject``). Writes out/qa.json and a contact sheet.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from ..media import count_frames, detect_runs, probe
 from ..pipeline import MEZZ_DIR, Ctx, StageFailed, stage
 from ..timeline import from_dicts, output_fps
 from ..util import log, run
+from .bokeh import bokeh_gates
 from .matte import matte_gates
 from .skin import skin_gates
 
@@ -71,7 +73,7 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     ],
     inputs=[
         *("out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"),
-        *("work/matte.json", "work/skin.json", "work/audio.json"),
+        *("work/matte.json", "work/skin.json", "work/bokeh.json", "work/audio.json"),
     ],
     outputs=["out/qa.json"],
     tool="ffmpeg",
@@ -175,6 +177,10 @@ def qa(ctx: Ctx) -> None:
         sg, sinfo = skin_gates(read_artifact(ctx.w("skin.json"), "skin"))
         g.update(sg)
         info.update(sinfo)
+    if ctx.w("bokeh.json").exists():
+        bg, binfo = bokeh_gates(read_artifact(ctx.w("bokeh.json"), "bokeh"))
+        g.update(bg)
+        info.update(binfo)
     warn_only = set(Q.get("warn_only") or [])
     failed = [k for k, ok in g.items() if not ok and k not in warn_only]
     warned = [k for k, ok in g.items() if not ok and k in warn_only]
