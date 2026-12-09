@@ -76,6 +76,7 @@ class Runs:
         self.cwd = cwd
         self._runs: dict[str, Run] = {}
         self._lock = threading.Lock()
+        self.prefix = [sys.executable, "-m", "rushes"]  # the CLI (tests put a stand-in here)
 
     def list(self) -> list[Run]:
         with self._lock:
@@ -101,7 +102,7 @@ class Runs:
             if err:
                 raise err
             run = Run(uuid.uuid4().hex[:12], take, profile, outdir, list(argv))
-            cmd = [sys.executable, "-m", "rushes", *argv, "--json"]
+            cmd = [*self.prefix, *argv, "--json"]
             r_fd = w_fd = None
             if os.name == "posix":
                 r_fd, w_fd = os.pipe()
