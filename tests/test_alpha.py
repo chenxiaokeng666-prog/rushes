@@ -4,6 +4,7 @@ import numpy as np
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.extra import numpy as hnp
+from scipy import ndimage as ndi
 
 from rushes.picture.alpha import feather, guided_upsample, temporal_filter
 
@@ -42,6 +43,7 @@ def test_static_input_change_bounded():
     rng = np.random.default_rng(1)
     base = np.zeros((64, 64), np.float32)
     base[16:48, 16:48] = 1.0
+    base = ndi.gaussian_filter(base, 1.5)  # soft edge: many pixels sit near 0.5
     luma = np.full((64, 64), 0.4, np.float32)
     raw = [np.clip(base + rng.normal(0, 0.15, base.shape), 0, 1).astype(np.float32) for _ in range(40)]
     out = list(temporal_filter(raw, [luma] * 40, 1.0))
@@ -51,6 +53,11 @@ def test_static_input_change_bounded():
 
     before, after = mean_delta(raw), mean_delta(out)
     assert after <= 0.5 * before, (before, after)
+
+    def crossing_share(seq):  # the matte_stability gate metric: pixels crossing 0.5 per frame
+        return float(np.mean([((a > 0.5) != (b > 0.5)).mean() for a, b in zip(seq[1:], seq[2:])]))
+
+    assert crossing_share(out) <= 0.01, (crossing_share(raw), crossing_share(out))
 
 
 def _disc(shape, cx, cy, r):
@@ -69,7 +76,10 @@ def test_motion_never_lags():
     shape = (96, 128)
     truth = [(20 + 3 * t, 48) for t in range(30)]
     frames = [_disc(shape, x, y, 12) for x, y in truth]
-    out = list(temporal_filter(frames, frames, 1.0))
+    # separate luma: a lower-contrast disc over a fixed textured background
+    bg = ndi.gaussian_filter(np.random.default_rng(7).random(shape).astype(np.float32), 1.0) * 0.3 + 0.15
+    lumas = [(bg * (1 - a) + 0.65 * a).astype(np.float32) for a in frames]
+    out = list(temporal_filter(frames, lumas, 1.0))
     for (tx, ty), a in zip(truth, out):
         cx, cy = _centroid(a)
         assert abs(cx - tx) <= 1.0 and abs(cy - ty) <= 1.0
@@ -82,8 +92,6 @@ def test_guided_upsample_respects_clamp():
     for g in (guide, np.stack([guide] * 3, axis=-1)):
         out = guided_upsample(lo, g, r=3, eps=1e-3)
         assert out.shape == (80, 120) and out.dtype == np.float32
-        from scipy import ndimage as ndi
-
         lo_min = ndi.minimum_filter(lo, size=3)
         lo_max = ndi.maximum_filter(lo, size=3)
         up = lambda x: ndi.zoom(x, 2, order=1)  # noqa: E731

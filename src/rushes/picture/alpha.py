@@ -21,16 +21,46 @@ _W_MIN = 0.4  # weight of the new frame on perfectly still pixels
 _W_GAIN = 8.0  # weight gained per unit of blurred luma difference
 
 
+def _axis_weights(n_in: int, n_out: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Corner-aligned linear interpolation taps (same grid as ``scipy.ndimage.zoom`` order 1)."""
+    if n_in == 1:
+        return np.zeros(n_out, np.intp), np.zeros(n_out, np.intp), np.zeros(n_out, np.float32)
+    pos = np.arange(n_out, dtype=np.float64) * ((n_in - 1) / max(n_out - 1, 1))
+    i0 = np.minimum(np.floor(pos).astype(np.intp), n_in - 2)
+    return i0, i0 + 1, (pos - i0).astype(np.float32)
+
+
 def _resize(x: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
-    """Bilinear resize to ``shape`` (corner-aligned, deterministic)."""
+    """Separable bilinear resize to ``shape`` (corner-aligned, deterministic)."""
     if x.shape == shape:
         return x
-    z = (shape[0] / x.shape[0], shape[1] / x.shape[1])
-    out = ndi.zoom(x, z, order=1, mode="nearest")
-    if out.shape != shape:  # rounding guard for odd ratios
-        out = np.pad(out, ((0, max(0, shape[0] - out.shape[0])), (0, max(0, shape[1] - out.shape[1]))), mode="edge")
-        out = out[: shape[0], : shape[1]]
+    r0, r1, rw = _axis_weights(x.shape[0], shape[0])
+    c0, c1, cw = _axis_weights(x.shape[1], shape[1])
+    x = np.asarray(x, dtype=np.float32)
+    cols = np.take(x, c0, axis=1)  # columns first: the wide pass runs on the short image
+    d = np.take(x, c1, axis=1)
+    d -= cols
+    d *= cw[None, :]
+    cols += d  # (h, W)
+    out = np.take(cols, r0, axis=0)
+    d = np.take(cols, r1, axis=0)
+    d -= out
+    d *= rw[:, None]
+    out += d
     return out
+
+
+def _block_mean(x: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Downsample ``x`` to ``shape``: exact block mean for integer ratios, bilinear otherwise."""
+    fh, fw = x.shape[0] // shape[0], x.shape[1] // shape[1]
+    if fh >= 1 and fw >= 1 and x.shape == (shape[0] * fh, shape[1] * fw):
+        acc = np.zeros(shape, np.float32)
+        for i in range(fh):
+            for j in range(fw):
+                acc += x[i::fh, j::fw]
+        acc /= np.float32(fh * fw)
+        return acc
+    return _resize(x, shape)
 
 
 def _luma(guide: np.ndarray) -> np.ndarray:
@@ -51,8 +81,7 @@ def guided_upsample(alpha_lo: np.ndarray, guide_hi: np.ndarray, r: int, eps: flo
     g_hi = _luma(guide_hi)
     hi_shape = g_hi.shape
     lo_shape = a.shape
-    ratio = max(1, int(round(hi_shape[0] / lo_shape[0])))
-    g_lo = _resize(ndi.uniform_filter(g_hi, size=ratio, mode="nearest") if ratio > 1 else g_hi, lo_shape)
+    g_lo = _block_mean(g_hi, lo_shape)
 
     size = 2 * int(r) + 1
 
