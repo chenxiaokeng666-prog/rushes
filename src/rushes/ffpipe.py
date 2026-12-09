@@ -14,7 +14,9 @@ from collections.abc import Sequence
 
 class Pipe:
     """``Pipe(cmd, stdin=True)`` (feed frames to ``.stdin``) or ``Pipe(cmd, stdout=True)`` (read frames from
-    ``.stdout``). End with ``finish()`` -> ``(exit code, stderr text)``, or ``abort()`` on an error or an early stop."""
+    ``.stdout``). End with ``finish()`` -> ``(exit code, stderr text)`` once the stream has ended by itself (the real exit
+    code), ``stop()`` when a reader's consumer stops early (the process is killed, its code means nothing), or
+    ``abort()`` on an error."""
 
     def __init__(self, cmd: Sequence[str], *, stdin: bool = False, stdout: bool = False):
         self._err = tempfile.TemporaryFile()

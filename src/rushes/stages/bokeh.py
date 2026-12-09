@@ -127,17 +127,20 @@ def _planes(path: Path, f0: int, f1: int, fps: float, lay: Layout, size: tuple[i
     n = lay.frame_bytes(w, h)
     proc = Pipe(cmd, stdout=True)  # stderr to a file: it can never fill a pipe and stall the stream
     assert proc.stdout is not None
+    ended = False
     try:
         while True:
             buf = proc.stdout.read(n)
             if len(buf) < n:
                 break
             yield split_planes(buf, lay, w, h)
+        code, err = proc.finish()  # the stream ended by itself: wait for ffmpeg's own exit code
+        ended = True
+        if code != 0:
+            log(f"bokeh: decode of {path.name} exited {code}: {err[-300:]}")
     finally:
-        code, err = proc.stop()
-        # -9: killed by stop; -13 / EPIPE: the consumer stopped reading early (the piece needed fewer frames)
-        if code not in (0, -9, -13) and err and "Broken pipe" not in err:
-            log(f"bokeh: decode of {path.name}: {err[-300:]}")
+        if not ended:
+            proc.stop()  # the consumer stopped early (the piece needed fewer frames) or an error: kill quietly
 
 
 def _encoder(dst: Path, size: tuple[int, int], fps: float, colour, lay: Layout, out_pix: str, kind: str) -> Pipe:  # noqa: ANN001

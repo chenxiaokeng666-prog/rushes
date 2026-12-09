@@ -106,14 +106,18 @@ def screen_samples(path: Path, offset: float, last_t: float) -> Iterator[np.ndar
     proc = Pipe(cmd, stdout=True)  # stderr to a file: it can never fill a pipe and stall the stream
     assert proc.stdout is not None
     n = w * h
+    ended = False
     try:
         while True:
             buf = proc.stdout.read(n)
             if len(buf) < n:
                 break
             yield np.frombuffer(buf, np.uint8).reshape(h, w)
+        code, err = proc.finish()  # the stream ended by itself: wait for ffmpeg's own exit code
+        ended = True
     finally:
-        code, err = proc.stop()
+        if not ended:
+            proc.stop()  # the consumer stopped early (or an error): kill the decode, its exit code means nothing
     if code != 0:
         raise RuntimeError(f"ffmpeg could not decode {path.name}: {err[-300:]}")
 
