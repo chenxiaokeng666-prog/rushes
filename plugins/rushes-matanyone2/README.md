@@ -74,15 +74,18 @@ Into its own environment (it does not need Rushes installed alongside; it needs 
 
 ```bash
 uv venv ~/.local/share/rushes-matanyone2 && . ~/.local/share/rushes-matanyone2/bin/activate
-uv pip install torch --index-url https://download.pytorch.org/whl/cu128     # or the build for your GPU / CPU
+uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128     # or the build for your GPU / CPU
 uv pip install "rushes-matanyone2[model]"                                   # this wrapper + MatAnyone 2's runtime deps
-uv pip install --no-deps "matanyone2 @ git+https://github.com/pq-yang/MatAnyone2@0079197acd6d16a741f71558809c06c586c579e0"
+echo "hatchling==1.27.0" > build-constraints.txt                          # MatAnyone 2 does not build with newer hatchling
+uv pip install --no-deps --build-constraint build-constraints.txt \
+  "matanyone2 @ https://github.com/pq-yang/MatAnyone2/archive/0079197acd6d16a741f71558809c06c586c579e0.zip"
 rushes-engine-matanyone2 --fetch-weights --accept-licence                   # 141 MB, sha256-checked, from the v1.0.0 release
 rushes-engine-matanyone2 --check                                            # cuda: available / cpu: available
 ```
 
 MatAnyone 2 is installed with `--no-deps` because its own package metadata also pulls its GUI, demo and training
-stack (PySide6, gradio, tensorboard, ...); the `model` extra lists what inference imports. Optional: SAM 3 for the
+stack (PySide6, gradio, tensorboard, ...); the `model` extra lists what inference imports. Its build needs hatchling
+1.27 (newer versions reject a duplicate file in its `force-include` table). Optional: SAM 3 for the
 first-frame mask (`pip install git+https://github.com/facebookresearch/sam3`, then a Hugging Face login that accepted
 Meta's licence, or a local checkpoint in `RUSHES_ENGINE_MATANYONE2_SAM3_CHECKPOINT`).
 

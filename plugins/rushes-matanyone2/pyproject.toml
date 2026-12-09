@@ -25,6 +25,7 @@ dependencies = [
 # installed with --no-deps). torch comes from the PyTorch index for your CUDA version.
 model = [
   "torch>=2.7",
+  "torchvision>=0.22",  # imported by MatAnyone 2's inference utilities
   "hydra-core>=1.3.2",
   "omegaconf>=2.3",
   "einops>=0.6",
