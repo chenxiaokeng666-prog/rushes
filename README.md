@@ -6,7 +6,8 @@
 </h1>
 
 <p align="center"><b>Raw footage in, finished video out.</b><br>
-One profile file per video type. Driven from the command line or by your AI agent.</p>
+One profile file per video type. Driven from the command line or by your AI agent.<br>
+You steer every decision alongside the agent, or hand it the whole run.</p>
 
 <p align="center">
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue">
