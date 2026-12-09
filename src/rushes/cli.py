@@ -9,6 +9,7 @@
   rushes models list|fetch|path [id]                hash-verified model weights (fetch is the only download)
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
+  rushes tools install|status hyperframes           pinned Node tools (install is a network use; run never is)
 
   rushes bench matte --clip PATH [--engines ...]    speed, memory, stability and halo per engine and backend
 
@@ -214,6 +215,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "stage_backends": STAGE_BACKENDS,
         "stage_plan": stages,
         "max_memory_gb": round(budget, 1),
+        "hyperframes": _hyperframes_status(),
     }
     if args.json:
         if not caps["tools"]["ffmpeg"]:
@@ -241,6 +243,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     L.append("tools: " + ", ".join(f"{k}{'' if v else ' (missing)'}" for k, v in caps["tools"].items()))
     if caps["node"]:
         L.append(f"node: {caps['node']} (HyperFrames motion graphics need >= 22.19)")
+    hf = data["hyperframes"]
+    L.append(
+        f"hyperframes {hf['pin']}: "
+        + ("installed, telemetry off" if hf["ok"] else f"not ready ({hf['reason']}); run: rushes tools install hyperframes")
+    )
     L.append("python extras: " + ", ".join(f"{k}{'' if v else ' (-)'}" for k, v in caps["python"].items()))
     if caps["onnxruntime_providers"]:
         L.append(f"onnxruntime providers: {', '.join(caps['onnxruntime_providers'])}")
@@ -308,6 +315,27 @@ def cmd_deps(args: argparse.Namespace) -> int:
         _out(args, {"dir": str(dest)}, f"wrote {dest}")
         return 0
     raise RushesError("usage", f"unknown deps action {args.action}")
+
+
+def _hyperframes_status() -> dict:
+    from . import tools  # noqa: PLC0415
+
+    return tools.hyperframes_status()
+
+
+def cmd_tools(args: argparse.Namespace) -> int:
+    from . import tools  # noqa: PLC0415
+
+    if args.action == "install":
+        st = tools.install_hyperframes(force=args.force)
+    else:
+        st = tools.hyperframes_status()
+    text = (
+        f"hyperframes {st['pin']}: " + ("ready" if st["ok"] else f"not ready: {st['reason']}") + f"\n  folder: {st['dir']}"
+        f"\n  node: {st['node'] or 'not found'}\n  browser: {st['chrome'] or 'not installed'}"
+    )
+    _out(args, st, text)
+    return 0 if st["ok"] or args.action == "status" else EXIT["missing_tool"]
 
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -524,6 +552,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--accept-licence", action="store_true", help="fetch: accept a non-permissive (plugin-tier) model licence")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_models)
+
+    p = sub.add_parser("tools", help="pinned Node tools: install (the only network use besides models fetch) or status")
+    p.add_argument("action", choices=["install", "status"])
+    p.add_argument("tool", choices=["hyperframes"])
+    p.add_argument("--force", action="store_true", help="install: reinstall even when the pinned install is complete")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_tools)
 
     p = sub.add_parser("publish", help="upload the passed master (private by default; privacy read back)")
     p.add_argument("take")

@@ -1,0 +1,36 @@
+<!doctype html>
+<!-- Rushes built-in template link-card/clean (Apache-2.0). A spoken link: its label and its address. -->
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="fonts.css">
+<style>
+  html, body { margin: 0; background: transparent; }
+  #root { position: absolute; inset: 0; overflow: hidden; font-family: var(--font); }
+  .stack { position: absolute; inset: 0; display: flex; align-items: center; }
+  .inner { position: relative; width: 100%; }
+  .card { position: absolute; inset: 0; background: var(--surface); border-radius: calc(10px * var(--s)); }
+  .text { position: relative; padding: calc(20px * var(--s)) calc(30px * var(--s)) calc(22px * var(--s)) calc(30px * var(--s)); }
+  .eyebrow { display: block; width: calc(34px * var(--s)); height: calc(6px * var(--s)); background: var(--accent); margin-bottom: calc(14px * var(--s)); }
+  .label, .url { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+  .label { font-weight: 700; font-size: calc(40px * var(--s)); line-height: 1.15; }
+  .url { font-weight: 400; font-size: calc(28px * var(--s)); line-height: 1.25; margin-top: calc(6px * var(--s)); opacity: 0.86; }
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="5" data-width="576" data-height="216">
+  <div class="stack" data-exit>
+  <div class="inner">
+    <div class="card" data-part="heavy" data-surface></div>
+    <div class="text">
+      <span class="eyebrow" data-part="light"></span>
+      <span class="label" data-part="heavy"><span data-var="label"></span></span>
+      <span class="url" data-part="normal"><span data-var="url"></span></span>
+    </div>
+  </div>
+  </div>
+</div>
+<script src="vars.js"></script>
+<script src="rushes-motion.js"></script>
+</body>
+</html>

@@ -629,6 +629,101 @@
     }
    }
   },
+  "graphics": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face."
+    },
+    "style": {
+     "type": "string",
+     "description": "Template style used for rule cues: <kind>/<style> (built-in: clean)."
+    },
+    "lower_third": {
+     "type": "object",
+     "description": "Lower third: template (\"\" = none), at = \"first_sentence\" or \"off\", title (empty = the brand name), subtitle.",
+     "additionalProperties": false,
+     "properties": {
+      "template": {
+       "type": "string"
+      },
+      "at": {
+       "type": "string",
+       "enum": [
+        "first_sentence",
+        "off"
+       ]
+      },
+      "title": {
+       "type": "string"
+      },
+      "subtitle": {
+       "type": "string"
+      }
+     }
+    },
+    "link_cards": {
+     "type": "boolean",
+     "description": "Show a link card when a phrase in graphics.links is spoken (once per link)."
+    },
+    "links": {
+     "type": "object",
+     "description": "Spoken phrase -> {label, url}, e.g. \"the docs\" = { label = \"Docs\", url = \"https://example.org/docs\" }; the card shows the label and the address without its scheme.",
+     "additionalProperties": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "url"
+      ],
+      "properties": {
+       "label": {
+        "type": "string"
+       },
+       "url": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "chapter_cards": {
+     "type": "boolean",
+     "description": "Show a chapter card at each chapter after the first."
+    },
+    "end_card": {
+     "type": "object",
+     "description": "End card over the last graphics.hold seconds: template (\"\" = none), title, subtitle.",
+     "additionalProperties": false,
+     "properties": {
+      "template": {
+       "type": "string"
+      },
+      "title": {
+       "type": "string"
+      },
+      "subtitle": {
+       "type": "string"
+      }
+     }
+    },
+    "min_gap": {
+     "type": "number",
+     "description": "Seconds at least between two link cards (a mention too soon waits for the next one).",
+     "minimum": 0
+    },
+    "hold": {
+     "type": "number",
+     "description": "Seconds a card stays, clamped to its template's hold window.",
+     "minimum": 0.5,
+     "maximum": 60
+    },
+    "engine": {
+     "type": "string",
+     "description": "graphics engine id, or auto (the first allowed engine whose backend probe passes)."
+    }
+   }
+  },
   "captions": {
    "type": "object",
    "additionalProperties": false,

@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.graphics/1",
+  "title": "Graphics (work/graphics.json)",
+  "description": "Cards the graphics stage rendered and placed, in output time snapped to the output frame grid (f0, f1 at out_fps): template, its text parameters, the normalised box (also registered in work/overlays/graphics.json), the alpha clip (work/graphics/<id>.mov, exactly f1 - f0 frames) and the cues it skipped with the reason.",
+  "type": "object",
+  "required": ["schema", "engine", "reason", "cues", "skipped"],
+  "properties": {
+    "schema": {"const": "rushes.graphics/1"},
+    "engine": {"type": ["string", "null"], "description": "The graphics engine used, null when nothing was rendered."},
+    "reason": {"type": ["string", "null"], "description": "Why nothing was rendered (disabled, no cues), else null."},
+    "cues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "template", "f0", "f1", "out0", "out1", "frames", "box", "clip"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "kind": {"type": "string"},
+          "template": {"type": "string"},
+          "params": {"type": "object"},
+          "f0": {"type": "integer", "minimum": 0},
+          "f1": {"type": "integer", "minimum": 1},
+          "out0": {"type": "number", "minimum": 0},
+          "out1": {"type": "number", "exclusiveMinimum": 0},
+          "frames": {"type": "integer", "minimum": 1},
+          "box": {
+            "type": "object",
+            "required": ["x", "y", "w", "h"],
+            "additionalProperties": false,
+            "properties": {
+              "x": {"type": "number", "minimum": 0, "maximum": 1},
+              "y": {"type": "number", "minimum": 0, "maximum": 1},
+              "w": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+              "h": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+            }
+          },
+          "clip": {"type": "string"}
+        },
+        "additionalProperties": false
+      }
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "reason"],
+        "properties": {"kind": {"type": "string"}, "reason": {"type": "string"}, "t": {"type": "number"}},
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}
