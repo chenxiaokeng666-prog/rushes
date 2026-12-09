@@ -1,5 +1,9 @@
 # Roadmap
 
+The detailed design and the phased plan (v0.2 visual quality, v0.3 formats, v0.4 publishing and analytics, v1.0
+launch) are in [docs/design/DESIGN.md](docs/design/DESIGN.md) and [docs/design/PLAN.md](docs/design/PLAN.md). This page
+is the short summary.
+
 v0.1 runs end to end on CPU. Stages marked **simple** work today with a basic implementation; the stronger pick from
 the component registry is next.
 

@@ -2,6 +2,10 @@
 
 All notable changes are listed here. The format follows Keep a Changelog; versions follow SemVer.
 
+## [Unreleased]
+
+- Docs: design document, phased plan to v1.0, glossary and 16 architecture decision records in `docs/design/`.
+
 ## [0.1.0] - unreleased
 
 First public preview.
