@@ -407,3 +407,102 @@ def test_apply_twice_identical(e, data):
     assert {a["id"] for a in once["applied"]} | {a["id"] for a in once["approved"]} | {
         u["id"] for u in once["for_agent"]["unmapped"]
     } == {d["id"] for d in doc["decisions"]}
+
+
+# ------------------------------------------------------------------------------------------------ the CLI
+def _cli(capsys, *argv):
+    from rushes.cli import main
+
+    rc = main([*argv, "--json"])
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def _synthetic_run(tmp_path):
+    from .test_review_pack import _write_run
+
+    take = tmp_path / "take"
+    take.mkdir()
+    run = tmp_path / "run"
+    _write_run(run, _fixed_edit(), [(0, 1, 30, "link-card", "docs", False)], [0])
+    from rushes.review_pack import build
+
+    return take, run, build(run, take=take)
+
+
+def test_feedback_apply_cli_and_applied_log(tmp_path, capsys):
+    take, run, p = _synthetic_run(tmp_path)
+    cut, cap, link = p["cuts"][0], p["captions"][-1], p["graphics"][0]
+    doc = _doc(
+        {"id": cut["id"], "action": "reject", "rev": cut["rev"]},
+        {"id": cap["id"], "action": "change", "text": "Changed words"},
+        {"id": link["id"], "action": "change", "place": "top-right"},
+        {"id": p["cuts"][-1]["id"], "action": "approve"},
+        notes=[{"t": 0.3, "text": "look here"}],
+        text="general",
+    )
+    (take / "feedback.json").write_text(json.dumps(doc))
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run), "--dry-run")
+    assert rc == 0 and env["command"] == "feedback apply" and env["data"]["dry_run"] and not (take / "edits.json").exists()
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run))
+    d = env["data"]
+    assert rc == 0 and env["ok"] and [a["id"] for a in d["applied"]] == [cut["id"], cap["id"], link["id"]]
+    assert all(c["source"] in {cut["id"], cap["id"], link["id"]} for c in d["changes"]) and d["edits_changed"]
+    assert d["for_agent"]["notes"][0]["text"] == "look here" and d["for_agent"]["text"] == "general"
+    assert d["next"].startswith("rushes run ")
+    ed = read_artifact(take / "edits.json", "edits")
+    assert set(cut["sids"]) <= set(ed["cut"]) and ed["captions"] == [{"t": cap["src"], "text": "Changed words"}]
+    log = read_artifact(run / "feedback_log.json", "feedback_log")
+    assert [(r["id"], r["rev"]) for r in log["applied"]] == [
+        (cut["id"], cut["rev"]),
+        (cap["id"], cap["rev"]),
+        (link["id"], link["rev"]),
+        (p["cuts"][-1]["id"], p["cuts"][-1]["rev"]),
+    ]
+    before = (take / "edits.json").read_bytes()
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run))
+    d = env["data"]
+    assert rc == 0 and d["applied"] == [] and len(d["already"]) == 4 and not d["edits_changed"] and d["next"] is None
+    assert (take / "edits.json").read_bytes() == before
+    assert len(read_artifact(run / "feedback_log.json", "feedback_log")["applied"]) == 4
+    assert main_text(take, run, capsys).startswith("applied 0, approved 0, already applied 4")
+
+
+def main_text(take, run, capsys):
+    from rushes.cli import main
+
+    assert main(["feedback", "apply", str(take), "--out", str(run)]) == 0
+    return capsys.readouterr().out
+
+
+def test_feedback_cli_usage_errors(tmp_path, capsys):
+    take, run, p = _synthetic_run(tmp_path)
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run))
+    assert rc == 2 and env["error"]["kind"] == "usage" and "feedback.json" in env["error"]["message"]
+    (take / "feedback.json").write_text(json.dumps(_doc({"id": "caption:0123456789", "action": "reject"})))
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run))
+    assert rc == 2 and env["error"]["kind"] == "usage" and "caption:0123456789" in env["error"]["message"]
+    assert not (take / "edits.json").exists() and not (run / "feedback_log.json").exists()
+    o = p["overlays"][0]
+    (take / "feedback.json").write_text(json.dumps(_doc({"id": o["id"], "action": "change", "params": {"size": "big"}})))
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run), "--set", "camoverlay.enabled=true")
+    assert rc == 2 and "camoverlay.size" in env["error"]["message"] and not (take / "edits.json").exists()
+
+
+def test_feedback_cli_conflict_is_reported_not_applied(tmp_path, capsys):
+    take, run, p = _synthetic_run(tmp_path)
+    c = p["captions"][0]
+    (take / "feedback.json").write_text(json.dumps(_doc({"id": c["id"], "action": "reject", "rev": "0badc0de"})))
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run))
+    assert rc == 0 and env["data"]["conflicts"][0]["id"] == c["id"] and not (take / "edits.json").exists()
+    assert any("changed since you reviewed it" in w for w in env["warnings"])
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run), "--force")
+    assert rc == 0 and env["data"]["applied"][0]["id"] == c["id"]
+    assert read_artifact(take / "edits.json", "edits")["captions"] == [{"t": c["src"], "hide": True}]
+
+
+def test_contract_lists_feedback():
+    from rushes.contract import contract
+
+    c = contract()["commands"]["feedback"]
+    assert {"--json", "--out", "--profile", "--force", "--dry-run", "--propose"} <= set(c["flags"])
+    assert c["positionals"] == ["action", "take"] and c["tier"] == "beta"

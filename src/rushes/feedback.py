@@ -391,3 +391,73 @@ def propose(provider: Any, pack: dict, for_agent: dict) -> tuple[list[dict], lis
     except LLMError as e:
         return [], [f"--propose: no valid proposal ({e}); notes and text are listed only"]
     return [{**p, "proposed": True} for p in r["decisions"]], []
+
+
+# ------------------------------------------------------------------------------------------------ files
+def apply_to_run(ctx: Any, base_profile: Any, *, force: bool = False, dry_run: bool = False, llm: bool = False) -> dict:
+    """``rushes feedback apply``: read ``<take>/feedback.json``, build the current review pack of the run, apply,
+    check the per-take profile values, then write ``<take>/edits.json`` (only when it changed) and append the
+    applied-log ``<run>/feedback_log.json`` (nothing is written with ``dry_run``). ``base_profile`` is the profile
+    without the take's own values (they are checked again on top of it). Returns the command's data."""
+    from . import review_pack  # noqa: PLC0415
+    from .artifacts import _check, schema_id, write_artifact  # noqa: PLC0415
+    from .cache import RunLock  # noqa: PLC0415
+    from .overlays import live  # noqa: PLC0415
+    from .profiles import with_take_values  # noqa: PLC0415
+    from .signoff import where  # noqa: PLC0415
+    from .util import now  # noqa: PLC0415
+
+    take, run = Path(ctx.take), Path(ctx.outdir)
+    doc = load(take)
+    with RunLock(run):
+        pack = review_pack.build(
+            run,
+            take=take,
+            max_chars=int(ctx.p("captions.max_chars", 32)),
+            lines=int(ctx.p("captions.lines", 1)),
+            live=lambda owner: live(ctx, owner),
+        )
+        gp = run / "work" / "graphics.json"
+        cues = ((read_artifact(gp, "graphics") or {}).get("cues") or []) if gp.exists() else []
+        anchors = {str(c.get("id", "")): c.get("anchor") for c in cues}
+        lp = run / LOG_FILE
+        log = read_artifact(lp, "feedback_log") if lp.exists() else {"applied": []}
+        ep = take / "edits.json"
+        edits = read_artifact(ep, "edits") if ep.exists() else {}
+        res = apply(pack, doc, edits, graphics_anchors=anchors, log=log, force=force)
+        new = {"schema": schema_id("edits"), **{k: v for k, v in res["edits"].items() if k != "schema"}}
+        changed = {k: v for k, v in new.items() if k != "schema"} != {k: v for k, v in edits.items() if k != "schema"}
+        if changed:
+            _check("edits", new, "edits.json")
+            with_take_values(base_profile, new.get("profile") or {}, "edits.json")
+        proposals, pwarn = ([], [])
+        if llm:
+            from .llm import Provider  # noqa: PLC0415
+
+            proposals, pwarn = propose(Provider(ctx.profile.section("llm")), pack, res["for_agent"])
+        recs = [
+            {k: r[k] for k in ("entry", "id", "action", "rev", "section", "changes")} | {"at": now()}
+            for r in res["applied"] + res["approved"]
+        ]
+        if not dry_run:
+            if changed:
+                write_artifact(ep, "edits", new)
+            if recs:
+                write_artifact(lp, "feedback_log", {"applied": [*(log.get("applied") or []), *recs]})
+    conflicts = [f"{c['id']}: {c['message']} (rev {c['pinned']} -> {c['now']}); not applied" for c in res["conflicts"]]
+    return {
+        "applied": res["applied"],
+        "approved": res["approved"],
+        "already": res["already"],
+        "conflicts": res["conflicts"],
+        "changes": res["changes"],
+        "profile_changes": res["profile_changes"],
+        "for_agent": res["for_agent"],
+        "proposals": proposals,
+        "edits_changed": changed,
+        "edits": str(ep),
+        "log": str(lp),
+        "dry_run": dry_run,
+        "next": f"rushes run {where(ctx)}" if changed else None,
+        "warnings": res["warnings"] + conflicts + pwarn,
+    }
