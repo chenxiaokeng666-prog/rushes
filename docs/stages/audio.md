@@ -13,8 +13,8 @@ Two chains, picked by `audio.chain`:
 1. Pre-gain to a -23 LUFS working level.
 2. High-pass at `audio.highpass` Hz (3rd-order Butterworth, 18 dB/octave).
 3. De-plosive (`audio.deplosive`): only the band under 150 Hz is turned down, and only when it bursts 6 dB over its own 95th percentile, by at most 10 dB. The voice's fundamental also lives in that band, which is why the band's own level is the reference.
-4. Denoise, only when the room tone in the pauses (at the working level) is above -62 dBFS: DeepFilterNet when its `deep-filter` binary is installed, else ffmpeg `afftdn`. The reduction is 4-12 dB, scaled to the excess. Its latency is measured and removed, so the voice stays on its words.
-5. Downward expander (`audio.expander`): 2:1 below a threshold 12 dB over the measured room tone, at most -8 dB. It opens 6 ms early, holds 50 ms and closes over about 60 ms, so pauses get quieter without a gate's chop.
+4. Denoise, planned from the pause-floor gate. The chain works out how far the room tone in the pauses must come down so that, after the gain to the target, it lands under `qa.max_pause_floor`. Denoise runs when that is needed, or when the room tone at the working level is above -62 dBFS. It uses DeepFilterNet when its `deep-filter` binary is installed, else ffmpeg `afftdn`, and takes 4-12 dB. The room tone is measured again afterwards, and the denoiser's latency is measured and removed so the voice stays on its words.
+5. Downward expander (`audio.expander`): 2:1 below a threshold 12 dB over the measured room tone, kept between the take's loudness -30 and -18 dB so that quiet speech on a noisy take is never expanded. At most -8 dB. It opens 6 ms early, holds 50 ms and closes over about 60 ms, so pauses get quieter without a gate's chop.
 6. Static EQ (`audio.eq`, flat by default): peaking bells `[Hz, Q, gain dB]`.
 7. De-esser (`audio.deesser`): a split band found from the take's own most sibilant frames (their spectral centroid, about ±0.43 octave). It acts when the band exceeds loud speech minus 6 dB, at 3:1 and at most -8 dB.
 8. Leveler (`audio.compress`): a slow RMS 2:1 at the working level (20 ms attack, 300 ms release, soft knee).
@@ -42,6 +42,8 @@ With the voice chain, `audio` gates the finished mix (and `qa` gates the deliver
 | `no_clipping` | No sample reaches full scale. | |
 
 A failing gate stops the run with the measured values. Gate names listed in `qa.warn_only` only warn.
+
+`pause_floor` is in `qa.warn_only` by default until real takes show how often the gate is reachable. When denoise and the expander cannot reach it, `work/audio.json` carries `pause_floor: "unreachable (needs X dB, chain max Y dB: ...)"` with a fix: record in a quieter room or closer to the mic, install deep-filter, or raise `qa.max_pause_floor`. A value that could not be measured is recorded as `not measured` and fails its gate: a pause floor without words, or a missing limiter share in `qa`.
 
 ## v0.1 status
 

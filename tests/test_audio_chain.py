@@ -140,7 +140,7 @@ def test_deesser_only_acts_in_band():
 def test_expander_lowers_pause_floor(tmp_path):
     from rushes.audio.chain import expander
 
-    x, words = speechlike(10.0, seed=5, room_db=-52.0)
+    x, words = speechlike(10.0, seed=5, room_db=-62.0)  # room ~27 dB under the speech
     y, info = expander(x, SR, words=words)
     sf.write(tmp_path / "x.wav", x, SR, subtype="FLOAT")
     sf.write(tmp_path / "y.wav", y, SR, subtype="FLOAT")
@@ -150,6 +150,22 @@ def test_expander_lowers_pause_floor(tmp_path):
         i0, i1 = int(a * SR), int(b * SR)
         assert 10 * np.log10((y[i0:i1] ** 2).mean() / (x[i0:i1] ** 2).mean()) == pytest.approx(0.0, abs=0.5)
     assert info["max_db"] <= 8.0 + 1e-6  # at most -8 dB: an expander, not a gate
+
+
+def test_expander_leaves_quiet_words_alone_on_a_noisy_take():
+    """20 dB SNR: floor + 12 dB would sit inside the speech; the threshold stays 18 dB under the loudness instead."""
+    from rushes.audio.chain import expander
+    from rushes.audio.dsp import integrated_loudness
+
+    x, words = speechlike(10.0, seed=7, room_db=-52.0, level=0.1)
+    i = integrated_loudness(x, SR)
+    rng = np.random.default_rng(8)
+    x = (x + rng.standard_normal(len(x)).astype(np.float32) * np.float32(10 ** ((i - 20) / 20))).astype(np.float32)
+    y, info = expander(x, SR, words=words)
+    assert info["threshold_dbfs"] <= i - 18 + 0.05
+    for a, b in words:
+        i0, i1 = int(a * SR), int(b * SR)
+        assert 10 * np.log10((y[i0:i1] ** 2).mean() / (x[i0:i1] ** 2).mean()) == pytest.approx(0.0, abs=0.5)
 
 
 # ---- gates ------------------------------------------------------------------------------------------------------------
@@ -264,7 +280,40 @@ def test_voice_chain_meets_gates_and_target(ctx_factory):
     y, sr = sf.read(ctx.w("mix.wav"), dtype="float32")
     assert sr == SR
     assert abs(_lufs(y) - (-16.0)) <= 0.3
-    assert rep["out"]["floor_pause"] <= rep["in"]["floor_pause"] + 16.5  # +gain, minus what the expander takes back
+    assert rep["out"]["floor_pause"] <= -55.0
+
+
+def test_voice_chain_realistic_room_reaches_the_pause_floor(ctx_factory):
+    """Room tone about 30 dB under the speech (a normal untreated room): the chain plans denoise + expander from the
+    gate, and the pause floor lands under -55 dBFS at -16 LUFS without touching the words."""
+    from rushes.pipeline import load_stages, run_stage
+
+    x, words = speechlike(14.0, seed=11, room_db=-63.0, level=0.1)
+    ctx = _stage_ctx(ctx_factory, x, words, **{"audio.chain": "voice", "qa.max_pause_floor": -55.0, "qa.warn_only": []})
+    ok = run_stage(ctx, load_stages()["audio"])
+    rep = read_artifact(ctx.w("audio.json"), "audio")
+    assert ok, (rep["gates"], rep["stages"]["floor_plan"], rep["out"])
+    i_in = rep["in"]["I"]
+    assert rep["in"]["floor_pause"] - i_in > -33  # the take really is that noisy
+    plan = rep["stages"]["floor_plan"]
+    assert plan["needed_db"] > 0 and plan["denoise_db"] > 0
+    assert rep["out"]["floor_pause"] <= -55.0
+    assert "pause_floor" not in rep
+
+
+def test_unreachable_pause_floor_is_reported_and_warns(ctx_factory):
+    """Room tone only ~15 dB under the speech: more than denoise + expander can take. The stage says what it would need
+    and, with the default warn-only pause floor, still delivers."""
+    from rushes.pipeline import load_stages, run_stage
+
+    x, words = speechlike(10.0, seed=12, room_db=-48.0, level=0.1)
+    ctx = _stage_ctx(ctx_factory, x, words, **{"audio.chain": "voice", "qa.max_pause_floor": -55.0})
+    ctx.profile.values["qa.warn_only"] = ["pause_floor"]
+    assert run_stage(ctx, load_stages()["audio"])
+    rep = read_artifact(ctx.w("audio.json"), "audio")
+    assert not rep["gates"]["pause_floor"] and rep["pass"]
+    m = re.match(r"unreachable \(needs ([\d.]+) dB, chain max ([\d.]+) dB", rep["pause_floor"])
+    assert m and float(m.group(1)) > float(m.group(2))
 
 
 def test_finish_places_sfx_under_the_voice(tmp_path):
@@ -292,4 +341,6 @@ def test_denoise_keeps_the_voice_on_its_words(tmp_path):
     x, _words = speechlike(6.0, seed=6, room_db=-45.0)
     y, desc = denoise(x, SR, -45.0, "afftdn", tmp_path)
     assert "afftdn" in desc and len(y) == len(x)
-    assert latency(x, y) == 0
+    assert latency(x, y, SR) == 0
+    short = x[: SR // 20]  # 50 ms: shorter than the search window
+    assert latency(short, np.concatenate([np.zeros(300, np.float32), short]), SR) == 300

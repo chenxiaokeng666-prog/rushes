@@ -27,7 +27,7 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
-from ..audiolab import frames, limiter_share, measure, pause_mask
+from ..audiolab import frames, lag_samples, limiter_share, measure, pause_mask
 from ..util import which
 from .dsp import (
     STEP_S,
@@ -51,6 +51,10 @@ PEAK_OVER = 14.0  # peak catcher ceiling over the levelled loudness (dB): conson
 SFX_UNDER = 14.0  # default SFX placement under the voice's 95th-percentile momentary loudness (dB)
 SOLVE_TOL = 0.05  # LU
 _MAX_LAG = 8192  # samples: the most latency an external denoiser may add
+DENOISE_MAX = 12.0  # dB: the most denoise may take (DESIGN 10.5)
+EXPANDER_MAX = 8.0  # dB: the most the expander may take (DESIGN 10.5)
+LEVEL_LOSS = 2.0  # dB: loudness the leveler and peak catcher typically take, made up by the later linear gain
+FLOOR_MARGIN = 1.0  # dB: aim this far under the pause-floor gate
 
 DEFAULTS: dict = {
     "target_lufs": -16.0,
@@ -111,13 +115,15 @@ def deplosive(x: np.ndarray, sr: int, cutoff: float = 150.0, over: float = 6.0, 
     return y, {"events_ms": int((g < -1).sum() * STEP_S * 1000), "max_db": round(float(abs(g.min())), 1)}
 
 
-def denoise(x: np.ndarray, sr: int, floor: float, engine: str, work: Path) -> tuple[np.ndarray, str]:
-    """Reduce steady noise by as much as the measured room tone needs (4-12 dB): DeepFilterNet, else ffmpeg afftdn."""
-    cap = float(np.clip(floor - (DENOISE_ABOVE - 8), 4, 12))
+def denoise(x: np.ndarray, sr: int, floor: float, engine: str, work: Path, cap: float | None = None) -> tuple[np.ndarray, str]:
+    """Reduce steady noise by ``cap`` dB (default: as much as the measured room tone is over -62 dBFS + 8), 4-12 dB:
+    DeepFilterNet, else ffmpeg afftdn."""
+    cap = float(np.clip(floor - (DENOISE_ABOVE - 8) if cap is None else cap, 4, DENOISE_MAX))
     d = work / "denoise"
     d.mkdir(parents=True, exist_ok=True)
     src = d / "pre.wav"
-    sf.write(src, np.pad(x, (0, _MAX_LAG)), sr, subtype="FLOAT")  # room for the filter's latency at the end
+    # room for the filter's latency at the end; reflected, not silent (DeepFilterNet returns NaN on digital silence)
+    sf.write(src, np.pad(x, (0, min(_MAX_LAG, len(x) - 1)), mode="reflect"), sr, subtype="FLOAT")
     if engine == "deepfilternet":
         (d / "df").mkdir(exist_ok=True)
         subprocess.run(
@@ -136,18 +142,18 @@ def denoise(x: np.ndarray, sr: int, floor: float, engine: str, work: Path) -> tu
         desc = f"denoise: ffmpeg {af}"
     y = y.mean(1) if y.ndim > 1 else y
     shutil.rmtree(d, ignore_errors=True)
-    lag = latency(x, y)  # afftdn delays its output by its window (25 ms at 48 kHz): put it back on the words
+    bad = int((~np.isfinite(y)).sum())
+    if bad > len(y) // 1000:
+        raise RuntimeError(f"denoise ({engine}) returned {bad} non-finite samples")
+    y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
+    lag = latency(x, y, sr)  # afftdn delays its output by its window (25 ms at 48 kHz): put it back on the words
     y = y[lag : lag + len(x)]
     return np.pad(y, (0, max(0, len(x) - len(y)))).astype(np.float32), desc
 
 
-def latency(x: np.ndarray, y: np.ndarray, max_s: float = 30.0) -> int:
-    """Samples by which ``y`` lags ``x`` (0 .. _MAX_LAG), by cross-correlation of their first ``max_s`` seconds."""
-    n = min(len(x), len(y) - _MAX_LAG, int(max_s * 48000))
-    if n <= _MAX_LAG:
-        return 0
-    c = signal.correlate(y[: n + _MAX_LAG].astype(np.float64), x[:n].astype(np.float64), mode="valid", method="fft")
-    return int(np.argmax(c))
+def latency(x: np.ndarray, y: np.ndarray, sr: int, max_s: float = 30.0) -> int:
+    """Samples (0 .. _MAX_LAG) by which ``y`` lags ``x``, by cross-correlation over their first ``max_s`` seconds."""
+    return max(0, lag_samples(x, y, sr, max_lag=_MAX_LAG, max_s=max_s, both=False))
 
 
 def expander(
@@ -162,12 +168,14 @@ def expander(
     close_s: float = 0.06,
     look: float = 0.006,
 ) -> tuple[np.ndarray, dict]:
-    """Downward expander: below a threshold 12 dB over the room tone (never under the take's loudness - 30), the level
-    drops ``ratio``:1, at most ``range_db``. Opens ``look`` s early, holds ``hold`` s after the voice, closes over
-    ``close_s``: pauses get quieter without a gate's chop; breaths and word tails stay."""
+    """Downward expander: below a threshold 12 dB over the room tone, kept between the take's loudness - 30 and - 18
+    (so a noisy take never has its quiet speech expanded), the level drops ``ratio``:1, at most ``range_db``. Opens
+    ``look`` s early, holds ``hold`` s after the voice, closes over ``close_s``: pauses get quieter without a gate's
+    chop; breaths and word tails stay."""
     step = step_of(sr)
     floor = pause_floor(x, sr, words) if floor is None else floor
-    thr = max(floor + 12, integrated_loudness(x, sr) - 30)
+    i = integrated_loudness(x, sr)
+    thr = float(np.clip(floor + 12, i - 30, i - 18))
     lc = ctrl(rms_env_db(x, round(0.01 * sr)), step)
     k = max(1, round(look / STEP_S))
     lc = np.maximum.reduce([np.concatenate([lc[i:], np.full(i, lc[-1])]) for i in range(k + 1)])  # look-ahead
@@ -209,7 +217,7 @@ def sibilance_band(x: np.ndarray, sr: int) -> tuple[float, float]:
         if p[sel].sum() > 0:
             c = float((f[sel] * p[sel]).sum() / p[sel].sum())
     c = float(np.clip(c, 4500, 8000))
-    return round(c / 1.35), round(min(c * 1.35, nyq))
+    return round(max(4000.0, c / 1.35)), round(min(c * 1.35, nyq))
 
 
 def deesser(
@@ -245,7 +253,8 @@ def leveler(
     release: float = 0.3,
     knee: float = 2.8,
 ) -> tuple[np.ndarray, dict]:
-    """Slow RMS compressor (soft knee): evens phrase-to-phrase level, never the syllables."""
+    """RMS compressor, ``ratio``:1 over ``threshold`` dBFS (20 ms RMS detector, soft knee, ``attack`` / ``release``):
+    evens the level from phrase to phrase. No makeup gain; the linear gain to the target comes later."""
     step = step_of(sr)
     lvl = ctrl(rms_env_db(x, round(0.02 * sr)), step)
     o = lvl - threshold
@@ -410,20 +419,30 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     if C["deplosive"]:
         x, S["deplosive"] = deplosive(x, sr)
         steps.append("de-plosive < 150 Hz")
-    floor = pause_floor(x, sr, words)
+    floor = floor0 = pause_floor(x, sr, words)
     S["floor_at_work"] = round(floor, 1)
+    # gate-aware: how far the room tone must come down so that, after the gain to the target, it ends under the gate
+    max_floor = float(C.get("max_pause_floor", -55.0))
+    makeup = target - WORK_LUFS + (LEVEL_LOSS if C["compress"] else 0.0)
+    need = floor + makeup - max_floor + FLOOR_MARGIN if words else 0.0
     den = str(C["denoise"])
     if den == "auto":
-        den = ("deepfilternet" if which("deep-filter") else "afftdn") if floor > DENOISE_ABOVE else "off"
+        den = ("deepfilternet" if which("deep-filter") else "afftdn") if floor > DENOISE_ABOVE or need > 0 else "off"
+    plan = {"floor_at_work": round(floor, 1), "needed_db": round(max(need, 0.0), 1), "gate_dbfs": max_floor}
     if den != "off":
-        x, desc = denoise(x, sr, floor, den, work)
+        cap = float(np.clip(max(need, floor - (DENOISE_ABOVE - 8)), 4, DENOISE_MAX))
+        x, desc = denoise(x, sr, floor, den, work, cap)
         S["denoise"] = desc
         steps.append(desc)
         floor = pause_floor(x, sr, words)
+        plan["denoise_db"] = round(floor0 - floor, 1)
     else:
         S["denoise"] = f"skipped (room tone {floor:.1f} dBFS at the working level)"
+        plan["denoise_db"] = 0.0
+    plan["expander_max_db"] = EXPANDER_MAX if C["expander"] else 0.0
+    S["floor_plan"] = plan
     if C["expander"]:
-        x, S["expander"] = expander(x, sr, words, floor)
+        x, S["expander"] = expander(x, sr, words, floor, range_db=EXPANDER_MAX)
         steps.append(f"expander 2:1 under {S['expander']['threshold_dbfs']} dBFS, at most -8 dB")
     if C["eq"]:
         x = eq(x, sr, C["eq"])
@@ -464,4 +483,14 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     rep["limiter_share"] = round(share, 4)
     rep["voice"] = measure(work / "voice_bus.wav", words or None)
     rep["out"] = measure(work / "mix.wav", words or None)
+    fo = rep["out"].get("floor_pause")
+    if fo is not None and fo > max_floor:  # report honestly what the gate would need and what the chain could give
+        total = floor0 + gv + gm - max_floor  # room tone at the working level, brought to the output level
+        can = plan["denoise_db"] + plan["expander_max_db"]
+        rep["pause_floor"] = (
+            f"unreachable (needs {total:.1f} dB, chain max {can:.1f} dB: denoise took {plan['denoise_db']:.1f} of "
+            f"{DENOISE_MAX:.0f} dB, expander at most {plan['expander_max_db']:.0f} dB in pauses): the room tone sits too "
+            "close under the speech; record in a quieter room or closer to the mic, install deep-filter, or raise "
+            "qa.max_pause_floor"
+        )
     return rep

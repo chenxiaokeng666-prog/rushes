@@ -9,7 +9,8 @@ floor, floor_pause     noise floor (quietest 10 % of 50 ms frames); floor_pause 
 clipped                samples at full scale
 
 Also: ``momentary_series`` (400 ms loudness every 100 ms), ``window_crest``, ``band_balance``, ``limiter_share`` (share of
-time a limiter is in gain reduction, from its input and output) and ``dynamics_gates`` (crest, limiter, pause floor).
+time a limiter is in gain reduction, from its input and output), ``lag_samples`` (audio offset by cross-correlation) and
+``dynamics_gates`` (crest, limiter, pause floor; a value that was not measured fails).
 """
 
 from __future__ import annotations
@@ -100,17 +101,37 @@ def limiter_share(before: np.ndarray, after: np.ndarray, sr: int, ms: float = 1.
     return float((20 * np.log10(pb[live] / pa[live]) > 0.5).mean())
 
 
+def lag_samples(
+    ref: np.ndarray, y: np.ndarray, sr: int, max_lag: int | None = None, max_s: float = 30.0, both: bool = True
+) -> int:
+    """Samples by which ``y`` lags ``ref`` (negative: leads), by cross-correlation of their first ``max_s`` seconds,
+    searched within ``max_lag`` (default 0.2 s) each way (only forward when ``both`` is False). Short clips work."""
+    from scipy import signal  # noqa: PLC0415
+
+    max_lag = max_lag or int(0.2 * sr)
+    n = min(len(ref), int(max_s * sr))
+    a = ref[:n].astype(np.float64)
+    b = y[: n + max_lag].astype(np.float64)
+    if n == 0 or b.size == 0:
+        return 0
+    c = signal.correlate(b, a, mode="full", method="fft")  # index k <-> lag k - (n - 1)
+    lo = n - 1 - (max_lag if both else 0)
+    seg = c[max(0, lo) : n + max_lag]
+    return int(np.argmax(seg)) + max(0, lo) - (n - 1)
+
+
 def dynamics_gates(
     m: dict, limiter: float | None, min_crest: float = 9.0, max_limiter: float = 0.05, max_floor: float = -55.0
 ) -> dict[str, bool]:
     """The voice dynamics gates on a ``measure`` result: crest (sample peak and 400 ms window median) >= ``min_crest``,
-    limiter in gain reduction < ``max_limiter`` of the time (None = not measured), pause floor <= ``max_floor``."""
+    limiter in gain reduction < ``max_limiter`` of the time, pause floor <= ``max_floor``. A limiter share or pause
+    floor that was not measured (None) fails; the caller records why."""
     cm = m.get("crest_med")
     fl = m.get("floor_pause")
     return {
         "crest": m.get("crest", 0.0) >= min_crest and (cm is None or cm >= min_crest),
-        "limiter": limiter is None or limiter < max_limiter,
-        "pause_floor": fl is None or fl <= max_floor,
+        "limiter": limiter is not None and limiter < max_limiter,
+        "pause_floor": fl is not None and fl <= max_floor,
     }
 
 

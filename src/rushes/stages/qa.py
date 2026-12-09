@@ -94,7 +94,14 @@ def qa(ctx: Ctx) -> None:
         aj = read_artifact(ctx.w("audio.json"), "audio") if ctx.w("audio.json").exists() else {}
         share = aj.get("limiter_share")
         g |= dynamics_gates(m, share, float(Q["min_crest"]), float(Q["max_limiter_share"]), float(Q["max_pause_floor"]))
-        info["loudness"] |= {"crest999": m.get("crest999"), "limiter_share": share}
+        info["loudness"] |= {
+            "crest999": m.get("crest999"),
+            "limiter_share": "not measured (work/audio.json has no limiter_share)" if share is None else share,
+        }
+        if m.get("floor_pause") is None:
+            info["loudness"]["floor_pause"] = "not measured (no words in pauses)"
+        if aj.get("pause_floor"):
+            info["loudness"]["pause_floor_note"] = aj["pause_floor"]
     vf = f"scale=320:-2,blackdetect=d={max(0.1, float(Q['max_black'])):.2f}:pix_th=0.06"
     if float(Q["max_freeze"]) > 0:
         vf += f",freezedetect=n=0.002:d={float(Q['max_freeze']):.2f}"

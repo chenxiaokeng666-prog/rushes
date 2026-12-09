@@ -97,6 +97,15 @@ def _words_out(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
     return [(t0, t1) for t0, t1, _w in words_in_pieces(read_artifact(ctx.w("words.json"), "words"), from_dicts(pieces))]
 
 
+def _buses(voice: Path, ctx: Ctx) -> None:
+    """The simple chain's buses (declared outputs of the stage): the cleaned voice and a silent FX bus."""
+    import soundfile as sf  # noqa: PLC0415
+
+    x, sr = sf.read(str(voice), dtype="float32")
+    sf.write(ctx.w("voice_bus.wav"), x, sr, subtype="FLOAT")
+    sf.write(ctx.w("fx_bus.wav"), x * 0, sr, subtype="FLOAT")
+
+
 def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> None:
     """The measured voice finish chain and its gates (crest on the voice bus; the rest on the finished mix)."""
     if A.get("denoise") == "deepfilternet" and not which("deep-filter"):
@@ -105,13 +114,14 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> N
             kind="missing_tool",
             fix="install deep-filter or set [audio] denoise to a built-in engine",
         )
-    rep = voice_chain.finish(edit, words, {**A, "sfx": []}, ctx.work)
+    max_floor = float(ctx.p("qa.max_pause_floor", -55.0))
+    rep = voice_chain.finish(edit, words, {**A, "sfx": [], "max_pause_floor": max_floor}, ctx.work)
     fin, target = rep["out"], float(A["target_lufs"])
     tol, tpmax = float(ctx.p("qa.loudness_tolerance", 1.0)), float(ctx.p("qa.max_true_peak", -1.0))
     lim = dict(
         min_crest=float(ctx.p("qa.min_crest", 9.0)),
         max_limiter=float(ctx.p("qa.max_limiter_share", 0.05)),
-        max_floor=float(ctx.p("qa.max_pause_floor", -55.0)),
+        max_floor=max_floor,
     )
     dv, dm = dynamics_gates(rep["voice"], rep["limiter_share"], **lim), dynamics_gates(fin, None, **lim)
     rep["gates"] = {
@@ -122,6 +132,9 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> N
         "pause_floor": dm["pause_floor"],
         "no_clipping": fin["clipped"] == 0,
     }
+    if fin.get("floor_pause") is None:
+        rep["pause_floor"] = "not measured (no words in pauses: transcribe the take, or a take without pauses)"
+    rep["notes"] = {k: rep[k] for k in ("pause_floor",) if k in rep}
     warn_only = set(ctx.p("qa.warn_only") or [])
     failed = [k for k, ok in rep["gates"].items() if not ok and k not in warn_only]
     rep["pass"] = not failed
@@ -149,7 +162,7 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> N
         *("qa.min_crest", "qa.max_limiter_share", "qa.max_pause_floor", "qa.warn_only"),
     ],
     inputs=["work/voice.wav", "work/edl.json", "work/words.json"],
-    outputs=["work/mix.wav", "work/audio.json"],
+    outputs=["work/mix.wav", "work/audio.json", "work/voice_bus.wav", "work/fx_bus.wav"],
     tool="ffmpeg",
 )
 def audio(ctx: Ctx) -> None:
@@ -198,6 +211,7 @@ def audio(ctx: Ctx) -> None:
         run(["ffmpeg", "-v", "error", "-y", "-i", cur, "-af", ",".join(filters), "-c:a", "pcm_f32le", voice])
     else:
         shutil.copy(cur, voice)
+    _buses(voice, ctx)
     mixed = voice
     if A["music"]:
         mp = Path(A["music"]).expanduser()
