@@ -458,3 +458,11 @@ def test_profile_remote_keys_without_env_change_nothing(ctx_factory, monkeypatch
     monkeypatch.delenv("RUSHES_REMOTE_URL", raising=False)
     ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.remote": "auto", "hardware.remote_families": ["fake"]})
     assert select("fake", ctx).backends == ("cuda", "cpu")
+
+
+# ---------------------------------------------------------------------------------------------- test isolation
+def test_conftest_clears_remote_env():
+    """A developer's RUSHES_REMOTE_* (a real worker, a wake command) never reaches a test."""
+    import os
+
+    assert [k for k in os.environ if k.startswith("RUSHES_REMOTE_")] == []
