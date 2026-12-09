@@ -754,6 +754,36 @@ grain measured on flat background and re-added; optional face sharpen (unsharp, 
   still for small moves).
 - **Gap?** True gap (cursor-driven zoom exists only in AGPL/GPL recorders).
 
+### 10.10b moves (picture, v0.3) — new
+
+- **Does:** the camera moves talking-head channels use, on the base picture only. Overlays (camoverlay, graphics,
+  captions) are composited after it and never zoom.
+  - **Slow push-in:** 3-8 % scale over 4-12 s, eased (ease-in-out, or a gentle ease-out). It moves toward the face or
+    subject centre from the analyze face track and is never off-frame. It resets at cuts, or alternates in/out across
+    cuts.
+  - **Punch-in:** an instant 8-15 % reframe at a cut, which hides a jump cut and lands emphasis. It is placed from the
+    transcript: emphasis words, or a sentence start after a filler cut. Two punch-ins in a row never share a scale.
+  - **Ken Burns:** on stills and screen B-roll, guarded by text legibility. It never zooms past the scale where
+    on-screen text (OCR line height) goes soft.
+- **Shape:** the stage writes a per-output-frame transform track, `work/moves.json` (`rushes.moves/1`: per move
+  `{id, kind, out0, out1, scale0, scale1, centre path, ease, reason}`). Render applies it to the base layer after
+  picture/matte/skin/bokeh and before overlays. It uses the same crop-then-one-scale renderer as zoom (10.10), with
+  sub-pixel accurate expressions and high-quality resampling (never `zoompan`, which judders). Motion is evaluated
+  at the output frame rate.
+- **Quality:**
+  - **Headroom:** source pixels per output pixel is tracked per range. A 4K source on a 1080p master zooms
+    losslessly up to 2x. Above the headroom, the move's scale is capped (default) or kept with a qa warning
+    (`moves.over_headroom = "cap" | "warn"`).
+  - **Gates:** a qa gate for jitter (frame-to-frame centre and scale must be monotonic and smooth within a tolerance)
+    and for softness (effective upscale above 1.0 is flagged).
+- **Restraint:** `moves.style = "subtle" | "energetic" | "off"`, default `subtle`. Each style is a preset of scale
+  ranges, durations and `moves.max_per_min` (a per-video cap).
+- **Review:** every move is an R2 decision (`move:<id>`) with a reason, for example "push-in during the key claim at
+  0:14". It shows up in the agent mind events (`considering` candidates, `decided`). In the GUI it can be vetoed or
+  adjusted (drag start/end, change the scale), and the autonomy dial applies.
+- **Gap?** Partial. Editors do this by hand, and auto-editors offer fixed zooms. There is no open tool that plans
+  transcript- and face-aware moves with a headroom guard.
+
 ### 10.11 multicam (picture, v0.3) — new
 
 - **Does:** podcast and interview switching. Diarisation (pyannote community-1, gated weights fetched by the user;

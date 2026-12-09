@@ -549,7 +549,7 @@ GATE_FAMILIES: list[Callable[[QARun], None]] = [
 
 # ------------------------------------------------------------------------------------------------ engines, licences
 
-REGISTRY_IDS = {"whisper.cpp": "whisper-cpp"}  # engine names that differ from registry ids
+REGISTRY_IDS = {"whisper.cpp": "whisper-cpp", "matanyone2": "matanyone-2"}  # engine names that differ from registry ids
 BUILTIN = {  # engines that are part of Rushes or not third-party code at all
     "sidecar": "n/a (the take's own transcript file)",
     "words": "Apache-2.0 (built into Rushes)",
@@ -576,12 +576,13 @@ def registry_licence(name: str) -> tuple[str, list[str]]:
     return (str(c.get("licence") or "unknown"), list(c.get("licence_flags") or [])) if c else ("unknown", [])
 
 
-def plugin_terms(licence: str, flags: list[str]) -> str:
+def plugin_terms(licence: str, flags: list[str], own: str = "") -> str:
+    """The qa.json terms line of a plugin: its licence, registry flags and the terms its manifest states (``own``)."""
     extra = f" (flags: {', '.join(flags)})" if flags else ""
     return (
         f"{licence}{extra}: an out-of-process plugin the profile opted in to with plugins.allow; not part of Rushes "
         "and not distributed with it. Its own licence governs its use and its output: read it before publishing or "
-        "commercial use."
+        "commercial use." + (f" The plugin states: {own}" if own else "")
     )
 
 
@@ -620,7 +621,7 @@ def engines_block(
                 _, flags = registry_licence(str(row["engine"]).split("/")[-1])
                 plugins.append(
                     {k: row[k] for k in ("stage", "engine", "version", "licence")}
-                    | {"terms": plugin_terms(row["licence"], flags)}
+                    | {"terms": plugin_terms(row["licence"], flags, str(e.get("terms") or ""))}
                 )
         for e in extra.get(s) or []:
             lic, _ = registry_licence(e["engine"])

@@ -85,6 +85,7 @@ class EngineError(RushesError):
         stage: str | None = None,
         file: str | None = None,
         envelope_kind: str | None = None,
+        cause: str | None = None,
     ):
         if kind not in ENGINE_ERROR_KINDS:
             raise ValueError(f"unknown engine error kind {kind!r}; known: {', '.join(sorted(ENGINE_ERROR_KINDS))}")
@@ -98,6 +99,7 @@ class EngineError(RushesError):
         self.fix = fix
         self.stage = stage
         self.file = file
+        self.cause = cause  # the original exception type, when a raw (GPU) exception was mapped to this kind
 
     def as_dict(self) -> dict[str, Any]:
         return {**super().as_dict(), "kind": self.envelope_kind}
@@ -116,6 +118,8 @@ class Manifest:
     unit: Literal["whole", "range"] = "whole"
     overlap_s: float = 0.0
     mem_gb: float = 1.0
+    terms: str = ""  # a plugin's licence terms in plain words: logged when it is loaded, copied into qa.json
+    first_frame_mask: bool = False  # matte: the engine is seeded with a first-frame subject mask (MatteReq.seed_mask)
 
     def check(self) -> None:
         """Raise ValueError unless the manifest is well formed (types, enums, a valid params JSON Schema)."""
@@ -145,6 +149,8 @@ def validate_manifest_fields(m: Mapping[str, Any]) -> None:
     w = m.get("weights", ())
     need(isinstance(w, (list, tuple)) and all(isinstance(x, str) for x in w), "weights must be a list of strings")
     need(m.get("unit", "whole") in ("whole", "range"), "unit must be whole or range")
+    need(isinstance(m.get("terms", ""), str), "terms must be a string")
+    need(isinstance(m.get("first_frame_mask", False), bool), "first_frame_mask must be true or false")
     for k, lo in (("overlap_s", 0.0), ("mem_gb", 0.0)):
         v = m.get(k, 1.0)
         need(
@@ -160,12 +166,20 @@ def validate_manifest_fields(m: Mapping[str, Any]) -> None:
         raise ValueError(f"params_schema is not a valid JSON Schema: {e.message}") from e
 
 
+def engine_fingerprint(m: Manifest, backend: str) -> str:
+    """`BoundEngine.fingerprint` for a manifest: id, version, weights (by content when on disk), backend class."""
+    weights = [fhash([w]) if Path(w).exists() else w for w in m.weights]
+    blob = {"id": m.id, "version": m.version, "weights": weights, "backend": backend_class(backend)}
+    return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
+
+
 @dataclass
 class EngineCtx:
     backend: str
     scratch: Path
     params: dict
     log: Callable[[str], None]
+    take: Path | None = None  # the take folder of a run (None in a bench): user files a param names live inside it
 
 
 class Engine(Protocol):
@@ -225,7 +239,8 @@ class FnEngine:
             if ctx.backend == "cpu":
                 raise
             kind = "oom" if "OutOfMemory" in type(e).__name__ else "unavailable"
-            raise EngineError(kind, f"{self.manifest.id} on {ctx.backend}: {type(e).__name__}: {e}") from e
+            msg = f"{self.manifest.id} on {ctx.backend}: {type(e).__name__}: {e}"
+            raise EngineError(kind, msg, cause=type(e).__name__) from e
 
     def __call__(self, req: Any, ctx: EngineCtx) -> Any:
         return self.fn(req, ctx)
@@ -235,13 +250,30 @@ PORTS: dict[str, Port] = {}
 
 
 class Port(Generic[Req, Res]):
-    """The engines of one stage family. ``core`` ports feed the committed profile schema; test ports do not."""
+    """The engines of one stage family. ``core`` ports feed the committed profile schema; test ports do not.
 
-    def __init__(self, family: str, *, core: bool = True):
+    ``result`` is the family's typed result (a dataclass): a subprocess engine's JSON ``res`` is turned into it, so a
+    plugin's result looks exactly like an in-process one (``None``: plugins return plain JSON)."""
+
+    def __init__(
+        self,
+        family: str,
+        *,
+        core: bool = True,
+        result: type | None = None,
+        prepare: Callable[[Any, EngineCtx, Manifest], Any] | None = None,
+        key: Callable[[Any, EngineCtx, Manifest], dict | None] | None = None,
+    ):
         if family in PORTS:
             raise ValueError(f"a port for {family!r} already exists; use rushes.engines.port({family!r})")
         self.family = family
         self.core = core
+        self.result = result
+        # prepare(req, ctx, manifest) -> req: what Rushes adds to a request before a plugin gets it (a matte seed mask)
+        self.prepare = prepare
+        # key(req, ctx, manifest) -> dict | None: range-cache key material for what prepare will add (None: nothing),
+        # computed before the cache is asked, so a changed input to prepare is a miss
+        self.key = key
         self._engines: dict[str, Engine] = {}
         PORTS[family] = self
 
@@ -364,10 +396,7 @@ class BoundEngine:
         The external tool fingerprint (ADR 0005) is not part of it yet: the manifest has no tool-version field, so an
         engine that depends on an external program's version folds it into ``version``.
         """
-        m = self.manifest
-        weights = [fhash([w]) if Path(w).exists() else w for w in m.weights]
-        blob = {"id": m.id, "version": m.version, "weights": weights, "backend": backend_class(backend or self.backend)}
-        return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
+        return engine_fingerprint(self.manifest, backend or self.backend)
 
     def record(self, ctx: Ctx) -> dict[str, Any]:
         """This stage's in-memory record in ``ctx.state`` (merged into state.json by the runner)."""
@@ -384,6 +413,8 @@ class BoundEngine:
             "isolation": m.isolation,
             "backend": backend,
         }
+        if m.terms:
+            entry["terms"] = m.terms
         if entry not in used:
             used.append(entry)
 
@@ -421,13 +452,19 @@ class BoundEngine:
                     return hit, b, None
             params = self.params(ctx, b)  # resolved for this backend: a fallback to CPU gets the CPU choice
             scratch = Path(tempfile.mkdtemp(prefix=m.id.replace("/", "-") + "-", dir=root))
-            ectx = EngineCtx(backend=b, scratch=scratch, params=params, log=lambda s, _id=m.id: log(f"{_id}: {s}"))
+            ectx = EngineCtx(
+                backend=b,
+                scratch=scratch,
+                params=params,
+                log=lambda s, _id=m.id: log(f"{_id}: {s}"),
+                take=getattr(ctx, "take", None),
+            )
             try:
                 res = self.engine.run(req, ectx)
             except EngineError as e:
                 if e.kind in FALLBACK_KINDS and e.fallback and i + 1 < len(self.backends):
                     nxt = self.backends[i + 1]
-                    fallbacks.append({"from": b, "to": nxt, "kind": e.kind})
+                    fallbacks.append({"from": b, "to": nxt, "kind": e.kind} | ({"error": e.cause} if e.cause else {}))
                     if e.notice is not None:
                         self._notice(rec, {**e.notice, "to": nxt})
                     log(f"{m.id}: {e.kind} on {b} ({e.message}); retrying on {nxt}")
