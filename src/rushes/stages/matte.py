@@ -17,6 +17,13 @@ Skipped with a recorded reason, never matted as an empty subject:
 
 Off by default (``matte.enabled = false``): then only an empty record is written.
 
+``matte.refine`` (`resolve_refine`): ``auto`` (default) refines the alpha of a coarse engine (``COARSE_MATTES``:
+``matte/mediapipe``) with `rushes.picture.refine.refine` (``colour``: the soft band re-estimated from the frame's
+local subject and background colours) before it is stored and measured, and leaves every other engine's alpha alone
+(``off``). The engine's range cache never sees the setting (its alpha is refined after), a refined piece is cached in
+the range cache in its own right (``matte-refine``), and the stage key holds the resolved value, dropped when it is
+``off``, so a BiRefNet run keys exactly as it did before the setting existed.
+
 Two measurements per piece feed the qa gates (`matte_gates`): ``stability``, the mean share of pixels whose alpha
 crosses 0.5 between consecutive frames, counted only over **static** pairs (no scene cut between the two frames and
 the analyze activity of the rush second holding the frame at most ``STATIC_ACTIVITY``; with no analyze record every
@@ -26,6 +33,7 @@ track sample has a face (every frame without a face track).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -34,10 +42,11 @@ from pathlib import Path
 import numpy as np
 
 from ..artifacts import read_artifact, write_artifact
-from ..engines.matte import TAIL_CLONE, MatteReq, read_alpha, release_models
-from ..media import probe, video_stream
+from ..cache import hashes_memo, rush_hash
+from ..engines.matte import COARSE_MATTES, TAIL_CLONE, MatteReq, decode_range, read_alpha, release_models, write_alpha
+from ..media import fps_rational, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
-from ..range_cache import piece_range
+from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
 from ..timeline import load_pieces, output_fps
 from ..util import log
 
@@ -45,6 +54,7 @@ DIR = "matte"
 # Mean luma difference per second (analyze activity, 0..1) above which the camera counts as moving. A seated talking
 # head measures about 0.005-0.03 on the benchmark clip; a pan or a handheld camera far more.
 STATIC_ACTIVITY = 0.04
+REFINE_ALGO = "matte-refine/1"  # bump when picture.refine changes its pixels (range cache key of refined pieces)
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
@@ -186,6 +196,63 @@ def _link(src: Path, dst: Path) -> None:
     os.replace(tmp, dst)
 
 
+# ------------------------------------------------------------------------------------------------- refine
+def resolve_refine(value: str | None, engine_id: str) -> str:
+    """``matte.refine`` as it runs: ``auto`` (or unset) is ``colour`` over a coarse engine (``COARSE_MATTES``) and
+    ``off`` over every other; ``off`` and a method named outright are kept."""
+    v = str(value or "auto")
+    if v != "auto":
+        return v
+    return "colour" if engine_id in COARSE_MATTES else "off"
+
+
+def _key_values(ctx: Ctx, values: dict) -> dict:
+    """The stage key's profile values with ``matte.refine`` resolved for the engine in front; dropped when ``off``."""
+    if "matte.refine" not in values or not values.get("matte.enabled"):
+        return {k: v for k, v in values.items() if k != "matte.refine"}
+    try:
+        engine_id = ctx.engines.select("matte").manifest.id
+    except Exception:  # noqa: BLE001 - no engine here: the stage fails at run time; keep the raw value in the key
+        return values
+    method = resolve_refine(values["matte.refine"], engine_id)
+    out = {k: v for k, v in values.items() if k != "matte.refine"}
+    return out if method == "off" else out | {"matte.refine": method}
+
+
+def _sha(path: Path) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _refine_piece(
+    ctx: Ctx, cache: RangeCache, rhash: str, rush: Path, s0: int, s1: int, fps: float, dst: Path, method: str
+) -> bool:
+    """Refine the alpha at ``dst`` (the engine's, frames ``s0 .. s1`` of ``rush`` at ``fps``) in place, from the range
+    cache when the same alpha was refined before; True on a cache hit."""
+    from ..engines.face import display_size  # noqa: PLC0415
+    from ..picture.refine import refine  # noqa: PLC0415
+
+    material = {"algo": REFINE_ALGO, "method": method, "alpha": _sha(dst), "fps": str(fps_rational(fps))}
+    key = cache.key(rhash, s0, s1, REFINE_ALGO, material, engine="matte-refine")
+    hit = cache.get(key)
+    if hit is not None:
+        _link(hit, dst)
+        return True
+    tmp = ctx.w("scratch") / f"matte-refine-{os.getpid()}-{dst.stem}.mkv"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    frames = decode_range(rush, s0, s1, fps)
+    n = write_alpha(tmp, (refine(f, a, method) for f, a in zip(frames, read_alpha(dst))), display_size(rush), fps)
+    if n != s1 - s0:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"matte: refining piece {dst.stem} gave {n} frames; the piece has {s1 - s0}")
+    _link(tmp, dst)
+    cache.put(key, tmp)
+    return False
+
+
 @stage(
     "matte",
     reads=["matte", "plugins.allow", "hardware.accel", "hardware.remote", "hardware.remote_families", "cache.range_max_gb"],
@@ -193,6 +260,7 @@ def _link(src: Path, dst: Path) -> None:
     outputs=["work/matte.json"],
     tool="ffmpeg",
     engine="matte",
+    key_values=_key_values,
 )
 def matte(ctx: Ctx) -> None:
     """Soft subject alpha per kept piece with a face (matte port), cached per source range."""
@@ -218,6 +286,14 @@ def matte(ctx: Ctx) -> None:
     if not face_track:
         log("matte: no face track for this rush (analyze skipped or no face engine); matting every covered piece")
     bound = ctx.engines.select("matte")
+    method = resolve_refine(ctx.p("matte.refine", "auto"), bound.manifest.id)
+    cache = rhash = None
+    if method != "off":
+        cap = ctx.p("cache.range_max_gb")
+        cache = RangeCache(default_root(), DEFAULT_MAX_GB if cap is None else float(cap))
+        rhash = rush_hash(rush_path, hashes_memo(ctx.outdir))
+        counts = bound.record(ctx).setdefault("refine_cache", {"hits": 0, "misses": 0})
+        log(f"matte: refine {method} over {bound.manifest.id} (matte.refine = {ctx.p('matte.refine', 'auto')})")
     out_dir.mkdir(parents=True, exist_ok=True)
     recs: dict[str, dict] = {}
     try:
@@ -240,14 +316,19 @@ def matte(ctx: Ctx) -> None:
             if int(res.frames) != p.frames:
                 raise StageFailed(f"matte: piece {key} has {res.frames} alpha frames; the piece has {p.frames}")
             _link(Path(res.alpha), dst)
+            if cache is not None:
+                hit = _refine_piece(ctx, cache, rhash or "", rush_path, s0, s1, out_fps, dst, method)
+                counts["hits" if hit else "misses"] += 1
             static, face = _frame_flags(rush, s0, p.frames, out_fps, offset)
             stats = alpha_stats(dst, static, face)
             recs[key] = {"engine": bound.manifest.id, "backend": bound.backend, "fps": out_fps, "frames": p.frames}
-            recs[key] |= {"src": [s0, s1], **stats}
+            recs[key] |= {"src": [s0, s1], **stats} | ({"refine": method} if method != "off" else {})
             log(f"matte: piece {key} {p.frames} frames, stability {stats['stability']}, area {stats['area']}")
             ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
     finally:
         release_models()  # ONNX sessions are big (several GB on CPU): not kept past the stage
+    if cache is not None:
+        cache.gc()
     for f in out_dir.glob("*.mkv"):
         if f.stem not in recs or recs[f.stem].get("skipped"):
             f.unlink(missing_ok=True)

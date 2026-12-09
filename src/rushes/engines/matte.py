@@ -37,6 +37,7 @@ ALPHA_PIX_FMT = "gray16le"
 FEATHER_PX_AT_1080P = 0.8  # Gaussian sigma in px at 1920 px wide; scaled to the rush width
 GUIDED_EPS = 1e-3  # guided filter regularisation on 0..1 luma (smaller follows weaker edges)
 GUIDED_R_DIV = 192  # guided filter radius = low-res width / this (5 px at 1024 wide), at least 2
+COARSE_MATTES = ("matte/mediapipe",)  # engines whose alpha is made at low resolution: soft, wide edges (matte.refine)
 OVERLAP_S = 0.5  # temporal context on each side of a piece (warms the temporal filter)
 TAIL_CLONE = 2  # frames cloned past the end of a rush, as render's run_chain (tpad) clones them
 PREROLL_S = 1.0  # decode starts this long before a range, so the conform grid is settled at its first frame

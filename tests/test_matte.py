@@ -623,3 +623,114 @@ def test_birefnet_low_memory_session_only_on_cpu(backend, low):
     _session.cache_clear()
     assert seen["providers"] == [backend]
     assert seen["low_memory"] is low
+
+
+# ------------------------------------------------------------------------------------------------- refine (M1)
+def test_resolve_refine_auto_is_off_over_a_fine_engine():
+    from rushes.stages.matte import resolve_refine
+
+    assert resolve_refine("auto", "matte/birefnet") == "off"
+    assert resolve_refine("auto", "matte/fake") == "off"
+    assert resolve_refine("auto", "matte/mediapipe") == "colour"
+    assert resolve_refine("off", "matte/mediapipe") == "off"
+    assert resolve_refine("colour", "matte/birefnet") == "colour"  # asked for by name: kept
+    assert resolve_refine(None, "matte/mediapipe") == "colour"  # unset reads as auto
+
+
+def test_matte_stage_key_holds_the_resolved_refine(ctx_factory, fake_matte):
+    """Over a fine engine "auto" resolves to "off", and an "off" refine leaves the stage key exactly as it was without
+    the key; asking for a method by name changes the key."""
+    from rushes.pipeline import cache_key
+
+    fake_matte()
+    st = load_stages()["matte"]
+    base = {"matte.enabled": True, "matte.engine": "matte/fake"}
+    k_auto = cache_key(ctx_factory(**base, **{"matte.refine": "auto"}), st)
+    k_off = cache_key(ctx_factory(**base, **{"matte.refine": "off"}), st)
+    bare = ctx_factory(**base)
+    bare.profile.values.pop("matte.refine", None)
+    assert k_auto == k_off == cache_key(bare, st)
+    assert cache_key(ctx_factory(**base, **{"matte.refine": "colour"}), st) != k_off
+
+
+def _two_colour_clip(path: Path, seconds: float = 1.0) -> Path:
+    """A beige wall with a blue block in the middle (the subject)."""
+    graph = f"color=c=0xE0D8C8:s=160x90:r={int(FPS)},drawbox=x=60:y=20:w=40:h=70:color=0x3C466E:t=fill"
+    _ff(
+        "-f",
+        "lavfi",
+        "-i",
+        graph,
+        "-t",
+        seconds,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-qp",
+        0,
+        "-pix_fmt",
+        "yuv444p",
+        path,
+    )
+    return path
+
+
+@pytest.fixture
+def soft_matte():
+    """A coarse engine stand-in: the block's true mask blurred wide (as an upsampled low-resolution matte looks)."""
+    from scipy import ndimage as ndi
+
+    from rushes.engines.matte import run_matte
+    from rushes.engines.ports import FnEngine, Manifest
+
+    def run(req, ectx):
+        def infer(rgb):
+            h, w = rgb.shape[:2]
+            m = np.zeros((h, w), np.float32)
+            m[20:90, 60:100] = 1.0
+            return np.clip(ndi.gaussian_filter(m, 4.0), 0, 1)
+
+        return run_matte(req, ectx, infer, work_width=160)
+
+    m = Manifest(
+        id="matte/softfake", family="matte", version="1", licence="MIT", isolation="inproc", backends=("cpu",),
+        params_schema={"type": "object", "additionalProperties": False, "properties": {"temporal": {"type": "number"}}},
+        unit="range", overlap_s=0.0, mem_gb=0.1,
+    )  # fmt: skip
+    eng = FnEngine(m, run)
+    MATTE.register(eng)
+    yield eng
+    MATTE._engines.pop(m.id, None)
+
+
+def _band(path: Path) -> int:
+    return sum(int(((a > 0.02) & (a < 0.98)).sum()) for a in read_alpha(path))
+
+
+@ffmpeg_only
+def test_matte_refines_pieces_when_asked_and_caches_them(ctx_factory, tmp_path, soft_matte):
+    """matte.refine = "colour" re-estimates the band against the frame: a narrower band, recorded per piece and in
+    the stage record; the engine's own range is served from the cache when only the refine changes, and a refined
+    piece is served from the range cache on a forced re-run."""
+    main = _two_colour_clip(tmp_path / "take.mp4")
+    st = load_stages()["matte"]
+    ctx, _ = _ctx(ctx_factory, main, 1.0, [(0.0, 0.9)], **{"matte.engine": "matte/softfake", "matte.refine": "off"})
+    assert run_stage(ctx, st)
+    off = ctx.w("matte") / "0000.mkv"
+    band_off = _band(off)
+    doc = read_artifact(ctx.w("matte.json"), "matte")
+    assert "refine" not in doc["pieces"]["0000"]  # an off refine leaves the record as it was
+
+    ctx2, _ = _ctx(ctx_factory, main, 1.0, [(0.0, 0.9)], **{"matte.engine": "matte/softfake", "matte.refine": "colour"})
+    ctx2.outdir = ctx.outdir
+    assert run_stage(ctx2, st)
+    doc = read_artifact(ctx2.w("matte.json"), "matte")
+    assert doc["pieces"]["0000"]["refine"] == "colour"
+    assert _band(ctx2.w("matte") / "0000.mkv") < band_off / 2
+    state = json.loads((ctx2.outdir / "state.json").read_text())["stages"]["matte"]
+    assert state["range_cache"]["hits"] == 1  # the engine range: unchanged by the refine
+    assert state["refine_cache"] == {"hits": 0, "misses": 1}
+    assert run_stage(ctx2, st, force=True)
+    state = json.loads((ctx2.outdir / "state.json").read_text())["stages"]["matte"]
+    assert state["refine_cache"] == {"hits": 1, "misses": 0}

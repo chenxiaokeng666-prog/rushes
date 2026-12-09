@@ -276,14 +276,13 @@ def validate(prof: Profile) -> list[str]:
     return errs
 
 
-COARSE_MATTES = ("matte/mediapipe",)  # mattes made at low resolution: soft, wide edges
-
-
 def warnings(prof: Profile) -> list[str]:
     """Settings that are valid but risky: shown by ``profile validate`` and ``run``, never an error.
 
     Background blur over a coarse matte (``matte/mediapipe``) risks the ``bokeh_band_range`` qa gate: its soft edge is
     wide and the blur composite leaves out-of-range pixels in it (docs/how-to/background-blur.md)."""
+    from .engines.matte import COARSE_MATTES  # noqa: PLC0415
+
     out = []
     engine = str(prof.get("matte.engine") or "")
     if prof.get("bokeh.enabled") and prof.get("matte.enabled") and engine in COARSE_MATTES:

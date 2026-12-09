@@ -123,6 +123,10 @@
           "minimum": 0,
           "maximum": 1
         },
+        "refine": {
+          "type": "string",
+          "description": "The refinement applied to the engine's alpha (matte.refine as resolved, e.g. colour); absent when off."
+        },
         "skipped": {
           "type": "string",
           "description": "Why this piece has no alpha (outside the rush's coverage, or no face in the face track)."
