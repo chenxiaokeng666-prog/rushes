@@ -338,7 +338,11 @@ class BoundEngine:
         self.backend = self.backend or self.backends[0]
 
     def fingerprint(self, backend: str | None = None) -> str:
-        """Engine id, version, weights and the backend class (``backend``, default the current one)."""
+        """Engine id, version, weights and the backend class (``backend``, default the current one).
+
+        The external tool fingerprint (ADR 0005) is not part of it yet: the manifest has no tool-version field, so an
+        engine that depends on an external program's version folds it into ``version``.
+        """
         m = self.manifest
         weights = [fhash([w]) if Path(w).exists() else w for w in m.weights]
         blob = {"id": m.id, "version": m.version, "weights": weights, "backend": backend_class(backend or self.backend)}
@@ -371,7 +375,7 @@ class BoundEngine:
         """Run with backend fallback: ``(result, backend used, scratch folder)``.
 
         ``lookup(backend)`` is asked before each backend runs; a result it returns is used as is (scratch is None).
-        The scratch folder of an attempt that falls back is removed; the caller owns the one returned.
+        The scratch folder of an attempt that fails (falling back or not) is removed; the caller owns the one returned.
         """
         m = self.manifest
         rec = self.record(ctx)
@@ -399,7 +403,11 @@ class BoundEngine:
                     i += 1
                     self.backend = nxt
                     continue
+                shutil.rmtree(scratch, ignore_errors=True)
                 e.stage = e.stage or ctx.stage
+                raise
+            except BaseException:
+                shutil.rmtree(scratch, ignore_errors=True)
                 raise
             self.note_engine(ctx, b)
             return res, b, scratch

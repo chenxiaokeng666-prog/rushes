@@ -19,7 +19,12 @@ Contract for range engines:
 
 Every entry has a small record ``<key>.rec`` (JSON) next to its data with the last-use time, so least-recently-used
 pruning never depends on file access times (often disabled by ``noatime``). ``rushes cache gc`` prunes to
-``cache.range_max_gb`` (default 20 GB); every store also prunes to that cap. Results handed back to a stage are hard
+``cache.range_max_gb`` (default 20 GB); every store also prunes to that cap; ``rushes cache info`` only reads. An
+entry pruned by another process between lookup and use is a miss (the range runs again), never an error.
+
+Not yet in the key (ADR 0005 lists it for stage keys): the external tool fingerprint an engine reports (for example
+``ffmpeg -version``). ``Manifest`` has no tool-version field yet; until it does, an engine whose output depends on an
+external program's version must fold that version into its ``version`` (or a param) to invalidate old ranges. Results handed back to a stage are hard
 links (copies across file systems) in ``<run folder>/work/ranges/``, so pruning never pulls a file from under a run.
 """
 
@@ -38,7 +43,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .cache import atomic_write, rush_hash
-from .util import fhash
+from .util import fhash, log
 
 if TYPE_CHECKING:
     from .engines.ports import BoundEngine
@@ -91,9 +96,13 @@ def _now_ns() -> int:
 
 
 def _size(p: Path) -> int:
-    if p.is_dir():
-        return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
-    return p.stat().st_size if p.exists() else 0
+    """Bytes of a file or folder; 0 for what vanishes meanwhile (another process may be pruning)."""
+    try:
+        if p.is_dir():
+            return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+        return p.stat().st_size
+    except OSError:
+        return 0
 
 
 def _remove(p: Path) -> None:
@@ -123,27 +132,41 @@ class RangeCache:
         slug, digest = key.split("/")
         return self.root / slug / (digest + _REC)
 
-    def record(self, key: str) -> dict | None:
+    def _read(self, key: str) -> tuple[str, dict] | None:
         try:
-            rec = json.loads(self._rec_path(key).read_text())
+            raw = self._rec_path(key).read_text()
+            rec = json.loads(raw)
         except (OSError, ValueError):
             return None
-        return rec if isinstance(rec, dict) and isinstance(rec.get("file"), str) else None
+        return (raw, rec) if isinstance(rec, dict) and isinstance(rec.get("file"), str) else None
+
+    def record(self, key: str) -> dict | None:
+        got = self._read(key)
+        return got[1] if got else None
 
     def get(self, key: str) -> Path | None:
-        """The stored data for ``key`` (and its last use is recorded), or None."""
-        rec = self.record(key)
-        if rec is None:
+        """The stored data for ``key`` (and its last use is recorded), or None.
+
+        The returned path may still be pruned by another process before it is used: callers treat a vanished file as
+        a miss. The last-use rewrite is skipped when the record changed on disk meanwhile (a newer store or a prune
+        wins over a touch, so a pruned entry is never resurrected as a record without data).
+        """
+        got = self._read(key)
+        if got is None:
             return None
-        data = self._rec_path(key).parent / Path(rec["file"]).name
+        raw, rec = got
+        rec_path = self._rec_path(key)
+        data = rec_path.parent / Path(rec["file"]).name
         if not data.exists():
             return None
         rec["used"] = _now_ns()
         try:
-            with atomic_write(self._rec_path(key)) as tmp:
+            with atomic_write(rec_path) as tmp:
                 tmp.write_text(json.dumps(rec))
-        except OSError:
-            pass  # a read-only cache still serves hits
+                if rec_path.read_text() != raw:
+                    raise _Changed
+        except (OSError, _Changed):
+            pass  # changed meanwhile, pruned, or a read-only cache: the hit is still served
         return data
 
     def put(self, key: str, src: Path, meta: dict | None = None) -> Path:
@@ -165,15 +188,18 @@ class RangeCache:
             w.write_text(json.dumps(rec))
         return dst
 
-    def _scan(self) -> tuple[list[tuple[int, int, Path, Path]], int]:
-        """Live entries ``(used, bytes, record, data)`` and the bytes of stale leftovers removed on the way."""
+    def _scan(self, prune: bool) -> tuple[list[tuple[int, int, Path, Path]], int]:
+        """Live entries ``(used, bytes, record, data)``; with ``prune``, stale leftovers are removed (bytes freed)."""
         entries: list[tuple[int, int, Path, Path]] = []
         freed = 0
         if not self.root.is_dir():
             return entries, freed
         old = time.time() - GRACE_S
         for d in sorted(p for p in self.root.iterdir() if p.is_dir()):
-            names = {p.name: p for p in d.iterdir()}
+            try:
+                names = {p.name: p for p in d.iterdir()}
+            except OSError:
+                continue
             owned: set[str] = set()
             for name, p in names.items():
                 if not name.endswith(_REC):
@@ -183,15 +209,17 @@ class RangeCache:
                     data = d / Path(rec["file"]).name
                     used = int(rec.get("used", 0))
                 except (OSError, ValueError, KeyError, TypeError):
-                    p.unlink(missing_ok=True)
+                    if prune:
+                        p.unlink(missing_ok=True)
                     continue
                 if not data.exists():
-                    p.unlink(missing_ok=True)  # data pruned or lost: the record alone is useless
+                    if prune:
+                        p.unlink(missing_ok=True)  # data pruned or lost: the record alone is useless
                     continue
                 owned |= {name, data.name}
                 entries.append((used, _size(data), p, data))
             for name, p in names.items():
-                if name in owned or name.endswith(_REC):
+                if not prune or name in owned or name.endswith(_REC):
                     continue
                 try:
                     stale = p.lstat().st_mtime < old
@@ -202,8 +230,9 @@ class RangeCache:
                     _remove(p)
         return entries, freed
 
-    def info(self) -> dict[str, Any]:
-        entries, _ = self._scan()
+    def info(self, prune: bool = False) -> dict[str, Any]:
+        """Entries and bytes per engine folder. Read-only unless ``prune`` (then stale leftovers go, as in gc)."""
+        entries, _ = self._scan(prune)
         engines: dict[str, dict[str, int]] = {}
         for _u, n, rec, _data in entries:
             e = engines.setdefault(rec.parent.name, {"entries": 0, "bytes": 0})
@@ -220,7 +249,7 @@ class RangeCache:
     def gc(self, max_gb: float | None = None) -> int:
         """Remove stale leftovers, then least-recently-used entries until the total is at most the cap. Bytes freed."""
         cap = (self.max_gb if max_gb is None else float(max_gb)) * GB
-        entries, freed = self._scan()
+        entries, freed = self._scan(prune=True)
         total = sum(n for _u, n, _r, _d in entries)
         for _used, n, rec, data in sorted(entries, key=lambda e: e[0]):
             if total <= cap:
@@ -230,6 +259,10 @@ class RangeCache:
             total -= n
             freed += n
         return freed
+
+
+class _Changed(Exception):
+    """The record changed on disk while a last-use touch was being written."""
 
 
 # -- BoundEngine integration ------------------------------------------------------------------------------------------
@@ -275,16 +308,24 @@ def _rebuild(meta: dict, path: Path) -> Any | None:
         return None
 
 
-def _hand_out(stored: Path, ctx: Ctx) -> Path:
-    """Link (or copy) a cache entry into the run folder so pruning can never remove a file a stage still uses."""
-    dst = ctx.work / "ranges" / stored.parent.name / stored.name
+def _hand_out(src: Path, ctx: Ctx, folder: str, name: str) -> Path | None:
+    """Link (or copy) a result into ``<run>/work/ranges/<folder>/<name>`` so pruning never removes a file a stage uses.
+
+    None when ``src`` vanished first (another process pruned the entry between ``get`` and here): the caller treats
+    that as a miss.
+    """
+    dst = ctx.work / "ranges" / folder / name
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
     _remove(tmp)
-    if stored.is_dir():
-        shutil.copytree(stored, tmp, copy_function=_link_or_copy)
-    else:
-        _link_or_copy(stored, tmp)
+    try:
+        if src.is_dir():
+            shutil.copytree(src, tmp, copy_function=_link_or_copy)
+        else:
+            _link_or_copy(src, tmp)
+    except (OSError, shutil.Error):
+        _remove(tmp)
+        return None
     _remove(dst)
     os.replace(tmp, dst)
     return dst
@@ -337,10 +378,13 @@ def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
         res = _rebuild(meta, path)
         if res is None:
             return None
+        mine = _hand_out(path, ctx, path.parent.name, path.name)
+        if mine is None:
+            log(f"{m.id}: cache entry {k} was pruned while being read; running the range again")
+            return None
         counts["hits"] += 1
         bound.note_engine(ctx, str(meta.get("backend", backend)))
-        field = type(res).range_field
-        return dataclasses.replace(res, **{field: _hand_out(path, ctx)})
+        return dataclasses.replace(res, **{type(res).range_field: mine})
 
     res, backend, scratch = bound.attempt(dataclasses.replace(req, f0=p0, f1=p1), ctx, lookup=lookup)
     if scratch is None:
@@ -367,9 +411,15 @@ def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
         if int(trimmed.frames) != keep:
             raise EngineError("failed", f"{m.id}: trim kept {trimmed.frames} frames, not {keep}", stage=ctx.stage)
         meta["fields"] = _result_meta(trimmed, backend, m.id)["fields"]
-        stored = cache.put(key_for(backend), Path(getattr(trimmed, field)), meta=meta)
+        k = key_for(backend)
+        tsrc = Path(getattr(trimmed, field))
+        slug, digest = k.split("/")
+        mine = _hand_out(tsrc, ctx, slug, digest + "".join(tsrc.suffixes[-1:]))  # before the store: ours, cannot vanish
+        if mine is None:
+            raise EngineError("failed", f"{m.id}: trimmed result {tsrc} is missing", stage=ctx.stage)
+        cache.put(k, tsrc, meta=meta)
         counts["misses"] += 1
-        out = dataclasses.replace(trimmed, **{field: _hand_out(stored, ctx)})
+        out = dataclasses.replace(trimmed, **{field: mine})
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     cache.gc()
