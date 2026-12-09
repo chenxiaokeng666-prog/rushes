@@ -39,6 +39,7 @@ from ..templates import BUILTIN_DIR, FONTS_DIR, fill_params, load_spec, resolve
 from ..templates.lint import MIN_CONTRAST, accent_is_text, lint_template, surface_contrast
 from ..timeline import Piece, from_dicts, output_fps, to_output, to_take, words_in_pieces
 from ..util import log
+from .cut import plan_sentence
 
 DIR = "graphics"
 Z = 20  # above a camera picture-in-picture (camoverlay), below captions (burned last)
@@ -100,10 +101,17 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
     skipped: list[dict] = []
 
     def add(
-        kind: str, template: str, params: dict, t0: float | None, why: str, anchor: dict, end_at: float | None = None
+        kind: str,
+        template: str,
+        params: dict,
+        t0: float | None,
+        why: str,
+        anchor: dict | None,
+        end_at: float | None = None,
     ) -> bool:
         """Append the cue; False (with the reason in ``skipped``) when it cannot be shown. ``anchor`` is what the cue
-        is tied to in take time (``{"sid"}``, ``{"t"}`` or ``{"end": True}``), kept for the review pack's ids."""
+        is tied to in take time (``{"sid"}`` with ``k``, the card's ordinal at that sentence in edits.json, ``{"t"}``
+        or ``{"end": True}``), kept for the review pack's ids; None when there is nothing to tie it to."""
         if t0 is None:
             skipped.append({"kind": kind, "reason": f"{why}: not in the edit"})
             return False
@@ -131,7 +139,7 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
                 "size": (float(spec["box"]["w"]), float(spec["box"]["h"])),
                 "anchors": list(spec.get("anchors") or ["bottom-left"]),
                 "why": why,
-                "anchor": anchor,
+                **({"anchor": anchor} if anchor else {}),
             }
         )
         return True
@@ -151,10 +159,12 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
                 {"title": title, "subtitle": lt.get("subtitle", "")},
                 first[0] if first else None,
                 "first sentence",
-                {"sid": first[1] if first else -1},
+                {"sid": first[1]} if first else None,
             )
 
     if ctx.p("graphics.chapter_cards", False):
+        plan = (_read(ctx, "plan", {}) or {}).get("chapters") or []
+        kept = {int(x) for x in edl.get("kept_sentences") or []}
         for i, ch in enumerate(edl.get("chapters") or [], 1):
             if float(ch["t"]) > 0.5:  # the first chapter opens the video
                 add(
@@ -163,9 +173,7 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
                     {"eyebrow": f"Chapter {i}", "title": ch["title"]},
                     float(ch["t"]),
                     f"chapter {i}",
-                    {"sid": int(ch["id"])}
-                    if ch.get("id") is not None
-                    else {"t": round(to_take(pieces, float(ch["t"])) or 0.0, 6)},
+                    {"sid": psid} if (psid := plan_sentence(ch, plan, kept)) is not None else None,
                 )
 
     links = ctx.p("graphics.links") or {}
@@ -179,7 +187,7 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
             ln = links[phrase] or {}
             params = {"label": ln.get("label") or phrase, "url": _display_url(ln.get("url", ""))}
             src = to_take(pieces, t)
-            anchor = {"t": round(src, 6)} if src is not None else {"end": True}
+            anchor = {"t": round(src, 6)} if src is not None else None
             if add(
                 "link-card", f"link-card/{style}", params, t, f"link {phrase!r}", anchor
             ):  # a skipped mention waits for the next
@@ -203,6 +211,7 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
             end_at=runtime,
         )
 
+    at_sid: dict[int, int] = {}  # cards per sentence so far, in edits.json order: two cards at one sentence differ
     for o in (ctx.edits().get("overlays") or []) if (ctx.take / "edits.json").exists() else []:
         kind = str(o.get("kind") or "lower-third")
         params = dict(o.get("params") or {})
@@ -210,7 +219,10 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
         if "url" in params:
             params["url"] = _display_url(params["url"])
         sid = int(o["sid"])
-        add(kind, template, params, _sentence_start(sents, pieces, sid), f"edits.json sentence {sid}", {"sid": sid})
+        k = at_sid.get(sid, 0)
+        at_sid[sid] = k + 1
+        anchor = {"sid": sid, "k": k}
+        add(kind, template, params, _sentence_start(sents, pieces, sid), f"edits.json sentence {sid}", anchor)
 
     out.sort(key=lambda c: (c["f0"], c["kind"]))
     for i, c in enumerate(out):
@@ -271,7 +283,7 @@ def _faces(ctx: Ctx, pieces: list[Piece], out0: float, out1: float) -> list[tupl
 
 # ------------------------------------------------------------------------------------------------- the stage
 def _inputs(ctx: Ctx) -> list[Path]:
-    names = ("edl", "words", "sentences", "analysis", "ingest")
+    names = ("edl", "words", "sentences", "analysis", "ingest", "plan")
     tpl = sorted(p for p in BUILTIN_DIR.rglob("*") if p.is_file()) + sorted(p for p in FONTS_DIR.iterdir() if p.is_file())
     others = [f for f in overlays.files(ctx) if f.stem != "graphics"]
     fd = ctx.p("brand_values.font_dir")
@@ -364,7 +376,7 @@ def graphics(ctx: Ctx) -> None:
         overlays.register(ctx, c["id"], "graphic", c["out0"], c["out1"], box, clip, Z)
         bx = {"x": box[0], "y": box[1], "w": box[2], "h": box[3]}
         keep = ("id", "kind", "template", "params", "f0", "f1", "out0", "out1", "anchor")
-        done.append({**{k: c[k] for k in keep}, "frames": n, "box": bx, "clip": str(clip)})
+        done.append({**{k: c[k] for k in keep if k in c}, "frames": n, "box": bx, "clip": str(clip)})
         log(f"graphics: {c['id']} {c['out0']:.2f}-{c['out1']:.2f}s at ({box[0]:.2f}, {box[1]:.2f})")
     _record(ctx, {"engine": eng.manifest.id, "reason": None, "cues": done, "skipped": skipped})
     log(f"graphics: {len(done)} placed, {len(skipped)} skipped")

@@ -380,8 +380,12 @@ def test_hyperframes_lower_third_golden(tmp_path):
 def test_cues_record_their_take_time_anchor(ctx_factory):
     from rushes.stages.graphics import cues
 
-    words = _said("hello and welcome all", 1.0) + _said("see the example docs page", 20.0)
-    sents = [{"id": 0, "t0": 1.0, "t1": 2.2, "text": "Hello."}, {"id": 1, "t0": 20.0, "t1": 21.5, "text": "Docs."}]
+    words = _said("hello and welcome all", 1.0) + _said("um so", 10.0) + _said("see the example docs page", 20.0)
+    sents = [
+        {"id": 0, "t0": 1.0, "t1": 2.2, "text": "Hello."},
+        {"id": 1, "t0": 10.0, "t1": 10.6, "text": "Um so."},
+        {"id": 2, "t0": 20.0, "t1": 21.5, "text": "Docs."},
+    ]
     links = {"example docs": {"label": "Example docs", "url": "https://example.org/docs"}}
     lt = {"template": "lower-third/clean", "at": "first_sentence", "title": "T", "subtitle": ""}
     ec = {"template": "end-card/clean", "title": "Bye", "subtitle": ""}
@@ -389,13 +393,33 @@ def test_cues_record_their_take_time_anchor(ctx_factory):
         ctx_factory,
         words=words,
         sentences=sents,
-        chapters=[{"t": 0.0, "title": "Intro", "id": 0}, {"t": 19.75, "title": "Docs", "id": 1}],
+        # the plan put "Docs" at sentence 1; it was cut, so the cut stage opened the chapter on sentence 2
+        chapters=[{"t": 0.0, "title": "Intro", "id": 0}, {"t": 19.75, "title": "Docs", "id": 2}],
         runtime=60.0,
         **{"graphics.link_cards": True, "graphics.links": links, "graphics.chapter_cards": True},
         **{"graphics.lower_third": lt, "graphics.end_card": ec},
     )
-    got = {c["kind"]: c["anchor"] for c in cues(ctx)}
-    assert got["lower-third"] == {"sid": 0}
-    assert got["chapter-card"] == {"sid": 1}
-    assert got["link-card"] == {"t": pytest.approx(20.6)}  # take time of the mention's first word
-    assert got["end-card"] == {"end": True}
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    write_artifact(ctx.w("edl.json"), "edl", {**edl, "kept_sentences": [0, 2], "cut_sentences": [1]})
+    write_artifact(ctx.w("plan.json"), "plan", {"chapters": [{"id": 0, "title": "Intro"}, {"id": 1, "title": "Docs"}]})
+    two = [{"sid": 2, "kind": "lower-third", "params": {"title": f"Card {k}"}} for k in range(2)]
+    (ctx.take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "overlays": two}))
+    got = [(c["kind"], c.get("anchor")) for c in cues(ctx)]
+    assert ("lower-third", {"sid": 0}) in got
+    assert ("chapter-card", {"sid": 1}) in got  # the plan's sentence, as the review pack's chapter entry
+    assert ("link-card", {"t": pytest.approx(20.6)}) in got  # take time of the mention's first word
+    assert ("end-card", {"end": True}) in got
+    assert [a for k, a in got if a and "k" in a] == [{"sid": 2, "k": 0}, {"sid": 2, "k": 1}]  # edits.json order
+
+
+def test_chapter_card_without_a_sentence_has_no_anchor(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    ctx = _ctx(
+        ctx_factory,
+        chapters=[{"t": 0.0, "title": "Intro"}, {"t": 19.75, "title": "Later"}],
+        runtime=60.0,
+        **{"graphics.chapter_cards": True},
+    )
+    cards = [c for c in cues(ctx) if c["kind"] == "chapter-card"]
+    assert cards and "anchor" not in cards[0]

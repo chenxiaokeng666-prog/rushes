@@ -325,12 +325,29 @@ def _input_fps(ctx: Ctx, paths: list[Path], consumer: str | None = None) -> list
         if r:
             out.append(f"{p.name}:{next(hashes)}")
             continue
-        rec = produced.get(p.relative_to(ctx.outdir).as_posix()) if p.is_relative_to(ctx.outdir) else None
-        if rec and rec.get("stage") != consumer and rec.get("key") and rec.get("id") == _file_id(p):
-            out.append(f"{p.name}:{rec['stage']}:{rec['key']}")
-        else:
-            out.append(fhash([p]))
+        out.append(run_file_fp(ctx.outdir, produced, p, consumer))
     return out
+
+
+def run_file_fp(outdir: Path, produced: dict, p: Path, consumer: str | None = None) -> str:
+    """The input fingerprint of a non-rush file ``p`` as ``consumer`` sees it (``_input_fps``): its producer's recorded
+    stage key while the file is still the one that stage wrote, else its content key."""
+    rec = produced.get(p.relative_to(outdir).as_posix()) if p.is_relative_to(outdir) else None
+    if rec and rec.get("stage") != consumer and rec.get("key") and rec.get("id") == _file_id(p):
+        return f"{p.name}:{rec['stage']}:{rec['key']}"
+    return fhash([p])
+
+
+def _run_inputs(ctx: Ctx, st: Stage) -> dict[str, str]:
+    """``relative path -> fingerprint`` of the run-folder inputs a stage ran on (recorded as ``inputs`` when it is
+    done), so a reader can tell whether an input changed since without computing a key."""
+    produced = load_state(ctx).get("files") or {}
+    paths = [Path(p) for p in st.input_paths(ctx)]
+    return {
+        p.relative_to(ctx.outdir).as_posix(): run_file_fp(ctx.outdir, produced, p, st.name)
+        for p in paths
+        if p.is_relative_to(ctx.outdir) and p.is_file()
+    }
 
 
 def cache_key(ctx: Ctx, st: Stage) -> str:
@@ -461,7 +478,7 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     if ok:
         # post-run key: a stage may rewrite an input (scan -> edl)
         key = cache_key(ctx, st)
-        mark(ctx, st.name, "done", key=key, secs=secs, **info)
+        mark(ctx, st.name, "done", key=key, secs=secs, inputs=_run_inputs(ctx, st), **info)
         _record_produced(ctx, st.name, key, before)
         log(f"{st.name}: done in {secs}s")
     else:
