@@ -10,10 +10,15 @@ pytest.importorskip("starlette")
 from PIL import Image  # noqa: E402
 
 from .conftest import has_ffmpeg  # noqa: E402
-from .test_serve_api import AUTH, make_client, served  # noqa: E402, F401
+from .test_serve_api import AUTH, make_client, serve_layout  # noqa: E402
 
 M = "/media/take/talking-head"
 pytestmark = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+
+
+@pytest.fixture
+def served(sample_run):
+    return serve_layout(sample_run)
 
 
 def test_master_range(served):

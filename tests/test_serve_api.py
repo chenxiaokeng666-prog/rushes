@@ -38,8 +38,7 @@ def root(tmp_path):
     return r
 
 
-@pytest.fixture
-def served(sample_run):
+def serve_layout(sample_run) -> Path:
     """The session's sample run laid out as a serve root: <root>/take/_rushes/talking-head."""
     root = sample_run.take.parent
     dst = sample_run.take / "_rushes" / "talking-head"
@@ -48,6 +47,11 @@ def served(sample_run):
     for junk in ("session.json",):
         (root / junk).unlink(missing_ok=True)
     return root
+
+
+@pytest.fixture
+def served(sample_run):
+    return serve_layout(sample_run)
 
 
 # ------------------------------------------------------------------------------------------------ guard
