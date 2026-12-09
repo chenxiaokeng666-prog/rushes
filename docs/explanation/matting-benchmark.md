@@ -24,16 +24,18 @@ no local GPU execution provider. CPU rows ran under an 8 GB memory cap. The remo
 reached over the local network (`RUSHES_REMOTE_URL`). That worker was an older build whose health did not yet name its
 machine (the bench printed "remote worker"); the GPU name in the table was entered by hand from the worker machine's hardware, and newer workers report it.
 
-| engine | backend | frames | fps | RTF (budget) | peak RSS | stability | halo | note |
+| engine | backend | frames | fps | RTF (budget) | peak RSS | stability | halo (lower is better) | note |
 |---|---|---|---|---|---|---|---|---|
 | matte/mediapipe | cpu | 300 | 5.07 | 5.92 (0.8, **not met**) | 0.5 GB | 0.054 % | 0.288 | |
 | matte/birefnet (general-lite, the CPU choice) | cpu | 300 | 0.135 | 222 (15, **not met**) | 6.5 GB | 0.039 % | 0.278 | 37 min for 10 s of video |
 | matte/birefnet (portrait) | cpu | - | - | not met | - | - | - | not run on CPU: exceeds the 8 GB cap (about 17 s per frame) |
 | matte/birefnet (portrait) | remote:cuda, RTX 5080 | 300 | 2.09 | 14.4 (1.5, **not met**) | 0.06 GB (client) | 0.042 % | 0.270 | remote worker over the LAN, includes upload/download |
-| matte/birefnet | gpu | - | - | not met | - | - | - | this machine: not run, no GPU execution provider |
+| matte/birefnet | gpu | - | - | not met (no class) | - | - | - | this machine: not run, no GPU execution provider; the placeholder stands for no GPU class, so no budget figure |
+| matte/matanyone2 | - | - | - | - | - | - | - | **not run**: the MatAnyone 2 plugin (non-commercial licence, out of process, opt-in through `plugins.allow`) is not built yet; it waits on a maintainer decision |
 
-The RTF budgets are the DESIGN 13 figures for 1080p30 (mediapipe 0.8 on CPU, BiRefNet 15 on CPU, 1.5 on a discrete
-GPU; the nightly check allows 30 % either way). **Neither CPU engine meets its budget on this machine**: the budget
+The RTF budgets are the DESIGN 13 figures for 1080p30 per hardware class (mediapipe 0.8 on CPU, 0.5 on an integrated
+GPU, 0.3 on a discrete GPU; BiRefNet 15, 4 and 1.5; a `remote:cuda` row is held to the discrete-GPU figure; the
+nightly check allows 30 % either way). **Neither CPU engine meets its budget on this machine**: the budget
 rows stay in the table as "not met" rather than being dropped. In practice mediapipe is the only engine that is usable
 on CPU for a full take (a 10-minute take takes about an hour), and BiRefNet on CPU is for a few frames or a short
 clip; full-length BiRefNet belongs on a GPU.
@@ -42,7 +44,9 @@ clip; full-length BiRefNet belongs on a GPU.
 
 - **fps** = frames / wall time of the engine run (decode, model load, inference, filters, encode). **RTF** = wall
   time / clip seconds.
-- **peak RSS** = the engine process's peak resident memory (ffmpeg children not included). For a `remote:` row this
+- **peak RSS** = the engine process's peak resident memory (`ru_maxrss` of the spawned process, so it includes a fresh
+  Python interpreter and its imports, about 0.05 GB, but nothing inherited from the parent; ffmpeg children not
+  included). For a `remote:` row this
   is the client process, which only moves files and reads the alpha back; the worker's memory is not measured.
 - **stability** = mean share of pixels that cross 0.5 between two consecutive frames, over frame pairs where the
   source barely changes. Lower is steadier; it is what the `matte_stability` gate reads.
@@ -62,9 +66,12 @@ Frame 330, subject over flat red so a halo or a hole shows. Rows: source, mediap
 ![hand](../assets/bench/matte-hand.jpg)
 ![chair edge](../assets/bench/matte-chair-edge.jpg)
 
-What to see: both engines keep the hand and the shirt cleanly. Both leave a soft pale glow around the head against the
-bright window; mediapipe's is wider (halo 0.288 against 0.278). Both drop the chair arm as background; mediapipe leaves
-a ragged fringe near the lap. BiRefNet's edge is tighter and steadier, at about 40 times mediapipe's cost on CPU.
+What to see: both engines keep the hand and the shirt cleanly. Both leave a soft pale fringe around the head against
+the bright window, and mediapipe's is visibly wider. The halo score agrees in direction but only by a little (0.288
+against 0.278): it averages the blend error over the whole edge band, where most of the outline is clean on both, so a
+wide fringe on one part of the outline moves it less than the stills suggest. Both drop the chair arm as background;
+mediapipe leaves a ragged fringe near the lap. BiRefNet's edge is tighter and steadier, at about 40 times mediapipe's
+cost on CPU.
 
 Footage: NASA Goddard Space Flight Center / Scientific Visualization Studio (public domain). NASA does not endorse
 Rushes.

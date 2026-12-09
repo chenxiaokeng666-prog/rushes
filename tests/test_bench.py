@@ -72,6 +72,8 @@ def test_bench_with_fake_engines_reports_all_fields(clip, fakes, tmp_path):
     assert rows[("matte/fake-flicker", "cpu")]["stability"] > 0.0005  # the flicker pattern flips pixels
     g = rows[("matte/fake-gpu", "gpu")]  # a row that cannot run is reported "not run", never dropped
     assert g["status"] == "not_run" and "no GPU execution provider" in g["reason"] and g["fps"] is None
+    # the placeholder does not know which GPU class it stands for: no iGPU or dGPU budget is pinned on it
+    assert g["budget_rtf"] is None and g["budget_met"] is False
     assert json.loads((out / "bench-matte.json").read_text())["rows"] == res["rows"]
 
 
@@ -287,3 +289,39 @@ def test_remote_cuda_row_is_held_to_the_discrete_gpu_budget():
     row = {"engine": "matte/birefnet", "backend": "remote:cuda", "status": "ok", "rtf": 1.4}
     _budget(row)
     assert row["budget_met"] is True
+
+
+@ffmpeg_only
+def test_cmd_bench_writes_the_envelope_and_the_result_file(clip, fakes, tmp_path, capsys):
+    """`rushes bench matte --json` end to end through the CLI: v1 envelope, one row per backend, the result file."""
+    from rushes.cli import main
+
+    fakes("disc", "matte/fake-cli")
+    out = tmp_path / "bench-cli"
+    rc = main(["bench", "matte", "--clip", str(clip), "--engines", "matte/fake-cli", "--out", str(out), "--no-remote", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 0 and env["ok"] is True and env["command"] == "bench" and env["rushes_json"] == 1
+    rows = env["data"]["rows"]
+    assert [(r["engine"], r["backend"], r["status"]) for r in rows] == [("matte/fake-cli", "cpu", "ok")]
+    assert json.loads((out / "bench-matte.json").read_text())["rows"] == rows
+
+
+def test_cmd_bench_missing_clip_is_a_usage_error(tmp_path, capsys):
+    from rushes.cli import main
+
+    rc = main(["bench", "matte", "--clip", str(tmp_path / "nope.mp4"), "--out", str(tmp_path / "o"), "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 2 and env["ok"] is False and env["error"]["kind"] == "usage"
+
+
+def test_gpu_placeholder_row_pins_no_budget():
+    """The "gpu" placeholder (no GPU provider here) stands for no GPU class in particular, so neither the iGPU nor the
+    dGPU budget is pinned on it; a named backend that did not run keeps its class's budget, not met."""
+    from rushes.bench import _blank, _budget
+
+    row = _blank("matte/birefnet", "gpu", "not_run", "no GPU", {})
+    _budget(row)
+    assert row["budget_rtf"] is None and row["budget_met"] is False
+    row = _blank("matte/birefnet", "cuda", "not_run", "no GPU", {})
+    _budget(row)
+    assert row["budget_rtf"] == 1.5 and row["budget_met"] is False

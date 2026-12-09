@@ -9,7 +9,8 @@ provider) is a ``not_run`` row with the reason, never dropped (DESIGN 19). Quali
 engine wrote, in this process:
 
 - ``fps`` = frames / ``wall_s`` (the engine run: decode, inference, filters, encode, and model load), ``rtf`` =
-  ``wall_s`` / clip seconds (the unit of the DESIGN 13 budgets; ``budget_rtf`` is the 1080p30 CPU budget row).
+  ``wall_s`` / clip seconds (the unit of the DESIGN 13 budgets; ``budget_rtf`` is the 1080p30 budget of the row's
+  hardware class: cpu, igpu or dgpu, none for the ``gpu`` placeholder row).
 - A ``remote:<backend>`` row is the real end-to-end figure of ``rushes run`` against the worker: upload, inference and
   download included, with the worker's machine as its health reports it (``machine``). Its ``peak_rss_gb`` is the
   client's, not the worker's.
@@ -149,7 +150,10 @@ class EngineRef:
 
 
 def _peak_rss_gb() -> float | None:
-    """This process's own peak resident memory (``getrusage(RUSAGE_SELF)``), or None where it is not available."""
+    """This process's own peak resident memory in GB (``getrusage(RUSAGE_SELF).ru_maxrss``: kibibytes on Linux, bytes
+    on macOS), or None where it is not available (Windows). Called in the spawned child, so the figure is the engine's
+    plus a fresh interpreter and its imports (about 0.05 GB), never pages inherited from the parent; ffmpeg
+    subprocesses are not included."""
     try:
         import resource  # noqa: PLC0415
     except ImportError:
@@ -251,9 +255,15 @@ def _blank(engine: str, backend: str, status: str, reason: str, params: dict | N
 
 
 def _budget(row: dict[str, Any]) -> None:
+    """The DESIGN 13 budget of the row's hardware class: cpu, dgpu (cuda, directml, also remote) or igpu (the other GPU
+    backends). The ``gpu`` placeholder (no GPU provider on this machine) stands for no class in particular, so it gets
+    no budget figure; like every row that did not run it is "not met"."""
     b = BUDGETS.get(row["engine"], {})
     backend = row["backend"].removeprefix("remote:")  # a remote cuda row is held to the discrete-GPU budget
-    cls = "cpu" if backend == "cpu" else ("dgpu" if backend in ("cuda", "directml") else "igpu")
+    if backend == "gpu":
+        cls = None
+    else:
+        cls = "cpu" if backend == "cpu" else ("dgpu" if backend in ("cuda", "directml") else "igpu")
     row["budget_rtf"] = b.get(cls) if cls else None
     if row["budget_rtf"] is not None:  # a row that did not run is "not met", never dropped (DESIGN 19)
         row["budget_met"] = row["status"] == "ok" and row["rtf"] <= row["budget_rtf"] * (1 + TOLERANCE)

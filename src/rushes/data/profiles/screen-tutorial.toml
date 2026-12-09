@@ -1,7 +1,7 @@
 # screen-tutorial: a screen recording with narration, optionally with a camera in the corner.
 description = "Screen recording with voice-over, optional webcam picture-in-picture"
 extends = "base"
-changelog = ["0.1: initial built-in profile"]
+changelog = ["0.1: initial built-in profile", "0.2: camera overlay and the graphics lower third on"]
 
 [ingest]
 cam = "*cam*"
@@ -18,6 +18,12 @@ fit = "pad"                # never crop UI
 
 [camoverlay]
 enabled = true             # the camera in the calmer bottom corner (replaces the pip layout when a face is found)
+
+[graphics]
+enabled = true             # the lower third at the first sentence (title: graphics.lower_third.title or the brand name;
+                           # none without either); link cards for graphics.links. Needs `rushes tools install hyperframes`
+lower_third = { template = "lower-third/clean", at = "first_sentence", title = "", subtitle = "" }
+chapter_cards = false      # the chapter list is in the description; set true for a card at each chapter
 
 [captions]
 size = 0.04

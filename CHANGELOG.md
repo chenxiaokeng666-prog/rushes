@@ -4,6 +4,8 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Bench: the `gpu` placeholder row (no GPU provider on the machine) no longer carries the integrated-GPU budget figure (it stands for no GPU class; still "not met"); the peak-RSS note states the units and what a spawned child's figure includes; `rushes bench` has CLI tests (envelope, result file, usage error). The matting benchmark page adds a matanyone2 "not run" row and explains why the halo score moves less than the stills.
+- Built-in profiles: `talking-head` lists matte, skin and bokeh (off); `screen-tutorial` turns on graphics with the lower third at the first sentence (title from `graphics.lower_third.title` or the brand name) and chapter cards off.
 - Stage keys are pure: resolving `"auto"` params for a key or a profile check (`BoundEngine.resolved_changes`, `select.check_params`) no longer writes `resolved` into the run record (`BoundEngine.params(..., record=False)`); the record is written when the engine runs (range-cache hits included).
 - Thumbnails: the cut-out's key file `work/thumbs_matte.fp` also names the params the matte resolver changed (the concrete model behind `"auto"`); with no face in the take no matte engine is selected for the key at all; with `matte.enabled = false` the cut-out selects its matte engine with the remote worker off (`select(..., remote="off")`), so a run that did not ask for matting never asks a worker.
 - Remote "auto": the recorded reason for a worker's model choice no longer names this machine's ONNX Runtime device (`hardware.assumed_device_memory`).

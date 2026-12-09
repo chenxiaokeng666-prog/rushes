@@ -1,7 +1,7 @@
 # talking-head: one person speaking to camera. Tight pause trimming, retakes cut, clean captions, -16 LUFS speech.
 description = "One person talking to camera (vlog-style explainer, commentary, update)"
 extends = "base"
-changelog = ["0.1: initial built-in profile"]
+changelog = ["0.1: initial built-in profile", "0.2: matte, skin and bokeh listed (off; turn them on per show)"]
 
 [cut]
 engine = "words"
@@ -19,3 +19,14 @@ max_chars = 32
 [audio]
 target_lufs = -16.0
 compress = true
+
+# v0.2 picture stages, available but off: they need the `matte` and `face` extras and are slow on CPU
+# (docs/how-to/background-blur.md). Turn them on in your own profile; bokeh needs matte.
+[matte]
+enabled = false            # subject matte (BiRefNet; "auto" picks the model for your hardware)
+
+[skin]
+enabled = false            # gentle skin evening, never generative (strength is capped at 0.8)
+
+[bokeh]
+enabled = false            # background blur from the matte (needs matte.enabled = true)
