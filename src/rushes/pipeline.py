@@ -18,6 +18,7 @@ from __future__ import annotations
 import functools
 import importlib
 import inspect
+import json
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -290,7 +291,10 @@ def _engine_fp(ctx: Ctx, st: Stage) -> str | None:
     if not st.engine or not stage_enabled(ctx, st):
         return None
     try:
-        return ctx.engines.select(st.engine).fingerprint()
+        bound = ctx.engines.select(st.engine)
+        fp = bound.fingerprint()
+        changed = bound.resolved_changes(ctx)  # "auto" values as resolved for the backend in front (remote included)
+        return f"{fp}:{json.dumps(changed, sort_keys=True)}" if changed else fp
     except RushesError as e:
         return f"unavailable:{e.kind}"
 

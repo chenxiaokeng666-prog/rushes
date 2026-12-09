@@ -9,7 +9,8 @@ is gaming) or fails on its GPU, the run moves on to the local backends, CPU last
 The wire protocol mirrors the subprocess protocol (JSON lines, files for bulk data), over HTTP:
 
     GET    /v1/ping                         -> {"ok": true}                          (no token: a liveness check)
-    GET    /v1/health                       -> {"rushes_worker": 1, "version", "busy", "engines": {id: {version, backends}}}
+    GET    /v1/health                       -> {"rushes_worker": 1, "version", "busy", "machine",
+                                                "engines": {id: {version, backends}}, "device_memory_gb": {backend: GB}}
     HEAD   /v1/blobs/<sha256>               -> 200 if the worker has the file, 404 if not
     PUT    /v1/blobs/<sha256>?offset=N[&final=1]  body = the next chunk; final checks the sha256
     POST   /v1/run   {"rushes_worker": 1, "engine", "backend", "params", "req"}
@@ -452,6 +453,16 @@ def machine_label(client: Client) -> str:
     return m.strip()[:80] if isinstance(m, str) and m.strip() else "remote worker"
 
 
+def device_memory_gb(client: Client, backend: str) -> float | None:
+    """Total memory in GB of the worker's GPU for ``backend`` as its health reports it; None when the worker does not
+    say (an older worker) or does not answer."""
+    try:
+        mem = (client.health().get("device_memory_gb") or {}).get(backend)
+    except (EngineError, AttributeError):
+        return None
+    return float(mem) if isinstance(mem, (int, float)) and not isinstance(mem, bool) and mem > 0 else None
+
+
 def worker_for(
     engine: Engine,
     *,
@@ -499,6 +510,23 @@ class RemoteEngine:
             return backend in remote_backends(self.inner, self.client)
         except Exception:  # noqa: BLE001 - a probe never raises
             return False
+
+    def resolve_params(self, params: dict, backend: str) -> tuple[dict, str]:
+        """The wrapped engine's resolver. For a ``remote:<b>`` backend it chooses for the worker's GPU: the device
+        memory its health reports stands in for this machine's (`hardware.assume_device_memory`), and unknown memory
+        is the resolver's own unknown-memory choice. So ``model = "auto"`` is a concrete model before the cache key,
+        the stage record and the request exist; the worker never resolves it on its own."""
+        resolve = getattr(self.inner, "resolve_params", None)
+        if resolve is None:
+            return dict(params), ""
+        if not backend.startswith(PREFIX):
+            return resolve(params, backend)
+        from .. import hardware  # noqa: PLC0415
+
+        b = backend[len(PREFIX) :]
+        with hardware.assume_device_memory(b, device_memory_gb(self.client, b)):
+            out, why = resolve(params, b)
+        return out, (f"{machine_label(self.client)}: {why}" if why else "")
 
     def run(self, req: Any, ctx: EngineCtx) -> Any:
         if not ctx.backend.startswith(PREFIX):

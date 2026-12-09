@@ -7,12 +7,15 @@ and every stage falls back to CPU automatically when a GPU path fails at run tim
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import importlib.util
 import json
 import os
 import platform
 import re
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -479,11 +482,32 @@ def ort_device(backend: str) -> str:
     return "0"
 
 
+# backend -> GB (None = unknown) that `gpu_vram_gb` answers instead of asking this machine's tools: a remote worker's
+# device memory while an engine's resolver picks a model for that worker (`assume_device_memory`).
+_ASSUMED_VRAM: contextvars.ContextVar[dict[str, float | None] | None] = contextvars.ContextVar("rushes_vram", default=None)
+
+
+@contextlib.contextmanager
+def assume_device_memory(backend: str, gb: float | None) -> Iterator[None]:
+    """Inside the block, `gpu_vram_gb(backend)` is ``gb`` (None: unknown) instead of this machine's GPU memory, so an
+    engine resolver (``model = "auto"``) chooses for another machine's GPU, a remote worker's, from its health."""
+    cur = dict(_ASSUMED_VRAM.get() or {})
+    cur[model_backend(backend)] = gb
+    tok = _ASSUMED_VRAM.set(cur)
+    try:
+        yield
+    finally:
+        _ASSUMED_VRAM.reset(tok)
+
+
 def gpu_vram_gb(backend: str) -> float | None:
     """Total memory in GB of the GPU a model backend runs on (`ort_device`; cuda: nvidia-smi, rocm: rocm-smi); None when
     unknown (CPU, other backends, tools missing). Total, not free: free memory changes from run to run, and a model
-    choice must not. Best effort, never raises."""
+    choice must not. Best effort, never raises. Inside `assume_device_memory` it answers the assumed value."""
     b = model_backend(backend)
+    assumed = _ASSUMED_VRAM.get()
+    if assumed is not None and b in assumed:
+        return assumed[b]
     dev = ort_device(b)
     try:
         if b == "cuda" and which("nvidia-smi"):

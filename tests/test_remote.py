@@ -69,6 +69,35 @@ if "remotetest/copy" not in PORT.engines():
 ENGINE = PORT.engines()["remotetest/copy"]
 
 
+if "remotetest/auto" not in PORT.engines():
+
+    @PORT.engine(
+        "remotetest/auto",
+        licence="MIT",
+        backends=("cuda", "cpu"),
+        params={"model": {"type": "string", "enum": ["auto", "small", "big"], "default": "auto"}},
+        version="1",
+    )
+    def auto_engine(req: CopyReq, ctx: EngineCtx) -> CopyRes:
+        """Writes the model it was given: what the worker actually ran."""
+        out = ctx.scratch / "model.txt"
+        out.write_text(str(ctx.params.get("model")))
+        return CopyRes(out=out, size=0, backend=ctx.backend)
+
+    @auto_engine.resolver
+    def _auto_resolve(params: dict, backend: str) -> tuple[dict, str]:
+        from rushes import hardware
+
+        if params.get("model", "auto") != "auto":
+            return params, ""
+        mem = hardware.gpu_vram_gb(backend)
+        model = "big" if mem is not None and mem >= 12 else "small"
+        return {**params, "model": model}, f"auto: {mem} GB -> {model}"
+
+
+AUTO = PORT.engines()["remotetest/auto"]
+
+
 # ---------------------------------------------------------------------------------------------- fixtures
 class Running:
     def __init__(self, worker: Worker):
@@ -527,3 +556,54 @@ def test_unreachable_worker_is_probed_and_woken_once(ctx_factory, monkeypatch, t
         assert select("fake", ctx).backends == ("cuda", "cpu")
     assert marker.read_text().count("x") == 1
     assert time.monotonic() - t0 < 4.0
+
+
+# ---------------------------------------------------------------------------------------------- model = "auto" remotely
+def test_health_reports_device_memory(worker_factory):
+    w = worker_factory(device_memory=lambda b: 16.0 if b == "cuda" else None)
+    assert w.worker.health()["device_memory_gb"] == {"cuda": 16.0}
+
+
+@pytest.mark.parametrize(("gb", "model"), [(16.0, "big"), (8.0, "small"), (None, "small")])
+def test_remote_resolves_auto_against_the_workers_memory(worker_factory, gb, model):
+    w = worker_factory(device_memory=lambda b: gb)
+    eng = rm.RemoteEngine(AUTO, rm.Client(cfg(w.url)))
+    params, why = eng.resolve_params({"model": "auto"}, "remote:cuda")
+    assert params == {"model": model} and why
+    assert eng.resolve_params({"model": "big"}, "remote:cuda") == ({"model": "big"}, "")  # explicit always wins
+
+
+def test_birefnet_auto_on_a_remote_worker_is_a_concrete_model(worker_factory):
+    from rushes.engines import builtin_ports
+
+    builtin_ports()
+    biref = PORTS["matte"].engines()["matte/birefnet"]
+    for gb, model in ((16.0, "portrait"), (32.0, "hr-matting"), (None, "general-lite")):
+        rm.reset_clients()
+        w = worker_factory(device_memory=lambda b, gb=gb: gb)
+        params, _ = rm.RemoteEngine(biref, rm.Client(cfg(w.url))).resolve_params({"model": "auto"}, "remote:cuda")
+        assert params["model"] == model
+
+
+def test_remote_auto_is_resolved_in_the_request_record_and_keys(worker_factory, ctx_factory, monkeypatch, tmp_path, src):
+    """The worker runs the concrete model, the stage record names it (``resolved``), and the stage cache key differs
+    between workers whose memory picks different models."""
+    from rushes.pipeline import Stage, cache_key
+
+    keys = {}
+    for gb, model in ((16.0, "big"), (8.0, "small")):
+        rm.reset_clients()
+        w = worker_factory(engines=["remotetest/auto"], device_memory=lambda b, gb=gb: gb)
+        monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+        monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+        ctx = ctx_factory(**{"remotetest.engine": "remotetest/auto", "remotetest.params.model": "auto"})
+        ctx.stage = "remotetest"
+        bound = select("remotetest", ctx)
+        assert bound.backend == "remote:cuda"
+        res = bound.run(CopyReq(src=src, times=1), ctx)
+        assert res.out.read_text() == model  # what the worker ran
+        rec = ctx.state["stages"]["remotetest"]["resolved"]["remotetest/auto"]
+        assert rec["backend"] == "remote:cuda" and rec["params"]["model"] == model
+        st = Stage("remotetest", lambda c: None, ["remotetest"], [], [], "", module="rushes.pipeline", engine="remotetest")
+        keys[gb] = cache_key(ctx, st)
+    assert keys[16.0] != keys[8.0]

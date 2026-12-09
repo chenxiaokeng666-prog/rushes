@@ -77,7 +77,8 @@ Two profile keys control the worker per profile; the URL and the token stay in t
 | `--root` | `<user cache>/rushes/worker` | Work folder: `blobs/` (inputs by sha256) and `jobs/` (one folder per job, deleted after the client fetches the result, or after an hour). |
 
 `GET /v1/health` includes `machine`, the GPU's name when `nvidia-smi` can read it; `rushes bench` uses it to label
-`remote:<backend>` rows (never a host name or address).
+`remote:<backend>` rows (never a host name or address). It also includes `device_memory_gb`, the total memory of the
+GPU per backend it offers (`null` when unknown), which the client uses to resolve `"auto"` parameters (below).
 
 `GET /v1/ping` needs no token and returns `{"ok": true}`: use it for supervisor health checks.
 
@@ -86,6 +87,12 @@ Two profile keys control the worker per profile; the URL and the token stay in t
 - **Same engine, same version.** The worker runs Rushes' own in-process engine. The client checks the engine id and
   its version (part of the cache fingerprint) against the worker's `/v1/health` before it sends anything. A different
   version is treated as "not offered".
+- **`"auto"` is resolved by the client, for the worker's GPU.** An engine parameter such as `matte.params.model =
+  "auto"` becomes a concrete value before the request is sent: the engine's own rule is applied to the device memory
+  the worker reports in `/v1/health` (BiRefNet: 10 GB or more picks `portrait`, 24 GB or more `hr-matting`). The
+  concrete value is what the worker runs, what the cache keys hold and what `state.json` records under `resolved`, so
+  two workers with different GPUs never share a cache entry. A worker that does not report its memory (an older
+  version) gets the engine's unknown-memory choice (BiRefNet: `general-lite`); update it, or name the model.
 - **Inputs once.** Files in a request are uploaded in chunks under their sha256 and reused by later requests, so a
   long rush is sent once even when it is processed in many ranges.
 - **Results as files.** The worker returns the result with file references, the client downloads them into the
