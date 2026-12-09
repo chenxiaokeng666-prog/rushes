@@ -5,7 +5,8 @@
 ## What it does
 
 Blurs the background behind the person on camera the way a fast lens would, after the recording: the subject stays
-exactly as it was, the room behind goes soft. It needs the subject matte (`matte.enabled = true`) and writes the
+exactly as it was, the room behind goes soft. It needs the subject matte (`matte.enabled = true`; `bokeh.enabled = true` without it is a profile error) and
+writes the
 **mezzanine** (it is the last pixel stage), on top of skin's retouch when skin is on.
 
 Blurring a frame that still holds the person smears their colours into the background around them (the glow around
@@ -42,7 +43,9 @@ every webcam blur) and leaves the old background in the hair as a rim. Bokeh avo
 
 Pass-through with a recorded reason, never a failure: no matte (matte off, a matte of a separate camera rush, or a
 piece the matte skipped: no face, outside the rush), a piece outside the rush. A passed-through piece that skin
-retouched is delivered as skin's file, so the retouch is never lost.
+retouched is delivered as skin's file, so the retouch is never lost. When no piece at all was blurred, qa lists a notice
+(`bokeh: enabled but no piece was blurred (<reasons>)`) in `qa.json` `notices`: the master has no bokeh although it
+was asked for.
 
 ## Tools
 

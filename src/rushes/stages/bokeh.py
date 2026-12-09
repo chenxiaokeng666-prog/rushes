@@ -348,6 +348,18 @@ def _subject_changed(
 
 
 # ------------------------------------------------------------------------------------------------- gates
+def notices(doc: dict) -> list[str]:
+    """What qa reports from ``bokeh.json`` as notices (never a failure): the stage is on but blurred no piece, so
+    the master has none of the effect asked for (`bokeh_gates` has nothing to check then)."""
+    if doc.get("reason") == "bokeh.enabled = false":
+        return []
+    pieces = doc.get("pieces") or {}
+    if any(not p.get("skipped") for p in pieces.values()):
+        return []
+    why = doc.get("reason") or "; ".join(dict.fromkeys(str(p["skipped"]) for p in pieces.values())) or "no kept piece"
+    return [f"bokeh: enabled but no piece was blurred ({why})"]
+
+
 def bokeh_gates(doc: dict) -> tuple[dict[str, bool], dict]:
     """qa gates on ``bokeh.json`` for every blurred piece: ``bokeh_halo`` (halo score at most `HALO_MARGIN` over the
     source's on the same alpha; passes where nothing was measurable), ``bokeh_halo_p90`` (its 90th percentile at most

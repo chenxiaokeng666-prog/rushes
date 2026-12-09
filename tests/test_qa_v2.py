@@ -1,6 +1,7 @@
 """qa v0.2: picture-layer gates through the stages' own gate functions, overlay gates, VMAF when available, the
 bumper-aware audio offset, the engines/plugins/licences block, and the `rushes review` pack."""
 
+import importlib
 import json
 import sys
 import types
@@ -314,3 +315,23 @@ def test_qa_inputs_include_words_and_voice_when_present(ctx_factory):
     ctx.w("voice_edit.wav").write_bytes(b"RIFF")
     paths = st.input_paths(ctx)
     assert ctx.w("words_out.json") in paths and ctx.w("voice_edit.wav") in paths
+
+
+@pytest.mark.parametrize("stage", ["skin", "bokeh"])
+def test_enabled_pixel_stage_that_changed_nothing_is_a_qa_notice(ctx_factory, stage):
+    """An enabled skin or bokeh stage that processed 0 pieces has no gates; qa must still say so (a notice)."""
+    from rushes.stages import qa as qa_mod
+
+    mod = importlib.import_module(f"rushes.stages.{stage}")
+    idle = {"rush": "main.mkv", "reason": None, "pieces": {"0000": {"frames": 30, "src": [0, 30], "skipped": "no face"}}}
+    (n,) = mod.notices(idle)
+    assert n.startswith(f"{stage}: enabled but no piece") and "no face" in n
+    assert mod.notices({"rush": None, "reason": f"{stage}.enabled = false", "pieces": {}}) == []
+    assert mod.notices({"rush": "main.mkv", "reason": None, "pieces": {"0000": {"frames": 30}}}) == []
+
+    ctx = ctx_factory()
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    write_artifact(ctx.w(f"{stage}.json"), stage, idle)
+    r = qa_mod.QARun(ctx=ctx, Q={}, master=Path("unused.mp4"), probe={})
+    qa_mod.notice_family(r)
+    assert any(x.startswith(f"{stage}: enabled but no piece") for x in r.notices)

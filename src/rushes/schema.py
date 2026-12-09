@@ -281,7 +281,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         "enabled": (
             B,
             "Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge "
-            "decontamination; the subject's pixels are never changed). Needs matte.enabled; writes the mezzanine (over "
+            "decontamination; the subject's pixels are never changed). Needs matte.enabled (on without it is a profile "
+            "error); writes the mezzanine (over "
             "skin's retouch when skin is on). Depth comes from depth.engine (flat by default).",
             {},
         ),

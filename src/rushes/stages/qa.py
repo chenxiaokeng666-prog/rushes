@@ -15,7 +15,8 @@ family function there, or, for a picture-layer stage with its own ``<stage>_gate
   ``info.redactions``, masked), caption lint, content lint on the captions.
 - ``picture_layer_gates``: each picture stage's own gate function on its artifact when that stage ran (matte, skin,
   bokeh); never re-implemented here.
-- ``notice_family``: notices a stage reports (camoverlay), listed under ``notices``, never a failure.
+- ``notice_family``: notices a stage reports (camoverlay; skin and bokeh when on but nothing was processed), listed
+  under ``notices``, never a failure.
 - ``overlay_gates``: no overlay over a burned caption, no two overlays over each other at the same time, every overlay
   inside the frame's safe zone (``qa.overlay_margin``, plus the UI bands of vertical platforms).
 - ``vmaf_gates``: VMAF of the master against the mezzanine, only when ffmpeg has libvmaf; otherwise recorded as not
@@ -280,7 +281,12 @@ def picture_layer_family(r: QARun) -> None:
 # ------------------------------------------------------------------------------------------------ notices
 
 # Stages that report notices (never failures) from their artifact: ``<module>.<fn>(doc) -> list[str]``.
-NOTICE_SOURCES: list[StageGates] = [StageGates("camoverlay", "rushes.stages.camoverlay", "notices")]
+# skin and bokeh: on but nothing processed (their gates then have nothing to check, so say it here).
+NOTICE_SOURCES: list[StageGates] = [
+    StageGates("camoverlay", "rushes.stages.camoverlay", "notices"),
+    StageGates("skin", "rushes.stages.skin", "notices"),
+    StageGates("bokeh", "rushes.stages.bokeh", "notices"),
+]
 
 
 def notice_family(r: QARun) -> None:
@@ -580,7 +586,7 @@ def _stage_extras(r: QARun) -> dict[str, list[dict]]:
 
 def _idle_stages(r: QARun) -> set[str]:
     """Stages that ran but did nothing: their artifact gives a reason and lists no piece or cue (disabled)."""
-    names = [e.artifact for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)] + ["graphics"]
+    names = list(dict.fromkeys(e.artifact for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES))) + ["graphics"]
     idle = set()
     for n in names:
         p = r.ctx.w(f"{n}.json")
@@ -637,7 +643,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
     fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json"]
-    fixed += [f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)]
+    fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     present = [p for f in ("work/words_out.json", "work/voice_edit.wav") if (p := ctx.outdir / f).exists()]
     return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
 

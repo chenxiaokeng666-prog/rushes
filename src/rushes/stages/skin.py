@@ -568,6 +568,18 @@ def _segment(segmenter, frame: np.ndarray, pts: np.ndarray, prev: np.ndarray | N
 
 
 # ------------------------------------------------------------------------------------------------- gates
+def notices(doc: dict) -> list[str]:
+    """What qa reports from ``skin.json`` as notices (never a failure): the stage is on but retouched no piece, so
+    the master has none of the effect asked for (`skin_gates` has nothing to check then)."""
+    if doc.get("reason") == "skin.enabled = false":
+        return []
+    pieces = doc.get("pieces") or {}
+    if any(not p.get("skipped") for p in pieces.values()):
+        return []
+    why = doc.get("reason") or "; ".join(dict.fromkeys(str(p["skipped"]) for p in pieces.values())) or "no kept piece"
+    return [f"skin: enabled but no piece was retouched ({why})"]
+
+
 def skin_gates(doc: dict) -> tuple[dict[str, bool], dict]:
     """qa gates on ``skin.json``: every retouched piece within ``CHANGE_MAX`` (stated at the default strength, scaled
     by strength / DEFAULT_STRENGTH above it), ``TEXTURE_MIN`` and ``SHIMMER_MAX`` (absolute), and its written file

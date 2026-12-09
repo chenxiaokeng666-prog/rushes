@@ -45,7 +45,8 @@ All radii are shares of the measured face width, so a 720p proxy, a 1080p camera
 
 Pass-through with a recorded reason, never a failure: a piece outside the rush (as matte), a piece where the analyze
 face track has no face at any sample (a screen-only piece, the camera pointed away), and a piece where the landmarker
-finds no face on any frame. Frames without a face inside a retouched piece are copied unchanged.
+finds no face on any frame. Frames without a face inside a retouched piece are copied unchanged. When no piece at all was
+retouched, qa lists a notice (`skin: enabled but no piece was retouched (<reasons>)`) in `qa.json` `notices`.
 
 When skin is the last enabled pixel-changing stage (bokeh off) it writes the **mezzanine** through
 `rushes.mezzanine.write_piece` / `skip_piece` / `write_manifest` (`work/mezz.json`); with bokeh on, bokeh reads

@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Skin and bokeh: `bokeh.enabled = true` without `matte.enabled = true` is now a profile error (it passed every piece through); an enabled skin or bokeh stage that processed no piece is reported by qa as a notice (`NOTICE_SOURCES`), since its gates then have nothing to check.
 - Redaction: render and shorts place blur boxes on the source frame as ffmpeg decodes it (after its automatic rotation, like the OCR stills; `redact.frame_size`), not ingest's stored width and height, so boxes land right on rotated phone footage.
 - Scan: an on-screen OCR hit is blurred until the neighbouring samples (3 s either side, was 1.5 s), so text that appears or goes away between two samples is still covered; the scan stage page states the limit for moving or scrolling text.
 - Bench: with a remote worker configured (`RUSHES_REMOTE_URL`, `hardware.remote` not `off`, `--no-remote` to ignore it) `rushes bench` adds one `remote:<backend>` row per backend the worker offers for the engine, run through `RemoteEngine` like `rushes run` (upload, inference and download included; peak RSS is the client's), labelled with the machine the worker's health reports (new `machine` field, the GPU name; never a host name), held to the discrete-GPU budget; `--backend remote:cuda` selects only it. Measured: BiRefNet portrait, 300 frames of 1080p, RTX 5080 over the LAN, 2.09 fps, RTF 14.4 against 1.5 (not met).
