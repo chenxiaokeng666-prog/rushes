@@ -129,11 +129,22 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None) -> BoundEngine:
     choice = ctx.p(f"{family}.engine", "auto") or "auto"
     accel = ctx.p("hardware.accel", "auto") or "auto"
     eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
-    from .remote import wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
+    from .remote import policy_from, wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
 
     remote = remote or ctx.p("hardware.remote", "auto") or "auto"
-    eng, backends = wrap(eng, backends, accel, remote=remote, families=ctx.p("hardware.remote_families") or None)
+    notices: list[dict] = []
+    eng, backends = wrap(
+        eng,
+        backends,
+        accel,
+        remote=remote,
+        families=ctx.p("hardware.remote_families") or None,
+        policy=policy_from(ctx.p),  # hardware.remote_busy: never part of a stage key (the result does not depend on it)
+        notify=lambda s: ctx.events.progress(message=s),
+        notices=notices,
+    )
     bound = BoundEngine(eng, backends)
+    bound.notices = notices
     check_params(port, bound, ctx)
     return bound
 
