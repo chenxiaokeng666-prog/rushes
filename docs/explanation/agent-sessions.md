@@ -13,7 +13,7 @@ and for a future desktop app that hosts the agent session (design note: `docs/de
 ## The tools are the CLI
 
 Every tool is exactly one `rushes ... --json` command line, run as a child process; the tool returns that command's
-JSON envelope unchanged. There is no tool logic of its own.
+JSON envelope unchanged. There is no tool logic of its own beyond the checks below.
 
 | Tool | Command line |
 |---|---|
@@ -24,22 +24,43 @@ JSON envelope unchanged. There is no tool logic of its own.
 | `rushes_status` | `rushes status <take> ... --json` |
 | `rushes_profile_show` | `rushes profile show <name> ... --json` |
 | `rushes_profile_validate` | `rushes profile validate <name> ... --json` |
-| `rushes_qa_result` | `rushes qa <take> ... --json` (reads `out/qa.json`) |
+| `rushes_qa_result` | `rushes qa <take> ... --json` (reads `out/qa.json`; `current` is false when qa did not run after the latest render) |
 | `rushes_review_pack` | `rushes review <take> [--frames N] ... --json` |
 
 `rushes mcp --list --json` prints the table with each tool's input schema, without starting a server. Feedback tools
 join when the review loop's feedback command (R3) exists.
 
+## What an agent may pass
+
+An agent's arguments can come from text it read (a transcript, an earlier tool result), so the tools treat them as
+untrusted and are narrower than the CLI. Every refusal is a `usage` envelope, and nothing starts before the checks pass.
+
+- **`set` is an allowlist** (`AGENT_SET_KEYS` in `rushes/agent/tools.py`): creative and quality keys only, such as cut
+  timing, captions, retakes, chapters, picture layout, audio levels and the voice chain, matte, skin and bokeh, camera
+  overlay, graphics options, render size, shorts, thumbnail count and text, and the title and tags. Never `llm.*`
+  (an endpoint plus `api_key_env` would send a credential anywhere), `hardware.*`, `publish.*`, `plugins.*`,
+  `cache.*`, `ingest.*`, the safety gates (`scan.*`, `qa.*`, `lint.*`, `stages.skip`), or any key whose value is a
+  path, URL, glob, template name, raw ffmpeg argument or environment variable name. A test checks every allowed key
+  against the schema. Anything else belongs in a profile the user writes.
+- **Paths are confined** to the session folder (`rushes mcp --root`, which the adapters set to the session's working
+  folder). `take`, `out`, profile files and `profile_path` folders are resolved, symlinks included, and refused when
+  they land outside it (`..`, absolute paths elsewhere, a symlink out). A profile or hardware preset is either a bare
+  name on the normal profile search path (built-in or the user's own profiles) or a `.toml` file inside the folder.
+- **Processes are bounded.** Each tool child runs in its own process group with a timeout
+  (`RUSHES_AGENT_TOOL_TIMEOUT` seconds, default 7200). On timeout, on a cancelled call or when the server exits, the
+  group gets SIGTERM, then SIGKILL after a 10 s grace period, so ffmpeg and other grandchildren go too. Tool children
+  write their logs to the MCP server's stderr, which the agent program keeps in its own log.
+
 Why a child process per call: **parity**. An agent session and a headless run take the same code path, so they write
 the same files; a test drives the sample take through the MCP tools with the fake adapter and compares every file in
 the run folder with a headless `rushes run --json` of the same take (byte for byte, after replacing the absolute run
 folder in JSON/text files, the clock fields in `state.json` (run times and each file's size and mtime record), and
-the write time libsndfile puts in a float WAV's `PEAK` chunk; two headless runs differ in exactly those places too). It also keeps the MCP stdio channel
-clean: nothing a stage or ffmpeg prints can reach it.
+the write time libsndfile puts in a float WAV's `PEAK` chunk; two headless runs differ in exactly those places too).
+It also keeps the MCP stdio channel clean: nothing a stage or ffmpeg prints can reach it.
 
 ## The agent port
 
-`rushes.agent` defines the port: `AgentSession` (prompt, working folder, turn limit, model), `AgentEvent` (`init`,
+`rushes.agent` defines the port: `AgentSession` (prompt, working folder, turn limit, model, overall timeout), `AgentEvent` (`init`,
 `text`, `tool_use`, `tool_result`, `result`, `error`, `other`) and `AgentResult`. Adapters are imported only when
 selected, with `rushes agent --adapter NAME` or the `RUSHES_AGENT` variable:
 
@@ -64,16 +85,27 @@ the help):
 
 ```sh
 claude -p --output-format stream-json --verbose \
-  --mcp-config '{"mcpServers": {"rushes": {"type": "stdio", "command": "<python>", "args": ["-m", "rushes", "mcp"]}}}' \
-  --strict-mcp-config --tools "" --allowedTools mcp__rushes --max-turns 8 --no-session-persistence
+  --mcp-config '{"mcpServers": {"rushes": {"type": "stdio", "command": "<python>",
+                 "args": ["-m", "rushes", "mcp", "--root", "<session folder>"]}}}' \
+  --strict-mcp-config --setting-sources user --tools "" --allowedTools mcp__rushes \
+  --max-turns 8 --no-session-persistence
 ```
 
-with the prompt on stdin. `--strict-mcp-config` ignores your other MCP servers, `--tools ""` removes the built-in
-tools (no shell, no file edits), and `--allowedTools mcp__rushes` lets the Rushes tools run without a permission
-prompt. So the session can only do what the Rushes CLI does. Each stream-json line becomes an `AgentEvent`.
+with the prompt on stdin, in its own process group, stopped (SIGTERM, then SIGKILL) after `rushes agent --timeout`
+seconds (default 3600).
+
+- `--strict-mcp-config` ignores your other MCP servers.
+- `--setting-sources user` loads only your user-level settings: project and local settings (a `.claude/` folder or
+  settings file inside a take folder someone sent you) never load.
+- `--tools ""` removes the built-in tools: no shell, no file reads or edits, no web fetch.
+- `--allowedTools mcp__rushes` lets the Rushes tools run without a permission prompt.
+
+This narrows what the model can do to the Rushes tools, but **it is not a sandbox**: your own user-level settings
+still apply, including your user-level hooks (they run with your rights, as in any `claude` session you start) and
+your user-level memory file. Each stream-json line becomes an `AgentEvent`.
 
 To use the tools from an interactive Claude Code session instead, add the server yourself:
-`claude mcp add rushes -- python -m rushes mcp`.
+`claude mcp add rushes -- python -m rushes mcp --root <session folder>`.
 
 ## Credentials and subscriptions
 
@@ -81,10 +113,16 @@ To use the tools from an interactive Claude Code session instead, add the server
   starts it with the environment it inherited, untouched, and passes nothing extra.
 - Rushes never shares a subscription: `rushes mcp` speaks only stdio to the one agent process that started it; it
   opens no port and there is no hosted or shared session.
-- A test enforces the first rule: with planted credential files in a fake home folder and credential variables in the
-  environment, a fake-adapter session and a Claude Code adapter run (a stand-in `claude`) run under a Python audit
-  hook in every Rushes process (the agent command, the MCP server and each tool's `rushes` child). No credential file
-  is opened and no credential variable is read. A static check keeps credential names out of `rushes.agent`.
+- A test enforces the first rule. A fake home folder holds planted credential files and the environment carries
+  credential variables. Three sessions then run under a Python audit hook in every Rushes process (the agent command,
+  the MCP server and each tool's `rushes` child):
+  - a fake-adapter session through every read tool;
+  - the Claude Code adapter with a stand-in `claude` that starts `rushes mcp` itself, from the `--mcp-config` it was
+    given and with its full environment, and makes a tool call;
+  - the `llm.*` exfiltration attack through `set`, which is refused before any child starts.
+
+  No credential file is opened and no credential variable is read. A static check keeps credential names out of
+  `rushes.agent`.
 
 ## Open item before any public release
 
@@ -96,5 +134,5 @@ consumer subscription.
 ## Limits of the spike
 
 - One-shot sessions only (`claude -p`); a multi-turn session inside an app (stream-json input) is D2's question.
-- Tool calls block until the command finishes; progress events (D1) are not forwarded yet.
+- Tool calls block until the command finishes (or its timeout); progress events (D1) are not forwarded yet.
 - No review-loop feedback tool yet (R3).
