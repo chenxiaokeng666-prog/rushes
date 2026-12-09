@@ -60,7 +60,7 @@ from ..util import log
 from .matte import _coverage, _has_face, rush_frames
 
 DIR = "skin"
-ALGO = "skin/2"  # bump when the retouch or the mask changes the pixels (range cache key)
+ALGO = "skin/4"  # bump when the retouch or the mask changes the pixels (range cache key)
 LANDMARKER_MODEL = "mediapipe-face-landmarker"
 SEGMENTER_MODEL = "mediapipe-selfie-multiclass"
 _SHA = {LANDMARKER_MODEL: "64184e229b26", SEGMENTER_MODEL: "c6748b1253a9"}
@@ -75,6 +75,9 @@ SEG_SCALE = 4  # the frame-wide segment map is kept at 1/4 of the frame size
 # strength: the change grows linearly with the strength, so above the default that limit scales by
 # strength / DEFAULT_STRENGTH. Texture, shimmer and outside are absolute at every strength.
 DEFAULT_STRENGTH = 0.5
+# skin.strength's schema maximum: with the motion-compensated shimmer measure, the NASA interview (30 frames of
+# speech with head motion) gives 0.221/255 at 0.8, 0.249/255 at 0.9 and 0.276/255 at 1.0; 0.8 keeps a margin.
+STRENGTH_MAX = 0.8
 CHANGE_MAX = 1.0 / 255  # mean change inside skin
 TEXTURE_MIN = 0.98  # Laplacian variance in skin kept, against the source
 SHIMMER_MAX = 0.25 / 255  # mean frame-to-frame change of the retouch layer inside skin
@@ -375,8 +378,39 @@ def _outside_changed(written: Path, rush: Path, s0: int, frames: int, fps: float
 
 
 # ------------------------------------------------------------------------------------------------- one piece
+# Landmarks that move with the head, not with speech or expression: eye corners, nose bridge and tip, forehead,
+# temples and cheekbones (no lips, no jaw). The shimmer meter fits the frame-to-frame motion on these.
+STABLE = [33, 133, 362, 263, 6, 168, 197, 195, 5, 4, 10, 151, 9, 127, 356, 234, 454, 93, 323, 116, 345]
+
+
+def _affine(src_pts: np.ndarray, dst_pts: np.ndarray) -> np.ndarray:
+    """(3, 2) least-squares affine map with ``[dst, 1] @ A ~= src`` (current frame -> previous frame coordinates)."""
+    idx = [i for i in STABLE if i < len(src_pts)]
+    d = np.c_[np.asarray(dst_pts, np.float64)[idx, :2], np.ones(len(idx))]
+    return np.linalg.lstsq(d, np.asarray(src_pts, np.float64)[idx, :2], rcond=None)[0]
+
+
+def warp_prev(prev: np.ndarray, pbox, prev_pts: np.ndarray, box, pts: np.ndarray) -> np.ndarray:  # noqa: ANN001
+    """The previous frame's change layer (over ``pbox``) warped onto this frame's ``box`` by the face's motion: an
+    affine fit on the stable landmarks, sampled bilinearly (0 where the previous layer has no data)."""
+    x0, y0, x1, y1 = box
+    px0, py0 = pbox[0], pbox[1]
+    A = _affine(prev_pts, pts)
+    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float64)
+    sx = xx * A[0, 0] + yy * A[1, 0] + A[2, 0] - px0
+    sy = xx * A[0, 1] + yy * A[1, 1] + A[2, 1] - py0
+    out = np.empty((y1 - y0, x1 - x0, prev.shape[2]), np.float32)
+    for c in range(prev.shape[2]):
+        out[..., c] = ndi.map_coordinates(prev[..., c], [sy, sx], order=1, mode="constant", cval=0.0)
+    return out
+
+
 class _Meter:
-    """Running sums for the gate measurements of one piece (the outside check runs on the written file)."""
+    """Running sums for the gate measurements of one piece (the outside check runs on the written file).
+
+    Shimmer is temporal instability of the retouch relative to the face: the previous frame's change layer is warped
+    to this frame by the face's motion (`warp_prev`) before the difference is taken. The fixed-position difference is
+    kept as ``shimmer_static`` (informational: it also counts the layer simply moving with the face)."""
 
     def __init__(self, full: float):
         self.full = full
@@ -385,10 +419,11 @@ class _Meter:
         self.var_in = 0.0
         self.var_out = 0.0
         self.shim = 0.0
+        self.shim_static = 0.0
         self.n_shim = 0
-        self.prev: tuple[np.ndarray, tuple[int, int, int, int]] | None = None
+        self.prev: tuple[np.ndarray, tuple[int, int, int, int], np.ndarray] | None = None
 
-    def add(self, src: np.ndarray, out: np.ndarray, mask: np.ndarray, layer: np.ndarray | None, box) -> None:  # noqa: ANN001
+    def add(self, src: np.ndarray, out: np.ndarray, mask: np.ndarray, layer: np.ndarray | None, box, pts=None) -> None:  # noqa: ANN001
         if layer is None:
             self.prev = None
             return
@@ -406,15 +441,18 @@ class _Meter:
         self.var_in += float(la[skin].var()) * ns
         self.var_out += float(lb[skin].var()) * ns
         if self.prev is not None:
-            pl, (px0, py0, px1, py1) = self.prev
+            pl, pbox, ppts = self.prev
+            px0, py0, px1, py1 = pbox
             ix0, iy0, ix1, iy1 = max(x0, px0), max(y0, py0), min(x1, px1), min(y1, py1)
             here = np.zeros_like(layer)  # the previous layer placed in this frame's box (0 where it had none)
             if ix1 > ix0 and iy1 > iy0:
                 here[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = pl[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0]
-            d = np.abs(layer - here)[skin]
-            self.shim += float(d.sum()) / (3 * self.full)
+            static = float(np.abs(layer - here)[skin].sum()) / (3 * self.full)
+            moved = warp_prev(pl, pbox, ppts, box, pts) if pts is not None and ppts is not None else here
+            self.shim += float(np.abs(layer - moved)[skin].sum()) / (3 * self.full)
+            self.shim_static += static
             self.n_shim += ns
-        self.prev = (layer, box)
+        self.prev = (layer, box, None if pts is None else np.asarray(pts, np.float32))
 
     def result(self) -> dict:
         r = lambda v: round(float(v), 7)  # noqa: E731
@@ -422,16 +460,17 @@ class _Meter:
             "change_mean": r(self.change / self.n_skin) if self.n_skin else 0.0,
             "texture": round(self.var_out / self.var_in, 5) if self.var_in > 0 else 1.0,
             "shimmer": r(self.shim / self.n_shim) if self.n_shim else 0.0,
+            "shimmer_static": r(self.shim_static / self.n_shim) if self.n_shim else 0.0,
         }
 
 
 def _moved(state: Carry | None, pts: np.ndarray, pts_prev: np.ndarray | None) -> Carry | None:
-    """The previous frame's carry state with its box moved by the face's whole-pixel motion."""
+    """The previous frame's carry state resampled into this frame's coordinates (over the same box) by the face's
+    motion: the sub-pixel affine fit on the stable landmarks that the shimmer meter uses (`warp_prev`)."""
     if state is None or pts_prev is None:
         return None
-    dx, dy = (int(v) for v in np.rint(pts.mean(0) - pts_prev.mean(0)))
-    d, (x0, y0, x1, y1) = state
-    return d, (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+    d, box = state
+    return warp_prev(d, box, pts_prev, box, pts), box
 
 
 def _retouch_piece(rush: Path, s0: int, frames: int, fps: float, dst: Path, models, params: dict, fmt: dict) -> dict:  # noqa: ANN001
@@ -476,7 +515,7 @@ def _retouch_piece(rush: Path, s0: int, frames: int, fps: float, dst: Path, mode
                         frame, mask, fw, params["strength"], params["redness"], prev=_moved(state, pts, pts_prev), carry=CARRY
                     )
                     pts_prev = pts
-                    meter.add(frame, out, mask, layer, box)
+                    meter.add(frame, out, mask, layer, box, pts)
                     if layer is not None:
                         planes, keep = splice(yuv, layer, box, mask, colour, ypix, full)
                     faces += 1
@@ -552,6 +591,7 @@ def skin_gates(doc: dict) -> tuple[dict[str, bool], dict]:
             "worst_change_mean": max(p["change_mean"] for p in done.values()),
             "worst_texture": min(p["texture"] for p in done.values()),
             "worst_shimmer": max(p["shimmer"] for p in done.values()),
+            "worst_shimmer_static": max(p.get("shimmer_static", 0.0) for p in done.values()),  # informational
             "limits": {"change_mean": CHANGE_MAX * scale, "texture": TEXTURE_MIN, "shimmer": SHIMMER_MAX},
             "failing": failing,
         }

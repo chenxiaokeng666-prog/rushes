@@ -31,9 +31,10 @@ grid render cuts on (as [matte](matte.md)):
 6. **Redness**: in CIE Lab, a* is pulled toward the *local* skin mean (sigma 14 % of the face width) only where it is
    redder, by `skin.redness` of the excess; a spot that is red and darker is lifted by half its deficit. The face's
    overall colour never moves.
-7. **Carry**: the tone and redness changes are blended 50/50 with the previous frame's, moved by the face's motion
-   (reset when the face jumps or is lost). The guided filter answers to the camera's grain frame by frame; without
-   this the evening flickers slightly at strength 1.0.
+7. **Carry**: the tone and redness changes are blended 50/50 with the previous frame's, warped by the face's motion
+   (an affine fit on stable landmarks: eye corners, nose, forehead, temples, cheekbones; bilinear) and reset when the
+   face jumps or is lost. The guided filter answers to the camera's grain frame by frame; without
+   this the evening flickers slightly at high strength.
 8. `change = strength x (tone mask x d_tone + red mask x d_red)`; zero wherever the mask is 0.
 9. **Splice in YUV**: the same frames are decoded as YUV planes (same conform, no matrix step); the change goes
    through the matrix (YUV is linear in the gamma-encoded RGB) and is added to them, with chroma averaged per cell.
@@ -67,7 +68,7 @@ Every open retouch model found is generative (GFPGAN, CodeFormer), so none is us
 | Key | Default | Meaning |
 |---|---|---|
 | `skin.enabled` | `false` | Run the stage. |
-| `skin.strength` | `0.5` | Blend of the retouch: 0 untouched, 0.5 faint, 1.0 light. |
+| `skin.strength` | `0.5` | Blend of the retouch: 0 untouched, 0.5 faint, at most 0.8 (see Gates). |
 | `skin.redness` | `0.7` | Share of a red spot's excess a* removed at full strength. |
 | `skin.protect_beard` | `false` | Keep the jaw, chin and moustache region out of tone evening. |
 | `stages.skip`, `bokeh.enabled` | | Whether skin writes the mezzanine. |
@@ -81,7 +82,9 @@ Every open retouch model found is generative (GFPGAN, CodeFormer), so none is us
 - `work/skin.json` (`rushes.skin/1`): per piece the frames, rush range, frames with a face and four measurements in
   full-scale units (1/255 = one 8-bit level): `change_mean` (mean absolute change over skin, mask >= 0.5), `texture`
   (Laplacian variance of the luma in skin, retouched over source), `shimmer` (mean frame-to-frame change of the
-  unrounded change layer over skin) and `outside_changed` (samples of the written piece, decoded, that differ from
+  unrounded change layer over skin, motion-compensated: the previous frame's layer is warped onto this frame by the
+  same landmark affine fit, so a retouch that simply moves with the face does not count), `shimmer_static` (the same
+  difference at fixed image positions; informational, not gated) and `outside_changed` (samples of the written piece, decoded, that differ from
   the source decode outside the grown mask; `null` with a lossy mezzanine codec such as ProRes, which cannot be
   compared byte for byte); or `skipped` with the reason.
 - With skin as the writer: `work/mezz/<piece>.mkv` and `work/mezz.json`.
@@ -91,6 +94,10 @@ Every open retouch model found is generative (GFPGAN, CodeFormer), so none is us
 `skin_change_mean` (<= 1.0/255), `skin_texture` (>= 0.98), `skin_shimmer` (<= 0.25/255), `skin_outside` (0 samples).
 DESIGN 10.7 states the change limit at the default strength; the change grows linearly with the strength, so above
 0.5 that limit scales by strength / 0.5. Texture, shimmer and outside are absolute at every strength.
+
+`skin.strength` is capped at 0.8 because of the shimmer limit. On the NASA GISS interview (30 frames of speech with
+head motion, face about 200 px wide), compensated shimmer is 0.138/255 at 0.5, 0.221/255 at 0.8, 0.249/255 at 0.9
+(no margin) and 0.276/255 at 1.0. The fixed-position numbers are 0.198, 0.317, 0.357 and 0.396.
 
 ## Speed
 

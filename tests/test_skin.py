@@ -515,3 +515,64 @@ def test_second_run_serves_every_piece_from_the_range_cache(ctx_factory, tmp_pat
     assert FakeLandmarker.calls == calls
     assert read_artifact(ctx.w("skin.json"), "skin")["pieces"] == first
     assert (ctx.w("skin") / "0000.mkv").exists() and not (ctx.w("skin") / "0001.mkv").exists()
+
+
+# ------------------------------------------------------------------------------------------------- shimmer meter
+def _smooth_layer(seed: int = 3, amp: float = 8.0) -> np.ndarray:
+    """A face-attached change layer: smooth, a few levels, like the evening's (frame units, 3 channels)."""
+    from scipy import ndimage as ndi
+
+    rng = np.random.default_rng(seed)
+    f = ndi.gaussian_filter(rng.normal(0, 1, (SIZE, SIZE, 3)), (6, 6, 0))
+    return (amp * f / np.abs(f).max()).astype(np.float32)
+
+
+def _meter_run(shifts: list[tuple[float, float]], flicker: float = 0.0) -> dict:
+    """The skin meter on frames whose change layer moves with the face by ``shifts`` (sub-pixel), plus optional
+    per-frame random flicker of ``flicker`` levels (real temporal instability)."""
+    from scipy import ndimage as ndi
+
+    from rushes.stages.skin import _Meter
+
+    base, lm = _smooth_layer(), _landmarks()
+    mask = np.zeros((SIZE, SIZE, 2), np.float32)
+    mask[40:200, 50:190] = 1
+    rng = np.random.default_rng(7)
+    meter = _Meter(255.0)
+    frame = np.full((SIZE, SIZE, 3), 128, np.uint8)
+    for dx, dy in shifts:
+        layer = ndi.shift(base, (dy, dx, 0), order=1, mode="nearest")
+        if flicker:
+            layer = layer + rng.normal(0, flicker, layer.shape).astype(np.float32)
+        meter.add(frame, frame, mask, layer, (0, 0, SIZE, SIZE), lm + np.float32([dx, dy]))
+    return meter.result()
+
+
+def test_shimmer_is_measured_motion_compensated():
+    """A change layer that only moves with the face (sub-pixel steps) is stable: compensated shimmer well under the
+    limit, while the fixed-position number (kept as ``shimmer_static``) is not."""
+    shifts = [(1.37 * i, 0.61 * i) for i in range(8)]
+    r = _meter_run(shifts)
+    assert r["shimmer"] < 0.25 / 255 / 4
+    assert r["shimmer_static"] > 0.25 / 255
+
+
+def test_real_flicker_still_fails_the_compensated_gate():
+    from rushes.stages.skin import skin_gates
+
+    shifts = [(1.37 * i, 0.61 * i) for i in range(8)]
+    r = _meter_run(shifts, flicker=0.6)
+    assert r["shimmer"] > 0.25 / 255
+    ok = {"frames": 8, "face_frames": 8, "change_mean": 0.002, "texture": 1.0, "outside_changed": 0}
+    g, info = skin_gates({"pieces": {"0000": ok | r}})
+    assert not g["skin_shimmer"] and info["skin"]["worst_shimmer_static"] == r["shimmer_static"]
+
+
+def test_strength_is_capped_where_the_shimmer_gate_holds():
+    """skin.strength stops at 0.8: on the NASA interview, compensated shimmer is 0.221/255 at 0.8, 0.249/255 at 0.9
+    (no margin) and 0.276/255 at 1.0, against the absolute 0.25/255 limit."""
+    from rushes.schema import json_schema
+    from rushes.stages.skin import STRENGTH_MAX
+
+    props = json_schema()["properties"]["skin"]["properties"]["strength"]
+    assert STRENGTH_MAX == 0.8 and props["maximum"] == STRENGTH_MAX

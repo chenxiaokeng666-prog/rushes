@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.skin/1",
   "title": "Skin evening (work/skin.json)",
-  "description": "Per EDL piece (key: the piece index, 4 digits, as in work/skin/<piece>.mkv): the frames written (exactly the piece's frames, at the output rate), how many had a face, and four measurements the qa gates read, in full-scale units (1/255 = one 8-bit level). change_mean: mean absolute change over skin pixels (mask >= 0.5). texture: Laplacian variance of the luma in skin, retouched over source. shimmer: mean frame-to-frame change of the retouch layer over skin pixels. outside_changed: pixels changed where the mask is 0 (always 0). A piece outside the rush's coverage or without a face passes through: no file, a reason in skipped.",
+  "description": "Per EDL piece (key: the piece index, 4 digits, as in work/skin/<piece>.mkv): the frames written (exactly the piece's frames, at the output rate), how many had a face, and four measurements the qa gates read, in full-scale units (1/255 = one 8-bit level). change_mean: mean absolute change over skin pixels (mask >= 0.5). texture: Laplacian variance of the luma in skin, retouched over source. shimmer: mean frame-to-frame change of the retouch layer over skin pixels, motion-compensated (the previous frame's layer warped to this frame by an affine fit on stable face landmarks). shimmer_static: the same at fixed image positions (informational). outside_changed: samples of the written piece, decoded, that differ from the source decode outside the mask grown by 1 px (0), or null when the mezzanine codec is lossy. A piece outside the rush's coverage or without a face passes through: no file, a reason in skipped.",
   "type": "object",
   "required": [
     "schema",
@@ -115,8 +115,15 @@
           "type": "number",
           "minimum": 0
         },
+        "shimmer_static": {
+          "type": "number",
+          "minimum": 0
+        },
         "outside_changed": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0
         },
         "skipped": {
