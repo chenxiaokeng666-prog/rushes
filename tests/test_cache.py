@@ -264,6 +264,25 @@ def test_artifact_input_keyed_on_its_producer(ctx_factory):
     assert ran == []  # nothing changed: both cached
 
 
+def test_done_stage_records_its_run_folder_input_fingerprints(ctx_factory):
+    """A finished stage records the fingerprint of each run-folder input it ran on, so a reader can tell later whether
+    an input changed since (the review pack's stale check) without computing any key."""
+    from rushes.pipeline import load_state, run_file_fp, run_stage
+
+    sa, sb, ran = _stages(_big)
+    ctx = ctx_factory(**{"x.v": 1})
+    assert run_stage(ctx, sa) and run_stage(ctx, sb)
+    st = load_state(ctx)
+    rec = st["stages"]["b"]["inputs"]
+    assert rec == {"work/a.bin": f"a.bin:a:{st['stages']['a']['key']}"}
+    assert rec["work/a.bin"] == run_file_fp(ctx.outdir, st["files"], ctx.w("a.bin"), "b")
+    assert st["stages"]["a"]["inputs"] == {}
+    ctx.profile.values["x.v"] = 2
+    assert run_stage(ctx, sa)  # a re-ran: b's recorded input no longer matches the file now
+    st = load_state(ctx)
+    assert st["stages"]["b"]["inputs"]["work/a.bin"] != run_file_fp(ctx.outdir, st["files"], ctx.w("a.bin"), "b")
+
+
 def test_hand_edited_artifact_falls_back_to_content(ctx_factory):
     from rushes.pipeline import run_stage
 
