@@ -26,7 +26,7 @@ Alternatives:
 | BiRefNet (ONNX, matte stage) | MIT code and weights | Soft person matte, see [matte](matte.md). Always an explicit model. |
 | MediaPipe | Apache-2.0 | Roadmap: face and person mask. |
 | SAM 3 | Meta custom licence (commercial use allowed with a prohibited-use list) | Plugin only. |
-| MatAnyone 2 | S-Lab 1.0, non-commercial | Plugin only. Never a default. |
+| MatAnyone 2 | S-Lab 1.0, non-commercial | Plugin only (`plugins/rushes-matanyone2`, opt in with `plugins.allow`). Never a default. |
 | Video Depth Anything | Apache-2.0 (Small); Base and Large CC-BY-NC | Roadmap option for portrait blur. Small only in core. |
 | colour-science and OpenColorIO | BSD-3-Clause | Generate a `.cube` LUT, applied with ffmpeg. |
 | Gyroflow | GPL-3.0 | Plugin only (stabilization with gyro data). |

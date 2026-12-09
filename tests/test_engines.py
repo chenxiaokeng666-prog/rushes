@@ -260,7 +260,10 @@ def test_inproc_gpu_exception_falls_back_to_cpu(ctx_factory):
     ctx = ctx_factory(**{"fake.engine": "fake/raises-on-gpu"})
     res = select("fake", ctx).run(FakeReq(value=2), ctx)
     assert res.ok and res.backend == "cpu"
-    assert ctx.state["stages"]["fake"]["fallbacks"] == [{"from": "cuda", "to": "cpu", "kind": "unavailable"}]
+    # the original exception type is kept in the fallback record (state.json, read by qa and review)
+    assert ctx.state["stages"]["fake"]["fallbacks"] == [
+        {"from": "cuda", "to": "cpu", "kind": "unavailable", "error": "RuntimeError"}
+    ]
 
 
 def test_inproc_exception_on_cpu_propagates_and_gpu_oom_maps(tmp_path):
@@ -326,3 +329,19 @@ def test_engine_version_kwarg_and_duplicate_port():
     assert e2.manifest.version == "2.1"
     with pytest.raises(ValueError):
         Port("vertest")
+
+
+def test_scrubbed_env_keeps_windows_startup_variables(monkeypatch):
+    """On Windows a plugin needs SYSTEMROOT, TEMP, USERNAME (PyTorch's import calls getpass.getuser()); secrets and
+    other variables still stay out, and a plugin's own RUSHES_ENGINE_<NAME>_* settings pass."""
+    from rushes.engines import subprocess_adapter as sa
+
+    for k, v in {"SYSTEMROOT": "C:\\Windows", "USERNAME": "u", "TEMP": "C:\\t", "AWS_SECRET_ACCESS_KEY": "x",
+                 "RUSHES_ENGINE_DEMO_HOME": "h", "RUSHES_ENGINE_OTHER_HOME": "o"}.items():  # fmt: skip
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(sa.os, "name", "nt")
+    env = sa.scrubbed_env((), ("RUSHES_ENGINE_DEMO_",))
+    assert {"SYSTEMROOT", "USERNAME", "TEMP", "RUSHES_ENGINE_DEMO_HOME"} <= set(env)
+    assert "AWS_SECRET_ACCESS_KEY" not in env and "RUSHES_ENGINE_OTHER_HOME" not in env
+    monkeypatch.setattr(sa.os, "name", "posix")
+    assert "SYSTEMROOT" not in sa.scrubbed_env()
