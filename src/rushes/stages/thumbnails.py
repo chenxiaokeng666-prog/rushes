@@ -124,6 +124,7 @@ def compose(frame: Image.Image, text: str, fpath: str | None, accent: str) -> tu
     reads=["thumbnails", "brand_values"],
     inputs=["work/edl.json", "work/ingest.json", "out/meta.json"],
     outputs=["out/thumbnails.json"],
+    tool="ffmpeg",
 )
 def thumbnails(ctx: Ctx) -> None:
     """Pick the sharpest, best-exposed real frames from the kept footage, add text, score each against fixed rules."""

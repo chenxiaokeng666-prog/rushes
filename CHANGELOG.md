@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Cache: stage keys now cover imported `rushes.*` modules, engine and tool fingerprints; rushes are hashed in full (memoised in `_rushes/hashes.json`); writes are atomic; a run holds `.lock` (second run exits 5, `locked`); older run folders re-run every stage with a note.
 - Engines: typed ports per stage family with one manifest shape, in-process / subprocess (JSON lines on stdio) / fake adapters, a licence gate (non-permissive engines only out of process and only when named in the new `plugins.allow` key), backend probing with recorded CPU fallback on `unavailable`/`oom`, `<family>.params.*` merged into the profile schema, and `engine_contract` for engine authors.
 - CLI: every `--json` output is one versioned envelope (`rushes_json: 1`; v0.1 shapes under `data`), closed error kinds with an actionable `fix`, fixed exit codes (publish refused is now 4, missing ffmpeg 127, profile errors 2), and `rushes contract --json`.
 - Tooling: dev tools moved to a `dev` dependency group (with Hypothesis and ty), `ruff format`, prek hooks, Dependabot, CI actions pinned to commit SHAs with least-privilege permissions.

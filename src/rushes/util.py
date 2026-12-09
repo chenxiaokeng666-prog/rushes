@@ -44,10 +44,10 @@ def jload(p: str | Path) -> Any:
 
 def jsave(p: str | Path, d: Any) -> None:
     p = Path(p)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
-    tmp.replace(p)
+    from .cache import atomic_write  # noqa: PLC0415
+
+    with atomic_write(p) as tmp:
+        tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
 
 
 def now() -> str:

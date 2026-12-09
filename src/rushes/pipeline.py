@@ -15,7 +15,7 @@ profile key and re-run: only the stages that read it (and the stages whose input
 
 from __future__ import annotations
 
-import hashlib
+import functools
 import importlib
 import inspect
 import time
@@ -24,9 +24,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from .cache import RunLock, rush_hash, stage_key
 from .contract import RushesError
 from .profiles import Profile
-from .util import fhash, jload, jsave, log, now, vhash
+from .util import fhash, jload, jsave, log, now, stderr_of
 
 if TYPE_CHECKING:
     from .engines import Engines
@@ -98,6 +99,9 @@ class Stage:
     summary: str
     version: int = 1
     module_file: str = ""
+    module: str = ""
+    tool: str | None = None  # external program whose version is part of the key (e.g. "ffmpeg")
+    engine: str | None = None  # engine family whose fingerprint is part of the key
 
     def input_paths(self, ctx: "Ctx") -> list[Path]:
         if callable(self.inputs):
@@ -108,10 +112,30 @@ class Stage:
 REGISTRY: dict[str, Stage] = {}
 
 
-def stage(name: str, reads: list[str], inputs: Callable | list[str], outputs: list[str], version: int = 1) -> Callable:
+def stage(
+    name: str,
+    reads: list[str],
+    inputs: Callable | list[str],
+    outputs: list[str],
+    version: int = 1,
+    tool: str | None = None,
+    engine: str | None = None,
+) -> Callable:
     def deco(fn: Callable) -> Callable:
         doc = (inspect.getdoc(fn) or "").splitlines()
-        REGISTRY[name] = Stage(name, fn, reads, inputs, outputs, doc[0] if doc else "", version, inspect.getsourcefile(fn) or "")
+        REGISTRY[name] = Stage(
+            name,
+            fn,
+            reads,
+            inputs,
+            outputs,
+            doc[0] if doc else "",
+            version,
+            inspect.getsourcefile(fn) or "",
+            fn.__module__,
+            tool,
+            engine,
+        )
         return fn
 
     return deco
@@ -176,25 +200,57 @@ class Ctx:
         return jload(f) if f.exists() else {}
 
 
-def _code_hash(st: Stage) -> str:
-    h = hashlib.sha256(str(st.version).encode())
-    for f in (st.module_file, str(Path(__file__).with_name("util.py"))):
-        try:
-            h.update(Path(f).read_bytes())
-        except OSError:
-            pass
-    return h.hexdigest()[:12]
+STATE_SCHEMA = 2
+
+
+@functools.lru_cache(maxsize=None)
+def tool_fingerprint(tool: str | None) -> str | None:
+    """First line of ``<tool> -version`` (``--version`` for others), once per process; None when a stage uses none."""
+    if not tool:
+        return None
+    try:
+        for flag in ("-version", "--version"):
+            first = (stderr_of([tool, flag]) or "").strip().splitlines()
+            out = first[0] if first else ""
+            if out and "unrecognized" not in out.lower():
+                return out
+    except OSError:
+        pass
+    return f"{tool}: not found"
+
+
+def _engine_fp(ctx: Ctx, st: Stage) -> str | None:
+    if not st.engine:
+        return None
+    try:
+        return ctx.engines.select(st.engine).fingerprint()
+    except RushesError as e:
+        return f"unavailable:{e.kind}"
+
+
+def _input_fps(ctx: Ctx, paths: list[Path]) -> list[str]:
+    """Rushes (files in the take folder, not written by a stage) are hashed in full; artifacts keep the cheap key."""
+    memo = ctx.outdir.parent / "hashes.json"
+    out = []
+    for p in paths:
+        p = Path(p)
+        if p.is_file() and not p.is_relative_to(ctx.outdir):
+            out.append(f"{p.name}:{rush_hash(p, memo)}")
+        else:
+            out.append(fhash([p]))
+    return out
 
 
 def cache_key(ctx: Ctx, st: Stage) -> str:
     extra = [ctx.take / "edits.json"] if st.name in ("cut", "plan", "scan") else []
-    return vhash(
-        {
-            "stage": st.name,
-            "code": _code_hash(st),
-            "profile": ctx.profile.subset(st.reads),
-            "inputs": fhash(st.input_paths(ctx) + extra),
-        }
+    return stage_key(
+        st.name,
+        st.version,
+        st.module or "rushes.pipeline",
+        _engine_fp(ctx, st),
+        tool_fingerprint(st.tool),
+        ctx.profile.subset(st.reads),
+        _input_fps(ctx, st.input_paths(ctx) + extra),
     )
 
 
@@ -204,11 +260,22 @@ def state_path(ctx: Ctx) -> Path:
 
 def load_state(ctx: Ctx) -> dict:
     p = state_path(ctx)
-    return (
-        jload(p)
-        if p.exists()
-        else {"take": str(ctx.take), "profile": ctx.profile.name, "created": now(), "stages": {}, "history": []}
-    )
+    fresh = {
+        "schema": STATE_SCHEMA,
+        "take": str(ctx.take),
+        "profile": ctx.profile.name,
+        "created": now(),
+        "stages": {},
+        "history": [],
+        "notes": [],
+    }
+    if not p.exists():
+        return fresh
+    st = jload(p)
+    if st.get("schema") != STATE_SCHEMA:  # cache keys changed: every stage re-runs (DESIGN 19, old run folders)
+        note = f"state schema {st.get('schema', 1)} -> {STATE_SCHEMA}: every stage re-runs"
+        return {**fresh, "created": st.get("created", fresh["created"]), "history": st.get("history", []), "notes": [note]}
+    return st
 
 
 def mark(ctx: Ctx, name: str, status: str, **info: Any) -> None:
@@ -265,6 +332,11 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
 
 
 def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool = False, only: list[str] | None = None) -> bool:
+    with RunLock(ctx.outdir):
+        return _run(ctx, start, stop, force, only)
+
+
+def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[str] | None) -> bool:
     stages = load_stages()
     names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]) : STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
     for n in names:

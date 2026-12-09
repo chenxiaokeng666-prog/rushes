@@ -98,6 +98,7 @@ def _words_out(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
     reads=["audio", "cut.fade_ms", "qa.loudness_tolerance", "qa.max_true_peak"],
     inputs=["work/voice.wav", "work/edl.json", "work/words.json"],
     outputs=["work/mix.wav", "work/audio.json"],
+    tool="ffmpeg",
 )
 def audio(ctx: Ctx) -> None:
     """Cut the master audio to the EDL with click-free fades, clean and level the voice, normalise to the target loudness."""

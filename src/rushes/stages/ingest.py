@@ -47,7 +47,7 @@ def _load8k(p: Path, seconds: int = 180) -> np.ndarray:
     return x[::step]
 
 
-@stage("ingest", reads=["ingest"], inputs=_inputs, outputs=["work/ingest.json", "work/voice.wav"])
+@stage("ingest", reads=["ingest"], inputs=_inputs, outputs=["work/ingest.json", "work/voice.wav"], tool="ffmpeg")
 def ingest(ctx: Ctx) -> None:
     """Find the take's files, probe them, extract the master audio (48 kHz mono) and sync extra files by cross-correlation."""
     files = media_files(ctx.take)

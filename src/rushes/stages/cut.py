@@ -348,6 +348,7 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     reads=["cut", "plan.chapter_min_gap", "plan.min_chapters", "render.export_timeline"],
     inputs=["work/ingest.json", "work/words.json", "work/sentences.json", "work/flags.json", "work/plan.json"],
     outputs=["work/edl.json"],
+    tool="ffmpeg",
 )
 def cut(ctx: Ctx) -> None:
     """Build the EDL (word-boundary, silence or auto-editor engine), validate it, place chapters, export an editable timeline."""

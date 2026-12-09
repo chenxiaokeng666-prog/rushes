@@ -156,6 +156,7 @@ def join_bumpers(ctx: Ctx, master: Path, intro: str, outro: str) -> None:
     reads=["render", "hardware", "captions.burn", "brand_values.font_dir"],
     inputs=["work/edl.json", "work/picture.json", "work/captions.ass", "work/mix.wav", "work/ingest.json"],
     outputs=["out/master.mp4"],
+    tool="ffmpeg",
 )
 def render(ctx: Ctx) -> None:
     """Render the master: kept pieces, picture plan, burned captions, finished audio; GPU encoder with CPU fallback."""

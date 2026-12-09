@@ -111,7 +111,7 @@ def ocr_frames(ctx: Ctx, edl: dict) -> list[dict]:
     return hits
 
 
-@stage("scan", reads=["scan"], inputs=["work/edl.json", "work/sentences.json"], outputs=["work/scan.json"])
+@stage("scan", reads=["scan"], inputs=["work/edl.json", "work/sentences.json"], outputs=["work/scan.json"], tool="ffmpeg")
 def scan(ctx: Ctx) -> None:
     """Secrets and personal data in the kept transcript (and optionally on screen, via OCR), before any picture work."""
     if not ctx.p("scan.enabled", True):

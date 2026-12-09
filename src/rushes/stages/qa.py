@@ -45,6 +45,7 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     reads=["qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"],
     inputs=["out/master.mp4", "work/edl.json", "work/scan.json", "work/captions.json"],
     outputs=["out/qa.json"],
+    tool="ffmpeg",
 )
 def qa(ctx: Ctx) -> None:
     """Deterministic gates on the master (picture, sound, sync, pauses, platform limits, scan, captions, lint)."""

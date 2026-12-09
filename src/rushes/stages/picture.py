@@ -31,7 +31,13 @@ def fit_chain(fit: str, w: int, h: int) -> str:
     return f"[in]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[out]"
 
 
-@stage("picture", reads=["picture", "render.width", "render.height"], inputs=["work/ingest.json"], outputs=["work/picture.json"])
+@stage(
+    "picture",
+    reads=["picture", "render.width", "render.height"],
+    inputs=["work/ingest.json"],
+    outputs=["work/picture.json"],
+    tool="ffmpeg",
+)
 def picture(ctx: Ctx) -> None:
     """Plan the look: layout, fit, denoise, LUT and grade, applied by render in a single ffmpeg pass."""
     ing = jload(ctx.w("ingest.json"))
