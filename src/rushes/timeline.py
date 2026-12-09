@@ -91,6 +91,12 @@ def words_in_pieces(words: list[dict], pieces: list[Piece], min_share: float = 0
     return out
 
 
+def output_fps(edl: dict, ing: dict | None = None) -> float:
+    """The output frame rate of an edit: the EDL's ``out_fps`` (``render.fps`` or the source rate, set by cut), else
+    its source ``fps`` (older EDLs), else the ingest rate, else 30. Every stage reads the rate through here."""
+    return float(edl.get("out_fps") or edl.get("fps") or (ing or {}).get("fps") or 30.0)
+
+
 # Older EDLs named the main rush "primary"; pieces now carry the ingest role ("main", "cam").
 RUSH_ALIASES = {"primary": "main"}
 
@@ -128,5 +134,5 @@ def load_pieces(ctx, role: str = "main") -> list[tuple[Piece, Path, float]]:  # 
         raise RushesError("stage_failed", f"the take has no {role} rush", fix="check ingest.json (ingest.main / ingest.cam)")
     rush = Path(ing[role])
     offset = float((ing.get("offsets") or {}).get(role, 0.0) or 0.0)
-    fps = float(edl.get("out_fps") or edl.get("fps") or ing.get("fps") or 30.0)
+    fps = output_fps(edl, ing)
     return [(p, rush, offset) for p in from_dicts(edl["pieces"], fps)]

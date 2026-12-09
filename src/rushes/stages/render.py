@@ -30,7 +30,7 @@ from ..render.compose import (
     join_audio,
 )
 from ..render.windows import limit_runs, split_windows
-from ..timeline import from_dicts
+from ..timeline import from_dicts, output_fps
 from ..util import log
 
 RENDER_DIR = "render"  # work/render/: window parts, the joined picture, filter scripts
@@ -88,7 +88,7 @@ def _bumpers(ctx: Ctx) -> list[tuple[str, Path]]:
 
 def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, writer: str | None, colour: Colour) -> dict:
     """Mezzanine/source pieces -> windows (overlays, captions last) -> FFV1 parts (+ bumper parts) -> one encode."""
-    fps = float(edl.get("out_fps") or ing["fps"])
+    fps = output_fps(edl, ing)
     r = fps_rational(fps)
     f = float(r)
     pieces = from_dicts(edl["pieces"], fps)
@@ -202,7 +202,7 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
 
 
 def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colour: Colour) -> dict:
-    fps = float(edl.get("out_fps") or ing["fps"])
+    fps = output_fps(edl, ing)
     pieces = from_dicts(edl["pieces"], fps)
     inputs = [["-i", ing["main"]]]
     cam = bool(plan.get("pip") and ing.get("cam"))
@@ -230,7 +230,10 @@ def in_source_order(pieces: list[dict]) -> bool:
 
 @stage(
     "render",
-    reads=["render", "hardware", "captions.burn", "brand_values.font_dir", *MEZZANINE_KEYS],
+    reads=[
+        *("render", "hardware.accel", "hardware.codec", "hardware.quality", "captions.burn", "brand_values.font_dir"),
+        *("cache.range_max_gb", *MEZZANINE_KEYS),
+    ],
     inputs=_inputs,
     outputs=["out/master.mp4"],
     tool="ffmpeg",
@@ -267,7 +270,7 @@ def render(ctx: Ctx) -> None:
         pr = probe(dst)
         vs = video_stream(pr)
         a = (audio_streams(pr) or [{}])[0]
-        fps = float(edl.get("out_fps") or ing["fps"])
+        fps = output_fps(edl, ing)
         dv, da = info["frames"] / float(fps_rational(fps)), float(a.get("duration") or 0)
         if abs(dv - da) > 1 / fps:
             _gate_fail(

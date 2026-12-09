@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 
 from ..artifacts import read_artifact, write_artifact
+from ..media import output_colour, probe, video_stream
 from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..render.fastpath import cut_chain, encode, piece_starts
 from ..timeline import frame_pieces
@@ -59,7 +60,10 @@ def find_windows(spans: list[dict], min_s: float, max_s: float, count: int) -> l
 
 @stage(
     "shorts",
-    reads=["shorts", "captions", "brand_values", "hardware", "picture", "platforms"],
+    reads=[
+        *("shorts", "captions", "brand_values", "picture", "platforms"),
+        *("hardware.accel", "hardware.codec", "hardware.quality", "render.audio_bitrate"),
+    ],
     inputs=[
         *("work/edl.json", "work/ingest.json", "work/words_out.json", "work/mix.wav", "work/picture.json"),
         *("work/sentences.json", "out/qa.json", TAKE_EDITS),
@@ -87,6 +91,7 @@ def shorts(ctx: Ctx) -> None:
     ow = read_artifact(ctx.w("words_out.json"), "words_out")
     plan = read_artifact(ctx.w("picture.json"), "picture")
     W, H = int(S["width"]), int(S["height"])
+    colour = output_colour(video_stream(probe(ing["main"])))  # the master's colour, tagged on every short
     res = []
     for k, win in enumerate(wins, 1):
         T0, T1 = max(0.0, win["t0"] - 0.2), min(edl["runtime"], win["t1"] + 0.35)
@@ -133,7 +138,7 @@ def shorts(ctx: Ctx) -> None:
         sp = frame_pieces([(x["src0"], x["src1"]) for x in sub], fps)  # frame-exact, like the master
         graph = (
             cut_chain("0:v", piece_starts(sp, fps, main_off), fps, "cut", "m")
-            + ";[cut]null"
+            + f";[cut]{colour.tag()}"
             + "".join("," + f for f in plan["pre"])
             + "[in];"
             + fit_chain(S["fit"], W, H)
@@ -142,7 +147,7 @@ def shorts(ctx: Ctx) -> None:
             + ",format=yuv420p[v]"
         )
         dst = ctx.o(f"short_{k}.mp4")
-        used = encode(ctx, graph, [["-i", ing["main"]]], aud, fps, sum(x.frames for x in sp), dst)
+        used = encode(ctx, graph, [["-i", ing["main"]]], aud, fps, sum(x.frames for x in sp), dst, colour)
         res.append(dict(win, file=str(dst), encoder=used, title=(win["text"].split(".")[0][:90]).strip()))
         log(f"shorts: short_{k}.mp4 {T1 - T0:.1f}s (score {win['score']})")
     if not wins:

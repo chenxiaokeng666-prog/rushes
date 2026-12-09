@@ -16,6 +16,20 @@ from typing import Any, Iterable
 QUIET = os.environ.get("RUSHES_QUIET") == "1"
 
 
+def user_cache_dir() -> Path:
+    """Rushes' user cache folder (models, range cache, encoder probe): ``RUSHES_CACHE``, else
+    ``$XDG_CACHE_HOME/rushes``, else the platform's user cache folder."""
+    if os.environ.get("RUSHES_CACHE"):
+        return Path(os.environ["RUSHES_CACHE"])
+    if os.environ.get("XDG_CACHE_HOME"):
+        return Path(os.environ["XDG_CACHE_HOME"]) / "rushes"
+    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / "rushes" / "cache"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "rushes"
+    return Path.home() / ".cache" / "rushes"
+
+
 def log(*a: Any) -> None:
     if not QUIET:
         print(f"[{time.strftime('%H:%M:%S')}]", *a, file=sys.stderr, flush=True)

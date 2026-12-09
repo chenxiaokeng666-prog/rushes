@@ -19,7 +19,7 @@ from ..audiolab import dynamics_gates, measure
 from ..lint import lint_text
 from ..media import count_frames, detect_runs, probe
 from ..pipeline import MEZZ_DIR, Ctx, StageFailed, stage
-from ..timeline import from_dicts
+from ..timeline import from_dicts, output_fps
 from ..util import log, run
 from .matte import matte_gates
 
@@ -116,7 +116,7 @@ def qa(ctx: Ctx) -> None:
     g["edl_valid"] = not edl.get("reject")
     mj = read_artifact(ctx.o("master.json"), "master") if ctx.o("master.json").exists() else {}
     # every master: the edit's frames plus any intro/outro frames (master.json bumper_frames)
-    fps = float(edl.get("out_fps") or edl.get("fps") or 30.0)
+    fps = output_fps(edl)
     want = sum(p.frames for p in from_dicts(edl["pieces"], fps)) + int(mj.get("bumper_frames") or 0)
     got = count_frames(F)
     info["frame_count"] = {"value": got, "expected": want, "runtime_frames": round(float(edl["runtime"]) * fps)}

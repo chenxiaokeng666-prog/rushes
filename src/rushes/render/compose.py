@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..hardware import EncoderChoice
-from ..media import Colour, audio_streams, cfr_filter, count_frames, fps_rational, output_colour, probe
+from ..media import Colour, audio_streams, cfr_filter, count_frames, fps_rational, output_colour, probe, video_stream
 from ..pipeline import StageFailed
 from ..stages.picture import fit_chain
 from . import ff
@@ -204,11 +204,17 @@ def concat_windows(parts: list[tuple[Path, int]], fps: float, dst: Path) -> None
 
 def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: Path) -> int:
     """An intro/outro clip as a lossless part like the windows: plan size (fit inside, padded), exact rate, the master's
-    colour and pixel format. Returns its frame count (counted, not assumed)."""
+    colour and pixel format. A YUV clip is converted from its own matrix (its tags, or the HD/SD convention when
+    untagged), an RGB one with the master's. Returns its frame count (counted, not assumed)."""
     S = sources
     W, H = S.width, S.height
+    vs = video_stream(probe(src)) or {}
+    conv = S.col.to_rgb_overlay()
+    if str(vs.get("pix_fmt", "")).startswith(("yuv", "nv", "p0", "p2")):  # YUV in: read it with its own matrix and range
+        own = output_colour(vs)  # tagged, or BT.709 for HD / BT.601 for SD when untagged (as the master decides)
+        conv = f"in_color_matrix={own.matrix}:in_range={'pc' if own.src_range == 'pc' else 'tv'}:{conv}"
     vf = (
-        f"{cfr_filter(S.fps)},scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos:{S.col.to_rgb_overlay()},"
+        f"{cfr_filter(S.fps)},scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos:{conv},"
         f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,{S.col.setparams()},"
         f"format={enc.pix_fmt or S.pix_fmt}"
     )

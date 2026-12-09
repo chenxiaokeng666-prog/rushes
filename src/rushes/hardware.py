@@ -16,7 +16,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .util import log, which
+from .util import log, user_cache_dir, which
 
 # The backend vocabulary, in one place.
 # Model-runtime backends (ONNX Runtime execution providers, torch devices) an engine may list, best first, CPU last.
@@ -59,7 +59,10 @@ ENCODERS = {
     "cpu": {"h264": "libx264", "hevc": "libx265", "av1": "libsvtav1"},
 }
 
-CACHE = Path(os.environ.get("RUSHES_CACHE", Path.home() / ".cache" / "rushes"))
+
+def encoder_probe_file() -> Path:
+    """The working-encoder probe result, in the user cache folder (``util.user_cache_dir``)."""
+    return user_cache_dir() / "encoder_probe.json"
 
 
 def _cmd(args: list[str], timeout: int = 10) -> str:
@@ -167,7 +170,7 @@ def working_encoders(listed: list[str]) -> dict[str, bool]:
     """Probe each listed hardware encoder with a 0.2 s test encode (listing != working). Cached per ffmpeg build."""
     ver = _cmd(["ffmpeg", "-version"]).splitlines()[:1]
     key = json.dumps([ver, listed, render_node()])
-    cf = CACHE / "encoder_probe.json"
+    cf = encoder_probe_file()
     try:
         c = json.loads(cf.read_text())
         if c.get("key") == key:
@@ -200,7 +203,7 @@ def working_encoders(listed: list[str]) -> dict[str, bool]:
         except (OSError, subprocess.TimeoutExpired):
             res[enc] = False
     try:
-        CACHE.mkdir(parents=True, exist_ok=True)
+        cf.parent.mkdir(parents=True, exist_ok=True)
         cf.write_text(json.dumps({"key": key, "result": res}))
     except OSError:
         pass

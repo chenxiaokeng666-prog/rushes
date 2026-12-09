@@ -42,7 +42,7 @@ uv run rushes profile schema > src/rushes/data/schema/profile.schema.json
 uv run rushes profile schema --markdown > docs/profile-reference.md
 ```
 
-After changing `components/registry.yaml`: `rushes deps docs`.
+After changing `components/registry.yaml`: `uv run rushes deps docs`.
 
 ## Pull requests
 

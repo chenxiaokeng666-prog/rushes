@@ -532,3 +532,78 @@ def test_publish_refused_when_render_gate_fails_after_a_pass(tmp_path, monkeypat
     rc = main(pub)
     env = json.loads(capsys.readouterr().out)
     assert rc == 1 and env["error"]["kind"] == "gate_failed" and "render is failed" in env["error"]["message"]
+
+
+# ---------------------------------------------------------------------------------------------------- VFR end to end
+
+
+@ffmpeg_only
+@pytest.mark.parametrize("path", ["fast", "windows"])
+def test_vfr_phone_footage_renders_frame_exact(tmp_path, path):
+    """Review focus 1 through render: a variable-frame-rate rush is ingested (flagged), cut and rendered on both paths;
+    the master has exactly sum(f1 - f0) frames at the conformed rate."""
+    from rushes import overlays
+    from rushes.stages.cut import timeline
+    from rushes.stages.ingest import ingest
+    from rushes.stages.render import render
+
+    take = tmp_path / "take"
+    take.mkdir()
+    _ff(
+        *("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=40", "-f", "lavfi", "-i", "sine=f=440:sample_rate=48000"),
+        *("-t", "4", "-vf", "setpts='(floor(N/2)*0.075+mod(N,2)*0.05)/TB'", "-fps_mode", "vfr"),
+        *("-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", take / "phone.mp4"),
+    )
+    prof = load("talking-head", hardware="cpu", overrides=["render.width=320", "render.height=180"])
+    ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
+    ctx.stage = "ingest"
+    ingest(ctx)
+    ing = json.loads(ctx.w("ingest.json").read_text())
+    assert ing["vfr"] is True
+    fps = ing["fps"]
+    pieces = [{"src0": 0.31, "src1": 1.07, "sids": [0]}, {"src0": 1.5, "src1": 2.42, "sids": [1]}]
+    pieces += [{"src0": 2.8, "src1": 3.6, "sids": [2]}]
+    runtime = timeline(pieces, fps)
+    edl = {"engine": "words", "fps": fps, "out_fps": fps, "source": ing["main"], "pieces": pieces, "runtime": runtime}
+    edl |= {"source_duration": 4.0, "cut_sentences": [], "kept_sentences": [0, 1, 2], "chapters": [], "reject": []}
+    edl["warnings"] = []
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    plan = {"layout": "single", "fit": "pad", "pre": [], "width": 320, "height": 180, "pip": None, "plugins_skipped": []}
+    write_artifact(ctx.w("picture.json"), "picture", plan)
+    _ff("-f", "lavfi", "-i", f"sine=f=220:sample_rate=48000:d={runtime}", "-c:a", "pcm_f32le", ctx.w("mix.wav"))
+    if path == "windows":
+        still = tmp_path / "g.png"
+        _ff("-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1", still)
+        ctx.stage = "graphics"
+        overlays.register(ctx, "g", "graphic", 0.3, 1.2, (0.1, 0.1, 0.2, 0.2), still, 0)
+    ctx.stage = "render"
+    render(ctx)
+    master = json.loads(ctx.o("master.json").read_text())
+    want = sum(p["f1"] - p["f0"] for p in edl["pieces"])
+    assert want == round(runtime * fps)
+    assert master["path"] == path and master["frames"] == want
+    assert count_frames(ctx.o("master.mp4")) == want
+
+
+@ffmpeg_only
+def test_untagged_hd_yuv_bumper_keeps_its_colour(tmp_path):
+    """An untagged HD YUV intro is BT.709 by convention: conformed into a BT.709 master its red stays (63, 102, 240),
+    not re-read as BT.601 (ffmpeg's default for untagged YUV)."""
+    from rushes.hardware import mezzanine_encoder
+    from rushes.media import output_colour
+    from rushes.render.compose import Source, WindowSources, conform_bumper
+
+    intro = tmp_path / "intro.mkv"  # red made with the BT.709 matrix, stored untagged
+    untag = "setparams=colorspace=unknown:color_primaries=unknown:color_trc=unknown"
+    _ff(
+        *("-f", "lavfi", "-i", "color=c=red:s=1280x720:r=30:d=0.2", "-vf", f"scale=out_color_matrix=bt709:out_range=tv,{untag}"),
+        *("-pix_fmt", "yuv420p", "-c:v", "ffv1", intro),
+    )
+    assert video_stream(probe(intro)).get("color_space") in (None, "unknown")
+    assert all(abs(a - b) <= 2 for a, b in zip(_yuv_at(intro, 1280, 720, 640, 360), (63, 102, 240)))
+    colour = output_colour(None, 720)
+    src = WindowSources(30.0, "30", 1280, 720, "yuv420p", [(0, Source(str(intro), 0, 6))], colour=colour)
+    part = tmp_path / "part.mkv"
+    conform_bumper(intro, src, mezzanine_encoder("ffv1", "yuv420p"), part)
+    y, u, v = _yuv_at(part, 1280, 720, 640, 360)
+    assert abs(y - 63) <= 2 and abs(u - 102) <= 2 and abs(v - 240) <= 2, (y, u, v)

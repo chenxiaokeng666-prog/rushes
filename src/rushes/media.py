@@ -83,8 +83,20 @@ def count_frames(p: str | Path) -> int:
     return int(raw.strip().strip(",") or 0)
 
 
+NTSC_BASES = (24, 30, 48, 60, 120, 240)  # n * 1000/1001 rates (23.976, 29.97, 47.952, 59.94, 119.88, 239.76)
+SNAP = 0.001  # a float rate within 0.1 % of a standard rate is that rate
+
+
 def fps_rational(fps: float) -> Fraction:
-    """The exact rate behind a float frame rate: 29.97002997 -> 30000/1001, 25.0 -> 25/1 (denominator at most 1001)."""
+    """The exact rate behind a float frame rate: the nearest integer or NTSC rate (``n * 1000/1001``) when one lies
+    within 0.1 % (29.97 and 29.97002997 -> 30000/1001, 23.976 -> 24000/1001, 25.0 -> 25/1), else the closest fraction
+    with a denominator of at most 1001 (an averaged variable rate such as 26.89)."""
+    if fps <= 0:
+        return Fraction(fps).limit_denominator(1001)
+    cands = [Fraction(round(fps))] + [Fraction(n * 1000, 1001) for n in NTSC_BASES]
+    best = min((c for c in cands if c > 0), key=lambda c: abs(float(c) - fps))
+    if abs(float(best) - fps) <= SNAP * fps:
+        return best
     return Fraction(fps).limit_denominator(1001)
 
 

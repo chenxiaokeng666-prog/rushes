@@ -251,3 +251,29 @@ def test_mediapipe_engine_on_sample(tmp_path):
 @pytest.mark.slow
 def test_yunet_engine_on_sample(tmp_path):
     _check_engine_on_sample("face/yunet", tmp_path)
+
+
+def test_engine_present_but_no_face_visible(ctx_factory, tmp_path):
+    """Review focus 2: a face engine that runs and finds nobody (screen-only take): a track of empty samples, no
+    reason (the engine ran), and the matte stage reads it as "no face" for every piece."""
+    import dataclasses
+
+    from rushes.engines.face import _write_rows
+    from rushes.engines.ports import FnEngine
+    from rushes.stages.matte import _has_face
+
+    base = fake_engine(BOX, id="face/blind")
+    eng = FnEngine(dataclasses.replace(base.manifest), lambda req, ctx: _write_rows(req, ctx, lambda rgb: []))
+    FACE.register(eng)
+    try:
+        main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 2)
+        ctx = _ctx(ctx_factory, main, 2.0, **{"face.engine": "face/blind"})
+        assert run_stage(ctx, load_stages()["analyze"])
+    finally:
+        FACE._engines.pop("face/blind", None)
+    r = read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]
+    assert r["face_engine"] == "face/blind" and r["face_reason"] is None
+    assert len(r["faces"]) == 10 and all(s["box"] is None for s in r["faces"])
+    assert r["face_stats"]["found"] == 0.0 and r["face_stats"]["median_box"] is None
+    assert r["frontal"]["share"] == 0.0 and len(r["activity"]) == 2
+    assert _has_face(r, 0.0, 2.0) is False  # matte, skin, bokeh skip such pieces with a reason

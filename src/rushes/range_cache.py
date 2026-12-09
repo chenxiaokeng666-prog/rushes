@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .cache import atomic_write, hashes_memo, rush_hash
-from .util import fhash, log
+from .util import fhash, log, user_cache_dir
 
 if TYPE_CHECKING:
     from .engines.ports import BoundEngine
@@ -56,19 +56,6 @@ GRACE_S = 600  # unrecorded data and temp files younger than this may belong to 
 _KEY = re.compile(r"^[A-Za-z0-9_.-]+/[0-9a-f]{32}$")
 _REC = ".rec"
 _last_ns = 0
-
-
-def user_cache_dir() -> Path:
-    """``RUSHES_CACHE``, else ``$XDG_CACHE_HOME/rushes``, else the platform's user cache folder."""
-    if os.environ.get("RUSHES_CACHE"):
-        return Path(os.environ["RUSHES_CACHE"])
-    if os.environ.get("XDG_CACHE_HOME"):
-        return Path(os.environ["XDG_CACHE_HOME"]) / "rushes"
-    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"]) / "rushes" / "cache"
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Caches" / "rushes"
-    return Path.home() / ".cache" / "rushes"
 
 
 def default_root() -> Path:

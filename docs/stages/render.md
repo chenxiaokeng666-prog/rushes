@@ -62,7 +62,7 @@ Alternatives:
 
 ## Profile keys it reads
 
-`[render]`, `[hardware]`, `captions.burn`, `brand_values.font_dir`, `stages.skip`, `skin.enabled`, `bokeh.enabled` (which stage writes the mezzanine).
+`[render]`, `hardware.accel`, `hardware.codec`, `hardware.quality`, `captions.burn`, `brand_values.font_dir`, `cache.range_max_gb` (mezzanine pieces restored from the range cache), `stages.skip`, `skin.enabled`, `bokeh.enabled` (which stage writes the mezzanine).
 
 | Key | Default | Meaning |
 |---|---|---|

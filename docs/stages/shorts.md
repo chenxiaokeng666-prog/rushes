@@ -30,7 +30,7 @@ Alternatives:
 
 ## Profile keys it reads
 
-`[shorts]`, `captions`, `brand_values`, `hardware`, `picture`, `platforms`.
+`[shorts]`, `captions`, `brand_values`, `picture`, `platforms`, `hardware.accel`, `hardware.codec`, `hardware.quality`, `render.audio_bitrate`.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -41,7 +41,7 @@ Alternatives:
 | `shorts.height` | `1920` | Clip height. |
 | `shorts.fit` | `"blur"` | `crop`, `blur` or `pad`. |
 | `captions.max_chars` | `32` | The clip uses the smaller of this and 18. |
-| `hardware.*` | see [render](render.md) | Encoder choice. |
+| `hardware.accel`, `hardware.codec`, `hardware.quality`, `render.audio_bitrate` | see [render](render.md) | Encoder choice and AAC bitrate. |
 | `picture.*` | see [picture](picture.md) | Denoise, LUT and eq filters carry over. |
 | `platforms` | `["youtube"]` | Vertical platform profiles move captions above their interface area. |
 

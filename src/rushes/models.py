@@ -21,7 +21,7 @@ import yaml
 
 from .cache import atomic_write
 from .contract import RushesError
-from .range_cache import user_cache_dir
+from .util import user_cache_dir
 
 CHUNK = 1 << 20
 TIMEOUT_S = 60
