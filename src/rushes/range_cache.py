@@ -75,14 +75,17 @@ def default_root() -> Path:
     return user_cache_dir() / "range"
 
 
-def piece_range(piece: Piece, fps: float, out_fps: float | None = None) -> tuple[int, int]:
+def piece_range(piece: Piece, fps: float, out_fps: float | None = None, offset: float = 0.0) -> tuple[int, int]:
     """A piece's **source** frame range at the rush's ``fps``: what a range engine is asked for and keyed on.
+
+    ``offset`` is the rush's sync offset (rush time = Take time + offset; ingest ``offsets[role]``, 0 for main), the
+    same shift render applies to a camera rush.
 
     Output frame indices (``piece.f0``/``f1``) shift whenever an earlier piece changes; source frames do not, so an
     edit elsewhere leaves this piece's cache entry valid. At the output rate the count is exactly ``piece.frames``
     (the frames render cuts, carry-F7); at another rate it is the piece's duration in source frames.
     """
-    s0 = round(piece.src0 * fps)
+    s0 = max(0, round((piece.src0 + offset) * fps))  # render clamps the same way
     if out_fps is None or abs(out_fps - fps) < 1e-9:
         return s0, s0 + piece.frames
     return s0, s0 + max(1, round((piece.src1 - piece.src0) * fps))

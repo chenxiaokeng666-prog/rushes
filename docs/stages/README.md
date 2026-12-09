@@ -1,6 +1,6 @@
 # Stage reference
 
-Rushes turns raw footage into a finished video in 15 stages plus an explicit `publish` command. Each stage has one job, reads a fixed set of profile keys, writes named files, and is cached on exactly those inputs. Edit one key and re-run: only the stages that read it (and the stages downstream of their outputs) run again.
+Rushes turns raw footage into a finished video in 16 stages plus an explicit `publish` command. Each stage has one job, reads a fixed set of profile keys, writes named files, and is cached on exactly those inputs. Edit one key and re-run: only the stages that read it (and the stages downstream of their outputs) run again.
 
 Every run writes to `<take>/_rushes/<profile>/`:
 
@@ -25,6 +25,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | scan | safety | Looks for secrets and personal data in what the edit keeps. | Simple | [scan](scan.md) |
 | picture | picture | Plans layout, fit, denoise, LUT and grade. | Simple | [picture](picture.md) |
 | audio | picture | Cuts, cleans and levels the voice to a loudness target. | Full (with roadmap items) | [audio](audio.md) |
+| matte | picture | Soft subject alpha per kept piece with a face (matte port: BiRefNet or MediaPipe + temporal filter). Off by default. | Full (v0.2) | [matte](matte.md) |
 | captions | picture | Readable caption chunks, styled ASS for burn-in, SRT and VTT. | Full | [captions](captions.md) |
 | render | picture | Renders the master in one ffmpeg pass. | Full | [render](render.md) |
 | qa | gate | Deterministic gates on the master. | Full | [qa](qa.md) |

@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.matte/1",
+  "title": "Subject mattes (work/matte.json)",
+  "description": "Per EDL piece (key: the piece index, 4 digits, as in work/matte/<piece>.mkv): the engine and backend that made the alpha, its frame count (exactly the piece's frames) and two measurements the qa gates read. stability: mean share of pixels whose alpha crosses 0.5 between consecutive frames, over static-camera frames only (null when the piece has none). area: mean share of pixels with alpha >= 0.5 over frames where the face track has a face (null when it has none). A piece without a face is skipped: no alpha file, a reason in skipped.",
+  "type": "object",
+  "required": [
+    "schema",
+    "rush",
+    "role",
+    "engine",
+    "reason",
+    "pieces"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.matte/1"
+    },
+    "rush": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The rush matted (file name), null when the stage did nothing."
+    },
+    "role": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "main",
+        "cam",
+        null
+      ],
+      "description": "Its ingest role: cam when the take has a camera file, else main."
+    },
+    "engine": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Selected matte engine id."
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why no piece was matted (matte disabled), else null."
+    },
+    "face_track": {
+      "type": "boolean",
+      "description": "Whether a face track was available to decide which pieces show a face (false: every piece is matted)."
+    },
+    "pieces": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[0-9]{4,}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/piece"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "piece": {
+      "type": "object",
+      "required": [
+        "engine",
+        "backend",
+        "frames",
+        "stability",
+        "area"
+      ],
+      "properties": {
+        "engine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "backend": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "frames": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Frames in the alpha file (= the piece's frames); for a skipped piece, the frames it would have had."
+        },
+        "src": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "Source frame range [f0, f1) of the rush (range cache key)."
+        },
+        "stability": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "area": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "skipped": {
+          "type": "string",
+          "description": "Why this piece has no alpha (e.g. no face in the face track)."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -48,7 +48,7 @@ def test_max_memory_default_is_sixty_percent_of_ram():
     assert hardware.max_memory_gb(12, total_gb=32.0) == 12.0
 
 
-def test_doctor_warns_cpu_birefnet():
+def test_doctor_warns_cpu_birefnet(matte_port):
     plan = hardware.stage_plan(load("talking-head"), CPU_ONLY)
     matte = plan["matte"]
     assert matte["backend"] == "cpu" and matte["engine"] == "matte/birefnet"
@@ -57,16 +57,22 @@ def test_doctor_warns_cpu_birefnet():
 
 @pytest.fixture
 def matte_port():
-    from rushes.engines import PORTS, Port  # noqa: PLC0415
+    from rushes.engines import PORTS, Port, builtin_ports  # noqa: PLC0415
 
+    builtin_ports()  # the real matte port is registered first; this test port stands in for it, then it is restored
+    real = PORTS.pop("matte", None)
     port = Port("matte", core=True)
 
-    @port.engine("matte/birefnet", licence="MIT", backends=("cuda", "cpu"), params={}, mem_gb=6.0)
+    params = real.params_schema()["properties"] if real is not None else {}  # base.toml sets matte.params
+
+    @port.engine("matte/birefnet", licence="MIT", backends=("cuda", "cpu"), params=params, mem_gb=6.0)
     def birefnet(req, ctx):
         return None
 
     yield port
     del PORTS["matte"]
+    if real is not None:
+        PORTS["matte"] = real
 
 
 def test_plan_uses_the_registered_engine_and_manifest(matte_port):
@@ -105,7 +111,7 @@ def test_plan_reports_unresolvable_family_as_warning(matte_port):
     assert m["engine"] is None and any("not a known engine" in w for w in m["warnings"])
 
 
-def test_plan_says_untested_for_unconfirmed_gpu_paths():
+def test_plan_says_untested_for_unconfirmed_gpu_paths(matte_port):
     caps = {
         **CPU_ONLY,
         "gpus": {"nvidia": {"devices": ["x"]}},
@@ -146,6 +152,12 @@ def test_ort_session_disables_cpu_arena(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "onnxruntime", fake)
     hardware.ort_session(tmp_path / "m.onnx", ["cuda", "rocm"])
     assert seen["arena"] is False
+    fake.GraphOptimizationLevel = types.SimpleNamespace(ORT_DISABLE_ALL="off")
+    Sess.__init__ = lambda self, path, sess_options=None, providers=None: seen.update(opts=sess_options)  # noqa: ARG005
+    hardware.ort_session(tmp_path / "m.onnx", ["cpu"], low_memory=True, threads=8)
+    o = seen["opts"]
+    assert (o.enable_mem_pattern, o.graph_optimization_level, o.inter_op_num_threads) == (False, "off", 1)
+    assert o.intra_op_num_threads == 8 and o.enable_cpu_mem_arena is False
     assert seen["providers"] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 

@@ -14,6 +14,7 @@ contiguous output interval, because the pieces are adjacent on the output.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 _EPS = 1e-6  # tolerance at piece edges, in seconds (far below one frame)
 _NDIGITS = 6  # output times are stored to the microsecond, so JSON round-trips them exactly
@@ -34,7 +35,7 @@ class Piece:
         return self.f1 - self.f0
 
 
-def frame_pieces(spans: list[tuple[float, float]], fps: float, rush: str = "primary") -> list[Piece]:
+def frame_pieces(spans: list[tuple[float, float]], fps: float, rush: str = "main") -> list[Piece]:
     """Kept source spans (in order) -> pieces placed back to back on the output with frame indices at ``fps``."""
     if fps <= 0:
         raise ValueError(f"fps must be positive, got {fps}")
@@ -90,11 +91,16 @@ def words_in_pieces(words: list[dict], pieces: list[Piece], min_share: float = 0
     return out
 
 
+# Older EDLs named the main rush "primary"; pieces now carry the ingest role ("main", "cam").
+RUSH_ALIASES = {"primary": "main"}
+
+
 def from_dicts(pieces: list[dict], fps: float = 30.0) -> list[Piece]:
-    """EDL piece dicts -> Pieces. v0.1 EDLs lack ``rush``/``f0``/``f1``; those are derived from the output times."""
+    """EDL piece dicts -> Pieces. v0.1 EDLs lack ``rush``/``f0``/``f1``; those are derived from the output times.
+    ``rush`` is the ingest role of the piece's rush; the old name ``primary`` reads as ``main``."""
     return [
         Piece(
-            str(p.get("rush", "primary")),
+            RUSH_ALIASES.get(str(p.get("rush", "main")), str(p.get("rush", "main"))),
             float(p["src0"]),
             float(p["src1"]),
             float(p["out0"]),
@@ -104,3 +110,23 @@ def from_dicts(pieces: list[dict], fps: float = 30.0) -> list[Piece]:
         )
         for p in pieces
     ]
+
+
+def load_pieces(ctx, role: str = "main") -> list[tuple[Piece, Path, float]]:  # noqa: ANN001
+    """The EDL's pieces as seen from one rush: ``(piece, rush file, sync offset)`` per piece, in output order.
+
+    ``role`` is an ingest role ("main", "cam"). The piece keeps its Take-time ``src0``/``src1`` and output frames; the
+    rush time of a Take instant ``t`` is ``t + offset`` (ingest's sync offset for that role). Source frame ranges for
+    range engines come from ``rushes.range_cache.piece_range(piece, fps, out_fps, offset=offset)``. Every picture
+    stage maps pieces to rushes through here."""
+    from .artifacts import read_artifact  # noqa: PLC0415
+    from .contract import RushesError  # noqa: PLC0415
+
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    if not ing.get(role):
+        raise RushesError("stage_failed", f"the take has no {role} rush", fix="check ingest.json (ingest.main / ingest.cam)")
+    rush = Path(ing[role])
+    offset = float((ing.get("offsets") or {}).get(role, 0.0) or 0.0)
+    fps = float(edl.get("out_fps") or edl.get("fps") or ing.get("fps") or 30.0)
+    return [(p, rush, offset) for p in from_dicts(edl["pieces"], fps)]

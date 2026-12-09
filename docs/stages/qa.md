@@ -30,6 +30,8 @@ Every gate is a measurement against a number, so the same master always gets the
 | `scan_clean` | `scan` left nothing to review. |
 | `captions` | Caption lint notes stay at or below max(2, one per 20 cues). |
 | `lint` | No hard match from `lint.banned` in the caption text. Soft matches (`lint.soft`) are reported only. |
+| `matte_stability` | Only when the matte stage matted pieces: each piece's matte flickers at most `qa.matte_stability` (share of pixels crossing alpha 0.5 per frame, static-camera frames). |
+| `matte_empty` | Only when the matte stage matted pieces: the subject covers at least `qa.matte_min_area` of the frame where the face track has a face. |
 
 Alternatives:
 
@@ -53,6 +55,8 @@ Alternatives:
 | `qa.max_pause` | `1.2` | Longest pause left between words in the master. |
 | `qa.contact_sheet` | `true` | Write `out/contact.jpg`. |
 | `qa.warn_only` | `[]` | Gate names that warn instead of failing. |
+| `qa.matte_stability` | `0.010` | matte_stability limit. |
+| `qa.matte_min_area` | `0.02` | matte_empty limit. |
 | `lint.banned` | `[]` | Regexes that must never appear in public text. |
 | `lint.soft` | marketing-words regex | Regexes reported but not failed. |
 

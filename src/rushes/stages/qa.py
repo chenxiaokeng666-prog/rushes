@@ -2,7 +2,8 @@
 
 Gates: resolution, frame count (master frames == sum of piece frames), A/V duration match, integrated loudness and true peak (measured on the delivered AAC), no clipping,
 no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean, EDL valid,
-caption lint, content lint on the captions. Writes out/qa.json and a contact sheet.
+caption lint, content lint on the captions, and, when the matte stage ran, matte stability and empty-matte gates
+(``matte_stability``, ``matte_empty``). Writes out/qa.json and a contact sheet.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from ..media import count_frames, detect_runs, probe
 from ..pipeline import MEZZ_DIR, Ctx, StageFailed, stage
 from ..timeline import from_dicts
 from ..util import log, run
+from .matte import matte_gates
 
 
 def contact_sheet(src: str, dst: str, runtime: float) -> None:
@@ -49,7 +51,7 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
         *("qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"),
         "render.keep_mezzanine",
     ],
-    inputs=["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"],
+    inputs=["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json", "work/matte.json"],
     outputs=["out/qa.json"],
     tool="ffmpeg",
 )
@@ -117,6 +119,12 @@ def qa(ctx: Ctx) -> None:
     hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
     info["lint_hard"], info["lint_soft"] = hard, soft
     g["lint"] = not hard
+    if ctx.w("matte.json").exists():
+        mg, minfo = matte_gates(
+            read_artifact(ctx.w("matte.json"), "matte"), float(Q["matte_stability"]), float(Q["matte_min_area"])
+        )
+        g.update(mg)
+        info.update(minfo)
     warn_only = set(Q.get("warn_only") or [])
     failed = [k for k, ok in g.items() if not ok and k not in warn_only]
     warned = [k for k, ok in g.items() if not ok and k in warn_only]

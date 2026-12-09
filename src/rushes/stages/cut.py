@@ -164,14 +164,14 @@ def merge_small(pieces: list[dict], E: dict, forbidden: list[tuple[float, float]
     return out
 
 
-def timeline(pieces: list[dict], fps: float = 30.0, rush: str = "primary") -> float:
+def timeline(pieces: list[dict], fps: float = 30.0, rush: str = "main") -> float:
     """Place the pieces on the output (timeline.frame_pieces): adds rush, out0, out1 and output-rate frames f0, f1."""
     for p, q in zip(pieces, frame_pieces([(p["src0"], p["src1"]) for p in pieces], fps, rush)):
         p.update(rush=q.rush, out0=q.out0, out1=q.out1, f0=q.f0, f1=q.f1)
     return pieces[-1]["out1"] if pieces else 0.0
 
 
-def place(pieces: list[dict], fps: float, rush: str = "primary") -> list[dict]:
+def place(pieces: list[dict], fps: float, rush: str = "main") -> list[dict]:
     """``timeline`` without zero-frame pieces: a piece that rounds to no output frame is dropped and the rest re-placed
     (dropping one shifts the later ones, so repeat until none is empty). Frame counts still sum to the runtime."""
     while True:

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, Generic, Literal, Protocol, Typ
 import jsonschema
 
 from ..contract import ERROR_KINDS, RushesError
+from ..hardware import MODEL_BACKENDS
 from ..util import fhash, log
 
 if TYPE_CHECKING:
@@ -53,9 +54,9 @@ PERMISSIVE: frozenset[str] = frozenset(
 
 ENGINE_ERROR_KINDS: frozenset[str] = frozenset({"unavailable", "oom", "bad_input", "failed", "protocol"})
 FALLBACK_KINDS = ("unavailable", "oom")  # these try the next backend; the others fail the stage
-# Model-runtime backends an engine may list. hardware.accel restricts engines only to one of these; encoder-only
-# accel values (vaapi, qsv, amf, vulkan, videotoolbox, metal) leave engine backends alone.
-ENGINE_BACKENDS: frozenset[str] = frozenset({"cpu", "cuda", "rocm", "coreml", "directml", "openvino", "mps"})
+# Model-runtime backends an engine may list (hardware.MODEL_BACKENDS). hardware.accel restricts engines only to one of
+# these (metal counts as coreml, hardware.ACCEL_MODEL_BACKEND); other encoder-only values leave engine backends alone.
+ENGINE_BACKENDS: frozenset[str] = frozenset(MODEL_BACKENDS)
 
 
 def is_permissive(licence: str) -> bool:

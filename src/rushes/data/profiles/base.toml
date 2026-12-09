@@ -100,6 +100,14 @@ deess = false
 music = ""
 music_duck_db = 18.0
 
+[matte]
+enabled = false
+engine = "matte/birefnet"
+
+[matte.params]
+model = "hr-matting"
+temporal = 0.6
+
 [captions]
 burn = true
 style = "clean"
@@ -132,6 +140,8 @@ av_sync_ms = 100.0
 max_pause = 1.2
 contact_sheet = true
 warn_only = []
+matte_stability = 0.010
+matte_min_area = 0.02
 
 [package]
 llm = false

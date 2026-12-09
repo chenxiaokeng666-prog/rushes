@@ -74,14 +74,16 @@
       "cpu",
       "cuda",
       "rocm",
+      "coreml",
+      "directml",
+      "openvino",
+      "mps",
       "vulkan",
       "vaapi",
       "qsv",
       "amf",
       "metal",
-      "videotoolbox",
-      "directml",
-      "openvino"
+      "videotoolbox"
      ]
     },
     "codec": {
@@ -489,6 +491,52 @@
     }
    }
   },
+  "matte": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, bokeh and cut-out camera overlays; heavy (see matte.engine)."
+    },
+    "engine": {
+     "type": "string",
+     "description": "matte engine id, or auto (the first allowed engine whose backend probe passes)."
+    },
+    "params": {
+     "type": "object",
+     "description": "Engine parameters for the matte family; each engine reads the keys it declares (plugin engines may add keys; the selected engine's own schema checks them at run time).",
+     "properties": {
+      "model": {
+       "type": "string",
+       "enum": [
+        "hr-matting",
+        "portrait",
+        "general-lite"
+       ],
+       "default": "hr-matting",
+       "description": "BiRefNet model, always named: hr-matting (2048 px input, best hair; slow on CPU), portrait (1024 px) or general-lite (1024 px, fastest). Fetch it first: rushes models fetch birefnet-<model>."
+      },
+      "temporal": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 1,
+       "default": 0.6,
+       "description": "Strength of the motion-adaptive temporal alpha filter: 0 = per-frame mattes, 1 = strongest smoothing on still pixels (moving pixels always follow the new frame)."
+      },
+      "mediapipe_model": {
+       "type": "string",
+       "enum": [
+        "multiclass",
+        "selfie"
+       ],
+       "default": "multiclass",
+       "description": "matte/mediapipe segmenter: multiclass (hair is its own class; person = 1 - background) or selfie (smaller, single class)."
+      }
+     }
+    }
+   }
+  },
   "captions": {
    "type": "object",
    "additionalProperties": false,
@@ -643,6 +691,18 @@
      "items": {
       "type": "string"
      }
+    },
+    "matte_stability": {
+     "type": "number",
+     "description": "matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses 0.5 per frame on static-camera frames (0.010 = 1 %).",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "matte_min_area": {
+     "type": "number",
+     "description": "matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face.",
+     "minimum": 0,
+     "maximum": 1
     }
    }
   },

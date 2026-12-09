@@ -41,7 +41,7 @@ dependencies = [
 asr = ["faster-whisper>=1.1"]                       # MIT; CPU int8 or CUDA
 cut = ["auto-editor>=29"]                           # Unlicense
 audio = ["ffmpeg-normalize>=1.30", "pyloudnorm>=0.1.1"]  # MIT, MIT
-matte = ["rembg[cpu]>=2.0.60"]                      # MIT (always with an explicit BiRefNet model)
+matte = ["onnxruntime>=1.18", "mediapipe>=0.10.14"]  # MIT, Apache-2.0 (BiRefNet ONNX on onnxruntime; never rembg)
 ocr = ["rapidocr>=3.0", "onnxruntime>=1.18"]        # Apache-2.0, MIT
 face = ["onnxruntime>=1.18", "mediapipe>=0.10.14"]  # MIT, Apache-2.0 (YuNet runs on onnxruntime; no OpenCV needed)
 publish = ["google-api-python-client>=2.100", "google-auth-oauthlib>=1.2"]  # Apache-2.0

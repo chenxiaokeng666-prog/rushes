@@ -18,7 +18,21 @@ from pathlib import Path
 
 from .util import log, which
 
-ACCELS = ["auto", "cpu", "cuda", "rocm", "vulkan", "vaapi", "qsv", "amf", "metal", "videotoolbox", "directml", "openvino"]
+# The backend vocabulary, in one place.
+# Model-runtime backends (ONNX Runtime execution providers, torch devices) an engine may list, best first, CPU last.
+MODEL_BACKENDS: tuple[str, ...] = ("cuda", "rocm", "coreml", "directml", "openvino", "mps", "cpu")
+# Accel values that only pick ffmpeg encoders/decoders (and whisper.cpp's GGML backends); they leave engines alone,
+# except the explicit aliases below.
+ENCODER_ACCELS: tuple[str, ...] = ("vulkan", "vaapi", "qsv", "amf", "metal", "videotoolbox")
+# hardware.accel value -> the model backend it means: "metal" (the Apple GPU) runs ONNX models through CoreML.
+ACCEL_MODEL_BACKEND: dict[str, str] = {"metal": "coreml"}
+ACCELS = ["auto", "cpu", *(b for b in MODEL_BACKENDS if b != "cpu"), *ENCODER_ACCELS]
+
+
+def model_backend(accel: str) -> str:
+    """The model-runtime backend a ``hardware.accel`` value (or engine backend) names: ``metal`` -> ``coreml``."""
+    return ACCEL_MODEL_BACKEND.get(accel, accel)
+
 
 # What each stage can run on, fastest first. "encode"/"decode" are ffmpeg; "asr" is whisper.cpp / faster-whisper;
 # "onnx" is ONNX Runtime execution providers (matting, OCR, detection); "torch" is PyTorch devices (plugins).
@@ -29,9 +43,9 @@ STAGE_BACKENDS: dict[str, dict[str, list[str]]] = {
         "decode": ["cuda", "videotoolbox", "qsv", "vaapi", "cpu"],
     },
     "shorts": {"encode": ["cuda", "videotoolbox", "qsv", "vaapi", "amf", "cpu"]},
-    "picture": {"onnx": ["cuda", "rocm", "directml", "metal", "openvino", "cpu"], "torch": ["cuda", "rocm", "metal", "cpu"]},
-    "thumbnails": {"onnx": ["cuda", "rocm", "directml", "metal", "openvino", "cpu"]},
-    "scan": {"onnx": ["cuda", "rocm", "directml", "metal", "openvino", "cpu"]},
+    "picture": {"onnx": ["cuda", "rocm", "directml", "coreml", "openvino", "cpu"], "torch": ["cuda", "rocm", "mps", "cpu"]},
+    "thumbnails": {"onnx": ["cuda", "rocm", "directml", "coreml", "openvino", "cpu"]},
+    "scan": {"onnx": ["cuda", "rocm", "directml", "coreml", "openvino", "cpu"]},
     "audio": {"cpu": ["cpu"]},
 }
 
@@ -115,7 +129,7 @@ def detect(probe_encoders: bool = True) -> dict:
         tools[t] = which(t)
     node_v = _cmd(["node", "--version"]).strip() if tools["node"] else ""
     py = {}
-    for mod in ("faster_whisper", "onnxruntime", "torch", "rembg", "rapidocr", "googleapiclient", "anthropic", "pyloudnorm"):
+    for mod in ("faster_whisper", "onnxruntime", "mediapipe", "torch", "rapidocr", "googleapiclient", "anthropic", "pyloudnorm"):
         py[mod] = importlib.util.find_spec(mod) is not None
     ort = []
     if py["onnxruntime"]:
@@ -366,23 +380,36 @@ def workers_for(mem_gb: float, max_memory_gb: float, cpu_count: int) -> int:
     return max(1, cpus if fit >= cpus else int(fit))
 
 
-# backend -> ONNX Runtime execution providers, best first (the one place this mapping lives)
-_BACKEND_PROVIDERS: dict[str, tuple[str, ...]] = {
+# model backend -> ONNX Runtime execution providers, best first (the one place this mapping lives; mps is torch only)
+BACKEND_PROVIDERS: dict[str, tuple[str, ...]] = {
     "cuda": ("CUDAExecutionProvider",),
     "rocm": ("MIGraphXExecutionProvider", "ROCMExecutionProvider"),
     "coreml": ("CoreMLExecutionProvider",),
-    "metal": ("CoreMLExecutionProvider",),
     "directml": ("DmlExecutionProvider",),
     "openvino": ("OpenVINOExecutionProvider",),
+    "mps": (),
     "cpu": ("CPUExecutionProvider",),
 }
+assert set(BACKEND_PROVIDERS) == set(MODEL_BACKENDS)
+
+
+def ort_backend_available(backend: str) -> bool:
+    """onnxruntime is installed and offers an execution provider for ``backend`` (CPU: always)."""
+    if importlib.util.find_spec("onnxruntime") is None:
+        return False
+    b = model_backend(backend)
+    if b == "cpu":
+        return True
+    import onnxruntime as ort  # noqa: PLC0415
+
+    return bool(set(BACKEND_PROVIDERS.get(b, ())) & set(ort.get_available_providers()))
 
 
 def ort_provider_names(backends: list[str], available: list[str]) -> list[str]:
     """Map backends to execution providers; drop unavailable ones (logged); CPU is always last."""
     out: list[str] = []
     for b in backends:
-        names = _BACKEND_PROVIDERS.get(b, (b,))  # a full provider name passes through
+        names = BACKEND_PROVIDERS.get(model_backend(b), (b,))  # a full provider name passes through
         got = [n for n in names if n in available and n != "CPUExecutionProvider"]
         if not got and b != "cpu" and not b.endswith("ExecutionProvider"):
             log(f"hardware: onnxruntime has no provider for backend {b}; dropped")
@@ -390,12 +417,23 @@ def ort_provider_names(backends: list[str], available: list[str]) -> list[str]:
     return out + ["CPUExecutionProvider"]
 
 
-def ort_session(model: Path, providers: list[str]):  # noqa: ANN201
-    """An ONNX Runtime session with the CPU memory arena disabled (about 0.4 GB saved per worker)."""
+def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, threads: int = 0):  # noqa: ANN201
+    """An ONNX Runtime session with the CPU memory arena disabled (about 0.4 GB saved per worker).
+
+    ``low_memory`` (big vision models such as BiRefNet): no memory pattern pre-planning and no graph optimisation
+    (fused graphs keep larger intermediates alive; measured on BiRefNet portrait at 1024 px on CPU: peak 8.2 GB with
+    full optimisation, 7.6 GB without, about 15 % slower), one inter-op thread. ``threads`` caps intra-op threads
+    (0 = onnxruntime's default)."""
     import onnxruntime as ort  # noqa: PLC0415 - optional extra
 
     opts = ort.SessionOptions()
     opts.enable_cpu_mem_arena = False
+    if low_memory:
+        opts.enable_mem_pattern = False
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        opts.inter_op_num_threads = 1
+    if threads > 0:
+        opts.intra_op_num_threads = int(threads)
     names = ort_provider_names(providers, ort.get_available_providers())
     return ort.InferenceSession(str(model), sess_options=opts, providers=names)
 
@@ -403,7 +441,7 @@ def ort_session(model: Path, providers: list[str]):  # noqa: ANN201
 def available_backends(caps: dict) -> list[str]:
     """Model-runtime backends the detected onnxruntime providers offer, best first, CPU last."""
     have = set(caps.get("onnxruntime_providers", []))
-    out = [b for b in STAGE_BACKENDS["picture"]["onnx"] if b != "cpu" and have & set(_BACKEND_PROVIDERS.get(b, ()))]
+    out = [b for b in STAGE_BACKENDS["picture"]["onnx"] if b != "cpu" and have & set(BACKEND_PROVIDERS.get(b, ()))]
     return out + ["cpu"]
 
 
@@ -411,8 +449,8 @@ def available_backends(caps: dict) -> list[str]:
 UNTESTED_BACKENDS = frozenset({"cuda", "rocm", "coreml", "directml", "openvino", "mps"})
 # Engine id -> what is slow on CPU (DESIGN 13 budgets).
 SLOW_ON_CPU = {"matte/birefnet": "about 10-15x real time on CPU (DESIGN 13); a GPU backend avoids this"}
-# Families whose engines are not registered yet (matte arrives in V2): engine and memory placeholders only.
-PLACEHOLDER_FAMILIES: dict[str, dict] = {"matte": {"engine": "matte/birefnet", "mem_gb": 4.0}}
+# Families whose engines are not registered yet: engine and memory placeholders only (none left: matte has engines).
+PLACEHOLDER_FAMILIES: dict[str, dict] = {}
 
 
 def stage_plan(profile, caps: dict) -> dict[str, dict]:  # noqa: ANN001

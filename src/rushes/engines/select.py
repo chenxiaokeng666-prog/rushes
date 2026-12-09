@@ -1,6 +1,7 @@
 """Engine selection: the profile picks the engine, the licence gate filters, hardware picks the backend (ADR 0011).
 
-``<family>.engine`` names an engine id, or ``auto`` for the first registered engine (registration order is the fixed,
+``<family>.engine`` names an engine id (or its short name without the family, ``birefnet`` for ``matte/birefnet``),
+or ``auto`` for the first registered engine (registration order is the fixed,
 documented order) that passes the licence gate and has a backend whose probe passes. ``hardware.accel`` set to a
 model-runtime backend (``ENGINE_BACKENDS``: cpu, cuda, rocm, ...) restricts engines to that one plus CPU; encoder-only
 values (vaapi, qsv, ...) do not. Subprocess (plugin) engines run only when listed in ``plugins.allow``. The selected
@@ -15,7 +16,7 @@ from typing import TYPE_CHECKING
 import jsonschema
 
 from ..contract import RushesError
-from ..hardware import available_backends
+from ..hardware import available_backends, model_backend
 from ..util import log
 from .ports import ENGINE_BACKENDS, PORTS, BoundEngine, Engine, EngineError, Port
 
@@ -30,6 +31,7 @@ def allowed(engine: Engine, allow: set[str]) -> bool:
 
 def probed_backends(engine: Engine, accel: str = "auto") -> tuple[str, ...]:
     prefs = list(engine.manifest.backends)
+    accel = model_backend(accel)
     if accel in ENGINE_BACKENDS:
         kept = [b for b in prefs if b in (accel, "cpu")]
         if kept != prefs:
@@ -54,6 +56,8 @@ def _resolve(port: Port, choice: str, allow: set[str], accel: str, stage: str | 
         cands = list(engines.values())
     elif choice in engines:
         cands = [engines[choice]]
+    elif "/" not in choice and f"{family}/{choice}" in engines:  # short name: matte.engine = "birefnet"
+        cands = [engines[f"{family}/{choice}"]]
     else:
         raise RushesError(
             "profile_invalid",

@@ -66,7 +66,7 @@ def test_frames_sum_to_runtime(spans, fps):
     assert all(p.f0 == round(p.out0 * fps) for p in ps)
     assert all(p.f1 == round(p.out1 * fps) for p in ps)
     assert ps[0].out0 == 0.0 and all(a.out1 == b.out0 and a.f1 == b.f0 for a, b in zip(ps, ps[1:]))
-    assert all(p.rush == "primary" for p in ps)
+    assert all(p.rush == "main" for p in ps)
     assert all(abs((p.out1 - p.out0) - (p.src1 - p.src0)) < 1e-5 for p in ps)  # 1:1 speed in v0.2
     assert all(abs(p.frames - (p.src1 - p.src0) * fps) <= 1 + 1e-6 for p in ps)  # each piece within one frame of its length
 
@@ -151,7 +151,7 @@ def test_tiny_pieces_fade_clamped(tmp_path):
     edl = build_edl(ctx)
     assert len(edl["pieces"]) == 1 and not edl["reject"]
     p = edl["pieces"][0]
-    assert p["rush"] == "primary" and p["f0"] == 0 and p["f1"] == round(p["out1"] * 29.97) == round(edl["runtime"] * 29.97)
+    assert p["rush"] == "main" and p["f0"] == 0 and p["f1"] == round(p["out1"] * 29.97) == round(edl["runtime"] * 29.97)
     assert {"src0", "src1", "out0", "out1", "sids"} <= set(p)  # v0.1 fields kept
     jsonschema.validate(edl, json.loads(SCHEMA.read_text()))
 

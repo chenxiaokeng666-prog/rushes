@@ -10,7 +10,7 @@ Plans the look of the video: single camera or picture-in-picture, how a source w
 
 **Simple.** Layout, fit, denoise, LUT and eq are implemented. Planned, and not in v0.1:
 
-- Background blur with a person matte from BiRefNet, run through rembg with an **explicit** model name, plus a temporal alpha filter to stop edge flicker. The rembg default model (`bria-rmbg`) is non-commercial and must never be the default.
+- Background blur with the subject matte from the [matte](matte.md) stage (BiRefNet ONNX with an **explicit** model name, plus a temporal alpha filter to stop edge flicker). rembg is not used: its default model (`bria-rmbg`) is non-commercial.
 - Deterministic skin evening (frequency separation), with no generative face models.
 - Auto-zoom for screen recordings, driven by a cursor and click log.
 
@@ -24,7 +24,7 @@ Alternatives:
 
 | Tool | Licence | Note |
 |---|---|---|
-| BiRefNet via rembg | MIT code and weights | Roadmap: soft person matte. Use an explicit model. |
+| BiRefNet (ONNX, matte stage) | MIT code and weights | Soft person matte, see [matte](matte.md). Always an explicit model. |
 | MediaPipe | Apache-2.0 | Roadmap: face and person mask. |
 | SAM 3 | Meta custom licence (commercial use allowed with a prohibited-use list) | Plugin only. |
 | MatAnyone 2 | S-Lab 1.0, non-commercial | Plugin only. Never a default. |

@@ -180,6 +180,14 @@ SPEC: dict[str, dict[str, tuple]] = {
         "music": (S, "Path to a music bed (licence recorded in the take's manifest); empty = none.", {}),
         "music_duck_db": (F, "Music level under speech, in dB below the voice.", {"minimum": 0, "maximum": 40}),
     },
+    "matte": {
+        "enabled": (
+            B,
+            "Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, "
+            "bokeh and cut-out camera overlays; heavy (see matte.engine).",
+            {},
+        ),
+    },
     "captions": {
         "burn": (B, "Burn captions into the master.", {}),
         "style": (
@@ -234,6 +242,18 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_pause": (F, "Longest pause left between words in the master (s).", {"minimum": 0}),
         "contact_sheet": (B, "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance.", {}),
         "warn_only": (L, "Gate names that warn instead of failing.", {"items": {"type": S}}),
+        "matte_stability": (
+            F,
+            "matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses "
+            "0.5 per frame on static-camera frames (0.010 = 1 %).",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "matte_min_area": (
+            F,
+            "matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the "
+            "face track has a face.",
+            {"minimum": 0, "maximum": 1},
+        ),
     },
     "package": {
         "llm": (B, "Ask the configured LLM for title variants, a description lead and tags (all validated by code).", {}),

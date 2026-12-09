@@ -26,7 +26,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `accel` | string | `auto`, `cpu`, `cuda`, `rocm`, `vulkan`, `vaapi`, `qsv`, `amf`, `metal`, `videotoolbox`, `directml`, `openvino` | Compute backend: auto picks the fastest working one per stage and falls back to CPU. |
+| `accel` | string | `auto`, `cpu`, `cuda`, `rocm`, `coreml`, `directml`, `openvino`, `mps`, `vulkan`, `vaapi`, `qsv`, `amf`, `metal`, `videotoolbox` | Compute backend: auto picks the fastest working one per stage and falls back to CPU. |
 | `codec` | string | `h264`, `hevc`, `av1` | Delivery video codec for the master. |
 | `quality` | integer | 0..51 | Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage. |
 | `max_memory_gb` | number | 0.. | Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM). |
@@ -142,6 +142,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `music` | string |  | Path to a music bed (licence recorded in the take's manifest); empty = none. |
 | `music_duck_db` | number | 0..40 | Music level under speech, in dB below the voice. |
 
+## [matte]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, bokeh and cut-out camera overlays; heavy (see matte.engine). |
+
 ## [captions]
 
 | Key | Type | Allowed | What it does |
@@ -183,6 +189,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `max_pause` | number | 0.. | Longest pause left between words in the master (s). |
 | `contact_sheet` | boolean |  | Write out/contact.jpg (one frame every few seconds) for a quick human or model glance. |
 | `warn_only` | array |  | Gate names that warn instead of failing. |
+| `matte_stability` | number | 0..1 | matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses 0.5 per frame on static-camera frames (0.010 = 1 %). |
+| `matte_min_area` | number | 0..1 | matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face. |
 
 ## [package]
 
@@ -255,6 +263,14 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 |---|---|---|
 | `min_score` | number | Detection confidence below which a face is ignored. |
 | `nms` | number | Overlap (IoU) above which two detections count as the same face. |
+
+## [matte.params]
+
+| Key | Type | What it does |
+|---|---|---|
+| `model` | string | BiRefNet model, always named: hr-matting (2048 px input, best hair; slow on CPU), portrait (1024 px) or general-lite (1024 px, fastest). Fetch it first: rushes models fetch birefnet-<model>. |
+| `temporal` | number | Strength of the motion-adaptive temporal alpha filter: 0 = per-frame mattes, 1 = strongest smoothing on still pixels (moving pixels always follow the new frame). |
+| `mediapipe_model` | string | matte/mediapipe segmenter: multiclass (hair is its own class; person = 1 - background) or selfie (smaller, single class). |
 
 ## brand.toml `[brand]`
 
