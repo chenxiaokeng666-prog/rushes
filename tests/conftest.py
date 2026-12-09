@@ -49,6 +49,9 @@ def _isolated_user_cache(tmp_path, monkeypatch, request):
     # start their own and set the variables themselves
     for k in [k for k in os.environ if k.startswith("RUSHES_REMOTE_")]:
         monkeypatch.delenv(k)
+    from rushes.engines.remote import reset_clients
+
+    reset_clients()  # shared per-URL clients keep their health answer for the process: never across tests
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
     monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "user-cache"))
     real = request.node.get_closest_marker("slow") is not None

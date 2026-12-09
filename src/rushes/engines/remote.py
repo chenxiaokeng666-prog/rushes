@@ -48,6 +48,7 @@ import hashlib
 import http.client
 import importlib
 import json
+import math
 import os
 import re
 import time
@@ -231,6 +232,7 @@ class Client:
         self.wake = wake if wake is not None else (command_waker(cfg.wake_cmd) if cfg.wake_cmd else None)
         self._woken = False
         self._health: tuple[float, dict] | None = None
+        self._down: EngineError | None = None  # the worker did not answer health (after the wake): not asked again
         self._have: set[str] = set()
 
     def _req(self, method: str, path: str, body: bytes | None = None, *, timeout: float, auth: bool = True):  # noqa: ANN202
@@ -272,9 +274,21 @@ class Client:
             return EngineError("bad_input", "not found")
         return EngineError("unavailable", f"remote worker {method} {path.split('?')[0]}: HTTP {e.code} {msg}")
 
-    def health(self, max_age: float = 30.0) -> dict:
-        """The worker's health. When it does not answer and a wake hook is set, wake its machine once (per client)
-        and retry until ``wake_timeout``; still nothing is ``unavailable``."""
+    def health(self, max_age: float = math.inf) -> dict:
+        """The worker's health, asked once per client by default (``max_age`` seconds to ask again): engine choice and
+        cache keys see one answer for the whole run. When it does not answer and a wake hook is set, wake its machine
+        once (per client) and retry until ``wake_timeout``; still nothing is ``unavailable``, and that answer is kept
+        too, so a run waits for a worker that is down at most once. A busy worker refuses jobs at run time instead."""
+        if self._down is not None:
+            raise self._down
+        try:
+            return self._health_woken(max_age)
+        except EngineError as e:
+            if e.kind == "unavailable":
+                self._down = e
+            raise
+
+    def _health_woken(self, max_age: float) -> dict:
         try:
             return self._health_once(max_age)
         except EngineError as e:
@@ -378,6 +392,23 @@ class Client:
             pass  # the worker also deletes jobs nobody collected
 
 
+_CLIENTS: dict[RemoteConfig, Client] = {}
+
+
+def shared_client(cfg: RemoteConfig) -> Client:
+    """The one `Client` of this process for ``cfg`` (one URL, token, timeouts): every selection and cache key of a run
+    shares it, so the worker is probed (and woken) at most once per run."""
+    c = _CLIENTS.get(cfg)
+    if c is None:
+        c = _CLIENTS[cfg] = Client(cfg)
+    return c
+
+
+def reset_clients() -> None:
+    """Forget every shared client and its health answer (tests; a long-lived process that wants a fresh probe)."""
+    _CLIENTS.clear()
+
+
 def _lines(r: Any) -> Iterator[dict]:
     for raw in r:
         line = raw.decode("utf-8", "replace").strip()
@@ -443,7 +474,7 @@ def worker_for(
             return None
         if cfg is None or (cfg.families is not None and m.family not in cfg.families):
             return None
-        client = Client(cfg)
+        client = shared_client(cfg)
     if m.isolation != "inproc" or not any(b != "cpu" for b in m.backends):
         return None
     rb = all_remote_backends(engine, client)
@@ -551,7 +582,7 @@ def wrap(
     acc = model_backend(accel or "auto")
     if acc == "cpu":
         return engine, backends
-    rem = RemoteEngine(engine, Client(cfg))
+    rem = RemoteEngine(engine, shared_client(cfg))
     rb = remote_backends(engine, rem.client)
     if acc in ENGINE_BACKENDS:
         rb = tuple(b for b in rb if b == PREFIX + acc)

@@ -466,3 +466,64 @@ def test_conftest_clears_remote_env():
     import os
 
     assert [k for k in os.environ if k.startswith("RUSHES_REMOTE_")] == []
+
+
+# ---------------------------------------------------------------------------------------------- cache keys and probes
+def _count_health(w: Running) -> list[int]:
+    calls: list[int] = []
+    real = w.worker.health
+
+    def counted() -> dict:
+        calls.append(1)
+        return real()
+
+    w.worker.health = counted
+    return calls
+
+
+def test_disabled_stage_key_makes_no_http_call(worker_factory, ctx_factory, monkeypatch):
+    """A disabled matte stage's cache key holds no engine fingerprint, so computing it never probes the worker."""
+    from rushes.pipeline import cache_key, load_stages
+
+    w = worker_factory()
+    calls = _count_health(w)
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    # the matte stage on the fake GPU engine (the real matte engines need the matte extra)
+    st = dataclasses.replace(load_stages()["matte"], engine="fake")
+    ctx = ctx_factory(**{"matte.enabled": False, "fake.engine": "fake/flaky-gpu"})
+    k1, k2 = cache_key(ctx, st), cache_key(ctx, st)
+    assert k1 == k2
+    assert calls == []
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")  # an unreachable worker gives the same key
+    assert cache_key(ctx, st) == k1
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    ctx = ctx_factory(**{"matte.enabled": True, "fake.engine": "fake/flaky-gpu"})
+    assert cache_key(ctx, st) != k1 and len(calls) == 1  # enabled: the engine (and the worker) is part of the key
+
+
+def test_one_health_probe_per_url_per_process(worker_factory, ctx_factory, monkeypatch):
+    """N selections (N cache keys) share one client per URL and its health answer: one probe, not N."""
+    w = worker_factory()
+    calls = _count_health(w)
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+    for _ in range(5):
+        assert select("fake", ctx).backends[0] == "remote:cuda"
+    assert len(calls) == 1
+
+
+def test_unreachable_worker_is_probed_and_woken_once(ctx_factory, monkeypatch, tmp_path):
+    """A worker that does not answer is asked (and its wake command run) once per process, not once per key."""
+    marker = tmp_path / "woken"
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("RUSHES_REMOTE_PROBE_TIMEOUT", "0.5")
+    monkeypatch.setenv("RUSHES_REMOTE_WAKE", f"sh -c 'echo x >> {marker}'")
+    monkeypatch.setenv("RUSHES_REMOTE_WAKE_TIMEOUT", "0.5")
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+    t0 = time.monotonic()
+    for _ in range(4):
+        assert select("fake", ctx).backends == ("cuda", "cpu")
+    assert marker.read_text().count("x") == 1
+    assert time.monotonic() - t0 < 4.0
