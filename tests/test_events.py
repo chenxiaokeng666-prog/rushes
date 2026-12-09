@@ -259,3 +259,95 @@ def test_property_runner_sequences_well_formed(plan, monkeypatch):
                 else:
                     want = {"fail": "stage_failed", "crash": "internal", "interrupt": "interrupted"}[b]
                     assert e["type"] == "error" and e["kind"] == want
+
+
+# ------------------------------------------------------------------------------------------------ contract and CLI
+
+from rushes.cli import main  # noqa: E402
+
+from .conftest import SAMPLE_ARGS, has_ffmpeg  # noqa: E402
+
+
+def test_contract_has_event_schema(capsys):
+    from rushes.contract import contract, contract_markdown
+
+    c = contract()["events"]
+    assert c["schema"] == SCHEMA_ID and c["json_schema"] == load_schema() and c["file"] == "work/events.ndjson"
+    assert set(c["types"]) == set(load_schema()["properties"]["type"]["enum"])
+    assert "--events" in contract()["commands"]["run"]["flags"]
+    assert "## Event stream" in contract_markdown()
+    assert main(["contract", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["events"]["schema"] == SCHEMA_ID
+
+
+def test_bad_events_target_is_usage(tmp_path, capsys):
+    take = tmp_path / "take"
+    take.mkdir()
+    rc = main(["run", str(take), "--events", "fd:x", "--json"])
+    assert rc == 2 and json.loads(capsys.readouterr().out)["error"]["kind"] == "usage"
+
+
+def _stdout_lines(out: str) -> tuple[list[dict], dict]:
+    lines = [json.loads(x) for x in out.splitlines()]  # every stdout line is one JSON object
+    assert lines and "rushes_json" in lines[-1], "the envelope is the last line"
+    assert all(e.get("schema") == SCHEMA_ID for e in lines[:-1])
+    return lines[:-1], lines[-1]
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_sample_run_events_every_stage_in_order(sample_run):
+    """The session's full sample-take run: work/events.ndjson has start then done for every stage, in order."""
+    from rushes.pipeline import STAGE_NAMES
+
+    evs = _read_events(sample_run.out)
+    assert check_sequence(evs) == []
+    assert evs[0]["stages"] == STAGE_NAMES and evs[-1]["ok"] is True
+    assert [e["stage"] for e in evs if e["type"] == "start"] == STAGE_NAMES
+    assert [e["stage"] for e in evs if e["type"] == "done"] == STAGE_NAMES
+    assert all(e["cache"] in ("miss", "skip") for e in evs if e["type"] == "done")  # a fresh run folder
+    assert any(e["type"] == "gate" and e["stage"] == "qa" for e in evs)
+    prog = [e for e in evs if e["type"] == "progress" and e["stage"] == "render"]
+    assert prog and prog[-1]["fraction"] == 1.0
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_rerun_events_on_stdout_cached_hits(sample_run, capfd):
+    """--events -: NDJSON events on stdout, then the envelope as the last (compact) line; every stage a cache hit."""
+    from rushes.pipeline import STAGE_NAMES
+
+    rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--json", "--events", "-"])
+    evs, env = _stdout_lines(capfd.readouterr().out)
+    assert rc == 0 and env["ok"] is True and env["command"] == "run"
+    assert check_sequence(evs) == []
+    done = {e["stage"]: e["cache"] for e in evs if e["type"] == "done"}
+    assert list(done) == STAGE_NAMES
+    assert {s: c for s, c in done.items() if c != "hit" and c != "skip"} == {}
+    assert _read_events(sample_run.out) == evs  # the work file holds the same run
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_failing_stage_emits_error_before_envelope(sample_run, capfd):
+    rc = main(
+        ["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--to", "scan",
+         "--set", 'scan.words=["Welcome"]', "--json", "--events", "-"]
+    )  # fmt: skip
+    evs, env = _stdout_lines(capfd.readouterr().out)
+    assert rc == 1 and env["ok"] is False and env["error"]["stage"] == "scan"
+    assert check_sequence(evs) == []
+    err = [e for e in evs if e["type"] == "error"]
+    assert len(err) == 1 and err[0]["stage"] == "scan" and err[0]["kind"] == env["error"]["kind"] and err[0]["fix"]
+    assert evs[-1]["type"] == "run_end" and evs[-1]["ok"] is False and evs[-1]["failed"] == "scan"
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_events_to_fd_keep_stdout_one_envelope(sample_run, capfd):
+    r, w = os.pipe()
+    try:
+        rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--to", "ingest", "--json",
+                   "--events", f"fd:{w}"])  # fmt: skip
+    finally:
+        os.close(w)
+    with os.fdopen(r) as f:
+        evs = [json.loads(x) for x in f.read().splitlines()]
+    assert rc == 0 and json.loads(capfd.readouterr().out)["ok"] is True  # stdout: the indented envelope alone
+    assert check_sequence(evs) == [] and [e["type"] for e in evs] == ["run_start", "start", "done", "run_end"]

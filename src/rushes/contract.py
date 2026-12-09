@@ -80,9 +80,10 @@ def envelope(
     }
 
 
-def emit(env: dict) -> int:
-    """Print the envelope as the only thing on stdout; return the process exit code."""
-    sys.stdout.write(json.dumps(env, indent=1, default=str) + "\n")
+def emit(env: dict, compact: bool = False) -> int:
+    """Print the envelope as the only thing on stdout (``compact``: on one line, the last line after NDJSON events of
+    ``rushes run --events -``); return the process exit code."""
+    sys.stdout.write(json.dumps(env, indent=None if compact else 1, default=str) + "\n")
     sys.stdout.flush()
     if env["ok"]:
         return EXIT["ok"]
@@ -124,7 +125,34 @@ def contract() -> dict:
         "error_kinds": sorted(ERROR_KINDS),
         "exit_codes": EXIT,
         "commands": cmds,
+        "events": events_contract(),
     }
+
+
+def events_contract() -> dict:
+    """The progress event stream (``rushes.events``): its schema id, types, where it goes and the JSON Schema."""
+    from .events import SCHEMA_ID, WORK_FILE, load_schema  # noqa: PLC0415
+
+    s = load_schema()
+    return {
+        "schema": SCHEMA_ID,
+        "types": s["properties"]["type"]["enum"],
+        "flag": "rushes run --events -|fd:N|PATH",
+        "file": f"work/{WORK_FILE}",
+        "json_schema": s,
+    }
+
+
+_EVENT_MEANING = {
+    "run_start": "`stages` (in order), `take`, `outdir`, `profile`",
+    "start": "a stage starts: `stage`, `layer`, `index` of `of`",
+    "progress": "`fraction`, `piece` of `pieces`, `frames`, `fps`, `eta_s`, `message` (each when known)",
+    "preview": "a file to look at: `path` (relative to the run folder), `kind` (image / video), `piece`",
+    "gate": "one quality gate: `gate`, `ok`, `warn_only`",
+    "done": "terminal: `secs`, `cache` (`hit`, `miss` or `skip`)",
+    "error": "terminal: `kind` (an error kind above), `message`, `fix`, `secs`",
+    "run_end": "`ok`, `failed` (the stage, or null), `secs`",
+}
 
 
 _KIND_MEANING = {
@@ -168,4 +196,17 @@ def contract_markdown() -> str:
     for k in c["error_kinds"]:
         L.append(f"| `{k}` | {EXIT[k]} | {_KIND_MEANING.get(k, '')} |")
     L += ["", f"Other exit statuses: `ok` {EXIT['ok']}, `outdated` {EXIT['outdated']} (`rushes deps check --fail-outdated`).", ""]
+    ev = c["events"]
+    L += [
+        "## Event stream",
+        "",
+        f"`{ev['flag']}` streams `{ev['schema']}` events as JSON lines; every run also writes them to `{ev['file']}`.",
+        "With `--events -` stdout holds the events, then the envelope as the last line, on one line. The JSON Schema is",
+        "`rushes contract --json` -> `data.events.json_schema`; see [events.md](events.md).",
+        "",
+        "| Type | Fields |",
+        "|---|---|",
+        *(f"| `{t}` | {_EVENT_MEANING.get(t, '')} |" for t in ev["types"]),
+        "",
+    ]
     return "\n".join(L)

@@ -37,9 +37,15 @@ def _command(args: argparse.Namespace) -> str:
     return f"{args.cmd} {action}" if action else args.cmd
 
 
+def _events_on_stdout(raw: list[str]) -> bool:
+    """``--events -``: stdout carries NDJSON events, so the envelope goes on one line, last."""
+    return "--events=-" in raw or any(a == "--events" and b == "-" for a, b in zip(raw, raw[1:]))
+
+
 def _out(args: argparse.Namespace, data: object, text: str, warnings: list[str] | None = None) -> None:
     if getattr(args, "json", False):
-        emit(envelope(_command(args), True, data, warnings=warnings))  # type: ignore[arg-type]
+        compact = getattr(args, "events", None) == "-"
+        emit(envelope(_command(args), True, data, warnings=warnings), compact=compact)  # type: ignore[arg-type]
     else:
         print(text)
 
@@ -65,12 +71,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         if s and s not in STAGE_NAMES:
             raise RushesError("usage", f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", fix="use one of `rushes stages`")
     ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
+    if args.events:
+        from .events import Events, open_target  # noqa: PLC0415
+
+        ctx.events = Events(sinks=[open_target(args.events)])
     try:
         ok = run(ctx, args.from_, args.to, args.force, args.only)
     except KeyboardInterrupt:
         raise RushesError(
             "interrupted", "interrupted (Ctrl-C)", stage=ctx.failed, fix="re-run; finished stages stay cached"
         ) from None
+    finally:
+        ctx.events.close()
     st = load_state(ctx)
     summary = {
         "ok": ok,
@@ -86,7 +98,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     summary["error"] = f.get("error")
     err = RushesError(f.get("kind") or "stage_failed", f.get("error") or "", fix=f.get("fix") or "", stage=name)
     if args.json:
-        return emit(envelope("run", False, summary, err))
+        return emit(envelope("run", False, summary, err), compact=args.events == "-")
     print(f"FAILED: {ctx.outdir}\n{name}: {err.message}" + (f"\nfix: {err.fix}" if err.fix else ""), file=sys.stderr)
     return EXIT[err.kind]
 
@@ -526,6 +538,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--to", help="last stage")
     p.add_argument("--only", nargs="+", help="run only these stages")
     p.add_argument("--force", action="store_true", help="ignore the cache")
+    p.add_argument(
+        "--events",
+        metavar="TARGET",
+        help="stream progress events (rushes.event/1) as JSON lines: - (stdout, envelope last), fd:N or a file path",
+    )
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("status", help="stage table for a take")
@@ -654,7 +671,7 @@ def main(argv: list[str] | None = None) -> int:
         traceback.print_exc(file=sys.stderr)
         err = RushesError("internal", str(e), fix="re-run without --json to see the traceback, or report a bug")
     if _Parser.json_mode:
-        return emit(envelope(_command(args) if args else _argv_command(raw), False, {}, err))
+        return emit(envelope(_command(args) if args else _argv_command(raw), False, {}, err), compact=_events_on_stdout(raw))
     prefix = {"profile_invalid": "profile error: ", "publish_refused": "publish refused: "}.get(err.kind, "")
     print(prefix + err.message, file=sys.stderr)
     return EXIT[err.envelope_kind]
