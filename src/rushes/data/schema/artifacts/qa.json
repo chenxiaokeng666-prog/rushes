@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.qa/2",
+  "title": "QA report (out/qa.json)",
+  "description": "Every gate with its verdict; engines and plugins used.",
+  "type": "object",
+  "required": [
+    "schema",
+    "pass",
+    "gates",
+    "failed"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.qa/2"
+    },
+    "pass": {
+      "type": "boolean"
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
+    "failed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "warned": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "info": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "file": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}

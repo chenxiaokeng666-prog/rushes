@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.state/2",
+  "title": "Run state (state.json)",
+  "description": "Per stage: status, key, timings, backend, engine, fallbacks; history.",
+  "type": "object",
+  "required": [
+    "schema",
+    "stages",
+    "history"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.state/2"
+    },
+    "take": {
+      "type": "string"
+    },
+    "profile": {
+      "type": "string"
+    },
+    "created": {
+      "type": "string"
+    },
+    "stages": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "history": {
+      "type": "array"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": true
+}

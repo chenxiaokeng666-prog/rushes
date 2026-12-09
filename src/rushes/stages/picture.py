@@ -10,8 +10,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..artifacts import read_artifact, write_artifact
 from ..pipeline import Ctx, StageFailed, stage
-from ..util import jload, jsave, log
+from ..util import log
 
 KNOWN_PLUGINS = {
     "bgblur": "v0.2 (BiRefNet matte via rembg + temporal alpha filter)",
@@ -40,7 +41,7 @@ def fit_chain(fit: str, w: int, h: int) -> str:
 )
 def picture(ctx: Ctx) -> None:
     """Plan the look: layout, fit, denoise, LUT and grade, applied by render in a single ffmpeg pass."""
-    ing = jload(ctx.w("ingest.json"))
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
     P = ctx.profile.section("picture")
     for pl in P.get("plugins") or []:
         if pl not in KNOWN_PLUGINS:
@@ -77,5 +78,5 @@ def picture(ctx: Ctx) -> None:
         else None,
         "plugins_skipped": P.get("plugins") or [],
     }
-    jsave(ctx.w("picture.json"), plan)
+    write_artifact(ctx.w("picture.json"), "picture", plan)
     log(f"picture: {layout}, fit {P['fit']}, filters {pre or 'none'}")

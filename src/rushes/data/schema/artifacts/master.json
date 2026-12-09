@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.master/1",
+  "title": "Master render report (out/master.json)",
+  "description": "What the render wrote.",
+  "type": "object",
+  "required": [
+    "schema",
+    "file",
+    "runtime"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.master/1"
+    },
+    "file": {
+      "type": "string"
+    },
+    "runtime": {
+      "type": "number"
+    },
+    "width": {
+      "type": "integer"
+    },
+    "height": {
+      "type": "integer"
+    },
+    "encoder": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "captions_burned": {
+      "type": "boolean"
+    },
+    "pieces": {
+      "type": "integer"
+    }
+  },
+  "additionalProperties": true
+}

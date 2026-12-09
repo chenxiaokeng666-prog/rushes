@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.scan/1",
+  "title": "Secret and personal-data scan (work/scan.json)",
+  "description": "Hits with source and action.",
+  "type": "object",
+  "required": [
+    "schema",
+    "enabled",
+    "hits",
+    "review"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.scan/1"
+    },
+    "enabled": {
+      "type": "boolean"
+    },
+    "policy": {
+      "type": "string"
+    },
+    "hits": {
+      "type": "array"
+    },
+    "review": {
+      "type": "array"
+    }
+  },
+  "additionalProperties": true
+}

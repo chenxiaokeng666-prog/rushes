@@ -24,10 +24,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from .artifacts import read_artifact, write_artifact
 from .cache import RunLock, rush_hashes, stage_key
 from .contract import RushesError
 from .profiles import Profile
-from .util import fhash, jload, jsave, log, now, stderr_of
+from .util import fhash, jload, log, now, stderr_of
 
 if TYPE_CHECKING:
     from .engines import Engines
@@ -197,10 +198,10 @@ class Ctx:
     def edits(self) -> dict:
         """Human/agent overrides in the take folder: edits.json {"cut": [sentence ids], "keep": [ids], "chapters": [...]}."""
         f = self.take / "edits.json"
-        return jload(f) if f.exists() else {}
+        return read_artifact(f, "edits") if f.exists() else {}
 
 
-STATE_SCHEMA = 2
+STATE_SCHEMA = "rushes.state/2"
 
 
 @functools.lru_cache(maxsize=None)
@@ -268,7 +269,10 @@ def load_state(ctx: Ctx) -> dict:
     if not p.exists():
         return fresh
     st = jload(p)
-    if st.get("schema") != STATE_SCHEMA:  # cache keys changed: every stage re-runs (DESIGN 19, old run folders)
+    if st.get("schema") not in (
+        STATE_SCHEMA,
+        2,
+    ):  # 2: written by the first v0.2 builds, same layout  # cache keys changed: every stage re-runs (DESIGN 19, old run folders)
         note = f"state schema {st.get('schema', 1)} -> {STATE_SCHEMA}: every stage re-runs"
         return {**fresh, "created": st.get("created", fresh["created"]), "history": st.get("history", []), "notes": [note]}
     return st
@@ -282,7 +286,8 @@ def mark(ctx: Ctx, name: str, status: str, **info: Any) -> None:
         {"at": now(), "stage": name, "status": status, **{k: v for k, v in info.items() if k in ("note", "error")}}
     )
     st["history"] = st["history"][-500:]
-    jsave(state_path(ctx), st)
+    st["schema"] = STATE_SCHEMA
+    write_artifact(state_path(ctx), "state", st)
 
 
 def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:

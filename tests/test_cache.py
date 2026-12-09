@@ -155,7 +155,7 @@ def test_old_state_schema_reruns_with_note(sample_take):
     jsave(outdir / "state.json", {"take": "x", "stages": {"cut": {"status": "done", "key": "k"}}, "history": []})
     ctx = Ctx(take=sample_take, outdir=outdir, profile=load("base", None, None, None))
     s = load_state(ctx)
-    assert s["stages"] == {} and s["schema"] == 2 and s["notes"]
+    assert s["stages"] == {} and s["schema"] == "rushes.state/2" and s["notes"]
 
 
 def test_atomic_write_permissions(tmp_path):

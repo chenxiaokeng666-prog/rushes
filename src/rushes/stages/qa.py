@@ -10,11 +10,12 @@ from __future__ import annotations
 import math
 import re
 
+from ..artifacts import read_artifact, write_artifact
 from ..audiolab import measure
 from ..lint import lint_text
 from ..media import detect_runs, probe
 from ..pipeline import Ctx, StageFailed, stage
-from ..util import jload, jsave, log, run
+from ..util import log, run
 
 
 def contact_sheet(src: str, dst: str, runtime: float) -> None:
@@ -66,7 +67,7 @@ def qa(ctx: Ctx) -> None:
     g["av_sync"] = a is not None and abs(dv - da) * 1000 <= float(Q["av_sync_ms"])
     wav = ctx.w("qa_audio.wav")
     run(["ffmpeg", "-v", "error", "-y", "-i", F, "-map", "0:a:0", "-c:a", "pcm_f32le", wav])
-    ow = jload(ctx.w("words_out.json")) if ctx.w("words_out.json").exists() else []
+    ow = read_artifact(ctx.w("words_out.json"), "words_out") if ctx.w("words_out.json").exists() else []
     m = measure(wav, [(w[0], w[1]) for w in ow] or None)
     wav.unlink()
     target = float(ctx.p("audio.target_lufs"))
@@ -93,11 +94,11 @@ def qa(ctx: Ctx) -> None:
     for name, plat in ctx.profile.platforms.items():
         if (plat.get("aspect") == "9:16") == (H > W) and plat.get("max_duration_s"):
             g[f"platform_{name}"] = dur <= float(plat["max_duration_s"])
-    edl = jload(ctx.w("edl.json"))
+    edl = read_artifact(ctx.w("edl.json"), "edl")
     g["edl_valid"] = not edl.get("reject")
-    scan = jload(ctx.w("scan.json")) if ctx.w("scan.json").exists() else {"review": []}
+    scan = read_artifact(ctx.w("scan.json"), "scan") if ctx.w("scan.json").exists() else {"review": []}
     g["scan_clean"] = not scan.get("review")
-    cj = jload(ctx.w("captions.json")) if ctx.w("captions.json").exists() else {"lint": []}
+    cj = read_artifact(ctx.w("captions.json"), "captions") if ctx.w("captions.json").exists() else {"lint": []}
     info["caption_lint"] = cj.get("lint", [])[:20]
     g["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
     text = " ".join(w[2] for w in ow)
@@ -110,7 +111,7 @@ def qa(ctx: Ctx) -> None:
     if Q["contact_sheet"]:
         contact_sheet(str(F), str(ctx.o("contact.jpg")), dur)
     res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": str(F)}
-    jsave(ctx.o("qa.json"), res)
+    write_artifact(ctx.o("qa.json"), "qa", res)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
         raise StageFailed(

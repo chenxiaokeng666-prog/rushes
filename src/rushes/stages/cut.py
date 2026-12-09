@@ -16,10 +16,11 @@ import math
 import re
 from pathlib import Path
 
+from ..artifacts import read_artifact, write_artifact
 from ..lint import chapters as lint_chapters
 from ..pipeline import Ctx, StageFailed, stage
 from ..timeline import frame_pieces, from_dicts, to_output
-from ..util import jload, jsave, log, run, stderr_of, which
+from ..util import jload, log, run, stderr_of, which
 
 CUT_FLAGS = {"retake", "filler", "editor", "fragment", "false_start", "tangent", "aside_to_editor", "scan"}
 
@@ -273,11 +274,11 @@ def write_otio(pieces: list[dict], fps: float, src: str, path: Path) -> bool:
 
 
 def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
-    ing = jload(ctx.w("ingest.json"))
-    words = jload(ctx.w("words.json"))
-    sents = jload(ctx.w("sentences.json"))
-    flags = {int(k): v for k, v in jload(ctx.w("flags.json")).items()} if ctx.w("flags.json").exists() else {}
-    plan = jload(ctx.w("plan.json")) if ctx.w("plan.json").exists() else {"chapters": []}
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    words = read_artifact(ctx.w("words.json"), "words")
+    sents = read_artifact(ctx.w("sentences.json"), "sentences")
+    flags = {int(k): v for k, v in read_artifact(ctx.w("flags.json"), "flags").items()} if ctx.w("flags.json").exists() else {}
+    plan = read_artifact(ctx.w("plan.json"), "plan") if ctx.w("plan.json").exists() else {"chapters": []}
     E = {k: float(ctx.p(f"cut.{k}")) for k in ("max_pause", "pre_roll", "post_roll", "min_piece", "max_cuts_per_min")}
     eng = ctx.p("cut.engine", "words")
     if eng == "words" and not words:
@@ -329,7 +330,7 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         "reject": rej,
         "warnings": warn,
     }
-    jsave(ctx.w("edl.json"), edl)
+    write_artifact(ctx.w("edl.json"), "edl", edl)
     if ctx.p("render.export_timeline", True):
         if not write_otio(pieces, ing["fps"], ing["main"], ctx.o("timeline.otio")):
             write_cmx_edl(pieces, ing["fps"], Path(ing["main"]).name, ctx.o("timeline.edl"))

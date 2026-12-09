@@ -11,10 +11,11 @@ import json
 import shutil
 from pathlib import Path
 
+from ..artifacts import read_artifact, write_artifact
 from ..audiolab import measure
 from ..pipeline import Ctx, StageFailed, stage
 from ..timeline import from_dicts, words_in_pieces
-from ..util import jload, jsave, log, run, stderr_of, which
+from ..util import log, run, stderr_of, which
 
 
 def splice_graph(pieces: list[dict], fade_ms: int) -> str:
@@ -89,7 +90,7 @@ def loudnorm_2pass(src: Path, dst: Path, I: float, TP: float, pre: str = "") -> 
 def _words_out(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
     if not ctx.w("words.json").exists():
         return []
-    return [(t0, t1) for t0, t1, _w in words_in_pieces(jload(ctx.w("words.json")), from_dicts(pieces))]
+    return [(t0, t1) for t0, t1, _w in words_in_pieces(read_artifact(ctx.w("words.json"), "words"), from_dicts(pieces))]
 
 
 @stage(
@@ -102,7 +103,7 @@ def _words_out(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
 def audio(ctx: Ctx) -> None:
     """Cut the master audio to the EDL with click-free fades, clean and level the voice, normalise to the target loudness."""
     A = ctx.profile.section("audio")
-    edl = jload(ctx.w("edl.json"))
+    edl = read_artifact(ctx.w("edl.json"), "edl")
     edit = ctx.w("voice_edit.wav")
     splice(ctx.w("voice.wav"), edl["pieces"], int(ctx.p("cut.fade_ms", 30)), edit)
     words = _words_out(ctx, edl["pieces"])
@@ -231,7 +232,7 @@ def audio(ctx: Ctx) -> None:
         "no_clipping": fin["clipped"] == 0,
     }
     rep["pass"] = all(rep["gates"].values())
-    jsave(ctx.w("audio.json"), rep)
+    write_artifact(ctx.w("audio.json"), "audio", rep)
     log(
         f"audio: {before['I']:.1f} -> {fin['I']:.1f} LUFS, TP {fin['TP']:.1f} dBTP, crest {fin.get('crest')} dB, steps {rep['steps']}"
     )

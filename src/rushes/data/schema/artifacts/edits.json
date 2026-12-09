@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.edits/2",
+  "title": "Edits file (<take>/edits.json)",
+  "description": "Human/agent overrides. v1 files (cut, keep, chapters) are migrated on read; every field is optional.",
+  "type": "object",
+  "required": [
+    "schema"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.edits/2"
+    },
+    "cut": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      }
+    },
+    "keep": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      }
+    },
+    "chapters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "redact": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "rush": {
+            "type": "string"
+          },
+          "t0": {
+            "type": "number"
+          },
+          "t1": {
+            "type": "number"
+          },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "w": {
+            "type": "number"
+          },
+          "h": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "t0",
+          "t1",
+          "x",
+          "y",
+          "w",
+          "h"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "overlays": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "sid": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sid"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "thumbnail": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "frame": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "shorts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "integer"
+          },
+          "to": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ],
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

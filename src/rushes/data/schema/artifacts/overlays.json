@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.overlays/1",
+  "title": "Overlay manifest (work/overlays.json)",
+  "description": "Overlays in output time; the producing stages tighten this.",
+  "type": "object",
+  "required": [
+    "schema"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.overlays/1"
+    },
+    "overlays": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "out0": {
+            "type": "number"
+          },
+          "out1": {
+            "type": "number"
+          },
+          "box": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "clip": {
+            "type": "string"
+          },
+          "z": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "out0",
+          "out1"
+        ],
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

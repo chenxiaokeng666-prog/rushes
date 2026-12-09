@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.plan/1",
+  "title": "Plan (work/plan.json)",
+  "description": "Chapters by sentence id, topic, keywords; layout hints and proposals are added by their stages.",
+  "type": "object",
+  "required": [
+    "schema",
+    "chapters"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.plan/1"
+    },
+    "chapters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "source": {
+      "type": "string"
+    },
+    "topic": {
+      "type": "string"
+    },
+    "keywords": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": true
+}

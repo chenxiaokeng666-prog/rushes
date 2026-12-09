@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import re
 
+from ..artifacts import read_artifact, write_artifact
 from ..pipeline import Ctx, stage
-from ..util import jload, jsave, log, norm_words, run
+from ..util import log, norm_words, run
 from .captions import build_subs, caption_cfg, chunk_words
 from .cut import out_time
 from .picture import fit_chain
@@ -67,10 +68,10 @@ def shorts(ctx: Ctx) -> None:
     S = ctx.profile.section("shorts")
     n = int(S["count"])
     if n <= 0:
-        jsave(ctx.o("shorts.json"), [])
+        write_artifact(ctx.o("shorts.json"), "shorts", [])
         return
-    edl, ing = jload(ctx.w("edl.json")), jload(ctx.w("ingest.json"))
-    sents = jload(ctx.w("sentences.json"))
+    edl, ing = read_artifact(ctx.w("edl.json"), "edl"), read_artifact(ctx.w("ingest.json"), "ingest")
+    sents = read_artifact(ctx.w("sentences.json"), "sentences")
     spans = []
     for s in sents:
         if s["id"] not in edl["kept_sentences"]:
@@ -79,8 +80,8 @@ def shorts(ctx: Ctx) -> None:
         if a is not None and b is not None:
             spans.append({"id": s["id"], "t0": round(a, 3), "t1": round(b, 3), "text": s["text"]})
     wins = find_windows(spans, float(S["min_s"]), float(S["max_s"]), n)
-    ow = jload(ctx.w("words_out.json"))
-    plan = jload(ctx.w("picture.json"))
+    ow = read_artifact(ctx.w("words_out.json"), "words_out")
+    plan = read_artifact(ctx.w("picture.json"), "picture")
     W, H = int(S["width"]), int(S["height"])
     res = []
     for k, win in enumerate(wins, 1):
@@ -140,4 +141,4 @@ def shorts(ctx: Ctx) -> None:
         log(f"shorts: short_{k}.mp4 {T1 - T0:.1f}s (score {win['score']})")
     if not wins:
         log(f"shorts: no window of whole sentences between {S['min_s']} and {S['max_s']} s")
-    jsave(ctx.o("shorts.json"), res)
+    write_artifact(ctx.o("shorts.json"), "shorts", res)

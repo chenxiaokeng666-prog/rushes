@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.plan_llm/1",
+  "title": "LLM chapter proposal (work/plan_llm.json)",
+  "description": "The raw validated proposal; validators decide (ADR 0002).",
+  "type": "object",
+  "required": [
+    "schema"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.plan_llm/1"
+    }
+  },
+  "additionalProperties": true
+}

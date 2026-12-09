@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.ingest/2",
+  "title": "Ingest report (work/ingest.json)",
+  "description": "Rushes, geometry and probe results. Permissive: the multi-rush fields are tightened by the ingest rework.",
+  "type": "object",
+  "required": [
+    "schema",
+    "main",
+    "duration",
+    "width",
+    "height",
+    "fps"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.ingest/2"
+    },
+    "main": {
+      "type": "string"
+    },
+    "cam": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "audio_file": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "duration": {
+      "type": "number"
+    },
+    "width": {
+      "type": "integer"
+    },
+    "height": {
+      "type": "integer"
+    },
+    "fps": {
+      "type": "number"
+    },
+    "codec": {
+      "type": "string"
+    },
+    "rotation": {
+      "type": "integer"
+    },
+    "audio_streams": {
+      "type": "integer"
+    },
+    "offsets": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "vfr": {
+      "type": "boolean"
+    },
+    "frame_rate_probe": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

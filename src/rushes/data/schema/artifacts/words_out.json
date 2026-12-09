@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.words_out/1",
+  "title": "Output-time words (work/words_out.json)",
+  "description": "[t0, t1, word] triples in output time.",
+  "type": "object",
+  "required": [
+    "schema",
+    "words"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.words_out/1"
+    },
+    "words": {
+      "type": "array",
+      "items": {
+        "type": "array"
+      }
+    }
+  },
+  "additionalProperties": true
+}

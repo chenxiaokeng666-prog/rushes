@@ -9,9 +9,10 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import fftconvolve
 
+from ..artifacts import write_artifact
 from ..media import AUDIO_EXT, VIDEO_EXT, audio_streams, detect_vfr, fps_of, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
-from ..util import jsave, log, run
+from ..util import log, run
 
 
 def media_files(take: Path) -> list[Path]:
@@ -166,4 +167,4 @@ def ingest(ctx: Ctx) -> None:
             log(f"ingest: {role} offset {off:+.3f}s (confidence {conf:.1f})" + ("  WARNING: weak peak" if conf < 1.5 else ""))
     else:
         info["offsets"] = {k: 0.0 for k, f in extras.items() if f}
-    jsave(ctx.w("ingest.json"), info)
+    write_artifact(ctx.w("ingest.json"), "ingest", info)

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import re
 
+from ..artifacts import read_artifact, write_artifact
 from ..lint import lint_text, youtube_metadata
 from ..llm import LLMError, Provider, ask_json
 from ..pipeline import Ctx, StageFailed, stage
-from ..util import jload, jsave, log, mmss, norm_words
+from ..util import log, mmss, norm_words
 
 DOCTRINE = (
     "Write packaging for a video from its transcript. Titles: 5 variants (curiosity, result, search with the keyword "
@@ -69,9 +70,9 @@ def describe(template: str, lead: str, chapters: list[dict], links: dict, credit
 )
 def package(ctx: Ctx) -> None:
     """Title variants (scored), description with chapters and links, tags, upload metadata with explicit privacy."""
-    edl = jload(ctx.w("edl.json"))
-    ow = jload(ctx.w("words_out.json"))
-    plan = jload(ctx.w("plan.json")) if ctx.w("plan.json").exists() else {}
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    ow = read_artifact(ctx.w("words_out.json"), "words_out")
+    plan = read_artifact(ctx.w("plan.json"), "plan") if ctx.w("plan.json").exists() else {}
     P = ctx.profile.section("package")
     keywords = plan.get("keywords", [])
     transcript = " ".join(w[2] for w in ow)
@@ -104,7 +105,7 @@ def package(ctx: Ctx) -> None:
                 schema,
                 check,
             )
-            jsave(ctx.w("copy.json"), copy)
+            write_artifact(ctx.w("copy.json"), "copy", copy)
         except LLMError as e:
             log(f"package: LLM copy skipped ({e}); using deterministic copy")
     cands = copy.get("titles", []) + [fallback_title(ctx, plan.get("topic", ""))]
@@ -114,7 +115,7 @@ def package(ctx: Ctx) -> None:
         ({"title": t, **dict(zip(("score", "why"), score_title(t, keywords, int(P["title_max"]))))} for t in cands),
         key=lambda x: -x["score"],
     )
-    jsave(ctx.w("titles.json"), scored)
+    write_artifact(ctx.w("titles.json"), "titles", scored)
     title = scored[0]["title"]
     sents = re.split(r"(?<=[.!?])\s+", transcript)
     lead = copy.get("lead") or " ".join(sents[:2])[:300]
@@ -139,7 +140,7 @@ def package(ctx: Ctx) -> None:
         if len(t.split()) <= int(ctx.p("thumbnails.max_words", 4))
         and not set(norm_words(t)) & (set(norm_words(title)) - {"a", "the", "i", "my", "to", "of"})
     ]
-    jsave(ctx.w("thumb_text.json"), thumb)
+    write_artifact(ctx.w("thumb_text.json"), "thumb_text", thumb)
     privacy = ctx.p("publish.privacy", "private")
     status = {
         "privacyStatus": privacy,
@@ -168,7 +169,7 @@ def package(ctx: Ctx) -> None:
         "chapters": edl.get("chapters", []),
         "runtime": edl["runtime"],
     }
-    jsave(ctx.o("meta.json"), meta)
+    write_artifact(ctx.o("meta.json"), "meta", meta)
     ctx.o("description.txt").write_text(title + "\n\n" + desc + "\n")
     log(f"package: '{title}' ({len(desc)} chars, {len(tags)} tags, privacy {privacy})")
     if errs or hard:

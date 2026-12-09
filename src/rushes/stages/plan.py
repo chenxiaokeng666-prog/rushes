@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 
+from ..artifacts import read_artifact, write_artifact
 from ..llm import LLMError, Provider, ask_json
 from ..pipeline import Ctx, stage
-from ..util import jload, jsave, log, norm_words
+from ..util import log, norm_words
 
 STOP = set("a an the and or but so of to in on at for with my your our this that it is was i we you they he she".split())
 
@@ -43,8 +44,8 @@ def rule_chapters(sents: list[dict], cut: set[int], every: float) -> list[dict]:
 )
 def plan(ctx: Ctx) -> None:
     """Chapters and topic. The LLM (optional) picks sentence ids and titles; code supplies timestamps and enforces the rules."""
-    sents = jload(ctx.w("sentences.json"))
-    flags = {int(k): v for k, v in jload(ctx.w("flags.json")).items()} if ctx.w("flags.json").exists() else {}
+    sents = read_artifact(ctx.w("sentences.json"), "sentences")
+    flags = {int(k): v for k, v in read_artifact(ctx.w("flags.json"), "flags").items()} if ctx.w("flags.json").exists() else {}
     cut = {k for k, v in flags.items() if v}
     ed = ctx.edits()
     if ed.get("chapters"):
@@ -95,7 +96,7 @@ def plan(ctx: Ctx) -> None:
                     prov, system, "\n".join(f"[{s['id']}] {s['text']}" for s in sents if s["id"] not in cut), schema, check
                 )
                 chs, src = r["chapters"], "llm"
-                jsave(ctx.w("plan_llm.json"), r)
+                write_artifact(ctx.w("plan_llm.json"), "plan_llm", r)
             except LLMError as e:
                 log(f"plan: LLM chapters skipped ({e}); using rule-based chapters")
     words = [w for s in sents for w in norm_words(s["text"]) if w not in STOP]
@@ -104,8 +105,9 @@ def plan(ctx: Ctx) -> None:
         if len(w) > 3:
             freq[w] = freq.get(w, 0) + 1
     topic = " ".join(sorted(freq, key=lambda k: -freq[k])[:3])
-    jsave(
+    write_artifact(
         ctx.w("plan.json"),
+        "plan",
         {"chapters": chs, "source": src, "topic": topic, "keywords": sorted(freq, key=lambda k: -freq[k])[:10]},
     )
     log(f"plan: {len(chs)} chapters ({src}): {[c['title'] for c in chs]}")

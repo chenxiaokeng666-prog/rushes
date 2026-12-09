@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 
+from ..artifacts import read_artifact, write_artifact
 from ..llm import LLMError, Provider, ask_json
 from ..pipeline import Ctx, stage
-from ..util import jload, jsave, log, norm_words
+from ..util import log, norm_words
 
 LLM_LABELS = ("false_start", "tangent", "aside_to_editor", "filler")
 
@@ -42,9 +43,9 @@ def flag_sentences(
 @stage("retakes", reads=["retakes", "llm"], inputs=["work/sentences.json"], outputs=["work/flags.json"])
 def retakes(ctx: Ctx) -> None:
     """Flag retakes (last take wins), false starts, pure-filler sentences and talk aimed at the editor."""
-    sents = jload(ctx.w("sentences.json"))
+    sents = read_artifact(ctx.w("sentences.json"), "sentences")
     if not ctx.p("retakes.enabled", True):
-        jsave(ctx.w("flags.json"), {})
+        write_artifact(ctx.w("flags.json"), "flags", {})
         log("retakes: disabled by profile")
         return
     flags = flag_sentences(
@@ -81,7 +82,7 @@ def retakes(ctx: Ctx) -> None:
             except LLMError as e:
                 log(f"retakes: LLM batch skipped ({e}); deterministic flags kept")
     out = {str(k): v for k, v in flags.items() if v}
-    jsave(ctx.w("flags.json"), out)
+    write_artifact(ctx.w("flags.json"), "flags", out)
     counts: dict[str, int] = {}
     for v in out.values():
         for f in v:

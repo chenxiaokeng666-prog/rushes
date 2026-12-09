@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.flags/1",
+  "title": "Retake flags (work/flags.json)",
+  "description": "Sentence id (as a string) to [flag, reason...].",
+  "type": "object",
+  "required": [
+    "schema",
+    "flags"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.flags/1"
+    },
+    "flags": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

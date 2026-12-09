@@ -12,8 +12,9 @@ import subprocess
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from ..artifacts import read_artifact, write_artifact
 from ..pipeline import Ctx, stage
-from ..util import jload, jsave, log, run, which
+from ..util import log, run, which
 
 
 def frame_scores(src: str, times: list[float], w: int = 320) -> list[dict]:
@@ -131,9 +132,9 @@ def thumbnails(ctx: Ctx) -> None:
     T = ctx.profile.section("thumbnails")
     n = int(T["count"])
     if n <= 0:
-        jsave(ctx.o("thumbnails.json"), [])
+        write_artifact(ctx.o("thumbnails.json"), "thumbnails", [])
         return
-    edl, ing = jload(ctx.w("edl.json")), jload(ctx.w("ingest.json"))
+    edl, ing = read_artifact(ctx.w("edl.json"), "edl"), read_artifact(ctx.w("ingest.json"), "ingest")
     off = float(ing.get("offsets", {}).get("main", 0.0))  # master-audio time -> main video file time
     times = []
     for p in edl["pieces"]:
@@ -150,11 +151,11 @@ def thumbnails(ctx: Ctx) -> None:
             break
     text = T["text"]
     if text == "auto":
-        tt = jload(ctx.w("thumb_text.json")) if ctx.w("thumb_text.json").exists() else []
+        tt = read_artifact(ctx.w("thumb_text.json"), "thumb_text") if ctx.w("thumb_text.json").exists() else []
         if tt:
             text = tt[0]
         else:  # no model copy: the title, if short enough to read at feed size
-            title = (jload(ctx.o("meta.json")).get("snippet") or {}).get("title", "")
+            title = (read_artifact(ctx.o("meta.json"), "meta").get("snippet") or {}).get("title", "")
             text = title if len(title.split()) <= int(T["max_words"]) else ""
     words = text.split()[: int(T["max_words"])]
     text = " ".join(words)
@@ -190,5 +191,5 @@ def thumbnails(ctx: Ctx) -> None:
             and card.get("text_px_at_168x94", 99) >= 9
         )
         cards.append(card)
-    jsave(ctx.o("thumbnails.json"), cards)
+    write_artifact(ctx.o("thumbnails.json"), "thumbnails", cards)
     log(f"thumbnails: {len(cards)} candidates" + (f", text '{text}'" if text else ""))

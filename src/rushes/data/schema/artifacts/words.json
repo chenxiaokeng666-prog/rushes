@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.words/1",
+  "title": "Transcript words (work/words.json)",
+  "description": "Words in take time.",
+  "type": "object",
+  "required": [
+    "schema",
+    "words"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.words/1"
+    },
+    "words": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "w": {
+            "type": "string"
+          },
+          "t0": {
+            "type": "number"
+          },
+          "t1": {
+            "type": "number"
+          },
+          "i": {
+            "type": "integer"
+          },
+          "p": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "w",
+          "t0",
+          "t1"
+        ],
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.publish/1",
+  "title": "Publish ledger (publish.json)",
+  "description": "Idempotency ledger (ADR 0013).",
+  "type": "object",
+  "required": [
+    "schema"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.publish/1"
+    },
+    "entries": {
+      "type": "array"
+    }
+  },
+  "additionalProperties": true
+}

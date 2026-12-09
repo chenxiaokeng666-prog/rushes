@@ -7,9 +7,10 @@ import os
 import re
 from pathlib import Path
 
+from ..artifacts import write_artifact
 from ..hardware import asr_device
 from ..pipeline import Ctx, StageFailed, stage
-from ..util import jload, jsave, log, run, which
+from ..util import jload, log, run, which
 
 
 def sentences_from_words(words: list[dict], gap: float = 1.6) -> list[dict]:
@@ -193,8 +194,8 @@ def transcribe(ctx: Ctx) -> None:
         if b in proper:
             w["w"] = w["w"].replace(re.sub(r"[^\w]", "", w["w"]), proper[b])
     sents = sentences_from_words(words, float(ctx.p("transcribe.sentence_gap", 1.6)))
-    jsave(ctx.w("words.json"), words)
-    jsave(ctx.w("sentences.json"), sents)
+    write_artifact(ctx.w("words.json"), "words", words)
+    write_artifact(ctx.w("sentences.json"), "sentences", sents)
     ctx.w("transcript.txt").write_text("\n".join(f"[{s['id']}] {s['t0']:.1f}-{s['t1']:.1f} {s['text']}" for s in sents))
-    jsave(ctx.w("transcribe.json"), {"engine": eng, "words": len(words), "sentences": len(sents)})
+    write_artifact(ctx.w("transcribe.json"), "transcribe", {"engine": eng, "words": len(words), "sentences": len(sents)})
     log(f"transcribe: {len(words)} words, {len(sents)} sentences")

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.sentences/1",
+  "title": "Sentences (work/sentences.json)",
+  "description": "Sentences in take time; w0..w1 index into words.",
+  "type": "object",
+  "required": [
+    "schema",
+    "sentences"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.sentences/1"
+    },
+    "sentences": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "t0": {
+            "type": "number"
+          },
+          "t1": {
+            "type": "number"
+          },
+          "text": {
+            "type": "string"
+          },
+          "w0": {
+            "type": "integer"
+          },
+          "w1": {
+            "type": "integer"
+          },
+          "words": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "t0",
+          "t1",
+          "text"
+        ],
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

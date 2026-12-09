@@ -6,10 +6,11 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from ..artifacts import read_artifact, write_artifact
 from ..hardware import ENCODERS, encoder_args, pick_encoder
 from ..media import probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
-from ..util import jload, jsave, log, run
+from ..util import log, run
 from .picture import fit_chain
 
 
@@ -160,8 +161,16 @@ def join_bumpers(ctx: Ctx, master: Path, intro: str, outro: str) -> None:
 )
 def render(ctx: Ctx) -> None:
     """Render the master: kept pieces, picture plan, burned captions, finished audio; GPU encoder with CPU fallback."""
-    ing, edl, plan = jload(ctx.w("ingest.json")), jload(ctx.w("edl.json")), jload(ctx.w("picture.json"))
-    burn = bool(ctx.p("captions.burn", True)) and ctx.w("captions.ass").exists() and jload(ctx.w("words_out.json"))
+    ing, edl, plan = (
+        read_artifact(ctx.w("ingest.json"), "ingest"),
+        read_artifact(ctx.w("edl.json"), "edl"),
+        read_artifact(ctx.w("picture.json"), "picture"),
+    )
+    burn = (
+        bool(ctx.p("captions.burn", True))
+        and ctx.w("captions.ass").exists()
+        and read_artifact(ctx.w("words_out.json"), "words_out")
+    )
     inputs = [["-i", ing["main"]]]
     cam = bool(plan.get("pip") and ing.get("cam"))
     if cam:
@@ -191,5 +200,5 @@ def render(ctx: Ctx) -> None:
         "captions_burned": bool(burn),
         "pieces": len(edl["pieces"]),
     }
-    jsave(ctx.o("master.json"), info)
+    write_artifact(ctx.o("master.json"), "master", info)
     log(f"render: {dst.name} {info['width']}x{info['height']} {info['runtime']:.1f}s via {used['encoder']}")

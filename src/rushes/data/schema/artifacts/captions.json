@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.captions/1",
+  "title": "Captions report (work/captions.json)",
+  "description": "Chunk statistics and lint findings; cues are in the .srt/.vtt/.ass files.",
+  "type": "object",
+  "required": [
+    "schema",
+    "chunks",
+    "lint"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.captions/1"
+    },
+    "chunks": {
+      "type": "integer"
+    },
+    "lint": {
+      "type": "array"
+    },
+    "ends_on_function_word": {
+      "type": "integer"
+    },
+    "max_line": {
+      "type": "integer"
+    }
+  },
+  "additionalProperties": true
+}

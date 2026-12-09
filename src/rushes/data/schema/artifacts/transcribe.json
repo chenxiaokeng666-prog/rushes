@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.transcribe/1",
+  "title": "Transcription record (work/transcribe.json)",
+  "description": "Engine and counts.",
+  "type": "object",
+  "required": [
+    "schema",
+    "engine"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.transcribe/1"
+    },
+    "engine": {
+      "type": "string"
+    },
+    "words": {
+      "type": "integer"
+    },
+    "sentences": {
+      "type": "integer"
+    }
+  },
+  "additionalProperties": true
+}

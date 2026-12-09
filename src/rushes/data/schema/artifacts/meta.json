@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.meta/1",
+  "title": "Upload metadata (out/meta.json)",
+  "description": "Title, description, chapters, tags and privacy (always present, default private).",
+  "type": "object",
+  "required": [
+    "schema",
+    "video",
+    "snippet",
+    "status"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.meta/1"
+    },
+    "video": {
+      "type": "string"
+    },
+    "thumbnail": {
+      "type": "string"
+    },
+    "captions": {
+      "type": "string"
+    },
+    "snippet": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "status": {
+      "type": "object",
+      "properties": {
+        "privacyStatus": {
+          "enum": [
+            "private",
+            "unlisted",
+            "public"
+          ]
+        }
+      },
+      "required": [
+        "privacyStatus"
+      ],
+      "additionalProperties": true
+    },
+    "chapters": {
+      "type": "array"
+    },
+    "runtime": {
+      "type": "number"
+    }
+  },
+  "additionalProperties": true
+}

@@ -10,10 +10,11 @@ import re
 
 import pysubs2
 
+from ..artifacts import read_artifact, write_artifact
 from ..lint import captions as lint_captions
 from ..pipeline import Ctx, stage
 from ..timeline import from_dicts, words_in_pieces
-from ..util import jload, jsave, log
+from ..util import log
 
 STOP = set(
     "and the of to my i a an in on at for with but or so that this is was it as from by be are like your our their his her".split()
@@ -190,10 +191,10 @@ def caption_cfg(ctx: Ctx, W: int, H: int, overrides: dict | None = None) -> dict
 )
 def captions(ctx: Ctx) -> None:
     """Output-time words, readable chunks, styled ASS for burn-in, SRT/VTT tracks and a caption lint report."""
-    edl = jload(ctx.w("edl.json"))
-    words = jload(ctx.w("words.json")) if ctx.w("words.json").exists() else []
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
     ow = output_words(words, edl["pieces"])
-    jsave(ctx.w("words_out.json"), ow)
+    write_artifact(ctx.w("words_out.json"), "words_out", ow)
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
     cfg = caption_cfg(ctx, W, H)
     C = cfg["captions"]
@@ -219,8 +220,9 @@ def captions(ctx: Ctx) -> None:
     ]
     probs = lint_captions(cues, int(C["max_chars"]), float(C["max_cps"]), int(C["lines"]))
     ends = sum(bare(c[-1][2]) in STOP for c in chunks[:-1])
-    jsave(
+    write_artifact(
         ctx.w("captions.json"),
+        "captions",
         {
             "chunks": len(chunks),
             "lint": probs,

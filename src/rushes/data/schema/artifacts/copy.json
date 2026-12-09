@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.copy/1",
+  "title": "Description copy (work/copy.json)",
+  "description": "LLM-proposed copy after validation.",
+  "type": "object",
+  "required": [
+    "schema"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.copy/1"
+    }
+  },
+  "additionalProperties": true
+}

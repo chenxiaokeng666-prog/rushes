@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.audio/2",
+  "title": "Audio report (work/audio.json)",
+  "description": "Every chain step's measurements and the audio gates.",
+  "type": "object",
+  "required": [
+    "schema",
+    "steps",
+    "gates",
+    "pass"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.audio/2"
+    },
+    "in": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "steps": {
+      "type": "array"
+    },
+    "loudnorm": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "out": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "pass": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": true
+}

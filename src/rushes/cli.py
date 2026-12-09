@@ -263,6 +263,7 @@ def cmd_deps(args: argparse.Namespace) -> int:
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
+    from .artifacts import read_artifact  # noqa: PLC0415
     from .publish.youtube import PublishError, build_body, upload  # noqa: PLC0415
     from .util import jload  # noqa: PLC0415
 
@@ -279,7 +280,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
         )
     meta = jload(meta_p)
     if args.short:
-        sh = jload(outdir / "out" / "shorts.json")
+        sh = read_artifact(outdir / "out" / "shorts.json", "shorts")
         if not sh:
             raise RushesError("usage", "no shorts in this run", fix="drop --short or enable [shorts]")
         s = sh[args.short - 1]

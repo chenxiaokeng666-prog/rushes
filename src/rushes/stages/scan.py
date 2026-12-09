@@ -10,8 +10,9 @@ from __future__ import annotations
 import re
 import subprocess
 
+from ..artifacts import read_artifact, write_artifact
 from ..pipeline import Ctx, StageFailed, stage
-from ..util import jload, jsave, log, run, which
+from ..util import log, run, which
 
 SECRETS = [
     ("aws-access-key", r"\b(AKIA|ASIA)[0-9A-Z]{16}\b"),
@@ -115,10 +116,10 @@ def ocr_frames(ctx: Ctx, edl: dict) -> list[dict]:
 def scan(ctx: Ctx) -> None:
     """Secrets and personal data in the kept transcript (and optionally on screen, via OCR), before any picture work."""
     if not ctx.p("scan.enabled", True):
-        jsave(ctx.w("scan.json"), {"enabled": False, "hits": [], "review": []})
+        write_artifact(ctx.w("scan.json"), "scan", {"enabled": False, "hits": [], "review": []})
         return
-    edl = jload(ctx.w("edl.json"))
-    sents = {s["id"]: s for s in jload(ctx.w("sentences.json"))}
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    sents = {s["id"]: s for s in read_artifact(ctx.w("sentences.json"), "sentences")}
     hits = []
     for sid in edl["kept_sentences"]:
         s = sents[sid]
@@ -137,7 +138,7 @@ def scan(ctx: Ctx) -> None:
         log(f"scan: cutting sentences {sorted(drop)} (policy cut)")
         build_edl(ctx, extra_cut=drop)
     res = {"enabled": True, "policy": policy, "hits": hits, "review": review if policy != "warn" else []}
-    jsave(ctx.w("scan.json"), res)
+    write_artifact(ctx.w("scan.json"), "scan", res)
     for h in hits:
         log(
             f"scan: {h['kind']} {h['rule']} at {h.get('src_t', '?')}s"

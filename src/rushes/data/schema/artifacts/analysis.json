@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.analysis/1",
+  "title": "Rush analysis (work/analysis.json)",
+  "description": "Face boxes, frontal score, screen activity and scene changes per rush; tightened by the analyze stage.",
+  "type": "object",
+  "required": [
+    "schema"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.analysis/1"
+    },
+    "rushes": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

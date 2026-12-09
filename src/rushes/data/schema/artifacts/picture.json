@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.picture/1",
+  "title": "Picture plan (work/picture.json)",
+  "description": "Layout and chain decisions for the picture.",
+  "type": "object",
+  "required": [
+    "schema",
+    "layout",
+    "width",
+    "height"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.picture/1"
+    },
+    "layout": {
+      "type": "string"
+    },
+    "fit": {
+      "type": "string"
+    },
+    "pre": {
+      "type": "array"
+    },
+    "width": {
+      "type": "integer"
+    },
+    "height": {
+      "type": "integer"
+    },
+    "pip": {},
+    "plugins_skipped": {
+      "type": "array"
+    }
+  },
+  "additionalProperties": true
+}
