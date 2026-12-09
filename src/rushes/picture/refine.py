@@ -12,6 +12,9 @@ composite then mixes in a foreground that is not there and leaves out-of-range p
    ``a = clip(((I - B) . (F - B)) / |F - B|^2, 0, 1)``.
 3. **Trust.** Where ``F`` and ``B`` are alike (squared distance below ``SEPARATION``) colour cannot tell them apart:
    the result fades back to the matte's own alpha, fully so where both colours are equal or one side is missing.
+4. **Stray blobs.** A band pixel with sure background but no sure subject within the widest box (``4 * radius``)
+   is not on the subject's edge: a coarse matte's soft blob on a nearby object (a globe beside an outstretched hand).
+   It becomes background (``FAR_IS_BACKGROUND``).
 
 Only band pixels change: alpha 1 stays exactly 1 (the bokeh splice keeps those samples bit-exact) and alpha at or
 below ``BAND_LO`` stays as it was. Deterministic (no randomness, fixed box filters). Arrays: frame uint8 RGB (H, W, 3);
@@ -29,6 +32,7 @@ METHODS = ("colour",)  # the refinement methods `refine` knows ("off" leaves the
 BAND_LO, BAND_HI = 0.02, 0.98  # sure background at or below, sure subject at or above
 RADIUS_AT_1080P = 16  # box radius of the local colour means, px at 1920 wide
 SEPARATION = 0.02  # squared RGB distance (0..1 units) between F and B at which the projection is fully trusted
+FAR_IS_BACKGROUND = True  # band pixels with no sure subject within the widest box become background
 _WIDEN = (1, 2, 4)  # box radius multiples tried where a side has no sure pixel
 
 
@@ -100,9 +104,13 @@ def refine(frame: np.ndarray, alpha: np.ndarray, method: str = "colour", radius:
     d = f - b
     n2 = (d * d).sum(-1)
     est = np.clip(((i - b) * d).sum(-1) / np.maximum(n2, 1e-6), 0.0, 1.0)
-    trust = np.clip(n2 / SEPARATION, 0.0, 1.0) * (f_ok[hy, hx] & b_ok[hy, hx])
+    fo, bo = f_ok[hy, hx], b_ok[hy, hx]
+    trust = np.clip(n2 / SEPARATION, 0.0, 1.0) * (fo & bo)
     old = ac[ys, xs]
+    q = trust * est + (1.0 - trust) * old
+    if FAR_IS_BACKGROUND:
+        q = np.where(bo & ~fo, 0.0, q)  # no sure subject within the widest box: a stray blob, not the subject's edge
     out = a.copy()
     sub = out[box]
-    sub[ys, xs] = (trust * est + (1.0 - trust) * old).astype(np.float32)
+    sub[ys, xs] = q.astype(np.float32)
     return out

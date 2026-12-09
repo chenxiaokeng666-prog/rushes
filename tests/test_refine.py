@@ -74,3 +74,16 @@ def test_similar_colours_keep_the_coarse_alpha():
     rgb, truth, coarse = _scene()
     flat = np.full_like(rgb, 128)
     assert np.allclose(refine(flat, coarse, "colour"), coarse, atol=1e-6)
+
+
+def test_a_soft_blob_far_from_the_subject_becomes_background():
+    """A coarse matte sometimes keeps a soft blob on an object well away from the person (a globe beside an outstretched
+    hand): band pixels with no sure subject within the widest box are not an edge of the subject, so they go to 0;
+    the subject's own edge is refined as before."""
+    rgb, truth, coarse = _scene(h=120, w=320)
+    coarse = coarse.copy()
+    coarse[40:70, 10:40] = 0.4  # a stray blob 120 px from the subject's edge (radius 4 at 320 wide: boxes reach 16 px)
+    out = refine(rgb, coarse, "colour")
+    assert (out[40:70, 10:40] == 0.0).all()
+    edge = refine(rgb, np.where(np.arange(320)[None, :] < 60, 0.0, coarse).astype(np.float32), "colour")
+    assert np.array_equal(out[:, 60:], edge[:, 60:])
