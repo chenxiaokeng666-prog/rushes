@@ -38,7 +38,7 @@ def test_groups_map_onto_the_real_stage_list():
     assert set(GROUPED) | set(DRAFT) <= set(STAGE_NAMES)
     assert len(GROUPED + DRAFT) == len(set(GROUPED + DRAFT)), "a stage belongs to at most one group"
     assert {"plan", "cut"} <= set(signoff.GROUPS["cut"])
-    assert {"picture", "matte", "skin", "bokeh", "camoverlay"} == set(signoff.GROUPS["look"])
+    assert {"picture", "audio", "matte", "skin", "bokeh", "camoverlay"} == set(signoff.GROUPS["look"])  # look and sound
     assert {"graphics", "captions"} <= set(signoff.GROUPS["package"])
     assert {"package", "thumbnails"} == set(signoff.DRAFTS["package"])
     # every gating stage runs before the master: a sign-off can always be made before the render it holds

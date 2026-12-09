@@ -27,8 +27,9 @@ ORDER: tuple[str, ...] = ("cut", "look", "package")
 GROUPS: dict[str, tuple[str, ...]] = {
     # everything up to and including the EDL and its chapters (plan, cut); scan rewrites edl.json (redactions)
     "cut": ("ingest", "analyze", "transcribe", "retakes", "plan", "cut", "scan"),
-    # the picture layer: grade/picture plan, matte, skin, bokeh, camera overlay
-    "look": ("picture", "matte", "skin", "bokeh", "camoverlay"),
+    # look and sound: grade/picture plan, the mix (audio; its key holds the qa loudness thresholds it checks), matte,
+    # skin, bokeh, camera overlay
+    "look": ("picture", "audio", "matte", "skin", "bokeh", "camoverlay"),
     # what is packaged before the master: graphics and captions
     "package": ("graphics", "captions"),
 }

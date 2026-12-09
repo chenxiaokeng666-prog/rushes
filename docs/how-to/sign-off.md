@@ -1,7 +1,7 @@
 # Sign off cut, look and package before the final render
 
 The final render is the expensive pass. With sign-off turned on, Rushes holds it until you have approved three things
-in order: the **cut**, the **look** and the **package**. Each approval is recorded with the stage keys it covered, so
+in order: the **cut**, the **look** (look and sound) and the **package**. Each approval is recorded with the stage keys it covered, so
 a later change re-opens only the approvals it touched.
 
 ## Turn it on
@@ -50,7 +50,7 @@ group just signed, or null) and `groups`, one entry per sign-off with `state` (`
 | Sign-off | Stages | You are approving |
 |---|---|---|
 | `cut` | ingest, analyze, transcribe, retakes, plan, cut, scan | the kept pieces, their order and the chapters (scan is included because its redactions rewrite the EDL) |
-| `look` | picture, matte, skin, bokeh, camoverlay | the picture layer: grade, matte, skin, bokeh and the camera overlay, judged on a sample |
+| `look` | picture, audio, matte, skin, bokeh, camoverlay | look and sound: grade, the mix, matte, skin, bokeh and the camera overlay, judged on a sample |
 | `package` | graphics, captions | graphics and captions as they will be burned in |
 
 A stage that is skipped (`stages.skip`) is approved as skipped. A stage that has not finished cannot be signed: the
@@ -58,8 +58,15 @@ error tells you how far to run.
 
 Title and description drafts (the `package` stage) and thumbnails are made after the master, because they read the
 QA report and each other. They cannot hold the render that makes them, so the package sign-off records their keys
-when they exist and `status` lists them under `drafts_changed` when they change, without blocking anything. Audio,
-render settings, QA and shorts are not part of any sign-off.
+when they exist and `status` lists them under `drafts_changed` when they change, without blocking anything. Render
+settings, QA and shorts are not part of any sign-off.
+
+The audio stage checks the mix against the QA loudness thresholds, so its key holds `qa.loudness_tolerance`,
+`qa.max_true_peak`, `qa.min_crest`, `qa.max_limiter_share`, `qa.max_pause_floor` and `qa.warn_only`: changing one of
+those re-opens `look`.
+
+Planned: title and description drafts made before the final render (so the package sign-off can hold them) are a
+later follow-up, and whether any built-in profile turns sign-off on is decided at the v0.3 release.
 
 ## Rules
 
@@ -70,8 +77,9 @@ render settings, QA and shorts are not part of any sign-off.
   through the files stages read, so a changed cut also re-keys the picture and caption stages that read the EDL, and
   all three re-open: the pieces themselves changed.
 - **The gate checks a render that would run.** A cached master is not re-checked; a render whose inputs changed is.
-- **You approve what is on disk.** Signing records the keys of the stages as they last ran. If you edited
-  `edits.json` and have not re-run, the next run re-keys the stages and the sign-off goes stale.
+- **You approve the last run, not pending edits.** Signing records the keys in `state.json`: the stages as they last
+  ran. A profile change (`--set`, an edited profile file) or an edited `edits.json` that has not been run yet is not
+  part of what you sign; the next run re-keys the stages it touches and those sign-offs go stale then.
 
 ## The record
 
