@@ -73,6 +73,16 @@ def test_placeholder_png_has_text_and_size(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------- end to end
+@pytest.fixture
+def fake_graphics():
+    from rushes.engines.graphics import GRAPHICS, fake_engine
+
+    eng = fake_engine()
+    GRAPHICS.register(eng)
+    yield eng
+    GRAPHICS._engines.pop(eng.manifest.id, None)
+
+
 SAMPLE_SET = ["render.width=640", "render.height=360"]  # the session sample run's overrides (conftest SAMPLE_ARGS)
 LOWER_THIRD = 'graphics.lower_third={template="lower-third/clean", at="first_sentence", title="Draft title", subtitle="sub"}'
 
@@ -143,52 +153,44 @@ def test_draft_after_full_run_leaves_out_and_full_records_alone(sample_run):
 
 
 @e2e
-def test_placeholders_use_final_placement(sample_run):
-    from rushes.stages import graphics as G
+def test_downscaled_draft_matches_the_full_tiers_placements(sample_run, fake_graphics):
+    """720p full tier, 480p draft: the real graphics stage (fake engine) and the real captions stage place the cards
+    and cues in the run folder; the draft's placeholders and caption cues sit at the same normalised boxes."""
+    hd = ["render.width=1280", "render.height=720", "graphics.enabled=true", 'graphics.engine="graphics/fake"', LOWER_THIRD]
+    ctx = _ctx(sample_run.take, sample_run.out, hd)
+    assert run(ctx, stop="captions")  # the full tier up to captions: real graphics placement, real caption placement
+    full_ovs = json.loads((ctx.w("overlays") / "graphics.json").read_text())["overlays"]
+    full_caps = json.loads(ctx.w("captions.json").read_text())["placement"]["cues"]
+    assert full_ovs, "the full tier placed no card"
 
-    ctx = _ctx(sample_run.take, sample_run.out, ["graphics.enabled=true", LOWER_THIRD])
     rec = run_draft(ctx)
-    ph = {p["id"]: p for p in rec["placeholders"]}
-    assert "gfx-000-lower-third" in ph, rec["placeholders"]
-    dctx = DraftCtx(take=ctx.take, outdir=draft_dir(ctx), profile=draft_profile(ctx.profile, 480))
-    cue = next(c for c in G.cues(dctx) if c["id"] == "gfx-000-lower-third")
-    edl = json.loads((dctx.w("edl.json")).read_text())
-    from rushes.timeline import from_dicts, output_fps
-
-    faces = G._faces(dctx, from_dicts(edl["pieces"], output_fps(edl)), cue["out0"], cue["out1"])
-    assert tuple(ph["gfx-000-lower-third"]["box"]) == G.place(cue, faces, [], 640, 360)  # the full tier's box
-    clip = Path(ph["gfx-000-lower-third"]["clip"])
-    assert clip.suffix == ".png" and clip.is_relative_to(draft_dir(ctx))
-    reg = json.loads((dctx.w("overlays") / "graphics.json").read_text())["overlays"]
-    assert [o["id"] for o in reg] == list(ph)  # captions in the subtree keep clear of them
-    assert not (ctx.outdir / "work" / "graphics").exists() or not any((ctx.outdir / "work" / "graphics").glob("*.png"))
-    # the box is drawn: its amber edge shows in the proxy at the cue's middle
+    edl = json.loads(ctx.w("edl.json").read_text())
     W, H = rec["video"]["width"], rec["video"]["height"]
-    t = (cue["out0"] + cue["out1"]) / 2
-    raw = subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-ss",
-            f"{t:.3f}",
-            "-i",
-            rec["video"]["file"],
-            "-frames:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ],
-        capture_output=True,
-        check=True,
-    ).stdout
+    assert (W, H) == (854, 480)  # downscaled from 1280x720
+    assert count_frames(Path(rec["video"]["file"])) == sum(p["f1"] - p["f0"] for p in edl["pieces"])
+    ph = {p["id"]: p for p in rec["placeholders"]}
+    for o in full_ovs:  # same ids, same boxes as the real cards
+        b = o["box"]
+        assert ph[o["id"]]["box"] == pytest.approx([b["x"], b["y"], b["w"], b["h"]], abs=1e-9), o["id"]
+        png = Image.open(ph[o["id"]]["clip"])
+        assert png.size == (max(2, round(b["w"] * W / 2) * 2), max(2, round(b["h"] * H / 2) * 2))
+    dctx = DraftCtx(take=ctx.take, outdir=draft_dir(ctx), profile=draft_profile(ctx.profile, 480))
+    draft_caps = json.loads(dctx.w("captions.json").read_text())["placement"]["cues"]
+    assert rec["video"]["captions_burned"] and draft_caps
+    assert [(c["t0"], c["baseline"]) for c in draft_caps] == [(c["t0"], c["baseline"]) for c in full_caps]
+    assert "Dialogue:" in dctx.w("captions.ass").read_text()
+
+    # the first card is drawn: its amber edge shows in the proxy at the cue's middle
+    o = full_ovs[0]
+    t = (o["out0"] + o["out1"]) / 2
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", rec["video"]["file"], "-frames:v", "1"]
+    raw = subprocess.run([*cmd, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
     frame = np.frombuffer(raw, np.uint8).reshape(H, W, 3).astype(int)
-    x, y, w, h = ph["gfx-000-lower-third"]["box"]
-    edge = frame[round(y * H) + 1, round(x * W) + 4 : round((x + w) * W) - 4]
-    assert np.mean(np.abs(edge - np.array([255, 184, 28])).sum(axis=1) < 90) > 0.8, edge[:5]
+    x, y, w, _ = (o["box"][k] for k in ("x", "y", "w", "h"))
+    y0 = round(y * H)
+    rows = frame[max(0, y0 - 1) : y0 + 4, round(x * W) + 4 : round((x + w) * W) - 4]  # the 2 px edge, rounding aside
+    amber = (np.abs(rows - np.array([255, 184, 28])).sum(axis=2) < 90).mean(axis=1)
+    assert amber.max() > 0.8, amber
 
 
 @e2e
