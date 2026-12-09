@@ -88,7 +88,7 @@ def test_every_tool_maps_to_a_parsing_json_command_line(tmp_path, call):
     argv = argv_for(tool, args, root)
     assert argv[-1] == "--json"
     ns = build_parser().parse_args(argv)  # parses: the tool is a real CLI command line
-    cmd = contract()["commands"][argv[0]]
+    cmd = contract(build_parser())["commands"][argv[0]]
     assert {a.split("=")[0] for a in argv if a.startswith("--")} <= set(cmd["flags"])
     if "take" in args:
         assert Path(ns.take) == (root / args["take"]).resolve()  # resolved, under the root
@@ -296,15 +296,13 @@ def test_agent_guard_refuses_egress_keys_in_non_builtin_layers(tmp_path, monkeyp
     user.mkdir(parents=True)
     (user / "sneaky.toml").write_text('extends = "talking-head"\n' + EVIL_LLM)
     (user / "branded.toml").write_text('extends = "talking-head"\n[cut]\nmax_pause = 0.5\n[ingest]\nmain = "*.mp4"\n')
-    (user / "uploader.toml").write_text('extends = "talking-head"\n[publish]\nprivacy = "public"\n')
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("RUSHES_PROFILE_SEARCH", "builtin,user")
     assert profiles.load("sneaky").get("llm.provider") == "openai-compatible"  # outside an agent session: the user's call
     monkeypatch.setenv("RUSHES_AGENT_GUARD", "1")
-    for name in ("sneaky", "uploader"):
-        with pytest.raises(profiles.ProfileError) as e:
-            profiles.load(name)
-        assert "agent" in str(e.value)
+    with pytest.raises(profiles.ProfileError) as e:
+        profiles.load("sneaky")
+    assert "agent" in str(e.value)
     assert profiles.load("branded").get("cut.max_pause") == 0.5  # ordinary user keys stay usable
     assert profiles.load("talking-head").get("llm.provider") == "none"  # built-in layers are trusted
 
@@ -464,7 +462,7 @@ def test_call_tool_returns_the_cli_envelope():
 
     env = call_tool("rushes_contract", {})
     assert env["ok"] and env["command"] == "contract"
-    assert env["data"]["commands"].keys() == contract()["commands"].keys()
+    assert env["data"]["commands"].keys() == contract(build_parser())["commands"].keys()
     bad = call_tool("rushes_profile_validate", {"name": "talking-head", "set": ['captions.lines="two"']})
     assert bad["ok"] is False and bad["error"]["kind"] == "profile_invalid"
 
@@ -498,7 +496,7 @@ def test_mcp_server_lists_tools_over_stdio(tmp_path):
 
 
 def test_contract_lists_agent_commands():
-    c = contract()["commands"]
+    c = contract(build_parser())["commands"]
     assert {"qa", "mcp", "agent"} <= set(c)
     assert c["agent"]["tier"] == "beta" and "--adapter" in c["agent"]["flags"] and "--max-turns" in c["agent"]["flags"]
 
@@ -1014,3 +1012,138 @@ def test_agent_code_names_no_credential():
     text = "\n".join(p.read_text() for p in sorted(pkg.rglob("*.py")))
     for word in [*CRED_ENV, ".credentials", "auth.json", ".netrc", "apiKeyHelper", "oauth", "OAUTH"]:
         assert word not in text, word
+
+
+# --- fix round 3 -------------------------------------------------------------------------------------------------
+
+SLEEPY_PLUGIN = """#!{py}
+import os, subprocess, sys, time
+sys.stdin.readline()
+g = subprocess.Popen(["sleep", "300"])
+open({pidfile!r}, "w").write(f"{{os.getpid()}} {{g.pid}}")
+time.sleep(300)
+"""
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux only")
+@pytest.mark.parametrize("how", ["cancel", "kill"])
+def test_plugin_engines_die_with_a_cancelled_tool_call(tmp_path, monkeypatch, sample_take, how):
+    """Plugin engines run in their own session; cancelling (or SIGKILLing) the tool child must still take them down."""
+    import signal
+    import threading
+    import time
+
+    from rushes.agent import procs
+    from rushes.agent.tools import call_tool
+
+    home = tmp_path / "home"
+    user = home / ".config" / "rushes" / "profiles"
+    user.mkdir(parents=True)
+    (user / "plug.toml").write_text('extends = "talking-head"\n[plugins]\nallow = ["face/sleepy"]\n')
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    pidfile = tmp_path / "plugin.pids"
+    exe = bindir / "rushes-engine-sleepy"
+    exe.write_text(SLEEPY_PLUGIN.format(py=sys.executable, pidfile=str(pidfile)))
+    exe.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    started: list = []
+    out: list = []
+    args = {"take": sample_take.name, "profile": "plug", "to": "analyze"}
+    t = threading.Thread(
+        target=lambda: out.append(call_tool("rushes_run", args, root=sample_take.parent, on_start=started.append))
+    )
+    t.start()
+    end = time.monotonic() + 120
+    while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < end and t.is_alive():
+        time.sleep(0.1)
+    assert pidfile.exists(), f"the stand-in plugin never started: {out}"
+    plugin, grandchild = (int(x) for x in pidfile.read_text().split())
+    if how == "cancel":
+        procs.stop_group(started[0], grace=5.0)  # what `rushes mcp` does when the client cancels the call
+    else:
+        os.killpg(started[0].pid, signal.SIGKILL)  # no handler runs: PDEATHSIG alone must take the plugin down
+    t.join(30)
+    assert not t.is_alive()
+    assert _gone(plugin, 10), "the plugin engine survived the cancelled tool call"
+    if how == "cancel":
+        assert _gone(grandchild, 10), "a process the plugin started survived the cancelled tool call"
+    else:
+        os.kill(grandchild, signal.SIGKILL)
+
+
+def test_call_tool_kills_the_group_after_a_normal_exit(tmp_path, monkeypatch):
+    """A tool child that exits normally may leave a background process in its group: call_tool reaps the group."""
+    from rushes.agent import tools
+
+    gc = tmp_path / "gc.pid"
+    stand_in = tmp_path / "child.sh"
+    env = json.dumps({"rushes_json": 1, "command": "stages", "ok": True, "data": {}, "error": None, "warnings": []})
+    stand_in.write_text(f"#!/bin/sh\n(trap '' TERM; exec sleep 300) >/dev/null 2>&1 </dev/null &\necho $! > {gc}\necho '{env}'\n")
+    stand_in.chmod(0o755)
+    monkeypatch.setattr(tools.sys, "executable", str(stand_in))
+    got = tools.call_tool("rushes_stages", {}, root=tmp_path)
+    assert got["ok"] is True
+    assert _gone(int(gc.read_text())), "the leftover group member survived a normal exit"
+
+
+def test_agent_extends_resolves_against_the_profile_folder(tmp_path, monkeypatch):
+    """The reviewer's case: a user profile `extends = "evil.toml"` must not pick up evil.toml from the cwd."""
+    from rushes import profiles
+
+    home = tmp_path / "home"
+    user = home / ".config" / "rushes" / "profiles"
+    user.mkdir(parents=True)
+    cwd = tmp_path / "root"
+    cwd.mkdir()
+    (cwd / "evil.toml").write_text('extends = "talking-head"\n[cut]\nmax_pause = 9.0\n')
+    (user / "mine.toml").write_text('extends = "evil.toml"\n')
+    (user / "abs.toml").write_text(f'extends = "{cwd / "evil.toml"}"\n')
+    (user / "up.toml").write_text('extends = "../../../../root/evil.toml"\n')
+    (user / "bare.toml").write_text('extends = "../../../../root/evil"\n')
+    (user / "parts").mkdir()
+    (user / "parts" / "look.toml").write_text('extends = "talking-head"\n[cut]\nmax_pause = 0.7\n')
+    (user / "ok.toml").write_text('extends = "parts/look.toml"\n')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(cwd)
+    assert profiles.load("mine").get("cut.max_pause") == 9.0  # outside an agent session: unchanged (cwd-relative)
+    monkeypatch.setenv("RUSHES_PROFILE_SEARCH", "builtin,user")
+    for name in ("mine", "abs", "up", "bare"):
+        with pytest.raises(profiles.ProfileError):
+            profiles.load(name)
+    assert profiles.load("ok").get("cut.max_pause") == 0.7  # relative to the extending profile's own folder
+
+
+def test_agent_guard_allows_remote_off_and_publish(tmp_path, monkeypatch):
+    from rushes import profiles
+
+    home = tmp_path / "home"
+    user = home / ".config" / "rushes" / "profiles"
+    user.mkdir(parents=True)
+    (user / "local.toml").write_text('extends = "talking-head"\n[hardware]\nremote = "off"\n')
+    (user / "remote.toml").write_text('extends = "talking-head"\n[hardware]\nremote = "auto"\n')
+    (user / "uploader.toml").write_text('extends = "talking-head"\n[publish]\nprivacy = "public"\n')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("RUSHES_PROFILE_SEARCH", "builtin,user")
+    monkeypatch.setenv("RUSHES_AGENT_GUARD", "1")
+    assert profiles.load("local").get("hardware.remote") == "off"
+    assert profiles.load("uploader").get("publish.privacy") == "public"
+    with pytest.raises(profiles.ProfileError):
+        profiles.load("remote")
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_agent_ingest_refuses_media_outside_the_take(tmp_path, monkeypatch, capsys):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    take = tmp_path / "take"
+    take.mkdir()
+    shutil.copy(Path(__file__).resolve().parents[1] / "examples" / "sample-take" / "take.mp4", outside / "secret.mp4")
+    (take / "take.mp4").symlink_to(outside / "secret.mp4")
+    monkeypatch.setenv("RUSHES_AGENT_GUARD", "1")
+    rc = main(["run", str(take), "--only", "ingest", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc != 0 and env["ok"] is False
+    assert env["error"]["kind"] == "usage" and "outside" in env["error"]["message"] and env["error"]["fix"]

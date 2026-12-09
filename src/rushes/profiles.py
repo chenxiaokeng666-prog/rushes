@@ -58,8 +58,11 @@ def search_path(extra: list[str] | None = None) -> list[Path]:
 # Keys a profile layer that is not built in may not set during an agent session (RUSHES_AGENT_GUARD=1): the ones that
 # send data off the machine or name a credential. Other user keys (brand, ingest globs, intro, music ...) only read
 # local files into the video and stay allowed, so the user's own profiles keep working.
-AGENT_GUARDED_SECTIONS = ("llm", "publish")
+# hardware.remote = "off" only keeps work on this machine, so it stays allowed. publish.* is not guarded: publishing
+# needs its own command, which no agent tool offers.
+AGENT_GUARDED_SECTIONS = ("llm",)
 AGENT_GUARDED_KEYS = ("hardware.remote", "hardware.remote_families")
+AGENT_ALLOWED_VALUES = {"hardware.remote": "off"}
 
 
 def _agent_guard(layers: list[Path]) -> None:
@@ -73,7 +76,8 @@ def _agent_guard(layers: list[Path]) -> None:
         bad = sorted(
             k
             for k in flat
-            if k.split(".", 1)[0] in AGENT_GUARDED_SECTIONS or k in AGENT_GUARDED_KEYS or k.rsplit(".", 1)[-1].endswith("_env")
+            if (k.split(".", 1)[0] in AGENT_GUARDED_SECTIONS or k in AGENT_GUARDED_KEYS or k.rsplit(".", 1)[-1].endswith("_env"))
+            and not (k in AGENT_ALLOWED_VALUES and flat[k] == AGENT_ALLOWED_VALUES[k])
         )
         if bad:
             raise ProfileError(
@@ -197,7 +201,7 @@ def load(
             if ext == p.stem:
                 p = _find_in(ext, [d for d in search_path(extra) if d.resolve() != p.parent.resolve()])
             else:
-                p = find(ext, extra)
+                p = _find_extends(ext, p, extra)
         elif p.resolve() != (BUILTIN / "base.toml").resolve():
             p = (BUILTIN / "base.toml").resolve()
         else:
@@ -250,6 +254,25 @@ def load(
                 raise
             prof.platforms[plat] = {"error": str(e)}
     return prof
+
+
+def _find_extends(ext: str, profile: Path, extra: list[str] | None) -> Path:
+    """The profile ``profile`` extends. With a narrowed search path (agent sessions), a path-like ``extends`` resolves
+    against the extending profile's own folder and must stay inside a folder on that path; never against the cwd."""
+    path_like = Path(ext).suffix == ".toml" or "/" in ext or os.sep in ext or ext.startswith("~")
+    if set(SEARCH_KINDS) <= _search_kinds() or not path_like:
+        return find(ext, extra)
+    rel = ext if Path(ext).suffix == ".toml" else f"{ext}.toml"
+    target = (profile.parent / Path(rel).expanduser()).resolve()
+    roots = [d.resolve() for d in search_path(extra)]
+    if not any(target.is_relative_to(r) for r in roots):
+        raise ProfileError(
+            f"{profile}: extends {ext!r} leaves the profile folders ({', '.join(map(str, roots))}); "
+            "in an agent session a profile may only extend a profile inside them"
+        )
+    if not target.exists():
+        raise ProfileError(f"{profile}: extends {ext!r}: no such profile ({target})")
+    return target
 
 
 def _find_in(name: str, dirs: list[Path]) -> Path:
