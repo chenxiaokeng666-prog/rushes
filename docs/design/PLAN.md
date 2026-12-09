@@ -786,6 +786,13 @@ viewers notice mostly missing. Fixes, in the audit's ranked order:
 Order: PF3, PF7, PF2, PF4, PF8 first (small, parallel); PF5 with W1's merge; PF1 with MV1; PF6 after the GUI; PF9-PF14
 in the backlog in this order. Audible and visible fixes get before/after previews.
 
+### v0.3 acceptance: a real multi-file take through the web app
+
+| Task | Deliverable | Acceptance test |
+|---|---|---|
+| AC1 multi-file take end to end | a take folder with separate camera, screen and program recordings (OBS-style `cam.mkv`, `screen.mkv`, `program.mkv`, 4K camera) runs through `rushes serve` with the screen-tutorial profile: camera overlay, moves, review loop, Agent panel and autonomy dial; served on the LAN (`--host` + token) with smooth draft playback (proxies, HTTP Range) | a synthetic take of the same structure built from public-domain material (never private footage) completes in the browser end to end, and seeking in the draft player is served with HTTP 206 responses |
+| AC2 promo demo | after blur, filler cuts, moves and the pro-finish fixes land: re-render the public-domain demo, README hero clip/webp/poster, `examples/demo/` committed | the README shows the hero; the public-flip checklist's demo item is ticked |
+
 **Definition of done v0.3:** four new formats run end to end on CPU (synthetic takes in CI, public-domain takes in the
 nightly), each with a tutorial or how-to page; zoom and multicam have property tests; no new non-permissive dependency
 in core.
