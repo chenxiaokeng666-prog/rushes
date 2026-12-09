@@ -11,9 +11,7 @@ from rushes.contract import RushesError
 from rushes.serve.guard import Refused, allowed_hosts, check_bind, check_host, check_origin, confine, safe_name, token_ok
 
 
-@pytest.mark.parametrize(
-    "addr", ["127.0.0.1", "127.0.0.2", "::1", "192.168.1.20", "10.0.0.5", "172.16.3.4", "fd12::1", "fe80::1"]
-)
+@pytest.mark.parametrize("addr", ["127.0.0.1", "127.0.0.2", "::1", "192.168.1.20", "10.0.0.5", "172.16.3.4", "fd12::1"])
 def test_bind_accepts_loopback_and_private(addr):
     assert check_bind(addr) == addr
 
@@ -28,6 +26,7 @@ def test_bind_accepts_loopback_and_private(addr):
         "172.32.0.1",
         "2001:db8::1",
         "2606:4700::1",
+        "fe80::1",
         "localhost",
         "example.com",
         "",
@@ -62,7 +61,7 @@ def test_origin_rules():
     )
     for bad in ("null", "http://evil.example", "https://127.0.0.1:8765", "http://127.0.0.1:1", "tauri://localhost", ""):
         assert not check_origin(bad, hosts), bad
-    assert check_origin("tauri://localhost", hosts, extra=("tauri://localhost",))
+    assert not check_origin("tauri://localhost", hosts)  # no extra origins (fix round 1)
     lan = allowed_hosts("10.0.0.5", 80)
     assert check_origin("http://10.0.0.5:80", lan) and not check_origin("http://localhost:80", lan)
 

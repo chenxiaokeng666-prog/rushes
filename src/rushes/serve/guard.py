@@ -12,14 +12,22 @@ from pathlib import Path
 from ..contract import RushesError
 
 TOKEN_BYTES = 32  # secrets.token_urlsafe(TOKEN_BYTES)
-COOKIE = "rushes_t"
+COOKIE = "rushes_t"  # the cookie is named per port: cookie_name(port). Browsers ignore ports when they send cookies
+
+
+def cookie_name(port: int) -> str:
+    """``rushes_t_<port>``: a token cookie never reaches another service on the same host, and two servers on one
+    machine do not overwrite each other's cookie."""
+    return f"{COOKIE}_{port}"
+
 
 # A take, profile, stage or file name: one segment, no leading dot or underscore (no `..`, no `_rushes`).
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _NAME_SPACES = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,127}")
 
-# Bind targets besides loopback: private LAN ranges only (RFC 1918, unique local, link-local).
-LAN_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10")]
+# Bind targets besides loopback: private LAN ranges only (RFC 1918, IPv6 unique local). Link-local fe80::/10 is left
+# out: a browser cannot use its zone id in a URL.
+LAN_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")]
 
 
 class Refused(Exception):
@@ -29,9 +37,7 @@ class Refused(Exception):
 def check_bind(addr: str) -> str:
     """Return ``addr`` when ``rushes serve`` may bind it: loopback, or a private LAN address. 0.0.0.0 and :: are refused
     (they would also listen on any public interface the machine has or gets later); so are names and public addresses."""
-    fix = (
-        "omit --host (127.0.0.1), or pass this machine's private LAN address (10.x, 172.16-31.x, 192.168.x, fc00::/7, fe80::/10)"
-    )
+    fix = "omit --host (127.0.0.1), or pass this machine's private LAN address (10.x, 172.16-31.x, 192.168.x, fc00::/7)"
     try:
         ip = ipaddress.ip_address(addr)
     except ValueError:
@@ -63,12 +69,11 @@ def check_host(host: str | None, hosts: frozenset[str]) -> bool:
     return bool(host) and host.lower() in hosts
 
 
-def check_origin(origin: str | None, hosts: frozenset[str], extra: tuple[str, ...] = ()) -> bool:
-    """No Origin (a non-browser client, a plain navigation) passes; else it must be the server's own origin or one the
-    operator allowed with --allow-origin."""
+def check_origin(origin: str | None, hosts: frozenset[str]) -> bool:
+    """No Origin (a non-browser client, a plain navigation) passes; else it must be the server's own origin."""
     if origin is None:
         return True
-    return origin.lower() in {f"http://{h}" for h in hosts} or origin in extra
+    return origin.lower() in {f"http://{h}" for h in hosts}
 
 
 def token_ok(given: str | None, token: str) -> bool:

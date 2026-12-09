@@ -16,8 +16,6 @@ from pathlib import Path
 from ..contract import RushesError
 from .guard import TOKEN_BYTES, allowed_hosts, check_bind, is_lan
 
-TAURI_ORIGINS = ("tauri://localhost", "http://tauri.localhost", "https://tauri.localhost")
-
 
 def ui_dir(given: str | None) -> Path | None:
     """The built web UI: --ui, else $RUSHES_UI_DIR, else the packaged rushes/data/ui, else a source checkout's
@@ -59,11 +57,6 @@ def serve(args) -> int:  # noqa: ANN001
     root = Path(args.root).resolve()
     if not root.is_dir():
         raise RushesError("usage", f"--root {root} is not a folder", fix="pass the folder that holds your take folders")
-    for o in args.allow_origin:
-        if o not in TAURI_ORIGINS:
-            raise RushesError(
-                "usage", f"--allow-origin {o} refused", fix=f"only the desktop shell's origins: {', '.join(TAURI_ORIGINS)}"
-            )
     if not 0 <= args.port <= 65535:
         raise RushesError("usage", f"--port {args.port}", fix="0 (a free port) or 1-65535")
     fam = socket.AF_INET6 if ":" in host else socket.AF_INET
@@ -82,7 +75,7 @@ def serve(args) -> int:  # noqa: ANN001
         root=root,
         token=token,
         hosts=allowed_hosts(host, port),
-        allow_origins=tuple(args.allow_origin),
+        port=port,
         ui_dir=ui_dir(args.ui),
         profile_paths=tuple(str(Path(p).resolve()) for p in args.profile_path),
     )
