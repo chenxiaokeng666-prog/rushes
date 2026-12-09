@@ -73,5 +73,49 @@ wide fringe on one part of the outline moves it less than the stills suggest. Bo
 mediapipe leaves a ragged fringe near the lap. BiRefNet's edge is tighter and steadier, at about 40 times mediapipe's
 cost on CPU.
 
+## Blur over the coarse matte: `matte.refine`
+
+Background blur over `matte/mediapipe` failed `bokeh_band_range` on the full 1568-frame clip in the v0.2 release run
+(5.2e-3 of the soft band out of range against the 1e-4 limit; BiRefNet portrait passed at 9.1e-5). The gate is not
+loosened for coarse mattes; instead the matte stage refines a coarse engine's alpha (`matte.refine = "auto"`,
+[stages/matte.md](../stages/matte.md)). The method was chosen by measurement: the real bokeh code
+(`stages.bokeh._bokeh_piece`, flat depth, strength 0.8, plate from the window) on 30-frame CPU windows of the same
+clip, over the v0.2 runs' own alphas (MediaPipe from the CPU run, BiRefNet portrait from the GPU run; no model re-run).
+
+First round, three windows (frames 100, 760, 1450; 90 frames):
+
+| candidate | band_range | refine time |
+|---|---|---|
+| MediaPipe raw | 8.8e-3 | - |
+| colour guided filter on the full-resolution frame (radius 8, eps 1e-3) | 1.05e-2 (worse) | about 0.4 s a frame |
+| local colour statistics, radius 8 px | 4.1e-3 | |
+| local colour statistics, radius 16 px | 1.09e-3 | |
+| local colour statistics, radius 16 px, stray blobs to background | **9.3e-5** | about 0.2 s a frame |
+| the same, radius 24 px | 1.4e-4 | |
+| closed-form matting (pymatting, MIT) on the band only | not run on windows | 1.3 s a frame warm (80k unknown pixels), over the budget |
+| BiRefNet portrait | 1.65e-4 | - |
+
+The guided filter keeps the coarse band's width (it smooths the alpha along the frame's edges but cannot tell a
+background pixel from a subject one); the colour estimate can. What was left after it came from one segmentation
+error the edge cannot explain: a soft blob over the globe beside the outstretched hand, far from any sure subject
+pixel. Treating band pixels with no sure subject within the widest box as background removed it.
+
+Check, eight windows (frames 100, 300, 520, 760, 1000, 1200, 1450, 1530; 240 frames, about 15 % of the clip):
+
+| alpha | 100 | 300 | 520 | 760 | 1000 | 1200 | 1450 | 1530 | all 240 frames | band px |
+|---|---|---|---|---|---|---|---|---|---|---|
+| MediaPipe raw | 5.3e-03 | 5.3e-03 | 1.1e-02 | 1.3e-02 | 2.7e-03 | 3.4e-03 | 6.5e-03 | 1.8e-03 | **6.7e-03** | 23.2 M |
+| MediaPipe + `matte.refine = "colour"` | 0 | 1.4e-06 | 8.2e-05 | 1.2e-05 | 2.0e-05 | 1.8e-04 | 2.5e-04 | 0 | **7.5e-05** | 13.8 M |
+| BiRefNet portrait (v0.2 GPU run alphas) | 6.0e-06 | 8.9e-05 | 9.1e-05 | 0 | 1.2e-04 | 3.1e-05 | 4.4e-04 | 7.9e-05 | **1.2e-04** | 14.0 M |
+
+Halo, halo p90, plate flicker and subject gates pass on every window for all three. The refined band is about 40 %
+narrower than the raw one and about as wide as BiRefNet's. Matte stability (pixels crossing 0.5 per frame, every pair)
+averages 0.0042 refined against 0.0037 raw on the five windows measured for both, well inside the 0.010 gate.
+TIMING
+
+Not yet measured: the full clip end to end with the refined matte (a CPU full-length run, about half an hour of bokeh);
+two of the eight windows are above 1e-4 on their own (as BiRefNet's 1450 window is), so the margin on the whole clip
+is thin, like BiRefNet's. `rushes run` keeps warning about bokeh over `matte/mediapipe` for that reason.
+
 Footage: NASA Goddard Space Flight Center / Scientific Visualization Studio (public domain). NASA does not endorse
 Rushes.

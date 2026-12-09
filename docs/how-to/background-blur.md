@@ -48,9 +48,16 @@ rushes run ./my-take --profile my-show
 | A smaller GPU, or a CPU and patience | `matte/birefnet`, `auto` picks `general-lite` | about 6.5 s a frame on CPU: fine for a short clip, hours for a long take |
 | A CPU and a long take | `matte.engine = "matte/mediapipe"` | about 0.25 s a frame, softer at hair |
 
-The MediaPipe matte is good enough for the camera overlay's cut-out and for skin, but blur over it does not yet pass
-`bokeh_band_range` on the 1080p benchmark interview (its soft edge leaves out-of-range pixels in the band); for a
-blurred master that must pass qa, use BiRefNet.
+Blur over the MediaPipe matte is the riskier choice for qa: its alpha is made at 640 px and its soft edge is wide, so
+the blur composite can leave out-of-range pixels in the band (`bokeh_band_range`). `rushes profile validate` and
+`rushes run` warn when a profile turns bokeh on over `matte/mediapipe`. Two things help:
+
+- `matte.refine = "auto"` (the default) re-estimates MediaPipe's soft edge from the frame's colours before bokeh
+  uses it ([stages/matte.md](../stages/matte.md)). On eight 30-frame windows of the 1080p benchmark interview it took
+  `bokeh_band_range` from 6.8e-3 to 7.5e-5 (limit 1e-4; BiRefNet portrait measured 1.2e-4 on the same windows) for
+  about 0.2 s a frame on CPU. It cannot fix a person whose colours match the wall behind them.
+- For a blurred master that must pass qa on any footage, BiRefNet on a GPU or a remote worker is still the safe
+  choice.
 
 `model = "auto"` is resolved once per run for the backend in front (CPU, or a GPU's total memory: under 10 GB
 `general-lite`, 10 GB or more `portrait`, 24 GB or more `hr-matting`), and the stage record says which model ran and

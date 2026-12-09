@@ -4,6 +4,8 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- matte: `matte.refine = "auto" | "off" | "colour"` (default `auto`) refines a coarse engine's alpha before it is stored: each soft-band pixel re-estimated from the local subject and background colours of the frame, stray soft blobs far from the subject set to background (`rushes.picture.refine`, numpy + scipy). `auto` is `colour` over `matte/mediapipe` and `off` over every other engine, so BiRefNet alphas, range-cache keys and stage keys are unchanged (a stage's key now holds resolved values through an optional `key_values` hook). On eight 30-frame windows of the 1080p benchmark interview, blur over the refined MediaPipe matte measured `bokeh_band_range` 7.5e-5 (raw 6.7e-3; BiRefNet portrait 1.2e-4 on the same windows) for about 0.2 s a frame; numbers in docs/explanation/matting-benchmark.md.
+- profiles: `rushes profile validate` and `rushes run` warn (never an error) when bokeh is on over `matte/mediapipe`, naming the `bokeh_band_range` risk and the fix (`matte/birefnet` on a GPU or a remote worker); `profile validate --json` carries `data.warnings` and envelope `warnings`.
 - qa: `overlay_safe` lets a `cutout` camera overlay stand on the bottom edge, as the style is drawn (the overlay manifest records each overlay's `style`); its other edges keep `qa.overlay_margin`, a vertical master's bottom UI band still applies, and every other style and graphic is checked as before.
 - Progress events (`rushes.event/1`, `rushes.events`): `rushes run` emits run_start, per stage start / progress (fraction, piece, frames, fps, ETA) / preview / gate and exactly one done (cache hit, miss or skip) or error, then run_end, to `work/events.ndjson` on every run and, with `--events -|fd:N|PATH`, to stdout (envelope as the last line, compact), a file descriptor or a file. Schema in `src/rushes/data/schema/event.schema.json` and `rushes contract --json` (`events`); stages report through `ctx.events`; docs in `docs/reference/events.md`.
 
@@ -39,7 +41,8 @@ on-screen redaction) and the voice chain, each with qa gates; docs in the Diáta
 - `profile_version` and profile migrations are planned (with the first key rename), not in this release.
 - Background blur over the MediaPipe matte fails `bokeh_band_range` on the 1080p benchmark interview (5.2e-3 of
   the soft band out of range against the 1e-4 limit; BiRefNet portrait passes at 9.1e-5). Blur on the CPU matte is
-  not release quality yet; use BiRefNet (a GPU or a remote worker) when qa must pass.
+  not release quality yet; use BiRefNet (a GPU or a remote worker) when qa must pass. (After 0.2.0: `matte.refine`
+  narrows this; see Unreleased.)
 - The `cutout` camera overlay stands on the bottom edge, so `overlay_safe` flags it; `rounded` and `circle` pass.
   (Fixed after 0.2.0: `overlay_safe` lets a cut-out camera stand on the bottom edge; see Unreleased.)
 - The MatAnyone 2 plugin (non-commercial weights) is not in this release; it follows as a separate opt-in package. Subprocess plugins cannot yet stand in for a typed stage engine such as matte.

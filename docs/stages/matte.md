@@ -25,6 +25,17 @@ full-resolution luma that may only move the edge inside the low-resolution matte
 the motion-adaptive temporal filter (still pixels average over frames, moving pixels follow at once; strength
 `matte.params.temporal`), and a 0.8 px feather at 1920 px wide.
 
+**Refinement for coarse mattes** (`matte.refine`, default `auto`). A low-resolution matte (`matte/mediapipe`) has a
+wide soft edge: a little alpha over plain background next to the person, too little inside the edge, and now and then a
+soft blob on a nearby object. Background blur over it leaves out-of-range pixels in that band (`bokeh_band_range`).
+With `auto` the stage refines such an engine's alpha before it stores and measures it (`colour`): every band pixel is
+re-estimated from the mean colours of sure subject and sure background around it (`I = a F + (1 - a) B` solved along
+`F - B`), fading back to the engine's alpha where the two colours are alike, and a band pixel with no sure subject
+within about 64 px (at 1920 wide) becomes background. Alpha 1 stays exactly 1. Over every other engine `auto` is `off`:
+BiRefNet's alphas, range-cache keys and stage keys are what they were before the key existed. The engine's range cache
+never sees the setting; refined pieces are cached in their own right, so switching it re-runs only the refinement.
+`matte.json` records `refine` per refined piece, and `state.json` the refine cache hits and misses.
+
 A piece where the analyze face track has no face at any sample (a screen-only piece, the camera pointed away) is
 **skipped** with a reason in `matte.json`; it never gets an empty subject. Without a face track (analyze skipped, or no
 face engine installed) every piece is matted.
@@ -59,6 +70,7 @@ runtime is installed). An engine that cannot run fails the stage with the fix.
 |---|---|---|
 | `matte.enabled` | `false` | Run the stage. |
 | `matte.engine` | `matte/birefnet` | Engine id. |
+| `matte.refine` | `auto` | `auto` (`colour` over `matte/mediapipe`, `off` over every other engine), `colour` or `off`. |
 | `matte.params.model` | `auto` | BiRefNet model (`auto`, `hr-matting`, `portrait`, `general-lite`). |
 | `matte.params.temporal` | `0.6` | Temporal filter strength, 0..1. |
 | `matte.params.mediapipe_model` | `multiclass` | MediaPipe segmenter. |

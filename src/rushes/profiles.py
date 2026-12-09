@@ -289,7 +289,8 @@ def warnings(prof: Profile) -> list[str]:
         src = prof.source.get("matte.engine", "?")
         out.append(
             f"bokeh.enabled over matte.engine = {engine} (in {src}) risks the bokeh_band_range qa gate: the coarse "
-            "matte's soft edge leaves out-of-range pixels in the blur's band. For a blurred master that must pass qa, "
+            "matte's soft edge can leave out-of-range pixels in the blur's band (matte.refine = \"auto\" narrows "
+            "it). For a blurred master that must pass qa on any footage, "
             "use matte/birefnet, on a GPU or a remote worker (docs/how-to/background-blur.md)"
         )
     return out
