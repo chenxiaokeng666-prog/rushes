@@ -32,7 +32,11 @@ SCHEMA_ID = "rushes.event/1"
 SCHEMA_FILE = Path(__file__).parent / "data" / "schema" / "event.schema.json"
 WORK_FILE = "events.ndjson"  # work/events.ndjson
 TERMINAL = ("done", "error")
-IN_STAGE = ("progress", "preview", "gate")
+IN_STAGE = ("progress", "preview", "gate", "frame", "device")
+LIVE_DIR = "live"  # work/live/<stage>.jpg: the latest live frame of each stage
+LIVE_WIDTH = 480
+LIVE_QUALITY = 70
+FRAME_EVERY_S = 1.5  # at most one live frame per stage in this many seconds
 _IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 _VIDEO = {".mp4", ".mkv", ".mov", ".webm"}
 
@@ -119,6 +123,8 @@ class Events:
         self._t_stage = 0.0
         self._started = 0
         self._last_progress = float("-inf")
+        self._last_frame: dict[str, float] = {}
+        self._devices: set[tuple] = set()
 
     # ------------------------------------------------------------------------------------------------ transport
 
@@ -186,6 +192,7 @@ class Events:
                     self._work = None
             self._run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
             self._seq, self._t_run, self._stages, self._stage, self._started = 0, _clock(), list(stages), None, 0
+            self._last_frame, self._devices = {}, set()
             self.emit("run_start", None, stages=list(stages), take=take, outdir=str(outdir), profile=profile)
 
     def refused(self, outdir: Path, stages: list[str], err: RushesError, *, take: str, profile: str) -> None:
@@ -307,6 +314,53 @@ class Events:
                 return
             self.emit("gate", self._stage, gate=name, ok=bool(ok), warn_only=bool(warn_only))
 
+    def device(self, backend: str, engine: str | None = None) -> None:
+        """Where the running stage's engine runs (``cpu``, ``gpu:<backend>``, ``remote:<machine>``); once per engine
+        and backend within the stage. Called by the engine layer when an engine runs (``BoundEngine.note_engine``)."""
+        with self._lock:
+            if self._stage is None or (self._stage, engine, backend) in self._devices:
+                return
+            self._devices.add((self._stage, engine, backend))
+            self.emit("device", self._stage, backend=backend, engine=engine)
+
+    def frame(
+        self,
+        source: Any,
+        *,
+        t: float = 0.0,
+        kind: str = "frame",
+        t_out: float | None = None,
+        piece: int | None = None,
+        alpha: Path | None = None,
+        alpha_t: float | None = None,
+    ) -> None:
+        """A live frame of the running stage: written as work/live/<stage>.jpg (about 480 px wide, atomically) and
+        announced with a ``frame`` event. At most one per ``FRAME_EVERY_S`` per stage: when throttled nothing is
+        decoded, so stages call it after every piece. ``source`` is a video or image path (read at ``t`` seconds), a
+        PIL image or an RGB array; ``alpha`` (a matte video, at ``alpha_t``) is laid over it (kind ``matte``). A
+        frame that cannot be made is logged and skipped: it never fails the run."""
+        with self._lock:
+            stage, outdir = self._stage, self._outdir
+            if stage is None or outdir is None:
+                return
+            now = _clock()
+            if now - self._last_frame.get(stage, float("-inf")) < FRAME_EVERY_S:
+                return
+            self._last_frame[stage] = now
+        dst = outdir / "work" / LIVE_DIR / f"{stage}.jpg"
+        try:
+            img = _live_image(source, t, alpha, t if alpha_t is None else alpha_t)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+            img.save(tmp, "JPEG", quality=LIVE_QUALITY)
+            os.replace(tmp, dst)
+        except Exception as e:  # noqa: BLE001 (a live frame is a convenience)
+            log(f"events: no live frame for {stage} ({type(e).__name__}: {e})")
+            return
+        with self._lock:
+            if self._stage == stage:
+                self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece)
+
 
 def check_sequence(events: list[dict]) -> list[str]:
     """Problems with one run's events (empty: well formed). Every event validates; ``run_start`` first, ``run_end``
@@ -360,3 +414,45 @@ def check_sequence(events: list[dict]) -> list[str]:
         if errored and (end.get("ok") or end.get("failed") != errored[-1]):
             out.append(f"run_end does not report the failed stage {errored[-1]}")
     return out
+
+
+def _grab(path: Path, t: float, gray: bool = False):  # noqa: ANN202
+    """One frame of a video (or an image file) as a PIL image, LIVE_WIDTH wide."""
+    import io  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    from PIL import Image  # noqa: PLC0415
+
+    p = Path(path)
+    if p.suffix.lower() in _IMAGE:
+        im = Image.open(p)
+        im.load()
+    else:
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{max(0.0, t):.3f}", "-i", str(p), "-frames:v", "1",
+               "-vf", f"scale={LIVE_WIDTH}:-2", "-f", "image2pipe", "-vcodec", "png", "-"]  # fmt: skip
+        r = subprocess.run(cmd, capture_output=True, timeout=30, check=False)  # noqa: S603
+        if r.returncode != 0 or not r.stdout:
+            raise RuntimeError(f"ffmpeg read no frame of {p.name} at {t:.2f}s")
+        im = Image.open(io.BytesIO(r.stdout))
+    im = im.convert("L" if gray else "RGB")
+    if im.width != LIVE_WIDTH:
+        im = im.resize((LIVE_WIDTH, max(2, round(im.height * LIVE_WIDTH / im.width))))
+    return im
+
+
+def _live_image(source: Any, t: float, alpha: Path | None, alpha_t: float):  # noqa: ANN202
+    from PIL import Image  # noqa: PLC0415
+
+    if isinstance(source, (str, Path)):
+        img = _grab(Path(source), t)
+    elif isinstance(source, Image.Image):
+        img = source.convert("RGB")
+    else:
+        img = Image.fromarray(source).convert("RGB")
+    if img.width != LIVE_WIDTH:
+        img = img.resize((LIVE_WIDTH, max(2, round(img.height * LIVE_WIDTH / img.width))))
+    if alpha is not None:  # the subject as is, the background dimmed and tinted: what the matte keeps
+        a = _grab(Path(alpha), alpha_t, gray=True).resize(img.size)
+        back = Image.blend(img, Image.new("RGB", img.size, (0, 90, 110)), 0.55)
+        img = Image.composite(img, back, a)
+    return img

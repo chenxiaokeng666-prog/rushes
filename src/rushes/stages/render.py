@@ -155,6 +155,7 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
         dst = rd / f"window_{i:04d}.mkv"
         compose_window(w, sources, ass, enc, dst)
         parts.append((dst, w.frames))
+        ctx.events.frame(dst, t=w.frames / 2 / fps, piece=i, t_out=w.out0 + w.frames / 2 / fps)  # live, throttled
         done = sum(n for _, n in parts)  # windows are most of the work; the delivery encode is the last fifth
         ctx.events.progress(fraction=0.8 * done / max(1, edit_frames), piece=i, pieces=len(windows), frames=done)
     audio_segments: list[tuple[Path | None, int]] = [(ctx.w("mix.wav"), edit_frames)]

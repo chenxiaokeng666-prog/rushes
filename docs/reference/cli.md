@@ -61,4 +61,6 @@ With `--events -` stdout holds the events, then the envelope as the last line, o
 | `gate` | one quality gate: `gate`, `ok`, `warn_only` |
 | `done` | terminal: `secs`, `cache` (`hit`, `miss` or `skip`) |
 | `error` | terminal: `kind` (an error kind above), `message`, `fix`, `secs` |
+| `frame` | a live frame: `path` (work/live/<stage>.jpg), `kind` (frame / matte / overlay), `t_out`, `piece` |
+| `device` | where the stage's engine runs: `backend` (cpu, gpu:<backend>, remote:<machine>), `engine` |
 | `run_end` | `ok`, `failed` (the stage, or null), `secs`; a run that could not start (`locked`): `kind`, `message`, `fix` |

@@ -245,6 +245,8 @@ def matte(ctx: Ctx) -> None:
             recs[key] = {"engine": bound.manifest.id, "backend": bound.backend, "fps": out_fps, "frames": p.frames}
             recs[key] |= {"src": [s0, s1], **stats}
             log(f"matte: piece {key} {p.frames} frames, stability {stats['stability']}, area {stats['area']}")
+            m = p.frames // 2 / out_fps  # live frame (throttled): the source with the mask laid over it
+            ctx.events.frame(rush_path, t=s0 / out_fps + m, alpha=dst, alpha_t=m, kind="matte", piece=k, t_out=p.out0 + m)
             ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
     finally:
         release_models()  # ONNX sessions are big (several GB on CPU): not kept past the stage

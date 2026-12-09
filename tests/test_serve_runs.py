@@ -212,3 +212,12 @@ def test_ws_needs_token_host_origin(root):
                 ws.receive_text()
     with c.websocket_connect(f"/api/events/take1?t={TOKEN}", headers={"Origin": BASE, "Host": WS["Host"]}) as ws:
         pass
+
+
+def test_ws_forwards_unknown_event_types_verbatim(root):
+    work = root / "take1" / "_rushes" / "talking-head" / "work"
+    work.mkdir(parents=True)
+    line = '{"schema":"rushes.event/1","type":"considering","seq":0,"run":"r","candidates":[1,2],"x":{"y":null}}'
+    (work / "events.ndjson").write_text(line + "\n")
+    with make_client(root).websocket_connect("/api/events/take1", headers=WS) as ws:
+        assert ws.receive_text() == line

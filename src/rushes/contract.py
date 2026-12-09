@@ -166,6 +166,8 @@ _EVENT_MEANING = {
     "progress": "`fraction`, `piece` of `pieces`, `frames`, `fps`, `eta_s`, `message` (each when known)",
     "preview": "a file to look at: `path` (relative to the run folder), `kind` (image / video), `piece`",
     "gate": "one quality gate: `gate`, `ok`, `warn_only`",
+    "frame": "a live frame: `path` (work/live/<stage>.jpg), `kind` (frame / matte / overlay), `t_out`, `piece`",
+    "device": "where the stage's engine runs: `backend` (cpu, gpu:<backend>, remote:<machine>), `engine`",
     "done": "terminal: `secs`, `cache` (`hit`, `miss` or `skip`)",
     "error": "terminal: `kind` (an error kind above), `message`, `fix`, `secs`",
     "run_end": "`ok`, `failed` (the stage, or null), `secs`; a run that could not start (`locked`): `kind`, `message`, `fix`",
