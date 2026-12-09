@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 
 from .. import tools
+from ..ffpipe import Pipe
 from ..media import count_frames, fps_rational, probe, video_stream
 from ..templates import ENGINE_FILES, FONTS_DIR, RUNTIME_DIR, fill_params, load_spec
 from .ports import EngineCtx, EngineError, FnEngine, Manifest, Port
@@ -260,7 +261,8 @@ def fake_engine(id: str = "graphics/fake") -> FnEngine:  # noqa: A002
         cmd += ["-r", fps_arg(req.fps), "-i", "-", "-frames:v", str(n), "-c:v", "prores_ks", "-profile:v", "4444"]
         cmd += ["-pix_fmt", "yuva444p10le", str(out)]
         y0, y1 = H // 4, H - H // 4
-        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        p = Pipe(cmd, stdin=True)  # stderr to a file: it can never fill a pipe and stall the stream
+        try:
             assert p.stdin is not None
             for i in range(n):
                 t = i / req.fps
@@ -277,10 +279,12 @@ def fake_engine(id: str = "graphics/fake") -> FnEngine:  # noqa: A002
                     if b > a:
                         frame[a:b, W // 16 : W - W // 16] = (160, 160, 160, 255)
                 p.stdin.write(frame.tobytes())
-            p.stdin.close()
-            err = p.stderr.read().decode() if p.stderr else ""
-        if p.returncode != 0:
-            raise EngineError("failed", f"fake graphics encode failed: {err.strip()[-400:]}")
+        except BaseException:
+            p.abort()
+            raise
+        code, err = p.finish()
+        if code != 0:
+            raise EngineError("failed", f"fake graphics encode failed: {err[-400:]}")
         check_clip(out, n)
         return GraphicsRes(out, n)
 

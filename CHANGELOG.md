@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Streaming ffmpeg pipes (bokeh's plane decoder and encoder, camoverlay's screen decoder and clip encoder, matte's alpha reader and writer, the face decoder, the fake graphics encoder) send stderr to a temporary file instead of a pipe (`rushes.ffpipe.Pipe`), so a chatty stderr can never stall the stream; its tail is still in the error on failure. A test keeps those modules free of piped stderr on streaming `Popen`s.
 - Bokeh: the log for a matte of the camera rush no longer claims the camera overlay blurs its own background (it does not); the skin and bokeh stage pages state that in screen plus camera takes neither touches the camera picture.
 - Picture: `picture.plugins` entries `bgblur` and `skin` (reserved for v0.2 and silently skipped) now fail the stage with the key to set instead (`bokeh.enabled`, `skin.enabled`); the stage page and the key's description say so.
 - QA: VMAF is informational, no longer a gate (its reference, the mezzanine, is the picture before grade, overlays and captions): `info.vmaf` records the scores, `qa.min_vmaf` as `threshold`, `below_threshold` and the reason; it is not measured when the fit gives the master another shape than the mezzanine; `vmaf` left the default `qa.warn_only`.

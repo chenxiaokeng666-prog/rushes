@@ -18,7 +18,6 @@ from __future__ import annotations
 import functools
 import importlib.util
 import json
-import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from ..ffpipe import Pipe
 from ..media import fps_rational, probe, video_stream
 from .ports import EngineCtx, EngineError, FnEngine, Manifest, Port
 
@@ -97,7 +97,7 @@ def decode(path: Path, fps: float, width: int, pix_fmt: str = "rgb24") -> Iterat
     r = fps_rational(fps)
     vf = f"fps={r.numerator}/{r.denominator},scale={w}:{h}:flags=area,format={pix_fmt}"
     cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-f", "rawvideo", "-"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = Pipe(cmd, stdout=True)  # stderr to a file: it can never fill a pipe and stall the stream
     n = w * h * ch
     try:
         assert proc.stdout is not None
@@ -108,14 +108,9 @@ def decode(path: Path, fps: float, width: int, pix_fmt: str = "rgb24") -> Iterat
             a = np.frombuffer(buf, np.uint8)
             yield a.reshape(h, w, 3) if ch == 3 else a.reshape(h, w)
     finally:
-        if proc.stdout:
-            proc.stdout.close()
-        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-        if proc.stderr:
-            proc.stderr.close()
-        code = proc.wait()
+        code, err = proc.finish()
     if code != 0:
-        raise EngineError("bad_input", f"ffmpeg could not decode {Path(path).name}: {err.strip()[-400:]}")
+        raise EngineError("bad_input", f"ffmpeg could not decode {Path(path).name}: {err[-400:]}")
 
 
 # ------------------------------------------------------------------------------------------------- shared output
