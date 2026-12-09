@@ -1,6 +1,6 @@
 # graphics
 
-**Layer:** picture (after skin, before captions). Off by default (`[graphics] enabled = false`).
+**Layer:** picture (after skin, before captions). Off by default (`[graphics] enabled = false`); on in `screen-tutorial` (the lower third, chapter cards off).
 
 ## What it does
 
