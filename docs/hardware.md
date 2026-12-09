@@ -48,6 +48,12 @@ Encoders are probed with a 0.2 s test encode and the result is cached per ffmpeg
 
 Windows DirectML: `pip install "rushes[directml]"`.
 
+## Another machine's GPU
+
+A box without a good GPU can send heavy engines (matting, depth) to a desktop's GPU on the same network: run
+`python -m rushes.worker serve` there and set `RUSHES_REMOTE_URL` here. Engines try `remote:<backend>` first and fall
+back to local backends. See [remote-workers.md](remote-workers.md).
+
 ## Notes
 
 - Debian/Ubuntu's ffmpeg builds include VAAPI, NVENC and QSV wrappers; the probe tells you which actually work.
