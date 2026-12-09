@@ -78,9 +78,10 @@ motion rules do not apply. The candidate is 1280x720 (`thumbnails.width`/`height
 |---|---|---|
 | `thumbnails/hyperframes-still` | Apache-2.0 | The template HTML rendered by the pinned, telemetry-free HyperFrames (`rushes tools install hyperframes`) as a two-frame PNG sequence: frame 1 the candidate, frame 2 the mask pass. About 3 s a candidate. |
 | `thumbnails/pillow` | HPND | The same scene drawn with Pillow (no browser). Always available; the fallback. |
-| `thumbnails/playwright` | Apache-2.0 | Not implemented: HyperFrames' pinned headless Chrome already renders the same HTML offline with page network blocked. Selecting it reports `unavailable`. |
 
-`auto` takes HyperFrames when it is installed, else Pillow. No generative, restoration, relighting or upscaling model
+`auto` takes HyperFrames when it is installed, else Pillow. Playwright is not registered as an engine: HyperFrames'
+pinned headless Chrome already renders the same HTML offline with page network blocked, so a second browser stack
+would add nothing for stills. No generative, restoration, relighting or upscaling model
 is registered, and a test checks this.
 
 ## Scorecard

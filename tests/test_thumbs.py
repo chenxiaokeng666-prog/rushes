@@ -115,7 +115,8 @@ GENERATIVE = re.compile(r"diffus|stable|sdxl|flux|gan\b|esrgan|upscal|restor|gfp
 
 def test_never_calls_generative_or_upscale_on_face():
     ids = set(THUMBS.engines())
-    assert ids == {"thumbnails/hyperframes-still", "thumbnails/pillow", "thumbnails/playwright"}
+    # no stub that always reports unavailable: a second browser stack is not registered (see the stage page)
+    assert ids == {"thumbnails/hyperframes-still", "thumbnails/pillow"}
     for port in PORTS.values():
         for eid in port.engines():
             assert not GENERATIVE.search(eid), eid
