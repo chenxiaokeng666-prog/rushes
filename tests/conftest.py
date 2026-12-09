@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import socket
+import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,6 +93,7 @@ class SampleRun:
     rc: int  # exit code of the session's `rushes run --json`
     envelope: dict  # its JSON envelope
     network: list[str]  # socket calls attempted during that run (must stay empty)
+    seconds: float = 0.0  # wall time of that run
 
 
 def _blocked(calls: list[str]):
@@ -123,8 +125,11 @@ def _build_sample_run(base: Path) -> None:
         mp.setattr(socket.socket, "connect_ex", refuse("connect_ex"))
         mp.setattr(socket, "create_connection", refuse("create_connection"))
         mp.setattr(socket, "getaddrinfo", refuse("getaddrinfo"))
+        t0 = time.perf_counter()
         rc = main(["run", str(take), *SAMPLE_ARGS, "--out", str(base / "out"), "--json"])
-    (base / "session.json").write_text(json.dumps({"rc": rc, "envelope": json.loads(buf.getvalue()), "network": calls}))
+        seconds = time.perf_counter() - t0
+    info = {"rc": rc, "envelope": json.loads(buf.getvalue()), "network": calls, "seconds": seconds}
+    (base / "session.json").write_text(json.dumps(info))
 
 
 def _chmod_tree(root: Path, writable: bool) -> None:
@@ -174,4 +179,4 @@ def sample_run(_sample_run_base, tmp_path, monkeypatch) -> SampleRun:
     monkeypatch.setenv("RUSHES_MODELS", str(dst / "models"))
     monkeypatch.setenv("RUSHES_CACHE", str(dst / "usercache"))
     info = json.loads((dst / "session.json").read_text())
-    return SampleRun(dst / "take", dst / "out", info["rc"], info["envelope"], info["network"])
+    return SampleRun(dst / "take", dst / "out", info["rc"], info["envelope"], info["network"], info["seconds"])

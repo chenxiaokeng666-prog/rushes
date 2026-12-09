@@ -34,7 +34,7 @@ transcribes the audio itself once you install `rushes[asr]`).
 rushes run examples/sample-take --profile talking-head
 ```
 
-Each stage prints one line as it starts and finishes. On a laptop CPU the whole run takes about a minute. The results
+Each stage prints one line as it starts and finishes. On a laptop CPU the whole run takes well under a minute. The results
 land next to the take:
 
 ```text
@@ -59,21 +59,22 @@ cat examples/sample-take/_rushes/talking-head/work/transcript.txt
 rushes review examples/sample-take --profile talking-head
 ```
 
-`transcript.txt` lists every sentence with its id and whether it was kept. `rushes review` writes
-`out/review/review.md`: a filmstrip and waveform at every cut, the gate table and the transcript, so you can check the
-edit without scrubbing through the video.
+`transcript.txt` lists every sentence with its id and source times; `work/edl.json` says which were cut
+(`cut_sentences`: here 2, the false start; 4, the "um"; 5, the first try at the pacing sentence; 6, "let me say that
+again"). `rushes review` writes `out/review/review.md`: a filmstrip and waveform at every cut, the gate table and the
+transcript marked kept or cut with the retake flags, so you can check the edit without scrubbing through the video.
 
 ## 5. Change one decision and re-run
 
 Keep a sentence the retake detector cut, or cut one it kept, with an `edits.json` in the take folder (sentence ids from
-`transcript.txt`):
+`transcript.txt`). Say you prefer the first try at the pacing sentence:
 
 ```bash
-echo '{"keep": [3]}' > examples/sample-take/edits.json
+echo '{"keep": [5], "cut": [7]}' > examples/sample-take/edits.json
 rushes run examples/sample-take --profile talking-head
 ```
 
-Only the stages that read the edits and the ones downstream re-run; ingest, analysis, transcription and audio
+Only the stages that read the edits and the ones downstream re-run; ingest, analysis, transcription and the retake
 analysis come from the cache. The same goes for a profile change:
 
 ```bash
