@@ -28,14 +28,18 @@ Every entry starts with five fields:
 | `id` | Which decision this is. Stays the same while its take-time anchor does (see below). Refer to it in feedback |
 | `rev` | What the decision is now: 8 hex digits over everything a person can change about it (text, title, parameters, box, placement, duration, end). Editing a caption's text keeps its `id` and changes its `rev` |
 | `n` | The entry's 1-based position (output order; source order for removed sentences), for display only. Never refer to an entry by `n` |
-| `anchor` | `take` (anchored in take time), `end` (tied to the end of the video: an end card) or `out` (no take-time anchor, because it sits outside every kept piece; then `src` is `null`) |
+| `anchor` | `take` (anchored in take time; `src` is that time), `sentence` (anchored on a sentence id whose take time is unknown, because there is no `sentences.json`; `src` is `null`), `end` (tied to the end of the video: an end card; `src` is `null`) or `out` (no take-time anchor, because it sits outside every kept piece; `src` is `null`) |
 | `key` | The canonical anchor the id hashes. A consumer (the feedback step) can refuse an id whose key no longer matches |
 
-and `stale`: `true` when the file the entry comes from is older than the current `work/edl.json`, which means its stage
-has not re-run since the cut changed (for example after `rushes run --only cut captions`, graphics and the camera card
-are stale and captions are not). Each stale file is named in `warnings`, with the stage that wrote it (from
-`state.json`). A forced re-run of the cut alone (`--force`) also marks its consumers stale until they re-run; that
-is on the safe side.
+and `stale`: `true` when the stage that wrote the entry ran on an earlier `work/edl.json` than the current one, which
+means it has not re-run since the cut changed (for example after `rushes run --only cut captions`, graphics and the
+camera card are stale and captions are not). Each finished stage records in `state.json` the fingerprint of every
+run-folder file it read (`stages.<stage>.inputs`), the same fingerprint its cache key uses, and the pack compares the
+recorded `work/edl.json` fingerprint with the current one. So a forced re-run of the cut that writes the same EDL
+under the same key leaves its consumers fresh, as it leaves them cached. For a run from before stages recorded their
+inputs, the file's modification time against `work/edl.json` decides. Each stale file is named in `warnings`, with
+the stage that wrote it and the command that re-runs that stage (`rushes run <take> --profile <profile> --force
+--only <stage>`).
 
 Times are seconds. `src*` is take (source) time, `out*` and `t*` are output time, and `f0`/`f1` are output frames at
 `out_fps`.
@@ -62,9 +66,11 @@ Where the entries come from:
 - **A caption's `src`** is the take-time start of the source word the cue starts on. When that word starts before its
   piece (the cut clips its head), `src` is the word's real start, before the piece.
 - **Graphics** come from `work/graphics.json`, not from their overlay file, so each card is listed once with its
-  template and text. The graphics stage records what each card is tied to (`anchor`: a sentence, the take time of a
-  spoken word, or the end).
-- **Overlays** of a stage that the profile switches off are left out, as the render leaves them out.
+  template and text. The graphics stage records what each card is tied to (`anchor`: a sentence, with the card's
+  ordinal there for an `edits.json` card; the take time of a spoken word; or the end). A card with nothing to tie it
+  to has no `anchor` and is snapped (below).
+- **Overlays** of a stage that the profile switches off are left out, as the render leaves them out. An overlay
+  without a box has no `box`.
 - **Removed** lists every sentence that is not in the EDL's kept list, with `reasons`: its retake flags (`retake`,
   `filler` ...), `edits.json` when the take's edits file cuts it, or `not wholly inside a kept piece (<engine>
   engine)`. The words engine keeps every sentence that is not cut. The silence and auto-editor engines keep a sentence
@@ -81,9 +87,9 @@ no spaces) of the entry's `key`. Graphics and overlays carry their kind, normali
 |---|---|
 | `cut:` | rush, source start and end in milliseconds |
 | `removed:` | the sentence's source start and end |
-| `chapter:` | the plan's sentence: the rush and take-time start of its first word (the sentence id without a transcript) |
-| `caption:` | the rush and take-time start of the source word the cue starts on |
-| `graphic:<kind>:` | kind, and the rush and start of the word it is tied to (a sentence's first word, a spoken link's word), or `end` |
+| `chapter:` | the plan's sentence: the take-time start of its first word (`["sid", <id>]` without `sentences.json`) |
+| `caption:` | the take-time start of the source word the cue starts on |
+| `graphic:<kind>:` | kind, and the take-time start of the word it is tied to (a sentence's first word, a spoken link's word), then for a card from `edits.json` its ordinal among the cards at that sentence; or `end` |
 | `overlay:<kind>:` | owner, kind, and the rush and take-time start |
 
 The rules that make ids stable:
@@ -95,7 +101,7 @@ The rules that make ids stable:
   placement, a card's parameters, box and duration, a camera card's end and box, a chapter's title) is in `rev`.
 - **The plan's sentence for a chapter.** When the planned sentence is cut, the cut stage opens the chapter on the next
   kept sentence. The chapter's key stays on the planned sentence, so keeping that sentence again does not make it a
-  new chapter. Only its `rev` changes.
+  new chapter. Only its `rev` changes. The graphics stage ties a chapter card to the same planned sentence.
 - **Snapped to words when there is no recorded anchor.** For older files without the captions cue list or the graphics
   anchor, a start in output time is mapped back to take time from the one piece that shows it (at a cut instant, the
   next piece, as for its rush). It then becomes the start of the word that contains it, or the next word in a gap
@@ -105,8 +111,10 @@ The rules that make ids stable:
   way. The rounding edge is moved away from them.
 - **Clashes without position.** Two different keys whose hashes share the first 10 digits both get longer hashes, one
   digit at a time, until they differ (as git abbreviates commits). Only identical keys (two cues starting on the same
-  word, two cards at the same word) are numbered `-2`, `-3` and so on, ordered by `rev`. Shuffling the inputs never
-  changes an id.
+  word, two camera cards from one start) are numbered `-2`, `-3` and so on, in the order of an ordinal nobody edits:
+  where they start in the output, then the stage's own id (a cue's place in the captions stage's list). Editing one
+  of them changes only its `rev`; no `-N` moves to the other. Two `edits.json` cards at one sentence are not
+  duplicates: each carries its ordinal at that sentence in its key. Shuffling the inputs never changes an id.
 
 A changed piece still changes the entries that start with it: a camera card that starts at a moved piece start gets a
 new id, and one that only ends there gets a new `rev`. A caption whose start word is now cut is a new cue.
@@ -122,9 +130,11 @@ Tests: `tests/test_review_pack.py` checks the rules with Hypothesis, with camera
   sentence's reason keeps every id and changes only that rev.
 - Ids are unique, forced hash clashes (one-digit hashes) are resolved by length, and shuffling the inputs changes
   nothing.
+- With duplicate anchors (two cues on one start word, two cards on one anchor, two camera cards on one start),
+  editing one duplicate keeps every id.
 
 On the sample take, a re-run without edits and one sentence cut in `edits.json` (`--only cut captions`) are checked
-as well.
+as well, and that a forced re-run of the cut alone leaves nothing stale.
 
 ## Example
 
@@ -139,10 +149,10 @@ as well.
  "cuts": [{"id": "cut:340dd90fdc", "rev": "f515fa77", "n": 1, "anchor": "take", "key": ["main", 300, 8600],
            "rush": "main", "src0": 0.3, "src1": 8.6, "out0": 0.0, "out1": 8.3, "f0": 0, "f1": 249, "frames": 249,
            "sids": [0, 1], "stale": false, "text": "Welcome to this short sample take. ..."}],
- "captions": [{"id": "caption:1372f2ab33", "rev": "44cd865d", "n": 1, "anchor": "take", "key": ["main", 560],
+ "captions": [{"id": "caption:ad30f9b8c7", "rev": "44cd865d", "n": 1, "anchor": "take", "key": [560],
                "t0": 0.26, "t1": 2.25, "src": 0.56, "text": "Welcome to this short sample take.", "stale": false}],
- "graphics": [{"id": "graphic:lower-third:ee342827ea", "rev": "c132cd33", "n": 1, "anchor": "take",
-               "key": ["lower-third", "main", 560], "kind": "lower-third", "template": "lower-third/clean",
+ "graphics": [{"id": "graphic:lower-third:7cd978e6e8", "rev": "c132cd33", "n": 1, "anchor": "take",
+               "key": ["lower-third", 560], "kind": "lower-third", "template": "lower-third/clean",
                "params": {"title": "...", "subtitle": "..."}, "out0": 0.0, "out1": 5.0, "f0": 0, "f1": 150,
                "src": 0.56, "box": {"x": 0.04, "y": 0.75, "w": 0.36, "h": 0.19}, "ref": "gfx-000-lower-third",
                "clip": "work/graphics/gfx-000-lower-third.mov", "stale": false}]

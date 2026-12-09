@@ -253,6 +253,28 @@ def test_entries_without_a_take_anchor_have_null_src():
     jsonschema.validate(doc, _schema())
 
 
+def test_sentence_keys_without_sentence_times_say_so():
+    """No sentences.json: a chapter or graphic anchored on a sentence id keys on that id, with anchor "sentence" and
+    a null src (the schema's pairing), never "take" without a take time."""
+    pieces = place([{"src0": 1.0, "src1": 2.0, "sids": [3]}], 30.0)
+    g = {"id": "g", "kind": "lower-third", "template": "lower-third/clean", "params": {}, "f0": 3, "f1": 30}
+    g |= {"out0": 0.1, "out1": 1.0, "box": BOX, "anchor": {"sid": 3, "k": 1}}
+    edl = {"fps": 30.0, "pieces": pieces, "chapters": [{"t": 0.0, "title": "Intro", "id": 3}]}
+    p = pack(edl, graphics=[g])
+    ch, gx = p["chapters"][0], p["graphics"][0]
+    assert (ch["anchor"], ch["src"], ch["key"]) == ("sentence", None, ["sid", 3])
+    assert (gx["anchor"], gx["src"], gx["key"]) == ("sentence", None, ["lower-third", "sid", 3, 1])
+    jsonschema.validate({"schema": "rushes.review_pack/1", **p}, _schema())
+
+
+def test_overlay_without_a_box_has_no_box():
+    pieces = place([{"src0": 1.0, "src1": 2.0, "sids": []}], 30.0)
+    ov = {"id": "x", "kind": "sound", "owner": "music", "out0": 0.2, "out1": 0.6, "z": 1}
+    p = pack({"fps": 30.0, "pieces": pieces}, overlays=[ov])
+    assert "box" not in p["overlays"][0]
+    jsonschema.validate({"schema": "rushes.review_pack/1", **p}, _schema())
+
+
 # ------------------------------------------------------------------------------------------------ properties
 @settings(max_examples=60, deadline=None)
 @given(edits())
@@ -409,8 +431,15 @@ def test_ids_unique_and_independent_of_input_order(e, dup, rnd):
         f"{first[0]['id'].split('-')[0]}-{k}" for k in range(2, dup + 2)
     }
     shuffled = copy.deepcopy(base)
-    for k in ("cues", "graphics", "overlays", "plan"):
+    for k in ("graphics", "overlays", "plan"):
         rnd.shuffle(shuffled[k])
+    # cues: any order, except that cues on one start word (only made up here) keep the captions stage's order,
+    # their ordinal; the overlays above differ in their stage ids, the graphics in their anchors
+    order = list(range(len(base["cues"])))
+    rnd.shuffle(order)
+    same = {0, *range(len(base["cues"]) - dup, len(base["cues"]))}
+    slots = iter(sorted(same))
+    shuffled["cues"] = [base["cues"][next(slots) if i in same else i] for i in order]
     q = pack(**shuffled)
     m = lambda p: sorted((x["id"], x["rev"], json.dumps(x["key"])) for k in KINDS for x in p[k])  # noqa: E731
     assert m(p) == m(q)
@@ -434,13 +463,58 @@ def test_forced_hash_clashes_lengthen_every_clashing_id(monkeypatch):
     assert {json.dumps(e["key"]): e["id"] for e in rev} == got  # order never matters
 
 
-def test_identical_keys_are_numbered_by_rev_not_position():
-    a = [{"key": ["main", 1], "rev": "bbbb"}, {"key": ["main", 1], "rev": "aaaa"}]
+def test_identical_keys_are_numbered_by_their_ordinal_not_rev_or_position():
+    a = [{"key": [1], "rev": "aaaa", "_ord": [2.0, "b"]}, {"key": [1], "rev": "bbbb", "_ord": [1.0, "a"]}]
     b = list(reversed(copy.deepcopy(a)))
     rp.assign_ids(a, lambda e: "caption")
     rp.assign_ids(b, lambda e: "caption")
-    by = lambda es: {e["rev"]: e["id"] for e in es}  # noqa: E731
-    assert by(a) == by(b) and by(a)["bbbb"] == by(a)["aaaa"] + "-2"
+    by = lambda es: {e["_ord"][1]: e["id"] for e in es}  # noqa: E731
+    assert by(a) == by(b) and by(a)["b"] == by(a)["a"] + "-2"
+
+
+def _with_duplicates(base, n):
+    """True duplicates: ``n`` more caption cues on the first cue's start word, graphics on the first graphic's anchor
+    and frame, overlays over the first overlay's frames (no ``assume(unique_anchors)``: the keys collide on purpose)."""
+    base = copy.deepcopy(base)
+    c0 = base["cues"][0]
+    base["cues"][1:1] = [dict(c0, text=f"{c0['text']} {k}") for k in range(n)]
+    if base["graphics"]:
+        g0 = base["graphics"][0]
+        base["graphics"] += [dict(g0, id=f"{g0['id']}-d{k}", params={"label": f"dup {k}"}) for k in range(n)]
+    if base["overlays"]:
+        o0 = base["overlays"][0]
+        base["overlays"] += [dict(o0, id=f"{o0['id']}-d{k}", box={**o0["box"], "w": 0.1 + k / 10}) for k in range(n)]
+    return base
+
+
+@settings(max_examples=100, deadline=None)
+@given(edits(), st.integers(1, 3), st.sampled_from(["captions", "graphics", "overlays"]), st.data())
+def test_editing_one_duplicate_keeps_every_id(e, n, section, data):
+    """Two decisions on the same anchor are numbered -2, -3, ... by an ordinal nobody edits (their place in the
+    stage's output and the stage's own id), so editing one of them (its text, template parameters or box) changes
+    its rev only: no -N moves to the other."""
+    base = _with_duplicates(build_inputs(e), n)
+    a = pack(**base)
+    keys = [rp.canon(x["key"]) for x in a[section]]
+    dups = [k for k, x in enumerate(keys) if keys.count(x) > 1]
+    if not dups:
+        return  # the first decision fell outside every piece: nothing duplicated in this section
+    which = data.draw(st.sampled_from(dups))
+    ref = a[section][which]
+    edited = copy.deepcopy(base)
+    if section == "captions":
+        k = next(i for i, c in enumerate(edited["cues"]) if rp._r(c["t0"]) == ref["t0"] and c["text"] == ref["text"])
+        edited["cues"][k]["text"] = "Zz " + edited["cues"][k]["text"]
+    elif section == "graphics":
+        g = next(g for g in edited["graphics"] if g["id"] == ref["ref"])
+        g["params"] = {"label": "AAA edited"}
+    else:
+        o = next(o for o in edited["overlays"] if o["id"] == ref["ref"])
+        o["box"] = {**o["box"], "h": 0.05}
+    b = pack(**edited)
+    assert ids(b) == ids(a)
+    assert [x["rev"] for x in b[section]] != [x["rev"] for x in a[section]]
+    assert len(set(ids(b))) == len(ids(b))
 
 
 # ------------------------------------------------------------------------------------------------ chapters, removed
@@ -673,11 +747,47 @@ def test_entries_from_files_older_than_the_edl_are_stale(tmp_path):
     assert all(x["stale"] for x in p["graphics"] + p["overlays"])
     assert not any(x["stale"] for x in p["captions"] + p["chapters"] + p["cuts"] + p["removed"])
     warn = "\n".join(p["warnings"])
-    assert "work/graphics.json (graphics stage) is older than work/edl.json (cut stage)" in warn
+    assert "work/graphics.json (graphics stage) is older than work/edl.json" in warn
+    assert "--force --only graphics`" in warn and "--force --only camoverlay`" in warn  # a command that re-runs it
     assert "work/overlays/camoverlay.json (camoverlay stage)" in warn and "captions.json" not in warn
     assert "(stale)" in (w / "draft" / "review.md").read_text()
     _bump(w / "edl.json", 30)  # now everything downstream is older
     assert all(x["stale"] for x in build(run)["captions"])
+
+
+def test_stale_uses_the_edl_fingerprint_each_consumer_recorded(tmp_path):
+    """Recorded inputs decide, not mtimes: a forced cut that rewrites the same EDL under the same key leaves its
+    consumers fresh (their cache stays valid too); a changed EDL makes the consumers that ran on the old one stale."""
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.pipeline import _file_id, run_file_fp
+    from rushes.review_pack import build
+
+    run = tmp_path / "run"
+    _write_run(run, _fixed_edit(), GSPECS, [0])
+    w = run / "work"
+    st = json.loads((run / "state.json").read_text())
+
+    def record_cut():
+        st["files"]["work/edl.json"] = {"stage": "cut", "key": "cut-key-1", "id": _file_id(w / "edl.json")}
+
+    record_cut()
+    fp = run_file_fp(run, st["files"], w / "edl.json", "graphics")
+    st["stages"] = {s: {"status": "done", "key": s, "inputs": {"work/edl.json": fp}} for s in ("captions", "graphics")}
+    (run / "state.json").write_text(json.dumps(st))
+    edl = read_artifact(w / "edl.json", "edl")
+    write_artifact(w / "edl.json", "edl", edl)  # rushes run --force --only cut: same EDL, same key, newer file
+    _bump(w / "edl.json", 50)
+    record_cut()
+    (run / "state.json").write_text(json.dumps(st))
+    p = build(run)
+    assert not any(x["stale"] for x in p["captions"] + p["graphics"])
+    assert all(x["stale"] for x in p["overlays"])  # camoverlay recorded no inputs: the mtime fallback still applies
+    write_artifact(w / "edl.json", "edl", {**edl, "chapters": []})  # a different cut (new content, no state update)
+    p = build(run)
+    assert all(x["stale"] for x in p["captions"] + p["graphics"])
+    warn = "\n".join(p["warnings"])
+    assert "work/captions.json (captions stage) ran on an older work/edl.json" in warn
+    assert "`rushes run <take> --profile <profile> --force --only captions`" in warn
 
 
 def test_older_captions_without_a_cue_list_are_rebuilt_with_a_warning(tmp_path):
@@ -786,6 +896,12 @@ def test_sample_run_rerun_without_edits_keeps_every_id(sample_run, capsys):
     b = _sample_pack(sample_run, capsys)
     assert ids(a) == ids(b) and revs(a) == revs(b)
     assert (sample_run.out / "work" / "draft" / "review.json").read_bytes() == first
+    # a forced cut rewrites the same EDL under the same key: its consumers stay cached, and so stay fresh here
+    rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--force", "--only", "cut", "--json"])
+    assert rc == 0, capsys.readouterr().out
+    capsys.readouterr()
+    c = _sample_pack(sample_run, capsys)
+    assert c["warnings"] == [] and not any(x["stale"] for k in KINDS for x in c[k]) and ids(c) == ids(a)
 
 
 @pytest.mark.e2e
@@ -807,7 +923,7 @@ def test_sample_run_changed_cut_changes_only_its_ids(sample_run, capsys):
     b = _sample_pack(sample_run, capsys)
     near = {k - 1, k, k + 1}
     far = [c["id"] for i, c in enumerate(a["cuts"]) if i not in near]
-    assert set(far) <= set(ids(b, "cuts")) and len(far) >= len(a["cuts"]) - 3
+    assert set(far) <= set(ids(b, "cuts"))
     assert a["cuts"][k]["id"] not in ids(b, "cuts")
     removed = next(r for r in b["removed"] if r["sid"] == sid)
     assert removed["reasons"] == ["edits.json"] and sid not in {r["sid"] for r in a["removed"]}

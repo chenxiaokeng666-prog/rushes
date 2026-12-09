@@ -115,10 +115,11 @@
           "anchor": {
             "enum": [
               "take",
+              "sentence",
               "end",
               "out"
             ],
-            "description": "take: anchored in take time; end: tied to the end of the video; out: no take-time anchor (outside every piece), src is null"
+            "description": "take: anchored in take time (src is that time); sentence: anchored on a sentence id whose take time is unknown (no sentences.json), src is null; end: tied to the end of the video, src is null; out: no take-time anchor (outside every piece), src is null"
           },
           "key": {
             "type": "array",
@@ -127,7 +128,7 @@
           },
           "stale": {
             "type": "boolean",
-            "description": "true when the file the entry comes from is older than work/edl.json"
+            "description": "true when the stage that wrote the entry ran on an earlier work/edl.json (its recorded input fingerprint differs; the file's mtime for runs that recorded none)"
           },
           "rush": {
             "type": "string"
@@ -208,10 +209,11 @@
           "anchor": {
             "enum": [
               "take",
+              "sentence",
               "end",
               "out"
             ],
-            "description": "take: anchored in take time; end: tied to the end of the video; out: no take-time anchor (outside every piece), src is null"
+            "description": "take: anchored in take time (src is that time); sentence: anchored on a sentence id whose take time is unknown (no sentences.json), src is null; end: tied to the end of the video, src is null; out: no take-time anchor (outside every piece), src is null"
           },
           "key": {
             "type": "array",
@@ -220,7 +222,7 @@
           },
           "stale": {
             "type": "boolean",
-            "description": "true when the file the entry comes from is older than work/edl.json"
+            "description": "true when the stage that wrote the entry ran on an earlier work/edl.json (its recorded input fingerprint differs; the file's mtime for runs that recorded none)"
           },
           "sid": {
             "type": "integer"
@@ -283,10 +285,11 @@
           "anchor": {
             "enum": [
               "take",
+              "sentence",
               "end",
               "out"
             ],
-            "description": "take: anchored in take time; end: tied to the end of the video; out: no take-time anchor (outside every piece), src is null"
+            "description": "take: anchored in take time (src is that time); sentence: anchored on a sentence id whose take time is unknown (no sentences.json), src is null; end: tied to the end of the video, src is null; out: no take-time anchor (outside every piece), src is null"
           },
           "key": {
             "type": "array",
@@ -295,7 +298,7 @@
           },
           "stale": {
             "type": "boolean",
-            "description": "true when the file the entry comes from is older than work/edl.json"
+            "description": "true when the stage that wrote the entry ran on an earlier work/edl.json (its recorded input fingerprint differs; the file's mtime for runs that recorded none)"
           },
           "t": {
             "type": "number",
@@ -362,10 +365,11 @@
           "anchor": {
             "enum": [
               "take",
+              "sentence",
               "end",
               "out"
             ],
-            "description": "take: anchored in take time; end: tied to the end of the video; out: no take-time anchor (outside every piece), src is null"
+            "description": "take: anchored in take time (src is that time); sentence: anchored on a sentence id whose take time is unknown (no sentences.json), src is null; end: tied to the end of the video, src is null; out: no take-time anchor (outside every piece), src is null"
           },
           "key": {
             "type": "array",
@@ -374,7 +378,7 @@
           },
           "stale": {
             "type": "boolean",
-            "description": "true when the file the entry comes from is older than work/edl.json"
+            "description": "true when the stage that wrote the entry ran on an earlier work/edl.json (its recorded input fingerprint differs; the file's mtime for runs that recorded none)"
           },
           "t0": {
             "type": "number",
@@ -457,10 +461,11 @@
           "anchor": {
             "enum": [
               "take",
+              "sentence",
               "end",
               "out"
             ],
-            "description": "take: anchored in take time; end: tied to the end of the video; out: no take-time anchor (outside every piece), src is null"
+            "description": "take: anchored in take time (src is that time); sentence: anchored on a sentence id whose take time is unknown (no sentences.json), src is null; end: tied to the end of the video, src is null; out: no take-time anchor (outside every piece), src is null"
           },
           "key": {
             "type": "array",
@@ -469,7 +474,7 @@
           },
           "stale": {
             "type": "boolean",
-            "description": "true when the file the entry comes from is older than work/edl.json"
+            "description": "true when the stage that wrote the entry ran on an earlier work/edl.json (its recorded input fingerprint differs; the file's mtime for runs that recorded none)"
           },
           "kind": {
             "type": "string",
@@ -573,7 +578,6 @@
           "out1",
           "src0",
           "src1",
-          "box",
           "ref"
         ],
         "properties": {
@@ -594,10 +598,11 @@
           "anchor": {
             "enum": [
               "take",
+              "sentence",
               "end",
               "out"
             ],
-            "description": "take: anchored in take time; end: tied to the end of the video; out: no take-time anchor (outside every piece), src is null"
+            "description": "take: anchored in take time (src is that time); sentence: anchored on a sentence id whose take time is unknown (no sentences.json), src is null; end: tied to the end of the video, src is null; out: no take-time anchor (outside every piece), src is null"
           },
           "key": {
             "type": "array",
@@ -606,7 +611,7 @@
           },
           "stale": {
             "type": "boolean",
-            "description": "true when the file the entry comes from is older than work/edl.json"
+            "description": "true when the stage that wrote the entry ran on an earlier work/edl.json (its recorded input fingerprint differs; the file's mtime for runs that recorded none)"
           },
           "kind": {
             "type": "string",
@@ -665,7 +670,8 @@
                 "maximum": 1
               }
             },
-            "additionalProperties": false
+            "additionalProperties": false,
+            "description": "absent when the overlay has none"
           },
           "ref": {
             "type": "string",

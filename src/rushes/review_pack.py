@@ -103,12 +103,6 @@ class Anchors:
         p = self.piece_of_out(t_out)
         return None if p is None else (p.rush, min(p.src1, max(p.src0, p.src0 + (t_out - p.out0))))
 
-    def rush_of_take(self, t: float) -> str:
-        for p in self.pieces:
-            if p.src0 - _EPS <= t <= p.src1 + _EPS:
-                return p.rush
-        return self.pieces[0].rush if self.pieces else "main"
-
     def _piece_of_frame(self, f: int, end: bool) -> Piece | None:
         for p in self.pieces:
             if (p.f0 < f <= p.f1) if end else (p.f0 <= f < p.f1):
@@ -134,12 +128,16 @@ class Anchors:
             return self.starts[k]
         return self.starts[k + 1] if k + 1 < len(self.starts) else None
 
-    def snap(self, rush: str, t: float, tol: float = SNAP_TOL) -> tuple[str, int]:
-        """(rush, ms) of the word at ``t``; without words the time itself, past the last word on a 100 ms grid."""
+    def snap_ms(self, t: float, tol: float = SNAP_TOL) -> int:
+        """ms of the word at take time ``t``; without words the time itself, past the last word on a 100 ms grid."""
         if not self.starts:
-            return (rush, ms(t))
+            return ms(t)
         w = self.word_at(t, tol)
-        return (rush, ms(w)) if w is not None else (rush, 100 * math.floor(t * 10 + 0.4863))
+        return ms(w) if w is not None else 100 * math.floor(t * 10 + 0.4863)
+
+    def snap(self, rush: str, t: float, tol: float = SNAP_TOL) -> tuple[str, int]:
+        """(rush, ms) of the word at ``t`` (``snap_ms``)."""
+        return (rush, self.snap_ms(t, tol))
 
     def at_out(self, t_out: float, tol: float = SNAP_TOL) -> tuple[str, int] | None:
         s = self.take_of_out(t_out)
@@ -164,7 +162,9 @@ def caption_cues(words_out: list[list], max_chars: int, lines: int) -> list[dict
 # ------------------------------------------------------------------------------------------------ ids
 def assign_ids(entries: list[dict], prefix_of: Callable[[dict], str]) -> None:
     """Give each entry ``id`` from its ``key``. Distinct keys get the shortest hash (at least HASH_LEN digits) that
-    tells them apart from every other key under the same prefix; identical keys are numbered by ``rev``."""
+    tells them apart from every other key under the same prefix. Identical keys (true duplicates) are numbered in
+    the order of their ``_ord``, a stable ordinal nobody edits (where they start on the output, the stage's own
+    id), so editing one duplicate never moves a ``-N`` to the other; ``rev`` only breaks a full tie."""
     groups: dict[tuple[str, str], list[dict]] = {}
     for e in entries:
         groups.setdefault((prefix_of(e), canon(e["key"])), []).append(e)
@@ -182,27 +182,12 @@ def assign_ids(entries: list[dict], prefix_of: Callable[[dict], str]) -> None:
                 n[g] += 1
     for g, es in groups.items():
         base = f"{g[0]}:{full[g][: n[g]]}"
-        for k, e in enumerate(sorted(es, key=lambda e: (e["rev"], canon(e))), 1):
+        for k, e in enumerate(sorted(es, key=lambda e: (canon(e.get("_ord")), e["rev"])), 1):
             e["id"] = base if k == 1 else f"{base}-{k}"
 
 
 def _r(x: float) -> float:
     return round(float(x), 6)
-
-
-def _plan_sentence(ch: dict, plan: list[dict], kept: set[int]) -> int | None:
-    """The plan's sentence behind an EDL chapter: the cut stage walks a planned sentence forward past cut sentences
-    to the first kept one, so it is the latest planned sentence with the same title at or before the chapter's whose
-    sentences in between were all cut."""
-    sid, title = ch.get("id"), str(ch.get("title"))
-    if sid is None:
-        return None
-    best = None
-    for c in plan:
-        p = int(c["id"])
-        if str(c.get("title")) == title and p <= int(sid) and all(s not in kept for s in range(p, int(sid))):
-            best = p if best is None else max(best, p)
-    return best if best is not None else int(sid)
 
 
 def pack(
@@ -226,7 +211,7 @@ def pack(
     ``overlays``: the registered overlays of other stages (each with ``owner``); ``plan``: ``plan.json`` chapters;
     ``flags``: ``flags.json`` (sid -> flags); ``edits_cut``: sentence ids ``edits.json`` cuts; ``stale``: the
     sections whose source file is older than the EDL (``captions``, ``graphics``, ``overlays:<owner>``)."""
-    from .stages.cut import CUT_FLAGS  # noqa: PLC0415
+    from .stages.cut import CUT_FLAGS, plan_sentence  # noqa: PLC0415
 
     fps = output_fps(edl)
     pieces = from_dicts(edl["pieces"], fps)
@@ -293,13 +278,13 @@ def pack(
 
     chapters = []
     for c in edl.get("chapters") or []:
-        psid = _plan_sentence(c, plan or [], kept) if plan else c.get("id")
+        psid = plan_sentence(c, plan or [], kept) if plan else c.get("id")
         s = S.get(int(psid)) if psid is not None else None
         if s is not None:
             t = float(s["t0"])
-            key, src, anchor = [an.rush_of_take(t), ms(t)], _r(t), "take"
+            key, src, anchor = [ms(t)], _r(t), "take"
         elif psid is not None:
-            key, src, anchor = ["sid", int(psid)], None, "take"
+            key, src, anchor = ["sid", int(psid)], None, "sentence"
         else:
             key, src, anchor = ["out", ms(float(c["t"])), str(c["title"])], None, "out"
         chapters.append(
@@ -313,6 +298,7 @@ def pack(
                 plan_sid=psid,
                 src=src,
                 stale=False,
+                _ord=[_r(c["t"]), c.get("id")],
             )
         )
     chapters.sort(key=lambda e: e["t"])
@@ -327,20 +313,22 @@ def pack(
         w0 = W.get(int(c["w0"])) if c.get("w0") is not None else None
         if w0 is not None:
             t = float(w0["t0"])
-            at: tuple[str, int] | None = (an.rush_of_take(t), ms(t))
+            at: int | None = ms(t)
         else:
-            at = an.at_out(float(c["t0"]))
+            snapped = an.at_out(float(c["t0"]))
+            at = snapped[1] if snapped else None
         pl = {k: placed[i][k] for k in ("baseline", "style", "box") if k in placed[i]} if placed else None
-        key = [at[0], at[1]] if at else ["out", ms(float(c["t0"]))]
+        key = [at] if at is not None else ["out", ms(float(c["t0"]))]
         e = entry(
             key,
             [" ".join(str(c["text"]).split()), c.get("w1"), pl],
-            "take" if at else "out",
+            "take" if at is not None else "out",
             t0=_r(c["t0"]),
             t1=_r(c["t1"]),
-            src=at[1] / 1000 if at else None,
+            src=at / 1000 if at is not None else None,
             text=str(c["text"]),
             stale="captions" in stale,
+            _ord=[_r(c["t0"]), c.get("w0"), i],
         )
         if pl is not None:
             e["placement"] = pl
@@ -356,15 +344,15 @@ def pack(
             key, src, anchor = [kind, "end"], None, "end"
         elif "sid" in a and int(a["sid"]) in S:
             t = float(S[int(a["sid"])]["t0"])
-            key, src = [kind, an.rush_of_take(t), ms(t)], _r(t)
+            key, src = [kind, ms(t), *([int(a["k"])] if "k" in a else [])], _r(t)
         elif "sid" in a:
-            key, src = [kind, "sid", int(a["sid"])], None
+            key, src, anchor = [kind, "sid", int(a["sid"]), *([int(a["k"])] if "k" in a else [])], None, "sentence"
         elif "t" in a:
-            r, m = an.snap(an.rush_of_take(float(a["t"])), float(a["t"]))
-            key, src = [kind, r, m], m / 1000
+            m = an.snap_ms(float(a["t"]))
+            key, src = [kind, m], m / 1000
         else:
             at = an.at_graphic(int(g["f0"]))
-            key, src = ([kind, at[0], at[1]], at[1] / 1000) if at else ([kind, "out", int(g["f0"])], None)
+            key, src = ([kind, at[1]], at[1] / 1000) if at else ([kind, "out", int(g["f0"])], None)
             anchor = "take" if at else "out"
         box = g.get("box")
         gfx.append(
@@ -384,6 +372,7 @@ def pack(
                 ref=str(g.get("id", "")),
                 clip=g.get("clip"),
                 stale="graphics" in stale,
+                _ord=[int(g["f0"]), str(g.get("id", ""))],
             )
         )
     gfx.sort(key=lambda e: (e["f0"], e["kind"], e["key"] and canon(e["key"])))
@@ -392,7 +381,7 @@ def pack(
     for o in overlays or []:
         f0, f1 = round(float(o["out0"]) * fps), round(float(o["out1"]) * fps)
         a0, a1 = an.at_frame(f0), an.at_frame(f1, end=True)
-        box = o.get("box") or {}
+        box = o.get("box")
         kind, owner = norm_kind(o.get("kind", "overlay")), str(o.get("owner", ""))
         key = [owner, kind, a0[0], a0[1]] if a0 else [owner, kind, "out", f0]
         ovs.append(
@@ -406,9 +395,10 @@ def pack(
                 out1=_r(o["out1"]),
                 src0=a0[1] / 1000 if a0 else None,
                 src1=a1[1] / 1000 if a1 else None,
-                box=box,
+                **({"box": box} if box else {}),
                 ref=str(o.get("id", "")),
                 stale=f"overlays:{owner}" in stale,
+                _ord=[_r(o["out0"]), str(o.get("id", ""))],
             )
         )
     ovs.sort(key=lambda e: (e["out0"], e["owner"], canon(e["key"])))
@@ -441,7 +431,7 @@ _FIRST = ("id", "rev", "n", "anchor", "key")
 
 
 def _order(e: dict) -> dict:
-    return {**{k: e[k] for k in _FIRST}, **{k: v for k, v in e.items() if k not in _FIRST}}
+    return {**{k: e[k] for k in _FIRST}, **{k: v for k, v in e.items() if k not in _FIRST and k != "_ord"}}
 
 
 # ------------------------------------------------------------------------------------------------ files
@@ -454,13 +444,36 @@ def _opt(work: Path, name: str, artifact: str, inputs: list[str], missing: list[
     return read_artifact(p, artifact)
 
 
-def _producers(run: Path) -> dict[str, str]:
-    """``relative path -> producing stage`` from state.json (empty when there is none)."""
+def _state(run: Path) -> dict:
     try:
         st = jload(run / "state.json")
     except (OSError, ValueError):
         return {}
-    return {k: str(v.get("stage")) for k, v in (st.get("files") or {}).items() if isinstance(v, dict)}
+    return st if isinstance(st, dict) else {}
+
+
+DEFAULT_PRODUCER = {"work/captions.json": "captions", "work/words_out.json": "captions", "work/graphics.json": "graphics"}
+
+
+def stale_against_edl(run: Path, rel: str, state: dict) -> tuple[bool, str, str]:
+    """Is ``rel`` (a stage output) older than the current ``work/edl.json``? Returns (stale, producing stage, how).
+
+    1. ``inputs``: the producing stage recorded the fingerprint of ``work/edl.json`` it last ran on
+       (``state.json`` ``stages.<stage>.inputs``); stale when that differs from the fingerprint now (the same
+       ``run_file_fp`` the cache key uses). A forced re-run of the cut that rewrites an identical EDL under the same
+       key leaves its consumers fresh, as their cache does.
+    2. ``mtime``: runs from before stages recorded their inputs: the file is older than edl.json."""
+    from .pipeline import run_file_fp  # noqa: PLC0415
+
+    files = state.get("files") or {}
+    rec = files.get(rel) if isinstance(files.get(rel), dict) else {}
+    stage = str(rec.get("stage") or DEFAULT_PRODUCER.get(rel) or Path(rel).stem)
+    edl = run / "work" / "edl.json"
+    got = ((state.get("stages") or {}).get(stage) or {}).get("inputs")
+    if isinstance(got, dict) and "work/edl.json" in got:
+        return got["work/edl.json"] != run_file_fp(run, files, edl, stage), stage, "inputs"
+    p = run / rel
+    return p.exists() and p.stat().st_mtime_ns < edl.stat().st_mtime_ns, stage, "mtime"
 
 
 def build(
@@ -500,18 +513,18 @@ def build(
         edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
         inputs.append("<take>/edits.json")
 
-    edl_m = edl_path.stat().st_mtime_ns
-    producers = _producers(run)
+    state = _state(run)
     stale: set[str] = set()
 
     def check(rel: str, section: str, what: str) -> None:
-        p = run / rel
-        if p.exists() and p.stat().st_mtime_ns < edl_m:
+        old, stage, how = stale_against_edl(run, rel, state)
+        if old:
             stale.add(section)
-            by, cut_by = producers.get(rel), producers.get("work/edl.json")
-            src = f"{rel} ({by} stage)" if by else rel
-            edl_s = f"work/edl.json ({cut_by} stage)" if cut_by else "work/edl.json"
-            warnings.append(f"{src} is older than {edl_s}: its {what} are marked stale; re-run `rushes run` to refresh them")
+            why = "ran on an older work/edl.json" if how == "inputs" else "is older than work/edl.json"
+            warnings.append(
+                f"{rel} ({stage} stage) {why}: its {what} are marked stale; refresh them with "
+                f"`rushes run <take> --profile <profile> --force --only {stage}`"
+            )
 
     cues = (cap or {}).get("cues")
     cap_src = "work/captions.json"
