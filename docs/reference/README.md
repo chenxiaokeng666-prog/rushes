@@ -10,6 +10,7 @@ for a task the [how-to guides](../README.md#how-to-guides), for the reasons behi
 | [../profile-reference.md](../profile-reference.md) | `rushes profile schema --markdown` | Every profile key with its type, default and meaning |
 | `src/rushes/data/schema/profile.schema.json` | `rushes profile schema` | The same keys as JSON Schema (for editors and agents) |
 | [../components/](../components/README.md) | `rushes deps docs` | Every third-party component: licence tier, hardware backends, update source |
+| [review-pack.md](review-pack.md) | by hand | `work/draft/review.json`: every decision of an edit with a stable id, and how the ids are made |
 | [../stages/](../stages/README.md) | by hand, one page per stage | What each stage does, the tool and why, its keys, inputs, outputs and gates |
 
 Tests fail when a generated page drifts from the code, so these pages always match the installed version. Agents read
