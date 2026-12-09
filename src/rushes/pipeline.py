@@ -29,6 +29,7 @@ from . import overlays
 from .artifacts import read_artifact, stale_reason, write_artifact
 from .cache import RunLock, hashes_memo, rush_hashes, stage_key
 from .contract import RushesError
+from .events import Events
 from .profiles import Profile
 from .util import fhash, jload, log, now, stderr_of
 
@@ -216,6 +217,7 @@ class Ctx:
     state: dict = field(default_factory=lambda: {"stages": {}})  # this run's in-memory records, merged into state.json
     stage: str | None = None  # the stage running now
     failed: str | None = None  # the stage that failed in this run (``run`` stops there)
+    events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
 
     @property
     def engines(self) -> "Engines":
@@ -412,11 +414,13 @@ def mark(ctx: Ctx, name: str, status: str, **info: Any) -> None:
 
 
 def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
+    ctx.events.stage_start(st.name, LAYERS.get(st.name))  # every return below emits the terminal event (or run aborts it)
     skip = ctx.p("stages.skip") or []
     if st.name in skip:
         overlays.clear(ctx, st.name)  # a skipped stage shows no overlay
         mark(ctx, st.name, "skipped", note="stages.skip")
         log(f"{st.name}: skipped (profile stages.skip)")
+        ctx.events.done("skip", note="stages.skip")
         return True
     key = cache_key(ctx, st)
     prev = load_state(ctx)["stages"].get(st.name, {})
@@ -431,6 +435,7 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
             log(f"{st.name}: output unusable ({bad[0]}); re-running")
     if not force and prev.get("status") == "done" and prev.get("key") == key and have_outputs:
         log(f"{st.name}: cached")
+        ctx.events.done("hit")
         return True
     mark(ctx, st.name, "running")
     overlays.clear(ctx, st.name)  # the stage registers its overlays afresh: one it no longer places vanishes
@@ -464,9 +469,11 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         mark(ctx, st.name, "done", key=key, secs=secs, **info)
         _record_produced(ctx, st.name, key, before)
         log(f"{st.name}: done in {secs}s")
+        ctx.events.done("miss")
     else:
         mark(ctx, st.name, "failed", key=None, secs=secs, error=(err or "")[:2000], **info)
         log(f"{st.name}: FAILED in {secs}s: {err}")
+        ctx.events.error(info.get("kind") or "stage_failed", err or "", info.get("fix") or "")
     return ok
 
 
@@ -479,9 +486,18 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
     stages = load_stages()
     names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]) : STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
     ctx.failed = None
-    for n in names:
-        ctx.failed = n
-        if not run_stage(ctx, stages[n], force=force and (not only or n in only)):
-            return False
-    ctx.failed = None
-    return True
+    ctx.events.start_run(ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name)
+    ok = False
+    try:
+        for n in names:
+            ctx.failed = n
+            if not run_stage(ctx, stages[n], force=force and (not only or n in only)):
+                return False
+        ctx.failed = None
+        ok = True
+        return True
+    except BaseException as e:  # the open stage gets its error event; the exception goes on to the CLI
+        ctx.events.abort(e)
+        raise
+    finally:
+        ctx.events.end_run(ok, ctx.failed)
