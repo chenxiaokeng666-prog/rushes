@@ -154,6 +154,11 @@ def read_artifact(path: Path, name: str) -> Any:
         if not isinstance(doc, dict):
             raise RushesError("usage", f"{path.name}: must be a JSON object", fix="see docs: edits file", file=path.name)
         if "schema" not in doc:
+            known = list(_schema("edits")["properties"])
+            for k in [k for k in doc if k not in known]:  # v1 files keep loading: warn, then ignore the key
+                near = difflib.get_close_matches(k, known, n=1)
+                log(f"warning: {path.name}: ignoring unknown field {k!r}" + (f"; did you mean '{near[0]}'?" if near else ""))
+                doc = {a: b for a, b in doc.items() if a != k}
             doc = _migrate_edits_v1(doc)  # v0.1 file: cut, keep, chapters only; accepted forever
     elif not (isinstance(doc, dict) and "schema" in doc):
         log(f"note: {path.name} has no schema (written by an older rushes); read as is, a re-run rewrites it")

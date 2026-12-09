@@ -36,7 +36,10 @@ def register(
     z: int,
 ) -> None:
     """Add (or replace, by ``id``) an overlay shown from output time ``out0`` to ``out1`` in ``box`` (x, y, w, h, each
-    0..1 of the frame). ``clip`` is a video or a still image (PNG, JPEG), or None when the file comes later."""
+    0..1 of the frame). ``clip`` is a video or a still image, or None when the file comes later. A still is told apart
+    by file extension (.png .jpg .jpeg .webp .bmp) and looped at the output rate by the render.
+
+    Read-modify-write without a lock: not thread-safe, one stage registers at a time."""
     if not id:
         raise RushesError("internal", "overlay id must not be empty")
     if not (math.isfinite(out0) and math.isfinite(out1) and 0 <= out0 < out1):

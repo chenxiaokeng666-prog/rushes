@@ -247,8 +247,10 @@ def validate(prof: Profile) -> list[str]:
             continue
         src = prof.source.get(path, "?")
         errs.append(f"{path}: {e.message} (in {src})")
+    from .engines import PORTS  # noqa: PLC0415
+
     for top in tree:  # a plugin family section passes the schema; one spelled like a core section is a typo
-        if top in sections:
+        if top in sections or top in PORTS:  # a registered engine family is a real section
             continue
         hint = difflib.get_close_matches(top, sections, n=1, cutoff=0.8)
         if hint:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import subprocess
 
@@ -86,7 +88,8 @@ def test_edits_v2_fields_validate(ctx_factory):
     assert ctx.edits()["cut"] == [3] and ctx.edits()["schema"] == "rushes.edits/2"
 
 
-def test_edits_unknown_field_rejected_with_did_you_mean(ctx_factory):
+def test_edits_unknown_field_rejected_with_did_you_mean(ctx_factory, monkeypatch):
+    monkeypatch.setattr("rushes.util.QUIET", False)
     ctx = ctx_factory()
     (ctx.take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "chapter": [], "thumbnial": {}}))
     with pytest.raises(RushesError) as e:
@@ -94,11 +97,15 @@ def test_edits_unknown_field_rejected_with_did_you_mean(ctx_factory):
     assert e.value.kind == "usage"
     assert "chapter" in e.value.message and "thumbnial" in e.value.message
     assert "did you mean 'chapters'?" in e.value.fix and "did you mean 'thumbnail'?" in e.value.fix
-    (ctx.take / "edits.json").write_text(json.dumps({"cutt": [1]}))  # v1 (no schema) too
-    with pytest.raises(RushesError) as e:
-        ctx.edits()
-    assert "did you mean 'cut'?" in e.value.fix
-    (ctx.take / "edits.json").write_text(json.dumps({"zzzzzz": 1}))
+    # a v1 file (no schema) keeps loading: unknown keys are dropped with a warning
+    for body, hint in [({"cutt": [1], "cut": [2]}, "did you mean 'cut'?"), ({"cut": [3], "note": "x"}, None)]:
+        (ctx.take / "edits.json").write_text(json.dumps(body))
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            ed = ctx.edits()
+        assert ed["cut"] == body["cut"] and "cutt" not in ed and "note" not in ed
+        assert "ignoring unknown field" in buf.getvalue() and (hint is None or hint in buf.getvalue())
+    (ctx.take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "zzzzzz": 1}))
     with pytest.raises(RushesError) as e:
         ctx.edits()
     assert "zzzzzz" in e.value.message and "known fields" in e.value.fix
