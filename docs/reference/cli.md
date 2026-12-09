@@ -11,7 +11,8 @@ minor release.
 
 | Command | Tier | Arguments | Flags | What it does |
 |---|---|---|---|---|
-| `run` | stable | `take` | `--events` `--force` `--from` `--hardware` `--json` `--no-signoff` `--only` `--out` `--profile` `--profile-path` `--set` `--to` `-p` | run the pipeline on a take folder |
+| `run` | stable | `take` | `--events` `--force` `--from` `--hardware` `--height` `--json` `--no-signoff` `--only` `--out` `--profile` `--profile-path` `--set` `--tier` `--to` `-p` | run the pipeline on a take folder |
+| `draft` | beta | `take` | `--force` `--hardware` `--height` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | fast review proxy (480p/720p, no matte/skin/bokeh, placeholder graphics) in work/draft/, never out/ |
 | `status` | stable | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | stage table for a take |
 | `stages` | beta | - | `--json` | list stages |
 | `profile` | stable | `action` `name` `other` | `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate or create profiles |
@@ -27,6 +28,9 @@ minor release.
 | `cache` | beta | `action` | `--hardware` `--json` `--max-gb` `--profile` `--profile-path` `--set` `-p` | per-piece range cache of heavy engines: info, or gc (prune least recently used) |
 | `bench` | beta | `stage` | `--backend` `--clip` `--crop` `--engines` `--frame` `--json` `--no-remote` `--out` `--seconds` `--sheet` `--start` | benchmark every engine and backend of a stage on a clip (matte: speed, memory, stability, halo) |
 | `contract` | beta | - | `--json` `--markdown` | the JSON contract: commands, flags, error kinds, exit codes |
+
+`rushes run --tier draft --json` is `rushes draft --json` under the `run` command: its `data` is the draft record
+(`draft`, `video`, `placeholders`, `seconds`, ...), not the full tier's stage summary (ADR 0012 addendum).
 
 ## Error kinds and exit codes
 

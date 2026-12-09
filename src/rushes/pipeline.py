@@ -546,6 +546,9 @@ def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool
         ctx.events.refused(ctx.outdir, names, e, take=str(ctx.take), profile=ctx.profile.name)
         raise
     try:
+        from .draft_held import promote_held  # noqa: PLC0415 - out/ files a draft held back (v0.3 R1)
+
+        promote_held(ctx)
         return _run(ctx, start, stop, force, only)
     finally:
         lock.__exit__(None, None, None)
