@@ -32,6 +32,9 @@ Configuration (environment; the token never goes in a profile):
     RUSHES_REMOTE_FAMILIES       comma list of families to send (default: every family with a GPU backend)
     RUSHES_REMOTE_PROBE_TIMEOUT  seconds to wait for the worker's health (default 10; raise it if a proxy wakes
                                  the worker's machine first)
+    RUSHES_REMOTE_WAKE           a command that wakes the worker's machine and starts the worker (e.g. Wake-on-LAN);
+                                 run once when the health check fails, then health is retried until
+    RUSHES_REMOTE_WAKE_TIMEOUT   seconds (default 180). A machine that does not come up means local backends.
 
 ``hardware.accel = "cpu"`` keeps everything local; ``hardware.accel = "cuda"`` (or another model backend) uses the
 worker only for that backend.
@@ -55,6 +58,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from ..util import log
 from .ports import ENGINE_BACKENDS, ENGINE_ERROR_KINDS, Engine, EngineCtx, EngineError, Manifest
 
 PROTOCOL = 1
@@ -73,6 +77,8 @@ class RemoteConfig:
     probe_timeout: float = 10.0
     chunk_bytes: int = CHUNK_BYTES
     run_idle_timeout: float = 900.0  # longest silence while a job runs (the worker sends a line every 15 s)
+    wake_cmd: str = ""
+    wake_timeout: float = 180.0
 
 
 def config_from_env(env: Mapping[str, str] = os.environ) -> RemoteConfig | None:
@@ -89,7 +95,31 @@ def config_from_env(env: Mapping[str, str] = os.environ) -> RemoteConfig | None:
     fams = env.get("RUSHES_REMOTE_FAMILIES")
     families = frozenset(f.strip() for f in fams.split(",") if f.strip()) if fams else None
     timeout = float(env.get("RUSHES_REMOTE_PROBE_TIMEOUT") or 10.0)
-    return RemoteConfig(url=url, token=token, families=families, probe_timeout=timeout)
+    return RemoteConfig(
+        url=url,
+        token=token,
+        families=families,
+        probe_timeout=timeout,
+        wake_cmd=(env.get("RUSHES_REMOTE_WAKE") or "").strip(),
+        wake_timeout=float(env.get("RUSHES_REMOTE_WAKE_TIMEOUT") or 180.0),
+    )
+
+
+def command_waker(cmd: str) -> Callable[[], None]:
+    """The wake hook for ``RUSHES_REMOTE_WAKE``: run the command (its own exit code is only logged)."""
+
+    def wake() -> None:
+        import shlex  # noqa: PLC0415
+        import subprocess  # noqa: PLC0415
+
+        try:
+            p = subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=600)  # noqa: S603 - the user's command
+            if p.returncode != 0:
+                log(f"remote: wake command exited {p.returncode}: {(p.stderr or p.stdout).strip()[:200]}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log(f"remote: wake command failed: {e}")
+
+    return wake
 
 
 # ------------------------------------------------------------------------------------------------- wire values
@@ -195,8 +225,10 @@ class Client:
     """HTTP client for one worker. Network and HTTP failures become ``EngineError("unavailable")`` so the run falls
     back to local backends; a malformed reply is ``protocol``."""
 
-    def __init__(self, cfg: RemoteConfig):
+    def __init__(self, cfg: RemoteConfig, wake: Callable[[], None] | None = None):
         self.cfg = cfg
+        self.wake = wake if wake is not None else (command_waker(cfg.wake_cmd) if cfg.wake_cmd else None)
+        self._woken = False
         self._health: tuple[float, dict] | None = None
         self._have: set[str] = set()
 
@@ -240,6 +272,26 @@ class Client:
         return EngineError("unavailable", f"remote worker {method} {path.split('?')[0]}: HTTP {e.code} {msg}")
 
     def health(self, max_age: float = 30.0) -> dict:
+        """The worker's health. When it does not answer and a wake hook is set, wake its machine once (per client)
+        and retry until ``wake_timeout``; still nothing is ``unavailable``."""
+        try:
+            return self._health_once(max_age)
+        except EngineError as e:
+            if e.kind != "unavailable" or self.wake is None or self._woken or "token" in e.fix:
+                raise
+        self._woken = True
+        log(f"remote: worker {self.cfg.url} not answering; waking its machine")
+        self.wake()
+        deadline = time.monotonic() + self.cfg.wake_timeout
+        while True:
+            try:
+                return self._health_once(max_age)
+            except EngineError as e:
+                if e.kind != "unavailable" or time.monotonic() >= deadline:
+                    raise
+            time.sleep(min(3.0, max(0.1, deadline - time.monotonic())))
+
+    def _health_once(self, max_age: float) -> dict:
         now = time.monotonic()
         if self._health and now - self._health[0] < max_age:
             return self._health[1]

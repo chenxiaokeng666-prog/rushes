@@ -366,3 +366,65 @@ def test_worker_dying_mid_run_is_unavailable(src, tmp_path):
         assert e.value.kind == "unavailable"
     finally:
         lst.close()
+
+
+def test_wake_then_run(src, tmp_path):
+    """The worker's machine is asleep: the probe fails, the client runs the wake hook, waits for health, then runs."""
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    started: list[Running] = []
+    woke: list[int] = []
+
+    def wake() -> None:  # stands in for "wake the PC and start its worker"
+        woke.append(1)
+        w = Worker(token=TOKEN, root=tmp_path / "woken", engines=["remotetest/copy"], type_prefixes=("rushes.", "tests."))
+        r = Running.__new__(Running)
+        r.worker, r.server = w, make_server(w, "127.0.0.1", port)
+        r.thread = threading.Thread(target=r.server.serve_forever, daemon=True)
+        r.thread.start()
+        started.append(r)
+
+    try:
+        c = rm.Client(cfg(f"http://127.0.0.1:{port}", probe_timeout=1, wake_timeout=10), wake=wake)
+        eng = rm.RemoteEngine(ENGINE, c)
+        assert eng.probe("remote:cuda") is True and woke == [1]
+        res = eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+        assert res.backend == "cuda" and woke == [1]  # awake now: no second wake
+    finally:
+        for r in started:
+            r.stop()
+
+
+def test_wake_that_never_brings_the_worker_up_is_unavailable(tmp_path):
+    calls: list[int] = []
+    c = rm.Client(cfg("http://127.0.0.1:9", probe_timeout=0.5, wake_timeout=1.5), wake=lambda: calls.append(1))
+    assert rm.RemoteEngine(ENGINE, c).probe("remote:cuda") is False and calls == [1]
+
+
+def test_config_reads_wake_command():
+    c = rm.config_from_env(
+        {"RUSHES_REMOTE_URL": "http://x", "RUSHES_REMOTE_WAKE": "wake-it --wait 60", "RUSHES_REMOTE_WAKE_TIMEOUT": "90"}
+    )
+    assert c.wake_cmd == "wake-it --wait 60" and c.wake_timeout == 90
+
+
+def test_worker_holds_keep_awake_only_while_a_job_runs(worker_factory, src, tmp_path):
+    events: list[str] = []
+
+    class Awake:
+        def __enter__(self):
+            events.append("hold")
+
+        def __exit__(self, *a):
+            events.append("release")
+
+    w = worker_factory(keep_awake=Awake)
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url))).probe("remote:cuda")
+    assert events == []  # health checks never hold the machine awake
+    eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+    assert events == ["hold", "release"]

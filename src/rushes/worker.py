@@ -69,6 +69,33 @@ def busy_from_cmd(cmd: str) -> Callable[[], str]:
     return check
 
 
+class keep_awake:  # noqa: N801 - used as a context manager
+    """Hold a Windows "system required" power request while a job runs, so the machine cannot sleep mid-job.
+
+    ``SetThreadExecutionState`` is per thread: enter and exit in the thread that runs the job. Released on exit, so
+    an idle worker never blocks sleep. A no-op elsewhere (Linux/macOS supervisors use their own inhibitors)."""
+
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+
+    def __enter__(self) -> None:
+        self._set(self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED)
+
+    def __exit__(self, *exc: object) -> None:
+        self._set(self.ES_CONTINUOUS)
+
+    @staticmethod
+    def _set(flags: int) -> None:
+        if os.name != "nt":
+            return
+        try:
+            import ctypes  # noqa: PLC0415
+
+            ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint32(flags))  # type: ignore[attr-defined]
+        except Exception as e:  # noqa: BLE001
+            _log(f"SetThreadExecutionState failed: {e}")
+
+
 class Worker:
     """The worker's state; `make_server` puts it behind HTTP. ``engines``: ids to offer (None = every in-process engine
     of Rushes' core ports)."""
@@ -85,6 +112,7 @@ class Worker:
         type_prefixes: tuple[str, ...] = ("rushes.",),
         allow_ips: Sequence[str] = (),
         job_ttl_s: float = 3600.0,
+        keep_awake: Callable[[], Any] = keep_awake,
     ):
         if len(token) < 16:
             raise ValueError("the worker token must be at least 16 characters")
@@ -105,6 +133,7 @@ class Worker:
         self.type_prefixes = type_prefixes
         self.allow_ips = set(allow_ips)
         self.job_ttl_s = job_ttl_s
+        self.keep_awake = keep_awake
         self.gpu = threading.Lock()  # one job at a time
         self.blob_lock = threading.Lock()
         self.last_request = time.monotonic()
@@ -239,7 +268,7 @@ class Worker:
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         ctx = EngineCtx(backend=backend, scratch=out, params=params, log=lambda s: emit({"log": str(s)[:500]}))
         try:
-            with self.gpu:
+            with self.gpu, self.keep_awake():
                 self.stats["runs"] += 1
                 t0 = time.monotonic()
                 try:
