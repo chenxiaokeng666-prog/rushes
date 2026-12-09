@@ -13,9 +13,10 @@ from rushes import feedback as fb
 from rushes.artifacts import read_artifact
 from rushes.contract import RushesError
 
+from .conftest import has_ffmpeg
 from .test_graphics import _ctx as _gfx_ctx
 from .test_graphics import _said
-from .test_review_pack import _fixed_edit, build_inputs, edits
+from .test_review_pack import _fixed_edit, build_inputs, edits, ids
 
 
 # ------------------------------------------------------------------------------------------------ edits.json additions
@@ -506,3 +507,112 @@ def test_contract_lists_feedback():
     c = contract()["commands"]["feedback"]
     assert {"--json", "--out", "--profile", "--force", "--dry-run", "--propose"} <= set(c["flags"])
     assert c["positionals"] == ["action", "take"] and c["tier"] == "beta"
+
+
+# ------------------------------------------------------------------------------------------------ the sample take
+def _run(sample_run, capsys, *extra):
+    from rushes.cli import main
+
+    from .conftest import SAMPLE_ARGS
+
+    rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), *extra, "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+
+
+def _apply(sample_run, capsys, *extra):
+    from .conftest import SAMPLE_ARGS
+
+    rc, env = _cli(capsys, "feedback", "apply", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), *extra)
+    assert rc == 0 and env["ok"], env
+    return env["data"]
+
+
+def _reject_one_cut_change_one_caption(a):
+    """Reject a middle piece and change the text of a caption well away from it (both pinned to the rev seen)."""
+    k = len(a["cuts"]) // 2
+    cut = a["cuts"][k]
+    lo, hi = a["cuts"][k - 1]["src0"], a["cuts"][k + 1]["src1"]
+    cap = next(c for c in a["captions"] if c["src"] is not None and not lo <= c["src"] <= hi)
+    doc = _doc(
+        {"id": cut["id"], "action": "reject", "rev": cut["rev"], "key": cut["key"]},
+        {"id": cap["id"], "action": "change", "rev": cap["rev"], "key": cap["key"], "text": "A caption the reviewer wrote"},
+    )
+    return cut, cap, doc
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_sample_feedback_e2e(sample_run, capsys):
+    """Reject one cut, change one caption's text, apply, re-run: the cut's sentences are removed: decisions (reason
+    edits.json) and the caption keeps its id with a new rev and the new text."""
+    from .test_review_pack import _sample_pack
+
+    a = _sample_pack(sample_run, capsys)
+    cut, cap, doc = _reject_one_cut_change_one_caption(a)
+    (sample_run.take / "feedback.json").write_text(json.dumps(doc))
+    d = _apply(sample_run, capsys)
+    assert [x["id"] for x in d["applied"]] == [cut["id"], cap["id"]] and d["conflicts"] == []
+    assert {c["source"] for c in d["changes"]} == {cut["id"], cap["id"]}
+    _run(sample_run, capsys)
+    b = _sample_pack(sample_run, capsys)
+    assert cut["id"] not in ids(b, "cuts")
+    gone = {r["sid"]: r for r in b["removed"]}
+    for sid in cut["sids"]:
+        assert gone[sid]["reasons"] == ["edits.json"] and gone[sid]["id"].startswith("removed:")
+    now = next(c for c in b["captions"] if c["id"] == cap["id"])
+    assert now["rev"] != cap["rev"] and " ".join(now["text"].split()) == "A caption the reviewer wrote"
+    assert now["key"] == cap["key"] and not now["stale"]
+    srt = (sample_run.out / "out" / "captions.srt").read_text()
+    assert "A caption the reviewer wrote" in srt.replace("\n", " ")
+    # the same feedback again: nothing changes
+    before = (sample_run.take / "edits.json").read_bytes()
+    d = _apply(sample_run, capsys)
+    assert d["applied"] == [] and len(d["already"]) == 2 and not d["edits_changed"]
+    assert (sample_run.take / "edits.json").read_bytes() == before
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_sample_feedback_makes_signoff_stale(sample_run, capsys):
+    """Applying feedback re-opens the sign-offs it touches through the normal key cascade, once the change has run."""
+    from .conftest import SAMPLE_ARGS
+    from .test_review_pack import _sample_pack
+
+    def status():
+        rc, env = _cli(capsys, "signoff", "status", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out))
+        assert rc == 0, env
+        return {g["group"]: g for g in env["data"]["groups"]}
+
+    for g in ("cut", "look", "package"):
+        rc, env = _cli(capsys, "signoff", g, str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out))
+        assert rc == 0, env
+    a = _sample_pack(sample_run, capsys)
+    _, _, doc = _reject_one_cut_change_one_caption(a)
+    (sample_run.take / "feedback.json").write_text(json.dumps(doc))
+    _apply(sample_run, capsys)
+    assert {g: s["state"] for g, s in status().items()} == {"cut": "signed", "look": "signed", "package": "signed"}
+    _run(sample_run, capsys, "--only", "plan", "cut", "captions")
+    s = status()
+    assert s["cut"]["state"] == "stale" and "cut" in s["cut"]["changed"]
+    assert s["package"]["state"] == "stale" and "captions" in s["package"]["changed"]
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+@given(data=st.data())
+@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
+def test_apply_twice_identical_on_sample_pack(sample_run, capsys, data):
+    """Random feedback over the sample take's real pack: applying it twice gives identical edits and profile."""
+    from .test_review_pack import _sample_pack
+
+    if "pack" not in _SAMPLE:
+        _SAMPLE["pack"] = _sample_pack(sample_run, capsys)
+    p = _SAMPLE["pack"]
+    doc = data.draw(feedback_for(p))
+    once = fb.apply(p, doc, {}, graphics_anchors={})
+    twice = fb.apply(p, doc, once["edits"], graphics_anchors={})
+    assert twice["edits"] == once["edits"] and twice["edits"].get("profile") == once["edits"].get("profile")
+
+
+_SAMPLE: dict = {}
