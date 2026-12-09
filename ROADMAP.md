@@ -27,6 +27,10 @@ the component registry is next.
   feedback (approve/reject/notes) that re-runs only the affected stages, and staged sign-off (cut -> look -> package)
   before the expensive final render; CLI/JSON first, optional local review page. Design note:
   [docs/design/review-loop.md](docs/design/review-loop.md).
+- desktop app (exploration): a spike on a UI version of Rushes, built on the review loop: live progress, a draft
+  player with decisions, before/after per stage, profile edits with instant draft feedback. Local web UI plus Tauri
+  is the leading shape; the engine stays headless and the CLI can do everything the UI does. Design note:
+  [docs/design/desktop-app.md](docs/design/desktop-app.md).
 
 ## Later
 

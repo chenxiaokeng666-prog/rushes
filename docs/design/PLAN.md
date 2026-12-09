@@ -716,6 +716,18 @@ gives structured feedback and signs off cut, look and package before the expensi
 | R5 staged sign-off | `rushes signoff cut|look|package` recorded with the approved fingerprints; final render refuses without all three for the current fingerprints (`--no-signoff` overrides) | a change after sign-off invalidates only the sign-offs whose fingerprints changed |
 | R6 local review page | optional `rushes review --serve` (127.0.0.1 only, no network calls) playing the draft beside the decision list, writing `feedback.json` | page binds to loopback only; feedback written equals the CLI schema |
 
+### v0.3 track: desktop app spike (exploration, after the review loop)
+
+Design note: [desktop-app.md](desktop-app.md). Explore a desktop app that is a UI version of Rushes: whether it unlocks
+visual iteration in the review step and lets the creator watch progress while the video is made. Sequenced after
+R1-R4; the engine stays headless and every UI action stays possible via CLI/JSON.
+
+| Task | Deliverable | Acceptance test |
+|---|---|---|
+| D1 progress events | structured per-stage/per-piece event stream (start, progress, preview written, gate, done, error) in the contract, on stdout with `--json` | events validate against the contract schema; a full sample-take run emits start and done for every stage |
+| D2 spike prototype | clickable prototype (recommended shape: local web UI from `rushes serve`, 127.0.0.1 only, wrapped in Tauri) on a real public-domain take: live progress, draft + decision list, approve/reject, a note, partial re-run | latency from click to updated draft measured on CPU for a moved graphic, a rejected cut and a profile key change; shell install size and memory per OS tried |
+| D3 go / no-go | written decision: shape (thin CLI client, local web UI + Tauri, or native toolkit), packaging per OS, licence check, engine work needed | decision recorded as an ADR; nothing in the UI that the CLI cannot do |
+
 **Definition of done v0.3:** four new formats run end to end on CPU (synthetic takes in CI, public-domain takes in the
 nightly), each with a tutorial or how-to page; zoom and multicam have property tests; no new non-permissive dependency
 in core.
