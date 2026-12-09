@@ -47,6 +47,11 @@ retouched is delivered as skin's file, so the retouch is never lost. When no pie
 (`bokeh: enabled but no piece was blurred (<reasons>)`) in `qa.json` `notices`: the master has no bokeh although it
 was asked for.
 
+**Screen plus camera takes.** Bokeh works on the main rush only. When the main rush is a screen recording and the
+person is on a separate camera rush (`screen-tutorial`, the camera shown by [camoverlay](camoverlay.md) or the pip
+layout), bokeh does not touch the camera picture: its pieces pass through (the matte is of the camera rush, or there
+is none), and the overlay shows the camera's background unblurred. Nothing else blurs it either.
+
 ## Tools
 
 | Tool | Licence | Role |

@@ -54,6 +54,11 @@ When skin is the last enabled pixel-changing stage (bokeh off) it writes the **m
 the range, the algorithm version, the strength, redness and beard keys, the models and the output format, so after an
 edit only changed pieces are retouched again.
 
+**Screen plus camera takes.** Skin works on the main rush only. When the main rush is a screen recording and the
+person is on a separate camera rush (`screen-tutorial`, the camera shown by [camoverlay](camoverlay.md) or the pip
+layout), skin does not touch the camera picture: the screen pieces have no face and pass through, and the overlay
+shows the camera as recorded.
+
 ## Tools
 
 | Tool | Licence | Role |

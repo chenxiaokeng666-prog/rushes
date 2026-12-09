@@ -439,7 +439,10 @@ def _matte_reason(matte_doc: dict | None) -> str | None:
     if matte_doc.get("reason"):
         return f"no subject matte ({matte_doc['reason']})"
     if matte_doc.get("role") != "main":
-        return f"the matte is of the {matte_doc.get('role')} rush, not the main picture (a camera overlay blurs its own)"
+        return (
+            f"the matte is of the {matte_doc.get('role')} rush, not the main picture (bokeh blurs the main picture only; "
+            "the camera overlay's background is not blurred)"
+        )
     return None
 
 
