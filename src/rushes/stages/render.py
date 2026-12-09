@@ -17,7 +17,7 @@ from .. import overlays as overlays_mod
 from .. import redact as redact_mod
 from ..artifacts import read_artifact, write_artifact
 from ..contract import RushesError
-from ..hardware import ENCODERS, EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt, pick_encoder
+from ..hardware import EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt
 from ..media import Colour, audio_streams, count_frames, fps_rational, output_colour, probe, video_stream
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_writer, stage
 from ..render import fastpath
@@ -59,13 +59,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
 
 def _delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
-    codec = ctx.p("hardware.codec", "h264")
-    q = int(ctx.p("hardware.quality", 20))
-    accel, enc = pick_encoder(ctx.p("hardware.accel", "auto"), codec, ctx.caps)
-    tries = [EncoderChoice.delivery(accel, enc, q)]
-    if accel != "cpu":
-        tries.append(EncoderChoice.delivery("cpu", ENCODERS["cpu"][codec], q))
-    return tries
+    return fastpath.delivery_choices(ctx)
 
 
 def _gate_fail(ctx: Ctx, gate: str, message: str, fix: str) -> None:
@@ -88,8 +82,24 @@ def _bumpers(ctx: Ctx) -> list[tuple[str, Path]]:
     return out
 
 
-def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, writer: str | None, colour: Colour) -> dict:
-    """Mezzanine/source pieces -> windows (overlays, captions last) -> FFV1 parts (+ bumper parts) -> one encode."""
+def window_path(
+    ctx: Ctx,
+    ing: dict,
+    edl: dict,
+    plan: dict,
+    ass: Path | None,
+    writer: str | None,
+    colour: Colour,
+    *,
+    dst: Path | None = None,
+    choices: list[EncoderChoice] | None = None,
+    audio_bitrate: str | None = None,
+) -> dict:
+    """Mezzanine/source pieces -> windows (overlays, captions last) -> FFV1 parts (+ bumper parts) -> one encode.
+
+    ``dst`` (default ``out/master.mp4``), ``choices`` (default the profile's delivery encoders) and ``audio_bitrate``
+    (default ``render.audio_bitrate``) let the draft tier (``rushes.draft``) render the same windows to its own proxy."""
+    master = dst or ctx.o("master.mp4")
     fps = output_fps(edl, ing)
     r = fps_rational(fps)
     f = float(r)
@@ -177,8 +187,8 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
     listing = rd / "joined.ffconcat"
     concat_windows(parts, fps, listing)
     frames = edit_frames + bumper_frames
-    dst, used, last = ctx.o("master.mp4"), None, None
-    for choice in _delivery_choices(ctx):
+    dst, used, last = master, None, None
+    for choice in choices or _delivery_choices(ctx):
         log(f"render: delivery encode with {choice.encoder} ({choice.accel})")
         try:
             encode_delivery(
@@ -188,7 +198,7 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
                 dst,
                 fps=fps,
                 frames=frames,
-                audio_bitrate=ctx.p("render.audio_bitrate", "320k"),
+                audio_bitrate=audio_bitrate or ctx.p("render.audio_bitrate", "320k"),
                 colour=colour,
             )
             used = {"accel": choice.accel, "encoder": choice.encoder}

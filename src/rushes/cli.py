@@ -1,6 +1,7 @@
 """rushes: raw footage in, finished video out.
 
   rushes run <take-dir> --profile talking-head      run the pipeline (cached; re-runs only what changed)
+  rushes draft <take-dir> --profile talking-head    fast 480p/720p review proxy in work/draft/ (never out/)
   rushes status <take-dir> --profile talking-head   stage table
   rushes stages                                     the stages, their layer and the profile keys each reads
   rushes profile list|show|explain|diff|validate|new|schema
@@ -69,6 +70,16 @@ def _load(args: argparse.Namespace):  # noqa: ANN202
 def cmd_run(args: argparse.Namespace) -> int:
     from .pipeline import STAGE_NAMES, Ctx, load_state, run  # noqa: PLC0415
 
+    if getattr(args, "tier", "full") == "draft":
+        if args.from_ or args.to or args.only or args.events or args.no_signoff:
+            raise RushesError(
+                "usage",
+                "--tier draft runs its own stage set; --from, --to, --only, --events and --no-signoff are for the full tier",
+                fix="drop them",
+            )
+        return cmd_draft(args)
+    if args.height is not None:
+        raise RushesError("usage", "--height is the draft proxy's height", fix="add --tier draft, or drop --height")
     take = Path(args.take).resolve()
     if not take.is_dir():
         raise RushesError("usage", f"take folder not found: {take}", fix="pass the folder that holds the take's video file")
@@ -114,6 +125,30 @@ def cmd_run(args: argparse.Namespace) -> int:
         return emit(envelope("run", False, summary, err), compact=args.events == "-")
     print(f"FAILED: {ctx.outdir}\n{name}: {err.message}" + (f"\nfix: {err.fix}" if err.fix else ""), file=sys.stderr)
     return EXIT[err.kind]
+
+
+def cmd_draft(args: argparse.Namespace) -> int:
+    from .draft import DEFAULT_HEIGHT, run_draft  # noqa: PLC0415
+    from .pipeline import Ctx  # noqa: PLC0415
+
+    take = Path(args.take).resolve()
+    if not take.is_dir():
+        raise RushesError("usage", f"take folder not found: {take}", fix="pass the folder that holds the take's video file")
+    prof = _load(args)
+    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
+    try:
+        rec = run_draft(ctx, int(getattr(args, "height", None) or DEFAULT_HEIGHT), bool(args.force))
+    except KeyboardInterrupt:
+        raise RushesError(
+            "interrupted", "interrupted (Ctrl-C)", stage=ctx.failed, fix="re-run; finished stages stay cached"
+        ) from None
+    except RushesError as e:
+        e.stage = e.stage or ctx.failed
+        raise
+    data = {"outdir": str(ctx.outdir), "draft": rec["video"]["file"], **rec}
+    v = rec["video"]
+    _out(args, data, f"DRAFT: {v['file']} ({v['width']}x{v['height']}, {rec['seconds']['total']} s; review only, never out/)")
+    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -688,9 +723,9 @@ def cmd_contract(args: argparse.Namespace) -> int:
     if getattr(args, "markdown", False):
         from .contract import contract_markdown  # noqa: PLC0415
 
-        sys.stdout.write(contract_markdown())
+        sys.stdout.write(contract_markdown(build_parser()))
         return 0
-    c = contract()
+    c = contract(build_parser())
     _out(
         args,
         c,
@@ -741,7 +776,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="stream progress events (rushes.event/1) as JSON lines: - (stdout, envelope last), fd:N or a file path",
     )
     p.add_argument("--no-signoff", action="store_true", help="render without the sign-offs review.signoff asks for")
+    p.add_argument(
+        "--tier", choices=["full", "draft"], default="full", help="full (default) or draft: the same as `rushes draft`"
+    )
+    p.add_argument("--height", type=int, choices=[480, 720], help="--tier draft: proxy height (default 480)")
     p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser(
+        "draft", help="fast review proxy (480p/720p, no matte/skin/bokeh, placeholder graphics) in work/draft/, never out/"
+    )
+    p.add_argument("take")
+    common(p)
+    p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.add_argument("--height", type=int, choices=[480, 720], default=480, help="proxy height (default 480)")
+    p.add_argument("--force", action="store_true", help="ignore the cache")
+    p.set_defaults(fn=cmd_draft)
 
     p = sub.add_parser("status", help="stage table for a take")
     p.add_argument("take")

@@ -269,13 +269,14 @@ from .conftest import SAMPLE_ARGS, has_ffmpeg  # noqa: E402
 
 
 def test_contract_has_event_schema(capsys):
+    from rushes.cli import build_parser
     from rushes.contract import contract, contract_markdown
 
-    c = contract()["events"]
+    c = contract(build_parser())["events"]
     assert c["schema"] == SCHEMA_ID and c["json_schema"] == load_schema() and c["file"] == "work/events.ndjson"
     assert set(c["types"]) == set(load_schema()["properties"]["type"]["enum"])
-    assert "--events" in contract()["commands"]["run"]["flags"]
-    assert "## Event stream" in contract_markdown()
+    assert "--events" in contract(build_parser())["commands"]["run"]["flags"]
+    assert "## Event stream" in contract_markdown(build_parser())
     assert main(["contract", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["events"]["schema"] == SCHEMA_ID
 
