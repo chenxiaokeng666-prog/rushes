@@ -196,7 +196,9 @@ def caption_cfg(ctx: Ctx, W: int, H: int, overrides: dict | None = None) -> dict
     for plat in ctx.profile.platforms.values():  # vertical platforms: keep captions above the UI safe zone
         sb = plat.get("safe_bottom_px")
         if sb and H > W:
-            C["position"] = min(C["position"], 1 - sb / 1920)
+            limit = 1 - sb / 1920
+            C["position"] = min(C["position"], limit)
+            C["candidates"] = [min(c, limit) for c in C.get("candidates") or []]  # alternatives stay in the safe zone too
     return {"captions": C, "brand": ctx.profile.section("brand_values")}
 
 
@@ -314,6 +316,7 @@ def captions(ctx: Ctx) -> None:
                 "mode": "auto" if auto else "off",
                 "lifted": sum(1 for p in placed or [] if p["baseline"] != float(C["position"])),
                 "halo": sum(1 for p in placed or [] if p["style"] == "halo"),
+                "no_luma_probe": sum(1 for p in placed or [] if p.get("luma") is None),  # halo could not be decided
                 "warnings": [p["warning"] for p in placed or [] if p.get("warning")],
                 "cues": [
                     {"t0": p["t0"], "t1": p["t1"], "baseline": p["baseline"], "style": p["style"], "box": list(p["box"])}

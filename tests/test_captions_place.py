@@ -164,3 +164,25 @@ def test_stage_places_around_a_registered_overlay(sample_run):
     ass = (out / "work" / "captions.ass").read_text()
     ys = {int(x.split(")")[0].split(",")[1]) for x in ass.split("\\pos(")[1:]}
     assert max(ys) < 0.7 * 360
+
+
+def test_vertical_platform_safe_zone_clamps_position_and_candidates(tmp_path):
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages.captions import caption_cfg
+
+    prof = load("short-vertical", hardware="cpu")
+    ctx = Ctx(take=tmp_path, outdir=tmp_path / "o", profile=prof)
+    C = caption_cfg(ctx, 1080, 1920)["captions"]
+    limit = 1 - 300 / 1920
+    assert C["position"] <= limit + 1e-9
+    assert C["candidates"] and all(c <= limit + 1e-9 for c in C["candidates"])
+    [c] = place_cues([cue()], {"samples": []}, [], None, C, 1080, 1920)
+    assert c["baseline"] <= limit + 1e-9
+
+
+def test_width_estimate_has_a_margin_and_missing_probe_is_recorded():
+    b = cue_box(cue(text="x" * 20), 0.9, CFG, W, H)
+    assert b[2] >= 20 * 0.045 * 0.58 * 1.08 * H / W - 1e-6
+    [c] = place_cues([cue()], {"samples": []}, [], None, CFG, W, H)
+    assert c["luma"] is None  # no picture probe: the stage counts these as no_luma_probe
