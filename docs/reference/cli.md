@@ -27,6 +27,9 @@ minor release.
 | `feedback` | beta | `action` `take` | `--dry-run` `--force` `--hardware` `--json` `--out` `--profile` `--profile-path` `--propose` `--set` `-p` | apply <take>/feedback.json (approve / reject / change by decision id) to edits.json, each change with its id; a decision changed since review is a conflict: exit 0, listed in data.conflicts (check it) |
 | `cache` | beta | `action` | `--hardware` `--json` `--max-gb` `--profile` `--profile-path` `--set` `-p` | per-piece range cache of heavy engines: info, or gc (prune least recently used) |
 | `bench` | beta | `stage` | `--backend` `--clip` `--crop` `--engines` `--frame` `--json` `--no-remote` `--out` `--seconds` `--seed-mask` `--sheet` `--start` | benchmark every engine and backend of a stage on a clip (matte: speed, memory, stability, halo) |
+| `qa` | beta | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | the QA verdict of a take's run (out/qa.json): pass, failed and warned gates |
+| `mcp` | beta | - | `--json` `--list` `--root` | serve the Rushes tools to an agent over MCP on stdio (spike; needs rushes[agent]) |
+| `agent` | beta | - | `--adapter` `--cwd` `--json` `--max-turns` `--model` `--prompt` `--script` `--timeout` | run your own logged-in agent CLI with the Rushes tools (spike) |
 | `contract` | beta | - | `--json` `--markdown` | the JSON contract: commands, flags, error kinds, exit codes |
 
 `rushes run --tier draft --json` is `rushes draft --json` under the `run` command: its `data` is the draft record
