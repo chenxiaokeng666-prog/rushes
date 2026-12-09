@@ -16,6 +16,8 @@ from rushes.stages.captions import output_words
 from rushes.stages.cut import place, snap
 from rushes.timeline import from_dicts
 
+from .conftest import has_ffmpeg
+
 KINDS = ("cuts", "removed", "chapters", "captions", "graphics", "overlays")
 VOCAB = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"]
 
@@ -518,3 +520,65 @@ class _fixed_draw:
         from hypothesis import find
 
         return find(strategy, lambda _: True)
+
+
+# ------------------------------------------------------------------------------------------------ the sample take
+def _sample_pack(sample_run, capsys):
+    from rushes.cli import main
+
+    from .conftest import SAMPLE_ARGS
+
+    rc = main(["review-pack", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 0 and env["ok"], env
+    return env["data"]
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_sample_run_rerun_without_edits_keeps_every_id(sample_run, capsys):
+    from rushes.cli import main
+
+    from .conftest import SAMPLE_ARGS
+
+    a = _sample_pack(sample_run, capsys)
+    assert a["counts"]["cuts"] > 1 and a["counts"]["captions"] > 5 and a["missing"] == []
+    assert a["warnings"] == []  # the profile's caption settings re-derive the run's own cue count
+    assert a["links"]["draft"] is None
+    first = (sample_run.out / "work" / "draft" / "review.json").read_bytes()
+    rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--json"])
+    assert rc == 0, capsys.readouterr().out
+    capsys.readouterr()
+    b = _sample_pack(sample_run, capsys)
+    assert ids(a) == ids(b)
+    assert (sample_run.out / "work" / "draft" / "review.json").read_bytes() == first
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_sample_run_changed_cut_changes_only_its_ids(sample_run, capsys):
+    from rushes.cli import main
+
+    from .conftest import SAMPLE_ARGS
+
+    a = _sample_pack(sample_run, capsys)
+    mid = a["cuts"][len(a["cuts"]) // 2]
+    sid = mid["sids"][-1]
+    (sample_run.take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "cut": [sid]}))
+    rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--only", "cut", "captions", "--json"])
+    assert rc == 0, capsys.readouterr().out
+    capsys.readouterr()
+    b = _sample_pack(sample_run, capsys)
+    span = lambda e: (e["rush"], e["src0"], e["src1"])  # noqa: E731
+    old, new = {span(e): e["id"] for e in a["cuts"]}, {span(e): e["id"] for e in b["cuts"]}
+    assert set(old) != set(new)
+    for s in set(old) & set(new):  # a piece the edit left alone keeps its id, wherever it now sits on the output
+        assert old[s] == new[s]
+    assert not set(old.values()) & {new[s] for s in set(new) - set(old)}  # a changed piece has a new id
+    assert len(set(old) & set(new)) >= len(old) - 2
+    assert sid in {e["sid"] for e in b["removed"]} and sid not in {e["sid"] for e in a["removed"]}
+    assert set(ids(a, "removed")) <= set(ids(b, "removed"))
+    lo = min(e["src0"] for e in a["cuts"] if span(e) not in new)
+    hi = max(e["src1"] for e in a["cuts"] if span(e) not in new)
+    keep = lambda p: [c["id"] for c in p["captions"] if not lo - 0.5 <= c["src"] <= hi + 0.5]  # noqa: E731
+    assert keep(a) == keep(b) and len(keep(a)) > 3
