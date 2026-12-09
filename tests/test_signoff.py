@@ -142,3 +142,77 @@ def test_review_pack_hash_recorded_when_present(tmp_path):
     p.parent.mkdir(parents=True)
     p.write_bytes(b'{"schema": "rushes.review_pack/1"}')
     assert signoff.review_pack_hash(tmp_path) == "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+# ------------------------------------------------------------------------------------------------- the render gate
+def _gated_run(tmp_path, monkeypatch, *sets: str, sign: tuple[str, ...] = (), no_signoff: bool = False):
+    """A run folder whose every stage is done (synthetic keys), then ``--only render --force`` with render stubbed."""
+    from rushes import pipeline
+    from rushes.artifacts import write_artifact
+    from rushes.profiles import load
+
+    take, out = tmp_path / "take", tmp_path / "run"
+    take.mkdir()
+    out.mkdir()
+    stages = _stages({})
+    write_artifact(out / "state.json", "state", {"take": str(take), "stages": stages, "history": [], "notes": [], "files": {}})
+    fps = signoff.fingerprints(stages)
+    doc: dict = {}
+    for g in sign:
+        doc = signoff.sign(doc, g, fps, at="t")
+    if sign:
+        signoff.save(out, doc)
+    calls = []
+    pipeline.load_stages()
+    monkeypatch.setattr(pipeline.REGISTRY["render"], "fn", lambda ctx: calls.append(ctx.stage))
+    ctx = pipeline.Ctx(take=take, outdir=out, profile=load("talking-head", None, None, list(sets)))
+    ctx.no_signoff = no_signoff
+    ok = pipeline.run(ctx, only=["render"], force=True)
+    return ok, calls, pipeline.load_state(ctx)
+
+
+def test_gate_off_by_default(tmp_path, monkeypatch):
+    from rushes.profiles import load
+
+    assert load("talking-head", None, None, None).get("review.signoff") is False
+    ok, calls, _ = _gated_run(tmp_path, monkeypatch)
+    assert ok and calls == ["render"]
+
+
+def test_gate_refuses_render_with_fix(tmp_path, monkeypatch):
+    ok, calls, st = _gated_run(tmp_path, monkeypatch, "review.signoff=true", sign=("cut",))
+    assert not ok and calls == []
+    r = st["stages"]["render"]
+    assert r["status"] == "failed" and r["kind"] == "gate_failed"
+    assert "look (not signed)" in r["error"] and "package (not signed)" in r["error"] and "cut (" not in r["error"]
+    assert "rushes signoff look" in r["fix"] and "--no-signoff" in r["fix"]
+
+
+def test_gate_passes_when_all_signed(tmp_path, monkeypatch):
+    ok, calls, st = _gated_run(tmp_path, monkeypatch, "review.signoff=true", sign=signoff.ORDER)
+    assert ok and calls == ["render"] and st["stages"]["render"]["status"] == "done"
+
+
+def test_gate_names_the_stale_group_and_stage(tmp_path, monkeypatch):
+    from rushes import pipeline
+    from rushes.profiles import load
+
+    _gated_run(tmp_path, monkeypatch, sign=signoff.ORDER)
+    ctx = pipeline.Ctx(
+        take=tmp_path / "take", outdir=tmp_path / "run", profile=load("talking-head", None, None, ["review.signoff=true"])
+    )
+    st = pipeline.load_state(ctx)
+    st["stages"]["captions"]["key"] = "changed"
+    from rushes.artifacts import write_artifact
+
+    write_artifact(pipeline.state_path(ctx), "state", st)
+    err = signoff.gate(ctx)
+    assert err is not None and err.kind == "gate_failed" and err.stage == "render"
+    assert err.message.split("stage keys: ")[1] == "package (stale: captions changed)"
+    assert "rushes signoff package" in err.fix
+
+
+def test_no_signoff_overrides_and_notes(tmp_path, monkeypatch):
+    ok, calls, st = _gated_run(tmp_path, monkeypatch, "review.signoff=true", no_signoff=True)
+    assert ok and calls == ["render"]
+    assert any("--no-signoff" in n for n in st["notes"])

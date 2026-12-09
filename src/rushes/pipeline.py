@@ -216,6 +216,7 @@ class Ctx:
     state: dict = field(default_factory=lambda: {"stages": {}})  # this run's in-memory records, merged into state.json
     stage: str | None = None  # the stage running now
     failed: str | None = None  # the stage that failed in this run (``run`` stops there)
+    no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
 
     @property
     def engines(self) -> "Engines":
@@ -432,6 +433,8 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     if not force and prev.get("status") == "done" and prev.get("key") == key and have_outputs:
         log(f"{st.name}: cached")
         return True
+    if st.name == "render" and not _signoff_gate(ctx):
+        return False
     mark(ctx, st.name, "running")
     overlays.clear(ctx, st.name)  # the stage registers its overlays afresh: one it no longer places vanishes
     before = _snapshot(ctx)
@@ -468,6 +471,24 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         mark(ctx, st.name, "failed", key=None, secs=secs, error=(err or "")[:2000], **info)
         log(f"{st.name}: FAILED in {secs}s: {err}")
     return ok
+
+
+def _signoff_gate(ctx: Ctx) -> bool:
+    """The render is about to run: with ``review.signoff`` on it needs cut, look and package signed for the current
+    stage keys (``rushes.signoff``), unless ``--no-signoff``. A refusal is recorded as the render's failure."""
+    from . import signoff  # noqa: PLC0415
+
+    if ctx.no_signoff and signoff.enforced(ctx):
+        st = load_state(ctx)
+        st["notes"].append(f"{now()} render: started without sign-off (--no-signoff)")
+        write_artifact(state_path(ctx), "state", st)
+        log("render: review.signoff is on; --no-signoff given, rendering without sign-off")
+    err = signoff.gate(ctx, where=str(ctx.take))
+    if err is None:
+        return True
+    mark(ctx, "render", "failed", key=None, error=err.message, kind=err.kind, fix=err.fix)
+    log(f"render: held: {err.message}")
+    return False
 
 
 def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool = False, only: list[str] | None = None) -> bool:
