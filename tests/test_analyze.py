@@ -36,7 +36,7 @@ def _clip(path: Path, graph: str, seconds: float) -> Path:
 
 
 def _ctx(ctx_factory, main: Path, duration: float, **values):
-    ctx = ctx_factory(**{"analyze.fps": 5, "analyze.width": 320, "analyze.face_engine": "auto", "stages.skip": [], **values})
+    ctx = ctx_factory(**{"analyze.fps": 5, "analyze.width": 320, "face.engine": "auto", "stages.skip": [], **values})
     ing = {"main": str(main), "cam": None, "audio_file": None, "duration": duration, "width": 320, "height": 180}
     ing |= {"fps": 30.0, "codec": "h264", "rotation": 0, "audio_streams": 1, "offsets": {}, "warnings": []}
     write_artifact(ctx.w("ingest.json"), "ingest", ing)
@@ -60,7 +60,7 @@ def test_stage_is_registered_in_the_source_layer():
 
 def test_analyze_with_fake_face_engine(ctx_factory, tmp_path, fake_face):
     main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 3)
-    ctx = _ctx(ctx_factory, main, 3.0, **{"analyze.face_engine": "face/fake"})
+    ctx = _ctx(ctx_factory, main, 3.0, **{"face.engine": "face/fake"})
     assert run_stage(ctx, load_stages()["analyze"])
     doc = read_artifact(ctx.w("analysis.json"), "analysis")  # validates against the schema
     r = doc["rushes"]["main"]
@@ -82,7 +82,7 @@ def test_analyze_with_fake_face_engine(ctx_factory, tmp_path, fake_face):
 def test_activity_detects_scene_change(ctx_factory, tmp_path, fake_face):
     graph = "testsrc2=size=320x180:rate=30:d=2[a];smptebars=size=320x180:rate=30:d=2[b];[a][b]concat=n=2:v=1:a=0"
     main = _clip(tmp_path / "cut.mp4", graph, 4)
-    ctx = _ctx(ctx_factory, main, 4.0, **{"analyze.face_engine": "face/fake"})
+    ctx = _ctx(ctx_factory, main, 4.0, **{"face.engine": "face/fake"})
     assert run_stage(ctx, load_stages()["analyze"])
     r = read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]
     assert len(r["scenes"]) == 1, r["scenes"]
@@ -116,6 +116,77 @@ def test_track_bridges_dropouts_and_drops_single_false_hits():
     assert tr[4]["box"] == pytest.approx(BOX)  # one missed frame inside a run is bridged
     assert tr[12]["box"] is None  # one isolated detection is not a face track
     assert tr[15]["box"] is None
+
+
+def test_track_window_stops_at_scene_cuts():
+    """Same person reframed by a cut: the sample at the cut takes the new framing, not a blend of the two."""
+    from rushes.stages.analyze import build_track
+
+    a, b = [0.40, 0.2, 0.2, 0.3, 0.9], [0.46, 0.2, 0.2, 0.3, 0.9]  # close enough to be gated as one face
+    rows = [{"t": i / 5, "boxes": [a] if i < 10 else ([b] if i != 10 else []), "yaw": 0.0, "pitch": 0.0} for i in range(20)]
+    tr = build_track(rows, fps=5, cuts=[10])
+    assert tr[9]["box"] == pytest.approx(a[:4]) and tr[10]["box"] == pytest.approx(b[:4])
+    blended = build_track(rows, fps=5)  # without the cut the window mixes both framings
+    assert blended[10]["box"] != pytest.approx(b[:4])
+
+
+def test_track_does_not_merge_two_faces():
+    """Two people seen in turn: every sample keeps its own face, never a box between them."""
+    from rushes.stages.analyze import build_track
+
+    p, q = [0.1, 0.2, 0.15, 0.25, 0.9], [0.7, 0.2, 0.15, 0.25, 0.9]
+    rows = [{"t": i / 5, "boxes": [p if i % 2 == 0 else q], "yaw": 0.0, "pitch": 0.0} for i in range(12)]
+    tr = build_track(rows, fps=5)
+    for i, s in enumerate(tr):
+        assert s["box"] == pytest.approx((p if i % 2 == 0 else q)[:4]), i
+
+
+def test_explicit_unavailable_face_engine_fails_with_fix(ctx_factory, tmp_path):
+    dead = fake_engine(BOX, id="face/dead")
+    dead.prober(lambda backend: False)
+    FACE.register(dead)
+    try:
+        main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 1)
+        ctx = _ctx(ctx_factory, main, 1.0, **{"face.engine": "face/dead"})
+        assert not run_stage(ctx, load_stages()["analyze"])
+        st = json.loads((ctx.outdir / "state.json").read_text())["stages"]["analyze"]
+        assert st["status"] == "failed" and st["kind"] == "engine_unavailable" and st["fix"]
+        assert not ctx.w("analysis.json").exists()
+    finally:
+        FACE._engines.pop("face/dead", None)
+
+
+def test_doctor_reports_the_face_engine_key(ctx_factory, fake_face):
+    from rushes.hardware import stage_plan
+
+    ctx = ctx_factory(**{"face.engine": "face/fake"})
+    plan = stage_plan(ctx.profile, {"onnxruntime_providers": [], "cpu_count": 2})
+    assert plan["face"]["engine"] == "face/fake" and plan["face"]["backend"] == "cpu"
+
+
+def test_nonzero_stream_start(ctx_factory, tmp_path, fake_face):
+    """A rush whose first frame is not at pts 0: samples and the cut still count from its first frame."""
+    graph = "testsrc2=size=320x180:rate=30:d=2[a];smptebars=size=320x180:rate=30:d=2[b];[a][b]concat=n=2:v=1:a=0"
+    src = _clip(tmp_path / "cut.mp4", graph, 4)
+    main = tmp_path / "late.mkv"
+    _ff("-i", src, "-c", "copy", "-output_ts_offset", 1.5, main)
+    ctx = _ctx(ctx_factory, main, 4.0, **{"face.engine": "face/fake"})
+    assert run_stage(ctx, load_stages()["analyze"])
+    r = read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]
+    assert r["faces"][0]["t"] == 0.0 and abs(len(r["faces"]) - 20) <= 1
+    assert len(r["scenes"]) == 1 and abs(r["scenes"][0]["frame"] - 60) <= 1
+
+
+def test_analysis_schema_ties_reason_to_missing_engine(tmp_path):
+    from rushes.contract import RushesError
+
+    rush = {"rush": "a.mp4", "offset": 0.0, "samples": 1, "face_engine": None, "face_reason": None, "faces": []}
+    rush |= {"face_stats": {"found": 0.0, "present": 0.0, "median_box": None}, "frontal": {"share": 0.0}}
+    rush |= {"activity": [], "scenes": []}
+    with pytest.raises(RushesError):
+        write_artifact(tmp_path / "analysis.json", "analysis", {"fps": 5.0, "width": 960, "rushes": {"main": rush}})
+    rush["face_reason"] = "face/yunet needs onnxruntime"
+    write_artifact(tmp_path / "analysis.json", "analysis", {"fps": 5.0, "width": 960, "rushes": {"main": rush}})
 
 
 def test_fake_face_engine_passes_engine_contract(tmp_path):

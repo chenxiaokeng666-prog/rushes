@@ -215,19 +215,21 @@ def _model_ok(mid: str) -> bool:
         return False
 
 
-def unavailable_reason() -> str:
-    """Why no core face engine can run here, with the fix: what the analyze stage records instead of failing."""
+def unavailable_reason(engine_id: str | None = None) -> str:
+    """Why the core face engines (or just ``engine_id``) cannot run here, with the fix; "" for an engine it does not know.
+
+    What the analyze stage records instead of failing under ``face.engine = "auto"``, and the fix when a named engine
+    is unavailable."""
     parts = []
-    if not _have("onnxruntime"):
-        parts.append("face/yunet needs onnxruntime")
-    elif not _model_ok(YUNET_MODEL):
-        parts.append(f"face/yunet needs its model (rushes models fetch {YUNET_MODEL})")
-    if not _have("mediapipe"):
-        parts.append("face/mediapipe needs mediapipe")
-    elif not _model_ok(MEDIAPIPE_MODEL):
-        parts.append(f"face/mediapipe needs its model (rushes models fetch {MEDIAPIPE_MODEL})")
-    if parts and any("needs onnxruntime" in p or "needs mediapipe" in p for p in parts):
-        parts.append("install the face extra: pip install 'rushes[face]'")
+    for eid, module, model in (("face/yunet", "onnxruntime", YUNET_MODEL), ("face/mediapipe", "mediapipe", MEDIAPIPE_MODEL)):
+        if engine_id not in (None, eid):
+            continue
+        if not _have(module):
+            parts.append(f"{eid} needs {module}: install the face extra (pip install 'rushes[face]')")
+        elif not _model_ok(model):
+            parts.append(f"{eid} needs its model: rushes models fetch {model}")
+    if engine_id is not None:
+        return "; ".join(parts)
     return "; ".join(parts) or "no face engine passed its probe"
 
 

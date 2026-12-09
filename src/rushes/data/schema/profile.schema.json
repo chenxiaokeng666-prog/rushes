@@ -173,12 +173,8 @@
     },
     "width": {
      "type": "integer",
-     "description": "Proxy width in px for face finding (screen activity uses half of it); never upscaled.",
+     "description": "Proxy width in px (never upscaled); screen activity uses half of it. face/yunet's model has a fixed 640x640 input, so its frames are letterboxed to 640 whatever this is; face/mediapipe sees the proxy as is.",
      "minimum": 64
-    },
-    "face_engine": {
-     "type": "string",
-     "description": "face engine id (face/yunet, face/mediapipe) or auto: the first whose extra and model are installed; none installed = empty face tracks with the reason recorded, not a failure. Overrides face.engine unless auto."
     }
    }
   },

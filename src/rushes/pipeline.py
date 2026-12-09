@@ -136,7 +136,6 @@ class Stage:
     module: str = ""
     tool: str | None = None  # external program whose version is part of the key (e.g. "ffmpeg")
     engine: str | None = None  # engine family whose fingerprint is part of the key
-    engine_key: str | None = None  # profile key naming the engine (else <engine>.engine), e.g. analyze.face_engine
 
     def input_paths(self, ctx: "Ctx") -> list[Path]:
         if callable(self.inputs):
@@ -155,7 +154,6 @@ def stage(
     version: int = 1,
     tool: str | None = None,
     engine: str | None = None,
-    engine_key: str | None = None,
 ) -> Callable:
     def deco(fn: Callable) -> Callable:
         doc = (inspect.getdoc(fn) or "").splitlines()
@@ -171,7 +169,6 @@ def stage(
             fn.__module__,
             tool,
             engine,
-            engine_key,
         )
         return fn
 
@@ -261,8 +258,7 @@ def _engine_fp(ctx: Ctx, st: Stage) -> str | None:
     if not st.engine:
         return None
     try:
-        choice = ctx.p(st.engine_key, "auto") if st.engine_key else None
-        return ctx.engines.select(st.engine, choice=choice).fingerprint()
+        return ctx.engines.select(st.engine).fingerprint()
     except RushesError as e:
         return f"unavailable:{e.kind}"
 

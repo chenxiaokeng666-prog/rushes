@@ -30,7 +30,6 @@ sync = "xcorr"
 [analyze]
 fps = 5
 width = 960
-face_engine = "auto"
 
 [transcribe]
 engine = "auto"

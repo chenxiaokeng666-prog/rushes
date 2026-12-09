@@ -103,9 +103,7 @@ def plan_family(port: Port, profile, caps: dict | None = None):  # noqa: ANN001,
     return eng.manifest.id, backends, eng.manifest
 
 
-def select(family: str, ctx: Ctx, choice: str | None = None) -> BoundEngine:
-    """The engine for ``family``. ``choice`` (a stage's own engine key, e.g. ``analyze.face_engine``) wins over
-    ``<family>.engine`` unless it is empty or ``auto``."""
+def select(family: str, ctx: Ctx) -> BoundEngine:
     allow = set(ctx.p("plugins.allow") or [])
     if allow:
         from .subprocess_adapter import discover  # noqa: PLC0415
@@ -122,8 +120,7 @@ def select(family: str, ctx: Ctx, choice: str | None = None) -> BoundEngine:
             else "install the extra or plugin that provides one, or skip the stage",
             stage=ctx.stage,
         )
-    if not choice or choice == "auto":
-        choice = ctx.p(f"{family}.engine", "auto") or "auto"
+    choice = ctx.p(f"{family}.engine", "auto") or "auto"
     accel = ctx.p("hardware.accel", "auto") or "auto"
     eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
     bound = BoundEngine(eng, backends)
@@ -164,5 +161,5 @@ class Engines:
     def __init__(self, ctx: Ctx):
         self._ctx = ctx
 
-    def select(self, family: str, choice: str | None = None) -> BoundEngine:
-        return select(family, self._ctx, choice)
+    def select(self, family: str) -> BoundEngine:
+        return select(family, self._ctx)

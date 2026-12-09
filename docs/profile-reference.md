@@ -58,8 +58,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `fps` | number | ..60 | Samples per second for the face track and screen activity (a low-rate proxy of each rush with picture). |
-| `width` | integer | 64.. | Proxy width in px for face finding (screen activity uses half of it); never upscaled. |
-| `face_engine` | string |  | face engine id (face/yunet, face/mediapipe) or auto: the first whose extra and model are installed; none installed = empty face tracks with the reason recorded, not a failure. Overrides face.engine unless auto. |
+| `width` | integer | 64.. | Proxy width in px (never upscaled); screen activity uses half of it. face/yunet's model has a fixed 640x640 input, so its frames are letterboxed to 640 whatever this is; face/mediapipe sees the proxy as is. |
 
 ## [transcribe]
 

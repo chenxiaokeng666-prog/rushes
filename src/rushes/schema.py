@@ -72,12 +72,11 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Samples per second for the face track and screen activity (a low-rate proxy of each rush with picture).",
             {"exclusiveMinimum": 0, "maximum": 60},
         ),
-        "width": (I, "Proxy width in px for face finding (screen activity uses half of it); never upscaled.", {"minimum": 64}),
-        "face_engine": (
-            S,
-            "face engine id (face/yunet, face/mediapipe) or auto: the first whose extra and model are installed; none "
-            "installed = empty face tracks with the reason recorded, not a failure. Overrides face.engine unless auto.",
-            {},
+        "width": (
+            I,
+            "Proxy width in px (never upscaled); screen activity uses half of it. face/yunet's model has a fixed 640x640 "
+            "input, so its frames are letterboxed to 640 whatever this is; face/mediapipe sees the proxy as is.",
+            {"minimum": 64},
         ),
     },
     "transcribe": {

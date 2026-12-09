@@ -5,10 +5,12 @@ One decode of each rush makes a low-rate proxy (``[analyze] fps`` frames per sec
 samples, 0..1) per second and hard cuts (refined to the source frame). Everything is in **Take time**
 (rush time minus the rush's sync offset from ingest).
 
-The face track follows the largest face per sample, median-filtered over about one second: a sample counts as having
-a face when most of its window does (one missed detection inside a run is bridged, one isolated hit is dropped), and
-its box, score, yaw and pitch are the window's per-value medians. No face engine available (the ``face`` extra or its
-model missing) is not an error: the rush gets an empty track and ``face_reason`` says why and how to fix it.
+The face track follows the largest face per sample, median-filtered over about one second that never crosses a scene
+cut: a sample counts as having a face when most of its window does (one missed detection inside a run is bridged, one
+isolated hit is dropped); the window's boxes are gated to one face (two people seen in turn are never averaged) and
+its box, score, yaw and pitch are their per-value medians. With ``face.engine = "auto"`` and no face engine available
+(the ``face`` extra or its model missing) the rush gets an empty track and ``face_reason`` says why and how to fix it;
+an engine named explicitly that cannot run fails the stage with that fix.
 
 Writes ``work/analysis.json`` (``rushes.analysis/1``). Informational: no gates; ``face_stats`` and ``frontal`` give
 coverage numbers. Consumers: plan (face share), matte (skip pieces without a face), camoverlay (framing, corners),
@@ -40,6 +42,8 @@ PITCH_FRONTAL = 0.5
 SCENE_MIN = 0.08
 SCENE_RATIO = 3.0
 SCENE_CONTEXT = 5  # samples on each side for that median
+# Two boxes in one track window are the same face when their centres are within GATE x the larger box side.
+GATE = 0.5
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
@@ -57,26 +61,54 @@ def _window(fps: float) -> int:
     return max(1, int(round(fps))) | 1  # odd, about one second
 
 
-def build_track(rows: list[dict], fps: float) -> list[dict]:
-    """Median-filtered track of the largest face: one entry per sample, ``box`` None where there is no face."""
+def _centre(b) -> np.ndarray:  # noqa: ANN001
+    return np.array([b[0] + b[2] / 2, b[1] + b[3] / 2])
+
+
+def same_face(a, b) -> bool:  # noqa: ANN001
+    """Two boxes are the same face when their centres are closer than half the larger box side."""
+    return float(np.linalg.norm(_centre(a) - _centre(b))) <= GATE * max(a[2], a[3], b[2], b[3])
+
+
+def _scene_bounds(n: int, cuts: list[int]) -> list[tuple[int, int]]:
+    """Per sample: [start, end) of the scene it belongs to (a cut index starts a new scene)."""
+    edges = [0, *sorted(c for c in set(cuts) if 0 < c < n), n]
+    out: list[tuple[int, int]] = []
+    for a, b in zip(edges, edges[1:]):
+        out += [(a, b)] * (b - a)
+    return out
+
+
+def build_track(rows: list[dict], fps: float, cuts: list[int] | None = None) -> list[dict]:
+    """Median-filtered track of the largest face: one entry per sample, ``box`` None where there is no face.
+
+    The window (about one second) never crosses a scene cut. A sample has a face when most of its window does. The
+    window's boxes are gated to one face before the median: the anchor is the box that the most other boxes in the
+    window agree with (`same_face`), ties to the one nearest in time, so two people seen in turn are never averaged.
+    """
     k = _window(fps) // 2
     prim = []
     for r in rows:
         b = r["boxes"][0] if r.get("boxes") else None
         prim.append(None if b is None else (b, r.get("yaw"), r.get("pitch")))
+    bounds = _scene_bounds(len(rows), cuts or [])
     out = []
     for i, r in enumerate(rows):
-        win = prim[max(0, i - k) : i + k + 1]
-        hits = [p for p in win if p is not None]
-        if 2 * len(hits) <= len(win):
-            out.append(
-                {"t": r["t"], "box": None, "score": None, "yaw": None, "pitch": None, "frontal": False, "n": len(r["boxes"])}
-            )
+        lo, hi = bounds[i]
+        idx = range(max(lo, i - k), min(hi, i + k + 1))
+        hits = [(j, prim[j]) for j in idx if prim[j] is not None]
+        n = int(r.get("n", len(r.get("boxes") or [])))
+        if 2 * len(hits) <= len(idx):
+            out.append({"t": r["t"], "box": None, "score": None, "yaw": None, "pitch": None, "frontal": False, "n": n})
             continue
-        box = np.median(np.array([h[0][:4] for h in hits], float), axis=0)
-        score = float(np.median([h[0][4] for h in hits]))
-        yaws = [h[1] for h in hits if h[1] is not None]
-        pitches = [h[2] for h in hits if h[2] is not None]
+        support = [sum(same_face(h[0], o[0]) for _, o in hits) for _, h in hits]
+        best = max(range(len(hits)), key=lambda q: (support[q], -abs(hits[q][0] - i)))
+        anchor = hits[best][1][0]
+        hits = [(j, h) for j, h in hits if same_face(anchor, h[0])]
+        box = np.median(np.array([h[0][:4] for _, h in hits], float), axis=0)
+        score = float(np.median([h[0][4] for _, h in hits]))
+        yaws = [h[1] for _, h in hits if h[1] is not None]
+        pitches = [h[2] for _, h in hits if h[2] is not None]
         yaw = round(float(np.median(yaws)), 4) if yaws else None
         pitch = round(float(np.median(pitches)), 4) if pitches else None
         frontal = yaw is not None and pitch is not None and abs(yaw) <= YAW_FRONTAL and abs(pitch) <= PITCH_FRONTAL
@@ -88,7 +120,7 @@ def build_track(rows: list[dict], fps: float) -> list[dict]:
                 "yaw": yaw,
                 "pitch": pitch,
                 "frontal": bool(frontal),
-                "n": len(r["boxes"]),
+                "n": n,
             }
         )
     return out
@@ -99,12 +131,9 @@ def face_stats(rows: list[dict], track: list[dict]) -> dict:
     n = len(track)
     have = [s for s in track if s["box"]]
     med = [round(float(v), 5) for v in np.median(np.array([s["box"] for s in have]), axis=0)] if have else None
-    moves = []
-    for a, b in zip(track, track[1:]):
-        if a["box"] and b["box"]:
-            ca = np.array([a["box"][0] + a["box"][2] / 2, a["box"][1] + a["box"][3] / 2])
-            cb = np.array([b["box"][0] + b["box"][2] / 2, b["box"][1] + b["box"][3] / 2])
-            moves.append(float(np.linalg.norm(cb - ca)))
+    moves = [
+        float(np.linalg.norm(_centre(b["box"]) - _centre(a["box"]))) for a, b in zip(track, track[1:]) if a["box"] and b["box"]
+    ]
     return {
         "samples": n,
         "found": round(sum(bool(r["boxes"]) for r in rows) / n, 4) if n else 0.0,
@@ -112,6 +141,18 @@ def face_stats(rows: list[dict], track: list[dict]) -> dict:
         "median_box": med,
         "jitter": round(float(np.median(moves)), 5) if moves else None,
     }
+
+
+def read_rows(path: Path) -> list[dict]:
+    """Stream the engine's JSONL, keeping only what the track needs (the largest face, its pose, the face count)."""
+    rows = []
+    with open(path) as fh:
+        for line in fh:
+            if line.strip():
+                r = json.loads(line)
+                b = r.get("boxes") or []
+                rows.append({"t": r["t"], "boxes": b[:1], "yaw": r.get("yaw"), "pitch": r.get("pitch"), "n": len(b)})
+    return rows
 
 
 # ------------------------------------------------------------------------------------------------- activity
@@ -127,9 +168,13 @@ def frame_diffs(frames) -> np.ndarray:  # noqa: ANN001
 
 def activity_per_second(diffs: np.ndarray, fps: float) -> list[float]:
     """Mean sample difference within each whole second of the rush (a sample's difference belongs to its own time)."""
-    n = int(np.ceil(len(diffs) / fps)) if len(diffs) else 0
+    if not len(diffs):
+        return []
     secs = (np.arange(len(diffs)) / fps).astype(int)
-    return [round(float(diffs[secs == s].mean()), 5) if (secs == s).any() else 0.0 for s in range(n)]
+    n = int(secs[-1]) + 1
+    tot = np.bincount(secs, weights=diffs, minlength=n)
+    cnt = np.bincount(secs, minlength=n)
+    return [round(float(v), 5) for v in np.divide(tot, np.maximum(cnt, 1))]
 
 
 def cut_samples(diffs: np.ndarray) -> list[int]:
@@ -151,13 +196,14 @@ def _ffmpeg(cmd: list) -> bytes:
         raise StageFailed(f"ffmpeg failed in analyze: {err}", fix="check that the rush plays; re-run ingest") from e
 
 
-def refine_cut(rush: Path, t0: float, t1: float, src_fps: float) -> tuple[int, float]:
+def refine_cut(rush: Path, t0: float, t1: float, src_fps: float, size: tuple[int, int]) -> tuple[int, float]:
     """The source frame where the picture changes most between sample times ``t0`` and ``t1``: (frame index, diff).
 
-    Decodes only that stretch (an accurate input seek to one frame before ``t0``), at 160 px, grey."""
+    Times count from the rush's first frame (ffmpeg's input seek adds the stream start). Decodes only that stretch (an
+    accurate input seek to one frame before ``t0``) at 160 px, grey. ``size`` is the rush's display size."""
     f0 = max(0, int(np.floor(t0 * src_fps)) - 1)
     f1 = int(np.ceil(t1 * src_fps)) + 1
-    w, h = proxy_size(display_size(rush), 160)
+    w, h = proxy_size(size, 160)
     ss = max(0.0, (f0 - 0.25) / src_fps)
     vf = f"scale={w}:{h}:flags=area,format=gray"
     raw = _ffmpeg(
@@ -173,22 +219,30 @@ def refine_cut(rush: Path, t0: float, t1: float, src_fps: float) -> tuple[int, f
 
 # ------------------------------------------------------------------------------------------------- the stage
 def _select_face(ctx: Ctx):  # noqa: ANN202
-    """(bound engine, None) or (None, reason): a missing engine is recorded, a profile error still fails the run."""
+    """(bound engine, None) or (None, reason).
+
+    Under ``face.engine = "auto"`` a machine without any face engine gets a recorded reason, not a failure. An engine
+    named explicitly that cannot run fails the stage with the fix; profile errors always fail."""
     try:
-        return ctx.engines.select("face", choice=ctx.p("analyze.face_engine", "auto")), None
+        return ctx.engines.select("face"), None
     except RushesError as e:
         if e.kind not in ("engine_unavailable", "unavailable", "missing_tool"):
+            raise
+        choice = ctx.p("face.engine", "auto") or "auto"
+        if choice != "auto":
+            e.fix = unavailable_reason(choice) or e.fix
             raise
         return None, unavailable_reason()
 
 
-def _proxy(ctx: Ctx, rush: Path, role: str, fps: float, width: int) -> Path:
-    """One decode of the rush: ``fps`` samples, at most ``width`` px wide, near-lossless MJPEG (removed after the stage)."""
-    w, h = proxy_size(display_size(rush), width)
+def _proxy(ctx: Ctx, rush: Path, role: str, fps: float, size: tuple[int, int]) -> Path:
+    """One decode of the rush: ``fps`` samples at ``size``, MJPEG 4:2:0 at high quality (about 50-100 kB a sample at
+    960 px, so a one-hour rush needs 1-2 GB in the run folder while the stage runs; removed after)."""
+    w, h = size
     r = fps_rational(fps)
     out = ctx.w("analyze") / f"{role}.mkv"
     out.parent.mkdir(parents=True, exist_ok=True)
-    vf = f"fps={r.numerator}/{r.denominator},scale={w}:{h}:flags=area,format=yuvj444p"
+    vf = f"fps={r.numerator}/{r.denominator},scale={w}:{h}:flags=area,format=yuvj420p"
     _ffmpeg(["-y", "-i", rush, "-map", "0:v:0", "-an", "-vf", vf, "-c:v", "mjpeg", "-q:v", 2, out])
     return out
 
@@ -199,13 +253,15 @@ def analyze_rush(ctx: Ctx, rush: Path, role: str, offset: float, bound, reason: 
     if vs is None:
         raise StageFailed(f"{rush.name} has no video stream")
     src_fps = fps_of(vs)
-    proxy = _proxy(ctx, rush, role, fps, width)
+    disp = display_size(rush)
+    size = proxy_size(disp, width)
+    proxy = _proxy(ctx, rush, role, fps, size)
     try:
         rows: list[dict] = []
         if bound is not None:
             res = bound.run(FaceReq(rush=proxy, fps=fps, width=width), ctx)
             try:
-                rows = [json.loads(line) for line in Path(res.path).read_text().splitlines() if line.strip()]
+                rows = read_rows(Path(res.path))
             finally:
                 scratch = Path(res.path).parent
                 if scratch.parent == ctx.work / "scratch":
@@ -213,21 +269,22 @@ def analyze_rush(ctx: Ctx, rush: Path, role: str, offset: float, bound, reason: 
         diffs = frame_diffs(decode(proxy, fps, max(2, width // 2), "gray"))
     finally:
         proxy.unlink(missing_ok=True)
-    track = build_track(rows, fps)
+    cuts = cut_samples(diffs)
+    track = build_track(rows, fps, cuts)
     for s in track:
         s["t"] = round(s["t"] - offset, 4)
     stats = face_stats(rows, track)
     fr = [s for s in track if s["box"]]
     scenes = []
-    for i in cut_samples(diffs):
-        frame, score = refine_cut(rush, (i - 1) / fps, i / fps, src_fps)
+    for i in cuts:
+        frame, score = refine_cut(rush, (i - 1) / fps, i / fps, src_fps, disp)
         scenes.append({"t": round(frame / src_fps - offset, 4), "frame": frame, "score": round(max(score, float(diffs[i])), 4)})
     act = activity_per_second(diffs, fps)
     return {
         "rush": rush.name,
         "offset": offset,
         "samples": len(diffs),
-        "size": list(proxy_size(display_size(rush), width)),
+        "size": list(size),
         "face_engine": bound.manifest.id if bound is not None else None,
         "face_reason": reason,
         "faces": track,
@@ -250,7 +307,6 @@ def analyze_rush(ctx: Ctx, rush: Path, role: str, offset: float, bound, reason: 
     outputs=["work/analysis.json"],
     tool="ffmpeg",
     engine="face",
-    engine_key="analyze.face_engine",
 )
 def analyze(ctx: Ctx) -> None:
     """Face track (face port) and screen activity per rush with picture, on a low-rate proxy."""

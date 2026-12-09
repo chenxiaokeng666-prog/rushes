@@ -68,7 +68,7 @@
       "properties": {
         "t": {
           "type": "number",
-          "description": "Take time, s."
+          "description": "Take time of the sample, s: rush time (sample index / fps, counted from the rush's first frame) minus the rush's offset."
         },
         "box": {
           "oneOf": [
@@ -105,7 +105,7 @@
         "n": {
           "type": "integer",
           "minimum": 0,
-          "description": "Faces the engine found in this sample (before filtering)."
+          "description": "Faces the engine found in this sample before filtering; the track follows the largest one."
         }
       },
       "additionalProperties": false
@@ -233,7 +233,7 @@
         },
         "activity": {
           "type": "array",
-          "description": "Screen activity per second of the rush: mean absolute luma difference between samples, 0..1.",
+          "description": "Screen activity per whole second of the rush: mean absolute luma difference between consecutive samples (each difference belongs to the later sample's second), 0..1.",
           "items": {
             "type": "object",
             "required": [
@@ -242,7 +242,8 @@
             ],
             "properties": {
               "t": {
-                "type": "number"
+                "type": "number",
+                "description": "Take time where that second of the rush starts (rush second minus the offset), s."
               },
               "value": {
                 "$ref": "#/$defs/unit"
@@ -278,7 +279,36 @@
           }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "face_engine": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "face_reason": {
+                "type": "string",
+                "minLength": 1
+              },
+              "faces": {
+                "maxItems": 0
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "face_reason": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }
