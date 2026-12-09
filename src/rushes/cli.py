@@ -10,6 +10,8 @@
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
 
+  rushes bench matte --clip PATH [--engines ...]    speed, memory, stability and halo per engine and backend
+
   rushes contract                                   the JSON contract: commands, flags, error kinds, exit codes
 
 Every command takes --json: one envelope object on stdout, logs on stderr (see docs/agents.md).
@@ -332,6 +334,28 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bench(args: argparse.Namespace) -> int:
+    from . import bench as _bench  # noqa: PLC0415
+    from .engines import builtin_ports  # noqa: PLC0415
+
+    builtin_ports()
+    out = Path(args.out or "bench-out")
+    engines = args.engines or ["matte/mediapipe", "matte/birefnet"]
+    res = _bench.bench(
+        args.stage, engines, Path(args.clip), out, start=args.start, seconds=args.seconds, backends=args.backend or None
+    )
+    if args.sheet:
+        crops = {}
+        for c in args.crop or ["head=0.50,0.06,0.18,0.34", "hand=0.50,0.44,0.17,0.27", "chair=0.28,0.78,0.18,0.22"]:
+            name, _, box = c.partition("=")
+            x, y, w, h = (float(v) for v in box.split(","))
+            crops[name] = (x, y, w, h)
+        frame = args.frame if args.frame is not None else res["clip"]["f0"] + res["clip"]["frames"] // 2
+        _bench.contact_sheet(res, out, Path(args.clip), frame, crops, Path(args.sheet))
+    _out(args, res, _bench.table(res) + f"\nresult: {out / f'bench-{args.stage}.json'}")
+    return 0
+
+
 def cmd_publish(args: argparse.Namespace) -> int:
     from .artifacts import read_artifact  # noqa: PLC0415
     from .publish.gate import check_publishable  # noqa: PLC0415
@@ -516,6 +540,22 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     p.add_argument("--max-gb", type=float, help="size cap in GB (default: the profile's cache.range_max_gb)")
     p.set_defaults(fn=cmd_cache)
+
+    p = sub.add_parser(
+        "bench", help="benchmark every engine and backend of a stage on a clip (matte: speed, memory, stability, halo)"
+    )
+    p.add_argument("stage", choices=["matte"])
+    p.add_argument("--clip", required=True, help="the benchmark clip (see examples/bench/MANIFEST.md)")
+    p.add_argument("--engines", nargs="+", help="engine ids, optionally with params: matte/birefnet:model=portrait")
+    p.add_argument("--backend", action="append", help="only this backend (repeatable)")
+    p.add_argument("--start", type=float, default=0.0, help="first second of the sub-range (default 0)")
+    p.add_argument("--seconds", type=float, help="length of the sub-range (default: to the end)")
+    p.add_argument("--out", help="output folder for bench-<stage>.json and the alphas (default ./bench-out)")
+    p.add_argument("--sheet", help="also write a labelled side-by-side JPEG of crops from one frame")
+    p.add_argument("--frame", type=int, help="sheet: source frame index (default: the middle of the range)")
+    p.add_argument("--crop", action="append", help="sheet: name=x,y,w,h as fractions of the frame (repeatable)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(fn=cmd_bench)
 
     p = sub.add_parser("contract", help="the JSON contract: commands, flags, error kinds, exit codes")
     p.add_argument("--json", action="store_true")

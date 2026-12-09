@@ -1,0 +1,352 @@
+"""``rushes bench``: speed, memory, stability and halo of every engine and backend of a stage on one clip.
+
+``bench("matte", engines, clip, out)`` runs each engine (and each backend that passes its probe, CPU last) on the
+same frame range of the clip, **each in its own forked process**, so the peak resident memory (``wait4``'s
+``ru_maxrss`` of that process, ffmpeg children not included) belongs to that engine alone and an out-of-memory kill
+is a row, not a crash. A backend listed in an engine's manifest that does not pass its probe here (no GPU execution
+provider) is a ``not_run`` row with the reason, never dropped (DESIGN 19). Quality is measured on the alpha each
+engine wrote, in this process:
+
+- ``fps`` = frames / ``wall_s`` (the engine run: decode, inference, filters, encode, and model load), ``rtf`` =
+  ``wall_s`` / clip seconds (the unit of the DESIGN 13 budgets; ``budget_rtf`` is the 1080p30 CPU budget row).
+- ``stability`` = mean share of pixels crossing 0.5 between consecutive frames, over pairs where the *source* barely
+  changes (mean luma difference <= ``STATIC_DIFF``): the number the ``matte_stability`` gate reads.
+- ``halo`` = mean `rushes.picture.halo.halo_score` over every ``HALO_STRIDE``-th frame; ``area`` = mean subject share.
+
+The result is also written to ``<out>/bench-matte.json``; each alpha stays in ``<out>/alpha/``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .contract import RushesError
+from .engines import EngineCtx, EngineError, port
+from .engines.ports import Engine
+from .engines.select import probed_backends
+from .media import fps_rational, probe, video_stream
+from .picture.halo import halo_score
+from .util import log
+
+STATIC_DIFF = 0.004  # mean |luma difference| between two source frames at most this: a still shot
+HALO_STRIDE = 3  # halo is measured on every third frame (it is the slow metric)
+GPU_NOT_RUN = "no GPU execution provider on the benchmark machine"
+# DESIGN 13, real-time factors for 1080p30 on CPU / iGPU / dGPU; the nightly check allows +-30 %.
+BUDGETS: dict[str, dict[str, float]] = {
+    "matte/mediapipe": {"cpu": 0.8, "igpu": 0.5, "dgpu": 0.3},
+    "matte/birefnet": {"cpu": 15.0, "igpu": 4.0, "dgpu": 1.5},
+}
+TOLERANCE = 0.30
+FIELDS = ("frames", "wall_s", "fps", "rtf", "peak_rss_gb", "stability", "halo", "halo_p95", "area")
+
+
+def _engine(family: str, name: str) -> Engine:
+    engines = port(family).engines()
+    for key in (name, f"{family}/{name}"):
+        if key in engines:
+            return engines[key]
+    raise RushesError("usage", f"unknown {family} engine {name!r}", fix=f"use one of: {', '.join(engines)}")
+
+
+def parse_spec(spec: str) -> tuple[str, dict[str, Any]]:
+    """``"matte/birefnet:model=portrait,temporal=0.4"`` -> (id, params); values are JSON when they parse."""
+    name, _, rest = spec.partition(":")
+    params: dict[str, Any] = {}
+    for kv in filter(None, rest.split(",")):
+        k, _, v = kv.partition("=")
+        try:
+            params[k.strip()] = json.loads(v)
+        except ValueError:
+            params[k.strip()] = v
+    return name.strip(), params
+
+
+def clip_info(clip: Path, start: float, seconds: float | None) -> dict[str, Any]:
+    vs = video_stream(probe(clip)) or {}
+    num, _, den = str(vs.get("r_frame_rate") or "30/1").partition("/")
+    fps = float(fps_rational(float(num) / float(den or 1)))
+    total = float(vs.get("duration") or probe(clip).get("format", {}).get("duration") or 0)
+    f0 = max(0, round(start * fps))
+    f1 = round(total * fps) if seconds is None else f0 + round(seconds * fps)
+    f1 = min(f1, round(total * fps))
+    if f1 <= f0:
+        raise RushesError("usage", f"{clip.name}: nothing to bench from {start} s", fix="lower --start or --seconds")
+    h = hashlib.sha256()
+    with open(clip, "rb") as fh:
+        for blk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(blk)
+    return {
+        "name": clip.name,
+        "sha256": h.hexdigest(),
+        "width": int(vs.get("width") or 0),
+        "height": int(vs.get("height") or 0),
+        "fps": fps,
+        "start_s": round(f0 / fps, 3),
+        "f0": f0,
+        "f1": f1,
+        "frames": f1 - f0,
+        "seconds": round((f1 - f0) / fps, 3),
+    }
+
+
+def _job(eng: Engine, req: Any, backend: str, params: dict, scratch: Path, dst: Path, result: Path) -> None:
+    """The forked child: run the engine once, move its alpha to ``dst``, write ``result`` as JSON."""
+    doc: dict[str, Any]
+    try:
+        resolve = getattr(eng, "resolve_params", None)
+        full = {**eng.manifest.param_defaults(), **params}
+        why = ""
+        if resolve:
+            full, why = resolve(full, backend)
+        ctx = EngineCtx(backend=backend, scratch=scratch, params=full, log=lambda s: log(f"{eng.manifest.id}: {s}"))
+        t0 = time.perf_counter()
+        res = eng.run(req, ctx)
+        wall = time.perf_counter() - t0
+        os.replace(res.alpha, dst)
+        doc = {"ok": True, "wall_s": wall, "frames": res.frames, "params": full, "why": why}
+    except EngineError as e:
+        doc = {"ok": False, "kind": e.kind, "message": e.message}
+    except MemoryError:
+        doc = {"ok": False, "kind": "oom", "message": "MemoryError"}
+    except BaseException as e:  # noqa: BLE001 - the parent records any failure as a row
+        traceback.print_exc()
+        doc = {"ok": False, "kind": "failed", "message": f"{type(e).__name__}: {e}"}
+    result.write_text(json.dumps(doc, default=str))
+
+
+def _isolated(eng: Engine, req: Any, backend: str, params: dict, work: Path, dst: Path) -> tuple[dict, float | None]:
+    """Run ``_job`` in a forked process (in this one without ``os.fork``); returns (its result, peak RSS in GB)."""
+    work.mkdir(parents=True, exist_ok=True)
+    result = work / "result.json"
+    result.unlink(missing_ok=True)
+    scratch = work / "scratch"
+    scratch.mkdir(exist_ok=True)
+    if not hasattr(os, "fork"):
+        _job(eng, req, backend, params, scratch, dst, result)
+        return json.loads(result.read_text()), None
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:  # child
+        code = 1
+        try:
+            _job(eng, req, backend, params, scratch, dst, result)
+            code = 0
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(code)
+    _, status, usage = os.wait4(pid, 0)
+    peak = usage.ru_maxrss * 1024 / 1e9 if sys.platform != "darwin" else usage.ru_maxrss / 1e9
+    if result.exists():
+        return json.loads(result.read_text()), peak
+    if os.WIFSIGNALED(status):
+        sig = os.WTERMSIG(status)
+        why = "killed by the kernel (SIGKILL), out of memory under the memory cap" if sig == 9 else f"signal {sig}"
+        return {"ok": False, "kind": "oom" if sig == 9 else "failed", "message": why}, peak
+    return {"ok": False, "kind": "failed", "message": f"worker exited with status {os.WEXITSTATUS(status)}"}, peak
+
+
+def measure(clip: Path, alpha: Path, f0: int, f1: int, fps: float) -> dict[str, Any]:
+    """Stability, halo and area of an alpha file against the source frames ``[f0, f1)`` of ``clip``."""
+    from .engines.matte import decode_range, luma, read_alpha  # noqa: PLC0415
+
+    flips: list[float] = []
+    halos: list[float] = []
+    areas: list[float] = []
+    prev_on = prev_y = None
+    for i, (rgb, a) in enumerate(zip(decode_range(clip, f0, f1, fps), read_alpha(alpha))):
+        y = luma(rgb)
+        on = a >= 0.5
+        areas.append(float(on.mean()))
+        if prev_on is not None and float(np.abs(y - prev_y).mean()) <= STATIC_DIFF:
+            flips.append(float(np.count_nonzero(on != prev_on)) / on.size)
+        if i % HALO_STRIDE == 0:
+            h = halo_score(a, y)
+            if h is not None:
+                halos.append(h)
+        prev_on, prev_y = on, y
+
+    def r(x: float | None) -> float | None:
+        return None if x is None else round(float(x), 5)
+
+    return {
+        "stability": r(np.mean(flips)) if flips else None,
+        "stability_pairs": len(flips),
+        "halo": r(np.mean(halos)) if halos else None,
+        "halo_p95": r(np.percentile(halos, 95)) if halos else None,
+        "area": r(np.mean(areas)) if areas else None,
+    }
+
+
+def _blank(engine: str, backend: str, status: str, reason: str, params: dict | None = None) -> dict[str, Any]:
+    row: dict[str, Any] = {"engine": engine, "backend": backend, "status": status, "reason": reason}
+    row |= {k: None for k in FIELDS} | {"params": params or {}, "budget_rtf": None, "budget_met": False}
+    return row
+
+
+def _budget(row: dict[str, Any]) -> None:
+    b = BUDGETS.get(row["engine"], {})
+    cls = "cpu" if row["backend"] == "cpu" else None
+    if row["backend"] != "cpu":
+        cls = "dgpu" if row["backend"] in ("cuda", "directml") else "igpu"
+    row["budget_rtf"] = b.get(cls) if cls else None
+    if row["budget_rtf"] is not None:  # a row that did not run is "not met", never dropped (DESIGN 19)
+        row["budget_met"] = row["status"] == "ok" and row["rtf"] <= row["budget_rtf"] * (1 + TOLERANCE)
+
+
+def bench(
+    stage: str,
+    engines: list[str],
+    clip: Path,
+    out: Path,
+    *,
+    start: float = 0.0,
+    seconds: float | None = None,
+    backends: list[str] | None = None,
+) -> dict:
+    """Benchmark ``engines`` (ids, or ``id:key=value,...`` with params) of ``stage`` on ``clip``; see the module doc.
+
+    ``start``/``seconds`` pick a sub-range of the clip (default all of it); ``backends`` restricts the backends."""
+    if stage != "matte":
+        raise RushesError("usage", f"bench supports the matte stage, not {stage!r}", fix="rushes bench matte --clip ...")
+    from .engines.matte import MATTE, MatteReq  # noqa: PLC0415
+
+    clip, out = Path(clip), Path(out)
+    if not clip.is_file():
+        raise RushesError("usage", f"clip {clip.name} not found", fix="pass --clip PATH (see examples/bench/MANIFEST.md)")
+    (out / "alpha").mkdir(parents=True, exist_ok=True)
+    info = clip_info(clip, start, seconds)
+    req = MatteReq(rush=clip, f0=info["f0"], f1=info["f1"], fps=info["fps"])
+    rows: list[dict[str, Any]] = []
+    for spec in engines:
+        name, params = parse_spec(spec)
+        eng = _engine(MATTE.family, name)
+        m = eng.manifest
+        props = (m.params_schema or {}).get("properties") or {}
+        params = {k: v for k, v in params.items() if k in props}
+        ok = [b for b in probed_backends(eng) if not backends or b in backends]
+        plan = ok + [b for b in ("gpu",) if not any(x != "cpu" for x in ok) and any(x != "cpu" for x in m.backends)]
+        for b in plan:
+            if b == "gpu":
+                rows.append(_blank(m.id, "gpu", "not_run", GPU_NOT_RUN, params))
+                _budget(rows[-1])
+                continue
+            slug = f"{m.id.split('/')[-1]}-{b}" + (f"-{params['model']}" if "model" in params else "")
+            dst = out / "alpha" / f"{slug}.mkv"
+            log(f"bench: {m.id} on {b} {info['frames']} frames")
+            res, peak = _isolated(eng, req, b, params, out / "work" / slug, dst)
+            if not res["ok"]:
+                status = "oom" if res["kind"] == "oom" else "failed"
+                row = _blank(m.id, b, status, f"{res['kind']}: {res['message']}", params)
+                row["peak_rss_gb"] = None if peak is None else round(peak, 3)
+            else:
+                row = {"engine": m.id, "backend": b, "status": "ok", "reason": res.get("why") or ""}
+                row |= {"params": {k: v for k, v in res["params"].items() if k in props}}
+                row["frames"] = res["frames"]
+                row["wall_s"] = round(res["wall_s"], 3)
+                row["fps"] = round(res["frames"] / res["wall_s"], 3)
+                row["rtf"] = round(res["wall_s"] / info["seconds"], 3)
+                row["peak_rss_gb"] = None if peak is None else round(peak, 3)
+                row["alpha"] = str(dst.relative_to(out))
+                row |= measure(clip, dst, info["f0"], info["f1"], info["fps"])
+                row["budget_rtf"], row["budget_met"] = None, False
+            _budget(row)
+            rows.append(row)
+            log(f"bench: {m.id} on {b}: {row['status']} {row.get('fps')} fps, rss {row.get('peak_rss_gb')} GB")
+    res_doc = {"stage": stage, "clip": info, "machine": _machine(), "rows": rows}
+    (out / f"bench-{stage}.json").write_text(json.dumps(res_doc, indent=2))
+    return res_doc
+
+
+def _machine() -> dict[str, Any]:
+    from .hardware import max_memory_gb, total_ram_gb  # noqa: PLC0415
+
+    return {"cpus": os.cpu_count(), "ram_gb": round(total_ram_gb(), 1), "max_memory_gb": round(max_memory_gb(0), 1)}
+
+
+def table(res: dict) -> str:
+    """The result as a markdown table (what the benchmark report page shows)."""
+    head = "| engine | backend | status | fps | RTF (budget) | peak RSS | stability | halo | wall |\n|---|---|---|---|---|---|---|---|---|\n"
+    lines = []
+    for r in res["rows"]:
+        model = (r.get("params") or {}).get("model") or (r.get("params") or {}).get("mediapipe_model")
+        name = r["engine"] + (f" ({model})" if model else "")
+        if r["status"] != "ok":
+            peak = f"{r['peak_rss_gb']:.1f} GB" if r.get("peak_rss_gb") else "-"
+            lines.append(
+                f"| {name} | {r['backend']} | {r['status'].replace('_', ' ')}: {r['reason']} | - | not met | {peak} | - | - | - |"
+            )
+            continue
+        bud = f"{r['budget_rtf']:g} {'met' if r['budget_met'] else 'not met'}" if r["budget_rtf"] else "-"
+        stab = "-" if r["stability"] is None else f"{r['stability'] * 100:.3f} %"
+        halo = "-" if r["halo"] is None else f"{r['halo']:.3f}"
+        lines.append(
+            f"| {name} | {r['backend']} | ok | {r['fps']:.2f} | {r['rtf']:.2f} ({bud}) | {r['peak_rss_gb']:.1f} GB | "
+            f"{stab} | {halo} | {r['wall_s']:.0f} s |"
+        )
+    return head + "\n".join(lines)
+
+
+# ------------------------------------------------------------------------------------------------- stills
+def contact_sheet(
+    res: dict, out: Path, clip: Path, frame: int, crops: dict[str, tuple[float, float, float, float]], dst: Path
+) -> Path:
+    """A labelled JPEG: one row per ok engine (and the source), one column per crop, the subject over a flat red so a
+    halo or a hole shows. ``frame`` is a source frame index of the clip; ``crops`` map a name to a normalised box."""
+    from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415
+
+    from .engines.matte import decode_range, read_alpha  # noqa: PLC0415
+
+    info = res["clip"]
+    rgb = next(decode_range(clip, frame, frame + 1, info["fps"]))
+    H, W = rgb.shape[:2]
+    scale = 2
+    rows: list[tuple[str, np.ndarray]] = [("source", rgb)]
+    for r in res["rows"]:
+        if r["status"] != "ok":
+            continue
+        for i, a in enumerate(read_alpha(out / r["alpha"])):
+            if i == frame - info["f0"]:
+                bg = np.empty_like(rgb)
+                bg[:] = (200, 30, 30)
+                al = a[..., None]
+                comp = (rgb * al + bg * (1 - al)).astype(np.uint8)
+                model = (r.get("params") or {}).get("model") or ""
+                rows.append((f"{r['engine'].split('/')[-1]} {model} ({r['backend']})".replace("  ", " "), comp))
+                break
+    font = ImageFont.load_default(size=26)
+    cw = [round(b[2] * W) * scale for b in crops.values()]
+    label_w = 340
+    sheet = Image.new(
+        "RGB",
+        (label_w + sum(cw) + 10 * (len(cw) + 1), 44 + len(rows) * (max(round(b[3] * H) for b in crops.values()) * scale + 10)),
+        (24, 24, 24),
+    )
+    d = ImageDraw.Draw(sheet)
+    x = label_w + 10
+    for name, w in zip(crops, cw):
+        d.text((x, 8), name, fill=(235, 235, 235), font=font)
+        x += w + 10
+    y = 44
+    for label, img in rows:
+        d.text((8, y + 8), label, fill=(235, 235, 235), font=font)
+        x = label_w + 10
+        for b, w in zip(crops.values(), cw):
+            x0, y0, bw, bh = round(b[0] * W), round(b[1] * H), round(b[2] * W), round(b[3] * H)
+            tile = Image.fromarray(img[y0 : y0 + bh, x0 : x0 + bw]).resize((bw * scale, bh * scale), Image.LANCZOS)
+            sheet.paste(tile, (x, y))
+            x += w + 10
+        y += max(round(b[3] * H) for b in crops.values()) * scale + 10
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    sheet.convert("RGB").save(dst, quality=88, optimize=True)
+    return dst
