@@ -2096,3 +2096,97 @@ components:
   - cuda
   - apple
   notes: Authors .drt timelines offline; hero-video finishing path only.
+
+# Model weights fetched by `rushes models fetch <id>` (never hosted by Rushes; every file is an upstream release with a
+# sha256 and size pin; a wrong hash stores nothing). tier: core = permissive licence; plugin = needs --accept-licence.
+# unavailable: true marks an entry whose upstream file has disappeared. Verified by download 2026-12-09.
+# Not registered on purpose: rembg's default u2net and bria-rmbg (CC BY-NC), Video Depth Anything Base/Large (CC-BY-NC).
+models:
+- id: mediapipe-selfie-multiclass
+  name: MediaPipe selfie multiclass segmenter (256x256, float32)
+  licence: Apache-2.0
+  tier: core
+  used_by: matte; hair/face/body/clothes classes
+  files:
+  - name: selfie_multiclass_256x256.tflite
+    url: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite
+    sha256: c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0
+    size: 16371837
+  notes: Google storage 'latest' path is mutable; the pin makes a change visible.
+- id: mediapipe-selfie-segmenter
+  name: MediaPipe selfie segmenter (float16)
+  licence: Apache-2.0
+  tier: core
+  used_by: matte; the light CPU fallback
+  files:
+  - name: selfie_segmenter.tflite
+    url: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite
+    sha256: 191ac9529ae506ee0beefa6b2c945a172dab9d07d1e802a290a4e4038226658b
+    size: 249537
+  notes: Google storage 'latest' path is mutable; the pin makes a change visible.
+- id: yunet
+  name: YuNet face detector 2023mar (OpenCV Zoo)
+  licence: MIT
+  tier: core
+  used_by: face finding, framing, skip-without-face
+  files:
+  - name: face_detection_yunet_2023mar.onnx
+    url: https://github.com/opencv/opencv_zoo/raw/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
+    sha256: 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4
+    size: 232589
+  notes: URL pinned to an opencv_zoo commit.
+- id: birefnet-portrait
+  name: BiRefNet portrait ONNX (rembg release v0.0.0, epoch 150)
+  licence: MIT
+  tier: core
+  used_by: matte, thumbnail cut-outs
+  files:
+  - name: BiRefNet-portrait-epoch_150.onnx
+    url: https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-portrait-epoch_150.onnx
+    sha256: 1ba1c8ff5a7bbfadc8d8d13fb11d7be793f91f23d9d466549e37a854f6668f99
+    size: 972666916
+  notes: rembg's -m birefnet-portrait export of ZhengPeng7/BiRefNet.
+- id: birefnet-general-lite
+  name: BiRefNet general lite (swin-tiny) ONNX (rembg release v0.0.0)
+  licence: MIT
+  tier: core
+  used_by: matte on CPU budgets
+  files:
+  - name: BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx
+    url: https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx
+    sha256: 5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333
+    size: 224005088
+  notes: rembg's -m birefnet-general-lite export.
+- id: birefnet-hr-matting
+  name: BiRefNet HR-matting ONNX (rembg release v0.0.0, epoch 135)
+  licence: MIT
+  tier: core
+  used_by: matte, highest quality (hair edges)
+  files:
+  - name: BiRefNet_HR-matting-epoch_135.onnx
+    url: https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet_HR-matting-epoch_135.onnx
+    sha256: 45b7d92ce0e2e75e1c8a564a9e84c87ac9da7f4315d2deeef3674864e809aef3
+    size: 1098928867
+  notes: rembg's -m birefnet-hr-matting export; about 1.1 GB.
+- id: video-depth-anything-small
+  name: Video Depth Anything Small (PyTorch weights)
+  licence: Apache-2.0
+  tier: core
+  used_by: bokeh depth
+  files:
+  - name: video_depth_anything_vits.pth
+    url: https://huggingface.co/depth-anything/Video-Depth-Anything-Small/resolve/256875362cff76724b920335dfb4b29dd611f66e/video_depth_anything_vits.pth
+    sha256: 13379300b739e659f076a59d52e9801bd8d38c541a7e71f73bbca4dcfb013609
+    size: 116440756
+  notes: Upstream publishes no ONNX; PyTorch only. Base and Large are CC-BY-NC-4.0 and are not registered. URL pinned to an HF commit.
+- id: depth-anything-v2-small
+  name: Depth Anything V2 Small ONNX (onnx-community export)
+  licence: Apache-2.0
+  tier: core
+  used_by: bokeh depth (per-frame fallback when torch is absent)
+  files:
+  - name: model.onnx
+    url: https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model.onnx
+    sha256: afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c
+    size: 99060839
+  notes: Per-frame, so it needs the temporal filter. URL pinned to an HF commit.

@@ -6,6 +6,7 @@
   rushes profile list|show|explain|diff|validate|new|schema
   rushes doctor                                     hardware, accelerators and installed tools
   rushes deps check|bump|docs                       component registry and update tracker
+  rushes models list|fetch|path [id]                hash-verified model weights (fetch is the only download)
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
 
@@ -263,6 +264,30 @@ def cmd_deps(args: argparse.Namespace) -> int:
     raise RushesError("usage", f"unknown deps action {args.action}")
 
 
+def cmd_models(args: argparse.Namespace) -> int:
+    from . import models  # noqa: PLC0415
+
+    if args.action == "list":
+        rows = models.listing()
+        _out(
+            args,
+            rows,
+            "\n".join(
+                f"{r['status']:<11} {r['id']:<30} {r['tier']:<7} {r['licence']:<14} {r['size'] / 1e6:>8.1f} MB" for r in rows
+            ),
+        )
+        return 0
+    if not args.id:
+        raise RushesError("usage", f"models {args.action} needs a model id", fix="rushes models list")
+    if args.action == "path":
+        p = models.model_path(args.id)
+        _out(args, {"id": args.id, "path": str(p)}, str(p))
+        return 0
+    p = models.fetch(args.id, accept_licence=args.accept_licence)
+    _out(args, {"id": args.id, "path": str(p)}, str(p))
+    return 0
+
+
 def cmd_publish(args: argparse.Namespace) -> int:
     from .artifacts import read_artifact  # noqa: PLC0415
     from .publish.youtube import PublishError, build_body, upload  # noqa: PLC0415
@@ -422,6 +447,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dir", help="docs: destination (default docs/components)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_deps)
+
+    p = sub.add_parser("models", help="model weights: list, fetch (the only network use, hash-verified), path")
+    p.add_argument("action", choices=["list", "fetch", "path"])
+    p.add_argument("id", nargs="?")
+    p.add_argument("--accept-licence", action="store_true", help="fetch: accept a non-permissive (plugin-tier) model licence")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_models)
 
     p = sub.add_parser("publish", help="upload the passed master (private by default; privacy read back)")
     p.add_argument("take")
