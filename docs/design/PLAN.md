@@ -743,6 +743,66 @@ user's own agent session (single pane of glass) through a provider-neutral `agen
 | D2 spike prototype | clickable prototype (recommended shape: local web UI from `rushes serve`, 127.0.0.1 only, wrapped in Tauri) on a real public-domain take, with the agent session inside it: live progress, draft + decision list, approve/reject, a note, partial re-run | latency from click to updated draft measured on CPU for a moved graphic, a rejected cut and a profile key change; a full in-app session (agent first pass, two rounds of visual feedback with partial re-runs, sign-off) with time per round; shell install size and memory per OS tried |
 | D3 go / no-go | written decision: shape (thin CLI client, local web UI + Tauri, or native toolkit), packaging per OS, licence check, engine work needed | decision recorded as an ADR; nothing in the UI that the CLI cannot do |
 
+### v0.3 track: creator in the driver's seat (North Star)
+
+Checked against the North Star in [DESIGN.md](DESIGN.md#north-star): the creator can shape every decision alongside the
+agent, or go fully hands-off. These items feed the D2 review screen and build on R2 decision ids, R3 feedback, R4
+partial re-runs and R5 sign-off.
+
+| Task | Deliverable | Acceptance test |
+|---|---|---|
+| A1 autonomy dial | profile key `review.autonomy` (`hands-off` / `guided` / `hands-on`), overridable per run (`rushes run --autonomy ...`) and per gate (cut, look, package); hands-off auto-approves every gate and runs to final, guided stops at cut/look/package, hands-on surfaces every decision; GUI control; the agent adapter (D1b) reads and honours it | each level stops at exactly the documented gates on the sample take; the agent tools refuse to skip a gate the dial holds |
+| A2 visible, reversible decisions | every agent or user decision is an R2-id'd entry in a decision log with author, before/after and reason; `rushes decision undo|redo|log` and matching API/GUI actions | undo then redo returns identical files; undoing one decision re-runs only its stages (R4) |
+| A3 natural-language direction | free-text direction at any point ("tighter cut in the intro", "less blur", "make the title bigger") goes through the D1b agent port and comes back as concrete decision edits (A2 entries) shown as a diff before they are applied | a fake agent turns three sample directions into valid edits; nothing is applied without confirmation unless the dial is hands-off; invalid edits are rejected with the reason |
+| A4 direct manipulation | GUI: drag cut points on the waveform, nudge caption timing, move/resize the camera card and lower third, blur/skin sliders; each change is an A2 decision with a live draft preview (R1) | each manipulation writes the same edit the CLI would; draft preview updates after a moved graphic within the D2 latency budget |
+| A5 hands-off parity | `rushes run --autonomy hands-off` runs the same quality gates and `rushes qa` as guided | the same take under hands-off and guided-with-all-approved produces identical files and qa reports |
+| A6 agent mind events | D1 event types `now`, `next` (with reason), `preparing`, `considering` (candidates, criteria, scores/evidence), `decided` (choice, why, rejected alternatives, confidence, R2 id), `waiting` (user/GPU/gate), `assumption`/`uncertain`; emitted by deterministic stages (cut, retakes, matte choice, captions) and by the D1b adapter from the agent CLI's structured stream (stated plans and summaries only, never hidden reasoning or secrets); `rushes explain <decision-id>` | events validate against the contract schema; the sample take emits a `considering` + `decided` pair for every cut decision; `explain` prints the options and reason for any id, including after a hands-off run; a secret planted in the agent stream never reaches events |
+| A7 agent panel | GUI (direction C): an always-visible Agent panel with a live Now / Up next / Preparing queue; a "Deciding between" card showing options side by side (thumbnails or audio snippets), each with "pick this instead" (writes an A2 decision); a filterable decision timeline with reasons; `uncertain` items as questions the user answers or lets the agent default; hands-off stays fully visible and just does not stop | picking an alternative writes the same edit as the CLI; the panel renders from recorded events of a finished run identically to live |
+| MV1 moves stage | `moves` stage (DESIGN 10.10b) between cut and the overlays: slow push-in toward the face track, punch-in at cuts from transcript emphasis, Ken Burns on stills/screen B-roll with a text-legibility guard; `work/moves.json`; render applies it to the base layer only, with crop + one high-quality scale at output fps (shared with T9 zoom); `moves.style` subtle/energetic/off and `moves.max_per_min`; headroom cap or qa warning; each move an R2 decision with a reason, `considering`/`decided` events, adjustable in the GUI under the autonomy dial | property tests: never off-frame, scale within the style's bounds, monotonic eased scale per move, cap per minute respected, no two consecutive punch-ins at one scale; overlays are bit-identical with moves on and off; qa jitter gate catches a `zoompan`-style stepped path; a 4K-to-1080 move reports no upscale; preview `previews/2x-moves-before-after.mp4` on the public-domain take |
+
+### v0.3 track: pro finish (editing-craft audit, 2026-12-09)
+
+An audit against broadcast and YouTube editing practice (EBU R128 / BS.1770, AES TD1008, EBU R95, the Netflix and BBC
+subtitle guides, YouTube's upload settings) found the invisible engineering at or above pro level and the editorial craft
+viewers notice mostly missing. Fixes, in the audit's ranked order:
+
+| Task | Deliverable | Acceptance test |
+|---|---|---|
+| PF1 hide jump cuts | built as one stage with MV1 (punch-in / alternate framing inside sentence groups, face-centred crop, reset at chapters) | qa gate: no two consecutive jump cuts at the same framing |
+| PF2 room tone at cuts | about 10 ms equal-power crossfades over piece handles, or a room-tone fill sampled from the take's own pauses; never digital silence at a join | no sample at a join falls below the take's room-tone floor minus a tolerance; picture timing unchanged (frame counts equal) |
+| PF3 colour-only word highlight | karaoke highlight by colour (or a box) with unchanged weight; no `\b1` | rendered line width is identical across every highlight state |
+| PF4 caption timing | cues 0.83-7 s, at least a 2-frame gap, about 17 CPS enforced as merge/split rules and checked in qa, pause split about 0.5 s, fades only on the first and last cue of a block | property tests over random word timings: every cue within bounds, gaps >= 2 frames, CPS <= limit or flagged; qa fails a planted 0.05 s cue |
+| PF5 filler and false-start trims on | merge W1; `cut.fillers` / `cut.false_starts` = `remove` in guided talking-head and vertical profiles, each trim a vetoable `trim:` decision | sample take: trims listed in the review pack; vetoing one restores it on re-run |
+| PF6 Shorts from the master | 9:16 face-centred crop of the master's windows (overlays, blur, retouch kept), eased moves between sentence groups, renormalised to -14 LUFS / -1 dBTP, platform safe zones | Short loudness within 0.5 LU of target; face box inside the crop on every frame; camoverlay/graphics present |
+| PF7 long-form loudness | YouTube long-form target -14 LUFS / -1 dBTP | sample master measures -14 +/- 0.5 LUFS, TP <= -1 dBTP |
+| PF8 music bed | duck held through speech gaps under 1.2 s; stereo bed and stereo delivery (voice centred, AAC 384 kbps) | no duck release inside a planted 0.6 s gap; delivered file has 2 channels with a stereo bed |
+| PF9 auto WB / exposure (backlog) | measured per-take white balance and face-referenced exposure (face median 60-70 IRE) as a gated pre-grade | planted colour cast is neutralised within tolerance; no change on a neutral take |
+| PF10 4:4:4 overlay compositing (backlog) | composite overlays in yuva444p/gbrap, one conversion to 4:2:0 at the end | chroma fringe metric on a red-on-white lower third below threshold |
+| PF11 delivery encoder settings (backlog) | x264 High, closed GOP of fps/2, 2 B-frames, CRF 18; VAAPI QVBR with the same GOP; stereo AAC 384 kbps | ffprobe of the master shows the profile, GOP and B-frames |
+| PF12 HDR sources (backlog) | detect HLG/PQ at ingest and tone-map to BT.709, or fail with a clear message | an HLG test clip delivers SDR-tagged, not HDR-tagged 8-bit |
+| PF13 blur depth default (backlog) | `depth/vda-small` by default when fetched (flat fallback with a log line); band composite in linear light | default run with the model present records vda-small |
+| PF14 safe-area nits (backlog) | long-form caption baseline about 0.88; graphics margin 5 %; camoverlay margin 3.5-4 %; opt-in "presence" EQ preset | layout tests at the new values |
+
+Order: PF3, PF7, PF2, PF4, PF8 first (small, parallel); PF5 with W1's merge; PF1 with MV1; PF6 after the GUI; PF9-PF14
+in the backlog in this order. Audible and visible fixes get before/after previews.
+
+### v0.3 track: soundscape (after PF2 and PF8, which it extends)
+
+| Task | Deliverable | Acceptance test |
+|---|---|---|
+| SC1 music bed | tracks from a user library folder plus a small bundled CC0 starter pack (licence file per track), chosen by mood and tempo per section (intro/body/outro from the plan); dialogue at the platform target (-14 LUFS long-form), music 18-25 dB under the voice while speaking and rising in gaps with smooth duck ballistics (PF8 hold); fades on phrase boundaries; optional beat-aligned section changes from beat detection (librosa, ISC; aubio is GPL-3 and stays out of core) | voice-to-music level difference while speaking within 18-25 dB on the sample; fades start and end in word gaps; a section change lands within one beat of a detected beat when beat alignment is on |
+| SC2 ambience bed | a continuous room-tone/ambience bed under the whole voice track at about -45 to -50 dBFS, from the take's own pauses (PF2) or a CC0 ambience, so no join ever reaches digital silence | the master's minimum short-term level never falls below the bed level minus a tolerance; bed level within range |
+| SC3 sound design | subtle whooshes and clicks on punch-ins (MV1), graphic entrances and screen transitions, from a bundled CC0 SFX pack; `sound.sfx` subtle (default) / energetic / off with a cap per minute | SFX count per minute within the cap; every SFX sits on a move, graphic or transition event; off renders bit-identical audio to no SFX |
+| SC4 licence safety | every music and SFX file's licence recorded in qa.json and the provenance; a qa gate refuses music without a licence file; AI music generation only as an opt-in plugin with its terms shown (most open music models are non-commercial) | a track without a licence file fails qa with a fix text; the bundled pack passes; the plugin is refused unless allowed |
+| SC5 reviewable sound choices | every music/SFX choice is an R2 decision with a reason, emitted as `considering` (for example three tracks: calm / upbeat / none) and `decided`; swappable and vetoable in the GUI with preview playback; autonomy dial applies; profiles: talking-head light bed, screen-tutorial very light or none, `none` always allowed | swapping a track re-runs audio and render only; `none` produces a bed-free mix; preview `previews/2x-soundscape-before-after.mp4` on the public-domain demo |
+
+### v0.3 acceptance: a real multi-file take through the web app
+
+| Task | Deliverable | Acceptance test |
+|---|---|---|
+| AC1 multi-file take end to end | a take folder with separate camera, screen and program recordings (OBS-style `cam.mkv`, `screen.mkv`, `program.mkv`, 4K camera) runs through `rushes serve` with the screen-tutorial profile: camera overlay, moves, review loop, Agent panel and autonomy dial; served on the LAN (`--host` + token) with smooth draft playback (proxies, HTTP Range) | a synthetic take of the same structure built from public-domain material (never private footage) completes in the browser end to end, and seeking in the draft player is served with HTTP 206 responses |
+| AC2 promo demo | after blur, filler cuts, moves and the pro-finish fixes land: re-render the public-domain demo, README hero clip/webp/poster, `examples/demo/` committed | the README shows the hero; the public-flip checklist's demo item is ticked |
+
 **Definition of done v0.3:** four new formats run end to end on CPU (synthetic takes in CI, public-domain takes in the
 nightly), each with a tutorial or how-to page; zoom and multicam have property tests; no new non-permissive dependency
 in core.

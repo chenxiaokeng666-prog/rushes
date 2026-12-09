@@ -39,3 +39,9 @@ from the code, a contract version separate from the package version, and per-too
 - v0.2 migrates v0.1 outputs into the envelope (the v0.1 shape stays under `data`).
 - Docs reference pages for commands are generated from the contract (Diataxis reference: austere, structured like the
   product).
+
+## Addendum (v0.3 R1, draft tier)
+- `rushes run` gained `--tier full|draft` (default `full`) and `--height`, additive flags on a stable command.
+  `rushes run --tier draft --json` returns the beta `rushes draft` envelope data (the draft record: `draft`, `video`,
+  `placeholders`, `seconds`, `cpu_seconds`), not the full tier's stage summary; the `command` field stays `run`. The
+  full tier's `data` shape is unchanged. Agents that want one shape per command call `rushes draft`.
