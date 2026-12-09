@@ -189,8 +189,9 @@ def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int, placed: 
         glow = bool(p) and p.get("style") == "halo"
         return f"{{\\an2\\pos({W // 2},{y}){blur if glow else ''}}}", "CapHalo" if glow else "Cap"
 
-    accent = (B.get("accent_color") or "#FFFFFF").lstrip("#")
-    acc_ass = f"&H00{accent[4:6]}{accent[2:4]}{accent[0:2]}&"
+    ass_c = lambda h: f"&H00{h[4:6]}{h[2:4]}{h[0:2]}&"  # noqa: E731  (ASS colours are BGR)
+    acc_ass = ass_c((B.get("accent_color") or "#FFFFFF").lstrip("#"))
+    txt_ass = ass_c((B.get("text_color") or "#FFFFFF").lstrip("#"))
     esc = lambda s: s.replace("{", "(").replace("}", ")").replace("\\", "/")
     for ci, c in enumerate(chunks):
         lines = split_lines(c, C["max_chars"], C["lines"])
@@ -210,7 +211,8 @@ def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int, placed: 
             for ln in lines:
                 seg = []
                 for x in ln:
-                    seg.append(f"{{\\1c{acc_ass}\\b1}}{esc(x[2])}{{\\1c&H00FFFFFF&\\b0}}" if k == i else esc(x[2]))
+                    # colour only, same weight: a bold active word is wider and reflows the centred line (jitter)
+                    seg.append(f"{{\\1c{acc_ass}}}{esc(x[2])}{{\\1c{txt_ass}}}" if k == i else esc(x[2]))
                     k += 1
                 parts.append(" ".join(seg))
             subs.append(pysubs2.SSAEvent(start=int(s0 * 1000), end=int(s1 * 1000), style=sty, text=pos + "\\N".join(parts)))
