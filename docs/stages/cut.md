@@ -90,7 +90,7 @@ extracts each piece and concatenates them losslessly, as for any cut. Captions l
 | Field | Meaning |
 |---|---|
 | `anchor` | `trim:<rush>:<ms0>-<ms1>`: the removed words' take time, integer milliseconds (review-pack rounding) |
-| `id` | the review pack's id: `trim:` + 7 hex digits of SHA-256 over `[rush, ms0, ms1]` |
+| `id` | the review pack's id (`rushes review-pack`, section `trims`): `trim:` + 10 hex digits of SHA-256 over the key `[rush, ms0, ms1]` (longer only on a hash clash) |
 | `reason` | `filler`, `repeat` or `false_start` |
 | `words`, `w0`, `w1`, `t0`, `t1` | the removed words and their indices and times |
 | `action`, `why` | `cut`, or `keep` with `veto`, `profile`, `min_trim`, `min_piece`, `tight` or `unaligned` |

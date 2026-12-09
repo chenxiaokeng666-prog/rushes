@@ -125,7 +125,7 @@ def test_anchor_and_id_stable():
     a = trims.anchor("main", 3.52, 3.79)
     assert a == "trim:main:3520-3790"
     i = trims.decision_id("main", 3.52, 3.79)
-    assert i.startswith("trim:") and len(i) == len("trim:") + 7
+    assert i.startswith("trim:") and len(i) == len("trim:") + 10
     assert i == trims.decision_id("main", 3.5200001, 3.79)
     assert i != trims.decision_id("main", 3.53, 3.79)
 
@@ -418,3 +418,24 @@ def test_demo_take_precision_recall():
     assert len(items) >= len(labels)  # every labelled event is a candidate
     s = trims.score([t for t in items if t["action"] == "cut"], labels)
     assert s["all"]["precision"] >= 0.9 and s["all"]["recall"] >= 0.9, s
+
+
+def test_review_pack_lists_trims_and_a_pack_id_vetoes(tmp_path):
+    """R2's pack lists every trim under its own id/rev rules; the pack id in keep_trims keeps the filler, the id
+    stays and the rev changes."""
+    from rushes.review_pack import build
+    from rushes.stages.cut import build_edl
+
+    ctx = make_ctx(tmp_path, **{"cut.fillers": "remove"})
+    build_edl(ctx)
+    p = build(ctx.outdir, take=tmp_path)
+    (e,) = p["trims"]
+    assert p["counts"]["trims"] == 1 and "work/trims.json" in p["inputs"]
+    assert e["id"] == trims.decision_id("main", 1.85, 1.90) and e["key"] == ["main", 1850, 1900]
+    assert e["ref"] == "trim:main:1850-1900" and e["action"] == "cut" and e["reason"] == "filler"
+    (tmp_path / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "keep_trims": [e["id"]]}))
+    build_edl(ctx)
+    q = build(ctx.outdir, take=tmp_path)
+    (f,) = q["trims"]
+    assert f["id"] == e["id"] and f["rev"] != e["rev"] and f["action"] == "keep" and f["why"] == "veto"
+    assert "Word-level trims" in (ctx.outdir / "work" / "draft" / "review.md").read_text()

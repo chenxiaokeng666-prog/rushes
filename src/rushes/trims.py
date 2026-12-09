@@ -6,18 +6,19 @@ words (from an energy envelope, not from the transcript's times, which mark lett
 removed spans from the cut's pieces while keeping every kept piece at least ``min_piece`` long.
 
 Every candidate is a review decision (``work/trims.json``): its anchor is take time in integer milliseconds of the words
-it removes (``trim:<rush>:<ms0>-<ms1>``) and its id follows the review pack's recipe, ``trim:<first 7 hex digits of
-sha256(canonical JSON [rush, ms0, ms1])>``. Either one in ``edits.json`` ``keep_trims`` keeps the words.
+it removes (``trim:<rush>:<ms0>-<ms1>``), which is also the review pack's key for it (``rushes review-pack``,
+``trim:<at least 10 hex digits of sha256(canonical JSON [rush, ms0, ms1])>``). Either the anchor or the pack id in
+``edits.json`` ``keep_trims`` keeps the words.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import re
 
 import numpy as np
+
+from .review_pack import decision_key, digest, ms
 
 KINDS = ("filler", "repeat", "false_start")
 
@@ -157,10 +158,9 @@ def _cand(words: list[dict], reason: str, w0: int, w1: int) -> dict:
 # --- anchors and ids ------------------------------------------------------------------------------------------------
 
 
-def ms(t: float) -> int:
-    """Seconds -> integer milliseconds with the review pack's off-centre rounding edge (frame instants at 29.97/59.94 fps
-    can land exactly on a half millisecond, where float noise could round either way)."""
-    return math.floor(t * 1000 + 0.4863)
+def key(rush: str, t0: float, t1: float) -> list:
+    """The review pack's key for a trim: rush and the removed words' span in integer ms (``review_pack.ms``)."""
+    return [rush, ms(t0), ms(t1)]
 
 
 def anchor(rush: str, t0: float, t1: float) -> str:
@@ -168,9 +168,17 @@ def anchor(rush: str, t0: float, t1: float) -> str:
 
 
 def decision_id(rush: str, t0: float, t1: float) -> str:
-    """The review pack's id for a trim: ``trim:<sha256(canonical JSON [rush, ms0, ms1])[:7]>``."""
-    blob = json.dumps([rush, ms(t0), ms(t1)], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return "trim:" + hashlib.sha256(blob.encode()).hexdigest()[:7]
+    """The review pack's id for a trim (``review_pack.decision_key``; the pack lengthens it only on a hash clash)."""
+    return decision_key("trim", key(rush, t0, t1))
+
+
+def _matches(ref: str, rush: str, t0: float, t1: float) -> bool:
+    """``ref`` names this trim: its anchor, or a review-pack id (``trim:<hex>``, any length the pack gave it, ``-N``
+    duplicate suffix ignored) whose hex is a prefix of the key's digest."""
+    if ref == anchor(rush, t0, t1):
+        return True
+    m = re.fullmatch(r"trim:([0-9a-f]{7,64})(?:-\d+)?", ref)
+    return bool(m) and digest(key(rush, t0, t1)).startswith(m.group(1))
 
 
 def annotate(found: list[dict], rush: str, *, keep: set[str] | None = None, kinds: set[str] | None = None) -> None:
@@ -184,7 +192,7 @@ def annotate(found: list[dict], rush: str, *, keep: set[str] | None = None, kind
         t["action"], t["why"] = "cut", None
         if kinds is not None and t["reason"] not in kinds:
             t["action"], t["why"] = "keep", "profile"
-        elif t["anchor"] in keep or t["id"] in keep:
+        elif any(_matches(r, rush, t["t0"], t["t1"]) for r in keep):
             t["action"], t["why"] = "keep", "veto"
 
 

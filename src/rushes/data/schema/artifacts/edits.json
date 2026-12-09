@@ -29,7 +29,7 @@
         "type": "string",
         "pattern": "^trim:"
       },
-      "description": "word-level trims to keep (veto), by anchor (trim:<rush>:<ms0>-<ms1>) or review id (trim:<7 hex>) from work/trims.json"
+      "description": "word-level trims to keep (veto), by anchor (trim:<rush>:<ms0>-<ms1>) or review-pack id (trim:<hex>) from work/trims.json"
     },
     "chapters": {
       "type": "array",
