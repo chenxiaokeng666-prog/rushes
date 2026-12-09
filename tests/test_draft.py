@@ -204,3 +204,18 @@ def test_cli_draft_and_run_tier_draft(sample_run, capsys):
     assert env2["command"] == "run" and env2["data"]["draft"] == env["data"]["draft"]
     assert main(["run", take, *args, "--tier", "draft", "--only", "cut", "--json"]) == 2
     assert json.loads(capsys.readouterr().out)["error"]["kind"] == "usage"
+
+
+@e2e
+def test_draft_failure_is_an_envelope_and_leaves_no_proxy(sample_run, capsys):
+    take, out = str(sample_run.take), str(sample_run.out)
+    args = ["--hardware", "cpu", *(a for s in SAMPLE_SET for a in ("--set", s)), "--out", out]
+    assert main(["draft", take, *args, "--json"]) == 0
+    proxy = Path(json.loads(capsys.readouterr().out)["data"]["draft"])
+    assert proxy.exists()
+    out_before = _snap(sample_run.out / "out")
+    rc = main(["draft", take, *args, "--set", 'scan.words=["Welcome"]', "--json"])  # scan finds a listed word: fails
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 1 and not env["ok"] and env["error"]["stage"] == "scan" and env["error"]["fix"]
+    assert not proxy.exists()  # no older proxy stays behind as if it were current
+    assert _snap(sample_run.out / "out") == out_before

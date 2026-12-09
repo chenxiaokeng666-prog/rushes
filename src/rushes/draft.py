@@ -302,6 +302,7 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
     cpu: dict[str, float] = {}
     c0 = cpu_seconds()
     with RunLock(ctx.outdir):
+        (dctx.outdir / VIDEO).unlink(missing_ok=True)  # a failed draft leaves no older proxy behind as if current
         t, c = time.perf_counter(), cpu_seconds()
         ok = _run(sctx, None, None, force, list(SHARED_STAGES))
         ctx.failed = sctx.failed
@@ -310,7 +311,6 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
         timings["shared"], cpu["shared"] = round(time.perf_counter() - t, 2), round(cpu_seconds() - c, 2)
         with RunLock(dctx.outdir):
             t = time.perf_counter()
-            (dctx.outdir / VIDEO).unlink(missing_ok=True)  # a failed draft leaves no older proxy behind as if current
             seed(sctx, dctx)
             if not _run(dctx, None, None, force, ["picture", "camoverlay"]):
                 _raise_failed(dctx, dctx.failed, ctx)
