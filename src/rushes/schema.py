@@ -51,6 +51,20 @@ SPEC: dict[str, dict[str, tuple]] = {
             "RUSHES_REMOTE_FAMILIES, when set, restricts further (a family must be in both).",
             {"items": {"type": S}},
         ),
+        "remote_busy": (
+            S,
+            "What a run does when the remote worker is busy (its owner is using the GPU): wait = retry until it is free, "
+            "for at most hardware.remote_wait_max seconds per run, then run on this machine with a warning; fallback = "
+            "run on this machine at once, with a warning, a notice in state.json and qa.json and a time estimate; "
+            "fail = stop the stage (engine_unavailable). Never part of a stage key.",
+            {"enum": ["wait", "fallback", "fail"]},
+        ),
+        "remote_wait_max": (
+            F,
+            "Seconds a run may wait in total for a busy remote worker (hardware.remote_busy = wait) before it falls "
+            "back to this machine.",
+            {"minimum": 0},
+        ),
     },
     "plugins": {
         "allow": (

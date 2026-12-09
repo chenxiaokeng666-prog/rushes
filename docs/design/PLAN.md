@@ -786,6 +786,16 @@ viewers notice mostly missing. Fixes, in the audit's ranked order:
 Order: PF3, PF7, PF2, PF4, PF8 first (small, parallel); PF5 with W1's merge; PF1 with MV1; PF6 after the GUI; PF9-PF14
 in the backlog in this order. Audible and visible fixes get before/after previews.
 
+### v0.3 track: soundscape (after PF2 and PF8, which it extends)
+
+| Task | Deliverable | Acceptance test |
+|---|---|---|
+| SC1 music bed | tracks from a user library folder plus a small bundled CC0 starter pack (licence file per track), chosen by mood and tempo per section (intro/body/outro from the plan); dialogue at the platform target (-14 LUFS long-form), music 18-25 dB under the voice while speaking and rising in gaps with smooth duck ballistics (PF8 hold); fades on phrase boundaries; optional beat-aligned section changes from beat detection (librosa, ISC; aubio is GPL-3 and stays out of core) | voice-to-music level difference while speaking within 18-25 dB on the sample; fades start and end in word gaps; a section change lands within one beat of a detected beat when beat alignment is on |
+| SC2 ambience bed | a continuous room-tone/ambience bed under the whole voice track at about -45 to -50 dBFS, from the take's own pauses (PF2) or a CC0 ambience, so no join ever reaches digital silence | the master's minimum short-term level never falls below the bed level minus a tolerance; bed level within range |
+| SC3 sound design | subtle whooshes and clicks on punch-ins (MV1), graphic entrances and screen transitions, from a bundled CC0 SFX pack; `sound.sfx` subtle (default) / energetic / off with a cap per minute | SFX count per minute within the cap; every SFX sits on a move, graphic or transition event; off renders bit-identical audio to no SFX |
+| SC4 licence safety | every music and SFX file's licence recorded in qa.json and the provenance; a qa gate refuses music without a licence file; AI music generation only as an opt-in plugin with its terms shown (most open music models are non-commercial) | a track without a licence file fails qa with a fix text; the bundled pack passes; the plugin is refused unless allowed |
+| SC5 reviewable sound choices | every music/SFX choice is an R2 decision with a reason, emitted as `considering` (for example three tracks: calm / upbeat / none) and `decided`; swappable and vetoable in the GUI with preview playback; autonomy dial applies; profiles: talking-head light bed, screen-tutorial very light or none, `none` always allowed | swapping a track re-runs audio and render only; `none` produces a bed-free mix; preview `previews/2x-soundscape-before-after.mp4` on the public-domain demo |
+
 ### v0.3 acceptance: a real multi-file take through the web app
 
 | Task | Deliverable | Acceptance test |

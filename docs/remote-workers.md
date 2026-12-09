@@ -60,12 +60,69 @@ rushes run ./take
 `hardware.accel = "cpu"` keeps everything local. `hardware.accel = "cuda"` (or another model backend) uses the worker
 only when it offers that backend.
 
-Two profile keys control the worker per profile; the URL and the token stay in the environment, never in a profile:
+Four profile keys control the worker per profile; the URL and the token stay in the environment, never in a profile:
 
 | Key | Default | Meaning |
 |---|---|---|
 | `hardware.remote` | `"auto"` | `auto` uses the worker when `RUSHES_REMOTE_URL` is set. `off` keeps every engine on this machine, even with the variable set. |
 | `hardware.remote_families` | `[]` | Families the worker may run, e.g. `["matte"]`. Empty = every family with a GPU backend. With `RUSHES_REMOTE_FAMILIES` also set, a family must be in both. |
+| `hardware.remote_busy` | `"wait"` | What a run does when the worker is busy: `wait`, `fallback` or `fail` (see below). |
+| `hardware.remote_wait_max` | `1800` | Seconds a run may wait in total for a busy worker before it falls back. |
+
+### When the worker is busy
+
+A worker is busy when its `--busy-cmd` refuses a job, or when a GPU gate in front of it answers HTTP 503 or 429 with
+a `Retry-After` header, a `retry_after` field or an error that names "busy" (for example `{"error": "pc_busy",
+"reason": "...", "retry_after": 300}`). A gate may also refuse the health check while busy. A busy worker is up, so
+the wake command is not run. `hardware.remote_busy` decides what happens:
+
+- `wait` (the default) tries again until the worker is free, for at most `hardware.remote_wait_max` seconds in total
+  per run. Each try sends `X-GPU-Wait: <seconds left>`, so a gate that supports the header queues the request until
+  the GPU is free. A worker that answers busy at once is asked again after its `retry_after` (or after 60 s). Every
+  wait is a progress event ("waiting for the remote worker (busy: ...); retry in 300 s, up to 1500 s more"). When the
+  time is up, the run falls back as with `fallback`, and later stages of the same run do not wait again.
+- `fallback` runs on this machine at once, but loudly:
+  - a `WARNING` line in the log;
+  - a progress event;
+  - a `remote_busy` entry under the stage's `notices` in `state.json`, which qa repeats in `qa.json` (`notices` and
+    `info.engine_notices`). The entry has the reason, the seconds waited, the frames and an estimate of the local
+    time at the engine's DESIGN 13 budget, for example "about 2.5 min". It is a budget: a real CPU can be much slower.
+- `fail` stops the stage with `engine_unavailable`, a "remote worker busy" message and the fix. Nothing runs on this
+  machine.
+
+Why `wait` is the default: a worker is configured because the GPU is wanted, and a busy GPU is usually free again soon.
+Without a wait, a heavy engine such as BiRefNet silently becomes hours of CPU work that holds the machine. With a
+bounded wait, an unattended run still finishes.
+
+A few details:
+
+- **Queue time counts.** When a gate holds a request in its queue (`X-GPU-Wait`), the time until it answers counts
+  against `hardware.remote_wait_max`. Rushes measures it as the time to the answer's headers, because no answer says it
+  was queued. Later tries send only the seconds still left.
+- **No estimate at selection.** When the worker is already busy at the health check (the engine is chosen without it),
+  the notice has no frame count and no time estimate. The stage has not built a request yet.
+- **Only Ctrl-C stops a wait.** A wait can only be interrupted with Ctrl-C; the run then stops like any interrupted
+  run, and finished stages stay cached.
+
+The policy is never part of a stage key. It changes when and where a result is made, not the result (the backend class
+is in the key already). Changing it never re-runs a finished stage. A busy worker never changes a key either:
+
+- Computing a key asks the worker's health once and never waits or fails.
+- When the worker answers busy, its last health answer stands in for it. That answer is kept in the user cache
+  folder, under `remote-health/`, one small file per worker URL, holding the engines, versions, machine label and GPU
+  memory, never the token.
+- So a finished GPU stage stays a cache hit while the worker is busy. This holds under every policy, including
+  `model = "auto"`, which resolves against the worker's GPU memory.
+- The kept file is private to the user (mode 0600). Rushes ignores it once it is more than 30 days old, or when it is
+  not a well-formed answer.
+- With no answer kept yet (a fresh cache folder), the busy worker still counts as a GPU backend in the key. An engine
+  with `model = "auto"` can then still miss: without the worker's GPU memory, `auto` resolves as for an unknown GPU,
+  which gives a different model and so a different key. The stage then runs and follows `hardware.remote_busy`
+  loudly (it waits, or falls back with a notice, or fails).
+- A kept answer can be stale. Suppose the worker's GPU was swapped while it was busy. Until the worker answers again,
+  keys still see the old GPU: they stay the same as before (consistent, even if the model they name no longer fits),
+  and a stage that runs meanwhile follows the policy loudly. The first health answer after that brings the keys up
+  to date.
 
 ## Worker options
 
