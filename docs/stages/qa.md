@@ -85,7 +85,7 @@ Alternatives:
 ## Inputs and outputs
 
 - Input: `out/master.mp4`, `work/edl.json`, `work/scan.json`, `work/captions.json`, `work/words_out.json`.
-- `out/qa.json`: `pass`, per-gate results, `failed`, `warned`, `notices`, and details (resolution, durations, loudness figures, black runs, long pauses, caption lint notes, overlay collisions, VMAF or why it was not measured). `audio_offset` is measured after the intro when one is joined (`master.json` `intro_frames`).
+- `out/qa.json`: `pass`, per-gate results, `failed`, `warned`, `notices`, and details (resolution, durations, loudness figures, black runs, long pauses, caption lint notes, overlay collisions, VMAF or why it was not measured). `audio_offset` is measured after the intro when one is joined (`master.json` `intro_frames`); `info.audio_offset_ms.bumpers` then says the intro and outro audio themselves are not checked, and a master joined by a render that did not record `intro_frames` is not measured and gets a notice (`audio_offset: not checked (...)`).
 - `out/qa.json` `engines`: one row per stage that ran and engine or external program it used: `stage`, `engine`, `family`, `backend` (for example `cpu`, `remote:cuda`, `encoder libx264`), `version`, `licence`, `isolation` (`inproc`, `subprocess`, `program`). Port engines (matte, face, depth, graphics) come from what `ctx.engines` recorded; external programs and ASR/cut engines get their licence from the component registry. Disabled stages list nothing.
 - `out/qa.json` `plugins`: every out-of-process plugin engine used (opted in through `plugins.allow`) with its licence and terms.
 - `out/contact.jpg`: contact sheet, one frame every few seconds.

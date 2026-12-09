@@ -145,23 +145,37 @@ def audio_offset_skip(master_json: dict, fps: float) -> float | str:
     return int(master_json["intro_frames"]) / float(fps)
 
 
+def audio_offset_check(r: QARun, wav: Path) -> None:
+    """The ``audio_offset`` gate on the delivered audio ``wav`` against the spliced source voice. With an intro/outro
+    joined it is measured after the intro, and ``info`` says the bumpers' own audio is not checked; when it cannot be
+    measured with bumpers (a render that did not record ``intro_frames``) qa lists a notice instead of skipping
+    silently."""
+    voice = r.ctx.w("voice_edit.wav")
+    skip = audio_offset_skip(r.master_json, r.fps)
+    if not voice.exists():
+        r.info["audio_offset_ms"] = "not checked (no spliced voice)"
+    elif isinstance(skip, str):
+        r.info["audio_offset_ms"] = skip
+        r.notices.append(f"audio_offset: {skip}")
+    else:
+        # the spliced source audio is in sync with the picture by construction: the delivered audio must line up with it
+        off = audio_offset_ms(voice, wav, skip_s=skip)
+        tol = min(float(r.Q["av_sync_ms"]), 500.0 / r.fps)
+        r.info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1), "after_intro_s": round(skip, 3)}
+        if r.master_json.get("bumper_frames"):
+            r.info["audio_offset_ms"]["bumpers"] = (
+                "measured on the edit after the intro; the intro and outro audio themselves are not checked"
+            )
+        r.gates["audio_offset"] = off is not None and abs(off) <= tol
+
+
 def sound_gates(r: QARun) -> None:
     ctx, Q = r.ctx, r.Q
     wav = ctx.w("qa_audio.wav")
     run(["ffmpeg", "-v", "error", "-y", "-i", r.master, "-map", "0:a:0", "-c:a", "pcm_f32le", wav])
     ow = r.words_out
     m = measure(wav, [(w[0], w[1]) for w in ow] or None)
-    skip = audio_offset_skip(r.master_json, r.fps)
-    if not ctx.w("voice_edit.wav").exists():
-        r.info["audio_offset_ms"] = "not checked (no spliced voice)"
-    elif isinstance(skip, str):
-        r.info["audio_offset_ms"] = skip
-    else:
-        # the spliced source audio is in sync with the picture by construction: the delivered audio must line up with it
-        off = audio_offset_ms(ctx.w("voice_edit.wav"), wav, skip_s=skip)
-        tol = min(float(Q["av_sync_ms"]), 500.0 / r.fps)
-        r.info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1), "after_intro_s": round(skip, 3)}
-        r.gates["audio_offset"] = off is not None and abs(off) <= tol
+    audio_offset_check(r, wav)
     wav.unlink()
     target = float(ctx.p("audio.target_lufs"))
     r.info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {

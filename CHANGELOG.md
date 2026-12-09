@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- QA: with an intro/outro joined, `info.audio_offset_ms.bumpers` states that the bumpers' own audio is not checked, and an `audio_offset` that cannot be measured with bumpers (no `intro_frames` recorded) is a notice instead of a silent skip (`qa.audio_offset_check`).
 - Thumbnails: the `thumbnails/playwright` stub (registered, always unavailable) is removed; the stage page says why Playwright is not an engine. NOTICE lists the bundled Inter fonts (OFL-1.1) under `src/rushes/data/fonts/`; the matting benchmark page drops a possessive about the worker machine.
 - Streaming ffmpeg pipes (bokeh's plane decoder and encoder, camoverlay's screen decoder and clip encoder, matte's alpha reader and writer, the face decoder, the fake graphics encoder) send stderr to a temporary file instead of a pipe (`rushes.ffpipe.Pipe`), so a chatty stderr can never stall the stream; its tail is still in the error on failure. A test keeps those modules free of piped stderr on streaming `Popen`s.
 - Bokeh: the log for a matte of the camera rush no longer claims the camera overlay blurs its own background (it does not); the skin and bokeh stage pages state that in screen plus camera takes neither touches the camera picture.

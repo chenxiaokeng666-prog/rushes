@@ -190,6 +190,35 @@ def test_audio_offset_is_measured_after_an_intro(tmp_path):
     assert isinstance(audio_offset_skip({"bumper_frames": 45}, 30.0), str)
 
 
+def test_audio_offset_with_bumpers_is_stated_in_qa(ctx_factory, tmp_path):
+    """With an intro/outro joined, audio_offset is measured after the intro and qa info says the bumpers' own audio is
+    not checked; a master that cannot be measured (no intro_frames recorded) gives a notice, not a silent skip."""
+    from rushes.stages import qa
+
+    sr = 16000
+    voice, intro = _tone_bursts(sr, 4.0, 1), _tone_bursts(sr, 1.5, 2)
+    ctx = ctx_factory()
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    sf.write(ctx.w("voice_edit.wav"), voice, sr)
+    wav = tmp_path / "master.wav"
+    sf.write(wav, np.concatenate([intro, voice]), sr)
+    edl = {"fps": 30.0, "out_fps": 30.0}
+
+    def run(master_json):
+        r = qa.QARun(ctx=ctx, Q={"av_sync_ms": 40.0}, master=Path("unused.mp4"), probe={})
+        r._arts |= {"out/master.json": master_json, "work/edl.json": edl}
+        qa.audio_offset_check(r, wav)
+        return r
+
+    r = run({"bumper_frames": 45, "intro_frames": 45})
+    assert r.gates["audio_offset"] is True and r.notices == []
+    assert r.info["audio_offset_ms"]["after_intro_s"] == 1.5 and "not checked" in r.info["audio_offset_ms"]["bumpers"]
+    r = run({"bumper_frames": 45})
+    assert "audio_offset" not in r.gates and r.notices and r.notices[0].startswith("audio_offset: not checked")
+    r = run({"bumper_frames": 0})
+    assert "bumpers" not in r.info["audio_offset_ms"] and r.notices == []
+
+
 # ------------------------------------------------------------------------------------------------ engines and licences
 
 
