@@ -65,6 +65,22 @@ def _need(p: Path, what: str, fix: str) -> Path:
     return p
 
 
+def _source(root: Path, run: Path, source: str) -> Path:
+    """The take's video: the EDL's source when it lies under the root, else the file of that name in the run's take
+    folder (<take>/_rushes/<profile>: a take folder that was moved or copied). Never a file outside the root."""
+    take = run.parent.parent
+    for cand in (source, str(take / Path(source).name)):
+        if not cand:
+            continue
+        try:
+            p = confine(root, str(Path(cand).resolve().relative_to(Path(root).resolve())))
+        except (ValueError, Refused):
+            continue
+        if p.is_file():
+            return p
+    raise NotThere("the take's source video is not under the serve root", "serve the folder that holds the take")
+
+
 def before_after(root: Path, run: Path, stage: str, at: float, view: str, height: int, rerun: str) -> bytes:
     """PNG of the source frame (before) and ``stage``'s picture (after) at output time ``at``; ``view`` side / before /
     after. ``rerun`` is the command that makes the run's files (for fixes)."""
@@ -73,10 +89,7 @@ def before_after(root: Path, run: Path, stage: str, at: float, view: str, height
     edl_p = _need(run / "work" / "edl.json", "edit (work/edl.json)", f"{rerun} --to cut")
     edl = jload(edl_p)
     k, piece = piece_at(edl, at)
-    try:
-        src = confine(root, str(Path(edl["source"]).resolve().relative_to(root.resolve())))
-    except (ValueError, Refused):
-        raise NotThere("the take's source is outside the serve root", "serve the folder that holds the take") from None
+    src = _source(root, run, str(edl.get("source") or ""))
     t_src = piece["src0"] + (at - piece["out0"])
     fps = float(edl.get("out_fps") or edl.get("fps") or 30)
     if stage == "render":
