@@ -1002,26 +1002,31 @@ documentation-and-adrs drift check (last commit touching a stage module vs its d
 
 Only decisions that change what gets built and that the evidence cannot settle. Each has a recommendation.
 
-1. **Name collision.** An actively maintained MIT npm package named `rushes` (a local review desk for agent-made video,
+1. **Name collision.** *Resolved 2026-12-09: keep the name **Rushes**; the GitHub description includes "video
+   pipeline"; a basic trademark search happens before the v1.0 launch, not before the quiet public flip.* An actively maintained MIT npm package named `rushes` (a local review desk for agent-made video,
    with an MCP server) and two small GitHub projects named Rushes do agent video editing; PyPI `rushes` is free; no
    trademark search was done. *Recommendation:* keep **Rushes** for the project and the PyPI package (different
    ecosystem, different job: editing vs reviewing), add "video pipeline" to the GitHub description for search, and
    run a basic trademark search before the public launch. Alternative: rename now, before any public link exists.
-2. **When to flip the repository public, and when to launch.** *Recommendation:* flip public quietly when v0.2 is
+2. **When to flip the repository public, and when to launch.** *Resolved 2026-12-09: flip public quietly at v0.2,
+   once v0.2 is tagged and the demo clip is in the README; no announcement; Show HN at v1.0. A final scrub of the tree
+   and the whole history (no author references, no secrets) runs before the flip.* *Recommendation was:* flip public quietly when v0.2 is
    done (issues and early users start), announce with Show HN at v1.0 on a weekday between 12:00 and 17:00 UTC, with
    one secondary channel. Alternative: stay private until v1.0.
 3. **Demo footage with a person.** *Resolved 2026-12-09: public-domain/CC footage, never the author.* The demo uses a
    raw, uncut answer from a NASA public-domain interview plus a NASA visualization as screen b-roll; no name, title or
    logo of the speaker in Rushes graphics, and a "NASA does not endorse Rushes" credit line. Sources, licence evidence,
    rejected candidates and the storyboard: `docs/design/demo-plan.md`.
-4. **Ship the non-commercial matting plugin wrapper from this repository?** The wrapper code would be Apache-2.0; the
+4. **Ship the non-commercial matting plugin wrapper from this repository?** *Resolved 2026-12-09: yes, as
+   recommended: a separate opt-in package in `plugins/rushes-matanyone2/`, never a dependency of `rushes`, with the
+   licence terms printed on install and in every qa.json that used it (PLAN.md Task V13).* The wrapper code would be Apache-2.0; the
    model it drives is not. *Recommendation:* yes, as a separately installed package in `plugins/rushes-matanyone2/`,
    never a dependency of `rushes`, with the licence terms printed on install and in every qa.json that used it.
    Alternative: document the protocol and leave plugins to third parties.
-5. **PyPI ownership.** Trusted publishing needs a PyPI account that owns the `rushes` project (with 2FA), created and
+5. **PyPI ownership.** *Open: needs the maintainer (account creation).* Trusted publishing needs a PyPI account that owns the `rushes` project (with 2FA), created and
    held by the maintainer. *Recommendation:* the maintainer's own PyPI account, project created at the first release,
    trusted publisher bound to the repository's release workflow.
-6. **A test channel for publishing integration tests.** Safe-zone checks and an end-to-end private upload need a
+6. **A test channel for publishing integration tests.** *Open: needs the maintainer (account creation).* Safe-zone checks and an end-to-end private upload need a
    throwaway YouTube channel and OAuth client owned by the maintainer. *Recommendation:* create one dedicated test
    channel; uploads stay private and are deleted by the test.
 

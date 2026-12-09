@@ -645,11 +645,11 @@ helper refuses an input with a detected face).
 
 - [ ] Steps as standard. Commit: `feat(qa): picture, overlay and audio gates; review pack for agents`.
 
-#### Task V13: non-commercial matting plugin package (gated on open decision 4)
+#### Task V13: non-commercial matting plugin package (decision 4 resolved: ship)
 
-**Blocked (2026-12-09):** open decision 4 (DESIGN.md section 18) is not decided. V13 is skipped in the v0.2 run;
-the matting benchmark lists matanyone2 as "not run". Unblock: the maintainer decides decision 4, then this task runs
-as written.
+**Unblocked (2026-12-09):** decision 4 resolved (ship the wrapper as a separate opt-in package, never a dependency,
+licence printed on install and in every qa.json that used it). Runs as written: model mocked in tests, one real run on
+a GPU for the matting benchmark row.
 
 **Files:** create `plugins/rushes-matanyone2/` (own `pyproject.toml`, Apache-2.0 wrapper code, README with the model's
 licence terms, `rushes-engine-matanyone2` entry point implementing the subprocess protocol: SAM 3 first-frame mask or a
@@ -676,6 +676,19 @@ caching), `CHANGELOG.md` (`[0.2.0]`), `pyproject.toml` (version, extras `matte`,
 - [ ] Steps as standard. Commit: `release: 0.2.0`.
 
 ---
+
+### Public flip at v0.2 (decision 2, resolved 2026-12-09)
+
+Quiet: no announcement (Show HN at v1.0). Preconditions, in order:
+
+1. `v0.2.0` tagged; the demo clip embedded in the README.
+2. `scripts/scrub_check.sh --history` passes: no author references or secrets in any blob or commit message of any
+   commit, only noreply commit emails; gitleaks over the full history passes in CI.
+3. The maintainer runs a final manual scrub, then flips visibility.
+4. GitHub description includes "video pipeline" (decision 1), for example "Rushes: an open, agent-first video
+   pipeline that turns raw takes into finished videos". Topics: video-editing, ffmpeg, video-pipeline, agents.
+
+The trademark search (decision 1) happens before the v1.0 launch, not before this flip.
 
 ## Milestone v0.3: formats
 

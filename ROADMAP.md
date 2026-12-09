@@ -33,6 +33,11 @@ the component registry is next.
   leading shape; the engine stays headless and the CLI can do everything the UI does. Design note:
   [docs/design/desktop-app.md](docs/design/desktop-app.md).
 
+## Needs the maintainer
+
+- PyPI account owning `rushes` with 2FA and a trusted publisher (open decision 5): needed before the first PyPI release.
+- A dedicated test YouTube channel and OAuth client for publishing integration tests (open decision 6): needed for v0.4.
+
 ## Later
 
 - podcast: diarization (pyannote) and a speaker-driven camera switcher.
