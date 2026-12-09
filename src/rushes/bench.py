@@ -263,9 +263,14 @@ def bench(
             _budget(row)
             rows.append(row)
             log(f"bench: {m.id} on {b}: {row['status']} {row.get('fps')} fps, rss {row.get('peak_rss_gb')} GB")
-    res_doc = {"stage": stage, "clip": info, "machine": _machine(), "rows": rows}
-    (out / f"bench-{stage}.json").write_text(json.dumps(res_doc, indent=2))
-    return res_doc
+            _write(out, stage, info, rows)  # partial result after every row: a stopped run loses nothing
+    return _write(out, stage, info, rows)
+
+
+def _write(out: Path, stage: str, info: dict, rows: list[dict]) -> dict:
+    doc = {"stage": stage, "clip": info, "machine": _machine(), "rows": list(rows)}
+    (out / f"bench-{stage}.json").write_text(json.dumps(doc, indent=2))
+    return doc
 
 
 def _machine() -> dict[str, Any]:

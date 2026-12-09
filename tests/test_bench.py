@@ -89,3 +89,24 @@ def test_halo_score_grows_with_background_in_the_edge_band():
     assert good is not None and bad is not None
     assert good < 0.1 and bad > 3 * good and 0 <= bad <= 1
     assert halo_score(np.ones((h, w), np.float32), luma) is None  # no edge: no score
+
+
+@ffmpeg_only
+def test_bench_writes_partial_json_after_each_engine(clip, fakes, tmp_path, monkeypatch):
+    """A stopped run keeps the finished rows: after engine one the JSON file already exists with that row."""
+    import rushes.bench as b
+
+    fakes("disc", "matte/fake-one")
+    fakes("disc", "matte/fake-two")
+    out = tmp_path / "bench"
+    seen: list[list[str]] = []
+    real = b.measure
+
+    def spy(*a, **k):
+        f = out / "bench-matte.json"
+        seen.append([r["engine"] for r in json.loads(f.read_text())["rows"]] if f.exists() else [])
+        return real(*a, **k)
+
+    monkeypatch.setattr(b, "measure", spy)
+    b.bench("matte", ["matte/fake-one", "matte/fake-two"], clip, out)
+    assert seen == [[], ["matte/fake-one"]]
