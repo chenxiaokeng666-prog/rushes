@@ -1315,6 +1315,30 @@
     }
    }
   },
+  "depth": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "engine": {
+     "type": "string",
+     "description": "depth engine id, or auto (the first allowed engine whose backend probe passes)."
+    },
+    "params": {
+     "type": "object",
+     "description": "Engine parameters for the depth family; each engine reads the keys it declares (plugin engines may add keys; the selected engine's own schema checks them at run time).",
+     "properties": {
+      "vda_short_side": {
+       "type": "integer",
+       "minimum": 140,
+       "maximum": 518,
+       "multipleOf": 14,
+       "default": 280,
+       "description": "depth/vda-small: the short side of the frames the model sees, px (a multiple of 14; 280 is its native CPU size, 504x280 for 16:9). The long side follows the aspect ratio, capped at 504x280 pixels' worth."
+      }
+     }
+    }
+   }
+  },
   "face": {
    "type": "object",
    "additionalProperties": false,
@@ -1340,30 +1364,6 @@
        "maximum": 1,
        "default": 0.3,
        "description": "Overlap (IoU) above which two detections count as the same face."
-      }
-     }
-    }
-   }
-  },
-  "depth": {
-   "type": "object",
-   "additionalProperties": false,
-   "properties": {
-    "engine": {
-     "type": "string",
-     "description": "depth engine id, or auto (the first allowed engine whose backend probe passes)."
-    },
-    "params": {
-     "type": "object",
-     "description": "Engine parameters for the depth family; each engine reads the keys it declares (plugin engines may add keys; the selected engine's own schema checks them at run time).",
-     "properties": {
-      "vda_short_side": {
-       "type": "integer",
-       "minimum": 140,
-       "maximum": 518,
-       "multipleOf": 14,
-       "default": 280,
-       "description": "depth/vda-small: the short side of the frames the model sees, px (a multiple of 14; 280 is its native CPU size, 504x280 for 16:9). The long side follows the aspect ratio, capped at 504x280 pixels' worth."
       }
      }
     }

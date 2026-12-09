@@ -640,11 +640,12 @@ def _prop(t: tuple) -> dict[str, Any]:
 
 
 def _ports(ports: list[Port] | None) -> list[Port]:
-    if ports is not None:
-        return ports
-    from .engines import builtin_ports  # noqa: PLC0415
+    """Ports in family order, so generated files never depend on the order modules or tests registered them."""
+    if ports is None:
+        from .engines import builtin_ports  # noqa: PLC0415
 
-    return builtin_ports()
+        ports = builtin_ports()
+    return sorted(ports, key=lambda p: p.family)
 
 
 # A section Rushes does not know is a plugin engine family: it may hold only `engine` and `params` (checked against

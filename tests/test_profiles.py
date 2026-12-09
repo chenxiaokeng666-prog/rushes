@@ -102,3 +102,16 @@ def test_cache_subset_only_read_keys():
     b = P.load("talking-head", overrides=["captions.max_chars=20"])
     assert a.subset(["cut"]) == b.subset(["cut"])
     assert a.subset(["captions"]) != b.subset(["captions"])
+
+
+def test_reference_doc_independent_of_port_registration_order():
+    # A fixture that swaps a port re-inserts it at the end of PORTS; the generated reference must not change.
+    from rushes.engines import PORTS, builtin_ports
+    from rushes.schema import json_schema
+
+    builtin_ports()
+    before, schema_before = reference_markdown(), json_schema()
+    real = PORTS.pop("matte")
+    PORTS["matte"] = real
+    assert reference_markdown() == before
+    assert list(json_schema()["properties"]) == list(schema_before["properties"])

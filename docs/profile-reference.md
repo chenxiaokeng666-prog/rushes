@@ -330,6 +330,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `timeout` | integer | 1.. | Request timeout in seconds. |
 | `max_tokens` | integer | 64.. | Maximum tokens per reply. |
 
+## [depth.params]
+
+| Key | Type | What it does |
+|---|---|---|
+| `vda_short_side` | integer | depth/vda-small: the short side of the frames the model sees, px (a multiple of 14; 280 is its native CPU size, 504x280 for 16:9). The long side follows the aspect ratio, capped at 504x280 pixels' worth. |
+
 ## [face.params]
 
 | Key | Type | What it does |
@@ -344,12 +350,6 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `model` | string | BiRefNet model: auto (CPU or a GPU with under 10 GB of memory -> general-lite; 10 GB or more -> portrait; 24 GB or more -> hr-matting), or one named explicitly (always wins): hr-matting (2048 px input, best hair), portrait (1024 px) or general-lite (1024 px, fastest). Fetch it first: rushes models fetch birefnet-<model>. |
 | `temporal` | number | Strength of the motion-adaptive temporal alpha filter: 0 = per-frame mattes, 1 = strongest smoothing on still pixels (moving pixels always follow the new frame). |
 | `mediapipe_model` | string | matte/mediapipe segmenter: multiclass (hair is its own class; person = 1 - background) or selfie (smaller, single class). |
-
-## [depth.params]
-
-| Key | Type | What it does |
-|---|---|---|
-| `vda_short_side` | integer | depth/vda-small: the short side of the frames the model sees, px (a multiple of 14; 280 is its native CPU size, 504x280 for 16:9). The long side follows the aspect ratio, capped at 504x280 pixels' worth. |
 
 ## brand.toml `[brand]`
 
