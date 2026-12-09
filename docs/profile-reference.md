@@ -284,6 +284,9 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `height` | integer | 64.. | Thumbnail height. |
 | `text` | string |  | Text on the thumbnail: a fixed string, "auto" (from the package stage) or "" for none. |
 | `max_words` | integer | 0.. | Scorecard: maximum words of text. |
+| `templates` | array |  | Thumbnail templates, one per candidate in turn (<kind>/<style>; built-in: thumbnail/split, thumbnail/text-behind, thumbnail/screen-callout). |
+| `face_range` | array |  | Scorecard: face height as a share of the thumbnail height, [min, max], when a face is shown. |
+| `min_contrast` | number | 1..21 | Scorecard: minimum WCAG contrast of the text against the pixels behind its glyphs. |
 
 ## [shorts]
 

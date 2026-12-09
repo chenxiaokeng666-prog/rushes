@@ -1134,6 +1134,35 @@
      "type": "integer",
      "description": "Scorecard: maximum words of text.",
      "minimum": 0
+    },
+    "templates": {
+     "type": "array",
+     "description": "Thumbnail templates, one per candidate in turn (<kind>/<style>; built-in: thumbnail/split, thumbnail/text-behind, thumbnail/screen-callout).",
+     "items": {
+      "type": "string"
+     },
+     "minItems": 1
+    },
+    "face_range": {
+     "type": "array",
+     "description": "Scorecard: face height as a share of the thumbnail height, [min, max], when a face is shown.",
+     "items": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+     },
+     "minItems": 2,
+     "maxItems": 2
+    },
+    "min_contrast": {
+     "type": "number",
+     "description": "Scorecard: minimum WCAG contrast of the text against the pixels behind its glyphs.",
+     "minimum": 1,
+     "maximum": 21
+    },
+    "engine": {
+     "type": "string",
+     "description": "thumbnails engine id, or auto (the first allowed engine whose backend probe passes)."
     }
    }
   },

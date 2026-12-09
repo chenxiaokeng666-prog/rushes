@@ -1,0 +1,47 @@
+{
+  "name": "thumbnail/split",
+  "kind": "thumbnail",
+  "licence": "Apache-2.0",
+  "description": "The real frame with the speaker on one side, the headline on a dark scrim on the other.",
+  "params": {
+    "headline": {
+      "type": "string",
+      "default": "Placeholder headline",
+      "maxLength": 60,
+      "description": "The thumbnail's words (at most thumbnails.max_words are used)."
+    }
+  },
+  "size": {
+    "w": 1280,
+    "h": 720
+  },
+  "layout": {
+    "face": {
+      "cx": 0.72,
+      "cy": 0.46,
+      "h": 0.42
+    },
+    "text": {
+      "x": 0.05,
+      "y": 0.1,
+      "w": 0.43,
+      "h": 0.66,
+      "max_size": 0.17,
+      "lines": 3,
+      "align": "left",
+      "valign": "center"
+    },
+    "panel": {
+      "side": "left",
+      "from": 0.36,
+      "to": 0.66
+    },
+    "depth": "flat"
+  },
+  "colors": {
+    "text": "#ffffff",
+    "accent": "#d9dde3",
+    "surface": "#0b0d10e0",
+    "stroke": "#0b0d10"
+  }
+}

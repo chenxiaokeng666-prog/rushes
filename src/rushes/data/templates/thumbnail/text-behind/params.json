@@ -1,0 +1,48 @@
+{
+  "name": "thumbnail/text-behind",
+  "kind": "thumbnail",
+  "licence": "Apache-2.0",
+  "description": "A large headline across the top with the speaker's head in front of it (text behind the subject).",
+  "params": {
+    "headline": {
+      "type": "string",
+      "default": "Placeholder headline",
+      "maxLength": 60,
+      "description": "The thumbnail's words (at most thumbnails.max_words are used)."
+    }
+  },
+  "size": {
+    "w": 1280,
+    "h": 720
+  },
+  "layout": {
+    "face": {
+      "cx": 0.5,
+      "cy": 0.62,
+      "h": 0.4
+    },
+    "text": {
+      "x": 0.04,
+      "y": 0.04,
+      "w": 0.92,
+      "h": 0.4,
+      "max_size": 0.24,
+      "lines": 2,
+      "align": "center",
+      "valign": "top"
+    },
+    "panel": {
+      "side": "top",
+      "from": 0.1,
+      "to": 0.55
+    },
+    "depth": "behind",
+    "tuck": 0.35
+  },
+  "colors": {
+    "text": "#ffffff",
+    "accent": "#d9dde3",
+    "surface": "#0b0d10e0",
+    "stroke": "#0b0d10"
+  }
+}

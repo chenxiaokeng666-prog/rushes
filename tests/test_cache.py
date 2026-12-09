@@ -294,12 +294,13 @@ def test_stage_rewriting_its_own_input_stays_cached(ctx_factory):
     assert ran == ["s"]
 
 
-def test_edits_file_is_a_declared_input():
-    from rushes.pipeline import TAKE_EDITS, load_stages
+def test_edits_file_is_a_declared_input(ctx_factory):
+    from rushes.pipeline import load_stages
 
     st_ = load_stages()
+    ctx = ctx_factory()
     for name in ("plan", "cut", "scan", "thumbnails", "shorts"):
-        assert TAKE_EDITS in st_[name].inputs, name
+        assert ctx.take / "edits.json" in st_[name].input_paths(ctx), name
 
 
 def test_render_keyed_on_edits_file(ctx_factory):

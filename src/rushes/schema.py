@@ -543,6 +543,22 @@ SPEC: dict[str, dict[str, tuple]] = {
         "height": (I, "Thumbnail height.", {"minimum": 64}),
         "text": (S, 'Text on the thumbnail: a fixed string, "auto" (from the package stage) or "" for none.', {}),
         "max_words": (I, "Scorecard: maximum words of text.", {"minimum": 0}),
+        "templates": (
+            L,
+            "Thumbnail templates, one per candidate in turn (<kind>/<style>; built-in: thumbnail/split, "
+            "thumbnail/text-behind, thumbnail/screen-callout).",
+            {"items": {"type": S}, "minItems": 1},
+        ),
+        "face_range": (
+            L,
+            "Scorecard: face height as a share of the thumbnail height, [min, max], when a face is shown.",
+            {"items": {"type": F, "minimum": 0, "maximum": 1}, "minItems": 2, "maxItems": 2},
+        ),
+        "min_contrast": (
+            F,
+            "Scorecard: minimum WCAG contrast of the text against the pixels behind its glyphs.",
+            {"minimum": 1, "maximum": 21},
+        ),
     },
     "shorts": {
         "count": (I, "How many vertical clips to cut from the master (0 = none).", {"minimum": 0, "maximum": 10}),
