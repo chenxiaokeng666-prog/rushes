@@ -23,6 +23,14 @@
         "type": "integer"
       }
     },
+    "keep_trims": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^trim:"
+      },
+      "description": "word-level trims to keep (veto), by anchor (trim:<rush>:<ms0>-<ms1>) or review id (trim:<7 hex>) from work/trims.json"
+    },
     "chapters": {
       "type": "array",
       "items": {

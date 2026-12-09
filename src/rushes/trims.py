@@ -305,19 +305,24 @@ def apply(
 
 
 def envelope(samples: np.ndarray, rate: int, hop: float = 0.01) -> np.ndarray:
-    """Mono samples -> RMS level in dBFS per ``hop`` frame (20 ms window)."""
-    n = max(1, int(round(rate * hop)))
-    win = 2 * n
+    """Samples -> RMS level in dBFS per ``hop`` (non-overlapping frames; channels averaged)."""
     x = np.asarray(samples, dtype=np.float64)
     if x.ndim > 1:
         x = x.mean(axis=1)
+    n = max(1, int(round(rate * hop)))
     frames = max(1, math.ceil(len(x) / n))
-    pad = np.concatenate([x, np.zeros(frames * n + win - len(x))])
-    sq = np.cumsum(np.concatenate([[0.0], pad**2]))
-    starts = np.arange(frames) * n - n // 2
-    starts = np.clip(starts, 0, len(pad) - win)
-    rms = np.sqrt((sq[starts + win] - sq[starts]) / win)
-    return 20 * np.log10(rms + 1e-9)
+    x = np.concatenate([x, np.zeros(frames * n - len(x))]).reshape(frames, n)
+    return 20 * np.log10(np.sqrt((x**2).mean(axis=1)) + 1e-9)
+
+
+def envelope_file(path, hop: float = 0.01) -> np.ndarray:  # noqa: ANN001
+    """``envelope`` of an audio file, read in blocks (a long take never sits in memory as float64)."""
+    import soundfile as sf  # noqa: PLC0415
+
+    info = sf.info(str(path))
+    n = max(1, int(round(info.samplerate * hop)))
+    parts = [envelope(b, info.samplerate, hop) for b in sf.blocks(str(path), blocksize=n * 6000, dtype="float32")]
+    return np.concatenate(parts) if parts else np.zeros(0)
 
 
 def score(found: list[dict], labels: list[dict], kinds: tuple[str, ...] = ("filler", "false_start", "repeat")) -> dict:

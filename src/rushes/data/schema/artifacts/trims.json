@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.trims/1",
+  "title": "Word-level trims (work/trims.json)",
+  "description": "Every filler, repeat and false start the cut found inside kept sentences, each a review decision. anchor = trim:<rush>:<ms0>-<ms1> (take time of the words it removes); id = the review pack's trim:<7 hex>. edits.json keep_trims (anchor or id) keeps one.",
+  "type": "object",
+  "required": ["schema", "timing", "kinds", "items"],
+  "properties": {
+    "schema": {"const": "rushes.trims/1"},
+    "timing": {"enum": ["aligned", "asr", "sidecar", "none"], "description": "where the word times came from (trims are cut only on aligned or sidecar times)"},
+    "kinds": {"type": "array", "items": {"enum": ["filler", "repeat", "false_start"]}, "description": "kinds the profile removes"},
+    "removed_s": {"type": "number", "minimum": 0, "description": "source seconds the cut trims remove"},
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["anchor", "id", "rush", "reason", "w0", "w1", "t0", "t1", "words", "action"],
+        "properties": {
+          "anchor": {"type": "string", "pattern": "^trim:[^:]+:[0-9]+-[0-9]+$"},
+          "id": {"type": "string", "pattern": "^trim:[0-9a-f]{7}$"},
+          "rush": {"type": "string"},
+          "reason": {"enum": ["filler", "repeat", "false_start"]},
+          "w0": {"type": "integer", "minimum": 0},
+          "w1": {"type": "integer", "minimum": 0},
+          "t0": {"type": "number"},
+          "t1": {"type": "number"},
+          "words": {"type": "array", "items": {"type": "string"}},
+          "action": {"enum": ["cut", "keep"]},
+          "why": {"enum": [null, "veto", "profile", "min_trim", "min_piece", "tight", "unaligned"]},
+          "cut0": {"type": "number", "description": "source time the removal starts (cut only)"},
+          "cut1": {"type": "number", "description": "source time the removal ends (cut only)"}
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -277,3 +277,119 @@ def test_property_output_is_sum_of_pieces(take):
     assert len(out) == len(kept)
     for (t0, t1, text), w in zip(out, kept):
         assert text == w["w"] and abs((t1 - t0) - (w["t1"] - w["t0"])) < 1e-4
+
+
+# --- the cut stage: trims.json, vetoes, keys off --------------------------------------------------------------------
+
+SPEECH = [
+    ("So", 0.50, 0.70),
+    ("the", 0.78, 0.90),
+    ("way", 0.95, 1.20),
+    ("uh,", 1.85, 1.90),  # CTC-style spike at the end of a 1.45-1.92 vowel
+    ("we", 2.30, 2.45),
+    ("keep", 2.50, 2.80),
+    ("track", 2.85, 3.20),
+    ("of", 3.25, 3.35),
+    ("it.", 3.40, 3.70),
+]
+VOWELS = [(0.5, 1.25), (1.45, 1.92), (2.3, 3.75)]
+
+
+def make_ctx(tmp_path, timing="aligned", **values):
+    import soundfile as sf
+
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+
+    prof = load("talking-head", hardware="cpu")
+    for k, v in values.items():
+        prof.values[k] = v
+    ctx = Ctx(take=tmp_path, outdir=tmp_path / "run", profile=prof)
+    words = [{"i": i, "w": w, "t0": a, "t1": b} for i, (w, a, b) in enumerate(SPEECH)]
+    sents = [{"id": 0, "t0": 0.5, "t1": 3.7, "w0": 0, "w1": len(words) - 1, "text": " ".join(w for w, _a, _b in SPEECH)}]
+    ing = {"main": str(tmp_path / "take.mp4"), "duration": 4.5, "fps": 30.0}
+    ctx.w("words.json").write_text(json.dumps({"schema": "rushes.words/1", "words": words}))
+    ctx.w("sentences.json").write_text(json.dumps({"schema": "rushes.sentences/1", "sentences": sents}))
+    ctx.w("ingest.json").write_text(json.dumps(ing))
+    ctx.w("transcribe.json").write_text(json.dumps({"schema": "rushes.transcribe/1", "engine": "whisper.cpp", "timing": timing}))
+    rate = 16000
+    t = np.arange(int(4.5 * rate)) / rate
+    x = 0.002 * np.random.default_rng(0).standard_normal(len(t))
+    for a, b in VOWELS:
+        m = (t >= a) & (t < b)
+        x[m] += 0.3 * np.sin(2 * np.pi * 140 * t[m])
+    sf.write(ctx.w("voice.wav"), x.astype(np.float32), rate)
+    return ctx
+
+
+def test_cut_removes_filler_and_writes_trims(tmp_path):
+    from rushes.artifacts import read_artifact
+    from rushes.stages.cut import build_edl
+
+    ctx = make_ctx(tmp_path, **{"cut.fillers": "remove"})
+    edl = build_edl(ctx)
+    tr = read_artifact(ctx.w("trims.json"), "trims")
+    (item,) = tr["items"]
+    assert item["reason"] == "filler" and item["action"] == "cut" and item["anchor"] == "trim:main:1850-1900"
+    assert 1.2 < item["cut0"] <= 1.45 and 1.92 <= item["cut1"] < 2.3  # the whole vowel goes, both words stay whole
+    assert not edl["reject"] and len(edl["pieces"]) == 2
+    assert edl["runtime"] < 4.5 - 0.4
+    assert tr["kinds"] == ["filler"] and tr["removed_s"] > 0.4
+
+
+def test_veto_in_edits_keeps_that_filler(tmp_path):
+    from rushes.artifacts import read_artifact
+    from rushes.stages.cut import build_edl
+
+    ctx = make_ctx(tmp_path, **{"cut.fillers": "remove"})
+    cut = build_edl(ctx)
+    item = read_artifact(ctx.w("trims.json"), "trims")["items"][0]
+    for ref in (item["anchor"], item["id"]):
+        (tmp_path / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "keep_trims": [ref]}))
+        edl = build_edl(ctx)
+        kept = read_artifact(ctx.w("trims.json"), "trims")["items"][0]
+        assert kept["action"] == "keep" and kept["why"] == "veto" and "cut0" not in kept
+        assert len(edl["pieces"]) == 1 and edl["runtime"] > cut["runtime"] + 0.4
+
+
+def test_keys_off_edl_unchanged(tmp_path, monkeypatch):
+    from rushes.artifacts import read_artifact
+    from rushes.stages import cut as cut_mod
+
+    ctx = make_ctx(tmp_path)  # profile default: every kind "keep"
+    edl = cut_mod.build_edl(ctx)
+    items = read_artifact(ctx.w("trims.json"), "trims")["items"]
+    assert [(t["action"], t["why"]) for t in items] == [("keep", "profile")]  # listed for review, not cut
+    monkeypatch.setattr(cut_mod, "word_trims", lambda *a, **k: ([], set(), "aligned"))
+    assert cut_mod.build_edl(ctx) == edl  # byte for byte what the cut did before word-level trims
+
+
+def test_unaligned_words_never_cut_inside_sentences(tmp_path):
+    from rushes.artifacts import read_artifact
+    from rushes.stages.cut import build_edl
+
+    ctx = make_ctx(tmp_path, timing="asr", **{"cut.fillers": "remove"})
+    edl = build_edl(ctx)
+    item = read_artifact(ctx.w("trims.json"), "trims")["items"][0]
+    assert item["action"] == "keep" and item["why"] == "unaligned"
+    assert len(edl["pieces"]) == 1
+
+
+def test_sample_take_keys_off_unchanged(sample_take, tmp_path, monkeypatch):
+    """The CC0 sample take with the base keys: trims are listed but the EDL is what the cut built before W1."""
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages import cut as cut_mod
+    from rushes.stages.transcribe import read_sidecar, sentences_from_words
+
+    ctx = Ctx(take=sample_take, outdir=tmp_path / "run", profile=load("talking-head", hardware="cpu"))
+    words = read_sidecar(sample_take / "transcript.json")
+    for i, w in enumerate(words):
+        w["i"] = i
+    ctx.w("words.json").write_text(json.dumps({"schema": "rushes.words/1", "words": words}))
+    sents = sentences_from_words(words)
+    ctx.w("sentences.json").write_text(json.dumps({"schema": "rushes.sentences/1", "sentences": sents}))
+    ctx.w("ingest.json").write_text(json.dumps({"main": str(sample_take / "take.mp4"), "duration": 49.5, "fps": 30.0}))
+    edl = cut_mod.build_edl(ctx)
+    monkeypatch.setattr(cut_mod, "word_trims", lambda *a, **k: ([], set(), "sidecar"))
+    assert cut_mod.build_edl(ctx) == edl
