@@ -264,3 +264,14 @@ def test_draft_frame_count_gate_removes_the_proxy(sample_run, capsys, monkeypatc
     env = json.loads(capsys.readouterr().out)
     assert env["error"]["kind"] == "gate_failed" and env["error"]["stage"] == "draft:render"
     assert not (draft_dir(_ctx(sample_run.take, sample_run.out)) / "draft.mp4").exists()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--height", "720"], ["--tier", "draft", "--to", "cut"], ["--tier", "draft", "--events", "-"]],
+)
+def test_run_tier_flag_misuse_is_a_usage_error(tmp_path, capsys, extra):
+    take = tmp_path / "take"
+    take.mkdir()
+    assert main(["run", str(take), "--hardware", "cpu", *extra, "--json"]) == 2  # nothing runs
+    assert json.loads(capsys.readouterr().out)["error"]["kind"] == "usage"

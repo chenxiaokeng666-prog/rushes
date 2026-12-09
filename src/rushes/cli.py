@@ -66,11 +66,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     from .pipeline import STAGE_NAMES, Ctx, load_state, run  # noqa: PLC0415
 
     if getattr(args, "tier", "full") == "draft":
-        if args.from_ or args.to or args.only:
+        if args.from_ or args.to or args.only or args.events or args.no_signoff:
             raise RushesError(
-                "usage", "--tier draft runs its own stage set; --from, --to and --only are for the full tier", fix="drop them"
+                "usage",
+                "--tier draft runs its own stage set; --from, --to, --only, --events and --no-signoff are for the full tier",
+                fix="drop them",
             )
         return cmd_draft(args)
+    if args.height is not None:
+        raise RushesError("usage", "--height is the draft proxy's height", fix="add --tier draft, or drop --height")
     take = Path(args.take).resolve()
     if not take.is_dir():
         raise RushesError("usage", f"take folder not found: {take}", fix="pass the folder that holds the take's video file")

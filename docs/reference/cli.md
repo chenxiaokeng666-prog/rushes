@@ -27,6 +27,9 @@ minor release.
 | `bench` | beta | `stage` | `--backend` `--clip` `--crop` `--engines` `--frame` `--json` `--no-remote` `--out` `--seconds` `--sheet` `--start` | benchmark every engine and backend of a stage on a clip (matte: speed, memory, stability, halo) |
 | `contract` | beta | - | `--json` `--markdown` | the JSON contract: commands, flags, error kinds, exit codes |
 
+`rushes run --tier draft --json` is `rushes draft --json` under the `run` command: its `data` is the draft record
+(`draft`, `video`, `placeholders`, `seconds`, ...), not the full tier's stage summary (ADR 0012 addendum).
+
 ## Error kinds and exit codes
 
 | Kind | Exit code | Meaning |

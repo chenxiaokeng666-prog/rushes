@@ -17,7 +17,7 @@ from .. import overlays as overlays_mod
 from .. import redact as redact_mod
 from ..artifacts import read_artifact, write_artifact
 from ..contract import RushesError
-from ..hardware import ENCODERS, EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt, pick_encoder
+from ..hardware import EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt
 from ..media import Colour, audio_streams, count_frames, fps_rational, output_colour, probe, video_stream
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_writer, stage
 from ..render import fastpath
@@ -59,13 +59,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
 
 def _delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
-    codec = ctx.p("hardware.codec", "h264")
-    q = int(ctx.p("hardware.quality", 20))
-    accel, enc = pick_encoder(ctx.p("hardware.accel", "auto"), codec, ctx.caps)
-    tries = [EncoderChoice.delivery(accel, enc, q)]
-    if accel != "cpu":
-        tries.append(EncoderChoice.delivery("cpu", ENCODERS["cpu"][codec], q))
-    return tries
+    return fastpath.delivery_choices(ctx)
 
 
 def _gate_fail(ctx: Ctx, gate: str, message: str, fix: str) -> None:

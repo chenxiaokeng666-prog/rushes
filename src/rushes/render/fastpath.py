@@ -77,6 +77,17 @@ def video_graph(
     return ";".join(g)
 
 
+def delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
+    """The profile's delivery encoders: ``hardware.accel`` picks the first, CPU follows a GPU encoder as the fallback."""
+    codec = ctx.p("hardware.codec", "h264")
+    q = int(ctx.p("hardware.quality", 20))
+    accel, enc = pick_encoder(ctx.p("hardware.accel", "auto"), codec, ctx.caps)
+    tries = [EncoderChoice.delivery(accel, enc, q)]
+    if accel != "cpu":
+        tries.append(EncoderChoice.delivery("cpu", ENCODERS["cpu"][codec], q))
+    return tries
+
+
 def encode(
     ctx: Ctx,
     graph: str,
@@ -93,13 +104,7 @@ def encode(
 
     ``choices`` and ``audio_bitrate`` replace the profile's encoders and bitrate (the draft tier, ``rushes.draft``)."""
     if choices is None:
-        accel_pref = ctx.p("hardware.accel", "auto")
-        codec = ctx.p("hardware.codec", "h264")
-        q = int(ctx.p("hardware.quality", 20))
-        tries = [pick_encoder(accel_pref, codec, ctx.caps)]
-        if tries[0][0] != "cpu":
-            tries.append(("cpu", ENCODERS["cpu"][codec]))
-        choices = [EncoderChoice.delivery(a, e, q) for a, e in tries]
+        choices = delivery_choices(ctx)
     r = fps_rational(fps)
     rate = f"{r.numerator}/{r.denominator}"
     gf = ctx.w("render.filter")

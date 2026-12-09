@@ -49,7 +49,6 @@ PLACEHOLDER_DIR = "placeholders"  # work/draft/work/placeholders/<cue id>.png
 HEAVY_STAGES = ("matte", "skin", "bokeh")  # off in the draft: the slow picture engines
 SHARED_STAGES = ["ingest", "analyze", "transcribe", "retakes", "plan", "cut", "scan", "audio"]
 SUBTREE_STAGES = ["picture", "camoverlay", "captions"]  # + graphics placeholders and the draft render (always run)
-Z_GRAPHICS = 20  # the graphics stage's layer (above the camera, below captions)
 
 # placeholder look: a flat card with an amber edge, so nobody mistakes it for the designed graphic
 FILL = (28, 31, 38, 215)
@@ -206,7 +205,7 @@ def place_placeholders(dctx: Ctx, full_size: tuple[int, int]) -> list[dict]:
             bw, bh = max(2, round(box[2] * dw / 2) * 2), max(2, round(box[3] * dh / 2) * 2)
             png = pdir / f"{c['id']}.png"
             placeholder_png(png, bw, bh, c["kind"], _text_lines(c["params"]))
-            overlays.register(dctx, c["id"], "graphic", c["out0"], c["out1"], box, png, Z_GRAPHICS)
+            overlays.register(dctx, c["id"], "graphic", c["out0"], c["out1"], box, png, G.Z)
             done.append(
                 {"id": c["id"], "kind": c["kind"], "out0": c["out0"], "out1": c["out1"], "box": list(box), "clip": str(png)}
             )

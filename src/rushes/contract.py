@@ -192,6 +192,11 @@ def contract_markdown(parser: argparse.ArgumentParser) -> str:
         flags = " ".join(f"`{f}`" for f in i["flags"] if f not in ("-h", "--help"))
         pos = " ".join(f"`{p}`" for p in i["positionals"]) or "-"
         L.append(f"| `{name}` | {i['tier']} | {pos} | {flags} | {(i['help'] or '').replace('|', '/')} |")
+    L += [
+        "",
+        "`rushes run --tier draft --json` is `rushes draft --json` under the `run` command: its `data` is the draft record",
+        "(`draft`, `video`, `placeholders`, `seconds`, ...), not the full tier's stage summary (ADR 0012 addendum).",
+    ]
     L += ["", "## Error kinds and exit codes", "", "| Kind | Exit code | Meaning |", "|---|---|---|"]
     for k in c["error_kinds"]:
         L.append(f"| `{k}` | {EXIT[k]} | {_KIND_MEANING.get(k, '')} |")
