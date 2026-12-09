@@ -81,9 +81,14 @@ def unavailable_reason(model: str = "auto", backend: str = "cpu") -> str:
 
 @functools.lru_cache(maxsize=1)
 def _session(model: str, backend: str):  # noqa: ANN202
-    from ..hardware import ort_session  # noqa: PLC0415
+    """The BiRefNet session on ``backend``. Low-memory options (no arena, no memory pattern, no graph optimisation)
+    only on CPU, where they save about 0.6 GB; on a GPU they cost about 2.3x per inference (measured on CUDA, portrait:
+    540 vs 230 ms), so GPU backends keep onnxruntime's default optimisation. Speed and memory only: the output and
+    the engine version are unchanged. A remote worker runs this same function with its local GPU backend."""
+    from ..hardware import model_backend, ort_session  # noqa: PLC0415
 
-    return ort_session(Path(model), [backend], low_memory=True, threads=min(8, os.cpu_count() or 1))
+    low = model_backend(backend) == "cpu"
+    return ort_session(Path(model), [backend], low_memory=low, threads=min(8, os.cpu_count() or 1))
 
 
 on_release(_session.cache_clear)

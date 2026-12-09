@@ -30,6 +30,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `codec` | string | `h264`, `hevc`, `av1` | Delivery video codec for the master. |
 | `quality` | integer | 0..51 | Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage. |
 | `max_memory_gb` | number | 0.. | Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM). |
+| `remote` | string | `auto`, `off` | Remote GPU worker (docs/remote-workers.md): auto uses the worker named by RUSHES_REMOTE_URL when one is set; off keeps every engine on this machine, whatever the environment says. The URL and token stay in environment variables, never in a profile. |
+| `remote_families` | array |  | Engine families the remote worker may run, e.g. ["matte"]. Empty = every family with a GPU backend; RUSHES_REMOTE_FAMILIES, when set, restricts further (a family must be in both). |
 
 ## [plugins]
 

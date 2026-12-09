@@ -1,0 +1,528 @@
+"""A remote worker: serve this machine's engines (its GPU) to Rushes on other machines (docs/remote-workers.md).
+
+    python -m rushes.worker serve --token-file TOKEN [--host 127.0.0.1] [--port 8792] [--root DIR]
+                                  [--engines matte/birefnet,...] [--allow-ip 192.168.1.10] [--busy-cmd CMD]
+                                  [--idle-exit 600] [--max-blob-gb 20]
+
+The client side and the wire protocol are in `rushes.engines.remote`. The worker runs Rushes' own in-process engines
+(the same code and version as the client, checked per request), one job at a time, each in its own folder under
+``--root``; it never runs plugins. Inputs arrive as sha256-named blobs (kept up to ``--max-blob-gb``, oldest evicted
+first), results are fetched by the client and the job folder deleted (or removed after an hour).
+
+Safety: every request except ``/v1/ping`` needs the bearer token (compared in constant time); bind to a LAN address,
+and allow only the client with ``--allow-ip`` and the host firewall. Request and result types are imported only from
+``rushes.*``; result paths must lie inside the job folder; blob names are checked sha256 digests.
+
+``--busy-cmd`` is how the machine's owner keeps the GPU: it runs before every job; a non-zero exit refuses the job as
+``unavailable`` (its first output line is the reason), and the client falls back to its own backends. ``--idle-exit``
+stops the worker after that many seconds without a request, so a supervisor can start it on demand.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from collections.abc import Callable, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .engines.ports import PORTS, EngineCtx, EngineError
+from .engines.remote import PROTOCOL, SHA_RE, decode_value, encode_value, safe_relpath
+
+HEARTBEAT_S = 15.0
+MAX_CHUNK = 256 << 20
+JOB_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _log(msg: str) -> None:
+    print(time.strftime("%Y-%m-%dT%H:%M:%S ") + msg, file=sys.stderr, flush=True)
+
+
+def busy_from_cmd(cmd: str) -> Callable[[], str]:
+    """A busy check that runs ``cmd``: exit 0 = free (""), otherwise busy with the first output line as the reason."""
+    argv: str | list[str] = cmd if os.name == "nt" else shlex.split(cmd)  # Windows parses its own command lines
+
+    def check() -> str:
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=30)  # noqa: S603 - the operator's command
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"busy check failed: {e}"
+        if p.returncode == 0:
+            return ""
+        return (p.stdout.strip().splitlines() or [f"busy (exit {p.returncode})"])[0][:300]
+
+    return check
+
+
+class keep_awake:  # noqa: N801 - used as a context manager
+    """Hold a Windows "system required" power request while a job runs, so the machine cannot sleep mid-job.
+
+    ``SetThreadExecutionState`` is per thread: enter and exit in the thread that runs the job. Released on exit, so
+    an idle worker never blocks sleep. A no-op elsewhere (Linux/macOS supervisors use their own inhibitors)."""
+
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+
+    def __enter__(self) -> None:
+        self._set(self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED)
+
+    def __exit__(self, *exc: object) -> None:
+        self._set(self.ES_CONTINUOUS)
+
+    @staticmethod
+    def _set(flags: int) -> None:
+        if os.name != "nt":
+            return
+        try:
+            import ctypes  # noqa: PLC0415
+
+            ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint32(flags))  # type: ignore[attr-defined]
+        except Exception as e:  # noqa: BLE001
+            _log(f"SetThreadExecutionState failed: {e}")
+
+
+class Worker:
+    """The worker's state; `make_server` puts it behind HTTP. ``engines``: ids to offer (None = every in-process engine
+    of Rushes' core ports)."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        root: Path,
+        engines: Sequence[str] | None = None,
+        busy_check: Callable[[], str] | None = None,
+        idle_exit_s: float = 0.0,
+        max_blob_gb: float = 20.0,
+        type_prefixes: tuple[str, ...] = ("rushes.",),
+        allow_ips: Sequence[str] = (),
+        job_ttl_s: float = 3600.0,
+        keep_awake: Callable[[], Any] = keep_awake,
+    ):
+        if len(token) < 16:
+            raise ValueError("the worker token must be at least 16 characters")
+        self.token = token
+        self.root = Path(root)
+        self.blobs = self.root / "blobs"
+        self.jobs = self.root / "jobs"
+        for d in (self.blobs, self.jobs):
+            d.mkdir(parents=True, exist_ok=True)
+        for old in self.jobs.iterdir():  # jobs of an earlier run are never collected now
+            shutil.rmtree(old, ignore_errors=True)
+        for part in self.blobs.glob("*.part"):
+            part.unlink(missing_ok=True)
+        self.engine_ids = list(engines) if engines is not None else None
+        self.busy_check = busy_check or (lambda: "")
+        self.idle_exit_s = idle_exit_s
+        self.max_blob_bytes = int(max_blob_gb * 1e9)
+        self.type_prefixes = type_prefixes
+        self.allow_ips = set(allow_ips)
+        self.job_ttl_s = job_ttl_s
+        self.keep_awake = keep_awake
+        self.gpu = threading.Lock()  # one job at a time
+        self.blob_lock = threading.Lock()
+        self.last_request = time.monotonic()
+        self.running = 0
+        self.stats = {"runs": 0, "chunks": 0}
+        self._probed: tuple[float, dict] | None = None
+
+    # ---- engines
+    def engines(self) -> dict[str, Any]:
+        if self.engine_ids is None:
+            from .engines import builtin_ports  # noqa: PLC0415
+
+            out = {}
+            for p in builtin_ports():
+                out.update({k: e for k, e in p.engines().items() if e.manifest.isolation == "inproc"})
+            return out
+        out = {}
+        for eid in self.engine_ids:
+            fam = eid.split("/")[0]
+            if fam not in PORTS:
+                try:
+                    from .engines import builtin_ports  # noqa: PLC0415
+
+                    builtin_ports()
+                except Exception as e:  # noqa: BLE001
+                    _log(f"loading engines: {type(e).__name__}: {e}")
+            eng = PORTS[fam].engines().get(eid) if fam in PORTS else None
+            if eng is not None and eng.manifest.isolation == "inproc":
+                out[eid] = eng
+        return out
+
+    def health(self) -> dict:
+        now = time.monotonic()
+        if self._probed is None or now - self._probed[0] > 60:
+            info = {}
+            for eid, eng in self.engines().items():
+                info[eid] = {"version": eng.manifest.version, "backends": [b for b in eng.manifest.backends if eng.probe(b)]}
+            self._probed = (now, info)
+        return {"rushes_worker": PROTOCOL, "version": __version__, "busy": self.busy_check() or False, "engines": self._probed[1]}
+
+    # ---- blobs
+    def blob(self, sha: str) -> Path:
+        return self.blobs / sha
+
+    def put_chunk(self, sha: str, offset: int, data: bytes, final: bool) -> int:
+        with self.blob_lock:
+            done = self.blob(sha)
+            if done.exists():
+                return done.stat().st_size
+            part = self.blobs / f"{sha}.part"
+            have = part.stat().st_size if part.exists() else 0
+            if offset != have:
+                raise EngineError("bad_input", f"upload offset {offset} but {have} bytes received so far")
+            with open(part, "ab") as f:
+                f.write(data)
+            self.stats["chunks"] += 1
+            if not final:
+                return have + len(data)
+            h = hashlib.sha256()
+            with open(part, "rb") as f:
+                while c := f.read(1 << 20):
+                    h.update(c)
+            if h.hexdigest() != sha:
+                part.unlink(missing_ok=True)
+                raise EngineError("bad_input", "uploaded file does not match its sha256")
+            os.replace(part, done)
+            self._evict(keep=sha)
+            return done.stat().st_size
+
+    def _evict(self, keep: str) -> None:
+        files = sorted((p for p in self.blobs.iterdir() if SHA_RE.match(p.name)), key=lambda p: p.stat().st_mtime)
+        total = sum(p.stat().st_size for p in files)
+        for p in files:
+            if total <= self.max_blob_bytes:
+                break
+            if p.name == keep:
+                continue
+            total -= p.stat().st_size
+            p.unlink(missing_ok=True)
+
+    # ---- jobs
+    def _sweep_jobs(self) -> None:
+        cutoff = time.time() - self.job_ttl_s
+        for d in self.jobs.iterdir():
+            try:
+                if d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
+            except OSError:
+                pass
+
+    def run(self, msg: dict, emit: Callable[[dict], None]) -> dict:
+        """Run one job; returns the result line. ``emit`` sends log lines while it runs."""
+        if msg.get("rushes_worker") != PROTOCOL:
+            raise EngineError("protocol", f"protocol {msg.get('rushes_worker')!r} is not {PROTOCOL}")
+        eid, backend = str(msg.get("engine") or ""), str(msg.get("backend") or "")
+        eng = self.engines().get(eid)
+        if eng is None:
+            raise EngineError("unavailable", f"this worker does not offer {eid or 'that engine'}")
+        if msg.get("version") != eng.manifest.version:
+            raise EngineError(
+                "unavailable",
+                f"{eid} version differs (worker {eng.manifest.version}, client {msg.get('version')}); update Rushes on one side",
+            )
+        if not eng.probe(backend):
+            raise EngineError("unavailable", f"{eid}: backend {backend!r} is not available on this worker")
+        reason = self.busy_check()
+        if reason:
+            raise EngineError("unavailable", f"worker busy: {reason}")
+        self._sweep_jobs()
+        jid = uuid.uuid4().hex
+        job = self.jobs / jid
+        inputs, out = job / "in", job / "out"
+        inputs.mkdir(parents=True)
+        out.mkdir()
+
+        def path_for(kind: str, ref: dict) -> Path:
+            sha = str(ref.get("$blob") or "")
+            if kind != "$blob" or not SHA_RE.match(sha) or not self.blob(sha).is_file():
+                raise EngineError("bad_input", "request refers to a file that was not uploaded")
+            name = safe_relpath(str(ref.get("name") or "input")).name
+            dst = inputs / sha[:12] / name
+            dst.parent.mkdir(exist_ok=True)
+            if not dst.exists():
+                try:
+                    os.link(self.blob(sha), dst)
+                except OSError:
+                    shutil.copy2(self.blob(sha), dst)
+            os.utime(self.blob(sha))  # recently used blobs are evicted last
+            return dst
+
+        req = decode_value(msg.get("req"), path_for, self.type_prefixes)
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        ctx = EngineCtx(backend=backend, scratch=out, params=params, log=lambda s: emit({"log": str(s)[:500]}))
+        try:
+            with self.gpu, self.keep_awake():
+                self.stats["runs"] += 1
+                t0 = time.monotonic()
+                try:
+                    res = eng.run(req, ctx)
+                except EngineError:
+                    raise
+                except MemoryError as e:
+                    raise EngineError("oom", f"{eid} ran out of memory on the worker") from e
+                except Exception as e:  # noqa: BLE001 - reported to the client, which decides
+                    raise EngineError("failed", f"{eid} on the worker's {backend}: {type(e).__name__}: {e}") from e
+                emit({"log": f"{eid} on {backend}: {time.monotonic() - t0:.2f} s"})
+            wire = encode_value(res, {}, files_root=out)
+        except BaseException:
+            shutil.rmtree(job, ignore_errors=True)
+            raise
+        shutil.rmtree(inputs, ignore_errors=True)
+        return {"ok": True, "job": jid, "res": wire}
+
+    def job_file(self, jid: str, rel: str) -> Path:
+        if not JOB_RE.match(jid):
+            raise EngineError("bad_input", "bad job id")
+        p = (self.jobs / jid / "out").joinpath(*safe_relpath(rel).parts)
+        if not p.is_file():
+            raise EngineError("bad_input", "no such file")
+        return p
+
+    def delete_job(self, jid: str) -> None:
+        if JOB_RE.match(jid):
+            shutil.rmtree(self.jobs / jid, ignore_errors=True)
+
+    # ---- lifecycle
+    def serve(self, server: ThreadingHTTPServer) -> None:
+        """Serve until stopped, or until ``idle_exit_s`` passes without a request (and no job is running)."""
+        if self.idle_exit_s > 0:
+
+            def idle() -> None:
+                while True:
+                    time.sleep(min(5.0, self.idle_exit_s / 3))
+                    if self.running == 0 and time.monotonic() - self.last_request > self.idle_exit_s:
+                        _log(f"idle for {self.idle_exit_s:g} s; exiting")
+                        server.shutdown()
+                        return
+
+            threading.Thread(target=idle, daemon=True).start()
+        try:
+            server.serve_forever()
+        finally:
+            server.server_close()
+
+
+def make_server(worker: Worker, host: str, port: int) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "rushes-worker"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            _log(f"{self.client_address[0]} {fmt % args}")
+
+        def _json(self, code: int, obj: dict) -> None:
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _err(self, code: int, e: EngineError) -> None:
+            self._json(code, {"ok": False, "error": {"kind": e.kind, "message": e.message, "fix": e.fix}})
+
+        def _gate(self) -> bool:
+            worker.last_request = time.monotonic()
+            if worker.allow_ips and self.client_address[0] not in worker.allow_ips:
+                self._json(403, {"ok": False, "error": {"kind": "unavailable", "message": "client not allowed"}})
+                return False
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/v1/ping":
+                return True
+            got = self.headers.get("Authorization", "")
+            if not hmac.compare_digest(got.encode(), f"Bearer {worker.token}".encode()):
+                self._json(401, {"ok": False, "error": {"kind": "unavailable", "message": "bad or missing token"}})
+                return False
+            return True
+
+        def _route(self) -> tuple[str, dict[str, list[str]]]:
+            u = urllib.parse.urlsplit(self.path)
+            return u.path, urllib.parse.parse_qs(u.query)
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            if not self._gate():
+                return
+            path, _ = self._route()
+            m = re.fullmatch(r"/v1/blobs/([0-9a-f]{64})", path)
+            if m and worker.blob(m.group(1)).is_file():
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._gate():
+                return
+            path, _ = self._route()
+            if path == "/v1/ping":
+                return self._json(200, {"ok": True})
+            if path == "/v1/health":
+                return self._json(200, worker.health())
+            m = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})/files/(.+)", path)
+            if not m:
+                return self._json(404, {"ok": False, "error": {"kind": "bad_input", "message": "not found"}})
+            try:
+                f = worker.job_file(m.group(1), urllib.parse.unquote(m.group(2)))
+            except EngineError as e:
+                return self._err(404, e)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(f.stat().st_size))
+            self.end_headers()
+            with open(f, "rb") as fh:
+                shutil.copyfileobj(fh, self.wfile, 1 << 20)
+
+        def do_PUT(self) -> None:  # noqa: N802
+            if not self._gate():
+                return
+            path, q = self._route()
+            m = re.fullmatch(r"/v1/blobs/([0-9a-f]{64})", path)
+            n = int(self.headers.get("Content-Length") or 0)
+            if not m or n > MAX_CHUNK:
+                return self._json(400, {"ok": False, "error": {"kind": "bad_input", "message": "bad upload"}})
+            data = self.rfile.read(n)
+            try:
+                size = worker.put_chunk(m.group(1), int((q.get("offset") or ["0"])[0]), data, bool(q.get("final")))
+            except (EngineError, ValueError) as e:
+                err = e if isinstance(e, EngineError) else EngineError("bad_input", str(e))
+                return self._err(400, err)
+            self._json(200, {"ok": True, "size": size})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            if not self._gate():
+                return
+            path, _ = self._route()
+            m = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})", path)
+            if m:
+                worker.delete_job(m.group(1))
+            self._json(200, {"ok": True})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._gate():
+                return
+            path, _ = self._route()
+            if path != "/v1/run":
+                return self._json(404, {"ok": False, "error": {"kind": "bad_input", "message": "not found"}})
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                msg = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                msg = None
+            if not isinstance(msg, dict):
+                return self._json(400, {"ok": False, "error": {"kind": "protocol", "message": "body is not a JSON object"}})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            lines: queue.Queue[dict | None] = queue.Queue()
+            result: list[dict] = []
+
+            def work() -> None:
+                try:
+                    result.append(worker.run(msg, lines.put))
+                except EngineError as e:
+                    result.append({"ok": False, "error": {"kind": e.kind, "message": e.message, "fix": e.fix}})
+                except Exception as e:  # noqa: BLE001
+                    result.append({"ok": False, "error": {"kind": "failed", "message": f"{type(e).__name__}: {e}"}})
+                finally:
+                    lines.put(None)
+
+            worker.running += 1
+            try:
+                threading.Thread(target=work, daemon=True).start()
+                while True:
+                    try:
+                        item = lines.get(timeout=HEARTBEAT_S)
+                    except queue.Empty:
+                        item = {"log": "working"}
+                    worker.last_request = time.monotonic()
+                    if item is None:
+                        break
+                    self.wfile.write((json.dumps(item) + "\n").encode())
+                    self.wfile.flush()
+                self.wfile.write((json.dumps(result[0]) + "\n").encode())
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                _log("client went away during a run")
+            finally:
+                worker.running -= 1
+
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.daemon_threads = True
+    return srv
+
+
+def preload_gpu_runtime() -> None:
+    """Load CUDA/cuDNN from the NVIDIA pip wheels (``onnxruntime-gpu[cuda,cudnn]``) before any session exists.
+
+    Without it onnxruntime lists the CUDA provider but cannot create it when the libraries are not on the system path
+    (the usual case on Windows), and sessions quietly run on CPU."""
+    import importlib.util  # noqa: PLC0415
+
+    if importlib.util.find_spec("onnxruntime") is None:
+        return
+    import onnxruntime as ort  # noqa: PLC0415
+
+    if "CUDAExecutionProvider" in ort.get_available_providers() and hasattr(ort, "preload_dlls"):
+        try:
+            ort.preload_dlls()
+        except Exception as e:  # noqa: BLE001 - the provider check at run time reports the real problem
+            _log(f"onnxruntime.preload_dlls failed: {type(e).__name__}: {e}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m rushes.worker", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve", help="serve engines over HTTP")
+    s.add_argument("--host", default="127.0.0.1", help="address to bind (a LAN address; never a public one)")
+    s.add_argument("--port", type=int, default=8792)
+    s.add_argument("--token-file", required=True, help="file holding the shared token (at least 16 characters)")
+    s.add_argument("--root", default=None, help="work folder (default: <user cache>/rushes/worker)")
+    s.add_argument("--engines", default=None, help="comma list of engine ids to offer (default: all core engines)")
+    s.add_argument("--allow-ip", action="append", default=[], help="only this client address (repeatable)")
+    s.add_argument("--busy-cmd", default=None, help="command run before each job; non-zero exit = busy, refuse")
+    s.add_argument("--idle-exit", type=float, default=0.0, help="exit after this many idle seconds (0 = never)")
+    s.add_argument("--max-blob-gb", type=float, default=20.0, help="input files kept for reuse, oldest evicted first")
+    a = ap.parse_args(argv)
+    from .range_cache import user_cache_dir  # noqa: PLC0415
+
+    root = Path(a.root) if a.root else user_cache_dir() / "worker"
+    worker = Worker(
+        token=Path(a.token_file).read_text().strip(),
+        root=root,
+        engines=[e.strip() for e in a.engines.split(",") if e.strip()] if a.engines else None,
+        busy_check=busy_from_cmd(a.busy_cmd) if a.busy_cmd else None,
+        idle_exit_s=a.idle_exit,
+        max_blob_gb=a.max_blob_gb,
+        allow_ips=a.allow_ip,
+    )
+    preload_gpu_runtime()
+    srv = make_server(worker, a.host, a.port)
+    _log(f"rushes worker {__version__} on {a.host}:{a.port}, root {root}, engines {', '.join(worker.engines()) or 'none'}")
+    worker.serve(srv)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

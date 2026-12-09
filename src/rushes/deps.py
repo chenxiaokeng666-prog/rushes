@@ -22,16 +22,22 @@ import yaml
 PRE = re.compile(r"(rc|beta|alpha|dev|pre|nightly|canary|next)", re.I)
 
 
-def registry_path() -> Path:
-    here = Path(__file__).resolve()
+def registry_path(*, pkg_dir: Path | None = None) -> Path:
+    """The component registry: the copy packaged in the wheel (``rushes/data/registry.yaml``), else the source
+    checkout's ``components/registry.yaml`` (``pkg_dir`` is ``<checkout>/src/rushes``), else ``components/registry.yaml``
+    in the working folder. ``pkg_dir`` (default: this package's folder) is for tests."""
+    pkg = (pkg_dir or Path(__file__).resolve().parent).resolve()
     for p in [
+        pkg / "data" / "registry.yaml",
+        pkg.parents[1] / "components" / "registry.yaml",
         Path.cwd() / "components" / "registry.yaml",
-        here.parents[2] / "components" / "registry.yaml",
-        here.parent / "data" / "registry.yaml",
     ]:
         if p.exists():
             return p
-    raise FileNotFoundError("components/registry.yaml not found (run from the repo root)")
+    raise FileNotFoundError(
+        "registry.yaml not found: not packaged with rushes (reinstall the wheel) and no components/registry.yaml in a "
+        "source checkout or the working folder"
+    )
 
 
 def load(path: Path | None = None) -> list[dict]:

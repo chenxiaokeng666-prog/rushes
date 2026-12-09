@@ -188,7 +188,7 @@ def _link(src: Path, dst: Path) -> None:
 
 @stage(
     "matte",
-    reads=["matte", "plugins.allow", "hardware.accel", "cache.range_max_gb"],
+    reads=["matte", "plugins.allow", "hardware.accel", "hardware.remote", "hardware.remote_families", "cache.range_max_gb"],
     inputs=_inputs,
     outputs=["work/matte.json"],
     tool="ffmpeg",

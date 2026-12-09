@@ -426,7 +426,12 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
     ``low_memory`` (big vision models such as BiRefNet): no memory pattern pre-planning and no graph optimisation
     (fused graphs keep larger intermediates alive; measured on BiRefNet portrait at 1024 px on CPU: peak 8.2 GB with
     full optimisation, 7.6 GB without, about 15 % slower), one inter-op thread. ``threads`` caps intra-op threads
-    (0 = onnxruntime's default)."""
+    (0 = onnxruntime's default).
+
+    When a GPU backend is asked for, the session must really run on one of its providers: onnxruntime silently builds a
+    CPU session when the provider is not compiled in or its libraries (CUDA, cuDNN) fail to load, and that is raised
+    as ``EngineError("unavailable")`` so the engine falls back to its next backend explicitly, with the fallback
+    recorded, instead of reporting a CPU run as a GPU one."""
     import onnxruntime as ort  # noqa: PLC0415 - optional extra
 
     opts = ort.SessionOptions()
@@ -438,7 +443,22 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
     if threads > 0:
         opts.intra_op_num_threads = int(threads)
     names = ort_provider_names(providers, ort.get_available_providers())
-    return ort.InferenceSession(str(model), sess_options=opts, providers=names)
+    gpu = [n for n in names if n != "CPUExecutionProvider"]
+    wanted = [b for b in providers if model_backend(b) != "cpu" and b != "CPUExecutionProvider"]
+    sess = ort.InferenceSession(str(model), sess_options=opts, providers=names)
+    if wanted:
+        active = list(sess.get_providers() or [])
+        if not active or active[0] not in gpu:
+            from .engines.ports import EngineError  # noqa: PLC0415 - engines import hardware
+
+            asked = ", ".join(gpu) or f"a provider for {', '.join(wanted)}"
+            raise EngineError(
+                "unavailable",
+                f"onnxruntime runs {model.name} on {active[0] if active else 'nothing'} instead of {asked}",
+                fix="install the GPU runtime the provider needs (e.g. onnxruntime-gpu[cuda,cudnn]), or set "
+                'hardware.accel = "cpu"',
+            )
+    return sess
 
 
 # Environment variables that choose which GPUs a runtime sees; ONNX Runtime uses the first visible one (device 0).
