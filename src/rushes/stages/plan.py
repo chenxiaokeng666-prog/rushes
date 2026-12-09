@@ -1,4 +1,5 @@
 """plan: structure of the edit: chapters (rule-based, or LLM titles validated by code) and a topic line."""
+
 from __future__ import annotations
 
 import re
@@ -34,7 +35,12 @@ def rule_chapters(sents: list[dict], cut: set[int], every: float) -> list[dict]:
     return chs if len(chs) > 1 else chs[:1] + ([] if last - kept[0]["t0"] < every else [])
 
 
-@stage("plan", reads=["plan", "llm", "retakes.enabled"], inputs=["work/sentences.json", "work/flags.json"], outputs=["work/plan.json"])
+@stage(
+    "plan",
+    reads=["plan", "llm", "retakes.enabled"],
+    inputs=["work/sentences.json", "work/flags.json"],
+    outputs=["work/plan.json"],
+)
 def plan(ctx: Ctx) -> None:
     """Chapters and topic. The LLM (optional) picks sentence ids and titles; code supplies timestamps and enforces the rules."""
     sents = jload(ctx.w("sentences.json"))
@@ -51,13 +57,31 @@ def plan(ctx: Ctx) -> None:
         prov = Provider(ctx.profile.section("llm"))
         if ctx.p("plan.llm") and prov.enabled and sents:
             ids = {s["id"] for s in sents if s["id"] not in cut}
-            system = ("You structure a video from its transcript. Choose 3-8 chapters: the sentence id where each starts and a "
-                      "short plain title (2-5 words, sentence case). The first chapter starts at the first kept sentence. "
-                      'Also give a 4-8 word topic. Reply with JSON only: {"topic": "...", "chapters": [{"id": n, "title": "..."}]}')
-            schema = {"type": "object", "required": ["chapters"], "properties": {
-                "topic": {"type": "string", "maxLength": 80},
-                "chapters": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "object", "required": ["id", "title"],
-                             "properties": {"id": {"type": "integer"}, "title": {"type": "string", "minLength": 1, "maxLength": 60}}}}}}
+            system = (
+                "You structure a video from its transcript. Choose 3-8 chapters: the sentence id where each starts and a "
+                "short plain title (2-5 words, sentence case). The first chapter starts at the first kept sentence. "
+                'Also give a 4-8 word topic. Reply with JSON only: {"topic": "...", "chapters": [{"id": n, "title": "..."}]}'
+            )
+            schema = {
+                "type": "object",
+                "required": ["chapters"],
+                "properties": {
+                    "topic": {"type": "string", "maxLength": 80},
+                    "chapters": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 12,
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "title"],
+                            "properties": {
+                                "id": {"type": "integer"},
+                                "title": {"type": "string", "minLength": 1, "maxLength": 60},
+                            },
+                        },
+                    },
+                },
+            }
 
             def check(d: dict) -> list[str]:
                 errs = [f"chapter id {c['id']} is not a kept sentence" for c in d["chapters"] if c["id"] not in ids]
@@ -65,8 +89,11 @@ def plan(ctx: Ctx) -> None:
                 if ordered != sorted(ordered):
                     errs.append("chapters must be in order")
                 return errs
+
             try:
-                r = ask_json(prov, system, "\n".join(f"[{s['id']}] {s['text']}" for s in sents if s["id"] not in cut), schema, check)
+                r = ask_json(
+                    prov, system, "\n".join(f"[{s['id']}] {s['text']}" for s in sents if s["id"] not in cut), schema, check
+                )
                 chs, src = r["chapters"], "llm"
                 jsave(ctx.w("plan_llm.json"), r)
             except LLMError as e:
@@ -77,5 +104,8 @@ def plan(ctx: Ctx) -> None:
         if len(w) > 3:
             freq[w] = freq.get(w, 0) + 1
     topic = " ".join(sorted(freq, key=lambda k: -freq[k])[:3])
-    jsave(ctx.w("plan.json"), {"chapters": chs, "source": src, "topic": topic, "keywords": sorted(freq, key=lambda k: -freq[k])[:10]})
+    jsave(
+        ctx.w("plan.json"),
+        {"chapters": chs, "source": src, "topic": topic, "keywords": sorted(freq, key=lambda k: -freq[k])[:10]},
+    )
     log(f"plan: {len(chs)} chapters ({src}): {[c['title'] for c in chs]}")

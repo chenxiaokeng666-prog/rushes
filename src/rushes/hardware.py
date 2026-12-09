@@ -4,6 +4,7 @@ CPU is the guaranteed baseline (and what CI runs). Every stage that can use a GP
 STAGE_BACKENDS; `[hardware] accel = "auto"` picks the fastest backend that is installed AND passes a live probe,
 and every stage falls back to CPU automatically when a GPU path fails at run time.
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -22,7 +23,10 @@ ACCELS = ["auto", "cpu", "cuda", "rocm", "vulkan", "vaapi", "qsv", "amf", "metal
 # "onnx" is ONNX Runtime execution providers (matting, OCR, detection); "torch" is PyTorch devices (plugins).
 STAGE_BACKENDS: dict[str, dict[str, list[str]]] = {
     "transcribe": {"whisper.cpp": ["cuda", "vulkan", "metal", "rocm", "cpu"], "faster-whisper": ["cuda", "cpu"]},
-    "render": {"encode": ["cuda", "videotoolbox", "qsv", "vaapi", "amf", "cpu"], "decode": ["cuda", "videotoolbox", "qsv", "vaapi", "cpu"]},
+    "render": {
+        "encode": ["cuda", "videotoolbox", "qsv", "vaapi", "amf", "cpu"],
+        "decode": ["cuda", "videotoolbox", "qsv", "vaapi", "cpu"],
+    },
     "shorts": {"encode": ["cuda", "videotoolbox", "qsv", "vaapi", "amf", "cpu"]},
     "picture": {"onnx": ["cuda", "rocm", "directml", "metal", "openvino", "cpu"], "torch": ["cuda", "rocm", "metal", "cpu"]},
     "thumbnails": {"onnx": ["cuda", "rocm", "directml", "metal", "openvino", "cpu"]},
@@ -39,8 +43,14 @@ ENCODERS = {
     "amf": {"h264": "h264_amf", "hevc": "hevc_amf", "av1": "av1_amf"},
     "cpu": {"h264": "libx264", "hevc": "libx265", "av1": "libsvtav1"},
 }
-ORT_PROVIDERS = {"cuda": "CUDAExecutionProvider", "rocm": "ROCMExecutionProvider", "directml": "DmlExecutionProvider",
-                 "metal": "CoreMLExecutionProvider", "openvino": "OpenVINOExecutionProvider", "cpu": "CPUExecutionProvider"}
+ORT_PROVIDERS = {
+    "cuda": "CUDAExecutionProvider",
+    "rocm": "ROCMExecutionProvider",
+    "directml": "DmlExecutionProvider",
+    "metal": "CoreMLExecutionProvider",
+    "openvino": "OpenVINOExecutionProvider",
+    "cpu": "CPUExecutionProvider",
+}
 
 CACHE = Path(os.environ.get("RUSHES_CACHE", Path.home() / ".cache" / "rushes"))
 
@@ -101,7 +111,10 @@ def detect(probe_encoders: bool = True) -> dict:
         enc = _cmd(["ffmpeg", "-hide_banner", "-encoders"])
         all_enc = {e for accel in ENCODERS.values() for e in accel.values()}
         ff["encoders"] = sorted(e for e in all_enc if re.search(rf"\s{e}\s", enc))
-        ff["filters"] = {f: bool(re.search(rf"\s{f}\s", _cmd(["ffmpeg", "-hide_banner", "-filters"]))) for f in ("ass", "loudnorm", "ebur128", "libvmaf", "lut3d")}
+        ff["filters"] = {
+            f: bool(re.search(rf"\s{f}\s", _cmd(["ffmpeg", "-hide_banner", "-filters"])))
+            for f in ("ass", "loudnorm", "ebur128", "libvmaf", "lut3d")
+        }
         ff["working_encoders"] = working_encoders(ff["encoders"]) if probe_encoders else {}
 
     tools = {}
@@ -127,9 +140,20 @@ def detect(probe_encoders: bool = True) -> dict:
             ct2_cuda = ctranslate2.get_cuda_device_count()
         except Exception:  # noqa: BLE001
             ct2_cuda = 0
-    return {"os": sysname, "machine": mach, "cpu_count": os.cpu_count(), "gpus": gpus, "vulkan": vulkan,
-            "vaapi_device": render_node(), "ffmpeg": ff, "tools": tools, "node": node_v, "python": py,
-            "onnxruntime_providers": ort, "ctranslate2_cuda_devices": ct2_cuda}
+    return {
+        "os": sysname,
+        "machine": mach,
+        "cpu_count": os.cpu_count(),
+        "gpus": gpus,
+        "vulkan": vulkan,
+        "vaapi_device": render_node(),
+        "ffmpeg": ff,
+        "tools": tools,
+        "node": node_v,
+        "python": py,
+        "onnxruntime_providers": ort,
+        "ctranslate2_cuda_devices": ct2_cuda,
+    }
 
 
 def working_encoders(listed: list[str]) -> dict[str, bool]:
@@ -147,8 +171,23 @@ def working_encoders(listed: list[str]) -> dict[str, bool]:
     for enc in listed:
         accel = next(a for a, m in ENCODERS.items() if enc in m.values())
         pre, vf, _ = encoder_args(accel, enc)
-        cmd = ["ffmpeg", "-v", "error", *pre, "-f", "lavfi", "-i", "testsrc2=s=256x144:d=0.2:r=30",
-               "-vf", ",".join(["format=yuv420p"] + vf), "-c:v", enc, "-f", "null", "-"]
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            *pre,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=256x144:d=0.2:r=30",
+            "-vf",
+            ",".join(["format=yuv420p"] + vf),
+            "-c:v",
+            enc,
+            "-f",
+            "null",
+            "-",
+        ]
         try:
             res[enc] = subprocess.run(cmd, capture_output=True, timeout=30).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
@@ -164,8 +203,11 @@ def working_encoders(listed: list[str]) -> dict[str, bool]:
 def encoder_args(accel: str, enc: str, quality: int = 20) -> tuple[list[str], list[str], list[str]]:
     """(args before -i, filters to append to the video chain, codec args) for an encoder."""
     if accel == "vaapi":
-        return (["-vaapi_device", render_node() or "/dev/dri/renderD128"], ["format=nv12", "hwupload"],
-                ["-c:v", enc, "-qp", str(quality)])
+        return (
+            ["-vaapi_device", render_node() or "/dev/dri/renderD128"],
+            ["format=nv12", "hwupload"],
+            ["-c:v", enc, "-qp", str(quality)],
+        )
     if accel == "cuda":
         return [], [], ["-c:v", enc, "-preset", "p5", "-rc", "vbr", "-cq", str(quality), "-b:v", "0"]
     if accel == "qsv":

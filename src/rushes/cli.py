@@ -10,6 +10,7 @@
 
 Every command takes --json for machine-readable output (agents).
 """
+
 from __future__ import annotations
 
 import argparse
@@ -50,8 +51,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
     ok = run(ctx, args.from_, args.to, args.force, args.only)
     st = load_state(ctx)
-    summary = {"ok": ok, "outdir": str(ctx.outdir), "stages": {k: v.get("status") for k, v in st["stages"].items()},
-               "master": str(ctx.outdir / "out" / "master.mp4") if (ctx.outdir / "out" / "master.mp4").exists() else None}
+    summary = {
+        "ok": ok,
+        "outdir": str(ctx.outdir),
+        "stages": {k: v.get("status") for k, v in st["stages"].items()},
+        "master": str(ctx.outdir / "out" / "master.mp4") if (ctx.outdir / "out" / "master.mp4").exists() else None,
+    }
     failed = [k for k, v in st["stages"].items() if v.get("status") == "failed"]
     if failed:
         summary["error"] = st["stages"][failed[0]].get("error")
@@ -75,7 +80,11 @@ def cmd_stages(args: argparse.Namespace) -> int:
 
     st = load_stages()
     data = [{"name": n, "layer": LAYERS[n], "summary": s.summary, "reads": s.reads, "outputs": s.outputs} for n, s in st.items()]
-    _out(args, data, "\n".join(f"{d['layer']:<8} {d['name']:<11} {d['summary']}\n{'':<20} reads: {', '.join(d['reads'])}" for d in data))
+    _out(
+        args,
+        data,
+        "\n".join(f"{d['layer']:<8} {d['name']:<11} {d['summary']}\n{'':<20} reads: {', '.join(d['reads'])}" for d in data),
+    )
     return 0
 
 
@@ -85,8 +94,11 @@ def cmd_profile(args: argparse.Namespace) -> int:
     a = args.action
     if a == "list":
         rows = P.list_profiles(args.profile_path)
-        _out(args, [{"name": n, "path": str(p), "description": d} for n, p, d in rows],
-             "\n".join(f"{n:<16} {d}" for n, p, d in rows if n != "base"))
+        _out(
+            args,
+            [{"name": n, "path": str(p), "description": d} for n, p, d in rows],
+            "\n".join(f"{n:<16} {d}" for n, p, d in rows if n != "base"),
+        )
         return 0
     if a == "schema":
         from .schema import json_schema, reference_markdown  # noqa: PLC0415
@@ -104,8 +116,11 @@ def cmd_profile(args: argparse.Namespace) -> int:
     if a == "diff":
         pa, pb = P.load(args.name, args.profile_path), P.load(args.other, args.profile_path)
         rows = P.diff(pa, pb)
-        _out(args, [{"key": k, args.name: x, args.other: y} for k, x, y in rows],
-             "\n".join(f"{k:<32} {json.dumps(x):<30} {json.dumps(y)}" for k, x, y in rows) or "identical")
+        _out(
+            args,
+            [{"key": k, args.name: x, args.other: y} for k, x, y in rows],
+            "\n".join(f"{k:<32} {json.dumps(x):<30} {json.dumps(y)}" for k, x, y in rows) or "identical",
+        )
         return 0
     try:
         prof = P.load(args.name, args.profile_path, args.hardware, args.set, validate_it=(a != "validate"))
@@ -123,8 +138,11 @@ def cmd_profile(args: argparse.Namespace) -> int:
         rows = P.explain(prof)
         keys = args.keys or []
         rows = [r for r in rows if not keys or any(r[0] == k or r[0].startswith(k + ".") for k in keys)]
-        _out(args, [{"key": k, "value": v, "from": s} for k, v, s in rows],
-             "\n".join(f"{k:<32} {json.dumps(v)[:60]:<62} {s}" for k, v, s in rows))
+        _out(
+            args,
+            [{"key": k, "value": v, "from": s} for k, v, s in rows],
+            "\n".join(f"{k:<32} {json.dumps(v)[:60]:<62} {s}" for k, v, s in rows),
+        )
         return 0
     return 2
 
@@ -135,8 +153,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     caps = detect(probe_encoders=True)
     accel = args.accel or "auto"
     enc = pick_encoder(accel, "h264", caps)
-    plan = {"render/shorts encode": f"{enc[1]} ({enc[0]})", "transcribe (faster-whisper)": "/".join(asr_device(accel, caps)),
-            "models (onnxruntime)": ", ".join(ort_providers(accel, caps))}
+    plan = {
+        "render/shorts encode": f"{enc[1]} ({enc[0]})",
+        "transcribe (faster-whisper)": "/".join(asr_device(accel, caps)),
+        "models (onnxruntime)": ", ".join(ort_providers(accel, caps)),
+    }
     data = {"caps": caps, "suggested_hardware_profile": suggest_profile(caps), "plan": plan, "stage_backends": STAGE_BACKENDS}
     if args.json:
         _out(args, data, "")
@@ -148,7 +169,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if ff.get("present"):
         L.append(f"ffmpeg: {ff['version']}")
         L.append(f"  hwaccels: {', '.join(ff['hwaccels']) or 'none'}")
-        L.append("  encoders: " + ", ".join(f"{e}{'' if ff['working_encoders'].get(e, e.startswith('lib')) else ' (listed, not working)'}" for e in ff["encoders"]))
+        L.append(
+            "  encoders: "
+            + ", ".join(
+                f"{e}{'' if ff['working_encoders'].get(e, e.startswith('lib')) else ' (listed, not working)'}"
+                for e in ff["encoders"]
+            )
+        )
         L.append("  filters: " + ", ".join(f"{k}{'' if v else ' (missing)'}" for k, v in ff["filters"].items()))
     else:
         L.append("ffmpeg: NOT FOUND (required): install ffmpeg 6+ and put it on PATH")
@@ -158,7 +185,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     L.append("python extras: " + ", ".join(f"{k}{'' if v else ' (-)'}" for k, v in caps["python"].items()))
     if caps["onnxruntime_providers"]:
         L.append(f"onnxruntime providers: {', '.join(caps['onnxruntime_providers'])}")
-    L.append(f"suggested hardware profile: {data['suggested_hardware_profile']}  (rushes run ... --hardware {data['suggested_hardware_profile']})")
+    L.append(
+        f"suggested hardware profile: {data['suggested_hardware_profile']}  (rushes run ... --hardware {data['suggested_hardware_profile']})"
+    )
     L.append(f"with accel={accel}: " + "; ".join(f"{k}: {v}" for k, v in plan.items()))
     print("\n".join(L))
     return 0 if caps["tools"]["ffmpeg"] else 1
@@ -173,7 +202,10 @@ def cmd_deps(args: argparse.Namespace) -> int:
             print(json.dumps(rows, indent=1))
         else:
             for r in rows:
-                print(f"{r['status']:<9} {r['id']:<34} pinned {r['pinned'][:28]:<30} latest {r['latest']}" + (f"  ({r.get('error')})" if r.get("error") else ""))
+                print(
+                    f"{r['status']:<9} {r['id']:<34} pinned {r['pinned'][:28]:<30} latest {r['latest']}"
+                    + (f"  ({r.get('error')})" if r.get("error") else "")
+                )
             out = sum(r["status"] == "outdated" for r in rows)
             print(f"{len(rows)} components, {out} outdated, {sum(r['status'] == 'error' for r in rows)} errors")
         return 3 if args.fail_outdated and any(r["status"] == "outdated" for r in rows) else 0
@@ -221,8 +253,14 @@ def cmd_publish(args: argparse.Namespace) -> int:
             print("no shorts in this run", file=sys.stderr)
             return 2
         s = sh[args.short - 1]
-        meta = dict(meta, video=s["file"], thumbnail=None, captions=None, chapters=[],
-                    snippet=dict(meta["snippet"], title=s["title"][:100] or meta["snippet"]["title"], description=s["text"][:4900]))
+        meta = dict(
+            meta,
+            video=s["file"],
+            thumbnail=None,
+            captions=None,
+            chapters=[],
+            snippet=dict(meta["snippet"], title=s["title"][:100] or meta["snippet"]["title"], description=s["text"][:4900]),
+        )
     privacy = args.privacy or prof.get("publish.privacy", "private")
     try:
         body, part = build_body(meta, privacy, args.confirm_public)
@@ -248,7 +286,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--profile", "-p", default="talking-head", help="profile name or path (default talking-head)")
             p.add_argument("--profile-path", action="append", default=[], help="extra profile directory (repeatable)")
             p.add_argument("--hardware", help="hardware preset to overlay (cpu, nvidia, amd, intel, apple)")
-            p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override one profile key, e.g. cut.max_pause=0.6")
+            p.add_argument(
+                "--set", action="append", default=[], metavar="KEY=VALUE", help="override one profile key, e.g. cut.max_pause=0.6"
+            )
 
     p = sub.add_parser("run", help="run the pipeline on a take folder")
     p.add_argument("take")
@@ -286,7 +326,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_profile)
 
     p = sub.add_parser("doctor", help="detect hardware, accelerators and tools")
-    p.add_argument("--accel", choices=["auto", "cpu", "cuda", "rocm", "vulkan", "vaapi", "qsv", "amf", "metal", "videotoolbox", "directml", "openvino"])
+    p.add_argument(
+        "--accel",
+        choices=["auto", "cpu", "cuda", "rocm", "vulkan", "vaapi", "qsv", "amf", "metal", "videotoolbox", "directml", "openvino"],
+    )
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_doctor)
 

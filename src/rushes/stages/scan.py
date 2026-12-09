@@ -4,6 +4,7 @@ Built-in patterns cover common key/token formats, private keys, spoken passwords
 card numbers (Luhn-checked). gitleaks (MIT) adds its rule set when installed. OCR of kept frames (RapidOCR, Apache-2.0)
 is opt-in via [scan] ocr and the rushes[ocr] extra.
 """
+
 from __future__ import annotations
 
 import re
@@ -54,12 +55,19 @@ def scan_text(text: str, secrets: bool = True, pii: bool = True, words: list[str
 def gitleaks(text: str) -> list[dict]:
     if not which("gitleaks"):
         return []
-    r = subprocess.run(["gitleaks", "stdin", "--no-banner", "--report-format", "json", "--report-path", "-", "--exit-code", "0"],
-                       input=text, capture_output=True, text=True)
+    r = subprocess.run(
+        ["gitleaks", "stdin", "--no-banner", "--report-format", "json", "--report-path", "-", "--exit-code", "0"],
+        input=text,
+        capture_output=True,
+        text=True,
+    )
     try:
         import json  # noqa: PLC0415
 
-        return [{"kind": "secret", "rule": f"gitleaks:{f.get('RuleID')}", "match": f.get("Secret", "")[:8] + "..."} for f in json.loads(r.stdout or "[]")]
+        return [
+            {"kind": "secret", "rule": f"gitleaks:{f.get('RuleID')}", "match": f.get("Secret", "")[:8] + "..."}
+            for f in json.loads(r.stdout or "[]")
+        ]
     except ValueError:
         return []
 
@@ -78,7 +86,23 @@ def ocr_frames(ctx: Ctx, edl: dict) -> list[dict]:
         t = p["src0"] + 0.5
         while t < p["src1"]:
             f = d / f"f{i:04d}_{t:.1f}.png"
-            run(["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", edl["source"], "-frames:v", "1", "-vf", "scale=1280:-2", f])
+            run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-ss",
+                    f"{t:.2f}",
+                    "-i",
+                    edl["source"],
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=1280:-2",
+                    f,
+                ]
+            )
             res = eng(str(f))
             txt = " ".join(getattr(res, "txts", None) or [])
             for h in scan_text(txt, bool(ctx.p("scan.secrets")), bool(ctx.p("scan.pii")), ctx.p("scan.words")):
@@ -115,8 +139,13 @@ def scan(ctx: Ctx) -> None:
     res = {"enabled": True, "policy": policy, "hits": hits, "review": review if policy != "warn" else []}
     jsave(ctx.w("scan.json"), res)
     for h in hits:
-        log(f"scan: {h['kind']} {h['rule']} at {h.get('src_t', '?')}s" + (f" (sentence {h['sentence']})" if "sentence" in h else ""))
+        log(
+            f"scan: {h['kind']} {h['rule']} at {h.get('src_t', '?')}s"
+            + (f" (sentence {h['sentence']})" if "sentence" in h else "")
+        )
     if review and policy == "fail":
-        raise StageFailed(f"{len(review)} secret/personal-data hit(s) in the kept edit. Add the sentence ids to edits.json "
-                          f'{{"cut": [...]}} in the take folder (or set [scan] on_hit = "cut"), then re-run. Details: work/scan.json')
+        raise StageFailed(
+            f"{len(review)} secret/personal-data hit(s) in the kept edit. Add the sentence ids to edits.json "
+            f'{{"cut": [...]}} in the take folder (or set [scan] on_hit = "cut"), then re-run. Details: work/scan.json'
+        )
     log(f"scan: {len(hits)} hit(s), policy {policy}")

@@ -1,4 +1,5 @@
 """ingest: find the media in the take folder, probe it, extract the master audio and sync any extra files."""
+
 from __future__ import annotations
 
 import fnmatch
@@ -69,17 +70,47 @@ def ingest(ctx: Ctx) -> None:
     if vs is None:
         raise StageFailed(f"{main.name} has no video stream")
     aud = audio_streams(pr)
-    info = {"main": str(main), "cam": str(cam) if cam else None, "audio_file": str(ext_audio) if ext_audio else None,
-            "duration": float(pr["format"]["duration"]), "width": vs.get("width"), "height": vs.get("height"),
-            "fps": fps_of(vs), "codec": vs.get("codec_name"), "rotation": int((vs.get("tags") or {}).get("rotate", 0) or 0),
-            "audio_streams": len(aud), "offsets": {}}
+    info = {
+        "main": str(main),
+        "cam": str(cam) if cam else None,
+        "audio_file": str(ext_audio) if ext_audio else None,
+        "duration": float(pr["format"]["duration"]),
+        "width": vs.get("width"),
+        "height": vs.get("height"),
+        "fps": fps_of(vs),
+        "codec": vs.get("codec_name"),
+        "rotation": int((vs.get("tags") or {}).get("rotate", 0) or 0),
+        "audio_streams": len(aud),
+        "offsets": {},
+    }
     src_audio = ext_audio or main
     if not ext_audio and not aud:
         raise StageFailed(f"{main.name} has no audio stream and no [ingest] audio file was found")
     track = 0 if ext_audio else min(int(ctx.p("ingest.audio_track", 0)), len(aud) - 1)
-    run(["ffmpeg", "-v", "error", "-y", "-i", src_audio, "-map", f"0:a:{track}", "-ac", "1", "-ar", "48000", "-c:a", "pcm_f32le", ctx.w("voice.wav")])
-    log(f"ingest: main={main.name} {info['width']}x{info['height']}@{info['fps']:.2f} {info['duration']:.1f}s"
-        + (f" cam={cam.name}" if cam else "") + (f" audio={ext_audio.name}" if ext_audio else ""))
+    run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            src_audio,
+            "-map",
+            f"0:a:{track}",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_f32le",
+            ctx.w("voice.wav"),
+        ]
+    )
+    log(
+        f"ingest: main={main.name} {info['width']}x{info['height']}@{info['fps']:.2f} {info['duration']:.1f}s"
+        + (f" cam={cam.name}" if cam else "")
+        + (f" audio={ext_audio.name}" if ext_audio else "")
+    )
     # sync: every extra file is placed on the master audio's clock (file_t = master_t + offset)
     extras = {"cam": cam} | ({"main": main} if ext_audio else {})
     if ctx.p("ingest.sync") == "xcorr":
@@ -92,7 +123,27 @@ def ingest(ctx: Ctx) -> None:
                 log(f"ingest: {role} has no audio; offset 0 assumed")
                 continue
             tmp = ctx.w(f"{role}_audio.wav")
-            run(["ffmpeg", "-v", "error", "-y", "-i", f, "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-t", "180", "-c:a", "pcm_f32le", tmp])
+            run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    f,
+                    "-map",
+                    "0:a:0",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "8000",
+                    "-t",
+                    "180",
+                    "-c:a",
+                    "pcm_f32le",
+                    tmp,
+                ]
+            )
             off, conf = xcorr_offset(ref, _load8k(tmp), 8000)
             info["offsets"][role] = round(off, 4)
             info["offsets"][role + "_confidence"] = round(conf, 2)

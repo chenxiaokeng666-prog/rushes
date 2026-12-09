@@ -3,6 +3,7 @@
 Hard findings fail the stage; soft findings are reported. Rules are generic; a creator adds their own word lists in
 their profile ([lint] banned / soft, [scan] words) instead of code.
 """
+
 from __future__ import annotations
 
 import re
@@ -11,7 +12,9 @@ from typing import Iterable
 PLATFORM_LIMITS = {"title": 100, "description": 5000, "tags_chars": 500}
 
 
-def lint_text(text: str, banned: Iterable[str] = (), soft: Iterable[str] = ()) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+def lint_text(
+    text: str, banned: Iterable[str] = (), soft: Iterable[str] = ()
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     hard, sft = [], []
     for p in banned:
         for m in re.finditer(p, text, re.I):

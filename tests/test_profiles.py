@@ -31,12 +31,13 @@ def test_schema_file_in_sync():
 
 
 def test_reference_doc_in_sync():
-    assert (ROOT / "docs" / "profile-reference.md").read_text() == reference_markdown(), \
+    assert (ROOT / "docs" / "profile-reference.md").read_text() == reference_markdown(), (
         "run: rushes profile schema --markdown > docs/profile-reference.md"
+    )
 
 
 def test_extends_chain_and_provenance():
-    prof = P.load("vlog")                        # vlog -> talking-head -> base
+    prof = P.load("vlog")  # vlog -> talking-head -> base
     names = [p.stem for p in prof.chain]
     assert names == ["vlog", "talking-head", "base"]
     assert prof.get("cut.max_pause") == 1.1 and prof.source["cut.max_pause"].endswith("vlog.toml")
@@ -68,11 +69,13 @@ def test_user_profile_shadows_and_extends_builtin(tmp_path):
     (tmp_path / "talking-head.toml").write_text('extends = "talking-head"\n[cut]\nmax_pause = 0.6\n')
     prof = P.load("talking-head", [str(tmp_path)])
     assert prof.get("cut.max_pause") == 0.6
-    assert prof.get("picture.fit") == "crop"     # still inherits the built-in talking-head
+    assert prof.get("picture.fit") == "crop"  # still inherits the built-in talking-head
 
 
 def test_brand_file(tmp_path):
-    (tmp_path / "brand.toml").write_text('[brand]\nname = "Example Show"\naccent_color = "#ff8800"\n[brand.links]\nSite = "https://example.org"\n')
+    (tmp_path / "brand.toml").write_text(
+        '[brand]\nname = "Example Show"\naccent_color = "#ff8800"\n[brand.links]\nSite = "https://example.org"\n'
+    )
     (tmp_path / "show.toml").write_text('extends = "talking-head"\nbrand = "brand.toml"\n')
     prof = P.load("show", [str(tmp_path)])
     assert prof.get("brand_values.accent_color") == "#ff8800"

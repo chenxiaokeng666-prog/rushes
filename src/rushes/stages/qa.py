@@ -4,6 +4,7 @@ Gates: resolution, A/V duration match, integrated loudness and true peak (measur
 no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean, EDL valid,
 caption lint, content lint on the captions. Writes out/qa.json and a contact sheet.
 """
+
 from __future__ import annotations
 
 import math
@@ -20,12 +21,31 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     step = max(2.0, runtime / 48)
     n = max(1, int(runtime / step))
     rows = math.ceil(n / 6)
-    run(["ffmpeg", "-v", "error", "-y", "-i", src, "-vf", f"fps=1/{step:.3f},scale=320:-2,tile=6x{rows}:padding=4:margin=4",
-         "-frames:v", "1", "-q:v", "4", dst])
+    run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            src,
+            "-vf",
+            f"fps=1/{step:.3f},scale=320:-2,tile=6x{rows}:padding=4:margin=4",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "4",
+            dst,
+        ]
+    )
 
 
-@stage("qa", reads=["qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"],
-       inputs=["out/master.mp4", "work/edl.json", "work/scan.json", "work/captions.json"], outputs=["out/qa.json"])
+@stage(
+    "qa",
+    reads=["qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"],
+    inputs=["out/master.mp4", "work/edl.json", "work/scan.json", "work/captions.json"],
+    outputs=["out/qa.json"],
+)
 def qa(ctx: Ctx) -> None:
     """Deterministic gates on the master (picture, sound, sync, pauses, platform limits, scan, captions, lint)."""
     Q = ctx.profile.section("qa")
@@ -49,7 +69,9 @@ def qa(ctx: Ctx) -> None:
     m = measure(wav, [(w[0], w[1]) for w in ow] or None)
     wav.unlink()
     target = float(ctx.p("audio.target_lufs"))
-    info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {"target": target}
+    info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {
+        "target": target
+    }
     g["loudness"] = abs(m["I"] - target) <= float(Q["loudness_tolerance"])
     g["true_peak"] = m["TP"] <= float(Q["max_true_peak"])
     g["no_clipping"] = m["clipped"] == 0

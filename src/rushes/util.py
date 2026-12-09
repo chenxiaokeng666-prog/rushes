@@ -1,4 +1,5 @@
 """Small shared helpers: subprocess wrappers, JSON IO, hashing, logging."""
+
 from __future__ import annotations
 
 import hashlib
@@ -17,7 +18,7 @@ QUIET = os.environ.get("RUSHES_QUIET") == "1"
 
 def log(*a: Any) -> None:
     if not QUIET:
-        print(f'[{time.strftime("%H:%M:%S")}]', *a, file=sys.stderr, flush=True)
+        print(f"[{time.strftime('%H:%M:%S')}]", *a, file=sys.stderr, flush=True)
 
 
 def run(cmd: Iterable[Any], **k: Any) -> subprocess.CompletedProcess:
@@ -92,7 +93,7 @@ def extract_json(txt: str) -> Any:
         s = m.group(1)
     else:
         starts = [i for i in (txt.find("{"), txt.find("[")) if i >= 0]
-        s = txt[min(starts):] if starts else txt
+        s = txt[min(starts) :] if starts else txt
     return json.JSONDecoder().raw_decode(s.strip())[0]
 
 

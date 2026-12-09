@@ -1,4 +1,5 @@
 """End-to-end: the CC0 sample take through every stage on CPU, then the cache behaviour."""
+
 import json
 
 import pytest
@@ -14,14 +15,29 @@ pytestmark = [pytest.mark.e2e, pytest.mark.skipif(not has_ffmpeg(), reason="need
 
 def test_sample_take_end_to_end(sample_take, tmp_path):
     out = tmp_path / "out"
-    rc = main(["run", str(sample_take), "--profile", "talking-head", "--hardware", "cpu", "--out", str(out),
-               "--set", "render.width=640", "--set", "render.height=360", "--json"])
+    rc = main(
+        [
+            "run",
+            str(sample_take),
+            "--profile",
+            "talking-head",
+            "--hardware",
+            "cpu",
+            "--out",
+            str(out),
+            "--set",
+            "render.width=640",
+            "--set",
+            "render.height=360",
+            "--json",
+        ]
+    )
     assert rc == 0
     qa = json.loads((out / "out" / "qa.json").read_text())
     assert qa["pass"], qa["failed"]
     edl = json.loads((out / "work" / "edl.json").read_text())
-    assert edl["runtime"] < edl["source_duration"] * 0.75          # pauses, retakes, filler and editor talk removed
-    assert {2, 4, 6} <= set(edl["cut_sentences"])                  # the false start, "Um." and "let me say that again"
+    assert edl["runtime"] < edl["source_duration"] * 0.75  # pauses, retakes, filler and editor talk removed
+    assert {2, 4, 6} <= set(edl["cut_sentences"])  # the false start, "Um." and "let me say that again"
     meta = json.loads((out / "out" / "meta.json").read_text())
     assert meta["status"]["privacyStatus"] == "private"
     for f in ("master.mp4", "captions.srt", "captions.vtt", "thumbnail_1.jpg", "short_1.mp4", "contact.jpg"):
@@ -47,7 +63,26 @@ def test_sample_take_end_to_end(sample_take, tmp_path):
 
 def test_publish_dry_run_is_private(sample_take, tmp_path):
     out = tmp_path / "o"
-    assert main(["run", str(sample_take), "--hardware", "cpu", "--out", str(out), "--set", "render.width=640",
-                 "--set", "render.height=360", "--set", "shorts.count=0", "--set", "thumbnails.count=1"]) == 0
+    assert (
+        main(
+            [
+                "run",
+                str(sample_take),
+                "--hardware",
+                "cpu",
+                "--out",
+                str(out),
+                "--set",
+                "render.width=640",
+                "--set",
+                "render.height=360",
+                "--set",
+                "shorts.count=0",
+                "--set",
+                "thumbnails.count=1",
+            ]
+        )
+        == 0
+    )
     assert main(["publish", str(sample_take), "--hardware", "cpu", "--out", str(out), "--dry-run"]) == 0
     assert main(["publish", str(sample_take), "--hardware", "cpu", "--out", str(out), "--dry-run", "--privacy", "public"]) == 3

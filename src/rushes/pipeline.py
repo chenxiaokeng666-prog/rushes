@@ -12,6 +12,7 @@ Stages run in layers, most fundamental first, and nothing is derived from a mast
 Each stage is cached on a key made of: its code, the files it reads, and exactly the profile keys it reads. Edit one
 profile key and re-run: only the stages that read it (and the stages whose inputs they change) run again.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -26,14 +27,54 @@ from typing import Any, Callable
 from .profiles import Profile
 from .util import fhash, jload, jsave, log, now, vhash
 
-STAGE_NAMES = ["ingest", "transcribe", "retakes", "plan", "cut", "scan", "picture", "audio", "captions", "render", "qa",
-               "package", "thumbnails", "shorts"]
-LAYERS = {"ingest": "source", "transcribe": "words", "retakes": "words", "plan": "words", "cut": "words", "scan": "safety",
-          "picture": "picture", "audio": "picture", "captions": "picture", "render": "picture", "qa": "gate",
-          "package": "derived", "thumbnails": "derived", "shorts": "derived"}
-MODULES = {"ingest": "ingest", "transcribe": "transcribe", "retakes": "retakes", "plan": "plan", "cut": "cut", "scan": "scan",
-           "picture": "picture", "audio": "audio", "captions": "captions", "render": "render", "qa": "qa",
-           "package": "package", "thumbnails": "thumbnails", "shorts": "shorts"}
+STAGE_NAMES = [
+    "ingest",
+    "transcribe",
+    "retakes",
+    "plan",
+    "cut",
+    "scan",
+    "picture",
+    "audio",
+    "captions",
+    "render",
+    "qa",
+    "package",
+    "thumbnails",
+    "shorts",
+]
+LAYERS = {
+    "ingest": "source",
+    "transcribe": "words",
+    "retakes": "words",
+    "plan": "words",
+    "cut": "words",
+    "scan": "safety",
+    "picture": "picture",
+    "audio": "picture",
+    "captions": "picture",
+    "render": "picture",
+    "qa": "gate",
+    "package": "derived",
+    "thumbnails": "derived",
+    "shorts": "derived",
+}
+MODULES = {
+    "ingest": "ingest",
+    "transcribe": "transcribe",
+    "retakes": "retakes",
+    "plan": "plan",
+    "cut": "cut",
+    "scan": "scan",
+    "picture": "picture",
+    "audio": "audio",
+    "captions": "captions",
+    "render": "render",
+    "qa": "qa",
+    "package": "package",
+    "thumbnails": "thumbnails",
+    "shorts": "shorts",
+}
 
 
 class StageFailed(Exception):
@@ -65,6 +106,7 @@ def stage(name: str, reads: list[str], inputs: Callable | list[str], outputs: li
         doc = (inspect.getdoc(fn) or "").splitlines()
         REGISTRY[name] = Stage(name, fn, reads, inputs, outputs, doc[0] if doc else "", version, inspect.getsourcefile(fn) or "")
         return fn
+
     return deco
 
 
@@ -130,8 +172,14 @@ def _code_hash(st: Stage) -> str:
 
 def cache_key(ctx: Ctx, st: Stage) -> str:
     extra = [ctx.take / "edits.json"] if st.name in ("cut", "plan", "scan") else []
-    return vhash({"stage": st.name, "code": _code_hash(st), "profile": ctx.profile.subset(st.reads),
-                  "inputs": fhash(st.input_paths(ctx) + extra)})
+    return vhash(
+        {
+            "stage": st.name,
+            "code": _code_hash(st),
+            "profile": ctx.profile.subset(st.reads),
+            "inputs": fhash(st.input_paths(ctx) + extra),
+        }
+    )
 
 
 def state_path(ctx: Ctx) -> Path:
@@ -140,14 +188,20 @@ def state_path(ctx: Ctx) -> Path:
 
 def load_state(ctx: Ctx) -> dict:
     p = state_path(ctx)
-    return jload(p) if p.exists() else {"take": str(ctx.take), "profile": ctx.profile.name, "created": now(), "stages": {}, "history": []}
+    return (
+        jload(p)
+        if p.exists()
+        else {"take": str(ctx.take), "profile": ctx.profile.name, "created": now(), "stages": {}, "history": []}
+    )
 
 
 def mark(ctx: Ctx, name: str, status: str, **info: Any) -> None:
     st = load_state(ctx)
     s = st["stages"].setdefault(name, {})
     s.update(status=status, at=now(), **info)
-    st["history"].append({"at": now(), "stage": name, "status": status, **{k: v for k, v in info.items() if k in ("note", "error")}})
+    st["history"].append(
+        {"at": now(), "stage": name, "status": status, **{k: v for k, v in info.items() if k in ("note", "error")}}
+    )
     st["history"] = st["history"][-500:]
     jsave(state_path(ctx), st)
 
@@ -186,7 +240,7 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
 
 def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool = False, only: list[str] | None = None) -> bool:
     stages = load_stages()
-    names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]):STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
+    names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]) : STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
     for n in names:
         if not run_stage(ctx, stages[n], force=force and (not only or n in only)):
             return False

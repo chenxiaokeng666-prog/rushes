@@ -5,6 +5,7 @@ v0.1 (simple, working): layout (single / picture-in-picture camera), aspect fit 
 mattes + a temporal alpha filter, deterministic skin retouch) are opt-in and listed in [picture] plugins; they are on the
 roadmap for v0.2 and documented in docs/stages/picture.md.
 """
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,7 +13,10 @@ from pathlib import Path
 from ..pipeline import Ctx, StageFailed, stage
 from ..util import jload, jsave, log
 
-KNOWN_PLUGINS = {"bgblur": "v0.2 (BiRefNet matte via rembg + temporal alpha filter)", "skin": "v0.2 (frequency-separation skin evening)"}
+KNOWN_PLUGINS = {
+    "bgblur": "v0.2 (BiRefNet matte via rembg + temporal alpha filter)",
+    "skin": "v0.2 (frequency-separation skin evening)",
+}
 
 
 def fit_chain(fit: str, w: int, h: int) -> str:
@@ -20,8 +24,10 @@ def fit_chain(fit: str, w: int, h: int) -> str:
     if fit == "crop":
         return f"[in]scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},setsar=1[out]"
     if fit == "blur":
-        return (f"[in]split[a][b];[a]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=20:2,eq=brightness=-0.06[bg];"
-                f"[b]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[out]")
+        return (
+            f"[in]split[a][b];[a]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=20:2,eq=brightness=-0.06[bg];"
+            f"[b]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[out]"
+        )
     return f"[in]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[out]"
 
 
@@ -49,9 +55,21 @@ def picture(ctx: Ctx) -> None:
     if P["eq"]:
         pre.append(f"eq={P['eq']}")
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
-    plan = {"layout": layout, "fit": P["fit"], "pre": pre, "width": W, "height": H,
-            "pip": {"corner": P["pip_corner"], "size": P["pip_size"], "margin": P["pip_margin"],
-                    "offset": ing.get("offsets", {}).get("cam", 0.0)} if layout == "pip" else None,
-            "plugins_skipped": P.get("plugins") or []}
+    plan = {
+        "layout": layout,
+        "fit": P["fit"],
+        "pre": pre,
+        "width": W,
+        "height": H,
+        "pip": {
+            "corner": P["pip_corner"],
+            "size": P["pip_size"],
+            "margin": P["pip_margin"],
+            "offset": ing.get("offsets", {}).get("cam", 0.0),
+        }
+        if layout == "pip"
+        else None,
+        "plugins_skipped": P.get("plugins") or [],
+    }
     jsave(ctx.w("picture.json"), plan)
     log(f"picture: {layout}, fit {P['fit']}, filters {pre or 'none'}")

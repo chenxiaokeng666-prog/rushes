@@ -7,6 +7,7 @@ and upload() re-reads the video's status after the insert and raises if it diffe
 Credentials: an OAuth client file of your own Google Cloud project (env RUSHES_YOUTUBE_CLIENT_SECRETS) and a cached
 token (env RUSHES_YOUTUBE_TOKEN, default ~/.config/rushes/youtube-token.json). Nothing is stored in profiles.
 """
+
 from __future__ import annotations
 
 import os
@@ -93,15 +94,22 @@ def upload(meta: dict, privacy: str | None = None, confirm_public: bool = False,
     got = read_privacy(yt, vid)
     out = {"video_id": vid, "requested": body["status"]["privacyStatus"], "read_back": got}
     if got != body["status"]["privacyStatus"]:
-        raise PublishError(f"privacy mismatch after upload: requested {out['requested']}, YouTube reports {got} (video {vid}). Fix it in Studio now.")
+        raise PublishError(
+            f"privacy mismatch after upload: requested {out['requested']}, YouTube reports {got} (video {vid}). Fix it in Studio now."
+        )
     thumb = meta.get("thumbnail")
     if thumb and Path(thumb).exists():
         yt.thumbnails().set(videoId=vid, media_body=MediaFileUpload(thumb)).execute()
     cap = meta.get("captions")
     if cap and Path(cap).exists():
-        yt.captions().insert(part="snippet", body={"snippet": {"videoId": vid, "language": meta["snippet"].get("defaultLanguage", "en"),
-                                                               "name": ""}}, media_body=MediaFileUpload(cap)).execute()
+        yt.captions().insert(
+            part="snippet",
+            body={"snippet": {"videoId": vid, "language": meta["snippet"].get("defaultLanguage", "en"), "name": ""}},
+            media_body=MediaFileUpload(cap),
+        ).execute()
     if meta.get("playlist"):
-        yt.playlistItems().insert(part="snippet", body={"snippet": {"playlistId": meta["playlist"],
-                                                                    "resourceId": {"kind": "youtube#video", "videoId": vid}}}).execute()
+        yt.playlistItems().insert(
+            part="snippet",
+            body={"snippet": {"playlistId": meta["playlist"], "resourceId": {"kind": "youtube#video", "videoId": vid}}},
+        ).execute()
     return out

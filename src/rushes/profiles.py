@@ -8,6 +8,7 @@ A profile holds everything that makes one kind of video look and feel right. Pro
 Search path, first match wins: --profile-path dirs, $RUSHES_PROFILE_PATH (os.pathsep-separated), ./profiles,
 ~/.config/rushes/profiles, then the built-in profiles shipped with Rushes.
 """
+
 from __future__ import annotations
 
 import copy
@@ -48,8 +49,11 @@ def find(name: str, extra: list[str] | None = None, sub: str = "") -> Path:
             return c.resolve()
     avail = sorted({q.stem for d in search_path(extra) for q in ((d / sub) if sub else d).glob("*.toml")})
     hint = difflib.get_close_matches(name, avail, n=1)
-    raise ProfileError(f"no {sub.rstrip('/') or 'profile'} named '{name}'" + (f" (did you mean '{hint[0]}'?)" if hint else "")
-                       + f". Available: {', '.join(avail)}")
+    raise ProfileError(
+        f"no {sub.rstrip('/') or 'profile'} named '{name}'"
+        + (f" (did you mean '{hint[0]}'?)" if hint else "")
+        + f". Available: {', '.join(avail)}"
+    )
 
 
 def list_profiles(extra: list[str] | None = None) -> list[tuple[str, Path, str]]:
@@ -102,8 +106,8 @@ def unflatten(flat: dict[str, Any]) -> dict[str, Any]:
 class Profile:
     name: str
     path: Path
-    values: dict[str, Any]                      # flat dotted keys -> value
-    source: dict[str, str] = field(default_factory=dict)   # flat key -> file it came from
+    values: dict[str, Any]  # flat dotted keys -> value
+    source: dict[str, str] = field(default_factory=dict)  # flat key -> file it came from
     chain: list[Path] = field(default_factory=list)
     platforms: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -130,8 +134,13 @@ def _layer(flat: dict[str, Any], source: dict[str, str], data: dict[str, Any], l
         source[k] = label
 
 
-def load(name: str, extra: list[str] | None = None, hardware: str | None = None, overrides: list[str] | None = None,
-         validate_it: bool = True) -> Profile:
+def load(
+    name: str,
+    extra: list[str] | None = None,
+    hardware: str | None = None,
+    overrides: list[str] | None = None,
+    validate_it: bool = True,
+) -> Profile:
     path = find(name, extra)
     chain: list[Path] = []
     p: Path | None = path
@@ -220,7 +229,10 @@ def validate(prof: Profile) -> list[str]:
                 known = list((e.schema.get("properties") or {}).keys())
                 hint = difflib.get_close_matches(k, known, n=1)
                 src = prof.source.get(full) or next((s for kk, s in prof.source.items() if kk.startswith(full + ".")), "?")
-                errs.append(f"{full}: unknown key (in {src})" + (f"; did you mean '{hint[0]}'?" if hint else f"; known keys: {', '.join(known)}"))
+                errs.append(
+                    f"{full}: unknown key (in {src})"
+                    + (f"; did you mean '{hint[0]}'?" if hint else f"; known keys: {', '.join(known)}")
+                )
             continue
         src = prof.source.get(path, "?")
         errs.append(f"{path}: {e.message} (in {src})")
@@ -241,15 +253,22 @@ def explain(prof: Profile) -> list[tuple[str, Any, str]]:
     rows = []
     for k in sorted(prof.values):
         src = prof.source.get(k, "(derived)")
-        label = "base (built-in)" if src == base else (src.replace(str(BUILTIN.resolve()) + os.sep, "built-in:") if src.startswith(str(BUILTIN.resolve())) else src)
+        label = (
+            "base (built-in)"
+            if src == base
+            else (src.replace(str(BUILTIN.resolve()) + os.sep, "built-in:") if src.startswith(str(BUILTIN.resolve())) else src)
+        )
         rows.append((k, prof.values[k], label))
     return rows
 
 
 def diff(a: Profile, b: Profile) -> list[tuple[str, Any, Any]]:
     keys = sorted(set(a.values) | set(b.values))
-    return [(k, a.values.get(k, "(unset)"), b.values.get(k, "(unset)")) for k in keys
-            if a.values.get(k, "(unset)") != b.values.get(k, "(unset)") and k != "name"]
+    return [
+        (k, a.values.get(k, "(unset)"), b.values.get(k, "(unset)"))
+        for k in keys
+        if a.values.get(k, "(unset)") != b.values.get(k, "(unset)") and k != "name"
+    ]
 
 
 def new(name: str, extends: str, dest_dir: Path, description: str = "") -> Path:
@@ -260,7 +279,7 @@ def new(name: str, extends: str, dest_dir: Path, description: str = "") -> Path:
     find(extends)  # must exist
     p.write_text(f'''# {name}: your profile. Only write what differs from "{extends}"; `rushes profile explain {name}` shows every
 # effective value and where it came from. Keys: docs/profile-reference.md.
-description = "{description or f'My {extends} videos'}"
+description = "{description or f"My {extends} videos"}"
 extends = "{extends}"
 # brand = "brand.toml"
 changelog = ["created from {extends}"]

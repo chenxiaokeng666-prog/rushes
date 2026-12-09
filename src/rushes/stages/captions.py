@@ -3,6 +3,7 @@
 Chunking rules (deterministic): phrases split at punctuation and natural pauses (> 0.28 s); at most max_chars per line;
 a chunk never ends on a function word (it moves to the next chunk); tiny or function-word-only chunks join a neighbour.
 """
+
 from __future__ import annotations
 
 import re
@@ -13,7 +14,9 @@ from ..lint import captions as lint_captions
 from ..pipeline import Ctx, stage
 from ..util import jload, jsave, log
 
-STOP = set("and the of to my i a an in on at for with but or so that this is was it as from by be are like your our their his her".split())
+STOP = set(
+    "and the of to my i a an in on at for with but or so that this is was it as from by be are like your our their his her".split()
+)
 
 
 def bare(w: str) -> str:
@@ -26,14 +29,20 @@ def output_words(words: list[dict], pieces: list[dict]) -> list[list]:
     for w in words:
         for p in pieces:
             if p["src0"] - 0.01 <= w["t0"] and w["t1"] <= p["src1"] + 0.01:
-                ow.append([round(p["out0"] + max(0.0, w["t0"] - p["src0"]), 3), round(p["out0"] + min(w["t1"], p["src1"]) - p["src0"], 3), w["w"]])
+                ow.append(
+                    [
+                        round(p["out0"] + max(0.0, w["t0"] - p["src0"]), 3),
+                        round(p["out0"] + min(w["t1"], p["src1"]) - p["src0"], 3),
+                        w["w"],
+                    ]
+                )
                 break
-    for i, w in enumerate(ow[:-1]):        # a word before a long break (cut tail) closes the sentence
+    for i, w in enumerate(ow[:-1]):  # a word before a long break (cut tail) closes the sentence
         if ow[i + 1][0] - w[1] > 1.0 and not re.search(r"[.?!,;:]$", w[2]) and ow[i + 1][2][:1].isupper():
             w[2] += "."
     if ow and not re.search(r"[.?!]$", ow[-1][2]):
         ow[-1][2] += "."
-    for i, w in enumerate(ow):             # sentence-initial capital after a cut
+    for i, w in enumerate(ow):  # sentence-initial capital after a cut
         if (i == 0 or re.search(r"[.?!]$", ow[i - 1][2])) and w[2][:1].islower():
             w[2] = w[2][:1].upper() + w[2][1:]
     return ow
@@ -60,12 +69,17 @@ def chunk_words(words: list[list], max_chars: int = 32, lines: int = 1) -> list[
     if cur:
         chunks.append(cur)
     k = 0
-    while k < len(chunks):                 # weak chunks ("And", "I have") join a neighbour when it still fits
+    while k < len(chunks):  # weak chunks ("And", "I have") join a neighbour when it still fits
         c = chunks[k]
         t = txt(c)
         weak = all(bare(x[2]) in STOP for x in c) or len(t) < 9
-        if weak and not re.search(r"[.?!]$", c[-1][2]) and k + 1 < len(chunks) and len(t + " " + txt(chunks[k + 1])) <= lim + 4 \
-                and chunks[k + 1][0][0] - c[-1][1] < 1.2:
+        if (
+            weak
+            and not re.search(r"[.?!]$", c[-1][2])
+            and k + 1 < len(chunks)
+            and len(t + " " + txt(chunks[k + 1])) <= lim + 4
+            and chunks[k + 1][0][0] - c[-1][1] < 1.2
+        ):
             chunks[k + 1] = c + chunks[k + 1]
             chunks.pop(k)
             continue
@@ -74,12 +88,12 @@ def chunk_words(words: list[list], max_chars: int = 32, lines: int = 1) -> list[
             chunks.pop(k)
             continue
         k += 1
-    for k in range(len(chunks) - 1):       # hard rule: never end on a function word
+    for k in range(len(chunks) - 1):  # hard rule: never end on a function word
         while len(chunks[k]) > 1 and bare(chunks[k][-1][2]) in STOP and not re.search(r"[.?!]$", chunks[k][-1][2]):
             chunks[k + 1].insert(0, chunks[k].pop())
     chunks = [c for c in chunks if c]
     out = []
-    for c in chunks:                       # re-split anything that grew past the limit at the best non-stopword point
+    for c in chunks:  # re-split anything that grew past the limit at the best non-stopword point
         while len(txt(c)) > lim + 4:
             cuts = [j for j in range(1, len(c)) if bare(c[j - 1][2]) not in STOP and len(txt(c[:j])) <= lim]
             if not cuts:
@@ -123,10 +137,20 @@ def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int) -> pysub
     subs = pysubs2.SSAFile()
     subs.info.update({"PlayResX": str(W), "PlayResY": str(H), "WrapStyle": "2", "ScaledBorderAndShadow": "yes"})
     fs = int(round(H * C["size"]))
-    st = pysubs2.SSAStyle(fontname=B.get("font") or "DejaVu Sans", fontsize=fs, primarycolor=_color(B.get("text_color") or "#FFFFFF"),
-                          outlinecolor=_color(B.get("outline_color") or "#101010", 0x40), backcolor=_color("#000000", 0x90),
-                          bold=False, outline=round(fs * C["outline"], 1), shadow=round(fs * 0.025, 1), alignment=pysubs2.Alignment.BOTTOM_CENTER,
-                          marginl=0, marginr=0, marginv=0)
+    st = pysubs2.SSAStyle(
+        fontname=B.get("font") or "DejaVu Sans",
+        fontsize=fs,
+        primarycolor=_color(B.get("text_color") or "#FFFFFF"),
+        outlinecolor=_color(B.get("outline_color") or "#101010", 0x40),
+        backcolor=_color("#000000", 0x90),
+        bold=False,
+        outline=round(fs * C["outline"], 1),
+        shadow=round(fs * 0.025, 1),
+        alignment=pysubs2.Alignment.BOTTOM_CENTER,
+        marginl=0,
+        marginr=0,
+        marginv=0,
+    )
     subs.styles["Cap"] = st
     y = int(H * C["position"])
     pos = f"{{\\an2\\pos({W // 2},{y})}}"
@@ -138,7 +162,9 @@ def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int) -> pysub
         t0, t1 = c[0][0], cue_end(chunks, ci)
         if C["style"] == "clean":
             text = "\\N".join(esc(" ".join(x[2] for x in ln)) for ln in lines)
-            subs.append(pysubs2.SSAEvent(start=int(t0 * 1000), end=int(t1 * 1000), style="Cap", text=pos + "{\\fad(80,80)}" + text))
+            subs.append(
+                pysubs2.SSAEvent(start=int(t0 * 1000), end=int(t1 * 1000), style="Cap", text=pos + "{\\fad(80,80)}" + text)
+            )
             continue
         flat = [w for ln in lines for w in ln]
         for i, w in enumerate(flat):
@@ -159,15 +185,19 @@ def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int) -> pysub
 
 def caption_cfg(ctx: Ctx, W: int, H: int, overrides: dict | None = None) -> dict:
     C = ctx.profile.section("captions") | (overrides or {})
-    for plat in ctx.profile.platforms.values():       # vertical platforms: keep captions above the UI safe zone
+    for plat in ctx.profile.platforms.values():  # vertical platforms: keep captions above the UI safe zone
         sb = plat.get("safe_bottom_px")
         if sb and H > W:
             C["position"] = min(C["position"], 1 - sb / 1920)
     return {"captions": C, "brand": ctx.profile.section("brand_values")}
 
 
-@stage("captions", reads=["captions", "brand_values", "render.width", "render.height", "platforms"],
-       inputs=["work/edl.json", "work/words.json"], outputs=["work/words_out.json", "work/captions.ass"])
+@stage(
+    "captions",
+    reads=["captions", "brand_values", "render.width", "render.height", "platforms"],
+    inputs=["work/edl.json", "work/words.json"],
+    outputs=["work/words_out.json", "work/captions.ass"],
+)
 def captions(ctx: Ctx) -> None:
     """Output-time words, readable chunks, styled ASS for burn-in, SRT/VTT tracks and a caption lint report."""
     edl = jload(ctx.w("edl.json"))
@@ -182,15 +212,30 @@ def captions(ctx: Ctx) -> None:
     subs.save(str(ctx.w("captions.ass")))
     plain = pysubs2.SSAFile()
     for ci, c in enumerate(chunks):
-        plain.append(pysubs2.SSAEvent(start=int(c[0][0] * 1000), end=int(cue_end(chunks, ci) * 1000),
-                                      text="\\N".join(" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"]))))
+        plain.append(
+            pysubs2.SSAEvent(
+                start=int(c[0][0] * 1000),
+                end=int(cue_end(chunks, ci) * 1000),
+                text="\\N".join(" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"])),
+            )
+        )
     if C["srt"]:
         plain.save(str(ctx.o("captions.srt")))
     if C["vtt"]:
         plain.save(str(ctx.o("captions.vtt")), format_="vtt")
-    cues = [(c[0][0], cue_end(chunks, ci), "\n".join(" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"]))) for ci, c in enumerate(chunks)]
+    cues = [
+        (c[0][0], cue_end(chunks, ci), "\n".join(" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"])))
+        for ci, c in enumerate(chunks)
+    ]
     probs = lint_captions(cues, int(C["max_chars"]), float(C["max_cps"]), int(C["lines"]))
     ends = sum(bare(c[-1][2]) in STOP for c in chunks[:-1])
-    jsave(ctx.w("captions.json"), {"chunks": len(chunks), "lint": probs, "ends_on_function_word": ends,
-                                   "max_line": max((len(ln) for _, _, t in cues for ln in t.split("\n")), default=0)})
+    jsave(
+        ctx.w("captions.json"),
+        {
+            "chunks": len(chunks),
+            "lint": probs,
+            "ends_on_function_word": ends,
+            "max_line": max((len(ln) for _, _, t in cues for ln in t.split("\n")), default=0),
+        },
+    )
     log(f"captions: {len(ow)} words, {len(chunks)} cues, {len(probs)} lint notes")

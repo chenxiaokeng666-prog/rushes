@@ -3,6 +3,7 @@
 An LLM (optional) proposes title variants, a description lead, tags and thumbnail text; code scores the titles, writes
 the chapters (the model never supplies timestamps), enforces platform field rules and lints every string.
 """
+
 from __future__ import annotations
 
 import re
@@ -12,10 +13,12 @@ from ..llm import LLMError, Provider, ask_json
 from ..pipeline import Ctx, StageFailed, stage
 from ..util import jload, jsave, log, mmss, norm_words
 
-DOCTRINE = ("Write packaging for a video from its transcript. Titles: 5 variants (curiosity, result, search with the keyword "
-            "early, contrarian, plain), 40-70 characters, true to the content, no clickbait words, no dates, no question-mark "
-            "ending. Thumbnail text: 4 options of 1-4 words that complement (never repeat) a title. Description lead: 2 short "
-            "plain sentences. Tags: up to 8. Never claim anything the transcript does not say.")
+DOCTRINE = (
+    "Write packaging for a video from its transcript. Titles: 5 variants (curiosity, result, search with the keyword "
+    "early, contrarian, plain), 40-70 characters, true to the content, no clickbait words, no dates, no question-mark "
+    "ending. Thumbnail text: 4 options of 1-4 words that complement (never repeat) a title. Description lead: 2 short "
+    "plain sentences. Tags: up to 8. Never claim anything the transcript does not say."
+)
 
 
 def score_title(t: str, keywords: list[str], max_len: int) -> tuple[float, list[str]]:
@@ -58,8 +61,12 @@ def describe(template: str, lead: str, chapters: list[dict], links: dict, credit
     return d
 
 
-@stage("package", reads=["package", "llm", "brand_values", "publish", "lint", "platforms", "thumbnails.max_words"],
-       inputs=["work/edl.json", "work/words_out.json", "work/plan.json", "out/qa.json"], outputs=["out/meta.json"])
+@stage(
+    "package",
+    reads=["package", "llm", "brand_values", "publish", "lint", "platforms", "thumbnails.max_words"],
+    inputs=["work/edl.json", "work/words_out.json", "work/plan.json", "out/qa.json"],
+    outputs=["out/meta.json"],
+)
 def package(ctx: Ctx) -> None:
     """Title variants (scored), description with chapters and links, tags, upload metadata with explicit privacy."""
     edl = jload(ctx.w("edl.json"))
@@ -71,34 +78,50 @@ def package(ctx: Ctx) -> None:
     copy: dict = {}
     prov = Provider(ctx.profile.section("llm"))
     if P["llm"] and prov.enabled and transcript:
-        schema = {"type": "object", "required": ["titles", "lead", "tags"], "properties": {
-            "titles": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "minLength": 5}},
-            "lead": {"type": "string", "minLength": 10, "maxLength": 600},
-            "tags": {"type": "array", "maxItems": 15, "items": {"type": "string", "maxLength": 60}},
-            "thumb_text": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 40}}}}
+        schema = {
+            "type": "object",
+            "required": ["titles", "lead", "tags"],
+            "properties": {
+                "titles": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "minLength": 5}},
+                "lead": {"type": "string", "minLength": 10, "maxLength": 600},
+                "tags": {"type": "array", "maxItems": 15, "items": {"type": "string", "maxLength": 60}},
+                "thumb_text": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 40}},
+            },
+        }
 
         def check(d: dict) -> list[str]:
             errs = [f"title too long: {t}" for t in d["titles"] if len(t) > P["title_max"]]
             errs += [f"banned text: {h}" for s in d["titles"] + [d["lead"]] for h in lint_text(s, ctx.p("lint.banned") or [])[0]]
             errs += [f"'<' or '>' in: {s}" for s in d["titles"] + [d["lead"]] if "<" in s or ">" in s]
             return errs
+
         try:
-            copy = ask_json(prov, DOCTRINE, f"Chapters: {[c['title'] for c in edl.get('chapters', [])]}\nTranscript:\n{transcript[:24000]}\n\n"
-                            'Reply with JSON only: {"titles": [...], "lead": "...", "tags": [...], "thumb_text": [...]}', schema, check)
+            copy = ask_json(
+                prov,
+                DOCTRINE,
+                f"Chapters: {[c['title'] for c in edl.get('chapters', [])]}\nTranscript:\n{transcript[:24000]}\n\n"
+                'Reply with JSON only: {"titles": [...], "lead": "...", "tags": [...], "thumb_text": [...]}',
+                schema,
+                check,
+            )
             jsave(ctx.w("copy.json"), copy)
         except LLMError as e:
             log(f"package: LLM copy skipped ({e}); using deterministic copy")
     cands = copy.get("titles", []) + [fallback_title(ctx, plan.get("topic", ""))]
     if P["title"]:
         cands = [fallback_title(ctx, plan.get("topic", ""))]
-    scored = sorted(({"title": t, **dict(zip(("score", "why"), score_title(t, keywords, int(P["title_max"]))))} for t in cands),
-                    key=lambda x: -x["score"])
+    scored = sorted(
+        ({"title": t, **dict(zip(("score", "why"), score_title(t, keywords, int(P["title_max"]))))} for t in cands),
+        key=lambda x: -x["score"],
+    )
     jsave(ctx.w("titles.json"), scored)
     title = scored[0]["title"]
     sents = re.split(r"(?<=[.!?])\s+", transcript)
     lead = copy.get("lead") or " ".join(sents[:2])[:300]
     B = ctx.profile.section("brand_values")
-    desc = describe(P["description"], lead, edl.get("chapters", []), B.get("links") or {}, B.get("credits", ""), P.get("hashtags") or [])
+    desc = describe(
+        P["description"], lead, edl.get("chapters", []), B.get("links") or {}, B.get("credits", ""), P.get("hashtags") or []
+    )
     proper = ctx.p("lint.proper") or {}
     for k, v in proper.items():
         title = re.sub(rf"\b{re.escape(k)}\b", v, title, flags=re.I)
@@ -110,19 +133,41 @@ def package(ctx: Ctx) -> None:
     hard = []
     for s in (title, desc, " ".join(tags)):
         hard += lint_text(s, ctx.p("lint.banned") or [])[0]
-    thumb = [t for t in copy.get("thumb_text", []) if len(t.split()) <= int(ctx.p("thumbnails.max_words", 4))
-             and not set(norm_words(t)) & (set(norm_words(title)) - {"a", "the", "i", "my", "to", "of"})]
+    thumb = [
+        t
+        for t in copy.get("thumb_text", [])
+        if len(t.split()) <= int(ctx.p("thumbnails.max_words", 4))
+        and not set(norm_words(t)) & (set(norm_words(title)) - {"a", "the", "i", "my", "to", "of"})
+    ]
     jsave(ctx.w("thumb_text.json"), thumb)
     privacy = ctx.p("publish.privacy", "private")
-    status = {"privacyStatus": privacy, "selfDeclaredMadeForKids": bool(ctx.p("publish.made_for_kids")),
-              "containsSyntheticMedia": bool(ctx.p("publish.synthetic_media")), "embeddable": True, "license": "youtube"}
+    status = {
+        "privacyStatus": privacy,
+        "selfDeclaredMadeForKids": bool(ctx.p("publish.made_for_kids")),
+        "containsSyntheticMedia": bool(ctx.p("publish.synthetic_media")),
+        "embeddable": True,
+        "license": "youtube",
+    }
     if ctx.p("publish.publish_at"):
         status["publishAt"] = ctx.p("publish.publish_at")
-    meta = {"video": str(ctx.o("master.mp4")), "thumbnail": str(ctx.o("thumbnail_1.jpg")), "captions": str(ctx.o("captions.srt")),
-            "snippet": {"title": title, "description": desc, "tags": tags, "categoryId": str(P["category"]),
-                        "defaultLanguage": P["language"], "defaultAudioLanguage": P["language"]},
-            "status": status, "paidProductPlacementDetails": {"hasPaidProductPlacement": bool(ctx.p("publish.paid_placement"))},
-            "playlist": ctx.p("publish.playlist") or None, "chapters": edl.get("chapters", []), "runtime": edl["runtime"]}
+    meta = {
+        "video": str(ctx.o("master.mp4")),
+        "thumbnail": str(ctx.o("thumbnail_1.jpg")),
+        "captions": str(ctx.o("captions.srt")),
+        "snippet": {
+            "title": title,
+            "description": desc,
+            "tags": tags,
+            "categoryId": str(P["category"]),
+            "defaultLanguage": P["language"],
+            "defaultAudioLanguage": P["language"],
+        },
+        "status": status,
+        "paidProductPlacementDetails": {"hasPaidProductPlacement": bool(ctx.p("publish.paid_placement"))},
+        "playlist": ctx.p("publish.playlist") or None,
+        "chapters": edl.get("chapters", []),
+        "runtime": edl["runtime"],
+    }
     jsave(ctx.o("meta.json"), meta)
     ctx.o("description.txt").write_text(title + "\n\n" + desc + "\n")
     log(f"package: '{title}' ({len(desc)} chars, {len(tags)} tags, privacy {privacy})")

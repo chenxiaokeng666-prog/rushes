@@ -1,4 +1,5 @@
 """transcribe: word-timed transcript (whisper.cpp, faster-whisper, or a sidecar file) -> words.json + sentences.json."""
+
 from __future__ import annotations
 
 import json
@@ -19,8 +20,16 @@ def sentences_from_words(words: list[dict], gap: float = 1.6) -> list[dict]:
         nxt = words[i + 1] if i + 1 < len(words) else None
         end = re.search(r"[.?!][\"')]*$", w["w"]) or nxt is None or (nxt["t0"] - w["t1"] > gap and len(cur) >= 4)
         if end:
-            sents.append({"id": len(sents), "w0": cur[0]["i"], "w1": cur[-1]["i"], "t0": cur[0]["t0"], "t1": cur[-1]["t1"],
-                          "text": " ".join(x["w"] for x in cur)})
+            sents.append(
+                {
+                    "id": len(sents),
+                    "w0": cur[0]["i"],
+                    "w1": cur[-1]["i"],
+                    "t0": cur[0]["t0"],
+                    "t1": cur[-1]["t1"],
+                    "text": " ".join(x["w"] for x in cur),
+                }
+            )
             cur = []
     return sents
 
@@ -53,7 +62,9 @@ def read_sidecar(p: Path) -> list[dict]:
         if not m:
             continue
         t0, t1 = _ts(m.group(1)), _ts(m.group(2))
-        text = " ".join(ln for ln in b.splitlines()[b.splitlines().index(next(x for x in b.splitlines() if "-->" in x)) + 1:]).strip()
+        text = " ".join(
+            ln for ln in b.splitlines()[b.splitlines().index(next(x for x in b.splitlines() if "-->" in x)) + 1 :]
+        ).strip()
         toks = re.sub(r"<[^>]+>", "", text).split()
         if not toks:
             continue
@@ -66,10 +77,14 @@ def whisper_cpp(ctx: Ctx, wav16: Path) -> list[dict]:
     model = os.environ.get("RUSHES_WHISPER_MODEL") or ctx.p("transcribe.whisper_cpp_model")
     binp = os.environ.get("RUSHES_WHISPER_BIN") or which("whisper-cli")
     if not binp or not model or not Path(model).expanduser().exists():
-        raise StageFailed("whisper.cpp needs whisper-cli on PATH (or RUSHES_WHISPER_BIN) and a ggml model (RUSHES_WHISPER_MODEL or [transcribe] whisper_cpp_model)")
+        raise StageFailed(
+            "whisper.cpp needs whisper-cli on PATH (or RUSHES_WHISPER_BIN) and a ggml model (RUSHES_WHISPER_MODEL or [transcribe] whisper_cpp_model)"
+        )
     lang = ctx.p("transcribe.language", "en")
-    run([binp, "-m", Path(model).expanduser(), "-f", wav16, "-ojf", "-ml", "1", "-sow", "-l", lang, "-of", ctx.w("whisper")],
-        capture_output=True)
+    run(
+        [binp, "-m", Path(model).expanduser(), "-f", wav16, "-ojf", "-ml", "1", "-sow", "-l", lang, "-of", ctx.w("whisper")],
+        capture_output=True,
+    )
     d = json.loads(ctx.w("whisper.json").read_text())
     words: list[dict] = []
     for sg in d["transcription"]:
@@ -106,8 +121,13 @@ def faster_whisper(ctx: Ctx, wav16: Path) -> list[dict]:
         log(f"transcribe: {device} failed ({e}); falling back to CPU")
         model = WhisperModel(ctx.p("transcribe.model", "small"), device="cpu", compute_type="int8", download_root=root)
     lang = ctx.p("transcribe.language", "en")
-    segs, _ = model.transcribe(str(wav16), language=None if lang == "auto" else lang, word_timestamps=True, vad_filter=False,
-                               condition_on_previous_text=False)
+    segs, _ = model.transcribe(
+        str(wav16),
+        language=None if lang == "auto" else lang,
+        word_timestamps=True,
+        vad_filter=False,
+        condition_on_previous_text=False,
+    )
     words = []
     for s in segs:
         for w in s.words or []:
@@ -121,7 +141,12 @@ def _inputs(ctx: Ctx) -> list[Path]:
     return [ctx.w("voice.wav")] + ([side] if side else [])
 
 
-@stage("transcribe", reads=["transcribe", "hardware.accel", "lint.proper"], inputs=_inputs, outputs=["work/words.json", "work/sentences.json"])
+@stage(
+    "transcribe",
+    reads=["transcribe", "hardware.accel", "lint.proper"],
+    inputs=_inputs,
+    outputs=["work/words.json", "work/sentences.json"],
+)
 def transcribe(ctx: Ctx) -> None:
     """Word-timed transcript in master-audio time: whisper.cpp, faster-whisper, or a sidecar transcript from the take folder."""
     eng = ctx.p("transcribe.engine", "auto")
@@ -130,8 +155,15 @@ def transcribe(ctx: Ctx) -> None:
         wm = os.environ.get("RUSHES_WHISPER_MODEL") or ctx.p("transcribe.whisper_cpp_model")
         import importlib.util  # noqa: PLC0415
 
-        eng = ("sidecar" if side else "whisper.cpp" if (which("whisper-cli") or os.environ.get("RUSHES_WHISPER_BIN")) and wm
-               else "faster-whisper" if importlib.util.find_spec("faster_whisper") else "none")
+        eng = (
+            "sidecar"
+            if side
+            else "whisper.cpp"
+            if (which("whisper-cli") or os.environ.get("RUSHES_WHISPER_BIN")) and wm
+            else "faster-whisper"
+            if importlib.util.find_spec("faster_whisper")
+            else "none"
+        )
     log(f"transcribe: engine {eng}")
     wav16 = ctx.w("voice16.wav")
     if eng in ("whisper.cpp", "faster-whisper"):

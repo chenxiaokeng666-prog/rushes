@@ -4,6 +4,7 @@ deterministic scorecard (word count, WCAG contrast, legibility at feed size). No
 v0.1: frame picker + text layout + scorecard. Roadmap: subject cut-out (BiRefNet via rembg, explicit model) and HTML
 templates rendered headless; see docs/stages/thumbnails.md.
 """
+
 from __future__ import annotations
 
 import subprocess
@@ -18,17 +19,41 @@ from ..util import jload, jsave, log, run, which
 def frame_scores(src: str, times: list[float], w: int = 320) -> list[dict]:
     out = []
     for t in times:
-        raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", src, "-frames:v", "1", "-vf", f"scale={w}:-2,format=gray",
-                              "-f", "rawvideo", "-"], capture_output=True).stdout
+        raw = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-ss",
+                f"{t:.2f}",
+                "-i",
+                src,
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale={w}:-2,format=gray",
+                "-f",
+                "rawvideo",
+                "-",
+            ],
+            capture_output=True,
+        ).stdout
         if not raw:
             continue
         h = len(raw) // w
-        g = np.frombuffer(raw[:h * w], np.uint8).reshape(h, w).astype(np.float32)
+        g = np.frombuffer(raw[: h * w], np.uint8).reshape(h, w).astype(np.float32)
         lap = g[1:-1, 1:-1] * 4 - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]
         sharp = float(lap.var())
         mean = float(g.mean())
         expo = 1.0 - abs(mean - 120) / 120
-        out.append({"t": round(t, 2), "sharpness": round(sharp, 1), "exposure": round(expo, 3), "score": round(np.log1p(sharp) * max(expo, 0.05), 3)})
+        out.append(
+            {
+                "t": round(t, 2),
+                "sharpness": round(sharp, 1),
+                "exposure": round(expo, 3),
+                "score": round(np.log1p(sharp) * max(expo, 0.05), 3),
+            }
+        )
     return out
 
 
@@ -41,7 +66,9 @@ def font_path(name: str | None, font_dir: str | None) -> str | None:
         if bold or fs:
             return str((bold or fs)[0])
     if which("fc-match"):
-        p = subprocess.run(["fc-match", "-f", "%{file}", f"{name or 'DejaVu Sans'}:bold"], capture_output=True, text=True).stdout.strip()
+        p = subprocess.run(
+            ["fc-match", "-f", "%{file}", f"{name or 'DejaVu Sans'}:bold"], capture_output=True, text=True
+        ).stdout.strip()
         if p:
             return p
     return None
@@ -78,14 +105,26 @@ def compose(frame: Image.Image, text: str, fpath: str | None, accent: str) -> tu
     stroke = (0, 0, 0)
     d.text((x, y), txt, font=font, fill=fill, stroke_width=max(2, size // 14), stroke_fill=stroke)
     a = accent.lstrip("#")
-    d.rectangle((x, y + size + int(size * 0.12), x + int(tw * 0.35), y + size + int(size * 0.2)), fill=tuple(int(a[i:i + 2], 16) for i in (0, 2, 4)))
-    card.update({"contrast_vs_background": contrast(fill, tuple(region)), "text_px_at_168x94": round(size * 94 / H, 1),
-                 "text_width_share": round(tw / W, 2)})
+    d.rectangle(
+        (x, y + size + int(size * 0.12), x + int(tw * 0.35), y + size + int(size * 0.2)),
+        fill=tuple(int(a[i : i + 2], 16) for i in (0, 2, 4)),
+    )
+    card.update(
+        {
+            "contrast_vs_background": contrast(fill, tuple(region)),
+            "text_px_at_168x94": round(size * 94 / H, 1),
+            "text_width_share": round(tw / W, 2),
+        }
+    )
     return im, card
 
 
-@stage("thumbnails", reads=["thumbnails", "brand_values"], inputs=["work/edl.json", "work/ingest.json", "out/meta.json"],
-       outputs=["out/thumbnails.json"])
+@stage(
+    "thumbnails",
+    reads=["thumbnails", "brand_values"],
+    inputs=["work/edl.json", "work/ingest.json", "out/meta.json"],
+    outputs=["out/thumbnails.json"],
+)
 def thumbnails(ctx: Ctx) -> None:
     """Pick the sharpest, best-exposed real frames from the kept footage, add text, score each against fixed rules."""
     T = ctx.profile.section("thumbnails")
@@ -94,7 +133,7 @@ def thumbnails(ctx: Ctx) -> None:
         jsave(ctx.o("thumbnails.json"), [])
         return
     edl, ing = jload(ctx.w("edl.json")), jload(ctx.w("ingest.json"))
-    off = float(ing.get("offsets", {}).get("main", 0.0))     # master-audio time -> main video file time
+    off = float(ing.get("offsets", {}).get("main", 0.0))  # master-audio time -> main video file time
     times = []
     for p in edl["pieces"]:
         t = p["src0"] + off + 0.4
@@ -113,7 +152,7 @@ def thumbnails(ctx: Ctx) -> None:
         tt = jload(ctx.w("thumb_text.json")) if ctx.w("thumb_text.json").exists() else []
         if tt:
             text = tt[0]
-        else:   # no model copy: the title, if short enough to read at feed size
+        else:  # no model copy: the title, if short enough to read at feed size
             title = (jload(ctx.o("meta.json")).get("snippet") or {}).get("title", "")
             text = title if len(title.split()) <= int(T["max_words"]) else ""
     words = text.split()[: int(T["max_words"])]
@@ -123,13 +162,32 @@ def thumbnails(ctx: Ctx) -> None:
     cards = []
     for i, s in enumerate(picks, 1):
         raw = ctx.w(f"thumb_src_{i}.png")
-        run(["ffmpeg", "-v", "error", "-y", "-ss", f"{s['t']:.2f}", "-i", ing["main"], "-frames:v", "1", "-vf",
-             f"scale={T['width']}:{T['height']}:force_original_aspect_ratio=increase,crop={T['width']}:{T['height']}", raw])
+        run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-ss",
+                f"{s['t']:.2f}",
+                "-i",
+                ing["main"],
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale={T['width']}:{T['height']}:force_original_aspect_ratio=increase,crop={T['width']}:{T['height']}",
+                raw,
+            ]
+        )
         im, card = compose(Image.open(raw), text, fp, B.get("accent_color") or "#FFD400")
         dst = ctx.o(f"thumbnail_{i}.jpg")
         im.save(dst, quality=92)
         card.update(file=str(dst), source_t=s["t"], sharpness=s["sharpness"], exposure=s["exposure"])
-        card["pass"] = card["words"] <= int(T["max_words"]) and card.get("contrast_vs_background", 21) >= 3.0 and card.get("text_px_at_168x94", 99) >= 9
+        card["pass"] = (
+            card["words"] <= int(T["max_words"])
+            and card.get("contrast_vs_background", 21) >= 3.0
+            and card.get("text_px_at_168x94", 99) >= 9
+        )
         cards.append(card)
     jsave(ctx.o("thumbnails.json"), cards)
     log(f"thumbnails: {len(cards)} candidates" + (f", text '{text}'" if text else ""))

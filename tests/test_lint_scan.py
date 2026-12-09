@@ -28,7 +28,7 @@ def test_banned_words():
 
 
 def test_scan_secrets_and_pii():
-    fake_key = "AKIA" + "ABCDEFGHIJKLMNOP"          # split so secret scanners do not flag the fixture
+    fake_key = "AKIA" + "ABCDEFGHIJKLMNOP"  # split so secret scanners do not flag the fixture
     hits = scan_text(f"my password is hunter2 and the key {fake_key}, mail me at someone@example.org")
     rules = {h["rule"] for h in hits}
     assert {"spoken-password", "aws-access-key", "email"} <= rules

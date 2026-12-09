@@ -9,6 +9,7 @@ Engines:
 Every engine's result goes through the same validator: whole sentences only, no boundary inside a kept word, no pause
 left above max_pause, no stutter pieces, frame-accurate boundaries (so picture and sound stay in sync after the cut).
 """
+
 from __future__ import annotations
 
 import math
@@ -72,7 +73,9 @@ def build_pieces(words: list[dict], kept_sids: set[int], sents: list[dict], E: d
 
 
 def silence_pieces(wav: Path, duration: float, E: dict, db: float) -> list[dict]:
-    e = stderr_of(["ffmpeg", "-hide_banner", "-i", wav, "-af", f"silencedetect=noise={db}dB:d={E['max_pause']}", "-f", "null", "-"])
+    e = stderr_of(
+        ["ffmpeg", "-hide_banner", "-i", wav, "-af", f"silencedetect=noise={db}dB:d={E['max_pause']}", "-f", "null", "-"]
+    )
     starts = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", e)]
     ends = [float(x) for x in re.findall(r"silence_end: (-?[\d.]+)", e)]
     if len(ends) < len(starts):
@@ -99,8 +102,22 @@ def auto_editor_pieces(src: Path, ctx: Ctx, E: dict, db: float) -> list[dict]:
         raise StageFailed('cut engine auto-editor: install it (pip install "rushes[cut]")')
     thr = round(10 ** (db / 20), 4)
     v3 = ctx.w("auto-editor.v3")
-    run(["auto-editor", src, "--edit", f"audio:threshold={thr}", "--margin", f"{E['pre_roll']}s,{E['post_roll']}s",
-         "--export", "v3", "-o", v3, "--no-open"], capture_output=True)
+    run(
+        [
+            "auto-editor",
+            src,
+            "--edit",
+            f"audio:threshold={thr}",
+            "--margin",
+            f"{E['pre_roll']}s,{E['post_roll']}s",
+            "--export",
+            "v3",
+            "-o",
+            v3,
+            "--no-open",
+        ],
+        capture_output=True,
+    )
     d = jload(v3)
     num, den = (int(x) for x in str(d.get("timebase", "30/1")).split("/"))
     tb = num / den
@@ -152,7 +169,9 @@ def timeline(pieces: list[dict]) -> float:
     return round(t, 4)
 
 
-def validate(pieces: list[dict], words: list[dict], kept_sids: set[int], sents: list[dict], E: dict) -> tuple[list[str], list[str]]:
+def validate(
+    pieces: list[dict], words: list[dict], kept_sids: set[int], sents: list[dict], E: dict
+) -> tuple[list[str], list[str]]:
     rej, warn = [], []
     for a, b in zip(pieces, pieces[1:]):
         if b["src0"] < a["src1"] - 1e-6:
@@ -162,18 +181,24 @@ def validate(pieces: list[dict], words: list[dict], kept_sids: set[int], sents: 
     S = {s["id"]: s for s in sents}
     for sid in kept_sids:
         s = S[sid]
-        for w in words[s["w0"]:s["w1"] + 1]:
+        for w in words[s["w0"] : s["w1"] + 1]:
             if not any(p["src0"] - 0.01 <= w["t0"] and w["t1"] <= p["src1"] + 0.01 for p in pieces):
                 rej.append(f"sentence {sid} is only partly kept (word '{w['w']}' at {w['t0']:.2f}s)")
                 break
     for p in pieces:
         for b in (p["src0"], p["src1"]):
             for w in words:
-                if w["t0"] + 0.03 < b < w["t1"] - 0.03 and any(s["w0"] <= w["i"] <= s["w1"] for s in sents if s["id"] in kept_sids):
+                if w["t0"] + 0.03 < b < w["t1"] - 0.03 and any(
+                    s["w0"] <= w["i"] <= s["w1"] for s in sents if s["id"] in kept_sids
+                ):
                     rej.append(f"boundary {b:.2f}s falls inside kept word '{w['w']}'")
                     break
-    inside = [round(w2["t0"] - w1["t1"], 2) for p in pieces for w1, w2 in zip(words, words[1:])
-              if p["src0"] <= w1["t1"] and w2["t0"] <= p["src1"] and w2["t0"] - w1["t1"] > E["max_pause"] + 0.05]
+    inside = [
+        round(w2["t0"] - w1["t1"], 2)
+        for p in pieces
+        for w1, w2 in zip(words, words[1:])
+        if p["src0"] <= w1["t1"] and w2["t0"] <= p["src1"] and w2["t0"] - w1["t1"] > E["max_pause"] + 0.05
+    ]
     if inside:
         rej.append(f"{len(inside)} pauses above {E['max_pause']}s left inside pieces: {inside[:5]}")
     runtime = sum(p["src1"] - p["src0"] for p in pieces)
@@ -190,7 +215,9 @@ def out_time(pieces: list[dict], t: float) -> float | None:
     return None
 
 
-def chapters_out(plan: dict, pieces: list[dict], sents: list[dict], kept: set[int], total: float, ctx: Ctx) -> tuple[list[dict], list[str]]:
+def chapters_out(
+    plan: dict, pieces: list[dict], sents: list[dict], kept: set[int], total: float, ctx: Ctx
+) -> tuple[list[dict], list[str]]:
     S = {s["id"]: s for s in sents}
     gap, pre = float(ctx.p("plan.chapter_min_gap", 10)), float(ctx.p("cut.pre_roll", 0.25))
     chs: list[dict] = []
@@ -220,6 +247,7 @@ def write_cmx_edl(pieces: list[dict], fps: float, reel: str, path: Path) -> None
         f = int(round(t * fps))
         r = int(round(fps))
         return f"{f // (3600 * r):02d}:{f // (60 * r) % 60:02d}:{f // r % 60:02d}:{f % r:02d}"
+
     lines = ["TITLE: rushes edit", "FCM: NON-DROP FRAME", ""]
     for i, p in enumerate(pieces, 1):
         lines.append(f"{i:03d}  AX       AA/V  C        {tc(p['src0'])} {tc(p['src1'])} {tc(p['out0'])} {tc(p['out1'])}")
@@ -236,8 +264,12 @@ def write_otio(pieces: list[dict], fps: float, src: str, path: Path) -> bool:
     tr = otio.schema.Track(name="V1")
     tl.tracks.append(tr)
     for p in pieces:
-        rng = otio.opentime.TimeRange(otio.opentime.RationalTime(p["src0"] * fps, fps), otio.opentime.RationalTime((p["src1"] - p["src0"]) * fps, fps))
-        tr.append(otio.schema.Clip(name=Path(src).name, media_reference=otio.schema.ExternalReference(target_url=src), source_range=rng))
+        rng = otio.opentime.TimeRange(
+            otio.opentime.RationalTime(p["src0"] * fps, fps), otio.opentime.RationalTime((p["src1"] - p["src0"]) * fps, fps)
+        )
+        tr.append(
+            otio.schema.Clip(name=Path(src).name, media_reference=otio.schema.ExternalReference(target_url=src), source_range=rng)
+        )
     otio.adapters.write_to_file(tl, str(path))
     return True
 
@@ -282,23 +314,39 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     chs, ch_probs = chapters_out(plan, pieces, sents, kept, total, ctx) if plan.get("chapters") else ([], [])
     if ch_probs:
         warn.append("chapters dropped: " + "; ".join(ch_probs))
-    edl = {"engine": eng, "fps": ing["fps"], "source": ing["main"], "pieces": pieces, "runtime": total,
-           "source_duration": ing["duration"], "cut_sentences": sorted(cut), "kept_sentences": sorted(kept),
-           "chapters": chs, "topic": plan.get("topic", ""), "reject": rej, "warnings": warn}
+    edl = {
+        "engine": eng,
+        "fps": ing["fps"],
+        "source": ing["main"],
+        "pieces": pieces,
+        "runtime": total,
+        "source_duration": ing["duration"],
+        "cut_sentences": sorted(cut),
+        "kept_sentences": sorted(kept),
+        "chapters": chs,
+        "topic": plan.get("topic", ""),
+        "reject": rej,
+        "warnings": warn,
+    }
     jsave(ctx.w("edl.json"), edl)
     if ctx.p("render.export_timeline", True):
         if not write_otio(pieces, ing["fps"], ing["main"], ctx.o("timeline.otio")):
             write_cmx_edl(pieces, ing["fps"], Path(ing["main"]).name, ctx.o("timeline.edl"))
-    log(f"cut ({eng}): {len(pieces)} pieces, {ing['duration']:.1f}s -> {total:.1f}s, {len(cut)} sentences cut, "
-        f"{len(chs)} chapters" + (f"; warnings: {warn}" if warn else ""))
+    log(
+        f"cut ({eng}): {len(pieces)} pieces, {ing['duration']:.1f}s -> {total:.1f}s, {len(cut)} sentences cut, "
+        f"{len(chs)} chapters" + (f"; warnings: {warn}" if warn else "")
+    )
     if rej:
         raise StageFailed("EDL rejected by the validator:\n  " + "\n  ".join(rej))
     return edl
 
 
-@stage("cut", reads=["cut", "plan.chapter_min_gap", "plan.min_chapters", "render.export_timeline"],
-       inputs=["work/ingest.json", "work/words.json", "work/sentences.json", "work/flags.json", "work/plan.json"],
-       outputs=["work/edl.json"])
+@stage(
+    "cut",
+    reads=["cut", "plan.chapter_min_gap", "plan.min_chapters", "render.export_timeline"],
+    inputs=["work/ingest.json", "work/words.json", "work/sentences.json", "work/flags.json", "work/plan.json"],
+    outputs=["work/edl.json"],
+)
 def cut(ctx: Ctx) -> None:
     """Build the EDL (word-boundary, silence or auto-editor engine), validate it, place chapters, export an editable timeline."""
     build_edl(ctx)

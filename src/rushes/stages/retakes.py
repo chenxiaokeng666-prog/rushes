@@ -1,4 +1,5 @@
 """retakes: flag dropped takes, false starts, pure filler and editor talk. Deterministic first; an LLM only adds flags."""
+
 from __future__ import annotations
 
 import re
@@ -10,7 +11,9 @@ from ..util import jload, jsave, log, norm_words
 LLM_LABELS = ("false_start", "tangent", "aside_to_editor", "filler")
 
 
-def flag_sentences(sents: list[dict], filler: set[str], editor: list[str], min_shared: int = 3, fragments: bool = False) -> dict[int, list[str]]:
+def flag_sentences(
+    sents: list[dict], filler: set[str], editor: list[str], min_shared: int = 3, fragments: bool = False
+) -> dict[int, list[str]]:
     """Per sentence id -> flags. A sentence restarted by one of the next two with >= min_shared identical opening words is
     the dropped take ("last take wins")."""
     ed = [re.compile(p, re.I) for p in editor]
@@ -44,21 +47,33 @@ def retakes(ctx: Ctx) -> None:
         jsave(ctx.w("flags.json"), {})
         log("retakes: disabled by profile")
         return
-    flags = flag_sentences(sents, set(ctx.p("retakes.filler_words") or []), ctx.p("retakes.editor_phrases") or [],
-                           int(ctx.p("retakes.min_shared_words", 3)), bool(ctx.p("retakes.cut_fragments")))
+    flags = flag_sentences(
+        sents,
+        set(ctx.p("retakes.filler_words") or []),
+        ctx.p("retakes.editor_phrases") or [],
+        int(ctx.p("retakes.min_shared_words", 3)),
+        bool(ctx.p("retakes.cut_fragments")),
+    )
     prov = Provider(ctx.profile.section("llm"))
     if ctx.p("retakes.llm") and prov.enabled and sents:
         ids = {s["id"] for s in sents}
-        system = ("You label sentences from an unscripted recording. For each sentence id give zero or more labels from: "
-                  "false_start (abandoned sentence), tangent (off-topic aside the video is better without), aside_to_editor "
-                  "(talk about the recording itself), filler (no content). Most sentences get no label; when unsure, none. "
-                  'Reply with JSON only: {"<id>": ["label", ...]} listing only labelled ids.')
+        system = (
+            "You label sentences from an unscripted recording. For each sentence id give zero or more labels from: "
+            "false_start (abandoned sentence), tangent (off-topic aside the video is better without), aside_to_editor "
+            "(talk about the recording itself), filler (no content). Most sentences get no label; when unsure, none. "
+            'Reply with JSON only: {"<id>": ["label", ...]} listing only labelled ids.'
+        )
         schema = {"type": "object", "additionalProperties": {"type": "array", "items": {"enum": list(LLM_LABELS)}}}
         for k in range(0, len(sents), 30):
-            batch = sents[k:k + 30]
+            batch = sents[k : k + 30]
             try:
-                r = ask_json(prov, system, "\n".join(f"{s['id']}: {s['text']}" for s in batch), schema,
-                             check=lambda d: [f"unknown id {x}" for x in d if not str(x).isdigit() or int(x) not in ids])
+                r = ask_json(
+                    prov,
+                    system,
+                    "\n".join(f"{s['id']}: {s['text']}" for s in batch),
+                    schema,
+                    check=lambda d: [f"unknown id {x}" for x in d if not str(x).isdigit() or int(x) not in ids],
+                )
                 for sid, labs in r.items():
                     for lab in labs:
                         if lab not in flags[int(sid)]:

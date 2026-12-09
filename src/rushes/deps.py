@@ -6,6 +6,7 @@ without API keys (git ls-remote, PyPI JSON, npm registry, Debian sources, Docker
 pinned vs latest version; `deps bump <id>` rewrites the pin in place (comments preserved). The nightly workflow runs
 both, then the test take through the QA gates, and opens a PR.
 """
+
 from __future__ import annotations
 
 import json
@@ -23,8 +24,11 @@ PRE = re.compile(r"(rc|beta|alpha|dev|pre|nightly|canary|next)", re.I)
 
 def registry_path() -> Path:
     here = Path(__file__).resolve()
-    for p in [Path.cwd() / "components" / "registry.yaml", here.parents[2] / "components" / "registry.yaml",
-              here.parent / "data" / "registry.yaml"]:
+    for p in [
+        Path.cwd() / "components" / "registry.yaml",
+        here.parents[2] / "components" / "registry.yaml",
+        here.parent / "data" / "registry.yaml",
+    ]:
         if p.exists():
             return p
     raise FileNotFoundError("components/registry.yaml not found (run from the repo root)")
@@ -86,8 +90,15 @@ def latest(src: dict) -> str:
 
 def check_one(c: dict) -> dict:
     src = c.get("update_source") or {}
-    row = {"id": c["id"], "name": c["name"], "tier": c.get("licence_fit_for_core"), "source": f"{src.get('type')}:{src.get('id')}",
-           "pinned": str(c.get("pinned_version", "")), "latest": "", "status": "skip"}
+    row = {
+        "id": c["id"],
+        "name": c["name"],
+        "tier": c.get("licence_fit_for_core"),
+        "source": f"{src.get('type')}:{src.get('id')}",
+        "pinned": str(c.get("pinned_version", "")),
+        "latest": "",
+        "status": "skip",
+    }
     if src.get("type") in (None, "manual", "none"):
         return row
     try:
@@ -143,24 +154,42 @@ def docs_markdown(comps: list[dict] | None = None) -> dict[str, str]:
     for c in comps:
         by.setdefault(c["stage"], []).append(c)
     pages = {}
-    index = ["# Components", "", "Generated from `components/registry.yaml` by `rushes deps docs`. Do not edit by hand.", "",
-             "| Stage | Components |", "|---|---|"]
+    index = [
+        "# Components",
+        "",
+        "Generated from `components/registry.yaml` by `rushes deps docs`. Do not edit by hand.",
+        "",
+        "| Stage | Components |",
+        "|---|---|",
+    ]
     for st, cs in by.items():
         slug = re.sub(r"[^a-z0-9]+", "-", st.lower()).strip("-")
         index.append(f"| [{st}]({slug}.md) | {', '.join(c['name'].split(' (')[0] for c in cs)} |")
-        md = [f"# {st}", "", "Generated from `components/registry.yaml`. Licence tiers: **core** (may be a hard dependency or a called program), "
-              "**plugin** (opt-in, user-installed, out of process), **reference** (ideas only), **exclude** (not used).", ""]
+        md = [
+            f"# {st}",
+            "",
+            "Generated from `components/registry.yaml`. Licence tiers: **core** (may be a hard dependency or a called program), "
+            "**plugin** (opt-in, user-installed, out of process), **reference** (ideas only), **exclude** (not used).",
+            "",
+        ]
         for c in cs:
             src = c.get("update_source") or {}
-            md += [f"## {c['name']}", "",
-                   f"- **Tier:** {c.get('licence_fit_for_core')}" + (f" (flags: {', '.join(c.get('licence_flags') or [])})" if c.get("licence_flags") else ""),
-                   f"- **Licence:** {c.get('licence')}",
-                   f"- **Pinned:** `{c.get('pinned_version')}`  **Update source:** `{src.get('type')}:{src.get('id')}`",
-                   f"- **Repo:** {c.get('repo')}" + (f"  **Home:** {c['homepage']}" if c.get("homepage") else ""),
-                   f"- **Install:** `{c.get('install')}`" if c.get("install") else "",
-                   f"- **Used by:** {', '.join(c.get('used_by') or [])}  **Formats:** {', '.join(c.get('format_coverage') or [])}  "
-                   f"**Hardware:** {', '.join(c.get('hardware_profiles') or [])}",
-                   f"- **Fallback:** {c.get('fallback')}" if c.get("fallback") else "", "", (c.get("notes") or "").strip(), ""]
+            md += [
+                f"## {c['name']}",
+                "",
+                f"- **Tier:** {c.get('licence_fit_for_core')}"
+                + (f" (flags: {', '.join(c.get('licence_flags') or [])})" if c.get("licence_flags") else ""),
+                f"- **Licence:** {c.get('licence')}",
+                f"- **Pinned:** `{c.get('pinned_version')}`  **Update source:** `{src.get('type')}:{src.get('id')}`",
+                f"- **Repo:** {c.get('repo')}" + (f"  **Home:** {c['homepage']}" if c.get("homepage") else ""),
+                f"- **Install:** `{c.get('install')}`" if c.get("install") else "",
+                f"- **Used by:** {', '.join(c.get('used_by') or [])}  **Formats:** {', '.join(c.get('format_coverage') or [])}  "
+                f"**Hardware:** {', '.join(c.get('hardware_profiles') or [])}",
+                f"- **Fallback:** {c.get('fallback')}" if c.get("fallback") else "",
+                "",
+                (c.get("notes") or "").strip(),
+                "",
+            ]
         pages[f"{slug}.md"] = "\n".join(x for x in md if x is not None) + "\n"
     pages["README.md"] = "\n".join(index) + "\n"
     return pages

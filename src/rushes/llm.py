@@ -5,6 +5,7 @@ Every model output is parsed and validated by code before it is used (see valida
   openai             api.openai.com with the key in [llm] api_key_env
   anthropic          the official Anthropic SDK (pip install "rushes[llm-anthropic]"), key in api_key_env or the SDK's own auth
 """
+
 from __future__ import annotations
 
 import json
@@ -32,7 +33,7 @@ class Provider:
     def complete(self, system: str, user: str) -> str:
         p = self.cfg.get("provider", "none")
         if p == "none":
-            raise LLMError("no LLM provider configured ([llm] provider = \"none\")")
+            raise LLMError('no LLM provider configured ([llm] provider = "none")')
         if p in ("openai-compatible", "openai"):
             return self._openai(system, user, p)
         if p == "anthropic":
@@ -47,9 +48,14 @@ class Provider:
         base = (self.cfg.get("base_url") or "").rstrip("/") if p == "openai-compatible" else "https://api.openai.com/v1"
         if not self.cfg.get("model") and p == "openai":
             raise LLMError("[llm] model is required for provider openai")
-        body = json.dumps({"model": self.cfg.get("model") or "local", "temperature": 0.1,
-                           "max_tokens": int(self.cfg.get("max_tokens", 1500)),
-                           "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}).encode()
+        body = json.dumps(
+            {
+                "model": self.cfg.get("model") or "local",
+                "temperature": 0.1,
+                "max_tokens": int(self.cfg.get("max_tokens", 1500)),
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            }
+        ).encode()
         headers = {"content-type": "application/json"}
         key = self._key()
         if key:
@@ -69,11 +75,18 @@ class Provider:
         if not self.cfg.get("model"):
             raise LLMError("[llm] model is required for provider anthropic (e.g. claude-opus-5-5)")
         key = self._key()
-        client = anthropic.Anthropic(api_key=key, timeout=float(self.cfg.get("timeout", 300))) if key else \
-            anthropic.Anthropic(timeout=float(self.cfg.get("timeout", 300)))
+        client = (
+            anthropic.Anthropic(api_key=key, timeout=float(self.cfg.get("timeout", 300)))
+            if key
+            else anthropic.Anthropic(timeout=float(self.cfg.get("timeout", 300)))
+        )
         try:
-            msg = client.messages.create(model=self.cfg["model"], max_tokens=int(self.cfg.get("max_tokens", 1500)),
-                                         system=system, messages=[{"role": "user", "content": user}])
+            msg = client.messages.create(
+                model=self.cfg["model"],
+                max_tokens=int(self.cfg.get("max_tokens", 1500)),
+                system=system,
+                messages=[{"role": "user", "content": user}],
+            )
         except anthropic.APIError as e:
             raise LLMError(f"anthropic request failed: {e}") from e
         if msg.stop_reason == "refusal":
@@ -81,8 +94,9 @@ class Provider:
         return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
 
 
-def ask_json(provider: Provider, system: str, user: str, schema: dict, check: Callable[[Any], list[str]] | None = None,
-             retries: int = 1) -> Any:
+def ask_json(
+    provider: Provider, system: str, user: str, schema: dict, check: Callable[[Any], list[str]] | None = None, retries: int = 1
+) -> Any:
     """Ask for JSON, validate it against a JSON Schema and an optional code check; one repair round with the reasons.
     Raises LLMError when the output never validates (callers then use their deterministic fallback)."""
     msg = user
@@ -100,5 +114,9 @@ def ask_json(provider: Provider, system: str, user: str, schema: dict, check: Ca
             return data
         last = problems
         log(f"llm: reply failed validation (attempt {attempt + 1}): {problems[:3]}")
-        msg = user + "\n\nYour previous reply was rejected by the validator. Fix these and reply with JSON only:\n- " + "\n- ".join(problems[:10])
+        msg = (
+            user
+            + "\n\nYour previous reply was rejected by the validator. Fix these and reply with JSON only:\n- "
+            + "\n- ".join(problems[:10])
+        )
     raise LLMError(f"LLM output failed validation: {last[:5]}")

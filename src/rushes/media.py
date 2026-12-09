@@ -1,4 +1,5 @@
 """ffprobe / ffmpeg helpers. ffmpeg is always an external program (never linked), whatever its build licence."""
+
 from __future__ import annotations
 
 import json
@@ -21,7 +22,9 @@ def duration(p: str | Path) -> float:
 
 
 def video_stream(pr: dict) -> dict | None:
-    return next((s for s in pr["streams"] if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")), None)
+    return next(
+        (s for s in pr["streams"] if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")), None
+    )
 
 
 def audio_streams(pr: dict) -> list[dict]:
@@ -39,18 +42,39 @@ def fps_of(stream: dict) -> float:
 
 def r128(path: str | Path) -> dict:
     """EBU R128 integrated loudness, LRA, true peak and momentary/short-term series via ffmpeg ebur128."""
-    e = stderr_of(["ffmpeg", "-hide_banner", "-nostats", "-v", "verbose", "-i", path, "-af",
-                   "ebur128=peak=true:framelog=verbose", "-f", "null", "-"])
+    e = stderr_of(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-nostats",
+            "-v",
+            "verbose",
+            "-i",
+            path,
+            "-af",
+            "ebur128=peak=true:framelog=verbose",
+            "-f",
+            "null",
+            "-",
+        ]
+    )
     M = [float(v) for v in re.findall(r"\bM:\s*(-?[\d.]+)", e)]
     S = [float(v) for v in re.findall(r"\bS:\s*(-?[\d.]+)", e)]
-    summ = e[e.rfind("Summary:"):]
+    summ = e[e.rfind("Summary:") :]
 
     def g(k: str) -> float:
         m = re.search(k + r":\s+(-?[\d.]+|-inf)", summ)
         return float(m.group(1)) if m and m.group(1) != "-inf" else -70.0
 
-    return {"I": g("I"), "LRA": g("LRA"), "TP": g("Peak"), "M_max": max(M) if M else None,
-            "S_max": max(S) if S else None, "M": M, "S": S}
+    return {
+        "I": g("I"),
+        "LRA": g("LRA"),
+        "TP": g("Peak"),
+        "M_max": max(M) if M else None,
+        "S_max": max(S) if S else None,
+        "M": M,
+        "S": S,
+    }
 
 
 def detect_runs(path: str | Path, vf: str) -> str:

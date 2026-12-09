@@ -6,7 +6,9 @@ def mk(text, start=0.0, step=0.3):
 
 
 def test_chunks_respect_max_chars_and_never_end_on_function_word():
-    ws = mk("So this is a fairly long sentence that has to be split into several readable caption chunks for the viewer and the end.")
+    ws = mk(
+        "So this is a fairly long sentence that has to be split into several readable caption chunks for the viewer and the end."
+    )
     chunks = chunk_words(ws, max_chars=32, lines=1)
     for c in chunks[:-1]:
         assert len(" ".join(x[2] for x in c)) <= 36
@@ -27,7 +29,11 @@ def test_cues_never_overlap():
 
 
 def test_output_words_map_and_capitalise():
-    words = [{"i": 0, "w": "hello", "t0": 1.0, "t1": 1.3}, {"i": 1, "w": "cut", "t0": 2.0, "t1": 2.2}, {"i": 2, "w": "world", "t0": 4.0, "t1": 4.4}]
+    words = [
+        {"i": 0, "w": "hello", "t0": 1.0, "t1": 1.3},
+        {"i": 1, "w": "cut", "t0": 2.0, "t1": 2.2},
+        {"i": 2, "w": "world", "t0": 4.0, "t1": 4.4},
+    ]
     pieces = [{"src0": 0.8, "src1": 1.6, "out0": 0.0, "out1": 0.8}, {"src0": 3.8, "src1": 4.7, "out0": 0.8, "out1": 1.7}]
     ow = output_words(words, pieces)
     assert [w[2] for w in ow] == ["Hello", "world."]

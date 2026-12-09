@@ -11,22 +11,39 @@ def words_of(spec):
 
 
 def test_sentences_split_on_punctuation_and_pause():
-    w = words_of([("Hello", 0, .4), ("there.", .5, .9), ("This", 1, 1.2), ("runs", 1.3, 1.5), ("on", 1.6, 1.7), ("and", 1.8, 2.0),
-                  ("on", 4.0, 4.2), ("forever.", 4.3, 4.8)])
+    w = words_of(
+        [
+            ("Hello", 0, 0.4),
+            ("there.", 0.5, 0.9),
+            ("This", 1, 1.2),
+            ("runs", 1.3, 1.5),
+            ("on", 1.6, 1.7),
+            ("and", 1.8, 2.0),
+            ("on", 4.0, 4.2),
+            ("forever.", 4.3, 4.8),
+        ]
+    )
     s = sentences_from_words(w, gap=1.6)
     assert [x["text"] for x in s] == ["Hello there.", "This runs on and", "on forever."]
 
 
 def test_retake_last_take_wins():
-    sents = [{"id": 0, "text": "The first thing you need is that."}, {"id": 1, "text": "The first thing you need is a plan."},
-             {"id": 2, "text": "Um."}, {"id": 3, "text": "Let me say that again."}, {"id": 4, "text": "Fine."}]
+    sents = [
+        {"id": 0, "text": "The first thing you need is that."},
+        {"id": 1, "text": "The first thing you need is a plan."},
+        {"id": 2, "text": "Um."},
+        {"id": 3, "text": "Let me say that again."},
+        {"id": 4, "text": "Fine."},
+    ]
     f = flag_sentences(sents, {"um", "uh"}, [r"\blet me say that again\b"], 3)
     assert f[0] == ["retake"] and "retake" not in f[1]
     assert f[2] == ["filler"] and "editor" in f[3] and f[4] == []
 
 
 def test_pieces_tighten_pauses_and_skip_cut_speech():
-    w = words_of([("One", 0.5, 0.8), ("two.", 0.9, 1.2), ("Cut", 3.0, 3.3), ("me.", 3.4, 3.6), ("Three", 6.0, 6.3), ("four.", 6.4, 6.8)])
+    w = words_of(
+        [("One", 0.5, 0.8), ("two.", 0.9, 1.2), ("Cut", 3.0, 3.3), ("me.", 3.4, 3.6), ("Three", 6.0, 6.3), ("four.", 6.4, 6.8)]
+    )
     sents = sentences_from_words(w)
     kept = {0, 2}
     p = build_pieces(w, kept, sents, E)

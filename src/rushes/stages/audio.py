@@ -4,6 +4,7 @@ Chain: high-pass -> denoise (DeepFilterNet when installed, else ffmpeg afftdn; o
 optional de-esser -> gentle 2:1 leveller -> optional ducked music bed -> two-pass loudness normalisation with a true-peak
 ceiling (ffmpeg-normalize when installed, else ffmpeg loudnorm) -> measured and gated.
 """
+
 from __future__ import annotations
 
 import json
@@ -22,25 +23,60 @@ def splice(src: Path, pieces: list[dict], fade_ms: int, dst: Path) -> None:
     for i, p in enumerate(pieces):
         d = p["src1"] - p["src0"]
         fd = min(f, d / 3)
-        parts.append(f"[0:a]atrim=start={p['src0']:.4f}:end={p['src1']:.4f},asetpts=PTS-STARTPTS,"
-                     f"afade=t=in:d={fd:.4f},afade=t=out:st={max(0.0, d - fd):.4f}:d={fd:.4f}[a{i}]")
+        parts.append(
+            f"[0:a]atrim=start={p['src0']:.4f}:end={p['src1']:.4f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:d={fd:.4f},afade=t=out:st={max(0.0, d - fd):.4f}:d={fd:.4f}[a{i}]"
+        )
         labels.append(f"[a{i}]")
     graph = ";".join(parts) + ";" + "".join(labels) + f"concat=n={len(pieces)}:v=0:a=1[out]"
     gf = dst.with_suffix(".filter")
     gf.write_text(graph)
-    run(["ffmpeg", "-v", "error", "-y", "-i", src, "-filter_complex_script", gf, "-map", "[out]", "-ar", "48000", "-ac", "1",
-         "-c:a", "pcm_f32le", dst])
+    run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            src,
+            "-filter_complex_script",
+            gf,
+            "-map",
+            "[out]",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_f32le",
+            dst,
+        ]
+    )
 
 
 def loudnorm_2pass(src: Path, dst: Path, I: float, TP: float, pre: str = "") -> dict:
     """ffmpeg loudnorm, measured then applied linearly (no pumping) when the measurement allows it."""
-    chain = (pre + "," if pre else "")
-    e = stderr_of(["ffmpeg", "-hide_banner", "-i", src, "-af", f"{chain}loudnorm=I={I}:TP={TP}:LRA=11:print_format=json", "-f", "null", "-"])
-    m = json.loads(e[e.rfind("{"):e.rfind("}") + 1])
-    run(["ffmpeg", "-v", "error", "-y", "-i", src, "-af",
-         f"{chain}loudnorm=I={I}:TP={TP}:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:measured_LRA={m['input_lra']}"
-         f":measured_thresh={m['input_thresh']}:offset={m['target_offset']}:linear=true,aresample=48000",
-         "-c:a", "pcm_f32le", dst])
+    chain = pre + "," if pre else ""
+    e = stderr_of(
+        ["ffmpeg", "-hide_banner", "-i", src, "-af", f"{chain}loudnorm=I={I}:TP={TP}:LRA=11:print_format=json", "-f", "null", "-"]
+    )
+    m = json.loads(e[e.rfind("{") : e.rfind("}") + 1])
+    run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            src,
+            "-af",
+            f"{chain}loudnorm=I={I}:TP={TP}:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:measured_LRA={m['input_lra']}"
+            f":measured_thresh={m['input_thresh']}:offset={m['target_offset']}:linear=true,aresample=48000",
+            "-c:a",
+            "pcm_f32le",
+            dst,
+        ]
+    )
     return m
 
 
@@ -57,8 +93,12 @@ def _words_out(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
     return out
 
 
-@stage("audio", reads=["audio", "cut.fade_ms", "qa.loudness_tolerance", "qa.max_true_peak"], inputs=["work/voice.wav", "work/edl.json", "work/words.json"],
-       outputs=["work/mix.wav", "work/audio.json"])
+@stage(
+    "audio",
+    reads=["audio", "cut.fade_ms", "qa.loudness_tolerance", "qa.max_true_peak"],
+    inputs=["work/voice.wav", "work/edl.json", "work/words.json"],
+    outputs=["work/mix.wav", "work/audio.json"],
+)
 def audio(ctx: Ctx) -> None:
     """Cut the master audio to the EDL with click-free fades, clean and level the voice, normalise to the target loudness."""
     A = ctx.profile.section("audio")
@@ -74,7 +114,7 @@ def audio(ctx: Ctx) -> None:
         filters.append(f"highpass=f={A['highpass']}:poles=2")
     den = A["denoise"]
     floor = before.get("floor_pause") if before.get("floor_pause") is not None else before.get("floor", -90)
-    rel_floor = (floor or -90) - (before["I"] if before["I"] > -70 else -23)   # room tone relative to speech loudness
+    rel_floor = (floor or -90) - (before["I"] if before["I"] > -70 else -23)  # room tone relative to speech loudness
     need = rel_floor > -45
     if den == "auto":
         den = ("deepfilternet" if which("deep-filter") else "afftdn") if need else "off"
@@ -106,34 +146,90 @@ def audio(ctx: Ctx) -> None:
             raise StageFailed(f"music bed not found: {mp}")
         mixed = ctx.w("voice_music.wav")
         duck = float(A["music_duck_db"])
-        run(["ffmpeg", "-v", "error", "-y", "-i", voice, "-stream_loop", "-1", "-i", mp, "-filter_complex",
-             f"[1:a]aformat=sample_rates=48000:channel_layouts=mono,volume=-{duck}dB[m];[m][0:a]sidechaincompress=threshold=0.02:ratio=8:attack=50:release=600[md];"
-             f"[0:a][md]amix=inputs=2:duration=first:normalize=0[out]", "-map", "[out]", "-c:a", "pcm_f32le", mixed])
+        run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                voice,
+                "-stream_loop",
+                "-1",
+                "-i",
+                mp,
+                "-filter_complex",
+                f"[1:a]aformat=sample_rates=48000:channel_layouts=mono,volume=-{duck}dB[m];[m][0:a]sidechaincompress=threshold=0.02:ratio=8:attack=50:release=600[md];"
+                f"[0:a][md]amix=inputs=2:duration=first:normalize=0[out]",
+                "-map",
+                "[out]",
+                "-c:a",
+                "pcm_f32le",
+                mixed,
+            ]
+        )
         rep["steps"].append(f"music bed {mp.name}, ducked")
     target, tp = float(A["target_lufs"]), float(A["true_peak"])
     if which("ffmpeg-normalize"):
-        run(["ffmpeg-normalize", mixed, "-nt", "ebu", "-t", str(target), "-tp", str(tp), "-lrt", "11",
-             "-ar", "48000", "-c:a", "pcm_f32le", "-o", ctx.w("mix.wav"), "-f"], capture_output=True)
+        run(
+            [
+                "ffmpeg-normalize",
+                mixed,
+                "-nt",
+                "ebu",
+                "-t",
+                str(target),
+                "-tp",
+                str(tp),
+                "-lrt",
+                "11",
+                "-ar",
+                "48000",
+                "-c:a",
+                "pcm_f32le",
+                "-o",
+                ctx.w("mix.wav"),
+                "-f",
+            ],
+            capture_output=True,
+        )
         rep["steps"].append("loudness: ffmpeg-normalize (two-pass EBU R128)")
     else:
         rep["loudnorm"] = loudnorm_2pass(mixed, ctx.w("mix.wav"), target, tp)
         rep["steps"].append("loudness: ffmpeg loudnorm two-pass (linear)")
     fin = measure(ctx.w("mix.wav"), words)
-    if abs(fin["I"] - target) > 0.5 and fin["I"] > -70:          # loudnorm fell back to dynamic mode or missed: one linear trim
+    if abs(fin["I"] - target) > 0.5 and fin["I"] > -70:  # loudnorm fell back to dynamic mode or missed: one linear trim
         g = target - fin["I"]
         tmp = ctx.w("mix_trim.wav")
-        run(["ffmpeg", "-v", "error", "-y", "-i", ctx.w("mix.wav"), "-af",
-             f"volume={g:.2f}dB,aresample=192000,alimiter=limit={10 ** ((tp - 0.3) / 20):.4f}:level=false,aresample=48000",
-             "-c:a", "pcm_f32le", tmp])
+        run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                ctx.w("mix.wav"),
+                "-af",
+                f"volume={g:.2f}dB,aresample=192000,alimiter=limit={10 ** ((tp - 0.3) / 20):.4f}:level=false,aresample=48000",
+                "-c:a",
+                "pcm_f32le",
+                tmp,
+            ]
+        )
         tmp.replace(ctx.w("mix.wav"))
         fin = measure(ctx.w("mix.wav"), words)
         rep["steps"].append(f"linear trim {g:+.2f} dB")
     tol, tpmax = float(ctx.p("qa.loudness_tolerance", 1.0)), float(ctx.p("qa.max_true_peak", -1.0))
     rep["out"] = fin
-    rep["gates"] = {"integrated": abs(fin["I"] - target) <= tol, "true_peak": fin["TP"] <= tpmax, "no_clipping": fin["clipped"] == 0}
+    rep["gates"] = {
+        "integrated": abs(fin["I"] - target) <= tol,
+        "true_peak": fin["TP"] <= tpmax,
+        "no_clipping": fin["clipped"] == 0,
+    }
     rep["pass"] = all(rep["gates"].values())
     jsave(ctx.w("audio.json"), rep)
-    log(f"audio: {before['I']:.1f} -> {fin['I']:.1f} LUFS, TP {fin['TP']:.1f} dBTP, crest {fin.get('crest')} dB, steps {rep['steps']}")
+    log(
+        f"audio: {before['I']:.1f} -> {fin['I']:.1f} LUFS, TP {fin['TP']:.1f} dBTP, crest {fin.get('crest')} dB, steps {rep['steps']}"
+    )
     if not rep["pass"]:
         raise StageFailed(f"audio gates failed: {rep['gates']} (measured I={fin['I']}, TP={fin['TP']})")
-
