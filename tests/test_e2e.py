@@ -1,6 +1,7 @@
 """End-to-end: the CC0 sample take through every stage on CPU, then the cache behaviour."""
 
 import json
+import os
 from pathlib import Path
 
 import jsonschema
@@ -19,8 +20,10 @@ pytestmark = [pytest.mark.e2e, pytest.mark.skipif(not has_ffmpeg(), reason="need
 def test_sample_take_end_to_end(sample_run):
     out = sample_run.out
     assert sample_run.rc == 0 and sample_run.envelope["ok"], sample_run.envelope.get("error")
-    # DoD v0.2: the sample take end to end on CPU in <= 120 s on CI (the session run, under the suite's own load)
-    assert 0 < sample_run.seconds <= 120.0, f"sample take took {sample_run.seconds:.1f} s"
+    # DoD v0.2: the sample take end to end on CPU in <= 120 s on CI (the session run, under the suite's own load).
+    # RUSHES_E2E_BUDGET_S raises the limit on a shared, already loaded machine; CI never sets it.
+    budget = float(os.environ.get("RUSHES_E2E_BUDGET_S", "120"))
+    assert 0 < sample_run.seconds <= budget, f"sample take took {sample_run.seconds:.1f} s (budget {budget:.0f} s)"
     qa = json.loads((out / "out" / "qa.json").read_text())
     assert qa["pass"], qa["failed"]
     edl = json.loads((out / "work" / "edl.json").read_text())

@@ -69,7 +69,12 @@ class EngineError(RushesError):
     """An engine failure. ``kind`` is an engine kind; ``as_dict()`` reports the envelope kind.
 
     unavailable -> engine_unavailable; everything else -> stage_failed (``envelope_kind`` overrides).
+    ``fallback = False`` keeps an ``unavailable`` / ``oom`` error from moving to the next backend (a policy said stop);
+    ``notice`` (a dict) is recorded in the stage record's ``notices`` when the error does fall back.
     """
+
+    fallback: bool = True
+    notice: dict[str, Any] | None = None
 
     def __init__(
         self,
@@ -390,6 +395,8 @@ class BoundEngine:
     backends: tuple[str, ...]
     backend: str = ""
     manifest: Manifest = field(init=False)
+    # notices from selection (a busy remote worker left out): written to the stage record's ``notices`` on the first run
+    notices: list[dict[str, Any]] = field(default_factory=list, repr=False)
     # backend -> (params before resolving, resolved params, why): a resolver runs once per backend for this binding
     _resolved: dict[str, tuple[dict, dict, str]] = field(init=False, default_factory=dict, repr=False)
 
@@ -447,6 +454,8 @@ class BoundEngine:
         m = self.manifest
         rec = self.record(ctx)
         fallbacks = rec.setdefault("fallbacks", [])
+        for n in self.notices:
+            self._notice(rec, n)
         root = ctx.work / "scratch"
         root.mkdir(parents=True, exist_ok=True)
         i = self.backends.index(self.backend)
@@ -468,9 +477,11 @@ class BoundEngine:
             try:
                 res = self.engine.run(req, ectx)
             except EngineError as e:
-                if e.kind in FALLBACK_KINDS and i + 1 < len(self.backends):
+                if e.kind in FALLBACK_KINDS and e.fallback and i + 1 < len(self.backends):
                     nxt = self.backends[i + 1]
                     fallbacks.append({"from": b, "to": nxt, "kind": e.kind} | ({"error": e.cause} if e.cause else {}))
+                    if e.notice is not None:
+                        self._notice(rec, {**e.notice, "to": nxt})
                     log(f"{m.id}: {e.kind} on {b} ({e.message}); retrying on {nxt}")
                     shutil.rmtree(scratch, ignore_errors=True)
                     i += 1
@@ -484,6 +495,12 @@ class BoundEngine:
                 raise
             self.note_engine(ctx, b)
             return res, b, scratch
+
+    @staticmethod
+    def _notice(rec: dict[str, Any], n: dict[str, Any]) -> None:
+        notices = rec.setdefault("notices", [])
+        if n not in notices:
+            notices.append(n)
 
     def params(self, ctx: Ctx, backend: str | None = None, *, record: bool = True) -> dict[str, Any]:
         """Defaults, then ``<family>.params`` keys this engine declares (other engines' keys are left out), then the
