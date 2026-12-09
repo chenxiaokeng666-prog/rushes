@@ -19,8 +19,8 @@ family function there, or, for a picture-layer stage with its own ``<stage>_gate
   under ``notices``, never a failure.
 - ``overlay_gates``: no overlay over a burned caption, no two overlays over each other at the same time, every overlay
   inside the frame's safe zone (``qa.overlay_margin``, plus the UI bands of vertical platforms).
-- ``vmaf_gates``: VMAF of the master against the mezzanine, only when ffmpeg has libvmaf; otherwise recorded as not
-  available, never a failure.
+- ``vmaf_family``: VMAF of the master against the mezzanine, only when ffmpeg has libvmaf and both have the same
+  shape; informational (``info.vmaf``), never a gate: the mezzanine is the picture before grade, overlays and captions.
 
 qa.json also lists every engine and external program each stage used (backend, version, licence) and every plugin
 with its licence terms (``engines``, ``plugins``). Writes out/qa.json and a contact sheet.
@@ -43,7 +43,7 @@ from typing import Any
 from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audiolab import dynamics_gates, lag_samples, measure
 from ..lint import lint_text
-from ..media import count_frames, detect_runs, probe
+from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
 from ..timeline import from_dicts, output_fps
 from ..util import log, out, run, stderr_of
@@ -418,16 +418,46 @@ def parse_vmaf(text: str) -> float | None:
     return float(m[-1]) if m else None
 
 
-def vmaf_result(scores: list[float] | None, ref: str | None, threshold: float) -> tuple[Gates, dict]:
-    """The ``vmaf`` gate (lowest piece score at least ``threshold``) from per-piece scores against ``ref``; without
-    libvmaf it is "not available" and without mezzanine pieces "not checked", neither a failure."""
+VMAF_NOTE = (
+    "informational, not a gate: the reference is the mezzanine piece, the picture before the grade, overlays and "
+    "captions the master carries, so a low score can mean those layers rather than encoding loss"
+)
+
+
+def vmaf_skip_reason(fit: str, master: tuple[int, int], piece: tuple[int, int] | None) -> str | None:
+    """Why VMAF is not measured, or None: the mezzanine and the master must have the same shape (within 1 %); with a
+    different shape the fit (pad, crop, blurred fill) puts different pixels where the reference has its own."""
+    if piece is None or not (piece[0] > 0 and piece[1] > 0):
+        return "no mezzanine piece to compare against"
+    if abs(master[0] / master[1] - piece[0] / piece[1]) > 0.01 * (master[0] / master[1]):
+        return f"the master is fitted with {fit} to another shape than the mezzanine ({piece[0]}x{piece[1]})"
+    return None
+
+
+def vmaf_result(scores: list[float] | None, ref: str | None, threshold: float, skip: str | None = None) -> tuple[Gates, dict]:
+    """``info.vmaf`` from per-piece scores against ``ref``: informational only (`VMAF_NOTE`), never a gate; the lowest
+    score is compared with ``threshold`` (``below_threshold``). Without libvmaf it is "not available"; with ``skip``
+    or without mezzanine pieces "not checked"."""
     if not vmaf_available():
         return {}, {"vmaf": "not available (this ffmpeg has no libvmaf filter); not a failure"}
+    if skip:
+        return {}, {"vmaf": f"not checked ({skip})"}
     if not scores:
         return {}, {"vmaf": "not checked (no mezzanine pieces to compare against)"}
     lo = min(scores)
     info = {"min": round(lo, 3), "mean": round(sum(scores) / len(scores), 3), "pieces": len(scores), "threshold": threshold}
-    return {"vmaf": lo >= threshold}, {"vmaf": info | {"reference": ref}}
+    return {}, {"vmaf": info | {"below_threshold": lo < threshold, "reference": ref, "informational": VMAF_NOTE}}
+
+
+def _first_piece_size(r: QARun) -> tuple[int, int] | None:
+    from ..mezzanine import load_manifest  # noqa: PLC0415
+
+    for e in ((load_manifest(r.ctx) or {}).get("pieces") or {}).values():
+        f = r.ctx.w(MEZZ_DIR) / str(e.get("file") or "")
+        if not e.get("skipped") and e.get("file") and f.exists():
+            vs = video_stream(probe(f)) or {}
+            return int(vs.get("width") or 0), int(vs.get("height") or 0)
+    return None
 
 
 def vmaf_scores(r: QARun) -> list[float]:
@@ -462,8 +492,12 @@ def vmaf_scores(r: QARun) -> list[float]:
 
 
 def vmaf_family(r: QARun) -> None:
-    scores = vmaf_scores(r) if vmaf_available() else None
-    g, info = vmaf_result(scores, f"work/{MEZZ_DIR}", float(r.Q.get("min_vmaf", 90.0)))
+    skip = scores = None
+    if vmaf_available():
+        fit = str(r.art("work/picture.json", "picture", {}).get("fit") or "the picture plan")
+        skip = vmaf_skip_reason(fit, r.size, _first_piece_size(r))
+        scores = None if skip else vmaf_scores(r)
+    g, info = vmaf_result(scores, f"work/{MEZZ_DIR}", float(r.Q.get("min_vmaf", 90.0)), skip)
     r.gates.update(g)
     r.info.update(info)
 

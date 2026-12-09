@@ -8,7 +8,9 @@ Runs deterministic checks on the finished master. If any gate fails, the stage f
 
 The gates come in families, one function each in `rushes/stages/qa.py`, run in order from `GATE_FAMILIES`: master (size, frames, A/V), sound, picture detectors (black, freeze), edit and text, picture layers, notices, overlays, VMAF. A picture stage with its own gate function (`matte_gates`, `skin_gates`, `bokeh_gates`) is listed in `PICTURE_LAYER_GATES` and qa calls it on the stage's artifact when the stage ran; qa never re-implements those measurements. A stage that reports notices is listed in `NOTICE_SOURCES` (camoverlay: the camera mostly lost; skin and bokeh: on but no piece processed, so the master lacks the effect asked for); its notices go to `qa.json` `notices` and never fail the run.
 
-**Failure semantics** (DESIGN 10.15): a failed gate ends the run with exit 1 and `error.kind = "gate_failed"`; a gate named in `qa.warn_only` is listed under `warned` instead. No stage retries itself to pass a gate. A gate that cannot be measured on this machine (VMAF without libvmaf) is recorded in `info` as not available and is not a gate at all.
+**Failure semantics** (DESIGN 10.15): a failed gate ends the run with exit 1 and `error.kind = "gate_failed"`; a gate named in `qa.warn_only` is listed under `warned` instead. No stage retries itself to pass a gate. A check that cannot be measured on this machine is recorded in `info` as not available and is not a gate at all.
+
+**VMAF is informational, not a gate.** With an ffmpeg built with libvmaf, qa scores each mezzanine piece against the same master frames (both at the master size) and records `info.vmaf` (`min`, `mean`, `pieces`, `threshold` = `qa.min_vmaf`, `below_threshold`, and the reason it is informational). The reference is the picture before the grade, overlays and captions, which the master carries, so a low score can mean those layers rather than encoding loss; the honest reference, the composed window before captions, is not kept. When the fit gives the master another shape than the mezzanine (pad, crop or blurred fill to another aspect ratio) the score would compare different pixels, so it is not measured (`info.vmaf` says why). Without libvmaf `info.vmaf` says "not available".
 
 For a review pack an agent can read (a filmstrip and waveform at each cut, the gate table, the transcript with flags), run `rushes review <take>` afterwards: see [../review.md](../review.md).
 
@@ -49,7 +51,6 @@ Every gate is a measurement against a number, so the same master always gets the
 | `overlay_captions` | Only when overlays are registered and captions are burned: no caption cue box (`captions.json` placement) overlaps an overlay box while both are on screen. |
 | `overlay_overlap` | Only with overlays: no two overlay boxes (camera picture-in-picture, graphics) overlap while both are on screen. A full-frame overlay is exempt from the overlay gates. |
 | `overlay_safe` | Only with overlays: every box keeps `qa.overlay_margin` of the frame clear on each side and, on a vertical master, clear of each vertical platform's `safe_bottom_px` / `safe_right_px` band (stated at 1080x1920). |
-| `vmaf` | Only when ffmpeg has the libvmaf filter and a mezzanine was written: the lowest VMAF of any mezzanine piece against the same master frames (both at the master size) is at least `qa.min_vmaf`. Warn-only in the shipped profiles. Without libvmaf `info.vmaf` says "not available", never a failure. |
 | `bokeh_subject` | Only when bokeh ran: no stored sample of an alpha-1 pixel differs from the base in the delivered piece (outside the face-sharpen ellipse when that is on); skipped for a ProRes mezzanine. |
 
 Alternatives:
@@ -73,11 +74,11 @@ Alternatives:
 | `qa.av_sync_ms` | `100.0` | Maximum audio and video duration difference. |
 | `qa.max_pause` | `1.2` | Longest pause left between words in the master. |
 | `qa.contact_sheet` | `true` | Write `out/contact.jpg`. |
-| `qa.warn_only` | `["pause_floor", "vmaf"]` | Gate names that warn instead of failing. |
+| `qa.warn_only` | `["pause_floor"]` | Gate names that warn instead of failing. |
 | `qa.matte_stability` | `0.010` | matte_stability limit. |
 | `qa.matte_min_area` | `0.02` | matte_empty limit. |
 | `qa.overlay_margin` | `0.02` | overlay_safe: share of the frame each overlay keeps clear on every side. |
-| `qa.min_vmaf` | `90.0` | vmaf limit (only with libvmaf). |
+| `qa.min_vmaf` | `90.0` | VMAF level under which `info.vmaf.below_threshold` is set (only with libvmaf; informational). |
 | `lint.banned` | `[]` | Regexes that must never appear in public text. |
 | `lint.soft` | marketing-words regex | Regexes reported but not failed. |
 

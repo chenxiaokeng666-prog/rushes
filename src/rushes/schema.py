@@ -519,8 +519,9 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "min_vmaf": (
             F,
-            "vmaf gate (only when ffmpeg has libvmaf): the lowest VMAF of any mezzanine piece against the same master "
-            "frames must be at least this. Shipped in warn_only.",
+            "VMAF (only when ffmpeg has libvmaf; informational, never a gate): qa.json info.vmaf flags below_threshold "
+            "when the lowest VMAF of any mezzanine piece against the same master frames is under this. Not measured "
+            "when the fit gives the master another shape than the mezzanine.",
             {"minimum": 0, "maximum": 100},
         ),
     },

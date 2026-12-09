@@ -260,7 +260,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `matte_stability` | number | 0..1 | matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses 0.5 per frame on static-camera frames (0.010 = 1 %). |
 | `matte_min_area` | number | 0..1 | matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face. |
 | `overlay_margin` | number | 0..0.25 | overlay_safe gate: every overlay box (camera picture-in-picture, graphics) keeps at least this share of the frame clear on each side; vertical masters also keep clear of each vertical platform's UI bands. |
-| `min_vmaf` | number | 0..100 | vmaf gate (only when ffmpeg has libvmaf): the lowest VMAF of any mezzanine piece against the same master frames must be at least this. Shipped in warn_only. |
+| `min_vmaf` | number | 0..100 | VMAF (only when ffmpeg has libvmaf; informational, never a gate): qa.json info.vmaf flags below_threshold when the lowest VMAF of any mezzanine piece against the same master frames is under this. Not measured when the fit gives the master another shape than the mezzanine. |
 
 ## [package]
 

@@ -58,7 +58,7 @@ back to local backends. `hardware.remote = "off"` in a profile keeps that profil
 ## Notes
 
 - Debian/Ubuntu's ffmpeg builds include VAAPI, NVENC and QSV wrappers; the probe tells you which actually work.
-- Debian's ffmpeg has no `libvmaf`; the VMAF gate (roadmap) needs a static ffmpeg build.
+- Debian's ffmpeg has no `libvmaf`; the informational VMAF score in qa needs a static ffmpeg build.
 - HyperFrames motion graphics (roadmap) need Node 22.19 or newer; `rushes doctor` prints your Node version.
 - Heavy stages are memory-bounded by design (streamed ffmpeg filters, no per-pixel Python); a 4K master renders in a few
   GB of RAM.
