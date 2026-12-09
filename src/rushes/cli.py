@@ -803,7 +803,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "feedback",
-        help="apply <take>/feedback.json (approve / reject / change by decision id) to edits.json, each change with its id",
+        help="apply <take>/feedback.json (approve / reject / change by decision id) to edits.json, each change with its "
+        "id; a decision changed since review is a conflict: exit 0, listed in data.conflicts (check it)",
     )
     p.add_argument("action", choices=["apply"])
     p.add_argument("take")

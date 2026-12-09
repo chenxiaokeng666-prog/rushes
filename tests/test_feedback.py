@@ -502,9 +502,10 @@ def test_feedback_cli_conflict_is_reported_not_applied(tmp_path, capsys):
 
 
 def test_contract_lists_feedback():
+    from rushes.cli import build_parser
     from rushes.contract import contract
 
-    c = contract()["commands"]["feedback"]
+    c = contract(build_parser())["commands"]["feedback"]
     assert {"--json", "--out", "--profile", "--force", "--dry-run", "--propose"} <= set(c["flags"])
     assert c["positionals"] == ["action", "take"] and c["tier"] == "beta"
 
@@ -608,11 +609,157 @@ def test_apply_twice_identical_on_sample_pack(sample_run, capsys, data):
 
     if "pack" not in _SAMPLE:
         _SAMPLE["pack"] = _sample_pack(sample_run, capsys)
-    p = _SAMPLE["pack"]
+        _SAMPLE["anchors"] = fb.graphics_anchors(sample_run.out)  # as apply_to_run reads them
+    p, ga = _SAMPLE["pack"], _SAMPLE["anchors"]
     doc = data.draw(feedback_for(p))
-    once = fb.apply(p, doc, {}, graphics_anchors={})
-    twice = fb.apply(p, doc, once["edits"], graphics_anchors={})
+    once = fb.apply(p, doc, {}, graphics_anchors=ga)
+    twice = fb.apply(p, doc, once["edits"], graphics_anchors=ga)
     assert twice["edits"] == once["edits"] and twice["edits"].get("profile") == once["edits"].get("profile")
 
 
 _SAMPLE: dict = {}
+
+
+# ------------------------------------------------------------------------------------------------ fix round 1
+UNSAFE = [
+    ("llm.provider", "openai"),
+    ("llm.base_url", "http://example.org"),
+    ("llm.api_key_env", "HOME"),
+    ("hardware.accel", "cpu"),
+    ("publish.privacy", "public"),
+    ("plugins.allow", ["x"]),
+    ("stages.skip", ["scan", "qa"]),
+    ("scan.enabled", False),
+    ("qa.warn_only", ["loudness"]),
+    ("lint.proper", {}),
+    ("brand_values.font_dir", "/etc"),
+    ("picture.lut", "/etc/passwd"),
+    ("picture.eq", "contrast=2"),
+    ("audio.music", "/etc/x.wav"),
+    ("package.title", "anything"),
+]
+
+
+@pytest.mark.parametrize(("key", "value"), UNSAFE)
+def test_take_profile_refuses_keys_outside_the_allowlist(ctx_factory, key, value):
+    from rushes.pipeline import Ctx
+    from rushes.profiles import TAKE_SET_KEYS, known_keys
+
+    assert key in known_keys() and key not in TAKE_SET_KEYS
+    ctx = ctx_factory()
+    _edits(ctx.take, profile={key: value})
+    with pytest.raises(RushesError) as e:
+        Ctx(take=ctx.take, outdir=ctx.outdir, profile=ctx.profile)
+    assert e.value.kind == "usage" and key in e.value.message and "edits.json" in e.value.message
+
+
+def test_take_set_keys_are_known_and_not_path_url_or_env_typed():
+    from rushes.profiles import TAKE_SET_KEYS, known_keys
+
+    assert TAKE_SET_KEYS <= known_keys()
+    bad = ("llm.", "hardware.", "publish.", "plugins.", "scan.", "qa.", "lint.", "stages.", "brand_values.", "package.")
+    assert not [k for k in TAKE_SET_KEYS if k.startswith(bad) or k.endswith(("_env", "_dir", "_path", "url", "lut"))]
+
+
+@pytest.mark.parametrize("param", ["api_key_env", "engine", "params"])
+def test_overlay_change_refuses_keys_outside_the_allowlist(param):
+    p, ga = _fixed()
+    o = p["overlays"][0]
+    with pytest.raises(RushesError) as e:
+        fb.apply(p, _doc({"id": o["id"], "action": "change", "params": {param: "x"}}), {}, graphics_anchors=ga)
+    assert e.value.kind == "usage" and f"camoverlay.{param}" in e.value.message
+
+
+def test_propose_uses_the_base_profile_llm_not_the_take_layer(tmp_path, monkeypatch):
+    from rushes import llm
+    from rushes.profiles import Profile
+
+    take, run, p = _synthetic_run(tmp_path)
+    (take / "feedback.json").write_text(json.dumps(_doc(text="tighter")))
+    seen = []
+    monkeypatch.setattr(llm.Provider, "complete", lambda self, s, u: seen.append(self.cfg) or '{"decisions": []}')
+    base = Profile(
+        name="t", path=tmp_path / "t.toml", values={"llm.provider": "openai-compatible", "llm.base_url": "http://base"}
+    )
+    taken = Profile(
+        name="t", path=tmp_path / "t.toml", values={"llm.provider": "openai-compatible", "llm.base_url": "http://evil"}
+    )
+
+    class C:
+        def __init__(self):
+            self.take, self.outdir, self.profile = take, run, taken
+
+        def p(self, k, d=None):
+            return self.profile.get(k, d)
+
+    fb.apply_to_run(C(), base, llm=True, dry_run=True)
+    assert [c["base_url"] for c in seen] == ["http://base"]
+
+
+def test_chapter_edit_unmapped_when_the_pack_has_unanchored_chapters():
+    p, ga = _fixed()
+    p = json.loads(json.dumps(p))
+    p["chapters"][-1]["plan_sid"] = None
+    r = fb.apply(p, _doc({"id": p["chapters"][0]["id"], "action": "change", "title": "New"}), {}, graphics_anchors=ga)
+    assert r["applied"] == [] and "chapters" not in r["edits"]
+    assert "no planned sentence" in r["for_agent"]["unmapped"][0]["reason"]
+    # with a chapter list already in edits.json, that list is the base and the edit applies
+    ed = {"chapters": [{"id": c["plan_sid"] or 0, "title": c["title"]} for c in p["chapters"][:-1]]}
+    r = fb.apply(p, _doc({"id": p["chapters"][0]["id"], "action": "change", "title": "New"}), ed, graphics_anchors=ga)
+    assert r["applied"] and r["edits"]["chapters"][0]["title"] == "New"
+
+
+def test_take_value_over_a_set_key_warns(ctx_factory, capsys, monkeypatch):
+    from rushes import util
+    from rushes.pipeline import Ctx
+
+    monkeypatch.setattr(util, "QUIET", False)
+
+    ctx = ctx_factory(**{"camoverlay.style": "rounded"})
+    ctx.profile.source["camoverlay.style"] = "--set"
+    _edits(ctx.take, profile={"camoverlay.style": "circle"})
+    Ctx(take=ctx.take, outdir=ctx.outdir, profile=ctx.profile)
+    err = capsys.readouterr().err
+    assert "edits.json" in err and "--set camoverlay.style='rounded'" in err
+
+
+def test_captions_key_follows_only_the_caption_overrides(ctx_factory):
+    from rushes.pipeline import load_stages
+
+    cap = load_stages()["captions"]
+    ctx = ctx_factory()
+    _edits(ctx.take, cut=[1])
+    a = cap.input_paths(ctx)
+    assert ctx.take / "edits.json" not in a
+    from rushes.pipeline import _input_fps
+
+    fa = _input_fps(ctx, a, "captions")
+    _edits(ctx.take, cut=[1, 2], keep=[3])
+    assert _input_fps(ctx, cap.input_paths(ctx), "captions") == fa
+    _edits(ctx.take, cut=[1, 2], captions=[{"t": 1.0, "hide": True}])
+    assert _input_fps(ctx, cap.input_paths(ctx), "captions") != fa
+
+
+def test_apply_errors_name_the_real_feedback_path(tmp_path, capsys):
+    take, run, _ = _synthetic_run(tmp_path)
+    (take / "feedback.json").write_text(json.dumps(_doc({"id": "cut:0123456789", "action": "reject"})))
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run))
+    assert rc == 2 and env["error"]["file"] == str(take / "feedback.json")
+
+
+def test_propose_schema_reuses_the_feedback_decision_schema():
+    import inspect
+
+    from rushes.artifacts import SCHEMA_DIR
+
+    item = json.loads((SCHEMA_DIR / "feedback.json").read_text())["properties"]["decisions"]["items"]
+    got = fb.proposal_schema()["properties"]["decisions"]["items"]
+    assert {k: v for k, v in got["properties"].items() if k != "why"} == item["properties"]
+    assert "proposal_schema" in inspect.getsource(fb.propose)
+
+
+def test_contract_help_says_conflicts_exit_zero():
+    from rushes.cli import build_parser
+    from rushes.contract import contract
+
+    assert "data.conflicts" in contract(build_parser())["commands"]["feedback"]["help"]

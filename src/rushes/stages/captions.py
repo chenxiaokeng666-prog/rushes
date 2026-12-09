@@ -18,7 +18,7 @@ from ..artifacts import read_artifact, write_artifact
 from ..captions_place import frame_activity, place_cues
 from ..contract import RushesError
 from ..lint import captions as lint_captions
-from ..pipeline import TAKE_EDITS, Ctx, stage
+from ..pipeline import Ctx, stage
 from ..timeline import from_dicts, output_fps, to_take, words_in_pieces
 from ..util import log
 
@@ -284,12 +284,23 @@ PROBE_WIDTH = 320
 
 def _inputs(ctx: Ctx) -> list[Path]:
     paths = [ctx.w("edl.json"), ctx.w("words.json"), ctx.w("ingest.json"), ctx.w("analysis.json"), *overlays_mod.files(ctx)]
-    paths.append(ctx.take / TAKE_EDITS.removeprefix("<take>/"))  # caption overrides
+    paths.append(_caption_edits(ctx))  # caption overrides only: other edits reach captions through the EDL
     try:
         main = json.loads(ctx.w("ingest.json").read_text()).get("main")
     except (OSError, ValueError):
         main = None
     return paths + ([Path(main)] if main and Path(main).is_file() else [])
+
+
+def _caption_edits(ctx: Ctx) -> Path:
+    """``work/edits_captions.json``: the caption overrides of the take's edits.json (``captions``) alone, rewritten
+    only when they change, so the captions key follows them and not every other edit (a cut reaches captions through
+    the EDL already)."""
+    p = ctx.w("edits_captions.json")
+    body = json.dumps({"captions": ctx.edits().get("captions") or []}, sort_keys=True, indent=1) + "\n"
+    if not p.exists() or p.read_text() != body:
+        p.write_text(body)
+    return p
 
 
 def faces_in_output(analysis: dict | None, pieces: list, role: str = "main") -> dict:

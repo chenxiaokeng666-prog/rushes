@@ -63,9 +63,10 @@ rushes run my-take --profile talking-head                         # re-runs only
   matches the pack's is a usage error that names the decision. So is a change field the decision does not take, or the
   same id twice.
 - **A changed decision is a conflict.** When the pack's `rev` differs from the one you pinned, the decision changed
-  since you looked at it (a re-run, another reviewer). It is reported and skipped; `--force` applies it anyway.
+  since you looked at it (a re-run, another reviewer). It is reported and skipped; `--force` applies it anyway. The
+  command still exits 0 when there are conflicts: check `data.conflicts` (each is also in `warnings`).
 - **Notes and free text are never applied.** They are listed for whoever drives Rushes. With `--propose` and an LLM
-  provider configured (`[llm]`), the LLM port reads them and proposes decision entries in the same format; each
+  provider configured in the profile (`[llm]`; never from edits.json, which cannot set `llm.*`), the LLM port reads them and proposes decision entries in the same format; each
   proposal is checked like a feedback entry and returned under `proposals`, never applied (ADR 0002). Copy the ones
   you want into `feedback.json`.
 - **Applying twice changes nothing.** Every mapping is a set operation, and `<run>/feedback_log.json`
@@ -87,4 +88,10 @@ You can write them by hand too:
   matched by kind and the graphics stage's anchor (`sid` with `k` for a card from `overlays`, `t` for a spoken link,
   `"end": true` for the end card).
 - `profile: {"camoverlay.style": "circle"}`: per-take profile values, layered after `--set` for every command on the
-  take, checked like a profile (an unknown key or a wrong type is a usage error naming `edits.json`).
+  take (overriding a `--set` key logs a warning). edits.json may come from an agent or someone else, so only the
+  reviewed creative and quality keys in `rushes.profiles.TAKE_SET_KEYS` are accepted: never `llm.*`, `hardware.*`,
+  `publish.*`, `plugins.*`, `package.*`, the safety gates (`scan.*`, `qa.*`, `lint.*`, `stages.skip`) or a key whose
+  value is a path, URL, template name, raw ffmpeg argument or environment variable name. Any other key, or a wrong
+  type, is a usage error naming `edits.json`. An overlay `change` is held to the same list.
+- The captions stage is keyed on the `captions` overrides alone (copied to `work/edits_captions.json`), so other
+  edits reach it only through the EDL.

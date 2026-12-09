@@ -78,8 +78,8 @@ def _section(e_id: str) -> str | None:
     return SECTION.get(e_id.split(":", 1)[0])
 
 
-def _usage(msg: str, fix: str) -> RushesError:
-    return RushesError("usage", msg, fix=fix, file=FILE)
+def _usage(msg: str, fix: str, where: str = FILE) -> RushesError:
+    return RushesError("usage", msg, fix=fix, file=where)
 
 
 def check_entry(entry: dict, index: dict[str, tuple[str, dict]]) -> list[str]:
@@ -106,12 +106,15 @@ def check_entry(entry: dict, index: dict[str, tuple[str, dict]]) -> list[str]:
     elif given:
         errs.append(f"decision {i}: {', '.join(given)} only go with action 'change'")
     if sec == "overlays" and act == "change":
-        from .profiles import known_keys  # noqa: PLC0415
+        from .profiles import TAKE_SET_KEYS  # noqa: PLC0415
 
-        owner, known = e.get("owner", ""), known_keys()
-        bad = [k for k in entry.get("params") or {} if f"{owner}.{k}" not in known]
+        owner = e.get("owner", "")
+        bad = [k for k in entry.get("params") or {} if f"{owner}.{k}" not in TAKE_SET_KEYS]
         if bad:
-            errs.append(f"decision {i}: {', '.join(f'{owner}.{k}' for k in bad)}: no such profile key")
+            errs.append(
+                f"decision {i}: {', '.join(f'{owner}.{k}' for k in bad)}: not a profile key a take may set "
+                "(rushes.profiles.TAKE_SET_KEYS)"
+            )
     return errs
 
 
@@ -175,9 +178,12 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
         psid = e.get("plan_sid")
         if psid is None:
             return [], "the chapter has no planned sentence to anchor an edit"
-        base = ed.get("chapters") or [
-            {"id": int(c["plan_sid"]), "title": c["title"]} for c in pack.get("chapters") or [] if c.get("plan_sid") is not None
-        ]
+        if not ed.get("chapters") and any(c.get("plan_sid") is None for c in pack.get("chapters") or []):
+            return [], (
+                "another chapter in the pack has no planned sentence, so the chapter list cannot be written to "
+                "edits.json without losing it; write edits.json chapters by hand"
+            )
+        base = ed.get("chapters") or [{"id": int(c["plan_sid"]), "title": c["title"]} for c in pack.get("chapters") or []]
         chs = [dict(c) for c in base]
         if act == "reject":
             chs = [c for c in chs if int(c["id"]) != int(psid)]
@@ -251,13 +257,14 @@ def apply(
     graphics_anchors: dict[str, dict] | None = None,
     log: dict | None = None,
     force: bool = False,
+    where: str = FILE,
 ) -> dict:
     """Map ``feedback`` (``rushes.feedback/1``) onto ``edits`` (pure). ``graphics_anchors``: the graphics stage's
     anchor per cue ``ref`` (``graphics.json``); ``log``: the applied-log, whose entries are skipped as ``already``.
 
     Usage errors (nothing is applied): an unknown id, a pinned ``key`` that differs from the pack's (the error names
     the decision), the same id twice, a change field the decision does not take. A pinned ``rev`` that differs from
-    the pack's is a conflict, reported and not applied unless ``force``."""
+    the pack's is a conflict, reported and not applied unless ``force``. ``where`` names the feedback file in errors."""
     index = _index(pack)
     done = {r["entry"]: r for r in (log or {}).get("applied") or []}
     decisions = list(feedback.get("decisions") or [])
@@ -266,7 +273,9 @@ def apply(
         i = str(entry["id"])
         if i in seen:
             raise _usage(
-                f"{FILE}: decision {i} appears twice (decisions {seen[i]} and {n})", fix="keep one entry per decision id"
+                f"{where}: decision {i} appears twice (decisions {seen[i]} and {n})",
+                fix="keep one entry per decision id",
+                where=where,
             )
         seen[i] = n
         if entry_fp(entry) in done:
@@ -275,7 +284,8 @@ def apply(
         if errs:
             unknown = i not in index
             raise _usage(
-                f"{FILE}: decisions/{n}: " + "; ".join(errs),
+                f"{where}: decisions/{n}: " + "; ".join(errs),
+                where=where,
                 fix=(
                     "use the ids of the current pack: rushes review-pack <take> (an id from an older pack whose decision "
                     "changed no longer exists)"
@@ -328,6 +338,20 @@ def apply(
 
 
 # ------------------------------------------------------------------------------------------------ the LLM port
+def proposal_schema() -> dict:
+    """The reply the LLM port must give: ``{"decisions": [...]}``, each item the feedback file's own decision schema
+    plus an optional ``why`` (a proposal is checked like a feedback entry)."""
+    from .artifacts import _schema  # noqa: PLC0415
+
+    item = copy.deepcopy(_schema("feedback")["properties"]["decisions"]["items"])
+    item["properties"]["why"] = {"type": "string"}
+    return {
+        "type": "object",
+        "required": ["decisions"],
+        "properties": {"decisions": {"type": "array", "maxItems": 50, "items": item}},
+    }
+
+
 def propose(provider: Any, pack: dict, for_agent: dict) -> tuple[list[dict], list[str]]:
     """Proposals from the LLM port for the notes and free text (``--propose`` only): decision entries in the
     feedback format, each validated against the pack like a feedback entry (``check_entry``); never applied. Returns
@@ -354,31 +378,7 @@ def propose(provider: Any, pack: dict, for_agent: dict) -> tuple[list[dict], lis
         "(graphics) or params (overlays). Cuts and removed sentences take only approve or reject. Reply with JSON only: "
         '{"decisions": [{"id": "...", "action": "...", "why": "..."}]}'
     )
-    schema = {
-        "type": "object",
-        "required": ["decisions"],
-        "properties": {
-            "decisions": {
-                "type": "array",
-                "maxItems": 50,
-                "items": {
-                    "type": "object",
-                    "required": ["id", "action"],
-                    "properties": {
-                        "id": {"type": "string"},
-                        "action": {"enum": ["approve", "reject", "change"]},
-                        "text": {"type": "string", "minLength": 1},
-                        "title": {"type": "string", "minLength": 1},
-                        "params": {"type": "object"},
-                        "hold": {"type": "number", "exclusiveMinimum": 0},
-                        "place": {"type": "string"},
-                        "why": {"type": "string"},
-                    },
-                    "additionalProperties": False,
-                },
-            }
-        },
-    }
+    schema = proposal_schema()
 
     def check(d: dict) -> list[str]:
         errs = []
@@ -394,6 +394,13 @@ def propose(provider: Any, pack: dict, for_agent: dict) -> tuple[list[dict], lis
 
 
 # ------------------------------------------------------------------------------------------------ files
+def graphics_anchors(run: Path) -> dict[str, dict | None]:
+    """The graphics stage's anchor per cue id (``work/graphics.json``), which graphic overrides match on."""
+    gp = Path(run) / "work" / "graphics.json"
+    cues = ((read_artifact(gp, "graphics") or {}).get("cues") or []) if gp.exists() else []
+    return {str(c.get("id", "")): c.get("anchor") for c in cues}
+
+
 def apply_to_run(ctx: Any, base_profile: Any, *, force: bool = False, dry_run: bool = False, llm: bool = False) -> dict:
     """``rushes feedback apply``: read ``<take>/feedback.json``, build the current review pack of the run, apply,
     check the per-take profile values, then write ``<take>/edits.json`` (only when it changed) and append the
@@ -417,14 +424,12 @@ def apply_to_run(ctx: Any, base_profile: Any, *, force: bool = False, dry_run: b
             lines=int(ctx.p("captions.lines", 1)),
             live=lambda owner: live(ctx, owner),
         )
-        gp = run / "work" / "graphics.json"
-        cues = ((read_artifact(gp, "graphics") or {}).get("cues") or []) if gp.exists() else []
-        anchors = {str(c.get("id", "")): c.get("anchor") for c in cues}
+        anchors = graphics_anchors(run)
         lp = run / LOG_FILE
         log = read_artifact(lp, "feedback_log") if lp.exists() else {"applied": []}
         ep = take / "edits.json"
         edits = read_artifact(ep, "edits") if ep.exists() else {}
-        res = apply(pack, doc, edits, graphics_anchors=anchors, log=log, force=force)
+        res = apply(pack, doc, edits, graphics_anchors=anchors, log=log, force=force, where=str(path(take)))
         new = {"schema": schema_id("edits"), **{k: v for k, v in res["edits"].items() if k != "schema"}}
         changed = {k: v for k, v in new.items() if k != "schema"} != {k: v for k, v in edits.items() if k != "schema"}
         if changed:
@@ -434,7 +439,8 @@ def apply_to_run(ctx: Any, base_profile: Any, *, force: bool = False, dry_run: b
         if llm:
             from .llm import Provider  # noqa: PLC0415
 
-            proposals, pwarn = propose(Provider(ctx.profile.section("llm")), pack, res["for_agent"])
+            # the base profile's [llm], never the take layer: edits.json must not choose where notes are sent
+            proposals, pwarn = propose(Provider(base_profile.section("llm")), pack, res["for_agent"])
         recs = [
             {k: r[k] for k in ("entry", "id", "action", "rev", "section", "changes")} | {"at": now()}
             for r in res["applied"] + res["approved"]
