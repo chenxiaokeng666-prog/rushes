@@ -115,7 +115,7 @@ def sign(
     note: str = "",
     sample: str = "",
     review_pack: str | None = None,
-    where: str = "<take>",
+    run_args: str = "<take>",
 ) -> dict:
     """Record ``group`` as signed for the current fingerprints (pure: returns the new record). Usage errors: an unknown
     group, an earlier group not signed for the current fingerprints, a member stage that has not run."""
@@ -130,7 +130,7 @@ def sign(
             raise RushesError(
                 "usage",
                 f"sign-offs go in order {' -> '.join(ORDER)}: {g} is {why}, so {group} cannot be signed yet",
-                fix=f"review and sign {g} first: rushes signoff {g} {where}",
+                fix=f"review and sign {g} first: rushes signoff {g} {run_args}",
             )
     r = rows[group]
     if r["missing"]:
@@ -138,7 +138,7 @@ def sign(
         raise RushesError(
             "usage",
             f"{group} covers stages that have not finished: {', '.join(r['missing'])}",
-            fix=f"rushes run {where} --to {last}, review it, then sign",
+            fix=f"rushes run {run_args} --to {last}, review it, then sign",
         )
     rec: dict[str, Any] = {
         "at": at,
@@ -161,11 +161,18 @@ def review_pack_hash(outdir: Path) -> str | None:
     return "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
 
 
+def where(ctx: Ctx) -> str:
+    """``<take> --profile <name> [--out <run>]``: the arguments that name this run in a fix line."""
+    w = f"{ctx.take} --profile {ctx.profile.name}"
+    default = Path(ctx.take) / "_rushes" / ctx.profile.name
+    return w if Path(ctx.outdir).resolve() == default.resolve() else f"{w} --out {ctx.outdir}"
+
+
 def enforced(ctx: Ctx) -> bool:
     return bool(ctx.p("review.signoff", False))
 
 
-def gate(ctx: Ctx, where: str = "<take>") -> RushesError | None:
+def gate(ctx: Ctx) -> RushesError | None:
     """Why the render may not start, or None: enforcement off (``review.signoff``), overridden (``--no-signoff``), or
     all three signed for the current stage keys."""
     if not enforced(ctx) or getattr(ctx, "no_signoff", False):
@@ -181,10 +188,11 @@ def gate(ctx: Ctx, where: str = "<take>") -> RushesError | None:
         for r in bad
     ]
     first = bad[0]["group"]
+    at = where(ctx)
     return RushesError(
         "gate_failed",
         f"review.signoff is on and the final render needs cut, look and package signed for the current stage keys: "
         f"{'; '.join(parts)}",
         stage=GATED_STAGE,
-        fix=f"review, then `rushes signoff {first} {where}` (see `rushes signoff status {where}`), or pass --no-signoff",
+        fix=f"review, then `rushes signoff {first} {at}` (see `rushes signoff status {at}`), or pass --no-signoff",
     )

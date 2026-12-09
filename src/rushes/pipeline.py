@@ -483,7 +483,7 @@ def _signoff_gate(ctx: Ctx) -> bool:
         st["notes"].append(f"{now()} render: started without sign-off (--no-signoff)")
         write_artifact(state_path(ctx), "state", st)
         log("render: review.signoff is on; --no-signoff given, rendering without sign-off")
-    err = signoff.gate(ctx, where=str(ctx.take))
+    err = signoff.gate(ctx)
     if err is None:
         return True
     mark(ctx, "render", "failed", key=None, error=err.message, kind=err.kind, fix=err.fix)

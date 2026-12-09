@@ -216,3 +216,84 @@ def test_no_signoff_overrides_and_notes(tmp_path, monkeypatch):
     ok, calls, st = _gated_run(tmp_path, monkeypatch, "review.signoff=true", no_signoff=True)
     assert ok and calls == ["render"]
     assert any("--no-signoff" in n for n in st["notes"])
+
+
+# ------------------------------------------------------------------------------------------------- the CLI
+def _cli_run_folder(tmp_path, monkeypatch):
+    from rushes import pipeline
+    from rushes.artifacts import write_artifact
+
+    take, out = tmp_path / "take", tmp_path / "run"
+    take.mkdir()
+    out.mkdir()
+    write_artifact(out / "state.json", "state", {"take": str(take), "stages": _stages({}), "history": [], "notes": []})
+    pipeline.load_stages()
+    monkeypatch.setattr(pipeline.REGISTRY["render"], "fn", lambda ctx: None)
+    return take, out
+
+
+def _env(capsys) -> dict:
+    return json.loads(capsys.readouterr().out)
+
+
+def test_signoff_cli_json_status_and_order(tmp_path, monkeypatch, capsys):
+    from rushes.cli import main
+
+    take, out = _cli_run_folder(tmp_path, monkeypatch)
+    loc = [str(take), "--out", str(out), "--json"]
+    assert main(["signoff", "status", *loc]) == 0
+    env = _env(capsys)
+    assert env["rushes_json"] == 1 and env["command"] == "signoff status" and env["ok"] is True
+    d = env["data"]
+    assert d["enforced"] is False and d["signed"] is None and d["path"].endswith("signoff.json")
+    assert [(r["group"], r["state"], r["can_sign"]) for r in d["groups"]] == [
+        ("cut", "unsigned", True),
+        ("look", "unsigned", False),
+        ("package", "unsigned", False),
+    ]
+    assert main(["signoff", "look", *loc]) == 2
+    env = _env(capsys)
+    assert env["ok"] is False and env["error"]["kind"] == "usage" and "signoff cut" in env["error"]["fix"]
+    assert not (out / "signoff.json").exists()
+    assert main(["signoff", "cut", *loc, "--note", "cut ok"]) == 0
+    env = _env(capsys)
+    assert env["command"] == "signoff cut" and env["data"]["signed"] == "cut"
+    assert env["data"]["groups"][0]["state"] == "signed" and env["data"]["groups"][1]["can_sign"] is True
+    assert signoff.load(out)["signoffs"]["cut"]["note"] == "cut ok"
+
+
+def test_signoff_cli_without_a_run_is_usage(tmp_path, capsys):
+    from rushes.cli import main
+
+    (tmp_path / "take").mkdir()
+    assert main(["signoff", "cut", str(tmp_path / "take"), "--out", str(tmp_path / "none"), "--json"]) == 2
+    env = _env(capsys)
+    assert env["error"]["kind"] == "usage" and "rushes run" in env["error"]["fix"]
+    assert not (tmp_path / "none").exists()
+
+
+def test_run_cli_refuses_then_renders_once_signed(tmp_path, monkeypatch, capsys):
+    from rushes.cli import main
+
+    take, out = _cli_run_folder(tmp_path, monkeypatch)
+    run = ["run", str(take), "--out", str(out), "--only", "render", "--force", "--set", "review.signoff=true", "--json"]
+    assert main(run) == 1
+    env = _env(capsys)
+    assert env["ok"] is False and env["error"]["kind"] == "gate_failed" and env["error"]["stage"] == "render"
+    assert f"rushes signoff cut {take} --profile talking-head --out {out}" in env["error"]["fix"]
+    assert main([*run, "--no-signoff"]) == 0
+    assert _env(capsys)["ok"] is True
+    for g in signoff.ORDER:
+        assert main(["signoff", g, str(take), "--out", str(out), "--json"]) == 0
+        _env(capsys)
+    assert main(run) == 0
+    assert _env(capsys)["data"]["stages"]["render"] == "done"
+
+
+def test_contract_lists_signoff():
+    from rushes.contract import contract
+
+    c = contract()["commands"]
+    assert "signoff" in c and {"--note", "--sample", "--out", "--json"} <= set(c["signoff"]["flags"])
+    assert c["signoff"]["positionals"] == ["action", "take"]
+    assert "--no-signoff" in c["run"]["flags"]
