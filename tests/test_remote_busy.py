@@ -195,6 +195,7 @@ def setup(tmp_path, ft, monkeypatch):
         server = make_server(w, "127.0.0.1", 0)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         g = Gate(f"http://127.0.0.1:{server.server_address[1]}", ft, ft.t + busy_until, **kw)
+        g.worker = w
         stops.append((server, g))
         monkeypatch.setenv("RUSHES_REMOTE_URL", g.url)
         monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
@@ -515,6 +516,98 @@ def test_cached_rerun_with_a_busy_worker_is_a_hit_without_waiting(setup, ft, ctx
     ctx = ctx_factory(**vals)
     assert pipeline.run_stage(ctx, st)
     assert ran == ["cuda"] and ft.sleeps == []  # a cache hit: nothing ran, nothing waited
+
+
+# ---------------------------------------------------------------------------------------------- the kept health answer
+def _known_files() -> list[Path]:
+    return sorted(rm.known_health_dir().glob("*.json"))
+
+
+def _keep_one(setup, ft) -> tuple[Gate, Path]:
+    g = setup(paths=("/v1/health", "/v1/run"))
+    rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN)).health()
+    (f,) = _known_files()
+    return g, f
+
+
+def test_kept_health_file_is_private_and_stamped(setup, ft):
+    import stat
+
+    _, f = _keep_one(setup, ft)
+    doc = json.loads(f.read_text())
+    assert stat.S_IMODE(f.stat().st_mode) == 0o600
+    assert isinstance(doc["saved_at"], float) and doc["engines"]["busytest/auto"]["version"] == "1"
+    assert TOKEN not in f.read_text()
+    assert [p.name for p in f.parent.iterdir()] == [f.name]  # no temp file left behind
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        "not json",
+        '["a list"]',
+        '{"rushes_worker": 1, "engines": ["busytest/auto"], "device_memory_gb": {}, "machine": "x", "saved_at": 1}',
+        '{"rushes_worker": 1, "engines": {}, "device_memory_gb": [16], "machine": "x", "saved_at": 1}',
+        '{"rushes_worker": 1, "engines": {}, "device_memory_gb": {}, "machine": 5, "saved_at": 1}',
+        '{"rushes_worker": 1, "engines": {}, "device_memory_gb": {}, "machine": "x"}',
+        '{"rushes_worker": 2, "engines": {}, "device_memory_gb": {}, "machine": "x", "saved_at": 1}',
+    ],
+)
+def test_a_bad_kept_health_file_is_ignored(setup, ft, monkeypatch, doc):
+    monkeypatch.setattr(rm, "_wall", lambda: 100.0)
+    g, f = _keep_one(setup, ft)
+    f.write_text(doc)
+    assert rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN)).known() is None
+
+
+def test_a_kept_health_answer_older_than_30_days_is_ignored(setup, ft, monkeypatch):
+    monkeypatch.setattr(rm, "_wall", lambda: 1_000_000.0)
+    g, _ = _keep_one(setup, ft)
+    fresh = rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN))
+    monkeypatch.setattr(rm, "_wall", lambda: 1_000_000.0 + 29 * 86400)
+    assert fresh.known() is not None
+    monkeypatch.setattr(rm, "_wall", lambda: 1_000_000.0 + 31 * 86400)
+    assert rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN)).known() is None
+
+
+def test_remember_cleans_up_its_temp_file_on_error(setup, ft, monkeypatch):
+    import os
+
+    g = setup()
+    c = rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN))
+
+    def broken(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", broken)
+    c.health()  # never fails over the kept copy
+    assert list(rm.known_health_dir().iterdir()) == []
+
+
+def test_gpu_swapped_while_busy_is_wrong_but_consistent_and_loud(setup, ft, ctx_factory, monkeypatch):
+    """The worker's GPU went from 16 to 8 GB while it was busy. Until it answers again, keys still see the kept 16 GB
+    answer: the same key as before (consistent, though the model it names no longer fits); a stage that runs meanwhile
+    falls back loudly with a notice. Once the worker answers, the key follows the new GPU."""
+    from rushes import pipeline
+
+    logs: list[str] = []
+    monkeypatch.setattr(rm, "log", logs.append)
+    g = setup(paths=("/v1/health", "/v1/run"))
+    vals = {"busytest.engine": "busytest/auto", "hardware.remote_busy": "fallback", "stages.skip": []}
+    k16 = pipeline.cache_key(ctx_factory(**vals), _key_stage())
+    g.worker.device_memory, g.worker._probed = (lambda b: 8.0), None  # the GPU is swapped
+    g.busy_until = ft.t + 10_000
+    rm.reset_clients()
+    ctx = ctx_factory(**vals)
+    assert pipeline.cache_key(ctx, _key_stage()) == k16  # stale but stable: no surprise re-run while busy
+    st = pipeline.Stage("busy", lambda c: c.engines.select("busytest").run(REQ, c), reads=[], inputs=[], outputs=[], summary="")
+    assert pipeline.run_stage(ctx, st)
+    saved = json.loads((ctx.outdir / "state.json").read_text())["stages"]["busy"]
+    assert saved["notices"][0]["kind"] == "remote_busy" and saved["notices"][0]["to"] == "cpu"
+    assert any(x.startswith("WARNING") for x in logs)
+    g.busy_until = ft.t  # free again: a new process sees the 8 GB GPU
+    rm.reset_clients()
+    assert pipeline.cache_key(ctx_factory(**vals), _key_stage()) != k16
 
 
 # ---------------------------------------------------------------------------------------------- queue time, minors

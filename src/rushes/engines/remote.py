@@ -64,6 +64,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -82,6 +83,8 @@ BUSY_MODES = ("wait", "fallback", "fail")
 POLL_S = 60.0  # seconds between tries when a busy answer gives no retry_after
 _clock = time.monotonic  # the busy-wait clock and sleeper (tests replace them; nothing here sleeps in a test)
 _sleep = time.sleep
+_wall = time.time  # the kept health answer's ``saved_at`` and its age (tests replace it)
+KNOWN_MAX_AGE_S = 30 * 86400.0  # a kept health answer older than this is ignored (the worker's GPU may have changed)
 
 
 # ------------------------------------------------------------------------------------------------- busy
@@ -472,28 +475,43 @@ class Client:
         return self.while_busy(once, policy, on_wait)
 
     def known(self) -> dict | None:
-        """This worker's last health answer kept in `known_health_dir` (from this or an earlier process), or None."""
+        """This worker's last health answer kept in `known_health_dir` (from this or an earlier process), or None: no
+        file, a file that is not a well-formed answer (corrupt, another protocol), or one older than `KNOWN_MAX_AGE_S`."""
         if self._known is None:
             try:
                 doc = json.loads(self._known_file().read_text())
-                self._known = doc if isinstance(doc, dict) and doc.get("rushes_worker") == PROTOCOL else None
             except (OSError, ValueError):
-                self._known = None
+                return None
+            self._known = doc if _known_ok(doc) else None
+        if self._known is not None and _wall() - self._known["saved_at"] > KNOWN_MAX_AGE_S:
+            self._known = None
         return self._known
 
     def _known_file(self) -> Path:
         return known_health_dir() / f"{hashlib.sha256(self.cfg.url.encode()).hexdigest()[:16]}.json"
 
     def _remember(self, h: dict) -> None:
-        keep = {k: h.get(k) for k in ("rushes_worker", "version", "machine", "engines", "device_memory_gb")}
+        """Keep ``h`` (engines, versions, machine label, GPU memory; never the token) for `known`: written atomically
+        through a private temp file (mode 0600, unique per process and thread, removed on any error)."""
+        keep = {
+            "rushes_worker": h.get("rushes_worker"),
+            "version": h.get("version"),
+            "machine": h.get("machine") if isinstance(h.get("machine"), str) else "",
+            "engines": h.get("engines") if isinstance(h.get("engines"), dict) else {},
+            "device_memory_gb": h.get("device_memory_gb") if isinstance(h.get("device_memory_gb"), dict) else {},
+            "saved_at": float(_wall()),
+        }
         self._known = keep
+        f = self._known_file()
+        tmp = f.with_name(f".{f.name}.{uuid.uuid4().hex}.tmp")
         try:
-            f = self._known_file()
             f.parent.mkdir(parents=True, exist_ok=True)
-            tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(keep, sort_keys=True))
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as out:
+                out.write(json.dumps(keep, sort_keys=True))
             os.replace(tmp, f)
         except OSError as e:  # a convenience for keys while the worker is busy: never fail over it
+            tmp.unlink(missing_ok=True)
             log(f"remote: cannot keep the worker's health answer ({e})")
 
     def health_or_known(self) -> dict:
@@ -629,6 +647,19 @@ class Client:
                 r.read()
         except EngineError:
             pass  # the worker also deletes jobs nobody collected
+
+
+def _known_ok(doc: Any) -> bool:
+    """A kept health answer `Client.known` may use: this protocol, ``engines`` and ``device_memory_gb`` objects, a
+    ``machine`` text and a numeric ``saved_at``."""
+    return (
+        isinstance(doc, dict)
+        and doc.get("rushes_worker") == PROTOCOL
+        and isinstance(doc.get("engines"), dict)
+        and isinstance(doc.get("device_memory_gb"), dict)
+        and isinstance(doc.get("machine"), str)
+        and _number(doc.get("saved_at"), zero=True)
+    )
 
 
 def _number(v: Any, *, zero: bool = False) -> bool:
@@ -922,18 +953,11 @@ def wrap(
         try:
             rem.client.health()
         except WorkerBusy:
-            rb = (
-                remote_backends(engine, rem.client)
-                if rem.client.known()
-                else (PREFIX + (acc if acc in ENGINE_BACKENDS else "gpu"),)
-            )
-            rb = tuple(b for b in rb if b == PREFIX + acc) if acc in ENGINE_BACKENDS else rb
-            return (rem, rb + backends) if rb else (engine, backends)
+            if rem.client.known() is None:  # nothing kept: still a GPU backend in the key
+                return _front(engine, rem, (PREFIX + (acc if acc in ENGINE_BACKENDS else "gpu"),), backends, acc)
         except EngineError:
             return engine, backends
-        rb = remote_backends(engine, rem.client)
-        rb = tuple(b for b in rb if b == PREFIX + acc) if acc in ENGINE_BACKENDS else rb
-        return (rem, rb + backends) if rb else (engine, backends)
+        return _front(engine, rem, remote_backends(engine, rem.client), backends, acc)
     try:
         rem.client.health_for(pol, rem._on_wait)
     except WorkerBusy as e:
@@ -949,9 +973,14 @@ def wrap(
         return engine, backends
     except EngineError:
         return engine, backends  # unreachable or refused: local backends, as before
-    rb = remote_backends(engine, rem.client)
+    return _front(engine, rem, remote_backends(engine, rem.client), backends, acc)
+
+
+def _front(
+    engine: Engine, rem: RemoteEngine, rb: tuple[str, ...], backends: tuple[str, ...], acc: str
+) -> tuple[Engine, tuple[str, ...]]:
+    """The remote backends ``rb`` (only ``remote:<acc>`` when ``hardware.accel`` names a model backend) in front of
+    the local ``backends``, through ``rem``; the plain engine when none is left."""
     if acc in ENGINE_BACKENDS:
         rb = tuple(b for b in rb if b == PREFIX + acc)
-    if not rb:
-        return engine, backends
-    return rem, rb + backends
+    return (rem, rb + backends) if rb else (engine, backends)

@@ -113,7 +113,16 @@ is in the key already). Changing it never re-runs a finished stage. A busy worke
   memory, never the token.
 - So a finished GPU stage stays a cache hit while the worker is busy. This holds under every policy, including
   `model = "auto"`, which resolves against the worker's GPU memory.
-- With no answer kept yet, the busy worker still counts as a GPU backend in the key.
+- The kept file is private to the user (mode 0600). Rushes ignores it once it is more than 30 days old, or when it is
+  not a well-formed answer.
+- With no answer kept yet (a fresh cache folder), the busy worker still counts as a GPU backend in the key. An engine
+  with `model = "auto"` can then still miss: without the worker's GPU memory, `auto` resolves as for an unknown GPU,
+  which gives a different model and so a different key. The stage then runs and follows `hardware.remote_busy`
+  loudly (it waits, or falls back with a notice, or fails).
+- A kept answer can be stale. Suppose the worker's GPU was swapped while it was busy. Until the worker answers again,
+  keys still see the old GPU: they stay the same as before (consistent, even if the model they name no longer fits),
+  and a stage that runs meanwhile follows the policy loudly. The first health answer after that brings the keys up
+  to date.
 
 ## Worker options
 
