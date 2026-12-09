@@ -37,6 +37,11 @@ licence decision), `profile_version` and migrations (with the first key rename).
   before the expensive final render; CLI/JSON first, optional local review page. Design note:
   [docs/design/review-loop.md](docs/design/review-loop.md).
 
+## Needs the maintainer
+
+- PyPI account owning `rushes` with 2FA and a trusted publisher (open decision 5): needed before the first PyPI release.
+- A dedicated test YouTube channel and OAuth client for publishing integration tests (open decision 6): needed for v0.4.
+
 ## Later
 
 - podcast: diarization (pyannote) and a speaker-driven camera switcher.
