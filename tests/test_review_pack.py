@@ -910,9 +910,10 @@ def test_review_pack_cli_json(tmp_path, capsys):
 
 
 def test_contract_lists_review_pack():
+    from rushes.cli import build_parser
     from rushes.contract import contract
 
-    c = contract()["commands"]["review-pack"]
+    c = contract(build_parser())["commands"]["review-pack"]
     assert {"--json", "--dest", "--out", "--profile"} <= set(c["flags"]) and c["positionals"] == ["take"] and c["tier"] == "beta"
 
 
