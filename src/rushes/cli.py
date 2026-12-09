@@ -61,7 +61,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         if s and s not in STAGE_NAMES:
             raise RushesError("usage", f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", fix="use one of `rushes stages`")
     ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
-    ok = run(ctx, args.from_, args.to, args.force, args.only)
+    try:
+        ok = run(ctx, args.from_, args.to, args.force, args.only)
+    except KeyboardInterrupt:
+        raise RushesError(
+            "interrupted", "interrupted (Ctrl-C)", stage=ctx.failed, fix="re-run; finished stages stay cached"
+        ) from None
     st = load_state(ctx)
     summary = {
         "ok": ok,
@@ -69,15 +74,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         "stages": {k: v.get("status") for k, v in st["stages"].items()},
         "master": str(ctx.outdir / "out" / "master.mp4") if (ctx.outdir / "out" / "master.mp4").exists() else None,
     }
-    failed = [k for k, v in st["stages"].items() if v.get("status") == "failed"]
-    if failed:
-        f = st["stages"][failed[0]]
-        summary["error"] = f.get("error")
-        err = RushesError(f.get("kind") or "stage_failed", f.get("error") or "", fix=f.get("fix") or "", stage=failed[0])
-        if args.json:
-            return emit(envelope("run", False, summary, err))
-    _out(args, summary, f"{'OK' if ok else 'FAILED'}: {ctx.outdir}" + (f"\n{summary.get('error')}" if not ok else ""))
-    return 0 if ok else 1
+    if ok:
+        _out(args, summary, f"OK: {ctx.outdir}")
+        return 0
+    name = ctx.failed or "?"  # the stage that failed in this run, never an older failure left in state.json
+    f = st["stages"].get(name, {})
+    summary["error"] = f.get("error")
+    err = RushesError(f.get("kind") or "stage_failed", f.get("error") or "", fix=f.get("fix") or "", stage=name)
+    if args.json:
+        return emit(envelope("run", False, summary, err))
+    print(f"FAILED: {ctx.outdir}\n{name}: {err.message}" + (f"\nfix: {err.fix}" if err.fix else ""), file=sys.stderr)
+    return EXIT[err.kind]
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -530,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
     except RushesError as e:
         err = e
     except KeyboardInterrupt:
-        return EXIT["interrupted"]
+        err = RushesError("interrupted", "interrupted (Ctrl-C)", fix="re-run the command")
     except Exception as e:  # noqa: BLE001
         traceback.print_exc(file=sys.stderr)
         err = RushesError("internal", str(e), fix="re-run without --json to see the traceback, or report a bug")
@@ -538,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
         return emit(envelope(_command(args) if args else _argv_command(raw), False, {}, err))
     prefix = {"profile_invalid": "profile error: ", "publish_refused": "publish refused: "}.get(err.kind, "")
     print(prefix + err.message, file=sys.stderr)
-    return EXIT[err.kind]
+    return EXIT[err.envelope_kind]
 
 
 def _argv_command(raw: list[str]) -> str:

@@ -193,6 +193,7 @@ class Ctx:
     notes: list[str] = field(default_factory=list)
     state: dict = field(default_factory=lambda: {"stages": {}})  # this run's in-memory records, merged into state.json
     stage: str | None = None  # the stage running now
+    failed: str | None = None  # the stage that failed in this run (``run`` stops there)
 
     @property
     def engines(self) -> "Engines":
@@ -355,7 +356,11 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         st.fn(ctx)
         ok, err, info = True, None, {}
     except RushesError as e:  # StageFailed, EngineError, licence_blocked, ...
-        ok, err, info = False, str(e), {"kind": e.as_dict()["kind"], "fix": e.fix}
+        ok, err, info = False, str(e), {"kind": e.envelope_kind, "fix": e.fix}
+    except KeyboardInterrupt:  # Ctrl-C: record it (never leave "running" behind), then let the CLI report it
+        ctx.stage = None
+        mark(ctx, st.name, "failed", key=None, secs=round(time.time() - t, 1), error="interrupted", kind="interrupted")
+        raise
     except Exception as e:  # noqa: BLE001
         ok, err, info = (
             False,
@@ -384,7 +389,10 @@ def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool
 def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[str] | None) -> bool:
     stages = load_stages()
     names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]) : STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
+    ctx.failed = None
     for n in names:
+        ctx.failed = n
         if not run_stage(ctx, stages[n], force=force and (not only or n in only)):
             return False
+    ctx.failed = None
     return True

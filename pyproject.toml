@@ -74,4 +74,4 @@ markers = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "hypothesis>=6.100", "ty"]
+dev = ["pytest>=8", "ruff>=0.6", "hypothesis>=6.100", "ty", "pytest-xdist>=3.8"]  # pytest-xdist, execnet: MIT

@@ -27,10 +27,11 @@ ERROR_KINDS: frozenset[str] = frozenset(
         "publish_refused",
         "locked",
         "internal",
+        "interrupted",
     }
 )
 
-# Exit statuses. "outdated" and "interrupted" are statuses, not error kinds.
+# Exit statuses. "outdated" is a status, not an error kind; "interrupted" (Ctrl-C) is both.
 EXIT: dict[str, int] = {
     "ok": 0,
     "stage_failed": 1,
@@ -56,13 +57,14 @@ class RushesError(Exception):
             raise ValueError(f"unknown error kind {kind!r}; known: {', '.join(sorted(ERROR_KINDS))}")
         super().__init__(message)
         self.kind = kind
+        self.envelope_kind = kind  # the kind the JSON envelope and the exit code use (EngineError maps its own)
         self.message = message
         self.fix = fix
         self.stage = stage
         self.file = file
 
     def as_dict(self) -> dict[str, Any]:
-        return {"kind": self.kind, "message": self.message, "stage": self.stage, "file": self.file, "fix": self.fix}
+        return {"kind": self.envelope_kind, "message": self.message, "stage": self.stage, "file": self.file, "fix": self.fix}
 
 
 def envelope(

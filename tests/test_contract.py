@@ -22,7 +22,7 @@ def test_unknown_error_kind_rejected():
 
 
 def test_exit_codes_and_kinds():
-    assert len(ERROR_KINDS) == 10
+    assert len(ERROR_KINDS) == 11 and "interrupted" in ERROR_KINDS
     assert EXIT["ok"] == 0 and EXIT["usage"] == 2 and EXIT["outdated"] == 3 and EXIT["interrupted"] == 130
     assert EXIT["missing_tool"] == 127 and EXIT["locked"] == 5 and EXIT["publish_refused"] == 4
     assert all(k in EXIT for k in ERROR_KINDS)
@@ -144,3 +144,91 @@ def test_deps_outdated_is_exit_3_with_warnings(monkeypatch, capsys):
     rc = main(["deps", "check", "--fail-outdated", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert rc == 3 and env["ok"] is True and env["warnings"] == ["outdated: x"]
+
+
+# ---------------------------------------------------------------------------------------------------- run status / exits
+
+
+def _stub_stage(monkeypatch, name, fn):
+    from rushes.pipeline import load_stages
+
+    monkeypatch.setattr(load_stages()[name], "fn", fn)
+
+
+def test_run_json_ignores_failures_of_earlier_runs(tmp_path, monkeypatch, capsys):
+    """A stage that failed in an earlier run and is not part of this one never turns an ok run into an error."""
+    take = tmp_path / "take"
+    take.mkdir()
+    out = tmp_path / "o"
+    out.mkdir()
+    old = {"render": {"status": "failed", "kind": "gate_failed", "error": "old failure", "at": "2026-01-01T00:00:00Z"}}
+    (out / "state.json").write_text(json.dumps({"schema": "rushes.state/2", "stages": old, "history": [], "notes": []}))
+    _stub_stage(monkeypatch, "ingest", lambda ctx: None)
+    rc = main(["run", str(take), "--hardware", "cpu", "--out", str(out), "--only", "ingest", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 0 and env["ok"] is True and env["error"] is None and "error" not in env["data"]
+
+
+def test_run_reports_the_stage_that_failed_in_this_run(tmp_path, monkeypatch, capsys):
+    take = tmp_path / "take"
+    take.mkdir()
+    out = tmp_path / "o"
+    out.mkdir()
+    old = {"analyze": {"status": "failed", "kind": "internal", "error": "old", "at": "2026-01-01T00:00:00Z"}}
+    (out / "state.json").write_text(json.dumps({"schema": "rushes.state/2", "stages": old, "history": [], "notes": []}))
+
+    def boom(ctx):
+        raise RushesError("usage", "bad edits.json", fix="fix it")
+
+    _stub_stage(monkeypatch, "ingest", boom)
+    rc = main(["run", str(take), "--hardware", "cpu", "--out", str(out), "--only", "ingest", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == EXIT["usage"] and env["error"]["stage"] == "ingest" and env["error"]["kind"] == "usage"
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_run_exit_code_follows_error_kind_in_both_modes(tmp_path, monkeypatch, capsys, as_json):
+    take = tmp_path / "take"
+    take.mkdir()
+
+    def boom(ctx):
+        raise RushesError("missing_tool", "ffmpeg not found", fix="install ffmpeg")
+
+    _stub_stage(monkeypatch, "ingest", boom)
+    argv = ["run", str(take), "--hardware", "cpu", "--out", str(tmp_path / "o"), "--only", "ingest"]
+    rc = main(argv + (["--json"] if as_json else []))
+    cap = capsys.readouterr()
+    assert rc == EXIT["missing_tool"] == 127
+    if as_json:
+        assert json.loads(cap.out)["error"]["kind"] == "missing_tool"
+    else:
+        assert "ffmpeg not found" in cap.err and "install ffmpeg" in cap.err
+
+
+def test_engine_error_reaching_main_uses_its_envelope_kind(monkeypatch, capsys):
+    from rushes.engines.ports import EngineError
+
+    def boom(args):
+        raise EngineError("unavailable", "no cuda")
+
+    monkeypatch.setattr("rushes.cli.cmd_stages", boom)
+    assert main(["stages"]) == EXIT["engine_unavailable"]
+    assert RushesError("usage", "x").envelope_kind == "usage"
+    assert EngineError("oom", "x").envelope_kind == "stage_failed"
+
+
+def test_ctrl_c_under_json_emits_interrupted_envelope(tmp_path, monkeypatch, capsys):
+    take = tmp_path / "take"
+    take.mkdir()
+
+    def stop(ctx):
+        raise KeyboardInterrupt
+
+    _stub_stage(monkeypatch, "ingest", stop)
+    out = tmp_path / "o"
+    rc = main(["run", str(take), "--hardware", "cpu", "--out", str(out), "--only", "ingest", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == EXIT["interrupted"] == 130
+    assert env["ok"] is False and env["error"]["kind"] == "interrupted" and env["command"] == "run"
+    st = json.loads((out / "state.json").read_text())["stages"]["ingest"]
+    assert st["status"] == "failed" and st["kind"] == "interrupted"  # not left "running"

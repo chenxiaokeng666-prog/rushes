@@ -30,9 +30,11 @@ Every `--json` output is one object on stdout (logs go to stderr; nothing ever p
 ```
 
 `error.kind` is one of `usage`, `profile_invalid`, `missing_tool`, `stage_failed`, `gate_failed`, `engine_unavailable`,
-`licence_blocked`, `publish_refused`, `locked`, `internal`. Exit codes: 0 ok, 1 a stage or gate failed, 2 usage or
+`licence_blocked`, `publish_refused`, `locked`, `internal`, `interrupted` (Ctrl-C). Exit codes, the same with and without
+`--json`: 0 ok, 1 a stage or gate failed, 2 usage or
 profile error, 3 outdated components (`deps check --fail-outdated`: `ok` stays true, the outdated ids are in `warnings`), 4 publish refused, 5 locked, 127 missing external
-tool, 130 interrupted. `rushes contract --json` prints the commands, flags, error kinds and exit codes, generated from
+tool, 130 interrupted. `rushes run` reports only the stage that failed in that run (`error.stage`), never an
+older failure still in `state.json`. `rushes contract --json` prints the commands, flags, error kinds and exit codes, generated from
 the code.
 
 ## Files an agent may edit
