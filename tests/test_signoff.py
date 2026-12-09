@@ -11,7 +11,9 @@ from hypothesis import strategies as hs
 from rushes import signoff
 from rushes.artifacts import SCHEMA_DIR
 from rushes.contract import RushesError
-from rushes.pipeline import STAGE_NAMES
+from rushes.pipeline import STAGE_NAMES, load_stages
+
+from .conftest import has_ffmpeg
 
 GROUPED = [s for g in signoff.ORDER for s in signoff.GROUPS[g]]
 DRAFT = [s for g in signoff.ORDER for s in signoff.DRAFTS.get(g, ())]
@@ -315,6 +317,32 @@ def test_contract_lists_signoff():
     assert "signoff" in c and {"--note", "--sample", "--out", "--json"} <= set(c["signoff"]["flags"])
     assert c["signoff"]["positionals"] == ["action", "take"]
     assert "--no-signoff" in c["run"]["flags"]
+
+
+# ------------------------------------------------------------------------------------------------- real key cascades
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_cut_change_stales_look_through_real_key_cascade(sample_run, capsys):
+    """Sample take, every stage done: sign all three, change a cut-only profile key and re-run through the picture
+    layer. cut goes stale by its own key; look goes stale only because audio reads the re-keyed EDL (audio does not read
+    cut.max_pause); package stays signed because captions have not re-run yet."""
+    from rushes.cli import main
+
+    from .conftest import SAMPLE_ARGS
+
+    assert sample_run.rc == 0
+    loc = [str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--json"]
+    for g in signoff.ORDER:
+        assert main(["signoff", g, *loc]) == 0
+        capsys.readouterr()
+    assert "cut.max_pause" not in load_stages()["audio"].reads and "cut" not in load_stages()["audio"].reads
+    assert main(["run", *loc, "--set", "cut.max_pause=0.5", "--to", "camoverlay"]) == 0
+    capsys.readouterr()
+    assert main(["signoff", "status", *loc]) == 0
+    rows = {r["group"]: r for r in json.loads(capsys.readouterr().out)["data"]["groups"]}
+    assert rows["cut"]["state"] == "stale" and "cut" in rows["cut"]["changed"]
+    assert rows["look"]["state"] == "stale" and "audio" in rows["look"]["changed"]
+    assert "picture" not in rows["look"]["changed"]  # picture reads only ingest.json: untouched by the cut
+    assert rows["package"]["state"] == "signed"
 
 
 # ------------------------------------------------------------------------------------------------- the file
