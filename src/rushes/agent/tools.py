@@ -427,6 +427,7 @@ def call_tool(
             on_start(p)
         try:
             out, _ = p.communicate(timeout=limit)
+            procs.reap_group(p)  # the leader exited: nothing it left running in its group outlives the call
         except subprocess.TimeoutExpired:
             procs.stop_group(p)
             p.communicate()

@@ -10,6 +10,10 @@ two session settings an agent cannot change:
 
 On Linux it also arms PR_SET_PDEATHSIG: if the parent (``rushes mcp``) dies, even by SIGKILL, this child kills its
 whole process group (itself, ffmpeg, ...). On other systems this step is skipped (see ``procs``).
+
+Plugin engines run in their own session, outside this group. A SIGTERM (a cancelled or timed-out call) SIGKILLs
+every live plugin group before the child exits; a SIGKILLed child still takes each plugin down through the plugin's
+own PR_SET_PDEATHSIG (``engines.subprocess_adapter``), though not what a plugin started in turn.
 """
 
 from __future__ import annotations
@@ -23,6 +27,15 @@ PDEATH_SIGNAL = getattr(signal, "SIGUSR1", None)
 
 def _group_kill(signum: int, frame: object) -> None:
     os.killpg(0, signal.SIGKILL)
+
+
+def _on_term(signum: int, frame: object) -> None:
+    from ..engines.subprocess_adapter import kill_live  # noqa: PLC0415
+
+    try:
+        kill_live()
+    finally:
+        os._exit(128 + signum)
 
 
 def arm(parent: int) -> bool:
@@ -45,6 +58,7 @@ def main(argv: list[str]) -> int:
     if len(argv) < 2 or argv[0] != "--parent":
         sys.stderr.write("usage: python -m rushes.agent.child --parent PID <rushes argv>\n")
         return 2
+    signal.signal(signal.SIGTERM, _on_term)
     arm(int(argv[1]))
     os.environ["RUSHES_PROFILE_SEARCH"] = "builtin,user"
     os.environ["RUSHES_AGENT_GUARD"] = "1"

@@ -67,6 +67,11 @@ def _signal(p: subprocess.Popen, sig: int) -> None:
         pass
 
 
+def reap_group(p: subprocess.Popen) -> None:
+    """SIGKILL what is left of ``p``'s group after the leader exited normally (no-op when the group is empty)."""
+    _signal(p, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
 def live() -> list[subprocess.Popen]:
     with _LOCK:
         return [p for p in _LIVE if p.poll() is None]

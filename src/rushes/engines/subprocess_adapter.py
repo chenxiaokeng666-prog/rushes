@@ -182,9 +182,11 @@ class SubprocessEngine:
                     encoding="utf-8",
                     errors="replace",
                     start_new_session=POSIX,
+                    preexec_fn=_die_with_parent(),  # noqa: PLW1509 - async-signal-safe: one prctl and getppid
                 )
             except OSError as e:
                 raise EngineError("unavailable", f"{name}: cannot start: {e}") from e
+            _LIVE.add(proc)
             last = [time.monotonic()]
             timed_out = threading.Event()
             done = threading.Event()
@@ -225,6 +227,7 @@ class SubprocessEngine:
                 done.set()
                 _kill(proc)
                 proc.wait()
+                _LIVE.discard(proc)
             if timed_out.is_set() and result is None:
                 raise EngineError(timeout_kind, f"{name}: no output for {timeout:g} s during {msg['op']}; killed{tail()}")
             if result is None:
@@ -279,6 +282,42 @@ def typed_result(family: str, res: Any, scratch: Path, name: str = "plugin") -> 
             raise EngineError("protocol", f"{name}: result {k} must be an integer, got {v!r}")
         kw[k] = v
     return rt(**kw)
+
+
+# Plugins run in their own session (so `_kill` can take their whole group), which puts them outside the caller's
+# process group: a signal to that group, or the caller's death, does not reach them on its own. Two guards close it:
+# on Linux each plugin arms PR_SET_PDEATHSIG(SIGKILL) and dies when the thread that started it dies (even by
+# SIGKILL), and `kill_live()` lets a caller's signal handler (rushes.agent.child) take down every live plugin group.
+_LIVE: set[subprocess.Popen] = set()
+_PR_SET_PDEATHSIG = 1
+
+
+def _die_with_parent() -> Callable[[], None] | None:
+    """A preexec_fn arming PR_SET_PDEATHSIG(SIGKILL) in the plugin (Linux only; None elsewhere). libc is looked up
+    before the fork; the getppid re-check covers a parent that died before the prctl."""
+    if not sys.platform.startswith("linux"):
+        return None
+    import ctypes  # noqa: PLC0415
+
+    try:
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except (OSError, AttributeError):
+        return None
+    parent = os.getpid()
+    kill = int(signal.SIGKILL)
+
+    def arm() -> None:
+        prctl(_PR_SET_PDEATHSIG, kill, 0, 0, 0)
+        if os.getppid() != parent:
+            os.kill(os.getpid(), kill)
+
+    return arm
+
+
+def kill_live() -> None:
+    """SIGKILL every live plugin's process group (for a signal handler about to exit)."""
+    for proc in list(_LIVE):
+        _kill(proc)
 
 
 def _kill(proc: subprocess.Popen) -> None:
