@@ -369,7 +369,14 @@ class BoundEngine:
     def note_engine(self, ctx: Ctx, backend: str) -> None:
         m = self.manifest
         used = self.record(ctx).setdefault("engines", [])
-        entry = {"family": m.family, "engine": m.id, "licence": m.licence, "isolation": m.isolation, "backend": backend}
+        entry = {
+            "family": m.family,
+            "engine": m.id,
+            "version": m.version,
+            "licence": m.licence,
+            "isolation": m.isolation,
+            "backend": backend,
+        }
         if entry not in used:
             used.append(entry)
 

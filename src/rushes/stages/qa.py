@@ -1,45 +1,612 @@
 """qa: deterministic gates on the master. A failed gate stops the run: nothing is derived from a failing master.
 
-Gates: resolution, frame count (master frames == sum of piece frames), A/V duration match, integrated loudness and true peak (measured on the delivered AAC), no clipping,
-``audio_offset`` (the delivered audio against the spliced source voice, within half a frame), with ``audio.chain = "voice"`` the voice dynamics gates (``crest`` and ``pause_floor`` measured on the delivered AAC,
-``limiter`` = the master limiter's share of time in gain reduction from work/audio.json),
-no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean (on-screen hits blurred by the render are listed under
-``info.redactions``, masked), EDL valid,
-caption lint, content lint on the captions, and, when the matte stage ran, matte stability and empty-matte gates
-(``matte_stability``, ``matte_empty``), and when the skin stage retouched a piece, the skin limits (``skin_change_mean``,
-``skin_texture``, ``skin_shimmer``, ``skin_outside``), and when the bokeh stage blurred a piece, its halo, plate flicker
-and subject gates (``bokeh_halo``, ``bokeh_plate_flicker``, ``bokeh_subject``). Writes out/qa.json and a contact sheet.
+The gates come in families, one function each, run in order from ``GATE_FAMILIES`` (a stage that adds gates adds a
+family function there, or, for a picture-layer stage with its own ``<stage>_gates(doc, ...)``, an entry to
+``PICTURE_LAYER_GATES``). Every family reads what it needs through a shared ``QARun`` and adds to its ``gates`` and
+``info``:
+
+- ``master_gates``: resolution, frame count (master frames == sum of piece frames + intro/outro frames), A/V duration.
+- ``sound_gates``: integrated loudness and true peak (measured on the delivered AAC), no clipping, ``audio_offset`` (the
+  delivered audio against the spliced source voice, within half a frame; measured after the intro when one is joined),
+  and with ``audio.chain = "voice"`` the voice dynamics gates (``crest``, ``pause_floor`` on the delivered AAC,
+  ``limiter`` from work/audio.json).
+- ``picture_detector_gates``: no black runs, optional frozen-picture check.
+- ``edit_gates``: no long pauses, platform duration limits, EDL valid, scan clean (blurred on-screen hits listed under
+  ``info.redactions``, masked), caption lint, content lint on the captions.
+- ``picture_layer_gates``: each picture stage's own gate function on its artifact when that stage ran (matte, skin,
+  bokeh); never re-implemented here.
+- ``notice_family``: notices a stage reports (camoverlay), listed under ``notices``, never a failure.
+- ``overlay_gates``: no overlay over a burned caption, no two overlays over each other at the same time, every overlay
+  inside the frame's safe zone (``qa.overlay_margin``, plus the UI bands of vertical platforms).
+- ``vmaf_gates``: VMAF of the master against the mezzanine, only when ffmpeg has libvmaf; otherwise recorded as not
+  available, never a failure.
+
+qa.json also lists every engine and external program each stage used (backend, version, licence) and every plugin
+with its licence terms (``engines``, ``plugins``). Writes out/qa.json and a contact sheet.
 """
 
 from __future__ import annotations
 
+import functools
+import importlib
+import json
 import math
 import re
 import shutil
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from ..artifacts import read_artifact, write_artifact
+from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audiolab import dynamics_gates, lag_samples, measure
 from ..lint import lint_text
 from ..media import count_frames, detect_runs, probe
-from ..pipeline import MEZZ_DIR, Ctx, StageFailed, stage
+from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
 from ..timeline import from_dicts, output_fps
-from ..util import log, run
-from .bokeh import bokeh_gates
-from .camoverlay import notices as camoverlay_notices
-from .matte import matte_gates
-from .skin import skin_gates
+from ..util import log, out, run, stderr_of
+
+Gates = dict[str, bool]
 
 
-def audio_offset_ms(ref: Path, delivered: Path) -> float | None:
-    """How late (ms; negative = early) ``delivered`` runs against ``ref``, by cross-correlation over the first 30 s."""
+# ------------------------------------------------------------------------------------------------ shared run state
+
+
+@dataclass
+class QARun:
+    """What every gate family reads (the master, its probe, the qa section) and writes (``gates``, ``info``)."""
+
+    ctx: Ctx
+    Q: dict
+    master: Path
+    probe: dict
+    gates: Gates = field(default_factory=dict)
+    info: dict = field(default_factory=dict)
+    notices: list[str] = field(default_factory=list)  # reported in qa.json ``notices``, never a failure
+    _arts: dict = field(default_factory=dict)
+
+    def art(self, rel: str, name: str, default: Any = None) -> Any:
+        """The artifact ``rel`` (``work/edl.json``) read once, or ``default`` when it does not exist."""
+        if rel not in self._arts:
+            p = self.ctx.outdir / rel
+            self._arts[rel] = read_artifact(p, name) if p.exists() else default
+        return self._arts[rel]
+
+    @property
+    def edl(self) -> dict:
+        return self.art("work/edl.json", "edl")
+
+    @property
+    def master_json(self) -> dict:
+        return self.art("out/master.json", "master", {})
+
+    @property
+    def words_out(self) -> list:
+        return self.art("work/words_out.json", "words_out", [])
+
+    @property
+    def fps(self) -> float:
+        return output_fps(self.edl)
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return int(self.ctx.p("render.width")), int(self.ctx.p("render.height"))
+
+    @property
+    def duration(self) -> float:
+        return float(self.probe["format"]["duration"])
+
+
+# ------------------------------------------------------------------------------------------------ master
+
+
+def master_gates(r: QARun) -> None:
+    v = next(s for s in r.probe["streams"] if s["codec_type"] == "video")
+    a = next((s for s in r.probe["streams"] if s["codec_type"] == "audio"), None)
+    W, H = r.size
+    r.gates["resolution"] = (v["width"], v["height"]) == (W, H)
+    r.info["resolution"] = [v["width"], v["height"]]
+    dv = float(v.get("duration") or r.duration)
+    da = float(a.get("duration") or r.duration) if a else 0.0
+    r.info["durations"] = [round(dv, 3), round(da, 3)]
+    r.gates["av_sync"] = a is not None and abs(dv - da) * 1000 <= float(r.Q["av_sync_ms"])
+    # every master: the edit's frames plus any intro/outro frames (master.json bumper_frames)
+    fps = r.fps
+    want = sum(p.frames for p in from_dicts(r.edl["pieces"], fps)) + int(r.master_json.get("bumper_frames") or 0)
+    got = count_frames(r.master)
+    r.info["frame_count"] = {"value": got, "expected": want, "runtime_frames": round(float(r.edl["runtime"]) * fps)}
+    r.gates["frame_count"] = got == want
+
+
+# ------------------------------------------------------------------------------------------------ sound
+
+
+def audio_offset_ms(ref: Path, delivered: Path, skip_s: float = 0.0) -> float | None:
+    """How late (ms; negative = early) ``delivered`` runs against ``ref``, by cross-correlation over the first 30 s.
+    ``skip_s`` seconds at the head of ``delivered`` (an intro) are left out first."""
     import soundfile as sf  # noqa: PLC0415
 
     x, sr = sf.read(str(ref), dtype="float32", always_2d=True)
     y, sr2 = sf.read(str(delivered), dtype="float32", always_2d=True)
+    y = y[int(round(skip_s * sr2)) :]
     if sr != sr2 or not len(x) or not len(y):
         return None
     return round(lag_samples(x.mean(1), y.mean(1), sr) * 1000 / sr, 2)
+
+
+def audio_offset_skip(master_json: dict, fps: float) -> float | str:
+    """Seconds of intro at the head of the master (0 without bumpers), or why the offset cannot be measured."""
+    if not master_json.get("bumper_frames"):
+        return 0.0
+    if "intro_frames" not in master_json:
+        return "not checked (intro/outro joined by a render that did not record intro_frames; re-render)"
+    return int(master_json["intro_frames"]) / float(fps)
+
+
+def sound_gates(r: QARun) -> None:
+    ctx, Q = r.ctx, r.Q
+    wav = ctx.w("qa_audio.wav")
+    run(["ffmpeg", "-v", "error", "-y", "-i", r.master, "-map", "0:a:0", "-c:a", "pcm_f32le", wav])
+    ow = r.words_out
+    m = measure(wav, [(w[0], w[1]) for w in ow] or None)
+    skip = audio_offset_skip(r.master_json, r.fps)
+    if not ctx.w("voice_edit.wav").exists():
+        r.info["audio_offset_ms"] = "not checked (no spliced voice)"
+    elif isinstance(skip, str):
+        r.info["audio_offset_ms"] = skip
+    else:
+        # the spliced source audio is in sync with the picture by construction: the delivered audio must line up with it
+        off = audio_offset_ms(ctx.w("voice_edit.wav"), wav, skip_s=skip)
+        tol = min(float(Q["av_sync_ms"]), 500.0 / r.fps)
+        r.info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1), "after_intro_s": round(skip, 3)}
+        r.gates["audio_offset"] = off is not None and abs(off) <= tol
+    wav.unlink()
+    target = float(ctx.p("audio.target_lufs"))
+    r.info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {
+        "target": target
+    }
+    r.gates["loudness"] = abs(m["I"] - target) <= float(Q["loudness_tolerance"])
+    r.gates["true_peak"] = m["TP"] <= float(Q["max_true_peak"])
+    r.gates["no_clipping"] = m["clipped"] == 0
+    if ctx.p("audio.chain") == "voice":  # the voice dynamics gates, on the delivered AAC
+        aj = r.art("work/audio.json", "audio", {})
+        share = aj.get("limiter_share")
+        r.gates |= dynamics_gates(m, share, float(Q["min_crest"]), float(Q["max_limiter_share"]), float(Q["max_pause_floor"]))
+        r.info["loudness"] |= {
+            "crest999": m.get("crest999"),
+            "limiter_share": "not measured (work/audio.json has no limiter_share)" if share is None else share,
+        }
+        if m.get("floor_pause") is None:
+            r.info["loudness"]["floor_pause"] = "not measured (no words in pauses)"
+        if aj.get("pause_floor"):
+            r.info["loudness"]["pause_floor_note"] = aj["pause_floor"]
+
+
+# ------------------------------------------------------------------------------------------------ picture detectors
+
+
+def picture_detector_gates(r: QARun) -> None:
+    Q = r.Q
+    vf = f"scale=320:-2,blackdetect=d={max(0.1, float(Q['max_black'])):.2f}:pix_th=0.06"
+    if float(Q["max_freeze"]) > 0:
+        vf += f",freezedetect=n=0.002:d={float(Q['max_freeze']):.2f}"
+    e = detect_runs(r.master, vf)
+    blacks = [(float(x), float(y)) for x, y in re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", e)]
+    r.info["black_runs"] = blacks
+    r.gates["no_black"] = all(b0 > r.duration - 3 for b0, _ in blacks)
+    if float(Q["max_freeze"]) > 0:
+        fr = [float(x) for x in re.findall(r"freeze_start: ([\d.]+)", e)]
+        r.info["freeze_starts"] = fr
+        r.gates["no_freeze"] = not fr
+
+
+# ------------------------------------------------------------------------------------------------ edit, scan, text
+
+
+def edit_gates(r: QARun) -> None:
+    ctx, Q, ow = r.ctx, r.Q, r.words_out
+    W, H = r.size
+    pauses = [round(b[0] - a_[1], 2) for a_, b in zip(ow, ow[1:]) if b[0] - a_[1] > float(Q["max_pause"])]
+    r.info["long_pauses"] = pauses[:20]
+    r.gates["pauses"] = not pauses
+    for name, plat in ctx.profile.platforms.items():
+        if (plat.get("aspect") == "9:16") == (H > W) and plat.get("max_duration_s"):
+            r.gates[f"platform_{name}"] = r.duration <= float(plat["max_duration_s"])
+    r.gates["edl_valid"] = not r.edl.get("reject")
+    scan = r.art("work/scan.json", "scan", {"review": []})
+    r.gates["scan_clean"] = not scan.get("review")
+    if scan.get("redacted"):  # on-screen hits the render blurred: listed with what they were, masked, never the text
+        r.info["redactions"] = scan["redacted"][:50]
+    cj = r.art("work/captions.json", "captions", {"lint": []})
+    r.info["caption_lint"] = cj.get("lint", [])[:20]
+    r.info["caption_placement_warnings"] = (cj.get("placement") or {}).get("warnings", [])[:20]
+    r.gates["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
+    text = " ".join(w[2] for w in ow)
+    hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
+    r.info["lint_hard"], r.info["lint_soft"] = hard, soft
+    r.gates["lint"] = not hard
+
+
+# ------------------------------------------------------------------------------------------------ picture layer
+
+
+@dataclass(frozen=True)
+class StageGates:
+    """A picture stage's own gates: ``<module>.<fn>(doc, *args(Q))`` on ``work/<artifact>.json`` when the stage wrote it."""
+
+    artifact: str
+    module: str
+    fn: str
+    args: Callable[[dict], tuple] = lambda Q: ()
+
+
+PICTURE_LAYER_GATES: list[StageGates] = [
+    StageGates(
+        "matte", "rushes.stages.matte", "matte_gates", lambda Q: (float(Q["matte_stability"]), float(Q["matte_min_area"]))
+    ),
+    StageGates("skin", "rushes.stages.skin", "skin_gates"),
+    StageGates("bokeh", "rushes.stages.bokeh", "bokeh_gates"),
+]
+
+
+def picture_layer_gates(ctx: Ctx, Q: dict) -> tuple[Gates, dict]:
+    """Each picture stage's gate function on its artifact (no artifact: the stage did not run, no gates). An artifact
+    whose stage module is not installed is recorded as not checked under ``info.picture_gates``."""
+    g: Gates = {}
+    info: dict = {}
+    for e in PICTURE_LAYER_GATES:
+        f = ctx.w(f"{e.artifact}.json")
+        if not f.exists():
+            continue
+        try:
+            fn = getattr(importlib.import_module(e.module), e.fn)
+        except (ImportError, AttributeError) as err:
+            info.setdefault("picture_gates", {})[e.artifact] = f"not checked ({e.module}.{e.fn} unavailable: {err})"
+            continue
+        doc = read_artifact(f, e.artifact) if e.artifact in artifact_names() else json.loads(f.read_text())
+        sg, sinfo = fn(doc, *e.args(Q))
+        g.update(sg)
+        info.update(sinfo)
+    return g, info
+
+
+def picture_layer_family(r: QARun) -> None:
+    g, info = picture_layer_gates(r.ctx, r.Q)
+    r.gates.update(g)
+    r.info.update(info)
+
+
+# ------------------------------------------------------------------------------------------------ notices
+
+# Stages that report notices (never failures) from their artifact: ``<module>.<fn>(doc) -> list[str]``.
+NOTICE_SOURCES: list[StageGates] = [StageGates("camoverlay", "rushes.stages.camoverlay", "notices")]
+
+
+def notice_family(r: QARun) -> None:
+    for e in NOTICE_SOURCES:
+        f = r.ctx.w(f"{e.artifact}.json")
+        if not f.exists():
+            continue
+        fn = getattr(importlib.import_module(e.module), e.fn)
+        r.notices += fn(read_artifact(f, e.artifact), *e.args(r.Q))
+    for n in r.notices:
+        log(f"qa: notice: {n}")
+
+
+# ------------------------------------------------------------------------------------------------ overlays
+
+Box = tuple[float, float, float, float]
+EPS_AREA = 1e-6  # boxes touching at an edge do not overlap
+EPS_EDGE = 1e-6
+
+
+def _box(b: dict | list | tuple) -> Box:
+    if isinstance(b, dict):
+        return float(b["x"]), float(b["y"]), float(b["w"]), float(b["h"])
+    x, y, w, h = (float(v) for v in b)
+    return x, y, w, h
+
+
+def _inter(a: Box, b: Box) -> float:
+    w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    return max(0.0, w) * max(0.0, h)
+
+
+def _full_frame(b: Box) -> bool:
+    return b[2] >= 1 - 1e-3 and b[3] >= 1 - 1e-3
+
+
+def safe_zone(W: int, H: int, margin: float, platforms: list[dict]) -> Box:
+    """``(x0, y0, x1, y1)`` an overlay must stay inside: ``margin`` of the frame on every side and, on a vertical master,
+    clear of each vertical platform's UI bands (``safe_bottom_px`` / ``safe_right_px``, stated at 1080x1920)."""
+    x0, y0, x1, y1 = margin, margin, 1 - margin, 1 - margin
+    if H > W:
+        for p in platforms:
+            if p.get("aspect") != "9:16":
+                continue
+            if p.get("safe_bottom_px"):
+                y1 = min(y1, 1 - float(p["safe_bottom_px"]) / 1920)
+            if p.get("safe_right_px"):
+                x1 = min(x1, 1 - float(p["safe_right_px"]) / 1080)
+    return x0, y0, x1, y1
+
+
+def overlay_gates(
+    overlays: list[dict], cues: list[dict], W: int, H: int, margin: float, platforms: list[dict]
+) -> tuple[Gates, dict]:
+    """``overlay_captions`` (no caption cue box over an overlay box while both show), ``overlay_overlap`` (no two
+    overlays over each other at the same time) and ``overlay_safe`` (every overlay inside ``safe_zone``). Times are
+    output seconds, boxes normalised ``(x, y, w, h)``. A full-frame overlay (a picture replacing the base) is exempt.
+    No overlays, no gates."""
+    ovs = [o for o in overlays if o.get("box") and not _full_frame(_box(o["box"]))]
+    if not ovs:
+        return {}, {}
+    sx0, sy0, sx1, sy1 = safe_zone(W, H, margin, platforms)
+    unsafe = []
+    for o in ovs:
+        x, y, w, h = _box(o["box"])
+        if x < sx0 - EPS_EDGE or y < sy0 - EPS_EDGE or x + w > sx1 + EPS_EDGE or y + h > sy1 + EPS_EDGE:
+            unsafe.append(o["id"])
+    overlaps = []
+    for i, a in enumerate(ovs):
+        for b in ovs[i + 1 :]:
+            t0, t1 = max(a["out0"], b["out0"]), min(a["out1"], b["out1"])
+            if t1 > t0 and _inter(_box(a["box"]), _box(b["box"])) > EPS_AREA:
+                overlaps.append({"a": a["id"], "b": b["id"], "t0": round(t0, 3), "t1": round(t1, 3)})
+    hits = []
+    for c in cues:
+        if not c.get("box"):
+            continue
+        for o in ovs:
+            t0, t1 = max(float(c["t0"]), o["out0"]), min(float(c["t1"]), o["out1"])
+            if t1 > t0 and _inter(_box(c["box"]), _box(o["box"])) > EPS_AREA:
+                hits.append({"overlay": o["id"], "t0": round(t0, 3), "t1": round(t1, 3)})
+    g = {"overlay_captions": not hits, "overlay_overlap": not overlaps, "overlay_safe": not unsafe}
+    info = {
+        "overlays": {
+            "count": len(ovs),
+            "safe_zone": [round(v, 4) for v in (sx0, sy0, sx1, sy1)],
+            "unsafe": unsafe[:50],
+            "overlaps": overlaps[:50],
+            "caption_hits": hits[:50],
+        }
+    }
+    return g, info
+
+
+def overlay_family(r: QARun) -> None:
+    from .. import overlays as overlays_mod  # noqa: PLC0415
+
+    ovs = overlays_mod.load(r.ctx)
+    if not ovs:
+        return
+    cues: list[dict] = []
+    if r.master_json.get("captions_burned", False):
+        pl = (r.art("work/captions.json", "captions", {}) or {}).get("placement") or {}
+        cues = list(pl.get("cues") or [])
+        if not cues and pl.get("mode") != "auto":
+            r.info["overlay_captions_note"] = "caption boxes not recorded (captions.place = off): overlay_captions checks none"
+    W, H = r.size
+    g, info = overlay_gates(ovs, cues, W, H, float(r.Q.get("overlay_margin", 0.02)), list(r.ctx.profile.platforms.values()))
+    r.gates.update(g)
+    r.info.update(info)
+
+
+# ------------------------------------------------------------------------------------------------ VMAF
+
+
+@functools.lru_cache(maxsize=1)
+def vmaf_available() -> bool:
+    """True when this ffmpeg has the libvmaf filter (Debian's build does not)."""
+    try:
+        listing = out(["ffmpeg", "-hide_banner", "-filters"])
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return re.search(r"^\s*\S+\s+libvmaf\s", listing, re.M) is not None
+
+
+def parse_vmaf(text: str) -> float | None:
+    m = re.findall(r"VMAF score[:=]\s*([\d.]+)", text)
+    return float(m[-1]) if m else None
+
+
+def vmaf_result(scores: list[float] | None, ref: str | None, threshold: float) -> tuple[Gates, dict]:
+    """The ``vmaf`` gate (lowest piece score at least ``threshold``) from per-piece scores against ``ref``; without
+    libvmaf it is "not available" and without mezzanine pieces "not checked", neither a failure."""
+    if not vmaf_available():
+        return {}, {"vmaf": "not available (this ffmpeg has no libvmaf filter); not a failure"}
+    if not scores:
+        return {}, {"vmaf": "not checked (no mezzanine pieces to compare against)"}
+    lo = min(scores)
+    info = {"min": round(lo, 3), "mean": round(sum(scores) / len(scores), 3), "pieces": len(scores), "threshold": threshold}
+    return {"vmaf": lo >= threshold}, {"vmaf": info | {"reference": ref}}
+
+
+def vmaf_scores(r: QARun) -> list[float]:
+    """VMAF of each written mezzanine piece against the same frames of the master, both at the master's size."""
+    from ..mezzanine import load_manifest, piece_name  # noqa: PLC0415
+
+    man = load_manifest(r.ctx)
+    if not man:
+        return []
+    W, H = r.size
+    entries = man.get("pieces") or {}
+    start = int(r.master_json.get("intro_frames") or 0)
+    scores: list[float] = []
+    for k, p in enumerate(from_dicts(r.edl["pieces"], r.fps)):
+        if p.frames <= 0:
+            continue
+        a, start = start, start + p.frames
+        e = entries.get(piece_name(k)) or {}
+        ref = r.ctx.w(MEZZ_DIR) / str(e.get("file") or "")
+        if e.get("skipped") or not e.get("file") or not ref.exists():
+            continue
+        scale = f"scale={W}:{H}:flags=bicubic,format=yuv420p"
+        graph = (
+            f"[0:v]trim=start_frame={a}:end_frame={a + p.frames},setpts=PTS-STARTPTS,{scale}[d];"
+            f"[1:v]setpts=PTS-STARTPTS,{scale}[r];[d][r]libvmaf"
+        )
+        err = stderr_of(["ffmpeg", "-hide_banner", "-i", r.master, "-i", ref, "-filter_complex", graph, "-f", "null", "-"])
+        s = parse_vmaf(err or "")
+        if s is not None:
+            scores.append(s)
+    return scores
+
+
+def vmaf_family(r: QARun) -> None:
+    scores = vmaf_scores(r) if vmaf_available() else None
+    g, info = vmaf_result(scores, f"work/{MEZZ_DIR}", float(r.Q.get("min_vmaf", 90.0)))
+    r.gates.update(g)
+    r.info.update(info)
+
+
+# ------------------------------------------------------------------------------------------------ the registry
+
+GATE_FAMILIES: list[Callable[[QARun], None]] = [
+    master_gates,
+    sound_gates,
+    picture_detector_gates,
+    edit_gates,
+    picture_layer_family,
+    notice_family,
+    overlay_family,
+    vmaf_family,
+]
+
+
+# ------------------------------------------------------------------------------------------------ engines, licences
+
+REGISTRY_IDS = {"whisper.cpp": "whisper-cpp"}  # engine names that differ from registry ids
+BUILTIN = {  # engines that are part of Rushes or not third-party code at all
+    "sidecar": "n/a (the take's own transcript file)",
+    "words": "Apache-2.0 (built into Rushes)",
+    "silence": "Apache-2.0 (built into Rushes, on ffmpeg silencedetect)",
+    "none": "n/a (nothing run)",
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _registry() -> dict[str, dict]:
+    try:
+        from ..deps import load  # noqa: PLC0415
+
+        return {c["id"]: c for c in load()}
+    except Exception:  # noqa: BLE001 - a missing registry leaves licences unknown, never fails qa
+        return {}
+
+
+def registry_licence(name: str) -> tuple[str, list[str]]:
+    """``(licence, licence_flags)`` of a component from the registry, ``("unknown", [])`` when it is not listed."""
+    if name in BUILTIN:
+        return BUILTIN[name], []
+    c = _registry().get(REGISTRY_IDS.get(name, name))
+    return (str(c.get("licence") or "unknown"), list(c.get("licence_flags") or [])) if c else ("unknown", [])
+
+
+def plugin_terms(licence: str, flags: list[str]) -> str:
+    extra = f" (flags: {', '.join(flags)})" if flags else ""
+    return (
+        f"{licence}{extra}: an out-of-process plugin the profile opted in to with plugins.allow; not part of Rushes "
+        "and not distributed with it. Its own licence governs its use and its output: read it before publishing or "
+        "commercial use."
+    )
+
+
+def engines_block(
+    state: dict,
+    tools: dict[str, str | None],
+    extra: dict[str, list[dict]],
+    fingerprint: Callable[[str], str | None],
+    idle: set[str] = frozenset(),  # type: ignore[assignment]
+) -> dict:
+    """``{"engines": [...], "plugins": [...]}`` for qa.json: per stage that ran (``state.json`` status done), each port
+    engine it used (backend, version, licence, as ``ctx.engines`` recorded them), its external program (``tools``:
+    version from ``fingerprint``, licence from the component registry) and stage-specific engines (``extra``). Engines
+    that ran out of process are also listed under ``plugins`` with their licence terms. Stages in ``idle`` finished
+    without doing anything (disabled): no program row for them."""
+    stages = state.get("stages") or {}
+    order = [s for s in STAGE_NAMES if s in stages] + [s for s in stages if s not in STAGE_NAMES]
+    engines: list[dict] = []
+    plugins: list[dict] = []
+    for s in order:
+        rec = stages[s]
+        if rec.get("status") != "done":
+            continue
+        for e in rec.get("engines") or []:
+            row = {
+                "stage": s,
+                "engine": e.get("engine"),
+                "family": e.get("family"),
+                "backend": e.get("backend"),
+                "version": e.get("version") or "unrecorded",
+                "licence": e.get("licence") or "unknown",
+                "isolation": e.get("isolation", "inproc"),
+            }
+            engines.append(row)
+            if row["isolation"] == "subprocess":
+                _, flags = registry_licence(str(row["engine"]).split("/")[-1])
+                plugins.append(
+                    {k: row[k] for k in ("stage", "engine", "version", "licence")}
+                    | {"terms": plugin_terms(row["licence"], flags)}
+                )
+        for e in extra.get(s) or []:
+            lic, _ = registry_licence(e["engine"])
+            engines.append({"stage": s, "backend": None, "version": "unrecorded", "licence": lic, "isolation": "inproc"} | e)
+        tool = tools.get(s)
+        if tool and s not in idle:
+            lic, _ = registry_licence(tool)
+            engines.append(
+                {"stage": s, "engine": tool, "backend": "external program", "version": fingerprint(tool) or "unknown",
+                 "licence": lic, "isolation": "program"}
+            )  # fmt: skip
+    return {"engines": engines, "plugins": plugins}
+
+
+def _stage_extras(r: QARun) -> dict[str, list[dict]]:
+    """Engines a stage records in its own artifact rather than through a port (ASR, the cut engine, the encoder)."""
+    found: dict[str, list[dict]] = {}
+    tj = r.art("work/transcribe.json", "transcribe", {}) or {}
+    if tj.get("engine"):
+        found["transcribe"] = [{"engine": str(tj["engine"])}]
+    if r.edl.get("engine"):
+        found["cut"] = [{"engine": str(r.edl["engine"])}]
+    enc = (r.master_json.get("encoder") or {}).get("encoder") if isinstance(r.master_json.get("encoder"), dict) else None
+    if enc:
+        found["render"] = [{"engine": "ffmpeg", "backend": f"encoder {enc}", "role": "delivery encode"}]
+    return found
+
+
+def _idle_stages(r: QARun) -> set[str]:
+    """Stages that ran but did nothing: their artifact gives a reason and lists no piece or cue (disabled)."""
+    names = [e.artifact for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)] + ["graphics"]
+    idle = set()
+    for n in names:
+        p = r.ctx.w(f"{n}.json")
+        if not p.exists():
+            continue
+        doc = json.loads(p.read_text())
+        if doc.get("reason") and not (doc.get("pieces") or doc.get("cues")):
+            idle.add(n)
+    return idle
+
+
+def _engines(r: QARun) -> dict:
+    state = load_state(r.ctx)
+    state.setdefault("stages", {})["qa"] = {"status": "done", **(r.ctx.state.get("stages", {}).get("qa") or {})}
+    tools = {n: s.tool for n, s in load_stages().items()}
+    extras = _stage_extras(r)
+    # render's encoder row replaces its plain ffmpeg row
+    if "render" in extras:
+        tools = {**tools, "render": None}
+        extras["render"] = [
+            e | {"version": tool_fingerprint("ffmpeg") or "unknown", "isolation": "program"} for e in extras["render"]
+        ]
+    return engines_block(state, tools, extras, tool_fingerprint, _idle_stages(r))
+
+
+# ------------------------------------------------------------------------------------------------ the stage
 
 
 def contact_sheet(src: str, dst: str, runtime: float) -> None:
@@ -65,6 +632,16 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     )
 
 
+def _inputs(ctx: Ctx) -> list[Path]:
+    from .. import overlays as overlays_mod  # noqa: PLC0415
+
+    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json"]
+    fixed += [f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)]
+    present = [p for f in ("work/words_out.json", "work/voice_edit.wav") if (p := ctx.outdir / f).exists()]
+    return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
+
+
 @stage(
     "qa",
     reads=[
@@ -72,129 +649,27 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
         "render.keep_mezzanine",
         "audio.chain",
     ],
-    inputs=[
-        *("out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"),
-        *("work/matte.json", "work/skin.json", "work/bokeh.json", "work/audio.json", "work/camoverlay.json"),
-    ],
+    inputs=_inputs,
     outputs=["out/qa.json"],
     tool="ffmpeg",
 )
 def qa(ctx: Ctx) -> None:
-    """Deterministic gates on the master (picture, sound, sync, pauses, platform limits, scan, captions, lint)."""
+    """Deterministic gates on the master (picture, sound, sync, pauses, platform limits, scan, captions, lint, picture
+    layers, overlays, VMAF when available) and the engines and licences used."""
     Q = ctx.profile.section("qa")
     F = ctx.o("master.mp4")
-    pr = probe(F)
-    v = next(s for s in pr["streams"] if s["codec_type"] == "video")
-    a = next((s for s in pr["streams"] if s["codec_type"] == "audio"), None)
-    g: dict[str, bool] = {}
-    info: dict = {}
-    W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
-    g["resolution"] = (v["width"], v["height"]) == (W, H)
-    info["resolution"] = [v["width"], v["height"]]
-    dur = float(pr["format"]["duration"])
-    dv = float(v.get("duration") or dur)
-    da = float(a.get("duration") or dur) if a else 0.0
-    info["durations"] = [round(dv, 3), round(da, 3)]
-    g["av_sync"] = a is not None and abs(dv - da) * 1000 <= float(Q["av_sync_ms"])
-    wav = ctx.w("qa_audio.wav")
-    run(["ffmpeg", "-v", "error", "-y", "-i", F, "-map", "0:a:0", "-c:a", "pcm_f32le", wav])
-    ow = read_artifact(ctx.w("words_out.json"), "words_out") if ctx.w("words_out.json").exists() else []
-    m = measure(wav, [(w[0], w[1]) for w in ow] or None)
-    edl0 = read_artifact(ctx.w("edl.json"), "edl")
-    mj0 = read_artifact(ctx.o("master.json"), "master") if ctx.o("master.json").exists() else {}
-    if ctx.w("voice_edit.wav").exists() and not mj0.get("bumper_frames"):
-        # the spliced source audio is in sync with the picture by construction: the delivered audio must line up with it
-        off = audio_offset_ms(ctx.w("voice_edit.wav"), wav)
-        tol = min(float(Q["av_sync_ms"]), 500.0 / float(edl0.get("out_fps") or edl0.get("fps") or 30.0))
-        info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1)}
-        g["audio_offset"] = off is not None and abs(off) <= tol
-    else:
-        info["audio_offset_ms"] = "not checked (intro/outro joined, or no spliced voice)"
-    wav.unlink()
-    target = float(ctx.p("audio.target_lufs"))
-    info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {
-        "target": target
-    }
-    g["loudness"] = abs(m["I"] - target) <= float(Q["loudness_tolerance"])
-    g["true_peak"] = m["TP"] <= float(Q["max_true_peak"])
-    g["no_clipping"] = m["clipped"] == 0
-    if ctx.p("audio.chain") == "voice":  # the voice dynamics gates, on the delivered AAC
-        aj = read_artifact(ctx.w("audio.json"), "audio") if ctx.w("audio.json").exists() else {}
-        share = aj.get("limiter_share")
-        g |= dynamics_gates(m, share, float(Q["min_crest"]), float(Q["max_limiter_share"]), float(Q["max_pause_floor"]))
-        info["loudness"] |= {
-            "crest999": m.get("crest999"),
-            "limiter_share": "not measured (work/audio.json has no limiter_share)" if share is None else share,
-        }
-        if m.get("floor_pause") is None:
-            info["loudness"]["floor_pause"] = "not measured (no words in pauses)"
-        if aj.get("pause_floor"):
-            info["loudness"]["pause_floor_note"] = aj["pause_floor"]
-    vf = f"scale=320:-2,blackdetect=d={max(0.1, float(Q['max_black'])):.2f}:pix_th=0.06"
-    if float(Q["max_freeze"]) > 0:
-        vf += f",freezedetect=n=0.002:d={float(Q['max_freeze']):.2f}"
-    e = detect_runs(F, vf)
-    blacks = [(float(x), float(y)) for x, y in re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", e)]
-    info["black_runs"] = blacks
-    g["no_black"] = all(b0 > dur - 3 for b0, _ in blacks)
-    if float(Q["max_freeze"]) > 0:
-        fr = [float(x) for x in re.findall(r"freeze_start: ([\d.]+)", e)]
-        info["freeze_starts"] = fr
-        g["no_freeze"] = not fr
-    pauses = [round(b[0] - a_[1], 2) for a_, b in zip(ow, ow[1:]) if b[0] - a_[1] > float(Q["max_pause"])]
-    info["long_pauses"] = pauses[:20]
-    g["pauses"] = not pauses
-    for name, plat in ctx.profile.platforms.items():
-        if (plat.get("aspect") == "9:16") == (H > W) and plat.get("max_duration_s"):
-            g[f"platform_{name}"] = dur <= float(plat["max_duration_s"])
-    edl = read_artifact(ctx.w("edl.json"), "edl")
-    g["edl_valid"] = not edl.get("reject")
-    mj = read_artifact(ctx.o("master.json"), "master") if ctx.o("master.json").exists() else {}
-    # every master: the edit's frames plus any intro/outro frames (master.json bumper_frames)
-    fps = output_fps(edl)
-    want = sum(p.frames for p in from_dicts(edl["pieces"], fps)) + int(mj.get("bumper_frames") or 0)
-    got = count_frames(F)
-    info["frame_count"] = {"value": got, "expected": want, "runtime_frames": round(float(edl["runtime"]) * fps)}
-    g["frame_count"] = got == want
-    scan = read_artifact(ctx.w("scan.json"), "scan") if ctx.w("scan.json").exists() else {"review": []}
-    g["scan_clean"] = not scan.get("review")
-    if scan.get("redacted"):  # on-screen hits the render blurred: listed with what they were, masked, never the text
-        info["redactions"] = scan["redacted"][:50]
-    cj = read_artifact(ctx.w("captions.json"), "captions") if ctx.w("captions.json").exists() else {"lint": []}
-    info["caption_lint"] = cj.get("lint", [])[:20]
-    info["caption_placement_warnings"] = (cj.get("placement") or {}).get("warnings", [])[:20]
-    g["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
-    text = " ".join(w[2] for w in ow)
-    hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
-    info["lint_hard"], info["lint_soft"] = hard, soft
-    g["lint"] = not hard
-    if ctx.w("matte.json").exists():
-        mg, minfo = matte_gates(
-            read_artifact(ctx.w("matte.json"), "matte"), float(Q["matte_stability"]), float(Q["matte_min_area"])
-        )
-        g.update(mg)
-        info.update(minfo)
-    if ctx.w("skin.json").exists():
-        sg, sinfo = skin_gates(read_artifact(ctx.w("skin.json"), "skin"))
-        g.update(sg)
-        info.update(sinfo)
-    if ctx.w("bokeh.json").exists():
-        bg, binfo = bokeh_gates(read_artifact(ctx.w("bokeh.json"), "bokeh"))
-        g.update(bg)
-        info.update(binfo)
-    notes: list[str] = []  # reported, never a failure
-    if ctx.w("camoverlay.json").exists():
-        notes += camoverlay_notices(read_artifact(ctx.w("camoverlay.json"), "camoverlay"))
-    for n in notes:
-        log(f"qa: notice: {n}")
+    r = QARun(ctx=ctx, Q=Q, master=F, probe=probe(F))
+    for family in GATE_FAMILIES:
+        family(r)
+    g, info = r.gates, r.info
     warn_only = set(Q.get("warn_only") or [])
     failed = [k for k, ok in g.items() if not ok and k not in warn_only]
     warned = [k for k, ok in g.items() if not ok and k in warn_only]
     if Q["contact_sheet"]:
-        contact_sheet(str(F), str(ctx.o("contact.jpg")), dur)
-    res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": str(F)}
-    if notes:
-        res["notices"] = notes
+        contact_sheet(str(F), str(ctx.o("contact.jpg")), r.duration)
+    res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": str(F), **_engines(r)}
+    if r.notices:
+        res["notices"] = r.notices
     write_artifact(ctx.o("qa.json"), "qa", res)
     if not failed and not ctx.p("render.keep_mezzanine", False):  # ADR 0006: the mezzanine goes once the master passed
         for d in (MEZZ_DIR, "render"):

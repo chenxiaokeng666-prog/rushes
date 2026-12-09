@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.qa/2",
   "title": "QA report (out/qa.json)",
-  "description": "Every gate with its verdict; engines and plugins used.",
+  "description": "Every gate with its verdict (warn_only gates fail into warned, not failed); info holds the measurements; engines lists every engine and external program each stage that ran used, with backend, version and licence; plugins lists out-of-process plugin engines with their licence terms.",
   "type": "object",
   "required": [
     "schema",
@@ -41,6 +41,83 @@
     },
     "file": {
       "type": "string"
+    },
+    "engines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "stage",
+          "engine",
+          "licence"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "family": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "backend": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          },
+          "licence": {
+            "type": "string"
+          },
+          "isolation": {
+            "enum": [
+              "inproc",
+              "subprocess",
+              "program"
+            ]
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "plugins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "engine",
+          "licence",
+          "terms"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "licence": {
+            "type": "string"
+          },
+          "terms": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
     }
   },
   "additionalProperties": true

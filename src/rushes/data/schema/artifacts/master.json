@@ -34,6 +34,16 @@
     },
     "pieces": {
       "type": "integer"
+    },
+    "bumper_frames": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Intro plus outro frames joined to the edit."
+    },
+    "intro_frames": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Frames of the intro at the head of the master (qa measures the audio offset after them)."
     }
   },
   "additionalProperties": true

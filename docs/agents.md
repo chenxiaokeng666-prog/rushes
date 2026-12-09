@@ -12,8 +12,9 @@ in the loop at run time.
    - scan found a secret in sentence 14 -> add `14` to `edits.json` `cut`, re-run;
    - QA `pauses` failed -> lower `cut.max_pause` in the profile, re-run;
    - audio gates failed -> check `work/audio.json`, adjust `[audio]`.
-5. Review cheaply: `work/transcript.txt`, `work/edl.json`, `out/qa.json`, `out/contact.jpg` (one image of the whole
-   master), `skills/video-use/helpers/timeline_view.py` for a filmstrip + waveform around a cut.
+5. Review cheaply: `rushes review <take> --profile <name> --json` writes `out/review/` (a filmstrip + waveform PNG at
+   every cut, the gate table, the transcript with flags, the contact sheet; see [review.md](review.md)). For any other
+   range: `skills/video-use/helpers/timeline_view.py`. `out/qa.json` also lists every engine and plugin with its licence.
    Every JSON artifact carries `schema`; list artifacts are `{schema, <key>: [...]}`.
 6. Iterate on the profile or `edits.json`, never on code. Each re-run only redoes affected stages.
 7. Stop when `out/qa.json` has `"pass": true`. Publishing is a human decision: `rushes publish` uploads private by

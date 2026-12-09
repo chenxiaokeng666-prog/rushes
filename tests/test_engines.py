@@ -282,9 +282,12 @@ def test_stage_records_every_engine_used(ctx_factory):
     select("fake", ctx).run(FakeReq(value=1), ctx)
     rec = ctx.state["stages"]["fake"]
     assert [e["engine"] for e in rec["engines"]] == ["fake/flaky-gpu", "fake/ok"]
+    from rushes.engines.testing import FAKE_PORT
+
     assert rec["engines"][0] == {
         "family": "fake",
         "engine": "fake/flaky-gpu",
+        "version": FAKE_PORT.engines()["fake/flaky-gpu"].manifest.version,
         "licence": "Apache-2.0",
         "isolation": "inproc",
         "backend": "cpu",

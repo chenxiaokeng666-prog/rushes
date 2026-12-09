@@ -53,7 +53,9 @@ Exit code 0 means every stage passed, including the QA gate. Every `--json` outp
 | `out/contact.jpg` | one image showing the whole master |
 | `out/meta.json` | title, description, chapters, tags, privacy |
 
-For a close look at one cut: `python skills/video-use/helpers/timeline_view.py out/master.mp4 <start> <end>`.
+For every cut at once: `rushes review ./take --profile <name> --json` writes `out/review/` (a filmstrip + waveform
+PNG per cut, `gates.md`, `transcript.md` with flags). For any other range:
+`python skills/video-use/helpers/timeline_view.py out/master.mp4 <start> <end>`.
 
 ## 5. Fix by editing data, then re-run
 

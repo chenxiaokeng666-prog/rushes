@@ -754,11 +754,17 @@ def test_mostly_lost_camera_warns_and_qa_notices_it(ctx_factory, tmp_path):
     assert notices(_run(ok)) == [] and "warning" not in _run(ok)
 
 
-def test_qa_reports_camoverlay_notices_without_failing():
-    import inspect
+def test_qa_reports_camoverlay_notices_without_failing(ctx_factory):
+    from pathlib import Path
 
+    from rushes.artifacts import write_artifact
     from rushes.pipeline import load_stages
+    from rushes.stages import qa
 
-    st = load_stages()["qa"]
-    assert "work/camoverlay.json" in st.inputs
-    assert "camoverlay_notices" in inspect.getsource(st.fn) or "notices(" in inspect.getsource(st.fn)
+    ctx = ctx_factory()
+    assert ctx.w("camoverlay.json") in load_stages()["qa"].input_paths(ctx)
+    doc = {"reason": None, "style": None, "rush": None, "role": None, "framing": {}, "pieces": {}, "groups": [], "overlays": []}
+    write_artifact(ctx.w("camoverlay.json"), "camoverlay", doc | {"warning": "camera lost for 80 % of the edit"})
+    r = qa.QARun(ctx=ctx, Q={}, master=Path("unused.mp4"), probe={})
+    qa.notice_family(r)
+    assert r.notices == ["camoverlay: camera lost for 80 % of the edit"] and r.gates == {}

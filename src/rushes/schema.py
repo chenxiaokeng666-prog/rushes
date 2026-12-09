@@ -510,6 +510,18 @@ SPEC: dict[str, dict[str, tuple]] = {
             "face track has a face.",
             {"minimum": 0, "maximum": 1},
         ),
+        "overlay_margin": (
+            F,
+            "overlay_safe gate: every overlay box (camera picture-in-picture, graphics) keeps at least this share of the "
+            "frame clear on each side; vertical masters also keep clear of each vertical platform's UI bands.",
+            {"minimum": 0, "maximum": 0.25},
+        ),
+        "min_vmaf": (
+            F,
+            "vmaf gate (only when ffmpeg has libvmaf): the lowest VMAF of any mezzanine piece against the same master "
+            "frames must be at least this. Shipped in warn_only.",
+            {"minimum": 0, "maximum": 100},
+        ),
     },
     "package": {
         "llm": (B, "Ask the configured LLM for title variants, a description lead and tags (all validated by code).", {}),
