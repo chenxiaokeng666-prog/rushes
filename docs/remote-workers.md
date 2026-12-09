@@ -1,0 +1,105 @@
+# Remote workers
+
+Run Rushes' heavy engines (matting, depth and other model inference) on another machine's GPU over your local network,
+for example a desktop with an NVIDIA card, while the edit itself runs on a small always-on box.
+
+A remote worker is `python -m rushes.worker serve` on the GPU machine. On the machine that runs Rushes, set
+`RUSHES_REMOTE_URL`: every engine that has a GPU backend then tries the worker first, as the backend
+`remote:<backend>` (for example `remote:cuda`), and falls back to the local backends (CPU last) when the worker is
+unreachable, busy or fails. Results, cache keys and gates are the same as for a local GPU run (ADR 0011).
+
+## Set up the worker (GPU machine)
+
+1. Install the **same Rushes version** as the client, plus the GPU runtime. NVIDIA on Windows or Linux:
+
+   ```bash
+   uv venv --python 3.12 worker-venv
+   uv pip install --python worker-venv rushes "onnxruntime-gpu[cuda,cudnn]"
+   ```
+
+   Do not install `onnxruntime` (CPU) into the same environment: the two packages overwrite each other. The worker
+   loads the CUDA and cuDNN libraries from those pip wheels at start, so no system CUDA install is needed.
+2. Fetch the models the engines need, on the worker: `rushes models fetch birefnet-portrait` (set `RUSHES_MODELS`
+   to choose where they go). Run it from a folder that holds `components/registry.yaml` (a source checkout) until the
+   registry ships inside the wheel.
+3. Create a token (at least 16 characters) in a file only the worker's user can read:
+   `python -c "import secrets; print(secrets.token_hex(32))" > worker-token`.
+4. Start it, bound to the LAN and limited to the client:
+
+   ```bash
+   python -m rushes.worker serve --host 0.0.0.0 --port 8792 --token-file worker-token \
+       --allow-ip 192.168.1.10 --engines matte/birefnet --idle-exit 1800
+   ```
+
+5. Allow TCP 8792 **from the client's address only** in the host firewall. Never forward the port from your router.
+   The worker speaks plain HTTP: keep it on a network you trust, or put it behind a TLS proxy.
+
+## Use it (client)
+
+```bash
+export RUSHES_REMOTE_URL=http://192.168.1.20:8792
+export RUSHES_REMOTE_TOKEN_FILE=~/.config/rushes/worker-token
+rushes run ./take
+```
+
+`state.json` records the backend each stage used (`remote:cuda`) and any fallback (`{"from": "remote:cuda", "to":
+"cpu", "kind": "unavailable"}`).
+
+| Variable | Meaning |
+|---|---|
+| `RUSHES_REMOTE_URL` | `http(s)://host:port[/prefix]` of the worker, or of a proxy in front of it. Unset = no remote worker. |
+| `RUSHES_REMOTE_TOKEN` / `RUSHES_REMOTE_TOKEN_FILE` | The shared token, or a file holding it. Never put it in a profile. |
+| `RUSHES_REMOTE_FAMILIES` | Comma list of families to send, e.g. `matte,depth`. Default: every family whose engine has a GPU backend. |
+| `RUSHES_REMOTE_PROBE_TIMEOUT` | Seconds to wait for the worker's health check (default 10). Raise it when a proxy wakes the GPU machine first. |
+| `RUSHES_REMOTE_WAKE` | A command that wakes the worker's machine and starts the worker (Wake-on-LAN, a supervisor call). Run once when the worker does not answer; health is then retried. |
+| `RUSHES_REMOTE_WAKE_TIMEOUT` | Seconds to keep retrying after the wake command (default 180). |
+
+`hardware.accel = "cpu"` keeps everything local. `hardware.accel = "cuda"` (or another model backend) uses the worker
+only when it offers that backend.
+
+## Worker options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--host`, `--port` | `127.0.0.1`, `8792` | Address to bind. Use a LAN address or `0.0.0.0` with a firewall rule. |
+| `--token-file` | required | The shared token. |
+| `--allow-ip` | any | Only these client addresses (repeatable). Add `127.0.0.1` for a local supervisor's health check. |
+| `--engines` | all core engines | Engine ids to offer. Plugins are never served. |
+| `--busy-cmd` | none | Run before every job: a non-zero exit refuses the job (its first output line is the reason) and the client falls back. Use it to keep the GPU for games or other work. |
+| `--idle-exit` | `0` (never) | Exit after this many seconds without a request, so a supervisor can start the worker on demand. |
+| `--max-blob-gb` | `20` | Uploaded input files kept for reuse; the oldest are evicted first. |
+| `--root` | `<user cache>/rushes/worker` | Work folder: `blobs/` (inputs by sha256) and `jobs/` (one folder per job, deleted after the client fetches the result, or after an hour). |
+
+`GET /v1/ping` needs no token and returns `{"ok": true}`: use it for supervisor health checks.
+
+## How it works
+
+- **Same engine, same version.** The worker runs Rushes' own in-process engine. The client checks the engine id and
+  its version (part of the cache fingerprint) against the worker's `/v1/health` before it sends anything. A different
+  version is treated as "not offered".
+- **Inputs once.** Files in a request are uploaded in chunks under their sha256 and reused by later requests, so a
+  long rush is sent once even when it is processed in many ranges.
+- **Results as files.** The worker returns the result with file references, the client downloads them into the
+  engine's scratch folder, and the result then looks exactly like a local one (the range cache, trimming and stitching
+  are unchanged).
+- **Typed errors cross the wire.** `bad_input` and `failed` from the worker fail the stage as they would locally.
+  Network errors, a refused token, a busy worker or `unavailable`/`oom` on the worker's GPU move the run to the next
+  backend, and the fallback is recorded.
+- **One job at a time** per worker. A second client waits for the GPU.
+- **Sleep.** On Windows the worker holds a "system required" power request while a job runs and releases it when the
+  job ends, so the machine cannot sleep mid-job and an idle worker never keeps it awake. If it sleeps or the worker
+  is stopped anyway, the broken connection counts as `unavailable` and the run falls back to local backends.
+
+Protocol reference (version 1): see the module docstring of `rushes.engines.remote`.
+
+## Security notes
+
+- The token is compared in constant time, and every request except `/v1/ping` needs it.
+- Request and result types are imported only from `rushes.*`. Result paths must stay inside the job folder, and the
+  client refuses absolute paths or paths containing `..`.
+- Bind to a LAN address, restrict `--allow-ip`, and add a firewall rule scoped to the client. On Windows, give the
+  worker its own Python interpreter: existing "allow Python" rules created by firewall prompts otherwise open the port
+  to the whole network. The firewall matches the interpreter's resolved path: when its folder is a junction or a
+  symlink (uv-managed Pythons use one per minor version), name the resolved path in the rules too, and test from a
+  second machine that the port is really closed.
+- On a shared machine, use `--busy-cmd` so that the owner's games and applications always win.

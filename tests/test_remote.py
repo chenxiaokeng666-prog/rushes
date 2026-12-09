@@ -1,0 +1,430 @@
+"""Remote workers: an engine run on another machine's GPU over HTTP (rushes.worker + rushes.engines.remote)."""
+
+from __future__ import annotations
+
+import dataclasses
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from rushes.engines import EngineCtx, EngineError, Port, select
+from rushes.engines import remote as rm
+from rushes.engines.ports import PORTS
+from rushes.engines.testing import FakeReq, engine_contract
+from rushes.worker import Worker, make_server
+
+TOKEN = "test-token-0123456789"
+
+
+# ---------------------------------------------------------------------------------------------- a file engine
+@dataclass(frozen=True)
+class CopyReq:
+    src: Path
+    times: int
+    note: Path | None = None
+
+
+@dataclass(frozen=True)
+class CopyRes:
+    out: Path
+    size: int
+    backend: str
+
+
+def _port() -> Port:
+    return PORTS.get("remotetest") or Port("remotetest", core=False)
+
+
+PORT = _port()
+RUNS: list[str] = []  # backends the copy engine ran on, in this process (worker threads included)
+
+
+if "remotetest/copy" not in PORT.engines():
+
+    @PORT.engine(
+        "remotetest/copy",
+        licence="MIT",
+        backends=("cuda", "cpu"),
+        params={"suffix": {"type": "string", "default": ""}},
+        version="1",
+    )
+    def copy_engine(req: CopyReq, ctx: EngineCtx) -> CopyRes:
+        RUNS.append(ctx.backend)
+        if req.times < 0:
+            raise EngineError("bad_input", "times must be >= 0")
+        if req.times == 99:  # escape attempt: a result outside the job folder
+            return CopyRes(out=Path(req.src), size=0, backend=ctx.backend)
+        data = Path(req.src).read_bytes() * req.times + ctx.params.get("suffix", "").encode()
+        sub = ctx.scratch / "nested"
+        sub.mkdir(parents=True, exist_ok=True)
+        out = sub / "out.bin"
+        out.write_bytes(data)
+        ctx.log("copied")
+        return CopyRes(out=out, size=len(data), backend=ctx.backend)
+
+
+ENGINE = PORT.engines()["remotetest/copy"]
+
+
+# ---------------------------------------------------------------------------------------------- fixtures
+class Running:
+    def __init__(self, worker: Worker):
+        self.worker = worker
+        self.server = make_server(worker, "127.0.0.1", 0)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def worker_factory(tmp_path):
+    running: list[Running] = []
+
+    def make(**kw) -> Running:
+        kw.setdefault("token", TOKEN)
+        kw.setdefault("root", tmp_path / f"worker{len(running)}")
+        kw.setdefault("engines", ["remotetest/copy", "fake/ok", "fake/flaky-gpu"])
+        kw.setdefault("type_prefixes", ("rushes.", "tests.", "test_remote"))
+        r = Running(Worker(**kw))
+        running.append(r)
+        return r
+
+    yield make
+    for r in running:
+        r.stop()
+
+
+def cfg(url: str, **kw) -> rm.RemoteConfig:
+    return rm.RemoteConfig(url=url, token=kw.pop("token", TOKEN), **kw)
+
+
+def ectx(tmp_path: Path, backend: str, **params) -> EngineCtx:
+    d = tmp_path / f"scratch-{backend.replace(':', '-')}-{time.monotonic_ns()}"
+    d.mkdir(parents=True)
+    return EngineCtx(backend=backend, scratch=d, params={"suffix": "", **params}, log=lambda s: None)
+
+
+@pytest.fixture
+def src(tmp_path) -> Path:
+    p = tmp_path / "in" / "rush.bin"
+    p.parent.mkdir()
+    p.write_bytes(b"abc" * 1000)
+    return p
+
+
+# ---------------------------------------------------------------------------------------------- config
+def test_config_from_env_off_without_url():
+    assert rm.config_from_env({}) is None
+
+
+def test_config_from_env_reads_url_token_families(tmp_path):
+    tok = tmp_path / "tok"
+    tok.write_text(TOKEN + "\n")
+    c = rm.config_from_env(
+        {
+            "RUSHES_REMOTE_URL": "http://gpu.lan:8792/",
+            "RUSHES_REMOTE_TOKEN_FILE": str(tok),
+            "RUSHES_REMOTE_FAMILIES": "matte, depth",
+        }
+    )
+    assert c.url == "http://gpu.lan:8792" and c.token == TOKEN and c.families == frozenset({"matte", "depth"})
+    assert rm.config_from_env({"RUSHES_REMOTE_URL": "http://x", "RUSHES_REMOTE_TOKEN": "t"}).families is None
+
+
+def test_config_refuses_non_http_url():
+    with pytest.raises(ValueError):
+        rm.config_from_env({"RUSHES_REMOTE_URL": "file:///etc/passwd"})
+
+
+# ---------------------------------------------------------------------------------------------- wire format
+def test_encode_decode_round_trip(src):
+    blobs: dict[str, Path] = {}
+    wire = rm.encode_value(CopyReq(src=src, times=2, note=None), blobs)
+    assert wire["$type"].endswith(":CopyReq")
+    ref = wire["fields"]["src"]
+    assert set(ref) == {"$blob", "name"} and ref["name"] == "rush.bin" and blobs[ref["$blob"]] == src
+    back = rm.decode_value(wire, lambda kind, v: src, ("tests.", "test_remote"))
+    assert back == CopyReq(src=src, times=2, note=None)
+
+
+def test_decode_refuses_types_outside_prefixes(src):
+    wire = rm.encode_value(CopyReq(src=src, times=1), {})
+    wire["$type"] = "os:PathLike"
+    with pytest.raises(EngineError) as e:
+        rm.decode_value(wire, lambda kind, v: src, ("rushes.",))
+    assert e.value.kind == "bad_input"
+
+
+@pytest.mark.parametrize("rel", ["../x", "/etc/passwd", "a/../../b", "C:\\x", ""])
+def test_safe_relpath_rejects_escapes(rel):
+    with pytest.raises(EngineError):
+        rm.safe_relpath(rel)
+
+
+# ---------------------------------------------------------------------------------------------- end to end
+def test_remote_run_returns_downloaded_files(worker_factory, src, tmp_path):
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    assert eng.probe("remote:cuda") is True and eng.probe("remote:rocm") is False
+    ctx = ectx(tmp_path, "remote:cuda", suffix="!")
+    res = eng.run(CopyReq(src=src, times=2), ctx)
+    assert isinstance(res, CopyRes) and res.backend == "cuda"  # ran on the worker's CUDA backend
+    assert res.out.parent.is_relative_to(ctx.scratch) and res.out.read_bytes() == b"abc" * 2000 + b"!"
+    assert not any((w.worker.root / "jobs").iterdir())  # the worker deleted the job after the download
+
+
+def test_remote_engine_runs_local_backends_in_process(worker_factory, src, tmp_path):
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    RUNS.clear()
+    res = eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "cpu"))
+    assert res.backend == "cpu" and RUNS == ["cpu"] and w.worker.stats["runs"] == 0
+
+
+def test_blob_uploaded_once_in_chunks(worker_factory, src, tmp_path):
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url, chunk_bytes=1000)))
+    for _ in range(2):
+        eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+    assert w.worker.stats["chunks"] == 3 and w.worker.stats["runs"] == 2
+
+
+def test_corrupt_upload_is_refused(worker_factory, src):
+    w = worker_factory()
+    c = rm.Client(cfg(w.url))
+    with pytest.raises(EngineError) as e:
+        c.put_blob("0" * 64, src)
+    assert e.value.kind == "bad_input" and not list((w.worker.root / "blobs").glob("0*"))
+
+
+def test_wrong_token_is_unavailable(worker_factory, src, tmp_path):
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url, token="nope")))
+    assert eng.probe("remote:cuda") is False
+    with pytest.raises(EngineError) as e:
+        eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+    assert e.value.kind == "unavailable" and "token" in e.value.fix
+
+
+def test_unreachable_worker_is_unavailable(src, tmp_path):
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg("http://127.0.0.1:9", probe_timeout=1)))
+    assert eng.probe("remote:cuda") is False
+    with pytest.raises(EngineError) as e:
+        eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+    assert e.value.kind == "unavailable"
+
+
+def test_busy_worker_refuses_with_reason(worker_factory, src, tmp_path):
+    w = worker_factory(busy_check=lambda: "a game is running")
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    with pytest.raises(EngineError) as e:
+        eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+    assert e.value.kind == "unavailable" and "a game is running" in e.value.message
+
+
+def test_engine_errors_pass_through(worker_factory, src, tmp_path):
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    with pytest.raises(EngineError) as e:
+        eng.run(CopyReq(src=src, times=-1), ectx(tmp_path, "remote:cuda"))
+    assert e.value.kind == "bad_input" and "times" in e.value.message
+
+
+def test_result_outside_job_folder_is_refused(worker_factory, src, tmp_path):
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    with pytest.raises(EngineError) as e:
+        eng.run(CopyReq(src=src, times=99), ectx(tmp_path, "remote:cuda"))
+    assert e.value.kind == "protocol"
+
+
+def test_engine_not_offered_or_version_mismatch_fails_probe(worker_factory):
+    w = worker_factory(engines=["fake/ok"])
+    assert rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url))).probe("remote:cuda") is False
+    w2 = worker_factory()
+    changed = dataclasses.replace(ENGINE.manifest, version="2")
+    other = type("E", (), {"manifest": changed, "probe": lambda self, b: True, "run": lambda self, r, c: None})()
+    assert rm.RemoteEngine(other, rm.Client(cfg(w2.url))).probe("remote:cuda") is False
+
+
+def test_cpu_only_worker_offers_no_remote_backend(worker_factory):
+    w = worker_factory(engines=["fake/ok"])  # fake/ok lists only cpu
+    c = rm.Client(cfg(w.url))
+    assert rm.remote_backends(PORTS["fake"].engines()["fake/ok"], c) == ()
+
+
+def test_remote_engine_passes_the_engine_contract(worker_factory):
+    w = worker_factory()
+    engine_contract(rm.RemoteEngine(PORTS["fake"].engines()["fake/ok"], rm.Client(cfg(w.url))), FakeReq(value=3))
+
+
+# ---------------------------------------------------------------------------------------------- selection
+def test_select_puts_remote_first_and_falls_back_locally(worker_factory, ctx_factory, monkeypatch):
+    w = worker_factory(busy_check=lambda: "")
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+    ctx.stage = "fake"
+    bound = select("fake", ctx)
+    assert bound.backends == ("remote:cuda", "cuda", "cpu")
+    # the worker's CUDA fails too (flaky-gpu), so the run walks remote -> local cuda -> cpu and records both steps
+    res = bound.run(FakeReq(value=2), ctx)
+    assert res.backend == "cpu"
+    assert [f["from"] for f in ctx.state["stages"]["fake"]["fallbacks"]] == ["remote:cuda", "cuda"]
+
+
+def test_select_skips_remote_for_cpu_accel_and_other_families(worker_factory, ctx_factory, monkeypatch):
+    w = worker_factory()
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "cpu"})
+    assert "remote:cuda" not in select("fake", ctx).backends
+    monkeypatch.setenv("RUSHES_REMOTE_FAMILIES", "matte")
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+    assert "remote:cuda" not in select("fake", ctx).backends
+
+
+def test_select_without_env_is_unchanged(ctx_factory, monkeypatch):
+    monkeypatch.delenv("RUSHES_REMOTE_URL", raising=False)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu"})
+    assert select("fake", ctx).backends == ("cuda", "cpu")
+
+
+# ---------------------------------------------------------------------------------------------- worker housekeeping
+def test_idle_exit(tmp_path):
+    w = Worker(token=TOKEN, root=tmp_path / "w", engines=["fake/ok"], idle_exit_s=0.3)
+    srv = make_server(w, "127.0.0.1", 0)
+    t = threading.Thread(target=w.serve, args=(srv,), daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive()
+
+
+def test_ping_needs_no_token_but_health_does(worker_factory):
+    import urllib.error
+    import urllib.request
+
+    w = worker_factory()
+    with urllib.request.urlopen(w.url + "/v1/ping", timeout=5) as r:
+        assert r.status == 200
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(w.url + "/v1/health", timeout=5)
+    assert e.value.code == 401
+
+
+def test_blob_store_is_capped(tmp_path, worker_factory):
+    w = worker_factory(max_blob_gb=4000 / 1e9)  # 4000 bytes
+    c = rm.Client(cfg(w.url))
+    for i in range(3):
+        p = tmp_path / f"b{i}"
+        p.write_bytes(bytes([i]) * 1500)
+        c.put_blob(rm.sha256_file(p), p)
+    assert sum(f.stat().st_size for f in (w.worker.root / "blobs").iterdir()) <= 4000
+
+
+def test_worker_dying_mid_run_is_unavailable(src, tmp_path):
+    """A worker killed mid-job (its owner started a game) must make the run fall back, not crash the stage."""
+    import socket
+
+    lst = socket.socket()
+    lst.bind(("127.0.0.1", 0))
+    lst.listen(8)
+    port = lst.getsockname()[1]
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = lst.accept()
+            except OSError:
+                return
+            data = conn.recv(65536)
+            if data.startswith(b"GET /v1/health"):
+                body = (
+                    b'{"rushes_worker": 1, "version": "x", "busy": false, "engines": {"remotetest/copy": '
+                    b'{"version": "1", "backends": ["cuda", "cpu"]}}}'
+                )
+                conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            elif data.startswith(b"HEAD"):
+                conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+            else:  # the run: headers, one log line, then the process dies
+                conn.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{"log": "work"}\n\r\n')
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(f"http://127.0.0.1:{port}")))
+        with pytest.raises(EngineError) as e:
+            eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+        assert e.value.kind == "unavailable"
+    finally:
+        lst.close()
+
+
+def test_wake_then_run(src, tmp_path):
+    """The worker's machine is asleep: the probe fails, the client runs the wake hook, waits for health, then runs."""
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    started: list[Running] = []
+    woke: list[int] = []
+
+    def wake() -> None:  # stands in for "wake the PC and start its worker"
+        woke.append(1)
+        w = Worker(token=TOKEN, root=tmp_path / "woken", engines=["remotetest/copy"], type_prefixes=("rushes.", "tests."))
+        r = Running.__new__(Running)
+        r.worker, r.server = w, make_server(w, "127.0.0.1", port)
+        r.thread = threading.Thread(target=r.server.serve_forever, daemon=True)
+        r.thread.start()
+        started.append(r)
+
+    try:
+        c = rm.Client(cfg(f"http://127.0.0.1:{port}", probe_timeout=1, wake_timeout=10), wake=wake)
+        eng = rm.RemoteEngine(ENGINE, c)
+        assert eng.probe("remote:cuda") is True and woke == [1]
+        res = eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+        assert res.backend == "cuda" and woke == [1]  # awake now: no second wake
+    finally:
+        for r in started:
+            r.stop()
+
+
+def test_wake_that_never_brings_the_worker_up_is_unavailable(tmp_path):
+    calls: list[int] = []
+    c = rm.Client(cfg("http://127.0.0.1:9", probe_timeout=0.5, wake_timeout=1.5), wake=lambda: calls.append(1))
+    assert rm.RemoteEngine(ENGINE, c).probe("remote:cuda") is False and calls == [1]
+
+
+def test_config_reads_wake_command():
+    c = rm.config_from_env(
+        {"RUSHES_REMOTE_URL": "http://x", "RUSHES_REMOTE_WAKE": "wake-it --wait 60", "RUSHES_REMOTE_WAKE_TIMEOUT": "90"}
+    )
+    assert c.wake_cmd == "wake-it --wait 60" and c.wake_timeout == 90
+
+
+def test_worker_holds_keep_awake_only_while_a_job_runs(worker_factory, src, tmp_path):
+    events: list[str] = []
+
+    class Awake:
+        def __enter__(self):
+            events.append("hold")
+
+        def __exit__(self, *a):
+            events.append("release")
+
+    w = worker_factory(keep_awake=Awake)
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url))).probe("remote:cuda")
+    assert events == []  # health checks never hold the machine awake
+    eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+    assert events == ["hold", "release"]
