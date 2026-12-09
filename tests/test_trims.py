@@ -1,0 +1,279 @@
+"""W1: word-level fillers, repeats and false starts (rushes.trims) and their place in the cut."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from rushes import trims
+from rushes.timeline import from_dicts, words_in_pieces
+
+FIXTURE = Path(__file__).parent / "fixtures" / "disfluency" / "nasa-interview-take-a.json"
+
+
+def words_of(spec):
+    """spec: [(text, t0, t1)] -> words with indices."""
+    return [{"i": i, "w": w, "t0": a, "t1": b} for i, (w, a, b) in enumerate(spec)]
+
+
+def seq(text: str, t: float = 0.5, dur: float = 0.25, gap: float = 0.08):
+    out = []
+    for tok in text.split():
+        out.append((tok, round(t, 3), round(t + dur, 3)))
+        t += dur + gap
+    return words_of(out)
+
+
+def detect(words, **kw):
+    opts = {"fillers": True, "repeats": True, "false_starts": True}
+    opts.update(kw)
+    return trims.detect(words, "en", **opts)
+
+
+# --- lexicon --------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("lang", "word", "yes"),
+    [
+        ("en", "uh,", True),
+        ("en", "Ummm...", True),
+        ("en", "Hmm", True),
+        ("en", "erm", True),
+        ("en", "um-", True),
+        ("en", "umbrella", False),
+        ("en", "like", False),
+        ("de", "ähm", True),
+        ("fr", "euh", True),
+        ("es", "eh", True),
+        ("it", "ehm", True),
+        ("pt", "hum", True),
+        ("nl", "ehm", True),
+        ("xx", "uh", True),  # unknown language: the English list
+    ],
+)
+def test_filler_lexicon(lang, word, yes):
+    assert trims.is_filler(word, lang) is yes
+
+
+def test_extra_filler_words():
+    assert not trims.is_filler("basically", "en")
+    assert trims.is_filler("Basically,", "en", extra=("basically",))
+
+
+# --- detection ------------------------------------------------------------------------------------------------------
+
+
+def test_detect_filler_repeat_false_start():
+    w = seq("So uh, if you are, if you have a weather station, it's the, it's basically the the same.")
+    found = detect(w)
+    got = [(t["reason"], " ".join(t["words"])) for t in found]
+    assert got == [
+        ("filler", "uh,"),
+        ("false_start", "if you are,"),
+        ("false_start", "it's the,"),
+        ("repeat", "the"),
+    ]
+    assert all(t["w0"] <= t["w1"] for t in found)
+
+
+def test_no_false_start_without_break():
+    w = seq("it's cold and it's wet and at those points at all those places")
+    assert detect(w) == []
+
+
+def test_false_start_needs_short_abandoned_run():
+    # one restarted word: at most two abandoned words
+    assert detect(seq("we went, to the, we went home")) != []
+    assert detect(seq("it's a big one, it's fine")) == []
+
+
+def test_pause_counts_as_break():
+    w = words_of(
+        [("if", 0.5, 0.6), ("you", 0.7, 0.8), ("are", 0.85, 1.0), ("if", 1.4, 1.5), ("you", 1.6, 1.7), ("have", 1.8, 2.0)]
+    )
+    assert [t["reason"] for t in detect(w)] == ["false_start"]
+
+
+def test_grammatical_doubles_are_not_repeats():
+    assert detect(seq("what it is is that I had had enough")) == []
+
+
+def test_switches_select_kinds():
+    w = seq("So uh, the the if you are, if you have")
+    assert {t["reason"] for t in detect(w, fillers=False)} == {"repeat", "false_start"}
+    assert {t["reason"] for t in detect(w, repeats=False, false_starts=False)} == {"filler"}
+
+
+def test_run_of_fillers_is_one_trim():
+    w = seq("and uh um so")
+    found = detect(w)
+    assert len(found) == 1 and found[0]["words"] == ["uh", "um"]
+
+
+# --- anchors and ids (R2 recipe) ------------------------------------------------------------------------------------
+
+
+def test_anchor_and_id_stable():
+    assert trims.ms(1.0005) == 1000  # off-centre edge: a half millisecond never rounds up by float noise
+    assert trims.ms(1.0006) == 1001
+    a = trims.anchor("main", 3.52, 3.79)
+    assert a == "trim:main:3520-3790"
+    i = trims.decision_id("main", 3.52, 3.79)
+    assert i.startswith("trim:") and len(i) == len("trim:") + 7
+    assert i == trims.decision_id("main", 3.5200001, 3.79)
+    assert i != trims.decision_id("main", 3.53, 3.79)
+
+
+def test_veto_by_anchor_and_by_id():
+    w = seq("So uh, we um go")
+    found = detect(w)
+    a0 = trims.anchor("main", found[0]["t0"], found[0]["t1"])
+    i1 = trims.decision_id("main", found[1]["t0"], found[1]["t1"])
+    trims.annotate(found, "main", keep={a0, i1})
+    assert [t["why"] for t in found] == ["veto", "veto"]
+    assert all(t["action"] == "keep" for t in found)
+
+
+# --- refine, subtract ----------------------------------------------------------------------------------------------
+
+
+def envelope(duration: float, loud: list[tuple[float, float]], hop: float = 0.01) -> np.ndarray:
+    n = round(duration / hop)
+    env = np.full(n, -60.0)
+    for a, b in loud:
+        env[round(a / hop) : round(b / hop)] = -20.0
+    return env
+
+
+def test_refine_picks_quiet_frame_outside_words():
+    # "that" 0.5-0.8, pause, "uh" 1.1-1.5 (spike at 1.45), pause, "if" 2.0-2.2
+    w = words_of([("that", 0.5, 0.8), ("uh", 1.42, 1.48), ("if", 2.0, 2.2)])
+    env = envelope(3.0, [(0.5, 0.85), (1.1, 1.5), (2.0, 2.2)])
+    t = trims.detect(w, "en", fillers=True, repeats=False, false_starts=False)
+    trims.annotate(t, "main")
+    trims.refine(t, w, env, 0.01, min_gap=0.12, max_pause=0.75)
+    c0, c1 = t[0]["cut0"], t[0]["cut1"]
+    assert 0.86 <= c0 <= 1.1  # in the pause before the filler's vowel (not at its CTC spike)
+    assert 1.5 <= c1 <= 1.94
+    assert c0 >= 0.8 + 0.06 and c1 <= 2.0 - 0.06
+
+
+def test_refine_keeps_tiny_trim_out():
+    w = words_of([("a", 0.5, 0.8), ("uh", 0.85, 0.87), ("b", 0.9, 1.2)])
+    env = envelope(2.0, [(0.5, 1.2)])
+    t = trims.detect(w, "en", fillers=True, repeats=False, false_starts=False)
+    trims.annotate(t, "main")
+    trims.refine(t, w, env, 0.01, min_gap=0.12, max_pause=0.75, min_trim=0.12)
+    assert t[0]["action"] == "keep" and t[0]["why"] in ("min_trim", "tight")
+
+
+def test_subtract_splits_and_keeps_sids():
+    pieces = [{"src0": 0.0, "src1": 5.0, "sids": [0, 1]}, {"src0": 6.0, "src1": 8.0, "sids": [2]}]
+    out = trims.subtract(pieces, [(1.0, 1.5), (4.8, 6.5)])
+    assert [(p["src0"], p["src1"]) for p in out] == [(0.0, 1.0), (1.5, 4.8), (6.5, 8.0)]
+    assert out[0]["sids"] == [0, 1] and out[2]["sids"] == [2]
+
+
+def test_score_overlap_precision_recall():
+    labels = [{"kind": "filler", "t0": 1.0, "t1": 1.3}, {"kind": "false_start", "t0": 2.0, "t1": 3.0}]
+    found = [{"reason": "filler", "t0": 1.2, "t1": 1.25}, {"reason": "filler", "t0": 5.0, "t1": 5.2}]
+    s = trims.score(found, labels)
+    assert s["filler"] == {"tp": 1, "fp": 1, "fn": 0, "precision": 0.5, "recall": 1.0}
+    assert s["false_start"]["recall"] == 0.0
+    assert s["all"]["tp"] == 1
+
+
+def test_fixture_is_times_only():
+    d = json.loads(FIXTURE.read_text())
+    assert len(d["labels"]) == 13
+    assert {x["kind"] for x in d["labels"]} == {"filler", "false_start"}
+    assert all(set(x) == {"kind", "t0", "t1"} and x["t0"] < x["t1"] for x in d["labels"])
+
+
+# --- the cut with trims: properties ---------------------------------------------------------------------------------
+
+TOKENS = ["we", "use", "the", "data", "uh", "um", "and", "it", "turns", "out", "if", "you", "have"]
+
+
+@st.composite
+def takes(draw):
+    n = draw(st.integers(4, 40))
+    t = draw(st.floats(0.0, 0.6))
+    spec = []
+    for _ in range(n):
+        gap = draw(st.sampled_from([0.02, 0.08, 0.15, 0.3, 0.9]))
+        dur = draw(st.floats(0.05, 0.6))
+        tok = draw(st.sampled_from(TOKENS))
+        if draw(st.booleans()) and spec:
+            tok += ","
+        t += gap
+        spec.append((tok, round(t, 3), round(t + dur, 3)))
+        t += dur
+    return words_of(spec), round(t + 0.5, 3)
+
+
+def run_cut(words, duration, fps=30.0):
+    from rushes.stages.cut import merge_small, place, snap
+    from rushes.stages.transcribe import sentences_from_words
+
+    E = {"max_pause": 0.75, "pre_roll": 0.25, "post_roll": 0.32, "min_piece": 0.6, "max_cuts_per_min": 99}
+    sents = sentences_from_words(words)
+    kept = {s["id"] for s in sents}
+    rng = np.random.default_rng(len(words))
+    env = np.full(round(duration / 0.01) + 1, -60.0) + rng.uniform(0, 3, round(duration / 0.01) + 1)
+    for w in words:
+        env[round(w["t0"] / 0.01) : round(w["t1"] / 0.01) + 1] = -20.0
+    found = trims.detect(words, "en", fillers=True, repeats=True, false_starts=True)
+    trims.annotate(found, "main")
+    trims.refine(found, words, env, 0.01, min_gap=0.12, max_pause=0.75)
+    pieces, removed = trims.apply(words, kept, sents, E, found, duration)
+    pieces = merge_small(pieces, E, [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"])
+    snap(pieces, fps, duration)
+    pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
+    pieces = place(pieces, fps) if pieces else []
+    return found, pieces, removed
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(takes())
+def test_property_no_cut_inside_kept_word(take):
+    words, duration = take
+    found, pieces, removed = run_cut(words, duration)
+    for p in pieces:
+        for b in (p["src0"], p["src1"]):
+            for w in words:
+                if w["i"] in removed:
+                    continue
+                assert not (w["t0"] + 1e-6 < b < w["t1"] - 1e-6), (b, w)
+    # every kept word is wholly inside one piece
+    for w in words:
+        if w["i"] not in removed:
+            assert any(p["src0"] - 1e-6 <= w["t0"] and w["t1"] <= p["src1"] + 1e-6 for p in pieces), w
+    # every removed word is wholly outside the pieces
+    for t in found:
+        if t["action"] == "cut":
+            assert all(p["src1"] <= t["cut0"] + 1.0 / 30 + 1e-6 or p["src0"] >= t["cut1"] - 1.0 / 30 - 1e-6 for p in pieces)
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(takes())
+def test_property_output_is_sum_of_pieces(take):
+    words, duration = take
+    _found, pieces, removed = run_cut(words, duration)
+    if not pieces:
+        return
+    total = sum(p["src1"] - p["src0"] for p in pieces)
+    assert abs(pieces[-1]["out1"] - total) < 1e-4
+    assert sum(p["f1"] - p["f0"] for p in pieces) == round(pieces[-1]["out1"] * 30.0)
+    # captions stay in sync: every kept word maps into the output with its own duration, no removed word does
+    out = words_in_pieces(words, from_dicts(pieces))
+    kept = [w for w in words if w["i"] not in removed]
+    assert len(out) == len(kept)
+    for (t0, t1, text), w in zip(out, kept):
+        assert text == w["w"] and abs((t1 - t0) - (w["t1"] - w["t0"])) < 1e-4

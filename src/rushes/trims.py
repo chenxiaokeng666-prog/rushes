@@ -1,0 +1,346 @@
+"""Word-level trims: fillers, immediate repeats and false starts found in the transcript, removed inside sentences.
+
+Rules first, deterministic. ``detect`` finds candidates in the word list, ``annotate`` gives each a stable anchor and
+decision id and applies the profile and the edits file's vetoes, ``refine`` places the cut points in the quiet between
+words (from an energy envelope, not from the transcript's times, which mark letter onsets), and ``apply`` subtracts the
+removed spans from the cut's pieces while keeping every kept piece at least ``min_piece`` long.
+
+Every candidate is a review decision (``work/trims.json``): its anchor is take time in integer milliseconds of the words
+it removes (``trim:<rush>:<ms0>-<ms1>``) and its id follows the review pack's recipe, ``trim:<first 7 hex digits of
+sha256(canonical JSON [rush, ms0, ms1])>``. Either one in ``edits.json`` ``keep_trims`` keeps the words.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+
+import numpy as np
+
+KINDS = ("filler", "repeat", "false_start")
+
+# Pure filler sounds per language, letters collapsed ("ummm" -> "um"). Words with meaning ("like", "you know",
+# "basically") are not here: a profile adds them with cut.filler_words when a speaker leans on them.
+_LEX = {
+    "en": {"uh", "um", "uhm", "er", "erm", "ah", "eh", "hm", "m", "mhm", "uhuh"},
+    "de": {"äh", "ähm", "öh", "öhm", "ehm", "hm", "m", "eh"},
+    "fr": {"euh", "heu", "hum", "hm", "m", "eh"},
+    "es": {"eh", "em", "ehm", "hm", "m", "mm"},
+    "it": {"eh", "ehm", "em", "hm", "m"},
+    "pt": {"hum", "ahn", "hã", "eh", "hm", "m"},
+    "nl": {"eh", "ehm", "uh", "uhm", "hm", "m"},
+}
+# Grammatical doubles that are not stutters ("what it is is", "I had had enough").
+_DOUBLES = {"en": {"had", "that", "is", "very", "really", "so", "no", "yes", "bye", "ha", "now", "many", "far", "long", "well"}}
+_BREAK = re.compile(r"[,;:\-–—…]$|\.\.\.$")
+BREAK_PAUSE = 0.15  # s: a pause this long before a restart counts as a break
+TAIL = 0.06  # s kept after a kept word's last letter onset (CTC spike), at least
+EDGE = 0.045  # s between a removed word and the cut point (> one frame at 24 fps, so snapping never re-includes it)
+
+
+def norm(w: str) -> str:
+    """Lower case, letters and apostrophes only."""
+    return re.sub(r"[^\w']", "", w.lower()).strip("'")
+
+
+def _collapse(s: str) -> str:
+    return re.sub(r"(.)\1+", r"\1", s)
+
+
+def is_filler(word: str, lang: str = "en", extra: tuple[str, ...] | list[str] = ()) -> bool:
+    n = norm(word)
+    if not n:
+        return False
+    lex = _LEX.get((lang or "en").split("-")[0].lower(), _LEX["en"])
+    return _collapse(n) in lex or n in {norm(x) for x in extra}
+
+
+def detect(
+    words: list[dict],
+    lang: str = "en",
+    *,
+    fillers: bool = True,
+    repeats: bool = True,
+    false_starts: bool = True,
+    extra_fillers: tuple[str, ...] | list[str] = (),
+    max_fs_words: int = 5,
+    sent_of: dict[int, int] | None = None,
+) -> list[dict]:
+    """Candidates in word order: ``{reason, w0, w1, t0, t1, words}`` (word indices are positions in ``words``).
+
+    A false start is a short abandoned run followed by a restart that repeats its first 1-3 words, and the run must end
+    on a break (comma or dash, a pause of ``BREAK_PAUSE``, or a filler). With one restarted word the run is at most two
+    words ("it's the, it's basically"). A repeat is the same word (or phrase) twice in a row ("the the"). A run of
+    filler words is one candidate. Nothing crosses a sentence boundary when ``sent_of`` (word index -> sentence) is given.
+    """
+    lng = (lang or "en").split("-")[0].lower()
+    fil = [is_filler(w["w"], lang, extra_fillers) for w in words]
+    content = [k for k in range(len(words)) if not fil[k]]
+    nw = [norm(w["w"]) for w in words]
+    same_sent = (lambda a, b: sent_of.get(a) == sent_of.get(b)) if sent_of else (lambda a, b: True)  # noqa: E731
+    doubles = _DOUBLES.get(lng, set())
+    found: list[dict] = []
+    covered: set[int] = set()
+
+    def brk(prev: int, nxt: int) -> bool:
+        if _BREAK.search(words[prev]["w"]):
+            return True
+        if words[nxt]["t0"] - words[prev]["t1"] >= BREAK_PAUSE:
+            return True
+        return any(fil[k] for k in range(prev + 1, nxt))
+
+    a = 0
+    while a < len(content):
+        best = None
+        for k in (3, 2, 1):
+            for L in range(k, max_fs_words + 1):
+                j = a + L
+                if j + k > len(content):
+                    break
+                ia, ij = content[a], content[j]
+                if not same_sent(ia, content[j + k - 1]):
+                    break
+                if [nw[content[a + m]] for m in range(k)] != [nw[content[j + m]] for m in range(k)]:
+                    continue
+                if not all(nw[content[a + m]] for m in range(k)):
+                    continue
+                if L == k:  # the same word(s) twice in a row
+                    if k == 1 and nw[ia] in doubles:
+                        continue
+                    kind = "repeat"
+                else:
+                    if k == 1 and L > 2:
+                        continue
+                    if not brk(content[j - 1], ij):
+                        continue
+                    kind = "false_start"
+                best = (kind, ia, content[j - 1], j)
+                break
+            if best:
+                break
+        if best:
+            kind, w0, w1, j = best
+            if (kind == "repeat" and repeats) or (kind == "false_start" and false_starts):
+                found.append(_cand(words, kind, w0, w1))
+                covered.update(range(w0, w1 + 1))
+            a = j  # go on from the restart
+            continue
+        a += 1
+    if fillers:
+        k = 0
+        while k < len(words):
+            if fil[k] and k not in covered:
+                e = k
+                while e + 1 < len(words) and fil[e + 1] and e + 1 not in covered and same_sent(k, e + 1):
+                    e += 1
+                found.append(_cand(words, "filler", k, e))
+                k = e + 1
+            else:
+                k += 1
+    found.sort(key=lambda t: t["w0"])
+    return found
+
+
+def _cand(words: list[dict], reason: str, w0: int, w1: int) -> dict:
+    return {
+        "reason": reason,
+        "w0": w0,
+        "w1": w1,
+        "t0": float(words[w0]["t0"]),
+        "t1": float(words[w1]["t1"]),
+        "words": [words[k]["w"] for k in range(w0, w1 + 1)],
+    }
+
+
+# --- anchors and ids ------------------------------------------------------------------------------------------------
+
+
+def ms(t: float) -> int:
+    """Seconds -> integer milliseconds with the review pack's off-centre rounding edge (frame instants at 29.97/59.94 fps
+    can land exactly on a half millisecond, where float noise could round either way)."""
+    return math.floor(t * 1000 + 0.4863)
+
+
+def anchor(rush: str, t0: float, t1: float) -> str:
+    return f"trim:{rush}:{ms(t0)}-{ms(t1)}"
+
+
+def decision_id(rush: str, t0: float, t1: float) -> str:
+    """The review pack's id for a trim: ``trim:<sha256(canonical JSON [rush, ms0, ms1])[:7]>``."""
+    blob = json.dumps([rush, ms(t0), ms(t1)], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "trim:" + hashlib.sha256(blob.encode()).hexdigest()[:7]
+
+
+def annotate(found: list[dict], rush: str, *, keep: set[str] | None = None, kinds: set[str] | None = None) -> None:
+    """Add ``rush``, ``anchor``, ``id``, ``action`` and ``why`` (``veto`` from edits.json, ``profile`` for a kind the
+    profile keeps)."""
+    keep = keep or set()
+    for t in found:
+        t["rush"] = rush
+        t["anchor"] = anchor(rush, t["t0"], t["t1"])
+        t["id"] = decision_id(rush, t["t0"], t["t1"])
+        t["action"], t["why"] = "cut", None
+        if kinds is not None and t["reason"] not in kinds:
+            t["action"], t["why"] = "keep", "profile"
+        elif t["anchor"] in keep or t["id"] in keep:
+            t["action"], t["why"] = "keep", "veto"
+
+
+def _groups(found: list[dict]) -> list[list[dict]]:
+    """Active trims whose words touch (one removal) grouped together, in word order."""
+    out: list[list[dict]] = []
+    for t in sorted((t for t in found if t["action"] == "cut"), key=lambda t: t["w0"]):
+        if out and t["w0"] <= out[-1][-1]["w1"] + 1:
+            out[-1].append(t)
+        else:
+            out.append([t])
+    return out
+
+
+def _quietest(env: np.ndarray, hop: float, lo: float, hi: float, prefer_late: bool) -> float:
+    a, b = max(0, math.ceil(lo / hop)), min(len(env) - 1, math.floor(hi / hop))
+    if b < a:
+        return (lo + hi) / 2
+    seg = env[a : b + 1]
+    m = float(seg.min())
+    idx = np.flatnonzero(seg <= m + 1.0)  # within 1 dB of the minimum: take the one nearest the kept speech
+    k = int(idx[0] if prefer_late is False else idx[-1])
+    return round((a + k) * hop, 4)
+
+
+def refine(
+    found: list[dict],
+    words: list[dict],
+    env: np.ndarray,
+    hop: float,
+    *,
+    min_gap: float = 0.12,
+    max_pause: float = 0.75,
+    min_trim: float = 0.12,
+) -> None:
+    """Set ``cut0``/``cut1`` of every active trim: the quietest envelope frame between the kept word before and the
+    first removed word (and between the last removed word and the kept word after). At least ``min_gap / 2`` (and
+    ``TAIL``) of quiet stays on each side, the quiet left at the join stays under ``max_pause`` when it can, and a
+    removed word is never within ``EDGE`` of a cut. Touching trims are one removal and share their cut points."""
+    for g in _groups(found):
+        w0, w1 = g[0]["w0"], g[-1]["w1"]
+        first, last = words[w0], words[w1]
+        prev = words[w0 - 1] if w0 > 0 else None
+        nxt = words[w1 + 1] if w1 + 1 < len(words) else None
+        side = max(min_gap / 2, TAIL)
+        lo_a = prev["t1"] + side if prev else max(0.0, first["t0"] - 0.5)
+        hi_a = first["t0"] - EDGE
+        lo_b = last["t1"] + EDGE
+        hi_b = nxt["t0"] - side if nxt else last["t1"] + 0.5
+        if prev and lo_a <= min(hi_a, prev["t1"] + max_pause / 2):
+            hi_a = min(hi_a, prev["t1"] + max_pause / 2)
+        if nxt and max(lo_b, nxt["t0"] - max_pause / 2) <= hi_b:
+            lo_b = max(lo_b, nxt["t0"] - max_pause / 2)
+        why = None
+        if hi_a < lo_a or hi_b < lo_b:
+            why = "tight"
+        else:
+            c0 = _quietest(env, hop, lo_a, hi_a, prefer_late=False)
+            c1 = _quietest(env, hop, lo_b, hi_b, prefer_late=True)
+            if c1 - c0 < min_trim:
+                why = "min_trim"
+        for t in g:
+            if why:
+                t["action"], t["why"] = "keep", why
+                t.pop("cut0", None), t.pop("cut1", None)
+            else:
+                t["cut0"], t["cut1"] = c0, c1
+
+
+def subtract(pieces: list[dict], spans: list[tuple[float, float]]) -> list[dict]:
+    """Pieces minus the (sorted, disjoint) spans; each part keeps its piece's sentence ids."""
+    out: list[dict] = []
+    for p in pieces:
+        parts = [(p["src0"], p["src1"])]
+        for a, b in spans:
+            nxt = []
+            for x, y in parts:
+                if b <= x or a >= y:
+                    nxt.append((x, y))
+                    continue
+                if a > x:
+                    nxt.append((x, a))
+                if b < y:
+                    nxt.append((b, y))
+            parts = nxt
+        out += [dict(p, src0=x, src1=y, sids=list(p["sids"])) for x, y in parts if y - x > 1e-9]
+    return out
+
+
+def apply(
+    words: list[dict], kept: set[int], sents: list[dict], E: dict, found: list[dict], duration: float
+) -> tuple[list[dict], set[int]]:
+    """Sentence pieces (``cut.build_pieces``) minus the active trims -> (pieces, removed word indices). A part of a
+    piece that a removal leaves shorter than ``min_piece`` with speech in it keeps the removal next to it instead
+    (``why: min_piece``; the later removal goes first), so the edit never stutters."""
+    from .stages.cut import build_pieces  # noqa: PLC0415
+
+    base = build_pieces(words, kept, sents, E)
+    while True:
+        groups = [g for g in _groups(found) if "cut0" in g[0]]
+        spans = [(g[0]["cut0"], g[0]["cut1"]) for g in groups]
+        pieces = subtract(base, spans)
+        bad = None
+        for p in pieces:
+            if p["src1"] - p["src0"] >= E["min_piece"] - 1e-9:
+                continue
+            touching = [k for k, (a, b) in enumerate(spans) if abs(b - p["src0"]) < 1e-9 or abs(a - p["src1"]) < 1e-9]
+            has_speech = any(p["src0"] <= w["t0"] and w["t1"] <= p["src1"] for w in words)
+            if touching and has_speech:
+                bad = max(touching)
+                break
+        if bad is None:
+            break
+        for t in groups[bad]:
+            t["action"], t["why"] = "keep", "min_piece"
+    removed = {k for g in _groups(found) for t in g for k in range(t["w0"], t["w1"] + 1)}
+    return pieces, removed
+
+
+def envelope(samples: np.ndarray, rate: int, hop: float = 0.01) -> np.ndarray:
+    """Mono samples -> RMS level in dBFS per ``hop`` frame (20 ms window)."""
+    n = max(1, int(round(rate * hop)))
+    win = 2 * n
+    x = np.asarray(samples, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    frames = max(1, math.ceil(len(x) / n))
+    pad = np.concatenate([x, np.zeros(frames * n + win - len(x))])
+    sq = np.cumsum(np.concatenate([[0.0], pad**2]))
+    starts = np.arange(frames) * n - n // 2
+    starts = np.clip(starts, 0, len(pad) - win)
+    rms = np.sqrt((sq[starts + win] - sq[starts]) / win)
+    return 20 * np.log10(rms + 1e-9)
+
+
+def score(found: list[dict], labels: list[dict], kinds: tuple[str, ...] = ("filler", "false_start", "repeat")) -> dict:
+    """Precision and recall by overlap, per kind and over all kinds (``all`` ignores the kind)."""
+
+    def span(x: dict) -> tuple[float, float]:
+        return (float(x.get("cut0", x["t0"])), float(x.get("cut1", x["t1"]))) if "reason" in x else (x["t0"], x["t1"])
+
+    def overlaps(a: tuple[float, float], b: tuple[float, float]) -> bool:
+        return min(a[1], b[1]) > max(a[0], b[0])
+
+    def pr(fs: list[dict], ls: list[dict]) -> dict:
+        tp = sum(1 for f in fs if any(overlaps(span(f), span(lab)) for lab in ls))
+        fn = sum(1 for lab in ls if not any(overlaps(span(f), span(lab)) for f in fs))
+        fp = len(fs) - tp
+        return {
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "precision": round(tp / len(fs), 4) if fs else 1.0,
+            "recall": round((len(ls) - fn) / len(ls), 4) if ls else 1.0,
+        }
+
+    out = {k: pr([f for f in found if f["reason"] == k], [x for x in labels if x["kind"] == k]) for k in kinds}
+    out["all"] = pr(found, labels)
+    return out
