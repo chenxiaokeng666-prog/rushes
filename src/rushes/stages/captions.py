@@ -14,7 +14,7 @@ from pathlib import Path
 import pysubs2
 
 from .. import overlays as overlays_mod
-from ..artifacts import read_artifact, write_artifact
+from ..artifacts import read_artifact, schema_id, write_artifact
 from ..captions_place import frame_activity, place_cues
 from ..contract import RushesError
 from ..lint import captions as lint_captions
@@ -297,9 +297,13 @@ def _caption_edits(ctx: Ctx) -> Path:
     only when they change, so the captions key follows them and not every other edit (a cut reaches captions through
     the EDL already)."""
     p = ctx.w("edits_captions.json")
-    body = json.dumps({"captions": ctx.edits().get("captions") or []}, sort_keys=True, indent=1) + "\n"
-    if not p.exists() or p.read_text() != body:
-        p.write_text(body)
+    want = {"schema": schema_id("edits_captions"), "captions": ctx.edits().get("captions") or []}
+    try:
+        same = json.loads(p.read_text()) == want
+    except (OSError, ValueError):
+        same = False
+    if not same:
+        write_artifact(p, "edits_captions", want)
     return p
 
 
