@@ -44,7 +44,7 @@ Alternatives:
 
 - Input: `work/edl.json`, `work/ingest.json`, `out/meta.json`, and `work/thumb_text.json` when present.
 - `out/thumbnail_1.jpg`, `out/thumbnail_2.jpg`, ...: the candidates.
-- `out/thumbnails.json`: one card per file with source time, sharpness, exposure, word count, contrast, text height at feed size, and `pass`.
+- `out/thumbnails.json`: `{schema, items: [...]}`, one card per file with source time, sharpness, exposure, word count, contrast, text height at feed size, and `pass`.
 
 `package` points `meta.json` at `out/thumbnail_1.jpg`, and `rushes publish` uploads it. Look at the other candidates and the scorecard before publishing, and copy your pick over `thumbnail_1.jpg` if you prefer another.
 

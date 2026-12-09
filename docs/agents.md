@@ -14,6 +14,7 @@ in the loop at run time.
    - audio gates failed -> check `work/audio.json`, adjust `[audio]`.
 5. Review cheaply: `work/transcript.txt`, `work/edl.json`, `out/qa.json`, `out/contact.jpg` (one image of the whole
    master), `skills/video-use/helpers/timeline_view.py` for a filmstrip + waveform around a cut.
+   Every JSON artifact carries `schema`; list artifacts are `{schema, <key>: [...]}`.
 6. Iterate on the profile or `edits.json`, never on code. Each re-run only redoes affected stages.
 7. Stop when `out/qa.json` has `"pass": true`. Publishing is a human decision: `rushes publish` uploads private by
    default and refuses public without `--confirm-public`.

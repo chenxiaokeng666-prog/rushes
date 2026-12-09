@@ -51,8 +51,8 @@ Alternatives:
 - Input: `work/edl.json`, `work/words_out.json`, `work/plan.json`, `out/qa.json`.
 - `out/meta.json`: the upload body (snippet, status, paid placement declaration, playlist, chapters, file paths).
 - `out/description.txt`: title and description as plain text for review.
-- `work/titles.json`: every title candidate with its score and reasons.
-- `work/thumb_text.json`: thumbnail text options (from the model, filtered for length and overlap with the title).
+- `work/titles.json` (`{schema, items: [...]}`): every title candidate with its score and reasons.
+- `work/thumb_text.json` (`{schema, items: [...]}`): thumbnail text options (from the model, filtered for length and overlap with the title).
 - `work/copy.json`: the raw model answer, when one was used.
 
 ## GPU and hardware

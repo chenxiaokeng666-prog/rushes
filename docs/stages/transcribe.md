@@ -45,8 +45,8 @@ Environment: `RUSHES_WHISPER_BIN` (path to `whisper-cli`), `RUSHES_WHISPER_MODEL
 ## Inputs and outputs
 
 - Input: `work/voice.wav`, and a sidecar file in the take folder if present. Sidecar names, in order: `transcript.json`, `words.json`, `transcript.srt`, `transcript.vtt`.
-- `work/words.json`: `[{i, w, t0, t1}]`.
-- `work/sentences.json`: `[{id, w0, w1, t0, t1, text}]`.
+- `work/words.json`: `{schema, words: [{i, w, t0, t1}]}`.
+- `work/sentences.json`: `{schema, sentences: [{id, w0, w1, t0, t1, text}]}`.
 - `work/transcript.txt`: one line per sentence, `[id] start-end text`. Use this to read sentence ids for `edits.json`.
 - `work/transcribe.json`: engine used and counts. `work/voice16.wav` is the 16 kHz copy fed to the engine.
 

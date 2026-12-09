@@ -130,3 +130,45 @@ def test_every_golden_take_artifact_validates(sample_take, tmp_path, monkeypatch
     assert state["schema"] == "rushes.state/2"
     jsonschema.validate(state, json.loads((SCHEMA_DIR / "state.json").read_text()))
     assert isinstance(SCHEMA_DIR, Path)
+
+
+def test_user_file_errors_are_usage_errors_with_location(tmp_path):
+    p = tmp_path / "edits.json"
+    p.write_text('{\n "cut": [1,\n}')
+    with pytest.raises(RushesError) as e:
+        read_artifact(p, "edits")
+    assert e.value.kind == "usage" and "line" in e.value.message and e.value.file == "edits.json:3" and e.value.fix
+    p.write_text(json.dumps({"schema": "rushes.plan/1"}))
+    with pytest.raises(RushesError) as e:
+        read_artifact(p, "edits")
+    assert e.value.kind == "usage"
+    p.write_text(json.dumps({"schema": "rushes.edits/9"}))
+    with pytest.raises(RushesError) as e:
+        read_artifact(p, "edits")
+    assert e.value.kind == "usage" and e.value.fix == "upgrade rushes"
+
+
+def test_non_object_data_rejected(tmp_path):
+    with pytest.raises(RushesError) as e:
+        write_artifact(tmp_path / "plan.json", "plan", [1])
+    assert "JSON object" in e.value.message
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_corrupt_cache_artifact_reruns_stage(sample_take, tmp_path):
+    from rushes.pipeline import Ctx, load_state, run
+    from rushes.profiles import load
+
+    out = tmp_path / "out"
+    ov = ["render.width=320", "render.height=180", "shorts.count=0", "thumbnails.count=1"]
+    prof = load("talking-head", hardware="cpu", overrides=ov)
+    ctx = Ctx(take=sample_take, outdir=out, profile=prof)
+    assert run(ctx)
+    before = load_state(ctx)["stages"]
+    (out / "work" / "plan.json").write_text("{not json")
+    assert run(Ctx(take=sample_take, outdir=out, profile=prof))
+    st = load_state(ctx)
+    assert st["stages"]["plan"]["at"] != before["plan"]["at"]
+    assert any("plan" in n for n in st["notes"])
+    assert read_artifact(out / "work" / "plan.json", "plan")["chapters"]

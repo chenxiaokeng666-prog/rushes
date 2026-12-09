@@ -53,7 +53,7 @@ For vertical frames, a platform profile's `safe_bottom_px` moves the caption pos
 ## Inputs and outputs
 
 - Input: `work/edl.json`, `work/words.json`.
-- `work/words_out.json`: `[[start, end, text]]` in output time.
+- `work/words_out.json`: `{schema, words: [[start, end, text]]}` in output time.
 - `work/captions.ass`: styled captions for burn-in.
 - `out/captions.srt`, `out/captions.vtt`: caption tracks.
 - `work/captions.json`: chunk count, lint notes, count of chunks ending on a function word, longest line.

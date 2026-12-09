@@ -42,7 +42,7 @@ Alternatives:
 ## Inputs and outputs
 
 - Input: `work/sentences.json`.
-- `work/flags.json`: `{"<sentence id>": ["retake", "filler", "editor", "fragment", "false_start", "tangent", "aside_to_editor"]}`, only for flagged sentences.
+- `work/flags.json`: `{schema, flags: {"<sentence id>": ["retake", "filler", "editor", "fragment", "false_start", "tangent", "aside_to_editor"]}}`, only for flagged sentences.
 
 The `cut` stage drops every flagged sentence unless `edits.json` lists it under `keep`.
 

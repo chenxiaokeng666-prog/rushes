@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from .artifacts import read_artifact, write_artifact
+from .artifacts import read_artifact, stale_reason, write_artifact
 from .cache import RunLock, rush_hashes, stage_key
 from .contract import RushesError
 from .profiles import Profile
@@ -269,10 +269,9 @@ def load_state(ctx: Ctx) -> dict:
     if not p.exists():
         return fresh
     st = jload(p)
-    if st.get("schema") not in (
-        STATE_SCHEMA,
-        2,
-    ):  # 2: written by the first v0.2 builds, same layout  # cache keys changed: every stage re-runs (DESIGN 19, old run folders)
+    # integer 2 was written by the first v0.2 builds (same layout); anything else: cache keys changed, every stage
+    # re-runs (DESIGN 19, old run folders)
+    if st.get("schema") not in (STATE_SCHEMA, 2):
         note = f"state schema {st.get('schema', 1)} -> {STATE_SCHEMA}: every stage re-runs"
         return {**fresh, "created": st.get("created", fresh["created"]), "history": st.get("history", []), "notes": [note]}
     return st
@@ -299,6 +298,14 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     key = cache_key(ctx, st)
     prev = load_state(ctx)["stages"].get(st.name, {})
     have_outputs = all((ctx.outdir / o).exists() for o in st.outputs)
+    if have_outputs and prev.get("status") == "done" and prev.get("key") == key and not force:
+        bad = [r for o in st.outputs if (r := stale_reason(ctx.outdir / o))]
+        if bad:  # a corrupt or invalid artifact is a cache miss, not a failure
+            have_outputs = False
+            cur = load_state(ctx)
+            cur["notes"].append(f"{st.name}: re-running, output unusable ({bad[0]})")
+            write_artifact(state_path(ctx), "state", cur)
+            log(f"{st.name}: output unusable ({bad[0]}); re-running")
     if not force and prev.get("status") == "done" and prev.get("key") == key and have_outputs:
         log(f"{st.name}: cached")
         return True

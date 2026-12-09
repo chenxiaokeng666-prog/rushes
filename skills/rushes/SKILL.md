@@ -44,6 +44,7 @@ Exit code 0 means every stage passed, including the QA gate. Every `--json` outp
 
 | Look at | For |
 |---|---|
+| every `work/*.json`, `out/*.json` | Every JSON artifact carries `schema`; list artifacts are `{schema, <key>: [...]}`. |
 | `work/transcript.txt` | sentence ids, what was said |
 | `work/flags.json` | which sentences were flagged as retake / filler / editor talk, and why |
 | `work/edl.json` | kept pieces, `cut_sentences`, runtime |

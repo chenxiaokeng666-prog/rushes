@@ -85,7 +85,11 @@ def write_artifact(path: Path, name: str, data: Any) -> None:
     if name in WRAP:
         doc: dict = {"schema": sid, WRAP[name]: data}
     else:
-        doc = {"schema": sid, **{k: v for k, v in dict(data).items() if k != "schema"}}
+        if not isinstance(data, dict):
+            raise RushesError(
+                "internal", f"{Path(path).name}: artifact {name!r} must be a JSON object, got {type(data).__name__}"
+            )
+        doc = {"schema": sid, **{k: v for k, v in data.items() if k != "schema"}}
     if validation_on():
         _check(name, doc, Path(path).name)
     jsave(path, doc)
@@ -105,7 +109,16 @@ def _migrate_edits_v1(doc: dict) -> dict:
 def read_artifact(path: Path, name: str) -> Any:
     """Load, check the schema id, migrate older versions, validate. Raises FileNotFoundError when missing."""
     path = Path(path)
-    doc = json.loads(path.read_text())
+    user = name in USER_FILES
+    try:
+        doc = json.loads(path.read_text())
+    except json.JSONDecodeError as e:
+        raise RushesError(
+            "usage" if user else "internal",
+            f"{path.name}: not valid JSON (line {e.lineno}, column {e.colno}): {e.msg}",
+            fix=f"fix the JSON in {path.name}" if user else "delete the run folder file; a re-run rebuilds it",
+            file=f"{path.name}:{e.lineno}",
+        ) from e
     if name == "edits":
         if not isinstance(doc, dict):
             raise RushesError("usage", f"{path.name}: must be a JSON object", fix="see docs: edits file", file=path.name)
@@ -119,16 +132,33 @@ def read_artifact(path: Path, name: str) -> Any:
     gname, _, gver = got.removeprefix("rushes.").partition("/")
     if gname != name or not gver.isdigit():
         raise RushesError(
-            "internal", f"{path.name}: schema {got!r} is not a rushes.{name} artifact", fix=f"expected {want}", file=path.name
+            "usage" if user else "internal",
+            f"{path.name}: schema {got!r} is not a rushes.{name} artifact",
+            fix=f'set "schema" to {want} or remove it',
+            file=path.name,
         )
     if int(gver) > current_version(name):
         raise RushesError(
-            "internal",
+            "usage" if user else "internal",
             f"{path.name}: {got} is newer than this rushes understands ({want})",
-            fix="upgrade rushes, or delete the run folder to rebuild it",
+            fix="upgrade rushes" if user else "upgrade rushes, or delete the run folder to rebuild it",
             file=path.name,
         )
     if int(gver) < current_version(name):
         doc = _migrate(name, doc, int(gver))
     _check(name, doc, path.name)
     return doc[WRAP[name]] if name in WRAP else doc
+
+
+def stale_reason(path: Path) -> str | None:
+    """Why a stage output cannot be trusted (unreadable, wrong schema, failed validation), or None. Unknown files pass."""
+    path = Path(path)
+    if path.suffix != ".json" or path.stem not in artifact_names() or path.stem in USER_FILES:
+        return None
+    try:
+        read_artifact(path, path.stem)
+    except RushesError as e:
+        return e.message
+    except (OSError, ValueError) as e:
+        return f"{path.name}: {e}"
+    return None
