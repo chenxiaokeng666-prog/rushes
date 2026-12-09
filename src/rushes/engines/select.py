@@ -11,6 +11,7 @@ engine's own params schema checks ``<family>.params`` (``profile_invalid`` on a 
 from __future__ import annotations
 
 import difflib
+import shutil
 from typing import TYPE_CHECKING
 
 import jsonschema
@@ -41,10 +42,27 @@ def probed_backends(engine: Engine, accel: str = "auto") -> tuple[str, ...]:
     return tuple([b for b in ok if b != "cpu"] + [b for b in ok if b == "cpu"])
 
 
+def _refuse_installed_plugin(family: str, choice: str, allow: set[str], engines: dict, stage: str | None) -> None:
+    """``<family>.engine`` names an installed plugin (``rushes-engine-<name>`` on PATH) the profile did not opt in to:
+    ``licence_blocked``. The plugin is never started, so its manifest is not read."""
+    if choice == "auto" or choice in engines or f"{family}/{choice}" in engines:
+        return
+    eid = choice if "/" in choice else f"{family}/{choice}"
+    exe = f"rushes-engine-{eid.split('/')[-1]}"
+    if eid not in allow and shutil.which(exe):
+        raise RushesError(
+            "licence_blocked",
+            f"{family}.engine = {choice!r} is an installed plugin engine that is not opted in",
+            fix=f'read its licence ({exe} --licence), then add plugins.allow = ["{eid}"] to the profile',
+            stage=stage,
+        )
+
+
 def _resolve(port: Port, choice: str, allow: set[str], accel: str, stage: str | None, caps: dict | None = None):  # noqa: ANN202
     """The one resolver: (engine, probed backends) for a family, or a RushesError saying why not."""
     family = port.family
     engines = port.engines()
+    _refuse_installed_plugin(family, choice, allow, engines, stage)
     if not engines:
         raise EngineError(
             "unavailable",
@@ -107,9 +125,10 @@ def plan_family(port: Port, profile, caps: dict | None = None):  # noqa: ANN001,
     return eng.manifest.id, backends, eng.manifest
 
 
-def select(family: str, ctx: Ctx, *, remote: str | None = None) -> BoundEngine:
+def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = False) -> BoundEngine:
     """The engine for ``family`` with its probed backends. ``remote`` overrides ``hardware.remote`` (``"off"``: never
-    ask a remote worker, for a use the profile did not switch on, such as the thumbnails cut-out with matte off)."""
+    ask a remote worker, for a use the profile did not switch on, such as the thumbnails cut-out with matte off).
+    ``probe`` is for cache keys: a busy remote worker is neither waited for nor failed on, and stays in front."""
     allow = set(ctx.p("plugins.allow") or [])
     if allow:
         from .subprocess_adapter import discover  # noqa: PLC0415
@@ -129,11 +148,23 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None) -> BoundEngine:
     choice = ctx.p(f"{family}.engine", "auto") or "auto"
     accel = ctx.p("hardware.accel", "auto") or "auto"
     eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
-    from .remote import wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
+    from .remote import policy_from, wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
 
     remote = remote or ctx.p("hardware.remote", "auto") or "auto"
-    eng, backends = wrap(eng, backends, accel, remote=remote, families=ctx.p("hardware.remote_families") or None)
+    notices: list[dict] = []
+    eng, backends = wrap(
+        eng,
+        backends,
+        accel,
+        remote=remote,
+        families=ctx.p("hardware.remote_families") or None,
+        policy=policy_from(ctx.p),  # hardware.remote_busy: never part of a stage key (the result does not depend on it)
+        notify=lambda s: ctx.events.progress(message=s),
+        notices=notices,
+        probe=probe,
+    )
     bound = BoundEngine(eng, backends)
+    bound.notices = notices
     check_params(port, bound, ctx)
     return bound
 
@@ -171,5 +202,5 @@ class Engines:
     def __init__(self, ctx: Ctx):
         self._ctx = ctx
 
-    def select(self, family: str, *, remote: str | None = None) -> BoundEngine:
-        return select(family, self._ctx, remote=remote)
+    def select(self, family: str, *, remote: str | None = None, probe: bool = False) -> BoundEngine:
+        return select(family, self._ctx, remote=remote, probe=probe)
