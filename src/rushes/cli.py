@@ -487,6 +487,7 @@ def cmd_review_pack(args: argparse.Namespace) -> int:
     p = review_pack.build(
         ctx.outdir,
         Path(args.dest).resolve() if args.dest else None,
+        take=take,
         max_chars=int(prof.get("captions.max_chars", 32)),
         lines=int(prof.get("captions.lines", 1)),
         live=lambda owner: live(ctx, owner),
