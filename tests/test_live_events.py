@@ -121,6 +121,8 @@ def test_device_label():
         def health(self):
             return {"machine": "RTX 5080 desktop"}
 
+        health_or_known = health
+
     remote = Fake()
     remote.client = Client()
     assert device_label(Fake(), "cpu") == "cpu" and device_label(Fake(), "") == "cpu"

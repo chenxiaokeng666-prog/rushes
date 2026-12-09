@@ -48,12 +48,12 @@ def _qr(url: str) -> None:
 
 
 def serve(args) -> int:  # noqa: ANN001
+    host = check_bind(args.host)  # standard library only: a refused address is refused even without the extra
     _need_extra()
     import uvicorn  # noqa: PLC0415
 
     from .app import Config, build_app  # noqa: PLC0415
 
-    host = check_bind(args.host)
     root = Path(args.root).resolve()
     if not root.is_dir():
         raise RushesError("usage", f"--root {root} is not a folder", fix="pass the folder that holds your take folders")
