@@ -43,10 +43,10 @@ export const signal: Palette = {
   bad: '#f7768e',
   source: '#7aa2f7',
   words: '#bb9af7',
-  safety: '#f7768e',
+  safety: '#ff7a45',
   picture: '#2ac3de',
   gate: '#9ece6a',
-  derived: '#e0af68',
+  derived: '#7dcfff',
 };
 
 /** Direction A, "Console": graphite, one azure accent. */
@@ -87,12 +87,12 @@ export const darkroom: Palette = {
   accentText: '#1a1209',
   accentSoft: 'rgba(242, 168, 75, 0.13)',
   ok: '#8fc79a',
-  warn: '#f2a84b',
+  warn: '#e0954a',
   bad: '#ef7b6a',
   source: '#a39a8e',
   words: '#d9b98c',
-  safety: '#ef7b6a',
-  picture: '#f2a84b',
+  safety: '#f0c674',
+  picture: '#7fb8c9',
   gate: '#8fc79a',
   derived: '#c9a5e0',
 };
