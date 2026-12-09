@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""A tiny engine speaking the Rushes subprocess protocol (stdlib only), for tests.
+
+Ops: manifest, probe (cpu only), run (value * params.gain, written to <out_dir>/out.txt, one progress line).
+Test switches: argv --family NAME, --garbage-manifest; req keys "garbage", "fail" (an error kind), "env".
+"""
+
+import json
+import os
+import sys
+
+FAMILY = sys.argv[sys.argv.index("--family") + 1] if "--family" in sys.argv else "fake"
+
+
+def say(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    op = msg.get("op")
+    if op == "manifest":
+        if "--garbage-manifest" in sys.argv:
+            print("hello, I am not JSON", flush=True)
+            continue
+        say(
+            {
+                "ok": True,
+                "manifest": {
+                    "id": f"{FAMILY}/echo",
+                    "family": FAMILY,
+                    "version": "1.0",
+                    "licence": "CC-BY-NC-4.0",
+                    "isolation": "subprocess",
+                    "backends": ["cuda", "cpu"],
+                    "params_schema": {"type": "object", "properties": {"gain": {"type": "integer", "default": 1}}},
+                },
+            }
+        )
+    elif op == "probe":
+        say({"ok": True, "available": msg.get("backend") == "cpu"})
+    elif op == "run":
+        req = msg["req"]
+        if req.get("garbage"):
+            print("{not json", flush=True)
+            continue
+        if req.get("fail"):
+            say({"ok": False, "error": {"kind": req["fail"], "message": "asked to fail"}})
+            continue
+        say({"progress": 0.5})
+        value = req["value"] * int(msg.get("params", {}).get("gain", 1))
+        out = os.path.join(req["out_dir"], "out.txt")
+        with open(out, "w") as f:
+            f.write(str(value))
+        res = {"value": value, "backend": msg.get("backend"), "out": out}
+        if req.get("env"):
+            res["env"] = sorted(os.environ)
+        say({"ok": True, "res": res})
+    else:
+        say({"ok": False, "error": {"kind": "protocol", "message": f"unknown op {op!r}"}})

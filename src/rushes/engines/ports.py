@@ -1,0 +1,309 @@
+"""Engine ports: one typed port per stage family, one manifest shape, typed engine errors (ADR 0004).
+
+The common case, adding an in-process engine, is one decorated function::
+
+    @MATTE.engine("matte/birefnet", licence="MIT", backends=("cuda", "rocm", "cpu"), params={"model": {...}})
+    def birefnet(req: MatteReq, ctx: EngineCtx) -> MatteRes: ...
+
+A port refuses an in-process engine whose licence is not permissive (ADR 0003): such engines run out of process
+(``subprocess_adapter``) and only when a profile names them in ``plugins.allow``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Generic, Literal, Protocol, TypeVar
+
+from ..contract import ERROR_KINDS, RushesError
+from ..util import fhash, log
+
+if TYPE_CHECKING:
+    from ..pipeline import Ctx
+
+Req = TypeVar("Req")
+Res = TypeVar("Res")
+
+# SPDX ids a core (in-process) engine may carry: code and weights both (ADR 0003).
+PERMISSIVE: frozenset[str] = frozenset(
+    {
+        "MIT",
+        "MIT-0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "0BSD",
+        "Apache-2.0",
+        "ISC",
+        "Unlicense",
+        "CC0-1.0",
+        "HPND",
+        "OFL-1.1",
+        "Zlib",
+        "PSF-2.0",
+    }
+)
+
+ENGINE_ERROR_KINDS: frozenset[str] = frozenset({"unavailable", "oom", "bad_input", "failed", "protocol"})
+FALLBACK_KINDS = ("unavailable", "oom")  # these try the next backend; the others fail the stage
+
+
+def is_permissive(licence: str) -> bool:
+    """An SPDX expression is permissive if every AND term has a permissive OR choice."""
+    terms = [t.strip(" ()") for t in licence.split(" AND ")]
+    return bool(licence.strip()) and all(any(o.strip(" ()") in PERMISSIVE for o in t.split(" OR ")) for t in terms)
+
+
+class EngineError(RushesError):
+    """An engine failure. ``kind`` is an engine kind; ``as_dict()`` reports the envelope kind.
+
+    unavailable -> engine_unavailable; everything else -> stage_failed (``envelope_kind`` overrides).
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        *,
+        fix: str = "",
+        stage: str | None = None,
+        file: str | None = None,
+        envelope_kind: str | None = None,
+    ):
+        if kind not in ENGINE_ERROR_KINDS:
+            raise ValueError(f"unknown engine error kind {kind!r}; known: {', '.join(sorted(ENGINE_ERROR_KINDS))}")
+        env = envelope_kind or ("engine_unavailable" if kind == "unavailable" else "stage_failed")
+        if env not in ERROR_KINDS:
+            raise ValueError(f"unknown error kind {env!r}")
+        Exception.__init__(self, message)
+        self.kind = kind
+        self.envelope_kind = env
+        self.message = message
+        self.fix = fix
+        self.stage = stage
+        self.file = file
+
+    def as_dict(self) -> dict[str, Any]:
+        return {**super().as_dict(), "kind": self.envelope_kind}
+
+
+@dataclass(frozen=True)
+class Manifest:
+    id: str
+    family: str
+    version: str
+    licence: str
+    isolation: Literal["inproc", "subprocess"]
+    backends: tuple[str, ...]
+    params_schema: dict
+    weights: tuple[str, ...] = ()
+    unit: Literal["whole", "range"] = "whole"
+    overlap_s: float = 0.0
+    mem_gb: float = 1.0
+
+    def param_defaults(self) -> dict[str, Any]:
+        props = (self.params_schema or {}).get("properties") or {}
+        return {k: v["default"] for k, v in props.items() if isinstance(v, dict) and "default" in v}
+
+
+@dataclass
+class EngineCtx:
+    backend: str
+    scratch: Path
+    params: dict
+    log: Callable[[str], None]
+
+
+class Engine(Protocol):
+    @property
+    def manifest(self) -> Manifest: ...
+
+    def probe(self, backend: str) -> bool: ...  # cheap, never raises
+
+    def run(self, req: Any, ctx: EngineCtx) -> Any: ...  # raises EngineError
+
+
+class FnEngine:
+    """An in-process engine built by ``Port.engine``; calling it calls the function."""
+
+    def __init__(self, manifest: Manifest, fn: Callable[[Any, EngineCtx], Any]):
+        self.manifest = manifest
+        self.fn = fn
+        self._probe: Callable[[str], bool] | None = None
+
+    def prober(self, fn: Callable[[str], bool]) -> Callable[[str], bool]:
+        """Decorator: a live backend check (e.g. a one-tensor inference). Without one, every listed backend passes."""
+        self._probe = fn
+        return fn
+
+    def probe(self, backend: str) -> bool:
+        if backend not in self.manifest.backends:
+            return False
+        try:
+            return bool(self._probe(backend)) if self._probe else True
+        except Exception:  # noqa: BLE001 - a probe never raises
+            return False
+
+    def run(self, req: Any, ctx: EngineCtx) -> Any:
+        try:
+            return self.fn(req, ctx)
+        except MemoryError as e:
+            raise EngineError("oom", f"{self.manifest.id} ran out of memory on {ctx.backend}") from e
+
+    def __call__(self, req: Any, ctx: EngineCtx) -> Any:
+        return self.fn(req, ctx)
+
+
+PORTS: dict[str, Port] = {}
+
+
+class Port(Generic[Req, Res]):
+    """The engines of one stage family. ``core`` ports feed the committed profile schema; test ports do not."""
+
+    def __init__(self, family: str, *, core: bool = True):
+        self.family = family
+        self.core = core
+        self._engines: dict[str, Engine] = {}
+        PORTS[family] = self
+
+    def engine(
+        self,
+        id: str,  # noqa: A002 - the manifest field is called id
+        *,
+        licence: str,
+        backends: tuple[str, ...],
+        params: dict,
+        unit: str = "whole",
+        overlap_s: float = 0.0,
+        weights: tuple[str, ...] = (),
+        mem_gb: float = 1.0,
+    ) -> Callable:
+        """Decorator for an in-process engine; ``params`` maps parameter name -> JSON Schema."""
+
+        if unit not in ("whole", "range"):
+            raise EngineError("failed", f"{id}: unit must be whole or range, not {unit!r}")
+
+        def deco(fn: Callable[[Any, EngineCtx], Any]) -> FnEngine:
+            m = Manifest(
+                id=id,
+                family=self.family,
+                version=_source_version(fn),
+                licence=licence,
+                isolation="inproc",
+                backends=tuple(backends),
+                params_schema={"type": "object", "additionalProperties": False, "properties": dict(params)},
+                weights=tuple(weights),
+                unit="range" if unit == "range" else "whole",
+                overlap_s=overlap_s,
+                mem_gb=mem_gb,
+            )
+            eng = FnEngine(m, fn)
+            self.register(eng)
+            return eng
+
+        return deco
+
+    def register(self, engine: Engine) -> None:
+        m = engine.manifest
+        if m.isolation == "inproc" and not is_permissive(m.licence):
+            raise EngineError(
+                "failed",
+                f"{m.id}: licence {m.licence} is not permissive, so it cannot run in process; ship it as a subprocess plugin",
+                fix="package the engine as a rushes-engine-* executable (see the subprocess protocol) and opt in via plugins.allow",
+            )
+        if m.family != self.family or not m.id.startswith(self.family + "/"):
+            raise EngineError(
+                "failed", f"{m.id}: family {m.family!r} does not match port {self.family!r} (ids are <family>/<name>)"
+            )
+        self._engines[m.id] = engine
+
+    def engines(self) -> dict[str, Engine]:
+        return dict(self._engines)
+
+    def params_schema(self) -> dict:
+        """Every engine's params merged: what the profile may set under ``<family>.params``."""
+        props: dict[str, Any] = {}
+        for eng in self._engines.values():
+            for k, v in ((eng.manifest.params_schema or {}).get("properties") or {}).items():
+                if k in props and props[k] != v:
+                    alts = props[k]["anyOf"] if "anyOf" in props[k] else [props[k]]
+                    props[k] = {"anyOf": alts + ([v] if v not in alts else [])}
+                else:
+                    props[k] = v
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "description": f"Engine parameters for the {self.family} family; each engine reads the keys it declares.",
+            "properties": props,
+        }
+
+
+def port(family: str) -> Port:
+    """The port for a family, created (as a non-core port) for plugin families Rushes does not ship."""
+    return PORTS.get(family) or Port(family, core=False)
+
+
+def _source_version(fn: Callable) -> str:
+    try:
+        src = inspect.getsource(fn)
+    except (OSError, TypeError):
+        return "0"
+    return hashlib.sha256(src.encode()).hexdigest()[:12]
+
+
+def backend_class(backend: str) -> str:
+    """Hardware never changes a result's meaning, but GPU and CPU kernels may differ numerically (ADR 0011)."""
+    return "cpu" if backend == "cpu" else "gpu"
+
+
+@dataclass
+class BoundEngine:
+    """An engine with its backend chosen: ``backends`` is the probed list, best first, CPU last."""
+
+    engine: Engine
+    backends: tuple[str, ...]
+    backend: str = ""
+    manifest: Manifest = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.manifest = self.engine.manifest
+        self.backend = self.backend or self.backends[0]
+
+    def fingerprint(self) -> str:
+        m = self.manifest
+        weights = [fhash([w]) if Path(w).exists() else w for w in m.weights]
+        blob = {"id": m.id, "version": m.version, "weights": weights, "backend": backend_class(self.backend)}
+        return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
+
+    def run(self, req: Any, ctx: Ctx) -> Any:
+        """Run on the current backend; on unavailable/oom move to the next probed backend and record it."""
+        m = self.manifest
+        key = ctx.stage or m.family
+        rec = ctx.state.setdefault("stages", {}).setdefault(key, {})
+        rec.update(engine=m.id, licence=m.licence, isolation=m.isolation)
+        fallbacks = rec.setdefault("fallbacks", [])
+        params = {**m.param_defaults(), **ctx.profile.section(f"{m.family}.params")}
+        root = ctx.work / "scratch"
+        root.mkdir(parents=True, exist_ok=True)
+        i = self.backends.index(self.backend)
+        while True:
+            b = self.backends[i]
+            scratch = Path(tempfile.mkdtemp(prefix=m.id.replace("/", "-") + "-", dir=root))
+            ectx = EngineCtx(backend=b, scratch=scratch, params=params, log=lambda s, _id=m.id: log(f"{_id}: {s}"))
+            try:
+                res = self.engine.run(req, ectx)
+            except EngineError as e:
+                if e.kind in FALLBACK_KINDS and i + 1 < len(self.backends):
+                    nxt = self.backends[i + 1]
+                    fallbacks.append({"from": b, "to": nxt, "kind": e.kind})
+                    log(f"{m.id}: {e.kind} on {b} ({e.message}); retrying on {nxt}")
+                    i += 1
+                    self.backend = nxt
+                    continue
+                e.stage = e.stage or ctx.stage
+                raise
+            rec["backend"] = b
+            return res

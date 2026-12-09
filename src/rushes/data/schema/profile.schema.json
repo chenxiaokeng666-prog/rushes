@@ -87,6 +87,19 @@
     }
    }
   },
+  "plugins": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "allow": {
+     "type": "array",
+     "description": "Plugin engine ids allowed to run (out of process), e.g. [\"matte/matanyone2\"]. Plugins carry their own licence, often non-commercial; each one used is recorded in the run. Empty = core engines only.",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
   "ingest": {
    "type": "object",
    "additionalProperties": false,

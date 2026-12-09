@@ -13,6 +13,9 @@ accel = "auto"
 codec = "h264"
 quality = 20
 
+[plugins]
+allow = []
+
 [ingest]
 main = ""
 cam = ""

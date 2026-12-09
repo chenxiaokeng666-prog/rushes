@@ -30,6 +30,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `codec` | string | `h264`, `hevc`, `av1` | Delivery video codec for the master. |
 | `quality` | integer | 0..51 | Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage. |
 
+## [plugins]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `allow` | array |  | Plugin engine ids allowed to run (out of process), e.g. ["matte/matanyone2"]. Plugins carry their own licence, often non-commercial; each one used is recorded in the run. Empty = core engines only. |
+
 ## [ingest]
 
 | Key | Type | Allowed | What it does |

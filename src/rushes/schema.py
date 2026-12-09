@@ -7,9 +7,12 @@ Defaults live in the built-in `base` profile (data/profiles/base.toml); a test k
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .hardware import ACCELS
+
+if TYPE_CHECKING:
+    from .engines import Port
 
 S, I, F, B, L, D = "string", "integer", "number", "boolean", "array", "object"
 
@@ -29,6 +32,14 @@ SPEC: dict[str, dict[str, tuple]] = {
             I,
             "Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage.",
             {"minimum": 0, "maximum": 51},
+        ),
+    },
+    "plugins": {
+        "allow": (
+            L,
+            'Plugin engine ids allowed to run (out of process), e.g. ["matte/matanyone2"]. Plugins carry their own licence, '
+            "often non-commercial; each one used is recorded in the run. Empty = core engines only.",
+            {"items": {"type": S}},
         ),
     },
     "ingest": {
@@ -286,10 +297,29 @@ def _prop(t: tuple) -> dict[str, Any]:
     return {"type": typ, "description": desc, **extra}
 
 
-def json_schema() -> dict[str, Any]:
+def _ports(ports: list[Port] | None) -> list[Port]:
+    if ports is not None:
+        return ports
+    from .engines import builtin_ports  # noqa: PLC0415
+
+    return builtin_ports()
+
+
+def _engine_key(family: str) -> dict[str, Any]:
+    return {"type": S, "description": f"{family} engine id, or auto (the first allowed engine whose backend probe passes)."}
+
+
+def json_schema(ports: list[Port] | None = None) -> dict[str, Any]:
+    """The profile JSON Schema; each engine port adds ``<family>.engine`` and ``<family>.params.*`` (core ports by default)."""
     props: dict[str, Any] = {k: _prop(v) for k, v in TOP.items()}
     for sec, keys in SPEC.items():
         props[sec] = {"type": "object", "additionalProperties": False, "properties": {k: _prop(v) for k, v in keys.items()}}
+    for port in _ports(ports):
+        sec = props.setdefault(port.family, {"type": "object", "additionalProperties": False, "properties": {}})
+        sec["properties"].setdefault("engine", _engine_key(port.family))
+        params = port.params_schema()
+        if params["properties"]:
+            sec["properties"]["params"] = params
     props["brand_values"] = {
         "type": "object",
         "additionalProperties": False,
@@ -306,7 +336,7 @@ def json_schema() -> dict[str, Any]:
     }
 
 
-def reference_markdown() -> str:
+def reference_markdown(ports: list[Port] | None = None) -> str:
     lines = [
         "# Profile reference",
         "",
@@ -329,6 +359,13 @@ def reference_markdown() -> str:
                 f"{extra.get('minimum', '')}..{extra.get('maximum', '')}" if "minimum" in extra or "maximum" in extra else ""
             )
             lines.append(f"| `{k}` | {t} | {allowed} | {d.replace('|', '/')} |")
+    for port in _ports(ports):
+        params = port.params_schema()["properties"]
+        if not params:
+            continue
+        lines += ["", f"## [{port.family}.params]", "", "| Key | Type | What it does |", "|---|---|---|"]
+        for k, v in params.items():
+            lines.append(f"| `{k}` | {v.get('type', 'any')} | {v.get('description', '').replace('|', '/')} |")
     lines += ["", "## brand.toml `[brand]`", "", "| Key | Type | What it does |", "|---|---|---|"]
     for k, (t, d, _) in BRAND.items():
         lines.append(f"| `{k}` | {t} | {d} |")

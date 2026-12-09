@@ -22,11 +22,14 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from .contract import RushesError
 from .profiles import Profile
 from .util import fhash, jload, jsave, log, now, vhash
+
+if TYPE_CHECKING:
+    from .engines import Engines
 
 STAGE_NAMES = [
     "ingest",
@@ -127,6 +130,15 @@ class Ctx:
     profile: Profile
     _caps: dict | None = None
     notes: list[str] = field(default_factory=list)
+    state: dict = field(default_factory=lambda: {"stages": {}})  # this run's in-memory records, merged into state.json
+    stage: str | None = None  # the stage running now
+
+    @property
+    def engines(self) -> "Engines":
+        """``ctx.engines.select(family)``: profile picks the engine, licence gate applies, hardware picks the backend."""
+        from .engines import Engines  # noqa: PLC0415
+
+        return Engines(self)
 
     @property
     def work(self) -> Path:
@@ -225,16 +237,22 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     mark(ctx, st.name, "running")
     t = time.time()
     log(f"{st.name}: start")
+    ctx.stage = st.name
+    ctx.state.setdefault("stages", {}).pop(st.name, None)
     try:
         st.fn(ctx)
         ok, err, info = True, None, {}
-    except StageFailed as e:
-        ok, err, info = False, str(e), {"kind": e.kind, "fix": e.fix}
+    except RushesError as e:  # StageFailed, EngineError, licence_blocked, ...
+        ok, err, info = False, str(e), {"kind": e.as_dict()["kind"], "fix": e.fix}
     except Exception as e:  # noqa: BLE001
         ok, err, info = False, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=6)}", {"kind": "internal", "fix": ""}
+    finally:
+        ctx.stage = None
     secs = round(time.time() - t, 1)
+    info = {**ctx.state["stages"].get(st.name, {}), **info}  # engine, backend, fallbacks recorded by ctx.engines
     if ok:
-        mark(ctx, st.name, "done", key=cache_key(ctx, st), secs=secs)  # post-run: a stage may rewrite an input (scan -> edl)
+        # post-run key: a stage may rewrite an input (scan -> edl)
+        mark(ctx, st.name, "done", key=cache_key(ctx, st), secs=secs, **info)
         log(f"{st.name}: done in {secs}s")
     else:
         mark(ctx, st.name, "failed", key=None, secs=secs, error=(err or "")[:2000], **info)
