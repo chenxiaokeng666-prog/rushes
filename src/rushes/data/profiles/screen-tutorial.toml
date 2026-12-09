@@ -16,6 +16,9 @@ pip_corner = "bottom-right"
 pip_size = 0.2
 fit = "pad"                # never crop UI
 
+[camoverlay]
+enabled = true             # the camera in the calmer bottom corner (replaces the pip layout when a face is found)
+
 [captions]
 size = 0.04
 position = 0.94

@@ -15,6 +15,7 @@ family function there, or, for a picture-layer stage with its own ``<stage>_gate
   ``info.redactions``, masked), caption lint, content lint on the captions.
 - ``picture_layer_gates``: each picture stage's own gate function on its artifact when that stage ran (matte, skin,
   bokeh); never re-implemented here.
+- ``notice_family``: notices a stage reports (camoverlay), listed under ``notices``, never a failure.
 - ``overlay_gates``: no overlay over a burned caption, no two overlays over each other at the same time, every overlay
   inside the frame's safe zone (``qa.overlay_margin``, plus the UI bands of vertical platforms).
 - ``vmaf_gates``: VMAF of the master against the mezzanine, only when ffmpeg has libvmaf; otherwise recorded as not
@@ -62,6 +63,7 @@ class QARun:
     probe: dict
     gates: Gates = field(default_factory=dict)
     info: dict = field(default_factory=dict)
+    notices: list[str] = field(default_factory=list)  # reported in qa.json ``notices``, never a failure
     _arts: dict = field(default_factory=dict)
 
     def art(self, rel: str, name: str, default: Any = None) -> Any:
@@ -275,6 +277,23 @@ def picture_layer_family(r: QARun) -> None:
     r.info.update(info)
 
 
+# ------------------------------------------------------------------------------------------------ notices
+
+# Stages that report notices (never failures) from their artifact: ``<module>.<fn>(doc) -> list[str]``.
+NOTICE_SOURCES: list[StageGates] = [StageGates("camoverlay", "rushes.stages.camoverlay", "notices")]
+
+
+def notice_family(r: QARun) -> None:
+    for e in NOTICE_SOURCES:
+        f = r.ctx.w(f"{e.artifact}.json")
+        if not f.exists():
+            continue
+        fn = getattr(importlib.import_module(e.module), e.fn)
+        r.notices += fn(read_artifact(f, e.artifact), *e.args(r.Q))
+    for n in r.notices:
+        log(f"qa: notice: {n}")
+
+
 # ------------------------------------------------------------------------------------------------ overlays
 
 Box = tuple[float, float, float, float]
@@ -451,6 +470,7 @@ GATE_FAMILIES: list[Callable[[QARun], None]] = [
     picture_detector_gates,
     edit_gates,
     picture_layer_family,
+    notice_family,
     overlay_family,
     vmaf_family,
 ]
@@ -560,7 +580,7 @@ def _stage_extras(r: QARun) -> dict[str, list[dict]]:
 
 def _idle_stages(r: QARun) -> set[str]:
     """Stages that ran but did nothing: their artifact gives a reason and lists no piece or cue (disabled)."""
-    names = [e.artifact for e in PICTURE_LAYER_GATES] + ["graphics"]
+    names = [e.artifact for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)] + ["graphics"]
     idle = set()
     for n in names:
         p = r.ctx.w(f"{n}.json")
@@ -617,7 +637,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
     fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json"]
-    fixed += [f"work/{e.artifact}.json" for e in PICTURE_LAYER_GATES]
+    fixed += [f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)]
     return [ctx.outdir / f for f in fixed] + overlays_mod.files(ctx)
 
 
@@ -647,6 +667,8 @@ def qa(ctx: Ctx) -> None:
     if Q["contact_sheet"]:
         contact_sheet(str(F), str(ctx.o("contact.jpg")), r.duration)
     res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": str(F), **_engines(r)}
+    if r.notices:
+        res["notices"] = r.notices
     write_artifact(ctx.o("qa.json"), "qa", res)
     if not failed and not ctx.p("render.keep_mezzanine", False):  # ADR 0006: the mezzanine goes once the master passed
         for d in (MEZZ_DIR, "render"):

@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.camoverlay/1",
+  "title": "Camera overlay (work/camoverlay.json)",
+  "description": "What the camoverlay stage drew. pieces (key: the EDL piece index, 4 digits): drawn (style, fallback reason when the cut-out had no matte) or skipped with a reason. groups: sentence groups in output time with their corner scores and the corner chosen (right, left or hidden). overlays: one alpha clip per span, as registered in work/overlays/camoverlay.json.",
+  "type": "object",
+  "required": [
+    "schema",
+    "reason",
+    "style",
+    "rush",
+    "role",
+    "framing",
+    "pieces",
+    "groups",
+    "overlays"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.camoverlay/1"
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why nothing was drawn (disabled, no pieces); null when the stage ran."
+    },
+    "style": {
+      "enum": [
+        "rounded",
+        "circle",
+        "cutout",
+        null
+      ],
+      "description": "camoverlay.style."
+    },
+    "rush": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The camera rush (file name)."
+    },
+    "role": {
+      "enum": [
+        "main",
+        "cam",
+        null
+      ],
+      "description": "Its ingest role: cam when the take has a camera file, else main."
+    },
+    "face_track": {
+      "type": "boolean",
+      "description": "Whether the framing came from a face track (false: the whole picture)."
+    },
+    "framing": {
+      "type": "object",
+      "description": "Static crop [x, y, w, h] in camera pixels per style used.",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        },
+        "minItems": 4,
+        "maxItems": 4
+      }
+    },
+    "pieces": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "frames"
+        ],
+        "properties": {
+          "frames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "string"
+          },
+          "style": {
+            "enum": [
+              "rounded",
+              "circle",
+              "cutout"
+            ]
+          },
+          "fallback": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "t0",
+          "t1",
+          "pieces",
+          "corner",
+          "style",
+          "scores"
+        ],
+        "properties": {
+          "t0": {
+            "type": "number"
+          },
+          "t1": {
+            "type": "number"
+          },
+          "pieces": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "corner": {
+            "enum": [
+              "right",
+              "left",
+              "hidden"
+            ]
+          },
+          "style": {
+            "enum": [
+              "rounded",
+              "circle",
+              "cutout"
+            ]
+          },
+          "scores": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "overlays": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "out0",
+          "out1",
+          "corner",
+          "style",
+          "frames",
+          "clip",
+          "box_px",
+          "overlay_px"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "out0": {
+            "type": "number"
+          },
+          "out1": {
+            "type": "number"
+          },
+          "corner": {
+            "enum": [
+              "right",
+              "left"
+            ]
+          },
+          "style": {
+            "enum": [
+              "rounded",
+              "circle",
+              "cutout"
+            ]
+          },
+          "pieces": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "frames": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "clip": {
+            "type": "string"
+          },
+          "box_px": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "overlay_px": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    },
+    "warning": {
+      "type": "string",
+      "description": "Set when fewer than half the pieces show the camera (qa reports it as a notice)."
+    },
+    "score_error": {
+      "type": "string",
+      "description": "Why the screen could not be read for corner scoring (every corner then counts as calm)."
+    }
+  }
+}

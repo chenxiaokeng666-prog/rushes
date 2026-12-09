@@ -33,31 +33,44 @@ def test_picture_layer_calls_skin_gates_when_present(ctx_factory):
     assert not any(k.startswith("matte_") for k in g)  # no matte.json: no matte gates
 
 
-def test_picture_layer_calls_bokeh_gates_when_module_present(ctx_factory, monkeypatch):
-    from rushes.stages import qa
+def test_picture_layer_calls_bokeh_gates_when_present(ctx_factory, monkeypatch):
+    from rushes.stages import bokeh, qa
 
     calls = []
 
-    def bokeh_gates(doc):
+    def fake(doc):
         calls.append(doc)
         return {"bokeh_halo": False}, {"bokeh": {"failing": ["0000"]}}
 
-    monkeypatch.setitem(sys.modules, "rushes.stages.bokeh", types.SimpleNamespace(bokeh_gates=bokeh_gates))
+    monkeypatch.setattr(bokeh, "bokeh_gates", fake)
     ctx = ctx_factory(**QA_KEYS)
-    ctx.w("bokeh.json").write_text(json.dumps({"pieces": {"0000": {"halo": 9.0}}}))
+    write_artifact(ctx.w("bokeh.json"), "bokeh", {"rush": None, "reason": "bokeh.enabled = false", "pieces": {}})
     g, info = qa.picture_layer_gates(ctx, ctx.profile.section("qa"))
-    assert g == {"bokeh_halo": False} and calls and calls[0]["pieces"]["0000"]["halo"] == 9.0
+    assert g == {"bokeh_halo": False} and calls and calls[0]["reason"] == "bokeh.enabled = false"
     assert info["bokeh"]["failing"] == ["0000"]
+
+
+def test_picture_layer_registry_takes_a_new_stage_without_qa_changes(ctx_factory, monkeypatch):
+    from rushes.stages import qa
+
+    monkeypatch.setitem(
+        sys.modules, "rushes_fake_pic", types.SimpleNamespace(pic_gates=lambda doc, lim: ({"pic": doc["v"] < lim}, {}))
+    )
+    monkeypatch.setattr(qa, "PICTURE_LAYER_GATES", [qa.StageGates("fakepic", "rushes_fake_pic", "pic_gates", lambda Q: (1.0,))])
+    ctx = ctx_factory(**QA_KEYS)
+    ctx.w("fakepic.json").write_text(json.dumps({"v": 2.0}))
+    assert qa.picture_layer_gates(ctx, ctx.profile.section("qa"))[0] == {"pic": False}
 
 
 def test_picture_layer_without_its_stage_module_records_a_reason(ctx_factory, monkeypatch):
     from rushes.stages import qa
 
-    monkeypatch.setitem(sys.modules, "rushes.stages.bokeh", None)  # import raises ImportError
+    monkeypatch.setitem(sys.modules, "rushes_fake_pic", None)  # import raises ImportError
+    monkeypatch.setattr(qa, "PICTURE_LAYER_GATES", [qa.StageGates("fakepic", "rushes_fake_pic", "pic_gates")])
     ctx = ctx_factory(**QA_KEYS)
-    ctx.w("bokeh.json").write_text(json.dumps({"pieces": {}}))
+    ctx.w("fakepic.json").write_text(json.dumps({"pieces": {}}))
     g, info = qa.picture_layer_gates(ctx, ctx.profile.section("qa"))
-    assert g == {} and "not checked" in info["picture_gates"]["bokeh"]
+    assert g == {} and "not checked" in info["picture_gates"]["fakepic"]
 
 
 # ------------------------------------------------------------------------------------------------ overlays
@@ -181,6 +194,13 @@ def test_qa_lists_plugins_and_licences():
                 ],
             },
             "skin": {"status": "skipped"},
+            "bokeh": {
+                "status": "done",
+                "engines": [
+                    {"family": "depth", "engine": "depth/vda-small", "licence": "Apache-2.0", "isolation": "inproc",
+                     "backend": "remote:cuda", "version": "2"},
+                ],
+            },
         }
     }  # fmt: skip
     tools = {"ingest": "ffmpeg", "transcribe": "ffmpeg", "matte": "ffmpeg", "skin": "ffmpeg"}
@@ -193,6 +213,7 @@ def test_qa_lists_plugins_and_licences():
     assert by[("ingest", "ffmpeg")]["version"] == "ffmpeg version 7.1.6" and "LGPL" in by[("ingest", "ffmpeg")]["licence"]
     assert by[("transcribe", "faster-whisper")]["licence"].startswith("MIT")  # licence from the component registry
     assert not any(e["stage"] == "skin" for e in eng)  # only stages that ran
+    assert by[("bokeh", "depth/vda-small")]["family"] == "depth" and by[("bokeh", "depth/vda-small")]["backend"] == "remote:cuda"
     plugins = block["plugins"]
     assert [p["engine"] for p in plugins] == ["matte/rvm"]
     assert plugins[0]["licence"] == "GPL-3.0-only" and "plugins.allow" in plugins[0]["terms"]

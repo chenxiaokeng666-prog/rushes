@@ -18,7 +18,7 @@ from __future__ import annotations
 import numpy as np
 from scipy import ndimage as ndi
 
-__all__ = ["BAND_PX_AT_1080P", "MIN_STEP", "halo_score"]
+__all__ = ["BAND_PX_AT_1080P", "MIN_STEP", "halo_deviations", "halo_score"]
 
 BAND_PX_AT_1080P = 4  # half width of the edge band at 1920 px wide
 MIN_STEP = 0.05  # luma steps below this (on 0..1) are noise, not an edge
@@ -34,6 +34,14 @@ def _local_mean(luma: np.ndarray, mask: np.ndarray, size: int) -> tuple[np.ndarr
 
 def halo_score(alpha: np.ndarray, luma: np.ndarray, min_step: float = MIN_STEP) -> float | None:
     """The halo score of one frame (see the module docstring); ``None`` when there is nothing to measure."""
+    dev = halo_deviations(alpha, luma, min_step)
+    return None if dev is None else float(dev.mean())
+
+
+def halo_deviations(alpha: np.ndarray, luma: np.ndarray, min_step: float = MIN_STEP) -> np.ndarray | None:
+    """The per-pixel deviations ``min(1, |Y - expect| / step)`` the halo score averages (1-D, band pixels with both
+    references and a visible step); ``None`` when there is nothing to measure. Its high percentiles catch a short,
+    strong rim that the mean dilutes."""
     alpha = np.asarray(alpha, np.float32)
     luma = np.asarray(luma, np.float32)
     on = alpha >= 0.5
@@ -50,5 +58,4 @@ def halo_score(alpha: np.ndarray, luma: np.ndarray, min_step: float = MIN_STEP) 
     if not ok.any():
         return None
     expect = alpha * yi + (1.0 - alpha) * yo
-    dev = np.minimum(1.0, np.abs(luma - expect)[ok] / step[ok])
-    return float(dev.mean())
+    return np.minimum(1.0, np.abs(luma - expect)[ok] / step[ok])

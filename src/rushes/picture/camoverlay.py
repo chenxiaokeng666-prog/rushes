@@ -1,0 +1,545 @@
+"""Camera overlay: framing, corner choice, timeline states and the three styles (DESIGN 10.9, property 12).
+
+Pure functions the ``camoverlay`` stage strings together; no profile or run folder access here.
+
+- **Framing** is a static crop of the camera round the median face box of the analyze track (a camera framing, not a
+  tracker, so it never wobbles), sized relative to the face: the face fills ``face_share`` (profile key) of a 16:9
+  rounded frame, ``CIRCLE_FACE_SHARE`` of a circle; the cut-out takes a wide crop from above the head to the frame bottom.
+- **Corners**: pieces are joined into sentence groups (a new group starts where a piece shares no sentence with the one
+  before), and the corner choice is made per group only, so the overlay never moves mid-sentence. Each group's two
+  bottom corners get a score (edge density plus 4 x frame difference of the screen under the overlay); the overlay
+  moves to the other corner when its own is busier than ``busy`` and the other is calmer than ``calm_ratio`` of it, at
+  least ``min_dwell`` seconds after it was last placed, and it ducks out for a group where both corners are busier than
+  ``hide_busy``.
+- **Spans**: consecutive groups on one corner in one style are one overlay clip; each span pops in and out over
+  ``morph_s`` (box styles scale 92 -> 100 % and fade, the cut-out rises from and sinks below the bottom edge). The
+  full-frame face morph needs face pieces in the edit, which arrive with multicam.
+- **Styles**: ``rounded`` (analytic anti-aliased rounded rectangle, a faint inset ring, two-layer soft shadow),
+  ``circle`` (same, as a circle) and ``cutout`` (the matte stage's alpha; no ring). The camera picture is only cropped
+  and scaled, never generated or altered (ADR 0010).
+"""
+
+from __future__ import annotations
+
+import math
+import subprocess
+from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
+
+import numpy as np
+
+STYLES = ("rounded", "circle", "cutout")
+SIDES = ("right", "left")
+DEFAULT_SIDE = "right"
+
+# Framing, relative to the median face box (so it fits any person, camera and distance).
+ROUNDED_ASPECT = 16 / 9
+DEFAULT_FACE_SHARE = 0.50  # face height / crop height in the rounded frame (profile key camoverlay.face_share)
+ROUNDED_FACE_Y = 0.45  # the face centre sits this far down the rounded crop
+CIRCLE_FACE_SHARE = 0.42
+CIRCLE_SIZE = 0.7  # circle diameter / rounded width: about the rounded overlay's area, not ~1.8x it
+CIRCLE_FACE_Y = 0.46
+CUTOUT_WIDTH = 5.2  # crop width in face widths: the shoulders curve away inside the crop (no straight side cut)
+CUTOUT_HEAD = 1.15  # head room above the face centre, in face heights
+CUTOUT_MAX_H = 0.5  # the cut-out stands at most half the frame tall
+
+# Look, at 1080p (scaled with the frame width).
+RADIUS = 0.045  # rounded corner radius, share of the overlay width
+RING_PX = 1.5  # inset ring width (the border gate allows 2 px)
+RING_ALPHA = 0.22  # white ring opacity
+SHADOW = 0.35  # shadow opacity
+SHADOW_PAD = 60  # px of room round the overlay for its shadow (part of the registered box)
+POP_SCALE = 0.92  # box styles pop in from 92 % of their size
+
+# Corner scoring: a gradient step above this (0..1 of full scale) is an edge pixel.
+EDGE_STEP = 0.16
+DIFF_WEIGHT = 4.0
+SCORE_TRIM = 0.15  # s trimmed off both ends of a group before scoring (the cut's own change is not activity)
+
+
+# ------------------------------------------------------------------------------------------------- framing
+def _median_face(face_track: dict) -> tuple[float, float, float, float] | None:
+    boxes = [s["box"] for s in face_track.get("faces") or [] if s.get("box")]
+    if not boxes:
+        return None
+    a = np.asarray(boxes, float)
+    x, y, w, h = (float(v) for v in np.median(a, axis=0))
+    return x + w / 2, y + h / 2, w, h
+
+
+def _fit(cx: float, top: float, w: float, h: float, src_w: int, src_h: int) -> tuple[int, int, int, int]:
+    """A w x h crop with its centre column at ``cx`` and its top at ``top``, scaled down (aspect kept) to fit the frame
+    and moved inside it. Even sizes."""
+    s = min(1.0, src_w / w, src_h / h)
+    w, h = w * s, h * s
+    wi, hi = max(2, int(w) // 2 * 2), max(2, int(h) // 2 * 2)
+    x = int(round(min(max(0.0, cx - wi / 2), src_w - wi)))
+    y = int(round(min(max(0.0, top), src_h - hi)))
+    return x, y, wi, hi
+
+
+def framing(
+    face_track: dict, style: str, src_w: int, src_h: int, face_share: float = DEFAULT_FACE_SHARE
+) -> tuple[int, int, int, int]:
+    """Static crop ``(x, y, w, h)`` in camera pixels round the median face box of an analyze rush record
+    (``{"faces": [{"t", "box": [x, y, w, h] (0..1) | None}]}``). Without any face box: the whole picture for
+    ``rounded`` and ``cutout``, a centred square for ``circle``. ``face_share``: face height / crop height of the
+    rounded frame."""
+    if style not in STYLES:
+        raise ValueError(f"unknown camera overlay style {style!r} (known: {', '.join(STYLES)})")
+    face = _median_face(face_track)
+    if face is None:
+        if style == "circle":
+            s = min(src_w, src_h) // 2 * 2
+            return (src_w - s) // 2, (src_h - s) // 2, s, s
+        return 0, 0, src_w, src_h
+    fx, fy, fw, fh = face[0] * src_w, face[1] * src_h, face[2] * src_w, face[3] * src_h
+    if style == "cutout":
+        top = max(0.0, fy - CUTOUT_HEAD * fh)
+        w = min(float(src_w), CUTOUT_WIDTH * fw)
+        x, _, wi, _ = _fit(fx, 0, w, 2, src_w, src_h)
+        y = int(round(top))
+        return x, y, wi, src_h - y
+    if style == "circle":
+        s = fh / CIRCLE_FACE_SHARE
+        return _fit(fx, fy - CIRCLE_FACE_Y * s, s, s, src_w, src_h)
+    h = fh / max(0.05, float(face_share))
+    return _fit(fx, fy - ROUNDED_FACE_Y * h, h * ROUNDED_ASPECT, h, src_w, src_h)
+
+
+# ------------------------------------------------------------------------------------------------- geometry (output px)
+def _even(v: float) -> int:
+    return max(2, int(round(v / 2)) * 2)
+
+
+def corner_size(style: str, crop: Sequence[float], size: float, W: int, H: int) -> tuple[int, int]:
+    """Overlay size on the output: ``size`` of the frame width, the crop's aspect; a circle is ``CIRCLE_SIZE`` x that
+    across (about the same area as the rounded frame). Even."""
+    if style == "circle":
+        d = _even(CIRCLE_SIZE * size * W)
+        return d, d
+    w = _even(size * W)
+    h = _even(w * float(crop[3]) / float(crop[2]))
+    if style == "cutout" and h > CUTOUT_MAX_H * H:
+        h = _even(CUTOUT_MAX_H * H)
+        w = _even(h * float(crop[2]) / float(crop[3]))
+    return w, h
+
+
+def corner_xy(style: str, side: str, w: int, h: int, margin: float, W: int, H: int) -> tuple[int, int]:
+    """Top-left of the overlay in a bottom corner, ``margin`` of the frame width from the edges; the cut-out stands on
+    the bottom edge."""
+    m = int(round(margin * W))
+    x = W - m - w if side == "right" else m
+    y = H - h if style == "cutout" else H - m - h
+    return x, y
+
+
+def shadow_pad(W: int) -> int:
+    return int(round(SHADOW_PAD * W / 1920))
+
+
+def overlay_box(x: int, y: int, w: int, h: int, W: int, H: int) -> tuple[int, int, int, int]:
+    """The registered box in pixels: the overlay plus room for its shadow, inside the frame, even sizes."""
+    p = shadow_pad(W)
+    x0, y0 = max(0, x - p), max(0, y - p)
+    x1, y1 = min(W, x + w + p), min(H, y + h + p)
+    bw, bh = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2
+    return x0, y0, bw, bh
+
+
+# ------------------------------------------------------------------------------------------------- groups and corners
+def sentence_groups(pieces: Sequence[dict]) -> list[dict]:
+    """Pieces (``{out0, out1, sids}``, back to back on the output) -> groups ``{t0, t1, pieces}``: a new group starts
+    where a piece shares no sentence with the one before (a piece without sentences is a group of its own)."""
+    groups: list[dict] = []
+    for k, p in enumerate(pieces):
+        sids = set(p.get("sids") or [])
+        if groups and sids & set(pieces[groups[-1]["pieces"][-1]].get("sids") or []):
+            groups[-1]["t1"] = float(p["out1"])
+            groups[-1]["pieces"].append(k)
+        else:
+            groups.append({"t0": float(p["out0"]), "t1": float(p["out1"]), "pieces": [k]})
+    return groups
+
+
+def choose_corners(groups: list[dict], scores: dict[str, list[float]], cfg: dict) -> list[str]:
+    """Per sentence group: ``"right"``, ``"left"`` or ``"hidden"``.
+
+    Hidden when both corners score above ``hide_busy``. Otherwise the overlay stays where it is unless its corner
+    scores above ``busy`` and the other below ``calm_ratio`` of it; then the first shown group simply starts there (no
+    visible move), and a later group moves there only ``min_dwell`` seconds or more after the last placement. The
+    corner held while hidden is kept, so reappearing never skips the dwell."""
+    busy, calm = float(cfg["busy"]), float(cfg["calm_ratio"])
+    hide, dwell = float(cfg["hide_busy"]), float(cfg["min_dwell"])
+    side, placed = DEFAULT_SIDE, None  # placed: output time of the last placement (None before the first shown group)
+    out: list[str] = []
+    for i, g in enumerate(groups):
+        s = {sd: float(scores[sd][i]) for sd in SIDES}
+        if min(s.values()) > hide:
+            out.append("hidden")
+            continue
+        other = "left" if side == "right" else "right"
+        wants = s[side] > busy and s[other] < calm * s[side]
+        if placed is None:
+            side = other if wants else side
+            placed = float(g["t0"])
+        elif wants and float(g["t0"]) - placed >= dwell:
+            side, placed = other, float(g["t0"])
+        out.append(side)
+    return out
+
+
+def spans(groups: list[dict], corners: list[str], styles: list[str]) -> list[dict]:
+    """Consecutive shown groups on one corner in one style, back to back in output time (a skipped piece between two
+    groups ends the span) -> spans ``{t0, t1, corner, style, groups, enter, exit}`` (one overlay clip each). Every span pops in and out: the full-frame morph needs a face piece next to it, which v0.2
+    edits do not have."""
+    out: list[dict] = []
+    for i, (g, c, s) in enumerate(zip(groups, corners, styles)):
+        if c == "hidden":
+            continue
+        last = out[-1] if out else None
+        joined = last and last["groups"][-1] == i - 1 and abs(last["t1"] - float(g["t0"])) < 1e-6
+        if joined and last["corner"] == c and last["style"] == s:
+            last["t1"] = float(g["t1"])
+            last["groups"].append(i)
+        else:
+            out.append({"t0": float(g["t0"]), "t1": float(g["t1"]), "corner": c, "style": s, "groups": [i]})
+    for sp in out:
+        sp["enter"] = sp["exit"] = True
+    return out
+
+
+def _ease(x: float) -> float:
+    """Cubic ease in-out on 0..1."""
+    x = min(1.0, max(0.0, x))
+    return 4 * x**3 if x < 0.5 else 1 - (-2 * x + 2) ** 3 / 2
+
+
+def visibility(t: float, dur: float, enter: bool, exit_: bool, morph_s: float) -> float:
+    """0..1 at ``t`` seconds into a span of ``dur`` seconds: eased in over ``morph_s`` from its start and out over the
+    last ``morph_s`` (each at most a third of the span)."""
+    d = min(float(morph_s), dur / 3)
+    if d <= 0:
+        return 1.0
+    v = 1.0
+    if enter:
+        v = min(v, _ease(t / d))
+    if exit_:
+        v = min(v, _ease((dur - t) / d))
+    return v
+
+
+# ------------------------------------------------------------------------------------------------- corner scoring
+def frame_edges(gray: np.ndarray) -> np.ndarray:
+    """Edge pixels of a grey frame (uint8): the larger forward difference across or down above ``EDGE_STEP``."""
+    g = gray.astype(np.float32) / 255
+    dx = np.zeros_like(g)
+    dy = np.zeros_like(g)
+    dx[:, :-1] = np.abs(np.diff(g, axis=1))
+    dy[:-1, :] = np.abs(np.diff(g, axis=0))
+    return np.maximum(dx, dy) > EDGE_STEP
+
+
+def _slice(region: Sequence[float], shape: tuple[int, ...]) -> tuple[slice, slice]:
+    h, w = shape[:2]
+    x, y, rw, rh = region
+    x0, y0 = max(0, int(x * w)), max(0, int(y * h))
+    x1, y1 = min(w, int(math.ceil((x + rw) * w))), min(h, int(math.ceil((y + rh) * h)))
+    return slice(y0, max(y0, y1)), slice(x0, max(x0, x1))
+
+
+def frame_measures(prev: np.ndarray | None, gray: np.ndarray, regions: dict[str, Sequence[float]]) -> dict[str, tuple]:
+    """Per region of one grey frame: (edge density, mean absolute difference to ``prev`` or None), both 0..1."""
+    e = frame_edges(gray)
+    out = {}
+    for name, r in regions.items():
+        sl = _slice(r, gray.shape)
+        if e[sl].size == 0:
+            out[name] = (0.0, None if prev is None else 0.0)
+            continue
+        d = None
+        if prev is not None:
+            d = float(np.abs(gray[sl].astype(np.int16) - prev[sl].astype(np.int16)).mean() / 255)
+        out[name] = (float(e[sl].mean()), d)
+    return out
+
+
+def combine(measures: Iterable[dict[str, tuple]], names: Iterable[str]) -> dict[str, float]:
+    """Score per region over a group's frame measures: mean edge density + ``DIFF_WEIGHT`` x mean frame difference."""
+    ms = list(measures)
+    out = {}
+    for n in names:
+        ed = [m[n][0] for m in ms]
+        df = [m[n][1] for m in ms if m[n][1] is not None]
+        e = float(np.mean(ed)) if ed else 0.0
+        d = float(np.mean(df)) if df else 0.0
+        out[n] = round(e + DIFF_WEIGHT * d, 5)
+    return out
+
+
+def region_scores(frames: Iterable[np.ndarray], regions: dict[str, Sequence[float]]) -> dict[str, float]:
+    """Corner score per region (normalised ``(x, y, w, h)`` of the frame) over consecutive grey frames."""
+    prev, ms = None, []
+    for f in frames:
+        ms.append(frame_measures(prev, f, regions))
+        prev = f
+    return combine(ms, regions)
+
+
+# ------------------------------------------------------------------------------------------------- styles
+def _rrect(w: int, h: int, r: float, inset: float = 0.0) -> np.ndarray:
+    """Coverage 0..1 of a rounded rectangle filling w x h (corner radius ``r``), shrunk by ``inset`` px: an analytic
+    signed distance per pixel centre, anti-aliased over one pixel."""
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    xx += 0.5
+    yy += 0.5
+    hw, hh = w / 2 - inset, h / 2 - inset
+    r = max(0.0, min(r - inset, hw, hh))
+    qx = np.abs(xx - w / 2) - (hw - r)
+    qy = np.abs(yy - h / 2) - (hh - r)
+    d = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0) - r
+    return np.clip(0.5 - d, 0, 1).astype(np.float32)
+
+
+def _radius(style: str, w: int, h: int) -> float:
+    return min(w, h) / 2 if style == "circle" else RADIUS * w
+
+
+def shape_alpha(style: str, w: int, h: int, matte: np.ndarray | None = None) -> np.ndarray:
+    """The overlay's coverage at w x h: the rounded rectangle or circle, or for ``cutout`` the matte (body carried to
+    the bottom edge, so the person never floats)."""
+    if style == "cutout":
+        if matte is None:
+            raise ValueError("the cutout style needs the matte's alpha")
+        a = np.clip(np.asarray(matte, np.float32), 0, 1).copy()
+        band = max(2, h // 60)
+        a[-band:, :] = np.maximum(a[-band:, :], a[-band - 1, :])
+        return a
+    return _rrect(w, h, _radius(style, w, h))
+
+
+def ring_alpha(style: str, w: int, h: int, W: int) -> np.ndarray | None:
+    """The faint white inset ring of the box styles (``RING_PX`` at 1080p, scaled with the frame width); None for the
+    cut-out."""
+    if style == "cutout":
+        return None
+    px = RING_PX * W / 1920
+    r = _radius(style, w, h)
+    return ((_rrect(w, h, r) - _rrect(w, h, r, inset=px)) * RING_ALPHA).astype(np.float32)
+
+
+def _resize(a: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    from PIL import Image  # noqa: PLC0415
+
+    if (a.shape[1], a.shape[0]) == size:
+        return a
+    if a.ndim == 2:
+        return np.asarray(Image.fromarray(a.astype(np.float32), "F").resize(size, Image.BILINEAR), np.float32)
+    chans = [np.asarray(Image.fromarray(a[..., c].astype(np.float32), "F").resize(size, Image.BILINEAR)) for c in range(3)]
+    return np.stack(chans, -1).astype(np.float32)
+
+
+def _shadow(A: np.ndarray, W: int) -> np.ndarray:
+    """Two-layer soft shadow from a coverage map: a wide soft lift and a tight contact shadow, both offset downwards.
+    Blurred at half resolution (the blur dominates the cost; a soft shadow loses nothing)."""
+    from scipy.ndimage import gaussian_filter, shift  # noqa: PLC0415
+
+    S = W / 1920
+    h, w = A.shape
+    small = _resize(A, (max(1, w // 2), max(1, h // 2)))
+    wide = gaussian_filter(shift(small, (3 * S, 0), order=1), 11 * S, truncate=3.0) * SHADOW
+    tight = gaussian_filter(shift(small, (1 * S, 0), order=1), 2 * S, truncate=3.0) * SHADOW * 0.5
+    sh = 1 - (1 - np.clip(wide, 0, 1)) * (1 - np.clip(tight, 0, 1))
+    return _resize(sh.astype(np.float32), (w, h))
+
+
+class Styler:
+    """Renders one span's frames: an RGBA canvas (the registered box) with the overlay at ``at``. The box styles'
+    shape, ring and full-visibility shadow are made once."""
+
+    def __init__(
+        self, style: str, size: tuple[int, int], canvas: tuple[int, int], at: tuple[int, int], W: int, shadow: bool = True
+    ):
+        if style not in STYLES:
+            raise ValueError(f"unknown camera overlay style {style!r}")
+        self.style, self.size, self.canvas, self.at, self.W, self.shadow = style, size, canvas, at, W, shadow
+        w, h = size
+        self.shape = None if style == "cutout" else shape_alpha(style, w, h)
+        self.ring = ring_alpha(style, w, h, W)
+        self._full: tuple[np.ndarray, np.ndarray] | None = None  # (A, shadow) at vis 1, box styles
+
+    def frame(self, cam: np.ndarray, vis: float = 1.0, matte: np.ndarray | None = None) -> np.ndarray:
+        cw, ch = self.canvas
+        out = np.zeros((ch, cw, 4), np.uint8)
+        if vis <= 0.002:
+            return out
+        w, h = self.size
+        if cam.shape[:2] != (h, w):
+            raise ValueError(f"camera frame is {cam.shape[1]}x{cam.shape[0]}, the overlay is {w}x{h}")
+        img = cam.astype(np.float32)
+        a = self.shape if self.shape is not None else shape_alpha("cutout", w, h, matte)
+        ring = self.ring
+        x, y = float(self.at[0]), float(self.at[1])
+        if self.style == "cutout":
+            y += (1 - vis) * (h * 1.06 + 40 * self.W / 1920)  # sinks below the bottom edge
+        elif vis < 1:  # box styles: 92 -> 100 % about the centre, fading in
+            s = POP_SCALE + (1 - POP_SCALE) * vis
+            nw, nh = max(1, round(w * s)), max(1, round(h * s))
+            x += (w - nw) / 2
+            y += (h - nh) / 2
+            img, a = _resize(img, (nw, nh)), _resize(a, (nw, nh)) * vis
+            ring = _resize(ring, (nw, nh)) * vis if ring is not None else None
+        if ring is not None:
+            img = img * (1 - ring[..., None]) + 255 * ring[..., None]
+        xi, yi = int(round(x)), int(round(y))
+        A = np.zeros((ch, cw), np.float32)
+        col = np.zeros((ch, cw, 3), np.float32)
+        hh, ww = a.shape
+        x0, y0, x1, y1 = max(0, xi), max(0, yi), min(cw, xi + ww), min(ch, yi + hh)
+        if x1 > x0 and y1 > y0:
+            A[y0:y1, x0:x1] = a[y0 - yi : y1 - yi, x0 - xi : x1 - xi]
+            col[y0:y1, x0:x1] = img[y0 - yi : y1 - yi, x0 - xi : x1 - xi]
+        if self.shadow:
+            if self.shape is not None and vis >= 1:
+                if self._full is None:
+                    self._full = (A, _shadow(A, self.W))
+                sh = self._full[1]
+            else:
+                sh = _shadow(A, self.W)
+            Ao = A + sh * (1 - A)
+        else:
+            Ao = A
+        col = col * (A / np.maximum(Ao, 1e-4))[..., None]  # straight alpha: the picture over a black shadow
+        out[..., :3] = np.clip(col + 0.5, 0, 255).astype(np.uint8)
+        out[..., 3] = np.clip(Ao * 255 + 0.5, 0, 255).astype(np.uint8)
+        return out
+
+
+def render_frame(
+    cam: np.ndarray,
+    style: str,
+    canvas: tuple[int, int],
+    at: tuple[int, int],
+    W: int,
+    vis: float = 1.0,
+    matte: np.ndarray | None = None,
+    shadow: bool = True,
+) -> np.ndarray:
+    """One RGBA frame (straight alpha, ``canvas`` w x h) with the overlay-sized camera picture ``cam`` drawn at ``at``
+    in ``style``; ``W`` is the output frame width (ring and shadow scale with it)."""
+    return Styler(style, (cam.shape[1], cam.shape[0]), canvas, at, W, shadow).frame(cam, vis, matte)
+
+
+# ------------------------------------------------------------------------------------------------- clips
+def _decode(src: dict, crop: Sequence[int], size: tuple[int, int], fps: float, pix: str) -> Iterator[np.ndarray]:
+    """``src["frames"]`` frames of ``src["path"]`` from frame ``src["f0"]`` on the file conformed to ``fps`` (render's
+    grid, as `rushes.engines.matte.decode_range`), cropped to ``crop`` and scaled to ``size``: RGB uint8 (``rgb24``,
+    converted with ``src["matrix"]``/``src["range"]``) or alpha float 0..1 (``gray16le``)."""
+    from ..engines.matte import PREROLL_S, TAIL_CLONE  # noqa: PLC0415
+    from ..media import cfr_filter  # noqa: PLC0415
+    from .skin import SWS_FLAGS  # noqa: PLC0415
+
+    f0, n = int(src["f0"]), int(src["frames"])
+    w, h = size
+    cx, cy, cw, chh = (int(v) for v in crop)
+    ss = max(0.0, f0 / fps - PREROLL_S)
+    seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
+    vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
+    vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f0 + n},setpts=PTS-STARTPTS,"
+    vf += f"crop={cw}:{chh}:{cx}:{cy},"
+    if pix == "rgb24":
+        m, r = src.get("matrix") or "bt709", src.get("range") or "tv"
+        vf += f"scale={w}:{h}:in_color_matrix={m}:in_range={r}:flags=area+{SWS_FLAGS},format=rgb24"
+        nbytes, dt, shape = w * h * 3, np.uint8, (h, w, 3)
+    else:
+        vf += f"scale={w}:{h}:flags=area,format=gray16le"
+        nbytes, dt, shape = w * h * 2, np.dtype("<u2"), (h, w)
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(src["path"]), "-map", "0:v:0", "-an", "-vf", vf]
+    cmd += ["-fps_mode", "passthrough", "-frames:v", str(n), "-f", "rawvideo", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert proc.stdout is not None
+    last = None
+    k = 0
+    try:
+        while k < n:
+            buf = proc.stdout.read(nbytes)
+            if len(buf) < nbytes:
+                break
+            a = np.frombuffer(buf, dt).reshape(shape)
+            last = a if pix == "rgb24" else a.astype(np.float32) / 65535
+            k += 1
+            yield last
+    finally:
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    while k < n:  # a short source (rush end): hold its last frame, or nothing at all
+        k += 1
+        yield last if last is not None else (np.zeros(shape, np.uint8) if pix == "rgb24" else np.zeros(shape, np.float32))
+
+
+def render_run(run: dict, cfg: dict, dst: Path) -> None:
+    """Write one span as an alpha clip: ProRes 4444 (10-bit 4:4:4 with a 16-bit alpha plane, BT.709 tagged) with
+    exactly ``sum(source frames)`` frames at ``run["fps"]``, the size of the registered box.
+
+    ``run``: ``style``; ``size`` [W, H] of the output frame; ``fps``; ``box`` [x, y, w, h] (output px, the clip's
+    extent); ``overlay`` [x, y, w, h] (the camera picture inside the box); ``crop`` [x, y, w, h] (camera px);
+    ``sources`` [{path, f0, frames, matrix?, range?, alpha?, alpha_f0?}] in output order (``alpha``: the matte file
+    for the cut-out, read from its frame ``alpha_f0``, default 0); ``enter`` / ``exit`` (pop in / out). ``cfg``: ``morph_s``, ``shadow``."""
+    from ..media import count_frames, fps_rational  # noqa: PLC0415
+
+    W = int(run["size"][0])
+    fps = float(run["fps"])
+    _, _, bw, bh = (int(v) for v in run["box"])
+    ox, oy, ow, oh = (int(v) for v in run["overlay"])
+    style = run["style"]
+    n = sum(int(s["frames"]) for s in run["sources"])
+    styler = Styler(style, (ow, oh), (bw, bh), (ox, oy), W, bool(cfg.get("shadow", True)))
+    r = fps_rational(fps)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{bw}x{bh}"]
+    cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-"]
+    cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4444"]
+    cmd += ["-alpha_bits", "16", "-vendor", "apl0", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+    cmd += ["-color_range", "tv", "-an", str(tmp)]
+    enc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert enc.stdin is not None
+    dur, k = n / fps, 0
+    try:
+        for src in run["sources"]:
+            frames = _decode(src, run["crop"], (ow, oh), fps, "rgb24")
+            mattes = None
+            if style == "cutout":
+                alpha = {"path": src["alpha"], "f0": int(src.get("alpha_f0", 0)), "frames": src["frames"]}
+                mattes = _decode(alpha, run["crop"], (ow, oh), fps, "gray16le")
+            for cam in frames:
+                vis = visibility(k / fps, dur, bool(run.get("enter")), bool(run.get("exit")), float(cfg.get("morph_s", 0.35)))
+                m = next(mattes) if mattes is not None else None
+                enc.stdin.write(styler.frame(cam, vis, m).tobytes())
+                k += 1
+        enc.stdin.close()
+    except BaseException:
+        enc.kill()
+        enc.wait()
+        tmp.unlink(missing_ok=True)
+        raise
+    err = enc.stderr.read().decode(errors="replace") if enc.stderr else ""
+    if enc.wait() != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"camera overlay encode failed: {err.strip()[-500:]}")
+    got = count_frames(tmp)
+    if got != n:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"camera overlay clip has {got} frames, the span needs {n}")
+    tmp.replace(dst)
+
+
+def score_region(x: int, y: int, w: int, h: int, W: int, H: int) -> tuple[float, float, float, float]:
+    """The screen area a corner is scored on: the overlay plus 8 % of its width round it, normalised to the frame."""
+    p = 0.08 * w
+    x0, y0 = max(0.0, x - p), max(0.0, y - p)
+    x1, y1 = min(float(W), x + w + p), min(float(H), y + h + p)
+    return x0 / W, y0 / H, (x1 - x0) / W, (y1 - y0) / H
