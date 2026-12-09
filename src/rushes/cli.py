@@ -8,6 +8,8 @@
   rushes deps check|bump|docs                       component registry and update tracker
   rushes models list|fetch|path [id]                hash-verified model weights (fetch is the only download)
   rushes review <take-dir> --profile ...            review pack for agents: strips at each cut, gate table
+  rushes signoff cut|look|package|status <take-dir>  staged sign-off before the final render (review.signoff)
+  rushes review-pack <take-dir> --profile ...       every decision of the edit with a stable id (work/draft/review.json)
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
   rushes tools install|status hyperframes           pinned Node tools (install is a network use; run never is)
@@ -70,7 +72,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     for s in (args.from_, args.to, *(args.only or [])):
         if s and s not in STAGE_NAMES:
             raise RushesError("usage", f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", fix="use one of `rushes stages`")
-    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
+    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof, no_signoff=args.no_signoff)
     human = not args.json
     if args.events == "-":
         args.json = True  # stdout carries only JSON lines: the events, then the compact envelope
@@ -494,6 +496,79 @@ def cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_signoff(args: argparse.Namespace) -> int:
+    from . import signoff  # noqa: PLC0415
+    from .cache import RunLock  # noqa: PLC0415
+    from .pipeline import Ctx, load_state, state_path  # noqa: PLC0415
+    from .util import now  # noqa: PLC0415
+
+    take = Path(args.take).resolve()
+    if not take.is_dir():
+        raise RushesError("usage", f"take folder not found: {take}", fix="pass the folder that holds the take's video file")
+    prof = _load(args)
+    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
+    at = signoff.where(ctx)
+    group = None if args.action == "status" else args.action
+    if group and not state_path(ctx).exists():
+        raise RushesError(
+            "usage",
+            f"no run in {ctx.outdir} to sign off",
+            fix=f"rushes run {at} --to {signoff.GROUPS[group][-1]}, review it, then sign",
+        )
+    if group:
+        with RunLock(ctx.outdir):
+            fps = signoff.fingerprints(load_state(ctx)["stages"])
+            doc = signoff.sign(
+                signoff.load(ctx.outdir),
+                group,
+                fps,
+                at=now(),
+                note=args.note or "",
+                sample=args.sample or "",
+                review_pack=signoff.review_pack_hash(ctx.outdir),
+                run_args=at,
+            )
+            signoff.save(ctx.outdir, doc)
+    else:
+        fps = signoff.fingerprints(load_state(ctx)["stages"])
+        doc = signoff.load(ctx.outdir)
+    rows = signoff.group_status(doc, fps)
+    data = {"path": str(signoff.path(ctx.outdir)), "enforced": signoff.enforced(ctx), "signed": group, "groups": rows}
+    lines = [f"signed {group}" if group else f"sign-offs in {data['path']}"]
+    for r in rows:
+        why = (
+            f"changed: {', '.join(r['changed'])}"
+            if r["changed"]
+            else (f"not run: {', '.join(r['missing'])}" if r["missing"] else "")
+        )
+        if r["drafts_changed"]:
+            why = (why + "; " if why else "") + f"drafts changed: {', '.join(r['drafts_changed'])}"
+        lines.append(f"  {r['group']:<8} {r['state']:<9} {r['at'] or '':<21} {why}")
+    lines.append(f"render gate: {'on' if data['enforced'] else 'off'} (review.signoff)")
+    _out(args, data, "\n".join(lines))
+
+
+def cmd_review_pack(args: argparse.Namespace) -> int:
+    from . import review_pack  # noqa: PLC0415
+    from .overlays import live  # noqa: PLC0415
+    from .pipeline import Ctx  # noqa: PLC0415
+
+    take = Path(args.take).resolve()
+    prof = _load(args)
+    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
+    p = review_pack.build(
+        ctx.outdir,
+        Path(args.dest).resolve() if args.dest else None,
+        take=take,
+        max_chars=int(prof.get("captions.max_chars", 32)),
+        lines=int(prof.get("captions.lines", 1)),
+        live=lambda owner: live(ctx, owner),
+    )
+    counts = ", ".join(f"{v} {k}" for k, v in p["counts"].items())
+    _out(args, p, f"review pack: {p['path']} ({counts})", warnings=p["warnings"])
+    return 0
+
+
 def cmd_contract(args: argparse.Namespace) -> int:
     if getattr(args, "markdown", False):
         from .contract import contract_markdown  # noqa: PLC0415
@@ -550,6 +625,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TARGET",
         help="stream progress events (rushes.event/1) as JSON lines: - (stdout, envelope last), fd:N or a file path",
     )
+    p.add_argument("--no-signoff", action="store_true", help="render without the sign-offs review.signoff asks for")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("status", help="stage table for a take")
@@ -628,6 +704,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
     p.add_argument("--frames", type=int, default=8, help="frames per cut strip (default 8)")
     p.set_defaults(fn=cmd_review)
+
+    p = sub.add_parser(
+        "signoff", help="sign off cut, look, then package for the current stage keys (the render gate), or show status"
+    )
+    p.add_argument("action", choices=["cut", "look", "package", "status"])
+    p.add_argument("take")
+    common(p)
+    p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.add_argument("--note", help="free text kept with the sign-off")
+    p.add_argument("--sample", help="what was reviewed (look: the sample of pieces judged at full quality)")
+    p.set_defaults(fn=cmd_signoff)
+
+    p = sub.add_parser(
+        "review-pack",
+        help="write work/draft/review.json + review.md: cuts, chapters, captions, graphics, overlays with stable decision ids",
+    )
+    p.add_argument("take")
+    common(p)
+    p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.add_argument("--dest", help="folder for review.json and review.md (default <run>/work/draft)")
+    p.set_defaults(fn=cmd_review_pack)
 
     p = sub.add_parser("cache", help="per-piece range cache of heavy engines: info, or gc (prune least recently used)")
     p.add_argument("action", choices=["info", "gc"])

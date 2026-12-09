@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.signoff/1",
+  "title": "Sign-off record (signoff.json)",
+  "description": "Staged sign-offs of a run (review loop): cut, look, package, each with the stage keys it approved. A sign-off is valid while every recorded key equals the stage's current key in state.json.",
+  "type": "object",
+  "required": [
+    "schema",
+    "signoffs"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.signoff/1"
+    },
+    "signoffs": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "cut",
+          "look",
+          "package"
+        ]
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "at",
+          "stages"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When it was signed (UTC, ISO 8601)."
+          },
+          "stages": {
+            "type": "object",
+            "description": "Stage name -> the stage key it approved (\"skipped\" for a skipped stage).",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "drafts": {
+            "type": "object",
+            "description": "package only: keys of the stages made after the master (title/description drafts, thumbnails) when they existed; reported, never gating.",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "note": {
+            "type": "string"
+          },
+          "sample": {
+            "type": "string",
+            "description": "What was reviewed (look: the sample of pieces judged at full quality)."
+          },
+          "review_pack": {
+            "type": "string",
+            "description": "sha256 of work/draft/review.json when the run had a review pack.",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "rushes": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "at",
+          "group",
+          "action"
+        ],
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "maxItems": 200
+    }
+  },
+  "additionalProperties": false
+}

@@ -11,7 +11,7 @@ minor release.
 
 | Command | Tier | Arguments | Flags | What it does |
 |---|---|---|---|---|
-| `run` | stable | `take` | `--events` `--force` `--from` `--hardware` `--json` `--only` `--out` `--profile` `--profile-path` `--set` `--to` `-p` | run the pipeline on a take folder |
+| `run` | stable | `take` | `--events` `--force` `--from` `--hardware` `--json` `--no-signoff` `--only` `--out` `--profile` `--profile-path` `--set` `--to` `-p` | run the pipeline on a take folder |
 | `status` | stable | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | stage table for a take |
 | `stages` | beta | - | `--json` | list stages |
 | `profile` | stable | `action` `name` `other` | `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate or create profiles |
@@ -21,6 +21,8 @@ minor release.
 | `tools` | beta | `action` `tool` | `--force` `--json` | pinned Node tools: install (the only network use besides models fetch) or status |
 | `publish` | stable | `take` | `--confirm-public` `--dry-run` `--hardware` `--json` `--out` `--privacy` `--profile` `--profile-path` `--set` `--short` `-p` | upload the passed master (private by default; privacy read back) |
 | `review` | beta | `take` | `--frames` `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | write out/review/: contact sheet, a filmstrip + waveform at each cut, gate table, transcript |
+| `signoff` | beta | `action` `take` | `--hardware` `--json` `--note` `--out` `--profile` `--profile-path` `--sample` `--set` `-p` | sign off cut, look, then package for the current stage keys (the render gate), or show status |
+| `review-pack` | beta | `take` | `--dest` `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | write work/draft/review.json + review.md: cuts, chapters, captions, graphics, overlays with stable decision ids |
 | `cache` | beta | `action` | `--hardware` `--json` `--max-gb` `--profile` `--profile-path` `--set` `-p` | per-piece range cache of heavy engines: info, or gc (prune least recently used) |
 | `bench` | beta | `stage` | `--backend` `--clip` `--crop` `--engines` `--frame` `--json` `--no-remote` `--out` `--seconds` `--sheet` `--start` | benchmark every engine and backend of a stage on a clip (matte: speed, memory, stability, halo) |
 | `contract` | beta | - | `--json` `--markdown` | the JSON contract: commands, flags, error kinds, exit codes |

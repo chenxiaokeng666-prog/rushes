@@ -639,6 +639,14 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"additionalProperties": {"type": S}},
         ),
     },
+    "review": {
+        "signoff": (
+            B,
+            "Hold the final render until cut, look and package are signed off for the current stage keys "
+            "(`rushes signoff`, docs/how-to/sign-off.md); `rushes run --no-signoff` overrides it for one run.",
+            {},
+        ),
+    },
     "llm": {
         "provider": (
             S,

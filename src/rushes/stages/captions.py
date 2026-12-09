@@ -46,6 +46,32 @@ def output_words(words: list[dict], pieces: list[dict], trimmed: set[int] | froz
     return ow
 
 
+def source_indices(words: list[dict], pieces: list[dict]) -> list[int]:
+    """The source word index (``i``) behind each entry of ``output_words``: a word's fate does not depend on its
+    neighbours, so the kept words in take order line up one to one with the output words."""
+    ps = from_dicts(pieces)
+    return [int(w.get("i", k)) for k, w in enumerate(words) if words_in_pieces([w], ps)]
+
+
+def cue_records(chunks: list[list[list]], src_idx: list[int], max_chars: int, lines: int) -> list[dict]:
+    """One record per cue for ``captions.json``: output ``t0``/``t1``, the shown ``text`` (rows joined by a newline)
+    and ``w0``/``w1``, the first and last source word (``words.json`` ``i``), which the review pack anchors on."""
+    out, k = [], 0
+    for ci, c in enumerate(chunks):
+        rows = split_lines(c, int(max_chars), int(lines))
+        out.append(
+            {
+                "t0": c[0][0],
+                "t1": cue_end(chunks, ci),
+                "text": "\n".join(" ".join(x[2] for x in ln) for ln in rows),
+                "w0": src_idx[k] if k < len(src_idx) else None,
+                "w1": src_idx[k + len(c) - 1] if k + len(c) - 1 < len(src_idx) else None,
+            }
+        )
+        k += len(c)
+    return out
+
+
 def chunk_words(words: list[list], max_chars: int = 32, lines: int = 1) -> list[list[list]]:
     lim = max_chars * lines
     txt = lambda c: " ".join(x[2] for x in c)
@@ -314,6 +340,7 @@ def captions(ctx: Ctx) -> None:
             "lint": probs,
             "ends_on_function_word": ends,
             "max_line": max((len(ln) for _, _, t in cues for ln in t.split("\n")), default=0),
+            "cues": cue_records(chunks, source_indices(words, edl["pieces"]), int(C["max_chars"]), int(C["lines"])),
             "placement": {
                 "mode": "auto" if auto else "off",
                 "lifted": sum(1 for p in placed or [] if p["baseline"] != float(C["position"])),

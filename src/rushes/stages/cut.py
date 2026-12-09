@@ -259,6 +259,22 @@ def chapters_out(
     return chs, []
 
 
+def plan_sentence(ch: dict, plan: list[dict], kept: set[int]) -> int | None:
+    """The plan's sentence behind an EDL chapter (the inverse of ``chapters_out``'s walk, which moves a planned
+    sentence forward past cut sentences to the first kept one): the latest planned sentence with the same title at or
+    before the chapter's sentence whose sentences in between were all cut; the chapter's own sentence without a
+    match. The review pack and the graphics stage anchor chapters on it."""
+    sid, title = ch.get("id"), str(ch.get("title"))
+    if sid is None:
+        return None
+    best = None
+    for c in plan:
+        p = int(c["id"])
+        if str(c.get("title")) == title and p <= int(sid) and all(s not in kept for s in range(p, int(sid))):
+            best = p if best is None else max(best, p)
+    return best if best is not None else int(sid)
+
+
 def write_cmx_edl(pieces: list[dict], fps: float, reel: str, path: Path) -> None:
     def tc(t: float) -> str:
         f = int(round(t * fps))

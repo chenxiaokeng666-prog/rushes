@@ -328,6 +328,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `soft` | array |  | Regexes that are reported for a second look but do not fail. |
 | `proper` | object |  | Spelling fixes applied to captions and metadata: lower-case word -> correct form. |
 
+## [review]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `signoff` | boolean |  | Hold the final render until cut, look and package are signed off for the current stage keys (`rushes signoff`, docs/how-to/sign-off.md); `rushes run --no-signoff` overrides it for one run. |
+
 ## [llm]
 
 | Key | Type | Allowed | What it does |

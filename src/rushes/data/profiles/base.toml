@@ -258,6 +258,9 @@ banned = []
 soft = ["\\b(insane|crazy|ultimate|game[- ]changer|mind[- ]blowing|you won'?t believe)\\b"]
 proper = {}
 
+[review]
+signoff = false  # opt-in: hold the render until cut, look and package are signed off (rushes signoff)
+
 [llm]
 provider = "none"
 base_url = "http://127.0.0.1:8080/v1"
