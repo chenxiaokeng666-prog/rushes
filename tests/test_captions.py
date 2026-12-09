@@ -1,6 +1,6 @@
 import pytest
 
-from rushes.stages.captions import STOP, bare, chunk_words, cue_end, output_words
+from rushes.stages.captions import STOP, bare, chunk_words, cue_end, cue_times, output_words
 
 from .conftest import has_ffmpeg
 
@@ -28,8 +28,10 @@ def test_pause_breaks_chunk():
 def test_cues_never_overlap():
     ws = mk("one two three four five six seven eight nine ten eleven twelve thirteen.", step=0.2)
     chunks = chunk_words(ws, 12, 1)
+    times = cue_times(chunks)
     for i in range(len(chunks) - 1):
-        assert cue_end(chunks, i) <= chunks[i + 1][0][0]
+        assert cue_end(chunks, i) == times[i][1] < times[i + 1][0]  # 30 chars/s: minimums push the next cue, never overlap
+    assert any("late" in f for *_, f in times)
 
 
 def test_output_words_map_and_capitalise():

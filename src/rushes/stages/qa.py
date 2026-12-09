@@ -12,7 +12,8 @@ family function there, or, for a picture-layer stage with its own ``<stage>_gate
   ``limiter`` from work/audio.json).
 - ``picture_detector_gates``: no black runs, optional frozen-picture check.
 - ``edit_gates``: no long pauses, platform duration limits, EDL valid, scan clean (blurred on-screen hits listed under
-  ``info.redactions``, masked), caption lint, content lint on the captions.
+  ``info.redactions``, masked), caption lint, caption reading timing (``caption_timing``: cue duration, gaps, reading
+  speed), content lint on the captions.
 - ``picture_layer_gates``: each picture stage's own gate function on its artifact when that stage ran (matte, skin,
   bokeh); never re-implemented here.
 - ``notice_family``: notices a stage reports (camoverlay; skin and bokeh when on but nothing was processed), listed
@@ -42,7 +43,7 @@ from typing import Any
 
 from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audiolab import dynamics_gates, lag_samples, measure
-from ..lint import lint_text
+from ..lint import caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
 from ..timeline import from_dicts, output_fps
@@ -219,6 +220,24 @@ def picture_detector_gates(r: QARun) -> None:
 # ------------------------------------------------------------------------------------------------ edit, scan, text
 
 
+def caption_timing_gate(ctx: Ctx, fps: float) -> tuple[bool, dict]:
+    """``caption_timing``: every cue in ``work/captions.json`` within ``captions.min_duration``..``max_duration``, at
+    least ``captions.min_gap_frames`` frames after the previous one, and at most ``captions.max_cps`` unless the stage
+    flagged it ``fast`` (speech faster than the limit: listed under ``info.caption_fast``, not a failure)."""
+    p = lambda k, d: ctx.p(f"captions.{k}", d)  # noqa: E731
+    path = ctx.w("captions.json")
+    cues = ((read_artifact(path, "captions") or {}).get("cues") or []) if path.exists() else []
+    max_cps = float(p("max_cps", 17.0))
+    gap_s = int(p("min_gap_frames", 2)) / float(fps or 30.0)
+    errs = caption_timing(cues, float(p("min_duration", 0.83)), float(p("max_duration", 7.0)), max_cps, gap_s)
+    fast = [
+        {"t0": c["t0"], "cps": round(len(str(c["text"]).replace("\n", " ")) / max(c["t1"] - c["t0"], 1e-3), 1)}
+        for c in cues
+        if "fast" in (c.get("flags") or [])
+    ]
+    return not errs, {"caption_timing": errs[:20], "caption_fast": fast[:20]}
+
+
 def edit_gates(r: QARun) -> None:
     ctx, Q, ow = r.ctx, r.Q, r.words_out
     W, H = r.size
@@ -237,6 +256,9 @@ def edit_gates(r: QARun) -> None:
     r.info["caption_lint"] = cj.get("lint", [])[:20]
     r.info["caption_placement_warnings"] = (cj.get("placement") or {}).get("warnings", [])[:20]
     r.gates["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
+    ok, tinfo = caption_timing_gate(ctx, r.fps)
+    r.info.update(tinfo)
+    r.gates["caption_timing"] = ok
     text = " ".join(w[2] for w in ow)
     hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
     r.info["lint_hard"], r.info["lint_soft"] = hard, soft
@@ -701,6 +723,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     "qa",
     reads=[
         *("qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"),
+        *("captions.min_duration", "captions.max_duration", "captions.max_cps", "captions.min_gap_frames"),
         "render.keep_mezzanine",
         "audio.chain",
     ],

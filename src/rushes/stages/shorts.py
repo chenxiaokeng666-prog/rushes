@@ -15,7 +15,7 @@ from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..render.fastpath import cut_chain, encode, piece_starts
 from ..timeline import frame_pieces
 from ..util import log, norm_words, run
-from .captions import build_subs, caption_cfg, chunk_words
+from .captions import build_subs, caption_cfg, chunk_words, reading_rules
 from .cut import out_time
 from .picture import fit_chain
 
@@ -117,7 +117,8 @@ def shorts(ctx: Ctx) -> None:
             },
         )
         ass = ctx.w(f"short{k}.ass")
-        build_subs(chunk_words(wds, 18, 2), cfg, W, H).save(str(ass))
+        rules = reading_rules(cfg["captions"])
+        build_subs(chunk_words(wds, 18, 2, rules), cfg, W, H, rules=rules).save(str(ass))
         aud = ctx.w(f"short{k}.wav")
         run(
             [

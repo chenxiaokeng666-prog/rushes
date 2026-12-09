@@ -31,7 +31,7 @@
     },
     "cues": {
       "type": "array",
-      "description": "One record per cue in output order: t0, t1 (output seconds), text (rows joined by a newline), w0, w1 (first and last source word, words.json i; the review pack anchors caption ids on w0).",
+      "description": "One record per cue in output order: t0, t1 (output seconds), text (rows joined by a newline), w0, w1 (first and last source word, words.json i; the review pack anchors caption ids on w0); flags (fast: reads faster than captions.max_cps because the speech does; late: a neighbour's minimum duration pushed its start), only when a reading rule could not be met.",
       "items": {
         "type": "object",
         "required": [
@@ -64,10 +64,31 @@
               "integer",
               "null"
             ]
+          },
+          "flags": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "fast",
+                "late"
+              ]
+            }
           }
         },
         "additionalProperties": false
       }
+    },
+    "reading": {
+      "type": "object",
+      "description": "The reading rules the cues were timed with (min_s, max_s, max_cps, gap_frames, fps, pause_s, hold_s, chain_s)."
+    },
+    "fast": {
+      "type": "integer",
+      "description": "Cues flagged fast."
+    },
+    "late": {
+      "type": "integer",
+      "description": "Cues flagged late."
     }
   },
   "additionalProperties": true

@@ -222,7 +222,11 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `outline` | number | 0..0.3 | Outline width as a share of the font size. |
 | `srt` | boolean |  | Write captions.srt for platform caption tracks. |
 | `vtt` | boolean |  | Write captions.vtt. |
-| `max_cps` | number | 5.. | Lint: maximum reading speed in characters per second. |
+| `max_cps` | number | 5.. | Maximum reading speed in characters per second (spaces count): short cues extend into the gap or merge with a neighbour to meet it; a cue whose speech is faster still is flagged fast. qa gate caption_timing. |
+| `min_duration` | number | 0.1..5 | Shortest caption cue (s); shorter cues extend into the gap or merge. |
+| `max_duration` | number | 1..30 | Longest caption cue (s); longer cues split. |
+| `min_gap_frames` | integer | 0..30 | Smallest gap between consecutive cues, in output frames. |
+| `pause_split` | number | 0.1..5 | A pause longer than this (s) ends a caption phrase. |
 | `place` | string | `auto`, `off` | auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then candidates); off = every cue at position. |
 | `candidates` | array |  | Alternative baselines (shares of the frame height) tried after position, in order. |
 | `busy` | number | 0..1 | Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only). |

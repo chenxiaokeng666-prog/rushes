@@ -37,3 +37,9 @@ def test_scan_secrets_and_pii():
 
 def test_luhn():
     assert luhn("4111 1111 1111 1111") and not luhn("4111 1111 1111 1112")
+
+
+def test_caption_lint_can_leave_reading_speed_to_the_timing_rules():
+    fast = [(0, 0.5, "a very fast caption line here")]
+    assert any("chars/s" in e for e in captions(fast, 32, 17))
+    assert captions(fast, 32, 17, check_cps=False) == []

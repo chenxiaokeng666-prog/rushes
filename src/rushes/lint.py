@@ -60,8 +60,11 @@ def chapters(chs: list[dict], total: float, min_count: int = 3, min_len: float =
     return errs
 
 
-def captions(cues: list[tuple[float, float, str]], max_chars: int, max_cps: float, lines: int = 1) -> list[str]:
-    """Caption lint: line length, lines per cue, reading speed (characters per second)."""
+def captions(
+    cues: list[tuple[float, float, str]], max_chars: int, max_cps: float, lines: int = 1, check_cps: bool = True
+) -> list[str]:
+    """Caption lint: line length, lines per cue, reading speed (characters per second; ``check_cps=False`` when the
+    reading rules already time the cues and ``caption_timing`` checks them)."""
     errs = []
     for t0, t1, text in cues:
         ls = text.split("\n")
@@ -72,6 +75,28 @@ def captions(cues: list[tuple[float, float, str]], max_chars: int, max_cps: floa
                 errs.append(f"{t0:.2f}s: line of {len(ln)} chars (max {max_chars}): {ln!r}")
         dur = max(t1 - t0, 1e-3)
         cps = len(text.replace("\n", " ")) / dur
-        if cps > max_cps * 1.5 and dur > 0.3:
+        if check_cps and cps > max_cps * 1.5 and dur > 0.3:
             errs.append(f"{t0:.2f}s: {cps:.0f} chars/s (max {max_cps})")
+    return errs
+
+
+def caption_timing(cues: list[dict], min_s: float, max_s: float, max_cps: float, gap_s: float) -> list[str]:
+    """Reading-standard timing of caption cues (``captions.json`` ``cues``: ``t0``, ``t1``, ``text``, ``flags``): each
+    cue lasts ``min_s``..``max_s``, starts at least ``gap_s`` after the previous one ends, and reads at most ``max_cps``
+    characters per second unless the captions stage flagged it ``fast`` (the speech itself outruns the limit)."""
+    errs, tol = [], 1.5e-3  # cue times are stored to the millisecond
+    prev_end = None
+    for c in sorted(cues, key=lambda c: float(c["t0"])):
+        t0, t1 = float(c["t0"]), float(c["t1"])
+        dur = t1 - t0
+        if dur < min_s - tol:
+            errs.append(f"{t0:.2f}s: cue lasts {dur:.2f}s (min {min_s}s)")
+        if dur > max_s + tol:
+            errs.append(f"{t0:.2f}s: cue lasts {dur:.2f}s (max {max_s}s)")
+        if prev_end is not None and t0 - prev_end < gap_s - tol:
+            errs.append(f"{t0:.2f}s: gap of {t0 - prev_end:.3f}s after the previous cue (min {gap_s:.3f}s)")
+        cps = len(str(c["text"]).replace("\n", " ")) / max(dur, 1e-3)
+        if cps > max_cps + 1e-6 and "fast" not in (c.get("flags") or []):
+            errs.append(f"{t0:.2f}s: {cps:.1f} chars/s (max {max_cps})")
+        prev_end = t1
     return errs

@@ -28,7 +28,7 @@ BOX = {"x": 0.05, "y": 0.75, "w": 0.3, "h": 0.15}
 
 # ------------------------------------------------------------------------------------------------ a synthetic edit
 def make_take(draw):
-    """Sentences of words in take time (gaps far from the 0.28 s chunk rule), every sentence ending in a full stop."""
+    """Sentences of words in take time (gaps far from the 0.5 s chunk rule), every sentence ending in a full stop."""
     n_sent = draw(st.integers(3, 7))
     words, sents, t = [], [], 0.37
     for sid in range(n_sent):
@@ -62,7 +62,8 @@ def make_pieces(sents, kept, fps, duration, out_fps=None):
 def make_cues(words, pieces):
     """The captions stage's cue records (captions.json ``cues``)."""
     ow = output_words(words, pieces)
-    return cue_records(chunk_words(ow, 32, 1), source_indices(words, pieces), 32, 1)
+    cuts = [p["out1"] for p in pieces[:-1]]
+    return cue_records(chunk_words(ow, 32, 1, cuts=cuts), source_indices(words, pieces), 32, 1)
 
 
 def make_graphics(words, sents, pieces, out_fps, specs):
@@ -676,15 +677,15 @@ def test_placement_attached_by_cue_position_and_part_of_the_rev():
 
 @pytest.mark.parametrize("style_lines", [1, 2])
 def test_caption_cues_match_the_captions_stage(style_lines):
-    from rushes.stages.captions import cue_end, split_lines
+    from rushes.stages.captions import cue_times, split_lines
 
     words = [
         [i * 0.3, i * 0.3 + 0.25, w] for i, w in enumerate("the quick brown fox jumps over the lazy dog again and again.".split())
     ]
     cues = caption_cues(words, 16, style_lines)
     chunks = chunk_words(words, 16, style_lines)
-    assert [c["t0"] for c in cues] == [c[0][0] for c in chunks]
-    assert [c["t1"] for c in cues] == [cue_end(chunks, i) for i in range(len(chunks))]
+    assert [c["t0"] for c in cues] == [c[0][0] for c in chunks]  # anchors on the first word
+    assert [c["t1"] for c in cues] == [t1 for _, t1, _ in cue_times(chunks)]
     assert [c["text"] for c in cues] == [
         "\n".join(" ".join(x[2] for x in ln) for ln in split_lines(c, 16, style_lines)) for c in chunks
     ]

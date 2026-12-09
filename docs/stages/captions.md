@@ -25,13 +25,28 @@ The picture probe samples the main rush at 2 frames a second at 320 px wide, onl
 
 - **pysubs2** (MIT) writes ASS. **libass** (ISC) burns it through the ffmpeg `ass` filter, so there is no browser or extra renderer.
 - The chunking rules are deterministic and tuned for speech:
-  - phrases split at sentence punctuation and at natural pauses longer than 0.28 s;
+  - phrases split at sentence punctuation and at natural pauses longer than `captions.pause_split` (0.5 s);
   - a line never exceeds `max_chars`;
   - a chunk never ends on a function word ("and", "the", "of"); the word moves to the next chunk;
   - tiny or function-word-only chunks join a neighbour;
   - a cue holds for a beat after its last word and never overlaps the next cue.
+- Then the reading rules (Netflix / BBC subtitle practice) time every cue:
+  - a cue lasts at least `captions.min_duration` (0.83 s) and at most `captions.max_duration` (7 s); a longer chunk is
+    split after punctuation or at its widest pause;
+  - consecutive cues are at least `captions.min_gap_frames` (2) output frames apart; a gap under 0.5 s closes to exactly
+    that (chained cues), and cue times snap to the output frame grid;
+  - reading speed is at most `captions.max_cps` (17 characters per second, spaces counted). A cue extends into the gap
+    after it to meet its minimum and its reading speed; when the gap is too short it merges with the neighbour across
+    the smaller pause, if the merged text still fits the line limit, the pause is under 1.2 s and no cut lies between
+    them (a join between pieces is a hard edge, so trimming a cut never regroups captions);
+  - when no rule can fit a cue, the speech itself is faster than the limit: the cue keeps its words and is flagged
+    `fast` in `captions.json` (`late` when a neighbour's minimum pushed its start). qa lists flagged cues and fails
+    unflagged violations (`caption_timing`).
+- The `clean` style fades a cue in only at the start of a block of chained cues and out only at its end, so
+  back-to-back cues cut cleanly instead of dipping.
 - A word is captioned only when at least half of it lies inside kept pieces (its times are clipped to the kept part), so captions follow the cut and a mostly-cut word never leaks in. A word that starts a sentence after a cut gets a capital letter.
-- The `highlight` style writes one ASS event per word state, which gives a stable per-word highlight for vertical video.
+- The `highlight` style writes one ASS event per word state and marks the active word by colour only (`accent_color`),
+  at the same weight: a bold active word is wider and would shift the centred line on every word.
 
 Alternatives:
 
@@ -60,7 +75,11 @@ Alternatives:
 | `captions.outline` | `0.035` | Outline width as a share of the font size. |
 | `captions.srt` | `true` | Write `captions.srt`. |
 | `captions.vtt` | `true` | Write `captions.vtt`. |
-| `captions.max_cps` | `21.0` | Lint: maximum reading speed in characters per second. |
+| `captions.max_cps` | `17.0` | Maximum reading speed in characters per second; enforced by extending and merging cues. |
+| `captions.min_duration` | `0.83` | Shortest cue (s). |
+| `captions.max_duration` | `7.0` | Longest cue (s). |
+| `captions.min_gap_frames` | `2` | Smallest gap between consecutive cues, in output frames. |
+| `captions.pause_split` | `0.5` | A pause longer than this (s) ends a caption phrase. |
 | `brand_values.*` | from the brand file | `font`, `font_dir`, `text_color`, `outline_color`, `accent_color` style the captions. |
 
 For vertical frames, a platform profile's `safe_bottom_px` moves the caption position up so it stays clear of the app's interface.
@@ -71,7 +90,7 @@ For vertical frames, a platform profile's `safe_bottom_px` moves the caption pos
 - `work/words_out.json`: `{schema, words: [[start, end, text]]}` in output time.
 - `work/captions.ass`: styled captions for burn-in.
 - `out/captions.srt`, `out/captions.vtt`: caption tracks.
-- `work/captions.json`: chunk count, lint notes, count of chunks ending on a function word, longest line, `placement` (mode, lifted and halo counts, warnings, each cue's baseline, style and box).
+- `work/captions.json`: chunk count, lint notes, count of chunks ending on a function word, longest line, `cues` (output `t0`/`t1`, `text`, source words `w0`/`w1`, `flags`), `reading` (the rules used), `fast` and `late` counts, `placement` (mode, lifted and halo counts, warnings, each cue's baseline, style and box).
 
 ## GPU and hardware
 

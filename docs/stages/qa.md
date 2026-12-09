@@ -37,6 +37,7 @@ Every gate is a measurement against a number, so the same master always gets the
 | `edl_valid` | The edit list has no validator rejections. |
 | `scan_clean` | `scan` left nothing to review. |
 | `captions` | Caption lint notes stay at or below max(2, one per 20 cues). |
+| `caption_timing` | Every cue in `captions.json` lasts `captions.min_duration`..`max_duration`, starts at least `captions.min_gap_frames` frames after the previous one, and reads at most `captions.max_cps`, unless the captions stage flagged it `fast` (the speech outruns the limit: listed under `info.caption_fast`). |
 | `lint` | No hard match from `lint.banned` in the caption text. Soft matches (`lint.soft`) are reported only. |
 | `matte_stability` | Only when the matte stage matted pieces: each piece's matte flickers at most `qa.matte_stability` (share of pixels crossing alpha 0.5 per frame, static-camera frames). |
 | `matte_empty` | Only when the matte stage matted pieces: the subject covers at least `qa.matte_min_area` of the frame where the face track has a face. |
@@ -63,7 +64,7 @@ Alternatives:
 
 ## Profile keys it reads
 
-`[qa]`, `audio.target_lufs`, `render.width`, `render.height`, `captions.max_chars`, `lint`, `platforms`.
+`[qa]`, `audio.target_lufs`, `render.width`, `render.height`, `captions.max_chars`, `captions.min_duration`, `captions.max_duration`, `captions.max_cps`, `captions.min_gap_frames`, `lint`, `platforms`.
 
 | Key | Default | Meaning |
 |---|---|---|
