@@ -535,10 +535,10 @@ name = "my-explainers"
 description = "Explainers to camera, desk setup"
 extends = "talking-head"
 brand = "brand.toml"
-profile_version = 2
 changelog = ["2026-12-20: softer blur", "2027-01-04: lower third on first mention of a link"]
 
 [matte]
+enabled = true            # bokeh needs the matte
 engine = "birefnet"
 [matte.params]
 model = "hr-matting"
@@ -554,6 +554,7 @@ enabled = true
 strength = 0.5            # 0.4 very faint .. 1.0 light; never generative
 
 [graphics]
+enabled = true
 lower_third = { template = "lower-third/clean", at = "first_sentence" }
 link_cards = true
 ```

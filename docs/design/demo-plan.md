@@ -68,6 +68,9 @@ name = "demo-talking-head"
 description = "README demo: one raw interview answer, public-domain footage"
 extends = "talking-head"
 
+[matte]
+enabled = true
+
 [bokeh]
 enabled = true
 strength = 0.8
@@ -77,7 +80,7 @@ enabled = true
 
 [graphics]
 enabled = true
-lower_third = { template = "lower-third/clean", at = "first_sentence", text = "Footage: NASA GSFC · public domain" }
+lower_third = { template = "lower-third/clean", at = "first_sentence", title = "Footage: NASA GSFC", subtitle = "public domain" }
 link_cards = true
 
 [graphics.links]
