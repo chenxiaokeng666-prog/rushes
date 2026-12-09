@@ -166,7 +166,50 @@ def test_mask_follows_the_previous_frame_half_way():
     cur = skin_mask(img, lm, None, None)
     prev = np.zeros_like(cur)
     eased = skin_mask(img, lm, None, prev)
-    assert np.allclose(eased, 0.5 * cur, atol=1e-6)
+    half = 0.5 * cur
+    half[half < 1.0 / 512] = 0  # the floor holds after the blend too
+    assert np.allclose(eased, half, atol=1e-6)
+
+
+def test_mask_floor_applies_after_the_temporal_blend():
+    """Half of a faint previous mask is below the floor: zero again, so the far area is exactly untouched."""
+    img = _face()
+    lm = _landmarks()
+    prev = np.full((SIZE, SIZE, 2), 1.5 / 512, np.float32)
+    eased = skin_mask(img, lm, None, prev)
+    assert eased[2, 2, 0] == 0 and eased[2, 2, 1] == 0 and eased[SIZE - 2, 2, 0] == 0
+    assert (eased[eased > 0] >= 1.0 / 512).all()
+
+
+def _layers(carry: float, n: int = 8) -> list[np.ndarray]:
+    from rushes.picture.skin import retouch_layer
+
+    lm = _landmarks()
+    m = skin_mask(_face(seed=0), lm, None, None)
+    state, out = None, []
+    for i in range(n):
+        _, layer, box, state = retouch_layer(_face(seed=i, texture=6.0), m, FW, 1.0, 0.7, prev=state, carry=carry)
+        out.append(layer)
+    return out
+
+
+def test_carried_change_layer_calms_frame_to_frame_shimmer():
+    """The change layer is blended with the previous frame's (as the mask is): grain-driven flicker of the evening
+    drops, and the frames where the mask is 0 are still exact."""
+
+    def shimmer(layers: list[np.ndarray]) -> float:
+        return float(np.mean([np.abs(b - a).mean() for a, b in zip(layers, layers[1:], strict=False)]))
+
+    raw, carried = shimmer(_layers(0.0)), shimmer(_layers(0.5))
+    assert carried < 0.75 * raw
+    from rushes.picture.skin import retouch_layer
+
+    lm = _landmarks()
+    m = skin_mask(_face(), lm, None, None)
+    _, _, _, state = retouch_layer(_face(seed=1), m, FW, 1.0, 0.7)
+    out, _, _, _ = retouch_layer(_face(seed=2), m, FW, 1.0, 0.7, prev=state, carry=0.5)
+    zero = m.max(-1) == 0
+    assert np.array_equal(out[zero], _face(seed=2)[zero])
 
 
 # ------------------------------------------------------------------------------------------------- colour
@@ -208,9 +251,11 @@ def _ff(*args) -> None:
     subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True, capture_output=True)
 
 
-def _face_clip(path: Path, n: int) -> Path:
-    """n frames of the synthetic face (fresh pore noise per frame, as a camera's), lossless."""
-    frames = b"".join(_face(seed=i).tobytes() for i in range(n))
+def _face_clip(path: Path, n: int, blank_from: int | None = None) -> Path:
+    """n frames of the synthetic face (fresh pore noise per frame, as a camera's), lossless; from ``blank_from`` on an
+    empty grey picture (nobody in front of the camera)."""
+    blank = np.full((SIZE, SIZE, 3), 90, np.uint8)
+    frames = b"".join((_face(seed=i) if blank_from is None or i < blank_from else blank).tobytes() for i in range(n))
     cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{SIZE}x{SIZE}", "-r", "30"]
     cmd += ["-i", "-", "-vf", rgb_out_filter("bt709", "tv", "yuv420p"), "-c:v", "ffv1", "-colorspace", "bt709", str(path)]
     subprocess.run(cmd, input=frames, check=True, capture_output=True)
@@ -224,6 +269,8 @@ class FakeLandmarker:
 
     def detect(self, rgb: np.ndarray, ts_ms: int) -> np.ndarray | None:
         FakeLandmarker.calls += 1
+        if rgb[rgb.shape[0] // 2, rgb.shape[1] // 2].mean() < 100:  # the grey of an empty picture: nobody there
+            return None
         return _landmarks() * (rgb.shape[1] / SIZE)
 
     def close(self) -> None:
@@ -273,7 +320,7 @@ def fake_models(monkeypatch):
     import rushes.stages.skin as mod
 
     FakeLandmarker.calls = 0
-    monkeypatch.setattr(mod, "open_models", lambda ctx: (FakeLandmarker(), None, {"landmarker": "fake", "segmenter": None}))
+    monkeypatch.setattr(mod, "open_models", lambda ctx: (FakeLandmarker, None, {"landmarker": "fake", "segmenter": None}))
 
 
 @pytest.fixture(autouse=True)
@@ -372,7 +419,160 @@ def test_skin_gates_fail_on_a_bad_piece():
     assert g == {"skin_change_mean": True, "skin_texture": False, "skin_shimmer": False, "skin_outside": True}
     assert info["skin"]["failing"] == ["0001"]
     assert skin_gates({"pieces": {"0000": {"frames": 5, "skipped": "x"}}}) == ({}, {})
-    # change and shimmer grow with the strength: their limits scale above the default (0.5)
+    # the change limit is stated at the default strength (0.5) and scales above it; the shimmer limit is absolute
     loud = {"pieces": {"0000": ok | {"change_mean": 1.6 / 255, "shimmer": 0.4 / 255}}}
     assert not skin_gates(loud)[0]["skin_shimmer"] and not skin_gates(loud)[0]["skin_change_mean"]
-    assert all(skin_gates(loud | {"params": {"strength": 1.0, "redness": 0.7, "protect_beard": False}})[0].values())
+    at_full = skin_gates(loud | {"params": {"strength": 1.0, "redness": 0.7, "protect_beard": False}})
+    assert at_full[0]["skin_change_mean"] and not at_full[0]["skin_shimmer"]
+    assert at_full[1]["skin"]["limits"]["shimmer"] == 0.25 / 255
+    # a lossy mezzanine (ProRes) cannot be compared byte for byte: recorded as None, not a failure
+    assert skin_gates({"pieces": {"0000": ok | {"outside_changed": None}}})[0]["skin_outside"]
+    assert not skin_gates({"pieces": {"0000": ok | {"outside_changed": 3}}})[0]["skin_outside"]
+
+
+def _yuv(f: Path, first: int, n: int) -> np.ndarray:
+    """Frames ``[first, first + n)`` of ``f`` as raw yuv420p bytes, (n, SIZE * SIZE * 3 // 2) uint8."""
+    vf = f"trim=start_frame={first}:end_frame={first + n},setpts=PTS-STARTPTS"
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", f, "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    return np.frombuffer(raw, np.uint8).reshape(n, SIZE * SIZE * 3 // 2)
+
+
+@ffmpeg_only
+def test_written_piece_is_source_bytes_outside_the_mask(ctx_factory, tmp_path, fake_models):
+    """The delivered file, decoded, is byte-identical to the source decode wherever the (grown) mask is 0: luma
+    outside the reach of the mask, chroma in every 2x2 cell entirely outside it."""
+    from rushes.picture.skin import FEATHER, OVAL_GROW
+
+    main = _face_clip(tmp_path / "take.mkv", 30)
+    ctx, _ = _ctx(ctx_factory, main, 1.0, [(0.6, 0.9)])
+    assert run_stage(ctx, load_stages()["skin"])
+    rec = read_artifact(ctx.w("skin.json"), "skin")["pieces"]["0000"]
+    assert rec["outside_changed"] == 0
+    out, src = _yuv(ctx.w("skin") / "0000.mkv", 0, 9), _yuv(main, 18, 9)
+    g = (OVAL_GROW + 3 * FEATHER) * FW + 2  # the farthest the mask reaches past the face oval
+    yy, xx = np.mgrid[0:SIZE, 0:SIZE]
+    reach = ((xx - SIZE / 2) / (FW / 2 + g)) ** 2 + ((yy - SIZE / 2 - 10) / (FW * 0.65 + g)) ** 2 <= 1
+    cells = reach.reshape(SIZE // 2, 2, SIZE // 2, 2).any((1, 3))
+    n = SIZE * SIZE
+    for a, b in zip(out, src, strict=True):
+        assert np.array_equal(a[:n].reshape(SIZE, SIZE)[~reach], b[:n].reshape(SIZE, SIZE)[~reach])
+        for c in range(2):
+            pa = a[n + c * n // 4 : n + (c + 1) * n // 4].reshape(SIZE // 2, SIZE // 2)
+            pb = b[n + c * n // 4 : n + (c + 1) * n // 4].reshape(SIZE // 2, SIZE // 2)
+            assert np.array_equal(pa[~cells], pb[~cells])
+    assert (out != src).any()  # the face itself was retouched
+
+
+class DriftingLandmarker(FakeLandmarker):
+    """A tracker with memory: its answer drifts with the frames it has seen since it was created."""
+
+    def __init__(self):
+        self.seen = 0
+
+    def detect(self, rgb: np.ndarray, ts_ms: int) -> np.ndarray | None:
+        self.seen += 1
+        return _landmarks(cx=SIZE / 2 + 0.4 * self.seen) * (rgb.shape[1] / SIZE)
+
+
+@ffmpeg_only
+def test_piece_pixels_do_not_depend_on_earlier_pieces(ctx_factory, tmp_path, monkeypatch):
+    """Landmark tracking starts fresh for every piece, so a piece retouched alone equals the same piece retouched
+    after another one (the range cache key cannot see what ran before)."""
+    import shutil
+
+    import rushes.stages.skin as mod
+
+    monkeypatch.setattr(mod, "open_models", lambda ctx: (DriftingLandmarker, None, {"landmarker": "drift", "segmenter": None}))
+    main = _face_clip(tmp_path / "take.mkv", 30)
+    ctx, _ = _ctx(ctx_factory, main, 1.0, [(0.1, 0.5), (0.6, 0.9)])
+    assert run_stage(ctx, load_stages()["skin"])
+    after = _yuv(ctx.w("skin") / "0001.mkv", 0, 9)
+    shutil.rmtree(ctx.outdir)
+    monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "usercache2"))
+    ctx, _ = _ctx(ctx_factory, main, 1.0, [(0.6, 0.9)])
+    assert run_stage(ctx, load_stages()["skin"])
+    alone = _yuv(ctx.w("skin") / "0000.mkv", 0, 9)
+    assert np.array_equal(after, alone)
+
+
+@ffmpeg_only
+def test_second_run_serves_every_piece_from_the_range_cache(ctx_factory, tmp_path, fake_models):
+    """Retouched pieces and pieces where the landmarker found no face are both cached: a forced re-run reads no
+    frame through the landmarker and records the same pieces."""
+    main = _face_clip(tmp_path / "take.mkv", 30, blank_from=15)
+    ctx, _ = _ctx(ctx_factory, main, 1.0, [(0.1, 0.4), (0.6, 0.9)])
+    st = load_stages()["skin"]
+    assert run_stage(ctx, st)
+    first = read_artifact(ctx.w("skin.json"), "skin")["pieces"]
+    assert "skipped" not in first["0000"] and "no face landmarks" in first["0001"]["skipped"]
+    calls = FakeLandmarker.calls
+    assert calls > 0
+    assert run_stage(ctx, st, force=True)
+    assert FakeLandmarker.calls == calls
+    assert read_artifact(ctx.w("skin.json"), "skin")["pieces"] == first
+    assert (ctx.w("skin") / "0000.mkv").exists() and not (ctx.w("skin") / "0001.mkv").exists()
+
+
+# ------------------------------------------------------------------------------------------------- shimmer meter
+def _smooth_layer(seed: int = 3, amp: float = 8.0) -> np.ndarray:
+    """A face-attached change layer: smooth, a few levels, like the evening's (frame units, 3 channels)."""
+    from scipy import ndimage as ndi
+
+    rng = np.random.default_rng(seed)
+    f = ndi.gaussian_filter(rng.normal(0, 1, (SIZE, SIZE, 3)), (6, 6, 0))
+    return (amp * f / np.abs(f).max()).astype(np.float32)
+
+
+def _meter_run(shifts: list[tuple[float, float]], flicker: float = 0.0) -> dict:
+    """The skin meter on frames whose change layer moves with the face by ``shifts`` (sub-pixel), plus optional
+    per-frame random flicker of ``flicker`` levels (real temporal instability)."""
+    from scipy import ndimage as ndi
+
+    from rushes.stages.skin import _Meter
+
+    base, lm = _smooth_layer(), _landmarks()
+    mask = np.zeros((SIZE, SIZE, 2), np.float32)
+    mask[40:200, 50:190] = 1
+    rng = np.random.default_rng(7)
+    meter = _Meter(255.0)
+    frame = np.full((SIZE, SIZE, 3), 128, np.uint8)
+    for dx, dy in shifts:
+        layer = ndi.shift(base, (dy, dx, 0), order=1, mode="nearest")
+        if flicker:
+            layer = layer + rng.normal(0, flicker, layer.shape).astype(np.float32)
+        meter.add(frame, frame, mask, layer, (0, 0, SIZE, SIZE), lm + np.float32([dx, dy]))
+    return meter.result()
+
+
+def test_shimmer_is_measured_motion_compensated():
+    """A change layer that only moves with the face (sub-pixel steps) is stable: compensated shimmer well under the
+    limit, while the fixed-position number (kept as ``shimmer_static``) is not."""
+    shifts = [(1.37 * i, 0.61 * i) for i in range(8)]
+    r = _meter_run(shifts)
+    assert r["shimmer"] < 0.25 / 255 / 4
+    assert r["shimmer_static"] > 0.25 / 255
+
+
+def test_real_flicker_still_fails_the_compensated_gate():
+    from rushes.stages.skin import skin_gates
+
+    shifts = [(1.37 * i, 0.61 * i) for i in range(8)]
+    r = _meter_run(shifts, flicker=0.6)
+    assert r["shimmer"] > 0.25 / 255
+    ok = {"frames": 8, "face_frames": 8, "change_mean": 0.002, "texture": 1.0, "outside_changed": 0}
+    g, info = skin_gates({"pieces": {"0000": ok | r}})
+    assert not g["skin_shimmer"] and info["skin"]["worst_shimmer_static"] == r["shimmer_static"]
+
+
+def test_strength_is_capped_where_the_shimmer_gate_holds():
+    """skin.strength stops at 0.8: on the NASA interview, compensated shimmer is 0.221/255 at 0.8, 0.249/255 at 0.9
+    (no margin) and 0.276/255 at 1.0, against the absolute 0.25/255 limit."""
+    from rushes.schema import json_schema
+    from rushes.stages.skin import STRENGTH_MAX
+
+    props = json_schema()["properties"]["skin"]["properties"]["strength"]
+    assert STRENGTH_MAX == 0.8 and props["maximum"] == STRENGTH_MAX

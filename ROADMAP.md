@@ -19,6 +19,15 @@ the component registry is next.
 - ingest: multi-device drift check (audalign).
 - transcribe: WhisperX alignment, Parakeet via onnx-asr for fast CPU ASR.
 
+## v0.3
+
+- formats: podcast (diarization, speaker-driven camera switch), gameplay, vertical-first shorts, screen zoom, vlog
+  stabilisation (details in PLAN.md).
+- review loop: a minutes-fast low-res draft after the first pass, a review pack with decision ids, structured
+  feedback (approve/reject/notes) that re-runs only the affected stages, and staged sign-off (cut -> look -> package)
+  before the expensive final render; CLI/JSON first, optional local review page. Design note:
+  [docs/design/review-loop.md](docs/design/review-loop.md).
+
 ## Later
 
 - podcast: diarization (pyannote) and a speaker-driven camera switcher.

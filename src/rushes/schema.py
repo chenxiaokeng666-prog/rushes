@@ -154,6 +154,16 @@ SPEC: dict[str, dict[str, tuple]] = {
         "pii": (B, "Look for e-mail addresses, phone numbers and card numbers.", {}),
         "words": (L, "Extra words or phrases that must not be published (regexes, case-insensitive).", {"items": {"type": S}}),
         "ocr": (B, "Also OCR kept frames (needs the rushes[ocr] extra).", {}),
+        "redact": (
+            B,
+            "Blur a secret or personal datum found on screen (OCR) in the render instead of failing the run.",
+            {},
+        ),
+        "redact_pad": (
+            F,
+            "Margin added around a blurred on-screen hit, as a share of the frame.",
+            {"minimum": 0, "maximum": 0.2},
+        ),
         "on_hit": (
             S,
             "fail = stop before render; warn = report and continue; cut = drop the sentence and continue.",
@@ -250,9 +260,10 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "strength": (
             F,
-            "skin: blend of the retouch (0 = untouched; 0.5 faint, 1.0 light). Pores and the high-frequency band are never "
-            "changed at any strength.",
-            {"minimum": 0, "maximum": 1},
+            "skin: blend of the retouch (0 = untouched; 0.5 faint, 0.8 the most). Pores and the high-frequency band are "
+            "never changed at any strength. Capped at 0.8: above it the evening's frame-to-frame shimmer on talking "
+            "footage exceeds the 0.25/255 qa limit.",
+            {"minimum": 0, "maximum": 0.8},
         ),
         "redness": (
             F,
@@ -264,6 +275,39 @@ SPEC: dict[str, dict[str, tuple]] = {
             "skin: keep the jaw, chin and moustache region out of tone evening (a generic full-beard prior); the hair guard "
             "already keeps stubble untouched.",
             {},
+        ),
+    },
+    "bokeh": {
+        "enabled": (
+            B,
+            "Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge "
+            "decontamination; the subject's pixels are never changed). Needs matte.enabled; writes the mezzanine (over "
+            "skin's retouch when skin is on). Depth comes from depth.engine (flat by default).",
+            {},
+        ),
+        "strength": (
+            F,
+            "bokeh: the largest blur disc's diameter as a share of 2.5 % of the frame width (0 = no blur, 0.8 a fast "
+            "lens at about a metre, 1.0 stronger).",
+            {"minimum": 0, "maximum": 1.5},
+        ),
+        "keep_sharp": (
+            F,
+            "bokeh with a depth engine: objects nearer than the subject by more than this share of the subject-to-"
+            "background depth span stay sharp (a microphone, a desk edge); unused with depth.engine = flat.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "grain": (
+            B,
+            "bokeh: add the camera's own noise (measured on flat background) back where the blur removed it, so the "
+            "background does not look plastic next to the face.",
+            {},
+        ),
+        "face_sharpen": (
+            F,
+            "bokeh: a very gentle unsharp mask on the face (fine detail only, clipped; never a model). 0 = off; 0.35 is "
+            "a typical gentle value. It is the only change bokeh may make to the subject.",
+            {"minimum": 0, "maximum": 1},
         ),
     },
     "graphics": {
@@ -313,6 +357,54 @@ SPEC: dict[str, dict[str, tuple]] = {
         "min_gap": (F, "Seconds at least between two link cards (a mention too soon waits for the next one).", {"minimum": 0}),
         "hold": (F, "Seconds a card stays, clamped to its template's hold window.", {"minimum": 0.5, "maximum": 60}),
     },
+    "camoverlay": {
+        "enabled": (
+            B,
+            "Place the camera over the screen in a bottom corner that keeps clear of the action (screen formats); "
+            "registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on.",
+            {},
+        ),
+        "style": (
+            S,
+            "camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte "
+            "stage, falls back to rounded per sentence group without one).",
+            {"enum": ["rounded", "circle", "cutout"]},
+        ),
+        "size": (
+            F,
+            "camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across).",
+            {"minimum": 0.05, "maximum": 0.6},
+        ),
+        "margin": (F, "camoverlay: gap to the frame edges as a share of the frame width.", {"minimum": 0, "maximum": 0.2}),
+        "face_share": (
+            F,
+            "camoverlay: face height as a share of the rounded frame's height (the framing is relative to the face).",
+            {"minimum": 0.1, "maximum": 0.9},
+        ),
+        "busy": (
+            F,
+            "camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the "
+            "overlay counts as busy.",
+            {"minimum": 0},
+        ),
+        "calm_ratio": (
+            F,
+            "camoverlay: the overlay moves only when the other corner scores below this share of its own.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "min_dwell": (
+            F,
+            "camoverlay: seconds the overlay stays in a corner before it may move (moves happen only between sentence groups).",
+            {"minimum": 0},
+        ),
+        "hide_busy": (
+            F,
+            "camoverlay: when both corners score above this, the overlay ducks out for that sentence group.",
+            {"minimum": 0},
+        ),
+        "morph_s": (F, "camoverlay: seconds of the eased pop in and out.", {"minimum": 0, "maximum": 2}),
+        "shadow": (B, "camoverlay: soft two-layer drop shadow under the overlay.", {}),
+    },
     "captions": {
         "burn": (B, "Burn captions into the master.", {}),
         "style": (
@@ -332,6 +424,27 @@ SPEC: dict[str, dict[str, tuple]] = {
         "srt": (B, "Write captions.srt for platform caption tracks.", {}),
         "vtt": (B, "Write captions.vtt.", {}),
         "max_cps": (F, "Lint: maximum reading speed in characters per second.", {"minimum": 5}),
+        "place": (
+            S,
+            "auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then "
+            "candidates); off = every cue at position.",
+            {"enum": ["auto", "off"]},
+        ),
+        "candidates": (
+            L,
+            "Alternative baselines (shares of the frame height) tried after position, in order.",
+            {"items": {"type": F, "minimum": 0.1, "maximum": 0.98}},
+        ),
+        "busy": (
+            F,
+            "Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only).",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "halo_above": (
+            F,
+            "Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline.",
+            {"minimum": 0, "maximum": 255},
+        ),
     },
     "render": {
         "width": (I, "Master width in pixels.", {"minimum": 16}),

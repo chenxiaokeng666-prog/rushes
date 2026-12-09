@@ -7,6 +7,7 @@
 | [profile-reference.md](profile-reference.md) | Every profile key (generated from the schema) |
 | [stages/](stages/README.md) | One page per stage: why this tool, alternatives, keys, inputs/outputs, GPU backends, how to update |
 | [hardware.md](hardware.md) | CPU baseline, GPU acceleration per stage, extras to install |
+| [explanation/matting-benchmark.md](explanation/matting-benchmark.md) | A real `rushes bench matte` run: speed, memory, stability and halo per engine |
 | [remote-workers.md](remote-workers.md) | Run heavy engines on another machine's GPU over the LAN (`rushes.worker`) |
 | [agents.md](agents.md) | How an AI agent drives Rushes |
 | [components/](components/README.md) | Every third-party component (generated from `components/registry.yaml`) |

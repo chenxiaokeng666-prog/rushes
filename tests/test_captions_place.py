@@ -1,0 +1,188 @@
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from rushes.captions_place import cue_box, place_cues
+
+W, H = 1920, 1080
+CFG = {
+    "place": "auto",
+    "position": 0.915,
+    "candidates": [0.82, 0.70, 0.16],
+    "busy": 0.06,
+    "halo_above": 150,
+    "size": 0.045,
+    "max_chars": 32,
+    "lines": 1,
+}
+
+
+def cue(t0=1.0, t1=2.0, text="A readable caption line"):
+    return {"t0": t0, "t1": t1, "text": text}
+
+
+def overlay(box, out0=0.0, out1=10.0, id="gfx-1"):
+    x, y, w, h = box
+    return {"id": id, "owner": "graphics", "out0": out0, "out1": out1, "box": {"x": x, "y": y, "w": w, "h": h}, "z": 1}
+
+
+def face(box, t0=0.0, t1=10.0, step=0.5):
+    n = int((t1 - t0) / step) + 1
+    return {"samples": [{"t": t0 + i * step, "box": list(box)} for i in range(n)]}
+
+
+def inter(a, b):
+    return max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])) * max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+
+
+def test_default_position_when_clear():
+    [c] = place_cues([cue()], {"samples": []}, [], None, CFG, W, H)
+    assert c["baseline"] == CFG["position"]
+    assert c["style"] == "plain"
+    assert not c.get("warning")
+
+
+def test_cue_moves_up_when_face_below():
+    f = face((0.4, 0.80, 0.2, 0.2))  # a face low in the frame, under the default caption
+    [c] = place_cues([cue()], f, [], None, CFG, W, H)
+    assert c["baseline"] < CFG["position"]
+    assert inter(c["box"], (0.4, 0.80, 0.2, 0.2)) == 0
+
+
+def test_cue_avoids_registered_overlay():
+    ov = overlay((0.25, 0.78, 0.5, 0.22))  # covers the default and the first alternative
+    [c] = place_cues([cue()], {"samples": []}, [ov], None, CFG, W, H)
+    assert c["baseline"] != CFG["position"]
+    assert inter(c["box"], (0.25, 0.78, 0.5, 0.22)) == 0
+    assert not c.get("warning")
+
+
+def test_overlay_outside_cue_window_is_ignored():
+    ov = overlay((0.25, 0.78, 0.5, 0.22), out0=5.0, out1=8.0)
+    [c] = place_cues([cue()], {"samples": []}, [ov], None, CFG, W, H)
+    assert c["baseline"] == CFG["position"]
+
+
+def test_bright_background_uses_halo():
+    [c] = place_cues([cue()], {"samples": []}, [], lambda t0, t1, box: {"busy": 0.0, "luma": 200.0}, CFG, W, H)
+    assert c["style"] == "halo"
+    [d] = place_cues([cue()], {"samples": []}, [], lambda t0, t1, box: {"busy": 0.0, "luma": 90.0}, CFG, W, H)
+    assert d["style"] == "plain"
+
+
+def test_busy_ui_lifts_caption_unless_a_face_is_on_screen():
+    def act(t0, t1, box):
+        return {"busy": 0.2 if box[1] > 0.75 else 0.0, "luma": 80.0}
+
+    [c] = place_cues([cue()], {"samples": []}, [], act, CFG, W, H)
+    assert c["baseline"] == 0.82 or c["box"][1] < 0.75
+    [d] = place_cues([cue()], face((0.4, 0.2, 0.2, 0.3)), [], act, CFG, W, H)
+    assert d["baseline"] == CFG["position"]  # a camera view: the busy-UI rule is for screen content only
+
+
+def test_no_clear_candidate_picks_least_overlap_and_warns():
+    ovs = [overlay((0.0, 0.0, 1.0, 1.0)), overlay((0.4, 0.8, 0.2, 0.2), id="gfx-2")]
+    [c] = place_cues([cue()], {"samples": []}, ovs, None, CFG, W, H)
+    assert c["warning"]
+    assert "overlap" in c["warning"]
+
+
+def test_place_off_keeps_the_fixed_position():
+    ov = overlay((0.25, 0.78, 0.5, 0.22))
+    [c] = place_cues([cue()], {"samples": []}, [ov], None, CFG | {"place": "off"}, W, H)
+    assert c["baseline"] == CFG["position"]
+
+
+_box = st.builds(
+    lambda x, y, w, h: (x, y, min(w, 1 - x), min(h, 1 - y)),
+    st.floats(0, 0.9),
+    st.floats(0, 0.9),
+    st.floats(0.05, 0.6),
+    st.floats(0.05, 0.6),
+)
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    boxes=st.lists(st.tuples(_box, st.floats(0, 5), st.floats(0.5, 5)), max_size=4),
+    t0=st.floats(0, 5),
+    dur=st.floats(0.3, 3),
+    text=st.text(alphabet="abcdefg ", min_size=3, max_size=40),
+)
+def test_placed_cues_never_overlap_overlay_boxes(boxes, t0, dur, text):
+    ovs = [overlay(b, a, a + d, id=f"o{i}") for i, (b, a, d) in enumerate(boxes) if min(b[2], b[3]) > 1e-6]
+    c0 = {"t0": t0, "t1": t0 + dur, "text": text}
+    [c] = place_cues([c0], {"samples": []}, ovs, None, CFG, W, H)
+    live = [o["box"] for o in ovs if o["out0"] < c0["t1"] and c0["t0"] < o["out1"]]
+    live = [(b["x"], b["y"], b["w"], b["h"]) for b in live]
+    clear_exists = any(
+        all(inter(cue_box(c0, base, CFG, W, H), b) <= 1e-12 for b in live) for base in [CFG["position"], *CFG["candidates"]]
+    )
+    hit = sum(inter(c["box"], b) for b in live)
+    if clear_exists:
+        assert hit <= 1e-12 and not c.get("warning")
+    else:
+        assert c["warning"]
+
+
+# ------------------------------------------------------------------------------------------------ the stage
+import json  # noqa: E402
+
+import pytest  # noqa: E402
+
+from rushes.artifacts import write_artifact  # noqa: E402
+
+from .conftest import has_ffmpeg  # noqa: E402
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_stage_places_around_a_registered_overlay(sample_run):
+    from rushes.pipeline import Ctx, run
+    from rushes.profiles import load
+
+    out, take = sample_run.out, sample_run.take
+    prof = load("talking-head", hardware="cpu", overrides=["render.width=640", "render.height=360"])
+    base = json.loads((out / "work" / "captions.json").read_text())["placement"]
+    assert base["mode"] == "auto" and base["warnings"] == []
+    edl = json.loads((out / "work" / "edl.json").read_text())
+    ov = {
+        "id": "fake-1",
+        "kind": "graphic",
+        "owner": "fake",
+        "out0": 0.0,
+        "out1": float(edl["runtime"]),
+        "box": {"x": 0.0, "y": 0.7, "w": 1.0, "h": 0.3},
+        "clip": None,
+        "z": 1,
+    }
+    (out / "work" / "overlays").mkdir(exist_ok=True)
+    write_artifact(out / "work" / "overlays" / "fake.json", "overlays", {"owner": "fake", "overlays": [ov]})
+    assert run(Ctx(take=take, outdir=out, profile=prof), only=["captions"])
+    pl = json.loads((out / "work" / "captions.json").read_text())["placement"]
+    assert pl["cues"] and pl["lifted"] == len(pl["cues"])
+    assert all(c["box"][1] + c["box"][3] <= 0.7 + 1e-9 for c in pl["cues"])
+    ass = (out / "work" / "captions.ass").read_text()
+    ys = {int(x.split(")")[0].split(",")[1]) for x in ass.split("\\pos(")[1:]}
+    assert max(ys) < 0.7 * 360
+
+
+def test_vertical_platform_safe_zone_clamps_position_and_candidates(tmp_path):
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages.captions import caption_cfg
+
+    prof = load("short-vertical", hardware="cpu")
+    ctx = Ctx(take=tmp_path, outdir=tmp_path / "o", profile=prof)
+    C = caption_cfg(ctx, 1080, 1920)["captions"]
+    limit = 1 - 300 / 1920
+    assert C["position"] <= limit + 1e-9
+    assert C["candidates"] and all(c <= limit + 1e-9 for c in C["candidates"])
+    [c] = place_cues([cue()], {"samples": []}, [], None, C, 1080, 1920)
+    assert c["baseline"] <= limit + 1e-9
+
+
+def test_width_estimate_has_a_margin_and_missing_probe_is_recorded():
+    b = cue_box(cue(text="x" * 20), 0.9, CFG, W, H)
+    assert b[2] >= 20 * 0.045 * 0.58 * 1.08 * H / W - 1e-6
+    [c] = place_cues([cue()], {"samples": []}, [], None, CFG, W, H)
+    assert c["luma"] is None  # no picture probe: the stage counts these as no_luma_probe

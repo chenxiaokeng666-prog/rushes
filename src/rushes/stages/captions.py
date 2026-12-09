@@ -6,14 +6,19 @@ a chunk never ends on a function word (it moves to the next chunk); tiny or func
 
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 
 import pysubs2
 
+from .. import overlays as overlays_mod
 from ..artifacts import read_artifact, write_artifact
+from ..captions_place import frame_activity, place_cues
+from ..contract import RushesError
 from ..lint import captions as lint_captions
 from ..pipeline import Ctx, stage
-from ..timeline import from_dicts, words_in_pieces
+from ..timeline import from_dicts, output_fps, to_take, words_in_pieces
 from ..util import log
 
 STOP = set(
@@ -123,7 +128,9 @@ def _color(hexs: str, alpha: int = 0) -> pysubs2.Color:
     return pysubs2.Color(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
 
 
-def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int) -> pysubs2.SSAFile:
+def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int, placed: list[dict] | None = None) -> pysubs2.SSAFile:
+    """ASS for the chunks. ``placed`` (one dict per chunk from ``captions_place.place_cues``) gives each cue its own
+    baseline and style (``halo`` = wide soft dark glow); without it every cue sits at ``captions.position``."""
     C, B = ctx_cfg["captions"], ctx_cfg["brand"]
     subs = pysubs2.SSAFile()
     subs.info.update({"PlayResX": str(W), "PlayResY": str(H), "WrapStyle": "2", "ScaledBorderAndShadow": "yes"})
@@ -143,19 +150,29 @@ def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int) -> pysub
         marginv=0,
     )
     subs.styles["Cap"] = st
-    y = int(H * C["position"])
-    pos = f"{{\\an2\\pos({W // 2},{y})}}"
+    halo = st.copy()
+    halo.outline = round(fs * 0.2, 1)
+    halo.shadow = 0
+    halo.outlinecolor = _color(B.get("outline_color") or "#101010", 0x50)
+    subs.styles["CapHalo"] = halo
+    blur = f"\\blur{round(fs * 0.15, 1)}"
+
+    def at(ci: int) -> tuple[str, str]:
+        p = placed[ci] if placed else None
+        y = int(H * (p["baseline"] if p else C["position"]))
+        glow = bool(p) and p.get("style") == "halo"
+        return f"{{\\an2\\pos({W // 2},{y}){blur if glow else ''}}}", "CapHalo" if glow else "Cap"
+
     accent = (B.get("accent_color") or "#FFFFFF").lstrip("#")
     acc_ass = f"&H00{accent[4:6]}{accent[2:4]}{accent[0:2]}&"
     esc = lambda s: s.replace("{", "(").replace("}", ")").replace("\\", "/")
     for ci, c in enumerate(chunks):
         lines = split_lines(c, C["max_chars"], C["lines"])
         t0, t1 = c[0][0], cue_end(chunks, ci)
+        pos, sty = at(ci)
         if C["style"] == "clean":
             text = "\\N".join(esc(" ".join(x[2] for x in ln)) for ln in lines)
-            subs.append(
-                pysubs2.SSAEvent(start=int(t0 * 1000), end=int(t1 * 1000), style="Cap", text=pos + "{\\fad(80,80)}" + text)
-            )
+            subs.append(pysubs2.SSAEvent(start=int(t0 * 1000), end=int(t1 * 1000), style=sty, text=pos + "{\\fad(80,80)}" + text))
             continue
         flat = [w for ln in lines for w in ln]
         for i, w in enumerate(flat):
@@ -170,7 +187,7 @@ def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int) -> pysub
                     seg.append(f"{{\\1c{acc_ass}\\b1}}{esc(x[2])}{{\\1c&H00FFFFFF&\\b0}}" if k == i else esc(x[2]))
                     k += 1
                 parts.append(" ".join(seg))
-            subs.append(pysubs2.SSAEvent(start=int(s0 * 1000), end=int(s1 * 1000), style="Cap", text=pos + "\\N".join(parts)))
+            subs.append(pysubs2.SSAEvent(start=int(s0 * 1000), end=int(s1 * 1000), style=sty, text=pos + "\\N".join(parts)))
     return subs
 
 
@@ -179,18 +196,69 @@ def caption_cfg(ctx: Ctx, W: int, H: int, overrides: dict | None = None) -> dict
     for plat in ctx.profile.platforms.values():  # vertical platforms: keep captions above the UI safe zone
         sb = plat.get("safe_bottom_px")
         if sb and H > W:
-            C["position"] = min(C["position"], 1 - sb / 1920)
+            limit = 1 - sb / 1920
+            C["position"] = min(C["position"], limit)
+            C["candidates"] = [min(c, limit) for c in C.get("candidates") or []]  # alternatives stay in the safe zone too
     return {"captions": C, "brand": ctx.profile.section("brand_values")}
+
+
+PROBE_FPS = 2.0  # the busy-UI / brightness probe samples the base picture at this rate
+PROBE_WIDTH = 320
+
+
+def _inputs(ctx: Ctx) -> list[Path]:
+    paths = [ctx.w("edl.json"), ctx.w("words.json"), ctx.w("ingest.json"), ctx.w("analysis.json"), *overlays_mod.files(ctx)]
+    try:
+        main = json.loads(ctx.w("ingest.json").read_text()).get("main")
+    except (OSError, ValueError):
+        main = None
+    return paths + ([Path(main)] if main and Path(main).is_file() else [])
+
+
+def faces_in_output(analysis: dict | None, pieces: list, role: str = "main") -> dict:
+    """The face track of one rush in output time: ``{"samples": [{"t", "box"}]}`` for the kept pieces (boxes normalised)."""
+    track = (((analysis or {}).get("rushes") or {}).get(role) or {}).get("faces") or []
+    out = []
+    for p in pieces:
+        for s in track:
+            if s.get("box") and p.src0 <= s["t"] < p.src1:
+                out.append({"t": round(p.out0 + s["t"] - p.src0, 4), "box": s["box"][:4]})
+    return {"samples": sorted(out, key=lambda x: x["t"])}
+
+
+def _probe(ctx: Ctx, cues: list[dict], pieces: list):  # noqa: ANN202
+    """``activity`` over the base picture (busy UI and brightness behind each cue) or None without a picture."""
+    from ..engines.face import decode  # noqa: PLC0415
+    from ..media import probe, video_stream  # noqa: PLC0415
+
+    try:
+        ing = read_artifact(ctx.w("ingest.json"), "ingest")
+        rush = Path(ing["main"])
+        offset = float((ing.get("offsets") or {}).get("main", 0.0) or 0.0)
+        if video_stream(probe(rush)) is None:
+            return None
+        to_rush = lambda t: None if (tk := to_take(pieces, t)) is None else tk + offset  # noqa: E731
+        want = {int(round(r * PROBE_FPS)) for c in cues if (r := to_rush((c["t0"] + c["t1"]) / 2)) is not None}
+        frames = {}
+        for i, g in enumerate(decode(rush, PROBE_FPS, PROBE_WIDTH, "gray")):
+            if i in want:
+                frames[i] = g
+            if i >= max(want, default=-1):
+                break
+        return frame_activity(frames, PROBE_FPS, to_rush) if frames else None
+    except (RushesError, OSError, ValueError, KeyError) as e:
+        log(f"captions: no picture probe ({e}); placement uses faces and overlays only")
+        return None
 
 
 @stage(
     "captions",
     reads=["captions", "brand_values", "render.width", "render.height", "platforms"],
-    inputs=["work/edl.json", "work/words.json"],
+    inputs=_inputs,
     outputs=["work/words_out.json", "work/captions.ass"],
 )
 def captions(ctx: Ctx) -> None:
-    """Output-time words, readable chunks, styled ASS for burn-in, SRT/VTT tracks and a caption lint report."""
+    """Output-time words, readable chunks, styled ASS for burn-in (placed clear of faces and overlays), SRT/VTT tracks and a lint report."""
     edl = read_artifact(ctx.w("edl.json"), "edl")
     words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
     ow = output_words(words, edl["pieces"])
@@ -199,7 +267,23 @@ def captions(ctx: Ctx) -> None:
     cfg = caption_cfg(ctx, W, H)
     C = cfg["captions"]
     chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]))
-    subs = build_subs(chunks, cfg, W, H)
+    cue_list = [
+        {
+            "t0": c[0][0],
+            "t1": cue_end(chunks, ci),
+            "lines": [" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"])],
+        }
+        for ci, c in enumerate(chunks)
+    ]
+    ing_ok = ctx.w("ingest.json").exists()
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") if ing_ok else None
+    pieces = from_dicts(edl["pieces"], output_fps(edl, ing))
+    analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
+    ovs = overlays_mod.load(ctx)
+    auto = C.get("place", "auto") == "auto"
+    activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
+    placed = place_cues(cue_list, faces_in_output(analysis, pieces), ovs, activity, C, W, H) if auto else None
+    subs = build_subs(chunks, cfg, W, H, placed)
     subs.save(str(ctx.w("captions.ass")))
     plain = pysubs2.SSAFile()
     for ci, c in enumerate(chunks):
@@ -228,6 +312,17 @@ def captions(ctx: Ctx) -> None:
             "lint": probs,
             "ends_on_function_word": ends,
             "max_line": max((len(ln) for _, _, t in cues for ln in t.split("\n")), default=0),
+            "placement": {
+                "mode": "auto" if auto else "off",
+                "lifted": sum(1 for p in placed or [] if p["baseline"] != float(C["position"])),
+                "halo": sum(1 for p in placed or [] if p["style"] == "halo"),
+                "no_luma_probe": sum(1 for p in placed or [] if p.get("luma") is None),  # halo could not be decided
+                "warnings": [p["warning"] for p in placed or [] if p.get("warning")],
+                "cues": [
+                    {"t0": p["t0"], "t1": p["t1"], "baseline": p["baseline"], "style": p["style"], "box": list(p["box"])}
+                    for p in placed or []
+                ],
+            },
         },
     )
     log(f"captions: {len(ow)} words, {len(chunks)} cues, {len(probs)} lint notes")

@@ -10,7 +10,7 @@ pass it with `--clip`.
 | File | `nasa-giss-interview_raw_1080p.mp4` |
 | sha256 | `d5abc6f92dfb4b491a892dbbcc16ebe5ad2150736c6425c434cec79d7c20913f` |
 | Format | 1920x1080, H.264, 29.97 fps, AAC, 52.32 s, 36.9 MB |
-| Source | NASA Earth Science Subject Matter Experts Interviews, NASA Scientific Visualization Studio item 14553, https://svs.gsfc.nasa.gov/14553/ (file `Gavin_SVS_Final_Questions_2.mp4`, 3840x2160, released 2024-03-25) |
+| Source | NASA Earth Science Subject Matter Experts Interviews, NASA Scientific Visualization Studio item 14553, https://svs.gsfc.nasa.gov/14553/ (3840x2160 file, released 2024-03-25) |
 | Trim | 129.45 s to 181.75 s of the source (one complete, uncut answer between two black question cards), scaled to 1080p; no other edit |
 | Licence | Public domain (US federal government work). The SVS states "All of our content is in the public domain (unless otherwise noted)" (https://svs.gsfc.nasa.gov/help/); no exception is noted on the item page |
 

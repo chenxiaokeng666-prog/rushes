@@ -20,6 +20,7 @@ import numpy as np
 from scipy import ndimage as ndi
 
 __all__ = [
+    "CARRY",
     "FEATURES",
     "IRIS",
     "OVAL",
@@ -28,6 +29,7 @@ __all__ = [
     "face_width",
     "luma",
     "retouch",
+    "retouch_layer",
     "rgb_in_filter",
     "rgb_out_filter",
     "skin_mask",
@@ -63,7 +65,10 @@ ROI_PAD = 0.12  # face box padding (2.5x above, for the hairline)
 # 1.8 lo and 3 lo (it may reach skin between stubble: beard hair is never redder than the skin beside it).
 GUARD_FLOOR = 5.0
 GUARD_RATIO = 1.5
-MASK_FLOOR = 1.0 / 512  # fresh mask values below this are 0, so the untouched area is exactly untouched
+MASK_FLOOR = 1.0 / 512  # mask values below this are 0 (also after the temporal blend): untouched is exactly untouched
+# The change layer (tone and redness deltas) is blended with the previous frame's, moved with the face, by this weight:
+# the guided filter answers to the camera's grain frame by frame, so without it the evening flickers slightly.
+CARRY = 0.5
 
 # ffmpeg colour conversion flags for every yuv <-> rgb step: swscale's default rounding darkens each round trip by
 # about 1.3 levels; with these the round trip of natural footage stays within 0.1 level.
@@ -189,7 +194,7 @@ def skin_mask(
     fw = face_width(lm)
     x0, y0, x1, y1 = face_box(lm, frame.shape)
     if fw < 4 or x1 - x0 < 4 or y1 - y0 < 4:
-        return out if prev is None else np.asarray(0.5 * prev, np.float32)
+        return out if prev is None else _floor(np.multiply(prev, np.float32(0.5), dtype=np.float32))
     h, w = y1 - y0, x1 - x0
     P = lm - (x0, y0)
     oval = _grow(_poly((h, w), P[OVAL]), OVAL_GROW * fw)
@@ -227,7 +232,13 @@ def skin_mask(
     out = np.multiply(prev, np.float32(0.5), dtype=np.float32)  # 50/50 with the previous frame's mask
     out[y0:y1, x0:x1] += 0.5 * m
     out[y0:y1, x0:x1] *= (1 - (hulls > 0))[..., None]
-    return out
+    return _floor(out)
+
+
+def _floor(m: np.ndarray) -> np.ndarray:
+    """Values below ``MASK_FLOOR`` set to 0 (after the temporal blend too: a fading previous mask ends exactly)."""
+    m[m < MASK_FLOOR] = 0
+    return m
 
 
 def _beard(shape: tuple[int, int], P: np.ndarray) -> np.ndarray:
@@ -284,17 +295,29 @@ def _guided(I: np.ndarray, r: int, eps: float) -> np.ndarray:
     return bf(a) * I + bf(b)
 
 
+Carry = tuple[np.ndarray, tuple[int, int, int, int]]  # a frame's change layer (h, w, 6) [tone, redness] and its box
+
+
 def retouch_layer(
-    frame: np.ndarray, mask: np.ndarray, face_w: float, strength: float, redness: float
-) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int]]:
-    """``retouch`` plus the unrounded change it added (float32, frame units, over the returned box) for measurements."""
+    frame: np.ndarray,
+    mask: np.ndarray,
+    face_w: float,
+    strength: float,
+    redness: float,
+    prev: Carry | None = None,
+    carry: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int], Carry | None]:
+    """``retouch`` plus the unrounded change it added (float32, frame units, over the returned box) for measurements,
+    and this frame's carry state. ``prev``: the previous frame's state (its box already moved with the face, or as
+    is); its tone and redness deltas are blended in by ``carry`` where it overlaps this frame's box (temporal
+    smoothing of the evening; the current mask still bounds every change, so 0 in the mask stays exact)."""
     out = frame.copy()
     m = np.asarray(mask, np.float32)
     if m.ndim == 2:
         m = np.dstack([m, m])
     on = np.maximum(m[..., 0], m[..., 1]) > 0
     if strength == 0 or not on.any():
-        return out, None, (0, 0, 0, 0)
+        return out, None, (0, 0, 0, 0), None
     fw = max(float(face_w), 1.0)
     st = max(SPLIT_MIN, TEXTURE_SPLIT * fw)
     r = max(2, int(GUIDED_R * fw))
@@ -309,7 +332,7 @@ def retouch_layer(
     I = roi / np.float32(full)
     low = ndi.gaussian_filter(I, (st, st, 0), mode="reflect")  # I - low (pores, stubble, lashes) is never modified
     lo2 = _guided(low, r, GUIDED_EPS)
-    d_tone = ndi.gaussian_filter(lo2 - low, (st, st, 0), mode="reflect")  # only the blotch scale: no grain, no shimmer
+    d_tone = ndi.gaussian_filter(lo2 - low, (st, st, 0), mode="reflect")  # only the blotch scale: no grain
     lab = _lab(lo2)
     a = lab[..., 1]
     wgt = mr[..., 0] + 1e-4
@@ -325,9 +348,17 @@ def retouch_layer(
         lab2[:, 1] -= exc[red] * np.float32(redness)
         lab2[:, 0] += 0.5 * np.maximum(lmean[red] - lab1[:, 0] - 1.5, 0) * np.clip(exc[red] / 4, 0, 1)  # red, darker: lift
         d_red[red] = _rgb(lab2) - _rgb(lab1)
-    layer = (np.float32(full * strength) * (mt * d_tone + mr * d_red)).astype(np.float32)
+    d = np.concatenate([d_tone, d_red], -1).astype(np.float32)
+    if prev is not None and carry > 0:
+        pd, (px0, py0, px1, py1) = prev
+        ix0, iy0, ix1, iy1 = max(x0, px0), max(y0, py0), min(x1, px1), min(y1, py1)
+        if ix1 > ix0 and iy1 > iy0:
+            here = d.copy()  # the previous deltas placed in this box; this frame's own where it had none
+            here[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = pd[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0]
+            d = np.float32(carry) * here + np.float32(1 - carry) * d
+    layer = (np.float32(full * strength) * (mt * d[..., :3] + mr * d[..., 3:])).astype(np.float32)
     out[y0:y1, x0:x1] = np.clip(np.rint(roi + layer), 0, full).astype(frame.dtype)
-    return out, layer, (x0, y0, x1, y1)
+    return out, layer, (x0, y0, x1, y1), (d, (x0, y0, x1, y1))
 
 
 def retouch(frame: np.ndarray, mask: np.ndarray, face_w: float, strength: float, redness: float) -> np.ndarray:

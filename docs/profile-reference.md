@@ -115,6 +115,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `pii` | boolean |  | Look for e-mail addresses, phone numbers and card numbers. |
 | `words` | array |  | Extra words or phrases that must not be published (regexes, case-insensitive). |
 | `ocr` | boolean |  | Also OCR kept frames (needs the rushes[ocr] extra). |
+| `redact` | boolean |  | Blur a secret or personal datum found on screen (OCR) in the render instead of failing the run. |
+| `redact_pad` | number | 0..0.2 | Margin added around a blurred on-screen hit, as a share of the frame. |
 | `on_hit` | string | `fail`, `warn`, `cut` | fail = stop before render; warn = report and continue; cut = drop the sentence and continue. |
 
 ## [picture]
@@ -163,9 +165,19 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `enabled` | boolean |  | Very faint deterministic skin evening on the camera's face (frequency separation, guided filter, redness pull; never generative). Writes the mezzanine unless bokeh is also on. Needs the face extra and rushes models fetch mediapipe-face-landmarker (mediapipe-selfie-multiclass sharpens the mask). |
-| `strength` | number | 0..1 | skin: blend of the retouch (0 = untouched; 0.5 faint, 1.0 light). Pores and the high-frequency band are never changed at any strength. |
+| `strength` | number | 0..0.8 | skin: blend of the retouch (0 = untouched; 0.5 faint, 0.8 the most). Pores and the high-frequency band are never changed at any strength. Capped at 0.8: above it the evening's frame-to-frame shimmer on talking footage exceeds the 0.25/255 qa limit. |
 | `redness` | number | 0..1 | skin: share of a red spot's excess a* (over the surrounding skin) removed at full strength. |
 | `protect_beard` | boolean |  | skin: keep the jaw, chin and moustache region out of tone evening (a generic full-beard prior); the hair guard already keeps stubble untouched. |
+
+## [bokeh]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge decontamination; the subject's pixels are never changed). Needs matte.enabled; writes the mezzanine (over skin's retouch when skin is on). Depth comes from depth.engine (flat by default). |
+| `strength` | number | 0..1.5 | bokeh: the largest blur disc's diameter as a share of 2.5 % of the frame width (0 = no blur, 0.8 a fast lens at about a metre, 1.0 stronger). |
+| `keep_sharp` | number | 0..1 | bokeh with a depth engine: objects nearer than the subject by more than this share of the subject-to-background depth span stay sharp (a microphone, a desk edge); unused with depth.engine = flat. |
+| `grain` | boolean |  | bokeh: add the camera's own noise (measured on flat background) back where the blur removed it, so the background does not look plastic next to the face. |
+| `face_sharpen` | number | 0..1 | bokeh: a very gentle unsharp mask on the face (fine detail only, clipped; never a model). 0 = off; 0.35 is a typical gentle value. It is the only change bokeh may make to the subject. |
 
 ## [graphics]
 
@@ -181,6 +193,22 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `min_gap` | number | 0.. | Seconds at least between two link cards (a mention too soon waits for the next one). |
 | `hold` | number | 0.5..60 | Seconds a card stays, clamped to its template's hold window. |
 
+## [camoverlay]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | Place the camera over the screen in a bottom corner that keeps clear of the action (screen formats); registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on. |
+| `style` | string | `rounded`, `circle`, `cutout` | camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte stage, falls back to rounded per sentence group without one). |
+| `size` | number | 0.05..0.6 | camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across). |
+| `margin` | number | 0..0.2 | camoverlay: gap to the frame edges as a share of the frame width. |
+| `face_share` | number | 0.1..0.9 | camoverlay: face height as a share of the rounded frame's height (the framing is relative to the face). |
+| `busy` | number | 0.. | camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the overlay counts as busy. |
+| `calm_ratio` | number | 0..1 | camoverlay: the overlay moves only when the other corner scores below this share of its own. |
+| `min_dwell` | number | 0.. | camoverlay: seconds the overlay stays in a corner before it may move (moves happen only between sentence groups). |
+| `hide_busy` | number | 0.. | camoverlay: when both corners score above this, the overlay ducks out for that sentence group. |
+| `morph_s` | number | 0..2 | camoverlay: seconds of the eased pop in and out. |
+| `shadow` | boolean |  | camoverlay: soft two-layer drop shadow under the overlay. |
+
 ## [captions]
 
 | Key | Type | Allowed | What it does |
@@ -195,6 +223,10 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `srt` | boolean |  | Write captions.srt for platform caption tracks. |
 | `vtt` | boolean |  | Write captions.vtt. |
 | `max_cps` | number | 5.. | Lint: maximum reading speed in characters per second. |
+| `place` | string | `auto`, `off` | auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then candidates); off = every cue at position. |
+| `candidates` | array |  | Alternative baselines (shares of the frame height) tried after position, in order. |
+| `busy` | number | 0..1 | Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only). |
+| `halo_above` | number | 0..255 | Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline. |
 
 ## [render]
 
@@ -310,6 +342,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `model` | string | BiRefNet model: auto (CPU or a GPU with under 10 GB of memory -> general-lite; 10 GB or more -> portrait; 24 GB or more -> hr-matting), or one named explicitly (always wins): hr-matting (2048 px input, best hair), portrait (1024 px) or general-lite (1024 px, fastest). Fetch it first: rushes models fetch birefnet-<model>. |
 | `temporal` | number | Strength of the motion-adaptive temporal alpha filter: 0 = per-frame mattes, 1 = strongest smoothing on still pixels (moving pixels always follow the new frame). |
 | `mediapipe_model` | string | matte/mediapipe segmenter: multiclass (hair is its own class; person = 1 - background) or selfie (smaller, single class). |
+
+## [depth.params]
+
+| Key | Type | What it does |
+|---|---|---|
+| `vda_short_side` | integer | depth/vda-small: the short side of the frames the model sees, px (a multiple of 14; 280 is its native CPU size, 504x280 for 16:9). The long side follows the aspect ratio, capped at 504x280 pixels' worth. |
 
 ## brand.toml `[brand]`
 

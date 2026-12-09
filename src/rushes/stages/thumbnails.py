@@ -16,14 +16,13 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 from PIL import Image
 
+from .. import redact
 from ..artifacts import read_artifact, write_artifact
 from ..contract import RushesError
 from ..engines.thumbnail_render import ThumbReq, font_file
@@ -48,13 +47,6 @@ def _inputs(ctx: Ctx) -> list[Path]:
     return [ctx.w(f"{n}.json") for n in names] + [ctx.o("meta.json"), ctx.take / TAKE_EDITS.removeprefix("<take>/")] + tpl
 
 
-def _read_json(p: Path) -> Any:
-    try:
-        return json.loads(p.read_text())
-    except (OSError, ValueError):
-        return None
-
-
 # ------------------------------------------------------------------------------------------------- which times
 def _out_windows_to_src(pieces: list[dict], t0: float, t1: float) -> list[tuple[float, float]]:
     """Output seconds [t0, t1) -> source (take) second windows, through the EDL pieces."""
@@ -70,16 +62,11 @@ def _out_windows_to_src(pieces: list[dict], t0: float, t1: float) -> list[tuple[
 
 
 def redaction_windows(ctx: Ctx, pieces: list[dict]) -> list[tuple[float, float]]:
-    """Take-time windows that show something redacted (``work/redact.json``, ``rushes.redact/1``, read defensively:
-    a missing or unreadable file redacts nothing)."""
-    doc = _read_json(ctx.w("redact.json"))
-    boxes = doc.get("boxes") if isinstance(doc, dict) else None
+    """Take-time windows that show something redacted: the boxes of ``work/redact.json`` (``rushes.redact/1``, output
+    seconds, `rushes.redact.load`; none when the file is missing) mapped back through the EDL pieces."""
     out: list[tuple[float, float]] = []
-    for b in boxes or []:
-        try:
-            out += _out_windows_to_src(pieces, float(b["t0"]), float(b["t1"]))
-        except (KeyError, TypeError, ValueError):
-            continue
+    for b in redact.load(ctx):
+        out += _out_windows_to_src(pieces, float(b["t0"]), float(b["t1"]))
     return out
 
 

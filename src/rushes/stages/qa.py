@@ -3,10 +3,12 @@
 Gates: resolution, frame count (master frames == sum of piece frames), A/V duration match, integrated loudness and true peak (measured on the delivered AAC), no clipping,
 ``audio_offset`` (the delivered audio against the spliced source voice, within half a frame), with ``audio.chain = "voice"`` the voice dynamics gates (``crest`` and ``pause_floor`` measured on the delivered AAC,
 ``limiter`` = the master limiter's share of time in gain reduction from work/audio.json),
-no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean, EDL valid,
+no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean (on-screen hits blurred by the render are listed under
+``info.redactions``, masked), EDL valid,
 caption lint, content lint on the captions, and, when the matte stage ran, matte stability and empty-matte gates
 (``matte_stability``, ``matte_empty``), and when the skin stage retouched a piece, the skin limits (``skin_change_mean``,
-``skin_texture``, ``skin_shimmer``, ``skin_outside``). Writes out/qa.json and a contact sheet.
+``skin_texture``, ``skin_shimmer``, ``skin_outside``), and when the bokeh stage blurred a piece, its halo, plate flicker
+and subject gates (``bokeh_halo``, ``bokeh_plate_flicker``, ``bokeh_subject``). Writes out/qa.json and a contact sheet.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from ..media import count_frames, detect_runs, probe
 from ..pipeline import MEZZ_DIR, Ctx, StageFailed, stage
 from ..timeline import from_dicts, output_fps
 from ..util import log, run
+from .bokeh import bokeh_gates
+from .camoverlay import notices as camoverlay_notices
 from .matte import matte_gates
 from .skin import skin_gates
 
@@ -70,7 +74,7 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     ],
     inputs=[
         *("out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"),
-        *("work/matte.json", "work/skin.json", "work/audio.json"),
+        *("work/matte.json", "work/skin.json", "work/bokeh.json", "work/audio.json", "work/camoverlay.json"),
     ],
     outputs=["out/qa.json"],
     tool="ffmpeg",
@@ -154,8 +158,11 @@ def qa(ctx: Ctx) -> None:
     g["frame_count"] = got == want
     scan = read_artifact(ctx.w("scan.json"), "scan") if ctx.w("scan.json").exists() else {"review": []}
     g["scan_clean"] = not scan.get("review")
+    if scan.get("redacted"):  # on-screen hits the render blurred: listed with what they were, masked, never the text
+        info["redactions"] = scan["redacted"][:50]
     cj = read_artifact(ctx.w("captions.json"), "captions") if ctx.w("captions.json").exists() else {"lint": []}
     info["caption_lint"] = cj.get("lint", [])[:20]
+    info["caption_placement_warnings"] = (cj.get("placement") or {}).get("warnings", [])[:20]
     g["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
     text = " ".join(w[2] for w in ow)
     hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
@@ -171,12 +178,23 @@ def qa(ctx: Ctx) -> None:
         sg, sinfo = skin_gates(read_artifact(ctx.w("skin.json"), "skin"))
         g.update(sg)
         info.update(sinfo)
+    if ctx.w("bokeh.json").exists():
+        bg, binfo = bokeh_gates(read_artifact(ctx.w("bokeh.json"), "bokeh"))
+        g.update(bg)
+        info.update(binfo)
+    notes: list[str] = []  # reported, never a failure
+    if ctx.w("camoverlay.json").exists():
+        notes += camoverlay_notices(read_artifact(ctx.w("camoverlay.json"), "camoverlay"))
+    for n in notes:
+        log(f"qa: notice: {n}")
     warn_only = set(Q.get("warn_only") or [])
     failed = [k for k, ok in g.items() if not ok and k not in warn_only]
     warned = [k for k, ok in g.items() if not ok and k in warn_only]
     if Q["contact_sheet"]:
         contact_sheet(str(F), str(ctx.o("contact.jpg")), dur)
     res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": str(F)}
+    if notes:
+        res["notices"] = notes
     write_artifact(ctx.o("qa.json"), "qa", res)
     if not failed and not ctx.p("render.keep_mezzanine", False):  # ADR 0006: the mezzanine goes once the master passed
         for d in (MEZZ_DIR, "render"):
