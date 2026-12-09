@@ -136,12 +136,12 @@ def busy_failure(e: WorkerBusy) -> EngineError:
 
 
 def cpu_estimate_s(engine_id: str, backend: str, seconds: float | None) -> float | None:
-    """Seconds ``engine_id`` would take on ``backend`` for ``seconds`` of video at its DESIGN 13 budget (`bench.BUDGETS`,
+    """Seconds ``engine_id`` would take on ``backend`` for ``seconds`` of video at its DESIGN 13 budget (`budgets.BUDGETS`,
     real-time factor of the backend's class), or None without a budget or a duration. A budget, not a measurement:
     real hardware can be much slower."""
     if seconds is None:
         return None
-    from ..bench import BUDGETS  # noqa: PLC0415 - bench imports this module
+    from .budgets import BUDGETS  # noqa: PLC0415
 
     b = backend.removeprefix(PREFIX)
     cls = "cpu" if b == "cpu" else ("dgpu" if b in ("cuda", "directml") else "igpu")

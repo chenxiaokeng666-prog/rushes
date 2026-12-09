@@ -39,6 +39,7 @@ import numpy as np
 
 from .contract import RushesError
 from .engines import EngineCtx, EngineError, port
+from .engines.budgets import BUDGETS  # the DESIGN 13 budgets (bench.BUDGETS)
 from .engines.ports import Engine
 from .engines.remote import Client, RemoteEngine, config_from_env, worker_for
 from .engines.select import probed_backends
@@ -49,11 +50,6 @@ from .util import log
 STATIC_DIFF = 0.004  # mean |luma difference| between two source frames at most this: a still shot
 HALO_STRIDE = 3  # halo is measured on every third frame (it is the slow metric)
 GPU_NOT_RUN = "no GPU execution provider on the benchmark machine"
-# DESIGN 13, real-time factors for 1080p30 on CPU / iGPU / dGPU; the nightly check allows +-30 %.
-BUDGETS: dict[str, dict[str, float]] = {
-    "matte/mediapipe": {"cpu": 0.8, "igpu": 0.5, "dgpu": 0.3},
-    "matte/birefnet": {"cpu": 15.0, "igpu": 4.0, "dgpu": 1.5},
-}
 TOLERANCE = 0.30
 FIELDS = ("frames", "wall_s", "fps", "rtf", "peak_rss_gb", "stability", "halo", "halo_p95", "area")
 
