@@ -135,6 +135,8 @@ def hyperframes_status() -> dict[str, Any]:
         st["reason"] = f"HyperFrames {HYPERFRAMES_PIN} is not installed in {d}"
     elif ch is None:
         st["reason"] = f"the pinned headless browser (chrome-headless-shell {CHROME_PIN}) is not installed in {d}"
+    elif _manifest(d).get("lock_sha256") != _sha256(LOCK_DIR / "package-lock.json"):
+        st["reason"] = f"the install in {d} was made from another lockfile: reinstall (rushes tools install hyperframes --force)"
     else:
         st["ok"] = True
     return st

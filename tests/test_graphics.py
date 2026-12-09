@@ -147,6 +147,27 @@ def test_link_card_once_per_link_and_min_gap(ctx_factory):
         assert c["f1"] - c["f0"] == round(c["out1"] * FPS) - round(c["out0"] * FPS)  # on the output frame grid
 
 
+def test_link_mention_that_cannot_show_does_not_use_up_the_link(ctx_factory, monkeypatch):
+    from rushes.stages import graphics as gs
+
+    real, calls = gs.load_spec, {"n": 0}
+
+    def first_link_card_cannot_fit(d):  # noqa: ANN001
+        spec = real(d)
+        if spec["kind"] == "link-card":
+            calls["n"] += 1
+            if calls["n"] == 1:  # the first mention is skipped (its card cannot be shown)
+                spec = {**spec, "hold": {"min": 59.0, "max": 60.0}}
+        return spec
+
+    monkeypatch.setattr(gs, "load_spec", first_link_card_cannot_fit)
+    words = _said("see the example docs page", 5.0) + _said("the example docs again", 30.0)
+    links = {"example docs": {"label": "Example docs", "url": "https://example.org/docs"}}
+    ctx = _ctx(ctx_factory, words=words, runtime=60.0, **{"graphics.link_cards": True, "graphics.links": links})
+    got = [round(c["out0"], 2) for c in gs.cues(ctx) if c["kind"] == "link-card"]
+    assert got == [30.3]  # neither marked shown nor counted for min_gap by the skipped mention
+
+
 def test_graphic_avoids_face_and_camoverlay(ctx_factory, fake_graphics):
     from rushes.stages.graphics import place
 
@@ -215,6 +236,56 @@ def test_fake_engine_clip_has_alpha_and_exact_frames(tmp_path):
     top = lambda a: int(np.argmax(a[..., 3].max(axis=1) > 0)) if a[..., 3].any() else a.shape[0]
     assert top(first) > top(mid)  # it arrives from below (binary opacity: on, displaced, at its first frame)
     assert top(last) <= top(mid)  # and exits onward, upward
+
+
+@ffmpeg_only
+def test_conform_pads_short_render_with_transparent_frame_and_fails_beyond(tmp_path):
+    from rushes.engines.graphics import conform
+    from rushes.engines.ports import EngineCtx, EngineError
+
+    req = GraphicsReq(resolve("lower-third/clean"), {"title": "T"}, 1.0, FPS, 160, 64)
+    res = fake_engine().run(req, EngineCtx(backend="cpu", scratch=tmp_path, params={}, log=lambda s: None))
+    assert res.frames == 30 and _rgba(res.clip, 29)[..., 3].max() == 255  # the card is visible on its last frame
+    assert conform(res.clip, 31, FPS) == 30
+    assert count_frames(res.clip) == 31
+    assert _rgba(res.clip, 30)[..., 3].max() == 0  # the added frame is transparent, not a clone of the card
+    with pytest.raises(EngineError) as e:
+        conform(res.clip, 34, FPS)  # 3 frames short
+    assert e.value.envelope_kind == "gate_failed"
+
+
+def test_template_lint_checks_accent_text_contrast_and_exit_wrapper(tmp_path):
+    d = _copy("chapter-card/clean", tmp_path)
+    spec = json.loads((d / "params.json").read_text())
+    spec["colors"]["accent"] = "#2a2d33"  # dark accent on a dark surface: the eyebrow text vanishes
+    (d / "params.json").write_text(json.dumps(spec))
+    assert any("accent contrast" in e for e in lint_template(d))
+    d2 = _copy("lower-third/clean", tmp_path / "b")
+    spec = json.loads((d2 / "params.json").read_text())
+    spec["colors"]["accent"] = "#2a2d33"  # the lower third uses the accent only for its bar: allowed
+    (d2 / "params.json").write_text(json.dumps(spec))
+    assert lint_template(d2) == []
+    (d2 / "index.html").write_text((d2 / "index.html").read_text().replace(" data-exit", ""))
+    assert any("data-exit" in e for e in lint_template(d2))
+
+
+def test_status_asks_for_reinstall_when_lockfile_changed(tmp_path, monkeypatch):
+    d = tmp_path / "hf"
+    (d / "node_modules" / "hyperframes" / "bin").mkdir(parents=True)
+    (d / "node_modules" / "hyperframes" / "package.json").write_text(json.dumps({"version": tools.HYPERFRAMES_PIN}))
+    tools.hyperframes_bin(d).write_text("")
+    exe = d / "chrome" / "chrome-headless-shell"
+    exe.parent.mkdir()
+    exe.write_text("")
+    man = {"chrome": str(exe), "lock_sha256": "0" * 64}
+    (d / tools.MANIFEST).write_text(json.dumps(man))
+    monkeypatch.setenv("RUSHES_HYPERFRAMES_DIR", str(d))
+    monkeypatch.setattr(tools, "find_node", lambda d=None: ("/usr/bin/node", ""))
+    st = tools.hyperframes_status()
+    assert not st["ok"] and "reinstall" in st["reason"]
+    man["lock_sha256"] = tools._sha256(tools.LOCK_DIR / "package-lock.json")  # noqa: SLF001
+    (d / tools.MANIFEST).write_text(json.dumps(man))
+    assert tools.hyperframes_status()["ok"]
 
 
 def _rgba(clip: Path, n: int) -> np.ndarray:

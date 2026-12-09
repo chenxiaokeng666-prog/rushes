@@ -79,8 +79,16 @@ def lint_template(d: Path) -> list[str]:
         spec = json.loads(texts[spec_p])
     except ValueError as e:
         return [*errs, f"params.json: not valid JSON: {e}"]
-    errs += _spec(spec if isinstance(spec, dict) else {})
+    errs += _spec(spec if isinstance(spec, dict) else {}, accent_text=accent_is_text(html))
     return errs
+
+
+_ACCENT_TEXT = re.compile(r"(?<![\w-])color\s*:\s*var\(--accent\b", re.I)
+
+
+def accent_is_text(html: str) -> bool:
+    """True when the template paints text in the accent colour (``color: var(--accent)``)."""
+    return bool(_ACCENT_TEXT.search(html))
 
 
 def _remote(name: str, txt: str) -> list[str]:
@@ -127,9 +135,12 @@ def _root(html: str) -> list[str]:
     m = re.search(r"<[^>]*\bdata-composition-id\s*=\s*[\"'][^\"']+[\"'][^>]*>", html)
     if not m:
         return ["index.html: no composition root (an element with data-composition-id)"]
-    return [
+    errs = [
         f"index.html: composition root lacks {a}" for a in ("data-width", "data-height", "data-duration") if a not in m.group(0)
     ]
+    if not re.search(r"<[^>]*\bdata-exit\b[^>]*>", html):
+        errs.append("index.html: no exit wrapper (data-exit): the parts must leave as one group")
+    return errs
 
 
 def _num(v: Any) -> float | None:
@@ -142,7 +153,7 @@ def _within(errs: list[str], where: str, v: Any, lo: float, hi: float, unit: str
         errs.append(f"params.json: {where} = {v!r} is outside {lo}..{hi}{unit}")
 
 
-def _spec(spec: dict) -> list[str]:
+def _spec(spec: dict, accent_text: bool = False) -> list[str]:
     errs: list[str] = []
     for k in ("kind", "params", "box", "anchors", "hold", "colors", "motion"):
         if k not in spec:
@@ -168,7 +179,7 @@ def _spec(spec: dict) -> list[str]:
     if lo is None or hi is None or not 0 < lo <= hi <= 60:
         errs.append(f"params.json: hold {hold!r} must satisfy 0 < min <= max <= 60 s")
     errs += _motion(spec.get("motion") or {}, box)
-    errs += _contrast(spec.get("colors") or {})
+    errs += _contrast(spec.get("colors") or {}, accent_text)
     return errs
 
 
@@ -224,14 +235,23 @@ def contrast_ratio(a: tuple[float, float, float], b: tuple[float, float, float])
     return (la + 0.05) / (lb + 0.05)
 
 
-def _contrast(colors: dict) -> list[str]:
-    text, surf = _rgba(colors.get("text", "")), _rgba(colors.get("surface", ""))
-    if text is None or surf is None or _rgba(colors.get("accent", "")) is None:
-        return ["params.json: colors.text, colors.surface and colors.accent must be #rrggbb (the surface may add an alpha byte)"]
-    worst = min(
-        contrast_ratio(text[:3], tuple(surf[3] * s + (1 - surf[3]) * bg for s in surf[:3]))  # type: ignore[arg-type]
+def surface_contrast(fg: str, surface: str) -> float | None:
+    """Worst contrast of colour ``fg`` on ``surface`` composited over black and over white (None if unparsable)."""
+    a, surf = _rgba(fg), _rgba(surface)
+    if a is None or surf is None:
+        return None
+    return min(
+        contrast_ratio(a[:3], tuple(surf[3] * s + (1 - surf[3]) * bg for s in surf[:3]))  # type: ignore[arg-type]
         for bg in (0.0, 1.0)
     )
-    return (
-        [] if worst >= MIN_CONTRAST else [f"params.json: text contrast {worst:.2f} against the surface is under {MIN_CONTRAST}"]
-    )
+
+
+def _contrast(colors: dict, accent_text: bool = False) -> list[str]:
+    if any(_rgba(colors.get(k, "")) is None for k in ("text", "surface", "accent")):
+        return ["params.json: colors.text, colors.surface and colors.accent must be #rrggbb (the surface may add an alpha byte)"]
+    errs = []
+    for k in ("text", "accent") if accent_text else ("text",):
+        worst = surface_contrast(colors[k], colors["surface"]) or 0.0
+        if worst < MIN_CONTRAST:
+            errs.append(f"params.json: {k} contrast {worst:.2f} against the surface is under {MIN_CONTRAST}")
+    return errs

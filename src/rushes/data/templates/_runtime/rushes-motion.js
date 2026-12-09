@@ -7,9 +7,11 @@
 //   arrival  waterfall entry (cut-the-curve 6): binary visibility, each part starts overlap_frames before the
 //            previous one settles, travels from below by its weight's share of the frame, eased power4.out, its blur
 //            falling from the peak (10 px text, up to 20 px surfaces) to 0.
-//   exit     the mirror: power4.in over exit.duration, the same distance onward in the same direction, blur rising to
-//            the peak, hidden at the last frame (cut at peak velocity). No opacity tween: blur and opacity on one
-//            element break headless compositing.
+//   exit     the mirror, on the shared wrapper ([data-exit]) so the parts leave as one group: every part settled,
+//            the wrapper moves the heavy travel onward in the same direction with power4.in over exit.duration, its
+//            blur rising to the text peak. The clip's last frame is mid-exit (near peak velocity); the cut to the
+//            picture after it is the end of the clip. No opacity tween: blur and opacity on one element break
+//            headless compositing.
 (function () {
   "use strict";
   var V = window.RUSHES_VARS || {};
@@ -59,26 +61,34 @@
   });
   var exitDur = Number(exit.duration) || 0.3;
   var exitAt = duration - exitDur;
+  var group = document.querySelector("[data-exit]");
+  var groupBase = ""; // the wrapper carries no transform of its own (templates centre it with flex)
+  var groupTravel = Number((weights.heavy || weights.normal || { travel: 0.065 }).travel) * unit;
+  var groupPeak = Number(blur.text) || 0;
+
+  function place(el, base, y, b) {
+    el.style.transform = base + "translate3d(0," + y.toFixed(3) + "px,0)";
+    el.style.filter = b > 0.01 ? "blur(" + (b * scale).toFixed(3) + "px)" : "none";
+  }
 
   function renderAt(time) {
+    var exiting = time >= exitAt;
+    var q = exiting ? easeOut(clamp((time - exitAt) / exitDur)) : 0;
+    if (group) place(group, groupBase, exiting ? -dir * groupTravel * q : 0, exiting ? groupPeak * q : 0);
     parts.forEach(function (p) {
-      var y, b;
       if (time < p.start || time >= duration) {
         p.el.style.visibility = "hidden";
         return;
       }
-      if (time >= exitAt) {
-        var q = easeOut(clamp((time - exitAt) / exitDur));
-        y = -dir * p.travel * q;
-        b = p.peak * q;
+      p.el.style.visibility = "visible";
+      if (exiting && group) {
+        place(p.el, "", 0, 0); // settled: the wrapper carries the exit
+      } else if (exiting) {
+        place(p.el, "", -dir * groupTravel * q, p.peak * q);
       } else {
         var e = easeIn(clamp((time - p.start) / p.dur));
-        y = dir * p.travel * (1 - e);
-        b = p.peak * (1 - e);
+        place(p.el, "", dir * p.travel * (1 - e), p.peak * (1 - e));
       }
-      p.el.style.visibility = "visible";
-      p.el.style.transform = "translate3d(0," + y.toFixed(3) + "px,0)";
-      p.el.style.filter = b > 0.01 ? "blur(" + (b * scale).toFixed(3) + "px)" : "none";
     });
   }
   window.addEventListener("hf-seek", function (ev) { renderAt(ev.detail.time); });

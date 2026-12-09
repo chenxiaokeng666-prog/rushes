@@ -36,7 +36,7 @@ from ..engines.graphics import GraphicsReq
 from ..media import count_frames
 from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
 from ..templates import BUILTIN_DIR, FONTS_DIR, fill_params, load_spec, resolve
-from ..templates.lint import lint_template
+from ..templates.lint import MIN_CONTRAST, accent_is_text, lint_template, surface_contrast
 from ..timeline import Piece, from_dicts, output_fps, to_output, words_in_pieces
 from ..util import log
 
@@ -99,10 +99,11 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
     out: list[dict] = []
     skipped: list[dict] = []
 
-    def add(kind: str, template: str, params: dict, t0: float | None, why: str, end_at: float | None = None) -> None:
+    def add(kind: str, template: str, params: dict, t0: float | None, why: str, end_at: float | None = None) -> bool:
+        """Append the cue; False (with the reason in ``skipped``) when it cannot be shown."""
         if t0 is None:
             skipped.append({"kind": kind, "reason": f"{why}: not in the edit"})
-            return
+            return False
         tdir = resolve(template)
         spec = load_spec(tdir)
         h = spec.get("hold") or {}
@@ -113,7 +114,7 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
         f0, f1 = round(max(0.0, t0) * fps), min(round((t0 + dur) * fps), round(runtime * fps))
         if (f1 - f0) / fps < lo - 1e-6:
             skipped.append({"kind": kind, "reason": f"{why}: under {lo} s before the end", "t": round(t0, 3)})
-            return
+            return False
         out.append(
             {
                 "kind": kind,
@@ -129,6 +130,7 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
                 "why": why,
             }
         )
+        return True
 
     sents = _read(ctx, "sentences", [])
     lt = ctx.p("graphics.lower_third") or {}
@@ -165,15 +167,15 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
         for t, phrase in mentions:
             if phrase in shown or (last is not None and t - last < gap):
                 continue
-            shown.add(phrase)
-            last = t
             ln = links[phrase] or {}
             params = {"label": ln.get("label") or phrase, "url": _display_url(ln.get("url", ""))}
-            add("link-card", f"link-card/{style}", params, t, f"link {phrase!r}")
+            if add("link-card", f"link-card/{style}", params, t, f"link {phrase!r}"):  # a skipped mention waits for the next
+                shown.add(phrase)
+                last = t
         for phrase in links:
             if phrase not in shown:
                 said = any(p == phrase for _, p in mentions)
-                why = "every mention within graphics.min_gap of another link card" if said else "never said in the edit"
+                why = "no mention could be shown (min_gap, end of the video)" if said else "never said in the edit"
                 skipped.append({"kind": "link-card", "reason": f"link {phrase!r}: {why}"})
 
     ec = ctx.p("graphics.end_card") or {}
@@ -252,7 +254,28 @@ def _inputs(ctx: Ctx) -> list[Path]:
     names = ("edl", "words", "sentences", "analysis", "ingest")
     tpl = sorted(p for p in BUILTIN_DIR.rglob("*") if p.is_file()) + sorted(p for p in FONTS_DIR.iterdir() if p.is_file())
     others = [f for f in overlays.files(ctx) if f.stem != "graphics"]
-    return [ctx.w(f"{n}.json") for n in names] + [ctx.take / TAKE_EDITS.removeprefix("<take>/")] + others + tpl
+    fd = ctx.p("brand_values.font_dir")
+    brand_fonts = sorted(p for p in Path(fd).iterdir() if p.is_file()) if fd and Path(fd).is_dir() else []
+    return [ctx.w(f"{n}.json") for n in names] + [ctx.take / TAKE_EDITS.removeprefix("<take>/")] + others + tpl + brand_fonts
+
+
+def _extra_for(c: dict, extra: dict) -> dict:
+    """``extra`` for one cue: the brand accent is dropped (the template's own kept) when the template paints text in the
+    accent and the brand accent reads under the lint's contrast against the template's surface."""
+    accent = (extra.get("colors") or {}).get("accent")
+    if not accent:
+        return extra
+    tdir = Path(c["template_dir"])
+    if not accent_is_text((tdir / "index.html").read_text()):
+        return extra
+    surface = (load_spec(tdir).get("colors") or {}).get("surface", "")
+    worst = surface_contrast(accent, surface)
+    if worst is not None and worst >= MIN_CONTRAST:
+        return extra
+    log(
+        f"graphics: {c['id']}: brand accent {accent} is too faint as text on {c['template']} ({worst or 0:.2f}); template accent kept"
+    )
+    return {k: v for k, v in extra.items() if k != "colors"}
 
 
 def _record(ctx: Ctx, doc: dict) -> None:
@@ -307,7 +330,9 @@ def graphics(ctx: Ctx) -> None:
             skipped.append({"kind": c["kind"], "reason": f"{c['why']}: no anchor clear of the face and overlays", "t": c["out0"]})
             continue
         n = c["f1"] - c["f0"]
-        req = GraphicsReq(Path(c["template_dir"]), {**c["params"], **extra}, n / fps, fps, round(box[2] * W), round(box[3] * H))
+        req = GraphicsReq(
+            Path(c["template_dir"]), {**c["params"], **_extra_for(c, extra)}, n / fps, fps, round(box[2] * W), round(box[3] * H)
+        )
         res, _backend, scratch = eng.attempt(req, ctx)
         clip = gdir / f"{c['id']}.mov"
         shutil.copyfile(res.clip, clip)

@@ -133,17 +133,28 @@ def prepare_project(req: GraphicsReq, dst: Path) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------------------------- clip checks
+MAX_PAD = 1  # a render may come up at most this many frames short; the gap is filled with transparent frames
+
+
 def conform(clip: Path, n: int, fps: float) -> int:
-    """Make ``clip`` hold exactly ``n`` frames: extra frames are dropped (stream copy; ProRes is intra-only), missing
-    ones cloned from the last (re-encoded as ProRes 4444). Returns the count before conforming."""
+    """Make ``clip`` hold exactly ``n`` frames: extra frames are dropped (stream copy; ProRes is intra-only). A clip
+    at most ``MAX_PAD`` frames short is padded with fully transparent frames (never a clone of a visible card); a
+    shorter one is an engine failure reported as ``gate_failed``. Returns the count before conforming."""
     have = count_frames(clip)
     if have == n:
         return have
+    if have < n - MAX_PAD:
+        raise EngineError(
+            "failed",
+            f"{clip.name}: the render made {have} frames, the cue needs {n}",
+            fix="report the engine bug; a short render is never stretched",
+            envelope_kind="gate_failed",
+        )
     tmp = clip.with_name(clip.stem + ".conform" + clip.suffix)
     if have > n:
         cmd = ["-i", str(clip), "-map", "0:v:0", "-frames:v", str(n), "-c", "copy"]
     else:
-        pad = f"tpad=stop_mode=clone:stop={n - have}"
+        pad = f"format=rgba,tpad=stop_mode=add:stop={n - have}:color=black@0"
         cmd = ["-i", str(clip), "-map", "0:v:0", "-vf", pad, "-frames:v", str(n), "-c:v", "prores_ks", "-profile:v", "4444"]
         cmd += ["-pix_fmt", "yuva444p10le"]
     subprocess.run(["ffmpeg", "-v", "error", "-y", *cmd, str(tmp)], check=True, capture_output=True)

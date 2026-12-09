@@ -25,16 +25,24 @@ browser never touches camera or screen footage (ADR 0008).
 `<kind>/<style>` folders with `index.html` and `params.json` (`rushes/data/templates`): `lower-third/clean`,
 `link-card/clean`, `chapter-card/clean`, `end-card/clean`. Text comes from parameters with neutral defaults; fonts from
 the brand (`brand_values.font` + `font_dir`) or the bundled Inter (OFL-1.1, `rushes/data/fonts/OFL-inter.txt`); the
-accent colour from `brand_values.accent_color`. Motion follows cut-the-curve: arrivals are waterfall entries (binary
+accent colour from `brand_values.accent_color` (kept out of a template that paints text in the accent when it would
+read under 4.5:1 on the template's surface). A brand's own template folder (DESIGN `templates_dir`, shadowing built-ins
+by name) is supported by `rushes.templates.resolve(name, extra)` but not wired yet: the brand file has no
+`templates_dir` key in this release, so the stage uses the built-ins. Motion follows cut-the-curve: arrivals are waterfall entries (binary
 visibility, each part starting one frame before the previous settles, `power4.out`, travel 3.5-6.5 % of the frame
 height by weight, blur falling from 10 px on text and 18 px on surfaces), exits are the mirror (`power4.in`, the same
-distance onward, cut at peak velocity).
+distance onward, cut at peak velocity). On exit the whole card moves as one group: the `data-exit` wrapper travels the
+heavy weight's distance with `power4.in` and blurs to the text peak; the clip's last frame is mid-exit.
 
 **Template lint** (run on every template the stage uses; fails the stage): no `http(s)://` or protocol-relative
 reference anywhere, local references stay in the folder, fonts are `var(--font)` or declared, the composition root is
 there, arrival eases `power4.out`/`expo.out`, exit `power4.in`, no linear easing, per-part arrivals 0.08-0.30 s, exits
 0.15-0.45 s, overlap 1-2 frames, travel at most 12 % of the frame, blur at most 10 px on text and 20 px on surfaces
-(18-20 px on a full-frame surface), text contrast at least 4.5 against the surface over black and white.
+(18-20 px on a full-frame surface), an exit wrapper (`data-exit`), text contrast at least 4.5 against the surface over
+black and white (the accent too when the template paints text in it).
+
+A render that comes back more than one frame short fails the stage (`gate_failed`); one frame short is padded with a
+fully transparent frame, never a copy of the card.
 
 ## Why this tool
 
@@ -71,7 +79,7 @@ Alternatives: Remotion 4.x (plugin only, source-available), Playwright stills (t
 ## Inputs and outputs
 
 - Input: `work/edl.json`, `work/words.json`, `work/sentences.json`, `work/analysis.json`, `<take>/edits.json`, other
-  stages' `work/overlays/<stage>.json`, the templates and fonts.
+  stages' `work/overlays/<stage>.json`, the templates, the bundled fonts and the brand's `font_dir` files.
 - `work/graphics.json` (`rushes.graphics/1`): each card (template, text, frames, box, clip) and each skipped cue with
   its reason. `work/graphics/<id>.mov`: the clips. `work/overlays/graphics.json`: the boxes.
 

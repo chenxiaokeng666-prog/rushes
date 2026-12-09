@@ -7,7 +7,8 @@
 <style>
   html, body { margin: 0; background: transparent; }
   #root { position: absolute; inset: 0; overflow: hidden; font-family: var(--font); }
-  .stack { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); }
+  .stack { position: absolute; inset: 0; display: flex; align-items: center; }
+  .inner { position: relative; width: 100%; }
   .card { position: absolute; inset: 0; background: var(--surface); }
   .text { position: relative; padding: calc(22px * var(--s)) calc(34px * var(--s)) calc(24px * var(--s)) calc(34px * var(--s)); }
   .eyebrow, .title { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
@@ -17,12 +18,14 @@
 </head>
 <body>
 <div id="root" data-composition-id="main" data-start="0" data-duration="3" data-width="806" data-height="216">
-  <div class="stack">
+  <div class="stack" data-exit>
+  <div class="inner">
     <div class="card" data-part="heavy" data-surface></div>
     <div class="text">
       <span class="eyebrow" data-part="light"><span data-var="eyebrow"></span></span>
       <span class="title" data-part="heavy"><span data-var="title"></span></span>
     </div>
+  </div>
   </div>
 </div>
 <script src="vars.js"></script>
