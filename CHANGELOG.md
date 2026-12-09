@@ -4,6 +4,8 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Progress events (`rushes.event/1`, `rushes.events`): `rushes run` emits run_start, per stage start / progress (fraction, piece, frames, fps, ETA) / preview / gate and exactly one done (cache hit, miss or skip) or error, then run_end, to `work/events.ndjson` on every run and, with `--events -|fd:N|PATH`, to stdout (envelope as the last line, compact), a file descriptor or a file. Schema in `src/rushes/data/schema/event.schema.json` and `rushes contract --json` (`events`); stages report through `ctx.events`; docs in `docs/reference/events.md`.
+
 ## [0.2.0] - 2026-12-09
 
 Foundations and visual quality. The JSON contract (`rushes contract`), engine ports with backend probing and CPU

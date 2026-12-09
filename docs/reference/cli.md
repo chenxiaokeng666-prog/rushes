@@ -11,7 +11,7 @@ minor release.
 
 | Command | Tier | Arguments | Flags | What it does |
 |---|---|---|---|---|
-| `run` | stable | `take` | `--force` `--from` `--hardware` `--json` `--only` `--out` `--profile` `--profile-path` `--set` `--to` `-p` | run the pipeline on a take folder |
+| `run` | stable | `take` | `--events` `--force` `--from` `--hardware` `--json` `--only` `--out` `--profile` `--profile-path` `--set` `--to` `-p` | run the pipeline on a take folder |
 | `status` | stable | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | stage table for a take |
 | `stages` | beta | - | `--json` | list stages |
 | `profile` | stable | `action` `name` `other` | `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate or create profiles |
@@ -42,3 +42,20 @@ minor release.
 | `usage` | 2 | bad arguments or a missing file named on the command line |
 
 Other exit statuses: `ok` 0, `outdated` 3 (`rushes deps check --fail-outdated`).
+
+## Event stream
+
+`rushes run --events -|fd:N|PATH` streams `rushes.event/1` events as JSON lines; every run also writes them to `work/events.ndjson`.
+With `--events -` stdout holds the events, then the envelope as the last line, on one line. The JSON Schema is
+`rushes contract --json` -> `data.events.json_schema`; see [events.md](events.md).
+
+| Type | Fields |
+|---|---|
+| `run_start` | `stages` (in order), `take`, `outdir`, `profile` |
+| `start` | a stage starts: `stage`, `layer`, `index` of `of` |
+| `progress` | `fraction`, `piece` of `pieces`, `frames`, `fps`, `eta_s`, `message` (each when known) |
+| `preview` | a file to look at: `path` (relative to the run folder), `kind` (image / video), `piece` |
+| `gate` | one quality gate: `gate`, `ok`, `warn_only` |
+| `done` | terminal: `secs`, `cache` (`hit`, `miss` or `skip`) |
+| `error` | terminal: `kind` (an error kind above), `message`, `fix`, `secs` |
+| `run_end` | `ok`, `failed` (the stage, or null), `secs`; a run that could not start (`locked`): `kind`, `message`, `fix` |

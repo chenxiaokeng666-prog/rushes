@@ -340,6 +340,7 @@ def thumbnails(ctx: Ctx) -> None:
         feed = ctx.w(DIR) / f"thumbnail_{k}_320.jpg"
         shutil.move(c.pop("_feed"), feed)
         c["file"], c["feed"] = str(dst), str(feed)
+        ctx.events.preview(dst)
     write_artifact(ctx.o("thumbnails.json"), "thumbnails", plain(cards))
     passed = sum(c["pass"] for c in cards)
     log(

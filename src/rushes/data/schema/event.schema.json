@@ -1,0 +1,403 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.event/1",
+  "title": "Run event (rushes run --events, work/events.ndjson)",
+  "description": "One line of the progress event stream. A run is run_start, then per stage: start, any number of progress / preview / gate, exactly one terminal event (done or error), and finally run_end. seq increases by one per event within a run.",
+  "type": "object",
+  "required": [
+    "schema",
+    "type",
+    "seq",
+    "t",
+    "run"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.event/1"
+    },
+    "type": {
+      "enum": [
+        "run_start",
+        "start",
+        "progress",
+        "preview",
+        "gate",
+        "done",
+        "error",
+        "run_end"
+      ]
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Position in the run, from 0, no gaps."
+    },
+    "t": {
+      "type": "number",
+      "description": "Unix time in seconds."
+    },
+    "run": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Run id, the same on every event of one run."
+    },
+    "stage": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The stage the event belongs to (null on run_start / run_end)."
+    },
+    "stages": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "run_start: the stages this run goes through, in order."
+    },
+    "take": {
+      "type": "string"
+    },
+    "outdir": {
+      "type": "string"
+    },
+    "profile": {
+      "type": "string"
+    },
+    "layer": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "start: the stage's layer (source, words, safety, picture, gate, derived)."
+    },
+    "index": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "start: the stage's position in this run's stages."
+    },
+    "of": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "start: how many stages this run goes through."
+    },
+    "fraction": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "progress: share of the stage's work done."
+    },
+    "piece": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "progress / preview: EDL piece index (or the stage's own unit: a render window, a thumbnail)."
+    },
+    "pieces": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "progress: how many pieces (units) the stage processes."
+    },
+    "frames": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "progress: frames processed so far in this stage."
+    },
+    "fps": {
+      "type": "number",
+      "minimum": 0,
+      "description": "progress: frames per second so far in this stage."
+    },
+    "eta_s": {
+      "type": "number",
+      "minimum": 0,
+      "description": "progress: estimated seconds until the stage is done."
+    },
+    "message": {
+      "type": "string",
+      "description": "progress: short human text; error / run_end (could not start): what went wrong."
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "preview: the file, relative to the run folder when inside it."
+    },
+    "kind": {
+      "type": "string",
+      "description": "preview: image or video; error: the error kind (as in the envelope); run_end: why the run could not start (locked)."
+    },
+    "gate": {
+      "type": "string",
+      "minLength": 1,
+      "description": "gate: the gate's name (as in out/qa.json)."
+    },
+    "ok": {
+      "type": "boolean",
+      "description": "gate: passed; run_end: the run finished every stage."
+    },
+    "warn_only": {
+      "type": "boolean",
+      "description": "gate: listed in qa.warn_only (a failure warns, never stops)."
+    },
+    "secs": {
+      "type": "number",
+      "minimum": 0,
+      "description": "done / error: the stage's wall time; run_end: the run's."
+    },
+    "cache": {
+      "enum": [
+        "hit",
+        "miss",
+        "skip"
+      ],
+      "description": "done: hit = cached result reused, miss = the stage ran, skip = stages.skip."
+    },
+    "note": {
+      "type": "string"
+    },
+    "fix": {
+      "type": "string",
+      "description": "error / run_end (could not start): what to do about it."
+    },
+    "failed": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "run_end: the stage that failed, null when ok."
+    }
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run_start"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stages"
+        ],
+        "properties": {
+          "stage": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "start"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "index",
+          "of"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "progress"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "preview"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "path"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "image",
+              "video"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "gate"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "gate",
+          "ok"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "done"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "secs",
+          "cache"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "error"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "kind",
+          "message",
+          "secs"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "engine_unavailable",
+              "gate_failed",
+              "internal",
+              "interrupted",
+              "licence_blocked",
+              "locked",
+              "missing_tool",
+              "profile_invalid",
+              "publish_refused",
+              "stage_failed",
+              "usage"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run_end"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "ok",
+          "secs",
+          "failed"
+        ],
+        "properties": {
+          "stage": {
+            "type": "null"
+          },
+          "kind": {
+            "enum": [
+              "engine_unavailable",
+              "gate_failed",
+              "internal",
+              "interrupted",
+              "licence_blocked",
+              "locked",
+              "missing_tool",
+              "profile_invalid",
+              "publish_refused",
+              "stage_failed",
+              "usage"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
