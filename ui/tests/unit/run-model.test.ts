@@ -1,0 +1,126 @@
+import { describe, expect, it } from 'vitest';
+import { emptyRun, reduce, reduceAll, runEta, headline, deviceLabel } from '../../src/lib/runModel';
+import type { RushesEvent } from '../../src/lib/types';
+
+let seq = 0;
+const base = (run = 'r1') => ({ schema: 'rushes.event/1' as const, seq: seq++, t: 1000 + seq, run });
+const start = (stages: string[], run = 'r1'): RushesEvent => ({ ...base(run), type: 'run_start', stage: null, stages, take: 'take', outdir: 'out', profile: 'talking-head' });
+const st = (stage: string, index: number, of: number, layer = 'picture'): RushesEvent => ({ ...base(), type: 'start', stage, layer, index, of });
+const done = (stage: string, secs = 1, cache: 'hit' | 'miss' | 'skip' = 'miss'): RushesEvent => ({ ...base(), type: 'done', stage, secs, cache });
+
+describe('run model', () => {
+  it('folds a run into stage states in order', () => {
+    seq = 0;
+    const s = reduceAll([start(['ingest', 'cut', 'matte']), st('ingest', 0, 3, 'source'), done('ingest', 2), st('cut', 1, 3, 'words')]);
+    expect(s.order).toEqual(['ingest', 'cut', 'matte']);
+    expect(s.stages.ingest.status).toBe('done');
+    expect(s.stages.ingest.secs).toBe(2);
+    expect(s.stages.cut.status).toBe('running');
+    expect(s.stages.cut.layer).toBe('words');
+    expect(s.stages.matte.status).toBe('waiting');
+    expect(s.current).toBe('cut');
+    expect(s.doneCount).toBe(1);
+  });
+
+  it('a new run_start resets the model (the socket stays open across runs)', () => {
+    seq = 0;
+    let s = reduceAll([start(['a', 'b']), st('a', 0, 2), done('a')]);
+    s = reduce(s, start(['b'], 'r2'));
+    expect(s.run).toBe('r2');
+    expect(s.order).toEqual(['b']);
+    expect(s.stages.a).toBeUndefined();
+    expect(s.doneCount).toBe(0);
+  });
+
+  it('ignores events of another run id without a run_start', () => {
+    seq = 0;
+    const s = reduceAll([start(['a']), { ...st('a', 0, 1), run: 'other' }]);
+    expect(s.stages.a.status).toBe('waiting');
+  });
+
+  it('progress, previews, frames, device and gates land on their stage', () => {
+    seq = 0;
+    const s = reduceAll([
+      start(['matte', 'qa']),
+      st('matte', 0, 2),
+      { ...base(), type: 'device', stage: 'matte', backend: 'remote:worker', engine: 'matte/birefnet' },
+      { ...base(), type: 'progress', stage: 'matte', piece: 2, pieces: 8, frames: 300, fps: 14.2, eta_s: 76 },
+      { ...base(), type: 'frame', stage: 'matte', path: 'work/live/matte.jpg', kind: 'matte', t_out: 16.1 },
+      done('matte', 30),
+      st('qa', 1, 2, 'gate'),
+      { ...base(), type: 'gate', stage: 'qa', gate: 'loudness', ok: true, warn_only: false },
+      { ...base(), type: 'gate', stage: 'qa', gate: 'pause_floor', ok: false, warn_only: true },
+      { ...base(), type: 'preview', stage: 'qa', path: 'out/contact.jpg', kind: 'image' },
+    ]);
+    const m = s.stages.matte;
+    expect(m.piece).toBe(2);
+    expect(m.pieces).toBe(8);
+    expect(m.fps).toBe(14.2);
+    expect(m.backend).toBe('remote:worker');
+    expect(m.engine).toBe('matte/birefnet');
+    expect(m.frame?.path).toBe('work/live/matte.jpg');
+    expect(m.frame?.seq).toBeGreaterThan(0);
+    expect(m.fraction).toBe(1);
+  });
+
+  it('done sets fraction to 1 and records cache', () => {
+    seq = 0;
+    const s = reduceAll([start(['a']), st('a', 0, 1), done('a', 3, 'hit')]);
+    expect(s.stages.a.fraction).toBe(1);
+    expect(s.stages.a.cache).toBe('hit');
+  });
+
+  it('gates, previews and the latest frame are tracked', () => {
+    seq = 0;
+    const s = reduceAll([
+      start(['qa']),
+      st('qa', 0, 1, 'gate'),
+      { ...base(), type: 'gate', stage: 'qa', gate: 'loudness', ok: true, warn_only: false },
+      { ...base(), type: 'gate', stage: 'qa', gate: 'pause_floor', ok: false, warn_only: true },
+      { ...base(), type: 'preview', stage: 'qa', path: 'out/contact.jpg', kind: 'image' },
+    ]);
+    expect(s.gates.map((g) => g.gate)).toEqual(['loudness', 'pause_floor']);
+    expect(s.gates[1].warn_only).toBe(true);
+    expect(s.previews).toEqual([{ stage: 'qa', path: 'out/contact.jpg', kind: 'image', seq: expect.any(Number) }]);
+    expect(s.stages.qa.previews).toHaveLength(1);
+  });
+
+  it('error and run_end finish the run', () => {
+    seq = 0;
+    const s = reduceAll([
+      start(['a', 'b']),
+      st('a', 0, 2),
+      { ...base(), type: 'error', stage: 'a', kind: 'interrupted', message: 'stopped', fix: 'run again' },
+      { ...base(), type: 'run_end', stage: null, ok: false, failed: 'a', secs: 4 },
+    ]);
+    expect(s.stages.a.status).toBe('failed');
+    expect(s.stages.a.error?.kind).toBe('interrupted');
+    expect(s.ended).toBe(true);
+    expect(s.ok).toBe(false);
+    expect(s.failed).toBe('a');
+    expect(s.current).toBeNull();
+  });
+
+  it('a stage without fraction gets one from piece of pieces', () => {
+    seq = 0;
+    const s = reduceAll([start(['a']), st('a', 0, 1), { ...base(), type: 'progress', stage: 'a', piece: 0, pieces: 4 }]);
+    expect(s.stages.a.fraction).toBeCloseTo(0.25);
+  });
+
+  it('ETA adds the remaining stages last known durations to the current stage ETA', () => {
+    seq = 0;
+    const s = reduceAll([start(['a', 'b', 'c']), st('a', 0, 3), { ...base(), type: 'progress', stage: 'a', fraction: 0.5, eta_s: 10 }]);
+    expect(runEta(s, { b: 5, c: 7 })).toBe(22);
+    expect(runEta(s, { b: 5 })).toBeNull();
+    expect(runEta(emptyRun(), {})).toBeNull();
+  });
+
+  it('plain headlines and device labels', () => {
+    expect(headline('matte')).toBe('Matting the speaker');
+    expect(headline('unknown-stage')).toBe('Running unknown-stage');
+    expect(deviceLabel('remote:pc-5080')).toEqual({ kind: 'remote', name: 'pc-5080' });
+    expect(deviceLabel('gpu:Radeon 890M')).toEqual({ kind: 'gpu', name: 'Radeon 890M' });
+    expect(deviceLabel('cpu')).toEqual({ kind: 'cpu', name: 'CPU' });
+    expect(deviceLabel(undefined)).toEqual({ kind: 'cpu', name: 'CPU' });
+  });
+});

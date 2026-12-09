@@ -1,0 +1,449 @@
+#!/usr/bin/env node
+// A mock of `rushes serve` (docs/reference/serve-api.yaml) for UI development and tests. Same routes, envelopes,
+// token rules and WebSocket behaviour, from a fixture root (see make-fixture.mjs) instead of running Rushes.
+// A POST run replays the run's recorded events (mock/sim-events.ndjson) at --speed, with live frames.
+//
+//   node mock/server.mjs [--root DIR] [--port 8765] [--token T] [--speed 4] [--no-feedback] [--no-draft]
+//                        [--no-open] [--ui DIR]
+// Prints the ready line ({"url", "token", "port", ...}) on stdout, as `rushes serve` does.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, '..', '..');
+const argv = process.argv.slice(2);
+const opt = (k, d) => {
+  const i = argv.indexOf(k);
+  return i >= 0 ? argv[i + 1] : d;
+};
+const ROOT = path.resolve(opt('--root', path.join(HERE, 'fixtures', 'root')));
+const PORT = Number(opt('--port', 8765));
+const TOKEN = opt('--token', crypto.randomBytes(24).toString('base64url'));
+const SPEED = Number(opt('--speed', 4));
+const UI = path.resolve(opt('--ui', path.join(HERE, '..', 'dist')));
+const CAPS = { feedback: !argv.includes('--no-feedback'), draft: !argv.includes('--no-draft'), open_folder: !argv.includes('--no-open') };
+const SAFE = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
+
+// ---------------------------------------------------------------- helpers
+const env = (command, data, error = null) => ({ rushes_json: 1, command, ok: !error, data: error ? null : data, error, warnings: [] });
+const err = (kind, message, fix, extra = {}) => ({ kind, message, fix, ...extra });
+function send(res, status, body, headers = {}) {
+  const b = JSON.stringify(body);
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers });
+  res.end(b);
+}
+const fail = (res, status, command, kind, message, fix, extra) => send(res, status, env(command, null, err(kind, message, fix, extra)));
+const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
+const exists = (p) => fs.existsSync(p);
+function body(req) {
+  return new Promise((resolve) => {
+    let s = '';
+    req.on('data', (c) => (s += c));
+    req.on('end', () => {
+      try {
+        resolve(s ? JSON.parse(s) : {});
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+function cookie(req, name) {
+  for (const part of (req.headers.cookie ?? '').split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === name) return decodeURIComponent(v.join('='));
+  }
+  return null;
+}
+function authed(req, url) {
+  const h = req.headers.authorization ?? '';
+  const given = h.startsWith('Bearer ') ? h.slice(7) : url.searchParams.get('t') ?? cookie(req, 'rushes_t');
+  if (!given) return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+const runDir = (take, profile) => path.join(ROOT, take, '_rushes', profile);
+function within(base, rel) {
+  const p = path.resolve(base, rel);
+  return p === base || p.startsWith(base + path.sep) ? p : null;
+}
+const MIME = { '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.json': 'application/json', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+function sendFile(req, res, file, extraHeaders = {}) {
+  const st = fs.statSync(file);
+  const type = MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream';
+  const range = req.headers.range;
+  const h = { 'Content-Type': type, 'Accept-Ranges': 'bytes', ...extraHeaders };
+  if (range) {
+    const m = /bytes=(\d*)-(\d*)/.exec(range);
+    let start = m && m[1] ? Number(m[1]) : 0;
+    let end = m && m[2] ? Number(m[2]) : st.size - 1;
+    if (m && !m[1] && m[2]) (start = st.size - Number(m[2])), (end = st.size - 1);
+    if (!m || start >= st.size || end < start) {
+      res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
+      return res.end();
+    }
+    end = Math.min(end, st.size - 1);
+    res.writeHead(206, { ...h, 'Content-Range': `bytes ${start}-${end}/${st.size}`, 'Content-Length': end - start + 1 });
+    return fs.createReadStream(file, { start, end }).pipe(res);
+  }
+  res.writeHead(200, { ...h, 'Content-Length': st.size });
+  fs.createReadStream(file).pipe(res);
+}
+
+// ---------------------------------------------------------------- state
+function listTakes() {
+  if (!exists(ROOT)) return [];
+  return fs
+    .readdirSync(ROOT, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && SAFE.test(d.name) && !d.name.startsWith('.'))
+    .map((d) => {
+      const dir = path.join(ROOT, d.name);
+      const rr = path.join(dir, '_rushes');
+      const profiles = exists(rr) ? fs.readdirSync(rr).filter((p) => fs.statSync(path.join(rr, p)).isDirectory()) : [];
+      const videos = fs.readdirSync(dir).filter((f) => /\.(mp4|mov|mkv|m4v)$/i.test(f));
+      const mock = exists(path.join(dir, 'mock.json')) ? readJson(path.join(dir, 'mock.json')) : {};
+      if (!videos.length && mock.master) videos.push(path.basename(mock.master));
+      return {
+        take: d.name,
+        path: dir,
+        videos,
+        profiles,
+        runs: profiles.map((p) => {
+          const r = path.join(rr, p);
+          const st = exists(path.join(r, 'state.json')) ? readJson(path.join(r, 'state.json')) : { stages: {} };
+          const vals = Object.values(st.stages ?? {});
+          const status = !vals.length ? 'none' : vals.some((s) => s.status === 'failed') ? 'failed' : vals.length >= 20 && vals.every((s) => ['done', 'skipped'].includes(s.status)) ? 'done' : 'partial';
+          const live = [...runs.values()].find((x) => x.take === d.name && x.profile === p && ['running', 'paused'].includes(x.state));
+          return { profile: p, outdir: r, status, master: exists(path.join(r, 'out', 'master.mp4')) || !!mock.master, draft: !!mock.draft || exists(path.join(r, 'work', 'draft', 'draft.mp4')), running: live?.run_id ?? null };
+        }),
+      };
+    });
+}
+
+const runs = new Map(); // run_id -> run
+const streams = new Map(); // take/profile -> {events, sockets:Set, liveCount: {stage: k}}
+const feedback = new Map(); // take/profile -> feedback
+const signoffs = new Map(); // take/profile -> groups
+
+function stream(take, profile) {
+  const k = `${take}/${profile}`;
+  if (!streams.has(k)) {
+    const f = path.join(runDir(take, profile), 'work', 'events.ndjson');
+    const events = exists(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    const liveCount = {};
+    for (const e of events) if (e.type === 'frame') liveCount[e.stage] = (liveCount[e.stage] ?? -1) + 1;
+    streams.set(k, { events, sockets: new Set(), liveCount });
+  }
+  return streams.get(k);
+}
+function emit(s, e) {
+  s.events.push(e);
+  if (e.type === 'frame') s.liveCount[e.stage] = (s.liveCount[e.stage] ?? -1) + 1;
+  for (const ws of s.sockets) if (ws.readyState === 1) ws.send(JSON.stringify(e));
+}
+
+function simEvents(take, profile) {
+  const f = path.join(runDir(take, profile), 'mock', 'sim-events.ndjson');
+  const g = path.join(runDir(take, profile), 'work', 'events.ndjson');
+  const src = exists(f) ? f : g;
+  return exists(src) ? fs.readFileSync(src, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+}
+
+function startRun(take, profile, argvList, filter) {
+  let evs = simEvents(take, profile);
+  if (!evs.length) return null;
+  if (filter) {
+    const start = evs.find((e) => e.type === 'run_start');
+    const body = evs.filter((e) => e.stage && filter.includes(e.stage));
+    const end = evs.find((e) => e.type === 'run_end');
+    evs = [{ ...start, stages: filter }, ...body, end];
+  }
+  const id = `${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}-${crypto.randomBytes(4).toString('hex')}`;
+  const run = { run_id: id, state: 'running', take, profile, argv: argvList, pid: 40000 + runs.size, started: Date.now() / 1000, ended: null, exit_code: null, events_run: id, last_event: null, envelope: null, stderr_tail: '', _evs: evs, _i: 0, _timer: null, _t0: evs[0]?.t ?? 0 };
+  runs.set(id, run);
+  const s = stream(take, profile);
+  s.events = [];
+  s.liveCount = {};
+  const step = () => {
+    if (run.state !== 'running') return;
+    const e = run._evs[run._i];
+    if (!e) return finish(run, 'done', true);
+    const out = { ...e, run: id, seq: run._i, t: Date.now() / 1000 };
+    if (out.type === 'run_start') out.take = take;
+    if (out.type === 'run_end' && filter) out.failed = null;
+    emit(s, out);
+    run.last_event = out;
+    run._i++;
+    const next = run._evs[run._i];
+    if (!next) return finish(run, 'done', out.ok !== false);
+    const dt = Math.max(0, Math.min(next.t - e.t, 3)) / SPEED;
+    run._timer = setTimeout(step, dt * 1000);
+  };
+  run._step = step;
+  setTimeout(step, 50);
+  return run;
+}
+function finish(run, state, ok) {
+  run.state = state;
+  run.ended = Date.now() / 1000;
+  run.exit_code = ok ? 0 : 1;
+  run.envelope = env('run', { take: run.take, profile: run.profile }, ok ? null : err(state === 'cancelled' ? 'interrupted' : 'stage_failed', `run ${state}`, 'run it again'));
+}
+const view = (r) => Object.fromEntries(Object.entries(r).filter(([k]) => !k.startsWith('_')));
+
+function defaultSignoff(take, profile) {
+  const k = `${take}/${profile}`;
+  if (!signoffs.has(k)) {
+    const f = path.join(runDir(take, profile), 'mock', 'signoff.json');
+    const groups = exists(f)
+      ? readJson(f).groups
+      : [
+          ['cut', ['ingest', 'analyze', 'transcribe', 'retakes', 'plan', 'cut', 'scan']],
+          ['look', ['picture', 'audio', 'matte', 'skin', 'bokeh', 'camoverlay']],
+          ['package', ['graphics', 'captions']],
+        ].map(([group, stages], i) => ({ group, stages, missing: [], state: 'unsigned', changed: [], drafts_changed: [], at: null, note: '', sample: '', can_sign: i === 0 }));
+    signoffs.set(k, groups);
+  }
+  return signoffs.get(k);
+}
+function signoffData(take, profile, signed = null) {
+  const groups = defaultSignoff(take, profile);
+  groups.forEach((g, i) => (g.can_sign = groups.slice(0, i).every((x) => x.state === 'signed')));
+  return { path: path.join(runDir(take, profile), 'signoff.json'), enforced: false, signed, groups };
+}
+
+// ---------------------------------------------------------------- routes
+const routes = [];
+const route = (method, pattern, fn) => routes.push({ method, re: new RegExp(`^${pattern.replace(/\{(\w+)\}/g, '(?<$1>[^/]+)')}$`), fn });
+
+route('GET', '/api/contract', (req, res) => {
+  const loop = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+  send(res, 200, env('contract', { rushes_json: 1, serve: { capabilities: { ...CAPS, open_folder: CAPS.open_folder && loop } }, commands: {} }));
+});
+route('GET', '/api/takes', (req, res) => send(res, 200, env('serve takes', listTakes())));
+route('GET', '/api/runs', (req, res) => send(res, 200, env('serve runs', [...runs.values()].reverse().map(view))));
+route('GET', '/api/runs/{id}', (req, res, p) => {
+  const r = runs.get(p.id);
+  return r ? send(res, 200, env('serve runs', view(r))) : fail(res, 404, 'serve runs', 'usage', `no run ${p.id}`, 'GET /api/runs lists the runs');
+});
+route('POST', '/api/runs/{id}/{action}', (req, res, p) => {
+  const r = runs.get(p.id);
+  if (!r) return fail(res, 404, 'serve runs', 'usage', `no run ${p.id}`, 'GET /api/runs lists the runs');
+  if (!['cancel', 'pause', 'resume'].includes(p.action)) return fail(res, 404, 'serve runs', 'usage', 'unknown action', 'cancel, pause or resume');
+  if (!['running', 'paused'].includes(r.state)) return fail(res, 409, 'serve runs', 'usage', `the run already ended (${r.state})`, 'start a new run');
+  if (p.action === 'pause') {
+    r.state = 'paused';
+    clearTimeout(r._timer);
+  } else if (p.action === 'resume') {
+    r.state = 'running';
+    r._step();
+  } else {
+    clearTimeout(r._timer);
+    const s = stream(r.take, r.profile);
+    const cur = r.last_event?.stage;
+    const base = { schema: 'rushes.event/1', run: r.run_id, t: Date.now() / 1000 };
+    if (cur && r.last_event.type !== 'done') emit(s, { ...base, type: 'error', seq: r._i++, stage: cur, kind: 'interrupted', message: 'cancelled', fix: 'run it again', secs: 0 });
+    emit(s, { ...base, type: 'run_end', seq: r._i++, stage: null, ok: false, failed: cur ?? null, secs: 0 });
+    finish(r, 'cancelled', false);
+  }
+  send(res, 200, env('serve runs', view(r)));
+});
+
+function takeOk(res, take, profile = 'talking-head') {
+  if (!SAFE.test(take) || !exists(path.join(ROOT, take))) {
+    fail(res, 404, 'serve', 'usage', `no take ${take}`, 'GET /api/takes lists the takes');
+    return false;
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(profile)) {
+    fail(res, 404, 'serve', 'usage', 'bad profile', 'a profile name');
+    return false;
+  }
+  return true;
+}
+const prof = (url) => url.searchParams.get('profile') ?? 'talking-head';
+
+route('GET', '/api/takes/{take}/status', (req, res, p, url) => {
+  if (!takeOk(res, p.take, prof(url))) return;
+  const f = path.join(runDir(p.take, prof(url)), 'state.json');
+  return exists(f) ? send(res, 200, env('status', readJson(f))) : fail(res, 404, 'status', 'usage', 'no run yet', `rushes run ${p.take}`);
+});
+async function startFrom(req, res, p, filterFn) {
+  const b = await body(req);
+  if (!b) return fail(res, 400, 'serve run', 'usage', 'bad JSON', 'send a JSON body');
+  const profile = b.profile ?? 'talking-head';
+  if (!takeOk(res, p.take, profile)) return;
+  if (b.tier === 'draft' && !CAPS.draft) return fail(res, 501, 'serve run', 'usage', 'draft renders are not available yet (R1)', 'run the full tier');
+  const busy = [...runs.values()].find((x) => x.take === p.take && x.profile === profile && ['running', 'paused'].includes(x.state));
+  if (busy) return fail(res, 409, 'run', 'locked', 'another run holds the run folder', `wait for run ${busy.run_id} or cancel it`);
+  const r = startRun(p.take, profile, ['run', p.take, '--profile', profile], filterFn(b));
+  if (!r) return fail(res, 400, 'serve run', 'usage', 'this fixture has no events to replay', 'build it with make-fixture.mjs');
+  send(res, 202, env('serve run', view(r)));
+}
+route('POST', '/api/takes/{take}/run', (req, res, p) => startFrom(req, res, p, (b) => b.only ?? null));
+route('POST', '/api/takes/{take}/rerun', (req, res, p) => startFrom(req, res, p, (b) => [b.stage]));
+
+route('GET', '/api/takes/{take}/review-pack', (req, res, p, url) => {
+  if (!takeOk(res, p.take, prof(url))) return;
+  const f = path.join(runDir(p.take, prof(url)), 'work', 'draft', 'review.json');
+  return exists(f) ? send(res, 200, env('review-pack', readJson(f))) : fail(res, 400, 'review-pack', 'usage', 'no work/edl.json yet', `rushes run ${p.take} --to cut`);
+});
+const fbKey = (p, url) => `${p.take}/${prof(url)}`;
+const notYet = (res, cmd) => fail(res, 501, cmd, 'usage', 'feedback is not available yet (R3)', 'it comes with the R3 feedback step');
+route('GET', '/api/takes/{take}/feedback', (req, res, p, url) => {
+  if (!CAPS.feedback) return notYet(res, 'feedback');
+  send(res, 200, env('feedback', feedback.get(fbKey(p, url)) ?? { schema: 'rushes.feedback/1', entries: [], notes: [] }));
+});
+route('POST', '/api/takes/{take}/feedback', async (req, res, p, url) => {
+  if (!CAPS.feedback) return notYet(res, 'feedback');
+  const b = await body(req);
+  if (!b || !Array.isArray(b.entries ?? [])) return fail(res, 400, 'feedback', 'usage', 'bad feedback', 'entries and notes');
+  const fb = { schema: 'rushes.feedback/1', entries: b.entries ?? [], notes: b.notes ?? [] };
+  feedback.set(fbKey(p, url), fb);
+  send(res, 200, env('feedback', { path: path.join(runDir(p.take, prof(url)), 'work', 'feedback.json'), ...fb }));
+});
+route('POST', '/api/takes/{take}/feedback/apply', (req, res, p, url) => {
+  if (!CAPS.feedback) return notYet(res, 'feedback apply');
+  const r = startRun(p.take, prof(url), ['feedback', 'apply', p.take], ['cut', 'captions', 'render']);
+  send(res, 200, env('feedback apply', { run_id: r?.run_id ?? null, stages: ['cut', 'captions', 'render'] }));
+});
+route('GET', '/api/takes/{take}/signoff', (req, res, p, url) => takeOk(res, p.take, prof(url)) && send(res, 200, env('signoff status', signoffData(p.take, prof(url)))));
+route('POST', '/api/takes/{take}/signoff/{group}', async (req, res, p) => {
+  const b = (await body(req)) ?? {};
+  const profile = b.profile ?? 'talking-head';
+  if (!takeOk(res, p.take, profile)) return;
+  const groups = defaultSignoff(p.take, profile);
+  const i = groups.findIndex((g) => g.group === p.group);
+  if (i < 0) return fail(res, 404, 'signoff', 'usage', 'unknown group', 'cut, look or package');
+  if (!groups.slice(0, i).every((g) => g.state === 'signed')) return fail(res, 400, 'signoff', 'usage', `sign ${groups[i - 1].group} first`, `rushes signoff ${groups[i - 1].group} ${p.take}`);
+  Object.assign(groups[i], { state: 'signed', at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'), note: b.note ?? '', changed: [] });
+  send(res, 200, env(`signoff ${p.group}`, signoffData(p.take, profile, p.group)));
+});
+route('GET', '/api/takes/{take}/qa', (req, res, p, url) => {
+  if (!takeOk(res, p.take, prof(url))) return;
+  const f = path.join(runDir(p.take, prof(url)), 'out', 'qa.json');
+  return exists(f) ? send(res, 200, env('serve qa', readJson(f))) : fail(res, 404, 'serve qa', 'usage', 'no out/qa.json yet', `rushes run ${p.take}`);
+});
+route('GET', '/api/takes/{take}/data/{name}', (req, res, p, url) => {
+  if (!takeOk(res, p.take, prof(url))) return;
+  const file = { words: 'work/words_out.json', edl: 'work/edl.json', peaks: 'work/peaks.json' }[p.name];
+  if (!file) return fail(res, 404, 'serve data', 'usage', 'unknown data', 'words, edl or peaks');
+  const f = path.join(runDir(p.take, prof(url)), file);
+  return exists(f) ? send(res, 200, env('serve data', readJson(f))) : fail(res, 404, 'serve data', 'usage', `no ${file} yet`, `rushes run ${p.take}`);
+});
+route('POST', '/api/takes/{take}/open', async (req, res, p) => {
+  const b = (await body(req)) ?? {};
+  const profile = b.profile ?? 'talking-head';
+  if (!takeOk(res, p.take, profile)) return;
+  const dir = b.what === 'take' ? path.join(ROOT, p.take) : b.what === 'run' ? runDir(p.take, profile) : path.join(runDir(p.take, profile), 'out');
+  if (!CAPS.open_folder) return fail(res, 403, 'serve open', 'usage', `open it on the machine that runs Rushes: ${dir}`, 'copy the path', { file: dir });
+  send(res, 200, env('serve open', { path: dir }));
+});
+
+// media
+route('GET', '/media/{take}/{profile}/{what}', (req, res, p) => {
+  if (!takeOk(res, p.take, p.profile)) return;
+  const dir = path.join(ROOT, p.take);
+  const mock = exists(path.join(dir, 'mock.json')) ? readJson(path.join(dir, 'mock.json')) : {};
+  const rd = runDir(p.take, p.profile);
+  let f = null;
+  if (p.what === 'master') f = exists(path.join(rd, 'out', 'master.mp4')) ? path.join(rd, 'out', 'master.mp4') : mock.master && path.resolve(REPO, mock.master);
+  if (p.what === 'draft') {
+    if (!CAPS.draft) return fail(res, 404, 'serve media', 'usage', 'no draft (R1 is not merged yet)', 'play the master');
+    f = exists(path.join(rd, 'work', 'draft', 'draft.mp4')) ? path.join(rd, 'work', 'draft', 'draft.mp4') : mock.draft && path.resolve(REPO, mock.draft);
+  }
+  if (!f || !exists(f)) return fail(res, 404, 'serve media', 'usage', `no ${p.what} yet`, `rushes run ${p.take}`);
+  sendFile(req, res, f);
+});
+route('GET', '/media/{take}/{profile}/live/{file}', (req, res, p) => {
+  if (!takeOk(res, p.take, p.profile)) return;
+  const stage = p.file.replace(/\.jpg$/, '');
+  const dir = path.join(runDir(p.take, p.profile), 'mock', 'live', stage);
+  const files = exists(dir) ? fs.readdirSync(dir).filter((x) => x.endsWith('.jpg')).sort((a, b) => parseInt(a) - parseInt(b)) : [];
+  if (!files.length) return fail(res, 404, 'serve media', 'usage', `no live frame for ${stage}`, 'wait for the stage to start');
+  const k = stream(p.take, p.profile).liveCount[stage] ?? files.length - 1;
+  sendFile(req, res, path.join(dir, files[Math.max(0, k) % files.length]), { 'Cache-Control': 'no-store' });
+});
+route('GET', '/media/{take}/{profile}/beforeafter/{stage}', (req, res, p, url) => {
+  if (!takeOk(res, p.take, p.profile)) return;
+  if (url.searchParams.get('at') === null) return fail(res, 400, 'serve media', 'usage', 'at is required', 'add ?at=<seconds>');
+  const viewName = url.searchParams.get('view') ?? 'side';
+  const dir = path.join(runDir(p.take, p.profile), 'mock', 'beforeafter');
+  const f = path.join(dir, `${p.stage}-${viewName}.png`);
+  if (!exists(f)) return fail(res, 404, 'serve media', 'usage', `no picture for ${p.stage}`, 'stages with a picture: skin, bokeh, render');
+  sendFile(req, res, f);
+});
+
+function preview(req, res, take, profile, rel) {
+  if (!takeOk(res, take, profile)) return;
+  const rd = runDir(take, profile);
+  if (!/^(out|work)\//.test(rel)) return fail(res, 404, 'serve media', 'usage', 'not found', 'a path under out/ or work/');
+  let f = within(rd, rel);
+  if (f && !exists(f) && rel === 'out/master.mp4') {
+    const mock = readJson(path.join(ROOT, take, 'mock.json'));
+    f = mock.master && path.resolve(REPO, mock.master);
+  }
+  if (!f || !exists(f)) return fail(res, 404, 'serve media', 'usage', 'not there yet', 'wait for the stage');
+  sendFile(req, res, f);
+}
+
+// ---------------------------------------------------------------- server
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  if (!authed(req, url)) {
+    if (url.pathname === '/' || url.pathname === '/index.html') return fail(res, 401, 'serve', 'usage', 'open the URL serve printed (with ?t=)', 'rushes serve --open');
+    return fail(res, 401, 'serve', 'usage', 'missing or wrong token', 'send the session token');
+  }
+  const cookieHeader = url.searchParams.get('t') ? { 'Set-Cookie': `rushes_t=${encodeURIComponent(TOKEN)}; HttpOnly; SameSite=Strict; Path=/` } : {};
+  if (cookieHeader['Set-Cookie']) res.setHeader('Set-Cookie', cookieHeader['Set-Cookie']);
+  const pv = /^\/media\/([^/]+)\/([^/]+)\/preview\/(.+)$/.exec(url.pathname);
+  if (pv && req.method === 'GET') return preview(req, res, decodeURIComponent(pv[1]), decodeURIComponent(pv[2]), pv[3].split('/').map(decodeURIComponent).join('/'));
+  for (const r of routes) {
+    if (r.method !== req.method) continue;
+    const m = r.re.exec(url.pathname);
+    if (m) {
+      const params = Object.fromEntries(Object.entries(m.groups ?? {}).map(([k, v]) => [k, decodeURIComponent(v)]));
+      try {
+        return await r.fn(req, res, params, url);
+      } catch (e) {
+        return fail(res, 500, 'serve', 'internal', String(e), 'see the mock log');
+      }
+    }
+  }
+  if (req.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/media/')) {
+    const rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+    const f = within(UI, rel);
+    if (f && exists(f) && fs.statSync(f).isFile()) return sendFile(req, res, f, { 'Cache-Control': 'no-cache' });
+    if (url.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end('<!doctype html><title>Rushes</title><p>The UI is not built: run <code>npm run build</code> in ui/.</p>');
+    }
+  }
+  fail(res, 404, 'serve', 'usage', 'not found', 'see docs/reference/serve-api.yaml');
+});
+
+const wss = new WebSocketServer({ noServer: true });
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const m = /^\/api\/events\/([^/]+)$/.exec(url.pathname);
+  if (!m || !authed(req, url)) return socket.destroy();
+  const take = decodeURIComponent(m[1]);
+  const profile = url.searchParams.get('profile') ?? 'talking-head';
+  if (!SAFE.test(take) || !exists(path.join(ROOT, take))) return socket.destroy();
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    const s = stream(take, profile);
+    for (const e of s.events) ws.send(JSON.stringify(e));
+    s.sockets.add(ws);
+    ws.on('close', () => s.sockets.delete(ws));
+  });
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  const port = server.address().port;
+  process.stdout.write(JSON.stringify({ url: `http://127.0.0.1:${port}/?t=${TOKEN}`, token: TOKEN, port, host: '127.0.0.1', root: ROOT, pid: process.pid, lan: false, mock: true }) + '\n');
+});
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(0));

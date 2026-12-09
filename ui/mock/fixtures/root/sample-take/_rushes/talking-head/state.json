@@ -1,0 +1,944 @@
+{
+ "schema": "rushes.state/2",
+ "take": "..",
+ "profile": "talking-head",
+ "created": "2026-12-09T21:48:37Z",
+ "stages": {
+  "ingest": {
+   "status": "done",
+   "at": "2026-12-09T21:48:38Z",
+   "key": "74aa6a0015b60c49",
+   "secs": 0.5,
+   "inputs": {}
+  },
+  "analyze": {
+   "status": "done",
+   "at": "2026-12-09T21:48:39Z",
+   "key": "0e26ad78574f8ca7",
+   "secs": 1.7,
+   "inputs": {
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49"
+   },
+   "face_reason": "face/yunet needs onnxruntime: install the face extra (pip install 'rushes[face]'); face/mediapipe needs mediapipe: install the face extra (pip install 'rushes[face]')"
+  },
+  "transcribe": {
+   "status": "done",
+   "at": "2026-12-09T21:48:39Z",
+   "key": "d77fce7445fafb1b",
+   "secs": 0.0,
+   "inputs": {
+    "work/voice.wav": "voice.wav:ingest:74aa6a0015b60c49"
+   }
+  },
+  "retakes": {
+   "status": "done",
+   "at": "2026-12-09T21:48:39Z",
+   "key": "559bb134b7fd0a25",
+   "secs": 0.0,
+   "inputs": {
+    "work/sentences.json": "sentences.json:transcribe:d77fce7445fafb1b"
+   }
+  },
+  "plan": {
+   "status": "done",
+   "at": "2026-12-09T21:48:39Z",
+   "key": "3666de2f3cc85778",
+   "secs": 0.0,
+   "inputs": {
+    "work/sentences.json": "sentences.json:transcribe:d77fce7445fafb1b",
+    "work/flags.json": "flags.json:retakes:559bb134b7fd0a25"
+   }
+  },
+  "cut": {
+   "status": "done",
+   "at": "2026-12-09T21:48:39Z",
+   "key": "7517543cdf0b4f6c",
+   "secs": 0.0,
+   "inputs": {
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49",
+    "work/words.json": "words.json:transcribe:d77fce7445fafb1b",
+    "work/sentences.json": "sentences.json:transcribe:d77fce7445fafb1b",
+    "work/flags.json": "flags.json:retakes:559bb134b7fd0a25",
+    "work/plan.json": "plan.json:plan:3666de2f3cc85778"
+   }
+  },
+  "scan": {
+   "status": "done",
+   "at": "2026-12-09T21:48:39Z",
+   "key": "c53a3be2abc67248",
+   "secs": 0.0,
+   "inputs": {
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/sentences.json": "sentences.json:transcribe:d77fce7445fafb1b"
+   }
+  },
+  "picture": {
+   "status": "done",
+   "at": "2026-12-09T21:48:39Z",
+   "key": "3e940f5a2c7dae1d",
+   "secs": 0.0,
+   "inputs": {
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49"
+   }
+  },
+  "audio": {
+   "status": "done",
+   "at": "2026-12-09T21:48:43Z",
+   "key": "0b04f9bc95e029c9",
+   "secs": 3.6,
+   "inputs": {
+    "work/voice.wav": "voice.wav:ingest:74aa6a0015b60c49",
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/words.json": "words.json:transcribe:d77fce7445fafb1b"
+   }
+  },
+  "matte": {
+   "status": "done",
+   "at": "2026-12-09T21:48:43Z",
+   "key": "93b9f0fd116a3388",
+   "secs": 0.0,
+   "inputs": {
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49",
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/analysis.json": "analysis.json:analyze:0e26ad78574f8ca7"
+   }
+  },
+  "skin": {
+   "status": "done",
+   "at": "2026-12-09T21:48:43Z",
+   "key": "55936f5d7df31a94",
+   "secs": 0.0,
+   "inputs": {
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49",
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/analysis.json": "analysis.json:analyze:0e26ad78574f8ca7"
+   }
+  },
+  "bokeh": {
+   "status": "done",
+   "at": "2026-12-09T21:48:43Z",
+   "key": "24462cd52f83b947",
+   "secs": 0.0,
+   "inputs": {
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49",
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/analysis.json": "analysis.json:analyze:0e26ad78574f8ca7",
+    "work/matte.json": "matte.json:matte:93b9f0fd116a3388",
+    "work/skin.json": "skin.json:skin:55936f5d7df31a94"
+   }
+  },
+  "camoverlay": {
+   "status": "done",
+   "at": "2026-12-09T21:48:43Z",
+   "key": "cec22fd8c761a578",
+   "secs": 0.0,
+   "inputs": {
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49",
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/analysis.json": "analysis.json:analyze:0e26ad78574f8ca7",
+    "work/matte.json": "matte.json:matte:93b9f0fd116a3388"
+   }
+  },
+  "graphics": {
+   "status": "done",
+   "at": "2026-12-09T21:48:43Z",
+   "key": "fea9f8a8c130a9f0",
+   "secs": 0.0,
+   "inputs": {
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/words.json": "words.json:transcribe:d77fce7445fafb1b",
+    "work/sentences.json": "sentences.json:transcribe:d77fce7445fafb1b",
+    "work/analysis.json": "analysis.json:analyze:0e26ad78574f8ca7",
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49",
+    "work/plan.json": "plan.json:plan:3666de2f3cc85778"
+   }
+  },
+  "captions": {
+   "status": "done",
+   "at": "2026-12-09T21:48:45Z",
+   "key": "a597ed5729eedbf4",
+   "secs": 1.3,
+   "inputs": {
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/words.json": "words.json:transcribe:d77fce7445fafb1b",
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49",
+    "work/analysis.json": "analysis.json:analyze:0e26ad78574f8ca7"
+   }
+  },
+  "render": {
+   "status": "done",
+   "at": "2026-12-09T21:48:54Z",
+   "key": "3b7701016ff4ca7d",
+   "secs": 9.0,
+   "inputs": {
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/picture.json": "picture.json:picture:3e940f5a2c7dae1d",
+    "work/captions.ass": "captions.ass:captions:a597ed5729eedbf4",
+    "work/mix.wav": "mix.wav:audio:0b04f9bc95e029c9",
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49",
+    "work/redact.json": "redact.json:scan:c53a3be2abc67248"
+   }
+  },
+  "qa": {
+   "status": "done",
+   "at": "2026-12-09T21:49:00Z",
+   "key": "8dd1037945926f95",
+   "secs": 6.0,
+   "inputs": {
+    "out/master.mp4": "master.mp4:render:3b7701016ff4ca7d",
+    "out/master.json": "master.json:render:3b7701016ff4ca7d",
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/scan.json": "scan.json:scan:c53a3be2abc67248",
+    "work/captions.json": "captions.json:captions:a597ed5729eedbf4",
+    "work/audio.json": "audio.json:audio:0b04f9bc95e029c9",
+    "work/transcribe.json": "transcribe.json:transcribe:d77fce7445fafb1b",
+    "work/matte.json": "matte.json:matte:93b9f0fd116a3388",
+    "work/skin.json": "skin.json:skin:55936f5d7df31a94",
+    "work/bokeh.json": "bokeh.json:bokeh:24462cd52f83b947",
+    "work/camoverlay.json": "camoverlay.json:camoverlay:cec22fd8c761a578",
+    "work/words_out.json": "words_out.json:captions:a597ed5729eedbf4",
+    "work/voice_edit.wav": "voice_edit.wav:audio:0b04f9bc95e029c9"
+   }
+  },
+  "package": {
+   "status": "done",
+   "at": "2026-12-09T21:49:00Z",
+   "key": "5ea24e0a6c6c6a01",
+   "secs": 0.0,
+   "inputs": {
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/words_out.json": "words_out.json:captions:a597ed5729eedbf4",
+    "work/plan.json": "plan.json:plan:3666de2f3cc85778",
+    "out/qa.json": "qa.json:qa:8dd1037945926f95"
+   }
+  },
+  "thumbnails": {
+   "status": "done",
+   "at": "2026-12-09T21:49:20Z",
+   "key": "1d55d40dfed9b6e8",
+   "secs": 19.7,
+   "inputs": {
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49",
+    "work/analysis.json": "analysis.json:analyze:0e26ad78574f8ca7",
+    "work/thumb_text.json": "thumb_text.json:package:5ea24e0a6c6c6a01",
+    "work/redact.json": "redact.json:scan:c53a3be2abc67248",
+    "work/words.json": "words.json:transcribe:d77fce7445fafb1b",
+    "out/meta.json": "meta.json:package:5ea24e0a6c6c6a01",
+    "work/thumbs_matte.fp": "086690f5008959ea"
+   },
+   "fallbacks": [],
+   "engines": [
+    {
+     "family": "thumbnails",
+     "engine": "thumbnails/hyperframes-still",
+     "version": "hyperframes-0.10.25+chrome-158.0.8127.107",
+     "licence": "Apache-2.0",
+     "isolation": "inproc",
+     "backend": "cpu"
+    }
+   ]
+  },
+  "shorts": {
+   "status": "done",
+   "at": "2026-12-09T21:49:40Z",
+   "key": "0d3214ba0579f6b6",
+   "secs": 20.4,
+   "inputs": {
+    "work/edl.json": "edl.json:cut:7517543cdf0b4f6c",
+    "work/ingest.json": "ingest.json:ingest:74aa6a0015b60c49",
+    "work/words_out.json": "words_out.json:captions:a597ed5729eedbf4",
+    "work/mix.wav": "mix.wav:audio:0b04f9bc95e029c9",
+    "work/picture.json": "picture.json:picture:3e940f5a2c7dae1d",
+    "work/sentences.json": "sentences.json:transcribe:d77fce7445fafb1b",
+    "work/redact.json": "redact.json:scan:c53a3be2abc67248",
+    "out/qa.json": "qa.json:qa:8dd1037945926f95"
+   }
+  }
+ },
+ "history": [
+  {
+   "at": "2026-12-09T21:48:37Z",
+   "stage": "ingest",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:38Z",
+   "stage": "ingest",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:38Z",
+   "stage": "analyze",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "analyze",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "transcribe",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "transcribe",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "retakes",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "retakes",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "plan",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "plan",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "cut",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "cut",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "scan",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "scan",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "picture",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:39Z",
+   "stage": "picture",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:40Z",
+   "stage": "audio",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "audio",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "matte",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "matte",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "skin",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "skin",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "bokeh",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "bokeh",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "camoverlay",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "camoverlay",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "graphics",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "graphics",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:43Z",
+   "stage": "captions",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:45Z",
+   "stage": "captions",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:45Z",
+   "stage": "render",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:48:54Z",
+   "stage": "render",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:48:54Z",
+   "stage": "qa",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:49:00Z",
+   "stage": "qa",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:49:00Z",
+   "stage": "package",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:49:00Z",
+   "stage": "package",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:49:00Z",
+   "stage": "thumbnails",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:49:20Z",
+   "stage": "thumbnails",
+   "status": "done"
+  },
+  {
+   "at": "2026-12-09T21:49:20Z",
+   "stage": "shorts",
+   "status": "running"
+  },
+  {
+   "at": "2026-12-09T21:49:40Z",
+   "stage": "shorts",
+   "status": "done"
+  }
+ ],
+ "notes": [],
+ "files": {
+  "work/voice.wav": {
+   "stage": "ingest",
+   "key": "74aa6a0015b60c49",
+   "id": [
+    9797724,
+    1796852918012630326
+   ]
+  },
+  "work/ingest.json": {
+   "stage": "ingest",
+   "key": "74aa6a0015b60c49",
+   "id": [
+    470,
+    1796852918025930997
+   ]
+  },
+  "work/analysis.json": {
+   "stage": "analyze",
+   "key": "0e26ad78574f8ca7",
+   "id": [
+    3272,
+    1796852919717713318
+   ]
+  },
+  "work/transcript.txt": {
+   "stage": "transcribe",
+   "key": "d77fce7445fafb1b",
+   "id": [
+    756,
+    1796852919764139400
+   ]
+  },
+  "work/sentences.json": {
+   "stage": "transcribe",
+   "key": "d77fce7445fafb1b",
+   "id": [
+    1744,
+    1796852919760510397
+   ]
+  },
+  "work/words.json": {
+   "stage": "transcribe",
+   "key": "d77fce7445fafb1b",
+   "id": [
+    7297,
+    1796852919753504233
+   ]
+  },
+  "work/transcribe.json": {
+   "stage": "transcribe",
+   "key": "d77fce7445fafb1b",
+   "id": [
+    91,
+    1796852919764592932
+   ]
+  },
+  "work/flags.json": {
+   "stage": "retakes",
+   "key": "559bb134b7fd0a25",
+   "id": [
+    150,
+    1796852919804067883
+   ]
+  },
+  "work/plan.json": {
+   "stage": "plan",
+   "key": "3666de2f3cc85778",
+   "id": [
+    276,
+    1796852919850342349
+   ]
+  },
+  "work/edl.json": {
+   "stage": "cut",
+   "key": "7517543cdf0b4f6c",
+   "id": [
+    1742,
+    1796852919890128806
+   ]
+  },
+  "out/timeline.edl": {
+   "stage": "cut",
+   "key": "7517543cdf0b4f6c",
+   "id": [
+    872,
+    1796852919892487614
+   ]
+  },
+  "work/scan.json": {
+   "stage": "scan",
+   "key": "c53a3be2abc67248",
+   "id": [
+    112,
+    1796852919938985020
+   ]
+  },
+  "work/redact.json": {
+   "stage": "scan",
+   "key": "c53a3be2abc67248",
+   "id": [
+    46,
+    1796852919936634566
+   ]
+  },
+  "work/picture.json": {
+   "stage": "picture",
+   "key": "3e940f5a2c7dae1d",
+   "id": [
+    153,
+    1796852919973344617
+   ]
+  },
+  "work/voice_edit.filter": {
+   "stage": "audio",
+   "key": "0b04f9bc95e029c9",
+   "id": [
+    955,
+    1796852920034646507
+   ]
+  },
+  "work/mix.wav": {
+   "stage": "audio",
+   "key": "0b04f9bc95e029c9",
+   "id": [
+    5600088,
+    1796852922623448117
+   ]
+  },
+  "work/voice_edit.wav": {
+   "stage": "audio",
+   "key": "0b04f9bc95e029c9",
+   "id": [
+    5600100,
+    1796852920171449842
+   ]
+  },
+  "work/audio.json": {
+   "stage": "audio",
+   "key": "0b04f9bc95e029c9",
+   "id": [
+    3195,
+    1796852923576700831
+   ]
+  },
+  "work/fx_bus.wav": {
+   "stage": "audio",
+   "key": "0b04f9bc95e029c9",
+   "id": [
+    5600088,
+    1796852922187448424
+   ]
+  },
+  "work/voice_bus.wav": {
+   "stage": "audio",
+   "key": "0b04f9bc95e029c9",
+   "id": [
+    5600088,
+    1796852922147448452
+   ]
+  },
+  "work/matte.json": {
+   "stage": "matte",
+   "key": "93b9f0fd116a3388",
+   "id": [
+    129,
+    1796852923621473729
+   ]
+  },
+  "work/skin.json": {
+   "stage": "skin",
+   "key": "55936f5d7df31a94",
+   "id": [
+    95,
+    1796852923683742103
+   ]
+  },
+  "work/bokeh.json": {
+   "stage": "bokeh",
+   "key": "24462cd52f83b947",
+   "id": [
+    97,
+    1796852923740123215
+   ]
+  },
+  "work/camoverlay.json": {
+   "stage": "camoverlay",
+   "key": "cec22fd8c761a578",
+   "id": [
+    186,
+    1796852923784353964
+   ]
+  },
+  "work/graphics.json": {
+   "stage": "graphics",
+   "key": "fea9f8a8c130a9f0",
+   "id": [
+    119,
+    1796852923831360765
+   ]
+  },
+  "work/words_out.json": {
+   "stage": "captions",
+   "key": "a597ed5729eedbf4",
+   "id": [
+    3233,
+    1796852923862261439
+   ]
+  },
+  "work/captions.json": {
+   "stage": "captions",
+   "key": "a597ed5729eedbf4",
+   "id": [
+    5419,
+    1796852925129343569
+   ]
+  },
+  "work/captions.ass": {
+   "stage": "captions",
+   "key": "a597ed5729eedbf4",
+   "id": [
+    2785,
+    1796852925125594721
+   ]
+  },
+  "out/captions.srt": {
+   "stage": "captions",
+   "key": "a597ed5729eedbf4",
+   "id": [
+    1078,
+    1796852925126852602
+   ]
+  },
+  "out/captions.vtt": {
+   "stage": "captions",
+   "key": "a597ed5729eedbf4",
+   "id": [
+    1086,
+    1796852925127365325
+   ]
+  },
+  "work/events.ndjson": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    10014,
+    1796852960104582073
+   ]
+  },
+  "work/render.filter": {
+   "stage": "shorts",
+   "key": "0d3214ba0579f6b6",
+   "id": [
+    1246,
+    1796852960387379323
+   ]
+  },
+  "out/master.mp4": {
+   "stage": "render",
+   "key": "3b7701016ff4ca7d",
+   "id": [
+    1980313,
+    1796852933981198076
+   ]
+  },
+  "out/master.json": {
+   "stage": "render",
+   "key": "3b7701016ff4ca7d",
+   "id": [
+    554,
+    1796852934237621922
+   ]
+  },
+  "out/contact.jpg": {
+   "stage": "qa",
+   "key": "8dd1037945926f95",
+   "id": [
+    42023,
+    1796852940004188287
+   ]
+  },
+  "out/qa.json": {
+   "stage": "qa",
+   "key": "8dd1037945926f95",
+   "id": [
+    4297,
+    1796852940254318698
+   ]
+  },
+  "work/thumb_text.json": {
+   "stage": "package",
+   "key": "5ea24e0a6c6c6a01",
+   "id": [
+    50,
+    1796852940291549426
+   ]
+  },
+  "work/titles.json": {
+   "stage": "package",
+   "key": "5ea24e0a6c6c6a01",
+   "id": [
+    133,
+    1796852940286353180
+   ]
+  },
+  "out/meta.json": {
+   "stage": "package",
+   "key": "5ea24e0a6c6c6a01",
+   "id": [
+    1131,
+    1796852940295373946
+   ]
+  },
+  "out/description.txt": {
+   "stage": "package",
+   "key": "5ea24e0a6c6c6a01",
+   "id": [
+    119,
+    1796852940300371128
+   ]
+  },
+  "work/thumbs/frame_47.285.png": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    12190,
+    1796852945575923893
+   ]
+  },
+  "work/thumbs/frame_4.615.png": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    12123,
+    1796852951953489402
+   ]
+  },
+  "work/thumbs/thumbnail_1_320.jpg": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    5844,
+    1796852960069803138
+   ]
+  },
+  "work/thumbs/frame_36.240.png": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    12016,
+    1796852956375330950
+   ]
+  },
+  "work/thumbs/thumbnail_3_320.jpg": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    8468,
+    1796852956217072252
+   ]
+  },
+  "work/thumbs/thumbnail_2_320.jpg": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    6586,
+    1796852951804808114
+   ]
+  },
+  "work/thumbs/cand_1/thumb.png": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    190853,
+    1796852951753713037
+   ]
+  },
+  "work/thumbs/cand_1/bg.png": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    34696,
+    1796852945692828342
+   ]
+  },
+  "work/thumbs/cand_2/thumb.png": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    90024,
+    1796852956100148706
+   ]
+  },
+  "work/thumbs/cand_2/bg.png": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    34297,
+    1796852952041949259
+   ]
+  },
+  "work/thumbs/cand_3/thumb.png": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    61796,
+    1796852960034120487
+   ]
+  },
+  "work/thumbs/cand_3/bg.png": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    35551,
+    1796852956431424346
+   ]
+  },
+  "out/thumbnail_2.jpg": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    42680,
+    1796852960091421773
+   ]
+  },
+  "out/thumbnail_3.jpg": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    52631,
+    1796852960104582073
+   ]
+  },
+  "out/thumbnail_1.jpg": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    39150,
+    1796852960079421781
+   ]
+  },
+  "out/thumbnails.json": {
+   "stage": "thumbnails",
+   "key": "1d55d40dfed9b6e8",
+   "id": [
+    8437,
+    1796852960108564750
+   ]
+  },
+  "work/short1.wav": {
+   "stage": "shorts",
+   "key": "0d3214ba0579f6b6",
+   "id": [
+    4123044,
+    1796852960383446810
+   ]
+  },
+  "work/short1.ass": {
+   "stage": "shorts",
+   "key": "0d3214ba0579f6b6",
+   "id": [
+    7207,
+    1796852960267421649
+   ]
+  },
+  "out/short_1.mp4": {
+   "stage": "shorts",
+   "key": "0d3214ba0579f6b6",
+   "id": [
+    1643355,
+    1796852980511730406
+   ]
+  },
+  "out/shorts.json": {
+   "stage": "shorts",
+   "key": "0d3214ba0579f6b6",
+   "id": [
+    820,
+    1796852980540205496
+   ]
+  }
+ }
+}

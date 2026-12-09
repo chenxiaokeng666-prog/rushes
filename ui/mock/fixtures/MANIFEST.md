@@ -1,0 +1,20 @@
+# Mock fixture: provenance and licence
+
+`root/sample-take/` is built by `ui/mock/make-fixture.mjs` from a run of the CC0 sample take
+(`examples/sample-take/`, see its MANIFEST.md) with the `talking-head` profile:
+
+```sh
+rushes run examples-copy/sample-take --json --events work/events.ndjson
+rushes review-pack examples-copy/sample-take
+node ui/mock/make-fixture.mjs examples-copy/sample-take talking-head ui/mock/fixtures/root --frames 4 \
+  --media ref:examples/sample-take/take.mp4 --h 240
+```
+
+| Files | What | Licence |
+|---|---|---|
+| `state.json`, `work/*.json`, `work/draft/review.json`, `out/qa.json`, `work/events.ndjson` | the run's own files, absolute paths replaced by relative ones | CC0-1.0 (derived from the CC0 sample take) |
+| `mock/sim-events.ndjson` | the recorded events plus device / progress / frame steps for the picture stages (the sample take has no face, so its picture stages skip) | CC0-1.0 |
+| `mock/live/*/*.jpg`, `mock/beforeafter/*.png` | 240 px stills of the sample take's master | CC0-1.0 |
+| `work/peaks.json` | audio peaks of the master | CC0-1.0 |
+
+The master video is not copied: `mock.json` points the mock at `examples/sample-take/take.mp4`.
