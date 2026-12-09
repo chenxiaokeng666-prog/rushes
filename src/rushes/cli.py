@@ -71,6 +71,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         if s and s not in STAGE_NAMES:
             raise RushesError("usage", f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", fix="use one of `rushes stages`")
     ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
+    human = not args.json
+    if args.events == "-":
+        args.json = True  # stdout carries only JSON lines: the events, then the compact envelope
     if args.events:
         from .events import Events, open_target  # noqa: PLC0415
 
@@ -92,12 +95,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     }
     if ok:
         _out(args, summary, f"OK: {ctx.outdir}")
+        if human and args.json:
+            print(f"OK: {ctx.outdir}", file=sys.stderr)
         return 0
     name = ctx.failed or "?"  # the stage that failed in this run, never an older failure left in state.json
     f = st["stages"].get(name, {})
     summary["error"] = f.get("error")
     err = RushesError(f.get("kind") or "stage_failed", f.get("error") or "", fix=f.get("fix") or "", stage=name)
     if args.json:
+        if human:
+            print(f"FAILED: {ctx.outdir}\n{name}: {err.message}" + (f"\nfix: {err.fix}" if err.fix else ""), file=sys.stderr)
         return emit(envelope("run", False, summary, err), compact=args.events == "-")
     print(f"FAILED: {ctx.outdir}\n{name}: {err.message}" + (f"\nfix: {err.fix}" if err.fix else ""), file=sys.stderr)
     return EXIT[err.kind]
@@ -654,7 +661,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
-    _Parser.json_mode = "--json" in raw
+    _Parser.json_mode = "--json" in raw or _events_on_stdout(raw)  # --events -: stdout is JSON lines only
     args = None
     try:
         args = build_parser().parse_args(raw)

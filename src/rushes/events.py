@@ -36,7 +36,21 @@ IN_STAGE = ("progress", "preview", "gate")
 _IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 _VIDEO = {".mp4", ".mkv", ".mov", ".webm"}
 
-_clock = time.time  # one clock for event times, elapsed seconds and the throttle (tests replace it)
+_wall = time.time  # the event time ``t`` (tests replace it)
+_clock = time.monotonic  # durations, fps, ETA and the throttle (tests replace it)
+
+
+def _plain(v: Any) -> Any:
+    """numpy scalars -> Python numbers / bools, paths -> strings, recursively in lists and dicts."""
+    if isinstance(v, Path):
+        return v.as_posix()
+    if hasattr(v, "item") and not isinstance(v, (str, bytes)) and getattr(v, "shape", None) == ():
+        return v.item()
+    if isinstance(v, dict):
+        return {k: _plain(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_plain(x) for x in v]
+    return v
 
 
 @functools.lru_cache(maxsize=1)
@@ -65,8 +79,9 @@ def _validation_on() -> bool:
 
 
 def open_target(spec: str) -> TextIO:
-    """``--events`` target: ``-`` is stdout, ``fd:N`` an inherited file descriptor (left open on close), anything else
-    a file path (truncated). Bad specs are usage errors."""
+    """``--events`` target: ``-`` is stdout, ``fd:N`` an inherited file descriptor (left open on close; never 1 or 2:
+    stdout is ``-``), anything else a file path, appended to (never truncated: opened before the run lock, and a
+    reader tells runs apart by ``run``). Bad specs are usage errors."""
     if spec == "-":
         return sys.stdout
     fix = "use --events - (stdout), --events fd:N or --events <path>"
@@ -75,11 +90,13 @@ def open_target(spec: str) -> TextIO:
             fd = int(spec[3:])
             if fd < 0:
                 raise ValueError(fd)
+            if fd in (1, 2):
+                raise RushesError("usage", f"--events {spec}: stdout and stderr are not event targets", fix=fix)
             return os.fdopen(fd, "w", buffering=1, encoding="utf-8", closefd=False)
         except (ValueError, OSError) as e:
             raise RushesError("usage", f"--events {spec}: not an open file descriptor ({e})", fix=fix) from None
     try:
-        return open(spec, "w", buffering=1, encoding="utf-8")  # noqa: SIM115 (closed by Events.close)
+        return open(spec, "a", buffering=1, encoding="utf-8")  # noqa: SIM115 (closed by Events.close)
     except OSError as e:
         raise RushesError("usage", f"--events {spec}: cannot write ({e.strerror})", fix=fix) from None
 
@@ -129,13 +146,13 @@ class Events:
         with self._lock:
             if self._run is None:
                 return None
-            ev = {"schema": SCHEMA_ID, "type": type_, "seq": self._seq, "t": round(_clock(), 3), "run": self._run}
+            ev = {"schema": SCHEMA_ID, "type": type_, "seq": self._seq, "t": round(_wall(), 3), "run": self._run}
             ev["stage"] = stage
-            ev.update({k: v for k, v in fields.items() if v is not None or k == "failed"})
+            ev.update({k: _plain(v) for k, v in fields.items() if v is not None or k == "failed"})
             if _validation_on():
                 validate(ev)
             self._seq += 1
-            self._write(json.dumps(ev, separators=(",", ":")) + "\n")
+            self._write(json.dumps(ev, separators=(",", ":"), default=str) + "\n")
             return ev
 
     def close(self) -> None:
@@ -160,12 +177,30 @@ class Events:
             if self.work_file:
                 if self._work:
                     self._work.close()
-                w = self._outdir / "work"
-                w.mkdir(parents=True, exist_ok=True)
-                self._work = open(w / WORK_FILE, "w", buffering=1, encoding="utf-8")  # noqa: SIM115
+                try:
+                    w = self._outdir / "work"
+                    w.mkdir(parents=True, exist_ok=True)
+                    self._work = open(w / WORK_FILE, "w", buffering=1, encoding="utf-8")  # noqa: SIM115
+                except OSError as e:  # the stream is a convenience: never fail the run over it
+                    log(f"events: cannot write work/{WORK_FILE} ({e}); continuing without it")
+                    self._work = None
             self._run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
             self._seq, self._t_run, self._stages, self._stage, self._started = 0, _clock(), list(stages), None, 0
             self.emit("run_start", None, stages=list(stages), take=take, outdir=str(outdir), profile=profile)
+
+    def refused(self, outdir: Path, stages: list[str], err: RushesError, *, take: str, profile: str) -> None:
+        """The run could not start (``locked``: another run holds the folder): ``run_start`` + ``run_end`` with the
+        error's kind, message and fix, on the extra sinks only. work/events.ndjson belongs to the run holding the lock."""
+        with self._lock:
+            keep_work, self.work_file = self.work_file, False
+            try:
+                self.start_run(outdir, stages, take=take, profile=profile)
+                self.emit(
+                    "run_end", None, ok=False, failed=None, secs=0.0, kind=err.envelope_kind, message=err.message, fix=err.fix
+                )
+                self._run = None
+            finally:
+                self.work_file = keep_work
 
     def stage_start(self, name: str, layer: str | None = None) -> None:
         with self._lock:

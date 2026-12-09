@@ -315,13 +315,15 @@ def test_rerun_events_on_stdout_cached_hits(sample_run, capfd):
     """--events -: NDJSON events on stdout, then the envelope as the last (compact) line; every stage a cache hit."""
     from rushes.pipeline import STAGE_NAMES
 
+    before = {e["stage"]: e["cache"] for e in _read_events(sample_run.out) if e["type"] == "done"}
     rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--json", "--events", "-"])
     evs, env = _stdout_lines(capfd.readouterr().out)
     assert rc == 0 and env["ok"] is True and env["command"] == "run"
     assert check_sequence(evs) == []
     done = {e["stage"]: e["cache"] for e in evs if e["type"] == "done"}
     assert list(done) == STAGE_NAMES
-    assert {s: c for s, c in done.items() if c != "hit" and c != "skip"} == {}
+    # a stage that ran in the session run is a hit now; only a stage in stages.skip reports skip
+    assert done == {s: {"miss": "hit", "skip": "skip"}[c] for s, c in before.items()}
     assert _read_events(sample_run.out) == evs  # the work file holds the same run
 
 
@@ -355,24 +357,189 @@ def test_events_to_fd_keep_stdout_one_envelope(sample_run, capfd):
 
 # ------------------------------------------------------------------------------------------------ per-piece stages
 
-from .test_matte import _ctx as _matte_ctx  # noqa: E402
-from .test_matte import _ramp_clip, fake_matte  # noqa: E402, F401 (fixture)
+from . import test_bokeh, test_matte, test_skin  # noqa: E402
+from .test_matte import fake_matte  # noqa: E402, F401 (fixture)
+from .test_skin import fake_models  # noqa: E402, F401 (fixture)
+
+
+def _piece_events(ctx, stage: str) -> list[dict]:
+    from rushes.pipeline import load_stages, run_stage
+
+    buf = io.StringIO()
+    ctx.events = Events(sinks=[buf], throttle_s=0.0, work_file=False)
+    ctx.events.start_run(ctx.outdir, [stage], take=str(ctx.take), profile="t")
+    assert run_stage(ctx, load_stages()[stage])
+    ctx.events.end_run(True, None)
+    evs = _lines(buf)
+    assert check_sequence(evs) == []
+    return [e for e in evs if e["type"] == "progress"]
+
+
+def _assert_two_pieces(prog: list[dict]) -> None:
+    assert [(e["piece"], e["pieces"]) for e in prog] == [(0, 2), (1, 2)]
+    assert prog[0]["fraction"] == 0.5 and prog[-1]["fraction"] == 1.0
+    assert prog[-1]["frames"] > prog[0]["frames"] > 0
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 def test_matte_reports_progress_per_piece(ctx_factory, tmp_path, fake_matte):  # noqa: F811
     """A per-piece stage reports each piece (skipped ones too) through ctx.events; the last reaches fraction 1."""
-    from rushes.pipeline import load_stages, run_stage
-
     fake_matte()
-    ctx, _ = _matte_ctx(ctx_factory, _ramp_clip(tmp_path / "take.mp4"), 2.0, [(0.2, 0.8), (1.2, 1.9)], present=lambda t: t < 1.0)
+    main = test_matte._ramp_clip(tmp_path / "take.mp4")
+    ctx, _ = test_matte._ctx(ctx_factory, main, 2.0, [(0.2, 0.8), (1.2, 1.9)], present=lambda t: t < 1.0)
+    _assert_two_pieces(_piece_events(ctx, "matte"))
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_skin_reports_progress_per_piece(ctx_factory, tmp_path, fake_models):  # noqa: F811
+    main = test_skin._face_clip(tmp_path / "take.mkv", 30)
+    ctx, _ = test_skin._ctx(ctx_factory, main, 1.0, [(0.0, 0.4), (0.6, 1.0)], present=lambda t: t < 0.5)
+    _assert_two_pieces(_piece_events(ctx, "skin"))
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_bokeh_reports_progress_per_piece(ctx_factory, tmp_path):
+    main = test_bokeh._clip(tmp_path / "take.mkv", 30)
+    ctx, _ = test_bokeh._ctx(ctx_factory, main, 1.0, [(0.1, 0.5), (0.6, 0.9)], face=lambda t: t < 0.55)
+    _assert_two_pieces(_piece_events(ctx, "bokeh"))
+
+
+# ------------------------------------------------------------------------------------------------ review fixes
+
+
+def test_event_schema_is_a_valid_schema():
+    import jsonschema
+
+    jsonschema.Draft202012Validator.check_schema(load_schema())
+
+
+def test_preview_kind_is_image_or_video():
+    with pytest.raises(RushesError):
+        validate(
+            {
+                "schema": SCHEMA_ID,
+                "seq": 0,
+                "t": 1.0,
+                "run": "r",
+                "type": "preview",
+                "stage": "qa",
+                "path": "a.txt",
+                "kind": "text",
+            }
+        )
+
+
+def test_emit_converts_numpy_and_paths(tmp_path):
+    import numpy as np
+
+    ev, buf = _run_events(tmp_path)
+    ev.stage_start("render", "picture")
+    ev.progress(piece=np.int64(0), pieces=np.int64(2), frames=np.int64(10), fraction=np.float32(0.5), message="m")
+    ev.gate("g", np.bool_(True))
+    p = _lines(buf)[-2]
+    assert p["piece"] == 0 and p["frames"] == 10 and p["fraction"] == 0.5
+    assert _lines(buf)[-1]["ok"] is True
+
+
+def test_unwritable_work_file_never_fails_the_run(tmp_path):
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "events.ndjson").mkdir()  # a directory where the file should go: open fails
     buf = io.StringIO()
-    ctx.events = Events(sinks=[buf], throttle_s=0.0, work_file=False)
-    ctx.events.start_run(ctx.outdir, ["matte"], take=str(ctx.take), profile="t")
-    assert run_stage(ctx, load_stages()["matte"])
-    ctx.events.end_run(True, None)
+    ev = Events(sinks=[buf])
+    ev.start_run(tmp_path, ["ingest"], take="t", profile="t")
+    ev.stage_start("ingest", "source")
+    ev.done("miss")
+    ev.end_run(True, None)
+    assert [e["type"] for e in _lines(buf)] == ["run_start", "start", "done", "run_end"]
+
+
+def test_durations_use_a_monotonic_clock(tmp_path, monkeypatch):
+    mono = [50.0]
+    monkeypatch.setattr("rushes.events._clock", lambda: mono[0])
+    monkeypatch.setattr("rushes.events._wall", lambda: 1000.0)
+    ev, buf = _run_events(tmp_path)
+    ev.stage_start("render", "picture")
+    mono[0] = 52.0
+    ev.done("miss")
+    d = _lines(buf)[-1]
+    assert d["secs"] == 2.0 and d["t"] == 1000.0
+
+
+@pytest.mark.parametrize("spec", ["fd:1", "fd:2"])
+def test_events_fd_stdout_stderr_is_usage(spec):
+    with pytest.raises(RushesError) as e:
+        open_target(spec)
+    assert e.value.kind == "usage" and "--events -" in e.value.fix
+
+
+def test_events_path_appends_never_truncates(tmp_path):
+    p = tmp_path / "ev.ndjson"
+    p.write_text('{"old": 1}\n')
+    f = open_target(str(p))
+    f.write("y\n")
+    f.close()
+    assert p.read_text() == '{"old": 1}\ny\n'
+
+
+def test_locked_run_reports_on_the_extra_sinks(tmp_path):
+    from pathlib import Path
+
+    from rushes import pipeline
+    from rushes.cache import RunLock
+    from rushes.profiles import Profile
+
+    take = tmp_path / "take"
+    take.mkdir()
+    out = tmp_path / "out"
+    ctx = pipeline.Ctx(take=take, outdir=out, profile=Profile(name="t", path=Path("t.toml"), values={}))
+    buf = io.StringIO()
+    ctx.events = Events(sinks=[buf])
+    with RunLock(out):
+        (out / "work").mkdir(parents=True)
+        (out / "work" / "events.ndjson").write_text("the other run\n")
+        with pytest.raises(RushesError) as e:
+            pipeline.run(ctx, only=["ingest"])
+    assert e.value.kind == "locked"
     evs = _lines(buf)
     assert check_sequence(evs) == []
-    prog = [e for e in evs if e["type"] == "progress"]
-    assert [(e["piece"], e["pieces"]) for e in prog] == [(0, 2), (1, 2)]
-    assert prog[-1]["fraction"] == 1.0 and prog[0]["fraction"] == 0.5 and prog[-1]["frames"] > prog[0]["frames"] > 0
+    assert [x["type"] for x in evs] == ["run_start", "run_end"] and evs[-1]["kind"] == "locked" and evs[-1]["ok"] is False
+    assert (out / "work" / "events.ndjson").read_text() == "the other run\n"  # the running run's file is untouched
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_events_stdout_without_json_is_still_json_lines(sample_run, capfd):
+    """--events - alone: stdout is still only JSON lines (the compact envelope last); human text goes to stderr."""
+    rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--to", "ingest", "--events", "-"])
+    cap = capfd.readouterr()
+    evs, env = _stdout_lines(cap.out)
+    assert rc == 0 and env["ok"] is True and check_sequence(evs) == []
+    assert "OK:" in cap.err
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_cli_interrupt_emits_error_then_envelope(sample_run, capfd, monkeypatch):
+    from rushes.pipeline import load_stages
+
+    def ctrl_c(ctx):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(load_stages()["ingest"], "fn", ctrl_c)
+    rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--to", "ingest", "--force",
+               "--json", "--events", "-"])  # fmt: skip
+    evs, env = _stdout_lines(capfd.readouterr().out)
+    assert rc == 130 and env["error"]["kind"] == "interrupted"
+    assert check_sequence(evs) == []
+    assert [(e["type"], e.get("kind")) for e in evs[-2:]] == [("error", "interrupted"), ("run_end", None)]
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_dead_reader_on_a_real_pipe_never_fails_the_run(sample_run, capfd):
+    r, w = os.pipe()
+    os.close(r)  # the reader is gone before the run starts: every write is EPIPE
+    try:
+        rc = main(["run", str(sample_run.take), *SAMPLE_ARGS, "--out", str(sample_run.out), "--to", "ingest", "--json",
+                   "--events", f"fd:{w}"])  # fmt: skip
+    finally:
+        os.close(w)
+    assert rc == 0 and json.loads(capfd.readouterr().out)["ok"] is True
+    assert check_sequence(_read_events(sample_run.out)) == []  # the work file is complete

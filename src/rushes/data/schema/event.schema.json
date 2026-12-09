@@ -115,7 +115,7 @@
     },
     "message": {
       "type": "string",
-      "description": "progress: short human text; error: what went wrong."
+      "description": "progress: short human text; error / run_end (could not start): what went wrong."
     },
     "path": {
       "type": "string",
@@ -124,7 +124,7 @@
     },
     "kind": {
       "type": "string",
-      "description": "preview: image or video; error: the error kind (as in the envelope)."
+      "description": "preview: image or video; error: the error kind (as in the envelope); run_end: why the run could not start (locked)."
     },
     "gate": {
       "type": "string",
@@ -157,7 +157,7 @@
     },
     "fix": {
       "type": "string",
-      "description": "error: what to do about it."
+      "description": "error / run_end (could not start): what to do about it."
     },
     "failed": {
       "type": [
@@ -259,6 +259,12 @@
           "stage": {
             "type": "string",
             "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "image",
+              "video"
+            ]
           }
         }
       }
@@ -374,6 +380,21 @@
         "properties": {
           "stage": {
             "type": "null"
+          },
+          "kind": {
+            "enum": [
+              "engine_unavailable",
+              "gate_failed",
+              "internal",
+              "interrupted",
+              "licence_blocked",
+              "locked",
+              "missing_tool",
+              "profile_invalid",
+              "publish_refused",
+              "stage_failed",
+              "usage"
+            ]
           }
         }
       }

@@ -478,8 +478,17 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
 
 
 def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool = False, only: list[str] | None = None) -> bool:
-    with RunLock(ctx.outdir):
+    lock = RunLock(ctx.outdir)
+    try:
+        lock.__enter__()
+    except RushesError as e:  # another run holds the folder: say so on the event stream, never touch its events file
+        names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]) : STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
+        ctx.events.refused(ctx.outdir, names, e, take=str(ctx.take), profile=ctx.profile.name)
+        raise
+    try:
         return _run(ctx, start, stop, force, only)
+    finally:
+        lock.__exit__(None, None, None)
 
 
 def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[str] | None) -> bool:
