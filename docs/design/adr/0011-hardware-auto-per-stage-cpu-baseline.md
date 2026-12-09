@@ -54,3 +54,9 @@ This is the second exception to "`rushes run` makes no network call except a con
 overrides the environment), it uploads the engine's inputs including whole rush files, and the token travels in plain
 HTTP unless a TLS proxy is in front of the worker. The worker is meant for the user's own GPU machine on a trusted
 LAN, bound to a LAN address with `--allow-ip` and a scoped firewall rule (docs/remote-workers.md).
+
+A busy worker (owner using the GPU) follows `hardware.remote_busy`: `wait` (default, at most `hardware.remote_wait_max`
+= 1800 s per run, with `X-GPU-Wait` and `retry_after`), then a loud fallback; `fallback` at once but loudly (WARNING,
+progress event, a `remote_busy` notice with a budget-based time estimate in the stage record and qa.json); or `fail`
+(`engine_unavailable`, no fallback). A silent multi-hour CPU fallback is never the outcome. The policy is not part of
+any stage key: with the same backend class the result is the same (task K2, docs/remote-workers.md).
