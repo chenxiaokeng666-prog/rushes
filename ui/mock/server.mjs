@@ -136,7 +136,8 @@ function stream(take, profile) {
   const k = `${take}/${profile}`;
   if (!streams.has(k)) {
     const f = path.join(runDir(take, profile), 'work', 'events.ndjson');
-    const events = exists(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    const recorded = exists(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    const events = withAgent(recorded).map(({ _hold, ...e }, i) => ({ ...e, seq: i }));
     const liveCount = {};
     for (const e of events) if (e.type === 'frame') liveCount[e.stage] = (liveCount[e.stage] ?? -1) + 1;
     streams.set(k, { events, sockets: new Set(), liveCount });
@@ -156,8 +157,15 @@ function simEvents(take, profile) {
   return exists(src) ? fs.readFileSync(src, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 }
 
+const AGENT = exists(path.join(HERE, 'fixtures', 'agent-events.json')) ? readJson(path.join(HERE, 'fixtures', 'agent-events.json')) : {};
+// Fixture agent-mind events go in right after their stage starts, until the backend emits its own.
+function withAgent(evs) {
+  if (evs.some((e) => ['now', 'decided', 'considering'].includes(e.type))) return evs;
+  return evs.flatMap((e) => (e.type === 'start' && Array.isArray(AGENT[e.stage]) ? [e, ...AGENT[e.stage].map((x) => ({ ...x, stage: e.stage, t: e.t }))] : [e]));
+}
+
 function startRun(take, profile, argvList, filter) {
-  let evs = simEvents(take, profile);
+  let evs = withAgent(simEvents(take, profile));
   if (!evs.length) return null;
   if (filter) {
     const start = evs.find((e) => e.type === 'run_start');
@@ -175,7 +183,8 @@ function startRun(take, profile, argvList, filter) {
     if (run.state !== 'running') return;
     const e = run._evs[run._i];
     if (!e) return finish(run, 'done', true);
-    const out = { ...e, run: id, seq: run._i, t: Date.now() / 1000 };
+    const { _hold, ...rest } = e;
+    const out = { ...rest, run: id, seq: run._i, t: Date.now() / 1000 };
     if (out.type === 'run_start') out.take = take;
     if (out.type === 'run_end' && filter) out.failed = null;
     emit(s, out);
@@ -183,7 +192,8 @@ function startRun(take, profile, argvList, filter) {
     run._i++;
     const next = run._evs[run._i];
     if (!next) return finish(run, 'done', out.ok !== false);
-    const dt = Math.max(0, Math.min(next.t - e.t, 3)) / SPEED;
+    // _hold (fixture agent events): seconds of wall time to stay on this event, so a choice can be seen and answered.
+    const dt = typeof e._hold === 'number' ? e._hold : Math.max(0, Math.min(next.t - e.t, 3)) / SPEED;
     run._timer = setTimeout(step, dt * 1000);
   };
   run._step = step;

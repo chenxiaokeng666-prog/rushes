@@ -1,0 +1,25 @@
+{
+  "_about": "Fixture agent-mind events (DESIGN.md North Star / Agent mind, PLAN A6/A7) until the backend emits its own. The mock inserts each list right after that stage's start event.",
+  "transcribe": [
+    {"type": "now", "text": "Reading the transcript for retakes"},
+    {"type": "next", "items": [{"text": "Pick the best take of each line", "reason": "two attempts of the third sentence"}, {"text": "Plan the cut", "reason": "after retakes"}]},
+    {"type": "preparing", "text": "Loudness analysis for the mix"}
+  ],
+  "retakes": [
+    {"type": "considering", "id": "c-retake-3", "question": "Which take of “The first thing you need to know”?", "criteria": ["fluency", "no false start", "pace"],
+     "candidates": [{"id": "take-1", "label": "First attempt", "score": 0.41, "evidence": "stops after “is that.”"}, {"id": "take-2", "label": "Second attempt", "score": 0.92, "evidence": "complete, steady pace"}], "_hold": 6},
+    {"type": "decided", "id": "d-retake-3", "of": "c-retake-3", "choice": "Keep the second attempt", "why": "complete sentence and steadier pace", "rejected": [{"label": "First attempt", "why": "false start"}], "confidence": 0.92, "decision": "removed:7.1"}
+  ],
+  "plan": [
+    {"type": "now", "text": "Planning the cut"},
+    {"type": "decided", "id": "d-pauses", "choice": "Shorten pauses longer than 0.6 s", "why": "the talking-head profile's pacing; keeps breaths", "rejected": [{"label": "Cut every pause", "why": "sounds rushed"}], "confidence": 0.8}
+  ],
+  "captions": [
+    {"type": "uncertain", "id": "u-caption-style", "question": "Caption every sentence, or only the key lines?", "options": ["Every sentence", "Key lines only"], "default": "Every sentence"}
+  ],
+  "render": [
+    {"type": "now", "text": "Rendering the master"},
+    {"type": "next", "items": [{"text": "Check loudness and sync", "reason": "qa gates after render"}, {"text": "Pick thumbnail frames", "reason": "package step"}]},
+    {"type": "preparing", "text": "Thumbnail candidates"}
+  ]
+}
