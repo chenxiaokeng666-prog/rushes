@@ -331,7 +331,7 @@ def _link_or_copy(src: Any, dst: Any) -> Any:
 
 def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
     """``BoundEngine.run`` for ``unit = "range"`` engines: pad, serve hits, run misses, trim exactly, store."""
-    from .engines.ports import EngineError  # noqa: PLC0415
+    from .engines.ports import PORTS, EngineCtx, EngineError  # noqa: PLC0415
 
     m = bound.manifest
     if not dataclasses.is_dataclass(req) or not all(hasattr(req, f) for f in _REQ_FIELDS):
@@ -355,8 +355,16 @@ def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
     rec = bound.record(ctx)
     counts = rec.setdefault("range_cache", {"hits": 0, "misses": 0})
 
+    port_key = getattr(PORTS.get(m.family), "key", None)
+
     def key_for(backend: str) -> str:
-        material = {"params": bound.params(ctx, backend), "req": extras, "pad": pad}  # resolved for this backend
+        params = bound.params(ctx, backend)  # resolved for this backend
+        material: dict[str, Any] = {"params": params, "req": extras, "pad": pad}
+        if port_key is not None:  # what the port's prepare step adds to the request (a matte seed mask)
+            ectx = EngineCtx(backend=backend, scratch=ctx.work, params=params, log=log, take=getattr(ctx, "take", None))
+            more = port_key(dataclasses.replace(req, f0=p0, f1=p1), ectx, m)
+            if more:
+                material["prepared"] = more
         return cache.key(rh, f0, f1, bound.fingerprint(backend), material, engine=m.id)
 
     def lookup(backend: str) -> Any | None:
