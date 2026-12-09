@@ -65,7 +65,7 @@ reason rather than given an empty subject; the `matte_empty` gate catches a matt
 - **Objects the person holds**: segmentation models decide what counts as "person"; a microphone or a mug in hand may
   go either way. Bokeh's depth mode (`depth.engine = "depth/vda-small"`) keeps near objects sharp regardless.
 - **Video-native matting** (models that track the person through the clip, such as MatAnyone 2) would remove the need
-  for the temporal filter. Its weights are non-commercial, so it can only arrive as an opt-in plugin; that plugin is
-  not built yet and is listed as "not run" in the benchmark.
+  for the temporal filter. Its code and weights are non-commercial, so it ships only as an opt-in plugin
+  (`plugins/rushes-matanyone2`, `plugins.allow = ["matte/matanyone2"]`); the benchmark page has its row.
 
 Reference: [stages/matte.md](../stages/matte.md); task-oriented: [how-to/background-blur.md](../how-to/background-blur.md).

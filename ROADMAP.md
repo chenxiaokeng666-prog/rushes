@@ -25,8 +25,7 @@ README and the stage pages work with a basic implementation.
   gates.
 
 Not in v0.2, moved on: auto-zoom for screen recordings (v0.3 T9), subject-tracking reframe for shorts (v0.3 T8),
-Presidio PII (v0.3 T13), audalign drift (v0.3 T0), WhisperX alignment (v0.3 T1), the MatAnyone 2 plugin (waits on a
-licence decision), `profile_version` and migrations (with the first key rename).
+Presidio PII (v0.3 T13), audalign drift (v0.3 T0), WhisperX alignment (v0.3 T1), `profile_version` and migrations (with the first key rename).
 
 ## v0.3
 
