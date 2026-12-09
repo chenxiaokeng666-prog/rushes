@@ -1,20 +1,25 @@
 """skin: very faint, deterministic skin evening on the camera's face (DESIGN 10.7, ADR 0010: never generative).
 
 Per kept piece of the ``main`` rush (the picture render's base reads), at the **output rate** (the grid render cuts on,
-as matte): frames are decoded to RGB with the accurate colour flags, MediaPipe face landmarks (EMA 0.55, reset when
-the face jumps more than 1.5 % of its width) and, every 5th frame, the selfie multiclass segmenter's face-skin and hair
-classes place the mask (`rushes.picture.skin.skin_mask`, blended 50/50 with the previous frame's); the pixels change
-only through frequency separation, a self-guided filter on the low band and a Lab a* redness pull
-(`rushes.picture.skin.retouch`), blended at ``skin.strength``. Writes ``work/skin/<piece>.mkv`` (exactly
-``piece.frames`` frames at ``out_fps``, the rush's size, pixel format and colour tags; lossless FFV1 or
-``render.mezzanine``) for downstream stages, the mezzanine through `rushes.mezzanine.write_piece` when skin is the
-writer (skin enabled, bokeh not), and ``work/skin.json`` (``rushes.skin/1``) with four measurements per piece that the
-qa gates read (`skin_gates`): mean change inside skin, texture kept (Laplacian variance), shimmer of the retouch layer
-between frames, and pixels changed outside the mask.
+as matte): frames are decoded to RGB with the accurate colour flags, MediaPipe face landmarks (a landmarker fresh for
+every piece, so a piece never depends on the pieces before it; EMA 0.55, reset when the face jumps more than 1.5 % of
+its width) and, every 5th frame, the selfie multiclass segmenter's face-skin and hair classes place the mask
+(`rushes.picture.skin.skin_mask`, blended 50/50 with the previous frame's); the pixels change only through frequency
+separation, a self-guided filter on the low band and a Lab a* redness pull (`rushes.picture.skin.retouch_layer`, its
+change layer carried over from the previous frame by ``CARRY``, moved with the face), blended at ``skin.strength``.
+The same frames are also decoded as YUV planes; the change layer goes through the matrix and is added to them, and
+the source's samples are kept exactly outside the mask grown by 1 px (and in chroma cells it does not reach)
+(`splice`). Writes ``work/skin/<piece>.mkv`` (exactly ``piece.frames`` frames at ``out_fps``, the rush's size, pixel
+format and colour tags; lossless FFV1 or ``render.mezzanine``) for downstream stages, the mezzanine through
+`rushes.mezzanine.write_piece` when skin is the writer (skin enabled, bokeh not), and ``work/skin.json``
+(``rushes.skin/1``) with four measurements per piece that the qa gates read (`skin_gates`): mean change inside skin,
+texture kept (Laplacian variance), shimmer of the change layer between frames, and samples of the written file,
+decoded, that differ from the source decode outside the grown mask.
 
 Pass-through with a recorded reason, never a failure: pieces outside the rush's coverage, pieces where the analyze
-face track has no face, and pieces where the landmarker finds no face on any frame. Frames without a face inside a
-processed piece are copied unchanged. Off by default (``skin.enabled = false``): then only an empty record is written.
+face track has no face, and pieces where the landmarker finds no face on any frame (also range-cached). Frames without
+a face inside a processed piece are copied unchanged. Off by default (``skin.enabled = false``): then only an empty
+record is written.
 """
 
 from __future__ import annotations
@@ -22,8 +27,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -35,7 +42,17 @@ from ..cache import hashes_memo, rush_hash
 from ..engines.matte import PREROLL_S, TAIL_CLONE
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
-from ..picture.skin import face_box, face_width, luma, retouch_layer, rgb_in_filter, rgb_out_filter, skin_mask
+from ..picture.skin import (
+    CARRY,
+    SWS_FLAGS,
+    Carry,
+    face_box,
+    face_width,
+    luma,
+    retouch_layer,
+    rgb_in_filter,
+    skin_mask,
+)
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, stage, writes_mezzanine
 from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
 from ..timeline import load_pieces, output_fps
@@ -43,7 +60,7 @@ from ..util import log
 from .matte import _coverage, _has_face, rush_frames
 
 DIR = "skin"
-ALGO = "skin/1"  # bump when the retouch or the mask changes the pixels (range cache key)
+ALGO = "skin/2"  # bump when the retouch or the mask changes the pixels (range cache key)
 LANDMARKER_MODEL = "mediapipe-face-landmarker"
 SEGMENTER_MODEL = "mediapipe-selfie-multiclass"
 _SHA = {LANDMARKER_MODEL: "64184e229b26", SEGMENTER_MODEL: "c6748b1253a9"}
@@ -54,8 +71,9 @@ SEG_EVERY = 5  # the segmenter runs on every 5th frame; its map is blended 50/50
 SEG_WIDTH = 256  # the segmenter's input width (its native size)
 SEG_SCALE = 4  # the frame-wide segment map is kept at 1/4 of the frame size
 
-# qa gates (DESIGN 10.7), in full-scale units (1/255 = one 8-bit level), set at the default strength. Change and
-# shimmer grow linearly with the strength, so above the default their limits scale by strength / DEFAULT_STRENGTH.
+# qa gates (DESIGN 10.7), in full-scale units (1/255 = one 8-bit level). DESIGN states the change limit at the default
+# strength: the change grows linearly with the strength, so above the default that limit scales by
+# strength / DEFAULT_STRENGTH. Texture, shimmer and outside are absolute at every strength.
 DEFAULT_STRENGTH = 0.5
 CHANGE_MAX = 1.0 / 255  # mean change inside skin
 TEXTURE_MIN = 0.98  # Laplacian variance in skin kept, against the source
@@ -143,7 +161,8 @@ class _Segmenter:
 
 
 def open_models(ctx: Ctx):  # noqa: ANN201
-    """(landmarker, segmenter or None, info). The landmarker is required (the stage was asked to run); the segmenter
+    """(landmarker factory, segmenter or None, info). A fresh landmarker is made per piece (VIDEO mode tracks across
+    frames: a piece's landmarks must not depend on the pieces before it). The landmarker is required (the stage was asked to run); the segmenter
     is optional: without it the face oval and the hair guard bound the mask, and the record says so."""
     from ..models import model_path  # noqa: PLC0415
 
@@ -160,61 +179,204 @@ def open_models(ctx: Ctx):  # noqa: ANN201
         log(f"skin: {SEGMENTER_MODEL} is not downloaded; the mask uses the face oval and the hair guard only")
     info = {"landmarker": f"{LANDMARKER_MODEL}:{_SHA[LANDMARKER_MODEL]}"}
     info["segmenter"] = f"{SEGMENTER_MODEL}:{_SHA[SEGMENTER_MODEL]}" if seg_path else None
-    return _Landmarker(lm_path), (_Segmenter(seg_path) if seg_path else None), info
+    return (lambda: _Landmarker(lm_path)), (_Segmenter(seg_path) if seg_path else None), info
 
 
 # ------------------------------------------------------------------------------------------------- io
-def _decode(rush: Path, f0: int, f1: int, fps: float, colour, pix: str, size: tuple[int, int]):  # noqa: ANN001, ANN202
-    """RGB frames ``[f0, f1)`` of the rush conformed to ``fps`` (render's grid, as `engines.matte.decode_range`),
-    converted with the source's matrix and range and the accurate flags."""
+_KR_KB = {"bt709": (0.2126, 0.0722), "smpte170m": (0.299, 0.114), "bt470": (0.299, 0.114), "bt2020": (0.2627, 0.0593)}
+
+
+def yuv_layout(pix: str) -> tuple[str, int, int, int]:
+    """(planar pixel format, bit depth, chroma x step, chroma y step) the pieces are spliced in for the mezzanine's
+    ``pix``: yuv420p / yuv422p / yuv444p and their 9-16 bit forms as they are; semi-planar ``p010`` and the like as
+    their planar 4:2:0 equivalent (a lossless repack on encode); anything else as planar 4:2:0 of its depth."""
+    m = re.fullmatch(r"yuvj?(420|422|444)p(\d+)?(le|be)?", pix)
+    if m:
+        sub, depth = m[1], int(m[2] or 8)
+    else:
+        d = re.search(r"(\d+)(le|be)$", pix)
+        sub, depth = "420", int(d[1]) if d else 8
+        depth = 10 if depth == 10 or pix.startswith("p010") else depth
+    planar = f"yuv{sub}p" + (f"{depth}le" if depth > 8 else "")
+    return planar, depth, (1 if sub == "444" else 2), (2 if sub == "420" else 1)
+
+
+def _plane_shapes(ypix: str, size: tuple[int, int]) -> list[tuple[int, int]]:
     w, h = size
-    ss = max(0.0, f0 / fps - PREROLL_S)
+    _, _, sx, sy = yuv_layout(ypix)
+    c = (-(-h // sy), -(-w // sx))
+    return [(h, w), c, c]
+
+
+def _vf(rush_fps: float, f0: int, f1: int, convert: str) -> tuple[list[str], str]:
+    """Seek arguments and the conform filter for frames ``[f0, f1)`` (render's grid, as `engines.matte.decode_range`),
+    ending in ``convert``."""
+    ss = max(0.0, f0 / rush_fps - PREROLL_S)
     seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
     vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
-    vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS,"
-    vf += rgb_in_filter(colour.matrix, colour.src_range, pix)
+    vf += f"{cfr_filter(rush_fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS,"
+    return seek, vf + convert
+
+
+def _read(cmd: list[str], n: int, what: str):  # noqa: ANN202
+    """Fixed-size raw frames from an ffmpeg command's stdout (stderr to a file: it can never fill a pipe and stall)."""
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err)
+        assert proc.stdout is not None
+        try:
+            while True:
+                buf = proc.stdout.read(n)
+                if len(buf) < n:
+                    break
+                yield buf
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+            if proc.wait() not in (0, -9):
+                err.seek(0)
+                msg = err.read().decode(errors="replace").strip()
+                if msg:
+                    log(f"skin: decode of {what}: {msg[-300:]}")
+
+
+def _decode(rush: Path, f0: int, f1: int, fps: float, colour, pix: str, size: tuple[int, int]):  # noqa: ANN001, ANN202
+    """RGB frames ``[f0, f1)`` of the rush conformed to ``fps``, converted with the source's matrix and range and the
+    accurate flags (what the mask and the retouch see)."""
+    w, h = size
+    seek, vf = _vf(fps, f0, f1, rgb_in_filter(colour.matrix, colour.src_range, pix))
     cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(rush), "-map", "0:v:0", "-an", "-vf", vf]
     cmd += ["-fps_mode", "passthrough", "-frames:v", str(f1 - f0), "-f", "rawvideo", "-"]
     dt = np.uint16 if pix == "rgb48le" else np.uint8
-    n = w * h * 3 * np.dtype(dt).itemsize
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdout is not None
-    try:
-        while True:
-            buf = proc.stdout.read(n)
-            if len(buf) < n:
-                break
-            yield np.frombuffer(buf, dt).reshape(h, w, 3)
-    finally:
-        proc.stdout.close()
-        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-        if proc.poll() is None:
-            proc.kill()
-        if proc.wait() not in (0, -9) and err:
-            log(f"skin: decode of {rush.name}: {err.strip()[-300:]}")
+    for buf in _read(cmd, w * h * 3 * np.dtype(dt).itemsize, rush.name):
+        yield np.frombuffer(buf, dt).reshape(h, w, 3)
 
 
-def _encoder(dst: Path, size: tuple[int, int], fps: float, colour, pix: str, out_pix: str, kind: str) -> subprocess.Popen:  # noqa: ANN001
+def _planes(buf: bytes, ypix: str, size: tuple[int, int]) -> list[np.ndarray]:
+    planar, depth, _, _ = yuv_layout(ypix)
+    dt = np.dtype(np.uint16 if depth > 8 else np.uint8)
+    out, at = [], 0
+    for ph, pw in _plane_shapes(ypix, size):
+        k = ph * pw * dt.itemsize
+        out.append(np.frombuffer(buf, dt, ph * pw, at).reshape(ph, pw))
+        at += k
+    return out
+
+
+def _frame_bytes(ypix: str, size: tuple[int, int]) -> int:
+    depth = yuv_layout(ypix)[1]
+    return sum(h * w for h, w in _plane_shapes(ypix, size)) * (2 if depth > 8 else 1)
+
+
+def _decode_yuv(src: Path, f0: int, f1: int, fps: float | None, colour, ypix: str, size: tuple[int, int]):  # noqa: ANN001, ANN202
+    """YUV planes of frames ``[f0, f1)``: of the rush through the same conform as `_decode` (``fps`` given), or of a
+    written piece as stored (``fps`` None). Planar ``yuv_layout(ypix)``, range kept (no matrix step)."""
+    planar = yuv_layout(ypix)[0]
+    keep = f"scale=in_range={colour.src_range}:out_range={colour.src_range}:flags={SWS_FLAGS},format={planar}"
+    if fps is None:
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(src), "-map", "0:v:0", "-an"]
+        cmd += ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", planar, "-"]
+    else:
+        seek, vf = _vf(fps, f0, f1, keep)
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(src), "-map", "0:v:0", "-an", "-vf", vf]
+        cmd += ["-fps_mode", "passthrough", "-frames:v", str(f1 - f0), "-f", "rawvideo", "-"]
+    for buf in _read(cmd, _frame_bytes(ypix, size), src.name):
+        yield _planes(buf, ypix, size)
+
+
+def _encoder(dst: Path, size: tuple[int, int], fps: float, colour, ypix: str, kind: str, err) -> subprocess.Popen:  # noqa: ANN001
+    """FFV1 (or ``kind``) from raw planar YUV on stdin; stderr into the open file ``err`` (never a pipe)."""
     w, h = size
     r = fps_rational(fps)
-    enc = mezzanine_encoder(kind, out_pix)
-    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", pix, "-s", f"{w}x{h}"]
-    cmd += [
-        "-framerate",
-        f"{r.numerator}/{r.denominator}",
-        "-i",
-        "-",
-        "-vf",
-        rgb_out_filter(colour.matrix, colour.src_range, enc.pix_fmt or out_pix),
-    ]
-    cmd += [*enc.cargs, "-colorspace", colour.space, "-color_primaries", colour.primaries, "-color_trc", colour.trc]
+    enc = mezzanine_encoder(kind, ypix)
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", yuv_layout(ypix)[0], "-s", f"{w}x{h}"]
+    cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-"]
+    # tag the frames themselves: an untagged input with tagged output options makes ffmpeg convert the colours
+    cmd += ["-vf", colour.setparams(colour.src_range), *enc.cargs, "-pix_fmt", enc.pix_fmt or ypix]
+    cmd += ["-colorspace", colour.space, "-color_primaries", colour.primaries, "-color_trc", colour.trc]
     cmd += ["-color_range", colour.src_range, "-an", str(dst)]
-    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+
+
+Keep = tuple[tuple[int, int, int, int], np.ndarray, tuple[int, int, int, int], np.ndarray]
+
+
+def splice(
+    yuv: list[np.ndarray],
+    layer: np.ndarray,
+    box: tuple[int, int, int, int],
+    mask: np.ndarray,
+    colour,
+    ypix: str,
+    full: float,  # noqa: ANN001
+) -> tuple[list[np.ndarray], Keep]:
+    """The retouched frame as YUV planes: the source's planes plus the retouch layer taken through the matrix (YUV is
+    linear in the gamma-encoded RGB, so the change converts on its own, without a round trip of the picture). The
+    source's samples are kept exactly wherever the mask, grown by 1 px, is 0 (luma) and in every chroma cell with no
+    such pixel. Returns the planes and what was kept (luma box + keep map, chroma box + keep map) for the check."""
+    _, depth, sx, sy = yuv_layout(ypix)
+    kr, kb = _KR_KB.get(colour.matrix, _KR_KB["bt709"])
+    one = 2**depth - 1
+    sY, sC = (219 * 2 ** (depth - 8), 224 * 2 ** (depth - 8)) if colour.src_range != "pc" else (one, one)
+    x0, y0, x1, y1 = box
+    d = layer / np.float32(full)
+    dy = kr * d[..., 0] + (1 - kr - kb) * d[..., 1] + kb * d[..., 2]
+    dcb, dcr = (d[..., 2] - dy) / (2 * (1 - kb)), (d[..., 0] - dy) / (2 * (1 - kr))
+    reach = ndi.binary_dilation(np.asarray(mask[y0:y1, x0:x1]).max(-1) > 0, np.ones((3, 3), bool))
+    Y = yuv[0].copy()
+    Y[y0:y1, x0:x1] = np.where(reach, np.clip(np.rint(Y[y0:y1, x0:x1] + sY * dy), 0, one), Y[y0:y1, x0:x1])
+    # chroma: whole cells covering the box; the change is the mean over the cell's pixels inside the frame
+    cx0, cy0, cx1, cy1 = x0 // sx, y0 // sy, -(-x1 // sx), -(-y1 // sy)
+    ph, pw = yuv[1].shape
+    cx1, cy1 = min(cx1, pw), min(cy1, ph)
+    gh, gw = (cy1 - cy0) * sy, (cx1 - cx0) * sx
+
+    def cells(a: np.ndarray, how: str) -> np.ndarray:
+        g = np.zeros((gh, gw), np.float32)
+        oy, ox = y0 - cy0 * sy, x0 - cx0 * sx
+        hh, ww = min(a.shape[0], gh - oy), min(a.shape[1], gw - ox)
+        g[oy : oy + hh, ox : ox + ww] = a[:hh, :ww]
+        g = g.reshape(cy1 - cy0, sy, cx1 - cx0, sx)
+        return g.max((1, 3)) if how == "any" else g.sum((1, 3))
+
+    valid = np.zeros((y1 - y0, x1 - x0), np.float32) + 1  # pixels of the box (all inside the frame)
+    count = np.maximum(cells(valid, "sum"), 1)
+    creach = cells(reach.astype(np.float32), "any") > 0
+    out = [Y]
+    for plane, dc in ((yuv[1], dcb), (yuv[2], dcr)):
+        c = plane.copy()
+        reg = c[cy0:cy1, cx0:cx1]
+        mean = cells(dc * valid, "sum") / count
+        c[cy0:cy1, cx0:cx1] = np.where(creach, np.clip(np.rint(reg + sC * mean), 0, one), reg)
+        out.append(c)
+    return out, (box, ~reach, (cx0, cy0, cx1, cy1), ~creach)
+
+
+def _outside_changed(written: Path, rush: Path, s0: int, frames: int, fps: float, fmt: dict, keeps: list) -> int:
+    """Samples of the written piece, decoded, that differ from the source decode where the splice kept the source
+    (everywhere on frames without a change; outside the grown mask on the others)."""
+    size, colour, ypix = fmt["size"], fmt["colour"], fmt["ypix"]
+    bad = n = 0
+    pairs = zip(
+        _decode_yuv(written, 0, frames, None, colour, ypix, size), _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size)
+    )
+    for (a, b), keep in zip(pairs, keeps, strict=False):
+        n += 1
+        diff = [pa != pb for pa, pb in zip(a, b, strict=True)]
+        if keep is not None:
+            (x0, y0, x1, y1), ky, (cx0, cy0, cx1, cy1), kc = keep
+            diff[0][y0:y1, x0:x1] &= ky
+            for c in (1, 2):
+                diff[c][cy0:cy1, cx0:cx1] &= kc
+        bad += sum(int(np.count_nonzero(dm)) for dm in diff)
+    if n != frames:
+        raise StageFailed(f"skin: {written.name} decoded {n} frames for the outside check; the piece has {frames}")
+    return bad
 
 
 # ------------------------------------------------------------------------------------------------- one piece
 class _Meter:
-    """Running sums for the four gate measurements of one piece."""
+    """Running sums for the gate measurements of one piece (the outside check runs on the written file)."""
 
     def __init__(self, full: float):
         self.full = full
@@ -224,7 +386,6 @@ class _Meter:
         self.var_out = 0.0
         self.shim = 0.0
         self.n_shim = 0
-        self.outside = 0
         self.prev: tuple[np.ndarray, tuple[int, int, int, int]] | None = None
 
     def add(self, src: np.ndarray, out: np.ndarray, mask: np.ndarray, layer: np.ndarray | None, box) -> None:  # noqa: ANN001
@@ -234,9 +395,7 @@ class _Meter:
         x0, y0, x1, y1 = box
         m = mask[y0:y1, x0:x1]
         skin = m.max(-1) >= 0.5
-        zero = m.max(-1) == 0
         a, b = src[y0:y1, x0:x1], out[y0:y1, x0:x1]
-        self.outside += int(np.count_nonzero((a != b).any(-1) & zero))
         if not skin.any():
             self.prev = None
             return
@@ -263,65 +422,90 @@ class _Meter:
             "change_mean": r(self.change / self.n_skin) if self.n_skin else 0.0,
             "texture": round(self.var_out / self.var_in, 5) if self.var_in > 0 else 1.0,
             "shimmer": r(self.shim / self.n_shim) if self.n_shim else 0.0,
-            "outside_changed": self.outside,
         }
 
 
-def _retouch_piece(rush: Path, s0: int, frames: int, fps: float, dst: Path, models, params: dict, fmt: dict, ts0: int) -> dict:  # noqa: ANN001
-    """Retouch one piece's frames into ``dst``; returns its record (frames with a face, the four measurements)."""
-    landmarker, segmenter = models
-    size, colour, pix, out_pix, kind = fmt["size"], fmt["colour"], fmt["pix"], fmt["out_pix"], fmt["kind"]
-    W, H = size
+def _moved(state: Carry | None, pts: np.ndarray, pts_prev: np.ndarray | None) -> Carry | None:
+    """The previous frame's carry state with its box moved by the face's whole-pixel motion."""
+    if state is None or pts_prev is None:
+        return None
+    dx, dy = (int(v) for v in np.rint(pts.mean(0) - pts_prev.mean(0)))
+    d, (x0, y0, x1, y1) = state
+    return d, (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+
+
+def _retouch_piece(rush: Path, s0: int, frames: int, fps: float, dst: Path, models, params: dict, fmt: dict) -> dict:  # noqa: ANN001
+    """Retouch one piece's frames into ``dst`` with a landmarker fresh for this piece (``models[0]`` makes one, so
+    the pixels never depend on which pieces ran before); returns its record (frames with a face, measurements)."""
+    new_landmarker, segmenter = models
+    size, colour, pix, ypix, kind = fmt["size"], fmt["colour"], fmt["pix"], fmt["ypix"], fmt["kind"]
     full = 65535.0 if pix == "rgb48le" else 255.0
     tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
-    proc = _encoder(tmp, size, fps, colour, pix, out_pix, kind)
-    assert proc.stdin is not None
     meter = _Meter(full)
-    pts_prev = mask_prev = seg = None
+    keeps: list[Keep | None] = []
+    pts_prev = mask_prev = seg = state = None
     n = faces = 0
-    try:
-        for i, frame in enumerate(_decode(rush, s0, s0 + frames, fps, colour, pix, size)):
-            pts = landmarker.detect(frame if pix == "rgb24" else (frame >> 8).astype(np.uint8), ts0 + round(i * 1000 / fps))
-            out = frame
-            if pts is None:
-                pts_prev = mask_prev = None
-                meter.add(frame, frame, np.zeros((1, 1, 2), np.float32), None, (0, 0, 0, 0))
-            else:
-                fw = face_width(pts)
-                if pts_prev is not None:
-                    jump = float(np.median(np.linalg.norm(pts - pts_prev, axis=1))) / max(fw, 1.0)
-                    if jump < JUMP:
-                        pts = LANDMARK_EMA * pts_prev + (1 - LANDMARK_EMA) * pts
-                    else:
-                        mask_prev = None  # the face moved fast: no lagging mask
-                pts_prev = pts
-                if segmenter is not None and (seg is None or i % SEG_EVERY == 0):
-                    seg = _segment(segmenter, frame, pts, seg)
-                mask = skin_mask(frame, pts, seg, mask_prev, protect_beard=params["protect_beard"])
-                mask_prev = mask
-                out, layer, box = retouch_layer(frame, mask, fw, params["strength"], params["redness"])
-                meter.add(frame, out, mask, layer, box)
-                faces += 1
-            try:
-                proc.stdin.write(np.ascontiguousarray(out).tobytes())
-            except BrokenPipeError:
-                break
-            n += 1
-    except BaseException:
-        proc.kill()
-        proc.wait()
-        tmp.unlink(missing_ok=True)
-        raise
-    proc.stdin.close()
-    err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-    if proc.wait() != 0:
-        tmp.unlink(missing_ok=True)
-        raise StageFailed(f"skin: encoding {dst.name} failed: {err.strip()[-400:]}")
+    landmarker = new_landmarker()
+    with tempfile.TemporaryFile() as err:
+        proc = _encoder(tmp, size, fps, colour, ypix, kind, err)
+        assert proc.stdin is not None
+        try:
+            frames_in = zip(
+                _decode(rush, s0, s0 + frames, fps, colour, pix, size),
+                _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size),
+            )
+            for i, (frame, yuv) in enumerate(frames_in):
+                pts = landmarker.detect(frame if pix == "rgb24" else (frame >> 8).astype(np.uint8), round(i * 1000 / fps))
+                planes, keep = yuv, None
+                if pts is None:
+                    pts_prev = mask_prev = state = None
+                    meter.add(frame, frame, np.zeros((1, 1, 2), np.float32), None, (0, 0, 0, 0))
+                else:
+                    fw = face_width(pts)
+                    if pts_prev is not None:
+                        jump = float(np.median(np.linalg.norm(pts - pts_prev, axis=1))) / max(fw, 1.0)
+                        if jump < JUMP:
+                            pts = LANDMARK_EMA * pts_prev + (1 - LANDMARK_EMA) * pts
+                        else:
+                            mask_prev = state = None  # the face moved fast: no lagging mask, no carried change
+                    if segmenter is not None and (seg is None or i % SEG_EVERY == 0):
+                        seg = _segment(segmenter, frame, pts, seg)
+                    mask = skin_mask(frame, pts, seg, mask_prev, protect_beard=params["protect_beard"])
+                    mask_prev = mask
+                    out, layer, box, state = retouch_layer(
+                        frame, mask, fw, params["strength"], params["redness"], prev=_moved(state, pts, pts_prev), carry=CARRY
+                    )
+                    pts_prev = pts
+                    meter.add(frame, out, mask, layer, box)
+                    if layer is not None:
+                        planes, keep = splice(yuv, layer, box, mask, colour, ypix, full)
+                    faces += 1
+                keeps.append(keep)
+                try:
+                    for pl in planes:
+                        proc.stdin.write(np.ascontiguousarray(pl).tobytes())
+                except BrokenPipeError:
+                    break
+                n += 1
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            tmp.unlink(missing_ok=True)
+            raise
+        finally:
+            landmarker.close()
+        proc.stdin.close()
+        if proc.wait() != 0:
+            err.seek(0)
+            tmp.unlink(missing_ok=True)
+            raise StageFailed(f"skin: encoding {dst.name} failed: {err.read().decode(errors='replace').strip()[-400:]}")
     if n != frames:
         tmp.unlink(missing_ok=True)
         raise StageFailed(f"skin: piece {dst.stem} decoded {n} frames; the piece has {frames}", kind="gate_failed")
+    lossless = mezzanine_encoder(kind, ypix).lossless
+    outside = _outside_changed(tmp, rush, s0, frames, fps, fmt, keeps) if lossless else None
     os.replace(tmp, dst)
-    return {"face_frames": faces, **meter.result()}
+    return {"face_frames": faces, **meter.result(), "outside_changed": outside}
 
 
 def _segment(segmenter, frame: np.ndarray, pts: np.ndarray, prev: np.ndarray | None) -> np.ndarray:  # noqa: ANN001
@@ -346,9 +530,10 @@ def _segment(segmenter, frame: np.ndarray, pts: np.ndarray, prev: np.ndarray | N
 
 # ------------------------------------------------------------------------------------------------- gates
 def skin_gates(doc: dict) -> tuple[dict[str, bool], dict]:
-    """qa gates on ``skin.json``: every retouched piece within ``CHANGE_MAX``, ``TEXTURE_MIN``, ``SHIMMER_MAX`` (change
-    and shimmer limits scaled by strength / DEFAULT_STRENGTH above the default) and with no pixel changed outside its
-    mask. No gates when no piece was retouched."""
+    """qa gates on ``skin.json``: every retouched piece within ``CHANGE_MAX`` (stated at the default strength, scaled
+    by strength / DEFAULT_STRENGTH above it), ``TEXTURE_MIN`` and ``SHIMMER_MAX`` (absolute), and its written file
+    identical to the source outside the grown mask (``outside_changed`` 0; None when the mezzanine codec is lossy and
+    cannot be compared byte for byte). No gates when no piece was retouched."""
     done = {k: p for k, p in (doc.get("pieces") or {}).items() if not p.get("skipped")}
     if not done:
         return {}, {}
@@ -356,8 +541,8 @@ def skin_gates(doc: dict) -> tuple[dict[str, bool], dict]:
     checks = {
         "skin_change_mean": lambda p: p["change_mean"] <= CHANGE_MAX * scale,
         "skin_texture": lambda p: p["texture"] >= TEXTURE_MIN,
-        "skin_shimmer": lambda p: p["shimmer"] <= SHIMMER_MAX * scale,
-        "skin_outside": lambda p: p["outside_changed"] == 0,
+        "skin_shimmer": lambda p: p["shimmer"] <= SHIMMER_MAX,
+        "skin_outside": lambda p: p.get("outside_changed") in (0, None),
     }
     gates = {g: all(ok(p) for p in done.values()) for g, ok in checks.items()}
     failing = sorted(k for k, p in done.items() if not all(ok(p) for ok in checks.values()))
@@ -367,7 +552,7 @@ def skin_gates(doc: dict) -> tuple[dict[str, bool], dict]:
             "worst_change_mean": max(p["change_mean"] for p in done.values()),
             "worst_texture": min(p["texture"] for p in done.values()),
             "worst_shimmer": max(p["shimmer"] for p in done.values()),
-            "limits": {"change_mean": CHANGE_MAX * scale, "texture": TEXTURE_MIN, "shimmer": SHIMMER_MAX * scale},
+            "limits": {"change_mean": CHANGE_MAX * scale, "texture": TEXTURE_MIN, "shimmer": SHIMMER_MAX},
             "failing": failing,
         }
     }
@@ -415,12 +600,14 @@ def skin(ctx: Ctx) -> None:
     from ..engines.face import display_size  # noqa: PLC0415
 
     out_pix = mezzanine_pix_fmt(vs.get("pix_fmt"))
+    kind = str(ctx.p("render.mezzanine", "ffv1") or "ffv1")
+    ypix = mezzanine_encoder(kind, out_pix).pix_fmt or out_pix
     fmt = {
         "size": display_size(rush_path),
         "colour": output_colour(vs),
-        "pix": "rgb24" if out_pix == "yuv420p" else "rgb48le",
-        "out_pix": out_pix,
-        "kind": str(ctx.p("render.mezzanine", "ffv1") or "ffv1"),
+        "pix": "rgb24" if yuv_layout(ypix)[1] <= 8 else "rgb48le",
+        "ypix": ypix,
+        "kind": kind,
     }
     params = {
         "strength": float(ctx.p("skin.strength", 0.5)),
@@ -436,7 +623,6 @@ def skin(ctx: Ctx) -> None:
     models = None
     info: dict = {}
     rhash = None
-    ts0 = 0
     try:
         for k, (p, _, _) in enumerate(placed):
             key = mezzanine.piece_name(k)
@@ -449,8 +635,8 @@ def skin(ctx: Ctx) -> None:
             rec = {"frames": p.frames, "src": [s0, s1]}
             if reason is None:
                 if models is None:
-                    lm, sg, info = open_models(ctx)
-                    models = (lm, sg)
+                    new_lm, sg, info = open_models(ctx)
+                    models = (new_lm, sg)
                     rhash = rush_hash(rush_path, hashes_memo(ctx.outdir))
                 material = {
                     "algo": ALGO,
@@ -467,12 +653,11 @@ def skin(ctx: Ctx) -> None:
                     rec |= meta
                     log(f"skin: piece {key} from the range cache")
                 else:
-                    rec |= _retouch_piece(rush_path, s0, p.frames, out_fps, dst, models, params, fmt, ts0)
-                    if rec["face_frames"] > 0:
-                        scratch = ctx.w("scratch") / f"skin-{os.getpid()}-{key}.mkv"
-                        _link(dst, scratch)
-                        cache.put(ckey, scratch, meta={k_: rec[k_] for k_ in rec if k_ not in ("frames", "src")})
-                ts0 += round(p.frames * 1000 / out_fps) + 1000
+                    rec |= _retouch_piece(rush_path, s0, p.frames, out_fps, dst, models, params, fmt)
+                    # cached also when no frame had a face (a pass-through result): a re-run skips its decode
+                    scratch = ctx.w("scratch") / f"skin-{os.getpid()}-{key}.mkv"
+                    _link(dst, scratch)
+                    cache.put(ckey, scratch, meta={k_: rec[k_] for k_ in rec if k_ not in ("frames", "src")})
                 if rec["face_frames"] == 0:
                     reason = "no face landmarks on any frame of the piece"
             if reason:
@@ -491,9 +676,8 @@ def skin(ctx: Ctx) -> None:
                 f" texture {rec['texture']:.4f}, shimmer {rec['shimmer'] * 255:.3f}/255"
             )
     finally:
-        for m in models or ():
-            if m is not None:
-                m.close()
+        if models is not None and models[1] is not None:
+            models[1].close()
     for f in out_dir.glob("*.mkv"):
         if f.stem not in recs or recs[f.stem].get("skipped"):
             f.unlink(missing_ok=True)

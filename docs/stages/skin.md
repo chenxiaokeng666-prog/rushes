@@ -15,12 +15,14 @@ grid render cuts on (as [matte](matte.md)):
    `full_chroma_int`, `full_chroma_inp`). swscale's default rounding darkens a round trip by about 1.3 levels; with these
    flags natural footage comes back within 0.1 level.
 2. **Landmarks**: MediaPipe face landmarker (478 points) on a copy at most 1280 px wide, smoothed over frames (EMA
-   0.55) and reset when the face jumps more than 1.5 % of its width, so the mask never lags.
+   0.55) and reset when the face jumps more than 1.5 % of its width, so the mask never lags. Every piece gets a fresh
+   landmarker: its tracking never carries over from the piece before, so a piece's pixels depend only on its own
+   frames (what the range cache key assumes).
 3. **Mask**: the face oval grown by 3 % of the face width, minus the eyes, brows, lips and nostrils (their hulls plus
    1.75 %, hard zeros); with the selfie multiclass segmenter (every 5th frame, blended) times face-skin and minus hair;
    minus anything with strong fine texture (the hair guard: stubble, brow hair, the hairline), with a threshold set
    relative to the face's own median texture so a noisy or sharp camera keeps its skin covered; feathered (1.2 %) and
-   blended 50/50 with the previous frame's mask. `skin.protect_beard` also keeps the jaw, chin and moustache region out
+   blended 50/50 with the previous frame's mask; values under 1/512 are 0 after the blend too. `skin.protect_beard` also keeps the jaw, chin and moustache region out
    of tone evening (a generic full-beard prior).
 4. **Frequency separation**: `low = Gaussian(I, 0.45 % of the face width, at least 1.5 px)`. `I - low` (pores,
    stubble, lashes) is never modified.
@@ -29,7 +31,14 @@ grid render cuts on (as [matte](matte.md)):
 6. **Redness**: in CIE Lab, a* is pulled toward the *local* skin mean (sigma 14 % of the face width) only where it is
    redder, by `skin.redness` of the excess; a spot that is red and darker is lifted by half its deficit. The face's
    overall colour never moves.
-7. `out = I + strength x (tone mask x d_tone + red mask x d_red)`; exactly `I` wherever the mask is 0.
+7. **Carry**: the tone and redness changes are blended 50/50 with the previous frame's, moved by the face's motion
+   (reset when the face jumps or is lost). The guided filter answers to the camera's grain frame by frame; without
+   this the evening flickers slightly at strength 1.0.
+8. `change = strength x (tone mask x d_tone + red mask x d_red)`; zero wherever the mask is 0.
+9. **Splice in YUV**: the same frames are decoded as YUV planes (same conform, no matrix step); the change goes
+   through the matrix (YUV is linear in the gamma-encoded RGB) and is added to them, with chroma averaged per cell.
+   Wherever the mask grown by 1 px is 0, and in every chroma cell it does not reach, the source's own samples are
+   written: with the lossless mezzanine the delivered piece is byte-identical to the source there.
 
 All radii are shares of the measured face width, so a 720p proxy, a 1080p camera and a 4K camera behave alike.
 
@@ -72,18 +81,20 @@ Every open retouch model found is generative (GFPGAN, CodeFormer), so none is us
 - `work/skin.json` (`rushes.skin/1`): per piece the frames, rush range, frames with a face and four measurements in
   full-scale units (1/255 = one 8-bit level): `change_mean` (mean absolute change over skin, mask >= 0.5), `texture`
   (Laplacian variance of the luma in skin, retouched over source), `shimmer` (mean frame-to-frame change of the
-  unrounded retouch layer over skin) and `outside_changed` (pixels changed where the mask is 0); or `skipped` with the
-  reason.
+  unrounded change layer over skin) and `outside_changed` (samples of the written piece, decoded, that differ from
+  the source decode outside the grown mask; `null` with a lossy mezzanine codec such as ProRes, which cannot be
+  compared byte for byte); or `skipped` with the reason.
 - With skin as the writer: `work/mezz/<piece>.mkv` and `work/mezz.json`.
 
 ## Gates (in qa)
 
-`skin_change_mean` (<= 1.0/255), `skin_texture` (>= 0.98), `skin_shimmer` (<= 0.25/255), `skin_outside` (0 pixels).
-The limits hold at the default strength; change and shimmer grow linearly with the strength, so above 0.5 their limits
-scale by strength / 0.5.
+`skin_change_mean` (<= 1.0/255), `skin_texture` (>= 0.98), `skin_shimmer` (<= 0.25/255), `skin_outside` (0 samples).
+DESIGN 10.7 states the change limit at the default strength; the change grows linearly with the strength, so above
+0.5 that limit scales by strength / 0.5. Texture, shimmer and outside are absolute at every strength.
 
 ## Speed
 
 On a 1080p interview (face about 200 px wide) one CPU process takes roughly 120-150 ms a frame (mask about 25 ms,
 retouch about 25 ms, landmarks about 25 ms, decode, encode and measurements the rest), about 4x real time. Pieces run
-one after another in one process; memory stays under 0.5 GB.
+one after another in one process (no piece-level parallelism yet); memory stays under 0.5 GB. The outside check
+decodes each written piece and its source range once more.

@@ -32,10 +32,10 @@ Every gate is a measurement against a number, so the same master always gets the
 | `lint` | No hard match from `lint.banned` in the caption text. Soft matches (`lint.soft`) are reported only. |
 | `matte_stability` | Only when the matte stage matted pieces: each piece's matte flickers at most `qa.matte_stability` (share of pixels crossing alpha 0.5 per frame, static-camera frames). |
 | `matte_empty` | Only when the matte stage matted pieces: the subject covers at least `qa.matte_min_area` of the frame where the face track has a face. |
-| `skin_change_mean` | Only when the skin stage retouched pieces: mean change inside skin at most 1.0/255 per piece (limit scaled by strength / 0.5 above the default strength). |
+| `skin_change_mean` | Only when the skin stage retouched pieces: mean change inside skin at most 1.0/255 per piece (the limit is stated at the default strength and scaled by strength / 0.5 above it). |
 | `skin_texture` | Only when skin ran: Laplacian variance of the luma in skin at least 98 % of the source's (pores kept). |
-| `skin_shimmer` | Only when skin ran: mean frame-to-frame change of the retouch layer in skin at most 0.25/255 (scaled like `skin_change_mean`). |
-| `skin_outside` | Only when skin ran: no pixel changed where the mask is 0. |
+| `skin_shimmer` | Only when skin ran: mean frame-to-frame change of the retouch layer in skin at most 0.25/255 at every strength. |
+| `skin_outside` | Only when skin ran: the written piece, decoded, is byte-identical to the source decode outside the mask grown by 1 px (whole chroma cells); not compared (null) with a lossy mezzanine codec. |
 
 Alternatives:
 
