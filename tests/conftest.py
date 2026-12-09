@@ -31,21 +31,28 @@ def has_ffmpeg() -> bool:
 os.environ.setdefault("RUSHES_VALIDATE_ARTIFACTS", "1")  # CI validates every artifact write
 
 _REAL_MODELS = None  # the developer's model store, kept for `slow` tests (they skip when a model is missing)
+_REAL_HYPERFRAMES = None  # the developer's pinned HyperFrames install, kept for `node` tests (they skip without it)
 
 
 @pytest.fixture(autouse=True)
 def _isolated_user_cache(tmp_path, monkeypatch, request):
     """Every test gets its own user cache (range cache, encoder probe) and an empty model store, so no test reads or
     fills the developer's ~/.cache/rushes. `slow` tests keep the real model store: they exist to run real models."""
-    global _REAL_MODELS
+    global _REAL_MODELS, _REAL_HYPERFRAMES
     if _REAL_MODELS is None:
         from rushes.models import models_dir
+        from rushes.tools import install_dir
 
         _REAL_MODELS = str(models_dir())
+        _REAL_HYPERFRAMES = str(install_dir())
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
     monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "user-cache"))
     real = request.node.get_closest_marker("slow") is not None
     monkeypatch.setenv("RUSHES_MODELS", _REAL_MODELS if real else str(tmp_path / "models"))
+    if request.node.get_closest_marker("node") is not None:
+        monkeypatch.setenv("RUSHES_HYPERFRAMES_DIR", str(_REAL_HYPERFRAMES))
+    else:
+        monkeypatch.setenv("RUSHES_HYPERFRAMES_DIR", str(tmp_path / "no-hyperframes"))
 
 
 @pytest.fixture

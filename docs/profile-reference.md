@@ -167,6 +167,20 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `redness` | number | 0..1 | skin: share of a red spot's excess a* (over the surrounding skin) removed at full strength. |
 | `protect_beard` | boolean |  | skin: keep the jaw, chin and moustache region out of tone evening (a generic full-beard prior); the hair guard already keeps stubble untouched. |
 
+## [graphics]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face. |
+| `style` | string |  | Template style used for rule cues: <kind>/<style> (built-in: clean). |
+| `lower_third` | object |  | Lower third: template ("" = none), at = "first_sentence" or "off", title (empty = the brand name), subtitle. |
+| `link_cards` | boolean |  | Show a link card when a phrase in graphics.links is spoken (once per link). |
+| `links` | object |  | Spoken phrase -> {label, url}, e.g. "the docs" = { label = "Docs", url = "https://example.org/docs" }; the card shows the label and the address without its scheme. |
+| `chapter_cards` | boolean |  | Show a chapter card at each chapter after the first. |
+| `end_card` | object |  | End card over the last graphics.hold seconds: template ("" = none), title, subtitle. |
+| `min_gap` | number | 0.. | Seconds at least between two link cards (a mention too soon waits for the next one). |
+| `hold` | number | 0.5..60 | Seconds a card stays, clamped to its template's hold window. |
+
 ## [captions]
 
 | Key | Type | Allowed | What it does |

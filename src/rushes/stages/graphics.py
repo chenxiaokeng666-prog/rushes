@@ -1,0 +1,325 @@
+"""graphics: designed cards rendered once per cue as alpha clips, placed clear of the face and other overlays
+(DESIGN 10.13, ADR 0008).
+
+Cues (`cues`), all in output time and snapped to the output frame grid:
+
+- **lower third** (``graphics.lower_third``: ``template``, ``at = "first_sentence"``, ``title``, ``subtitle``; the
+  title falls back to ``brand_values.name``): at the start of the first kept sentence;
+- **link cards** (``graphics.link_cards``, phrases in ``graphics.links``: phrase -> ``{label, url}``): when a
+  registered phrase is spoken, at most once per link and at least ``graphics.min_gap`` seconds after the previous
+  link card (a mention too soon waits for the link's next mention); the address is shown without its scheme;
+- **chapter cards** (``graphics.chapter_cards``): at each chapter after the first, "Chapter N" and its title;
+- **end card** (``graphics.end_card``: ``template``, ``title``, ``subtitle``): over the last ``graphics.hold`` seconds;
+- the edits file's ``overlays`` (``{sid, kind, params}``): a card of that kind at sentence ``sid``.
+
+A cue lasts ``graphics.hold`` seconds, clamped to its template's ``hold`` window and to the end of the video.
+
+Placement (`place`) tries the template's anchors in order and takes the first box that overlaps neither a face
+(the analyze face track of the main rush over the cue's window, padded) nor any overlay registered by other stages or
+by an earlier cue (``rushes.overlays``: a camera picture-in-picture, another card). A cue with no clear box is
+skipped with the reason. Each clip is rendered by the ``graphics`` port at the box's pixel size (ProRes 4444 with
+alpha, exactly the cue's frames at the output rate), copied to ``work/graphics/<id>.mov`` and registered in
+``work/overlays/graphics.json`` (z 20) so the render composites it and captions keep clear of it. Every template used
+passes the template lint first. Off by default (``graphics.enabled = false``): then only an empty record is written.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+from pathlib import Path
+from typing import Any
+
+from .. import overlays
+from ..artifacts import read_artifact, write_artifact
+from ..engines.graphics import GraphicsReq
+from ..media import count_frames
+from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
+from ..templates import BUILTIN_DIR, FONTS_DIR, fill_params, load_spec, resolve
+from ..templates.lint import lint_template
+from ..timeline import Piece, from_dicts, output_fps, to_output, words_in_pieces
+from ..util import log
+
+DIR = "graphics"
+Z = 20  # above a camera picture-in-picture (camoverlay), below captions (burned last)
+MARGIN_X, MARGIN_Y = 0.04, 0.06  # title-safe margins, share of the frame
+FACE_PAD = 0.02  # a face box grows by this much on each side before the overlap test
+_NDIGITS = 6
+
+
+# ------------------------------------------------------------------------------------------------- cues
+def _read(ctx: Ctx, name: str, default: Any) -> Any:
+    p = ctx.w(f"{name}.json")
+    return read_artifact(p, name) if p.exists() else default
+
+
+def _toks(s: str) -> list[str]:
+    return [t for t in re.sub(r"[^\w']+", " ", s.lower()).split() if t]
+
+
+def _display_url(url: str) -> str:
+    return re.sub(r"^[a-z][a-z0-9+.-]*://", "", str(url).strip(), flags=re.I).rstrip("/")
+
+
+def _fit(spec: dict, params: dict) -> dict:
+    """Strings longer than the template allows are shortened with an ellipsis (rule cues never fail on length)."""
+    props = spec.get("params") or {}
+    out = dict(params)
+    for k, v in params.items():
+        n = (props.get(k) or {}).get("maxLength")
+        if isinstance(v, str) and n and len(v) > n:
+            out[k] = v[: max(1, n - 1)].rstrip() + "…"
+    return out
+
+
+def _phrase_times(words: list[list], phrase: str) -> list[float]:
+    """Output start times of every mention of ``phrase`` in output words ``[[t0, t1, w]]``."""
+    want = _toks(phrase)
+    toks = [(_toks(w[2]) or [""])[0] for w in words]
+    n = len(want)
+    if not n:
+        return []
+    return [float(words[i][0]) for i in range(len(toks) - n + 1) if toks[i : i + n] == want]
+
+
+def _sentence_start(sents: list[dict], pieces: list[Piece], sid: int) -> float | None:
+    for s in sents:
+        if int(s["id"]) == int(sid):
+            return to_output(pieces, float(s["t0"]))
+    return None
+
+
+def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    fps = output_fps(edl)
+    runtime = float(edl["runtime"])
+    pieces = from_dicts(edl["pieces"], fps)
+    style = str(ctx.p("graphics.style", "clean") or "clean")
+    hold = float(ctx.p("graphics.hold", 5.0))
+    out: list[dict] = []
+    skipped: list[dict] = []
+
+    def add(kind: str, template: str, params: dict, t0: float | None, why: str, end_at: float | None = None) -> None:
+        if t0 is None:
+            skipped.append({"kind": kind, "reason": f"{why}: not in the edit"})
+            return
+        tdir = resolve(template)
+        spec = load_spec(tdir)
+        h = spec.get("hold") or {}
+        lo, hi = float(h.get("min", 1.0)), float(h.get("max", 30.0))
+        dur = min(max(hold, lo), hi)
+        if end_at is not None:  # an end card ends with the video
+            t0 = max(0.0, end_at - dur)
+        f0, f1 = round(max(0.0, t0) * fps), min(round((t0 + dur) * fps), round(runtime * fps))
+        if (f1 - f0) / fps < lo - 1e-6:
+            skipped.append({"kind": kind, "reason": f"{why}: under {lo} s before the end", "t": round(t0, 3)})
+            return
+        out.append(
+            {
+                "kind": kind,
+                "template": template,
+                "template_dir": str(tdir),
+                "params": fill_params(spec, _fit(spec, params)),
+                "f0": f0,
+                "f1": f1,
+                "out0": round(f0 / fps, _NDIGITS),
+                "out1": round(f1 / fps, _NDIGITS),
+                "size": (float(spec["box"]["w"]), float(spec["box"]["h"])),
+                "anchors": list(spec.get("anchors") or ["bottom-left"]),
+                "why": why,
+            }
+        )
+
+    sents = _read(ctx, "sentences", [])
+    lt = ctx.p("graphics.lower_third") or {}
+    if lt.get("template") and lt.get("at", "first_sentence") == "first_sentence":
+        title = lt.get("title") or ctx.p("brand_values.name") or ""
+        starts = [t for s in sents if (t := to_output(pieces, float(s["t0"]))) is not None]
+        if not title:
+            skipped.append({"kind": "lower-third", "reason": "no title (graphics.lower_third.title or brand name)"})
+        else:
+            add(
+                "lower-third",
+                lt["template"],
+                {"title": title, "subtitle": lt.get("subtitle", "")},
+                min(starts, default=None),
+                "first sentence",
+            )
+
+    if ctx.p("graphics.chapter_cards", False):
+        for i, ch in enumerate(edl.get("chapters") or [], 1):
+            if float(ch["t"]) > 0.5:  # the first chapter opens the video
+                add(
+                    "chapter-card",
+                    f"chapter-card/{style}",
+                    {"eyebrow": f"Chapter {i}", "title": ch["title"]},
+                    float(ch["t"]),
+                    f"chapter {i}",
+                )
+
+    links = ctx.p("graphics.links") or {}
+    if ctx.p("graphics.link_cards", False) and links:
+        ow = words_in_pieces(_read(ctx, "words", []), pieces)
+        mentions = sorted((t, phrase) for phrase in links for t in _phrase_times(ow, phrase))
+        gap, last, shown = float(ctx.p("graphics.min_gap", 20.0)), None, set()
+        for t, phrase in mentions:
+            if phrase in shown or (last is not None and t - last < gap):
+                continue
+            shown.add(phrase)
+            last = t
+            ln = links[phrase] or {}
+            params = {"label": ln.get("label") or phrase, "url": _display_url(ln.get("url", ""))}
+            add("link-card", f"link-card/{style}", params, t, f"link {phrase!r}")
+        for phrase in links:
+            if phrase not in shown:
+                said = any(p == phrase for _, p in mentions)
+                why = "every mention within graphics.min_gap of another link card" if said else "never said in the edit"
+                skipped.append({"kind": "link-card", "reason": f"link {phrase!r}: {why}"})
+
+    ec = ctx.p("graphics.end_card") or {}
+    if ec.get("template") and ec.get("title"):
+        add(
+            "end-card", ec["template"], {"title": ec["title"], "subtitle": ec.get("subtitle", "")}, runtime, "end", end_at=runtime
+        )
+
+    for o in (ctx.edits().get("overlays") or []) if (ctx.take / "edits.json").exists() else []:
+        kind = str(o.get("kind") or "lower-third")
+        params = dict(o.get("params") or {})
+        template = str(params.pop("template", "") or f"{kind}/{style}")
+        if "url" in params:
+            params["url"] = _display_url(params["url"])
+        add(kind, template, params, _sentence_start(sents, pieces, int(o["sid"])), f"edits.json sentence {o['sid']}")
+
+    out.sort(key=lambda c: (c["f0"], c["kind"]))
+    for i, c in enumerate(out):
+        c["id"] = f"gfx-{i:03d}-{c['kind']}"
+    return out, skipped
+
+
+def cues(ctx: Ctx) -> list[dict]:
+    """Every graphic cue of the edit (rules, then the edits file), in output order."""
+    return _cues(ctx)[0]
+
+
+# ------------------------------------------------------------------------------------------------- placement
+def _overlaps(a: tuple, b: tuple) -> bool:
+    return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
+
+
+def _anchor_box(anchor: str, w: float, h: float) -> tuple[float, float, float, float]:
+    vert, _, horiz = anchor.partition("-")
+    if anchor == "center":
+        vert, horiz = "middle", "center"
+    x = {"left": MARGIN_X, "right": 1 - MARGIN_X - w}.get(horiz, (1 - w) / 2)
+    y = {"top": MARGIN_Y, "bottom": 1 - MARGIN_Y - h}.get(vert, (1 - h) / 2)
+    return (x, y, w, h)
+
+
+def place(cue: dict, faces: list, overlays: list, W: int, H: int) -> tuple[float, float, float, float] | None:
+    """The first of the cue's anchors whose box (its template size, even pixels, inside title-safe margins) overlaps
+    no face (padded by ``FACE_PAD``) and no overlay box; None when every anchor is taken. Boxes are ``(x, y, w, h)``
+    normalised to the frame."""
+    w_px = max(2, round(float(cue["size"][0]) * W / 2) * 2)
+    h_px = max(2, round(float(cue["size"][1]) * H / 2) * 2)
+    w, h = min(1.0, w_px / W), min(1.0, h_px / H)
+    blocked = [(f[0] - FACE_PAD, f[1] - FACE_PAD, f[2] + 2 * FACE_PAD, f[3] + 2 * FACE_PAD) for f in faces]
+    blocked += [tuple(o) for o in overlays]
+    for a in cue.get("anchors") or ["bottom-left"]:
+        x, y, _, _ = _anchor_box(a, w, h)
+        x_px, y_px = round(x * W), round(y * H)
+        box = (x_px / W, y_px / H, w, h)
+        if not any(_overlaps(box, b) for b in blocked):
+            return box
+    return None
+
+
+def _faces(ctx: Ctx, pieces: list[Piece], out0: float, out1: float) -> list[tuple]:
+    """Face boxes of the main rush shown between output times ``out0`` and ``out1`` (analyze face track)."""
+    ana = _read(ctx, "analysis", {})
+    rush = (ana.get("rushes") or {}).get("main") or {}
+    boxes = []
+    for s in rush.get("faces") or []:
+        if not s.get("box"):
+            continue
+        t = to_output(pieces, float(s["t"]))
+        if t is not None and out0 - 0.5 <= t <= out1 + 0.5:
+            boxes.append(tuple(float(v) for v in s["box"]))
+    return boxes
+
+
+# ------------------------------------------------------------------------------------------------- the stage
+def _inputs(ctx: Ctx) -> list[Path]:
+    names = ("edl", "words", "sentences", "analysis", "ingest")
+    tpl = sorted(p for p in BUILTIN_DIR.rglob("*") if p.is_file()) + sorted(p for p in FONTS_DIR.iterdir() if p.is_file())
+    others = [f for f in overlays.files(ctx) if f.stem != "graphics"]
+    return [ctx.w(f"{n}.json") for n in names] + [ctx.take / TAKE_EDITS.removeprefix("<take>/")] + others + tpl
+
+
+def _record(ctx: Ctx, doc: dict) -> None:
+    write_artifact(ctx.w("graphics.json"), "graphics", doc)
+
+
+@stage(
+    "graphics",
+    reads=["graphics", "brand_values", "render.width", "render.height"],
+    inputs=_inputs,
+    outputs=["work/graphics.json"],
+    engine="graphics",
+    tool="ffmpeg",
+)
+def graphics(ctx: Ctx) -> None:
+    """Designed cards (lower third, link, chapter, end) as alpha clips placed clear of the face and other overlays."""
+    gdir = ctx.w(DIR)
+    if not ctx.p("graphics.enabled", False):
+        shutil.rmtree(gdir, ignore_errors=True)
+        _record(ctx, {"engine": None, "reason": "graphics.enabled = false", "cues": [], "skipped": []})
+        log("graphics: disabled (graphics.enabled = false)")
+        return
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    fps = output_fps(edl)
+    pieces = from_dicts(edl["pieces"], fps)
+    W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
+    todo, skipped = _cues(ctx)
+    shutil.rmtree(gdir, ignore_errors=True)
+    if not todo:
+        _record(ctx, {"engine": None, "reason": "no cues", "cues": [], "skipped": skipped})
+        log(f"graphics: no cues ({len(skipped)} skipped)")
+        return
+    for tdir in sorted({c["template_dir"] for c in todo}):
+        errs = lint_template(Path(tdir))
+        if errs:
+            raise StageFailed(
+                f"template {tdir} fails the lint: {'; '.join(errs[:5])}", kind="gate_failed", fix="fix the template"
+            )
+    eng = ctx.engines.select("graphics")
+    brand = ctx.profile.section("brand_values")
+    extra: dict[str, Any] = {"scale": H / 1080}
+    if brand.get("accent_color"):
+        extra["colors"] = {"accent": brand["accent_color"]}
+    if brand.get("font") and brand.get("font_dir"):
+        extra |= {"font_family": brand["font"], "font_dir": str(brand["font_dir"])}
+    gdir.mkdir(parents=True, exist_ok=True)
+    done = []
+    for c in todo:
+        others = overlays.boxes_between(ctx, c["out0"], c["out1"])
+        box = place(c, _faces(ctx, pieces, c["out0"], c["out1"]), others, W, H)
+        if box is None:
+            skipped.append({"kind": c["kind"], "reason": f"{c['why']}: no anchor clear of the face and overlays", "t": c["out0"]})
+            continue
+        n = c["f1"] - c["f0"]
+        req = GraphicsReq(Path(c["template_dir"]), {**c["params"], **extra}, n / fps, fps, round(box[2] * W), round(box[3] * H))
+        res, _backend, scratch = eng.attempt(req, ctx)
+        clip = gdir / f"{c['id']}.mov"
+        shutil.copyfile(res.clip, clip)
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+        got = count_frames(clip)
+        if got != n:
+            raise StageFailed(f"{clip.name}: {got} frames, the cue needs {n}", kind="gate_failed", fix="report the engine bug")
+        overlays.register(ctx, c["id"], "graphic", c["out0"], c["out1"], box, clip, Z)
+        bx = {"x": box[0], "y": box[1], "w": box[2], "h": box[3]}
+        keep = ("id", "kind", "template", "params", "f0", "f1", "out0", "out1")
+        done.append({**{k: c[k] for k in keep}, "frames": n, "box": bx, "clip": str(clip)})
+        log(f"graphics: {c['id']} {c['out0']:.2f}-{c['out1']:.2f}s at ({box[0]:.2f}, {box[1]:.2f})")
+    _record(ctx, {"engine": eng.manifest.id, "reason": None, "cues": done, "skipped": skipped})
+    log(f"graphics: {len(done)} placed, {len(skipped)} skipped")

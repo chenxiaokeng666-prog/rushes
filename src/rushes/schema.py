@@ -266,6 +266,53 @@ SPEC: dict[str, dict[str, tuple]] = {
             {},
         ),
     },
+    "graphics": {
+        "enabled": (
+            B,
+            "Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics "
+            "engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face.",
+            {},
+        ),
+        "style": (S, "Template style used for rule cues: <kind>/<style> (built-in: clean).", {}),
+        "lower_third": (
+            D,
+            'Lower third: template ("" = none), at = "first_sentence" or "off", title (empty = the brand name), subtitle.',
+            {
+                "additionalProperties": False,
+                "properties": {
+                    "template": {"type": S},
+                    "at": {"type": S, "enum": ["first_sentence", "off"]},
+                    "title": {"type": S},
+                    "subtitle": {"type": S},
+                },
+            },
+        ),
+        "link_cards": (B, "Show a link card when a phrase in graphics.links is spoken (once per link).", {}),
+        "links": (
+            D,
+            'Spoken phrase -> {label, url}, e.g. "the docs" = { label = "Docs", url = "https://example.org/docs" }; '
+            "the card shows the label and the address without its scheme.",
+            {
+                "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["url"],
+                    "properties": {"label": {"type": S}, "url": {"type": S}},
+                }
+            },
+        ),
+        "chapter_cards": (B, "Show a chapter card at each chapter after the first.", {}),
+        "end_card": (
+            D,
+            'End card over the last graphics.hold seconds: template ("" = none), title, subtitle.',
+            {
+                "additionalProperties": False,
+                "properties": {"template": {"type": S}, "title": {"type": S}, "subtitle": {"type": S}},
+            },
+        ),
+        "min_gap": (F, "Seconds at least between two link cards (a mention too soon waits for the next one).", {"minimum": 0}),
+        "hold": (F, "Seconds a card stays, clamped to its template's hold window.", {"minimum": 0.5, "maximum": 60}),
+    },
     "captions": {
         "burn": (B, "Burn captions into the master.", {}),
         "style": (

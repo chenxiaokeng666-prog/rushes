@@ -1,0 +1,33 @@
+<!doctype html>
+<!-- Rushes built-in template end-card/clean (Apache-2.0). A closing line and what to do next. -->
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="fonts.css">
+<style>
+  html, body { margin: 0; background: transparent; }
+  #root { position: absolute; inset: 0; overflow: hidden; font-family: var(--font); }
+  .stack { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); }
+  .card { position: absolute; inset: 0; background: var(--surface); border-radius: calc(12px * var(--s)); }
+  .text { position: relative; padding: calc(30px * var(--s)) calc(40px * var(--s)) calc(34px * var(--s)) calc(40px * var(--s)); }
+  .rule { display: block; width: calc(56px * var(--s)); height: calc(6px * var(--s)); background: var(--accent); margin-bottom: calc(18px * var(--s)); }
+  .title, .subtitle { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+  .title { font-weight: 700; font-size: calc(56px * var(--s)); line-height: 1.12; letter-spacing: -0.01em; }
+  .subtitle { font-weight: 400; font-size: calc(32px * var(--s)); line-height: 1.3; margin-top: calc(10px * var(--s)); opacity: 0.86; }
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="5" data-width="884" data-height="302">
+  <div class="stack">
+    <div class="card" data-part="heavy" data-surface></div>
+    <div class="text">
+      <span class="rule" data-part="light"></span>
+      <span class="title" data-part="heavy"><span data-var="title"></span></span>
+      <span class="subtitle" data-part="normal"><span data-var="subtitle"></span></span>
+    </div>
+  </div>
+</div>
+<script src="vars.js"></script>
+<script src="rushes-motion.js"></script>
+</body>
+</html>

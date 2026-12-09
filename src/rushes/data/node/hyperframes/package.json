@@ -1,0 +1,9 @@
+{
+  "name": "rushes-hyperframes",
+  "private": true,
+  "description": "Pinned HyperFrames install managed by Rushes",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "hyperframes": "0.10.25"
+  }
+}

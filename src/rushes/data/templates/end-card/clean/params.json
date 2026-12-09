@@ -1,0 +1,70 @@
+{
+  "name": "end-card/clean",
+  "kind": "end-card",
+  "licence": "Apache-2.0",
+  "description": "A closing line and a next step, over the last seconds.",
+  "params": {
+    "title": {
+      "type": "string",
+      "default": "End card title",
+      "maxLength": 40,
+      "description": "Closing line."
+    },
+    "subtitle": {
+      "type": "string",
+      "default": "End card subtitle",
+      "maxLength": 64,
+      "description": "A next step; empty hides it."
+    }
+  },
+  "box": {
+    "w": 0.46,
+    "h": 0.28
+  },
+  "anchors": [
+    "top-left",
+    "top-right",
+    "bottom-left",
+    "bottom-right",
+    "center"
+  ],
+  "hold": {
+    "min": 3.0,
+    "max": 20.0
+  },
+  "colors": {
+    "text": "#ffffff",
+    "surface": "#15181de6",
+    "accent": "#d9dde3"
+  },
+  "motion": {
+    "arrive": {
+      "ease": "power4.out",
+      "from": "below",
+      "overlap_frames": 1,
+      "delay": 0.0
+    },
+    "exit": {
+      "ease": "power4.in",
+      "duration": 0.3
+    },
+    "weights": {
+      "heavy": {
+        "travel": 0.065,
+        "duration": 0.18
+      },
+      "normal": {
+        "travel": 0.042,
+        "duration": 0.145
+      },
+      "light": {
+        "travel": 0.035,
+        "duration": 0.115
+      }
+    },
+    "blur": {
+      "text": 10,
+      "surface": 18
+    }
+  }
+}

@@ -1,0 +1,31 @@
+<!doctype html>
+<!-- Rushes built-in template chapter-card/clean (Apache-2.0). The chapter's number and title as it starts. -->
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="fonts.css">
+<style>
+  html, body { margin: 0; background: transparent; }
+  #root { position: absolute; inset: 0; overflow: hidden; font-family: var(--font); }
+  .stack { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); }
+  .card { position: absolute; inset: 0; background: var(--surface); }
+  .text { position: relative; padding: calc(22px * var(--s)) calc(34px * var(--s)) calc(24px * var(--s)) calc(34px * var(--s)); }
+  .eyebrow, .title { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+  .eyebrow { font-weight: 700; font-size: calc(24px * var(--s)); line-height: 1.2; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); }
+  .title { font-weight: 700; font-size: calc(52px * var(--s)); line-height: 1.15; margin-top: calc(8px * var(--s)); letter-spacing: -0.01em; }
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="3" data-width="806" data-height="216">
+  <div class="stack">
+    <div class="card" data-part="heavy" data-surface></div>
+    <div class="text">
+      <span class="eyebrow" data-part="light"><span data-var="eyebrow"></span></span>
+      <span class="title" data-part="heavy"><span data-var="title"></span></span>
+    </div>
+  </div>
+</div>
+<script src="vars.js"></script>
+<script src="rushes-motion.js"></script>
+</body>
+</html>

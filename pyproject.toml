@@ -75,6 +75,7 @@ testpaths = ["tests"]
 markers = [
   "e2e: end-to-end pipeline run on the sample take (needs ffmpeg)",
   "slow: real models or long media; skipped when the model or extra is missing",
+  "node: needs Node >= 22.19 and the pinned HyperFrames (rushes tools install hyperframes); skipped when missing",
 ]
 
 [dependency-groups]
