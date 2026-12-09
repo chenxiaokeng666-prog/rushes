@@ -47,7 +47,11 @@ def k_weight_sos(sr: int) -> np.ndarray:
 
 
 def _block_power(x: np.ndarray, sr: int, win_s: float, hop_s: float) -> np.ndarray:
-    """Mean square of the K-weighted signal over ``win_s`` windows every ``hop_s``."""
+    """Mean square of the K-weighted signal over ``win_s`` windows every ``hop_s``; ``(n, channels)`` sums the
+    channels' powers (BS.1770, every channel weighted 1: stereo and mono)."""
+    if x.ndim > 1:
+        ps = [_block_power(x[:, c], sr, win_s, hop_s) for c in range(x.shape[1])]
+        return np.sum(ps, axis=0) if ps else np.zeros(0)
     y = signal.sosfilt(k_weight_sos(sr), x.astype(np.float64))
     win, hop = round(win_s * sr), round(hop_s * sr)
     if len(y) < win:
@@ -58,7 +62,8 @@ def _block_power(x: np.ndarray, sr: int, win_s: float, hop_s: float) -> np.ndarr
 
 
 def integrated_loudness(x: np.ndarray, sr: int) -> float:
-    """BS.1770-4 gated integrated loudness of a mono signal (LUFS); -70 for silence or under 400 ms."""
+    """BS.1770-4 gated integrated loudness (LUFS) of a mono ``(n,)`` or multichannel ``(n, channels)`` signal; -70 for
+    silence or under 400 ms."""
     z = _block_power(x, sr, 0.4, 0.1)
     if z.size == 0:
         return -70.0
@@ -80,8 +85,11 @@ def momentary(x: np.ndarray, sr: int) -> np.ndarray:
 
 
 def peak_blocks(x: np.ndarray, sr: int, step: int | None = None) -> np.ndarray:
-    """Per-block maximum of |x| oversampled 4x (true peak per block), linear."""
+    """Per-block maximum of |x| oversampled 4x (true peak per block), linear; the maximum over channels for
+    ``(n, channels)``."""
     step = step or step_of(sr)
+    if x.ndim > 1:
+        return np.max([peak_blocks(x[:, c], sr, step) for c in range(x.shape[1])], axis=0).astype(np.float32)
     nb = -(-len(x) // step)
     out = np.zeros(nb, np.float32)
     chunk = max(step, int(_CHUNK_S * sr) // step * step)
@@ -171,7 +179,8 @@ def limit(
     The required gain per 1 ms block is min-filtered over the look-ahead (``attack``) so it is reached before the peak,
     released with a one-pole ``release``, averaged over the look-ahead for a smooth ramp, then min-filtered by one block
     so the per-sample interpolation never exceeds what any block needs. Returns ``(y, gain_reduction_db_per_block)``.
-    ``peaks`` = ``peak_blocks(x, sr)`` when the caller already has it (it scales linearly with gain).
+    ``peaks`` = ``peak_blocks(x, sr)`` when the caller already has it (it scales linearly with gain). ``(n, channels)``:
+    one gain for every channel (linked, the image never moves).
     """
     step = step_of(sr)
     pk = peak_blocks(x, sr, step) if peaks is None else peaks
@@ -184,5 +193,5 @@ def limit(
     y = np.minimum(y, m)
     y = uniform_filter1d(y, 2 * a + 1, mode="nearest")
     y = minimum_filter1d(y, 3, mode="nearest")
-    g = to_samples(y, len(x), step)
-    return (x * undb(g)).astype(np.float32), -y
+    g = undb(to_samples(y, len(x), step))
+    return (x * (g[:, None] if x.ndim > 1 else g)).astype(np.float32), -y

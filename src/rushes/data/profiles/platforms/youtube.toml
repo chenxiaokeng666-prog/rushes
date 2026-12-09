@@ -8,6 +8,7 @@ container = "mp4"
 video_codecs = ["h264", "hevc", "av1"]
 audio_codec = "aac"
 loudness_reference_lufs = -14.0
+true_peak_dbtp = -1.0       # delivery ceiling: AES TD1008 streaming practice (YouTube publishes none)
 title_max = 100
 description_max = 5000
 tags_max_chars = 500

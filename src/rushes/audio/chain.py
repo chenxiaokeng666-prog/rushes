@@ -9,11 +9,12 @@ Voice bus   pre-gain to a -23 LUFS working level (so every threshold below means
             acting 6 dB under loud speech, 3:1, at most -8 dB) -> leveler (RMS 2:1 at the working level, 20/300 ms)
             -> peak catcher (look-ahead limiter 14 dB over the levelled loudness) -> linear gain to the target.
 Music bed   (``audio.music``) set ``music_duck_db - duck_db`` under the voice and ducked ``duck_db`` while the voice speaks
-            (speech activity from the words, else from the voice level), ``duck_attack`` / ``duck_release`` ballistics.
+            (speech activity from the words, else from the voice level; pauses under ``duck_hold`` s held ducked),
+            ``duck_attack`` / ``duck_release`` ballistics. Stereo: the bed keeps its image.
 SFX bus     each event measured alone (max momentary loudness) and placed ``under_db`` under the voice's 95th-percentile
             momentary loudness.
-Master      sum -> linear gain re-solved with the limiter in the loop until the integrated loudness is within 0.05 LU ->
-            look-ahead true-peak limiter at ``audio.true_peak`` (4x oversampled, 5 ms / 80 ms), a safety that should
+Master      stereo bus (voice and SFX centred at -3 dB per channel, beds as they are) -> linear gain re-solved with the limiter in the loop until the integrated loudness is within 0.05 LU ->
+            linked look-ahead true-peak limiter at ``audio.true_peak`` (4x oversampled, 5 ms / 80 ms), a safety that should
             rarely act (the share of time it does is gated).
 """
 
@@ -55,6 +56,9 @@ DENOISE_MAX = 12.0  # dB: the most denoise may take (DESIGN 10.5)
 EXPANDER_MAX = 8.0  # dB: the most the expander may take (DESIGN 10.5)
 LEVEL_LOSS = 2.0  # dB: loudness the leveler and peak catcher typically take, made up by the later linear gain
 FLOOR_MARGIN = 1.0  # dB: aim this far under the pause-floor gate
+CENTRE = float(np.sqrt(0.5))  # the mono voice centred in the stereo master: -3 dB per channel, loudness unchanged
+SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
+CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
 
 DEFAULTS: dict = {
     "target_lufs": -16.0,
@@ -71,6 +75,7 @@ DEFAULTS: dict = {
     "duck_db": 12.0,
     "duck_attack": 0.05,
     "duck_release": 0.5,
+    "duck_hold": 1.2,
     "sfx": [],
 }
 
@@ -92,6 +97,37 @@ def pause_floor(x: np.ndarray, sr: int, words: Words | None) -> float:
     if pm.sum() <= 4:
         return -90.0
     return float(np.percentile(20 * np.log10(rms[pm]), 10))
+
+
+def room_tone(
+    x: np.ndarray, sr: int, words: Words | None, seconds: float, frame_ms: int = 50, quiet_pct: float = 30.0
+) -> np.ndarray:
+    """``seconds`` of the take's own room tone: its quietest pause frames (``frame_ms``, at least 120 ms from any word;
+    the quietest live frames of the take without words), at or under the ``quiet_pct`` percentile of the pause level,
+    joined in time order by 50 % sine-window overlap-add (constant power for noise, no hole between grains) and looped.
+
+    A seam of its own: the audio stage fills joins with it (``audio.joins = "roomtone"``); an ambience bed can use it."""
+    x = x.mean(1) if x.ndim > 1 else x
+    out_n = max(0, round(seconds * sr))
+    fr, n = frames(x, sr, frame_ms)
+    if out_n == 0 or len(fr) == 0:
+        return np.zeros(out_n, np.float32)
+    rms = np.sqrt((fr.astype(np.float64) ** 2).mean(1)) + 1e-12
+    live = rms > 1e-5
+    pm = (pause_mask(len(rms), n, sr, words) if words else np.ones(len(rms), bool)) & live
+    if pm.sum() < 4:  # too few pauses: the quietest live frames instead
+        pm = live
+    if not pm.any():
+        return np.zeros(out_n, np.float32)
+    pick = pm & (rms <= np.percentile(rms[pm], quiet_pct if words else 10.0) + 1e-12)
+    idx = np.flatnonzero(pick)
+    hop = n // 2
+    w = np.sin(np.pi * (np.arange(n) + 0.5) / n).astype(np.float32)  # sine window: w^2 sums to 1 at 50 % overlap
+    grains = -(-(out_n + n) // hop) + 1
+    y = np.zeros(grains * hop + n, np.float32)
+    for g in range(grains):
+        y[g * hop : g * hop + n] += fr[idx[g % len(idx)]] * w
+    return y[hop : hop + out_n].astype(np.float32)  # skip the first half-grain (its fade-in)
 
 
 # ---- voice bus stages -------------------------------------------------------------------------------------------------
@@ -331,7 +367,7 @@ def solve_gain(mix: np.ndarray, sr: int, target: float, tp: float) -> float:
 # ---- music bed and SFX bus --------------------------------------------------------------------------------------------
 
 
-def speech_activity(x: np.ndarray, sr: int, words: Words | None, pad: float = 0.1) -> np.ndarray:
+def speech_activity(x: np.ndarray, sr: int, words: Words | None, pad: float = SPEECH_PAD) -> np.ndarray:
     """Per control block: the voice is speaking (words widened by ``pad``; without words, within 30 dB of loud speech)."""
     step = step_of(sr)
     nb = -(-len(x) // step)
@@ -345,28 +381,71 @@ def speech_activity(x: np.ndarray, sr: int, words: Words | None, pad: float = 0.
     return lv > np.percentile(lv, 95) - 30
 
 
-def _load_mono(path: Path, sr: int) -> np.ndarray:
+def hold_gaps(act: np.ndarray, max_gap: int) -> np.ndarray:
+    """Fill every inactive run of at most ``max_gap`` blocks that has activity on both sides (a hold): the duck stays
+    down through a breath or a short pause and releases only in a real gap. Edges are never filled."""
+    act = np.asarray(act, bool)
+    if max_gap <= 0 or not act.any():
+        return act.copy()
+    out = act.copy()
+    on = np.flatnonzero(act)
+    gaps = np.diff(on) - 1
+    for i in np.flatnonzero((gaps > 0) & (gaps <= max_gap)):
+        out[on[i] + 1 : on[i + 1]] = True
+    return out
+
+
+def _load(path: Path, sr: int) -> np.ndarray:
     y, r = sf.read(str(path), dtype="float32", always_2d=True)
-    y = y.mean(1)
     if r != sr:
-        y = signal.resample_poly(y, sr, r).astype(np.float32)
+        y = signal.resample_poly(y, sr, r, axis=0).astype(np.float32)
     return y
 
 
-def music_bed(path: Path, voice: np.ndarray, sr: int, act: np.ndarray, C: dict) -> tuple[np.ndarray, dict]:
-    """The bed looped to the voice's length, ``music_duck_db - duck_db`` under the voice, ducked while it speaks."""
-    y = _load_mono(path, sr)
-    y = np.tile(y, -(-len(voice) // max(1, len(y))))[: len(voice)]
+def _load_mono(path: Path, sr: int) -> np.ndarray:
+    return _load(path, sr).mean(1)
+
+
+def _load_stereo(path: Path, sr: int) -> np.ndarray:
+    """``(n, 2)``: a stereo file as it is, a mono one on both channels, more channels folded to their mean."""
+    y = _load(path, sr)
+    if y.shape[1] == 2:
+        return y
+    m = y.mean(1)
+    return np.stack([m, m], 1)
+
+
+def music_bed(path: Path, voice: np.ndarray, sr: int, act: np.ndarray, C: dict, pad: float = 0.0) -> tuple[np.ndarray, dict]:
+    """The bed (stereo, ``(n, 2)``) looped to the voice's length, ``music_duck_db - duck_db`` under the voice, ducked
+    ``duck_db`` while it speaks. Pauses shorter than ``duck_hold`` s keep it ducked (``hold_gaps``) before the
+    ``duck_attack`` / ``duck_release`` ballistics, so it never swells in a breath. ``pad``: how far ``act`` was widened
+    on each side of the words (``speech_activity``), so ``duck_hold`` measures the real pause between words."""
+    y = _load_stereo(path, sr)
+    y = np.tile(y, (-(-len(voice) // max(1, len(y))), 1))[: len(voice)]
     duck = float(C["duck_db"])
     want = integrated_loudness(voice, sr) - (float(C["music_duck_db"]) - duck)
     g0 = want - integrated_loudness(y, sr)
-    env = ballistics(np.where(act, -duck, 0.0), STEP_S, float(C["duck_attack"]), float(C["duck_release"]))
-    return _gain_curve(y * np.float32(undb(g0)), env, step_of(sr)), {
+    hold = float(C.get("duck_hold", 0.0))
+    held = hold_gaps(act, round(max(0.0, hold - 2 * pad) / STEP_S) - 1)
+    env = ballistics(np.where(held, -duck, 0.0), STEP_S, float(C["duck_attack"]), float(C["duck_release"]))
+    g = undb(to_samples(env, len(y), step_of(sr)))
+    return (y * np.float32(undb(g0)) * g[:, None]).astype(np.float32), {
         "file": Path(path).name,
         "gain_db": round(g0, 2),
         "duck_db": duck,
-        "ducked_pct": round(float(act.mean() * 100), 1),
+        "duck_hold": hold,
+        "ducked_pct": round(float(held.mean() * 100), 1),
     }
+
+
+def mix_bus(voice: np.ndarray, beds: list[np.ndarray], fx: np.ndarray | None = None) -> np.ndarray:
+    """The stereo master bus ``(n, 2)``: the mono voice (and the mono SFX bus) centred at -3 dB per channel, plus any
+    number of stereo beds ``(n, 2)`` as they are."""
+    mid = voice.astype(np.float32) if fx is None else (voice + fx).astype(np.float32)
+    mix = np.repeat((mid * np.float32(CENTRE))[:, None], 2, 1)
+    for b in beds:
+        mix += b[: len(mix)]
+    return mix
 
 
 def sfx_bus(events: list[dict], n: int, sr: int, ref_m: float) -> tuple[np.ndarray, list[dict]]:
@@ -423,7 +502,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     S["floor_at_work"] = round(floor, 1)
     # gate-aware: how far the room tone must come down so that, after the gain to the target, it ends under the gate
     max_floor = float(C.get("max_pause_floor", -55.0))
-    makeup = target - WORK_LUFS + (LEVEL_LOSS if C["compress"] else 0.0)
+    makeup = target - WORK_LUFS + (LEVEL_LOSS if C["compress"] else 0.0) - CENTRE_DB  # per channel, centred
     need = floor + makeup - max_floor + FLOOR_MARGIN if words else 0.0
     den = str(C["denoise"])
     if den == "auto":
@@ -453,7 +532,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     if C["compress"]:
         x, S["leveler"] = leveler(x, sr, WORK_LUFS)
         steps.append(f"leveler RMS 2:1 at {WORK_LUFS:.0f} dBFS")
-    x, S["peak_catcher"] = peak_catcher(x, sr, min(PEAK_OVER, tp - 0.6 - target))  # peaks end under the master ceiling
+    x, S["peak_catcher"] = peak_catcher(x, sr, min(PEAK_OVER, tp - 0.6 - target + CENTRE_DB))  # centred: under the ceiling
     steps.append(f"peak catcher at {S['peak_catcher']['ceiling_dbfs']} dBFS")
 
     gv = target - integrated_loudness(x, sr)
@@ -462,14 +541,19 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     vm = momentary(vbus, sr)
     vm95 = float(np.percentile(vm[vm > -70], 95)) if (vm > -70).any() else target
     S["voice_bus"] = {"gain_db": round(gv, 2), "M_p95": round(vm95, 1)}
-    mix = vbus.astype(np.float32, copy=True)
+    beds = []
     if C["music"]:
-        bed, S["music"] = music_bed(Path(C["music"]).expanduser(), vbus, sr, speech_activity(vbus, sr, words), C)
-        mix += bed
-        steps.append(f"music bed {S['music']['file']}, ducked {S['music']['duck_db']:g} dB under speech")
+        act = speech_activity(vbus, sr, words)
+        bed, S["music"] = music_bed(Path(C["music"]).expanduser(), vbus, sr, act, C, pad=SPEECH_PAD if words else 0.0)
+        beds.append(bed)
+        steps.append(
+            f"music bed {S['music']['file']} (stereo), ducked {S['music']['duck_db']:g} dB under speech, "
+            f"held through pauses under {S['music']['duck_hold']:g} s"
+        )
     fx, S["fx"] = sfx_bus(list(C["sfx"] or []), len(vbus), sr, vm95)
     sf.write(work / "fx_bus.wav", fx, sr, subtype="FLOAT")
-    mix += fx
+    mix = mix_bus(vbus, beds, fx)
+    steps.append("stereo master bus, voice centred")
     if S["fx"]:
         steps.append(f"sfx bus: {len(S['fx'])} event(s)")
 
@@ -485,7 +569,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     rep["out"] = measure(work / "mix.wav", words or None)
     fo = rep["out"].get("floor_pause")
     if fo is not None and fo > max_floor:  # report honestly what the gate would need and what the chain could give
-        total = floor0 + gv + gm - max_floor  # room tone at the working level, brought to the output level
+        total = floor0 + gv + gm - CENTRE_DB - max_floor  # room tone at the working level, brought to the output level
         can = plan["denoise_db"] + plan["expander_max_db"]
         rep["pause_floor"] = (
             f"unreachable (needs {total:.1f} dB, chain max {can:.1f} dB: denoise took {plan['denoise_db']:.1f} of "

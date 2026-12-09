@@ -88,7 +88,9 @@ def momentary_series(path: str | Path) -> list[float]:
 def limiter_share(before: np.ndarray, after: np.ndarray, sr: int, ms: float = 1.0) -> float:
     """Share of the live time (input block peak > -60 dBFS) a limiter takes more than 0.5 dB off, per ``ms`` block.
 
-    The gain curve is smooth, so inside 1 ms the in/out peak ratio is the gain."""
+    The gain curve is smooth, so inside 1 ms the in/out peak ratio is the gain. Multichannel: the peak over channels."""
+    before = np.abs(before).max(1) if before.ndim > 1 else before
+    after = np.abs(after).max(1) if after.ndim > 1 else after
     n = max(1, round(sr * ms / 1000))
     k = min(len(before), len(after)) // n * n
     if not k:
@@ -136,8 +138,8 @@ def dynamics_gates(
 
 
 def measure(path: str | Path, words: list[tuple[float, float]] | None = None) -> dict:
-    x, sr = sf.read(str(path), dtype="float32", always_2d=True)
-    x = x.mean(1)
+    x2, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    x = x2.mean(1)  # levels on the mid channel (a centred voice reads as one channel of it); peaks on every channel
     fr, n = frames(x, sr)
     if len(fr) == 0:
         return {"file": str(path), "dur": 0.0, "I": -70.0, "TP": -70.0, "LRA": 0.0, "clipped": 0}
@@ -146,7 +148,7 @@ def measure(path: str | Path, words: list[tuple[float, float]] | None = None) ->
     act = fdb > np.percentile(fdb, 95) - 30
     sp = fr[act].ravel()
     rms_sp = np.sqrt((sp.astype(np.float64) ** 2).mean()) if sp.size else 1e-12
-    pk = float(np.abs(x).max())
+    pk = float(np.abs(x2).max())
     live = np.sort(frms[frms > 1e-5])
     q = live[: max(1, len(live) // 10)] if live.size else np.array([1e-12])
     m = r128(path)
@@ -161,7 +163,7 @@ def measure(path: str | Path, words: list[tuple[float, float]] | None = None) ->
         "rms_speech": round(db(rms_sp), 2),
         "crest": round(db(pk) - db(rms_sp), 2),
         "floor": round(db(np.sqrt((q**2).mean())), 1),
-        "clipped": int((np.abs(x) >= 0.999).sum()),
+        "clipped": int((np.abs(x2) >= 0.999).sum()),
         "speech_frac": round(float(act.mean()), 3),
     }
     if sp.size:
