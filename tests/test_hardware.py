@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import types
@@ -161,6 +162,7 @@ def test_ort_session_disables_cpu_arena(monkeypatch, tmp_path):
     assert seen["providers"] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
+@pytest.mark.skipif(importlib.util.find_spec("onnxruntime") is None, reason="needs the matte extra (onnxruntime)")
 def test_doctor_json_carries_stage_plan(capsys, monkeypatch):
     monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
     main(["doctor", "--json"])

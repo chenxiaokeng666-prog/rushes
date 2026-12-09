@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import socket
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +29,23 @@ def has_ffmpeg() -> bool:
 
 
 os.environ.setdefault("RUSHES_VALIDATE_ARTIFACTS", "1")  # CI validates every artifact write
+
+_REAL_MODELS = None  # the developer's model store, kept for `slow` tests (they skip when a model is missing)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_user_cache(tmp_path, monkeypatch, request):
+    """Every test gets its own user cache (range cache, encoder probe) and an empty model store, so no test reads or
+    fills the developer's ~/.cache/rushes. `slow` tests keep the real model store: they exist to run real models."""
+    global _REAL_MODELS
+    if _REAL_MODELS is None:
+        from rushes.models import models_dir
+
+        _REAL_MODELS = str(models_dir())
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "user-cache"))
+    real = request.node.get_closest_marker("slow") is not None
+    monkeypatch.setenv("RUSHES_MODELS", _REAL_MODELS if real else str(tmp_path / "models"))
 
 
 @pytest.fixture
@@ -95,6 +113,16 @@ def _build_sample_run(base: Path) -> None:
     (base / "session.json").write_text(json.dumps({"rc": rc, "envelope": json.loads(buf.getvalue()), "network": calls}))
 
 
+def _chmod_tree(root: Path, writable: bool) -> None:
+    """Make a tree read-only (the session base: no test may change it) or writable again (a test's private copy)."""
+    for d, dirs, files in os.walk(root):
+        for name in [*dirs, *files]:
+            p = Path(d) / name
+            if not p.is_symlink():
+                p.chmod((p.stat().st_mode | 0o200) if writable else (p.stat().st_mode & ~0o222))
+    root.chmod((root.stat().st_mode | 0o200) if writable else (root.stat().st_mode & ~0o222))
+
+
 @pytest.fixture(scope="session")
 def _sample_run_base(tmp_path_factory) -> Path:
     if not has_ffmpeg():
@@ -108,9 +136,17 @@ def _sample_run_base(tmp_path_factory) -> Path:
             import fcntl
 
             fcntl.flock(lock, fcntl.LOCK_EX)
-        if not (base / "session.json").exists():
+        failed = root / "sample-run.failed"
+        if not (base / "session.json").exists() and not failed.exists():
             shutil.rmtree(base, ignore_errors=True)
-            _build_sample_run(base)
+            try:
+                _build_sample_run(base)
+            except BaseException:  # the marker stops every other worker from building (and failing) it again
+                failed.write_text(traceback.format_exc())
+                raise
+            _chmod_tree(base, writable=False)
+        if failed.exists():
+            pytest.fail(f"the session's sample-take run failed to build:\n{failed.read_text()}", pytrace=False)
     return base
 
 
@@ -120,6 +156,7 @@ def sample_run(_sample_run_base, tmp_path, monkeypatch) -> SampleRun:
     empty model store and user cache settings, so re-running a stage sees the engines the session run saw."""
     dst = tmp_path / "sample"
     shutil.copytree(_sample_run_base, dst, symlinks=True, ignore=shutil.ignore_patterns("usercache", "models", "*.lock"))
+    _chmod_tree(dst, writable=True)
     monkeypatch.setenv("RUSHES_MODELS", str(dst / "models"))
     monkeypatch.setenv("RUSHES_CACHE", str(dst / "usercache"))
     info = json.loads((dst / "session.json").read_text())

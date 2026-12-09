@@ -471,7 +471,7 @@ v0.1's `rushes.llm` stays the only path to a model. Additions:
 
 ### 8.9 Agent interface
 
-- Non-interactive everywhere; `--json` envelope with `rushes_json: 1`, closed error kinds, fixed exit codes, and a
+- Non-interactive everywhere; `--json` envelope with `rushes_json: 1`, closed error kinds (ADR 0012, including `interrupted` for Ctrl-C), fixed exit codes, and a
   `fix` sentence (ADR 0012). `rushes contract --json` describes every command.
 - `rushes review <take>` writes a review pack an agent can read cheaply: transcript with flags, EDL summary, contact
   sheet, a filmstrip and waveform at each cut (vendored video-use `timeline_view`), gate table.

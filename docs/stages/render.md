@@ -19,9 +19,10 @@ frames, so the master always has `sum(f1 - f0) = round(runtime x fps)` frames (c
   only when a writer is enabled, and only the pieces the manifest lists; skipped pieces are read from the source. A
   missing manifest, or a listed piece found neither in `work/mezz` nor in the range cache, fails the stage with the fix
   (re-run the writer); there is no silent fallback to the source. **Every per-piece writer produces output-rate
-  frames**: exactly `f1 - f0` frames at the EDL's `out_fps` (`rushes.mezzanine.write_piece` conforms a source-rate
-  result once with the render's CFR conform, e.g. a 25 fps camera in a 30 fps edit); render checks every piece's count
-  and fails with `gate_failed` on a mismatch. The output is split into windows wherever the set of active overlays changes. Each window reads
+  frames**: exactly `f1 - f0` frames at the EDL's `out_fps`. Like matte, a writer decodes on the output grid
+  (`range_cache.piece_range(p, out_fps, out_fps, offset)` through `media.cfr_filter(out_fps)`, so a 25 fps camera in a
+  30 fps edit is converted once, at that decode). `rushes.mezzanine.write_piece` never converts: another rate or count
+  is `gate_failed`, and render checks every piece's count again. The output is split into windows wherever the set of active overlays changes. Each window reads
   its pieces through the picture plan, adds the camera picture-in-picture, composites only its own overlays bottom to
   top (each shifted so its own frame 0 lands on its start), burns the captions last in output time, and is written as
   a lossless FFV1 part (always FFV1; `render.mezzanine` only sets what the pixel stages write). Intro and outro clips

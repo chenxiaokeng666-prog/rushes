@@ -19,6 +19,8 @@ from the code, a contract version separate from the package version, and per-too
 - Error `kind` is a closed, documented set: `usage`, `profile_invalid`, `missing_tool`, `stage_failed`, `gate_failed`,
   `engine_unavailable`, `licence_blocked`, `publish_refused`, `locked`, `internal`. `fix` is an actionable sentence
   (for example "add 14 to edits.json cut").
+  Amended (v0.2 fix wave): `interrupted` joins the set (Ctrl-C, exit 130), so a `--json` caller gets an envelope
+  instead of an empty stdout; additive, `rushes_json` stays 1. Exit codes follow the kind in human mode too.
 - Exit codes: 0 ok, 1 a stage or gate failed, 2 usage or profile error, 3 outdated components (only with
   `--fail-outdated`), 4 publish refused, 5 locked, 127 missing external tool, 130 interrupted.
 - `rushes contract --json` prints the contract (commands, flags, JSON schemas of each `data`) generated from the

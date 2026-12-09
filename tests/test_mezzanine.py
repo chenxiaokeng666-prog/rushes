@@ -63,21 +63,24 @@ def _ctx(tmp_path: Path, src_rate: str = "25", out_fps: float = 30.0, **values) 
 
 
 def _writer(ctx: Ctx, edl: dict, skip: set[int] = frozenset()) -> None:
-    """A stub pixel stage (skin): per piece, its SOURCE frames at the rush rate (as a range engine returns them),
-    negated, handed to write_piece, which conforms them to the output rate."""
+    """A stub pixel stage (skin) on the supported path: per piece, the rush decoded on the output grid (like matte:
+    piece_range at the output rate through the CFR conform), negated, handed to write_piece."""
+    from rushes.media import cfr_filter
+
     ing = json.loads(ctx.w("ingest.json").read_text())
-    fps, out_fps = float(ing["fps"]), float(edl["out_fps"])
+    out_fps = float(edl["out_fps"])
     ctx.stage = "skin"
     entries = {}
     for k, p in enumerate(from_dicts(edl["pieces"], out_fps)):
         if k in skip:
             entries[f"{k:04d}"] = mezzanine.skip_piece(p.frames, "no face")
             continue
-        s0, s1 = piece_range(p, fps, out_fps)
+        s0, s1 = piece_range(p, out_fps, out_fps)
         src = ctx.w("scratch") / f"src{k}.mkv"
         src.parent.mkdir(exist_ok=True)
-        _ff("-i", ing["main"], "-vf", f"fps={fps:g},trim=start_frame={s0}:end_frame={s1},negate", "-an", "-c:v", "ffv1", src)
-        assert count_frames(src) == s1 - s0
+        vf = f"{cfr_filter(out_fps)},trim=start_frame={s0}:end_frame={s1},setpts=PTS-STARTPTS,negate"
+        _ff("-i", ing["main"], "-vf", vf, "-an", "-c:v", "ffv1", src)
+        assert count_frames(src) == s1 - s0 == p.frames
         entries[f"{k:04d}"] = mezzanine.write_piece(ctx, k, src, p.frames, out_fps, {"src": [s0, s1]})
     mezzanine.write_manifest(ctx, out_fps, entries)
     ctx.stage = None
@@ -91,7 +94,7 @@ def _render(ctx: Ctx) -> dict:
 
 
 def test_25fps_rush_rendered_at_30_through_the_mezzanine(tmp_path):
-    """Source-rate writer output is conformed once to output-rate frames; the master is frame-exact at 30 fps."""
+    """A writer decoding a 25 fps rush on the 30 fps output grid: every piece and the master are frame-exact at 30."""
     ctx, edl = _ctx(tmp_path, "25", 30.0, **{"skin.enabled": True})
     _writer(ctx, edl)
     want = [p["f1"] - p["f0"] for p in edl["pieces"]]
@@ -165,3 +168,20 @@ def test_mezzanine_served_from_range_cache_after_qa_cleanup(tmp_path):
     shutil.rmtree(ctx.w("mezz"))
     assert _render(ctx)["mezzanine_pieces"] == 3
     assert mezzanine.piece_path(ctx, 0).exists()
+
+
+@pytest.mark.parametrize("bad", ["count", "rate"])
+def test_write_piece_refuses_wrong_frames(tmp_path, bad):
+    """write_piece never converts: a source-rate result or a short piece is gate_failed with the numbers."""
+    from rushes.contract import RushesError
+
+    ctx, edl = _ctx(tmp_path, "25", 30.0, **{"skin.enabled": True})
+    p = from_dicts(edl["pieces"], 30.0)[0]
+    src = tmp_path / "bad.mkv"
+    rate, n = ("30", p.frames - 1) if bad == "count" else ("25", p.frames)
+    _ff("-f", "lavfi", "-i", f"testsrc2=size=320x180:rate={rate}", "-frames:v", n, "-c:v", "ffv1", src)
+    ctx.stage = "skin"
+    with pytest.raises(RushesError) as e:
+        mezzanine.write_piece(ctx, 0, src, p.frames, 30.0, {})
+    assert e.value.kind == "gate_failed" and f"exactly {p.frames} frames at 30 fps" in e.value.message
+    assert "piece_range(p, out_fps, out_fps" in e.value.fix and not mezzanine.piece_path(ctx, 0).exists()

@@ -47,7 +47,7 @@ Alternatives:
 
 ## Inputs and outputs
 
-- Input: `work/edl.json`, `work/words_out.json`, `work/mix.wav`, `work/picture.json`, `work/sentences.json`, `out/qa.json`.
+- Input: `work/edl.json`, `work/ingest.json`, `work/words_out.json`, `work/mix.wav`, `work/picture.json`, `work/sentences.json`, `out/qa.json`, and the take's `edits.json`.
 - `out/short_1.mp4`, `out/short_2.mp4`, ...: the clips, each a little longer than its window (0.2 s before, 0.35 s after).
 - `out/shorts.json`: `{schema, items: [...]}`, one item per short: window ids, times, score, text, file, encoder used, and a title taken from the first sentence.
 - `work/short<N>.ass`, `work/short<N>.wav`: caption and audio files for each clip.
