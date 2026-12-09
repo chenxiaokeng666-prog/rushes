@@ -87,8 +87,24 @@ def _bumpers(ctx: Ctx) -> list[tuple[str, Path]]:
     return out
 
 
-def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, writer: str | None, colour: Colour) -> dict:
-    """Mezzanine/source pieces -> windows (overlays, captions last) -> FFV1 parts (+ bumper parts) -> one encode."""
+def window_path(
+    ctx: Ctx,
+    ing: dict,
+    edl: dict,
+    plan: dict,
+    ass: Path | None,
+    writer: str | None,
+    colour: Colour,
+    *,
+    dst: Path | None = None,
+    choices: list[EncoderChoice] | None = None,
+    audio_bitrate: str | None = None,
+) -> dict:
+    """Mezzanine/source pieces -> windows (overlays, captions last) -> FFV1 parts (+ bumper parts) -> one encode.
+
+    ``dst`` (default ``out/master.mp4``), ``choices`` (default the profile's delivery encoders) and ``audio_bitrate``
+    (default ``render.audio_bitrate``) let the draft tier (``rushes.draft``) render the same windows to its own proxy."""
+    master = dst or ctx.o("master.mp4")
     fps = output_fps(edl, ing)
     r = fps_rational(fps)
     f = float(r)
@@ -174,8 +190,8 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
     listing = rd / "joined.ffconcat"
     concat_windows(parts, fps, listing)
     frames = edit_frames + bumper_frames
-    dst, used, last = ctx.o("master.mp4"), None, None
-    for choice in _delivery_choices(ctx):
+    dst, used, last = master, None, None
+    for choice in choices or _delivery_choices(ctx):
         log(f"render: delivery encode with {choice.encoder} ({choice.accel})")
         try:
             encode_delivery(
@@ -185,7 +201,7 @@ def window_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, wr
                 dst,
                 fps=fps,
                 frames=frames,
-                audio_bitrate=ctx.p("render.audio_bitrate", "320k"),
+                audio_bitrate=audio_bitrate or ctx.p("render.audio_bitrate", "320k"),
                 colour=colour,
             )
             used = {"accel": choice.accel, "encoder": choice.encoder}

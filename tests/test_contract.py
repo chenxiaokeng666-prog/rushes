@@ -246,3 +246,10 @@ def test_ctrl_c_under_json_emits_interrupted_envelope(tmp_path, monkeypatch, cap
     assert env["ok"] is False and env["error"]["kind"] == "interrupted" and env["command"] == "run"
     st = json.loads((out / "state.json").read_text())["stages"]["ingest"]
     assert st["status"] == "failed" and st["kind"] == "interrupted"  # not left "running"
+
+
+def test_contract_lists_draft():
+    c = contract()["commands"]
+    assert c["draft"]["tier"] == "beta" and c["draft"]["positionals"] == ["take"]
+    assert {"--json", "--height", "--out", "--force", "--profile"} <= set(c["draft"]["flags"])
+    assert {"--tier", "--height"} <= set(c["run"]["flags"])  # additive flags on the stable run command

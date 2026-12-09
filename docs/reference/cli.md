@@ -11,7 +11,8 @@ minor release.
 
 | Command | Tier | Arguments | Flags | What it does |
 |---|---|---|---|---|
-| `run` | stable | `take` | `--force` `--from` `--hardware` `--json` `--only` `--out` `--profile` `--profile-path` `--set` `--to` `-p` | run the pipeline on a take folder |
+| `run` | stable | `take` | `--force` `--from` `--hardware` `--height` `--json` `--only` `--out` `--profile` `--profile-path` `--set` `--tier` `--to` `-p` | run the pipeline on a take folder |
+| `draft` | beta | `take` | `--force` `--hardware` `--height` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | fast review proxy (480p/720p, no matte/skin/bokeh, placeholder graphics) in work/draft/, never out/ |
 | `status` | stable | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | stage table for a take |
 | `stages` | beta | - | `--json` | list stages |
 | `profile` | stable | `action` `name` `other` | `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate or create profiles |

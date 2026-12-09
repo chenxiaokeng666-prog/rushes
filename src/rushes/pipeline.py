@@ -472,6 +472,9 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
 
 def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool = False, only: list[str] | None = None) -> bool:
     with RunLock(ctx.outdir):
+        from .draft_held import promote_held  # noqa: PLC0415 - out/ files a draft held back (v0.3 R1)
+
+        promote_held(ctx)
         return _run(ctx, start, stop, force, only)
 
 
