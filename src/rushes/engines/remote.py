@@ -41,11 +41,11 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import http.client
 import importlib
 import json
 import os
 import re
-import shutil
 import time
 import urllib.error
 import urllib.parse
@@ -285,7 +285,7 @@ class Client:
 
     def run(self, msg: dict, on_log: Callable[[str], None]) -> dict:
         with self._req("POST", "/v1/run", json.dumps(msg).encode(), timeout=self.cfg.run_idle_timeout) as r:
-            for obj in _lines(r):
+            for obj in self._broken_as_unavailable(_lines(r), "the run"):
                 if "ok" not in obj:
                     if isinstance(obj.get("log"), str):
                         on_log(obj["log"])
@@ -303,7 +303,19 @@ class Client:
         dst.parent.mkdir(parents=True, exist_ok=True)
         q = urllib.parse.quote(rel)
         with self._req("GET", f"/v1/jobs/{job}/files/{q}", timeout=300) as r, open(dst, "wb") as f:
-            shutil.copyfileobj(r, f, 1 << 20)
+            for _ in self._broken_as_unavailable(iter(lambda: r.read(1 << 20), b""), "a download", write=f.write):
+                pass
+
+    def _broken_as_unavailable(self, it: Iterator[Any], what: str, write: Callable[[Any], Any] | None = None) -> Iterator[Any]:
+        """Items of ``it``; a connection that breaks mid-stream (the worker was stopped, say because its machine
+        started a game) is ``unavailable``, so the run falls back to local backends instead of failing the stage."""
+        try:
+            for item in it:
+                if write is not None:
+                    write(item)
+                yield item
+        except (OSError, http.client.HTTPException) as e:
+            raise EngineError("unavailable", f"remote worker connection broke during {what}: {type(e).__name__}: {e}") from e
 
     def delete_job(self, job: str) -> None:
         try:

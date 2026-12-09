@@ -327,3 +327,42 @@ def test_blob_store_is_capped(tmp_path, worker_factory):
         p.write_bytes(bytes([i]) * 1500)
         c.put_blob(rm.sha256_file(p), p)
     assert sum(f.stat().st_size for f in (w.worker.root / "blobs").iterdir()) <= 4000
+
+
+def test_worker_dying_mid_run_is_unavailable(src, tmp_path):
+    """A worker killed mid-job (its owner started a game) must make the run fall back, not crash the stage."""
+    import socket
+
+    lst = socket.socket()
+    lst.bind(("127.0.0.1", 0))
+    lst.listen(8)
+    port = lst.getsockname()[1]
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = lst.accept()
+            except OSError:
+                return
+            data = conn.recv(65536)
+            if data.startswith(b"GET /v1/health"):
+                body = (
+                    b'{"rushes_worker": 1, "version": "x", "busy": false, "engines": {"remotetest/copy": '
+                    b'{"version": "1", "backends": ["cuda", "cpu"]}}}'
+                )
+                conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            elif data.startswith(b"HEAD"):
+                conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+            else:  # the run: headers, one log line, then the process dies
+                conn.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{"log": "work"}\n\r\n')
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(f"http://127.0.0.1:{port}")))
+        with pytest.raises(EngineError) as e:
+            eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+        assert e.value.kind == "unavailable"
+    finally:
+        lst.close()
