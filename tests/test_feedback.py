@@ -6,11 +6,16 @@ from __future__ import annotations
 import json
 
 import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
+from rushes import feedback as fb
 from rushes.artifacts import read_artifact
+from rushes.contract import RushesError
 
 from .test_graphics import _ctx as _gfx_ctx
 from .test_graphics import _said
+from .test_review_pack import _fixed_edit, build_inputs, edits
 
 
 # ------------------------------------------------------------------------------------------------ edits.json additions
@@ -131,3 +136,274 @@ def test_graphics_cues_apply_overrides(ctx_factory):
     assert lt2["params"]["title"] == "Guest" and lt2["anchors"][0] == "top-right"
     assert lt2["f1"] - lt2["f0"] == round(3.0 * 30) and lt2["anchor"] == before["lower-third"]["anchor"]
     assert got["end-card"]["params"]["subtitle"] == "See you" and got["end-card"]["params"]["title"] == "Bye"
+
+
+# ------------------------------------------------------------------------------------------------ the pure mapping
+def _pack_of(e):
+    from rushes.review_pack import pack
+
+    inp = build_inputs(e)
+    p = pack(
+        inp["edl"],
+        words=inp["words"],
+        sentences=inp["sentences"],
+        cues=inp["cues"],
+        graphics=inp["graphics"],
+        overlays=inp["overlays"],
+        plan=inp["plan"],
+        flags=inp["flags"],
+    )
+    return p, {g["id"]: g["anchor"] for g in inp["graphics"]}
+
+
+def _fixed():
+    e = _fixed_edit()
+    words, sents, duration, fps, out_fps, kept, _, _ = e
+    g = [(0, 1, 30, "link-card", "docs", False), (1, 0, 30, "lower-third", "me", True)]
+    return _pack_of((words, sents, duration, fps, out_fps, kept, g, [0]))
+
+
+def _doc(*decisions, **extra):
+    return {"schema": "rushes.feedback/1", "decisions": list(decisions), **extra}
+
+
+def test_schema_feedback_valid(tmp_path):
+    p, _ = _fixed()
+    c = p["captions"][0]
+    doc = _doc(
+        {"id": c["id"], "action": "change", "rev": c["rev"], "key": c["key"], "text": "Hi"}, notes=[{"t": 1.0, "text": "x"}]
+    )
+    (tmp_path / "feedback.json").write_text(json.dumps(doc))
+    assert fb.load(tmp_path)["decisions"][0]["text"] == "Hi"
+    for bad in (
+        {"id": "cut:zz", "action": "reject"},
+        {"id": c["id"], "action": "drop"},
+        {"id": c["id"], "action": "change", "colour": 1},
+    ):
+        (tmp_path / "feedback.json").write_text(json.dumps(_doc(bad)))
+        with pytest.raises(RushesError) as e:
+            fb.load(tmp_path)
+        assert e.value.kind == "usage", bad
+    with pytest.raises(RushesError) as e:
+        fb.load(tmp_path / "nowhere")
+    assert e.value.kind == "usage" and "rushes.feedback/1" in e.value.fix
+
+
+def test_reject_cut_and_removed_map_to_cut_keep():
+    p, ga = _fixed()
+    cut = p["cuts"][0]
+    rm = p["removed"][0] if p["removed"] else None
+    ds = [{"id": cut["id"], "action": "reject"}] + ([{"id": rm["id"], "action": "reject"}] if rm else [])
+    r = fb.apply(p, _doc(*ds), {"schema": "rushes.edits/2", "keep": cut["sids"]}, graphics_anchors=ga)
+    assert set(cut["sids"]) <= set(r["edits"]["cut"]) and not set(cut["sids"]) & set(r["edits"]["keep"])
+    if rm:
+        assert rm["sid"] in r["edits"]["keep"] and rm["sid"] not in r["edits"]["cut"]
+    assert [a["id"] for a in r["applied"]] == [d["id"] for d in ds]
+
+
+def test_caption_change_and_hide():
+    p, ga = _fixed()
+    a, b = p["captions"][0], p["captions"][1]
+    r = fb.apply(
+        p,
+        _doc({"id": a["id"], "action": "change", "text": "New text"}, {"id": b["id"], "action": "reject"}),
+        {},
+        graphics_anchors=ga,
+    )
+    assert r["edits"]["captions"] == [{"t": a["src"], "text": "New text"}, {"t": b["src"], "hide": True}]
+    r2 = fb.apply(p, _doc({"id": a["id"], "action": "reject"}), r["edits"], graphics_anchors=ga)
+    assert r2["edits"]["captions"] == [{"t": a["src"], "hide": True}, {"t": b["src"], "hide": True}]
+
+
+def test_chapter_title_and_reject():
+    p, ga = _fixed()
+    chs = p["chapters"]
+    assert len(chs) >= 2
+    r = fb.apply(p, _doc({"id": chs[1]["id"], "action": "change", "title": "Better"}), {}, graphics_anchors=ga)
+    assert r["edits"]["chapters"] == [{"id": c["plan_sid"], "title": "Better" if c is chs[1] else c["title"]} for c in chs]
+    every = _doc(*({"id": c["id"], "action": "reject"} for c in chs))
+    r = fb.apply(p, every, {}, graphics_anchors=ga)
+    assert r["edits"]["chapters"] == [] and r["edits"]["profile"] == {"plan.chapters": False}
+    assert r["profile_changes"] == {"plan.chapters": False}
+
+
+def test_graphic_override_by_anchor():
+    p, ga = _fixed()
+    g = {x["kind"]: x for x in p["graphics"]}
+    link, lt = g["link-card"], g["lower-third"]
+    r = fb.apply(
+        p,
+        _doc(
+            {"id": link["id"], "action": "reject"},
+            {"id": lt["id"], "action": "change", "params": {"title": "Guest"}, "hold": 3.0, "place": "top-right"},
+        ),
+        {},
+        graphics_anchors=ga,
+    )
+    want_lt = {"kind": "lower-third", **ga[lt["ref"]], "params": {"title": "Guest"}, "hold": 3.0, "place": "top-right"}
+    assert {"kind": "link-card", **ga[link["ref"]], "hide": True} in r["edits"]["graphics"] and want_lt in r["edits"]["graphics"]
+    # a later change merges params and un-hides
+    r2 = fb.apply(p, _doc({"id": link["id"], "action": "change", "params": {"label": "Docs"}}), r["edits"], graphics_anchors=ga)
+    got = next(x for x in r2["edits"]["graphics"] if x["kind"] == "link-card")
+    assert got.get("hide") is None and got["params"] == {"label": "Docs"}
+    r3 = fb.apply(p, _doc({"id": link["id"], "action": "reject"}), {}, graphics_anchors={})
+    assert r3["applied"] == [] and r3["for_agent"]["unmapped"][0]["id"] == link["id"]
+
+
+def test_overlay_maps_to_profile():
+    p, ga = _fixed()
+    o = p["overlays"][0]
+    r = fb.apply(
+        p, _doc({"id": o["id"], "action": "change", "params": {"style": "circle", "size": 0.2}}), {}, graphics_anchors=ga
+    )
+    assert r["edits"]["profile"] == {"camoverlay.size": 0.2, "camoverlay.style": "circle"}
+    assert all(c["scope"] == "every camoverlay overlay" for c in r["changes"])
+    r = fb.apply(p, _doc({"id": o["id"], "action": "reject"}), r["edits"], graphics_anchors=ga)
+    assert r["edits"]["profile"]["camoverlay.enabled"] is False
+    with pytest.raises(RushesError) as e:
+        fb.apply(p, _doc({"id": o["id"], "action": "change", "params": {"colour": 1}}), {}, graphics_anchors=ga)
+    assert e.value.kind == "usage" and "camoverlay.colour" in e.value.message
+
+
+def test_every_applied_change_names_its_source_id():
+    p, ga = _fixed()
+    ds = [
+        {"id": p["cuts"][0]["id"], "action": "reject"},
+        {"id": p["captions"][-1]["id"], "action": "change", "text": "x y"},
+        {"id": p["chapters"][0]["id"], "action": "change", "title": "T"},
+        {"id": p["graphics"][0]["id"], "action": "reject"},
+        {"id": p["overlays"][0]["id"], "action": "reject"},
+        {"id": p["cuts"][-1]["id"], "action": "approve"},
+    ]
+    r = fb.apply(p, _doc(*ds), {}, graphics_anchors=ga)
+    assert len(r["applied"]) == 5 and [a["id"] for a in r["approved"]] == [p["cuts"][-1]["id"]]
+    assert r["changes"] and all(c["source"] in {d["id"] for d in ds} for c in r["changes"])
+    for a in r["applied"]:
+        assert a["changes"] and all(c["source"] == a["id"] for c in a["changes"]) and a["rev"]
+
+
+def test_unknown_id_is_usage_error():
+    p, ga = _fixed()
+    with pytest.raises(RushesError) as e:
+        fb.apply(p, _doc({"id": "cut:0123456789", "action": "reject"}), {}, graphics_anchors=ga)
+    assert e.value.kind == "usage" and "cut:0123456789" in e.value.message and "review-pack" in e.value.fix
+    c = p["cuts"][0]
+    with pytest.raises(RushesError) as e:
+        fb.apply(p, _doc({"id": c["id"], "action": "reject"}, {"id": c["id"], "action": "approve"}), {}, graphics_anchors=ga)
+    assert e.value.kind == "usage" and "twice" in e.value.message
+
+
+def test_key_mismatch_is_usage_error_naming_decision():
+    p, ga = _fixed()
+    c = p["captions"][0]
+    with pytest.raises(RushesError) as e:
+        fb.apply(p, _doc({"id": c["id"], "action": "reject", "key": [c["key"][0] + 1]}), {}, graphics_anchors=ga)
+    assert e.value.kind == "usage" and c["id"] in e.value.message and "key" in e.value.message
+
+
+def test_rev_conflict_not_applied_unless_force():
+    p, ga = _fixed()
+    c = p["captions"][0]
+    doc = _doc({"id": c["id"], "action": "change", "text": "Z", "rev": "00000000"})
+    r = fb.apply(p, doc, {}, graphics_anchors=ga)
+    assert r["applied"] == [] and r["edits"] == {} and r["conflicts"][0]["id"] == c["id"]
+    assert r["conflicts"][0]["message"] == "changed since you reviewed it" and r["conflicts"][0]["now"] == c["rev"]
+    r = fb.apply(p, doc, {}, graphics_anchors=ga, force=True)
+    assert r["conflicts"] == [] and r["applied"][0]["id"] == c["id"] and "--force" in r["warnings"][0]
+    ok = fb.apply(p, _doc({"id": c["id"], "action": "change", "text": "Z", "rev": c["rev"]}), {}, graphics_anchors=ga)
+    assert ok["conflicts"] == [] and ok["applied"]
+
+
+def test_unsupported_change_field_is_usage_error():
+    p, ga = _fixed()
+    for d in (
+        {"id": p["cuts"][0]["id"], "action": "change", "text": "x"},
+        {"id": p["captions"][0]["id"], "action": "change", "title": "x"},
+        {"id": p["captions"][0]["id"], "action": "change"},
+        {"id": p["captions"][0]["id"], "action": "reject", "text": "x"},
+    ):
+        with pytest.raises(RushesError) as e:
+            fb.apply(p, _doc(d), {}, graphics_anchors=ga)
+        assert e.value.kind == "usage" and d["id"] in e.value.message, d
+
+
+def test_notes_and_text_listed_for_agent():
+    p, ga = _fixed()
+    c = p["captions"][1]
+    t = (c["t0"] + c["t1"]) / 2
+    r = fb.apply(p, _doc(notes=[{"t": t, "text": "too early"}], text="tighter overall"), {}, graphics_anchors=ga)
+    assert r["edits"] == {} and r["applied"] == []
+    n = r["for_agent"]["notes"][0]
+    assert n["text"] == "too early" and c["id"] in n["near"] and any(x.startswith("cut:") for x in n["near"])
+    assert r["for_agent"]["text"] == "tighter overall"
+
+
+def test_propose_only_validated_proposals():
+    p, _ = _fixed()
+    c = p["captions"][0]
+
+    class Fake:
+        enabled = True
+
+        def __init__(self, replies):
+            self.replies = list(replies)
+
+        def complete(self, system, user):
+            return self.replies.pop(0)
+
+    good = json.dumps({"decisions": [{"id": c["id"], "action": "change", "text": "Shorter", "why": "note"}]})
+    bad = json.dumps({"decisions": [{"id": "cut:0000000000", "action": "reject"}]})
+    fa = {"notes": [{"t": 0.5, "text": "shorter caption", "near": [c["id"]]}], "text": None}
+    props, warns = fb.propose(Fake([bad, good]), p, fa)  # one repair round with the validator's reasons
+    assert props == [{"id": c["id"], "action": "change", "text": "Shorter", "why": "note", "proposed": True}] and not warns
+    props, warns = fb.propose(Fake([bad, bad]), p, fa)
+    assert props == [] and "no valid proposal" in warns[0]
+    props, warns = fb.propose(type("N", (), {"enabled": False})(), p, fa)
+    assert props == [] and "no LLM provider" in warns[0]
+    assert fb.propose(Fake([]), p, {"notes": [], "text": None}) == ([], [])
+
+
+@st.composite
+def feedback_for(draw, p):
+    """Random feedback over a pack: some decisions, each with an action its section takes and valid change fields,
+    sometimes pinned to the current rev and key."""
+    entries = [e for sec in fb.KINDS for e in p[sec]]
+    chosen = draw(st.lists(st.sampled_from(entries), unique_by=lambda e: e["id"], max_size=8)) if entries else []
+    out = []
+    for e in chosen:
+        sec = fb._section(e["id"])
+        acts = ["approve", "reject"] + (["change"] if fb.CHANGE_FIELDS[sec] else [])
+        d = {"id": e["id"], "action": draw(st.sampled_from(acts))}
+        if draw(st.booleans()):
+            d["rev"] = e["rev"]
+            d["key"] = e["key"]
+        if d["action"] == "change":
+            if sec == "captions":
+                d["text"] = draw(st.sampled_from(["One", "two words", "a much longer caption text here"]))
+            elif sec == "chapters":
+                d["title"] = draw(st.sampled_from(["Intro", "Part two", "End"]))
+            elif sec == "graphics":
+                d["params"] = draw(st.sampled_from([{"label": "L"}, {"title": "T"}]))
+                if draw(st.booleans()):
+                    d["hold"] = draw(st.sampled_from([2.0, 4.5]))
+                if draw(st.booleans()):
+                    d["place"] = draw(st.sampled_from(["top-right", "bottom-left"]))
+            else:
+                d["params"] = draw(st.sampled_from([{"style": "circle"}, {"size": 0.2}]))
+        out.append(d)
+    return _doc(*out, notes=[{"t": 0.5, "text": "n"}])
+
+
+@given(e=edits(), data=st.data())
+@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+def test_apply_twice_identical(e, data):
+    p, ga = _pack_of(e)
+    doc = data.draw(feedback_for(p))
+    start = data.draw(st.sampled_from([{}, {"schema": "rushes.edits/2", "cut": [0], "keep": [1], "chapters": []}]))
+    once = fb.apply(p, doc, start, graphics_anchors=ga)
+    twice = fb.apply(p, doc, once["edits"], graphics_anchors=ga)
+    assert twice["edits"] == once["edits"]
+    assert twice["edits"].get("profile") == once["edits"].get("profile")
+    assert {a["id"] for a in once["applied"]} | {a["id"] for a in once["approved"]} | {
+        u["id"] for u in once["for_agent"]["unmapped"]
+    } == {d["id"] for d in doc["decisions"]}
