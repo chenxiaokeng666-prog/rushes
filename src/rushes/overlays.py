@@ -4,7 +4,8 @@ time, one file per owning stage.
 Stages that add an overlay (camera picture-in-picture, graphics, caption placement) call ``register`` while they run;
 the entry's owner is the running stage (``ctx.stage``) and it lands in that stage's own file. The pipeline clears a
 stage's file when the stage starts (and when it is skipped), so an overlay the stage no longer places vanishes, and
-one stage re-running never rewrites another's file (its consumers keep their cache keys). The render reads the merged
+one stage re-running never rewrites another's file (its consumers keep their cache keys). Files of a stage that is
+disabled or skipped in the current profile are ignored even when no run has cleared them yet (`live`). The render reads the merged
 set (windows split where the active set changes) and later stages ask ``active`` / ``boxes_between`` where overlays
 sit, e.g. to keep captions clear of them. Boxes are normalised ``(x, y, w, h)`` of the frame.
 """
@@ -28,10 +29,17 @@ def _file(ctx: "Ctx", owner: str) -> Path:
     return ctx.w(DIR) / f"{owner}.json"
 
 
+def live(ctx: "Ctx", owner: str) -> bool:
+    """True when ``owner``'s overlays belong to this config: the stage is not in ``stages.skip`` and not switched off
+    (``<owner>.enabled = false``). A run that starts after it (``--from render``, ``--only render``) never re-runs, so
+    never clears, a stage that was turned off: its old file stays on disk but is not composited, keyed or avoided."""
+    return owner not in (ctx.p("stages.skip") or []) and ctx.p(f"{owner}.enabled", True) is not False
+
+
 def files(ctx: "Ctx") -> list[Path]:
-    """Every stage's overlay file, in owner order (what the render is keyed on)."""
+    """The overlay files of the stages live in this config (`live`), in owner order (what the render is keyed on)."""
     d = ctx.w(DIR)
-    return sorted(d.glob("*.json")) if d.is_dir() else []
+    return sorted(f for f in d.glob("*.json") if live(ctx, f.stem)) if d.is_dir() else []
 
 
 def _read(f: Path) -> list[dict]:
