@@ -24,9 +24,14 @@ every webcam blur) and leaves the old background in the hair as a rim. Bokeh avo
    with anti-aliased disc kernels: one blur per layer radius, each pixel between the two radii around its own circle
    of confusion. The largest disc's diameter is `bokeh.strength` x 2.5 % of the frame width. No highlight is lifted
    (a lift glowed along window bars on real footage), so a clipped window stays exactly as bright as it was.
-5. **Composite.** On the soft edge the camera saw `I = a F + (1 - a) B_old`; bokeh writes `I + (1 - a)(B_new - B_old)`
-   with `B_old` the background under the edge (filled at full size from the pixels just outside it; alpha below
-   0.02 counts as background), which is `a F + (1 - a) B_new`: no rim of the old background,
+5. **Composite.** First the matte's soft band (0.02 <= alpha < 1) is refined: a guided filter guided by the frame's
+   luma moves it onto the picture's edge, and a band pixel that lies outside the envelope of every background
+   estimate (the plate, the darkest and brightest background within 12 px) by more than 0.05 gets the least alpha
+   that explains it (a dark sleeve edge the matte missed comes back as subject). On the soft edge the camera saw
+   `I = a F + (1 - a) B_old`; bokeh writes `aF + (1 - a) B_new` with `aF = clip(I - (1 - a) B_old, 0, a)` and
+   `B_old` the background under the edge (a full-resolution push-pull of the frame weighted by `(1 - a)^4`: no
+   threshold, no erosion), faded in over `B_new` with `smoothstep(0.02, 0.10, a)`. Bounded: no pixel can go below
+   `(1 - a) B_new` or above `a + (1 - a) B_new`, so a wrong `B_old` gives no black rim and nothing clips, which is `a F + (1 - a) B_new`: no rim of the old background,
    no division by alpha. Where alpha is 1 the frame is untouched.
 6. **Grain.** The camera's noise (robust temporal and spatial estimates on flat background, the smaller one) is added
    back where the blur removed it (`bokeh.grain`), seeded per source frame so a re-run is identical.
@@ -79,13 +84,18 @@ each one's scale and shift is fitted to the previous one, so a piece has one rel
 
 ## Gates (in qa)
 
-`bokeh_halo` (halo score of the composite at most 0.05 above the source's on the same alpha), `bokeh_plate_flicker`
+`bokeh_halo` (halo score of the composite at most 0.05 above the source's on the same alpha), `bokeh_halo_p90` (the
+90th percentile of the per-pixel halo deviation at most 0.10 above the source's; the 99th saturates at the cap of 1
+even in the source), `bokeh_band_range` (on every frame, at most 1e-4 of the soft band's pixel-frames may lie
+outside the local [min, max] of the subject's and the blurred background's luma by more than 0.05, or be clipped),
+`bokeh_plate_flicker`
 (the blurred background flickers no more than the source's on static frames), `bokeh_subject` (0 alpha-1 samples
-changed in the delivered piece).
+changed in the delivered piece; left out when the mezzanine is ProRes, which is not checked bit-exact:
+`subject_changed` is null then).
 
 ## Speed
 
-Measured on the NASA interview (1080p, CPU, flat depth, 30 frames): about 1 s a frame in one process (two decode
+Measured on the NASA interview (1080p, CPU, flat depth, 30 frames): about 1.2-1.5 s a frame in one process (two decode
 passes, plate, blur at 960 px, full-size composite, YUV splice, and the decode that checks the subject), peak 2.6 GB.
 That is well over the DESIGN 13 budget (1.5x real time on CPU); speeding up the full-size composite is open work.
 `vda-small` on CPU adds the model (see the task report figures); on a GPU or a remote worker it is small.

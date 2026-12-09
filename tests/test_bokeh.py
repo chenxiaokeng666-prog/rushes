@@ -239,21 +239,90 @@ def test_background_high_frequency_drops():
 
 
 def test_composite_identity_and_decontamination():
-    """alpha 1 -> the frame exactly; alpha 0 (and a matte's faint floor, below 0.02) -> the blurred plate; in the soft
-    band an edge pixel that saw a*F + (1-a)*B_old becomes a*F + (1-a)*B_new (no halo of the old background)."""
+    """alpha 1 -> the frame exactly; alpha below 0.02 (a matte's faint floor) -> the blurred plate; from alpha 0.10 an
+    edge pixel that saw a*F + (1-a)*B_old becomes a*F + (1-a)*B_new (no halo of the old background); in between a
+    smoothstep, never a hard contour."""
     from rushes.picture.bokeh import composite
 
     rng = np.random.default_rng(3)
-    F = np.full((8, 8, 3), 0.8, np.float32)
-    B_old = rng.random((8, 8, 3)).astype(np.float32)
-    B_new = np.full((8, 8, 3), 0.2, np.float32)
-    a = np.linspace(0, 1, 64, dtype=np.float32).reshape(8, 8)
+    F = np.full((16, 16, 3), 0.8, np.float32)
+    B_old = rng.random((16, 16, 3)).astype(np.float32)
+    B_new = np.full((16, 16, 3), 0.2, np.float32)
+    a = np.linspace(0, 1, 256, dtype=np.float32).reshape(16, 16)
     I = a[..., None] * F + (1 - a[..., None]) * B_old
     out = composite(I, a, B_new, B_old)
     assert np.array_equal(out[a == 1], I[a == 1])
     assert np.allclose(out[a < 0.02], B_new[a < 0.02])
-    band = a >= 0.02
+    band = a >= 0.10
     assert np.allclose(out[band], (a[..., None] * F + (1 - a[..., None]) * B_new)[band], atol=1e-6)
+    # continuous in alpha: no step anywhere along the ramp
+    assert np.abs(np.diff(out.reshape(-1, 3)[:, 0])).max() < 0.05
+
+
+def test_composite_is_bounded_when_the_old_background_is_wrong():
+    """A dark pixel at low alpha whose old-background estimate is a bright wall: the identity I + (1-a)(B_new - B_old)
+    would go below black. The foreground share is clamped to [0, a], so the result stays between the subject's
+    possible colours and the blurred background: at least (1-a) * B_new, at most a + (1-a) * B_new."""
+    from rushes.picture.bokeh import composite
+
+    a = np.full((4, 4), 0.15, np.float32)
+    I = np.full((4, 4, 3), 0.03, np.float32)
+    B_old = np.full((4, 4, 3), 0.9, np.float32)
+    B_new = np.full((4, 4, 3), 0.85, np.float32)
+    out = composite(I, a, B_new, B_old)
+    assert (out >= 0.85 * 0.85 - 1e-6).all() and (out <= 0.15 + 0.85 * 0.85 + 1e-6).all()
+
+
+def _pocket_scene():
+    """A bright wall (0.9), a mid-grey subject (alpha 1, 0.5) on the right, a 3 px dark chair strip (0.05) in the
+    background right next to the subject's soft edge, and a dark pocket in the edge band: alpha 0.15 over the chair."""
+    H, W = 48, 96
+    x = np.arange(W, dtype=np.float32)[None, :].repeat(H, 0)
+    a = np.clip((x - 50) / 8.0, 0.0, 1.0).astype(np.float32)  # soft band x 51..57
+    a[20:30, 50:54] = 0.15  # the pocket
+    B_true = np.full((H, W, 3), 0.9, np.float32)
+    B_true[:, 47:54] = 0.05  # the chair strip behind the band
+    F = np.full((H, W, 3), 0.5, np.float32)
+    I = a[..., None] * F + (1 - a[..., None]) * B_true
+    B_new = np.full((H, W, 3), 0.85, np.float32)  # the blurred background: the strip is smeared into the wall
+    plate_bg = np.full((H, W, 3), 0.9, np.float32)  # the clean plate under the hole: the wall around it
+    return I, a, B_new, plate_bg
+
+
+def test_band_range_gate_catches_a_dark_pocket():
+    """bokeh_band_range: a band pixel fails when its output lies outside the local range of subject and blurred
+    background luma by more than 0.05. The old identity with the wall as the old background (what an eroded,
+    thresholded edge fill gives next to a 3 px chair strip) leaves a near-black pocket and fails; the bounded,
+    refined edge composite passes."""
+    from rushes.picture.bokeh import band_range, edge_composite
+
+    I, a, B_new, plate_bg = _pocket_scene()
+    old = I + (1 - a[..., None]) * (B_new - plate_bg)
+    old = np.where(a[..., None] < 0.02, B_new, np.where(a[..., None] >= 1, I, old))
+    bad, total, clipped = band_range(np.clip(old, 0, 1), a, B_new, raw=old, frame=I)
+    assert total > 0 and (bad + clipped) / total > 1e-4
+    out, _ = edge_composite(I, a, B_new, plate_bg)
+    bad, total, clipped = band_range(out, a, B_new, raw=out, frame=I)
+    assert (bad + clipped) / total <= 1e-4
+
+
+def test_refine_alpha_keeps_a_dark_edge_the_matte_missed():
+    """A dark sleeve edge the matte gave alpha 0.05 over a bright background: the pixel cannot be 95 % background
+    (it is darker than every background estimate by far), so the consistency clamp raises its alpha; alpha 1 stays 1
+    and pixels that match the background are left alone."""
+    from rushes.picture.bokeh import refine_alpha
+
+    H, W = 32, 64
+    a = np.zeros((H, W), np.float32)
+    a[:, 40:] = 1.0
+    a[:, 36:40] = 0.05  # the missed dark edge
+    I = np.full((H, W, 3), 0.8, np.float32)
+    I[:, 36:] = 0.02
+    bgs = [np.full((H, W, 3), 0.8, np.float32)]
+    r = refine_alpha(I, a, bgs)
+    assert (r[:, 40:] == 1.0).all()
+    assert (r[:, 36:40] > 0.9).all()
+    assert (r[:, :30] < 0.02).all()
 
 
 def test_grain_sigma_measures_camera_noise():
@@ -392,8 +461,9 @@ def test_bokeh_writes_mezzanine_per_piece(ctx_factory, tmp_path):
         assert rec["subject_changed"] == 0
         assert rec["plate_flicker"] <= rec["source_flicker"]
         assert rec["halo"] is not None and rec["halo_source"] is not None
+        assert rec["band_bad_share"] <= 1e-4 and rec["band_clipped"] == 0
     g, info = bokeh_gates(doc)
-    assert g == {"bokeh_halo": True, "bokeh_plate_flicker": True, "bokeh_subject": True}
+    assert all(g.values()) and set(g) >= {"bokeh_halo", "bokeh_band_range", "bokeh_halo_p90", "bokeh_subject"}
     assert info["bokeh"]["pieces"] == 2
     # the background really is blurred: the checker's high frequencies are gone far from the subject
     out = _yuv(ctx.w("mezz") / "0001.mkv", 1)[0][0].astype(np.float64)
@@ -477,7 +547,7 @@ def test_bokeh_gates_fail_on_a_bad_piece():
     from rushes.stages.bokeh import bokeh_gates
 
     ok = {"frames": 10, "halo": 0.10, "halo_source": 0.09, "plate_flicker": 0.001, "source_flicker": 0.004}
-    ok |= {"subject_changed": 0}
+    ok |= {"subject_changed": 0, "band_bad_share": 0.0, "halo_p90": 0.5, "halo_p90_source": 0.45}
     doc = {
         "params": {"face_sharpen": 0.0},
         "pieces": {
@@ -487,8 +557,19 @@ def test_bokeh_gates_fail_on_a_bad_piece():
         },
     }
     g, info = bokeh_gates(doc)
-    assert g == {"bokeh_halo": False, "bokeh_plate_flicker": False, "bokeh_subject": True}
+    assert g == {
+        "bokeh_halo": False,
+        "bokeh_plate_flicker": False,
+        "bokeh_subject": True,
+        "bokeh_band_range": True,
+        "bokeh_halo_p90": True,
+    }
     assert info["bokeh"]["failing"] == ["0001"]
+    assert not bokeh_gates({"pieces": {"0000": ok | {"band_bad_share": 2e-4}}})[0]["bokeh_band_range"]
+    assert not bokeh_gates({"pieces": {"0000": ok | {"halo_p90": 0.8}}})[0]["bokeh_halo_p90"]
+    # a ProRes mezzanine is not checked bit-exact: recorded as null and the subject gate is skipped, not passed as 0
+    g, info = bokeh_gates({"pieces": {"0000": ok | {"subject_changed": None}}})
+    assert "bokeh_subject" not in g and info["bokeh"]["subject_unchecked"] == ["0000"]
     assert bokeh_gates({"pieces": {"0000": {"frames": 5, "skipped": "x"}}}) == ({}, {})
     assert not bokeh_gates({"pieces": {"0000": ok | {"subject_changed": 3}}})[0]["bokeh_subject"]
     # no halo measurable (no edge with a visible step): the halo gate passes

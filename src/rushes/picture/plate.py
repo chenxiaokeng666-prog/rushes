@@ -60,12 +60,12 @@ def _down(a: np.ndarray) -> np.ndarray:
     return a.reshape(ph // 2, 2, pw // 2, 2, *a.shape[2:]).mean(axis=(1, 3))
 
 
-def push_pull(img: np.ndarray, weight: np.ndarray, levels: int = 12) -> np.ndarray:
+def push_pull(img: np.ndarray, weight: np.ndarray, levels: int = 12, confidence: float = 4.0) -> np.ndarray:
     """Fill pixels of ``img`` (H, W, C) whose ``weight`` (H, W, 0..1) is low from the weighted ones around them.
 
     Pull: halve the weighted image and the weights level by level; push: from the coarsest level back up, each level
-    keeps its own normalised colour where it is confident (weight * 4 >= 1) and takes the upsampled coarser fill
-    elsewhere. Pixels with weight 1 come back unchanged; with no weight anywhere the image is returned as it is."""
+    keeps its own normalised colour where it is confident (weight * ``confidence`` >= 1) and blends toward the
+    upsampled coarser fill below that (``confidence = 1``: a pixel's own colour counts exactly by its weight). Pixels with weight 1 come back unchanged; with no weight anywhere the image is returned as it is."""
     img = np.asarray(img, np.float32)
     w = np.clip(np.asarray(weight, np.float32), 0.0, 1.0)
     if not (w > 0).any():
@@ -84,7 +84,7 @@ def push_pull(img: np.ndarray, weight: np.ndarray, levels: int = 12) -> np.ndarr
             fill = np.where((w_l > 0)[..., None], own, own[w_l > 0].mean(0) if (w_l > 0).any() else 0.0)
             continue
         up = resize(fill, (w_l.shape[1], w_l.shape[0]))
-        a = np.clip(w_l * 4.0, 0.0, 1.0)[..., None]
+        a = np.clip(w_l * confidence, 0.0, 1.0)[..., None]
         fill = a * own + (1.0 - a) * up
     assert fill is not None
     out = np.where((w >= 1.0)[..., None], img, fill)
@@ -130,11 +130,13 @@ def fill_background(
     return (k * frame + (1.0 - k) * np.asarray(fill, np.float32)).astype(np.float32)
 
 
-def edge_background(frame: np.ndarray, alpha: np.ndarray, fallback: np.ndarray, pad: int = 64) -> np.ndarray:
-    """The old background under the subject's soft edge, from the frame itself: a push-pull fill (at half size) of the
-    pixels just outside the subject (alpha below `HOLE_ALPHA`, eroded 2 px) over the bounding box of the soft band
-    plus ``pad``; ``fallback`` everywhere else. The composite's decontamination needs the background *right next to*
-    the edge (a dark chair back behind a shoulder), which a plate filled from farther out gets wrong (a dark rim)."""
+def edge_background(frame: np.ndarray, alpha: np.ndarray, fallback: np.ndarray, pad: int = 64, own: bool = True) -> np.ndarray:
+    """The old background under the subject's soft edge, from the frame itself, at full resolution: a push-pull fill
+    over the bounding box of the soft band (``HOLE_ALPHA <= a < 1``) plus ``pad``, every pixel weighted continuously
+    by ``(1 - a) ** 4`` (no erosion, no threshold: a dark chair back right behind a shoulder is kept, and a pixel's
+    own colour counts exactly by its weight); ``fallback`` everywhere else. ``own=False`` leaves the band's own
+    pixels out (weight 0), which gives the background *around* the edge: the reference `refine_alpha` checks a band
+    pixel against."""
     a = np.asarray(alpha, np.float32)
     band = (a >= HOLE_ALPHA) & (a < 1.0)
     out = np.array(fallback, np.float32, copy=True)
@@ -144,12 +146,11 @@ def edge_background(frame: np.ndarray, alpha: np.ndarray, fallback: np.ndarray, 
     H, W = a.shape
     y0, y1 = max(0, int(ys.min()) - pad), min(H, int(ys.max()) + pad + 1)
     x0, x1 = max(0, int(xs.min()) - pad), min(W, int(xs.max()) + pad + 1)
-    crop = np.asarray(frame, np.float32)[y0:y1, x0:x1]
-    valid = ndi.binary_erosion(a[y0:y1, x0:x1] < HOLE_ALPHA, iterations=2, border_value=1)
-    if not valid.any():
+    ac = a[y0:y1, x0:x1]
+    w = (1.0 - ac) ** 4
+    if not own:
+        w = np.where(ac >= HOLE_ALPHA, 0.0, w).astype(np.float32)
+    if not (w > 0).any():
         return out
-    h, w = crop.shape[:2]
-    half = (max(1, w // 2), max(1, h // 2))
-    fill = push_pull(resize(crop, half), (resize(valid.astype(np.float32), half) >= 0.999).astype(np.float32))
-    out[y0:y1, x0:x1] = resize(fill, (w, h))
+    out[y0:y1, x0:x1] = push_pull(np.asarray(frame, np.float32)[y0:y1, x0:x1], w, confidence=1.0)
     return out

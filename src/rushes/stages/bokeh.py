@@ -13,7 +13,9 @@ The base is decoded as its stored YUV planes (`rushes.picture.yuv`), never throu
    nearer than the subject by ``bokeh.keep_sharp`` of the span left sharp (`rushes.picture.bokeh.defocus`).
 3. **Blur** each frame's background (the frame outside the subject's hole, the plate inside it) in linear light with
    disc kernels (`layered_blur`); the largest disc's diameter is ``bokeh.strength`` x 2.5 % of the frame width.
-4. **Composite** at full size with edge decontamination (`composite`), camera grain re-added where the blur removed
+4. **Composite** at full size with edge decontamination (`edge_composite`: the band's alpha refined against the
+   frame and checked for consistency, the old background under the edge from a full-resolution push-pull, the
+   premultiplied foreground clamped to [0, a] so nothing can go below black or above white), camera grain re-added where the blur removed
    it (``bokeh.grain``; luma noise measured on flat background, seeded per source frame so a re-run is identical),
    optional gentle face sharpen (``bokeh.face_sharpen``, default 0; never a model, ADR 0010).
 5. **Splice and encode**: the result goes back to the base's YUV layout and every stored sample of a pixel whose alpha
@@ -25,8 +27,12 @@ mezzanine through `rushes.mezzanine.write_piece` / `skip_piece` / `write_manifes
 (``rushes.bokeh/1``) holds per piece the measurements the qa gates read (`bokeh_gates`): ``halo`` vs ``halo_source``
 (`rushes.picture.halo.halo_score` of the composite and of the source on the same alpha, every `HALO_EVERY` frames),
 ``plate_flicker`` vs ``source_flicker`` (mean absolute frame difference of the blurred background and of the source
-over background pixels of static-camera frame pairs, at working size) and ``subject_changed`` (stored samples of
-alpha-1 pixels that differ from the base, counted on the **delivered file**).
+over background pixels of static-camera frame pairs, at working size), ``halo_p90`` vs ``halo_p90_source`` (the 90th
+percentile of the same per-pixel deviations: a short strong rim the mean dilutes; the 99th is no use, the deviation is
+capped at 1 and a real matte's band already has more than 1 % of capped pixels in the source), ``band_bad_share`` (`rushes.picture.bokeh.band_range`
+on **every** frame: soft-band pixels outside the local range of subject and blurred-background luma, or clipped) and
+``subject_changed`` (stored samples of alpha-1 pixels that differ from the base, counted on the **delivered file**;
+null for a ProRes mezzanine, which is not checked).
 
 Pass-through with a recorded reason, never a failure (review focus 2): pieces without a matte (matte off, a matte for
 a separate camera rush, or a piece the matte skipped: no face, outside the rush) and pieces outside the rush. A
@@ -52,9 +58,9 @@ from ..engines.depth import DepthReq, read_depth, release_models
 from ..engines.matte import PREROLL_S, TAIL_CLONE, read_alpha
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
-from ..picture.bokeh import composite, defocus, grain_sigma, layered_blur, sharpen_face
-from ..picture.halo import halo_score
-from ..picture.plate import clean_plate, edge_background, fill_background, grow_for, hole_mask, resize
+from ..picture.bokeh import band_range, defocus, edge_composite, grain_sigma, layered_blur, sharpen_face
+from ..picture.halo import halo_deviations
+from ..picture.plate import clean_plate, fill_background, grow_for, hole_mask, resize
 from ..picture.yuv import Layout, join_planes, layout, planar_fmt, rgb_to_yuv, splice, split_planes, yuv_to_rgb
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, stage, writes_mezzanine
 from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
@@ -63,7 +69,7 @@ from ..util import log
 from .matte import _coverage, _frame_flags, _has_face, rush_frames
 
 DIR = "bokeh"
-ALGO = "bokeh/1"  # bump when the plate, blur, composite or splice changes the pixels (range cache key)
+ALGO = "bokeh/2"  # bump when the plate, blur, composite or splice changes the pixels (range cache key)
 WORK_WIDTH = 960  # plate, depth, blur and the flicker measurements at most this wide (the blur hides the resolution)
 PLATE_SAMPLES = 48  # frames spread over a piece that build its clean plate
 MAX_COC_SHARE = 0.025  # the largest blur disc's diameter at strength 1, as a share of the frame width
@@ -74,6 +80,8 @@ HALO_EVERY = 5  # the halo score is measured on every 5th frame (full size)
 # (0..1 scale of picture.halo); the blurred background may not flicker more than the source's background (plus
 # FLICKER_EPS, rounding); no alpha-1 sample may differ from the base.
 HALO_MARGIN = 0.05
+HALO_P90_MARGIN = 0.10  # the 90th percentile of the per-pixel halo deviation, over the source's
+BAND_BAD_MAX = 1e-4  # share of soft-band pixel-frames allowed outside the local luma range (or clipped)
 FLICKER_EPS = 0.05 / 255
 
 
@@ -130,7 +138,8 @@ def _planes(path: Path, f0: int, f1: int, fps: float, lay: Layout, size: tuple[i
         err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
         if proc.poll() is None:
             proc.kill()
-        if proc.wait() not in (0, -9) and err:
+        # -9: killed above; -13 / EPIPE: the consumer stopped reading early (the piece needed fewer frames)
+        if proc.wait() not in (0, -9, -13) and err and "Broken pipe" not in err:
             log(f"bokeh: decode of {path.name}: {err.strip()[-300:]}")
 
 
@@ -227,8 +236,9 @@ def _bokeh_piece(
     proc = _encoder(tmp, size, fps, colour, lay, out_pix, kind)
     assert proc.stdin is not None
     plate_flicker = _Flicker()
-    halos: list[float] = []
-    halos_src: list[float] = []
+    halos: list[np.ndarray] = []
+    halos_src: list[np.ndarray] = []
+    band_bad = band_px = band_clipped = 0
     focus = None
     n = 0
     maps = read_depth(depth) if depth is not None else None
@@ -252,11 +262,15 @@ def _bokeh_piece(
                 out_bg = sw * rgb + (1.0 - sw) * out_bg
             else:
                 sw = None
+            out, a_used = edge_composite(rgb, a, out_bg, resize(bg, size))
+            bad, nb, clipped = band_range(out, a, out_bg, raw=out, frame=rgb)
+            band_bad += bad
+            band_px += nb
+            band_clipped += clipped
             if sigma > 0.0:
                 rng = np.random.default_rng([s0 + i, 7])
-                g = rng.normal(0.0, sigma / 255.0, (H, W)).astype(np.float32)
-                out_bg = out_bg + (g if sw is None else g * (1.0 - sw[..., 0]))[..., None]
-            out = composite(rgb, a, out_bg, edge_background(rgb, a, resize(bg, size)))
+                g = rng.normal(0.0, sigma / 255.0, (H, W)).astype(np.float32) * (1.0 - a_used)
+                out = out + (g if sw is None else g * (1.0 - sw[..., 0]))[..., None]
             keep = a >= 1.0
             if p["face_sharpen"] > 0:
                 m = _face_mask(_nearest_box(track, t0 + i / fps), size)
@@ -268,7 +282,7 @@ def _bokeh_piece(
             if i % HALO_EVERY == 0:
                 from ..picture.skin import luma  # noqa: PLC0415
 
-                ho, hs = halo_score(a, luma(out * 255.0) / 255.0), halo_score(a, luma(rgb * 255.0) / 255.0)
+                ho, hs = halo_deviations(a, luma(out * 255.0) / 255.0), halo_deviations(a, luma(rgb * 255.0) / 255.0)
                 if ho is not None and hs is not None:
                     halos.append(ho)
                     halos_src.append(hs)
@@ -295,8 +309,13 @@ def _bokeh_piece(
     return {
         "plate": "median" if plate is not None else "fill",
         "grain_sigma": round(sigma, 4),
-        "halo": round(float(np.mean(halos)), 5) if halos else None,
-        "halo_source": round(float(np.mean(halos_src)), 5) if halos_src else None,
+        "halo": round(float(np.mean([h.mean() for h in halos])), 5) if halos else None,
+        "halo_source": round(float(np.mean([h.mean() for h in halos_src])), 5) if halos_src else None,
+        "halo_p90": round(float(np.percentile(np.concatenate(halos), 90)), 5) if halos else None,
+        "halo_p90_source": round(float(np.percentile(np.concatenate(halos_src), 90)), 5) if halos_src else None,
+        "band_px": band_px,
+        "band_bad_share": round(band_bad / band_px, 7) if band_px else 0.0,
+        "band_clipped": band_clipped,
         "plate_flicker": plate_flicker.value(),
         "source_flicker": src_flicker.value(),
         "subject_changed": changed,
@@ -305,12 +324,13 @@ def _bokeh_piece(
 
 def _subject_changed(
     dst: Path, base: Path, b0: int, frames: int, fps: float, alpha: Path, fmt: dict, p: dict, track, t0: float
-) -> int:  # noqa: ANN001
+) -> int | None:  # noqa: ANN001
     """Stored samples of alpha-1 pixels (outside the face-sharpen ellipse) that differ between the **written** file and
-    the base: luma per pixel, chroma per block holding one. 0 means the subject is bit-exact."""
+    the base: luma per pixel, chroma per block holding one. 0 means the subject is bit-exact; ``None`` for a ProRes
+    mezzanine, which is near-lossless by design (the splice cannot survive it): not checked, and the gate is skipped."""
     lay, size = fmt["lay"], fmt["size"]
     if fmt["kind"] != "ffv1":
-        return 0  # ProRes is near-lossless by design: the splice cannot survive it, so nothing is promised
+        return None
     out = _planes(dst, 0, frames, fps, lay, size)
     src = _planes(base, b0, b0 + frames, fps, lay, size)
     changed = 0
@@ -330,9 +350,12 @@ def _subject_changed(
 # ------------------------------------------------------------------------------------------------- gates
 def bokeh_gates(doc: dict) -> tuple[dict[str, bool], dict]:
     """qa gates on ``bokeh.json`` for every blurred piece: ``bokeh_halo`` (halo score at most `HALO_MARGIN` over the
-    source's on the same alpha; passes where nothing was measurable), ``bokeh_plate_flicker`` (the blurred background
-    flickers no more than the source's, plus `FLICKER_EPS`) and ``bokeh_subject`` (no alpha-1 sample changed in the
-    delivered file). No gates when no piece was blurred."""
+    source's on the same alpha; passes where nothing was measurable), ``bokeh_halo_p90`` (its 90th percentile at most
+    `HALO_P90_MARGIN` over the source's), ``bokeh_band_range`` (at most `BAND_BAD_MAX` of the soft band's pixel-frames
+    outside the local luma range or clipped), ``bokeh_plate_flicker`` (the blurred background flickers no more than
+    the source's, plus `FLICKER_EPS`) and ``bokeh_subject`` (no alpha-1 sample changed in the delivered file; left
+    out, with the pieces listed under ``subject_unchecked``, when no piece was checked: a ProRes mezzanine). No gates
+    when no piece was blurred."""
     done = {k: p for k, p in (doc.get("pieces") or {}).items() if not p.get("skipped")}
     if not done:
         return {}, {}
@@ -345,10 +368,26 @@ def bokeh_gates(doc: dict) -> tuple[dict[str, bool], dict]:
         return a is None or b is None or a <= b + FLICKER_EPS
 
     def subject_ok(p: dict) -> bool:
-        return int(p.get("subject_changed") or 0) == 0
+        return p.get("subject_changed") is None or int(p["subject_changed"]) == 0
 
-    checks = {"bokeh_halo": halo_ok, "bokeh_plate_flicker": flicker_ok, "bokeh_subject": subject_ok}
+    def p90_ok(p: dict) -> bool:
+        a, b = p.get("halo_p90"), p.get("halo_p90_source")
+        return a is None or b is None or a <= b + HALO_P90_MARGIN
+
+    def band_ok(p: dict) -> bool:
+        return float(p.get("band_bad_share") or 0.0) <= BAND_BAD_MAX
+
+    checks = {
+        "bokeh_halo": halo_ok,
+        "bokeh_plate_flicker": flicker_ok,
+        "bokeh_subject": subject_ok,
+        "bokeh_band_range": band_ok,
+        "bokeh_halo_p90": p90_ok,
+    }
+    unchecked = sorted(k for k, p in done.items() if p.get("subject_changed") is None)
     gates = {g: all(ok(p) for p in done.values()) for g, ok in checks.items()}
+    if len(unchecked) == len(done):
+        del gates["bokeh_subject"]
     failing = sorted(k for k, p in done.items() if not all(ok(p) for ok in checks.values()))
     excess = [
         p["halo"] - p["halo_source"] for p in done.values() if p.get("halo") is not None and p.get("halo_source") is not None
@@ -358,8 +397,15 @@ def bokeh_gates(doc: dict) -> tuple[dict[str, bool], dict]:
             "pieces": len(done),
             "worst_halo_excess": round(max(excess), 5) if excess else None,
             "worst_plate_flicker": max((p.get("plate_flicker") or 0.0) for p in done.values()),
-            "limits": {"halo_margin": HALO_MARGIN, "flicker_eps": FLICKER_EPS},
+            "worst_band_bad_share": max(float(p.get("band_bad_share") or 0.0) for p in done.values()),
+            "limits": {
+                "halo_margin": HALO_MARGIN,
+                "halo_p90_margin": HALO_P90_MARGIN,
+                "band_bad_max": BAND_BAD_MAX,
+                "flicker_eps": FLICKER_EPS,
+            },
             "failing": failing,
+            "subject_unchecked": unchecked,
         }
     }
     return gates, info

@@ -146,8 +146,42 @@
           "minimum": 0
         },
         "subject_changed": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "null: not checked (ProRes mezzanine)."
+        },
+        "halo_p90": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "90th percentile of the per-pixel halo deviation of the composite (sampled frames; the 99th saturates at the cap of 1)."
+        },
+        "halo_p90_source": {
+          "type": [
+            "number",
+            "null"
+          ],
           "minimum": 0
+        },
+        "band_px": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Soft-band pixel-frames measured (0.02 <= alpha < 1, every frame)."
+        },
+        "band_bad_share": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Share of band_px whose output luma is outside the local range of subject and blurred-background luma by more than 0.05, or clipped."
+        },
+        "band_clipped": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Band pixel-frames whose composite left [0, 1] before clipping."
         },
         "skipped": {
           "type": "string",

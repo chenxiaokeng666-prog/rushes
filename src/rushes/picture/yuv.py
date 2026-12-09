@@ -149,7 +149,13 @@ def splice(
     lay: Layout,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """``planes`` with ``base``'s stored samples wherever ``keep`` (H, W bool) is set: luma per pixel, chroma for every
-    block holding at least one kept pixel (so a kept pixel's own samples are all the base's)."""
+    block holding at least one kept pixel (so a kept pixel's own samples are all the base's).
+
+    The edge step this leaves: with subsampled chroma (2x2 blocks in 4:2:0, 2x1 in 4:2:2) a block that straddles the
+    alpha-1 contour takes the base's chroma for all its pixels, so the non-kept pixels of that block (alpha just under
+    1, at most one pixel wide in each direction) carry the source's chroma with the composite's luma. Their alpha is
+    near 1, so the composite barely changed them; the step is at most one chroma sample along the contour and is
+    invisible at viewing size. 4:4:4 has no such step."""
     y, u, v = (np.array(p, copy=True) for p in planes)
     by, bu, bv = base
     y[keep] = by[keep]
