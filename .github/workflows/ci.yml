@@ -26,7 +26,10 @@ jobs:
       - name: Upload e2e artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4
-        with: {name: e2e-${{ matrix.python }}, path: /tmp/pytest-of-*/**/out/out/*.json, if-no-files-found: ignore}
+        with:
+          name: e2e-${{ matrix.python }}
+          path: /tmp/pytest-of-*/**/out/out/*.json
+          if-no-files-found: ignore
   secrets:
     runs-on: ubuntu-latest
     steps:
