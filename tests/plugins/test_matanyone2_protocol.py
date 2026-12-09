@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 HERE = Path(__file__).resolve().parent
 MOCKED = HERE / "matanyone2_mocked.py"
 PLUGIN_SRC = HERE.parent.parent / "plugins" / "rushes-matanyone2" / "src"
-SWITCHES = ("MA2_MOCK_CUDA", "MA2_MOCK_NO_RUNTIME", "MA2_MOCK_NO_PERSON")
+SWITCHES = ("MA2_MOCK_CUDA", "MA2_MOCK_NO_RUNTIME", "MA2_MOCK_NO_PERSON", "MA2_MOCK_CHATTY")
 PREFIX = "RUSHES_ENGINE_MATANYONE2_"
 
 
@@ -90,6 +90,13 @@ def test_run_returns_typed_alpha_in_scratch(clip, tmp_path):
     frames = list(read_alpha(res.alpha))
     assert len(frames) == 10 and frames[0].shape == (54, 96)
     assert frames[0][27, 48] > 0.7 and frames[0][2, 2] == 0  # the (fake SAM 3) subject in the middle, none at the corner
+
+
+def test_model_output_on_stdout_never_breaks_the_protocol(clip, tmp_path, monkeypatch):
+    """Model libraries print (PyTorch's hub download did, on the first real run): stdout carries protocol lines only."""
+    monkeypatch.setenv("MA2_MOCK_CHATTY", "1")
+    res = engine().run(MatteReq(rush=clip, f0=0, f1=3, fps=30.0), _ectx(tmp_path))
+    assert isinstance(res, MatteRes) and res.frames == 3
 
 
 def test_user_seed_mask_is_used(clip, tmp_path):

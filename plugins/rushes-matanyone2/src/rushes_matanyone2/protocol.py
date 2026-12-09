@@ -16,6 +16,7 @@ downloads the weights from the upstream release, ``--version`` prints the versio
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -240,7 +241,17 @@ def main(argv: list[str] | None = None) -> int:
     if argv:
         print(__doc__)
         return 2
-    return serve(sys.stdin, sys.stdout)
+    return serve(sys.stdin, protocol_stdout())
+
+
+def protocol_stdout() -> TextIO:
+    """Keep stdout for protocol lines only: the real stdout moves to a private descriptor, and file descriptor 1
+    (``print`` in the model libraries, C extensions) goes to stderr, where Rushes keeps it for error messages."""
+    sys.stdout.flush()
+    fd = os.dup(1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    return os.fdopen(fd, "w", encoding="utf-8", buffering=1)
 
 
 if __name__ == "__main__":

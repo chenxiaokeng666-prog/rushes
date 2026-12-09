@@ -108,6 +108,25 @@ def _device(backend: str):  # noqa: ANN202
     return torch.device("cuda" if backend == "cuda" else "cpu")
 
 
+def load_network(device):  # noqa: ANN001, ANN201
+    """MatAnyone 2 with its checkpoint, as upstream's ``get_matanyone2_model`` builds it, except that the ResNet
+    encoders are not first initialised from ImageNet weights: upstream downloads those from the PyTorch hub on every
+    fresh machine (a network call during a run) only for the checkpoint to overwrite them."""
+    import torch  # noqa: PLC0415
+    from hydra import compose, initialize_config_module  # noqa: PLC0415
+    from matanyone2.model.matanyone2 import MatAnyone2  # noqa: PLC0415
+    from omegaconf import open_dict  # noqa: PLC0415
+
+    with initialize_config_module(version_base="1.3.2", config_module="matanyone2.config"):
+        cfg = compose(config_name="eval_matanyone_config")
+    with open_dict(cfg):
+        cfg["weights"] = str(weights_path())
+        cfg.model["pretrained_resnet"] = False
+    net = MatAnyone2(cfg, single_object=True).to(device).eval()
+    net.load_weights(torch.load(cfg.weights, map_location=device))
+    return net
+
+
 class MatAnyone2Matter:
     """MatAnyone 2 exactly as its own inference script runs it: the first frame repeated ``warmup`` times as
     first-frame predictions, the mask dilated then eroded by ``erode_dilate`` px, frames downscaled (area) when the
@@ -116,13 +135,12 @@ class MatAnyone2Matter:
     def __init__(self, backend: str, max_size: int, warmup: int, erode_dilate: int):
         import torch  # noqa: PLC0415
         from matanyone2.inference.inference_core import InferenceCore  # noqa: PLC0415
-        from matanyone2.utils.get_default_model import get_matanyone2_model  # noqa: PLC0415
 
         self.torch = torch
         self.device = _device(backend)
         if backend == "cpu":
             torch.use_deterministic_algorithms(True, warn_only=True)
-        net = get_matanyone2_model(str(weights_path()), self.device)
+        net = load_network(self.device)
         self.core = InferenceCore(net, cfg=net.cfg, device=self.device)
         self.max_size, self.warmup, self.erode_dilate = int(max_size), int(warmup), int(erode_dilate)
 

@@ -3,7 +3,8 @@
 Everything else is the plugin's real code: the protocol loop, manifest, parameters, ffmpeg decode and FFV1 alpha
 encode, error mapping, licence notice. Switches (environment, passed through ``env_allow``):
 ``MA2_MOCK_CUDA`` = ``ok`` (cuda probes fine) or ``fail`` (cuda probes fine, then raises a driver error at run time);
-``MA2_MOCK_NO_RUNTIME`` = 1 (torch missing); ``MA2_MOCK_NO_PERSON`` = 1 (the seeder finds nobody).
+``MA2_MOCK_NO_RUNTIME`` = 1 (torch missing); ``MA2_MOCK_NO_PERSON`` = 1 (the seeder finds nobody);
+``MA2_MOCK_CHATTY`` = 1 (the model prints to stdout, as PyTorch's hub download does).
 """
 
 import os
@@ -40,6 +41,9 @@ class FakeMatter:
         self.backend = backend
 
     def run(self, frames, seed):
+        if os.environ.get("MA2_MOCK_CHATTY"):
+            print("Downloading: https://example.invalid/resnet50.pth", flush=True)
+            os.write(1, b"a C library writes here too\n")
         for rgb in frames:
             if self.backend == "cuda" and os.environ.get("MA2_MOCK_CUDA") == "fail":
                 raise RuntimeError("CUDA error: no kernel image is available for execution on the device")
