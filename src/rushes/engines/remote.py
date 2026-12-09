@@ -759,8 +759,11 @@ class RemoteEngine:
     def run(self, req: Any, ctx: EngineCtx) -> Any:
         if not ctx.backend.startswith(PREFIX):
             return self.inner.run(req, ctx)
+        while_busy = getattr(self.client, "while_busy", None)  # a duck-typed client (bench tests) has no busy policy
+        if while_busy is None:
+            return self._run_remote(req, ctx, 0)
         try:
-            return self.client.while_busy(lambda w: self._run_remote(req, ctx, w), self.policy, self._on_wait)
+            return while_busy(lambda w: self._run_remote(req, ctx, w), self.policy, self._on_wait)
         except WorkerBusy as e:
             if self.policy.mode == "fail":
                 raise busy_failure(e) from e
@@ -786,7 +789,8 @@ class RemoteEngine:
             "params": ctx.params,
             "req": wire,
         }
-        r = self.client.run(msg, lambda s: ctx.log(f"remote: {s}"), wait_s=wait_s)
+        on_log = lambda s: ctx.log(f"remote: {s}")  # noqa: E731
+        r = self.client.run(msg, on_log, wait_s=wait_s) if wait_s > 0 else self.client.run(msg, on_log)
         job = str(r.get("job") or "")
         if not re.fullmatch(r"[0-9a-f]{8,64}", job):
             raise EngineError("protocol", "remote worker result without a valid job id")
