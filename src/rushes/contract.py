@@ -88,6 +88,9 @@ def emit(env: dict) -> int:
     return EXIT[err["kind"]] if err else EXIT["stage_failed"]
 
 
+STABLE = {"run", "status", "profile", "doctor", "publish"}
+
+
 def _command_info(p: argparse.ArgumentParser) -> dict:
     flags, positionals = [], []
     for a in p._actions:  # noqa: SLF001
@@ -101,9 +104,6 @@ def _command_info(p: argparse.ArgumentParser) -> dict:
         "flags": sorted(flags),
         "tier": "stable" if p.prog.split()[-1] in STABLE else "beta",
     }
-
-
-STABLE = {"run", "status", "profile", "doctor", "publish"}
 
 
 def contract() -> dict:

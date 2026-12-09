@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import traceback
 from pathlib import Path
 
 from . import __version__
@@ -221,7 +222,8 @@ def cmd_deps(args: argparse.Namespace) -> int:
         outdated = args.fail_outdated and any(r["status"] == "outdated" for r in rows)
         if args.json:
             if outdated:
-                emit(envelope("deps check", False, rows, warnings=["components are outdated"]))
+                names = [r["id"] for r in rows if r["status"] == "outdated"]
+                emit(envelope("deps check", True, rows, warnings=[f"outdated: {n}" for n in names]))
             else:
                 _out(args, rows, "")
         else:
@@ -244,7 +246,7 @@ def cmd_deps(args: argparse.Namespace) -> int:
                 to = r["latest"]
                 if not to:
                     raise RushesError(
-                        "internal", f"{cid}: no latest version found ({r.get('error', r['status'])})", fix="pass --to VERSION"
+                        "stage_failed", f"{cid}: no latest version found ({r.get('error', r['status'])})", fix="pass --to VERSION"
                     )
             old, new = deps.bump(cid, to)
             done.append({"id": cid, "from": old, "to": new})
@@ -315,8 +317,20 @@ def cmd_contract(args: argparse.Namespace) -> int:
     return 0
 
 
+class _Parser(argparse.ArgumentParser):
+    """Usage errors become a RushesError so --json callers get an envelope; human mode keeps argparse's output."""
+
+    json_mode = False
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        if _Parser.json_mode:
+            cmd = self.prog.removeprefix("rushes").strip() or "rushes"
+            raise RushesError("usage", message, fix=f"rushes {cmd} --help".replace("  ", " "))
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="rushes", description="Raw footage in, finished video out.")
+    ap = _Parser(prog="rushes", description="Raw footage in, finished video out.")
     ap.add_argument("--version", action="version", version=f"rushes {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -400,8 +414,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    _Parser.json_mode = "--json" in raw
+    args = None
     try:
+        args = build_parser().parse_args(raw)
         return int(args.fn(args) or 0)
     except ProfileError as e:
         err = RushesError(
@@ -411,8 +428,16 @@ def main(argv: list[str] | None = None) -> int:
         err = e
     except KeyboardInterrupt:
         return EXIT["interrupted"]
-    if getattr(args, "json", False):
-        return emit(envelope(_command(args), False, {}, err))
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc(file=sys.stderr)
+        err = RushesError("internal", str(e), fix="re-run without --json to see the traceback, or report a bug")
+    if _Parser.json_mode:
+        return emit(envelope(_command(args) if args else _argv_command(raw), False, {}, err))
     prefix = {"profile_invalid": "profile error: ", "publish_refused": "publish refused: "}.get(err.kind, "")
     print(prefix + err.message, file=sys.stderr)
     return EXIT[err.kind]
+
+
+def _argv_command(raw: list[str]) -> str:
+    words = [a for a in raw if not a.startswith("-")]
+    return words[0] if words else "rushes"

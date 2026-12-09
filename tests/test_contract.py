@@ -77,3 +77,68 @@ def test_logs_go_to_stderr_only(sample_take, tmp_path, capfd, monkeypatch):
     assert rc == 0
     assert json.loads(cap.out)["command"] == "run"
     assert "ingest" in cap.err
+
+
+def test_usage_errors_are_enveloped_under_json(capsys):
+    for argv in (["run", "--bogus", "--json"], ["--json"], ["profile", "nope", "--json"]):
+        rc = main(argv)
+        env = json.loads(capsys.readouterr().out)
+        assert rc == 2 and env["ok"] is False and env["error"]["kind"] == "usage" and env["error"]["fix"], argv
+
+
+def test_usage_errors_human_mode_unchanged(capsys):
+    with pytest.raises(SystemExit) as e:
+        main(["run", "--bogus"])
+    assert e.value.code == 2 and "error: " in capsys.readouterr().err
+
+
+def test_unexpected_exception_is_internal(monkeypatch, capsys):
+    def boom(args):
+        raise RuntimeError("kaput")
+
+    monkeypatch.setattr("rushes.cli.cmd_stages", boom)
+    rc = main(["stages", "--json"])
+    cap = capsys.readouterr()
+    env = json.loads(cap.out)
+    assert rc == 1 and env["error"]["kind"] == "internal" and "kaput" in env["error"]["message"] and "Traceback" in cap.err
+
+
+def test_publish_refused_is_exit_4_json(sample_take, tmp_path, monkeypatch, capsys):
+    from rushes.publish.youtube import PublishError
+
+    out = tmp_path / "o" / "out"
+    out.mkdir(parents=True)
+    (out / "qa.json").write_text('{"pass": true}')
+    (out / "meta.json").write_text('{"snippet": {}}')
+
+    def refuse(*a, **k):
+        raise PublishError("no")
+
+    monkeypatch.setattr("rushes.publish.youtube.build_body", refuse)
+    rc = main(["publish", str(sample_take), "--out", str(tmp_path / "o"), "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 4 and env["error"]["kind"] == "publish_refused"
+
+
+def test_doctor_without_ffmpeg_is_127(monkeypatch, capsys):
+    from rushes import hardware
+
+    real = hardware.detect
+
+    def no_ffmpeg(*a, **k):
+        caps = real(*a, **k)
+        caps["tools"] = dict(caps["tools"], ffmpeg=False)
+        return caps
+
+    monkeypatch.setattr("rushes.hardware.detect", no_ffmpeg)
+    rc = main(["doctor", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 127 and env["error"]["kind"] == "missing_tool"
+
+
+def test_deps_outdated_is_exit_3_with_warnings(monkeypatch, capsys):
+    rows = [{"id": "x", "status": "outdated", "pinned": "1", "latest": "2"}]
+    monkeypatch.setattr("rushes.deps.check", lambda *a, **k: rows)
+    rc = main(["deps", "check", "--fail-outdated", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 3 and env["ok"] is True and env["warnings"] == ["outdated: x"]

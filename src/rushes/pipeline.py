@@ -245,7 +245,11 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     except RushesError as e:  # StageFailed, EngineError, licence_blocked, ...
         ok, err, info = False, str(e), {"kind": e.as_dict()["kind"], "fix": e.fix}
     except Exception as e:  # noqa: BLE001
-        ok, err, info = False, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=6)}", {"kind": "internal", "fix": ""}
+        ok, err, info = (
+            False,
+            f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=6)}",
+            {"kind": "internal", "fix": "read the traceback in state.json, then report a bug"},
+        )
     finally:
         ctx.stage = None
     secs = round(time.time() - t, 1)
