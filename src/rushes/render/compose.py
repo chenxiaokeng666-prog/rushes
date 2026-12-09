@@ -3,7 +3,7 @@
 Every read conforms to CFR first (``media.cfr_filter``, exact rational rate, so a frame's PTS is its frame index) and
 cuts by frame index with ``trim=start_pts:end_pts``; input seeking (``-ss`` with ``-copyts``) only skips decoding and
 never moves a cut. Inside a window: base picture (mezzanine or source pieces, each through the picture filter plan),
-then the camera picture-in-picture, then the overlays bottom to top, each PTS-shifted so its own frame 0 lands on its
+then the camera picture-in-picture, then the redaction blurs (``redact``), then the overlays bottom to top, each PTS-shifted so its own frame 0 lands on its
 ``out0``, then captions (ASS, output time) last. Windows are lossless FFV1 parts; the joined picture is encoded once.
 """
 
@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .. import redact as redact_mod
 from ..hardware import EncoderChoice
 from ..media import Colour, audio_streams, cfr_filter, count_frames, fps_rational, output_colour, probe, video_stream
 from ..pipeline import StageFailed
@@ -50,6 +51,7 @@ class WindowSources:
     pip: dict | None = None
     fontsdir: str | None = None
     colour: Colour | None = None  # decided once per render; None: untagged default for the output height
+    redact: dict[str, dict] = field(default_factory=dict)  # id -> blur box (redact.as_windows), box in the output frame
 
     @property
     def col(self) -> Colour:
@@ -148,7 +150,10 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         cam = picture("cam", f"[in]scale={cw}:-2:flags=lanczos,setsar=1[out]")
         g.append(f"[{cur}][{cam}]overlay={x}:{y}:eof_action=pass[pip]")
         cur = "pip"
-    for k, oid in enumerate(w.overlays):
+    for k, oid in enumerate(i for i in w.overlays if i in S.redact):  # blur first: graphics and captions sit above it
+        g += redact_mod.blur_filters(cur, f"rb{k}", S.redact[oid]["box"], W, H, f"rd{k}")
+        cur = f"rb{k}"
+    for k, oid in enumerate(i for i in w.overlays if i not in S.redact):
         o = S.overlays[oid]
         clip = o.get("clip")
         if not clip or not Path(clip).exists():
