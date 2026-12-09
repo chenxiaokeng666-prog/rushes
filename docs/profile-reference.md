@@ -145,6 +145,9 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `deess` | boolean |  | ffmpeg deesser on the voice. |
 | `music` | string |  | Path to a music bed (licence recorded in the take's manifest); empty = none. |
 | `music_duck_db` | number | 0..40 | Music level under speech, in dB below the voice. |
+| `joins` | string | `crossfade`, `roomtone`, `fade` | How the kept pieces join: crossfade = equal-power crossfade over the pieces' own handles (room tone never drops at a cut); roomtone = the cut.fade_ms fades with the take's own room tone under them; fade = the v0.1 fades to silence. |
+| `crossfade_ms` | number | 2..100 | Length of the equal-power crossfade at each join (ms), audio.joins = crossfade. |
+| `duck_hold` | number | 0..10 | voice chain: pauses in the speech shorter than this (s) keep the music ducked, so the bed does not swell in every breath; 0 = release in every gap. |
 | `chain` | string | `voice`, `simple` | voice = the measured voice finish chain (pre-gain to -23 LUFS, high-pass, de-plosive, conditional denoise, expander, EQ, de-esser, leveler, peak catcher, gain solve with a true-peak limiter; dynamics gates); simple = the v0.1 ffmpeg chain (high-pass, denoise, deess, compress, loudnorm). |
 | `eq` | array |  | voice chain: static EQ bells as [Hz, Q, gain dB], e.g. [[250, 1.0, -2.0]] for a 2 dB cut at 250 Hz. Flat by default: measure the take's band balance first (the bands in work/audio.json) before adding any. |
 | `deplosive` | boolean |  | voice chain: dip the band under 150 Hz when it bursts 6 dB over its own 95th percentile (p/b pops); vowels, whose fundamental lives in that band too, are not touched. |

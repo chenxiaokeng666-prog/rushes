@@ -240,7 +240,7 @@ def test_simple_chain_unchanged(ctx_factory, monkeypatch):
     from rushes.pipeline import load_stages, run_stage
 
     x, words = speechlike(6.0, seed=1, room_db=-75.0)
-    ctx = _stage_ctx(ctx_factory, x, words, **{"audio.chain": "simple"})
+    ctx = _stage_ctx(ctx_factory, x, words, **{"audio.chain": "simple", "audio.joins": "fade"})  # the v0.1 splice too
     calls: list[list] = []
     real = stage_mod.run
 

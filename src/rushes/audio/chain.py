@@ -94,6 +94,37 @@ def pause_floor(x: np.ndarray, sr: int, words: Words | None) -> float:
     return float(np.percentile(20 * np.log10(rms[pm]), 10))
 
 
+def room_tone(
+    x: np.ndarray, sr: int, words: Words | None, seconds: float, frame_ms: int = 50, quiet_pct: float = 30.0
+) -> np.ndarray:
+    """``seconds`` of the take's own room tone: its quietest pause frames (``frame_ms``, at least 120 ms from any word;
+    the quietest live frames of the take without words), at or under the ``quiet_pct`` percentile of the pause level,
+    joined in time order by 50 % sine-window overlap-add (constant power for noise, no hole between grains) and looped.
+
+    A seam of its own: the audio stage fills joins with it (``audio.joins = "roomtone"``); an ambience bed can use it."""
+    x = x.mean(1) if x.ndim > 1 else x
+    out_n = max(0, round(seconds * sr))
+    fr, n = frames(x, sr, frame_ms)
+    if out_n == 0 or len(fr) == 0:
+        return np.zeros(out_n, np.float32)
+    rms = np.sqrt((fr.astype(np.float64) ** 2).mean(1)) + 1e-12
+    live = rms > 1e-5
+    pm = (pause_mask(len(rms), n, sr, words) if words else np.ones(len(rms), bool)) & live
+    if pm.sum() < 4:  # too few pauses: the quietest live frames instead
+        pm = live
+    if not pm.any():
+        return np.zeros(out_n, np.float32)
+    pick = pm & (rms <= np.percentile(rms[pm], quiet_pct if words else 10.0) + 1e-12)
+    idx = np.flatnonzero(pick)
+    hop = n // 2
+    w = np.sin(np.pi * (np.arange(n) + 0.5) / n).astype(np.float32)  # sine window: w^2 sums to 1 at 50 % overlap
+    grains = -(-(out_n + n) // hop) + 1
+    y = np.zeros(grains * hop + n, np.float32)
+    for g in range(grains):
+        y[g * hop : g * hop + n] += fr[idx[g % len(idx)]] * w
+    return y[hop : hop + out_n].astype(np.float32)  # skip the first half-grain (its fade-in)
+
+
 # ---- voice bus stages -------------------------------------------------------------------------------------------------
 
 

@@ -207,6 +207,24 @@ SPEC: dict[str, dict[str, tuple]] = {
         "deess": (B, "ffmpeg deesser on the voice.", {}),
         "music": (S, "Path to a music bed (licence recorded in the take's manifest); empty = none.", {}),
         "music_duck_db": (F, "Music level under speech, in dB below the voice.", {"minimum": 0, "maximum": 40}),
+        "joins": (
+            S,
+            "How the kept pieces join: crossfade = equal-power crossfade over the pieces' own handles (room tone never "
+            "drops at a cut); roomtone = the cut.fade_ms fades with the take's own room tone under them; fade = the "
+            "v0.1 fades to silence.",
+            {"enum": ["crossfade", "roomtone", "fade"]},
+        ),
+        "crossfade_ms": (
+            F,
+            "Length of the equal-power crossfade at each join (ms), audio.joins = crossfade.",
+            {"minimum": 2, "maximum": 100},
+        ),
+        "duck_hold": (
+            F,
+            "voice chain: pauses in the speech shorter than this (s) keep the music ducked, so the bed does not swell in "
+            "every breath; 0 = release in every gap.",
+            {"minimum": 0, "maximum": 10},
+        ),
         "chain": (
             S,
             "voice = the measured voice finish chain (pre-gain to -23 LUFS, high-pass, de-plosive, conditional denoise, "

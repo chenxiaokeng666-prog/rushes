@@ -124,6 +124,9 @@ deesser = true
 duck_db = 12.0
 duck_attack = 0.05
 duck_release = 0.5
+duck_hold = 1.2
+joins = "crossfade"
+crossfade_ms = 10.0
 
 [matte]
 enabled = false

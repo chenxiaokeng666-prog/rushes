@@ -514,6 +514,27 @@
      "minimum": 0,
      "maximum": 40
     },
+    "joins": {
+     "type": "string",
+     "description": "How the kept pieces join: crossfade = equal-power crossfade over the pieces' own handles (room tone never drops at a cut); roomtone = the cut.fade_ms fades with the take's own room tone under them; fade = the v0.1 fades to silence.",
+     "enum": [
+      "crossfade",
+      "roomtone",
+      "fade"
+     ]
+    },
+    "crossfade_ms": {
+     "type": "number",
+     "description": "Length of the equal-power crossfade at each join (ms), audio.joins = crossfade.",
+     "minimum": 2,
+     "maximum": 100
+    },
+    "duck_hold": {
+     "type": "number",
+     "description": "voice chain: pauses in the speech shorter than this (s) keep the music ducked, so the bed does not swell in every breath; 0 = release in every gap.",
+     "minimum": 0,
+     "maximum": 10
+    },
     "chain": {
      "type": "string",
      "description": "voice = the measured voice finish chain (pre-gain to -23 LUFS, high-pass, de-plosive, conditional denoise, expander, EQ, de-esser, leveler, peak catcher, gain solve with a true-peak limiter; dynamics gates); simple = the v0.1 ffmpeg chain (high-pass, denoise, deess, compress, loudnorm).",
