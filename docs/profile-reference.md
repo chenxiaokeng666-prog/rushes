@@ -193,6 +193,22 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `min_gap` | number | 0.. | Seconds at least between two link cards (a mention too soon waits for the next one). |
 | `hold` | number | 0.5..60 | Seconds a card stays, clamped to its template's hold window. |
 
+## [camoverlay]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | Place the camera over the screen in a bottom corner that keeps clear of the action (screen formats); registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on. |
+| `style` | string | `rounded`, `circle`, `cutout` | camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte stage, falls back to rounded per sentence group without one). |
+| `size` | number | 0.05..0.6 | camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across). |
+| `margin` | number | 0..0.2 | camoverlay: gap to the frame edges as a share of the frame width. |
+| `face_share` | number | 0.1..0.9 | camoverlay: face height as a share of the rounded frame's height (the framing is relative to the face). |
+| `busy` | number | 0.. | camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the overlay counts as busy. |
+| `calm_ratio` | number | 0..1 | camoverlay: the overlay moves only when the other corner scores below this share of its own. |
+| `min_dwell` | number | 0.. | camoverlay: seconds the overlay stays in a corner before it may move (moves happen only between sentence groups). |
+| `hide_busy` | number | 0.. | camoverlay: when both corners score above this, the overlay ducks out for that sentence group. |
+| `morph_s` | number | 0..2 | camoverlay: seconds of the eased pop in and out. |
+| `shadow` | boolean |  | camoverlay: soft two-layer drop shadow under the overlay. |
+
 ## [captions]
 
 | Key | Type | Allowed | What it does |

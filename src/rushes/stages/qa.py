@@ -26,6 +26,7 @@ from ..pipeline import MEZZ_DIR, Ctx, StageFailed, stage
 from ..timeline import from_dicts, output_fps
 from ..util import log, run
 from .bokeh import bokeh_gates
+from .camoverlay import notices as camoverlay_notices
 from .matte import matte_gates
 from .skin import skin_gates
 
@@ -73,7 +74,7 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     ],
     inputs=[
         *("out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"),
-        *("work/matte.json", "work/skin.json", "work/bokeh.json", "work/audio.json"),
+        *("work/matte.json", "work/skin.json", "work/bokeh.json", "work/audio.json", "work/camoverlay.json"),
     ],
     outputs=["out/qa.json"],
     tool="ffmpeg",
@@ -181,12 +182,19 @@ def qa(ctx: Ctx) -> None:
         bg, binfo = bokeh_gates(read_artifact(ctx.w("bokeh.json"), "bokeh"))
         g.update(bg)
         info.update(binfo)
+    notes: list[str] = []  # reported, never a failure
+    if ctx.w("camoverlay.json").exists():
+        notes += camoverlay_notices(read_artifact(ctx.w("camoverlay.json"), "camoverlay"))
+    for n in notes:
+        log(f"qa: notice: {n}")
     warn_only = set(Q.get("warn_only") or [])
     failed = [k for k, ok in g.items() if not ok and k not in warn_only]
     warned = [k for k, ok in g.items() if not ok and k in warn_only]
     if Q["contact_sheet"]:
         contact_sheet(str(F), str(ctx.o("contact.jpg")), dur)
     res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": str(F)}
+    if notes:
+        res["notices"] = notes
     write_artifact(ctx.o("qa.json"), "qa", res)
     if not failed and not ctx.p("render.keep_mezzanine", False):  # ADR 0006: the mezzanine goes once the master passed
         for d in (MEZZ_DIR, "render"):
