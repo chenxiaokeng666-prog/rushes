@@ -21,7 +21,8 @@
   const cur = $derived(r.current ? r.stages[r.current] : null);
   const focus = $derived(selected ? r.stages[selected] : cur);
   const eta = $derived(runEta(r, s.lastSecs));
-  const overall = $derived(r.order.length ? (r.doneCount + (cur?.fraction ?? 0)) / r.order.length : null);
+  // Null (indeterminate) only while a run is starting; idle with no run is an empty ring.
+  const overall = $derived(r.order.length ? (r.doneCount + (cur?.fraction ?? 0)) / r.order.length : r.run && !r.ended ? null : 0);
   const gatesBad = $derived(r.gates.filter((g) => !g.ok && !g.warn_only).length);
   const gatesWarn = $derived(r.gates.filter((g) => !g.ok && g.warn_only).length);
   const devices = $derived(
@@ -87,6 +88,8 @@
   <div class="run">
     {#if r.order.length}
       <Stepper run={r} {selected} onselect={(n) => (selected = selected === n ? null : n)} />
+    {:else if s.conn === 'live'}
+      <div class="panel norun">No run yet for this profile: the pipeline's stages appear here as soon as it starts.</div>
     {:else}
       <div class="panel skeleton" style="height:76px"></div>
     {/if}
@@ -243,4 +246,5 @@
   .seg.failed { background: var(--c-bad); }
   .seg.running::after { content: ''; position: absolute; inset: 0 auto 0 0; width: calc(var(--f) * 100%); background: var(--c); transition: width var(--m-slow) var(--m-ease); }
   .seg.running { box-shadow: inset 0 0 0 1px var(--c); }
+  .norun { min-height: 76px; display: flex; align-items: center; padding: 0 20px; color: var(--c-muted); font-size: var(--fs-sm); }
 </style>
