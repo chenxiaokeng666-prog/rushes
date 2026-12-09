@@ -142,7 +142,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         "min_piece": (F, "No kept piece shorter than this (s); shorter ones merge into a neighbour.", {"minimum": 0}),
         "fade_ms": (I, "Audio fade at every cut, in ms (avoids clicks).", {"minimum": 0, "maximum": 500}),
         "silence_db": (F, "silence/auto-editor engines: level (dBFS) below which audio counts as silence.", {"maximum": 0}),
-        "max_cuts_per_min": (F, "Warn when there are more jump cuts per minute than this.", {"minimum": 0}),
+        "max_cuts_per_min": (F, "Warn when there are more jump cuts per minute than this.", {"minimum": 0, "maximum": 600}),
     },
     "scan": {
         "enabled": (B, "Scan the kept transcript for secrets and personal data before any picture work.", {}),
@@ -389,9 +389,9 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "busy": (
             F,
-            "camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the "
+            "camoverlay: corner score (edge density + 4 x frame difference, 0..5) above which the corner under the "
             "overlay counts as busy.",
-            {"minimum": 0},
+            {"minimum": 0, "maximum": 5},
         ),
         "calm_ratio": (
             F,
@@ -453,9 +453,9 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "render": {
-        "width": (I, "Master width in pixels.", {"minimum": 16}),
-        "height": (I, "Master height in pixels.", {"minimum": 16}),
-        "fps": (F, "Master frame rate; 0 = keep the source rate.", {"minimum": 0}),
+        "width": (I, "Master width in pixels.", {"minimum": 16, "maximum": 7680}),
+        "height": (I, "Master height in pixels.", {"minimum": 16, "maximum": 4320}),
+        "fps": (F, "Master frame rate; 0 = keep the source rate.", {"minimum": 0, "maximum": 240}),
         "audio_bitrate": (S, "AAC bitrate of the master.", {}),
         "intro": (S, "Path to an intro clip joined before the edit (empty = none).", {}),
         "outro": (S, "Path to an outro clip joined after the edit (empty = none).", {}),

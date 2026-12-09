@@ -31,12 +31,55 @@ class ProfileError(Exception):
     pass
 
 
+SEARCH_KINDS = ("extra", "env", "cwd", "user", "builtin")
+
+
+def _search_kinds() -> set[str]:
+    """RUSHES_PROFILE_SEARCH (comma-separated kinds) narrows the search path; agent tool children set builtin,user."""
+    v = os.environ.get("RUSHES_PROFILE_SEARCH", "")
+    return {k.strip() for k in v.split(",") if k.strip()} if v else set(SEARCH_KINDS)
+
+
 def search_path(extra: list[str] | None = None) -> list[Path]:
-    dirs: list[Path] = [Path(p) for p in (extra or [])]
-    env = os.environ.get("RUSHES_PROFILE_PATH", "")
-    dirs += [Path(p).expanduser() for p in env.split(os.pathsep) if p]
-    dirs += [Path.cwd() / "profiles", Path.home() / ".config" / "rushes" / "profiles", BUILTIN]
+    kinds = _search_kinds()
+    dirs: list[Path] = [Path(p) for p in (extra or [])] if "extra" in kinds else []
+    if "env" in kinds:
+        env = os.environ.get("RUSHES_PROFILE_PATH", "")
+        dirs += [Path(p).expanduser() for p in env.split(os.pathsep) if p]
+    if "cwd" in kinds:
+        dirs.append(Path.cwd() / "profiles")
+    if "user" in kinds:
+        dirs.append(Path.home() / ".config" / "rushes" / "profiles")
+    if "builtin" in kinds:
+        dirs.append(BUILTIN)
     return [d for d in dirs if d.is_dir()]
+
+
+# Keys a profile layer that is not built in may not set during an agent session (RUSHES_AGENT_GUARD=1): the ones that
+# send data off the machine or name a credential. Other user keys (brand, ingest globs, intro, music ...) only read
+# local files into the video and stay allowed, so the user's own profiles keep working.
+AGENT_GUARDED_SECTIONS = ("llm", "publish")
+AGENT_GUARDED_KEYS = ("hardware.remote", "hardware.remote_families")
+
+
+def _agent_guard(layers: list[Path]) -> None:
+    if os.environ.get("RUSHES_AGENT_GUARD") != "1":
+        return
+    for f in layers:
+        if f.resolve().is_relative_to(BUILTIN.resolve()):
+            continue
+        flat: dict[str, Any] = {}
+        _layer(flat, {}, _read(f), str(f))
+        bad = sorted(
+            k
+            for k in flat
+            if k.split(".", 1)[0] in AGENT_GUARDED_SECTIONS or k in AGENT_GUARDED_KEYS or k.rsplit(".", 1)[-1].endswith("_env")
+        )
+        if bad:
+            raise ProfileError(
+                f"agent session: profile layer {f} sets {', '.join(bad)}; agent sessions refuse network and credential "
+                "keys from profiles that are not built in (run it yourself without the agent)"
+            )
 
 
 def find(name: str, extra: list[str] | None = None, sub: str = "") -> Path:
@@ -159,6 +202,7 @@ def load(
             p = (BUILTIN / "base.toml").resolve()
         else:
             p = None
+    _agent_guard(chain)
     flat: dict[str, Any] = {}
     source: dict[str, str] = {}
     brand_file: Path | None = None
@@ -178,6 +222,7 @@ def load(
             source[f"brand_values.{k}"] = str(brand_file)
     if hardware:
         hp = find(hardware, extra, sub="hardware")
+        _agent_guard([hp])
         _layer(flat, source, {k: v for k, v in _read(hp).items() if k not in ("name", "description")}, str(hp))
     for o in overrides or []:
         if "=" not in o:

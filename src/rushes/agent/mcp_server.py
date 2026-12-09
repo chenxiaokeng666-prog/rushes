@@ -78,9 +78,12 @@ def serve(root: Path | None = None) -> None:
     anyio, _, _, stdio_server = _sdk()
     server = build_server(root)
 
-    def on_term(signum: int, frame: Any) -> None:
-        procs.stop_all()
-        os._exit(128 + signum)
+    def shut_down(code: int) -> None:
+        procs.stop_all()  # SERVER_GRACE_S: inside the agent adapter's grace before it SIGKILLs our group
+        os._exit(code)
+
+    def on_term(signum: int, frame: Any) -> None:  # no work in the handler: hand it to a thread
+        threading.Thread(target=shut_down, args=(128 + signum,), daemon=True).start()
 
     signal.signal(signal.SIGTERM, on_term)
 

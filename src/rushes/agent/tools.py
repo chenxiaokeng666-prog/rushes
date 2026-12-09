@@ -14,9 +14,11 @@ result) and so must be treated as untrusted:
   ``llm.*`` (an endpoint plus ``api_key_env`` would send a credential anywhere), ``hardware.*``, ``publish.*``,
   ``plugins.*``, safety gates (``scan.*``, ``qa.*``, ``lint.*``, ``stages.skip``) or any key whose value is a path,
   URL, glob, template name, raw ffmpeg argument or environment variable name.
-- Every path argument is resolved (symlinks too) and must lie under the session root (the folder the session runs
-  in); ``..`` escapes and absolute paths elsewhere are refused. A profile or hardware preset is a bare name on the
-  normal profile search path or a ``.toml`` file under the root.
+- ``take`` and ``out`` are resolved (symlinks too) and must lie under the session root (``rushes mcp --root``);
+  ``..`` escapes and absolute paths elsewhere are refused. A profile or hardware preset is a bare name only, and the
+  child (``rushes.agent.child``) searches only the built-in and the user's config profile folders, with a guard that
+  refuses network and credential keys from any profile layer that is not built in. No ``profile_path`` argument.
+- ``set`` values must be finite (no nan or inf).
 - Each child runs in its own process group with a timeout (``RUSHES_AGENT_TOOL_TIMEOUT`` seconds, default 7200);
   on timeout or cancel the group gets SIGTERM, then SIGKILL after a grace period (``procs``).
 """
@@ -24,10 +26,12 @@ result) and so must be treated as untrusted:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -49,7 +53,6 @@ AGENT_SET_KEYS: frozenset[str] = frozenset(
         "retakes.enabled",
         "retakes.min_shared_words",
         "retakes.filler_words",
-        "retakes.editor_phrases",
         "retakes.cut_fragments",
         # chapters
         "plan.chapters",
@@ -152,7 +155,7 @@ AGENT_SET_KEYS: frozenset[str] = frozenset(
         "shorts.fit",
     }
 )
-_BARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")  # a profile or preset name on the search path (no / or .)
+_BARE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")  # fullmatch: a profile or preset name (no /, no ., no newline)
 
 _PATH = {"type": "string", "minLength": 1, "pattern": "^[^-]"}  # never an option in disguise
 _SETS = {"type": "array", "items": {"type": "string", "pattern": "^[^=-][^=]*=.*$"}, "description": "KEY=VALUE overrides"}
@@ -171,7 +174,6 @@ def _take_props() -> dict[str, dict]:
         "out": {**_PATH, "description": "run folder (default <take>/_rushes/<profile>)"},
         "hardware": {**_PATH, "description": "hardware preset to overlay (cpu, nvidia, amd, intel, apple)"},
         "set": _SETS,
-        "profile_path": {"type": "array", "items": _PATH, "description": "extra profile directories"},
     }
 
 
@@ -180,7 +182,6 @@ def _profile_argv(a: dict) -> list[str]:
     for k, flag in (("profile", "--profile"), ("hardware", "--hardware"), ("out", "--out")):
         if k in a:
             out += [flag, a[k]]
-    out += [f"--profile-path={p}" for p in a.get("profile_path", [])]
     out += [f"--set={s}" for s in a.get("set", [])]
     return out
 
@@ -219,7 +220,6 @@ def _profile_cmd(action: str) -> Callable[[dict], list[str]]:
         argv = ["profile", action, a.get("name", "talking-head")]
         if "hardware" in a:
             argv += ["--hardware", a["hardware"]]
-        argv += [f"--profile-path={p}" for p in a.get("profile_path", [])]
         return argv + [f"--set={s}" for s in a.get("set", [])]
 
     return f
@@ -229,7 +229,7 @@ def _profile_props() -> dict[str, dict]:
     p = _take_props()
     return {
         "name": {**_PATH, "description": "profile name or path (default talking-head)"},
-        **{k: p[k] for k in ("hardware", "set", "profile_path")},
+        **{k: p[k] for k in ("hardware", "set")},
     }
 
 
@@ -318,8 +318,23 @@ def _inside(value: str, root: Path, what: str) -> str:
     return str(p)
 
 
-def _name_or_inside(value: str, root: Path, what: str) -> str:
-    return value if _BARE_NAME.match(value) else _inside(value, root, what)
+def _bare_name(value: str, what: str) -> str:
+    if not _BARE_NAME.fullmatch(value):
+        raise _refuse(
+            f"{what} {value!r} must be a bare profile name (letters, digits, - and _)",
+            fix="agent tools take built-in or user-config profiles by name; a profile file is the user's to pass on the CLI",
+        )
+    return value
+
+
+def _finite(v: object) -> bool:
+    if isinstance(v, float):
+        return math.isfinite(v)
+    if isinstance(v, list):
+        return all(_finite(x) for x in v)
+    if isinstance(v, dict):
+        return all(_finite(x) for x in v.values())
+    return True
 
 
 def _check_set(items: list[str]) -> None:
@@ -331,6 +346,12 @@ def _check_set(items: list[str]) -> None:
                 fix="agents may set only creative and quality keys (rushes.agent.tools.AGENT_SET_KEYS); "
                 "other keys belong in a profile the user writes",
             )
+        try:  # parsed the way the profile loader parses it
+            value = tomllib.loads(f"v = {item.split('=', 1)[1]}")["v"]
+        except tomllib.TOMLDecodeError:
+            continue  # a plain string
+        if not _finite(value):
+            raise _refuse(f"set {key!r}: values must be finite numbers (no nan or inf)", fix=f"set {key} to a real number")
 
 
 def confine(args: dict, root: Path) -> dict:
@@ -341,9 +362,7 @@ def confine(args: dict, root: Path) -> dict:
             a[k] = _inside(a[k], root, k)
     for k in ("profile", "name", "hardware"):
         if k in a:
-            a[k] = _name_or_inside(a[k], root, k)
-    if "profile_path" in a:
-        a["profile_path"] = [_inside(d, root, "profile_path") for d in a["profile_path"]]
+            a[k] = _bare_name(a[k], k)
     _check_set(a.get("set", []))
     return a
 
@@ -385,7 +404,8 @@ def call_tool(
     timeout: float | None = None,
     on_start: Callable[[subprocess.Popen], None] | None = None,
 ) -> dict:
-    """Run one tool call as `python -m rushes <argv>` in ``root`` and return its envelope (an error envelope on a bad
+    """Run one tool call as `rushes <argv>` (through ``rushes.agent.child``: the same ``cli.main`` with the agent
+    session's profile search and guard) in ``root`` and return its envelope (an error envelope on a bad
     call, a timeout or a child that printed no envelope). Nothing starts unless the call passes ``argv_for``."""
     root = (root or Path.cwd()).resolve()
     try:
@@ -393,9 +413,8 @@ def call_tool(
     except RushesError as e:
         return envelope(tool, False, {}, e)
     limit = timeout if timeout is not None else tool_timeout()
-    p = procs.popen(
-        [sys.executable, "-m", "rushes", *argv], cwd=root, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True
-    )
+    child = [sys.executable, "-m", "rushes.agent.child", "--parent", str(os.getpid()), *argv]
+    p = procs.popen(child, cwd=root, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
     try:
         if on_start:
             on_start(p)

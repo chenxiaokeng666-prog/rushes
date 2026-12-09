@@ -104,7 +104,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `min_piece` | number | 0.. | No kept piece shorter than this (s); shorter ones merge into a neighbour. |
 | `fade_ms` | integer | 0..500 | Audio fade at every cut, in ms (avoids clicks). |
 | `silence_db` | number | ..0 | silence/auto-editor engines: level (dBFS) below which audio counts as silence. |
-| `max_cuts_per_min` | number | 0.. | Warn when there are more jump cuts per minute than this. |
+| `max_cuts_per_min` | number | 0..600 | Warn when there are more jump cuts per minute than this. |
 
 ## [scan]
 
@@ -202,7 +202,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `size` | number | 0.05..0.6 | camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across). |
 | `margin` | number | 0..0.2 | camoverlay: gap to the frame edges as a share of the frame width. |
 | `face_share` | number | 0.1..0.9 | camoverlay: face height as a share of the rounded frame's height (the framing is relative to the face). |
-| `busy` | number | 0.. | camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the overlay counts as busy. |
+| `busy` | number | 0..5 | camoverlay: corner score (edge density + 4 x frame difference, 0..5) above which the corner under the overlay counts as busy. |
 | `calm_ratio` | number | 0..1 | camoverlay: the overlay moves only when the other corner scores below this share of its own. |
 | `min_dwell` | number | 0.. | camoverlay: seconds the overlay stays in a corner before it may move (moves happen only between sentence groups). |
 | `hide_busy` | number | 0.. | camoverlay: when both corners score above this, the overlay ducks out for that sentence group. |
@@ -232,9 +232,9 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `width` | integer | 16.. | Master width in pixels. |
-| `height` | integer | 16.. | Master height in pixels. |
-| `fps` | number | 0.. | Master frame rate; 0 = keep the source rate. |
+| `width` | integer | 16..7680 | Master width in pixels. |
+| `height` | integer | 16..4320 | Master height in pixels. |
+| `fps` | number | 0..240 | Master frame rate; 0 = keep the source rate. |
 | `audio_bitrate` | string |  | AAC bitrate of the master. |
 | `intro` | string |  | Path to an intro clip joined before the edit (empty = none). |
 | `outro` | string |  | Path to an outro clip joined after the edit (empty = none). |

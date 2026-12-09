@@ -343,7 +343,8 @@
     "max_cuts_per_min": {
      "type": "number",
      "description": "Warn when there are more jump cuts per minute than this.",
-     "minimum": 0
+     "minimum": 0,
+     "maximum": 600
     }
    }
   },
@@ -803,8 +804,9 @@
     },
     "busy": {
      "type": "number",
-     "description": "camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the overlay counts as busy.",
-     "minimum": 0
+     "description": "camoverlay: corner score (edge density + 4 x frame difference, 0..5) above which the corner under the overlay counts as busy.",
+     "minimum": 0,
+     "maximum": 5
     },
     "calm_ratio": {
      "type": "number",
@@ -931,17 +933,20 @@
     "width": {
      "type": "integer",
      "description": "Master width in pixels.",
-     "minimum": 16
+     "minimum": 16,
+     "maximum": 7680
     },
     "height": {
      "type": "integer",
      "description": "Master height in pixels.",
-     "minimum": 16
+     "minimum": 16,
+     "maximum": 4320
     },
     "fps": {
      "type": "number",
      "description": "Master frame rate; 0 = keep the source rate.",
-     "minimum": 0
+     "minimum": 0,
+     "maximum": 240
     },
     "audio_bitrate": {
      "type": "string",

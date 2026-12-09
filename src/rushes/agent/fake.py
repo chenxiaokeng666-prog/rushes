@@ -67,7 +67,10 @@ class FakeAgent:
 
         cmd = self.server_command or session.mcp_command or [sys.executable, "-m", "rushes", "mcp", "--root", str(session.cwd)]
         try:
-            error = anyio.run(self._play, cmd, Path(session.cwd), emit)
+            error = anyio.run(self._play_within, session.timeout_s, cmd, Path(session.cwd), emit)
+        except TimeoutError:
+            error = f"the session did not finish within {session.timeout_s:g} s and was stopped"
+            emit(AgentEvent("error", {"message": error}))
         except Exception as e:  # noqa: BLE001  (a broken server or pipe is the session's failure, reported, not raised)
             error = f"MCP session failed: {e}"
             emit(AgentEvent("error", {"message": error}))
@@ -79,6 +82,12 @@ class FakeAgent:
             )
         )
         return AgentResult(ok=error is None, text=f"{len(calls)} tool call(s)", tool_calls=calls, events=events, error=error)
+
+    async def _play_within(self, timeout_s: float, *args: Any) -> str | None:
+        import anyio  # noqa: PLC0415
+
+        with anyio.fail_after(timeout_s):
+            return await self._play(*args)
 
     async def _play(self, cmd: list[str], cwd: Path, emit: Callable[[AgentEvent], None]) -> str | None:
         from mcp import ClientSession  # noqa: PLC0415

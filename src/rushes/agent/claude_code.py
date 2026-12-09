@@ -12,6 +12,9 @@ What still runs: the user's own user-level settings, including their hooks and u
 any `claude` session the user starts. So the model has no built-in tools, but it is not a sandbox: user-level hooks
 act with the user's rights.
 
+The agent runs in a fresh, empty temporary folder (removed afterwards), not in the take, so no CLAUDE.md or
+``.claude/`` folder from the take loads as project context; the take is given to ``rushes mcp --root``.
+
 The child starts in its own process group with the session's environment unchanged, and does its own login; this
 module never looks at the environment. Past ``session.timeout_s`` (or on an error or Ctrl-C) the group is stopped:
 SIGTERM, then SIGKILL after a grace period.
@@ -23,8 +26,10 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Iterable, Iterator
+from pathlib import Path
 from typing import Any, Callable
 
 from ..contract import RushesError
@@ -125,8 +130,17 @@ class ClaudeCode:
                 self.unavailable() or "",
                 fix="install Claude Code and log in with `claude` once; Rushes never handles the login",
             )
+        # a fresh empty working folder outside the take: nothing in the take (CLAUDE.md, .claude/) loads as project
+        # context; the take reaches the tools only through `rushes mcp --root`
+        workdir = Path(tempfile.mkdtemp(prefix="rushes-agent-"))
+        try:
+            return self._run(session, exe, workdir, on_event)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def _run(self, session: AgentSession, exe: str, workdir: Path, on_event: Callable[[AgentEvent], None] | None) -> AgentResult:
         events: list[AgentEvent] = []
-        p = procs.popen(build_argv(session, exe), cwd=session.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        p = procs.popen(build_argv(session, exe), cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         assert p.stdin is not None and p.stdout is not None
         expired = threading.Event()
 
