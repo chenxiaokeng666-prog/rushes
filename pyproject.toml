@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rushes"
-version = "0.1.0"
+version = "0.2.0"
 description = "Raw footage in, finished video out: a deterministic-first, profile-driven video pipeline for any kind of video, driven by a CLI or an AI agent."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -44,13 +44,16 @@ audio = ["ffmpeg-normalize>=1.30", "pyloudnorm>=0.1.1"]  # MIT, MIT
 matte = ["onnxruntime>=1.18", "mediapipe>=0.10.14"]  # MIT, Apache-2.0 (BiRefNet ONNX on onnxruntime; never rembg)
 ocr = ["rapidocr>=3.0", "onnxruntime>=1.18"]        # Apache-2.0, MIT
 face = ["onnxruntime>=1.18", "mediapipe>=0.10.14"]  # MIT, Apache-2.0 (YuNet runs on onnxruntime; no OpenCV needed)
+# graphics: the thumbnail and card scorecard's feed-size OCR. HyperFrames itself is a pinned Node program, installed by
+# `rushes tools install hyperframes` (Node >= 22.19), never a Python dependency.
+graphics = ["rapidocr>=3.0", "onnxruntime>=1.18"]  # Apache-2.0, MIT
 publish = ["google-api-python-client>=2.100", "google-auth-oauthlib>=1.2"]  # Apache-2.0
 llm-anthropic = ["anthropic>=0.40"]                 # MIT
 cuda = ["faster-whisper>=1.1", "onnxruntime-gpu>=1.18"]   # NVIDIA: CTranslate2 CUDA + ONNX Runtime CUDA EP
 rocm = ["onnxruntime-rocm>=1.18; platform_system == 'Linux'"]  # AMD ROCm EP (wheels from AMD's index; see docs/hardware.md)
 directml = ["onnxruntime-directml>=1.18; platform_system == 'Windows'"]
 apple = ["onnxruntime>=1.18"]                        # CoreML EP ships in the default macOS wheel
-all = ["rushes[asr,cut,audio,ocr,publish]"]
+all = ["rushes[asr,cut,audio,ocr,matte,face,graphics,publish]"]
 
 [project.scripts]
 rushes = "rushes.cli:main"

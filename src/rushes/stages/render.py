@@ -72,6 +72,7 @@ def _gate_fail(ctx: Ctx, gate: str, message: str, fix: str) -> None:
     """A render gate failed: the master on disk is not publishable. qa.json says so (publish refuses), then fail."""
     res = {"pass": False, "gates": {gate: False}, "failed": [gate], "warned": [], "info": {gate: message}}
     write_artifact(ctx.o("qa.json"), "qa", res | {"file": str(ctx.o("master.mp4"))})
+    ctx.events.gate(gate, False)
     raise StageFailed(message, kind="gate_failed", fix=fix)
 
 
@@ -170,6 +171,8 @@ def window_path(
         dst = rd / f"window_{i:04d}.mkv"
         compose_window(w, sources, ass, enc, dst)
         parts.append((dst, w.frames))
+        done = sum(n for _, n in parts)  # windows are most of the work; the delivery encode is the last fifth
+        ctx.events.progress(fraction=0.8 * done / max(1, edit_frames), piece=i, pieces=len(windows), frames=done)
     audio_segments: list[tuple[Path | None, int]] = [(ctx.w("mix.wav"), edit_frames)]
     bumper_frames = intro_frames = 0
     for role, clip in _bumpers(ctx):  # intro/outro: lossless parts at the head/tail, audio joined as PCM
@@ -211,6 +214,7 @@ def window_path(
             log(f"render: {choice.encoder} failed; " + ("falling back to CPU" if choice.accel != "cpu" else "no fallback left"))
     if used is None:
         raise last or StageFailed("delivery encode failed")
+    ctx.events.progress(fraction=1.0, frames=frames, message="delivery encode")
     return {
         "encoder": used,
         "path": "windows",
@@ -243,6 +247,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)
     used = fastpath.encode(ctx, graph, inputs, ctx.w("mix.wav"), fps, frames, ctx.o("master.mp4"), colour)
+    ctx.events.progress(fraction=1.0, frames=frames, message="single-pass encode")
     return {"encoder": used, "path": "fast", "frames": frames, "bumper_frames": 0, "intro_frames": 0}
 
 
@@ -308,6 +313,7 @@ def render(ctx: Ctx) -> None:
                 f"master audio lasts {da:.3f} s, the picture {dv:.3f} s (more than one frame apart)",
                 "check work/mix.wav (the audio stage) and the bumpers' audio",
             )
+        ctx.events.preview(dst)
     finally:
         if not ctx.p("render.keep_mezzanine", False):
             shutil.rmtree(rd, ignore_errors=True)  # window parts are rebuilt on a re-run; the mezzanine stays until qa

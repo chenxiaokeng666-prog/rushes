@@ -537,6 +537,7 @@ def bokeh(ctx: Ctx) -> None:
                 elif writer:
                     mezz[key] = mezzanine.skip_piece(p.frames, reason)
                 log(f"bokeh: piece {key} passed through ({reason}){' with the skin retouch' if skin_file else ''}")
+                ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
                 continue
             if bound is None:
                 bound = ctx.engines.select("depth")
@@ -581,6 +582,7 @@ def bokeh(ctx: Ctx) -> None:
                 f"{rec['halo']} (source {rec['halo_source']}), flicker {rec['plate_flicker']} (source "
                 f"{rec['source_flicker']}), subject changed {rec['subject_changed']}"
             )
+            ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
     finally:
         release_models()
     for f in out_dir.glob("*.mkv"):

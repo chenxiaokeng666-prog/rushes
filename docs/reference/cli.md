@@ -11,7 +11,7 @@ minor release.
 
 | Command | Tier | Arguments | Flags | What it does |
 |---|---|---|---|---|
-| `run` | stable | `take` | `--force` `--from` `--hardware` `--height` `--json` `--only` `--out` `--profile` `--profile-path` `--set` `--tier` `--to` `-p` | run the pipeline on a take folder |
+| `run` | stable | `take` | `--events` `--force` `--from` `--hardware` `--height` `--json` `--no-signoff` `--only` `--out` `--profile` `--profile-path` `--set` `--tier` `--to` `-p` | run the pipeline on a take folder |
 | `draft` | beta | `take` | `--force` `--hardware` `--height` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | fast review proxy (480p/720p, no matte/skin/bokeh, placeholder graphics) in work/draft/, never out/ |
 | `status` | stable | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | stage table for a take |
 | `stages` | beta | - | `--json` | list stages |
@@ -22,6 +22,7 @@ minor release.
 | `tools` | beta | `action` `tool` | `--force` `--json` | pinned Node tools: install (the only network use besides models fetch) or status |
 | `publish` | stable | `take` | `--confirm-public` `--dry-run` `--hardware` `--json` `--out` `--privacy` `--profile` `--profile-path` `--set` `--short` `-p` | upload the passed master (private by default; privacy read back) |
 | `review` | beta | `take` | `--frames` `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | write out/review/: contact sheet, a filmstrip + waveform at each cut, gate table, transcript |
+| `signoff` | beta | `action` `take` | `--hardware` `--json` `--note` `--out` `--profile` `--profile-path` `--sample` `--set` `-p` | sign off cut, look, then package for the current stage keys (the render gate), or show status |
 | `cache` | beta | `action` | `--hardware` `--json` `--max-gb` `--profile` `--profile-path` `--set` `-p` | per-piece range cache of heavy engines: info, or gc (prune least recently used) |
 | `bench` | beta | `stage` | `--backend` `--clip` `--crop` `--engines` `--frame` `--json` `--no-remote` `--out` `--seconds` `--sheet` `--start` | benchmark every engine and backend of a stage on a clip (matte: speed, memory, stability, halo) |
 | `contract` | beta | - | `--json` `--markdown` | the JSON contract: commands, flags, error kinds, exit codes |
@@ -43,3 +44,20 @@ minor release.
 | `usage` | 2 | bad arguments or a missing file named on the command line |
 
 Other exit statuses: `ok` 0, `outdated` 3 (`rushes deps check --fail-outdated`).
+
+## Event stream
+
+`rushes run --events -|fd:N|PATH` streams `rushes.event/1` events as JSON lines; every run also writes them to `work/events.ndjson`.
+With `--events -` stdout holds the events, then the envelope as the last line, on one line. The JSON Schema is
+`rushes contract --json` -> `data.events.json_schema`; see [events.md](events.md).
+
+| Type | Fields |
+|---|---|
+| `run_start` | `stages` (in order), `take`, `outdir`, `profile` |
+| `start` | a stage starts: `stage`, `layer`, `index` of `of` |
+| `progress` | `fraction`, `piece` of `pieces`, `frames`, `fps`, `eta_s`, `message` (each when known) |
+| `preview` | a file to look at: `path` (relative to the run folder), `kind` (image / video), `piece` |
+| `gate` | one quality gate: `gate`, `ok`, `warn_only` |
+| `done` | terminal: `secs`, `cache` (`hit`, `miss` or `skip`) |
+| `error` | terminal: `kind` (an error kind above), `message`, `fix`, `secs` |
+| `run_end` | `ok`, `failed` (the stage, or null), `secs`; a run that could not start (`locked`): `kind`, `message`, `fix` |

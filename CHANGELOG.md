@@ -5,6 +5,50 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 ## [Unreleased]
 
 - Draft tier (review loop R1): `rushes draft <take>` and `rushes run <take> --tier draft` render a 480p/720p review proxy to `work/draft/draft.mp4` (libx264 veryfast; matte, skin and bokeh off; graphics as flat placeholder boxes with their text at the graphics stage's placement; captions at their final positions). It runs ingest to scan and audio in the run folder under their normal keys (a later full run serves them from the cache) and the size-dependent stages in its own sub-run `work/draft/` (own `state.json`), so it never replaces a full-tier file and never writes `out/` (cut's timeline export is held in `work/draft/held/` and published by the next full run). One global draft tier, no profile keys. How-to: `docs/how-to/draft.md`.
+- Progress events (`rushes.event/1`, `rushes.events`): `rushes run` emits run_start, per stage start / progress (fraction, piece, frames, fps, ETA) / preview / gate and exactly one done (cache hit, miss or skip) or error, then run_end, to `work/events.ndjson` on every run and, with `--events -|fd:N|PATH`, to stdout (envelope as the last line, compact), a file descriptor or a file. Schema in `src/rushes/data/schema/event.schema.json` and `rushes contract --json` (`events`); stages report through `ctx.events`; docs in `docs/reference/events.md`.
+
+## [0.2.0] - 2026-12-09
+
+Foundations and visual quality. The JSON contract (`rushes contract`), engine ports with backend probing and CPU
+fallback, the per-piece range cache, remote GPU workers, `rushes bench` and `rushes review`; the picture stages
+(subject matte, skin evening, background blur, camera overlay, HyperFrames motion graphics, thumbnail cut-outs,
+on-screen redaction) and the voice chain, each with qa gates; docs in the Diátaxis layout.
+
+### Upgrade notes
+
+- **Cache keys change once.** A disabled engine stage no longer carries an engine fingerprint in its key, and a
+  parameter resolved from `"auto"` is keyed by the concrete choice (`matte.params.model = "auto"` names the model).
+  With the new stage code, the first run of a take made with 0.1 re-runs every stage once; heavy pieces made by a
+  0.2 pre-release are still served from the range cache when their entries match.
+- `bokeh.enabled = true` without `matte.enabled = true` is a profile error (it used to pass every piece through).
+- VMAF is informational, not a gate, and left the default `qa.warn_only`.
+- `picture.plugins = ["bgblur"]` / `["skin"]` fail with the key to set (`bokeh.enabled`, `skin.enabled`).
+- `screen-tutorial` turns on graphics (the lower third; title from `graphics.lower_third.title` or the brand name,
+  none without either). A card to render needs `rushes tools install hyperframes`.
+
+### Known limits
+
+- `audio_offset` is measured after an intro; the intro's and outro's own audio is not checked (stated in
+  `info.audio_offset_ms.bumpers`).
+- VMAF compares the master with the mezzanine (before grade, overlays and captions), so it is a hint, not a score.
+- `skin.strength` is capped at 0.8 (the shimmer gate; docs/how-to/background-blur.md).
+- CPU throughput is under the DESIGN 13 budgets for every matte engine (docs/explanation/matting-benchmark.md);
+  full-length BiRefNet belongs on a GPU or a remote worker.
+- A process keeps one health answer per remote worker; long-lived library users call
+  `rushes.engines.remote.reset_clients()` for a fresh probe.
+- `profile_version` and profile migrations are planned (with the first key rename), not in this release.
+- Background blur over the MediaPipe matte fails `bokeh_band_range` on the 1080p benchmark interview (5.2e-3 of
+  the soft band out of range against the 1e-4 limit; BiRefNet portrait passes at 9.1e-5). Blur on the CPU matte is
+  not release quality yet; use BiRefNet (a GPU or a remote worker) when qa must pass.
+- The `cutout` camera overlay stands on the bottom edge, so `overlay_safe` flags it; `rounded` and `circle` pass.
+- The MatAnyone 2 plugin (non-commercial weights) is not in this release; it follows as a separate opt-in package. Subprocess plugins cannot yet stand in for a typed stage engine such as matte.
+
+### Changes
+
+- qa: `overlay_safe` holds a camera card's visible part (`content` in the overlay manifest), not the shadow room
+  round it, which reached the frame edge and failed every bottom-corner card.
+- Review loop, staged sign-off: `rushes signoff cut|look|package|status` records each approval with the stage keys it covers in `<run>/signoff.json` (`rushes.signoff/1`), in order; with the new profile key `review.signoff = true` (off in every built-in profile) the render waits until all three are signed for the current keys (`gate_failed` with the next command as the fix; `rushes run --no-signoff` overrides it and notes it in `state.json`). A change re-opens only the sign-offs whose stage keys changed. Docs: `docs/how-to/sign-off.md`.
+- Sign-off: `look` is look and sound, it now also covers the `audio` stage (the mix; its key holds the qa loudness thresholds, so a threshold change re-opens `look`). Look sign-offs made before this go stale once.
 - Tests: the session's sample-take run records its wall time and the end-to-end test holds it to the v0.2 budget (at most 120 s on CPU, under the suite's own load).
 - Docs in the Diátaxis layout: a tutorial (`docs/tutorials/first-video.md`), how-to guides (background blur and skin, camera overlay, graphics, write an engine), a reference index with the generated CLI page (`docs/reference/cli.md`, from the new `rushes contract --markdown`; a test keeps it in sync), and explanations of caching and matting. README tools table and status, ROADMAP per release. DESIGN 9 and ADR 0001 mark `profile_version` and migrations as planned (they land with the first key rename). `docs/remote-workers.md` states that a process keeps one health answer per worker (`reset_clients()` for long-lived library users).
 - Bench: the `gpu` placeholder row (no GPU provider on the machine) no longer carries the integrated-GPU budget figure (it stands for no GPU class; still "not met"); the peak-RSS note states the units and what a spawned child's figure includes; `rushes bench` has CLI tests (envelope, result file, usage error). The matting benchmark page adds a matanyone2 "not run" row and explains why the halo score moves less than the stills.
@@ -13,7 +57,6 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 - Thumbnails: the cut-out's key file `work/thumbs_matte.fp` also names the params the matte resolver changed (the concrete model behind `"auto"`); with no face in the take no matte engine is selected for the key at all; with `matte.enabled = false` the cut-out selects its matte engine with the remote worker off (`select(..., remote="off")`), so a run that did not ask for matting never asks a worker.
 - Remote "auto": the recorded reason for a worker's model choice no longer names this machine's ONNX Runtime device (`hardware.assumed_device_memory`).
 - ffpipe readers (camoverlay's screen decoder, bokeh's plane decoder) wait for ffmpeg's own exit code at a natural end of stream (`finish()`) and kill only when the consumer stops early (`stop()`); the streaming-`Popen` stderr check reads every module's syntax tree instead of a regex over a fixed list.
-
 - Docs: the remote worker is stated as the second network exception of `rushes run` (environment-configured, uploads whole rush files, token over plain HTTP unless a TLS proxy is in front) in DESIGN 8.1, 8.7 and the section 12 threat model, SECURITY.md and an ADR 0011 addendum; docs/remote-workers.md binds the example worker to a LAN address instead of `0.0.0.0`.
 - Overlays: `overlays.files/load/active/boxes_between` (and so render's composite and key, captions placement, graphics placement and qa's overlay gates) read only the files of stages live in the current profile (`overlays.live`: not in `stages.skip`, `<stage>.enabled` not false), so a file left by a stage that has since been disabled is not composited on `--from render` / `--only render`.
 - Remote worker hardening: `/v1/run` checks `params` against the engine's params schema before running (`bad_input` on an unknown key or a bad value) and refuses a request body over 8 MB (`MAX_RUN_BODY`, HTTP 413) without reading it.

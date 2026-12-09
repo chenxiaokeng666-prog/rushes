@@ -21,6 +21,7 @@ to look things up, explanations for the reasons.
 | [remote-workers.md](remote-workers.md) | Run heavy engines on another machine's GPU over the LAN |
 | [agents.md](agents.md) | Drive Rushes from an AI agent |
 | [review.md](review.md) | Check an edit with `rushes review` (filmstrip + waveform at each cut, gate table) |
+| [how-to/sign-off.md](how-to/sign-off.md) | Sign off cut, look and package before the final render (`rushes signoff`) |
 
 ## Reference
 
@@ -28,6 +29,7 @@ to look things up, explanations for the reasons.
 |---|---|
 | [reference/](reference/README.md) | Index of the generated reference pages |
 | [reference/cli.md](reference/cli.md) | Every command and flag, error kinds and exit codes (generated) |
+| [reference/events.md](reference/events.md) | The progress event stream of `rushes run`: types, fields, framing |
 | [profile-reference.md](profile-reference.md) | Every profile key (generated from the schema) |
 | [stages/](stages/README.md) | One page per stage: why this tool, alternatives, keys, inputs/outputs, gates, GPU backends |
 | [components/](components/README.md) | Every third-party component (generated from `components/registry.yaml`) |
