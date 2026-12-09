@@ -16,6 +16,9 @@ quality = 20
 [plugins]
 allow = []
 
+[cache]
+range_max_gb = 20
+
 [ingest]
 main = ""
 cam = ""

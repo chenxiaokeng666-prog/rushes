@@ -42,6 +42,14 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"items": {"type": S}},
         ),
     },
+    "cache": {
+        "range_max_gb": (
+            F,
+            "Size cap, in GB, of the per-piece range cache that heavy engines (matte, depth, ...) share in the user cache "
+            "folder; least-recently-used entries are pruned past it. `rushes cache gc` prunes on demand.",
+            {"minimum": 0},
+        ),
+    },
     "ingest": {
         "main": (S, "Glob (relative to the take folder) for the main video; empty = the largest video file.", {}),
         "cam": (S, "Glob for a separate camera file (picture-in-picture layouts); empty = none.", {}),

@@ -114,6 +114,17 @@
     }
    }
   },
+  "cache": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "range_max_gb": {
+     "type": "number",
+     "description": "Size cap, in GB, of the per-piece range cache that heavy engines (matte, depth, ...) share in the user cache folder; least-recently-used entries are pruned past it. `rushes cache gc` prunes on demand.",
+     "minimum": 0
+    }
+   }
+  },
   "ingest": {
    "type": "object",
    "additionalProperties": false,

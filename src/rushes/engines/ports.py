@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import shutil
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -336,25 +337,55 @@ class BoundEngine:
         self.manifest = self.engine.manifest
         self.backend = self.backend or self.backends[0]
 
-    def fingerprint(self) -> str:
+    def fingerprint(self, backend: str | None = None) -> str:
+        """Engine id, version, weights and the backend class (``backend``, default the current one)."""
         m = self.manifest
         weights = [fhash([w]) if Path(w).exists() else w for w in m.weights]
-        blob = {"id": m.id, "version": m.version, "weights": weights, "backend": backend_class(self.backend)}
+        blob = {"id": m.id, "version": m.version, "weights": weights, "backend": backend_class(backend or self.backend)}
         return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
 
-    def run(self, req: Any, ctx: Ctx) -> Any:
-        """Run on the current backend; on unavailable/oom move to the next probed backend and record it."""
+    def record(self, ctx: Ctx) -> dict[str, Any]:
+        """This stage's in-memory record in ``ctx.state`` (merged into state.json by the runner)."""
+        return ctx.state.setdefault("stages", {}).setdefault(ctx.stage or self.manifest.family, {})
+
+    def note_engine(self, ctx: Ctx, backend: str) -> None:
         m = self.manifest
-        key = ctx.stage or m.family
-        rec = ctx.state.setdefault("stages", {}).setdefault(key, {})
+        used = self.record(ctx).setdefault("engines", [])
+        entry = {"family": m.family, "engine": m.id, "licence": m.licence, "isolation": m.isolation, "backend": backend}
+        if entry not in used:
+            used.append(entry)
+
+    def run(self, req: Any, ctx: Ctx) -> Any:
+        """Run on the current backend; on unavailable/oom move to the next probed backend and record it.
+
+        ``unit = "range"`` engines go through the range cache (``rushes.range_cache``): padded by ``overlap_s``, served
+        per piece from the cache when present, trimmed to exactly the requested frames.
+        """
+        if self.manifest.unit == "range":
+            from ..range_cache import run_range  # noqa: PLC0415
+
+            return run_range(self, req, ctx)
+        return self.attempt(req, ctx)[0]
+
+    def attempt(self, req: Any, ctx: Ctx, lookup: Callable[[str], Any | None] | None = None) -> tuple[Any, str, Path | None]:
+        """Run with backend fallback: ``(result, backend used, scratch folder)``.
+
+        ``lookup(backend)`` is asked before each backend runs; a result it returns is used as is (scratch is None).
+        The scratch folder of an attempt that falls back is removed; the caller owns the one returned.
+        """
+        m = self.manifest
+        rec = self.record(ctx)
         fallbacks = rec.setdefault("fallbacks", [])
-        used = rec.setdefault("engines", [])
         params = self.params(ctx)
         root = ctx.work / "scratch"
         root.mkdir(parents=True, exist_ok=True)
         i = self.backends.index(self.backend)
         while True:
             b = self.backends[i]
+            if lookup is not None:
+                hit = lookup(b)
+                if hit is not None:
+                    return hit, b, None
             scratch = Path(tempfile.mkdtemp(prefix=m.id.replace("/", "-") + "-", dir=root))
             ectx = EngineCtx(backend=b, scratch=scratch, params=params, log=lambda s, _id=m.id: log(f"{_id}: {s}"))
             try:
@@ -364,15 +395,14 @@ class BoundEngine:
                     nxt = self.backends[i + 1]
                     fallbacks.append({"from": b, "to": nxt, "kind": e.kind})
                     log(f"{m.id}: {e.kind} on {b} ({e.message}); retrying on {nxt}")
+                    shutil.rmtree(scratch, ignore_errors=True)
                     i += 1
                     self.backend = nxt
                     continue
                 e.stage = e.stage or ctx.stage
                 raise
-            entry = {"family": m.family, "engine": m.id, "licence": m.licence, "isolation": m.isolation, "backend": b}
-            if entry not in used:
-                used.append(entry)
-            return res
+            self.note_engine(ctx, b)
+            return res, b, scratch
 
     def params(self, ctx: Ctx) -> dict[str, Any]:
         """Defaults, then ``<family>.params`` keys this engine declares (other engines' keys are left out)."""

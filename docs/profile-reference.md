@@ -36,6 +36,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 |---|---|---|---|
 | `allow` | array |  | Plugin engine ids allowed to run (out of process), e.g. ["matte/matanyone2"]. Plugins carry their own licence, often non-commercial; each one used is recorded in the run. Empty = core engines only. |
 
+## [cache]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `range_max_gb` | number | 0.. | Size cap, in GB, of the per-piece range cache that heavy engines (matte, depth, ...) share in the user cache folder; least-recently-used entries are pruned past it. `rushes cache gc` prunes on demand. |
+
 ## [ingest]
 
 | Key | Type | Allowed | What it does |

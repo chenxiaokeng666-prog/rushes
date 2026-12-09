@@ -7,6 +7,7 @@
   rushes doctor                                     hardware, accelerators and installed tools
   rushes deps check|bump|docs                       component registry and update tracker
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
+  rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
 
   rushes contract                                   the JSON contract: commands, flags, error kinds, exit codes
 
@@ -307,6 +308,30 @@ def cmd_publish(args: argparse.Namespace) -> int:
     return 0
 
 
+def _gb(n: int) -> str:
+    return f"{n / 1e9:.2f} GB"
+
+
+def cmd_cache(args: argparse.Namespace) -> int:
+    from .range_cache import DEFAULT_MAX_GB, RangeCache, default_root  # noqa: PLC0415
+
+    if args.max_gb is not None and args.max_gb < 0:
+        raise RushesError("usage", f"--max-gb must be >= 0, got {args.max_gb}", fix="rushes cache gc --max-gb 20")
+    cap = args.max_gb if args.max_gb is not None else float(_load(args).get("cache.range_max_gb", DEFAULT_MAX_GB))
+    rc = RangeCache(default_root(), cap)
+    if args.action == "gc":
+        freed = rc.gc()
+        info = rc.info()
+        data = {"freed_bytes": freed, **info}
+        _out(args, data, f"freed {_gb(freed)}; {info['entries']} entries, {_gb(info['bytes'])} of {cap:g} GB in {info['root']}")
+        return 0
+    info = rc.info()
+    lines = [f"{info['root']}: {info['entries']} entries, {_gb(info['bytes'])} (cap {cap:g} GB)"]
+    lines += [f"  {k:<32} {v['entries']:>6} {_gb(v['bytes'])}" for k, v in sorted(info["engines"].items())]
+    _out(args, info, "\n".join(lines))
+    return 0
+
+
 def cmd_contract(args: argparse.Namespace) -> int:
     c = contract()
     _out(
@@ -407,6 +432,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--short", type=int, help="upload short N instead of the master")
     p.add_argument("--dry-run", action="store_true", help="print the request body, upload nothing")
     p.set_defaults(fn=cmd_publish)
+
+    p = sub.add_parser("cache", help="per-piece range cache of heavy engines: info, or gc (prune least recently used)")
+    p.add_argument("action", choices=["info", "gc"])
+    common(p)
+    p.add_argument("--max-gb", type=float, help="size cap in GB (default: the profile's cache.range_max_gb)")
+    p.set_defaults(fn=cmd_cache)
 
     p = sub.add_parser("contract", help="the JSON contract: commands, flags, error kinds, exit codes")
     p.add_argument("--json", action="store_true")
