@@ -1,0 +1,230 @@
+"""The profile schema: every key a profile may set, its type and what it does.
+
+This file is the single source of truth. `rushes profile schema` writes the JSON Schema
+(src/rushes/data/schema/profile.schema.json) and docs/profile-reference.md is generated from it.
+Defaults live in the built-in `base` profile (data/profiles/base.toml); a test keeps the two in sync.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from .hardware import ACCELS
+
+S, I, F, B, L, D = "string", "integer", "number", "boolean", "array", "object"
+
+# section -> key -> (type, description, extra JSON-schema keywords)
+SPEC: dict[str, dict[str, tuple]] = {
+    "stages": {
+        "skip": (L, "Stage names to skip for this video type (e.g. [\"shorts\"]). Skipped stages pass through.", {"items": {"type": S}}),
+    },
+    "hardware": {
+        "accel": (S, "Compute backend: auto picks the fastest working one per stage and falls back to CPU.", {"enum": ACCELS}),
+        "codec": (S, "Delivery video codec for the master.", {"enum": ["h264", "hevc", "av1"]}),
+        "quality": (I, "Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage.", {"minimum": 0, "maximum": 51}),
+    },
+    "ingest": {
+        "main": (S, "Glob (relative to the take folder) for the main video; empty = the largest video file.", {}),
+        "cam": (S, "Glob for a separate camera file (picture-in-picture layouts); empty = none.", {}),
+        "audio": (S, "Glob for a separate audio recorder file to use as the master audio; empty = the main file's audio.", {}),
+        "audio_track": (I, "Audio stream index in the main file to use as the voice (0 = first).", {"minimum": 0}),
+        "sync": (S, "How extra files are synced to the main file: xcorr (audio cross-correlation) or none.", {"enum": ["xcorr", "none"]}),
+    },
+    "transcribe": {
+        "engine": (S, "ASR engine. auto = sidecar transcript if present, else whisper.cpp, else faster-whisper, else none.",
+                   {"enum": ["auto", "whisper.cpp", "faster-whisper", "sidecar", "none"]}),
+        "model": (S, "Model name for faster-whisper (tiny, base, small, medium, large-v3, large-v3-turbo, distil-*) .", {}),
+        "whisper_cpp_model": (S, "Path to a ggml model for whisper.cpp (env RUSHES_WHISPER_MODEL overrides).", {}),
+        "language": (S, "Spoken language code, or auto.", {}),
+        "sentence_gap": (F, "A pause longer than this (s) also ends a sentence once it has 4+ words.", {"minimum": 0}),
+    },
+    "retakes": {
+        "enabled": (B, "Detect retakes, false starts, pure filler and editor talk, and cut them.", {}),
+        "min_shared_words": (I, "A sentence restarted by one of the next two with at least this many identical opening words is a dropped take.", {"minimum": 2}),
+        "filler_words": (L, "Words that make a sentence pure filler when it has nothing else.", {"items": {"type": S}}),
+        "editor_phrases": (L, "Regexes for talk aimed at the editor (\"let me say that again\"); matching sentences are cut.", {"items": {"type": S}}),
+        "cut_fragments": (B, "Also cut 1-3 word fragments that do not end a sentence.", {}),
+        "llm": (B, "Ask the configured LLM to flag false starts and tangents too (validated; deterministic flags always win).", {}),
+    },
+    "plan": {
+        "chapters": (B, "Build chapters.", {}),
+        "chapter_every": (F, "Rule-based chapters: target spacing in seconds of output time.", {"minimum": 10}),
+        "chapter_min_gap": (F, "Minimum seconds between chapters (YouTube needs 10).", {"minimum": 0}),
+        "min_chapters": (I, "Fewer chapters than this means none are published (YouTube needs 3).", {"minimum": 0}),
+        "llm": (B, "Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps).", {}),
+    },
+    "cut": {
+        "engine": (S, "words = cut on word boundaries from the transcript; silence = ffmpeg silencedetect; auto-editor = auto-editor's audio analysis; none = keep everything.",
+                   {"enum": ["words", "silence", "auto-editor", "none"]}),
+        "max_pause": (F, "Pauses longer than this (s) are tightened.", {"minimum": 0.1}),
+        "pre_roll": (F, "Seconds kept before speech starts (breath).", {"minimum": 0}),
+        "post_roll": (F, "Seconds kept after speech ends (beat).", {"minimum": 0}),
+        "min_piece": (F, "No kept piece shorter than this (s); shorter ones merge into a neighbour.", {"minimum": 0}),
+        "fade_ms": (I, "Audio fade at every cut, in ms (avoids clicks).", {"minimum": 0, "maximum": 500}),
+        "silence_db": (F, "silence/auto-editor engines: level (dBFS) below which audio counts as silence.", {"maximum": 0}),
+        "max_cuts_per_min": (F, "Warn when there are more jump cuts per minute than this.", {"minimum": 0}),
+    },
+    "scan": {
+        "enabled": (B, "Scan the kept transcript for secrets and personal data before any picture work.", {}),
+        "secrets": (B, "Look for API keys, tokens, private keys and passwords (built-in patterns, plus gitleaks when installed).", {}),
+        "pii": (B, "Look for e-mail addresses, phone numbers and card numbers.", {}),
+        "words": (L, "Extra words or phrases that must not be published (regexes, case-insensitive).", {"items": {"type": S}}),
+        "ocr": (B, "Also OCR kept frames (needs the rushes[ocr] extra).", {}),
+        "on_hit": (S, "fail = stop before render; warn = report and continue; cut = drop the sentence and continue.", {"enum": ["fail", "warn", "cut"]}),
+    },
+    "picture": {
+        "layout": (S, "single = the main video; pip = camera file over the main video in a corner.", {"enum": ["single", "pip"]}),
+        "pip_corner": (S, "Corner for the camera in pip layouts.", {"enum": ["bottom-right", "bottom-left", "top-right", "top-left"]}),
+        "pip_size": (F, "Camera width as a share of the frame width.", {"minimum": 0.05, "maximum": 0.6}),
+        "pip_margin": (F, "Gap to the frame edges as a share of the frame width.", {"minimum": 0, "maximum": 0.2}),
+        "fit": (S, "How a source with another aspect ratio fills the canvas.", {"enum": ["crop", "pad", "blur"]}),
+        "denoise": (S, "Video denoise (ffmpeg hqdn3d).", {"enum": ["off", "light", "medium"]}),
+        "lut": (S, "Path to a .cube LUT applied to the main video (empty = none).", {}),
+        "eq": (S, "Extra ffmpeg eq filter arguments for a simple grade, e.g. \"contrast=1.03:saturation=1.05\".", {}),
+        "plugins": (L, "Opt-in picture plugins (e.g. \"bgblur\", \"skin\"); see docs/stages/picture.md.", {"items": {"type": S}}),
+    },
+    "audio": {
+        "target_lufs": (F, "Integrated loudness of the master (LUFS). -14 matches YouTube's reference; -16 keeps more dynamics for speech.", {"minimum": -31, "maximum": -5}),
+        "true_peak": (F, "True-peak ceiling (dBTP).", {"minimum": -9, "maximum": 0}),
+        "highpass": (F, "High-pass filter (Hz) for rumble; 0 = off.", {"minimum": 0, "maximum": 300}),
+        "denoise": (S, "auto = DeepFilterNet if installed, else ffmpeg afftdn; off; deepfilternet; afftdn.", {"enum": ["auto", "off", "deepfilternet", "afftdn"]}),
+        "compress": (B, "Gentle speech leveller (2:1) before loudness normalisation.", {}),
+        "deess": (B, "ffmpeg deesser on the voice.", {}),
+        "music": (S, "Path to a music bed (licence recorded in the take's manifest); empty = none.", {}),
+        "music_duck_db": (F, "Music level under speech, in dB below the voice.", {"minimum": 0, "maximum": 40}),
+    },
+    "captions": {
+        "burn": (B, "Burn captions into the master.", {}),
+        "style": (S, "clean = phrase appears; highlight = active word emphasised (vertical formats).", {"enum": ["clean", "highlight"]}),
+        "max_chars": (I, "Maximum characters per caption line.", {"minimum": 8, "maximum": 80}),
+        "lines": (I, "Lines per caption (1 or 2).", {"minimum": 1, "maximum": 2}),
+        "size": (F, "Font size as a share of the frame height.", {"minimum": 0.01, "maximum": 0.2}),
+        "position": (F, "Baseline of the last line as a share of the frame height from the top.", {"minimum": 0.1, "maximum": 0.98}),
+        "outline": (F, "Outline width as a share of the font size.", {"minimum": 0, "maximum": 0.3}),
+        "srt": (B, "Write captions.srt for platform caption tracks.", {}),
+        "vtt": (B, "Write captions.vtt.", {}),
+        "max_cps": (F, "Lint: maximum reading speed in characters per second.", {"minimum": 5}),
+    },
+    "render": {
+        "width": (I, "Master width in pixels.", {"minimum": 16}),
+        "height": (I, "Master height in pixels.", {"minimum": 16}),
+        "fps": (F, "Master frame rate; 0 = keep the source rate.", {"minimum": 0}),
+        "audio_bitrate": (S, "AAC bitrate of the master.", {}),
+        "intro": (S, "Path to an intro clip joined before the edit (empty = none).", {}),
+        "outro": (S, "Path to an outro clip joined after the edit (empty = none).", {}),
+        "export_timeline": (B, "Also write an editable timeline (OpenTimelineIO .otio when installed, else an EDL) next to the master.", {}),
+    },
+    "qa": {
+        "loudness_tolerance": (F, "Master integrated loudness must be within this many LU of the target.", {"minimum": 0}),
+        "max_true_peak": (F, "Master true peak must be at or below this (dBTP).", {"maximum": 0}),
+        "max_black": (F, "Longest allowed black run (s) outside the last 3 s.", {"minimum": 0}),
+        "max_freeze": (F, "Longest allowed frozen-picture run (s); 0 = do not check.", {"minimum": 0}),
+        "av_sync_ms": (F, "Maximum audio/video duration difference (ms).", {"minimum": 0}),
+        "max_pause": (F, "Longest pause left between words in the master (s).", {"minimum": 0}),
+        "contact_sheet": (B, "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance.", {}),
+        "warn_only": (L, "Gate names that warn instead of failing.", {"items": {"type": S}}),
+    },
+    "package": {
+        "llm": (B, "Ask the configured LLM for title variants, a description lead and tags (all validated by code).", {}),
+        "title": (S, "Fixed title (overrides generated titles). {topic} and {take} are substituted.", {}),
+        "description": (S, "Description template. Fields: {lead} {chapters} {links} {hashtags} {credits}.", {}),
+        "tags": (L, "Tags always added.", {"items": {"type": S}}),
+        "hashtags": (L, "Hashtags always added (max 3 are used).", {"items": {"type": S}}),
+        "category": (S, "Platform category id (YouTube: 22 People & Blogs, 27 Education, 28 Science & Technology, 20 Gaming).", {}),
+        "language": (S, "Default language of the metadata.", {}),
+        "title_max": (I, "Maximum title length.", {"minimum": 10, "maximum": 100}),
+    },
+    "thumbnails": {
+        "count": (I, "Number of thumbnail candidates.", {"minimum": 0, "maximum": 12}),
+        "width": (I, "Thumbnail width.", {"minimum": 64}),
+        "height": (I, "Thumbnail height.", {"minimum": 64}),
+        "text": (S, "Text on the thumbnail: a fixed string, \"auto\" (from the package stage) or \"\" for none.", {}),
+        "max_words": (I, "Scorecard: maximum words of text.", {"minimum": 0}),
+    },
+    "shorts": {
+        "count": (I, "How many vertical clips to cut from the master (0 = none).", {"minimum": 0, "maximum": 10}),
+        "min_s": (F, "Shortest clip (s).", {"minimum": 3}),
+        "max_s": (F, "Longest clip (s).", {"minimum": 5}),
+        "width": (I, "Clip width.", {"minimum": 16}),
+        "height": (I, "Clip height.", {"minimum": 16}),
+        "fit": (S, "How the landscape source fills the vertical frame.", {"enum": ["crop", "blur", "pad"]}),
+    },
+    "publish": {
+        "target": (S, "Where `rushes publish` uploads.", {"enum": ["youtube", "none"]}),
+        "privacy": (S, "Upload privacy. Always sent explicitly and read back. public also needs --confirm-public on the command line.",
+                    {"enum": ["private", "unlisted", "public"]}),
+        "made_for_kids": (B, "selfDeclaredMadeForKids.", {}),
+        "synthetic_media": (B, "containsSyntheticMedia (realistic altered or generated content).", {}),
+        "paid_placement": (B, "Declares paid product placement.", {}),
+        "publish_at": (S, "ISO 8601 time for a scheduled publish (privacy stays private until then).", {}),
+        "playlist": (S, "Playlist id to add the upload to (empty = none).", {}),
+    },
+    "lint": {
+        "banned": (L, "Regexes that must never appear in public text (titles, descriptions, captions).", {"items": {"type": S}}),
+        "soft": (L, "Regexes that are reported for a second look but do not fail.", {"items": {"type": S}}),
+        "proper": (D, "Spelling fixes applied to captions and metadata: lower-case word -> correct form.", {"additionalProperties": {"type": S}}),
+    },
+    "llm": {
+        "provider": (S, "none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic.",
+                     {"enum": ["none", "openai-compatible", "openai", "anthropic"]}),
+        "base_url": (S, "Base URL for openai-compatible servers, e.g. http://127.0.0.1:8080/v1 (llama.cpp) or http://127.0.0.1:11434/v1 (Ollama).", {}),
+        "model": (S, "Model name sent to the provider.", {}),
+        "api_key_env": (S, "Environment variable holding the API key (never put keys in profiles).", {}),
+        "timeout": (I, "Request timeout in seconds.", {"minimum": 1}),
+        "max_tokens": (I, "Maximum tokens per reply.", {"minimum": 64}),
+    },
+}
+
+TOP: dict[str, tuple] = {
+    "name": (S, "Profile name (defaults to the file name).", {}),
+    "description": (S, "One line: what kind of video this profile is for.", {}),
+    "extends": (S, "Profile this one builds on; only differences need to be written.", {}),
+    "brand": (S, "Path to a brand.toml (fonts, colours, logo, links), relative to this profile file.", {}),
+    "platforms": (L, "Delivery targets checked by QA and used by package/shorts (youtube, shorts, tiktok, reels, vimeo).", {"items": {"type": S}}),
+    "changelog": (L, "One line per edit, newest last, so the format's evolution stays readable.", {"items": {"type": S}}),
+}
+
+BRAND: dict[str, tuple] = {
+    "name": (S, "Creator or show name (used in descriptions, never invented by a model).", {}),
+    "font": (S, "Caption/thumbnail font family name (must be installed or in font_dir).", {}),
+    "font_dir": (S, "Folder with font files for libass and the thumbnail renderer.", {}),
+    "text_color": (S, "Caption text colour, #RRGGBB.", {"pattern": "^#[0-9a-fA-F]{6}$"}),
+    "outline_color": (S, "Caption outline colour, #RRGGBB.", {"pattern": "^#[0-9a-fA-F]{6}$"}),
+    "accent_color": (S, "Accent colour for highlights and thumbnails, #RRGGBB.", {"pattern": "^#[0-9a-fA-F]{6}$"}),
+    "logo": (S, "Path to a logo image (thumbnails).", {}),
+    "links": (D, "Links listed in descriptions: label -> URL.", {"additionalProperties": {"type": S}}),
+    "credits": (S, "Credits line for the description (music, footage).", {}),
+}
+
+
+def _prop(t: tuple) -> dict[str, Any]:
+    typ, desc, extra = t
+    return {"type": typ, "description": desc, **extra}
+
+
+def json_schema() -> dict[str, Any]:
+    props: dict[str, Any] = {k: _prop(v) for k, v in TOP.items()}
+    for sec, keys in SPEC.items():
+        props[sec] = {"type": "object", "additionalProperties": False, "properties": {k: _prop(v) for k, v in keys.items()}}
+    props["brand_values"] = {"type": "object", "additionalProperties": False, "properties": {k: _prop(v) for k, v in BRAND.items()},
+                             "description": "Filled from the brand file; do not set by hand."}
+    return {"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://rushes.dev/schema/profile.json",
+            "title": "Rushes profile", "type": "object", "additionalProperties": False, "properties": props}
+
+
+def reference_markdown() -> str:
+    lines = ["# Profile reference", "", "Generated from `src/rushes/schema.py` by `rushes profile schema --markdown`. Do not edit by hand.", "",
+             "Every key below can be set in any profile; unset keys inherit from the profile named in `extends`, and finally from the",
+             "built-in `base` profile. `rushes profile explain <name>` prints the effective value of each key and the file it came from.", "",
+             "## Top level", "", "| Key | Type | What it does |", "|---|---|---|"]
+    for k, (t, d, _) in TOP.items():
+        lines.append(f"| `{k}` | {t} | {d} |")
+    for sec, keys in SPEC.items():
+        lines += ["", f"## [{sec}]", "", "| Key | Type | Allowed | What it does |", "|---|---|---|---|"]
+        for k, (t, d, extra) in keys.items():
+            allowed = ", ".join(f"`{e}`" for e in extra.get("enum", [])) or (
+                f"{extra.get('minimum', '')}..{extra.get('maximum', '')}" if "minimum" in extra or "maximum" in extra else "")
+            lines.append(f"| `{k}` | {t} | {allowed} | {d.replace('|', '/')} |")
+    lines += ["", "## brand.toml `[brand]`", "", "| Key | Type | What it does |", "|---|---|---|"]
+    for k, (t, d, _) in BRAND.items():
+        lines.append(f"| `{k}` | {t} | {d} |")
+    return "\n".join(lines) + "\n"

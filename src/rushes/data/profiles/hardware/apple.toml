@@ -1,0 +1,7 @@
+# apple: VideoToolbox encode, whisper.cpp Metal/CoreML for ASR, ONNX Runtime CoreML EP, PyTorch MPS for plugins.
+name = "apple"
+description = "Apple silicon: VideoToolbox encode, Metal ASR, CoreML models"
+[hardware]
+accel = "videotoolbox"
+[transcribe]
+model = "medium"

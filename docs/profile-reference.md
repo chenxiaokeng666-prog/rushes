@@ -1,0 +1,242 @@
+# Profile reference
+
+Generated from `src/rushes/schema.py` by `rushes profile schema --markdown`. Do not edit by hand.
+
+Every key below can be set in any profile; unset keys inherit from the profile named in `extends`, and finally from the
+built-in `base` profile. `rushes profile explain <name>` prints the effective value of each key and the file it came from.
+
+## Top level
+
+| Key | Type | What it does |
+|---|---|---|
+| `name` | string | Profile name (defaults to the file name). |
+| `description` | string | One line: what kind of video this profile is for. |
+| `extends` | string | Profile this one builds on; only differences need to be written. |
+| `brand` | string | Path to a brand.toml (fonts, colours, logo, links), relative to this profile file. |
+| `platforms` | array | Delivery targets checked by QA and used by package/shorts (youtube, shorts, tiktok, reels, vimeo). |
+| `changelog` | array | One line per edit, newest last, so the format's evolution stays readable. |
+
+## [stages]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `skip` | array |  | Stage names to skip for this video type (e.g. ["shorts"]). Skipped stages pass through. |
+
+## [hardware]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `accel` | string | `auto`, `cpu`, `cuda`, `rocm`, `vulkan`, `vaapi`, `qsv`, `amf`, `metal`, `videotoolbox`, `directml`, `openvino` | Compute backend: auto picks the fastest working one per stage and falls back to CPU. |
+| `codec` | string | `h264`, `hevc`, `av1` | Delivery video codec for the master. |
+| `quality` | integer | 0..51 | Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage. |
+
+## [ingest]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `main` | string |  | Glob (relative to the take folder) for the main video; empty = the largest video file. |
+| `cam` | string |  | Glob for a separate camera file (picture-in-picture layouts); empty = none. |
+| `audio` | string |  | Glob for a separate audio recorder file to use as the master audio; empty = the main file's audio. |
+| `audio_track` | integer | 0.. | Audio stream index in the main file to use as the voice (0 = first). |
+| `sync` | string | `xcorr`, `none` | How extra files are synced to the main file: xcorr (audio cross-correlation) or none. |
+
+## [transcribe]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `engine` | string | `auto`, `whisper.cpp`, `faster-whisper`, `sidecar`, `none` | ASR engine. auto = sidecar transcript if present, else whisper.cpp, else faster-whisper, else none. |
+| `model` | string |  | Model name for faster-whisper (tiny, base, small, medium, large-v3, large-v3-turbo, distil-*) . |
+| `whisper_cpp_model` | string |  | Path to a ggml model for whisper.cpp (env RUSHES_WHISPER_MODEL overrides). |
+| `language` | string |  | Spoken language code, or auto. |
+| `sentence_gap` | number | 0.. | A pause longer than this (s) also ends a sentence once it has 4+ words. |
+
+## [retakes]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | Detect retakes, false starts, pure filler and editor talk, and cut them. |
+| `min_shared_words` | integer | 2.. | A sentence restarted by one of the next two with at least this many identical opening words is a dropped take. |
+| `filler_words` | array |  | Words that make a sentence pure filler when it has nothing else. |
+| `editor_phrases` | array |  | Regexes for talk aimed at the editor ("let me say that again"); matching sentences are cut. |
+| `cut_fragments` | boolean |  | Also cut 1-3 word fragments that do not end a sentence. |
+| `llm` | boolean |  | Ask the configured LLM to flag false starts and tangents too (validated; deterministic flags always win). |
+
+## [plan]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `chapters` | boolean |  | Build chapters. |
+| `chapter_every` | number | 10.. | Rule-based chapters: target spacing in seconds of output time. |
+| `chapter_min_gap` | number | 0.. | Minimum seconds between chapters (YouTube needs 10). |
+| `min_chapters` | integer | 0.. | Fewer chapters than this means none are published (YouTube needs 3). |
+| `llm` | boolean |  | Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps). |
+
+## [cut]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `engine` | string | `words`, `silence`, `auto-editor`, `none` | words = cut on word boundaries from the transcript; silence = ffmpeg silencedetect; auto-editor = auto-editor's audio analysis; none = keep everything. |
+| `max_pause` | number | 0.1.. | Pauses longer than this (s) are tightened. |
+| `pre_roll` | number | 0.. | Seconds kept before speech starts (breath). |
+| `post_roll` | number | 0.. | Seconds kept after speech ends (beat). |
+| `min_piece` | number | 0.. | No kept piece shorter than this (s); shorter ones merge into a neighbour. |
+| `fade_ms` | integer | 0..500 | Audio fade at every cut, in ms (avoids clicks). |
+| `silence_db` | number | ..0 | silence/auto-editor engines: level (dBFS) below which audio counts as silence. |
+| `max_cuts_per_min` | number | 0.. | Warn when there are more jump cuts per minute than this. |
+
+## [scan]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | Scan the kept transcript for secrets and personal data before any picture work. |
+| `secrets` | boolean |  | Look for API keys, tokens, private keys and passwords (built-in patterns, plus gitleaks when installed). |
+| `pii` | boolean |  | Look for e-mail addresses, phone numbers and card numbers. |
+| `words` | array |  | Extra words or phrases that must not be published (regexes, case-insensitive). |
+| `ocr` | boolean |  | Also OCR kept frames (needs the rushes[ocr] extra). |
+| `on_hit` | string | `fail`, `warn`, `cut` | fail = stop before render; warn = report and continue; cut = drop the sentence and continue. |
+
+## [picture]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `layout` | string | `single`, `pip` | single = the main video; pip = camera file over the main video in a corner. |
+| `pip_corner` | string | `bottom-right`, `bottom-left`, `top-right`, `top-left` | Corner for the camera in pip layouts. |
+| `pip_size` | number | 0.05..0.6 | Camera width as a share of the frame width. |
+| `pip_margin` | number | 0..0.2 | Gap to the frame edges as a share of the frame width. |
+| `fit` | string | `crop`, `pad`, `blur` | How a source with another aspect ratio fills the canvas. |
+| `denoise` | string | `off`, `light`, `medium` | Video denoise (ffmpeg hqdn3d). |
+| `lut` | string |  | Path to a .cube LUT applied to the main video (empty = none). |
+| `eq` | string |  | Extra ffmpeg eq filter arguments for a simple grade, e.g. "contrast=1.03:saturation=1.05". |
+| `plugins` | array |  | Opt-in picture plugins (e.g. "bgblur", "skin"); see docs/stages/picture.md. |
+
+## [audio]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `target_lufs` | number | -31..-5 | Integrated loudness of the master (LUFS). -14 matches YouTube's reference; -16 keeps more dynamics for speech. |
+| `true_peak` | number | -9..0 | True-peak ceiling (dBTP). |
+| `highpass` | number | 0..300 | High-pass filter (Hz) for rumble; 0 = off. |
+| `denoise` | string | `auto`, `off`, `deepfilternet`, `afftdn` | auto = DeepFilterNet if installed, else ffmpeg afftdn; off; deepfilternet; afftdn. |
+| `compress` | boolean |  | Gentle speech leveller (2:1) before loudness normalisation. |
+| `deess` | boolean |  | ffmpeg deesser on the voice. |
+| `music` | string |  | Path to a music bed (licence recorded in the take's manifest); empty = none. |
+| `music_duck_db` | number | 0..40 | Music level under speech, in dB below the voice. |
+
+## [captions]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `burn` | boolean |  | Burn captions into the master. |
+| `style` | string | `clean`, `highlight` | clean = phrase appears; highlight = active word emphasised (vertical formats). |
+| `max_chars` | integer | 8..80 | Maximum characters per caption line. |
+| `lines` | integer | 1..2 | Lines per caption (1 or 2). |
+| `size` | number | 0.01..0.2 | Font size as a share of the frame height. |
+| `position` | number | 0.1..0.98 | Baseline of the last line as a share of the frame height from the top. |
+| `outline` | number | 0..0.3 | Outline width as a share of the font size. |
+| `srt` | boolean |  | Write captions.srt for platform caption tracks. |
+| `vtt` | boolean |  | Write captions.vtt. |
+| `max_cps` | number | 5.. | Lint: maximum reading speed in characters per second. |
+
+## [render]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `width` | integer | 16.. | Master width in pixels. |
+| `height` | integer | 16.. | Master height in pixels. |
+| `fps` | number | 0.. | Master frame rate; 0 = keep the source rate. |
+| `audio_bitrate` | string |  | AAC bitrate of the master. |
+| `intro` | string |  | Path to an intro clip joined before the edit (empty = none). |
+| `outro` | string |  | Path to an outro clip joined after the edit (empty = none). |
+| `export_timeline` | boolean |  | Also write an editable timeline (OpenTimelineIO .otio when installed, else an EDL) next to the master. |
+
+## [qa]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `loudness_tolerance` | number | 0.. | Master integrated loudness must be within this many LU of the target. |
+| `max_true_peak` | number | ..0 | Master true peak must be at or below this (dBTP). |
+| `max_black` | number | 0.. | Longest allowed black run (s) outside the last 3 s. |
+| `max_freeze` | number | 0.. | Longest allowed frozen-picture run (s); 0 = do not check. |
+| `av_sync_ms` | number | 0.. | Maximum audio/video duration difference (ms). |
+| `max_pause` | number | 0.. | Longest pause left between words in the master (s). |
+| `contact_sheet` | boolean |  | Write out/contact.jpg (one frame every few seconds) for a quick human or model glance. |
+| `warn_only` | array |  | Gate names that warn instead of failing. |
+
+## [package]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `llm` | boolean |  | Ask the configured LLM for title variants, a description lead and tags (all validated by code). |
+| `title` | string |  | Fixed title (overrides generated titles). {topic} and {take} are substituted. |
+| `description` | string |  | Description template. Fields: {lead} {chapters} {links} {hashtags} {credits}. |
+| `tags` | array |  | Tags always added. |
+| `hashtags` | array |  | Hashtags always added (max 3 are used). |
+| `category` | string |  | Platform category id (YouTube: 22 People & Blogs, 27 Education, 28 Science & Technology, 20 Gaming). |
+| `language` | string |  | Default language of the metadata. |
+| `title_max` | integer | 10..100 | Maximum title length. |
+
+## [thumbnails]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `count` | integer | 0..12 | Number of thumbnail candidates. |
+| `width` | integer | 64.. | Thumbnail width. |
+| `height` | integer | 64.. | Thumbnail height. |
+| `text` | string |  | Text on the thumbnail: a fixed string, "auto" (from the package stage) or "" for none. |
+| `max_words` | integer | 0.. | Scorecard: maximum words of text. |
+
+## [shorts]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `count` | integer | 0..10 | How many vertical clips to cut from the master (0 = none). |
+| `min_s` | number | 3.. | Shortest clip (s). |
+| `max_s` | number | 5.. | Longest clip (s). |
+| `width` | integer | 16.. | Clip width. |
+| `height` | integer | 16.. | Clip height. |
+| `fit` | string | `crop`, `blur`, `pad` | How the landscape source fills the vertical frame. |
+
+## [publish]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `target` | string | `youtube`, `none` | Where `rushes publish` uploads. |
+| `privacy` | string | `private`, `unlisted`, `public` | Upload privacy. Always sent explicitly and read back. public also needs --confirm-public on the command line. |
+| `made_for_kids` | boolean |  | selfDeclaredMadeForKids. |
+| `synthetic_media` | boolean |  | containsSyntheticMedia (realistic altered or generated content). |
+| `paid_placement` | boolean |  | Declares paid product placement. |
+| `publish_at` | string |  | ISO 8601 time for a scheduled publish (privacy stays private until then). |
+| `playlist` | string |  | Playlist id to add the upload to (empty = none). |
+
+## [lint]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `banned` | array |  | Regexes that must never appear in public text (titles, descriptions, captions). |
+| `soft` | array |  | Regexes that are reported for a second look but do not fail. |
+| `proper` | object |  | Spelling fixes applied to captions and metadata: lower-case word -> correct form. |
+
+## [llm]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `provider` | string | `none`, `openai-compatible`, `openai`, `anthropic` | none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. |
+| `base_url` | string |  | Base URL for openai-compatible servers, e.g. http://127.0.0.1:8080/v1 (llama.cpp) or http://127.0.0.1:11434/v1 (Ollama). |
+| `model` | string |  | Model name sent to the provider. |
+| `api_key_env` | string |  | Environment variable holding the API key (never put keys in profiles). |
+| `timeout` | integer | 1.. | Request timeout in seconds. |
+| `max_tokens` | integer | 64.. | Maximum tokens per reply. |
+
+## brand.toml `[brand]`
+
+| Key | Type | What it does |
+|---|---|---|
+| `name` | string | Creator or show name (used in descriptions, never invented by a model). |
+| `font` | string | Caption/thumbnail font family name (must be installed or in font_dir). |
+| `font_dir` | string | Folder with font files for libass and the thumbnail renderer. |
+| `text_color` | string | Caption text colour, #RRGGBB. |
+| `outline_color` | string | Caption outline colour, #RRGGBB. |
+| `accent_color` | string | Accent colour for highlights and thumbnails, #RRGGBB. |
+| `logo` | string | Path to a logo image (thumbnails). |
+| `links` | object | Links listed in descriptions: label -> URL. |
+| `credits` | string | Credits line for the description (music, footage). |

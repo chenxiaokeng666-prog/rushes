@@ -1,0 +1,12 @@
+# Vimeo. Source: https://help.vimeo.com/hc/en-us/articles/12426043233169 (verified 2026-12-08)
+name = "vimeo"
+aspect = "any"
+max_width = 7680
+max_height = 4320
+max_duration_s = 86400
+container = "mp4"
+video_codecs = ["h264", "hevc", "av1"]
+audio_codec = "aac"
+title_max = 128
+description_max = 5000
+verified = "2026-12-08"

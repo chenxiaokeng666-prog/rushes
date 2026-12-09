@@ -1,0 +1,93 @@
+"""qa: deterministic gates on the master. A failed gate stops the run: nothing is derived from a failing master.
+
+Gates: resolution, A/V duration match, integrated loudness and true peak (measured on the delivered AAC), no clipping,
+no black runs, optional frozen-picture check, no long pauses left, platform duration limits, scan clean, EDL valid,
+caption lint, content lint on the captions. Writes out/qa.json and a contact sheet.
+"""
+from __future__ import annotations
+
+import math
+import re
+
+from ..audiolab import measure
+from ..lint import lint_text
+from ..media import detect_runs, probe
+from ..pipeline import Ctx, StageFailed, stage
+from ..util import jload, jsave, log, run
+
+
+def contact_sheet(src: str, dst: str, runtime: float) -> None:
+    step = max(2.0, runtime / 48)
+    n = max(1, int(runtime / step))
+    rows = math.ceil(n / 6)
+    run(["ffmpeg", "-v", "error", "-y", "-i", src, "-vf", f"fps=1/{step:.3f},scale=320:-2,tile=6x{rows}:padding=4:margin=4",
+         "-frames:v", "1", "-q:v", "4", dst])
+
+
+@stage("qa", reads=["qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"],
+       inputs=["out/master.mp4", "work/edl.json", "work/scan.json", "work/captions.json"], outputs=["out/qa.json"])
+def qa(ctx: Ctx) -> None:
+    """Deterministic gates on the master (picture, sound, sync, pauses, platform limits, scan, captions, lint)."""
+    Q = ctx.profile.section("qa")
+    F = ctx.o("master.mp4")
+    pr = probe(F)
+    v = next(s for s in pr["streams"] if s["codec_type"] == "video")
+    a = next((s for s in pr["streams"] if s["codec_type"] == "audio"), None)
+    g: dict[str, bool] = {}
+    info: dict = {}
+    W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
+    g["resolution"] = (v["width"], v["height"]) == (W, H)
+    info["resolution"] = [v["width"], v["height"]]
+    dur = float(pr["format"]["duration"])
+    dv = float(v.get("duration") or dur)
+    da = float(a.get("duration") or dur) if a else 0.0
+    info["durations"] = [round(dv, 3), round(da, 3)]
+    g["av_sync"] = a is not None and abs(dv - da) * 1000 <= float(Q["av_sync_ms"])
+    wav = ctx.w("qa_audio.wav")
+    run(["ffmpeg", "-v", "error", "-y", "-i", F, "-map", "0:a:0", "-c:a", "pcm_f32le", wav])
+    ow = jload(ctx.w("words_out.json")) if ctx.w("words_out.json").exists() else []
+    m = measure(wav, [(w[0], w[1]) for w in ow] or None)
+    wav.unlink()
+    target = float(ctx.p("audio.target_lufs"))
+    info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {"target": target}
+    g["loudness"] = abs(m["I"] - target) <= float(Q["loudness_tolerance"])
+    g["true_peak"] = m["TP"] <= float(Q["max_true_peak"])
+    g["no_clipping"] = m["clipped"] == 0
+    vf = f"scale=320:-2,blackdetect=d={max(0.1, float(Q['max_black'])):.2f}:pix_th=0.06"
+    if float(Q["max_freeze"]) > 0:
+        vf += f",freezedetect=n=0.002:d={float(Q['max_freeze']):.2f}"
+    e = detect_runs(F, vf)
+    blacks = [(float(x), float(y)) for x, y in re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", e)]
+    info["black_runs"] = blacks
+    g["no_black"] = all(b0 > dur - 3 for b0, _ in blacks)
+    if float(Q["max_freeze"]) > 0:
+        fr = [float(x) for x in re.findall(r"freeze_start: ([\d.]+)", e)]
+        info["freeze_starts"] = fr
+        g["no_freeze"] = not fr
+    pauses = [round(b[0] - a_[1], 2) for a_, b in zip(ow, ow[1:]) if b[0] - a_[1] > float(Q["max_pause"])]
+    info["long_pauses"] = pauses[:20]
+    g["pauses"] = not pauses
+    for name, plat in ctx.profile.platforms.items():
+        if (plat.get("aspect") == "9:16") == (H > W) and plat.get("max_duration_s"):
+            g[f"platform_{name}"] = dur <= float(plat["max_duration_s"])
+    edl = jload(ctx.w("edl.json"))
+    g["edl_valid"] = not edl.get("reject")
+    scan = jload(ctx.w("scan.json")) if ctx.w("scan.json").exists() else {"review": []}
+    g["scan_clean"] = not scan.get("review")
+    cj = jload(ctx.w("captions.json")) if ctx.w("captions.json").exists() else {"lint": []}
+    info["caption_lint"] = cj.get("lint", [])[:20]
+    g["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
+    text = " ".join(w[2] for w in ow)
+    hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
+    info["lint_hard"], info["lint_soft"] = hard, soft
+    g["lint"] = not hard
+    warn_only = set(Q.get("warn_only") or [])
+    failed = [k for k, ok in g.items() if not ok and k not in warn_only]
+    warned = [k for k, ok in g.items() if not ok and k in warn_only]
+    if Q["contact_sheet"]:
+        contact_sheet(str(F), str(ctx.o("contact.jpg")), dur)
+    res = {"pass": not failed, "gates": g, "failed": failed, "warned": warned, "info": info, "file": str(F)}
+    jsave(ctx.o("qa.json"), res)
+    log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
+    if failed:
+        raise StageFailed(f"QA gates failed: {failed} (details: out/qa.json). Nothing is derived from a failing master.")

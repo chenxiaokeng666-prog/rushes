@@ -1,0 +1,24 @@
+# screen-tutorial: a screen recording with narration, optionally with a camera in the corner.
+description = "Screen recording with voice-over, optional webcam picture-in-picture"
+extends = "base"
+changelog = ["0.1: initial built-in profile"]
+
+[ingest]
+cam = "*cam*"
+
+[cut]
+max_pause = 0.9            # viewers need a beat to read the screen
+post_roll = 0.45
+
+[picture]
+layout = "pip"             # falls back to single when no camera file is found
+pip_corner = "bottom-right"
+pip_size = 0.2
+fit = "pad"                # never crop UI
+
+[captions]
+size = 0.04
+position = 0.94
+
+[package]
+category = "27"

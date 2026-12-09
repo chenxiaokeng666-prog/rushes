@@ -1,0 +1,7 @@
+# nvidia: CUDA for ASR (faster-whisper / whisper.cpp CUDA), ONNX Runtime CUDA EP, NVENC encoding. pip install "rushes[cuda]".
+name = "nvidia"
+description = "NVIDIA GPU: NVENC encode, CUDA ASR and models"
+[hardware]
+accel = "cuda"
+[transcribe]
+model = "large-v3-turbo"

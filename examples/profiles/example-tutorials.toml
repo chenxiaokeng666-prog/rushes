@@ -1,0 +1,26 @@
+# Example: a creator's screen-tutorial format. Run with:
+#   rushes run ./take --profile example-tutorials --profile-path examples/profiles
+description = "Example Show: screen tutorials"
+extends = "screen-tutorial"
+brand = "brand.toml"
+platforms = ["youtube", "shorts"]
+changelog = ["v1: from screen-tutorial", "v2: tighter pauses after review"]
+
+[cut]
+max_pause = 0.8
+
+[captions]
+max_chars = 28
+
+[audio]
+target_lufs = -14.0
+
+[package]
+tags = ["tutorial"]
+hashtags = ["#tutorial"]
+
+[lint]
+banned = ["\\bcompetitor corp\\b"]     # words this show never publishes
+
+[llm]
+provider = "none"                      # set "openai-compatible" + base_url for a local llama.cpp / Ollama server

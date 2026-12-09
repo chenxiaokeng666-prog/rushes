@@ -1,0 +1,19 @@
+name: Tool request
+description: Suggest a tool for a stage, or a better pick than the current default
+labels: [tool]
+body:
+  - type: input
+    id: stage
+    attributes: {label: Stage, placeholder: "e.g. transcribe, picture, shorts"}
+    validations: {required: true}
+  - type: input
+    id: tool
+    attributes: {label: Tool and link}
+    validations: {required: true}
+  - type: input
+    id: licence
+    attributes: {label: "Licence (code and weights separately)"}
+    validations: {required: true}
+  - type: textarea
+    id: why
+    attributes: {label: Why it is better, description: "Quality, speed, hardware, maintenance. Evidence beats adjectives."}

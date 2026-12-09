@@ -1,0 +1,88 @@
+# qa
+
+**Layer:** gate
+
+## What it does
+
+Runs deterministic checks on the finished master. If any gate fails, the stage fails and the run stops: nothing is derived from a failing master. It writes a JSON report and a contact sheet (a grid of frames) so a person or a model can glance at the whole video quickly.
+
+## v0.1 status
+
+**Full** for the gates below. On the roadmap: VMAF (encode quality against the mezzanine, needs an ffmpeg built with libvmaf) and a lip-sync check (audio onsets against mouth motion).
+
+## Why this tool
+
+Every gate is a measurement against a number, so the same master always gets the same verdict. Loudness and peak are measured on the delivered AAC track, not on the pre-encode mix.
+
+| Gate | What it checks |
+|---|---|
+| `resolution` | Master size equals `render.width` x `render.height`. |
+| `av_sync` | Video and audio durations differ by no more than `qa.av_sync_ms`. |
+| `loudness` | Integrated loudness within `qa.loudness_tolerance` LU of `audio.target_lufs`. |
+| `true_peak` | True peak at or below `qa.max_true_peak`. |
+| `no_clipping` | No clipped samples. |
+| `no_black` | No black run of `qa.max_black` seconds or more, except in the last 3 seconds. |
+| `no_freeze` | No frozen picture for `qa.max_freeze` seconds (only when above 0). |
+| `pauses` | No gap between words longer than `qa.max_pause`. |
+| `platform_<name>` | Duration within the platform's limit, for platforms whose orientation matches the master. |
+| `edl_valid` | The edit list has no validator rejections. |
+| `scan_clean` | `scan` left nothing to review. |
+| `captions` | Caption lint notes stay at or below max(2, one per 20 cues). |
+| `lint` | No hard match from `lint.banned` in the caption text. Soft matches (`lint.soft`) are reported only. |
+
+Alternatives:
+
+| Tool | Licence | Note |
+|---|---|---|
+| ffmpeg-quality-metrics and VMAF | MIT; BSD-2-Clause-Patent | Roadmap. Debian's ffmpeg has no libvmaf filter, so a different build is needed. |
+| pyloudnorm | MIT | Loudness measurement alternative. |
+| A custom lip-sync model | varies | Roadmap; research-grade models have unclear weight licences. |
+
+## Profile keys it reads
+
+`[qa]`, `audio.target_lufs`, `render.width`, `render.height`, `captions.max_chars`, `lint`, `platforms`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `qa.loudness_tolerance` | `1.0` | Allowed distance from the target, in LU. |
+| `qa.max_true_peak` | `-1.0` | True-peak limit in dBTP. |
+| `qa.max_black` | `0.5` | Longest allowed black run, seconds. |
+| `qa.max_freeze` | `0.0` | Longest allowed frozen run, seconds; 0 does not check. |
+| `qa.av_sync_ms` | `100.0` | Maximum audio and video duration difference. |
+| `qa.max_pause` | `1.2` | Longest pause left between words in the master. |
+| `qa.contact_sheet` | `true` | Write `out/contact.jpg`. |
+| `qa.warn_only` | `[]` | Gate names that warn instead of failing. |
+| `lint.banned` | `[]` | Regexes that must never appear in public text. |
+| `lint.soft` | marketing-words regex | Regexes reported but not failed. |
+
+## Inputs and outputs
+
+- Input: `out/master.mp4`, `work/edl.json`, `work/scan.json`, `work/captions.json`, `work/words_out.json`.
+- `out/qa.json`: `pass`, per-gate results, `failed`, `warned`, and details (resolution, durations, loudness figures, black runs, long pauses, caption lint notes).
+- `out/contact.jpg`: contact sheet, one frame every few seconds.
+
+`rushes publish` refuses to run unless `out/qa.json` says `pass`.
+
+## GPU and hardware
+
+CPU only. The checks use ffmpeg analysis filters and NumPy.
+
+## How to drive it
+
+```
+rushes run <take> --profile talking-head --only qa
+rushes run <take> --profile talking-head --set qa.max_freeze=2 --only qa
+rushes run <take> --profile talking-head --set 'qa.warn_only=["pauses"]' --only qa
+rushes run <take> --profile talking-head --set 'lint.banned=["\\bsecret project\\b"]' --only qa
+```
+
+Use `warn_only` sparingly, and only for gates you have looked at and accepted.
+
+## How to update the tool
+
+Registry ids: `ffmpeg-detectors`, `pyloudnorm`, `vmaf-ffmpeg-quality-metrics` (roadmap), `caption-metadata-lint` (built into Rushes).
+
+```
+rushes deps check ffmpeg-detectors vmaf-ffmpeg-quality-metrics
+rushes deps bump vmaf-ffmpeg-quality-metrics
+```

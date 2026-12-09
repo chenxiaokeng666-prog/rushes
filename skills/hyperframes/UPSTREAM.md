@@ -1,0 +1,141 @@
+# Upstream
+
+- Upstream repository: https://github.com/heygen-com/hyperframes
+- Licence (SPDX): Apache-2.0
+- Commit: ac281eec6bc3a997f5ae1c70bdfa38979667620e
+- Commit date: 2026-12-09T05:01:56Z
+- Vendored (shallow clone, files copied verbatim unless listed under Modified): 110 files including this one
+
+## Files vendored (109)
+
+- LICENSE
+- captions-overlay/SKILL.md
+- hyperframes-cli/SKILL.md
+- hyperframes-cli/references/beats.md
+- hyperframes-cli/references/compare-and-batch.md
+- hyperframes-cli/references/conventions.md
+- hyperframes-cli/references/doctor-browser.md
+- hyperframes-cli/references/init-and-scaffold.md
+- hyperframes-cli/references/lint-validate-inspect.md
+- hyperframes-cli/references/preview-render.md
+- hyperframes-cli/references/unattended.md
+- hyperframes-cli/references/upgrade-info-misc.md
+- hyperframes-registry/SKILL.md
+- hyperframes-registry/examples/add-block.md
+- hyperframes-registry/examples/add-component.md
+- hyperframes-registry/references/component-quality-bar.md
+- hyperframes-registry/references/contributing.md
+- hyperframes-registry/references/demo-html-pattern.md
+- hyperframes-registry/references/discovery.md
+- hyperframes-registry/references/install-locations.md
+- hyperframes-registry/references/placeholder-material.md
+- hyperframes-registry/references/search.md
+- hyperframes-registry/references/templates.md
+- hyperframes-registry/references/wiring-blocks.md
+- hyperframes-registry/references/wiring-components.md
+- hyperframes/SKILL.md
+- hyperframes/assets/frame-presets/biennale-yellow/FRAME.md
+- hyperframes/assets/frame-presets/biennale-yellow/caption-skin.html
+- hyperframes/assets/frame-presets/biennale-yellow/frame-showcase.html
+- hyperframes/assets/frame-presets/blockframe/FRAME.md
+- hyperframes/assets/frame-presets/blockframe/caption-skin.html
+- hyperframes/assets/frame-presets/blockframe/frame-showcase.html
+- hyperframes/assets/frame-presets/blue-professional/FRAME.md
+- hyperframes/assets/frame-presets/blue-professional/caption-skin.html
+- hyperframes/assets/frame-presets/blue-professional/frame-showcase.html
+- hyperframes/assets/frame-presets/bold-poster/FRAME.md
+- hyperframes/assets/frame-presets/bold-poster/caption-skin.html
+- hyperframes/assets/frame-presets/bold-poster/frame-showcase.html
+- hyperframes/assets/frame-presets/broadside/FRAME.md
+- hyperframes/assets/frame-presets/broadside/caption-skin.html
+- hyperframes/assets/frame-presets/broadside/frame-showcase.html
+- hyperframes/assets/frame-presets/capsule/FRAME.md
+- hyperframes/assets/frame-presets/capsule/caption-skin.html
+- hyperframes/assets/frame-presets/capsule/frame-showcase.html
+- hyperframes/assets/frame-presets/cartesian/FRAME.md
+- hyperframes/assets/frame-presets/cartesian/caption-skin.html
+- hyperframes/assets/frame-presets/cartesian/frame-showcase.html
+- hyperframes/assets/frame-presets/cobalt-grid/FRAME.md
+- hyperframes/assets/frame-presets/cobalt-grid/caption-skin.html
+- hyperframes/assets/frame-presets/cobalt-grid/frame-showcase.html
+- hyperframes/assets/frame-presets/code-editorial/FRAME.md
+- hyperframes/assets/frame-presets/code-editorial/caption-skin.html
+- hyperframes/assets/frame-presets/code-editorial/fonts/EBGaramond-400.woff2
+- hyperframes/assets/frame-presets/code-editorial/fonts/EBGaramond-700.woff2
+- hyperframes/assets/frame-presets/code-editorial/fonts/Inter-400.woff2
+- hyperframes/assets/frame-presets/code-editorial/fonts/Inter-700.woff2
+- hyperframes/assets/frame-presets/code-editorial/fonts/JetBrainsMono-400.woff2
+- hyperframes/assets/frame-presets/code-editorial/fonts/JetBrainsMono-700.woff2
+- hyperframes/assets/frame-presets/code-editorial/fonts/OFL-eb-garamond.txt
+- hyperframes/assets/frame-presets/code-editorial/fonts/OFL-inter.txt
+- hyperframes/assets/frame-presets/code-editorial/fonts/OFL-jetbrains-mono.txt
+- hyperframes/assets/frame-presets/code-editorial/frame-showcase.html
+- hyperframes/assets/frame-presets/coral/FRAME.md
+- hyperframes/assets/frame-presets/coral/caption-skin.html
+- hyperframes/assets/frame-presets/coral/frame-showcase.html
+- hyperframes/assets/frame-presets/creative-mode/FRAME.md
+- hyperframes/assets/frame-presets/creative-mode/caption-skin.html
+- hyperframes/assets/frame-presets/creative-mode/frame-showcase.html
+- hyperframes/assets/frame-presets/daisy-days/FRAME.md
+- hyperframes/assets/frame-presets/daisy-days/caption-skin.html
+- hyperframes/assets/frame-presets/daisy-days/frame-showcase.html
+- hyperframes/assets/frame-presets/editorial-forest/FRAME.md
+- hyperframes/assets/frame-presets/editorial-forest/caption-skin.html
+- hyperframes/assets/frame-presets/editorial-forest/frame-showcase.html
+- hyperframes/references/captions.md
+- hyperframes/references/film.md
+- hyperframes/references/format.md
+- hyperframes/references/look.md
+- hyperframes/references/motion.md
+- hyperframes/references/overlays.md
+- hyperframes/references/path-tracing.md
+- hyperframes/references/plugin-installation.md
+- hyperframes/references/review.md
+- hyperframes/references/runtimes.md
+- hyperframes/references/skill-lifecycle.md
+- hyperframes/references/sound.md
+- hyperframes/references/spec.md
+- hyperframes/references/story.md
+- hyperframes/references/storyboard-format.md
+- hyperframes/references/storyboard.md
+- hyperframes/references/types/3d.md
+- hyperframes/references/types/character.md
+- hyperframes/references/types/data.md
+- hyperframes/references/types/explainer.md
+- hyperframes/references/types/launch.md
+- hyperframes/references/types/music.md
+- hyperframes/references/types/vertical.md
+- hyperframes/scripts/bake-basemap.mjs
+- hyperframes/scripts/lib/link-safe-write.mjs
+- hyperframes/scripts/lib/literal-media-input.mjs
+- hyperframes/scripts/lib/main-module.mjs
+- hyperframes/scripts/lib/trusted-package.mjs
+- hyperframes/scripts/lib/windows-exe-search.mjs
+- hyperframes/scripts/locate.mjs
+- hyperframes/scripts/plugin-cli.mjs
+- motion-doctrine/SKILL.md
+- motion-doctrine/references/seam-gate.md
+- motion-doctrine/scripts/seam-gate.mjs
+- motion-doctrine/scripts/seam-stamp.mjs
+
+## Excluded
+
+- `skills/media-use` and `skills/reverse-any-video` entirely (telemetry hooks, HeyGen/Gemini cloud keys), plus the other upstream skills (style-sampling, figma, slideshow, remotion-to-hyperframes, changelog-video, cut-the-curve, seam-craft, oversized-cursor).
+- `hyperframes-cli/references/cloud.md` (HeyGen-hosted rendering, needs HeyGen sign-in/API key), `lambda.md` (AWS), `cloudrun.md` (GCP): need cloud accounts/credentials.
+- `hyperframes-cli/references/feedback.md`: sends usage reports to the vendor (telemetry).
+- All `*.test.mjs` files under `hyperframes/scripts/` (upstream tests, reference media-use scripts that are not vendored).
+- Upstream has no NOTICE file; none vendored. The vendored `.agents/skills/motion-doctrine` and `captions-overlay` directories are stored at top level here (`motion-doctrine/`, `captions-overlay/`); `.claude/skills/*` in upstream is a duplicate of `.agents/skills/*`.
+- Upstream paths: `skills/{hyperframes,hyperframes-cli,hyperframes-registry}` and `.agents/skills/{motion-doctrine,captions-overlay}`.
+
+## Modified
+
+Modified by The Rushes authors (telemetry and cloud/account references removed; no other content changed):
+- `hyperframes-cli/SKILL.md`: removed the feedback-after-render line, rows pointing to the excluded cloud/lambda/cloudrun/feedback references, the `share`/`publish`/`cloud`/`lambda`/`cloudrun`/`feedback` command names from tables, the paid-plan `cloud render` hint, and the word "telemetry" from one table row.
+- `hyperframes-cli/references/preview-render.md`: removed the `feedback`, `publish`, "Where to render, and skill attribution" and "Share a video for review" sections; retitled header/intro.
+- `hyperframes-cli/references/upgrade-info-misc.md`: removed the `telemetry` section.
+- `hyperframes-cli/references/conventions.md`, `init-and-scaffold.md`: removed one line each (cloud.md pointer; usage-telemetry `--skill` note).
+- `hyperframes-registry/SKILL.md`, `references/search.md`: removed instructions to send `feedback --search-miss` reports.
+- `hyperframes-registry/references/contributing.md`: removed the `auth login` / `share` example lines.
+- `hyperframes/assets/frame-presets/code-editorial/FRAME.md` and `frame-showcase.html`: replaced one design-vocabulary word (a three-part palette term) with "triad" (repository scrub rule).
+- Not edited, but note: some retained docs mention `/media-use`, `/reverse-any-video` and HeyGen voiceover as optional tools; those skills are not vendored, so treat those mentions as unavailable. `hyperframes/scripts/plugin-cli.mjs` is upstream's npx launcher, kept verbatim.
+- Bundled fonts under `hyperframes/assets/frame-presets/code-editorial/fonts/` carry their own SIL OFL texts (`OFL-*.txt`), kept.

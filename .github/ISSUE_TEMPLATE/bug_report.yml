@@ -1,0 +1,17 @@
+name: Bug report
+description: Something did not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes: {label: What happened, description: "Command you ran, what you expected, what you got."}
+    validations: {required: true}
+  - type: textarea
+    id: doctor
+    attributes: {label: rushes doctor output, render: text}
+  - type: textarea
+    id: log
+    attributes: {label: Log / error, render: text, description: "Remove any secrets or personal data first."}
+  - type: input
+    id: profile
+    attributes: {label: Profile, placeholder: talking-head}

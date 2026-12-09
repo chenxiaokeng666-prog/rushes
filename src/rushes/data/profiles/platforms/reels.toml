@@ -1,0 +1,14 @@
+# Instagram Reels. Source: https://help.instagram.com/1038071743007909 (max length unverified, 2026-12-08)
+name = "reels"
+aspect = "9:16"
+max_width = 1080
+max_height = 1920
+max_duration_s = 900
+min_fps = 30
+container = "mp4"
+video_codecs = ["h264"]
+audio_codec = "aac"
+title_max = 2200
+safe_bottom_px = 300
+safe_right_px = 120
+verified = "2026-12-08"

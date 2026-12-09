@@ -1,0 +1,74 @@
+"""Deterministic lint for every public string: titles, descriptions, tags, captions, thumbnail text.
+
+Hard findings fail the stage; soft findings are reported. Rules are generic; a creator adds their own word lists in
+their profile ([lint] banned / soft, [scan] words) instead of code.
+"""
+from __future__ import annotations
+
+import re
+from typing import Iterable
+
+PLATFORM_LIMITS = {"title": 100, "description": 5000, "tags_chars": 500}
+
+
+def lint_text(text: str, banned: Iterable[str] = (), soft: Iterable[str] = ()) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    hard, sft = [], []
+    for p in banned:
+        for m in re.finditer(p, text, re.I):
+            hard.append(("banned", m.group(0)))
+    for p in soft:
+        for m in re.finditer(p, text, re.I):
+            sft.append(("soft", m.group(0)))
+    return hard, sft
+
+
+def youtube_metadata(title: str, description: str, tags: list[str], limits: dict | None = None) -> list[str]:
+    """YouTube field rules: title 1..100 chars, description <= 5000, tags <= 500 chars total, no < or > anywhere."""
+    lim = {**PLATFORM_LIMITS, **(limits or {})}
+    errs = []
+    if not title.strip():
+        errs.append("title is empty")
+    if len(title) > lim["title"]:
+        errs.append(f"title is {len(title)} chars (max {lim['title']})")
+    if len(description) > lim["description"]:
+        errs.append(f"description is {len(description)} chars (max {lim['description']})")
+    tag_chars = sum(len(t) + (2 if " " in t else 0) for t in tags) + max(0, len(tags) - 1)
+    if tag_chars > lim["tags_chars"]:
+        errs.append(f"tags use {tag_chars} chars (max {lim['tags_chars']})")
+    for name, s in (("title", title), ("description", description), ("tags", " ".join(tags))):
+        if "<" in s or ">" in s:
+            errs.append(f"{name} contains < or > (YouTube rejects them)")
+    return errs
+
+
+def chapters(chs: list[dict], total: float, min_count: int = 3, min_len: float = 10.0) -> list[str]:
+    """YouTube chapter rules: first at 0:00, at least `min_count`, each at least `min_len` seconds long."""
+    errs = []
+    if not chs:
+        return errs
+    if chs[0]["t"] != 0:
+        errs.append("first chapter must start at 0:00")
+    if len(chs) < min_count:
+        errs.append(f"{len(chs)} chapters (need at least {min_count})")
+    ends = [c["t"] for c in chs[1:]] + [total]
+    for c, e in zip(chs, ends):
+        if e - c["t"] < min_len:
+            errs.append(f"chapter '{c['title']}' is {e - c['t']:.1f}s (min {min_len}s)")
+    return errs
+
+
+def captions(cues: list[tuple[float, float, str]], max_chars: int, max_cps: float, lines: int = 1) -> list[str]:
+    """Caption lint: line length, lines per cue, reading speed (characters per second)."""
+    errs = []
+    for t0, t1, text in cues:
+        ls = text.split("\n")
+        if len(ls) > lines:
+            errs.append(f"{t0:.2f}s: {len(ls)} lines (max {lines})")
+        for ln in ls:
+            if len(ln) > max_chars + 4:
+                errs.append(f"{t0:.2f}s: line of {len(ln)} chars (max {max_chars}): {ln!r}")
+        dur = max(t1 - t0, 1e-3)
+        cps = len(text.replace("\n", " ")) / dur
+        if cps > max_cps * 1.5 and dur > 0.3:
+            errs.append(f"{t0:.2f}s: {cps:.0f} chars/s (max {max_cps})")
+    return errs

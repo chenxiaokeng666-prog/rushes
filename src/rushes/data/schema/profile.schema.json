@@ -1,0 +1,853 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "https://rushes.dev/schema/profile.json",
+ "title": "Rushes profile",
+ "type": "object",
+ "additionalProperties": false,
+ "properties": {
+  "name": {
+   "type": "string",
+   "description": "Profile name (defaults to the file name)."
+  },
+  "description": {
+   "type": "string",
+   "description": "One line: what kind of video this profile is for."
+  },
+  "extends": {
+   "type": "string",
+   "description": "Profile this one builds on; only differences need to be written."
+  },
+  "brand": {
+   "type": "string",
+   "description": "Path to a brand.toml (fonts, colours, logo, links), relative to this profile file."
+  },
+  "platforms": {
+   "type": "array",
+   "description": "Delivery targets checked by QA and used by package/shorts (youtube, shorts, tiktok, reels, vimeo).",
+   "items": {
+    "type": "string"
+   }
+  },
+  "changelog": {
+   "type": "array",
+   "description": "One line per edit, newest last, so the format's evolution stays readable.",
+   "items": {
+    "type": "string"
+   }
+  },
+  "stages": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "skip": {
+     "type": "array",
+     "description": "Stage names to skip for this video type (e.g. [\"shorts\"]). Skipped stages pass through.",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "hardware": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "accel": {
+     "type": "string",
+     "description": "Compute backend: auto picks the fastest working one per stage and falls back to CPU.",
+     "enum": [
+      "auto",
+      "cpu",
+      "cuda",
+      "rocm",
+      "vulkan",
+      "vaapi",
+      "qsv",
+      "amf",
+      "metal",
+      "videotoolbox",
+      "directml",
+      "openvino"
+     ]
+    },
+    "codec": {
+     "type": "string",
+     "description": "Delivery video codec for the master.",
+     "enum": [
+      "h264",
+      "hevc",
+      "av1"
+     ]
+    },
+    "quality": {
+     "type": "integer",
+     "description": "Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage.",
+     "minimum": 0,
+     "maximum": 51
+    }
+   }
+  },
+  "ingest": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "main": {
+     "type": "string",
+     "description": "Glob (relative to the take folder) for the main video; empty = the largest video file."
+    },
+    "cam": {
+     "type": "string",
+     "description": "Glob for a separate camera file (picture-in-picture layouts); empty = none."
+    },
+    "audio": {
+     "type": "string",
+     "description": "Glob for a separate audio recorder file to use as the master audio; empty = the main file's audio."
+    },
+    "audio_track": {
+     "type": "integer",
+     "description": "Audio stream index in the main file to use as the voice (0 = first).",
+     "minimum": 0
+    },
+    "sync": {
+     "type": "string",
+     "description": "How extra files are synced to the main file: xcorr (audio cross-correlation) or none.",
+     "enum": [
+      "xcorr",
+      "none"
+     ]
+    }
+   }
+  },
+  "transcribe": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "engine": {
+     "type": "string",
+     "description": "ASR engine. auto = sidecar transcript if present, else whisper.cpp, else faster-whisper, else none.",
+     "enum": [
+      "auto",
+      "whisper.cpp",
+      "faster-whisper",
+      "sidecar",
+      "none"
+     ]
+    },
+    "model": {
+     "type": "string",
+     "description": "Model name for faster-whisper (tiny, base, small, medium, large-v3, large-v3-turbo, distil-*) ."
+    },
+    "whisper_cpp_model": {
+     "type": "string",
+     "description": "Path to a ggml model for whisper.cpp (env RUSHES_WHISPER_MODEL overrides)."
+    },
+    "language": {
+     "type": "string",
+     "description": "Spoken language code, or auto."
+    },
+    "sentence_gap": {
+     "type": "number",
+     "description": "A pause longer than this (s) also ends a sentence once it has 4+ words.",
+     "minimum": 0
+    }
+   }
+  },
+  "retakes": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "Detect retakes, false starts, pure filler and editor talk, and cut them."
+    },
+    "min_shared_words": {
+     "type": "integer",
+     "description": "A sentence restarted by one of the next two with at least this many identical opening words is a dropped take.",
+     "minimum": 2
+    },
+    "filler_words": {
+     "type": "array",
+     "description": "Words that make a sentence pure filler when it has nothing else.",
+     "items": {
+      "type": "string"
+     }
+    },
+    "editor_phrases": {
+     "type": "array",
+     "description": "Regexes for talk aimed at the editor (\"let me say that again\"); matching sentences are cut.",
+     "items": {
+      "type": "string"
+     }
+    },
+    "cut_fragments": {
+     "type": "boolean",
+     "description": "Also cut 1-3 word fragments that do not end a sentence."
+    },
+    "llm": {
+     "type": "boolean",
+     "description": "Ask the configured LLM to flag false starts and tangents too (validated; deterministic flags always win)."
+    }
+   }
+  },
+  "plan": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "chapters": {
+     "type": "boolean",
+     "description": "Build chapters."
+    },
+    "chapter_every": {
+     "type": "number",
+     "description": "Rule-based chapters: target spacing in seconds of output time.",
+     "minimum": 10
+    },
+    "chapter_min_gap": {
+     "type": "number",
+     "description": "Minimum seconds between chapters (YouTube needs 10).",
+     "minimum": 0
+    },
+    "min_chapters": {
+     "type": "integer",
+     "description": "Fewer chapters than this means none are published (YouTube needs 3).",
+     "minimum": 0
+    },
+    "llm": {
+     "type": "boolean",
+     "description": "Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps)."
+    }
+   }
+  },
+  "cut": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "engine": {
+     "type": "string",
+     "description": "words = cut on word boundaries from the transcript; silence = ffmpeg silencedetect; auto-editor = auto-editor's audio analysis; none = keep everything.",
+     "enum": [
+      "words",
+      "silence",
+      "auto-editor",
+      "none"
+     ]
+    },
+    "max_pause": {
+     "type": "number",
+     "description": "Pauses longer than this (s) are tightened.",
+     "minimum": 0.1
+    },
+    "pre_roll": {
+     "type": "number",
+     "description": "Seconds kept before speech starts (breath).",
+     "minimum": 0
+    },
+    "post_roll": {
+     "type": "number",
+     "description": "Seconds kept after speech ends (beat).",
+     "minimum": 0
+    },
+    "min_piece": {
+     "type": "number",
+     "description": "No kept piece shorter than this (s); shorter ones merge into a neighbour.",
+     "minimum": 0
+    },
+    "fade_ms": {
+     "type": "integer",
+     "description": "Audio fade at every cut, in ms (avoids clicks).",
+     "minimum": 0,
+     "maximum": 500
+    },
+    "silence_db": {
+     "type": "number",
+     "description": "silence/auto-editor engines: level (dBFS) below which audio counts as silence.",
+     "maximum": 0
+    },
+    "max_cuts_per_min": {
+     "type": "number",
+     "description": "Warn when there are more jump cuts per minute than this.",
+     "minimum": 0
+    }
+   }
+  },
+  "scan": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "Scan the kept transcript for secrets and personal data before any picture work."
+    },
+    "secrets": {
+     "type": "boolean",
+     "description": "Look for API keys, tokens, private keys and passwords (built-in patterns, plus gitleaks when installed)."
+    },
+    "pii": {
+     "type": "boolean",
+     "description": "Look for e-mail addresses, phone numbers and card numbers."
+    },
+    "words": {
+     "type": "array",
+     "description": "Extra words or phrases that must not be published (regexes, case-insensitive).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "ocr": {
+     "type": "boolean",
+     "description": "Also OCR kept frames (needs the rushes[ocr] extra)."
+    },
+    "on_hit": {
+     "type": "string",
+     "description": "fail = stop before render; warn = report and continue; cut = drop the sentence and continue.",
+     "enum": [
+      "fail",
+      "warn",
+      "cut"
+     ]
+    }
+   }
+  },
+  "picture": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "layout": {
+     "type": "string",
+     "description": "single = the main video; pip = camera file over the main video in a corner.",
+     "enum": [
+      "single",
+      "pip"
+     ]
+    },
+    "pip_corner": {
+     "type": "string",
+     "description": "Corner for the camera in pip layouts.",
+     "enum": [
+      "bottom-right",
+      "bottom-left",
+      "top-right",
+      "top-left"
+     ]
+    },
+    "pip_size": {
+     "type": "number",
+     "description": "Camera width as a share of the frame width.",
+     "minimum": 0.05,
+     "maximum": 0.6
+    },
+    "pip_margin": {
+     "type": "number",
+     "description": "Gap to the frame edges as a share of the frame width.",
+     "minimum": 0,
+     "maximum": 0.2
+    },
+    "fit": {
+     "type": "string",
+     "description": "How a source with another aspect ratio fills the canvas.",
+     "enum": [
+      "crop",
+      "pad",
+      "blur"
+     ]
+    },
+    "denoise": {
+     "type": "string",
+     "description": "Video denoise (ffmpeg hqdn3d).",
+     "enum": [
+      "off",
+      "light",
+      "medium"
+     ]
+    },
+    "lut": {
+     "type": "string",
+     "description": "Path to a .cube LUT applied to the main video (empty = none)."
+    },
+    "eq": {
+     "type": "string",
+     "description": "Extra ffmpeg eq filter arguments for a simple grade, e.g. \"contrast=1.03:saturation=1.05\"."
+    },
+    "plugins": {
+     "type": "array",
+     "description": "Opt-in picture plugins (e.g. \"bgblur\", \"skin\"); see docs/stages/picture.md.",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "audio": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "target_lufs": {
+     "type": "number",
+     "description": "Integrated loudness of the master (LUFS). -14 matches YouTube's reference; -16 keeps more dynamics for speech.",
+     "minimum": -31,
+     "maximum": -5
+    },
+    "true_peak": {
+     "type": "number",
+     "description": "True-peak ceiling (dBTP).",
+     "minimum": -9,
+     "maximum": 0
+    },
+    "highpass": {
+     "type": "number",
+     "description": "High-pass filter (Hz) for rumble; 0 = off.",
+     "minimum": 0,
+     "maximum": 300
+    },
+    "denoise": {
+     "type": "string",
+     "description": "auto = DeepFilterNet if installed, else ffmpeg afftdn; off; deepfilternet; afftdn.",
+     "enum": [
+      "auto",
+      "off",
+      "deepfilternet",
+      "afftdn"
+     ]
+    },
+    "compress": {
+     "type": "boolean",
+     "description": "Gentle speech leveller (2:1) before loudness normalisation."
+    },
+    "deess": {
+     "type": "boolean",
+     "description": "ffmpeg deesser on the voice."
+    },
+    "music": {
+     "type": "string",
+     "description": "Path to a music bed (licence recorded in the take's manifest); empty = none."
+    },
+    "music_duck_db": {
+     "type": "number",
+     "description": "Music level under speech, in dB below the voice.",
+     "minimum": 0,
+     "maximum": 40
+    }
+   }
+  },
+  "captions": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "burn": {
+     "type": "boolean",
+     "description": "Burn captions into the master."
+    },
+    "style": {
+     "type": "string",
+     "description": "clean = phrase appears; highlight = active word emphasised (vertical formats).",
+     "enum": [
+      "clean",
+      "highlight"
+     ]
+    },
+    "max_chars": {
+     "type": "integer",
+     "description": "Maximum characters per caption line.",
+     "minimum": 8,
+     "maximum": 80
+    },
+    "lines": {
+     "type": "integer",
+     "description": "Lines per caption (1 or 2).",
+     "minimum": 1,
+     "maximum": 2
+    },
+    "size": {
+     "type": "number",
+     "description": "Font size as a share of the frame height.",
+     "minimum": 0.01,
+     "maximum": 0.2
+    },
+    "position": {
+     "type": "number",
+     "description": "Baseline of the last line as a share of the frame height from the top.",
+     "minimum": 0.1,
+     "maximum": 0.98
+    },
+    "outline": {
+     "type": "number",
+     "description": "Outline width as a share of the font size.",
+     "minimum": 0,
+     "maximum": 0.3
+    },
+    "srt": {
+     "type": "boolean",
+     "description": "Write captions.srt for platform caption tracks."
+    },
+    "vtt": {
+     "type": "boolean",
+     "description": "Write captions.vtt."
+    },
+    "max_cps": {
+     "type": "number",
+     "description": "Lint: maximum reading speed in characters per second.",
+     "minimum": 5
+    }
+   }
+  },
+  "render": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "width": {
+     "type": "integer",
+     "description": "Master width in pixels.",
+     "minimum": 16
+    },
+    "height": {
+     "type": "integer",
+     "description": "Master height in pixels.",
+     "minimum": 16
+    },
+    "fps": {
+     "type": "number",
+     "description": "Master frame rate; 0 = keep the source rate.",
+     "minimum": 0
+    },
+    "audio_bitrate": {
+     "type": "string",
+     "description": "AAC bitrate of the master."
+    },
+    "intro": {
+     "type": "string",
+     "description": "Path to an intro clip joined before the edit (empty = none)."
+    },
+    "outro": {
+     "type": "string",
+     "description": "Path to an outro clip joined after the edit (empty = none)."
+    },
+    "export_timeline": {
+     "type": "boolean",
+     "description": "Also write an editable timeline (OpenTimelineIO .otio when installed, else an EDL) next to the master."
+    }
+   }
+  },
+  "qa": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "loudness_tolerance": {
+     "type": "number",
+     "description": "Master integrated loudness must be within this many LU of the target.",
+     "minimum": 0
+    },
+    "max_true_peak": {
+     "type": "number",
+     "description": "Master true peak must be at or below this (dBTP).",
+     "maximum": 0
+    },
+    "max_black": {
+     "type": "number",
+     "description": "Longest allowed black run (s) outside the last 3 s.",
+     "minimum": 0
+    },
+    "max_freeze": {
+     "type": "number",
+     "description": "Longest allowed frozen-picture run (s); 0 = do not check.",
+     "minimum": 0
+    },
+    "av_sync_ms": {
+     "type": "number",
+     "description": "Maximum audio/video duration difference (ms).",
+     "minimum": 0
+    },
+    "max_pause": {
+     "type": "number",
+     "description": "Longest pause left between words in the master (s).",
+     "minimum": 0
+    },
+    "contact_sheet": {
+     "type": "boolean",
+     "description": "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance."
+    },
+    "warn_only": {
+     "type": "array",
+     "description": "Gate names that warn instead of failing.",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "package": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "llm": {
+     "type": "boolean",
+     "description": "Ask the configured LLM for title variants, a description lead and tags (all validated by code)."
+    },
+    "title": {
+     "type": "string",
+     "description": "Fixed title (overrides generated titles). {topic} and {take} are substituted."
+    },
+    "description": {
+     "type": "string",
+     "description": "Description template. Fields: {lead} {chapters} {links} {hashtags} {credits}."
+    },
+    "tags": {
+     "type": "array",
+     "description": "Tags always added.",
+     "items": {
+      "type": "string"
+     }
+    },
+    "hashtags": {
+     "type": "array",
+     "description": "Hashtags always added (max 3 are used).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "category": {
+     "type": "string",
+     "description": "Platform category id (YouTube: 22 People & Blogs, 27 Education, 28 Science & Technology, 20 Gaming)."
+    },
+    "language": {
+     "type": "string",
+     "description": "Default language of the metadata."
+    },
+    "title_max": {
+     "type": "integer",
+     "description": "Maximum title length.",
+     "minimum": 10,
+     "maximum": 100
+    }
+   }
+  },
+  "thumbnails": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "count": {
+     "type": "integer",
+     "description": "Number of thumbnail candidates.",
+     "minimum": 0,
+     "maximum": 12
+    },
+    "width": {
+     "type": "integer",
+     "description": "Thumbnail width.",
+     "minimum": 64
+    },
+    "height": {
+     "type": "integer",
+     "description": "Thumbnail height.",
+     "minimum": 64
+    },
+    "text": {
+     "type": "string",
+     "description": "Text on the thumbnail: a fixed string, \"auto\" (from the package stage) or \"\" for none."
+    },
+    "max_words": {
+     "type": "integer",
+     "description": "Scorecard: maximum words of text.",
+     "minimum": 0
+    }
+   }
+  },
+  "shorts": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "count": {
+     "type": "integer",
+     "description": "How many vertical clips to cut from the master (0 = none).",
+     "minimum": 0,
+     "maximum": 10
+    },
+    "min_s": {
+     "type": "number",
+     "description": "Shortest clip (s).",
+     "minimum": 3
+    },
+    "max_s": {
+     "type": "number",
+     "description": "Longest clip (s).",
+     "minimum": 5
+    },
+    "width": {
+     "type": "integer",
+     "description": "Clip width.",
+     "minimum": 16
+    },
+    "height": {
+     "type": "integer",
+     "description": "Clip height.",
+     "minimum": 16
+    },
+    "fit": {
+     "type": "string",
+     "description": "How the landscape source fills the vertical frame.",
+     "enum": [
+      "crop",
+      "blur",
+      "pad"
+     ]
+    }
+   }
+  },
+  "publish": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "target": {
+     "type": "string",
+     "description": "Where `rushes publish` uploads.",
+     "enum": [
+      "youtube",
+      "none"
+     ]
+    },
+    "privacy": {
+     "type": "string",
+     "description": "Upload privacy. Always sent explicitly and read back. public also needs --confirm-public on the command line.",
+     "enum": [
+      "private",
+      "unlisted",
+      "public"
+     ]
+    },
+    "made_for_kids": {
+     "type": "boolean",
+     "description": "selfDeclaredMadeForKids."
+    },
+    "synthetic_media": {
+     "type": "boolean",
+     "description": "containsSyntheticMedia (realistic altered or generated content)."
+    },
+    "paid_placement": {
+     "type": "boolean",
+     "description": "Declares paid product placement."
+    },
+    "publish_at": {
+     "type": "string",
+     "description": "ISO 8601 time for a scheduled publish (privacy stays private until then)."
+    },
+    "playlist": {
+     "type": "string",
+     "description": "Playlist id to add the upload to (empty = none)."
+    }
+   }
+  },
+  "lint": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "banned": {
+     "type": "array",
+     "description": "Regexes that must never appear in public text (titles, descriptions, captions).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "soft": {
+     "type": "array",
+     "description": "Regexes that are reported for a second look but do not fail.",
+     "items": {
+      "type": "string"
+     }
+    },
+    "proper": {
+     "type": "object",
+     "description": "Spelling fixes applied to captions and metadata: lower-case word -> correct form.",
+     "additionalProperties": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "llm": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "provider": {
+     "type": "string",
+     "description": "none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic.",
+     "enum": [
+      "none",
+      "openai-compatible",
+      "openai",
+      "anthropic"
+     ]
+    },
+    "base_url": {
+     "type": "string",
+     "description": "Base URL for openai-compatible servers, e.g. http://127.0.0.1:8080/v1 (llama.cpp) or http://127.0.0.1:11434/v1 (Ollama)."
+    },
+    "model": {
+     "type": "string",
+     "description": "Model name sent to the provider."
+    },
+    "api_key_env": {
+     "type": "string",
+     "description": "Environment variable holding the API key (never put keys in profiles)."
+    },
+    "timeout": {
+     "type": "integer",
+     "description": "Request timeout in seconds.",
+     "minimum": 1
+    },
+    "max_tokens": {
+     "type": "integer",
+     "description": "Maximum tokens per reply.",
+     "minimum": 64
+    }
+   }
+  },
+  "brand_values": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "type": "string",
+     "description": "Creator or show name (used in descriptions, never invented by a model)."
+    },
+    "font": {
+     "type": "string",
+     "description": "Caption/thumbnail font family name (must be installed or in font_dir)."
+    },
+    "font_dir": {
+     "type": "string",
+     "description": "Folder with font files for libass and the thumbnail renderer."
+    },
+    "text_color": {
+     "type": "string",
+     "description": "Caption text colour, #RRGGBB.",
+     "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "outline_color": {
+     "type": "string",
+     "description": "Caption outline colour, #RRGGBB.",
+     "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "accent_color": {
+     "type": "string",
+     "description": "Accent colour for highlights and thumbnails, #RRGGBB.",
+     "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "logo": {
+     "type": "string",
+     "description": "Path to a logo image (thumbnails)."
+    },
+    "links": {
+     "type": "object",
+     "description": "Links listed in descriptions: label -> URL.",
+     "additionalProperties": {
+      "type": "string"
+     }
+    },
+    "credits": {
+     "type": "string",
+     "description": "Credits line for the description (music, footage)."
+    }
+   },
+   "description": "Filled from the brand file; do not set by hand."
+  }
+ }
+}

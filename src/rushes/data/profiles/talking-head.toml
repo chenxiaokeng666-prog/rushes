@@ -1,0 +1,21 @@
+# talking-head: one person speaking to camera. Tight pause trimming, retakes cut, clean captions, -16 LUFS speech.
+description = "One person talking to camera (vlog-style explainer, commentary, update)"
+extends = "base"
+changelog = ["0.1: initial built-in profile"]
+
+[cut]
+engine = "words"
+max_pause = 0.75
+pre_roll = 0.25
+post_roll = 0.32
+
+[picture]
+fit = "crop"
+
+[captions]
+style = "clean"
+max_chars = 32
+
+[audio]
+target_lufs = -16.0
+compress = true

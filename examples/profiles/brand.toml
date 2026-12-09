@@ -1,0 +1,11 @@
+# Example brand file (fictional show). Profiles point at it with: brand = "brand.toml"
+[brand]
+name = "Example Show"
+font = "DejaVu Sans"
+text_color = "#FFFFFF"
+outline_color = "#101010"
+accent_color = "#F2C14E"
+credits = ""
+
+[brand.links]
+Website = "https://example.org"

@@ -1,0 +1,8 @@
+# amd: VAAPI encode on Linux (AMF on Windows), whisper.cpp Vulkan/HIP for ASR, ONNX Runtime ROCm/MIGraphX where available.
+name = "amd"
+description = "AMD GPU: VAAPI/AMF encode, whisper.cpp Vulkan or ROCm"
+[hardware]
+accel = "vaapi"
+[transcribe]
+engine = "auto"
+model = "medium"

@@ -1,0 +1,57 @@
+"""ffprobe / ffmpeg helpers. ffmpeg is always an external program (never linked), whatever its build licence."""
+from __future__ import annotations
+
+import json
+import re
+from fractions import Fraction
+from pathlib import Path
+
+from .util import out, stderr_of
+
+VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mts", ".mxf"}
+AUDIO_EXT = {".wav", ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus"}
+
+
+def probe(p: str | Path) -> dict:
+    return json.loads(out(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", p]))
+
+
+def duration(p: str | Path) -> float:
+    return float(probe(p)["format"]["duration"])
+
+
+def video_stream(pr: dict) -> dict | None:
+    return next((s for s in pr["streams"] if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")), None)
+
+
+def audio_streams(pr: dict) -> list[dict]:
+    return [s for s in pr["streams"] if s.get("codec_type") == "audio"]
+
+
+def fps_of(stream: dict) -> float:
+    r = stream.get("avg_frame_rate") or stream.get("r_frame_rate") or "30/1"
+    try:
+        f = float(Fraction(r))
+    except (ZeroDivisionError, ValueError):
+        f = 0.0
+    return f if f > 0 else 30.0
+
+
+def r128(path: str | Path) -> dict:
+    """EBU R128 integrated loudness, LRA, true peak and momentary/short-term series via ffmpeg ebur128."""
+    e = stderr_of(["ffmpeg", "-hide_banner", "-nostats", "-v", "verbose", "-i", path, "-af",
+                   "ebur128=peak=true:framelog=verbose", "-f", "null", "-"])
+    M = [float(v) for v in re.findall(r"\bM:\s*(-?[\d.]+)", e)]
+    S = [float(v) for v in re.findall(r"\bS:\s*(-?[\d.]+)", e)]
+    summ = e[e.rfind("Summary:"):]
+
+    def g(k: str) -> float:
+        m = re.search(k + r":\s+(-?[\d.]+|-inf)", summ)
+        return float(m.group(1)) if m and m.group(1) != "-inf" else -70.0
+
+    return {"I": g("I"), "LRA": g("LRA"), "TP": g("Peak"), "M_max": max(M) if M else None,
+            "S_max": max(S) if S else None, "M": M, "S": S}
+
+
+def detect_runs(path: str | Path, vf: str) -> str:
+    return stderr_of(["ffmpeg", "-hide_banner", "-i", path, "-vf", vf, "-an", "-f", "null", "-"])

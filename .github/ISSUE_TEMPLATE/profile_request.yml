@@ -1,0 +1,11 @@
+name: Profile request
+description: A video type Rushes should have a built-in profile for
+labels: [profile]
+body:
+  - type: input
+    id: type
+    attributes: {label: Video type}
+    validations: {required: true}
+  - type: textarea
+    id: needs
+    attributes: {label: What makes this type different, description: "Pacing, layout, captions, sound, outputs."}

@@ -1,0 +1,68 @@
+# ingest
+
+**Layer:** source
+
+## What it does
+
+Finds the media files in the take folder, probes the main video, and extracts the master audio as 48 kHz mono float WAV. If there is a separate camera file or a separate audio recorder file, it measures how far each is offset from the master audio by cross-correlation and records the offset. Every later stage works on the master audio's clock.
+
+## v0.1 status
+
+**Full.** Same-clock sync (files that share a timeline, such as one recording with several tracks) and cross-correlation sync are implemented. A multi-device drift check (measure the offset at the start and at the end of the take, then correct for clock drift) with audalign is on the roadmap. Today the offset is measured on the first 180 seconds only and treated as constant.
+
+## Why this tool
+
+- **FFmpeg and ffprobe** (LGPL/GPL, called as separate programs, never linked) do the probing and audio extraction.
+- **NumPy, SciPy and soundfile** (BSD) do the FFT cross-correlation. It needs no clap or sync tone and works on speech.
+
+Alternatives:
+
+| Tool | Licence | Note |
+|---|---|---|
+| audalign | MIT | Planned for multi-device sync and drift. Roadmap. |
+| syncstart | MIT | Command-line sync of two files. Runner-up. |
+| GStreamer | LGPL | Alternative media engine. Not used. |
+
+## Profile keys it reads
+
+The whole `[ingest]` section.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `ingest.main` | `""` | Glob (relative to the take folder) for the main video. Empty means the largest video file. |
+| `ingest.cam` | `""` | Glob for a separate camera file (picture-in-picture layouts). Empty means none. |
+| `ingest.audio` | `""` | Glob for a separate audio recorder file to use as the master audio. Empty means the main file's own audio. |
+| `ingest.audio_track` | `0` | Audio stream index in the main file to use as the voice. |
+| `ingest.sync` | `"xcorr"` | `xcorr` measures offsets by audio cross-correlation. `none` assumes all files start together (offset 0). |
+
+## Inputs and outputs
+
+- Input: the video and audio files in the take folder (the folder itself, not subfolders).
+- `work/ingest.json`: chosen files, duration, size, frame rate, codec, rotation, audio stream count, and `offsets` (seconds, plus a `_confidence` value per measured file).
+- `work/voice.wav`: the master audio, 48 kHz mono.
+- Helper files `work/cam_audio.wav` or `work/main_audio.wav` (8 kHz copies used for sync) when extra files exist.
+
+A confidence below 1.5 prints a "weak peak" warning in the log. Check such an offset by ear before trusting it.
+
+## GPU and hardware
+
+CPU only. Decoding and the correlation are cheap.
+
+## How to drive it
+
+```
+rushes run <take> --profile screen-tutorial --only ingest
+rushes run <take> --profile talking-head --set ingest.main='*main*' --set ingest.audio='*.wav' --only ingest
+rushes run <take> --profile talking-head --set ingest.sync=none --only ingest
+```
+
+The stage fails with a clear message when there is no video file, when only the camera file matched, or when no audio stream can be found.
+
+## How to update the tool
+
+Registry ids: `ffmpeg`, `ffprobe-start-time-offsets-ffmpeg-axcorr`, `audalign` (roadmap).
+
+```
+rushes deps check ffmpeg audalign
+rushes deps bump audalign
+```

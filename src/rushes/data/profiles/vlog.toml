@@ -1,0 +1,19 @@
+# vlog: handheld footage with speech; looser pacing, light denoise, no retake cutting.
+description = "Handheld vlog footage with speech"
+extends = "talking-head"
+changelog = ["0.1: initial built-in profile"]
+
+[retakes]
+enabled = false
+
+[cut]
+max_pause = 1.1
+pre_roll = 0.35
+post_roll = 0.5
+
+[picture]
+denoise = "light"
+eq = "contrast=1.03:saturation=1.06"
+
+[audio]
+denoise = "auto"

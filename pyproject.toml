@@ -1,0 +1,71 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rushes"
+version = "0.1.0"
+description = "Raw footage in, finished video out: a deterministic-first, profile-driven video pipeline for any kind of video, driven by a CLI or an AI agent."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "The Rushes authors" }]
+keywords = ["video", "editing", "ffmpeg", "auto-editor", "whisper", "captions", "youtube", "shorts", "ai-agents", "automation"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Video :: Non-Linear Editor",
+  "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+# Core dependencies: MIT / BSD / Apache only. ffmpeg and every GPL tool are called as external programs.
+dependencies = [
+  "numpy>=1.26",        # BSD-3-Clause
+  "scipy>=1.11",        # BSD-3-Clause
+  "soundfile>=0.12",    # BSD-3-Clause
+  "pysubs2>=1.7",       # MIT
+  "pyyaml>=6.0",        # MIT
+  "jsonschema>=4.20",   # MIT
+  "pillow>=10.0",       # MIT-CMU (HPND)
+]
+
+[project.optional-dependencies]
+asr = ["faster-whisper>=1.1"]                       # MIT; CPU int8 or CUDA
+cut = ["auto-editor>=29"]                           # Unlicense
+audio = ["ffmpeg-normalize>=1.30", "pyloudnorm>=0.1.1"]  # MIT, MIT
+matte = ["rembg[cpu]>=2.0.60"]                      # MIT (always with an explicit BiRefNet model)
+ocr = ["rapidocr>=3.0", "onnxruntime>=1.18"]        # Apache-2.0, MIT
+publish = ["google-api-python-client>=2.100", "google-auth-oauthlib>=1.2"]  # Apache-2.0
+llm-anthropic = ["anthropic>=0.40"]                 # MIT
+cuda = ["faster-whisper>=1.1", "onnxruntime-gpu>=1.18"]   # NVIDIA: CTranslate2 CUDA + ONNX Runtime CUDA EP
+rocm = ["onnxruntime-rocm>=1.18; platform_system == 'Linux'"]  # AMD ROCm EP (wheels from AMD's index; see docs/hardware.md)
+directml = ["onnxruntime-directml>=1.18; platform_system == 'Windows'"]
+apple = ["onnxruntime>=1.18"]                        # CoreML EP ships in the default macOS wheel
+all = ["rushes[asr,cut,audio,ocr,publish]"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+rushes = "rushes.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rushes"]
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+ignore = ["E501", "E731", "B905", "E702", "E701", "E741"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["e2e: end-to-end pipeline run on the sample take (needs ffmpeg)"]

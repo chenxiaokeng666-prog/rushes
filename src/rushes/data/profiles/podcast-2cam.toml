@@ -1,0 +1,26 @@
+# podcast-2cam: two hosts, two cameras, one recorder. v0.1 STUB: audio, cut, captions and packaging work on the main
+# (wide) camera; speaker-driven camera switching (diarization + active speaker) is on the roadmap (docs/stages/cut.md).
+description = "Two-person podcast or interview (v0.1: wide shot only; camera switching on the roadmap)"
+extends = "base"
+changelog = ["0.1: stub profile (no camera switching yet)"]
+
+[ingest]
+main = "*wide*"
+audio = "*recorder*"
+
+[retakes]
+enabled = false            # conversation: do not drop restarted sentences
+
+[cut]
+max_pause = 1.0
+pre_roll = 0.3
+post_roll = 0.4
+
+[audio]
+target_lufs = -16.0
+deess = true
+
+[shorts]
+count = 3
+min_s = 25.0
+max_s = 60.0

@@ -1,0 +1,27 @@
+# gameplay: commentary over game capture. v0.1 STUB: silence-based tightening and captions only; game/voice separation,
+# facecam layout and a highlight scorer are on the roadmap (docs/stages/cut.md).
+description = "Gameplay with commentary (v0.1 stub: silence tightening + captions)"
+extends = "base"
+changelog = ["0.1: stub profile"]
+
+[ingest]
+cam = "*cam*"
+
+[retakes]
+enabled = false
+
+[cut]
+engine = "silence"
+max_pause = 1.5
+silence_db = -40.0
+
+[picture]
+layout = "pip"
+pip_corner = "bottom-left"
+fit = "pad"
+
+[package]
+category = "20"
+
+[shorts]
+count = 2

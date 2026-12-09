@@ -1,0 +1,14 @@
+Rushes
+Copyright 2026 The Rushes authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party material included in this repository keeps its own licence:
+  - skills/auto-editor/   Unlicense    (see skills/auto-editor/LICENSE and UPSTREAM.md)
+  - skills/hyperframes/   Apache-2.0   (see skills/hyperframes/LICENSE and UPSTREAM.md; modified, see UPSTREAM.md)
+  - skills/video-use/     MIT          (see skills/video-use/LICENSE and UPSTREAM.md)
+  - skills/packaging/     MIT          (see skills/packaging/LICENSE and UPSTREAM.md)
+  - examples/sample-take/ CC0-1.0      (see examples/sample-take/MANIFEST.md)
+
+Rushes calls external programs (for example FFmpeg, whisper.cpp, auto-editor, DeepFilterNet, gitleaks) as separate
+processes; they are not distributed with Rushes and keep their own licences. See components/registry.yaml.

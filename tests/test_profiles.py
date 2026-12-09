@@ -1,0 +1,101 @@
+import json
+import tomllib
+
+import pytest
+
+from rushes import profiles as P
+from rushes.schema import SPEC, json_schema, reference_markdown
+
+from .conftest import ROOT
+
+BUILTINS = ["talking-head", "screen-tutorial", "podcast-2cam", "vlog", "gameplay", "short-vertical"]
+
+
+@pytest.mark.parametrize("name", BUILTINS)
+def test_builtin_profiles_valid(name):
+    prof = P.load(name)
+    assert not P.validate(prof)
+    assert prof.get("publish.privacy") == "private"
+
+
+def test_base_has_every_schema_key():
+    base = tomllib.loads((P.BUILTIN / "base.toml").read_text())
+    for sec, keys in SPEC.items():
+        for k in keys:
+            assert k in base.get(sec, {}), f"base.toml is missing [{sec}] {k}"
+
+
+def test_schema_file_in_sync():
+    committed = json.loads((P.DATA / "schema" / "profile.schema.json").read_text())
+    assert committed == json_schema(), "run: rushes profile schema > src/rushes/data/schema/profile.schema.json"
+
+
+def test_reference_doc_in_sync():
+    assert (ROOT / "docs" / "profile-reference.md").read_text() == reference_markdown(), \
+        "run: rushes profile schema --markdown > docs/profile-reference.md"
+
+
+def test_extends_chain_and_provenance():
+    prof = P.load("vlog")                        # vlog -> talking-head -> base
+    names = [p.stem for p in prof.chain]
+    assert names == ["vlog", "talking-head", "base"]
+    assert prof.get("cut.max_pause") == 1.1 and prof.source["cut.max_pause"].endswith("vlog.toml")
+    assert prof.get("picture.fit") == "crop" and prof.source["picture.fit"].endswith("talking-head.toml")
+    assert prof.source["audio.true_peak"].endswith("base.toml")
+
+
+def test_unknown_key_did_you_mean(tmp_path):
+    (tmp_path / "typo.toml").write_text('extends = "talking-head"\n[cut]\nmax_paus = 0.5\n')
+    with pytest.raises(P.ProfileError) as e:
+        P.load("typo", [str(tmp_path)])
+    assert "cut.max_paus" in str(e.value) and "max_pause" in str(e.value)
+
+
+def test_bad_enum_and_type(tmp_path):
+    (tmp_path / "bad.toml").write_text('[publish]\nprivacy = "everyone"\n[cut]\nmax_pause = "long"\n')
+    errs = P.validate(P.load("bad", [str(tmp_path)], validate_it=False))
+    assert any("publish.privacy" in e for e in errs) and any("cut.max_pause" in e for e in errs)
+
+
+def test_set_override_and_hardware():
+    prof = P.load("talking-head", hardware="nvidia", overrides=["cut.max_pause=0.5", 'captions.style="highlight"'])
+    assert prof.get("cut.max_pause") == 0.5 and prof.source["cut.max_pause"] == "--set"
+    assert prof.get("hardware.accel") == "cuda"
+    assert prof.get("captions.style") == "highlight"
+
+
+def test_user_profile_shadows_and_extends_builtin(tmp_path):
+    (tmp_path / "talking-head.toml").write_text('extends = "talking-head"\n[cut]\nmax_pause = 0.6\n')
+    prof = P.load("talking-head", [str(tmp_path)])
+    assert prof.get("cut.max_pause") == 0.6
+    assert prof.get("picture.fit") == "crop"     # still inherits the built-in talking-head
+
+
+def test_brand_file(tmp_path):
+    (tmp_path / "brand.toml").write_text('[brand]\nname = "Example Show"\naccent_color = "#ff8800"\n[brand.links]\nSite = "https://example.org"\n')
+    (tmp_path / "show.toml").write_text('extends = "talking-head"\nbrand = "brand.toml"\n')
+    prof = P.load("show", [str(tmp_path)])
+    assert prof.get("brand_values.accent_color") == "#ff8800"
+    assert prof.get("brand_values.links") == {"Site": "https://example.org"}
+
+
+def test_diff_and_new(tmp_path):
+    rows = P.diff(P.load("talking-head"), P.load("short-vertical"))
+    assert any(k == "render.height" for k, _, _ in rows)
+    p = P.new("mine", "screen-tutorial", tmp_path)
+    prof = P.load("mine", [str(tmp_path)])
+    assert prof.get("picture.layout") == "pip" and p.exists()
+
+
+def test_extends_loop(tmp_path):
+    (tmp_path / "a.toml").write_text('extends = "b"\n')
+    (tmp_path / "b.toml").write_text('extends = "a"\n')
+    with pytest.raises(P.ProfileError, match="loop"):
+        P.load("a", [str(tmp_path)])
+
+
+def test_cache_subset_only_read_keys():
+    a = P.load("talking-head")
+    b = P.load("talking-head", overrides=["captions.max_chars=20"])
+    assert a.subset(["cut"]) == b.subset(["cut"])
+    assert a.subset(["captions"]) != b.subset(["captions"])

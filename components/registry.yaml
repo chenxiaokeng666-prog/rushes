@@ -1,0 +1,2098 @@
+# Rushes component registry: every third-party tool, library, model and agent skill Rushes uses, recommends or rejects.
+# One entry per component. `rushes deps check` polls each update_source; `rushes deps bump <id>` rewrites pinned_version;
+# `rushes deps docs` generates docs/components/. The nightly workflow (.github/workflows/deps-nightly.yml) does all three
+# and runs the sample take through the QA gates before opening a PR.
+#
+# Fields
+#   licence_fit_for_core: core      = MIT/Apache/BSD/ISC/Unlicense/CC0, or an LGPL/GPL binary called as an external program
+#                         plugin    = GPL / AGPL / source-available / non-commercial / custom licence: opt-in, user-installed,
+#                                     run out of process, never vendored, off by default, flagged loudly in docs
+#                         reference = ideas or algorithms only; do not depend on or copy code
+#                         exclude   = not used (dead, non-commercial with no need, or conflicts with project rules)
+#   licence_flags: nc, agpl, gpl, source-available, weights-separate, no-licence, telemetry, cloud-key, attribution,
+#                  content-id-risk, node22
+#   hardware_profiles: cpu | cuda | rocm | vulkan | vaapi | apple | qsv
+#   update_source.type: github (git ls-remote tags) | github-commits (HEAD) | pypi | npm | debian | gitlab | docker | hf |
+#                       manual | none (home-built: this repository)
+#   used_by: the Rushes stage that calls it.
+
+schema_version: 1
+as_of: '2026-12-08'
+components:
+- id: ffmpeg
+  stage: foundation
+  name: FFmpeg
+  repo: https://git.ffmpeg.org/ffmpeg.git
+  homepage: https://ffmpeg.org
+  licence: LGPL-2.1+ (GPL-2+ when built with x264/x265, as Debian does)
+  licence_flags:
+  - gpl
+  licence_fit_for_core: core
+  pinned_version: 7.1.6 (Debian 13 7:7.1.6-0+deb13u1)
+  update_source:
+    type: debian
+    id: ffmpeg
+  install: 'apt install ffmpeg   # or a static build with libvmaf when VMAF is wanted'
+  used_by:
+  - ingest
+  - cut
+  - picture
+  - captions
+  - audio
+  - render
+  - qa
+  - shorts
+  fallback: GStreamer 1.26 (gstreamer1.0-plugins-bad va elements)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - vaapi
+  - cuda
+  - qsv
+  - apple
+  - vulkan
+  notes: Call as an external binary only (never link), which keeps the core permissive whatever the build. No libvmaf filter in the Debian build.
+- id: typed-ffmpeg
+  stage: foundation
+  name: typed-ffmpeg
+  repo: https://github.com/lucemia/typed-ffmpeg
+  homepage: https://livefiredev.github.io/typed-ffmpeg/
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v4.6.2
+  update_source:
+    type: pypi
+    id: typed-ffmpeg
+  install: pip install typed-ffmpeg
+  used_by:
+  - render
+  - picture
+  - audio
+  fallback: plain subprocess strings
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - vaapi
+  - cuda
+  - qsv
+  - apple
+  notes: Type-checked filter graphs; ffmpeg-python is stale. Last commit 2026-12-03.
+- id: opentimelineio
+  stage: foundation
+  name: OpenTimelineIO
+  repo: https://github.com/AcademySoftwareFoundation/OpenTimelineIO
+  homepage: https://opentimeline.io
+  licence: Apache-2.0
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v0.18.1
+  update_source:
+    type: pypi
+    id: opentimelineio
+  install: pip install opentimelineio
+  used_by:
+  - plan
+  - export
+  fallback: FCPXML via auto-editor export
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: ASWF project. The edit decision list exported as OTIO lets a human open any auto-edit in Resolve/Kdenlive/Premiere.
+- id: ffprobe-start-time-offsets-ffmpeg-axcorr
+  stage: ingest
+  name: ffprobe start_time offsets + ffmpeg axcorrelate
+  repo: https://git.ffmpeg.org/ffmpeg.git
+  homepage: https://ffmpeg.org/ffmpeg-filters.html#axcorrelate
+  licence: LGPL/GPL (subprocess)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 7.1.6
+  update_source:
+    type: debian
+    id: ffmpeg
+  install: apt install ffmpeg
+  used_by:
+  - ingest
+  fallback: audalign
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Same-clock OBS files need no correlation; separate devices do.
+- id: audalign
+  stage: ingest
+  name: audalign
+  repo: https://github.com/benfmiller/audalign
+  homepage: https://github.com/benfmiller/audalign
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 1.3.2
+  update_source:
+    type: pypi
+    id: audalign
+  install: pip install audalign
+  used_by:
+  - ingest
+  fallback: syncstart (MIT, PyPI syncstart 1.1.1, CLI `syncstart a b -q`)
+  format_coverage:
+  - podcast
+  - vlog
+  - talking-head
+  - music-video
+  hardware_profiles:
+  - cpu
+  notes: First release 2021, 30 releases, last 2026-11-11. ad.align / fine_align / target_align (Python API, no CLI). Handles clap or correlation and drift.
+- id: whisper-cpp
+  stage: transcribe
+  name: whisper.cpp
+  repo: https://github.com/ggml-org/whisper.cpp
+  homepage: https://github.com/ggml-org/whisper.cpp
+  licence: MIT (code); Whisper weights MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v1.9.6
+  update_source:
+    type: github
+    id: ggml-org/whisper.cpp
+  install: cmake -B build -DGGML_VULKAN=1 (or -DGGML_HIP=1 / -DGGML_CUDA=1 / Metal default on macOS) && cmake --build build
+  used_by:
+  - transcribe
+  fallback: faster-whisper (MIT, PyPI faster-whisper 1.2.1) on CPU int8
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - vulkan
+  - rocm
+  - cuda
+  - apple
+  notes: The one ASR runtime with first-class backends on all four hardware profiles. Model large-v3-turbo.
+- id: faster-whisper
+  stage: transcribe
+  name: faster-whisper
+  repo: https://github.com/SYSTRAN/faster-whisper
+  homepage: https://github.com/SYSTRAN/faster-whisper
+  licence: MIT (code); Whisper weights MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 1.2.1
+  update_source:
+    type: pypi
+    id: faster-whisper
+  install: pip install "rushes[asr]"
+  used_by:
+  - transcribe
+  fallback: whisper.cpp, or a sidecar transcript.json
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - cuda
+  notes: CTranslate2 backend; CUDA float16 or CPU int8. The Python-only ASR path (no compiler needed).
+- id: parakeet-tdt-0-6b-v3-via-onnx-asr
+  stage: transcribe
+  name: Parakeet TDT 0.6B v3 via onnx-asr
+  repo: https://github.com/istupakov/onnx-asr
+  homepage: https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+  licence: MIT (onnx-asr); weights CC-BY-4.0
+  licence_flags:
+  - weights-separate
+  - attribution
+  licence_fit_for_core: core
+  pinned_version: v0.12.0
+  update_source:
+    type: pypi
+    id: onnx-asr
+  install: pip install onnx-asr[cpu,hub]
+  used_by:
+  - transcribe
+  fallback: whisper.cpp
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - cuda
+  - rocm
+  - apple
+  notes: About 18x real time on CPU (self-reported), word timestamps by default, 25 European languages. Weights fetched, not vendored.
+- id: whisperx
+  stage: transcribe
+  name: WhisperX (alignment + diarization)
+  repo: https://github.com/m-bain/whisperX
+  homepage: https://github.com/m-bain/whisperX
+  licence: BSD-2-Clause (code); wav2vec2 align models vary; pyannote models gated
+  licence_flags:
+  - weights-separate
+  licence_fit_for_core: core
+  pinned_version: v3.8.6
+  update_source:
+    type: pypi
+    id: whisperx
+  install: pip install whisperx
+  used_by:
+  - transcribe
+  - diarize
+  fallback: keep align.py
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - cuda
+  - rocm
+  - apple
+  notes: About 65 ms word-boundary error (TIMIT). PyTorch; ROCm via AMD gfx1150 wheels.
+- id: crisperwhisper
+  stage: transcribe
+  name: CrisperWhisper (verbatim, fillers)
+  repo: https://github.com/nyrahealth/CrisperWhisper
+  homepage: https://huggingface.co/nyrahealth/CrisperWhisper
+  licence: code MIT; weights CC-BY-NC-4.0 (Nyra Health)
+  licence_flags:
+  - nc
+  - weights-separate
+  licence_fit_for_core: plugin
+  pinned_version: v2.1.0
+  update_source:
+    type: github
+    id: nyrahealth/CrisperWhisper
+  install: optional plugin; user fetches weights
+  used_by:
+  - cut
+  fallback: gap heuristics over WhisperX/Parakeet timings + deterministic filler lexicon (rushes retakes stage)
+  format_coverage:
+  - talking-head
+  - podcast
+  - screen-tutorial
+  hardware_profiles:
+  - cuda
+  - rocm
+  - cpu
+  notes: 'Best filler/repeat recall and ~30 ms boundaries, but NC weights: never default, never vendored.'
+- id: auto-editor
+  stage: cut
+  name: auto-editor
+  repo: https://github.com/WyattBlue/auto-editor
+  homepage: https://auto-editor.com
+  licence: Unlicense
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 31.12.0
+  update_source:
+    type: pypi
+    id: auto-editor
+  install: pip install auto-editor
+  used_by:
+  - cut
+  fallback: ffmpeg silencedetect with noise-floor-relative threshold
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Since 2020, 163 releases; bus factor 1. Asymmetric --margin, speed-up instead of cut, exports Resolve/Premiere/FCP/ Kdenlive/EDL timelines. Ships official agent skills (5 SKILL.md, Unlicense).
+    Does not detect fillers or retakes.
+- id: retake-false-start-detector
+  stage: retakes
+  name: Retake / false-start detector (home)
+  repo: (to build) rushes/retake
+  homepage: ''
+  licence: Apache-2.0 (part of Rushes)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: built-in (v0.1)
+  update_source:
+    type: none
+    id: rushes
+  install: part of Rushes
+  used_by:
+  - cut
+  fallback: MakeMyClip `clip timeline remove-retakes` (MIT, single maintainer) as a reference
+  format_coverage:
+  - talking-head
+  - screen-tutorial
+  - podcast
+  - vlog
+  hardware_profiles:
+  - cpu
+  notes: TRUE GAP. Deterministic "last take wins" sentence-similarity + editor-talk lexicon, then the local LLM for tangents.
+- id: local-llm-via-llama-cpp-server
+  stage: plan
+  name: Local LLM via llama.cpp server (OpenAI-compatible)
+  repo: https://github.com/ggml-org/llama.cpp
+  homepage: https://github.com/ggml-org/llama.cpp
+  licence: MIT (runtime); model weights per model (Qwen3 Apache-2.0)
+  licence_flags:
+  - weights-separate
+  licence_fit_for_core: core
+  pinned_version: track (tags bNNNN, daily)
+  update_source:
+    type: github
+    id: ggml-org/llama.cpp
+  install: build with -DGGML_VULKAN=1 / HIP / CUDA / Metal
+  used_by:
+  - cut
+  - plan
+  - package
+  - shorts
+  - analytics
+  fallback: any OpenAI-compatible endpoint (Ollama, vLLM) or Claude
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - vulkan
+  - rocm
+  - cuda
+  - apple
+  notes: Rushes calls one OpenAI-compatible endpoint; the user picks local or cloud. Validation of every model output is code.
+- id: video-use-packed-transcript-hard-rules
+  stage: plan
+  name: video-use packed transcript + hard rules
+  repo: https://github.com/browser-use/video-use
+  homepage: https://github.com/browser-use/video-use
+  licence: MIT
+  licence_flags:
+  - cloud-key
+  licence_fit_for_core: core
+  pinned_version: 43cfc56 (no releases; last commit 2026-10-08)
+  update_source:
+    type: github-commits
+    id: browser-use/video-use
+  install: vendor helpers/timeline_view.py and the rules text with notice
+  used_by:
+  - plan
+  - qa
+  fallback: none
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Only 23 commits; transcribe.py hard-requires ElevenLabs, so do not adopt the tool, only the MIT rules and timeline_view.
+- id: screen-studio-effects
+  stage: screen
+  name: Screen-Studio-Effects (zoom spring + cursor interpolation math)
+  repo: https://github.com/pythonlearner1025/Screen-Studio-Effects
+  homepage: https://github.com/pythonlearner1025/Screen-Studio-Effects
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: HEAD 2026-03-14 (no releases)
+  update_source:
+    type: github-commits
+    id: pythonlearner1025/Screen-Studio-Effects
+  install: vendor the TS/Rust math with notice
+  used_by:
+  - screen
+  fallback: Cap zoom_spring.rs as reference only (AGPL)
+  format_coverage:
+  - screen-tutorial
+  - product-demo
+  - gameplay
+  hardware_profiles:
+  - cpu
+  notes: Tiny project; vendor, don't depend. Constants ported from Cap.
+- id: openscreen
+  stage: screen
+  name: OpenScreen (maintained fork)
+  repo: https://github.com/getopenscreen/openscreen
+  homepage: https://github.com/getopenscreen/openscreen
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: track HEAD (siddharthvaddem/openscreen v1.5.0 is archived)
+  update_source:
+    type: github
+    id: getopenscreen/openscreen
+  install: npm / release binary
+  used_by:
+  - capture
+  fallback: OBS + the Rushes input logger
+  format_coverage:
+  - screen-tutorial
+  - product-demo
+  hardware_profiles:
+  - cpu
+  notes: Headless `openscreen export x.openscreen -o out.mp4 --json`. Linux records cursor position only, no clicks. Importing an arbitrary existing recording is not documented.
+- id: cap
+  stage: screen
+  name: Cap
+  repo: https://github.com/CapSoftware/Cap
+  homepage: https://cap.so
+  licence: AGPL-3.0 (cap-camera* and scap-* crates MIT)
+  licence_flags:
+  - agpl
+  licence_fit_for_core: reference
+  pinned_version: cap-v0.6.3
+  update_source:
+    type: github
+    id: CapSoftware/Cap
+  install: n/a
+  used_by:
+  - screen
+  fallback: n/a
+  format_coverage:
+  - screen-tutorial
+  - product-demo
+  hardware_profiles:
+  - cpu
+  notes: Mature (2023, 194 authors) Screen-Studio-style recorder; GUI app, not headless for existing footage. Read crates/rendering/src/zoom_spring.rs for the algorithm, never copy. Recordly (AGPL) and
+    Screenity (GPL, Chrome extension) same verdict.
+- id: input-event-logger
+  stage: screen
+  name: Input event logger (home)
+  repo: (to build) rushes/inputlog
+  homepage: ''
+  licence: Apache-2.0 (part of Rushes, roadmap)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: n/a
+  update_source:
+    type: none
+    id: rushes
+  install: part of Rushes (pynput on Windows/macOS, python-evdev / libinput on Linux)
+  used_by:
+  - capture
+  - screen
+  fallback: OCR + frame-difference activity (rushes analysis)
+  format_coverage:
+  - screen-tutorial
+  - product-demo
+  - gameplay
+  hardware_profiles:
+  - cpu
+  notes: TRUE GAP. No mature tool takes cursor/click logs + an existing video and emits a zoom path. Writes JSONL {t, x, y, button} against the recorder's start time.
+- id: sam-3
+  stage: picture
+  name: SAM 3
+  repo: https://github.com/facebookresearch/sam3
+  homepage: https://ai.meta.com/sam3
+  licence: SAM License (Meta custom; commercial use allowed with prohibited-use list)
+  licence_flags:
+  - weights-separate
+  licence_fit_for_core: plugin
+  pinned_version: HEAD 2026-12-08 (no tags)
+  update_source:
+    type: github-commits
+    id: facebookresearch/sam3
+  install: optional plugin; pip from git; weights gated on HF
+  used_by:
+  - matte
+  fallback: MediaPipe selfie segmentation (Apache-2.0)
+  format_coverage:
+  - talking-head
+  - vlog
+  - podcast
+  - gameplay
+  - vertical
+  hardware_profiles:
+  - cuda
+  - rocm
+  - cpu
+  notes: Text prompt "person" -> track. Custom licence, so plugin not core.
+- id: matanyone-2
+  stage: picture
+  name: MatAnyone 2
+  repo: https://github.com/pq-yang/MatAnyone2
+  homepage: https://github.com/pq-yang/MatAnyone2
+  licence: S-Lab License 1.0 (non-commercial)
+  licence_flags:
+  - nc
+  licence_fit_for_core: plugin
+  pinned_version: v1.0.0
+  update_source:
+    type: github
+    id: pq-yang/MatAnyone2
+  install: optional plugin, user-installed
+  used_by:
+  - matte
+  fallback: BiRefNet-HR-matting per frame + temporal alpha smoothing (MIT)
+  format_coverage:
+  - talking-head
+  - vlog
+  - podcast
+  - gameplay
+  - vertical
+  hardware_profiles:
+  - cuda
+  - rocm
+  notes: 'Best open video matte (VideoMatte240K MAD 4.04 vs RVM portrait 10.89). 22 GB at 2K: run at ~1080p and upsample alpha.'
+- id: birefnet
+  stage: picture
+  name: BiRefNet (via rembg)
+  repo: https://github.com/ZhengPeng7/BiRefNet
+  homepage: https://huggingface.co/ZhengPeng7/BiRefNet_HR-matting
+  licence: MIT (code and weights)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: HEAD 2026-12-05 (no tags); rembg v2.0.90
+  update_source:
+    type: pypi
+    id: rembg
+  install: pip install "rembg[cpu]"  (or rembg[gpu] / rembg[rocm])
+  used_by:
+  - matte
+  - thumbnail
+  fallback: MediaPipe selfie segmentation
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - cuda
+  - rocm
+  - apple
+  notes: Never use rembg's default bria-rmbg (CC BY-NC). Use -m birefnet-portrait / birefnet-hr-matting and -dc decontamination. No temporal variant, so video needs a deterministic alpha filter (home code).
+- id: video-depth-anything
+  stage: picture
+  name: Video Depth Anything (Small)
+  repo: https://github.com/DepthAnything/Video-Depth-Anything
+  homepage: https://videodepthanything.github.io
+  licence: Apache-2.0 (Small); Base/Large CC-BY-NC-4.0
+  licence_flags:
+  - weights-separate
+  licence_fit_for_core: core
+  pinned_version: v1.3.1
+  update_source:
+    type: github
+    id: DepthAnything/Video-Depth-Anything
+  install: pip from git; fetch Small weights only
+  used_by:
+  - bokeh
+  fallback: flat blur of a clean background plate
+  format_coverage:
+  - talking-head
+  - vlog
+  - podcast
+  hardware_profiles:
+  - cuda
+  - rocm
+  - cpu
+  notes: Last commit 2025-10. Only the Small model is permissive; gate Base/Large behind an explicit NC flag.
+- id: mediapipe
+  stage: picture
+  name: MediaPipe
+  repo: https://github.com/google-ai-edge/mediapipe
+  homepage: https://ai.google.dev/edge/mediapipe
+  licence: Apache-2.0
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v1.3.0
+  update_source:
+    type: pypi
+    id: mediapipe
+  install: pip install mediapipe
+  used_by:
+  - skin
+  - picture
+  - thumbnail
+  - shorts
+  fallback: OpenCV YuNet (rushes analysis)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - apple
+  notes: Face landmarks + blendshapes for skin masks, expression picking and reframing.
+- id: colour-science-ffmpeg-lut3d
+  stage: picture
+  name: colour-science + ffmpeg lut3d (+ OpenColorIO)
+  repo: https://github.com/colour-science/colour
+  homepage: https://www.colour-science.org
+  licence: BSD-3-Clause (colour); OCIO BSD-3-Clause
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: colour-science 0.4.7; OpenColorIO v2.6.0
+  update_source:
+    type: pypi
+    id: colour-science
+  install: pip install colour-science opencolorio
+  used_by:
+  - grade
+  fallback: ffmpeg grayworld + colortemperature + eq
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - vulkan
+  notes: Pipeline = measure (face-patch white balance, luma) -> generate .cube with colour-science -> apply with ffmpeg lut3d. OCIO only when ACES/camera log footage is involved. Ship no third-party LUT
+    packs (licences vary).
+- id: skin-retouch
+  stage: picture
+  name: Skin retouch (home, deterministic)
+  repo: this repository (rushes skin)
+  homepage: ''
+  licence: Apache-2.0 (part of Rushes, roadmap)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: n/a
+  update_source:
+    type: none
+    id: rushes
+  install: part of Rushes
+  used_by:
+  - picture
+  fallback: 'off'
+  format_coverage:
+  - talking-head
+  - vlog
+  - podcast
+  hardware_profiles:
+  - cpu
+  notes: TRUE GAP. Open retouch tools are generative (GFPGAN/CodeFormer, which change identity) or GUI. Frequency separation + Lab redness pull through a MediaPipe mask, faint by default.
+- id: gyroflow
+  stage: picture
+  name: Gyroflow
+  repo: https://github.com/gyroflow/gyroflow
+  homepage: https://gyroflow.xyz
+  licence: GPL-3.0
+  licence_flags:
+  - gpl
+  licence_fit_for_core: plugin
+  pinned_version: track releases
+  update_source:
+    type: github
+    id: gyroflow/gyroflow
+  install: optional plugin (CLI binary)
+  used_by:
+  - stabilize
+  fallback: ffmpeg vidstabdetect/vidstabtransform (vid.stab, GPL in the ffmpeg build, called as subprocess)
+  format_coverage:
+  - vlog
+  - music-video
+  hardware_profiles:
+  - cpu
+  - vulkan
+  - cuda
+  - apple
+  notes: Gyro-data stabilization for action cams/phones; has a CLI. Optional.
+- id: deepfilternet3
+  stage: audio
+  name: DeepFilterNet3
+  repo: https://github.com/Rikorose/DeepFilterNet
+  homepage: https://github.com/Rikorose/DeepFilterNet
+  licence: MIT OR Apache-2.0 (code and weights)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v0.5.6 (2023-08; repo active 2026-11)
+  update_source:
+    type: github
+    id: Rikorose/DeepFilterNet
+  install: release binary deep-filter or pip install deepfilternet
+  used_by:
+  - audio
+  fallback: ffmpeg arnndn (RNNoise, BSD-3) / GTCRN ONNX (MIT; weights licence unstated)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - cuda
+  notes: ~22x real time on one desktop core. No permissive CPU successor beats it (DPDFNet is NC-ND).
+- id: ffmpeg-voice-chain
+  stage: audio
+  name: ffmpeg voice chain (highpass, adeclick, deesser, acompressor, alimiter)
+  repo: https://git.ffmpeg.org/ffmpeg.git
+  homepage: https://ffmpeg.org/ffmpeg-filters.html
+  licence: LGPL/GPL (subprocess)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 7.1.6
+  update_source:
+    type: debian
+    id: ffmpeg
+  install: apt install ffmpeg
+  used_by:
+  - audio
+  fallback: LSP Plugins via lv2apply / ffmpeg lv2 (LGPL-3, plugin)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: No mature open dedicated mouth-click / breath / plosive tool exists; adeclick + expander + 80-100 Hz highpass.
+- id: lsp-plugins
+  stage: audio
+  name: LSP Plugins
+  repo: https://github.com/lsp-plugins/lsp-plugins
+  homepage: https://lsp-plug.in
+  licence: LGPL-3.0
+  licence_flags: []
+  licence_fit_for_core: plugin
+  pinned_version: 1.2.21 (Debian trixie)
+  update_source:
+    type: debian
+    id: lsp-plugins
+  install: apt install lsp-plugins-lv2 lilv-utils
+  used_by:
+  - audio
+  fallback: ffmpeg filters
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Run via `lv2apply -i in.wav -o out.wav <URI>`; user-installed.
+- id: pedalboard
+  stage: audio
+  name: pedalboard (Spotify)
+  repo: https://github.com/spotify/pedalboard
+  homepage: https://spotify.github.io/pedalboard/
+  licence: GPL-3.0
+  licence_flags:
+  - gpl
+  licence_fit_for_core: plugin
+  pinned_version: 0.9.26
+  update_source:
+    type: pypi
+    id: pedalboard
+  install: optional plugin, run as a separate script
+  used_by:
+  - audio
+  fallback: ffmpeg
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - apple
+  notes: 'Best Python audio graph and VST3 host, but GPL: never import from the core.'
+- id: ffmpeg-normalize
+  stage: audio
+  name: ffmpeg-normalize
+  repo: https://github.com/slhck/ffmpeg-normalize
+  homepage: https://github.com/slhck/ffmpeg-normalize
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v1.46.2
+  update_source:
+    type: pypi
+    id: ffmpeg-normalize
+  install: pip install ffmpeg-normalize
+  used_by:
+  - audio
+  fallback: own loudnorm two-pass
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: '161 releases. Per-profile targets: -14 LUFS YouTube/Shorts reference, -16 for speech-heavy long form.'
+- id: pyloudnorm
+  stage: audio
+  name: pyloudnorm
+  repo: https://github.com/csteinmetz1/pyloudnorm
+  homepage: https://github.com/csteinmetz1/pyloudnorm
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 0.2.0
+  update_source:
+    type: pypi
+    id: pyloudnorm
+  install: pip install pyloudnorm
+  used_by:
+  - roadmap (v0.1 measures loudness with ffmpeg ebur128)
+  fallback: ffmpeg ebur128
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: In-process LUFS for gates.
+- id: silero-vad
+  stage: audio
+  name: silero-vad
+  repo: https://github.com/snakers4/silero-vad
+  homepage: https://github.com/snakers4/silero-vad
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v6.3
+  update_source:
+    type: pypi
+    id: silero-vad
+  install: pip install silero-vad
+  used_by:
+  - roadmap (v0.1 uses word timings and ffmpeg silencedetect)
+  fallback: ffmpeg sidechaincompress keyed on the voice
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Ducking = VAD mask -> smoothed gain envelope (attack ~50 ms, release 300-500 ms, -12 to -18 dB) applied with ffmpeg volume=eval=frame. More robust than sidechaincompress when the voice has bleed.
+- id: python-audio-separator
+  stage: audio
+  name: python-audio-separator (Demucs/Roformer)
+  repo: https://github.com/nomadkaraoke/python-audio-separator
+  homepage: https://github.com/nomadkaraoke/python-audio-separator
+  licence: MIT (code); model weights vary (check per model)
+  licence_flags:
+  - weights-separate
+  licence_fit_for_core: plugin
+  pinned_version: v0.49.1
+  update_source:
+    type: pypi
+    id: audio-separator
+  install: pip install "audio-separator[cpu]"
+  used_by:
+  - audio
+  fallback: none
+  format_coverage:
+  - gameplay
+  - podcast
+  - vlog
+  hardware_profiles:
+  - cpu
+  - cuda
+  - rocm
+  - apple
+  notes: Plugin because weight licences vary per model.
+- id: youtube-audio-library
+  stage: music
+  name: YouTube Audio Library
+  repo: ''
+  homepage: https://studio.youtube.com (Audio Library); terms https://support.google.com/youtube/answer/3376882
+  licence: YouTube Audio Library terms (some tracks CC BY)
+  licence_flags:
+  - attribution
+  licence_fit_for_core: reference
+  pinned_version: n/a
+  update_source:
+    type: manual
+    id: youtube-audio-library
+  install: manual download into the user's asset library; record track ID + licence in the per-video music manifest
+  used_by:
+  - music
+  fallback: Incompetech (CC BY 4.0, attribution, Content ID claims possible)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: The only source YouTube says won't be Content-ID claimed. No API; never redistributed by Rushes. Pixabay Music, Musopen recordings and Incompetech carry content-id-risk; FMA only per-track CC BY/CC0;
+    BBC RemArc excluded (NC).
+- id: ace-step-1-5
+  stage: music
+  name: ACE-Step 1.5 (local music generation)
+  repo: https://github.com/ace-step/ACE-Step-1.5
+  homepage: https://github.com/ace-step/ACE-Step-1.5
+  licence: Apache-2.0 (repo; page also says MIT - check LICENSE); training data undisclosed
+  licence_flags:
+  - weights-separate
+  licence_fit_for_core: plugin
+  pinned_version: v1.5 (2026-01-28)
+  update_source:
+    type: github
+    id: ace-step/ACE-Step-1.5
+  install: optional plugin
+  used_by:
+  - music
+  fallback: library music
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cuda
+  - rocm
+  - apple
+  - cpu
+  notes: 'Only commercially plausible local generator (MusicGen and YuE weights are NC). Provenance unproven: optional.'
+- id: kenney-audio-packs
+  stage: sfx
+  name: Kenney audio packs
+  repo: ''
+  homepage: https://kenney.nl/assets?q=audio
+  licence: CC0-1.0
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: n/a
+  update_source:
+    type: manual
+    id: kenney.nl
+  install: fetch script into assets/sfx (CC0 may be redistributed)
+  used_by:
+  - sfx
+  fallback: Freesound CC0 via API (token), @remotion/sfx (per-sound licences), game-sfx skill synth
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: 'Only CC0 audio may ship in the public repo. Sonniss GDC (royalty-free, no redistribution, no ML training), Mixkit and ZapSplat: point to, never ship.'
+- id: hyperframes
+  stage: motion
+  name: HyperFrames
+  repo: https://github.com/heygen-com/hyperframes
+  homepage: https://hyperframes.heygen.com
+  licence: Apache-2.0
+  licence_flags:
+  - node22
+  - telemetry
+  licence_fit_for_core: core
+  pinned_version: v0.10.25
+  update_source:
+    type: npm
+    id: hyperframes
+  install: npm i -D hyperframes   (Node >= 22.19)
+  used_by:
+  - motion
+  - captions
+  - thumbnail
+  - intro
+  fallback: Remotion (plugin), ffmpeg drawtext/overlay
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: 'HTML/CSS/GSAP seeked in headless Chrome + ffmpeg. ~450 blocks; Apache skills. Corporate open-core (HeyGen); media-use skill has PostHog telemetry and provider hooks: disable. Needs Node >= 22.19 (check with
+    rushes doctor). Not yet benchmarked inside Rushes.'
+- id: remotion
+  stage: motion
+  name: Remotion
+  repo: https://github.com/remotion-dev/remotion
+  homepage: https://www.remotion.dev
+  licence: Remotion License (source-available; free for individuals / companies <= 3 people; 5.0 counts contractors)
+  licence_flags:
+  - source-available
+  licence_fit_for_core: plugin
+  pinned_version: 4.0.549 (pin 4.x)
+  update_source:
+    type: npm
+    id: remotion
+  install: optional plugin; npm i remotion @remotion/cli @remotion/captions
+  used_by:
+  - motion
+  - captions
+  - thumbnail
+  fallback: HyperFrames
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Largest ecosystem (Elements, remocn MIT, @remotion/captions MIT, official skills). Not OSI-open, so never a core dep of a public MIT project.
+- id: revideo
+  stage: motion
+  name: Revideo
+  repo: https://github.com/midrender/revideo
+  homepage: https://re.video
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v0.11.0
+  update_source:
+    type: npm
+    id: '@revideo/core'
+  install: n/a (watch)
+  used_by:
+  - motion
+  fallback: n/a
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Last commit 2026-07-15; slower than HyperFrames. Watch list only. Motion Canvas (MIT, 3.17.2 from 2024) editor-first.
+- id: manim-community
+  stage: motion
+  name: Manim Community
+  repo: https://github.com/ManimCommunity/manim
+  homepage: https://www.manim.community
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 0.22.1
+  update_source:
+    type: pypi
+    id: manim
+  install: pip install manim
+  used_by:
+  - motion
+  fallback: HyperFrames charts
+  format_coverage:
+  - explainer
+  hardware_profiles:
+  - cpu
+  notes: Diagrams/maths animation for explainers; `manim render -qk scene.py Scene`.
+- id: mlt-melt
+  stage: motion
+  name: MLT / melt (Kdenlive engine)
+  repo: https://github.com/mltframework/mlt
+  homepage: https://www.mltframework.org
+  licence: LGPL-2.1 (framework); some modules GPL
+  licence_flags:
+  - gpl
+  licence_fit_for_core: plugin
+  pinned_version: v7.42.0
+  update_source:
+    type: github
+    id: mltframework/mlt
+  install: apt install melt
+  used_by:
+  - export
+  fallback: OTIO export
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: 'The only full AND mature open NLE engine (since 2003). Optional backend: write .kdenlive/MLT XML so a human can open the auto-edit in Kdenlive; auto-editor already exports Kdenlive.'
+- id: dotlottie-web-lottie-web
+  stage: motion
+  name: dotlottie-web / lottie-web
+  repo: https://github.com/LottieFiles/dotlottie-web
+  homepage: https://lottiefiles.com
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 0.83.2
+  update_source:
+    type: npm
+    id: '@lottiefiles/dotlottie-web'
+  install: npm (inside a HyperFrames composition)
+  used_by:
+  - motion
+  fallback: HyperFrames' Lottie-to-MP4 tool
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Use only Lottie animations whose licence allows commercial use (LottieFiles "Simple License" per file).
+- id: pysubs2-libass
+  stage: captions
+  name: pysubs2 + libass
+  repo: https://github.com/tkarabela/pysubs2
+  homepage: https://pysubs2.readthedocs.io
+  licence: MIT (pysubs2); ISC (libass)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: pysubs2 1.9.1; libass 0.17.5 (Debian 0.17.3)
+  update_source:
+    type: pypi
+    id: pysubs2
+  install: pip install pysubs2; apt install libass9
+  used_by:
+  - captions
+  fallback: HyperFrames captions blocks / @remotion/captions
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Burn ASS with ffmpeg ass=; always also export SRT/VTT for platform caption tracks. Per-word highlight = one Dialogue per word-state, \kt needs libass >= 0.17.0.
+- id: pycaps
+  stage: captions
+  name: pycaps
+  repo: https://github.com/francozanardi/pycaps
+  homepage: https://github.com/francozanardi/pycaps
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v0.3.0 (git only; PyPI "pycaps" is an unrelated project)
+  update_source:
+    type: github
+    id: francozanardi/pycaps
+  install: pip install git+https://github.com/francozanardi/pycaps@v0.3.0
+  used_by:
+  - captions
+  fallback: pysubs2 + libass
+  format_coverage:
+  - vertical
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Self-described very alpha, 208 commits; good template idea. Watch list.
+- id: hardware-encoder-auto-select
+  stage: render
+  name: Hardware encoder auto-select (ffmpeg)
+  repo: https://git.ffmpeg.org/ffmpeg.git
+  homepage: https://support.google.com/youtube/answer/1722171
+  licence: LGPL/GPL (subprocess)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 7.1.6
+  update_source:
+    type: debian
+    id: ffmpeg
+  install: apt install ffmpeg mesa-va-drivers
+  used_by:
+  - render
+  fallback: libx264 / libsvtav1 on CPU
+  format_coverage:
+  - all
+  hardware_profiles:
+  - vaapi
+  - cuda
+  - qsv
+  - apple
+  - cpu
+  notes: 'Profiles: amd-linux = hevc_vaapi/av1_vaapi (e.g. Radeon 780M/890M list AV1 EncSlice); nvidia = *_nvenc; intel = *_qsv; apple = *_videotoolbox; cpu = libx264/libsvtav1. Upload masters at high bitrate
+    (YouTube 4K30 SDR 35-45 Mbps H.264 reference; HEVC/AV1 accepted).'
+- id: svt-av1
+  stage: render
+  name: SVT-AV1
+  repo: https://gitlab.com/AOMediaCodec/SVT-AV1
+  homepage: https://gitlab.com/AOMediaCodec/SVT-AV1
+  licence: BSD-3-Clause-Clear + AOM patent licence
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: Debian 2.3.0 (upstream v4.3.0)
+  update_source:
+    type: gitlab
+    id: AOMediaCodec/SVT-AV1
+  install: apt install libsvtav1enc2 (via ffmpeg libsvtav1)
+  used_by:
+  - render
+  fallback: libx264
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: CPU-only profile's quality encoder.
+- id: ffmpeg-detectors
+  stage: qa
+  name: ffmpeg detectors (ebur128, blackdetect, freezedetect, silencedetect, signalstats, astats)
+  repo: https://git.ffmpeg.org/ffmpeg.git
+  homepage: https://ffmpeg.org/ffmpeg-filters.html
+  licence: LGPL/GPL (subprocess)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 7.1.6
+  update_source:
+    type: debian
+    id: ffmpeg
+  install: apt install ffmpeg
+  used_by:
+  - qa
+  fallback: n/a
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Plus ffprobe stream checks and a per-platform spec check (resolution, fps, duration, size).
+- id: vmaf-ffmpeg-quality-metrics
+  stage: qa
+  name: VMAF / ffmpeg-quality-metrics
+  repo: https://github.com/Netflix/vmaf
+  homepage: https://github.com/Netflix/vmaf
+  licence: BSD-2-Clause-Patent (vmaf); MIT (ffmpeg-quality-metrics)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: vmaf v3.2.1; ffmpeg-quality-metrics 3.14.0
+  update_source:
+    type: pypi
+    id: ffmpeg-quality-metrics
+  install: pip install ffmpeg-quality-metrics; libvmaf needs a non-Debian ffmpeg or the vmaf CLI
+  used_by:
+  - qa
+  fallback: ffmpeg ssim/psnr
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - cuda
+  notes: Debian ffmpeg lacks the libvmaf filter.
+- id: gitleaks
+  stage: qa
+  name: gitleaks (secrets on OCR text)
+  repo: https://github.com/gitleaks/gitleaks
+  homepage: https://gitleaks.io
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v8.30.1 (Debian 8.16 is old)
+  update_source:
+    type: github
+    id: gitleaks/gitleaks
+  install: release binary
+  used_by:
+  - scan
+  fallback: detect-secrets (Apache-2.0, stale since 2024)
+  format_coverage:
+  - screen-tutorial
+  - product-demo
+  - gameplay
+  - all
+  hardware_profiles:
+  - cpu
+  notes: '`gitleaks stdin --report-format json < ocr.txt`. TruffleHog is AGPL and verifies secrets over the network: exclude.'
+- id: microsoft-presidio
+  stage: qa
+  name: Microsoft Presidio (PII on OCR text and transcript)
+  repo: https://github.com/microsoft/presidio
+  homepage: https://microsoft.github.io/presidio/
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: presidio-analyzer 2.2.366
+  update_source:
+    type: pypi
+    id: presidio-analyzer
+  install: pip install presidio-analyzer presidio-image-redactor; python -m spacy download en_core_web_lg
+  used_by:
+  - scan
+  fallback: regexes
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: presidio-image-redactor can also blur detected regions.
+- id: rapidocr
+  stage: qa
+  name: RapidOCR (+ Tesseract)
+  repo: https://github.com/RapidAI/RapidOCR
+  homepage: https://rapidai.github.io/RapidOCRDocs/
+  licence: Apache-2.0 (RapidOCR); Apache-2.0 (Tesseract)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: rapidocr 3.10.1; tesseract 5.5.5 (Debian 5.5.0)
+  update_source:
+    type: pypi
+    id: rapidocr
+  install: pip install rapidocr onnxruntime
+  used_by:
+  - scan
+  - screen
+  - thumbnail-qa
+  fallback: tesseract-ocr (Debian)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - cuda
+  - apple
+  notes: ONNX, light. PaddleOCR 3.8 (Apache) more accurate but heavy.
+- id: caption-metadata-lint
+  stage: qa
+  name: Caption / metadata lint (home)
+  repo: this repository (rushes lint)
+  homepage: ''
+  licence: Apache-2.0 (part of Rushes)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: built-in (v0.1)
+  update_source:
+    type: none
+    id: rushes
+  install: part of Rushes
+  used_by:
+  - qa
+  - package
+  fallback: none
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: TRUE GAP. No open checker for caption CPS/line length, chapter rules (00:00, >=3, >=10 s), title<=100, description<=5000, tags<=500 chars, no < > in title/description, platform caption limits.
+- id: playwright
+  stage: thumbnail
+  name: Playwright (HTML/CSS template render)
+  repo: https://github.com/microsoft/playwright
+  homepage: https://playwright.dev
+  licence: Apache-2.0
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v1.65.2
+  update_source:
+    type: npm
+    id: playwright
+  install: npm i playwright && npx playwright install chromium
+  used_by:
+  - thumbnail
+  fallback: Satori (MPL-2.0, 0.64.3) / Takumi (MIT/Apache) for fixed templates without a browser; HyperFrames still frame
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Real-photo cut-out (BiRefNet) + one focal object + <=4 words; layouts live in the user's profile.
+- id: deepgaze-iie
+  stage: thumbnail
+  name: DeepGaze IIE (saliency)
+  repo: https://github.com/matthias-k/DeepGaze
+  homepage: https://github.com/matthias-k/DeepGaze
+  licence: none found in repo (no LICENSE file at HEAD 2026-08-25)
+  licence_flags:
+  - no-licence
+  licence_fit_for_core: plugin
+  pinned_version: v1.2.0
+  update_source:
+    type: github
+    id: matthias-k/DeepGaze
+  install: optional plugin, user-installed
+  used_by:
+  - thumbnail-qa
+  fallback: OpenCV spectral-residual saliency (Apache-2.0, opencv-contrib)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  - cuda
+  notes: 'State of the art on MIT300 but unlicensed: plugin only until the authors add a licence.'
+- id: thumbnail-scorecard
+  stage: thumbnail
+  name: Thumbnail scorecard (home)
+  repo: (to build) rushes/thumbscore
+  homepage: ''
+  licence: Apache-2.0 (part of Rushes)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: built-in (v0.1)
+  update_source:
+    type: none
+    id: rushes
+  install: part of Rushes
+  used_by:
+  - thumbnail-qa
+  fallback: none
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: 'TRUE GAP. No credible open CTR predictor exists (TubeCLIP is CC BY-NC). Deterministic: render at 320x180 and 168x94, OCR every word, WCAG contrast, face area 20-35 %, <=5 words, timestamp-corner
+    clear, saliency on the focal object. Outcome signal = YouTube Test & Compare (Studio only, no API).'
+- id: real-esrgan-ncnn-vulkan
+  stage: thumbnail
+  name: Real-ESRGAN-ncnn-vulkan
+  repo: https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan
+  homepage: https://github.com/xinntao/Real-ESRGAN
+  licence: MIT (ncnn port); BSD-3 (Real-ESRGAN)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v0.2.0 (old, stable)
+  update_source:
+    type: github
+    id: xinntao/Real-ESRGAN-ncnn-vulkan
+  install: release binary
+  used_by:
+  - thumbnail
+  fallback: Lanczos
+  format_coverage:
+  - all
+  hardware_profiles:
+  - vulkan
+  - cpu
+  notes: For screenshots and backgrounds only, never faces (invents skin texture). Stale but works on any Vulkan GPU.
+- id: youtube-search-suggest-keyword-probe
+  stage: package
+  name: YouTube search-suggest keyword probe
+  repo: ''
+  homepage: https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=TERM
+  licence: n/a (unofficial endpoint)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: n/a
+  update_source:
+    type: manual
+    id: suggestqueries
+  install: none (HTTP GET)
+  used_by:
+  - package
+  fallback: 'none (pytrends is archived since 2025-04: do not use)'
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Undocumented; may change. Use for keyword presence in the first 40 title characters, not as truth.
+- id: chapter-copy-generator
+  stage: package
+  name: Chapter + copy generator (home)
+  repo: this repository (rushes package)
+  homepage: ''
+  licence: Apache-2.0 (part of Rushes)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: built-in (v0.1)
+  update_source:
+    type: none
+    id: rushes
+  install: part of Rushes
+  used_by:
+  - package
+  fallback: none mature (chapter tools found are browser extensions)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: TRUE GAP (thin). Local LLM first, Claude fallback; 5 scored title variants; best-practice text from the yt-* skills.
+- id: google-api-python-client
+  stage: publish
+  name: google-api-python-client (YouTube Data API v3)
+  repo: https://github.com/googleapis/google-api-python-client
+  homepage: https://developers.google.com/youtube/v3
+  licence: Apache-2.0
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 2.204.0 (+ google-auth-oauthlib 1.5.0)
+  update_source:
+    type: pypi
+    id: google-api-python-client
+  install: pip install google-api-python-client google-auth-oauthlib
+  used_by:
+  - publish
+  - analytics
+  fallback: porjo/youtubeuploader (Apache-2.0 Go binary, v1.25.5)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: 'As of Nov 2026 privacyStatus defaults to PUBLIC if omitted and unverified projects are no longer forced private: always send privacyStatus=private explicitly and read it back. videos.insert has
+    its own 100/day bucket; thumbnails.set 50, captions.insert 400, playlistItems.insert 50; status.publishAt for scheduling (private only); containsSyntheticMedia write-only; hasPaidProductPlacement must
+    be set. End screens, cards and Test & Compare are Studio-only (no API).'
+- id: postiz
+  stage: publish
+  name: Postiz (multi-platform scheduler)
+  repo: https://github.com/gitroomhq/postiz-app
+  homepage: https://postiz.com
+  licence: AGPL-3.0
+  licence_flags:
+  - agpl
+  licence_fit_for_core: plugin
+  pinned_version: v2.26.2
+  update_source:
+    type: github
+    id: gitroomhq/postiz-app
+  install: optional plugin, self-hosted Docker bound to 127.0.0.1, talked to over HTTP only
+  used_by:
+  - publish
+  - repurpose
+  fallback: per-platform official APIs (TikTok Content Posting, Instagram Graph Reels, LinkedIn Videos, X v2 media, Vimeo tus)
+  format_coverage:
+  - vertical
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Covers TikTok/Reels/LinkedIn/X/YouTube etc. Each user needs their own approved developer app per platform; TikTok unaudited clients post private only; Instagram needs a publicly reachable video
+    URL (conflicts with no-exposure setups).
+- id: openshorts
+  stage: shorts
+  name: OpenShorts (core)
+  repo: https://github.com/mutonby/openshorts
+  homepage: https://github.com/mutonby/openshorts
+  licence: MIT core; cloud/ source-available commercial
+  licence_flags:
+  - cloud-key
+  licence_fit_for_core: plugin
+  pinned_version: HEAD 2026-12-06 (no releases)
+  update_source:
+    type: github-commits
+    id: mutonby/openshorts
+  install: optional plugin; Docker CPU image, LLM_BASE_URL -> local endpoint, ports on 127.0.0.1
+  used_by:
+  - shorts
+  fallback: AutoClip (MIT, v1.7.1, fully local, no screencast layout)
+  format_coverage:
+  - vertical
+  - screen-tutorial
+  - talking-head
+  - podcast
+  hardware_profiles:
+  - cpu
+  - cuda
+  notes: Only open tool with a SCREENCAST layout. Layout auto-pick/silent clips still want Gemini; no tagged releases. Plugin until it tags releases.
+- id: autoclip
+  stage: shorts
+  name: AutoClip
+  repo: https://github.com/Zhouxiaoka/autoclip
+  homepage: https://github.com/Zhouxiaoka/autoclip
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v1.7.1
+  update_source:
+    type: github
+    id: Zhouxiaoka/autoclip
+  install: CLI `autoclip produce ... --json`, MCP `uvx autoclip-mcp`; Docker API on 127.0.0.1
+  used_by:
+  - shorts
+  fallback: home Shorts finder (rushes shorts stage)
+  format_coverage:
+  - vertical
+  - podcast
+  - talking-head
+  - vlog
+  hardware_profiles:
+  - cpu
+  - cuda
+  notes: Since 2025-08, 29 authors, 45 tags, local Ollama/LM Studio + Whisper/SenseVoice. Not PyPI "autoclip" (unrelated).
+- id: youtube-analytics-api-reporting-api
+  stage: analytics
+  name: YouTube Analytics API + Reporting API (via google-api-python-client) + analytix
+  repo: https://github.com/parafoxia/analytix
+  homepage: https://developers.google.com/youtube/analytics
+  licence: BSD-3-Clause (analytix)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: analytix 5.5.1
+  update_source:
+    type: pypi
+    id: analytix
+  install: pip install analytix sqlite-utils
+  used_by:
+  - analytics
+  fallback: raw google-api-python-client reports.query
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Retention curve = elapsedVideoTimeRatio x audienceWatchRatio/relativeRetentionPerformance (one video per call). Impressions + CTR only in Reporting API channel_reach_* reports (video_thumbnail_impressions_ctr).
+    48-72 h delay.
+- id: retention-to-transcript-learner
+  stage: analytics
+  name: Retention-to-transcript learner (home)
+  repo: (to build) rushes/learn
+  homepage: ''
+  licence: Apache-2.0 (part of Rushes, roadmap)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: n/a
+  update_source:
+    type: none
+    id: rushes
+  install: part of Rushes
+  used_by:
+  - analytics
+  - plan
+  fallback: manual review
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: TRUE GAP. Map curve drops to output-time words via the EDL, tag the edit decision at that point (cut type, view, overlay, pause length), and accumulate per-profile stats that tune plan/cut defaults.
+    No open project does this.
+- id: listmonk
+  stage: repurpose
+  name: listmonk (newsletter)
+  repo: https://github.com/knadh/listmonk
+  homepage: https://listmonk.app
+  licence: AGPL-3.0
+  licence_flags:
+  - agpl
+  licence_fit_for_core: plugin
+  pinned_version: v6.x stable (v7.0.0-beta.3 2026-12-05)
+  update_source:
+    type: github
+    id: knadh/listmonk
+  install: optional plugin; REST API; campaigns created as drafts only
+  used_by:
+  - repurpose
+  fallback: markdown drafts folder (transcript -> newsletter/blog/social drafts via the local LLM + kl-repurpose-video doctrine)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Nothing is sent without the owner's approval; Rushes only writes drafts.
+- id: dvc
+  stage: assets
+  name: DVC (large-asset versioning)
+  repo: https://github.com/iterative/dvc
+  homepage: https://dvc.org
+  licence: Apache-2.0
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 3.67.1
+  update_source:
+    type: pypi
+    id: dvc
+  install: pip install dvc
+  used_by:
+  - assets
+  fallback: git-lfs
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Brand kit = git folder (brand.json tokens, fonts manifest with URL+sha256, LUTs, intro/outro, sfx manifest with licence per file); DVC only when binaries get big. Skip a DAM.
+- id: pyannote-audio
+  stage: diarize
+  name: pyannote.audio
+  repo: https://github.com/pyannote/pyannote-audio
+  homepage: https://huggingface.co/pyannote/speaker-diarization-community-1
+  licence: MIT (code); community-1 weights CC-BY-4.0, gated (accept terms + HF token)
+  licence_flags:
+  - weights-separate
+  - attribution
+  licence_fit_for_core: core
+  pinned_version: 4.2.0
+  update_source:
+    type: pypi
+    id: pyannote.audio
+  install: pip install pyannote.audio; user accepts the HF terms once (documented setup step)
+  used_by:
+  - diarize
+  - multicam
+  fallback: NeMo Sortformer 4spk-v2 (Apache code, CC-BY-4.0 weights, CUDA-first); DiariZen weights are NC (plugin only)
+  format_coverage:
+  - podcast
+  - vlog
+  - talking-head
+  hardware_profiles:
+  - cpu
+  - cuda
+  - rocm
+  - apple
+  notes: 'Precision-2 is a paid hosted API: never default.'
+- id: speaker-driven-camera-switcher
+  stage: multicam
+  name: Speaker-driven camera switcher (home)
+  repo: (to build) rushes/multicam
+  homepage: ''
+  licence: Apache-2.0 (part of Rushes, roadmap)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: n/a
+  update_source:
+    type: none
+    id: rushes
+  install: part of Rushes
+  used_by:
+  - multicam
+  fallback: active-speaker models LR-ASD / Light-ASD / TalkNet-ASD (MIT code, weights unlicensed, research-grade) as optional
+  format_coverage:
+  - podcast
+  hardware_profiles:
+  - cpu
+  notes: TRUE GAP. AutoPod/Descript are paid; podcli is AGPL; podomatic is a README. Diarization segments + min shot length + reaction/wide-shot rules -> EDL/OTIO.
+- id: pyscenedetect
+  stage: broll
+  name: PySceneDetect
+  repo: https://github.com/Breakthrough/PySceneDetect
+  homepage: https://www.scenedetect.com
+  licence: BSD-3-Clause
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 0.7.4
+  update_source:
+    type: pypi
+    id: scenedetect
+  install: pip install scenedetect[opencv]
+  used_by:
+  - broll
+  - music-sync
+  - shorts
+  - gameplay
+  fallback: ffmpeg select='gt(scene,0.3)'
+  format_coverage:
+  - vlog
+  - music-video
+  - gameplay
+  - vertical
+  hardware_profiles:
+  - cpu
+  notes: Mature (since 2014). `scenedetect -i in.mp4 detect-adaptive list-scenes`.
+- id: open-clip-siglip-2
+  stage: broll
+  name: open_clip + SigLIP 2 (local footage retrieval)
+  repo: https://github.com/mlfoundations/open_clip
+  homepage: https://huggingface.co/google/siglip2-base-patch16-224
+  licence: MIT (open_clip); SigLIP 2 weights Apache-2.0
+  licence_flags:
+  - weights-separate
+  licence_fit_for_core: core
+  pinned_version: open_clip_torch 4.2.2; transformers 5.27.0
+  update_source:
+    type: pypi
+    id: open_clip_torch
+  install: pip install open_clip_torch sqlite-vec
+  used_by:
+  - broll
+  fallback: transcript keyword match against filenames/tags
+  format_coverage:
+  - vlog
+  - explainer
+  - product-demo
+  hardware_profiles:
+  - cpu
+  - cuda
+  - rocm
+  - apple
+  notes: Embed sampled frames of the user's own library, match transcript phrases. Stock APIs (Pexels 200/h, Pixabay 100/min) allow per-project lookup only; never ship a pre-indexed stock library.
+- id: vid-stab
+  stage: stabilize
+  name: vid.stab (ffmpeg vidstab filters)
+  repo: https://github.com/georgmartius/vid.stab
+  homepage: https://github.com/georgmartius/vid.stab
+  licence: GPL-2+ (inside GPL ffmpeg builds; called as subprocess)
+  licence_flags:
+  - gpl
+  licence_fit_for_core: core
+  pinned_version: v1.1.2 (via ffmpeg)
+  update_source:
+    type: debian
+    id: libvidstab1.1
+  install: apt install ffmpeg
+  used_by:
+  - stabilize
+  fallback: ffmpeg deshake; Gyroflow plugin for gyro data
+  format_coverage:
+  - vlog
+  - music-video
+  hardware_profiles:
+  - cpu
+  notes: Two-pass vidstabdetect/vidstabtransform. Used through the ffmpeg binary, so the core stays permissive.
+- id: beat-this
+  stage: music-sync
+  name: beat_this (CPJKU)
+  repo: https://github.com/CPJKU/beat_this
+  homepage: https://github.com/CPJKU/beat_this
+  licence: MIT (code and weights)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 1.1.0
+  update_source:
+    type: pypi
+    id: beat-this
+  install: pip install beat-this
+  used_by:
+  - music-sync
+  - motion
+  fallback: librosa (ISC, 1.0.1) beat_track / onset_detect
+  format_coverage:
+  - music-video
+  - vlog
+  - vertical
+  - gameplay
+  hardware_profiles:
+  - cpu
+  - cuda
+  - apple
+  notes: Best open beat/downbeat tracker. madmom (models NC, last release 2018) and essentia (AGPL) excluded from core.
+- id: highlight-scorer
+  stage: gameplay
+  name: Highlight scorer (home)
+  repo: (to build) rushes/highlights
+  homepage: ''
+  licence: Apache-2.0 (part of Rushes, roadmap)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: n/a
+  update_source:
+    type: none
+    id: rushes
+  install: part of Rushes
+  used_by:
+  - gameplay
+  - shorts
+  fallback: none mature (stream-clipper, Auto-clipper, ClipCutter are small and unlicensed; HotClip AGPL)
+  format_coverage:
+  - gameplay
+  hardware_profiles:
+  - cpu
+  notes: 'TRUE GAP. Signals: ebur128 loudness spikes, librosa onset/RMS, VAD-excited speech, chat-rate spikes (if a chat log is given), kill-feed OCR (RapidOCR), PySceneDetect cuts. Deterministic score
+    -> clip windows.'
+- id: rf-detr
+  stage: reframe
+  name: RF-DETR (Apache sizes) + MediaPipe + One-Euro smoothing
+  repo: https://github.com/roboflow/rf-detr
+  homepage: https://rfdetr.roboflow.com
+  licence: Apache-2.0 (Nano/Small/Medium/Large + segmentation); other sizes Roboflow Platform Model License
+  licence_flags:
+  - weights-separate
+  licence_fit_for_core: core
+  pinned_version: rfdetr 1.13.1
+  update_source:
+    type: pypi
+    id: rfdetr
+  install: pip install rfdetr mediapipe
+  used_by:
+  - reframe
+  - shorts
+  fallback: MediaPipe face/pose only
+  format_coverage:
+  - vertical
+  hardware_profiles:
+  - cpu
+  - cuda
+  - apple
+  notes: 'Ultralytics YOLO is AGPL: plugin only. Crop path = detect -> One-Euro filter -> dead zone -> ffmpeg crop.'
+- id: kokoro-82m
+  stage: voiceover
+  name: Kokoro-82M (optional TTS)
+  repo: https://github.com/hexgrad/kokoro
+  homepage: https://huggingface.co/hexgrad/Kokoro-82M
+  licence: Apache-2.0 (code and weights)
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: kokoro 0.9.4
+  update_source:
+    type: pypi
+    id: kokoro
+  install: pip install kokoro
+  used_by:
+  - voiceover
+  fallback: Piper (GPL-3, plugin); F5-TTS weights NC (plugin); Chatterbox retired Aug 2026
+  format_coverage:
+  - explainer
+  - product-demo
+  hardware_profiles:
+  - cpu
+  - cuda
+  - apple
+  notes: Stock voices only. Voice cloning = opt-in plugin with a recorded consent record and watermark; never third parties.
+- id: auto-editor-official-skills
+  stage: skills
+  name: auto-editor official skills
+  repo: https://github.com/WyattBlue/auto-editor
+  homepage: https://auto-editor.com
+  licence: Unlicense
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: '9974393'
+  update_source:
+    type: github-commits
+    id: WyattBlue/auto-editor
+  install: "vendored in skills/auto-editor (commit 9974393)"
+  used_by:
+  - cut
+  fallback: n/a
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Accurate CLI procedure from the tool's author. Best vendorable skill found.
+- id: hyperframes-skills
+  stage: skills
+  name: HyperFrames skills (hyperframes, hyperframes-cli, hyperframes-registry; .agents motion-doctrine, captions-overlay)
+  repo: https://github.com/heygen-com/hyperframes
+  homepage: https://hyperframes.heygen.com
+  licence: Apache-2.0
+  licence_flags:
+  - telemetry
+  - cloud-key
+  licence_fit_for_core: core
+  pinned_version: 'ac281ee'
+  update_source:
+    type: github-commits
+    id: heygen-com/hyperframes
+  install: "vendored in skills/hyperframes without media-use, reverse-any-video, cloud/feedback references (commit ac281ee)"
+  used_by:
+  - motion
+  - captions
+  fallback: Remotion skills (reference)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Deep (87 files in hyperframes) with scripts and tests.
+- id: remotion-official-skills
+  stage: skills
+  name: Remotion official skills
+  repo: https://github.com/remotion-dev/skills
+  homepage: https://www.remotion.dev/skills
+  licence: no LICENSE in the skills repo; Remotion engine source-available
+  licence_flags:
+  - no-licence
+  - source-available
+  licence_fit_for_core: reference
+  pinned_version: 95b307d (2026-12-07; mirrors @remotion/skills 4.0.549)
+  update_source:
+    type: npm
+    id: '@remotion/skills'
+  install: user installs (`npx skills add remotion-dev/skills`) when using the Remotion plugin backend
+  used_by:
+  - motion
+  fallback: HyperFrames skills
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: 14 skills, best-practices router with 129 rule files. High quality; cannot be vendored.
+- id: video-use-rules-timeline-view
+  stage: skills
+  name: video-use rules + timeline_view
+  repo: https://github.com/browser-use/video-use
+  homepage: https://github.com/browser-use/video-use
+  licence: MIT
+  licence_flags:
+  - cloud-key
+  licence_fit_for_core: core
+  pinned_version: '43cfc56'
+  update_source:
+    type: github-commits
+    id: browser-use/video-use
+  install: "vendored in skills/video-use: RULES.md + helpers/timeline_view.py (commit 43cfc56)"
+  used_by:
+  - plan
+  - qa
+  fallback: n/a
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: 30 ms fades, subtitles last, word-boundary snapping, captions on output-time offsets.
+- id: scarlet-editing-intent-skills
+  stage: skills
+  name: Scarlet editing-intent skills (talking-head, frame-screen, music-under-speech, dialogue-pass, punch-in, hook, b-roll...)
+  repo: https://github.com/Forward-Future/scarlet
+  homepage: https://github.com/Forward-Future/scarlet
+  licence: MIT
+  licence_flags:
+  - telemetry
+  licence_fit_for_core: core
+  pinned_version: v0.1.1237
+  update_source:
+    type: github
+    id: Forward-Future/scarlet
+  install: vendor as editorial doctrine text with attribution (rewrite tool calls for Rushes)
+  used_by:
+  - plan
+  - audio
+  - screen
+  fallback: n/a
+  format_coverage:
+  - talking-head
+  - screen-tutorial
+  - podcast
+  - vlog
+  hardware_profiles:
+  - cpu
+  notes: '19-71 lines each, tied to Scarlet''s tools; useful numbers (duck ~-18 dB, 0.3 s down, 0.8 s up). Scarlet itself is 25 days old: watch as a whole-framework candidate.'
+- id: youtube-strategy-skills
+  stage: skills
+  name: YouTube strategy skills (thecraighewitt/skills -> installed yt-*)
+  repo: https://github.com/thecraighewitt/skills
+  homepage: https://github.com/thecraighewitt/skills
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 'fdbf39b'
+  update_source:
+    type: github-commits
+    id: thecraighewitt/skills
+  install: "vendored in skills/packaging (8 skills, commit fdbf39b)"
+  used_by:
+  - package
+  - plan
+  - analytics
+  fallback: coreyhaines31/marketingskills (MIT, v2.14.53, general marketing)
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Advice frameworks (150-240 lines), not procedures; good as the prompt doctrine behind package.py.
+- id: kenneth-liao-ai-launchpad-skills
+  stage: skills
+  name: kenneth-liao ai-launchpad skills (installed kl-*, yt-title/thumbnail-kenneth-liao)
+  repo: https://github.com/kenneth-liao/ai-launchpad-marketplace
+  homepage: ''
+  licence: none found
+  licence_flags:
+  - no-licence
+  - cloud-key
+  licence_fit_for_core: reference
+  pinned_version: 2eff8db
+  update_source:
+    type: github-commits
+    id: kenneth-liao/ai-launchpad-marketplace
+  install: do not vendor
+  used_by:
+  - package
+  - repurpose
+  fallback: thecraighewitt skills
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: kl-hook and yt-title-kenneth-liao duplicate yt-*; yt-thumbnail-kenneth-liao generates the creator's face via Gemini (conflicts with real-photo rule). Keep kl-repurpose-video locally only.
+- id: charlie947-social-media-skills
+  stage: skills
+  name: charlie947 social-media-skills (installed yt-thumbnail-charlie947)
+  repo: https://github.com/charlie947/social-media-skills
+  homepage: ''
+  licence: MIT
+  licence_flags:
+  - cloud-key
+  licence_fit_for_core: exclude
+  pinned_version: 10ca79c
+  update_source:
+    type: github-commits
+    id: charlie947/social-media-skills
+  install: do not install
+  used_by:
+  - thumbnail
+  fallback: yt-thumbnail-design + the HTML compositor
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Only builds a Gemini prompt from the creator's photo, i.e. a generated likeness.
+- id: animation-sfx-skills
+  stage: skills
+  name: Animation / SFX skills (claude-animation-skills reels, game-sfx, ui-sound-design, audio-design, game-feel, blender)
+  repo: https://github.com/artemnovitckii/claude-animation-skills
+  homepage: ''
+  licence: MIT (animation skills, game-sfx, ui-sound-design); audio-design/game-feel reported Apache-2.0; blender major-ai-skills
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: 86f7010 (animation); game-sfx GhazaGG/Game-Sound-Effect-for-Claude; ui-sound-design dannyjpwilliams
+  update_source:
+    type: github-commits
+    id: artemnovitckii/claude-animation-skills
+  install: keep installed; optional "explainer inserts" pack
+  used_by:
+  - motion
+  - sfx
+  fallback: n/a
+  format_coverage:
+  - explainer
+  - vertical
+  hardware_profiles:
+  - cpu
+  notes: Deterministic code-generated reels and offline SFX synth. zach-3d-films is a duplicate alias of zach-d-films.
+- id: scarlet
+  stage: framework
+  name: Scarlet
+  repo: https://github.com/Forward-Future/scarlet
+  homepage: https://github.com/Forward-Future/scarlet
+  licence: MIT
+  licence_flags:
+  - telemetry
+  licence_fit_for_core: reference
+  pinned_version: v0.1.1237
+  update_source:
+    type: github
+    id: Forward-Future/scarlet
+  install: n/a (bake-off candidate in a localhost-only container, SCARLET_TELEMETRY_ENABLED=false)
+  used_by: []
+  fallback: n/a
+  format_coverage:
+  - talking-head
+  - screen-tutorial
+  - podcast
+  - vlog
+  hardware_profiles:
+  - cpu
+  notes: Closest whole-framework fit (talking-head + frame-screen skills, local Whisper) but first commit 2026-11-13.
+- id: openmontage
+  stage: framework
+  name: OpenMontage
+  repo: https://github.com/OpenMontageInc/OpenMontage
+  homepage: ''
+  licence: AGPL-3.0
+  licence_flags:
+  - agpl
+  licence_fit_for_core: exclude
+  pinned_version: HEAD (no releases)
+  update_source:
+    type: github-commits
+    id: OpenMontageInc/OpenMontage
+  install: n/a
+  used_by: []
+  fallback: n/a
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cpu
+  notes: Malware typosquats, 150-advisory audit open, talking-head pipeline beta, hands-on result weak (handson_openmontage.md).
+- id: davinci-resolve-mcp
+  stage: framework
+  name: davinci-resolve-mcp
+  repo: https://github.com/samuelgursky/davinci-resolve-mcp
+  homepage: ''
+  licence: MIT (Resolve itself proprietary, Studio-only scripting)
+  licence_flags: []
+  licence_fit_for_core: plugin
+  pinned_version: v5.14.30
+  update_source:
+    type: github
+    id: samuelgursky/davinci-resolve-mcp
+  install: optional finishing plugin on a PC with Resolve Studio
+  used_by:
+  - export
+  fallback: OTIO / MLT export
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cuda
+  - apple
+  notes: Authors .drt timelines offline; hero-video finishing path only.

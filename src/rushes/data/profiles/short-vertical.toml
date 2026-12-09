@@ -1,0 +1,36 @@
+# short-vertical: a vertical-first video (Shorts / Reels / TikTok) recorded as one take.
+description = "Vertical short-form video (9:16), punchy pacing, word-highlight captions"
+extends = "talking-head"
+platforms = ["shorts", "tiktok", "reels"]
+changelog = ["0.1: initial built-in profile"]
+
+[cut]
+max_pause = 0.45
+pre_roll = 0.12
+post_roll = 0.18
+
+[render]
+width = 1080
+height = 1920
+
+[picture]
+fit = "crop"
+
+[captions]
+style = "highlight"
+max_chars = 18
+lines = 2
+size = 0.05
+position = 0.72
+
+[audio]
+target_lufs = -14.0
+
+[plan]
+chapters = false
+
+[thumbnails]
+count = 1
+
+[shorts]
+count = 0

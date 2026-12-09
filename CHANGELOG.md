@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes are listed here. The format follows Keep a Changelog; versions follow SemVer.
+
+## [0.1.0] - unreleased
+
+First public preview.
+
+- CLI: `run`, `status`, `stages`, `profile list|show|explain|diff|validate|new|schema`, `doctor`, `deps check|bump|docs`,
+  `publish`.
+- Profiles: one TOML file per video type with `extends`, brand files, platform and hardware layers, JSON-schema
+  validation with did-you-mean, provenance (`explain`), per-stage cache keyed on the profile keys each stage reads.
+- Built-in profiles: talking-head, screen-tutorial, vlog, short-vertical, podcast-2cam (stub), gameplay (stub).
+- Stages: ingest, transcribe, retakes, plan, cut, scan, picture, audio, captions, render, qa, package, thumbnails, shorts.
+- Hardware: CPU baseline; NVIDIA, AMD, Intel and Apple encoders probed live with automatic CPU fallback.
+- YouTube publisher: private by default, privacy always explicit and read back, public needs `--confirm-public`.
+- Component registry (88 entries) with an update tracker and a nightly bump-and-test workflow.
+- Vendored agent skills: auto-editor, HyperFrames (core), video-use rules + timeline view, packaging doctrine.
+- CC0 sample take and an end-to-end test.

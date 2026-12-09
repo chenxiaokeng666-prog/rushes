@@ -1,0 +1,7 @@
+# cpu: the guaranteed baseline (and what CI runs). Everything works; ASR and encoding are the slow parts.
+name = "cpu"
+description = "No GPU: libx264, faster-whisper int8 / whisper.cpp CPU, ONNX Runtime CPU"
+[hardware]
+accel = "cpu"
+[transcribe]
+model = "small"

@@ -1,0 +1,38 @@
+# Driving Rushes from an AI agent
+
+Rushes is built so an agent can take raw footage to a finished, gated video without writing code and without a model
+in the loop at run time.
+
+## The loop
+
+1. `rushes doctor --json`: know what the machine can do.
+2. `rushes profile list --json`, pick the closest profile; `rushes profile new <name> --extends <closest>` for a new format.
+3. `rushes run <take> --profile <name> --json`: returns `{"ok": ..., "stages": {...}, "error": ...}`.
+4. On failure, read the error: it names the file and the fix. Typical fixes:
+   - scan found a secret in sentence 14 -> add `14` to `edits.json` `cut`, re-run;
+   - QA `pauses` failed -> lower `cut.max_pause` in the profile, re-run;
+   - audio gates failed -> check `work/audio.json`, adjust `[audio]`.
+5. Review cheaply: `work/transcript.txt`, `work/edl.json`, `out/qa.json`, `out/contact.jpg` (one image of the whole
+   master), `skills/video-use/helpers/timeline_view.py` for a filmstrip + waveform around a cut.
+6. Iterate on the profile or `edits.json`, never on code. Each re-run only redoes affected stages.
+7. Stop when `out/qa.json` has `"pass": true`. Publishing is a human decision: `rushes publish` uploads private by
+   default and refuses public without `--confirm-public`.
+
+## Files an agent may edit
+
+| File | Purpose |
+|---|---|
+| `profiles/<name>.toml` | the format: pacing, captions, sound, look, outputs |
+| `<take>/edits.json` | one-video overrides: `{"cut": [ids], "keep": [ids], "chapters": [{"id": n, "title": "..."}]}` |
+| `<take>/transcript.json` | a corrected transcript (`{"words": [{"w", "t0", "t1"}]}`), used instead of ASR |
+
+## Using a model inside the pipeline
+
+Optional. Set `[llm] provider` to `openai-compatible` (llama.cpp server, Ollama, vLLM, LM Studio) with `base_url`, or
+`openai` / `anthropic` with `model` and `api_key_env`. Then enable `retakes.llm`, `plan.llm` or `package.llm`. Every
+reply is validated by code; on a bad reply the stage asks once with the reasons, then falls back to its rules.
+
+## Skills
+
+`skills/rushes/SKILL.md` is the procedure. The vendored skills (auto-editor, HyperFrames, video-use rules, packaging
+doctrine) carry their own licences and upstream pins in each folder's `UPSTREAM.md`.

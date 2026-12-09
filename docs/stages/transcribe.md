@@ -1,0 +1,83 @@
+# transcribe
+
+**Layer:** words
+
+## What it does
+
+Produces a word-timed transcript in master-audio time, then groups the words into sentences. A sentence ends at `.`, `?` or `!`, or at a long pause after at least four words, because unscripted speech runs on. Later stages cut, caption and chapter by sentence id, so this stage defines the units the whole pipeline works with.
+
+## v0.1 status
+
+**Full.** Three engines work: whisper.cpp, faster-whisper, and a sidecar transcript you supply. On the roadmap: WhisperX forced alignment (tighter word boundaries and speaker labels) and Parakeet through onnx-asr (a CPU-friendly engine that leaves the GPU free).
+
+## Why this tool
+
+- **whisper.cpp** (MIT, Whisper weights MIT) runs on every hardware profile and is the default when a model is configured. `large-v3-turbo` is the recommended model.
+- **faster-whisper** (MIT) is the Python fallback: CPU int8, or CUDA float16.
+- **Sidecar** lets you reuse a transcript you already trust.
+
+Alternatives:
+
+| Tool | Licence | Note |
+|---|---|---|
+| WhisperX | BSD-2-Clause (alignment models vary) | Roadmap: word alignment and diarization. |
+| Parakeet TDT 0.6B v3 via onnx-asr | MIT code; weights CC-BY-4.0 | Roadmap: CPU ASR. Weights need attribution. |
+| CrisperWhisper | Code MIT; weights CC-BY-NC-4.0 | Plugin only (non-commercial weights). Keeps verbatim fillers ("um"). Opt-in on the roadmap, never a default. |
+
+Whisper models tend to drop fillers and repeats, so filler handling does not rely on the text alone. See [retakes](retakes.md).
+
+## Profile keys it reads
+
+`[transcribe]`, `hardware.accel`, and `lint.proper`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `transcribe.engine` | `"auto"` | `auto` uses a sidecar file if present, else whisper.cpp (when `whisper-cli` and a model are configured), else faster-whisper, else none. Also `whisper.cpp`, `faster-whisper`, `sidecar`, `none`. |
+| `transcribe.model` | `"small"` | faster-whisper model name (tiny, base, small, medium, large-v3, large-v3-turbo, distil-*). |
+| `transcribe.whisper_cpp_model` | `""` | Path to a ggml model for whisper.cpp. The environment variable `RUSHES_WHISPER_MODEL` overrides it. |
+| `transcribe.language` | `"en"` | Spoken language code, or `auto`. |
+| `transcribe.sentence_gap` | `1.6` | A pause longer than this (seconds) also ends a sentence once it has 4 or more words. |
+| `hardware.accel` | `"auto"` | Used to pick the faster-whisper device. |
+| `lint.proper` | `{}` | Spelling fixes applied to words: lower-case word to correct form. |
+
+Environment: `RUSHES_WHISPER_BIN` (path to `whisper-cli`), `RUSHES_WHISPER_MODEL`, `RUSHES_MODELS` (faster-whisper model download folder).
+
+## Inputs and outputs
+
+- Input: `work/voice.wav`, and a sidecar file in the take folder if present. Sidecar names, in order: `transcript.json`, `words.json`, `transcript.srt`, `transcript.vtt`.
+- `work/words.json`: `[{i, w, t0, t1}]`.
+- `work/sentences.json`: `[{id, w0, w1, t0, t1, text}]`.
+- `work/transcript.txt`: one line per sentence, `[id] start-end text`. Use this to read sentence ids for `edits.json`.
+- `work/transcribe.json`: engine used and counts. `work/voice16.wav` is the 16 kHz copy fed to the engine.
+
+Sidecar formats: JSON as `[{"w", "t0", "t1"}]` or `{"words": [...]}`; SRT and VTT cue text is spread evenly across the cue, so word timing from those is approximate.
+
+If no engine is available the stage writes an empty transcript and logs a warning. Word-based stages then fall back to silence detection.
+
+## GPU and hardware
+
+| Engine | Backends (fastest first) |
+|---|---|
+| whisper.cpp | cuda, vulkan, metal, rocm, cpu |
+| faster-whisper | cuda, cpu |
+
+whisper.cpp uses whatever backend the `whisper-cli` binary was built with; Rushes does not choose it. For faster-whisper, `hardware.accel = auto` or `cuda` uses a CUDA device when CTranslate2 can see one (float16), otherwise CPU int8. A GPU start-up failure falls back to CPU. Run `rushes doctor` to see what was detected.
+
+## How to drive it
+
+```
+rushes run <take> --profile talking-head --only transcribe
+rushes run <take> --profile talking-head --set transcribe.engine=faster-whisper --set transcribe.model=large-v3-turbo --only transcribe
+rushes run <take> --profile talking-head --set transcribe.sentence_gap=1.2 --only transcribe
+```
+
+To use your own transcript, put `transcript.json` (or `.srt`, `.vtt`) in the take folder. To fix a misheard name everywhere, add it to `lint.proper` in the profile.
+
+## How to update the tool
+
+Registry ids: `whisper-cpp`, `whisperx` (roadmap), `parakeet-tdt-0-6b-v3-via-onnx-asr` (roadmap), `crisperwhisper` (plugin). faster-whisper is pinned through the `asr` extra in `pyproject.toml`.
+
+```
+rushes deps check whisper-cpp
+rushes deps bump whisper-cpp
+```
