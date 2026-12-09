@@ -2782,7 +2782,7 @@ wheels = [
 
 [[package]]
 name = "rushes"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "jsonschema" },
@@ -2807,6 +2807,7 @@ all = [
     { name = "ffmpeg-normalize" },
     { name = "google-api-python-client" },
     { name = "google-auth-oauthlib" },
+    { name = "mediapipe" },
     { name = "onnxruntime" },
     { name = "pyloudnorm" },
     { name = "rapidocr" },
@@ -2834,6 +2835,10 @@ directml = [
 face = [
     { name = "mediapipe" },
     { name = "onnxruntime" },
+]
+graphics = [
+    { name = "onnxruntime" },
+    { name = "rapidocr" },
 ]
 llm-anthropic = [
     { name = "anthropic" },
@@ -2880,6 +2885,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26" },
     { name = "onnxruntime", marker = "extra == 'apple'", specifier = ">=1.18" },
     { name = "onnxruntime", marker = "extra == 'face'", specifier = ">=1.18" },
+    { name = "onnxruntime", marker = "extra == 'graphics'", specifier = ">=1.18" },
     { name = "onnxruntime", marker = "extra == 'matte'", specifier = ">=1.18" },
     { name = "onnxruntime", marker = "extra == 'ocr'", specifier = ">=1.18" },
     { name = "onnxruntime-directml", marker = "sys_platform == 'win32' and extra == 'directml'", specifier = ">=1.18" },
@@ -2889,12 +2895,13 @@ requires-dist = [
     { name = "pyloudnorm", marker = "extra == 'audio'", specifier = ">=0.1.1" },
     { name = "pysubs2", specifier = ">=1.7" },
     { name = "pyyaml", specifier = ">=6.0" },
+    { name = "rapidocr", marker = "extra == 'graphics'", specifier = ">=3.0" },
     { name = "rapidocr", marker = "extra == 'ocr'", specifier = ">=3.0" },
-    { name = "rushes", extras = ["asr", "cut", "audio", "ocr", "publish"], marker = "extra == 'all'" },
+    { name = "rushes", extras = ["asr", "cut", "audio", "ocr", "matte", "face", "graphics", "publish"], marker = "extra == 'all'" },
     { name = "scipy", specifier = ">=1.11" },
     { name = "soundfile", specifier = ">=0.12" },
 ]
-provides-extras = ["asr", "cut", "audio", "matte", "ocr", "face", "publish", "llm-anthropic", "agent", "cuda", "rocm", "directml", "apple", "all"]
+provides-extras = ["asr", "cut", "audio", "matte", "ocr", "face", "graphics", "publish", "llm-anthropic", "agent", "cuda", "rocm", "directml", "apple", "all"]
 
 [package.metadata.requires-dev]
 dev = [

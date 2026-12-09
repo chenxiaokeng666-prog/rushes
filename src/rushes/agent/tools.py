@@ -288,10 +288,17 @@ _T: list[ToolSpec] = [
         ("take",),
     ),
     ToolSpec(
-        "rushes_review_pack",
-        "Write the review pack (contact sheet, a filmstrip and waveform at each cut, gate table) and return its index.",
+        "rushes_review",
+        "Write out/review/ (contact sheet, a filmstrip and waveform at each cut, gate table) and return its index.",
         lambda: {**_take_props(), "frames": {"type": "integer", "minimum": 1}},
         lambda a: ["review", a["take"], *_profile_argv(a), *(["--frames", str(a["frames"])] if "frames" in a else [])],
+        ("take",),
+    ),
+    ToolSpec(
+        "rushes_review_pack",
+        "Write the review pack (work/draft/review.json + review.md): every decision of the edit with a stable id.",
+        lambda: {**_take_props(), "dest": {**_PATH, "description": "folder for review.json (default <run>/work/draft)"}},
+        lambda a: ["review-pack", a["take"], *_profile_argv(a), *(["--dest", a["dest"]] if "dest" in a else [])],
         ("take",),
     ),
 ]
@@ -357,7 +364,7 @@ def _check_set(items: list[str]) -> None:
 def confine(args: dict, root: Path) -> dict:
     """Resolve and check every path-like argument against ``root``; refuse ``set`` keys outside the allowlist."""
     a = dict(args)
-    for k in ("take", "out"):
+    for k in ("take", "out", "dest"):
         if k in a:
             a[k] = _inside(a[k], root, k)
     for k in ("profile", "name", "hardware"):

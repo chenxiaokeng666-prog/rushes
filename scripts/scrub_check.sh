@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fails if the repository contains personal data, private hostnames/paths, tracking links or secrets.
-# Runs in CI and before every commit. Extra private patterns (one regex per line) can be supplied in a file named by
+# Runs in CI and before every commit; `--history` also scans all past commits (blobs, messages, emails). Extra private patterns (one regex per line) can be supplied in a file named by
 # $RUSHES_SCRUB_EXTRA that is never committed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -45,6 +45,19 @@ if command -v ffprobe >/dev/null; then
     tags=$(ffprobe -v error -show_entries format_tags -of default=nw=1 "$f" | grep -viE 'major_brand|minor_version|compatible_brands|encoder|creation_time' || true)
     [[ -z "$tags" ]] || { echo "$f metadata: $tags"; fail=1; }
   done
+fi
+
+# --history: also scan every blob in every commit and every commit message (run before making the repository public).
+if [[ "${1:-}" == "--history" ]]; then
+  revs=$(git rev-list --all)
+  hist=$(git grep -nIiE "$pat" $revs -- . ':!*.mp4' ':!*.wav' ':!*.jpg' ':!*.png' ':!*.webp' ':!*.gif' 2>/dev/null \
+    | grep -vE '^[0-9a-f]{40}:(tests/test_lint_scan\.py|src/rushes/stages/scan\.py):.*(AKIA|BEGIN|gh\[|sk-ant|github_pat)' \
+    | cut -d: -f2- | sort -u || true)
+  if [[ -n "$hist" ]]; then echo "history:"; sed 's/^/  /' <<<"$hist"; fail=1; fi
+  msgs=$(git log --all --format='%H %B' | grep -nIiE "$pat|co-authored-by|generated with|claude-session" || true)
+  if [[ -n "$msgs" ]]; then echo "commit messages:"; sed 's/^/  /' <<<"$msgs"; fail=1; fi
+  emails=$(git log --all --format='%ae%n%ce' | sort -u | grep -v '@users.noreply.github.com$' || true)
+  if [[ -n "$emails" ]]; then echo "non-noreply commit emails:"; sed 's/^/  /' <<<"$emails"; fail=1; fi
 fi
 
 if command -v gitleaks >/dev/null; then

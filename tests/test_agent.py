@@ -56,6 +56,7 @@ def _args_for(tool: str):
         "only": st.lists(st.sampled_from(STAGE_NAMES), min_size=1, max_size=3),
         "force": st.booleans(),
         "frames": st.integers(min_value=1, max_value=20),
+        "dest": _name,
     }
     return st.fixed_dictionaries({k: strat[k] for k in props if k in req}, optional={k: strat[k] for k in props if k not in req})
 
@@ -77,7 +78,7 @@ def test_every_tool_maps_to_a_parsing_json_command_line(tmp_path, call):
     root = tmp_path.resolve()
     import re
 
-    escapes = any(not (root / args[k]).resolve().is_relative_to(root) for k in ("take", "out") if k in args)
+    escapes = any(not (root / args[k]).resolve().is_relative_to(root) for k in ("take", "out", "dest") if k in args)
     not_bare = "name" in args and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", args["name"])
     if escapes or not_bare:
         with pytest.raises(RushesError) as e:
@@ -93,6 +94,7 @@ def test_every_tool_maps_to_a_parsing_json_command_line(tmp_path, call):
         assert Path(ns.take) == (root / args["take"]).resolve()  # resolved, under the root
     if tool == "rushes_run_stage":
         assert ns.only == [args["stage"]]
+    assert argv[0] != "signoff" and "--no-signoff" not in argv  # sign-off is the human's gate, never an agent's
     for s in args.get("set", []):
         assert s in ns.set
 
@@ -136,7 +138,7 @@ def test_unknown_tool_and_bad_args_are_usage():
         ("rushes_run", {"take": "t", "bogus": 1}),
         ("rushes_run", {"take": "-rf"}),  # never an option in disguise
         ("rushes_run_stage", {"take": "t", "stage": "nope"}),
-        ("rushes_review_pack", {"take": "t", "frames": 0}),
+        ("rushes_review", {"take": "t", "frames": 0}),
     ]:
         with pytest.raises(RushesError) as e:
             argv_for(tool, args)
@@ -207,7 +209,7 @@ def test_llm_credential_exfiltration_is_refused_before_any_child(tmp_path, monke
 
     started = []
     monkeypatch.setattr(procs, "popen", lambda *a, **k: started.append(a) or pytest.fail("a child was started"))
-    for tool in ("rushes_run", "rushes_run_stage", "rushes_status", "rushes_qa_result", "rushes_review_pack"):
+    for tool in ("rushes_run", "rushes_run_stage", "rushes_status", "rushes_qa_result", "rushes_review", "rushes_review_pack"):
         args = {"take": str(tmp_path), "set": LLM_ATTACK} | ({"stage": "plan"} if tool == "rushes_run_stage" else {})
         env = tools.call_tool(tool, args, root=tmp_path)
         assert env["ok"] is False and env["error"]["kind"] == "usage" and "llm.provider" in env["error"]["message"]
@@ -233,6 +235,7 @@ def test_paths_are_confined_to_the_session_folder(tmp_path):
         ("rushes_run", {"take": "../elsewhere"}),  # .. escape
         ("rushes_run", {"take": "link"}),  # a symlink out of the root
         ("rushes_run", {"take": "take", "out": "/tmp/x"}),
+        ("rushes_review_pack", {"take": "take", "dest": "../elsewhere"}),
     ]:
         with pytest.raises(RushesError) as e:
             argv_for(tool, args, root)
@@ -473,7 +476,9 @@ def test_mcp_list_prints_the_tool_table(capsys):
     env = json.loads(capsys.readouterr().out)
     assert env["ok"] and env["command"] == "mcp"
     names = [t["name"] for t in env["data"]["tools"]]
-    assert names == sorted(TOOLS) and {"rushes_run", "rushes_run_stage", "rushes_contract", "rushes_qa_result"} <= set(names)
+    assert names == sorted(TOOLS)
+    assert {"rushes_run", "rushes_run_stage", "rushes_contract", "rushes_qa_result", "rushes_review_pack"} <= set(names)
+    assert not any("signoff" in n for n in names)
     assert all(t["inputSchema"]["type"] == "object" and t["description"] for t in env["data"]["tools"])
     assert main(["mcp", "--list"]) == 0
     assert "rushes_run_stage" in capsys.readouterr().out
@@ -758,6 +763,16 @@ def _normalise(p: Path, subs: dict[str, str]) -> bytes:
         t = b.decode()
         for a, z in subs.items():
             t = t.replace(a, z)
+        if p.name == "events.ndjson":
+            # the progress event stream (D1): same events in the same order; clocks, the run id and time-throttled
+            # progress events left out
+            evs = [json.loads(line) for line in t.splitlines() if line.strip()]
+            keep = [
+                {k: v for k, v in e.items() if k not in ("t", "secs", "eta_s", "fps", "run", "seq")}
+                for e in evs
+                if e.get("type") != "progress"
+            ]
+            t = "\n".join(json.dumps(e, sort_keys=True) for e in keep)
         if p.name == "state.json":
             # run times are not results: drop the clock (created, at, secs) and each file's id ([size, mtime]; the size
             # of a JSON file holds the length of the absolute run folder; every file's content is compared anyway)

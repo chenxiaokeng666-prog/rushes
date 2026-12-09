@@ -234,6 +234,7 @@ def matte(ctx: Ctx) -> None:
                 recs[key] = {"engine": None, "backend": None, "fps": out_fps, "frames": p.frames, "src": [raw0, raw0 + p.frames]}
                 recs[key] |= {"stability": None, "area": None, "skipped": reason}
                 log(f"matte: piece {key} skipped ({reason})")
+                ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
                 continue
             res = bound.run(MatteReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps, seed_mask=None), ctx)
             if int(res.frames) != p.frames:
@@ -244,6 +245,7 @@ def matte(ctx: Ctx) -> None:
             recs[key] = {"engine": bound.manifest.id, "backend": bound.backend, "fps": out_fps, "frames": p.frames}
             recs[key] |= {"src": [s0, s1], **stats}
             log(f"matte: piece {key} {p.frames} frames, stability {stats['stability']}, area {stats['area']}")
+            ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
     finally:
         release_models()  # ONNX sessions are big (several GB on CPU): not kept past the stage
     for f in out_dir.glob("*.mkv"):

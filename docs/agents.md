@@ -7,7 +7,8 @@ in the loop at run time.
 
 1. `rushes doctor --json`: know what the machine can do.
 2. `rushes profile list --json`, pick the closest profile; `rushes profile new <name> --extends <closest>` for a new format.
-3. `rushes run <take> --profile <name> --json`: returns the envelope below with the stage table in `data`.
+3. `rushes run <take> --profile <name> --json`: returns the envelope below with the stage table in `data`. Add
+   `--events -` to get progress events as JSON lines first, with the envelope as the last line ([reference/events.md](reference/events.md)).
 4. On failure, read `error`: it names the kind, the stage and the `fix`. Typical fixes:
    - scan found a secret in sentence 14 -> add `14` to `edits.json` `cut`, re-run;
    - QA `pauses` failed -> lower `cut.max_pause` in the profile, re-run;

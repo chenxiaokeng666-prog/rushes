@@ -1282,6 +1282,16 @@
     }
    }
   },
+  "review": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "signoff": {
+     "type": "boolean",
+     "description": "Hold the final render until cut, look and package are signed off for the current stage keys (`rushes signoff`, docs/how-to/sign-off.md); `rushes run --no-signoff` overrides it for one run."
+    }
+   }
+  },
   "llm": {
    "type": "object",
    "additionalProperties": false,

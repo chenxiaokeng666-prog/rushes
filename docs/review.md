@@ -4,6 +4,9 @@
 It reads only what the run wrote and never re-runs a stage, so it is cheap to call after every `rushes run`. It is
 meant for agents (and people) who want to check a cut without watching the whole master.
 
+For the list of decisions with stable ids that feedback refers to (cuts, chapters, captions, graphics), see
+`rushes review-pack` and its format in [reference/review-pack.md](reference/review-pack.md).
+
 | File | What |
 |---|---|
 | `review.md` | One page: the master, an EDL summary (pieces, runtime, kept and cut sentences, warnings), the cut table, the gate table and the engines used |
