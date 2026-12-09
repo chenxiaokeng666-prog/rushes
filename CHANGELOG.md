@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- qa: `overlay_safe` lets a `cutout` camera overlay stand on the bottom edge, as the style is drawn (the overlay manifest records each overlay's `style`); its other edges keep `qa.overlay_margin`, a vertical master's bottom UI band still applies, and every other style and graphic is checked as before.
 - Progress events (`rushes.event/1`, `rushes.events`): `rushes run` emits run_start, per stage start / progress (fraction, piece, frames, fps, ETA) / preview / gate and exactly one done (cache hit, miss or skip) or error, then run_end, to `work/events.ndjson` on every run and, with `--events -|fd:N|PATH`, to stdout (envelope as the last line, compact), a file descriptor or a file. Schema in `src/rushes/data/schema/event.schema.json` and `rushes contract --json` (`events`); stages report through `ctx.events`; docs in `docs/reference/events.md`.
 
 ## [0.2.0] - 2026-12-09
@@ -40,6 +41,7 @@ on-screen redaction) and the voice chain, each with qa gates; docs in the Diáta
   the soft band out of range against the 1e-4 limit; BiRefNet portrait passes at 9.1e-5). Blur on the CPU matte is
   not release quality yet; use BiRefNet (a GPU or a remote worker) when qa must pass.
 - The `cutout` camera overlay stands on the bottom edge, so `overlay_safe` flags it; `rounded` and `circle` pass.
+  (Fixed after 0.2.0: `overlay_safe` lets a cut-out camera stand on the bottom edge; see Unreleased.)
 - The MatAnyone 2 plugin (non-commercial weights) is not in this release; it follows as a separate opt-in package. Subprocess plugins cannot yet stand in for a typed stage engine such as matte.
 
 ### Changes

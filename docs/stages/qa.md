@@ -50,7 +50,7 @@ Every gate is a measurement against a number, so the same master always gets the
 | `bokeh_band_range` | Only when bokeh ran: on every frame, at most 1e-4 of the soft band's pixels (0.02 <= alpha < 1) outside the local range of subject and blurred-background luma by more than 0.05, or clipped. |
 | `overlay_captions` | Only when overlays are registered and captions are burned: no caption cue box (`captions.json` placement) overlaps an overlay box while both are on screen. |
 | `overlay_overlap` | Only with overlays: no two overlay boxes (camera picture-in-picture, graphics) overlap while both are on screen. A full-frame overlay is exempt from the overlay gates. |
-| `overlay_safe` | Only with overlays: every overlay's visible part (its registered `content`, else its whole box; a camera card's shadow room may reach the frame edge) keeps `qa.overlay_margin` of the frame clear on each side and, on a vertical master, clear of each vertical platform's `safe_bottom_px` / `safe_right_px` band (stated at 1080x1920). |
+| `overlay_safe` | Only with overlays: every overlay's visible part (its registered `content`, else its whole box; a camera card's shadow room may reach the frame edge) keeps `qa.overlay_margin` of the frame clear on each side and, on a vertical master, clear of each vertical platform's `safe_bottom_px` / `safe_right_px` band (stated at 1080x1920). A `cutout` camera stands on the bottom edge by design: its bottom keeps no margin (the platform band still applies). |
 | `bokeh_subject` | Only when bokeh ran: no stored sample of an alpha-1 pixel differs from the base in the delivered piece (outside the face-sharpen ellipse when that is on); skipped for a ProRes mezzanine. |
 
 Alternatives:
