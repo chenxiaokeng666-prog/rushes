@@ -384,3 +384,137 @@ def test_caption_cues_match_the_captions_stage(style_lines):
     assert [c["text"] for c in cues] == [
         "\n".join(" ".join(x[2] for x in ln) for ln in split_lines(c, 16, style_lines)) for c in chunks
     ]
+
+
+# ------------------------------------------------------------------------------------------------ files and CLI
+def _write_run(run, words, sents, kept, fps, duration, gspecs, oks):
+    from rushes.artifacts import write_artifact
+
+    inp = build_inputs(words, sents, kept, fps, duration, gspecs, oks)
+    w = run / "work"
+    (w / "overlays").mkdir(parents=True)
+    edl = {**inp["edl"], "engine": "words", "source": "take.mp4", "reject": [], "warnings": []}
+    write_artifact(w / "edl.json", "edl", edl)
+    write_artifact(w / "words.json", "words", words)
+    write_artifact(w / "sentences.json", "sentences", sents)
+    write_artifact(w / "words_out.json", "words_out", output_words(words, inp["edl"]["pieces"]))
+    write_artifact(w / "captions.json", "captions", {"chunks": len(inp["cues"]), "lint": []})
+    g = {"engine": "fake", "reason": None, "cues": inp["graphics"], "skipped": []}
+    write_artifact(w / "graphics.json", "graphics", g)
+    gov = [
+        {
+            "id": c["id"],
+            "kind": "graphic",
+            "owner": "graphics",
+            "out0": c["out0"],
+            "out1": c["out1"],
+            "box": c["box"],
+            "clip": c["clip"],
+            "z": 20,
+        }
+        for c in inp["graphics"]
+    ]
+    write_artifact(w / "overlays" / "graphics.json", "overlays", {"owner": "graphics", "overlays": gov})
+    write_artifact(w / "overlays" / "camoverlay.json", "overlays", {"owner": "camoverlay", "overlays": inp["overlays"]})
+    return inp
+
+
+def test_build_writes_draft_review_from_work_files(tmp_path):
+    from rushes.artifacts import read_artifact
+    from rushes.review_pack import build
+
+    words, sents, _ = make_take(_fixed_draw())
+    run = tmp_path / "run"
+    inp = _write_run(
+        run, words, sents, [0, 2], 30.0, 12.0, [(0, 1, 30, "link-card", "docs"), (1, 0, 30, "lower-third", "me")], [1]
+    )
+    got = build(run)
+    rj, md = run / "work" / "draft" / "review.json", run / "work" / "draft" / "review.md"
+    assert got["path"] == str(rj) and got["summary"] == str(md)
+    doc = read_artifact(rj, "review_pack")  # validates against the schema
+    assert doc["counts"] == {
+        "cuts": 2,
+        "removed": len(sents) - 2,
+        "chapters": 2,
+        "captions": len(inp["cues"]),
+        "graphics": 2,
+        "overlays": 1,
+    }
+    assert [o["owner"] for o in doc["overlays"]] == ["camoverlay"]  # graphics come from graphics.json, once
+    assert {g["ref"] for g in doc["graphics"]} == {"gfx-000-link-card", "gfx-001-lower-third"}
+    assert doc["missing"] == [] and "work/edl.json" in doc["inputs"] and doc["links"] == {"draft": None, "review": None}
+    text = md.read_text()
+    for e in doc["cuts"] + doc["captions"] + doc["graphics"]:
+        assert f"`{e['id']}`" in text
+    before = rj.read_bytes()
+    assert build(run)["cuts"] == got["cuts"] and rj.read_bytes() == before  # byte-identical: no timestamps
+    assert build(run, live=lambda owner: owner != "camoverlay")["counts"]["overlays"] == 0
+    dest = tmp_path / "elsewhere"
+    assert build(run, dest)["path"] == str(dest / "review.json") and (dest / "review.md").exists()
+
+
+def test_build_with_only_an_edl_lists_what_is_missing(tmp_path):
+    from rushes.artifacts import write_artifact
+    from rushes.review_pack import build
+
+    pieces = place([{"src0": 1.0, "src1": 3.0, "sids": []}], 30.0)
+    w = tmp_path / "work"
+    w.mkdir()
+    edl = {
+        "fps": 30.0,
+        "out_fps": 30.0,
+        "engine": "silence",
+        "source": "t.mp4",
+        "pieces": pieces,
+        "runtime": 2.0,
+        "source_duration": 4.0,
+    }
+    edl |= {"cut_sentences": [], "kept_sentences": [], "chapters": [], "reject": [], "warnings": []}
+    write_artifact(w / "edl.json", "edl", edl)
+    p = build(tmp_path)
+    assert p["counts"]["cuts"] == 1 and p["counts"]["captions"] == 0
+    assert any(m.startswith("work/words_out.json") for m in p["missing"])
+
+
+def test_missing_edl_is_usage_error(tmp_path, capsys):
+    from rushes.cli import main
+
+    take = tmp_path / "take"
+    take.mkdir()
+    rc = main(["review-pack", str(take), "--out", str(tmp_path / "run"), "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 2 and env["ok"] is False and env["error"]["kind"] == "usage" and "--to cut" in env["error"]["fix"]
+    assert env["command"] == "review-pack"
+
+
+def test_review_pack_cli_json(tmp_path, capsys):
+    from rushes.cli import main
+
+    words, sents, _ = make_take(_fixed_draw())
+    take = tmp_path / "take"
+    take.mkdir()
+    run = tmp_path / "run"
+    _write_run(run, words, sents, [0, 1, 2], 30.0, 12.0, [], [])
+    rc = main(["review-pack", str(take), "--out", str(run), "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 0 and env["rushes_json"] == 1 and env["ok"] and env["command"] == "review-pack"
+    assert env["data"]["path"].endswith("work/draft/review.json") and env["data"]["counts"]["cuts"] == 3
+    assert env["data"]["cuts"][0]["id"].startswith("cut:")
+    assert main(["review-pack", str(take), "--out", str(run)]) == 0
+    assert "review pack:" in capsys.readouterr().out
+
+
+def test_contract_lists_review_pack():
+    from rushes.contract import contract
+
+    c = contract()["commands"]["review-pack"]
+    assert {"--json", "--dest", "--out", "--profile"} <= set(c["flags"]) and c["positionals"] == ["take"] and c["tier"] == "beta"
+
+
+class _fixed_draw:
+    """A draw() that returns the smallest choice: a deterministic take for file tests."""
+
+    def __call__(self, strategy, label=None):
+        from hypothesis import find
+
+        return find(strategy, lambda _: True)
