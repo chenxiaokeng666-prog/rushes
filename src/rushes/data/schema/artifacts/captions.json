@@ -22,6 +22,10 @@
     "ends_on_function_word": {
       "type": "integer"
     },
+    "placement": {
+      "type": "object",
+      "description": "Caption placement: mode (auto or off), lifted and halo cue counts, warnings for qa, and each cue box."
+    },
     "max_line": {
       "type": "integer"
     }

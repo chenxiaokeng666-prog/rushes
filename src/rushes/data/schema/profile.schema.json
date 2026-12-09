@@ -687,6 +687,35 @@
      "type": "number",
      "description": "Lint: maximum reading speed in characters per second.",
      "minimum": 5
+    },
+    "place": {
+     "type": "string",
+     "description": "auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then candidates); off = every cue at position.",
+     "enum": [
+      "auto",
+      "off"
+     ]
+    },
+    "candidates": {
+     "type": "array",
+     "description": "Alternative baselines (shares of the frame height) tried after position, in order.",
+     "items": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 0.98
+     }
+    },
+    "busy": {
+     "type": "number",
+     "description": "Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only).",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "halo_above": {
+     "type": "number",
+     "description": "Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline.",
+     "minimum": 0,
+     "maximum": 255
     }
    }
   },

@@ -1,0 +1,147 @@
+"""Caption placement (DESIGN 10.14): per cue, the first baseline whose box is clear of faces, overlays and busy UI.
+
+All times are output time and all boxes are normalised ``(x, y, w, h)`` of the frame. Candidates are the default
+baseline (``captions.position``) then ``captions.candidates``. A candidate is *clear* when its box misses every face
+sample and every registered overlay (``rushes.overlays``) active during the cue. Among clear candidates the first one
+not sitting on busy UI wins (the busy rule is for screen content: it is skipped while a face is on screen); if every
+clear candidate is busy the first clear one is used, because overlays and faces matter more than a busy backdrop. With
+no clear candidate the least-overlapping one is chosen and the cue carries a ``warning`` for qa. A bright background
+behind the glyphs (mean luma above ``captions.halo_above``) selects the ``halo`` style (soft dark glow, never a box).
+
+``activity(t0, t1, box)`` returns ``{"busy": edge share 0..1, "luma": mean luma 0..255 or None}`` for the region of
+the base picture; ``None`` means no picture information (no busy or halo decisions).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import numpy as np
+
+CHAR_W = 0.58  # average glyph advance as a share of the font size (a wide sans)
+WIDTH_MARGIN = 1.08  # safety margin on the estimated text width (real glyph advances vary by font)
+LINE_H = 1.2  # line pitch as a share of the font size
+DESCENT = 0.22  # below the baseline, as a share of the font size
+FACE_PAD = 0.01  # a face box is grown by this much of the frame on every side
+FACE_SLACK = 0.25  # a face sample counts for a cue within this many seconds of it
+EPS = 1e-9
+EDGE_STRONG = 32  # gradient magnitude (0..255) that counts as an edge pixel in the busy-UI measure
+
+Box = tuple[float, float, float, float]
+
+
+def _lines(cue: dict) -> list[str]:
+    if cue.get("lines"):
+        return [str(x) for x in cue["lines"]]
+    return str(cue.get("text", "")).split("\n")
+
+
+def cue_box(cue: dict, baseline: float, cfg: dict, W: int, H: int) -> Box:
+    """Box of ``cue`` set with its last baseline at ``baseline`` (share of the frame height), centred on the frame."""
+    fs = float(cfg["size"])  # share of H
+    lines = _lines(cue)
+    w = min(0.98, max(len(x) for x in lines) * fs * CHAR_W * WIDTH_MARGIN * H / W) if lines else 0.0
+    top = baseline - (len(lines) - 1) * fs * LINE_H - fs
+    bottom = baseline + fs * DESCENT
+    top = max(0.0, top)
+    return (round((1 - w) / 2, 6), round(top, 6), round(w, 6), round(min(1.0, bottom) - top, 6))
+
+
+def intersection(a: Box, b: Box) -> float:
+    return max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])) * max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+
+
+def _face_boxes(faces: dict | None, t0: float, t1: float) -> list[Box]:
+    out = []
+    for s in (faces or {}).get("samples") or []:
+        b = s.get("box")
+        if b and t0 - FACE_SLACK <= float(s["t"]) <= t1 + FACE_SLACK:
+            x, y, w, h = (float(v) for v in b[:4])
+            x0, y0 = max(0.0, x - FACE_PAD), max(0.0, y - FACE_PAD)
+            out.append((x0, y0, min(1.0, x + w + FACE_PAD) - x0, min(1.0, y + h + FACE_PAD) - y0))
+    return out
+
+
+def _overlay_boxes(overlays: list[dict], t0: float, t1: float) -> list[Box]:
+    return [
+        (o["box"]["x"], o["box"]["y"], o["box"]["w"], o["box"]["h"])
+        for o in overlays
+        if o.get("box") and float(o["out0"]) < t1 and t0 < float(o["out1"])
+    ]
+
+
+def place_cues(
+    cues: list[dict], faces: dict | None, overlays: list[dict], activity: Callable | None, cfg: dict, W: int, H: int
+) -> list[dict]:
+    """Copies of ``cues`` (``t0``, ``t1``, ``text`` or ``lines``) with ``baseline`` (share of H), ``style`` (``plain`` or
+    ``halo``), ``box`` and, when nothing was clear, ``warning``. ``place = "off"`` keeps the fixed position."""
+    default = float(cfg["position"])
+    cands = [default] + [float(c) for c in cfg.get("candidates") or [] if float(c) != default]
+    auto = str(cfg.get("place", "auto")) == "auto"
+    busy_max, halo_above = float(cfg.get("busy", 0.06)), float(cfg.get("halo_above", 150))
+    out = []
+    for c in cues:
+        t0, t1 = float(c["t0"]), float(c["t1"])
+        avoid = _overlay_boxes(overlays, t0, t1) + _face_boxes(faces, t0, t1)
+        has_face = bool(_face_boxes(faces, t0, t1))
+        rows = []
+        for base in cands if auto else cands[:1]:
+            box = cue_box(c, base, cfg, W, H)
+            hit = sum(intersection(box, b) for b in avoid) / max(box[2] * box[3], EPS)
+            info = activity(t0, t1, box) if activity is not None else {}
+            busy = float(info.get("busy") or 0.0)
+            rows.append((base, box, hit, busy, info.get("luma")))
+        warning = None
+        if not auto:
+            pick = rows[0]
+        else:
+            clear = [r for r in rows if r[2] <= EPS]
+            calm = [r for r in clear if has_face or r[3] <= busy_max]
+            if calm:
+                pick = calm[0]
+            elif clear:
+                pick = clear[0]
+            else:
+                pick = min(rows, key=lambda r: (r[2], r[3]))  # least overlap; ties keep candidate order
+                warning = f"no clear caption position at {t0:.2f}-{t1:.2f} s: least overlap {pick[2]:.0%} of the caption box"
+        base, box, hit, busy, luma = pick
+        d = dict(c)
+        d.update(
+            {"baseline": base, "box": box, "luma": luma, "style": "halo" if luma is not None and luma > halo_above else "plain"}
+        )
+        if warning:
+            d["warning"] = warning
+        out.append(d)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ picture probe
+def region_stats(gray: np.ndarray, box: Box) -> dict:
+    """``busy`` (share of strong-edge pixels, the busy-UI measure) and ``luma`` (mean, 0..255) of a box in a gray frame."""
+    h, w = gray.shape
+    x0, x1 = int(box[0] * w), max(int(box[0] * w) + 1, int(np.ceil((box[0] + box[2]) * w)))
+    y0, y1 = int(box[1] * h), max(int(box[1] * h) + 1, int(np.ceil((box[1] + box[3]) * h)))
+    reg = gray[y0:y1, x0:x1].astype(np.int16)
+    if reg.size == 0:
+        return {"busy": 0.0, "luma": None}
+    gx = np.abs(np.diff(reg, axis=1))[:-1] if reg.shape[0] > 1 and reg.shape[1] > 1 else np.zeros((1, 1))
+    gy = np.abs(np.diff(reg, axis=0))[:, :-1] if reg.shape[0] > 1 and reg.shape[1] > 1 else np.zeros((1, 1))
+    busy = float(((gx + gy) > EDGE_STRONG).mean())
+    return {"busy": busy, "luma": float(reg.mean())}
+
+
+def frame_activity(frames: dict[int, np.ndarray], fps: float, to_frame: Callable[[float], float | None]) -> Callable:
+    """An ``activity`` callable over pre-decoded gray frames ``{sample index: frame}`` sampled at ``fps`` from the rush;
+    ``to_frame(t_out)`` gives the rush time of an output instant (None when cut). The frame at the cue's middle is used."""
+
+    def activity(t0: float, t1: float, box: Box) -> dict:
+        t = to_frame((t0 + t1) / 2)
+        if t is None:
+            return {}
+        i = int(round(t * fps))
+        g = frames.get(i)
+        if g is None and frames:
+            g = frames[min(frames, key=lambda k: abs(k - i))]
+        return region_stats(g, box) if g is not None else {}
+
+    return activity

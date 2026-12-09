@@ -286,6 +286,27 @@ SPEC: dict[str, dict[str, tuple]] = {
         "srt": (B, "Write captions.srt for platform caption tracks.", {}),
         "vtt": (B, "Write captions.vtt.", {}),
         "max_cps": (F, "Lint: maximum reading speed in characters per second.", {"minimum": 5}),
+        "place": (
+            S,
+            "auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then "
+            "candidates); off = every cue at position.",
+            {"enum": ["auto", "off"]},
+        ),
+        "candidates": (
+            L,
+            "Alternative baselines (shares of the frame height) tried after position, in order.",
+            {"items": {"type": F, "minimum": 0.1, "maximum": 0.98}},
+        ),
+        "busy": (
+            F,
+            "Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only).",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "halo_above": (
+            F,
+            "Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline.",
+            {"minimum": 0, "maximum": 255},
+        ),
     },
     "render": {
         "width": (I, "Master width in pixels.", {"minimum": 16}),
