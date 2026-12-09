@@ -94,5 +94,7 @@ Protocol reference (version 1): see the module docstring of `rushes.engines.remo
   client refuses absolute paths or paths containing `..`.
 - Bind to a LAN address, restrict `--allow-ip`, and add a firewall rule scoped to the client. On Windows, give the
   worker its own Python interpreter: existing "allow Python" rules created by firewall prompts otherwise open the port
-  to the whole network.
+  to the whole network. The firewall matches the interpreter's resolved path: when its folder is a junction or a
+  symlink (uv-managed Pythons use one per minor version), name the resolved path in the rules too, and test from a
+  second machine that the port is really closed.
 - On a shared machine, use `--busy-cmd` so that the owner's games and applications always win.
