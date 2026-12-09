@@ -8,6 +8,10 @@ A remote worker is `python -m rushes.worker serve` on the GPU machine. On the ma
 `remote:<backend>` (for example `remote:cuda`), and falls back to the local backends (CPU last) when the worker is
 unreachable, busy or fails. Results, cache keys and gates are the same as for a local GPU run (ADR 0011).
 
+This is a network exception to "`rushes run` makes no network call": with the variable set, the engine's inputs,
+**whole rush files** included, are uploaded to the worker, and the token is sent over **plain HTTP** unless a TLS proxy
+is in front of it. Use it only with your own machine on a trusted local network (see Security notes below).
+
 ## Set up the worker (GPU machine)
 
 1. Install the **same Rushes version** as the client, plus the GPU runtime. NVIDIA on Windows or Linux:
@@ -26,7 +30,7 @@ unreachable, busy or fails. Results, cache keys and gates are the same as for a 
 4. Start it, bound to the LAN and limited to the client:
 
    ```bash
-   python -m rushes.worker serve --host 0.0.0.0 --port 8792 --token-file worker-token \
+   python -m rushes.worker serve --host 192.168.1.20 --port 8792 --token-file worker-token \
        --allow-ip 192.168.1.10 --engines matte/birefnet --idle-exit 1800
    ```
 
@@ -67,7 +71,7 @@ Two profile keys control the worker per profile; the URL and the token stay in t
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--host`, `--port` | `127.0.0.1`, `8792` | Address to bind. Use a LAN address or `0.0.0.0` with a firewall rule. |
+| `--host`, `--port` | `127.0.0.1`, `8792` | Address to bind: the worker machine's LAN address (never a public one). |
 | `--token-file` | required | The shared token. |
 | `--allow-ip` | any | Only these client addresses (repeatable). Add `127.0.0.1` for a local supervisor's health check. |
 | `--engines` | all core engines | Engine ids to offer. Plugins are never served. |
