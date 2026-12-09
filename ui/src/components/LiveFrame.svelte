@@ -78,8 +78,17 @@
         <p class="h">{headline(s.run.current)}</p>
         <p class="sub">The picture appears here when a stage that works on frames starts.</p>
       {:else if s.run.ended}
-        <p class="h">{s.run.ok ? 'Finished' : 'Stopped'}</p>
-        <p class="sub">{s.run.ok ? 'Open Review to watch the result.' : 'See the stage marked red above.'}</p>
+        {@const fe = s.run.failed ? s.run.stages[s.run.failed]?.error : null}
+        {@const err = fe ?? s.run.endError}
+        <p class="h">{s.run.ok ? 'Finished' : `Stopped${s.run.failed ? ` at ${s.run.failed}` : ''}`}</p>
+        {#if s.run.ok}
+          <p class="sub">Open Review to watch the result.</p>
+        {:else if err}
+          <p class="sub err">{err.message}</p>
+          {#if err.fix}<p class="sub">Fix: <code class="mono">{err.fix}</code></p>{/if}
+        {:else}
+          <p class="sub">See the stage marked red above.</p>
+        {/if}
       {:else}
         <p class="h">Nothing running</p>
         <p class="sub">Start a run to watch it here.</p>
@@ -104,4 +113,6 @@
   .h { font-size: var(--fs-xl); font-weight: 600; }
   .sub { color: var(--c-muted); }
   .spinner { width: 28px; height: 28px; border-radius: 50%; border: 3px solid var(--c-hover); border-top-color: var(--c-accent); animation: spin 0.9s linear infinite; margin-bottom: 4px; }
+  .err { color: var(--c-bad); }
+  code { background: var(--c-raised); padding: 2px 6px; border-radius: 6px; font-size: var(--fs-sm); color: var(--c-text); user-select: all; }
 </style>
