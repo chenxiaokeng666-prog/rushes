@@ -698,6 +698,20 @@ independent subsystem). Tasks and acceptance tests:
 | T14 grade | measured white balance -> `.cube` via colour-science -> `lut3d`; `picture.grade` | grey patch neutral within ΔE 2 after correction |
 | T15 release v0.3 | docs (how-to per format), profiles, changelog | e2e for every built-in profile on synthetic takes in CI |
 
+### v0.3 track: review loop (fast drafts and sign-off)
+
+Design note: [review-loop.md](review-loop.md). The creator sees a minutes-fast draft after the deterministic first pass,
+gives structured feedback and signs off cut, look and package before the expensive final render.
+
+| Task | Deliverable | Acceptance test |
+|---|---|---|
+| R1 draft tier | `rushes draft` / `--tier draft`: 480p/720p proxy, fast engines only (no heavy matting, bokeh, skin), graphics as placeholder boxes, output in `work/draft/` | the sample take's draft renders in <= 25 % of the full CPU run time; draft never writes `out/` |
+| R2 review pack | `work/draft/review.json` + readable summary: EDL, chapters, captions, overlays, graphics, each with a stable decision id | ids unchanged across a re-run with no edits; a changed cut renumbers only its own id |
+| R3 feedback file | `feedback.json` schema (approve / reject / change per id, timestamped notes, free text); `rushes feedback apply` maps structured entries to edits/profile changes, free text to the agent or LLM port (proposals only, validated) | every applied change is reported with its source id; an unknown id is a usage error |
+| R4 partial re-runs | applying feedback re-runs only the affected stages via stage fingerprints and the range cache | moving one graphic re-runs graphics + compose only; rejecting one cut re-runs cut and downstream, matte ranges served from cache |
+| R5 staged sign-off | `rushes signoff cut|look|package` recorded with the approved fingerprints; final render refuses without all three for the current fingerprints (`--no-signoff` overrides) | a change after sign-off invalidates only the sign-offs whose fingerprints changed |
+| R6 local review page | optional `rushes review --serve` (127.0.0.1 only, no network calls) playing the draft beside the decision list, writing `feedback.json` | page binds to loopback only; feedback written equals the CLI schema |
+
 **Definition of done v0.3:** four new formats run end to end on CPU (synthetic takes in CI, public-domain takes in the
 nightly), each with a tutorial or how-to page; zoom and multicam have property tests; no new non-permissive dependency
 in core.
