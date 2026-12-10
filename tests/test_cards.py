@@ -263,6 +263,24 @@ def test_local_html_browser_cannot_open_a_loopback_socket(tmp_path):
         listener.close()
 
 
+def test_chromium_launch_replaces_playwright_disable_features_with_merged_switch():
+    from rushes.cards import (
+        _DISABLED_BROWSER_FEATURES,
+        _PLAYWRIGHT_DISABLED_BROWSER_FEATURES,
+        _RUSHES_DISABLED_BROWSER_FEATURES,
+    )
+    from rushes.cards_browser import _chromium_launch_options
+
+    options = _chromium_launch_options(5_000, 1234)
+    disable_features = [arg for arg in options["args"] if arg.startswith("--disable-features=")]
+    assert len(disable_features) == 1
+    features = set(disable_features[0].partition("=")[2].split(","))
+    assert features == set(_DISABLED_BROWSER_FEATURES)
+    assert "MediaRouter" in features
+    assert set(_RUSHES_DISABLED_BROWSER_FEATURES) <= features
+    assert options["ignore_default_args"] == [f"--disable-features={','.join(_PLAYWRIGHT_DISABLED_BROWSER_FEATURES)}"]
+
+
 def test_local_html_resource_hints_are_removed_before_loading(tmp_path):
     from rushes.cards import _sanitize_local_html
 

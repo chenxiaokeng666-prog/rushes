@@ -39,18 +39,35 @@ LOCAL_PAGE_MAX_BYTES = 50 * 1024 * 1024
 LOCAL_PAGE_EXTENSIONS = frozenset(
     {".html", ".htm", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".woff", ".woff2", ".ttf"}
 )
-_DISABLED_BROWSER_FEATURES = (
+_PLAYWRIGHT_DISABLED_BROWSER_FEATURES = (
+    "AvoidUnnecessaryBeforeUnloadCheckSync",
+    "DestroyProfileOnBrowserClose",
+    "HttpsUpgrades",
+    "HttpsFirstBalancedModeAutoEnable",
+    "LensOverlay",
+    "MediaRouter",
+    "PaintHolding",
+    "ThirdPartyStoragePartitioning",
+    "AvoidCorsURLLoaderRestartOnRedirect",
+    "TcpPortRandomizationWin",
+    "OptimizationHints",
+    "NetworkTimeServiceQuerying",
+    "AimEnabled",
+    "PreconnectToSearch",
+    "msForceBrowserSignIn",
+    "msEdgeUpdateLaunchServicesPreferredVersion",
+)
+_RUSHES_DISABLED_BROWSER_FEATURES = (
     "NetworkPrediction",
     "NoStatePrefetch",
-    "OptimizationHints",
     "PreconnectOnRedirect",
-    "PreconnectToSearch",
     "Prerender2",
     "SpeculationRules",
     "SpeculationRulesFetchFromHeader",
     "SpeculationRulesPrefetchProxy",
     "SpeculationRulesPrefetchWithSubresources",
 )
+_DISABLED_BROWSER_FEATURES = tuple(dict.fromkeys(_PLAYWRIGHT_DISABLED_BROWSER_FEATURES + _RUSHES_DISABLED_BROWSER_FEATURES))
 _CSS_COMMENTS_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)'\"]*?))\s*\)", re.IGNORECASE)
 _CSS_IMPORT_RE = re.compile(r"@import\s+(?:url\(\s*)?(?:\"([^\"]*)\"|'([^']*)'|([^\s;)'\"]+))", re.IGNORECASE)

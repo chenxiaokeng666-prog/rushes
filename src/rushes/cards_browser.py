@@ -212,10 +212,34 @@ def _browser_info() -> dict:
         _stop_quietly(pw, manager)
 
 
+def _chromium_launch_options(timeout_ms: int, proxy_port: int) -> dict:
+    from .cards import _DISABLED_BROWSER_FEATURES, _PLAYWRIGHT_DISABLED_BROWSER_FEATURES  # noqa: PLC0415
+
+    default_disable_features = f"--disable-features={','.join(_PLAYWRIGHT_DISABLED_BROWSER_FEATURES)}"
+    return {
+        "headless": True,
+        "timeout": timeout_ms,
+        "ignore_default_args": [default_disable_features],
+        "args": [
+            "--disable-background-networking",
+            "--disable-preconnect",
+            "--disable-quic",
+            "--disable-webrtc",
+            "--dns-prefetch-disable",
+            f"--disable-features={','.join(_DISABLED_BROWSER_FEATURES)}",
+            "--enforce-webrtc-ip-permission-check",
+            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            f"--proxy-server=http://127.0.0.1:{proxy_port}",
+            "--proxy-bypass-list=<-loopback>",
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        ],
+    }
+
+
 def _capture(request: dict) -> dict:
     from .cards import (  # noqa: PLC0415
         _BOXES_JS,
-        _DISABLED_BROWSER_FEATURES,
         _local_route,
         _sanitize_local_html,
         safe_card_data,
@@ -240,24 +264,7 @@ def _capture(request: dict) -> dict:
         proxy_port = 9  # A fresh network namespace has no listeners.
     try:
         pw = manager.start()
-        browser = pw.chromium.launch(
-            headless=True,
-            timeout=timeout_ms,
-            args=[
-                "--disable-background-networking",
-                "--disable-preconnect",
-                "--disable-quic",
-                "--disable-webrtc",
-                "--dns-prefetch-disable",
-                f"--disable-features={','.join(_DISABLED_BROWSER_FEATURES)}",
-                "--enforce-webrtc-ip-permission-check",
-                "--host-resolver-rules=MAP * ~NOTFOUND",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                f"--proxy-server=http://127.0.0.1:{proxy_port}",
-                "--proxy-bypass-list=<-loopback>",
-                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-            ],
-        )
+        browser = pw.chromium.launch(**_chromium_launch_options(timeout_ms, proxy_port))
         context = browser.new_context(
             viewport={"width": 1920, "height": 1080},
             device_scale_factor=2,
