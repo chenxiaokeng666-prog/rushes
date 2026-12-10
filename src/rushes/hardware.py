@@ -94,6 +94,8 @@ def render_node() -> str | None:
 
 def detect(probe_encoders: bool = True) -> dict:
     """Everything `rushes doctor` reports. Cheap except the optional live encoder probe (cached per ffmpeg build)."""
+    from .compute import available_cores  # noqa: PLC0415
+
     sysname, mach = platform.system(), platform.machine()
     vendors = _pci_vendors()
     gpus: dict[str, dict] = {}
@@ -160,7 +162,7 @@ def detect(probe_encoders: bool = True) -> dict:
         "device_hints": device_hints(devices),
         "os": sysname,
         "machine": mach,
-        "cpu_count": os.cpu_count(),
+        "cpu_count": available_cores(),
         "gpus": gpus,
         "vulkan": vulkan,
         "vaapi_device": render_node(),
@@ -834,7 +836,9 @@ def stage_plan(profile, caps: dict, remote=None) -> dict[str, dict]:  # noqa: AN
     from .engines.select import plan_family  # noqa: PLC0415
 
     cap_mem = max_memory_gb(profile.get("hardware.max_memory_gb", 0))
-    cpus = int(caps.get("cpu_count") or os.cpu_count() or 1)
+    from .compute import available_cores  # noqa: PLC0415
+
+    cpus = int(caps.get("cpu_count") or available_cores())
     worker = remote if remote is not None and remote.state == "ok" and remote.client is not None else None
     order = None
     if worker is not None:

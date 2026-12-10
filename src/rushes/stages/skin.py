@@ -484,7 +484,9 @@ def _as_rgb8(a: np.ndarray, full: float) -> np.ndarray:
     return np.clip(np.asarray(a, np.float32) * (255.0 / full), 0, 255).astype(np.uint8)
 
 
-def _retouch_piece(rush: Path, s0: int, frames: int, fps: float, dst: Path, models, params: dict, fmt: dict) -> dict:  # noqa: ANN001
+def _retouch_piece(
+    rush: Path, s0: int, frames: int, fps: float, dst: Path, models, params: dict, fmt: dict, workers: int | None = None
+) -> dict:  # noqa: ANN001
     """Retouch one piece's frames into ``dst`` with a landmarker fresh for this piece (``models[0]`` makes one, so
     the pixels never depend on which pieces ran before); returns its record (frames with a face, measurements)."""
     new_landmarker, segmenter = models
@@ -562,7 +564,7 @@ def _retouch_piece(rush: Path, s0: int, frames: int, fps: float, dst: Path, mode
                 return i, frame, yuv, pts, mask, rendered
 
             for _i, frame, yuv, pts, mask, rendered in ordered_frame_pipeline(
-                inputs(), prepare, resolve, finish, thread_name_prefix="rushes-skin"
+                inputs(), prepare, resolve, finish, workers=workers, thread_name_prefix="rushes-skin"
             ):
                 planes, keep = yuv, None
                 out, layer, box = rendered
@@ -681,7 +683,14 @@ def _link(src: Path, dst: Path) -> None:
 
 @stage(
     "skin",
-    reads=["skin", *MEZZANINE_KEYS, "render.mezzanine", "cache.range_max_gb"],
+    reads=[
+        "skin",
+        *MEZZANINE_KEYS,
+        "render.mezzanine",
+        "cache.range_max_gb",
+        "hardware.threads",
+        "hardware.reserve_cores",
+    ],
     inputs=_inputs,
     outputs=["work/skin.json"],
     tool="ffmpeg",
@@ -767,7 +776,7 @@ def skin(ctx: Ctx) -> None:
                 else:
                     with ctx.events.piece(piece=k, pieces=len(placed), before=before, frames=p.frames, total=total,
                                           t_out0=p.out0, fps=out_fps):  # fmt: skip
-                        rec |= _retouch_piece(rush_path, s0, p.frames, out_fps, dst, models, params, fmt)
+                        rec |= _retouch_piece(rush_path, s0, p.frames, out_fps, dst, models, params, fmt, ctx.compute_threads())
                     # cached also when no frame had a face (a pass-through result): a re-run skips its decode
                     scratch = ctx.w("scratch") / f"skin-{os.getpid()}-{key}.mkv"
                     _link(dst, scratch)

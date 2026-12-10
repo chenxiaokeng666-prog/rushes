@@ -674,7 +674,14 @@ class Client:
                     break
         self._have.add(sha)
 
-    def run(self, msg: dict, on_log: Callable[[str], None], *, wait_s: int = 0) -> dict:
+    def run(
+        self,
+        msg: dict,
+        on_log: Callable[[str], None],
+        *,
+        wait_s: int = 0,
+        on_utilization: Callable[[str, dict], None] | None = None,
+    ) -> dict:
         body = json.dumps(msg).encode()
         with self._req("POST", "/v1/run", body, timeout=self.cfg.run_idle_timeout, wait_s=wait_s) as r:
             for obj in self._broken_as_unavailable(_lines(r), "the run"):
@@ -683,8 +690,12 @@ class Client:
                         on_log(redact_url(obj["log"]))
                     elif isinstance(obj.get("frames"), int) and not isinstance(obj["frames"], bool):
                         tick(obj["frames"])  # the worker's progress inside the piece (rushes.events.relay)
+                    elif isinstance(obj.get("utilization"), dict) and on_utilization is not None:
+                        on_utilization(machine_label(self), obj["utilization"])
                     continue
                 if obj["ok"] is True:
+                    if isinstance(obj.get("utilization"), dict) and on_utilization is not None:
+                        on_utilization(machine_label(self), obj["utilization"])
                     self.clear_busy()
                     return obj
                 e = obj.get("error") if isinstance(obj.get("error"), dict) else {}
@@ -1037,7 +1048,10 @@ class RemoteEngine:
             "params": ctx.params,
             "req": wire,
         }
-        r = self.client.run(msg, lambda s: ctx.log(f"remote: {s}"), wait_s=wait_s)
+        run_kw = {"wait_s": wait_s}
+        if ctx.utilization is not None:
+            run_kw["on_utilization"] = ctx.utilization
+        r = self.client.run(msg, lambda s: ctx.log(f"remote: {s}"), **run_kw)
         job = str(r.get("job") or "")
         if not re.fullmatch(r"[0-9a-f]{8,64}", job):
             raise EngineError("protocol", "remote worker result without a valid job id")

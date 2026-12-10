@@ -123,8 +123,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         "stages": {k: v.get("status") for k, v in st["stages"].items()},
         "master": str(ctx.outdir / "out" / "master.mp4") if (ctx.outdir / "out" / "master.mp4").exists() else None,
     }
+    util = ctx._shared.get("utilization")
+    if util is not None:
+        summary["utilization"] = util
     if ok:
-        _out(args, summary, f"OK: {ctx.outdir}", warnings=warns)
+        text = f"OK: {ctx.outdir}"
+        if util is not None:
+            from .utilization import summary as utilization_summary  # noqa: PLC0415
+
+            text += "\n" + utilization_summary(util)
+        _out(args, summary, text, warnings=warns)
         if human and args.json:
             print(f"OK: {ctx.outdir}", file=sys.stderr)
         return 0
@@ -762,17 +770,21 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
     builtin_ports()
     out = Path(args.out or "bench-out")
+    if not args.clip and not args.utilization:
+        raise RushesError("usage", "bench needs --clip (or --utilization for the synthetic clip)", fix="pass --clip PATH")
+    clip = Path(args.clip) if args.clip else _bench.synthetic_clip(out / "synthetic-1080p.mp4")
     engines = args.engines or ["matte/mediapipe", "matte/birefnet"]
     res = _bench.bench(
         args.stage,
         engines,
-        Path(args.clip),
+        clip,
         out,
         start=args.start,
         seconds=args.seconds,
         backends=args.backend or None,
         remote="off" if args.no_remote else "auto",
         seed_mask=Path(args.seed_mask) if args.seed_mask else None,
+        utilization=args.utilization,
     )
     if args.sheet:
         crops = {}
@@ -781,8 +793,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
             x, y, w, h = (float(v) for v in box.split(","))
             crops[name] = (x, y, w, h)
         frame = args.frame if args.frame is not None else res["clip"]["f0"] + res["clip"]["frames"] // 2
-        _bench.contact_sheet(res, out, Path(args.clip), frame, crops, Path(args.sheet))
+        _bench.contact_sheet(res, out, clip, frame, crops, Path(args.sheet))
     _out(args, res, _bench.table(res) + f"\nresult: {out / f'bench-{args.stage}.json'}")
+    if args.utilization:
+        return 0 if all((r.get("utilization_gate") or {}).get("passed", False) for r in res["rows"] if r["status"] == "ok") else 1
     return 0
 
 
@@ -1340,7 +1354,7 @@ def build_parser() -> argparse.ArgumentParser:
         "bench", help="benchmark every engine and backend of a stage on a clip (matte: speed, memory, stability, halo)"
     )
     p.add_argument("stage", choices=["matte"])
-    p.add_argument("--clip", required=True, help="the benchmark clip (see examples/bench/MANIFEST.md)")
+    p.add_argument("--clip", help="the benchmark clip (default with --utilization: a synthetic 1080p clip)")
     p.add_argument("--engines", nargs="+", help="engine ids, optionally with params: matte/birefnet:model=portrait")
     p.add_argument("--backend", action="append", help="only this backend (repeatable; remote:cuda = the remote worker's)")
     p.add_argument("--no-remote", action="store_true", help="ignore RUSHES_REMOTE_URL: local backends only")
@@ -1351,6 +1365,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sheet", help="also write a labelled side-by-side JPEG of crops from one frame")
     p.add_argument("--frame", type=int, help="sheet: source frame index (default: the middle of the range)")
     p.add_argument("--crop", action="append", help="sheet: name=x,y,w,h as fractions of the frame (repeatable)")
+    p.add_argument("--utilization", action="store_true", help="record utilization and fail rows below the CPU/GPU target")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(fn=cmd_bench)
 

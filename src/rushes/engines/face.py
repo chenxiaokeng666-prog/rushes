@@ -157,13 +157,21 @@ def row(t: float, faces: list[tuple[list[float], dict | None]], size: tuple[int,
     return out
 
 
-def _write_rows(req: FaceReq, ctx: EngineCtx, detect) -> FaceRes:  # noqa: ANN001
+def _write_rows(req: FaceReq, ctx: EngineCtx, detect, *, workers: int = 1) -> FaceRes:  # noqa: ANN001
     """Decode ``req`` and write one row per frame; ``detect(rgb)`` returns pixel faces for `row`."""
     out = ctx.scratch / "faces.jsonl"
     n = 0
     with open(out, "w") as fh:
-        for i, rgb in enumerate(decode(req.rush, req.fps, req.width)):
-            fh.write(json.dumps(row(i / req.fps, detect(rgb), (rgb.shape[1], rgb.shape[0])), separators=(",", ":")) + "\n")
+        from ..frame_pool import ordered_frame_pool  # noqa: PLC0415
+
+        def one(item):  # noqa: ANN001, ANN202
+            i, rgb = item
+            return i, row(i / req.fps, detect(rgb), (rgb.shape[1], rgb.shape[0]))
+
+        for _i, result in ordered_frame_pool(
+            enumerate(decode(req.rush, req.fps, req.width)), one, workers=workers, thread_name_prefix="rushes-face"
+        ):
+            fh.write(json.dumps(result, separators=(",", ":")) + "\n")
             n += 1
             tick(n)  # samples done (in-piece progress; a no-op outside a run)
     ctx.log(f"{n} frames at {req.fps:g} fps")
@@ -264,7 +272,7 @@ _STRIDES = (8, 16, 32)
 def _yunet_session(model: str, backend: str):  # noqa: ANN202
     from ..hardware import ort_session  # noqa: PLC0415
 
-    return ort_session(Path(model), [backend])
+    return ort_session(Path(model), [backend], threads=1)
 
 
 def yunet_detect(sess, rgb: np.ndarray, min_score: float, iou: float) -> list[tuple[list[float], dict]]:  # noqa: ANN001
@@ -323,7 +331,9 @@ def yunet_detect(sess, rgb: np.ndarray, min_score: float, iou: float) -> list[tu
 def yunet(req: FaceReq, ctx: EngineCtx) -> FaceRes:
     sess = _yunet_session(str(_model(YUNET_MODEL)), ctx.backend)
     ms, iou = float(ctx.params["min_score"]), float(ctx.params["nms"])
-    return _write_rows(req, ctx, lambda rgb: yunet_detect(sess, rgb, ms, iou))
+    from ..compute import thread_count  # noqa: PLC0415
+
+    return _write_rows(req, ctx, lambda rgb: yunet_detect(sess, rgb, ms, iou), workers=thread_count(ctx.threads))
 
 
 @yunet.prober
@@ -349,11 +359,24 @@ def mediapipe(req: FaceReq, ctx: EngineCtx) -> FaceRes:
         min_detection_confidence=float(ctx.params["min_score"]),
         min_suppression_threshold=float(ctx.params["nms"]),
     )
-    with vision.FaceDetector.create_from_options(opts) as det:
+    import queue  # noqa: PLC0415
+    from contextlib import ExitStack  # noqa: PLC0415
+
+    from ..compute import thread_count  # noqa: PLC0415
+
+    workers = thread_count(ctx.threads)
+    with ExitStack() as stack:
+        free: queue.Queue = queue.Queue()
+        for _ in range(workers):
+            free.put(stack.enter_context(vision.FaceDetector.create_from_options(opts)))
 
         def detect(rgb: np.ndarray) -> list[tuple[list[float], dict | None]]:
             H, W = rgb.shape[:2]
-            res = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)))
+            det = free.get()
+            try:
+                res = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)))
+            finally:
+                free.put(det)
             faces = []
             for d in res.detections:
                 bb = d.bounding_box
@@ -363,7 +386,7 @@ def mediapipe(req: FaceReq, ctx: EngineCtx) -> FaceRes:
                 faces.append(([float(bb.origin_x), float(bb.origin_y), float(bb.width), float(bb.height), float(score)], pts))
             return faces
 
-        return _write_rows(req, ctx, detect)
+        return _write_rows(req, ctx, detect, workers=workers)
 
 
 @mediapipe.prober

@@ -20,7 +20,7 @@ from .ports import EngineCtx, EngineError
 MODELS = {"multiclass": "mediapipe-selfie-multiclass", "selfie": "mediapipe-selfie-segmenter"}
 _SHA = {"multiclass": "c6748b1253a9", "selfie": "191ac9529ae5"}
 INFER_WIDTH = 640  # frames are downscaled to this before the segmenter (it works at 256 px internally)
-SEGMENTERS = 3  # segmenter instances run in parallel (each about 0.1 GB)
+SEGMENTERS = 3  # compatibility floor; run-time sizing uses the host CPU budget
 # Confidence levels: the multiclass segmenter leaves about 0.08 "person" on plain background everywhere (measured on
 # the benchmark clip) and about 0.98 inside the subject, so its confidence is stretched from [LO, HI] to [0, 1];
 # otherwise every composite keeps 8 % of the old background.
@@ -95,8 +95,11 @@ def mediapipe_matte(req: MatteReq, ctx: EngineCtx) -> MatteRes:
     from contextlib import ExitStack  # noqa: PLC0415
 
     with ExitStack() as stack:
+        from ..compute import thread_count  # noqa: PLC0415
+
+        parallel = thread_count(ctx.threads)
         free: queue.Queue = queue.Queue()
-        for _ in range(SEGMENTERS):
+        for _ in range(parallel):
             free.put(stack.enter_context(vision.ImageSegmenter.create_from_options(opts)))
 
         def infer(rgb: np.ndarray) -> np.ndarray:
@@ -112,7 +115,7 @@ def mediapipe_matte(req: MatteReq, ctx: EngineCtx) -> MatteRes:
             # multiclass: 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 others -> person = 1 - background
             return levels(1.0 - first if name == "multiclass" else first)
 
-        model = Model(run=infer, parallel=SEGMENTERS)
+        model = Model(run=infer, parallel=parallel)
         return run_matte(req, ctx, model, work_width=INFER_WIDTH, in_size=lambda w, h: low_size((w, h), INFER_WIDTH))
 
 

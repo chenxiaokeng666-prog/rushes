@@ -128,8 +128,12 @@ def check_one(c: dict) -> dict:
     return row
 
 
-def check(ids: list[str] | None = None, tiers: list[str] | None = None, workers: int = 8) -> list[dict]:
+def check(ids: list[str] | None = None, tiers: list[str] | None = None, workers: int | None = None) -> list[dict]:
     comps = [c for c in load() if (not ids or c["id"] in ids) and (not tiers or c.get("licence_fit_for_core") in tiers)]
+    if workers is None:
+        from .compute import thread_count  # noqa: PLC0415
+
+        workers = thread_count()
     with ThreadPoolExecutor(workers) as ex:
         return list(ex.map(check_one, comps))
 

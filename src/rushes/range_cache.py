@@ -361,7 +361,15 @@ def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
         params = bound.params(ctx, backend)  # resolved for this backend
         material: dict[str, Any] = {"params": params, "req": extras, "pad": pad}
         if port_key is not None:  # what the port's prepare step adds to the request (a matte seed mask)
-            ectx = EngineCtx(backend=backend, scratch=ctx.work, params=params, log=log, take=getattr(ctx, "take", None))
+            ectx = EngineCtx(
+                backend=backend,
+                scratch=ctx.work,
+                params=params,
+                log=log,
+                take=getattr(ctx, "take", None),
+                threads=ctx.compute_threads(),
+                utilization=getattr(ctx, "remote_utilization", None),
+            )
             more = port_key(dataclasses.replace(req, f0=p0, f1=p1), ectx, m)
             if more:
                 material["prepared"] = more

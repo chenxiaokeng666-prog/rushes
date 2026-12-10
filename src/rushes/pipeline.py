@@ -364,6 +364,17 @@ class Ctx:
     def p(self, key: str, default: Any = None) -> Any:
         return self.profile.get(key, default)
 
+    def compute_threads(self) -> int:
+        """This run's affinity/cgroup-capped CPU budget, with its configured host reserve."""
+        from .compute import thread_count  # noqa: PLC0415
+
+        return thread_count(self.p("hardware.threads", 0), reserve=self.p("hardware.reserve_cores", 1))
+
+    def remote_utilization(self, worker: str, sample: dict) -> None:
+        recorder = self._shared.get("utilization_recorder")
+        if recorder is not None:
+            recorder.remote_sample(worker, sample, self.stage)
+
     @property
     def caps(self) -> dict:
         if self._caps is None:
@@ -712,6 +723,9 @@ def _run_stage(ctx: Ctx, st: Stage, force: bool, lane: str | None) -> bool:
     overlays.clear(ctx, st.name)  # the stage registers its overlays afresh: one it no longer places vanishes
     before = _snapshot(ctx)
     t = time.time()
+    recorder = ctx._shared.get("utilization_recorder")
+    if recorder is not None:
+        recorder.stage_start(st.name)
     log(f"{st.name}: start")
     ctx.stage = st.name
     ctx.state.setdefault("stages", {}).pop(st.name, None)
@@ -732,6 +746,8 @@ def _run_stage(ctx: Ctx, st: Stage, force: bool, lane: str | None) -> bool:
         )
     finally:
         ctx.stage = None
+        if recorder is not None:
+            recorder.stage_end(st.name)
     secs = round(time.time() - t, 1)
     if cancelled(ctx):  # the run was interrupted while this stage worked: nothing of it is kept or announced
         mark(ctx, st.name, "failed", key=None, secs=secs, error="interrupted", kind="interrupted")
@@ -880,7 +896,7 @@ def run_graph(ctx: Ctx, stages: dict[str, Stage], names: list[str]) -> dict[str,
 def cpu_slots(ctx: Ctx) -> int:
     """``hardware.parallel``: stages at once on this machine's CPU lane; 0 = a quarter of the cores, 1 to 4."""
     n = int(ctx.p("hardware.parallel", 0) or 0)
-    return n if n > 0 else max(1, min(4, (os.cpu_count() or 1) // 4))
+    return n if n > 0 else max(1, min(4, ctx.compute_threads() // 4))
 
 
 def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
@@ -1028,6 +1044,15 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
     ctx.events.start_run(
         ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name, mode=mode, deps={n: sorted(deps[n]) for n in names}
     )
+    recorder = None
+    if bool(ctx.p("hardware.utilization", True)):
+        from .utilization import Recorder  # noqa: PLC0415
+
+        recorder = Recorder(allotted=ctx.compute_threads())
+        ctx._shared["utilization_recorder"] = recorder
+        recorder.start()
+    else:
+        ctx.w("utilization.json").unlink(missing_ok=True)
     sched = Schedule(ctx, names, deps, mode)
     ok = False
 
@@ -1076,4 +1101,11 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
         ctx.events.abort(e)
         raise
     finally:
+        if recorder is not None:
+            from .artifacts import write_artifact  # noqa: PLC0415
+
+            report = recorder.finish()
+            write_artifact(ctx.w("utilization.json"), "utilization", report)
+            ctx._shared["utilization"] = report
+            ctx._shared.pop("utilization_recorder", None)
         ctx.events.end_run(ok, ctx.failed)

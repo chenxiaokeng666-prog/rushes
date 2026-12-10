@@ -272,10 +272,10 @@ def _qa_luma_planes(
     return luma_proxy(out_y), luma_proxy(source_y), luma_proxy(background_y), qa_alpha, qa_clipped
 
 
-def _pool_limits(size: tuple[int, int], work: tuple[int, int], lay: Layout) -> tuple[int, int]:
+def _pool_limits(size: tuple[int, int], work: tuple[int, int], lay: Layout, workers: int | None = None) -> tuple[int, int]:
     """Worker and pending-frame caps whose conservative retained/working arrays fit the bokeh byte budget."""
     W, H = size
-    workers = frame_workers()
+    workers = frame_workers() if workers is None else max(1, workers)
     pixels, proxy = W * H, work[0] * work[1]
     item_bytes = 2 * lay.frame_bytes(W, H) + 13 * pixels + 24 * proxy
     safe = hardware.mem_headroom_bytes() // 4
@@ -352,7 +352,7 @@ def _bokeh_piece(
                 pass
             scale = float(1 << (lay.bits - 8))
             span = float((1 << lay.bits) - 1) if colour.src_range == "pc" else 219.0 * scale
-            workers, pending = _pool_limits(size, work, lay)
+            workers, pending = _pool_limits(size, work, lay, ctx_info.get("threads"))
             assert static_backgrounds is not None
             background_y = static_backgrounds[0][0]
 
@@ -442,7 +442,7 @@ def _bokeh_piece(
                 # path below never materialises a full float RGB frame.
                 rgb = rgb_of(pl)
                 out_bg = resize(blurred, size)
-                out, a_used = edge_composite(rgb, a, out_bg, resize(bg, size))
+                out, a_used = edge_composite(rgb, a, out_bg, resize(bg, size), ctx_info.get("threads"))
                 m = _face_mask(_nearest_box(track, t0 + i / fps), size)
                 if m is not None:
                     out = sharpen_face(out, m, p["face_sharpen"])
@@ -679,6 +679,8 @@ def _matte_reason(matte_doc: dict | None) -> str | None:
     reads=[
         *("bokeh", "depth", *MEZZANINE_KEYS, "render.mezzanine", "cache.range_max_gb"),
         *("plugins.allow", "hardware.accel", "hardware.remote", "hardware.remote_families"),
+        "hardware.threads",
+        "hardware.reserve_cores",
     ],
     inputs=_inputs,
     outputs=["work/bokeh.json"],
@@ -808,7 +810,12 @@ def bokeh(ctx: Ctx) -> None:
                 rec |= meta
                 log(f"bokeh: piece {key} from the range cache")
             else:
-                info = {"static": _frame_flags(track, s0, p.frames, out_fps, offset)[0], "track": track, "s0": s0}
+                info = {
+                    "static": _frame_flags(track, s0, p.frames, out_fps, offset)[0],
+                    "track": track,
+                    "s0": s0,
+                    "threads": ctx.compute_threads(),
+                }
                 info["t0"] = p.src0
                 with ctx.events.piece(piece=k, pieces=len(placed), before=before, frames=p.frames, total=total,
                                       t_out0=p.out0, fps=out_fps):  # fmt: skip

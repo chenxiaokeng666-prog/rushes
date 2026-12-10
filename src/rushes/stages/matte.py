@@ -291,7 +291,16 @@ def _refine_piece(
 
 @stage(
     "matte",
-    reads=["matte", "plugins.allow", "hardware.accel", "hardware.remote", "hardware.remote_families", "cache.range_max_gb"],
+    reads=[
+        "matte",
+        "plugins.allow",
+        "hardware.accel",
+        "hardware.remote",
+        "hardware.remote_families",
+        "hardware.threads",
+        "hardware.reserve_cores",
+        "cache.range_max_gb",
+    ],
     inputs=_inputs,
     outputs=["work/matte.json"],
     tool="ffmpeg",

@@ -58,6 +58,21 @@ SPEC: dict[str, dict[str, tuple]] = {
             "hardware.max_memory_gb bounds the sum). 0 = auto: a quarter of the cores, 1 to 4.",
             {"minimum": 0},
         ),
+        "threads": (
+            I,
+            "CPU threads available to each compute-heavy stage. 0 = affinity/cgroup cpu.max quota minus hardware.reserve_cores; an explicit value is still capped by affinity and quota.",
+            {"minimum": 0},
+        ),
+        "reserve_cores": (
+            I,
+            "Logical CPU cores left free for the OS and pipeline coordination when hardware.threads is automatic.",
+            {"minimum": 0},
+        ),
+        "utilization": (
+            B,
+            "Sample host CPU busy cores and local/remote GPU busy percent once per second and write work/utilization.json.",
+            {},
+        ),
         "remote": (
             S,
             "Remote GPU worker (docs/remote-workers.md): auto uses the worker named by RUSHES_REMOTE_URL when one is set; "
@@ -141,6 +156,11 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "analyze": {
+        "workers": (
+            I,
+            "Concurrent analyze jobs. 0 = the affinity/cgroup-aware CPU budget, further limited by the stage memory budget.",
+            {"minimum": 0},
+        ),
         "fps": (
             F,
             "Samples per second for the face track and screen activity (a low-rate proxy of each rush with picture).",

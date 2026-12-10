@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import math
-import os
+import os  # noqa: F401 - compatibility for callers/tests that patch analyze.os.cpu_count
 import shutil
 import subprocess
 import threading
@@ -53,7 +53,6 @@ SCENE_RATIO = 3.0
 SCENE_CONTEXT = 5  # samples on each side for that median
 # Two boxes in one track window are the same face when their centres are within GATE x the larger box side.
 GATE = 0.5
-MAX_ANALYZE_JOBS = 4
 ANALYZE_JOB_MEMORY_GB = 2.0  # one source decoder plus its scaled frames and FFmpeg buffers
 FFMPEG_THREADS = 1  # concurrency is controlled at stage level, not multiplied inside each FFmpeg process
 ROLE_CACHE = "analyze-roles"
@@ -201,12 +200,12 @@ def cut_samples(diffs: np.ndarray) -> list[int]:
     return cuts
 
 
-def _ffmpeg(cmd: list, *, slots: threading.Semaphore | None = None) -> bytes:
+def _ffmpeg(cmd: list, *, slots: threading.Semaphore | None = None, threads: int = FFMPEG_THREADS) -> bytes:
     if slots is not None:
         slots.acquire()
     try:
         return run(
-            ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-threads", str(FFMPEG_THREADS), *map(str, cmd)],
+            ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-threads", str(threads), *map(str, cmd)],
             capture_output=True,
         ).stdout
     except subprocess.CalledProcessError as e:
@@ -224,6 +223,7 @@ def refine_cut(
     src_fps: float,
     size: tuple[int, int],
     slots: threading.Semaphore | None = None,
+    threads: int = FFMPEG_THREADS,
 ) -> tuple[int, float]:
     """The source frame where the picture changes most between sample times ``t0`` and ``t1``: (frame index, diff).
 
@@ -237,6 +237,7 @@ def refine_cut(
     raw = _ffmpeg(
         ["-ss", f"{ss:.6f}", "-i", rush, "-map", "0:v:0", "-an", "-vf", vf, "-frames:v", f1 - f0 + 1, "-f", "rawvideo", "-"],
         slots=slots,
+        threads=threads,
     )
     n = len(raw) // (w * h)
     if n < 2:
@@ -275,7 +276,7 @@ def decoders(accel: str, rotated: bool = False, pix_fmt: str | None = "yuv420p",
     return ["cpu"]
 
 
-def proxy_args(rush: Path, out: Path, fps: float, size: tuple[int, int], dec: str) -> list[str]:
+def proxy_args(rush: Path, out: Path, fps: float, size: tuple[int, int], dec: str, threads: int = FFMPEG_THREADS) -> list[str]:
     """The deterministic software proxy command with explicit full-range normalization and area scaling."""
     if dec != "cpu":
         raise ValueError(f"analysis decoder must be cpu, got {dec}")
@@ -291,18 +292,18 @@ def proxy_args(rush: Path, out: Path, fps: float, size: tuple[int, int], dec: st
         "-nostdin",
         "-y",
         "-threads",
-        str(FFMPEG_THREADS),
+        str(threads),
         "-i",
         str(rush),
         "-map",
         "0:v:0",
         "-an",
         "-filter_threads",
-        str(FFMPEG_THREADS),
+        str(threads),
         "-vf",
         vf,
     ]
-    return [*head, "-c:v", "mjpeg", "-q:v", "2", "-threads", str(FFMPEG_THREADS), str(out)]
+    return [*head, "-c:v", "mjpeg", "-q:v", "2", "-threads", str(threads), str(out)]
 
 
 def validate_proxy(path: Path, *, expected_samples: int, fps: float) -> None:
@@ -350,6 +351,7 @@ def _proxy(
     tried: list[str],
     expected_samples: int,
     slots: threading.Semaphore,
+    threads: int = FFMPEG_THREADS,
 ) -> Path:
     """One decode of the rush: ``fps`` samples at ``size``, MJPEG 4:2:0 at high quality (about 50-100 kB a sample at
     960 px, so a one-hour rush needs 1-2 GB in the run folder while the stage runs; removed after). The decoder used
@@ -359,7 +361,7 @@ def _proxy(
     errors = []
     for dec in decoders("cpu"):
         with slots:
-            r = ffprogress.run(proxy_args(rush, out, fps, size, dec), text=True, scratch=ctx.w("scratch"))
+            r = ffprogress.run(proxy_args(rush, out, fps, size, dec, threads), text=True, scratch=ctx.w("scratch"))
             if r.returncode == 0 and out.is_file() and out.stat().st_size > 0:
                 validate_proxy(out, expected_samples=expected_samples, fps=fps)
                 tried.append(dec)
@@ -408,8 +410,9 @@ class _Progress:
 def analysis_workers(ctx: Ctx) -> int:
     """One memory/CPU-derived cap shared by proxy decoding and every cut-refinement subprocess."""
     budget = max_memory_gb(float(ctx.p("hardware.max_memory_gb", 0) or 0))
-    cpus = max(1, os.cpu_count() or 1)
-    return min(MAX_ANALYZE_JOBS, workers_for(ANALYZE_JOB_MEMORY_GB, budget, cpus))
+    cpus = ctx.compute_threads()
+    configured = max(0, int(ctx.p("analyze.workers", 0) or 0))
+    return min(configured or cpus, workers_for(ANALYZE_JOB_MEMORY_GB, budget, cpus))
 
 
 def role_key(
@@ -475,6 +478,7 @@ def _decode_rush(
     expected_samples: int,
     prog: _Progress,
     slots: threading.Semaphore,
+    ffmpeg_threads: int = FFMPEG_THREADS,
 ) -> dict:
     fps, width = float(ctx.p("analyze.fps")), int(ctx.p("analyze.width"))
     vs = video_stream(probe(rush))
@@ -484,7 +488,7 @@ def _decode_rush(
     size = proxy_size(disp, width)
     used: list[str] = []
     with prog.step(role, "decode"):
-        proxy = _proxy(ctx, rush, role, fps, size, used, expected_samples, slots)
+        proxy = _proxy(ctx, rush, role, fps, size, used, expected_samples, slots, ffmpeg_threads)
     prog.finish(role, "decode")
     return {
         "rush": rush,
@@ -529,6 +533,7 @@ def analyze_rush(
     prog: _Progress,
     refine_pool: ThreadPoolExecutor,
     slots: threading.Semaphore,
+    ffmpeg_threads: int = FFMPEG_THREADS,
 ) -> dict:  # noqa: ANN001
     fps, width = float(ctx.p("analyze.fps")), int(ctx.p("analyze.width"))
     rush, proxy = prepared["rush"], prepared["proxy"]
@@ -554,7 +559,9 @@ def analyze_rush(
         s["t"] = round(s["t"] - offset, 4)
     stats = face_stats(rows, track)
     fr = [s for s in track if s["box"]]
-    refined = list(refine_pool.map(lambda i: refine_cut(rush, (i - 1) / fps, i / fps, src_fps, disp, slots), cuts))
+    refined = list(
+        refine_pool.map(lambda i: refine_cut(rush, (i - 1) / fps, i / fps, src_fps, disp, slots, ffmpeg_threads), cuts)
+    )
     scenes = []
     for i, (frame, score) in zip(cuts, refined):
         scenes.append({"t": round(frame / src_fps - offset, 4), "frame": frame, "score": round(max(score, float(diffs[i])), 4)})
@@ -587,6 +594,8 @@ def analyze_rush(
         "plugins.allow",
         "hardware.accel",
         "hardware.max_memory_gb",
+        "hardware.threads",
+        "hardware.reserve_cores",
         "hardware.remote",
         "hardware.remote_families",
         "models.auto_fetch_core",
@@ -616,6 +625,7 @@ def analyze(ctx: Ctx) -> None:
     plan = {r: (_sample_count(Path(ing[r]), fps), bound is not None) for r in roles}
     prog = _Progress(ctx, plan)
     jobs = analysis_workers(ctx)
+    ffmpeg_threads = max(1, ctx.compute_threads() // jobs)
     slots = threading.BoundedSemaphore(jobs)
     keys = {role: _role_key(ctx, Path(ing[role]), float(offsets.get(role, 0.0) or 0.0), bound) for role in roles}
     results: dict[str, dict] = {}
@@ -633,7 +643,7 @@ def analyze(ctx: Ctx) -> None:
             prog.finish(role, "face")
 
     def decode_role(role: str) -> dict:
-        return _decode_rush(ctx, Path(ing[role]), role, plan[role][0], prog, slots)
+        return _decode_rush(ctx, Path(ing[role]), role, plan[role][0], prog, slots, ffmpeg_threads)
 
     prepared: dict[str, dict] = {}
     if pending:
@@ -650,7 +660,7 @@ def analyze(ctx: Ctx) -> None:
             if role in results:
                 continue
             offset = float(offsets.get(role, 0.0) or 0.0)
-            result = analyze_rush(ctx, prepared[role], role, offset, bound, reason, prog, refine_pool, slots)
+            result = analyze_rush(ctx, prepared[role], role, offset, bound, reason, prog, refine_pool, slots, ffmpeg_threads)
             results[role] = result
             final_key = _role_key(ctx, Path(ing[role]), offset, bound)
             _save_checkpoint(ctx, role, final_key, result)
