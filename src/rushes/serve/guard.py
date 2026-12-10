@@ -144,6 +144,22 @@ def _no_links(base: Path, segs: list[str]) -> Path:
     return p
 
 
+def _open_checked(base: Path, segs: list[str]) -> int:
+    """Without openat (Windows): open by path, then check AFTER the open that no part is a link and that the path
+    still names the very file opened (same device and file id), so a swap before or after the open is refused."""
+    p = _no_links(base, segs)
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        _no_links(base, segs)
+        a, b = os.fstat(fd), os.lstat(p)
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) or not stat.S_ISREG(b.st_mode):
+            raise OSError("changed while opened")
+    except (OSError, Refused):
+        os.close(fd)
+        raise OSError("refused") from None
+    return fd
+
+
 def open_beneath(base: Path, rel: str) -> int:
     """Open the regular file ``base/rel`` for reading and return the descriptor. No part of ``rel`` may be a link
     (each is opened from its parent's descriptor with O_NOFOLLOW, so a part swapped for a link after any check is not
@@ -158,7 +174,7 @@ def open_beneath(base: Path, rel: str) -> int:
             finally:
                 os.close(dfd)
         else:
-            fd = os.open(_no_links(base, segs), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            fd = _open_checked(base, segs)
     except OSError:
         raise Refused(rel) from None
     if not stat.S_ISREG(os.fstat(fd).st_mode):

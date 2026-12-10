@@ -247,49 +247,102 @@ class RunLock:
             self._fd = None
 
 
+def _try_lock(fd: int) -> bool:
+    """An exclusive, non-blocking lock on the open file ``fd`` (flock, or msvcrt on byte 0). False when held."""
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            os.lseek(fd, 0, 0)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    else:
+        os.lseek(fd, 0, 0)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
 class EditsLock:
     """The take's ``edits.json`` is shared by every profile (each with its own run folder and ``RunLock``), so it has
-    its own lock, ``<take>/.edits.lock``: a run of any profile holds it shared for as long as it runs, and
-    ``rushes feedback apply`` holds it exclusively while it reads and rewrites edits.json. Two applies cannot
-    interleave, and apply never rewrites edits.json under a running stage; runs of several profiles still run
-    together. Non-blocking: a conflict is ``RushesError("locked")``. A take folder where the lock file cannot be
-    created (read-only) is not locked (edits.json cannot be written there either). On Windows only the exclusive
-    side locks (msvcrt has no shared locks)."""
+    its own lock: a run of any profile holds it shared for as long as it runs, and ``rushes feedback apply`` holds it
+    exclusively while it reads and rewrites edits.json. Two applies cannot interleave, and apply never rewrites
+    edits.json under a running stage; runs of several profiles still run together. Non-blocking: a conflict is
+    ``RushesError("locked")``.
+
+    Built from exclusive locks only, so it works the same where the OS has no shared locks (Windows): the gate
+    ``<take>/.edits.lock``, and one reader file per run in ``<take>/.edits.lock.d/``, locked by that run. A run takes
+    the gate (refused while an apply holds it), makes and locks its reader file, and lets the gate go. Apply holds the
+    gate and is refused while any reader file is locked; a reader file nobody holds (a run that died) is removed.
+    A take folder where the lock files cannot be made (read-only) is not locked: edits.json cannot be written there
+    either."""
 
     def __init__(self, take: Path, *, shared: bool):
         self.path = Path(take) / ".edits.lock"
+        self.readers = Path(take) / ".edits.lock.d"
         self.shared = shared
         self._fd: int | None = None
+        self._reader: Path | None = None
+
+    def _locked(self, doing: str) -> RushesError:
+        return RushesError(
+            "locked",
+            f"{doing} {self.path.parent / 'edits.json'}",
+            fix="wait for it to finish (any profile of the take), then try again",
+        )
 
     def __enter__(self) -> EditsLock:
-        if fcntl is None and self.shared:
-            return self
         try:
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+            gate = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
         except OSError:
             return self
+        if not _try_lock(gate):
+            os.close(gate)
+            raise self._locked("feedback is being applied to" if self.shared else "another feedback apply is writing")
         try:
-            if fcntl is not None:
-                fcntl.flock(fd, (fcntl.LOCK_SH if self.shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            if self.shared:
+                self.readers.mkdir(exist_ok=True)
+                self._reader = self.readers / f"{os.getpid()}-{os.urandom(6).hex()}.lock"
+                fd = os.open(self._reader, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+                _try_lock(fd)  # a new file of ours: always free
+                self._fd = fd
             else:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            os.close(fd)
-            doing = "feedback is being applied to" if self.shared else "a run of this take is using"
-            raise RushesError(
-                "locked",
-                f"{doing} {self.path.parent / 'edits.json'}",
-                fix="wait for it to finish (any profile of the take), then try again",
-            ) from None
-        self._fd = fd
+                for f in sorted(self.readers.glob("*.lock")) if self.readers.is_dir() else []:
+                    try:
+                        rfd = os.open(f, os.O_RDWR)
+                    except OSError:
+                        continue
+                    try:
+                        if not _try_lock(rfd):
+                            raise self._locked("a run of this take is using")
+                        _unlock(rfd)
+                    finally:
+                        os.close(rfd)
+                    with contextlib.suppress(OSError):
+                        f.unlink()  # nobody held it: a run that died
+                self._fd, gate = gate, -1
+        except BaseException:
+            if self._fd is not None and self.shared:
+                os.close(self._fd)
+                self._fd = None
+            raise
+        finally:
+            if gate != -1:
+                _unlock(gate)
+                os.close(gate)
         return self
 
     def __exit__(self, *exc: object) -> None:
         if self._fd is not None:
-            if fcntl is not None:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-            else:
-                os.lseek(self._fd, 0, 0)
-                msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+            _unlock(self._fd)
             os.close(self._fd)
             self._fd = None
+        if self._reader is not None:
+            with contextlib.suppress(OSError):
+                self._reader.unlink()
+            self._reader = None

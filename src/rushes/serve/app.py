@@ -20,7 +20,6 @@ from urllib.parse import parse_qs, parse_qsl, urlencode
 
 import anyio
 from starlette.applications import Starlette
-from starlette.background import BackgroundTask
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
@@ -390,9 +389,9 @@ def build_app(cfg: Config) -> Starlette:
             argv.append("--force")
         if body.get("dry_run") is True:
             argv.append("--dry-run")
-        # a run this server accepted holds the folder from the moment it is registered (before its process takes the
-        # lock), and no run starts here while apply holds it
-        with runs.hold(run):
+        # edits.json is the take's: a run of any profile this server accepted holds it from the moment it is
+        # registered (before its process takes its locks), and no run of the take starts while apply holds it
+        with runs.hold(take):
             return await cli([*argv, *profile_flags()])
 
     # -------------------------------------------------------------------------------- outputs and frame history
@@ -799,18 +798,94 @@ def _media_type(name: str) -> str:
 
 
 def _send_beneath(run: Path, rel: str, missing: tuple[str, str], headers: dict, media_type: str) -> Response:
-    """Send ``run/rel`` from one descriptor opened without following a link in any part of ``rel`` (a part swapped
-    for a link after that is not followed either). A link, a folder or a missing file is 404."""
+    """Send ``run/rel`` from one descriptor opened without following a link in any part of ``rel``: that descriptor
+    is what is streamed (a part swapped for a link after the check is never followed, and the path is never opened
+    again). A link, a folder or a missing file is 404."""
     try:
         fd = guard.open_beneath(run, rel)
     except Refused:
         raise _NotFound(*missing, plain=True) from None
-    path = guard.fd_path(fd)
-    if path is None:  # no /proc or /dev/fd (Windows): the path, already checked for links
-        os.close(fd)
-        path = str(confine(run, rel))
-        return FileResponse(path, media_type=media_type, headers=headers)
-    return FileResponse(path, media_type=media_type, headers=headers, background=BackgroundTask(os.close, fd))
+    return FdResponse(fd, media_type, headers)
+
+
+def _read_at(fd: int, n: int, pos: int) -> bytes:
+    if hasattr(os, "pread"):
+        return os.pread(fd, n, pos)
+    os.lseek(fd, pos, os.SEEK_SET)  # Windows: one reader per descriptor, so seek + read is safe
+    return os.read(fd, n)
+
+
+class FdResponse(Response):
+    """A file sent from an open descriptor, which it always closes (every path: a full send, a range, HEAD, a bad or
+    unsatisfiable Range, a client gone). One ``bytes=a-b`` / ``a-`` / ``-n`` range answers 206; an unsatisfiable
+    one 416; several ranges or an If-Range are answered with the whole file (RFC 9110 allows ignoring Range). ETag
+    and Last-Modified as Starlette's FileResponse makes them."""
+
+    chunk = 64 * 1024
+
+    def __init__(self, fd: int, media_type: str, headers: dict | None = None):
+        import hashlib  # noqa: PLC0415
+        from email.utils import formatdate  # noqa: PLC0415
+
+        self.fd = fd
+        st = os.fstat(fd)
+        self.size = st.st_size
+        super().__init__(None, 200, headers, media_type)
+        etag = hashlib.md5(f"{st.st_mtime}-{st.st_size}".encode(), usedforsecurity=False).hexdigest()
+        self.headers.setdefault("etag", f'"{etag}"')
+        self.headers.setdefault("last-modified", formatdate(st.st_mtime, usegmt=True))
+        self.headers["accept-ranges"] = "bytes"
+
+    def _range(self, header: str | None) -> tuple[int, int] | None | bool:
+        """(start, end) inclusive; None for the whole file; False when unsatisfiable."""
+        if not header or not header.startswith("bytes=") or "," in header:
+            return None
+        a, _, b = header[6:].strip().partition("-")
+        try:
+            if a == "":
+                n = int(b)
+                return (max(0, self.size - n), self.size - 1) if n > 0 and self.size else False
+            start = int(a)
+            end = int(b) if b else self.size - 1
+        except ValueError:
+            return None
+        if start < 0 or start >= self.size or end < start:
+            return False
+        return start, min(end, self.size - 1)
+
+    async def __call__(self, scope, receive, send) -> None:  # noqa: ANN001
+        try:
+            hdrs = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+            rng = None if "if-range" in hdrs else self._range(hdrs.get("range"))
+            if rng is False:
+                self.status_code = 416
+                self.headers["content-range"] = f"bytes */{self.size}"
+                self.headers["content-length"] = "0"
+                start, end = 0, -1
+            elif rng is None:
+                start, end = 0, self.size - 1
+                self.headers["content-length"] = str(self.size)
+            else:
+                start, end = rng
+                self.status_code = 206
+                self.headers["content-range"] = f"bytes {start}-{end}/{self.size}"
+                self.headers["content-length"] = str(end - start + 1)
+            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            if scope.get("method") == "HEAD" or self.status_code == 416:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+                return
+            pos = start
+            while pos <= end:
+                n = min(self.chunk, end - pos + 1)
+                data = await anyio.to_thread.run_sync(_read_at, self.fd, n, pos)
+                if not data:
+                    break
+                pos += len(data)
+                await send({"type": "http.response.body", "body": data, "more_body": pos <= end})
+            if pos <= end or start > end:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            os.close(self.fd)
 
 
 def _kept_frames(run: Path, events: Path, stage: str) -> list[dict]:
@@ -1017,7 +1092,7 @@ async def _bounded_body(request: Request, limit: int, what: str) -> bytes:
         raise too_big
     buf = bytearray()
     async for chunk in request.stream():
-        buf += chunk
+        buf += chunk[: limit + 1 - len(buf)]  # never more than limit + 1 bytes held
         if len(buf) > limit:
             raise too_big
     return bytes(buf)

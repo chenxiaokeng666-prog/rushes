@@ -170,28 +170,39 @@ function stream(take, profile) {
     const f = path.join(runDir(take, profile), 'work', 'events.ndjson');
     const recorded = exists(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
     const events = withAgent(recorded).map(({ _hold, ...e }, i) => ({ ...e, seq: i }));
-    const s = { events: [], sockets: new Set(), liveCount: {}, kept: {} };
-    for (const e of events) keep(s, e);
+    const s = { take, profile, events: [], sockets: new Set(), liveCount: {}, kept: {}, keptStill: {} };
+    for (const e of events) keep(s, e, take, profile, false); // recorded: `kept` as the engine wrote it, never invented
     s.events = events;
     streams.set(k, s);
   }
   return streams.get(k);
 }
-// Like serve (events.py): a frame event carries `kept`, its index among the stage's kept frames in this run (from 0,
-// at most KEEP_MAX); a new run starts over.
+// A frame event carries `kept` (events.py): its index among the stage's kept frames in this run (from 0, at most
+// KEEP_MAX; a new run starts over), and the engine keeps a copy of the latest frame as work/live/<stage>/<k>.jpg.
+// Recorded events carry `kept` as the engine wrote it (`engine` false: nothing is invented). A simulated run plays
+// the engine (`engine` true): it numbers its frames the same way. The picture of kept frame k is the still the latest
+// frame showed at that event (FIXTURE-ONLY: the mock has a few stills per stage), recorded once, never computed
+// from k.
 const KEEP_MAX = 600;
-function keep(s, e) {
-  if (e.type === 'run_start') s.kept = {};
+function liveStills(take, profile, stage) {
+  const dir = path.join(runDir(take, profile), 'mock', 'live', stage);
+  return exists(dir) ? fs.readdirSync(dir).filter((x) => x.endsWith('.jpg')).sort((a, b) => parseInt(a) - parseInt(b)).map((x) => path.join(dir, x)) : [];
+}
+function keep(s, e, take, profile, engine) {
+  if (e.type === 'run_start') {
+    s.kept = {};
+    s.keptStill = {};
+  }
   if (e.type !== 'frame') return;
   s.liveCount[e.stage] = (s.liveCount[e.stage] ?? -1) + 1;
-  const k = s.kept[e.stage] ?? 0;
-  if (k < KEEP_MAX && e.kept === undefined) {
-    e.kept = k;
-    s.kept[e.stage] = k + 1;
-  }
+  if (engine && e.kept === undefined && (s.kept[e.stage] ?? 0) < KEEP_MAX) e.kept = s.kept[e.stage] ?? 0;
+  if (!Number.isInteger(e.kept)) return;
+  s.kept[e.stage] = e.kept + 1;
+  const stills = liveStills(take, profile, e.stage);
+  if (stills.length) (s.keptStill[e.stage] ??= {})[e.kept] = stills[s.liveCount[e.stage] % stills.length];
 }
 function emit(s, e) {
-  keep(s, e);
+  keep(s, e, s.take, s.profile, true);
   s.events.push(e);
   for (const ws of s.sockets) if (ws.readyState === 1) ws.send(JSON.stringify(e));
 }
@@ -300,9 +311,11 @@ const route = (method, pattern, fn) => routes.push({ method, re: new RegExp(`^${
 
 // serve's _kept_frames: the frame events of the stage with `kept`, in the latest run, oldest first.
 function keptFrames(take, profile, stage) {
-  const evs = stream(take, profile).events;
+  const s = stream(take, profile);
+  const evs = s.events;
   const start = evs.findLastIndex((e) => e.type === 'run_start');
-  return evs.slice(Math.max(0, start)).filter((e) => e.type === 'frame' && e.stage === stage && Number.isInteger(e.kept)).map((e) => ({ k: e.kept, seq: e.seq, t_out: e.t_out ?? null, piece: e.piece ?? null, kind: e.kind }));
+  // each only while its file is there (serve: work/live/<stage>/<k>.jpg; here the still recorded for it)
+  return evs.slice(Math.max(0, start)).filter((e) => e.type === 'frame' && e.stage === stage && Number.isInteger(e.kept) && s.keptStill[stage]?.[e.kept]).map((e) => ({ k: e.kept, seq: e.seq, t_out: e.t_out ?? null, piece: e.piece ?? null, kind: e.kind }));
 }
 // Like serve: #22 frame history, the kept live frames of a stage, listed (envelope) and served by index.
 route('GET', '/api/takes/{take}/frames', (req, res, p, url) => {
@@ -316,13 +329,10 @@ route('GET', '/media/{take}/{profile}/live/{stage}/{file}', (req, res, p) => {
   if (!takeOk(res, p.take, p.profile)) return;
   if (!CAPS.frame_history) return fail(res, 404, 'serve media', 'usage', 'no frame history', 'use the live frame');
   const m = /^(\d{1,6})\.jpg$/.exec(p.file);
-  const k = m ? Number(m[1]) : -1;
-  const dir = path.join(runDir(p.take, p.profile), 'mock', 'live', p.stage);
-  const files = exists(dir) ? fs.readdirSync(dir).filter((x) => x.endsWith('.jpg')).sort((a, b) => parseInt(a) - parseInt(b)) : [];
-  // like serve: only an index a frame event of this run kept; the picture is FIXTURE-ONLY (the mock has a few stills
-  // per stage, so kept frame k shows one of them)
-  if (!files.length || !keptFrames(p.take, p.profile, p.stage).some((f) => f.k === k)) return fail(res, 404, 'serve media', 'usage', `not found: kept frame ${p.file.replace(/\.jpg$/, '')} of ${p.stage}`, 'list them with GET /api/takes/{take}/frames?stage=');
-  sendFile(req, res, path.join(dir, files[k % files.length]), { 'Cache-Control': 'no-store' });
+  // like serve: exactly the frame kept as k in this run (its recorded still), else 404
+  const still = m && keptFrames(p.take, p.profile, p.stage).some((f) => f.k === Number(m[1])) ? stream(p.take, p.profile).keptStill[p.stage][Number(m[1])] : null;
+  if (!still) return fail(res, 404, 'serve media', 'usage', `not found: kept frame ${p.file.replace(/\.jpg$/, '')} of ${p.stage}`, 'list them with GET /api/takes/{take}/frames?stage=');
+  sendFile(req, res, still, { 'Cache-Control': 'no-store' });
 });
 
 route('GET', '/api/contract', (req, res) => {
@@ -517,9 +527,14 @@ route('POST', '/api/takes/{take}/feedback/apply', (req, res, p, url) => {
   if (busy) return fail(res, 409, 'feedback apply', 'locked', 'a run holds the run folder', `wait for run ${busy.run_id} or cancel it`);
   const changes = [];
   const applied = [];
+  // like serve: an overlay's profile section is its pack entry's owner, not a part of its id
+  const pf = path.join(runDir(p.take, prof(url)), 'work', 'draft', 'review.json');
+  const pack = exists(pf) ? arrangeFixture(readJson(pf)) : null;
+  const ownerOf = (id) => pack?.overlays?.find((o) => o.id === id)?.owner;
   for (const d of fb.decisions ?? []) {
     if (d.action === 'approve') continue;
-    const ch = d.action === 'reject' ? [{ path: d.id.split(':')[0], op: 'set', value: { hide: true } }] : Object.entries(d).filter(([k]) => ['text', 'title', 'params', 'hold', 'place'].includes(k)).map(([k, v]) => ({ path: d.id.startsWith('overlay:') ? `profile.${d.id.split(':')[1]}` : d.id.split(':')[0], op: 'set', value: { [k]: v } }));
+    if (d.id.startsWith('overlay:') && !ownerOf(d.id)) return fail(res, 400, 'feedback apply', 'usage', `unknown decision id ${JSON.stringify(d.id)}`, 'use the ids of the current pack: rushes review-pack <take>');
+    const ch = d.action === 'reject' ? [{ path: d.id.startsWith('overlay:') ? `profile.${ownerOf(d.id)}.enabled` : d.id.split(':')[0], op: 'set', value: d.id.startsWith('overlay:') ? false : { hide: true } }] : Object.entries(d).filter(([k]) => ['text', 'title', 'params', 'hold', 'place'].includes(k)).flatMap(([k, v]) => (d.id.startsWith('overlay:') && k === 'params' ? Object.entries(v).map(([pk, pv]) => ({ path: `profile.${ownerOf(d.id)}.${pk}`, op: 'set', value: pv, scope: 'this take' })) : [{ path: d.id.split(':')[0], op: 'set', value: { [k]: v } }]));
     for (const c of ch) c.source = d.id;
     applied.push({ id: d.id, action: d.action, changes: ch });
     changes.push(...ch);

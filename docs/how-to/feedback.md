@@ -45,7 +45,9 @@ last line sits, as a share of the height). Only the keys the studio may set (`ru
 taken; they go to edits.json `profile`.
 
 `edits.json` belongs to the take, so every profile shares it: `rushes feedback apply` waits for no one. It answers
-`locked` while a run of the take (any profile) or another apply is using it; run it again when that is done.
+`locked` while a run of the take (any profile) or another apply is using it; run it again when that is done. The
+lock is `<take>/.edits.lock` with a reader file per run in `<take>/.edits.lock.d/` (a file left by a run that died
+is removed by the next apply).
 
 `rushes feedback save my-take --file feedback.json` (or `--file -` for stdin, at most 1 MiB) checks a document before writing it:
 the schema, each id once, every decision against the current review pack and the profile keys and values. `rushes

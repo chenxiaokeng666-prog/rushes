@@ -94,7 +94,7 @@ class Runs:
         self.cwd = cwd
         self._runs: dict[str, Run] = {}
         self._lock = threading.Lock()
-        self._held: dict[Path, int] = {}  # run folders a server-side writer (feedback apply) holds: no run starts there
+        self._held: dict[str, int] = {}  # takes a server-side writer (feedback apply) holds: no run of them starts
         self.prefix = [sys.executable, "-m", "rushes"]  # the CLI (tests put a stand-in here)
 
     def list(self) -> list[Run]:
@@ -108,27 +108,27 @@ class Runs:
         return next((r for r in self.list() if r.outdir == outdir and r.state in LIVE), None)
 
     @contextlib.contextmanager
-    def hold(self, outdir: Path) -> Iterator[None]:
-        """Hold ``outdir`` for a writer in this server (feedback apply): ``locked`` when a run this server accepted is
-        live there (registered under the same lock as ``start``, so also before its process has taken the folder
-        lock), and no run starts there until the block ends."""
-        key = Path(os.path.realpath(outdir))
+    def hold(self, take: str) -> Iterator[None]:
+        """Hold the take for a writer in this server (feedback apply: ``<take>/edits.json`` is shared by every
+        profile): ``locked`` when a run this server accepted is live for any profile of the take (registered under
+        the same lock as ``start``, so also before its process has taken its locks), and no run of the take starts
+        until the block ends."""
         with self._lock:
-            mine = next((r for r in self._runs.values() if Path(os.path.realpath(r.outdir)) == key and r.state in LIVE), None)
+            mine = next((r for r in self._runs.values() if r.take == take and r.state in LIVE), None)
             if mine:
                 raise RushesError(
                     "locked",
-                    f"run {mine.run_id} of this server holds {outdir}",
+                    f"run {mine.run_id} of this server ({take}, {mine.profile}) is using the take's edits.json",
                     fix=f"wait, or POST /api/runs/{mine.run_id}/cancel",
                 )
-            self._held[key] = self._held.get(key, 0) + 1
+            self._held[take] = self._held.get(take, 0) + 1
         try:
             yield
         finally:
             with self._lock:
-                self._held[key] -= 1
-                if not self._held[key]:
-                    del self._held[key]
+                self._held[take] -= 1
+                if not self._held[take]:
+                    del self._held[take]
 
     def start(self, take: str, profile: str, outdir: Path, argv: list[str], events: bool = True) -> Run:
         """Start ``rushes <argv> --json --events fd:N``. ``locked`` when this server or any process holds the folder."""
@@ -140,8 +140,8 @@ class Runs:
                     f"run {mine.run_id} of this server holds {outdir}",
                     fix=f"wait, or POST /api/runs/{mine.run_id}/cancel",
                 )
-            if Path(os.path.realpath(outdir)) in self._held:
-                raise RushesError("locked", f"feedback is being applied in {outdir}", fix="wait a moment and start the run again")
+            if take in self._held:
+                raise RushesError("locked", f"feedback is being applied to {take}", fix="wait a moment and start the run again")
             err = _locked(outdir)
             if err:
                 raise err

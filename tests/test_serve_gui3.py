@@ -377,7 +377,7 @@ def test_apply_waits_for_a_run_this_server_started(reviewed, monkeypatch):
     assert c.post("/api/takes/take1/feedback", json=doc, headers=AUTH).status_code == 200
     runs = c.app.state.runs if hasattr(c.app.state, "runs") else None
     assert runs is not None
-    with runs.hold(root / RUN):  # what apply holds; a start in that window is refused
+    with runs.hold("take1"):  # what apply holds; a start in that window is refused
         r = c.post("/api/takes/take1/run", json={"profile": "talking-head"}, headers=AUTH)
         assert r.status_code == 409 and r.json()["error"]["kind"] == "locked"
     fake = R.Run("r1", "take1", "talking-head", (root / RUN).resolve(), [])
@@ -386,3 +386,143 @@ def test_apply_waits_for_a_run_this_server_started(reviewed, monkeypatch):
     r = c.post("/api/takes/take1/feedback/apply", json={}, headers=AUTH)
     assert r.status_code == 409 and r.json()["error"]["kind"] == "locked"
     assert not (root / "take1" / "edits.json").exists()
+
+
+def test_file_responses_close_their_descriptor_on_every_path(root):
+    """Range errors, HEAD and full sends: no descriptor is left open (one per request would exhaust the server)."""
+    out = root / RUN / "out"
+    out.mkdir(parents=True)
+    (out / "a.txt").write_text("0123456789")
+    live = root / RUN / "work" / "live" / "matte"
+    live.mkdir(parents=True)
+    (live / "0.jpg").write_bytes(b"\xff\xd8\xff")
+    (root / RUN / "work" / "events.ndjson").write_text(json.dumps({"type": "frame", "stage": "matte", "kept": 0}) + "\n")
+    c = make_client(root)
+    before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+    for _ in range(20):
+        for rng in ("bytes=0-3", "bytes=50-60", "bytes=x", "bytes=5-2", "bytes=0-1,4-5"):
+            r = c.get("/media/take1/talking-head/file/a.txt", headers={**AUTH, "Range": rng})
+            assert r.status_code in (200, 206, 416), (rng, r.status_code)
+        c.head("/media/take1/talking-head/file/a.txt", headers=AUTH)
+        c.get("/media/take1/talking-head/live/matte/0.jpg", headers=AUTH)
+    if before is not None:
+        assert len(os.listdir("/proc/self/fd")) <= before + 2
+
+
+def test_file_ranges(root):
+    out = root / RUN / "out"
+    out.mkdir(parents=True)
+    (out / "a.txt").write_text("0123456789")
+    c = make_client(root)
+    u = "/media/take1/talking-head/file/a.txt"
+    r = c.get(u, headers={**AUTH, "Range": "bytes=2-4"})
+    assert r.status_code == 206 and r.content == b"234" and r.headers["content-range"] == "bytes 2-4/10"
+    r = c.get(u, headers={**AUTH, "Range": "bytes=-3"})
+    assert r.status_code == 206 and r.content == b"789"
+    r = c.get(u, headers={**AUTH, "Range": "bytes=7-"})
+    assert r.status_code == 206 and r.content == b"789"
+    r = c.get(u, headers={**AUTH, "Range": "bytes=10-12"})
+    assert r.status_code == 416 and r.headers["content-range"] == "bytes */10"
+    r = c.get(u, headers=AUTH)
+    assert r.status_code == 200 and r.content == b"0123456789" and r.headers["accept-ranges"] == "bytes" and r.headers["etag"]
+    assert c.head(u, headers=AUTH).headers["content-length"] == "10"
+
+
+def test_served_without_reopening_a_path(root, monkeypatch):
+    """No /proc or /dev/fd (Windows): the checked descriptor itself is streamed; the path is never opened again."""
+    import rushes.serve.guard as G
+
+    monkeypatch.setattr(G, "fd_path", lambda fd: None, raising=False)
+    out = root / RUN / "out"
+    out.mkdir(parents=True)
+    (out / "n.txt").write_text("notes")
+    real = G.open_beneath
+
+    def swap_after(base, rel):
+        fd = real(base, rel)
+        (out / "n.txt").unlink()
+        (out / "n.txt").write_text("SWAPPED")
+        return fd
+
+    monkeypatch.setattr(G, "open_beneath", swap_after)
+    r = make_client(root).get("/media/take1/talking-head/file/n.txt", headers=AUTH)
+    assert r.status_code == 200 and r.text == "notes"
+
+
+def test_apply_holds_the_whole_take(reviewed):
+    """edits.json is the take's: while apply runs, no run of ANY profile of the take starts here, and apply waits
+    for a run of any profile this server accepted."""
+    import rushes.serve.runs as R
+
+    root, p = reviewed
+    c = make_client(root)
+    runs = c.app.state.runs
+    (root / "take1" / "_rushes" / "other").mkdir(parents=True)
+    with runs.hold("take1"):
+        r = c.post("/api/takes/take1/run", json={"profile": "other"}, headers=AUTH)
+        assert r.status_code == 409 and r.json()["error"]["kind"] == "locked"
+    fake = R.Run("r2", "take1", "other", (root / "take1" / "_rushes" / "other").resolve(), [])
+    runs._runs["r2"] = fake
+    doc = {"schema": "rushes.feedback/1", "decisions": [{"id": p["cuts"][0]["id"], "action": "reject"}]}
+    assert c.post("/api/takes/take1/feedback", json=doc, headers=AUTH).status_code == 200
+    r = c.post("/api/takes/take1/feedback/apply", json={}, headers=AUTH)
+    assert r.status_code == 409 and r.json()["error"]["kind"] == "locked"
+
+
+@pytest.mark.anyio
+async def test_bounded_body_never_buffers_past_the_limit():
+    from rushes.contract import RushesError
+    from rushes.serve.app import _bounded_body
+
+    class Req:
+        headers: dict = {}
+
+        async def stream(self):
+            yield b"x" * 10
+            yield b"y" * (1 << 20)  # one big chunk
+
+    seen = []
+    import rushes.serve.app as A
+
+    real = bytearray
+
+    class Spy(real):
+        def __iadd__(self, other):
+            r = real.__iadd__(self, other)
+            seen.append(len(self))
+            return r
+
+    A.bytearray = Spy  # the buffer the function grows
+    try:
+        with pytest.raises(RushesError):
+            await _bounded_body(Req(), 100, "the body")
+    finally:
+        del A.bytearray
+    assert max(seen) <= 101
+
+
+def test_open_beneath_without_openat_checks_after_opening(tmp_path, monkeypatch):
+    import rushes.serve.guard as G
+
+    monkeypatch.setattr(G, "_AT", False)
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "f").write_text("x")
+    secret = tmp_path / "s"
+    secret.write_text("SECRET")
+    os.symlink(secret, tmp_path / "d" / "l")
+    fd = G.open_beneath(tmp_path, "d/f")
+    assert os.read(fd, 5) == b"x"
+    os.close(fd)
+    with pytest.raises(G.Refused):
+        G.open_beneath(tmp_path, "d/l")
+    real_open = os.open
+
+    def swap_open(path, flags, *a, **k):  # the file becomes a link to the secret just before the open
+        if str(path).endswith("/d/f"):
+            os.unlink(path)
+            os.symlink(secret, path)
+        return real_open(path, flags, *a, **k)
+
+    monkeypatch.setattr(G.os, "open", swap_open)
+    with pytest.raises(G.Refused):
+        G.open_beneath(tmp_path, "d/f")

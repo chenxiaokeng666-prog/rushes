@@ -156,3 +156,24 @@ def test_apply_refuses_while_another_profile_runs_the_take(tmp_path, capsys):
     assert rc != 0 and env["error"]["kind"] == "locked" and not (take / "edits.json").exists()
     rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run))
     assert rc == 0 and (take / "edits.json").exists()
+
+
+def test_edits_lock_shared_side_needs_no_shared_os_lock(tmp_path, monkeypatch):
+    """Each run holds its own exclusively locked reader file (so it also works where the OS has no shared locks,
+    Windows); a reader file left by a dead run does not block apply and is removed."""
+    from rushes.cache import EditsLock
+
+    take = tmp_path / "take"
+    take.mkdir()
+    r = EditsLock(take, shared=True)
+    r.__enter__()
+    readers = list((take / ".edits.lock.d").iterdir())
+    assert len(readers) == 1
+    with pytest.raises(RushesError):
+        EditsLock(take, shared=False).__enter__()
+    r.__exit__(None, None, None)
+    assert list((take / ".edits.lock.d").iterdir()) == []
+    (take / ".edits.lock.d" / "999999-dead.lock").write_text("")  # a crashed run's file: not locked
+    with EditsLock(take, shared=False):
+        pass
+    assert list((take / ".edits.lock.d").iterdir()) == []

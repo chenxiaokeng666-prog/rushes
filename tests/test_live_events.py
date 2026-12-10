@@ -232,3 +232,45 @@ def test_kept_frame_replaces_a_link_without_following_it(run, tmp_path):
     ev.frame(np.full((36, 64, 3), 90, np.uint8))
     assert target.read_bytes() == b"keep me" and not (hist / "1.jpg").is_symlink()
     ev.done("miss")
+
+
+def test_live_frames_never_go_through_a_linked_live_or_work_folder(run, tmp_path):
+    """work/live (or work) as a link: nothing is written or deleted behind it; a linked work/live is replaced by the
+    run's own folder, a linked work/ turns live frames off (logged), and the run goes on."""
+    import os
+
+    ev, sink, out, clock = run
+    photos = tmp_path / "photos"
+    (photos / "matte").mkdir(parents=True)
+    (photos / "matte" / "0.jpg").write_bytes(b"precious")
+    (photos / "matte.jpg").write_bytes(b"precious too")
+    (out / "work").mkdir(parents=True, exist_ok=True)
+    os.symlink(photos, out / "work" / "live")
+    ev.stage_start("matte", "picture")
+    ev.frame(np.full((36, 64, 3), 90, np.uint8))
+    assert (photos / "matte" / "0.jpg").read_bytes() == b"precious" and (photos / "matte.jpg").read_bytes() == b"precious too"
+    assert sorted(str(p.relative_to(photos)) for p in photos.rglob("*")) == ["matte", "matte.jpg", "matte/0.jpg"]
+    live = out / "work" / "live"
+    assert live.is_dir() and not live.is_symlink() and (live / "matte.jpg").is_file() and (live / "matte" / "0.jpg").is_file()
+    ev.done("miss")
+
+    other = tmp_path / "run2"
+    other.mkdir()
+    os.symlink(photos, other / "work")
+    ev.start_run(other, ["matte"], take="take", profile="p")
+    ev.stage_start("matte", "picture")
+    clock[0] += FRAME_EVERY_S
+    ev.frame(np.full((36, 64, 3), 90, np.uint8))
+    assert (photos / "matte" / "0.jpg").read_bytes() == b"precious" and not (photos / "live").exists()
+    ev.done("miss")
+
+
+def test_no_live_frames_where_folders_cannot_be_walked_safely(run, monkeypatch):
+    import rushes.events as E
+
+    ev, sink, out, clock = run
+    monkeypatch.setattr(E, "LIVE_SAFE", False)
+    ev.stage_start("matte", "picture")
+    ev.frame(np.full((36, 64, 3), 90, np.uint8))
+    ev.done("miss")
+    assert not (out / "work" / "live").exists() and not [e for e in _events(sink) if e["type"] == "frame"]
