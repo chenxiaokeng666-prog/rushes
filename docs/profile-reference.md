@@ -104,7 +104,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `chapter_every` | number | 10.. | Rule-based chapters: target spacing in seconds of output time. |
 | `chapter_min_gap` | number | 0.. | Minimum seconds between chapters (YouTube needs 10). |
 | `min_chapters` | integer | 0.. | Fewer chapters than this means none are published (YouTube needs 3). |
-| `llm` | boolean |  | Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps). |
+| `llm` | boolean |  | Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose chapters and the topic line; it picks sentence ids, code supplies timestamps and validates every title. No tier or no valid proposal: the rules result. |
 
 ## [chapters]
 
@@ -241,12 +241,13 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `enabled` | boolean |  | Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face. |
+| `enabled` | boolean |  | Designed cards (lower third, link cards, chapter cards, subscribe, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face. |
 | `style` | string |  | Template style used for rule cues: <kind>/<style> (built-in: clean). |
 | `lower_third` | object |  | Lower third: template ("" = none), at = "first_sentence" or "off", title (empty = the brand name), subtitle. |
 | `link_cards` | boolean |  | Show a link card when a phrase in graphics.links is spoken (once per link). |
 | `links` | object |  | Spoken phrase -> {label, url}, e.g. "the docs" = { label = "Docs", url = "https://example.org/docs" }; the card shows the label and the address without its scheme. |
 | `chapter_cards` | boolean |  | Show a chapter card at each chapter after the first. |
+| `subscribe` | boolean |  | Show one silent, subtle subscribe-and-bell click animation after value has landed, clear of B-roll and other graphics. |
 | `end_card` | object |  | End card over the last graphics.hold seconds: template ("" = none), title, subtitle. |
 | `min_gap` | number | 0.. | Seconds at least between two link cards (a mention too soon waits for the next one). |
 | `hold` | number | 0.5..60 | Seconds a card stays, clamped to its template's hold window. |
@@ -268,8 +269,10 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `style` | string | `subtle`, `energetic`, `off` | moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min and max_upscale. |
-| `max_per_min` | number | 0..30 | moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow the cut). 0 = the style's preset (subtle 3, energetic 8). |
+| `style` | string | `subtle`, `energetic`, `off` | moves: camera moves on the base picture (never on overlays or captions), placed only on what the speaker stresses (key points, numbers, turns, punchlines): subtle (slow push-ins, gentle punch-ins), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min, min_gap_s, min_salience and max_upscale. |
+| `max_per_min` | number | 0..30 | moves: at most this many moves (punch-ins, push-ins, Ken Burns) in any 60 s. 0 = the style's preset (subtle 3, energetic 6). |
+| `min_gap_s` | number | 0..120 | moves: least seconds between the starts of two moves. 0 = the style's preset (subtle 12, energetic 6). |
+| `min_salience` | number | 0..1 | moves: the least salience (work/salience.json score, plus up to 0.15 for a pause, loudness or pitch peak) a sentence needs to get a move. Higher = fewer, stronger moments. 0 = the style's preset (subtle 0.5, energetic 0.4). |
 | `max_upscale` | number | 0..2 | moves: the largest effective upscale (scale / source pixels per output pixel) a move may add past the source resolution; qa fails above it. 0 = the style's preset (subtle 1.10, energetic 1.15). A 4K source on a 1080p master has 2x headroom, so its moves stay lossless. |
 | `over_headroom` | string | `cap`, `warn` | moves: cap (scale at most headroom x max_upscale) or warn (keep the planned scale; qa reports the upscale and fails above max_upscale). |
 
@@ -355,7 +358,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `llm` | boolean |  | Ask the configured LLM for title variants, a description lead and tags (all validated by code). |
+| `llm` | boolean |  | Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise). |
 | `title` | string |  | Fixed title (overrides generated titles). {topic} and {take} are substituted. |
 | `description` | string |  | Description template. Fields: {lead} {chapters} {links} {hashtags} {credits}. |
 | `tags` | array |  | Tags always added. |
@@ -424,9 +427,14 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `provider` | string | `none`, `openai-compatible`, `openai`, `anthropic` | none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. |
+| `provider` | string | `auto`, `none`, `openai-compatible`, `openai`, `anthropic` | auto = a local OpenAI-compatible server when one answers on loopback (llm.base_url, then llm.local_urls), else deterministic only; none = deterministic only; openai-compatible = the server at llm.base_url (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. With openai or anthropic a detected local server is still asked first. |
 | `base_url` | string |  | Base URL for openai-compatible servers, e.g. http://127.0.0.1:8080/v1 (llama.cpp) or http://127.0.0.1:11434/v1 (Ollama). |
 | `model` | string |  | Model name sent to the provider. |
+| `detect` | boolean |  | Look for a local OpenAI-compatible server on loopback (one GET /models per candidate, cached per run). false: never probe. RUSHES_LLM_DETECT=0 turns it off for a process. |
+| `local_urls` | array |  | Loopback base URLs to try after llm.base_url (llama.cpp 8080, Ollama 11434, LM Studio 1234); other hosts are never probed. |
+| `local_model` | string |  | Model name for the local tier (empty: the first model the server lists). |
+| `thinking` | boolean |  | Let a reasoning model think before answering (openai-compatible: chat_template_kwargs.enable_thinking). Off by default: short validated answers do not need it, and thinking can use up llm.max_tokens. |
+| `detect_timeout` | number | 0.05..10 | Seconds to wait for a local server to answer GET /models; a down endpoint costs at most this. |
 | `api_key_env` | string |  | Environment variable holding the API key (never put keys in profiles). |
 | `timeout` | integer | 1.. | Request timeout in seconds. |
 | `max_tokens` | integer | 64.. | Maximum tokens per reply. |

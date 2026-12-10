@@ -10,11 +10,14 @@ Cues (`cues`), all in output time and snapped to the output frame grid:
   link card (a mention too soon waits for the link's next mention); the address is shown without its scheme;
 - **chapter cards** (``graphics.chapter_cards``): at each chapter after the first, "Chapter N" and its title;
 - **end card** (``graphics.end_card``: ``template``, ``title``, ``subtitle``): over the last ``graphics.hold`` seconds;
+- **subscribe** (``graphics.subscribe``): one silent three-second subscribe-and-bell click after the first salient
+  sentence, or near 30%, clear of B-roll and other graphics and outside the first/last 15 seconds;
 - the edits file's ``overlays`` (``{sid, kind, params}``): a card of that kind at sentence ``sid``.
 
-The edits file's ``graphics`` overrides (``{kind, sid?, k?, t?, end?, params?, hold?, place?, hide?}``, written by
+The edits file's ``graphics`` overrides (``{kind, sid?, k?, t?, end?, params?, hold?, place?, time?, hide?}``, written by
 ``rushes feedback apply``) match a cue by kind and anchor (`_override`): ``params`` merge into the card's, ``hold``
-replaces ``graphics.hold`` for it, ``place`` is tried first, ``hide`` skips it with the reason.
+replaces ``graphics.hold`` for it, ``place`` is tried first, ``time`` moves it in output time, ``hide`` skips it with
+the reason.
 
 A cue lasts ``graphics.hold`` seconds, clamped to its template's ``hold`` window and to the end of the video.
 
@@ -31,6 +34,7 @@ On, with cues, but HyperFrames not ready (no Node 22.19+, not installed): a ``no
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 from pathlib import Path
@@ -55,6 +59,9 @@ Z = 20  # above a camera picture-in-picture (camoverlay), below captions (burned
 MARGIN_X, MARGIN_Y = 0.04, 0.06  # title-safe margins, share of the frame
 FACE_PAD = 0.02  # a face box grows by this much on each side before the overlap test
 _NDIGITS = 6
+SUBSCRIBE_DUR = 3.0
+SUBSCRIBE_EDGE_GUARD = 15.0
+SUBSCRIBE_SALIENCE_MIN = 0.7
 
 
 # ------------------------------------------------------------------------------------------------- cues
@@ -123,6 +130,104 @@ def _override(overrides: list[dict], kind: str, anchor: dict | None) -> dict | N
     return hit
 
 
+def _salience(ctx: Ctx) -> dict[int, float]:
+    """Sentence salience from an optional ``work/salience.json``. Accept the common list and sid-map shapes so the
+    graphics rule stays useful while the salience producer remains an optional sidecar rather than a core artifact."""
+    p = ctx.w("salience.json")
+    if not p.exists():
+        return {}
+    try:
+        raw = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+    rows = raw.get("sentences", raw.get("scores", raw)) if isinstance(raw, dict) else raw
+    out: dict[int, float] = {}
+    if isinstance(rows, dict):
+        rows = [({"sid": sid, **v} if isinstance(v, dict) else {"sid": sid, "score": v}) for sid, v in rows.items()]
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        sid = row.get("sid", row.get("id", row.get("sentence_id")))
+        score = row.get("score", row.get("salience"))
+        try:
+            out[int(sid)] = float(score)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _subscribe_points(sents: list[dict], words: list[dict], pieces: list[Piece]) -> list[dict]:
+    """Kept sentence ends followed by a measured pause, or word pauses without sentence timing, in output time."""
+    points = []
+    ow = words_in_pieces(words, pieces)
+    sentence_times = sorted(
+        (float(t0), float(t1), int(s["id"]))
+        for s in sents
+        if (t0 := to_output(pieces, float(s["t0"]))) is not None and (t1 := to_output(pieces, float(s["t1"]))) is not None
+    )
+    for i, (_start, end, sid) in enumerate(sentence_times):
+        if ow:
+            next_speech = next((float(w[0]) for w in ow if float(w[0]) >= end - 1e-9), None)
+        else:
+            next_speech = sentence_times[i + 1][0] if i + 1 < len(sentence_times) else None
+        if next_speech is None or next_speech - end >= 0.35:
+            points.append({"t": end, "sid": sid})
+    if points:
+        return sorted(points, key=lambda p: (p["t"], p["sid"]))
+    for i, word in enumerate(ow):
+        end = float(word[1])
+        if i == len(ow) - 1 or float(ow[i + 1][0]) - end >= 0.35:
+            points.append({"t": end, "src": to_take(pieces, end)})
+    return points
+
+
+def _subscribe_cue(
+    ctx: Ctx, runtime: float, pieces: list[Piece], sents: list[dict], existing: list[dict]
+) -> tuple[dict | None, str]:
+    """The one subscribe cue anchor and its reason, after timing exclusions; ``None`` carries a reviewable skip reason."""
+    latest = runtime - SUBSCRIBE_EDGE_GUARD - SUBSCRIBE_DUR
+    if latest < SUBSCRIBE_EDGE_GUARD:
+        return None, "video is too short to keep the animation outside the first and last 15 s"
+    points = [p for p in _subscribe_points(sents, _read(ctx, "words", []), pieces) if SUBSCRIBE_EDGE_GUARD <= p["t"] <= latest]
+    if not points:
+        return None, "no sentence end or pause is clear of the first and last 15 s"
+
+    scores = _salience(ctx)
+    salient = [p for p in points if p.get("sid") in scores and scores[p["sid"]] >= SUBSCRIBE_SALIENCE_MIN]
+    salient = [p for p in salient if p["t"] >= runtime * 0.20]
+    if salient:
+        start = min(salient, key=lambda p: (p["t"], p.get("sid", -1)))
+        base = f"after the first salient sentence (salience {scores[start['sid']]:.2f}) after 20% of the video"
+    else:
+        target = runtime * 0.30
+        after_value = [p for p in points if p["t"] >= runtime * 0.25]
+        if not after_value:
+            return None, "no sentence end or pause is available at or after 25% of the video"
+        start = min(after_value, key=lambda p: (abs(p["t"] - target), p["t"] < target, p["t"]))
+        base = "near 30% of the video, snapped to a sentence end or pause"
+
+    blocked = [(float(c["out0"]), float(c["out1"]), c["kind"]) for c in existing]
+    for span in (_read(ctx, "broll", {}) or {}).get("spans") or []:
+        blocked.append((float(span["out0"]), float(span["out1"]), "B-roll"))
+    for o in overlays.load(ctx):
+        if o.get("owner") == "broll" or o.get("layer") == "base" or o.get("kind") == "broll":
+            blocked.append((float(o["out0"]), float(o["out1"]), "B-roll"))
+
+    def clear(p: dict) -> bool:
+        return not any(p["t"] < b and a < p["t"] + SUBSCRIBE_DUR for a, b, _kind in blocked)
+
+    candidates = [p for p in points if p["t"] >= start["t"] - 1e-9]
+    chosen = next((p for p in candidates if clear(p)), None)
+    if chosen is None:
+        return None, f"{base}; no later sentence end or pause avoids B-roll and other graphics"
+    moved = chosen["t"] > start["t"] + 1e-9
+    reason = f"{base}; moved to the first clear sentence end" if moved else base
+    # The decision is the one subscribe cue after the value point. Keep its id tied to that point even when collision
+    # avoidance moves the pixels to a later sentence; otherwise adding unrelated B-roll would rename the decision.
+    anchor = {"sid": start["sid"]} if "sid" in start else {"t": round(float(start["src"]), 6)}
+    return {"t": chosen["t"], "anchor": anchor}, reason
+
+
 def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
     edl = read_artifact(ctx.w("edl.json"), "edl")
     fps = output_fps(edl)
@@ -155,11 +260,31 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
             skipped.append({"kind": kind, "reason": f"{why}: hidden by edits.json", "t": round(t0, 3)})
             return True
         params = {**params, **(ov.get("params") or {})}
+        if "time" in ov:
+            t0 = float(ov["time"])
         tdir = resolve(template)
         spec = load_spec(tdir)
         h = spec.get("hold") or {}
         lo, hi = float(h.get("min", 1.0)), float(h.get("max", 30.0))
         dur = min(max(float(ov.get("hold", hold)), lo), hi)
+        if kind == "subscribe":
+            if t0 < SUBSCRIBE_EDGE_GUARD or t0 + dur > runtime - SUBSCRIBE_EDGE_GUARD:
+                skipped.append(
+                    {"kind": kind, "reason": f"{why}: time override crosses the first or last 15 s", "t": round(t0, 3)}
+                )
+                return False
+            temporal = [(float(c["out0"]), float(c["out1"])) for c in out]
+            temporal += [(float(s["out0"]), float(s["out1"])) for s in ((_read(ctx, "broll", {}) or {}).get("spans") or [])]
+            temporal += [
+                (float(o["out0"]), float(o["out1"]))
+                for o in overlays.load(ctx)
+                if o.get("owner") == "broll" or o.get("layer") == "base" or o.get("kind") == "broll"
+            ]
+            if any(t0 < b and a < t0 + dur for a, b in temporal):
+                skipped.append(
+                    {"kind": kind, "reason": f"{why}: time override overlaps B-roll or another graphic", "t": round(t0, 3)}
+                )
+                return False
         anchors = list(spec.get("anchors") or ["bottom-left"])
         if ov.get("place"):
             anchors = [ov["place"], *[a for a in anchors if a != ov["place"]]]
@@ -267,6 +392,15 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
         anchor = {"sid": sid, "k": k}
         add(kind, template, params, _sentence_start(sents, pieces, sid), f"edits.json sentence {sid}", anchor)
 
+    if ctx.p("graphics.subscribe", False) and not any(c["kind"] == "subscribe" for c in out):
+        kept = {int(sid) for sid in edl.get("kept_sentences") or []}
+        subscribe_sents = [s for s in sents if int(s["id"]) in kept] if "kept_sentences" in edl else sents
+        picked, why = _subscribe_cue(ctx, runtime, pieces, subscribe_sents, out)
+        if picked is None:
+            skipped.append({"kind": "subscribe", "reason": why})
+        else:
+            add("subscribe", "subscribe/clean", {}, picked["t"], why, picked["anchor"])
+
     out.sort(key=lambda c: (c["f0"], c["kind"]))
     for i, c in enumerate(out):
         c["id"] = f"gfx-{i:03d}-{c['kind']}"
@@ -349,7 +483,7 @@ def _overlay_boxes(ctx: Ctx, out0: float, out1: float) -> list[tuple]:
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    names = ("edl", "words", "sentences", "analysis", "ingest", "plan")
+    names = ("edl", "words", "sentences", "analysis", "ingest", "plan", "salience", "broll")
     tpl = sorted(p for p in BUILTIN_DIR.rglob("*") if p.is_file()) + sorted(p for p in FONTS_DIR.iterdir() if p.is_file())
     others = _overlay_files(ctx)
     fd = ctx.p("brand_values.font_dir")
@@ -389,7 +523,7 @@ def _record(ctx: Ctx, doc: dict) -> None:
     engine="graphics",
     tool="ffmpeg",
     needs=[
-        *(f"work/{n}.json" for n in ("edl", "words", "sentences", "analysis", "ingest", "plan", "moves")),
+        *(f"work/{n}.json" for n in ("edl", "words", "sentences", "analysis", "ingest", "plan", "salience", "broll", "moves")),
         *(f"work/overlays/{o}.json" for o in sorted(_PRIOR_OVERLAY_OWNERS)),  # only the earlier owners (not chapterstrip)
     ],
     writes=["work/graphics/**", "work/overlays/graphics.json"],
@@ -463,7 +597,7 @@ def graphics(ctx: Ctx) -> None:
         overlays.register(ctx, c["id"], "graphic", c["out0"], c["out1"], box, clip, Z)
         bx = {"x": box[0], "y": box[1], "w": box[2], "h": box[3]}
         keep = ("id", "kind", "template", "params", "f0", "f1", "out0", "out1", "anchor")
-        done.append({**{k: c[k] for k in keep if k in c}, "frames": n, "box": bx, "clip": str(clip)})
+        done.append({**{k: c[k] for k in keep if k in c}, "reason": c["why"], "frames": n, "box": bx, "clip": str(clip)})
         log(f"graphics: {c['id']} {c['out0']:.2f}-{c['out1']:.2f}s at ({box[0]:.2f}, {box[1]:.2f})")
     _record(ctx, {"engine": eng.manifest.id, "reason": None, "cues": done, "skipped": skipped})
     log(f"graphics: {len(done)} placed, {len(skipped)} skipped")

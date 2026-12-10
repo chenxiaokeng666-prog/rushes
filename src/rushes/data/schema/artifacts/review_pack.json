@@ -609,6 +609,10 @@
           "params": {
             "type": "object"
           },
+          "reason": {
+            "type": "string",
+            "description": "why the graphic was placed at this time"
+          },
           "out0": {
             "type": "number",
             "minimum": 0
@@ -901,7 +905,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^move:[0-9a-f]{10,64}(-[0-9]+)?$"
+            "pattern": "^(move|cover):[0-9a-f]{10,64}(-[0-9]+)?$"
           },
           "rev": {
             "type": "string",
@@ -932,7 +936,9 @@
             "enum": [
               "push-in",
               "punch-in",
-              "ken-burns"
+              "ken-burns",
+"cut-cover",
+"dissolve"
             ]
           },
           "out0": {
@@ -966,6 +972,20 @@
           "ref": {
             "type": "string",
             "description": "the id in work/moves.json"
+          },
+          "centre": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "the crop centre at the move's start and end, [[x0, y0], [x1, y1]] in frame fractions (the studio draws the framing from it)"
           }
         },
         "additionalProperties": false

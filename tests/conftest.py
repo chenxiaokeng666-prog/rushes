@@ -17,6 +17,9 @@ os.environ.setdefault("RUSHES_QUIET", "1")
 # the suite decides the schedule itself (hardware.schedule, --serial): a RUSHES_SERIAL=1 in the shell would turn the
 # DAG tests (and the session sample run) serial
 os.environ.pop("RUSHES_SERIAL", None)
+# CI runs deterministic only: no test probes a developer's local LLM server (tests that want one turn this on and
+# start their own fake, tests/fake_llm.py)
+os.environ["RUSHES_LLM_DETECT"] = "0"
 
 
 @pytest.fixture
@@ -56,6 +59,10 @@ def _isolated_user_cache(tmp_path, monkeypatch, request):
     from rushes.engines.remote import reset_clients
 
     reset_clients()  # shared per-URL clients keep their health answer for the process: never across tests
+    from rushes.llm import reset_probes
+
+    reset_probes()  # cached local-LLM endpoint answers never cross tests either
+    monkeypatch.setenv("RUSHES_LLM_DETECT", "0")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
     monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "user-cache"))
     real = request.node.get_closest_marker("slow") is not None

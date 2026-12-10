@@ -334,6 +334,8 @@ def matte(ctx: Ctx) -> None:
         log(f"matte: refine {method} over {bound.manifest.id} (matte.refine = {ctx.p('matte.refine', 'off')})")
     out_dir.mkdir(parents=True, exist_ok=True)
     recs: dict[str, dict] = {}
+    total = sum(q.frames for q, _, _ in placed)
+    before = 0
     try:
         for k, (p, _, _) in enumerate(placed):
             key = f"{k:04d}"
@@ -348,9 +350,12 @@ def matte(ctx: Ctx) -> None:
                 recs[key] = {"engine": None, "backend": None, "fps": out_fps, "frames": p.frames, "src": [raw0, raw0 + p.frames]}
                 recs[key] |= {"stability": None, "area": None, "skipped": reason}
                 log(f"matte: piece {key} skipped ({reason})")
-                ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
+                before += p.frames
+                ctx.events.progress(piece=k, pieces=len(placed), frames=before, fraction=before / max(1, total))
                 continue
-            res = bound.run(MatteReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps, seed_mask=None), ctx)
+            with ctx.events.piece(piece=k, pieces=len(placed), before=before, frames=p.frames, total=total, t_out0=p.out0,
+                                  fps=out_fps, kind="matte", source=rush_path, src_t0=s0 / out_fps):  # fmt: skip
+                res = bound.run(MatteReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps, seed_mask=None), ctx)
             if int(res.frames) != p.frames:
                 raise StageFailed(f"matte: piece {key} has {res.frames} alpha frames; the piece has {p.frames}")
             _link(Path(res.alpha), dst)
@@ -367,7 +372,8 @@ def matte(ctx: Ctx) -> None:
             log(f"matte: piece {key} {p.frames} frames, stability {stats['stability']}, area {stats['area']}")
             m = p.frames // 2 / out_fps  # live frame (throttled): the source with the mask laid over it
             ctx.events.frame(rush_path, t=s0 / out_fps + m, alpha=dst, alpha_t=m, kind="matte", piece=k, t_out=p.out0 + m)
-            ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
+            before += p.frames
+            ctx.events.progress(piece=k, pieces=len(placed), frames=before, fraction=before / max(1, total))
     finally:
         release_models()  # ONNX sessions are big (several GB on CPU): not kept past the stage
     if cache is not None:

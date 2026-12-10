@@ -8,7 +8,7 @@ schema is ``data/schema/event.schema.json``, also served by ``rushes contract --
 Stages run concurrently in a ``dag`` run (ADR 0020): their events interleave, each stage's events still lie between
 its ``start`` and its terminal event, and a stage may announce ``waiting`` (``waits_on``: the missing inputs, or the
 ``slot:<lane>`` / ``memory`` it waits for) before it starts. The stage an in-stage call belongs to is the one the
-calling thread started.
+calling thread started; a piece (``Events.piece``) and a call with ``stage=`` carry it to the stage's worker threads.
 
 Stages never see the transport: they call ``ctx.events.progress(...)``, ``ctx.events.preview(path)`` and
 ``ctx.events.gate(name, ok)``; the runner (``rushes.pipeline``) emits the stage and run events. An ``Events`` writes to
@@ -19,15 +19,19 @@ line; it never fails the run. Outside a run every call is a no-op, so stages can
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
+import io
 import json
 import os
+import stat
 import sys
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, TextIO
+from typing import Any, Callable, Iterable, Iterator, TextIO
 
 import jsonschema
 
@@ -44,7 +48,9 @@ MODES = ("serial", "dag")
 LIVE_DIR = "live"  # work/live/<stage>.jpg: the latest live frame of each stage
 LIVE_WIDTH = 480
 LIVE_QUALITY = 70
+KEEP_MAX = 600  # live frames kept per stage and run (work/live/<stage>/<k>.jpg, about 30 KB each) for the studio's scrub
 FRAME_EVERY_S = 1.5  # at most one live frame per stage in this many seconds
+PIECE_EVERY_S = 0.75  # inside a long piece: at most one progress event (or worker frame count) in this many seconds
 _IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 _VIDEO = {".mp4", ".mkv", ".mov", ".webm"}
 
@@ -113,6 +119,74 @@ def open_target(spec: str) -> TextIO:
         raise RushesError("usage", f"--events {spec}: cannot write ({e.strerror})", fix=fix) from None
 
 
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+# Live frames are written only where folders can be walked without following links (openat-style, POSIX). Elsewhere
+# (Windows) there are no live frames: writing or clearing them by path could be sent outside the run by a link.
+LIVE_SAFE = bool(_NOFOLLOW and _DIRECTORY and os.open in os.supports_dir_fd and os.mkdir in os.supports_dir_fd)
+
+
+def _own_dir(parent: int, name: str, *, replace_link: bool) -> int:
+    """A descriptor of the folder ``name`` in the folder ``parent``, never following a link: made when missing; a
+    link (or a file) there is removed and replaced by a real folder when ``replace_link``, else ``OSError``."""
+    try:
+        st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        if not replace_link:
+            raise OSError(f"{name} is not a folder of the run (a link?)")
+        os.unlink(name, dir_fd=parent)  # the link itself, never what it points to
+        st = None
+    if st is None:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, dir_fd=parent)
+    return os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=parent)
+
+
+def _live_fd(outdir: Path) -> int:
+    """A descriptor of ``<outdir>/work/live``, walked from the run folder without following a link: a linked
+    ``work/`` is refused (``OSError``: no live frames for that run), a linked ``work/live`` is replaced (the live
+    folder is the engine's own)."""
+    run = os.open(outdir, os.O_RDONLY | _DIRECTORY)
+    try:
+        work = _own_dir(run, "work", replace_link=False)
+    finally:
+        os.close(run)
+    try:
+        return _own_dir(work, LIVE_DIR, replace_link=True)
+    finally:
+        os.close(work)
+
+
+def _write_at(dfd: int, name: str, data: bytes) -> None:
+    """Write ``data`` as ``name`` in the folder ``dfd``: a temporary file then a rename over it (a link named
+    ``name`` is replaced, never written through)."""
+    tmp = f".{name}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o644, dir_fd=dfd)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+    finally:
+        os.close(fd)
+    os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+
+
+def _keep_copy(live: int, stage: str, data: bytes, k: int) -> None:
+    """``data`` as ``live/<stage>/<k>.jpg`` (k 0 first clears the folder's older ``*.jpg``), all through descriptors
+    that follow no link: a ``<stage>`` link is replaced by a real folder."""
+    dfd = _own_dir(live, stage, replace_link=True)
+    try:
+        if k == 0:
+            for old in os.listdir(dfd):
+                if old.endswith(".jpg"):
+                    os.unlink(old, dir_fd=dfd)  # unlinks a link itself; never follows it
+        _write_at(dfd, f"{k}.jpg", data)
+    finally:
+        os.close(dfd)
+
+
 class Events:
     """The emitter a run's ``Ctx`` carries. Thread-safe; every method is a no-op outside a run."""
 
@@ -133,7 +207,9 @@ class Events:
         self._mode: str | None = None  # run_start's mode: "dag" lets stages overlap
         self._started = 0
         self._last_progress: dict[str, float] = {}
+        self._high: dict[str, float] = {}  # per stage, its highest fraction so far: progress never runs backwards
         self._last_frame: dict[str, float] = {}
+        self._kept: dict[str, int] = {}  # frames kept so far per stage in this run (the frame history)
         self._devices: set[tuple] = set()
 
     # ------------------------------------------------------------------------------------------------ transport
@@ -228,8 +304,8 @@ class Events:
                     self._work = None
             self._run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
             self._seq, self._t_run, self._stages, self._started = 0, _clock(), list(stages), 0
-            self._open, self._lane, self._last_progress = {}, {}, {}
-            self._last_frame, self._devices = {}, set()
+            self._open, self._lane, self._last_progress, self._high = {}, {}, {}, {}
+            self._last_frame, self._devices, self._kept = {}, set(), {}
             self._mode = mode
             graph = {k: list(v) for k, v in deps.items()} if deps is not None else None
             self.emit(
@@ -266,6 +342,7 @@ class Events:
                 self._lane[name] = lane
             self._started += 1
             self._last_progress[name] = float("-inf")
+            self._high[name] = 0.0
             self._mine.stage = name
 
     def waiting(self, name: str, waits_on: list[str], lane: str | None = None) -> None:
@@ -338,24 +415,28 @@ class Events:
         fps: float | None = None,
         eta_s: float | None = None,
         message: str | None = None,
+        force: bool = False,
+        stage: str | None = None,
     ) -> None:
         """Report progress of the running stage. Without ``fraction``, ``piece`` of ``pieces`` (0-based, the piece just
         finished) gives it; without ``fps`` / ``eta_s``, frames and the stage's elapsed time give them. Throttled to
-        one event per ``throttle_s``; the last piece and fraction 1 always pass."""
+        one event per ``throttle_s``; every piece's end and fraction 1 always pass. ``stage`` names the stage when the
+        caller is a thread the stage started (a pool worker), which does not speak for it on its own in a dag run."""
         with self._lock:
-            stage = self._current()
+            stage = self._current(stage)
             if stage is None:
                 return
             now = _clock()
             if fraction is None and piece is not None and pieces:
                 fraction = (piece + 1) / pieces
-            final = (fraction is not None and fraction >= 1) or (piece is not None and pieces and piece >= pieces - 1)
-            if not final and now - self._last_progress.get(stage, float("-inf")) < self.throttle_s:
+            final = (fraction is not None and fraction >= 1) or piece is not None  # every piece's end gets through
+            if not force and not final and now - self._last_progress.get(stage, float("-inf")) < self.throttle_s:
                 return
             self._last_progress[stage] = now
             elapsed = now - self._open[stage]
             if fraction is not None:
-                fraction = min(1.0, max(0.0, float(fraction)))
+                fraction = max(self._high.get(stage, 0.0), min(1.0, max(0.0, float(fraction))))  # never below an earlier one
+                self._high[stage] = fraction
             if fps is None and frames and elapsed > 0:
                 fps = round(frames / elapsed, 2)
             if eta_s is None and fraction and elapsed > 0:
@@ -405,6 +486,34 @@ class Events:
             self._devices.add((stage, engine, backend))
             self.emit("device", stage, backend=backend, engine=engine)
 
+    @contextlib.contextmanager
+    def piece(
+        self,
+        *,
+        piece: int | None,
+        pieces: int | None,
+        before: int,
+        frames: int,
+        total: int,
+        span: tuple[float, float] = (0.0, 1.0),
+        t_out0: float | None = None,
+        fps: float | None = None,
+        kind: str = "frame",
+        source: Path | None = None,
+        src_t0: float = 0.0,
+    ) -> Iterator[None]:
+        """Open a piece for `tick`: code inside it (an engine's frame loop, an ffmpeg call of render) reports frames
+        done in the piece with ``tick(n, image=...)``, and the stage gets ``progress`` (fraction and frames, no
+        ``piece``: that field means a piece just finished) at most every ``PIECE_EVERY_S`` and a live ``frame`` at
+        most every ``FRAME_EVERY_S``. ``before`` frames of ``total`` were done before the piece; the stage's fraction
+        runs over ``span``. Without an image a tick's frame comes from ``source`` at ``src_t0 + n / fps`` (a remote
+        engine's piece), else none. Never changes what the stage computes: reporting only."""
+        tok = _PIECE.set(_Piece(self, piece, pieces, before, frames, total, span, t_out0, fps, kind, source, src_t0))
+        try:
+            yield
+        finally:
+            _PIECE.reset(tok)
+
     def frame(
         self,
         source: Any,
@@ -415,6 +524,7 @@ class Events:
         piece: int | None = None,
         alpha: Path | None = None,
         alpha_t: float | None = None,
+        stage: str | None = None,
     ) -> None:
         """A live frame of the running stage: written as work/live/<stage>.jpg (about 480 px wide, atomically) and
         announced with a ``frame`` event. At most one per ``FRAME_EVERY_S`` per stage: when throttled nothing is
@@ -422,7 +532,7 @@ class Events:
         PIL image or an RGB array; ``alpha`` (a matte video, at ``alpha_t``) is laid over it (kind ``matte``). A
         frame that cannot be made is logged and skipped: it never fails the run."""
         with self._lock:
-            stage, outdir = self._current(), self._outdir
+            stage, outdir = self._current(stage), self._outdir
             if stage is None or outdir is None:
                 return
             now = _clock()
@@ -430,18 +540,44 @@ class Events:
                 return
             self._last_frame[stage] = now
         dst = outdir / "work" / LIVE_DIR / f"{stage}.jpg"
+        if not LIVE_SAFE:
+            return
         try:
             img = _live_image(source, t, alpha, t if alpha_t is None else alpha_t)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
-            img.save(tmp, "JPEG", quality=LIVE_QUALITY)
-            os.replace(tmp, dst)
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=LIVE_QUALITY)
+            data = buf.getvalue()
+            live = _live_fd(outdir)
         except Exception as e:  # noqa: BLE001 (a live frame is a convenience)
             log(f"events: no live frame for {stage} ({type(e).__name__}: {e})")
             return
+        try:
+            try:
+                _write_at(live, f"{stage}.jpg", data)
+            except OSError as e:
+                log(f"events: no live frame for {stage} ({e})")
+                return
+            kept = self._keep(live, stage, data)
+        finally:
+            os.close(live)
         with self._lock:
             if stage in self._open:
-                self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece)
+                extra = {"kept": kept} if kept is not None else {}
+                self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece, **extra)
+
+    def _keep(self, live: int, stage: str, data: bytes) -> int | None:
+        """Keep a copy of a live frame as work/live/<stage>/<k>.jpg (k from 0 per stage and run; the first frame of a
+        stage in a run clears the stage's older copies), at most ``KEEP_MAX`` per stage. Returns k, or None."""
+        k = self._kept.get(stage, 0)
+        if k >= KEEP_MAX:
+            return None
+        try:
+            _keep_copy(live, stage, data, k)
+        except OSError as e:
+            log(f"events: live frame of {stage} not kept ({e})")
+            return None
+        self._kept[stage] = k + 1
+        return k
 
     def considering(self, message: str, candidates: list, criteria: list[str] | None = None, scores: list | None = None) -> None:
         """Agent mind (DESIGN North Star): options the running stage is weighing, the criteria and a score per option."""
@@ -472,6 +608,98 @@ class Events:
             fields = {"candidates": candidates, "criteria": criteria, "scores": scores, "rejected": rejected}
             ev = {"message": message, "reason": reason, "confidence": confidence, **fields}
             self.emit("decided", stage, chosen=chosen, decision_id=decision_id, **ev)
+
+
+class _Piece:
+    """The open piece of `Events.piece`: turns frame counts into throttled progress and live frames."""
+
+    def __init__(self, ev, piece, pieces, before, frames, total, span, t_out0, fps, kind, source, src_t0):  # noqa: ANN001
+        self.ev, self.piece, self.pieces, self.before, self.frames, self.total = ev, piece, pieces, before, frames, total
+        self.span, self.t_out0, self.fps, self.kind, self.source, self.src_t0 = span, t_out0, fps, kind, source, src_t0
+        self.stage = ev.open_stage  # the stage that opened the piece: a tick from its worker threads still counts for it
+        self.last = float("-inf")
+        self.last_n = 0
+
+    def tick(self, n: float, image: Any = None, alpha: Any = None, at: int | None = None, *, force: bool = False) -> None:
+        n = min(int(n), self.frames)
+        now = _clock()
+        if n < self.last_n or (not force and (n <= self.last_n or now - self.last < PIECE_EVERY_S)):
+            return
+        self.last, self.last_n = now, n
+        done = self.before + n
+        lo, hi = self.span
+        self.ev.progress(fraction=lo + (hi - lo) * done / max(1, self.total), frames=done, stage=self.stage)
+        t = (n if at is None else at) / self.fps if self.fps else None
+        t_out = None if self.t_out0 is None or t is None else round(self.t_out0 + t, 3)
+        if image is not None:
+            self.ev.frame(_Lazy(image), kind=self.kind if alpha is not None else "frame", t_out=t_out, piece=self.piece,
+                          alpha=_Lazy(alpha) if alpha is not None else None, stage=self.stage)  # fmt: skip
+        elif self.source is not None and t is not None:
+            self.ev.frame(self.source, t=self.src_t0 + t, t_out=t_out, piece=self.piece, stage=self.stage)
+
+
+class _Relay:
+    """`relay`: a worker's piece. Counts go back to the client as ``{"frames": n}`` lines (throttled), no images."""
+
+    def __init__(self, send: Callable[[dict], None]):
+        self.send, self.last, self.last_n = send, float("-inf"), 0
+
+    def tick(self, n: float, image: Any = None, alpha: Any = None, at: int | None = None, *, force: bool = False) -> None:
+        n = int(n)
+        now = _clock()
+        if n < self.last_n or (not force and (n <= self.last_n or now - self.last < PIECE_EVERY_S)):
+            return
+        self.last, self.last_n = now, n
+        try:
+            self.send({"frames": n})
+        except Exception:  # noqa: BLE001 (reporting never fails the engine)
+            pass
+
+
+class _Lazy:
+    """An image (array, PIL image) or a zero-argument function making one: made only when a frame is written."""
+
+    def __init__(self, v: Any):
+        self.v = v
+
+    def get(self) -> Any:
+        return self.v() if callable(self.v) else self.v
+
+
+_PIECE: contextvars.ContextVar[_Piece | _Relay | None] = contextvars.ContextVar("rushes_piece", default=None)
+
+
+def tick(n: float, image: Any = None, alpha: Any = None, at: int | None = None, *, force: bool = False) -> None:
+    """``n`` frames of the open piece are done (`Events.piece`, or `relay` on a worker); a no-op outside one, so engine
+    and stage loops call it unconditionally on every frame. ``image`` (an RGB array or PIL image, or a function making
+    one) is the frame just made; ``alpha`` (a 0-1 array, or a function) is laid over it as a matte. Both are made
+    only when a live frame is due. ``at`` is the frame's index in the piece when ``n`` counts something else (bokeh's
+    two passes count frame-equivalents): it places the live frame's ``t_out``."""
+    p = _PIECE.get()
+    if p is not None:
+        p.tick(n, image, alpha, at, force=force)
+
+
+@contextlib.contextmanager
+def relay(send: Callable[[dict], None]) -> Iterator[None]:
+    """On a remote worker: ticks inside go to ``send`` as ``{"frames": n}`` (the client turns them into progress)."""
+    tok = _PIECE.set(_Relay(send))
+    try:
+        yield
+    finally:
+        _PIECE.reset(tok)
+
+
+def piece_open() -> bool:
+    """Whether a tick would be reported (render's ffmpeg asks before adding -progress)."""
+    return _PIECE.get() is not None
+
+
+def piece_scratch() -> Path | None:
+    """The open piece's run scratch folder (``work/scratch``), for files that only serve reporting; None outside a run."""
+    p = _PIECE.get()
+    out = getattr(getattr(p, "ev", None), "_outdir", None)
+    return None if out is None else Path(out) / "work" / "scratch"
 
 
 def check_sequence(events: list[dict]) -> list[str]:
@@ -571,19 +799,49 @@ def _grab(path: Path, t: float, gray: bool = False):  # noqa: ANN202
     return im
 
 
-def _live_image(source: Any, t: float, alpha: Path | None, alpha_t: float):  # noqa: ANN202
+def _live_image(source: Any, t: float, alpha: Any, alpha_t: float):  # noqa: ANN202
+    import numpy as np  # noqa: PLC0415
     from PIL import Image  # noqa: PLC0415
 
+    if isinstance(source, _Lazy):
+        source = source.get()
+    if isinstance(alpha, _Lazy):
+        alpha = alpha.get()
     if isinstance(source, (str, Path)):
         img = _grab(Path(source), t)
     elif isinstance(source, Image.Image):
         img = source.convert("RGB")
     else:
-        img = Image.fromarray(source).convert("RGB")
+        img = Image.fromarray(_as_u8(_stride(np.asarray(source)))).convert("RGB")
     if img.width != LIVE_WIDTH:
         img = img.resize((LIVE_WIDTH, max(2, round(img.height * LIVE_WIDTH / img.width))))
     if alpha is not None:  # the subject as is, the background dimmed and tinted: what the matte keeps
-        a = _grab(Path(alpha), alpha_t, gray=True).resize(img.size)
+        if isinstance(alpha, (str, Path)):
+            a = _grab(Path(alpha), alpha_t, gray=True).resize(img.size)
+        else:
+            small = _stride(np.asarray(alpha))
+            a = Image.fromarray(_as_u8(np.clip(small.astype(np.float32), 0, 1) * 255.0)).convert("L").resize(img.size)
         back = Image.blend(img, Image.new("RGB", img.size, (0, 90, 110)), 0.55)
         img = Image.composite(img, back, a)
     return img
+
+
+def _as_u8(a):  # noqa: ANN001, ANN202
+    """An image array as 8-bit: floats as 0-1 (or 0-255 when larger), 16-bit as its top byte."""
+    import numpy as np  # noqa: PLC0415
+
+    if a.dtype == np.uint8:
+        return a
+    if a.dtype == np.uint16:
+        return (a >> 8).astype(np.uint8)
+    f = a.astype(np.float32)
+    if f.size and float(f.max()) <= 1.0 + 1e-6:
+        f = f * 255.0
+    return np.clip(f, 0, 255).astype(np.uint8)
+
+
+def _stride(a):  # noqa: ANN001, ANN202
+    """Every k-th row and column, so a frame is about LIVE_WIDTH wide before any conversion (a 4K float frame costs
+    milliseconds, not hundreds of them); the final resize happens in PIL."""
+    k = max(1, a.shape[1] // LIVE_WIDTH) if a.ndim >= 2 else 1
+    return a[::k, ::k] if k > 1 else a

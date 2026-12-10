@@ -8,9 +8,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from rushes.artifacts import read_artifact, write_artifact
 from rushes.engines.matte import MATTE, MatteReq, fake_engine, read_alpha, write_alpha
+from rushes.engines.ports import EngineError
 from rushes.engines.testing import engine_contract
 from rushes.media import count_frames, probe, video_stream
 from rushes.pipeline import LAYERS, STAGE_NAMES, load_stages, run_stage
@@ -291,17 +294,18 @@ def test_short_engine_name_resolves_to_the_family_id(ctx_factory, fake_matte):
 
 @ffmpeg_only
 def test_matte_pipeline_streams_frames(tmp_path):
-    """Memory does not grow with the range: frames go one by one from the decoder into the FFV1 pipe."""
+    """Memory does not grow with the range: frames stream from the decoder into the FFV1 pipe, at most a bounded window
+    of them in flight (the pipeline's look-ahead), so both ranges are longer than the window."""
     import tracemalloc
 
     from rushes.engines import EngineCtx
 
     graph = "testsrc2=size=480x270:rate=30"
     clip = tmp_path / "long.mp4"
-    _ff("-f", "lavfi", "-i", graph, "-t", 2, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", clip)
+    _ff("-f", "lavfi", "-i", graph, "-t", 5, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", clip)
     eng = fake_engine()
     peaks = []
-    for n in (8, 56):
+    for n in (48, 144):
         scratch = tmp_path / f"s{n}"
         scratch.mkdir()
         tracemalloc.start()
@@ -310,7 +314,40 @@ def test_matte_pipeline_streams_frames(tmp_path):
         tracemalloc.stop()
         assert res.frames == n
     frame = 480 * 270 * 4  # one float32 alpha
-    assert peaks[1] < peaks[0] + 4 * frame, peaks  # 48 more frames would add 48 alphas (and lumas) if kept
+    assert peaks[1] < peaks[0] + 4 * frame, peaks  # 96 more frames would add 96 alphas (and lumas) if kept
+
+
+@ffmpeg_only
+def test_4k_matte_frames_in_flight_stay_within_one_budget(tmp_path, monkeypatch):
+    """At 4K every queue of the pipeline together holds at most `MATTE_FRAME_BUDGET` bytes of frames (one RGB frame is
+    25 MB): with 8 threads and three parallel models (MediaPipe's setup), the traced peak stays far below the 1 GiB a
+    MediaPipe matte plans with, model memory aside."""
+    import tracemalloc
+
+    from rushes.engines import EngineCtx
+    from rushes.engines import matte as mt
+
+    monkeypatch.setenv("RUSHES_MATTE_THREADS", "8")
+    clip = tmp_path / "uhd.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=30", "-t", 1.5, "-c:v", "libx264", "-preset", "ultrafast", clip)
+
+    def run(x):
+        h, w = x.shape[:2]
+        yy, xx = np.mgrid[0:h, 0:w]
+        return ((((xx - w / 2) / (0.2 * w)) ** 2 + ((yy - h / 2) / (0.4 * h)) ** 2) <= 1).astype(np.float32)
+
+    model = mt.Model(run=run, parallel=3)
+    tracemalloc.start()
+    try:
+        res = mt.run_matte(MatteReq(clip, 0, 45, FPS), EngineCtx("cpu", tmp_path, {"temporal": 0.6}, lambda s: None),
+                           model, 640, in_size=lambda w, h: (640, 360))  # fmt: skip
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert res.frames == 45
+    frame = 3840 * 2160 * 3
+    assert mt.MATTE_FRAME_BUDGET // frame <= 16
+    assert peak < 640 * 2**20, peak / 2**20  # the frame budget plus the post-processing's few full-size planes
 
 
 _PEAK = """
@@ -770,3 +807,283 @@ def test_refine_harm_gates():
     tiles = {"pieces": {"0000": base | {"refine": "colour", "refine_area_loss": 0.0, "refine_blockiness": 3.2}}}
     gates, info = matte_gates(tiles, 0.01, 0.02)
     assert not gates["matte_refine_blocks"] and info["matte"]["refine_blocky"] == ["0000"]
+
+
+# ------------------------------------------------------------------------------------------------- W43: fast path
+def _old_run_matte(req, infer, work_width, strength, q16=False):
+    """`run_matte` as it was before 0.3.0rc2 (whole frames, one at a time), as the reference for the fast path."""
+    from rushes.engines.face import display_size
+    from rushes.engines.matte import FEATHER_PX_AT_1080P, GUIDED_EPS, GUIDED_R_DIV, decode_range, low_size, luma, resize
+    from rushes.picture.alpha import feather, guided_upsample, temporal_filter
+
+    W, H = display_size(req.rush)
+    lo = low_size((W, H), work_width)
+    r = max(2, round(lo[0] / GUIDED_R_DIV))
+    px = FEATHER_PX_AT_1080P * W / 1920.0
+    ups, ys = [], []
+    for rgb in decode_range(req.rush, req.f0, req.f1, req.fps):
+        y = luma(rgb)
+        a = np.clip(resize(infer(rgb), lo), 0.0, 1.0)
+        if q16:  # the 16-bit grid the fast path puts it on
+            a = np.rint(a * 65535.0).astype("<u2").astype(np.float32) / np.float32(65535)
+        ups.append(guided_upsample(a, y, r, GUIDED_EPS))
+        ys.append(y)
+    return [np.rint(np.clip(feather(a, px), 0.0, 1.0) * 65535.0).astype("<u2") for a in temporal_filter(ups, ys, strength)]
+
+
+@ffmpeg_only
+@pytest.mark.parametrize("pattern", ["disc", "luma", "noisy"])
+def test_fast_run_matte_matches_the_old_path(tmp_path, monkeypatch, pattern):
+    """The pipelined, tiled `run_matte` against the old whole-frame loop on a synthetic clip. Two deliberate changes:
+    the low-resolution alpha on the 16-bit grid (as it crosses the wire to and from a remote worker) moves an output
+    sample by at most 10 16-bit levels (1.5e-4; the guided filter amplifies a 7.6e-6 step by at most
+    1 + 1 / (2 sqrt(eps)) = 16.8), and the near-constant fill (`FILL_NEAR`, 4 levels) by at most 2 x 4 + 1; the tiled
+    post-processing adds at most 1 level. ``noisy`` (a disc with 0-3 levels of model noise, like BiRefNet's) makes the
+    near fill happen, so the whole bound, 19 levels, is checked end to end."""
+    import re
+
+    from rushes.engines import EngineCtx
+    from rushes.engines import matte as mt
+    from rushes.engines.matte import luma
+
+    monkeypatch.setenv("RUSHES_MATTE_THREADS", "3")
+    clip = tmp_path / "c.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=size=480x270:rate=30", "-t", 1, "-c:v", "libx264", "-preset", "ultrafast", clip)
+    req = MatteReq(clip, 2, 26, FPS)
+
+    def run(sub: str) -> tuple[list, float]:
+        logs: list[str] = []
+        res = fake_engine(pattern).fn(req, EngineCtx("cpu", tmp_path / sub, {"temporal": 0.6}, logs.append))
+        pct = [float(m.group(1)) for s in logs for m in [re.search(r"(\d+) % of tiles computed", s)] if m]
+        return list(read_alpha(res.alpha, raw=True)), pct[0]
+
+    (tmp_path / "a").mkdir()
+    got, pct = run("a")
+
+    def disc(rgb):
+        h, w = rgb.shape[:2]
+        yy, xx = np.mgrid[0:h, 0:w]
+        return ((((xx - w / 2) / (0.2 * w)) ** 2 + ((yy - h / 2) / (0.4 * h)) ** 2) <= 1).astype(np.float32)
+
+    infer = {"luma": luma, "disc": disc, "noisy": mt._noisy_disc(disc)}[pattern]
+    old = _old_run_matte(req, infer, 160, 0.6)
+    if pattern == "noisy":
+        infer = mt._noisy_disc(disc)
+    q16 = _old_run_matte(req, infer, 160, 0.6, q16=True)
+    assert len(got) == len(old) == 24
+    bound, qbound = (19, 9) if pattern == "noisy" else (10, 1)
+    for g, o, q in zip(got, old, q16):
+        assert np.abs(g.astype(np.int32) - o.astype(np.int32)).max() <= bound
+        assert np.abs(g.astype(np.int32) - q.astype(np.int32)).max() <= qbound
+    if pattern == "noisy":  # the near fill really happened: without it, more tiles are computed
+        monkeypatch.setattr(mt, "FILL_NEAR", 0.0)
+        (tmp_path / "b").mkdir()
+        _, exact_pct = run("b")
+        assert pct < exact_pct, (pct, exact_pct)
+
+
+@pytest.mark.parametrize(
+    ("H", "W", "lo"), [(2160, 3840, (360, 640)), (90, 160, (45, 80)), (100, 150, (37, 64)), (64, 64, (64, 64))]
+)
+def test_luma_lo_is_the_block_mean_of_the_whole_frame_luma(H, W, lo):
+    """`luma_lo` (in cache-sized bands, no full-resolution luma kept) is the block mean of `_luma_rgb`, bit for bit;
+    `_luma_rgb` (element by element, so a tile's luma equals the frame's) is `luma` to float32 rounding."""
+    from rushes.engines.matte import luma, luma_lo
+    from rushes.picture.alpha import _block_mean, _luma_rgb
+
+    rgb = np.random.default_rng(1).integers(0, 256, (H, W, 3), dtype=np.uint8)
+    ref = _luma_rgb(rgb)
+    assert np.array_equal(luma_lo(rgb, lo), _block_mean(ref, lo))
+    assert np.abs(ref - luma(rgb)).max() <= 2e-7
+    tile = rgb[5:30, 7:40]
+    assert np.array_equal(_luma_rgb(tile), ref[5:30, 7:40])
+
+
+@ffmpeg_only
+def test_mediapipe_parallel_segmenters_match_one(tmp_path, monkeypatch):
+    """The segmenters run in IMAGE mode (no state between frames), so three in parallel give exactly the frames, in
+    order, that one gives."""
+    from rushes.engines import EngineCtx
+    from rushes.engines import matte_mediapipe as mm
+
+    if mm.unavailable_reason():
+        pytest.skip(mm.unavailable_reason())
+    clip = tmp_path / "moving.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-t", 1, "-c:v", "libx264", "-preset", "ultrafast", clip)
+    outs = []
+    for n in (1, 3):
+        monkeypatch.setattr(mm, "SEGMENTERS", n)
+        scratch = tmp_path / f"n{n}"
+        scratch.mkdir()
+        res = mm.mediapipe_matte.fn(MatteReq(clip, 0, 24, FPS), EngineCtx("cpu", scratch, {"temporal": 0.6}, lambda s: None))
+        outs.append([a.tobytes() for a in read_alpha(res.alpha, raw=True)])
+    assert len(outs[0]) == 24 and outs[0] == outs[1]
+
+
+def test_timings_line_round_trips_through_the_bench_parser():
+    """`Timings.line` carries wall seconds, bytes and CPU ms per frame; `rushes.matte_bench.parse` reads them back."""
+    from rushes.engines.matte import Timings
+    from rushes.matte_bench import parse, table
+
+    t = Timings()
+    t.add("decode", 1.5)
+    t.add("luma", 2.0, 0.5)
+    with t.span("feather"):
+        sum(range(1000))
+    t.bytes["upload"] = 2_000_000
+    t.note = "26 % of tiles computed, 8 threads"
+    got = parse("remote: " + t.line(10, 4.0))
+    assert got is not None and got["frames"] == 10 and got["wall"] == 4.0
+    assert got["stages"]["decode"] == 1.5 and got["stages"]["luma"] == 2.0 and "feather" in got["stages"]
+    assert got["cpu"]["luma"] == 50.0 and "decode" not in got["cpu"] and "feather" in got["cpu"]
+    assert got["bytes"] == {"upload": 2.0}
+    assert "cpu ms/frame" in table(got, None)
+
+
+@ffmpeg_only
+def test_the_worker_half_refuses_requests_outside_the_models_geometry(tmp_path, monkeypatch):
+    """An authenticated client is still not trusted with sizes (protocol 2): the proxy must be the model's input size,
+    the low-resolution alpha no wider than it and of a sane shape, the rate finite, the frame count bounded."""
+    from rushes.engines import EngineCtx
+    from rushes.engines import matte as mt
+
+    proxy = tmp_path / "p.mkv"
+    mt.write_rgb(proxy, [np.zeros((32, 32, 3), np.uint8)] * 3, 30.0)
+    ctx = EngineCtx("cpu", tmp_path, {}, lambda s: None)
+
+    def low(**kw):
+        return mt.run_matte_low(mt.MatteLowReq(**{"proxy": proxy, "width": 32, "height": 18, "fps": 30.0, **kw}),
+                                ctx, lambda x: np.zeros(x.shape[:2], np.float32), in_size=(32, 32))  # fmt: skip
+
+    assert low().frames == 3
+    for bad in ({"width": 64}, {"width": 1}, {"height": 32 * 9}, {"fps": float("nan")}, {"fps": 0.0}, {"fps": 1e9}):
+        with pytest.raises(EngineError) as e:
+            low(**bad)
+        assert e.value.kind == "bad_input", bad
+    big = tmp_path / "big.mkv"
+    mt.write_rgb(big, [np.zeros((48, 48, 3), np.uint8)], 30.0)
+    with pytest.raises(EngineError) as e:
+        low(proxy=big)
+    assert e.value.kind == "bad_input" and "48x48" in e.value.message
+    monkeypatch.setattr(mt, "MAX_LOW_FRAMES", 2)
+    with pytest.raises(EngineError) as e:
+        low()
+    assert e.value.kind == "bad_input" and "frames" in e.value.message
+
+
+@settings(deadline=None, max_examples=200)
+@given(st.integers(16, 16384), st.integers(16, 16384), st.integers(1, 4), st.integers(1, 16), st.integers(0, 64))
+def test_matte_plan_fits_its_byte_budget_or_refuses(W, H, parallel, nthreads, free_gib):
+    """Every queue of a matte together holds at most its byte budget of full-resolution frames, at any size: the queues
+    shrink to one frame each; a size whose smallest pipeline exceeds `matte_budget()` gets exactly that pipeline's
+    bytes when they fit a quarter of the free memory (`rushes.hardware.mem_headroom_bytes`), and only otherwise is
+    refused (no floor of frames regardless of their size, which held about 1.3 GB at 8K)."""
+    from rushes import hardware
+    from rushes.engines import matte as mt
+
+    frame = W * H * 3
+    saved = hardware.mem_headroom_bytes
+    hardware.mem_headroom_bytes = lambda: free_gib * 2**30
+    try:
+        plan = mt._plan(W, H, parallel, nthreads)
+    except EngineError as e:
+        assert e.kind == "bad_input" and "RUSHES_MATTE_BUDGET_MB" in (e.fix or "")
+        assert mt.MIN_FRAMES * frame > max(mt.matte_budget(), free_gib * 2**30 // 4)
+        return
+    finally:
+        hardware.mem_headroom_bytes = saved
+    assert plan.frames * frame <= plan.budget
+    assert plan.budget == mt.matte_budget() or plan.budget == mt.MIN_FRAMES * frame <= free_gib * 2**30 // 4
+    assert min(plan.decode, plan.ahead, plan.parallel, plan.lift, plan.post) >= 1 and plan.parallel <= parallel
+    assert plan.ahead <= nthreads + 2
+
+
+def test_matte_plan_at_4k_8k_and_with_a_bigger_budget(monkeypatch):
+    """8K at the default budget runs at the smallest pipeline when the machine has the memory (logged as a raised
+    budget), and is refused only when a quarter of the free memory cannot hold it either."""
+    from rushes import hardware
+    from rushes.engines import matte as mt
+
+    monkeypatch.delenv("RUSHES_MATTE_BUDGET_MB", raising=False)
+    monkeypatch.setattr(hardware, "mem_headroom_bytes", lambda: 64 * 2**30)
+    p4 = mt._plan(3840, 2160, 3, 8)
+    assert p4.frames <= 16 and p4.parallel == 3 and not p4.raised
+    p8 = mt._plan(7680, 4320, 3, 8)  # 95 MiB a frame: the smallest pipeline is 9 of them, 890 MiB
+    assert p8.raised and p8.frames == mt.MIN_FRAMES and p8.budget == mt.MIN_FRAMES * 7680 * 4320 * 3
+    monkeypatch.setattr(hardware, "mem_headroom_bytes", lambda: 2 * 2**30)  # a quarter is 512 MiB: too little
+    with pytest.raises(EngineError) as e:
+        mt._plan(7680, 4320, 3, 8)
+    assert e.value.kind == "bad_input" and "7680x4320" in e.value.message
+    monkeypatch.setenv("RUSHES_MATTE_BUDGET_MB", "1024")  # an explicit budget is the starting point
+    p8 = mt._plan(7680, 4320, 3, 8)
+    assert not p8.raised and p8.frames * 7680 * 4320 * 3 <= 1024 * 2**20
+
+
+def test_mem_headroom_is_the_lowest_of_memavailable_and_the_cgroup(tmp_path):
+    from rushes import hardware
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       32000000 kB\nMemAvailable:   8000000 kB\n")
+    (tmp_path / "cg" / "job").mkdir(parents=True)
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/job\n")
+    assert hardware.mem_headroom_bytes(str(meminfo), str(proc), str(tmp_path / "cg")) == 8000000 * 1024
+    (tmp_path / "cg" / "job" / "memory.max").write_text(str(3 * 2**30))
+    (tmp_path / "cg" / "job" / "memory.current").write_text(str(2 * 2**30))
+    assert hardware.mem_headroom_bytes(str(meminfo), str(proc), str(tmp_path / "cg")) == 2**30
+
+
+def test_worker_plan_takes_the_smallest_pipeline_when_memory_allows(monkeypatch):
+    from rushes import hardware
+    from rushes.engines import matte as mt
+
+    monkeypatch.setenv("RUSHES_MATTE_BUDGET_MB", "64")
+    b = mt._low_bytes(2048, 2048 * 4096)
+    monkeypatch.setattr(hardware, "mem_headroom_bytes", lambda: 16 * 2**30)
+    assert mt._low_plan(b, 8) == (1, 1, 1, 1)
+    monkeypatch.setattr(hardware, "mem_headroom_bytes", lambda: 2**28)
+    with pytest.raises(EngineError) as e:
+        mt._low_plan(b, 8)
+    assert e.value.kind == "bad_input"
+
+
+def test_worker_alpha_geometry_has_a_pixel_limit(tmp_path):
+    """Protocol 2: the low-resolution alpha a client may ask for is capped in pixels (`MAX_LO_PIXELS`), so one frame
+    of it is at most 16 MiB as uint16; an hr-matting request of 2048 x 16384 is refused."""
+    from rushes.engines import matte as mt
+
+    req = mt.MatteLowReq(proxy=tmp_path / "none.mkv", width=2048, height=16384, fps=30.0)
+    with pytest.raises(EngineError) as e:
+        mt._check_low(req, None)
+    assert e.value.kind == "bad_input" and "pixels" in e.value.message
+    assert mt.MAX_LO_PIXELS * 2 <= 16 * 2**20
+
+
+@ffmpeg_only
+def test_worker_half_memory_at_the_largest_accepted_geometry(tmp_path, monkeypatch):
+    """At the largest geometry a worker accepts (hr-matting's 2048 x 2048 input, a 2048 x 4096 alpha) its queues are
+    sized in bytes: the traced peak stays within the byte budget plus one frame's working set."""
+    import tracemalloc
+
+    from rushes.engines import EngineCtx
+    from rushes.engines import matte as mt
+
+    monkeypatch.setenv("RUSHES_MATTE_THREADS", "8")
+    monkeypatch.delenv("RUSHES_MATTE_BUDGET_MB", raising=False)
+    S, lo = 2048, (2048, 4096)
+    assert lo[0] * lo[1] <= mt.MAX_LO_PIXELS
+    proxy = tmp_path / "p.mkv"
+    mt.write_rgb(proxy, [np.full((S, S, 3), i * 20, np.uint8) for i in range(10)], 30.0)
+    model = mt.Model(
+        run=lambda x: x[0].mean(axis=0),
+        pre=lambda x: np.ascontiguousarray(x.transpose(2, 0, 1)[None], np.float32) / np.float32(255),
+    )
+    tracemalloc.start()
+    try:
+        res = mt.run_matte_low(mt.MatteLowReq(proxy, lo[0], lo[1], 30.0), EngineCtx("cpu", tmp_path, {}, lambda s: None),
+                               model, in_size=(S, S))  # fmt: skip
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert res.frames == 10
+    assert peak <= mt.matte_budget() + mt._low_bytes(S, lo[0] * lo[1]).frame, peak / 2**20

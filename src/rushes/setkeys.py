@@ -97,12 +97,15 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         # camera moves on the base picture
         "moves.style",
         "moves.max_per_min",
+        "moves.min_gap_s",
+        "moves.min_salience",
         "moves.max_upscale",
         "moves.over_headroom",
         # graphics options
         "graphics.enabled",
         "graphics.link_cards",
         "graphics.chapter_cards",
+        "graphics.subscribe",
         "graphics.min_gap",
         "graphics.hold",
         # camera overlay

@@ -26,6 +26,18 @@ tangent detection) still benefits from a language model.
 - No vision model judges the picture in core. Visual checks are measured (OCR at feed size, contrast, blackdetect,
   matte stability).
 
+## Amendment (v0.3, text tiers)
+- `[llm] provider = "auto"` is the default: a local OpenAI-compatible server is used when one answers
+  `GET /models` on the loopback interface (cheap, cached, opt-out with `llm.detect = false` or `RUSHES_LLM_DETECT=0`),
+  else every stage is deterministic, exactly as with `"none"`. CI and the test suite set `RUSHES_LLM_DETECT=0`, so
+  they still run deterministic only. Detection never probes another machine.
+- Order for plan, package and thumbnail text: rules first (always a result), then the local tier, then a hosted
+  provider only when `llm.provider` names one. Every proposal is validated (schema, ids, phrase and length rules); a
+  rejected one falls through to the next tier and finally to the rules result. The tier that produced the text and
+  why is recorded in the stage's Decision and in `decided` events.
+- Rules text is held to the same standard: a topic or title is a contiguous transcript phrase with content words at
+  both ends, or a neutral title; never a keyword bag or a folder label.
+
 ## Alternatives considered
 - **LLM-planned edits** (video-use, OpenMontage style: the model writes the cut): best taste on some footage, but
   non-reproducible, costly per run and hard to gate. Kept as an *agent* workflow on top of Rushes (the agent edits

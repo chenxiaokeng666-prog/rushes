@@ -482,6 +482,30 @@ def cgroup_limit_gb(proc_cgroup: str | None = None, root: str | None = None) -> 
 
 PROC_CGROUP = "/proc/self/cgroup"
 CGROUP_ROOT = "/sys/fs/cgroup"
+PROC_MEMINFO = "/proc/meminfo"
+
+
+def mem_headroom_bytes(meminfo: str | None = None, proc_cgroup: str | None = None, root: str | None = None) -> int:
+    """Memory this process could still take now, in bytes: ``MemAvailable`` (``/proc/meminfo``), lowered to its
+    cgroup's headroom (the limit `cgroup_limit_gb` finds minus ``memory.current``, or ``memory.usage_in_bytes`` under
+    cgroup v1) when that is less. Without ``/proc/meminfo`` (not Linux): half the RAM it may use."""
+    avail: int | None = None
+    try:
+        for line in Path(meminfo or PROC_MEMINFO).read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                avail = int(line.split()[1]) * 1024
+                break
+    except (OSError, ValueError, IndexError):
+        avail = None
+    if avail is None:
+        return int(0.5 * total_ram_gb(root) * 1024**3)
+    lim = cgroup_limit_gb(proc_cgroup, root)
+    if lim is not None:
+        where = Path(lim[1])
+        limit = _read_int(str(where)) or int(lim[0] * 1024**3)
+        used = _read_int(str(where.parent / "memory.current")) or _read_int(str(where.parent / "memory.usage_in_bytes"))
+        avail = min(avail, max(0, limit - (used or 0)))
+    return avail
 
 
 def total_ram_gb(cgroup_root: str | None = None) -> float:
@@ -586,6 +610,84 @@ def ort_provider_names(backends: list[str], available: list[str]) -> list[str]:
     return out + ["CPUExecutionProvider"]
 
 
+def _env_share(default: float = 0.05) -> float:
+    try:
+        v = float(os.environ.get("RUSHES_ORT_MAX_CPU_SHARE") or default)
+    except ValueError:
+        v = default
+    return min(1.0, max(0.0, v))
+
+
+class _CpuShareGuard:
+    """A GPU onnxruntime session whose second run (past warm-up) is profiled: onnxruntime can list the GPU provider
+    first and still place nodes it cannot run there on the CPU. Their names and share of that run's time are logged;
+    above ``RUSHES_ORT_MAX_CPU_SHARE`` (default 0.05) the session is ``unavailable`` (``RUSHES_ORT_CPU_NODES=1``: no
+    limit), and with every node on the CPU it always is. Everything else is the session's own."""
+
+    CHECK_RUN = 2
+
+    def __init__(self, sess, model: str, gpu: list[str]) -> None:  # noqa: ANN001
+        self._sess, self._model, self._gpu = sess, model, gpu
+        self._runs = 0
+
+    def __getattr__(self, k: str):  # noqa: ANN204
+        return getattr(self._sess, k)
+
+    def __del__(self) -> None:
+        if self._runs < self.CHECK_RUN:  # never checked: stop profiling and drop the file it wrote
+            with contextlib.suppress(Exception):
+                Path(self._sess.end_profiling()).unlink(missing_ok=True)
+
+    def run(self, *a, **k):  # noqa: ANN002, ANN003, ANN201
+        out = self._sess.run(*a, **k)
+        self._runs += 1
+        if self._runs == self.CHECK_RUN:
+            self._check()
+        return out
+
+    def _check(self) -> None:
+        from .engines.ports import EngineError  # noqa: PLC0415 - engines import hardware
+
+        try:
+            path = Path(self._sess.end_profiling())
+            events = json.loads(path.read_text())
+            path.unlink(missing_ok=True)
+        except (OSError, ValueError, AttributeError) as e:
+            log(f"hardware: could not read the onnxruntime profile of {self._model}: {e}")
+            return
+        runs = [e for e in events if e.get("cat") == "Session" and e.get("name") == "model_run"]
+        if not runs:
+            return
+        last = runs[-1]
+        t0, t1 = last["ts"], last["ts"] + last["dur"]
+        nodes = [
+            e for e in events
+            if e.get("cat") == "Node" and t0 <= e.get("ts", -1) <= t1 and "provider" in (e.get("args") or {})
+        ]  # fmt: skip
+        cpu = [e for e in nodes if e["args"]["provider"] == "CPUExecutionProvider"]
+        if not cpu:
+            return
+        share = sum(e.get("dur", 0) for e in cpu) / max(1, last["dur"])
+        cpu.sort(key=lambda e: -e.get("dur", 0))
+        names = ", ".join(str(e["name"]).removesuffix("_kernel_time") for e in cpu[:12])
+        more = f" and {len(cpu) - 12} more" if len(cpu) > 12 else ""
+        what = f"{len(cpu)} of {len(nodes)} nodes of {self._model} ran on the CPU, {100 * share:.1f} % of a run: {names}{more}"
+        log(f"hardware: {what}")
+        if len(cpu) == len(nodes):
+            raise EngineError("unavailable", f"onnxruntime ran every node of {self._model} on the CPU, not on {', '.join(self._gpu)}",
+                              fix="install the GPU runtime the provider needs (e.g. onnxruntime-gpu[cuda,cudnn]), or set "
+                              'hardware.accel = "cpu"')  # fmt: skip
+        limit = _env_share()
+        nolimit = os.environ.get("RUSHES_ORT_CPU_NODES", "") in ("1", "true", "yes")
+        if not nolimit and share > limit:
+            raise EngineError(
+                "unavailable",
+                f"{what} (more than {100 * limit:g} %)",
+                fix="use a GPU runtime that supports these operators, raise RUSHES_ORT_MAX_CPU_SHARE, or set "
+                "RUSHES_ORT_CPU_NODES=1 for no limit",
+            )
+
+
 def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, threads: int = 0):  # noqa: ANN201
     """An ONNX Runtime session with the CPU memory arena disabled (about 0.4 GB saved per worker).
 
@@ -597,7 +699,11 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
     When a GPU backend is asked for, the session must really run on one of its providers: onnxruntime silently builds a
     CPU session when the provider is not compiled in or its libraries (CUDA, cuDNN) fail to load, and that is raised
     as ``EngineError("unavailable")`` so the engine falls back to its next backend explicitly, with the fallback
-    recorded, instead of reporting a CPU run as a GPU one."""
+    recorded, instead of reporting a CPU run as a GPU one. A GPU session also checks where its nodes ran
+    (`_CpuShareGuard`): a few on the CPU are logged by name, too much CPU time (``RUSHES_ORT_MAX_CPU_SHARE``) or every
+    node on the CPU is ``unavailable``."""
+    import tempfile  # noqa: PLC0415
+
     import onnxruntime as ort  # noqa: PLC0415 - optional extra
 
     opts = ort.SessionOptions()
@@ -611,6 +717,9 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
     names = ort_provider_names(providers, ort.get_available_providers())
     gpu = [n for n in names if n != "CPUExecutionProvider"]
     wanted = [b for b in providers if model_backend(b) != "cpu" and b != "CPUExecutionProvider"]
+    if wanted and gpu:  # profile the first runs to see where the nodes went (`_CpuShareGuard`)
+        opts.enable_profiling = True
+        opts.profile_file_prefix = str(Path(tempfile.gettempdir()) / f"rushes-ort-{os.getpid()}-{Path(model).stem}")
     sess = ort.InferenceSession(str(model), sess_options=opts, providers=names)
     if wanted:
         active = list(sess.get_providers() or [])
@@ -624,6 +733,7 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
                 fix="install the GPU runtime the provider needs (e.g. onnxruntime-gpu[cuda,cudnn]), or set "
                 'hardware.accel = "cpu"',
             )
+        return _CpuShareGuard(sess, model.name, gpu)
     return sess
 
 

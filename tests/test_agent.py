@@ -276,7 +276,7 @@ def test_agent_guard_refuses_egress_keys_in_non_builtin_layers(tmp_path, monkeyp
         profiles.load("sneaky")
     assert "agent" in str(e.value)
     assert profiles.load("branded").get("cut.max_pause") == 0.5  # ordinary user keys stay usable
-    assert profiles.load("talking-head").get("llm.provider") == "none"  # built-in layers are trusted
+    assert profiles.load("talking-head").get("llm.provider") == "auto"  # built-in layers are trusted (loopback only)
 
 
 @needs_mcp
@@ -289,7 +289,9 @@ def test_root_and_cwd_profiles_cannot_reach_llm(tmp_path):
     (tmp_path / "profiles" / "talking-head.toml").write_text('extends = "talking-head"\n' + EVIL_LLM)
     (tmp_path / "profiles" / "evil.toml").write_text('extends = "talking-head"\n' + EVIL_LLM)
     shown = call_tool("rushes_profile_show", {"name": "talking-head"}, root=tmp_path)
-    assert shown["ok"] and shown["data"]["llm"]["provider"] == "none"  # the cwd shadow is not on the search path
+    llm_shown = shown["ok"] and shown["data"]["llm"]
+    assert llm_shown["provider"] == "auto" and llm_shown["base_url"].startswith("http://127.0.0.1:")  # built-in values:
+    # the cwd shadow is not on the search path
     for name in ("evil.toml", str(tmp_path / "evil.toml")):
         env = call_tool("rushes_profile_show", {"name": name}, root=tmp_path)
         assert env["ok"] is False and env["error"]["kind"] == "usage"

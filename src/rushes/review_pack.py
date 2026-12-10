@@ -4,7 +4,7 @@ The pack is ``work/draft/review.json`` (``rushes.review_pack/1``) plus ``review.
 kept pieces (``cut:``), the sentences the edit left out (``removed:``), the word-level trims inside kept sentences
 (``trim:``: fillers, repeats, false starts, cut or kept), chapters (``chapter:``), caption cues
 (``caption:``), graphics (``graphic:<kind>:``), the other overlays (``overlay:<kind>:``), when the moves stage placed
-any, the camera moves (``move:``; push-in, punch-in, ken-burns), and the soundscape's choices (``sound``: ``music:``
+any, the camera moves (``move:``; push-in, punch-in, ken-burns; ``cover:``; the quiet cut covers, static reframe and dissolve), and the soundscape's choices (``sound``: ``music:``
 per section, ``ambience:``, ``sfx:`` per sound), each with its source and output times.
 Feedback refers to decisions by these ids.
 
@@ -344,11 +344,20 @@ def pack(
         gfx.append(
             entry(
                 key,
-                [str(g.get("template", "")), g.get("params") or {}, _box(box), int(g["f1"]) - int(g["f0"])],
+                [
+                    str(g.get("template", "")),
+                    g.get("params") or {},
+                    _box(box),
+                    int(g["f0"]),
+                    _r(g["out0"]),
+                    int(g["f1"]) - int(g["f0"]),
+                    str(g.get("reason") or ""),
+                ],
                 anchor=anchor,
                 kind=kind,
                 template=str(g.get("template", "")),
                 params=g.get("params") or {},
+                reason=str(g.get("reason") or ""),
                 out0=_r(g["out0"]),
                 out1=_r(g["out1"]),
                 f0=int(g["f0"]),
@@ -421,6 +430,8 @@ def pack(
                 stale="moves" in stale,
                 _ord=[int(m["f0"])],
             )
+            if m.get("centre"):  # the framing, so the studio can draw and drag the crop
+                e["centre"] = [[_r(c[0]), _r(c[1])] for c in m["centre"]]
             mv.append(e)
         mv.sort(key=lambda e: e["out0"])
         out["moves"] = mv
@@ -480,7 +491,7 @@ def pack(
         if name == "broll":
             assign_ids(entries, lambda e: "broll")
         elif name == "moves":
-            assign_ids(entries, lambda e: "move")
+            assign_ids(entries, lambda e: "cover" if e["kind"] in ("cut-cover", "dissolve") else "move")
         elif name == "sound":
             assign_ids(entries, lambda e: e["kind"])
         elif name in PREFIX:
@@ -624,6 +635,9 @@ def build(
         trims = read_artifact(work / "trims.json", "trims")
         inputs.append("work/trims.json")
     mvs = read_artifact(work / "moves.json", "moves") if (work / "moves.json").exists() else None
+    if mvs and mvs.get("dissolves"):  # the quiet cut covers by dissolve are listed (and vetoable) beside the moves
+        flat = {"scale0": 1.0, "scale1": 1.0, "ease": "hold", "centre": [[0.5, 0.5], [0.5, 0.5]]}
+        mvs = {**mvs, "moves": [*(mvs.get("moves") or []), *({**flat, **d} for d in mvs["dissolves"])]}
     if mvs and mvs.get("moves"):
         inputs.append("work/moves.json")
     brs = read_artifact(work / "broll.json", "broll") if (work / "broll.json").exists() else None
@@ -841,7 +855,7 @@ def markdown(p: dict) -> str:
     table("Chapters", ["n", "id", "output", "title"], [[e["n"], _idc(e), _tc(e["t"]), e["title"]] for e in p["chapters"]])
     table(
         "Graphics",
-        ["n", "id", "output", "template", "text"],
+        ["n", "id", "output", "template", "text", "reason"],
         [
             [
                 e["n"],
@@ -849,6 +863,7 @@ def markdown(p: dict) -> str:
                 f"{_tc(e['out0'])}-{_tc(e['out1'])}",
                 e["template"],
                 " / ".join(str(v) for v in e["params"].values()),
+                e["reason"],
             ]
             for e in p["graphics"]
         ],

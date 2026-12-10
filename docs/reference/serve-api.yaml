@@ -16,9 +16,17 @@
 #  7. New media: /media/{take}/{profile}/live/{stage}.jpg (the latest live frame, D1 `frame` events).
 #  8. beforeafter takes view=side|before|after (default side) and h (height, default 360, 120-1080); always PNG.
 #  9. Media and errors: a media error is a JSON v1 envelope with a fix (404 when the file is not there yet).
-# 10. Feedback (R3) answers 501 until it merges; the draft tier (R1, merged) runs with tier=draft (404 for the
-#     draft video until one exists); /api/contract
-#     data.serve.capabilities.{feedback,draft} say whether they are live, so the UI can feature-detect.
+# 10. Feedback (R3, GUI3) is live: GET shows <take>/feedback.json, POST checks and writes it (the CLI's `rushes
+#     feedback save`), POST /apply runs `rushes feedback apply` (it starts no run: the UI re-runs from the earliest
+#     stage the change touches). The draft tier (R1) runs with tier=draft (404 for the draft video until one exists).
+#     /api/contract data.serve.capabilities.{feedback, draft, outputs, frame_history, cam_corner} say what is live, so
+#     the UI can feature-detect; cam_corner is true exactly when camoverlay.corner is in SAFE_SET_KEYS.
+# 17. GUI3: GET /api/takes/{take}/outputs lists the files directly under out/; /media/{take}/{profile}/file/{name}
+#     serves one (text as text/plain, JSON as application/json, never a page; ?download=1 for an attachment).
+#     Live frames are kept per stage (work/live/<stage>/<k>.jpg, at most 600, the frame event's `kept` index):
+#     GET /api/takes/{take}/frames?stage= lists them and /media/{take}/{profile}/live/{stage}/{k}.jpg serves one.
+#     /api/takes run rows carry `updated` (when the run folder last changed). SCHED lane fields, when the engine
+#     writes them, pass through events and status unchanged.
 # 11. Bind: 127.0.0.1 by default; `--host` accepts loopback or a private LAN address only (RFC 1918, fc00::/7,
 #     not fe80::/10: no zone ids in browser URLs). 0.0.0.0 and :: are refused (simpler and safer than checking every interface). Host / Origin accept
 #     the bound address and, on loopback, localhost; nothing else.
@@ -47,7 +55,7 @@ info:
     Every JSON answer is the v1 envelope of `rushes ... --json`: {rushes_json: 1, command, ok, data, error, warnings}.
     An endpoint that mirrors a CLI command runs that command's code and returns exactly the envelope it prints.
     HTTP status follows the envelope: ok 200 (202 for a started run); usage and profile_invalid 400; locked and
-    gate_failed 409; missing_tool 503; R3 not merged 501; other errors 500. Guard refusals: 401 (token), 421 (Host),
+    gate_failed 409; missing_tool 503; not available in this build 501; other errors 500. Guard refusals: 401 (token), 421 (Host),
     403 (Origin), 415 (a POST that is not application/json), 404 (outside the root, or not there).
 servers:
   - url: http://127.0.0.1:{port}
@@ -132,6 +140,7 @@ paths:
                 stage: {type: string, description: one of `rushes stages`}
                 set: {type: array, items: {type: string, description: "KEY=VALUE; KEY from rushes.setkeys.SAFE_SET_KEYS only"}}
                 no_signoff: {type: boolean}
+                signoff: {const: true, description: "hands-on: the render waits for sign-off (review.signoff=true). Only true (else 400), not with no_signoff; no_signoff renders without"}
       responses:
         "202": {$ref: "#/components/responses/RunStarted"}
         "400": {$ref: "#/components/responses/Error"}
@@ -217,14 +226,19 @@ paths:
   /api/takes/{take}/feedback:
     get:
       tags: [cli]
-      summary: The current feedback.json (R3). 501 with a fix until R3 merges (capabilities.feedback)
+      summary: rushes feedback show <take> (the take's feedback.json; an empty document when there is none)
       parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
-        "501": {$ref: "#/components/responses/Error"}
     post:
       tags: [cli]
-      summary: Write feedback.json (rushes.feedback/1). 501 until R3 merges
+      summary: rushes feedback save <take> --file - (checks, then writes <take>/feedback.json; command "feedback save")
+      description: |
+        Checked before anything is written (400 with a fix otherwise): the rushes.feedback/1 schema, at most 1 MiB
+        (refused from Content-Length, or once the body passes it, before it is all read); an unknown profile is profile_invalid,
+        each id once, each decision against the run's current review pack (work/draft/review.json, when there is one:
+        the id exists, the action and fields suit its section, overlay params are reviewed keys of their owner),
+        move framing params, and the top-level `profile`: SAFE_SET_KEYS only, values valid for the profile schema.
       parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
       requestBody:
         content:
@@ -232,15 +246,40 @@ paths:
             schema: {$ref: "#/components/schemas/Feedback"}
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
-        "501": {$ref: "#/components/responses/Error"}
+        "400": {$ref: "#/components/responses/Error"}
   /api/takes/{take}/feedback/apply:
     post:
       tags: [cli]
-      summary: rushes feedback apply (R3). 501 until R3 merges
+      summary: rushes feedback apply <take> (maps feedback.json onto edits.json; starts no run). 409 while a run of the take (any profile) is live (edits.json is shared)
+      parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
+      requestBody:
+        content:
+          application/json:
+            schema: {type: object, properties: {force: {type: boolean}, dry_run: {type: boolean}}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/outputs:
+    get:
+      tags: [serve]
+      summary: "Files directly under the run's out/: {take, profile, running, files: [{path, size, mtime, kind}]}"
+      description: kind is video | image | audio | text | json | other. Links and folders are left out.
       parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
-        "501": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/takes/{take}/frames:
+    get:
+      tags: [serve]
+      summary: "The kept live frames of a stage, from work/events.ndjson: {stage, frames: [{k, seq, t_out, piece, kind}]}"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile"}
+        - {name: stage, in: query, required: true, schema: {type: string}}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
   /api/takes/{take}/signoff:
     get:
       tags: [cli]
@@ -353,6 +392,32 @@ paths:
       responses:
         "200": {description: JPEG, content: {image/jpeg: {}}}
         "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/{profile}/live/{stage}/{k}.jpg:
+    get:
+      tags: [media]
+      summary: work/live/<stage>/<k>.jpg, a kept live frame (the frame event's `kept`); Cache-Control no-store
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile_path"}
+        - {name: stage, in: path, required: true, schema: {type: string}}
+        - {name: k, in: path, required: true, schema: {type: integer, minimum: 0, maximum: 999999}}
+      responses:
+        "200": {description: JPEG, content: {image/jpeg: {}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /media/{take}/{profile}/file/{name}:
+    get:
+      tags: [media]
+      summary: "A file directly under out/ (a safe name; a link anywhere in the path refused, opened once without following one). Text as text/plain, JSON as application/json, media by type, anything else application/octet-stream"
+      parameters:
+        - {$ref: "#/components/parameters/take"}
+        - {$ref: "#/components/parameters/profile_path"}
+        - {name: name, in: path, required: true, schema: {type: string, example: description.txt}}
+        - {name: download, in: query, description: any value asks for Content-Disposition attachment, schema: {type: string}}
+        - {$ref: "#/components/parameters/range"}
+      responses:
+        "200": {description: the file}
+        "206": {$ref: "#/components/responses/Partial"}
+        "404": {$ref: "#/components/responses/Error"}
   /media/{take}/{profile}/beforeafter/{stage}:
     get:
       tags: [media]
@@ -463,6 +528,7 @@ components:
               master: {type: boolean}
               draft: {type: boolean}
               running: {type: [string, "null"], description: the run_id of this server's live run}
+              updated: {type: [number, "null"], description: when the run folder last changed (epoch seconds)}
     RunRequest:
       type: object
       properties:
@@ -475,6 +541,7 @@ components:
         set: {type: array, items: {type: string, description: "KEY=VALUE; KEY from rushes.setkeys.SAFE_SET_KEYS only"}}
         force: {type: boolean}
         no_signoff: {type: boolean}
+        signoff: {const: true, description: "hands-on: the render waits for sign-off (review.signoff=true). Only true (else 400), not with no_signoff; no_signoff renders without"}
     Run:
       type: object
       required: [run_id, state, take, profile]
@@ -494,19 +561,28 @@ components:
         stderr_tail: {type: string, description: last lines of its log}
     Feedback:
       type: object
-      description: rushes.feedback/1 (R3)
+      description: rushes.feedback/1 (the full schema is src/rushes/data/schema/artifacts/feedback.json)
       properties:
-        entries:
+        schema: {const: rushes.feedback/1}
+        decisions:
           type: array
           items:
             type: object
             required: [id, action]
             properties:
-              id: {type: string}
+              id: {type: string, description: "a decision id of the review pack (caption:, cut:, graphic:, overlay:, move:, ...)"}
               rev: {type: string}
               action: {enum: [approve, reject, change]}
-              value: {}
+              text: {type: string}
+              place: {type: string}
+              t: {type: number}
+              params:
+                type: object
+                description: "overlay: reviewed keys of its owner (camoverlay.corner once it is in SAFE_SET_KEYS); move: {centre: [x, y] 0-1, scale: 1-3}"
               note: {type: string}
         notes:
           type: array
-          items: {type: object, properties: {t_out: {type: number}, text: {type: string}}}
+          items: {type: object, properties: {t: {type: number}, text: {type: string}}}
+        profile:
+          type: object
+          description: "per-take profile values (SAFE_SET_KEYS only), e.g. captions.position from the captions band"

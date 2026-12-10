@@ -196,7 +196,13 @@ SPEC: dict[str, dict[str, tuple]] = {
         "chapter_every": (F, "Rule-based chapters: target spacing in seconds of output time.", {"minimum": 10}),
         "chapter_min_gap": (F, "Minimum seconds between chapters (YouTube needs 10).", {"minimum": 0}),
         "min_chapters": (I, "Fewer chapters than this means none are published (YouTube needs 3).", {"minimum": 0}),
-        "llm": (B, "Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps).", {}),
+        "llm": (
+            B,
+            "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose "
+            "chapters and the topic line; it picks sentence ids, code supplies timestamps and validates every title. "
+            "No tier or no valid proposal: the rules result.",
+            {},
+        ),
     },
     "chapters": {
         "strip": (B, "Show the current chapter as a small, always-on corner label after the opening hook.", {}),
@@ -592,7 +598,7 @@ SPEC: dict[str, dict[str, tuple]] = {
     "graphics": {
         "enabled": (
             B,
-            "Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics "
+            "Designed cards (lower third, link cards, chapter cards, subscribe, end card) rendered as alpha clips by the graphics "
             "engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face.",
             {},
         ),
@@ -625,6 +631,11 @@ SPEC: dict[str, dict[str, tuple]] = {
             },
         ),
         "chapter_cards": (B, "Show a chapter card at each chapter after the first.", {}),
+        "subscribe": (
+            B,
+            "Show one silent, subtle subscribe-and-bell click animation after value has landed, clear of B-roll and other graphics.",
+            {},
+        ),
         "end_card": (
             D,
             'End card over the last graphics.hold seconds: template ("" = none), title, subtitle.',
@@ -696,16 +707,29 @@ SPEC: dict[str, dict[str, tuple]] = {
     "moves": {
         "style": (
             S,
-            "moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle "
-            "punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale "
-            "ranges, durations, max_per_min and max_upscale.",
+            "moves: camera moves on the base picture (never on overlays or captions), placed only on what the speaker "
+            "stresses (key points, numbers, turns, punchlines): subtle (slow push-ins, gentle punch-ins), energetic "
+            "(bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min, min_gap_s, "
+            "min_salience and max_upscale.",
             {"enum": ["subtle", "energetic", "off"]},
         ),
         "max_per_min": (
             F,
-            "moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow "
-            "the cut). 0 = the style's preset (subtle 3, energetic 8).",
+            "moves: at most this many moves (punch-ins, push-ins, Ken Burns) in any 60 s. 0 = the style's preset "
+            "(subtle 3, energetic 6).",
             {"minimum": 0, "maximum": 30},
+        ),
+        "min_gap_s": (
+            F,
+            "moves: least seconds between the starts of two moves. 0 = the style's preset (subtle 12, energetic 6).",
+            {"minimum": 0, "maximum": 120},
+        ),
+        "min_salience": (
+            F,
+            "moves: the least salience (work/salience.json score, plus up to 0.15 for a pause, loudness or pitch peak) a "
+            "sentence needs to get a move. Higher = fewer, stronger moments. 0 = the style's preset (subtle 0.5, "
+            "energetic 0.4).",
+            {"minimum": 0, "maximum": 1},
         ),
         "max_upscale": (
             F,
@@ -941,7 +965,12 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "package": {
-        "llm": (B, "Ask the configured LLM for title variants, a description lead and tags (all validated by code).", {}),
+        "llm": (
+            B,
+            "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose "
+            "title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise).",
+            {},
+        ),
         "title": (S, "Fixed title (overrides generated titles). {topic} and {take} are substituted.", {}),
         "description": (S, "Description template. Fields: {lead} {chapters} {links} {hashtags} {credits}.", {}),
         "tags": (L, "Tags always added.", {"items": {"type": S}}),
@@ -1042,8 +1071,11 @@ SPEC: dict[str, dict[str, tuple]] = {
     "llm": {
         "provider": (
             S,
-            "none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic.",
-            {"enum": ["none", "openai-compatible", "openai", "anthropic"]},
+            "auto = a local OpenAI-compatible server when one answers on loopback (llm.base_url, then llm.local_urls), "
+            "else deterministic only; none = deterministic only; openai-compatible = the server at llm.base_url "
+            "(llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. With openai or anthropic a detected local server "
+            "is still asked first.",
+            {"enum": ["auto", "none", "openai-compatible", "openai", "anthropic"]},
         ),
         "base_url": (
             S,
@@ -1051,6 +1083,30 @@ SPEC: dict[str, dict[str, tuple]] = {
             {},
         ),
         "model": (S, "Model name sent to the provider.", {}),
+        "detect": (
+            B,
+            "Look for a local OpenAI-compatible server on loopback (one GET /models per candidate, cached per run). "
+            "false: never probe. RUSHES_LLM_DETECT=0 turns it off for a process.",
+            {},
+        ),
+        "local_urls": (
+            L,
+            "Loopback base URLs to try after llm.base_url (llama.cpp 8080, Ollama 11434, LM Studio 1234); other hosts "
+            "are never probed.",
+            {"items": {"type": S}},
+        ),
+        "local_model": (S, "Model name for the local tier (empty: the first model the server lists).", {}),
+        "thinking": (
+            B,
+            "Let a reasoning model think before answering (openai-compatible: chat_template_kwargs.enable_thinking). "
+            "Off by default: short validated answers do not need it, and thinking can use up llm.max_tokens.",
+            {},
+        ),
+        "detect_timeout": (
+            F,
+            "Seconds to wait for a local server to answer GET /models; a down endpoint costs at most this.",
+            {"minimum": 0.05, "maximum": 10},
+        ),
         "api_key_env": (S, "Environment variable holding the API key (never put keys in profiles).", {}),
         "timeout": (I, "Request timeout in seconds.", {"minimum": 1}),
         "max_tokens": (I, "Maximum tokens per reply.", {"minimum": 64}),

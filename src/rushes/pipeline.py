@@ -20,6 +20,7 @@ master; qa still fails the run and ``rushes publish`` still refuses a master tha
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import hashlib
@@ -802,10 +803,12 @@ def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool
         ctx.events.refused(ctx.outdir, names, e, take=str(ctx.take), profile=ctx.profile.name)
         raise
     try:
-        from .draft_held import promote_held  # noqa: PLC0415 - out/ files a draft held back (v0.3 R1)
+        # the take's edits.json, shared with every profile: no feedback apply rewrites it while this run reads it
+        with _edits_lock(ctx):
+            from .draft_held import promote_held  # noqa: PLC0415 - out/ files a draft held back (v0.3 R1)
 
-        promote_held(ctx)
-        return _run(ctx, start, stop, force, only)
+            promote_held(ctx)
+            return _run(ctx, start, stop, force, only)
     finally:
         _release_when_done(lock, stragglers(ctx))
 
@@ -987,6 +990,13 @@ def _missing_inputs(ctx: Ctx, stages: dict[str, Stage], name: str, waiting_for: 
     needs = stages[name].need_list(ctx.profile)
     out = [n for n in needs if any(overlap(n, m) for d in waiting_for for m in stages[d].footprint)]
     return out or sorted(waiting_for)
+
+
+def _edits_lock(ctx: Ctx) -> contextlib.AbstractContextManager:
+    """``EditsLock`` shared on the take folder (none when the take is not a folder)."""
+    from .cache import EditsLock  # noqa: PLC0415
+
+    return EditsLock(ctx.take, shared=True) if Path(ctx.take).is_dir() else contextlib.nullcontext()
 
 
 def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[str] | None) -> bool:
