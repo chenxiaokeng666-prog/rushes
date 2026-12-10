@@ -15,7 +15,6 @@ import secrets
 import stat
 import statistics
 import tomllib
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -376,33 +375,13 @@ def _rename_noreplace(
     raise OSError(error, os.strerror(error), destination)
 
 
-def _lock_flags() -> int:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    return flags
-
-
 def _publish_with_path_lock(temporary: Path, candidate: Path, slug: str) -> None:
-    lock = candidate.with_name(f".{candidate.name}.lock")
-    try:
-        lock_fd = os.open(lock, _lock_flags(), 0o600)
-    except FileExistsError as e:
-        raise ProfileBuilderError(f"Could not save profile '{slug}': publication lock already exists") from e
-    try:
-        try:
-            os.lstat(candidate)
-        except FileNotFoundError:
-            pass
-        else:
-            raise ProfileExistsError(f"Profile '{slug}' already exists")
-        os.rename(temporary, candidate)
-    finally:
-        os.close(lock_fd)
-        with suppress(FileNotFoundError):
-            lock.unlink()
+    """No genuine no-replace primitive here (no hard links, no renameat2): refuse rather than risk overwriting a
+    profile another writer creates between a check and a replacing rename."""
+    raise ProfileBuilderError(
+        f"Could not save profile '{slug}': this filesystem supports neither hard links nor an atomic no-replace "
+        "rename, so a new profile cannot be published safely here; save to another folder"
+    )
 
 
 def _publish_no_replace_by_path(temporary: Path, candidate: Path, slug: str) -> None:
@@ -446,23 +425,12 @@ def _save_profile_by_path(root: Path, filename: str, slug: str, text: str, overw
 
 
 def _publish_with_dir_fd_lock(temporary: str, filename: str, slug: str, directory_fd: int) -> None:
-    lock = f".{filename}.lock"
-    try:
-        lock_fd = os.open(lock, _lock_flags(), 0o600, dir_fd=directory_fd)
-    except FileExistsError as e:
-        raise ProfileBuilderError(f"Could not save profile '{slug}': publication lock already exists") from e
-    try:
-        try:
-            os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise ProfileExistsError(f"Profile '{slug}' already exists")
-        os.rename(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-    finally:
-        os.close(lock_fd)
-        with suppress(FileNotFoundError):
-            os.unlink(lock, dir_fd=directory_fd)
+    """No genuine no-replace primitive here (no hard links, no renameat2): refuse rather than risk overwriting a
+    profile another writer creates between a check and a replacing rename."""
+    raise ProfileBuilderError(
+        f"Could not save profile '{slug}': this filesystem supports neither hard links nor an atomic no-replace "
+        "rename, so a new profile cannot be published safely here; save to another folder"
+    )
 
 
 def _publish_no_replace_by_dir_fd(temporary: str, filename: str, slug: str, directory_fd: int) -> None:
