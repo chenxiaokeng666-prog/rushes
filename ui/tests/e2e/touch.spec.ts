@@ -54,6 +54,7 @@ const views: [string, string][] = [
   ['takes', '#/'],
   ['run', '#/take/sample-take/talking-head/run'],
   ['review', '#/take/sample-take/talking-head/review'],
+  ['outputs', '#/take/sample-take/talking-head/outputs'],
 ];
 
 for (const [label, path] of views) {
@@ -64,3 +65,11 @@ for (const [label, path] of views) {
     expect(await small(page)).toEqual([]);
   });
 }
+
+test('iPad touch: arrange mode targets are 44 px and 8 px apart', async ({ page }) => {
+  await page.goto('#/take/sample-take/talking-head/review');
+  await page.getByRole('button', { name: 'Arrange', exact: true }).tap();
+  await expect(page.getByRole('button', { name: /^Place camera:/ })).toBeVisible();
+  await page.waitForTimeout(500);
+  expect(await small(page)).toEqual([]);
+});

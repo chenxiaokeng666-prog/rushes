@@ -5,7 +5,7 @@
   import { bindKeys } from '../lib/keys';
   import { addNote, currentIndex, decisions, KIND_COLOR, removeNote, vote, type Decision, type DecisionKind } from '../lib/reviewModel';
   import { fmtTime } from '../lib/runModel';
-  import type { Box, ReviewPack, SignoffStatus } from '../lib/types';
+  import type { Box, ChangeFields, ReviewPack, SignoffStatus } from '../lib/types';
   import Timeline from '../components/Timeline.svelte';
   import DecisionList from '../components/DecisionList.svelte';
   import SignoffBar from '../components/SignoffBar.svelte';
@@ -13,6 +13,7 @@
   import ShapePanel from '../components/ShapePanel.svelte';
   import Icon from '../components/Icon.svelte';
   import EmptyState from '../components/EmptyState.svelte';
+  import { arrangeable, marginFor, nearest, placeBox, placeLabel, resized, step, type Arrangeable, type Place } from '../lib/arrange';
 
   let { s }: { s: Session } = $props();
 
@@ -29,7 +30,7 @@
   let kinds = $state<Set<DecisionKind> | null>(null);
   let noteText = $state('');
   let noteBox = $state<HTMLInputElement | null>(null);
-  let editBoxes = $state(false);
+  let arrange = $state(false);
   let editCuts = $state(false);
   let saving = $state(false);
 
@@ -42,12 +43,12 @@
   const boxes = $derived(
     pack
       ? [
-          ...pack.graphics.filter((g) => g.box).map((g) => ({ id: g.id, rev: g.rev, label: g.kind, box: g.box as Box, t0: g.out0, t1: g.out1 })),
-          ...pack.overlays.filter((o) => o.box).map((o) => ({ id: o.id, rev: o.rev, label: o.kind, box: o.box as Box, t0: o.out0, t1: o.out1 })),
+          ...pack.graphics.filter((g) => g.box).map((g) => ({ id: g.id, rev: g.rev, label: g.kind, box: g.box as Box, t0: g.out0, t1: g.out1, ar: arrangeable(g.id) })),
+          ...pack.overlays.filter((o) => o.box).map((o) => ({ id: o.id, rev: o.rev, label: o.owner === 'camoverlay' ? 'camera' : o.kind, box: o.box as Box, t0: o.out0, t1: o.out1, ar: arrangeable(o.id, o.owner) })),
         ]
       : [],
   );
-  const activeBoxes = $derived(boxes.filter((b) => editBoxes || (t >= b.t0 && t < b.t1)));
+  const activeBoxes = $derived(boxes.filter((b) => (arrange ? !!b.ar : t >= b.t0 && t < b.t1)));
 
   async function load() {
     const c = app.client;
@@ -155,38 +156,110 @@
     });
   }
 
-  // Box editing: drag to move, the corner to resize; the result is a proposed change (R3), in frame fractions.
-  let drag = $state<null | { id: string; mode: 'move' | 'size'; x0: number; y0: number; box: Box; el: DOMRect }>(null);
+  // Arrange (#20, touch first): drag a graphic to a place or the camera to a bottom corner; it snaps on release and
+  // becomes a proposed change in feedback terms (graphic `place`; camera `params.corner` / `params.size`). Pointer
+  // events throughout: one finger moves, two fingers on the camera resize it, arrow keys step between places.
+  type Arr = { id: string; rev: string; label: string; box: Box; t0: number; ar: Arrangeable | null };
+  let drag = $state<null | { id: string; x0: number; y0: number; box: Box; el: DOMRect; mode: 'move' | 'size'; grow: number }>(null);
   let live = $state<Record<string, Box>>({});
-  function boxDown(e: PointerEvent, b: { id: string; box: Box }, mode: 'move' | 'size') {
+  const dragging = $derived(drag ? boxes.find((b) => b.id === drag!.id) ?? null : null);
+  const fingers = new Map<number, { x: number; y: number }>();
+  let pinch: { d0: number; box: Box } | null = null;
+  const placed = (b: Arr) => live[b.id] ?? b.box;
+  const placeOf = (b: Arr) => (b.ar ? nearest(placed(b), b.ar.places, marginFor(b.ar)) : null);
+
+  function boxDown(e: PointerEvent, b: Arr, mode: 'move' | 'size') {
+    if (!b.ar) return;
     e.stopPropagation();
+    e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     const el = (e.currentTarget as HTMLElement).closest('.stage')!.getBoundingClientRect();
-    drag = { id: b.id, mode, x0: e.clientX, y0: e.clientY, box: live[b.id] ?? b.box, el };
+    if (fingers.size === 2 && b.ar.kind === 'camera') {
+      const [p, q] = [...fingers.values()];
+      pinch = { d0: Math.hypot(p.x - q.x, p.y - q.y) || 1, box: placed(b) };
+    }
+    const grow = mode === 'size' && placeOf(b) === 'bottom-right' ? -1 : 1; // the grip is on the inner side
+    drag = { id: b.id, x0: e.clientX, y0: e.clientY, box: placed(b), el, mode, grow };
   }
   function boxMove(e: PointerEvent) {
-    if (!drag) return;
-    const dx = (e.clientX - drag.x0) / drag.el.width;
-    const dy = (e.clientY - drag.y0) / drag.el.height;
+    if (!drag || !fingers.has(e.pointerId)) return;
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     const b = drag.box;
     const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+    if (pinch && fingers.size >= 2) {
+      const [p, q] = [...fingers.values()];
+      const k = Math.hypot(p.x - q.x, p.y - q.y) / pinch.d0;
+      live = { ...live, [drag.id]: anchored(pinch.box, resized(pinch.box, pinch.box.w * k)) };
+      return;
+    }
+    const dx = (e.clientX - drag.x0) / drag.el.width;
+    const dy = (e.clientY - drag.y0) / drag.el.height;
     live = {
       ...live,
-      [drag.id]: drag.mode === 'move'
-        ? { ...b, x: clamp(b.x + dx, 0, 1 - b.w), y: clamp(b.y + dy, 0, 1 - b.h) }
-        : { ...b, w: clamp(b.w + dx, 0.05, 1 - b.x), h: clamp(b.h + dy, 0.05, 1 - b.y) },
+      [drag.id]: drag.mode === 'size' ? anchored(b, resized(b, b.w + dx * drag.grow)) : { ...b, x: clamp(b.x + dx, 0, 1 - b.w), y: clamp(b.y + dy, 0, 1 - b.h) },
     };
   }
-  function boxUp() {
+  /** A resized camera keeps its bottom corner where it was. */
+  function anchored(from: Box, to: Box): Box {
+    const right = from.x + from.w > 0.5 + 1e-6 && from.x > 0.5 - from.w / 2;
+    return { ...to, x: right ? from.x + from.w - to.w : from.x, y: from.y + from.h - to.h };
+  }
+  function boxUp(e: PointerEvent) {
+    fingers.delete(e.pointerId);
+    if (fingers.size) return; // the other finger is still down: keep going
+    pinch = null;
     if (!drag) return;
     const id = drag.id;
-    const b = live[id];
-    const src = boxes.find((x) => x.id === id);
+    const moved = live[id];
     drag = null;
-    if (!b || !src) return;
-    const r3 = (v: number) => Math.round(v * 1000) / 1000;
-    s.edit((fb, changes) => ({ fb, changes: [...changes.filter((c) => c.id !== id), { id, rev: src.rev, value: { box: { x: r3(b.x), y: r3(b.y), w: r3(b.w), h: r3(b.h) } }, label: `${src.label} box moved` }] }));
+    const b = boxes.find((x) => x.id === id);
+    if (!moved || !b?.ar) return;
+    settle(b, nearest(moved, b.ar.places, marginFor(b.ar)), moved);
   }
+  function boxKey(e: KeyboardEvent, b: Arr) {
+    const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (!d || !b.ar) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const from = placeOf(b)!;
+    const to = step(from, b.ar.places as readonly string[], d[0], d[1], placed(b), marginFor(b.ar));
+    if (to !== from) settle(b, to, placed(b));
+  }
+  /** Snap to the place and record it, once per decision (a later move replaces the earlier one). */
+  function settle(b: Arr, place: string, box: Box) {
+    if (!b.ar) return;
+    const snapped = placeBox(box, place, marginFor(b.ar));
+    live = { ...live, [b.id]: snapped };
+    const r2 = (v: number) => Math.round(v * 100) / 100;
+    const same = (x: number, y: number) => Math.abs(x - y) < 0.005;
+    const orig = placeBox(b.box, nearest(b.box, b.ar.places, marginFor(b.ar)), marginFor(b.ar));
+    const origPlace = nearest(b.box, b.ar.places, marginFor(b.ar));
+    const sized = b.ar.kind === 'camera' && !same(snapped.w, b.box.w);
+    if (place === origPlace && !sized) {
+      // back where the edit had it: no change left to propose
+      s.edit((fb, changes) => ({ fb, changes: changes.filter((c) => c.id !== b.id) }));
+      live = { ...live, [b.id]: orig };
+      return;
+    }
+    const fbf: ChangeFields =
+      b.ar.kind === 'graphic'
+        ? { place: place as Place }
+        : { params: { ...(place !== origPlace ? { corner: place } : {}), ...(sized ? { size: r2(snapped.w) } : {}) } };
+    const what = [place !== origPlace ? `to ${placeLabel(place)}` : '', sized ? `size ${Math.round(r2(snapped.w) * 100)}%` : ''].filter(Boolean).join(', ');
+    s.edit((fb, changes) => ({
+      fb,
+      changes: [
+        ...changes.filter((c) => c.id !== b.id),
+        { id: b.id, rev: b.rev, fb: fbf, t: b.t0, stage: b.ar!.kind === 'graphic' ? 'graphics' : 'camoverlay', label: `${b.label} ${what}` },
+      ],
+    }));
+  }
+  // An undo / redo that drops the change puts the box back where the edit has it.
+  $effect(() => {
+    const ids = new Set(s.changes.map((c) => c.id));
+    for (const id of Object.keys(live)) if (!ids.has(id) && drag?.id !== id) delete live[id];
+  });
 </script>
 
 <div class="review">
@@ -215,7 +288,7 @@
       <div class="left">
         <div class="player panel">
           <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="stage" onpointermove={boxMove} onpointerup={boxUp}>
+          <div class="stage" class:arranging={arrange} onpointermove={boxMove} onpointerup={boxUp} onpointercancel={boxUp}>
             {#if source === 'ba'}
               <BeforeAfter take={s.take} profile={s.profile} stage={baStage} at={t} onstage={(n) => (baStage = n)} />
             {:else}
@@ -230,13 +303,23 @@
                 onpause={() => (playing = false)}
                 onclick={toggle}
               ></video>
+              {#if dragging?.ar}
+                <!-- where it can land: every place for a graphic, the two bottom corners for the camera -->
+                {#each dragging.ar.places as p (p)}
+                  {@const g = placeBox(live[dragging.id] ?? dragging.box, p, marginFor(dragging.ar))}
+                  <i class="slot" class:hit={placeOf(dragging) === p} style="left:{g.x * 100}%;top:{g.y * 100}%;width:{g.w * 100}%;height:{g.h * 100}%" aria-hidden="true"></i>
+                {/each}
+              {/if}
               {#each activeBoxes as b (b.id)}
                 {@const bx = live[b.id] ?? b.box}
-                <div class="box" class:edit={editBoxes} style="left:{bx.x * 100}%;top:{bx.y * 100}%;width:{bx.w * 100}%;height:{bx.h * 100}%">
-                  <span>{b.label}</span>
-                  {#if editBoxes}
-                    <button class="move" aria-label="Move {b.label}" onpointerdown={(e) => boxDown(e, b, 'move')}></button>
-                    <button class="size" aria-label="Resize {b.label}" onpointerdown={(e) => boxDown(e, b, 'size')}></button>
+                <div class="box" class:edit={arrange} class:held={drag?.id === b.id} class:moved={s.changes.some((c) => c.id === b.id)} style="left:{bx.x * 100}%;top:{bx.y * 100}%;width:{bx.w * 100}%;height:{bx.h * 100}%">
+                  <span>{b.label}{#if arrange && b.ar} · {placeLabel(placeOf(b) ?? '')}{/if}</span>
+                  {#if arrange && b.ar}
+                    <button class="move" aria-label="Place {b.label}: {placeLabel(placeOf(b) ?? '')}; drag, or arrow keys" onpointerdown={(e) => boxDown(e, b, 'move')} onkeydown={(e) => boxKey(e, b)}></button>
+                    {#if b.ar.kind === 'camera'}
+                      <!-- the grip sits at the camera's inner top corner, outside its box, so it never covers the move target -->
+                      <button class="size" class:l={placeOf(b) === 'bottom-right'} aria-label="Resize {b.label}" onpointerdown={(e) => boxDown(e, b, 'size')}><i></i></button>
+                    {/if}
                   {/if}
                 </div>
               {/each}
@@ -246,7 +329,7 @@
           <div class="ctrl">
             <button class="btn icon play" onclick={toggle} aria-label={playing ? 'Pause' : 'Play'} disabled={source === 'ba'}><Icon name={playing ? 'pause' : 'play'} /></button>
             <span class="tc mono num">{fmtTime(t, true)} <span>/ {fmtTime(duration, true)}</span></span>
-            <button class="btn sm ghost" class:on={editBoxes} aria-pressed={editBoxes} onclick={() => (editBoxes = !editBoxes)} disabled={!boxes.length || source === 'ba'}>Edit boxes</button>
+            <button class="btn sm ghost" class:on={arrange} aria-pressed={arrange} onclick={() => (arrange = !arrange)} disabled={!boxes.some((b) => b.ar) || source === 'ba'} title="Drag graphics and the camera to a new place">Arrange</button>
             <button class="btn sm ghost" class:on={editCuts} aria-pressed={editCuts} onclick={() => (editCuts = !editCuts)}>Edit cuts</button>
             <div class="sp"></div>
             {#if source === 'ba'}
@@ -321,8 +404,19 @@
   .box { position: absolute; border: 1.5px dashed color-mix(in srgb, var(--c-derived) 85%, white); border-radius: 6px; pointer-events: none; }
   .box span { position: absolute; top: -20px; left: 0; font-size: var(--fs-xs); background: var(--c-derived); color: var(--c-bg); padding: 1px 6px; border-radius: 4px; font-weight: 600; }
   .box.edit { pointer-events: auto; background: color-mix(in srgb, var(--c-derived) 12%, transparent); }
-  .box .move { position: absolute; inset: 0; background: none; border: none; cursor: move; touch-action: none; }
-  .box .size { position: absolute; right: -7px; bottom: -7px; width: 14px; height: 14px; border-radius: 4px; background: var(--c-derived); border: 2px solid var(--c-bg); cursor: nwse-resize; touch-action: none; }
+  .box .move { position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: 100%; height: max(100%, 44px); min-width: 44px; min-height: 44px; background: none; border: none; cursor: grab; touch-action: none; }
+  .box.held .move { cursor: grabbing; }
+  .box.held { border-style: solid; transition: none; }
+  .box.edit:not(.held) { transition-property: left, top, width, height; transition-duration: var(--m-fast); transition-timing-function: var(--ease-out, ease-out); }
+  .box.moved { border-color: var(--c-accent); }
+  .box.moved span { background: var(--c-accent); }
+  /* a 44 px grip with a small visible handle, at the corner that grows */
+  .box .size { position: absolute; right: -52px; top: -52px; width: 44px; height: 44px; min-width: 44px; min-height: 44px; display: grid; place-items: center; background: none; border: none; padding: 0; cursor: nesw-resize; touch-action: none; }
+  .box .size.l { right: auto; left: -52px; cursor: nwse-resize; }
+  .box .size i { width: 16px; height: 16px; border-radius: 5px; background: var(--c-derived); border: 2px solid var(--c-bg); }
+  .stage.arranging { touch-action: none; }
+  .slot { position: absolute; border: 1.5px dashed rgba(255, 255, 255, 0.28); border-radius: 6px; pointer-events: none; }
+  .slot.hit { border-color: var(--c-accent); background: color-mix(in srgb, var(--c-accent) 14%, transparent); }
   .ctrl { display: flex; align-items: center; gap: 10px; padding: 10px 4px 0; }
   .play { border-radius: 12px; background: var(--c-text); color: var(--c-bg); border: none; }
   .play:hover { background: var(--c-text); filter: brightness(0.92); }

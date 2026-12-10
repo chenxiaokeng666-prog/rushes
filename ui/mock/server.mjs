@@ -384,10 +384,20 @@ async function startFrom(req, res, p, filterFn) {
 route('POST', '/api/takes/{take}/run', (req, res, p) => startFrom(req, res, p, (b) => b.only ?? null));
 route('POST', '/api/takes/{take}/rerun', (req, res, p) => startFrom(req, res, p, Object.assign((b) => [b.stage], { rerun: true })));
 
+// FIXTURE-ONLY: the CC0 sample take has no face, so its run placed no graphic and no camera overlay. For #20
+// (Arrange) the mock adds one lower third and one camera overlay in the review pack's own shape (ids follow
+// rushes.decision-id/1); `--no-arrange` serves the pack as recorded.
+const ARRANGE = !argv.includes('--no-arrange');
+function arrangeFixture(pack) {
+  if (!ARRANGE || pack.graphics?.length || pack.overlays?.length) return pack;
+  const g = { id: 'graphic:lower-third:4a7c19e2b0', rev: '1f0c2a9e', n: 1, anchor: 'take', key: ['lower-third', { sid: 0 }], kind: 'lower-third', template: 'lower-third', params: { name: 'Sample Speaker', title: 'Example take' }, out0: 0.5, out1: 6.5, f0: 15, f1: 195, src: 0.8, box: { x: 0.04, y: 0.74, w: 0.36, h: 0.14 }, stale: false };
+  const o = { id: 'overlay:camoverlay:9b3e2d7a41', rev: '6c2d8e10', n: 1, anchor: 'take', key: ['camoverlay', 'camoverlay', 0], kind: 'camoverlay', owner: 'camoverlay', out0: 0, out1: pack.runtime, src0: 0.3, src1: 51, box: { x: 0.755, y: 0.6, w: 0.22, h: 0.375 }, stale: false };
+  return { ...pack, graphics: [g], overlays: [o], counts: { ...pack.counts, graphics: 1, overlays: 1 } };
+}
 route('GET', '/api/takes/{take}/review-pack', (req, res, p, url) => {
   if (!takeOk(res, p.take, prof(url))) return;
   const f = path.join(runDir(p.take, prof(url)), 'work', 'draft', 'review.json');
-  return exists(f) ? send(res, 200, env('review-pack', readJson(f))) : fail(res, 400, 'review-pack', 'usage', 'no work/edl.json yet', `rushes run ${p.take} --to cut`);
+  return exists(f) ? send(res, 200, env('review-pack', arrangeFixture(readJson(f)))) : fail(res, 400, 'review-pack', 'usage', 'no work/edl.json yet', `rushes run ${p.take} --to cut`);
 });
 const fbKey = (p, url) => `${p.take}/${prof(url)}`;
 const notYet = (res, cmd) => fail(res, 501, cmd, 'usage', 'feedback is not available yet (R3)', 'it comes with the R3 feedback step');
