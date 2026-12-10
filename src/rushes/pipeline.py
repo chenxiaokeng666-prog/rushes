@@ -43,7 +43,7 @@ from .cache import RunLock, hashes_memo, rush_hashes, stage_key
 from .contract import RushesError
 from .events import Events
 from .profiles import Profile
-from .util import fhash, jload, log, now, stderr_of
+from .util import fhash, jload, jsave, log, now, stderr_of
 
 if TYPE_CHECKING:
     from .engines import Engines
@@ -865,7 +865,20 @@ def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool
             from .draft_held import promote_held  # noqa: PLC0415 - out/ files a draft held back (v0.3 R1)
 
             promote_held(ctx)
-            return _run(ctx, start, stop, force, only)
+            ctx._shared.pop("qa_heal", None)
+            ok = _run(ctx, start, stop, force, only)
+            heal = ctx._shared.pop("qa_heal", None)
+            if ok or not heal or ctx.p("review.signoff", False):
+                return ok
+            jsave(ctx.w("qa-heal.json"), heal)
+            restart = "cut" if heal.get("edges") else "graphics"
+            retry_stop = max(only, key=STAGE_NAMES.index) if only else stop
+            log(f"qa: repairing {', '.join(sorted(heal))} once; re-running {restart} onward through {retry_stop or 'the run'}")
+            ctx.events.notice(
+                "notice",
+                f"QA repaired {', '.join(sorted(heal))} automatically and is re-checking once",
+            )
+            return _run(ctx, restart, retry_stop, False, None)
     finally:
         _release_when_done(lock, stragglers(ctx))
 

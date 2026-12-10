@@ -240,19 +240,17 @@ def schedule(spec: dict, weights: list[str], fps: float) -> list[tuple[float, fl
     """``(start, duration)`` of each part's arrival, as ``rushes-motion.js`` computes it."""
     m = spec.get("motion") or {}
     arrive, ws = m.get("arrive") or {}, m.get("weights") or {}
-    overlap = int(arrive.get("overlap_frames", 1)) / fps
-    t, out = float(arrive.get("delay", 0.0)), []
-    for w in weights:
+    delay, out = float(arrive.get("delay", 0.0)), []
+    for i, w in enumerate(weights):
         dur = float((ws.get(w) or ws.get("normal") or {"duration": 0.15})["duration"])
-        start = max(0.0, t - overlap) if out else t
+        start = delay + min(i, 2) / fps
         out.append((start, dur))
-        t = start + dur
     return out
 
 
 def fake_engine(id: str = "graphics/fake") -> FnEngine:  # noqa: A002
-    """A weightless engine for tests: one opaque grey card (the middle half of the clip's height) that arrives,
-    holds and exits on the template's own motion schedule (binary opacity, power4 eases, travel in px at ``scale``)."""
+    """A weightless engine for tests: one opaque grey card with text-like detail that arrives, holds and exits on the
+    template's own motion schedule (binary opacity, power4 eases, travel in px at ``scale``)."""
 
     def run(req: GraphicsReq, ctx: EngineCtx) -> GraphicsRes:
         spec = load_spec(req.template)
@@ -287,6 +285,9 @@ def fake_engine(id: str = "graphics/fake") -> FnEngine:  # noqa: A002
                     a, b = max(0, a), min(H, b)
                     if b > a:
                         frame[a:b, W // 16 : W - W // 16] = (160, 160, 160, 255)
+                        bar_h = max(1, H // 32)
+                        for yy, x1 in ((a + (b - a) // 3, W * 3 // 4), (a + (b - a) * 2 // 3, W * 5 // 8)):
+                            frame[max(a, yy) : min(b, yy + bar_h), W // 4 : x1] = (238, 238, 238, 255)
                 p.stdin.write(frame.tobytes())
         except BaseException:
             p.abort()

@@ -116,8 +116,10 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `strip` | boolean |  | Show the current chapter as a small, always-on corner label after the opening hook. |
-| `strip_corner` | string | `top-left`, `top-right`, `bottom-left`, `bottom-right` | Corner for the chapter strip. |
+| `strip` | boolean |  | Show a short chapter label at each chapter start. |
+| `strip_duration` | number | 0.25..30 | Seconds each chapter label remains visible from its chapter start. |
+| `strip_corner` | string | `top-left`, `top-right`, `bottom-left`, `bottom-right` | Corner for the chapter strip on camera-first layouts. |
+| `strip_screen_corner` | string | `bottom-left`, `bottom-right` | Preferred corner on screen layouts; bottom corners avoid browser and application chrome. |
 | `strip_style` | string | `pill`, `plain` | Chapter strip appearance: a translucent pill or plain text with a soft shadow. |
 
 ## [cut]
@@ -413,6 +415,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `av_sync_ms` | number | 0.. | Maximum audio/video duration difference (ms). |
 | `max_pause` | number | 0.. | Longest pause left between words in the master (s). |
 | `min_tail_s` | number | 0.. | edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word. |
+| `min_lead_s` | number | 0..5 | edges_clean gate and cut planner: minimum seconds before the first word; the planner pads when the source has less room. |
 | `contact_sheet` | boolean |  | Write out/contact.jpg (one frame every few seconds) for a quick human or model glance. |
 | `warn_only` | array |  | Gate names that warn instead of failing. |
 | `min_crest` | number | 0.. | Voice chain crest gate: the voice's crest (sample peak and 400 ms window median over speech RMS) must be at least this (dB). Natural speech is 13-16; limiter-flattened speech 8-10. |
@@ -424,6 +427,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `matte_stability` | number | 0..1 | matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses 0.5 per frame on static-camera frames (0.010 = 1 %). |
 | `matte_min_area` | number | 0..1 | matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face. |
 | `overlay_margin` | number | 0..0.25 | overlay_safe gate: every overlay (camera picture-in-picture, graphics) keeps at least this share of the frame clear on each side, measured on its visible part (a camera card's shadow room may reach the edge); vertical masters also keep clear of each vertical platform's UI bands. |
+| `overlay_min_variance` | number | 0.. | overlays_not_blank gate: minimum greyscale variance inside a visible graphics box at its sampled frames. |
+| `overlay_min_edge_density` | number | 0..1 | overlays_not_blank gate: minimum share of strong horizontal or vertical detail edges inside a visible graphics box. |
 | `min_vmaf` | number | 0..100 | VMAF (only when ffmpeg has libvmaf; informational, never a gate): qa.json info.vmaf flags below_threshold when the lowest VMAF of any mezzanine piece against the same master frames is under this. Not measured when the fit gives the master another shape than the mezzanine. |
 
 ## [package]

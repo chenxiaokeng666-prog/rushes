@@ -47,6 +47,14 @@ def test_builtin_templates_lint_clean(kind):
     assert lint_template(BUILTIN_DIR / kind / "clean") == []
 
 
+def test_surface_and_text_reveal_within_two_frames():
+    from rushes.engines.graphics import schedule
+    from rushes.templates import load_spec
+
+    starts = [x[0] for x in schedule(load_spec(resolve("link-card/clean")), ["heavy", "normal", "light"], FPS)]
+    assert max(starts) - min(starts) <= 2 / FPS + 1e-9
+
+
 def test_template_lint_rejects_remote_url(tmp_path):
     d = _copy("lower-third/clean", tmp_path)
     html = d / "index.html"

@@ -4,6 +4,9 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Fixed: hands-off and guided cuts now share `qa.min_lead_s` between planning and `edges_clean`, guarantee lead/tail room with frame-exact holds, choose an eyes-open settled in-point when analysis provides eye data (otherwise a brief fade), and repair/recheck an edge failure once from `cut` onward.
+- Fixed: graphics reveal their surface and text within two frames; the new `overlays_not_blank` QA gate samples cue intros/midpoints/outros and hands-off runs trim or remove a blank cue before one cache-aware recheck.
+- Changed: chapter labels use specific deduplicated plan titles for 3.5 seconds at chapter starts, ease in/out, and prefer a lower safe area above captions on screen layouts instead of lingering over top chrome.
 - Performance: BiRefNet matte uses a cached, numerics-checked fp16 ONNX model on CUDA, tuned CUDA EP options and I/O binding; optional TensorRT remains off by default.
 - Fixed: live preview frames read back from a video are made in the background, so they no longer stall a stage (remote matte on long 4K recordings ran at 1-2 fps while the GPU idled).
 - Fixed: heavy-stage run preflight waits up to `hardware.remote_cold_start_s` for a configured worker, resolves and verifies every remote/local model (fetching when allowed), and exposes the planned lane, model and wait in doctor, status and `run_start` instead of failing late or silently taking CPU.

@@ -237,11 +237,21 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "chapters": {
-        "strip": (B, "Show the current chapter as a small, always-on corner label after the opening hook.", {}),
+        "strip": (B, "Show a short chapter label at each chapter start.", {}),
+        "strip_duration": (
+            F,
+            "Seconds each chapter label remains visible from its chapter start.",
+            {"minimum": 0.25, "maximum": 30},
+        ),
         "strip_corner": (
             S,
-            "Corner for the chapter strip.",
+            "Corner for the chapter strip on camera-first layouts.",
             {"enum": ["top-left", "top-right", "bottom-left", "bottom-right"]},
+        ),
+        "strip_screen_corner": (
+            S,
+            "Preferred corner on screen layouts; bottom corners avoid browser and application chrome.",
+            {"enum": ["bottom-left", "bottom-right"]},
         ),
         "strip_style": (
             S,
@@ -1190,6 +1200,11 @@ SPEC: dict[str, dict[str, tuple]] = {
             "edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word.",
             {"minimum": 0},
         ),
+        "min_lead_s": (
+            F,
+            "edges_clean gate and cut planner: minimum seconds before the first word; the planner pads when the source has less room.",
+            {"minimum": 0, "maximum": 5},
+        ),
         "contact_sheet": (B, "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance.", {}),
         "warn_only": (L, "Gate names that warn instead of failing.", {"items": {"type": S}}),
         "min_crest": (
@@ -1247,6 +1262,16 @@ SPEC: dict[str, dict[str, tuple]] = {
             "frame clear on each side, measured on its visible part (a camera card's shadow room may reach the edge); "
             "vertical masters also keep clear of each vertical platform's UI bands.",
             {"minimum": 0, "maximum": 0.25},
+        ),
+        "overlay_min_variance": (
+            F,
+            "overlays_not_blank gate: minimum greyscale variance inside a visible graphics box at its sampled frames.",
+            {"minimum": 0},
+        ),
+        "overlay_min_edge_density": (
+            F,
+            "overlays_not_blank gate: minimum share of strong horizontal or vertical detail edges inside a visible graphics box.",
+            {"minimum": 0, "maximum": 1},
         ),
         "min_vmaf": (
             F,

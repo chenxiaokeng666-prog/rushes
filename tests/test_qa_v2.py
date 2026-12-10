@@ -81,6 +81,22 @@ def _ov(id_, t0, t1, x, y, w, h):
     return {"id": id_, "kind": "graphic", "owner": "graphics", "out0": t0, "out1": t1, "box": {"x": x, "y": y, "w": w, "h": h}}
 
 
+def test_blank_overlay_box_gate_on_synthetic_frames():
+    from rushes.stages.qa import overlays_not_blank_gate
+
+    box = {"x": 0.2, "y": 0.2, "w": 0.6, "h": 0.5}
+    blank = np.full((120, 200, 3), 110, np.uint8)
+    blank[24:84, 40:160] = 18
+    detailed = blank.copy()
+    detailed[45:50, 60:140] = 245
+    detailed[60:65, 70:150] = 245
+    samples = [{"id": "gfx-0", "point": "intro", "frame_index": 2, "box": box, "frame": blank}]
+    ok, info, heal = overlays_not_blank_gate(samples)
+    assert not ok and info["blank"][0]["id"] == "gfx-0" and heal == {"gfx-0": {"head_frames": 3}}
+    ok, info, heal = overlays_not_blank_gate([{**samples[0], "frame": detailed}])
+    assert ok and not info["blank"] and heal == {}
+
+
 def test_overlay_over_a_caption_fails():
     from rushes.stages.qa import overlay_gates
 

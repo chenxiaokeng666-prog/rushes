@@ -816,8 +816,8 @@ ADR 0008. Templates (`lower-third/*`, `link-card/*`, `chapter-card/*`, `end-card
 a parameter schema, rendered once per cue as alpha clips by the `graphics` port (HyperFrames pinned, telemetry off; or
 Remotion 4.x plugin). Cues come from rules (lower third at the first sentence; link card when a registered link phrase
 is spoken, at most once per link, at least 20 s apart; chapter card at each chapter) or the edits file. Placement
-avoids faces (face track) and the cam overlay; boxes go to `work/overlays/graphics.json`. Motion follows cut-the-curve: arrivals are
-waterfall entries (binary opacity, overlapping 1-2 frames, power4.out), exits are mirrored power4.in, travel about 12 %
+avoids faces (face track) and the cam overlay; boxes go to `work/overlays/graphics.json`. Motion follows cut-the-curve: arrivals reveal
+the surface and text together (all content starts within two frames, binary opacity, power4.out), exits are mirrored power4.in, travel about 12 %
 of the frame; SFX for card in/out are optional CC0 sounds placed by the audio stage's SFX bus.
 
 - **Gates:** template lint (no remote URLs, fonts loaded, eases parsed, durations within bounds); rendered clip has an
@@ -827,10 +827,11 @@ of the frame; SFX for card in/out are optional CC0 sounds placed by the audio st
 
 ### 10.13b chapterstrip (picture) — new, off by default
 
-The cut stage's chapter list is already in output time. When `[chapters] strip = true`, a small current-chapter label
-uses those boundaries in one selected corner (`strip_corner`) as either a translucent pill or plain shadowed text
-(`strip_style`). It leaves the first chapter's first three seconds clean, fades at boundaries, and is suppressed under
-designed cards and full-frame base overlays. Each visible span is a transparent still registered in
+The cut stage's chapter list is already in output time. When `[chapters] strip = true`, a small chapter-start label
+uses the plan's specific title for `strip_duration` seconds as either a translucent pill or plain shadowed text
+(`strip_style`). Consecutive duplicate titles merge; screen layouts use `strip_screen_corner` in the lower third above
+captions and away from camera overlays, avoiding top chrome. It eases in/out and is suppressed under designed cards
+and full-frame base overlays. Each visible span is a transparent still registered in
 `work/overlays/chapterstrip.json`, so captions avoid it and the normal render composites it. Profiles targeting Shorts
 and derived Shorts omit it. The implementation uses the core image renderer and bundled font, with no graphics engine.
 
