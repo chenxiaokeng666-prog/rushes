@@ -510,6 +510,7 @@ def test_ids_unique_and_independent_of_input_order(e, dup, rnd):
 
 def test_forced_hash_clashes_lengthen_every_clashing_id(monkeypatch):
     monkeypatch.setattr(rp, "HASH_LEN", 1)
+    monkeypatch.setattr("rushes.decision_id.HASH_LEN", 1)  # assign_ids lives there
     entries = [{"key": ["main", k], "rev": "r"} for k in range(40)]  # 40 keys, 16 one-digit hashes: clashes
     rp.assign_ids(entries, lambda e: "cut")
     got = {json.dumps(e["key"]): e["id"] for e in entries}

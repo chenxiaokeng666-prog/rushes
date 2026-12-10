@@ -321,3 +321,30 @@ def test_bookends_on_a_short_edit_play_no_music_but_keep_the_ambience(ctx_factor
     kinds = {d["kind"]: d for d in rep["sound"]["decisions"]}
     assert kinds["music"]["chosen"] is None and "bookends" in kinds["music"]["reason"]
     assert kinds["ambience"]["chosen"] in ("roomtone", "pack")
+
+
+def test_sfx_master_missing_means_a_rerun_and_render_never_falls_back(ctx_factory):
+    """work/mix_sfx.wav is a recorded output: gone, the sfx stage re-runs; render refuses a record naming a lost file."""
+    from rushes.pipeline import StageFailed, load_state, run_stage
+    from rushes.stages.render import master_audio
+
+    ctx = _sfx_ctx(ctx_factory)
+    st = load_stages()["sfx"]
+    assert run_stage(ctx, st)
+    assert load_state(ctx)["stages"]["sfx"]["made"] == ["work/mix_sfx.wav"]
+    ctx.w("mix_sfx.wav").unlink()
+    with pytest.raises(StageFailed):
+        master_audio(ctx)
+    assert run_stage(ctx, st)  # a miss, not a cached hit
+    assert ctx.w("mix_sfx.wav").exists() and master_audio(ctx) == ctx.w("mix_sfx.wav")
+
+
+def test_render_key_ignores_sfx_record_and_code_when_sfx_is_off(ctx_factory):
+    from rushes.cache import fingerprint_modules
+    from rushes.stages.render import _inputs
+
+    ctx = _sfx_ctx(ctx_factory, **{"sound.sfx": "off"})
+    load_stages()["sfx"].fn(ctx)
+    assert ctx.w("sfx.json").exists() and ctx.w("sfx.json") not in _inputs(ctx)
+    mods = set(fingerprint_modules("rushes.stages.sfx"))
+    assert not {m for m in mods if m.startswith(("rushes.review_pack", "rushes.trims", "rushes.stages.cut"))}, mods

@@ -49,14 +49,17 @@ def master_audio(ctx: Ctx) -> Path:
     rec = ctx.w("sfx.json")
     if rec.exists() and "sfx" not in (ctx.p("stages.skip") or []):
         mix = str(read_artifact(rec, "sfx").get("mix") or "")
-        if mix.startswith("work/") and (ctx.outdir / mix).exists():
+        if mix.startswith("work/") and mix != "work/mix.wav":
+            if not (ctx.outdir / mix).exists():  # never a silent fallback to the master without its SFX
+                raise StageFailed(f"{mix} is missing, but work/sfx.json says the master carries it", fix="rushes run --from sfx")
             return ctx.outdir / mix
     return ctx.w("mix.wav")
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
     fixed = ["edl.json", "picture.json", "captions.ass", "ingest.json", "redact.json"]
-    audio = [master_audio(ctx)] + ([ctx.w("sfx.json")] if ctx.w("sfx.json").exists() else [])
+    master = master_audio(ctx)  # sfx.json keys the render only when it carries SFX (mix_sfx.wav)
+    audio = [master] + ([ctx.w("sfx.json")] if master != ctx.w("mix.wav") else [])
     if mezzanine_writer(ctx):  # keyed on the writer's manifest, never on what happens to sit in work/mezz
         fixed.append(mezzanine.MANIFEST)
     clips = []

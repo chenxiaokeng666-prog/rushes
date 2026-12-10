@@ -58,6 +58,7 @@ EXPANDER_MAX = 8.0  # dB: the most the expander may take (DESIGN 10.5)
 LEVEL_LOSS = 2.0  # dB: loudness the leveler and peak catcher typically take, made up by the later linear gain
 FLOOR_MARGIN = 1.0  # dB: aim this far under the pause-floor gate
 CENTRE = float(np.sqrt(0.5))  # the mono voice centred in the stereo master: -3 dB per channel, loudness unchanged
+BED_HEADROOM = 1.0  # dB: with soundscape beds, the most master gain over what the voice alone needs
 SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
 CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
 
@@ -350,10 +351,11 @@ def master_limit(x: np.ndarray, sr: int, tp: float, peaks: np.ndarray | None = N
     return limit(x, sr, tp - 0.1, attack=0.005, release=0.08, peaks=peaks)
 
 
-def solve_gain(mix: np.ndarray, sr: int, target: float, tp: float) -> float:
+def solve_gain(mix: np.ndarray, sr: int, target: float, tp: float, hi: float | None = None) -> float:
     """The linear gain (dB) that, followed by ``master_limit(.., tp)``, puts the integrated loudness on ``target``.
 
     Solved with the limiter in the loop (secant steps), so limiting never leaves the master short of the target.
+    ``hi``: the most gain allowed (the closest gain at or under it when the target needs more).
     """
     i0 = integrated_loudness(mix, sr)
     if i0 <= -70:
@@ -364,20 +366,23 @@ def solve_gain(mix: np.ndarray, sr: int, target: float, tp: float) -> float:
         y, _ = master_limit(mix * np.float32(undb(g)), sr, tp, peaks=pk * np.float32(undb(g)))
         return integrated_loudness(y, sr)
 
-    g0 = target - i0
+    lim = float("inf") if hi is None else float(hi)
+    g0 = min(target - i0, lim)
     o0 = out(g0)
     if abs(o0 - target) <= SOLVE_TOL:
         return g0
     best = (abs(o0 - target), g0)
-    g1 = g0 + (target - o0)
+    g1 = min(lim, g0 + (target - o0))
     for _ in range(16):
+        if g1 == g0:
+            break
         o1 = out(g1)
         best = min(best, (abs(o1 - target), g1))
         if abs(o1 - target) <= SOLVE_TOL:
             break
         slope = float(np.clip((o1 - o0) / (g1 - g0), 0.05, 1.0)) if g1 != g0 else 1.0
-        g0, o0, g1 = g1, o1, g1 + float(np.clip((target - o1) / slope, -12.0, 12.0))
-        if g1 > target - i0 + 40:  # the limiter cannot get there (dense transients): give up, keep the closest
+        g0, o0, g1 = g1, o1, min(lim, g1 + float(np.clip((target - o1) / slope, -12.0, 12.0)))
+        if g1 == g0 or g1 > target - i0 + 40:  # the limiter cannot get there (dense transients): give up, keep the closest
             break
     return float(best[1])
 
@@ -586,12 +591,19 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
     if S["fx"]:
         steps.append(f"sfx bus: {len(S['fx'])} event(s)")
 
-    gm = solve_gain(mix, sr, target, tp)
+    hi = None
+    if beds:  # the master gets at most BED_HEADROOM dB more than the voice alone needs: the limiter never chases the
+        # gap blocks the beds lift over the loudness gate's relative threshold
+        hi = solve_gain(mix_bus(vbus, [], fx), sr, target, tp) + BED_HEADROOM
+    gm = solve_gain(mix, sr, target, tp, hi=hi)
+    capped = round(hi, 2) if hi is not None and gm >= hi - 1e-6 else None
     pre = mix * np.float32(undb(gm))
     y, gr = master_limit(pre, sr, tp)
     share = limiter_share(pre, y, sr)
     sf.write(work / "mix.wav", y, sr, subtype="FLOAT")
     S["master"] = {"gain_db": round(gm, 2), "limiter_share": round(share, 4), "limiter_max_db": round(float(gr.max()), 2)}
+    if capped is not None:
+        S["master"]["capped_at_db"] = capped
     steps.append(f"master gain {gm:+.2f} dB, true-peak limiter at {tp - 0.1:g} dBTP")
     rep["limiter_share"] = round(share, 4)
     rep["voice"] = measure(work / "voice_bus.wav", words or None)

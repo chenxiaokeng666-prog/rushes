@@ -464,6 +464,7 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     key = cache_key(ctx, st)
     prev = load_state(ctx)["stages"].get(st.name, {})
     have_outputs = all((ctx.outdir / o).exists() for o in st.outputs)
+    have_outputs &= all((ctx.outdir / o).exists() for o in prev.get("made") or [])  # outputs a run chose to write
     if have_outputs and prev.get("status") == "done" and prev.get("key") == key and not force:
         bad = [r for o in st.outputs if (r := stale_reason(ctx.outdir / o))]
         if bad:  # a corrupt or invalid artifact is a cache miss, not a failure

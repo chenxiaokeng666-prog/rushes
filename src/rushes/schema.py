@@ -362,7 +362,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         "bookend_max_s": (
             F,
             "With music_where = bookends: the intro and the outro last at most this long (s).",
-            {"minimum": 5, "maximum": 60},
+            {"minimum": 8, "maximum": 60},
         ),
         "music_under_db": (
             F,
@@ -372,7 +372,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         "music_gap_db": (
             F,
             "How far the music sits under the voice's loudness in the gaps between phrases (dB); the duck is "
-            "music_under_db - music_gap_db (attack, release and hold: audio.duck_*).",
+            "music_under_db - music_gap_db (attack, release and hold: audio.duck_*). At least 10 keeps the gaps under "
+            "the loudness gate's relative threshold; more than music_under_db is clamped to it, with a notice.",
             {"minimum": 0, "maximum": 30},
         ),
         "beat_align": (

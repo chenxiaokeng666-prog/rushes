@@ -22,8 +22,8 @@ from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audio import soundrun
 from ..audio import soundscape as ss
 from ..audio.chain import master_limit
+from ..decision_id import assign_ids, ms, rev_of
 from ..pipeline import Ctx, stage
-from ..review_pack import assign_ids, ms, rev_of
 from ..timeline import from_dicts, output_fps
 from ..util import jload, log
 
@@ -55,12 +55,13 @@ def _anchor(pieces: list, t: float) -> tuple[str, int] | None:
     "sfx",
     reads=["sound.sfx", "sound.sfx_max_per_min", "sound.sfx_mute", "sound.library", "plugins.allow", "audio.true_peak"],
     inputs=_inputs,
-    outputs=["work/sfx.json"],
+    outputs=["work/sfx.json"],  # and work/mix_sfx.wav when SFX are placed (state "made": missing = re-run)
 )
 def sfx(ctx: Ctx) -> None:
     """Subtle SFX on graphic entrances, screen transitions and moves (``sound.sfx``), capped per minute; never on a plain cut."""
     style = str(ctx.p("sound.sfx", "off") or "off")
     ctx.w(OUT).unlink(missing_ok=True)
+    ctx.state.setdefault("stages", {}).setdefault("sfx", {})["made"] = []  # set when the SFX master is written
     doc: dict = {"style": style, "cap": 0, "mix": "work/mix.wav", "reason": None, "events": [], "skipped": [], "assets": []}
     if style not in ss.SFX_STYLES:
         write_artifact(ctx.w("sfx.json"), "sfx", doc | {"reason": f"sound.sfx = {style}"})
@@ -134,4 +135,5 @@ def sfx(ctx: Ctx) -> None:
         "under_db": float(P["under_db"]),
     }
     write_artifact(ctx.w("sfx.json"), "sfx", doc)
+    ctx.state.setdefault("stages", {}).setdefault("sfx", {})["made"] = [f"work/{OUT}"]  # missing later = a re-run
     log(f"sfx: {len(recs)} sound(s) placed ({style}, cap {cap}/min), {len(doc['skipped'])} skipped")

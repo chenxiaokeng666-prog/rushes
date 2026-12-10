@@ -127,6 +127,13 @@ def plan_beds(ctx: Ctx, A: dict, words: list[tuple[float, float]], edl: dict) ->
             )
         for aid in dict.fromkeys(p["chosen"] for p in picks if p["chosen"]):
             rep["assets"].append(by_id[aid].record())
+    under_db, gap_db = float(S.get("music_under_db", 20.0)), float(S.get("music_gap_db", 12.0))
+    if under_db < gap_db:  # the duck would raise the bed under speech: clamp, say so
+        rep.setdefault("notices", []).append(
+            f"sound.music_gap_db {gap_db:g} is more than sound.music_under_db {under_db:g}: the gap level is clamped to "
+            f"{under_db:g} dB (no duck); set music_under_db >= music_gap_db"
+        )
+        gap_db = under_db
     pack_amb = next((a for a in cat if a.kind == "ambience" and a.licensed), None)
     level = float(S.get("ambience_db", -48.0))
 
@@ -144,8 +151,8 @@ def plan_beds(ctx: Ctx, A: dict, words: list[tuple[float, float]], edl: dict) ->
                 sr,
                 act,
                 w,
-                under_db=float(S.get("music_under_db", 20.0)),
-                gap_db=float(S.get("music_gap_db", 10.0)),
+                under_db=under_db,
+                gap_db=gap_db,
                 attack=float(A.get("duck_attack", 0.05)),
                 release=float(A.get("duck_release", 0.5)),
                 hold=float(A.get("duck_hold", 1.2)),

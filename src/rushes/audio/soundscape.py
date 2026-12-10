@@ -22,6 +22,8 @@ from scipy import signal
 
 from .dsp import STEP_S, ballistics, integrated_loudness, momentary, to_samples, undb
 
+SPEECH_PAD = 0.1  # s: chain.SPEECH_PAD, how far speech activity widens each word (chain imports this module's users)
+
 AUDIO_EXT = (".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff")
 FREE = {"cc0", "cc0-1.0", "pd", "public-domain", "public domain", "pddl-1.0", "unlicense"}
 KINDS = ("music", "ambience", "sfx")
@@ -157,6 +159,12 @@ def read_asset(
         except ValueError as e:
             problem = f"{lf.name} is not valid JSON ({e})"
     problem = problem or licence_problem(meta, allowed_plugins)
+    want = str((meta or {}).get("sha256") or "")
+    if not problem and want and Asset("", path, "music", origin).sha256() != want.lower():
+        problem = (
+            f"{path.name} does not match the sha256 in {lf.name}: the file changed after its licence was recorded "
+            "(re-check the licence and update sha256, or restore the file)"
+        )
     meta = meta or {}
     k = kind or str(meta.get("kind") or "music")
     return Asset(str(meta.get("id") or slug(path.stem)), path, k if k in KINDS else "music", origin, meta, problem)
@@ -406,7 +414,23 @@ def duck_env(act: np.ndarray, duck_db: float, attack: float, release: float, hol
     return ballistics(np.concatenate([warm, g]), STEP_S, attack, release)[k + 1 :]
 
 
+LOOP_XFADE = 0.1  # s: equal-power crossfade at the loop seam of a track not made to loop (library, path)
+
+
+def seam_cycle(y: np.ndarray, sr: int, xfade: float = LOOP_XFADE) -> np.ndarray:
+    """One loop cycle of a track not made to loop: its last ``xfade`` seconds crossfade (equal power) into its
+    first, so the cycle (``len(y) - xfade`` long) loops with no jump at the seam."""
+    k = round(xfade * sr)
+    if len(y) <= 4 * k or k <= 0:
+        return y
+    a = _ramp(k, True)[:, None] if y.ndim > 1 else _ramp(k, True)
+    b = _ramp(k, False)[:, None] if y.ndim > 1 else _ramp(k, False)
+    head = y[:k] * a + y[len(y) - k :] * b
+    return np.concatenate([head, y[k : len(y) - k]]).astype(np.float32)
+
+
 def _loop_to(y: np.ndarray, n: int, offset: int = 0) -> np.ndarray:
+    """``y`` looped to ``n`` samples from ``offset``: a plain tile (``seam_cycle`` first for a track not made to loop)."""
     if len(y) == 0 or n <= 0:
         return np.zeros((max(n, 0), y.shape[1] if y.ndim > 1 else 2), np.float32)
     k = -(-(n + offset) // len(y)) + 1
@@ -433,11 +457,12 @@ def music_bed(
     release: float,
     hold: float,
     beat_align: bool = False,
+    pad: float = SPEECH_PAD,
 ) -> tuple[np.ndarray, dict]:
     """The stereo bed ``(n, 2)``: each section's track looped, levelled to ``gap_db`` under the voice's integrated
     loudness, equal-power crossfades inside the word gaps at section changes (consecutive sections with one track
     play on), head fade ending at the first word, tail fade after the last; ducked ``under_db - gap_db`` while the
-    voice speaks (``duck_env``). With ``beat_align`` the incoming track starts on the phase that puts one of its beats
+    voice speaks (``duck_env``; ``hold`` is the real pause between words: ``act`` was widened by ``pad`` each side). With ``beat_align`` the incoming track starts on the phase that puts one of its beats
     on the crossfade centre."""
     n = len(voice)
     runtime = n / sr
@@ -467,6 +492,8 @@ def music_bed(
             info["runs"].append(rec)
             continue
         y = loaded[r["chosen"]]
+        if assets[r["chosen"]].origin != "pack":  # the pack's beds loop on whole bars; anything else gets a seam fade
+            y = seam_cycle(y, sr)
         if r["chosen"] not in gains:
             gains[r["chosen"]] = want - integrated_loudness(_loop_to(y, max(len(y), round(0.5 * sr))), sr)
         s0, s1 = round(a * sr), min(n, round(b * sr))
@@ -498,13 +525,13 @@ def music_bed(
     kh, kt = round(head[1] * sr), round((tail[1] - tail[0]) * sr)
     bed[:kh] *= _ramp(kh, True)[:, None] ** 2
     bed[n - kt :] *= _ramp(kt, False)[:, None] ** 2
-    info["fades"] = [
-        {"kind": "in", "t0": head[0], "t1": round(head[1], 4)},
+    info["fades"] = [  # the head and tail fades only where music plays
+        *([{"kind": "in", "t0": head[0], "t1": round(head[1], 4)}] if runs and runs[0]["chosen"] else []),
         *info["fades"],
-        {"kind": "out", "t0": round(tail[0], 4), "t1": tail[1]},
+        *([{"kind": "out", "t0": round(tail[0], 4), "t1": tail[1]}] if runs and runs[-1]["chosen"] else []),
     ]
     duck = max(0.0, under_db - gap_db)
-    env = duck_env(act, duck, attack, release, round(hold / STEP_S) - 1)
+    env = duck_env(act, duck, attack, release, round(max(0.0, hold - 2 * pad) / STEP_S) - 1)
     bed *= undb(to_samples(env, n, max(1, round(sr * STEP_S))))[:, None].astype(np.float32)
     info["ducked_pct"] = round(float((env < -duck / 2).mean() * 100), 1)
     return bed, info
@@ -530,7 +557,8 @@ def ambience_bed(
     src = None
     if mode in ("auto", "roomtone"):
         pool: dict = {}
-        rt = room_tone(voice, sr, words or None, seconds=n / sr, seed=7, info=pool)
+        seed = int(hashlib.sha256(np.ascontiguousarray(voice[::997]).tobytes()).hexdigest()[:8], 16)  # the take's own
+        rt = room_tone(voice, sr, words or None, seconds=n / sr, seed=seed, info=pool)
         lv = rms_db(rt) if rt.any() else -120.0
         gain = level_db - lv
         info |= {"roomtone_dbfs": round(lv, 1), "roomtone_gain_db": round(gain, 1), "roomtone_pool_s": pool.get("unique_s", 0.0)}
