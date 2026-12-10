@@ -219,7 +219,7 @@ def takes(draw):
 
 
 def run_cut(words, duration, fps=30.0):
-    from rushes.stages.cut import merge_small, place, snap
+    from rushes.stages.cut import drop_slivers, merge_small, place, snap
     from rushes.stages.transcribe import sentences_from_words
 
     E = {"max_pause": 0.75, "pre_roll": 0.25, "post_roll": 0.32, "min_piece": 0.6, "max_cuts_per_min": 99}
@@ -233,9 +233,10 @@ def run_cut(words, duration, fps=30.0):
     trims.annotate(found, "main")
     trims.refine(found, words, env, 0.01, min_gap=0.12, max_pause=0.75)
     pieces, removed = trims.apply(words, kept, sents, E, found, duration)
-    pieces = merge_small(pieces, E, [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"])
+    forbidden = [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
+    pieces = merge_small(pieces, E, forbidden)
     snap(pieces, fps, duration)
-    pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
+    pieces = drop_slivers(pieces, [w for w in words if w["i"] not in removed], fps, duration, forbidden)
     pieces = place(pieces, fps) if pieces else []
     return found, pieces, removed
 
@@ -664,11 +665,27 @@ def test_trim_joins_count_apart_from_cuts_per_minute():
     assert any("cuts per minute" in w for w in validate(pieces, words, set(range(14)), sents, E, removed, spans)[1])
 
 
+def test_frame_snap_drops_pause_sliver_from_random_subset_regression():
+    from rushes.stages.cut import drop_slivers, snap, validate
+    from rushes.stages.transcribe import sentences_from_words
+
+    words = words_of([("we", 0.27 + 0.52 * i, 0.77 + 0.52 * i) for i in range(6)])
+    duration = 3.87
+    sents = sentences_from_words(words)
+    removed = set(range(5))
+    pieces = [{"src0": 0.0, "src1": 0.07, "sids": [0]}, {"src0": 2.84, "src1": 3.69, "sids": [0]}]
+    snap(pieces, 30.0, duration)
+    pieces = drop_slivers(pieces, [words[5]], 30.0, duration, forbidden=[(0.07, 2.84)])
+    assert pieces == [{"src0": 2.8333, "src1": 3.7, "sids": [0]}]
+    E = {"max_pause": 0.75, "max_cuts_per_min": 99}
+    assert validate(pieces, words, {0}, sents, E, removed)[0] == []
+
+
 @settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(takes(), st.data())
 def test_property_random_kept_subsets_validate(take, data):
     """Any subset of kept sentences, trims on: the validator finds nothing to reject."""
-    from rushes.stages.cut import merge_small, place, snap, validate
+    from rushes.stages.cut import drop_slivers, merge_small, place, snap, validate
     from rushes.stages.transcribe import sentences_from_words
 
     words, duration = take
@@ -689,7 +706,8 @@ def test_property_random_kept_subsets_validate(take, data):
     forbidden += [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
     pieces = merge_small(pieces, E, forbidden)
     snap(pieces, 30.0, duration)
-    pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
+    kept_words = [w for w in words if sent_of.get(w["i"]) in kept and w["i"] not in removed]
+    pieces = drop_slivers(pieces, kept_words, 30.0, duration, forbidden)
     if not pieces:
         return
     pieces = place(pieces, 30.0)
