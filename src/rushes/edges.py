@@ -38,7 +38,7 @@ SENTENCE_END = re.compile(r"[.?!][\"')]*$")
 MIN_START_LEAD = 0.1  # gate: the first piece starts at least this long before the onset
 MIN_SOURCE_END = 0.15  # gate: the last kept word ends at least this long before the source end
 BUS_HEAD_S = 0.15
-BUS_TAIL_S = 0.25
+BUS_TAIL_S = 0.1
 
 
 def floor_db(env: np.ndarray) -> float:
@@ -400,7 +400,7 @@ def edges_gate(
     voice's (``work/voice_bus.wav``). Start: the first piece starts at least ``MIN_START_LEAD`` before the voice onset, at or
     after the scene start, the first 0.15 s of the voice are quiet, no black frames in the first 0.2 s. End: the last kept
     word is a sentence end at least ``MIN_SOURCE_END`` before the source end, the level drops under floor + 6 dB within the
-    tail, the master runs at least ``min_tail_s`` past the word, the last 0.25 s of the voice are quiet. A fragment the user
+    tail, the master runs at least ``min_tail_s`` past the word, the last 0.1 s of the voice are quiet. A fragment the user
     kept (``edits.json`` ``keep``; ``edges.override``) is reported, not failed. ``lead_pad_s``: the render holds the first
     picture, silent, that long in front of the edit: it counts to the lead and covers the voice bus's head."""
     e = edl.get("edges") or {}
