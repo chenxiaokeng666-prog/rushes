@@ -5,7 +5,7 @@
 ## What it does
 
 Designed cards over the picture: a lower third at the first sentence, a link card when a registered phrase is spoken,
-a chapter card at each chapter and an end card over the last seconds, plus any card the edits file asks for
+a chapter card at each chapter, an optional silent subscribe-and-bell click and an end card over the last seconds, plus any card the edits file asks for
 (`overlays`: `{sid, kind, params}`). Each card is rendered once as an alpha clip and composited by the render; the
 browser never touches camera or screen footage (ADR 0008).
 
@@ -13,6 +13,11 @@ browser never touches camera or screen footage (ADR 0008).
    template's hold window and to the end of the video. Link cards appear at most once per link and at least
    `graphics.min_gap` seconds apart; a mention that comes too soon waits for that link's next mention. Addresses are
    shown without their scheme.
+   The subscribe cue appears exactly once when `graphics.subscribe = true`: at the end of the first sentence with
+   salience at least 0.7 after 20% of the runtime when `work/salience.json` is present, otherwise at the sentence end
+   or speech pause nearest 30%. If its three-second window meets B-roll, a chapter card or another graphic, it advances
+   to the first clear sentence end or pause. Its whole window stays outside the first and last 15 seconds; a video too
+   short to do that records a skip reason. The on-screen clicks are always silent and never become SFX events.
 2. **Placement**: the template's anchors (corners, best first) are tried in order; the first box (title-safe margins)
    that overlaps neither a face from the analyze face track during the card's window nor any overlay registered by
    another stage or an earlier card wins. A card with no clear box is skipped with the reason.
@@ -23,7 +28,7 @@ browser never touches camera or screen footage (ADR 0008).
 ## Templates
 
 `<kind>/<style>` folders with `index.html` and `params.json` (`rushes/data/templates`): `lower-third/clean`,
-`link-card/clean`, `chapter-card/clean`, `end-card/clean`. Text comes from parameters with neutral defaults; fonts from
+`link-card/clean`, `chapter-card/clean`, `end-card/clean`, `subscribe/clean`. Text comes from parameters with neutral defaults; fonts from
 the brand (`brand_values.font` + `font_dir`) or the bundled Inter (OFL-1.1, `rushes/data/fonts/OFL-inter.txt`); the
 accent colour from `brand_values.accent_color` (kept out of a template that paints text in the accent when it would
 read under 4.5:1 on the template's surface). A brand's own template folder (DESIGN `templates_dir`, shadowing built-ins
@@ -72,13 +77,14 @@ Alternatives: Remotion 4.x (plugin only, source-available), Playwright stills (t
 | `graphics.link_cards` | `true` | Link cards for phrases in `graphics.links`. |
 | `graphics.links` | `{}` | Spoken phrase -> `{ label, url }`. |
 | `graphics.chapter_cards` | `true` | A card at each chapter after the first. |
+| `graphics.subscribe` | `false` | One silent three-second subscribe-and-bell click after value has landed. |
 | `graphics.end_card` | `{ template = "", title = "", subtitle = "" }` | End card (off while template or title is empty). |
 | `graphics.min_gap` | `20.0` | Seconds between link cards. |
 | `graphics.hold` | `5.0` | Seconds a card stays. |
 
 ## Inputs and outputs
 
-- Input: `work/edl.json`, `work/words.json`, `work/sentences.json`, `work/analysis.json`, `<take>/edits.json`, other
+- Input: `work/edl.json`, `work/words.json`, `work/sentences.json`, optional `work/salience.json`, `work/broll.json`, `work/analysis.json`, `<take>/edits.json`, other
   stages' `work/overlays/<stage>.json`, the templates, the bundled fonts and the brand's `font_dir` files.
 - `work/graphics.json` (`rushes.graphics/1`): each card (template, text, frames, box, clip) and each skipped cue with
   its reason. `work/graphics/<id>.mov`: the clips. `work/overlays/graphics.json`: the boxes.
@@ -88,7 +94,7 @@ Alternatives: Remotion 4.x (plugin only, source-available), Playwright stills (t
 ```
 rushes tools install hyperframes          # once: the pinned install (network)
 rushes tools status hyperframes
-rushes run <take> --set graphics.enabled=true --only graphics render
+rushes run <take> --set graphics.enabled=true --set graphics.subscribe=true --only graphics render
 ```
 
 ## How to update the tool

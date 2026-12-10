@@ -2,7 +2,7 @@
 // A take folder holds one run folder per profile (`_rushes/<profile>`); several can exist side by side.
 import type { Status, TakeRun } from './types';
 
-/** A take's run row as listed by GET /api/takes, plus `updated` once serve sends it (GUI2 ask A1). */
+/** A take's run row as listed by GET /api/takes, with `updated` (serve sends it since GUI3; older servers do not). */
 export type RunRow = TakeRun & { updated?: number | null };
 
 /** Newest time a run folder records: serve's `updated` when present, else the latest stage time in its status. */

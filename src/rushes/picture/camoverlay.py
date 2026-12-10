@@ -6,14 +6,14 @@ Pure functions the ``camoverlay`` stage strings together; no profile or run fold
   tracker, so it never wobbles), sized relative to the face: the face fills ``face_share`` (profile key) of a 16:9
   rounded frame, ``CIRCLE_FACE_SHARE`` of a circle; the cut-out takes a wide crop from above the head to the frame bottom.
 - **Corners**: pieces are joined into sentence groups (a new group starts where a piece shares no sentence with the one
-  before), and the corner choice is made per group only, so the overlay never moves mid-sentence. Each group's two
-  bottom corners get a score (edge density plus 4 x frame difference of the screen under the overlay); the overlay
-  moves to the other corner when its own is busier than ``busy`` and the other is calmer than ``calm_ratio`` of it, at
-  least ``min_dwell`` seconds after it was last placed, and it ducks out for a group where both corners are busier than
-  ``hide_busy``.
+  before), and the corner choice is made per group only, so the overlay never moves mid-sentence. Each group's yaw is
+  taken from its source spans in the smoothed analyze track; confident yaw controls the side, with hysteresis, while
+  screen busyness breaks a frontal tie. Gaze and busyness moves both observe ``min_dwell``; missing pose holds the
+  previous side. The overlay ducks out for a group where both corners are busier than ``hide_busy``.
 - **Spans**: consecutive groups on one corner in one style are one overlay clip; each span pops in and out over
-  ``morph_s`` (box styles scale 92 -> 100 % and fade, the cut-out rises from and sinks below the bottom edge). The
-  full-frame face morph needs face pieces in the edit, which arrive with multicam.
+  ``morph_s`` (box styles scale 92 -> 100 % and fade, the cut-out rises from and sinks below the bottom edge), except
+  next to a presenter appearance (the layout stage), where the card grows into the full frame instead
+  (``render_morph``) and shrinks back out of it.
 - **Styles**: ``rounded`` (analytic anti-aliased rounded rectangle, a faint inset ring, two-layer soft shadow),
   ``circle`` (same, as a circle) and ``cutout`` (the matte stage's alpha; no ring). The camera picture is only cropped
   and scaled, never generated or altered (ADR 0010).
@@ -32,7 +32,11 @@ from ..ffpipe import Pipe
 
 STYLES = ("rounded", "circle", "cutout")
 SIDES = ("right", "left")
+CORNER_VALUES = ("auto", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right")
+CORNERS = ("bottom-left", "bottom-right", "top-left", "top-right")
 DEFAULT_SIDE = "right"
+GAZE_YAW = 0.1  # enter the left/right gaze state only past this magnitude
+GAZE_RELEASE = 0.05  # leave that state only on returning this close to frontal (hysteresis against pose jitter)
 
 # Framing, relative to the median face box (so it fits any person, camera and distance).
 ROUNDED_ASPECT = 16 / 9
@@ -128,12 +132,20 @@ def corner_size(style: str, crop: Sequence[float], size: float, W: int, H: int) 
     return w, h
 
 
-def corner_xy(style: str, side: str, w: int, h: int, margin: float, W: int, H: int) -> tuple[int, int]:
-    """Top-left of the overlay in a bottom corner, ``margin`` of the frame width from the edges; the cut-out stands on
-    the bottom edge."""
+def normalise_corner(corner: str) -> str:
+    """Canonical explicit corner; the short aliases mean bottom-left / bottom-right."""
+    return {"left": "bottom-left", "right": "bottom-right"}.get(str(corner), str(corner))
+
+
+def corner_xy(style: str, corner: str, w: int, h: int, margin: float, W: int, H: int) -> tuple[int, int]:
+    """Top-left of the overlay in a corner, ``margin`` of the frame width from the edges. ``left`` / ``right`` are
+    bottom-corner aliases kept for callers and artifacts written before ``camoverlay.corner`` existed."""
+    corner = normalise_corner(corner)
+    if corner not in CORNERS:
+        raise ValueError(f"unknown camera overlay corner {corner!r}")
     m = int(round(margin * W))
-    x = W - m - w if side == "right" else m
-    y = H - h if style == "cutout" else H - m - h
+    x = W - m - w if corner.endswith("right") else m
+    y = m if corner.startswith("top") else (H - h if style == "cutout" else H - m - h)
     return x, y
 
 
@@ -165,31 +177,106 @@ def sentence_groups(pieces: Sequence[dict]) -> list[dict]:
     return groups
 
 
-def choose_corners(groups: list[dict], scores: dict[str, list[float]], cfg: dict) -> list[str]:
+def _group_yaw(face_track: dict, spans: Sequence[tuple[float, float]]) -> float | None:
+    """Median smoothed analyze yaw in a sentence group's take-time source spans."""
+    yaws = [
+        float(s["yaw"])
+        for s in face_track.get("faces") or []
+        if s.get("box") is not None and s.get("yaw") is not None and any(float(a) <= float(s["t"]) < float(b) for a, b in spans)
+    ]
+    if not yaws:
+        return None
+    return float(np.median(np.asarray(yaws, float)))
+
+
+def _gaze_side(yaw: float, previous: str | None) -> str | None:
+    """Hysteretic horizontal look. Negative yaw is image-left, positive is image-right."""
+    if yaw <= -GAZE_YAW:
+        return "left"
+    if yaw >= GAZE_YAW:
+        return "right"
+    if abs(yaw) <= GAZE_RELEASE:
+        return None
+    return previous
+
+
+def corner_decisions(
+    groups: list[dict],
+    scores: dict[str, list[float]],
+    cfg: dict,
+    face_track: dict | None = None,
+    source_spans: Sequence[Sequence[tuple[float, float]]] | None = None,
+) -> list[dict]:
+    """Per-group corner plus an auditable reason. Explicit corners are pinned: busyness never moves or hides them.
+
+    In ``auto``, each group's median yaw is read from its take-time source spans. Directional yaw owns the side;
+    frontal yaw lets deterministic screen busyness break the tie. Hysteresis suppresses pose jitter, missing pose
+    preserves the previous side, and every gaze- or busyness-driven move observes ``min_dwell``.
+    """
+    configured = str(cfg.get("corner", "auto"))
+    if configured != "auto":
+        corner = normalise_corner(configured)
+        if corner not in CORNERS:
+            raise ValueError(f"unknown camera overlay corner {configured!r}")
+        reason = f"camoverlay.corner = {configured!r} pins {corner}"
+        return [{"corner": corner, "reason": reason} for _ in groups]
+
+    busy, calm = float(cfg["busy"]), float(cfg["calm_ratio"])
+    hide, dwell = float(cfg["hide_busy"]), float(cfg["min_dwell"])
+    side, gaze_state = DEFAULT_SIDE, None
+    placed = None
+    out: list[dict] = []
+    for i, g in enumerate(groups):
+        spans = source_spans[i] if source_spans is not None else [(float(g["t0"]), float(g["t1"]))]
+        yaw = _group_yaw(face_track, spans) if face_track is not None else None
+        missing = face_track is not None and yaw is None
+        if yaw is not None:
+            gaze_state = _gaze_side(yaw, gaze_state)
+        s = {sd: float(scores[sd][i]) for sd in SIDES}
+        if min(s.values()) > hide:
+            out.append({"corner": "hidden", "reason": f"both sides are busier than hide_busy ({hide:g})"})
+            continue
+        other = "left" if side == "right" else "right"
+        busyness_wants = s[side] > busy and s[other] < calm * s[side]
+        if missing:
+            wanted = side
+            reason = f"no usable face yaw in this group; preserves {side}"
+        elif gaze_state is not None:
+            wanted = gaze_state
+            reason = f"group face yaw {yaw:+.2f} looks {gaze_state}"
+        else:
+            wanted = other if busyness_wants else side
+            pose = "no face track" if yaw is None else f"group face yaw {yaw:+.2f} is frontal"
+            reason = f"{pose}; screen busyness {'chooses ' + other if busyness_wants else 'keeps ' + side}"
+        if placed is None:
+            side = wanted
+            placed = float(g["t0"])
+            reason += f"; starts on the {side}"
+        elif wanted != side:
+            elapsed = float(g["t0"]) - placed
+            if elapsed >= dwell:
+                reason += f"; moves {side} to {wanted} after {elapsed:g} s dwell"
+                side, placed = wanted, float(g["t0"])
+            else:
+                reason += f"; holds {side} until min_dwell ({elapsed:g} < {dwell:g} s)"
+        out.append({"corner": side, "reason": reason})
+    return out
+
+
+def choose_corners(
+    groups: list[dict],
+    scores: dict[str, list[float]],
+    cfg: dict,
+    face_track: dict | None = None,
+    source_spans: Sequence[Sequence[tuple[float, float]]] | None = None,
+) -> list[str]:
     """Per sentence group: ``"right"``, ``"left"`` or ``"hidden"``.
 
     Hidden when both corners score above ``hide_busy``. Otherwise the overlay stays where it is unless its corner
     scores above ``busy`` and the other below ``calm_ratio`` of it; then the first shown group simply starts there (no
     visible move), and a later group moves there only ``min_dwell`` seconds or more after the last placement. The
     corner held while hidden is kept, so reappearing never skips the dwell."""
-    busy, calm = float(cfg["busy"]), float(cfg["calm_ratio"])
-    hide, dwell = float(cfg["hide_busy"]), float(cfg["min_dwell"])
-    side, placed = DEFAULT_SIDE, None  # placed: output time of the last placement (None before the first shown group)
-    out: list[str] = []
-    for i, g in enumerate(groups):
-        s = {sd: float(scores[sd][i]) for sd in SIDES}
-        if min(s.values()) > hide:
-            out.append("hidden")
-            continue
-        other = "left" if side == "right" else "right"
-        wants = s[side] > busy and s[other] < calm * s[side]
-        if placed is None:
-            side = other if wants else side
-            placed = float(g["t0"])
-        elif wants and float(g["t0"]) - placed >= dwell:
-            side, placed = other, float(g["t0"])
-        out.append(side)
-    return out
+    return [d["corner"] for d in corner_decisions(groups, scores, cfg, face_track, source_spans)]
 
 
 def spans(groups: list[dict], corners: list[str], styles: list[str]) -> list[dict]:
@@ -210,6 +297,23 @@ def spans(groups: list[dict], corners: list[str], styles: list[str]) -> list[dic
     for sp in out:
         sp["enter"] = sp["exit"] = True
     return out
+
+
+def subtract(span: tuple[int, int], holes: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Frame range ``span`` ``[a, z)`` without the ``holes`` (face beats): the parts left, in order."""
+    out = [tuple(span)]
+    for h0, h1 in sorted(holes):
+        nxt = []
+        for a, z in out:
+            if h1 <= a or z <= h0:
+                nxt.append((a, z))
+                continue
+            if a < h0:
+                nxt.append((a, h0))
+            if h1 < z:
+                nxt.append((h1, z))
+        out = nxt
+    return [(int(a), int(z)) for a, z in out if z > a]
 
 
 def _ease(x: float) -> float:
@@ -482,14 +586,52 @@ def _decode(src: dict, crop: Sequence[int], size: tuple[int, int], fps: float, p
         yield last if last is not None else (np.zeros(shape, np.uint8) if pix == "rgb24" else np.zeros(shape, np.float32))
 
 
+DISSOLVE_FRAMES = 2  # the cut cover's length (rushes.picture.moves.DISSOLVE_FRAMES)
+
+
+def _mix(a: np.ndarray, b: np.ndarray, wa: float) -> np.ndarray:
+    """``wa`` of ``a`` and the rest of ``b``: RGB frames plainly, straight-alpha RGBA frames as premultiplied colour (so a
+    silhouette and its shadow mix like the picture, and a clear pixel does not darken the colour)."""
+    x, y = a.astype(np.float32), b.astype(np.float32)
+    if x.shape[-1] != 4:
+        return np.rint(x * wa + y * (1 - wa)).astype(np.uint8)
+    pa, pb = x[..., 3:] / 255, y[..., 3:] / 255
+    alpha = pa * wa + pb * (1 - wa)
+    col = (x[..., :3] * pa * wa + y[..., :3] * pb * (1 - wa)) / np.maximum(alpha, 1e-6)
+    out = np.empty(x.shape, np.uint8)
+    out[..., :3] = np.clip(np.rint(col), 0, 255)
+    out[..., 3:] = np.rint(alpha * 255)
+    return out
+
+
+def dissolve_joins(streams: Iterable[tuple[Iterator[np.ndarray], bool]]) -> Iterator[np.ndarray]:
+    """The frames (RGB, or the styled RGBA frames of a card) of consecutive ``(frames, dissolve)`` runs as one stream;
+    where ``dissolve`` is set the last frame of the run before and the first of this one are mixed 2/3 + 1/3 and
+    1/3 + 2/3 (the base picture's cut cover), so no frame is added or lost."""
+    held = None
+    for frames, flag in streams:
+        first = True
+        for f in frames:
+            if first and flag and held is not None:
+                yield _mix(held, f, 2 / 3)
+                held = _mix(held, f, 1 / 3)
+            else:
+                if held is not None:
+                    yield held
+                held = f
+            first = False
+    if held is not None:
+        yield held
+
+
 def render_run(run: dict, cfg: dict, dst: Path) -> None:
     """Write one span as an alpha clip: ProRes 4444 (10-bit 4:4:4 with a 16-bit alpha plane, BT.709 tagged) with
     exactly ``sum(source frames)`` frames at ``run["fps"]``, the size of the registered box.
 
     ``run``: ``style``; ``size`` [W, H] of the output frame; ``fps``; ``box`` [x, y, w, h] (output px, the clip's
     extent); ``overlay`` [x, y, w, h] (the camera picture inside the box); ``crop`` [x, y, w, h] (camera px);
-    ``sources`` [{path, f0, frames, matrix?, range?, alpha?, alpha_f0?}] in output order (``alpha``: the matte file
-    for the cut-out, read from its frame ``alpha_f0``, default 0); ``enter`` / ``exit`` (pop in / out). ``cfg``: ``morph_s``, ``shadow``."""
+    ``sources`` [{path, f0, frames, matrix?, range?, alpha?, alpha_f0?, dissolve?}] in output order (``alpha``: the matte file
+    for the cut-out, read from its frame ``alpha_f0``, default 0; ``dissolve``: a cut cover, the join with the source before is mixed); ``enter`` / ``exit`` (pop in / out). ``cfg``: ``morph_s``, ``shadow``."""
     from ..media import count_frames, fps_rational  # noqa: PLC0415
 
     W = int(run["size"][0])
@@ -511,17 +653,26 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
     assert enc.stdin is not None
     dur, k = n / fps, 0
     try:
+        starts, at = [], 0
         for src in run["sources"]:
-            frames = _decode(src, run["crop"], (ow, oh), fps, "rgb24")
+            starts.append(at)
+            at += int(src["frames"])
+        morph = float(cfg.get("morph_s", 0.35))
+
+        def styled(src: dict, base: int) -> Iterator[np.ndarray]:
+            """The source's frames drawn in the style (pop-in by the span's frame number), RGBA."""
             mattes = None
             if style == "cutout":
                 alpha = {"path": src["alpha"], "f0": int(src.get("alpha_f0", 0)), "frames": src["frames"]}
                 mattes = _decode(alpha, run["crop"], (ow, oh), fps, "gray16le")
-            for cam in frames:
-                vis = visibility(k / fps, dur, bool(run.get("enter")), bool(run.get("exit")), float(cfg.get("morph_s", 0.35)))
-                m = next(mattes) if mattes is not None else None
-                enc.stdin.write(styler.frame(cam, vis, m).tobytes())
-                k += 1
+            for j, cam in enumerate(_decode(src, run["crop"], (ow, oh), fps, "rgb24")):
+                vis = visibility((base + j) / fps, dur, bool(run.get("enter")), bool(run.get("exit")), morph)
+                yield styler.frame(cam, vis, next(mattes) if mattes is not None else None)
+
+        # a covered cut is dissolved on the styled RGBA frames, so the silhouette and shadow mix with the picture
+        for fr in dissolve_joins((styled(src, base), bool(src.get("dissolve"))) for src, base in zip(run["sources"], starts)):
+            enc.stdin.write(fr.tobytes())
+            k += 1
     except BaseException:
         enc.abort()
         tmp.unlink(missing_ok=True)
@@ -543,3 +694,101 @@ def score_region(x: int, y: int, w: int, h: int, W: int, H: int) -> tuple[float,
     x0, y0 = max(0.0, x - p), max(0.0, y - p)
     x1, y1 = min(float(W), x + w + p), min(float(H), y + h + p)
     return x0 / W, y0 / H, (x1 - x0) / W, (y1 - y0) / H
+
+
+# ------------------------------------------------------------------------------------------------- the face morph
+def _lerp(a: Sequence[float], b: Sequence[float], e: float) -> list[float]:
+    return [float(x) + (float(y) - float(x)) * e for x, y in zip(a, b)]
+
+
+def morph_frame(cam: np.ndarray, e: float, full_crop: Sequence[int], size: tuple[int, int], card: dict | None) -> np.ndarray:
+    """One RGBA frame (straight alpha, the full ``size``) of the card -> full-frame morph at progress ``e`` (0 = the
+    card, 1 = the full-frame face). ``cam`` is the whole camera picture (RGB); ``full_crop`` the full-frame face's
+    camera crop; ``card`` ``{style, crop, rect}`` (camera px and output px) or None: then the full-frame face simply
+    fades in (alpha ``e``). The card's corner radius, ring and shadow fade out as it grows."""
+    W, H = size
+    out = np.zeros((H, W, 4), np.uint8)
+    if card is None or card.get("style") == "cutout":
+        x, y, w, h = (int(v) for v in full_crop)
+        img = _resize(cam[y : y + h, x : x + w].astype(np.float32), (W, H))
+        out[..., :3] = np.clip(img + 0.5, 0, 255).astype(np.uint8)
+        out[..., 3] = int(round(255 * min(1.0, max(0.0, e))))
+        return out
+    ch_, cw_ = cam.shape[:2]
+    cx, cy, cw, chh = _lerp(card["crop"], full_crop, e)
+    x0, y0 = max(0, int(round(cx))), max(0, int(round(cy)))
+    x1, y1 = min(cw_, int(round(cx + cw))), min(ch_, int(round(cy + chh)))
+    dx, dy, dw, dh = _lerp(card["rect"], (0, 0, W, H), e)
+    dwi, dhi = max(2, int(round(dw))), max(2, int(round(dh)))
+    img = _resize(cam[y0:y1, x0:x1].astype(np.float32), (dwi, dhi))
+    r0 = _radius(card["style"], int(card["rect"][2]), int(card["rect"][3]))
+    a = _rrect(dwi, dhi, r0 * (1 - e))
+    ring = ring_alpha("rounded", dwi, dhi, W)
+    if ring is not None:
+        ring = ring * (1 - e)
+        img = img * (1 - ring[..., None]) + 255 * ring[..., None]
+    xi, yi = int(round(dx)), int(round(dy))
+    A = np.zeros((H, W), np.float32)
+    col = np.zeros((H, W, 3), np.float32)
+    X0, Y0, X1, Y1 = max(0, xi), max(0, yi), min(W, xi + dwi), min(H, yi + dhi)
+    A[Y0:Y1, X0:X1] = a[Y0 - yi : Y1 - yi, X0 - xi : X1 - xi]
+    col[Y0:Y1, X0:X1] = img[Y0 - yi : Y1 - yi, X0 - xi : X1 - xi]
+    if card.get("shadow", True) and e < 0.98:
+        sh = _shadow(A, W) * (1 - e)
+        Ao = A + sh * (1 - A)
+    else:
+        Ao = A
+    col = col * (A / np.maximum(Ao, 1e-4))[..., None]
+    out[..., :3] = np.clip(col + 0.5, 0, 255).astype(np.uint8)
+    out[..., 3] = np.clip(Ao * 255 + 0.5, 0, 255).astype(np.uint8)
+    return out
+
+
+def morph_progress(k: int, n: int, direction: str) -> float:
+    """Eased progress of frame ``k`` of an ``n``-frame morph: rising for ``in`` (the card grows), falling for ``out``;
+    never exactly 0 or 1, so the frames next to it (the card, the full-frame clip) are not repeated."""
+    x = (k + 1) / (n + 1)
+    return _ease(x if direction == "in" else 1 - x)
+
+
+def render_morph(run: dict, dst: Path) -> None:
+    """Write one card <-> full-frame morph as an alpha clip (ProRes 4444, the full frame, exactly ``run["frames"]``).
+
+    ``run``: ``size`` [W, H]; ``fps``; ``frames``; ``direction`` (``in``: card -> face, ``out``: face -> card);
+    ``sources`` (camera ``{path, f0, frames, matrix?, range?}`` in output order); ``cam_size`` [w, h];
+    ``full_crop`` [x, y, w, h] (camera px); ``card`` ``{style, crop, rect, shadow}`` or None (a fade)."""
+    from ..media import count_frames, fps_rational  # noqa: PLC0415
+
+    W, H = (int(v) for v in run["size"])
+    fps, n = float(run["fps"]), int(run["frames"])
+    sw, sh = (int(v) for v in run["cam_size"])
+    r = fps_rational(fps)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}"]
+    cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-"]
+    cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4444"]
+    cmd += ["-alpha_bits", "16", "-vendor", "apl0", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+    cmd += ["-color_range", "tv", "-an", str(tmp)]
+    enc = Pipe(cmd, stdin=True)
+    assert enc.stdin is not None
+    k = 0
+    try:
+        for src in run["sources"]:
+            for cam in _decode(src, (0, 0, sw, sh), (sw, sh), fps, "rgb24"):
+                e = morph_progress(k, n, run["direction"])
+                enc.stdin.write(morph_frame(cam, e, run["full_crop"], (W, H), run.get("card")).tobytes())
+                k += 1
+    except BaseException:
+        enc.abort()
+        tmp.unlink(missing_ok=True)
+        raise
+    code, err = enc.finish()
+    if code != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"face morph encode failed: {err[-500:]}")
+    got = count_frames(tmp)
+    if got != n:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"face morph clip has {got} frames, it needs {n}")
+    tmp.replace(dst)

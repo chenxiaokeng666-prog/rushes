@@ -1,32 +1,43 @@
 """The stage runner.
 
-Stages run in layers, most fundamental first, and nothing is derived from a master that failed its QA gate:
+Stages are listed in layers, most fundamental first (the display order, and the order of ``rushes run --serial``):
 
   1 source   ingest -> analyze (face track, screen activity)
   2 words    transcribe -> retakes -> plan -> cut (EDL, validated)
   3 safety   scan (secrets / personal data on what is kept) before any pixels are finished
-  4 picture  picture -> broll -> cards -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> sfx -> render
+  4 picture  picture -> broll -> cards -> layout -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> chapterstrip -> captions -> sfx -> render (the master)
   5 gate     qa (deterministic gates on the master)
   6 derived  package -> thumbnails -> shorts        (publish is a separate, explicit command)
 
 Each stage is cached on a key made of: its code, the files it reads, and exactly the profile keys it reads. Edit one
 profile key and re-run: only the stages that read it (and the stages whose inputs they change) run again.
+
+The order they run in is not this list: it is the stage graph derived from what each stage declares it reads
+(``needs``) and writes (``outputs`` + ``writes``), executed by ``rushes.sched`` with every stage starting as soon as
+its inputs exist, on the lane its placement picks (ADR 0020). Package, thumbnails and shorts are prepared beside the
+master; qa still fails the run and ``rushes publish`` still refuses a master that failed it.
 """
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import functools
 import hashlib
 import importlib
 import inspect
 import json
+import os
+import threading
 import time
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from . import overlays
+from . import overlays, procs
 from .artifacts import read_artifact, stale_reason, write_artifact
 from .cache import RunLock, hashes_memo, rush_hashes, stage_key
 from .contract import RushesError
@@ -48,6 +59,7 @@ STAGE_NAMES = [
     "picture",
     "broll",
     "cards",
+    "layout",
     "audio",
     "matte",
     "skin",
@@ -55,6 +67,7 @@ STAGE_NAMES = [
     "moves",
     "camoverlay",
     "graphics",
+    "chapterstrip",
     "captions",
     "sfx",
     "render",
@@ -74,6 +87,7 @@ LAYERS = {
     "picture": "picture",
     "broll": "picture",
     "cards": "picture",
+    "layout": "picture",
     "audio": "picture",
     "matte": "picture",
     "skin": "picture",
@@ -81,6 +95,7 @@ LAYERS = {
     "moves": "picture",
     "camoverlay": "picture",
     "graphics": "picture",
+    "chapterstrip": "picture",
     "captions": "picture",
     "sfx": "picture",
     "render": "picture",
@@ -100,6 +115,7 @@ MODULES = {
     "picture": "picture",
     "broll": "broll",
     "cards": "cards",
+    "layout": "layout",
     "audio": "audio",
     "matte": "matte",
     "skin": "skin",
@@ -107,6 +123,7 @@ MODULES = {
     "moves": "moves",
     "camoverlay": "camoverlay",
     "graphics": "graphics",
+    "chapterstrip": "chapterstrip",
     "captions": "captions",
     "sfx": "sfx",
     "render": "render",
@@ -150,13 +167,25 @@ def mezzanine_path(ctx: "Ctx", k: int) -> Path:
 MEZZANINE_KEYS = ["stages.skip", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]
 
 
+# One lock for every read-modify-write of state.json: stages run at once (ADR 0020).
+STATE_LOCK = threading.RLock()
+_RUNNING = threading.local()  # .stage: the stage the calling thread runs (the access recorder in the tests reads it)
+SCHEDULE_FILE = "schedule.json"  # work/schedule.json: the live lanes of a run (rushes.schedule/1)
+
+
+def running_stage() -> str | None:
+    """The stage the calling thread is running, or None."""
+    return getattr(_RUNNING, "stage", None)
+
+
 # A stage input in the take folder: the edits file people and agents write (``inputs=[..., TAKE_EDITS]``). Every stage
 # that calls ``ctx.edits()`` declares it, so editing edits.json re-runs exactly those stages.
 TAKE_EDITS = "<take>/edits.json"
 # edits.json sections a stage reads through its own keyed copy, left out of the file's key for every other stage:
-# a camera-move veto (``moves``, the moves stage's work/edits_moves.json) or a B-roll veto (``broll``, the broll
-# stage's work/edits_broll.json) re-runs no stage that reads the rest
-EDITS_KEY_EXCLUDED = ("moves", "broll", "cards")
+# a camera-move veto (``moves``, the moves stage's work/edits_moves.json), a B-roll veto (``broll``, the broll
+# stage's work/edits_broll.json), a source-card veto (``cards``, work/edits_cards.json) or a layout veto or pin
+# (``layout``, work/edits_layout.json) re-runs no stage that reads the rest
+EDITS_KEY_EXCLUDED = ("moves", "broll", "cards", "layout")
 
 
 class StageFailed(RushesError):
@@ -182,12 +211,34 @@ class Stage:
     # the profile values as they enter the key, given the ones the stage reads: "auto" values resolved, so two settings
     # that resolve alike share a key (None: the values as they are)
     key_values: Callable[["Ctx", dict], dict] | None = None
+    # ADR 0020: the run-folder artefacts the stage reads (globs allowed; a function of the profile for edges a setting
+    # creates). None: the run-folder entries of a list ``inputs``. The stage graph is derived from these.
+    needs: Callable[[Profile], list[str]] | list[str] | None = None
+    writes: list[str] = field(default_factory=list)  # files and folders it may write besides ``outputs`` (globs)
+    share: bool = False  # its result depends only on the take and its key: kept in the take-level store (ADR 0020)
+    mem_gb: float = 1.0  # peak memory on this machine when it runs here without an engine (the scheduler's estimate)
+    uses_engine: Callable[["Ctx"], bool] | None = None  # whether this run's settings use ``engine`` (None: always)
     idle: Callable[["Ctx"], Any] | None = None  # called when the stage does not run (cache hit, stages.skip)
 
     def input_paths(self, ctx: "Ctx") -> list[Path]:
         if callable(self.inputs):
             return list(self.inputs(ctx))
         return [ctx.take / p.removeprefix("<take>/") if p.startswith("<take>/") else ctx.outdir / p for p in self.inputs]
+
+    def need_list(self, profile: Profile) -> list[str]:
+        """The declared needs for ``profile`` (run-folder relative globs)."""
+        if callable(self.needs):
+            return list(self.needs(profile))
+        if self.needs is not None:
+            return list(self.needs)
+        if callable(self.inputs):
+            return []
+        return [p for p in self.inputs if not p.startswith("<take>/")]
+
+    @property
+    def footprint(self) -> list[str]:
+        """Everything the stage may write: its outputs and its declared ``writes``."""
+        return [*self.outputs, *self.writes]
 
 
 REGISTRY: dict[str, Stage] = {}
@@ -202,6 +253,11 @@ def stage(
     tool: str | None = None,
     engine: str | None = None,
     key_values: Callable | None = None,
+    needs: Callable | list[str] | None = None,
+    writes: list[str] | None = None,
+    share: bool = False,
+    mem_gb: float = 1.0,
+    uses_engine: Callable | None = None,
     idle: Callable | None = None,
 ) -> Callable:
     def deco(fn: Callable) -> Callable:
@@ -219,7 +275,12 @@ def stage(
             tool,
             engine,
             key_values,
-            idle,
+            needs=needs,
+            writes=list(writes or []),
+            share=share,
+            mem_gb=mem_gb,
+            uses_engine=uses_engine,
+            idle=idle,
         )
         return fn
 
@@ -230,6 +291,15 @@ def load_stages() -> dict[str, Stage]:
     for m in MODULES.values():
         importlib.import_module(f"rushes.stages.{m}")
     return {n: REGISTRY[n] for n in STAGE_NAMES}
+
+
+def stage_graph(profile: Profile, stages: dict[str, Stage] | None = None) -> dict[str, set[str]]:
+    """``stage -> the stages it depends on``, derived from the declarations (ADR 0020): B depends on A when one of B's
+    needs matches a file in A's footprint."""
+    from .sched import derive_deps  # noqa: PLC0415
+
+    stages = stages or load_stages()
+    return derive_deps({n: st.need_list(profile) for n, st in stages.items()}, {n: st.footprint for n, st in stages.items()})
 
 
 @dataclass
@@ -243,13 +313,21 @@ class Ctx:
     stage: str | None = None  # the stage running now
     failed: str | None = None  # the stage that failed in this run (``run`` stops there)
     events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
-    model_notices: set[str] = field(default_factory=set)  # missing-model fixes already announced in this run
+    model_notices: set[str] = field(default_factory=set)  # this run's model notices and markers (cleared by _run)
     no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
+    apply_take_profile: bool = True  # historical consumers can use their recorded resolved profile without current edits
+    serial: bool = False  # ``rushes run --serial``: one stage at a time in STAGE_NAMES order (ADR 0020)
+    _shared: dict = field(default_factory=dict, repr=False)  # what every stage's view of the run shares (caps)
+    # called by the engine layer before an engine runs on a backend (``BoundEngine.attempt``): the runner re-admits the
+    # stage on that backend's lane when it is not the one it was placed on (a remote worker's fallback, ADR 0020)
+    on_backend: Callable[[Any, str], None] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Per-take profile values (edits.json ``profile``, written by ``rushes feedback apply`` or by hand) are
         layered over the profile here, so every command on this take (run, status, signoff, review-pack) sees the same
         values and the stage keys follow them through the normal cache."""
+        if not self.apply_take_profile:
+            return
         f = Path(self.take) / "edits.json"
         if f.exists():
             values = read_artifact(f, "edits").get("profile") or {}
@@ -289,11 +367,21 @@ class Ctx:
     @property
     def caps(self) -> dict:
         if self._caps is None:
-            from .hardware import detect  # noqa: PLC0415
+            with STATE_LOCK:  # detected once per run, shared by every stage's view
+                if "caps" not in self._shared:
+                    from .hardware import detect  # noqa: PLC0415
 
-            accel = self.p("hardware.accel", "auto")
-            self._caps = detect(probe_encoders=accel not in ("cpu",))
+                    # hardware.encode picks the encoder apart from hardware.accel (ADR 0020): probe unless it says cpu
+                    self._shared["caps"] = detect(probe_encoders=self.p("hardware.encode", "auto") != "cpu")
+            self._caps = self._shared["caps"]
         return self._caps
+
+    def for_stage(self, name: str) -> "Ctx":
+        """This run as stage ``name`` sees it: its own ``stage`` (overlay owner, engine records), everything else
+        shared (profile, in-memory state, events, caps)."""
+        c = copy.copy(self)
+        c.stage = name
+        return c
 
     def edits(self) -> dict:
         """Human/agent overrides in the take folder (edits.json, ``rushes.edits/2``: cut, keep, chapters, redact, overlays,
@@ -326,10 +414,15 @@ def stage_enabled(ctx: Ctx, st: Stage) -> bool:
     return ctx.p(f"{st.name}.enabled", True) is not False
 
 
+def engine_in_use(ctx: Ctx, st: Stage) -> bool:
+    """The stage has an engine family, is on, and this run's settings use the engine (transcribe: faster-whisper)."""
+    return bool(st.engine) and stage_enabled(ctx, st) and (st.uses_engine is None or bool(st.uses_engine(ctx)))
+
+
 def _engine_fp(ctx: Ctx, st: Stage) -> str | None:
     """The engine part of a stage key: None for a stage without an engine family, and for a disabled stage (it writes
     an empty record and runs no engine), so its key never selects an engine or asks a remote worker anything."""
-    if not st.engine or not stage_enabled(ctx, st):
+    if not engine_in_use(ctx, st):
         return None
     try:
         bound = ctx.engines.select(st.engine, probe=True)  # never waits for (or fails on) a busy remote worker
@@ -481,17 +574,40 @@ def _snapshot(ctx: Ctx) -> dict[str, list[int]]:
     return snap
 
 
-def _record_produced(ctx: Ctx, name: str, key: str, before: dict[str, list[int]]) -> None:
-    """Every file the stage wrote (new or changed since ``before``) is recorded as produced by it under ``key``."""
-    after = _snapshot(ctx)
-    st = load_state(ctx)
-    files = st.setdefault("files", {})
-    for rel, fid in after.items():
-        if before.get(rel) != fid:
-            files[rel] = {"stage": name, "key": key, "id": fid}
-    for rel in [r for r in files if r not in after]:
-        del files[rel]
-    write_artifact(state_path(ctx), "state", st)
+def footprint_globs(ctx: Ctx, st: Stage) -> list[str]:
+    """The stage's footprint as run-folder relative globs, with ``out/`` mapped to where this ctx writes it (a draft's
+    shared stages hold out/ files back in work/draft/held/)."""
+    try:
+        out_rel = ctx.out.relative_to(ctx.outdir).as_posix()
+    except ValueError:
+        out_rel = "out"
+    out_rel = "" if out_rel == "." else out_rel
+    res = []
+    for pat in st.footprint:
+        if pat.startswith("out/"):
+            res.append(f"{out_rel}/{pat[4:]}" if out_rel else pat[4:])
+        else:
+            res.append(pat)
+    return res
+
+
+def _record_produced(ctx: Ctx, name: str, key: str, before: dict[str, list[int]], st_: Stage | None = None) -> None:
+    """Every file the stage wrote (new or changed since ``before``) inside its declared footprint is recorded as
+    produced by it under ``key``. Sibling stages run at the same time (ADR 0020): a file outside the footprint is never
+    this stage's (a missing declaration costs a content key for its consumers, never a wrong one)."""
+    from .sched import matches  # noqa: PLC0415
+
+    globs = footprint_globs(ctx, st_) if st_ is not None else None
+    with STATE_LOCK:  # the snapshot too: one taken before a sibling recorded a new file would drop its record
+        after = _snapshot(ctx)
+        st = load_state(ctx)
+        files = st.setdefault("files", {})
+        for rel, fid in after.items():
+            if before.get(rel) != fid and (globs is None or any(matches(g, rel) for g in globs)):
+                files[rel] = {"stage": name, "key": key, "id": fid}
+        for rel in [r for r in files if r not in after]:
+            del files[rel]
+        write_artifact(state_path(ctx), "state", st)
 
 
 def state_path(ctx: Ctx) -> Path:
@@ -504,6 +620,7 @@ def load_state(ctx: Ctx) -> dict:
         "schema": STATE_SCHEMA,
         "take": str(ctx.take),
         "profile": ctx.profile.name,
+        "profile_values": ctx.profile.values,
         "created": now(),
         "stages": {},
         "history": [],
@@ -518,24 +635,46 @@ def load_state(ctx: Ctx) -> dict:
     if st.get("schema") not in (STATE_SCHEMA, 2):
         note = f"state schema {st.get('schema', 1)} -> {STATE_SCHEMA}: every stage re-runs"
         return {**fresh, "created": st.get("created", fresh["created"]), "history": st.get("history", []), "notes": [note]}
+    # A later showcase must use the effective values of this run, including --set and per-take edits. The profile name
+    # alone cannot reproduce a custom path or command-line override.
+    st["profile_values"] = ctx.profile.values
     return st
 
 
 def mark(ctx: Ctx, name: str, status: str, **info: Any) -> None:
-    st = load_state(ctx)
-    s = st["stages"].setdefault(name, {})
-    s.pop("planned_key", None)  # set again only by a run whose result is keyed by a fallback (run_stage)
-    s.update(status=status, at=now(), **info)
-    st["history"].append(
-        {"at": now(), "stage": name, "status": status, **{k: v for k, v in info.items() if k in ("note", "error")}}
-    )
-    st["history"] = st["history"][-500:]
-    st["schema"] = STATE_SCHEMA
-    write_artifact(state_path(ctx), "state", st)
+    with STATE_LOCK:
+        st = load_state(ctx)
+        s = st["stages"].setdefault(name, {})
+        s.pop("planned_key", None)  # set again only by a run whose result is keyed by a fallback (run_stage)
+        s.update(status=status, at=now(), **info)
+        st["history"].append(
+            {"at": now(), "stage": name, "status": status, **{k: v for k, v in info.items() if k in ("note", "error")}}
+        )
+        st["history"] = st["history"][-500:]
+        st["schema"] = STATE_SCHEMA
+        write_artifact(state_path(ctx), "state", st)
 
 
-def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
-    ctx.events.stage_start(st.name, LAYERS.get(st.name))  # every return below emits the terminal event (or run aborts it)
+def add_note(ctx: Ctx, note: str) -> None:
+    """Append a line to state.json ``notes`` (under the state lock)."""
+    with STATE_LOCK:
+        cur = load_state(ctx)
+        cur["notes"].append(note)
+        write_artifact(state_path(ctx), "state", cur)
+
+
+def run_stage(ctx: Ctx, st: Stage, force: bool = False, lane: str | None = None) -> bool:
+    prev_running = running_stage()
+    _RUNNING.stage = st.name
+    try:
+        return _run_stage(ctx, st, force, lane)
+    finally:
+        _RUNNING.stage = prev_running
+
+
+def _run_stage(ctx: Ctx, st: Stage, force: bool, lane: str | None) -> bool:
+    # every return below emits the terminal event (or run aborts it)
+    ctx.events.stage_start(st.name, LAYERS.get(st.name), lane=lane)
     skip = ctx.p("stages.skip") or []
     if st.name in skip:
         overlays.clear(ctx, st.name)  # a skipped stage shows no overlay
@@ -557,15 +696,15 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         bad = [r for o in st.outputs if (r := stale_reason(ctx.outdir / o))]
         if bad:  # a corrupt or invalid artifact is a cache miss, not a failure
             have_outputs = False
-            cur = load_state(ctx)
-            cur["notes"].append(f"{st.name}: re-running, output unusable ({bad[0]})")
-            write_artifact(state_path(ctx), "state", cur)
+            add_note(ctx, f"{st.name}: re-running, output unusable ({bad[0]})")
             log(f"{st.name}: output unusable ({bad[0]}); re-running")
     if not force and prev.get("status") == "done" and prev.get("key") == key and have_outputs:
         log(f"{st.name}: cached")
         if st.idle:
             st.idle(ctx)
         ctx.events.done("hit")
+        return True
+    if st.share and not force and _from_store(ctx, st, key):
         return True
     if st.name == "render" and not _signoff_gate(ctx):
         return False
@@ -594,6 +733,9 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     finally:
         ctx.stage = None
     secs = round(time.time() - t, 1)
+    if cancelled(ctx):  # the run was interrupted while this stage worked: nothing of it is kept or announced
+        mark(ctx, st.name, "failed", key=None, secs=secs, error="interrupted", kind="interrupted")
+        return False
     info = {**ctx.state["stages"].get(st.name, {}), **info}  # engine, backend, fallbacks recorded by ctx.engines
     if ok:
         # post-run key: a stage may rewrite an input (scan -> edl)
@@ -603,7 +745,11 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
             info = {**info, "planned_key": key}
             key = cache_key(ctx, st, ran)
         mark(ctx, st.name, "done", key=key, secs=secs, inputs=_run_inputs(ctx, st), **info)
-        _record_produced(ctx, st.name, key, before)
+        _record_produced(ctx, st.name, key, before, st)
+        if st.share:
+            from . import stage_store  # noqa: PLC0415
+
+            stage_store.save(ctx, st.name, key, _produced_by(ctx, st.name, key), info)
         log(f"{st.name}: done in {secs}s")
         ctx.events.done("miss")
     else:
@@ -611,6 +757,29 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         log(f"{st.name}: FAILED in {secs}s: {err}")
         ctx.events.error(info.get("kind") or "stage_failed", err or "", info.get("fix") or "")
     return ok
+
+
+def _produced_by(ctx: Ctx, name: str, key: str) -> list[str]:
+    files = load_state(ctx).get("files") or {}
+    return sorted(r for r, rec in files.items() if rec.get("stage") == name and rec.get("key") == key)
+
+
+def _from_store(ctx: Ctx, st: Stage, key: str) -> bool:
+    """A cache miss in this run folder that another profile of the take already made (the take-level store, ADR
+    0020): copy it in, record it as this stage's under ``key``, report a cache hit."""
+    from . import stage_store  # noqa: PLC0415
+
+    before = _snapshot(ctx)
+    rec = stage_store.restore(ctx, st.name, key)
+    if rec is None:
+        return False
+    if any(stale_reason(ctx.outdir / o) for o in st.outputs) or not all((ctx.outdir / o).exists() for o in st.outputs):
+        return False
+    mark(ctx, st.name, "done", key=key, secs=0.0, inputs=_run_inputs(ctx, st), note="take store", **rec)
+    _record_produced(ctx, st.name, key, before, st)
+    log(f"{st.name}: from the take store (another profile of this take made it with the same key)")
+    ctx.events.done("hit", note="take store")
+    return True
 
 
 def _signoff_gate(ctx: Ctx) -> bool:
@@ -628,9 +797,7 @@ def _signoff_gate(ctx: Ctx) -> bool:
             if bad
             else "all three signed, the gate would not have held it"
         )
-        st = load_state(ctx)
-        st["notes"].append(f"{now()} render: started with --no-signoff; {said}")
-        write_artifact(state_path(ctx), "state", st)
+        add_note(ctx, f"{now()} render: started with --no-signoff; {said}")
         log(f"render: --no-signoff; {said}")
         return True
     err = signoff.gate(ctx)
@@ -650,29 +817,262 @@ def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool
         ctx.events.refused(ctx.outdir, names, e, take=str(ctx.take), profile=ctx.profile.name)
         raise
     try:
-        from .draft_held import promote_held  # noqa: PLC0415 - out/ files a draft held back (v0.3 R1)
+        # the take's edits.json, shared with every profile: no feedback apply rewrites it while this run reads it
+        with _edits_lock(ctx):
+            from .draft_held import promote_held  # noqa: PLC0415 - out/ files a draft held back (v0.3 R1)
 
-        promote_held(ctx)
-        return _run(ctx, start, stop, force, only)
+            promote_held(ctx)
+            return _run(ctx, start, stop, force, only)
     finally:
+        _release_when_done(lock, stragglers(ctx))
+
+
+@contextmanager
+def run_lock(outdir: Path, *ctxs: Ctx) -> Iterator[RunLock]:
+    """Hold ``outdir``'s run lock around ``_run`` calls on ``ctxs`` (``rushes draft``): released at the end, or, when
+    an interrupted ``_run`` left stage threads behind, only once they have ended (``_release_when_done``)."""
+    lock = RunLock(outdir)
+    lock.__enter__()
+    try:
+        yield lock
+    finally:
+        _release_when_done(lock, [t for c in ctxs for t in stragglers(c)])
+
+
+def stragglers(ctx: Ctx) -> list:
+    """Stage threads an interrupted ``_run`` on ``ctx`` could not join in time."""
+    return list(ctx._shared.get("stragglers") or [])
+
+
+def _release_when_done(lock: RunLock, threads: list) -> None:
+    """Release the run lock now, or, when an interrupted run left stage threads that did not end in time (a long C
+    call: ONNX, OpenCV), from a reaper once they have: no second run may start in the folder while they can still write
+    there. The reaper is not a daemon thread, so the process waits for it on exit; a second Ctrl-C ends the process,
+    and its threads and lock with it."""
+    alive = [t for t in threads if t.is_alive()]
+    if not alive:
         lock.__exit__(None, None, None)
+        return
+    log(f"run: waiting for {', '.join(t.name for t in alive)} to end before the run folder is free (Ctrl-C again to quit now)")
+
+    def reap() -> None:
+        for t in alive:
+            t.join()
+        lock.__exit__(None, None, None)
+
+    threading.Thread(target=reap, name="rushes-run-reaper", daemon=False).start()
+
+
+def schedule_mode(ctx: Ctx) -> str:
+    """``serial`` (``--serial``, ``hardware.schedule = "serial"``, ``RUSHES_SERIAL=1``) or ``dag`` (ADR 0020)."""
+    if ctx.serial or os.environ.get("RUSHES_SERIAL") == "1" or ctx.p("hardware.schedule", "dag") == "serial":
+        return "serial"
+    return "dag"
+
+
+def run_graph(ctx: Ctx, stages: dict[str, Stage], names: list[str]) -> dict[str, set[str]]:
+    """The derived graph restricted to this run's stages (a dependency outside the run counts as finished)."""
+    from .sched import restrict  # noqa: PLC0415
+
+    return restrict(stage_graph(ctx.profile, stages), names)
+
+
+def cpu_slots(ctx: Ctx) -> int:
+    """``hardware.parallel``: stages at once on this machine's CPU lane; 0 = a quarter of the cores, 1 to 4."""
+    n = int(ctx.p("hardware.parallel", 0) or 0)
+    return n if n > 0 else max(1, min(4, (os.cpu_count() or 1) // 4))
+
+
+def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
+    """The lane a stage runs on and the memory it claims here (ADR 0020). An engine stage goes where its engine
+    selection (the one its cache key uses) puts it; render and shorts where their encoder is; the rest on the CPU."""
+    from .sched import Placement  # noqa: PLC0415
+
+    if st.name in (ctx.p("stages.skip") or []) or not stage_enabled(ctx, st):
+        return Placement("cpu", 0.0, free=True)
+    if engine_in_use(ctx, st):
+        try:
+            bound = ctx.engines.select(st.engine, probe=True)
+        except RushesError:
+            return Placement("cpu", st.mem_gb)
+        # a busy or unreachable worker hands the stage to a local backend (or another local engine) at run time: the
+        # engine layer reports the backend it is about to use (ctx.on_backend) and the runner re-admits the stage there
+        return backend_placement(ctx, bound, bound.backend)
+    if st.name in ("render", "shorts"):
+        from .hardware import delivery_encoder  # noqa: PLC0415
+
+        try:
+            codec = str(ctx.p("hardware.codec", "h264"))
+            accel, _ = delivery_encoder(encode_choice(ctx), str(ctx.p("hardware.accel", "auto")), codec, ctx.caps)
+        except Exception:  # noqa: BLE001 - placement never fails a run
+            accel = "cpu"
+        return Placement("cpu" if accel == "cpu" else f"gpu:{accel}", st.mem_gb)
+    return Placement("cpu", st.mem_gb)
+
+
+def backend_placement(ctx: Ctx, bound: Any, backend: str):  # noqa: ANN201 - rushes.sched.Placement
+    """The lane and the local memory claim of ``bound`` (a BoundEngine) running on ``backend``: a remote worker's lane
+    claims almost nothing here; a local backend the engine's own peak (``mem_gb``). An engine runs in one process (its
+    threads share the model), so the claim is never multiplied by a worker count: ``workers_for`` is only the doctor's
+    estimate, and claiming ``mem_gb`` times it took the whole budget and held every other CPU stage back."""
+    from .engines.ports import device_label  # noqa: PLC0415
+    from .sched import Placement  # noqa: PLC0415
+
+    if backend.startswith("remote:"):
+        return Placement(device_label(bound.engine, backend), 0.25)
+    mem = float(bound.manifest.mem_gb)
+    return Placement("cpu" if backend == "cpu" else f"gpu:{backend}", mem)
+
+
+def cancel_run(ctx: Ctx) -> None:
+    """Mark the run (every stage's view of it) cancelled: a stage that returns afterwards records "interrupted"."""
+    ctx._shared["cancelled"] = True
+
+
+def cancelled(ctx: Ctx) -> bool:
+    return bool(ctx._shared.get("cancelled"))
+
+
+def stop_threads(ex: Any, children: Any, timeout: float = 30.0) -> list[str]:
+    """After an interruption reached the main thread: refuse new processes from the run's threads, kill the ones they
+    started (ffmpeg, plugins and their groups), and join every stage and placement thread, so nothing of this run is
+    still going when the run lock is released. The threads still alive after ``timeout`` (the run lock waits for them).
+
+    Only this run's processes go (its ``Children``, plugins included: they start from its stage threads); the
+    process-wide plugin registry (``subprocess_adapter.kill_live``) is for the signal handler about to end the process,
+    never for one run among several in one interpreter (``rushes serve``)."""
+    children.cancel()
+    return ex.stop(timeout)
+
+
+def encode_choice(ctx: Ctx) -> str:
+    """``hardware.encode`` (the delivery encoder, ADR 0020 / finding 23): ``auto`` is the best working local one."""
+    return str(ctx.p("hardware.encode", "auto") or "auto")
+
+
+class Schedule:
+    """work/schedule.json (``rushes.schedule/1``): per stage its lane, state, what it waits on, start and end."""
+
+    def __init__(self, ctx: Ctx, names: list[str], deps: dict[str, set[str]], mode: str):
+        self.ctx = ctx
+        self.doc = {
+            "schema": "rushes.schedule/1",
+            "mode": mode,
+            "deps": {n: sorted(deps.get(n, ())) for n in names},
+            "stages": {n: {"state": "pending", "lane": None, "waits_on": [], "start": None, "end": None} for n in names},
+        }
+        self.lock = threading.Lock()
+        self.write()
+
+    def update(self, name: str, state: str, pl: Any, waits: list[str]) -> None:
+        with self.lock:
+            rec = self.doc["stages"][name]
+            rec["state"] = state
+            rec["waits_on"] = list(waits) if state == "waiting" else []
+            if pl is not None:
+                rec["lane"] = pl.lane
+            if state == "running":
+                rec["start"] = round(time.time(), 3)
+            elif state in ("done", "failed", "cancelled"):
+                rec["end"] = round(time.time(), 3)
+            self.write()
+        if state == "waiting":
+            self.ctx.events.waiting(name, list(waits), lane=pl.lane if pl is not None else None)
+
+    def write(self) -> None:
+        from .cache import atomic_write  # noqa: PLC0415
+
+        try:
+            with atomic_write(self.ctx.w(SCHEDULE_FILE)) as tmp:
+                tmp.write_text(json.dumps(self.doc, indent=1))
+        except OSError as e:  # the schedule is for people and the GUI: never fail a run over it
+            log(f"schedule: cannot write work/{SCHEDULE_FILE} ({e})")
+
+
+def load_schedule(outdir: Path) -> dict:
+    """The last run's work/schedule.json, or {}."""
+    try:
+        return json.loads((Path(outdir) / "work" / SCHEDULE_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _missing_inputs(ctx: Ctx, stages: dict[str, Stage], name: str, waiting_for: set[str]) -> list[str]:
+    """What ``name`` waits for: the files its needs share with the unfinished stages it depends on."""
+    from .sched import overlap  # noqa: PLC0415
+
+    needs = stages[name].need_list(ctx.profile)
+    out = [n for n in needs if any(overlap(n, m) for d in waiting_for for m in stages[d].footprint)]
+    return out or sorted(waiting_for)
+
+
+def _edits_lock(ctx: Ctx) -> contextlib.AbstractContextManager:
+    """``EditsLock`` shared on the take folder (none when the take is not a folder)."""
+    from .cache import EditsLock  # noqa: PLC0415
+
+    return EditsLock(ctx.take, shared=True) if Path(ctx.take).is_dir() else contextlib.nullcontext()
 
 
 def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[str] | None) -> bool:
+    from .hardware import max_memory_gb  # noqa: PLC0415
+    from .sched import Executor, lane_kind  # noqa: PLC0415
+
     stages = load_stages()
     names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]) : STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
+    mode = schedule_mode(ctx)
+    deps = run_graph(ctx, stages, names)
     ctx.failed = None
-    ctx.events.start_run(ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name)
+    ctx.model_notices.clear()  # run-scoped: notices told, failed auto-fetches, what transcribe's aligner found
+    ctx._shared.pop("cancelled", None)  # a Ctx reused for another run (serve) starts uncancelled
+    ctx._shared.pop("stragglers", None)
+    ctx.events.start_run(
+        ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name, mode=mode, deps={n: sorted(deps[n]) for n in names}
+    )
+    sched = Schedule(ctx, names, deps, mode)
     ok = False
-    try:
-        for n in names:
+
+    def one(n: str, pl: Any) -> bool:
+        sctx = ctx if mode == "serial" else ctx.for_stage(n)
+        if mode == "serial":
             ctx.failed = n
-            if not run_stage(ctx, stages[n], force=force and (not only or n in only)):
-                return False
-        ctx.failed = None
-        ok = True
-        return True
-    except BaseException as e:  # the open stage gets its error event; the exception goes on to the CLI
+        sctx.on_backend = lambda bound, b: ex.relane(n, backend_placement(ctx, bound, b))
+        try:
+            return run_stage(sctx, stages[n], force=force and (not only or n in only), lane=pl.lane)
+        finally:
+            sctx.on_backend = None
+
+    slots = cpu_slots(ctx)
+    children = procs.Children()  # what the stage and placement threads start (an interruption stops them)
+    ex = Executor(
+        names,
+        deps,
+        lambda n: placement(ctx, stages[n]),
+        one,
+        slots=lambda lane: slots if lane_kind(lane) == "cpu" else 1,
+        budget_gb=max_memory_gb(ctx.p("hardware.max_memory_gb", 0)),
+        serial=mode == "serial",
+        on_state=sched.update,
+        missing=lambda n, w: _missing_inputs(ctx, stages, n, w),
+        thread_init=children.bind,
+    )
+    try:
+        out = ex.run()
+        ctx.failed = out.failed
+        ok = out.ok
+        return ok
+    except BaseException as e:  # the open stages get their error events; the exception goes on to the CLI
+        if mode == "dag":
+            # the stage and placement threads never see the interruption (it reaches the main thread only): cancel,
+            # kill what they started and join them before the run lock is released (a second run cannot race them)
+            running = list(ex.running())
+            cancel_run(ctx)
+            alive = stop_threads(ex, children)
+            ctx._shared["stragglers"] = alive  # run() holds the lock until they end
+            ctx.failed = ctx.failed or ex.failed or (running[0] if running else None)
+            done_now = {k for k, r in load_state(ctx)["stages"].items() if r.get("status") == "done"}
+            for n in [r for r in running if r not in done_now]:  # never leave "running" behind
+                mark(ctx, n, "failed", key=None, error="interrupted" if isinstance(e, KeyboardInterrupt) else str(e)[:2000],
+                     kind="interrupted" if isinstance(e, KeyboardInterrupt) else "internal")  # fmt: skip
         ctx.events.abort(e)
         raise
     finally:

@@ -149,6 +149,32 @@ def test_no_change_outside_mask():
     assert np.array_equal(out[zero], img[zero])
 
 
+def test_capped_work_resolution_matches_full_resolution_retouch():
+    """Skin/5 changes only the smooth correction field; on a large face it stays within one stored 8-bit level."""
+    from rushes.picture.skin import retouch_layer, retouch_layer_reference
+
+    height, width, face_w = 640, 960, 600.0
+    yy, xx = np.ogrid[:height, :width]
+    rng = np.random.default_rng(17)
+    frame = np.empty((height, width, 3), np.float32)
+    frame[..., 0] = 120 + 25 * xx / width + 8 * yy / height
+    frame[..., 1] = 92 + 18 * xx / width
+    frame[..., 2] = 78 + 10 * yy / height
+    frame += rng.normal(0, 4, frame.shape).astype(np.float32)
+    stored = np.clip(np.rint(frame), 0, 255).astype(np.uint8)
+    mask = np.clip(
+        1 - ((xx - width / 2) / (face_w * 0.52)) ** 2 - ((yy - height / 2) / (face_w * 0.62)) ** 2,
+        0,
+        1,
+    ).astype(np.float32)
+    mask = np.dstack([mask, mask])
+    reference = retouch_layer_reference(stored, mask, face_w, 0.5, 0.7)[0]
+    current = retouch_layer(stored, mask, face_w, 0.5, 0.7)[0]
+    delta = np.abs(reference.astype(np.int16) - current.astype(np.int16))
+    assert delta.max() <= 1
+    assert np.percentile(delta, 99.9) == 0
+
+
 def test_protect_beard_keeps_the_lower_face_out_of_tone_evening():
     img = _face()
     lm = _landmarks()
@@ -497,6 +523,26 @@ def test_piece_pixels_do_not_depend_on_earlier_pieces(ctx_factory, tmp_path, mon
     assert run_stage(ctx, load_stages()["skin"])
     alone = _yuv(ctx.w("skin") / "0000.mkv", 0, 9)
     assert np.array_equal(after, alone)
+
+
+@ffmpeg_only
+def test_pooled_skin_stage_is_bit_identical_to_one_worker(ctx_factory, tmp_path, fake_models, monkeypatch):
+    """The frame pool changes scheduling only: ordered carry, splice and encode preserve every stored sample."""
+    import shutil
+
+    main = _face_clip(tmp_path / "take.mkv", 12)
+    monkeypatch.setenv("RUSHES_FRAME_THREADS", "1")
+    ctx, _ = _ctx(ctx_factory, main, 0.4, [(0.0, 0.4)])
+    assert run_stage(ctx, load_stages()["skin"])
+    serial = _yuv(ctx.w("skin") / "0000.mkv", 0, 12)
+
+    shutil.rmtree(ctx.outdir)
+    monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "pooled-cache"))
+    monkeypatch.setenv("RUSHES_FRAME_THREADS", "4")
+    ctx, _ = _ctx(ctx_factory, main, 0.4, [(0.0, 0.4)])
+    assert run_stage(ctx, load_stages()["skin"])
+    pooled = _yuv(ctx.w("skin") / "0000.mkv", 0, 12)
+    assert np.array_equal(pooled, serial)
 
 
 @ffmpeg_only

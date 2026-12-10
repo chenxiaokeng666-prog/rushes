@@ -24,7 +24,7 @@ from .conftest import has_ffmpeg
 ffmpeg_only = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 GOLDEN = Path(__file__).parent / "golden"
 FPS = 30.0
-KINDS = ("lower-third", "link-card", "chapter-card", "end-card", "source-card")
+KINDS = ("lower-third", "link-card", "chapter-card", "end-card", "source-card", "subscribe")
 
 
 @pytest.fixture
@@ -168,6 +168,184 @@ def test_link_mention_that_cannot_show_does_not_use_up_the_link(ctx_factory, mon
     assert got == [30.3]  # neither marked shown nor counted for min_gap by the skipped mention
 
 
+def test_subscribe_uses_first_salient_sentence_end_after_twenty_percent(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    sents = [
+        {"id": 0, "t0": 17.0, "t1": 19.0, "text": "Setup."},
+        {"id": 1, "t0": 22.0, "t1": 24.0, "text": "Useful, but not the key point."},
+        {"id": 2, "t0": 27.0, "t1": 29.0, "text": "The first key point."},
+        {"id": 3, "t0": 34.0, "t1": 36.0, "text": "A later key point."},
+    ]
+    ctx = _ctx(ctx_factory, sentences=sents, runtime=100.0, **{"graphics.subscribe": True})
+    ctx.w("salience.json").write_text(
+        json.dumps({"sentences": [{"sid": 1, "score": 0.69}, {"sid": 2, "score": 0.8}, {"sid": 3, "score": 0.95}]})
+    )
+    got = [c for c in cues(ctx) if c["kind"] == "subscribe"]
+    assert len(got) == 1
+    assert got[0]["out0"] == pytest.approx(29.0)
+    assert got[0]["out1"] == pytest.approx(32.0)
+    assert got[0]["anchor"] == {"sid": 2}
+    assert "salience 0.80" in got[0]["why"]
+
+
+def test_subscribe_without_salience_snaps_thirty_percent_to_sentence_end(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    sents = [
+        {"id": 0, "t0": 22.0, "t1": 27.0, "text": "Before the target."},
+        {"id": 1, "t0": 28.0, "t1": 31.0, "text": "Nearest the target."},
+        {"id": 2, "t0": 38.0, "t1": 40.0, "text": "Later."},
+    ]
+    ctx = _ctx(ctx_factory, sentences=sents, runtime=100.0, **{"graphics.subscribe": True})
+    (cue,) = [c for c in cues(ctx) if c["kind"] == "subscribe"]
+    assert cue["out0"] == pytest.approx(31.0)
+    assert cue["anchor"] == {"sid": 1}
+    assert "30%" in cue["why"]
+
+
+def test_subscribe_ignores_cut_sentences(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    sents = [
+        {"id": 0, "t0": 27.0, "t1": 30.0, "text": "This sentence is cut."},
+        {"id": 1, "t0": 37.0, "t1": 40.0, "text": "This sentence is kept."},
+    ]
+    ctx = _ctx(ctx_factory, sentences=sents, runtime=100.0, **{"graphics.subscribe": True})
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    edl["cut_sentences"] = [0]
+    edl["kept_sentences"] = [1]
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+
+    (cue,) = [c for c in cues(ctx) if c["kind"] == "subscribe"]
+    assert cue["out0"] == pytest.approx(40.0)
+    assert cue["anchor"] == {"sid": 1}
+
+
+def test_subscribe_requires_pause_after_sentence_end(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    sents = [
+        {"id": 0, "t0": 27.0, "t1": 30.0, "text": "A sentence boundary without a pause."},
+        {"id": 1, "t0": 30.05, "t1": 34.0, "text": "Speech continues immediately."},
+        {"id": 2, "t0": 38.0, "t1": 40.0, "text": "Then there is a pause."},
+    ]
+    words = [
+        {"w": "boundary", "t0": 29.7, "t1": 30.0},
+        {"w": "speech", "t0": 30.05, "t1": 30.3},
+        {"w": "immediately", "t0": 33.7, "t1": 34.0},
+        {"w": "pause", "t0": 39.7, "t1": 40.0},
+    ]
+    ctx = _ctx(ctx_factory, words=words, sentences=sents, runtime=100.0, **{"graphics.subscribe": True})
+
+    (cue,) = [c for c in cues(ctx) if c["kind"] == "subscribe"]
+    assert cue["out0"] == pytest.approx(34.0)
+    assert cue["anchor"] == {"sid": 1}
+
+
+def test_subscribe_moves_past_broll_and_other_graphics(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    sents = [
+        {"id": 0, "t0": 26.0, "t1": 30.0, "text": "Target under B-roll."},
+        {"id": 1, "t0": 32.0, "t1": 35.0, "text": "Target under a chapter card."},
+        {"id": 2, "t0": 39.0, "t1": 42.0, "text": "First clear sentence."},
+    ]
+    ctx = _ctx(
+        ctx_factory,
+        sentences=sents,
+        chapters=[{"t": 0.0, "title": "Opening"}, {"t": 35.0, "title": "Next"}],
+        runtime=100.0,
+        **{"graphics.subscribe": True, "graphics.chapter_cards": True},
+    )
+    span = {
+        "id": "broll:0123456789",
+        "key": ["insert", 28000],
+        "insert": "insert",
+        "phrase": "target",
+        "src": 28.0,
+        "f0": 840,
+        "f1": 990,
+        "out0": 28.0,
+        "out1": 33.0,
+        "layout": "screen",
+        "playback": "restart",
+        "overrun": "hold",
+        "reason": "test span",
+    }
+    write_artifact(ctx.w("broll.json"), "broll", {"spans": [span], "dropped": []})
+    (cue,) = [c for c in cues(ctx) if c["kind"] == "subscribe"]
+    assert cue["out0"] == pytest.approx(42.0)
+    assert cue["anchor"] == {"sid": 0}  # decision id stays tied to the value point when collision avoidance moves it
+    assert "clear" in cue["why"]
+
+
+def test_subscribe_short_video_is_skipped_with_reason(ctx_factory):
+    from rushes.stages.graphics import _cues
+
+    sents = [{"id": 0, "t0": 17.0, "t1": 20.0, "text": "A point."}]
+    ctx = _ctx(ctx_factory, sentences=sents, runtime=32.0, **{"graphics.subscribe": True})
+    todo, skipped = _cues(ctx)
+    assert not [c for c in todo if c["kind"] == "subscribe"]
+    (reason,) = [s["reason"] for s in skipped if s["kind"] == "subscribe"]
+    assert "first and last 15 s" in reason
+
+
+def test_subscribe_feedback_time_override_moves_same_anchor(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    sents = [
+        {"id": 0, "t0": 26.0, "t1": 30.0, "text": "The value point."},
+        {"id": 1, "t0": 44.0, "t1": 47.0, "text": "Later."},
+    ]
+    ctx = _ctx(ctx_factory, sentences=sents, runtime=100.0, **{"graphics.subscribe": True})
+    (ctx.take / "edits.json").write_text(
+        json.dumps({"schema": "rushes.edits/2", "graphics": [{"kind": "subscribe", "sid": 0, "time": 42.5}]})
+    )
+    (cue,) = [c for c in cues(ctx) if c["kind"] == "subscribe"]
+    assert cue["out0"] == pytest.approx(42.5)
+    assert cue["anchor"] == {"sid": 0}
+
+
+def test_subscribe_edits_overlay_suppresses_automatic_cue(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    sents = [
+        {"id": 0, "t0": 18.0, "t1": 22.0, "text": "An explicit subscribe point."},
+        {"id": 1, "t0": 27.0, "t1": 30.0, "text": "The automatic target."},
+        {"id": 2, "t0": 38.0, "t1": 40.0, "text": "A later point."},
+    ]
+    ctx = _ctx(ctx_factory, sentences=sents, runtime=100.0, **{"graphics.subscribe": True})
+    (ctx.take / "edits.json").write_text(
+        json.dumps(
+            {
+                "schema": "rushes.edits/2",
+                "overlays": [{"sid": 0, "kind": "subscribe", "params": {}}],
+            }
+        )
+    )
+
+    got = [c for c in cues(ctx) if c["kind"] == "subscribe"]
+    assert len(got) == 1
+    assert got[0]["anchor"] == {"sid": 0, "k": 0}
+
+
+@ffmpeg_only
+def test_subscribe_template_renders_and_registers_for_caption_avoidance(ctx_factory, fake_graphics):
+    sents = [
+        {"id": 0, "t0": 15.5, "t1": 18.0, "text": "The first useful point."},
+        {"id": 1, "t0": 25.0, "t1": 27.0, "text": "More detail."},
+    ]
+    ctx = _ctx(ctx_factory, sentences=sents, runtime=60.0, **{"graphics.subscribe": True})
+    assert run_stage(ctx, load_stages()["graphics"])
+    doc = read_artifact(ctx.w("graphics.json"), "graphics")
+    (cue,) = doc["cues"]
+    assert cue["kind"] == "subscribe" and cue["template"] == "subscribe/clean"
+    assert cue["frames"] == round(3.0 * FPS) and cue["reason"]
+    (overlay,) = [o for o in overlays.load(ctx) if o["owner"] == "graphics"]
+    assert overlay["id"] == cue["id"] and overlay["out0"] == cue["out0"] and overlay["out1"] == cue["out1"]
+
+
 def test_graphic_avoids_face_and_camoverlay(ctx_factory, fake_graphics):
     from rushes.stages.graphics import place
 
@@ -217,6 +395,17 @@ def test_graphics_stage_sits_before_captions_and_is_off_by_default(ctx_factory):
     doc = read_artifact(ctx.w("graphics.json"), "graphics")
     assert doc["cues"] == [] and "graphics.enabled" in doc["reason"]
     assert overlays.load(ctx) == []  # the stage owns its file: cleared at start
+
+
+def test_graphics_ignores_corrupt_later_overlay_manifest(ctx_factory):
+    from rushes.stages.graphics import _overlay_boxes
+
+    ctx = _ctx(ctx_factory, **{"chapters.strip": True})
+    manifest = ctx.w("overlays") / "chapterstrip.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("{not valid json")
+
+    assert _overlay_boxes(ctx, 0.0, 10.0) == []
 
 
 # ------------------------------------------------------------------------------------------------- engines

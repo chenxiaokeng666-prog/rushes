@@ -251,6 +251,18 @@ def test_graphic_override_by_anchor():
     assert r3["applied"] == [] and r3["for_agent"]["unmapped"][0]["id"] == link["id"]
 
 
+def test_graphic_feedback_can_move_its_time():
+    p, ga = _fixed()
+    graphic = p["graphics"][0]
+    r = fb.apply(
+        p,
+        _doc({"id": graphic["id"], "action": "change", "time": 42.5}),
+        {},
+        graphics_anchors=ga,
+    )
+    assert {"kind": graphic["kind"], **ga[graphic["ref"]], "time": 42.5} in r["edits"]["graphics"]
+
+
 def test_overlay_maps_to_profile():
     p, ga = _fixed()
     o = p["overlays"][0]
@@ -755,3 +767,14 @@ def test_contract_help_says_conflicts_exit_zero():
     from rushes.contract import contract
 
     assert "data.conflicts" in contract(build_parser())["commands"]["feedback"]["help"]
+
+
+def test_feedback_file_takes_broll_and_layout_ids(tmp_path):
+    import json
+
+    from rushes import feedback as FB
+
+    fb = {"schema": "rushes.feedback/1", "decisions": [{"id": "broll:0123456789", "action": "reject"}]}
+    fb["decisions"].append({"id": "layout:abcdef0123", "action": "change", "move": {"out0": 1.0, "out1": 4.0}})
+    (tmp_path / "feedback.json").write_text(json.dumps(fb))
+    assert [d["id"] for d in FB.load(tmp_path)["decisions"]] == ["broll:0123456789", "layout:abcdef0123"]

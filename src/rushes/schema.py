@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .hardware import ACCELS
+from .hardware import ACCELS, ENCODES
 
 if TYPE_CHECKING:
     from .engines import Port
@@ -27,6 +27,13 @@ SPEC: dict[str, dict[str, tuple]] = {
     },
     "hardware": {
         "accel": (S, "Compute backend: auto picks the fastest working one per stage and falls back to CPU.", {"enum": ACCELS}),
+        "encode": (
+            S,
+            "Delivery encoder, apart from hardware.accel (which places models): auto = the best working encoder on this "
+            "machine (an encoder-only accel such as vaapi first), whatever hardware.accel says; cpu = libx264/libx265/"
+            "SVT-AV1; a named one falls back to the CPU when its probe fails.",
+            {"enum": ENCODES},
+        ),
         "codec": (S, "Delivery video codec for the master.", {"enum": ["h264", "hevc", "av1"]}),
         "quality": (
             I,
@@ -36,6 +43,19 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_memory_gb": (
             F,
             "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower).",
+            {"minimum": 0},
+        ),
+        "schedule": (
+            S,
+            "How a run orders its stages (ADR 0020): dag = each stage starts as soon as its inputs exist, independent "
+            "stages run at once; serial = one at a time in the listed order (debugging). rushes run --serial and "
+            "RUSHES_SERIAL=1 also force serial.",
+            {"enum": ["dag", "serial"]},
+        ),
+        "parallel": (
+            I,
+            "Stages that may run at once on this machine's CPU (a local GPU and each remote worker run one at a time; "
+            "hardware.max_memory_gb bounds the sum). 0 = auto: a quarter of the cores, 1 to 4.",
             {"minimum": 0},
         ),
         "remote": (
@@ -99,6 +119,12 @@ SPEC: dict[str, dict[str, tuple]] = {
             {},
         ),
         "cam": (S, "Glob for a separate camera file (picture-in-picture layouts); empty = none.", {}),
+        "cam_as_main_when_alone": (
+            B,
+            "Use a file matched by ingest.cam as the main video when it is the take's only non-B-roll video. "
+            "Off by default so profiles that require gameplay or screen footage still fail when only a camera file exists.",
+            {},
+        ),
         "audio": (S, "Glob for a separate audio recorder file to use as the master audio; empty = the main file's audio.", {}),
         "audio_track": (
             [I, S],
@@ -176,7 +202,26 @@ SPEC: dict[str, dict[str, tuple]] = {
         "chapter_every": (F, "Rule-based chapters: target spacing in seconds of output time.", {"minimum": 10}),
         "chapter_min_gap": (F, "Minimum seconds between chapters (YouTube needs 10).", {"minimum": 0}),
         "min_chapters": (I, "Fewer chapters than this means none are published (YouTube needs 3).", {"minimum": 0}),
-        "llm": (B, "Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps).", {}),
+        "llm": (
+            B,
+            "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose "
+            "chapters and the topic line; it picks sentence ids, code supplies timestamps and validates every title. "
+            "No tier or no valid proposal: the rules result.",
+            {},
+        ),
+    },
+    "chapters": {
+        "strip": (B, "Show the current chapter as a small, always-on corner label after the opening hook.", {}),
+        "strip_corner": (
+            S,
+            "Corner for the chapter strip.",
+            {"enum": ["top-left", "top-right", "bottom-left", "bottom-right"]},
+        ),
+        "strip_style": (
+            S,
+            "Chapter strip appearance: a translucent pill or plain text with a soft shadow.",
+            {"enum": ["pill", "plain"]},
+        ),
     },
     "cut": {
         "engine": (
@@ -187,6 +232,48 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_pause": (F, "Pauses longer than this (s) are tightened.", {"minimum": 0.1}),
         "pre_roll": (F, "Seconds kept before speech starts (breath).", {"minimum": 0}),
         "post_roll": (F, "Seconds kept after speech ends (beat).", {"minimum": 0}),
+        "lead_in": (
+            F,
+            "Quiet kept before the first word of the video (s): the lead-in beat. Taken from the source's room before "
+            "the voice, never before the scene start; 0 starts on the first breath.",
+            {"minimum": 0, "maximum": 5},
+        ),
+        "tail": (
+            F,
+            "Quiet kept after the last word of the video (s): the tail beat. Taken from the source after the voice, "
+            "never into speech the cut removes or past the source's end.",
+            {"minimum": 0, "maximum": 5},
+        ),
+        "lead_pad": (
+            B,
+            "Where the source has less room before the first word than lead_in, hold the first picture (silent) for the "
+            "rest of the lead-in, joined in front of the edit like an intro. false = fade the picture up instead (edge_fade).",
+            {},
+        ),
+        "key_pause": (
+            F,
+            "A pause after a key point (a question, a stressed return; the plan's salience when there is one) up to this "
+            "long (s) is kept whole, so emphasis lands; keep it at or under qa.max_pause.",
+            {"minimum": 0},
+        ),
+        "key_post": (
+            F,
+            "A longer pause after a key point is tightened to this much quiet after the last word (s), not post_roll.",
+            {"minimum": 0},
+        ),
+        "end_complete_within_s": (
+            F,
+            "The edit never ends on a sentence without terminal punctuation (the source stopped mid-sentence) when a complete "
+            "sentence ended within this many seconds before it: it ends there instead, plus the tail beat, and says so in "
+            "the review warnings. 0 = off.",
+            {"minimum": 0},
+        ),
+        "edge_fade": (
+            F,
+            "Where the source has less room than lead_in or tail, the picture fades up from / down to black over this "
+            "long (s) instead; 0 = never fade.",
+            {"minimum": 0, "maximum": 5},
+        ),
         "min_piece": (F, "No kept piece shorter than this (s); shorter ones merge into a neighbour.", {"minimum": 0}),
         "fade_ms": (I, "Audio fade at every cut, in ms (avoids clicks).", {"minimum": 0, "maximum": 500}),
         "silence_db": (F, "silence/auto-editor engines: level (dBFS) below which audio counts as silence.", {"maximum": 0}),
@@ -425,7 +512,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "music_under_db": (
             F,
-            "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range).",
+            "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range; talking-head and "
+            "screen-tutorial default to 24).",
             {"minimum": 12, "maximum": 40},
         ),
         "music_gap_db": (
@@ -443,20 +531,32 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "ambience": (
             S,
-            "A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's "
-            "own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
+            "A continuous room bed in gaps, ducked another 24 dB under actual speech, so no cut drops to digital "
+            "silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; "
+            "roomtone; pack; none.",
             {"enum": ["auto", "roomtone", "pack", "none"]},
         ),
-        "ambience_db": (F, "Level of the ambience bed (dBFS RMS per channel).", {"minimum": -60, "maximum": -40}),
+        "ambience_db": (
+            F,
+            "Level of the ambience bed in gaps (dBFS RMS per channel; base defaults to -58, just below the -55 "
+            "pause-floor ceiling).",
+            {"minimum": -60, "maximum": -40},
+        ),
         "sfx": (
             S,
-            "Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a "
-            "click on punch-ins; energetic = also on push-ins, a little louder; off.",
+            "Sound design on the picture-event groups allowed by sfx_on. Taste rule: sound supports, never distracts. "
+            "subtle uses soft whooshes and clicks; energetic also supports push-ins and Ken Burns moves; off.",
             {"enum": ["subtle", "energetic", "off"]},
+        ),
+        "sfx_on": (
+            L,
+            "Picture-event groups allowed to carry SFX: graphics, transitions (camera-overlay entrances), or moves "
+            "(punch-ins, push-ins and Ken Burns). The default is graphics only; camera moves stay silent.",
+            {"items": {"type": S, "enum": ["graphics", "transitions", "moves"]}, "uniqueItems": True},
         ),
         "sfx_max_per_min": (
             I,
-            "At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8).",
+            "At most this many SFX in any 60 s (base defaults to 1; 0 = the style's: subtle 4, energetic 8).",
             {"minimum": 0, "maximum": 30},
         ),
         "sfx_mute": (
@@ -580,7 +680,7 @@ SPEC: dict[str, dict[str, tuple]] = {
     "graphics": {
         "enabled": (
             B,
-            "Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics "
+            "Designed cards (lower third, link cards, chapter cards, subscribe, end card) rendered as alpha clips by the graphics "
             "engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face.",
             {},
         ),
@@ -613,6 +713,11 @@ SPEC: dict[str, dict[str, tuple]] = {
             },
         ),
         "chapter_cards": (B, "Show a chapter card at each chapter after the first.", {}),
+        "subscribe": (
+            B,
+            "Show one silent, subtle subscribe-and-bell click animation after value has landed, clear of B-roll and other graphics.",
+            {},
+        ),
         "end_card": (
             D,
             'End card over the last graphics.hold seconds: template ("" = none), title, subtitle.',
@@ -633,12 +738,19 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "inserts": (
             D,
-            'Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. "map" = { file = '
-            '"screen-*", phrases = ["the map"] }. file: glob in the take folder (kept out of ingest.main and '
-            "ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / "
-            "max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; "
-            "overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the "
-            "camoverlay card over it) or screen (B-roll only).",
+            "Insert name -> { file, phrases, kind, min_s, max_s, min_read_s, window, at_s, years, cumulative, "
+            'playback, overrun, layout, transition_s }, e.g. "map" = { file = "screen-*", phrases = ["the map"] }. '
+            "file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place "
+            "it (case-insensitive, the last word a prefix); kind: data (a chart or map to read: stays up min_read_s, "
+            "eased in and out) or footage; min_s / max_s: span length (default 4 / 14); min_read_s: a data span runs "
+            "on through the next sentences to at least this, or is left out (default 8 for data, -1 = default); "
+            "window: which part of the clip shows: auto (a time hint, a spoken year, the end of a cumulative "
+            "animation, else the start), start or end; at_s: clip second the window starts at (-1 = none); years: "
+            "[first, last] year the clip runs through, so a spoken year or decade picks the window; cumulative: the "
+            "animation builds up to its end (auto shows the end); playback: restart (from the clip start each time) "
+            "or continue; overrun: hold (freeze the last frame), slow (stretch the window down to half speed, then "
+            "hold) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen "
+            "(B-roll only); transition_s: this insert's crossfade (data: 1 s eased; -1 = default).",
             {
                 "additionalProperties": {
                     "type": "object",
@@ -649,8 +761,15 @@ SPEC: dict[str, dict[str, tuple]] = {
                         "phrases": {"type": L, "items": {"type": S}},
                         "min_s": {"type": F, "minimum": 0.5},
                         "max_s": {"type": F, "minimum": 0.5},
+                        "kind": {"type": S, "enum": ["data", "footage"]},
+                        "min_read_s": {"type": F, "minimum": -1},
+                        "window": {"type": S, "enum": ["auto", "start", "end"]},
+                        "at_s": {"type": F, "minimum": -1},
+                        "years": {"type": L, "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+                        "cumulative": {"type": B},
+                        "transition_s": {"type": F, "minimum": -1, "maximum": 3},
                         "playback": {"type": S, "enum": ["restart", "continue"]},
-                        "overrun": {"type": S, "enum": ["hold", "loop"]},
+                        "overrun": {"type": S, "enum": ["hold", "slow", "loop"]},
                         "layout": {"type": S, "enum": ["screen+cam", "screen"]},
                     },
                 }
@@ -667,19 +786,131 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "transition_s": (F, "broll: crossfade in and out of each span (seconds, inside the span).", {"minimum": 0, "maximum": 2}),
     },
+    "layout": {
+        "enabled": (
+            B,
+            "layout: presenter appearances in a screen recording with a camera rush: the camera full frame (face) at "
+            "the hook, opinions, section edges and the close, the screen with the camera card elsewhere. Off in base "
+            "(a talking-head take is the face throughout); on in screen-tutorial.",
+            {},
+        ),
+        "mode": (
+            S,
+            "layout: auto (solve the beats), screen (never the full-frame face) or face (always, where allowed).",
+            {"enum": ["auto", "screen", "face"]},
+        ),
+        "share": (
+            F,
+            "layout: target share of the runtime on the full-frame face (reference explainer 0.11; a creator's own channel ~0.33).",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "share_band": (F, "layout: a share further than this from layout.share is a qa notice.", {"minimum": 0, "maximum": 1}),
+        "min_s": (F, "layout: shortest face beat (seconds; whole sentences).", {"minimum": 0.5, "maximum": 60}),
+        "max_s": (
+            F,
+            "layout: longest face beat (seconds; a longer sentence stays on the screen).",
+            {"minimum": 1, "maximum": 300},
+        ),
+        "target_gap_s": (
+            F,
+            "layout: typical screen stretch between two beats; longer stretches cost more (squared).",
+            {"minimum": 1, "maximum": 600},
+        ),
+        "spread": (
+            F,
+            "layout: how strongly beats spread evenly: the cost of a screen stretch of target_gap_s (it grows with the square); 0 lets cues alone place them.",
+            {"minimum": 0, "maximum": 100},
+        ),
+        "max_screen_s": (
+            F,
+            "layout: never longer than this without the face, wherever a sentence allows it.",
+            {"minimum": 5, "maximum": 3600},
+        ),
+        "min_screen_s": (
+            F,
+            "layout: no two beats closer than this (seconds of screen between them).",
+            {"minimum": 0, "maximum": 120},
+        ),
+        "first_beat_s": (
+            F,
+            "layout: no face beat before this output time (the hook stays on the screen); 0 lets the face open the video.",
+            {"minimum": 0},
+        ),
+        "hook_s": (
+            F,
+            "layout: with first_beat_s = 0, sentences starting in the first hook_s seconds count as the hook (a face cue).",
+            {"minimum": 0, "maximum": 120},
+        ),
+        "outro_share": (
+            F,
+            "layout: the close is the last outro_share of the runtime (a face cue).",
+            {"minimum": 0, "maximum": 0.5},
+        ),
+        "close_beat": (B, "layout: the close always gets one face beat (the best allowed sentence in it).", {}),
+        "busy": (
+            F,
+            "layout: screen activity (analyze, mean frame difference 0-1) above this means the screen is busy: stay on it.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "face_height": (
+            F,
+            "layout: chest-up framing: the face is this share of the full-frame crop's height (0 = the whole camera picture).",
+            {"minimum": 0, "maximum": 0.9},
+        ),
+        "transition": (
+            S,
+            "layout: crossfade, or morph (the camoverlay card grows into the full frame; needs camoverlay on).",
+            {"enum": ["crossfade", "morph"]},
+        ),
+        "transition_s": (F, "layout: crossfade or morph length (seconds, inside the beat).", {"minimum": 0, "maximum": 2}),
+        "opinion": (
+            L,
+            "layout: phrases that mark an opinion or a personal line (face cue; whole words, case-insensitive; your language's own).",
+            {"items": {"type": S}},
+        ),
+        "address": (
+            L,
+            "layout: words of direct address (a weak face cue, ignored when the sentence is about the screen).",
+            {"items": {"type": S}},
+        ),
+        "demo": (
+            L,
+            "layout: phrases that point at the screen (stay on the screen, strongly so while the screen is busy).",
+            {"items": {"type": S}},
+        ),
+        "cta": (L, "layout: call-to-action phrases (face cue).", {"items": {"type": S}}),
+        "visual": (
+            L,
+            "layout: phrases that need the picture (a quote, a list, a figure); numbers and quotation marks count too.",
+            {"items": {"type": S}},
+        ),
+    },
     "moves": {
         "style": (
             S,
-            "moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle "
-            "punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale "
-            "ranges, durations, max_per_min and max_upscale.",
+            "moves: camera moves on the base picture (never on overlays or captions), placed only on what the speaker "
+            "stresses (key points, numbers, turns, punchlines): subtle (slow push-ins, gentle punch-ins), energetic "
+            "(bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min, min_gap_s, "
+            "min_salience and max_upscale.",
             {"enum": ["subtle", "energetic", "off"]},
         ),
         "max_per_min": (
             F,
-            "moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow "
-            "the cut). 0 = the style's preset (subtle 3, energetic 8).",
+            "moves: at most this many moves (punch-ins, push-ins, Ken Burns) in any 60 s. 0 = the style's preset "
+            "(subtle 3, energetic 6).",
             {"minimum": 0, "maximum": 30},
+        ),
+        "min_gap_s": (
+            F,
+            "moves: least seconds between the starts of two moves. 0 = the style's preset (subtle 12, energetic 6).",
+            {"minimum": 0, "maximum": 120},
+        ),
+        "min_salience": (
+            F,
+            "moves: the least salience (work/salience.json score, plus up to 0.15 for a pause, loudness or pitch peak) a "
+            "sentence needs to get a move. Higher = fewer, stronger moments. 0 = the style's preset (subtle 0.5, "
+            "energetic 0.4).",
+            {"minimum": 0, "maximum": 1},
         ),
         "max_upscale": (
             F,
@@ -707,6 +938,14 @@ SPEC: dict[str, dict[str, tuple]] = {
             "camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte "
             "stage, falls back to rounded per sentence group without one).",
             {"enum": ["rounded", "circle", "cutout"]},
+        ),
+        "corner": (
+            S,
+            "camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the "
+            "frontal tie-break; "
+            "an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the "
+            "corresponding bottom corner.",
+            {"enum": ["auto", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right"]},
         ),
         "size": (
             F,
@@ -803,6 +1042,14 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"minimum": 0, "maximum": 255},
         ),
     },
+    "intro": {
+        "place": (
+            S,
+            "Where the intro sting plays: start keeps the existing head placement; after_hook opens on a complete "
+            "spoken hook, then inserts the sting at a sentence and word boundary (falling back to start for a short edit).",
+            {"enum": ["start", "after_hook"]},
+        ),
+    },
     "render": {
         "width": (I, "Master width in pixels.", {"minimum": 16, "maximum": 7680}),
         "height": (I, "Master height in pixels.", {"minimum": 16, "maximum": 4320}),
@@ -840,6 +1087,11 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_freeze": (F, "Longest allowed frozen-picture run (s); 0 = do not check.", {"minimum": 0}),
         "av_sync_ms": (F, "Maximum audio/video duration difference (ms).", {"minimum": 0}),
         "max_pause": (F, "Longest pause left between words in the master (s).", {"minimum": 0}),
+        "min_tail_s": (
+            F,
+            "edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word.",
+            {"minimum": 0},
+        ),
         "contact_sheet": (B, "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance.", {}),
         "warn_only": (L, "Gate names that warn instead of failing.", {"items": {"type": S}}),
         "min_crest": (
@@ -907,7 +1159,12 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "package": {
-        "llm": (B, "Ask the configured LLM for title variants, a description lead and tags (all validated by code).", {}),
+        "llm": (
+            B,
+            "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose "
+            "title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise).",
+            {},
+        ),
         "title": (S, "Fixed title (overrides generated titles). {topic} and {take} are substituted.", {}),
         "description": (S, "Description template. Fields: {lead} {chapters} {links} {hashtags} {credits}.", {}),
         "tags": (L, "Tags always added.", {"items": {"type": S}}),
@@ -1008,8 +1265,11 @@ SPEC: dict[str, dict[str, tuple]] = {
     "llm": {
         "provider": (
             S,
-            "none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic.",
-            {"enum": ["none", "openai-compatible", "openai", "anthropic"]},
+            "auto = a local OpenAI-compatible server when one answers on loopback (llm.base_url, then llm.local_urls), "
+            "else deterministic only; none = deterministic only; openai-compatible = the server at llm.base_url "
+            "(llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. With openai or anthropic a detected local server "
+            "is still asked first.",
+            {"enum": ["auto", "none", "openai-compatible", "openai", "anthropic"]},
         ),
         "base_url": (
             S,
@@ -1017,6 +1277,30 @@ SPEC: dict[str, dict[str, tuple]] = {
             {},
         ),
         "model": (S, "Model name sent to the provider.", {}),
+        "detect": (
+            B,
+            "Look for a local OpenAI-compatible server on loopback (one GET /models per candidate, cached per run). "
+            "false: never probe. RUSHES_LLM_DETECT=0 turns it off for a process.",
+            {},
+        ),
+        "local_urls": (
+            L,
+            "Loopback base URLs to try after llm.base_url (llama.cpp 8080, Ollama 11434, LM Studio 1234); other hosts "
+            "are never probed.",
+            {"items": {"type": S}},
+        ),
+        "local_model": (S, "Model name for the local tier (empty: the first model the server lists).", {}),
+        "thinking": (
+            B,
+            "Let a reasoning model think before answering (openai-compatible: chat_template_kwargs.enable_thinking). "
+            "Off by default: short validated answers do not need it, and thinking can use up llm.max_tokens.",
+            {},
+        ),
+        "detect_timeout": (
+            F,
+            "Seconds to wait for a local server to answer GET /models; a down endpoint costs at most this.",
+            {"minimum": 0.05, "maximum": 10},
+        ),
         "api_key_env": (S, "Environment variable holding the API key (never put keys in profiles).", {}),
         "timeout": (I, "Request timeout in seconds.", {"minimum": 1}),
         "max_tokens": (I, "Maximum tokens per reply.", {"minimum": 64}),

@@ -123,6 +123,7 @@ warn_only = ["pause_floor", "crest", "limiter"]  # a sine is no voice
 [broll]
 transition_s = 0.2
 [broll.inserts.map]
+kind = "footage"
 file = "screen-map*"
 phrases = ["warming"]
 min_s = 2.0
@@ -140,7 +141,7 @@ def _run(tmp_path: Path, take: Path, *sets: str) -> Path:
 
     out = tmp_path / "out"
     args = ["run", str(take), "--profile", str(tmp_path / "br.toml"), "--hardware", "cpu", "--out", str(out)]
-    for s in sets:
+    for s in ("cut.lead_in=0", "cut.tail=0", *sets):  # frames are indexed on the edit: no held first picture, no fades
         args += ["--set", s]
     assert main([*args, "--to", "render"]) == 0
     return out
@@ -170,7 +171,8 @@ def test_render_places_the_broll_frame_exact_and_holds_the_last_frame(tmp_path):
     assert sp["overrun_frames"] == 30  # a 2 s clip over a 3 s span: the last second holds
     fr = _frames(out / "out" / "master.mp4")
     fade = round(0.2 * 30)
-    f0, f1 = sp["f0"], sp["f1"]
+    lead = int(read_artifact(out / "out" / "master.json", "master").get("intro_frames") or 0)  # a held first picture
+    f0, f1 = sp["f0"] + lead, sp["f1"] + lead
     assert all(_is("blue", fr[k]) for k in (0, f0 - 2, f0 - 1, f1, f1 + 1, len(fr) - 1))  # the A-roll outside
     assert all(_is("red", fr[k]) for k in range(f0 + fade + 1, f1 - fade - 1))  # the B-roll inside (held at the end)
     ing = read_artifact(out / "work" / "ingest.json", "ingest")
@@ -203,6 +205,49 @@ def test_loop_overrun_crossfades_back_to_the_start(tmp_path):
     r = fr[f0 + 70].reshape(-1, 3).mean(0)  # 2.33 s in: past the 0.2 s seam crossfade, red again
     assert g[1] > 100 and g[0] < 60, g
     assert r[0] > 200 and r[1] < 60, r
+
+
+@ffmpeg_only
+def test_slow_overrun_stretches_the_clip_over_the_span_with_no_hold(tmp_path):
+    """A clip red for 1 s then green for 1 s, slowed over a 3 s span (2/3 speed): red to 1.5 s, green after."""
+    from rushes.artifacts import read_artifact
+
+    take = _take(tmp_path, overrun="slow")
+    _ff("-f", "lavfi", "-i", "color=c=red:s=640x360:r=30:d=1", "-f", "lavfi", "-i", "color=c=green:s=640x360:r=30:d=1",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1[v]", "-map", "[v]", "-c:v", "libx264", "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p", take / "screen-map.mp4")  # fmt: skip
+    out = _run(tmp_path, take)
+    sp = read_artifact(out / "work" / "broll.json", "broll")["spans"][0]
+    assert abs(sp["speed"] - 60 / 90) < 1e-6 and sp["overrun_frames"] == 0
+    fr = _frames(out / "out" / "master.mp4")
+    f0 = sp["f0"]
+    r = fr[f0 + 35].reshape(-1, 3).mean(0)  # 1.17 s in: clip 0.78 s, red
+    g = fr[f0 + 80].reshape(-1, 3).mean(0)  # 2.67 s in: clip 1.78 s, green (not held on a frozen frame early)
+    assert r[0] > 200 and r[1] < 60, r
+    assert g[1] > 100 and g[0] < 60, g
+
+
+@ffmpeg_only
+def test_a_data_insert_eases_in_over_its_transition(tmp_path):
+    """kind = data: a smoothstep fade (overlay fade.ease = smooth). A quarter of the way in, the B-roll shows less
+    than a linear fade would (smoothstep(0.25) = 0.156); halfway it is an even mix."""
+    from rushes.artifacts import read_artifact
+
+    take = _take(tmp_path, extra="transition_s = 0.9\nmin_read_s = 3.0")
+    p = tmp_path / "br.toml"
+    p.write_text(p.read_text().replace('kind = "footage"', 'kind = "data"'))
+    out = _run(tmp_path, take)
+    sp = read_artifact(out / "work" / "broll.json", "broll")["spans"][0]
+    ov = read_artifact(out / "work" / "overlays" / "broll.json", "overlays")
+    fd = ov["overlays"][0]["fade"]
+    assert fd["ease"] == "smooth" and abs(fd["in"] - 0.9) < 1e-9
+    fr = _frames(out / "out" / "master.mp4")
+    f0 = sp["f0"]
+    q = fr[f0 + 7][20:-20, 20:-20].reshape(-1, 3).mean(0)  # t = 7/27 of the fade
+    x = 7 / 27
+    want = 3 * x * x - 2 * x**3
+    assert abs(q[0] / 255 - want) < 0.08, (q, want)
+    assert q[0] / 255 < x - 0.05  # below the straight line
 
 
 @ffmpeg_only
@@ -318,4 +363,8 @@ def test_captions_stage_passes_the_opaque_span_as_hidden(tmp_path, monkeypatch):
     ctx.stage = "captions"
     cap.captions(ctx)
     ((a, b),) = seen["hidden"]
-    assert abs(a - (sp["out0"] + sp["fade"])) < 1e-6 and abs(b - (sp["out1"] - sp["fade"])) < 1e-6
+    from rushes.broll import opaque_frames
+
+    fa, fb = opaque_frames(sp, 30.0)  # the shared frame-exact rule: frame fb - 1 sits at out1 - fade, still opaque
+    assert abs(a - fa / 30.0) < 1e-6 and abs(b - fb / 30.0) < 1e-6
+    assert abs(a - (sp["out0"] + sp["fade"]) - 2 / 30.0) < 1e-6 and abs(b - (sp["out1"] - sp["fade"]) - 1 / 30.0) < 1e-6

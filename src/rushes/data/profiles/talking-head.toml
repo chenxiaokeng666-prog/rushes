@@ -1,13 +1,13 @@
 # talking-head: one person speaking to camera. Tight pause trimming, retakes cut, clean captions, the platform's loudness.
 description = "One person talking to camera (vlog-style explainer, commentary, update)"
 extends = "base"
-changelog = ["0.1: initial built-in profile", "0.2: matte, skin and bokeh listed (off; turn them on per show)", "0.3: cut.fillers and cut.false_starts = remove (word-level trims)"]
+changelog = ["0.1: initial built-in profile", "0.2: matte, skin and bokeh listed (off; turn them on per show)", "0.3: cut.fillers and cut.false_starts = remove (word-level trims)", "0.3.1: a natural rhythm: max_pause 0.9, pre_roll 0.35, post_roll 0.45, lead-in and tail beats"]
 
 [cut]
 engine = "words"
-max_pause = 0.75
-pre_roll = 0.25
-post_roll = 0.32
+max_pause = 0.9
+pre_roll = 0.35
+post_roll = 0.45
 fillers = "remove"  # word-level trims (v0.3): each stays a vetoable trim: decision
 false_starts = "remove"
 
@@ -32,7 +32,8 @@ enabled = false            # gentle skin evening, never generative (strength is 
 [bokeh]
 enabled = false            # background blur from the matte (needs matte.enabled = true)
 
-[sound]                     # a light bed, ducked 20 dB under the voice; room ambience; subtle SFX on graphics and moves
+[sound]                     # sound supports, never distracts: quiet beds and at most one graphic SFX per minute
 music = "auto"
+music_under_db = 24.0
 ambience = "auto"
 sfx = "subtle"

@@ -22,7 +22,7 @@ def test_unknown_error_kind_rejected():
 
 
 def test_exit_codes_and_kinds():
-    assert len(ERROR_KINDS) == 11 and "interrupted" in ERROR_KINDS
+    assert len(ERROR_KINDS) == 12 and {"bad_input", "interrupted"} <= ERROR_KINDS
     assert EXIT["ok"] == 0 and EXIT["usage"] == 2 and EXIT["outdated"] == 3 and EXIT["interrupted"] == 130
     assert EXIT["missing_tool"] == 127 and EXIT["locked"] == 5 and EXIT["publish_refused"] == 4
     assert all(k in EXIT for k in ERROR_KINDS)
@@ -263,4 +263,5 @@ def test_stage_fingerprints_leave_out_the_cli():
     for stage in ("ingest", "cut", "render", "shorts"):
         mods = fingerprint_modules(f"rushes.stages.{stage}")
         assert "rushes.cli" not in mods and "rushes.draft" not in mods, stage
-    assert len(fingerprint_modules("rushes.stages.ingest")) <= 30  # 24 at v0.3 R1 (58 with the CLI edge)
+    # 24 at v0.3 R1 (58 with the CLI edge); 31 with the scheduler and the take store (ADR 0020)
+    assert len(fingerprint_modules("rushes.stages.ingest")) <= 32

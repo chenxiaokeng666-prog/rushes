@@ -113,7 +113,7 @@ Every candidate is scored at full size and at 320 px wide (the feed tile, saved 
 |---|---|---|
 | `thumbnails.count` | `3` | Number of candidates. 0 writes an empty list. |
 | `thumbnails.width`, `height` | `1280`, `720` | Candidate size. |
-| `thumbnails.text` | `"auto"` | A fixed string, `auto` (the model's thumbnail text from `package`, or a short title), or `""`. `edits.json` `thumbnail.text` wins. |
+| `thumbnails.text` | `"auto"` | A fixed string, `auto` (the first text from `package`: the model's, else the title when short, else a short transcript phrase; never the neutral `Untitled video`), or `""`. `edits.json` `thumbnail.text` wins. `work/copy.json` `thumb_source` says which tier produced it. |
 | `thumbnails.max_words` | `4` | Maximum words (extra words are dropped; the scorecard checks it). |
 | `thumbnails.engine` | `"auto"` | `thumbnails/hyperframes-still`, `thumbnails/pillow`, or `auto`. |
 | `thumbnails.templates` | the three built-ins | One template per candidate in turn. |

@@ -501,6 +501,9 @@ class BoundEngine:
                 log=lambda s, _id=m.id: log(f"{_id}: {s}"),
                 take=getattr(ctx, "take", None),
             )
+            hook = getattr(ctx, "on_backend", None)
+            if hook is not None:  # the runner re-admits the stage on this backend's lane (ADR 0020)
+                hook(self, b)
             try:
                 res = self.engine.run(req, ectx)
             except EngineError as e:

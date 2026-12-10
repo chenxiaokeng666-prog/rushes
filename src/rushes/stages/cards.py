@@ -165,6 +165,14 @@ def _events(ctx: Ctx, considered: list[dict]) -> None:
     outputs=["work/cards.json"],
     engine="graphics",
     tool="ffmpeg",
+    needs=["work/edl.json", "work/words.json", "work/sentences.json"],
+    writes=[
+        "work/cards/**",
+        "work/overlays/cards.json",
+        "work/cards_date.txt",
+        "work/cards_playwright.txt",
+        "work/edits_cards.json",
+    ],
 )
 def cards(ctx: Ctx) -> None:
     """Capture and render external source pages named in the kept transcript."""

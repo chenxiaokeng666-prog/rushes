@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.examples_check/1",
+  "title": "Example comparison",
+  "type": "object",
+  "required": ["schema", "slug", "run", "overall", "results"],
+  "properties": {
+    "schema": {"const": "rushes.examples_check/1"},
+    "slug": {"type": "string", "minLength": 1},
+    "run": {"type": "string", "minLength": 1},
+    "overall": {"enum": ["match", "close", "differs"]},
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stage", "status", "delta", "cause"],
+        "properties": {
+          "stage": {"type": "string", "minLength": 1},
+          "status": {"enum": ["match", "close", "differs"]},
+          "delta": {"type": "object"},
+          "cause": {"type": "string"}
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

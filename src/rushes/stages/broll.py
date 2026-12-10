@@ -90,11 +90,12 @@ def clip_filter(
     sp: dict, clip_frames: int, fps: float, fit: str, W: int, H: int, colour_tag: str, xfade_s: float
 ) -> tuple[list, str]:
     """(inputs, filtergraph to ``[v]``) for one span: ``sp["f1"] - sp["f0"]`` frames of the clip conformed to ``fps``
-    from frame ``sp["clip_f0"]``; past its end held (``hold``) or looped with a ``xfade_s`` crossfade (``loop``)."""
+    from frame ``sp["clip_f0"]``; past its end held (``hold``), slowed by ``sp["speed"]`` then held (``slow``) or looped
+    with a ``xfade_s`` crossfade (``loop``)."""
     n = int(sp["f1"]) - int(sp["f0"])
     s0 = int(sp.get("clip_f0") or 0)
     src = str(sp["file"])
-    L = max(1, int(clip_frames))
+    L = max(1, min(int(clip_frames), int(sp.get("clip_f1") or clip_frames)))  # the window's end (a spoken year)
     g: list[str] = []
     if sp.get("overrun") == "loop" and s0 + n > L:
         c = max(1, min(round(xfade_s * fps), L // 3))
@@ -113,11 +114,19 @@ def clip_filter(
             g.append(f"[{cur}][s{k}]xfade=transition=fade:duration={c / fps:.6f}:offset={(at - c) / fps:.6f}[x{k}]")
             cur, at = f"x{k}", at + lens[k] - c
         g.append(f"[{cur}]trim=start_pts=0:end_pts={n},setpts=PTS-STARTPTS,{colour_tag}[in]")
+    elif float(sp.get("speed") or 1.0) < 1.0:
+        # slowed: the window [s0, L) stretched by 1 / speed, resampled to the output rate, then held
+        sp_ = float(sp["speed"])
+        inputs = [["-i", src]]
+        g.append(
+            f"[0:v]{cfr_filter(fps)},trim=start_pts={s0}:end_pts={L},setpts=(PTS-STARTPTS)/{sp_:.6f},{cfr_filter(fps)},"
+            f"tpad=stop_mode=clone:stop={n + 2},trim=end_pts={n},setpts=PTS-STARTPTS,{colour_tag}[in]"
+        )
     else:
         inputs = [["-i", src]]
         pad = max(0, s0 + n - L) + 2
         g.append(
-            f"[0:v]{cfr_filter(fps)},tpad=stop_mode=clone:stop={pad},"
+            f"[0:v]{cfr_filter(fps)},trim=end_pts={L},tpad=stop_mode=clone:stop={pad},"
             f"trim=start_pts={s0}:end_pts={s0 + n},setpts=PTS-STARTPTS,{colour_tag}[in]"
         )
     g.append(fit_chain(fit, W, H).replace("[out]", "[fit]"))
@@ -160,6 +169,8 @@ def render_clip(
     inputs=_inputs,
     outputs=["work/broll.json"],
     tool="ffmpeg",
+    needs=["work/ingest.json", "work/edl.json", "work/words.json", "work/sentences.json"],
+    writes=["work/broll/**", "work/overlays/broll.json", "work/edits_broll.json"],
 )
 def broll(ctx: Ctx) -> None:
     """B-roll inserts: spans where their phrases are spoken, a fitted clip per span, laid over the A-roll picture."""
@@ -210,13 +221,17 @@ def broll(ctx: Ctx) -> None:
         dst = out_dir / f"span-{n:04d}.mkv"
         render_clip(sp, clip_frames[sp["insert"]], fps, fit, (W, H), colour, xfade, dst)
         dur = (int(sp["f1"]) - int(sp["f0"])) / fps
-        fade = min(xfade, dur / 3)
+        want = xfade if sp.get("transition_s") is None else float(sp["transition_s"])
+        fade = min(want, dur / 3)
+        ease = sp.get("ease") or "linear"
         oid = f"broll-{n:04d}"
         overlays.register(
-            ctx, oid, "broll", sp["out0"], sp["out1"], (0.0, 0.0, 1.0, 1.0), dst, Z, layer="base", fade=(fade, fade)
+            ctx, oid, "broll", sp["out0"], sp["out1"], (0.0, 0.0, 1.0, 1.0), dst, Z, layer="base", fade=(fade, fade), ease=ease
         )
         sp |= {"clip": str(dst), "overlay": oid, "fade": round(fade, 6)}
-        sp["overrun_frames"] = max(0, int(sp["clip_f0"]) + int(sp["f1"]) - int(sp["f0"]) - clip_frames[sp["insert"]])
+        end = min(clip_frames[sp["insert"]], int(sp.get("clip_f1") or clip_frames[sp["insert"]]))
+        shown = round((end - int(sp["clip_f0"])) / float(sp.get("speed") or 1.0))
+        sp["overrun_frames"] = max(0, int(sp["f1"]) - int(sp["f0"]) - shown)
         log(
             f"broll: {sp['id']} {sp['insert']} {sp['out0']:.2f}-{sp['out1']:.2f} s ({sp['layout']}, clip from frame "
             f"{sp['clip_f0']}{', ' + sp['overrun'] + ' ' + str(sp['overrun_frames']) + ' frames' if sp['overrun_frames'] else ''}): {sp['reason']}"

@@ -61,9 +61,9 @@ def cut_times(edl: dict, intro_frames: int = 0) -> list[dict]:
     """Every cut in master time: the start of each kept piece after the first, frame-exact (intro frames included)."""
     fps = output_fps(edl)
     pieces = [(k, p) for k, p in enumerate(from_dicts(edl["pieces"], fps)) if p.frames > 0]
-    out, f = [], intro_frames
-    for (ka, pa), (kb, _) in zip(pieces, pieces[1:]):
-        f += pa.frames
+    out = []
+    for (ka, _), (kb, pb) in zip(pieces, pieces[1:]):
+        f = intro_frames + pb.f0
         out.append({"t": round(f / fps, 4), "frame": f, "before_piece": ka, "after_piece": kb})
     return out
 

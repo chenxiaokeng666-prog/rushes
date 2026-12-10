@@ -4,7 +4,7 @@ The pack is ``work/draft/review.json`` (``rushes.review_pack/1``) plus ``review.
 kept pieces (``cut:``), the sentences the edit left out (``removed:``), the word-level trims inside kept sentences
 (``trim:``: fillers, repeats, false starts, cut or kept), chapters (``chapter:``), caption cues
 (``caption:``), graphics (``graphic:<kind>:``), the other overlays (``overlay:<kind>:``), when the moves stage placed
-any, the camera moves (``move:``; push-in, punch-in, ken-burns), and the soundscape's choices (``sound``: ``music:``
+any, the camera moves (``move:``; push-in, punch-in, ken-burns; ``cover:``; the quiet cut covers, static reframe and dissolve), and the soundscape's choices (``sound``: ``music:``
 per section, ``ambience:``, ``sfx:`` per sound), each with its source and output times.
 Feedback refers to decisions by these ids.
 
@@ -41,11 +41,32 @@ from typing import Callable
 from .artifacts import read_artifact, write_artifact
 from .contract import RushesError
 from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, _ord_key, assign_ids, canon, decision_key, digest, ms, rev_of  # noqa: F401
-from .timeline import _EPS, Piece, from_dicts, output_fps
+from .timeline import _EPS, Piece, from_dicts, master_offset_s, output_fps
 from .util import jload
 
-KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll", "cards")
-PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
+KINDS = (
+    "cuts",
+    "removed",
+    "trims",
+    "chapters",
+    "captions",
+    "graphics",
+    "overlays",
+    "moves",
+    "sound",
+    "broll",
+    "cards",
+    "layout",
+    "intro",
+)
+PREFIX = {
+    "cuts": "cut",
+    "removed": "removed",
+    "trims": "trim",
+    "chapters": "chapter",
+    "captions": "caption",
+    "intro": "intro",
+}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
 
@@ -164,8 +185,11 @@ def pack(
     moves: list[dict] | None = None,
     broll: list[dict] | None = None,
     cards: list[dict] | None = None,
+    master: dict | None = None,
+    layout: list[dict] | None = None,
 ) -> dict:
-    """The review pack of one edit (pure: no file access).
+    """The review pack of one edit (pure: no file access). ``master``: ``master.json`` (what the render joined in front of
+    the edit; every time in the pack is edit time, ``master_offset_s`` is what a player adds).
 
     ``cues``: caption cues in output time (``captions.json`` ``cues``, with source words ``w0``/``w1``, or
     ``caption_cues``); ``placement``: the placed boxes, one per cue; ``graphics``: ``graphics.json`` cues;
@@ -345,11 +369,20 @@ def pack(
         gfx.append(
             entry(
                 key,
-                [str(g.get("template", "")), g.get("params") or {}, _box(box), int(g["f1"]) - int(g["f0"])],
+                [
+                    str(g.get("template", "")),
+                    g.get("params") or {},
+                    _box(box),
+                    int(g["f0"]),
+                    _r(g["out0"]),
+                    int(g["f1"]) - int(g["f0"]),
+                    str(g.get("reason") or ""),
+                ],
                 anchor=anchor,
                 kind=kind,
                 template=str(g.get("template", "")),
                 params=g.get("params") or {},
+                reason=str(g.get("reason") or ""),
                 out0=_r(g["out0"]),
                 out1=_r(g["out1"]),
                 f0=int(g["f0"]),
@@ -371,10 +404,11 @@ def pack(
         box = o.get("box")
         kind, owner = norm_kind(o.get("kind", "overlay")), str(o.get("owner", ""))
         key = [owner, kind, a0[0], a0[1]] if a0 else [owner, kind, "out", f0]
+        decision = {k: o[k] for k in ("corner", "reason", "params") if k in o}
         ovs.append(
             entry(
                 key,
-                [list(a1) if a1 else ["out", f1], _box(box), _box(o.get("content"))],
+                [list(a1) if a1 else ["out", f1], _box(box), _box(o.get("content")), decision],
                 "take" if a0 else "out",
                 kind=kind,
                 owner=owner,
@@ -386,6 +420,7 @@ def pack(
                 ref=str(o.get("id", "")),
                 stale=f"overlays:{owner}" in stale,
                 _ord=[_r(o["out0"]), str(o.get("id", ""))],
+                **decision,
             )
         )
     ovs.sort(key=lambda e: (e["out0"], e["owner"], canon(e["key"])))
@@ -399,6 +434,23 @@ def pack(
         "graphics": gfx,
         "overlays": ovs,
     }
+    if intro := edl.get("intro"):
+        key = list(intro.get("key") or ["requested", "after_hook"])
+        out["intro"] = [
+            entry(
+                key,
+                [intro["place"], intro["frames"], intro["reason"]],
+                "take" if intro.get("at_take") is not None else "out",
+                place=str(intro["place"]),
+                requested=str(intro.get("requested", "after_hook")),
+                src=intro.get("at_take"),
+                out0=intro.get("at", 0.0),
+                hook_sid=intro.get("hook_sid"),
+                duration=float(intro["duration"]),
+                reason=str(intro["reason"]),
+                stale=False,
+            )
+        ]
     if moves:  # camera moves (work/moves.json): the same ids the moves stage gave them
         mv = []
         for m in moves:
@@ -420,6 +472,8 @@ def pack(
                 stale="moves" in stale,
                 _ord=[int(m["f0"])],
             )
+            if m.get("centre"):  # the framing, so the studio can draw and drag the crop
+                e["centre"] = [[_r(c[0]), _r(c[1])] for c in m["centre"]]
             mv.append(e)
         mv.sort(key=lambda e: e["out0"])
         out["moves"] = mv
@@ -450,7 +504,15 @@ def pack(
         for b in broll:
             e = entry(
                 list(b["key"]),
-                [int(b["f1"]) - int(b["f0"]), b["layout"], b["playback"], b["overrun"]],
+                # rev: everything a person can change; the window (which part of the clip shows) and its speed too
+                [
+                    int(b["f1"]) - int(b["f0"]),
+                    b["layout"],
+                    b["playback"],
+                    b["overrun"],
+                    int(b.get("clip_f0") or 0),
+                    float(b.get("speed") or 1.0),
+                ],
                 "take",
                 kind=str(b["insert"]),
                 insert=str(b["insert"]),
@@ -491,13 +553,36 @@ def pack(
             )
         cs.sort(key=lambda e: e["out0"])
         out["cards"] = cs
+    if layout:  # face beats (work/layout.json): the same ids the layout stage gave them
+        ly = []
+        for a in layout:
+            e = entry(
+                list(a["key"]),
+                [int(a["f1"]) - int(a["f0"]), a.get("sids") or []],
+                "take",
+                kind="face",
+                out0=_r(a["out0"]),
+                out1=_r(a["out1"]),
+                src=_r(a["src"]),
+                text=str(a.get("text", "")),
+                reason=str(a.get("reason", "")),
+                cues=[str(c) for c in a.get("cues") or []],
+                ref=str(a.get("id", "")),
+                stale="layout" in stale,
+                _ord=[int(a["f0"])],
+            )
+            ly.append(e)
+        ly.sort(key=lambda e: e["out0"])
+        out["layout"] = ly
     for name, entries in out.items():
         if name == "cards":
             assign_ids(entries, lambda e: "card")
         elif name == "broll":
             assign_ids(entries, lambda e: "broll")
+        elif name == "layout":
+            assign_ids(entries, lambda e: "layout")
         elif name == "moves":
-            assign_ids(entries, lambda e: "move")
+            assign_ids(entries, lambda e: "cover" if e["kind"] in ("cut-cover", "dissolve") else "move")
         elif name == "sound":
             assign_ids(entries, lambda e: e["kind"])
         elif name in PREFIX:
@@ -511,6 +596,7 @@ def pack(
         "id_scheme": ID_SCHEME,
         "out_fps": fps,
         "runtime": _r(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)),
+        **({"master_offset_s": off} if (off := master_offset_s(edl, master)) else {}),
         "source_duration": _r(edl.get("source_duration") or 0.0),
         "counts": {k: len(v) for k, v in out.items()},
         **{k: [_order(e) for e in v] for k, v in out.items()},
@@ -641,6 +727,9 @@ def build(
         trims = read_artifact(work / "trims.json", "trims")
         inputs.append("work/trims.json")
     mvs = read_artifact(work / "moves.json", "moves") if (work / "moves.json").exists() else None
+    if mvs and mvs.get("dissolves"):  # the quiet cut covers by dissolve are listed (and vetoable) beside the moves
+        flat = {"scale0": 1.0, "scale1": 1.0, "ease": "hold", "centre": [[0.5, 0.5], [0.5, 0.5]]}
+        mvs = {**mvs, "moves": [*(mvs.get("moves") or []), *({**flat, **d} for d in mvs["dissolves"])]}
     if mvs and mvs.get("moves"):
         inputs.append("work/moves.json")
     brs = read_artifact(work / "broll.json", "broll") if (work / "broll.json").exists() else None
@@ -649,6 +738,9 @@ def build(
     cards_doc = read_artifact(work / "cards.json", "cards") if (work / "cards.json").exists() else None
     if cards_doc and cards_doc.get("cards"):
         inputs.append("work/cards.json")
+    lay = read_artifact(work / "layout.json", "layout") if (work / "layout.json").exists() else None
+    if lay and lay.get("appearances"):
+        inputs.append("work/layout.json")
     edits_cut: set[int] = set()
     if take is not None and (Path(take) / "edits.json").exists():
         edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
@@ -696,11 +788,13 @@ def build(
         check("work/broll.json", "broll", "B-roll spans")
     if cards_doc and cards_doc.get("cards"):
         check("work/cards.json", "cards", "source cards")
+    if lay and lay.get("appearances"):
+        check("work/layout.json", "layout", "face beats")
     placement = ((cap or {}).get("placement") or {}).get("cues") or None
     ovs = []
     odir = work / "overlays"
     for f in sorted(odir.glob("*.json")) if odir.is_dir() else []:
-        if f.stem in ("graphics", "broll", "cards") or (live is not None and not live(f.stem)):
+        if f.stem in ("graphics", "broll", "cards", "layout") or (live is not None and not live(f.stem)):
             continue  # these stages are listed from their own artifacts, with their own ids
         rel = f"work/overlays/{f.name}"
         inputs.append(rel)
@@ -725,6 +819,8 @@ def build(
         moves=(mvs or {}).get("moves") or None,
         broll=(brs or {}).get("spans") or None,
         cards=(cards_doc or {}).get("cards") or None,
+        master=jload(run / "out" / "master.json") if (run / "out" / "master.json").exists() else None,
+        layout=(lay or {}).get("appearances") or None,
     )
     sj = run / "out" / "shorts.json"
     if sj.exists():  # derived from a passed master: listed when the shorts stage ran
@@ -864,7 +960,7 @@ def markdown(p: dict) -> str:
     table("Chapters", ["n", "id", "output", "title"], [[e["n"], _idc(e), _tc(e["t"]), e["title"]] for e in p["chapters"]])
     table(
         "Graphics",
-        ["n", "id", "output", "template", "text"],
+        ["n", "id", "output", "template", "text", "reason"],
         [
             [
                 e["n"],
@@ -872,20 +968,22 @@ def markdown(p: dict) -> str:
                 f"{_tc(e['out0'])}-{_tc(e['out1'])}",
                 e["template"],
                 " / ".join(str(v) for v in e["params"].values()),
+                e["reason"],
             ]
             for e in p["graphics"]
         ],
     )
     table(
         "Overlays",
-        ["n", "id", "output", "owner", "box"],
+        ["n", "id", "output", "owner", "placement", "why"],
         [
             [
                 e["n"],
                 _idc(e),
                 f"{_tc(e['out0'])}-{_tc(e['out1'])}",
                 e["owner"],
-                ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
+                e.get("corner") or ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
+                e.get("reason", ""),
             ]
             for e in p["overlays"]
         ],
@@ -944,6 +1042,11 @@ def markdown(p: dict) -> str:
             [e["n"], _idc(e), f"{_tc(e['out0'])}-{_tc(e['out1'])}", f"{e['phrase']} / {e['url']}", e["reason"]]
             for e in p.get("cards") or []
         ],
+    )
+    table(
+        "Face beats",
+        ["n", "id", "output", "why"],
+        [[e["n"], _idc(e), f"{_tc(e['out0'])}-{_tc(e['out1'])}", e["reason"]] for e in p.get("layout") or []],
     )
     table(
         "Captions",

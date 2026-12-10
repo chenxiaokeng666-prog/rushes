@@ -21,15 +21,19 @@ is not used, only its chunk's.
 
 from __future__ import annotations
 
+import importlib.util
 import math
+import re
 import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 
+from .trims import ALIGN_LANGS
+
 MODEL_ID = "wav2vec2-base-960h-onnx"
-LANGS = ("en",)
+LANGS = ALIGN_LANGS
 RATE = 16000
 HOP = 320  # samples per output frame (20 ms)
 CHUNK_S = 25.0
@@ -46,10 +50,126 @@ VOCAB = ["<pad>", "<s>", "</s>", "<unk>", "|", *"ETAONIHSRDLUMWCFGYPBVK", "'", *
 _IDX = {c: i for i, c in enumerate(VOCAB)}
 BLANK = 0
 
+
+def have_onnxruntime() -> bool:
+    """The ``align`` extra (onnxruntime) is installed."""
+    return importlib.util.find_spec("onnxruntime") is not None
+
+
+def readiness(registry: list[dict] | None = None) -> tuple[str, str] | None:
+    """Why word alignment (and so word-level trims: fillers, repeats, false starts) cannot run on this install, as
+    ``(problem, fix)`` with one command line that fixes everything missing, or None when it can. Offline: never
+    fetches. The language is separate (`language_note`): it is a fact of the take, not of the install."""
+    from . import models  # noqa: PLC0415
+
+    reg = models.load() if registry is None else registry
+    pip = 'pip install "rushes[align]"'
+    fetch = models.fix_for([MODEL_ID], reg)
+    model_ok = not model_missing(reg)
+    if not have_onnxruntime():
+        return "onnxruntime is not installed (the align extra)", pip if model_ok else f"{pip} && {fetch}"
+    if not model_ok:
+        return "model not fetched", fetch
+    return None
+
+
+def model_missing(registry: list[dict] | None = None) -> bool:
+    """The aligner model is not fetched (offline check)."""
+    from . import models  # noqa: PLC0415
+    from .contract import RushesError  # noqa: PLC0415
+
+    try:
+        return models.status(models._entry(MODEL_ID, registry)) != "fetched"
+    except RushesError:  # a registry without the aligner (a test's toy registry): not fetched
+        return True
+
+
+def language_note(lang: str) -> tuple[str, str] | None:
+    """``(problem, option)`` when there is no aligner for ``lang``, so word-level trims stay in on such a take (no
+    install fixes that), else None."""
+    if lang in LANGS:
+        return None
+    return (
+        f"no word aligner for language {lang!r} (only {', '.join(LANGS)} so far)",
+        'set cut.fillers = "keep" (and cut.repeats, cut.false_starts) to drop this note, or give exact word times '
+        "in a transcript.json sidecar",
+    )
+
+
 Emitter = Callable[[np.ndarray], np.ndarray]  # 16 kHz mono float samples -> (frames, len(VOCAB)) log-probabilities
 
 
+_ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_SCALES = ((10**9, "billion"), (10**6, "million"), (10**3, "thousand"))
+_ORD = {
+    "one": "first",
+    "two": "second",
+    "three": "third",
+    "five": "fifth",
+    "eight": "eighth",
+    "nine": "ninth",
+    "twelve": "twelfth",
+}
+
+
+def _below_hundred(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    return _TENS[n // 10] + (" " + _ONES[n % 10] if n % 10 else "")
+
+
+def _below_thousand(n: int) -> str:
+    if n < 100:
+        return _below_hundred(n)
+    return _ONES[n // 100] + " hundred" + (" " + _below_hundred(n % 100) if n % 100 else "")
+
+
+def _cardinal(n: int) -> str:
+    if n < 1000:
+        return _below_thousand(n)
+    parts = []
+    for size, name in _SCALES:
+        if n >= size:
+            parts.append(_below_thousand(n // size) + " " + name)
+            n %= size
+    if n:
+        parts.append(_below_thousand(n))
+    return " ".join(parts)
+
+
+def _integer(digits: str, year: bool = True) -> str:
+    n = int(digits)
+    if year and len(digits) == 4 and 1100 <= n <= 2099 and n % 1000 >= 10 and n % 100 != 0:  # a year: "twenty twenty three"
+        return _below_hundred(n // 100) + " " + (("oh " + _ONES[n % 100]) if n % 100 < 10 else _below_hundred(n % 100))
+    return _cardinal(n)
+
+
+def spell_number(word: str) -> str:
+    """The words a spoken number is made of, for the aligner (the model reads letters, not digits): "2023" ->
+    "twenty twenty three", "10%" -> "ten percent", "3.5" -> "three point five", "3rd" -> "third". A token without
+    digits comes back unchanged."""
+    if not any(c.isdigit() for c in word):
+        return word
+    m = re.fullmatch(r"\W*?(\d[\d,]*)(?:\.(\d+))?(%|st|nd|rd|th)?\W*", word.lower())
+    if not m:
+        return re.sub(r"\d+", lambda d: " " + _integer(d.group()) + " ", word).strip()
+    whole = _integer(m.group(1).replace(",", ""), year="," not in m.group(1) and not m.group(2) and not m.group(3))
+    if m.group(2):
+        whole += " point " + " ".join(_ONES[int(c)] for c in m.group(2))
+    suf = m.group(3)
+    if suf == "%":
+        whole += " percent"
+    elif suf:
+        head, _, last = whole.rpartition(" ")
+        last = _ORD.get(last) or (last[:-1] + "ieth" if last.endswith("y") else last + "th")
+        whole = (head + " " if head else "") + last
+    return whole
+
+
 def tokens_of(word: str) -> list[int]:
+    """The CTC tokens of a word; digits are spelled out first (``spell_number``), so a number is aligned like a word."""
+    word = spell_number(word)
     s = "".join(c for c in unicodedata.normalize("NFKD", word.upper()) if not unicodedata.combining(c))
     return [_IDX[c] for c in s if c in _IDX and c != "|" and len(c) == 1 and (c.isalpha() or c == "'")]
 

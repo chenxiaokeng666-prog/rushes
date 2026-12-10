@@ -29,6 +29,7 @@ CORE_MODULES: tuple[str, ...] = (
     "rushes.engines.graphics",
     "rushes.engines.thumbnail_render",
     "rushes.engines.depth",
+    "rushes.engines.asr",
 )
 
 

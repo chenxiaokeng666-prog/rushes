@@ -17,6 +17,7 @@ import type {
   Take,
   WordsOut,
   FrameIndex,
+  FeedbackApplied,
 } from './types';
 
 export class ApiError extends Error {
@@ -33,7 +34,7 @@ export class ApiError extends Error {
   get fix(): string {
     return this.envelope?.error?.fix ?? '';
   }
-  /** 501: the feature is not merged yet (R1 draft, R3 feedback); the UI shows "coming soon". */
+  /** 501: the feature is not in this server's build (an older serve); the UI shows "coming soon". */
   get notYet(): boolean {
     return this.status === 501;
   }
@@ -117,7 +118,15 @@ export class Client {
   async capabilities(): Promise<Capabilities> {
     const c = await this.get<{ serve?: { capabilities?: Partial<Capabilities> } }>('api/contract');
     const caps = c.serve?.capabilities ?? {};
-    return { feedback: !!caps.feedback, draft: !!caps.draft, open_folder: !!caps.open_folder, frame_history: !!caps.frame_history, signoff: caps.signoff === true };
+    return {
+      feedback: !!caps.feedback,
+      draft: !!caps.draft,
+      open_folder: !!caps.open_folder,
+      frame_history: !!caps.frame_history,
+      outputs: !!caps.outputs,
+      cam_corner: !!caps.cam_corner,
+      signoff: caps.signoff === true,
+    };
   }
   takes(): Promise<Take[]> {
     return this.get<Take[]>('api/takes');
@@ -149,8 +158,9 @@ export class Client {
   saveFeedback(take: string, profile: string, fb: Feedback): Promise<unknown> {
     return this.post(`api/takes/${enc(take)}/feedback`, fb, { profile });
   }
-  applyFeedback(take: string, profile: string): Promise<unknown> {
-    return this.post(`api/takes/${enc(take)}/feedback/apply`, {}, { profile });
+  /** `rushes feedback apply`: writes edits.json; it starts no run (the studio re-runs from the earliest stage). */
+  applyFeedback(take: string, profile: string): Promise<FeedbackApplied> {
+    return this.post<FeedbackApplied>(`api/takes/${enc(take)}/feedback/apply`, {}, { profile });
   }
   signoff(take: string, profile: string): Promise<SignoffStatus> {
     return this.get<SignoffStatus>(`api/takes/${enc(take)}/signoff`, { profile });
@@ -188,11 +198,11 @@ export class Client {
   live(take: string, profile: string, stage: string, n: number): string {
     return this.media(take, profile, `live/${enc(stage)}.jpg`, { n });
   }
-  /** GUI2 ask (capability `frame_history`): the live frames the run kept for a stage, oldest first. */
+  /** Capability `frame_history`: the live frames the run kept for a stage, oldest first. */
   frameIndex(take: string, profile: string, stage: string): Promise<FrameIndex> {
     return this.get<FrameIndex>(`api/takes/${enc(take)}/frames`, { profile, stage });
   }
-  /** GUI2 ask (capability `frame_history`): kept live frame k of a stage. */
+  /** Capability `frame_history`: kept live frame k of a stage. */
   keptFrame(take: string, profile: string, stage: string, k: number): string {
     return this.media(take, profile, `live/${enc(stage)}/${k}.jpg`);
   }

@@ -394,7 +394,7 @@ def _take_ctx(tmp_path: Path, fit: str = "reframe"):
         f"render.height={MH}",
     ]
     prof = load("talking-head", hardware="cpu", overrides=over)
-    prof.values.update({"camoverlay.enabled": True, "graphics.enabled": True})
+    prof.values.update({"camoverlay.enabled": True, "graphics.enabled": True, "chapters.strip": True})
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     ing = {"main": str(take / "take.mp4"), "cam": None, "duration": 12.0, "fps": 30.0, "offsets": {}, "warnings": []}
     ing |= {"width": MW, "height": MH, "codec": "h264", "rotation": 0, "audio_streams": 0, "audio_file": None}
@@ -433,6 +433,17 @@ def _take_ctx(tmp_path: Path, fit: str = "reframe"):
     O.register(ctx, "cam-0001", "camera", 1.0, 9.0, (0.72, 0.64, 0.25, 0.3), _png(tmp_path / "cam.png", (230, 20, 20)), 10)
     ctx.stage = "graphics"
     O.register(ctx, "g-0001", "graphic", 2.0, 6.0, (0.05, 0.74, 0.4, 0.12), _png(tmp_path / "g.png", (20, 210, 20)), 20)
+    ctx.stage = "chapterstrip"
+    O.register(
+        ctx,
+        "chapter-strip-0001",
+        "chapter-strip",
+        3.0,
+        8.0,
+        (0.04, 0.04, 0.3, 0.08),
+        _png(tmp_path / "strip.png", (80, 80, 80)),
+        25,
+    )
     ctx.stage = "shorts"
     return ctx
 
@@ -443,6 +454,50 @@ def _run_shorts(ctx) -> dict:
 
     load_stages()["shorts"].fn(ctx)
     return read_artifact(ctx.o("shorts.json"), "shorts")
+
+
+def _add_after_hook_sting(ctx, tmp_path: Path) -> tuple[float, float]:
+    import soundfile as sf
+
+    from rushes.artifacts import read_artifact, write_artifact
+
+    intro = tmp_path / "sting.mp4"
+    _ff(
+        *("-f", "lavfi", "-i", f"color=c=red:s={MW}x{MH}:r=30:d=1.5"),
+        *("-f", "lavfi", "-i", "sine=f=880:sample_rate=48000:d=1.5"),
+        *("-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest"),
+        intro,
+    )
+    ctx.profile.values.update({"render.intro": str(intro), "shorts.min_s": 10.0, "shorts.max_s": 13.0})
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    edl["pieces"][1].update({"out0": 7.0, "out1": 12.0, "f0": 210, "f1": 360})
+    edl.update(
+        {
+            "runtime": 12.0,
+            "intro": {
+                "place": "after_hook",
+                "requested": "after_hook",
+                "fallback": False,
+                "at_frame": 165,
+                "at": 5.5,
+                "at_take": 6.0,
+                "frames": 45,
+                "duration": 1.5,
+                "reason": "test sting",
+            },
+        }
+    )
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    words = read_artifact(ctx.w("words_out.json"), "words_out")
+    words = [[a + 1.5, b + 1.5, w] if a >= 5.5 else [a, b, w] for a, b, w in words]
+    write_artifact(ctx.w("words_out.json"), "words_out", words)
+    sr = 48000
+    t = np.arange(12 * sr) / sr
+    mix = (0.03 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    gap = (t >= 5.5) & (t < 7.0)
+    mix[gap] = 0.08 * np.sin(2 * np.pi * 880 * t[gap])
+    sf.write(ctx.w("mix.wav"), np.column_stack((mix, mix)), sr, subtype="FLOAT")
+    return 5.5, 7.0
 
 
 def _frames(path: Path, w: int, h: int, fmt: str = "rgb24") -> np.ndarray:
@@ -524,6 +579,61 @@ def test_blur_fit_still_renders(tmp_path):
     assert count_frames(dst) == it["frames"]
     assert abs(it["audio"]["lufs"] - -14.0) <= 0.5
     assert json.loads(json.dumps(it))["id"].startswith("short:")
+
+
+@ffmpeg_only
+@pytest.mark.parametrize("fit", ["reframe", "blur"])
+def test_short_crossing_after_hook_sting_has_its_picture_audio_and_caption_gap(tmp_path, fit):
+    import pysubs2
+    import soundfile as sf
+
+    ctx = _take_ctx(tmp_path, fit=fit)
+    a, b = _add_after_hook_sting(ctx, tmp_path)
+    item = _run_shorts(ctx)[0]
+    assert item["frames"] == 360
+
+    frame = _frames(Path(item["file"]), SW, SH)[round((a + 0.5) * 30)]
+    centre = frame[SH // 2 - 100 : SH // 2 + 100, SW // 2 - 100 : SW // 2 + 100]
+    assert centre[..., 0].mean() > 180
+    assert centre[..., 0].mean() > centre[..., 1].mean() * 2
+
+    wav = tmp_path / f"{fit}.wav"
+    _ff("-i", item["file"], "-vn", "-c:a", "pcm_f32le", wav)
+    audio, sr = sf.read(wav, dtype="float32", always_2d=True)
+    mid = audio[round((a + 0.2) * sr) : round((b - 0.2) * sr), 0]
+    peak = np.fft.rfftfreq(len(mid), 1 / sr)[np.argmax(np.abs(np.fft.rfft(mid)))]
+    assert peak == pytest.approx(880, abs=3)
+
+    subs = pysubs2.load(str(ctx.w("short1.ass")))
+    post = [ev for ev in subs.events if "camera" in ev.plaintext.lower()]
+    assert post and min(ev.start for ev in post) >= round(b * 1000)
+
+
+@ffmpeg_only
+@pytest.mark.parametrize("fit", ["blur", "crop", "pad"])
+def test_fit_short_remaps_post_sting_redaction_to_collapsed_aroll(tmp_path, monkeypatch, fit):
+    from rushes.artifacts import write_artifact
+    from rushes.stages import shorts as shorts_mod
+
+    ctx = _take_ctx(tmp_path, fit=fit)
+    _add_after_hook_sting(ctx, tmp_path)
+    write_artifact(
+        ctx.w("redact.json"),
+        "redact",
+        {"boxes": [{"rush": "main", "t0": 7.5, "t1": 8.5, "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}]},
+    )
+    captured = {}
+
+    def fake_encode(_ctx, graph, _inputs, _aud, _fps, _frames, _dst, _colour):
+        captured["graph"] = graph
+        return "fake"
+
+    monkeypatch.setattr(shorts_mod, "encode", fake_encode)
+    monkeypatch.setattr(shorts_mod, "_check", lambda *_args: None)
+    shorts_mod.render_fit(ctx, 1, 0.0, 12.0, ctx.w("mix.wav"))
+
+    assert "between(n,180,209)" in captured["graph"]
+    assert "between(n,225,254)" not in captured["graph"]
 
 
 # ---- review: every Short and crop hold has a stable id, listed in the review pack ---------------------------------------
@@ -703,7 +813,7 @@ def test_a_source_fallback_is_a_warning_event_and_a_review_pack_warning(tmp_path
     ctx.profile.values["skin.enabled"] = True  # a writer, but no mezzanine anywhere: the source fallback
     seen = []
     monkeypatch.setattr(ctx.events, "emit", lambda type_, stage, **f: seen.append({"type": type_, "stage": stage, **f}))
-    monkeypatch.setattr(ctx.events, "_stage", "shorts")  # inside the shorts stage of a run
+    monkeypatch.setattr(ctx.events, "_current", lambda stage=None: "shorts")  # inside the shorts stage of a run
     it = _run_shorts(ctx)[0]
     notes = [e for e in seen if e["type"] == "notice"]
     assert it["mezzanine_fallback"] and len(notes) == 1, seen

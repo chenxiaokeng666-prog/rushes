@@ -19,6 +19,11 @@
     "profile": {
       "type": "string"
     },
+    "profile_values": {
+      "type": "object",
+      "description": "Effective dotted profile values for reproducible commands derived from this run.",
+      "additionalProperties": true
+    },
     "created": {
       "type": "string"
     },

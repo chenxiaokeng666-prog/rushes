@@ -1,0 +1,145 @@
+# voiceover-essay: narration over illustrative footage, structured with chapters instead of running captions.
+description = "Narrated video essay with illustrative footage and a persistent current-chapter strip"
+extends = "base"
+platforms = ["youtube"]
+changelog = ["0.1: initial built-in profile from reference essay measurements"]
+
+[ingest]
+audio = "*voice*"          # a separate narration file when present; otherwise the main file supplies audio
+main = "*footage*"         # the long footage track used as the base picture
+cam = ""                   # set a camera glob only for occasional presenter cutaways
+audio_track = "auto"
+# not built yet: broll_library = "footage/**"
+
+[transcribe]
+language = "en"
+align = "auto"             # use word alignment when available and keep ASR timings otherwise
+
+[retakes]
+enabled = true             # narration can contain false starts and editing directions
+
+[cut]
+engine = "words"
+max_pause = 0.9            # preserve deliberate pacing without long stalls
+pre_roll = 0.12
+post_roll = 0.30
+min_gap = 0.45
+fillers = "remove"
+repeats = "remove"
+false_starts = "remove"
+max_cuts_per_min = 8
+
+[plan]
+chapters = true
+chapter_every = 120
+chapter_min_gap = 45
+min_chapters = 3
+llm = true                 # code supplies timestamps and validates short proposed titles
+
+[chapters]
+strip = true               # a quiet current-chapter label provides structure
+
+[picture]
+layout = "single"
+fit = "crop"               # footage fills the 16:9 frame
+denoise = "off"
+eq = "contrast=1.03:saturation=1.05"
+
+[broll]
+enabled = true
+max_per_min = 5            # roughly one substantial picture change every 12 to 20 seconds
+min_gap_s = 6.0
+lead_s = 0.3               # footage begins just before the phrase it illustrates
+merge_gap_s = 2.0
+join_guard_s = 0.25
+transition_s = 0.0         # hard cuts except where a per-video insert specifies otherwise
+# inserts = { example = { file = "...", phrases = ["..."], min_s = 4, max_s = 25 } }
+# not built yet: match = "semantic"
+# not built yet: source_order = "chronological"
+# not built yet: stills = true
+
+[moves]
+style = "subtle"           # moving footage needs only occasional slow pushes on stills or menus
+max_per_min = 2
+max_upscale = 1.12
+
+[captions]
+burn = false               # the chapter strip provides structure without running captions
+srt = true
+vtt = true
+# not built yet: mode = "emphasis"
+
+# not built yet: [emphasis]
+# not built yet: enabled = true
+# not built yet: max_per_min = 2.5
+# not built yet: min_gap_s = 8
+# not built yet: hold_s = [1.0, 2.8]
+# not built yet: max_words = 4
+# not built yet: select = "numbers,superlatives,opinions,named_things"
+# not built yet: echo = "exact"
+# not built yet: lead_s = 0.0
+# not built yet: accent = "keyword"
+# not built yet: build = "word_by_word"
+# not built yet: position = "lower_center"
+# not built yet: size = 0.075
+# not built yet: avoid = ["faces", "hud", "captions"]
+# not built yet: counter = "tally"
+
+[graphics]
+enabled = true
+style = "clean"
+chapter_cards = false      # the chapter strip replaces full cards
+lower_third = { template = "", at = "off", title = "", subtitle = "" }
+end_card = { template = "", title = "", subtitle = "" }
+hold = 3.0
+subscribe = true           # one quiet prompt after the essay has established its value
+
+[audio]
+chain = "voice"
+target_lufs = "platform"
+true_peak = -1.5
+highpass = 70
+denoise = "auto"
+compress = true
+deess = true
+deesser = true
+deplosive = true
+expander = true
+joins = "roomtone"
+warmth = false             # keep the narration bright and present
+tone_match = false
+eq = [[200, 1.0, -1.0], [3500, 0.9, 1.5], [9000, 0.7, 1.0]]
+# not built yet: target_crest_db = [14, 18]
+# not built yet: air_target_db = -13
+
+[sound]
+music = "auto"
+music_mood = "calm"
+music_sections = true
+music_where = "all"
+music_under_db = 22.0      # a restrained bed well below the narration
+music_gap_db = 14.0
+ambience = "auto"
+ambience_db = -52
+sfx = "off"
+sfx_max_per_min = 3
+
+[render]
+width = 1920
+height = 1080
+fps = 0
+mezzanine = "ffv1"
+
+[qa]
+loudness_tolerance = 1.5
+max_pause = 1.2
+contact_sheet = true
+
+[package]
+llm = true
+title_max = 70
+
+[shorts]
+enabled = true
+count = 3
+fit = "reframe"

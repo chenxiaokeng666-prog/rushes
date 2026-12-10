@@ -137,6 +137,13 @@
               "out": {
                 "type": "number",
                 "minimum": 0
+              },
+              "ease": {
+                "enum": [
+                  "smooth",
+                  "linear"
+                ],
+                "description": "the fade's curve: smooth (smoothstep) or linear (default)"
               }
             },
             "additionalProperties": false
@@ -144,12 +151,40 @@
           "plate": {
             "type": "object",
             "description": "Full-frame treatment applied to the picture below this overlay (source cards use a blurred, dim A-roll plate).",
-            "required": ["blur", "dim"],
+            "required": [
+              "blur",
+              "dim"
+            ],
             "properties": {
-              "blur": {"type": "number", "minimum": 0, "maximum": 100},
-              "dim": {"type": "number", "minimum": 0, "maximum": 1}
+              "blur": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "dim": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
             },
             "additionalProperties": false
+          },
+          "corner": {
+            "enum": [
+              "bottom-left",
+              "bottom-right",
+              "top-left",
+              "top-right"
+            ],
+            "description": "A camera overlay's chosen corner."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the producing stage chose this placement."
+          },
+          "params": {
+            "type": "object",
+            "description": "Safe owner profile values that can override this review decision."
           }
         },
         "required": [

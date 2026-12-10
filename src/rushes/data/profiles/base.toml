@@ -10,6 +10,9 @@ skip = []
 
 [hardware]
 accel = "auto"
+encode = "auto"
+schedule = "dag"
+parallel = 0
 codec = "h264"
 quality = 20
 max_memory_gb = 0
@@ -30,6 +33,7 @@ auto_fetch_core = false
 [ingest]
 main = ""
 cam = ""
+cam_as_main_when_alone = false
 audio = ""
 audio_track = "auto"
 sync = "xcorr"
@@ -68,13 +72,25 @@ chapters = true
 chapter_every = 120.0
 chapter_min_gap = 10.0
 min_chapters = 3
-llm = false
+llm = true  # the model tier proposes when one exists (llm.provider = auto: a local server only if one answers)
+
+[chapters]
+strip = false
+strip_corner = "top-left"
+strip_style = "pill"
 
 [cut]
 engine = "words"
-max_pause = 0.75
-pre_roll = 0.25
-post_roll = 0.32
+max_pause = 0.9              # a natural rhythm, not maximum tightness: shorter pauses stay as spoken
+pre_roll = 0.35
+post_roll = 0.45
+lead_in = 0.8                # a beat of room before the first word; the video never starts on the first breath
+tail = 0.7                   # and after the last word
+lead_pad = true              # no room before the first word in the source: hold its first picture for the rest of the beat
+key_pause = 1.1              # after a key point a pause up to this stays whole
+key_post = 0.65
+end_complete_within_s = 15  # never end mid-sentence when a complete one ended within this many s before (0 = off)
+edge_fade = 0.4              # picture fade-up / fade-down where the source has no room for the beats (0 = off)
 min_piece = 0.6
 fade_ms = 30
 silence_db = -35.0
@@ -111,6 +127,7 @@ plugins = []
 [camoverlay]
 enabled = false
 style = "rounded"
+corner = "auto"
 size = 0.22
 margin = 0.025
 face_share = 0.5
@@ -159,9 +176,10 @@ music_under_db = 20.0
 music_gap_db = 12.0
 beat_align = false
 ambience = "none"
-ambience_db = -48.0
+ambience_db = -58.0
 sfx = "off"
-sfx_max_per_min = 0
+sfx_on = ["graphics"]
+sfx_max_per_min = 1
 sfx_mute = []
 
 [matte]
@@ -200,9 +218,36 @@ transition_s = 0.4
 
 [broll.inserts]
 
+[layout]
+enabled = false
+mode = "auto"
+share = 0.11
+share_band = 0.03
+min_s = 3.0
+max_s = 7.5
+target_gap_s = 30.0
+spread = 1.0
+max_screen_s = 67.0
+min_screen_s = 6.0
+first_beat_s = 45.0
+hook_s = 10.0
+outro_share = 0.1
+close_beat = true
+busy = 0.02
+face_height = 0.28
+transition = "crossfade"
+transition_s = 0.25
+opinion = ["i think", "i believe", "i feel", "i would", "my take", "my opinion", "in my opinion", "in my case", "honestly", "to be honest", "personally", "i'd say", "i love", "i hate", "i prefer", "i recommend", "my favourite", "my favorite", "if you ask me", "the way i see it", "i'm convinced"]
+address = ["you", "your", "you're", "you'll", "you've"]
+demo = ["here", "click", "you can see", "as you can see", "over here", "right here", "this button", "this window", "this menu", "this tab", "this panel", "this field", "on the screen", "on screen", "type", "scroll", "select", "drag", "let's open", "open up", "hit enter", "press", "the cursor", "on the left", "on the right", "at the top", "at the bottom", "zoom in"]
+cta = ["subscribe", "thanks for watching", "thank you for watching", "let me know", "in the comments", "see you", "next video", "in the description", "hit the bell", "leave a comment"]
+visual = ["according to", "quote", "for example", "step one", "number one", "percent", "the chart", "the graph"]
+
 [moves]
 style = "subtle"
 max_per_min = 0.0
+min_gap_s = 0.0
+min_salience = 0.0
 max_upscale = 0.0
 over_headroom = "cap"
 
@@ -221,6 +266,7 @@ style = "clean"
 lower_third = { template = "lower-third/clean", at = "first_sentence", title = "", subtitle = "" }
 link_cards = true
 chapter_cards = true
+subscribe = false
 end_card = { template = "", title = "", subtitle = "" }
 min_gap = 20.0
 hold = 5.0
@@ -248,6 +294,9 @@ candidates = [0.82, 0.7, 0.16]
 busy = 0.06
 halo_above = 150
 
+[intro]
+place = "after_hook"
+
 [render]
 width = 1920
 height = 1080
@@ -266,6 +315,7 @@ max_black = 0.5
 max_freeze = 0.0
 av_sync_ms = 100.0
 max_pause = 1.2
+min_tail_s = 0.3
 contact_sheet = true
 warn_only = ["pause_floor"]  # pause_floor: until real-take evidence (VMAF is informational, not a gate)
 min_crest = 9.0
@@ -280,7 +330,7 @@ overlay_margin = 0.02
 min_vmaf = 90.0
 
 [package]
-llm = false
+llm = true
 title = ""
 description = "{lead}\n\n{chapters}\n\n{links}\n\n{credits}\n\n{hashtags}"
 tags = []
@@ -332,9 +382,14 @@ proper = {}
 signoff = false  # opt-in: hold the render until cut, look and package are signed off (rushes signoff)
 
 [llm]
-provider = "none"
+provider = "auto"  # local OpenAI-compatible server on loopback if one answers, else deterministic; "none" to opt out
 base_url = "http://127.0.0.1:8080/v1"
 model = ""
+detect = true
+local_urls = ["http://127.0.0.1:8080/v1", "http://127.0.0.1:11434/v1", "http://127.0.0.1:1234/v1"]
+local_model = ""
+thinking = false
+detect_timeout = 0.5
 api_key_env = ""
 timeout = 300
 max_tokens = 1500

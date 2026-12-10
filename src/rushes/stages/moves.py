@@ -1,9 +1,10 @@
 """moves: camera moves on the base picture (DESIGN 10.10b) and jump-cut cover (PF1), planned after the cut.
 
 Reads the EDL, the transcript, the analyze face track of the main rush, the picture plan (fit) and the source size;
-plans slow push-ins, punch-ins at jump cuts and Ken Burns on screen pieces (``rushes.picture.moves``) under
-``moves.style`` (``subtle`` / ``energetic`` / ``off``), ``moves.max_per_min``, ``moves.max_upscale`` and
-``moves.over_headroom``; writes ``work/moves.json`` (``rushes.moves/1``). The render stage applies the moves to the
+plans slow push-ins, punch-ins at jump cuts and Ken Burns on screen pieces (``rushes.picture.moves``), only where
+what is said (``work/salience.json``) and how (pause, loudness, pitch: ``rushes.picture.prosody``) call for one, under
+``moves.style`` (``subtle`` / ``energetic`` / ``off``), ``moves.max_per_min``, ``moves.min_gap_s``,
+``moves.min_salience``, ``moves.max_upscale`` and ``moves.over_headroom``; writes ``work/moves.json`` (``rushes.moves/1``). The render stage applies the moves to the
 base layer only, before the overlays (``rushes.render.camera``); camoverlay, graphics and captions never zoom.
 
 Every move is an R2 decision (``move:<hash>``) with a reason, listed in the review pack, and reported as a
@@ -22,7 +23,7 @@ from ..util import log
 
 HEADROOM_SIZE = "moves.headroom_size"  # set by the draft tier only: the master's frame, so the draft plans its moves
 LEGIBLE_PX = 18.0  # on-screen text lines shorter than this (output pixels) keep Ken Burns inside the headroom
-INPUTS = ["ingest", "edl", "analysis", "words", "sentences", "flags", "picture", "scan"]
+INPUTS = ["ingest", "edl", "analysis", "words", "sentences", "flags", "picture", "scan", "salience"]
 
 
 def _read(ctx: Ctx, name: str):  # noqa: ANN202
@@ -107,29 +108,102 @@ def move_edits(ctx: Ctx) -> list:
 
 
 def _covered(ctx: Ctx) -> list:
-    """``[f0, f1, id, fade_frames]`` where B-roll or a source-card scene hides the moving A-roll."""
+    """``[a, b, id, fade_frames]`` for B-roll, source-card and face-beat ranges that hide the moving A-roll.
+
+    B-roll and layout ranges are already reduced to their frame-exact opaque intervals; source cards carry their fade
+    length so ``rushes.picture.moves.opaque_ranges`` can remove the translucent edges.
+    """
+    import math  # noqa: PLC0415
+
+    from ..broll import opaque_frames as broll_opaque_frames  # noqa: PLC0415
     from .broll import load_spans  # noqa: PLC0415
-    from .cards import opaque_frames  # noqa: PLC0415
+    from .cards import opaque_frames as card_opaque_frames  # noqa: PLC0415
+    from .layout import face_spans  # noqa: PLC0415
 
     edl = _read(ctx, "edl") or {}
     fps = output_fps(edl, _read(ctx, "ingest"))
-    broll = [[int(s["f0"]), int(s["f1"]), str(s["id"]), round(float(s.get("fade") or 0.0) * fps)] for s in load_spans(ctx)]
-    return sorted([*broll, *opaque_frames(ctx)], key=lambda x: (x[0], x[1], x[2]))
+    card = bool(ctx.p("camoverlay.enabled", False))  # a screen+cam span shows the A-roll in a presenter card: it hides nothing
+    out = [
+        [*ab, str(s["id"]), 0]
+        for s in load_spans(ctx)
+        if not (card and s.get("layout") == "screen+cam") and (ab := broll_opaque_frames(s, fps))
+    ]
+    out.extend(card_opaque_frames(ctx))
+    for f in face_spans(ctx):
+        f0, f1 = int(f["f0"]), int(f["f1"])
+        n_in, n_out = (int(x) for x in f.get("transition_frames") or [0, 0])
+        fin, fout = (float(x) for x in f.get("fade") or [0.0, 0.0])
+        a0 = f0 + n_in if fin <= 0 else max(f0, math.ceil((float(f["out0"]) + fin) * fps - 1e-4) + 2)
+        b0 = f1 - n_out if fout <= 0 else min(f1, math.floor((float(f["out1"]) - fout) * fps + 1e-4) + 1)
+        if b0 > a0:
+            out.append([a0, b0, str(f["id"]), 0])
+    return sorted(out)
+
+
+def _cards(ctx: Ctx) -> list:
+    """``[f0, f1, id]`` of every ``screen+cam`` B-roll span whose presenter card camoverlay draws from the A-roll (a take
+    without a camera rush): the card shows the A-roll's own cuts, which camoverlay dissolves where moves covered them."""
+    from .broll import load_spans  # noqa: PLC0415
+
+    if not ctx.p("camoverlay.enabled", False) or (_read(ctx, "ingest") or {}).get("cam"):
+        return []
+    return [[int(s["f0"]), int(s["f1"]), str(s["id"])] for s in load_spans(ctx) if s.get("layout") == "screen+cam"]
+
+
+def _voice_16k(path):  # noqa: ANN001, ANN202
+    """The voice track as mono float32 at 16 kHz, read in blocks (a long take at 48 kHz is never held as float64)."""
+    import numpy as np  # noqa: PLC0415
+    import soundfile as sf  # noqa: PLC0415
+    from scipy.signal import resample_poly  # noqa: PLC0415
+
+    info = sf.info(str(path))
+    up, down = 16000, int(info.samplerate)
+    g = np.gcd(up, down)
+    parts = []
+    for b in sf.blocks(str(path), blocksize=down * 30, dtype="float32", always_2d=True):
+        m = b.mean(axis=1)
+        parts.append(resample_poly(m, up // g, down // g).astype("float32") if down != up else m)
+    return np.concatenate(parts) if parts else np.zeros(0, "float32")
+
+
+def delivery(ctx: Ctx, sentences: list[dict], words: list[dict]) -> dict[int, dict]:
+    """How each sentence is said (pause before, loudness peak, pitch peak) from the voice track, cheap and on the CPU:
+    the cut stage's own RMS envelope and a short autocorrelation pitch estimate. Nothing without a voice track."""
+
+    from .. import trims  # noqa: PLC0415
+    from ..picture import prosody  # noqa: PLC0415
+
+    env = pitch = None
+    voice = ctx.w("voice.wav")  # always from ingest's voice track (never a derived copy that could go stale)
+    try:
+        if voice.exists():
+            env = trims.envelope_file(voice, 0.01)
+            pitch = prosody.pitch_track(_voice_16k(voice), 16000)
+    except Exception as e:  # noqa: BLE001 - delivery only tips borderline sentences; what is said still drives the moves
+        log(f"moves: no delivery cues ({type(e).__name__}: {e}); using what is said and the pauses only")
+        env = pitch = None
+    return prosody.sentence_prosody(sentences, words, env, pitch)
 
 
 def _inputs(ctx: Ctx) -> list:
     # move_edits writes work/edits_moves.json while the key is computed (as captions does with edits_captions.json)
     from .broll import broll_input  # noqa: PLC0415
     from .cards import cards_input  # noqa: PLC0415
+    from .layout import layout_input  # noqa: PLC0415
 
-    return [ctx.w(f"{n}.json") for n in INPUTS] + move_edits(ctx) + broll_input(ctx) + cards_input(ctx)
+    voice = [ctx.w("voice.wav")] if ctx.w("voice.wav").exists() else []  # the delivery cues read the voice track
+    return (
+        [ctx.w(f"{n}.json") for n in INPUTS] + voice + move_edits(ctx) + broll_input(ctx) + cards_input(ctx) + layout_input(ctx)
+    )
 
 
 @stage(
     "moves",
-    reads=["moves", "render.width", "render.height"],
+    reads=["moves", "render.width", "render.height", "camoverlay.enabled"],
     inputs=_inputs,
     outputs=["work/moves.json"],
+    needs=[*(f"work/{n}.json" for n in (*INPUTS, "broll", "cards", "layout")), "work/voice.wav"],
+    writes=["work/edits_moves.json"],
 )
 def moves(ctx: Ctx) -> None:
     """Plan camera moves on the base picture: push-ins, punch-ins at jump cuts, Ken Burns (applied by render)."""
@@ -144,10 +218,13 @@ def moves(ctx: Ctx) -> None:
         "style": style,
         "max_per_min": float(ctx.p("moves.max_per_min", 0) or 0),
         "max_upscale": float(ctx.p("moves.max_upscale", 0) or 0),
+        "min_gap_s": float(ctx.p("moves.min_gap_s", 0) or 0) or None,  # 0 = the style's
+        "min_salience": float(ctx.p("moves.min_salience", 0) or 0) or None,
         "over_headroom": str(ctx.p("moves.over_headroom", "cap")),
         "headroom": head,
         "vetoes": (_read(ctx, "edits_moves") or {}).get("moves") or [],
         "covered": _covered(ctx),
+        "cards": _cards(ctx),
     }
     if style != "off":
         kb = M.STYLES[style].kb
@@ -155,16 +232,21 @@ def moves(ctx: Ctx) -> None:
     an = _read(ctx, "analysis") or {}
     main = (an.get("rushes") or {}).get("main") or {}
     faces = main.get("faces") if main.get("face_engine") else None
+    words, sentences = _read(ctx, "words") or [], _read(ctx, "sentences") or []
+    sal = _read(ctx, "salience")
+    pro = delivery(ctx, sentences, words) if style != "off" and faces is not None and sal is not None else None
     plan = M.plan(
         edl["pieces"],
-        _read(ctx, "words") or [],
+        words,
         faces,
         fps,
         cfg,
         chapters=edl.get("chapters") or [],
         flags=_read(ctx, "flags") or {},
-        sentences=_read(ctx, "sentences") or [],
+        sentences=sentences,
         cut_sids=edl.get("cut_sentences") or [],
+        salience=(sal or {}).get("sentences") if sal is not None else None,
+        prosody=pro,
     )
     for k, c in enumerate(plan.considered):  # agent mind: one considering + decided pair per choice
         ctx.events.considering(c["subject"], c["candidates"], c["criteria"], c["scores"])

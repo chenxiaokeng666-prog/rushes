@@ -87,16 +87,32 @@ def test_progress_derives_fraction_eta_fps(tmp_path, monkeypatch):
     assert p["fraction"] == 0.5 and p["eta_s"] == 3.0 and p["message"] == "encoding" and "fps" not in p
 
 
-def test_progress_throttled_last_piece_passes(tmp_path, monkeypatch):
+def test_progress_throttled_piece_ends_pass(tmp_path, monkeypatch):
+    """The end of every piece always gets through; progress inside a piece (no piece) is throttled."""
     clock = [0.0]
     monkeypatch.setattr("rushes.events._clock", lambda: clock[0])
     ev, buf = _run_events(tmp_path, throttle=1.0)
     ev.stage_start("render", "picture")
     for k in range(10):
         clock[0] += 0.05
+        ev.progress(fraction=(k + 0.5) / 10)
         ev.progress(piece=k, pieces=10)
     prog = [e for e in _lines(buf) if e["type"] == "progress"]
-    assert [e["piece"] for e in prog] == [0, 9]  # the first, then nothing until the last
+    assert [e["piece"] for e in prog if e.get("piece") is not None] == list(range(10))
+    assert len([e for e in prog if e.get("piece") is None]) == 1  # the first, then throttled
+
+
+def test_progress_fraction_never_runs_backwards_in_a_stage(tmp_path):
+    ev, buf = _run_events(tmp_path)
+    ev.stage_start("render", "picture")
+    for f in (0.86, 0.92, 0.82, 0.90, 1.0):  # a GPU encode that fell back to CPU, as measured in review
+        ev.progress(fraction=f)
+    fr = [e["fraction"] for e in _lines(buf) if e["type"] == "progress"]
+    assert fr == [0.86, 0.92, 0.92, 0.92, 1.0]
+    ev.done("miss")
+    ev.stage_start("qa", "gate")  # a new stage starts from 0 again
+    ev.progress(fraction=0.1)
+    assert _lines(buf)[-1]["fraction"] == 0.1
 
 
 def test_broken_sink_dropped_run_continues(tmp_path):
@@ -235,7 +251,8 @@ def test_property_runner_sequences_well_formed(plan, monkeypatch):
     with tempfile.TemporaryDirectory() as d:
         take = Path(d) / "take"
         take.mkdir()
-        prof = Profile(name="t", path=Path(d) / "t.toml", values={"stages.skip": skip, "hardware.accel": "cpu"})
+        values = {"stages.skip": skip, "hardware.accel": "cpu", "hardware.schedule": "serial"}  # the pre-0020 order
+        prof = Profile(name="t", path=Path(d) / "t.toml", values=values)
         for attempt in range(2):
             ctx = pipeline.Ctx(take=take, outdir=Path(d) / "out", profile=prof)
             ctx.events.throttle_s = 0.0
@@ -259,6 +276,43 @@ def test_property_runner_sequences_well_formed(plan, monkeypatch):
                 else:
                     want = {"fail": "stage_failed", "crash": "internal", "interrupt": "interrupted"}[b]
                     assert e["type"] == "error" and e["kind"] == want
+
+
+@settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(plan=st.lists(st.tuples(st.sampled_from(BEHAVIOURS), st.integers(0, 4)), min_size=1, max_size=6))
+def test_property_dag_runner_sequences_well_formed(plan, monkeypatch):
+    """The same stages run as a DAG (independent, so they overlap): the interleaved stream is still well formed, every
+    stage that started has exactly one terminal event, and the run fails exactly when one stage did."""
+    import tempfile
+    from pathlib import Path
+
+    from rushes import pipeline
+    from rushes.profiles import Profile
+
+    stages = _fake_stages(plan)
+    names = list(stages)
+    monkeypatch.setattr(pipeline, "load_stages", lambda: stages)
+    skip = [n for n, (b, _) in zip(names, plan) if b == "skip"]
+    bad = {n for n, (b, _) in zip(names, plan) if b in ("fail", "crash", "interrupt")}
+    with tempfile.TemporaryDirectory() as d:
+        take = Path(d) / "take"
+        take.mkdir()
+        values = {"stages.skip": skip, "hardware.accel": "cpu", "hardware.parallel": 3}
+        prof = Profile(name="t", path=Path(d) / "t.toml", values=values)
+        ctx = pipeline.Ctx(take=take, outdir=Path(d) / "out", profile=prof)
+        ctx.events.throttle_s = 0.0
+        try:
+            ok = pipeline.run(ctx, only=names)
+        except KeyboardInterrupt:
+            ok = None
+        evs = _read_events(ctx.outdir)
+        assert check_sequence(evs) == [], (plan, evs)
+        started = {e["stage"] for e in evs if e["type"] == "start"}
+        terminal = [e["stage"] for e in evs if e["type"] in ("done", "error")]
+        assert sorted(terminal) == sorted(started)
+        assert (ok is True) == (not bad)
+        if not any(b == "interrupt" for b, _ in plan):
+            assert started == set(names)  # no dependencies: a failure cancels nothing else
 
 
 # ------------------------------------------------------------------------------------------------ contract and CLI
@@ -297,14 +351,16 @@ def _stdout_lines(out: str) -> tuple[list[dict], dict]:
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 def test_sample_run_events_every_stage_in_order(sample_run):
-    """The session's full sample-take run: work/events.ndjson has start then done for every stage, in order."""
+    """The session's full sample-take run (a dag run, ADR 0020): work/events.ndjson has start then done for every
+    stage, each after its dependencies ended (check_sequence), with the lane it ran on."""
     from rushes.pipeline import STAGE_NAMES
 
     evs = _read_events(sample_run.out)
     assert check_sequence(evs) == []
-    assert evs[0]["stages"] == STAGE_NAMES and evs[-1]["ok"] is True
-    assert [e["stage"] for e in evs if e["type"] == "start"] == STAGE_NAMES
-    assert [e["stage"] for e in evs if e["type"] == "done"] == STAGE_NAMES
+    assert evs[0]["stages"] == STAGE_NAMES and evs[0]["mode"] == "dag" and evs[-1]["ok"] is True
+    assert sorted(e["stage"] for e in evs if e["type"] == "start") == sorted(STAGE_NAMES)
+    assert sorted(e["stage"] for e in evs if e["type"] == "done") == sorted(STAGE_NAMES)
+    assert all(e.get("lane") for e in evs if e["type"] in ("start", "done"))
     assert all(e["cache"] in ("miss", "skip") for e in evs if e["type"] == "done")  # a fresh run folder
     assert any(e["type"] == "gate" and e["stage"] == "qa" for e in evs)
     prog = [e for e in evs if e["type"] == "progress" and e["stage"] == "render"]
@@ -322,7 +378,7 @@ def test_rerun_events_on_stdout_cached_hits(sample_run, capfd):
     assert rc == 0 and env["ok"] is True and env["command"] == "run"
     assert check_sequence(evs) == []
     done = {e["stage"]: e["cache"] for e in evs if e["type"] == "done"}
-    assert list(done) == STAGE_NAMES
+    assert sorted(done) == sorted(STAGE_NAMES)
     # a stage that ran in the session run is a hit now; only a stage in stages.skip reports skip
     assert done == {s: {"miss": "hit", "skip": "skip"}[c] for s, c in before.items()}
     assert _read_events(sample_run.out) == evs  # the work file holds the same run
@@ -363,7 +419,7 @@ from .test_matte import fake_matte  # noqa: E402, F401 (fixture)
 from .test_skin import fake_models  # noqa: E402, F401 (fixture)
 
 
-def _piece_events(ctx, stage: str) -> list[dict]:
+def _stage_events(ctx, stage: str) -> list[dict]:
     from rushes.pipeline import load_stages, run_stage
 
     buf = io.StringIO()
@@ -373,13 +429,41 @@ def _piece_events(ctx, stage: str) -> list[dict]:
     ctx.events.end_run(True, None)
     evs = _lines(buf)
     assert check_sequence(evs) == []
-    return [e for e in evs if e["type"] == "progress"]
+    return evs
+
+
+def _piece_events(ctx, stage: str) -> list[dict]:
+    return [e for e in _stage_events(ctx, stage) if e["type"] == "progress" and e.get("piece") is not None]
 
 
 def _assert_two_pieces(prog: list[dict]) -> None:
+    """One event per finished piece; the fraction counts frames (so in-piece progress never runs backwards)."""
     assert [(e["piece"], e["pieces"]) for e in prog] == [(0, 2), (1, 2)]
-    assert prog[0]["fraction"] == 0.5 and prog[-1]["fraction"] == 1.0
-    assert prog[-1]["frames"] > prog[0]["frames"] > 0
+    assert prog[-1]["fraction"] == 1.0 and prog[-1]["frames"] > prog[0]["frames"] > 0
+    assert prog[0]["fraction"] == round(prog[0]["frames"] / prog[-1]["frames"], 4)
+
+
+def _assert_in_piece(evs: list[dict], *, live: bool = True) -> None:
+    """D2-progress: progress (fraction and frames, no piece) arrives inside the pieces, never backwards, and live frames
+    of the frames just made (t_out inside the piece)."""
+    prog = [e for e in evs if e["type"] == "progress"]
+    inner = [e for e in prog if e.get("piece") is None]
+    assert inner, "no progress inside a piece"
+    fr = [e["fraction"] for e in prog if e.get("fraction") is not None]
+    assert fr == sorted(fr), fr
+    assert all(0 < e["frames"] for e in inner)
+    if live:
+        frames = [e for e in evs if e["type"] == "frame"]
+        assert len(frames) > 2 and all(f.get("t_out") is not None for f in frames)
+
+
+@pytest.fixture
+def every_tick(monkeypatch):
+    """No throttles: every frame of a piece reports (a slow engine, compressed in time)."""
+    import rushes.events as E
+
+    monkeypatch.setattr(E, "PIECE_EVERY_S", 0.0)
+    monkeypatch.setattr(E, "FRAME_EVERY_S", 0.0)
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
@@ -544,3 +628,30 @@ def test_dead_reader_on_a_real_pipe_never_fails_the_run(sample_run, capfd):
         os.close(w)
     assert rc == 0 and json.loads(capfd.readouterr().out)["ok"] is True
     assert check_sequence(_read_events(sample_run.out)) == []  # the work file is complete
+
+
+# ------------------------------------------------------------------------------------------------ D2-progress
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_matte_reports_progress_inside_a_piece(ctx_factory, tmp_path, fake_matte, every_tick):  # noqa: F811
+    fake_matte()
+    main = test_matte._ramp_clip(tmp_path / "take.mp4")
+    ctx, _ = test_matte._ctx(ctx_factory, main, 2.0, [(0.2, 0.8), (1.2, 1.9)], present=lambda t: t < 1.0)
+    evs = _stage_events(ctx, "matte")
+    _assert_in_piece(evs)
+    assert any(f["kind"] == "matte" for f in evs if f["type"] == "frame")
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_skin_reports_progress_inside_a_piece(ctx_factory, tmp_path, fake_models, every_tick):  # noqa: F811
+    main = test_skin._face_clip(tmp_path / "take.mkv", 30)
+    ctx, _ = test_skin._ctx(ctx_factory, main, 1.0, [(0.0, 0.4), (0.6, 1.0)], present=lambda t: t < 0.5)
+    _assert_in_piece(_stage_events(ctx, "skin"))
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_bokeh_reports_progress_inside_a_piece(ctx_factory, tmp_path, every_tick):
+    main = test_bokeh._clip(tmp_path / "take.mkv", 30)
+    ctx, _ = test_bokeh._ctx(ctx_factory, main, 1.0, [(0.1, 0.5), (0.6, 0.9)], face=lambda t: t < 0.55)
+    _assert_in_piece(_stage_events(ctx, "bokeh"))

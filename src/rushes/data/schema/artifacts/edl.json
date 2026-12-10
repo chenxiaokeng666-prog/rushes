@@ -35,7 +35,38 @@
     "kept_sentences": {"type": "array", "items": {"type": "integer"}},
     "chapters": {"type": "array", "items": {"type": "object", "required": ["t", "title"], "properties": {"t": {"type": "number"}, "title": {"type": "string"}, "id": {"type": "integer"}}}},
     "topic": {"type": "string"},
+    "intro": {
+      "type": "object",
+      "required": ["place", "requested", "fallback", "reason", "frames", "duration"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^intro:[0-9a-f]{10,}$"},
+        "key": {"type": "array"},
+        "place": {"enum": ["start", "after_hook"]},
+        "requested": {"const": "after_hook"},
+        "fallback": {"type": "boolean"},
+        "source": {"enum": ["rules", "salience"]},
+        "hook_sid": {"type": "integer"},
+        "hook_end": {"type": "number", "minimum": 0},
+        "at_frame": {"type": "integer", "minimum": 0},
+        "at": {"type": "number", "minimum": 0},
+        "at_take": {"type": "number", "minimum": 0},
+        "frames": {"type": "integer", "minimum": 1},
+        "duration": {"type": "number", "exclusiveMinimum": 0},
+        "reason": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false,
+      "description": "Vetoable intro placement. after_hook leaves a frame gap in pieces for the sting; a short edit records a start fallback and reason."
+    },
     "trimmed_words": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "indices of transcript words removed inside kept sentences by word-level trims (work/trims.json); absent when there are none"},
+    "edges": {"type": "object", "description": "how the edit begins and ends (cut, words engine): onset, scene_start, first_word_t0, voice_end, last_word_t1, sentence_end, lead_s, tail_s, source_end_s, and override (an edge fragment kept by edits.json keep)"},
+    "lead_s": {"type": "number", "minimum": 0, "description": "quiet before the first word in the edit (s)"},
+    "tail_s": {"type": "number", "description": "from the last word to the end of the last piece (s)"},
+    "tail_pad_s": {"type": "number", "minimum": 0, "description": "seconds the render holds the last picture (silent) after the edit, where the speech runs straight on in the source and leaves no room for cut.tail"},
+    "master_offset_s": {"type": "number", "minimum": 0, "description": "seconds the master carries in front of the edit (the held lead-in picture or the render.intro clip); external tracks (SRT/VTT, chapters, CMX/OTIO, runtime) add it"},
+    "master_tail_s": {"type": "number", "minimum": 0, "description": "seconds the master carries after the edit (render.outro)"},
+    "lead_pad_s": {"type": "number", "minimum": 0, "description": "seconds the render holds the first picture (silent) in front of the edit, joined like an intro (master.json intro_frames), where the source had no room for cut.lead_in"},
+    "fade_in_s": {"type": "number", "minimum": 0, "description": "picture fade-up (s) where the source had no room for cut.lead_in; 0 = none"},
+    "fade_out_s": {"type": "number", "minimum": 0, "description": "picture fade-down (s) where the source had no room for cut.tail; 0 = none"},
     "reject": {"type": "array", "items": {"type": "string"}},
     "warnings": {"type": "array", "items": {"type": "string"}}
   }

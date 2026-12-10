@@ -15,8 +15,10 @@ rushes serve --root ~/Videos/takes --open
   `rushes serve: http://127.0.0.1:<port>/?t=...` line.
 - `--port` picks a fixed port (default: a free one).
 
-The URL carries a session token; the browser swaps it for a cookie on the first visit. Each start of `rushes serve`
-has a new token, so open the URL it prints each time.
+The URL carries a session token; the browser swaps it for a cookie on the first visit. Rushes keeps one private token
+per served root, so restarting the server does not sign the browser out. Use `rushes serve --new-token` to rotate it;
+all running servers for that root notice the rotation and reject the old token. Anyone who learns a bearer token keeps
+access until you rotate it, so treat the printed URL as a credential.
 
 ## Open it from another computer on your network
 
@@ -33,6 +35,23 @@ It prints a QR code and this warning:
 
 `0.0.0.0`, host names and public addresses are refused. Large camera files are streamed with HTTP range requests, so
 the browser on the other machine can scrub without copying the take.
+
+## Arrange the picture by hand
+
+In the review view, **Arrange** shows a grip on everything you can move. Drag it with a finger, a pen or the mouse,
+or focus it (Tab) and use the arrow keys (on the band and a crop, Shift takes bigger steps). Every grip is at least 44 px.
+
+| What | How | What it changes |
+|---|---|---|
+| The webcam | drag it toward a corner; it snaps to the nearest one. Its handle, or two fingers, resize it | the camera overlay's `corner` (when this build takes `camoverlay.corner`; otherwise it stays on its side) |
+| Graphics and lower thirds | drag to move; they snap to the places the card can take | the card's placement |
+| The captions band | drag the band's pill up or down | `captions.position`, for this take |
+| A punch-in or push-in | seek into it, then drag the crop to move it, pinch (or the wheel, or `+` / `-`) to zoom | the move's framing: centre and scale |
+| The preview | pinch or Ctrl+wheel to zoom, two fingers to pan; `0` or the zoom label fits it again | nothing: only your view |
+
+A change shows at once on the picture and joins the proposed edits. **Apply and re-run from <stage>** saves your
+feedback, applies it and re-runs from the earliest stage it touches (for example `captions` for the band, `moves`
+for a crop). The same feedback can be written by hand: see [Give feedback on a draft](feedback.md).
 
 ## If the page says the UI is not built
 

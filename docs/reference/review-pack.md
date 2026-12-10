@@ -53,11 +53,12 @@ Times are seconds. `src*` is take (source) time, `out*` and `t*` are output time
 | `trims` | a word-level trim inside a kept sentence (`work/trims.json`: filler, repeat, false start), cut or kept | `rush`, `reason`, `text` (its words), `action` (`cut`/`keep`), `why`, `src0`, `src1` (the words), `cut0`, `cut1` (the span removed, cut only), `ref` (the `trim:<rush>:<ms0>-<ms1>` anchor) |
 | `chapters` | a chapter | `t`, `title`, `plan_sid` (the planned sentence, its anchor), `sid` (the kept sentence it opens on), `src` |
 | `captions` | a caption cue | `t0`, `t1`, `text` (one line per row), `src`, `placement` (`baseline`, `style`, `box`) when placed |
-| `graphics` | a graphics card | `kind`, `template`, `params`, `out0`, `out1`, `f0`, `f1`, `src`, `box`, `clip`, `ref` (the stage's own `gfx-NNN-kind` id) |
+| `graphics` | a graphics card | `kind`, `template`, `params`, `reason`, `out0`, `out1`, `f0`, `f1`, `src`, `box`, `clip`, `ref` (the stage's own `gfx-NNN-kind` id) |
 | `overlays` | an overlay of another stage (the camera card) | `kind`, `owner`, `out0`, `out1`, `src0`, `src1`, `box`, `ref` |
 | `sound` | a soundscape choice (only when the soundscape made any): the music per section, the ambience bed, each SFX | `kind` (`music`, `ambience`, `sfx`), `choice` (track, source or SFX asset; `none`), `out0`, `out1`, `reason`, `ref` (the id in `work/audio.json` or `work/sfx.json`), `candidates` (what was weighed) |
 | `broll` | a B-roll span (`work/broll.json`), present when the broll stage placed any | `kind` and `insert` (the insert name), `phrase`, `layout`, `out0`, `out1`, `src` (take time of the anchor word), `reason`, `ref` (the stage's own id) |
 | `cards` | an external source card (`work/cards.json`) | `url`, `phrase`, `out0`, `out1`, `src`, `reason`, `ref` (the stage's own id) |
+| `layout` | a face beat (`work/layout.json`), present when the layout stage placed any | `kind` (`face`), `out0`, `out1`, `src` (take time of the first word), `text`, `reason`, `cues`, `ref` (the stage's own id) |
 
 Top level: `id_scheme` (`rushes.decision-id/1`), `out_fps`, `runtime`, `source_duration`, `counts` per key,
 `warnings`, `inputs` (the run files it read), `missing` (optional files that were absent and what that leaves out) and
@@ -72,7 +73,7 @@ Where the entries come from:
 - **A caption's `src`** is the take-time start of the source word the cue starts on. When that word starts before its
   piece (the cut clips its head), `src` is the word's real start, before the piece.
 - **Graphics** come from `work/graphics.json`, not from their overlay file, so each card is listed once with its
-  template and text. The graphics stage records what each card is tied to (`anchor`: a sentence, with the card's
+  template, text and placement reason. The graphics stage records what each card is tied to (`anchor`: a sentence, with the card's
   ordinal there for an `edits.json` card; the take time of a spoken word; or the end). A card with nothing to tie it
   to has no `anchor` and is snapped (below).
 - **Overlays** of a stage that the profile switches off are left out, as the render leaves them out. An overlay
@@ -100,10 +101,12 @@ no spaces) of the entry's `key`. Graphics and overlays carry their kind, normali
 | `overlay:<kind>:` | owner, kind, and the rush and take-time start |
 | `move:` | the move's kind (`push-in`, `punch-in`, `ken-burns`), rush and the take-time start of its first frame; listed under `moves` only when the moves stage placed any (`work/moves.json`, the same ids); feedback `reject` vetoes the move |
 | `music:` | `["music", <section>]` (intro, body, outro); feedback `reject` sets `sound.music = "none"` for the whole video |
+| `intro:` | the clean take-time sentence boundary after the hook; feedback `reject` sets `intro.place = "start"` |
 | `ambience:` | `["ambience"]`; feedback `reject` sets `sound.ambience = "none"` |
 | `sfx:` | the event kind (graphic, transition, punch-in ...), rush and the take time of the event in ms; feedback `reject` adds the id to `sound.sfx_mute` |
 | `broll:` | the insert name and the take-time start of the span's anchor word (the first matched word); the same ids the broll stage writes to `work/broll.json`; feedback `reject` vetoes the span (edits.json `broll`), `change` is not supported |
 | `card:` | the URL and take-time start of the trigger phrase; feedback `reject` vetoes the card (`edits.json` `cards`), `change` is not supported |
+| `layout:` | `["face", <take-time ms of the beat's first word>]`; the same ids the layout stage writes to `work/layout.json`; feedback `reject` vetoes the beat (edits.json `layout` `{t, hide}`), `change` with `move: {out0, out1}` moves it (a veto plus a pin) |
 
 The rules that make ids stable:
 
