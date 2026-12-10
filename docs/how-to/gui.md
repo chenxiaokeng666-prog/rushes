@@ -1,0 +1,45 @@
+# Open the Rushes studio in your browser
+
+`rushes serve` starts the web studio: watch a run stage by stage, see what the agent is considering and deciding,
+shape the cut, captions and look, then sign off. Everything stays on your machine.
+
+## Start it
+
+```bash
+pip install "rushes[asr,serve]"
+rushes serve --root ~/Videos/takes --open
+```
+
+- `--root` is the folder whose subfolders are takes (default: the current folder).
+- `--open` opens your default browser on the session URL. Without it, copy the URL from the
+  `rushes serve: http://127.0.0.1:<port>/?t=...` line.
+- `--port` picks a fixed port (default: a free one).
+
+The URL carries a session token; the browser swaps it for a cookie on the first visit. Each start of `rushes serve`
+has a new token, so open the URL it prints each time.
+
+## Open it from another computer on your network
+
+Rushes listens on 127.0.0.1 only, unless you pass this machine's private LAN address:
+
+```bash
+rushes serve --root ~/Videos/takes --host 192.168.1.20
+```
+
+It prints a QR code and this warning:
+
+> rushes serve is listening on your local network. It is for a trusted LAN only: never forward this port or expose
+> it to the internet. Anyone with the URL (it holds the token) can run and read your takes.
+
+`0.0.0.0`, host names and public addresses are refused. Large camera files are streamed with HTTP range requests, so
+the browser on the other machine can scrub without copying the take.
+
+## If the page says the UI is not built
+
+A pip-installed Rushes ships the built studio. In a source checkout, build it once (Node 22 or newer):
+
+```bash
+cd ui && npm ci && npm run build
+```
+
+or point `--ui` (or `RUSHES_UI_DIR`) at a built `dist` folder.

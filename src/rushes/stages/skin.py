@@ -728,6 +728,7 @@ def skin(ctx: Ctx) -> None:
                 f"skin: piece {key} {p.frames} frames ({rec['face_frames']} with a face): change {rec['change_mean'] * 255:.3f}/255,"
                 f" texture {rec['texture']:.4f}, shimmer {rec['shimmer'] * 255:.3f}/255"
             )
+            ctx.events.frame(dst, t=p.frames / 2 / out_fps, piece=k, t_out=p.out0 + p.frames / 2 / out_fps)  # live, throttled
             ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
     finally:
         if models is not None and models[1] is not None:
