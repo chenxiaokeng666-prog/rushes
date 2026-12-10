@@ -355,8 +355,16 @@ SPEC: dict[str, dict[str, tuple]] = {
         "warmth": (
             B,
             "voice chain: warmth, on by default: a broad bell (warmth_shelf_db) on the chest, centred at 1.25 x "
-            "the voice's own median pitch (120-200 Hz; 150 Hz when no pitch is measurable), a mud cut at 300 Hz only on "
-            "measured excess, and opt-in saturation and parallel compression (both 0 by default). qa's lowmid and boom gates keep it from turning boxy or boomy.",
+            "the voice's own median pitch (160-200 Hz; 160 Hz when no pitch is measurable), a mud cut at 300 Hz only on "
+            "measured excess, and opt-in saturation and parallel compression (both 0 by default). qa's lowmid and boom "
+            "gates keep it from turning boxy or boomy.",
+            {},
+        ),
+        "warmth_guard": (
+            B,
+            "voice chain, with audio.warmth: ease the chest bell only when the measured voice is at risk of boom: its "
+            "median pitch is below 110 Hz or its 150-400 Hz share is above -3 dB. false always keeps the configured "
+            "warmth_shelf_db.",
             {},
         ),
         "warmth_shelf_db": (

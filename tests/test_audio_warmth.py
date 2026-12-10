@@ -3,6 +3,7 @@ oversampled saturation and parallel compression; and the qa tone gates (lowmid, 
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -53,6 +54,52 @@ def test_warmth_bell_follows_the_voice_and_adds_body():
     body = _band(y, 120, 200) - _band(lo, 120, 200)
     rest = _band(y, 1000, 3000) - _band(lo, 1000, 3000)
     assert 1.0 <= body <= 3.0 and abs(rest) < 0.3
+
+
+def test_warmth_guard_leaves_a_normal_145_hz_voice_at_the_configured_gain():
+    from rushes.audio.chain import warmth
+    from rushes.audiolab import tone_ratios
+
+    x = _voiced(145.0)
+    assert tone_ratios(x, SR)["lowmid_ratio"] < -3.0
+    _, info = warmth(x, SR, shelf_db=2.0, mud_cut=False)
+    assert info["f0_hz"] == pytest.approx(145.0, rel=0.05)
+    assert info["bell_db"] == 2.0
+    assert "eased" not in info.get("bell_reason", "")
+
+
+def test_warmth_guard_eases_a_90_hz_voice():
+    from rushes.audio.chain import warmth
+
+    _, info = warmth(_voiced(90.0), SR, shelf_db=2.0, mud_cut=False)
+    assert info["f0_hz"] < 110.0
+    assert info["bell_db"] < 2.0
+    assert "eased" in info["bell_reason"]
+
+
+def test_warmth_guard_eases_a_voice_with_dominant_150_to_400_hz_energy():
+    from rushes.audio.chain import warmth
+    from rushes.audio.dsp import peaking_sos
+    from rushes.audiolab import tone_ratios
+
+    x = signal.sosfilt(peaking_sos(250.0, 0.8, 6.0, SR), _voiced(145.0)).astype(np.float32)
+    assert tone_ratios(x, SR)["lowmid_ratio"] > -3.0
+    _, info = warmth(x, SR, shelf_db=2.0, mud_cut=False, f0=145.0)
+    assert info["bell_db"] < 2.0
+    assert "eased" in info["bell_reason"]
+
+
+def test_disabled_warmth_guard_never_eases_the_bell():
+    from rushes.audio.chain import warmth
+    from rushes.audio.dsp import peaking_sos
+
+    low = _voiced(90.0)
+    body_heavy = signal.sosfilt(peaking_sos(250.0, 0.8, 6.0, SR), _voiced(145.0)).astype(np.float32)
+    _, low_info = warmth(low, SR, shelf_db=2.0, mud_cut=False, guard=False)
+    _, body_info = warmth(body_heavy, SR, shelf_db=2.0, mud_cut=False, f0=145.0, guard=False)
+    assert low_info["bell_db"] == body_info["bell_db"] == 2.0
+    assert "eased" not in low_info.get("bell_reason", "")
+    assert "eased" not in body_info.get("bell_reason", "")
 
 
 def test_mud_cut_only_on_measured_excess():
@@ -130,8 +177,31 @@ def test_base_profile_has_warmth_on_and_the_extras_off():
     from rushes.profiles import load
 
     p = load("talking-head", hardware="cpu")
-    assert p.get("audio.warmth") is True and p.get("audio.warmth_mud_cut") is True
+    assert p.get("audio.warmth") is True and p.get("audio.warmth_guard") is True and p.get("audio.warmth_mud_cut") is True
     assert p.get("audio.warmth_saturation") == 0.0 and p.get("audio.warmth_parallel") == 0.0
+
+
+def test_default_b_chain_matches_the_nasa_listening_window(tmp_path):
+    """The public-domain 12-42 s listening window is external; opt in with RUSHES_NASA_AUD_WAV."""
+    from rushes.audio.chain import finish
+    from rushes.audiolab import tone_ratios
+
+    value = os.environ.get("RUSHES_NASA_AUD_WAV")
+    if not value or not Path(value).is_file():
+        pytest.skip("set RUSHES_NASA_AUD_WAV to the NASA GISS 30 s listening-window WAV")
+    rep = finish(
+        Path(value),
+        [],
+        {"target_lufs": -14.0, "true_peak": -1.5, "warmth": True, "level_lra": 0.0, "air_db": 0.0},
+        tmp_path / "nasa-b",
+    )
+    y, sr = sf.read(tmp_path / "nasa-b" / "mix.wav", dtype="float32", always_2d=True)
+    tone = tone_ratios(y, sr)
+    assert rep["stages"]["warmth"]["bell_db"] == 2.0
+    assert rep["out"]["I"] == pytest.approx(-14.0, abs=0.05)
+    assert tone["lowmid_ratio"] == pytest.approx(-3.44, abs=0.3)
+    assert tone["sub150_ratio"] == pytest.approx(-11.69, abs=0.3)
+    assert tone["hf_ratio"] == pytest.approx(-25.43, abs=0.3)
 
 
 def _qa(ctx_factory, tmp_path, master: np.ndarray, source: np.ndarray, **Q):  # noqa: ANN001, ANN202
