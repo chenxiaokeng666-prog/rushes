@@ -802,7 +802,26 @@ def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool
         promote_held(ctx)
         return _run(ctx, start, stop, force, only)
     finally:
+        _release_when_done(lock, ctx._shared.pop("stragglers", []))
+
+
+def _release_when_done(lock: RunLock, threads: list) -> None:
+    """Release the run lock now, or, when an interrupted run left stage threads that did not end in time (a long C
+    call: ONNX, OpenCV), from a reaper once they have: no second run may start in the folder while they can still write
+    there. The reaper is not a daemon thread, so the process waits for it on exit; a second Ctrl-C ends the process,
+    and its threads and lock with it."""
+    alive = [t for t in threads if t.is_alive()]
+    if not alive:
         lock.__exit__(None, None, None)
+        return
+    log(f"run: waiting for {', '.join(t.name for t in alive)} to end before the run folder is free (Ctrl-C again to quit now)")
+
+    def reap() -> None:
+        for t in alive:
+            t.join()
+        lock.__exit__(None, None, None)
+
+    threading.Thread(target=reap, name="rushes-run-reaper", daemon=False).start()
 
 
 def schedule_mode(ctx: Ctx) -> str:
@@ -878,11 +897,12 @@ def cancelled(ctx: Ctx) -> bool:
 def stop_threads(ex: Any, children: Any, timeout: float = 30.0) -> list[str]:
     """After an interruption reached the main thread: refuse new processes from the run's threads, kill the ones they
     started (ffmpeg, plugins and their groups), and join every stage and placement thread, so nothing of this run is
-    still going when the run lock is released. The names of threads still alive after ``timeout``."""
-    from .engines.subprocess_adapter import kill_live  # noqa: PLC0415
+    still going when the run lock is released. The threads still alive after ``timeout`` (the run lock waits for them).
 
+    Only this run's processes go (its ``Children``, plugins included: they start from its stage threads); the
+    process-wide plugin registry (``subprocess_adapter.kill_live``) is for the signal handler about to end the process,
+    never for one run among several in one interpreter (``rushes serve``)."""
     children.cancel()
-    kill_live()
     return ex.stop(timeout)
 
 
@@ -999,8 +1019,7 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
             running = list(ex.running())
             cancel_run(ctx)
             alive = stop_threads(ex, children)
-            if alive:
-                log(f"run: {', '.join(alive)} still ending after the interruption")
+            ctx._shared["stragglers"] = alive  # run() holds the lock until they end
             ctx.failed = ctx.failed or ex.failed or (running[0] if running else None)
             done_now = {k for k, r in load_state(ctx)["stages"].items() if r.get("status") == "done"}
             for n in [r for r in running if r not in done_now]:  # never leave "running" behind

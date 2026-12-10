@@ -370,7 +370,7 @@ class Executor:
 
     def stop(self, timeout: float = 30.0) -> list[str]:
         """After an interruption: start nothing more, then wait for every stage and placement thread to end (their
-        child processes are killed by the caller first). The names of threads still alive after ``timeout``."""
+        child processes are killed by the caller first). The threads still alive after ``timeout``."""
         with self._cv:
             self._stopping = True
             for n in self.names:
@@ -380,7 +380,7 @@ class Executor:
         end = time.monotonic() + timeout
         for t in list(self._threads):
             t.join(max(0.0, end - time.monotonic()))
-        return [t.name for t in self._threads if t.is_alive()]
+        return [t for t in self._threads if t.is_alive()]
 
     def running(self) -> dict[str, Placement]:
         with self._cv:

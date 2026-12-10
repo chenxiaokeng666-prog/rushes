@@ -429,3 +429,60 @@ def test_the_cpu_lane_runs_several_stages_and_a_gpu_stage_beside_them_under_the_
                   budget_gb=16.8, poll_s=0.02)  # fmt: skip
     assert ex.run().ok
     assert max(peak) >= 4 and overlapped == ["render"]
+
+
+def test_the_run_lock_is_held_until_every_straggling_stage_thread_has_ended(ctx_factory, monkeypatch):
+    """Re-review: a stage stuck in a long C call outlives stop()'s timeout. The run lock stays held until a reaper has
+    joined it, so a second run cannot start in the folder while the first run's thread may still write there."""
+    from rushes import pipeline
+    from rushes.cache import RunLock
+    from rushes.contract import RushesError
+
+    ctx = ctx_factory()
+    release = threading.Event()
+    stuck = threading.Thread(target=release.wait, name="stage-stuck", daemon=True)
+    stuck.start()
+
+    def interrupted(c, *a):
+        c._shared["stragglers"] = [stuck]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pipeline, "_run", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.run(ctx)
+    with pytest.raises(RushesError):  # still held: the stuck thread may yet write
+        RunLock(ctx.outdir).__enter__()
+    release.set()
+    stuck.join(5)
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            with RunLock(ctx.outdir):
+                break
+        except RushesError:
+            assert time.monotonic() < deadline, "the reaper never released the run lock"
+            time.sleep(0.05)
+
+
+def test_an_interruption_kills_only_this_runs_processes(tmp_path):
+    """Re-review: another run's plugin in the same interpreter (rushes serve) survives this run's Ctrl-C."""
+    import subprocess
+
+    from rushes import procs
+    from rushes.engines import subprocess_adapter as sa
+    from rushes.pipeline import stop_threads
+
+    other = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    with sa._LIVE_LOCK:
+        sa._LIVE.add(other)
+    try:
+        ex = Executor(["a"], {}, lambda n: Placement("cpu", 0.1), lambda n, pl: True)
+        assert ex.run().ok
+        stop_threads(ex, procs.Children(), timeout=1)
+        with pytest.raises(subprocess.TimeoutExpired):  # still alive (a kill is reaped within milliseconds)
+            other.wait(0.5)
+    finally:
+        with sa._LIVE_LOCK:
+            sa._LIVE.discard(other)
+        other.kill()
+        other.wait()
