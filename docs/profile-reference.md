@@ -249,7 +249,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `enabled` | boolean |  | Capture named external pages and show them as tilted source cards over a blurred, dim A-roll plate. Off by default; needs the optional cards extra and its Chromium browser. |
+| `enabled` | boolean |  | Experimental, off by default: capture named external pages and show them as tilted source cards over a blurred, dim A-roll plate. Needs the optional cards extra and its Chromium browser. |
 | `tilt_deg` | number | 3..6 | Clockwise source-card tilt in degrees. |
 | `min_s` | number | 3..6 | Minimum source-card duration in seconds. |
 | `max_s` | number | 3..6 | Maximum source-card duration in seconds. |

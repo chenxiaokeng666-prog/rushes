@@ -11,11 +11,14 @@ import http.client
 import importlib
 import ipaddress
 import json
+import os
 import queue
 import re
+import signal
 import socket
 import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -50,6 +53,52 @@ _HOP_HEADERS = {
     "transfer-encoding",
     "upgrade",
 }
+_RESPONSE_BLOCK_HEADERS = _HOP_HEADERS | {
+    "alt-svc",
+    "authentication-info",
+    "content-length",
+    "link",
+    "nel",
+    "proxy-authentication-info",
+    "report-to",
+    "reporting-endpoints",
+    "set-cookie",
+    "set-cookie2",
+    "speculation-rules",
+    "www-authenticate",
+    "x-dns-prefetch-control",
+}
+_CREDENTIAL_HEADER_MARKERS = (
+    "access-token",
+    "api-key",
+    "apikey",
+    "auth-token",
+    "authorization",
+    "cookie",
+    "credential",
+    "csrf-token",
+    "password",
+    "passwd",
+    "security-token",
+    "secret",
+    "session-token",
+    "xsrf-token",
+)
+_MAX_BOX_WORDS = 12_000
+_MAX_BOX_PHRASE_WORDS = 24
+_MAX_BOX_TEXT_NODES = 20_000
+_DISABLED_SPECULATIVE_FEATURES = (
+    "NetworkPrediction",
+    "NoStatePrefetch",
+    "OptimizationHints",
+    "PreconnectOnRedirect",
+    "PreconnectToSearch",
+    "Prerender2",
+    "SpeculationRules",
+    "SpeculationRulesFetchFromHeader",
+    "SpeculationRulesPrefetchProxy",
+    "SpeculationRulesPrefetchWithSubresources",
+)
 
 
 def clean_url(raw: str) -> str:
@@ -78,18 +127,42 @@ def safe_url(raw: str) -> str:
     return clean_url(raw) or "invalid HTTP(S) URL"
 
 
-def safe_error(error: object) -> str:
-    """Strip query strings and fragments from every HTTP(S) URL embedded in an exception message."""
+def _sanitize_text_urls(raw: object) -> str:
+    """Remove URL credentials, queries and fragments from non-error text that may be persisted."""
 
     def replace(match: re.Match) -> str:
         return safe_url(match.group(0))
 
-    return URL_RE.sub(replace, str(error))
+    return URL_RE.sub(replace, str(raw))
+
+
+def safe_error(error: object) -> str:
+    """Map an exception to the fixed source-card error vocabulary used by artifacts and logs."""
+    message = str(error).casefold()
+    if isinstance(error, TimeoutError) or "deadline" in message or "timed out" in message or "timeout" in message:
+        return "request wall-clock deadline exceeded"
+    if "non-public" in message:
+        return "non-public address blocked"
+    if "disallowed port" in message:
+        return "network port blocked"
+    if "card responses exceed" in message or "card byte" in message:
+        return "card responses exceed the total limit"
+    if "response exceeds" in message or "header limit" in message or "gzip" in message:
+        return "response exceeds the byte limit"
+    if "redirect" in message:
+        return "redirect blocked"
+    if "content encoding" in message or "encoded response" in message:
+        return "response encoding blocked"
+    if "http(s)" in message or "request url" in message:
+        return "invalid request URL"
+    if "phrase" in message and "not found" in message:
+        return "source phrase not found"
+    return "source card operation failed"
 
 
 def safe_phrase(raw: object) -> str:
     """Text safe to persist: embedded HTTP(S) URLs never retain credentials, queries or fragments."""
-    return safe_error(str(raw)).strip()
+    return _sanitize_text_urls(raw).strip()
 
 
 def safe_card_data(value):  # noqa: ANN001, ANN201
@@ -124,6 +197,88 @@ class _FetchedResponse:
     status: int
     headers: dict[str, str]
     body: bytes
+    accounted_bytes: int | None = None
+
+    @property
+    def size(self) -> int:
+        """Bytes charged to the response/card budgets, including its response head."""
+        if self.accounted_bytes is not None:
+            return self.accounted_bytes
+        return _mapping_response_head_bytes(self.status, self.headers) + len(self.body)
+
+
+def _mapping_response_head_bytes(status: int, headers: dict[str, str]) -> int:
+    head = len(f"HTTP/1.1 {int(status)}\r\n".encode("ascii")) + 2
+    return head + sum(
+        len(str(name).encode("latin-1", "replace")) + len(str(value).encode("latin-1", "replace")) + 4
+        for name, value in headers.items()
+    )
+
+
+def _response_head_bytes(response, headers: list[tuple[object, object]]) -> int:  # noqa: ANN001
+    version = {9: "HTTP/0.9", 10: "HTTP/1.0", 11: "HTTP/1.1"}.get(getattr(response, "version", 11), "HTTP/1.1")
+    status = int(getattr(response, "status", 0))
+    reason = str(getattr(response, "reason", "") or "")
+    size = len(f"{version} {status} {reason}\r\n".encode("latin-1", "replace")) + 2
+    return size + sum(
+        len(str(name).encode("latin-1", "replace")) + len(str(value).encode("latin-1", "replace")) + 4 for name, value in headers
+    )
+
+
+class _CountingReader:
+    """Charge bytes consumed beneath HTTPResponse, including chunk framing and trailers."""
+
+    def __init__(self, reader, max_bytes: int):  # noqa: ANN001
+        self._reader = reader
+        self._max_bytes = max_bytes
+        self.total = 0
+
+    def _charge(self, data: bytes) -> bytes:
+        self.total += len(data)
+        if self.total > self._max_bytes:
+            raise ValueError(f"response exceeds the {self._max_bytes}-byte body limit")
+        return data
+
+    def read(self, *args, **kwargs) -> bytes:  # noqa: ANN002, ANN003
+        return self._charge(self._reader.read(*args, **kwargs))
+
+    def read1(self, *args, **kwargs) -> bytes:  # noqa: ANN002, ANN003
+        return self._charge(self._reader.read1(*args, **kwargs))
+
+    def readline(self, *args, **kwargs) -> bytes:  # noqa: ANN002, ANN003
+        return self._charge(self._reader.readline(*args, **kwargs))
+
+    def __getattr__(self, name: str):  # noqa: ANN201
+        return getattr(self._reader, name)
+
+
+def _credential_header(name: object) -> bool:
+    folded = re.sub(r"[^a-z0-9]+", "-", str(name).casefold()).strip("-")
+    parts = folded.split("-")
+    return (
+        folded == "referer"
+        or any(part in {"auth", "authentication", "token"} for part in parts)
+        or folded == "key"
+        or folded.endswith("-key")
+        or any(marker in folded for marker in _CREDENTIAL_HEADER_MARKERS)
+    )
+
+
+def _sanitize_request_headers(headers: dict | None) -> dict[str, str]:
+    return {
+        str(name): str(value)
+        for name, value in (headers or {}).items()
+        if str(name).casefold() not in _HOP_HEADERS | {"host", "content-length", "accept-encoding"}
+        and not _credential_header(name)
+    }
+
+
+def _sanitize_response_headers(headers: dict[str, str]) -> dict[str, str]:
+    return {
+        str(name).casefold(): str(value)
+        for name, value in headers.items()
+        if str(name).casefold() not in _RESPONSE_BLOCK_HEADERS | {"content-encoding"} and not _credential_header(name)
+    }
 
 
 def _normalize_request_url(raw: str) -> tuple[str, str, int]:
@@ -149,6 +304,57 @@ def _normalize_request_url(raw: str) -> tuple[str, str, int]:
     if port != (443 if scheme == "https" else 80):
         netloc += f":{port}"
     return urlunsplit((scheme, netloc, parsed.path or "/", parsed.query, "")), host, port
+
+
+def _legacy_ipv4_literal(host: str) -> ipaddress.IPv4Address | None:
+    """Parse the decimal/octal/hex and shortened IPv4 forms accepted by network stacks."""
+    if not re.fullmatch(r"[0-9a-fA-FxX.]+", host):
+        return None
+
+    def component(raw: str) -> int:
+        if raw.casefold().startswith("0x"):
+            return int(raw[2:], 16)
+        if len(raw) > 1 and raw.startswith("0"):
+            return int(raw[1:] or "0", 8)
+        return int(raw, 10)
+
+    parts = host.split(".")
+    if not 1 <= len(parts) <= 4 or any(not part for part in parts):
+        return None
+    try:
+        values = [component(part) for part in parts]
+    except ValueError:
+        return None
+    widths = {1: (32,), 2: (8, 24), 3: (8, 8, 16), 4: (8, 8, 8, 8)}[len(values)]
+    if any(value < 0 or value >= 1 << width for value, width in zip(values, widths, strict=True)):
+        return None
+    packed = 0
+    for value, width in zip(values, widths, strict=True):
+        packed = (packed << width) | value
+    return ipaddress.IPv4Address(packed)
+
+
+def _literal_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return _legacy_ipv4_literal(host)
+
+
+def _public_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if not address.is_global:
+        return False
+    if isinstance(address, ipaddress.IPv6Address):
+        embedded = address.ipv4_mapped or address.sixtofour
+        if embedded is None and address in ipaddress.IPv6Network("::/96"):
+            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        if embedded is None and address in ipaddress.IPv6Network("64:ff9b::/96"):
+            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        if embedded is not None and not embedded.is_global:
+            return False
+        if address.teredo is not None and any(not item.is_global for item in address.teredo):
+            return False
+    return True
 
 
 def _resolve_with_deadline(resolver, host: str, port: int, deadline: float | None, clock):  # noqa: ANN001
@@ -190,7 +396,9 @@ def _resolve_public_target(
         raise ValueError(f"{safe_url(target)}: non-public host")
     addresses: list[tuple[int, ipaddress.IPv4Address | ipaddress.IPv6Address]] = []
     try:
-        literal = ipaddress.ip_address(host)
+        literal = _literal_address(host)
+        if literal is None:
+            raise ValueError
         family = socket.AF_INET6 if literal.version == 6 else socket.AF_INET
         addresses.append((family, literal))
     except ValueError:
@@ -211,7 +419,7 @@ def _resolve_public_target(
             addresses.append((family, address))
     if not addresses:
         raise ValueError(f"{safe_url(target)}: host resolved to no addresses")
-    if any(not address.is_global for _family, address in addresses):
+    if any(not _public_address(address) for _family, address in addresses):
         raise ValueError(f"{safe_url(target)}: host resolves to a non-public address")
     family, address = addresses[0]
     return _ResolvedTarget(target, host, port, family, str(address))
@@ -300,6 +508,53 @@ def _deadline_watchdog(connection, deadline: float, clock):  # noqa: ANN001
     return timer
 
 
+def _zlib_decode(data: bytes, *, wbits: int, max_bytes: int) -> bytes:
+    decoder = zlib.decompressobj(wbits)
+    chunks: list[bytes] = []
+    size = 0
+    for offset in range(0, len(data), _READ_CHUNK_BYTES):
+        pending = data[offset : offset + _READ_CHUNK_BYTES]
+        while pending:
+            chunk = decoder.decompress(pending, max_bytes + 1 - size)
+            pending = decoder.unconsumed_tail
+            size += len(chunk)
+            if size > max_bytes or pending and size >= max_bytes:
+                raise ValueError(f"response exceeds the {max_bytes}-byte limit")
+            chunks.append(chunk)
+    tail = decoder.flush(max_bytes + 1 - size)
+    size += len(tail)
+    if size > max_bytes:
+        raise ValueError(f"response exceeds the {max_bytes}-byte limit")
+    if not decoder.eof or decoder.unused_data:
+        raise ValueError("invalid response content encoding")
+    chunks.append(tail)
+    return b"".join(chunks)
+
+
+def _decode_response_body(body: bytes, content_encoding: str, max_bytes: int) -> bytes:
+    encodings = [item.strip().casefold() for item in content_encoding.split(",") if item.strip()]
+    decoded = body
+    for encoding in reversed(encodings):
+        if encoding == "identity":
+            continue
+        if encoding in ("gzip", "x-gzip"):
+            try:
+                decoded = _zlib_decode(decoded, wbits=16 + zlib.MAX_WBITS, max_bytes=max_bytes)
+            except zlib.error:
+                raise ValueError("invalid response content encoding") from None
+        elif encoding == "deflate":
+            try:
+                decoded = _zlib_decode(decoded, wbits=zlib.MAX_WBITS, max_bytes=max_bytes)
+            except zlib.error:
+                try:
+                    decoded = _zlib_decode(decoded, wbits=-zlib.MAX_WBITS, max_bytes=max_bytes)
+                except zlib.error:
+                    raise ValueError("invalid response content encoding") from None
+        else:
+            raise ValueError("unsupported response content encoding")
+    return decoded
+
+
 def _fetch_once(
     url: str,
     *,
@@ -314,18 +569,14 @@ def _fetch_once(
     deadline: float | None = None,
     clock=time.monotonic,  # noqa: ANN001
 ) -> _FetchedResponse:
-    """Fetch one IP-pinned HTTP hop within a body-size limit and an absolute wall-clock deadline."""
+    """Fetch one IP-pinned HTTP hop within a decoded response-size and wall-clock limit."""
     deadline = min(deadline or float("inf"), clock() + max(float(timeout_s), 0.001))
     target = resolved or _resolve_public_target(url, resolver=resolver, deadline=deadline, clock=clock)
     _remaining_seconds(deadline, clock)
     request_url, _host, _port = _normalize_request_url(url)
     if request_url != target.url:
         target = _resolve_public_target(url, resolver=resolver, deadline=deadline, clock=clock)
-    clean_headers = {
-        str(name): str(value)
-        for name, value in (headers or {}).items()
-        if str(name).casefold() not in _HOP_HEADERS | {"host", "content-length", "accept-encoding"}
-    }
+    clean_headers = _sanitize_request_headers(headers)
     clean_headers["Accept-Encoding"] = "identity"
     connection = None
     watchdog = None
@@ -336,34 +587,49 @@ def _fetch_once(
         _set_connection_timeout(connection, _remaining_seconds(deadline, clock))
         response = connection.getresponse()
         _remaining_seconds(deadline, clock)
+        raw_headers = list(response.getheaders())
+        header_bytes = _response_head_bytes(response, raw_headers)
+        if header_bytes > max_bytes:
+            raise ValueError(f"response exceeds the {max_bytes}-byte limit")
         response_headers: dict[str, str] = {}
-        for name, value in response.getheaders():
+        for name, value in raw_headers:
             key = str(name).casefold()
-            if key not in _HOP_HEADERS:
-                response_headers[key] = str(value)
+            if key not in _RESPONSE_BLOCK_HEADERS - {"content-length"} and not _credential_header(name):
+                if key == "content-encoding" and key in response_headers:
+                    response_headers[key] += ", " + str(value)
+                else:
+                    response_headers[key] = str(value)
         try:
             content_length = int(response_headers.get("content-length", ""))
         except ValueError:
             content_length = -1
-        if content_length > max_bytes:
+        body_limit = max_bytes - header_bytes
+        if content_length > body_limit:
             raise ValueError(f"response exceeds the {max_bytes}-byte limit")
+        raw_reader = None
+        if getattr(response, "fp", None) is not None:
+            raw_reader = _CountingReader(response.fp, body_limit)
+            response.fp = raw_reader
         chunks: list[bytes] = []
         size = 0
         while True:
             _set_connection_timeout(connection, _remaining_seconds(deadline, clock))
-            chunk = response.read1(min(_READ_CHUNK_BYTES, max_bytes + 1 - size))
+            chunk = response.read1(min(_READ_CHUNK_BYTES, body_limit + 1 - size))
             _remaining_seconds(deadline, clock)
             if not chunk:
                 break
             size += len(chunk)
-            if size > max_bytes:
+            if size > body_limit:
                 raise ValueError(f"response exceeds the {max_bytes}-byte limit")
             chunks.append(chunk)
-        return _FetchedResponse(int(response.status), response_headers, b"".join(chunks))
+        encoded = b"".join(chunks)
+        decoded = _decode_response_body(encoded, response_headers.get("content-encoding", "identity"), body_limit)
+        fulfilled_headers = _sanitize_response_headers(response_headers)
+        raw_bytes = raw_reader.total if raw_reader is not None else len(encoded)
+        accounted = header_bytes + max(raw_bytes, len(decoded))
+        return _FetchedResponse(int(response.status), fulfilled_headers, decoded, accounted)
     except Exception as e:
-        detail = safe_error(e)
-        suffix = f": {detail}" if detail else ""
-        raise RuntimeError(f"{safe_url(target.url)}: upstream request failed ({type(e).__name__}{suffix})") from None
+        raise RuntimeError(safe_error(e)) from None
     finally:
         if watchdog is not None:
             watchdog.cancel()
@@ -387,6 +653,7 @@ def _guarded_goto(
     card_deadline = min(card_deadline or float("inf"), clock() + MAX_CARD_SECONDS)
     card_bytes = 0
     budget_lock = threading.Lock()
+    fetch_lock = threading.Lock()
 
     def fail(kind: str, error: object) -> None:
         failure.setdefault("error", (kind, safe_error(error)))
@@ -399,6 +666,7 @@ def _guarded_goto(
         current_url = request_url
         current_method = method
         current_body = body
+        headers = _sanitize_request_headers(headers)
         for redirect_count in range(MAX_REDIRECTS + 1):
             request_deadline = min(card_deadline, clock() + MAX_REQUEST_SECONDS)
             _remaining_seconds(request_deadline, clock)
@@ -419,10 +687,12 @@ def _guarded_goto(
                 clock=clock,
             )
             _remaining_seconds(request_deadline, clock)
-            if len(response.body) > MAX_RESPONSE_BYTES:
+            if response.size > MAX_RESPONSE_BYTES:
                 raise ValueError(f"response exceeds the {MAX_RESPONSE_BYTES}-byte limit")
+            if response.size > remaining_card_bytes:
+                raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
             with budget_lock:
-                card_bytes += len(response.body)
+                card_bytes += response.size
                 if card_bytes > MAX_CARD_BYTES:
                     raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
             if not (300 <= response.status < 400):
@@ -455,13 +725,23 @@ def _guarded_goto(
             request_body = getattr(request, "post_data_buffer", None)
             if callable(request_body):
                 request_body = request_body()
-            response = fetch_terminal(
-                request_url,
-                method=str(getattr(request, "method", "GET")),
-                headers=request_headers,
-                body=request_body,
+            with fetch_lock:
+                response = fetch_terminal(
+                    request_url,
+                    method=str(getattr(request, "method", "GET")),
+                    headers=request_headers,
+                    body=request_body,
+                )
+            content_encoding = next(
+                (value for name, value in response.headers.items() if str(name).casefold() == "content-encoding"), ""
             )
-            route.fulfill(status=response.status, headers=response.headers, body=response.body)
+            if content_encoding and str(content_encoding).casefold() != "identity":
+                raise ValueError("encoded response was not decoded")
+            route.fulfill(
+                status=response.status,
+                headers=_sanitize_response_headers(response.headers),
+                body=response.body,
+            )
         except (TypeError, ValueError) as e:
             fail("value", e)
             route.abort("blockedbyclient")
@@ -533,22 +813,25 @@ def cache_path(url: str, day: str | None = None, root: Path | None = None) -> Pa
     return Path(root or user_cache_dir() / "cards") / f"{today}-{key}"
 
 
-_BOXES_JS = r"""
+_BOXES_JS = (
+    r"""
 ({phrase, scale}) => {
   const norm = s => (s.toLocaleLowerCase().match(/[\p{L}\p{N}']+/gu) || []);
   const want = norm(phrase);
+  if (!want.length || want.length > __MAX_PHRASE_WORDS__) return [];
   const words = [];
   const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = walk.nextNode())) {
+  let node, nodes = 0;
+  while (nodes++ < __MAX_TEXT_NODES__ && words.length < __MAX_WORDS__ && (node = walk.nextNode())) {
     const parent = node.parentElement;
     if (!parent || ['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(parent.tagName)) continue;
     const text = node.nodeValue || '';
     const rx = /[\p{L}\p{N}']+/gu;
     let m;
-    while ((m = rx.exec(text))) words.push({node, start: m.index, end: m.index + m[0].length, tok: m[0].toLocaleLowerCase()});
+    while (words.length < __MAX_WORDS__ && (m = rx.exec(text)))
+      words.push({node, start: m.index, end: m.index + m[0].length, tok: m[0].toLocaleLowerCase()});
   }
-  if (!want.length || words.length < want.length) return [];
+  if (words.length < want.length) return [];
   const dist = (a, b) => {
     const d = Array.from({length: a.length + 1}, (_, i) => [i, ...Array(b.length).fill(0)]);
     for (let j = 0; j <= b.length; j++) d[0][j] = j;
@@ -570,7 +853,65 @@ _BOXES_JS = r"""
     return {x: rect.x * scale, y: (rect.y + scrollY) * scale, w: rect.width * scale, h: rect.height * scale};
   }).filter(r => r.w > 0 && r.h > 0);
 }
-"""
+""".replace("__MAX_WORDS__", str(_MAX_BOX_WORDS))
+    .replace("__MAX_PHRASE_WORDS__", str(_MAX_BOX_PHRASE_WORDS))
+    .replace("__MAX_TEXT_NODES__", str(_MAX_BOX_TEXT_NODES))
+)
+
+
+def _playwright_driver_pid(manager) -> int | None:  # noqa: ANN001
+    client = getattr(manager, "_client", None)
+    transport = getattr(client, "_transport", None)
+    process = getattr(transport, "_proc", None)
+    pid = getattr(process, "pid", None)
+    return int(pid) if isinstance(pid, int) and pid > 0 else None
+
+
+def _evaluate_before_deadline(page, browser, manager, script: str, arg, deadline: float):  # noqa: ANN001, ANN201
+    """Evaluate bounded DOM work while a watchdog owns the remaining card deadline."""
+    remaining = _remaining_seconds(deadline, time.monotonic)
+    expired = threading.Event()
+    driver_pid = _playwright_driver_pid(manager)
+
+    def expire() -> None:
+        expired.set()
+        if driver_pid is not None:
+            try:
+                os.kill(driver_pid, signal.SIGTERM)
+                return
+            except OSError:
+                pass
+        for owner in (page, browser):
+            close = getattr(owner, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - the watchdog is already on the failure path
+                    pass
+
+    watchdog = threading.Timer(remaining, expire)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        result = page.evaluate(script, arg) if arg is not None else page.evaluate(script)
+    except Exception:
+        if expired.is_set():
+            raise TimeoutError("card deadline exceeded during DOM evaluation") from None
+        raise
+    finally:
+        watchdog.cancel()
+    if expired.is_set() or time.monotonic() >= deadline:
+        raise TimeoutError("card deadline exceeded during DOM evaluation")
+    return result
+
+
+def _close_quietly(owner) -> None:  # noqa: ANN001
+    close = getattr(owner, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - preserve the capture error that caused cleanup
+            pass
 
 
 def capture_page(
@@ -603,12 +944,17 @@ def capture_page(
     tmp = folder / "page.part.png"
     browser_timeout_ms = min(max(int(timeout_ms), 1), int(MAX_CARD_SECONDS * 1000))
     card_deadline = time.monotonic() + MAX_CARD_SECONDS
-    with sync_playwright() as pw:
+    manager = sync_playwright()
+    with manager as pw:
         browser = pw.chromium.launch(
             headless=True,
             timeout=min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000))),
             args=[
                 "--disable-background-networking",
+                "--disable-preconnect",
+                "--dns-prefetch-disable",
+                f"--disable-features={','.join(_DISABLED_SPECULATIVE_FEATURES)}",
+                "--disable-blink-features=SpeculationRules,SpeculationRulesFetchFromHeader,SpeculationRulesPrefetchProxy,SpeculationRulesPrefetchWithSubresources",
                 "--host-resolver-rules=MAP * ~NOTFOUND",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                 "--webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -626,6 +972,9 @@ def capture_page(
             )
             try:
                 context.clear_cookies()
+                clear_permissions = getattr(context, "clear_permissions", None)
+                if callable(clear_permissions):
+                    clear_permissions()
                 page = context.new_page()
                 remaining_ms = min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000)))
                 page.set_default_timeout(remaining_ms)
@@ -633,8 +982,13 @@ def capture_page(
                 remaining_ms = min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000)))
                 page.set_default_timeout(remaining_ms)
                 page.screenshot(path=str(tmp), full_page=True, animations="disabled", timeout=remaining_ms)
-                boxes = page.evaluate(_BOXES_JS, {"phrase": phrase, "scale": 2})
-                meta = page.evaluate(
+                boxes = _evaluate_before_deadline(
+                    page, browser, manager, _BOXES_JS, {"phrase": phrase, "scale": 2}, card_deadline
+                )
+                meta = _evaluate_before_deadline(
+                    page,
+                    browser,
+                    manager,
                     """() => {
                       const content = sels => { for (const s of sels) { const e = document.querySelector(s); if (e && e.content) return e.content; } return ''; };
                       return {
@@ -642,13 +996,15 @@ def capture_page(
                         publisher: content(['meta[property="og:site_name"]', 'meta[name="publisher"]', 'meta[name="application-name"]']),
                         date: content(['meta[property="article:published_time"]', 'meta[name="date"]', 'meta[name="publication_date"]'])
                       };
-                    }"""
+                    }""",
+                    None,
+                    card_deadline,
                 )
                 meta = safe_card_data(meta)
             finally:
-                context.close()
+                _close_quietly(context)
         finally:
-            browser.close()
+            _close_quietly(browser)
     tmp.replace(image)
     with Image.open(image) as im:
         width, height = im.size

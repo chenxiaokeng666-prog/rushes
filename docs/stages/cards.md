@@ -1,11 +1,11 @@
 # Source cards (`cards`)
 
-The optional `cards` stage captures a named external web page and floats the capture over the edit for the sentence
+The experimental, off-by-default `cards` stage captures a named external web page and floats the capture over the edit for the sentence
 that names it. The page is tilted 3--6 degrees with a soft shadow. The lower picture layers become a blurred, dim
 plate, while a yellow marker sweeps across the cited phrase in time with the spoken words. A monospace caption credits
 the publisher, path and page date.
 
-It is off by default. Install its browser support explicitly:
+It is experimental and off by default. Install its browser support explicitly:
 
 ```bash
 pip install 'rushes[cards]' && playwright install chromium
@@ -41,10 +41,15 @@ never tilted or turned into a card. The registered card box also makes caption a
 
 ## Capture and privacy
 
-The stage launches a fresh browser context with no saved state, clears cookies, requests dark mode, and uses a
-1920x1080 viewport at device scale 2. Navigation has a timeout. It never loads credentials or an existing browser
-profile. A successful capture is cached by the query- and fragment-free URL and the current date. Every destination
-must resolve only to public addresses, including each redirect hop.
+The stage launches a fresh incognito browser context with no saved state, clears cookies, requests dark mode, and uses
+a 1920x1080 viewport at device scale 2. JavaScript and Chromium's preconnect, prefetch, DNS-prefetch and speculative
+loading paths are disabled. Every HTTP request is resolved to public addresses and fetched by the IP-pinned Python
+fetcher, including each redirect hop; Chromium receives only the bounded response. Request credentials and response
+authentication/cookie headers are discarded. A successful capture is cached by the query- and fragment-free URL and
+the current date.
+
+Each response, including its headers and any Python-decoded content encoding, is limited to 5 MB; all responses for a
+card are limited to 15 MB. Navigation, screenshots and bounded DOM inspection share one 30-second card deadline.
 
 The browser finds the trigger phrase in visible page text with a fuzzy token match and returns each word's rectangle.
 Those rectangles become the marker sweep. A page where the phrase cannot be located is skipped with a warning rather

@@ -45,8 +45,8 @@ def browser_info() -> dict:
         sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
         with sync_playwright() as pw:
             executable = Path(pw.chromium.executable_path)
-    except Exception as e:  # noqa: BLE001 - an incomplete optional install is a cache input, not a crash
-        return info | {"chromium_error": type(e).__name__}
+    except Exception:  # noqa: BLE001 - an incomplete optional install is a cache input, not a crash
+        return info | {"chromium_error": "browser inspection failed"}
     info["chromium_path"] = hashlib.sha256(str(executable).encode()).hexdigest()[:16]
     info["chromium_exists"] = executable.is_file()
     if executable.is_file():
@@ -220,7 +220,12 @@ def cards(ctx: Ctx) -> None:
     except EngineError as e:
         msg = f"cards: graphics engine unavailable; {len(p.cards)} source card(s) skipped"
         _notice(ctx, msg, e.fix or "rushes tools install hyperframes")
-        _record(ctx, msg, dropped=p.dropped + [{**c, "reason": str(e)} for c in p.cards], notice={"message": msg, "fix": e.fix})
+        _record(
+            ctx,
+            msg,
+            dropped=p.dropped + [{**c, "reason": "graphics engine unavailable"} for c in p.cards],
+            notice={"message": msg, "fix": e.fix},
+        )
         return
 
     template = resolve("source-card/clean")
@@ -308,11 +313,9 @@ def cards(ctx: Ctx) -> None:
             raise
         except Exception as e:  # noqa: BLE001 - one unreachable page does not lose the rest of the cards
             detail = C.safe_error(e)
-            reason = f"capture/render failed: {type(e).__name__}: {detail}"
+            reason = f"capture/render failed: {detail}"
             dropped.append(card | {"reason": reason})
-            browser_missing = any(
-                word in f"{type(e).__name__}: {detail}".lower() for word in ("playwright", "browser", "executable")
-            )
+            browser_missing = isinstance(e, (ImportError, ModuleNotFoundError))
             if browser_missing:
                 browser_failure = reason
             _notice(
