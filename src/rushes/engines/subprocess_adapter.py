@@ -32,7 +32,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from .. import util
+from .. import procs, util
 from ..util import log
 from .ports import ENGINE_ERROR_KINDS, PORTS, EngineCtx, EngineError, Manifest, port, validate_manifest_fields
 
@@ -184,6 +184,7 @@ class SubprocessEngine:
                         errors="replace",
                         start_new_session=POSIX,
                     )
+                    procs.put_in_job(proc)  # Windows: the plugin and what it starts go together
                     _LIVE.add(proc)
             except OSError as e:
                 raise EngineError("unavailable", f"{name}: cannot start: {e}") from e
@@ -327,9 +328,12 @@ def kill_live() -> None:
 def _kill(proc: subprocess.Popen) -> None:
     """Kill the plugin and anything it started. On POSIX the whole process group goes, even after the plugin itself
     exited (called before ``wait()``, so the group id cannot have been reused)."""
+    job = getattr(proc, "_rushes_job", None)
     try:
         if POSIX:
             os.killpg(proc.pid, signal.SIGKILL)
+        elif job is not None:  # Windows: the Job Object, grandchildren included
+            procs.terminate_job(job)
         elif proc.poll() is None:
             proc.kill()
     except OSError:

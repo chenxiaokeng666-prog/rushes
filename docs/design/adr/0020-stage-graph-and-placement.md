@@ -83,8 +83,10 @@ keys every stage by the files it reads, so the pipeline knows those files; it ju
   main thread only: the runner cancels the run (a stage that returns afterwards records `interrupted`, keeps nothing
   and emits no event), refuses new child processes from the run's threads, kills every child they started (ffmpeg,
   plugins and their process groups: `rushes.procs` records each `subprocess.Popen` made from a stage or placement
-  thread), joins those threads, gives every running stage its `error` event (`interrupted`) and only then releases
-  the run lock. Plugins start through a small exec launcher (`python -I -S`) that arms `PR_SET_PDEATHSIG` on Linux;
+  thread; only this run's, never another run's in the same process), joins those threads, gives every running
+  stage its `error` event (`interrupted`) and only then releases the run lock. A thread still inside a long C call
+  after 30 s keeps the lock: a reaper releases it when the thread ends (a second Ctrl-C ends the process, and the lock
+  with it). On Windows each plugin runs in a kill-on-close Job Object, so its own children go with it. Plugins start through a small exec launcher (`python -I -S`) that arms `PR_SET_PDEATHSIG` on Linux;
   no `preexec_fn` runs between fork and exec in the threaded process.
 - **Serial mode** (`rushes run --serial`, `hardware.schedule = "serial"` or `RUSHES_SERIAL=1`) runs one stage at a
   time in `STAGE_NAMES` order: the old behaviour, for debugging and for tests that want a fixed order.
@@ -171,9 +173,11 @@ declaration) keep a copy of their outputs in `<take>/_rushes/.stages/<stage>/<ke
 `--out` does not move it) under a dot name that no profile can take and the GUI never lists as a profile. Saves go to
 a private temporary folder under a per-stage lock (`rushes.cache.file_lock`: `flock` on POSIX, `msvcrt` on Windows)
 and are renamed into place; the manifest records each file's size and SHA-256. A restore holds the same lock (a prune
-never removes what it copies), accepts only strictly relative manifest paths that stay inside the run folder, regular
-files (no links) and a manifest of this stage and key, hashes each file while copying it into a private temporary
-tree and moves the files in only when every one matches. A cache miss in a run folder first looks there: a stored result with the same stage key is copied in (never
+never removes what it copies), accepts only strictly relative manifest paths, regular files and a manifest of this
+stage and key, and walks every directory below the store entry and the run folder through descriptors opened without
+following links (POSIX; Windows checks each parent for links and reparse points just before each move). It hashes each
+file while copying it into a private temporary tree, moves the files in only when every one matches, and undoes the
+moves already made (restoring what they replaced) if a later one fails. A cache miss in a run folder first looks there: a stored result with the same stage key is copied in (never
 linked: some writers truncate in place) and the stage counts as a cache hit (`note: take store`), with its files
 recorded as produced under that key, so its consumers' keys are the same as in the profile that made it. Switching
 profile on a take therefore never re-runs analyze or transcribe unless a key they read changed. The store keeps the

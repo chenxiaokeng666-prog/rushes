@@ -372,3 +372,55 @@ def test_a_missing_plugin_program_is_unavailable():
     with pytest.raises(EngineError) as e:
         SubprocessEngine(["/nonexistent/rushes-engine-nope"]).manifest  # noqa: B018
     assert e.value.kind == "unavailable"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Objects")
+def test_windows_plugin_grandchild_goes_with_the_plugin(tmp_path):
+    """Re-review: on Windows a plugin runs in a kill-on-close Job Object, so killing it takes what it started too."""
+    import os
+    import time
+
+    eng = echo_engine("--idle", "1")
+    with pytest.raises(EngineError):
+        eng.run({"value": 1, "hang": True}, _ectx(tmp_path))
+    pid = int((tmp_path / "scratch" / "child.pid").read_text())
+    import ctypes
+
+    k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    for _ in range(50):
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        code = ctypes.c_ulong()
+        alive = bool(h) and k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259  # STILL_ACTIVE
+        if h:
+            k32.CloseHandle(h)
+        if not alive:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("plugin's child process survived")
+    assert os.name == "nt"
+
+
+def test_a_plugin_in_a_job_is_killed_through_its_job(monkeypatch):
+    """The kill path on Windows terminates the plugin's Job Object (grandchildren included), not just the process."""
+    from rushes import procs
+    from rushes.engines import subprocess_adapter as sa
+
+    killed = []
+
+    class P:
+        pid = 4242
+        _rushes_job = object()
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            killed.append("process")
+
+    monkeypatch.setattr(sa, "POSIX", False)
+    monkeypatch.setattr(procs, "terminate_job", lambda job: killed.append(("job", job)))
+    p = P()
+    sa._kill(p)
+    procs._kill(p)
+    assert killed == [("job", p._rushes_job), ("job", p._rushes_job)]

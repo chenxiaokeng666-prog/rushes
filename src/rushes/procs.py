@@ -57,6 +57,10 @@ def unbind() -> None:
 
 
 def _kill(proc: subprocess.Popen) -> None:
+    job = getattr(proc, "_rushes_job", None)
+    if job is not None:  # Windows: the plugin's Job Object, with everything it started
+        terminate_job(job)
+        return
     if proc.poll() is not None:
         return
     try:
@@ -83,3 +87,73 @@ def install() -> None:
     with _install_lock:
         if subprocess.Popen is not _TrackedPopen:
             subprocess.Popen = _TrackedPopen  # type: ignore[misc]
+
+
+# ------------------------------------------------------------------------------------------------ Windows Job Objects
+# Windows has no process groups to kill: a plugin is put in its own Job Object with KILL_ON_JOB_CLOSE, so terminating
+# the job (or the parent process ending, which closes the handle) ends the plugin and every process it started. A
+# grandchild started in the instant between the plugin's start and its assignment is not covered (Popen cannot start
+# a process suspended); plugins start helpers only once they serve requests.
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JobObjectExtendedLimitInformation = 9
+
+
+def put_in_job(proc: subprocess.Popen) -> None:
+    """Windows only: give ``proc`` a kill-on-close Job Object (``proc._rushes_job``). A failure leaves it without one
+    (killed as a single process, as before)."""
+    if os.name != "nt":
+        return
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class _Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _Io(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+    class _Extended(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _Basic),
+            ("IoInfo", _Io),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        return
+    info = _Extended()
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    ok = k32.SetInformationJobObject(
+        wintypes.HANDLE(job), _JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+    ) and k32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(int(proc._handle)))  # type: ignore[attr-defined]
+    if not ok:
+        k32.CloseHandle(wintypes.HANDLE(job))
+        return
+    proc._rushes_job = job  # type: ignore[attr-defined]  # closed (killing the job) when this process ends
+
+
+def terminate_job(job: Any) -> None:
+    """End every process in a Job Object (Windows)."""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    try:
+        ctypes.WinDLL("kernel32").TerminateJobObject(wintypes.HANDLE(job), 137)  # type: ignore[attr-defined]
+    except (OSError, AttributeError):
+        pass
