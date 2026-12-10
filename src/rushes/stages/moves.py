@@ -107,10 +107,12 @@ def move_edits(ctx: Ctx) -> list:
 
 
 def _covered(ctx: Ctx) -> list:
-    """``[f0, f1, id]`` of every B-roll span (work/broll.json): the A-roll is not on screen there."""
+    """``[f0, f1, id, fade_frames]`` of every B-roll span (work/broll.json): the A-roll is off screen inside the fades."""
     from .broll import load_spans  # noqa: PLC0415
 
-    return [[int(s["f0"]), int(s["f1"]), str(s["id"])] for s in load_spans(ctx)]
+    edl = _read(ctx, "edl") or {}
+    fps = output_fps(edl, _read(ctx, "ingest"))
+    return [[int(s["f0"]), int(s["f1"]), str(s["id"]), round(float(s.get("fade") or 0.0) * fps)] for s in load_spans(ctx)]
 
 
 def _inputs(ctx: Ctx) -> list:

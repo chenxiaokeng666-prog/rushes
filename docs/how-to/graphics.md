@@ -13,8 +13,18 @@ rushes tools install hyperframes      # the pinned install from the committed lo
 rushes tools status hyperframes
 ```
 
-Node not on your `PATH`? Set `RUSHES_NODE=/path/to/node` before the install. HyperFrames always runs with telemetry
-and update checks off and can only load files from the template folder.
+No Node 22.19 or newer (Debian 13 ships Node 20)? The install offers to fetch a pinned private Node, checked against
+its sha256 from nodejs.org, into `~/.local/share/rushes/node/<version>` (`$XDG_DATA_HOME/rushes/node/...` when
+`XDG_DATA_HOME` is set; `RUSHES_DATA` moves the whole folder), and uses it from then on. `--yes` fetches
+without asking (scripts, no terminal); without a terminal and without `--yes` it stops and prints the command:
+
+```bash
+rushes tools install hyperframes --yes
+```
+
+Your own Node elsewhere? Set `RUSHES_NODE=/path/to/node`; it always wins. HyperFrames always runs with telemetry and
+update checks off and can only load files from the template folder. With graphics on but HyperFrames not ready, a run
+warns (a `notice` event with the fix) and skips the cards with the reason; `rushes doctor` shows the same.
 
 ## 2. Turn graphics on
 

@@ -1128,19 +1128,167 @@ def _front(
     engine: Engine, rem: RemoteEngine, rb: tuple[str, ...], backends: tuple[str, ...], acc: str
 ) -> tuple[Engine, tuple[str, ...]]:
     """The remote backends ``rb`` (only ``remote:<acc>`` when ``hardware.accel`` names a model backend) with the local
-    ``backends``, through ``rem``; the plain engine when none is left.
+    ``backends``, through ``rem``; the plain engine when none is left (`_order`)."""
+    order = _order(rb, backends, acc)
+    return (engine, backends) if order is None else (rem, order)
+
+
+def _order(rb: tuple[str, ...], backends: tuple[str, ...], acc: str) -> tuple[str, ...] | None:
+    """The remote backends ``rb`` placed among the local ``backends``, or None when no remote backend is left.
 
     In front when the worker's best backend ranks at least as high as the best local one (`_rank`: the
     ``MODEL_BACKENDS`` order, CPU last); under ``auto`` a worker GPU that ranks below a local GPU goes after the local
-    GPU backends, still before CPU."""
+    GPU backends, still before CPU. Only ``remote:<acc>`` when ``hardware.accel`` names a model backend."""
     if acc in ENGINE_BACKENDS:
         rb = tuple(b for b in rb if b == PREFIX + acc)
     if not rb:
-        return engine, backends
+        return None
     if not backends or _rank(rb[0][len(PREFIX) :]) <= _rank(backends[0]):
-        return rem, rb + backends
+        return rb + backends
     gpu = tuple(b for b in backends if b != "cpu")
-    return rem, gpu + rb + tuple(b for b in backends if b == "cpu")
+    return gpu + rb + tuple(b for b in backends if b == "cpu")
+
+
+# ------------------------------------------------------------------------------------------------- rushes doctor
+# `rushes doctor`'s socket timeout for the worker's health without --wake-remote: each network step (connect, each
+# read) gets this long, so a slow trickling answer can take longer in total.
+DOCTOR_PROBE_S = 5.0
+NOT_HTTP = "(not an http(s) URL)"
+# control characters, Unicode bidi overrides/isolates and line/paragraph separators
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+")
+_ENGINE_ID = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def printable(text: Any, limit: int = 300) -> str:
+    """``text`` with control characters (escape sequences, bells, carriage returns, newlines), Unicode bidi controls and
+    line separators replaced by a space,
+    stripped and cut to ``limit``: what a worker says may be printed to a terminal."""
+    return _CONTROL.sub(" ", str(text)).strip()[:limit]
+
+
+def _host_port(p: urllib.parse.SplitResult) -> str:
+    host = p.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = f":{p.port}" if p.port else ""
+    except ValueError:
+        port = ""
+    return host + port if host else ""
+
+
+def display_url(url: str) -> str:
+    """The worker's address as doctor shows it: scheme, host, port and path; never ``user:password@``, a query or a
+    fragment (where a token could hide). Anything that is not an http(s) URL with a host (no scheme, another scheme,
+    a token pasted by mistake) is only `NOT_HTTP`: none of it is shown."""
+    try:
+        p = urllib.parse.urlsplit(str(url).strip())
+        hp = _host_port(p) if p.scheme.lower() in ("http", "https") else ""
+    except ValueError:
+        hp = ""
+    return printable(f"{p.scheme.lower()}://{hp}{p.path.rstrip('/')}", 200) if hp else NOT_HTTP
+
+
+@dataclass
+class RemoteStatus:
+    """What `rushes doctor` found about the configured worker (`doctor_probe`).
+
+    ``state``: ``none`` (no RUSHES_REMOTE_URL), ``off`` (``hardware.remote = "off"``), ``invalid`` (a bad URL or token
+    file), ``unreachable``, ``refused`` (the token), ``protocol`` (not a Rushes worker of this protocol), ``busy`` or
+    ``ok``. ``client`` is the client the plan asks (not part of `as_dict`)."""
+
+    state: str
+    reason: str = ""
+    worker: str = ""
+    machine: str = ""
+    version: str = ""
+    engines: dict = dataclasses.field(default_factory=dict)
+    device_memory_gb: dict = dataclasses.field(default_factory=dict)
+    client: Client | None = None
+
+    def as_dict(self) -> dict:
+        return {
+            "state": self.state,
+            "reason": self.reason,
+            "worker": self.worker,
+            "machine": self.machine,
+            "version": self.version,
+            "engines": self.engines,
+            "device_memory_gb": self.device_memory_gb,
+        }
+
+
+def doctor_probe(env: Mapping[str, str] = os.environ, *, remote: str = "auto", wake: bool = False) -> RemoteStatus:
+    """Ask the configured worker's health once for `rushes doctor`: with at most `DOCTOR_PROBE_S` seconds and no wake
+    hook, unless ``wake`` (``--wake-remote``) asks for the configured probe timeout and ``RUSHES_REMOTE_WAKE``. Never
+    raises; reasons never carry the token or URL credentials."""
+    url = (env.get("RUSHES_REMOTE_URL") or "").strip()
+    if not url:
+        return RemoteStatus("none")
+    shown = display_url(url)
+    if remote == "off":
+        return RemoteStatus("off", 'hardware.remote = "off" in the profile', worker=shown)
+    try:
+        cfg = config_from_env(env)
+    except ValueError:
+        return RemoteStatus("invalid", "RUSHES_REMOTE_URL must start with http:// or https://", worker=shown)
+    except OSError as e:
+        return RemoteStatus("invalid", f"cannot read RUSHES_REMOTE_TOKEN_FILE ({e.strerror or e})", worker=shown)
+    if cfg is None:
+        return RemoteStatus("none")
+    if not wake:
+        cfg = dataclasses.replace(cfg, probe_timeout=min(cfg.probe_timeout, DOCTOR_PROBE_S), wake_cmd="")
+    client = Client(cfg)
+
+    def clean(msg: str) -> str:
+        return printable(re.sub(r"(?i)https?://\S+", lambda m: display_url(m.group(0)), redact_url(msg)))
+
+    try:
+        h = client.health()
+    except WorkerBusy as e:
+        return RemoteStatus("busy", clean(e.reason or "busy"), worker=shown, client=client)
+    except EngineError as e:
+        state = "refused" if "token" in e.message else ("protocol" if e.kind == "protocol" else "unreachable")
+        return RemoteStatus(state, clean(e.message), worker=shown, client=client)
+    m = h.get("machine")
+    engines = {}
+    for eid, info in (h.get("engines") if isinstance(h.get("engines"), dict) else {}).items():
+        if isinstance(eid, str) and _ENGINE_ID.match(eid) and isinstance(info, dict):  # worker text reaches a terminal
+            bs = [b for b in info.get("backends") or [] if b in ENGINE_BACKENDS]
+            engines[eid] = {"version": printable(info.get("version") or "", 80), "backends": bs}
+    mem = h.get("device_memory_gb") if isinstance(h.get("device_memory_gb"), dict) else {}
+    st = RemoteStatus(
+        "ok",
+        worker=shown,
+        machine=printable(m, 80) if isinstance(m, str) else "",
+        version=printable(h.get("version") or "", 40),
+        engines=engines,
+        device_memory_gb={b: v for b, v in mem.items() if b in ENGINE_BACKENDS},
+        client=client,
+    )
+    busy = h.get("busy") or client.busy_mark()
+    if busy:
+        st.state, st.reason = "busy", clean(busy if isinstance(busy, str) else "busy")
+    return st
+
+
+def plan_backends(
+    engine: Engine,
+    backends: tuple[str, ...],
+    accel: str,
+    client: Client,
+    env: Mapping[str, str] = os.environ,
+    *,
+    remote: str = "auto",
+    families: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """The backends a run would try for ``engine``, best first, with ``client``'s worker placed as `wrap` places it
+    (same gate and ranking): what `rushes doctor` shows. ``backends`` unchanged when the worker does not apply."""
+    g = _gate(engine, accel, env, remote, families)
+    if g is None:
+        return backends
+    order = _order(all_remote_backends(engine, client), backends, g[1])
+    return backends if order is None else order
 
 
 def _rank(backend: str) -> int:

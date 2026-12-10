@@ -65,7 +65,10 @@ overlay gates ignore base-layer overlays, so they do not keep clear of the whole
 
 What happens to the A-roll frames under a span:
 
-- **moves:** places no camera move that touches a span (also through the crossfades). Every other move keeps its id.
+- **moves:** a span hides the A-roll only in its opaque part, inside the crossfades. A move that lies wholly in that
+  part (with the frame after it) is left out; every move that shows, even partly, stays as planned, so it still covers
+  its cut. A jump cut is exempt only when the frames on both sides of it are opaque and no kept punch-in covers it.
+  A cut at a span's edge, or in a crossfade, is on screen and is covered as usual. Every other move keeps its id.
 - **bokeh:** passes a piece through untouched when the opaque part of a span hides it whole. The crossfades show the
   A-roll, so a piece that shows in a crossfade keeps its blur, and the blur never changes mid-fade.
 - **camoverlay** (`layout = "screen+cam"`, in a take without a camera rush): the overlay source for the span is the
@@ -73,6 +76,8 @@ What happens to the A-roll frames under a span:
   each piece's matte from the right frame. The corner is scored on the span's B-roll clip, with the same
   busy/calm rules the camera overlay uses. A span without a face in the A-roll gets no card. With
   `layout = "screen"`, the B-roll plays alone. A take that has a camera rush keeps the camera card as before.
+- **captions** do not avoid the A-roll face in the opaque part of a span (it is off screen there), but still avoid it
+  in the crossfades. They keep clear of the speaker's card as of any overlay.
 - **thumbnails** pick face frames from the A-roll's own face track (the main rush), never from B-roll frames.
 - **shorts** cut from the master and may include B-roll spans.
 
