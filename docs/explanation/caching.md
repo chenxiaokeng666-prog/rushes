@@ -17,6 +17,10 @@ Every stage declares what it reads: the profile keys (`@stage(reads=...)`), the 
   concrete model behind `matte.params.model = "auto"`;
 - `edits.json` for the stages that read it.
 
+Compute sizing (`hardware.threads`, `hardware.reserve_cores`, `hardware.parallel`) and utilization sampling affect
+only how work is scheduled and observed. They are deliberately absent from stage and range keys: changing a thread
+count must leave the ordered output bytes unchanged and reuse the same cached result.
+
 A stage runs when its key differs from the recorded one or an output is missing; otherwise it is skipped in
 milliseconds. Keying a produced file by its producer's key rather than its bytes matters: several small JSON files are
 indexes of large binary files they do not hash (`matte.json` lists the alpha clips). A re-matted alpha behind an

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.utilization/1",
+  "title": "Per-stage compute utilization",
+  "type": "object",
+  "required": ["schema", "interval_s", "allotted_cores", "stages"],
+  "properties": {
+    "schema": {"const": "rushes.utilization/1"},
+    "interval_s": {"type": "number", "exclusiveMinimum": 0},
+    "allotted_cores": {"type": "integer", "minimum": 1},
+    "stages": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["duration_s", "samples", "allotted_cores"],
+        "properties": {
+          "duration_s": {"type": "number", "minimum": 0},
+          "samples": {"type": "integer", "minimum": 0},
+          "allotted_cores": {"type": "integer", "minimum": 1},
+          "cpu_busy_cores": {"$ref": "#/$defs/stats"},
+          "cpu_busy_cores_steady": {"$ref": "#/$defs/stats"},
+          "gpu_busy_pct": {"$ref": "#/$defs/stats"},
+          "gpu_busy_pct_steady": {"$ref": "#/$defs/stats"},
+          "remote_gpu_busy_pct": {"$ref": "#/$defs/stats"},
+          "remote_gpu_busy_pct_steady": {"$ref": "#/$defs/stats"}
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "$defs": {
+    "stats": {
+      "type": ["object", "null"],
+      "required": ["mean", "p50", "p95"],
+      "properties": {
+        "mean": {"type": "number"},
+        "p50": {"type": "number"},
+        "p95": {"type": "number"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

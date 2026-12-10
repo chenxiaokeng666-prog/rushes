@@ -13,6 +13,9 @@ accel = "auto"
 encode = "auto"
 schedule = "dag"
 parallel = 0
+threads = 0
+reserve_cores = 1
+utilization = true
 codec = "h264"
 quality = 20
 max_memory_gb = 0
@@ -41,6 +44,7 @@ sync = "xcorr"
 [analyze]
 fps = 5
 width = 960
+workers = 0
 
 [transcribe]
 engine = "auto"

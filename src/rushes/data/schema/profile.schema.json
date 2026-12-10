@@ -132,6 +132,20 @@
      "description": "Stages that may run at once on this machine's CPU (a local GPU and each remote worker run one at a time; hardware.max_memory_gb bounds the sum). 0 = auto: a quarter of the cores, 1 to 4.",
      "minimum": 0
     },
+    "threads": {
+     "type": "integer",
+     "description": "CPU threads available to each compute-heavy stage. 0 = affinity/cgroup cpu.max quota minus hardware.reserve_cores; an explicit value is still capped by affinity and quota.",
+     "minimum": 0
+    },
+    "reserve_cores": {
+     "type": "integer",
+     "description": "Logical CPU cores left free for the OS and pipeline coordination when hardware.threads is automatic.",
+     "minimum": 0
+    },
+    "utilization": {
+     "type": "boolean",
+     "description": "Sample host CPU busy cores and local/remote GPU busy percent once per second and write work/utilization.json."
+    },
     "remote": {
      "type": "string",
      "description": "Remote GPU worker (docs/remote-workers.md): auto uses the worker named by RUSHES_REMOTE_URL when one is set; off keeps every engine on this machine, whatever the environment says. The URL and token stay in environment variables, never in a profile.",
@@ -240,6 +254,11 @@
    "type": "object",
    "additionalProperties": false,
    "properties": {
+    "workers": {
+     "type": "integer",
+     "description": "Concurrent analyze jobs. 0 = the affinity/cgroup-aware CPU budget, further limited by the stage memory budget.",
+     "minimum": 0
+    },
     "fps": {
      "type": "number",
      "description": "Samples per second for the face track and screen activity (a low-rate proxy of each rush with picture).",

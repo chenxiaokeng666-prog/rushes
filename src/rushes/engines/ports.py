@@ -182,6 +182,8 @@ class EngineCtx:
     params: dict
     log: Callable[[str], None]
     take: Path | None = None  # the take folder of a run (None in a bench): user files a param names live inside it
+    threads: int = 1  # quota/affinity-aware CPU budget supplied by the run
+    utilization: Callable[[str, dict], None] | None = None  # remote worker samples, when the protocol reports them
 
 
 class Engine(Protocol):
@@ -500,6 +502,8 @@ class BoundEngine:
                 params=params,
                 log=lambda s, _id=m.id: log(f"{_id}: {s}"),
                 take=getattr(ctx, "take", None),
+                threads=ctx.compute_threads(),
+                utilization=getattr(ctx, "remote_utilization", None),
             )
             hook = getattr(ctx, "on_backend", None)
             if hook is not None:  # the runner re-admits the stage on this backend's lane (ADR 0020)

@@ -333,7 +333,15 @@ class Worker:
         req = decode_value(msg.get("req"), path_for, self.type_prefixes)
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         self._check_params(eid, eng, params)
-        ctx = EngineCtx(backend=backend, scratch=out, params=params, log=lambda s: emit({"log": str(s)[:500]}))
+        from .compute import thread_count  # noqa: PLC0415
+
+        ctx = EngineCtx(
+            backend=backend,
+            scratch=out,
+            params=params,
+            log=lambda s: emit({"log": str(s)[:500]}),
+            threads=thread_count(),
+        )
         try:
             with self.gpu, self.keep_awake():
                 reason = self.busy_check()  # again: the owner may have started a GPU program while this job waited
@@ -527,6 +535,21 @@ def make_server(worker: Worker, host: str, port: int) -> ThreadingHTTPServer:
             self.close_connection = True
             lines: queue.Queue[dict | None] = queue.Queue()
             result: list[dict] = []
+            from .utilization import CpuSampler, snapshot  # noqa: PLC0415
+
+            sampler = CpuSampler()
+            sampler_enabled = True
+
+            def utilization_sample() -> dict | None:
+                nonlocal sampler_enabled
+                if not sampler_enabled:
+                    return None
+                try:
+                    return snapshot(sampler)
+                except Exception as e:  # noqa: BLE001 - optional diagnostics never fail a worker job
+                    sampler_enabled = False
+                    _log(f"utilization sampling disabled ({type(e).__name__}: {e})")
+                    return None
 
             def work() -> None:
                 try:
@@ -545,12 +568,14 @@ def make_server(worker: Worker, host: str, port: int) -> ThreadingHTTPServer:
                     try:
                         item = lines.get(timeout=HEARTBEAT_S)
                     except queue.Empty:
-                        item = {"log": "working"}
+                        item = {"utilization": utilization_sample() or {}}
                     worker.last_request = time.monotonic()
                     if item is None:
                         break
                     self.wfile.write((json.dumps(item) + "\n").encode())
                     self.wfile.flush()
+                if (sample := utilization_sample()) is not None:
+                    result[0]["utilization"] = sample
                 self.wfile.write((json.dumps(result[0]) + "\n").encode())
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):

@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import functools
 import importlib.util
-import os
 from pathlib import Path
 
 import numpy as np
@@ -114,7 +113,7 @@ def unavailable_reason(model: str = "auto", backend: str = "cpu") -> str:
 
 
 @functools.lru_cache(maxsize=1)
-def _session(model: str, backend: str):  # noqa: ANN202
+def _session(model: str, backend: str, threads: int = 1):  # noqa: ANN202
     """The BiRefNet session on ``backend``. Low-memory options (no arena, no memory pattern, no graph optimisation)
     only on CPU, where they save about 0.6 GB; on a GPU they cost about 2.3x per inference (measured on CUDA, portrait:
     540 vs 230 ms), so GPU backends keep onnxruntime's default optimisation. Speed and memory only: the output and
@@ -122,7 +121,7 @@ def _session(model: str, backend: str):  # noqa: ANN202
     from ..hardware import model_backend, ort_session  # noqa: PLC0415
 
     low = model_backend(backend) == "cpu"
-    return ort_session(Path(model), [backend], low_memory=low, threads=min(8, os.cpu_count() or 1))
+    return ort_session(Path(model), [backend], low_memory=low, threads=threads)
 
 
 on_release(_session.cache_clear)
@@ -184,13 +183,19 @@ def _name(ctx: EngineCtx) -> str:
 )
 def birefnet(req: MatteReq | MatteLowReq, ctx: EngineCtx) -> MatteRes | MatteLowRes:
     name = _name(ctx)
-    sess = _session(str(_model(name)), ctx.backend)
+    from dataclasses import replace  # noqa: PLC0415
+
+    from ..compute import split, thread_count  # noqa: PLC0415
+
+    ort_threads, pipeline_threads = split((2, 3), total=thread_count(ctx.threads))
+    sess = _session(str(_model(name)), ctx.backend, ort_threads)
+    pipeline_ctx = replace(ctx, threads=pipeline_threads)
     get = getattr(sess, "get_providers", None)
     ctx.log(f"onnxruntime providers on {ctx.backend}: {', '.join(get()) if callable(get) else 'unknown'}")
     model, size = birefnet_model(sess, INPUT_SIZE[name])
     if isinstance(req, MatteLowReq):  # a remote worker's half (protocol 2): the client sent the S x S proxy
-        return run_matte_low(req, ctx, model, in_size=(size, size))
-    return run_matte(req, ctx, model, work_width=size, in_size=lambda w, h: (size, size))
+        return run_matte_low(req, pipeline_ctx, model, in_size=(size, size))
+    return run_matte(req, pipeline_ctx, model, work_width=size, in_size=lambda w, h: (size, size))
 
 
 def _remote_split(req: object, ctx: EngineCtx, send) -> object:  # noqa: ANN001

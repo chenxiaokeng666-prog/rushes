@@ -272,15 +272,20 @@ def _refine_piece(
     tmp.parent.mkdir(parents=True, exist_ok=True)
     worst = {"area_loss": 0.0, "blockiness": 1.0}
 
+    from ..compute import split  # noqa: PLC0415
+
+    # source decode, alpha decode and alpha encode run at once: they split the stage's share, not each take all of it
+    dec_t, alpha_t, enc_t = split((2, 1, 1))
+
     def refined():  # noqa: ANN202
-        for i, (f, a) in enumerate(zip(decode_range(rush, s0, s1, fps), read_alpha(dst))):
+        for i, (f, a) in enumerate(zip(decode_range(rush, s0, s1, fps, threads_=dec_t), read_alpha(dst, threads_=alpha_t))):
             out = refine(f, a, method)
             c = refine_checks(a, out, blocks=i % CHECK_EVERY == 0)
             worst["area_loss"] = max(worst["area_loss"], c["area_loss"])
             worst["blockiness"] = max(worst["blockiness"], c["blockiness"])
             yield out
 
-    n = write_alpha(tmp, refined(), display_size(rush), fps)
+    n = write_alpha(tmp, refined(), display_size(rush), fps, threads_=enc_t)
     if n != s1 - s0:
         tmp.unlink(missing_ok=True)
         raise StageFailed(f"matte: refining piece {dst.stem} gave {n} frames; the piece has {s1 - s0}")
@@ -291,7 +296,14 @@ def _refine_piece(
 
 @stage(
     "matte",
-    reads=["matte", "plugins.allow", "hardware.accel", "hardware.remote", "hardware.remote_families", "cache.range_max_gb"],
+    reads=[
+        "matte",
+        "plugins.allow",
+        "hardware.accel",
+        "hardware.remote",
+        "hardware.remote_families",
+        "cache.range_max_gb",
+    ],
     inputs=_inputs,
     outputs=["work/matte.json"],
     tool="ffmpeg",
@@ -299,6 +311,7 @@ def _refine_piece(
     key_values=_key_values,
     needs=["work/ingest.json", "work/edl.json", "work/analysis.json"],
     writes=["work/matte/**"],
+    cpu_cost=4,
 )
 def matte(ctx: Ctx) -> None:
     """Soft subject alpha per kept piece with a face (matte port), cached per source range."""

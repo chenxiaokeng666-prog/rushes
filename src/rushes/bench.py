@@ -28,6 +28,7 @@ import json
 import multiprocessing
 import os
 import pickle
+import subprocess
 import sys
 import time
 import traceback
@@ -169,7 +170,16 @@ def _peak_rss_gb() -> float | None:
     return m / 1e9 if sys.platform == "darwin" else m * 1024 / 1e9
 
 
-def _job(ref: EngineRef, req: Any, backend: str, params: dict, scratch: Path, dst: Path, result: Path) -> None:
+def _job(
+    ref: EngineRef,
+    req: Any,
+    backend: str,
+    params: dict,
+    scratch: Path,
+    dst: Path,
+    result: Path,
+    utilization: bool = False,
+) -> None:
     """The spawned child: run the engine once, move its alpha to ``dst``, write ``result`` as JSON (with its own peak
     RSS)."""
     doc: dict[str, Any]
@@ -180,12 +190,33 @@ def _job(ref: EngineRef, req: Any, backend: str, params: dict, scratch: Path, ds
         why = ""
         if resolve:
             full, why = resolve(full, backend)
-        ctx = EngineCtx(backend=backend, scratch=scratch, params=full, log=lambda s: log(f"{eng.manifest.id}: {s}"))
+        from .compute import thread_count  # noqa: PLC0415
+
+        ctx = EngineCtx(
+            backend=backend,
+            scratch=scratch,
+            params=full,
+            log=lambda s: log(f"{eng.manifest.id}: {s}"),
+            threads=thread_count(),
+        )
+        recorder = None
+        if utilization:
+            from .utilization import Recorder  # noqa: PLC0415
+
+            recorder = Recorder(allotted=ctx.threads)
+            recorder.start()
+            recorder.stage_start("matte")
         t0 = time.perf_counter()
-        res = eng.run(req, ctx)
+        try:
+            res = eng.run(req, ctx)
+        finally:
+            if recorder is not None:
+                recorder.stage_end("matte")
         wall = time.perf_counter() - t0
         os.replace(res.alpha, dst)
         doc = {"ok": True, "wall_s": wall, "frames": res.frames, "params": full, "why": why}
+        if recorder is not None:
+            doc["utilization"] = recorder.finish()["stages"]["matte"]
     except EngineError as e:
         doc = {"ok": False, "kind": e.kind, "message": e.message}
     except MemoryError:
@@ -197,7 +228,16 @@ def _job(ref: EngineRef, req: Any, backend: str, params: dict, scratch: Path, ds
     result.write_text(json.dumps(doc, default=str))
 
 
-def _isolated(ref: EngineRef, req: Any, backend: str, params: dict, work: Path, dst: Path) -> tuple[dict, float | None]:
+def _isolated(
+    ref: EngineRef,
+    req: Any,
+    backend: str,
+    params: dict,
+    work: Path,
+    dst: Path,
+    *,
+    utilization: bool = False,
+) -> tuple[dict, float | None]:
     """Run ``_job`` in a freshly spawned process (never ``os.fork``: the parent may have threads, and a forked child
     would count the parent's pages as its own); returns (its result, its peak RSS in GB)."""
     work.mkdir(parents=True, exist_ok=True)
@@ -208,7 +248,7 @@ def _isolated(ref: EngineRef, req: Any, backend: str, params: dict, work: Path, 
     sys.stdout.flush()
     sys.stderr.flush()
     proc = multiprocessing.get_context("spawn").Process(
-        target=_job, args=(ref, req, backend, params, scratch, dst, result), name="rushes-bench"
+        target=_job, args=(ref, req, backend, params, scratch, dst, result, utilization), name="rushes-bench"
     )
     proc.start()
     proc.join()
@@ -288,6 +328,7 @@ def bench(
     remote: str = "auto",
     remote_client: Any = None,
     seed_mask: Path | None = None,
+    utilization: bool = False,
 ) -> dict:
     """Benchmark ``engines`` (ids, or ``id:key=value,...`` with params) of ``stage`` on ``clip``; see the module doc.
 
@@ -335,7 +376,15 @@ def bench(
             slug = f"{m.id.split('/')[-1]}-{b_slug}" + (f"-{params['model']}" if "model" in params else "")
             dst = out / "alpha" / f"{slug}.mkv"
             log(f"bench: {m.id} on {b} {info['frames']} frames")
-            res, peak = _isolated(EngineRef.of(run_eng, MATTE.family), req, b, params, out / "work" / slug, dst)
+            res, peak = _isolated(
+                EngineRef.of(run_eng, MATTE.family),
+                req,
+                b,
+                params,
+                out / "work" / slug,
+                dst,
+                utilization=utilization,
+            )
             if not res["ok"]:
                 status = "oom" if res["kind"] == "oom" else "failed"
                 row = _blank(m.id, b, status, f"{res['kind']}: {res['message']}", params)
@@ -349,6 +398,9 @@ def bench(
                 row["rtf"] = round(res["wall_s"] / info["seconds"], 3)
                 row["peak_rss_gb"] = None if peak is None else round(peak, 3)
                 row["alpha"] = str(dst.relative_to(out))
+                if utilization:
+                    row["utilization"] = res.get("utilization") or {}
+                    row["utilization_gate"] = utilization_gate(row)
                 row |= measure(clip, dst, info["f0"], info["f1"], info["fps"])
                 row["budget_rtf"], row["budget_met"] = None, False
             if machine:
@@ -364,6 +416,50 @@ def bench(
     return _write(out, stage, info, rows)
 
 
+def utilization_gate(row: dict, *, io_bound: dict | None = None) -> dict:
+    """Bench pass/fail: GPU >=85%; CPU >=80% of allotted, unless measured I/O-bound work is declared."""
+    util = row.get("utilization") or {}
+    raw_backend = str(row.get("backend") or "cpu")
+    backend = raw_backend.removeprefix("remote:")
+    if io_bound:
+        measured = {k: v for k, v in io_bound.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        passed = bool(measured)
+        return {"passed": passed, "kind": "io", "target": None, "measured": measured, "reason": io_bound.get("reason")}
+    if backend != "cpu":
+        local = (util.get("gpu_busy_pct_steady") or {}).get("mean")
+        remote = (util.get("remote_gpu_busy_pct_steady") or {}).get("mean")
+        measured = remote if raw_backend.startswith("remote:") and remote is not None else local
+        return {"passed": measured is not None and measured >= 85.0, "kind": "gpu", "target": 85.0, "measured": measured}
+    allotted = int(util.get("allotted_cores") or 1)
+    measured = (util.get("cpu_busy_cores_steady") or {}).get("mean")
+    target = 0.8 * allotted
+    return {"passed": measured is not None and measured >= target, "kind": "cpu", "target": target, "measured": measured}
+
+
+def synthetic_clip(path: Path, seconds: float = 5.0) -> Path:
+    """Create the deterministic 1080p source used by ``bench --utilization`` when no clip is supplied."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1920x1080:rate=30",
+        "-t",
+        str(seconds),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        str(path),
+    ]
+    subprocess.run(cmd, check=True)
+    return path
+
+
 def _write(out: Path, stage: str, info: dict, rows: list[dict]) -> dict:
     doc = {"stage": stage, "clip": info, "machine": _machine(), "rows": list(rows)}
     plugins = sorted({(r["engine"], r["terms"]) for r in rows if r.get("terms")})
@@ -374,9 +470,10 @@ def _write(out: Path, stage: str, info: dict, rows: list[dict]) -> dict:
 
 
 def _machine() -> dict[str, Any]:
+    from .compute import available_cores  # noqa: PLC0415
     from .hardware import max_memory_gb, total_ram_gb  # noqa: PLC0415
 
-    return {"cpus": os.cpu_count(), "ram_gb": round(total_ram_gb(), 1), "max_memory_gb": round(max_memory_gb(0), 1)}
+    return {"cpus": available_cores(), "ram_gb": round(total_ram_gb(), 1), "max_memory_gb": round(max_memory_gb(0), 1)}
 
 
 def _gb(x: float | None) -> str:

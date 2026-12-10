@@ -146,6 +146,21 @@ def flatten(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:
 
 _DICT_KEYS = {"lint.proper", "brand_values.links", "graphics.links", "broll.inserts", "graphics.lower_third", "graphics.end_card"}
 
+# Resource and cache-capacity settings alter how work runs, never the bytes a stage produces. Keep this one central
+# list so a stage that reads a whole section cannot accidentally put a worker count into its cache key.
+NON_OUTPUT_KEYS = frozenset(
+    {
+        "hardware.max_memory_gb",
+        "hardware.schedule",
+        "hardware.parallel",
+        "hardware.threads",
+        "hardware.reserve_cores",
+        "hardware.utilization",
+        "analyze.workers",
+        "cache.range_max_gb",
+    }
+)
+
 
 def unflatten(flat: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
@@ -176,7 +191,11 @@ class Profile:
 
     def subset(self, prefixes: list[str]) -> dict[str, Any]:
         """The values a stage reads: its cache key depends on exactly these."""
-        return {k: v for k, v in sorted(self.values.items()) if any(k == p or k.startswith(p + ".") for p in prefixes)}
+        return {
+            k: v
+            for k, v in sorted(self.values.items())
+            if k not in NON_OUTPUT_KEYS and any(k == p or k.startswith(p + ".") for p in prefixes)
+        }
 
     def tree(self) -> dict[str, Any]:
         return unflatten(self.values)

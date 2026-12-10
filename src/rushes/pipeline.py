@@ -178,6 +178,27 @@ def running_stage() -> str | None:
     return getattr(_RUNNING, "stage", None)
 
 
+def _utilization_call(ctx: "Ctx", recorder: Any, method: str, *args: Any) -> tuple[bool, Any]:
+    """Call optional run diagnostics fail-open; one warning disables every later recorder call for this run."""
+    try:
+        return True, getattr(recorder, method)(*args)
+    except Exception as e:  # noqa: BLE001 - diagnostics must never fail production work
+        with STATE_LOCK:
+            warn = not ctx._shared.get("utilization_warning")
+            ctx._shared["utilization_warning"] = True
+        if warn:
+            log(f"WARNING: utilization recording disabled after {method} failed ({type(e).__name__}: {e})")
+        if ctx._shared.get("utilization_recorder") is recorder:
+            ctx._shared.pop("utilization_recorder", None)
+        try:
+            disable = getattr(recorder, "disable", None)
+            if callable(disable):
+                disable()
+        except Exception:  # noqa: BLE001 - the recorder is already known-bad
+            pass
+        return False, None
+
+
 # A stage input in the take folder: the edits file people and agents write (``inputs=[..., TAKE_EDITS]``). Every stage
 # that calls ``ctx.edits()`` declares it, so editing edits.json re-runs exactly those stages.
 TAKE_EDITS = "<take>/edits.json"
@@ -219,6 +240,7 @@ class Stage:
     mem_gb: float = 1.0  # peak memory on this machine when it runs here without an engine (the scheduler's estimate)
     uses_engine: Callable[["Ctx"], bool] | None = None  # whether this run's settings use ``engine`` (None: always)
     idle: Callable[["Ctx"], Any] | None = None  # called when the stage does not run (cache hit, stages.skip)
+    cpu_cost: int = 1  # relative weight when concurrently admitted stages divide the run's CPU budget
 
     def input_paths(self, ctx: "Ctx") -> list[Path]:
         if callable(self.inputs):
@@ -259,6 +281,7 @@ def stage(
     mem_gb: float = 1.0,
     uses_engine: Callable | None = None,
     idle: Callable | None = None,
+    cpu_cost: int = 1,
 ) -> Callable:
     def deco(fn: Callable) -> Callable:
         doc = (inspect.getdoc(fn) or "").splitlines()
@@ -281,6 +304,7 @@ def stage(
             mem_gb=mem_gb,
             uses_engine=uses_engine,
             idle=idle,
+            cpu_cost=max(1, int(cpu_cost)),
         )
         return fn
 
@@ -363,6 +387,18 @@ class Ctx:
 
     def p(self, key: str, default: Any = None) -> Any:
         return self.profile.get(key, default)
+
+    def compute_threads(self) -> int:
+        """This stage's scheduler share of the run's affinity/cgroup-capped CPU budget."""
+        # Pool sizing changes throughput, not results, so keep its implementation outside stage code fingerprints.
+        compute = importlib.import_module(".compute", __package__)
+        host = compute.thread_count(self.p("hardware.threads", 0), reserve=self.p("hardware.reserve_cores", 1))
+        return min(host, int(compute.share(default=host)))
+
+    def remote_utilization(self, worker: str, sample: dict) -> None:
+        recorder = self._shared.get("utilization_recorder")
+        if recorder is not None:
+            _utilization_call(self, recorder, "remote_sample", worker, sample, self.stage)
 
     @property
     def caps(self) -> dict:
@@ -712,6 +748,11 @@ def _run_stage(ctx: Ctx, st: Stage, force: bool, lane: str | None) -> bool:
     overlays.clear(ctx, st.name)  # the stage registers its overlays afresh: one it no longer places vanishes
     before = _snapshot(ctx)
     t = time.time()
+    recorder = ctx._shared.get("utilization_recorder")
+    if recorder is not None:
+        recording, _ = _utilization_call(ctx, recorder, "stage_start", st.name)
+        if not recording:
+            recorder = None
     log(f"{st.name}: start")
     ctx.stage = st.name
     ctx.state.setdefault("stages", {}).pop(st.name, None)
@@ -732,6 +773,8 @@ def _run_stage(ctx: Ctx, st: Stage, force: bool, lane: str | None) -> bool:
         )
     finally:
         ctx.stage = None
+        if recorder is not None:
+            _utilization_call(ctx, recorder, "stage_end", st.name)
     secs = round(time.time() - t, 1)
     if cancelled(ctx):  # the run was interrupted while this stage worked: nothing of it is kept or announced
         mark(ctx, st.name, "failed", key=None, secs=secs, error="interrupted", kind="interrupted")
@@ -880,7 +923,7 @@ def run_graph(ctx: Ctx, stages: dict[str, Stage], names: list[str]) -> dict[str,
 def cpu_slots(ctx: Ctx) -> int:
     """``hardware.parallel``: stages at once on this machine's CPU lane; 0 = a quarter of the cores, 1 to 4."""
     n = int(ctx.p("hardware.parallel", 0) or 0)
-    return n if n > 0 else max(1, min(4, (os.cpu_count() or 1) // 4))
+    return n if n > 0 else max(1, min(4, ctx.compute_threads() // 4))
 
 
 def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
@@ -889,15 +932,15 @@ def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
     from .sched import Placement  # noqa: PLC0415
 
     if st.name in (ctx.p("stages.skip") or []) or not stage_enabled(ctx, st):
-        return Placement("cpu", 0.0, free=True)
+        return Placement("cpu", 0.0, free=True, cost=st.cpu_cost)
     if engine_in_use(ctx, st):
         try:
             bound = ctx.engines.select(st.engine, probe=True)
         except RushesError:
-            return Placement("cpu", st.mem_gb)
+            return Placement("cpu", st.mem_gb, cost=st.cpu_cost)
         # a busy or unreachable worker hands the stage to a local backend (or another local engine) at run time: the
         # engine layer reports the backend it is about to use (ctx.on_backend) and the runner re-admits the stage there
-        return backend_placement(ctx, bound, bound.backend)
+        return backend_placement(ctx, bound, bound.backend, cost=st.cpu_cost)
     if st.name in ("render", "shorts"):
         from .hardware import delivery_encoder  # noqa: PLC0415
 
@@ -906,22 +949,24 @@ def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
             accel, _ = delivery_encoder(encode_choice(ctx), str(ctx.p("hardware.accel", "auto")), codec, ctx.caps)
         except Exception:  # noqa: BLE001 - placement never fails a run
             accel = "cpu"
-        return Placement("cpu" if accel == "cpu" else f"gpu:{accel}", st.mem_gb)
-    return Placement("cpu", st.mem_gb)
+        return Placement("cpu" if accel == "cpu" else f"gpu:{accel}", st.mem_gb, cost=st.cpu_cost)
+    return Placement("cpu", st.mem_gb, cost=st.cpu_cost)
 
 
-def backend_placement(ctx: Ctx, bound: Any, backend: str):  # noqa: ANN201 - rushes.sched.Placement
+def backend_placement(ctx: Ctx, bound: Any, backend: str, *, cost: int = 1):  # noqa: ANN201 - rushes.sched.Placement
     """The lane and the local memory claim of ``bound`` (a BoundEngine) running on ``backend``: a remote worker's lane
-    claims almost nothing here; a local backend the engine's own peak (``mem_gb``). An engine runs in one process (its
-    threads share the model), so the claim is never multiplied by a worker count: ``workers_for`` is only the doctor's
-    estimate, and claiming ``mem_gb`` times it took the whole budget and held every other CPU stage back."""
+    claims almost nothing here; a local backend the engine's own peak (``mem_gb``). Most engines share one model
+    across their threads; engines that own one model per inference worker additionally declare a per-thread claim."""
     from .engines.ports import device_label  # noqa: PLC0415
     from .sched import Placement  # noqa: PLC0415
 
     if backend.startswith("remote:"):
-        return Placement(device_label(bound.engine, backend), 0.25)
+        return Placement(device_label(bound.engine, backend), 0.25, cost=cost)
     mem = float(bound.manifest.mem_gb)
-    return Placement("cpu" if backend == "cpu" else f"gpu:{backend}", mem)
+    # MediaPipe owns one model per inference worker. Its manifest is the one-instance claim; conservatively scale the
+    # scheduler claim with the stage share (the engine splits roughly half of that share to instances).
+    per_thread = mem / 2 if backend == "cpu" and getattr(bound.manifest, "id", "") == "matte/mediapipe" else 0.0
+    return Placement("cpu" if backend == "cpu" else f"gpu:{backend}", mem, cost=cost, mem_per_thread_gb=per_thread)
 
 
 def cancel_run(ctx: Ctx) -> None:
@@ -1025,9 +1070,29 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
     ctx.model_notices.clear()  # run-scoped: notices told, failed auto-fetches, what transcribe's aligner found
     ctx._shared.pop("cancelled", None)  # a Ctx reused for another run (serve) starts uncancelled
     ctx._shared.pop("stragglers", None)
+    ctx._shared.pop("utilization", None)
+    ctx._shared.pop("utilization_recorder", None)
+    ctx._shared.pop("utilization_warning", None)
     ctx.events.start_run(
         ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name, mode=mode, deps={n: sorted(deps[n]) for n in names}
     )
+    recorder = None
+    if bool(ctx.p("hardware.utilization", True)):
+        # Sampling is run diagnostics, not stage output or stage-key material.
+        try:
+            Recorder = importlib.import_module(".utilization", __package__).Recorder
+            recorder = Recorder(allotted=ctx.compute_threads())
+            ctx._shared["utilization_recorder"] = recorder
+            started, _ = _utilization_call(ctx, recorder, "start")
+            if not started:
+                recorder = None
+        except Exception as e:  # noqa: BLE001 - diagnostics must never fail production work
+            if not ctx._shared.get("utilization_warning"):
+                log(f"WARNING: utilization recording disabled during setup ({type(e).__name__}: {e})")
+                ctx._shared["utilization_warning"] = True
+            recorder = None
+    else:
+        ctx.w("utilization.json").unlink(missing_ok=True)
     sched = Schedule(ctx, names, deps, mode)
     ok = False
 
@@ -1035,9 +1100,11 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
         sctx = ctx if mode == "serial" else ctx.for_stage(n)
         if mode == "serial":
             ctx.failed = n
-        sctx.on_backend = lambda bound, b: ex.relane(n, backend_placement(ctx, bound, b))
+        sctx.on_backend = lambda bound, b: ex.relane(n, backend_placement(ctx, bound, b, cost=stages[n].cpu_cost))
         try:
-            return run_stage(sctx, stages[n], force=force and (not only or n in only), lane=pl.lane)
+            compute = importlib.import_module(".compute", __package__)
+            with compute.share(pl.threads or ctx.compute_threads()):
+                return run_stage(sctx, stages[n], force=force and (not only or n in only), lane=pl.lane)
         finally:
             sctx.on_backend = None
 
@@ -1050,6 +1117,7 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
         one,
         slots=lambda lane: slots if lane_kind(lane) == "cpu" else 1,
         budget_gb=max_memory_gb(ctx.p("hardware.max_memory_gb", 0)),
+        budget_threads=ctx.compute_threads(),
         serial=mode == "serial",
         on_state=sched.update,
         missing=lambda n, w: _missing_inputs(ctx, stages, n, w),
@@ -1076,4 +1144,17 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
         ctx.events.abort(e)
         raise
     finally:
+        if recorder is not None and ctx._shared.get("utilization_recorder") is recorder:
+            from .artifacts import write_artifact  # noqa: PLC0415
+
+            finished, report = _utilization_call(ctx, recorder, "finish")
+            if finished and isinstance(report, dict):
+                try:
+                    write_artifact(ctx.w("utilization.json"), "utilization", report)
+                    ctx._shared["utilization"] = report
+                except Exception as e:  # noqa: BLE001 - diagnostics must never fail production work
+                    if not ctx._shared.get("utilization_warning"):
+                        log(f"WARNING: utilization report disabled while writing ({type(e).__name__}: {e})")
+                        ctx._shared["utilization_warning"] = True
+            ctx._shared.pop("utilization_recorder", None)
         ctx.events.end_run(ok, ctx.failed)

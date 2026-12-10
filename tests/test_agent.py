@@ -778,6 +778,23 @@ def _normalise(p: Path, subs: dict[str, str]) -> bytes:
             if "notes" in st_:
                 st_["notes"] = sorted(st_["notes"])
             t = json.dumps(st_, sort_keys=True)
+        if p.name == "utilization.json":
+            # Host load and elapsed time are observations of the run, not rendered results. Keep the report shape,
+            # stage names and allotted cores in the parity check while normalising its sampled measurements.
+            util = json.loads(t)
+            for row in util.get("stages", {}).values():
+                row.pop("duration_s", None)
+                row.pop("samples", None)
+                for key in (
+                    "cpu_busy_cores",
+                    "cpu_busy_cores_steady",
+                    "gpu_busy_pct",
+                    "gpu_busy_pct_steady",
+                    "remote_gpu_busy_pct",
+                    "remote_gpu_busy_pct_steady",
+                ):
+                    row[key] = None
+            t = json.dumps(util, sort_keys=True)
         b = t.encode()
     return b
 

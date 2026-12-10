@@ -330,15 +330,17 @@ EDGE_PAD = 64
 
 
 def _edge_threads() -> int:
+    from ..compute import thread_count
+
     try:
         asked = int(os.environ.get("RUSHES_BOKEH_THREADS", "0"))
     except ValueError:
         asked = 0
-    return max(1, asked or min(12, os.cpu_count() or 1))
+    return thread_count(asked)
 
 
 def edge_composite(
-    frame: np.ndarray, alpha: np.ndarray, blurred: np.ndarray, plate_bg: np.ndarray
+    frame: np.ndarray, alpha: np.ndarray, blurred: np.ndarray, plate_bg: np.ndarray, workers: int | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """The bokeh/2 edge composite, evaluated only where the matte is soft.
 
@@ -413,7 +415,7 @@ def edge_composite(
         values = s * (fg + (1.0 - av) * nv) + (1.0 - s) * nv
         return core, cb, av[:, 0], values
 
-    with ThreadPoolExecutor(_edge_threads(), thread_name_prefix="rushes-bokeh-edge") as pool:
+    with ThreadPoolExecutor(workers or _edge_threads(), thread_name_prefix="rushes-bokeh-edge") as pool:
         for core, cb, av, values in pool.map(edge_tile, tiles):
             ar[core][cb] = av
             out[core][cb] = values

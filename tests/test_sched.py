@@ -404,6 +404,26 @@ def test_a_cpu_engine_stage_claims_its_engine_memory_not_a_notional_pool(ctx_fac
     assert pl.lane == "cpu" and pl.mem_gb == pytest.approx(1.0)
 
 
+def test_mediapipe_memory_claim_scales_with_its_scheduler_share(ctx_factory):
+    """MediaPipe owns one segmenter per inference worker, so its admitted claim grows with its CPU-token lease."""
+    import types
+
+    from rushes import pipeline
+
+    ctx = ctx_factory()
+    bound = types.SimpleNamespace(engine=None, manifest=types.SimpleNamespace(id="matte/mediapipe", mem_gb=1.0))
+    base = pipeline.backend_placement(ctx, bound, "cpu")
+    seen = []
+    ex = Executor(
+        ["matte"],
+        {},
+        lambda _: base,
+        lambda _name, pl: seen.append(pl.mem_gb) or True,
+        budget_threads=8,
+    )
+    assert ex.run().ok and seen == [pytest.approx(4.5)]
+
+
 def test_the_cpu_lane_runs_several_stages_and_a_gpu_stage_beside_them_under_the_budget():
     """A 24-CPU box: four CPU slots (hardware.parallel = 0), 16.8 GB budget. thumbnails, sfx and two more CPU stages
     run at once, and render on gpu:vaapi starts as soon as its own dependency (sfx) is done, while thumbnails runs."""

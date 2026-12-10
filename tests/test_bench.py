@@ -94,6 +94,20 @@ def test_halo_score_grows_with_background_in_the_edge_band():
     assert halo_score(np.ones((h, w), np.float32), luma) is None  # no edge: no score
 
 
+def test_utilization_threshold_logic():
+    from rushes.bench import utilization_gate
+
+    cpu = {"backend": "cpu", "utilization": {"allotted_cores": 10, "cpu_busy_cores_steady": {"mean": 8.1}}}
+    assert utilization_gate(cpu)["passed"]
+    cpu["utilization"]["cpu_busy_cores_steady"]["mean"] = 7.9
+    assert not utilization_gate(cpu)["passed"]
+    gpu = {"backend": "cuda", "utilization": {"gpu_busy_pct_steady": {"mean": 85.0}}}
+    assert utilization_gate(gpu)["passed"]
+    gpu["utilization"]["gpu_busy_pct_steady"]["mean"] = 84.9
+    assert not utilization_gate(gpu)["passed"]
+    assert utilization_gate(cpu, io_bound={"reason": "decode", "read_mbps": 450})["passed"]
+
+
 @ffmpeg_only
 def test_bench_never_forks_a_multi_threaded_parent(clip, fakes, tmp_path):
     """Each row runs in a spawned process (no os.fork from a parent with threads: Python warns, and it can deadlock);

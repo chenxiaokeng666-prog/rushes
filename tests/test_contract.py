@@ -257,11 +257,37 @@ def test_contract_lists_draft():
 
 def test_stage_fingerprints_leave_out_the_cli():
     """A stage key holds the code of its module and what it imports: never the CLI (and through it the draft tier), so
-    editing a command's flags or the draft renderer re-keys no stage."""
+    editing a command's flags, diagnostics or compute sizing re-keys no stage."""
     from rushes.cache import fingerprint_modules
+    from rushes.pipeline import load_stages
 
-    for stage in ("ingest", "cut", "render", "shorts"):
+    stages = load_stages()
+    for stage in stages:
         mods = fingerprint_modules(f"rushes.stages.{stage}")
         assert "rushes.cli" not in mods and "rushes.draft" not in mods, stage
+        assert "rushes.compute" not in mods and "rushes.utilization" not in mods, stage
+    for stage in ("analyze", "matte", "skin", "bokeh"):
+        assert not {"hardware.threads", "hardware.reserve_cores"} & set(stages[stage].reads)
     # 24 at v0.3 R1 (58 with the CLI edge); 31 with the scheduler and the take store (ADR 0020); 33 with rushes.secrets
     assert len(fingerprint_modules("rushes.stages.ingest")) <= 33
+
+
+def test_compute_only_profile_changes_keep_every_stage_key_identical(tmp_path):
+    from dataclasses import replace
+
+    from rushes.pipeline import Ctx, cache_key, load_stages
+    from rushes.profiles import NON_OUTPUT_KEYS, Profile, load
+
+    base = load("talking-head")
+    changed = dict(base.values)
+    for key in NON_OUTPUT_KEYS:
+        value = changed[key]
+        changed[key] = (not value) if isinstance(value, bool) else ("serial" if value == "dag" else value + 1)
+    other = Profile("changed-compute", tmp_path / "changed.toml", changed)
+    take = tmp_path / "take"
+    take.mkdir()
+    a = Ctx(take, tmp_path / "a", base, apply_take_profile=False)
+    b = Ctx(take, tmp_path / "b", other, apply_take_profile=False)
+    for stage in load_stages().values():
+        key_stage = replace(stage, inputs=[], tool=None, engine=None, key_values=None)
+        assert cache_key(a, key_stage) == cache_key(b, key_stage), stage.name

@@ -451,6 +451,49 @@ def test_proxy_command_caps_decoder_filter_and_encoder_threads(tmp_path):
         assert all(args[i + 1] == "1" for i, arg in enumerate(args) if arg == option)
 
 
+@pytest.mark.parametrize(("live", "expected"), [(1, (9, 2, 1)), (2, (4, 1, 1))])
+def test_proxy_command_uses_cpu_share_per_live_rush(tmp_path, live, expected):
+    from rushes.stages import analyze as A
+
+    args = A.proxy_args(tmp_path / "in.mp4", tmp_path / "out.mkv", 5.0, (320, 180), "cpu", A.proxy_threads(12, live))
+    input_at, codec_at = args.index("-i"), args.index("-c:v")
+    assert args[args.index("-threads") + 1] == str(expected[0])
+    assert args[args.index("-filter_threads", input_at, codec_at) + 1] == str(expected[1])
+    assert args[args.index("-threads", codec_at) + 1] == str(expected[2])
+
+
+@pytest.mark.parametrize("share", range(3, 65))
+@pytest.mark.parametrize("live", [1, 2, 3, 4])
+def test_proxy_thread_pools_share_one_lease(share, live):
+    """Decoder, scaler and encoder pools split each decode's lease rather than each taking all of it."""
+    from rushes.stages import analyze as A
+
+    per = max(1, share // live)
+    caps = A.proxy_threads(share, live)
+    assert min(caps) >= 1
+    assert sum(caps) <= max(3, per)
+
+
+def test_proxy_decode_restarts_an_unfinished_tail_with_the_released_share(monkeypatch):
+    from rushes.stages import analyze as A
+
+    monkeypatch.setattr(A, "DECODE_TAIL_GRACE_S", 0)
+    calls = []
+
+    def decode(role, threads, cancel):
+        calls.append((role, threads))
+        if role == "cam" and sum(r == "cam" for r, _ in calls) == 1:
+            assert cancel.wait(2)
+            raise A._RestartDecode
+        return {"role": role}
+
+    assert A._decode_roles(["main", "cam"], 12, 2, decode) == {
+        "main": {"role": "main"},
+        "cam": {"role": "cam"},
+    }
+    assert calls == [("main", (4, 1, 1)), ("cam", (4, 1, 1)), ("cam", (9, 2, 1))]
+
+
 def test_sample_count_matches_ffmpeg_fps_rounding_for_fractional_duration(tmp_path, monkeypatch):
     from rushes.stages import analyze as A
 
@@ -548,6 +591,8 @@ def test_face_scans_follow_stable_role_order_after_parallel_proxy_decode(ctx_fac
         return out
 
     monkeypatch.setattr(A, "_proxy", delayed_proxy)
+    # two decodes must run at once whatever the host's core count (a 4-core runner allows one by default)
+    monkeypatch.setattr(A, "analysis_workers", lambda ctx: 2)
     try:
         assert run_stage(ctx, load_stages()["analyze"])
     finally:

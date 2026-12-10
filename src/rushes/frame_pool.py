@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -13,17 +12,20 @@ _Out = TypeVar("_Out")
 _Prepared = TypeVar("_Prepared")
 _Resolved = TypeVar("_Resolved")
 
-DEFAULT_WORKERS = 6
 PENDING_PER_WORKER = 2
 
 
-def frame_workers() -> int:
-    """Frame worker count shared by skin and bokeh; ``RUSHES_FRAME_THREADS`` overrides the six-thread default."""
+def frame_workers(configured: int | None = None, *, reserve: int = 1) -> int:
+    """Affinity/cgroup-aware worker count shared by skin and bokeh; environment remains a compatibility override."""
+    from .compute import thread_count
+
     try:
-        asked = int(os.environ.get("RUSHES_FRAME_THREADS", "0"))
+        import os
+
+        asked = int(os.environ.get("RUSHES_FRAME_THREADS", "0")) if configured in (None, 0) else int(configured)
     except ValueError:
         asked = 0
-    return max(1, asked or min(DEFAULT_WORKERS, os.cpu_count() or 1))
+    return thread_count(asked, reserve=reserve)
 
 
 def frame_pool_pending(item_bytes: int, budget_bytes: int, *, workers: int | None = None) -> int:

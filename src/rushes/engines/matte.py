@@ -180,7 +180,15 @@ def _builtin_seed(req: MatteReq, ctx: EngineCtx, eid: str) -> Path:
             scratch = ctx.scratch / f"seed-{sid.split('/')[-1]}-{b}"
             scratch.mkdir(parents=True, exist_ok=True)
             params = _seed_params(eng, b)
-            sctx = EngineCtx(backend=b, scratch=scratch, params=params, log=ctx.log, take=ctx.take)
+            sctx = EngineCtx(
+                backend=b,
+                scratch=scratch,
+                params=params,
+                log=ctx.log,
+                take=ctx.take,
+                threads=ctx.threads,
+                utilization=ctx.utilization,
+            )
             try:
                 res = eng.run(MatteReq(rush=req.rush, f0=req.f0, f1=req.f0 + 1, fps=req.fps), sctx)
                 first = next(read_alpha(Path(res.alpha)))
@@ -244,21 +252,30 @@ def _rate(vs: dict) -> float:
 
 
 # ------------------------------------------------------------------------------------------------- alpha files
-def read_alpha(path: Path, raw: bool = False) -> Iterator[np.ndarray]:
+def read_alpha(path: Path, raw: bool = False, threads_: int | None = None) -> Iterator[np.ndarray]:
     """Frames of an alpha file as float32 0..1 (HxW), or as the stored uint16 with ``raw``."""
     vs = video_stream(probe(path))
     if vs is None:
         raise EngineError("bad_input", f"{Path(path).name} has no video stream")
     w, h = int(vs["width"]), int(vs["height"])
+    from ..compute import split  # noqa: PLC0415
+
+    dec, filt, enc = split((1, 1, 1), total=threads(threads_))
     cmd = [
         "ffmpeg",
         "-v",
         "error",
         "-nostdin",
+        "-threads",
+        str(dec),
         "-i",
         str(path),
         "-map",
         "0:v:0",
+        "-filter_threads",
+        str(filt),
+        "-threads",
+        str(enc),
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -271,13 +288,20 @@ def read_alpha(path: Path, raw: bool = False) -> Iterator[np.ndarray]:
         yield a.copy() if raw else a.astype(np.float32) / np.float32(65535)
 
 
-def write_alpha(path: Path, frames: Iterable[np.ndarray], size: tuple[int, int], fps: float, raw: bool = False) -> int:
+def write_alpha(
+    path: Path,
+    frames: Iterable[np.ndarray],
+    size: tuple[int, int],
+    fps: float,
+    raw: bool = False,
+    threads_: int | None = None,
+) -> int:
     """Encode float 0..1 frames (or uint16 with ``raw``) as FFV1 gray16le at ``size`` (w, h); returns the frame count."""
     w, h = size
     r = fps_rational(fps)
     cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", ALPHA_PIX_FMT, "-s", f"{w}x{h}"]
     cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-", "-c:v", "ffv1", "-level", "3", "-g", "1"]
-    cmd += ["-pix_fmt", ALPHA_PIX_FMT, str(path)]
+    cmd += ["-threads", str(threads(threads_)), "-pix_fmt", ALPHA_PIX_FMT, str(path)]
     proc = Pipe(cmd, stdin=True)
     n = 0
     assert proc.stdin is not None
@@ -323,7 +347,7 @@ def _finish_proc(proc: Pipe, what: str) -> None:
 
 
 # ------------------------------------------------------------------------------------------------- shared pipeline
-def decode_range(rush: Path, f0: int, f1: int, fps: float) -> Iterator[np.ndarray]:
+def decode_range(rush: Path, f0: int, f1: int, fps: float, threads_: int | None = None) -> Iterator[np.ndarray]:
     """RGB frames ``[f0, f1)`` of ``rush`` conformed to ``fps``, at its display size, exactly as render cuts them.
 
     The conform (`rushes.media.cfr_filter`) runs on the rush's own timestamps from its start, so frame ``k`` is the one
@@ -335,8 +359,12 @@ def decode_range(rush: Path, f0: int, f1: int, fps: float) -> Iterator[np.ndarra
     seek = ["-ss", f"{ss:.6f}"] if ss > 0 else []
     vf = f"setpts=PTS+{ss:.6f}/TB," if ss > 0 else ""
     vf += f"{cfr_filter(fps)},tpad=stop_mode=clone:stop={TAIL_CLONE},trim=start_pts={f0}:end_pts={f1},setpts=PTS-STARTPTS"
-    cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", str(rush), "-map", "0:v:0", "-an", "-vf", vf]
-    cmd += ["-fps_mode", "passthrough", "-frames:v", str(f1 - f0), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    from ..compute import split  # noqa: PLC0415
+
+    dec, filt, enc = split((1, 1, 1), total=threads(threads_))
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", str(dec), *seek, "-i", str(rush), "-map", "0:v:0", "-an"]
+    cmd += ["-filter_threads", str(filt), "-vf", vf, "-fps_mode", "passthrough", "-frames:v", str(f1 - f0)]
+    cmd += ["-threads", str(enc), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     try:
         for buf in _frames_from(cmd, w * h * 3, f"ffmpeg could not decode {Path(rush).name}"):
             yield np.frombuffer(buf, np.uint8).reshape(h, w, 3)
@@ -548,15 +576,17 @@ def _plan(W: int, H: int, parallel: int, nthreads: int) -> Plan:
     return Plan(**d, budget=budget, raised=raised)
 
 
-def threads() -> int:
-    """Threads for a matte's per-frame work: ``RUSHES_MATTE_THREADS``, else min(8, CPUs)."""
+def threads(configured: int | None = None) -> int:
+    """Threads for matte per-frame work, capped by affinity and cgroup quota."""
     import os  # noqa: PLC0415
 
+    from ..compute import thread_count  # noqa: PLC0415
+
     try:
-        n = int(os.environ.get("RUSHES_MATTE_THREADS") or 0)
+        n = int(os.environ.get("RUSHES_MATTE_THREADS") or 0) if not configured else int(configured)
     except ValueError:
         n = 0
-    return max(1, n or min(8, os.cpu_count() or 1))
+    return thread_count(n)
 
 
 def _timed(it: Iterable, t: Timings, key: str) -> Iterator:
@@ -669,6 +699,8 @@ def _finish(
     t: Timings,
     t0: float,
     post_ahead: int = 2,
+    pool_threads: int | None = None,
+    encode_threads: int | None = None,
 ) -> MatteRes:
     """Lift, smooth, feather and encode the low-resolution alphas ``lows(pool, t)`` yields as ``(alpha_u16, frame RGB,
     luma_lo)`` per frame, in order."""
@@ -678,7 +710,7 @@ def _finish(
     from ..picture.alpha import MattePost  # noqa: PLC0415
 
     W, H, lo, r, px, strength = _geometry(req, ctx, work_width)
-    n_thr = threads()
+    n_thr = threads(pool_threads or ctx.threads)
     out = ctx.scratch / "alpha.mkv"
     with ThreadPoolExecutor(n_thr, thread_name_prefix="rushes-matte") as pool:
         post = MattePost((H, W), (lo[1], lo[0]), r, GUIDED_EPS, strength, px, pool, timings=t.d, near=FILL_NEAR, cpu=t.c)
@@ -710,7 +742,7 @@ def _finish(
         s = time.perf_counter()
         gen = written()
         try:
-            n = write_alpha(out, gen, (W, H), req.fps, raw=True)
+            n = write_alpha(out, gen, (W, H), req.fps, raw=True, threads_=encode_threads)
         finally:
             gen.close()
         t.add("encode", time.perf_counter() - s - t.d.get("wait", 0.0))
@@ -720,7 +752,7 @@ def _finish(
     wall = time.perf_counter() - t0
     ctx.log(f"{n} frames {req.f0}..{req.f0 + n} at {W}x{H} (low-res {lo[0]}x{lo[1]}, temporal {strength:g})")
     if post.tiles:
-        t.note = f"{100.0 * post.computed / post.tiles:.0f} % of tiles computed, {threads()} threads"
+        t.note = f"{100.0 * post.computed / post.tiles:.0f} % of tiles computed, {n_thr} threads"
     ctx.log(t.line(n, wall))
     return MatteRes(alpha=out, frames=n)
 
@@ -756,14 +788,17 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
     W, H, lo, *_ = _geometry(req, ctx, work_width)
     model = _model(infer)
     size = in_size(W, H) if in_size else None
-    plan = _plan(W, H, model.parallel, threads())  # every queue within one byte budget (`matte_budget`)
+    from ..compute import split  # noqa: PLC0415
+
+    pool_threads, decode_threads, encode_threads = split((3, 1, 1), total=threads(ctx.threads))
+    plan = _plan(W, H, model.parallel, pool_threads)  # every queue within one byte budget (`matte_budget`)
     if plan.raised:
         ctx.log(f"warning: a {W}x{H} matte does not fit the {matte_budget() / 2**20:.0f} MiB frame budget; "
                 f"using {plan.budget / 2**20:.0f} MiB (the smallest pipeline) for this run")  # fmt: skip
 
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
         task = _luma_task(lo, size, t, model.pre)
-        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), plan.decode)
+        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode"), plan.decode)
         pres = omap(pool, task, decoded, plan.ahead)
 
         def one(item: tuple) -> tuple:
@@ -791,11 +826,21 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
 
         return omap(pool, lifted, ran(), plan.lift)
 
-    return _finish(req, ctx, work_width, lows, t, t0, plan.post)
+    return _finish(
+        req,
+        ctx,
+        work_width,
+        lows,
+        t,
+        t0,
+        plan.post,
+        pool_threads=pool_threads,
+        encode_threads=encode_threads,
+    )
 
 
 # ------------------------------------------------------------------------------------------------- remote split
-def write_rgb(path: Path, frames: Iterable[np.ndarray], fps: float) -> tuple[int, tuple[int, int]]:
+def write_rgb(path: Path, frames: Iterable[np.ndarray], fps: float, threads_: int | None = None) -> tuple[int, tuple[int, int]]:
     """Encode RGB uint8 frames losslessly (FFV1); returns (frames, (w, h)). Decoding gives the same bytes back."""
     it = iter(frames)
     first = next(it, None)
@@ -805,7 +850,7 @@ def write_rgb(path: Path, frames: Iterable[np.ndarray], fps: float) -> tuple[int
     r = fps_rational(fps)
     cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}"]
     cmd += ["-framerate", f"{r.numerator}/{r.denominator}", "-i", "-", "-c:v", "ffv1", "-level", "3", "-g", "1"]
-    cmd += ["-slices", "4", "-threads", "4", "-pix_fmt", "gbrp", str(path)]
+    cmd += ["-slices", "4", "-threads", str(threads(threads_)), "-pix_fmt", "gbrp", str(path)]
     proc = Pipe(cmd, stdin=True)
     n = 0
     assert proc.stdin is not None
@@ -825,13 +870,17 @@ def write_rgb(path: Path, frames: Iterable[np.ndarray], fps: float) -> tuple[int
     return n, (w, h)
 
 
-def read_rgb(path: Path) -> Iterator[np.ndarray]:
+def read_rgb(path: Path, threads_: int | None = None) -> Iterator[np.ndarray]:
     """Frames of an RGB file (a `write_rgb` proxy) as uint8 HxWx3, in stored order."""
     vs = video_stream(probe(path))
     if vs is None:
         raise EngineError("bad_input", f"{Path(path).name} has no video stream")
     w, h = int(vs["width"]), int(vs["height"])
-    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    from ..compute import split  # noqa: PLC0415
+
+    dec, filt, enc = split((1, 1, 1), total=threads(threads_))
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", str(dec), "-i", str(path), "-map", "0:v:0"]
+    cmd += ["-filter_threads", str(filt), "-threads", str(enc), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     for buf in _frames_from(cmd, w * h * 3, f"ffmpeg could not read {Path(path).name}"):
         yield np.frombuffer(buf, np.uint8).reshape(h, w, 3)
 
@@ -934,10 +983,13 @@ def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_siz
     if not side:
         vs = video_stream(probe(req.proxy))
         side = max(int(vs["width"]), int(vs["height"])) if vs else 2
-    n_dec, n_pre, n_lift, n_out = _low_plan(_low_bytes(side, lo[0] * lo[1]), threads())  # queues counted in bytes
+    from ..compute import split  # noqa: PLC0415
+
+    nthreads, decode_threads, encode_threads = split((3, 1, 1), total=threads(ctx.threads))
+    n_dec, n_pre, n_lift, n_out = _low_plan(_low_bytes(side, lo[0] * lo[1]), nthreads)  # queues counted in bytes
     lift = _lift(model, lo)
     out = ctx.scratch / "alpha-lo.mkv"
-    with ThreadPoolExecutor(threads(), thread_name_prefix="rushes-matte") as pool:
+    with ThreadPoolExecutor(nthreads, thread_name_prefix="rushes-matte") as pool:
 
         def pre(x: np.ndarray) -> object:
             s = time.perf_counter()
@@ -952,7 +1004,7 @@ def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_siz
             return a
 
         def frames() -> Iterator[np.ndarray]:
-            for i, x in enumerate(read_rgb(req.proxy)):
+            for i, x in enumerate(read_rgb(req.proxy, decode_threads)):
                 if i >= MAX_LOW_FRAMES:
                     raise EngineError("bad_input", f"proxy has more than {MAX_LOW_FRAMES} frames")
                 yield x
@@ -975,7 +1027,7 @@ def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_siz
 
         report = reported()
         try:
-            n = write_alpha(out, report, lo, req.fps, raw=True)
+            n = write_alpha(out, report, lo, req.fps, raw=True, threads_=encode_threads)
             tick(n, force=True)
         finally:
             report.close()
@@ -1001,7 +1053,10 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
     t = Timings()
     W, H, lo, *_ = _geometry(req, ctx, work_width)
     size = in_size(W, H)
-    plan = _plan(W, H, 1, threads())  # the proxy pass and the lift pass each within the byte budget
+    from ..compute import split  # noqa: PLC0415
+
+    nthreads, decode_threads, alpha_threads, encode_threads = split((3, 1, 1, 1), total=threads(ctx.threads))
+    plan = _plan(W, H, 1, nthreads)  # the proxy pass and the lift pass each within the byte budget
     if plan.raised:
         ctx.log(f"warning: a {W}x{H} matte does not fit the {matte_budget() / 2**20:.0f} MiB frame budget; "
                 f"using {plan.budget / 2**20:.0f} MiB (the smallest pipeline) for this run")  # fmt: skip
@@ -1014,11 +1069,11 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
         return x
 
     s = time.perf_counter()
-    with ThreadPoolExecutor(threads(), thread_name_prefix="rushes-matte") as pool:
-        frames = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), plan.decode)
+    with ThreadPoolExecutor(nthreads, thread_name_prefix="rushes-matte") as pool:
+        frames = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode"), plan.decode)
         gen = omap(pool, prepped, frames, plan.ahead)
         try:
-            n, _ = write_rgb(proxy, gen, req.fps)
+            n, _ = write_rgb(proxy, gen, req.fps, encode_threads)
         finally:
             gen.close()
             frames.close()
@@ -1036,13 +1091,23 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
 
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
         task = _luma_task(lo, None, t)
-        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), plan.decode)
+        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode"), plan.decode)
         pres = omap(pool, task, decoded, plan.ahead)
-        alphas = read_alpha(Path(res.alpha), raw=True)
+        alphas = read_alpha(Path(res.alpha), raw=True, threads_=alpha_threads)
         for (y, g, _), a in zip(pres, alphas):
             yield a, y, g
 
-    return _finish(req, ctx, work_width, lows, t, t0, plan.post)
+    return _finish(
+        req,
+        ctx,
+        work_width,
+        lows,
+        t,
+        t0,
+        plan.post,
+        pool_threads=nthreads,
+        encode_threads=encode_threads,
+    )
 
 
 # ------------------------------------------------------------------------------------------------- fake

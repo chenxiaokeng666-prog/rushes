@@ -23,7 +23,6 @@ from __future__ import annotations
 import functools
 import importlib.util
 import itertools
-import os
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -78,9 +77,9 @@ def release_models() -> None:
         fn()
 
 
-def read_depth(path: Path) -> Iterator[np.ndarray]:
+def read_depth(path: Path, threads_: int | None = None) -> Iterator[np.ndarray]:
     """Disparity maps of a depth file, float32 in [0, 1] (near = 1)."""
-    return read_alpha(path)
+    return read_alpha(path, threads_=threads_)
 
 
 def _check(req: DepthReq) -> None:
@@ -195,12 +194,12 @@ def unavailable_reason() -> str:
 
 
 @functools.lru_cache(maxsize=1)
-def _session(model: str, backend: str):  # noqa: ANN202
+def _session(model: str, backend: str, threads: int = 1):  # noqa: ANN202
     """The VDA session on ``backend`` (kept between pieces; `release_models` drops it). A remote worker runs this same
     function with its local GPU backend."""
     from ..hardware import ort_session  # noqa: PLC0415
 
-    return ort_session(Path(model), [backend], threads=min(8, os.cpu_count() or 1))
+    return ort_session(Path(model), [backend], threads=threads)
 
 
 _RELEASE.append(_session.cache_clear)
@@ -220,7 +219,9 @@ def vda_small(req: DepthReq, ctx: EngineCtx) -> DepthRes:
     from PIL import Image  # noqa: PLC0415
 
     _check(req)
-    sess = _session(str(_model()), ctx.backend)
+    from ..compute import thread_count  # noqa: PLC0415
+
+    sess = _session(str(_model()), ctx.backend, thread_count(ctx.threads))
     size = model_size(display_size(req.rush), int(ctx.params.get("vda_short_side") or PARAMS["vda_short_side"]["default"]))
     small: list[np.ndarray] = [
         np.asarray(Image.fromarray(rgb).resize(size, Image.BILINEAR)) for rgb in decode_range(req.rush, req.f0, req.f1, req.fps)

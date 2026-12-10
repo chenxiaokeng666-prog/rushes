@@ -25,6 +25,9 @@ except ImportError:  # Windows
 
 _CHUNK = 1 << 20
 _SRC: dict[tuple[str, int, int], tuple[str, list[str]]] = {}  # (file, size, mtime_ns) -> (sha, imported modules)
+# These modules control runtime resource use and diagnostics only. Their callers are still fingerprinted, but changing
+# pool sizing or sampling must not invalidate cached media whose bytes are independent of those choices.
+_CODE_FINGERPRINT_EXCLUDE = frozenset({"rushes.compute", "rushes.utilization"})
 
 
 def _origin(module: str) -> Path | None:
@@ -75,7 +78,7 @@ def fingerprint_modules(module: str) -> dict[str, str]:
             continue
         sha, imports = _read_source(path, m)
         seen[m] = sha
-        todo += [n for n in imports if n == root or n.startswith(root + ".")]
+        todo += [n for n in imports if (n == root or n.startswith(root + ".")) and n not in _CODE_FINGERPRINT_EXCLUDE]
         parent = m.rpartition(".")[0]
         if parent:  # importing a.b.c runs a/__init__ and a/b/__init__
             todo.append(parent)

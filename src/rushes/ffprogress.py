@@ -12,38 +12,48 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
+from threading import Event
 
 from .events import piece_open, piece_scratch, tick
 
 POLL_S = 0.25  # how often a running command's -progress file is read
 
 
-def run(args: list[str], *, text: bool = True, scratch: Path | None = None) -> subprocess.CompletedProcess:
+def run(
+    args: list[str], *, text: bool = True, scratch: Path | None = None, cancel: Event | None = None
+) -> subprocess.CompletedProcess:
     """``subprocess.run(args, capture_output=True, text=text)``, reporting frames inside an open piece. Never raises
-    on a non-zero exit (callers decide)."""
-    if not piece_open() or not args:
+    on a non-zero exit (callers decide). ``cancel`` stops a live process so a caller can restart it with a changed
+    resource allocation."""
+    report = piece_open()
+    if (not report and cancel is None) or not args:
         return subprocess.run(args, capture_output=True, text=text)  # noqa: S603
-    scratch = scratch or piece_scratch()  # never the system temp folder when the run has one
+    scratch = scratch or (piece_scratch() if report else None)  # never the system temp folder when the run has one
     if scratch is not None:
         scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ff-progress-", dir=scratch) as d:
         prog, out, err = Path(d) / "progress", Path(d) / "out", Path(d) / "err"
         with open(out, "wb") as fo, open(err, "wb") as fe:
-            proc = subprocess.Popen([args[0], "-progress", str(prog), *args[1:]], stdout=fo, stderr=fe)  # noqa: S603
+            cmd = [args[0], "-progress", str(prog), *args[1:]] if report else args
+            proc = subprocess.Popen(cmd, stdout=fo, stderr=fe)  # noqa: S603
             try:
                 while True:
+                    if cancel is not None and cancel.is_set():
+                        proc.kill()
+                        rc = proc.wait()
+                        break
                     try:
                         rc = proc.wait(timeout=POLL_S)
                         break
                     except subprocess.TimeoutExpired:
-                        n = frames_done(prog)
+                        n = frames_done(prog) if report else 0
                         if n:
                             tick(n)
             except BaseException:
                 proc.kill()
                 proc.wait()
                 raise
-        n = frames_done(prog)
+        n = frames_done(prog) if report else 0
         if n:
             tick(n, force=True)
         so, se = out.read_bytes(), err.read_bytes()
