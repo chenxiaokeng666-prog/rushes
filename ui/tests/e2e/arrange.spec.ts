@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { resetFeedback } from './util';
 
 // #20 Arrange: drag a graphic to a place and the camera to the other bottom corner; each becomes a feedback change
 // (graphic `place`, camera `params.corner` - MOCK-ONLY until serve has camoverlay.corner). The mock's pack carries
@@ -6,6 +7,8 @@ import { expect, test, type Page } from '@playwright/test';
 const LT = 'graphic:lower-third:4a7c19e2b0';
 const CAM = 'overlay:camoverlay:9b3e2d7a41';
 
+
+test.afterEach(async ({ page }) => resetFeedback(page));
 async function open(page: Page) {
   await page.goto('#/take/sample-take/talking-head/review');
   await expect(page.getByRole('region', { name: 'Decisions' }).locator('li.dec').first()).toBeVisible();

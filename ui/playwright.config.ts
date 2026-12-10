@@ -25,7 +25,7 @@ export default defineConfig({
   webServer: real
     ? undefined
     : [
-        { command: `node mock/server.mjs --port ${P} --token e2e --speed 12 --signoff --ui ${dist}`, url: `http://127.0.0.1:${P}/`, reuseExistingServer: false, stdout: 'ignore' },
+        { command: `node mock/server.mjs --port ${P} --token e2e --speed 12 --signoff --cam-corner --ui ${dist}`, url: `http://127.0.0.1:${P}/`, reuseExistingServer: false, stdout: 'ignore' },
         { command: `node mock/server.mjs --port ${P + 1} --token e2e --speed 12 --no-feedback --no-draft --no-open --no-frame-history --no-sched --no-outputs --no-arrange --ui ${dist}`, url: `http://127.0.0.1:${P + 1}/`, reuseExistingServer: false, stdout: 'ignore' },
       ],
 });

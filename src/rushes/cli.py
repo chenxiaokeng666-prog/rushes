@@ -12,6 +12,7 @@
   rushes signoff cut|look|package|status <take-dir>  staged sign-off before the final render (review.signoff)
   rushes review-pack <take-dir> --profile ...       every decision of the edit with a stable id (work/draft/review.json)
   rushes feedback apply <take-dir> --profile ...    map <take>/feedback.json (decisions by id) onto edits.json
+  rushes feedback save <take-dir> --file F          check a feedback file against the pack and write it (show reads it)
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
   rushes tools install|status hyperframes           pinned Node tools (install is a network use; run never is)
@@ -870,6 +871,23 @@ def cmd_feedback(args: argparse.Namespace) -> int:
     if not take.is_dir():
         raise RushesError("usage", f"take folder not found: {take}", fix="pass the folder that holds the take's video file")
     prof = _load(args)
+    if args.action == "show":
+        d = feedback.read_doc(take)
+        _out(args, d, json.dumps(d, indent=2))
+        return 0
+    if args.action == "save":
+        if not args.file:
+            raise RushesError(
+                "usage", "feedback save needs --file", fix="rushes feedback save <take> --file feedback.json (- reads stdin)"
+            )
+        raw = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
+        try:
+            doc = json.loads(raw)
+        except ValueError as e:
+            raise RushesError("usage", f"{args.file}: not valid JSON ({e})", fix="fix the JSON") from None
+        d = feedback.save(take, _outdir(take, prof.name, args.out), doc, prof)
+        _out(args, d, f"feedback saved: {d['path']} ({len(d.get('decisions') or [])} decision(s))")
+        return 0
     ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
     d = feedback.apply_to_run(ctx, prof, force=args.force, dry_run=args.dry_run, llm=args.propose)
     lines = [f"{'would apply' if d['dry_run'] else 'applied'} {len(d['applied'])}, approved {len(d['approved'])}, "]
@@ -1080,12 +1098,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "feedback",
         help="apply <take>/feedback.json (approve / reject / change by decision id) to edits.json, each change with its "
-        "id; a decision changed since review is a conflict: exit 0, listed in data.conflicts (check it)",
+        "id; a decision changed since review is a conflict: exit 0, listed in data.conflicts (check it). save --file "
+        "checks a feedback document and writes it; show prints the current one",
     )
-    p.add_argument("action", choices=["apply"])
+    p.add_argument("action", choices=["apply", "save", "show"])
     p.add_argument("take")
     common(p)
     p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.add_argument("--file", help="save: the feedback JSON to check and write as <take>/feedback.json (- reads stdin)")
     p.add_argument("--force", action="store_true", help="apply decisions whose rev changed since they were reviewed")
     p.add_argument("--dry-run", action="store_true", help="report what would change, write nothing")
     p.add_argument("--propose", action="store_true", help="ask the LLM port for proposals from notes and text (never applied)")

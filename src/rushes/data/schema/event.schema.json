@@ -215,6 +215,11 @@
       "minimum": 0,
       "description": "frame: the output time (seconds) the live frame shows, when known."
     },
+    "kept": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "frame: the number k of this frame's kept copy, work/live/<stage>/<k>.jpg (the frame history the studio scrubs), when it was kept."
+    },
     "backend": {
       "type": "string",
       "minLength": 1,

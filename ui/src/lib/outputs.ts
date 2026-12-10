@@ -1,6 +1,6 @@
-// Everything a run made (#29), in one place. serve does not list out/ yet (GUI2 ask A1) nor serve its text files
-// (ask A4), so without them the gallery probes the files it knows by name through the media endpoints, and says
-// which text outputs need the server.
+// Everything a run made (#29), in one place: serve lists out/ (GET /outputs) and serves its text files
+// (/media/.../file/{name}). Against an older serve without them, the gallery probes the files it knows by name
+// through the media endpoints, and says which text outputs need a newer server.
 import { ApiError, type Client } from './api';
 
 export type OutputKind = 'video' | 'image' | 'json' | 'text';
@@ -11,7 +11,7 @@ export interface OutputFile {
   mtime: number | null;
   kind: OutputKind;
 }
-/** GET /api/takes/{take}/outputs (GUI2 ask A1; mocked). */
+/** GET /api/takes/{take}/outputs. */
 export interface OutputsListing {
   take: string;
   profile: string;
@@ -65,7 +65,7 @@ export function bytes(n: number | null | undefined): string {
   return `${(n / 1024 ** 3).toFixed(2)} GB`;
 }
 
-/** Where a file is served: images and videos through preview (serve today), the rest through the file endpoint (ask A4). */
+/** Where a file is served: images and videos through preview, the rest through the file endpoint. */
 export function fileUrl(c: Client, take: string, profile: string, path: string, download = false): string {
   // preview() refuses an empty, absolute or dot segment: such a name gets no link
   if (previewable(path) && !download) return c.preview(take, profile, path) ?? 'about:blank';

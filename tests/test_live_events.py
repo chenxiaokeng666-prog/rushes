@@ -38,7 +38,7 @@ def test_frame_writes_atomic_throttled_jpeg(run):
     jpg = out / "work" / "live" / "matte.jpg"
     im = Image.open(jpg)
     assert im.format == "JPEG" and im.width == LIVE_WIDTH and im.height == 270
-    assert [p.name for p in jpg.parent.iterdir()] == ["matte.jpg"]  # no temp file left
+    assert sorted(p.name for p in jpg.parent.iterdir()) == ["matte", "matte.jpg"]  # no temp file left
     clock[0] += FRAME_EVERY_S / 2
     ev.frame(np.zeros((360, 640, 3), np.uint8))  # throttled: the file is unchanged
     assert np.asarray(Image.open(jpg)).mean() > 150
@@ -52,6 +52,31 @@ def test_frame_writes_atomic_throttled_jpeg(run):
         ("work/live/matte.jpg", "frame", 1.5, 0),
         ("work/live/matte.jpg", "overlay", None, None),
     ]
+
+
+def test_frames_are_kept_for_the_scrub_and_a_new_run_starts_over(run, monkeypatch):
+    import rushes.events as E
+
+    ev, sink, out, clock = run
+    monkeypatch.setattr(E, "KEEP_MAX", 3)
+    ev.stage_start("matte", "picture")
+    for k in range(5):
+        ev.frame(np.full((36, 64, 3), 40 * k, np.uint8), t_out=float(k))
+        clock[0] += FRAME_EVERY_S
+    ev.done("miss")
+    ev.end_run(True, None)
+    hist = out / "work" / "live" / "matte"
+    assert sorted(p.name for p in hist.iterdir()) == ["0.jpg", "1.jpg", "2.jpg"]  # at most KEEP_MAX per stage
+    frames = [e for e in _events(sink) if e["type"] == "frame"]
+    assert [f.get("kept") for f in frames] == [0, 1, 2, None, None]
+    for f in frames:
+        validate(f)  # `kept` is in rushes.event/1
+    assert np.asarray(Image.open(hist / "1.jpg")).mean() == pytest.approx(40, abs=4)
+    ev.start_run(out, ["matte"], take="take", profile="p")  # a new run: the stage's old copies go at its first frame
+    ev.stage_start("matte", "picture")
+    clock[0] += FRAME_EVERY_S
+    ev.frame(np.zeros((36, 64, 3), np.uint8))
+    assert sorted(p.name for p in hist.iterdir()) == ["0.jpg"]
 
 
 def test_frame_failure_never_fails_the_run(run, tmp_path):

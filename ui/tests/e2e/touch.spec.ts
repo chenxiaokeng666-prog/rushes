@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { resetFeedback } from './util';
 
 // iPad (landscape, touch): every tap target at least 44x44 CSS px and at least 8 px from the next one, on each view.
 // Inline links inside running text and native range / media controls are exempt (the platform sizes those).
@@ -60,6 +61,7 @@ const views: [string, string][] = [
 for (const [label, path] of views) {
   test(`iPad touch: ${label} view targets are 44 px and 8 px apart`, async ({ page }) => {
     expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBe(true);
+    await resetFeedback(page);
     await page.goto(path);
     await page.waitForTimeout(1500);
     expect(await small(page)).toEqual([]);
@@ -67,6 +69,7 @@ for (const [label, path] of views) {
 }
 
 test('iPad touch: arrange mode targets are 44 px and 8 px apart', async ({ page }) => {
+  await resetFeedback(page);
   await page.goto('#/take/sample-take/talking-head/review');
   await page.getByRole('button', { name: 'Arrange', exact: true }).tap();
   await expect(page.getByRole('button', { name: /^Place camera:/ })).toBeVisible();

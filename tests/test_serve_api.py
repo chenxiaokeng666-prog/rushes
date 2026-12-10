@@ -131,7 +131,7 @@ def test_post_needs_json_content_type(root):
         h = {**AUTH, **({"Content-Type": ct} if ct else {})}
         r = c.post("/api/takes/take1/run", content=b"{}", headers=h)
         assert r.status_code == 415, ct
-    assert c.post("/api/takes/take1/feedback", json={}, headers=AUTH).status_code == 501
+    assert c.post("/api/takes/take1/feedback", json={}, headers=AUTH).status_code == 200  # an empty document
 
 
 def test_lan_bind_hosts(root):
@@ -229,7 +229,8 @@ def test_parity_with_cli(served, capsys):
 def test_contract_serve_section(root, capsys):
     env = _cli(["contract"], capsys)
     sv = env["data"]["serve"]
-    assert sv["capabilities"]["feedback"] is False and "draft" in sv["capabilities"]
+    caps = sv["capabilities"]
+    assert caps["feedback"] is True and caps["outputs"] is True and caps["frame_history"] is True and "draft" in caps
     paths = {(e["method"], e["path"]) for e in sv["endpoints"]}
     assert ("GET", "/api/takes/{take}/status") in paths and ("WS", "/api/events/{take}") in paths
     c = make_client(root, client=("192.168.1.30", 5000), host="192.168.1.20")
@@ -275,15 +276,11 @@ def test_signoff_post_signs_and_409_when_locked(served):
     assert c.post("/api/takes/take/signoff/nope", json={}, headers=AUTH).status_code == 404
 
 
-def test_feedback_501_with_fix(root):
+def test_feedback_live_and_apply_without_a_file_names_the_fix(root):
     c = make_client(root)
-    for m, path in (
-        ("get", "/api/takes/take1/feedback"),
-        ("post", "/api/takes/take1/feedback"),
-        ("post", "/api/takes/take1/feedback/apply"),
-    ):
-        r = c.get(path, headers=AUTH) if m == "get" else c.post(path, json={}, headers=AUTH)
-        assert r.status_code == 501 and r.json()["error"]["fix"], path
+    assert c.get("/api/takes/take1/feedback", headers=AUTH).status_code == 200
+    r = c.post("/api/takes/take1/feedback/apply", json={}, headers=AUTH)
+    assert r.status_code == 400 and r.json()["error"]["fix"]  # no feedback.json yet (and no run)
 
 
 def test_draft_tier_body_rules(root):
@@ -447,7 +444,7 @@ def test_post_content_type_parsed_exactly(root):
         assert r.status_code == 415, ct
     for ct in ("application/json", "Application/JSON; charset=utf-8", "application/json ;charset=UTF-8"):
         r = c.post("/api/takes/take1/feedback", content=b"{}", headers={**AUTH, "Content-Type": ct})
-        assert r.status_code == 501, ct  # past the guard
+        assert r.status_code == 200, ct  # past the guard: an empty feedback document is saved
 
 
 def test_open_confines_only_the_chosen_target(root, tmp_path, monkeypatch):

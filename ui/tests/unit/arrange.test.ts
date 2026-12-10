@@ -1,13 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { arrangeable, CORNERS, nearest, PLACES, placeBox, resized, SIZE_MAX, SIZE_MIN, step } from '../../src/lib/arrange';
+import { arrangeable, CORNERS, CORNERS4, nearest, PLACES, placeBox, resized, SIZE_MAX, SIZE_MIN, step } from '../../src/lib/arrange';
 
 const lt = { x: 0.04, y: 0.74, w: 0.36, h: 0.14 };
 
 describe('arrange (drag-to-place)', () => {
   it('knows what feedback can place', () => {
     expect(arrangeable('graphic:lower-third:4a7c19e2b0')).toEqual({ kind: 'graphic', places: PLACES });
-    expect(arrangeable('overlay:camoverlay:9b3e2d7a41', 'camoverlay')).toEqual({ kind: 'camera', places: CORNERS });
+    expect(arrangeable('overlay:camoverlay:9b3e2d7a41', 'camoverlay')).toEqual({ kind: 'camera', places: CORNERS4 });
+    const cam = { x: 0.755, y: 0.6, w: 0.22, h: 0.375 };
+    expect(arrangeable('overlay:camoverlay:9b3e2d7a41', 'camoverlay', { camCorner: false, box: cam })).toEqual({ kind: 'camera', places: ['bottom-right'] });
     expect(arrangeable('overlay:pip:1234567890', 'picture')).toBeNull();
     expect(arrangeable('caption:1234567890')).toBeNull();
   });

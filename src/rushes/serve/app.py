@@ -323,15 +323,107 @@ def build_app(cfg: Config) -> Starlette:
                 argv.append(f"--{k}={_text(body[k], k)}")  # one token: a value starting with - stays a value
         return await cli(argv)
 
-    @handle("feedback")
-    async def feedback_ep(request: Request) -> Response:
-        take_dir(request.path_params["take"])
-        return _err(
-            "feedback",
-            "usage",
-            "feedback (R3) is not in this build",
-            "wait for the R3 merge; GET /api/contract data.serve.capabilities.feedback says when it is live",
-            501,
+    def profile_dirs() -> list[str]:
+        return [*cfg.profile_paths, *([str(root / "profiles")] if (root / "profiles").is_dir() else [])]
+
+    @handle("feedback show")
+    async def feedback_get_ep(request: Request) -> Response:
+        t = take_dir(request.path_params["take"])
+        return await cli(
+            ["feedback", "show", str(t), "--profile", profile_of(request.query_params.get("profile")), *profile_flags()]
+        )
+
+    @handle("feedback save")
+    async def feedback_post_ep(request: Request) -> Response:
+        """The studio's feedback, checked and written as <take>/feedback.json: the code of `rushes feedback save`
+        (the body is the file; nothing is applied)."""
+        from .. import feedback  # noqa: PLC0415
+        from ..profiles import load  # noqa: PLC0415
+
+        take = request.path_params["take"]
+        t = take_dir(take)
+        prof = profile_of(request.query_params.get("profile"))
+        _, run = run_dir(take, prof)
+        raw = await request.body()
+        if len(raw) > feedback.MAX_BYTES:
+            raise RushesError("usage", "the feedback body is too large", fix="send ids, votes and short notes only")
+        doc = await _body(request)
+
+        def save() -> dict:
+            return feedback.save(t, run, doc, load(prof, profile_dirs(), None, None))
+
+        return _ok("feedback save", await anyio.to_thread.run_sync(save))
+
+    @handle("feedback apply")
+    async def feedback_apply_ep(request: Request) -> Response:
+        t = take_dir(request.path_params["take"])
+        body = await _body(request)
+        argv = ["feedback", "apply", str(t), "--profile", profile_of(request.query_params.get("profile") or body.get("profile"))]
+        if body.get("force") is True:
+            argv.append("--force")
+        if body.get("dry_run") is True:
+            argv.append("--dry-run")
+        return await cli([*argv, *profile_flags()])
+
+    # -------------------------------------------------------------------------------- outputs and frame history
+
+    @handle("serve outputs")
+    async def outputs_ep(request: Request) -> Response:
+        take = request.path_params["take"]
+        prof = profile_of(request.query_params.get("profile"))
+        _, run = run_dir(take, prof)
+        files = []
+        out = _inside(run, "out")
+        for p in sorted(out.iterdir()) if out is not None and out.is_dir() else []:
+            f = _inside(out, p.name) if safe_name(p.name) else None
+            if f is None or not f.is_file():  # a link out of the run folder, a folder or an odd name: not listed
+                continue
+            st = f.stat()
+            files.append({"path": f"out/{p.name}", "size": st.st_size, "mtime": round(st.st_mtime, 3), "kind": _kind(p.name)})
+        return _ok("serve outputs", {"take": take, "profile": prof, "running": runs.live_for(run) is not None, "files": files})
+
+    @handle("serve media")
+    async def file_ep(request: Request) -> Response:
+        take, prof, run = _media(request)
+        name = request.path_params["name"]
+        if not safe_name(name) or name.startswith("."):
+            raise _NotFound(f"file {name!r}", "a file name directly under out/")
+        p = in_run(run, f"out/{name}", rerun_cmd(take, prof))
+        if not p.is_file():
+            raise _NotFound(f"out/{name} is not there yet", "wait for the stage that writes it", plain=True)
+        kind = _kind(name)
+        headers = {"Cache-Control": "no-store"}
+        if request.query_params.get("download"):
+            headers["Content-Disposition"] = f'attachment; filename="{name}"'
+        if kind in ("text", "json"):  # never rendered as a page: plain text or JSON, nosniff from the guard
+            media = "application/json" if kind == "json" else "text/plain"
+            return FileResponse(p, media_type=f"{media}; charset=utf-8", headers=headers)
+        return FileResponse(p, headers=headers)
+
+    @handle("serve frames")
+    async def frames_ep(request: Request) -> Response:
+        take = request.path_params["take"]
+        prof = profile_of(request.query_params.get("profile"))
+        stage = request.query_params.get("stage") or ""
+        if not safe_name(stage):
+            raise RushesError("usage", f"stage {stage!r}", fix="?stage=<a stage name>, e.g. matte")
+        _, run = run_dir(take, prof)
+        ev = in_run(run, "work/events.ndjson", rerun_cmd(take, prof))
+        frames = await anyio.to_thread.run_sync(_kept_frames, run, ev, stage)
+        return _ok("serve frames", {"stage": stage, "frames": frames})
+
+    @handle("serve media")
+    async def kept_frame_ep(request: Request) -> Response:
+        take, prof, run = _media(request)
+        stage, k = request.path_params["stage"], request.path_params["k"]
+        if not safe_name(stage) or not k.isdigit() or len(k) > 6:
+            raise _NotFound(f"kept frame {stage}/{k}", "list them with GET /api/takes/{take}/frames?stage=")
+        return _file(
+            in_run(run, f"work/live/{stage}/{int(k)}.jpg"),
+            f"kept frame {k} of {stage}",
+            "list them with GET /api/takes/{take}/frames?stage=",
+            request,
+            no_store=True,
         )
 
     # -------------------------------------------------------------------------------- runs
@@ -596,8 +688,11 @@ def build_app(cfg: Config) -> Starlette:
         Route("/api/runs/{run_id}/resume", _control("resume"), methods=["POST"]),
         WebSocketRoute("/api/events/{take}", events_ws),
         Route("/api/takes/{take}/review-pack", review_pack_ep),
-        Route("/api/takes/{take}/feedback", feedback_ep, methods=["GET", "POST"]),
-        Route("/api/takes/{take}/feedback/apply", feedback_ep, methods=["POST"]),
+        Route("/api/takes/{take}/feedback", feedback_get_ep, methods=["GET"]),
+        Route("/api/takes/{take}/feedback", feedback_post_ep, methods=["POST"]),
+        Route("/api/takes/{take}/feedback/apply", feedback_apply_ep, methods=["POST"]),
+        Route("/api/takes/{take}/outputs", outputs_ep),
+        Route("/api/takes/{take}/frames", frames_ep),
         Route("/api/takes/{take}/signoff", signoff_status_ep),
         Route("/api/takes/{take}/signoff/{group}", signoff_ep, methods=["POST"]),
         Route("/api/takes/{take}/qa", qa_ep),
@@ -607,6 +702,8 @@ def build_app(cfg: Config) -> Starlette:
         Route("/media/{take}/{profile}/draft", draft_ep),
         Route("/media/{take}/{profile}/preview/{path:path}", preview_ep),
         Route("/media/{take}/{profile}/live/{stage}.jpg", live_ep),
+        Route("/media/{take}/{profile}/live/{stage}/{k}.jpg", kept_frame_ep),
+        Route("/media/{take}/{profile}/file/{name}", file_ep),
         Route("/media/{take}/{profile}/beforeafter/{stage}", beforeafter_ep),
     ]
     if cfg.ui_dir is not None and (cfg.ui_dir / "index.html").is_file():
@@ -657,6 +754,39 @@ async def _follow(ws: WebSocket, path: Path) -> None:
                 buf, skipping = b"", True  # a runaway partial line: dropped up to its newline
         if len(chunk) < WS_MAX_LINE:
             await anyio.sleep(FOLLOW_POLL_S)
+
+
+def _kind(name: str) -> str:
+    ext = Path(name).suffix.lower()
+    if ext in VIDEO_EXT:
+        return "video"
+    if ext in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+        return "image"
+    return "json" if ext == ".json" else "text"
+
+
+def _kept_frames(run: Path, events: Path, stage: str) -> list[dict]:
+    """The kept live frames of ``stage`` in the run's latest events (``frame`` events with ``kept``), oldest first,
+    each only while its file is still there."""
+    out: list[dict] = []
+    if not events.is_file():
+        return out
+    with open(events, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(e, dict):
+                continue
+            if e.get("type") == "run_start":
+                out = []  # one run per file, but a truncated-and-rewritten file starts over
+            elif e.get("type") == "frame" and e.get("stage") == stage and isinstance(e.get("kept"), int):
+                out.append(
+                    {"k": e["kept"], "seq": e.get("seq"), "t_out": e.get("t_out"), "piece": e.get("piece"), "kind": e.get("kind")}
+                )
+    live = _inside(run, "work/live", stage)
+    return [x for x in out if live is not None and (live / f"{x['k']}.jpg").is_file()]
 
 
 def _is_json(content_type: str | None) -> bool:
@@ -726,6 +856,7 @@ def _takes(root: Path, runs: Runs) -> list[dict]:
                     "master": bool((f := _inside(od, "out/master.mp4")) and f.is_file()),
                     "draft": bool((f := _inside(od, "work/draft/draft.mp4")) and f.is_file()),
                     "running": live.run_id if live else None,
+                    "updated": _updated(od),
                 }
             )
         ingest = next((f for od in runs_dirs.values() if (f := _inside(od, "work/ingest.json")) and f.is_file()), None)
@@ -798,6 +929,15 @@ def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
             row["offset"] = offsets[role]
         out.append(row)
     return out
+
+
+def _updated(od: Path) -> float | None:
+    """When the run folder last changed (epoch seconds): its state.json, else the folder itself."""
+    p = _inside(od, "state.json")
+    try:
+        return round((p if p is not None and p.is_file() else od).stat().st_mtime, 3)
+    except OSError:
+        return None
 
 
 def _state(od: Path) -> str:

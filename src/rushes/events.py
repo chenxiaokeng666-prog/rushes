@@ -17,6 +17,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -38,6 +39,7 @@ NOTICE_KINDS = ("warning", "notice")
 LIVE_DIR = "live"  # work/live/<stage>.jpg: the latest live frame of each stage
 LIVE_WIDTH = 480
 LIVE_QUALITY = 70
+KEEP_MAX = 600  # live frames kept per stage and run (work/live/<stage>/<k>.jpg, about 30 KB each) for the studio's scrub
 FRAME_EVERY_S = 1.5  # at most one live frame per stage in this many seconds
 _IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 _VIDEO = {".mp4", ".mkv", ".mov", ".webm"}
@@ -126,6 +128,7 @@ class Events:
         self._started = 0
         self._last_progress = float("-inf")
         self._last_frame: dict[str, float] = {}
+        self._kept: dict[str, int] = {}  # frames kept so far per stage in this run (the frame history)
         self._devices: set[tuple] = set()
 
     # ------------------------------------------------------------------------------------------------ transport
@@ -194,7 +197,7 @@ class Events:
                     self._work = None
             self._run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
             self._seq, self._t_run, self._stages, self._stage, self._started = 0, _clock(), list(stages), None, 0
-            self._last_frame, self._devices = {}, set()
+            self._last_frame, self._devices, self._kept = {}, set(), {}
             self.emit("run_start", None, stages=list(stages), take=take, outdir=str(outdir), profile=profile)
 
     def refused(self, outdir: Path, stages: list[str], err: RushesError, *, take: str, profile: str) -> None:
@@ -368,9 +371,30 @@ class Events:
         except Exception as e:  # noqa: BLE001 (a live frame is a convenience)
             log(f"events: no live frame for {stage} ({type(e).__name__}: {e})")
             return
+        kept = self._keep(dst, stage)
         with self._lock:
             if self._stage == stage:
-                self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece)
+                extra = {"kept": kept} if kept is not None else {}
+                self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece, **extra)
+
+    def _keep(self, frame: Path, stage: str) -> int | None:
+        """Keep a copy of a live frame as work/live/<stage>/<k>.jpg (k from 0 per stage and run; the first frame of a
+        stage in a run clears the stage's older copies), at most ``KEEP_MAX`` per stage. Returns k, or None."""
+        k = self._kept.get(stage, 0)
+        if k >= KEEP_MAX:
+            return None
+        hist = frame.parent / stage
+        try:
+            if k == 0 and hist.is_dir():
+                for old in hist.glob("*.jpg"):
+                    old.unlink(missing_ok=True)
+            hist.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(frame, hist / f"{k}.jpg")
+        except OSError as e:
+            log(f"events: live frame of {stage} not kept ({e})")
+            return None
+        self._kept[stage] = k + 1
+        return k
 
     def considering(self, message: str, candidates: list, criteria: list[str] | None = None, scores: list | None = None) -> None:
         """Agent mind (DESIGN North Star): options the running stage is weighing, the criteria and a score per option."""

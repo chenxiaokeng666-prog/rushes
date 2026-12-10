@@ -1,0 +1,104 @@
+"""Feedback written by the studio (GUI3, #20): `rushes feedback save` / `show`, the per-take `profile` (the captions
+band's captions.position) and the checks done before anything is written."""
+
+import json
+
+import pytest
+
+from rushes import feedback as fb
+from rushes.artifacts import read_artifact
+from rushes.contract import RushesError
+from rushes.profiles import load
+
+from .test_feedback import _cli, _doc, _fixed, _synthetic_run
+
+
+def test_profile_values_map_to_edits_and_only_safe_keys():
+    p, ga = _fixed()
+    r = fb.apply(p, _doc(profile={"captions.position": 0.8}), {}, graphics_anchors=ga)
+    assert r["edits"]["profile"] == {"captions.position": 0.8}
+    assert r["profile_changes"] == {"captions.position": 0.8} and r["changes"][0]["source"] == "profile"
+    again = fb.apply(p, _doc(profile={"captions.position": 0.8}), r["edits"], graphics_anchors=ga)
+    assert again["edits"] == r["edits"] and again["changes"] == []  # a set operation: twice changes nothing
+    for key in ("llm.provider", "render.encoder", "publish.youtube_token", "nope.key"):
+        with pytest.raises(RushesError) as e:
+            fb.apply(p, _doc(profile={key: 1}), {}, graphics_anchors=ga)
+        assert e.value.kind == "usage" and key in e.value.message
+
+
+def test_save_checks_then_writes_the_take_file(tmp_path):
+    take, run, p = _synthetic_run(tmp_path)
+    prof = load("talking-head")
+    cap, o = p["captions"][0], p["overlays"][0]
+    doc = _doc(
+        {"id": cap["id"], "action": "change", "rev": cap["rev"], "text": "New words"},
+        {"id": o["id"], "action": "change", "params": {"size": 0.3}},
+        notes=[{"t": 1.0, "text": "x"}],
+        profile={"captions.position": 0.82},
+    )
+    d = fb.save(take, run, doc, prof)
+    assert d["path"] == str(take / "feedback.json")
+    assert read_artifact(take / "feedback.json", "feedback") == {**doc, "schema": "rushes.feedback/1"}
+    assert fb.read_doc(take)["profile"] == {"captions.position": 0.82}
+    assert fb.read_doc(tmp_path / "none") == {"schema": "rushes.feedback/1", "decisions": [], "notes": []}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"decisions": [{"id": "caption:0123456789", "action": "reject"}]},  # not in the pack the reviewer saw
+        {"decisions": [{"id": "OVERLAY", "action": "change", "params": {"engine": "x"}}]},  # not a reviewed key
+        {"decisions": [{"id": "CAPTION", "action": "change", "place": "top-left"}]},  # a field captions do not take
+        {"decisions": [{"id": "CAPTION", "action": "reject"}, {"id": "CAPTION", "action": "approve"}]},  # twice
+        {"profile": {"llm.provider": "openai"}},  # never over the API
+        {"profile": {"captions.position": 5}},  # outside the profile schema
+        {"profile": {"captions.position": "low"}},
+        {"extra": 1},
+        {"decisions": [{"id": "MOVE", "action": "change", "params": {"scale": 9}}]},
+    ],
+)
+def test_save_refuses_and_writes_nothing(tmp_path, bad):
+    take, run, p = _synthetic_run(tmp_path)
+    raw = json.dumps(bad).replace("OVERLAY", p["overlays"][0]["id"]).replace("CAPTION", p["captions"][0]["id"])
+    raw = raw.replace("MOVE", "move:0123456789")
+    with pytest.raises(RushesError) as e:
+        fb.save(take, run, _doc(**json.loads(raw)), load("talking-head"))
+    assert e.value.kind == "usage" and e.value.fix
+    assert not (take / "feedback.json").exists()
+
+
+def test_save_without_a_pack_checks_the_shape_only(tmp_path):
+    take = tmp_path / "take"
+    take.mkdir()
+    doc = _doc({"id": "caption:0123456789", "action": "reject"})
+    fb.save(take, tmp_path / "norun", doc, load("talking-head"))  # apply checks the ids against a fresh pack later
+    assert fb.load(take)["decisions"] == doc["decisions"]
+
+
+def test_cli_save_and_show(tmp_path, capsys):
+    take, run, p = _synthetic_run(tmp_path)
+    f = tmp_path / "in.json"
+    f.write_text(json.dumps(_doc({"id": p["cuts"][0]["id"], "action": "reject"}, profile={"captions.position": 0.8})))
+    rc, env = _cli(capsys, "feedback", "save", str(take), "--out", str(run), "--file", str(f))
+    assert rc == 0 and env["command"] == "feedback save" and env["data"]["path"] == str(take / "feedback.json")
+    rc, env = _cli(capsys, "feedback", "show", str(take), "--out", str(run))
+    assert rc == 0 and env["data"]["profile"] == {"captions.position": 0.8}
+    rc, env = _cli(capsys, "feedback", "save", str(take), "--out", str(run))
+    assert rc == 2 and "--file" in env["error"]["fix"]
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run))
+    assert rc == 0 and env["data"]["profile_changes"] == {"captions.position": 0.8}
+    assert read_artifact(take / "edits.json", "edits")["profile"] == {"captions.position": 0.8}
+
+
+def test_feedback_schema_takes_profile_and_move_framing():
+    from rushes.artifacts import _check
+
+    _check("feedback", _doc({"id": "move:0123456789", "action": "change", "params": {"scale": 1.2}}, profile={"a.b": 1}), "x")
+    _check("edits", {"schema": "rushes.edits/2", "moves": [{"kind": "punch-in", "t": 1.0, "scale": 1.2}]}, "x")
+    for bad in (
+        {"kind": "punch-in", "t": 1.0},  # neither a veto nor a framing
+        {"kind": "punch-in", "t": 1.0, "hide": True, "scale": 1.2},  # both
+        {"kind": "punch-in", "t": 1.0, "centre": [0.5, 1.5]},
+    ):
+        with pytest.raises(RushesError):
+            _check("edits", {"schema": "rushes.edits/2", "moves": [bad]}, "x")
