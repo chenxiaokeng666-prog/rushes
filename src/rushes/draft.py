@@ -48,7 +48,13 @@ RECORD = "draft.json"
 PLACEHOLDER_DIR = "placeholders"  # work/draft/work/placeholders/<cue id>.png
 HEAVY_STAGES = ("matte", "skin", "bokeh")  # off in the draft: the slow picture engines
 SHARED_STAGES = ["ingest", "analyze", "transcribe", "retakes", "plan", "cut", "scan", "audio"]
-SUBTREE_STAGES = ["picture", "broll", "moves", "camoverlay", "captions"]  # + graphics placeholders and the draft render (always run)
+SUBTREE_STAGES = [
+    "picture",
+    "broll",
+    "moves",
+    "camoverlay",
+    "captions",
+]  # + graphics placeholders and the draft render (always run)
 
 # placeholder look: a flat card with an amber edge, so nobody mistakes it for the designed graphic
 FILL = (28, 31, 38, 215)
