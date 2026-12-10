@@ -239,7 +239,7 @@ def _full_ctx(tmp_path: Path, **values) -> tuple[Ctx, dict]:
 
     take = _make_take(tmp_path)
     prof = load("talking-head", hardware="cpu", overrides=["render.width=320", "render.height=180"])
-    prof.values.update(values)
+    prof.values.update({"skin.enabled": False, "bokeh.enabled": False} | values)  # pixel stages only when a test asks
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     vs = video_stream(probe(take / "take.mp4"))
     fps = fps_of(vs)
@@ -384,13 +384,16 @@ def test_mezzanine_written_by_last_pixel_stage(ctx_factory):
         f = ctx.w("mezz") / "0000.mkv"
         return f.read_text() if f.exists() else None
 
-    assert mezzanine_writer(ctx_factory()) is None
-    assert run_all(ctx_factory()) is None
-    assert mezzanine_writer(ctx_factory(**{"skin.enabled": True})) == "skin"
-    assert run_all(ctx_factory(**{"skin.enabled": True})) == "skin"
-    both = ctx_factory(**{"skin.enabled": True, "bokeh.enabled": True})
+    off = {"skin.enabled": False, "bokeh.enabled": False, "matte.enabled": False}
+    assert mezzanine_writer(ctx_factory(**off)) is None
+    assert run_all(ctx_factory(**off)) is None
+    assert mezzanine_writer(ctx_factory(**off | {"skin.enabled": True})) == "skin"
+    assert run_all(ctx_factory(**off | {"skin.enabled": True})) == "skin"
+    both = ctx_factory(**{"skin.enabled": True, "bokeh.enabled": True, "matte.enabled": True})
     assert mezzanine_writer(both) == "bokeh" and run_all(both) == "bokeh"
-    skipped = ctx_factory(**{"skin.enabled": True, "bokeh.enabled": True, "stages.skip": ["bokeh"]})
+    no_matte = ctx_factory(**{"skin.enabled": True, "bokeh.enabled": True, "matte.enabled": False})
+    assert mezzanine_writer(no_matte) == "skin"  # bokeh without a matte passes through: it never owns the mezzanine
+    skipped = ctx_factory(**{"skin.enabled": True, "bokeh.enabled": True, "matte.enabled": True, "stages.skip": ["bokeh"]})
     assert mezzanine_writer(skipped) == "skin"
 
 
@@ -556,7 +559,7 @@ def test_vfr_phone_footage_renders_frame_exact(tmp_path, path):
         *("-t", "4", "-vf", "setpts='(floor(N/2)*0.075+mod(N,2)*0.05)/TB'", "-fps_mode", "vfr"),
         *("-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", take / "phone.mp4"),
     )
-    prof = load("talking-head", hardware="cpu", overrides=["render.width=320", "render.height=180"])
+    prof = load("talking-head", hardware="cpu", overrides=["render.width=320", "render.height=180", "skin.enabled=false"])
     prof.values["graphics.enabled"] = True  # the windows path registers a graphics overlay below
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     ctx.stage = "ingest"

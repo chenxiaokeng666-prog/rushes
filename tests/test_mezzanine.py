@@ -118,7 +118,7 @@ def test_render_checks_mezzanine_frames(tmp_path):
 
 
 def test_stale_mezzanine_ignored_without_a_writer(tmp_path):
-    ctx, edl = _ctx(tmp_path, "30", 30.0, **{"graphics.enabled": True})  # graphics registers the overlay below
+    ctx, edl = _ctx(tmp_path, "30", 30.0, **{"graphics.enabled": True, "skin.enabled": False, "bokeh.enabled": False})
     _writer(ctx, edl)  # left over from a run with skin on
     shutil.copy(mezzanine.piece_path(ctx, 0), mezzanine.piece_path(ctx, 2))  # and wrong for piece 2
     ctx.stage = "graphics"  # an overlay forces the window path

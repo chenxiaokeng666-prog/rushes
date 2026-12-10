@@ -24,7 +24,7 @@ level_lra = 4.0             # slow phrase riding before compression: even, witho
 
 # Presenter finish defaults: deterministic, gentle, and bounded by the subject matte.
 [matte]
-enabled = true             # subject matte (BiRefNet; "auto" picks the model for your hardware)
+enabled = false            # subject matte (BiRefNet; needs the model and is slow on CPU): turn on for background blur
 
 [skin]
 enabled = true             # gentle skin evening, never generative (strength is capped at 0.8)

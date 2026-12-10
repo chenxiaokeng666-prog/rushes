@@ -94,7 +94,14 @@ def _inputs(ctx: Ctx) -> list[Path]:
     except (OSError, ValueError):
         return paths
     role = skin_role(ing, str(ctx.p("skin.rushes", "auto") or "auto"))
-    return paths + ([Path(ing[role])] if role and ing.get(role) and Path(ing[role]).is_file() else [])
+    paths += [Path(ing[role])] if role and ing.get(role) and Path(ing[role]).is_file() else []
+    try:  # a run that passed through for a missing landmarker re-runs once it is downloaded
+        from ..models import model_path  # noqa: PLC0415
+
+        paths.append(model_path(LANDMARKER_MODEL))
+    except Exception:  # noqa: BLE001 - not downloaded: the key says so by its absence
+        pass
+    return paths
 
 
 def skin_role(ing: dict, setting: str = "auto") -> str | None:
@@ -813,6 +820,7 @@ def skin(ctx: Ctx) -> None:
     recs: dict[str, dict] = {}
     mezz: dict[str, dict] = {}
     models = None
+    unavailable: str | None = None
     info: dict = {}
     rhash = None
     total = sum(q.frames for q, _, _ in placed)
@@ -828,14 +836,26 @@ def skin(ctx: Ctx) -> None:
             if reason is None and _has_face(track, p.src0, p.src1) is False:
                 reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
             rec = {"frames": p.frames, "src": [s0, s1]}
+            if reason is None and unavailable:
+                reason = unavailable
+            if reason is None and models is None:
+                try:
+                    new_lm, sg, info = open_models(ctx)
+                except StageFailed as e:
+                    # a default-on finish must not stop a hands-off run: pass every piece through, say why and how
+                    from ..models import degraded  # noqa: PLC0415
+
+                    if degraded(ctx, [LANDMARKER_MODEL], "skin passes every piece through unretouched", fix=e.fix):
+                        new_lm, sg, info = open_models(ctx)
+                    else:
+                        unavailable = reason = f"skin unavailable: {e.message}"
+                if reason is None:
+                    models = (new_lm, sg)
+                    rhash = rush_hash(rush_path, hashes_memo(ctx.outdir))
             if reason is None:
                 mrec = mattes.get(key)
                 matte_file = ctx.w("matte") / f"{key}.mkv"
                 matte_file = matte_file if mrec and not mrec.get("skipped") and matte_file.is_file() else None
-                if models is None:
-                    new_lm, sg, info = open_models(ctx)
-                    models = (new_lm, sg)
-                    rhash = rush_hash(rush_path, hashes_memo(ctx.outdir))
                 material = {
                     "algo": ALGO,
                     **params,

@@ -220,7 +220,7 @@ def test_bokeh_without_matte_is_valid_and_skips_at_runtime():
 @pytest.mark.parametrize("name", ["talking-head", "screen-tutorial"])
 def test_presenter_finish_defaults(name):
     prof = P.load(name)
-    assert prof.get("matte.enabled") is True
+    assert prof.get("matte.enabled") is False  # opt-in (model download, slow on CPU); bokeh waits for it
     assert prof.get("skin.enabled") is True and prof.get("skin.rushes") == "auto"
     assert prof.get("skin.strength") == 0.35 and prof.get("skin.protect_beard") is True
     assert prof.get("bokeh.enabled") is True and prof.get("bokeh.strength") == 0.45

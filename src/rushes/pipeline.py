@@ -145,9 +145,12 @@ MEZZ_DIR = "mezz"
 def mezzanine_writer(ctx: "Ctx") -> str | None:
     """The stage that writes the mezzanine for this profile: the last enabled one of MEZZANINE_STAGES, else None.
 
-    Enabled means ``<stage>.enabled = true`` and not listed in ``stages.skip``. None means the render fast path."""
+    Enabled means ``<stage>.enabled = true`` and not listed in ``stages.skip`` (bokeh also needs the matte). None means
+    the render fast path."""
     skip = set(ctx.p("stages.skip") or [])
     on = [n for n in MEZZANINE_STAGES if n not in skip and bool(ctx.p(f"{n}.enabled", False))]
+    if "bokeh" in on and ("matte" in skip or not ctx.p("matte.enabled", False)):
+        on.remove("bokeh")  # bokeh without a matte passes everything through: it never owns the mezzanine
     return on[-1] if on else None
 
 
@@ -164,7 +167,7 @@ def mezzanine_path(ctx: "Ctx", k: int) -> Path:
     return piece_path(ctx, k)
 
 
-MEZZANINE_KEYS = ["stages.skip", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]
+MEZZANINE_KEYS = ["stages.skip", "matte.enabled", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]
 
 
 # One lock for every read-modify-write of state.json: stages run at once (ADR 0020).

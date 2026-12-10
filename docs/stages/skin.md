@@ -49,7 +49,7 @@ face track has no face at any sample (a screen-only piece, the camera pointed aw
 finds no face on any frame. Frames without a face inside a retouched piece are copied unchanged. When no piece at all was
 retouched, qa lists a notice (`skin: enabled but no piece was retouched (<reasons>)`) in `qa.json` `notices`.
 
-For a single-camera talking head, when skin is the last enabled pixel-changing stage (bokeh off), it writes the **mezzanine** through
+For a single-camera talking head, when skin is the last enabled pixel-changing stage (bokeh off, or on without a matte), it writes the **mezzanine** through
 `rushes.mezzanine.write_piece` / `skip_piece` / `write_manifest` (`work/mezz.json`); with bokeh on, bokeh reads
 `work/skin/<piece>.mkv` and writes the mezzanine. Retouched pieces are cached per source range, keyed on the rush hash,
 the range, the algorithm version, the strength, redness and beard keys, the models and the output format, so after an
@@ -64,7 +64,7 @@ but the card continues to use skin's piece, so a cut-out never grows a synthetic
 
 | Tool | Licence | Role |
 |---|---|---|
-| MediaPipe face landmarker (`rushes models fetch mediapipe-face-landmarker`) | Apache-2.0 | Required: places the mask. Needs the `face` extra (`pip install 'rushes[face]'`). |
+| MediaPipe face landmarker (`rushes models fetch mediapipe-face-landmarker`) | Apache-2.0 | Required: places the mask. Needs the `face` extra (`pip install 'rushes[face]'`). Not downloaded: every piece passes through with the fix (fetched first when `models.auto_fetch_core` is on). |
 | MediaPipe selfie multiclass (`rushes models fetch mediapipe-selfie-multiclass`) | Apache-2.0 | Optional: face-skin and hair classes sharpen the mask; without it the oval and the hair guard bound it (`skin.json` says so). |
 | NumPy, SciPy, Pillow | BSD, BSD, HPND | The filters. No OpenCV. |
 

@@ -694,10 +694,12 @@ def test_bokeh_skips_pieces_without_face_or_matte(ctx_factory, tmp_path):
     assert np.array_equal(y_out, _yuv(retouched, 1, start=18)[0][0])
 
     ctx2, _ = _ctx(ctx_factory, main, 1.0, [(0.0, 0.4)], matte=False)
+    ctx2.w("mezz.json").unlink(missing_ok=True)
     assert run_stage(ctx2, load_stages()["bokeh"])
     doc2 = read_artifact(ctx2.w("bokeh.json"), "bokeh")
     assert "needs matte" in doc2["reason"] and "matte" in doc2["pieces"]["0000"]["skipped"]
-    assert read_artifact(ctx2.w("mezz.json"), "mezz")["pieces"]["0000"]["skipped"]
+    man2 = read_artifact(ctx2.w("mezz.json"), "mezz") if ctx2.w("mezz.json").exists() else None
+    assert man2 is None or man2["writer"] != "bokeh"  # without a matte bokeh never owns the mezzanine
 
 
 @ffmpeg_only
