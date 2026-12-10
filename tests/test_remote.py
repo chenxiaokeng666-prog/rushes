@@ -877,6 +877,17 @@ def test_logged_worker_url_never_carries_userinfo(ctx_factory, monkeypatch, cpu_
     assert rm.redact_url("see https://a:b@host:1/x and http://h/y") == "see https://host:1/x and http://h/y"
 
 
+def test_redact_url_redacts_tokens_without_redacting_hyphenated_paths():
+    key = "sk-" + "A1_" * 7
+    bearer = "remote-token-0123456789"
+    harmless = "/srv/dev-disk-by-uuid-1234/x/task-runner/desk-notes"
+    text = f"{harmless} {key} Authorization: Bearer {bearer} https://host/x?token=abc&next=1"
+    redacted = rm.redact_url(text)
+    assert harmless in redacted
+    assert key not in redacted and bearer not in redacted and "token=abc" not in redacted
+    assert rm.redact_url(f"prefix{key} sk-short") == f"prefix{key} sk-short"
+
+
 # ---------------------------------------------------------------------------------------------- matte split (W43)
 def _split_engine():
     """A matte engine with BiRefNet's remote shape (square proxy, `remote_split`) and a cheap deterministic model."""
