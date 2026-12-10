@@ -24,7 +24,7 @@ def test_tokens_of():
     assert align.tokens_of("Uh,") == [align._IDX["U"], align._IDX["H"]]
     assert align.tokens_of("it's") == [align._IDX[c] for c in "IT'S"]
     assert align.tokens_of("Montréal") == align.tokens_of("MONTREAL")
-    assert align.tokens_of("2023") == []
+    assert align.tokens_of("2023") == align.tokens_of("twenty twenty three")
 
 
 def test_ctc_align_recovers_planted_spikes():
@@ -63,11 +63,21 @@ def test_align_words_moves_drifted_words_and_keeps_asr_times():
 
 
 def test_word_without_letters_sits_between_neighbours():
-    truth = [("in", 1.0), ("2023", 1.5), ("we", 2.0)]
+    truth = [("in", 1.0), ("--", 1.5), ("we", 2.0)]
     asr = [{"w": w, "t0": t, "t1": t + 0.2} for w, t in truth]
     out, n = align.align_words(np.zeros(16000 * 3, dtype=np.float32), asr, fake_emitter(truth, 150))
     assert n == 2
     assert out[0]["t1"] <= out[1]["t0"] <= out[1]["t1"] <= out[2]["t0"]
+
+
+def test_a_number_is_aligned_by_its_spelling():
+    """PACE #53: "2023" has no letters, so it was never aligned and its late recogniser time stood (the take began
+    inside the word). Spelled "twenty twenty three" it is aligned like any word."""
+    truth = [("2023", 1.0), ("was", 2.0), ("the", 2.4)]
+    asr = [{"w": w, "t0": t + 0.6, "t1": t + 0.8} for w, t in truth]  # the recogniser runs 0.6 s late
+    out, n = align.align_words(np.zeros(16000 * 4, dtype=np.float32), asr, fake_emitter(truth, 200))
+    assert n == 3 and out[0]["aligned"]
+    assert out[0]["t0"] == pytest.approx(1.0, abs=0.021)
 
 
 def test_long_takes_align_in_chunks():

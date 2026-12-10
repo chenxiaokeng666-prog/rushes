@@ -142,7 +142,9 @@ def test_cold_draft_is_fast_never_writes_out_and_full_run_reuses_it(sample_take,
     edl = json.loads((ctx.outdir / "work" / "edl.json").read_text())
     video = Path(rec["video"]["file"])
     assert video == ctx.outdir / "work" / "draft" / "draft.mp4"
-    assert count_frames(video) == sum(p["f1"] - p["f0"] for p in edl["pieces"])  # frame-exact proxy
+    assert count_frames(video) == sum(p["f1"] - p["f0"] for p in edl["pieces"]) + round(
+        float(edl.get("lead_pad_s") or 0) * float(edl["out_fps"])
+    )  # frame-exact proxy
     assert rec["video"]["height"] <= 480 and rec["video"]["captions_burned"]
     assert json.loads((ctx.outdir / "work" / "draft" / "draft.json").read_text())["tier"] == "draft"
     assert set(shared) == set(SHARED_STAGES)  # nothing tier-dependent ran in the run folder (before the full run)
@@ -160,7 +162,9 @@ def test_cold_draft_is_fast_never_writes_out_and_full_run_reuses_it(sample_take,
     plain = json.loads((sample_run.out / "state.json").read_text())["stages"]
     for k in STAGE_NAMES:
         assert st[k]["key"] == plain[k]["key"], f"{k}: the full run after a draft differs from a plain full run"
-    assert count_frames(ctx.outdir / "out" / "master.mp4") == sum(p["f1"] - p["f0"] for p in edl["pieces"])
+    assert count_frames(ctx.outdir / "out" / "master.mp4") == sum(p["f1"] - p["f0"] for p in edl["pieces"]) + round(
+        float(edl.get("lead_pad_s") or 0) * float(edl["out_fps"])
+    )
     tl = sorted(p.name for p in (ctx.outdir / "out").glob("timeline.*"))
     assert tl and tl == sorted(p.name for p in (sample_run.out / "out").glob("timeline.*"))  # held back, then published
     assert not (ctx.outdir / "work" / "draft" / "held").exists()
@@ -198,7 +202,9 @@ def test_downscaled_draft_matches_the_full_tiers_placements(sample_run, fake_gra
     edl = json.loads(ctx.w("edl.json").read_text())
     W, H = rec["video"]["width"], rec["video"]["height"]
     assert (W, H) == (854, 480)  # downscaled from 1280x720
-    assert count_frames(Path(rec["video"]["file"])) == sum(p["f1"] - p["f0"] for p in edl["pieces"])
+    assert count_frames(Path(rec["video"]["file"])) == sum(p["f1"] - p["f0"] for p in edl["pieces"]) + round(
+        float(edl.get("lead_pad_s") or 0) * float(edl["out_fps"])
+    )
     ph = {p["id"]: p for p in rec["placeholders"]}
     for o in full_ovs:  # same ids, same boxes as the real cards
         b = o["box"]
@@ -306,3 +312,50 @@ def test_run_tier_flag_misuse_is_a_usage_error(tmp_path, capsys, extra):
     take.mkdir()
     assert main(["run", str(take), "--hardware", "cpu", *extra, "--json"]) == 2  # nothing runs
     assert json.loads(capsys.readouterr().out)["error"]["kind"] == "usage"
+
+
+@pytest.mark.parametrize("which", ["shared", "subtree"])
+def test_an_interrupted_draft_holds_its_locks_until_straggling_threads_end(tmp_path, monkeypatch, which):
+    """Re-review: a draft's interrupted _run that leaves a stage thread behind keeps the run folder's lock (and the
+    subtree's) until that thread ends, as rushes run does."""
+    import threading
+    import time as _time
+
+    from rushes import draft
+    from rushes.cache import RunLock
+    from rushes.contract import RushesError
+
+    take = tmp_path / "take"
+    take.mkdir()
+    ctx = _ctx(take, take / "_rushes" / "t")
+    release = threading.Event()
+    stuck = threading.Thread(target=release.wait, daemon=True)
+    stuck.start()
+    calls = []
+
+    def fake_run(c, start, stop, force, only):
+        calls.append(c)
+        if (which == "shared") == (len(calls) == 1):
+            c._shared["stragglers"] = [stuck]
+            raise KeyboardInterrupt
+        return True
+
+    monkeypatch.setattr(draft, "_run", fake_run)
+    monkeypatch.setattr(draft, "seed", lambda *a: None)
+    with pytest.raises(KeyboardInterrupt):
+        draft.run_draft(ctx)
+    locked = [ctx.outdir] + ([draft.draft_dir(ctx)] if which == "subtree" else [])
+    for d in locked:
+        with pytest.raises(RushesError):
+            RunLock(d).__enter__()
+    release.set()
+    stuck.join(5)
+    for d in locked:
+        end = _time.monotonic() + 5
+        while True:
+            try:
+                with RunLock(d):
+                    break
+            except RushesError:
+                assert _time.monotonic() < end, f"{d} never released"
+                _time.sleep(0.05)

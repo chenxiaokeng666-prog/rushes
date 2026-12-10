@@ -69,6 +69,14 @@ pip install "rushes[align]"
 rushes models fetch --core      # includes wav2vec2-base-960h-onnx (378 MB, Apache-2.0)
 ```
 
+Numbers are spelled out for the aligner ("2023" -> "twenty twenty three", "10%" -> "ten percent", "3rd" -> "third"; a
+four-digit number from 1100 to 2099 reads as a year), because the model reads letters. A take that opens on a number
+used to leave that word unaligned, with the recogniser's late time standing, so the video began inside it.
+
+A last sentence that reaches the end of the recording is split at its last pause of 0.5 s or more (at least three words
+before it), so the cut can drop only the part the recording cuts off (`cut`, "How the video begins and ends").
+
+
 `rushes doctor` reports whether filler cuts can run (`filler_alignment` in `--json`). Without the model and
 onnxruntime the transcript keeps the recogniser's times, and `cut` lists the trims and keeps them (`why: unaligned`).
 That is never silent: transcribe (or cut, when the transcript comes from the cache) logs one `WARNING` and emits a

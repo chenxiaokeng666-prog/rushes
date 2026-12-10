@@ -336,7 +336,7 @@ def test_cut_change_stales_look_through_real_key_cascade(sample_run, capsys):
         assert main(["signoff", g, *loc]) == 0
         capsys.readouterr()
     assert "cut.max_pause" not in load_stages()["audio"].reads and "cut" not in load_stages()["audio"].reads
-    assert main(["run", *loc, "--set", "cut.max_pause=0.5", "--to", "camoverlay"]) == 0
+    assert main(["run", *loc, "--set", "cut.max_pause=1.0", "--to", "camoverlay"]) == 0
     capsys.readouterr()
     assert main(["signoff", "status", *loc]) == 0
     rows = {r["group"]: r for r in json.loads(capsys.readouterr().out)["data"]["groups"]}

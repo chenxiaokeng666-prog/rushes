@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..hardware import ENCODERS, EncoderChoice, pick_encoder
+from ..hardware import ENCODERS, EncoderChoice, delivery_encoder
 from ..media import Colour, fps_rational
 from ..pipeline import Ctx, StageFailed
 from ..stages.picture import fit_chain
@@ -19,7 +19,7 @@ from ..timeline import Piece
 from ..util import log
 from . import ff
 from .camera import Seg, move_filter
-from .compose import ass_filter, run_chain
+from .compose import apply_dissolves, ass_filter, run_chain
 
 
 def piece_starts(pieces: list[Piece], fps: float, offset: float = 0.0) -> list[tuple[int, int]]:
@@ -35,6 +35,7 @@ def cut_chain(
     out: str,
     prefix: str,
     colour: Colour | None = None,
+    dissolves: frozenset[int] = frozenset(),
 ) -> str:
     """``[inp]`` -> the runs back to back -> ``[out]`` with PTS N / rate (one decode, split per piece)."""
     r = fps_rational(fps)
@@ -42,7 +43,10 @@ def cut_chain(
     g = [f"[{inp}]split={k}" + "".join(f"[{prefix}s{i}]" for i in range(k))] if k > 1 else [f"[{inp}]null[{prefix}s0]"]
     for i, (a, n) in enumerate(runs):
         g.append(run_chain(f"{prefix}s{i}", a, n, fps, f"{prefix}p{i}", colour))
-    joined = "".join(f"[{prefix}p{i}]" for i in range(k))
+    labels = [f"[{prefix}p{i}]" for i in range(k)]
+    if dissolves:  # cut covers: the joins at these output frames pass through two blended frames
+        labels = apply_dissolves(g, labels, [n for _a, n in runs], 0, dissolves, prefix)
+    joined = "".join(labels)
     g.append(
         f"{joined}concat=n={k}:v=1:a=0,setpts=N/({r.numerator}/{r.denominator})/TB[{out}]"
         if k > 1
@@ -61,14 +65,17 @@ def video_graph(
     main_offset: float = 0.0,
     colour: Colour | None = None,
     moves: list[Seg] | None = None,
+    dissolves: frozenset[int] = frozenset(),
+    fades: list[str] | None = None,
 ) -> str:
     """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``. ``moves`` apply to the
-    main picture only, never to the camera picture-in-picture or the captions."""
+    main picture only, never to the camera picture-in-picture or the captions. ``fades``: ``compose.edge_fades``
+    filters, the last step before the pixel format (captions fade with the picture)."""
     W, H = plan["width"], plan["height"]
     total = sum(p.frames for p in pieces)
     mv = move_filter(moves or [], 0, total)  # on output frames, after the picture plan, before the fit (window path)
     g = [
-        cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour),
+        cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour, dissolves),
         "[cut]null" + "".join("," + x for x in [*plan["pre"], *([mv] if mv else [])]) + "[in]",
         fit_chain(plan["fit"], W, H),
     ]
@@ -84,16 +91,20 @@ def video_graph(
         g.append(f"[out][cam]overlay={x}:{y}:eof_action=pass[pip]")
         last = "pip"
     tail = [ass_filter(ass, fontsdir)] if ass is not None else []
+    tail += fades or []
     tail.append("format=yuv420p")
     g.append(f"[{last}]" + ",".join(tail) + "[v]")
     return ";".join(g)
 
 
 def delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
-    """The profile's delivery encoders: ``hardware.accel`` picks the first, CPU follows a GPU encoder as the fallback."""
+    """The profile's delivery encoders: ``hardware.encode`` picks the first (``auto``: the best working local encoder,
+    whatever ``hardware.accel`` says, ADR 0020), CPU follows a GPU encoder as the fallback."""
     codec = ctx.p("hardware.codec", "h264")
     q = int(ctx.p("hardware.quality", 20))
-    accel, enc = pick_encoder(ctx.p("hardware.accel", "auto"), codec, ctx.caps)
+    accel, enc = delivery_encoder(
+        str(ctx.p("hardware.encode", "auto") or "auto"), str(ctx.p("hardware.accel", "auto")), codec, ctx.caps
+    )
     tries = [EncoderChoice.delivery(accel, enc, q)]
     if accel != "cpu":
         tries.append(EncoderChoice.delivery("cpu", ENCODERS["cpu"][codec], q))
@@ -119,7 +130,7 @@ def encode(
         choices = delivery_choices(ctx)
     r = fps_rational(fps)
     rate = f"{r.numerator}/{r.denominator}"
-    gf = ctx.w("render.filter")
+    gf = ctx.w(f"{dst.stem}.filter")  # one per output: the master and the shorts encode at the same time (ADR 0020)
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
     last_err = ""
     for ch in choices:

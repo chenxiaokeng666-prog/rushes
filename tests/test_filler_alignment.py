@@ -326,7 +326,7 @@ def test_run_scoped_markers_do_not_leak_into_the_next_run(ctx_factory, monkeypat
     ctx = ctx_factory(**TRIMS)
     seen: list[set[str]] = []
 
-    def fake_run_stage(c, st, force=False):
+    def fake_run_stage(c, st, force=False, **_):  # lane= (ADR 0020)
         seen.append(set(c.model_notices))
         c.model_notices.update({"align-ran:blocked", "fetch-failed:x", "notice:word-trims-unaligned"})
         return True
@@ -335,3 +335,32 @@ def test_run_scoped_markers_do_not_leak_into_the_next_run(ctx_factory, monkeypat
     for _ in range(2):
         assert pipeline._run(ctx, None, None, False, ["transcribe"]) is True
     assert seen == [set(), set()]
+
+
+def test_run_scoped_markers_reach_later_stages_under_the_dag(ctx_factory, monkeypatch):
+    """ADR 0020: each stage runs on its own view of the run (Ctx.for_stage); the run-scoped markers are one set shared
+    by every view, so what transcribe found reaches cut in the same run, and the next run starts with none."""
+    import threading
+
+    from rushes import pipeline
+
+    ctx = ctx_factory(**TRIMS)
+    seen: dict[str, set[str]] = {}
+    lock = threading.Lock()
+
+    def fake_run_stage(c, st, force=False, **_):
+        with lock:
+            seen.setdefault(st.name, set()).update(c.model_notices)
+        if st.name == "transcribe":
+            c.model_notices.add("notice:word-trims-unaligned")
+        assert c is not ctx  # a per-stage view
+        return True
+
+    monkeypatch.setattr(pipeline, "run_stage", fake_run_stage)
+    monkeypatch.setattr(pipeline, "placement", lambda c, st: __import__("rushes.sched").sched.Placement("cpu", 0.1))
+    assert pipeline._run(ctx, None, None, False, ["transcribe", "cut"]) is True
+    assert seen["transcribe"] == set() and "notice:word-trims-unaligned" in seen["cut"]
+    assert "notice:word-trims-unaligned" in ctx.model_notices
+    seen.clear()
+    assert pipeline._run(ctx, None, None, False, ["transcribe"]) is True
+    assert seen["transcribe"] == set()

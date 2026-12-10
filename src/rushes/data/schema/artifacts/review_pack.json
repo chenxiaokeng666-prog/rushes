@@ -35,6 +35,7 @@
       "type": "number",
       "minimum": 0
     },
+    "master_offset_s": {"type": "number", "minimum": 0, "description": "seconds the master carries in front of the edit (held lead-in picture, intro clip); every time in the pack is edit time, a player adds this"},
     "source_duration": {
       "type": "number",
       "minimum": 0
@@ -88,6 +89,14 @@
           "minimum": 0
         },
         "broll": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "intro": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "layout": {
           "type": "integer",
           "minimum": 0
         }
@@ -825,6 +834,30 @@
         "additionalProperties": false
       }
     },
+    "intro": {
+      "type": "array",
+      "maxItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "rev", "n", "anchor", "key", "place", "requested", "src", "out0", "hook_sid", "duration", "reason", "stale"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^intro:[0-9a-f]{10,64}(-[0-9]+)?$"},
+          "rev": {"type": "string", "pattern": "^[0-9a-f]{8}$"},
+          "n": {"type": "integer", "minimum": 1},
+          "anchor": {"enum": ["take", "out"]},
+          "key": {"type": "array", "minItems": 1},
+          "place": {"enum": ["start", "after_hook"]},
+          "requested": {"const": "after_hook"},
+          "src": {"type": ["number", "null"]},
+          "out0": {"type": "number", "minimum": 0},
+          "hook_sid": {"type": ["integer", "null"]},
+          "duration": {"type": "number", "exclusiveMinimum": 0},
+          "reason": {"type": "string"},
+          "stale": {"type": "boolean"}
+        },
+        "additionalProperties": false
+      }
+    },
     "warnings": {
       "type": "array",
       "items": {
@@ -905,7 +938,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^move:[0-9a-f]{10,64}(-[0-9]+)?$"
+            "pattern": "^(move|cover):[0-9a-f]{10,64}(-[0-9]+)?$"
           },
           "rev": {
             "type": "string",
@@ -936,7 +969,9 @@
             "enum": [
               "push-in",
               "punch-in",
-              "ken-burns"
+              "ken-burns",
+"cut-cover",
+"dissolve"
             ]
           },
           "out0": {
@@ -1154,6 +1189,85 @@
           },
           "reason": {
             "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "layout": {
+      "type": "array",
+      "description": "Face beats of the layout stage (work/layout.json), present when it placed any; ids are the stage's own (layout:<hash> over the Take time of the beat's first word). Reject: the beat stays on the screen; change with move {out0, out1}: the beat moves there (snapped to whole sentences).",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "rev",
+          "n",
+          "anchor",
+          "key",
+          "stale",
+          "kind",
+          "out0",
+          "out1",
+          "src",
+          "reason",
+          "ref"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^layout:[0-9a-f]{10,64}(-[0-9]+)?$"
+          },
+          "rev": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}$"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "anchor": {
+            "enum": [
+              "take",
+              "out"
+            ]
+          },
+          "key": {
+            "type": "array",
+            "minItems": 1
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "kind": {
+            "const": "face"
+          },
+          "out0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "out1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "src": {
+            "type": "number",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "cues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "ref": {
             "type": "string"

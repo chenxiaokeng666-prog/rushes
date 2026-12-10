@@ -193,7 +193,9 @@
             "enum": [
               "push-in",
               "punch-in",
-              "ken-burns"
+              "ken-burns",
+"cut-cover",
+"dissolve"
             ],
             "description": "the move kind (the review pack's moves kind)"
           },
@@ -358,6 +360,60 @@
         "additionalProperties": false
       },
       "description": "B-roll vetoes (rushes feedback reject of a broll: id): the broll stage leaves out the span of that insert anchored at take time t"
+    },
+    "layout": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "oneOf": [
+          {
+            "properties": {
+              "t": {
+                "type": "number",
+                "minimum": 0,
+                "description": "take time (s) of the appearance's first word (the review pack's layout src)"
+              },
+              "hide": {
+                "const": true,
+                "description": "veto the appearance: the layout stage leaves it on the screen"
+              }
+            },
+            "required": [
+              "t",
+              "hide"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "t0": {
+                "type": "number",
+                "minimum": 0,
+                "description": "take time (s): first sentence start of the pinned range"
+              },
+              "t1": {
+                "type": "number",
+                "minimum": 0,
+                "description": "take time (s): the pinned range ends before this"
+              },
+              "layout": {
+                "enum": [
+                  "face",
+                  "screen"
+                ],
+                "description": "face: these sentences show the face (a moved beat); screen: they never do"
+              }
+            },
+            "required": [
+              "t0",
+              "t1",
+              "layout"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "description": "Presenter appearance vetoes and pins (rushes feedback on a layout: id): a veto leaves that beat on the screen, a pin puts the sentences starting in [t0, t1) on the face or keeps them on the screen"
     }
   },
   "additionalProperties": false

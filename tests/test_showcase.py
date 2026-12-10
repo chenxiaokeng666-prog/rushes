@@ -128,6 +128,22 @@ def test_pick_windows_distributes_requested_length_across_few_layers(tmp_path):
     assert sum(window.duration for window in windows) + 2 * 0.8 - 0.25 == pytest.approx(75)
 
 
+def test_pick_windows_uses_intro_free_edl_time_and_ignores_delivery_offsets(tmp_path):
+    run = _run(tmp_path)
+    doc = json.loads((run / "work" / "edl.json").read_text())
+    doc |= {
+        "runtime": 43,
+        "intro": {"place": "after_hook", "at_frame": 120, "frames": 30},
+        "master_offset_s": 5,
+        "master_tail_s": 7,
+    }
+    (run / "work" / "edl.json").write_text(json.dumps(doc))
+    selected = layers_for(json.loads((run / "state.json").read_text())["profile_values"], ["raw", "final"])
+    windows = pick_windows(run, selected, 75)
+    assert [window.duration for window in windows] == pytest.approx([36.825, 36.825])
+    assert all(0 <= window.start < window.end <= 42 for window in windows)
+
+
 def test_pick_windows_refuses_length_longer_than_layers_can_supply(tmp_path):
     run = _run(tmp_path)
     doc = json.loads((run / "work" / "edl.json").read_text())
@@ -194,19 +210,26 @@ def test_render_layer_uses_selected_normal_window_path_and_stage_switches(tmp_pa
         json.dumps(
             {
                 "out_fps": 30,
-                "runtime": 20,
-                "pieces": [{"src0": 0, "src1": 20, "out0": 0, "out1": 20, "f0": 0, "f1": 600}],
+                "runtime": 21,
+                "master_offset_s": 2,
+                "master_tail_s": 3,
+                "intro": {"place": "after_hook", "at_frame": 150, "frames": 30},
+                "pieces": [
+                    {"src0": 0, "src1": 5, "out0": 0, "out1": 5, "f0": 0, "f1": 150},
+                    {"src0": 5, "src1": 20, "out0": 6, "out1": 21, "f0": 180, "f1": 630},
+                ],
             }
         )
     )
     (run / "work" / "picture.json").write_text(json.dumps({"width": 640, "height": 360, "fit": "pad", "pre": []}))
     (run / "work" / "mix.wav").write_bytes(b"mastered")
     (run / "work" / "voice_edit.wav").write_bytes(b"cut audio")
+    (run / "work" / "voice.wav").write_bytes(b"raw audio")
     (take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "profile": {"render.audio_bitrate": "999k"}}))
     called = {}
 
     def window_path(ctx, ing, edl, plan, ass, writer, colour, **kwargs):
-        called.update(profile=ctx.profile.values, audio=ctx.w("mix.wav").read_bytes(), range=kwargs["frame_range"])
+        called.update(profile=ctx.profile.values, audio=ctx.w("mix.wav").read_bytes(), edl=edl, range=kwargs["frame_range"])
         Path(kwargs["dst"]).write_bytes(b"clip")
 
     monkeypatch.setattr("rushes.stages.render.window_path", window_path)
@@ -215,11 +238,31 @@ def test_render_layer_uses_selected_normal_window_path_and_stage_switches(tmp_pa
     monkeypatch.setattr("rushes.media.output_colour", lambda value: object())
     out = tmp_path / "clip.mp4"
     render_layer(run, LAYERS[1], Window("cuts", 4, 10), out)
-    assert out.read_bytes() == b"clip" and called["range"] == (120, 300)
+    assert out.read_bytes() == b"clip" and called["range"] == (120, 330)
     assert called["audio"] == b"cut audio"
     assert called["profile"]["captions.burn"] is False
     assert called["profile"]["render.audio_bitrate"] == "128k"
     assert {"captions", "moves", "graphics", "sfx"} <= set(called["profile"]["stages.skip"])
+
+    def trim_audio(src, start, frames, fps, dst):
+        Path(dst).write_bytes(Path(src).read_bytes())
+
+    monkeypatch.setattr("rushes.render.compose.trim_audio", trim_audio)
+    called.clear()
+    render_layer(run, LAYERS[0], Window("raw", 4, 10), out)
+    assert called["range"] is None and called["edl"]["runtime"] == 6
+    assert (
+        not {
+            "intro",
+            "lead_pad_s",
+            "tail_pad_s",
+            "master_offset_s",
+            "master_tail_s",
+            "fade_in_s",
+            "fade_out_s",
+        }
+        & called["edl"].keys()
+    )
 
 
 @pytest.mark.parametrize("qa", [None, {"pass": False, "failed": ["loudness"]}])

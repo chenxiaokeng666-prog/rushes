@@ -21,7 +21,9 @@
             "enum": [
               "push-in",
               "punch-in",
-              "ken-burns"
+              "ken-burns",
+"cut-cover",
+"dissolve"
             ],
             "description": "the move kind (the review pack's moves kind)"
           },

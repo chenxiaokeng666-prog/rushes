@@ -56,6 +56,7 @@ def capabilities(parser) -> dict:  # noqa: ANN001
         "pause": hasattr(__import__("signal"), "SIGSTOP"),
         "lan": True,
         "open_folder": True,  # the API sets it per request: true only for a loopback client
+        "signoff": True,  # run / rerun bodies take "signoff": true (hands-on: the render waits for sign-off)
     }
 
 

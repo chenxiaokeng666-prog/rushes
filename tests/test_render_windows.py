@@ -419,9 +419,10 @@ def test_fast_path_unchanged_for_v01_profiles(sample_take, sample_run, tmp_path,
         assert _run(sample_take, out, "--to", "render") == 0
     edl = json.loads((out / "work" / "edl.json").read_text())
     master = json.loads((out / "out" / "master.json").read_text())
-    assert master["path"] == "fast" and not (out / "work" / "mezz").exists()
-    want = sum(p["f1"] - p["f0"] for p in edl["pieces"])
-    assert want == round(edl["runtime"] * edl["out_fps"])
+    pad = round(float(edl.get("lead_pad_s") or 0) * edl["out_fps"])  # a held lead-in picture needs the window path
+    assert master["path"] == ("windows" if pad else "fast") and not (out / "work" / "mezz").exists()
+    want = sum(p["f1"] - p["f0"] for p in edl["pieces"]) + pad
+    assert want == round(edl["runtime"] * edl["out_fps"]) + pad
     assert count_frames(out / "out" / "master.mp4") == want  # frame-exact cut (carry F7 item 1)
     vs = video_stream(probe(out / "out" / "master.mp4"))
     assert (vs["width"], vs["height"]) == (640, 360)

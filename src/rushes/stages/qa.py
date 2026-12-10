@@ -1,4 +1,5 @@
-"""qa: deterministic gates on the master. A failed gate stops the run: nothing is derived from a failing master.
+"""qa: deterministic gates on the master. A failed gate fails the run, and `rushes publish` refuses it (ADR 0007; the
+derivatives are prepared beside the master and released only by this gate, ADR 0020).
 
 The gates come in families, one function each, run in order from ``GATE_FAMILIES`` (a stage that adds gates adds a
 family function there, or, for a picture-layer stage with its own ``<stage>_gates(doc, ...)``, an entry to
@@ -19,7 +20,7 @@ family function there, or, for a picture-layer stage with its own ``<stage>_gate
   speed), content lint on the captions.
 - ``picture_layer_gates``: each picture stage's own gate function on its artifact when that stage ran (matte, skin,
   bokeh, moves: ``moves_smooth``, ``moves_softness``, ``moves_jump_cuts``); never re-implemented here.
-- ``notice_family``: notices a stage reports (camoverlay; skin and bokeh when on but nothing was processed), listed
+- ``notice_family``: notices a stage reports (camoverlay; layout: the face share, stretch and close beat; skin and bokeh when on but nothing was processed), listed
   under ``notices``, never a failure.
 - ``overlay_gates``: no overlay over a burned caption, no two overlays over each other at the same time, every overlay
   inside the frame's safe zone (``qa.overlay_margin``, plus the UI bands of vertical platforms).
@@ -44,6 +45,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .. import edges as edgelib
+from .. import trims as trimlib
 from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audiolab import dynamics_gates, lag_samples, measure, tone_ratios
 from ..gatehelp import failure, track_hint
@@ -143,6 +146,10 @@ def audio_offset_ms(ref: Path, delivered: Path, skip_s: float = 0.0) -> float | 
 
 def audio_offset_skip(master_json: dict, fps: float) -> float | str:
     """Seconds of intro at the head of the master (0 without bumpers), or why the offset cannot be measured."""
+    if master_json.get("intro_place") == "after_hook":
+        # the sting sits inside the edit's timeline (measured from the opening hook); what is in front of the edit is the
+        # held lead-in picture alone, silent, and it is always skipped
+        return int(master_json.get("intro_frames") or 0) / float(fps)
     if not master_json.get("bumper_frames"):
         return 0.0
     if "intro_frames" not in master_json:
@@ -169,7 +176,9 @@ def audio_offset_check(r: QARun, wav: Path) -> None:
         r.info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1), "after_intro_s": round(skip, 3)}
         if r.master_json.get("bumper_frames"):
             r.info["audio_offset_ms"]["bumpers"] = (
-                "measured on the edit after the intro; the intro and outro audio themselves are not checked"
+                "measured from the opening hook; the inserted intro and outro audio themselves are not checked"
+                if r.master_json.get("intro_place") == "after_hook"
+                else "measured on the edit after the intro; the intro and outro audio themselves are not checked"
             )
         r.gates["audio_offset"] = off is not None and abs(off) <= tol
 
@@ -355,7 +364,15 @@ def caption_rows_notice(info: dict, lines: int) -> str | None:
 def edit_gates(r: QARun) -> None:
     ctx, Q, ow = r.ctx, r.Q, r.words_out
     W, H = r.size
-    pauses = [round(b[0] - a_[1], 2) for a_, b in zip(ow, ow[1:]) if b[0] - a_[1] > float(Q["max_pause"])]
+    intro = r.edl.get("intro") or {}
+    sting = (float(intro["at"]), float(intro["at"]) + float(intro["duration"])) if intro.get("place") == "after_hook" else None
+    pauses = []
+    for a_, b in zip(ow, ow[1:]):
+        gap = float(b[0]) - float(a_[1])
+        if sting:
+            gap -= max(0.0, min(float(b[0]), sting[1]) - max(float(a_[1]), sting[0]))
+        if gap > float(Q["max_pause"]):
+            pauses.append(round(gap, 2))
     r.info["long_pauses"] = pauses[:20]
     r.gates["pauses"] = not pauses
     for name, plat in ctx.profile.platforms.items():
@@ -381,6 +398,69 @@ def edit_gates(r: QARun) -> None:
     hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
     r.info["lint_hard"], r.info["lint_soft"] = hard, soft
     r.gates["lint"] = not hard
+
+
+def edges_gates(r: QARun) -> None:
+    """``edges_clean`` (PACE, findings 52 and 53): the video neither starts inside the first word nor ends on the last
+    (``rushes.edges.edges_gate``). Only for a words-engine edit that recorded its edges (``work/edl.json`` ``edges``)."""
+    ctx, edl = r.ctx, r.edl
+    voice = ctx.w("voice.wav")
+    if not edl.get("edges") or not voice.exists():
+        return
+    bus_p = ctx.w("voice_bus.wav")
+    bus = trimlib.envelope_file(bus_p, edgelib.HOP) if bus_p.exists() else None
+    pad = float(edl.get("lead_pad_s") or 0.0)  # the render's own held first picture is not a bumper
+    tpad = float(edl.get("tail_pad_s") or 0.0)  # the held last picture is not a bumper either
+    sting = int(r.master_json.get("timeline_intro_frames") or 0)  # an after-hook sting is inside the edit, not a bumper
+    bumpers = int(r.master_json.get("bumper_frames") or 0) - round(pad * r.fps) - round(tpad * r.fps) - sting
+    black_ok = None
+    if bumpers <= 0:  # an intro joined in front is not the edit's own start
+        e = stderr_of(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-t",
+                "0.4",
+                "-i",
+                r.master,
+                "-vf",
+                "scale=320:-2,blackdetect=d=0.1:pix_th=0.06",
+                "-an",
+                "-f",
+                "null",
+                "-",
+            ]
+        )
+        black_ok = not [x for x in re.findall(r"black_start:([\d.]+)", e) if float(x) < 0.2]
+    hold_ok = None
+    if pad > 0:  # what the render really joined in front, not what the cut planned
+        hold_ok = int(r.master_json.get("intro_frames") or 0) == round(pad * r.fps)
+    tail_hold_ok = None
+    if tpad > 0:
+        tail_hold_ok = int(r.master_json.get("tail_pad_frames") or 0) == round(tpad * r.fps)
+    ow = r.words_out
+    runtime = float(edl.get("runtime") or r.duration)
+    ok, info = edgelib.edges_gate(
+        edl,
+        trimlib.envelope_file(voice, edgelib.HOP),
+        min_tail_s=float(r.Q.get("min_tail_s", 0.3)),
+        master_s=runtime + tpad,
+        last_word_out_s=float(ow[-1][1]) if ow else runtime,
+        bus_env=None if bumpers > 0 else bus,
+        black_ok=black_ok,
+        lead_pad_s=pad,
+        hold_ok=hold_ok,
+        tail_pad_s=tpad,
+        tail_hold_ok=tail_hold_ok,
+    )
+    r.info["edges"] = info
+    if info["start"].get("unconfirmed_open"):
+        r.notices.append(
+            "edges_clean: the voice is already sounding at the first frame of the recording, so the first word may be cut "
+            "(not a failure: a whole word looks the same). If it is whole, say so with edits.json keep: [0]; if the take "
+            "should start earlier, record a beat of quiet before the first word"
+        )
+    r.gates["edges_clean"] = ok
 
 
 # ------------------------------------------------------------------------------------------------ picture layer
@@ -421,6 +501,9 @@ def picture_layer_gates(ctx: Ctx, Q: dict) -> tuple[Gates, dict]:
             info.setdefault("picture_gates", {})[e.artifact] = f"not checked ({e.module}.{e.fn} unavailable: {err})"
             continue
         doc = read_artifact(f, e.artifact) if e.artifact in artifact_names() else json.loads(f.read_text())
+        if e.artifact == "moves":  # a cut inside a presenter card is covered only by camoverlay's card dissolve
+            cam = ctx.w("camoverlay.json")
+            doc = {**doc, "_camoverlay": json.loads(cam.read_text()) if cam.exists() else {}}
         sg, sinfo = fn(doc, *e.args(Q))
         g.update(sg)
         info.update(sinfo)
@@ -442,6 +525,7 @@ NOTICE_SOURCES: list[StageGates] = [
     StageGates("skin", "rushes.stages.skin", "notices"),
     StageGates("bokeh", "rushes.stages.bokeh", "notices"),
     StageGates("moves", "rushes.stages.moves", "notices"),
+    StageGates("layout", "rushes.stages.layout", "notices"),
 ]
 
 
@@ -456,12 +540,26 @@ def notice_family(r: QARun) -> None:
         log(f"qa: notice: {n}")
 
 
+def master_records(ctx: Ctx, state: dict) -> dict:
+    """The stage records qa reports on: qa's own and those of the stages it depends on (ADR 0020), in stage order.
+    In a DAG run a derivative (thumbnails, package) may finish before qa; it never enters out/qa.json, so the file is
+    the same whichever stages happened to finish first, and the same as in a serial run."""
+    from ..pipeline import stage_graph  # noqa: PLC0415
+    from ..sched import ancestors  # noqa: PLC0415
+
+    g = stage_graph(ctx.profile, load_stages())
+    drop = set(g) - ancestors(g, "qa") - {"qa"}  # a record of a stage outside the graph (a plugin's) stays
+    recs = state.get("stages") or {}
+    order = [*STAGE_NAMES, *(n for n in recs if n not in STAGE_NAMES)]
+    return {n: recs[n] for n in order if n in recs and n not in drop}
+
+
 def engine_notice_family(r: QARun) -> None:
     """Notices engines recorded in the stage records (``state.json`` ``stages.<name>.notices``, e.g. ``remote_busy``:
     a busy remote worker made a stage run on this machine): each message under ``notices`` (``<stage>: ...``) and the
     full records under ``info.engine_notices``. Never a failure."""
     found = []
-    for name, rec in (load_state(r.ctx).get("stages") or {}).items():
+    for name, rec in master_records(r.ctx, load_state(r.ctx)).items():
         for n in rec.get("notices") or []:
             if isinstance(n, dict) and n.get("message"):
                 found.append({"stage": name, **n})
@@ -645,12 +743,12 @@ def vmaf_scores(r: QARun) -> list[float]:
         return []
     W, H = r.size
     entries = man.get("pieces") or {}
-    start = int(r.master_json.get("intro_frames") or 0)
+    head = int(r.master_json.get("intro_frames") or 0)
     scores: list[float] = []
     for k, p in enumerate(from_dicts(r.edl["pieces"], r.fps)):
         if p.frames <= 0:
             continue
-        a, start = start, start + p.frames
+        a = head + p.f0
         e = entries.get(piece_name(k)) or {}
         ref = r.ctx.w(MEZZ_DIR) / str(e.get("file") or "")
         if e.get("skipped") or not e.get("file") or not ref.exists():
@@ -713,6 +811,7 @@ GATE_FAMILIES: list[Callable[[QARun], None]] = [
     sound_licence_gates,
     picture_detector_gates,
     edit_gates,
+    edges_gates,
     picture_layer_family,
     notice_family,
     engine_notice_family,
@@ -841,6 +940,7 @@ def _idle_stages(r: QARun) -> set[str]:
 def _engines(r: QARun) -> dict:
     state = load_state(r.ctx)
     state.setdefault("stages", {})["qa"] = {"status": "done", **(r.ctx.state.get("stages", {}).get("qa") or {})}
+    state["stages"] = master_records(r.ctx, state)
     tools = {n: s.tool for n, s in load_stages().items()}
     extras = _stage_extras(r)
     # render's encoder row replaces its plain ffmpeg row
@@ -878,6 +978,16 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     )
 
 
+def _needs(profile: object) -> list[str]:
+    """What qa reads in the run folder (ADR 0020): the master, the stage records its gates and notices read, the
+    mezzanine it compares against, the overlays."""
+    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json"]
+    fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
+    fixed += ["work/sfx.json", "work/mix_sfx.wav", "work/voice_bus.wav", "work/voice.wav"]
+    return [*fixed, "work/graphics.json", "work/words_out.json", "work/voice_edit.wav", "work/overlays/*.json", "work/mezz/**"]
+
+
 def _tone_facts(t: object) -> dict:
     if not isinstance(t, dict):
         return {}
@@ -886,6 +996,31 @@ def _tone_facts(t: object) -> dict:
         "sub150": t["voice"].get("sub150_ratio"),
         "max_boom": t["limits"].get("max_boom"),
     }
+
+
+EDGE_WORDS = {
+    "lead_ok": "it starts less than 0.1 s before the first word",
+    "scene_ok": "it starts before the scene start (a title or black card)",
+    "bus_ok": "the voice is already sounding at the very first or last instant",
+    "black_ok": "the first frames are black",
+    "hold_ok": "the held lead-in or closing picture is not what the cut planned",
+    "complete_ok": "voice follows the edit that the transcript does not account for (it may end mid-sentence)",
+    "tail_ok": "it ends less than qa.min_tail_s after the last word",
+    "source_end_ok": "the last word runs into the end of the recording",
+    "sentence_ok": "it ends before a sentence is finished",
+    "quiet_ok": "the voice is still sounding where the video ends",
+}
+
+
+def edges_problem(info: object) -> str:
+    """The failed ``edges_clean`` checks (``info.edges``), in words."""
+    got = [
+        EDGE_WORDS[k]
+        for side in ("start", "end")
+        for k, v in ((info or {}).get(side) or {}).items()
+        if v is False and k in EDGE_WORDS
+    ]
+    return "; ".join(dict.fromkeys(got)) or "unmeasured"
 
 
 def _facts(r: QARun) -> dict:
@@ -897,6 +1032,7 @@ def _facts(r: QARun) -> dict:
     return {
         **{k: v for k, v in lo.items() if not isinstance(v, (dict, list))},
         "min_crest": r.Q.get("min_crest"),
+        "edges_problem": edges_problem(r.info.get("edges")),
         "delta_db": h.get("delta_db"),
         **_tone_facts(r.info.get("tone")),
         "audio_offset_ms": off.get("value") if isinstance(off, dict) else None,
@@ -908,7 +1044,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
-    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json", "work/voice.wav"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     present = [p for f in ("work/words_out.json", "work/voice_edit.wav", "work/voice_bus.wav") if (p := ctx.outdir / f).exists()]
     return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
@@ -945,6 +1081,9 @@ def cleanup_after_pass(ctx: Ctx) -> None:
     inputs=_inputs,
     outputs=["out/qa.json"],
     tool="ffmpeg",
+    needs=_needs,
+    # on a pass it also removes work/mezz/ and work/render/: a removal, not a write (nothing after qa reads them)
+    writes=["out/contact.jpg", "work/qa_audio.wav"],
 )
 def qa(ctx: Ctx) -> None:
     """Deterministic gates on the master (picture, sound, sync, pauses, platform limits, scan, captions, lint, picture
@@ -971,5 +1110,5 @@ def qa(ctx: Ctx) -> None:
         cleanup_after_pass(ctx)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
-        msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing is derived from a failing master")
+        msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing made from a failing master can be published")
         raise StageFailed(msg, kind="gate_failed", fix=fix + " Then re-run.")

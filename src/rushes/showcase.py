@@ -12,6 +12,7 @@ from typing import Any
 
 from .contract import RushesError
 from .range_cache import DEFAULT_MAX_GB, RangeCache, default_root
+from .timeline import intro_frame_range, output_fps
 from .util import fhash, jsave
 
 LABEL_HOLD = 0.8
@@ -183,6 +184,36 @@ def _timed_values(value: Any) -> list[float]:
     return out
 
 
+def _content_runtime(edl: dict) -> float:
+    """EDL duration available to a partial render, without an after-hook intro or delivery-only padding/bumpers."""
+    fps = output_fps(edl)
+    total = round(float(edl.get("runtime") or 0.0) * fps)
+    span = intro_frame_range(edl)
+    return (total - (span[1] - span[0] if span else 0)) / fps
+
+
+def _content_time(edl: dict, value: float) -> float | None:
+    """Map one EDL-timeline event to the showcase's intro-free content timeline."""
+    span = intro_frame_range(edl)
+    if span is None:
+        return value
+    fps = output_fps(edl)
+    frame = value * fps
+    if frame < span[0]:
+        return value
+    if frame >= span[1]:
+        return value - (span[1] - span[0]) / fps
+    return None
+
+
+def _timeline_frame(edl: dict, content_frame: int, *, end: bool = False) -> int:
+    """Map an intro-free content boundary back to the frame-exact EDL timeline used by ``window_path``."""
+    span = intro_frame_range(edl)
+    if span is not None and (content_frame > span[0] or (content_frame == span[0] and not end)):
+        return content_frame + span[1] - span[0]
+    return content_frame
+
+
 def _events(run: Path, edl: dict, layer: str) -> list[float]:
     pieces = list(edl.get("pieces") or [])
     cuts = [float(p.get("out0") or 0) for p in pieces[1:]]
@@ -211,8 +242,9 @@ def _events(run: Path, edl: dict, layer: str) -> list[float]:
         "soundscape": sound + sentences,
         "final": cuts + sentences + captions + moves + matte + graphics + sound,
     }
-    runtime = float(edl.get("runtime") or 0)
-    return sorted(t for t in by_layer.get(layer, []) if 0 <= t <= runtime)
+    runtime = _content_runtime(edl)
+    mapped = (_content_time(edl, t) for t in by_layer.get(layer, []))
+    return sorted(t for t in mapped if t is not None and 0 <= t <= runtime)
 
 
 def _best_window(events: list[float], runtime: float, duration: float) -> tuple[float, float]:
@@ -239,7 +271,7 @@ def pick_windows(run_dir: Path, layers: list[Layer], length: int | float) -> lis
     edl = _payload(edl_doc, "edl")
     if not isinstance(edl, dict) or not edl.get("pieces"):
         raise RushesError("usage", "showcase needs work/edl.json from a finished run", fix="run `rushes run` through qa first")
-    runtime = float(edl.get("runtime") or 0)
+    runtime = _content_runtime(edl)
     if runtime <= 0:
         raise RushesError("usage", "work/edl.json has no positive runtime", fix="re-run the cut stage")
     count = len(layers)
@@ -382,7 +414,6 @@ def render_layer(run_dir: Path, layer: Layer, window: Window, out: Path) -> Path
     from .profiles import Profile  # noqa: PLC0415
     from .render.compose import trim_audio  # noqa: PLC0415
     from .stages.render import window_path  # noqa: PLC0415
-    from .timeline import output_fps  # noqa: PLC0415
 
     run, out = Path(run_dir), Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -401,7 +432,11 @@ def render_layer(run_dir: Path, layer: Layer, window: Window, out: Path) -> Path
         edl = read_artifact(ctx.w("edl.json"), "edl")
         plan = read_artifact(ctx.w("picture.json"), "picture")
         fps = output_fps(edl, ing)
-        frame_range: tuple[int, int] | None = (round(window.start * fps), round(window.end * fps))
+        content_range = (round(window.start * fps), round(window.end * fps))
+        frame_range: tuple[int, int] | None = (
+            _timeline_frame(edl, content_range[0]),
+            _timeline_frame(edl, content_range[1], end=True),
+        )
         if not layer.enable["stages.skip.moves"]:
             ctx.w("moves.json").unlink(missing_ok=True)
         if layer.id == "cuts":
@@ -410,14 +445,28 @@ def render_layer(run_dir: Path, layer: Layer, window: Window, out: Path) -> Path
             _replace_audio(copy, "voice_bus.wav")
         if layer.id == "raw":
             pieces = list(edl.get("pieces") or [])
+            timeline_start = frame_range[0] / fps
             piece = next(
-                (p for p in pieces if float(p.get("out0", 0)) <= window.start < float(p.get("out1", 0))),
+                (p for p in pieces if float(p.get("out0", 0)) <= timeline_start < float(p.get("out1", 0))),
                 pieces[0],
             )
-            source_start = float(piece.get("src0") or 0) + max(0.0, window.start - float(piece.get("out0") or 0))
+            source_start = float(piece.get("src0") or 0) + max(0.0, timeline_start - float(piece.get("out0") or 0))
             frames = max(1, round(window.duration * fps))
             edl = {
-                **edl,
+                **{
+                    key: value
+                    for key, value in edl.items()
+                    if key
+                    not in {
+                        "intro",
+                        "lead_pad_s",
+                        "tail_pad_s",
+                        "master_offset_s",
+                        "master_tail_s",
+                        "fade_in_s",
+                        "fade_out_s",
+                    }
+                },
                 "runtime": frames / fps,
                 "pieces": [
                     {

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import re
 import unicodedata
 from collections.abc import Callable
 from pathlib import Path
@@ -98,7 +99,77 @@ def language_note(lang: str) -> tuple[str, str] | None:
 Emitter = Callable[[np.ndarray], np.ndarray]  # 16 kHz mono float samples -> (frames, len(VOCAB)) log-probabilities
 
 
+_ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_SCALES = ((10**9, "billion"), (10**6, "million"), (10**3, "thousand"))
+_ORD = {
+    "one": "first",
+    "two": "second",
+    "three": "third",
+    "five": "fifth",
+    "eight": "eighth",
+    "nine": "ninth",
+    "twelve": "twelfth",
+}
+
+
+def _below_hundred(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    return _TENS[n // 10] + (" " + _ONES[n % 10] if n % 10 else "")
+
+
+def _below_thousand(n: int) -> str:
+    if n < 100:
+        return _below_hundred(n)
+    return _ONES[n // 100] + " hundred" + (" " + _below_hundred(n % 100) if n % 100 else "")
+
+
+def _cardinal(n: int) -> str:
+    if n < 1000:
+        return _below_thousand(n)
+    parts = []
+    for size, name in _SCALES:
+        if n >= size:
+            parts.append(_below_thousand(n // size) + " " + name)
+            n %= size
+    if n:
+        parts.append(_below_thousand(n))
+    return " ".join(parts)
+
+
+def _integer(digits: str, year: bool = True) -> str:
+    n = int(digits)
+    if year and len(digits) == 4 and 1100 <= n <= 2099 and n % 1000 >= 10 and n % 100 != 0:  # a year: "twenty twenty three"
+        return _below_hundred(n // 100) + " " + (("oh " + _ONES[n % 100]) if n % 100 < 10 else _below_hundred(n % 100))
+    return _cardinal(n)
+
+
+def spell_number(word: str) -> str:
+    """The words a spoken number is made of, for the aligner (the model reads letters, not digits): "2023" ->
+    "twenty twenty three", "10%" -> "ten percent", "3.5" -> "three point five", "3rd" -> "third". A token without
+    digits comes back unchanged."""
+    if not any(c.isdigit() for c in word):
+        return word
+    m = re.fullmatch(r"\W*?(\d[\d,]*)(?:\.(\d+))?(%|st|nd|rd|th)?\W*", word.lower())
+    if not m:
+        return re.sub(r"\d+", lambda d: " " + _integer(d.group()) + " ", word).strip()
+    whole = _integer(m.group(1).replace(",", ""), year="," not in m.group(1) and not m.group(2) and not m.group(3))
+    if m.group(2):
+        whole += " point " + " ".join(_ONES[int(c)] for c in m.group(2))
+    suf = m.group(3)
+    if suf == "%":
+        whole += " percent"
+    elif suf:
+        head, _, last = whole.rpartition(" ")
+        last = _ORD.get(last) or (last[:-1] + "ieth" if last.endswith("y") else last + "th")
+        whole = (head + " " if head else "") + last
+    return whole
+
+
 def tokens_of(word: str) -> list[int]:
+    """The CTC tokens of a word; digits are spelled out first (``spell_number``), so a number is aligned like a word."""
+    word = spell_number(word)
     s = "".join(c for c in unicodedata.normalize("NFKD", word.upper()) if not unicodedata.combining(c))
     return [_IDX[c] for c in s if c in _IDX and c != "|" and len(c) == 1 and (c.isalpha() or c == "'")]
 

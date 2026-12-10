@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import tempfile
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -99,9 +100,16 @@ def hashes_memo(outdir: Path) -> Path:
     return Path(outdir).parent / "hashes.json"
 
 
+_MEMO_LOCK = threading.Lock()  # stages running at once (ADR 0020) share the take's memo: one reader-writer at a time
+
+
 def rush_hashes(paths: list[Path], memo: Path) -> list[str]:
     """Full-file hashes for ``paths``; the memo is read once and rewritten once, only if something changed."""
-    memo = Path(memo)
+    with _MEMO_LOCK:
+        return _rush_hashes(paths, Path(memo))
+
+
+def _rush_hashes(paths: list[Path], memo: Path) -> list[str]:
     table: dict[str, Any] = {}
     if memo.exists():
         try:
@@ -164,6 +172,9 @@ def _fsync_dir(d: Path) -> None:
             os.close(fd)
 
 
+_UMASK_LOCK = threading.Lock()
+
+
 @contextmanager
 def atomic_write(path: Path) -> Iterator[Path]:
     """Yield a temp path next to ``path``; rename it into place only if the block finishes.
@@ -180,8 +191,9 @@ def atomic_write(path: Path) -> Iterator[Path]:
         if path.exists():
             mode = path.stat().st_mode & 0o7777
         else:
-            umask = os.umask(0)
-            os.umask(umask)
+            with _UMASK_LOCK:  # os.umask is process-wide: read it while no other thread can see the 0 (ADR 0020)
+                umask = os.umask(0)
+                os.umask(umask)
             mode = 0o666 & ~umask
         if tmp.is_file():
             os.chmod(tmp, mode)
@@ -198,6 +210,35 @@ def atomic_write(path: Path) -> Iterator[Path]:
             with contextlib.suppress(OSError):
                 tmp.unlink()
         raise
+
+
+@contextlib.contextmanager
+def file_lock(path: Path) -> Iterator[None]:
+    """A blocking exclusive lock on ``path`` (created), across threads and processes; fcntl on POSIX, msvcrt on
+    Windows (byte 0, retried: msvcrt's blocking mode gives up after ten seconds)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    continue
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            else:
+                os.lseek(fd, 0, 0)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
 
 
 class RunLock:

@@ -22,7 +22,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^(cut|removed|chapter|caption|move|music|ambience|sfx|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$",
+            "pattern": "^(cut|removed|chapter|caption|move|cover|music|ambience|sfx|broll|layout|intro|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$",
             "description": "a decision id from the review pack (rushes review-pack)"
           },
           "action": {
@@ -80,6 +80,25 @@
           "note": {
             "type": "string",
             "description": "why (kept, not applied)"
+          },
+          "move": {
+            "type": "object",
+            "required": [
+              "out0",
+              "out1"
+            ],
+            "properties": {
+              "out0": {
+                "type": "number",
+                "minimum": 0
+              },
+              "out1": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false,
+            "description": "change: where a face beat (layout:) should be, in output seconds; snapped to whole sentences"
           }
         },
         "additionalProperties": false
