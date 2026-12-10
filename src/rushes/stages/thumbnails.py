@@ -240,7 +240,9 @@ def _grab(src: str, t: float, dst: Path) -> Path:
     reads=[
         "thumbnails",
         "brand_values",
-        "matte",
+        "matte.enabled",  # the cut-out's engine: not matte.refine, which the cut-out never uses
+        "matte.engine",
+        "matte.params",
         "plugins.allow",
         "hardware.accel",
         "hardware.remote",

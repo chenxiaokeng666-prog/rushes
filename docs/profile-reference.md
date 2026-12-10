@@ -79,6 +79,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `whisper_cpp_model` | string |  | Path to a ggml model for whisper.cpp (env RUSHES_WHISPER_MODEL overrides). |
 | `language` | string |  | Spoken language code, or auto. |
 | `sentence_gap` | number | 0.. | A pause longer than this (s) also ends a sentence once it has 4+ words. |
+| `verbatim` | string | `auto`, `on`, `off` | Ask the recogniser to keep fillers (uh, um) with a disfluent initial prompt. auto = on when cut.fillers, cut.repeats or cut.false_starts is remove. |
+| `align` | string | `auto`, `ctc`, `none` | Word times: ctc = force-align the words on the audio (wav2vec2-base-960h on onnxruntime, English; rushes models fetch wav2vec2-base-960h-onnx); none = the recogniser's times; auto = ctc when word-level trims are on and the model is fetched. |
 
 ## [retakes]
 
@@ -113,6 +115,13 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `fade_ms` | integer | 0..500 | Audio fade at every cut, in ms (avoids clicks). |
 | `silence_db` | number | ..0 | silence/auto-editor engines: level (dBFS) below which audio counts as silence. |
 | `max_cuts_per_min` | number | 0..600 | Warn when there are more jump cuts per minute than this. |
+| `fillers` | string | `keep`, `remove` | Filler sounds inside kept sentences (uh, um, er; per language): remove = cut them at word boundaries (needs aligned word times, see transcribe.align); keep = list them in work/trims.json only. |
+| `repeats` | string | `keep`, `remove` | Immediate repeats ("the the"): keep or remove. |
+| `false_starts` | string | `keep`, `remove` | False starts (an abandoned phrase restarted: "if you are, if you have"): keep or remove. |
+| `filler_words` | array |  | Extra words that count as fillers for this speaker (e.g. "basically"); the built-in lists hold sounds only. |
+| `max_false_start_words` | integer | 1..12 | Longest abandoned run (words) that counts as a false start. |
+| `min_trim` | number | 0.. | Word-level removals shorter than this (s) are not worth a cut and stay. |
+| `min_gap` | number | 0..1 | Quiet (s) left at a word-level join, half on each side, so the words do not run together. |
 
 ## [scan]
 
@@ -170,6 +179,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `enabled` | boolean |  | Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, bokeh and cut-out camera overlays; heavy (see matte.engine). |
+| `refine` | string | `auto`, `off`, `colour` | Experimental, off by default: on the benchmark clip it does not lower bokeh_band_range (worse on the benchmark windows) and leaves visible seams and carved holes on the head, hands and shoulders. Alpha refinement before the matte is stored: colour = re-estimate the soft band from the local subject and background colours of the frame (for coarse, low-resolution mattes); off = the engine's alpha as it is; auto = colour over a coarse engine (matte/mediapipe), off over every other (BiRefNet's alphas and cache keys stay as they were). |
 
 ## [skin]
 

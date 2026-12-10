@@ -90,6 +90,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         if s and s not in STAGE_NAMES:
             raise RushesError("usage", f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", fix="use one of `rushes stages`")
     ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof, no_signoff=args.no_signoff)
+    from .profiles import warnings as profile_warnings  # noqa: PLC0415
+    from .util import log  # noqa: PLC0415
+
+    warns = profile_warnings(prof)
+    for w in warns:
+        log(f"profile warning: {w}")
     _sigterm_interrupts()  # a cancelled run (rushes serve, a process manager) still gets its error + run_end events
     human = not args.json
     if args.events == "-":
@@ -114,7 +120,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "master": str(ctx.outdir / "out" / "master.mp4") if (ctx.outdir / "out" / "master.mp4").exists() else None,
     }
     if ok:
-        _out(args, summary, f"OK: {ctx.outdir}")
+        _out(args, summary, f"OK: {ctx.outdir}", warnings=warns)
         if human and args.json:
             print(f"OK: {ctx.outdir}", file=sys.stderr)
         return 0
@@ -125,7 +131,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.json:
         if human:
             print(f"FAILED: {ctx.outdir}\n{name}: {err.message}" + (f"\nfix: {err.fix}" if err.fix else ""), file=sys.stderr)
-        return emit(envelope("run", False, summary, err), compact=args.events == "-")
+        return emit(envelope("run", False, summary, err, warnings=warns), compact=args.events == "-")
     print(f"FAILED: {ctx.outdir}\n{name}: {err.message}" + (f"\nfix: {err.fix}" if err.fix else ""), file=sys.stderr)
     return EXIT[err.kind]
 
@@ -234,7 +240,9 @@ def cmd_profile(args: argparse.Namespace) -> int:
                     RushesError("profile_invalid", f"{len(errs)} profile error(s)", fix="; ".join(errs[:3])),
                 )
             )
-        _out(args, {"errors": errs}, "valid" if not errs else "\n".join(errs))
+        warns = P.warnings(prof)
+        text = "\n".join(errs) if errs else "valid" + "".join(f"\nwarning: {w}" for w in warns)
+        _out(args, {"errors": errs, "warnings": warns}, text, warnings=warns)
         return EXIT["profile_invalid"] if errs else 0
     if a == "show":
         _out(args, prof.tree(), "\n".join(f"{k} = {json.dumps(v)}" for k, v in sorted(prof.values.items())))
