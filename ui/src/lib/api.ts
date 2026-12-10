@@ -18,6 +18,10 @@ import type {
   WordsOut,
   FrameIndex,
   FeedbackApplied,
+  NewTake,
+  ProfileQuestion,
+  ProfileRow,
+  TakeFiles,
 } from './types';
 
 export class ApiError extends Error {
@@ -126,6 +130,10 @@ export class Client {
       outputs: !!caps.outputs,
       cam_corner: !!caps.cam_corner,
       signoff: caps.signoff === true,
+      new_take: caps.new_take === true,
+      upload: caps.upload === true,
+      example: caps.example === true,
+      source_media: caps.source_media === true,
     };
   }
   takes(): Promise<Take[]> {
@@ -209,6 +217,60 @@ export class Client {
   beforeAfter(take: string, profile: string, stage: string, at: number, view: 'side' | 'before' | 'after' = 'side', h = 720): string {
     return this.media(take, profile, `beforeafter/${enc(stage)}`, { at: at.toFixed(3), view, h });
   }
+  // ---- new project (home page)
+  profiles(): Promise<ProfileRow[]> {
+    return this.get<ProfileRow[]>('api/profiles');
+  }
+  profileQuestions(): Promise<ProfileQuestion[]> {
+    return this.get<ProfileQuestion[]>('api/profile/questions');
+  }
+  profileDraft(answers: Record<string, unknown>): Promise<{ toml: string | null; errors: string[] }> {
+    return this.post('api/profile/draft', { answers });
+  }
+  profileSave(answers: Record<string, unknown>, overwrite = false): Promise<{ path: string; name: string }> {
+    return this.post('api/profile/save', { answers, overwrite });
+  }
+  newTake(name: string, existOk = false): Promise<NewTake> {
+    return this.post<NewTake>('api/takes', existOk ? { name, exist_ok: true } : { name });
+  }
+  example(): Promise<NewTake> {
+    return this.post<NewTake>('api/takes/example');
+  }
+  files(take: string): Promise<TakeFiles> {
+    return this.get<TakeFiles>(`api/takes/${enc(take)}/files`);
+  }
+  /** Capability `source_media`: a file of the take itself (Range requests), and a still from it. */
+  source(take: string, name: string): string {
+    return this.url(`media/${enc(take)}/source/${enc(name)}`, {}, true);
+  }
+  poster(take: string, name: string): string {
+    return this.url(`media/${enc(take)}/source/${enc(name)}/poster.jpg`, {}, true);
+  }
+  /** Capability `upload`: PUT one file into the take folder, with progress (fetch has no upload progress). */
+  upload(take: string, file: File, onProgress: (sent: number, total: number) => void, signal?: AbortSignal): Promise<{ file: string; size: number }> {
+    return new Promise((resolve, reject) => {
+      const x = new XMLHttpRequest();
+      x.open('PUT', this.url(`api/takes/${enc(take)}/upload/${enc(file.name)}`));
+      if (this.token) x.setRequestHeader('Authorization', `Bearer ${this.token}`);
+      x.setRequestHeader('Content-Type', 'application/octet-stream');
+      x.upload.onprogress = (e) => onProgress(e.loaded, e.lengthComputable ? e.total : file.size);
+      x.onload = () => {
+        let env: Envelope<{ file: string; size: number }> | null = null;
+        try {
+          env = JSON.parse(x.responseText);
+        } catch {
+          env = null;
+        }
+        if (x.status >= 200 && x.status < 300 && env?.ok) resolve(env.data);
+        else reject(new ApiError(x.status, env as Envelope | null));
+      };
+      x.onerror = () => reject(new ApiError(0, null));
+      x.onabort = () => reject(new ApiError(0, null));
+      signal?.addEventListener('abort', () => x.abort());
+      x.send(file);
+    });
+  }
+
   eventsUrl(take: string, profile: string): string {
     const u = new URL(this.url(`api/events/${enc(take)}`, { profile }, true));
     u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';

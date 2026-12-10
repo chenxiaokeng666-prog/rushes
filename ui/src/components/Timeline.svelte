@@ -16,6 +16,7 @@
     duration,
     time = $bindable(0),
     peaks = null,
+    waveState = 'ready',
     words = null,
     pieces = [],
     markers = [],
@@ -29,6 +30,8 @@
     duration: number;
     time?: number;
     peaks?: Peaks | null;
+    /** While there is no waveform: computing it, the take has no audio, or (an older serve) only after the mix. */
+    waveState?: 'loading' | 'ready' | 'none' | 'later';
     words?: WordsOut | null;
     pieces?: EdlPiece[];
     markers?: Marker[];
@@ -141,8 +144,13 @@
     >
       {#if wavePath}
         <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path d={wavePath} /></svg>
-      {:else}
+        {#if peaks?.from === 'source'}<span class="wavefrom" data-testid="wave-from">source audio</span>{/if}
+      {:else if waveState === 'none'}
+        <div class="nowave">no audio track</div>
+      {:else if waveState === 'later'}
         <div class="nowave">waveform appears once the audio is mixed</div>
+      {:else}
+        <div class="wavewait skeleton" aria-label="Drawing the waveform" role="img"></div>
       {/if}
       {#each cutPoints as t, i (i)}
         <i class="cut" style="left:{pct(t)}" title="cut at {fmtTime(t, true)}"></i>
@@ -211,6 +219,8 @@
   .wave svg { position: absolute; inset: 0; width: 100%; height: 100%; }
   .wave path { stroke: var(--c-source); stroke-width: 1.4; vector-effect: non-scaling-stroke; opacity: 0.85; }
   .nowave { position: absolute; inset: 0; display: grid; place-items: center; color: var(--c-faint); font-size: var(--fs-sm); }
+  .wavefrom { position: absolute; right: 6px; top: 4px; font-size: var(--fs-xs); color: var(--c-faint); pointer-events: none; letter-spacing: 0.02em; }
+  .wavewait { position: absolute; inset: 22% 0; border-radius: 4px; opacity: 0.6; }
   .cut { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--c-safety); opacity: 0.9; }
   .handle { position: absolute; top: 4px; bottom: 4px; width: 12px; margin-left: -6px; border-radius: 4px; border: none; padding: 0; cursor: ew-resize; background: color-mix(in srgb, var(--c-safety) 75%, white); box-shadow: var(--e-2); touch-action: none; }
   .handle::after { content: ''; position: absolute; inset: -8px -10px; }

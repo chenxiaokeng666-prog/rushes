@@ -1,4 +1,5 @@
 <script lang="ts">
+  import * as Tabs from '$lib/components/ui/tabs';
   import type { Decision, DecisionKind, FeedbackState } from '../lib/reviewModel';
   import { KIND_COLOR, outdated, tally } from '../lib/reviewModel';
   import { fmtTime } from '../lib/runModel';
@@ -51,11 +52,13 @@
     <h2>Decisions</h2>
     <span class="muted num">{counts.approved} approved · {counts.rejected} rejected · {counts.open} open</span>
   </header>
-  <div class="filters" role="tablist">
-    {#each FILTERS as f, i (f.label)}
-      <button role="tab" aria-selected={fi === i} class:on={fi === i} onclick={() => (fi = i)}>{f.label}</button>
-    {/each}
-  </div>
+  <Tabs.Root value={String(fi)} onValueChange={(v) => (fi = Number(v))} class="filters">
+    <Tabs.List aria-label="Show" variant="line" class="h-8">
+      {#each FILTERS as f, i (f.label)}
+        <Tabs.Trigger value={String(i)} class="px-2.5">{f.label}</Tabs.Trigger>
+      {/each}
+    </Tabs.List>
+  </Tabs.Root>
   {#if !list.length}
     <p class="empty">No decisions yet: run at least up to the cut.</p>
   {:else}
@@ -90,9 +93,7 @@
   header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 14px 16px 8px; }
   h2 { font-size: var(--fs-lg); }
   .muted { color: var(--c-muted); font-size: var(--fs-sm); }
-  .filters { display: flex; gap: 4px; padding: 0 12px 8px; border-bottom: 1px solid var(--c-line); }
-  .filters button { border: none; background: none; color: var(--c-muted); padding: 5px 10px; border-radius: var(--r-pill); cursor: pointer; font-size: var(--fs-sm); transition-property: background-color, color; transition-duration: var(--m-fast); }
-  .filters button.on { background: var(--c-raised); color: var(--c-text); }
+  :global(.filters) { padding: 0 12px 8px; border-bottom: 1px solid var(--c-line); }
   ol { list-style: none; margin: 0; padding: 6px 8px 10px; overflow: auto; flex: 1; }
   .dec { display: grid; grid-template-columns: 3px 1fr auto; gap: 10px; align-items: center; padding: 8px 8px; border-radius: var(--r-md); transition: background-color var(--m-fast) var(--m-ease); }
   .dec:hover { background: var(--c-raised); }

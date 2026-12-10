@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$lib/components/ui/button';
   import { onMount, untrack } from 'svelte';
   import { app } from '../lib/app.svelte';
   import type { Session } from '../lib/session.svelte';
@@ -15,7 +16,7 @@
   import EmptyState from '../components/EmptyState.svelte';
   import BeforeAfter from '../components/BeforeAfter.svelte';
 
-  let { s }: { s: Session } = $props();
+  let { s, onstart }: { s: Session; onstart?: () => void | Promise<void> } = $props();
   let selected = $state<string | null>(null);
   let scrub = $state(0);
   let strip = $state(true);
@@ -138,13 +139,20 @@
 </script>
 
 {#if !r.run && (s.conn === 'live' || s.conn === 'norun') && !s.status}
-  <div class="panel fill">
-    <EmptyState icon="play" title="This take has not run yet">
-      <p>Press <b>Run</b> at the top right. Every stage, its frames and the agent's choices appear here while it works.</p>
+  <div class="fresh">
+    <div class="left"><LiveFrame {s} {onstart} /></div>
+    <aside class="side">
+      <section class="panel card">
+        <header><span class="label">What happens next</span></header>
+        <p class="muted small">Start the run and every stage, its frames and the agent's choices appear here while it works. You review each decision before the master is made.</p>
+      </section>
       {#if s.sources.length}
-        <div class="srcs" aria-label="Sources of this take"><SourceList sources={s.sources} /></div>
+        <section class="panel card" aria-label="Sources of this take">
+          <header><span class="label">Sources</span><div class="sp"></div><span class="muted num">{s.sources.length} file{s.sources.length === 1 ? '' : 's'}</span></header>
+          <SourceList sources={s.sources} />
+        </section>
       {/if}
-    </EmptyState>
+    </aside>
   </div>
 {:else}
   <div class="run">
@@ -158,7 +166,7 @@
 
     <div class="grid">
       <div class="left">
-        <LiveFrame {s} pinned={following ? null : pinned} pinnedStage={scrubStage} />
+        <LiveFrame {s} {onstart} fit pinned={following ? null : pinned} pinnedStage={scrubStage} />
         {#if scrubStage && kept.length}
           <LiveScrub frames={kept} stage={scrubStage} duration={s.duration} bind:following bind:pinned />
         {/if}
@@ -180,7 +188,7 @@
       <div class="side">
         {#if focus && selected}
           <section class="panel card enter stagecard" aria-label="Stage {focus.name}">
-            <header><h3>{focus.name}</h3><span class="chip" style="color:var(--c-{focus.layer})">{focus.layer}</span><div class="sp"></div><button class="btn ghost icon sm" aria-label="Close" onclick={() => (selected = null)}><Icon name="x" /></button></header>
+            <header><h3>{focus.name}</h3><span class="chip" style="color:var(--c-{focus.layer})">{focus.layer}</span><div class="sp"></div><Button variant="ghost" size="icon-sm" aria-label="Close" onclick={() => (selected = null)}><Icon name="x" /></Button></header>
             <dl>
               <dt>Status</dt><dd>{focus.status}{focus.cache ? ` (${focus.cache === 'hit' ? 'cached' : focus.cache === 'skip' ? 'skipped' : 'ran'})` : ''}</dd>
               {#if focus.secs != null}<dt>Took</dt><dd class="num">{fmtSecs(focus.secs)}</dd>{/if}
@@ -191,7 +199,7 @@
             {#if PICTURE.has(focus.name) && focus.status === 'done'}
               <BeforeAfter take={s.take} profile={s.profile} stage={focus.name} at={scrub} compact />
             {/if}
-            <button class="btn sm" disabled={!!s.active} onclick={rerun}><Icon name="rerun" />Re-run {focus.name} <span class="kbd">R</span></button>
+            <Button variant="outline" size="sm" disabled={!!s.active} onclick={rerun}><Icon name="rerun" />Re-run {focus.name} <span class="kbd">R</span></Button>
           </section>
         {/if}
 
@@ -263,7 +271,7 @@
       </div>
     </div>
 
-    <Timeline duration={s.duration} bind:time={scrub} peaks={s.peaks} words={s.words} pieces={s.edl?.pieces ?? []} wordsLit={r.ended || r.stages.captions?.status === 'done' ? null : (lastFrameT ?? -1)}>
+    <Timeline duration={s.duration} bind:time={scrub} peaks={s.peaks} waveState={s.peaksState} words={s.words} pieces={s.edl?.pieces ?? []} wordsLit={r.ended || r.stages.captions?.status === 'done' ? null : (lastFrameT ?? -1)}>
       {#snippet stagesLane()}
         {#each r.order as name (name)}
           {@const st = r.stages[name]}
@@ -275,11 +283,12 @@
 {/if}
 
 <style>
-  .fill { flex: 1; }
+  .fresh { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; align-items: start; }
+  @media (max-width: 1100px) { .fresh { grid-template-columns: minmax(0, 1fr); } }
   .run { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 14px; height: 100%; min-height: 0; }
   .grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; min-height: 0; }
   .left { display: flex; flex-direction: column; gap: 12px; min-height: 0; min-width: 0; }
-  .left :global(.frame) { flex: 1 1 auto; min-height: 0; }
+
   .side { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; }
   .card { padding: 16px; }
   .card header { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
@@ -340,7 +349,6 @@
   @media (max-width: 1099px) {
     .run { height: auto; grid-template-rows: auto auto auto; }
     .grid { grid-template-columns: minmax(0, 1fr); }
-    .left :global(.frame) { min-height: auto; }
     .side { overflow: visible; }
   }
   @media (max-width: 600px) {

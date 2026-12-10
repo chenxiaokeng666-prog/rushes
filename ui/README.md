@@ -1,6 +1,8 @@
 # Rushes web UI
 
-The browser UI for `rushes serve` (ADR 0019): Svelte 5, Vite and TypeScript. It talks to the serve API only through
+The browser UI for `rushes serve` (ADR 0019): Svelte 5, Vite and TypeScript, with shadcn-svelte components
+(`src/lib/components/ui`, added with `npx shadcn-svelte@1.8.2 add <name>`, then focus styles set to the 2 px text-colour
+ring) on bits-ui, Tailwind CSS v4, Lucide icons and svelte-sonner. Colours come only from `src/lib/tokens.ts`. It talks to the serve API only through
 relative URLs, with the session token from the page URL, so the same build works on loopback and from another
 machine on the LAN.
 

@@ -7,7 +7,7 @@ const profile = process.env.RUSHES_E2E_PROFILE ?? 'talking-head';
 
 test('take list and contract load from the real server', async ({ page }) => {
   await page.goto('');
-  await expect(page.getByRole('heading', { name: 'Takes' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /^Projects/ })).toBeVisible();
   await expect(page.locator('article[data-take]').first()).toBeVisible();
 });
 

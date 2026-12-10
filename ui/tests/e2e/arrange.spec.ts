@@ -19,7 +19,7 @@ async function saved(page: Page) {
   const req = page.waitForRequest((r) => r.method() === 'POST' && /\/feedback\?/.test(r.url()));
   await page.getByRole('button', { name: /^Save feedback/ }).click();
   const body = (await req).postDataJSON() as { decisions: { id: string; action: string; place?: string; params?: Record<string, unknown> }[] };
-  await expect(page.getByRole('status').filter({ hasText: 'Feedback saved' })).toBeVisible();
+  await expect(page.locator('[data-sonner-toast]').filter({ hasText: 'Feedback saved' })).toBeVisible();
   return body.decisions;
 }
 

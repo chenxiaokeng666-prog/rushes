@@ -20,6 +20,20 @@ per served root, so restarting the server does not sign the browser out. Use `ru
 all running servers for that root notice the rotation and reject the old token. Anyone who learns a bearer token keeps
 access until you rotate it, so treat the printed URL as a credential.
 
+## Start a new project
+
+The home page lists your projects (each is a folder under `--root`) with what state each one is in and the next step.
+Press **New project** (or `N`):
+
+1. **Name** it: Rushes makes a folder with that name under the root.
+2. **Add footage**: drop video or audio files on the page, or copy them into the folder it shows (**Copy path**). Files
+   appear as they arrive; a file still being copied shows as *copying*.
+3. **Pick a profile**, or **Make your own** by answering a few questions (it is saved for every video after this one).
+4. **Start run**, then watch it stage by stage and review each decision.
+
+In a source checkout, **Try the example** adds the bundled CC0 sample take. The theme switch in the header toggles
+between dark and light.
+
 ## Open it from another computer on your network
 
 Rushes listens on 127.0.0.1 only, unless you pass this machine's private LAN address:
