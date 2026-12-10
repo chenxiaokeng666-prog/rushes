@@ -979,6 +979,52 @@ def _descendant_processes(roots: set[int]) -> set[int]:
             pending.extend(new)
         return found
 
+    if os.name == "nt":  # pragma: no cover - exercised on Windows CI
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        class ProcessEntry(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snapshot == ctypes.c_void_p(-1).value:
+            return found
+        children_by_parent: dict[int, set[int]] = {}
+        entry = ProcessEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        try:
+            more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while more:
+                children_by_parent.setdefault(int(entry.th32ParentProcessID), set()).add(int(entry.th32ProcessID))
+                more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snapshot)
+        while pending:
+            new = children_by_parent.get(pending.pop(), set()) - roots - found
+            found.update(new)
+            pending.extend(new)
+        return found
+
     try:
         result = subprocess.run(  # noqa: S603 - fixed system process-list command
             ["ps", "-Ao", "pid=,ppid="],
@@ -1003,23 +1049,34 @@ def _descendant_processes(roots: set[int]) -> set[int]:
     return found
 
 
-def _kill_browser_tree(process: subprocess.Popen) -> None:
+def _kill_browser_tree(process: subprocess.Popen, tracked: set[int] | None = None) -> None:
+    descendants = set(tracked or ())
     if os.name == "nt":  # pragma: no cover - exercised on Windows CI
-        try:
-            subprocess.run(  # noqa: S603 - fixed system process-tree termination command
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+        descendants.update(_descendant_processes({process.pid, *descendants}))
+        for pid in (process.pid, *descendants):
             try:
-                process.kill()
-            except OSError:
-                pass
+                subprocess.run(  # noqa: S603 - fixed system process-tree termination command
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+        try:
+            process.kill()
+        except OSError:
+            pass
     elif os.name == "posix":
-        descendants = _descendant_processes({process.pid})
+        if sys.platform.startswith("linux") and process.poll() is None:
+            try:
+                process.terminate()
+                process.wait(timeout=0.75)
+                return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        descendants.update(_descendant_processes({process.pid, *descendants}))
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except OSError:
@@ -1131,8 +1188,9 @@ def _run_browser(request: dict, timeout_ms: int, *, resolver=socket.getaddrinfo,
         request_path = root / "request.json"
         result_path = root / "result.json"
         request_path.write_text(json.dumps(request))
+        module = "rushes.cards_supervisor" if sys.platform.startswith("linux") else "rushes.cards_browser"
         process = subprocess.Popen(  # noqa: S603 - fixed interpreter and package-owned worker module
-            [sys.executable, "-m", "rushes.cards_browser", str(request_path), str(result_path)],
+            [sys.executable, "-m", module, str(request_path), str(result_path)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -1140,18 +1198,21 @@ def _run_browser(request: dict, timeout_ms: int, *, resolver=socket.getaddrinfo,
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
         )
         selector = None
+        tracked: set[int] = set()
         try:
             selector = selectors.DefaultSelector()
             if process.stdout is None:
                 raise RuntimeError("browser worker response pipe is unavailable")
             selector.register(process.stdout, selectors.EVENT_READ)
             while process.poll() is None:
+                if not sys.platform.startswith("linux"):
+                    tracked.update(_descendant_processes({process.pid, *tracked}))
                 remaining = _remaining_seconds(deadline, time.monotonic)
-                events = selector.select(remaining)
+                events = selector.select(remaining if sys.platform.startswith("linux") else min(remaining, 0.1))
                 if not events:
-                    if process.poll() is None:
+                    if process.poll() is None and time.monotonic() >= deadline:
                         raise TimeoutError("source card browser deadline exceeded")
-                    break
+                    continue
                 line = process.stdout.readline()
                 if not line:
                     try:
@@ -1174,7 +1235,7 @@ def _run_browser(request: dict, timeout_ms: int, *, resolver=socket.getaddrinfo,
                 _write_browser_message(process, response)
             _remaining_seconds(deadline, time.monotonic)
         finally:
-            _kill_browser_tree(process)
+            _kill_browser_tree(process, tracked)
             if selector is not None:
                 selector.close()
             for pipe in (process.stdin, process.stdout):

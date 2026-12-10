@@ -490,6 +490,27 @@ def test_capture_deadline_kills_a_wedged_browser_start_process_group(tmp_path, m
     assert "playwright.sync_api" not in sys.modules
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux subreaper containment")
+def test_browser_worker_exit_kills_a_detached_child(tmp_path, monkeypatch):
+    from rushes.cards import _run_browser
+
+    child_file = tmp_path / "detached-child"
+    monkeypatch.setenv("_RUSHES_TEST_CARDS_DETACHED_CHILD", str(child_file))
+
+    _run_browser({"operation": "info"}, 2000)
+
+    child = int(child_file.read_text())
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail(f"detached browser child {child} survived supervisor cleanup")
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process inspection; Windows cleanup is taskkill /T /F")
 def test_capture_deadline_kills_chromium_after_it_has_started(tmp_path, monkeypatch):
     from rushes.cards import BrowserUnavailableError, browser_info, capture_page

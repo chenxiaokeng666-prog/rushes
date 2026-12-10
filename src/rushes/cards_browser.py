@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import ctypes
 import importlib.metadata
 import json
 import os
@@ -11,16 +10,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-
-
-def _become_child_subreaper() -> None:
-    """Keep orphaned browser descendants attached to this worker until cleanup."""
-    if not sys.platform.startswith("linux"):
-        return
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
 
 
 def _write_result(path: Path, result: dict) -> None:
@@ -272,9 +261,20 @@ def main() -> int:
 
     request_path, result_path = map(Path, sys.argv[1:3])
     try:
-        _become_child_subreaper()
         request = json.loads(request_path.read_text())
-        value = _browser_info() if request["operation"] == "info" else _capture(request)
+        detached_file = os.environ.get("_RUSHES_TEST_CARDS_DETACHED_CHILD")
+        if detached_file:
+            child = subprocess.Popen(  # noqa: S603 - fixed interpreter used only by the containment regression hook
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            Path(detached_file).write_text(str(child.pid))
+            value = {}
+        else:
+            value = _browser_info() if request["operation"] == "info" else _capture(request)
         result = {"ok": True, "value": value}
     except Exception as error:  # noqa: BLE001 - errors cross the process boundary as inert fixed-vocabulary data
         result = {
