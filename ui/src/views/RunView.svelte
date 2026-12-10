@@ -3,7 +3,7 @@
   import { app } from '../lib/app.svelte';
   import type { Session } from '../lib/session.svelte';
   import { bindKeys } from '../lib/keys';
-  import { deviceLabel, fmtSecs, headline, lanes, leadStage, overallProgress, runEta, withSchedStatus, withStatus } from '../lib/runModel';
+  import { deviceLabel, fmtSecs, headline, lanes, leadStage, overallProgress, runEta, stageEta, stageSpeed, withSchedStatus, withStatus } from '../lib/runModel';
   import { nearestFrame, newestFrame, type KeptFrame } from '../lib/frameStrip';
   import LiveScrub from '../components/LiveScrub.svelte';
   import LanePanel from '../components/LanePanel.svelte';
@@ -19,6 +19,7 @@
   let selected = $state<string | null>(null);
   let scrub = $state(0);
   let strip = $state(true);
+  let clock = $state(Date.now() / 1000);
 
   // Lanes and waits (SCHED) from the stream, filled in from run state for stages the stream has not placed.
   const r = $derived(withSchedStatus(s.run, s.status?.stages, s.status?.schedule?.deps, s.status?.schedule?.mode));
@@ -26,7 +27,10 @@
   const laneRows = $derived(r.run && !r.ended ? lanes(r) : []);
   const cur = $derived(leadStage(r, s.lastSecs));
   const focus = $derived(selected ? r.stages[selected] : cur);
-  const eta = $derived(runEta(r, s.lastSecs));
+  const liveNow = $derived(r.ended ? (r.lastT ?? clock) : Math.max(r.lastT ?? 0, clock));
+  const eta = $derived(runEta(r, s.lastSecs, liveNow));
+  const stageLeft = $derived(cur ? stageEta(cur, s.lastSecs, liveNow) : null);
+  const speed = $derived(cur ? stageSpeed(cur, s.lastSecs, liveNow) : null);
   // Null (indeterminate) only while a run is starting; idle with no run is an empty ring.
   const overall = $derived(overallProgress(r, s.lastSecs));
   const gatesBad = $derived(r.gates.filter((g) => !g.ok && !g.warn_only).length);
@@ -109,6 +113,10 @@
       { keys: 'ArrowLeft / ArrowRight', what: 'Select the previous or next stage', group: 'Run', run: (e) => step(e.key === 'ArrowLeft' ? -1 : 1) },
     ]),
   );
+  onMount(() => {
+    const timer = window.setInterval(() => (clock = Date.now() / 1000), 500);
+    return () => window.clearInterval(timer);
+  });
 
   function step(d: number) {
     const i = r.order.indexOf(selected ?? r.current ?? r.order[0]);
@@ -207,9 +215,9 @@
             {#if cur}<p class="device"><span class="chip dev {nowDevice.kind}">{nowDevice.kind}</span>{nowDevice.name}{cur.engine ? ` · ${cur.engine}` : ''}</p>{/if}
           </div>
           <div class="kv">
-            <div><small>Speed</small><b class="num">{cur?.fps ? `${cur.fps.toFixed(1)} fps` : '–'}</b></div>
-            <div><small>Stage left</small><b class="num">{cur?.eta_s != null ? fmtSecs(cur.eta_s) : cur ? 'estimating' : '–'}</b></div>
-            <div><small>Run left</small><b class="num">{eta != null ? fmtSecs(eta) : cur ? 'estimating' : '–'}</b></div>
+            <div><small>Speed</small><b class="num" data-testid="live-speed">{speed ?? '–'}</b></div>
+            <div><small>Stage left</small><b class="num" data-testid="stage-left">{stageLeft != null ? fmtSecs(stageLeft) : '–'}</b></div>
+            <div><small>Run left</small><b class="num" data-testid="run-left">{eta != null ? fmtSecs(eta) : '–'}</b></div>
           </div>
         </section>
 

@@ -941,6 +941,12 @@ SPEC: dict[str, dict[str, tuple]] = {
             "min_salience and max_upscale.",
             {"enum": ["subtle", "energetic", "off"]},
         ),
+        "cover_screen_cuts": (
+            B,
+            "moves: cover every edit cut between screen shots, outside max_per_min and min_gap_s: alternate a small "
+            "screen reframe (plus a camera-card pop when the card is present), or crossfade when no safe reframe fits.",
+            {},
+        ),
         "max_per_min": (
             F,
             "moves: at most this many moves (punch-ins, push-ins, Ken Burns) in any 60 s. 0 = the style's preset "
@@ -1269,6 +1275,13 @@ SPEC: dict[str, dict[str, tuple]] = {
         "height": (I, "Thumbnail height.", {"minimum": 64}),
         "text": (S, 'Text on the thumbnail: a fixed string, "auto" (from the package stage) or "" for none.', {}),
         "max_words": (I, "Scorecard: maximum words of text.", {"minimum": 0}),
+        "presenter_source": (
+            S,
+            "Presenter source for thumbnail cut-outs: auto uses a camera rush with a usable face track when the "
+            "primary rush has no face, main uses the primary rush, and cam requests the camera but falls back to "
+            "main when it is unavailable.",
+            {"enum": ["auto", "main", "cam"]},
+        ),
         "templates": (
             L,
             "Thumbnail templates, one per candidate in turn (<kind>/<style>; built-in: thumbnail/split, "

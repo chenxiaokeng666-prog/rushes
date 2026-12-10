@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { emptyRun, reduce, reduceAll, runEta, headline, deviceLabel, leadStage, overallProgress, withSchedStatus } from '../../src/lib/runModel';
+import { emptyRun, reduce, reduceAll, runEta, headline, deviceLabel, leadStage, overallProgress, stageEta, stageSpeed, withSchedStatus } from '../../src/lib/runModel';
 import type { RushesEvent } from '../../src/lib/types';
 
 let seq = 0;
@@ -113,7 +113,7 @@ describe('run model', () => {
     seq = 0;
     const s = reduceAll([start(['a', 'b', 'c']), st('a', 0, 3), { ...base(), type: 'progress', stage: 'a', fraction: 0.5, eta_s: 10 }]);
     expect(runEta(s, { b: 5, c: 7 })).toBe(22);
-    expect(runEta(s, { b: 5 })).toBeNull();
+    expect(runEta(s, { b: 5 })).toBe(20);
     expect(runEta(emptyRun(), {})).toBeNull();
   });
 
@@ -166,13 +166,31 @@ describe('run model', () => {
     expect(runEta(s, { c: 7 })).toBe(22);
   });
 
-  it('ETA stays estimating when a running or waiting stage has no duration estimate', () => {
+  it('ETA uses expected cost when a running or waiting stage has no history', () => {
     seq = 0;
     const deps = { root: [], after: ['root'] };
     const s = reduceAll([start(['root', 'after'], 'r1', deps), st('root', 0, 2)]);
-    expect(runEta(s, { after: 5 })).toBeNull();
+    expect(runEta(s, { after: 5 })).toBe(10);
     const live = reduce(s, { ...base(), type: 'progress', stage: 'root', eta_s: 10 });
-    expect(runEta(live, {})).toBeNull();
+    expect(runEta(live, {})).toBe(18);
+  });
+
+  it('derives live stage speed and ETA from fraction and elapsed time when no frames are reported', () => {
+    seq = 0;
+    const s = reduceAll([start(['scan']), st('scan', 0, 1), { ...base(), type: 'progress', stage: 'scan', fraction: 0.25 }]);
+    const scan = s.stages.scan;
+    const now = scan.started! + 10;
+    expect(stageSpeed(scan, {}, now)).toBe('2.5%/s');
+    expect(stageEta(scan, {}, now)).toBe(30);
+  });
+
+  it('shows a cold-start throughput estimate before the first progress event', () => {
+    seq = 0;
+    const s = reduceAll([start(['render']), st('render', 0, 1)]);
+    const render = s.stages.render;
+    expect(stageSpeed(render, {}, render.started!)).toBe('~3.3%/s');
+    expect(stageEta(render, {}, render.started!)).toBe(30);
+    expect(runEta(s, {})).toBe(30);
   });
 
   it('ETA does not increase only because time passes during a known stage', () => {

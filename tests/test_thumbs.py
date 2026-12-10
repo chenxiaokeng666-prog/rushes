@@ -485,6 +485,49 @@ def test_thumbnails_with_face_and_fake_matte_use_subject(ctx_factory, tmp_path):
         assert c["face_h"] is not None and 0.0 < c["face_h"] < 1.0
 
 
+@ffmpeg_only
+def test_screen_main_thumbnails_use_the_camera_presenter_over_screen_context(ctx_factory, tmp_path):
+    """A screen-only main never wins over the analyzed presenter rush: all three templates keep the real cam face."""
+    from rushes.pipeline import load_stages, run_stage
+
+    ctx = _stage_ctx(ctx_factory, tmp_path, face=False, **{"matte.engine": "matte/fake-screen-cam"})
+    cam = ctx.take / "take-cam.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x5070a0:size=640x360:rate=10:duration=12"]
+        + ["-pix_fmt", "yuv420p", cam],
+        check=True,
+    )
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") | {"cam": str(cam), "offsets": {"cam": 0.0}}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    ana = read_artifact(ctx.w("analysis.json"), "analysis")
+    faces = [
+        {"t": t / 2, "box": [0.38, 0.12, 0.24, 0.46], "score": 0.95, "yaw": 0.0, "pitch": 0.0, "frontal": True, "n": 1}
+        for t in range(24)
+    ]
+    cam_track = dict(ana["rushes"]["main"])
+    cam_track |= {
+        "rush": cam.name,
+        "faces": faces,
+        "samples": len(faces),
+        "face_engine": "face/fake",
+        "face_reason": None,
+        "face_stats": {"samples": len(faces), "found": 1.0, "present": 1.0, "median_box": faces[0]["box"], "jitter": 0.0},
+        "frontal": {"share": 1.0, "of_faces": 1.0, "yaw_max": 0.35, "pitch_max": 0.5},
+    }
+    ana["rushes"]["cam"] = cam_track
+    write_artifact(ctx.w("analysis.json"), "analysis", ana)
+    eng = fake_matte("disc", id="matte/fake-screen-cam")
+    MATTE.register(eng)
+    try:
+        assert run_stage(ctx, load_stages()["thumbnails"])
+    finally:
+        MATTE._engines.pop(eng.manifest.id, None)  # noqa: SLF001
+    cards = read_artifact(ctx.o("thumbnails.json"), "thumbnails")
+    assert {c["template"] for c in cards} == {f"thumbnail/{t}" for t in TEMPLATES}
+    assert all(c["layout"] == "subject" and c["subject_role"] == "cam" for c in cards)
+    assert all(c["source_t"] is not None and c["context_t"] is not None and c["cutout"] for c in cards)
+
+
 def test_still_templates_are_exempt_from_the_exit_rule(tmp_path):
     import shutil
 

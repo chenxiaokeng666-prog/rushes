@@ -92,6 +92,7 @@ def test_profile_defaults():
     assert load("short-vertical").get("moves.style") == "energetic"
     assert load("gameplay").get("moves.style") == "off"
     assert load("base").get("moves.over_headroom") == "cap"
+    assert load("base").get("moves.cover_screen_cuts") is True
 
 
 def test_no_other_stage_reads_a_moves_key():
@@ -125,6 +126,37 @@ def test_qa_runs_the_moves_gates_and_notices(tmp_path):
     from rushes.stages.moves import notices
 
     assert any("effective upscale" in n for n in notices(read_artifact(ctx.w("moves.json"), "moves")))
+
+
+def test_screen_main_stage_covers_every_cut_and_requests_visible_camera_pops(tmp_path):
+    """A synthetic screen-main/camera take records a visible cover for every screen edit, even above the move cap."""
+    ctx = _run_folder(tmp_path, ["moves.max_per_min=1"], profile="screen-tutorial")
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    ing["cam"] = str(ctx.take / "cam.mp4")
+    ing["offsets"] = {"main": 0.0, "cam": 0.0}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    ana = read_artifact(ctx.w("analysis.json"), "analysis")
+    main = ana["rushes"]["main"]
+    main["faces"] = [{"t": i / 2, "box": None, "frontal": False} for i in range(90)]
+    main["face_stats"] |= {"found": 0.0, "present": 0.0, "median_box": None}
+    cam = dict(main)
+    cam["rush"] = "cam.mp4"
+    cam["faces"] = [{"t": i / 2, "box": [0.4, 0.15, 0.2, 0.4], "frontal": True} for i in range(90)]
+    cam["face_stats"] = {"samples": 90, "found": 1.0, "present": 1.0, "median_box": cam["faces"][0]["box"]}
+    ana["rushes"]["cam"] = cam
+    write_artifact(ctx.w("analysis.json"), "analysis", ana)
+    write_artifact(
+        ctx.w("salience.json"),
+        "salience",
+        {"source": "rules", "why": "test", "dropped": [], "sentences": salience_for(edl["pieces"], [0.0] * len(edl["pieces"]))},
+    )
+    evs = _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    assert doc["cuts"] and all(c["exempt"] is None for c in doc["cuts"])
+    assert all(c["screen"] and c["coverage"] == "cam-overlay-pop+screen-zoom" for c in doc["cuts"])
+    assert all(c["overlay_pop"] == {"scale": 1.06, "duration_s": 0.3} for c in doc["cuts"])
+    assert not [e for e in evs if e.get("reason", "").startswith("jump cut left uncovered")]
 
 
 def test_4k_source_moves_are_lossless(tmp_path):

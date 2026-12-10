@@ -324,6 +324,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `style` | string | `subtle`, `energetic`, `off` | moves: camera moves on the base picture (never on overlays or captions), placed only on what the speaker stresses (key points, numbers, turns, punchlines): subtle (slow push-ins, gentle punch-ins), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min, min_gap_s, min_salience and max_upscale. |
+| `cover_screen_cuts` | boolean |  | moves: cover every edit cut between screen shots, outside max_per_min and min_gap_s: alternate a small screen reframe (plus a camera-card pop when the card is present), or crossfade when no safe reframe fits. |
 | `max_per_min` | number | 0..30 | moves: at most this many moves (punch-ins, push-ins, Ken Burns) in any 60 s. 0 = the style's preset (subtle 3, energetic 6). |
 | `min_gap_s` | number | 0..120 | moves: least seconds between the starts of two moves. 0 = the style's preset (subtle 12, energetic 6). |
 | `min_salience` | number | 0..1 | moves: the least salience (work/salience.json score, plus up to 0.15 for a pause, loudness or pitch peak) a sentence needs to get a move. Higher = fewer, stronger moments. 0 = the style's preset (subtle 0.5, energetic 0.4). |
@@ -446,6 +447,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `height` | integer | 64.. | Thumbnail height. |
 | `text` | string |  | Text on the thumbnail: a fixed string, "auto" (from the package stage) or "" for none. |
 | `max_words` | integer | 0.. | Scorecard: maximum words of text. |
+| `presenter_source` | string | `auto`, `main`, `cam` | Presenter source for thumbnail cut-outs: auto uses a camera rush with a usable face track when the primary rush has no face, main uses the primary rush, and cam requests the camera but falls back to main when it is unavailable. |
 | `templates` | array |  | Thumbnail templates, one per candidate in turn (<kind>/<style>; built-in: thumbnail/split, thumbnail/text-behind, thumbnail/screen-callout). |
 | `face_range` | array |  | Scorecard: face height as a share of the thumbnail height, [min, max], when a face is shown. |
 | `min_contrast` | number | 1..21 | Scorecard: minimum WCAG contrast of the text against the pixels behind its glyphs. |

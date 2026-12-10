@@ -221,25 +221,52 @@ export function reduceAll(events: RushesEvent[], s: RunView = emptyRun()): RunVi
   return events.reduce(reduce, s);
 }
 
-function remaining(st: StageView, now: number, lastSecs: Record<string, number>): number {
-  if (st.eta_s != null) return st.eta_s;
-  const expected = lastSecs[st.name];
-  if (expected != null) return Math.max(0, expected * (1 - (st.fraction ?? 0)));
-  return st.started == null ? 0 : Math.max(0, now - st.started);
+// Cold-start costs keep the first run useful; a stage's duration from the previous run wins as soon as one exists.
+// These are deliberately coarse estimates rather than promises: elapsed progress continuously replaces them.
+const EXPECTED_COST_S: Record<string, number> = {
+  ingest: 3, analyze: 12, transcribe: 20, retakes: 3, plan: 3, cut: 4, scan: 10,
+  picture: 3, broll: 5, layout: 4, audio: 10, matte: 24, skin: 18, bokeh: 18, moves: 3,
+  camoverlay: 10, graphics: 8, chapterstrip: 3, captions: 5, sfx: 3, render: 30, qa: 10,
+  package: 3, thumbnails: 10, shorts: 18,
+};
+
+function expectedSeconds(st: StageView, lastSecs: Record<string, number>): number {
+  const historic = lastSecs[st.name] ?? st.secs;
+  if (historic != null && Number.isFinite(historic) && historic > 0) return historic;
+  if (EXPECTED_COST_S[st.name] != null) return EXPECTED_COST_S[st.name];
+  const known = Object.values(lastSecs).filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+  return known.length ? known[Math.floor(known.length / 2)] : 8;
 }
 
-/** A stage duration from this instant. Unlike lead selection, an unknown running duration stays unknown. */
-function etaRemaining(st: StageView, now: number, lastSecs: Record<string, number>): number | null {
+/** Seconds left in one stage, using server ETA, observed fraction, then run history / expected cost. */
+export function stageEta(st: StageView, lastSecs: Record<string, number>, now: number): number | null {
   if (st.status === 'done') return 0;
-  if (st.status === 'waiting') {
-    const expected = lastSecs[st.name] ?? st.secs;
-    return expected != null && Number.isFinite(expected) ? Math.max(0, expected) : null;
-  }
+  if (st.status === 'waiting') return expectedSeconds(st, lastSecs);
   if (st.status !== 'running') return null;
   if (st.eta_s != null && Number.isFinite(st.eta_s)) {
     return Math.max(0, st.eta_s - Math.max(0, now - (st.eta_updated ?? now)));
   }
-  return null;
+  const elapsed = Math.max(0, now - (st.started ?? now));
+  const fraction = st.fraction == null ? null : Math.max(0, Math.min(1, st.fraction));
+  if (fraction != null && fraction > 0) return Math.max(0, elapsed * (1 - fraction) / fraction);
+  const expected = expectedSeconds(st, lastSecs);
+  return Math.max(1, expected - elapsed, elapsed * 0.5);
+}
+
+/** Live throughput label. Frames win; stages without frames report observed or estimated percent per second. */
+export function stageSpeed(st: StageView, lastSecs: Record<string, number>, now: number): string | null {
+  if (st.status !== 'running') return null;
+  if (st.fps != null && Number.isFinite(st.fps) && st.fps > 0) return `${st.fps.toFixed(1)} fps`;
+  const elapsed = Math.max(0, now - (st.started ?? now));
+  if (st.frames != null && st.frames > 0 && elapsed > 0) return `${(st.frames / elapsed).toFixed(1)} fps`;
+  const observed = st.fraction != null && st.fraction > 0 && elapsed > 0 ? 100 * st.fraction / elapsed : null;
+  const rate = observed ?? 100 / expectedSeconds(st, lastSecs);
+  const shown = rate < 0.1 ? '<0.1' : rate < 10 ? rate.toFixed(1) : Math.round(rate).toString();
+  return `${observed == null ? '~' : ''}${shown}%/s`;
+}
+
+function remaining(st: StageView, now: number, lastSecs: Record<string, number>): number {
+  return stageEta(st, lastSecs, now) ?? 0;
 }
 
 /** The running stage with the most work left. With no estimates yet, the one running longest leads. */
@@ -253,16 +280,16 @@ export function leadStage(s: RunView, lastSecs: Record<string, number> = {}): St
 /**
  * Seconds left in the whole run. Explicit DAG schedules use their critical path; serial, absent and unknown modes
  * conservatively add every unfinished stage.
- * Null means at least one unfinished stage has no estimate, so the UI says "estimating".
+ * History is preferred; expected stage costs make this available on a take's first run too.
  */
-export function runEta(s: RunView, lastSecs: Record<string, number>): number | null {
+export function runEta(s: RunView, lastSecs: Record<string, number>, at?: number): number | null {
   if (!s.run || s.ended) return null;
-  const now = s.lastT ?? 0;
+  const now = at ?? s.lastT ?? 0;
   const unfinished = s.order.filter((n) => s.stages[n].status === 'running' || s.stages[n].status === 'waiting');
   const durations = new Map<string, number>();
   for (const n of unfinished) {
-    const secs = etaRemaining(s.stages[n], now, lastSecs);
-    if (secs == null) return null;
+    const secs = stageEta(s.stages[n], lastSecs, now);
+    if (secs == null) continue;
     durations.set(n, secs);
   }
 

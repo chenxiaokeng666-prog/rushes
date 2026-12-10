@@ -5,10 +5,13 @@
 ## What it does
 
 Makes thumbnail candidates from real frames of the video. Each candidate uses a different template, gets a scorecard
-that checks it at feed size, and the candidates are ranked: `out/thumbnail_1.jpg` is the best one. No face is ever
-generated, restored, relit or upscaled (ADR 0010).
+that checks it at feed size, and the candidates are ranked: `out/thumbnail_1.jpg` is the best one. For a screen-main
+take with a camera rush, the presenter comes from the camera and the screen remains as dimmed context. No face is
+ever generated, restored, relit or upscaled (ADR 0010).
 
-1. **Pick frames** (`rushes.thumbs.pick`). Frames come from the kept pieces only. With a face track from `analyze`,
+1. **Pick frames** (`rushes.thumbs.pick`). Presenter frames come from the kept pieces only. With
+   `thumbnails.presenter_source = "auto"`, a camera rush with an analyzed face is preferred when the main rush is a
+   screen recording; `main` and `cam` select a role explicitly, with a safe fallback to main. With a face track from `analyze`,
    each face sample gets an eye-contact score measured against the take's **median** head pose. That handles a camera
    beside the screen, where "looking at the viewer" is the pose the speaker holds most, not yaw 0. The best sample of
    each stretch of the take is then decoded and checked for **eyes open and mouth at rest**, again relative to this
@@ -20,7 +23,8 @@ generated, restored, relit or upscaled (ADR 0010).
    `work/words.json`) are preferred, since the mouth is at rest there. Picks are ranked with sharpness and exposure,
    at least 2 s apart, and each is refined to the best of the two source frames on either side by eye opening.
    Without MediaPipe a YuNet measure of eye openness stands in (the mouth is then not measured); with neither, only
-   pose, pauses and sharpness count. A take with no face gets sharp, well-exposed frames, preferring pauses.
+   pose, pauses and sharpness count. A take with no face gets sharp, well-exposed frames, preferring pauses. When the
+   presenter comes from the camera, a sharp, active main-rush frame supplies the screen context independently.
 2. **Skip redacted moments.** A frame whose time falls inside a window of `work/redact.json` (on-screen secrets the
    scan stage found) is never a candidate. The windows are mapped from output time back through the cut, and they
    apply to every rush at that moment (deliberately over-excluding). If every frame is excluded, the candidates are text layouts on a plain
@@ -33,7 +37,9 @@ generated, restored, relit or upscaled (ADR 0010).
    no grade, relight or retouch.
 4. **Compose** (`rushes.thumbs.layout`). Rushes computes the geometry: where the frame, the scrim, the callout card,
    every word and the subject go. The template supplies the look. The frame is scaled to cover the canvas and zoomed
-   toward the template's face size. **Enlargement:** the whole frame may be resampled (plain Lanczos, no model and no
+   toward the template's face size. A camera presenter is mapped onto the canvas as the large subject while the
+   dimmed screen frame stays behind it; split, text-behind and screen-callout use the same subject geometry and cut-out
+   rules. **Enlargement:** the whole frame may be resampled (plain Lanczos, no model and no
    detail synthesis) up to 1.5x. ADR 0010 forbids generative or AI upscaling, not resampling. When covering the
    canvas would need more than 1.5x and the frame has a face, the candidate becomes a text layout on a plain surface
    with the reason recorded. Text never covers a face. If the template's text box would, the headline moves to the
@@ -117,6 +123,7 @@ Every candidate is scored at full size and at 320 px wide (the feed tile, saved 
 | `thumbnails.max_words` | `4` | Maximum words (extra words are dropped; the scorecard checks it). |
 | `thumbnails.engine` | `"auto"` | `thumbnails/hyperframes-still`, `thumbnails/pillow`, or `auto`. |
 | `thumbnails.templates` | the three built-ins | One template per candidate in turn. |
+| `thumbnails.presenter_source` | `"auto"` | Presenter frame role: `auto` uses a face-bearing camera rush when main has no face; `main` or `cam` selects explicitly. |
 | `thumbnails.face_range` | `[0.20, 0.55]` | Face height share that passes. |
 | `thumbnails.min_contrast` | `4.5` | Minimum contrast behind the glyphs. |
 | `brand_values.font`, `font_dir`, `accent_color` | from the brand file | Font (both engines use the same file) and the accent of the last word. |
@@ -132,7 +139,8 @@ Every candidate is scored at full size and at 320 px wide (the feed tile, saved 
   model re-runs the stage. With no face in the take no cut-out can run, and no matte engine is selected for the key.
 - `out/thumbnail_1.jpg`, `out/thumbnail_2.jpg`, ...: the candidates, best first.
 - `out/thumbnails.json` (`rushes.thumbnails/2`): one card per candidate, best first. Each card holds the scorecard,
-  plus `template`, `layout` (`subject` or `text`), `depth` and `depth_reason`, `engine`, `source_t` (rush time, `null` without a frame),
+  plus `template`, `layout` (`subject` or `text`), `depth` and `depth_reason`, `engine`, `source_t` (presenter-rush time, `null` without a frame),
+  `context_t` (main-rush screen time), `subject_role` (`main` or `cam` for a subject layout),
   `cutout` (engine, coverage, boxes), `face_reason`, `callout`, `word_boxes` and `feed`.
 - `work/thumbs/`: each candidate's canvas files, frames, cut-outs and feed tiles.
 
@@ -150,6 +158,7 @@ candidate (about 3 s with HyperFrames, well under 1 s with Pillow), and OCR on 3
 rushes run <take> --profile talking-head --only thumbnails
 rushes run <take> --profile talking-head --set thumbnails.count=6 --only thumbnails
 rushes run <take> --profile talking-head --set thumbnails.text='Home server tour' --only thumbnails
+rushes run <take> --profile talking-head --set thumbnails.presenter_source=cam --only thumbnails
 rushes run <take> --profile talking-head --set thumbnails.engine=thumbnails/pillow --only thumbnails
 rushes tools install hyperframes   # once, for the HTML engine
 ```

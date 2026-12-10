@@ -21,7 +21,7 @@ import shutil
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageEnhance
 
 from .. import redact
 from ..artifacts import read_artifact, write_artifact
@@ -94,14 +94,20 @@ def _cutout_engine(ctx: Ctx) -> tuple[BoundEngine | None, str | None]:
 
 
 def _cutout_unused(ctx: Ctx) -> str | None:
-    """Why no cut-out can run for this take (no face anywhere in the main rush's analysis track), else None. Read
+    """Why no cut-out can run for this take (no face in the selected presenter rush's analysis track), else None. Read
     leniently: an analysis that cannot be read counts as possibly having a face."""
     f = ctx.w("analysis.json")
     try:
-        main = (json.loads(f.read_text()).get("rushes") or {}).get("main") or {}
+        rushes = json.loads(f.read_text()).get("rushes") or {}
     except (OSError, ValueError, AttributeError):
         return None if f.exists() else "no analysis"
-    return None if any(s.get("box") for s in main.get("faces") or [] if isinstance(s, dict)) else "no face in the take"
+    source = str(ctx.p("thumbnails.presenter_source", "auto") or "auto")
+    roles = ("cam", "main") if source in ("auto", "cam") else ("main",)
+    return (
+        None
+        if any(s.get("box") for role in roles for s in (rushes.get(role) or {}).get("faces") or [] if isinstance(s, dict))
+        else "no face in the take"
+    )
 
 
 def _matte_fp_file(ctx: Ctx) -> Path:
@@ -169,18 +175,57 @@ def usable(t: float, pieces: list[dict], redacted: list[tuple[float, float]], ma
     return kept and not any(a - margin <= t <= b + margin for a, b in redacted)
 
 
-def candidate_analysis(ctx: Ctx, edl: dict, ing: dict, redacted: list[tuple[float, float]]) -> dict:
-    """The main rush's analysis limited to usable times (kept, not redacted); a 1 s grid when there is no analysis."""
+def candidate_analysis(ctx: Ctx, edl: dict, ing: dict, redacted: list[tuple[float, float]], role: str = "main") -> dict:
+    """One rush's analysis limited to usable times (kept, not redacted); a 1 s grid when there is no analysis."""
     ana = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else {}
-    main = dict(((ana.get("rushes") or {}).get("main")) or {})
-    off = float((ing.get("offsets") or {}).get("main", main.get("offset", 0.0)) or 0.0)
+    main = dict(((ana.get("rushes") or {}).get(role)) or {})
+    off = float((ing.get("offsets") or {}).get(role, main.get("offset", 0.0)) or 0.0)
     pieces = edl["pieces"]
     if not main:
         grid = [{"t": round(t, 3), "value": 0.0} for p in pieces for t in np.arange(p["src0"] + 0.5, p["src1"], 1.0)]
-        main = {"rush": Path(ing["main"]).name, "offset": off, "faces": [], "activity": grid, "face_reason": "no analysis"}
+        main = {"rush": Path(ing[role]).name, "offset": off, "faces": [], "activity": grid, "face_reason": "no analysis"}
     main["faces"] = [s for s in main.get("faces") or [] if usable(float(s["t"]), pieces, redacted)]
     main["activity"] = [a for a in main.get("activity") or [] if usable(float(a["t"]), pieces, redacted)]
-    return {"fps": ana.get("fps", 1.0), "rushes": {"main": main}}
+    return {"fps": ana.get("fps", 1.0), "rushes": {role: main}}
+
+
+def presenter_role(ctx: Ctx, ing: dict, ana: dict) -> str:
+    """The rush that supplies the cut-out. Auto uses cam when main has no face; an explicit cam request falls back."""
+    source = str(ctx.p("thumbnails.presenter_source", "auto") or "auto")
+    main = (ana.get("rushes") or {}).get("main") or {}
+    cam = (ana.get("rushes") or {}).get("cam") or {}
+    main_ok = any(s.get("box") for s in main.get("faces") or [])
+    cam_ok = bool(ing.get("cam")) and any(s.get("box") for s in cam.get("faces") or [])
+    return "cam" if cam_ok and (source == "cam" or (source == "auto" and not main_ok)) else "main"
+
+
+def context_frames(analysis: dict, rush: Path, n: int, words: list[dict] | None = None) -> list[float]:
+    """Salient screen times: highest analyzed activity first, spaced out; quality picker as the static-screen fallback."""
+    main = (analysis.get("rushes") or {}).get("main") or {}
+    off = float(main.get("offset") or 0.0)
+    ranked = sorted(main.get("activity") or [], key=lambda a: (-float(a.get("value") or 0.0), float(a["t"])))
+    picks: list[float] = []
+    for a in ranked:
+        t = round(float(a["t"]) + off, 3)
+        if all(abs(t - old) >= 2.0 for old in picks):
+            picks.append(t)
+        if len(picks) >= n:
+            break
+    return picks or pick_frames(analysis, rush, n, words=words)
+
+
+def subject_on_frame(subject: Image.Image, face: list[float], size: tuple[int, int]) -> tuple[Image.Image, list[float]]:
+    """Put a camera cut-out and its face box on a screen-sized transparent canvas, preserving the camera aspect."""
+    sw, sh = subject.size
+    W, H = size
+    scale = max(W / sw, H / sh)
+    nw, nh = max(1, round(sw * scale)), max(1, round(sh * scale))
+    ox, oy = (W - nw) // 2, (H - nh) // 2
+    resized = subject.convert("RGBA").resize((nw, nh), Image.LANCZOS)
+    canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    canvas.alpha_composite(resized, (ox, oy))
+    box = [face[0] * scale + ox, face[1] * scale + oy, face[2] * scale, face[3] * scale]
+    return canvas, box
 
 
 def _face_at(track: list[dict], take_t: float) -> list[float] | None:
@@ -275,12 +320,17 @@ def thumbnails(ctx: Ctx) -> None:
     W, H = int(T["width"]), int(T["height"])
     edl, ing = read_artifact(ctx.w("edl.json"), "edl"), read_artifact(ctx.w("ingest.json"), "ingest")
     redacted = redaction_windows(ctx, edl["pieces"])
-    ana = candidate_analysis(ctx, edl, ing, redacted)
-    main = ana["rushes"]["main"]
-    off = float(main.get("offset") or 0.0)
-    rush = Path(ing["main"])
+    raw_ana = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else {}
+    role = presenter_role(ctx, ing, raw_ana)
+    ana = candidate_analysis(ctx, edl, ing, redacted, role)
+    presenter = ana["rushes"][role]
+    off = float(presenter.get("offset") or 0.0)
+    rush = Path(ing[role])
+    context_ana = candidate_analysis(ctx, edl, ing, redacted, "main")
+    context_rush = Path(ing["main"])
     words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else None
     picks = pick_frames(ana, rush, n, words=words)
+    backgrounds = context_frames(context_ana, context_rush, n, words=words)
     ed = (ctx.edits().get("thumbnail") or {}) if (ctx.take / "edits.json").exists() else {}
     if ed.get("frame") is not None and usable(float(ed["frame"]), edl["pieces"], redacted):
         picks = [float(ed["frame"]) + off, *[p for p in picks if abs(p - float(ed["frame"]) - off) > 0.5]][:n]
@@ -304,23 +354,28 @@ def thumbnails(ctx: Ctx) -> None:
             raise RushesError("stage_failed", f"template {name} fails the lint: {errs[0]}", fix="fix the template")
         tdirs.append((name, d, load_spec(d)))
     engine = ctx.engines.select("thumbnails")
-    face_track = [s for s in main.get("faces") or [] if s.get("box")]
+    face_track = [s for s in presenter.get("faces") or [] if s.get("box")]
     matte, matte_reason = None, None
     if face_track and picks:
         matte, matte_reason = _cutout_engine(ctx)
-    base_reason = main.get("face_reason") or ("no face in the kept footage" if not face_track else None)
+    base_reason = presenter.get("face_reason") or ("no face in the kept footage" if not face_track else None)
     cuts: dict[float, tuple[Path, dict] | None] = {}
     cards = []
     order = assign_frames([tdirs[i % len(tdirs)][2] for i in range(n)], picks, face_track, off)
+    context_order = [backgrounds[i % len(backgrounds)] if backgrounds else None for i in range(n)]
     for i in range(n):
         name, tdir, spec = tdirs[i % len(tdirs)]
-        t = order[i]
+        t, context_t = order[i], context_order[i]
         cdir = work / f"cand_{i + 1}"
         frame_img, subject, face_px, cut_info, reason = None, None, None, None, no_frame_reason or base_reason
         if t is not None:
-            fpath = _grab(str(rush), t, work / f"frame_{t:.3f}.png")
-            frame_img = Image.open(fpath).convert("RGB")
-            fw, fh = frame_img.size
+            fpath = _grab(str(rush), t, work / f"{role}_{t:.3f}.png")
+            bg_path = _grab(str(context_rush), context_t, work / f"main_{context_t:.3f}.png") if context_t is not None else fpath
+            frame_img = Image.open(bg_path).convert("RGB")
+            if role == "cam":
+                frame_img = ImageEnhance.Brightness(frame_img).enhance(0.72)
+            subject_frame = Image.open(fpath).convert("RGB")
+            fw, fh = subject_frame.size
             box = _face_at(face_track, t - off)
             if box is not None:
                 face_px = [box[0] * fw, box[1] * fh, box[2] * fw, box[3] * fh]
@@ -344,6 +399,8 @@ def thumbnails(ctx: Ctx) -> None:
                         cut_info = {k: v for k, v in got[1].items() if k != "file"} | {"file": str(got[0])}
                         if got[1].get("face"):
                             face_px = got[1]["face"]
+                        if role != "main" or subject.size != frame_img.size:
+                            subject, face_px = subject_on_frame(subject, face_px, frame_img.size)
                         reason = None
             elif not reason:
                 reason = "no face at this frame"
@@ -375,6 +432,8 @@ def thumbnails(ctx: Ctx) -> None:
             engine=engine.manifest.id,
             text=text,
             source_t=round(t, 3) if t is not None else None,
+            context_t=round(context_t, 3) if context_t is not None else None,
+            subject_role=role if scene["layout"] == "subject" else None,
             cutout=cut_info,
             face_reason=reason if scene["layout"] == "text" else None,
             callout=scene.get("callout"),

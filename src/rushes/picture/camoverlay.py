@@ -475,7 +475,7 @@ class Styler:
         self.ring = ring_alpha(style, w, h, W)
         self._full: tuple[np.ndarray, np.ndarray] | None = None  # (A, shadow) at vis 1, box styles
 
-    def frame(self, cam: np.ndarray, vis: float = 1.0, matte: np.ndarray | None = None) -> np.ndarray:
+    def frame(self, cam: np.ndarray, vis: float = 1.0, matte: np.ndarray | None = None, scale: float = 1.0) -> np.ndarray:
         cw, ch = self.canvas
         out = np.zeros((ch, cw, 4), np.uint8)
         if vis <= 0.002:
@@ -487,15 +487,21 @@ class Styler:
         a = self.shape if self.shape is not None else shape_alpha("cutout", w, h, matte)
         ring = self.ring
         x, y = float(self.at[0]), float(self.at[1])
+        draw_scale = max(0.01, float(scale))
         if self.style == "cutout":
             y += (1 - vis) * (h * 1.06 + 40 * self.W / 1920)  # sinks below the bottom edge
         elif vis < 1:  # box styles: 92 -> 100 % about the centre, fading in
-            s = POP_SCALE + (1 - POP_SCALE) * vis
-            nw, nh = max(1, round(w * s)), max(1, round(h * s))
+            draw_scale *= POP_SCALE + (1 - POP_SCALE) * vis
+        if abs(draw_scale - 1.0) > 1e-6:
+            nw, nh = max(1, round(w * draw_scale)), max(1, round(h * draw_scale))
             x += (w - nw) / 2
             y += (h - nh) / 2
-            img, a = _resize(img, (nw, nh)), _resize(a, (nw, nh)) * vis
-            ring = _resize(ring, (nw, nh)) * vis if ring is not None else None
+            img, a = _resize(img, (nw, nh)), _resize(a, (nw, nh))
+            ring = _resize(ring, (nw, nh)) if ring is not None else None
+        if self.style != "cutout" and vis < 1:
+            a = a * vis
+            if ring is not None:
+                ring = ring * vis
         if ring is not None:
             img = img * (1 - ring[..., None]) + 255 * ring[..., None]
         xi, yi = int(round(x)), int(round(y))
@@ -507,7 +513,7 @@ class Styler:
             A[y0:y1, x0:x1] = a[y0 - yi : y1 - yi, x0 - xi : x1 - xi]
             col[y0:y1, x0:x1] = img[y0 - yi : y1 - yi, x0 - xi : x1 - xi]
         if self.shadow:
-            if self.shape is not None and vis >= 1:
+            if self.shape is not None and vis >= 1 and abs(draw_scale - 1.0) <= 1e-6:
                 if self._full is None:
                     self._full = (A, _shadow(A, self.W))
                 sh = self._full[1]
@@ -598,6 +604,18 @@ def _decode(src: dict, crop: Sequence[int], size: tuple[int, int], fps: float, p
 DISSOLVE_FRAMES = 2  # the cut cover's length (rushes.picture.moves.DISSOLVE_FRAMES)
 
 
+def cut_pop_scale(frame: int, cuts: Sequence[int | dict], fps: float) -> float:
+    """Triangular camera-card pulse at ``frame``: 1 -> peak -> 1 across each cut's short window."""
+    scales = [1.0]
+    for cut in cuts:
+        f = int(cut["f"]) if isinstance(cut, dict) else int(cut)
+        peak = float(cut.get("scale", 1.06)) if isinstance(cut, dict) else 1.06
+        duration_s = float(cut.get("duration_s", 0.30)) if isinstance(cut, dict) else 0.30
+        half = max(1.0, duration_s * float(fps) / 2)
+        scales.append(1.0 + max(0.0, 1.0 - abs(int(frame) - f) / half) * (peak - 1.0))
+    return max(scales)
+
+
 def _mix(a: np.ndarray, b: np.ndarray, wa: float) -> np.ndarray:
     """``wa`` of ``a`` and the rest of ``b``: RGB frames plainly, straight-alpha RGBA frames as premultiplied colour (so a
     silhouette and its shadow mix like the picture, and a clear pixel does not darken the colour)."""
@@ -676,7 +694,8 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
                 mattes = _decode(alpha, run["crop"], (ow, oh), fps, "gray16le")
             for j, cam in enumerate(_decode(src, run["crop"], (ow, oh), fps, "rgb24")):
                 vis = visibility((base + j) / fps, dur, bool(run.get("enter")), bool(run.get("exit")), morph)
-                yield styler.frame(cam, vis, next(mattes) if mattes is not None else None)
+                scale = cut_pop_scale(base + j, run.get("pops") or [], fps)
+                yield styler.frame(cam, vis, next(mattes) if mattes is not None else None, scale)
 
         # a covered cut is dissolved on the styled RGBA frames, so the silhouette and shadow mix with the picture
         for fr in dissolve_joins((styled(src, base), bool(src.get("dissolve"))) for src, base in zip(run["sources"], starts)):
