@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from PIL import Image
 
+from rushes.artifacts import write_artifact
 from rushes.cli import main
 from rushes.draft import (
     HEIGHTS,
@@ -22,6 +24,7 @@ from rushes.draft import (
     draft_profile,
     draft_size,
     placeholder_png,
+    render_draft,
     run_draft,
 )
 from rushes.media import count_frames
@@ -121,6 +124,131 @@ ok = bool(run(ctx))
 print(json.dumps({"rec": rec, "secs": secs, "ok": ok, "rest": time.perf_counter() - t0,
                   "rest_cpu": cpu_seconds() - c0, "shared": shared_at, "wrote_out": wrote_out}, default=str))
 """
+
+
+@e2e
+def test_single_pass_lead_pad_is_frame_exact_for_picture_audio_and_captions(tmp_path):
+    fps, edit_frames, pad_frames = 30, 24, 7
+    flash_frame, caption_frame = 14, 6
+    take = tmp_path / "take"
+    take.mkdir()
+    source = take / "take.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=black:s=160x90:r={fps}",
+            "-vf",
+            f"geq=lum='if(eq(N,{flash_frame}),235,16+5*N)':cb=128:cr=128",
+            "-frames:v",
+            str(edit_frames),
+            "-c:v",
+            "ffv1",
+            str(source),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    profile = load("talking-head", hardware="cpu", overrides=["render.width=160", "render.height=90"])
+    dctx = DraftCtx(take=take, outdir=tmp_path / "draft", profile=profile)
+    ing = {
+        "main": str(source),
+        "duration": edit_frames / fps,
+        "width": 160,
+        "height": 90,
+        "fps": fps,
+        "codec": "ffv1",
+        "rotation": 0,
+        "audio_streams": 0,
+        "offsets": {},
+        "warnings": [],
+    }
+    piece = {
+        "rush": "main",
+        "src0": 0.0,
+        "src1": edit_frames / fps,
+        "out0": 0.0,
+        "out1": edit_frames / fps,
+        "f0": 0,
+        "f1": edit_frames,
+        "sids": [0],
+    }
+    edl = {
+        "engine": "test",
+        "fps": fps,
+        "out_fps": fps,
+        "source": str(source),
+        "pieces": [piece],
+        "runtime": edit_frames / fps,
+        "source_duration": edit_frames / fps,
+        "cut_sentences": [],
+        "kept_sentences": [0],
+        "chapters": [],
+        "reject": [],
+        "warnings": [],
+        "lead_pad_s": pad_frames / fps,
+    }
+    plan = {"layout": "single", "fit": "pad", "pre": [], "width": 160, "height": 90, "pip": None}
+    write_artifact(dctx.w("ingest.json"), "ingest", ing)
+    write_artifact(dctx.w("edl.json"), "edl", edl)
+    write_artifact(dctx.w("picture.json"), "picture", plan)
+    write_artifact(dctx.w("words_out.json"), "words_out", [[caption_frame / fps, 0.4, "CAPTION"]])
+    dctx.w("captions.ass").write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 160\nPlayResY: 90\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+        "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+        "MarginR, MarginV, Encoding\n"
+        "Style: Default,DejaVu Sans,24,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,5,"
+        "5,5,5,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        f"Dialogue: 0,0:00:00.{caption_frame * 100 // fps:02d},0:00:00.40,Default,,0,0,0,,CAPTION\n"
+    )
+    sr = 48_000
+    samples = np.zeros(round(edit_frames / fps * sr), dtype="<i2")
+    click_at = round(flash_frame / fps * sr)
+    click = 0.8 * np.sin(2 * np.pi * 1000 * np.arange(480) / sr)
+    samples[click_at : click_at + len(click)] = np.round(click * np.iinfo(np.int16).max).astype("<i2")
+    with wave.open(str(dctx.w("mix.wav")), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sr)
+        wav.writeframes(samples.tobytes())
+
+    rec = render_draft(dctx)
+    draft = Path(rec["file"])
+
+    def gray_frames(path: Path) -> np.ndarray:
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        return np.frombuffer(raw, np.uint8).reshape(-1, 90, 160)
+
+    source_frames, draft_frames = gray_frames(source), gray_frames(draft)
+    assert rec["path"] == "fast" and len(draft_frames) == count_frames(draft) == pad_frames + edit_frames
+    assert np.abs(draft_frames[pad_frames].astype(int) - source_frames[0]).mean() < 4
+    assert np.abs(draft_frames[pad_frames + 1].astype(int) - source_frames[1]).mean() < 4
+    assert np.abs(draft_frames[-1].astype(int) - source_frames[-1]).mean() < 4
+    flash_out = int(np.argmax(draft_frames.mean(axis=(1, 2)) > 220))
+    assert flash_out == pad_frames + flash_frame
+
+    raw_audio = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(draft), "-map", "0:a:0", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    audio = np.frombuffer(raw_audio, "<f4")
+    audio_onset = int(np.flatnonzero(np.abs(audio) > 0.1)[0] * fps / sr)
+    assert abs(audio_onset - flash_out) <= 1
+    captioned = draft_frames.std(axis=(1, 2)) > 8
+    assert int(np.flatnonzero(captioned)[0]) == pad_frames + caption_frame
 
 
 @e2e
