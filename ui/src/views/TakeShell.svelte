@@ -10,18 +10,26 @@
   import AutonomyDial from '../components/AutonomyDial.svelte';
   import RunView from './RunView.svelte';
   import ReviewView from './ReviewView.svelte';
+  import OutputsView from './OutputsView.svelte';
+  import RunSwitcher from '../components/RunSwitcher.svelte';
+  import RunNotice from '../components/RunNotice.svelte';
+  import { TakeRuns } from '../lib/takeRuns.svelte';
 
   let { take, profile }: { take: string; profile: string } = $props();
   // The shell is keyed on take/profile by App, so the initial values are the only ones.
   // svelte-ignore state_referenced_locally
   const s = new Session(take, profile);
+  // svelte-ignore state_referenced_locally
+  const runs = new TakeRuns(take);
   let busy = $state(false);
 
   onMount(() => {
     s.open();
+    runs.open();
     const unbind = bindKeys([
       { keys: '1', what: 'Progress view', group: 'General', run: () => app.go({ view: 'run' }) },
       { keys: '2', what: 'Review view', group: 'General', run: () => app.go({ view: 'review' }) },
+      { keys: '3', what: 'Outputs: everything the run made', group: 'General', run: () => app.go({ view: 'outputs' }) },
       { keys: 'I', what: 'Show or hide the agent panel', group: 'General', run: () => (app.agentOpen = !app.agentOpen) },
       { keys: 'P', what: 'Pause or resume the run', group: 'Run', run: () => (s.active ? control(s.active.state === 'paused' ? 'resume' : 'pause') : undefined) },
       { keys: 'O', what: 'Open the output folder', group: 'Run', run: () => void openOut() },
@@ -29,6 +37,7 @@
     return () => {
       unbind();
       s.close();
+      runs.close();
     };
   });
 
@@ -37,6 +46,7 @@
     try {
       await app.client.run(take, runRequestFor(profile));
       await s.refreshRun();
+      void runs.refresh();
       app.go({ view: 'run' });
     } catch (e) {
       app.error(e, 'Could not start the run');
@@ -77,11 +87,12 @@
   <button class="brand" onclick={() => app.go({ view: 'takes', take: null })} aria-label="All takes"><Logo /><span>Rushes</span></button>
   <nav class="crumb" aria-label="Take">
     <span class="take" title={take}>{take}</span>
-    <span class="chip">{profile}</span>
+    <RunSwitcher {profile} {runs} />
   </nav>
   <div class="tabs" role="tablist">
     <button role="tab" aria-selected={app.route.view === 'run'} class:on={app.route.view === 'run'} onclick={() => app.go({ view: 'run' })}>Progress <span class="kbd">1</span></button>
     <button role="tab" aria-selected={app.route.view === 'review'} class:on={app.route.view === 'review'} onclick={() => app.go({ view: 'review' })}>Review <span class="kbd">2</span></button>
+    <button role="tab" aria-selected={app.route.view === 'outputs'} class:on={app.route.view === 'outputs'} onclick={() => app.go({ view: 'outputs' })}>Outputs <span class="kbd">3</span></button>
   </div>
   <span class="conn {s.conn === 'norun' ? 'live' : s.conn}" title={s.conn === 'live' || s.conn === 'norun' ? 'Connected to Rushes' : s.conn === 'busy' ? 'Too many open windows on this take; retrying' : 'Reconnecting to Rushes'}>
     <i></i>{s.conn === 'live' ? (live ? (paused ? 'Paused' : 'Live') : 'Idle') : s.conn === 'norun' ? 'No run yet' : s.conn === 'busy' ? 'Busy' : s.conn === 'retrying' ? 'Reconnecting' : 'Connecting'}
@@ -99,10 +110,14 @@
   <button class="btn sm ghost icon" class:on={app.agentOpen} aria-label="Agent panel" aria-pressed={app.agentOpen} onclick={() => (app.agentOpen = !app.agentOpen)}><Icon name="bot" /></button>
 </header>
 
+<RunNotice {s} {runs} {profile} {busy} onresume={startRun} />
+
 <div class="body" class:agent={app.agentOpen}>
   <div class="view">
     {#if app.route.view === 'review'}
       <ReviewView {s} />
+    {:else if app.route.view === 'outputs'}
+      <OutputsView {s} {runs} />
     {:else}
       <RunView {s} />
     {/if}

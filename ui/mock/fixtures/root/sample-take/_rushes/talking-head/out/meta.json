@@ -1,0 +1,13 @@
+{
+ "schema": "rushes.meta/1",
+ "title": "Welcome to the sample take",
+ "description": "Welcome to this short sample take. Today I want to show you how a raw recording becomes a finished video. The first thing you need to know is that every cut lands on a word boundary. Long silences are tightened, so the pacing stays natural. Captions come from the same words, and the audio is leveled to a loudness target. Then the master goes through quality gates before anything is published. That is the whole idea. Thanks for watching.",
+ "tags": [
+  "rushes",
+  "sample take",
+  "talking head"
+ ],
+ "video": "out/master.mp4",
+ "thumbnail": "out/thumbnail_1.jpg",
+ "captions": "out/captions.srt"
+}

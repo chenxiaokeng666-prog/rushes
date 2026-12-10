@@ -47,6 +47,26 @@
     img.src = app.client.live(t.take, p, 'render', 0);
   }
   import SourceList from '../components/SourceList.svelte';
+  import { leadRun, runTime, type RunRow } from '../lib/runs';
+
+  // #16: a card leads with the running run, else the newest. serve does not send `updated` yet (GUI2 ask A1), so a
+  // take with several run folders reads each one's stage times once (status, always for a named profile: #17).
+  let times = $state<Record<string, Record<string, number | null>>>({});
+  const asked = new Set<string>();
+  $effect(() => {
+    for (const t of takes ?? []) {
+      if (t.runs.length < 2) continue;
+      for (const r of t.runs as RunRow[]) {
+        const k = `${t.take}/${r.profile}`;
+        if (typeof r.updated === 'number' || asked.has(k)) continue;
+        asked.add(k);
+        app.client
+          .status(t.take, r.profile)
+          .then((st) => (times[t.take] = { ...times[t.take], [r.profile]: runTime(r, st) }))
+          .catch(() => undefined);
+      }
+    }
+  });
   import { takeSources } from '../lib/sources';
 </script>
 
@@ -75,7 +95,7 @@
     <h1>Takes <span class="count num">{takes.length}</span></h1>
     <div class="grid">
       {#each takes as t, i (t.take)}
-        {@const run = t.runs.find((r) => r.running) ?? t.runs[0]}
+        {@const run = leadRun(t.runs, times[t.take])}
         <article class="card enter" style="animation-delay:{Math.min(i, 8) * 30}ms" data-take={t.take}>
           <button class="th" aria-label="Open {t.take}" onclick={() => app.go({ view: run?.status === 'done' ? 'review' : 'run', take: t.take, profile: run?.profile ?? 'talking-head' })}>
             {#if run && run.status !== 'none'}

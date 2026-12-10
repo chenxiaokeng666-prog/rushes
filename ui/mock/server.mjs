@@ -26,6 +26,8 @@ const TOKEN = opt('--token', crypto.randomBytes(24).toString('base64url'));
 const SPEED = Number(opt('--speed', 4));
 const UI = path.resolve(opt('--ui', path.join(HERE, '..', 'dist')));
 const CAPS = { feedback: !argv.includes('--no-feedback'), draft: !argv.includes('--no-draft'), open_folder: !argv.includes('--no-open') };
+// --no-outputs: behave like today's serve, which has no outputs listing and no text-file endpoint (GUI2 asks A1, A4).
+const NO_OUTPUTS = argv.includes('--no-outputs');
 const SAFE = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
 
 // ---------------------------------------------------------------- helpers
@@ -123,7 +125,13 @@ function listTakes() {
           const vals = Object.values(st.stages ?? {});
           const status = !vals.length ? 'none' : vals.some((s) => s.status === 'failed') ? 'failed' : vals.length >= 20 && vals.every((s) => ['done', 'skipped'].includes(s.status)) ? 'done' : 'partial';
           const live = [...runs.values()].find((x) => x.take === d.name && x.profile === p && ['running', 'paused'].includes(x.state));
-          return { profile: p, outdir: r, status, master: exists(path.join(r, 'out', 'master.mp4')) || !!mock.master, draft: !!mock.draft || exists(path.join(r, 'work', 'draft', 'draft.mp4')), running: live?.run_id ?? null };
+          const replayed = !!mock.replay?.[p];
+          const ats = vals.map((s) => Date.parse(s.at ?? '')).filter((x) => !Number.isNaN(x));
+          return {
+            profile: p, outdir: r, status, master: exists(path.join(r, 'out', 'master.mp4')) || (!!mock.master && !replayed), draft: (!!mock.draft && !replayed) || exists(path.join(r, 'work', 'draft', 'draft.mp4')), running: live?.run_id ?? null,
+            // MOCK-ONLY: not in serve yet (GUI2 ask A1): when the run folder last changed (epoch seconds).
+            ...(NO_OUTPUTS ? {} : { updated: live ? live.started : ats.length ? Math.max(...ats) / 1000 : null }),
+          };
         }),
       };
     });
@@ -153,8 +161,10 @@ function emit(s, e) {
 }
 
 function simEvents(take, profile) {
-  const f = path.join(runDir(take, profile), 'mock', 'sim-events.ndjson');
-  const g = path.join(runDir(take, profile), 'work', 'events.ndjson');
+  // A profile listed under mock.json "replay" replays another profile's recorded events (an interrupted older run).
+  const from = readMock(take).replay?.[profile] ?? profile;
+  const f = path.join(runDir(take, from), 'mock', 'sim-events.ndjson');
+  const g = path.join(runDir(take, from), 'work', 'events.ndjson');
   const src = exists(f) ? f : g;
   return exists(src) ? fs.readFileSync(src, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 }
@@ -378,7 +388,7 @@ route('GET', '/media/{take}/{profile}/{what}', (req, res, p) => {
   const mock = exists(path.join(dir, 'mock.json')) ? readJson(path.join(dir, 'mock.json')) : {};
   const rd = runDir(p.take, p.profile);
   let f = null;
-  if (p.what === 'master') f = exists(path.join(rd, 'out', 'master.mp4')) ? path.join(rd, 'out', 'master.mp4') : mock.master && path.resolve(REPO, mock.master);
+  if (p.what === 'master') f = exists(path.join(rd, 'out', 'master.mp4')) ? path.join(rd, 'out', 'master.mp4') : mock.master && !mock.replay?.[p.profile] && path.resolve(REPO, mock.master);
   if (p.what === 'draft') {
     if (!CAPS.draft) return fail(res, 404, 'serve media', 'usage', 'no draft (R1 is not merged yet)', 'play the master');
     f = exists(path.join(rd, 'work', 'draft', 'draft.mp4')) ? path.join(rd, 'work', 'draft', 'draft.mp4') : mock.draft && path.resolve(REPO, mock.draft);
@@ -412,11 +422,10 @@ function preview(req, res, take, profile, rel) {
   if (!takeOk(res, take, profile)) return;
   const rd = runDir(take, profile);
   if (!/^(out|work)\//.test(rel)) return fail(res, 404, 'serve media', 'usage', 'not found', 'a path under out/ or work/');
+  // Like serve: previews are images and videos only (MEDIA_EXT); text outputs need the file endpoint (GUI2 ask A4).
+  if (!/\.(mp4|mov|mkv|m4v|webm|jpe?g|png|webp|gif|wav|m4a|mp3)$/i.test(rel)) return fail(res, 404, 'serve media', 'usage', `preview ${JSON.stringify(rel)}`, 'previews are images and videos under out/ or work/');
   let f = within(rd, rel);
-  if (f && !exists(f) && rel === 'out/master.mp4') {
-    const mock = readJson(path.join(ROOT, take, 'mock.json'));
-    f = mock.master && path.resolve(REPO, mock.master);
-  }
+  if (f && !exists(f)) f = mockOutput(take, profile, rel);
   if (!f || !exists(f)) return fail(res, 404, 'serve media', 'usage', 'not there yet', 'wait for the stage');
   sendFile(req, res, f);
 }
@@ -487,3 +496,50 @@ server.listen(PORT, '127.0.0.1', () => {
   process.stdout.write(JSON.stringify({ url: `http://127.0.0.1:${port}/?t=${TOKEN}`, token: TOKEN, port, host: '127.0.0.1', root: ROOT, pid: process.pid, lan: false, mock: true }) + '\n');
 });
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(0));
+
+// ---------------------------------------------------------------- GUI2: outputs (MOCK-ONLY: not in serve yet)
+// mock.json "outputs" maps an out/ path to a file already in the repo, so the fixture commits no new media.
+function readMock(take) {
+  const f = path.join(ROOT, take, 'mock.json');
+  return exists(f) ? readJson(f) : {};
+}
+function mockOutput(take, profile, rel) {
+  const m = readMock(take);
+  if (m.replay?.[profile]) return null;
+  const to = m.outputs?.[rel] ?? (rel === 'out/master.mp4' ? m.master : null);
+  return to ? path.resolve(REPO, to) : null;
+}
+const KIND = (n) => (/\.(mp4|mov|mkv|webm)$/i.test(n) ? 'video' : /\.(jpe?g|png|webp|gif)$/i.test(n) ? 'image' : /\.json$/i.test(n) ? 'json' : 'text');
+function outputs(take, profile) {
+  const rd = runDir(take, profile);
+  const names = new Set(exists(path.join(rd, 'out')) ? fs.readdirSync(path.join(rd, 'out')) : []);
+  for (const rel of Object.keys(readMock(take).outputs ?? {})) if (!readMock(take).replay?.[profile]) names.add(rel.replace(/^out\//, ''));
+  return [...names].sort().map((n) => {
+    const f = exists(path.join(rd, 'out', n)) ? path.join(rd, 'out', n) : mockOutput(take, profile, `out/${n}`);
+    const st = f && exists(f) ? fs.statSync(f) : null;
+    return { path: `out/${n}`, size: st?.size ?? null, mtime: st ? st.mtimeMs / 1000 : null, kind: KIND(n) };
+  });
+}
+// MOCK-ONLY: not in serve yet (GUI2 ask A1): GET /api/takes/{take}/outputs?profile= lists the run's out/ files.
+route('GET', '/api/takes/{take}/outputs', (req, res, p, url) => {
+  if (NO_OUTPUTS) return fail(res, 404, 'serve', 'usage', 'not found', 'see docs/reference/serve-api.yaml');
+  if (!takeOk(res, p.take, prof(url))) return;
+  const live = [...runs.values()].some((x) => x.take === p.take && x.profile === prof(url) && ['running', 'paused'].includes(x.state));
+  send(res, 200, env('serve outputs', { take: p.take, profile: prof(url), running: live, files: outputs(p.take, prof(url)) }));
+});
+// MOCK-ONLY: not in serve yet (GUI2 ask A4): any file directly under out/, text included; ?download=1 asks the
+// browser to save it.
+route('GET', '/media/{take}/{profile}/file/{name}', (req, res, p, url) => {
+  if (NO_OUTPUTS) return fail(res, 404, 'serve', 'usage', 'not found', 'see docs/reference/serve-api.yaml');
+  if (!takeOk(res, p.take, p.profile)) return;
+  if (!SAFE.test(p.name) || p.name.startsWith('.')) return fail(res, 404, 'serve media', 'usage', `file ${JSON.stringify(p.name)}`, 'a file name under out/');
+  const rd = runDir(p.take, p.profile);
+  const f = exists(path.join(rd, 'out', p.name)) ? path.join(rd, 'out', p.name) : mockOutput(p.take, p.profile, `out/${p.name}`);
+  if (!f || !exists(f)) return fail(res, 404, 'serve media', 'usage', `out/${p.name} is not there yet`, 'wait for the stage that writes it');
+  const extra = url.searchParams.get('download') ? { 'Content-Disposition': `attachment; filename="${p.name}"` } : {};
+  if (KIND(p.name) === 'text' || KIND(p.name) === 'json') {
+    res.writeHead(200, { 'Content-Type': `${KIND(p.name) === 'json' ? 'application/json' : 'text/plain'}; charset=utf-8`, 'Cache-Control': 'no-store', ...extra });
+    return res.end(fs.readFileSync(f));
+  }
+  sendFile(req, res, f, extra);
+});
