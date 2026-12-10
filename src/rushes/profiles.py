@@ -376,6 +376,35 @@ def validate(prof: Profile) -> list[str]:
     return errs
 
 
+# matte engines whose alpha is made at low resolution (soft, wide edges): the bokeh warning, and what matte.refine = "auto" refines (experimental, off by default).
+# Kept here, not in engines.matte, so the profile module (in every stage key) does not pull the matte code in.
+COARSE_MATTES = ("matte/mediapipe",)
+
+
+def warnings(prof: Profile) -> list[str]:
+    """Settings that are valid but risky: shown by ``profile validate`` and ``run``, never an error.
+
+    Background blur over a coarse matte (``matte/mediapipe``) risks the ``bokeh_band_range`` qa gate: its soft edge is
+    wide and the blur composite leaves out-of-range pixels in it (docs/how-to/background-blur.md)."""
+    out = []
+    engine = str(prof.get("matte.engine") or "")
+    if prof.get("bokeh.enabled") and prof.get("matte.enabled") and engine in COARSE_MATTES:
+        src = prof.source.get("matte.engine", "?")
+        out.append(
+            f"bokeh.enabled over matte.engine = {engine} (in {src}) risks the bokeh_band_range qa gate: the coarse "
+            "matte's soft edge can leave out-of-range pixels in the blur's band. For a blurred master that must pass qa on any footage, "
+            "use matte/birefnet, on a GPU or a remote worker (docs/how-to/background-blur.md)"
+        )
+    refine = str(prof.get("matte.refine") or "off")
+    if prof.get("matte.enabled") and refine != "off":
+        src = prof.source.get("matte.refine", "?")
+        out.append(
+            f"matte.refine = {refine} (in {src}) is experimental: it costs 2-3x the matte on CPU, can leave seams and holes, "
+            "and the matte_refine_area / matte_refine_blocks qa gates may fail the run (docs/stages/matte.md)"
+        )
+    return out
+
+
 def explain(prof: Profile) -> list[tuple[str, Any, str]]:
     base = str((BUILTIN / "base.toml").resolve())
     rows = []

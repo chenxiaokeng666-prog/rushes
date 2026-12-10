@@ -123,6 +123,20 @@
           "minimum": 0,
           "maximum": 1
         },
+        "refine": {
+          "type": "string",
+          "description": "The refinement applied to the engine's alpha (matte.refine as resolved, e.g. colour); absent when off."
+        },
+        "refine_area_loss": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Refined pieces: the worst per-frame share of the coarse subject the refinement lost (qa matte_refine_area)."
+        },
+        "refine_blockiness": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Refined pieces: the worst block structure the refinement added, 1 = none (qa matte_refine_blocks)."
+        },
         "skipped": {
           "type": "string",
           "description": "Why this piece has no alpha (outside the rush's coverage, or no face in the face track)."

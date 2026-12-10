@@ -16,6 +16,7 @@ import math
 import re
 from pathlib import Path
 
+from .. import trims as trimlib
 from ..artifacts import read_artifact, write_artifact
 from ..lint import chapters as lint_chapters
 from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
@@ -183,26 +184,47 @@ def place(pieces: list[dict], fps: float, rush: str = "main") -> list[dict]:
 
 
 def validate(
-    pieces: list[dict], words: list[dict], kept_sids: set[int], sents: list[dict], E: dict
+    pieces: list[dict],
+    words: list[dict],
+    kept_sids: set[int],
+    sents: list[dict],
+    E: dict,
+    removed: set[int] | None = None,
+    trim_spans: list[tuple[float, float]] | None = None,
 ) -> tuple[list[str], list[str]]:
+    """``removed``: indices of words a word-level trim takes out of a kept sentence: none may lie half or more inside
+    the pieces, beyond ``rushes.trims.removed_slack`` (two frames, at most a quarter of the word)."""
+    removed = removed or set()
     rej, warn = [], []
     for a, b in zip(pieces, pieces[1:]):
         if b["src0"] < a["src1"] - 1e-6:
             rej.append(f"pieces overlap at {b['src0']:.2f}s")
     if any(p["src1"] - p["src0"] < 0.12 for p in pieces):
         rej.append("stutter: a piece shorter than 120 ms")
+    for i in sorted(removed):
+        w = words[i]
+        t0, t1 = trimlib.sound_span(w)
+        d = t1 - t0
+        inside = sum(max(0.0, min(p["src1"], t1) - max(p["src0"], t0)) for p in pieces)
+        if d > 0 and inside - trimlib.removed_slack(d) >= 0.5 * d:
+            rej.append(f"removed word '{w['w']}' at {w['t0']:.2f}s is at least half inside the pieces")
+            break
     S = {s["id"]: s for s in sents}
     for sid in kept_sids:
         s = S[sid]
         for w in words[s["w0"] : s["w1"] + 1]:
+            if w["i"] in removed:
+                continue
             if not any(p["src0"] - 0.01 <= w["t0"] and w["t1"] <= p["src1"] + 0.01 for p in pieces):
                 rej.append(f"sentence {sid} is only partly kept (word '{w['w']}' at {w['t0']:.2f}s)")
                 break
     for p in pieces:
         for b in (p["src0"], p["src1"]):
             for w in words:
-                if w["t0"] + 0.03 < b < w["t1"] - 0.03 and any(
-                    s["w0"] <= w["i"] <= s["w1"] for s in sents if s["id"] in kept_sids
+                if (
+                    w["i"] not in removed
+                    and w["t0"] + 0.03 < b < w["t1"] - 0.03
+                    and any(s["w0"] <= w["i"] <= s["w1"] for s in sents if s["id"] in kept_sids)
                 ):
                     rej.append(f"boundary {b:.2f}s falls inside kept word '{w['w']}'")
                     break
@@ -215,10 +237,19 @@ def validate(
     if inside:
         rej.append(f"{len(inside)} pauses above {E['max_pause']}s left inside pieces: {inside[:5]}")
     runtime = sum(p["src1"] - p["src0"] for p in pieces)
-    cpm = (len(pieces) - 1) / max(runtime / 60, 1e-6)
+    cpm = (len(pieces) - 1 - trim_joins(pieces, trim_spans)) / max(runtime / 60, 1e-6)  # trim joins: their own count
     if runtime > 60 and cpm > E["max_cuts_per_min"]:
         warn.append(f"{cpm:.1f} cuts per minute (profile cut.max_cuts_per_min = {E['max_cuts_per_min']})")
     return rej, warn
+
+
+def trim_joins(pieces: list[dict], spans: list[tuple[float, float]] | None) -> int:
+    """Joins a word-level trim made: consecutive pieces whose gap overlaps a trim's removal (``cut0``-``cut1``).
+    Reported on their own (trims.json ``joins``), not in the ``max_cuts_per_min`` warning, which is about cuts
+    between sentences."""
+    if not spans:
+        return 0
+    return sum(any(max(a["src1"], c0) < min(b["src0"], c1) for c0, c1 in spans) for a, b in zip(pieces, pieces[1:]))
 
 
 def out_time(pieces: list[dict], t: float) -> float | None:
@@ -300,6 +331,120 @@ def write_otio(pieces: list[dict], fps: float, src: str, path: Path) -> bool:
     return True
 
 
+TRIM_KEYS = (("filler", "fillers"), ("repeat", "repeats"), ("false_start", "false_starts"))
+
+
+def pf5_notice(profile) -> None:  # noqa: ANN001 - rushes.profiles.Profile
+    """One log line when ``cut.fillers`` / ``cut.false_starts`` = remove comes from a built-in profile and no layer of
+    the user's set it: v0.3 turned them on in talking-head, short-vertical and screen-tutorial (PF5), and nobody should be surprised."""
+    from ..profiles import BUILTIN  # noqa: PLC0415
+
+    on = []
+    for key in ("cut.fillers", "cut.false_starts"):
+        src = str(profile.source.get(key, ""))
+        if profile.get(key) == "remove" and src.endswith(".toml") and Path(src).resolve().parent == BUILTIN.resolve():
+            on.append((key, Path(src).stem))
+    if on:
+        what = " and ".join(k.split(".")[1].replace("_", " ") for k, _ in on)
+        keys = " and ".join(f'{k} = "keep"' for k, _ in on)
+        log(f"cut: the built-in {on[0][1]} profile now removes {what} inside sentences (v0.3); set {keys} to opt out")
+
+
+def word_trims(
+    ctx: Ctx, words: list[dict], sent_of: dict[int, int], kept: set[int], ed: dict, E: dict
+) -> tuple[list[dict], set[int], str, list[str]]:
+    """Fillers, repeats and false starts inside kept sentences (``rushes.trims``) -> (candidates, indices of the words
+    the active ones remove, word timing, edits.json ``keep_trims`` entries that name no trim). Every candidate is listed; only the kinds the profile removes, not vetoed in
+    edits.json ``keep_trims``, on aligned (or sidecar) word times, are cut."""
+    kinds = {k for k, key in TRIM_KEYS if ctx.p(f"cut.{key}", "keep") == "remove"}
+    pf5_notice(ctx.profile)
+    tr = read_artifact(ctx.w("transcribe.json"), "transcribe") if ctx.w("transcribe.json").exists() else {}
+    timing = str(tr.get("timing") or ("sidecar" if tr.get("engine") == "sidecar" else "asr"))
+    if not words:
+        return [], set(), timing, []
+    found = trimlib.detect(
+        words,
+        str(ctx.p("transcribe.language", "en")),
+        extra_fillers=list(ctx.p("cut.filler_words") or []),
+        max_fs_words=int(ctx.p("cut.max_false_start_words", 5)),
+        sent_of=sent_of,
+    )
+    found = [t for t in found if all(sent_of.get(k) in kept for k in range(t["w0"], t["w1"] + 1))]
+    previous = []
+    if ctx.w("trims.json").exists():  # the last run's trims: resolves vetoes whose words moved since (annotate)
+        try:
+            previous = read_artifact(ctx.w("trims.json"), "trims").get("items") or []
+        except Exception:  # noqa: BLE001 - a hint only; an unreadable old file just resolves nothing
+            previous = []
+    refs = [str(x) for x in ed.get("keep_trims", [])]
+    unmatched = trimlib.annotate(found, "main", keep=refs, kinds=kinds, previous=previous)
+    if unmatched:
+        log(
+            f"cut: {len(unmatched)} edits.json keep_trims entries name no trim (listed in trims.json unmatched_vetoes): "
+            + ", ".join(unmatched[:8])
+        )
+    if not any(t["action"] == "cut" for t in found):
+        return found, set(), timing, unmatched
+    if timing == "aligned":  # per word: a trim is cut only when its words and both neighbours aligned
+        for t in found:
+            near = range(max(0, t["w0"] - 1), min(len(words), t["w1"] + 2))
+            if t["action"] == "cut" and not all(words[k].get("aligned", True) for k in near):
+                t["action"], t["why"] = "keep", "unaligned"
+    if timing not in ("aligned", "sidecar"):
+        log(
+            f"cut: word-level trims need aligned word times (transcript timing: {timing}); keeping them. "
+            "Fix: rushes models fetch wav2vec2-base-960h-onnx and pip install 'rushes[align]' (transcribe.align)"
+        )
+        for t in found:
+            if t["action"] == "cut":
+                t["action"], t["why"] = "keep", "unaligned"
+        return found, set(), timing, unmatched
+    env = trimlib.envelope_file(ctx.w("voice.wav"), 0.01)
+    trimlib.refine(
+        found,
+        words,
+        env,
+        0.01,
+        min_gap=float(ctx.p("cut.min_gap", 0.2)),
+        max_pause=E["max_pause"],
+        min_trim=float(ctx.p("cut.min_trim", 0.12)),
+        fps=float(read_artifact(ctx.w("ingest.json"), "ingest")["fps"]),
+    )
+    removed = {k for t in found if t["action"] == "cut" for k in range(t["w0"], t["w1"] + 1)}
+    return found, removed, timing, unmatched
+
+
+def aligned_share(words: list[dict]) -> float | None:
+    """Share of the words alignment placed (``aligned: true``), or None when alignment did not run."""
+    flags = [w["aligned"] for w in words if "aligned" in w]
+    return round(sum(flags) / len(flags), 4) if flags else None
+
+
+def write_trims(
+    ctx: Ctx,
+    found: list[dict],
+    timing: str,
+    joins: int = 0,
+    unmatched: list[str] | None = None,
+    share: float | None = None,
+) -> None:
+    keys = ("anchor", "id", "rush", "reason", "w0", "w1", "t0", "t1", "words", "action", "why", "vetoed_by", "cut0", "cut1")
+    items = [{k: t[k] for k in keys if k in t} for t in found]
+    spans = sorted({(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"})
+    doc = {
+        "timing": timing,
+        "kinds": [k for k, key in TRIM_KEYS if ctx.p(f"cut.{key}", "keep") == "remove"],
+        "removed_s": round(sum(b - a for a, b in spans), 3),
+        "joins": joins,
+        "items": items,
+    }
+    if unmatched:
+        doc["unmatched_vetoes"] = list(unmatched)
+    if share is not None:
+        doc["aligned_share"] = share
+    write_artifact(ctx.w("trims.json"), "trims", doc)
+
+
 def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     ing = read_artifact(ctx.w("ingest.json"), "ingest")
     words = read_artifact(ctx.w("words.json"), "words")
@@ -316,7 +461,13 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     cut -= {int(x) for x in ed.get("keep", [])}
     kept = {s["id"] for s in sents if s["id"] not in cut}
     db = float(ctx.p("cut.silence_db", -35))
-    if eng == "words":
+    sent_of = {i: s["id"] for s in sents for i in range(s["w0"], s["w1"] + 1)}
+    found, removed, timing, unmatched = (
+        word_trims(ctx, words, sent_of, kept, ed, E) if eng == "words" else ([], set(), "none", [])
+    )
+    if eng == "words" and removed:
+        pieces, removed = trimlib.apply(words, kept, sents, E, found, ing["duration"])
+    elif eng == "words":
         pieces = build_pieces(words, kept, sents, E)
     elif eng == "silence":
         pieces = silence_pieces(ctx.w("voice.wav"), ing["duration"], E, db)
@@ -324,8 +475,8 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         pieces = auto_editor_pieces(ctx.w("voice.wav"), ctx, E, db)
     else:
         pieces = [{"src0": 0.0, "src1": ing["duration"], "sids": [s["id"] for s in sents]}]
-    sent_of = {i: s["id"] for s in sents for i in range(s["w0"], s["w1"] + 1)}
     forbidden = [(w["t0"], w["t1"]) for w in words if sent_of.get(w["i"]) not in kept] if eng == "words" else []
+    forbidden += [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
     pieces = merge_small(pieces, E, forbidden)
     snap(pieces, ing["fps"], ing["duration"])
     pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
@@ -337,7 +488,8 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         raise StageFailed("the edit is empty (every kept piece is shorter than one frame)")
     total = pieces[-1]["out1"]
     if eng == "words":
-        rej, warn = validate(pieces, words, kept, sents, E)
+        spans = [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
+        rej, warn = validate(pieces, words, kept, sents, E, removed, spans)
     else:
         rej, warn = [], []
         kept = {s["id"] for s in sents if any(p["src0"] - 0.01 <= s["t0"] and s["t1"] <= p["src1"] + 0.01 for p in pieces)}
@@ -360,13 +512,21 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         "reject": rej,
         "warnings": warn,
     }
+    if removed:
+        edl["trimmed_words"] = sorted(removed)  # word-level trims (work/trims.json): captions leave these words out
     write_artifact(ctx.w("edl.json"), "edl", edl)
+    joins = trim_joins(pieces, [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"])
+    share = aligned_share(words)
+    write_trims(ctx, found, timing, joins, unmatched, share)
     if ctx.p("render.export_timeline", True):
         if not write_otio(pieces, ing["fps"], ing["main"], ctx.o("timeline.otio")):
             write_cmx_edl(pieces, ing["fps"], Path(ing["main"]).name, ctx.o("timeline.edl"))
     log(
         f"cut ({eng}): {len(pieces)} pieces, {ing['duration']:.1f}s -> {total:.1f}s, {len(cut)} sentences cut, "
-        f"{len(chs)} chapters" + (f"; warnings: {warn}" if warn else "")
+        f"{len(chs)} chapters"
+        + (f", {sum(t['action'] == 'cut' for t in found)} of {len(found)} word-level trims cut ({joins} joins)" if found else "")
+        + (f", {share:.0%} of words aligned" if share is not None else "")
+        + (f"; warnings: {warn}" if warn else "")
     )
     if rej:
         raise StageFailed("EDL rejected by the validator:\n  " + "\n  ".join(rej))
@@ -375,9 +535,18 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
 
 @stage(
     "cut",
-    reads=["cut", "plan.chapter_min_gap", "plan.min_chapters", "render.export_timeline", "render.fps"],
-    inputs=["work/ingest.json", "work/words.json", "work/sentences.json", "work/flags.json", "work/plan.json", TAKE_EDITS],
-    outputs=["work/edl.json"],
+    reads=["cut", "plan.chapter_min_gap", "plan.min_chapters", "render.export_timeline", "render.fps", "transcribe.language"],
+    inputs=[
+        "work/ingest.json",
+        "work/words.json",
+        "work/sentences.json",
+        "work/flags.json",
+        "work/plan.json",
+        "work/transcribe.json",
+        "work/voice.wav",
+        TAKE_EDITS,
+    ],
+    outputs=["work/edl.json", "work/trims.json"],
     tool="ffmpeg",
 )
 def cut(ctx: Ctx) -> None:

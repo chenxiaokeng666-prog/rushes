@@ -73,6 +73,10 @@
               }
             }
           },
+          "style": {
+            "type": "string",
+            "description": "The element's look (a camera's rounded, circle or cutout); qa's safe zone lets a cutout camera stand on the bottom edge."
+          },
           "content": {
             "type": "object",
             "description": "The visible element inside box when box also holds transparent room (a camera card's shadow); qa's safe zone holds this one.",

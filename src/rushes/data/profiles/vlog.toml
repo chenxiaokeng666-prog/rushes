@@ -10,6 +10,8 @@ enabled = false
 max_pause = 1.1
 pre_roll = 0.35
 post_roll = 0.5
+fillers = "keep"  # talking-head removes them; a vlog keeps its looser speech
+false_starts = "keep"
 
 [picture]
 denoise = "light"
