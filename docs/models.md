@@ -45,7 +45,11 @@ propose, tier by tier, and code validates every proposal:
 2. **Local.** A local OpenAI-compatible server: llama.cpp `llama-server`, Ollama, vLLM or LM Studio. With
    `llm.provider = "auto"` (the default) Rushes looks for one on the loopback interface: `llm.base_url`, then
    `llm.local_urls` (`127.0.0.1` ports 8080, 11434 and 1234). Detection is one `GET <url>/models` per candidate,
-   waits at most `llm.detect_timeout` (0.5 s), is cached for the run and never probes another machine. The local tier
+   waits at most `llm.detect_timeout` (0.5 s), is cached for 5 minutes (one run sees one answer) and never probes
+   another machine. Only a well-formed OpenAI-compatible model list (`{"data": [{"id": ...}]}`, at least one model)
+   counts, so another service on one of those ports is ignored. The first detection in a run logs the server's URL
+   and model id, so you can see where transcripts go. In agent sessions (`RUSHES_AGENT_GUARD=1`) there is no
+   detection: a local model is used only when the profile names it (`llm.provider = "openai-compatible"`). The local tier
    uses `llm.local_model`, else the first model the server lists. It never reads `llm.api_key_env` and sends no
    authorization header.
 3. **Hosted.** `openai` or `anthropic`, only when `llm.provider` names one (the key comes from the environment

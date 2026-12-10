@@ -13,9 +13,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class FakeLLM:
-    def __init__(self, replies: list[str] | None = None, model: str = "fake-local"):
+    def __init__(self, replies: list[str] | None = None, model: str = "fake-local", models_doc: dict | None = None):
         self.replies = list(replies or [])
         self.model = model
+        self.models_doc = models_doc  # override the /v1/models answer (an unrelated service, a malformed list)
         self.requests: list[dict] = []
         fake = self
 
@@ -31,7 +32,10 @@ class FakeLLM:
             def do_GET(self):  # noqa: N802
                 fake.requests.append({"method": "GET", "path": self.path, "headers": dict(self.headers)})
                 if self.path == "/v1/models":
-                    self._send(200, {"object": "list", "data": [{"id": fake.model, "object": "model"}]})
+                    doc = fake.models_doc
+                    self._send(
+                        200, doc if doc is not None else {"object": "list", "data": [{"id": fake.model, "object": "model"}]}
+                    )
                 else:
                     self._send(404, {"error": "not found"})
 

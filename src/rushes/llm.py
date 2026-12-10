@@ -21,6 +21,7 @@ import ipaddress
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -149,14 +150,17 @@ def ask_json(
 DETECT_ENV = "RUSHES_LLM_DETECT"  # "0" turns loopback detection off for the process (the test suite sets it)
 DEFAULT_LOCAL_URLS = ("http://127.0.0.1:8080/v1", "http://127.0.0.1:11434/v1", "http://127.0.0.1:1234/v1")
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # loopback never goes through a proxy
-_PROBES: dict[tuple[str, bool], tuple[bool, str | None]] = {}
+PROBE_TTL_S = 300.0  # a cached answer is reused for this long: one run sees one answer, a long-lived server re-checks
+_PROBES: dict[tuple[str, bool], tuple[float, bool, str | None]] = {}
+_ANNOUNCED: set[tuple[str, str | None]] = set()
 _PROBE_LOCK = threading.Lock()
 
 
 def reset_probes() -> None:
-    """Forget cached endpoint answers (tests; a long-lived server process after an endpoint comes up)."""
+    """Forget cached endpoint answers and announcements (tests; a server process after an endpoint comes up)."""
     with _PROBE_LOCK:
         _PROBES.clear()
+        _ANNOUNCED.clear()
 
 
 def is_loopback(url: str) -> bool:
@@ -170,13 +174,17 @@ def is_loopback(url: str) -> bool:
 
 
 def probe(base_url: str, timeout: float, *, strict: bool) -> tuple[bool, str | None]:
-    """(up, first model id) for an OpenAI-compatible base URL: one ``GET <base>/models``, cached per process.
-    ``strict`` (detection): only a JSON model list counts; otherwise any HTTP answer means the server is up."""
+    """(up, first model id) for an OpenAI-compatible base URL: one ``GET <base>/models``, cached for ``PROBE_TTL_S``.
+    ``strict`` (detection): only a well-formed OpenAI-compatible model list counts (``{"data": [{"id": "<str>"},
+    ...]}`` with at least one model), so an unrelated service on a well-known port is never taken for an LLM;
+    otherwise any HTTP answer means the server is up."""
     base = base_url.rstrip("/")
     key = (base, strict)
+    now = time.monotonic()
     with _PROBE_LOCK:
-        if key in _PROBES:
-            return _PROBES[key]
+        hit = _PROBES.get(key)
+        if hit and now - hit[0] < PROBE_TTL_S:
+            return hit[1], hit[2]
     opener = _DIRECT if is_loopback(base) else urllib.request.build_opener()
     up, model = False, None
     try:
@@ -186,8 +194,10 @@ def probe(base_url: str, timeout: float, *, strict: bool) -> tuple[bool, str | N
         try:
             doc = json.loads(raw)
             data = doc.get("data") if isinstance(doc, dict) else None
-            ids = [m.get("id") for m in data or [] if isinstance(m, dict) and isinstance(m.get("id"), str)]
-            up, model = (isinstance(data, list) or not strict), (ids[0] if ids else None)
+            items = data if isinstance(data, list) else []
+            ids = [m["id"] for m in items if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]]
+            well_formed = bool(items) and len(ids) == len(items)
+            up, model = (well_formed or not strict), (ids[0] if ids else None)
         except ValueError:
             up = not strict
     except urllib.error.HTTPError:
@@ -195,7 +205,7 @@ def probe(base_url: str, timeout: float, *, strict: bool) -> tuple[bool, str | N
     except Exception:  # noqa: BLE001 - refused, timed out, unreachable: down
         up = False
     with _PROBE_LOCK:
-        _PROBES[key] = (up, model)
+        _PROBES[key] = (now, up, model)
     return up, model
 
 
@@ -211,6 +221,9 @@ def detect_local(cfg: dict[str, Any]) -> tuple[str | None, str | None, str]:
         return None, None, f"local detection off ({DETECT_ENV}=0)"
     if cfg.get("detect", True) is False:
         return None, None, "local detection off (llm.detect = false)"
+    if os.environ.get("RUSHES_AGENT_GUARD") == "1":
+        # agent sessions: transcripts go to a local model only when the profile names one (openai-compatible)
+        return None, None, "local detection off in agent sessions (RUSHES_AGENT_GUARD=1)"
     urls = cfg.get("local_urls")
     cands = [cfg.get("base_url") or ""] + list(DEFAULT_LOCAL_URLS if urls is None else urls)
     seen: list[str] = []
@@ -222,6 +235,11 @@ def detect_local(cfg: dict[str, Any]) -> tuple[str | None, str | None, str]:
     for u in seen:
         up, model = probe(u, t, strict=True)
         if up:
+            with _PROBE_LOCK:
+                first = (u, model) not in _ANNOUNCED
+                _ANNOUNCED.add((u, model))
+            if first:  # once per run: where transcripts will go
+                log(f"llm: local model server detected at {u} (model {model}); text proposals are sent there")
             return u, model, f"local endpoint answered at {u}"
     return None, None, f"no local endpoint answered ({', '.join(seen) or 'no loopback candidates'})"
 

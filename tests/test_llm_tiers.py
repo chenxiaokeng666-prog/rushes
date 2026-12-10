@@ -120,3 +120,48 @@ def test_auto_provider_serves_other_callers(detect_on, fake):
     assert p.enabled and p.complete("s", "u") == '{"ok": true}'
     with pytest.raises(llm.LLMError, match="no LLM provider"):
         llm.Provider({"provider": "auto", "base_url": closed_port_url(), "local_urls": []}).complete("s", "u")
+
+
+@pytest.mark.parametrize("doc", [{"status": "ok"}, {"data": []}, {"data": [{"name": "x"}]}, {"data": "models"}, []])
+def test_detection_needs_a_well_formed_model_list(detect_on, doc):
+    """Something else listening on 8080/11434/1234 is never taken for an LLM: only {"data": [{"id": ...}]} counts."""
+    f = FakeLLM(models_doc=doc)
+    try:
+        assert llm.detect_local({"provider": "auto", "base_url": f.url, "local_urls": []})[0] is None
+        assert f.completions == []
+    finally:
+        f.close()
+
+
+def test_agent_sessions_never_detect(detect_on, fake, monkeypatch):
+    """RUSHES_AGENT_GUARD=1: a transcript goes to a local model only when the profile names one explicitly."""
+    monkeypatch.setenv("RUSHES_AGENT_GUARD", "1")
+    cfg = {"provider": "auto", "base_url": fake.url, "local_urls": []}
+    url, _, why = llm.detect_local(cfg)
+    assert url is None and "agent sessions" in why and fake.requests == []
+    assert llm.tiers(cfg)[0] == [] and not llm.Provider(cfg).enabled
+    ts, _ = llm.tiers({**cfg, "provider": "openai-compatible"})
+    assert [t.name for t in ts] == ["local"]  # named outright: used
+
+
+def test_detected_server_is_logged_once_with_url_and_model(detect_on, fake, monkeypatch):
+    lines = []
+    monkeypatch.setattr(llm, "log", lambda *a: lines.append(" ".join(map(str, a))))
+    cfg = {"provider": "auto", "base_url": fake.url, "local_urls": []}
+    for _ in range(3):
+        assert llm.detect_local(cfg)[0] == fake.url
+    found = [x for x in lines if "detected" in x]
+    assert len(found) == 1 and fake.url in found[0] and "fake-local" in found[0]
+
+
+def test_probe_answers_expire(detect_on, fake, monkeypatch):
+    """One run sees one answer; a long-lived process (rushes serve) re-checks after PROBE_TTL_S."""
+    now = [1000.0]
+    monkeypatch.setattr(llm.time, "monotonic", lambda: now[0])
+    cfg = {"provider": "auto", "base_url": fake.url, "local_urls": []}
+    llm.detect_local(cfg)
+    llm.detect_local(cfg)
+    assert len([r for r in fake.requests if r["path"] == "/v1/models"]) == 1
+    now[0] += llm.PROBE_TTL_S + 1
+    llm.detect_local(cfg)
+    assert len([r for r in fake.requests if r["path"] == "/v1/models"]) == 2
