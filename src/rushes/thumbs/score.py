@@ -2,10 +2,9 @@
 
 ``scorecard(png, words, spec) -> dict``:
 
-- ``ocr_320``: share of the headline's words an OCR engine (RapidOCR, the ``ocr`` extra) reads back from the
-  candidate shrunk to 320 px wide (a feed tile), then enlarged 4x so the OCR engine sees the detail a viewer sees, not
-  more. Without an OCR engine the share of words whose glyphs are at least ``MIN_GLYPH_320`` px tall at that size
-  (``ocr_engine`` says which was used).
+- ``ocr_320`` / ``ocr_168``: share of the headline's words an OCR engine (RapidOCR, the ``ocr`` extra) reads back from
+  the candidate at both browse-tile and phone-suggestion sizes, enlarged only after shrinking. Without OCR, conservative
+  glyph-height gates stand in (``ocr_engine`` says which was used).
 - ``contrast_min``: the worst WCAG contrast of a word's colour against the pixels **behind its glyphs**: the word box
   minus the glyphs and their anti-aliasing band, taken at the ``BEHIND_PCT`` percentile nearest the text's luminance
   (a light patch behind white letters fails even on a dark frame). A word's glyphs come from its ``mask`` (a boolean
@@ -33,8 +32,10 @@ import numpy as np
 from PIL import Image
 
 FEED_W = 320  # feed tile width (320x180): every word must read at this size
+PHONE_W = 168  # the craft guide's literal one-second test (168x94)
 OCR_ZOOM = 4  # the feed tile is enlarged this much (bicubic) before OCR: the detail a viewer has, at a size OCR reads
 MIN_GLYPH_320 = 9.0  # px: the no-OCR fallback's legible glyph height at feed size
+MIN_GLYPH_168 = 7.0
 CORNER = (0.78, 0.80)  # bottom-right duration stamp: x >= 78 % of the width and y >= 80 % of the height
 BEHIND_PCT = 80  # percentile of the behind-glyph luminances nearest the text that counts (ignores 20 % outliers)
 GREY_MIN = 3.0  # WCAG large-text minimum, checked on the greyscale picture
@@ -141,7 +142,7 @@ def _read(eng: Any, img: Image.Image) -> set[str]:
     return {t for line in (getattr(res, "txts", None) or []) for t in norm_words(line)}
 
 
-def ocr_feed(im: Image.Image, words: list[dict], want: list[str]) -> tuple[set[str] | None, str]:
+def ocr_feed(im: Image.Image, words: list[dict], want: list[str], width: int = FEED_W) -> tuple[set[str] | None, str]:
     """Tokens read from the 320 px tile, or None without an OCR engine. The tile is enlarged ``OCR_ZOOM`` (4x,
     bicubic) before OCR: it adds no detail a viewer would not have, it only brings 3-10 px glyphs to the size the OCR
     model was trained on, so a word that is unreadable in the feed stays unreadable. The text block alone is read first (a busy
@@ -151,8 +152,8 @@ def ocr_feed(im: Image.Image, words: list[dict], want: list[str]) -> tuple[set[s
     if eng is None:
         return None, "none"
     W, H = im.size
-    k = FEED_W / W
-    tile = im.convert("RGB").resize((FEED_W, max(1, round(H * k))), Image.LANCZOS)
+    k = width / W
+    tile = im.convert("RGB").resize((width, max(1, round(H * k))), Image.LANCZOS)
     reads = []
     if words:
         x0 = max(0, int(min(w["box"][0] for w in words) * k) - 4)
@@ -174,6 +175,27 @@ def ocr_feed(im: Image.Image, words: list[dict], want: list[str]) -> tuple[set[s
 
 def _found(word: str, got: set[str]) -> bool:
     return word in got or (len(word) >= 3 and any(word in g for g in got))
+
+
+def perceptual_hash(im: Image.Image | Path) -> tuple[str, str]:
+    """64-bit pHash and its engine; ImageHash when installed, a compatible DCT implementation otherwise."""
+    image = Image.open(im).convert("RGB") if isinstance(im, Path) else im.convert("RGB")
+    try:
+        import imagehash  # noqa: PLC0415
+
+        return str(imagehash.phash(image, hash_size=8)), "imagehash"
+    except ImportError:
+        from scipy.fft import dctn  # noqa: PLC0415
+
+        a = np.asarray(image.convert("L").resize((32, 32), Image.Resampling.LANCZOS), np.float32)
+        low = dctn(a, type=2, norm="ortho")[:8, :8]
+        bits = low > np.median(low[1:])
+        return f"{int(''.join('1' if v else '0' for v in bits.flat), 2):016x}", "scipy-dct"
+
+
+def hash_distance(a: str, b: str) -> int:
+    """Hamming distance between equal-size hexadecimal image hashes."""
+    return (int(a, 16) ^ int(b, 16)).bit_count()
 
 
 # ------------------------------------------------------------------------------------------------- the card
@@ -210,15 +232,17 @@ def scorecard(png: Path, words: list[dict], spec: dict) -> dict:
     lo, hi = (float(v) for v in spec.get("face_range", (0.20, 0.55)))
     max_words = int(spec.get("max_words", 4))
 
-    got, engine = ocr_feed(im, words, want) if want else (set(), "none")
-    if not want:
-        ocr = 1.0
-    elif got is not None:
-        ocr = sum(_found(w, got) for w in want) / len(want)
-    else:  # no OCR engine: glyph height at feed size
-        tall = [(w["box"][3] - w["box"][1]) * FEED_W / W >= MIN_GLYPH_320 for w in words]
-        ocr = sum(tall) / len(want) if tall else 0.0
-        engine = "none (glyph height)"
+    def readability(width: int, min_glyph: float) -> tuple[float, str]:
+        got, engine = ocr_feed(im, words, want, width) if want else (set(), "none")
+        if not want:
+            return 1.0, engine
+        if got is not None:
+            return sum(_found(w, got) for w in want) / len(want), engine
+        tall = [(w["box"][3] - w["box"][1]) * width / W >= min_glyph for w in words]
+        return (sum(tall) / len(want) if tall else 0.0), "none (glyph height)"
+
+    ocr, engine = readability(FEED_W, MIN_GLYPH_320)
+    ocr_168, engine_168 = readability(PHONE_W, MIN_GLYPH_168)
     cons = [c for c in (word_contrast(arr, w) for w in words) if c is not None]
     greys = [c for c in (word_contrast(arr, w, grey=True) for w in words) if c is not None]
     cx, cy = CORNER[0] * W, CORNER[1] * H
@@ -228,7 +252,9 @@ def scorecard(png: Path, words: list[dict], spec: dict) -> dict:
     clut = clutter(im)
     card: dict[str, Any] = {
         "ocr_320": round(ocr, 3),
+        "ocr_168": round(ocr_168, 3),
         "ocr_engine": engine,
+        "ocr_engine_168": engine_168,
         "contrast_min": round(min(cons), 2) if cons else (None if not want else 0.0),
         "words": len(text.split()),
         "face_h": face_h,
@@ -239,11 +265,15 @@ def scorecard(png: Path, words: list[dict], spec: dict) -> dict:
     fails = []
     if card["ocr_320"] < 1:
         fails.append("ocr_320")
+    if card["ocr_168"] < 1:
+        fails.append("ocr_168")
     if want and (card["contrast_min"] or 0.0) < min_c:
         fails.append("contrast_min")
     if card["words"] > max_words:
         fails.append("words")
-    if face_h is not None and not lo <= face_h <= hi:
+    if spec.get("require_face") and face_h is None:
+        fails.append("face_present")
+    elif face_h is not None and not lo <= face_h <= hi:
         fails.append("face_h")
     if not corner_clear:
         fails.append("corner_clear")
@@ -256,5 +286,5 @@ def scorecard(png: Path, words: list[dict], spec: dict) -> dict:
     contrast_term = min(card["contrast_min"] or 0.0, 12.0) / 12.0
     card["pass"] = ok
     card["fails"] = fails
-    card["score"] = round(2.0 * card["ocr_320"] + contrast_term + face_term - 4.0 * clut + (1.0 if ok else 0.0), 3)
+    card["score"] = round(card["ocr_320"] + card["ocr_168"] + contrast_term + face_term - 4.0 * clut + (1.0 if ok else 0.0), 3)
     return plain(card)

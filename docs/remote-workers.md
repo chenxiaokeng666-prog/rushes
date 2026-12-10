@@ -243,8 +243,8 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   probes and wakes a worker at most once, not once per cache key. The command line starts a new process per run, so
   this never goes stale there. A long-lived program that uses Rushes as a library (a service, a notebook) and wants a
   fresh answer after the worker came back or changed calls `rushes.engines.remote.reset_clients()`.
-- **Only stages that asked.** A disabled stage's cache key never contacts the worker, and the thumbnails cut-out uses
-  the worker only when `matte.enabled = true`; with matte off it runs its one still per candidate locally.
+- **Only work that is needed.** A disabled stage's cache key never contacts the worker. The thumbnail cut-out is an
+  independent portrait-matte consumer and may use a configured worker even when the full-video matte stage is off.
 - **Leases and cancellation.** A protocol-3 client gives every job an id and a 20-second lease, renewed every 5
   seconds. Ctrl-C, SIGTERM, a run cancellation, a peer-piece error, or a broken streaming connection sends DELETE and
   trips the same cooperative cancel flag. Cancellation stops that run's heartbeats before DELETE, retries a failed

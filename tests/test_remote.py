@@ -930,7 +930,6 @@ def test_thumbnail_cutout_goes_to_a_worker_that_has_birefnet(worker_factory, ctx
 
     biref = PORTS["matte"].engines()["matte/birefnet"]
     monkeypatch.setattr(biref, "_probe", lambda b: threading.current_thread() is not threading.main_thread())
-    monkeypatch.setattr(T, "_cutout_local_gap", lambda c: "matte/birefnet needs its model: rushes models fetch x")
     rm.reset_clients()
     w = worker_factory(engines=["matte/birefnet"], busy_check=lambda: "")
     monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)

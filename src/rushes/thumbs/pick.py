@@ -18,12 +18,14 @@ With a face track (the ``analyze`` stage):
    (points 13-14 over 78-308), smile the landmarker's mouthSmile blendshapes. The take's median and MAD of EAR and MAR
    come from a sparse sample of ``SAMPLE`` face frames plus the candidates. A candidate with EAR under ``EAR_REJECT``
    x median is rejected (a blink or a squint), the rest are weighted by ``clip(EAR / median, 0, 1)``; MAR above
-   median + 2 MAD (mid-word, mouth wide) is penalised ``MAR_PENALTY``, and below that the mouth term rises as the mouth
-   closes (``MOUTH_SLOPE`` per MAD, between ``MOUTH_MIN`` and ``MOUTH_MAX``: a talker's median mouth is mid-word, so
+   median + 2 robust spreads (mid-word, mouth wide) is rejected, and below that the mouth term rises as the mouth
+   closes (``MOUTH_SLOPE`` per spread, between ``MOUTH_MIN`` and ``MOUTH_MAX``: a talker's median mouth is mid-word, so
    "at rest" is below it); smile adds up to ``SMILE_BONUS``. Each candidate first moves to the best of ``NUDGE_S``
    offsets by this weight (a mouth closes and opens within a word).
-4. Ranked by look x eyes x mouth x smile x pause x sharpness x exposure, spaced ``MIN_GAP_S``; each pick is then
-   refined to the best of the ``REFINE`` source frames on either side by EAR (mouth penalty kept).
+4. Ranked by near-frontal pose x eyes x mouth x smile/surprise x pause x sharpness x exposure x motion clarity. The
+   first pass keeps expressions apart by a normalised landmark/blendshape embedding as well as ``MIN_GAP_S``; only
+   when the take has no three distinct expressions does it fill from the remaining flattering frames. Each pick is
+   then refined to the best of the ``REFINE`` source frames on either side by EAR (mouth penalty kept).
 
 ``measure`` defaults to the MediaPipe Face Landmarker (``rushes models fetch mediapipe-face-landmarker``, the face
 extra); without it, a YuNet fallback (eye openness as the luma contrast of a patch at each eye point, mouth not
@@ -41,6 +43,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from ..util import log
+
 MIN_GAP_S = 2.0
 POSE_FLOOR = 0.06  # pose proxies are 0..1: at least this much spread before a deviation counts
 MIN_LOOK = 0.3
@@ -49,22 +53,27 @@ SAMPLE = 16  # face frames sampled across the take for the EAR / MAR medians
 SCORE_W = 320  # sharpness is measured at this width
 MEASURE_W = 960  # frames are decoded this wide for the landmarker
 EAR_REJECT = 0.75
-MAR_PENALTY = 0.4
-MOUTH_SLOPE = 0.25  # per MAD of mouth opening: a closed mouth gains, an open one loses (a talker's median is mid-word)
+MOUTH_SLOPE = 0.25  # per robust spread: a closed mouth gains, an open one loses (a talker's median is mid-word)
 MOUTH_MIN, MOUTH_MAX = 0.5, 1.5
+MOUTH_SPREAD_FLOOR = 0.005  # landmark noise must not make a nearly constant mouth's MAD hypersensitive
 NUDGE_S = (-0.4, -0.2, 0.0, 0.2, 0.4)  # each candidate also tries these offsets (mouths change within a word)
 SMILE_BONUS = 0.2
+SURPRISE_BONUS = 0.12
 PAUSE_BONUS = 1.25
 GAP_MIN_S = 0.12  # a pause between words at least this long counts
 SENTENCE_TAIL_S = 0.6  # this long after a sentence-ending word counts as a pause
 GAP_SNAP_S = 0.5
 REFINE = 2  # source frames on either side tried when refining a pick
+EXPRESSION_DISTANCE = 0.08  # RMS distance of normalised landmark/blendshape vectors
+YAW_FRONTAL = 0.35
+PITCH_FRONTAL = 0.5
 
 LEFT_EYE = (33, 160, 158, 133, 153, 144)
 RIGHT_EYE = (362, 385, 387, 263, 373, 380)
 LANDMARKER_MODEL = "mediapipe-face-landmarker"
 
 Measure = Callable[[float, np.ndarray], "dict | None"]
+_WARNED: set[str] = set()
 
 
 # ------------------------------------------------------------------------------------------------- frames
@@ -81,13 +90,24 @@ def grab_rgb(src: Path | str, t: float, w: int = MEASURE_W) -> np.ndarray | None
 
 
 def quality(rgb: np.ndarray) -> dict:
-    """Sharpness (Laplacian variance at ``SCORE_W``), exposure (1 = mean luma at mid-grey) and their product ``q``."""
+    """Laplacian sharpness, exposure and directional motion clarity, plus their combined quality ``q``."""
     im = Image.fromarray(rgb).convert("L")
     w, h = im.size
     g = np.asarray(im.resize((SCORE_W, max(3, round(h * SCORE_W / w))), Image.BOX), np.float32)
     lap = g[1:-1, 1:-1] * 4 - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]
+    sharp = float(lap.var())
     expo = max(0.05, 1.0 - abs(float(g.mean()) - 120.0) / 120.0)
-    return {"sharpness": float(lap.var()), "exposure": expo, "q": float(np.log1p(lap.var()) * expo)}
+    gx, gy = float(np.var(np.diff(g, axis=1))), float(np.var(np.diff(g, axis=0)))
+    isotropy = min(gx, gy) / max(1e-6, max(gx, gy))
+    # A blurred frame loses Laplacian energy; a directional smear also loses detail across one axis. Keep the latter a
+    # gentle term because a sharp UI or striped shirt can legitimately be directional.
+    motion_clarity = float(np.clip(np.log1p(sharp) / np.log1p(80.0), 0.15, 1.0) * (0.82 + 0.18 * np.sqrt(isotropy)))
+    return {
+        "sharpness": sharp,
+        "exposure": expo,
+        "motion_clarity": motion_clarity,
+        "q": float(np.log1p(sharp) * expo * motion_clarity),
+    }
 
 
 def frame_scores(src: Path | str, times: list[float], w: int = SCORE_W) -> dict[float, dict]:
@@ -108,14 +128,21 @@ def ear6(p: np.ndarray, idx: tuple[int, ...]) -> float:
 
 
 def expression(points: np.ndarray, blend: dict[str, float] | None = None) -> dict:
-    """EAR (smaller eye), MAR and smile from 478 Face Landmarker points (pixels)."""
+    """EAR, MAR, smile/surprise and a scale-free expression embedding from Face Landmarker points."""
     ear = min(ear6(points, LEFT_EYE), ear6(points, RIGHT_EYE))
     width = float(np.linalg.norm(points[78] - points[308]))
     mar = float(np.linalg.norm(points[13] - points[14])) / width if width > 1e-6 else 0.0
-    smile = None
+    smile = surprise = None
     if blend:
         smile = (blend.get("mouthSmileLeft", 0.0) + blend.get("mouthSmileRight", 0.0)) / 2
-    return {"ear": ear, "mar": mar, "smile": smile}
+        eye_wide = (blend.get("eyeWideLeft", 0.0) + blend.get("eyeWideRight", 0.0)) / 2
+        surprise = (eye_wide + blend.get("browInnerUp", 0.0) + blend.get("jawOpen", 0.0)) / 3
+    centre = (points[33] + points[263]) / 2
+    scale = max(1e-6, float(np.linalg.norm(points[33] - points[263])))
+    idx = (10, 33, 133, 159, 145, 263, 362, 386, 374, 61, 291, 78, 308, 13, 14, 152)
+    embedding = ((points[list(idx)] - centre) / scale).reshape(-1).astype(float).tolist()
+    embedding += [float(smile or 0.0), float(surprise or 0.0)]
+    return {"ear": ear, "mar": mar, "smile": smile, "surprise": surprise, "embedding": embedding}
 
 
 def _landmarker_measure() -> Measure | None:
@@ -180,7 +207,24 @@ def _yunet_measure() -> Measure | None:
 
 def default_measure() -> Measure | None:
     """The MediaPipe Face Landmarker measure, else the YuNet-points fallback, else None."""
-    return _landmarker_measure() or _yunet_measure()
+    landmarker = _landmarker_measure()
+    if landmarker is not None:
+        return landmarker
+    yunet = _yunet_measure()
+    key = "landmarker" if yunet is not None else "expression"
+    if key not in _WARNED:
+        if yunet is not None:
+            log(
+                "WARNING: thumbnails: MediaPipe Face Landmarker/model unavailable; eye openness uses YuNet and "
+                "smile/surprise/expression-distance scoring is reduced (install rushes[face] and fetch mediapipe-face-landmarker)"
+            )
+        else:
+            log(
+                "WARNING: thumbnails: no optional face landmark engine is available; using analyzed pose plus sharpness/exposure "
+                "only (install rushes[face] and fetch mediapipe-face-landmarker)"
+            )
+        _WARNED.add(key)
+    return yunet
 
 
 def _stats(v: list[float]) -> tuple[float, float] | None:
@@ -236,7 +280,7 @@ def _spread(v: np.ndarray) -> float:
 
 
 def look_scores(faces: list[dict]) -> list[float]:
-    """Eye contact per face sample relative to the take's median pose (1 = the usual pose)."""
+    """Eye contact combining the take's usual lens pose with an absolute near-frontal preference."""
     yaws = np.array([s["yaw"] for s in faces if s.get("yaw") is not None], float)
     pitches = np.array([s["pitch"] for s in faces if s.get("pitch") is not None], float)
     my, sy = (float(np.median(yaws)), _spread(yaws)) if len(yaws) else (0.0, 1.0)
@@ -245,7 +289,11 @@ def look_scores(faces: list[dict]) -> list[float]:
     for s in faces:
         dy = 0.0 if s.get("yaw") is None else (s["yaw"] - my) / sy
         dp = 0.0 if s.get("pitch") is None else (s["pitch"] - mp_) / sp
-        out.append(float(np.exp(-(dy * dy + dp * dp) / 2)))
+        relative = float(np.exp(-(dy * dy + dp * dp) / 2))
+        ay = 0.0 if s.get("yaw") is None else float(s["yaw"]) / YAW_FRONTAL
+        ap = 0.0 if s.get("pitch") is None else float(s["pitch"]) / PITCH_FRONTAL
+        frontal = float(np.exp(-(ay * ay + ap * ap) / 2))
+        out.append(float(np.sqrt(relative * frontal)))
     return out
 
 
@@ -280,13 +328,30 @@ def expression_weight(m: dict | None, ear: tuple | None, mar: tuple | None) -> f
             return 0.0
         w *= float(np.clip(r, 0.0, 1.0))
     if mar and m.get("mar") is not None:
-        rel = (m["mar"] - mar[0]) / mar[1]  # 0 = this speaker's usual mouth, negative = more closed
+        spread = max(mar[1], MOUTH_SPREAD_FLOOR, 0.05 * mar[0])
+        rel = (m["mar"] - mar[0]) / spread  # 0 = this speaker's usual mouth, negative = more closed
         w *= float(np.clip(1.0 - MOUTH_SLOPE * rel, MOUTH_MIN, MOUTH_MAX))
         if rel > 2:
-            w *= MAR_PENALTY
+            return 0.0  # hard reject: a thumbnail never keeps a clearly mid-word mouth merely for diversity
     if m.get("smile") is not None:
         w *= 1.0 + SMILE_BONUS * float(np.clip(m["smile"], 0.0, 1.0))
+    if m.get("surprise") is not None:
+        w *= 1.0 + SURPRISE_BONUS * float(np.clip(m["surprise"], 0.0, 1.0))
     return w
+
+
+def expression_distance(a: dict | None, b: dict | None) -> float | None:
+    """RMS landmark/blendshape distance, or a compact metric-vector fallback."""
+    if not a or not b:
+        return None
+    if a.get("embedding") is not None and b.get("embedding") is not None:
+        x, y = np.asarray(a["embedding"], float), np.asarray(b["embedding"], float)
+        if x.shape == y.shape and x.size:
+            return float(np.sqrt(np.mean((x - y) ** 2)))
+    pairs = [
+        (float(a[k]), float(b[k])) for k in ("ear", "mar", "smile", "surprise") if a.get(k) is not None and b.get(k) is not None
+    ]
+    return float(np.sqrt(np.mean([(x - y) ** 2 for x, y in pairs]))) if pairs else None
 
 
 def pick_frames(
@@ -379,9 +444,26 @@ def _pick_faces(faces: list[dict], rush: Path, n: int, off: float, words: list[d
         if w <= 0:
             continue
         pause = PAUSE_BONUS if pause_at(t, words) else 1.0
-        ranked.append((lk * w * pause * quality(rgb)["q"], t))
+        ranked.append((lk * w * pause * quality(rgb)["q"], t, m_at(t)))
     ranked.sort(key=lambda x: -x[0])
-    picks = _spaced([t for _, t in ranked], n, MIN_GAP_S)
+    # First keep both time and expression apart. A second pass fills from the remaining flattering frames when the
+    # speaker simply did not make enough different expressions; absence of landmarks never costs a candidate.
+    picks: list[float] = []
+    picked_m: list[dict | None] = []
+    for _score, t, m in ranked:
+        distances = [expression_distance(m, old) for old in picked_m]
+        if all(abs(t - old) >= MIN_GAP_S for old in picks) and all(d is None or d >= EXPRESSION_DISTANCE for d in distances):
+            picks.append(t)
+            picked_m.append(m)
+        if len(picks) == n:
+            break
+    if len(picks) < n:
+        for _score, t, m in ranked:
+            if t not in picks and all(abs(t - old) >= MIN_GAP_S for old in picks):
+                picks.append(t)
+                picked_m.append(m)
+            if len(picks) == n:
+                break
     if meas and ear:
         dt = 1.0 / _src_fps(str(rush))
         refined = []

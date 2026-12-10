@@ -1,8 +1,9 @@
 {
   "name": "thumbnail/text-behind",
   "kind": "thumbnail",
+  "concept": "reaction-stat",
   "licence": "Apache-2.0",
-  "description": "A large headline across the top with the speaker's head in front of it (text behind the subject).",
+  "description": "A distinct reaction close-up with one transcript-backed number or statistic tucked behind the shoulder.",
   "params": {
     "headline": {
       "type": "string",

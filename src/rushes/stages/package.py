@@ -28,7 +28,8 @@ from .captions import output_words
 DOCTRINE = (
     "Write packaging for a video from its transcript. Titles: 5 variants (curiosity, result, search with the keyword "
     "early, contrarian, plain), 40-70 characters, true to the content, no clickbait words, no dates, no question-mark "
-    "ending. Thumbnail text: 4 options of 1-4 words that complement (never repeat) a title. Description lead: 2 short "
+    "ending. Thumbnail text: 4 options of 2-4 words that complement (never repeat) a title, each from a different "
+    "angle: curiosity, key detail, reaction, and a transcript-backed number when one exists. Description lead: 2 short "
     "plain sentences. Tags: up to 8. Never claim anything the transcript does not say."
 )
 
@@ -76,13 +77,47 @@ def fallback_title(ctx: Ctx, topic: str, sentences: list[str] | None = None, top
 
 
 def rules_thumb_text(sentences: list[str], max_words: int, title: str = "") -> list[str]:
-    """A short transcript phrase for the thumbnail (2 to ``max_words`` words) that shares no word with the title (it
-    complements the title, never repeats it), or none."""
-    if max_words < 1:
+    """Up to four distinct complementary transcript phrases, then conservative deterministic angle fallbacks."""
+    if max_words < 2:
         return []
     avoid = {w.lower() for w in tokens(title)}
-    p = pick_phrase(sentences, min_words=min(2, max_words), max_words=max_words, max_chars=40, avoid=avoid)
-    return [sentence_case(p.text)] if p else []
+    out = []
+    for _ in range(4):
+        p = pick_phrase(sentences, min_words=2, max_words=max_words, max_chars=40, avoid=avoid)
+        if p is None:
+            break
+        out.append(sentence_case(p.text))
+        avoid |= {w.lower() for w in tokens(p.text)}
+    # These describe the thumbnail's viewing angle, not an invented fact. They are used only when the transcript has
+    # too few independent short phrases, and title overlap is still forbidden.
+    for text in ("Look closer", "The key detail", "What changed", "The real result", "Before you start"):
+        if len(out) >= 4:
+            break
+        words = {w.lower() for w in tokens(text)}
+        if words & avoid or len(words) > max_words:
+            continue
+        out.append(text)
+        avoid |= words
+    return out
+
+
+def score_thumb_text(text: str, title: str, max_words: int) -> tuple[float, list[str]]:
+    """Craft-guide score: 2-4 words, complementary, immediate, concrete, and free of clickbait punctuation."""
+    clean = " ".join(str(text).split())
+    ws = tokens(clean)
+    issues = proposal_problems(clean, "thumb", max_words=max_words, max_chars=40)
+    if len(ws) < 2:
+        issues.append("fewer than two words")
+    title_words = set(norm_words(title)) - {"a", "the", "i", "my", "to", "of"}
+    overlap = set(norm_words(clean)) & title_words
+    if overlap:
+        issues.append(f"repeats title words: {', '.join(sorted(overlap))}")
+    if re.search(r"[!?]{2,}|\.{3,}|\b(ultimate|insane|shocking|unbelievable)\b", clean, re.I):
+        issues.append("clickbait pattern")
+    score = 1.0 - 0.2 * abs(len(ws) - 3)
+    score += 0.15 if re.search(r"\d|%|\$", clean) else 0.0
+    score += 0.1 if any(w.lower() in {"hidden", "before", "inside", "actually", "real", "changed", "detail"} for w in ws) else 0.0
+    return (0.0 if issues else round(score, 3)), list(dict.fromkeys(issues))
 
 
 def _key_values(ctx: Ctx, values: dict) -> dict:
@@ -193,20 +228,30 @@ def package(ctx: Ctx) -> None:
     hard = []
     for s in (title, desc, " ".join(tags)):
         hard += lint_text(s, ctx.p("lint.banned") or [])[0]
-    thumb = [
-        " ".join(t.split())
-        for t in copy.get("thumb_text", [])
-        if not proposal_problems(t, "thumb", max_words=max_words, max_chars=40)
-        and not set(norm_words(t)) & (set(norm_words(title)) - {"a", "the", "i", "my", "to", "of"})
-    ]
+    scored_thumb = []
+    for t in copy.get("thumb_text", []):
+        clean = " ".join(t.split())
+        score, problems = score_thumb_text(clean, title, max_words)
+        if score and clean.lower() not in {x["text"].lower() for x in scored_thumb}:
+            scored_thumb.append({"text": clean, "score": score, "problems": problems, "source": tier["tier"]})
+    scored_thumb.sort(key=lambda x: -x["score"])
+    thumb = [x["text"] for x in scored_thumb]
     thumb_tier, thumb_why = tier["tier"], "model thumbnail text passed validation"
+    rules = rules_thumb_text(sents, max_words, title)
+    for text in rules:
+        if len(thumb) >= 4:
+            break
+        if text.lower() not in {x.lower() for x in thumb}:
+            score, problems = score_thumb_text(text, title, max_words)
+            if score:
+                thumb.append(text)
+                scored_thumb.append({"text": text, "score": score, "problems": problems, "source": "rules"})
     if not thumb:
-        if title_tier != "neutral" and 0 < len(tokens(title)) <= max_words:
-            thumb, thumb_tier, thumb_why = [title], "title", f"no model text; the title fits in {max_words} words"
-        else:
-            thumb = rules_thumb_text(sents, max_words, title)
-            thumb_tier = "rules" if thumb else "none"
-            thumb_why = "transcript phrase" if thumb else "no model text and no short transcript phrase"
+        thumb_tier, thumb_why = "none", "no model text and no complementary 2-4 word rules option"
+    elif not copy.get("thumb_text") or not scored_thumb[0].get("source") == tier["tier"]:
+        thumb_tier, thumb_why = "rules", "complementary transcript and deterministic angle phrases"
+    elif len(thumb) > len([x for x in scored_thumb if x["source"] == tier["tier"]]):
+        thumb_why = "model thumbnail text plus deterministic options for distinct concepts"
     write_artifact(ctx.w("thumb_text.json"), "thumb_text", thumb)
     write_artifact(
         ctx.w("copy.json"),
@@ -216,6 +261,7 @@ def package(ctx: Ctx) -> None:
             "text_tier": tier,
             "title_source": {"tier": title_tier, "why": title_why, "title": title},
             "thumb_source": {"tier": thumb_tier, "why": thumb_why, "text": thumb},
+            "thumb_scores": scored_thumb,
         },
     )
     ctx.events.decided(
