@@ -62,7 +62,9 @@ All of it is `rushes.layout.solve`: pure, deterministic, no model.
    (or one would need a longer screen stretch), however strong the cues elsewhere. Face time is exact up to 4000
    frames; on longer videos it is counted in buckets of a few frames and every pick is checked on its exact frames.
    With `close_beat`, the best allowed unit of the last `outro_share` is pinned first, so the close always has a
-   beat. Ties: the smaller face total, then fewer switches, then the earlier start.
+   beat. With `hook_s` above 0 and the face allowed on the first kept sentence (`first_beat_s = 0`, a face in the
+   camera), that sentence is pinned as well: the face opens the video, ahead of every other rule; the beat holds the
+   first sentence alone when the next one would pass `max_s`. Ties: the smaller face total, then fewer switches, then the earlier start.
 5. **Reasons.** Each beat's reason is its strongest cue ("face for the hook", "face for an opinion: 'I think ...'",
    "face to close the section before 'Setup'", "face for the close"), else the screen stretch it breaks ("face after
    64 s of screen"), else "face to keep the presenter in view (layout.share)".

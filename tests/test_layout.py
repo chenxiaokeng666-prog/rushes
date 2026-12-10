@@ -284,7 +284,8 @@ def test_in_band_before_strong_cues():
     """The band comes first: a strong 18 s opener that alone overshoots 10 % +/- 3 % loses to a legal in-band plan."""
     sents = [("Welcome to the show, I think this matters.", 18.0), *filler(20, 5.35)]
     words, sentences, pieces, runtime = take(sents)
-    cfg = {"share": 0.10, "first_beat_s": 0.0, "max_s": 20.0, "close_beat": False, "max_screen_s": 600.0}
+    # hook_s 0: no hard hook beat (with one, the face opens the video whatever the band says)
+    cfg = {"share": 0.10, "first_beat_s": 0.0, "max_s": 20.0, "close_beat": False, "max_screen_s": 600.0, "hook_s": 0.0}
     res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
     assert abs(res.share - 0.10) <= 0.03 + 1e-9, res.share
 
@@ -346,3 +347,23 @@ def test_a_third_spreads_over_the_runtime(n, seed):
     mid = [a for a in face if runtime / 3 <= (a[0] + a[1]) / 2 <= 2 * runtime / 3]
     assert len(mid) >= 1, face
     assert max(gaps) <= 3 * min(gaps) + 12.0, gaps  # roughly even, not piled at the ends
+
+
+def test_the_face_opens_the_video():
+    """The proof take's shape: a 12.3 s opener, a no-face cutaway in the middle forcing a long screen stretch. The hook
+    beat is held on the first sentence (alone: with the next one it would pass max_s) instead of moving to shorten
+    the stretch."""
+    durs = [12.28, 2.64, 6.77, 15.08, 20.99, 18.45, 5.37, 2.70, 0.93, 8.61, 7.14, 4.54, 3.20]
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+    t3, t6 = sum(durs[:3]), sum(durs[:6])
+    cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "target_gap_s": 20.0, "max_screen_s": 40.0}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=[(t3, t6, "no face in the camera")])
+    first = res.appearances[0]
+    assert first["out0"] == 0.0, (first["out0"], first["out1"])
+    # max_s too short for the first two sentences: the beat ends on the first one, it does not move
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "max_s": 14.0}, blocked=[(t3, t6, "no face in the camera")])
+    first = res.appearances[0]
+    assert first["out0"] == 0.0 and first["f1"] == res.units[0].f1, (first["out0"], first["out1"])
+    # no hook beat when the face may not open the video
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "hook_s": 0.0}, blocked=[(0.0, 12.0, "x")])
+    assert all(a["out0"] > 1.0 for a in res.appearances)

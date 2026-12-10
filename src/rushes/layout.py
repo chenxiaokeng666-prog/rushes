@@ -30,7 +30,9 @@ profile sets its own (``share``, ``first_beat_s``).
    whole-sentence plan lands in the band without a longer screen stretch, the result does, however strong the cues
    elsewhere. Within a plan, ties go to fewer segments (``SWITCH``), then the earliest segment start. With
    ``close_beat``, the best allowed unit of the last ``outro_share`` is pinned first, so the close always has a beat.
-   ``face`` mode shows every allowed unit, ``screen`` none.
+   ``face`` mode shows every allowed unit, ``screen`` none. With ``hook_s`` above 0 and the face allowed on the first
+   kept sentence (``first_beat_s`` 0, a face in the camera), that sentence is pinned too: the face opens the video,
+   whatever the screen stretches after it (the beat holds the first sentence alone when the next would pass ``max_s``).
 4. **Vetoes** (edits.json ``layout`` ``{t, hide}``) come off after the solve, so every other appearance keeps its
    place and id; **pins** (``{t0, t1, layout}`` in take time) enter it: ``face`` units must show the face, ``screen``
    units must not.
@@ -369,9 +371,15 @@ def solve(
         # the close always gets a beat: the best allowed unit of the last outro_share (ties: the last one)
         best = max(tail, key=lambda u: (u.value, u.f0))
         best.pinned = True
+    hook = units[0]
+    if c["mode"] == "auto" and c["hook_s"] > 0 and hook.forbidden is None and hook.out0 < c["hook_s"]:
+        # the face opens the video: the first kept sentence is a hard beat (alone when the next one would pass max_s)
+        hook.pinned = True
     if c["mode"] == "auto" and any(u.pinned for u in units) and _search(units, fps, c, total) is None:
-        for u in units:  # pins no plan can hold (a pinned run longer than max_s, or too close together): dropped
-            u.pinned = False
+        for u in units[1:]:  # pins no plan can hold (a pinned run longer than max_s, or too close together): dropped,
+            u.pinned = False  # the hook last
+        if hook.pinned and _search(units, fps, c, total) is None:
+            hook.pinned = False
         res.notes.append("the pinned beats cannot all be held within layout.min_s / max_s / min_screen_s: pins ignored")
     if c["mode"] == "screen":
         segs = [(0, len(units), "screen")]
