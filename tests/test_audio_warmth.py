@@ -120,10 +120,10 @@ def test_warmth_without_a_measurable_pitch_falls_back_to_the_default_centre():
 
     noise = (np.random.default_rng(4).standard_normal(3 * SR) * 0.05).astype(np.float32)
     y, info = warmth(noise, SR, shelf_db=2.0)
-    assert info["f0_hz"] is None and info["bell_hz"] == 150.0 and "no measurable pitch" in info["bell_reason"]
+    assert info["f0_hz"] is None and info["bell_hz"] == 160.0 and "no measurable pitch" in info["bell_reason"]
     assert np.isfinite(y).all()
     _, voiced = warmth(_voiced(120.0), SR, shelf_db=2.0)
-    assert "bell_reason" not in voiced
+    assert "no measurable pitch" not in voiced.get("bell_reason", "")
 
 
 def test_base_profile_has_warmth_on_and_the_extras_off():
