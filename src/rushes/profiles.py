@@ -376,7 +376,7 @@ def validate(prof: Profile) -> list[str]:
     return errs
 
 
-# matte engines whose alpha is made at low resolution (soft, wide edges): the bokeh warning and matte.refine = "auto".
+# matte engines whose alpha is made at low resolution (soft, wide edges): the bokeh warning, and what matte.refine = "auto" refines (experimental, off by default).
 # Kept here, not in engines.matte, so the profile module (in every stage key) does not pull the matte code in.
 COARSE_MATTES = ("matte/mediapipe",)
 

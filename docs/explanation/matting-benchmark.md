@@ -99,8 +99,8 @@ cost on CPU.
 
 Background blur over `matte/mediapipe` failed `bokeh_band_range` on the full 1568-frame clip in the v0.2 release run
 (5.2e-3 of the soft band out of range against the 1e-4 limit; BiRefNet portrait passed at 9.1e-5). The gate is not
-loosened for coarse mattes; instead the matte stage refines a coarse engine's alpha (`matte.refine = "auto"`,
-[stages/matte.md](../stages/matte.md)). The method was chosen by measurement: the real bokeh code
+loosened for coarse mattes. This section records an attempt to refine a coarse engine's alpha before the blur
+(`matte.refine`, [stages/matte.md](../stages/matte.md)) and why it ships **experimental and off by default**. The method was chosen by measurement: the real bokeh code
 (`stages.bokeh._bokeh_piece`, flat depth, strength 0.8, plate from the window) on 30-frame CPU windows of the same
 clip, over the v0.2 runs' own alphas (MediaPipe from the CPU run, BiRefNet portrait from the GPU run; no model re-run).
 
@@ -127,17 +127,39 @@ Check, eight windows (frames 100, 300, 520, 760, 1000, 1200, 1450, 1530; 240 fra
 | alpha | 100 | 300 | 520 | 760 | 1000 | 1200 | 1450 | 1530 | all 240 frames | band px |
 |---|---|---|---|---|---|---|---|---|---|---|
 | MediaPipe raw | 5.3e-03 | 5.3e-03 | 1.1e-02 | 1.3e-02 | 2.7e-03 | 3.4e-03 | 6.5e-03 | 1.8e-03 | **6.7e-03** | 23.2 M |
-| MediaPipe + `matte.refine = "colour"` | 0 | 1.4e-06 | 8.2e-05 | 1.2e-05 | 2.0e-05 | 1.8e-04 | 2.5e-04 | 0 | **7.5e-05** | 13.8 M |
+| first refinement (local statistics + stray blobs) | 0 | 1.4e-06 | 8.2e-05 | 1.2e-05 | 2.0e-05 | 1.8e-04 | 2.5e-04 | 0 | **7.5e-05** | 13.8 M |
 | BiRefNet portrait (v0.2 GPU run alphas) | 6.0e-06 | 8.9e-05 | 9.1e-05 | 0 | 1.2e-04 | 3.1e-05 | 4.4e-04 | 7.9e-05 | **1.2e-04** | 14.0 M |
 
-Halo, halo p90, plate flicker and subject gates pass on every window for all three. The refined band is about 40 %
-narrower than the raw one and about as wide as BiRefNet's. Matte stability (pixels crossing 0.5 per frame, every pair)
-averages 0.0042 refined against 0.0037 raw on the five windows measured for both, well inside the 0.010 gate.
-TIMING
+**The first refinement gamed the metric.** Its number beat BiRefNet's, but the picture got worse than the raw matte:
+the crown of the head was cut off in blocky rectangles with a ghost patch above it, the hand and globe had hard
+stair-stepped edges and a seam, and the shoulder had jagged notches. Hard per-tile colour estimates had pushed every
+band pixel to 0 or 1, which empties the soft band the metric counts instead of placing the edge right.
 
-Not yet measured: the full clip end to end with the refined matte (a CPU full-length run, about half an hour of bokeh);
-two of the eight windows are above 1e-4 on their own (as BiRefNet's 1450 window is), so the margin on the whole clip
-is thin, like BiRefNet's. `rushes run` keeps warning about bokeh over `matte/mediapipe` for that reason.
+The second version (`picture.refine`, `matte-refine/2`) removes the tiles (smooth two-scale normalised-convolution
+colour models), never lowers alpha where the coarse matte is above 0.9, never moves a pixel across 0.5, and finishes
+with an edge-aware guided filter on the change. Two harm checks compare it with the coarse matte on every refined
+piece and gate in qa: `matte_refine_area` (subject lost inside the person box, limit 1 %) and `matte_refine_blocks`
+(tile-border gradient energy against inside, limit 1.5 over the coarse matte's own); both fail on synthetic blocky and
+cropped mattes in the tests, and both passed on the clip (area loss 0, blockiness 1.03 to 1.08). With the clamps in
+place the metric gain is gone:
 
-Footage: NASA Goddard Space Flight Center / Scientific Visualization Studio (public domain). NASA does not endorse
-Rushes.
+| alpha | 100 | 300 | 520 | 760 | these four windows |
+|---|---|---|---|---|---|
+| MediaPipe raw | 5.3e-03 | 5.3e-03 | 1.1e-02 | 1.3e-02 | 8.9e-03 |
+| second refinement (clamped, guided finish) | 5.3e-03 | 2.8e-03 | 1.6e-02 | 1.5e-02 | **1.1e-02** |
+
+(The other four windows were not finished; with the first four already worse than raw they would not change the
+outcome.) Looking at the alpha and the blur at frame 760 (`previews/18-coarse-matte-refine.jpg`, MediaPipe raw,
+refined, BiRefNet, with 4x crops of the head, shoulder and hand), the second version is still not better than the raw
+matte: a vertical seam at the side of the crown, slivers along the shoulder, a hole carved into the globe beside the
+hand and stair-stepped wrist edges. Where the subject's and the background's colours overlap, a colour model cannot
+place the edge, and nothing in a single frame tells it which side is right.
+
+Time on CPU (same process, 30-frame windows, box under load): MediaPipe matte 0.28 to 0.43 s a frame, the second
+refinement 0.38 to 1.0 s a frame, 1.9 to 3.3 times the matte, over the 2x budget.
+
+**Outcome.** `matte.refine` stays in the code as an experiment, off by default (`off`; `auto` and `colour` are opt-in),
+with the harm checks gating whenever it runs. Blur over the MediaPipe matte is still not release quality on this clip,
+and `rushes profile validate` / `rushes run` warn about it; for a blurred master that must pass qa, use BiRefNet on a
+GPU or a remote worker. A fix that would work needs more than one frame's colours (a better coarse model, temporal
+evidence or a trimap from a sharper detector), not a pixel rule tuned to the gate.

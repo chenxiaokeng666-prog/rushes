@@ -50,12 +50,12 @@ rushes run ./my-take --profile my-show
 
 Blur over the MediaPipe matte is the riskier choice for qa: its alpha is made at 640 px and its soft edge is wide, so
 the blur composite can leave out-of-range pixels in the band (`bokeh_band_range`). `rushes profile validate` and
-`rushes run` warn when a profile turns bokeh on over `matte/mediapipe`. Two things help:
+`rushes run` warn when a profile turns bokeh on over `matte/mediapipe`.
 
-- `matte.refine = "auto"` (the default) re-estimates MediaPipe's soft edge from the frame's colours before bokeh
-  uses it ([stages/matte.md](../stages/matte.md)). On eight 30-frame windows of the 1080p benchmark interview it took
-  `bokeh_band_range` from 6.8e-3 to 7.5e-5 (limit 1e-4; BiRefNet portrait measured 1.2e-4 on the same windows) for
-  about 0.2 s a frame on CPU. It cannot fix a person whose colours match the wall behind them.
+- `matte.refine` (experimental, off by default) re-estimates MediaPipe's soft edge from the frame's colours. On the
+  benchmark interview it does not look better than the raw matte (seams at the crown, holes beside the hands) and does
+  not pass the gate either, so leave it off; [explanation/matting-benchmark.md](../explanation/matting-benchmark.md)
+  has the numbers.
 - For a blurred master that must pass qa on any footage, BiRefNet on a GPU or a remote worker is still the safe
   choice.
 
