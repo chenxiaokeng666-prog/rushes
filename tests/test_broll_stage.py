@@ -223,3 +223,35 @@ def test_broll_off_keeps_every_key_and_writes_no_overlay(tmp_path):
     assert broll_input(ctx) == []  # moves, bokeh, camoverlay and render key on broll.json only when it places a span
     for name in ("moves", "bokeh", "camoverlay", "render"):
         assert ctx.w("broll.json") not in st[name].input_paths(ctx)
+
+
+@ffmpeg_only
+def test_camoverlay_draws_the_aroll_in_its_card_over_a_screen_cam_span(tmp_path, monkeypatch):
+    from rushes.artifacts import read_artifact
+
+    monkeypatch.setenv("RUSHES_VALIDATE_ARTIFACTS", "1")
+    take = _take(tmp_path, layout="screen+cam", extra="")
+    out = _run(tmp_path, take, "camoverlay.enabled=true", "camoverlay.style=rounded")
+    sp = read_artifact(out / "work" / "broll.json", "broll")["spans"][0]
+    co = read_artifact(out / "work" / "camoverlay.json", "camoverlay")
+    assert co["source"] == "broll" and len(co["overlays"]) == 1
+    ov = co["overlays"][0]
+    assert ov["broll"] == sp["id"] and ov["frames"] == sp["f1"] - sp["f0"]
+    ovs = read_artifact(out / "work" / "overlays" / "camoverlay.json", "overlays")["overlays"]
+    assert ovs[0]["z"] > read_artifact(out / "work" / "overlays" / "broll.json", "overlays")["overlays"][0]["z"]
+    fr = _frames(out / "out" / "master.mp4")
+    mid = (sp["f0"] + sp["f1"]) // 2
+    x, y, w, h = ov["box_px"][0] + ov["overlay_px"][0], ov["box_px"][1] + ov["overlay_px"][1], *ov["overlay_px"][2:]
+    card = fr[mid, y + h // 4 : y + 3 * h // 4, x + w // 4 : x + 3 * w // 4].reshape(-1, 3).mean(0)
+    assert card[2] > 200 and card[0] < 50, card  # the blue A-roll inside the card
+    assert _is("red", fr[mid][:, : W_ // 2]) or fr[mid, 10:60, 10:100].reshape(-1, 3).mean(0)[0] > 200  # the B-roll round it
+    assert _is("blue", fr[sp["f0"] - 1]) and _is("blue", fr[sp["f1"]])  # no card outside the span (full-frame A-roll)
+
+
+@ffmpeg_only
+def test_layout_screen_draws_no_card(tmp_path):
+    from rushes.artifacts import read_artifact
+
+    out = _run(tmp_path, _take(tmp_path, layout="screen"), "camoverlay.enabled=true")
+    co = read_artifact(out / "work" / "camoverlay.json", "camoverlay")
+    assert co["overlays"] == [] and "camera rush" in co["reason"]

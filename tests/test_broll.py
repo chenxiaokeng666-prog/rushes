@@ -171,3 +171,30 @@ def test_span_invariants(cuts, hits, min_s, extra, gap, per_min):
             assert sum(0 <= sp["f0"] - q["f0"] < 60 * FPS for q in p.spans[: k + 1]) <= per_min
         prev = sp
     assert len({sp["id"] for sp in p.spans}) == len(p.spans)
+
+
+def test_bokeh_skips_only_pieces_hidden_by_the_opaque_part_of_a_span():
+    from rushes.stages.bokeh import _hidden_by_broll
+
+    spans = [{"id": "broll:x", "f0": 100, "f1": 400, "fade": 0.4}]  # 12 fade frames at 30 fps each side
+    assert _hidden_by_broll(spans, 112, 388, 30.0) == "broll:x"
+    assert _hidden_by_broll(spans, 105, 300, 30.0) is None  # shows through the crossfade in
+    assert _hidden_by_broll(spans, 300, 395, 30.0) is None  # and the crossfade out
+    assert _hidden_by_broll([], 0, 10, 30.0) is None
+
+
+def test_moves_planner_places_no_move_under_a_broll_span():
+    from rushes.picture import moves as M
+
+    pieces = [{"src0": 0.0, "src1": 12.0, "out0": 0.0, "out1": 12.0, "f0": 0, "f1": 360, "rush": "main", "sids": [0]},
+              {"src0": 13.0, "src1": 25.0, "out0": 12.0, "out1": 24.0, "f0": 360, "f1": 720, "rush": "main", "sids": [1]}]  # fmt: skip
+    words = [{"w": f"w{k}", "t0": k * 0.5, "t1": k * 0.5 + 0.4, "i": k} for k in range(50)]
+    faces = [{"t": t / 2, "box": [0.4, 0.2, 0.2, 0.3], "frontal": True} for t in range(50)]
+    cfg = {"style": "subtle", "max_per_min": 0.0, "max_upscale": 0.0, "over_headroom": "cap", "headroom": 2.0, "vetoes": []}
+    base = M.plan(pieces, words, faces, 30.0, cfg)
+    assert base.moves, "the fixture should place at least one move"
+    m = base.moves[0]
+    under = M.plan(pieces, words, faces, 30.0, cfg | {"covered": [[m["f0"], m["f1"], "broll:abc"]]})
+    assert m["id"] not in {x["id"] for x in under.moves}
+    assert {x["id"] for x in under.moves} == {x["id"] for x in base.moves} - {m["id"]}
+    assert any("under a B-roll span (broll:abc)" in c["reason"] for c in under.considered)
