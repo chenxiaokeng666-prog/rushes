@@ -11,11 +11,15 @@ import http.client
 import importlib
 import ipaddress
 import json
+import queue
 import re
 import socket
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from typing import Any, cast
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from PIL import Image
@@ -29,6 +33,11 @@ CARD_BOX = (0.06, 0.22, 0.88, 0.70)
 VETO_TOL = 0.0015
 URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 MAX_REDIRECTS = 5
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+MAX_CARD_BYTES = 15 * 1024 * 1024
+MAX_REQUEST_SECONDS = 10.0
+MAX_CARD_SECONDS = 30.0
+_READ_CHUNK_BYTES = 64 * 1024
 _NON_PUBLIC_NAMES = ("localhost", ".localhost", ".local", ".internal", ".home", ".lan")
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _HOP_HEADERS = {
@@ -134,13 +143,47 @@ def _normalize_request_url(raw: str) -> tuple[str, str, int]:
     except UnicodeError:
         raise ValueError("invalid credential-free HTTP(S) URL") from None
     port = port or (443 if scheme == "https" else 80)
+    if port not in (80, 443):
+        raise ValueError("HTTP(S) URL uses a disallowed port")
     netloc = f"[{host}]" if ":" in host else host
     if port != (443 if scheme == "https" else 80):
         netloc += f":{port}"
     return urlunsplit((scheme, netloc, parsed.path or "/", parsed.query, "")), host, port
 
 
-def _resolve_public_target(raw: str, *, resolver=socket.getaddrinfo) -> _ResolvedTarget:  # noqa: ANN001
+def _resolve_with_deadline(resolver, host: str, port: int, deadline: float | None, clock):  # noqa: ANN001
+    if deadline is None or clock is not time.monotonic:
+        answers = resolver(host, port, type=socket.SOCK_STREAM)
+        if deadline is not None:
+            _remaining_seconds(deadline, clock)
+        return answers
+
+    result = queue.Queue(maxsize=1)
+
+    def resolve() -> None:
+        try:
+            result.put((True, resolver(host, port, type=socket.SOCK_STREAM)))
+        except BaseException as error:  # DNS backends can surface platform-specific exception classes.
+            result.put((False, error))
+
+    worker = threading.Thread(target=resolve, name="rushes-card-dns", daemon=True)
+    worker.start()
+    try:
+        succeeded, value = result.get(timeout=_remaining_seconds(deadline, clock))
+    except queue.Empty:
+        raise TimeoutError("request wall-clock deadline exceeded during host resolution") from None
+    if not succeeded:
+        raise value
+    return value
+
+
+def _resolve_public_target(
+    raw: str,
+    *,
+    resolver=socket.getaddrinfo,
+    deadline: float | None = None,
+    clock=time.monotonic,
+) -> _ResolvedTarget:  # noqa: ANN001
     target, host, port = _normalize_request_url(raw)
     folded = host.casefold()
     if folded == _NON_PUBLIC_NAMES[0] or any(folded.endswith(suffix) for suffix in _NON_PUBLIC_NAMES[1:]):
@@ -152,7 +195,9 @@ def _resolve_public_target(raw: str, *, resolver=socket.getaddrinfo) -> _Resolve
         addresses.append((family, literal))
     except ValueError:
         try:
-            answers = resolver(host, port, type=socket.SOCK_STREAM)
+            answers = _resolve_with_deadline(resolver, host, port, deadline, clock)
+        except TimeoutError:
+            raise
         except OSError as e:
             raise ValueError(f"{safe_url(target)}: host resolution failed: {safe_error(e)}") from None
         for answer in answers:
@@ -196,7 +241,9 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         self._target = target
 
     def connect(self) -> None:
-        self.sock = _connected_socket(self._target, float(self.timeout))
+        if self.timeout is None:
+            raise TimeoutError("HTTP connection has no timeout")
+        self.sock = _connected_socket(self._target, self.timeout)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -205,9 +252,11 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self._target = target
 
     def connect(self) -> None:
-        raw = _connected_socket(self._target, float(self.timeout))
+        if self.timeout is None:
+            raise TimeoutError("HTTPS connection has no timeout")
+        raw = _connected_socket(self._target, self.timeout)
         try:
-            self.sock = self._context.wrap_socket(raw, server_hostname=self._target.host)
+            self.sock = cast(Any, self)._context.wrap_socket(raw, server_hostname=self._target.host)
         except BaseException:
             raw.close()
             raise
@@ -216,6 +265,39 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 def _pinned_connection(target: _ResolvedTarget, timeout_s: float):
     cls = _PinnedHTTPSConnection if urlsplit(target.url).scheme == "https" else _PinnedHTTPConnection
     return cls(target, timeout_s)
+
+
+def _remaining_seconds(deadline: float, clock) -> float:  # noqa: ANN001
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise TimeoutError("request wall-clock deadline exceeded")
+    return remaining
+
+
+def _set_connection_timeout(connection, timeout_s: float) -> None:  # noqa: ANN001
+    sock = getattr(connection, "sock", None)
+    if sock is not None:
+        sock.settimeout(timeout_s)
+
+
+def _deadline_watchdog(connection, deadline: float, clock):  # noqa: ANN001
+    """Interrupt a real socket when an upstream stalls while an HTTP parser is still reading."""
+    if clock is not time.monotonic:
+        return None
+
+    def expire() -> None:
+        sock = getattr(connection, "sock", None)
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    timer = threading.Timer(max(0.0, deadline - clock()), expire)
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 def _fetch_once(
@@ -228,48 +310,83 @@ def _fetch_once(
     resolver=socket.getaddrinfo,  # noqa: ANN001
     resolved: _ResolvedTarget | None = None,
     connection_factory=_pinned_connection,  # noqa: ANN001
+    max_bytes: int = MAX_RESPONSE_BYTES,
+    deadline: float | None = None,
+    clock=time.monotonic,  # noqa: ANN001
 ) -> _FetchedResponse:
-    """Fetch exactly one HTTP hop through a connection pinned to the address validated by Python."""
-    target = resolved or _resolve_public_target(url, resolver=resolver)
+    """Fetch one IP-pinned HTTP hop within a body-size limit and an absolute wall-clock deadline."""
+    deadline = min(deadline or float("inf"), clock() + max(float(timeout_s), 0.001))
+    target = resolved or _resolve_public_target(url, resolver=resolver, deadline=deadline, clock=clock)
+    _remaining_seconds(deadline, clock)
     request_url, _host, _port = _normalize_request_url(url)
     if request_url != target.url:
-        target = _resolve_public_target(url, resolver=resolver)
+        target = _resolve_public_target(url, resolver=resolver, deadline=deadline, clock=clock)
     clean_headers = {
         str(name): str(value)
         for name, value in (headers or {}).items()
-        if str(name).casefold() not in _HOP_HEADERS | {"host", "content-length"}
+        if str(name).casefold() not in _HOP_HEADERS | {"host", "content-length", "accept-encoding"}
     }
+    clean_headers["Accept-Encoding"] = "identity"
     connection = None
+    watchdog = None
     try:
-        connection = connection_factory(target, timeout_s)
+        connection = connection_factory(target, _remaining_seconds(deadline, clock))
+        watchdog = _deadline_watchdog(connection, deadline, clock)
         connection.request(str(method or "GET").upper(), target.request_target, body=body, headers=clean_headers)
+        _set_connection_timeout(connection, _remaining_seconds(deadline, clock))
         response = connection.getresponse()
+        _remaining_seconds(deadline, clock)
         response_headers: dict[str, str] = {}
         for name, value in response.getheaders():
             key = str(name).casefold()
             if key not in _HOP_HEADERS:
                 response_headers[key] = str(value)
-        return _FetchedResponse(int(response.status), response_headers, response.read())
+        try:
+            content_length = int(response_headers.get("content-length", ""))
+        except ValueError:
+            content_length = -1
+        if content_length > max_bytes:
+            raise ValueError(f"response exceeds the {max_bytes}-byte limit")
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            _set_connection_timeout(connection, _remaining_seconds(deadline, clock))
+            chunk = response.read1(min(_READ_CHUNK_BYTES, max_bytes + 1 - size))
+            _remaining_seconds(deadline, clock)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > max_bytes:
+                raise ValueError(f"response exceeds the {max_bytes}-byte limit")
+            chunks.append(chunk)
+        return _FetchedResponse(int(response.status), response_headers, b"".join(chunks))
     except Exception as e:
-        raise RuntimeError(f"{safe_url(target.url)}: upstream request failed ({type(e).__name__})") from None
+        detail = safe_error(e)
+        suffix = f": {detail}" if detail else ""
+        raise RuntimeError(f"{safe_url(target.url)}: upstream request failed ({type(e).__name__}{suffix})") from None
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         if connection is not None:
             connection.close()
 
 
-def _redirect_count(request) -> int:  # noqa: ANN001
-    count, previous = 0, getattr(request, "redirected_from", None)
-    while previous is not None:
-        count += 1
-        previous = getattr(previous, "redirected_from", None)
-    return count
-
-
-def _guarded_goto(page, target: str, timeout_ms: int, resolver, *, fetcher=None) -> None:  # noqa: ANN001
-    """Fulfill every browser request from a Python fetch pinned to a validated public address."""
+def _guarded_goto(
+    page,
+    target: str,
+    timeout_ms: int,
+    resolver,
+    *,
+    fetcher=None,
+    clock=time.monotonic,
+    card_deadline: float | None = None,
+) -> None:  # noqa: ANN001
+    """Fulfill browser requests from bounded Python fetches; Chromium receives no redirects or network path."""
     failure: dict[str, tuple[str, str]] = {}
-    pins: dict[str, list[_ResolvedTarget]] = {}
     fetch = fetcher or _fetch_once
+    card_deadline = min(card_deadline or float("inf"), clock() + MAX_CARD_SECONDS)
+    card_bytes = 0
+    budget_lock = threading.Lock()
 
     def fail(kind: str, error: object) -> None:
         failure.setdefault("error", (kind, safe_error(error)))
@@ -277,39 +394,73 @@ def _guarded_goto(page, target: str, timeout_ms: int, resolver, *, fetcher=None)
     def block_websocket(websocket) -> None:  # noqa: ANN001
         websocket.close()
 
+    def fetch_terminal(request_url: str, *, method: str, headers: dict, body: bytes | None) -> _FetchedResponse:
+        nonlocal card_bytes
+        current_url = request_url
+        current_method = method
+        current_body = body
+        for redirect_count in range(MAX_REDIRECTS + 1):
+            request_deadline = min(card_deadline, clock() + MAX_REQUEST_SECONDS)
+            _remaining_seconds(request_deadline, clock)
+            resolved = _resolve_public_target(current_url, resolver=resolver, deadline=request_deadline, clock=clock)
+            remaining_card_bytes = MAX_CARD_BYTES - card_bytes
+            if remaining_card_bytes <= 0:
+                raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
+            response = fetch(
+                current_url,
+                method=current_method,
+                headers=headers,
+                body=current_body,
+                timeout_s=_remaining_seconds(request_deadline, clock),
+                resolver=resolver,
+                resolved=resolved,
+                max_bytes=min(MAX_RESPONSE_BYTES, remaining_card_bytes),
+                deadline=request_deadline,
+                clock=clock,
+            )
+            _remaining_seconds(request_deadline, clock)
+            if len(response.body) > MAX_RESPONSE_BYTES:
+                raise ValueError(f"response exceeds the {MAX_RESPONSE_BYTES}-byte limit")
+            with budget_lock:
+                card_bytes += len(response.body)
+                if card_bytes > MAX_CARD_BYTES:
+                    raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
+            if not (300 <= response.status < 400):
+                return response
+            location = response.headers.get("location")
+            if response.status not in _REDIRECT_STATUSES or not location:
+                raise ValueError("upstream returned an unsupported redirect response")
+            if redirect_count >= MAX_REDIRECTS:
+                raise ValueError(f"too many redirects (maximum {MAX_REDIRECTS})")
+            current_url = urljoin(current_url, location)
+            _normalize_request_url(current_url)
+            if response.status == 303 or (response.status in (301, 302) and current_method not in ("GET", "HEAD")):
+                current_method = "GET"
+                current_body = None
+                headers = {
+                    name: value
+                    for name, value in headers.items()
+                    if str(name).casefold() not in ("content-length", "content-type")
+                }
+        raise AssertionError("redirect loop did not terminate")
+
     def guard(route, request) -> None:  # noqa: ANN001
         try:
             request_url, _host, _port = _normalize_request_url(str(request.url))
-            navigation = (
-                request.is_navigation_request() if callable(request.is_navigation_request) else request.is_navigation_request
-            )
-            if navigation and _redirect_count(request) > MAX_REDIRECTS:
-                raise ValueError(f"too many redirects (maximum {MAX_REDIRECTS})")
-            pending = pins.get(request_url) or []
-            resolved = pending.pop(0) if pending else None
-            if not pending:
-                pins.pop(request_url, None)
             request_headers = getattr(request, "headers", {})
             if callable(request_headers):
                 request_headers = request_headers()
+            if not isinstance(request_headers, dict):
+                raise TypeError("browser request headers are not a mapping")
             request_body = getattr(request, "post_data_buffer", None)
             if callable(request_body):
                 request_body = request_body()
-            response = fetch(
+            response = fetch_terminal(
                 request_url,
                 method=str(getattr(request, "method", "GET")),
-                headers=dict(request_headers or {}),
+                headers=request_headers,
                 body=request_body,
-                timeout_s=max(timeout_ms / 1000, 0.001),
-                resolver=resolver,
-                resolved=resolved,
             )
-            if response.status in _REDIRECT_STATUSES and response.headers.get("location"):
-                if _redirect_count(request) >= MAX_REDIRECTS:
-                    raise ValueError(f"too many redirects (maximum {MAX_REDIRECTS})")
-                redirect = _resolve_public_target(urljoin(request_url, response.headers["location"]), resolver=resolver)
-                pins.setdefault(redirect.url, []).append(redirect)
-                response.headers["location"] = redirect.url
             route.fulfill(status=response.status, headers=response.headers, body=response.body)
         except (TypeError, ValueError) as e:
             fail("value", e)
@@ -325,7 +476,9 @@ def _guarded_goto(page, target: str, timeout_ms: int, resolver, *, fetcher=None)
         context.route("**/*", guard)
         context.route_web_socket("**/*", block_websocket)
     try:
-        page.goto(target, wait_until="domcontentloaded", timeout=timeout_ms)
+        navigation_timeout_ms = min(timeout_ms, max(1, int(_remaining_seconds(card_deadline, clock) * 1000)))
+        page.goto(target, wait_until="domcontentloaded", timeout=navigation_timeout_ms)
+        _remaining_seconds(card_deadline, clock)
     except Exception as e:  # noqa: BLE001 - Playwright wraps route aborts in its own error type
         if failure:
             kind, message = failure["error"]
@@ -448,10 +601,18 @@ def capture_page(
 
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / "page.part.png"
+    browser_timeout_ms = min(max(int(timeout_ms), 1), int(MAX_CARD_SECONDS * 1000))
+    card_deadline = time.monotonic() + MAX_CARD_SECONDS
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             headless=True,
-            args=["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"],
+            timeout=min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000))),
+            args=[
+                "--disable-background-networking",
+                "--host-resolver-rules=MAP * ~NOTFOUND",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ],
         )
         try:
             context = browser.new_context(
@@ -459,16 +620,19 @@ def capture_page(
                 device_scale_factor=2,
                 color_scheme="dark",
                 locale="en-US",
-                java_script_enabled=True,
+                java_script_enabled=False,
                 storage_state=None,
                 service_workers="block",
             )
             try:
                 context.clear_cookies()
                 page = context.new_page()
-                page.set_default_timeout(timeout_ms)
-                _guarded_goto(page, target, timeout_ms, resolver)
-                page.screenshot(path=str(tmp), full_page=True, animations="disabled")
+                remaining_ms = min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000)))
+                page.set_default_timeout(remaining_ms)
+                _guarded_goto(page, target, remaining_ms, resolver, card_deadline=card_deadline)
+                remaining_ms = min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000)))
+                page.set_default_timeout(remaining_ms)
+                page.screenshot(path=str(tmp), full_page=True, animations="disabled", timeout=remaining_ms)
                 boxes = page.evaluate(_BOXES_JS, {"phrase": phrase, "scale": 2})
                 meta = page.evaluate(
                     """() => {

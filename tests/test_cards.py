@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import socket
 import sys
+from html.parser import HTMLParser
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -14,6 +16,7 @@ from rushes.captions_place import place_cues
 from rushes.timeline import frame_pieces
 
 FPS = 30.0
+FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "source_cards"
 
 
 def _public_resolver(host, port, **_kwargs):  # noqa: ANN001
@@ -22,6 +25,27 @@ def _public_resolver(host, port, **_kwargs):  # noqa: ANN001
 
 def _words(text: str, start: float = 0.0, step: float = 0.5) -> list[dict]:
     return [{"w": word, "t0": start + i * step, "t1": start + i * step + 0.35, "i": i} for i, word in enumerate(text.split())]
+
+
+class _VisibleHTML(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hidden = 0
+        self.tags: set[str] = set()
+        self.text: list[str] = []
+
+    def handle_starttag(self, tag, _attrs):  # noqa: ANN001
+        self.tags.add(tag)
+        if tag in ("script", "style"):
+            self.hidden += 1
+
+    def handle_endtag(self, tag):  # noqa: ANN001
+        if tag in ("script", "style"):
+            self.hidden -= 1
+
+    def handle_data(self, data):  # noqa: ANN001
+        if not self.hidden and data.strip():
+            self.text.append(data.strip())
 
 
 def test_detects_explicit_source_and_a_spoken_url():
@@ -85,6 +109,14 @@ def test_public_url_validation_checks_every_resolved_address():
 
     with pytest.raises(ValueError, match="non-public"):
         validate_public_url("https://example.com/path?token=secret", resolver=mixed)
+
+
+@pytest.mark.parametrize("url", ["http://example.com:8080/path", "https://example.com:8443/path"])
+def test_browser_fetches_allow_only_http_ports_80_and_443(url):
+    from rushes.cards import validate_public_url
+
+    with pytest.raises(ValueError, match="disallowed port"):
+        validate_public_url(url, resolver=_public_resolver)
 
 
 @pytest.mark.parametrize(
@@ -208,6 +240,72 @@ def test_card_box_moves_a_caption_clear():
     assert not placed.get("warning")
 
 
+@pytest.mark.parametrize(
+    ("fixture_name", "phrase", "content_tag"),
+    [
+        ("github_readme.html", "bounded source capture", "article"),
+        ("docs_page.html", "deterministic profile layers", "main"),
+        ("news_article.html", "local transit project", "article"),
+    ],
+)
+def test_js_off_page_fixtures_are_server_rendered_and_capture_ready(fixture_name, phrase, content_tag):  # noqa: ANN001
+    html = (FIXTURE_ROOT / fixture_name).read_text()
+    parsed = _VisibleHTML()
+    parsed.feed(html)
+    visible = " ".join(parsed.text).casefold()
+    assert "<script" not in html.casefold()
+    assert {"html", "head", "style", "body", content_tag} <= parsed.tags
+    assert phrase in visible
+    assert len(visible) > 180
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "phrase"),
+    [
+        ("github_readme.html", "bounded source capture"),
+        ("docs_page.html", "deterministic profile layers"),
+        ("news_article.html", "local transit project"),
+    ],
+)
+def test_js_off_page_fixtures_render_offline_in_chromium(tmp_path, fixture_name, phrase):  # noqa: ANN001
+    from rushes.cards import _FetchedResponse, _guarded_goto
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    html = (FIXTURE_ROOT / fixture_name).read_bytes()
+    with playwright.sync_playwright() as pw:
+        if not Path(pw.chromium.executable_path).is_file():
+            pytest.skip("Chromium is not installed")
+        try:
+            browser = pw.chromium.launch(
+                headless=True,
+                args=[
+                    "--disable-background-networking",
+                    "--host-resolver-rules=MAP * ~NOTFOUND",
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+                ],
+            )
+        except playwright.Error as error:
+            pytest.skip(f"Chromium cannot start in this environment: {type(error).__name__}")
+        try:
+            context = browser.new_context(java_script_enabled=False, service_workers="block")
+            page = context.new_page()
+            _guarded_goto(
+                page,
+                "https://example.com/page",
+                5000,
+                _public_resolver,
+                fetcher=lambda _url, **_kwargs: _FetchedResponse(200, {"content-type": "text/html"}, html),
+            )
+            assert page.get_by_text(phrase, exact=False).first.is_visible()
+            screenshot = tmp_path / f"{Path(fixture_name).stem}.png"
+            page.screenshot(path=screenshot, full_page=True)
+            with Image.open(screenshot) as image:
+                assert image.width >= 1000 and image.height >= 700
+        finally:
+            browser.close()
+
+
 def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypatch):
     from rushes.cards import _FetchedResponse, capture_page
 
@@ -300,12 +398,16 @@ def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypa
     context = next(value for name, value in calls if name == "context")
     assert context["viewport"] == {"width": 1920, "height": 1080}
     assert context["device_scale_factor"] == 2 and context["color_scheme"] == "dark"
+    assert context["java_script_enabled"] is False
     assert context["storage_state"] is None and context["service_workers"] == "block" and ("clear_cookies",) in calls
     assert ("timeout", 4321) in calls
     assert next(call[1] for call in calls if call[0] == "goto") == "https://example.com/note"
     assert next(call[1] for call in calls if call[0] == "python_fetch") == "https://example.com/note"
-    assert "--host-resolver-rules=MAP * ~NOTFOUND" in next(value for name, value in calls if name == "launch")["args"]
-    assert "--disable-background-networking" in next(value for name, value in calls if name == "launch")["args"]
+    launch_args = next(value for name, value in calls if name == "launch")["args"]
+    assert "--host-resolver-rules=MAP * ~NOTFOUND" in launch_args
+    assert "--disable-background-networking" in launch_args
+    assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in launch_args
+    assert "--webrtc-ip-handling-policy=disable_non_proxied_udp" in launch_args
     assert "secret" not in next(tmp_path.glob("*/capture.json")).read_text()
 
     before = list(calls)
@@ -336,8 +438,10 @@ def test_python_fetch_pins_the_connection_to_the_validated_ip_during_rebinding()
         def getheaders(self):
             return [("Content-Type", "text/plain")]
 
-        def read(self):
-            return b"public response"
+        chunks = iter((b"public response", b""))
+
+        def read1(self, _size):
+            return next(self.chunks)
 
     class Connection:
         def request(self, *_args, **_kwargs):
@@ -364,7 +468,113 @@ def test_python_fetch_pins_the_connection_to_the_validated_ip_during_rebinding()
     )
     assert got.body == b"public response"
     assert resolutions == [("example.com", 443)]
-    assert connections == [("example.com", "93.184.216.34", 443, 4.0)]
+    assert connections[0][:3] == ("example.com", "93.184.216.34", 443)
+    assert connections[0][3] == pytest.approx(4.0, rel=0.01)
+
+
+def test_python_fetch_refuses_an_oversize_response_before_reading_its_body():
+    from rushes.cards import MAX_RESPONSE_BYTES, _fetch_once
+
+    class Response:
+        status = 200
+
+        def getheaders(self):
+            return [("Content-Length", str(MAX_RESPONSE_BYTES + 1))]
+
+        def read1(self, _size):
+            raise AssertionError("oversize response body must not be read")
+
+    connection = SimpleNamespace(
+        request=lambda *_args, **_kwargs: None,
+        getresponse=lambda: Response(),
+        close=lambda: None,
+    )
+    with pytest.raises(RuntimeError, match="response exceeds"):
+        _fetch_once(
+            "https://example.com/large",
+            method="GET",
+            headers={},
+            body=None,
+            timeout_s=10.0,
+            resolver=_public_resolver,
+            connection_factory=lambda _target, _timeout: connection,
+        )
+
+
+def test_python_fetch_stops_an_unbounded_stream_at_one_byte_over_the_response_cap():
+    from rushes.cards import MAX_RESPONSE_BYTES, _fetch_once
+
+    class Response:
+        status = 200
+        body_bytes = 0
+
+        def getheaders(self):
+            return []
+
+        def read1(self, size):
+            self.body_bytes += size
+            return b"x" * size
+
+    response = Response()
+    connection = SimpleNamespace(
+        request=lambda *_args, **_kwargs: None,
+        getresponse=lambda: response,
+        close=lambda: None,
+    )
+    with pytest.raises(RuntimeError, match="response exceeds"):
+        _fetch_once(
+            "https://example.com/unbounded",
+            method="GET",
+            headers={},
+            body=None,
+            timeout_s=10.0,
+            resolver=_public_resolver,
+            connection_factory=lambda _target, _timeout: connection,
+        )
+    assert response.body_bytes == MAX_RESPONSE_BYTES + 1
+
+
+def test_python_fetch_cuts_off_a_slow_drip_at_the_absolute_request_deadline():
+    from rushes.cards import _fetch_once
+
+    class Clock:
+        now = 0.0
+
+        def __call__(self):
+            return self.now
+
+    clock = Clock()
+
+    class Response:
+        status = 200
+        reads = 0
+
+        def getheaders(self):
+            return []
+
+        def read1(self, _size):
+            self.reads += 1
+            clock.now += 1.1
+            return b"x"
+
+    response = Response()
+    connection = SimpleNamespace(
+        request=lambda *_args, **_kwargs: None,
+        getresponse=lambda: response,
+        close=lambda: None,
+    )
+    with pytest.raises(RuntimeError, match="wall-clock deadline exceeded"):
+        _fetch_once(
+            "https://example.com/slow",
+            method="GET",
+            headers={},
+            body=None,
+            timeout_s=10.0,
+            resolver=_public_resolver,
+            connection_factory=lambda _target, _timeout: connection,
+            clock=clock,
+        )
+    assert response.reads == 10
 
 
 def test_pinned_connection_sends_the_hostname_as_http_host_and_tls_sni(monkeypatch):
@@ -401,10 +611,10 @@ def test_pinned_connection_sends_the_hostname_as_http_host_and_tls_sni(monkeypat
     assert sni == [(wire, "example.com")]
 
 
-def test_redirect_to_private_ip_is_rejected_before_chromium_sees_it():
+def test_two_hop_public_redirect_chain_to_private_ip_is_never_fulfilled_to_chromium():
     from rushes.cards import _FetchedResponse, _guarded_goto
 
-    actions = []
+    actions, fetched = [], []
 
     class Page:
         def route(self, pattern, handler):
@@ -432,13 +642,122 @@ def test_redirect_to_private_ip_is_rejected_before_chromium_sees_it():
             if actions and actions[-1][0] == "aborted":
                 raise RuntimeError("navigation aborted at http://169.254.169.254/?token=secret")
 
-    def fetcher(_url, **_kwargs):  # noqa: ANN001
+    def fetcher(url, **_kwargs):  # noqa: ANN001
+        fetched.append(url)
+        if url.endswith("/start"):
+            return _FetchedResponse(302, {"location": "https://example.org/middle"}, b"")
         return _FetchedResponse(302, {"location": "http://169.254.169.254/?token=secret"}, b"")
 
     with pytest.raises(ValueError, match="non-public") as error:
         _guarded_goto(Page(), "https://example.com/start", 1000, _public_resolver, fetcher=fetcher)
     assert actions == [("aborted",)]
+    assert fetched == ["https://example.com/start", "https://example.org/middle"]
     assert "token" not in str(error.value)
+
+
+def test_public_redirects_are_consumed_by_python_and_only_the_terminal_response_is_fulfilled():
+    from rushes.cards import _FetchedResponse, _guarded_goto
+
+    actions, fetched = [], []
+
+    class Page:
+        def route(self, _pattern, handler):
+            self.handler = handler
+
+        def route_web_socket(self, _pattern, _handler):
+            pass
+
+        def goto(self, url, **_kwargs):
+            request = SimpleNamespace(url=url, method="GET", headers={}, post_data_buffer=None)
+            route = SimpleNamespace(
+                fulfill=lambda **response: actions.append(("fulfilled", response["status"], response["body"])),
+                abort=lambda *_args: actions.append(("aborted",)),
+            )
+            self.handler(route, request)
+
+    def fetcher(url, **_kwargs):  # noqa: ANN001
+        fetched.append(url)
+        if url.endswith("/start"):
+            return _FetchedResponse(302, {"location": "https://example.org/middle"}, b"first redirect")
+        if url.endswith("/middle"):
+            return _FetchedResponse(307, {"location": "/final"}, b"second redirect")
+        return _FetchedResponse(200, {"content-type": "text/html"}, b"<main>terminal page</main>")
+
+    _guarded_goto(Page(), "https://example.com/start", 1000, _public_resolver, fetcher=fetcher)
+    assert fetched == ["https://example.com/start", "https://example.org/middle", "https://example.org/final"]
+    assert actions == [("fulfilled", 200, b"<main>terminal page</main>")]
+
+
+def test_redirect_hop_is_freshly_resolved_and_dns_rebinding_is_refused():
+    from rushes.cards import _FetchedResponse, _guarded_goto
+
+    resolutions, actions, fetched = [], [], []
+
+    def rebinding_resolver(host, port, **_kwargs):  # noqa: ANN001
+        resolutions.append((host, port))
+        address = "93.184.216.34" if len(resolutions) == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    class Page:
+        def route(self, _pattern, handler):
+            self.handler = handler
+
+        def route_web_socket(self, _pattern, _handler):
+            pass
+
+        def goto(self, url, **_kwargs):
+            request = SimpleNamespace(url=url, method="GET", headers={}, post_data_buffer=None)
+            route = SimpleNamespace(
+                fulfill=lambda **_kwargs: actions.append("fulfilled"),
+                abort=lambda *_args: actions.append("aborted"),
+            )
+            self.handler(route, request)
+            if actions[-1] == "aborted":
+                raise RuntimeError("navigation aborted")
+
+    def fetcher(url, **_kwargs):  # noqa: ANN001
+        fetched.append(url)
+        return _FetchedResponse(302, {"location": "/second"}, b"")
+
+    with pytest.raises(ValueError, match="non-public"):
+        _guarded_goto(Page(), "https://example.com/start", 1000, rebinding_resolver, fetcher=fetcher)
+    assert resolutions == [("example.com", 443), ("example.com", 443)]
+    assert fetched == ["https://example.com/start"]
+    assert actions == ["aborted"]
+
+
+def test_card_total_response_budget_aborts_before_a_fourth_large_fulfillment():
+    from rushes.cards import _FetchedResponse, _guarded_goto
+
+    actions = []
+    body = b"x" * (4 * 1024 * 1024)
+
+    class Page:
+        def route(self, _pattern, handler):
+            self.handler = handler
+
+        def route_web_socket(self, _pattern, _handler):
+            pass
+
+        def goto(self, _url, **_kwargs):
+            for number in range(4):
+                request = SimpleNamespace(
+                    url=f"https://example.com/resource-{number}", method="GET", headers={}, post_data_buffer=None
+                )
+                route = SimpleNamespace(
+                    fulfill=lambda **_response: actions.append("fulfilled"),
+                    abort=lambda *_args: actions.append("aborted"),
+                )
+                self.handler(route, request)
+                if actions[-1] == "aborted":
+                    raise RuntimeError("navigation aborted")
+
+    def fetcher(_url, **_kwargs):  # noqa: ANN001
+        return _FetchedResponse(200, {"content-type": "application/octet-stream"}, body)
+
+    with pytest.raises(ValueError, match="total limit"):
+        _guarded_goto(Page(), "https://example.com/start", 1000, _public_resolver, fetcher=fetcher)
+    assert actions == ["fulfilled", "fulfilled", "fulfilled", "aborted"]
 
 
 def test_non_http_browser_request_is_aborted_without_fetching():
@@ -529,7 +848,7 @@ def test_context_route_blocks_a_private_popup_request():
 def test_websocket_attempt_is_closed_and_never_reaches_the_http_fetcher():
     from rushes.cards import _FetchedResponse, _guarded_goto
 
-    actions, fetched = [], []
+    actions, fetched, direct_browser_network = [], [], []
 
     class Page:
         def route(self, _pattern, handler):
@@ -552,6 +871,7 @@ def test_websocket_attempt_is_closed_and_never_reaches_the_http_fetcher():
             route = SimpleNamespace(
                 fulfill=lambda **_kwargs: actions.append(("http_fulfilled",)),
                 abort=lambda *_args: actions.append(("http_aborted",)),
+                continue_=lambda: direct_browser_network.append(url),
             )
             self.handler(route, request)
 
@@ -562,6 +882,7 @@ def test_websocket_attempt_is_closed_and_never_reaches_the_http_fetcher():
     _guarded_goto(Page(), "https://example.com/start", 1000, _public_resolver, fetcher=fetcher)
     assert fetched == ["https://example.com/start"]
     assert actions == [("websocket_closed", {}), ("http_fulfilled",)]
+    assert direct_browser_network == []
 
 
 def test_browser_stamp_and_card_cache_key_follow_chromium_templates_and_fonts(ctx_factory, tmp_path, monkeypatch):
