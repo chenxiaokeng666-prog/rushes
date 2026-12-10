@@ -1,4 +1,4 @@
-"""The stage graph is derived from declared data dependencies, and the declarations are checked (ADR 0017)."""
+"""The stage graph is derived from declared data dependencies, and the declarations are checked (ADR 0020)."""
 
 import itertools
 import json

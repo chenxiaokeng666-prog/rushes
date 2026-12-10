@@ -38,7 +38,7 @@ is in front of it. Use it only with your own machine on a trusted local network 
    speech recognition is the `asr` engine family, so with the worker set it runs on its CUDA first and falls back to
    this machine like any other engine. Only faster-whisper goes out; whisper.cpp and sidecar transcripts stay local.
    While the worker transcribes or mattes, this machine runs the stages that do not need it (audio, captions) at the
-   same time (ADR 0017).
+   same time (ADR 0020).
 5. Allow TCP 8792 **from the client's address only** in the host firewall. Never forward the port from your router.
    The worker speaks plain HTTP: keep it on a network you trust, or put it behind a TLS proxy.
 

@@ -101,7 +101,7 @@ def test_hub_token_warning_never_reaches_the_user_log(tmp_path, monkeypatch, cap
     from rushes.engines.asr import ASR, AsrReq
     from rushes.engines.ports import EngineCtx
 
-    eng = ASR.engines()["asr/faster-whisper"]  # the model loads in the asr engine (ADR 0017)
+    eng = ASR.engines()["asr/faster-whisper"]  # the model loads in the asr engine (ADR 0020)
     logging.root.manager.loggerDict.pop("huggingface_hub.utils._http", None)  # not created before the load
     level = logging.getLogger("huggingface_hub").level
     with warnings.catch_warnings(record=True) as got:

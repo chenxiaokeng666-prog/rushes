@@ -1,4 +1,4 @@
-"""Finding 28 (ADR 0017): stage results are shared across the profiles of one take when the stage key matches."""
+"""Finding 28 (ADR 0020): stage results are shared across the profiles of one take when the stage key matches."""
 
 import json
 

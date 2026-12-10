@@ -1,5 +1,5 @@
 """qa: deterministic gates on the master. A failed gate fails the run, and `rushes publish` refuses it (ADR 0007; the
-derivatives are prepared beside the master and released only by this gate, ADR 0017).
+derivatives are prepared beside the master and released only by this gate, ADR 0020).
 
 The gates come in families, one function each, run in order from ``GATE_FAMILIES`` (a stage that adds gates adds a
 family function there, or, for a picture-layer stage with its own ``<stage>_gates(doc, ...)``, an entry to
@@ -787,7 +787,7 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
 
 
 def _needs(profile: object) -> list[str]:
-    """What qa reads in the run folder (ADR 0017): the master, the stage records its gates and notices read, the
+    """What qa reads in the run folder (ADR 0020): the master, the stage records its gates and notices read, the
     mezzanine it compares against, the overlays."""
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
     fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json"]

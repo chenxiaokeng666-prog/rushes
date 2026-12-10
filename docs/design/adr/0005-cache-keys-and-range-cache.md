@@ -2,7 +2,7 @@
 
 ## Status
 Proposed. Amends the v0.1 cache described in `docs/architecture.md`. Extended by the take-level stage store
-([0017](0017-stage-graph-and-placement.md), addendum).
+([0020](0020-stage-graph-and-placement.md), addendum).
 
 ## Date
 2026-12-09

@@ -470,7 +470,7 @@ def test_open_confines_only_the_chosen_target(root, tmp_path, monkeypatch):
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 def test_status_serves_lane_and_waits_on_per_stage(served):
-    """ADR 0017: the GUI draws lanes from GET /api/takes/{take}/status: each stage's lane, what it waited on, and the
+    """ADR 0020: the GUI draws lanes from GET /api/takes/{take}/status: each stage's lane, what it waited on, and the
     derived graph."""
     from rushes.pipeline import STAGE_NAMES
 

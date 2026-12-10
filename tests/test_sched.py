@@ -1,4 +1,4 @@
-"""The DAG executor (rushes.sched, ADR 0017): properties on random graphs, then the pipeline's use of it."""
+"""The DAG executor (rushes.sched, ADR 0020): properties on random graphs, then the pipeline's use of it."""
 
 import json
 import threading
@@ -238,7 +238,7 @@ def test_check_sequence_catches_a_stage_started_before_its_dependency_ended(tmp_
 
 
 def test_cli_serial_flag_reaches_the_runner(tmp_path, monkeypatch):
-    """`rushes run --serial` runs one stage at a time (ADR 0017); without it the profile decides (dag by default)."""
+    """`rushes run --serial` runs one stage at a time (ADR 0020); without it the profile decides (dag by default)."""
     from rushes import pipeline
     from rushes.cli import main
 

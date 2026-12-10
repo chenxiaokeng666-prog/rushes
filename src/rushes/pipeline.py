@@ -14,7 +14,7 @@ profile key and re-run: only the stages that read it (and the stages whose input
 
 The order they run in is not this list: it is the stage graph derived from what each stage declares it reads
 (``needs``) and writes (``outputs`` + ``writes``), executed by ``rushes.sched`` with every stage starting as soon as
-its inputs exist, on the lane its placement picks (ADR 0017). Package, thumbnails and shorts are prepared beside the
+its inputs exist, on the lane its placement picks (ADR 0020). Package, thumbnails and shorts are prepared beside the
 master; qa still fails the run and ``rushes publish`` still refuses a master that failed it.
 """
 
@@ -149,7 +149,7 @@ def mezzanine_path(ctx: "Ctx", k: int) -> Path:
 MEZZANINE_KEYS = ["stages.skip", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]
 
 
-# One lock for every read-modify-write of state.json: stages run at once (ADR 0017).
+# One lock for every read-modify-write of state.json: stages run at once (ADR 0020).
 STATE_LOCK = threading.RLock()
 _RUNNING = threading.local()  # .stage: the stage the calling thread runs (the access recorder in the tests reads it)
 SCHEDULE_FILE = "schedule.json"  # work/schedule.json: the live lanes of a run (rushes.schedule/1)
@@ -191,11 +191,11 @@ class Stage:
     # the profile values as they enter the key, given the ones the stage reads: "auto" values resolved, so two settings
     # that resolve alike share a key (None: the values as they are)
     key_values: Callable[["Ctx", dict], dict] | None = None
-    # ADR 0017: the run-folder artefacts the stage reads (globs allowed; a function of the profile for edges a setting
+    # ADR 0020: the run-folder artefacts the stage reads (globs allowed; a function of the profile for edges a setting
     # creates). None: the run-folder entries of a list ``inputs``. The stage graph is derived from these.
     needs: Callable[[Profile], list[str]] | list[str] | None = None
     writes: list[str] = field(default_factory=list)  # files and folders it may write besides ``outputs`` (globs)
-    share: bool = False  # its result depends only on the take and its key: kept in the take-level store (ADR 0017)
+    share: bool = False  # its result depends only on the take and its key: kept in the take-level store (ADR 0020)
     mem_gb: float = 1.0  # peak memory on this machine when it runs here without an engine (the scheduler's estimate)
     uses_engine: Callable[["Ctx"], bool] | None = None  # whether this run's settings use ``engine`` (None: always)
 
@@ -271,7 +271,7 @@ def load_stages() -> dict[str, Stage]:
 
 
 def stage_graph(profile: Profile, stages: dict[str, Stage] | None = None) -> dict[str, set[str]]:
-    """``stage -> the stages it depends on``, derived from the declarations (ADR 0017): B depends on A when one of B's
+    """``stage -> the stages it depends on``, derived from the declarations (ADR 0020): B depends on A when one of B's
     needs matches a file in A's footprint."""
     from .sched import derive_deps  # noqa: PLC0415
 
@@ -292,7 +292,7 @@ class Ctx:
     events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
     model_notices: set[str] = field(default_factory=set)  # missing-model fixes already announced in this run
     no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
-    serial: bool = False  # ``rushes run --serial``: one stage at a time in STAGE_NAMES order (ADR 0017)
+    serial: bool = False  # ``rushes run --serial``: one stage at a time in STAGE_NAMES order (ADR 0020)
     _shared: dict = field(default_factory=dict, repr=False)  # what every stage's view of the run shares (caps)
 
     def __post_init__(self) -> None:
@@ -342,7 +342,7 @@ class Ctx:
                 if "caps" not in self._shared:
                     from .hardware import detect  # noqa: PLC0415
 
-                    # hardware.encode picks the encoder apart from hardware.accel (ADR 0017): probe unless it says cpu
+                    # hardware.encode picks the encoder apart from hardware.accel (ADR 0020): probe unless it says cpu
                     self._shared["caps"] = detect(probe_encoders=self.p("hardware.encode", "auto") != "cpu")
             self._caps = self._shared["caps"]
         return self._caps
@@ -564,7 +564,7 @@ def footprint_globs(ctx: Ctx, st: Stage) -> list[str]:
 
 def _record_produced(ctx: Ctx, name: str, key: str, before: dict[str, list[int]], st_: Stage | None = None) -> None:
     """Every file the stage wrote (new or changed since ``before``) inside its declared footprint is recorded as
-    produced by it under ``key``. Sibling stages run at the same time (ADR 0017): a file outside the footprint is never
+    produced by it under ``key``. Sibling stages run at the same time (ADR 0020): a file outside the footprint is never
     this stage's (a missing declaration costs a content key for its consumers, never a wrong one)."""
     from .sched import matches  # noqa: PLC0415
 
@@ -725,7 +725,7 @@ def _produced_by(ctx: Ctx, name: str, key: str) -> list[str]:
 
 def _from_store(ctx: Ctx, st: Stage, key: str) -> bool:
     """A cache miss in this run folder that another profile of the take already made (the take-level store, ADR
-    0017): copy it in, record it as this stage's under ``key``, report a cache hit."""
+    0020): copy it in, record it as this stage's under ``key``, report a cache hit."""
     from . import stage_store  # noqa: PLC0415
 
     before = _snapshot(ctx)
@@ -785,7 +785,7 @@ def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool
 
 
 def schedule_mode(ctx: Ctx) -> str:
-    """``serial`` (``--serial``, ``hardware.schedule = "serial"``, ``RUSHES_SERIAL=1``) or ``dag`` (ADR 0017)."""
+    """``serial`` (``--serial``, ``hardware.schedule = "serial"``, ``RUSHES_SERIAL=1``) or ``dag`` (ADR 0020)."""
     if ctx.serial or os.environ.get("RUSHES_SERIAL") == "1" or ctx.p("hardware.schedule", "dag") == "serial":
         return "serial"
     return "dag"
@@ -805,7 +805,7 @@ def cpu_slots(ctx: Ctx) -> int:
 
 
 def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
-    """The lane a stage runs on and the memory it claims here (ADR 0017). An engine stage goes where its engine
+    """The lane a stage runs on and the memory it claims here (ADR 0020). An engine stage goes where its engine
     selection (the one its cache key uses) puts it; render and shorts where their encoder is; the rest on the CPU."""
     from .hardware import max_memory_gb, workers_for  # noqa: PLC0415
     from .sched import Placement  # noqa: PLC0415
@@ -840,7 +840,7 @@ def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
 
 
 def encode_choice(ctx: Ctx) -> str:
-    """``hardware.encode`` (the delivery encoder, ADR 0017 / finding 23): ``auto`` is the best working local one."""
+    """``hardware.encode`` (the delivery encoder, ADR 0020 / finding 23): ``auto`` is the best working local one."""
     return str(ctx.p("hardware.encode", "auto") or "auto")
 
 

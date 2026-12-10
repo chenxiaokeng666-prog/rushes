@@ -1,4 +1,4 @@
-"""Finding 23 (ADR 0017): hardware.encode picks the delivery encoder apart from hardware.accel."""
+"""Finding 23 (ADR 0020): hardware.encode picks the delivery encoder apart from hardware.accel."""
 
 import pytest
 

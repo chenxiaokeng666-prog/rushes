@@ -100,7 +100,7 @@ def hashes_memo(outdir: Path) -> Path:
     return Path(outdir).parent / "hashes.json"
 
 
-_MEMO_LOCK = threading.Lock()  # stages running at once (ADR 0017) share the take's memo: one reader-writer at a time
+_MEMO_LOCK = threading.Lock()  # stages running at once (ADR 0020) share the take's memo: one reader-writer at a time
 
 
 def rush_hashes(paths: list[Path], memo: Path) -> list[str]:
@@ -191,7 +191,7 @@ def atomic_write(path: Path) -> Iterator[Path]:
         if path.exists():
             mode = path.stat().st_mode & 0o7777
         else:
-            with _UMASK_LOCK:  # os.umask is process-wide: read it while no other thread can see the 0 (ADR 0017)
+            with _UMASK_LOCK:  # os.umask is process-wide: read it while no other thread can see the 0 (ADR 0020)
                 umask = os.umask(0)
                 os.umask(umask)
             mode = 0o666 & ~umask

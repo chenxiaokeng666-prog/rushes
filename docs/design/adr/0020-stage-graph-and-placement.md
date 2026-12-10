@@ -1,4 +1,4 @@
-# 0017: The stage graph is derived from declared data dependencies; a DAG scheduler places each stage on a lane
+# 0020: The stage graph is derived from declared data dependencies; a DAG scheduler places each stage on a lane
 
 ## Status
 Proposed (v0.3). Amends 0007 (derivatives are prepared before the gate, released only by it) and 0005 (a take-level

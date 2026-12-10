@@ -129,7 +129,7 @@ def _build_sample_run(base: Path) -> None:
         mp.setattr(socket, "create_connection", refuse("create_connection"))
         mp.setattr(socket, "getaddrinfo", refuse("getaddrinfo"))
         t0 = time.perf_counter()
-        with recording(base / "out") as access:  # ADR 0017: the declarations are checked against this
+        with recording(base / "out") as access:  # ADR 0020: the declarations are checked against this
             rc = main(["run", str(take), *SAMPLE_ARGS, "--out", str(base / "out"), "--json"])
         seconds = time.perf_counter() - t0
     info = {"rc": rc, "envelope": json.loads(buf.getvalue()), "network": calls, "seconds": seconds}

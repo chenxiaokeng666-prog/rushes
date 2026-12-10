@@ -45,7 +45,7 @@ run_start
 run_end  (ok, failed)
 ```
 
-In a `dag` run (the default, ADR 0017) stages overlap: their events interleave, each stage's events still lie between
+In a `dag` run (the default, ADR 0020) stages overlap: their events interleave, each stage's events still lie between
 its `start` and its terminal event, and a stage starts only after every stage `run_start.deps` lists for it has ended.
 A stage that cannot start yet may say so with `waiting` (`waits_on`: the missing inputs such as `work/words.json`, or
 `slot:<lane>` / `memory`). A failure cancels only the stages that depend on it: they never start. In a `serial` run

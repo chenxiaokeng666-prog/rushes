@@ -1,4 +1,4 @@
-"""Finding 10 (ADR 0017): speech recognition is the ``asr`` engine family, so a remote worker with CUDA takes it."""
+"""Finding 10 (ADR 0020): speech recognition is the ``asr`` engine family, so a remote worker with CUDA takes it."""
 
 from __future__ import annotations
 

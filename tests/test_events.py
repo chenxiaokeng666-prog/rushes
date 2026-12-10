@@ -235,7 +235,7 @@ def test_property_runner_sequences_well_formed(plan, monkeypatch):
     with tempfile.TemporaryDirectory() as d:
         take = Path(d) / "take"
         take.mkdir()
-        values = {"stages.skip": skip, "hardware.accel": "cpu", "hardware.schedule": "serial"}  # the pre-0017 order
+        values = {"stages.skip": skip, "hardware.accel": "cpu", "hardware.schedule": "serial"}  # the pre-0020 order
         prof = Profile(name="t", path=Path(d) / "t.toml", values=values)
         for attempt in range(2):
             ctx = pipeline.Ctx(take=take, outdir=Path(d) / "out", profile=prof)
@@ -335,7 +335,7 @@ def _stdout_lines(out: str) -> tuple[list[dict], dict]:
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 def test_sample_run_events_every_stage_in_order(sample_run):
-    """The session's full sample-take run (a dag run, ADR 0017): work/events.ndjson has start then done for every
+    """The session's full sample-take run (a dag run, ADR 0020): work/events.ndjson has start then done for every
     stage, each after its dependencies ended (check_sequence), with the lane it ran on."""
     from rushes.pipeline import STAGE_NAMES
 

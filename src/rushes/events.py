@@ -5,7 +5,7 @@ A run is ``run_start``, then per stage ``start``, any number of ``progress`` / `
 terminal event (``done`` with the cache outcome, or ``error`` with the kind and fix), and finally ``run_end``. The
 schema is ``data/schema/event.schema.json``, also served by ``rushes contract --json`` under ``events``.
 
-Stages run concurrently in a ``dag`` run (ADR 0017): their events interleave, each stage's events still lie between
+Stages run concurrently in a ``dag`` run (ADR 0020): their events interleave, each stage's events still lie between
 its ``start`` and its terminal event, and a stage may announce ``waiting`` (``waits_on``: the missing inputs, or the
 ``slot:<lane>`` / ``memory`` it waits for) before it starts. The stage an in-stage call belongs to is the one the
 calling thread started.
@@ -481,7 +481,7 @@ def check_sequence(events: list[dict]) -> list[str]:
     is false exactly when a stage errored, and then names one that did.
 
     Serial runs (``mode`` absent or ``serial``): stages never overlap and start in ``run_start.stages`` order. ``dag``
-    runs (ADR 0017): stages may overlap, and a stage starts only after every stage ``run_start.deps`` lists for it has
+    runs (ADR 0020): stages may overlap, and a stage starts only after every stage ``run_start.deps`` lists for it has
     its terminal event."""
     out: list[str] = []
     if not events:

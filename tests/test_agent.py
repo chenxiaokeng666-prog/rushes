@@ -742,7 +742,7 @@ def _normalise(p: Path, subs: dict[str, str]) -> bytes:
                 for e in evs
                 if e.get("type") not in ("progress", "waiting")  # waits depend on timing
             ]
-            # stages run concurrently (ADR 0017): the same events, in any interleaving
+            # stages run concurrently (ADR 0020): the same events, in any interleaving
             t = "\n".join(sorted(json.dumps(e, sort_keys=True) for e in keep))
         if p.name == "schedule.json":
             sch = json.loads(t)

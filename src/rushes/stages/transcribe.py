@@ -231,7 +231,7 @@ def _quiet_hub() -> Iterator[None]:
 
 
 def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
-    """faster-whisper through the ``asr`` engine family (ADR 0017): a remote worker with CUDA first when one is
+    """faster-whisper through the ``asr`` engine family (ADR 0020): a remote worker with CUDA first when one is
     configured, then this machine's CUDA, then its CPU, with the busy policy and fallbacks recorded."""
     import importlib.util  # noqa: PLC0415
 

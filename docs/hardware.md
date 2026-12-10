@@ -36,7 +36,7 @@ probe falls back to the CPU encoder.
 
 ### Stages at once
 
-Independent stages run at the same time, each on a lane: `cpu`, `gpu:<backend>` or `remote:<machine>` (ADR 0017,
+Independent stages run at the same time, each on a lane: `cpu`, `gpu:<backend>` or `remote:<machine>` (ADR 0020,
 [architecture](architecture.md#the-stage-graph-and-the-scheduler)). `hardware.max_memory_gb` (60 % of RAM, or of the
 cgroup limit when Rushes runs in one) bounds the sum of the running stages' memory, not each stage alone.
 

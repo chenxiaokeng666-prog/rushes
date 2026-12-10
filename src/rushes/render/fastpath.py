@@ -91,7 +91,7 @@ def video_graph(
 
 def delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
     """The profile's delivery encoders: ``hardware.encode`` picks the first (``auto``: the best working local encoder,
-    whatever ``hardware.accel`` says, ADR 0017), CPU follows a GPU encoder as the fallback."""
+    whatever ``hardware.accel`` says, ADR 0020), CPU follows a GPU encoder as the fallback."""
     codec = ctx.p("hardware.codec", "h264")
     q = int(ctx.p("hardware.quality", 20))
     accel, enc = delivery_encoder(
@@ -122,7 +122,7 @@ def encode(
         choices = delivery_choices(ctx)
     r = fps_rational(fps)
     rate = f"{r.numerator}/{r.denominator}"
-    gf = ctx.w(f"{dst.stem}.filter")  # one per output: the master and the shorts encode at the same time (ADR 0017)
+    gf = ctx.w(f"{dst.stem}.filter")  # one per output: the master and the shorts encode at the same time (ADR 0020)
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
     last_err = ""
     for ch in choices:

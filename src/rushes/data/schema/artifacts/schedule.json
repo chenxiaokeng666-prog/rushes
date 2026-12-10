@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.schedule/1",
   "title": "The run's schedule (work/schedule.json)",
-  "description": "Written by the runner while a run goes (ADR 0017): the derived stage graph and, per stage, its lane, what it waits on, its schedule state and its start and end (Unix seconds). rushes status --json and the GUI read it.",
+  "description": "Written by the runner while a run goes (ADR 0020): the derived stage graph and, per stage, its lane, what it waits on, its schedule state and its start and end (Unix seconds). rushes status --json and the GUI read it.",
   "type": "object",
   "required": ["schema", "mode", "deps", "stages"],
   "properties": {

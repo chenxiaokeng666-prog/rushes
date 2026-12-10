@@ -379,7 +379,7 @@ ENCODES = ["auto", "cpu", "cuda", "vaapi", "qsv", "amf", "videotoolbox"]  # hard
 
 
 def delivery_encoder(encode: str, accel: str, codec: str = "h264", caps: dict | None = None) -> tuple[str, str]:
-    """(accel, encoder) for the delivery encode: ``hardware.encode`` apart from ``hardware.accel`` (ADR 0017, finding
+    """(accel, encoder) for the delivery encode: ``hardware.encode`` apart from ``hardware.accel`` (ADR 0020, finding
     23). A named encoder is used when it works (else CPU, like `pick_encoder`). ``auto`` takes the best *working* local
     encoder from the probe cache whatever ``accel`` says; an encoder-only ``accel`` (vaapi, qsv, amf, videotoolbox: the
     hardware profiles) is tried first, a model backend (cuda for a remote worker) is not a wish for its encoder."""

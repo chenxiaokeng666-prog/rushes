@@ -7,7 +7,7 @@ writes=[...])` (`src/rushes/pipeline.py`). It reads files from the run folder an
 writes files. It never reads global state, never prompts, and raises `StageFailed` with an actionable message when it
 cannot go on. `needs` are the run-folder artefacts it reads and `writes` the files it may write besides its outputs:
 the stage graph is derived from them (below), and two tests check them against what each stage really reads and
-writes (ADR 0017).
+writes (ADR 0020).
 
 ```text
 <take>/                      your media (+ optional edits.json, transcript.json)

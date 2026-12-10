@@ -47,7 +47,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "schedule": (
             S,
-            "How a run orders its stages (ADR 0017): dag = each stage starts as soon as its inputs exist, independent "
+            "How a run orders its stages (ADR 0020): dag = each stage starts as soon as its inputs exist, independent "
             "stages run at once; serial = one at a time in the listed order (debugging). rushes run --serial and "
             "RUSHES_SERIAL=1 also force serial.",
             {"enum": ["dag", "serial"]},

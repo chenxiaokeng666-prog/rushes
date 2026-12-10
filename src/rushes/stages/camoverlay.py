@@ -55,7 +55,7 @@ WARN_SHARE = 0.5  # fewer drawn pieces than this share: a warning in camoverlay.
 
 
 def _cutout(profile: object) -> bool:
-    """Only the cut-out style reads the matte: the other styles never wait for it (ADR 0017)."""
+    """Only the cut-out style reads the matte: the other styles never wait for it (ADR 0020)."""
     return bool(profile.get("camoverlay.enabled", False)) and profile.get("camoverlay.style") == "cutout"  # type: ignore[attr-defined]
 
 

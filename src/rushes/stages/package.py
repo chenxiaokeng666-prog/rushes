@@ -1,6 +1,6 @@
 """package: title, description, tags, chapters and upload metadata, from the transcript, the plan and the EDL.
 
-It needs neither the master nor its gate, so it runs while the picture is made (ADR 0017); `rushes publish` still
+It needs neither the master nor its gate, so it runs while the picture is made (ADR 0020); `rushes publish` still
 refuses a master that failed qa.
 
 An LLM (optional) proposes title variants, a description lead, tags and thumbnail text; code scores the titles, writes

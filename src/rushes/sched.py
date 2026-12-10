@@ -1,4 +1,4 @@
-"""The stage graph and the DAG executor (ADR 0017).
+"""The stage graph and the DAG executor (ADR 0020).
 
 The graph is derived, never written by hand: stage B depends on stage A when one of B's declared ``needs`` (run-folder
 artefacts, globs allowed) matches one of A's ``outputs`` or ``writes``. ``Executor`` runs a graph: a stage starts as
@@ -145,7 +145,7 @@ class Executor:
 
     ``slots(lane)`` is how many stages a lane runs at once; ``budget_gb`` the memory every running stage's placement
     shares (a stage larger than the budget runs when nothing else does). ``serial`` runs one stage at a time in
-    ``names`` order and stops at the first failure (the pre-0017 behaviour). ``on_state(name, state, placement,
+    ``names`` order and stops at the first failure (the pre-0020 behaviour). ``on_state(name, state, placement,
     waits_on)`` hears every change (``waiting`` with what it waits on, ``running``, ``done``, ``failed``,
     ``cancelled``); ``missing(name)`` lists what a stage that is not ready yet waits for (default: its dependencies).
     """

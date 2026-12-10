@@ -47,7 +47,7 @@ profile to another never re-runs a 13-minute analyze unless a key it reads chang
 
 ## Running at once without confusing the cache
 
-Stages run concurrently (ADR 0017), so the record of who wrote a file is kept inside each stage's declared footprint
+Stages run concurrently (ADR 0020), so the record of who wrote a file is kept inside each stage's declared footprint
 (`outputs` and `writes`): a file a sibling wrote at the same time is never taken for this stage's. A missing
 declaration costs a content key for the consumers (slower), never a wrong key; a test checks the declarations against
 what the sample run really read and wrote. Every update of `state.json` and of the rush hash memo holds one lock.

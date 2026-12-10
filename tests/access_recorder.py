@@ -1,4 +1,4 @@
-"""Record which run-folder files each stage reads and writes (ADR 0017, the declaration check).
+"""Record which run-folder files each stage reads and writes (ADR 0020, the declaration check).
 
 ``sys.addaudithook`` sees every ``open`` (Python file access), ``os.rename`` (also ``os.replace``: atomic writes) and
 ``subprocess.Popen`` (ffmpeg and other programs: the paths in their arguments). Each access is attributed to the stage

@@ -178,7 +178,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     prof = _load(args)
     outdir = _outdir(take, prof.name, args.out)
     st = load_state(Ctx(take=take, outdir=outdir, profile=prof))
-    # the lanes of the last (or the running) run, for the GUI (ADR 0017): lane, what it waits on, its schedule state
+    # the lanes of the last (or the running) run, for the GUI (ADR 0020): lane, what it waits on, its schedule state
     sched = load_schedule(outdir)
     for k, rec in (sched.get("stages") or {}).items():
         row = st["stages"].setdefault(k, {})

@@ -1,4 +1,4 @@
-"""The take-level stage store (ADR 0017, addendum to ADR 0005; clean-install finding 28).
+"""The take-level stage store (ADR 0020, addendum to ADR 0005; clean-install finding 28).
 
 Stages whose result depends only on the take and their own key (``@stage(share=True)``: ingest, analyze, transcribe)
 keep a copy of what they produced in ``<take>/_rushes/stages/<stage>/<key>/`` (next to the take's rush hash memo), with

@@ -1,4 +1,4 @@
-"""The ``asr`` port: speech in, word-timed words out (ADR 0017, clean-install finding 10).
+"""The ``asr`` port: speech in, word-timed words out (ADR 0020, clean-install finding 10).
 
 ``AsrReq(audio, model, language, prompt)`` -> ``AsrRes(words)``: ``audio`` is the 16 kHz mono voice the transcribe
 stage made, ``words`` are ``{"w", "t0", "t1"}`` in seconds of that audio. Behind the normal engine selection, so a
