@@ -2,6 +2,7 @@
 raw transcript. Property: for random takes, EDLs and trims, every caption word is a kept word, in take order, each
 kept word is shown once, and every cue's source range (w0..w1) holds exactly its words and no removed word."""
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -58,18 +59,29 @@ def test_clean_verbatim_respects_grammatical_doubles_and_caption_override_text()
     assert changed_spans == [(0, 4)]
 
 
-def _clean_words(texts, times=None, *, chunks=None, cuts=()):
+def _clean_words(texts, times=None, *, chunks=None, cuts=(), lang="en", trims=()):
     times = times or [(i * 0.3, i * 0.3 + 0.2) for i in range(len(texts))]
     words = [{"i": i, "w": w, "t0": t0, "t1": t1} for i, (w, (t0, t1)) in enumerate(zip(texts, times))]
     tokens = [[t0, t1, w] for w, (t0, t1) in zip(texts, times)]
     chunks = chunks or [tokens]
-    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words, [], cuts=cuts)
+    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words, list(trims), cuts=cuts, lang=lang)
     return cleaned
 
 
 def test_clean_verbatim_keeps_repeat_after_sentence_end():
     cleaned = _clean_words(["Stop.", "Stop", "right", "there."])
     assert [w[2] for w in cleaned[0]] == ["Stop.", "Stop", "right", "there."]
+
+
+@pytest.mark.parametrize("ending", ['Go."', "Go?)", "Go!]", "Go.’"])
+def test_clean_verbatim_keeps_repeat_after_sentence_end_before_closing_punctuation(ending):
+    cleaned = _clean_words([ending, "Go", "now."])
+    assert [w[2] for w in cleaned[0]] == [ending, "Go", "now."]
+
+
+def test_clean_verbatim_keeps_repeat_after_standalone_sentence_punctuation():
+    cleaned = _clean_words(["Go", ".", "Go", "now."])
+    assert [w[2] for w in cleaned[0]] == ["Go", ".", "Go", "now."]
 
 
 def test_clean_verbatim_collapses_short_repeat_inside_a_sentence():
@@ -88,6 +100,32 @@ def test_clean_verbatim_hidden_filler_punctuation_still_ends_the_sentence():
     assert [w[2] for w in cleaned[0]] == ["Go", "Go", "now."]
 
 
+@pytest.mark.parametrize("hidden", ['um."', "um?)", "."])
+def test_clean_verbatim_hidden_sentence_punctuation_before_closer_keeps_repeat(hidden):
+    texts = ["Go", hidden, "Go", "now."]
+    trims = [{"reason": "filler", "w0": 1, "w1": 1, "action": "keep"}]
+    cleaned = _clean_words(texts, trims=trims)
+    assert [w[2] for w in cleaned[0]] == ["Go", "Go", "now."]
+
+
+@pytest.mark.parametrize("lang", ["en", "en-US", "auto", "AUTO"])
+def test_clean_verbatim_keeps_english_grammatical_doubles_for_en_and_auto(lang):
+    cleaned = _clean_words("I had had that that what it is is enough.".split(), lang=lang)
+    assert [w[2] for w in cleaned[0]] == "I had had that that what it is is enough.".split()
+
+
+@pytest.mark.parametrize("lang", ["fr", "und", ""])
+def test_clean_verbatim_non_english_repeat_requires_close_unpunctuated_tokens(lang):
+    close = _clean_words(["vite", "vite", "maintenant"], lang=lang)
+    far = _clean_words(["vite", "vite", "maintenant"], times=[(0.0, 0.1), (0.41, 0.5), (0.6, 0.7)], lang=lang)
+    punctuated = _clean_words(["vite,", "vite", "maintenant"], lang=lang)
+    apostrophe = _clean_words(["aujourd'hui", "aujourd'hui", "encore"], lang=lang)
+    assert [w[2] for w in close[0]] == ["vite", "maintenant"]
+    assert [w[2] for w in far[0]] == ["vite", "vite", "maintenant"]
+    assert [w[2] for w in punctuated[0]] == ["vite,", "vite", "maintenant"]
+    assert [w[2] for w in apostrophe[0]] == ["aujourd'hui", "aujourd'hui", "encore"]
+
+
 def test_clean_verbatim_unpunctuated_hidden_filler_is_transparent_to_repeats():
     """A kept filler is only a display omission, so ``and um and`` follows the adjacent-repeat rule."""
     texts = ["and", "um", "and"]
@@ -98,6 +136,13 @@ def test_clean_verbatim_unpunctuated_hidden_filler_is_transparent_to_repeats():
     cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words, trims, filler_mode="keep")
 
     assert [w[2] for w in cleaned[0]] == ["and"]
+
+
+def test_clean_verbatim_punctuated_hidden_filler_breaks_repeat_contiguity():
+    texts = ["and", "um,", "and"]
+    trims = [{"reason": "filler", "w0": 1, "w1": 1, "action": "keep"}]
+    cleaned = _clean_words(texts, trims=trims)
+    assert [w[2] for w in cleaned[0]] == ["and", "and"]
 
 
 def test_clean_verbatim_hidden_false_start_breaks_repeat_contiguity():

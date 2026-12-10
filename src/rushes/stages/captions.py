@@ -95,6 +95,8 @@ class Reading:
 
 MERGE_GAP = 1.2  # never merge two cues across a pause longer than this (s)
 CLEAN_REPEAT_MAX_GAP = 0.6  # only collapse a stutter with no meaningful pause between its words
+CLEAN_REPEAT_NON_EN_MAX_GAP = 0.3
+_SENTENCE_END = re.compile(r"""[.?!]["'\N{RIGHT SINGLE QUOTATION MARK}\N{RIGHT DOUBLE QUOTATION MARK}»›)\]}>」』】〕〉》]*$""")
 # Output word times are stored to the microsecond, so a piece shifted by a frame moves its words' differences by up to
 # 2 us. Every grouping decision in seconds compares with this tolerance, always in the same direction, so a time that
 # sits exactly on a threshold (a 0.5 s pause, a 1.2 s gap) is decided the same way before and after the shift.
@@ -103,6 +105,16 @@ EPS_T = 1e-5
 
 def flash_frames(fps: float) -> int:
     return max(1, math.ceil(MIN_FLASH_S * fps - 1e-6))
+
+
+def _ends_sentence(text: str) -> bool:
+    """Whether terminal sentence punctuation is optionally followed only by closing punctuation."""
+    return bool(_SENTENCE_END.search(text))
+
+
+def _has_punctuation(text: str) -> bool:
+    """Whether a token contains anything other than letters or digits."""
+    return any(not char.isalnum() for char in text)
 
 
 def reading_rules(C: dict, fps: float | None = None) -> Reading:
@@ -410,10 +422,11 @@ def clean_caption_chunks(
 
     Kept repeat and false-start decisions are hidden; kept fillers are hidden when the profile itself keeps fillers.
     Immediate duplicate display words are also collapsed within a sentence when they are close and no edit cut lies
-    between them, except the language's grammatical doubles. An unpunctuated hidden filler is transparent to this
-    rule; every other hidden word breaks contiguity, and sentence-final punctuation still ends the sentence. A cue
-    made only of hidden words retains its final word, so every cue remains renderable. An explicit caption text
-    override protects its cue here; ``apply_overrides`` replaces it afterward exactly as written.
+    between them. English and auto-detected speech preserve known grammatical doubles. Other languages require an
+    especially short gap and punctuation-free tokens. An unpunctuated hidden filler is transparent to this rule;
+    every other hidden word breaks contiguity, and sentence-final punctuation still ends the sentence. A cue made only
+    of hidden words retains its final word, so every cue remains renderable. An explicit caption text override protects
+    its cue here; ``apply_overrides`` replaces it afterward exactly as written.
     """
     spans = chunk_spans(chunks, src_idx)
     word_i = [int(w.get("i", k)) for k, w in enumerate(words)]
@@ -430,7 +443,10 @@ def clean_caption_chunks(
 
     by_i = {int(w.get("i", k)): w for k, w in enumerate(words)}
     override_starts = {ms(float(o["t"])) for o in overrides or [] if o.get("text") is not None}
-    doubles = trims_mod._DOUBLES.get((lang or "en").split("-")[0].lower(), set())
+    lng = (lang or "").split("-")[0].lower()
+    english_rules = lng in {"en", "auto"}
+    doubles = trims_mod._DOUBLES["en"] if english_rules else set()
+    max_gap = CLEAN_REPEAT_MAX_GAP if english_rules else CLEAN_REPEAT_NON_EN_MAX_GAP
     out: list[list[list]] = []
     at = 0
     for chunk, span in zip(chunks, spans):
@@ -442,7 +458,7 @@ def clean_caption_chunks(
         for token, source_i in zip(chunk, indices):
             n = trims_mod.norm(token[2])
             if not protected and source_i in hidden:
-                if re.search(r"[.?!]$", token[2]) or hidden[source_i] != {"filler"}:
+                if _has_punctuation(token[2]) or hidden[source_i] != {"filler"}:
                     previous = None
                 continue
             repeated = (
@@ -451,16 +467,19 @@ def clean_caption_chunks(
                 and n
                 and n == trims_mod.norm(previous[2])
                 and n not in doubles
-                and not re.search(r"[.?!]$", previous[2])
-                and token[0] - previous[1] <= CLEAN_REPEAT_MAX_GAP + EPS_T
+                and not _ends_sentence(previous[2])
+                and token[0] - previous[1] <= max_gap + EPS_T
+                and (english_rules or not (_has_punctuation(previous[2]) or _has_punctuation(token[2])))
                 and not any((previous[0] + previous[1]) / 2 < cut <= (token[0] + token[1]) / 2 for cut in cuts)
             )
             if repeated:
-                previous = None if re.search(r"[.?!]$", token[2]) else token
+                previous = None if _ends_sentence(token[2]) else token
                 continue
             cleaned.append(token)
-            if n:
-                previous = None if re.search(r"[.?!]$", token[2]) else token
+            if _ends_sentence(token[2]) or not n:
+                previous = None
+            else:
+                previous = token
         if not cleaned:  # a cue is never empty
             cleaned = [chunk[-1]]
         out.append(cleaned)
