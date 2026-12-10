@@ -214,3 +214,12 @@ def test_platform_word_is_the_only_string_allowed(tmp_path):
     (tmp_path / "bad.toml").write_text('[audio]\ntarget_lufs = "loud"\n')
     errs = P.validate(P.load("bad", [str(tmp_path)], validate_it=False))
     assert any("audio.target_lufs" in e for e in errs)
+
+
+def test_turning_refine_on_warns():
+    from rushes.profiles import load, warnings
+
+    prof = load("talking-head", overrides=["matte.enabled=true", "matte.refine=colour"])
+    assert any("matte.refine = colour" in w and "experimental" in w for w in warnings(prof))
+    off = load("talking-head", overrides=["matte.enabled=true"])
+    assert not any("matte.refine" in w for w in warnings(off))

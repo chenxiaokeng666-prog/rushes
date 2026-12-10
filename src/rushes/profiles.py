@@ -395,6 +395,13 @@ def warnings(prof: Profile) -> list[str]:
             "matte's soft edge can leave out-of-range pixels in the blur's band. For a blurred master that must pass qa on any footage, "
             "use matte/birefnet, on a GPU or a remote worker (docs/how-to/background-blur.md)"
         )
+    refine = str(prof.get("matte.refine") or "off")
+    if prof.get("matte.enabled") and refine != "off":
+        src = prof.source.get("matte.refine", "?")
+        out.append(
+            f"matte.refine = {refine} (in {src}) is experimental: it costs 2-3x the matte on CPU, can leave seams and holes, "
+            "and the matte_refine_area / matte_refine_blocks qa gates may fail the run (docs/stages/matte.md)"
+        )
     return out
 
 

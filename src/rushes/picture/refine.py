@@ -42,7 +42,7 @@ REACH = 0.01  # wide-scale weight of sure subject under which a background-side 
 KEEP_ABOVE = 0.9  # alpha the matte gave above this is never lowered
 SIDE_LO = np.float32(0.4999)  # the most a background-side band pixel may become
 GUIDE_EPS = 1e-3
-# refine_checks limits (qa): share of the coarse subject area lost inside the person's box; border / inside ratio
+# refine_checks limits (qa): share of the coarse subject area lost inside the coarse subject's bounding box; border / inside ratio
 MAX_AREA_LOSS = 0.01
 MAX_BLOCKINESS = 1.5
 _BLOCKS = (2, 4, 8, 16)
@@ -202,7 +202,7 @@ def blockiness(alpha: np.ndarray, band_only: bool = True) -> float:
 
 
 def refine_checks(coarse: np.ndarray, refined: np.ndarray, box: tuple[slice, slice] | None = None, blocks: bool = True) -> dict:
-    """``area_loss``: the share of the coarse matte's subject (alpha >= 0.5) inside ``box`` (the person's box; the
+    """``area_loss``: the share of the coarse matte's subject (alpha >= 0.5) inside ``box`` (the coarse subject's bounding box; the
     whole frame without one) that the refined matte no longer holds at 0.5 or more, plus the alpha mass lost where the
     coarse matte was above ``KEEP_ABOVE``; ``blockiness`` of the refined band minus that of the coarse one (only what the
     refinement added counts), plus 1 (1.0 without ``blocks``: not measured). ``box`` defaults to the coarse subject's

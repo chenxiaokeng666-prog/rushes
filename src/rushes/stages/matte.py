@@ -228,10 +228,14 @@ def resolve_refine(value: str | None, engine_id: str) -> str:
 
 def _key_values(ctx: Ctx, values: dict) -> dict:
     """The stage key's profile values with ``matte.refine`` resolved for the engine in front; dropped when ``off``."""
-    if "matte.refine" not in values or not values.get("matte.enabled"):
+    raw = values.get("matte.refine")
+    if raw in (None, "off") or not values.get("matte.enabled"):
+        # off (the default) never selects an engine: key computation stays free and never touches a remote worker
         return {k: v for k, v in values.items() if k != "matte.refine"}
+    if raw != "auto":
+        return values  # a method named outright runs whatever the engine
     try:
-        engine_id = ctx.engines.select("matte").manifest.id
+        engine_id = ctx.engines.select("matte", probe=True).manifest.id
     except Exception:  # noqa: BLE001 - no engine here: the stage fails at run time; keep the raw value in the key
         return values
     method = resolve_refine(values["matte.refine"], engine_id)

@@ -127,3 +127,25 @@ def test_cropped_subject_fails_the_area_check():
     cut[:20, :] = 0.0  # the crown gone
     c = refine_checks(coarse, cut, (slice(0, 120), slice(140, 320)))
     assert c["area_loss"] > MAX_AREA_LOSS
+
+
+def test_refine_off_key_never_selects_an_engine():
+    """matte.refine off (the default) or unset: the key needs no engine, so it never asks a (possibly busy) worker."""
+    import types
+
+    from rushes.stages.matte import _key_values
+
+    calls = []
+
+    def select(family, **kw):  # noqa: ANN001, ANN003
+        calls.append((family, kw.get("probe", False)))
+        return types.SimpleNamespace(manifest=types.SimpleNamespace(id="matte/mediapipe-selfie"))
+
+    ctx = types.SimpleNamespace(engines=types.SimpleNamespace(select=select))
+    for raw in ("off", None):
+        vals = {"matte.enabled": True, "matte.engine": "auto"} | ({"matte.refine": raw} if raw else {})
+        assert "matte.refine" not in _key_values(ctx, vals)
+    assert calls == []
+    assert _key_values(ctx, {"matte.enabled": True, "matte.refine": "colour"})["matte.refine"] == "colour" and calls == []
+    _key_values(ctx, {"matte.enabled": True, "matte.refine": "auto"})
+    assert calls == [("matte", True)]  # auto resolves against the engine in front, probing only

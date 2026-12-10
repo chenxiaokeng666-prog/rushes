@@ -37,8 +37,8 @@ stays exactly 1; an edge-aware guided filter on the frame smooths the change. Ea
 its coarse matte (`refine_area_loss`, `refine_blockiness` in `matte.json`; the `matte_refine_area` and
 `matte_refine_blocks` qa gates).
 
-**Why it is off by default.** On the 1080p benchmark interview it lowers `bokeh_band_range` but does not look better
-than the raw MediaPipe matte: a vertical seam at the side of the crown, slivers along the shoulder, a hole carved into
+**Why it is off by default.** On the 1080p benchmark interview it does not lower `bokeh_band_range` (it is worse than raw on the benchmark
+windows, 1.1e-2 against 8.9e-3) and does not look better than the raw MediaPipe matte: a vertical seam at the side of the crown, slivers along the shoulder, a hole carved into
 the globe beside the hand and stair-stepped wrist edges, where the frame's colours cannot tell subject from
 background. A pixel metric that improves while the picture gets worse is not a fix, and it costs 2 to 3 times the
 matte's own time on CPU. Use `matte/birefnet` (a GPU or a remote worker) for a blurred master that must pass qa;
