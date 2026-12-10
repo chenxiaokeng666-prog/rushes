@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
 from ctypes import CDLL, c_int
@@ -17,17 +19,85 @@ def _write_result(path: Path, result: dict) -> None:
     temporary.replace(path)
 
 
-def _become_child_subreaper() -> None:
-    if not sys.platform.startswith("linux"):
-        return
+def _become_child_subreaper() -> bool:
     try:
         libc = CDLL(None, use_errno=True)
         prctl = libc.prctl
         prctl.argtypes = [c_int, c_int, c_int, c_int, c_int]
         prctl.restype = c_int
-        prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+        return prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
     except (AttributeError, OSError):
-        pass
+        return False
+
+
+def _linux_children(pid: int) -> set[int]:
+    children: set[int] = set()
+    try:
+        paths = tuple(Path(f"/proc/{pid}/task").glob("*/children"))
+    except OSError:
+        return children
+    for path in paths:
+        try:
+            children.update(int(value) for value in path.read_text().split())
+        except (OSError, ValueError):
+            continue
+    return children
+
+
+def _linux_descendants(root: int) -> set[int]:
+    pending = {root}
+    descendants: set[int] = set()
+    while pending:
+        children = _linux_children(pending.pop()) - descendants
+        descendants.update(children)
+        pending.update(children)
+    return descendants
+
+
+def _kill_and_reap_descendants() -> None:
+    while True:
+        for pid in _linux_descendants(os.getpid()):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            pid, _status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            time.sleep(0.005)
+
+
+def _supervise(request_path: Path, result_path: Path) -> int:
+    if not _become_child_subreaper():
+        return 1
+
+    terminating = False
+
+    def terminate(_signum, _frame) -> None:  # noqa: ANN001
+        nonlocal terminating
+        terminating = True
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    worker = subprocess.Popen(  # noqa: S603 - fixed interpreter and package-owned module
+        [sys.executable, "-m", "rushes.cards_browser", "--worker", str(request_path), str(result_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    returncode = 128 + signal.SIGTERM
+    try:
+        while not terminating:
+            try:
+                returncode = worker.wait(timeout=0.05)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        _kill_and_reap_descendants()
+        signal.signal(signal.SIGTERM, previous)
+    return returncode
 
 
 def _playwright_manager():  # noqa: ANN202
@@ -162,12 +232,28 @@ def _capture(request: dict) -> dict:
         _stop_quietly(pw, manager)
 
 
-def main() -> int:
-    _become_child_subreaper()
-    request_path, result_path = map(Path, sys.argv[1:3])
+def _spawn_test_detached_child(marker: str) -> None:
+    code = "from pathlib import Path; import os,sys,time; Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
+    subprocess.Popen(  # noqa: S603 - fixed interpreter and test-only child program
+        [sys.executable, "-c", code, marker],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 1
+    while not Path(marker).is_file() and time.monotonic() < deadline:
+        time.sleep(0.005)
+
+
+def _work(request_path: Path, result_path: Path) -> int:
     try:
         request = json.loads(request_path.read_text())
-        value = _browser_info() if request["operation"] == "info" else _capture(request)
+        if marker := os.environ.get("_RUSHES_TEST_CARDS_DETACHED_CHILD"):
+            _spawn_test_detached_child(marker)
+            value = {}
+        else:
+            value = _browser_info() if request["operation"] == "info" else _capture(request)
         result = {"ok": True, "value": value}
     except Exception as error:  # noqa: BLE001 - errors cross the process boundary as inert data
         result = {
@@ -177,6 +263,15 @@ def main() -> int:
         }
     _write_result(result_path, result)
     return 0
+
+
+def main() -> int:
+    worker = len(sys.argv) > 1 and sys.argv[1] == "--worker"
+    offset = 2 if worker else 1
+    request_path, result_path = map(Path, sys.argv[offset : offset + 2])
+    if sys.platform.startswith("linux") and not worker:
+        return _supervise(request_path, result_path)
+    return _work(request_path, result_path)
 
 
 if __name__ == "__main__":

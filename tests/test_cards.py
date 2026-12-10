@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import ntpath
+import nturl2path
 import os
 import subprocess
 import sys
 import threading
 import time
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from urllib.request import url2pathname
 
 import pytest
 from PIL import Image
@@ -364,6 +367,26 @@ def test_local_route_allows_only_discovered_page_files(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    ("url", "decoder", "path_type", "expected"),
+    [
+        ("file:///tmp/source%20card.html", url2pathname, Path, Path("/tmp/source card.html")),
+        (
+            "file:///C:/source%20card.html",
+            nturl2path.url2pathname,
+            PureWindowsPath,
+            PureWindowsPath(ntpath.join("C:\\", "source card.html")),
+        ),
+        ("file://server/share/card.html", url2pathname, Path, None),
+        ("file://server/share/card.html", nturl2path.url2pathname, PureWindowsPath, None),
+    ],
+)
+def test_file_url_path_uses_os_semantics_and_refuses_hosts(url, decoder, path_type, expected):  # noqa: ANN001
+    from rushes.cards import _file_url_path
+
+    assert _file_url_path(url, decoder=decoder, path_type=path_type) == expected
+
+
 def test_capture_deadline_kills_a_wedged_start_process_group(tmp_path, monkeypatch):
     from rushes.cards import capture_html
 
@@ -398,6 +421,24 @@ def test_browser_info_deadline_kills_a_wedged_start_process_group(tmp_path, monk
     group = int(group_file.read_text())
     with pytest.raises(ProcessLookupError):
         os.killpg(group, 0)
+
+
+def test_worker_exit_kills_a_detached_child(tmp_path, monkeypatch):
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux subreaper test")
+
+    from rushes.cards import _run_browser
+
+    marker = tmp_path / "detached-pid"
+    monkeypatch.setenv("_RUSHES_TEST_CARDS_DETACHED_CHILD", str(marker))
+
+    _run_browser({"operation": "info"}, 2_000)
+
+    pid = int(marker.read_text())
+    deadline = time.monotonic() + 2
+    while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not Path(f"/proc/{pid}").exists()
 
 
 def _process_label(pid: int) -> str:
