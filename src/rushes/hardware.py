@@ -190,6 +190,16 @@ def _group_ids() -> list[int]:
         return []
 
 
+def _is_char_device(path: str) -> bool:
+    """A character device node (a GPU node), not a directory such as /dev/nvidia-caps or a stray file."""
+    import stat  # noqa: PLC0415
+
+    try:
+        return stat.S_ISCHR(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _dev_group(path: str) -> tuple[str, int | None]:
     """The owning group of a device node: (name, gid); ("", None) when unknown."""
     try:
@@ -213,6 +223,8 @@ def gpu_devices() -> list[dict]:
     out = []
     for pattern in GPU_DEVICE_GLOBS:
         for path in sorted(glob.glob(pattern)):
+            if not _is_char_device(path):
+                continue
             name, gid = _dev_group(path)
             out.append({"path": path, "access": _dev_access(path), "group": name, "gid": gid, "in_group": gid in groups})
     return out
@@ -225,7 +237,7 @@ def device_hints(devices: list[dict]) -> list[str]:
         if d["access"]:
             continue
         what = "NVENC" if "/nvidia" in d["path"] else "VAAPI / QSV"
-        if d["group"] and not d["in_group"]:
+        if d["group"] and d["gid"] not in (0, None) and not d["in_group"]:  # never suggest joining root
             hints.append(
                 f"{what} unavailable: {d['path']} is not accessible (not in group {d['group']}): "
                 f"sudo usermod -aG {d['group']} $USER, then log out and back in"
@@ -407,16 +419,20 @@ def cgroup_limit_gb(proc_cgroup: str | None = None, root: str | None = None) -> 
     """The memory limit of this process's cgroup v2 in GB and the file it comes from, or None (no limit, not Linux,
     no cgroup v2): the path from ``proc_cgroup`` (``/proc/self/cgroup``, its ``0::<path>`` line), then ``memory.max``
     and ``memory.high`` at that path under ``root`` (``/sys/fs/cgroup``) and at every parent up to ``root``, the
-    lowest value that is not ``max``. A cgroup v1 ``memory/memory.limit_in_bytes`` at ``root`` counts too."""
+    lowest value that is not ``max``. Under cgroup v1, ``memory/<path>/memory.limit_in_bytes`` for the process's own
+    ``N:memory:<path>`` line and its parents counts too."""
     proc_cgroup = proc_cgroup or PROC_CGROUP
     base = Path(root or CGROUP_ROOT)
-    rel = ""
+    rel, rel_v1 = "", ""
     try:
         for line in Path(proc_cgroup).read_text().splitlines():
             if line.startswith("0::"):
                 rel = line[3:].strip()
+            parts_v1 = line.split(":", 2)
+            if len(parts_v1) == 3 and "memory" in parts_v1[1].split(","):
+                rel_v1 = parts_v1[2].strip()
     except OSError:
-        rel = ""
+        rel, rel_v1 = "", ""
     parts = [p for p in rel.split("/") if p and p not in (".", "..")]
     found: list[tuple[int, str]] = []
     for depth in range(len(parts), -1, -1):
@@ -425,10 +441,12 @@ def cgroup_limit_gb(proc_cgroup: str | None = None, root: str | None = None) -> 
             v = _read_int(str(d / name))
             if v:
                 found.append((v, str(d / name)))
-    v1 = base / "memory" / "memory.limit_in_bytes"
-    v = _read_int(str(v1))
-    if v and v < 1 << 60:  # v1 reports "no limit" as a huge number
-        found.append((v, str(v1)))
+    v1_parts = [p for p in rel_v1.split("/") if p and p not in (".", "..")]
+    for depth in range(len(v1_parts), -1, -1):  # cgroup v1: the process's own memory cgroup, then its parents
+        v1 = base.joinpath("memory", *v1_parts[:depth], "memory.limit_in_bytes")
+        v = _read_int(str(v1))
+        if v and v < 1 << 60:  # v1 reports "no limit" as a huge number
+            found.append((v, str(v1)))
     if not found:
         return None
     v, where = min(found)

@@ -714,3 +714,30 @@ def test_thumbs_cutout_fetches_its_model_under_auto_fetch_core(ctx_factory, monk
     matte, reason = T._cutout_engine(ctx)
     assert reason is None and matte.manifest.id == "matte/birefnet" and fetched == ["birefnet-general-lite"]
     assert not [x for x in sink.getvalue().splitlines() if '"notice"' in x]
+
+
+@ffmpeg_only
+def test_cutout_moves_to_the_local_choice_when_a_worker_only_engine_refuses(tmp_path):
+    """Review round 1 (#26): the cut-out's engine was chosen because only the worker can run it; the worker refuses
+    (busy) at run time, so the cut-out uses the local choice instead of losing the subject."""
+    from rushes.engines import EngineError
+
+    class Refuses:
+        manifest = fake_matte("disc", id="matte/worker-only").manifest
+
+        def probe(self, b):  # noqa: ANN001, ANN201
+            return True
+
+        def run(self, req, ctx):  # noqa: ANN001, ANN201
+            raise EngineError("unavailable", "remote worker busy: a game is running")
+
+    frame = tmp_path / "frame.png"
+    Image.new("RGB", (640, 360), (90, 120, 150)).save(frame)
+    local = fake_matte("disc", id="matte/local-choice")
+    bound = BoundEngine(Refuses(), ("remote:cuda",))
+    bound.local = BoundEngine(local, ("cpu",))
+    png, info = cutout(frame, bound)
+    assert info["engine"] == "matte/local-choice" and info["backend"] == "cpu" and Image.open(png).mode == "RGBA"
+    bound.local = None
+    with pytest.raises(EngineError):
+        cutout(frame, bound)

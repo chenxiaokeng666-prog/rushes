@@ -410,7 +410,9 @@ class Client:
         except (urllib.error.URLError, OSError, TimeoutError) as e:
             raise EngineError(
                 "unavailable",
-                f"remote worker {self.cfg.url} unreachable ({method} {path.split('?')[0]}): {getattr(e, 'reason', e)}",
+                redact_url(
+                    f"remote worker {self.cfg.url} unreachable ({method} {path.split('?')[0]}): {getattr(e, 'reason', e)}"
+                ),
                 fix="start the worker (python -m rushes.worker serve) or unset RUSHES_REMOTE_URL",
             ) from e
 
@@ -520,6 +522,19 @@ class Client:
             tmp.unlink(missing_ok=True)
             log(f"remote: cannot keep the worker's health answer ({e})")
 
+    def busy_reason(self) -> str:
+        """Why the worker is busy right now ("" when it is free or does not answer): a busy answer to the health check
+        (a gate's 503) or a health of 200 whose ``busy`` field names a reason (the worker's ``--busy-cmd``). Asks the
+        health once per client; never waits."""
+        try:
+            h = self.health()
+        except WorkerBusy as e:
+            return e.reason or "busy"
+        except EngineError:
+            return ""
+        b = h.get("busy")
+        return (b if isinstance(b, str) and b else "busy") if b else ""
+
     def health_or_known(self) -> dict:
         """`health`; while the worker is busy, its last known answer (`known`) when there is one. What engine choice
         and cache keys read, so a busy worker keeps its backends, model choice and keys."""
@@ -552,7 +567,7 @@ class Client:
             if e.kind != "unavailable" or isinstance(e, WorkerBusy) or self.wake is None or self._woken or "token" in e.fix:
                 raise  # a busy worker is up: never woken
         self._woken = True
-        log(f"remote: worker {self.cfg.url} not answering; waking its machine")
+        log(redact_url(f"remote: worker {self.cfg.url} not answering; waking its machine"))
         self.wake()
         deadline = time.monotonic() + self.cfg.wake_timeout
         while True:
@@ -762,8 +777,10 @@ def offers(
 ) -> bool:
     """The configured worker advertises a GPU backend for ``engine`` (same id and version) that ``hardware.accel``
     allows (any under ``auto``; only that one when it names a model backend). Engine selection counts such an engine
-    as available even when no local backend passes its probe. Never waits and never raises: a busy worker answers from
-    its last known health (K2), so a cache key and the run choose the same engine."""
+    as available even when no local backend passes its probe. Never raises and never waits for a busy worker: a busy
+    worker answers from its last known health (K2), so a cache key and the run choose the same engine (a refusal at run
+    time then goes to the local choice, `BoundEngine.local`). It asks the worker's health once per process, so a
+    worker that does not answer may run the wake hook (``RUSHES_REMOTE_WAKE``) once, as engine selection always did."""
     g = _gate(engine, accel, env, remote, families)
     if g is None:
         return False
@@ -1019,13 +1036,21 @@ def wrap(
     return _front(engine, rem, remote_backends(engine, rem.client), backends, acc)
 
 
+_USERINFO = re.compile(r"(?i)\b(https?://)[^/@\s]*@")
+
+
+def redact_url(text: str) -> str:
+    """``text`` with any ``user:password@`` in an http(s) URL removed: what may go to a log."""
+    return _USERINFO.sub(r"\1", str(text))
+
+
 def _say_local(client: Client, engine_id: str, e: EngineError, backends: tuple[str, ...]) -> None:
     """Log once per worker and process why a configured worker is not used and that the run stays on this machine."""
     if client.said_local:
         return
     client.said_local = True
     where = f"on {backends[0]}" if backends else "on this machine"
-    log(f"remote: worker not used ({e.message}); {engine_id} and later model stages run locally {where}")
+    log(redact_url(f"remote: worker not used ({e.message}); {engine_id} and later model stages run locally {where}"))
 
 
 def _front(

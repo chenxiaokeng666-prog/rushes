@@ -64,14 +64,17 @@ machine without any GPU:
   as high as this machine's best backend (order: cuda, rocm, coreml, directml, openvino, mps, CPU last). A worker GPU
   that ranks below a local GPU comes after the local GPU, still before CPU.
 - An engine this machine cannot run at all (its runtime or weights are missing here) is still chosen when the worker
-  offers it.
+  offers it. If the worker then refuses the job (busy, gone) and `hardware.remote_busy` is not `fail`, the stage
+  runs this machine's own choice instead and records the move (`fallbacks`, a `remote_busy` notice naming it).
 - A worker that is unreachable or refuses the token is logged once (`remote: worker not used (...); ... run locally`)
   and the run stays on this machine.
 - The stage cache key records the same choice (a busy worker keeps its key from its last known health answer).
 - When the worker is busy and the stage falls back to this machine (possibly to another engine, when the worker's
   engine cannot run here), the result is keyed by what actually ran, and the state record keeps the planned key as
-  `planned_key`. While the worker stays busy a re-run is a cache hit (no CPU re-run every time); once the worker is
-  free the stage runs again on it.
+  `planned_key`. While the worker stays busy (a gate answers 503, or the worker's health says `busy` because its
+  `--busy-cmd` refuses jobs) a re-run is a cache hit (no CPU re-run every time); once the worker is free the stage
+  runs again on it.
+- Logged worker URLs never carry `user:password@`.
 
 - The thumbnail cut-out (one matte per candidate still) stays on this machine while `matte.enabled = false`, unless
   this machine cannot run it (BiRefNet's runtime or model missing): then it goes to a worker that offers

@@ -336,3 +336,25 @@ def test_auto_fetch_core_key_is_in_the_schema_and_off_by_default():
     from rushes.profiles import load
 
     assert load("talking-head").get("models.auto_fetch_core") is False
+
+
+def test_cli_fetch_core_with_an_id_is_a_usage_error(capsys):
+    assert main(["models", "fetch", "yunet", "--core", "--json"]) == EXIT["usage"]
+    assert "--core" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+def test_a_failed_auto_fetch_is_not_retried_in_the_same_run(server, ctx_factory, monkeypatch):
+    """Review round 1: no network, many thumbnail candidates: one fetch attempt per model per run, not one each."""
+    monkeypatch.setattr(models, "load", lambda path=None: _core_reg(server))
+    tries: list[str] = []
+
+    def offline(mid, **k):
+        tries.append(mid)
+        raise RushesError("stage_failed", f"{mid}: download failed: offline", fix="check the network")
+
+    monkeypatch.setattr(models, "fetch", offline)
+    ctx, sink = _run_ctx(ctx_factory, **{"models.auto_fetch_core": True})
+    for _ in range(4):
+        assert models.degraded(ctx, ["toy"], "thumbnails: no subject cut-out") is False
+    assert tries == ["toy"]
+    assert len([e for e in _evs(sink) if e["type"] == "notice"]) == 1

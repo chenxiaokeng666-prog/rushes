@@ -165,6 +165,7 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = Fa
     eng, backends = _resolve(
         port, choice, allow, accel, ctx.stage, offered=lambda e: offers(e, accel, remote=remote, families=families)
     )
+    worker_only = not backends
     notices: list[dict] = []
     eng, backends = wrap(
         eng,
@@ -185,6 +186,14 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = Fa
     bound = BoundEngine(eng, backends)
     bound.notices = notices
     check_params(port, bound, ctx)
+    if worker_only and backends and not probe:  # the worker may still refuse at run time: keep the local choice
+        try:
+            leng, lbackends = _resolve(port, choice, allow, accel, ctx.stage)
+            local = BoundEngine(leng, lbackends)
+            check_params(port, local, ctx)
+            bound.local = local
+        except RushesError:
+            pass  # nothing runs here: a refusal fails the stage, as before
     return bound
 
 

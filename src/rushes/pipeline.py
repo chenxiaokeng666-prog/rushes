@@ -374,7 +374,9 @@ def _run_inputs(ctx: Ctx, st: Stage) -> dict[str, str]:
 def _ran_engine_fp(ctx: Ctx, st: Stage, record: dict) -> str | None:
     """The engine part of the key for what actually ran, when it is not what the key planned: the planned engine was
     a remote worker's (``remote:<backend>`` in front) and the stage record says the work ended on another engine or
-    backend (a busy or failing worker: a local fallback, possibly a different local engine). None otherwise."""
+    backend (a busy or failing worker: a local fallback, possibly a different local engine). None otherwise. A mixed
+    result (some ranges on the worker, the rest here after a fallback) is keyed by the last engine and backend that
+    ran, so it is redone on the worker once it is free."""
     if not st.engine:
         return None
     used = [e for e in record.get("engines") or [] if e.get("family") == st.engine]
@@ -401,21 +403,17 @@ def _ran_engine_fp(ctx: Ctx, st: Stage, record: dict) -> str | None:
 
 
 def _planned_worker_busy(ctx: Ctx, st: Stage) -> bool:
-    """The remote worker the stage key plans for is busy right now (its health answers busy; never waits)."""
+    """The remote worker the stage key plans for is busy right now: its health answers busy (a gate's 503) or says
+    ``busy`` (the worker's ``--busy-cmd``). Never waits."""
     if not st.engine:
         return False
-    from .engines.remote import RemoteEngine, WorkerBusy  # noqa: PLC0415
+    from .engines.remote import RemoteEngine  # noqa: PLC0415
 
     try:
         bound = ctx.engines.select(st.engine, probe=True)
-        if not isinstance(bound.engine, RemoteEngine):
-            return False
-        bound.engine.client.health()
-    except WorkerBusy:
-        return True
     except RushesError:
         return False
-    return False
+    return isinstance(bound.engine, RemoteEngine) and bool(bound.engine.client.busy_reason())
 
 
 def cache_key(ctx: Ctx, st: Stage, engine_fp: str | None = None) -> str:

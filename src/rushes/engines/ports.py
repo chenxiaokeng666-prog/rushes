@@ -397,6 +397,9 @@ class BoundEngine:
     manifest: Manifest = field(init=False)
     # notices from selection (a busy remote worker left out): written to the stage record's ``notices`` on the first run
     notices: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    # the local choice behind an engine only a remote worker offered (no local backend): where a run goes when the
+    # worker refuses at run time (busy, unreachable) and the policy allows a fallback (`remote_busy` is not "fail")
+    local: BoundEngine | None = field(default=None, repr=False)
     # backend -> (params before resolving, resolved params, why): a resolver runs once per backend for this binding
     _resolved: dict[str, tuple[dict, dict, str]] = field(init=False, default_factory=dict, repr=False)
 
@@ -439,11 +442,28 @@ class BoundEngine:
         ``unit = "range"`` engines go through the range cache (``rushes.range_cache``): padded by ``overlap_s``, served
         per piece from the cache when present, trimmed to exactly the requested frames.
         """
-        if self.manifest.unit == "range":
-            from ..range_cache import run_range  # noqa: PLC0415
+        try:
+            if self.manifest.unit == "range":
+                from ..range_cache import run_range  # noqa: PLC0415
 
-            return run_range(self, req, ctx)
-        return self.attempt(req, ctx)[0]
+                return run_range(self, req, ctx)
+            return self.attempt(req, ctx)[0]
+        except EngineError as e:
+            if self.local is None or e.kind not in FALLBACK_KINDS or not e.fallback:
+                raise
+            return self.to_local(e, ctx).run(req, ctx)
+
+    def to_local(self, e: EngineError, ctx: Ctx) -> BoundEngine:
+        """Record the move from this worker-only engine to its local choice (`local`) after ``e``; returns it."""
+        assert self.local is not None
+        loc, m = self.local, self.manifest
+        rec = self.record(ctx)
+        dest = f"{loc.manifest.id}:{loc.backend}"
+        rec.setdefault("fallbacks", []).append({"from": f"{m.id}:{self.backend}", "to": dest, "kind": e.kind})
+        if e.notice is not None:
+            self._notice(rec, {**e.notice, "to": f"{loc.manifest.id} on {loc.backend}"})
+        log(f"{m.id}: {e.kind} on {self.backend} ({e.message}); running {loc.manifest.id} on {loc.backend} instead")
+        return loc
 
     def attempt(self, req: Any, ctx: Ctx, lookup: Callable[[str], Any | None] | None = None) -> tuple[Any, str, Path | None]:
         """Run with backend fallback: ``(result, backend used, scratch folder)``.

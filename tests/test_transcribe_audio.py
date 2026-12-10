@@ -73,11 +73,11 @@ def test_hub_token_warning_never_reaches_the_user_log(tmp_path, monkeypatch, cap
     sr = 16000
     wav = tmp_path / "voice16.wav"
     sf.write(wav, np.zeros(sr, np.float32), sr, subtype="PCM_16")
-    hub = logging.getLogger("huggingface_hub.utils._http")
     text = "Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits"
 
     class WhisperModel:
         def __init__(self, *a, **k):
+            hub = logging.getLogger("huggingface_hub.utils._http")  # created lazily, as the hub does on first request
             hub.warning(text)
             warnings.warn(text, UserWarning, stacklevel=1)
             hub.error("a real hub error")
@@ -87,6 +87,7 @@ def test_hub_token_warning_never_reaches_the_user_log(tmp_path, monkeypatch, cap
 
     monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=WhisperModel))
     monkeypatch.setattr(transcribe, "asr_device", lambda accel, caps: ("cpu", "int8"))
+    logging.root.manager.loggerDict.pop("huggingface_hub.utils._http", None)  # not created before the load
     level = logging.getLogger("huggingface_hub").level
     with warnings.catch_warnings(record=True) as got:
         warnings.simplefilter("always")

@@ -237,7 +237,10 @@ def degraded(ctx: Ctx, ids: list[str], what: str, *, fix: str | None = None) -> 
         return False
     fix = fix or fix_for(ids)
     problem = ""
-    if ctx.p("models.auto_fetch_core", False):
+    failed = [i for i in ids if f"fetch-failed:{i}" in ctx.model_notices]
+    if ctx.p("models.auto_fetch_core", False) and failed:
+        problem = " (models.auto_fetch_core: the fetch failed earlier in this run)"
+    elif ctx.p("models.auto_fetch_core", False):
         try:
             reg = load()
             for mid in ids:
@@ -256,6 +259,7 @@ def degraded(ctx: Ctx, ids: list[str], what: str, *, fix: str | None = None) -> 
             return True
         except RushesError as e:
             problem = f" (models.auto_fetch_core: {e.message})"
+            ctx.model_notices.update(f"fetch-failed:{i}" for i in ids)  # one try per model and run (no network)
     seen = ctx.model_notices
     names = ", ".join(ids)
     msg = f"{what}: {'core model' if fix == CORE_CMD else 'model'}{'s' if len(ids) > 1 else ''} {names} "

@@ -804,3 +804,15 @@ def test_thumbnail_cutout_goes_to_a_worker_that_has_birefnet(worker_factory, ctx
     ctx = ctx_factory(**{"matte.engine": "matte/birefnet", "matte.enabled": False})
     matte, reason = T._cutout_engine(ctx)
     assert reason is None and matte.backend == "remote:cuda" and matte.manifest.id == "matte/birefnet"
+
+
+def test_logged_worker_url_never_carries_userinfo(ctx_factory, monkeypatch, cpu_only_box):
+    """Review round 1: a URL with user:pass@ is never written to the log."""
+    logs: list[str] = []
+    monkeypatch.setattr(rm, "log", logs.append)
+    rm.reset_clients()
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://someone:s3cret@127.0.0.1:9")
+    monkeypatch.setenv("RUSHES_REMOTE_PROBE_TIMEOUT", "2")
+    select("fake", ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "auto"}))
+    assert logs and not [x for x in logs if "s3cret" in x or "someone" in x]
+    assert rm.redact_url("see https://a:b@host:1/x and http://h/y") == "see https://host:1/x and http://h/y"

@@ -457,6 +457,10 @@ def cmd_models(args: argparse.Namespace) -> int:
         )
         return 0
     if args.action == "fetch" and args.core:
+        if args.id:
+            raise RushesError(
+                "usage", f"models fetch takes a model id or --core, not both ({args.id} --core)", fix="drop one of them"
+            )
         return _models_fetch_core(args)
     if not args.id:
         fix = "rushes models list" + ("; or rushes models fetch --core for the core set" if args.action == "fetch" else "")

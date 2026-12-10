@@ -185,6 +185,7 @@ def whisper_cpp(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
     return words
 
 
+_HUB_LOGGERS = ("huggingface_hub.utils._http", "huggingface_hub.file_download", "huggingface_hub._snapshot_download")
 _HUB_NOISE = re.compile(r"HF_TOKEN|unauthenticated requests", re.IGNORECASE)
 
 
@@ -199,17 +200,22 @@ def _quiet_hub() -> Iterator[None]:
     model through the hub) never reaches the user's log: dropped from the hub's loggers and from ``warnings`` while
     the model loads. Rushes never reads or asks for a token; other hub messages still show."""
     f = _HubNoise()
-    names = ["huggingface_hub", *(n for n in logging.root.manager.loggerDict if n.startswith("huggingface_hub."))]
-    loggers = [logging.getLogger(n) for n in names]
-    for lg in loggers:
-        lg.addFilter(f)
+    # a logger filter only sees records made on that logger, and the hub creates its module loggers lazily (the HTTP
+    # one on its first request, inside the model load): filter the known emitters by name, every hub logger that
+    # exists, and the handlers a propagated record ends at (root's, the hub's own)
+    names = {"huggingface_hub", *_HUB_LOGGERS, *(n for n in logging.root.manager.loggerDict if n.startswith("huggingface_hub."))}
+    loggers = [logging.getLogger(n) for n in sorted(names)]
+    handlers = [*logging.root.handlers, *logging.getLogger("huggingface_hub").handlers, logging.lastResort]
+    targets = [*loggers, *(h for h in handlers if h is not None)]
+    for t in targets:
+        t.addFilter(f)
     try:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=r"(?is).*(HF_TOKEN|unauthenticated requests)")
             yield
     finally:
-        for lg in loggers:
-            lg.removeFilter(f)
+        for t in targets:
+            t.removeFilter(f)
 
 
 def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:

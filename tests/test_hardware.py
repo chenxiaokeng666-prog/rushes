@@ -346,6 +346,7 @@ def probe_env(tmp_path, monkeypatch):
     monkeypatch.setattr(hardware, "GPU_DEVICE_GLOBS", (str(dev / "dri" / "renderD*"), str(dev / "nvidia*")))
     monkeypatch.setattr(hardware, "_dev_access", lambda p: state["access"].get(str(p), False))
     monkeypatch.setattr(hardware, "_group_ids", lambda: sorted(state["groups"]))
+    monkeypatch.setattr(hardware, "_is_char_device", lambda p: not Path(p).is_dir())  # fake nodes are plain files
     monkeypatch.setattr(hardware, "render_node", lambda: str(node))
     monkeypatch.setattr(hardware, "_cmd", lambda args, timeout=10: "ffmpeg version 7.1-test\n")
 
@@ -439,3 +440,37 @@ def test_doctor_prints_the_device_hint(capsys, monkeypatch):
     monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}, tools={}, node=""))
     main(["doctor"])
     assert hint in capsys.readouterr().out
+
+
+def test_nvidia_caps_directory_is_not_a_device(probe_env, monkeypatch):
+    """Review round 1: /dev/nvidia* also matches the /dev/nvidia-caps directory (root:root): not a device node."""
+    (probe_env["dev"] / "nvidia-caps").mkdir()
+    monkeypatch.setattr(hardware, "_dev_group", lambda p: ("root", 0))
+    assert [d["path"] for d in hardware.gpu_devices()] == [str(probe_env["node"])]
+
+
+def test_char_device_check_uses_the_file_mode(tmp_path):
+    f = tmp_path / "plain"
+    f.write_text("")
+    assert hardware._is_char_device(str(f)) is False and hardware._is_char_device(str(tmp_path)) is False
+    import os
+
+    if os.path.exists("/dev/null"):
+        assert hardware._is_char_device("/dev/null") is True
+
+
+def test_never_suggests_joining_the_root_group(probe_env, monkeypatch):
+    monkeypatch.setattr(hardware, "_dev_group", lambda p: ("root", 0))
+    (h,) = hardware.device_hints(hardware.gpu_devices())
+    assert "usermod" not in h and "check its permissions" in h
+
+
+def test_cgroup_v1_reads_the_process_memory_path(tmp_path):
+    root = tmp_path / "cg"
+    d = root / "memory" / "user" / "job"
+    d.mkdir(parents=True)
+    (d / "memory.limit_in_bytes").write_text(str(5 * GB))
+    proc = tmp_path / "proc-cgroup"
+    proc.write_text("7:memory:/user/job\n3:cpu:/user/job\n")
+    gb, where = hardware.cgroup_limit_gb(str(proc), str(root))
+    assert gb == pytest.approx(5.0) and where.endswith("memory/user/job/memory.limit_in_bytes")

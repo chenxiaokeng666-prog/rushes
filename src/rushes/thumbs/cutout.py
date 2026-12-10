@@ -149,13 +149,22 @@ def cutout(frame: Path, matte: BoundEngine) -> tuple[Path, dict]:
     scratch = frame.with_name(frame.stem + ".cutout.d")
     shutil.rmtree(scratch, ignore_errors=True)
     scratch.mkdir(parents=True)
+    used = matte
     try:
-        res, backend = _run_matte(matte, _still_clip(frame, scratch), scratch)
+        clip = _still_clip(frame, scratch)
+        try:
+            res, backend = _run_matte(matte, clip, scratch)
+        except EngineError as e:  # a worker-only engine refused (busy, gone): the local choice, when there is one
+            if matte.local is None or e.kind not in ("unavailable", "oom") or not e.fallback:
+                raise
+            used = matte.local
+            log(f"{matte.manifest.id}: {e.message}; cutting out with {used.manifest.id} on {used.backend} instead")
+            res, backend = _run_matte(used, clip, scratch)
         a = next(iter(read_alpha(Path(res.alpha))), None)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     if a is None or a.shape != (H, W):
-        raise EngineError("failed", f"{matte.manifest.id}: the still matte has no frame of {W}x{H}")
+        raise EngineError("failed", f"{used.manifest.id}: the still matte has no frame of {W}x{H}")
     k = H / 1080.0
     a = choke(a, CHOKE_PX_AT_1080P * k)
     clean = decontaminate(rgb, a, CORE_BAND_AT_1080P * k)
@@ -174,7 +183,7 @@ def cutout(frame: Path, matte: BoundEngine) -> tuple[Path, dict]:
         face = [round(x * W, 1), round(y * H, 1), round(w * W, 1), round(h * H, 1)]
     info: dict[str, Any] = {
         "file": str(out),
-        "engine": matte.manifest.id,
+        "engine": used.manifest.id,
         "backend": backend,
         "coverage": round(coverage, 4),
         "bbox": bbox,
