@@ -59,6 +59,7 @@
  "cut.key_pause",
  "cut.key_post",
  "cut.lead_in",
+ "cut.lead_pad",
  "cut.max_cuts_per_min",
  "cut.max_pause",
  "cut.min_piece",
