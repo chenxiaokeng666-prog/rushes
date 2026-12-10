@@ -1,23 +1,27 @@
 # Source cards (`cards`)
 
-The experimental, off-by-default `cards` stage captures a named external web page and floats the capture over the edit for the sentence
-that names it. The page is tilted 3--6 degrees with a soft shadow. The lower picture layers become a blurred, dim
-plate, while a yellow marker sweeps across the cited phrase in time with the spoken words. A monospace caption credits
-the publisher, path and page date.
+The experimental, off-by-default `cards` stage floats user-supplied source material over the edit for the sentence
+that names it. The source is tilted 3--6 degrees with a soft shadow; the lower picture layers become a blurred, dim
+plate; a marker sweeps in time with the spoken source phrase; and a monospace caption credits its publisher, path and
+date.
 
-It is experimental and off by default. Install its browser support explicitly:
+The rc3 fallback performs no network capture. It accepts only a local HTML file or a screenshot image supplied by the
+user. A source without either file is skipped with a warning notice. Network capture is planned to return in a later
+release.
+
+Local HTML rendering needs the optional browser support:
 
 ```bash
 pip install 'rushes[cards]' && playwright install chromium
 ```
 
-When that extra or browser is unavailable, the stage emits a warning notice containing that exact fix and writes no
-cards. It never skips silently.
+Screenshots do not need Playwright. When an HTML source is selected but browser support is unavailable, the stage
+emits a warning notice containing that exact installation fix and skips only the HTML cards.
 
 ## Choose sources
 
-Directly spoken `http://` and `https://` addresses are detected. Phrases such as “on the repository”, “the paper”, or
-“this article” need an explicit mapping because Rushes does not guess which external page the speaker meant:
+Every source keeps an HTTP(S) URL as its stable name and caption; rc3 never opens that URL. Give it a transcript
+`phrase` (or `trigger`) and exactly one local material path:
 
 ```toml
 [cards]
@@ -27,40 +31,36 @@ min_s = 3.0
 max_s = 6.0
 accent = "#e7c85b"
 sources = [
-  { phrase = "the field note", url = "https://example.com/notes/field" },
-  { trigger = "on the repository", url = "https://example.com/repo" },
+  { phrase = "the field note", url = "https://example.com/notes/field", html = "sources/field.html" },
+  { trigger = "on the repository", url = "https://example.com/repo", screenshot = "sources/repo.png" },
 ]
 ```
 
-The same `{phrase, url}` or `{trigger, url}` entries may be put in `edits.json` under `cards`. Profile `sources` is not
-a GUI safe-set key because it carries arbitrary URLs; the other five keys are.
+Profile paths are relative to the profile file; paths in `edits.json` are relative to the take folder. The same source
+objects may be put in `edits.json` under `cards`. Source paths are deliberately not GUI safe-set keys. A legacy
+`{phrase, url}` mapping and a directly spoken URL are still detected, but without supplied local material they produce
+a clear skip notice and no network attempt.
 
 Each match is bounded by its sentence and clamped to `min_s`--`max_s`. A source card is an opaque picture interval for
-camera-move planning: the A-roll remains underneath only as the blurred plate, and the user's own screen recording is
-never tilted or turned into a card. The registered card box also makes caption and later graphics placement avoid it.
+camera-move planning: A-roll remains underneath only as the blurred plate. The registered card box makes captions and
+later graphics avoid it. The take's own screen recording is never turned into a card.
 
-## Capture and privacy
+## Offline rendering
 
-The stage launches a fresh incognito browser context with no saved state, clears cookies, requests dark mode, and uses
-a 1920x1080 viewport at device scale 2. JavaScript and Chromium's preconnect, prefetch, DNS-prefetch and speculative
-loading paths are disabled. Every HTTP request is resolved to public addresses and fetched by the IP-pinned Python
-fetcher, including each redirect hop; Chromium receives only the bounded response. Request credentials and response
-authentication/cookie headers are discarded. A successful capture is cached by the query- and fragment-free URL and
-the current date.
+HTML opens as `file://` in a fresh Chromium context with JavaScript and service workers disabled. Chromium routing
+allows the main file and subresources only when their resolved paths stay inside that HTML file's directory. All other
+requests, including every network scheme and local paths outside that directory, are blocked. The capture is rendered
+at a 1920x1080 viewport and device scale 2. The browser finds the trigger phrase in visible page text and uses its word
+rectangles for the timed marker; if the phrase is absent, that card is skipped.
 
-Each response, including its headers and any Python-decoded content encoding, is limited to 5 MB; all responses for a
-card are limited to 15 MB. Navigation, screenshots and bounded DOM inspection share one 30-second card deadline.
-
-The browser finds the trigger phrase in visible page text with a fuzzy token match and returns each word's rectangle.
-Those rectangles become the marker sweep. A page where the phrase cannot be located is skipped with a warning rather
-than drawing a misleading highlight.
+A supplied screenshot is copied and validated locally. Because it has no DOM text positions, its word-timed marker
+sweeps along a narrow strip near the image's lower edge. Both input forms retain the same tilted card, source caption,
+blurred plate, duration and placement behavior.
 
 ## Review and outputs
 
-Every placed card is a stable, vetoable `card:` decision in the review pack. Its reason includes both the trigger
-phrase and URL. Rejecting it writes a `{url, t, hide}` entry to `edits.json`; re-running the stage removes that one
-card while leaving the explicit source mapping intact.
+Every placed card is a stable, vetoable `card:` decision in the review pack. Rejecting it writes a `{url, t, hide}`
+entry to `edits.json`; re-running removes that one card while leaving its source mapping intact.
 
-The stage writes `work/cards.json`, rendered alpha clips under `work/cards/`, captures in the daily user cache, and
-entries in `work/overlays.json`. The source capture is an external page only: B-roll and the take's screen recording
-continue through their own stages unchanged.
+The stage writes `work/cards.json`, copied or rendered captures and alpha clips under `work/cards/`, plus entries in
+`work/overlays.json`. The edits/feedback/review-pack flow is unchanged.

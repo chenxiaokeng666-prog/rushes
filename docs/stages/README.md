@@ -25,7 +25,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | scan | safety | Looks for secrets and personal data in what the edit keeps. | Simple | [scan](scan.md) |
 | picture | picture | Plans layout, fit, denoise, LUT and grade. | Simple | [picture](picture.md) |
 | broll | picture | B-roll inserts: short clips (a screen recording, a data animation) over the A-roll where their phrases are spoken; the voice goes on, the speaker can sit in the camoverlay card over them. Each span a vetoable `broll:` decision. | Full (v0.3) | [broll](broll.md) |
-| cards | picture | Experimental, off by default: captures a named external page as a tilted source card with a word-timed marker, source caption and blurred A-roll plate. Each card is vetoable. | Full (v0.3) | [cards](cards.md) |
+| cards | picture | Experimental, off by default: presents user-supplied local HTML or screenshots as tilted source cards with a word-timed marker, source caption and blurred A-roll plate. Each card is vetoable; rc3 performs no network capture. | Full (v0.3) | [cards](cards.md) |
 | audio | picture | Cuts, cleans and levels the voice to a loudness target; mixes the soundscape's music and ambience beds ([soundscape](soundscape.md)). | Full (with roadmap items) | [audio](audio.md) |
 | matte | picture | Soft subject alpha per kept piece with a face (matte port: BiRefNet or MediaPipe + temporal filter). Off by default. | Full (v0.2) | [matte](matte.md) |
 | skin | picture | Very faint deterministic skin evening on the face (frequency separation, guided filter, redness pull; never generative). Off by default. | Full (v0.2) | [skin](skin.md) |
@@ -72,7 +72,7 @@ rushes status <take>                            # stage table for a take
 A file named `edits.json` in the take folder lets a human or an agent override decisions without touching the profile:
 
 ```json
-{"cut": [12, 13], "keep": [4], "chapters": [{"id": 0, "title": "Intro"}, {"id": 21, "title": "Setup"}], "cards": [{"phrase": "the field note", "url": "https://example.com/note"}]}
+{"cut": [12, 13], "keep": [4], "chapters": [{"id": 0, "title": "Intro"}, {"id": 21, "title": "Setup"}], "cards": [{"phrase": "the field note", "url": "https://example.com/note", "screenshot": "sources/note.png"}]}
 ```
 
 - `cut`: sentence ids to drop from the edit (read by `cut`).
