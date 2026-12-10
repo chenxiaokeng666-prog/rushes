@@ -25,6 +25,7 @@ Every Short carries a review id (``short:<h>``, anchored on the take time it sta
 from __future__ import annotations
 
 import re
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -146,7 +147,9 @@ def _ids(win: dict, sents: dict, crop: dict | None, fit: str) -> dict:
 
     s = sents.get(int(win["from"]))
     key = ["short", ms(float(s["t0"])) if s else ms(float(win["t0"]))]
-    out = {"id": decision_key("short", key), "key": key, "rev": rev_of([win["from"], win["to"], fit, crop])}
+    holds = [[g.get("take_ms"), g.get("x")] for g in (crop or {}).get("groups") or []]  # what a person could change
+    moves = [[m.get("kind"), m.get("f0"), m.get("f1")] for m in (crop or {}).get("moves") or []]
+    out = {"id": decision_key("short", key), "key": key, "rev": rev_of([win["from"], win["to"], fit, holds, moves])}
     for g in (crop or {}).get("groups") or []:
         g["id"] = decision_key("crop", [*key, g["take_ms"]])
     return out
@@ -442,8 +445,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
         if used is None:
             raise last or StageFailed("delivery encode failed")
     finally:
-        for p_, _n in parts:
-            p_.unlink(missing_ok=True)
+        shutil.rmtree(rd, ignore_errors=True)  # window parts and the concat list (it names absolute paths)
     _check(dst, N, fps)
     from ..review_pack import Anchors, ms  # noqa: PLC0415
 
@@ -458,7 +460,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
         "groups": groups,
         "moves": path.moves,
         "faces": len(samples),
-        "path": str(cmds),
+        "path": str(cmds.relative_to(ctx.outdir)),
     }
     return {
         "file": str(dst),
