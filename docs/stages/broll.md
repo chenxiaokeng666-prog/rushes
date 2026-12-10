@@ -91,8 +91,9 @@ manifest, drawn as six linear alpha pieces). Footage uses `broll.transition_s` (
 overlay gates ignore base-layer overlays, so they do not keep clear of the whole frame.
 
 What happens to the A-roll frames under a span. The opaque part is the same frames everywhere
-(`rushes.broll.opaque_frames`): from the first frame at or after `out0 + fade` through the last frame at or before
-`out1 - fade`, as the render evaluates its fades in time (frame-exact at 29.97 fps too).
+(`rushes.broll.opaque_frames`): from two frames after the first frame at or after `out0 + fade` (ffmpeg's fade
+ramp can lag that long) through the last frame at or before `out1 - fade`. A test measures the rendered alpha at
+23.976, 29.97 and 59.94 fps.
 
 - **moves:** a span hides the A-roll only in its opaque part, inside the crossfades. A move that lies wholly in that
   part (with the frame after it) is left out; every move that shows, even partly, stays as planned, so it still covers

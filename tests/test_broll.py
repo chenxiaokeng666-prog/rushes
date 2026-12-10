@@ -178,7 +178,8 @@ def test_bokeh_skips_only_pieces_hidden_by_the_opaque_part_of_a_span():
     from rushes.stages.bokeh import _hidden_by_broll
 
     spans = [{"id": "broll:x", "f0": 100, "f1": 400, "fade": 0.4}]  # 12 fade frames at 30 fps each side
-    assert _hidden_by_broll(spans, 112, 388, 30.0) == "broll:x"
+    assert _hidden_by_broll(spans, 114, 389, 30.0) == "broll:x"  # opaque_frames: two frames of entry margin
+    assert _hidden_by_broll(spans, 113, 389, 30.0) is None
     assert _hidden_by_broll(spans, 105, 300, 30.0) is None  # shows through the crossfade in
     assert _hidden_by_broll(spans, 300, 395, 30.0) is None  # and the crossfade out
     assert _hidden_by_broll([], 0, 10, 30.0) is None
@@ -463,15 +464,74 @@ def test_opaque_frames_are_frame_exact_at_29_97():
     fps = 30000 / 1001
     sp = {"f0": 100, "f1": 400, "out0": round(100 / fps, 6), "out1": round(400 / fps, 6), "fade": 0.35}
     a, b = B.opaque_frames(sp, fps)
-    assert a == 111  # 100 + 10.49 frames: frame 110 is still translucent (a symmetric round said 110)
-    assert b == 390  # frame 389 sits before out1 - fade (389.51), frame 390 after it
-    for k in (a, b - 1):
-        t = k / fps
-        assert sp["out0"] + 0.35 <= t + 1e-6 and t <= sp["out1"] - 0.35 + 1e-6
+    assert a == 113  # 100 + 10.49 frames: 110 is mid-fade, and ffmpeg's ramp may lag up to two frames past it
+    assert b == 390  # out1 - fade at 389.51: frame 389 is the last before the fade-out ramp
     assert B.opaque_frames({**sp, "f1": 115, "out1": round(115 / fps, 6)}, fps) is None
     from rushes.stages.bokeh import _hidden_by_broll
     from rushes.stages.captions import broll_hidden
 
     s = {**sp, "id": "broll:x"}
-    assert _hidden_by_broll([s], 110, 200, fps) is None and _hidden_by_broll([s], 111, 390, fps) == "broll:x"
-    assert broll_hidden([s], fps) == [(111 / fps, 390 / fps)]
+    assert _hidden_by_broll([s], 112, 200, fps) is None and _hidden_by_broll([s], 113, 390, fps) == "broll:x"
+    assert broll_hidden([s], fps) == [(113 / fps, 390 / fps)]
+
+
+def _rendered_alpha(rate: str, f0: int, n: int, fade: float, ease: str | None) -> dict[int, int]:
+    """The alpha compose gives a B-roll overlay on each output frame: the overlay chain of ``compose_window`` (CFR,
+    trim, ``output_pts``, ``fade_filters``) on a white clip whose window starts at the span, read back with ffmpeg."""
+    import subprocess
+    from fractions import Fraction
+
+    import numpy as np
+
+    from rushes.media import cfr_filter
+    from rushes.render.compose import fade_filters, output_pts
+
+    fps = float(Fraction(rate))
+    o = {"out0": round(f0 / fps, 6), "out1": round((f0 + n) / fps, 6), "fade": {"in": fade, "out": fade}}
+    if ease:
+        o["fade"]["ease"] = ease
+    k0 = f0 - round(o["out0"] * fps)  # compose: the overlay's frame 0 on its out0, window from the span's start
+    g = (
+        f"color=c=white:s=32x18:r={rate},format=yuv420p,{cfr_filter(fps)},trim=start_pts={k0}:end_pts={k0 + n},"
+        f"{output_pts(rate, f0)},format=yuva420p{fade_filters(o)},alphaextract,format=gray"
+    )
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", g, "-frames:v", str(n), "-f", "rawvideo", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    a = np.frombuffer(raw, np.uint8).reshape(-1, 18, 32)[:, 9, 16]
+    return {f0 + i: int(v) for i, v in enumerate(a)}
+
+
+@pytest.mark.parametrize("rate", ["24000/1001", "30000/1001", "60000/1001"])
+@pytest.mark.parametrize("ease", [None, "smooth"])
+@pytest.mark.parametrize(("f0", "fade"), [(100, 1.0), (37, 0.35), (251, 0.8)])
+def test_opaque_frames_are_fully_opaque_in_the_render(rate, ease, f0, fade):
+    """Every frame ``opaque_frames`` calls opaque has alpha 255 in compose's real overlay chain, at 23.976, 29.97 and
+    59.94 fps (ffmpeg's fade leaves the frame after a fade-in's end on the last ramp factor)."""
+    import shutil
+    from fractions import Fraction
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg")
+    fps = float(Fraction(rate))
+    n = round(4 * fade * fps) + 30
+    al = _rendered_alpha(rate, f0, n, fade, ease)
+    assert len(al) == n
+    sp = {"f0": f0, "f1": f0 + n, "out0": round(f0 / fps, 6), "out1": round((f0 + n) / fps, 6), "fade": fade}
+    a, b = B.opaque_frames(sp, fps)
+    bad = {k: al[k] for k in range(a, b) if al[k] < 255}
+    assert not bad, bad
+    first = min(k for k in range(f0, a + 1) if all(al[j] == 255 for j in range(k, a + 1)))
+    last = max(k for k in range(b - 1, f0 + n) if all(al[j] == 255 for j in range(b - 1, k + 1)))
+    assert a - first <= 2 and last - (b - 1) <= 2  # and the margins cost at most two frames each
+
+
+def test_a_year_said_twice_is_one_year_not_a_range():
+    ins = {**DATA, "max_s": 8.0, "years": [1880, 2023]}
+    sp = _one(ins, "the warming since 1950 is clear since 1950 . " + " ".join(["x"] * 30) + " .")
+    stop = round((1950 - 1880) / (2023 - 1880) * 900)
+    n = sp["f1"] - sp["f0"]
+    assert sp["clip_f1"] == stop and sp["clip_f0"] == max(0, stop - n)
+    assert sp["clip_f1"] - sp["clip_f0"] > 1

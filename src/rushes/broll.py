@@ -413,13 +413,13 @@ def _spoken_years(kept: list[Kept], span: dict, years: list) -> list[tuple[str, 
         y = int(m.group(1))
         if y0 <= y <= y1:
             out.append((w.tok, min(y + (9 if m.group(2) else 0), y1)))
-    return sorted(out, key=lambda t: t[1])
+    uniq = {y: tok for tok, y in sorted(out, key=lambda t: t[1])}  # a year said twice is one year, not a range
+    return [(tok, y) for y, tok in sorted(uniq.items())]
 
 
 def opaque_frames(span: dict, fps: float) -> tuple[int, int] | None:
-    """Output frames ``[a, b)`` where the span's picture is fully opaque, as the render evaluates its fades in time:
-    the first frame at or after ``out0 + fade``, through the last frame at or before ``out1 - fade``. None when the
-    fades meet. One rule for moves, bokeh and captions (a symmetric frame rounding of the fade would call a still
+    """Output frames ``[a, b)`` where the span's picture is fully opaque as rendered: from two frames after the first
+    frame at or after ``out0 + fade``, through the last frame at or before ``out1 - fade``. None when the fades meet. One rule for moves, bokeh and captions (a symmetric frame rounding of the fade would call a still
     translucent frame opaque at a fractional rate such as 29.97)."""
     f0, f1 = int(span["f0"]), int(span["f1"])
     fade = float(span.get("fade") or 0.0)
@@ -427,7 +427,11 @@ def opaque_frames(span: dict, fps: float) -> tuple[int, int] | None:
         return (f0, f1) if f1 > f0 else None
     out0 = float(span.get("out0", f0 / fps))
     out1 = float(span.get("out1", f1 / fps))
-    a = max(f0, math.ceil((out0 + fade) * fps - 1e-4))
+    # ffmpeg's fade evaluates its ramp on coarse timestamps: the rendered alpha lags the ideal curve by up to two
+    # frames at a fade-in's end (measured: 243/255 two frames past it at 59.94, 246/255 one frame past it at 29.97),
+    # and a fade-out never starts early. So the entry keeps two frames of margin; the exit is exact.
+    # (``tests/test_broll.py`` measures the rendered alpha at 23.976, 29.97 and 59.94 fps.)
+    a = max(f0, math.ceil((out0 + fade) * fps - 1e-4) + 2)
     b = min(f1, math.floor((out1 - fade) * fps + 1e-4) + 1)
     return (a, b) if b > a else None
 
