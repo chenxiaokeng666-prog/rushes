@@ -5,7 +5,7 @@ file with a sha256 and a size. Downloading is a separate, explicit step; `rushes
 
 ```
 rushes models list                  # id, tier, licence, size, status (fetched | missing | unavailable)
-rushes models fetch --core          # every missing model of the core set (about 21 MB), with progress
+rushes models fetch --core          # every missing model of the core set (about 400 MB), with progress
 rushes models fetch <id>            # download, verify size and sha256, then atomically move into place
 rushes models fetch <id> --accept-licence   # plugin-tier (non-permissive) models only
 rushes models path <id>             # the verified local file; exit "missing_tool" with the fetch command if absent
@@ -15,13 +15,16 @@ Store: `$RUSHES_MODELS`, else `<user cache>/models/<id>/` (`$XDG_CACHE_HOME/rush
 
 ## The core set
 
-A fresh install has no models. The **core set** (`core_set: true` in the registry) is the small, permissively
-licensed models a default run uses: face finding (`yunet`, `mediapipe-face-detector`), face landmarks
-(`mediapipe-face-landmarker`) and the MediaPipe segmenters. `rushes models fetch --core` fetches all of them, and
-`rushes doctor` prints that command while any is missing.
+A fresh install has no models. The **core set** (`core_set: true` in the registry) is the permissively licensed
+models a default run uses: face finding (`yunet`, `mediapipe-face-detector`), face landmarks
+(`mediapipe-face-landmarker`), the MediaPipe segmenters (21 MB together) and the word aligner the built-in profiles'
+filler and false-start cuts need (`wav2vec2-base-960h-onnx`, 378 MB; it also needs the `align` extra). About 400 MB in
+all. `rushes models fetch --core` fetches all of them, and `rushes doctor` prints that command while any is missing
+(and whether filler cuts can run).
 
 `rushes run` still never downloads by default (runs stay offline-safe). When a stage degrades because a model is
-missing (analyze finds no face engine; the thumbnail cut-out has no BiRefNet model and no remote worker offers it),
+missing (analyze finds no face engine; transcribe cannot align the words for filler cuts; the thumbnail cut-out has no
+BiRefNet model and no remote worker offers it),
 the run logs one `WARNING` per run naming the command, and emits a `notice` event (`kind`, `message`, `fix`,
 `models`) the GUI can show with a fix button. To fetch instead, set `models.auto_fetch_core = true` in the profile:
 the model is fetched on first need (verified as usual, with progress events), permissive models only. That covers the

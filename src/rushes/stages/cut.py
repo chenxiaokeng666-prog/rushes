@@ -12,6 +12,7 @@ left above max_pause, no stutter pieces, frame-accurate boundaries (so picture a
 
 from __future__ import annotations
 
+import importlib
 import math
 import re
 from pathlib import Path
@@ -350,6 +351,54 @@ def pf5_notice(profile) -> None:  # noqa: ANN001 - rushes.profiles.Profile
         log(f"cut: the built-in {on[0][1]} profile now removes {what} inside sentences (v0.3); set {keys} to opt out")
 
 
+def unaligned_notice(ctx: Ctx, tr: dict) -> None:
+    """Trims the profile removes stay in because the word times are not aligned: one log line and one ``notice``
+    event per run (findings #34/#37: never a silent skip), unless transcribe already said so this run. The hint names
+    only what is missing: transcribe.json ``align`` records it (problem, fix, ``rerun``: the next run after the fix
+    re-transcribes and aligns, ``level``, ``missing`` model ids: the event's ``models``). A transcript without the record predates it: the advice then follows
+    transcribe.align and the language, and `rushes doctor` names what the install lacks."""
+    if trimlib.UNALIGNED_TOLD in ctx.model_notices:
+        return
+    rec = tr.get("align") or {}
+    lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
+    current = rec
+    if rec and not all(k in rec for k in ("problem", "fix", "rerun", "level")):
+        # Schema /1 predates the complete align record. Its advice describes the old run, not today's language,
+        # setting or install, so derive it again; keep its old model id below as event metadata for compatibility.
+        # Notice-only compatibility lookup: keep the optional aligner tree out of cut's stage code fingerprint.
+        align = importlib.import_module("rushes.align")
+        note = align.language_note(lang)
+        if note:
+            current = {"problem": note[0], "fix": note[1], "rerun": False, "level": "notice"}
+        elif str(ctx.p("transcribe.align", "auto")) == "none":
+            blocked = align.readiness()
+            fix = 'set transcribe.align = "auto"' + (f" and {blocked[1]}" if blocked else "")
+            current = {"problem": "transcribe.align = none", "fix": fix, "rerun": True, "level": "warning"}
+        elif (blocked := align.readiness()) is not None:
+            current = {"problem": blocked[0], "fix": blocked[1], "rerun": True, "level": "warning"}
+        else:
+            current = {}
+    level = str(current.get("level") or "warning")
+    if current.get("fix"):
+        problem = str(current.get("problem") or "")
+        fix = str(current["fix"]) + (", then run the take again (transcribe re-runs and aligns)" if current.get("rerun") else "")
+    elif lang not in trimlib.ALIGN_LANGS:  # first: no setting or install aligns this language
+        level, problem = "notice", f"no word aligner for language {lang!r}"
+        fix = 'set cut.fillers = "keep" (and cut.repeats, cut.false_starts) to drop this note'
+    elif str(ctx.p("transcribe.align", "auto")) == "none":
+        problem = "transcribe.align = none"
+        fix = 'set transcribe.align = "auto" (rushes doctor shows whether alignment can run here)'
+    else:
+        problem = "this transcript was made without alignment"
+        fix = "rushes doctor names what filler cuts need here; then rushes run <take> --from transcribe"
+    ctx.model_notices.add(trimlib.UNALIGNED_TOLD)
+    msg = f"cut: filler, repeat and false-start cuts stay in: word times are not aligned (timing {tr.get('timing') or 'asr'}"
+    msg += f"; {problem})" if problem else ")"
+    log(f"{'WARNING' if level == 'warning' else 'note'}: {msg}; {fix}")
+    missing = rec.get("missing") or ([rec["model"]] if rec.get("model") else [])
+    ctx.events.notice(level, msg, fix=fix, models=[str(m) for m in missing] or None)
+
+
 def word_trims(
     ctx: Ctx, words: list[dict], sent_of: dict[int, int], kept: set[int], ed: dict, E: dict
 ) -> tuple[list[dict], set[int], str, list[str]]:
@@ -391,10 +440,7 @@ def word_trims(
             if t["action"] == "cut" and not all(words[k].get("aligned", True) for k in near):
                 t["action"], t["why"] = "keep", "unaligned"
     if timing not in ("aligned", "sidecar"):
-        log(
-            f"cut: word-level trims need aligned word times (transcript timing: {timing}); keeping them. "
-            "Fix: rushes models fetch wav2vec2-base-960h-onnx and pip install 'rushes[align]' (transcribe.align)"
-        )
+        unaligned_notice(ctx, {**tr, "timing": timing})
         for t in found:
             if t["action"] == "cut":
                 t["action"], t["why"] = "keep", "unaligned"

@@ -240,7 +240,7 @@ class Ctx:
     stage: str | None = None  # the stage running now
     failed: str | None = None  # the stage that failed in this run (``run`` stops there)
     events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
-    model_notices: set[str] = field(default_factory=set)  # missing-model fixes already announced in this run
+    model_notices: set[str] = field(default_factory=set)  # this run's model notices and markers (cleared by _run)
     no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
 
     def __post_init__(self) -> None:
@@ -659,6 +659,7 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
     stages = load_stages()
     names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]) : STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
     ctx.failed = None
+    ctx.model_notices.clear()  # run-scoped: notices told, failed auto-fetches, what transcribe's aligner found
     ctx.events.start_run(ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name)
     ok = False
     try:

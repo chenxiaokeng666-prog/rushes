@@ -2175,6 +2175,7 @@ models:
   name: wav2vec2-base-960h CTC (ONNX export, fp32) for word alignment
   licence: Apache-2.0
   tier: core
+  core_set: true
   used_by: transcribe (transcribe.align = ctc), word-level trims in cut
   files:
   - name: model.onnx
