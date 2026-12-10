@@ -297,6 +297,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
+| `enabled` | boolean |  | Cut vertical Shorts from the master (false: none, and qa drops the mezzanine at once). |
 | `count` | integer | 0..10 | How many vertical clips to cut from the master (0 = none). |
 | `min_s` | number | 3.. | Shortest clip (s). |
 | `max_s` | number | 5.. | Longest clip (s). |

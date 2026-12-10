@@ -717,7 +717,8 @@ def _inputs(ctx: Ctx) -> list[Path]:
 def shorts_need_mezzanine(ctx: Ctx) -> bool:
     """A reframed Short (``shorts.fit = "reframe"``) is built from the mezzanine: keep it for the shorts stage."""
     return (
-        int(ctx.p("shorts.count", 0) or 0) > 0
+        ctx.p("shorts.enabled", True) is not False
+        and int(ctx.p("shorts.count", 0) or 0) > 0
         and ctx.p("shorts.fit", "reframe") == "reframe"
         and "shorts" not in (ctx.p("stages.skip") or [])
     )
@@ -736,7 +737,7 @@ def cleanup_after_pass(ctx: Ctx) -> None:
     reads=[
         *("qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"),
         "render.keep_mezzanine",
-        *("shorts.count", "shorts.fit", "stages.skip"),
+        *("shorts.enabled", "shorts.count", "shorts.fit", "stages.skip"),
         "audio.chain",
     ],
     inputs=_inputs,

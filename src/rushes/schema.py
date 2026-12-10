@@ -613,6 +613,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "shorts": {
+        "enabled": (B, "Cut vertical Shorts from the master (false: none, and qa drops the mezzanine at once).", {}),
         "count": (I, "How many vertical clips to cut from the master (0 = none).", {"minimum": 0, "maximum": 10}),
         "min_s": (F, "Shortest clip (s).", {"minimum": 3}),
         "max_s": (F, "Longest clip (s).", {"minimum": 5}),

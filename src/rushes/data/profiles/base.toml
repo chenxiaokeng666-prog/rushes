@@ -233,6 +233,7 @@ face_range = [0.20, 0.55]
 min_contrast = 4.5
 
 [shorts]
+enabled = true
 count = 1
 min_s = 20.0
 max_s = 60.0

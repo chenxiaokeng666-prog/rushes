@@ -162,6 +162,7 @@ class Stage:
     module: str = ""
     tool: str | None = None  # external program whose version is part of the key (e.g. "ffmpeg")
     engine: str | None = None  # engine family whose fingerprint is part of the key
+    idle: Callable[["Ctx"], Any] | None = None  # called when the stage does not run (cache hit, stages.skip)
 
     def input_paths(self, ctx: "Ctx") -> list[Path]:
         if callable(self.inputs):
@@ -180,6 +181,7 @@ def stage(
     version: int = 1,
     tool: str | None = None,
     engine: str | None = None,
+    idle: Callable | None = None,
 ) -> Callable:
     def deco(fn: Callable) -> Callable:
         doc = (inspect.getdoc(fn) or "").splitlines()
@@ -195,6 +197,7 @@ def stage(
             fn.__module__,
             tool,
             engine,
+            idle,
         )
         return fn
 
@@ -450,6 +453,8 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         overlays.clear(ctx, st.name)  # a skipped stage shows no overlay
         mark(ctx, st.name, "skipped", note="stages.skip")
         log(f"{st.name}: skipped (profile stages.skip)")
+        if st.idle:
+            st.idle(ctx)
         ctx.events.done("skip", note="stages.skip")
         return True
     key = cache_key(ctx, st)
@@ -465,6 +470,8 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
             log(f"{st.name}: output unusable ({bad[0]}); re-running")
     if not force and prev.get("status") == "done" and prev.get("key") == key and have_outputs:
         log(f"{st.name}: cached")
+        if st.idle:
+            st.idle(ctx)
         ctx.events.done("hit")
         return True
     if st.name == "render" and not _signoff_gate(ctx):

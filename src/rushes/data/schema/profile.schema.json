@@ -1218,6 +1218,10 @@
    "type": "object",
    "additionalProperties": false,
    "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "Cut vertical Shorts from the master (false: none, and qa drops the mezzanine at once)."
+    },
     "count": {
      "type": "integer",
      "description": "How many vertical clips to cut from the master (0 = none).",

@@ -132,7 +132,7 @@ def test_reframe_lands_on_an_edit_cut_instantly():
 @given(
     cut=st.integers(20, 280),
     xa=st.floats(0.05, 0.4),
-    xb=st.floats(0.55, 0.9),
+    xb=st.floats(0.55, 0.85),  # a detection box lies inside the frame (xb + w <= 1)
     w=st.floats(0.05, 0.12),
     phase=st.floats(0, 0.199),
     left_first=st.booleans(),
@@ -155,6 +155,20 @@ def test_face_jumping_at_an_edit_cut_reframes_exactly_on_the_cut(cut, xa, xb, w,
     for f in range(n):
         lo, hi = real(f) * SRC_W, (real(f) + w) * SRC_W
         assert p.x[f] <= math.floor(lo) and p.x[f] + cw >= math.ceil(hi), (f, p.x[f], lo, hi)
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(at_end=st.booleans(), xa=st.floats(0.05, 0.4), xb=st.floats(0.55, 0.85), off=st.integers(0, 12))
+def test_no_face_is_read_across_a_boundary_at_or_beyond_the_shorts_ends(at_end, xa, xb, off):
+    """A piece boundary on or just outside the Short's first or last frame: the samples on its far side (the
+    other shot) never reach a frame of the Short, by interpolation or by a hold."""
+    n, w = 90, 0.08
+    edge = n + off if at_end else -off  # the boundary, in Short frames
+    inside = (lambda t: t * FPS < edge) if at_end else (lambda t: t * FPS >= edge)
+    samples = [{"t": k / 10 - 1.0, "box": [xa if inside(k / 10 - 1.0) else xb, 0.3, w, 0.14]} for k in range(31)]
+    left, _ = face_frames(samples, n, FPS, SRC_W, cuts=[edge])
+    seen = left[~np.isnan(left)] / SRC_W
+    assert seen.size and np.allclose(seen, xa), (edge, sorted(set(np.round(seen, 3))))
 
 
 def test_a_face_that_fits_holds_across_the_cut():
@@ -632,6 +646,39 @@ def test_reframe_reads_the_mezzanine_qa_kept_and_falls_back_when_it_is_gone(tmp_
     assert np.abs(corner - BG).max() < 12, corner
 
 
+@ffmpeg_only
+def test_the_shorts_stage_drops_the_mezzanine_on_a_cache_hit_and_on_skip(tmp_path):
+    from rushes import mezzanine
+    from rushes.pipeline import load_stages, run_stage
+
+    st_ = load_stages()["shorts"]
+    ctx = _take_ctx(tmp_path)
+    ctx.profile.values["shorts.count"] = 0
+    assert run_stage(ctx, st_)  # a miss: the stage itself drops it
+    ctx.w(mezzanine.DIR).mkdir(parents=True, exist_ok=True)
+    assert run_stage(ctx, st_) and not ctx.w(mezzanine.DIR).exists()  # a cache hit
+    ctx.w(mezzanine.DIR).mkdir(parents=True, exist_ok=True)
+    ctx.profile.values["stages.skip"] = ["shorts"]
+    assert run_stage(ctx, st_) and not ctx.w(mezzanine.DIR).exists()  # stages.skip
+    ctx.w(mezzanine.DIR).mkdir(parents=True, exist_ok=True)
+    ctx.profile.values["render.keep_mezzanine"] = True
+    assert run_stage(ctx, st_) and ctx.w(mezzanine.DIR).exists()  # kept on request
+
+
+@ffmpeg_only
+def test_a_source_fallback_is_a_warning_event_and_a_review_pack_warning(tmp_path, monkeypatch):
+    from rushes.review_pack import build
+
+    ctx = _take_ctx(tmp_path)
+    ctx.profile.values["skin.enabled"] = True  # a writer, but no mezzanine anywhere: the source fallback
+    gates = []
+    monkeypatch.setattr(ctx.events, "gate", lambda name, ok, warn_only=False: gates.append((name, ok, warn_only)))
+    it = _run_shorts(ctx)[0]
+    assert it["mezzanine_fallback"] and ("shorts_mezzanine", False, True) in gates
+    pk = build(ctx.outdir)
+    assert any(it["id"] in w and "mezzanine" in w for w in pk["warnings"]), pk["warnings"]
+
+
 def test_qa_drops_the_mezzanine_when_no_reframed_short_needs_it(ctx_factory):
     from rushes import mezzanine
     from rushes.stages.qa import cleanup_after_pass, shorts_need_mezzanine
@@ -642,11 +689,12 @@ def test_qa_drops_the_mezzanine_when_no_reframed_short_needs_it(ctx_factory):
         ({"shorts.count": 1, "shorts.fit": "blur"}, False),
         ({"shorts.count": 1, "shorts.fit": "reframe", "stages.skip": ["shorts"]}, False),
         ({"shorts.count": 0, "render.keep_mezzanine": True}, True),
+        ({"shorts.enabled": False, "shorts.count": 1, "shorts.fit": "reframe"}, False),
     ):
         ctx = ctx_factory(**values)
         (ctx.w(mezzanine.DIR)).mkdir(parents=True, exist_ok=True)
         (ctx.w("render")).mkdir(parents=True, exist_ok=True)
-        assert shorts_need_mezzanine(ctx) == (values.get("shorts.count") == 1 and keep)
+        assert shorts_need_mezzanine(ctx) == (values.get("shorts.count") == 1 and keep), values
         cleanup_after_pass(ctx)
         assert ctx.w(mezzanine.DIR).exists() == keep, values
         assert not ctx.w("render").exists()

@@ -590,6 +590,11 @@ def build(
         inputs.append("out/shorts.json")
         if any(e.get("legacy") for e in p["shorts"]):
             warnings.append("out/shorts.json was written by an older rushes (no review ids): re-run the shorts stage")
+        for e in read_artifact(sj, "shorts"):
+            if e.get("mezzanine_fallback"):
+                warnings.append(
+                    f"short {e.get('id') or e.get('file')}: built from the source, not the mezzanine ({e['mezzanine_fallback']})"
+                )
     dest = Path(dest) if dest else work / DRAFT_DIR
     draft = sorted((work / DRAFT_DIR).glob("*.mp4")) if (work / DRAFT_DIR).is_dir() else []
     review_md = run / "out" / "review" / "review.md"

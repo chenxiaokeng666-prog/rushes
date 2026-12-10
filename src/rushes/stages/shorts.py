@@ -184,6 +184,13 @@ def _inputs(ctx: Ctx) -> list[Path]:
     return [ctx.w(f) for f in fixed] + overlays_mod.files(ctx) + clips + [ctx.o("qa.json"), ctx.take / "edits.json"]
 
 
+def drop_mezzanine(ctx: Ctx) -> None:
+    """The mezzanine qa kept for the reframe (``qa.shorts_need_mezzanine``) goes once the shorts stage is through
+    with it: after a run, and on a cache hit or ``stages.skip`` (``idle``), unless ``render.keep_mezzanine``."""
+    if not ctx.p("render.keep_mezzanine", False):
+        shutil.rmtree(ctx.w(mezzanine.DIR), ignore_errors=True)
+
+
 @stage(
     "shorts",
     reads=[
@@ -194,13 +201,15 @@ def _inputs(ctx: Ctx) -> list[Path]:
     inputs=_inputs,
     outputs=["out/shorts.json"],
     tool="ffmpeg",
+    idle=drop_mezzanine,
 )
 def shorts(ctx: Ctx) -> None:
     """Find stand-alone 9:16 clips (whole sentences, strong opener) and render them from the master's picture."""
     S = ctx.profile.section("shorts")
-    n = int(S["count"])
+    n = int(S["count"]) if S.get("enabled", True) is not False else 0
     if n <= 0:
         write_artifact(ctx.o("shorts.json"), "shorts", [])
+        drop_mezzanine(ctx)
         return
     edl, ing = read_artifact(ctx.w("edl.json"), "edl"), read_artifact(ctx.w("ingest.json"), "ingest")
     sents = read_artifact(ctx.w("sentences.json"), "sentences")
@@ -233,8 +242,7 @@ def shorts(ctx: Ctx) -> None:
     if not wins:
         log(f"shorts: no window of whole sentences between {S['min_s']} and {S['max_s']} s")
     write_artifact(ctx.o("shorts.json"), "shorts", res)
-    if not ctx.p("render.keep_mezzanine", False):  # qa kept it for the reframe (qa.shorts_need_mezzanine)
-        shutil.rmtree(ctx.w(mezzanine.DIR), ignore_errors=True)
+    drop_mezzanine(ctx)
 
 
 def _face_band(samples: list[dict], sh: int, ch: int, H: int, y0: int = 0) -> tuple[int, int] | None:
@@ -336,6 +344,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     except RushesError as e:  # pruned from the range cache, or cleaned up: the source, loudly, rather than no Short
         mezz, fallback = {}, f"{e.message}; the Short is built from the source pieces, without the {writer} stage's look"
         log(f"WARNING: shorts: {fallback} (fix: {e.fix})")
+        ctx.events.gate("shorts_mezzanine", False, warn_only=True)  # the run's event stream shows the fallback
     base: list[tuple[int, Source]] = []
     for i, p in enumerate(pieces):
         a, b = max(p.f0, S0), min(p.f1, S1)
@@ -355,7 +364,9 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     ]
     inside = [s for s in spans if win["t0"] <= s["t0"] and s["t1"] <= win["t1"]]
     bounds = sentence_bounds(inside, T0, f, N, float(S["group_s"]))
-    cuts = [p.f0 - S0 for p in pieces if S0 < p.f0 < S1]
+    # every piece boundary near the Short (the face samples reach 1 s past its ends): no face is read across one
+    reach = round(f)
+    cuts = sorted({b - S0 for p in pieces for b in (p.f0, p.f1) if -reach <= b - S0 <= N + reach})
     safe = safe_box(W, H, vertical_platforms(ctx))
     aim = (safe[0] + safe[2]) / 2 / W  # the face goes to the middle of the safe width, clear of the buttons
     path = crop_path(N, f, sw, sh, samples, bounds, cuts, float(S["move_s"]), float(S["max_speed"]), centre=aim)

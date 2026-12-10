@@ -51,13 +51,14 @@ def crop_size(src_w: int, src_h: int, aspect: tuple[int, int] = (9, 16)) -> tupl
 def face_frames(samples: list[dict], n: int, fps: float, src_w: int, max_gap: float = MAX_GAP_S, cuts: list[int] | tuple = ()):  # noqa: ANN201
     """Per-frame face ``(left, right)`` in base pixels (NaN where no face): linear between samples at most ``max_gap``
     apart, the nearest sample held for ``max_gap / 2`` at the ends of a run. Never across an edit cut (``cuts``, frame
-    indices): a frame only reads samples of its own piece, so a face that jumps at a cut jumps on the cut frame."""
+    indices, also at or outside ``[0, n)`` so samples just before or after the Short belong to their own piece): a
+    frame only reads samples of its own piece, so a face that jumps at a cut jumps on the cut frame."""
     left = np.full(n, np.nan)
     right = np.full(n, np.nan)
     pts = sorted((float(s["t"]), s["box"]) for s in samples if s.get("box"))
     if not pts or n <= 0:
         return left, right
-    edges = sorted({int(c) for c in cuts if 0 < int(c) < n})
+    edges = sorted({int(c) for c in cuts})
     ts = np.array([p[0] for p in pts])
     lx = np.array([float(p[1][0]) * src_w for p in pts])
     rx = np.array([(float(p[1][0]) + float(p[1][2])) * src_w for p in pts])
@@ -133,7 +134,7 @@ def crop_path(
     if n <= 0:
         return CropPath(x, (cw, ch))
     edges = sorted({int(c) for c in cuts if 0 < int(c) < n})
-    left, right = face_frames(samples, n, fps, src_w, cuts=edges)
+    left, right = face_frames(samples, n, fps, src_w, cuts=cuts)  # every boundary, the Short's ends too
     lo, hi = _bounds_per_frame(left, right, cw, max_x)
     plo, phi = _bounds_per_frame(left, right, cw, max_x, pad)
     starts = sorted({0, *[int(b) for b in bounds if 0 < int(b) < n]})
