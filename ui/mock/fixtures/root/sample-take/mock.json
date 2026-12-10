@@ -1,0 +1,14 @@
+{
+ "master": "examples/sample-take/take.mp4",
+ "outputs": {
+  "out/master.mp4": "examples/sample-take/take.mp4",
+  "out/short_1.mp4": "examples/sample-take/take.mp4",
+  "out/thumbnail_1.jpg": "ui/mock/fixtures/root/sample-take/_rushes/talking-head/mock/live/render/1.jpg",
+  "out/thumbnail_2.jpg": "ui/mock/fixtures/root/sample-take/_rushes/talking-head/mock/live/render/2.jpg",
+  "out/thumbnail_3.jpg": "ui/mock/fixtures/root/sample-take/_rushes/talking-head/mock/live/render/3.jpg",
+  "out/contact.jpg": "ui/mock/fixtures/root/sample-take/_rushes/talking-head/mock/live/render/0.jpg"
+ },
+ "replay": {
+  "screen-tutorial": "talking-head"
+ }
+}

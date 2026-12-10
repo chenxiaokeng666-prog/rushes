@@ -1,0 +1,12 @@
+{
+ "schema": "rushes.shorts/2",
+ "items": [
+  {
+   "file": "out/short_1.mp4",
+   "start": 0.3,
+   "end": 8.8,
+   "score": 0.82,
+   "title": "Welcome to the sample take"
+  }
+ ]
+}

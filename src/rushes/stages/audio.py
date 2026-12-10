@@ -18,6 +18,7 @@ import numpy as np
 
 from ..artifacts import read_artifact, write_artifact
 from ..audio import chain as voice_chain
+from ..audio import soundrun
 from ..audio.chain import room_tone
 from ..audiolab import dynamics_gates, measure
 from ..gatehelp import explain, failure, track_hint
@@ -280,8 +281,9 @@ def _gate_failure(ctx: Ctx, failed: list[str], facts: dict, details: str) -> Sta
     return StageFailed(msg, kind="gate_failed", fix=fix + " Details: work/audio.json.")
 
 
-def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> None:
-    """The measured voice finish chain and its gates (crest on the voice bus; the rest on the finished mix)."""
+def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]], edl: dict) -> None:
+    """The measured voice finish chain and its gates (crest on the voice bus; the rest on the finished mix), with the
+    soundscape's music and ambience beds (``[sound]``) on the master bus."""
     if A.get("denoise") == "deepfilternet" and not which("deep-filter"):
         raise StageFailed(
             "audio denoise deepfilternet: the deep-filter binary is not on PATH (see docs/stages/audio.md)",
@@ -289,12 +291,14 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> N
             fix="install deep-filter or set [audio] denoise to a built-in engine",
         )
     max_floor = float(ctx.p("qa.max_pause_floor", -55.0))
+    beds_fn, sound = soundrun.plan_beds(ctx, A, words, edl)
     try:
-        rep = voice_chain.finish(edit, words, {**A, "sfx": [], "max_pause_floor": max_floor}, ctx.work)
+        rep = voice_chain.finish(edit, words, {**A, "sfx": [], "max_pause_floor": max_floor}, ctx.work, beds_fn=beds_fn)
     except voice_chain.NonFiniteAudio as e:
         cause, fix = explain("finite", {"bus": f"voice after the {e.step} step", "track_hint": _hint(ctx)})
         raise StageFailed(f"audio: {cause} ({e})", kind="gate_failed", fix=fix) from e
     check_buses(ctx)
+    rep["sound"] = soundrun.finish_report(ctx, sound, rep["stages"].pop("sound", None))
     fin, target = rep["out"], float(A["target_lufs"])
     tol, tpmax = float(ctx.p("qa.loudness_tolerance", 1.0)), float(ctx.p("qa.max_true_peak", -1.0))
     lim = dict(
@@ -302,7 +306,8 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> N
         max_limiter=float(ctx.p("qa.max_limiter_share", 0.05)),
         max_floor=max_floor,
     )
-    dv, dm = dynamics_gates(rep["voice"], rep["limiter_share"], **lim), dynamics_gates(fin, None, **lim)
+    floor_src = fin if rep.get("voice_floor_in_master") is None else {**fin, "floor_pause": rep["voice_floor_in_master"]}
+    dv, dm = dynamics_gates(rep["voice"], rep["limiter_share"], **lim), dynamics_gates(floor_src, None, **lim)
     rep["gates"] = {
         "integrated": abs(fin["I"] - target) <= tol,
         "true_peak": fin["TP"] <= tpmax,
@@ -334,13 +339,28 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]]) -> N
         raise _gate_failure(ctx, failed, facts, details)
 
 
+def _inputs(ctx: Ctx) -> list[Path]:
+    """The cut's files, and the sound library's files the beds may use (hashed: a changed track re-runs audio)."""
+    return [ctx.w(f) for f in ("voice.wav", "edl.json", "words.json")] + soundrun.library_files(ctx)
+
+
 @stage(
     "audio",
     reads=[
         *("audio", "cut.fade_ms", "qa.loudness_tolerance", "qa.max_true_peak"),
         *("qa.min_crest", "qa.max_limiter_share", "qa.max_pause_floor", "qa.warn_only"),
+        *("sound.library", "sound.music", "sound.music_mood", "sound.music_sections", "sound.music_under_db"),
+        *(
+            "sound.music_where",
+            "sound.bookend_max_s",
+            "sound.music_gap_db",
+            "sound.beat_align",
+            "sound.ambience",
+            "sound.ambience_db",
+            "plugins.allow",
+        ),
     ],
-    inputs=["work/voice.wav", "work/edl.json", "work/words.json"],
+    inputs=_inputs,
     outputs=["work/mix.wav", "work/audio.json", "work/voice_bus.wav", "work/fx_bus.wav"],
     tool="ffmpeg",
 )
@@ -364,9 +384,12 @@ def audio(ctx: Ctx) -> None:
     )
     words = _words_out(ctx, edl["pieces"], set(edl.get("trimmed_words") or []))
     if A.get("chain", "simple") == "voice":
-        return _voice(ctx, A, edit, words)
+        return _voice(ctx, A, edit, words, edl)
     before = measure(edit, words)
     rep: dict = {"in": before, "steps": []}
+    S = soundrun.section(ctx)
+    if S.get("music", "none") != "none" or S.get("ambience", "none") != "none":
+        rep["sound"] = {"decisions": [], "assets": [], "skipped": ["the soundscape's beds need audio.chain = voice"]}
     cur = edit
     filters = []
     if A["highpass"] > 0:

@@ -24,6 +24,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import soundfile as sf
@@ -71,6 +72,7 @@ EXPANDER_MAX = 8.0  # dB: the most the expander may take (DESIGN 10.5)
 LEVEL_LOSS = 2.0  # dB: loudness the leveler and peak catcher typically take, made up by the later linear gain
 FLOOR_MARGIN = 1.0  # dB: aim this far under the pause-floor gate
 CENTRE = float(np.sqrt(0.5))  # the mono voice centred in the stereo master: -3 dB per channel, loudness unchanged
+BED_HEADROOM = 1.0  # dB: with soundscape beds, the most master gain over what the voice alone needs
 SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
 CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
 BELL_LOW = 160.0  # Hz: the warmth bell's lowest centre, above qa's boom band (under 150 Hz)
@@ -149,13 +151,22 @@ def pause_floor(x: np.ndarray, sr: int, words: Words | None) -> float:
 
 
 def room_tone(
-    x: np.ndarray, sr: int, words: Words | None, seconds: float, frame_ms: int = 50, quiet_pct: float = 30.0
+    x: np.ndarray,
+    sr: int,
+    words: Words | None,
+    seconds: float,
+    frame_ms: int = 50,
+    quiet_pct: float = 30.0,
+    seed: int | None = None,
+    info: dict | None = None,
 ) -> np.ndarray:
     """``seconds`` of the take's own room tone: its quietest pause frames (``frame_ms``, at least 120 ms from any word;
     the quietest live frames of the take without words), at or under the ``quiet_pct`` percentile of the pause level,
     joined in time order by 50 % sine-window overlap-add (constant power for noise, no hole between grains) and looped.
 
-    A seam of its own: the audio stage fills joins with it (``audio.joins = "roomtone"``); an ambience bed can use it."""
+    A seam of its own: the audio stage fills joins with it (``audio.joins = "roomtone"``); an ambience bed can use it.
+    ``seed``: the grains in a seeded random order (never the same twice in a row) instead of time order, so a long
+    bed from a small pool has no fixed cycle. ``info`` gets ``grains`` and ``unique_s`` (the pool size)."""
     x = x.mean(1) if x.ndim > 1 else x
     out_n = max(0, round(seconds * sr))
     fr, n = frames(x, sr, frame_ms)
@@ -170,12 +181,20 @@ def room_tone(
         return np.zeros(out_n, np.float32)
     pick = pm & (rms <= np.percentile(rms[pm], quiet_pct if words else 10.0) + 1e-12)
     idx = np.flatnonzero(pick)
+    if info is not None:
+        info |= {"grains": int(len(idx)), "unique_s": round(len(idx) * frame_ms / 1000, 3)}
     hop = n // 2
     w = np.sin(np.pi * (np.arange(n) + 0.5) / n).astype(np.float32)  # sine window: w^2 sums to 1 at 50 % overlap
     grains = -(-(out_n + n) // hop) + 1
     y = np.zeros(grains * hop + n, np.float32)
+    if seed is not None and len(idx) > 1:
+        rng = np.random.default_rng(seed)
+        step = rng.integers(1, len(idx), grains)  # a non-zero jump: never the same grain twice in a row
+        order = idx[np.cumsum(step) % len(idx)]
+    else:
+        order = idx[np.arange(grains) % len(idx)]
     for g in range(grains):
-        y[g * hop : g * hop + n] += fr[idx[g % len(idx)]] * w
+        y[g * hop : g * hop + n] += fr[order[g]] * w
     return y[hop : hop + out_n].astype(np.float32)  # skip the first half-grain (its fade-in)
 
 
@@ -551,10 +570,11 @@ def master_limit(x: np.ndarray, sr: int, tp: float, peaks: np.ndarray | None = N
     return limit(x, sr, tp - 0.1, attack=0.005, release=0.08, peaks=peaks)
 
 
-def solve_gain(mix: np.ndarray, sr: int, target: float, tp: float) -> float:
+def solve_gain(mix: np.ndarray, sr: int, target: float, tp: float, hi: float | None = None) -> float:
     """The linear gain (dB) that, followed by ``master_limit(.., tp)``, puts the integrated loudness on ``target``.
 
     Solved with the limiter in the loop (secant steps), so limiting never leaves the master short of the target.
+    ``hi``: the most gain allowed (the closest gain at or under it when the target needs more).
     """
     i0 = integrated_loudness(mix, sr)
     if i0 <= -70:
@@ -565,20 +585,23 @@ def solve_gain(mix: np.ndarray, sr: int, target: float, tp: float) -> float:
         y, _ = master_limit(mix * np.float32(undb(g)), sr, tp, peaks=pk * np.float32(undb(g)))
         return integrated_loudness(y, sr)
 
-    g0 = target - i0
+    lim = float("inf") if hi is None else float(hi)
+    g0 = min(target - i0, lim)
     o0 = out(g0)
     if abs(o0 - target) <= SOLVE_TOL:
         return g0
     best = (abs(o0 - target), g0)
-    g1 = g0 + (target - o0)
+    g1 = min(lim, g0 + (target - o0))
     for _ in range(16):
+        if g1 == g0:
+            break
         o1 = out(g1)
         best = min(best, (abs(o1 - target), g1))
         if abs(o1 - target) <= SOLVE_TOL:
             break
         slope = float(np.clip((o1 - o0) / (g1 - g0), 0.05, 1.0)) if g1 != g0 else 1.0
-        g0, o0, g1 = g1, o1, g1 + float(np.clip((target - o1) / slope, -12.0, 12.0))
-        if g1 > target - i0 + 40:  # the limiter cannot get there (dense transients): give up, keep the closest
+        g0, o0, g1 = g1, o1, min(lim, g1 + float(np.clip((target - o1) / slope, -12.0, 12.0)))
+        if g1 == g0 or g1 > target - i0 + 40:  # the limiter cannot get there (dense transients): give up, keep the closest
             break
     return float(best[1])
 
@@ -688,12 +711,17 @@ def sfx_bus(events: list[dict], n: int, sr: int, ref_m: float) -> tuple[np.ndarr
 # ---- the chain --------------------------------------------------------------------------------------------------------
 
 
-def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
+BedsFn = Callable[[np.ndarray, int, Words], tuple[list[np.ndarray], dict]]
+
+
+def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | None = None) -> dict:
     """Run the voice finish chain on ``voice`` (mono or mixed down) and write ``work/mix.wav``.
 
     ``words`` are the voice's words in its own time (for the room-tone floor and the ducking). ``cfg`` holds ``[audio]``
-    keys (``DEFAULTS`` fill the rest) plus ``sfx``: ``[{path, t, under_db}]``. Also writes ``voice_bus.wav`` and
-    ``fx_bus.wav``. Returns every stage's measurements; gates are the caller's.
+    keys (``DEFAULTS`` fill the rest) plus ``sfx``: ``[{path, t, under_db}]``. ``beds_fn(voice_bus, sr, words)``
+    returns more stereo beds for the master bus (the soundscape's music and ambience) and their report (``sound``);
+    with beds on, the pause floor is the voice's own (``voice_floor_in_master``), not the bed's. Also writes
+    ``voice_bus.wav`` and ``fx_bus.wav``. Returns every stage's measurements; gates are the caller's.
     """
     C = {**DEFAULTS, **cfg}
     work = Path(work)
@@ -814,6 +842,12 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
             f"music bed {S['music']['file']} (stereo), ducked {S['music']['duck_db']:g} dB under speech, "
             f"held through pauses under {S['music']['duck_hold']:g} s"
         )
+    if beds_fn is not None:
+        extra, S["sound"] = beds_fn(vbus, sr, words)
+        beds += [b for b in extra if b is not None]
+        for b in extra:
+            if b is not None:
+                steps.append(f"soundscape bed ({b.shape[1]} ch)")
     fx, S["fx"] = sfx_bus(list(C["sfx"] or []), len(vbus), sr, vm95)
     sf.write(work / "fx_bus.wav", fx, sr, subtype="FLOAT")
     mix = mix_bus(vbus, beds, fx)
@@ -821,18 +855,29 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     if S["fx"]:
         steps.append(f"sfx bus: {len(S['fx'])} event(s)")
 
-    gm = solve_gain(mix, sr, target, tp)
+    hi = None
+    if beds:  # the master gets at most BED_HEADROOM dB more than the voice alone needs: the limiter never chases the
+        # gap blocks the beds lift over the loudness gate's relative threshold
+        hi = solve_gain(mix_bus(vbus, [], fx), sr, target, tp) + BED_HEADROOM
+    gm = solve_gain(mix, sr, target, tp, hi=hi)
+    capped = round(hi, 2) if hi is not None and gm >= hi - 1e-6 else None
     pre = mix * np.float32(undb(gm))
     y, gr = master_limit(_finite(pre, "master gain", S), sr, tp)
     y = _finite(y, "master limiter", S)
     share = limiter_share(pre, y, sr)
     sf.write(work / "mix.wav", y, sr, subtype="FLOAT")
     S["master"] = {"gain_db": round(gm, 2), "limiter_share": round(share, 4), "limiter_max_db": round(float(gr.max()), 2)}
+    if capped is not None:
+        S["master"]["capped_at_db"] = capped
     steps.append(f"master gain {gm:+.2f} dB, true-peak limiter at {tp - 0.1:g} dBTP")
     rep["limiter_share"] = round(share, 4)
     rep["voice"] = measure(work / "voice_bus.wav", words or None)
     rep["out"] = measure(work / "mix.wav", words or None)
+    rep["beds"] = len(beds)
     fo = rep["out"].get("floor_pause")
+    if beds and rep["voice"].get("floor_pause") is not None:  # the beds fill the pauses by design: gate the voice
+        fo = round(rep["voice"]["floor_pause"] + gm - CENTRE_DB, 1)
+        rep["voice_floor_in_master"] = fo
     if fo is not None and fo > max_floor:  # report honestly what the gate would need and what the chain could give
         total = floor0 + gv + gm - CENTRE_DB - max_floor  # room tone at the working level, brought to the output level
         can = plan["denoise_db"] + plan["expander_max_db"]

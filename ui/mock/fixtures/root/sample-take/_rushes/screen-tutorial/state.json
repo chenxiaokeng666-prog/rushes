@@ -1,0 +1,64 @@
+{
+ "schema": "rushes.state/2",
+ "take": "..",
+ "profile": "screen-tutorial",
+ "created": "2026-12-08T17:09:58Z",
+ "stages": {
+  "ingest": {
+   "status": "done",
+   "at": "2026-12-08T17:10:00Z",
+   "secs": 1.0
+  },
+  "analyze": {
+   "status": "done",
+   "at": "2026-12-08T17:11:00Z",
+   "secs": 1.0
+  },
+  "transcribe": {
+   "status": "done",
+   "at": "2026-12-08T17:12:00Z",
+   "secs": 1.0
+  },
+  "retakes": {
+   "status": "done",
+   "at": "2026-12-08T17:13:00Z",
+   "secs": 1.0
+  },
+  "plan": {
+   "status": "done",
+   "at": "2026-12-08T17:14:00Z",
+   "secs": 1.0
+  },
+  "cut": {
+   "status": "done",
+   "at": "2026-12-08T17:15:00Z",
+   "secs": 1.0
+  },
+  "scan": {
+   "status": "done",
+   "at": "2026-12-08T17:16:00Z",
+   "secs": 1.0
+  },
+  "picture": {
+   "status": "done",
+   "at": "2026-12-08T17:17:00Z",
+   "secs": 1.0
+  },
+  "audio": {
+   "status": "done",
+   "at": "2026-12-08T17:18:00Z",
+   "secs": 1.0
+  },
+  "matte": {
+   "status": "failed",
+   "at": "2026-12-08T17:21:04Z",
+   "secs": 42.0,
+   "error": "interrupted",
+   "kind": "interrupted",
+   "key": null
+  }
+ },
+ "history": [],
+ "notes": [],
+ "files": {}
+}

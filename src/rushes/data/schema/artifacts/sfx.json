@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.sfx/1",
+  "title": "Sound design (work/sfx.json)",
+  "description": "The sfx stage's record: the style and cap, every SFX placed on a picture event with its R2 decision id (sfx:<h>), the events left out with the reason, the assets used with their licence (the provenance), and mix: the master audio the render muxes (work/mix.wav when nothing was placed).",
+  "type": "object",
+  "required": ["schema", "style", "cap", "mix", "events", "skipped", "assets"],
+  "properties": {
+    "schema": {"const": "rushes.sfx/1"},
+    "style": {"type": "string"},
+    "cap": {"type": "integer", "minimum": 0, "description": "at most this many SFX in any 60 s"},
+    "mix": {"enum": ["work/mix.wav", "work/mix_sfx.wav"]},
+    "reason": {"type": ["string", "null"], "description": "why nothing was placed, else null"},
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "t", "ref", "key", "asset", "gain_db"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^sfx:[0-9a-f]{10,64}(-[0-9]+)?$"},
+          "kind": {"enum": ["graphic", "transition", "punch-in", "push-in", "ken-burns"]},
+          "t": {"type": "number", "minimum": 0, "description": "output time of the event (s)"},
+          "ref": {"type": "string", "description": "the event's id in its own artifact"},
+          "key": {"type": "array"},
+          "asset": {"type": "string"},
+          "gain_db": {"type": "number"},
+          "M_max": {"type": "number"}
+        },
+        "additionalProperties": true
+      }
+    },
+    "skipped": {"type": "array", "items": {"type": "object", "required": ["kind", "t", "reason"], "additionalProperties": true}},
+    "assets": {"type": "array", "items": {"type": "object", "required": ["id", "licence", "source", "licensed"], "additionalProperties": true}},
+    "limiter_max_db": {"type": "number"},
+    "ref_m": {"type": "number"},
+    "under_db": {"type": "number"}
+  },
+  "additionalProperties": false
+}

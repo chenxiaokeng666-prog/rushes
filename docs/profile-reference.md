@@ -57,7 +57,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `main` | string |  | Glob (relative to the take folder) for the main video; empty = the largest video file. |
+| `main` | string |  | Glob (relative to the take folder) for the main video; empty = the largest video file (B-roll files of broll.inserts never count). |
 | `cam` | string |  | Glob for a separate camera file (picture-in-picture layouts); empty = none. |
 | `audio` | string |  | Glob for a separate audio recorder file to use as the master audio; empty = the main file's audio. |
 | `audio_track` | integer or string | 0.. | Which audio stream of the main file (or of the ingest.audio file) is the voice: auto reads the stream titles and takes the one marked edit, raw, mic or voice (in that order), never one marked mix, desktop, game or music, else the first; a number is the stream index (0 = first); other text picks the first stream whose title contains it. ingest.json records the choice and why. |
@@ -180,6 +180,25 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `duck_attack` | number | 0.001..2 | voice chain: music ducking attack (s). |
 | `duck_release` | number | 0.01..5 | voice chain: music ducking release (s). |
 
+## [sound]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `library` | string |  | Folder of your own music, ambience and SFX (searched recursively); each audio needs a <name>.licence.json next to it (licence, source, author, title, kind, optional mood, bpm, beat0). Empty = the bundled CC0 starter pack only. |
+| `music` | string |  | The music bed: "auto" = chosen per section (intro / body / outro) by mood and tempo from the library and the starter pack; "none" = no music; or a track id (a licence file's id, else the name without its extension) for the whole video. |
+| `music_mood` | string | `auto`, `calm`, `warm`, `upbeat`, `focus` | The mood the bed is chosen for; auto = an upbeat intro, a calm body and a warm outro. |
+| `music_sections` | boolean |  | Let the intro and outro have their own track (they change only when another track clearly fits better); false = one track for the whole video. |
+| `music_where` | string | `all`, `bookends` | Where the music plays: all = the whole video; bookends = under the intro and the outro only (the body gets none; the bed fades out in the first word gap after the intro and back in for the outro; an edit under 60 s gets no music). |
+| `bookend_max_s` | number | 8..60 | With music_where = bookends: the intro and the outro last at most this long (s). |
+| `music_under_db` | number | 12..40 | How far the music sits under the voice while it speaks (dB; 18-25 is the usual range). |
+| `music_gap_db` | number | 0..30 | How far the music sits under the voice's loudness in the gaps between phrases (dB); the duck is music_under_db - music_gap_db (attack, release and hold: audio.duck_*). At least 10 keeps the gaps under the loudness gate's relative threshold; more than music_under_db is clamped to it, with a notice. |
+| `beat_align` | boolean |  | Start each section's track on the phase that puts one of its beats on the crossfade (beats from the licence file's bpm and beat0, else a built-in beat tracker). |
+| `ambience` | string | `auto`, `roomtone`, `pack`, `none` | A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none. |
+| `ambience_db` | number | -60..-40 | Level of the ambience bed (dBFS RMS per channel). |
+| `sfx` | string | `subtle`, `energetic`, `off` | Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a click on punch-ins; energetic = also on push-ins, a little louder; off. |
+| `sfx_max_per_min` | integer | 0..30 | At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8). |
+| `sfx_mute` | array |  | SFX decision ids to leave out (from the review pack, e.g. "sfx:0123456789"). |
+
 ## [matte]
 
 | Key | Type | Allowed | What it does |
@@ -220,6 +239,19 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `min_gap` | number | 0.. | Seconds at least between two link cards (a mention too soon waits for the next one). |
 | `hold` | number | 0.5..60 | Seconds a card stays, clamped to its template's hold window. |
 
+## [broll]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | broll: lay the inserts of broll.inserts over the A-roll where their phrases are spoken (the voice goes on). Nothing happens without inserts. |
+| `inserts` | object |  | Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. "map" = { file = "screen-*", phrases = ["the map"] }. file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen (B-roll only). |
+| `max_per_min` | number | 0..30 | broll: at most this many spans start in any 60 s (0 = no cap). |
+| `min_gap_s` | number | 0.. | broll: seconds at least between the end of one span and the start of the next. |
+| `lead_s` | number | 0..2 | broll: a span starts this long before its phrase. |
+| `merge_gap_s` | number | 0.. | broll: spans of one insert this close (or overlapping) become one. |
+| `join_guard_s` | number | 0..2 | broll: a span never starts within this many seconds of a cut join (it moves to just after it). |
+| `transition_s` | number | 0..2 | broll: crossfade in and out of each span (seconds, inside the span). |
+
 ## [moves]
 
 | Key | Type | Allowed | What it does |
@@ -258,7 +290,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `outline` | number | 0..0.3 | Outline width as a share of the font size. |
 | `srt` | boolean |  | Write captions.srt for platform caption tracks. |
 | `vtt` | boolean |  | Write captions.vtt. |
-| `max_cps` | number | 5.. | Lint: maximum reading speed in characters per second. |
+| `max_cps` | number | 5.. | Maximum reading speed in characters per second (spaces count): short cues extend into the gap or merge with a neighbour to meet it; a cue whose speech is faster still is flagged fast. qa gate caption_timing. |
+| `min_duration` | number | 0.1..5 | Shortest caption cue (s); shorter cues extend into the gap or merge. |
+| `max_duration` | number | 1..30 | Longest caption cue (s); longer cues split. |
+| `min_gap_frames` | integer | 0..30 | Smallest gap between consecutive cues, in output frames. |
+| `pause_split` | number | 0.1..5 | A pause longer than this (s) ends a caption phrase. |
+| `max_late` | number | 0..2 | Longest a cue may start after its first word (s); past it the previous cue gives way (ends early, flagged short). qa gate caption_timing. |
 | `place` | string | `auto`, `off` | auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then candidates); off = every cue at position. |
 | `candidates` | array |  | Alternative baselines (shares of the frame height) tried after position, in order. |
 | `busy` | number | 0..1 | Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only). |
@@ -331,12 +368,18 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
+| `enabled` | boolean |  | Cut vertical Shorts from the master (false: none, and qa drops the mezzanine at once). |
 | `count` | integer | 0..10 | How many vertical clips to cut from the master (0 = none). |
 | `min_s` | number | 3.. | Shortest clip (s). |
 | `max_s` | number | 5.. | Longest clip (s). |
 | `width` | integer | 16.. | Clip width. |
 | `height` | integer | 16.. | Clip height. |
-| `fit` | string | `crop`, `blur`, `pad` | How the landscape source fills the vertical frame. |
+| `fit` | string | `reframe`, `blur`, `crop`, `pad` | How the landscape master fills the vertical frame: reframe = the master's picture (overlays, blur and retouch kept) cropped 9:16 on the face, overlays and captions re-placed for vertical; blur = the source letterboxed on a blurred fill; crop = a centre crop; pad = bars. |
+| `group_s` | number | 0.. | reframe: sentences are grouped until a group lasts this long; the crop holds still per group (s). |
+| `move_s` | number | 0.05.. | reframe: shortest eased move between groups (s); on an edit cut the crop reframes instantly. |
+| `max_speed` | number |  | reframe: fastest crop move, in source frame widths per second (a longer ease when needed, else a cut). |
+| `target_lufs` | number | ..0 | Integrated loudness of each Short (LUFS), renormalised from the master's mix. |
+| `true_peak` | number | ..0 | True-peak ceiling of each Short (dBTP). |
 
 ## [publish]
 
