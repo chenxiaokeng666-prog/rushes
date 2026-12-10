@@ -138,6 +138,11 @@ class Unit:
     pinned: bool = False
 
 
+def _screen_overrun(frames, max_screen_s: float, fps: float):  # noqa: ANN001, ANN202
+    """Frames in a screen stretch beyond its rounded frame limit."""
+    return np.maximum(0, frames - round(max_screen_s * fps))
+
+
 @dataclass
 class Result:
     mode: str
@@ -429,7 +434,6 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
     mn, mx = c["min_s"], c["max_s"]
     gap, over, tgap = c["min_screen_s"], c["max_screen_s"], max(1.0, c["target_gap_s"])
     NEG, DEAD = -1e18, np.int32(2**30)
-    cap = int(round(over * fps))  # frames of screen allowed in one stretch
     start = np.full(K, NEG)
     start[0] = 0.0
     ostart = np.full(K, DEAD, np.int32)
@@ -487,7 +491,7 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
         dur = B[j] - B[i]
         ok = (pin[j] - pin[i] == 0) & ((dur >= gap - 1e-9) | (i == 0) | (j == n))
         inner = (i > 0) & (j < n)
-        excess = np.maximum(0, (fr[j] - fr[i]) - cap)
+        excess = _screen_overrun(fr[j] - fr[i], over, fps)
         cost = np.where(inner, c["spread"] * (dur / tgap) ** 2, 0.0) + SWITCH
         if i[0]:  # what precedes a screen segment starting at i: a face segment ending there
             prev, po = F[i], OF[i]
@@ -570,7 +574,7 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
             else:
                 if pin[i:j].any() or (0 < r < len(cuts) - 2 and dur < c["min_screen_s"] - 1e-9):
                     return False, 0, 0
-                over += max(0, round((dur - c["max_screen_s"]) * fps))
+                over += int(_screen_overrun(fr[j] - fr[i], c["max_screen_s"], fps))
         return True, over, int(np.diff(fr)[m].sum())
 
     def off(f: int) -> float:
@@ -683,7 +687,7 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
     for i in range(n - 1, -1, -1):
         suffix_face[i] = min((suffix_screen[j] for j in face_ends[i]), default=unreachable)
         suffix_screen[i] = min(
-            (max(0, int(fr[j] - fr[i]) - cap) + suffix_face[j] for j in screen_ends[i]),
+            (int(_screen_overrun(int(fr[j] - fr[i]), c["max_screen_s"], fps)) + suffix_face[j] for j in screen_ends[i]),
             default=unreachable,
         )
     minimum_over = min(suffix_face[0], suffix_screen[0])
@@ -704,7 +708,7 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
         reach_face[i] = bits & useful
         bits = 0
         for j in screen_ends[i]:
-            excess = max(0, int(fr[j] - fr[i]) - cap)
+            excess = int(_screen_overrun(int(fr[j] - fr[i]), c["max_screen_s"], fps))
             if excess + suffix_face[j] == suffix_screen[i]:
                 bits |= reach_face[j]
         reach_screen[i] = bits
@@ -824,7 +828,7 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
             if not live_face[i]:
                 continue
             dur = B[j] - B[i]
-            excess = max(0, int(fr[j] - fr[i]) - cap)
+            excess = int(_screen_overrun(int(fr[j] - fr[i]), c["max_screen_s"], fps))
             cost = (c["spread"] * (dur / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH
             prev = initial if i == 0 else F[i]
             for face, (over, score, _, _, _) in entries(prev):
@@ -871,7 +875,7 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
                     if i == 0 and state_over != minimum_over:
                         continue
                     for j in screen_ends[i]:
-                        excess = max(0, int(fr[j] - fr[i]) - cap)
+                        excess = int(_screen_overrun(int(fr[j] - fr[i]), c["max_screen_s"], fps))
                         if excess + suffix_face[j] != state_over or not completes(reach_face[j], face):
                             continue
                         dur = B[j] - B[i]

@@ -394,7 +394,7 @@ def legal_overruns(units, fps: float, c: dict, total: int) -> list[int]:
                 m += 1
             runs.append((k, m, mask[k]))
             k = m
-        ok, over = True, 0.0
+        ok, over = True, 0
         for r, (i, j, face) in enumerate(runs):
             dur = (B[j] - B[i]) / fps
             if face:
@@ -403,9 +403,9 @@ def legal_overruns(units, fps: float, c: dict, total: int) -> list[int]:
                 ok &= not any(u.pinned for u in units[i:j])
                 if 0 < r < len(runs) - 1:
                     ok &= dur >= c["min_screen_s"] - 1e-9
-                over += max(0.0, dur - c["max_screen_s"])
+                over += int(L._screen_overrun(B[j] - B[i], c["max_screen_s"], fps))
         if ok:
-            out.append(round(over * fps))
+            out.append(over)
     return out
 
 
@@ -435,9 +435,7 @@ def test_coarse_global_band_search_keeps_the_minimum_unavoidable_overrun():
         L.BUCKETS = old
     total = round(runtime * FPS)
     c = L.config(cfg)
-    got = round(
-        sum(max(0.0, (s["f1"] - s["f0"]) / FPS - c["max_screen_s"]) for s in res.timeline if s["layout"] == "screen") * FPS
-    )
+    got = sum(int(L._screen_overrun(s["f1"] - s["f0"], c["max_screen_s"], FPS)) for s in res.timeline if s["layout"] == "screen")
     assert got == min(legal_overruns(res.units, FPS, c, total)) == 648
     assert abs(res.share - c["share"]) <= c["share_band"] + 1e-9, res.share
 
@@ -519,6 +517,56 @@ def test_global_band_fallback_is_bounded_on_a_long_zero_band_take(monkeypatch):
     assert called == 1
     assert exact_frames == target_frames
     assert elapsed < 5.0, elapsed
+
+
+def test_repair_uses_the_rounded_screen_frame_limit(monkeypatch):
+    """A half-frame screen limit gives the exact fallback its full minimum-overrun allowance."""
+    import numpy as np
+
+    lengths = [642, 619, 81, 500, 700, 500, 700, 500, 700, 192]
+    fr = np.array([0, *np.cumsum(lengths)], np.int64)
+    units = [
+        L.Unit(k, fr[k] / FPS, fr[k + 1] / FPS, fr[k] / FPS, fr[k + 1] / FPS, "x", ["x"], fr[k], fr[k + 1])
+        for k in range(len(lengths))
+    ]
+    for k in (0, 3, 5, 7, 9):
+        units[k].forbidden = "no face in the camera"
+    total = int(fr[-1])
+    assert total == 5134
+    c = L.config(
+        {
+            "share": 0.5,
+            "share_band": 0.03,
+            "min_s": 1.0,
+            "max_s": 24.0,
+            "min_screen_s": 1.0,
+            "max_screen_s": 21.35,
+            "first_beat_s": 0.0,
+            "hook_s": 0.0,
+            "close_beat": False,
+        }
+    )
+    plan = [
+        (0, 1, "screen"),
+        (1, 3, "face"),
+        (3, 4, "screen"),
+        (4, 5, "face"),
+        (5, 6, "screen"),
+        (6, 7, "face"),
+        (7, 8, "screen"),
+        (8, 9, "face"),
+        (9, 10, "screen"),
+    ]
+    monkeypatch.setattr(L, "REPAIR_SPAN", -1)
+
+    repaired = L._repair(units, fr, plan, c, FPS, total)
+
+    face_frames = sum(int(fr[j] - fr[i]) for i, j, layout in repaired if layout == "face")
+    screen_overrun = sum(
+        int(L._screen_overrun(int(fr[j] - fr[i]), c["max_screen_s"], FPS)) for i, j, layout in repaired if layout == "screen"
+    )
+    assert face_frames == 2719
+    assert screen_overrun == 2
 
 
 def test_exact_fallback_keeps_a_feasible_zero_width_band():
@@ -613,10 +661,10 @@ def test_least_screen_over_max_is_exact(sents, blocked, max_screen, min_s, sprea
     res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=block)
     c = L.config(cfg)
     total = round(runtime * FPS)
-    got = sum(max(0.0, (s["f1"] - s["f0"]) / FPS - max_screen) for s in res.timeline if s["layout"] == "screen")
+    got = sum(int(L._screen_overrun(s["f1"] - s["f0"], max_screen, FPS)) for s in res.timeline if s["layout"] == "screen")
     plans = legal_overruns(res.units, FPS, c, total)
     if plans:
-        assert round(got * FPS) <= min(plans), (round(got * FPS), min(plans))
+        assert got <= min(plans), (got, min(plans))
 
 
 def _hour(blocked=None):
