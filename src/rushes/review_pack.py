@@ -370,10 +370,11 @@ def pack(
         box = o.get("box")
         kind, owner = norm_kind(o.get("kind", "overlay")), str(o.get("owner", ""))
         key = [owner, kind, a0[0], a0[1]] if a0 else [owner, kind, "out", f0]
+        decision = {k: o[k] for k in ("corner", "reason", "params") if k in o}
         ovs.append(
             entry(
                 key,
-                [list(a1) if a1 else ["out", f1], _box(box), _box(o.get("content"))],
+                [list(a1) if a1 else ["out", f1], _box(box), _box(o.get("content")), decision],
                 "take" if a0 else "out",
                 kind=kind,
                 owner=owner,
@@ -385,6 +386,7 @@ def pack(
                 ref=str(o.get("id", "")),
                 stale=f"overlays:{owner}" in stale,
                 _ord=[_r(o["out0"]), str(o.get("id", ""))],
+                **decision,
             )
         )
     ovs.sort(key=lambda e: (e["out0"], e["owner"], canon(e["key"])))
@@ -845,14 +847,15 @@ def markdown(p: dict) -> str:
     )
     table(
         "Overlays",
-        ["n", "id", "output", "owner", "box"],
+        ["n", "id", "output", "owner", "placement", "why"],
         [
             [
                 e["n"],
                 _idc(e),
                 f"{_tc(e['out0'])}-{_tc(e['out1'])}",
                 e["owner"],
-                ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
+                e.get("corner") or ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
+                e.get("reason", ""),
             ]
             for e in p["overlays"]
         ],

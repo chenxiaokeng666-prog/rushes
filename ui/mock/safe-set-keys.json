@@ -30,6 +30,7 @@
  "bokeh.strength",
  "camoverlay.busy",
  "camoverlay.calm_ratio",
+ "camoverlay.corner",
  "camoverlay.enabled",
  "camoverlay.face_share",
  "camoverlay.hide_busy",

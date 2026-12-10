@@ -687,6 +687,14 @@ SPEC: dict[str, dict[str, tuple]] = {
             "stage, falls back to rounded per sentence group without one).",
             {"enum": ["rounded", "circle", "cutout"]},
         ),
+        "corner": (
+            S,
+            "camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the "
+            "frontal tie-break; "
+            "an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the "
+            "corresponding bottom corner.",
+            {"enum": ["auto", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right"]},
+        ),
         "size": (
             F,
             "camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across).",
