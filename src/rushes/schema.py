@@ -705,6 +705,105 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "transition_s": (F, "broll: crossfade in and out of each span (seconds, inside the span).", {"minimum": 0, "maximum": 2}),
     },
+    "layout": {
+        "enabled": (
+            B,
+            "layout: presenter appearances in a screen recording with a camera rush: the camera full frame (face) at "
+            "the hook, opinions, section edges and the close, the screen with the camera card elsewhere. Off in base "
+            "(a talking-head take is the face throughout); on in screen-tutorial.",
+            {},
+        ),
+        "mode": (
+            S,
+            "layout: auto (solve the beats), screen (never the full-frame face) or face (always, where allowed).",
+            {"enum": ["auto", "screen", "face"]},
+        ),
+        "share": (
+            F,
+            "layout: target share of the runtime on the full-frame face (reference explainer 0.11; a creator's own channel ~0.33).",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "share_band": (F, "layout: a share further than this from layout.share is a qa notice.", {"minimum": 0, "maximum": 1}),
+        "min_s": (F, "layout: shortest face beat (seconds; whole sentences).", {"minimum": 0.5, "maximum": 60}),
+        "max_s": (
+            F,
+            "layout: longest face beat (seconds; a longer sentence stays on the screen).",
+            {"minimum": 1, "maximum": 300},
+        ),
+        "target_gap_s": (
+            F,
+            "layout: typical screen stretch between two beats; longer stretches cost more (squared).",
+            {"minimum": 1, "maximum": 600},
+        ),
+        "spread": (
+            F,
+            "layout: how strongly beats spread evenly: the cost of a screen stretch of target_gap_s (it grows with the square); 0 lets cues alone place them.",
+            {"minimum": 0, "maximum": 100},
+        ),
+        "max_screen_s": (
+            F,
+            "layout: never longer than this without the face, wherever a sentence allows it.",
+            {"minimum": 5, "maximum": 3600},
+        ),
+        "min_screen_s": (
+            F,
+            "layout: no two beats closer than this (seconds of screen between them).",
+            {"minimum": 0, "maximum": 120},
+        ),
+        "first_beat_s": (
+            F,
+            "layout: no face beat before this output time (the hook stays on the screen); 0 lets the face open the video.",
+            {"minimum": 0},
+        ),
+        "hook_s": (
+            F,
+            "layout: with first_beat_s = 0, sentences starting in the first hook_s seconds count as the hook (a face cue).",
+            {"minimum": 0, "maximum": 120},
+        ),
+        "outro_share": (
+            F,
+            "layout: the close is the last outro_share of the runtime (a face cue).",
+            {"minimum": 0, "maximum": 0.5},
+        ),
+        "close_beat": (B, "layout: the close always gets one face beat (the best allowed sentence in it).", {}),
+        "busy": (
+            F,
+            "layout: screen activity (analyze, mean frame difference 0-1) above this means the screen is busy: stay on it.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "face_height": (
+            F,
+            "layout: chest-up framing: the face is this share of the full-frame crop's height (0 = the whole camera picture).",
+            {"minimum": 0, "maximum": 0.9},
+        ),
+        "transition": (
+            S,
+            "layout: crossfade, or morph (the camoverlay card grows into the full frame; needs camoverlay on).",
+            {"enum": ["crossfade", "morph"]},
+        ),
+        "transition_s": (F, "layout: crossfade or morph length (seconds, inside the beat).", {"minimum": 0, "maximum": 2}),
+        "opinion": (
+            L,
+            "layout: phrases that mark an opinion or a personal line (face cue; whole words, case-insensitive; your language's own).",
+            {"items": {"type": S}},
+        ),
+        "address": (
+            L,
+            "layout: words of direct address (a weak face cue, ignored when the sentence is about the screen).",
+            {"items": {"type": S}},
+        ),
+        "demo": (
+            L,
+            "layout: phrases that point at the screen (stay on the screen, strongly so while the screen is busy).",
+            {"items": {"type": S}},
+        ),
+        "cta": (L, "layout: call-to-action phrases (face cue).", {"items": {"type": S}}),
+        "visual": (
+            L,
+            "layout: phrases that need the picture (a quote, a list, a figure); numbers and quotation marks count too.",
+            {"items": {"type": S}},
+        ),
+    },
     "moves": {
         "style": (
             S,
