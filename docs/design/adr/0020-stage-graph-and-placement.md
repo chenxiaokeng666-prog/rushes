@@ -47,6 +47,9 @@ keys every stage by the files it reads, so the pipeline knows those files; it ju
   own declarations. The recorder sees what really happens, including ffmpeg reading a file by name, at no extra cost
   (it rides on a run the suite makes anyway). Its blind spot, stages the sample profile switches off (matte, skin,
   bokeh, camoverlay), is covered by the input check, which evaluates every stage's inputs whether or not it is on.
+  It has two more: reads inside native libraries (soundfile, OpenCV, ONNX Runtime open files in C, below the audit
+  hooks) and paths that appear only inside an ffmpeg filter string (`movie=`, `subtitles=`, a `-filter_complex_script`
+  file's contents). For those the input check is the backstop: what a stage keys on must be declared, whoever opens it.
 
 ### The executor
 - `rushes run` executes the graph (`rushes.sched`). A stage is **ready** when every dependency in this run has
@@ -56,11 +59,20 @@ keys every stage by the files it reads, so the pipeline knows those files; it ju
   lane of the backend its engine selection picks (the same selection its cache key uses; a busy worker follows
   `hardware.remote_busy` exactly as before: `wait` keeps the stage on the remote lane, `fallback` moves it to a local
   one); render and shorts take the lane of their encoder (`hardware.encode`, below); everything else is `cpu`.
+  Placing a stage may probe a remote worker (up to `RUSHES_REMOTE_PROBE_TIMEOUT`), so placement runs in its own
+  thread, never under the executor's lock: other stages are admitted meanwhile, and a placement slower than a second
+  shows as `waiting` on `placement`.
 - **Admission**: each lane has slots (`cpu`: `hardware.parallel`, 0 = a quarter of the cores, 1 to 4; a local GPU and
   each remote worker: one, as a worker runs one job at a time), and every local stage claims its memory estimate
   against `hardware.max_memory_gb` (60 % of RAM, or of the cgroup limit when the process runs in one). An engine
-  stage on the CPU claims what its worker pool will use (engine `mem_gb` times its workers); a stage on a remote lane
-  claims almost nothing locally. A stage larger than the whole budget runs only when nothing else does. Ties go to
+  stage on the CPU claims what its worker pool will use (engine `mem_gb` times its workers). A stage on a remote lane
+  claims what its local fallback would (the CPU pool or the local GPU model) whenever one is possible, which is every
+  `remote_busy` but `fail` with a local backend: a busy or unreachable worker hands the stage to this machine at run
+  time, and the per-stage memory rule must still hold then. With `fail` (or no local backend) it claims 0.25 GB.
+  The `gpu:<backend>` lanes are per backend, not per device: a local encoder lane (`gpu:vaapi`) and a model lane
+  (`gpu:rocm`, `gpu:vulkan`) may run at once on one integrated GPU. They share its engines and memory bandwidth, not
+  its encoder block, and on the 890M the two together finish sooner than one after the other; a shared GPU token is a
+  follow-up if a machine shows otherwise. A stage larger than the whole budget runs only when nothing else does. Ties go to
   `STAGE_NAMES` order, so a run is reproducible in what it starts first.
 - **Failure** of a stage cancels its dependants (transitively) and nothing else: independent stages run to their end
   (their results are cached for the re-run), and the run fails, naming the first stage that failed. Ctrl-C stops
@@ -77,7 +89,8 @@ keys every stage by the files it reads, so the pipeline knows those files; it ju
 `rushes.event/1` grows additively (no contract version bump: new optional fields and one new type, ADR 0012):
 `run_start.mode` (`serial` or `dag`) and `run_start.deps` (stage -> the stages it waits for); `lane` on `start`,
 `progress`, `done` and `error`; and `waiting` (before a stage's `start`): `waits_on` lists the missing inputs
-(`work/words.json`), or `slot:<lane>` / `memory` when the inputs exist but the lane or the memory budget is full.
+(`work/words.json`), `slot:<lane>` / `memory` when the inputs exist but the lane or the memory budget is full, or
+`placement` while a slow placement (a remote probe) is still being computed.
 In `dag` mode stages interleave; `check_sequence` then checks that each stage's events lie between its `start` and its
 terminal event and that it starts only after its dependencies' terminal events. `work/schedule.json`
 (`rushes.schedule/1`) holds the live per-stage lane, state, `waits_on`, start and end; `rushes status --json` (and so
@@ -145,8 +158,10 @@ transcripts stay local programs.
 
 ## Addendum to 0005 (2026-12-09): the take-level stage store
 Stages whose result depends only on the take and their own key (ingest, analyze, transcribe: `share = True` in the
-declaration) keep a copy of their outputs in `<take>/_rushes/stages/<stage>/<key>/`, next to the take's rush hash
-memo. A cache miss in a run folder first looks there: a stored result with the same stage key is copied in (never
+declaration) keep a copy of their outputs in `<take>/_rushes/.stages/<stage>/<key>/`: anchored to the take (a custom
+`--out` does not move it) under a dot name that no profile can take and the GUI never lists as a profile. Saves go to
+a private temporary folder under a per-stage `flock` and are renamed into place; the manifest records each file's size
+and SHA-256 and a restore checks them. A cache miss in a run folder first looks there: a stored result with the same stage key is copied in (never
 linked: some writers truncate in place) and the stage counts as a cache hit (`note: take store`), with its files
 recorded as produced under that key, so its consumers' keys are the same as in the profile that made it. Switching
 profile on a take therefore never re-runs analyze or transcribe unless a key they read changed. The store keeps the

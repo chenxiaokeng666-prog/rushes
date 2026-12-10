@@ -38,7 +38,9 @@ probe falls back to the CPU encoder.
 
 Independent stages run at the same time, each on a lane: `cpu`, `gpu:<backend>` or `remote:<machine>` (ADR 0020,
 [architecture](architecture.md#the-stage-graph-and-the-scheduler)). `hardware.max_memory_gb` (60 % of RAM, or of the
-cgroup limit when Rushes runs in one) bounds the sum of the running stages' memory, not each stage alone.
+cgroup limit when Rushes runs in one) bounds the sum of the running stages' memory, not each stage alone. A stage
+sent to a remote worker still claims its local fallback's memory unless `hardware.remote_busy = "fail"`. Lanes are per
+backend, not per device: the VAAPI encoder lane and a ROCm or Vulkan model lane can run at the same time on one iGPU.
 
 ## Per-stage backends
 
