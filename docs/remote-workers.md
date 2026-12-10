@@ -8,9 +8,9 @@ A remote worker is `python -m rushes.worker serve` on the GPU machine. On the ma
 `remote:<backend>` (for example `remote:cuda`), and falls back to the local backends (CPU last) when the worker is
 unreachable, busy or fails. Results, cache keys and gates are the same as for a local GPU run (ADR 0011).
 
-This is a network exception to "`rushes run` makes no network call": with the variable set, the engine's inputs,
-**whole rush files** included, are uploaded to the worker, and the token is sent over **plain HTTP** unless a TLS proxy
-is in front of it. Use it only with your own machine on a trusted local network (see Security notes below).
+This is a network exception to "`rushes run` makes no network call": with the variable set, the engine's inputs are
+uploaded to the worker (for matting, a downscaled lossless proxy of each requested range; for other engines, whole
+input files), and the token is sent over **plain HTTP** unless a TLS proxy is in front of it. Use it only with your own machine on a trusted local network (see Security notes below).
 
 ## Set up the worker (GPU machine)
 
@@ -161,9 +161,9 @@ is in the key already). Changing it never re-runs a finished stage. A busy worke
 | `--token-file` | required | The shared token. |
 | `--allow-ip` | any | Only these client addresses (repeatable). Add `127.0.0.1` for a local supervisor's health check. |
 | `--engines` | all core engines | Engine ids to offer. Plugins are never served. |
-| `--busy-cmd` | none | Run before every job: a non-zero exit refuses the job (its first output line is the reason) and the client falls back. Use it to keep the GPU for games or other work. |
+| `--busy-cmd` | none | Run before every job, and again once the job holds the GPU (it may have waited behind another one): a non-zero exit refuses the job (its first output line is the reason) and the client falls back. Use it to keep the GPU for games or other work. |
 | `--idle-exit` | `0` (never) | Exit after this many seconds without a request, so a supervisor can start the worker on demand. |
-| `--max-blob-gb` | `20` | Uploaded input files kept for reuse; the oldest are evicted first. |
+| `--max-blob-gb` | `20` | Uploaded input files kept for reuse, completed and in-progress uploads together; the oldest are evicted first, and a file larger than the store is refused. |
 | `--root` | `<user cache>/rushes/worker` | Work folder: `blobs/` (inputs by sha256) and `jobs/` (one folder per job, deleted after the client fetches the result, or after an hour). |
 
 `GET /v1/health` includes `machine`, the GPU's name when `nvidia-smi` can read it; `rushes bench` uses it to label
@@ -183,8 +183,17 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   concrete value is what the worker runs, what the cache keys hold and what `state.json` records under `resolved`, so
   two workers with different GPUs never share a cache entry. A worker that does not report its memory (an older
   version) gets the engine's unknown-memory choice (BiRefNet: `general-lite`); update it, or name the model.
-- **Inputs once.** Files in a request are uploaded in chunks under their sha256 and reused by later requests, so a
-  long rush is sent once even when it is processed in many ranges.
+- **Matting sends a proxy, not the rush (protocol 2).** For `matte/birefnet` the client decodes only the requested
+  range (plus the temporal overlap), squashes each frame to the model's square input (1024 x 1024, or 2048 x 2048
+  for `hr-matting`) exactly as a local run does, and writes it losslessly (FFV1). The worker infers each frame and
+  returns the low-resolution alpha (1024 px wide, 16-bit FFV1). The client then lifts it onto its own
+  full-resolution frames: guided upsample, temporal filter, feather, encode. So the worker never decodes, filters or
+  encodes 4K, the GPU is never left waiting on its CPU, and a remote result is bit-identical to a local run of the
+  same model on the same backend. On the 4K NASA interview, a 124-frame piece moves about 62 MB up (the proxy; 150 MB for 10 s) and
+  about 4 MB down (the low-resolution alpha). Protocol 1 uploaded the whole 6.3 GB source file and downloaded the
+  4K alpha (about 45-70 MB for the same piece).
+- **Inputs once.** Files in a request are uploaded in chunks under their sha256 and reused by later requests, so an
+  input (a whole file for other engines) is sent once even when it is processed in many ranges.
 - **Results as files.** The worker returns the result with file references, the client downloads them into the
   engine's scratch folder, and the result then looks exactly like a local one (the range cache, trimming and stitching
   are unchanged).
@@ -203,7 +212,28 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   job ends, so the machine cannot sleep mid-job and an idle worker never keeps it awake. If it sleeps or the worker
   is stopped anyway, the broken connection counts as `unavailable` and the run falls back to local backends.
 
-Protocol reference (version 1): see the module docstring of `rushes.engines.remote`.
+Protocol reference (version 2): see the module docstring of `rushes.engines.remote`. A worker and a client that speak
+different versions refuse each other at the health check ("remote worker speaks protocol 1, not 2"), and the run
+stays local. Update Rushes on both machines together.
+
+## Measure it
+
+`python -m rushes.matte_bench` runs one matte piece and prints seconds and frames per second per stage, the CPU
+milliseconds per frame of the stages that run in Python threads (the same however busy the machine is), and the
+bytes moved. `starved` is how long the model waited for its next input; near 0 means inference is the slowest step:
+
+```bash
+# on the client, through the worker (the worker's --busy-cmd still decides whether it takes the job)
+RUSHES_REMOTE_URL=http://192.168.1.20:8792 RUSHES_REMOTE_TOKEN_FILE=~/.config/rushes/worker-token \
+    python -m rushes.matte_bench take/main.mp4 --engine matte/birefnet --backend cuda --model portrait \
+    --f0 900 --frames 124 --path remote
+# on the GPU machine itself, the worker's half without the network (stops at once if --busy-cmd says busy)
+python -m rushes.matte_bench main.mp4 --engine matte/birefnet --backend cuda --model portrait \
+    --f0 900 --frames 124 --path split --busy-cmd "<the worker's busy command>"
+```
+
+Rows prefixed `worker` are the worker's own timings. `wall` is the elapsed time of the piece, and its fps is the
+number that counts; the other rows are CPU seconds summed over threads.
 
 ## Security notes
 
