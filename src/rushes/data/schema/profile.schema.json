@@ -323,7 +323,7 @@
     },
     "llm": {
      "type": "boolean",
-     "description": "Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps)."
+     "description": "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose chapters and the topic line; it picks sentence ids, code supplies timestamps and validates every title. No tier or no valid proposal: the rules result."
     }
    }
   },
@@ -1189,7 +1189,7 @@
    "properties": {
     "llm": {
      "type": "boolean",
-     "description": "Ask the configured LLM for title variants, a description lead and tags (all validated by code)."
+     "description": "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise)."
     },
     "title": {
      "type": "string",
@@ -1416,8 +1416,9 @@
    "properties": {
     "provider": {
      "type": "string",
-     "description": "none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic.",
+     "description": "auto = a local OpenAI-compatible server when one answers on loopback (llm.base_url, then llm.local_urls), else deterministic only; none = deterministic only; openai-compatible = the server at llm.base_url (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. With openai or anthropic a detected local server is still asked first.",
      "enum": [
+      "auto",
       "none",
       "openai-compatible",
       "openai",
@@ -1431,6 +1432,27 @@
     "model": {
      "type": "string",
      "description": "Model name sent to the provider."
+    },
+    "detect": {
+     "type": "boolean",
+     "description": "Look for a local OpenAI-compatible server on loopback (one GET /models per candidate, cached per run). false: never probe. RUSHES_LLM_DETECT=0 turns it off for a process."
+    },
+    "local_urls": {
+     "type": "array",
+     "description": "Loopback base URLs to try after llm.base_url (llama.cpp 8080, Ollama 11434, LM Studio 1234); other hosts are never probed.",
+     "items": {
+      "type": "string"
+     }
+    },
+    "local_model": {
+     "type": "string",
+     "description": "Model name for the local tier (empty: the first model the server lists)."
+    },
+    "detect_timeout": {
+     "type": "number",
+     "description": "Seconds to wait for a local server to answer GET /models; a down endpoint costs at most this.",
+     "minimum": 0.05,
+     "maximum": 10
     },
     "api_key_env": {
      "type": "string",

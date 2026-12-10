@@ -28,6 +28,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "tier": {
+            "type": "string",
+            "description": "Who proposed it: local, hosted, rules, folder, profile or neutral."
           }
         },
         "required": [

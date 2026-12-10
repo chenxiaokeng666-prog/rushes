@@ -232,6 +232,16 @@ def local_cfg(cfg: dict[str, Any], url: str, model: str | None) -> dict[str, Any
     return {**cfg, "provider": "openai-compatible", "base_url": url, "api_key_env": "", "model": name or model or "local"}
 
 
+def local_endpoint(cfg: dict[str, Any]) -> str | None:
+    """The local tier's base URL for a stage key: the configured openai-compatible URL, the detected one, or None."""
+    p = cfg.get("provider", "auto")
+    if p == "none":
+        return None
+    if p == "openai-compatible":
+        return (cfg.get("base_url") or "").rstrip("/") or None
+    return detect_local(cfg)[0]
+
+
 @dataclass
 class Tier:
     name: str  # "local" or "hosted"

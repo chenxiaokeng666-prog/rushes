@@ -155,7 +155,13 @@ SPEC: dict[str, dict[str, tuple]] = {
         "chapter_every": (F, "Rule-based chapters: target spacing in seconds of output time.", {"minimum": 10}),
         "chapter_min_gap": (F, "Minimum seconds between chapters (YouTube needs 10).", {"minimum": 0}),
         "min_chapters": (I, "Fewer chapters than this means none are published (YouTube needs 3).", {"minimum": 0}),
-        "llm": (B, "Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps).", {}),
+        "llm": (
+            B,
+            "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose "
+            "chapters and the topic line; it picks sentence ids, code supplies timestamps and validates every title. "
+            "No tier or no valid proposal: the rules result.",
+            {},
+        ),
     },
     "cut": {
         "engine": (
@@ -626,7 +632,12 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "package": {
-        "llm": (B, "Ask the configured LLM for title variants, a description lead and tags (all validated by code).", {}),
+        "llm": (
+            B,
+            "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose "
+            "title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise).",
+            {},
+        ),
         "title": (S, "Fixed title (overrides generated titles). {topic} and {take} are substituted.", {}),
         "description": (S, "Description template. Fields: {lead} {chapters} {links} {hashtags} {credits}.", {}),
         "tags": (L, "Tags always added.", {"items": {"type": S}}),
@@ -703,8 +714,11 @@ SPEC: dict[str, dict[str, tuple]] = {
     "llm": {
         "provider": (
             S,
-            "none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic.",
-            {"enum": ["none", "openai-compatible", "openai", "anthropic"]},
+            "auto = a local OpenAI-compatible server when one answers on loopback (llm.base_url, then llm.local_urls), "
+            "else deterministic only; none = deterministic only; openai-compatible = the server at llm.base_url "
+            "(llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. With openai or anthropic a detected local server "
+            "is still asked first.",
+            {"enum": ["auto", "none", "openai-compatible", "openai", "anthropic"]},
         ),
         "base_url": (
             S,
@@ -712,6 +726,24 @@ SPEC: dict[str, dict[str, tuple]] = {
             {},
         ),
         "model": (S, "Model name sent to the provider.", {}),
+        "detect": (
+            B,
+            "Look for a local OpenAI-compatible server on loopback (one GET /models per candidate, cached per run). "
+            "false: never probe. RUSHES_LLM_DETECT=0 turns it off for a process.",
+            {},
+        ),
+        "local_urls": (
+            L,
+            "Loopback base URLs to try after llm.base_url (llama.cpp 8080, Ollama 11434, LM Studio 1234); other hosts "
+            "are never probed.",
+            {"items": {"type": S}},
+        ),
+        "local_model": (S, "Model name for the local tier (empty: the first model the server lists).", {}),
+        "detect_timeout": (
+            F,
+            "Seconds to wait for a local server to answer GET /models; a down endpoint costs at most this.",
+            {"minimum": 0.05, "maximum": 10},
+        ),
         "api_key_env": (S, "Environment variable holding the API key (never put keys in profiles).", {}),
         "timeout": (I, "Request timeout in seconds.", {"minimum": 1}),
         "max_tokens": (I, "Maximum tokens per reply.", {"minimum": 64}),

@@ -65,7 +65,7 @@ chapters = true
 chapter_every = 120.0
 chapter_min_gap = 10.0
 min_chapters = 3
-llm = false
+llm = true  # the model tier proposes when one exists (llm.provider = auto: a local server only if one answers)
 
 [cut]
 engine = "words"
@@ -222,7 +222,7 @@ overlay_margin = 0.02
 min_vmaf = 90.0
 
 [package]
-llm = false
+llm = true
 title = ""
 description = "{lead}\n\n{chapters}\n\n{links}\n\n{credits}\n\n{hashtags}"
 tags = []
@@ -268,9 +268,13 @@ proper = {}
 signoff = false  # opt-in: hold the render until cut, look and package are signed off (rushes signoff)
 
 [llm]
-provider = "none"
+provider = "auto"  # local OpenAI-compatible server on loopback if one answers, else deterministic; "none" to opt out
 base_url = "http://127.0.0.1:8080/v1"
 model = ""
+detect = true
+local_urls = ["http://127.0.0.1:8080/v1", "http://127.0.0.1:11434/v1", "http://127.0.0.1:1234/v1"]
+local_model = ""
+detect_timeout = 0.5
 api_key_env = ""
 timeout = 300
 max_tokens = 1500
