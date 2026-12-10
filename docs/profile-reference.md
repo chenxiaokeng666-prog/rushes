@@ -190,13 +190,14 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `music_sections` | boolean |  | Let the intro and outro have their own track (they change only when another track clearly fits better); false = one track for the whole video. |
 | `music_where` | string | `all`, `bookends` | Where the music plays: all = the whole video; bookends = under the intro and the outro only (the body gets none; the bed fades out in the first word gap after the intro and back in for the outro; an edit under 60 s gets no music). |
 | `bookend_max_s` | number | 8..60 | With music_where = bookends: the intro and the outro last at most this long (s). |
-| `music_under_db` | number | 12..40 | How far the music sits under the voice while it speaks (dB; 18-25 is the usual range). |
+| `music_under_db` | number | 12..40 | How far the music sits under the voice while it speaks (dB; 18-25 is the usual range; talking-head and screen-tutorial default to 24). |
 | `music_gap_db` | number | 0..30 | How far the music sits under the voice's loudness in the gaps between phrases (dB); the duck is music_under_db - music_gap_db (attack, release and hold: audio.duck_*). At least 10 keeps the gaps under the loudness gate's relative threshold; more than music_under_db is clamped to it, with a notice. |
 | `beat_align` | boolean |  | Start each section's track on the phase that puts one of its beats on the crossfade (beats from the licence file's bpm and beat0, else a built-in beat tracker). |
-| `ambience` | string | `auto`, `roomtone`, `pack`, `none` | A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none. |
-| `ambience_db` | number | -60..-40 | Level of the ambience bed (dBFS RMS per channel). |
-| `sfx` | string | `subtle`, `energetic`, `off` | Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a click on punch-ins; energetic = also on push-ins, a little louder; off. |
-| `sfx_max_per_min` | integer | 0..30 | At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8). |
+| `ambience` | string | `auto`, `roomtone`, `pack`, `none` | A continuous room bed in gaps, ducked another 24 dB under actual speech, so no cut drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none. |
+| `ambience_db` | number | -60..-40 | Level of the ambience bed in gaps (dBFS RMS per channel; base defaults to -58, just below the -55 pause-floor ceiling). |
+| `sfx` | string | `subtle`, `energetic`, `off` | Sound design on the picture-event groups allowed by sfx_on. Taste rule: sound supports, never distracts. subtle uses soft whooshes and clicks; energetic also supports push-ins and Ken Burns moves; off. |
+| `sfx_on` | array |  | Picture-event groups allowed to carry SFX: graphics, transitions (camera-overlay entrances), or moves (punch-ins, push-ins and Ken Burns). The default is graphics only; camera moves stay silent. |
+| `sfx_max_per_min` | integer | 0..30 | At most this many SFX in any 60 s (base defaults to 1; 0 = the style's: subtle 4, energetic 8). |
 | `sfx_mute` | array |  | SFX decision ids to leave out (from the review pack, e.g. "sfx:0123456789"). |
 
 ## [matte]

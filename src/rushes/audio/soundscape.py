@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 from scipy import signal
 
-from .dsp import STEP_S, ballistics, integrated_loudness, momentary, to_samples, undb
+from .dsp import STEP_S, ballistics, ctrl, integrated_loudness, momentary, rms_env_db, step_of, to_samples, undb
 
 SPEECH_PAD = 0.1  # s: chain.SPEECH_PAD, how far speech activity widens each word (chain imports this module's users)
 
@@ -39,6 +39,7 @@ WORD_CLEAR = 0.05  # s: fades keep this far from a word
 LOOKAHEAD_TAU = 4.0  # the duck starts this many attack time constants before a word: fully down when it starts
 ROOMTONE_MAX_GAIN = 12.0  # dB: the most the take's own room tone may be raised to the ambience level
 ROOMTONE_MIN_POOL = 1.0  # s: less unique room tone than this loops with an audible cycle: the pack's air instead
+AMBIENCE_DUCK_DB = 24.0  # fully under speech; the top of the documented normal voice-to-bed margin
 
 SFX_STYLES = {
     "subtle": {
@@ -545,12 +546,20 @@ def rms_db(y: np.ndarray) -> float:
 
 
 def ambience_bed(
-    mode: str, voice: np.ndarray, sr: int, words: Words, level_db: float, pack_ambience: np.ndarray | None
+    mode: str,
+    voice: np.ndarray,
+    sr: int,
+    words: Words,
+    level_db: float,
+    pack_ambience: np.ndarray | None,
+    *,
+    attack: float = 0.05,
+    release: float = 0.05,
+    hold: float = 0.0,
 ) -> tuple[np.ndarray | None, dict]:
-    """The ambience bed ``(n, 2)`` at ``level_db`` dBFS RMS per channel, never ducked. ``auto``: the voice's own room
-    tone (``chain.room_tone``, two decorrelated loops) when ROOMTONE_MAX_GAIN dB reach the level, else the pack's;
-    ``roomtone`` / ``pack`` force one."""
-    from .chain import room_tone  # noqa: PLC0415
+    """The ambience bed at ``level_db`` dBFS RMS in gaps, ducked 24 dB under speech. ``auto`` uses the voice's own
+    room tone when ROOMTONE_MAX_GAIN dB reaches the level, else the pack's; ``roomtone`` / ``pack`` force one."""
+    from .chain import room_tone, speech_activity  # noqa: PLC0415
 
     n = len(voice)
     info: dict = {"mode": mode, "level_db": level_db}
@@ -591,23 +600,42 @@ def ambience_bed(
     src[:k] *= _ramp(k, True)[:, None]
     src[n - k :] *= _ramp(k, False)[:, None]
     info["measured_db"] = round(rms_db(src), 2)
+    act = speech_activity(voice, sr, words)
+    mono = np.asarray(voice).mean(1) if np.asarray(voice).ndim > 1 else np.asarray(voice)
+    lv = ctrl(rms_env_db(mono, round(0.05 * sr)), step_of(sr))
+    act &= lv > np.percentile(lv, 95) - 30  # a digital hole inside a word is a gap, not speech to duck under
+    env = duck_env(act, AMBIENCE_DUCK_DB, attack, release, round(max(0.0, hold) / STEP_S) - 1)
+    src *= undb(to_samples(env, n, max(1, round(sr * STEP_S))))[:, None]
+    info["duck_db"] = AMBIENCE_DUCK_DB
+    info["ducked_pct"] = round(float((env < -AMBIENCE_DUCK_DB / 2).mean() * 100), 1)
+    info["mixed_db"] = round(rms_db(src), 2)
     return src.astype(np.float32), info
 
 
 # ------------------------------------------------------------------------------------------------ sfx
-def sfx_candidates(graphics: list[dict], transitions: list[dict], moves: list[dict], style: str) -> list[dict]:
+def sfx_candidates(
+    graphics: list[dict],
+    transitions: list[dict],
+    moves: list[dict],
+    style: str,
+    on: set[str] | None = None,
+) -> list[dict]:
     """Picture events that may carry a sound: graphic entrances, screen transitions (camera overlay entrances) and
     moves, each ``{kind, t, ref}`` in output time. Plain cuts are never events."""
     kinds = SFX_STYLES.get(style, {}).get("kinds", {})
+    on = {"graphics", "transitions", "moves"} if on is None else on
     ev = []
-    for g in graphics:
-        ev.append({"kind": "graphic", "t": float(g["out0"]), "ref": str(g.get("id", ""))})
-    for o in transitions:
-        ev.append({"kind": "transition", "t": float(o["out0"]), "ref": str(o.get("id", ""))})
-    for m in moves:
-        k = str(m.get("kind", ""))
-        if k in PRIORITY:
-            ev.append({"kind": k, "t": float(m["out0"]), "ref": str(m.get("id", ""))})
+    if "graphics" in on:
+        for g in graphics:
+            ev.append({"kind": "graphic", "t": float(g["out0"]), "ref": str(g.get("id", ""))})
+    if "transitions" in on:
+        for o in transitions:
+            ev.append({"kind": "transition", "t": float(o["out0"]), "ref": str(o.get("id", ""))})
+    if "moves" in on:
+        for m in moves:
+            k = str(m.get("kind", ""))
+            if k in PRIORITY:
+                ev.append({"kind": k, "t": float(m["out0"]), "ref": str(m.get("id", ""))})
     return sorted((e for e in ev if e["kind"] in kinds), key=lambda e: (e["t"], PRIORITY[e["kind"]], e["ref"]))
 
 

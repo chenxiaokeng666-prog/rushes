@@ -95,7 +95,8 @@ def test_beds_in_the_mix_with_decisions_and_events(ctx_factory, take):
     assert abs(rep["out"]["I"] + 14.0) <= 0.5 and rep["out"]["TP"] <= -1.0
     assert rep["voice_floor_in_master"] < rep["out"]["floor_pause"]  # the gate looked at the voice, not the beds
     amb = snd["levels"]["ambience"]["measured_db"]
-    assert -50.0 <= amb <= -45.0
+    assert -60.0 <= amb <= -55.0
+    assert snd["levels"]["ambience"]["duck_db"] >= 24.0
     ev = _lines(buf)
     types = [e["type"] for e in ev]
     assert types.count("considering") >= 2 and types.count("decided") >= 2
@@ -302,12 +303,24 @@ def test_sfx_on_picture_events_within_the_cap_never_on_a_cut(ctx_factory):
     assert all(e["decision_id"] in {d["id"] for d in doc["events"]} for e in ev if e["type"] == "decided")
 
 
+def test_sfx_default_emits_no_camera_move_events(ctx_factory):
+    moves = [{"id": "mv-1", "kind": "punch-in", "out0": 20.0}, {"id": "mv-2", "kind": "push-in", "out0": 28.0}]
+    ctx = _sfx_ctx(ctx_factory, events_at=(), moves=moves)
+    assert run_stage(ctx, load_stages()["sfx"])
+    doc = read_artifact(ctx.w("sfx.json"), "sfx")
+    assert doc["events"] == []
+
+
 def test_sfx_mute_by_decision_id(ctx_factory):
-    ctx = _sfx_ctx(ctx_factory, events_at=(5.0, 15.0))
+    ctx = _sfx_ctx(ctx_factory, events_at=(5.0, 15.0), **{"sound.sfx_max_per_min": 2})
     assert run_stage(ctx, load_stages()["sfx"])
     first = read_artifact(ctx.w("sfx.json"), "sfx")["events"]
     assert len(first) == 2
-    ctx2 = _sfx_ctx(ctx_factory, events_at=(5.0, 15.0), **{"sound.sfx_mute": [first[0]["id"]]})
+    ctx2 = _sfx_ctx(
+        ctx_factory,
+        events_at=(5.0, 15.0),
+        **{"sound.sfx_max_per_min": 2, "sound.sfx_mute": [first[0]["id"]]},
+    )
     assert run_stage(ctx2, load_stages()["sfx"])
     doc = read_artifact(ctx2.w("sfx.json"), "sfx")
     assert [e["id"] for e in doc["events"]] == [first[1]["id"]]

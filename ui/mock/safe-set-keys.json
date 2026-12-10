@@ -116,6 +116,7 @@
  "sound.sfx",
  "sound.sfx_max_per_min",
  "sound.sfx_mute",
+ "sound.sfx_on",
  "thumbnails.count",
  "thumbnails.max_words",
  "thumbnails.text",

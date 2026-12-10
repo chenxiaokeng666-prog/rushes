@@ -425,7 +425,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "music_under_db": (
             F,
-            "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range).",
+            "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range; talking-head and "
+            "screen-tutorial default to 24).",
             {"minimum": 12, "maximum": 40},
         ),
         "music_gap_db": (
@@ -443,20 +444,32 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "ambience": (
             S,
-            "A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's "
-            "own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
+            "A continuous room bed in gaps, ducked another 24 dB under actual speech, so no cut drops to digital "
+            "silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; "
+            "roomtone; pack; none.",
             {"enum": ["auto", "roomtone", "pack", "none"]},
         ),
-        "ambience_db": (F, "Level of the ambience bed (dBFS RMS per channel).", {"minimum": -60, "maximum": -40}),
+        "ambience_db": (
+            F,
+            "Level of the ambience bed in gaps (dBFS RMS per channel; base defaults to -58, just below the -55 "
+            "pause-floor ceiling).",
+            {"minimum": -60, "maximum": -40},
+        ),
         "sfx": (
             S,
-            "Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a "
-            "click on punch-ins; energetic = also on push-ins, a little louder; off.",
+            "Sound design on the picture-event groups allowed by sfx_on. Taste rule: sound supports, never distracts. "
+            "subtle uses soft whooshes and clicks; energetic also supports push-ins and Ken Burns moves; off.",
             {"enum": ["subtle", "energetic", "off"]},
+        ),
+        "sfx_on": (
+            L,
+            "Picture-event groups allowed to carry SFX: graphics, transitions (camera-overlay entrances), or moves "
+            "(punch-ins, push-ins and Ken Burns). The default is graphics only; camera moves stay silent.",
+            {"items": {"type": S, "enum": ["graphics", "transitions", "moves"]}, "uniqueItems": True},
         ),
         "sfx_max_per_min": (
             I,
-            "At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8).",
+            "At most this many SFX in any 60 s (base defaults to 1; 0 = the style's: subtle 4, energetic 8).",
             {"minimum": 0, "maximum": 30},
         ),
         "sfx_mute": (

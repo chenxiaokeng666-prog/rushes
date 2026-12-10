@@ -287,6 +287,19 @@ def test_ambience_level_in_window_and_fallback_to_pack(pack):
     assert ss.ambience_bed("none", voice, SR, words, -48.0, amb)[0] is None
 
 
+def test_ambience_is_fully_ducked_under_voice(pack):
+    dur = 20.0
+    words = _words(dur)
+    voice = _speechy(words, dur)
+    amb = sf.read(str(pack / "room-air.flac"), dtype="float32", always_2d=True)[0]
+    bed, info = ss.ambience_bed("pack", voice, SR, words, -58.0, amb)
+    speech = np.zeros(len(voice), bool)
+    for a, b in words:
+        speech[round((a + 0.1) * SR) : round(b * SR)] = True
+    assert info["duck_db"] >= 24.0
+    assert ss.rms_db(voice[speech]) - ss.rms_db(bed[speech]) >= 25.0
+
+
 def test_master_never_drops_under_the_ambience(pack):
     """Cuts joined to silence (a gap of digital zero in the voice) still sit on the bed."""
     dur = 12.0
@@ -298,7 +311,7 @@ def test_master_never_drops_under_the_ambience(pack):
     mix = np.repeat(voice[:, None] * np.float32(np.sqrt(0.5)), 2, 1) + bed
     w = round(0.4 * SR)
     lv = [ss.rms_db(mix[i : i + w]) for i in range(round(0.5 * SR), len(mix) - w - round(0.5 * SR), w // 4)]
-    assert min(lv) >= -48.0 - 3.0
+    assert min(lv) >= -48.0 - 5.0  # the fast duck release restores a cut to the quiet floor, not digital silence
 
 
 # ------------------------------------------------------------------------------------------------ sfx
