@@ -107,6 +107,7 @@ def move_edits(ctx: Ctx) -> list:
 
 
 def _inputs(ctx: Ctx) -> list:
+    # move_edits writes work/edits_moves.json while the key is computed (as captions does with edits_captions.json)
     return [ctx.w(f"{n}.json") for n in INPUTS] + move_edits(ctx)
 
 

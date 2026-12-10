@@ -204,4 +204,6 @@ def move_filter(segs: list[Seg], at: int, frames: int) -> str:
         return ""
     corners = ("x0", "y0", "x1", "y1", "x2", "y2", "x3", "y3")
     opts = ":".join(f"{k}='{_param_expr(mine, at, k)}'" for k in corners)
-    return f"perspective={opts}:interpolation=cubic:sense=source:eval=frame"
+    # timeline: only the frames a segment covers are resampled; the rest pass through untouched
+    on = "+".join(f"between(n,{max(0, g.f0 - at)},{min(frames, g.f1 - at) - 1})" for g in mine)
+    return f"perspective={opts}:interpolation=cubic:sense=source:eval=frame:enable='{on}'"

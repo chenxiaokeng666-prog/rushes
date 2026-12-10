@@ -55,7 +55,8 @@ one ffmpeg `perspective` filter with per-frame expressions (`eval=frame`, cubic)
 is resampled once. It runs at source resolution before the picture fit, whose lanczos scale is the only other resample
 (none when the source is already the master size). `zoompan` and whole-pixel `crop` steps judder and are never used.
 Both paths apply it after the picture plan and before the fit (window path: per base run; fast path: once on the
-joined main picture, on output frames). With no move the filter graph is exactly what it was without the stage.
+joined main picture, on output frames). The filter's timeline (`enable`) covers only the frames a move touches; every
+other frame passes through untouched. With no move the filter graph is exactly what it was without the stage.
 Shorts rebuild from the base pieces and carry no moves.
 
 Placement follows the zoom: captions and graphics keep clear of the face where the moved frame shows it, and the
@@ -73,6 +74,9 @@ A `reject` of a `move:` id in `rushes feedback` writes an edits.json `moves` vet
 that move out and records "vetoed in review". Vetoes come off after planning: the alternation, push end scales,
 per-minute slots and ids stay as if the move were placed, so rejecting one move removes exactly that id and changes
 no other. A vetoed punch-in shows its piece wide, and the next piece stays wide too ("after a vetoed punch-in").
+The veto lives in edits.json `moves`, which is left out of edits.json's key for every other stage (plan, cut, scan,
+graphics, thumbnails, shorts, render): only the moves stage re-runs, through its own copy `work/edits_moves.json`,
+and the stages after it see the change through `work/moves.json`.
 The stage emits one `considering` (candidates, criteria, scores) and one `decided` (choice, reason, rejected options,
 confidence, decision id) event per decision, including the moves it left out, the jump cuts it left uncovered, and
 why.

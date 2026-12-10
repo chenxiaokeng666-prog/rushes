@@ -73,3 +73,22 @@ def test_moves_key_follows_only_the_move_vetoes(tmp_path):
         json.dumps({"schema": "rushes.edits/2", "cut": [1], "moves": [{"kind": "push-in", "t": 1.0, "hide": True}]})
     )
     assert _input_fps(ctx, st.input_paths(ctx), "moves") != a
+
+
+@pytest.mark.parametrize("stage", ["plan", "cut", "scan", "graphics", "thumbnails", "shorts", "render"])
+def test_a_move_veto_rekeys_no_stage_that_reads_edits_json(tmp_path, stage):
+    """edits.json is keyed without its moves section: a veto reaches only the moves stage (work/edits_moves.json),
+    and through work/moves.json the stages after it; any other edit still re-keys the stages that read the file."""
+    from rushes.pipeline import _input_fps
+
+    st = load_stages()[stage]
+    ctx = _run_folder(tmp_path)
+    ed = ctx.take / "edits.json"
+    ed.write_text(json.dumps({"schema": "rushes.edits/2", "cut": [1]}))
+    paths = [p for p in st.input_paths(ctx) if p == ed]
+    assert paths, stage
+    a = _input_fps(ctx, paths, stage)
+    ed.write_text(json.dumps({"schema": "rushes.edits/2", "cut": [1], "moves": [{"kind": "push-in", "t": 1.0, "hide": True}]}))
+    assert _input_fps(ctx, paths, stage) == a
+    ed.write_text(json.dumps({"schema": "rushes.edits/2", "cut": [1, 2]}))
+    assert _input_fps(ctx, paths, stage) != a

@@ -66,13 +66,21 @@ def test_move_filter_is_perspective_per_frame_never_zoompan():
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
-def test_move_filter_matches_reference_path(tmp_path):
+@pytest.mark.parametrize(
+    "segs",
+    [
+        [Seg(2, 10, 1.0, 1.6, (0.5, 0.5), clamp_centre((0.6, 0.35), 1.6), "linear")],  # frames 0-1, 10-11 untouched
+        # two segments with skipped frames between them: the filter's frame counter runs through disabled frames
+        [Seg(1, 5, 1.0, 1.4, (0.5, 0.5), clamp_centre((0.6, 0.35), 1.4), "linear"),
+         Seg(8, 12, 1.2, 1.6, clamp_centre((0.55, 0.4), 1.2), clamp_centre((0.6, 0.35), 1.2), "ease-out")],
+    ],
+)  # fmt: skip
+def test_move_filter_matches_reference_path(tmp_path, segs):
     """A white 2x2 marker on black, rendered through the filter: its centroid lands within 0.5 px of where the reference
     rectangle puts it, on every frame (sub-pixel accurate, no whole-pixel steps)."""
     W, H, n = 320, 180, 12
     mx, my = 200.5, 60.5  # marker centre as a pixel index (pixels 200..201, 60..61)
-    seg = Seg(2, n - 2, 1.0, 1.6, (0.5, 0.5), clamp_centre((0.6, 0.35), 1.6), "linear")  # frames 0-1, 10-11 untouched
-    vf = f"drawbox=x=200:y=60:w=2:h=2:color=white:t=fill,format=yuv444p,{move_filter([seg], 0, n)}"
+    vf = f"drawbox=x=200:y=60:w=2:h=2:color=white:t=fill,format=yuv444p,{move_filter(segs, 0, n)}"
     out = tmp_path / "o.raw"
     subprocess.run(
         ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=black:s={W}x{H}:r=10:d={n / 10}", "-vf", vf,
@@ -80,7 +88,7 @@ def test_move_filter_matches_reference_path(tmp_path):
         check=True,
     )  # fmt: skip
     frames = np.fromfile(out, np.uint8).reshape(n, H, W).astype(float)
-    sc, cx, cy = sample([seg], n)
+    sc, cx, cy = sample(segs, n)
     for k in range(n):
         x, y, w, _h = rect(sc[k], cx[k], cy[k])
         ex, ey = (mx - x * W) * sc[k], (my - y * H) * sc[k]
@@ -115,3 +123,9 @@ def test_transform_at_follows_the_segment_and_is_identity_outside():
     sc, cx, cy = sample([g], 30)
     for f in range(30):
         assert transform_at([g], f) == pytest.approx((sc[f], cx[f], cy[f]))
+
+
+def test_move_filter_runs_only_on_the_frames_a_segment_touches():
+    """Timeline ``enable``: frames outside every segment pass through the filter untouched (no resample, no cost)."""
+    f = move_filter([Seg(10, 20, 1.0, 1.1), Seg(40, 45, 1.1, 1.1, ease="hold")], 5, 100)
+    assert ":enable='between(n,5,14)+between(n,35,39)'" in f
