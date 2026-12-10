@@ -33,9 +33,10 @@ the brand (`brand_values.font` + `font_dir`) or the bundled Inter (OFL-1.1, `rus
 accent colour from `brand_values.accent_color` (kept out of a template that paints text in the accent when it would
 read under 4.5:1 on the template's surface). A brand's own template folder (DESIGN `templates_dir`, shadowing built-ins
 by name) is supported by `rushes.templates.resolve(name, extra)` but not wired yet: the brand file has no
-`templates_dir` key in this release, so the stage uses the built-ins. Motion follows cut-the-curve: arrivals are waterfall entries (binary
-visibility, each part starting one frame before the previous settles, `power4.out`, travel 3.5-6.5 % of the frame
-height by weight, blur falling from 10 px on text and 18 px on surfaces), exits are the mirror (`power4.in`, the same
+`templates_dir` key in this release, so the stage uses the built-ins. Motion follows cut-the-curve: the surface and
+text reveal as one grouped arrival (all text/detail begins within two frames of the surface, so no empty card is
+shown), using `power4.out`, travel 3.5-6.5 % of the frame height by weight, and blur falling from 10 px on text and
+18 px on surfaces. Exits are the mirror (`power4.in`, the same
 distance onward, cut at peak velocity). On exit the whole card moves as one group: the `data-exit` wrapper travels the
 heavy weight's distance with `power4.in` and blurs to the text peak; the clip's last frame is mid-exit.
 
@@ -48,6 +49,10 @@ black and white (the accent too when the template paints text in it).
 
 A render that comes back more than one frame short fails the stage (`gate_failed`); one frame short is padded with a
 fully transparent frame, never a copy of the card.
+
+QA samples each graphics cue at its intro, midpoint and outro. `overlays_not_blank` rejects a visible box whose inset
+has neither text/detail edges nor variance; a hands-off run trims blank edge frames (or drops a blank midpoint cue),
+re-renders from graphics onward and checks once more.
 
 ## Why this tool
 

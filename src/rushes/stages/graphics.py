@@ -51,7 +51,7 @@ from ..render.moves_io import load_segments, moves_input
 from ..templates import BUILTIN_DIR, FONTS_DIR, fill_params, load_spec, resolve
 from ..templates.lint import MIN_CONTRAST, accent_is_text, lint_template, surface_contrast
 from ..timeline import Piece, from_dicts, output_fps, to_output, to_take, words_in_pieces
-from ..util import log
+from ..util import log, run
 from .cut import plan_sentence
 
 DIR = "graphics"
@@ -489,7 +489,37 @@ def _inputs(ctx: Ctx) -> list[Path]:
     fd = ctx.p("brand_values.font_dir")
     brand_fonts = sorted(p for p in Path(fd).iterdir() if p.is_file()) if fd and Path(fd).is_dir() else []
     edits = [ctx.take / TAKE_EDITS.removeprefix("<take>/")]
-    return [ctx.w(f"{n}.json") for n in names] + moves_input(ctx) + edits + others + tpl + brand_fonts
+    return [ctx.w(f"{n}.json") for n in names] + [ctx.w("qa-heal.json")] + moves_input(ctx) + edits + others + tpl + brand_fonts
+
+
+def _trim_clip(clip: Path, head: int, tail: int, frames: int) -> int:
+    """Remove QA-proven blank edge frames while preserving the alpha clip."""
+    end = frames - tail
+    if head < 0 or tail < 0 or end <= head:
+        return 0
+    tmp = clip.with_name(f"{clip.stem}.trim.mov")
+    run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            clip,
+            "-vf",
+            f"trim=start_frame={head}:end_frame={end},setpts=PTS-STARTPTS",
+            "-an",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "4444",
+            "-pix_fmt",
+            "yuva444p10le",
+            tmp,
+        ]
+    )
+    tmp.replace(clip)
+    return end - head
 
 
 def _extra_for(c: dict, extra: dict) -> dict:
@@ -524,6 +554,7 @@ def _record(ctx: Ctx, doc: dict) -> None:
     tool="ffmpeg",
     needs=[
         *(f"work/{n}.json" for n in ("edl", "words", "sentences", "analysis", "ingest", "plan", "salience", "broll", "moves")),
+        "work/qa-heal.json",
         *(f"work/overlays/{o}.json" for o in sorted(_PRIOR_OVERLAY_OWNERS)),  # only the earlier owners (not chapterstrip)
     ],
     writes=["work/graphics/**", "work/overlays/graphics.json"],
@@ -575,8 +606,13 @@ def graphics(ctx: Ctx) -> None:
         extra |= {"font_family": brand["font"], "font_dir": str(brand["font_dir"])}
     gdir.mkdir(parents=True, exist_ok=True)
     segs = load_segments(ctx)  # cards keep clear of the face where the camera moves put it
+    heal = json.loads(ctx.w("qa-heal.json").read_text()).get("overlays", {}) if ctx.w("qa-heal.json").exists() else {}
     done = []
     for c in todo:
+        fix = heal.get(c["id"]) or {}
+        if fix.get("drop"):
+            skipped.append({"kind": c["kind"], "reason": f"{c['why']}: QA removed a blank cue", "t": c["out0"]})
+            continue
         others = _overlay_boxes(ctx, c["out0"], c["out1"])
         box = place(c, _faces(ctx, pieces, c["out0"], c["out1"], segs), others, W, H)
         if box is None:
@@ -594,10 +630,36 @@ def graphics(ctx: Ctx) -> None:
         got = count_frames(clip)
         if got != n:
             raise StageFailed(f"{clip.name}: {got} frames, the cue needs {n}", kind="gate_failed", fix="report the engine bug")
+        head, tail = int(fix.get("head_frames", 0)), int(fix.get("tail_frames", 0))
+        if head or tail:
+            trimmed = _trim_clip(clip, head, tail, n)
+            if trimmed <= 0:
+                clip.unlink(missing_ok=True)
+                skipped.append({"kind": c["kind"], "reason": f"{c['why']}: QA found no non-blank frames", "t": c["out0"]})
+                continue
+            got = count_frames(clip)
+            if got != trimmed:
+                raise StageFailed(
+                    f"{clip.name}: QA trim made {got} frames, expected {trimmed}",
+                    kind="gate_failed",
+                    fix="report the ffmpeg trim bug",
+                )
+            c["f0"], c["f1"] = c["f0"] + head, c["f1"] - tail
+            c["out0"], c["out1"] = round(c["f0"] / fps, _NDIGITS), round(c["f1"] / fps, _NDIGITS)
+            n = trimmed
         overlays.register(ctx, c["id"], "graphic", c["out0"], c["out1"], box, clip, Z)
         bx = {"x": box[0], "y": box[1], "w": box[2], "h": box[3]}
         keep = ("id", "kind", "template", "params", "f0", "f1", "out0", "out1", "anchor")
-        done.append({**{k: c[k] for k in keep if k in c}, "reason": c["why"], "frames": n, "box": bx, "clip": str(clip)})
+        done.append(
+            {
+                **{k: c[k] for k in keep if k in c},
+                "reason": c["why"],
+                "frames": n,
+                "box": bx,
+                "clip": str(clip),
+                **({"auto_trim": {"head_frames": head, "tail_frames": tail}} if head or tail else {}),
+            }
+        )
         log(f"graphics: {c['id']} {c['out0']:.2f}-{c['out1']:.2f}s at ({box[0]:.2f}, {box[1]:.2f})")
     _record(ctx, {"engine": eng.manifest.id, "reason": None, "cues": done, "skipped": skipped})
     log(f"graphics: {len(done)} placed, {len(skipped)} skipped")

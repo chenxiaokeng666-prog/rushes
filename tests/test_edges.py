@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 from hypothesis import given, settings
@@ -222,6 +224,40 @@ def test_fit_edges_lead_in_uses_the_room_there_is():
     )
     assert info["lead_s"] == pytest.approx(0.8, abs=0.03)
     assert info["tail_s"] >= 0.65
+
+
+def test_fit_edges_never_plans_less_than_the_gate_minimum():
+    w = words_of([("Hello", 2.0, 2.4), ("there.", 2.5, 3.0)])
+    s = sentences_from_words(w)
+    e = env_of(5.0, [(2.0, 3.05)])
+    pieces = build_pieces(w, {0}, s, E)
+    info = edges.fit_edges(
+        pieces,
+        w,
+        {0},
+        s,
+        e,
+        edges.floor_db(e),
+        duration=5.0,
+        scene_starts=[],
+        lead_in=0.0,
+        tail=0.3,
+        post_roll=0.3,
+        forbidden=[],
+        min_lead_s=0.25,
+    )
+    assert info["lead_s"] >= 0.25 - 1e-6
+
+
+def test_clean_inpoint_moves_past_a_blink_without_losing_the_minimum_lead():
+    face = [
+        {"t": 1.2, "box": [0.4, 0.2, 0.2, 0.4], "eyes_open": False, "settled": True},
+        {"t": 1.35, "box": [0.4, 0.2, 0.2, 0.4], "eyes_open": True, "settled": True},
+        {"t": 1.55, "box": [0.4, 0.2, 0.2, 0.4], "eyes_open": True, "settled": True},
+    ]
+    at, reason, fade = edges.clean_inpoint(1.2, 2.0, 0.3, face)
+    assert at == 1.35 and "eyes-open" in reason and fade is False
+    assert 2.0 - at >= 0.3
 
 
 def test_fit_edges_tail_is_limited_by_the_source_end_and_cut_speech():
@@ -509,7 +545,7 @@ def test_gate_help_names_the_problem():
 
     info = {"start": {"lead_ok": False, "scene_ok": True}, "end": {"tail_ok": False, "quiet_ok": True}}
     cause, fix = explain("edges_clean", {"edges_problem": edges_problem(info)})
-    assert "less than 0.1 s before the first word" in cause and "qa.min_tail_s" in cause
+    assert "less than qa.min_lead_s before the first word" in cause and "qa.min_tail_s" in cause
     assert "cut.lead_in" in fix and "cut.tail" in fix
 
 
@@ -535,8 +571,38 @@ def test_cut_holds_the_first_picture_where_the_source_has_no_room(tmp_path):
     assert edl["lead_pad_s"] == pytest.approx(0.8 - edl["lead_s"], abs=0.04) and edl["fade_in_s"] == 0.0
     ctx2 = _cut_ctx(tmp_path / "b", TAKE, VOICE, 12.0, scenes=[1.97])
     ctx2.profile.values["cut.lead_pad"] = False
+    ctx2.profile.values["review.signoff"] = True
     edl2 = build_edl(ctx2)
     assert edl2["lead_pad_s"] == 0.0 and edl2["fade_in_s"] > 0
+
+
+def test_hands_off_guarantees_the_lead_even_when_padding_was_disabled(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    ctx = _cut_ctx(tmp_path, TAKE, VOICE, 12.0, scenes=[1.97])
+    ctx.profile.values["cut.lead_pad"] = False
+    ctx.profile.values["review.signoff"] = False
+    edl = build_edl(ctx)
+    assert edl["edges"]["lead_s"] + edl["lead_pad_s"] >= ctx.p("qa.min_lead_s")
+
+
+def test_hands_off_qa_retries_its_edge_repair_once(ctx_factory, monkeypatch):
+    from rushes import pipeline
+
+    ctx = ctx_factory(**{"review.signoff": False})
+    calls = []
+
+    def fake_run(c, start, stop, force, only):  # noqa: ANN001
+        calls.append((start, stop, force, only))
+        if len(calls) == 1:
+            c._shared["qa_heal"] = {"edges": {"min_lead_s": 0.14, "min_tail_s": 0.34}}
+            return False
+        assert json.loads(c.w("qa-heal.json").read_text())["edges"]["min_lead_s"] == 0.14
+        return True
+
+    monkeypatch.setattr(pipeline, "_run", fake_run)
+    assert pipeline.run(ctx, only=["qa"])
+    assert calls == [(None, None, False, ["qa"]), ("cut", "qa", False, None)]
 
 
 def _silent_dup_ctx(tmp_path):

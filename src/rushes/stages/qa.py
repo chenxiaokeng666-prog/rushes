@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import io
 import json
 import math
 import re
@@ -46,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from PIL import Image
 
 from .. import edges as edgelib
 from .. import trims as trimlib
@@ -56,7 +58,7 @@ from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
 from ..screen import frame_gates, ocr_boxes
-from ..timeline import from_dicts, output_fps
+from ..timeline import from_dicts, master_offset_s, output_fps
 from ..util import log, out, run, stderr_of
 
 Gates = dict[str, bool]
@@ -494,6 +496,7 @@ def edges_gates(r: QARun) -> None:
     bus_p = ctx.w("voice_bus.wav")
     bus = trimlib.envelope_file(bus_p, edgelib.HOP) if bus_p.exists() else None
     pad = float(edl.get("lead_pad_s") or 0.0)  # the render's own held first picture is not a bumper
+    head = float(edl.get("master_offset_s") or pad)  # a joined intro also gives the first word real lead room
     tpad = float(edl.get("tail_pad_s") or 0.0)  # the held last picture is not a bumper either
     sting = int(r.master_json.get("timeline_intro_frames") or 0)  # an after-hook sting is inside the edit, not a bumper
     bumpers = int(r.master_json.get("bumper_frames") or 0) - round(pad * r.fps) - round(tpad * r.fps) - sting
@@ -516,6 +519,8 @@ def edges_gates(r: QARun) -> None:
             ]
         )
         black_ok = not [x for x in re.findall(r"black_start:([\d.]+)", e) if float(x) < 0.2]
+        if edl.get("edges", {}).get("needs_fade_in") and float(edl.get("fade_in_s") or 0.0) > 0:
+            black_ok = True  # the planned few-frame fallback is an intentional soft opening, not an accidental black edge
     hold_ok = None
     if pad > 0:  # what the render really joined in front, not what the cut planned
         hold_ok = int(r.master_json.get("intro_frames") or 0) == round(pad * r.fps)
@@ -532,10 +537,11 @@ def edges_gates(r: QARun) -> None:
         last_word_out_s=float(ow[-1][1]) if ow else runtime,
         bus_env=None if bumpers > 0 else bus,
         black_ok=black_ok,
-        lead_pad_s=pad,
+        lead_pad_s=head,
         hold_ok=hold_ok,
         tail_pad_s=tpad,
         tail_hold_ok=tail_hold_ok,
+        min_lead_s=float(r.Q.get("min_lead_s", edgelib.MIN_START_LEAD)),
     )
     r.info["edges"] = info
     if info["start"].get("unconfirmed_open"):
@@ -740,6 +746,182 @@ def overlay_gates(
     return g, info
 
 
+def overlay_detail(frame: np.ndarray, box: dict | list | tuple) -> dict[str, float]:
+    """Variance and strong-edge density inside an overlay box, excluding its border.
+
+    Excluding the border is important: a perfectly empty dark card has a strong rectangular outline but no content.
+    """
+    h, w = frame.shape[:2]
+    x, y, bw, bh = _box(box)
+    inset_x, inset_y = max(1, round(bw * w * 0.06)), max(1, round(bh * h * 0.08))
+    x0, x1 = max(0, round(x * w) + inset_x), min(w, round((x + bw) * w) - inset_x)
+    y0, y1 = max(0, round(y * h) + inset_y), min(h, round((y + bh) * h) - inset_y)
+    crop = frame[y0:y1, x0:x1]
+    if crop.size == 0:
+        return {"variance": 0.0, "edge_density": 0.0}
+    rgb = crop[..., :3].astype(np.float32)
+    gray = rgb[..., 0] * 0.2126 + rgb[..., 1] * 0.7152 + rgb[..., 2] * 0.0722
+    dx = np.abs(np.diff(gray, axis=1)) if gray.shape[1] > 1 else np.zeros((0,), dtype=np.float32)
+    dy = np.abs(np.diff(gray, axis=0)) if gray.shape[0] > 1 else np.zeros((0,), dtype=np.float32)
+    edges = int(np.count_nonzero(dx >= 18.0)) + int(np.count_nonzero(dy >= 18.0))
+    possible = dx.size + dy.size
+    return {
+        "variance": round(float(np.var(gray)), 3),
+        "edge_density": round(edges / max(1, possible), 6),
+    }
+
+
+def overlays_not_blank_gate(
+    samples: list[dict], min_variance: float = 20.0, min_edge_density: float = 0.004
+) -> tuple[bool, dict, dict]:
+    """Measure sampled graphics boxes and return the gate, facts, and one-pass trim instructions."""
+    measured, bad, heal = [], [], {}
+    for sample in samples:
+        detail = overlay_detail(sample["frame"], sample["box"])
+        blank = sample.get("visible", True) and detail["variance"] < min_variance and detail["edge_density"] < min_edge_density
+        rec = {k: sample[k] for k in ("id", "point", "frame_index") if k in sample} | detail | {"blank": blank}
+        measured.append(rec)
+        if not blank:
+            continue
+        bad.append(rec)
+        fix = heal.setdefault(sample["id"], {})
+        if sample["point"] == "intro":
+            fix["head_frames"] = max(int(fix.get("head_frames", 0)), int(sample.get("trim_frames", 3)))
+        elif sample["point"] == "outro":
+            fix["tail_frames"] = max(int(fix.get("tail_frames", 0)), int(sample.get("trim_frames", 3)))
+        else:
+            fix["drop"] = True
+    return not bad, {"samples": measured, "blank": bad}, heal
+
+
+def _master_frame(master: Path, at: float) -> np.ndarray:
+    p = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-ss",
+            f"{max(0.0, at):.6f}",
+            "-i",
+            str(master),
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return np.asarray(Image.open(io.BytesIO(p.stdout)).convert("RGB"))
+
+
+def _overlay_frame(clip: Path, frame_i: int, fps: float) -> np.ndarray:
+    """One local RGBA graphics frame; unlike the master, this separates card detail from the picture underneath."""
+    p = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-ss",
+            f"{max(0, frame_i) / fps:.6f}",
+            "-i",
+            str(clip),
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return np.asarray(Image.open(io.BytesIO(p.stdout)).convert("RGBA"))
+
+
+def _content_present(frame: np.ndarray, min_variance: float, min_edge_density: float) -> bool:
+    visible = frame.shape[2] < 4 or float(np.mean(frame[..., 3])) >= 8.0
+    detail = overlay_detail(frame, (0.0, 0.0, 1.0, 1.0))
+    return visible and (detail["variance"] >= min_variance or detail["edge_density"] >= min_edge_density)
+
+
+def overlays_not_blank(r: QARun, ovs: list[dict]) -> tuple[bool, dict, dict]:
+    """Sample graphics at the third intro frame, midpoint, and third frame before their outro."""
+    graphics = [o for o in ovs if o.get("owner") == "graphics" and o.get("box")]
+    if not graphics:
+        return True, {"samples": [], "blank": []}, {}
+    off, fps = master_offset_s(r.edl), r.fps
+    min_variance = float(r.Q.get("overlay_min_variance", 20.0))
+    min_edge_density = float(r.Q.get("overlay_min_edge_density", 0.004))
+    samples = []
+    cache: dict[int, np.ndarray] = {}
+    for o in graphics:
+        f0, f1 = round(float(o["out0"]) * fps), round(float(o["out1"]) * fps)
+        points = {
+            "intro": min(f1 - 1, f0 + 2),
+            "mid": (f0 + f1 - 1) // 2,
+            "outro": max(f0, f1 - 3),
+        }
+        for point, frame_i in points.items():
+            if frame_i < f0 or frame_i >= f1:
+                continue
+            master_i = round(off * fps) + frame_i
+            if master_i not in cache:
+                cache[master_i] = _master_frame(r.master, master_i / fps)
+            clip_frame = _overlay_frame(Path(o["clip"]), frame_i - f0, fps) if o.get("clip") else cache[master_i]
+            samples.append(
+                {
+                    "id": o["id"],
+                    "point": point,
+                    "frame_index": frame_i,
+                    "trim_frames": 3,
+                    "box": (0.0, 0.0, 1.0, 1.0) if o.get("clip") else o["box"],
+                    "frame": clip_frame,
+                    "visible": clip_frame.shape[2] < 4 or float(np.mean(clip_frame[..., 3])) >= 8.0,
+                }
+            )
+    ok, info, heal = overlays_not_blank_gate(samples, min_variance, min_edge_density)
+    by_id = {o["id"]: o for o in graphics}
+    for cue_id, fix in list(heal.items()):
+        o = by_id[cue_id]
+        f0, f1 = round(float(o["out0"]) * fps), round(float(o["out1"]) * fps)
+        clip = Path(o["clip"])
+        scan = min(max(3, round(fps)), max(1, (f1 - f0) // 2))
+        if fix.get("head_frames"):
+            first = next(
+                (
+                    k
+                    for k in range(min(3, scan), scan)
+                    if _content_present(_overlay_frame(clip, k, fps), min_variance, min_edge_density)
+                ),
+                None,
+            )
+            if first is None:
+                fix["drop"] = True
+            else:
+                fix["head_frames"] = first
+        if fix.get("tail_frames") and not fix.get("drop"):
+            last = next(
+                (
+                    k
+                    for k in range(min(3, scan), scan)
+                    if _content_present(_overlay_frame(clip, f1 - f0 - 1 - k, fps), min_variance, min_edge_density)
+                ),
+                None,
+            )
+            if last is None:
+                fix["drop"] = True
+            else:
+                fix["tail_frames"] = last
+        if fix.get("drop"):
+            heal[cue_id] = {"drop": True}
+    return ok, info, heal
+
+
 def overlay_family(r: QARun) -> None:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
@@ -756,6 +938,11 @@ def overlay_family(r: QARun) -> None:
     g, info = overlay_gates(ovs, cues, W, H, float(r.Q.get("overlay_margin", 0.02)), list(r.ctx.profile.platforms.values()))
     r.gates.update(g)
     r.info.update(info)
+    ok, blank_info, heal = overlays_not_blank(r, ovs)
+    r.gates["overlays_not_blank"] = ok
+    r.info.setdefault("overlays", {})["not_blank"] = blank_info
+    if heal:
+        r.info["overlay_heal"] = heal
 
 
 # ------------------------------------------------------------------------------------------------ VMAF
@@ -1084,7 +1271,7 @@ def _tone_facts(t: object) -> dict:
 
 
 EDGE_WORDS = {
-    "lead_ok": "it starts less than 0.1 s before the first word",
+    "lead_ok": "it starts less than qa.min_lead_s before the first word",
     "scene_ok": "it starts before the scene start (a title or black card)",
     "bus_ok": "the voice is already sounding at the very first or last instant",
     "black_ok": "the first frames are black",
@@ -1195,5 +1382,17 @@ def qa(ctx: Ctx) -> None:
         cleanup_after_pass(ctx)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
+        if not ctx.p("review.signoff", False):
+            heal: dict = {}
+            if "edges_clean" in failed:
+                frame = 1.0 / max(r.fps, 1.0)
+                heal["edges"] = {
+                    "min_lead_s": round(float(Q.get("min_lead_s", edgelib.MIN_START_LEAD)) + frame, 4),
+                    "min_tail_s": round(float(Q.get("min_tail_s", 0.3)) + frame, 4),
+                }
+            if "overlays_not_blank" in failed and r.info.get("overlay_heal"):
+                heal["overlays"] = r.info["overlay_heal"]
+            if heal:
+                ctx._shared["qa_heal"] = heal
         msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing made from a failing master can be published")
         raise StageFailed(msg, kind="gate_failed", fix=fix + " Then re-run.")

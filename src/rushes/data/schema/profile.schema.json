@@ -401,14 +401,28 @@
    "properties": {
     "strip": {
      "type": "boolean",
-     "description": "Show the current chapter as a small, always-on corner label after the opening hook."
+     "description": "Show a short chapter label at each chapter start."
+    },
+    "strip_duration": {
+     "type": "number",
+     "description": "Seconds each chapter label remains visible from its chapter start.",
+     "minimum": 0.25,
+     "maximum": 30
     },
     "strip_corner": {
      "type": "string",
-     "description": "Corner for the chapter strip.",
+     "description": "Corner for the chapter strip on camera-first layouts.",
      "enum": [
       "top-left",
       "top-right",
+      "bottom-left",
+      "bottom-right"
+     ]
+    },
+    "strip_screen_corner": {
+     "type": "string",
+     "description": "Preferred corner on screen layouts; bottom corners avoid browser and application chrome.",
+     "enum": [
       "bottom-left",
       "bottom-right"
      ]
@@ -2040,6 +2054,12 @@
      "description": "edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word.",
      "minimum": 0
     },
+    "min_lead_s": {
+     "type": "number",
+     "description": "edges_clean gate and cut planner: minimum seconds before the first word; the planner pads when the source has less room.",
+     "minimum": 0,
+     "maximum": 5
+    },
     "contact_sheet": {
      "type": "boolean",
      "description": "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance."
@@ -2099,6 +2119,17 @@
      "description": "overlay_safe gate: every overlay (camera picture-in-picture, graphics) keeps at least this share of the frame clear on each side, measured on its visible part (a camera card's shadow room may reach the edge); vertical masters also keep clear of each vertical platform's UI bands.",
      "minimum": 0,
      "maximum": 0.25
+    },
+    "overlay_min_variance": {
+     "type": "number",
+     "description": "overlays_not_blank gate: minimum greyscale variance inside a visible graphics box at its sampled frames.",
+     "minimum": 0
+    },
+    "overlay_min_edge_density": {
+     "type": "number",
+     "description": "overlays_not_blank gate: minimum share of strong horizontal or vertical detail edges inside a visible graphics box.",
+     "minimum": 0,
+     "maximum": 1
     },
     "min_vmaf": {
      "type": "number",

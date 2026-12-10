@@ -82,6 +82,8 @@ llm = true  # the model tier proposes when one exists (llm.provider = auto: a lo
 [chapters]
 strip = false
 strip_corner = "top-left"
+strip_screen_corner = "bottom-left"
+strip_duration = 3.5
 strip_style = "pill"
 
 [cut]
@@ -343,6 +345,7 @@ max_black = 0.5
 max_freeze = 0.0
 av_sync_ms = 100.0
 max_pause = 1.2
+min_lead_s = 0.1
 min_tail_s = 0.3
 contact_sheet = true
 warn_only = ["pause_floor", "screen_readable"]  # readability warns; visible OS/browser chrome still fails
@@ -355,6 +358,8 @@ max_boom = -6.0
 matte_stability = 0.010
 matte_min_area = 0.02
 overlay_margin = 0.02
+overlay_min_variance = 20.0
+overlay_min_edge_density = 0.004
 min_vmaf = 90.0
 
 [package]

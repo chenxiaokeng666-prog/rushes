@@ -14,8 +14,13 @@ def _ctx(ctx_factory, *, chapters=(), runtime=30.0, **values):  # noqa: ANN001
     ctx = ctx_factory(
         **{
             "chapters.strip": True,
+            "chapters.strip_duration": 3.5,
             "chapters.strip_corner": "top-left",
+            "chapters.strip_screen_corner": "bottom-left",
             "chapters.strip_style": "pill",
+            "picture.layout": "single",
+            "captions.position": 0.915,
+            "captions.size": 0.05,
             "render.width": 1920,
             "render.height": 1080,
             "platforms": ["youtube"],
@@ -58,9 +63,9 @@ def test_strip_timing_follows_output_chapter_boundaries_and_registers_overlays(c
     load_stages()["chapterstrip"].fn(ctx)
 
     got = overlays.load(ctx)
-    assert [(o["out0"], o["out1"]) for o in got] == [(3.0, 8.5), (8.5, 19.25), (19.25, 30.0)]
+    assert [(o["out0"], o["out1"]) for o in got] == [(0.0, 3.5), (8.5, 12.0), (19.25, 22.75)]
     assert [o["kind"] for o in got] == ["chapter-strip"] * 3
-    assert all(o["owner"] == "chapterstrip" and o["clip"] and o["fade"] == {"in": 0.2, "out": 0.2} for o in got)
+    assert all(o["owner"] == "chapterstrip" and o["clip"] and o["fade"] == {"in": 0.2, "out": 0.2, "ease": "smooth"} for o in got)
     assert all(o["box"]["x"] < 0.1 and o["box"]["y"] < 0.1 for o in got)
     assert STAGE_NAMES.index("graphics") < STAGE_NAMES.index("chapterstrip") < STAGE_NAMES.index("captions")
     assert LAYERS["chapterstrip"] == "picture"
@@ -83,10 +88,8 @@ def test_strip_hides_for_hook_cards_and_full_screen_broll(ctx_factory):
 
     chapterstrip(ctx)
     assert [(o["out0"], o["out1"]) for o in overlays.load(ctx) if o["owner"] == "chapterstrip"] == [
-        (3.0, 4.0),
-        (6.0, 10.0),
+        (0.0, 3.5),
         (10.0, 12.0),
-        (15.0, 24.0),
     ]
 
 
@@ -123,7 +126,7 @@ def test_long_form_master_keeps_strip_when_shorts_is_also_a_target(ctx_factory):
     ctx.stage = "chapterstrip"
     chapterstrip(ctx)
 
-    assert [(o["out0"], o["out1"]) for o in overlays.load(ctx)] == [(3.0, 30.0)]
+    assert [(o["out0"], o["out1"]) for o in overlays.load(ctx)] == [(0.0, 3.5)]
 
 
 def test_overlay_dependencies_are_forward_only_and_second_run_is_cached(ctx_factory):
@@ -202,15 +205,53 @@ def test_chapter_strip_font_content_is_part_of_stage_key(ctx_factory, tmp_path, 
 def test_chapter_strip_keys_are_gui_settable():
     from rushes.setkeys import SAFE_SET_KEYS
 
-    assert {"chapters.strip", "chapters.strip_corner", "chapters.strip_style"} <= SAFE_SET_KEYS
+    assert {
+        "chapters.strip",
+        "chapters.strip_duration",
+        "chapters.strip_corner",
+        "chapters.strip_screen_corner",
+        "chapters.strip_style",
+    } <= SAFE_SET_KEYS
 
 
 @given(st.lists(st.floats(min_value=3.01, max_value=120.0, allow_nan=False, allow_infinity=False), unique=True, max_size=8))
-def test_visible_spans_keep_every_chapter_boundary(times):
+def test_visible_spans_start_at_every_chapter_and_stay_brief(times):
     from rushes.stages.chapterstrip import spans
 
     edges = [0.0, *sorted(times)]
     runtime = max(edges[-1] + 1.0, 4.0)
     got = spans([{"t": t, "title": str(i)} for i, t in enumerate(edges)], runtime, [])
-    expected = [(3.0, edges[1] if len(edges) > 1 else runtime)] + [(a, b) for a, b in zip(edges[1:], [*edges[2:], runtime])]
+    expected = [(a, min(a + 3.5, b)) for a, b in zip(edges, [*edges[1:], runtime])]
     assert [(x["out0"], x["out1"]) for x in got] == [(a, b) for a, b in expected if b - a >= 0.05]
+
+
+def test_consecutive_duplicate_titles_merge_into_one_label():
+    from rushes.stages.chapterstrip import spans
+
+    got = spans(
+        [
+            {"t": 0.0, "title": "Setup"},
+            {"t": 8.0, "title": " setup  "},
+            {"t": 16.0, "title": "Demo"},
+        ],
+        30.0,
+        [],
+    )
+    assert [(x["out0"], x["title"]) for x in got] == [(0.0, "Setup"), (16.0, "Demo")]
+
+
+def test_screen_layout_uses_a_lower_safe_area_above_captions(ctx_factory):
+    from rushes.stages.chapterstrip import chapterstrip
+
+    ctx = _ctx(
+        ctx_factory,
+        chapters=[{"t": 0.0, "title": "Setup"}],
+        **{"picture.layout": "pip"},
+    )
+    ctx.stage = "camoverlay"
+    overlays.register(ctx, "cam-0", "camera", 0.0, 10.0, (0.02, 0.65, 0.28, 0.3), None, 10)
+    ctx.stage = "chapterstrip"
+    chapterstrip(ctx)
+    [label] = [o for o in overlays.load(ctx) if o["owner"] == "chapterstrip"]
+    assert label["corner"] == "bottom-right"
+    assert label["box"]["y"] + label["box"]["h"] <= 0.915 - 2.2 * 0.05 + 1e-6

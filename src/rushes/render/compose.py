@@ -199,12 +199,19 @@ def _eased(t0: float, d: float, kind: str) -> str:
     """Linear ``fade`` pieces, each enabled over its own stretch only, that together follow ``ease_knots``: outside
     its stretch a piece passes the frame through, so exactly one piece shapes the alpha at any time. The first fade-in
     piece also covers everything before the fade (transparent), the last fade-out piece everything after it."""
-    out = ""
     ks = ease_knots(t0, d, kind)
-    n = len(ks) - 1
-    for k, ((ta, va), (tb, vb)) in enumerate(zip(ks, ks[1:])):
+    spans = []
+    for (ta, va), (tb, vb) in zip(ks, ks[1:]):
         slope = abs(vb - va) / (tb - ta)
-        st = ta - (va if kind == "in" else 1 - va) / slope  # alpha = (t - st) / dd in, 1 - (t - st) / dd out
+        st = ta - (va if kind == "in" else 1 - va) / slope
+        spans.append((ta, va, tb, vb, slope, st))
+    if any(st < 0 for _ta, _va, _tb, _vb, _slope, st in spans):
+        # ffmpeg rejects a negative fade start. This happens only for a smooth fade at the very beginning of the
+        # timeline, whose later chord mathematically intercepts before zero; use one legal linear fade there.
+        return f",fade=t={kind}:st={t0:.6f}:d={d:.6f}:alpha=1"
+    out = ""
+    n = len(ks) - 1
+    for k, (ta, _va, tb, _vb, slope, st) in enumerate(spans):
         if kind == "in" and k == 0:
             en = f"lt(t,{tb:.6f})"
         elif kind == "out" and k == n - 1:
