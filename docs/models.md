@@ -33,3 +33,41 @@ A wrong hash or size stores nothing (`stage_failed`). A plugin-tier model is ref
 
 Deliberately not registered: rembg's default `u2net` and `bria-rmbg` (non-commercial), and Video Depth Anything
 Base/Large (CC-BY-NC-4.0). Video Depth Anything publishes PyTorch weights only; Depth Anything V2 Small has an ONNX export.
+
+## Text model tier
+
+Plan (chapters, topic), package (titles, description lead, tags) and thumbnail text use language models as an
+optional tier, never as a requirement (ADR 0002). Rules always run first and always give a result; a model may then
+propose, tier by tier, and code validates every proposal:
+
+1. **Rules.** Chapter titles, the topic and the title are real transcript phrases (see
+   [plan](stages/plan.md#rules-titles-are-real-phrases)), else `Part <n>` / `Untitled video`.
+2. **Local.** A local OpenAI-compatible server: llama.cpp `llama-server`, Ollama, vLLM or LM Studio. With
+   `llm.provider = "auto"` (the default) Rushes looks for one on the loopback interface: `llm.base_url`, then
+   `llm.local_urls` (`127.0.0.1` ports 8080, 11434 and 1234). Detection is one `GET <url>/models` per candidate,
+   waits at most `llm.detect_timeout` (0.5 s), is cached for the run and never probes another machine. The local tier
+   uses `llm.local_model`, else the first model the server lists. It never reads `llm.api_key_env` and sends no
+   authorization header.
+3. **Hosted.** `openai` or `anthropic`, only when `llm.provider` names one (the key comes from the environment
+   variable named in `llm.api_key_env`, or the SDK's own login). A detected local server is still asked first.
+
+A proposal that fails its checks (schema, ids, phrase and length rules, lint) gets one repair round, then the next
+tier is asked; with no valid proposal the rules result stands. A local endpoint is probed before each request, so a
+server that is down costs at most `llm.detect_timeout`, not `llm.timeout`. `plan.json` `text_tier` and `copy.json`
+`text_tier` / `title_source` / `thumb_source` record which tier produced the text and why, and the stages emit
+`decided` events with the same.
+
+| Setting | Effect |
+|---|---|
+| `llm.provider = "none"` | rules only, no probe |
+| `llm.detect = false` | no loopback detection (an explicit `openai-compatible` endpoint still works) |
+| `RUSHES_LLM_DETECT=0` | no detection for this process (the test suite and CI set it) |
+| `llm.provider = "openai-compatible"` | the server at `llm.base_url` (any host you name) |
+| `plan.llm = false`, `package.llm = false` | that stage keeps its rules text |
+
+A small instruct model is enough for chapter titles and title variants; for example, llama.cpp:
+
+```
+llama-server -m <model>.gguf --host 127.0.0.1 --port 8080
+rushes run <take> --profile talking-head          # detected; plan.json text_tier says "local"
+```
