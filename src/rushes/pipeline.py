@@ -30,6 +30,8 @@ import os
 import threading
 import time
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -802,7 +804,24 @@ def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool
         promote_held(ctx)
         return _run(ctx, start, stop, force, only)
     finally:
-        _release_when_done(lock, ctx._shared.pop("stragglers", []))
+        _release_when_done(lock, stragglers(ctx))
+
+
+@contextmanager
+def run_lock(outdir: Path, *ctxs: Ctx) -> Iterator[RunLock]:
+    """Hold ``outdir``'s run lock around ``_run`` calls on ``ctxs`` (``rushes draft``): released at the end, or, when
+    an interrupted ``_run`` left stage threads behind, only once they have ended (``_release_when_done``)."""
+    lock = RunLock(outdir)
+    lock.__enter__()
+    try:
+        yield lock
+    finally:
+        _release_when_done(lock, [t for c in ctxs for t in stragglers(c)])
+
+
+def stragglers(ctx: Ctx) -> list:
+    """Stage threads an interrupted ``_run`` on ``ctx`` could not join in time."""
+    return list(ctx._shared.get("stragglers") or [])
 
 
 def _release_when_done(lock: RunLock, threads: list) -> None:
@@ -977,6 +996,7 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
     deps = run_graph(ctx, stages, names)
     ctx.failed = None
     ctx._shared.pop("cancelled", None)  # a Ctx reused for another run (serve) starts uncancelled
+    ctx._shared.pop("stragglers", None)
     ctx.events.start_run(
         ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name, mode=mode, deps={n: sorted(deps[n]) for n in names}
     )

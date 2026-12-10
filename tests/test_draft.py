@@ -276,3 +276,50 @@ def test_run_tier_flag_misuse_is_a_usage_error(tmp_path, capsys, extra):
     take.mkdir()
     assert main(["run", str(take), "--hardware", "cpu", *extra, "--json"]) == 2  # nothing runs
     assert json.loads(capsys.readouterr().out)["error"]["kind"] == "usage"
+
+
+@pytest.mark.parametrize("which", ["shared", "subtree"])
+def test_an_interrupted_draft_holds_its_locks_until_straggling_threads_end(tmp_path, monkeypatch, which):
+    """Re-review: a draft's interrupted _run that leaves a stage thread behind keeps the run folder's lock (and the
+    subtree's) until that thread ends, as rushes run does."""
+    import threading
+    import time as _time
+
+    from rushes import draft
+    from rushes.cache import RunLock
+    from rushes.contract import RushesError
+
+    take = tmp_path / "take"
+    take.mkdir()
+    ctx = _ctx(take, take / "_rushes" / "t")
+    release = threading.Event()
+    stuck = threading.Thread(target=release.wait, daemon=True)
+    stuck.start()
+    calls = []
+
+    def fake_run(c, start, stop, force, only):
+        calls.append(c)
+        if (which == "shared") == (len(calls) == 1):
+            c._shared["stragglers"] = [stuck]
+            raise KeyboardInterrupt
+        return True
+
+    monkeypatch.setattr(draft, "_run", fake_run)
+    monkeypatch.setattr(draft, "seed", lambda *a: None)
+    with pytest.raises(KeyboardInterrupt):
+        draft.run_draft(ctx)
+    locked = [ctx.outdir] + ([draft.draft_dir(ctx)] if which == "subtree" else [])
+    for d in locked:
+        with pytest.raises(RushesError):
+            RunLock(d).__enter__()
+    release.set()
+    stuck.join(5)
+    for d in locked:
+        end = _time.monotonic() + 5
+        while True:
+            try:
+                with RunLock(d):
+                    break
+            except RushesError:
+                assert _time.monotonic() < end, f"{d} never released"
+                _time.sleep(0.05)
