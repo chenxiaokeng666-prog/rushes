@@ -12,7 +12,7 @@ Per frame: the RGB frame squashed to the model's square input, ImageNet-normalis
 matte onto the full-resolution luma and smooths it over time. Needs the ``matte`` extra (onnxruntime). The ONNX
 session is kept between pieces and released at the end of the stage (`rushes.engines.matte.release_models`).
 
-On a remote worker (protocol 2) only the squashed S x S frames travel, as a lossless proxy made by the client, and
+On a remote worker (protocol 3) only the squashed S x S frames travel, as a lossless proxy made by the client, and
 only the low-resolution alpha comes back (`rushes.engines.matte.run_matte_remote`); the client lifts it onto its own
 full-resolution frames. The session's providers are logged with every piece; a GPU backend that onnxruntime cannot
 really run on is ``unavailable`` (`rushes.hardware.ort_session`), never a silent CPU run.
@@ -26,20 +26,28 @@ from pathlib import Path
 
 import numpy as np
 
+from .face import display_size
 from .matte import (
     MATTE,
     OVERLAP_S,
     TEMPORAL,
     Infer,
+    MatteLowBatchReq,
+    MatteLowBatchRes,
     MatteLowReq,
     MatteLowRes,
     MatteReq,
     MatteRes,
     Model,
+    low_size,
+    matte_batch_for_backend,
+    matte_budget,
+    matte_effective_batch,
     on_release,
     prep,
     run_matte,
     run_matte_low,
+    run_matte_low_batch,
     run_matte_remote,
 )
 from .ports import EngineCtx, EngineError
@@ -131,7 +139,8 @@ def birefnet_model(sess, default_size: int = 1024) -> tuple[Model, int]:  # noqa
     """(`Model`, S) for a BiRefNet session with a square input S (the one the model declares, else ``default_size``,
     the model's `INPUT_SIZE`). The model is given the frame already squashed to S x S (``in_size``); ``pre`` normalises
     it (ImageNet), ``run`` is one inference, ``post`` the sigmoid: the CPU steps run on the matte pool, so the session
-    (the GPU) never waits for them. The exports have a fixed batch of 1, so frames go one by one."""
+    (the GPU) never waits for them. Dynamic-batch exports use one call for several frames; fixed-batch exports keep
+    their one-frame calls."""
     inp = sess.get_inputs()[0]
     size = int(inp.shape[-1]) if isinstance(inp.shape[-1], int) else int(default_size)
 
@@ -142,10 +151,27 @@ def birefnet_model(sess, default_size: int = 1024) -> tuple[Model, int]:  # noqa
     def run(x: np.ndarray) -> np.ndarray:
         return sess.run(None, {inp.name: x})[0][0, 0]
 
+    can_batch = not (isinstance(inp.shape[0], int) and inp.shape[0] == 1)
+
+    def batch(xs: list[object]) -> list[object]:
+        """Use one ONNX call when this export accepts a batch; remember fixed-batch exports and keep their bytes."""
+        nonlocal can_batch
+        arrays = [np.asarray(x) for x in xs]
+        if not can_batch or len(arrays) == 1:
+            return [run(x) for x in arrays]
+        try:
+            out = sess.run(None, {inp.name: np.concatenate(arrays, axis=0)})[0]
+        except Exception as e:  # fixed-batch ONNX exports reject N > 1; do not pay that exception again
+            if "dimension" not in str(e).lower() and "shape" not in str(e).lower():
+                raise
+            can_batch = False
+            return [run(x) for x in arrays]
+        return [out[i, 0] for i in range(len(arrays))]
+
     def post(out: np.ndarray) -> np.ndarray:
         return (1.0 / (1.0 + np.exp(-out))).astype(np.float32)
 
-    return Model(run=run, pre=pre, post=post), size
+    return Model(run=run, pre=pre, post=post, batch=batch), size
 
 
 def birefnet_infer(sess, default_size: int = 1024) -> tuple[Infer, int]:  # noqa: ANN001
@@ -181,19 +207,25 @@ def _name(ctx: EngineCtx) -> str:
     weights=tuple(f"{MODELS[k]}:{v}" for k, v in _SHA.items()),
     mem_gb=MEM_GB,
 )
-def birefnet(req: MatteReq | MatteLowReq, ctx: EngineCtx) -> MatteRes | MatteLowRes:
-    name = _name(ctx)
+def birefnet(req: MatteReq | MatteLowReq | MatteLowBatchReq, ctx: EngineCtx) -> MatteRes | MatteLowRes | MatteLowBatchRes:
+    name = _name(ctx)  # source-version boundary includes the per-piece remote-batch and cache contract
     from dataclasses import replace  # noqa: PLC0415
 
     from ..compute import split, thread_count  # noqa: PLC0415
 
     ort_threads, pipeline_threads = split((2, 3), total=thread_count(ctx.threads))
-    sess = _session(str(_model(name)), ctx.backend, ort_threads)
+    if ctx.infer_lock is None:
+        sess = _session(str(_model(name)), ctx.backend, ort_threads)
+    else:
+        with ctx.infer_lock:  # two in-flight worker requests must not race the several-GB session construction
+            sess = _session(str(_model(name)), ctx.backend, ort_threads)
     pipeline_ctx = replace(ctx, threads=pipeline_threads)
     get = getattr(sess, "get_providers", None)
     ctx.log(f"onnxruntime providers on {ctx.backend}: {', '.join(get()) if callable(get) else 'unknown'}")
     model, size = birefnet_model(sess, INPUT_SIZE[name])
-    if isinstance(req, MatteLowReq):  # a remote worker's half (protocol 2): the client sent the S x S proxy
+    if isinstance(req, MatteLowBatchReq):
+        return run_matte_low_batch(req, pipeline_ctx, model, in_size=(size, size))
+    if isinstance(req, MatteLowReq):  # a remote worker's half (protocol 3): the client sent the S x S proxy
         return run_matte_low(req, pipeline_ctx, model, in_size=(size, size))
     return run_matte(req, pipeline_ctx, model, work_width=size, in_size=lambda w, h: (size, size))
 
@@ -208,6 +240,30 @@ def _remote_split(req: object, ctx: EngineCtx, send) -> object:  # noqa: ANN001
 
 
 birefnet.remote_split = _remote_split  # type: ignore[attr-defined]
+birefnet.remote_batch = True  # type: ignore[attr-defined]  # protocol 3: one pipeline over tiny proxy pieces
+
+
+def _remote_cache_material(backend: str) -> dict[str, int]:
+    """Worker settings needed to derive the exact width for a request before it is sent."""
+    return {"inference_batch_limit": matte_batch_for_backend(backend), "frame_budget": matte_budget()}
+
+
+def _remote_request_cache_material(req: object, backend: str, params: dict, advertised: dict[str, object]) -> dict[str, int]:
+    """The exact ONNX width for this model and source geometry, using the worker's advertised settings."""
+    if not isinstance(req, MatteReq):
+        return {k: int(v) for k, v in advertised.items() if isinstance(v, int)}
+    name = str(params.get("model") or "")
+    if name not in INPUT_SIZE:
+        return {k: int(v) for k, v in advertised.items() if isinstance(v, int)}
+    side = INPUT_SIZE[name]
+    lo = low_size(display_size(req.rush), side)
+    limit = int(advertised.get("inference_batch_limit") or advertised.get("inference_batch") or 1)
+    budget = int(advertised.get("frame_budget") or matte_budget())
+    return {"inference_batch": matte_effective_batch(side, lo[0] * lo[1], backend, budget=budget, limit=limit)}
+
+
+birefnet.remote_cache_material = _remote_cache_material  # type: ignore[attr-defined]
+birefnet.remote_request_cache_material = _remote_request_cache_material  # type: ignore[attr-defined]
 
 
 @birefnet.prober
@@ -249,3 +305,12 @@ def _resolve(params: dict, backend: str) -> tuple[dict, str]:
         return params, ""
     model, why = auto_model(backend)
     return {**params, "model": model}, why
+
+
+@birefnet.models
+def _required_models(params: dict, backend: str) -> tuple[str, ...]:
+    """The one concrete registry model selected after ``model = auto`` resolution."""
+    name = str(params.get("model") or "auto")
+    if name == "auto":
+        name = auto_model(backend)[0]
+    return (MODELS[name],)

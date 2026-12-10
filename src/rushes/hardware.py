@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import importlib
 import importlib.util
 import json
 import os
@@ -833,6 +834,7 @@ def stage_plan(profile, caps: dict, remote=None) -> dict[str, dict]:  # noqa: AN
     ``estimate`` from the DESIGN 13 budgets instead of the CPU warning; otherwise the local plan."""
     from .contract import RushesError  # noqa: PLC0415
     from .engines import PORTS  # noqa: PLC0415
+    from .engines.ports import device_label, required_models  # noqa: PLC0415
     from .engines.select import plan_family  # noqa: PLC0415
 
     cap_mem = max_memory_gb(profile.get("hardware.max_memory_gb", 0))
@@ -842,7 +844,8 @@ def stage_plan(profile, caps: dict, remote=None) -> dict[str, dict]:  # noqa: AN
     worker = remote if remote is not None and remote.state == "ok" and remote.client is not None else None
     order = None
     if worker is not None:
-        from .engines import remote as rm  # noqa: PLC0415
+        # Remote transport is not stage output code, so keep it out of the static stage fingerprint graph.
+        rm = importlib.import_module("rushes.engines.remote")
 
         accel = profile.get("hardware.accel", "auto") or "auto"
         opts = {
@@ -863,15 +866,53 @@ def stage_plan(profile, caps: dict, remote=None) -> dict[str, dict]:  # noqa: AN
             eng = prt.engines()[eid]
             if order is not None:
                 backends = order(eng, backends)
-                if backends and backends[0].startswith("remote:"):
-                    eng = rm.RemoteEngine(eng, worker.client)
             section = {k[len(fam) + 7 :]: v for k, v in profile.values.items() if k.startswith(f"{fam}.params.")}
             props = (man.params_schema or {}).get("properties") or {}
             params = {**man.param_defaults(), **{k: v for k, v in section.items() if k in props}}
-            resolved, why = getattr(eng, "resolve_params", lambda p, b: (p, ""))(params, backends[0])
+            planned_engine = rm.RemoteEngine(eng, worker.client) if backends[0].startswith("remote:") else eng
+            resolved, why = getattr(planned_engine, "resolve_params", lambda p, b: (p, ""))(params, backends[0])
+            model_ids = required_models(planned_engine, resolved, backends[0])
+            remote_warning = ""
+            if backends[0].startswith("remote:") and model_ids:
+                advertised = (worker.engines.get(eid) or {}).get("models")
+                missing = [model for model in model_ids if isinstance(advertised, list) and model not in advertised]
+                if missing:
+                    fix = "; ".join(f"rushes models fetch {model}" for model in missing)
+                    remote_warning = (
+                        f"remote worker lacks model {', '.join(missing)}; run on the worker: {fix}; local lane planned"
+                    )
+                    backends = tuple(b for b in backends if not b.startswith("remote:"))
+                    if not backends:
+                        eid, backends, man = plan_family(prt, profile, caps)
+                        eng = prt.engines()[eid]
+                        props = (man.params_schema or {}).get("properties") or {}
+                        params = {**man.param_defaults(), **{k: v for k, v in section.items() if k in props}}
+                    planned_engine = eng
+                    resolved, why = getattr(eng, "resolve_params", lambda p, b: (p, ""))(params, backends[0])
+                    model_ids = required_models(eng, resolved, backends[0])
             plan[fam] = _entry(eid, backends[0], man.mem_gb, cap_mem, cpus)
             if backends[0].startswith("remote:"):
                 plan[fam] |= _remote_entry(eid, backends[0], worker)
+            plan[fam]["lane"] = device_label(planned_engine, backends[0])
+            plan[fam]["model"] = (
+                str(profile.get("transcribe.model", "small") or "small")
+                if eid == "asr/faster-whisper"
+                else model_ids[0]
+                if len(model_ids) == 1
+                else ", ".join(model_ids)
+                if model_ids
+                else "none"
+            )
+            if remote_warning:
+                plan[fam]["warnings"].append(remote_warning)
+            if model_ids and not backends[0].startswith("remote:"):
+                from .models import model_path  # noqa: PLC0415
+
+                for model in model_ids:
+                    try:
+                        model_path(model)
+                    except RushesError:
+                        plan[fam]["warnings"].append(f"model {model} is not downloaded: rushes models fetch {model}")
             if why:
                 plan[fam]["params"] = {k: v for k, v in resolved.items() if params.get(k) != v}
                 plan[fam]["why"] = why

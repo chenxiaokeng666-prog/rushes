@@ -106,6 +106,31 @@ def test_doctor_plans_matte_on_a_healthy_worker(matte_port, cpu_box, worker_fact
     assert "about 200x real time" not in text
 
 
+def test_doctor_names_a_matte_manifest_mismatch(matte_port, cpu_box, monkeypatch, capsys):  # noqa: F811
+    from rushes.engines import PORTS
+
+    def old_health(self, max_age=float("inf"), *, wait_s=0):  # noqa: ANN001, ANN202
+        return {
+            "rushes_worker": rm.PROTOCOL,
+            "rushes_worker_minor": rm.PROTOCOL_MINOR,
+            "version": "test",
+            "busy": False,
+            "machine": GPU,
+            "engines": {"matte/birefnet": {"version": "worker-old", "backends": ["cuda", "cpu"]}},
+            "device_memory_gb": {"cuda": 15.9},
+        }
+
+    monkeypatch.setattr(rm.Client, "health", old_health)
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://worker.invalid")
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    client_version = PORTS["matte"].engines()["matte/birefnet"].manifest.version
+    expected = f"worker matte/birefnet version worker-old, client {client_version}: update the worker"
+    env = _doctor_json(capsys)
+    assert env["data"]["remote"]["mismatches"] == [expected]
+    assert env["data"]["stage_plan"]["matte"]["backend"] == "cpu"
+    assert expected in env["warnings"] and expected in _doctor_text(capsys)
+
+
 def test_doctor_worker_refusing_the_token_shows_the_local_plan(matte_port, cpu_box, worker_factory, monkeypatch, capsys):  # noqa: F811
     w = worker_factory()
     monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
@@ -119,6 +144,32 @@ def test_doctor_worker_refusing_the_token_shows_the_local_plan(matte_port, cpu_b
     text = _doctor_text(capsys)
     assert "remote worker: " in text and "refused the token" in text
     assert "matte: matte/birefnet on cpu" in text
+
+
+def test_doctor_old_worker_names_protocol_3_update(matte_port, cpu_box, monkeypatch, capsys):  # noqa: F811
+    class Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        @staticmethod
+        def read():
+            return json.dumps({"rushes_worker": 2}).encode()
+
+    monkeypatch.setattr(rm.Client, "_req", lambda *args, **kwargs: Reply())
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://worker.invalid")
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    expected = (
+        "remote worker speaks protocol 2; this Rushes needs protocol 3: "
+        "update the worker (pip install -U rushes on the worker machine)"
+    )
+    env = _doctor_json(capsys)
+    remote = env["data"]["remote"]
+    assert remote["state"] == "protocol" and remote["reason"] == expected
+    assert any(expected in warning for warning in env["warnings"])
+    assert expected in _doctor_text(capsys)
 
 
 def test_doctor_busy_worker_says_why_and_plans_locally(matte_port, cpu_box, worker_factory, monkeypatch, capsys):  # noqa: F811

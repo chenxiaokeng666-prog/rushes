@@ -62,7 +62,7 @@ Every event has `schema`, `type`, `seq`, `t` (Unix seconds), `run` and `stage` (
 
 | Type | Fields |
 |---|---|
-| `run_start` | `stages` (this run's stages, in order), `take`, `outdir`, `profile`, `mode` (`serial` or `dag`), `deps` (stage -> the stages it waits for) |
+| `run_start` | `stages` (this run's stages, in order), `take`, `outdir`, `profile`, `mode` (`serial` or `dag`), `deps` (stage -> the stages it waits for), `stage_plan` (heavy stage -> preflight engine, concrete model, lane, candidates, decision and remote cold-start wait) |
 | `waiting` | before a stage starts: `waits_on` (missing inputs, or `slot:<lane>` / `memory` / `placement`), `lane` once placed |
 | `start` | `layer` (source, words, safety, picture, gate, derived), `index` of `of`, `lane` (`cpu`, `gpu:<backend>`, `remote:<machine>`) |
 | `progress` | each when known: `fraction` (0-1), `piece` of `pieces` (0-based: the piece just finished; absent on progress inside a piece), `frames` (done so far), `fps`, `eta_s`, `message` |

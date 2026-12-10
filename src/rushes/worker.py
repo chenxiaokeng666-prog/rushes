@@ -2,10 +2,10 @@
 
     python -m rushes.worker serve --token-file TOKEN [--host 127.0.0.1] [--port 8792] [--root DIR]
                                   [--engines matte/birefnet,...] [--allow-ip 192.168.1.10] [--busy-cmd CMD]
-                                  [--idle-exit 600] [--max-blob-gb 20]
+                                  [--idle-exit 600] [--max-blob-gb 20] [--max-inflight 2]
 
 The client side and the wire protocol are in `rushes.engines.remote`. The worker runs Rushes' own in-process engines
-(the same code and version as the client, checked per request), one job at a time, each in its own folder under
+(the same code and version as the client, checked per request), with two bounded requests in flight, each in a folder under
 ``--root``; it never runs plugins. Inputs arrive as sha256-named blobs (kept up to ``--max-blob-gb``, oldest evicted
 first), results are fetched by the client and the job folder deleted (or removed after an hour).
 
@@ -21,6 +21,7 @@ stops the worker after that many seconds without a request, so a supervisor can 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import hmac
 import json
@@ -34,7 +35,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import uuid
 from collections.abc import Callable, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,13 +42,45 @@ from typing import Any
 
 from . import __version__
 from .engines.ports import PORTS, EngineCtx, EngineError
-from .engines.remote import PROTOCOL, SHA_RE, decode_value, encode_value, safe_relpath
+from .engines.remote import PROTOCOL, PROTOCOL_MINOR, SHA_RE, decode_value, encode_value, safe_relpath
 from .events import relay
 
-HEARTBEAT_S = 15.0
+STREAM_HEARTBEAT_S = 5.0  # detects a disconnected streaming client promptly even when an engine is quiet
+MIN_LEASE_S = 2.0
+MAX_LEASE_S = 300.0
 MAX_CHUNK = 256 << 20
 MAX_RUN_BODY = 8 << 20  # a run request is JSON with blob references, never file data: a few KB in practice
 JOB_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+class JobControl:
+    """A running job's renewable deadline and cooperative cancellation flag."""
+
+    def __init__(self, jid: str, lease_s: float):
+        self.jid, self.lease_s = jid, lease_s
+        self.deadline = time.monotonic() + lease_s
+        self.event = threading.Event()
+        self.reason = ""
+        self.lock = threading.Lock()
+
+    def renew(self) -> None:
+        with self.lock:
+            if not self.event.is_set():
+                self.deadline = time.monotonic() + self.lease_s
+
+    def cancel(self, reason: str) -> None:
+        with self.lock:
+            if not self.event.is_set():
+                self.reason = reason
+                self.event.set()
+
+    def expired(self, now: float) -> bool:
+        with self.lock:
+            return not self.event.is_set() and now >= self.deadline
+
+    def check(self) -> None:
+        if self.event.is_set():
+            raise EngineError("failed", f"remote job cancelled ({self.reason or 'client request'})")
 
 
 def _log(msg: str) -> None:
@@ -116,6 +148,7 @@ class Worker:
         job_ttl_s: float = 3600.0,
         keep_awake: Callable[[], Any] = keep_awake,
         device_memory: Callable[[str], float | None] | None = None,
+        max_inflight: int = 2,
     ):
         if len(token) < 16:
             raise ValueError("the worker token must be at least 16 characters")
@@ -138,13 +171,18 @@ class Worker:
         self.job_ttl_s = job_ttl_s
         self.keep_awake = keep_awake
         self.device_memory = device_memory  # backend -> total GB (None: unknown); default `hardware.gpu_vram_gb`
-        self.gpu = threading.Lock()  # one job at a time
+        self.gpu = threading.Lock()  # model calls are serialized; request decode/encode/network work overlaps them
+        self.inflight = threading.BoundedSemaphore(max(2, int(max_inflight)))
+        self.active: dict[str, JobControl] = {}
+        self.active_lock = threading.Lock()
+        self.pending_cancel: dict[str, float] = {}
         self._machine: str | None = None
         self.blob_lock = threading.Lock()
         self.last_request = time.monotonic()
         self.running = 0
         self.stats = {"runs": 0, "chunks": 0}
         self._probed: tuple[float, dict] | None = None
+        threading.Thread(target=self._watch_leases, daemon=True, name="rushes-worker-leases").start()
 
     # ---- engines
     def engines(self) -> dict[str, Any]:
@@ -177,9 +215,39 @@ class Worker:
             for eid, eng in self.engines().items():
                 info[eid] = {"version": eng.manifest.version, "backends": [b for b in eng.manifest.backends if eng.probe(b)]}
             mem = self._device_memory(sorted({b for e in info.values() for b in e["backends"] if b != "cpu"}))
+            from . import hardware  # noqa: PLC0415
+            from .engines.ports import remote_engine_cache_material  # noqa: PLC0415
+
+            for eid, eng in self.engines().items():
+                materials = {}
+                for backend in info[eid]["backends"]:
+                    with hardware.assume_device_memory(backend, mem.get(backend)):
+                        material = remote_engine_cache_material(eng, backend)
+                    if material:
+                        materials[backend] = material
+                if materials:
+                    info[eid]["cache_material"] = materials
             self._probed = (now, {"engines": info, "device_memory_gb": mem})
+        # Model fetches happen outside the worker process. Refresh their cheap verified-stamp status on every health
+        # request, even while the slower runtime/backend probes above stay cached for 60 seconds.
+        from .engines.ports import manifest_models  # noqa: PLC0415
+        from .models import model_path  # noqa: PLC0415
+
+        for eid, eng in self.engines().items():
+            declared = manifest_models(eng.manifest)
+            if not declared:
+                continue
+            present = []
+            for model in declared:
+                try:
+                    model_path(model)
+                    present.append(model)
+                except Exception:  # noqa: BLE001 - health reports absence; it never fails over the model store
+                    pass
+            self._probed[1]["engines"][eid]["models"] = present
         return {
             "rushes_worker": PROTOCOL,
+            "rushes_worker_minor": PROTOCOL_MINOR,
             "version": __version__,
             "busy": self.busy_check() or False,
             "machine": self.machine(),
@@ -281,6 +349,60 @@ class Worker:
             p.unlink(missing_ok=True)
 
     # ---- jobs
+    def _watch_leases(self) -> None:
+        while True:
+            time.sleep(0.1)
+            now = time.monotonic()
+            with self.active_lock:
+                controls = list(self.active.values())
+                self.pending_cancel = {jid: until for jid, until in self.pending_cancel.items() if until > now}
+            for control in controls:
+                if control.expired(now):
+                    control.cancel("lease expired")
+
+    def _start_job(self, msg: dict) -> JobControl:
+        jid = str(msg.get("job") or "")
+        if not JOB_RE.match(jid):
+            raise EngineError("protocol", "bad client job id")
+        raw_lease = msg.get("lease_s")
+        if isinstance(raw_lease, bool) or not isinstance(raw_lease, (int, float)):
+            raise EngineError("protocol", "bad job lease")
+        lease = float(raw_lease)
+        if not MIN_LEASE_S <= lease <= MAX_LEASE_S:
+            raise EngineError("protocol", f"job lease must be {MIN_LEASE_S:g}..{MAX_LEASE_S:g} seconds")
+        control = JobControl(jid, lease)
+        with self.active_lock:
+            if jid in self.active:
+                raise EngineError("protocol", "job id is already running")
+            self.active[jid] = control
+            if self.pending_cancel.pop(jid, None) is not None:
+                control.cancel("client request")
+        return control
+
+    def _finish_job(self, control: JobControl) -> None:
+        with self.active_lock:
+            if self.active.get(control.jid) is control:
+                self.active.pop(control.jid, None)
+
+    def heartbeat_job(self, jid: str) -> bool:
+        with self.active_lock:
+            control = self.active.get(jid)
+        if control is None:
+            return False
+        control.renew()
+        return True
+
+    def cancel_job(self, jid: str, reason: str = "client request") -> bool:
+        """Cancel a live job, or remember an early cancel that raced its run thread; False means result cleanup."""
+        with self.active_lock:
+            control = self.active.get(jid)
+            if control is None and not (self.jobs / jid).exists():
+                self.pending_cancel[jid] = time.monotonic() + MAX_LEASE_S
+        if control is None:
+            return False
+        control.cancel(reason)
+        return True
+
     def _sweep_jobs(self) -> None:
         cutoff = time.time() - self.job_ttl_s
         for d in self.jobs.iterdir():
@@ -290,81 +412,124 @@ class Worker:
             except OSError:
                 pass
 
-    def run(self, msg: dict, emit: Callable[[dict], None]) -> dict:
+    def run(
+        self,
+        msg: dict,
+        emit: Callable[[dict], None],
+        started: Callable[[JobControl], None] | None = None,
+    ) -> dict:
         """Run one job; returns the result line. ``emit`` sends log lines while it runs."""
         if msg.get("rushes_worker") != PROTOCOL:
-            raise EngineError("protocol", f"protocol {msg.get('rushes_worker')!r} is not {PROTOCOL}")
-        eid, backend = str(msg.get("engine") or ""), str(msg.get("backend") or "")
-        eng = self.engines().get(eid)
-        if eng is None:
-            raise EngineError("unavailable", f"this worker does not offer {eid or 'that engine'}")
-        if msg.get("version") != eng.manifest.version:
             raise EngineError(
-                "unavailable",
-                f"{eid} version differs (worker {eng.manifest.version}, client {msg.get('version')}); update Rushes on one side",
+                "protocol",
+                f"client speaks protocol {msg.get('rushes_worker')!r}; this worker needs protocol {PROTOCOL}: "
+                "update Rushes on the client machine",
             )
-        if not eng.probe(backend):
-            raise EngineError("unavailable", f"{eid}: backend {backend!r} is not available on this worker")
-        reason = self.busy_check()
-        if reason:
-            raise EngineError("unavailable", f"worker busy: {reason}")
-        self._sweep_jobs()
-        jid = uuid.uuid4().hex
-        job = self.jobs / jid
-        inputs, out = job / "in", job / "out"
-        inputs.mkdir(parents=True)
-        out.mkdir()
-
-        def path_for(kind: str, ref: dict) -> Path:
-            sha = str(ref.get("$blob") or "")
-            if kind != "$blob" or not SHA_RE.match(sha) or not self.blob(sha).is_file():
-                raise EngineError("bad_input", "request refers to a file that was not uploaded")
-            name = safe_relpath(str(ref.get("name") or "input")).name
-            dst = inputs / sha[:12] / name
-            dst.parent.mkdir(exist_ok=True)
-            if not dst.exists():
-                try:
-                    os.link(self.blob(sha), dst)
-                except OSError:
-                    shutil.copy2(self.blob(sha), dst)
-            os.utime(self.blob(sha))  # recently used blobs are evicted last
-            return dst
-
-        req = decode_value(msg.get("req"), path_for, self.type_prefixes)
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        self._check_params(eid, eng, params)
-        from .compute import thread_count  # noqa: PLC0415
-
-        ctx = EngineCtx(
-            backend=backend,
-            scratch=out,
-            params=params,
-            log=lambda s: emit({"log": str(s)[:500]}),
-            threads=thread_count(),
-        )
+        control = self._start_job(msg)
+        job = self.jobs / control.jid
         try:
-            with self.gpu, self.keep_awake():
-                reason = self.busy_check()  # again: the owner may have started a GPU program while this job waited
-                if reason:
-                    raise EngineError("unavailable", f"worker busy: {reason}")
-                self.stats["runs"] += 1
-                t0 = time.monotonic()
-                try:
-                    with relay(emit):  # frame counts inside the engine go to the client as {"frames": n} lines
-                        res = eng.run(req, ctx)
-                except EngineError:
-                    raise
-                except MemoryError as e:
-                    raise EngineError("oom", f"{eid} ran out of memory on the worker") from e
-                except Exception as e:  # noqa: BLE001 - reported to the client, which decides
-                    raise EngineError("failed", f"{eid} on the worker's {backend}: {type(e).__name__}: {e}") from e
-                emit({"log": f"{eid} on {backend}: {time.monotonic() - t0:.2f} s"})
+            if started is not None:
+                started(control)
+            eid, backend = str(msg.get("engine") or ""), str(msg.get("backend") or "")
+            eng = self.engines().get(eid)
+            if eng is None:
+                raise EngineError("unavailable", f"this worker does not offer {eid or 'that engine'}")
+            if msg.get("version") != eng.manifest.version:
+                raise EngineError(
+                    "unavailable",
+                    f"worker {eid} version {eng.manifest.version}, client {msg.get('version')}: update the worker",
+                )
+            if not eng.probe(backend):
+                raise EngineError("unavailable", f"{eid}: backend {backend!r} is not available on this worker")
+            reason = self.busy_check()
+            if reason:
+                raise EngineError("unavailable", f"worker busy: {reason}")
+            control.check()
+            self._sweep_jobs()
+            if job.exists():
+                raise EngineError("protocol", "job folder already exists")
+            inputs, out = job / "in", job / "out"
+            inputs.mkdir(parents=True)
+            out.mkdir()
+
+            def path_for(kind: str, ref: dict) -> Path:
+                sha = str(ref.get("$blob") or "")
+                if kind != "$blob" or not SHA_RE.match(sha) or not self.blob(sha).is_file():
+                    raise EngineError("bad_input", "request refers to a file that was not uploaded")
+                name = safe_relpath(str(ref.get("name") or "input")).name
+                dst = inputs / sha[:12] / name
+                dst.parent.mkdir(exist_ok=True)
+                if not dst.exists():
+                    try:
+                        os.link(self.blob(sha), dst)
+                    except OSError:
+                        shutil.copy2(self.blob(sha), dst)
+                os.utime(self.blob(sha))  # recently used blobs are evicted last
+                return dst
+
+            req = decode_value(msg.get("req"), path_for, self.type_prefixes)
+            raw_params = msg.get("params")
+            params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
+            self._check_params(eid, eng, params)
+            from .compute import thread_count  # noqa: PLC0415
+            from .engines.matte import MatteLowBatchReq, MatteLowBatchRes, MatteLowReq  # noqa: PLC0415
+
+            split = isinstance(req, (MatteLowReq, MatteLowBatchReq))
+            ctx = EngineCtx(
+                backend=backend,
+                scratch=out,
+                params=params,
+                log=lambda s: emit({"log": str(s)[:500]}),
+                threads=thread_count(),
+                infer_lock=self.gpu if split else None,
+                cancelled=control.event.is_set,
+            )
+            with self.inflight, self.keep_awake():
+                control.check()
+                gate = contextlib.nullcontext() if split else self.gpu
+                with gate:
+                    reason = self.busy_check()  # again after this request has reached its bounded execution slot
+                    if reason:
+                        raise EngineError("unavailable", f"worker busy: {reason}")
+                    self.stats["runs"] += 1
+                    t0 = time.monotonic()
+                    try:
+                        with relay(emit):
+                            if isinstance(req, MatteLowBatchReq) and not getattr(eng, "remote_batch", False):
+                                results = []
+                                for i, item in enumerate(req.requests):
+                                    control.check()
+                                    sub = out / f"batch-{i}"
+                                    sub.mkdir()
+                                    subctx = EngineCtx(
+                                        backend,
+                                        sub,
+                                        params,
+                                        ctx.log,
+                                        threads=ctx.threads,
+                                        infer_lock=self.gpu,
+                                        cancelled=control.event.is_set,
+                                    )
+                                    results.append(eng.run(item, subctx))
+                                res = MatteLowBatchRes(results)
+                            else:
+                                res = eng.run(req, ctx)
+                    except EngineError:
+                        raise
+                    except MemoryError as e:
+                        raise EngineError("oom", f"{eid} ran out of memory on the worker") from e
+                    except Exception as e:  # noqa: BLE001 - reported to the client, which decides
+                        raise EngineError("failed", f"{eid} on the worker's {backend}: {type(e).__name__}: {e}") from e
+                    control.check()
+                    emit({"log": f"{eid} on {backend}: {time.monotonic() - t0:.2f} s"})
             wire = encode_value(res, {}, files_root=out)
+            shutil.rmtree(inputs, ignore_errors=True)
+            return {"ok": True, "job": control.jid, "res": wire}
         except BaseException:
             shutil.rmtree(job, ignore_errors=True)
             raise
-        shutil.rmtree(inputs, ignore_errors=True)
-        return {"ok": True, "job": jid, "res": wire}
+        finally:
+            self._finish_job(control)
 
     @staticmethod
     def _check_params(eid: str, eng: Any, params: dict) -> None:
@@ -411,12 +576,65 @@ class Worker:
             server.server_close()
 
 
+def _stream_run(worker: Worker, msg: dict, write: Callable[[dict], None]) -> None:
+    """Run one request and stream its objects; ``write`` raises ``OSError`` when the HTTP client disconnects."""
+    lines: queue.Queue[dict | None] = queue.Queue()
+    result: list[dict] = []
+    controls: list[JobControl] = []
+    from .utilization import CpuSampler, snapshot  # noqa: PLC0415
+
+    sampler = CpuSampler()
+    sampler_enabled = True
+
+    def utilization_sample() -> dict | None:
+        nonlocal sampler_enabled
+        if not sampler_enabled:
+            return None
+        try:
+            return snapshot(sampler)
+        except Exception as e:  # noqa: BLE001 - optional diagnostics never fail a worker job
+            sampler_enabled = False
+            _log(f"utilization sampling disabled ({type(e).__name__}: {e})")
+            return None
+
+    def work() -> None:
+        try:
+            result.append(worker.run(msg, lines.put, controls.append))
+        except EngineError as e:
+            result.append({"ok": False, "error": {"kind": e.kind, "message": e.message, "fix": e.fix}})
+        except Exception as e:  # noqa: BLE001
+            result.append({"ok": False, "error": {"kind": "failed", "message": f"{type(e).__name__}: {e}"}})
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=work, daemon=True).start()
+    try:
+        while True:
+            try:
+                item = lines.get(timeout=STREAM_HEARTBEAT_S)
+            except queue.Empty:
+                sample = utilization_sample()
+                item = {"utilization": sample or {}}
+            worker.last_request = time.monotonic()
+            if item is None:
+                break
+            write(item)
+        if (sample := utilization_sample()) is not None:
+            result[0]["utilization"] = sample
+        write(result[0])
+    except OSError:
+        _log("client went away during a run")
+        jid = controls[0].jid if controls else str(msg.get("job") or "")
+        if JOB_RE.match(jid):
+            worker.cancel_job(jid, "client disconnected")
+
+
 def make_server(worker: Worker, host: str, port: int) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         server_version = "rushes-worker"
 
-        def log_message(self, fmt: str, *args: Any) -> None:
-            _log(f"{self.client_address[0]} {fmt % args}")
+        def log_message(self, format: str, *args: Any) -> None:
+            _log(f"{self.client_address[0]} {format % args}")
 
         def _json(self, code: int, obj: dict) -> None:
             body = json.dumps(obj).encode()
@@ -506,13 +724,18 @@ def make_server(worker: Worker, host: str, port: int) -> ThreadingHTTPServer:
             path, _ = self._route()
             m = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})", path)
             if m:
-                worker.delete_job(m.group(1))
+                if not worker.cancel_job(m.group(1)):
+                    worker.delete_job(m.group(1))
             self._json(200, {"ok": True})
 
         def do_POST(self) -> None:  # noqa: N802
             if not self._gate():
                 return
             path, _ = self._route()
+            heartbeat = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})/heartbeat", path)
+            if heartbeat:
+                ok = worker.heartbeat_job(heartbeat.group(1))
+                return self._json(200 if ok else 404, {"ok": ok})
             if path != "/v1/run":
                 return self._json(404, {"ok": False, "error": {"kind": "bad_input", "message": "not found"}})
             try:
@@ -533,53 +756,14 @@ def make_server(worker: Worker, host: str, port: int) -> ThreadingHTTPServer:
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
-            lines: queue.Queue[dict | None] = queue.Queue()
-            result: list[dict] = []
-            from .utilization import CpuSampler, snapshot  # noqa: PLC0415
-
-            sampler = CpuSampler()
-            sampler_enabled = True
-
-            def utilization_sample() -> dict | None:
-                nonlocal sampler_enabled
-                if not sampler_enabled:
-                    return None
-                try:
-                    return snapshot(sampler)
-                except Exception as e:  # noqa: BLE001 - optional diagnostics never fail a worker job
-                    sampler_enabled = False
-                    _log(f"utilization sampling disabled ({type(e).__name__}: {e})")
-                    return None
-
-            def work() -> None:
-                try:
-                    result.append(worker.run(msg, lines.put))
-                except EngineError as e:
-                    result.append({"ok": False, "error": {"kind": e.kind, "message": e.message, "fix": e.fix}})
-                except Exception as e:  # noqa: BLE001
-                    result.append({"ok": False, "error": {"kind": "failed", "message": f"{type(e).__name__}: {e}"}})
-                finally:
-                    lines.put(None)
-
             worker.running += 1
             try:
-                threading.Thread(target=work, daemon=True).start()
-                while True:
-                    try:
-                        item = lines.get(timeout=HEARTBEAT_S)
-                    except queue.Empty:
-                        item = {"utilization": utilization_sample() or {}}
-                    worker.last_request = time.monotonic()
-                    if item is None:
-                        break
+
+                def write(item: dict) -> None:
                     self.wfile.write((json.dumps(item) + "\n").encode())
                     self.wfile.flush()
-                if (sample := utilization_sample()) is not None:
-                    result[0]["utilization"] = sample
-                self.wfile.write((json.dumps(result[0]) + "\n").encode())
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                _log("client went away during a run")
+
+                _stream_run(worker, msg, write)
             finally:
                 worker.running -= 1
 
@@ -619,6 +803,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     s.add_argument("--busy-cmd", default=None, help="command run before each job; non-zero exit = busy, refuse")
     s.add_argument("--idle-exit", type=float, default=0.0, help="exit after this many idle seconds (0 = never)")
     s.add_argument("--max-blob-gb", type=float, default=20.0, help="input files kept for reuse, oldest evicted first")
+    s.add_argument("--max-inflight", type=int, default=2, help="bounded concurrent requests (minimum and default 2)")
     a = ap.parse_args(argv)
     from .range_cache import user_cache_dir  # noqa: PLC0415
 
@@ -631,6 +816,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         idle_exit_s=a.idle_exit,
         max_blob_gb=a.max_blob_gb,
         allow_ips=a.allow_ip,
+        max_inflight=a.max_inflight,
     )
     preload_gpu_runtime()
     srv = make_server(worker, a.host, a.port)

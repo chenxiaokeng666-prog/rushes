@@ -102,6 +102,36 @@ if "remotetest/auto" not in PORT.engines():
 
 AUTO = PORT.engines()["remotetest/auto"]
 
+WAIT_STARTED = threading.Event()
+if "remotetest/wait-cancel" not in PORT.engines():
+
+    @PORT.engine("remotetest/wait-cancel", licence="MIT", backends=("cuda",), params={}, version="1")
+    def wait_cancel_engine(req: FakeReq, ctx: EngineCtx):  # noqa: ANN202
+        WAIT_STARTED.set()
+        while not ctx.cancelled():
+            time.sleep(0.01)
+        raise EngineError("failed", "cancelled")
+
+
+INFLIGHT_BARRIER: threading.Barrier | None = None
+INFER_SPANS: list[tuple[float, float]] = []
+if "remotetest/split-inflight" not in PORT.engines():
+
+    @PORT.engine("remotetest/split-inflight", licence="MIT", backends=("cuda",), params={}, version="1")
+    def split_inflight_engine(req, ctx):  # noqa: ANN001,ANN202
+        from rushes.engines.matte import MatteLowRes
+
+        assert INFLIGHT_BARRIER is not None and ctx.infer_lock is not None
+        INFLIGHT_BARRIER.wait(1)  # both requests decoded and entered the engine before either takes the model gate
+        with ctx.infer_lock:
+            start = time.monotonic()
+            time.sleep(0.04)
+            end = time.monotonic()
+            INFER_SPANS.append((start, end))
+        out = ctx.scratch / "alpha.mkv"
+        out.write_bytes(b"alpha")
+        return MatteLowRes(out, 1)
+
 
 # ---------------------------------------------------------------------------------------------- fixtures
 class Running:
@@ -319,6 +349,23 @@ def test_engine_not_offered_or_version_mismatch_fails_probe(worker_factory):
     changed = dataclasses.replace(ENGINE.manifest, version="2")
     other = type("E", (), {"manifest": changed, "probe": lambda self, b: True, "run": lambda self, r, c: None})()
     assert rm.RemoteEngine(other, rm.Client(cfg(w2.url))).probe("remote:cuda") is False
+
+
+def test_version_mismatch_preflight_names_the_worker_update(monkeypatch):
+    logs = []
+    monkeypatch.setattr(rm, "log", logs.append)
+
+    class MismatchClient(rm.Client):
+        def health(self, max_age=30.0, *, wait_s=0):
+            return {
+                "rushes_worker": rm.PROTOCOL,
+                "engines": {ENGINE.manifest.id: {"version": "1", "backends": ["cuda"]}},
+            }
+
+    changed = dataclasses.replace(ENGINE.manifest, version="client-new")
+    other = type("E", (), {"manifest": changed, "probe": lambda self, b: True, "run": lambda self, r, c: None})()
+    assert rm.all_remote_backends(other, MismatchClient(cfg("http://worker.invalid"))) == ()
+    assert logs == ["remote: worker remotetest/copy version 1, client client-new: update the worker"]
 
 
 def test_cpu_only_worker_offers_no_remote_backend(worker_factory):
@@ -622,6 +669,33 @@ def test_unreachable_worker_is_probed_and_woken_once(ctx_factory, monkeypatch, t
 def test_health_reports_device_memory(worker_factory):
     w = worker_factory(device_memory=lambda b: 16.0 if b == "cuda" else None)
     assert w.worker.health()["device_memory_gb"] == {"cuda": 16.0}
+
+
+def test_health_advertises_the_effective_remote_matte_batch(tmp_path, monkeypatch):
+    from rushes.engines import builtin_ports
+    from rushes.engines.matte import MATTE_FRAME_BUDGET
+
+    builtin_ports()
+    birefnet = PORTS["matte"].engines()["matte/birefnet"]
+    monkeypatch.setattr(birefnet, "probe", lambda backend: backend == "cuda")
+    monkeypatch.setenv("RUSHES_MATTE_BATCH", "6")
+    worker = Worker(
+        token=TOKEN,
+        root=tmp_path / "worker",
+        engines=["matte/birefnet"],
+        device_memory=lambda backend: 32.0,
+    )
+    info = worker.health()["engines"]["matte/birefnet"]
+    assert info["cache_material"] == {"cuda": {"inference_batch_limit": 6, "frame_budget": MATTE_FRAME_BUDGET}}
+    monkeypatch.delenv("RUSHES_MATTE_BATCH")
+    automatic = Worker(
+        token=TOKEN,
+        root=tmp_path / "automatic",
+        engines=["matte/birefnet"],
+        device_memory=lambda backend: 32.0,
+    )
+    auto_info = automatic.health()["engines"]["matte/birefnet"]
+    assert auto_info["cache_material"] == {"cuda": {"inference_batch_limit": 8, "frame_budget": MATTE_FRAME_BUDGET}}
 
 
 @pytest.mark.parametrize(("gb", "model"), [(16.0, "big"), (8.0, "small"), (None, "small")])
@@ -997,7 +1071,7 @@ def clip(tmp_path) -> Path:
 
 
 def test_matte_split_sends_a_proxy_and_matches_the_local_run(worker_factory, clip, tmp_path):
-    """Protocol 2: the worker gets the model-sized proxy of the range (never the rush) and returns the low-resolution
+    """Protocol 3: the worker gets the model-sized proxy of the range (never the rush) and returns the low-resolution
     alpha; the client's lift gives exactly the alpha of a local run on the same model."""
     import numpy as np
 
@@ -1024,18 +1098,500 @@ def test_matte_split_sends_a_proxy_and_matches_the_local_run(worker_factory, cli
     assert any(s.startswith("remote: timings for 18 frames") and "infer" in s for s in logs), logs  # the worker's
 
 
-def test_a_protocol_1_worker_is_refused_with_a_clear_error(worker_factory, monkeypatch):
-    import rushes.worker as wk
+def test_a_protocol_2_worker_is_refused_with_update_instructions():
+    class Reply:
+        def __enter__(self):
+            return self
 
-    w = worker_factory()
-    monkeypatch.setattr(wk, "PROTOCOL", 1)
+        def __exit__(self, *args):
+            return None
+
+        @staticmethod
+        def read():
+            return json.dumps({"rushes_worker": 2}).encode()
+
+    client = rm.Client(cfg("http://worker.invalid"))
+    client._req = lambda *args, **kwargs: Reply()
     with pytest.raises(EngineError) as e:
-        rm.Client(cfg(w.url)).health()
-    assert e.value.kind == "protocol" and "protocol 1, not 2" in e.value.message
+        client.health()
+    assert e.value.kind == "protocol"
+    assert e.value.message == (
+        "remote worker speaks protocol 2; this Rushes needs protocol 3: "
+        "update the worker (pip install -U rushes on the worker machine)"
+    )
 
 
-def test_a_protocol_1_client_is_refused_by_the_worker(worker_factory):
-    w = worker_factory()
+def test_a_protocol_2_client_is_refused_by_the_worker(tmp_path):
+    worker = Worker(token=TOKEN, root=tmp_path / "worker", engines=["remotetest/copy"])
     with pytest.raises(EngineError) as e:
-        w.worker.run({"rushes_worker": 1, "engine": "remotetest/copy"}, lambda d: None)
-    assert e.value.kind == "protocol" and "is not 2" in e.value.message
+        worker.run({"rushes_worker": 2, "engine": "remotetest/copy"}, lambda d: None)
+    assert e.value.kind == "protocol" and e.value.message == (
+        "client speaks protocol 2; this worker needs protocol 3: update Rushes on the client machine"
+    )
+
+
+@pytest.mark.parametrize(("missing", "message"), [("job", "bad client job id"), ("lease_s", "bad job lease")])
+def test_protocol_3_worker_requires_job_and_lease(tmp_path, missing, message):
+    worker = Worker(token=TOKEN, root=tmp_path / "worker", engines=["remotetest/copy"])
+    msg = {
+        "rushes_worker": rm.PROTOCOL,
+        "rushes_worker_minor": rm.PROTOCOL_MINOR,
+        "job": "a" * 32,
+        "lease_s": 20.0,
+    }
+    msg.pop(missing)
+    with pytest.raises(EngineError) as error:
+        worker.run(msg, lambda d: None)
+    assert error.value.kind == "protocol" and error.value.message == message
+
+
+def test_tiny_matte_requests_share_one_ordered_remote_job(tmp_path):
+    from types import SimpleNamespace
+
+    from rushes.engines import matte as mt
+
+    class TinyClient:
+        cfg = SimpleNamespace()
+
+    remote = rm.RemoteEngine(ENGINE, TinyClient())
+    calls = []
+
+    def send(req, ctx, wait_s, timings):
+        calls.append(req)
+        if isinstance(req, mt.MatteLowBatchReq):
+            results = []
+            for i, item in enumerate(req.requests):
+                out = ctx.scratch / f"wire-{i}.mkv"
+                out.write_bytes(bytes([int(item.proxy.parent.name) + 1]))
+                results.append(mt.MatteLowRes(out, 1))
+            return mt.MatteLowBatchRes(results)
+        raise AssertionError("the two tiny requests were not batched")
+
+    remote._send_one = send
+    barrier = threading.Barrier(2)
+    results = [None, None]
+
+    def one(i):
+        scratch = tmp_path / str(i)
+        scratch.mkdir()
+        proxy = scratch / "proxy.mkv"
+        proxy.write_bytes(b"proxy")
+        barrier.wait()
+        req = mt.MatteLowReq(proxy, 32, 18, 30.0)
+        timing = SimpleNamespace(frames=1)
+        results[i] = remote._send(req, EngineCtx("remote:cuda", scratch, {}, lambda s: None), 0, timing)
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(calls) == 1 and isinstance(calls[0], mt.MatteLowBatchReq)
+    assert [result.alpha.read_bytes() for result in results] == [b"\x01", b"\x02"]
+
+
+def test_worker_accepts_two_split_requests_while_serializing_model_calls(tmp_path):
+    from rushes.engines.matte import MatteLowReq
+
+    global INFLIGHT_BARRIER  # noqa: PLW0603
+    INFLIGHT_BARRIER = threading.Barrier(2)
+    INFER_SPANS.clear()
+    proxy = tmp_path / "proxy.mkv"
+    proxy.write_bytes(b"proxy")
+    blobs = {}
+    wire = rm.encode_value(MatteLowReq(proxy, 2, 2, 30.0), blobs)
+    w = Worker(token=TOKEN, root=tmp_path / "worker", engines=["remotetest/split-inflight"])
+    sha = rm.sha256_file(proxy)
+    w.put_chunk(sha, 0, proxy.read_bytes(), True)
+    errors = []
+
+    def run(i):
+        msg = {
+            "rushes_worker": rm.PROTOCOL,
+            "rushes_worker_minor": rm.PROTOCOL_MINOR,
+            "job": str(i) * 32,
+            "lease_s": 20.0,
+            "engine": "remotetest/split-inflight",
+            "version": "1",
+            "backend": "cuda",
+            "params": {},
+            "req": wire,
+        }
+        try:
+            w.run(msg, lambda item: None)
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in (3, 4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(2)
+    assert not errors and all(not thread.is_alive() for thread in threads)
+    assert len(INFER_SPANS) == 2 and INFER_SPANS[1][0] >= INFER_SPANS[0][1]
+
+
+def test_worker_jobs_abort_on_lease_expiry_and_explicit_cancel(tmp_path):
+    w = Worker(token=TOKEN, root=tmp_path / "worker", engines=["remotetest/wait-cancel"], type_prefixes=("rushes.",))
+
+    def started(jid: str):
+        WAIT_STARTED.clear()
+        errors = []
+        msg = {
+            "rushes_worker": rm.PROTOCOL,
+            "rushes_worker_minor": rm.PROTOCOL_MINOR,
+            "job": jid,
+            "lease_s": 20.0,
+            "engine": "remotetest/wait-cancel",
+            "version": "1",
+            "backend": "cuda",
+            "params": {},
+            "req": rm.encode_value(FakeReq(1), {}),
+        }
+
+        def run():
+            try:
+                w.run(msg, lambda item: None)
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        assert WAIT_STARTED.wait(1)
+        return thread, errors
+
+    first_thread, first_errors = started("1" * 32)
+    with w.active_lock:
+        first = w.active["1" * 32]
+    with first.lock:
+        first.deadline = time.monotonic() - 1
+    first_thread.join(1)
+    assert not first_thread.is_alive() and first.reason == "lease expired" and "cancelled" in str(first_errors[0])
+    assert not w.gpu.locked() and not w.active
+
+    second_thread, second_errors = started("2" * 32)
+    assert w.cancel_job("2" * 32)
+    second_thread.join(1)
+    assert not second_thread.is_alive() and "cancelled" in str(second_errors[0])
+    assert not w.gpu.locked() and not w.active
+
+
+def test_stream_disconnect_cancels_its_client_job(tmp_path, monkeypatch):
+    import rushes.worker as worker_module
+
+    monkeypatch.setattr(worker_module, "STREAM_HEARTBEAT_S", 0.02)
+    WAIT_STARTED.clear()
+    w = Worker(
+        token=TOKEN,
+        root=tmp_path / "worker",
+        engines=["remotetest/wait-cancel"],
+        type_prefixes=("rushes.",),
+    )
+    msg = {
+        "rushes_worker": rm.PROTOCOL,
+        "rushes_worker_minor": rm.PROTOCOL_MINOR,
+        "job": "3" * 32,
+        "lease_s": 20.0,
+        "engine": "remotetest/wait-cancel",
+        "version": "1",
+        "backend": "cuda",
+        "params": {},
+        "req": rm.encode_value(FakeReq(1), {}),
+    }
+    cancelled = []
+    real_cancel = w.cancel_job
+
+    def cancel(jid, reason="client request"):
+        cancelled.append((jid, reason))
+        return real_cancel(jid, reason)
+
+    w.cancel_job = cancel  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    worker_module._stream_run(w, msg, lambda item: (_ for _ in ()).throw(OSError("gone")))
+    deadline = time.monotonic() + 1
+    while w.active and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not w.active and time.monotonic() - t0 < 1
+    assert len(cancelled) == 1 and cancelled[0][1] == "client disconnected"
+
+
+def test_cancel_during_upload_starts_no_later_run_and_deletes_every_registered_job(tmp_path):
+    """A peer failure while another piece uploads closes both the pre-POST and register-after-cancel races."""
+
+    class Reply:
+        def __init__(self, lines=()):
+            self.lines = lines
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def __iter__(self):
+            return iter(self.lines)
+
+        def read(self):
+            return b""
+
+    class RecordingClient(rm.Client):
+        def __init__(self):
+            super().__init__(rm.RemoteConfig("http://worker.invalid", lease_s=20, heartbeat_s=100))
+            self.run_entered = threading.Event()
+            self.upload_entered = threading.Event()
+            self.release_upload = threading.Event()
+            self.runs: list[str] = []
+            self.deletes: list[str] = []
+
+        def health(self, max_age=30.0, *, wait_s=0):
+            return {
+                "rushes_worker": rm.PROTOCOL,
+                "rushes_worker_minor": rm.PROTOCOL_MINOR,
+                "engines": {ENGINE.manifest.id: {"version": ENGINE.manifest.version, "backends": ["cuda"]}},
+            }
+
+        def has_blob(self, sha):
+            return False
+
+        def put_blob(self, sha, path):
+            if path.name == "later.bin":
+                self.upload_entered.set()
+                assert self.release_upload.wait(2)
+
+        def _req(self, method, path, body=None, **kwargs):
+            if method == "POST" and path == "/v1/run":
+                job = json.loads(body)["job"]
+                self.runs.append(job)
+                self.run_entered.set()
+                assert self.upload_entered.wait(2)
+                line = json.dumps({"ok": False, "error": {"kind": "failed", "message": "first piece failed"}})
+                return Reply([(line + "\n").encode()])
+            if method == "DELETE":
+                self.deletes.append(path.rsplit("/", 1)[-1])
+                return Reply()
+            raise AssertionError((method, path))
+
+    first = tmp_path / "first.bin"
+    later = tmp_path / "later.bin"
+    first.write_bytes(b"first")
+    later.write_bytes(b"later")
+    client = RecordingClient()
+    remote = rm.RemoteEngine(ENGINE, client)
+    errors = []
+
+    def run(src: Path, name: str, cancel_on_error: bool = False):
+        scratch = tmp_path / name
+        scratch.mkdir()
+        try:
+            remote.run(CopyReq(src, 1), EngineCtx("remote:cuda", scratch, {"suffix": ""}, lambda s: None))
+        except BaseException as error:
+            errors.append(error)
+            if cancel_on_error:
+                remote.cancel_all()
+
+    a = threading.Thread(target=run, args=(first, "a", True))
+    b = threading.Thread(target=run, args=(later, "b"))
+    a.start()
+    assert client.run_entered.wait(1)
+    b.start()
+    assert client.upload_entered.wait(1) and remote._cancelled.wait(1)
+    client.release_upload.set()
+    a.join(2)
+    b.join(2)
+    assert not a.is_alive() and not b.is_alive() and len(client.runs) == 1 and len(errors) == 2
+    assert client.runs[0] in client.deletes
+
+    late_job = "f" * 32
+    with pytest.raises(EngineError, match="cancelled before it started"):
+        client.run({"job": late_job, "lease_s": 20}, lambda s: None, cancelled=remote._cancelled)
+    assert len(client.runs) == 1 and late_job in client.deletes
+
+
+def test_cancel_all_is_wrapper_owned_when_two_wrappers_share_a_client():
+    class Reply:
+        def __init__(self, lines=(), *, job="", release=None):
+            self.lines, self.job, self.release = lines, job, release
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def __iter__(self):
+            if self.release is None:
+                return iter(self.lines)
+
+            def stream():
+                assert self.release.wait(2)
+                line = {"ok": False, "error": {"kind": "failed", "message": "cancelled"}}
+                yield (json.dumps(line) + "\n").encode()
+
+            return stream()
+
+        def read(self):
+            return b""
+
+    class StreamingClient(rm.Client):
+        def __init__(self):
+            super().__init__(rm.RemoteConfig("http://worker.invalid", heartbeat_s=100))
+            self.posted: dict[str, threading.Event] = {}
+            self.release: dict[str, threading.Event] = {}
+            self.deletes: list[str] = []
+
+        def _req(self, method, path, body=None, **kwargs):
+            if method == "POST" and path == "/v1/run":
+                job = json.loads(body)["job"]
+                self.posted.setdefault(job, threading.Event()).set()
+                return Reply(job=job, release=self.release.setdefault(job, threading.Event()))
+            if method == "DELETE":
+                job = path.rsplit("/", 1)[-1]
+                self.deletes.append(job)
+                self.release.setdefault(job, threading.Event()).set()
+                return Reply()
+            if method == "POST" and path.endswith("/heartbeat"):
+                return Reply()
+            raise AssertionError((method, path))
+
+    client = StreamingClient()
+    first, second = rm.RemoteEngine(ENGINE, client), rm.RemoteEngine(ENGINE, client)
+    jobs = {first: "a" * 32, second: "b" * 32}
+    errors = []
+
+    def run(wrapper):
+        try:
+            client.run(
+                {"job": jobs[wrapper], "lease_s": 20},
+                lambda line: None,
+                cancelled=wrapper._cancelled,
+            )
+        except EngineError as e:
+            errors.append(e)
+
+    threads = {wrapper: threading.Thread(target=run, args=(wrapper,)) for wrapper in jobs}
+    for wrapper, thread in threads.items():
+        thread.start()
+        deadline = time.monotonic() + 1
+        while jobs[wrapper] not in client.posted and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert client.posted[jobs[wrapper]].wait(1)
+    first.cancel_all()
+    threads[first].join(1)
+    assert not threads[first].is_alive() and threads[second].is_alive()
+    assert "a" * 32 in client.deletes and "b" * 32 not in client.deletes
+    second.cancel_all()
+    threads[second].join(1)
+    assert not threads[second].is_alive() and len(errors) == 2
+
+
+def test_cancel_all_stops_heartbeats_and_retries_a_failed_delete_once(monkeypatch):
+    class Reply:
+        def __init__(self, release=None):
+            self.release = release
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def __iter__(self):
+            assert self.release is not None and self.release.wait(2)
+            line = {"ok": False, "error": {"kind": "failed", "message": "stopped"}}
+            return iter([(json.dumps(line) + "\n").encode()])
+
+        def read(self):
+            return b""
+
+    class FailingDeleteClient(rm.Client):
+        def __init__(self):
+            super().__init__(rm.RemoteConfig("http://worker.invalid", heartbeat_s=0.01))
+            self.release = threading.Event()
+            self.heartbeat = threading.Event()
+            self.heartbeats = 0
+            self.deletes = 0
+
+        def _req(self, method, path, body=None, **kwargs):
+            if method == "POST" and path == "/v1/run":
+                return Reply(self.release)
+            if method == "POST" and path.endswith("/heartbeat"):
+                self.heartbeats += 1
+                self.heartbeat.set()
+                return Reply()
+            if method == "DELETE":
+                self.deletes += 1
+                raise EngineError("unavailable", "temporary delete failure")
+            raise AssertionError((method, path))
+
+    logs = []
+    monkeypatch.setattr(rm, "log", logs.append)
+    client = FailingDeleteClient()
+    wrapper = rm.RemoteEngine(ENGINE, client)
+
+    def run():
+        with pytest.raises(EngineError, match="stopped"):
+            client.run(
+                {"job": "c" * 32, "lease_s": 20},
+                lambda line: None,
+                cancelled=wrapper._cancelled,
+            )
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert client.heartbeat.wait(1)
+    wrapper.cancel_all()
+    assert client.deletes == 2 and any("retrying once" in line for line in logs)
+    stopped_at = client.heartbeats
+    time.sleep(0.25)
+    assert client.heartbeats == stopped_at
+    client.release.set()
+    thread.join(1)
+    assert not thread.is_alive()
+
+
+@pytest.mark.skipif(not hasattr(__import__("signal"), "SIGTERM"), reason="SIGTERM is unavailable")
+def test_sigterm_sends_cancel_for_an_inflight_job(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    marker = tmp_path / "cancelled"
+    code = r"""
+import json, signal, sys, time
+from pathlib import Path
+from rushes.engines.remote import Client, RemoteConfig
+
+marker = Path(sys.argv[1])
+job = "a" * 32
+
+class Reply:
+    def __enter__(self): return self
+    def __exit__(self, *args): return None
+    def read(self): return b""
+    def __iter__(self):
+        print("ready", flush=True)
+        while True:
+            time.sleep(1)
+            yield (json.dumps({"log": "working"}) + "\n").encode()
+
+client = Client(RemoteConfig("http://worker.invalid", lease_s=20, heartbeat_s=100))
+def request(method, path, *args, **kwargs):
+    if method == "DELETE":
+        marker.write_text(path)
+        return Reply()
+    return Reply()
+client._req = request
+signal.signal(signal.SIGTERM, lambda *args: (_ for _ in ()).throw(KeyboardInterrupt()))
+try:
+    client.run({"job": job, "lease_s": 20}, lambda line: None)
+except KeyboardInterrupt:
+    pass
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).parents[1] / "src")
+    child = subprocess.Popen([sys.executable, "-c", code, str(marker)], stdout=subprocess.PIPE, text=True, env=env)
+    assert child.stdout is not None and child.stdout.readline().strip() == "ready"
+    child.send_signal(signal.SIGTERM)
+    assert child.wait(timeout=10) == 0
+    assert marker.read_text() == "/v1/jobs/" + "a" * 32

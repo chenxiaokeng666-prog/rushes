@@ -15,7 +15,7 @@ on the 16-bit grid), lift it onto the full-resolution luma (`rushes.picture.alph
 time (``temporal_filter``, strength ``params.temporal``), feather 0.8 px at 1920 px wide (scaled to the width) and
 encode. The stages overlap on a thread pool and the post-processing runs in tiles that skip provably constant regions
 (`rushes.picture.alpha.MattePost`, the same result as the three whole-frame functions within one 16-bit level); per
-piece a ``timings`` log line gives the seconds per stage. On a remote worker (protocol 2) the work splits:
+piece a ``timings`` log line gives the seconds per stage. On a remote worker (protocol 3) the work splits:
 `run_matte_remote` sends a lossless proxy of the model's input frames, the worker's `run_matte_low` returns the
 low-resolution alpha, and the client lifts it.
 Engines: ``matte/birefnet`` (``matte_birefnet``) and ``matte/mediapipe`` (``matte_mediapipe``), registered in that
@@ -24,8 +24,11 @@ Engines: ``matte/birefnet`` (``matte_birefnet``) and ``matte/mediapipe`` (``matt
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import itertools
-from collections.abc import Callable, Iterable, Iterator
+import os
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 from typing import ClassVar
@@ -423,6 +426,7 @@ class Model:
     pre: Callable[[np.ndarray], object] = lambda x: x
     post: Callable[[object], np.ndarray] = lambda y: y  # type: ignore[assignment,return-value]
     parallel: int = 1  # ``run`` may be called from this many threads at once (CPU models with one instance each)
+    batch: Callable[[list[object]], list[object]] | None = None  # one model call for an ordered frame batch
 
 
 def _model(infer: Infer | Model) -> Model:
@@ -443,20 +447,37 @@ def prep(rgb: np.ndarray, size: tuple[int, int] | None) -> np.ndarray:
 
 @dataclass(frozen=True)
 class MatteLowReq:
-    """The remote half of a matte (protocol 2): ``proxy`` is an FFV1 RGB file of the frames the model is given (made by
+    """The remote half of a matte (protocol 3): ``proxy`` is an FFV1 RGB file of the frames the model is given (made by
     the client with `prep`, lossless), in order; the worker infers each and returns the low-resolution alpha
-    (``width`` x ``height``, quantised to 16 bits). The client lifts it onto its own full-resolution frames."""
+    (``width`` x ``height``, quantised to 16 bits). ``batch`` is the effective inference width the client fingerprinted
+    from worker settings and this geometry (0 is the backward-compatible worker default). The client lifts the result
+    onto its own full-resolution frames."""
 
     proxy: Path
     width: int
     height: int
     fps: float
+    batch: int = 0  # protocol 3: effective width fixed by the client; 0 uses the worker default
 
 
 @dataclass(frozen=True)
 class MatteLowRes:
     alpha: Path
     frames: int
+
+
+@dataclass(frozen=True)
+class MatteLowBatchReq:
+    """Protocol 3: several tiny proxy pieces carried by one worker job, in client order."""
+
+    requests: list[MatteLowReq]
+
+
+@dataclass(frozen=True)
+class MatteLowBatchRes:
+    """The per-piece low mattes from a `MatteLowBatchReq`, in the same order."""
+
+    results: list[MatteLowRes]
 
 
 class Timings:
@@ -472,6 +493,7 @@ class Timings:
         self.c: dict[str, float] = {}  # CPU seconds of the threads that ran a stage (load-independent; not ffmpeg's)
         self.bytes: dict[str, int] = {}
         self.note = ""
+        self.frames: int | None = None  # local-only hint for protocol-3 tiny-piece batching
         self._lock = threading.Lock()
 
     def add(self, k: str, dt: float, cpu: float | None = None) -> None:
@@ -510,6 +532,7 @@ class Timings:
 
 MATTE_FRAME_BUDGET = 384 * 2**20  # default bytes of frames all of a matte's queues may hold together
 MIN_FRAMES = 9  # the smallest pipeline: one frame in each queue, the decoder's and the post-processing's own
+_FRAME_BUDGET: contextvars.ContextVar[int | None] = contextvars.ContextVar("rushes_matte_frame_budget", default=None)
 
 
 def matte_budget() -> int:
@@ -520,7 +543,19 @@ def matte_budget() -> int:
         mb = float(os.environ.get("RUSHES_MATTE_BUDGET_MB") or 0)
     except ValueError:
         mb = 0.0
-    return int(mb * 2**20) if mb > 0 else MATTE_FRAME_BUDGET
+    budget = int(mb * 2**20) if mb > 0 else MATTE_FRAME_BUDGET
+    limit = _FRAME_BUDGET.get()
+    return min(budget, limit) if limit is not None else budget
+
+
+@contextlib.contextmanager
+def frame_budget(limit: int) -> Iterator[None]:
+    """Limit `matte_budget` in this piece task so concurrent client pipelines share one aggregate byte budget."""
+    token = _FRAME_BUDGET.set(max(1, int(limit)))
+    try:
+        yield
+    finally:
+        _FRAME_BUDGET.reset(token)
 
 
 @dataclass(frozen=True)
@@ -911,6 +946,26 @@ def _low_bytes(side: int, lo_px: int) -> LowBytes:
     return LowBytes(rgb=3 * sq, pre=12 * sq, lift=4 * sq + 6 * lo_px, out=2 * lo_px)
 
 
+def _low_depths(b: LowBytes, nthreads: int, budget: int) -> tuple[int, int, int, int]:
+    """Queue depths for an already validated byte budget."""
+    fixed = b.rgb + b.pre + b.lift + b.out
+
+    def used(d: int, a: int, li: int, o: int) -> int:
+        return fixed + d * b.rgb + a * b.pre + li * b.lift + o * b.out
+
+    q = [1, 1, 1, 1]
+    if used(*q) > budget:
+        return q[0], q[1], q[2], q[3]
+    grown = True
+    while grown:
+        grown = False
+        for i, top in ((1, nthreads + 2), (2, nthreads + 2), (0, 2), (3, 2)):
+            if q[i] < top and used(*[v + (k == i) for k, v in enumerate(q)]) <= budget:
+                q[i] += 1
+                grown = True
+    return q[0], q[1], q[2], q[3]
+
+
 def _low_plan(b: LowBytes, nthreads: int) -> tuple[int, int, int, int]:
     """(decode, ahead, lift, out) queue depths of the worker's half within `matte_budget`, counted in bytes (frames
     of different stages differ in size): one each first, then the model's look-ahead and the lift's up to the
@@ -934,14 +989,7 @@ def _low_plan(b: LowBytes, nthreads: int) -> tuple[int, int, int, int]:
                 fix="free memory, or set RUSHES_MATTE_BUDGET_MB higher on the worker",
             )
         return 1, 1, 1, 1
-    grown = True
-    while grown:
-        grown = False
-        for i, top in ((1, nthreads + 2), (2, nthreads + 2), (0, 2), (3, 2)):
-            if q[i] < top and used(*[v + (k == i) for k, v in enumerate(q)]) <= budget:
-                q[i] += 1
-                grown = True
-    return q[0], q[1], q[2], q[3]
+    return _low_depths(b, nthreads, budget)
 
 
 def _check_low(req: MatteLowReq, in_size: tuple[int, int] | None) -> tuple[int, int]:
@@ -968,34 +1016,93 @@ def _check_low(req: MatteLowReq, in_size: tuple[int, int] | None) -> tuple[int, 
     return w, h
 
 
-def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_size: tuple[int, int] | None = None) -> MatteLowRes:
-    """The worker's half (protocol 2): infer every proxy frame and write the 16-bit low-resolution alpha. The model's
-    CPU steps run on a pool and the proxy decodes ahead, so the GPU never waits for the CPU. ``in_size``: the model's
-    input size, which the proxy must have (`_check_low`)."""
+def matte_batch_for_backend(backend: str, env: Mapping[str, str] = os.environ) -> int:
+    """Frames per inference call on ``backend``: the environment override or a conservative VRAM default."""
+    raw = (env.get("RUSHES_MATTE_BATCH") or "").strip()
+    if raw:
+        try:
+            return max(1, min(32, int(raw)))
+        except ValueError:
+            return 1
+    if backend == "cpu":
+        return 1
+    from ..hardware import gpu_vram_gb  # noqa: PLC0415
+
+    memory = gpu_vram_gb(backend)
+    return 8 if memory is not None and memory >= 24 else 4
+
+
+def matte_effective_batch(
+    side: int,
+    lo_pixels: int,
+    backend: str,
+    *,
+    budget: int | None = None,
+    limit: int | None = None,
+) -> int:
+    """The inference width fixed before a request runs, from geometry, byte budget and the configured limit."""
+    cap = matte_batch_for_backend(backend) if limit is None else max(1, min(32, int(limit)))
+    memory = matte_budget() if budget is None else max(1, int(budget))
+    # The fixed ten-frame prepare/lift ceiling (8 + 2) makes this independent of the worker thread count. The queue
+    # planner and ONNX caller therefore cannot silently change the numerical batch shape after fingerprinting.
+    n_pre = _low_depths(_low_bytes(side, lo_pixels), 8, memory)[1]
+    return max(1, min(cap, n_pre))
+
+
+def matte_batch(ctx: EngineCtx) -> int:
+    """The configured inference batch limit for this engine context."""
+    return matte_batch_for_backend(ctx.backend)
+
+
+def _cancelled(ctx: EngineCtx) -> None:
+    if ctx.cancelled():
+        raise EngineError("failed", "remote matte job was cancelled or its lease expired")
+
+
+def _run_matte_low_many(
+    requests: list[MatteLowReq], ctx: EngineCtx, infer: Infer | Model, in_size: tuple[int, int] | None
+) -> list[MatteLowRes]:
+    """Run one ordered worker pipeline over one or more proxy pieces, then split its lossless low alpha by piece."""
     import time  # noqa: PLC0415
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+    from contextlib import nullcontext  # noqa: PLC0415
 
+    if not requests:
+        raise EngineError("bad_input", "a matte low batch must contain at least one request")
     t0 = time.perf_counter()
     t = Timings()
     model = _model(infer)
-    lo = _check_low(req, in_size)
+    geometries = [_check_low(req, in_size) for req in requests]
+    lo = geometries[0]
+    if any(g != lo or req.fps != requests[0].fps for g, req in zip(geometries, requests, strict=True)):
+        raise EngineError("bad_input", "every proxy in a matte low batch must have the same size and frame rate")
     side = in_size[0] if in_size else 0
     if not side:
-        vs = video_stream(probe(req.proxy))
+        vs = video_stream(probe(requests[0].proxy))
         side = max(int(vs["width"]), int(vs["height"])) if vs else 2
     from ..compute import split  # noqa: PLC0415
 
     nthreads, decode_threads, encode_threads = split((3, 1, 1), total=threads(ctx.threads))
     n_dec, n_pre, n_lift, n_out = _low_plan(_low_bytes(side, lo[0] * lo[1]), nthreads)  # queues counted in bytes
+    effective = matte_effective_batch(side, lo[0] * lo[1], ctx.backend) if model.batch is not None else 1
+    requested = {int(req.batch) for req in requests}
+    if len(requested) != 1 or any(width < 0 or width > 32 for width in requested):
+        raise EngineError("bad_input", "every proxy in a matte low batch must have the same valid inference width")
+    batch = requested.pop() or effective
+    capacity = matte_effective_batch(side, lo[0] * lo[1], ctx.backend, limit=32)
+    if batch > capacity:
+        raise EngineError("bad_input", f"inference batch {batch} does not fit this worker's frame budget")
     lift = _lift(model, lo)
-    out = ctx.scratch / "alpha-lo.mkv"
+    combined = ctx.scratch / ("alpha-lo.mkv" if len(requests) == 1 else "alpha-lo-all.mkv")
+    counts = [0] * len(requests)
     with ThreadPoolExecutor(nthreads, thread_name_prefix="rushes-matte") as pool:
 
-        def pre(x: np.ndarray) -> object:
+        def pre(item: tuple[int, np.ndarray]) -> tuple[int, object]:
             s = time.perf_counter()
+            piece, x = item
             y = model.pre(x)
             t.add("resize", time.perf_counter() - s)
-            return y
+            return piece, y
 
         def lifted(y: object) -> np.ndarray:
             s = time.perf_counter()
@@ -1003,20 +1110,40 @@ def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_siz
             t.add("lift", time.perf_counter() - s)
             return a
 
-        def frames() -> Iterator[np.ndarray]:
-            for i, x in enumerate(read_rgb(req.proxy, decode_threads)):
-                if i >= MAX_LOW_FRAMES:
-                    raise EngineError("bad_input", f"proxy has more than {MAX_LOW_FRAMES} frames")
-                yield x
+        def frames() -> Iterator[tuple[int, np.ndarray]]:
+            for piece, req in enumerate(requests):
+                for i, x in enumerate(read_rgb(req.proxy, decode_threads)):
+                    _cancelled(ctx)
+                    if i >= MAX_LOW_FRAMES:
+                        raise EngineError("bad_input", f"proxy has more than {MAX_LOW_FRAMES} frames")
+                    counts[piece] += 1
+                    yield piece, x
 
         pres = omap(pool, pre, prefetch(_timed(frames(), t, "decode"), n_dec), n_pre)
 
         def ran() -> Iterator[object]:
-            for x in pres:
+            def inferred(xs: list[object]) -> Iterator[object]:
+                _cancelled(ctx)
                 s = time.perf_counter()
-                y = model.run(x)  # type: ignore[arg-type]
+                gate = ctx.infer_lock if ctx.infer_lock is not None else nullcontext()
+                with gate:
+                    _cancelled(ctx)
+                    ys = model.batch(xs) if model.batch is not None and len(xs) > 1 else [model.run(x) for x in xs]
                 t.add("infer", time.perf_counter() - s)
-                yield y
+                if len(ys) != len(xs):
+                    raise EngineError("failed", f"model returned {len(ys)} frames for an inference batch of {len(xs)}")
+                yield from ys
+
+            piece = -1
+            xs: list[object] = []
+            for next_piece, x in pres:
+                if xs and (next_piece != piece or len(xs) == batch):
+                    yield from inferred(xs)
+                    xs = []
+                piece = next_piece
+                xs.append(x)
+            if xs:
+                yield from inferred(xs)
 
         gen = prefetch(omap(pool, lifted, ran(), n_lift), n_out)
 
@@ -1027,15 +1154,43 @@ def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_siz
 
         report = reported()
         try:
-            n = write_alpha(out, report, lo, req.fps, raw=True, threads_=encode_threads)
+            n = write_alpha(combined, report, lo, requests[0].fps, raw=True, threads_=encode_threads)
             tick(n, force=True)
         finally:
             report.close()
             gen.close()
     if n == 0:
-        raise EngineError("bad_input", f"{Path(req.proxy).name} has no frames")
+        raise EngineError("bad_input", f"{Path(requests[0].proxy).name} has no frames")
+    for req, count in zip(requests, counts, strict=True):
+        if count == 0:
+            raise EngineError("bad_input", f"{Path(req.proxy).name} has no frames")
     ctx.log(t.line(n, time.perf_counter() - t0))
-    return MatteLowRes(alpha=out, frames=n)
+    if len(requests) == 1:
+        return [MatteLowRes(alpha=combined, frames=n)]
+    alphas = read_alpha(combined, raw=True, threads_=decode_threads)
+    results: list[MatteLowRes] = []
+    try:
+        for i, (req, count) in enumerate(zip(requests, counts, strict=True)):
+            _cancelled(ctx)
+            out = ctx.scratch / f"alpha-lo-{i}.mkv"
+            wrote = write_alpha(out, itertools.islice(alphas, count), lo, req.fps, raw=True, threads_=encode_threads)
+            results.append(MatteLowRes(alpha=out, frames=wrote))
+    finally:
+        alphas.close()
+        combined.unlink(missing_ok=True)
+    return results
+
+
+def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_size: tuple[int, int] | None = None) -> MatteLowRes:
+    """The worker's half (protocol 3): decode ahead and infer frames in configurable GPU batches."""
+    return _run_matte_low_many([req], ctx, infer, in_size)[0]
+
+
+def run_matte_low_batch(
+    req: MatteLowBatchReq, ctx: EngineCtx, infer: Infer | Model, in_size: tuple[int, int] | None = None
+) -> MatteLowBatchRes:
+    """Protocol 3 worker half for tiny pieces: one job and model pipeline, ordered results."""
+    return MatteLowBatchRes(_run_matte_low_many(list(req.requests), ctx, infer, in_size))
 
 
 Send = Callable[[MatteLowReq, Timings], MatteLowRes]
@@ -1081,8 +1236,10 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
     if n == 0:
         raise EngineError("bad_input", f"{Path(req.rush).name} has no frames in {req.f0}..{req.f1}")
     t.bytes["upload"] = proxy.stat().st_size
+    t.frames = n
     try:
-        res = send(MatteLowReq(proxy=proxy, width=lo[0], height=lo[1], fps=req.fps), t)
+        batch = int(ctx.cache_material.get("inference_batch") or 0)
+        res = send(MatteLowReq(proxy=proxy, width=lo[0], height=lo[1], fps=req.fps, batch=batch), t)
     finally:
         proxy.unlink(missing_ok=True)
     if res.frames != n:

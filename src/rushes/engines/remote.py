@@ -9,26 +9,28 @@ is gaming) or fails on its GPU, the run moves on to the local backends, CPU last
 The wire protocol mirrors the subprocess protocol (JSON lines, files for bulk data), over HTTP:
 
     GET    /v1/ping                         -> {"ok": true}                          (no token: a liveness check)
-    GET    /v1/health                       -> {"rushes_worker": 2, "version", "busy", "machine",
+    GET    /v1/health                       -> {"rushes_worker": 3, "rushes_worker_minor": 0, "version", "busy", "machine",
                                                 "engines": {id: {version, backends}}, "device_memory_gb": {backend: GB}}
     HEAD   /v1/blobs/<sha256>               -> 200 if the worker has the file, 404 if not
     PUT    /v1/blobs/<sha256>?offset=N[&final=1]  body = the next chunk; final checks the sha256
-    POST   /v1/run   {"rushes_worker": 2, "engine", "backend", "params", "req"}
+    POST   /v1/run   {"rushes_worker": 3, "rushes_worker_minor": 0, "job", "lease_s", ...}
            -> JSON lines: {"log": "..."} and {"frames": n} (frames done, throttled; older clients skip them) ...
               then {"ok": true, "job", "res"} or {"ok": false, "error": {kind, message}}
     GET    /v1/jobs/<job>/files/<relpath>   -> a result file
-    DELETE /v1/jobs/<job>
+    POST   /v1/jobs/<job>/heartbeat         -> renew its lease
+    DELETE /v1/jobs/<job>                   -> cancel a running job, or delete a collected result
 
 Every request but ping carries ``Authorization: Bearer <token>``. Inputs travel once: a file in the request is uploaded
 under its sha256 (in chunks, so proxies never hold a whole file) and reused by later ranges. Requests and results are
 dataclasses; ``Path`` fields become ``{"$blob": sha, "name"}`` going out and ``{"$file": relpath}`` coming back, and
 the client downloads result files into the engine's scratch folder, so the result looks exactly like a local one.
 
-Protocol 2: an engine may split its work (``remote_split``). ``matte/birefnet`` does: the client makes a lossless
+Protocol 3 includes client job ids, renewable leases/cancellation, tiny-matte batching and multiple in-flight matte
+requests. An engine may split its work (``remote_split``). ``matte/birefnet`` does: the client makes a lossless
 proxy of just the requested range (each frame as the model is given it: squashed to the model's S x S input) and
 sends a ``rushes.engines.matte:MatteLowReq``; the worker returns the 16-bit low-resolution alpha, and the client lifts
 it onto its own full-resolution frames (guided upsample, temporal filter, feather, encode). Whole rush files are no
-longer sent for it. A protocol 1 worker or client refuses the other at the health check (a clear protocol error).
+longer sent for it. A client and worker with different protocol majors refuse each other up front with a clear error.
 
 The worker must run the same engine **version** (it is part of the cache fingerprint); a mismatch fails the probe.
 A remote GPU result counts as the ``gpu`` backend class, like a local GPU result (ADR 0011).
@@ -43,6 +45,7 @@ Configuration (environment; the token never goes in a profile):
     RUSHES_REMOTE_WAKE           a command that wakes the worker's machine and starts the worker (e.g. Wake-on-LAN);
                                  run once when the health check fails, then health is retried until
     RUSHES_REMOTE_WAKE_TIMEOUT   seconds (default 180). A machine that does not come up means local backends.
+    RUSHES_REMOTE_TINY_FRAMES    proxy-frame threshold for one-job tiny matte batches (default 48; 0 disables)
 
 ``hardware.accel = "auto"`` (the default) uses a configured, healthy worker whenever it helps: for a model stage
 whose engine the worker advertises with a GPU backend that ranks at least as high as this machine's best one (the
@@ -72,6 +75,8 @@ import json
 import math
 import os
 import re
+import shutil
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -88,13 +93,16 @@ from ..secrets import SECRETS
 from ..util import log, user_cache_dir
 from .ports import ENGINE_BACKENDS, ENGINE_ERROR_KINDS, Engine, EngineCtx, EngineError, Manifest
 
-PROTOCOL = 2  # 2 (0.3.0rc2): matte/birefnet sends a proxy and gets the low-resolution alpha back (MatteLowReq)
+PROTOCOL = 3  # leases/cancel plus batched/concurrent matte proxy inference are required
+PROTOCOL_MINOR = 0
 PREFIX = "remote:"
 CHUNK_BYTES = 32 << 20
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 TYPE_PREFIXES: tuple[str, ...] = ("rushes.",)  # request/result types a worker may import
 BUSY_MODES = ("wait", "fallback", "fail")
 POLL_S = 60.0  # seconds between tries when a busy answer gives no retry_after
+LEASE_S = 20.0
+HEARTBEAT_S = 5.0
 _clock = time.monotonic  # the busy-wait clock and sleeper (tests replace them; nothing here sleeps in a test)
 _sleep = time.sleep
 _wall = time.time  # the kept health answer's ``saved_at`` and its age (tests replace it)
@@ -244,6 +252,8 @@ class RemoteConfig:
     probe_timeout: float = 10.0
     chunk_bytes: int = CHUNK_BYTES
     run_idle_timeout: float = 900.0  # longest silence while a job runs (the worker sends a line every 15 s)
+    lease_s: float = LEASE_S
+    heartbeat_s: float = HEARTBEAT_S
     wake_cmd: str = ""
     wake_timeout: float = 180.0
 
@@ -410,7 +420,34 @@ class Client:
         self._health: tuple[float, dict] | None = None
         self._down: EngineError | None = None  # the worker did not answer health (after the wake): not asked again
         self._have: set[str] = set()
+        self._upload_locks: dict[str, threading.Lock] = {}
+        self._upload_lock = threading.Lock()
+        self._jobs: dict[object, set[str]] = {}
+        self._heartbeat_stops: dict[tuple[object, str], threading.Event] = {}
+        self._unowned_jobs = object()
+        self._unknown_cache_nonce = uuid.uuid4().hex
+        self._jobs_lock = threading.Lock()
         self.said_local = False  # a worker that is not used (unreachable, refused) was already logged
+        self.said_mismatches: set[str] = set()
+        self.blocked_engines: dict[str, str] = {}  # preflight: worker lacks the concrete model this run selected
+        self.cold_start: dict[str, Any] = {"attempts": 0, "waited_s": 0.0, "decision": "not_checked"}
+
+    def __getstate__(self) -> dict[str, Any]:
+        """A fresh connectionless client for a spawned process (bench rows and injected test workers)."""
+        state = dict(self.__dict__)
+        state.pop("_upload_lock", None)
+        state.pop("_jobs_lock", None)
+        state["_upload_locks"] = {}
+        state["_jobs"] = {}
+        state["_heartbeat_stops"] = {}
+        state["_unowned_jobs"] = object()
+        state["_unknown_cache_nonce"] = uuid.uuid4().hex
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._upload_lock = threading.Lock()
+        self._jobs_lock = threading.Lock()
 
     def _req(self, method: str, path: str, body: bytes | None = None, *, timeout: float, auth: bool = True, wait_s: int = 0):  # noqa: ANN202
         headers = {"User-Agent": "rushes-remote/1"}
@@ -510,6 +547,51 @@ class Client:
 
         return self.while_busy(once, policy, on_wait)
 
+    def wait_for_cold_start(
+        self,
+        window_s: float,
+        on_wait: Callable[[EngineError, float, float], None] | None = None,
+    ) -> dict:
+        """Retry unavailable health answers with bounded exponential backoff for run preflight.
+
+        A failed ordinary probe is memoized in ``_down`` so cache-key selection does not repeatedly hit a dead
+        worker. Preflight deliberately clears only that unavailable answer between tries: a worker that finishes
+        cold-starting inside ``window_s`` is selected, while token and protocol failures return immediately.
+        ``cold_start`` records the attempts, wait and final decision for the run plan/events.
+        """
+        window = max(0.0, float(window_s))
+        started, attempts, delay = self.now(), 0, 1.0
+        tell = on_wait or (lambda e, pause, elapsed: None)
+        while True:
+            attempts += 1
+            if self._down is not None and not isinstance(self._down, WorkerBusy):
+                self._down = None
+            try:
+                answer = self.health(max_age=0.0)
+                waited = max(0.0, self.now() - started)
+                self.cold_start = {"attempts": attempts, "waited_s": round(waited, 3), "decision": "remote"}
+                return answer
+            except EngineError as e:
+                elapsed = max(0.0, self.now() - started)
+                retryable = e.kind == "unavailable" and not isinstance(e, WorkerBusy) and "token" not in e.fix
+                left = max(0.0, window - elapsed)
+                if not retryable or left <= 0:
+                    self.cold_start = {
+                        "attempts": attempts,
+                        "waited_s": round(elapsed, 3),
+                        "decision": "local",
+                        "reason": e.message,
+                    }
+                    raise
+                pause = min(delay, left)
+                tell(e, pause, elapsed)
+                before = self.now()
+                self.pause(pause)
+                # Injected clocks used by callers/tests need not advance during a no-op sleeper.
+                if self.now() <= before and self._clock is not None:
+                    started -= pause
+                delay = min(delay * 2.0, 10.0)
+
     def known(self) -> dict | None:
         """This worker's last health answer kept in `known_health_dir` (from this or an earlier process), or None: no
         file, a file that is not a well-formed answer (corrupt, another protocol), or one older than `KNOWN_MAX_AGE_S`."""
@@ -531,6 +613,7 @@ class Client:
         through a private temp file (mode 0600, unique per process and thread, removed on any error)."""
         keep = {
             "rushes_worker": h.get("rushes_worker"),
+            "rushes_worker_minor": h.get("rushes_worker_minor", 0),
             "version": h.get("version"),
             "machine": h.get("machine") if isinstance(h.get("machine"), str) else "",
             "engines": h.get("engines") if isinstance(h.get("engines"), dict) else {},
@@ -637,10 +720,12 @@ class Client:
             except ValueError as e:
                 raise EngineError("protocol", "remote worker health is not JSON") from e
         if not isinstance(h, dict) or h.get("rushes_worker") != PROTOCOL:
+            peer = h.get("rushes_worker") if isinstance(h, dict) else h
             raise EngineError(
                 "protocol",
                 redact_url(
-                    f"remote worker speaks protocol {h.get('rushes_worker') if isinstance(h, dict) else h!r}, not {PROTOCOL}"
+                    f"remote worker speaks protocol {peer!r}; this Rushes needs protocol {PROTOCOL}: "
+                    "update the worker (pip install -U rushes on the worker machine)"
                 ),
             )
         self._health = (now, h)
@@ -660,19 +745,24 @@ class Client:
             raise
 
     def put_blob(self, sha: str, path: Path) -> None:
-        size = path.stat().st_size
-        off = 0
-        with open(path, "rb") as f:
-            while True:
-                chunk = f.read(self.cfg.chunk_bytes)
-                final = off + len(chunk) >= size
-                q = urllib.parse.urlencode({"offset": off, **({"final": 1} if final else {})})
-                with self._req("PUT", f"/v1/blobs/{sha}?{q}", chunk, timeout=300) as r:
-                    r.read()
-                off += len(chunk)
-                if final:
-                    break
-        self._have.add(sha)
+        with self._upload_lock:
+            lock = self._upload_locks.setdefault(sha, threading.Lock())
+        with lock:  # two pipelined pieces can have the same proxy; only one may advance its chunk offsets
+            if sha in self._have:
+                return
+            size = path.stat().st_size
+            off = 0
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(self.cfg.chunk_bytes)
+                    final = off + len(chunk) >= size
+                    q = urllib.parse.urlencode({"offset": off, **({"final": 1} if final else {})})
+                    with self._req("PUT", f"/v1/blobs/{sha}?{q}", chunk, timeout=300) as r:
+                        r.read()
+                    off += len(chunk)
+                    if final:
+                        break
+            self._have.add(sha)
 
     def run(
         self,
@@ -681,35 +771,84 @@ class Client:
         *,
         wait_s: int = 0,
         on_utilization: Callable[[str, dict], None] | None = None,
+        cancelled: threading.Event | None = None,
     ) -> dict:
+        job = str(msg.get("job") or "")
+        leased = bool(re.fullmatch(r"[0-9a-f]{32}", job)) and _number(msg.get("lease_s"))
+        stop = threading.Event()
+        completed = False
+        owner = cancelled if cancelled is not None else self._unowned_jobs
+
+        def heartbeat() -> None:
+            interval = min(max(0.1, self.cfg.heartbeat_s), max(0.1, float(msg["lease_s"]) / 3))
+            while not stop.wait(interval):
+                try:
+                    self.heartbeat_job(job)
+                except EngineError:
+                    pass  # the POST may still be queued at a gate, or the job may just have completed
+
+        if leased:
+            # Register first, then inspect the shared cancellation event while holding the same lock cancel_all uses.
+            # A cancel racing this registration therefore either sees the job or makes this path cancel it itself.
+            with self._jobs_lock:
+                self._jobs.setdefault(owner, set()).add(job)
+                self._heartbeat_stops[(owner, job)] = stop
+                cancel_now = cancelled is not None and cancelled.is_set()
+            if cancel_now:
+                self.cancel_job(job)
+                with self._jobs_lock:
+                    self._discard_job(owner, job)
+                raise EngineError("failed", "remote job was cancelled before it started")
+            threading.Thread(target=heartbeat, daemon=True, name="rushes-remote-heartbeat").start()
         body = json.dumps(msg).encode()
-        with self._req("POST", "/v1/run", body, timeout=self.cfg.run_idle_timeout, wait_s=wait_s) as r:
-            for obj in self._broken_as_unavailable(_lines(r), "the run"):
-                if "ok" not in obj:
-                    if isinstance(obj.get("log"), str):
-                        on_log(redact_url(obj["log"]))
-                    elif isinstance(obj.get("frames"), int) and not isinstance(obj["frames"], bool):
-                        tick(obj["frames"])  # the worker's progress inside the piece (rushes.events.relay)
-                    elif isinstance(obj.get("utilization"), dict) and on_utilization is not None:
-                        on_utilization(machine_label(self), obj["utilization"])
-                    continue
-                if obj["ok"] is True:
+        try:
+            if cancelled is not None and cancelled.is_set():
+                raise EngineError("failed", "remote job was cancelled before it started")
+            response = self._req("POST", "/v1/run", body, timeout=self.cfg.run_idle_timeout, wait_s=wait_s)
+            with response as r:
+                for obj in self._broken_as_unavailable(_lines(r), "the run"):
+                    if "ok" not in obj:
+                        if isinstance(obj.get("log"), str):
+                            on_log(redact_url(obj["log"]))
+                        elif isinstance(obj.get("frames"), int) and not isinstance(obj["frames"], bool):
+                            tick(obj["frames"])  # the worker's progress inside the piece (rushes.events.relay)
+                        elif isinstance(obj.get("utilization"), dict) and on_utilization is not None:
+                            on_utilization(machine_label(self), obj["utilization"])
+                        continue
                     if isinstance(obj.get("utilization"), dict) and on_utilization is not None:
                         on_utilization(machine_label(self), obj["utilization"])
-                    self.clear_busy()
-                    return obj
-                e = obj.get("error") if isinstance(obj.get("error"), dict) else {}
-                kind = e.get("kind") if e.get("kind") in ENGINE_ERROR_KINDS else "protocol"
-                text = str(e.get("message") or "")
-                if kind == "unavailable" and (e.get("busy") or text.startswith("worker busy: ")):  # --busy-cmd refused
-                    ra = e.get("retry_after")
-                    raise WorkerBusy(text.removeprefix("worker busy: "), float(ra) if _number(ra, zero=True) else None)
-                raise EngineError(
-                    kind,
-                    redact_url(f"remote worker: {e.get('message') or 'failed without a message'}"),
-                    fix=redact_url(e.get("fix") or ""),
-                )
-        raise EngineError("unavailable", "remote worker closed the connection before the result")
+                    if obj["ok"] is True:
+                        completed = True
+                        self.clear_busy()
+                        return obj
+                    e = obj.get("error") if isinstance(obj.get("error"), dict) else {}
+                    kind = e.get("kind") if e.get("kind") in ENGINE_ERROR_KINDS else "protocol"
+                    text = str(e.get("message") or "")
+                    if kind == "unavailable" and (e.get("busy") or text.startswith("worker busy: ")):
+                        ra = e.get("retry_after")
+                        raise WorkerBusy(text.removeprefix("worker busy: "), float(ra) if _number(ra, zero=True) else None)
+                    raise EngineError(
+                        kind,
+                        redact_url(f"remote worker: {e.get('message') or 'failed without a message'}"),
+                        fix=redact_url(e.get("fix") or ""),
+                    )
+            raise EngineError("unavailable", "remote worker closed the connection before the result")
+        finally:
+            stop.set()
+            if leased:
+                with self._jobs_lock:
+                    self._discard_job(owner, job)
+                if not completed:
+                    self.cancel_job(job)
+
+    def _discard_job(self, owner: object, job: str) -> None:
+        """Remove one registered job. Caller holds ``_jobs_lock``."""
+        jobs = self._jobs.get(owner)
+        if jobs is not None:
+            jobs.discard(job)
+            if not jobs:
+                self._jobs.pop(owner, None)
+        self._heartbeat_stops.pop((owner, job), None)
 
     def get_file(self, job: str, rel: str, dst: Path) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -735,8 +874,38 @@ class Client:
         try:
             with self._req("DELETE", f"/v1/jobs/{job}", timeout=30) as r:
                 r.read()
-        except EngineError:
+        except (EngineError, OSError, http.client.HTTPException):
             pass  # the worker also deletes jobs nobody collected
+
+    def heartbeat_job(self, job: str) -> None:
+        with self._req("POST", f"/v1/jobs/{job}/heartbeat", b"", timeout=10) as r:
+            r.read()
+
+    def cancel_job(self, job: str) -> None:
+        """Best-effort explicit cancel; safe for a job that has already finished or never reached the worker."""
+        for attempt in range(2):
+            try:
+                with self._req("DELETE", f"/v1/jobs/{job}", timeout=10) as r:
+                    r.read()
+                return
+            except (EngineError, OSError, http.client.HTTPException) as e:  # a dead worker resets the connection
+                action = "retrying once" if attempt == 0 else "giving up"
+                reason = e.message if isinstance(e, EngineError) else f"{type(e).__name__}: {e}"
+                log(redact_url(f"remote: cancelling job {job} failed ({reason}); {action}"))
+
+    def cancel_all(self, cancelled: threading.Event | None = None) -> None:
+        """Cancel one owner's current jobs and atomically close registration for calls sharing ``cancelled``."""
+        owner = cancelled if cancelled is not None else self._unowned_jobs
+        with self._jobs_lock:
+            if cancelled is not None:
+                cancelled.set()
+            jobs = list(self._jobs.get(owner, ()))
+            for job in jobs:
+                stop = self._heartbeat_stops.get((owner, job))
+                if stop is not None:
+                    stop.set()
+        for job in jobs:
+            self.cancel_job(job)
 
 
 def _write_private(f: Path, doc: dict, what: str) -> None:
@@ -760,6 +929,9 @@ def _known_ok(doc: Any) -> bool:
     return (
         isinstance(doc, dict)
         and doc.get("rushes_worker") == PROTOCOL
+        and isinstance(doc.get("rushes_worker_minor", 0), int)
+        and not isinstance(doc.get("rushes_worker_minor", 0), bool)
+        and doc.get("rushes_worker_minor", 0) >= 0
         and isinstance(doc.get("engines"), dict)
         and isinstance(doc.get("device_memory_gb"), dict)
         and isinstance(doc.get("machine"), str)
@@ -875,6 +1047,8 @@ def offers(
 
 def all_remote_backends(engine: Engine, client: Client) -> tuple[str, ...]:
     """Every ``remote:<b>`` backend the worker offers for this engine (same id and version), GPU only, or ``()``."""
+    if engine.manifest.id in client.blocked_engines:
+        return ()
     try:
         h = client.health_or_known()
     except EngineError:
@@ -882,8 +1056,17 @@ def all_remote_backends(engine: Engine, client: Client) -> tuple[str, ...]:
     m = engine.manifest
     info = (h.get("engines") or {}).get(m.id) or {}
     if info.get("version") != m.version:
+        if info and m.id not in client.said_mismatches:
+            client.said_mismatches.add(m.id)
+            log(f"remote: {_version_mismatch(m, info)}")
         return ()
     return tuple(PREFIX + b for b in info.get("backends") or () if b != "cpu" and b in ENGINE_BACKENDS)
+
+
+def _version_mismatch(manifest: Manifest, worker_info: Mapping[str, Any]) -> str:
+    worker_version = printable(redact_url(str(worker_info.get("version") or "unknown")), 80)
+    client_version = printable(redact_url(str(manifest.version)), 80)
+    return f"worker {manifest.id} version {worker_version}, client {client_version}: update the worker"
 
 
 def remote_backends(engine: Engine, client: Client) -> tuple[str, ...]:
@@ -940,6 +1123,17 @@ def worker_for(
     return (RemoteEngine(engine, client), rb, machine_label(client)) if rb else None
 
 
+@dataclass
+class _TinyCall:
+    req: Any
+    ctx: EngineCtx
+    wait_s: int
+    timings: Any
+    done: threading.Event = dataclasses.field(default_factory=threading.Event)
+    result: Any = None
+    error: BaseException | None = None
+
+
 class RemoteEngine:
     """Wraps a local engine: ``remote:<b>`` backends run on the worker, every other backend runs the local engine.
 
@@ -961,6 +1155,17 @@ class RemoteEngine:
         self.policy = policy or BusyPolicy(mode="fallback")
         self.notify = notify or (lambda s: None)
         self.local = tuple(local)
+        self._tiny_lock = threading.Condition()
+        self._tiny_pending: dict[tuple, list[_TinyCall]] = {}
+        self._cancelled = threading.Event()
+
+    def cancel_all(self) -> None:
+        """Stop this wrapper's current and not-yet-posted jobs, including a call still uploading its blobs."""
+        self.client.cancel_all(self._cancelled)
+
+    def _check_cancelled(self, ctx: EngineCtx) -> None:
+        if self._cancelled.is_set() or ctx.cancelled():
+            raise EngineError("failed", "remote job was cancelled before it started")
 
     def _on_wait(self, e: WorkerBusy, pause: float, left: float) -> None:
         msg = wait_message(e, pause, left)
@@ -996,6 +1201,37 @@ class RemoteEngine:
             out, why = resolve(params, b)
         return out, (f"{machine_label(self.client)}: {why}" if why else "")
 
+    def cache_material(self, backend: str) -> dict[str, Any]:
+        """The worker's output-affecting choices, advertised by health and folded into client cache fingerprints."""
+        from .ports import engine_cache_material, remote_engine_cache_material  # noqa: PLC0415
+
+        if not backend.startswith(PREFIX):
+            return engine_cache_material(self.inner, backend)
+        worker_backend = backend[len(PREFIX) :]
+        try:
+            answer = self.client.health_or_known()
+            info = (answer.get("engines") or {}).get(self.manifest.id) or {}
+            material = (info.get("cache_material") or {}).get(worker_backend)
+            if isinstance(material, dict):
+                return material
+        except (AttributeError, EngineError):
+            # A first-ever busy answer has no worker facts. Use the configured/default choice below: a transient busy
+            # state must not change the stage key, and a later known health answer can supply a recorded worker choice.
+            pass
+        from .. import hardware  # noqa: PLC0415
+
+        with hardware.assume_device_memory(worker_backend, device_memory_gb(self.client, worker_backend)):
+            return remote_engine_cache_material(self.inner, worker_backend)
+
+    def request_cache_material(
+        self, req: Any, backend: str, params: dict[str, Any], advertised: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Turn worker settings advertised before a run into request-specific output material."""
+        get = getattr(self.inner, "remote_request_cache_material", None)
+        if not backend.startswith(PREFIX) or not callable(get):
+            return advertised
+        return get(req, backend[len(PREFIX) :], params, advertised)
+
     def run(self, req: Any, ctx: EngineCtx) -> Any:
         if not ctx.backend.startswith(PREFIX):
             return self.inner.run(req, ctx)
@@ -1025,11 +1261,75 @@ class RemoteEngine:
         request through it instead (only the proxy and the low-resolution result cross the network)."""
         split = getattr(self.inner, "remote_split", None)
         if callable(split):
-            return split(req, ctx, lambda r, timings: self._send(r, ctx, wait_s, timings))
+            material = self.request_cache_material(req, ctx.backend, ctx.params, self.cache_material(ctx.backend))
+            fixed = dataclasses.replace(ctx, cache_material=material)
+            return split(req, fixed, lambda r, timings: self._send(r, fixed, wait_s, timings))
         return self._send(req, ctx, wait_s, None)
 
     def _send(self, req: Any, ctx: EngineCtx, wait_s: int, timings: Any) -> Any:
         """``timings`` (a `rushes.engines.matte.Timings` or None) gets the upload and download seconds."""
+        matte_types = importlib.import_module("rushes.engines.matte")
+
+        if isinstance(req, matte_types.MatteLowReq):
+            try:
+                threshold = max(0, int(os.environ.get("RUSHES_REMOTE_TINY_FRAMES") or 48))
+            except ValueError:
+                threshold = 48
+            frames = getattr(timings, "frames", None)
+            if isinstance(frames, int) and frames < threshold:
+                return self._send_tiny(req, ctx, wait_s, timings)
+        return self._send_one(req, ctx, wait_s, timings)
+
+    def _send_tiny(self, req: Any, ctx: EngineCtx, wait_s: int, timings: Any) -> Any:
+        """Coalesce concurrently prepared tiny matte proxies into one protocol-3 job and split its result."""
+        matte_types = importlib.import_module("rushes.engines.matte")
+
+        call = _TinyCall(req, ctx, wait_s, timings)
+        key = (req.width, req.height, float(req.fps), req.batch, ctx.backend, json.dumps(ctx.params, sort_keys=True))
+        with self._tiny_lock:
+            pending = self._tiny_pending.setdefault(key, [])
+            pending.append(call)
+            leader = len(pending) == 1
+            self._tiny_lock.notify_all()
+            if leader:
+                deadline = time.monotonic() + 0.05
+                while len(pending) < 8 and time.monotonic() < deadline:
+                    self._tiny_lock.wait(deadline - time.monotonic())
+                group = self._tiny_pending.pop(key)
+            else:
+                group = []
+        if leader:
+            try:
+                if len(group) == 1:
+                    results = [self._send_one(req, ctx, wait_s, timings)]
+                else:
+                    got = self._send_one(matte_types.MatteLowBatchReq([x.req for x in group]), ctx, wait_s, None)
+                    if not isinstance(got, matte_types.MatteLowBatchRes) or len(got.results) != len(group):
+                        raise EngineError("protocol", "remote worker returned the wrong number of tiny matte results")
+                    results = got.results
+                for item, result in zip(group, results, strict=True):
+                    src = Path(result.alpha)
+                    dst = item.ctx.scratch / f"alpha-lo-{uuid.uuid4().hex}.mkv"
+                    if src != dst:
+                        try:
+                            os.link(src, dst)
+                        except OSError:
+                            shutil.copy2(src, dst)
+                    item.result = dataclasses.replace(result, alpha=dst)
+            except BaseException as e:  # every waiter sees the same batch failure
+                for item in group:
+                    item.error = e
+            finally:
+                for item in group:
+                    item.done.set()
+        call.done.wait()
+        if call.error is not None:
+            raise call.error
+        return call.result
+
+    def _send_one(self, req: Any, ctx: EngineCtx, wait_s: int, timings: Any) -> Any:
+        """Upload, run and download exactly one wire request (which may itself contain a tiny-piece batch)."""
+        self._check_cancelled(ctx)
         m = self.manifest
         blobs: dict[str, Path] = {}
         wire = encode_value(req, blobs)
@@ -1038,23 +1338,31 @@ class RemoteEngine:
             if not self.client.has_blob(sha):
                 ctx.log(redact_url(f"uploading {path.name} ({path.stat().st_size / 1e6:.1f} MB) to the remote worker"))
                 self.client.put_blob(sha, path)
+            self._check_cancelled(ctx)
         if timings is not None:
             timings.add("upload", time.perf_counter() - t0)
         msg = {
             "rushes_worker": PROTOCOL,
+            "rushes_worker_minor": PROTOCOL_MINOR,
             "engine": m.id,
             "version": m.version,
             "backend": ctx.backend[len(PREFIX) :],
             "params": ctx.params,
             "req": wire,
         }
-        run_kw = {"wait_s": wait_s}
+        requested_job = uuid.uuid4().hex
+        msg |= {"job": requested_job, "lease_s": self.client.cfg.lease_s}
+        self._check_cancelled(ctx)
+        run_kw: dict[str, Any] = {"wait_s": wait_s}
+        run_kw["cancelled"] = self._cancelled
         if ctx.utilization is not None:
             run_kw["on_utilization"] = ctx.utilization
         r = self.client.run(msg, lambda s: ctx.log(f"remote: {s}"), **run_kw)
         job = str(r.get("job") or "")
         if not re.fullmatch(r"[0-9a-f]{8,64}", job):
             raise EngineError("protocol", "remote worker result without a valid job id")
+        if requested_job and job != requested_job:
+            raise EngineError("protocol", "remote worker returned a different job id")
         try:
 
             def fetch(kind: str, ref: dict) -> Path:
@@ -1238,6 +1546,7 @@ class RemoteStatus:
     version: str = ""
     engines: dict = dataclasses.field(default_factory=dict)
     device_memory_gb: dict = dataclasses.field(default_factory=dict)
+    mismatches: list[str] = dataclasses.field(default_factory=list)
     client: Client | None = None
 
     def as_dict(self) -> dict:
@@ -1249,6 +1558,7 @@ class RemoteStatus:
             "version": self.version,
             "engines": self.engines,
             "device_memory_gb": self.device_memory_gb,
+            "mismatches": self.mismatches,
         }
 
 
@@ -1290,7 +1600,20 @@ def doctor_probe(env: Mapping[str, str] = os.environ, *, remote: str = "auto", w
         if isinstance(eid, str) and _ENGINE_ID.match(eid) and isinstance(info, dict):  # worker text reaches a terminal
             bs = [b for b in info.get("backends") or [] if b in ENGINE_BACKENDS]
             engines[eid] = {"version": printable(redact_url(info.get("version") or ""), 80), "backends": bs}
+            if isinstance(info.get("models"), list):
+                engines[eid]["models"] = [printable(x, 100) for x in info["models"] if isinstance(x, str)][:100]
     mem = h.get("device_memory_gb") if isinstance(h.get("device_memory_gb"), dict) else {}
+    mismatches: list[str] = []
+    try:
+        builtin_ports = importlib.import_module("rushes.engines").builtin_ports
+        local = {eng.manifest.id: eng.manifest for port in builtin_ports() for eng in port.engines().values()}
+        mismatches = [
+            _version_mismatch(local[eid], info)
+            for eid, info in engines.items()
+            if eid in local and info.get("version") != local[eid].version
+        ]
+    except Exception:  # noqa: BLE001 - compatibility advice must never make doctor itself fail
+        pass
     st = RemoteStatus(
         "ok",
         worker=shown,
@@ -1298,6 +1621,7 @@ def doctor_probe(env: Mapping[str, str] = os.environ, *, remote: str = "auto", w
         version=printable(redact_url(h.get("version") or ""), 40),
         engines=engines,
         device_memory_gb={b: v for b, v in mem.items() if b in ENGINE_BACKENDS},
+        mismatches=mismatches,
         client=client,
     )
     busy = h.get("busy") or client.busy_mark()

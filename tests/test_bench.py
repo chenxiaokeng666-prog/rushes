@@ -183,7 +183,7 @@ class FakeClient(Client):
     def put_blob(self, sha, path):  # pragma: no cover - has_blob is always True
         raise AssertionError
 
-    def run(self, msg, on_log, *, wait_s=0):
+    def run(self, msg, on_log, *, wait_s=0, cancelled=None):
         from rushes.engines import EngineCtx
         from rushes.engines.matte import MATTE
         from rushes.engines.remote import decode_value, encode_value
@@ -193,7 +193,7 @@ class FakeClient(Client):
             f.write(msg["backend"] + "\n")
         eng = self.engine or MATTE._engines[msg["engine"]]  # pickled along: the child has no test registrations
         req = decode_value(msg["req"], lambda kind, ref: self.clip, ("rushes.",))
-        job = "ab" * 8
+        job = msg.get("job") or "ab" * 8  # protocol 3: the client names the job and checks the reply
         root = self.root / job
         root.mkdir(parents=True, exist_ok=True)
         res = eng.run(req, EngineCtx(backend="cpu", scratch=root, params=msg["params"], log=on_log))

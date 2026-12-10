@@ -573,7 +573,7 @@ def _planned_worker_busy(ctx: Ctx, st: Stage) -> bool:
     ``busy`` (the worker's ``--busy-cmd``). Never waits."""
     if not st.engine:
         return False
-    from .engines.remote import RemoteEngine  # noqa: PLC0415
+    RemoteEngine = importlib.import_module("rushes.engines.remote").RemoteEngine
 
     try:
         bound = ctx.engines.select(st.engine, probe=True)
@@ -969,9 +969,179 @@ def backend_placement(ctx: Ctx, bound: Any, backend: str, *, cost: int = 1):  # 
     return Placement("cpu" if backend == "cpu" else f"gpu:{backend}", mem, cost=cost, mem_per_thread_gb=per_thread)
 
 
+HEAVY_ENGINE_FAMILIES = frozenset({"matte", "depth", "asr"})
+
+
+def _cold_start_remote(ctx: Ctx, stages: dict[str, Stage], names: list[str]):  # noqa: ANN201 - remote.Client | None
+    """Give one configured worker its bounded cold-start window before any heavy stage chooses a lane."""
+    heavy = [st.engine for n in names if (st := stages[n]).engine in HEAVY_ENGINE_FAMILIES and engine_in_use(ctx, st)]
+    if not heavy or ctx.p("hardware.remote", "auto") == "off" or ctx.p("hardware.accel", "auto") == "cpu":
+        return None
+    remote_api = importlib.import_module("rushes.engines.remote")
+    try:
+        cfg = remote_api.config_from_env()
+    except (OSError, ValueError) as e:
+        log(f"remote: invalid configuration during preflight ({e})")
+        return None
+    if cfg is None:
+        return None
+    allowed = set(ctx.p("hardware.remote_families") or ())
+    if allowed and not allowed.intersection(heavy):
+        return None
+    if cfg.families is not None and not cfg.families.intersection(heavy):
+        return None
+    client = remote_api.shared_client(cfg)
+    client.blocked_engines.clear()  # a later run rechecks a worker on which models may have been fetched meanwhile
+
+    def waiting(e: RushesError, pause: float, elapsed: float) -> None:
+        log(
+            f"remote: worker cold-starting ({e.message}); retry in {pause:g}s "
+            f"({elapsed:g}s elapsed, hardware.remote_cold_start_s)"
+        )
+
+    try:
+        client.wait_for_cold_start(float(ctx.p("hardware.remote_cold_start_s", 90) or 0), waiting)
+    except RushesError:
+        pass  # the shared client's final unavailable answer makes all following selections local
+    return client
+
+
+def _plan_model(ctx: Ctx, bound: Any, backend: str) -> tuple[str, tuple[str, ...], dict]:
+    """Display model, registry model ids and resolved params for one concrete engine/backend candidate."""
+    from .engines.ports import required_models  # noqa: PLC0415
+
+    params = bound.params(ctx, backend, record=False)
+    ids = required_models(bound.engine, params, backend)
+    if bound.manifest.id == "asr/faster-whisper":
+        return str(ctx.p("transcribe.model", "small") or "small"), (), params
+    return (ids[0] if len(ids) == 1 else ", ".join(ids) if ids else "none"), ids, params
+
+
+def _plan_candidate(ctx: Ctx, bound: Any, backend: str) -> tuple[dict, tuple[str, ...]]:
+    from .engines.ports import device_label  # noqa: PLC0415
+
+    model, ids, params = _plan_model(ctx, bound, backend)
+    return (
+        {
+            "engine": bound.manifest.id,
+            "backend": backend,
+            "lane": device_label(bound.engine, backend),
+            "model": model,
+            "params": params,
+            "available": True,
+        },
+        ids,
+    )
+
+
+def _ensure_preflight_models(ctx: Ctx, stage_name: str, candidates: list[tuple[dict, tuple[str, ...]]]) -> None:
+    """Verify/fetch every registry model a possible local fallback needs, before stage threads start."""
+    from . import models  # noqa: PLC0415
+
+    checked: set[str] = set()
+    for candidate, ids in candidates:
+        if candidate["backend"].startswith("remote:"):
+            continue
+        for model in ids:
+            if model in checked:
+                continue
+            checked.add(model)
+            try:
+                models.model_path(model)
+                continue
+            except RushesError:
+                pass
+            fix = f"rushes models fetch {model}"
+            if not ctx.p("models.auto_fetch_core", False):
+                err = StageFailed(
+                    f"{stage_name} preflight: model {model} is not downloaded",
+                    kind="missing_tool",
+                    fix=fix,
+                )
+                err.stage = stage_name
+                raise err
+            try:
+                models.fetch(model)
+                candidate["fetched"] = True
+                log(f"{stage_name} preflight: fetched {model} (models.auto_fetch_core)")
+            except RushesError as e:
+                err = StageFailed(
+                    f"{stage_name} preflight: could not fetch model {model}: {e.message}",
+                    kind=e.envelope_kind,
+                    fix=e.fix or fix,
+                )
+                err.stage = stage_name
+                raise err from e
+
+
+def preflight_plan(ctx: Ctx, stages: dict[str, Stage], names: list[str]) -> dict[str, dict]:
+    """Resolve heavy stages' engines, concrete models and every possible lane before ingest or any stage starts."""
+    client = _cold_start_remote(ctx, stages, names)
+    cold = dict(getattr(client, "cold_start", {})) if client is not None else {}
+    out: dict[str, dict] = {}
+    ctx._shared["stage_plan"] = out
+    for name in names:
+        st = stages[name]
+        if st.engine not in HEAVY_ENGINE_FAMILIES or not engine_in_use(ctx, st):
+            continue
+        sctx = ctx.for_stage(name)
+        bound = sctx.engines.select(st.engine)
+        rejected: list[dict] = []
+
+        # The worker advertises fetched registry models per engine. An absent field is an older/test manifest whose
+        # availability is unknown; an explicit list is authoritative.
+        remote_engine = getattr(bound.engine, "client", None)
+        if remote_engine is not None:
+            for backend in [b for b in bound.backends if b.startswith("remote:")]:
+                candidate, ids = _plan_candidate(sctx, bound, backend)
+                try:
+                    info = (remote_engine.health_or_known().get("engines") or {}).get(bound.manifest.id) or {}
+                except RushesError:
+                    info = {}
+                advertised = info.get("models")
+                missing = [model for model in ids if isinstance(advertised, list) and model not in advertised]
+                if missing:
+                    fix = "; ".join(f"rushes models fetch {model}" for model in missing)
+                    reason = f"remote worker lacks model {', '.join(missing)}"
+                    candidate.update(available=False, reason=reason, fix=f"run on the worker: {fix}")
+                    rejected.append(candidate)
+                    remote_engine.blocked_engines[bound.manifest.id] = reason
+                    log(f"{name} preflight: {reason}; planning a local lane ({candidate['fix']})")
+                    bound = sctx.engines.select(st.engine)
+                    break
+
+        candidates = [_plan_candidate(sctx, bound, backend) for backend in bound.backends]
+        if bound.local is not None:
+            candidates += [_plan_candidate(sctx, bound.local, backend) for backend in bound.local.backends]
+        primary = candidates[0][0]
+        decision = "remote" if primary["backend"].startswith("remote:") else "local"
+        if rejected:
+            decision = "local_remote_model_missing"
+        elif cold.get("decision") == "local":
+            decision = "local_after_cold_start"
+        plan = {
+            **primary,
+            "family": st.engine,
+            "decision": decision,
+            "waited_s": float(cold.get("waited_s") or 0.0),
+            "attempts": int(cold.get("attempts") or 0),
+            "candidates": [*rejected, *(candidate for candidate, _ids in candidates)],
+        }
+        if cold.get("reason"):
+            plan["remote_reason"] = cold["reason"]
+        out[name] = plan
+        _ensure_preflight_models(ctx, name, candidates)
+    return out
+
+
 def cancel_run(ctx: Ctx) -> None:
     """Mark the run (every stage's view of it) cancelled: a stage that returns afterwards records "interrupted"."""
     ctx._shared["cancelled"] = True
+    for cancel in list(ctx._shared.get("cancel_hooks") or ()):
+        try:
+            cancel()
+        except Exception:  # noqa: BLE001 - one failing cancel hook must not leave the others running
+            pass
 
 
 def cancelled(ctx: Ctx) -> bool:
@@ -998,13 +1168,27 @@ def encode_choice(ctx: Ctx) -> str:
 class Schedule:
     """work/schedule.json (``rushes.schedule/1``): per stage its lane, state, what it waits on, start and end."""
 
-    def __init__(self, ctx: Ctx, names: list[str], deps: dict[str, set[str]], mode: str):
+    def __init__(self, ctx: Ctx, names: list[str], deps: dict[str, set[str]], mode: str, plans: dict[str, dict] | None = None):
         self.ctx = ctx
+        plans = plans or {}
         self.doc = {
             "schema": "rushes.schedule/1",
             "mode": mode,
             "deps": {n: sorted(deps.get(n, ())) for n in names},
-            "stages": {n: {"state": "pending", "lane": None, "waits_on": [], "start": None, "end": None} for n in names},
+            "stages": {
+                n: {
+                    "state": "pending",
+                    "lane": (plans.get(n) or {}).get("lane"),
+                    "waits_on": [],
+                    "start": None,
+                    "end": None,
+                    "engine": (plans.get(n) or {}).get("engine"),
+                    "model": (plans.get(n) or {}).get("model"),
+                    "decision": (plans.get(n) or {}).get("decision"),
+                    "waited_s": float((plans.get(n) or {}).get("waited_s") or 0.0),
+                }
+                for n in names
+            },
         }
         self.lock = threading.Lock()
         self.write()
@@ -1069,12 +1253,42 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
     ctx.failed = None
     ctx.model_notices.clear()  # run-scoped: notices told, failed auto-fetches, what transcribe's aligner found
     ctx._shared.pop("cancelled", None)  # a Ctx reused for another run (serve) starts uncancelled
+    ctx._shared.pop("cancel_hooks", None)
     ctx._shared.pop("stragglers", None)
     ctx._shared.pop("utilization", None)
     ctx._shared.pop("utilization_recorder", None)
     ctx._shared.pop("utilization_warning", None)
+    try:
+        plans = preflight_plan(ctx, stages, names)
+    except RushesError as e:
+        plans = ctx._shared.get("stage_plan") or {}
+        ctx.failed = e.stage or next(iter(plans), names[0] if names else None)
+        ctx.events.start_run(
+            ctx.outdir,
+            names,
+            take=str(ctx.take),
+            profile=ctx.profile.name,
+            mode=mode,
+            deps={n: sorted(deps[n]) for n in names},
+            stage_plan=plans,
+        )
+        sched = Schedule(ctx, names, deps, mode, plans)
+        if ctx.failed in sched.doc["stages"]:
+            sched.update(ctx.failed, "failed", None, [])
+        if ctx.failed:
+            mark(
+                ctx, ctx.failed, "failed", key=None, secs=0.0, error=e.message, kind=e.envelope_kind, fix=e.fix, phase="preflight"
+            )
+        ctx.events.end_run(False, ctx.failed)
+        return False
     ctx.events.start_run(
-        ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name, mode=mode, deps={n: sorted(deps[n]) for n in names}
+        ctx.outdir,
+        names,
+        take=str(ctx.take),
+        profile=ctx.profile.name,
+        mode=mode,
+        deps={n: sorted(deps[n]) for n in names},
+        stage_plan=plans,
     )
     recorder = None
     if bool(ctx.p("hardware.utilization", True)):
@@ -1093,7 +1307,7 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
             recorder = None
     else:
         ctx.w("utilization.json").unlink(missing_ok=True)
-    sched = Schedule(ctx, names, deps, mode)
+    sched = Schedule(ctx, names, deps, mode, plans)
     ok = False
 
     def one(n: str, pl: Any) -> bool:

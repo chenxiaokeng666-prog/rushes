@@ -139,6 +139,138 @@ def test_stage_is_registered_in_the_picture_layer():
 
 
 @ffmpeg_only
+def test_remote_piece_pipeline_overlaps_post_and_respects_its_byte_budget(ctx_factory, tmp_path, monkeypatch):
+    """Infer for N+1 starts during post N, while frames x resolution keeps no more pieces live than the budget."""
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from rushes.engines import Engines
+    from rushes.engines.matte import MatteRes, write_alpha
+    from rushes.stages import matte as stage_matte
+
+    main = _ramp_clip(tmp_path / "take.mp4", seconds=2.0)
+    ctx, _ = _ctx(ctx_factory, main, 2.0, [(0.0, 0.2), (0.3, 0.5), (0.6, 0.8)])
+    piece_bytes = stage_matte._pipeline_bytes(6, 160, 90)
+    monkeypatch.setattr(stage_matte, "matte_budget", lambda: 2 * piece_bytes)
+    marks: list[tuple[str, int, float]] = []
+    lock = threading.Lock()
+    live = peak = 0
+
+    class Client:
+        def cancel_all(self):
+            return None
+
+    class Bound:
+        backend = "remote:cuda"
+        engine = SimpleNamespace(client=Client())
+        manifest = SimpleNamespace(id="matte/pipeline-fake", overlap_s=0.0)
+
+        def run(self, req, run_ctx):
+            nonlocal live, peak
+            weight = stage_matte._pipeline_bytes(req.f1 - req.f0, 160, 90)
+            with lock:
+                live += weight
+                peak = max(peak, live)
+                marks.append(("infer", req.f0, time.monotonic()))
+            time.sleep(0.04)
+            with lock:
+                marks.append(("post-start", req.f0, time.monotonic()))
+            time.sleep(0.12)
+            out = run_ctx.w("scratch") / f"pipeline-{req.f0}.mkv"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            write_alpha(out, [np.zeros((90, 160), np.float32)] * (req.f1 - req.f0), (160, 90), FPS)
+            with lock:
+                marks.append(("post-end", req.f0, time.monotonic()))
+                live -= weight
+            return MatteRes(out, req.f1 - req.f0)
+
+    monkeypatch.setattr(Engines, "select", lambda self, family, **kw: Bound())
+    stage_matte.matte(ctx)
+    times = {(kind, f0): at for kind, f0, at in marks}
+    starts = sorted(f0 for kind, f0, _ in marks if kind == "infer")
+    assert times[("infer", starts[1])] < times[("post-end", starts[0])]
+    assert peak <= 2 * piece_bytes
+    assert list(read_artifact(ctx.w("matte.json"), "matte")["pieces"]) == ["0000", "0001", "0002"]
+
+
+@ffmpeg_only
+def test_remote_piece_failure_cancels_peers_and_restarts_every_piece_once_locally(ctx_factory, tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from rushes.engines import BoundEngine, EngineError, Engines, Manifest
+    from rushes.engines.matte import MatteRes, read_alpha, write_alpha
+    from rushes.stages import matte as stage_matte
+
+    main = _ramp_clip(tmp_path / "take.mp4", seconds=2.0)
+    ctx, _ = _ctx(ctx_factory, main, 2.0, [(0.0, 0.2), (0.3, 0.5), (0.6, 0.8)])
+    fake_manifest = Manifest("matte/concurrent-fake", "matte", "1", "MIT", "inproc", ("cuda", "cpu"), {})
+    started = threading.Barrier(3)
+    cancelled = threading.Event()
+    local_calls: list[int] = []
+    constructed = 0
+
+    class Client:
+        def cancel_all(self):
+            cancelled.set()
+
+    class Remote:
+        client = Client()
+        manifest = fake_manifest
+
+        def cancel_all(self):
+            self.client.cancel_all()
+
+        def run(self, req, ectx):
+            started.wait(2)
+            if req.f0 == 9:
+                time.sleep(0.03)
+                raise EngineError("unavailable", "worker failed")
+            if req.f0 != 0:
+                assert cancelled.wait(2)
+                raise EngineError("failed", "cancelled peer")
+            out = ectx.scratch / "remote.mkv"
+            write_alpha(out, [np.full((90, 160), 0.2, np.float32)] * (req.f1 - req.f0), (160, 90), FPS)
+            return MatteRes(out, req.f1 - req.f0)
+
+    class Local:
+        manifest = fake_manifest
+
+        def run(self, req, ectx):
+            nonlocal constructed
+            if not local_calls:
+                constructed += 1
+            local_calls.append(req.f0)
+            out = ectx.scratch / "local.mkv"
+            write_alpha(out, [np.full((90, 160), 0.8, np.float32)] * (req.f1 - req.f0), (160, 90), FPS)
+            return MatteRes(out, req.f1 - req.f0)
+
+    remote = BoundEngine(Remote(), ("remote:cuda",))
+    local = BoundEngine(Local(), ("cpu",))
+    selections = []
+
+    def select(_self, _family, **kwargs):
+        selections.append(kwargs.get("remote"))
+        return local if kwargs.get("remote") == "off" else remote
+
+    monkeypatch.setattr(Engines, "select", select)
+    stage_matte.matte(ctx)
+
+    assert cancelled.is_set() and selections == [None, "off"]
+    assert constructed == 1 and local_calls == [0, 9, 18]
+    record = ctx.state["stages"]["matte"]
+    assert [(e["engine"], e["backend"]) for e in record["engines"]] == [(fake_manifest.id, "cpu")]
+    assert record["fallbacks"] == [
+        {"from": f"{fake_manifest.id}:remote:cuda", "to": f"{fake_manifest.id}:cpu", "kind": "unavailable"}
+    ]
+    doc = read_artifact(ctx.w("matte.json"), "matte")
+    assert {piece["backend"] for piece in doc["pieces"].values()} == {"cpu"}
+    for key in doc["pieces"]:
+        assert float(next(read_alpha(ctx.w(f"matte/{key}.mkv"))).mean()) > 0.7
+
+
+@ffmpeg_only
 def test_matte_with_fake_engine_writes_exact_frames(ctx_factory, tmp_path, fake_matte):
     fake_matte(pattern="luma")  # alpha = the frame's luma: frame k of the piece shows its source index
     main = _ramp_clip(tmp_path / "take.mp4")
@@ -942,7 +1074,7 @@ def test_timings_line_round_trips_through_the_bench_parser():
 
 @ffmpeg_only
 def test_the_worker_half_refuses_requests_outside_the_models_geometry(tmp_path, monkeypatch):
-    """An authenticated client is still not trusted with sizes (protocol 2): the proxy must be the model's input size,
+    """An authenticated client is still not trusted with sizes (protocol 3): the proxy must be the model's input size,
     the low-resolution alpha no wider than it and of a sane shape, the rate finite, the frame count bounded."""
     from rushes.engines import EngineCtx
     from rushes.engines import matte as mt
@@ -1031,6 +1163,151 @@ def test_mem_headroom_is_the_lowest_of_memavailable_and_the_cgroup(tmp_path):
     (tmp_path / "cg" / "job" / "memory.max").write_text(str(3 * 2**30))
     (tmp_path / "cg" / "job" / "memory.current").write_text(str(2 * 2**30))
     assert hardware.mem_headroom_bytes(str(meminfo), str(proc), str(tmp_path / "cg")) == 2**30
+
+
+@ffmpeg_only
+def test_worker_batches_frames_and_splits_tiny_pieces_byte_identically(tmp_path, monkeypatch):
+    from rushes.engines import EngineCtx
+    from rushes.engines import matte as mt
+
+    proxies = []
+    for piece in range(2):
+        proxy = tmp_path / f"proxy-{piece}.mkv"
+        frames = [np.full((32, 32, 3), piece * 40 + i * 10, np.uint8) for i in range(2)]
+        mt.write_rgb(proxy, frames, 30.0)
+        proxies.append(proxy)
+    calls: list[tuple[int, ...]] = []
+
+    def run(x):
+        return np.asarray(x, np.float32).mean(axis=2) / np.float32(255)
+
+    def batch(xs):
+        composition = tuple(int(np.asarray(x)[0, 0, 0]) for x in xs)
+        calls.append(composition)
+        delta = np.float32(sum(composition) / 1000.0)
+        return [np.clip(run(x) + delta, 0.0, 1.0) for x in xs]
+
+    monkeypatch.setenv("RUSHES_MATTE_BATCH", "4")
+    batched_dir = tmp_path / "batched"
+    batched_dir.mkdir()
+    reqs = [mt.MatteLowReq(proxy, 32, 32, 30.0) for proxy in proxies]
+    got = mt.run_matte_low_batch(
+        mt.MatteLowBatchReq(reqs), EngineCtx("cuda", batched_dir, {}, lambda s: None), mt.Model(run=run, batch=batch)
+    )
+    assert calls == [(0, 10), (40, 50)] and [r.frames for r in got.results] == [2, 2]
+    for i, req in enumerate(reqs):
+        serial_dir = tmp_path / f"serial-{i}"
+        serial_dir.mkdir()
+        solo_calls = []
+
+        def solo_batch(xs, _solo_calls=solo_calls):
+            before = len(calls)
+            ys = batch(xs)
+            _solo_calls.extend(calls[before:])
+            return ys
+
+        want = mt.run_matte_low(req, EngineCtx("cuda", serial_dir, {}, lambda s: None), mt.Model(run=run, batch=solo_batch))
+        assert solo_calls == [calls[i]]
+        got_bytes = [frame.tobytes() for frame in mt.read_alpha(got.results[i].alpha, raw=True)]
+        want_bytes = [frame.tobytes() for frame in mt.read_alpha(want.alpha, raw=True)]
+        assert got_bytes == want_bytes
+
+
+@pytest.mark.slow
+def test_real_birefnet_portrait_batch_four_is_reproducible_and_drift_is_within_one_8bit_code():
+    """The real CPU ONNX export repeats batch-four bytes and bounds its deliberate difference from serial inference."""
+    from rushes.engines.matte_birefnet import INPUT_SIZE, _model, _session, birefnet_model, unavailable_reason
+
+    why = unavailable_reason("portrait", "cpu")
+    if why:
+        pytest.skip(why)
+    size = INPUT_SIZE["portrait"]
+    yy, xx = np.mgrid[:size, :size]
+    frames = [
+        np.stack(
+            ((xx + i * 17) % 256, (yy * 3 + i * 29) % 256, ((xx // 2 + yy // 3) + i * 41) % 256),
+            axis=2,
+        ).astype(np.uint8)
+        for i in range(4)
+    ]
+    model, _ = birefnet_model(_session(str(_model("portrait")), "cpu"), size)
+    prepared = [model.pre(frame) for frame in frames]
+    serial = np.stack([model.post(model.run(frame)) for frame in prepared])
+    assert model.batch is not None
+    batched = np.stack([model.post(out) for out in model.batch(prepared)])
+    repeated = np.stack([model.post(out) for out in model.batch(prepared)])
+    assert batched.tobytes() == repeated.tobytes()
+    drift = np.abs(serial - batched) * np.float32(255)
+    max_drift, mean_drift = float(drift.max()), float(drift.mean())
+    assert max_drift <= 1.0, f"maximum drift was {max_drift:.6f} 8-bit code values"
+    assert mean_drift <= 0.05, f"mean drift was {mean_drift:.6f} 8-bit code values"
+
+
+def test_remote_birefnet_batch_size_is_in_fingerprint_and_run_record(ctx_factory):
+    from rushes.engines import BoundEngine
+    from rushes.engines import remote as rm
+    from rushes.engines.matte_birefnet import birefnet
+
+    class BatchClient(rm.Client):
+        def __init__(self, batch):
+            super().__init__(rm.RemoteConfig("http://worker.invalid"))
+            self.batch = batch
+
+        def health(self, max_age=float("inf"), *, wait_s=0):
+            return {
+                "engines": {
+                    birefnet.manifest.id: {
+                        "version": birefnet.manifest.version,
+                        "backends": ["cuda"],
+                        "cache_material": {"cuda": {"inference_batch": self.batch}},
+                    }
+                }
+            }
+
+    four = BoundEngine(rm.RemoteEngine(birefnet, BatchClient(4)), ("remote:cuda",))
+    eight = BoundEngine(rm.RemoteEngine(birefnet, BatchClient(8)), ("remote:cuda",))
+    assert four.fingerprint() != eight.fingerprint()
+    ctx = ctx_factory()
+    ctx.stage = "matte"
+    four.note_engine(ctx, "remote:cuda")
+    assert ctx.state["stages"]["matte"]["engines"][0]["cache_material"] == {"inference_batch": 4}
+
+
+@ffmpeg_only
+def test_remote_birefnet_effective_batch_budget_changes_range_fingerprint_and_record(ctx_factory, tmp_path):
+    from rushes.engines import BoundEngine
+    from rushes.engines import remote as rm
+    from rushes.engines.matte import MATTE_FRAME_BUDGET, MatteReq
+    from rushes.engines.matte_birefnet import birefnet
+    from rushes.engines.ports import engine_cache_material
+
+    class BatchClient(rm.Client):
+        def __init__(self, budget):
+            super().__init__(rm.RemoteConfig("http://worker.invalid"))
+            self.budget = budget
+
+        def health(self, max_age=float("inf"), *, wait_s=0):
+            return {
+                "engines": {
+                    birefnet.manifest.id: {
+                        "version": birefnet.manifest.version,
+                        "backends": ["cuda"],
+                        "cache_material": {"cuda": {"inference_batch_limit": 8, "frame_budget": self.budget}},
+                    }
+                }
+            }
+
+    clip = _ramp_clip(tmp_path / "take.mp4")
+    req = MatteReq(clip, 0, 6, FPS)
+    ctx = ctx_factory(**{"matte.params.model": "hr-matting"})
+    ctx.stage = "matte"
+    small = BoundEngine(rm.RemoteEngine(birefnet, BatchClient(64 * 2**20)), ("remote:cuda",))
+    normal = BoundEngine(rm.RemoteEngine(birefnet, BatchClient(MATTE_FRAME_BUDGET)), ("remote:cuda",))
+    assert engine_cache_material(small.engine, "remote:cuda", params=small.params(ctx), req=req) == {"inference_batch": 1}
+    assert engine_cache_material(normal.engine, "remote:cuda", params=normal.params(ctx), req=req) == {"inference_batch": 4}
+    assert small.fingerprint(ctx=ctx, req=req) != normal.fingerprint(ctx=ctx, req=req)
+    normal.note_engine(ctx, "remote:cuda", req)
+    assert ctx.state["stages"]["matte"]["engines"][0]["cache_material"] == {"inference_batch": 4}
 
 
 def test_worker_plan_takes_the_smallest_pipeline_when_memory_allows(monkeypatch):

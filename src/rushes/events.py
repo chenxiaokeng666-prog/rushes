@@ -209,6 +209,8 @@ class Events:
         self._last_progress: dict[str, float] = {}
         self._high: dict[str, float] = {}  # per stage, its highest fraction so far: progress never runs backwards
         self._last_frame: dict[str, float] = {}
+        self._live_busy = False  # a live frame is being read back from a video in the background
+        self._live_thread: threading.Thread | None = None
         self._kept: dict[str, int] = {}  # frames kept so far per stage in this run (the frame history)
         self._devices: set[tuple] = set()
 
@@ -228,6 +230,16 @@ class Events:
     def open_stages(self) -> list[str]:
         with self._lock:
             return list(self._open)
+
+    @contextlib.contextmanager
+    def stage_thread(self, stage: str | None) -> Iterator[None]:
+        """Bind a thread started by ``stage`` so its normal in-stage calls are attributed to that open stage."""
+        old = getattr(self._mine, "stage", None)
+        self._mine.stage = stage
+        try:
+            yield
+        finally:
+            self._mine.stage = old
 
     def _current(self, stage: str | None = None) -> str | None:
         if stage is not None:
@@ -289,6 +301,7 @@ class Events:
         profile: str,
         mode: str | None = None,
         deps: dict[str, list[str]] | None = None,
+        stage_plan: dict[str, dict] | None = None,
     ) -> None:
         with self._lock:
             self._outdir = Path(outdir)
@@ -309,7 +322,15 @@ class Events:
             self._mode = mode
             graph = {k: list(v) for k, v in deps.items()} if deps is not None else None
             self.emit(
-                "run_start", None, stages=list(stages), take=take, outdir=str(outdir), profile=profile, mode=mode, deps=graph
+                "run_start",
+                None,
+                stages=list(stages),
+                take=take,
+                outdir=str(outdir),
+                profile=profile,
+                mode=mode,
+                deps=graph,
+                stage_plan=stage_plan or {},
             )
 
     def refused(self, outdir: Path, stages: list[str], err: RushesError, *, take: str, profile: str) -> None:
@@ -542,6 +563,47 @@ class Events:
         dst = outdir / "work" / LIVE_DIR / f"{stage}.jpg"
         if not LIVE_SAFE:
             return
+        args = (source, t, kind, t_out, piece, alpha, alpha_t, stage, outdir, dst)
+        if isinstance(source, (str, Path)) or isinstance(alpha, (str, Path)):
+            # Reading a frame back from a video seeks and decodes it (seconds on a long 4K recording): never in the
+            # caller's thread, which is often a stage's data path (a remote worker's stream). One grab at a time;
+            # a frame due while one is being made is skipped.
+            with self._lock:
+                if self._live_busy:
+                    return
+                self._live_busy = True
+
+            def grab() -> None:
+                try:
+                    self._make_frame(*args)
+                finally:
+                    with self._lock:
+                        self._live_busy = False
+
+            self._live_thread = threading.Thread(target=grab, name="rushes-live-frame", daemon=True)
+            self._live_thread.start()
+            return
+        self._make_frame(*args)
+
+    def wait_live(self, timeout: float = 30.0) -> None:
+        """Wait for a live frame being read back from a video in the background (tests, and before a run ends)."""
+        th = getattr(self, "_live_thread", None)
+        if th is not None:
+            th.join(timeout)
+
+    def _make_frame(
+        self,
+        source: Any,
+        t: float,
+        kind: str,
+        t_out: float | None,
+        piece: int | None,
+        alpha: Any,
+        alpha_t: float | None,
+        stage: str,
+        outdir: Path,
+        dst: Path,
+    ) -> None:
         try:
             img = _live_image(source, t, alpha, t if alpha_t is None else alpha_t)
             buf = io.BytesIO()

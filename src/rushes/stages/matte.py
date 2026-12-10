@@ -34,19 +34,36 @@ track sample has a face (every frame without a face track).
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import math
 import os
 import shutil
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 
 import numpy as np
 
 from ..artifacts import read_artifact, write_artifact
 from ..cache import hashes_memo, rush_hash
-from ..engines.matte import TAIL_CLONE, MatteReq, decode_range, read_alpha, release_models, write_alpha
+from ..engines import BoundEngine, EngineError
+from ..engines.matte import (
+    MIN_FRAMES,
+    TAIL_CLONE,
+    MatteReq,
+    decode_range,
+    frame_budget,
+    matte_budget,
+    read_alpha,
+    release_models,
+    write_alpha,
+)
+from ..engines.ports import FALLBACK_KINDS
 from ..media import fps_rational, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
+from ..pipeline import cancelled as run_cancelled
 from ..profiles import COARSE_MATTES
 from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
 from ..timeline import load_pieces, output_fps
@@ -58,6 +75,14 @@ DIR = "matte"
 STATIC_ACTIVITY = 0.04
 CHECK_EVERY = 5  # the refinement's blockiness is measured on every 5th frame (its area loss on every frame)
 REFINE_ALGO = "matte-refine/2"  # bump when picture.refine changes its pixels (range cache key of refined pieces)
+PIPELINE_AHEAD = 2  # the piece being posted plus at most two upload/infer pieces
+PIPELINE_FRAMES = 16  # useful queue depth per concurrent piece; each task's internal plan is capped to its share
+
+
+def _pipeline_bytes(frames: int, width: int, height: int, overlap: int = 0) -> int:
+    """Conservative bytes represented by a queued piece: its RGB frames, including range-cache overlap."""
+    queued = max(MIN_FRAMES, min(PIPELINE_FRAMES, frames + 2 * overlap))
+    return queued * max(1, width) * max(1, height) * 3
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
@@ -327,7 +352,8 @@ def matte(ctx: Ctx) -> None:
     role = _role(ing)
     placed = load_pieces(ctx, role)
     rush_path, offset = (placed[0][1], placed[0][2]) if placed else (Path(ing[role]), 0.0)
-    if video_stream(probe(rush_path)) is None:
+    stream = video_stream(probe(rush_path))
+    if stream is None:
         raise StageFailed(f"matte: {rush_path.name} has no video stream", fix="check the camera file; re-run ingest")
     out_fps = output_fps(edl, ing)
     n_rush = rush_frames(rush_path, out_fps)
@@ -348,45 +374,197 @@ def matte(ctx: Ctx) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     recs: dict[str, dict] = {}
     total = sum(q.frames for q, _, _ in placed)
+    work = []
     before = 0
+    for k, (p, _, _) in enumerate(placed):
+        raw0 = round((p.src0 + offset) * out_fps)
+        s0, s1 = piece_range(p, out_fps, out_fps, offset=offset)
+        reason = _coverage(p, raw0, n_rush, role, out_fps)
+        if reason is None and _has_face(rush, p.src0, p.src1) is False:
+            reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
+        work.append((k, p, raw0, s0, s1, reason, before))
+        before += p.frames
+
+    runnable = [item for item in work if item[5] is None]
+    width, height = int(stream["width"]), int(stream["height"])
+    fallback_lock = threading.Lock()
+
+    def run_all(active: BoundEngine) -> None:
+        nonlocal counts
+        recs.clear()
+        if cache is not None:
+            counts = active.record(ctx).setdefault("refine_cache", {"hits": 0, "misses": 0})
+        client = getattr(active.engine, "client", None) if active.backend.startswith("remote:") else None
+        cancel_remote = getattr(active.engine, "cancel_all", None) or (client.cancel_all if client is not None else None)
+        cancel_hooks = None
+        if cancel_remote is not None:
+            cancel_hooks = ctx._shared.setdefault("cancel_hooks", set())
+            cancel_hooks.add(cancel_remote)
+        executor = ThreadPoolExecutor(1 + PIPELINE_AHEAD, thread_name_prefix="rushes-matte-piece") if client else None
+        futures: dict[int, Future] = {}
+        weights: dict[int, int] = {}
+        active_ranges: set[tuple[int, int]] = set()
+        submit_at = used = 0
+        failed = threading.Event()
+        failure_lock = threading.Lock()
+        fallback_errors: list[EngineError] = []
+        overlap = math.ceil(active.manifest.overlap_s * out_fps - 1e-9)
+
+        def run_piece(item):  # noqa: ANN001,ANN202
+            k, p, _, s0, s1, _, before_piece = item
+            if failed.is_set() or run_cancelled(ctx):
+                raise KeyboardInterrupt("matte run cancelled before the remote call")
+            with ctx.events.stage_thread(ctx.stage):
+                with ctx.events.piece(
+                    piece=k,
+                    pieces=len(placed),
+                    before=before_piece,
+                    frames=p.frames,
+                    total=total,
+                    t_out0=p.out0,
+                    fps=out_fps,
+                    kind="matte",
+                    source=rush_path,
+                    src_t0=s0 / out_fps,
+                ):
+                    limit = _pipeline_bytes(p.frames, width, height, overlap) if client is not None else matte_budget()
+                    with frame_budget(limit):
+                        req = MatteReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps, seed_mask=None)
+                        return active.run(req, ctx)
+
+        def stop_peers(future: Future) -> None:
+            if future.cancelled():
+                return
+            try:
+                error = future.exception()
+            except BaseException:
+                error = True
+            if error is not None:
+                if isinstance(error, EngineError) and error.kind in FALLBACK_KINDS and error.fallback:
+                    with failure_lock:
+                        if not fallback_errors:
+                            fallback_errors.append(error)
+                failed.set()
+                if cancel_remote is not None:
+                    cancel_remote()
+
+        def fill() -> None:
+            nonlocal submit_at, used
+            if executor is None:
+                return
+            budget = matte_budget()
+            while submit_at < len(runnable) and len(futures) < 1 + PIPELINE_AHEAD and not failed.is_set():
+                item = runnable[submit_at]
+                k, p = item[0], item[1]
+                span = (item[3], item[4])
+                weight = _pipeline_bytes(p.frames, width, height, overlap)
+                if futures and (used + weight > budget or span in active_ranges):
+                    break
+                future = executor.submit(run_piece, item)
+                future.add_done_callback(stop_peers)
+                futures[k], weights[k] = future, weight
+                active_ranges.add(span)
+                used += weight
+                submit_at += 1
+
+        fill()
+        pipeline_ok = False
+        try:
+            for k, p, raw0, s0, s1, reason, before in work:
+                key = f"{k:04d}"
+                dst = out_dir / f"{key}.mkv"
+                if reason:
+                    dst.unlink(missing_ok=True)
+                    recs[key] = {
+                        "engine": None,
+                        "backend": None,
+                        "fps": out_fps,
+                        "frames": p.frames,
+                        "src": [raw0, raw0 + p.frames],
+                    }
+                    recs[key] |= {"stability": None, "area": None, "skipped": reason}
+                    log(f"matte: piece {key} skipped ({reason})")
+                    done = before + p.frames
+                    ctx.events.progress(piece=k, pieces=len(placed), frames=done, fraction=done / max(1, total))
+                    continue
+                if executor is None:
+                    res = run_piece((k, p, raw0, s0, s1, reason, before))
+                else:
+                    while True:
+                        try:
+                            res = futures[k].result(timeout=0.2)
+                            break
+                        except TimeoutError:
+                            if run_cancelled(ctx):
+                                raise KeyboardInterrupt("matte run cancelled") from None
+                    used -= weights.pop(k)
+                    futures.pop(k)
+                    active_ranges.discard((s0, s1))
+                    fill()
+                if int(res.frames) != p.frames:
+                    raise StageFailed(f"matte: piece {key} has {res.frames} alpha frames; the piece has {p.frames}")
+                _link(Path(res.alpha), dst)
+                if cache is not None:
+                    hit, checks = _refine_piece(ctx, cache, rhash or "", rush_path, s0, s1, out_fps, dst, method)
+                    counts["hits" if hit else "misses"] += 1
+                static, face = _frame_flags(rush, s0, p.frames, out_fps, offset)
+                stats = alpha_stats(dst, static, face)
+                recs[key] = {"engine": active.manifest.id, "backend": active.backend, "fps": out_fps, "frames": p.frames}
+                recs[key] |= {"src": [s0, s1], **stats}
+                if cache is not None:
+                    recs[key] |= {"refine": method, "refine_area_loss": checks["area_loss"]}
+                    recs[key]["refine_blockiness"] = checks["blockiness"]
+                log(f"matte: piece {key} {p.frames} frames, stability {stats['stability']}, area {stats['area']}")
+                m = p.frames // 2 / out_fps
+                ctx.events.frame(rush_path, t=s0 / out_fps + m, alpha=dst, alpha_t=m, kind="matte", piece=k, t_out=p.out0 + m)
+                done = before + p.frames
+                ctx.events.progress(piece=k, pieces=len(placed), frames=done, fraction=done / max(1, total))
+            pipeline_ok = True
+        finally:
+            if executor is not None:
+                if not pipeline_ok:
+                    failed.set()
+                    if cancel_remote is not None:
+                        cancel_remote()
+                    for future in futures.values():
+                        future.cancel()
+                executor.shutdown(wait=True, cancel_futures=True)
+                if not pipeline_ok and cancel_remote is not None:
+                    cancel_remote()
+                if cancel_remote is not None and cancel_hooks is not None:
+                    cancel_hooks.discard(cancel_remote)
+            if not pipeline_ok and fallback_errors and not run_cancelled(ctx):
+                raise fallback_errors[0]
+
     try:
-        for k, (p, _, _) in enumerate(placed):
-            key = f"{k:04d}"
-            raw0 = round((p.src0 + offset) * out_fps)
-            s0, s1 = piece_range(p, out_fps, out_fps, offset=offset)  # the output rate: s1 - s0 == p.frames
-            dst = out_dir / f"{key}.mkv"
-            reason = _coverage(p, raw0, n_rush, role, out_fps)
-            if reason is None and _has_face(rush, p.src0, p.src1) is False:
-                reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
-            if reason:
-                dst.unlink(missing_ok=True)
-                recs[key] = {"engine": None, "backend": None, "fps": out_fps, "frames": p.frames, "src": [raw0, raw0 + p.frames]}
-                recs[key] |= {"stability": None, "area": None, "skipped": reason}
-                log(f"matte: piece {key} skipped ({reason})")
-                before += p.frames
-                ctx.events.progress(piece=k, pieces=len(placed), frames=before, fraction=before / max(1, total))
-                continue
-            with ctx.events.piece(piece=k, pieces=len(placed), before=before, frames=p.frames, total=total, t_out0=p.out0,
-                                  fps=out_fps, kind="matte", source=rush_path, src_t0=s0 / out_fps):  # fmt: skip
-                res = bound.run(MatteReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps, seed_mask=None), ctx)
-            if int(res.frames) != p.frames:
-                raise StageFailed(f"matte: piece {key} has {res.frames} alpha frames; the piece has {p.frames}")
-            _link(Path(res.alpha), dst)
-            if cache is not None:
-                hit, checks = _refine_piece(ctx, cache, rhash or "", rush_path, s0, s1, out_fps, dst, method)
-                counts["hits" if hit else "misses"] += 1
-            static, face = _frame_flags(rush, s0, p.frames, out_fps, offset)
-            stats = alpha_stats(dst, static, face)
-            recs[key] = {"engine": bound.manifest.id, "backend": bound.backend, "fps": out_fps, "frames": p.frames}
-            recs[key] |= {"src": [s0, s1], **stats}
-            if cache is not None:
-                recs[key] |= {"refine": method, "refine_area_loss": checks["area_loss"]}
-                recs[key]["refine_blockiness"] = checks["blockiness"]
-            log(f"matte: piece {key} {p.frames} frames, stability {stats['stability']}, area {stats['area']}")
-            m = p.frames // 2 / out_fps  # live frame (throttled): the source with the mask laid over it
-            ctx.events.frame(rush_path, t=s0 / out_fps + m, alpha=dst, alpha_t=m, kind="matte", piece=k, t_out=p.out0 + m)
-            before += p.frames
-            ctx.events.progress(piece=k, pieces=len(placed), frames=before, fraction=before / max(1, total))
+        if bound.backend.startswith("remote:"):
+            remote_bound = copy.copy(bound)
+            if isinstance(remote_bound, BoundEngine):
+                remote_bound.backends = (bound.backend,)
+                remote_bound.local = None
+                remote_bound.notices = list(bound.notices)
+            try:
+                run_all(remote_bound)
+            except EngineError as error:
+                if error.kind not in FALLBACK_KINDS or not error.fallback:
+                    raise
+                with fallback_lock:
+                    local = bound.local or ctx.engines.select("matte", remote="off")
+                    stage_rec = bound.record(ctx)
+                    stage_rec.clear()  # completed peers are discarded; the finished record names one backend only
+                    dest = f"{local.manifest.id}:{local.backend}"
+                    stage_rec["fallbacks"] = [{"from": f"{bound.manifest.id}:{bound.backend}", "to": dest, "kind": error.kind}]
+                    notice = error.renotice(local.manifest.id, local.backend) if error.renotice is not None else error.notice
+                    if notice is not None:
+                        stage_rec["notices"] = [{**notice, "to": dest}]
+                    log(
+                        f"{bound.manifest.id}: {error.kind} on {bound.backend} ({error.message}); "
+                        f"re-running every matte piece with {local.manifest.id} on {local.backend}"
+                    )
+                    bound = local
+                    run_all(bound)
+        else:
+            run_all(bound)
     finally:
         release_models()  # ONNX sessions are big (several GB on CPU): not kept past the stage
     if cache is not None:

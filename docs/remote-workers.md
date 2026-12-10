@@ -23,6 +23,10 @@ input files), and the token is sent over **plain HTTP** unless a TLS proxy is in
 
    Do not install `onnxruntime` (CPU) into the same environment: the two packages overwrite each other. The worker
    loads the CUDA and cuDNN libraries from those pip wheels at start, so no system CUDA install is needed.
+   Client and worker releases are deployed together. Protocol 3 requires the client and worker to use the same
+   protocol major, and matte engine outputs are not cross-version compatible. In particular, dynamic BiRefNet
+   batching intentionally changes the source-derived `matte/birefnet` manifest version. `rushes doctor` reports
+   `worker matte/birefnet version X, client Y: update the worker` and keeps that engine local until the worker matches.
 2. Fetch the models the engines need, on the worker: `rushes models fetch birefnet-portrait` (set `RUSHES_MODELS`
    to choose where they go). The model registry ships inside the package, so this works from any folder.
 3. Create a token (at least 16 characters) in a file only the worker's user can read:
@@ -53,6 +57,19 @@ rushes run ./take
 `state.json` records the backend each stage used (`remote:cuda`) and any fallback (`{"from": "remote:cuda", "to":
 "cpu", "kind": "unavailable"}`).
 
+At run start, before ingest, Rushes plans matte, depth and faster-whisper ASR completely. A configured worker gets a
+bounded cold-start window (`hardware.remote_cold_start_s`, 90 seconds by default) with exponential-backoff health
+retries. If it answers inside that window, its GPU lane is used. The worker health manifest advertises which
+registry models are actually fetched; Rushes resolves `model = "auto"` separately for the worker and each possible
+local fallback, then verifies all of them. A worker missing its selected model is skipped with the worker-side fix
+(`rushes models fetch <id>`), and the local lane is planned. A missing local model is fetched before ingest only when
+`models.auto_fetch_core = true`; otherwise the run fails immediately with that same exact command. Model absence is
+never first discovered after a heavy stage has started.
+
+The resulting engine, concrete model, lane, candidates, decision and cold-start wait are in the `run_start` event and
+`work/schedule.json`; `rushes status --json` and the serve status endpoint expose the same planned values. `rushes
+doctor` reports the planned lane/model without starting a run and explains a worker model mismatch.
+
 | Variable | Meaning |
 |---|---|
 | `RUSHES_REMOTE_URL` | `http(s)://host:port[/prefix]` of the worker, or of a proxy in front of it. Unset = no remote worker. |
@@ -61,6 +78,7 @@ rushes run ./take
 | `RUSHES_REMOTE_PROBE_TIMEOUT` | Seconds to wait for the worker's health check (default 10). Raise it when a proxy wakes the GPU machine first. |
 | `RUSHES_REMOTE_WAKE` | A command that wakes the worker's machine and starts the worker (Wake-on-LAN, a supervisor call). Run once when the worker does not answer; health is then retried. |
 | `RUSHES_REMOTE_WAKE_TIMEOUT` | Seconds to keep retrying after the wake command (default 180). |
+| `RUSHES_REMOTE_TINY_FRAMES` | Remote proxy-frame threshold for coalescing concurrently prepared short matte pieces into one job (default 48; `0` disables). |
 
 With `hardware.accel = "auto"` (the default) a configured, healthy worker is used whenever it helps, also on a
 machine without any GPU:
@@ -94,7 +112,7 @@ machine without any GPU:
 `hardware.accel = "cpu"` keeps everything local. `hardware.accel = "cuda"` (or another model backend) uses the worker
 only when it offers that backend.
 
-Four profile keys control the worker per profile; the URL and the token stay in the environment, never in a profile:
+Five profile keys control the worker per profile; the URL and the token stay in the environment, never in a profile:
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -102,6 +120,7 @@ Four profile keys control the worker per profile; the URL and the token stay in 
 | `hardware.remote_families` | `[]` | Families the worker may run, e.g. `["matte"]`. Empty = every family with a GPU backend. With `RUSHES_REMOTE_FAMILIES` also set, a family must be in both. |
 | `hardware.remote_busy` | `"wait"` | What a run does when the worker is busy: `wait`, `fallback` or `fail` (see below). |
 | `hardware.remote_wait_max` | `1800` | Seconds a run may wait in total for a busy worker before it falls back. |
+| `hardware.remote_cold_start_s` | `90` | Seconds run preflight retries unavailable health checks before it plans local lanes; `0` makes one attempt. |
 
 ### When the worker is busy
 
@@ -169,6 +188,7 @@ is in the key already). Changing it never re-runs a finished stage. A busy worke
 | `--busy-cmd` | none | Run before every job, and again once the job holds the GPU (it may have waited behind another one): a non-zero exit refuses the job (its first output line is the reason) and the client falls back. Use it to keep the GPU for games or other work. |
 | `--idle-exit` | `0` (never) | Exit after this many seconds without a request, so a supervisor can start the worker on demand. |
 | `--max-blob-gb` | `20` | Uploaded input files kept for reuse, completed and in-progress uploads together; the oldest are evicted first, and a file larger than the store is refused. |
+| `--max-inflight` | `2` | Requests allowed to decode/encode or transfer concurrently. GPU model calls stay bounded and ordered by the inference gate; values below 2 are raised to 2. |
 | `--root` | `<user cache>/rushes/worker` | Work folder: `blobs/` (inputs by sha256) and `jobs/` (one folder per job, deleted after the client fetches the result, or after an hour). |
 
 `GET /v1/health` includes `machine`, the GPU's name when `nvidia-smi` can read it; `rushes bench` uses it to label
@@ -188,23 +208,36 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   concrete value is what the worker runs, what the cache keys hold and what `state.json` records under `resolved`, so
   two workers with different GPUs never share a cache entry. A worker that does not report its memory (an older
   version) gets the engine's unknown-memory choice (BiRefNet: `general-lite`); update it, or name the model.
-- **Matting sends a proxy, not the rush (protocol 2).** For `matte/birefnet` the client decodes only the requested
+- **Matting sends a proxy, not the rush (protocol 3).** For `matte/birefnet` the client decodes only the requested
   range (plus the temporal overlap), squashes each frame to the model's square input (1024 x 1024, or 2048 x 2048
   for `hr-matting`) exactly as a local run does, and writes it losslessly (FFV1). The worker infers each frame and
   returns the low-resolution alpha (1024 px wide, 16-bit FFV1). The client then lifts it onto its own
   full-resolution frames: guided upsample, temporal filter, feather, encode. So the worker never decodes, filters or
-  encodes 4K, the GPU is never left waiting on its CPU, and a remote result is bit-identical to a local run of the
-  same model on the same backend. On the 4K NASA interview, a 124-frame piece moves about 62 MB up (the proxy; 150 MB for 10 s) and
+  encodes 4K and the GPU is never left waiting on its CPU. On the 4K NASA interview, a 124-frame piece moves about 62 MB up (the proxy; 150 MB for 10 s) and
   about 4 MB down (the low-resolution alpha). Protocol 1 uploaded the whole 6.3 GB source file and downloaded the
   4K alpha (about 45-70 MB for the same piece).
+- **Pieces overlap without changing pixels.** The client keeps the current piece plus at most two pieces ahead,
+  bounded by `RUSHES_MATTE_BUDGET_MB` using each piece's in-flight frame count x source resolution. Thus upload and
+  worker inference for piece N+1 can run while piece N is lifted, temporally filtered, feathered and encoded locally.
+  Results are consumed in EDL order. Concurrent tiny pieces below `RUSHES_REMOTE_TINY_FRAMES` share one worker job and
+  are split before the unchanged per-piece post-processing, so temporal state never crosses a cut. Any error cancels
+  the other jobs.
+- **Worker inference is batched and overlapped.** At least two requests may be in flight: their proxy decode,
+  preprocessing, result encode and network transfer run around a single bounded model gate. A model that accepts a
+  batch receives several ordered frames per call (`RUSHES_MATTE_BATCH`; otherwise 4 frames by default, 8 on a GPU
+  with at least 24 GB). The worker advertises that limit and its frame-memory budget; before a request runs the client
+  and worker derive the same effective width from those settings and the resolved model/source geometry. Batch
+  boundaries restart at every piece, including pieces sharing one transport job. The effective width is included in
+  the range-cache engine fingerprint and recorded in `state.json` as `engines[].cache_material.inference_batch`, so
+  different widths never share cached bytes. A fixed-batch ONNX export safely falls back to one-frame calls.
 - **Inputs once.** Files in a request are uploaded in chunks under their sha256 and reused by later requests, so an
   input (a whole file for other engines) is sent once even when it is processed in many ranges.
 - **Results as files.** The worker returns the result with file references, the client downloads them into the
   engine's scratch folder, and the result then looks exactly like a local one (the range cache, trimming and stitching
   are unchanged).
 - **Typed errors cross the wire.** `bad_input` and `failed` from the worker fail the stage as they would locally.
-  Network errors, a refused token, a busy worker or `unavailable`/`oom` on the worker's GPU move the run to the next
-  backend, and the fallback is recorded.
+  Network errors, a refused token, a busy worker or `unavailable`/`oom` on the worker's GPU cancel concurrent matte
+  peers and restart every piece on one local backend; the fallback is recorded and late remote results are discarded.
 - **One health answer per process.** A process asks each worker configuration (URL, token, timeouts) for its health
   once and keeps the answer for the rest of the process, including "did not answer" after the wake command: a run
   probes and wakes a worker at most once, not once per cache key. The command line starts a new process per run, so
@@ -212,14 +245,20 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   fresh answer after the worker came back or changed calls `rushes.engines.remote.reset_clients()`.
 - **Only stages that asked.** A disabled stage's cache key never contacts the worker, and the thumbnails cut-out uses
   the worker only when `matte.enabled = true`; with matte off it runs its one still per candidate locally.
-- **One job at a time** per worker. A second client waits for the GPU.
+- **Leases and cancellation.** A protocol-3 client gives every job an id and a 20-second lease, renewed every 5
+  seconds. Ctrl-C, SIGTERM, a run cancellation, a peer-piece error, or a broken streaming connection sends DELETE and
+  trips the same cooperative cancel flag. Cancellation stops that run's heartbeats before DELETE, retries a failed
+  DELETE once, and never cancels another run that shares the process-global client. Thus lease expiry remains the
+  backstop when DELETE fails. It stops matte decode and inference no later than the current model call plus the
+  lease-check interval.
 - **Sleep.** On Windows the worker holds a "system required" power request while a job runs and releases it when the
   job ends, so the machine cannot sleep mid-job and an idle worker never keeps it awake. If it sleeps or the worker
   is stopped anyway, the broken connection counts as `unavailable` and the run falls back to local backends.
 
-Protocol reference (version 2): see the module docstring of `rushes.engines.remote`. A worker and a client that speak
-different versions refuse each other at the health check ("remote worker speaks protocol 1, not 2"), and the run
-stays local. Update Rushes on both machines together.
+Protocol reference (version 3.0): see the module docstring of `rushes.engines.remote`. Client and worker must use the
+same protocol major. A protocol 2 worker is refused at health with instructions to update it, and the run stays local.
+Protocol compatibility does not override engine-manifest compatibility: install the same Rushes build on the client
+and worker. A manifest mismatch is named by doctor/preflight and that backend is not selected.
 
 ## Measure it
 
