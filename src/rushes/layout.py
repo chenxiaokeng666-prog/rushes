@@ -21,9 +21,10 @@ profile sets its own (``share``, ``first_beat_s``).
    other languages bring their own. Units that start before ``first_beat_s`` are not allowed the face.
 3. **Solve** (``auto``). A dynamic programme over (unit boundary, face time so far) chooses alternating face / screen
    segments. First, in every state of the programme, the least screen over ``max_screen_s`` (frames); then the most
-   ``sum over face units of value * seconds - sum over screen segments of spread * (seconds / target_gap_s) ** 2
+   ``sum over face units of value * seconds - sum over screen segments of spread * (x ** 2 + x ** 4 / 4), where
+   x = seconds / target_gap_s
    (only between two beats) - sum over face segments of HOLD * (seconds / max_s) ** 2 - SWITCH * segments`` (the
-   squares spread the beats out and keep each one short). A face segment lasts ``min_s``..``max_s`` and holds no
+   convex gap cost spreads the beats out; the hold cost keeps each one short). A face segment lasts ``min_s``..``max_s`` and holds no
    forbidden unit; a screen segment between two faces lasts at least ``min_screen_s`` and holds no pinned unit. A
    screen stretch over ``max_screen_s`` with room for a beat inside it is never searched (splitting it there is legal
    and leaves less over the limit), and a screen stretch only starts where a face segment can end, which keeps the
@@ -488,7 +489,8 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
         ok = (pin[j] - pin[i] == 0) & ((dur >= gap - 1e-9) | (i == 0) | (j == n))
         inner = (i > 0) & (j < n)
         excess = np.maximum(0, (fr[j] - fr[i]) - cap)
-        cost = np.where(inner, c["spread"] * (dur / tgap) ** 2, 0.0) + SWITCH
+        scaled = dur / tgap
+        cost = np.where(inner, c["spread"] * (scaled**2 + scaled**4 / 4), 0.0) + SWITCH
         if i[0]:  # what precedes a screen segment starting at i: a face segment ending there
             prev, po = F[i], OF[i]
         else:  # ... or the start of the video
@@ -768,7 +770,8 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
                 continue
             dur = B[j] - B[i]
             excess = max(0, int(fr[j] - fr[i]) - cap)
-            cost = (c["spread"] * (dur / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH
+            scaled = dur / tgap
+            cost = (c["spread"] * (scaled**2 + scaled**4 / 4) if i > 0 and j < n else 0.0) + SWITCH
             prev = initial if i == 0 else F[i]
             for face, (over, score, _, _, _) in entries(prev):
                 if over + excess <= max_over:

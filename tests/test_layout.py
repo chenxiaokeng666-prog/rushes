@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from rushes import layout as L
@@ -341,7 +341,8 @@ def test_exact_face_frames_up_to_buckets():
             assert abs(res.share - share) <= c["share_band"] + 1e-9, (share, res.share, sorted(band)[:3])
 
 
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=1000, deadline=None)
+@example(n=31, seed=319)
 @given(n=st.integers(min_value=30, max_value=60), seed=st.integers(min_value=0, max_value=10_000))
 def test_a_third_spreads_over_the_runtime(n, seed):
     """share 0.33 on a long take: no gap between beats over max_screen_s, and beats in the middle, not only the ends."""
