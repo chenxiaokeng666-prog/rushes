@@ -32,7 +32,8 @@ SCHEMA_ID = "rushes.event/1"
 SCHEMA_FILE = Path(__file__).parent / "data" / "schema" / "event.schema.json"
 WORK_FILE = "events.ndjson"  # work/events.ndjson
 TERMINAL = ("done", "error")
-IN_STAGE = ("progress", "preview", "gate", "frame", "device")
+IN_STAGE = ("progress", "preview", "gate", "frame", "device", "notice")
+NOTICE_KINDS = ("warning", "notice")
 LIVE_DIR = "live"  # work/live/<stage>.jpg: the latest live frame of each stage
 LIVE_WIDTH = 480
 LIVE_QUALITY = 70
@@ -313,6 +314,15 @@ class Events:
             if self._stage is None:
                 return
             self.emit("gate", self._stage, gate=name, ok=bool(ok), warn_only=bool(warn_only))
+
+    def notice(self, kind: str, message: str, *, fix: str = "", models: list[str] | None = None) -> None:
+        """Something the user should know or fix while the running stage goes on in a degraded way (a missing model):
+        ``kind`` warning or notice, ``message``, ``fix`` (one command, for the GUI to offer), ``models`` it names."""
+        with self._lock:
+            if self._stage is None:
+                return
+            extra = {"models": list(models)} if models else {}
+            self.emit("notice", self._stage, kind=kind, message=message[:2000], fix=fix, **extra)
 
     def device(self, backend: str, engine: str | None = None) -> None:
         """Where the running stage's engine runs (``cpu``, ``gpu:<backend>``, ``remote:<machine>``); once per engine

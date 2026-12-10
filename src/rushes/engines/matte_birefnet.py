@@ -65,6 +65,19 @@ def _model(name: str) -> Path:
         raise EngineError("unavailable", f"model {mid} is not downloaded", fix=f"rushes models fetch {mid}") from e
 
 
+def missing_model(model: str = "auto", backend: str = "cpu") -> str | None:
+    """The registry id of the BiRefNet model ``model`` (``auto``: what `auto_model` picks on ``backend``) when
+    onnxruntime is installed here but the model is not downloaded (a download fixes it); None otherwise."""
+    if importlib.util.find_spec("onnxruntime") is None:
+        return None
+    name = auto_model(backend)[0] if model == "auto" else model
+    try:
+        _model(name)
+    except EngineError:
+        return MODELS.get(name)
+    return None
+
+
 def unavailable_reason(model: str = "auto", backend: str = "cpu") -> str:
     """Why ``matte/birefnet`` with ``model`` (``auto``: what `auto_model` picks on ``backend``) cannot run here (with
     the fix), or ""."""

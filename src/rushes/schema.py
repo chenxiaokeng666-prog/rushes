@@ -35,7 +35,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "max_memory_gb": (
             F,
-            "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM).",
+            "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower).",
             {"minimum": 0},
         ),
         "remote": (
@@ -80,6 +80,15 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Size cap, in GB, of the per-piece range cache that heavy engines (matte, depth, ...) share in the user cache "
             "folder; least-recently-used entries are pruned past it. `rushes cache gc` prunes on demand.",
             {"minimum": 0},
+        ),
+    },
+    "models": {
+        "auto_fetch_core": (
+            B,
+            "Fetch a missing permissive model a stage needs (the core set: `rushes models fetch --core`; the thumbnail "
+            "cut-out's BiRefNet) on first need, with progress events, instead of degrading with a warning. Off by "
+            "default: runs never touch the network unless this is on.",
+            {},
         ),
     },
     "ingest": {
