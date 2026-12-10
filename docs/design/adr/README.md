@@ -28,6 +28,7 @@ or rewrite one.
 | [0018](0018-reproducible-examples-and-showcase.md) | Examples fetched by hash, compared by tolerance; `rushes showcase` built from stage outputs | Proposed |
 | [0019](0019-web-ui-svelte-web-first.md) | The UI is a Svelte 5 web app served by `rushes serve`; web first, a desktop shell later | Proposed |
 | [0020](0020-stage-graph-and-placement.md) | Stage graph from declared data dependencies; a DAG scheduler places stages on lanes | Proposed |
+| [0021](0021-presenter-appearances-layout-stage.md) | Presenter appearances: a `layout` stage solves face spans on whole sentences | Proposed |
 
 "Accepted" records what v0.1 already does. "Proposed" becomes "Accepted" when the maintainer approves
 [DESIGN.md](../DESIGN.md).

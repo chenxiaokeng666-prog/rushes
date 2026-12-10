@@ -214,7 +214,7 @@ def drop_mezzanine(ctx: Ctx) -> None:
     needs=[
         *(f"work/{f}" for f in ("edl.json", "ingest.json", "words_out.json", "mix.wav", "picture.json", "sentences.json")),
         *("work/redact.json", "work/analysis.json", "work/mezz.json", "work/mezz/**", "work/overlays/*.json"),
-        *("work/camoverlay/**", "work/graphics/**", "work/broll/**", "out/qa.json"),
+        *("work/camoverlay/**", "work/graphics/**", "work/broll/**", "work/layout/**", "out/qa.json"),
     ],
     writes=[
         "work/short*.ass",

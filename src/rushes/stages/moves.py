@@ -108,19 +108,32 @@ def move_edits(ctx: Ctx) -> list:
 
 
 def _covered(ctx: Ctx) -> list:
-    """``[a, b, id, 0]`` of every B-roll span (work/broll.json): its opaque frames (``rushes.broll.opaque_frames``,
-    frame-exact against the render's fades), where the A-roll is off screen."""
+    """``[a, b, id, 0]`` of every B-roll span (work/broll.json) and face beat (work/layout.json): their opaque frames
+    (``rushes.broll.opaque_frames``, frame-exact against the render's fades; a face beat's morph frames are camoverlay's
+    and not opaque), where the A-roll is off screen."""
+    import math  # noqa: PLC0415
+
     from ..broll import opaque_frames  # noqa: PLC0415
     from .broll import load_spans  # noqa: PLC0415
+    from .layout import face_spans  # noqa: PLC0415
 
     edl = _read(ctx, "edl") or {}
     fps = output_fps(edl, _read(ctx, "ingest"))
     card = bool(ctx.p("camoverlay.enabled", False))  # a screen+cam span shows the A-roll in a presenter card: it hides nothing
-    return [
+    out = [
         [*ab, str(s["id"]), 0]
         for s in load_spans(ctx)
         if not (card and s.get("layout") == "screen+cam") and (ab := opaque_frames(s, fps))
     ]
+    for f in face_spans(ctx):
+        f0, f1 = int(f["f0"]), int(f["f1"])
+        n_in, n_out = (int(x) for x in f.get("transition_frames") or [0, 0])
+        fin, fout = (float(x) for x in f.get("fade") or [0.0, 0.0])
+        a0 = f0 + n_in if fin <= 0 else max(f0, math.ceil((float(f["out0"]) + fin) * fps - 1e-4) + 2)
+        b0 = f1 - n_out if fout <= 0 else min(f1, math.floor((float(f["out1"]) - fout) * fps + 1e-4) + 1)
+        if b0 > a0:
+            out.append([a0, b0, str(f["id"]), 0])
+    return sorted(out)
 
 
 def _cards(ctx: Ctx) -> list:
@@ -171,9 +184,10 @@ def delivery(ctx: Ctx, sentences: list[dict], words: list[dict]) -> dict[int, di
 def _inputs(ctx: Ctx) -> list:
     # move_edits writes work/edits_moves.json while the key is computed (as captions does with edits_captions.json)
     from .broll import broll_input  # noqa: PLC0415
+    from .layout import layout_input  # noqa: PLC0415
 
     voice = [ctx.w("voice.wav")] if ctx.w("voice.wav").exists() else []  # the delivery cues read the voice track
-    return [ctx.w(f"{n}.json") for n in INPUTS] + voice + move_edits(ctx) + broll_input(ctx)
+    return [ctx.w(f"{n}.json") for n in INPUTS] + voice + move_edits(ctx) + broll_input(ctx) + layout_input(ctx)
 
 
 @stage(
@@ -181,7 +195,7 @@ def _inputs(ctx: Ctx) -> list:
     reads=["moves", "render.width", "render.height", "camoverlay.enabled"],
     inputs=_inputs,
     outputs=["work/moves.json"],
-    needs=[*(f"work/{n}.json" for n in (*INPUTS, "broll")), "work/voice.wav"],  # voice.wav: the delivery cues
+    needs=[*(f"work/{n}.json" for n in (*INPUTS, "broll", "layout")), "work/voice.wav"],  # voice.wav: the delivery cues
     writes=["work/edits_moves.json"],
 )
 def moves(ctx: Ctx) -> None:

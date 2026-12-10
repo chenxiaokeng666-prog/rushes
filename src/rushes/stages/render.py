@@ -308,7 +308,7 @@ def in_source_order(pieces: list[dict]) -> bool:
     needs=[
         *(f"work/{f}" for f in ("edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "redact.json")),
         *("work/words_out.json", "work/mezz.json", "work/mezz/**", "work/overlays/*.json"),
-        *("work/camoverlay/**", "work/graphics/**"),  # the overlay clips the manifests name
+        *("work/camoverlay/**", "work/graphics/**", "work/layout/**"),  # the overlay clips the manifests name
         *("work/moves.json", "work/broll/**", "work/sfx.json", "work/mix_sfx.wav"),
     ],
     writes=[
