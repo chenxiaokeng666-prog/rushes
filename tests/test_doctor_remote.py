@@ -190,6 +190,11 @@ def test_display_url_drops_credentials_query_and_fragment(url, shown):
     assert rm.display_url(url) == shown
 
 
+def test_display_url_redacts_a_credential_shaped_path_segment():
+    key = "sk-Z9_Z9_Z9_Z9_Z9_Z9_Z9_"
+    assert rm.display_url(f"https://worker.test/api/{key}/run") == "https://worker.test/api/[redacted]/run"
+
+
 # ---------------------------------------------------------------------------------------------- review fixes
 @pytest.mark.parametrize(
     ("url", "shown"),

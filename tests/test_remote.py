@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import threading
 import time
 from dataclasses import dataclass
@@ -905,6 +906,45 @@ def test_redact_url_redacts_credential_query_parameters_case_insensitively(name)
 
 def test_redact_url_redacts_mixed_case_query_credentials():
     assert rm.redact_url("https://host/x?Key=abc&PASSWORD=def") == ("https://host/x?Key=[redacted]&PASSWORD=[redacted]")
+
+
+@pytest.mark.parametrize(
+    "secret",
+    (
+        "AKIA0123456789ABCDEF",
+        "ghp_" + "a" * 36,
+        "xoxb-1234567890-abcd",
+        "sk-Z9_Z9_Z9_Z9_Z9_Z9_Z9_",
+        "AIza" + "a" * 35,
+        "-----BEGIN PRIVATE KEY-----",
+        "eyJ" + "a" * 10 + "." + "b" * 10 + "." + "c" * 10,
+        "my api key is extremely-secret",
+    ),
+)
+def test_redact_url_uses_every_scan_secret_signature_anywhere(secret):
+    text = f"before/segment/{secret}/after"
+    assert secret not in rm.redact_url(text)
+
+
+def test_worker_log_and_protocol_error_text_are_redacted():
+    key = "sk-Z9_Z9_Z9_Z9_Z9_Z9_Z9_"
+
+    class Reply:
+        def __enter__(self):
+            return iter((json.dumps({"log": f"at /api/{key}"}).encode(), b'{"ok": true, "job": "abcd1234"}'))
+
+        def __exit__(self, *args):
+            return None
+
+    client = rm.Client(cfg("https://worker.test"))
+    client._req = lambda *args, **kwargs: Reply()
+    logs = []
+    client.run({}, logs.append)
+    assert logs == ["at /api/[redacted]"]
+
+    with pytest.raises(EngineError) as error:
+        list(rm._lines(iter((f"not-json /api/{key}".encode(),))))
+    assert key not in error.value.message and "[redacted]" in error.value.message
 
 
 # ---------------------------------------------------------------------------------------------- matte split (W43)

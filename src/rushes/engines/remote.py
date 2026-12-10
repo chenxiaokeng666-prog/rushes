@@ -84,6 +84,7 @@ from typing import Any
 
 from ..contract import RushesError
 from ..events import tick
+from ..secrets import SECRETS
 from ..util import log, user_cache_dir
 from .ports import ENGINE_BACKENDS, ENGINE_ERROR_KINDS, Engine, EngineCtx, EngineError, Manifest
 
@@ -100,6 +101,22 @@ _wall = time.time  # the kept health answer's ``saved_at`` and its age (tests re
 BUSY_MARK_DEFAULT_S = 300.0  # how long a refused job marks the worker busy when the refusal gave no retry_after
 BUSY_MARK_MAX_S = 3600.0  # the longest a refusal marks it busy, whatever retry_after said
 KNOWN_MAX_AGE_S = 30 * 86400.0  # a kept health answer older than this is ignored (the worker's GPU may have changed)
+_USERINFO = re.compile(r"(?i)\b(https?://)[^/@\s]*@")
+_BEARER = re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/-]+=*(?![A-Za-z0-9._~+/=-])")
+_TOKEN_QUERY = re.compile(
+    r"(?i)([?&](?:token|key|api_key|apikey|secret|password|pass|pwd|access_token|auth|sig|signature)=)[^&#\s]+"
+)
+_SECRET_RES = tuple(re.compile(pattern, re.I if name == "spoken-password" else 0) for name, pattern in SECRETS)
+
+
+def redact_url(text: str) -> str:
+    """``text`` with URL credentials and credential-shaped tokens removed: safe display text for logs and errors."""
+    text = _USERINFO.sub(r"\1", str(text))
+    text = _TOKEN_QUERY.sub(r"\1[redacted]", text)
+    text = _BEARER.sub("Bearer [redacted]", text)
+    for secret_re in _SECRET_RES:
+        text = secret_re.sub("[redacted]", text)
+    return text
 
 
 # ------------------------------------------------------------------------------------------------- busy
@@ -108,6 +125,7 @@ class WorkerBusy(EngineError):
     ``retry_after`` (seconds, None when it did not say). `BusyPolicy` decides what a run does about it."""
 
     def __init__(self, reason: str, retry_after: float | None = None):
+        reason = redact_url(reason)
         super().__init__(
             "unavailable",
             f"remote worker busy: {reason}",
@@ -236,7 +254,7 @@ def config_from_env(env: Mapping[str, str] = os.environ) -> RemoteConfig | None:
     if not url:
         return None
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
-        raise ValueError(f"RUSHES_REMOTE_URL must be http:// or https://, not {url!r}")
+        raise ValueError(redact_url(f"RUSHES_REMOTE_URL must be http:// or https://, not {url!r}"))
     token = env.get("RUSHES_REMOTE_TOKEN") or ""
     tf = env.get("RUSHES_REMOTE_TOKEN_FILE")
     if not token and tf:
@@ -264,9 +282,9 @@ def command_waker(cmd: str) -> Callable[[], None]:
         try:
             p = subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=600)  # noqa: S603 - the user's command
             if p.returncode != 0:
-                log(f"remote: wake command exited {p.returncode}: {(p.stderr or p.stdout).strip()[:200]}")
+                log(redact_url(f"remote: wake command exited {p.returncode}: {(p.stderr or p.stdout).strip()[:200]}"))
         except (OSError, subprocess.TimeoutExpired) as e:
-            log(f"remote: wake command failed: {e}")
+            log(redact_url(f"remote: wake command failed: {e}"))
 
     return wake
 
@@ -280,15 +298,15 @@ def resolve_type(name: str, prefixes: tuple[str, ...]) -> type:
     """A dataclass named ``module:QualName``, imported only from modules under ``prefixes``."""
     mod, _, qual = str(name).partition(":")
     if not qual or not any(mod == p.rstrip(".") or mod.startswith(p) for p in prefixes):
-        raise EngineError("bad_input", f"type {name!r} is not allowed here (allowed modules: {', '.join(prefixes)})")
+        raise EngineError("bad_input", redact_url(f"type {name!r} is not allowed here (allowed modules: {', '.join(prefixes)})"))
     try:
         obj: Any = importlib.import_module(mod)
         for part in qual.split("."):
             obj = getattr(obj, part)
     except (ImportError, AttributeError) as e:
-        raise EngineError("bad_input", f"unknown type {name!r}: {e}") from e
+        raise EngineError("bad_input", redact_url(f"unknown type {name!r}: {e}")) from e
     if not (isinstance(obj, type) and dataclasses.is_dataclass(obj)):
-        raise EngineError("bad_input", f"type {name!r} is not a dataclass")
+        raise EngineError("bad_input", redact_url(f"type {name!r} is not a dataclass"))
     return obj
 
 
@@ -305,12 +323,12 @@ def encode_value(v: Any, blobs: dict[str, Path], *, files_root: Path | None = No
             try:
                 rel = v.resolve().relative_to(files_root.resolve())
             except ValueError as e:
-                raise EngineError("protocol", f"result path {v.name} is outside the job folder") from e
+                raise EngineError("protocol", redact_url(f"result path {v.name} is outside the job folder")) from e
             if v.is_dir():
                 return {"$dir": rel.as_posix(), "files": sorted(p.relative_to(v).as_posix() for p in v.rglob("*") if p.is_file())}
             return {"$file": rel.as_posix()}
         if not v.is_file():
-            raise EngineError("bad_input", f"input file not found: {v}")
+            raise EngineError("bad_input", redact_url(f"input file not found: {v}"))
         sha = sha256_file(v)
         blobs[sha] = v
         return {"$blob": sha, "name": v.name}
@@ -332,11 +350,11 @@ def decode_value(v: Any, path_for: Callable[[str, Any], Path], prefixes: tuple[s
             names = {f.name for f in dataclasses.fields(cls)}
             unknown = set(fields) - names
             if unknown:
-                raise EngineError("bad_input", f"{v['$type']}: unknown fields {', '.join(sorted(unknown))}")
+                raise EngineError("bad_input", redact_url(f"{v['$type']}: unknown fields {', '.join(sorted(unknown))}"))
             try:
                 return cls(**{k: decode_value(x, path_for, prefixes) for k, x in fields.items()})
             except TypeError as e:
-                raise EngineError("bad_input", f"{v['$type']}: {e}") from e
+                raise EngineError("bad_input", redact_url(f"{v['$type']}: {e}")) from e
         for kind in ("$blob", "$file", "$dir"):
             if kind in v:
                 return path_for(kind, v)
@@ -350,7 +368,7 @@ def safe_relpath(rel: str) -> PurePosixPath:
     """A relative POSIX path with no ``..``, root, drive or backslash. Raises EngineError(protocol)."""
     p = PurePosixPath(str(rel))
     if not rel or "\\" in rel or ":" in rel or p.is_absolute() or any(part in ("..", "") for part in p.parts):
-        raise EngineError("protocol", f"unsafe path from a remote worker: {rel!r}")
+        raise EngineError("protocol", redact_url(f"unsafe path from a remote worker: {rel!r}"))
     return p
 
 
@@ -445,10 +463,10 @@ class Client:
                 fix="set RUSHES_REMOTE_TOKEN (or _FILE) to the worker's token",
             )
         if kind:
-            return EngineError(kind, f"remote worker: {msg}")
+            return EngineError(kind, redact_url(f"remote worker: {msg}"))
         if e.code == 404 and method == "HEAD":
             return EngineError("bad_input", "not found")
-        return EngineError("unavailable", f"remote worker {method} {path.split('?')[0]}: HTTP {e.code} {msg}")
+        return EngineError("unavailable", redact_url(f"remote worker {method} {path.split('?')[0]}: HTTP {e.code} {msg}"))
 
     def now(self) -> float:
         return (self._clock or _clock)()
@@ -621,7 +639,9 @@ class Client:
         if not isinstance(h, dict) or h.get("rushes_worker") != PROTOCOL:
             raise EngineError(
                 "protocol",
-                f"remote worker speaks protocol {h.get('rushes_worker') if isinstance(h, dict) else h!r}, not {PROTOCOL}",
+                redact_url(
+                    f"remote worker speaks protocol {h.get('rushes_worker') if isinstance(h, dict) else h!r}, not {PROTOCOL}"
+                ),
             )
         self._health = (now, h)
         self._remember(h)
@@ -660,7 +680,7 @@ class Client:
             for obj in self._broken_as_unavailable(_lines(r), "the run"):
                 if "ok" not in obj:
                     if isinstance(obj.get("log"), str):
-                        on_log(obj["log"])
+                        on_log(redact_url(obj["log"]))
                     elif isinstance(obj.get("frames"), int) and not isinstance(obj["frames"], bool):
                         tick(obj["frames"])  # the worker's progress inside the piece (rushes.events.relay)
                     continue
@@ -674,7 +694,9 @@ class Client:
                     ra = e.get("retry_after")
                     raise WorkerBusy(text.removeprefix("worker busy: "), float(ra) if _number(ra, zero=True) else None)
                 raise EngineError(
-                    kind, f"remote worker: {e.get('message') or 'failed without a message'}", fix=e.get("fix") or ""
+                    kind,
+                    redact_url(f"remote worker: {e.get('message') or 'failed without a message'}"),
+                    fix=redact_url(e.get("fix") or ""),
                 )
         raise EngineError("unavailable", "remote worker closed the connection before the result")
 
@@ -694,7 +716,9 @@ class Client:
                     write(item)
                 yield item
         except (OSError, http.client.HTTPException) as e:
-            raise EngineError("unavailable", f"remote worker connection broke during {what}: {type(e).__name__}: {e}") from e
+            raise EngineError(
+                "unavailable", redact_url(f"remote worker connection broke during {what}: {type(e).__name__}: {e}")
+            ) from e
 
     def delete_job(self, job: str) -> None:
         try:
@@ -716,7 +740,7 @@ def _write_private(f: Path, doc: dict, what: str) -> None:
         os.replace(tmp, f)
     except OSError as e:
         tmp.unlink(missing_ok=True)
-        log(f"remote: cannot keep {what} ({e})")
+        log(redact_url(f"remote: cannot keep {what} ({e})"))
 
 
 def _known_ok(doc: Any) -> bool:
@@ -782,9 +806,9 @@ def _lines(r: Any) -> Iterator[dict]:
         try:
             obj = json.loads(line)
         except ValueError as e:
-            raise EngineError("protocol", f"remote worker sent a line that is not JSON: {line[:200]!r}") from e
+            raise EngineError("protocol", redact_url(f"remote worker sent a line that is not JSON: {line[:200]!r}")) from e
         if not isinstance(obj, dict):
-            raise EngineError("protocol", f"remote worker sent a line that is not an object: {line[:200]!r}")
+            raise EngineError("protocol", redact_url(f"remote worker sent a line that is not an object: {line[:200]!r}"))
         yield obj
 
 
@@ -863,7 +887,7 @@ def machine_label(client: Client) -> str:
         m = client.health_or_known().get("machine")
     except EngineError:
         return "remote worker"
-    return m.strip()[:80] if isinstance(m, str) and m.strip() else "remote worker"
+    return redact_url(m.strip())[:80] if isinstance(m, str) and m.strip() else "remote worker"
 
 
 def device_memory_gb(client: Client, backend: str) -> float | None:
@@ -1001,7 +1025,7 @@ class RemoteEngine:
         t0 = time.perf_counter()
         for sha, path in blobs.items():
             if not self.client.has_blob(sha):
-                ctx.log(f"uploading {path.name} ({path.stat().st_size / 1e6:.1f} MB) to the remote worker")
+                ctx.log(redact_url(f"uploading {path.name} ({path.stat().st_size / 1e6:.1f} MB) to the remote worker"))
                 self.client.put_blob(sha, path)
         if timings is not None:
             timings.add("upload", time.perf_counter() - t0)
@@ -1111,22 +1135,6 @@ def wrap(
     return _front(engine, rem, remote_backends(engine, rem.client), backends, acc)
 
 
-_USERINFO = re.compile(r"(?i)\b(https?://)[^/@\s]*@")
-_OPENAI_KEY = re.compile(r"(?i)(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
-_BEARER = re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/-]+=*(?![A-Za-z0-9._~+/=-])")
-_TOKEN_QUERY = re.compile(
-    r"(?i)([?&](?:token|key|api_key|apikey|secret|password|pass|pwd|access_token|auth|sig|signature)=)[^&#\s]+"
-)
-
-
-def redact_url(text: str) -> str:
-    """``text`` with URL credentials and credential-shaped tokens removed: what may go to a log."""
-    text = _USERINFO.sub(r"\1", str(text))
-    text = _TOKEN_QUERY.sub(r"\1[redacted]", text)
-    text = _BEARER.sub("Bearer [redacted]", text)
-    return _OPENAI_KEY.sub("[redacted]", text)
-
-
 def _say_local(client: Client, engine_id: str, e: EngineError, backends: tuple[str, ...]) -> None:
     """Log once per worker and process why a configured worker is not used and that the run stays on this machine."""
     if client.said_local:
@@ -1198,7 +1206,7 @@ def display_url(url: str) -> str:
         hp = _host_port(p) if p.scheme.lower() in ("http", "https") else ""
     except ValueError:
         hp = ""
-    return printable(f"{p.scheme.lower()}://{hp}{p.path.rstrip('/')}", 200) if hp else NOT_HTTP
+    return printable(redact_url(f"{p.scheme.lower()}://{hp}{p.path.rstrip('/')}"), 200) if hp else NOT_HTTP
 
 
 @dataclass
@@ -1245,7 +1253,7 @@ def doctor_probe(env: Mapping[str, str] = os.environ, *, remote: str = "auto", w
     except ValueError:
         return RemoteStatus("invalid", "RUSHES_REMOTE_URL must start with http:// or https://", worker=shown)
     except OSError as e:
-        return RemoteStatus("invalid", f"cannot read RUSHES_REMOTE_TOKEN_FILE ({e.strerror or e})", worker=shown)
+        return RemoteStatus("invalid", redact_url(f"cannot read RUSHES_REMOTE_TOKEN_FILE ({e.strerror or e})"), worker=shown)
     if cfg is None:
         return RemoteStatus("none")
     if not wake:
@@ -1253,7 +1261,7 @@ def doctor_probe(env: Mapping[str, str] = os.environ, *, remote: str = "auto", w
     client = Client(cfg)
 
     def clean(msg: str) -> str:
-        return printable(re.sub(r"(?i)https?://\S+", lambda m: display_url(m.group(0)), redact_url(msg)))
+        return printable(redact_url(msg))
 
     try:
         h = client.health()
@@ -1267,13 +1275,13 @@ def doctor_probe(env: Mapping[str, str] = os.environ, *, remote: str = "auto", w
     for eid, info in (h.get("engines") if isinstance(h.get("engines"), dict) else {}).items():
         if isinstance(eid, str) and _ENGINE_ID.match(eid) and isinstance(info, dict):  # worker text reaches a terminal
             bs = [b for b in info.get("backends") or [] if b in ENGINE_BACKENDS]
-            engines[eid] = {"version": printable(info.get("version") or "", 80), "backends": bs}
+            engines[eid] = {"version": printable(redact_url(info.get("version") or ""), 80), "backends": bs}
     mem = h.get("device_memory_gb") if isinstance(h.get("device_memory_gb"), dict) else {}
     st = RemoteStatus(
         "ok",
         worker=shown,
-        machine=printable(m, 80) if isinstance(m, str) else "",
-        version=printable(h.get("version") or "", 40),
+        machine=printable(redact_url(m), 80) if isinstance(m, str) else "",
+        version=printable(redact_url(h.get("version") or ""), 40),
         engines=engines,
         device_memory_gb={b: v for b, v in mem.items() if b in ENGINE_BACKENDS},
         client=client,
