@@ -1367,11 +1367,32 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
 
     batch = int(ctx.cache_material.get("inference_batch") or 0)
 
-    def make_proxy(path: Path, wanted: set[int] | None = None) -> int:
+    def make_proxy(path: Path, wanted: set[int] | None = None, seen: dict[str, int] | None = None) -> int:
+        """The proxy of the range's ``wanted`` frames (all when None). With ``seen``, it records how many frames the
+        decode gave (``decoded``) and, when the decode stops before the range ends (a piece padded past the rush's
+        end: only ``TAIL_CLONE`` clones follow its last frame), also keys the last decoded frame (``tail``), as the
+        local stride path does."""
         s = time.perf_counter()
+
+        def picked(decoded: Iterator[np.ndarray]) -> Iterator[np.ndarray]:
+            held: tuple[int, np.ndarray] | None = None
+            count = 0
+            for i, f in enumerate(decoded):
+                count = i + 1
+                if wanted is None or i in wanted:
+                    held = None
+                    yield f
+                elif seen is not None:
+                    held = (i, f)
+            if seen is not None:
+                seen["decoded"] = count
+                if held is not None and held[0] == count - 1:
+                    seen["tail"] = held[0]
+                    yield held[1]
+
         with ThreadPoolExecutor(nthreads, thread_name_prefix="rushes-matte") as pool:
             decoded = _timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode")
-            frames = prefetch((f for i, f in enumerate(decoded) if wanted is None or i in wanted), plan.decode)
+            frames = prefetch(picked(decoded), plan.decode)
             gen = omap(pool, prepped, frames, plan.ahead)
             try:
                 count, _ = write_rgb(path, gen, req.fps, encode_threads)
@@ -1400,8 +1421,17 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
     else:
         total = req.f1 - req.f0
         key_indices = _keyframes(total, stride)
+        seen: dict[str, int] = {}
+        n = make_proxy(proxy, set(key_indices), seen)
+        if seen.get("decoded", 0) < total:  # padded past the rush's end: the decode's last frame closes the plan
+            total = seen.get("decoded", 0)
+            if total == 0:
+                proxy.unlink(missing_ok=True)
+                raise EngineError("bad_input", f"{Path(req.rush).name} has no frames in {req.f0}..{req.f1}")
+            key_indices = [i for i in key_indices if i < total]
+            if key_indices[-1] != total - 1:
+                key_indices.append(total - 1)
         wanted = set(key_indices)
-        n = make_proxy(proxy, wanted)
         if n != len(key_indices):
             proxy.unlink(missing_ok=True)
             raise EngineError("bad_input", f"{Path(req.rush).name} yielded {n} of {len(key_indices)} matte keyframes")
