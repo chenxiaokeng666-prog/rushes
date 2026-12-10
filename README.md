@@ -70,6 +70,10 @@ rushes doctor                      # ffmpeg, encoders that actually work, GPUs, 
 rushes run ./my-take --profile talking-head
 ```
 
+Prefer a window? `pip install "rushes[serve]"`, then `rushes serve --open` opens the studio in your browser: follow the
+run, steer every decision with the agent, and sign off ([docs/how-to/gui.md](docs/how-to/gui.md), including the
+trusted-LAN option).
+
 A take is a folder with your media (one video, optionally a camera file and a separate audio recorder). Output:
 
 ```text
@@ -131,10 +135,10 @@ target_lufs = -14.0
 
 | Built-in profile | For |
 |---|---|
-| `talking-head` | one person talking to camera |
-| `screen-tutorial` | screen recording with voice-over, optional webcam picture-in-picture |
+| `talking-head` | one person talking to camera; removes fillers and false starts inside sentences |
+| `screen-tutorial` | screen recording with voice-over, optional webcam picture-in-picture; removes fillers and false starts |
 | `vlog` | handheld footage with speech, looser pacing |
-| `short-vertical` | 9:16 short-form, punchy pacing, word-highlight captions |
+| `short-vertical` | 9:16 short-form, punchy pacing, word-highlight captions; removes fillers and false starts |
 | `podcast-2cam` | two-person podcast (v0.1: wide shot only, camera switching on the roadmap) |
 | `gameplay` | commentary over game capture (v0.1: silence tightening and captions) |
 

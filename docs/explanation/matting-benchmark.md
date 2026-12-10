@@ -95,5 +95,71 @@ wide fringe on one part of the outline moves it less than the stills suggest. Bo
 mediapipe leaves a ragged fringe near the lap. BiRefNet's edge is tighter and steadier, at about 40 times mediapipe's
 cost on CPU.
 
-Footage: NASA Goddard Space Flight Center / Scientific Visualization Studio (public domain). NASA does not endorse
-Rushes.
+## Blur over the coarse matte: `matte.refine`
+
+Background blur over `matte/mediapipe` failed `bokeh_band_range` on the full 1568-frame clip in the v0.2 release run
+(5.2e-3 of the soft band out of range against the 1e-4 limit; BiRefNet portrait passed at 9.1e-5). The gate is not
+loosened for coarse mattes. This section records an attempt to refine a coarse engine's alpha before the blur
+(`matte.refine`, [stages/matte.md](../stages/matte.md)) and why it ships **experimental and off by default**. The method was chosen by measurement: the real bokeh code
+(`stages.bokeh._bokeh_piece`, flat depth, strength 0.8, plate from the window) on 30-frame CPU windows of the same
+clip, over the v0.2 runs' own alphas (MediaPipe from the CPU run, BiRefNet portrait from the GPU run; no model re-run).
+
+First round, three windows (frames 100, 760, 1450; 90 frames):
+
+| candidate | band_range | refine time |
+|---|---|---|
+| MediaPipe raw | 8.8e-3 | - |
+| colour guided filter on the full-resolution frame (radius 8, eps 1e-3) | 1.05e-2 (worse) | about 0.4 s a frame |
+| local colour statistics, radius 8 px | 4.1e-3 | |
+| local colour statistics, radius 16 px | 1.09e-3 | |
+| local colour statistics, radius 16 px, stray blobs to background | **9.3e-5** | about 0.2 s a frame |
+| the same, radius 24 px | 1.4e-4 | |
+| closed-form matting (pymatting, MIT) on the band only | not run on windows | 1.3 s a frame warm (80k unknown pixels), over the budget |
+| BiRefNet portrait | 1.65e-4 | - |
+
+The guided filter keeps the coarse band's width (it smooths the alpha along the frame's edges but cannot tell a
+background pixel from a subject one); the colour estimate can. What was left after it came from one segmentation
+error the edge cannot explain: a soft blob over the globe beside the outstretched hand, far from any sure subject
+pixel. Treating band pixels with no sure subject within the widest box as background removed it.
+
+Check, eight windows (frames 100, 300, 520, 760, 1000, 1200, 1450, 1530; 240 frames, about 15 % of the clip):
+
+| alpha | 100 | 300 | 520 | 760 | 1000 | 1200 | 1450 | 1530 | all 240 frames | band px |
+|---|---|---|---|---|---|---|---|---|---|---|
+| MediaPipe raw | 5.3e-03 | 5.3e-03 | 1.1e-02 | 1.3e-02 | 2.7e-03 | 3.4e-03 | 6.5e-03 | 1.8e-03 | **6.7e-03** | 23.2 M |
+| first refinement (local statistics + stray blobs) | 0 | 1.4e-06 | 8.2e-05 | 1.2e-05 | 2.0e-05 | 1.8e-04 | 2.5e-04 | 0 | **7.5e-05** | 13.8 M |
+| BiRefNet portrait (v0.2 GPU run alphas) | 6.0e-06 | 8.9e-05 | 9.1e-05 | 0 | 1.2e-04 | 3.1e-05 | 4.4e-04 | 7.9e-05 | **1.2e-04** | 14.0 M |
+
+**The first refinement gamed the metric.** Its number beat BiRefNet's, but the picture got worse than the raw matte:
+the crown of the head was cut off in blocky rectangles with a ghost patch above it, the hand and globe had hard
+stair-stepped edges and a seam, and the shoulder had jagged notches. Hard per-tile colour estimates had pushed every
+band pixel to 0 or 1, which empties the soft band the metric counts instead of placing the edge right.
+
+The second version (`picture.refine`, `matte-refine/2`) removes the tiles (smooth two-scale normalised-convolution
+colour models), never lowers alpha where the coarse matte is above 0.9, never moves a pixel across 0.5, and finishes
+with an edge-aware guided filter on the change. Two harm checks compare it with the coarse matte on every refined
+piece and gate in qa: `matte_refine_area` (subject lost inside the person box, limit 1 %) and `matte_refine_blocks`
+(tile-border gradient energy against inside, limit 1.5 over the coarse matte's own); both fail on synthetic blocky and
+cropped mattes in the tests, and both passed on the clip (area loss 0, blockiness 1.03 to 1.08). With the clamps in
+place the metric gain is gone:
+
+| alpha | 100 | 300 | 520 | 760 | these four windows |
+|---|---|---|---|---|---|
+| MediaPipe raw | 5.3e-03 | 5.3e-03 | 1.1e-02 | 1.3e-02 | 8.9e-03 |
+| second refinement (clamped, guided finish) | 5.3e-03 | 2.8e-03 | 1.6e-02 | 1.5e-02 | **1.1e-02** |
+
+(The other four windows were not finished; with the first four already worse than raw they would not change the
+outcome.) Looking at the alpha and the blur at frame 760 (`previews/18-coarse-matte-refine.jpg`, MediaPipe raw,
+refined, BiRefNet, with 4x crops of the head, shoulder and hand), the second version is still not better than the raw
+matte: a vertical seam at the side of the crown, slivers along the shoulder, a hole carved into the globe beside the
+hand and stair-stepped wrist edges. Where the subject's and the background's colours overlap, a colour model cannot
+place the edge, and nothing in a single frame tells it which side is right.
+
+Time on CPU (same process, 30-frame windows, box under load): MediaPipe matte 0.28 to 0.43 s a frame, the second
+refinement 0.38 to 1.0 s a frame, 1.9 to 3.3 times the matte, over the 2x budget.
+
+**Outcome.** `matte.refine` stays in the code as an experiment, off by default (`off`; `auto` and `colour` are opt-in),
+with the harm checks gating whenever it runs. Blur over the MediaPipe matte is still not release quality on this clip,
+and `rushes profile validate` / `rushes run` warn about it; for a blurred master that must pass qa, use BiRefNet on a
+GPU or a remote worker. A fix that would work needs more than one frame's colours (a better coarse model, temporal
+evidence or a trimap from a sharper detector), not a pixel rule tuned to the gate.
