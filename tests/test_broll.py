@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -183,21 +184,79 @@ def test_bokeh_skips_only_pieces_hidden_by_the_opaque_part_of_a_span():
     assert _hidden_by_broll([], 0, 10, 30.0) is None
 
 
-def test_moves_planner_places_no_move_under_a_broll_span():
+def _mv_plan(covered=None):  # noqa: ANN001, ANN202
+    """Three back-to-back pieces of 360 frames in one sentence: push-in, punch-in (cut 360), push-in (cut 720)."""
     from rushes.picture import moves as M
 
-    pieces = [{"src0": 0.0, "src1": 12.0, "out0": 0.0, "out1": 12.0, "f0": 0, "f1": 360, "rush": "main", "sids": [0]},
-              {"src0": 13.0, "src1": 25.0, "out0": 12.0, "out1": 24.0, "f0": 360, "f1": 720, "rush": "main", "sids": [1]}]  # fmt: skip
-    words = [{"w": f"w{k}", "t0": k * 0.5, "t1": k * 0.5 + 0.4, "i": k} for k in range(50)]
-    faces = [{"t": t / 2, "box": [0.4, 0.2, 0.2, 0.3], "frontal": True} for t in range(50)]
+    pieces = [
+        {"src0": k * 13.0, "src1": k * 13.0 + 12.0, "out0": k * 12.0, "out1": (k + 1) * 12.0, "f0": k * 360,
+         "f1": (k + 1) * 360, "rush": "main", "sids": [0]}
+        for k in range(3)
+    ]  # fmt: skip
+    words = [{"w": f"w{k}", "t0": k * 0.5, "t1": k * 0.5 + 0.4, "i": k} for k in range(80)]
+    faces = [{"t": t / 2, "box": [0.4, 0.2, 0.2, 0.3], "frontal": True} for t in range(80)]
     cfg = {"style": "subtle", "max_per_min": 0.0, "max_upscale": 0.0, "over_headroom": "cap", "headroom": 2.0, "vetoes": []}
-    base = M.plan(pieces, words, faces, 30.0, cfg)
-    assert base.moves, "the fixture should place at least one move"
-    m = base.moves[0]
-    under = M.plan(pieces, words, faces, 30.0, cfg | {"covered": [[m["f0"], m["f1"], "broll:abc"]]})
-    assert m["id"] not in {x["id"] for x in under.moves}
-    assert {x["id"] for x in under.moves} == {x["id"] for x in base.moves} - {m["id"]}
-    assert any("under a B-roll span (broll:abc)" in c["reason"] for c in under.considered)
+    p = M.plan(pieces, words, faces, 30.0, cfg | ({"covered": covered} if covered is not None else {}))
+    return p, M.gates(p.doc())[0]
+
+
+def _sig(p):  # noqa: ANN001, ANN202
+    return [(m["id"], m["kind"], m["f0"], m["f1"]) for m in p.moves]
+
+
+def test_moves_fixture_places_a_punch_in_on_the_first_cut():
+    base, gates = _mv_plan()
+    assert [m["kind"] for m in base.moves] == ["push-in", "punch-in", "push-in"]
+    assert all(c["exempt"] is None for c in base.cuts) and gates["moves_jump_cuts"]
+
+
+def test_a_span_strictly_inside_one_piece_exempts_no_cut_and_keeps_every_move():
+    """Both cuts (360, 720) are on screen: their framing must still change, and the punch-in under the span is
+    invisible anyway, so nothing is left out."""
+    base, _ = _mv_plan()
+    p, gates = _mv_plan([[600, 700, "broll:x", 12]])
+    assert _sig(p) == _sig(base)
+    assert all(c["exempt"] is None for c in p.cuts), p.cuts
+    assert gates["moves_jump_cuts"]
+
+
+@pytest.mark.parametrize("span", [[360, 700, "broll:x", 12], [400, 720, "broll:x", 12], [350, 600, "broll:x", 12],
+                                  [360, 720, "broll:x", 0]])  # fmt: skip
+def test_a_cut_at_a_span_edge_or_in_its_crossfade_is_visible_and_stays_covered(span):
+    base, _ = _mv_plan()
+    p, gates = _mv_plan([span])
+    assert _sig(p) == _sig(base)  # every move is (partly) on screen
+    assert all(c["exempt"] is None for c in p.cuts), p.cuts
+    assert gates["moves_jump_cuts"]
+
+
+def test_a_span_hiding_a_whole_piece_drops_its_move_and_exempts_only_its_hidden_cuts():
+    base, _ = _mv_plan()
+    p, gates = _mv_plan([[300, 800, "broll:x", 12]])  # opaque 312..788: cuts 360 and 720 hidden, punch-in inside
+    punch = next(m for m in base.moves if m["kind"] == "punch-in")
+    assert _sig(p) == [s for s in _sig(base) if s[0] != punch["id"]]  # other ids unchanged
+    assert all(c["exempt"] and "hidden under a B-roll span (broll:x)" in c["exempt"] for c in p.cuts), p.cuts
+    assert any("under a B-roll span (broll:x)" in c["reason"] for c in p.considered)
+    assert gates["moves_jump_cuts"]
+
+
+def test_a_hidden_cut_whose_punch_in_is_kept_is_not_marked_uncovered():
+    base, _ = _mv_plan()
+    p, gates = _mv_plan([[300, 600, "broll:x", 0]])  # cut 360 hidden, its punch-in runs on screen past 600
+    assert _sig(p) == _sig(base)
+    assert all(c["exempt"] is None for c in p.cuts), p.cuts
+    assert not any("jump cut left uncovered" in c["reason"] for c in p.considered)
+    assert gates["moves_jump_cuts"]
+
+
+def test_hidden_frames_are_the_opaque_part_only():
+    from rushes.picture.moves import hidden_cut
+
+    opaque = [(312, 788, "broll:x")]
+    assert hidden_cut(opaque, 360) == "broll:x"
+    assert hidden_cut(opaque, 312) is None  # frame 311 is in the crossfade
+    assert hidden_cut(opaque, 313) == "broll:x"
+    assert hidden_cut(opaque, 788) is None and hidden_cut(opaque, 787) == "broll:x"
 
 
 def test_example_nasa_interview_profile_loads_and_validates():
@@ -213,3 +272,21 @@ def test_example_nasa_interview_profile_loads_and_validates():
     assert p.values["graphics.links"]["temperature anomalies"]["label"] == "GISTEMP data"
     assert p.values["graphics.lower_third"]["template"] == ""
     assert "NASA does not endorse Rushes" in p.values["package.description"]
+
+
+def test_captions_see_no_aroll_face_under_a_broll_span():
+    from rushes.stages.captions import faces_in_output
+
+    pieces = frame_pieces([(0.0, 10.0)], FPS)
+    an = {"rushes": {"main": {"faces": [{"t": t / 2, "box": [0.4, 0.2, 0.2, 0.4]} for t in range(20)]}}}
+    all_ = faces_in_output(an, pieces)["samples"]
+    some = faces_in_output(an, pieces, hidden=[(3.0, 6.0)])["samples"]  # the opaque part (stage trims the fades)
+    assert len(all_) == 20 and all(not 3.0 <= s["t"] < 6.0 for s in some) and len(some) == 14
+
+
+def test_captions_hide_the_face_only_in_the_opaque_part_of_a_span():
+    from rushes.stages.captions import broll_hidden
+
+    assert broll_hidden([{"out0": 3.0, "out1": 9.0, "fade": 0.4}]) == [(3.4, 8.6)]
+    assert broll_hidden([{"out0": 3.0, "out1": 3.6, "fade": 0.4}]) == []  # all fade: the face always shows
+    assert broll_hidden([{"out0": 3.0, "out1": 9.0}]) == [(3.0, 9.0)]
