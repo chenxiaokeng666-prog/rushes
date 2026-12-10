@@ -1,9 +1,9 @@
-// Everything a run made (#29), in one place. serve does not list out/ yet (GUI2 ask A1) nor serve its text files
-// (ask A4), so without them the gallery probes the files it knows by name through the media endpoints, and says
-// which text outputs need the server.
+// Everything a run made (#29), in one place: serve lists out/ (GET /outputs) and serves its text files
+// (/media/.../file/{name}). Against an older serve without them, the gallery probes the files it knows by name
+// through the media endpoints, and says which text outputs need a newer server.
 import { ApiError, type Client } from './api';
 
-export type OutputKind = 'video' | 'image' | 'json' | 'text';
+export type OutputKind = 'video' | 'image' | 'audio' | 'json' | 'text' | 'other';
 export interface OutputFile {
   /** Path in the run folder, e.g. out/master.mp4. */
   path: string;
@@ -11,7 +11,7 @@ export interface OutputFile {
   mtime: number | null;
   kind: OutputKind;
 }
-/** GET /api/takes/{take}/outputs (GUI2 ask A1; mocked). */
+/** GET /api/takes/{take}/outputs. */
 export interface OutputsListing {
   take: string;
   profile: string;
@@ -52,8 +52,15 @@ export function grouped(files: OutputFile[]): Partial<Record<Group, OutputFile[]
   return out;
 }
 
-export const kindOf = (path: string): OutputKind =>
-  /\.(mp4|mov|mkv|webm|m4v)$/i.test(path) ? 'video' : /\.(jpe?g|png|webp|gif)$/i.test(path) ? 'image' : /\.json$/i.test(path) ? 'json' : 'text';
+// serve's _kind (src/rushes/serve/app.py): by extension; `other` is sent as application/octet-stream
+const KINDS: [OutputKind, RegExp][] = [
+  ['video', /\.(mp4|mov|mkv|webm|m4v|avi|mts)$/i],
+  ['image', /\.(jpe?g|png|webp|gif)$/i],
+  ['audio', /\.(wav|flac|m4a|mp3|aac|ogg|opus)$/i],
+  ['json', /\.json$/i],
+  ['text', /\.(txt|srt|vtt|ass|ssa|md|csv|tsv|edl|log|xml|fcpxml|otio|ya?ml|toml)$/i],
+];
+export const kindOf = (path: string): OutputKind => KINDS.find(([, re]) => re.test(path))?.[0] ?? 'other';
 /** serve's preview endpoint takes images and videos only (MEDIA_EXT). */
 export const previewable = (path: string): boolean => kindOf(path) === 'video' || kindOf(path) === 'image';
 
@@ -65,7 +72,7 @@ export function bytes(n: number | null | undefined): string {
   return `${(n / 1024 ** 3).toFixed(2)} GB`;
 }
 
-/** Where a file is served: images and videos through preview (serve today), the rest through the file endpoint (ask A4). */
+/** Where a file is served: images and videos through preview, the rest through the file endpoint. */
 export function fileUrl(c: Client, take: string, profile: string, path: string, download = false): string {
   // preview() refuses an empty, absolute or dot segment: such a name gets no link
   if (previewable(path) && !download) return c.preview(take, profile, path) ?? 'about:blank';

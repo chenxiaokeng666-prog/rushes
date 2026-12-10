@@ -27,12 +27,17 @@ const TOKEN = opt('--token', crypto.randomBytes(24).toString('base64url'));
 const SPEED = Number(opt('--speed', 4));
 const UI = path.resolve(opt('--ui', path.join(HERE, '..', 'dist')));
 const CAPS = { feedback: !argv.includes('--no-feedback'), draft: !argv.includes('--no-draft'), open_folder: !argv.includes('--no-open') };
-// --no-outputs: behave like today's serve, which has no outputs listing and no text-file endpoint (GUI2 asks A1, A4).
+// --no-outputs: behave like an older serve, without the outputs listing and the out/ file endpoint (GUI3 added them).
 const NO_OUTPUTS = argv.includes('--no-outputs');
-// MOCK-ONLY: not in serve yet (GUI2 ask). `frame_history` keeps and lists every live frame (#22 live scrub);
-// `--no-frame-history` turns it off. `--no-sched` drops the SCHED lane fields (lane / waits_on) the mock adds.
+// Like serve (GUI3): `frame_history` lists the kept live frames (#22 live scrub; serve keeps work/live/<stage>/<k>.jpg);
+// `--no-frame-history` acts as an older serve. `--no-sched` drops the SCHED lane fields (lane / waits_on) the mock adds.
 CAPS.frame_history = !argv.includes('--no-frame-history');
 const SCHED = !argv.includes('--no-sched');
+// Like serve (GUI3): outputs listing, frame history and feedback are live; `cam_corner` says camoverlay.corner is a
+// reviewed key (rushes.setkeys.SAFE_SET_KEYS; it comes with the v03-cam branch). `--cam-corner` acts as a serve that
+// has it, so the studio's corner pinning can be tested before it merges.
+CAPS.outputs = !NO_OUTPUTS;
+CAPS.cam_corner = argv.includes('--cam-corner');
 // `signoff: true` on run / rerun (hands-on) arrives with a newer serve (capabilities.signoff); off unless --signoff.
 if (argv.includes('--signoff')) CAPS.signoff = true;
 const SAFE = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
@@ -147,7 +152,7 @@ function listTakes() {
           const ats = vals.map((s) => Date.parse(s.at ?? '')).filter((x) => !Number.isNaN(x));
           return {
             profile: p, outdir: r, status, master: exists(path.join(r, 'out', 'master.mp4')) || (!!mock.master && !replayed), draft: (!!mock.draft && !replayed) || exists(path.join(r, 'work', 'draft', 'draft.mp4')), running: live?.run_id ?? null,
-            // MOCK-ONLY: not in serve yet (GUI2 ask A1): when the run folder last changed (epoch seconds).
+            // like serve: when the run folder last changed (epoch seconds)
             ...(NO_OUTPUTS ? {} : { updated: live ? live.started : ats.length ? Math.max(...ats) / 1000 : null }),
           };
         }),
@@ -166,15 +171,40 @@ function stream(take, profile) {
     const f = path.join(runDir(take, profile), 'work', 'events.ndjson');
     const recorded = exists(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
     const events = withAgent(recorded).map(({ _hold, ...e }, i) => ({ ...e, seq: i }));
-    const liveCount = {};
-    for (const e of events) if (e.type === 'frame') liveCount[e.stage] = (liveCount[e.stage] ?? -1) + 1;
-    streams.set(k, { events, sockets: new Set(), liveCount });
+    const s = { take, profile, events: [], sockets: new Set(), liveCount: {}, kept: {}, keptStill: {} };
+    for (const e of events) keep(s, e, take, profile, false); // recorded: `kept` as the engine wrote it, never invented
+    s.events = events;
+    streams.set(k, s);
   }
   return streams.get(k);
 }
+// A frame event carries `kept` (events.py): its index among the stage's kept frames in this run (from 0, at most
+// KEEP_MAX; a new run starts over), and the engine keeps a copy of the latest frame as work/live/<stage>/<k>.jpg.
+// Recorded events carry `kept` as the engine wrote it (`engine` false: nothing is invented). A simulated run plays
+// the engine (`engine` true): it numbers its frames the same way. The picture of kept frame k is the still the latest
+// frame showed at that event (FIXTURE-ONLY: the mock has a few stills per stage), recorded once, never computed
+// from k.
+const KEEP_MAX = 600;
+function liveStills(take, profile, stage) {
+  const dir = path.join(runDir(take, profile), 'mock', 'live', stage);
+  return exists(dir) ? fs.readdirSync(dir).filter((x) => x.endsWith('.jpg')).sort((a, b) => parseInt(a) - parseInt(b)).map((x) => path.join(dir, x)) : [];
+}
+function keep(s, e, take, profile, engine) {
+  if (e.type === 'run_start') {
+    s.kept = {};
+    s.keptStill = {};
+  }
+  if (e.type !== 'frame') return;
+  s.liveCount[e.stage] = (s.liveCount[e.stage] ?? -1) + 1;
+  if (engine && e.kept === undefined && (s.kept[e.stage] ?? 0) < KEEP_MAX) e.kept = s.kept[e.stage] ?? 0;
+  if (!Number.isInteger(e.kept)) return;
+  s.kept[e.stage] = e.kept + 1;
+  const stills = liveStills(take, profile, e.stage);
+  if (stills.length) (s.keptStill[e.stage] ??= {})[e.kept] = stills[s.liveCount[e.stage] % stills.length];
+}
 function emit(s, e) {
+  keep(s, e, s.take, s.profile, true);
   s.events.push(e);
-  if (e.type === 'frame') s.liveCount[e.stage] = (s.liveCount[e.stage] ?? -1) + 1;
   for (const ws of s.sockets) if (ws.readyState === 1) ws.send(JSON.stringify(e));
 }
 
@@ -259,9 +289,10 @@ function signoffData(take, profile, signed = null) {
   return { path: path.join(runDir(take, profile), 'signoff.json'), enforced: false, signed, groups };
 }
 
-// ---------------------------------------------------------------- GUI2 (MOCK-ONLY: not in serve yet (GUI2 ask))
-// SCHED lanes: the API will add `lane` and `waits_on` to progress and considering events and a per-stage field in
-// run state. The lane ids and the waits below are the mock's guess, for the UI to show; the real ones come from SCHED.
+// ---------------------------------------------------------------- SCHED lanes (MOCK-ONLY until SCHED merges)
+// serve passes `lane` / `waits_on` through as the engine writes them (events and state.json, `rushes status`); it
+// adds none of its own. The engine fields come with SCHED (v03-sched); the lane ids and waits below are the mock's
+// guess, for the UI to show.
 const MOCK_LANES = { matte: 'worker-5080', skin: 'worker-5080', bokeh: 'worker-5080', render: 'local-vaapi', thumbnails: 'local-vaapi', shorts: 'local-vaapi' };
 const MOCK_WAITS = { matte: ['analyze'], skin: ['matte'], bokeh: ['matte', 'worker-5080 busy'], camoverlay: ['bokeh'], render: ['captions', 'camoverlay'], qa: ['render'], package: ['render'], thumbnails: ['render'], shorts: ['render'] };
 const laneOf = (stage) => MOCK_LANES[stage] ?? 'local-cpu';
@@ -279,22 +310,30 @@ function schedStatus(st) {
 const routes = [];
 const route = (method, pattern, fn) => routes.push({ method, re: new RegExp(`^${pattern.replace(/\{(\w+)\}/g, '(?<$1>[^/]+)')}$`), fn });
 
-// MOCK-ONLY: not in serve yet (GUI2 ask). // #22 frame history: every live frame of the run, listed (envelope) and served by index.
+// serve's _kept_frames: the frame events of the stage with `kept`, in the latest run, oldest first.
+function keptFrames(take, profile, stage) {
+  const s = stream(take, profile);
+  const evs = s.events;
+  const start = evs.findLastIndex((e) => e.type === 'run_start');
+  // each only while its file is there (serve: work/live/<stage>/<k>.jpg; here the still recorded for it)
+  return evs.slice(Math.max(0, start)).filter((e) => e.type === 'frame' && e.stage === stage && Number.isInteger(e.kept) && s.keptStill[stage]?.[e.kept]).map((e) => ({ k: e.kept, seq: e.seq, t_out: e.t_out ?? null, piece: e.piece ?? null, kind: e.kind }));
+}
+// Like serve: #22 frame history, the kept live frames of a stage, listed (envelope) and served by index.
 route('GET', '/api/takes/{take}/frames', (req, res, p, url) => {
   if (!takeOk(res, p.take, prof(url))) return;
   if (!CAPS.frame_history) return fail(res, 501, 'serve frames', 'usage', 'frame history is not available yet (GUI2 ask)', 'use the live frame');
   const stage = url.searchParams.get('stage') ?? '';
-  const evs = stream(p.take, prof(url)).events.filter((e) => e.type === 'frame' && e.stage === stage);
-  send(res, 200, env('serve frames', { stage, frames: evs.map((e, k) => ({ k, seq: e.seq, t_out: e.t_out ?? null, piece: e.piece ?? null, kind: e.kind })) }));
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(stage)) return fail(res, 400, 'serve frames', 'usage', `stage ${JSON.stringify(stage)}`, '?stage=<a stage name>, e.g. matte');
+  send(res, 200, env('serve frames', { stage, frames: keptFrames(p.take, prof(url), stage) }));
 });
 route('GET', '/media/{take}/{profile}/live/{stage}/{file}', (req, res, p) => {
   if (!takeOk(res, p.take, p.profile)) return;
   if (!CAPS.frame_history) return fail(res, 404, 'serve media', 'usage', 'no frame history', 'use the live frame');
-  const k = parseInt(p.file, 10);
-  const dir = path.join(runDir(p.take, p.profile), 'mock', 'live', p.stage);
-  const files = exists(dir) ? fs.readdirSync(dir).filter((x) => x.endsWith('.jpg')).sort((a, b) => parseInt(a) - parseInt(b)) : [];
-  if (!files.length || !Number.isFinite(k)) return fail(res, 404, 'serve media', 'usage', `no kept frame ${p.file} for ${p.stage}`, 'list them first');
-  sendFile(req, res, path.join(dir, files[k % files.length]), { 'Cache-Control': 'no-store' });
+  const m = /^(\d{1,6})\.jpg$/.exec(p.file);
+  // like serve: exactly the frame kept as k in this run (its recorded still), else 404
+  const still = m && keptFrames(p.take, p.profile, p.stage).some((f) => f.k === Number(m[1])) ? stream(p.take, p.profile).keptStill[p.stage][Number(m[1])] : null;
+  if (!still) return fail(res, 404, 'serve media', 'usage', `not found: kept frame ${p.file.replace(/\.jpg$/, '')} of ${p.stage}`, 'list them with GET /api/takes/{take}/frames?stage=');
+  sendFile(req, res, still, { 'Cache-Control': 'no-store' });
 });
 
 route('GET', '/api/contract', (req, res) => {
@@ -350,7 +389,7 @@ route('GET', '/api/takes/{take}/status', (req, res, p, url) => {
   return exists(f) ? send(res, 200, env('status', schedStatus(readJson(f)))) : fail(res, 404, 'status', 'usage', 'no run yet', `rushes run ${p.take}`);
 });
 // The same reviewed keys as serve (rushes.setkeys.SAFE_SET_KEYS; tests/test_ui_mock_keys.py keeps them equal).
-const MOCK_SAFE_SET = new Set(readJson(path.join(HERE, 'safe-set-keys.json')));
+const MOCK_SAFE_SET = new Set([...readJson(path.join(HERE, 'safe-set-keys.json')), ...(CAPS.cam_corner ? ['camoverlay.corner'] : [])]);
 // Run / rerun bodies take these keys and nothing else: an unknown key is a 400, never silently dropped (the
 // behaviour asked of serve, so an older serve cannot quietly ignore `signoff`).
 const RUN_KEYS = ['profile', 'from', 'to', 'only', 'set', 'force', 'no_signoff', 'tier', 'height'];
@@ -386,25 +425,60 @@ async function startFrom(req, res, p, filterFn) {
 route('POST', '/api/takes/{take}/run', (req, res, p) => startFrom(req, res, p, (b) => b.only ?? null));
 route('POST', '/api/takes/{take}/rerun', (req, res, p) => startFrom(req, res, p, Object.assign((b) => [b.stage], { rerun: true })));
 
+// FIXTURE-ONLY: the CC0 sample take has no face, so its run placed no graphic and no camera overlay. For #20
+// (Arrange) the mock adds one lower third and one camera overlay in the review pack's own shape (ids follow
+// rushes.decision-id/1); `--no-arrange` serves the pack as recorded.
+const ARRANGE = !argv.includes('--no-arrange');
+function arrangeFixture(pack) {
+  if (!ARRANGE || pack.graphics?.length || pack.overlays?.length) return pack;
+  // and one punch-in (the moves stage's shape, with its framing) so the crop can be dragged
+  const m = { id: 'move:5d1e7c3a90', rev: '2b7f4c1d', n: 1, anchor: 'take', key: ['punch-in', 'main', 9200], kind: 'punch-in', out0: 8.6, out1: 12.4, src: 9.2, scale0: 1.18, scale1: 1.18, ease: 'hold', reason: '1.18x punch-in at the jump cut: covers the jump cut', ref: 'move:5d1e7c3a90', stale: false, centre: [[0.5, 0.42], [0.5, 0.42]] };
+  const g = { id: 'graphic:lower-third:4a7c19e2b0', rev: '1f0c2a9e', n: 1, anchor: 'take', key: ['lower-third', { sid: 0 }], kind: 'lower-third', template: 'lower-third', params: { name: 'Sample Speaker', title: 'Example take' }, out0: 0.5, out1: 6.5, f0: 15, f1: 195, src: 0.8, box: { x: 0.04, y: 0.74, w: 0.36, h: 0.14 }, stale: false };
+  const o = { id: 'overlay:camoverlay:9b3e2d7a41', rev: '6c2d8e10', n: 1, anchor: 'take', key: ['camoverlay', 'camoverlay', 0], kind: 'camoverlay', owner: 'camoverlay', out0: 0, out1: pack.runtime, src0: 0.3, src1: 51, box: { x: 0.755, y: 0.6, w: 0.22, h: 0.375 }, stale: false };
+  return { ...pack, graphics: [g], overlays: [o], moves: [m], counts: { ...pack.counts, graphics: 1, overlays: 1, moves: 1 } };
+}
 route('GET', '/api/takes/{take}/review-pack', (req, res, p, url) => {
   if (!takeOk(res, p.take, prof(url))) return;
   const f = path.join(runDir(p.take, prof(url)), 'work', 'draft', 'review.json');
-  return exists(f) ? send(res, 200, env('review-pack', readJson(f))) : fail(res, 400, 'review-pack', 'usage', 'no work/edl.json yet', `rushes run ${p.take} --to cut`);
+  return exists(f) ? send(res, 200, env('review-pack', arrangeFixture(readJson(f)))) : fail(res, 400, 'review-pack', 'usage', 'no work/edl.json yet', `rushes run ${p.take} --to cut`);
 });
-const fbKey = (p, url) => `${p.take}/${prof(url)}`;
+const fbKey = (p) => p.take; // like serve: one feedback file per take (<take>/feedback.json), whatever the profile
 const notYet = (res, cmd) => fail(res, 501, cmd, 'usage', 'feedback is not available yet (R3)', 'it comes with the R3 feedback step');
 // The rushes.feedback/1 shape (schema/artifacts/feedback.json), checked as strictly as the real file: no unknown keys.
-const FB_ID = /^(cut|removed|chapter|caption|move|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$/;
+const FB_ID = /^(cut|removed|chapter|caption|move|music|ambience|sfx|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$/;
 const FB_DEC_KEYS = new Set(['id', 'action', 'rev', 'key', 'text', 'title', 'params', 'hold', 'place', 'note']);
 const FB_PLACES = new Set(['top-left', 'top-right', 'bottom-left', 'bottom-right', 'top-center', 'bottom-center', 'center']);
-const FB_CHANGE = { caption: ['text'], chapter: ['title'], graphic: ['params', 'hold', 'place'], overlay: ['params'] };
-function feedbackErrors(b) {
+const FB_CHANGE = { caption: ['text'], chapter: ['title'], graphic: ['params', 'hold', 'place'], overlay: ['params'], move: ['params'] };
+// rushes.feedback.move_params_errors: a move's framing is {centre: [x, y] (0-1), scale (1-3)}
+const MOVE_SCALE_MAX = 3;
+function moveParamsErrors(p) {
+  if (!p || typeof p !== 'object' || Array.isArray(p) || !Object.keys(p).length) return ['params must name centre and/or scale'];
+  const errs = Object.keys(p).filter((k) => !['centre', 'scale'].includes(k)).map((k) => `params.${k} is not a move's framing`);
+  const num = (v) => typeof v === 'number' && Number.isFinite(v);
+  if ('centre' in p && !(Array.isArray(p.centre) && p.centre.length === 2 && p.centre.every((v) => num(v) && v >= 0 && v <= 1))) errs.push('params.centre must be [x, y], each 0-1');
+  if ('scale' in p && !(num(p.scale) && p.scale >= 1 && p.scale <= MOVE_SCALE_MAX)) errs.push(`params.scale must be a number 1-${MOVE_SCALE_MAX}`);
+  return errs;
+}
+function feedbackErrors(b, pack = null) {
   const errs = [];
   if (!b || typeof b !== 'object') return ['not an object'];
-  for (const k of Object.keys(b)) if (!['schema', 'decisions', 'notes', 'text'].includes(k)) errs.push(`unknown key ${k}`);
+  for (const k of Object.keys(b)) if (!['schema', 'decisions', 'notes', 'text', 'profile'].includes(k)) errs.push(`unknown key ${k}`);
+  // rushes.feedback.profile_errors: per-take profile values, reviewed keys only (the captions band: captions.position)
+  if (b.profile !== undefined) {
+    if (!b.profile || typeof b.profile !== 'object' || Array.isArray(b.profile)) errs.push('profile must be an object');
+    else for (const k of Object.keys(b.profile)) if (!MOCK_SAFE_SET.has(k)) errs.push(`profile: ${k}: not a profile key a take may set`);
+    if (typeof b.profile?.['captions.position'] === 'number' && !(b.profile['captions.position'] >= 0.1 && b.profile['captions.position'] <= 0.98)) errs.push('profile: captions.position must be 0.1-0.98');
+  }
+  const seen = new Set();
   if (b.schema !== undefined && b.schema !== 'rushes.feedback/1') errs.push('schema must be rushes.feedback/1');
+  const ids = pack ? new Map(Object.values(pack).filter(Array.isArray).flat().filter((x) => x && typeof x.id === 'string').map((x) => [x.id, x])) : null;
   for (const [i, d] of (b.decisions ?? []).entries()) {
+    const entry = ids?.get(d.id);
+    // like serve (feedback.save): with a pack, each id must be one of it (without one, apply checks later)
+    if (ids && !entry) errs.push(`decision ${i}: unknown decision id ${JSON.stringify(d.id)}`);
     for (const k of Object.keys(d)) if (!FB_DEC_KEYS.has(k)) errs.push(`decision ${i}: unknown key ${k}`);
+    if (seen.has(d.id)) errs.push(`decision ${d.id} appears twice`);
+    seen.add(d.id);
     if (!FB_ID.test(d.id ?? '')) errs.push(`decision ${i}: id ${d.id} is not a review-pack id`);
     if (!['approve', 'reject', 'change'].includes(d.action)) errs.push(`decision ${i}: action ${d.action}`);
     if (d.place !== undefined && !FB_PLACES.has(d.place)) errs.push(`decision ${i}: place ${d.place}`);
@@ -412,8 +486,11 @@ function feedbackErrors(b) {
     if (d.action === 'change') {
       const allowed = FB_CHANGE[String(d.id).split(':', 1)[0]] ?? [];
       if (!given.length || given.some((f) => !allowed.includes(f))) errs.push(`decision ${i}: change ${given.join(',') || '(nothing)'} not taken by ${d.id}`);
-      if (d.params && String(d.id).startsWith('overlay:camera'))
-        for (const k of Object.keys(d.params)) if (!MOCK_CAM_KEYS.has(k)) errs.push(`decision ${i}: camoverlay.${k} is not a safe key`);
+      if (d.params && String(d.id).startsWith('overlay:')) {
+        const owner = entry?.owner ?? String(d.id).split(':')[1]; // the pack entry's owner, as serve reads it
+        for (const k of Object.keys(d.params)) if (!MOCK_SAFE_SET.has(`${owner}.${k}`)) errs.push(`decision ${i}: ${owner}.${k}: not a profile key a take may set (rushes.setkeys.SAFE_SET_KEYS)`);
+      }
+      if (String(d.id).startsWith('move:') && 'params' in d) errs.push(...moveParamsErrors(d.params).map((m) => `decision ${i}: ${m}`));
     } else if (given.length) errs.push(`decision ${i}: ${given.join(',')} only go with change`);
   }
   for (const [i, n] of (b.notes ?? []).entries()) {
@@ -423,27 +500,51 @@ function feedbackErrors(b) {
   if (b.text !== undefined && typeof b.text !== 'string') errs.push('text must be a string');
   return errs;
 }
-// camoverlay keys a take may set (SAFE_SET_KEYS), plus `corner`.
-// MOCK-ONLY: not in serve yet (GUI2 ask): camoverlay.corner = auto | bottom-left | bottom-right as a safe key the stage honours.
-const MOCK_CAM_KEYS = new Set(['size', 'margin', 'style', 'shadow', 'face_share', 'busy', 'calm_ratio', 'min_dwell', 'hide_busy', 'morph_s', 'enabled', 'corner']);
 
 route('GET', '/api/takes/{take}/feedback', (req, res, p, url) => {
-  if (!CAPS.feedback) return notYet(res, 'feedback');
-  send(res, 200, env('feedback', feedback.get(fbKey(p, url)) ?? { schema: 'rushes.feedback/1', decisions: [], notes: [] }));
+  if (!CAPS.feedback) return notYet(res, 'feedback show');
+  if (!takeOk(res, p.take, prof(url))) return;
+  send(res, 200, env('feedback show', feedback.get(fbKey(p)) ?? { schema: 'rushes.feedback/1', decisions: [], notes: [] }));
 });
 route('POST', '/api/takes/{take}/feedback', async (req, res, p, url) => {
-  if (!CAPS.feedback) return notYet(res, 'feedback');
+  if (!CAPS.feedback) return notYet(res, 'feedback save');
+  if (!takeOk(res, p.take, prof(url))) return;
   const b = await body(req);
-  const bad = feedbackErrors(b);
-  if (bad.length) return fail(res, 400, 'feedback', 'usage', `bad feedback: ${bad.join('; ')}`, 'see src/rushes/data/schema/artifacts/feedback.json');
-  const fb = { schema: 'rushes.feedback/1', decisions: b.decisions ?? [], notes: b.notes ?? [], ...(b.text ? { text: b.text } : {}) };
-  feedback.set(fbKey(p, url), fb);
-  send(res, 200, env('feedback', { path: path.join(runDir(p.take, prof(url)), 'work', 'feedback.json'), ...fb }));
+  const pf = path.join(runDir(p.take, prof(url)), 'work', 'draft', 'review.json');
+  const bad = feedbackErrors(b, exists(pf) ? arrangeFixture(readJson(pf)) : null);
+  if (bad.length) return fail(res, 400, 'feedback save', 'usage', `bad feedback: ${bad.join('; ')}`, 'use the ids and fields of the current review pack');
+  const fb = { schema: 'rushes.feedback/1', ...(b.decisions ? { decisions: b.decisions } : { decisions: [] }), notes: b.notes ?? [], ...(b.text ? { text: b.text } : {}), ...(b.profile ? { profile: b.profile } : {}) };
+  feedback.set(fbKey(p), fb);
+  // like serve: the file is the take's own <take>/feedback.json
+  send(res, 200, env('feedback save', { path: path.join(ROOT, p.take, 'feedback.json'), ...fb }));
 });
+// Like serve (`rushes feedback apply`): maps the saved feedback onto edits.json and answers what changed; it starts
+// no run (the studio re-runs from the earliest stage a change touches).
 route('POST', '/api/takes/{take}/feedback/apply', (req, res, p, url) => {
   if (!CAPS.feedback) return notYet(res, 'feedback apply');
-  const r = startRun(p.take, prof(url), ['feedback', 'apply', p.take], ['cut', 'captions', 'render']);
-  send(res, 200, env('feedback apply', { run_id: r?.run_id ?? null, stages: ['cut', 'captions', 'render'] }));
+  if (!takeOk(res, p.take, prof(url))) return;
+  const fb = feedback.get(fbKey(p));
+  if (!fb) return fail(res, 400, 'feedback apply', 'usage', `no feedback to apply: ${path.join(ROOT, p.take, 'feedback.json')} not found`, 'save feedback first');
+  // like serve: edits.json is the take's, so a live run of ANY profile of the take refuses apply
+  const busy = [...runs.values()].find((x) => x.take === p.take && ['running', 'paused'].includes(x.state));
+  if (busy) return fail(res, 409, 'feedback apply', 'locked', `run ${busy.run_id} (${busy.take}, ${busy.profile}) is using the take's edits.json`, `wait for run ${busy.run_id} or cancel it`);
+  const changes = [];
+  const applied = [];
+  // like serve: an overlay's profile section is its pack entry's owner, not a part of its id
+  const pf = path.join(runDir(p.take, prof(url)), 'work', 'draft', 'review.json');
+  const pack = exists(pf) ? arrangeFixture(readJson(pf)) : null;
+  const ownerOf = (id) => pack?.overlays?.find((o) => o.id === id)?.owner;
+  for (const d of fb.decisions ?? []) {
+    if (d.action === 'approve') continue;
+    if (d.id.startsWith('overlay:') && !ownerOf(d.id)) return fail(res, 400, 'feedback apply', 'usage', `unknown decision id ${JSON.stringify(d.id)}`, 'use the ids of the current pack: rushes review-pack <take>');
+    const ch = d.action === 'reject' ? [{ path: d.id.startsWith('overlay:') ? `profile.${ownerOf(d.id)}.enabled` : d.id.split(':')[0], op: 'set', value: d.id.startsWith('overlay:') ? false : { hide: true } }] : Object.entries(d).filter(([k]) => ['text', 'title', 'params', 'hold', 'place'].includes(k)).flatMap(([k, v]) => (d.id.startsWith('overlay:') && k === 'params' ? Object.entries(v).map(([pk, pv]) => ({ path: `profile.${ownerOf(d.id)}.${pk}`, op: 'set', value: pv, scope: 'this take' })) : [{ path: d.id.split(':')[0], op: 'set', value: { [k]: v } }]));
+    for (const c of ch) c.source = d.id;
+    applied.push({ id: d.id, action: d.action, changes: ch });
+    changes.push(...ch);
+  }
+  for (const [k, v] of Object.entries(fb.profile ?? {})) changes.push({ path: `profile.${k}`, op: 'set', value: v, scope: 'this take', source: 'profile' });
+  const changed = changes.length > 0;
+  send(res, 200, env('feedback apply', { applied, approved: (fb.decisions ?? []).filter((d) => d.action === 'approve').map((d) => ({ id: d.id })), already: [], conflicts: [], changes, profile_changes: Object.fromEntries(changes.filter((c) => c.path.startsWith('profile.')).map((c) => [c.path.slice(8), c.value])), for_agent: { notes: fb.notes ?? [], text: fb.text ?? null, unmapped: [] }, proposals: [], edits_changed: changed, edits: path.join(ROOT, p.take, 'edits.json'), dry_run: false, next: changed ? `rushes run ${p.take}` : null, warnings: [] }));
 });
 route('GET', '/api/takes/{take}/signoff', (req, res, p, url) => takeOk(res, p.take, prof(url)) && send(res, 200, env('signoff status', signoffData(p.take, prof(url)))));
 route('POST', '/api/takes/{take}/signoff/{group}', async (req, res, p) => {
@@ -606,7 +707,7 @@ server.listen(PORT, '127.0.0.1', () => {
 });
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(0));
 
-// ---------------------------------------------------------------- GUI2: outputs (MOCK-ONLY: not in serve yet)
+// ---------------------------------------------------------------- outputs (like serve's GET /outputs and /file/{name})
 // mock.json "outputs" maps an out/ path to a file already in the repo, so the fixture commits no new media.
 function readMock(take) {
   const f = path.join(ROOT, take, 'mock.json');
@@ -618,7 +719,9 @@ function mockOutput(take, profile, rel) {
   const to = m.outputs?.[rel] ?? (rel === 'out/master.mp4' ? m.master : null);
   return to ? path.resolve(REPO, to) : null;
 }
-const KIND = (n) => (/\.(mp4|mov|mkv|webm)$/i.test(n) ? 'video' : /\.(jpe?g|png|webp|gif)$/i.test(n) ? 'image' : /\.json$/i.test(n) ? 'json' : 'text');
+// serve's _kind: by extension; `other` (HTML and SVG included) is sent as application/octet-stream
+const KINDS = [['video', /\.(mp4|mov|mkv|webm|m4v|avi|mts)$/i], ['image', /\.(jpe?g|png|webp|gif)$/i], ['audio', /\.(wav|flac|m4a|mp3|aac|ogg|opus)$/i], ['json', /\.json$/i], ['text', /\.(txt|srt|vtt|ass|ssa|md|csv|tsv|edl|log|xml|fcpxml|otio|ya?ml|toml)$/i]];
+const KIND = (n) => KINDS.find(([, re]) => re.test(n))?.[0] ?? 'other';
 function outputs(take, profile) {
   const rd = runDir(take, profile);
   const names = new Set(exists(path.join(rd, 'out')) ? fs.readdirSync(path.join(rd, 'out')) : []);
@@ -629,15 +732,15 @@ function outputs(take, profile) {
     return { path: `out/${n}`, size: st?.size ?? null, mtime: st ? st.mtimeMs / 1000 : null, kind: KIND(n) };
   });
 }
-// MOCK-ONLY: not in serve yet (GUI2 ask A1): GET /api/takes/{take}/outputs?profile= lists the run's out/ files.
+// GET /api/takes/{take}/outputs?profile= lists the run's out/ files (serve: files directly under out/).
 route('GET', '/api/takes/{take}/outputs', (req, res, p, url) => {
   if (NO_OUTPUTS) return fail(res, 404, 'serve', 'usage', 'not found', 'see docs/reference/serve-api.yaml');
   if (!takeOk(res, p.take, prof(url))) return;
   const live = [...runs.values()].some((x) => x.take === p.take && x.profile === prof(url) && ['running', 'paused'].includes(x.state));
   send(res, 200, env('serve outputs', { take: p.take, profile: prof(url), running: live, files: outputs(p.take, prof(url)) }));
 });
-// MOCK-ONLY: not in serve yet (GUI2 ask A4): any file directly under out/, text included; ?download=1 asks the
-// browser to save it.
+// Any file directly under out/, text included (as text/plain or JSON, never a page); ?download=1 asks the browser
+// to save it.
 route('GET', '/media/{take}/{profile}/file/{name}', (req, res, p, url) => {
   if (NO_OUTPUTS) return fail(res, 404, 'serve', 'usage', 'not found', 'see docs/reference/serve-api.yaml');
   if (!takeOk(res, p.take, p.profile)) return;
@@ -650,5 +753,9 @@ route('GET', '/media/{take}/{profile}/file/{name}', (req, res, p, url) => {
     res.writeHead(200, { 'Content-Type': `${KIND(p.name) === 'json' ? 'application/json' : 'text/plain'}; charset=utf-8`, 'Cache-Control': 'no-store', ...extra });
     return res.end(fs.readFileSync(f));
   }
-  sendFile(req, res, f, extra);
+  if (KIND(p.name) === 'other') {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', ...extra });
+    return res.end(fs.readFileSync(f));
+  }
+  sendFile(req, res, f, { 'Cache-Control': 'no-store', ...extra });
 });

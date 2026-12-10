@@ -21,8 +21,12 @@ export interface Capabilities {
   feedback: boolean;
   draft: boolean;
   open_folder: boolean;
-  /** GUI2 ask, not in serve yet: every live frame of the run kept and listed (frame-strip index), for the live scrub. */
+  /** Every live frame of the run kept and listed (GET /frames), for the live scrub. */
   frame_history?: boolean;
+  /** GET /outputs and /media/.../file/{name}. */
+  outputs?: boolean;
+  /** camoverlay.corner is a reviewed key: the studio may pin the camera to any corner. */
+  cam_corner?: boolean;
   /** `signoff: true` on run / rerun (hands-on); absent on older serves. */
   signoff: boolean;
 }
@@ -270,6 +274,8 @@ export interface MoveEntry extends EntryBase {
   scale0: number;
   scale1: number;
   reason: string;
+  /** The crop centre at the start and end, [[x0, y0], [x1, y1]] (frame fractions). */
+  centre?: [number, number][];
 }
 export interface ChapterEntry extends EntryBase {
   t: number;
@@ -283,7 +289,8 @@ export interface CaptionEntry extends EntryBase {
   t1: number;
   text: string;
   src: number | null;
-  placement?: unknown;
+  /** Where the captions stage placed the cue: its baseline (share of the height) and box [x, y, w, h]. */
+  placement?: { baseline?: number; style?: string; box?: [number, number, number, number] } | null;
 }
 export interface GraphicEntry extends EntryBase {
   kind: string;
@@ -367,6 +374,15 @@ export interface FeedbackDecision extends ChangeFields {
   action: 'approve' | 'reject' | 'change';
   note?: string;
 }
+/** `rushes feedback apply` data (the parts the studio reads). */
+export interface FeedbackApplied {
+  applied: { id: string; action: string }[];
+  conflicts: { id: string; message: string; fix?: string }[];
+  changes: { path: string; op: string; value: unknown; source?: string }[];
+  edits_changed: boolean;
+  next: string | null;
+  warnings: string[];
+}
 export interface FeedbackNote {
   t: number;
   text: string;
@@ -376,6 +392,8 @@ export interface Feedback {
   decisions?: FeedbackDecision[];
   notes?: FeedbackNote[];
   text?: string;
+  /** Per-take profile values (SAFE_SET_KEYS only), written to edits.json profile by apply. */
+  profile?: Record<string, unknown>;
 }
 
 // ---- data endpoints
@@ -408,8 +426,8 @@ export interface Peaks {
   peaks: [number, number][];
 }
 
-// ---- GUI2 (#22 live scrub, SCHED lanes). Fields below are not in serve yet: the mock fakes them (MOCK-ONLY), and the
-// UI works without them.
+// ---- GUI2 (#22 live scrub, SCHED lanes). Frame history is in serve (GUI3); the SCHED fields come with SCHED (the
+// mock fakes them, MOCK-ONLY), and the UI works without them.
 
 /** SCHED: where a stage runs and what it waits on. The API adds `lane` and `waits_on` to progress and considering
  * events and a per-stage field in run state (`rushes status` stages). Values are lane ids such as `local-cpu`,
@@ -419,7 +437,7 @@ export interface SchedFields {
   waits_on?: string[] | string | null;
 }
 
-/** GUI2 ask (#22): GET /api/takes/{take}/frames?profile=&stage= lists every live frame the current run kept, oldest
+/** #22: GET /api/takes/{take}/frames?profile=&stage= lists every live frame the current run kept, oldest
  * first (envelope data); each is served at /media/{take}/{profile}/live/{stage}/{k}.jpg. Capability: `frame_history`. */
 export interface FrameIndexEntry {
   k: number;

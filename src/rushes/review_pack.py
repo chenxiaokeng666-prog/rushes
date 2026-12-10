@@ -430,6 +430,8 @@ def pack(
                 stale="moves" in stale,
                 _ord=[int(m["f0"])],
             )
+            if m.get("centre"):  # the framing, so the studio can draw and drag the crop
+                e["centre"] = [[_r(c[0]), _r(c[1])] for c in m["centre"]]
             mv.append(e)
         mv.sort(key=lambda e: e["out0"])
         out["moves"] = mv
