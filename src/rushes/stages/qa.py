@@ -42,6 +42,7 @@ from typing import Any
 
 from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audiolab import dynamics_gates, lag_samples, measure, speech_hf_ratio
+from ..gatehelp import failure, track_hint
 from ..lint import lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
@@ -733,6 +734,21 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     )
 
 
+def _facts(r: QARun) -> dict:
+    """The measured numbers the plain-language failure texts (``rushes.gatehelp``) fill in."""
+    lo = r.info.get("loudness") or {}
+    h = r.info.get("harshness") if isinstance(r.info.get("harshness"), dict) else {}
+    off = r.info.get("audio_offset_ms")
+    ing = r.ctx.w("ingest.json")
+    return {
+        **{k: v for k, v in lo.items() if not isinstance(v, (dict, list))},
+        "min_crest": r.Q.get("min_crest"),
+        "delta_db": h.get("delta_db"),
+        "audio_offset_ms": off.get("value") if isinstance(off, dict) else None,
+        "track_hint": track_hint(read_artifact(ing, "ingest") if ing.exists() else None),
+    }
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
@@ -780,8 +796,5 @@ def qa(ctx: Ctx) -> None:
             shutil.rmtree(ctx.w(d), ignore_errors=True)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
-        raise StageFailed(
-            f"QA gates failed: {failed} (details: out/qa.json). Nothing is derived from a failing master.",
-            kind="gate_failed",
-            fix="read out/qa.json, adjust the profile keys of the failing gate, re-run",
-        )
+        msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing is derived from a failing master")
+        raise StageFailed(msg, kind="gate_failed", fix=fix + " Then re-run.")
