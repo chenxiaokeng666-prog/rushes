@@ -4,6 +4,9 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- matte: `matte.refine = "off" | "auto" | "colour"`, **experimental and off by default**: refines a coarse engine's alpha from the frame's local subject and background colours before it is stored (`rushes.picture.refine`, numpy + scipy; `auto` is `colour` over `matte/mediapipe` and `off` over every other engine; a stage's key now holds resolved values through an optional `key_values` hook, so `off` keys exactly as before). When it runs, two new qa gates compare the refined matte with the coarse one: `matte_refine_area` (subject lost) and `matte_refine_blocks` (tile-border structure added). Off by default because on the 1080p benchmark interview it does not look better than the raw MediaPipe matte (a seam at the crown, holes beside the hand) and no longer lowers `bokeh_band_range` once clamped; a first version that did lower it (7.5e-5) did so by cutting the head and leaving block edges. Numbers in docs/explanation/matting-benchmark.md.
+- profiles: `rushes profile validate` and `rushes run` warn (never an error) when bokeh is on over `matte/mediapipe`, naming the `bokeh_band_range` risk and the fix (`matte/birefnet` on a GPU or a remote worker); `profile validate --json` carries `data.warnings` and envelope `warnings`.
+- qa: `overlay_safe` lets a `cutout` camera overlay stand on the bottom edge, as the style is drawn (the overlay manifest records each overlay's `style`); its other edges keep `qa.overlay_margin`, a vertical master's bottom UI band still applies, and every other style and graphic is checked as before.
 - The wheel ships the built web UI as `rushes/data/ui` (a hatch build hook runs `npm ci --ignore-scripts && npm run build` in `ui/`; `RUSHES_UI_PREBUILT=1` uses an existing `ui/dist`; editable installs serve `ui/dist` from the checkout). How-to: `docs/how-to/gui.md`; the README quickstart shows `rushes serve --open`.
 - Fixed: on a take with an OBS-style `program*` composite next to the separate files (cam + screen + program), ingest no longer takes the composite as the base when the main file is not set (it already holds the camera, so screen-tutorial drew the camera twice). `program*` is the base only when nothing else is left.
 - Fixed: transcribe with faster-whisper died with a TypeError on a clean install (av 19 removed a keyword faster-whisper 1.2.1 passes when it decodes a file). Rushes now decodes `voice16.wav` itself and hands faster-whisper float32 samples, so PyAV is not on that path. A new "Fresh install" CI job resolves every dependency to its newest allowed release (no lock) and runs the suite plus a real faster-whisper tiny transcription, daily and on every push to main.
@@ -53,8 +56,10 @@ on-screen redaction) and the voice chain, each with qa gates; docs in the Diáta
 - `profile_version` and profile migrations are planned (with the first key rename), not in this release.
 - Background blur over the MediaPipe matte fails `bokeh_band_range` on the 1080p benchmark interview (5.2e-3 of
   the soft band out of range against the 1e-4 limit; BiRefNet portrait passes at 9.1e-5). Blur on the CPU matte is
-  not release quality yet; use BiRefNet (a GPU or a remote worker) when qa must pass.
+  not release quality yet; use BiRefNet (a GPU or a remote worker) when qa must pass. (After 0.2.0: still so;
+  `rushes run` warns about it, and the experimental `matte.refine` does not fix it; see Unreleased.)
 - The `cutout` camera overlay stands on the bottom edge, so `overlay_safe` flags it; `rounded` and `circle` pass.
+  (Fixed after 0.2.0: `overlay_safe` lets a cut-out camera stand on the bottom edge; see Unreleased.)
 - The MatAnyone 2 plugin (non-commercial weights) is not in this release; it follows as a separate opt-in package. Subprocess plugins cannot yet stand in for a typed stage engine such as matte.
 
 ### Changes
