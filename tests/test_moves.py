@@ -1,7 +1,7 @@
 """The moves planner and its gates (rushes.picture.moves): push-ins, jump-cut punch-ins (PF1), Ken Burns, headroom."""
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from rushes.picture import moves as M
@@ -62,6 +62,8 @@ styles = st.sampled_from(["subtle", "energetic"])
 
 
 @given(d=durs, style=styles, head=st.floats(0.5, 3.0))
+@example(d=[5.0], style="energetic", head=0.9140625)  # a capped scale once rounded to 6 decimals above the cap
+@example(d=[5.0], style="energetic", head=0.9163054641723685)
 @settings(max_examples=60, deadline=None)
 def test_properties_on_random_edits(d, style, head):
     pieces = make_pieces(d)

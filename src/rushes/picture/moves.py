@@ -169,8 +169,9 @@ def plan(
     per_min = float(cfg.get("max_per_min") or 0) or S.max_per_min
     max_up = float(cfg.get("max_upscale") or 0) or S.max_upscale
     out.cfg["_max_per_min"], out.cfg["_max_upscale"] = per_min, max_up
-    head = float(cfg.get("headroom") or 1.0)
-    cap = head * max_up if cfg.get("over_headroom", "cap") == "cap" else math.inf
+    head = _round(float(cfg.get("headroom") or 1.0))  # the value moves.json stores, so the gate sees the same cap
+    # floored to the artifact's 6 decimals: a stored (rounded) scale never lands above the cap
+    cap = math.floor(head * max_up * 1e6) / 1e6 if cfg.get("over_headroom", "cap") == "cap" else math.inf
     if faces is None:
         out.warnings.append("no face track (no face engine): no subject is known, so no moves were placed")
         return out
