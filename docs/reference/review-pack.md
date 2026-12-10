@@ -57,7 +57,7 @@ Times are seconds. `src*` is take (source) time, `out*` and `t*` are output time
 | `overlays` | an overlay of another stage (the camera card) | `kind`, `owner`, `out0`, `out1`, `src0`, `src1`, `box`, `ref` |
 | `sound` | a soundscape choice (only when the soundscape made any): the music per section, the ambience bed, each SFX | `kind` (`music`, `ambience`, `sfx`), `choice` (track, source or SFX asset; `none`), `out0`, `out1`, `reason`, `ref` (the id in `work/audio.json` or `work/sfx.json`), `candidates` (what was weighed) |
 | `broll` | a B-roll span (`work/broll.json`), present when the broll stage placed any | `kind` and `insert` (the insert name), `phrase`, `layout`, `out0`, `out1`, `src` (take time of the anchor word), `reason`, `ref` (the stage's own id) |
-| `cards` | an external source card (`work/cards.json`) | `url`, `phrase`, `out0`, `out1`, `src`, `reason`, `ref` (the stage's own id) |
+| `cards` | an offline source card (`work/cards.json`) | `url`, `phrase`, `out0`, `out1`, `src`, `reason`, `ref` (the stage's own id) |
 | `layout` | a face beat (`work/layout.json`), present when the layout stage placed any | `kind` (`face`), `out0`, `out1`, `src` (take time of the first word), `text`, `reason`, `cues`, `ref` (the stage's own id) |
 
 Top level: `id_scheme` (`rushes.decision-id/1`), `out_fps`, `runtime`, `source_duration`, `counts` per key,

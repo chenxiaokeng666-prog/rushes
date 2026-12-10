@@ -646,8 +646,9 @@ SPEC: dict[str, dict[str, tuple]] = {
     "cards": {
         "enabled": (
             B,
-            "Experimental, off by default: capture named external pages and show them as tilted source cards over a "
-            "blurred, dim A-roll plate. Needs the optional cards extra and its Chromium browser.",
+            "Experimental, off by default: show user-supplied local HTML or screenshot files as tilted source cards "
+            "over a blurred, dim A-roll plate. Local HTML needs the optional cards extra and its Chromium browser; "
+            "the rc3 fallback never fetches source material from the network.",
             {},
         ),
         "tilt_deg": (F, "Clockwise source-card tilt in degrees.", {"minimum": 3, "maximum": 6}),
@@ -660,17 +661,21 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "sources": (
             L,
-            "Explicit external sources: each entry has an HTTP(S) url and the phrase that triggers its card. "
-            "Directly spoken HTTP(S) URLs are detected without an entry.",
+            "Named sources: each entry has an HTTP(S) URL used only as its identity/caption, the phrase that triggers "
+            "its card, and either a local html or screenshot path. An entry without local material is skipped; no "
+            "network capture is attempted.",
             {
                 "items": {
                     "type": D,
                     "additionalProperties": False,
                     "required": ["url"],
+                    "not": {"required": ["html", "screenshot"]},
                     "properties": {
                         "url": {"type": S, "pattern": "^https?://"},
                         "phrase": {"type": S, "minLength": 1},
                         "trigger": {"type": S, "minLength": 1},
+                        "html": {"type": S, "minLength": 1},
+                        "screenshot": {"type": S, "minLength": 1},
                     },
                     "anyOf": [{"required": ["phrase"]}, {"required": ["trigger"]}],
                 }

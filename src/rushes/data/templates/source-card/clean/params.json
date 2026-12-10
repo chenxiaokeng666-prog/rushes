@@ -2,7 +2,7 @@
   "name": "source-card/clean",
   "kind": "source-card",
   "licence": "Apache-2.0",
-  "description": "A captured external page, tilted over a dark plate, with a word-timed marker and source caption.",
+  "description": "A user-supplied offline source, tilted over a dark plate, with a word-timed marker and source caption.",
   "runtime_assets": ["page.png"],
   "params": {
     "source_caption": {

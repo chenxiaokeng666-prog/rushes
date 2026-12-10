@@ -57,8 +57,8 @@ def test_dangerous_keys_are_not_safe(key):
     assert not is_safe_set_key(key)
 
 
-def test_source_card_network_keys_are_not_safe_for_remote_callers():
-    """The entire source-card section is unreachable from agents, per-take values and serve clients."""
+def test_source_card_local_file_keys_are_not_safe_for_remote_callers():
+    """The source-card section can carry local paths, so it stays off every untrusted set-key surface."""
     from rushes.schema import SPEC
     from rushes.setkeys import is_safe_set_key
 

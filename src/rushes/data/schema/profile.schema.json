@@ -1043,7 +1043,7 @@
    "properties": {
     "enabled": {
      "type": "boolean",
-     "description": "Experimental, off by default: capture named external pages and show them as tilted source cards over a blurred, dim A-roll plate. Needs the optional cards extra and its Chromium browser."
+     "description": "Experimental, off by default: show user-supplied local HTML or screenshot files as tilted source cards over a blurred, dim A-roll plate. Local HTML needs the optional cards extra and its Chromium browser; the rc3 fallback never fetches source material from the network."
     },
     "tilt_deg": {
      "type": "number",
@@ -1070,13 +1070,19 @@
     },
     "sources": {
      "type": "array",
-     "description": "Explicit external sources: each entry has an HTTP(S) url and the phrase that triggers its card. Directly spoken HTTP(S) URLs are detected without an entry.",
+     "description": "Named sources: each entry has an HTTP(S) URL used only as its identity/caption, the phrase that triggers its card, and either a local html or screenshot path. An entry without local material is skipped; no network capture is attempted.",
      "items": {
       "type": "object",
       "additionalProperties": false,
       "required": [
        "url"
       ],
+      "not": {
+       "required": [
+        "html",
+        "screenshot"
+       ]
+      },
       "properties": {
        "url": {
         "type": "string",
@@ -1087,6 +1093,14 @@
         "minLength": 1
        },
        "trigger": {
+        "type": "string",
+        "minLength": 1
+       },
+       "html": {
+        "type": "string",
+        "minLength": 1
+       },
+       "screenshot": {
         "type": "string",
         "minLength": 1
        }

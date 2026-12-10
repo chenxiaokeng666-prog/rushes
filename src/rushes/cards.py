@@ -1,93 +1,43 @@
-"""Deterministic source-card detection and placement on the edited timeline.
-
-Browser capture and template rendering live in :mod:`rushes.stages.cards`; this module stays pure so trigger,
-timing, marker and review decisions can be tested without a browser or network.
-"""
+"""Deterministic, offline source-card capture and placement on the edited timeline."""
 
 from __future__ import annotations
 
 import hashlib
-import http.client
-import importlib
-import ipaddress
+import importlib.metadata
 import json
 import os
-import queue
 import re
+import shutil
 import signal
-import socket
-import threading
+import subprocess
+import sys
+import tempfile
 import time
-import zlib
 from dataclasses import dataclass, field
 from datetime import date
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, cast
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit
 
 from PIL import Image
 
 from .broll import kept_words, norm, phrase_tokens
 from .decision_id import decision_key, ms
 from .timeline import Piece, to_output
-from .util import user_cache_dir
 
 CARD_BOX = (0.06, 0.22, 0.88, 0.70)
 VETO_TOL = 0.0015
 URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
-MAX_REDIRECTS = 5
-MAX_RESPONSE_BYTES = 5 * 1024 * 1024
-MAX_CARD_BYTES = 15 * 1024 * 1024
-MAX_REQUEST_SECONDS = 10.0
-MAX_CARD_SECONDS = 30.0
-_READ_CHUNK_BYTES = 64 * 1024
-_NON_PUBLIC_NAMES = ("localhost", ".localhost", ".local", ".internal", ".home", ".lan")
-_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
-_HOP_HEADERS = {
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-}
-_RESPONSE_BLOCK_HEADERS = _HOP_HEADERS | {
-    "alt-svc",
-    "authentication-info",
-    "content-length",
-    "link",
-    "nel",
-    "proxy-authentication-info",
-    "report-to",
-    "reporting-endpoints",
-    "set-cookie",
-    "set-cookie2",
-    "speculation-rules",
-    "www-authenticate",
-    "x-dns-prefetch-control",
-}
-_CREDENTIAL_HEADER_MARKERS = (
-    "access-token",
-    "api-key",
-    "apikey",
-    "auth-token",
-    "authorization",
-    "cookie",
-    "credential",
-    "csrf-token",
-    "password",
-    "passwd",
-    "security-token",
-    "secret",
-    "session-token",
-    "xsrf-token",
-)
+_URL_PARTS_RE = re.compile(r"^(https?)://([^/?#]+)([^?#]*)", re.IGNORECASE)
 _MAX_BOX_WORDS = 12_000
 _MAX_BOX_PHRASE_WORDS = 24
 _MAX_BOX_TEXT_NODES = 20_000
-_DISABLED_SPECULATIVE_FEATURES = (
+LOCAL_PAGE_MAX_FILES = 200
+LOCAL_PAGE_MAX_BYTES = 50 * 1024 * 1024
+LOCAL_PAGE_EXTENSIONS = frozenset(
+    {".html", ".htm", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".woff", ".woff2", ".ttf"}
+)
+_DISABLED_BROWSER_FEATURES = (
     "NetworkPrediction",
     "NoStatePrefetch",
     "OptimizationHints",
@@ -99,37 +49,57 @@ _DISABLED_SPECULATIVE_FEATURES = (
     "SpeculationRulesPrefetchProxy",
     "SpeculationRulesPrefetchWithSubresources",
 )
+_CSS_COMMENTS_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)'\"]*?))\s*\)", re.IGNORECASE)
+_CSS_IMPORT_RE = re.compile(r"@import\s+(?:url\(\s*)?(?:\"([^\"]*)\"|'([^']*)'|([^\s;)'\"]+))", re.IGNORECASE)
 
 
-def clean_url(raw: str) -> str:
-    """A credential-free HTTP(S) URL with punctuation, query and fragment removed."""
-    url = str(raw).strip().rstrip(".,!?;:)]}\"'")
-    try:
-        p = urlsplit(url)
-        host = (p.hostname or "").rstrip(".").casefold()
-        port = p.port
-    except ValueError:
-        return ""
-    if p.scheme.casefold() not in ("http", "https") or not host or p.username or p.password:
-        return ""
-    try:
-        host = host.encode("idna").decode("ascii")
-    except UnicodeError:
-        return ""
-    netloc = f"[{host}]" if ":" in host else host
-    if port is not None:
-        netloc += f":{port}"
-    return urlunsplit((p.scheme.casefold(), netloc, p.path or "", "", ""))
+class BrowserUnavailableError(RuntimeError):
+    """The isolated Playwright worker could not use its browser installation."""
 
 
-def safe_url(raw: str) -> str:
-    """A URL label safe for artifacts and logs; it never contains a query string or fragment."""
+def _url_parts(raw: object) -> tuple[str, str, str] | None:
+    """Parse the small credential-free HTTP(S) subset used only as a source label."""
+    text = str(raw).strip().rstrip(".,!?;:)]}\"'")
+    match = _URL_PARTS_RE.fullmatch(text.split("#", 1)[0].split("?", 1)[0])
+    if not match:
+        return None
+    scheme, authority, path = match.groups()
+    if "@" in authority:
+        return None
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end < 2 or authority[end + 1 :] and not re.fullmatch(r":[0-9]+", authority[end + 1 :]):
+            return None
+        host = authority[1:end]
+        suffix = authority[end + 1 :]
+        shown = f"[{host.casefold()}]{suffix}"
+    else:
+        if authority.count(":") > 1:
+            return None
+        host, sep, port = authority.partition(":")
+        if not host or sep and not port.isdigit():
+            return None
+        try:
+            host = host.rstrip(".").casefold().encode("idna").decode("ascii")
+        except UnicodeError:
+            return None
+        shown = host + (f":{port}" if sep else "")
+    return scheme.casefold(), shown, path
+
+
+def clean_url(raw: object) -> str:
+    """A credential-free HTTP(S) source label with its query and fragment removed."""
+    parts = _url_parts(raw)
+    return f"{parts[0]}://{parts[1]}{parts[2]}" if parts else ""
+
+
+def safe_url(raw: object) -> str:
+    """A URL label safe for artifacts and logs; it never contains credentials, a query or a fragment."""
     return clean_url(raw) or "invalid HTTP(S) URL"
 
 
 def _sanitize_text_urls(raw: object) -> str:
-    """Remove URL credentials, queries and fragments from non-error text that may be persisted."""
-
     def replace(match: re.Match) -> str:
         return safe_url(match.group(0))
 
@@ -137,26 +107,20 @@ def _sanitize_text_urls(raw: object) -> str:
 
 
 def safe_error(error: object) -> str:
-    """Map an exception to the fixed source-card error vocabulary used by artifacts and logs."""
+    """Map local capture exceptions to a short artifact-safe vocabulary."""
     message = str(error).casefold()
-    if isinstance(error, TimeoutError) or "deadline" in message or "timed out" in message or "timeout" in message:
-        return "request wall-clock deadline exceeded"
-    if "non-public" in message:
-        return "non-public address blocked"
-    if "disallowed port" in message:
-        return "network port blocked"
-    if "card responses exceed" in message or "card byte" in message:
-        return "card responses exceed the total limit"
-    if "response exceeds" in message or "header limit" in message or "gzip" in message:
-        return "response exceeds the byte limit"
-    if "redirect" in message:
-        return "redirect blocked"
-    if "content encoding" in message or "encoded response" in message:
-        return "response encoding blocked"
-    if "http(s)" in message or "request url" in message:
-        return "invalid request URL"
+    if "deadline" in message or "timed out" in message:
+        return "local HTML capture timed out"
     if "phrase" in message and "not found" in message:
         return "source phrase not found"
+    if "outside" in message or "network" in message or "file://" in message:
+        return "non-local page resource blocked"
+    if "image" in message or "screenshot" in message:
+        return "invalid screenshot image"
+    if "html" in message:
+        return "invalid local HTML file"
+    if "no such file" in message or "not found" in message or "does not exist" in message:
+        return "local source file not found"
     return "source card operation failed"
 
 
@@ -166,611 +130,16 @@ def safe_phrase(raw: object) -> str:
 
 
 def safe_card_data(value):  # noqa: ANN001, ANN201
-    """Recursively sanitize source-card strings before they cross an artifact, event or review boundary."""
+    """Sanitize artifact strings and omit private, stage-only source paths."""
     if isinstance(value, str):
         return safe_phrase(value)
     if isinstance(value, dict):
-        return {key: safe_card_data(item) for key, item in value.items()}
+        return {key: safe_card_data(item) for key, item in value.items() if not str(key).startswith("_")}
     if isinstance(value, list):
         return [safe_card_data(item) for item in value]
     if isinstance(value, tuple):
         return tuple(safe_card_data(item) for item in value)
     return value
-
-
-@dataclass(frozen=True)
-class _ResolvedTarget:
-    url: str = field(repr=False)
-    host: str
-    port: int
-    family: int
-    address: str
-
-    @property
-    def request_target(self) -> str:
-        parsed = urlsplit(self.url)
-        return urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
-
-
-@dataclass(frozen=True)
-class _FetchedResponse:
-    status: int
-    headers: dict[str, str]
-    body: bytes
-    accounted_bytes: int | None = None
-
-    @property
-    def size(self) -> int:
-        """Bytes charged to the response/card budgets, including its response head."""
-        if self.accounted_bytes is not None:
-            return self.accounted_bytes
-        return _mapping_response_head_bytes(self.status, self.headers) + len(self.body)
-
-
-def _mapping_response_head_bytes(status: int, headers: dict[str, str]) -> int:
-    head = len(f"HTTP/1.1 {int(status)}\r\n".encode("ascii")) + 2
-    return head + sum(
-        len(str(name).encode("latin-1", "replace")) + len(str(value).encode("latin-1", "replace")) + 4
-        for name, value in headers.items()
-    )
-
-
-def _response_head_bytes(response, headers: list[tuple[object, object]]) -> int:  # noqa: ANN001
-    version = {9: "HTTP/0.9", 10: "HTTP/1.0", 11: "HTTP/1.1"}.get(getattr(response, "version", 11), "HTTP/1.1")
-    status = int(getattr(response, "status", 0))
-    reason = str(getattr(response, "reason", "") or "")
-    size = len(f"{version} {status} {reason}\r\n".encode("latin-1", "replace")) + 2
-    return size + sum(
-        len(str(name).encode("latin-1", "replace")) + len(str(value).encode("latin-1", "replace")) + 4 for name, value in headers
-    )
-
-
-class _CountingReader:
-    """Charge bytes consumed beneath HTTPResponse, including chunk framing and trailers."""
-
-    def __init__(self, reader, max_bytes: int):  # noqa: ANN001
-        self._reader = reader
-        self._max_bytes = max_bytes
-        self.total = 0
-
-    def _charge(self, data: bytes) -> bytes:
-        self.total += len(data)
-        if self.total > self._max_bytes:
-            raise ValueError(f"response exceeds the {self._max_bytes}-byte body limit")
-        return data
-
-    def read(self, *args, **kwargs) -> bytes:  # noqa: ANN002, ANN003
-        return self._charge(self._reader.read(*args, **kwargs))
-
-    def read1(self, *args, **kwargs) -> bytes:  # noqa: ANN002, ANN003
-        return self._charge(self._reader.read1(*args, **kwargs))
-
-    def readline(self, *args, **kwargs) -> bytes:  # noqa: ANN002, ANN003
-        return self._charge(self._reader.readline(*args, **kwargs))
-
-    def __getattr__(self, name: str):  # noqa: ANN201
-        return getattr(self._reader, name)
-
-
-def _credential_header(name: object) -> bool:
-    folded = re.sub(r"[^a-z0-9]+", "-", str(name).casefold()).strip("-")
-    parts = folded.split("-")
-    return (
-        folded == "referer"
-        or any(part in {"auth", "authentication", "token"} for part in parts)
-        or folded == "key"
-        or folded.endswith("-key")
-        or any(marker in folded for marker in _CREDENTIAL_HEADER_MARKERS)
-    )
-
-
-def _sanitize_request_headers(headers: dict | None) -> dict[str, str]:
-    return {
-        str(name): str(value)
-        for name, value in (headers or {}).items()
-        if str(name).casefold() not in _HOP_HEADERS | {"host", "content-length", "accept-encoding"}
-        and not _credential_header(name)
-    }
-
-
-def _sanitize_response_headers(headers: dict[str, str]) -> dict[str, str]:
-    return {
-        str(name).casefold(): str(value)
-        for name, value in headers.items()
-        if str(name).casefold() not in _RESPONSE_BLOCK_HEADERS | {"content-encoding"} and not _credential_header(name)
-    }
-
-
-def _normalize_request_url(raw: str) -> tuple[str, str, int]:
-    """Normalize an ephemeral request URL while retaining its query for the upstream request only."""
-    text = str(raw).strip()
-    try:
-        parsed = urlsplit(text)
-        host = (parsed.hostname or "").rstrip(".").casefold()
-        port = parsed.port
-    except ValueError:
-        raise ValueError("invalid credential-free HTTP(S) URL") from None
-    scheme = parsed.scheme.casefold()
-    if scheme not in ("http", "https") or not host or parsed.username or parsed.password:
-        raise ValueError("invalid credential-free HTTP(S) URL")
-    try:
-        host = host.encode("idna").decode("ascii")
-    except UnicodeError:
-        raise ValueError("invalid credential-free HTTP(S) URL") from None
-    port = port or (443 if scheme == "https" else 80)
-    if port not in (80, 443):
-        raise ValueError("HTTP(S) URL uses a disallowed port")
-    netloc = f"[{host}]" if ":" in host else host
-    if port != (443 if scheme == "https" else 80):
-        netloc += f":{port}"
-    return urlunsplit((scheme, netloc, parsed.path or "/", parsed.query, "")), host, port
-
-
-def _legacy_ipv4_literal(host: str) -> ipaddress.IPv4Address | None:
-    """Parse the decimal/octal/hex and shortened IPv4 forms accepted by network stacks."""
-    if not re.fullmatch(r"[0-9a-fA-FxX.]+", host):
-        return None
-
-    def component(raw: str) -> int:
-        if raw.casefold().startswith("0x"):
-            return int(raw[2:], 16)
-        if len(raw) > 1 and raw.startswith("0"):
-            return int(raw[1:] or "0", 8)
-        return int(raw, 10)
-
-    parts = host.split(".")
-    if not 1 <= len(parts) <= 4 or any(not part for part in parts):
-        return None
-    try:
-        values = [component(part) for part in parts]
-    except ValueError:
-        return None
-    widths = {1: (32,), 2: (8, 24), 3: (8, 8, 16), 4: (8, 8, 8, 8)}[len(values)]
-    if any(value < 0 or value >= 1 << width for value, width in zip(values, widths, strict=True)):
-        return None
-    packed = 0
-    for value, width in zip(values, widths, strict=True):
-        packed = (packed << width) | value
-    return ipaddress.IPv4Address(packed)
-
-
-def _literal_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    try:
-        return ipaddress.ip_address(host)
-    except ValueError:
-        return _legacy_ipv4_literal(host)
-
-
-def _public_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if not address.is_global:
-        return False
-    if isinstance(address, ipaddress.IPv6Address):
-        embedded = address.ipv4_mapped or address.sixtofour
-        if embedded is None and address in ipaddress.IPv6Network("::/96"):
-            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
-        if embedded is None and address in ipaddress.IPv6Network("64:ff9b::/96"):
-            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
-        if embedded is not None and not embedded.is_global:
-            return False
-        if address.teredo is not None and any(not item.is_global for item in address.teredo):
-            return False
-    return True
-
-
-def _resolve_with_deadline(resolver, host: str, port: int, deadline: float | None, clock):  # noqa: ANN001
-    if deadline is None or clock is not time.monotonic:
-        answers = resolver(host, port, type=socket.SOCK_STREAM)
-        if deadline is not None:
-            _remaining_seconds(deadline, clock)
-        return answers
-
-    result = queue.Queue(maxsize=1)
-
-    def resolve() -> None:
-        try:
-            result.put((True, resolver(host, port, type=socket.SOCK_STREAM)))
-        except BaseException as error:  # DNS backends can surface platform-specific exception classes.
-            result.put((False, error))
-
-    worker = threading.Thread(target=resolve, name="rushes-card-dns", daemon=True)
-    worker.start()
-    try:
-        succeeded, value = result.get(timeout=_remaining_seconds(deadline, clock))
-    except queue.Empty:
-        raise TimeoutError("request wall-clock deadline exceeded during host resolution") from None
-    if not succeeded:
-        raise value
-    return value
-
-
-def _resolve_public_target(
-    raw: str,
-    *,
-    resolver=socket.getaddrinfo,
-    deadline: float | None = None,
-    clock=time.monotonic,
-) -> _ResolvedTarget:  # noqa: ANN001
-    target, host, port = _normalize_request_url(raw)
-    folded = host.casefold()
-    if folded == _NON_PUBLIC_NAMES[0] or any(folded.endswith(suffix) for suffix in _NON_PUBLIC_NAMES[1:]):
-        raise ValueError(f"{safe_url(target)}: non-public host")
-    addresses: list[tuple[int, ipaddress.IPv4Address | ipaddress.IPv6Address]] = []
-    try:
-        literal = _literal_address(host)
-        if literal is None:
-            raise ValueError
-        family = socket.AF_INET6 if literal.version == 6 else socket.AF_INET
-        addresses.append((family, literal))
-    except ValueError:
-        try:
-            answers = _resolve_with_deadline(resolver, host, port, deadline, clock)
-        except TimeoutError:
-            raise
-        except OSError as e:
-            raise ValueError(f"{safe_url(target)}: host resolution failed: {safe_error(e)}") from None
-        for answer in answers:
-            try:
-                address = ipaddress.ip_address(answer[4][0].split("%", 1)[0])
-                family = int(answer[0])
-            except (IndexError, TypeError, ValueError):
-                raise ValueError(f"{safe_url(target)}: resolver returned an invalid address") from None
-            if family not in (socket.AF_INET, socket.AF_INET6) or (family == socket.AF_INET) != (address.version == 4):
-                raise ValueError(f"{safe_url(target)}: resolver returned an invalid address family") from None
-            addresses.append((family, address))
-    if not addresses:
-        raise ValueError(f"{safe_url(target)}: host resolved to no addresses")
-    if any(not _public_address(address) for _family, address in addresses):
-        raise ValueError(f"{safe_url(target)}: host resolves to a non-public address")
-    family, address = addresses[0]
-    return _ResolvedTarget(target, host, port, family, str(address))
-
-
-def validate_public_url(raw: str, *, resolver=socket.getaddrinfo) -> str:  # noqa: ANN001
-    """Return the clean URL after resolving its host and requiring every address to be globally routable."""
-    _resolve_public_target(raw, resolver=resolver)
-    return clean_url(raw)
-
-
-def _connected_socket(target: _ResolvedTarget, timeout_s: float):
-    sock = socket.socket(target.family, socket.SOCK_STREAM)
-    sock.settimeout(timeout_s)
-    endpoint = (target.address, target.port, 0, 0) if target.family == socket.AF_INET6 else (target.address, target.port)
-    try:
-        sock.connect(endpoint)
-    except BaseException:
-        sock.close()
-        raise
-    return sock
-
-
-class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, target: _ResolvedTarget, timeout_s: float):
-        super().__init__(target.host, target.port, timeout=timeout_s)
-        self._target = target
-
-    def connect(self) -> None:
-        if self.timeout is None:
-            raise TimeoutError("HTTP connection has no timeout")
-        self.sock = _connected_socket(self._target, self.timeout)
-
-
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, target: _ResolvedTarget, timeout_s: float):
-        super().__init__(target.host, target.port, timeout=timeout_s)
-        self._target = target
-
-    def connect(self) -> None:
-        if self.timeout is None:
-            raise TimeoutError("HTTPS connection has no timeout")
-        raw = _connected_socket(self._target, self.timeout)
-        try:
-            self.sock = cast(Any, self)._context.wrap_socket(raw, server_hostname=self._target.host)
-        except BaseException:
-            raw.close()
-            raise
-
-
-def _pinned_connection(target: _ResolvedTarget, timeout_s: float):
-    cls = _PinnedHTTPSConnection if urlsplit(target.url).scheme == "https" else _PinnedHTTPConnection
-    return cls(target, timeout_s)
-
-
-def _remaining_seconds(deadline: float, clock) -> float:  # noqa: ANN001
-    remaining = deadline - clock()
-    if remaining <= 0:
-        raise TimeoutError("request wall-clock deadline exceeded")
-    return remaining
-
-
-def _set_connection_timeout(connection, timeout_s: float) -> None:  # noqa: ANN001
-    sock = getattr(connection, "sock", None)
-    if sock is not None:
-        sock.settimeout(timeout_s)
-
-
-def _deadline_watchdog(connection, deadline: float, clock):  # noqa: ANN001
-    """Interrupt a real socket when an upstream stalls while an HTTP parser is still reading."""
-    if clock is not time.monotonic:
-        return None
-
-    def expire() -> None:
-        sock = getattr(connection, "sock", None)
-        if sock is None:
-            return
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-
-    timer = threading.Timer(max(0.0, deadline - clock()), expire)
-    timer.daemon = True
-    timer.start()
-    return timer
-
-
-def _zlib_decode(data: bytes, *, wbits: int, max_bytes: int) -> bytes:
-    decoder = zlib.decompressobj(wbits)
-    chunks: list[bytes] = []
-    size = 0
-    for offset in range(0, len(data), _READ_CHUNK_BYTES):
-        pending = data[offset : offset + _READ_CHUNK_BYTES]
-        while pending:
-            chunk = decoder.decompress(pending, max_bytes + 1 - size)
-            pending = decoder.unconsumed_tail
-            size += len(chunk)
-            if size > max_bytes or pending and size >= max_bytes:
-                raise ValueError(f"response exceeds the {max_bytes}-byte limit")
-            chunks.append(chunk)
-    tail = decoder.flush(max_bytes + 1 - size)
-    size += len(tail)
-    if size > max_bytes:
-        raise ValueError(f"response exceeds the {max_bytes}-byte limit")
-    if not decoder.eof or decoder.unused_data:
-        raise ValueError("invalid response content encoding")
-    chunks.append(tail)
-    return b"".join(chunks)
-
-
-def _decode_response_body(body: bytes, content_encoding: str, max_bytes: int) -> bytes:
-    encodings = [item.strip().casefold() for item in content_encoding.split(",") if item.strip()]
-    decoded = body
-    for encoding in reversed(encodings):
-        if encoding == "identity":
-            continue
-        if encoding in ("gzip", "x-gzip"):
-            try:
-                decoded = _zlib_decode(decoded, wbits=16 + zlib.MAX_WBITS, max_bytes=max_bytes)
-            except zlib.error:
-                raise ValueError("invalid response content encoding") from None
-        elif encoding == "deflate":
-            try:
-                decoded = _zlib_decode(decoded, wbits=zlib.MAX_WBITS, max_bytes=max_bytes)
-            except zlib.error:
-                try:
-                    decoded = _zlib_decode(decoded, wbits=-zlib.MAX_WBITS, max_bytes=max_bytes)
-                except zlib.error:
-                    raise ValueError("invalid response content encoding") from None
-        else:
-            raise ValueError("unsupported response content encoding")
-    return decoded
-
-
-def _fetch_once(
-    url: str,
-    *,
-    method: str,
-    headers: dict,
-    body: bytes | None,
-    timeout_s: float,
-    resolver=socket.getaddrinfo,  # noqa: ANN001
-    resolved: _ResolvedTarget | None = None,
-    connection_factory=_pinned_connection,  # noqa: ANN001
-    max_bytes: int = MAX_RESPONSE_BYTES,
-    deadline: float | None = None,
-    clock=time.monotonic,  # noqa: ANN001
-) -> _FetchedResponse:
-    """Fetch one IP-pinned HTTP hop within a decoded response-size and wall-clock limit."""
-    deadline = min(deadline or float("inf"), clock() + max(float(timeout_s), 0.001))
-    target = resolved or _resolve_public_target(url, resolver=resolver, deadline=deadline, clock=clock)
-    _remaining_seconds(deadline, clock)
-    request_url, _host, _port = _normalize_request_url(url)
-    if request_url != target.url:
-        target = _resolve_public_target(url, resolver=resolver, deadline=deadline, clock=clock)
-    clean_headers = _sanitize_request_headers(headers)
-    clean_headers["Accept-Encoding"] = "identity"
-    connection = None
-    watchdog = None
-    try:
-        connection = connection_factory(target, _remaining_seconds(deadline, clock))
-        watchdog = _deadline_watchdog(connection, deadline, clock)
-        connection.request(str(method or "GET").upper(), target.request_target, body=body, headers=clean_headers)
-        _set_connection_timeout(connection, _remaining_seconds(deadline, clock))
-        response = connection.getresponse()
-        _remaining_seconds(deadline, clock)
-        raw_headers = list(response.getheaders())
-        header_bytes = _response_head_bytes(response, raw_headers)
-        if header_bytes > max_bytes:
-            raise ValueError(f"response exceeds the {max_bytes}-byte limit")
-        response_headers: dict[str, str] = {}
-        for name, value in raw_headers:
-            key = str(name).casefold()
-            if key not in _RESPONSE_BLOCK_HEADERS - {"content-length"} and not _credential_header(name):
-                if key == "content-encoding" and key in response_headers:
-                    response_headers[key] += ", " + str(value)
-                else:
-                    response_headers[key] = str(value)
-        try:
-            content_length = int(response_headers.get("content-length", ""))
-        except ValueError:
-            content_length = -1
-        body_limit = max_bytes - header_bytes
-        if content_length > body_limit:
-            raise ValueError(f"response exceeds the {max_bytes}-byte limit")
-        raw_reader = None
-        if getattr(response, "fp", None) is not None:
-            raw_reader = _CountingReader(response.fp, body_limit)
-            response.fp = raw_reader
-        chunks: list[bytes] = []
-        size = 0
-        while True:
-            _set_connection_timeout(connection, _remaining_seconds(deadline, clock))
-            chunk = response.read1(min(_READ_CHUNK_BYTES, body_limit + 1 - size))
-            _remaining_seconds(deadline, clock)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > body_limit:
-                raise ValueError(f"response exceeds the {max_bytes}-byte limit")
-            chunks.append(chunk)
-        encoded = b"".join(chunks)
-        decoded = _decode_response_body(encoded, response_headers.get("content-encoding", "identity"), body_limit)
-        fulfilled_headers = _sanitize_response_headers(response_headers)
-        raw_bytes = raw_reader.total if raw_reader is not None else len(encoded)
-        accounted = header_bytes + max(raw_bytes, len(decoded))
-        return _FetchedResponse(int(response.status), fulfilled_headers, decoded, accounted)
-    except Exception as e:
-        raise RuntimeError(safe_error(e)) from None
-    finally:
-        if watchdog is not None:
-            watchdog.cancel()
-        if connection is not None:
-            connection.close()
-
-
-def _guarded_goto(
-    page,
-    target: str,
-    timeout_ms: int,
-    resolver,
-    *,
-    fetcher=None,
-    clock=time.monotonic,
-    card_deadline: float | None = None,
-) -> None:  # noqa: ANN001
-    """Fulfill browser requests from bounded Python fetches; Chromium receives no redirects or network path."""
-    failure: dict[str, tuple[str, str]] = {}
-    fetch = fetcher or _fetch_once
-    card_deadline = min(card_deadline or float("inf"), clock() + MAX_CARD_SECONDS)
-    card_bytes = 0
-    budget_lock = threading.Lock()
-    fetch_lock = threading.Lock()
-
-    def fail(kind: str, error: object) -> None:
-        failure.setdefault("error", (kind, safe_error(error)))
-
-    def block_websocket(websocket) -> None:  # noqa: ANN001
-        websocket.close()
-
-    def fetch_terminal(request_url: str, *, method: str, headers: dict, body: bytes | None) -> _FetchedResponse:
-        nonlocal card_bytes
-        current_url = request_url
-        current_method = method
-        current_body = body
-        headers = _sanitize_request_headers(headers)
-        for redirect_count in range(MAX_REDIRECTS + 1):
-            request_deadline = min(card_deadline, clock() + MAX_REQUEST_SECONDS)
-            _remaining_seconds(request_deadline, clock)
-            resolved = _resolve_public_target(current_url, resolver=resolver, deadline=request_deadline, clock=clock)
-            remaining_card_bytes = MAX_CARD_BYTES - card_bytes
-            if remaining_card_bytes <= 0:
-                raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
-            response = fetch(
-                current_url,
-                method=current_method,
-                headers=headers,
-                body=current_body,
-                timeout_s=_remaining_seconds(request_deadline, clock),
-                resolver=resolver,
-                resolved=resolved,
-                max_bytes=min(MAX_RESPONSE_BYTES, remaining_card_bytes),
-                deadline=request_deadline,
-                clock=clock,
-            )
-            _remaining_seconds(request_deadline, clock)
-            if response.size > MAX_RESPONSE_BYTES:
-                raise ValueError(f"response exceeds the {MAX_RESPONSE_BYTES}-byte limit")
-            if response.size > remaining_card_bytes:
-                raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
-            with budget_lock:
-                card_bytes += response.size
-                if card_bytes > MAX_CARD_BYTES:
-                    raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
-            if not (300 <= response.status < 400):
-                return response
-            location = response.headers.get("location")
-            if response.status not in _REDIRECT_STATUSES or not location:
-                raise ValueError("upstream returned an unsupported redirect response")
-            if redirect_count >= MAX_REDIRECTS:
-                raise ValueError(f"too many redirects (maximum {MAX_REDIRECTS})")
-            current_url = urljoin(current_url, location)
-            _normalize_request_url(current_url)
-            if response.status == 303 or (response.status in (301, 302) and current_method not in ("GET", "HEAD")):
-                current_method = "GET"
-                current_body = None
-                headers = {
-                    name: value
-                    for name, value in headers.items()
-                    if str(name).casefold() not in ("content-length", "content-type")
-                }
-        raise AssertionError("redirect loop did not terminate")
-
-    def guard(route, request) -> None:  # noqa: ANN001
-        try:
-            request_url, _host, _port = _normalize_request_url(str(request.url))
-            request_headers = getattr(request, "headers", {})
-            if callable(request_headers):
-                request_headers = request_headers()
-            if not isinstance(request_headers, dict):
-                raise TypeError("browser request headers are not a mapping")
-            request_body = getattr(request, "post_data_buffer", None)
-            if callable(request_body):
-                request_body = request_body()
-            with fetch_lock:
-                response = fetch_terminal(
-                    request_url,
-                    method=str(getattr(request, "method", "GET")),
-                    headers=request_headers,
-                    body=request_body,
-                )
-            content_encoding = next(
-                (value for name, value in response.headers.items() if str(name).casefold() == "content-encoding"), ""
-            )
-            if content_encoding and str(content_encoding).casefold() != "identity":
-                raise ValueError("encoded response was not decoded")
-            route.fulfill(
-                status=response.status,
-                headers=_sanitize_response_headers(response.headers),
-                body=response.body,
-            )
-        except (TypeError, ValueError) as e:
-            fail("value", e)
-            route.abort("blockedbyclient")
-        except Exception as e:  # noqa: BLE001 - HTTP, TLS and Playwright expose backend-specific failures
-            fail("runtime", e)
-            route.abort("failed")
-
-    page.route("**/*", guard)
-    page.route_web_socket("**/*", block_websocket)
-    context = getattr(page, "context", None)
-    if context is not None:
-        context.route("**/*", guard)
-        context.route_web_socket("**/*", block_websocket)
-    try:
-        navigation_timeout_ms = min(timeout_ms, max(1, int(_remaining_seconds(card_deadline, clock) * 1000)))
-        page.goto(target, wait_until="domcontentloaded", timeout=navigation_timeout_ms)
-        _remaining_seconds(card_deadline, clock)
-    except Exception as e:  # noqa: BLE001 - Playwright wraps route aborts in its own error type
-        if failure:
-            kind, message = failure["error"]
-            if kind == "value":
-                raise ValueError(message) from None
-            raise RuntimeError(message) from None
-        raise RuntimeError(safe_error(e)) from None
-    if failure:
-        kind, message = failure["error"]
-        if kind == "value":
-            raise ValueError(message)
-        raise RuntimeError(message)
 
 
 def _phrase_matches(words: list[dict], phrase: str) -> list[tuple[int, int]]:
@@ -781,11 +150,7 @@ def _phrase_matches(words: list[dict], phrase: str) -> list[tuple[int, int]]:
 
 
 def detect(words: list[dict], sources: list[dict] | None = None) -> list[dict]:
-    """Find explicit source triggers and directly spoken HTTP(S) URLs, in take-word order.
-
-    Explicit entries accept ``phrase`` (preferred) or ``trigger`` plus ``url``. A URL is never guessed for a vague
-    mention: phrases such as a paper or article therefore need an explicit source entry.
-    """
+    """Find named source triggers and directly spoken HTTP(S) source labels in take-word order."""
     out: list[dict] = []
     for source in sources or []:
         raw_phrase = str(source.get("phrase") or source.get("trigger") or "").strip()
@@ -793,8 +158,12 @@ def detect(words: list[dict], sources: list[dict] | None = None) -> list[dict]:
         url = clean_url(source.get("url", ""))
         if not raw_phrase or not phrase or not url:
             continue
+        material = {key: str(source[key]) for key in ("html", "screenshot") if source.get(key)}
         for w0, w1 in _phrase_matches(words, raw_phrase):
-            out.append({"phrase": phrase, "url": url, "w0": w0, "w1": w1, "source": "explicit"})
+            out.append(
+                {"phrase": phrase, "url": url, "w0": w0, "w1": w1, "source": "explicit"}
+                | {f"_{key}": value for key, value in material.items()}
+            )
     for i, word in enumerate(words):
         text = str(word.get("w", ""))
         for hit in URL_RE.findall(text):
@@ -803,14 +172,7 @@ def detect(words: list[dict], sources: list[dict] | None = None) -> list[dict]:
     unique: dict[tuple, dict] = {}
     for item in out:
         unique.setdefault((item["w0"], item["w1"], item["url"]), item)
-    return sorted(unique.values(), key=lambda x: (x["w0"], x["w1"], x["url"]))
-
-
-def cache_path(url: str, day: str | None = None, root: Path | None = None) -> Path:
-    """Daily capture cache directory. The URL and ISO date are the whole key."""
-    today = day or date.today().isoformat()
-    key = hashlib.sha256(f"{clean_url(url)}\n{today}".encode()).hexdigest()[:24]
-    return Path(root or user_cache_dir() / "cards") / f"{today}-{key}"
+    return sorted(unique.values(), key=lambda item: (item["w0"], item["w1"], item["url"]))
 
 
 _BOXES_JS = (
@@ -859,175 +221,330 @@ _BOXES_JS = (
 )
 
 
-def _playwright_driver_pid(manager) -> int | None:  # noqa: ANN001
-    client = getattr(manager, "_client", None)
-    transport = getattr(client, "_transport", None)
-    process = getattr(transport, "_proc", None)
-    pid = getattr(process, "pid", None)
-    return int(pid) if isinstance(pid, int) and pid > 0 else None
-
-
-def _evaluate_before_deadline(page, browser, manager, script: str, arg, deadline: float):  # noqa: ANN001, ANN201
-    """Evaluate bounded DOM work while a watchdog owns the remaining card deadline."""
-    remaining = _remaining_seconds(deadline, time.monotonic)
-    expired = threading.Event()
-    driver_pid = _playwright_driver_pid(manager)
-
-    def expire() -> None:
-        expired.set()
-        if driver_pid is not None:
-            try:
-                os.kill(driver_pid, signal.SIGTERM)
-                return
-            except OSError:
-                pass
-        for owner in (page, browser):
-            close = getattr(owner, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:  # noqa: BLE001 - the watchdog is already on the failure path
-                    pass
-
-    watchdog = threading.Timer(remaining, expire)
-    watchdog.daemon = True
-    watchdog.start()
+def _file_url_path(url: str) -> Path | None:
+    """Decode a local Chromium request URL without importing a URL/network module."""
+    if not url.startswith("file:///"):
+        return None
+    raw = url[7:].split("?", 1)[0].split("#", 1)[0]
     try:
-        result = page.evaluate(script, arg) if arg is not None else page.evaluate(script)
-    except Exception:
-        if expired.is_set():
-            raise TimeoutError("card deadline exceeded during DOM evaluation") from None
-        raise
-    finally:
-        watchdog.cancel()
-    if expired.is_set() or time.monotonic() >= deadline:
-        raise TimeoutError("card deadline exceeded during DOM evaluation")
-    return result
+        decoded = re.sub(
+            rb"%([0-9a-fA-F]{2})",
+            lambda match: bytes([int(match.group(1), 16)]),
+            raw.encode("ascii"),
+        ).decode("utf-8")
+    except (UnicodeDecodeError, UnicodeEncodeError, ValueError):
+        return None
+    return Path("/" + decoded.lstrip("/"))
 
 
-def _close_quietly(owner) -> None:  # noqa: ANN001
-    close = getattr(owner, "close", None)
-    if callable(close):
+class _LocalAssetParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.assets: list[str] = []
+        self.stylesheets: list[str] = []
+        self.css: list[str] = []
+        self._in_style = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {name.casefold(): value or "" for name, value in attrs}
+        tag = tag.casefold()
+        if tag == "img":
+            if values.get("src"):
+                self.assets.append(values["src"])
+        elif tag == "link" and "stylesheet" in values.get("rel", "").casefold().split() and values.get("href"):
+            self.stylesheets.append(values["href"])
+        if values.get("srcset"):
+            self.assets.extend(_srcset_urls(values["srcset"]))
+        if values.get("style"):
+            self.css.append(values["style"])
+        if tag == "style":
+            self._in_style = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.casefold() == "style":
+            self._in_style = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_style:
+            self.css.append(data)
+
+
+def _srcset_urls(value: str) -> list[str]:
+    return [part.strip().split(maxsplit=1)[0] for part in value.split(",") if part.strip()]
+
+
+def _css_urls(value: str) -> list[str]:
+    css = _CSS_COMMENTS_RE.sub("", value)
+    matches = [next(item for item in match.groups() if item is not None).strip() for match in _CSS_URL_RE.finditer(css)]
+    matches += [next(item for item in match.groups() if item is not None).strip() for match in _CSS_IMPORT_RE.finditer(css)]
+    return [item for item in matches if item]
+
+
+def _reference_path(base: Path, value: str) -> Path | None:
+    try:
+        parts = urlsplit(value.strip())
+        if parts.scheme or parts.netloc:
+            return None
+        decoded = unquote(parts.path)
+        if not decoded or "\x00" in decoded:
+            return None
+        path = Path(decoded)
+        return path if path.is_absolute() else base / path
+    except (UnicodeError, ValueError):
+        return None
+
+
+def local_page_files(html: Path, notice=None) -> list[Path]:  # noqa: ANN001
+    """Return the bounded local files an HTML card may read, without walking its directory."""
+    declared = Path(html).expanduser().absolute()
+    ignored: dict[str, int] = {}
+    files: list[Path] = []
+    seen: set[Path] = set()
+    candidates: set[str] = set()
+    total = 0
+
+    def ignore(reason: str) -> None:
+        ignored[reason] = ignored.get(reason, 0) + 1
+
+    try:
+        root = declared.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        ignore("missing HTML directory")
+        root = declared.parent
+
+    def accept(candidate: Path | None) -> Path | None:
+        nonlocal total
+        if candidate is None:
+            ignore("non-local reference")
+            return None
+        key = os.path.abspath(os.fspath(candidate))
+        if key not in candidates and len(candidates) >= LOCAL_PAGE_MAX_FILES:
+            ignore("file-count cap")
+            return None
+        candidates.add(key)
         try:
-            close()
-        except Exception:  # noqa: BLE001 - preserve the capture error that caused cleanup
+            resolved = candidate.resolve(strict=True)
+            relative = resolved.relative_to(root)
+            stat = resolved.stat()
+        except (OSError, RuntimeError, ValueError):
+            ignore("missing or outside the HTML directory")
+            return None
+        if any(part.startswith(".") for part in relative.parts):
+            ignore("dotfile")
+            return None
+        if resolved.suffix.casefold() not in LOCAL_PAGE_EXTENSIONS:
+            ignore("disallowed extension")
+            return None
+        if not resolved.is_file():
+            ignore("not a regular file")
+            return None
+        if resolved in seen:
+            return resolved
+        if stat.st_size > LOCAL_PAGE_MAX_BYTES - total:
+            ignore("size cap")
+            return None
+        seen.add(resolved)
+        files.append(resolved)
+        total += stat.st_size
+        return resolved
+
+    source = accept(declared)
+    if source is not None and source.suffix.casefold() not in {".html", ".htm"}:
+        files.remove(source)
+        seen.remove(source)
+        total -= source.stat().st_size
+        ignore("HTML source extension")
+        source = None
+    if source is not None:
+        parser = _LocalAssetParser()
+        try:
+            parser.feed(source.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, UnicodeError):
+            ignore("unreadable HTML")
+        else:
+            for value in parser.assets:
+                accept(_reference_path(source.parent, value))
+            stylesheets = []
+            for value in parser.stylesheets:
+                stylesheet = accept(_reference_path(source.parent, value))
+                if stylesheet is not None and stylesheet.suffix.casefold() == ".css":
+                    stylesheets.append(stylesheet)
+                elif stylesheet is not None:
+                    ignore("stylesheet is not CSS")
+            for css in parser.css:
+                for value in _css_urls(css):
+                    accept(_reference_path(source.parent, value))
+            for stylesheet in stylesheets:
+                try:
+                    css = stylesheet.read_text(encoding="utf-8", errors="replace")
+                except (OSError, UnicodeError):
+                    ignore("unreadable CSS")
+                    continue
+                for value in _css_urls(css):
+                    accept(_reference_path(stylesheet.parent, value))
+    if notice is not None:
+        for reason, count in sorted(ignored.items()):
+            notice(f"ignored {count} local HTML asset reference(s): {reason}")
+    return files
+
+
+def _local_route(html: Path, notice=None):  # noqa: ANN001
+    """Build a route handler allowing exactly the bounded files referenced by one HTML card."""
+    allowed = set(local_page_files(html, notice))
+
+    def guard(route, request) -> None:  # noqa: ANN001
+        requested = _file_url_path(str(request.url))
+        try:
+            resolved = requested.resolve(strict=True) if requested is not None else None
+        except (OSError, RuntimeError):
+            resolved = None
+        if resolved in allowed:
+            route.continue_()
+        else:
+            route.abort("blockedbyclient")
+
+    return guard
+
+
+def browser_executable_info(executable: Path) -> dict:
+    info = {
+        "chromium_path": hashlib.sha256(str(executable).encode()).hexdigest()[:16],
+        "chromium_exists": executable.is_file(),
+    }
+    if executable.is_file():
+        stat = executable.stat()
+        info["chromium_file"] = [stat.st_size, stat.st_mtime_ns]
+    return info
+
+
+def _kill_browser_group(process: subprocess.Popen) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
             pass
+    else:  # pragma: no cover - CI exercises POSIX process groups
+        try:
+            process.kill()
+        except OSError:
+            pass
+    process.communicate()
 
 
-def capture_page(
-    url: str,
-    phrase: str,
-    *,
-    day: str | None = None,
-    root: Path | None = None,
-    timeout_ms: int = 15000,
-    resolver=socket.getaddrinfo,  # noqa: ANN001
-) -> dict:
-    """Capture a page with a fresh, credential-free Playwright context, or return today's cached capture."""
-    target = clean_url(url)
-    phrase = safe_phrase(phrase)
-    if not target:
-        raise ValueError("not a credential-free HTTP(S) URL")
-    today = day or date.today().isoformat()
-    folder = cache_path(target, today, root)
-    image = folder / "page.png"
-    record = folder / "capture.json"
-    if image.is_file() and record.is_file():
-        got = json.loads(record.read_text())
-        if got.get("url") == target and got.get("date_key") == today and got.get("phrase") == phrase:
-            return {**got, "image": str(image), "cached": True}
-
-    # Delayed import is the optional-extra boundary. Nothing imports browser code while source cards are off.
-    sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
-
-    folder.mkdir(parents=True, exist_ok=True)
-    tmp = folder / "page.part.png"
-    browser_timeout_ms = min(max(int(timeout_ms), 1), int(MAX_CARD_SECONDS * 1000))
-    card_deadline = time.monotonic() + MAX_CARD_SECONDS
-    manager = sync_playwright()
-    with manager as pw:
-        browser = pw.chromium.launch(
-            headless=True,
-            timeout=min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000))),
-            args=[
-                "--disable-background-networking",
-                "--disable-preconnect",
-                "--dns-prefetch-disable",
-                f"--disable-features={','.join(_DISABLED_SPECULATIVE_FEATURES)}",
-                "--disable-blink-features=SpeculationRules,SpeculationRulesFetchFromHeader,SpeculationRulesPrefetchProxy,SpeculationRulesPrefetchWithSubresources",
-                "--host-resolver-rules=MAP * ~NOTFOUND",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-            ],
+def _run_browser(request: dict, timeout_ms: int) -> dict:
+    deadline = time.monotonic() + timeout_ms / 1000
+    with tempfile.TemporaryDirectory(prefix="rushes-card-browser-") as folder:
+        root = Path(folder)
+        request_path = root / "request.json"
+        result_path = root / "result.json"
+        request_path.write_text(json.dumps(request))
+        process = subprocess.Popen(  # noqa: S603 - fixed interpreter and package-owned module
+            [sys.executable, "-m", "rushes.cards_browser", str(request_path), str(result_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,  # type: ignore[attr-defined]
         )
         try:
-            context = browser.new_context(
-                viewport={"width": 1920, "height": 1080},
-                device_scale_factor=2,
-                color_scheme="dark",
-                locale="en-US",
-                java_script_enabled=False,
-                storage_state=None,
-                service_workers="block",
-            )
-            try:
-                context.clear_cookies()
-                clear_permissions = getattr(context, "clear_permissions", None)
-                if callable(clear_permissions):
-                    clear_permissions()
-                page = context.new_page()
-                remaining_ms = min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000)))
-                page.set_default_timeout(remaining_ms)
-                _guarded_goto(page, target, remaining_ms, resolver, card_deadline=card_deadline)
-                remaining_ms = min(browser_timeout_ms, max(1, int((card_deadline - time.monotonic()) * 1000)))
-                page.set_default_timeout(remaining_ms)
-                page.screenshot(path=str(tmp), full_page=True, animations="disabled", timeout=remaining_ms)
-                boxes = _evaluate_before_deadline(
-                    page, browser, manager, _BOXES_JS, {"phrase": phrase, "scale": 2}, card_deadline
-                )
-                meta = _evaluate_before_deadline(
-                    page,
-                    browser,
-                    manager,
-                    """() => {
-                      const content = sels => { for (const s of sels) { const e = document.querySelector(s); if (e && e.content) return e.content; } return ''; };
-                      return {
-                        title: content(['meta[property="og:title"]', 'meta[name="title"]']) || document.title || '',
-                        publisher: content(['meta[property="og:site_name"]', 'meta[name="publisher"]', 'meta[name="application-name"]']),
-                        date: content(['meta[property="article:published_time"]', 'meta[name="date"]', 'meta[name="publication_date"]'])
-                      };
-                    }""",
-                    None,
-                    card_deadline,
-                )
-                meta = safe_card_data(meta)
-            finally:
-                _close_quietly(context)
-        finally:
-            _close_quietly(browser)
+            process.communicate(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _kill_browser_group(process)
+            raise TimeoutError(f"local HTML card exceeded its {timeout_ms} ms deadline") from None
+        if process.returncode or not result_path.is_file():
+            raise RuntimeError("local HTML browser worker failed")
+        result = json.loads(result_path.read_text())
+        if not result.get("ok"):
+            detail = result.get("error_type") or "browser error"
+            if result.get("playwright_error"):
+                raise BrowserUnavailableError(f"local HTML browser worker failed ({detail})")
+            raise RuntimeError(f"local HTML browser worker failed ({detail})")
+        return result["value"]
+
+
+def browser_info(*, timeout_ms: int = 15_000) -> dict:
+    """Inspect Playwright and Chromium in a disposable process with a wall-clock deadline."""
+    try:
+        installed = importlib.metadata.version("playwright")
+    except importlib.metadata.PackageNotFoundError:
+        installed = "missing"
+    try:
+        return _run_browser({"operation": "info"}, timeout_ms)
+    except TimeoutError:
+        return {"playwright": installed, "chromium_exists": False, "chromium_error": "browser inspection timed out"}
+
+
+def capture_html(html: Path, phrase: str, image: Path, *, timeout_ms: int = 15_000) -> dict:
+    """Render bounded local HTML in an isolated browser process with a wall-clock deadline."""
+    allowed = local_page_files(html)
+    if not allowed:
+        raise FileNotFoundError("local HTML file does not exist or is not allowed")
+    source = allowed[0]
+    phrase = safe_phrase(phrase)
+    image.parent.mkdir(parents=True, exist_ok=True)
+    tmp = image.with_suffix(".part.png")
+    try:
+        result = _run_browser(
+            {
+                "operation": "capture",
+                "html": str(source),
+                "image": str(tmp),
+                "phrase": phrase,
+                "timeout_ms": timeout_ms,
+            },
+            timeout_ms,
+        )
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     tmp.replace(image)
-    with Image.open(image) as im:
-        width, height = im.size
-    got = {
-        "url": target,
-        "date_key": today,
+    with Image.open(image) as opened:
+        width, height = opened.size
+    return {
+        "image": str(image),
         "width": width,
         "height": height,
         "phrase": phrase,
-        "boxes": boxes,
-        "metadata": meta,
+        "boxes": result["boxes"],
+        "metadata": result["metadata"],
+        "kind": "html",
     }
-    got = safe_card_data(got)
-    record.write_text(json.dumps(got, indent=1, ensure_ascii=False))
-    return {**got, "image": str(image), "cached": False}
+
+
+def capture_screenshot(source: Path, image: Path, marker_words: int) -> dict:
+    """Copy and validate a user-provided screenshot, adding deterministic sweep boxes along its lower edge."""
+    source = Path(source).expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"screenshot image does not exist: {source.name}")
+    image.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(source) as opened:
+        opened.verify()
+    shutil.copyfile(source, image)
+    with Image.open(image) as opened:
+        width, height = opened.size
+    count = max(1, int(marker_words))
+    gap = max(2, round(width * 0.006))
+    available = round(width * 0.72)
+    word_width = max(4, (available - gap * (count - 1)) // count)
+    x0, y, h = round(width * 0.06), round(height * 0.88), max(4, round(height * 0.025))
+    boxes = [{"x": x0 + i * (word_width + gap), "y": y, "w": word_width, "h": h} for i in range(count)]
+    return {
+        "image": str(image),
+        "width": width,
+        "height": height,
+        "boxes": boxes,
+        "metadata": {},
+        "kind": "screenshot",
+    }
 
 
 def source_caption(url: str, metadata: dict | None, fallback_date: str) -> str:
     """``PUBLISHER - DOMAIN/PATH - DATE`` for the card's lower-left trust caption."""
-    p = urlsplit(clean_url(url))
+    parts = _url_parts(clean_url(url))
     meta = metadata or {}
-    publisher = str(meta.get("publisher") or p.hostname or "SOURCE").strip()
-    address = (p.netloc + (p.path.rstrip("/") or "")).lstrip("/")
+    authority, path = (parts[1], parts[2]) if parts else ("SOURCE", "")
+    publisher = str(meta.get("publisher") or authority or "SOURCE").strip()
+    address = (authority + path.rstrip("/")).lstrip("/")
     raw_date = str(meta.get("date") or fallback_date).strip()[:10]
     try:
         shown_date = date.fromisoformat(raw_date).strftime("%d %B %Y")
@@ -1068,7 +585,8 @@ def _record(card: dict, chosen: bool) -> dict:
         "subject": f"source card for {card['url']} at {card['out0']:.2f} s",
         "candidates": [{"url": card["url"]}, {"url": None}],
         "criteria": [
-            "external source named",
+            "named source",
+            "local HTML or screenshot supplied",
             "trigger phrase",
             "sentence boundary",
             "cards.min_s / cards.max_s",
@@ -1098,7 +616,7 @@ def plan(
     """Place one card at the sentence containing each source trigger, on the output frame grid."""
     lo, hi = max(0.0, float(min_s)), max(float(min_s), float(max_s))
     kept = kept_words(words, pieces)
-    by_i = {w.i: w for w in kept}
+    by_i = {word.i: word for word in kept}
     sent_of: dict[int, dict] = {}
     for sentence in sentences or []:
         for i in range(int(sentence["w0"]), int(sentence["w1"]) + 1):
@@ -1113,7 +631,7 @@ def plan(
                     "phrase": phrase,
                     "url": safe_url(source.get("url", "")),
                     "source": "explicit",
-                    "reason": "invalid source URL; expected a credential-free HTTP(S) URL",
+                    "reason": "invalid source URL label; expected a credential-free HTTP(S) URL",
                 }
             )
     total = round(float(runtime) * fps)
@@ -1150,10 +668,10 @@ def plan(
             out.considered.append(_record(card, False))
             continue
         hidden = any(
-            clean_url(v.get("url", "")) == card["url"]
-            and abs(float(v.get("t", -999)) - card["src"]) < VETO_TOL
-            and v.get("hide", True)
-            for v in vetoes or []
+            clean_url(veto.get("url", "")) == card["url"]
+            and abs(float(veto.get("t", -999)) - card["src"]) < VETO_TOL
+            and veto.get("hide", True)
+            for veto in vetoes or []
         )
         if hidden:
             card["reason"] = f"vetoed in review ({card['id']})"
