@@ -70,7 +70,9 @@ camera overlay scores every screen area a corner can show over the moves. These 
 
 Each move is an R2 decision `move:<hash>` (kind, rush, Take time of its first frame) and is listed in the review pack.
 A `reject` of a `move:` id in `rushes feedback` writes an edits.json `moves` veto (`{kind, t, hide}`); the stage leaves
-that move out (a vetoed punch-in leaves its cut uncovered) and records "vetoed in review".
+that move out and records "vetoed in review". Vetoes come off after planning: the alternation, push end scales,
+per-minute slots and ids stay as if the move were placed, so rejecting one move removes exactly that id and changes
+no other. A vetoed punch-in shows its piece wide, and the next piece stays wide too ("after a vetoed punch-in").
 The stage emits one `considering` (candidates, criteria, scores) and one `decided` (choice, reason, rejected options,
 confidence, decision id) event per decision, including the moves it left out, the jump cuts it left uncovered, and
 why.

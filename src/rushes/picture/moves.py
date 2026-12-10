@@ -236,8 +236,6 @@ def plan(
             exempt = "no face"
         elif not punch_ok:
             exempt = "no headroom"
-        elif scale[k - 1] == 1.0 and vetoed("punch-in", float(pieces[k]["src0"])):
-            exempt = "vetoed in review"
         if exempt is None and scale[k - 1] == 1.0:
             score = (0.5 if i["after"] else 0.0) + (0.3 if i["emph"] else 0.0) + 0.2
             want = hi_p if score >= 0.5 else lo_p
@@ -259,21 +257,9 @@ def plan(
             }  # fmt: skip
         elif exempt is not None:
             scale[k] = 1.0
-        out.cuts.append({"f": int(pieces[k]["f0"]), "out": _round(pieces[k]["out0"]), "exempt": exempt})
-        if exempt is not None:  # agent mind: a jump cut left uncovered is a decision too (no move, no id)
-            out.considered.append(
-                {
-                    "subject": f"jump cut at {float(pieces[k]['out0']):.2f} s",
-                    "candidates": [{"scale": 1.0, "score": 1.0}, {"scale": round(lo_p, 4), "score": 0.0}],
-                    "criteria": ["chapter start", "a face on both sides", "headroom for a punch-in"],
-                    "scores": [1.0, 0.0],
-                    "chosen": None,
-                    "reason": f"jump cut left uncovered: {exempt}",
-                    "rejected": [{"kind": "punch-in"}],
-                    "confidence": 1.0,
-                    "decision_id": None,
-                }
-            )
+        out.cuts.append({"f": int(pieces[k]["f0"]), "out": _round(pieces[k]["out0"]), "exempt": None})
+        if exempt is not None:
+            _exempt(out, pieces[k], exempt, lo_p)
 
     # moves: punch-ins hold their scale over the piece
     moves: list[dict] = []
@@ -313,10 +299,6 @@ def plan(
         f1 = int(p["f1"])
         f0 = max(int(p["f0"]), f1 - round(length * fps))
         span = (dur - S.push_dur[0]) / max(1e-9, S.push_dur[1] - S.push_dur[0])
-        kind = "push-in" if i["kind"] == "face" else "ken-burns"
-        if vetoed(kind, float(p["src0"]) + (f0 - int(p["f0"])) / fps):
-            out.considered.append(_skip(p, kind, "vetoed in review"))
-            continue
         if i["kind"] == "face":
             nxt = scale[k + 1] if k + 1 < len(pieces) and out_cut(out.cuts, pieces[k + 1]) is None else math.inf
             s1 = min(S.push[0] + (S.push[1] - S.push[0]) * min(1.0, span), nxt - MIN_STEP, capped(S.push[1]))
@@ -362,6 +344,20 @@ def plan(
         m["rev"] = rev_of([m["scale0"], m["scale1"], m["ease"], m["f1"] - m["f0"], m["centre"]])
         m["_ord"] = [m["f0"]]
     assign_ids(moves, lambda m: "move")
+    # review vetoes come off last: the plan (alternation, push end scales, per-minute slots, ids) stays as if every
+    # move were placed, so rejecting one move removes exactly that id and changes no other move
+    kept = []
+    for m in moves:
+        if not vetoed(m["kind"], m["src0"]):
+            kept.append(m)
+            continue
+        p = pieces[m["piece"]]
+        out.considered.append(_skip(p, m["kind"], f"vetoed in review ({m['id']})"))
+        if m["kind"] == "punch-in":  # the vetoed piece shows wide, and so does the next one: neither cut reframes
+            _exempt(out, p, "vetoed in review", lo_p)
+            if m["piece"] + 1 < len(pieces):
+                _exempt(out, pieces[m["piece"] + 1], "after a vetoed punch-in", lo_p)
+    moves = kept
     for m in moves:
         m.pop("_ord", None)
         crit = (
@@ -390,6 +386,27 @@ def plan(
         )
     out.moves = moves
     return out
+
+
+def _exempt(out: Plan, piece: dict, why: str, lo_p: float) -> None:
+    """Mark the jump cut into ``piece`` uncovered (once, the first reason kept) and record it as a decision: a cut
+    left uncovered is a decision too (no move, no id)."""
+    for c in out.cuts:
+        if c["f"] == int(piece["f0"]) and c["exempt"] is None:
+            c["exempt"] = why
+            out.considered.append(
+                {
+                    "subject": f"jump cut at {float(piece['out0']):.2f} s",
+                    "candidates": [{"scale": 1.0, "score": 1.0}, {"scale": round(lo_p, 4), "score": 0.0}],
+                    "criteria": ["chapter start", "a face on both sides", "headroom for a punch-in", "review vetoes"],
+                    "scores": [1.0, 0.0],
+                    "chosen": None,
+                    "reason": f"jump cut left uncovered: {why}",
+                    "rejected": [{"kind": "punch-in"}],
+                    "confidence": 1.0,
+                    "decision_id": None,
+                }
+            )
 
 
 def out_cut(cuts: list[dict], piece: dict) -> str | None:

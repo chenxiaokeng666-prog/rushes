@@ -64,6 +64,7 @@ styles = st.sampled_from(["subtle", "energetic"])
 @given(d=durs, style=styles, head=st.floats(0.5, 3.0))
 @example(d=[5.0], style="energetic", head=0.9140625)  # a capped scale once rounded to 6 decimals above the cap
 @example(d=[5.0], style="energetic", head=0.9163054641723685)
+@example(d=[1.0, 1.0], style="energetic", head=0.9375)  # a capped punch-in pair sits below the preset (>= 1 + MIN_STEP)
 @settings(max_examples=60, deadline=None)
 def test_properties_on_random_edits(d, style, head):
     pieces = make_pieces(d)
@@ -75,7 +76,7 @@ def test_properties_on_random_edits(d, style, head):
         x, y, w, h = rect(sc[k], cx[k], cy[k])
         assert x >= -1e-9 and y >= -1e-9 and x + w <= 1 + 1e-9 and y + h <= 1 + 1e-9
     for m in plan.moves:
-        lo, hi = {"push-in": (S.push[0], S.push[1]), "punch-in": (S.punch[0] - 0.05, S.punch[1]), "ken-burns": (1.0, S.kb)}[
+        lo, hi = {"push-in": (S.push[0], S.push[1]), "punch-in": (1.0 + M.MIN_STEP, S.punch[1]), "ken-burns": (1.0, S.kb)}[
             m["kind"]
         ]
         assert lo - 1e-9 <= m["scale1"] <= hi + 1e-9 and m["scale1"] <= max(1.0, cap) + 1e-9  # style bounds, cap
@@ -322,4 +323,35 @@ def test_a_vetoed_punch_in_leaves_its_cut_uncovered_with_the_reason():
     plan = run(pieces, vetoes=[{"kind": "punch-in", "t": round(punch["src0"], 3), "hide": True}])
     assert punch["id"] not in {m["id"] for m in plan.moves}
     assert {c["f"]: c["exempt"] for c in plan.cuts}[punch["f0"]] == "vetoed in review"
+    assert all(M.gates(plan.doc())[0].values())
+
+
+def test_vetoing_one_of_three_punch_ins_keeps_the_others():
+    """The reviewer's probe: 7 pieces, punch-ins on 1, 3, 5; vetoing the first leaves 3 and 5 exactly as they were."""
+    pieces = make_pieces([3.0] * 7)
+    first = run(pieces)
+    punches = [m for m in first.moves if m["kind"] == "punch-in"]
+    assert [m["piece"] for m in punches] == [1, 3, 5]
+    v = punches[0]
+    plan = run(pieces, vetoes=[{"kind": "punch-in", "t": round(v["src0"], 3), "hide": True}])
+    assert {(m["id"], m["rev"]) for m in plan.moves} == {(m["id"], m["rev"]) for m in first.moves if m is not v}
+    ex = {c["f"]: c["exempt"] for c in plan.cuts}
+    assert ex[pieces[1]["f0"]] == "vetoed in review" and ex[pieces[2]["f0"]] == "after a vetoed punch-in"
+    assert all(M.gates(plan.doc())[0].values())
+
+
+@given(e=edits(), style=styles, head=st.floats(0.8, 2.5), per_min=st.integers(0, 4), pick=st.integers(0, 1000))
+@settings(max_examples=60, deadline=None)
+def test_rejecting_any_one_move_removes_exactly_that_id(e, style, head, per_min, pick):
+    d, has_face, box = e
+    pieces = make_pieces(d)
+    track = mixed_track(pieces, has_face, box)
+    c = cfg(style=style, headroom=head, max_per_min=per_min)
+    first = M.plan(pieces, words_for(pieces), track, FPS, c, chapters=[])
+    if not first.moves:
+        return
+    v = first.moves[pick % len(first.moves)]
+    veto = [{"kind": v["kind"], "t": round(v["src0"], 3), "hide": True}]
+    plan = M.plan(pieces, words_for(pieces), track, FPS, c | {"vetoes": veto}, chapters=[])
+    assert {(m["id"], m["rev"]) for m in plan.moves} == {(m["id"], m["rev"]) for m in first.moves if m["id"] != v["id"]}
     assert all(M.gates(plan.doc())[0].values())
