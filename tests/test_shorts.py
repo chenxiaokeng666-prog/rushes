@@ -128,6 +128,61 @@ def test_reframe_lands_on_an_edit_cut_instantly():
     assert "edit cut" in p.moves[0]["reason"]
 
 
+@settings(max_examples=80, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    cut=st.integers(20, 280),
+    xa=st.floats(0.05, 0.4),
+    xb=st.floats(0.55, 0.9),
+    w=st.floats(0.05, 0.12),
+    phase=st.floats(0, 0.199),
+    left_first=st.booleans(),
+)
+def test_face_jumping_at_an_edit_cut_reframes_exactly_on_the_cut(cut, xa, xb, w, phase, left_first):
+    """A different shot after the cut (the face elsewhere): one instant reframe on the cut frame, none before it, and
+    the real face inside the crop on every frame. Samples (5 Hz) are never interpolated or held across the cut."""
+    n = 300
+    if not left_first:
+        xa, xb = xb, xa
+    real = lambda f: xa if f < cut else xb  # noqa: E731 - the face's left edge (normalised) on frame f
+    samples = []
+    for k in range(int(n / FPS * 5) + 1):
+        t = phase + k / 5
+        if t * FPS < n:
+            samples.append({"t": t, "box": [real(math.floor(t * FPS + 1e-6)), 0.3, w, w * 16 / 9]})
+    p = crop_path(n, FPS, SRC_W, SRC_H, samples, bounds=[0], cuts=[cut])
+    assert [(m["kind"], m["f0"]) for m in p.moves] == [("cut", cut)], p.moves
+    cw, _ = p.crop
+    for f in range(n):
+        lo, hi = real(f) * SRC_W, (real(f) + w) * SRC_W
+        assert p.x[f] <= math.floor(lo) and p.x[f] + cw >= math.ceil(hi), (f, p.x[f], lo, hi)
+
+
+def test_a_face_that_fits_holds_across_the_cut():
+    n = 200
+    samples = [{"t": k / 5, "box": [0.40 if k < 20 else 0.42, 0.3, 0.08, 0.14]} for k in range(int(n / FPS * 5) + 1)]
+    p = crop_path(n, FPS, SRC_W, SRC_H, samples, bounds=[0], cuts=[120])
+    assert p.moves == [] and len(set(p.x.tolist())) == 1
+
+
+def test_no_face_starts_on_the_safe_width_aim():
+    p = crop_path(90, FPS, SRC_W, SRC_H, [], bounds=[0], centre=0.47)
+    cw, _ = p.crop
+    assert set(p.x.tolist()) == {round(SRC_W / 2 - cw * 0.47)}
+
+
+def test_tall_source_crops_on_the_face_vertically():
+    from rushes.shorts_reframe import crop_y
+
+    w, h = crop_size(1080, 2400)  # a phone frame taller than 9:16
+    assert (w, h) == (1080, 1920)
+    face = [{"t": 0, "box": [0.4, 0.05, 0.2, 0.1]}, {"t": 1, "box": [0.4, 0.06, 0.2, 0.1]}]
+    y = crop_y(face, 2400, h)
+    assert 0 <= y <= 2400 - h
+    assert y <= 0.05 * 2400 and y + h >= 0.16 * 2400  # the whole face inside
+    assert crop_y([], 2400, h) == (2400 - h) // 2
+    assert crop_y(face, 1080, 1080) == 0  # landscape: full height, nothing to choose
+
+
 def test_sendcmd_lines_reproduce_the_path():
     x = np.array([10, 10, 12, 14, 14, 20])
     text = sendcmd_lines(x, 30.0, "crop@rf")
@@ -170,7 +225,7 @@ boxes = st.tuples(st.floats(0, 0.9), st.floats(0, 0.9), st.floats(0.05, 1.0), st
 )
 
 
-@settings(max_examples=120, deadline=None)
+@settings(max_examples=400, deadline=None)
 @given(
     ovs=st.lists(
         st.tuples(boxes, st.sampled_from(["camera", "graphic"]), st.floats(0, 20), st.floats(0.5, 10)), min_size=1, max_size=4
@@ -187,7 +242,18 @@ def test_replaced_overlays_stay_out_of_the_safe_zones_and_keep_their_side(ovs, a
     ]
     placed = place_overlays(src, (1920, 1080), W, H, sb, band["top"], avoid=avoid)
     assert [p["id"] for p in placed] == [o["id"] for o in src]
+    shown = [p for p in placed if p["px"] is not None]
+    for i, a in enumerate(shown):  # shown at the same time: never over each other
+        for b in shown[i + 1 :]:
+            if a["out0"] < b["out1"] and b["out0"] < a["out1"]:
+                ax, ay, aw, ah = a["px"]
+                bx, by, bw, bh = b["px"]
+                assert ay + ah <= by or by + bh <= ay or ax + aw <= bx or bx + bw <= ax, (a, b)
+    for p in placed:
+        assert (p["px"] is None) == bool(p.get("skipped"))
     for p, o in zip(placed, src):
+        if p["px"] is None:
+            continue
         x, y, w, h = p["px"]
         assert w >= 2 and h >= 2 and w % 2 == 0 and h % 2 == 0
         assert x >= sb[0] and y >= sb[1] and x + w <= sb[2] and y + h <= sb[3], (p, sb)
@@ -197,6 +263,8 @@ def test_replaced_overlays_stay_out_of_the_safe_zones_and_keep_their_side(ovs, a
         assert abs(x - sb[0]) <= 1 if left else abs(x + w - sb[2]) <= 1
         if p["kind"] == "camera":
             assert w <= 0.45 * W + 2
+        else:
+            assert w <= 0.8 * (sb[2] - sb[0]) + 2
 
 
 @pytest.mark.parametrize("kind", ["camera", "graphic"])
@@ -211,6 +279,7 @@ def test_overlays_move_off_the_face(kind):
         {"id": "b", "kind": "graphic", "out0": 1, "out1": 4, "box": {"x": 0.05, "y": 0.74, "w": 0.4, "h": 0.12}},
     ]
     for p in place_overlays(src, (1920, 1080), W, H, sb, band["top"], avoid=face):
+        assert p["px"] is not None, p
         _x, y, _w, h = p["px"]
         assert y + h <= face[0] or y >= face[1], p
 
@@ -471,3 +540,113 @@ def test_short_id_anchors_on_take_time_not_output_time():
     w1 = {"from": 0, "to": 3, "t0": 4.0, "t1": 30.0}
     w2 = dict(w1, t0=9.0, t1=35.0)  # the same sentences later in the output (an earlier cut changed)
     assert _ids(w1, sents, None, "reframe")["id"] == _ids(w2, sents, None, "reframe")["id"]
+
+
+# ---- camera moves (MV1): the Short crops the pre-move base, so a punch-in is never applied twice -----------------------
+
+
+def _punch_in_moves(n: int) -> dict:
+    """A work/moves.json (rushes.moves/1) with a 1.10 punch-in off the face, as the moves stage writes it."""
+    m = {
+        "id": "move:0123456789",
+        "kind": "punch-in",
+        "out0": 2.0,
+        "out1": 7.0,
+        "f0": 60,
+        "f1": 210,
+        "scale0": 1.10,
+        "scale1": 1.10,
+        "centre": [[0.75, 0.5], [0.75, 0.5]],
+        "ease": "hold",
+        "reason": "test: punch-in away from the face",
+    }
+    doc = {"schema": "rushes.moves/1", "style": "subtle", "over_headroom": "cap", "max_upscale": 1.0, "headroom": 1.0}
+    return doc | {"fps": 30.0, "frames": n, "moves": [m], "cuts": [], "warnings": []}
+
+
+@ffmpeg_only
+def test_punched_in_master_short_keeps_the_face_and_never_moves_twice(tmp_path):
+    """The master carries a 1.10 punch-in (work/moves.json). The Short is cut from the base picture before the move,
+    where the analyze face track is true, so it is frame-identical to the Short without the move and the face stays
+    whole inside the crop on every frame."""
+    ctx = _take_ctx(tmp_path)
+    a = _run_shorts(ctx)[0]
+    plain = _frames(Path(a["file"]), SW, SH).copy()
+    ctx.w("moves.json").write_text(json.dumps(_punch_in_moves(round(10.5 * 30))))
+    b = _run_shorts(ctx)[0]
+    moved = _frames(Path(b["file"]), SW, SH)
+    assert b["frames"] == a["frames"] and b["crop"]["groups"] == a["crop"]["groups"]
+    assert np.array_equal(plain, moved)  # no second move: the Short never reads the master's transform
+    fy0, fy1 = round(200 * SH / MH), round((200 + FACE) * SH / MH)
+    for k, g in enumerate(moved.astype(int).mean(3)):
+        cols = np.flatnonzero((g[fy0 + 4 : fy1 - 4] > 200).any(0))
+        assert cols.size and cols[0] > 0 and cols[-1] < SW - 1, k
+
+
+# ---- the mezzanine: qa keeps it for a reframed Short, the Short removes it, a missing one falls back loudly ------------
+
+MZ = (0x80, 0x30, 0x80)  # the "retouched" background the mezzanine writer leaves (magenta), vs the source's grey
+
+
+def _write_mezzanine(ctx) -> None:
+    from rushes import mezzanine
+    from rushes.artifacts import read_artifact, write_artifact
+
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    d = ctx.w(mezzanine.DIR)
+    d.mkdir(parents=True, exist_ok=True)
+    pieces = {}
+    for k, p in enumerate(edl["pieces"]):
+        n = int(p["f1"]) - int(p["f0"])
+        name = mezzanine.piece_name(k)
+        _ff(
+            *("-f", "lavfi", "-i", f"color=c=0x{MZ[0]:02x}{MZ[1]:02x}{MZ[2]:02x}:s={MW}x{MH}:r=30"),
+            *("-f", "lavfi", "-i", f"color=c=white:s={FACE}x{FACE}:r=30"),
+            *("-filter_complex", f"[0][1]overlay=x='240+20*(t+{p['src0']})':y=200:eval=frame,format=yuv420p[v]"),
+            *("-map", "[v]", "-frames:v", n, "-c:v", "ffv1", d / f"{name}.mkv"),
+        )
+        pieces[name] = {"file": f"{name}.mkv", "frames": n}
+    write_artifact(ctx.w(mezzanine.MANIFEST), "mezz", {"writer": "skin", "rate": "30/1", "pieces": pieces})
+
+
+@ffmpeg_only
+def test_reframe_reads_the_mezzanine_qa_kept_and_falls_back_when_it_is_gone(tmp_path):
+    from rushes import mezzanine
+    from rushes.stages.qa import cleanup_after_pass, shorts_need_mezzanine
+
+    ctx = _take_ctx(tmp_path)
+    ctx.profile.values["skin.enabled"] = True
+    _write_mezzanine(ctx)
+    assert shorts_need_mezzanine(ctx)
+    cleanup_after_pass(ctx)  # what qa does after a passed master
+    assert (ctx.w(mezzanine.DIR) / "0000.mkv").exists()  # kept: the reframed Short needs it
+    it = _run_shorts(ctx)[0]
+    assert it["mezzanine_writer"] == "skin" and "mezzanine_fallback" not in it
+    fr = _frames(Path(it["file"]), SW, SH)
+    corner = fr[60, 100:140, 40:80].reshape(-1, 3).mean(0)  # background above the face, left of it
+    assert np.abs(corner - np.array(MZ)).max() < 20, corner  # the writer's picture, not the source
+    assert not ctx.w(mezzanine.DIR).exists()  # the Short removed it once done
+    b = _run_shorts(ctx)[0]  # gone (and not in the range cache): the source pieces, with the reason
+    assert "missing" in b["mezzanine_fallback"] and "skin" in b["mezzanine_fallback"]
+    corner = _frames(Path(b["file"]), SW, SH)[60, 100:140, 40:80].reshape(-1, 3).mean(0)
+    assert np.abs(corner - BG).max() < 12, corner
+
+
+def test_qa_drops_the_mezzanine_when_no_reframed_short_needs_it(ctx_factory):
+    from rushes import mezzanine
+    from rushes.stages.qa import cleanup_after_pass, shorts_need_mezzanine
+
+    for values, keep in (
+        ({"shorts.count": 1, "shorts.fit": "reframe"}, True),
+        ({"shorts.count": 0, "shorts.fit": "reframe"}, False),
+        ({"shorts.count": 1, "shorts.fit": "blur"}, False),
+        ({"shorts.count": 1, "shorts.fit": "reframe", "stages.skip": ["shorts"]}, False),
+        ({"shorts.count": 0, "render.keep_mezzanine": True}, True),
+    ):
+        ctx = ctx_factory(**values)
+        (ctx.w(mezzanine.DIR)).mkdir(parents=True, exist_ok=True)
+        (ctx.w("render")).mkdir(parents=True, exist_ok=True)
+        assert shorts_need_mezzanine(ctx) == (values.get("shorts.count") == 1 and keep)
+        cleanup_after_pass(ctx)
+        assert ctx.w(mezzanine.DIR).exists() == keep, values
+        assert not ctx.w("render").exists()

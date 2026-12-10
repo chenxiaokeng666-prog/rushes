@@ -4,7 +4,8 @@ Long-form overlays (camera card, lower thirds, callouts) are placed for 16:9. A 
 them in half or drop them, so the Short re-places each one instead of cropping it:
 
 - **Size.** Scaled like the picture (the crop is full height, so by ``H / H_master``), then capped: a camera card at
-  ``CAMERA_MAX_W`` of the width, anything else at the safe width, and never taller than the room above the captions.
+  ``CAMERA_MAX_W`` of the width, anything else at ``OVERLAY_MAX_W`` of the safe width, and never taller than the room
+  above the captions.
 - **Side.** It keeps its side (its centre left or right of the master's middle), pinned to that edge of the safe box.
 - **Band.** An overlay from the master's top half goes under the top safe zone, one from the bottom half sits just above
   the caption band; overlays shown at the same time in one band stack instead of overlapping (when there is room).
@@ -17,6 +18,7 @@ All in pixels of the Short. Pure functions; the render composites at these boxes
 from __future__ import annotations
 
 CAMERA_MAX_W = 0.45  # share of the Short's width a re-placed camera card may take
+OVERLAY_MAX_W = 0.8  # share of the safe width any other re-placed overlay may take
 GAP = 16  # px between stacked overlays and above the caption band
 DESCENT = 0.3  # of the font size: descenders, outline and shadow reach below the block's bottom
 MIN_H = 40  # px: below this a stacked overlay goes back to the band edge rather than shrink further
@@ -71,7 +73,8 @@ def place_overlays(
     avoid: tuple[int, int] | None = None,
 ) -> list[dict]:
     """Each long-form overlay (``box`` normalised to the master, ``out0``/``out1``, ``kind``) re-placed in the Short:
-    the input dicts plus ``px`` ``(x, y, w, h)``, in input order.
+    the input dicts plus ``px`` ``(x, y, w, h)``, in input order. Overlays shown at the same time never overlap; one
+    that has no room left gets ``px`` None and ``skipped`` (why) instead.
 
     ``avoid`` is the face's vertical extent ``(top, bottom)`` in px: an overlay goes to its own band when it fits there
     clear of the face, else to the other band, else it shrinks into the band with more room; only when neither band
@@ -85,21 +88,28 @@ def place_overlays(
     placed: list[dict] = []
 
     def slot(top: bool, t0: float, t1: float, clear: bool) -> tuple[int, int]:
-        """(edge, free px) of a band, stacked under / over what already shows there at the same time."""
-        same = [p for p in placed if p["_top"] == top and p["out0"] < t1 and t0 < p["out1"]]
+        """(edge, free px) of a band, stacked under / over what already shows there at the same time and bounded by
+        what the other band shows then, so overlays shown together never overlap."""
+        now = [p for p in placed if p["px"] is not None and p["out0"] < t1 and t0 < p["out1"]]
+        same = [p for p in now if p["_top"] == top]
+        other = [p for p in now if p["_top"] != top]
         if top:
             edge = max([y0, *[p["px"][1] + p["px"][3] + GAP for p in same]])
-            limit = min(floor, avoid[0] - GAP) if clear and avoid else floor
+            limit = min([floor, *[p["px"][1] - GAP for p in other]])
+            if clear and avoid:
+                limit = min(limit, avoid[0] - GAP)
             return edge, limit - edge
         edge = min([floor, *[p["px"][1] - GAP for p in same]])
-        limit = max(y0, avoid[1] + GAP) if clear and avoid else y0
+        limit = max([y0, *[p["px"][1] + p["px"][3] + GAP for p in other]])
+        if clear and avoid:
+            limit = max(limit, avoid[1] + GAP)
         return edge, edge - limit
 
     for o in overlays:
         b = o.get("box") or {"x": 0, "y": 0, "w": 1, "h": 1}
         bx, by, bw0, bh0 = (float(b[k]) for k in ("x", "y", "w", "h"))
         bw, bh = bw0 * MW * scale, bh0 * MH * scale
-        cap = CAMERA_MAX_W * W if str(o.get("kind")) == "camera" else sw
+        cap = CAMERA_MAX_W * W if str(o.get("kind")) == "camera" else OVERLAY_MAX_W * sw
         f = min(1.0, cap / bw, sw / bw, room / bh)
         own = by + bh0 / 2 < 0.5
         t0, t1 = float(o.get("out0", 0)), float(o.get("out1", 0))
@@ -109,11 +119,12 @@ def place_overlays(
             top, edge, free = fit[0]
         else:
             top, edge, free = max(tries, key=lambda t: t[2])
-            if free < MIN_H:  # no room clear of the face: its own band, stacked (or at the edge when that is full)
+            if free < MIN_H:  # no room clear of the face: its own band over the face, still clear of the others
                 top = own
                 edge, free = slot(own, t0, t1, False)
-                if free < MIN_H:
-                    edge, free = (y0, room) if top else (floor, room)
+                if free < MIN_H:  # no room at all while the others show: left out, with the reason
+                    placed.append({**o, "px": None, "_top": top, "skipped": "no room in the Short while other overlays show"})
+                    continue
         f = min(f, free / bh)
         w, h = min(_even(bw * f), sw // 2 * 2), min(_even(bh * f), max(2, free) // 2 * 2)
         left = bx + bw0 / 2 < 0.5

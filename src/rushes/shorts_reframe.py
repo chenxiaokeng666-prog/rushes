@@ -48,30 +48,35 @@ def crop_size(src_w: int, src_h: int, aspect: tuple[int, int] = (9, 16)) -> tupl
     return src_w, min(src_h, int(round(src_w * ah / aw / 2)) * 2)
 
 
-def face_frames(samples: list[dict], n: int, fps: float, src_w: int, max_gap: float = MAX_GAP_S):
+def face_frames(samples: list[dict], n: int, fps: float, src_w: int, max_gap: float = MAX_GAP_S, cuts: list[int] | tuple = ()):  # noqa: ANN201
     """Per-frame face ``(left, right)`` in base pixels (NaN where no face): linear between samples at most ``max_gap``
-    apart, the nearest sample held for ``max_gap / 2`` at the ends of a run."""
+    apart, the nearest sample held for ``max_gap / 2`` at the ends of a run. Never across an edit cut (``cuts``, frame
+    indices): a frame only reads samples of its own piece, so a face that jumps at a cut jumps on the cut frame."""
     left = np.full(n, np.nan)
     right = np.full(n, np.nan)
     pts = sorted((float(s["t"]), s["box"]) for s in samples if s.get("box"))
     if not pts or n <= 0:
         return left, right
+    edges = sorted({int(c) for c in cuts if 0 < int(c) < n})
     ts = np.array([p[0] for p in pts])
     lx = np.array([float(p[1][0]) * src_w for p in pts])
     rx = np.array([(float(p[1][0]) + float(p[1][2])) * src_w for p in pts])
+    piece_s = np.searchsorted(edges, np.floor(ts * fps + 1e-6), side="right")  # the piece each sample was seen in
     t = np.arange(n) / fps
     i = np.searchsorted(ts, t)
     for f in range(n):
+        own = int(np.searchsorted(edges, f, side="right"))
         k = int(i[f])
         a, b = k - 1, k
-        if 0 <= a and b < len(ts) and ts[b] - ts[a] <= max_gap:
+        same = lambda j, own=own: 0 <= j < len(ts) and piece_s[j] == own  # noqa: E731
+        if same(a) and same(b) and ts[b] - ts[a] <= max_gap:
             u = 0.0 if ts[b] == ts[a] else (t[f] - ts[a]) / (ts[b] - ts[a])
             left[f] = lx[a] + u * (lx[b] - lx[a])
             right[f] = rx[a] + u * (rx[b] - rx[a])
             continue
         if b < len(ts) and ts[b] == t[f]:
             a = b
-        near = [j for j in (a, b) if 0 <= j < len(ts) and abs(ts[j] - t[f]) <= max_gap / 2]
+        near = [j for j in (a, b) if same(j) and abs(ts[j] - t[f]) <= max_gap / 2]
         if near:
             j = min(near, key=lambda j: abs(ts[j] - t[f]))
             left[f], right[f] = lx[j], rx[j]
@@ -127,15 +132,18 @@ def crop_path(
     x = np.zeros(n, np.int64)
     if n <= 0:
         return CropPath(x, (cw, ch))
-    left, right = face_frames(samples, n, fps, src_w)
+    edges = sorted({int(c) for c in cuts if 0 < int(c) < n})
+    left, right = face_frames(samples, n, fps, src_w, cuts=edges)
     lo, hi = _bounds_per_frame(left, right, cw, max_x)
     plo, phi = _bounds_per_frame(left, right, cw, max_x, pad)
     starts = sorted({0, *[int(b) for b in bounds if 0 < int(b) < n]})
     segs: list[dict] = []
     for g, (a, b) in enumerate(zip(starts, [*starts[1:], n])):
-        for s0, s1, why in _split(a, b, lo, hi):
-            segs.append({"f0": s0, "f1": s1, "group": g, "split": why})
-    prev = max_x // 2
+        inner = [a, *[c for c in edges if a < c < b], b]  # every piece of the edit is its own hold first
+        for p0, p1 in zip(inner, inner[1:]):
+            for s0, s1, why in _split(p0, p1, lo, hi):
+                segs.append({"f0": s0, "f1": s1, "group": g, "split": why, "cut": s0 == p0 and p0 != a})
+    prev = int(min(max(round(src_w / 2 - cw * centre), 0), max_x))  # no face yet: the frame centre on the aim
     for s in segs:
         a, b = s["f0"], s["f1"]
         has = ~np.isnan(left[a:b])
@@ -143,6 +151,9 @@ def crop_path(
             s.update(x=int(prev), face=False, reason="no face: holds the previous crop" if a else "no face: centred")
             continue
         fit = has & (lo[a:b] <= hi[a:b])
+        if s["cut"] and a and fit.any() and float(np.max(lo[a:b][fit])) <= prev <= float(np.min(hi[a:b][fit])):
+            s.update(x=int(prev), face=True, reason="face-centred (held across the edit cut)")
+            continue
         want = float(np.median((left[a:b][has] + right[a:b][has]) / 2)) - cw * centre
         L = float(np.max(lo[a:b][fit])) if fit.any() else 0.0
         H = float(np.min(hi[a:b][fit])) if fit.any() else float(max_x)
@@ -155,7 +166,7 @@ def crop_path(
         s.update(x=min(max(xi, 0), max_x), face=True, reason=s["split"] or "face-centred")
         prev = s["x"]
     merged: list[dict] = []
-    for s in segs:  # neighbours that hold the same crop are one hold
+    for s in segs:  # neighbours that hold the same crop are one hold (across an edit cut too)
         if merged and merged[-1]["x"] == s["x"] and not s["split"]:
             merged[-1]["f1"] = s["f1"]
             continue
@@ -195,6 +206,25 @@ def crop_path(
         moves.append({"f0": a, "f1": e, "x0": x0, "x1": x1, "kind": "ease", "reason": f"eased over {T / fps:.2f} s"})
     groups = [{k: s[k] for k in ("f0", "f1", "x", "face", "reason", "group")} for s in merged]
     return CropPath(x, (cw, ch), groups, moves)
+
+
+def crop_y(samples: list[dict], src_h: int, ch: int, aim: float = 0.4) -> int:
+    """The crop's top for a source taller than 9:16 (the crop is then shorter than the frame): the face centre at
+    ``aim`` of the crop height (a little headroom), the whole face kept inside when it fits, the crop inside the frame.
+    The frame's middle without a face. Static for the whole Short (only x moves)."""
+    room = src_h - ch
+    if room <= 0:
+        return 0
+    boxes = [s["box"] for s in samples if s.get("box")]
+    if not boxes:
+        return room // 2
+    tops = np.array([float(b[1]) * src_h for b in boxes])
+    bots = np.array([(float(b[1]) + float(b[3])) * src_h for b in boxes])
+    y = float(np.median((tops + bots) / 2)) - aim * ch
+    lo, hi = float(np.max(bots)) - ch, float(np.min(tops))  # keeps every sampled face inside
+    if lo <= hi:
+        y = min(max(y, lo), hi)
+    return int(min(max(round(y), 0), room))
 
 
 def sendcmd_lines(x: np.ndarray, fps: float, target: str) -> str:

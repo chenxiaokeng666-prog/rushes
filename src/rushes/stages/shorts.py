@@ -42,7 +42,7 @@ from ..render.compose import Source, WindowSources, _esc, compose_window, concat
 from ..render.fastpath import cut_chain, delivery_choices, encode, piece_starts
 from ..render.windows import limit_runs, overlay_frames, split_windows
 from ..shorts_layout import caption_band, place_overlays, safe_box
-from ..shorts_reframe import crop_path, sendcmd_lines
+from ..shorts_reframe import crop_path, crop_y, sendcmd_lines
 from ..timeline import frame_pieces, from_dicts, output_fps
 from ..util import log, norm_words
 from .captions import build_subs, caption_cfg, chunk_words, faces_in_output
@@ -56,6 +56,10 @@ FADE_IN, FADE_OUT = 0.05, 0.25  # s
 CAP_SIZE = 0.045  # caption font, a share of the Short's height
 CAP_CHARS = 16  # characters per caption line in a Short
 MAX_RUNS = 8  # pieces (open decoders) per window part, as the master's render
+PIP_DROPPED = (
+    "picture.layout = pip: the camera picture-in-picture is not carried into a reframed Short "
+    "(use the camoverlay stage, whose camera card is re-placed for vertical)"
+)
 
 
 def find_windows(spans: list[dict], min_s: float, max_s: float, count: int) -> list[dict]:
@@ -185,7 +189,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     reads=[
         *("shorts", "captions", "brand_values", "picture", "platforms"),
         *("hardware.accel", "hardware.codec", "hardware.quality", "render.audio_bitrate"),
-        *("cache.range_max_gb", "camoverlay.enabled", "graphics.enabled", *MEZZANINE_KEYS),
+        *("cache.range_max_gb", "camoverlay.enabled", "graphics.enabled", "render.keep_mezzanine", *MEZZANINE_KEYS),
     ],
     inputs=_inputs,
     outputs=["out/shorts.json"],
@@ -229,13 +233,15 @@ def shorts(ctx: Ctx) -> None:
     if not wins:
         log(f"shorts: no window of whole sentences between {S['min_s']} and {S['max_s']} s")
     write_artifact(ctx.o("shorts.json"), "shorts", res)
+    if not ctx.p("render.keep_mezzanine", False):  # qa kept it for the reframe (qa.shorts_need_mezzanine)
+        shutil.rmtree(ctx.w(mezzanine.DIR), ignore_errors=True)
 
 
-def _face_band(samples: list[dict], sh: int, ch: int, H: int) -> tuple[int, int] | None:
-    """The face's vertical extent in the Short (px), from the 5th percentile of its top to the 95th of its bottom."""
+def _face_band(samples: list[dict], sh: int, ch: int, H: int, y0: int = 0) -> tuple[int, int] | None:
+    """The face's vertical extent in the Short (px), from the 5th percentile of its top to the 95th of its bottom;
+    ``y0`` is the crop's top in the source."""
     if not samples:
         return None
-    y0 = (sh - ch) // 2
     tops = [(float(s["box"][1]) * sh - y0) * H / ch for s in samples]
     bots = [(float(s["box"][1] + s["box"][3]) * sh - y0) * H / ch for s in samples]
     return int(np.percentile(tops, 5)), int(np.ceil(np.percentile(bots, 95)))
@@ -324,10 +330,12 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     colour = output_colour(video_stream(probe(ing["main"])))
     off = float(ing.get("offsets", {}).get("main", 0.0))
     writer = mezzanine_writer(ctx)
+    fallback = None
     try:
         mezz = mezzanine.resolve(ctx, writer, pieces, fps) if writer else {}
-    except RushesError as e:
-        raise StageFailed(e.message, fix=e.fix) from None
+    except RushesError as e:  # pruned from the range cache, or cleaned up: the source, loudly, rather than no Short
+        mezz, fallback = {}, f"{e.message}; the Short is built from the source pieces, without the {writer} stage's look"
+        log(f"WARNING: shorts: {fallback} (fix: {e.fix})")
     base: list[tuple[int, Source]] = []
     for i, p in enumerate(pieces):
         a, b = max(p.f0, S0), min(p.f1, S1)
@@ -352,12 +360,13 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     aim = (safe[0] + safe[2]) / 2 / W  # the face goes to the middle of the safe width, clear of the buttons
     path = crop_path(N, f, sw, sh, samples, bounds, cuts, float(S["move_s"]), float(S["max_speed"]), centre=aim)
     cw, ch = path.crop
+    cy = crop_y(samples, sh, ch)  # a source taller than 9:16: the crop's top on the face (static)
     cmds = ctx.w(f"short{k}.crop")
     cmds.write_text(sendcmd_lines(path.x, f, "crop@rf"))
     post = [
         "format=yuv444p",
         f"sendcmd=f='{_esc(cmds)}'",
-        f"crop@rf=w={cw}:h={ch}:x={int(path.x[0])}:y={(sh - ch) // 2}",
+        f"crop@rf=w={cw}:h={ch}:x={int(path.x[0])}:y={cy}",
         f"scale={W}:{H}:flags=lanczos",
         "setsar=1",
     ]
@@ -370,9 +379,15 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
         if min(b, S1) > max(a, S0):
             shown.append({**o, "out0": float(o["out0"]) - T0, "out1": float(o["out1"]) - T0})
     shown.sort(key=lambda o: (int(o.get("z", 0) or 0), o["out0"], str(o["id"])))
-    placed = place_overlays(shown, master, W, H, safe, band["top"], avoid=_face_band(samples, sh, ch, H))
-    ovs = {}
+    if plan.get("pip"):
+        log(f"shorts: {PIP_DROPPED}")
+    placed = place_overlays(shown, master, W, H, safe, band["top"], avoid=_face_band(samples, sh, ch, H, cy))
+    ovs, skipped = {}, []
     for o in placed:
+        if o["px"] is None:
+            skipped.append({"id": o["id"], "kind": o.get("kind"), "owner": o.get("owner"), "reason": o.get("skipped")})
+            log(f"shorts: overlay {o['id']} left out of short_{k} ({o.get('skipped')})")
+            continue
         x, y, w, h = o.pop("px")
         ovs[str(o["id"])] = {**o, "box": {"x": x / W, "y": y / H, "w": w / W, "h": h / H}, "px": [x, y, w, h]}
     # captions: the vertical style, in Short time, in the caption band
@@ -456,6 +471,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
         groups.append({**g, "take_ms": ms(at[1]) if at else None, "out0": round((S0 + g["f0"]) / f, 3)})
     crop = {
         "size": [cw, ch],
+        "y": cy,
         "source": [sw, sh],
         "groups": groups,
         "moves": path.moves,
@@ -468,8 +484,11 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
         "frames": N,
         "windows": len(windows),
         "mezzanine_writer": writer,
+        **({"mezzanine_fallback": fallback} if fallback else {}),
         "safe": list(safe),
         "captions": {"baseline": band["baseline"], "cx": band["cx"], "top": band["top"]},
         "overlays": [{"id": i, "kind": o.get("kind"), "owner": o.get("owner"), "px": o["px"]} for i, o in ovs.items()],
+        "overlays_skipped": skipped,
+        **({"pip": PIP_DROPPED} if plan.get("pip") else {}),
         "crop": crop,
     }

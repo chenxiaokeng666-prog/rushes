@@ -15,6 +15,12 @@ With `shorts.fit = "reframe"` (the default), each Short is built from the master
 - **Captions.** Re-burned last in the vertical style, in a band just above the platforms' bottom UI zone and centred in the safe width, clear of the right-hand buttons. The master's 16:9 captions are never in the Short.
 - **Safe zones.** Taken from the vertical platform files: `safe_bottom_px`, `safe_right_px` and `safe_top_px`, stated at 1080x1920. If the profile lists no vertical platform, the built-in `shorts` platform is used.
 
+- **Camera moves are ignored.** The push-ins and punch-ins of the moves stage (`work/moves.json`) are applied to the master only. A Short is cut from the base picture before any move, where the face track is true, so a move is never applied twice and the Short does its own reframing.
+- **Picture-in-picture.** `picture.layout = "pip"` is not carried into a reframed Short (`pip` in `shorts.json` says so); the [camoverlay](camoverlay.md) camera card is the one that is re-placed for vertical.
+- **No room.** An overlay that has no room left while others show (the safe box, the caption band and the face all taken) is left out of that Short and listed in `overlays_skipped` with the reason. Overlays shown at the same time never overlap.
+- **Tall sources.** A source taller than 9:16 (a phone frame) is cropped full width, and the crop's height is placed on the face (static for the Short).
+- **The mezzanine.** qa keeps `work/mezz` after a passed master when a reframed Short will need it (`shorts.count > 0`, `fit = "reframe"`, not skipped), and the shorts stage removes it at its end (unless `render.keep_mezzanine`). A piece that is gone anyway is linked back from the range cache; if it was pruned there too, the Short is built from the source pieces with a WARNING (no skin or bokeh look), and `mezzanine_fallback` in `shorts.json` says why.
+
 `blur` (the source letterboxed on a blurred fill), `crop` (a centre crop) and `pad` (bars) are the v0.1 single pass from the source. They remain available.
 
 **Audio.** The finished mix is cut to the window with short fades (50 ms in, 250 ms out), then renormalised to `shorts.target_lufs` / `shorts.true_peak` (default -14 LUFS / -1 dBTP). This uses the audio chain's own gain solver, with the true-peak limiter in the loop.

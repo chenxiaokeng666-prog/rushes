@@ -586,7 +586,7 @@ def build(
     )
     sj = run / "out" / "shorts.json"
     if sj.exists():  # derived from a passed master: listed when the shorts stage ran
-        p["shorts"] = shorts_entries(read_artifact(sj, "shorts"), run)
+        p["shorts"] = shorts_entries(read_artifact(sj, "shorts"))
         inputs.append("out/shorts.json")
         if any(e.get("legacy") for e in p["shorts"]):
             warnings.append("out/shorts.json was written by an older rushes (no review ids): re-run the shorts stage")
@@ -606,7 +606,7 @@ def build(
     return {**p, "path": str(dest / "review.json"), "summary": str(dest / "review.md")}
 
 
-def shorts_entries(items: list[dict], run: Path) -> list[dict]:
+def shorts_entries(items: list[dict]) -> list[dict]:
     """Review entries for the Shorts (``short:<h>``, with each crop hold's ``crop:<h>``) from ``out/shorts.json``."""
     out = []
     for k, it in enumerate(items, 1):
@@ -622,7 +622,7 @@ def shorts_entries(items: list[dict], run: Path) -> list[dict]:
             "out0": _r(float(it["t0"])),
             "out1": _r(float(it["t1"])),
             "fit": it.get("fit", "blur"),
-            "file": str(f.relative_to(run)) if f.is_absolute() and f.is_relative_to(run) else str(f),
+            "file": f"out/{f.name}",  # the Shorts live in the run's out/ (never an absolute path: the pack moves)
             "text": it.get("text", ""),
         }
         if not it.get("id"):

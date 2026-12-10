@@ -714,11 +714,29 @@ def _inputs(ctx: Ctx) -> list[Path]:
     return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
 
 
+def shorts_need_mezzanine(ctx: Ctx) -> bool:
+    """A reframed Short (``shorts.fit = "reframe"``) is built from the mezzanine: keep it for the shorts stage."""
+    return (
+        int(ctx.p("shorts.count", 0) or 0) > 0
+        and ctx.p("shorts.fit", "reframe") == "reframe"
+        and "shorts" not in (ctx.p("stages.skip") or [])
+    )
+
+
+def cleanup_after_pass(ctx: Ctx) -> None:
+    """ADR 0006: the render's parts go once the master passed, and so does the mezzanine, unless
+    ``render.keep_mezzanine`` is set or a reframed Short still needs it (the shorts stage removes it at its end)."""
+    shutil.rmtree(ctx.w("render"), ignore_errors=True)
+    if not ctx.p("render.keep_mezzanine", False) and not shorts_need_mezzanine(ctx):
+        shutil.rmtree(ctx.w(MEZZ_DIR), ignore_errors=True)
+
+
 @stage(
     "qa",
     reads=[
         *("qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"),
         "render.keep_mezzanine",
+        *("shorts.count", "shorts.fit", "stages.skip"),
         "audio.chain",
     ],
     inputs=_inputs,
@@ -746,9 +764,8 @@ def qa(ctx: Ctx) -> None:
     if r.notices:
         res["notices"] = r.notices
     write_artifact(ctx.o("qa.json"), "qa", res)
-    if not failed and not ctx.p("render.keep_mezzanine", False):  # ADR 0006: the mezzanine goes once the master passed
-        for d in (MEZZ_DIR, "render"):
-            shutil.rmtree(ctx.w(d), ignore_errors=True)
+    if not failed:
+        cleanup_after_pass(ctx)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
         raise StageFailed(
