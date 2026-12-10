@@ -8,7 +8,16 @@ from rushes.schema import SPEC, json_schema, reference_markdown
 
 from .conftest import ROOT
 
-BUILTINS = ["talking-head", "screen-tutorial", "podcast-2cam", "vlog", "gameplay", "short-vertical"]
+BUILTINS = [
+    "talking-head",
+    "screen-tutorial",
+    "podcast-2cam",
+    "vlog",
+    "gameplay",
+    "short-vertical",
+    "news-explainer",
+    "voiceover-essay",
+]
 
 
 @pytest.mark.parametrize("name", BUILTINS)
@@ -16,6 +25,23 @@ def test_builtin_profiles_valid(name):
     prof = P.load(name)
     assert not P.validate(prof)
     assert prof.get("publish.privacy") == "private"
+
+
+def test_every_builtin_profile_has_no_unknown_keys():
+    names = sorted(p.stem for p in P.BUILTIN.glob("*.toml"))
+    for name in names:
+        prof = P.load(name, validate_it=False)
+        assert not [error for error in P.validate(prof) if "unknown" in error], name
+
+
+@pytest.mark.parametrize("name", ["news-explainer", "voiceover-essay"])
+def test_narrated_builtin_profiles_resolve_from_base(name, capsys):
+    from rushes.cli import main
+
+    prof = P.load(name)
+    assert [path.stem for path in prof.chain] == [name, "base"]
+    assert main(["profile", "show", name]) == 0
+    assert "unknown key" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", BUILTINS)
