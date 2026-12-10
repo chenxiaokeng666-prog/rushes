@@ -32,12 +32,26 @@ from ..render.compose import (
     join_audio,
 )
 from ..render.moves_io import load_dissolves, load_segments, moves_input
-from ..render.windows import limit_runs, split_windows
-from ..timeline import from_dicts, output_fps
+from ..render.windows import Window, limit_runs, split_windows
+from ..timeline import from_dicts, intro_frame_range, output_fps
 from ..util import log
 
 RENDER_DIR = "render"  # work/render/: window parts, the joined picture, filter scripts
 MAX_RUNS = 8  # pieces (open decoders) per window part
+
+
+def _without_intro_gap(windows: list[Window], intro: dict | None, fps: float) -> list[Window]:
+    """Split composite windows around an after-hook sting and leave its frames for the conformed intro part."""
+    span = intro_frame_range({"intro": intro})
+    if span is None:
+        return windows
+    a, b = span
+    out = []
+    for w in windows:
+        for x, y in ((w.f0, min(w.f1, a)), (max(w.f0, b), w.f1)):
+            if y > x:
+                out.append(Window(x / fps, y / fps, x, y, w.overlays))
+    return out
 
 
 def load_overlays(ctx: Ctx) -> list[dict]:
@@ -183,7 +197,9 @@ def window_path(
     sources.src_size = redact_mod.frame_size(ing["main"]) if boxes else (0, 0)  # decoded (rotated) size, like OCR's
     blur = redact_mod.as_windows(boxes, *sources.src_size)
     sources.redact = {str(o["id"]): o for o in blur}
+    intro_decision = edl.get("intro")
     windows = split_windows(float(edl["runtime"]), fps, [*overlays, *blur])
+    windows = _without_intro_gap(windows, intro_decision, fps)
     windows = limit_runs(windows, [p.f0 for p in pieces], fps, int(MAX_RUNS))  # bounded decoders per window
     edit_frames = sum(w.frames for w in windows)
     parts: list[tuple[Path, int]] = []
@@ -196,19 +212,34 @@ def window_path(
         ctx.events.frame(dst, t=w.frames / 2 / fps, piece=i, t_out=w.out0 + w.frames / 2 / fps)  # live, throttled
         done = sum(n for _, n in parts)  # windows are most of the work; the delivery encode is the last fifth
         ctx.events.progress(fraction=0.8 * done / max(1, edit_frames), piece=i, pieces=len(windows), frames=done)
-    audio_segments: list[tuple[Path | None, int]] = [(master_audio(ctx), edit_frames)]
-    bumper_frames = intro_frames = 0
+    mix = master_audio(ctx)
+    timeline_frames = round(float(edl["runtime"]) * f)
+    audio_segments: list[tuple] = [(mix, timeline_frames)]
+    bumper_frames = intro_frames = timeline_intro_frames = 0
     for role, clip in _bumpers(ctx):  # intro/outro: lossless parts at the head/tail, audio joined as PCM
         n = conform_bumper(clip, sources, enc, rd / f"{role}.mkv")
         bumper_frames += n
         if role == "intro":
-            intro_frames = n
-            parts.insert(0, (rd / f"{role}.mkv", n))
-            audio_segments.insert(0, (clip, n))
+            if intro_decision and intro_decision.get("place") == "after_hook":
+                planned = int(intro_decision["frames"])
+                if n != planned:
+                    raise StageFailed(
+                        f"conformed intro has {n} frames; the EDL planned {planned}",
+                        kind="gate_failed",
+                        fix="re-run cut so the intro duration and output frame rate are current",
+                    )
+                a, b = intro_frame_range(edl) or (0, 0)
+                k = sum(w.f1 <= a for w in windows)
+                parts.insert(k, (rd / f"{role}.mkv", n))
+                timeline_intro_frames = n
+            else:
+                intro_frames = n
+                parts.insert(0, (rd / f"{role}.mkv", n))
+                audio_segments.insert(0, (clip, n))
         else:
             parts.append((rd / f"{role}.mkv", n))
             audio_segments.append((clip, n))
-    audio = master_audio(ctx)
+    audio = mix
     if bumper_frames:
         ch = int((audio_streams(probe(audio)) or [{}])[0].get("channels") or 1)
         audio = rd / "audio_full.wav"
@@ -254,6 +285,8 @@ def window_path(
         "frames": frames,
         "bumper_frames": bumper_frames,
         "intro_frames": intro_frames,
+        "timeline_intro_frames": timeline_intro_frames,
+        "intro_place": (intro_decision or {}).get("place", "start"),
     }
 
 
@@ -291,12 +324,34 @@ def in_source_order(pieces: list[dict]) -> bool:
 @stage(
     "render",
     reads=[
-        *("render", "hardware.accel", "hardware.codec", "hardware.quality", "captions.burn", "brand_values.font_dir"),
+        *(
+            "render",
+            "hardware.accel",
+            "hardware.encode",
+            "hardware.codec",
+            "hardware.quality",
+            "captions.burn",
+            "brand_values.font_dir",
+        ),
         *("cache.range_max_gb", *MEZZANINE_KEYS),
     ],
     inputs=_inputs,
     outputs=["out/master.mp4"],
     tool="ffmpeg",
+    needs=[
+        *(f"work/{f}" for f in ("edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "redact.json")),
+        *("work/words_out.json", "work/mezz.json", "work/mezz/**", "work/overlays/*.json"),
+        *("work/camoverlay/**", "work/graphics/**", "work/layout/**"),  # the overlay clips the manifests name
+        *("work/moves.json", "work/broll/**", "work/sfx.json", "work/mix_sfx.wav"),
+    ],
+    writes=[
+        "out/master.json",
+        "out/master.part.mp4",
+        "out/qa.json",
+        "work/render/**",
+        "work/master.filter",
+    ],  # qa.json: removed (a new master is ungated) or failed
+    mem_gb=2.0,
 )
 def render(ctx: Ctx) -> None:
     """Render the master: kept pieces frame-exact, picture plan, overlays, captions last, one delivery encode."""
@@ -356,7 +411,7 @@ def render(ctx: Ctx) -> None:
         "height": vs["height"],
         "captions_burned": bool(burn),
         "pieces": len(edl["pieces"]),
-        "expected_frames": round(float(edl["runtime"]) * fps) + info["bumper_frames"],
+        "expected_frames": info["frames"],
         "colour": {"space": colour.space, "primaries": colour.primaries, "trc": colour.trc, "range": "tv"},
         **info,
     }

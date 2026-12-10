@@ -10,6 +10,9 @@ skip = []
 
 [hardware]
 accel = "auto"
+encode = "auto"
+schedule = "dag"
+parallel = 0
 codec = "h264"
 quality = 20
 max_memory_gb = 0
@@ -275,6 +278,9 @@ place = "auto"
 candidates = [0.82, 0.7, 0.16]
 busy = 0.06
 halo_above = 150
+
+[intro]
+place = "after_hook"
 
 [render]
 width = 1920

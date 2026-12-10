@@ -44,8 +44,15 @@ from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, _ord_key, assign_ids, can
 from .timeline import _EPS, Piece, from_dicts, output_fps
 from .util import jload
 
-KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll", "layout")
-PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
+KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll", "layout", "intro")
+PREFIX = {
+    "cuts": "cut",
+    "removed": "removed",
+    "trims": "trim",
+    "chapters": "chapter",
+    "captions": "caption",
+    "intro": "intro",
+}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
 
@@ -410,6 +417,23 @@ def pack(
         "graphics": gfx,
         "overlays": ovs,
     }
+    if intro := edl.get("intro"):
+        key = list(intro.get("key") or ["requested", "after_hook"])
+        out["intro"] = [
+            entry(
+                key,
+                [intro["place"], intro["frames"], intro["reason"]],
+                "take" if intro.get("at_take") is not None else "out",
+                place=str(intro["place"]),
+                requested=str(intro.get("requested", "after_hook")),
+                src=intro.get("at_take"),
+                out0=intro.get("at", 0.0),
+                hook_sid=intro.get("hook_sid"),
+                duration=float(intro["duration"]),
+                reason=str(intro["reason"]),
+                stale=False,
+            )
+        ]
     if moves:  # camera moves (work/moves.json): the same ids the moves stage gave them
         mv = []
         for m in moves:

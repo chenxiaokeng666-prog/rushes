@@ -1,7 +1,8 @@
 # 0005: Cache keys include engine fingerprints and full source hashes; heavy picture work is cached per piece
 
 ## Status
-Proposed. Amends the v0.1 cache described in `docs/architecture.md`.
+Proposed. Amends the v0.1 cache described in `docs/architecture.md`. Extended by the take-level stage store
+([0020](0020-stage-graph-and-placement.md), addendum).
 
 ## Date
 2026-12-09

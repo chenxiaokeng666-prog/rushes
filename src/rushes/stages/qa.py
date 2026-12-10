@@ -1,4 +1,5 @@
-"""qa: deterministic gates on the master. A failed gate stops the run: nothing is derived from a failing master.
+"""qa: deterministic gates on the master. A failed gate fails the run, and `rushes publish` refuses it (ADR 0007; the
+derivatives are prepared beside the master and released only by this gate, ADR 0020).
 
 The gates come in families, one function each, run in order from ``GATE_FAMILIES`` (a stage that adds gates adds a
 family function there, or, for a picture-layer stage with its own ``<stage>_gates(doc, ...)``, an entry to
@@ -143,6 +144,8 @@ def audio_offset_ms(ref: Path, delivered: Path, skip_s: float = 0.0) -> float | 
 
 def audio_offset_skip(master_json: dict, fps: float) -> float | str:
     """Seconds of intro at the head of the master (0 without bumpers), or why the offset cannot be measured."""
+    if master_json.get("intro_place") == "after_hook":
+        return 0.0
     if not master_json.get("bumper_frames"):
         return 0.0
     if "intro_frames" not in master_json:
@@ -169,7 +172,9 @@ def audio_offset_check(r: QARun, wav: Path) -> None:
         r.info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1), "after_intro_s": round(skip, 3)}
         if r.master_json.get("bumper_frames"):
             r.info["audio_offset_ms"]["bumpers"] = (
-                "measured on the edit after the intro; the intro and outro audio themselves are not checked"
+                "measured from the opening hook; the inserted intro and outro audio themselves are not checked"
+                if r.master_json.get("intro_place") == "after_hook"
+                else "measured on the edit after the intro; the intro and outro audio themselves are not checked"
             )
         r.gates["audio_offset"] = off is not None and abs(off) <= tol
 
@@ -355,7 +360,15 @@ def caption_rows_notice(info: dict, lines: int) -> str | None:
 def edit_gates(r: QARun) -> None:
     ctx, Q, ow = r.ctx, r.Q, r.words_out
     W, H = r.size
-    pauses = [round(b[0] - a_[1], 2) for a_, b in zip(ow, ow[1:]) if b[0] - a_[1] > float(Q["max_pause"])]
+    intro = r.edl.get("intro") or {}
+    sting = (float(intro["at"]), float(intro["at"]) + float(intro["duration"])) if intro.get("place") == "after_hook" else None
+    pauses = []
+    for a_, b in zip(ow, ow[1:]):
+        gap = float(b[0]) - float(a_[1])
+        if sting:
+            gap -= max(0.0, min(float(b[0]), sting[1]) - max(float(a_[1]), sting[0]))
+        if gap > float(Q["max_pause"]):
+            pauses.append(round(gap, 2))
     r.info["long_pauses"] = pauses[:20]
     r.gates["pauses"] = not pauses
     for name, plat in ctx.profile.platforms.items():
@@ -460,12 +473,26 @@ def notice_family(r: QARun) -> None:
         log(f"qa: notice: {n}")
 
 
+def master_records(ctx: Ctx, state: dict) -> dict:
+    """The stage records qa reports on: qa's own and those of the stages it depends on (ADR 0020), in stage order.
+    In a DAG run a derivative (thumbnails, package) may finish before qa; it never enters out/qa.json, so the file is
+    the same whichever stages happened to finish first, and the same as in a serial run."""
+    from ..pipeline import stage_graph  # noqa: PLC0415
+    from ..sched import ancestors  # noqa: PLC0415
+
+    g = stage_graph(ctx.profile, load_stages())
+    drop = set(g) - ancestors(g, "qa") - {"qa"}  # a record of a stage outside the graph (a plugin's) stays
+    recs = state.get("stages") or {}
+    order = [*STAGE_NAMES, *(n for n in recs if n not in STAGE_NAMES)]
+    return {n: recs[n] for n in order if n in recs and n not in drop}
+
+
 def engine_notice_family(r: QARun) -> None:
     """Notices engines recorded in the stage records (``state.json`` ``stages.<name>.notices``, e.g. ``remote_busy``:
     a busy remote worker made a stage run on this machine): each message under ``notices`` (``<stage>: ...``) and the
     full records under ``info.engine_notices``. Never a failure."""
     found = []
-    for name, rec in (load_state(r.ctx).get("stages") or {}).items():
+    for name, rec in master_records(r.ctx, load_state(r.ctx)).items():
         for n in rec.get("notices") or []:
             if isinstance(n, dict) and n.get("message"):
                 found.append({"stage": name, **n})
@@ -649,12 +676,12 @@ def vmaf_scores(r: QARun) -> list[float]:
         return []
     W, H = r.size
     entries = man.get("pieces") or {}
-    start = int(r.master_json.get("intro_frames") or 0)
+    head = int(r.master_json.get("intro_frames") or 0)
     scores: list[float] = []
     for k, p in enumerate(from_dicts(r.edl["pieces"], r.fps)):
         if p.frames <= 0:
             continue
-        a, start = start, start + p.frames
+        a = head + p.f0
         e = entries.get(piece_name(k)) or {}
         ref = r.ctx.w(MEZZ_DIR) / str(e.get("file") or "")
         if e.get("skipped") or not e.get("file") or not ref.exists():
@@ -845,6 +872,7 @@ def _idle_stages(r: QARun) -> set[str]:
 def _engines(r: QARun) -> dict:
     state = load_state(r.ctx)
     state.setdefault("stages", {})["qa"] = {"status": "done", **(r.ctx.state.get("stages", {}).get("qa") or {})}
+    state["stages"] = master_records(r.ctx, state)
     tools = {n: s.tool for n, s in load_stages().items()}
     extras = _stage_extras(r)
     # render's encoder row replaces its plain ffmpeg row
@@ -880,6 +908,16 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
             dst,
         ]
     )
+
+
+def _needs(profile: object) -> list[str]:
+    """What qa reads in the run folder (ADR 0020): the master, the stage records its gates and notices read, the
+    mezzanine it compares against, the overlays."""
+    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json"]
+    fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
+    fixed += ["work/sfx.json", "work/mix_sfx.wav", "work/voice_bus.wav"]
+    return [*fixed, "work/graphics.json", "work/words_out.json", "work/voice_edit.wav", "work/overlays/*.json", "work/mezz/**"]
 
 
 def _tone_facts(t: object) -> dict:
@@ -949,6 +987,9 @@ def cleanup_after_pass(ctx: Ctx) -> None:
     inputs=_inputs,
     outputs=["out/qa.json"],
     tool="ffmpeg",
+    needs=_needs,
+    # on a pass it also removes work/mezz/ and work/render/: a removal, not a write (nothing after qa reads them)
+    writes=["out/contact.jpg", "work/qa_audio.wav"],
 )
 def qa(ctx: Ctx) -> None:
     """Deterministic gates on the master (picture, sound, sync, pauses, platform limits, scan, captions, lint, picture
@@ -975,5 +1016,5 @@ def qa(ctx: Ctx) -> None:
         cleanup_after_pass(ctx)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
-        msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing is derived from a failing master")
+        msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing made from a failing master can be published")
         raise StageFailed(msg, kind="gate_failed", fix=fix + " Then re-run.")

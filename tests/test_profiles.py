@@ -92,6 +92,12 @@ def test_shipped_example_profiles_inherit_silent_camera_moves(name):
     assert prof.get("sound.sfx_max_per_min") == 1
 
 
+def test_intro_defaults_after_the_hook_but_remains_disabled_without_a_clip():
+    prof = P.load("base")
+    assert prof.get("intro.place") == "after_hook"
+    assert prof.get("render.intro") == ""
+
+
 def test_base_has_every_schema_key():
     base = tomllib.loads((P.BUILTIN / "base.toml").read_text())
     for sec, keys in SPEC.items():

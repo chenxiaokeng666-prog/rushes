@@ -6,6 +6,8 @@
 
 Builds the edit decision list (EDL): the list of source time ranges that make up the video. It drops flagged sentences, tightens long pauses, adds a little breath before and a beat after speech, snaps every boundary to a frame, validates the result, places chapters on output time, and exports an editable timeline so a human can open the same cut in an editor.
 
+With an intro clip and `intro.place = "after_hook"`, cut also chooses the hook boundary. A `work/salience.json` hook sentence wins when it is kept and ends by 20 seconds; otherwise the hook is the first one or two complete sentences whose end is at least 4 seconds and at most 20 seconds. The insertion frame is the first frame after the sentence's last word and may never fall inside a word. If no such sentence exists, the intro stays at the start and the EDL records why. The decision and its reason are stored in `edl.json` `intro`, exported as an intro clip in the editable timeline, and listed as a vetoable `intro:` review-pack decision.
+
 ## v0.1 status
 
 **Full** for the three engines: word-boundary cutting from the transcript, silence detection, and auto-editor. Speaker-driven multicam switching (cut to whoever is talking, for podcasts and interviews) is on the roadmap.
@@ -34,7 +36,7 @@ Alternatives:
 
 ## Profile keys it reads
 
-`[cut]`, `plan.chapter_min_gap`, `plan.min_chapters`, `render.export_timeline`.
+`[cut]`, `plan.chapter_min_gap`, `plan.min_chapters`, `intro.place`, `render.intro`, `render.export_timeline`.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -56,11 +58,12 @@ Alternatives:
 | `plan.chapter_min_gap` | `10.0` | Chapters closer than this are dropped. |
 | `plan.min_chapters` | `3` | Fewer chapters than this are dropped entirely, with a warning. |
 | `render.export_timeline` | `true` | Also write an editable timeline next to the master. |
+| `intro.place` | `"after_hook"` | `after_hook` inserts the intro after a complete 4-20 s hook; `start` explicitly keeps the head placement. |
 
 ## Inputs and outputs
 
-- Input: `work/ingest.json`, `work/words.json`, `work/sentences.json`, `work/flags.json`, `work/plan.json`, `edits.json` in the take folder.
-- `work/edl.json` (`rushes.edl/2`, schema in `src/rushes/data/schema/artifacts/edl.json`): `pieces` (`rush`, source start and end, output start and end, output-rate frame indices `f0`/`f1` whose differences sum exactly to the runtime in frames, sentence ids), `out_fps`, `runtime`, `cut_sentences`, `kept_sentences`, `chapters` (with output-time `t`), `warnings`, `reject`.
+- Input: `work/ingest.json`, `work/words.json`, `work/sentences.json`, `work/flags.json`, `work/plan.json`, optional `work/salience.json`, the intro clip when hook-first is requested, and `edits.json` in the take folder.
+- `work/edl.json` (`rushes.edl/2`, schema in `src/rushes/data/schema/artifacts/edl.json`): `pieces` (`rush`, source start and end, output start and end, output-rate frame indices `f0`/`f1`, sentence ids), `out_fps`, `runtime`, `cut_sentences`, `kept_sentences`, `chapters` (with output-time `t`), `warnings`, `reject`. An after-hook intro adds `intro` and leaves its exact frame span between two pieces; `runtime` and every later output time include that span.
 - `work/trims.json` (`rushes.trims/1`): every word-level trim candidate (see above). `edl.json` gains `trimmed_words` (word indices) when a trim is cut.
 - `out/timeline.otio` when OpenTimelineIO is installed, otherwise `out/timeline.edl`.
 

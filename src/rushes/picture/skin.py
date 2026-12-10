@@ -16,6 +16,8 @@ rounding between steps), the redness pull in CIE Lab through linear light. NumPy
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 from scipy import ndimage as ndi
 
@@ -30,6 +32,11 @@ __all__ = [
     "luma",
     "retouch",
     "retouch_layer",
+    "retouch_layer_finish",
+    "retouch_layer_prepare",
+    "retouch_layer_reference",
+    "retouch_layer_render",
+    "retouch_layer_resolve",
     "rgb_in_filter",
     "rgb_out_filter",
     "skin_mask",
@@ -69,6 +76,7 @@ MASK_FLOOR = 1.0 / 512  # mask values below this are 0 (also after the temporal 
 # The change layer (tone and redness deltas) is blended with the previous frame's, moved with the face, by this weight:
 # the guided filter answers to the camera's grain frame by frame, so without it the evening flickers slightly.
 CARRY = 0.5
+RETOUCH_WORK_FACE = 480  # cap low-frequency filter work; the full-resolution mask still bounds and applies the change
 
 # ffmpeg colour conversion flags for every yuv <-> rgb step: swscale's default rounding darkens each round trip by
 # about 1.3 levels; with these the round trip of natural footage stays within 0.1 level.
@@ -159,6 +167,18 @@ def _resize2(a: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
         ],
         -1,
     ).astype(np.float32)
+
+
+def _resize2_fast(a: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """OpenCV acceleration for the skin/5 scale boundary, with `_resize2` as the core-only fallback."""
+    H, W = shape
+    try:
+        import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        out = np.asarray(cv2.resize(np.asarray(a, np.float32), (W, H), interpolation=cv2.INTER_LINEAR), np.float32)
+        return out[..., None] if a.ndim == 3 and out.ndim == 2 else out
+    except ImportError:
+        return _resize2(a, shape)
 
 
 def _mix(x: np.ndarray, m: np.ndarray) -> np.ndarray:
@@ -298,38 +318,24 @@ def _guided(I: np.ndarray, r: int, eps: float) -> np.ndarray:
 Carry = tuple[np.ndarray, tuple[int, int, int, int]]  # a frame's change layer (h, w, 6) [tone, redness] and its box
 
 
-def retouch_layer(
-    frame: np.ndarray,
-    mask: np.ndarray,
-    face_w: float,
-    strength: float,
-    redness: float,
-    prev: Carry | None = None,
-    carry: float = 0.0,
-) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int], Carry | None]:
-    """``retouch`` plus the unrounded change it added (float32, frame units, over the returned box) for measurements,
-    and this frame's carry state. ``prev``: the previous frame's state (its box already moved with the face, or as
-    is); its tone and redness deltas are blended in by ``carry`` where it overlaps this frame's box (temporal
-    smoothing of the evening; the current mask still bounds every change, so 0 in the mask stays exact)."""
-    out = frame.copy()
-    m = np.asarray(mask, np.float32)
-    if m.ndim == 2:
-        m = np.dstack([m, m])
-    on = np.maximum(m[..., 0], m[..., 1]) > 0
-    if strength == 0 or not on.any():
-        return out, None, (0, 0, 0, 0), None
-    fw = max(float(face_w), 1.0)
+@dataclass(frozen=True)
+class PreparedRetouch:
+    """Spatial correction for one frame, ready for the ordered temporal carry and output rounding."""
+
+    frame: np.ndarray
+    roi: np.ndarray | None
+    mt: np.ndarray | None
+    mr: np.ndarray | None
+    deltas: np.ndarray | None
+    box: tuple[int, int, int, int]
+    full: float
+    strength: float
+
+
+def _retouch_deltas(I: np.ndarray, mt: np.ndarray, mr: np.ndarray, fw: float, redness: float) -> np.ndarray:
+    """The smooth tone/redness change fields for one already-cropped, 0..1 float RGB face region."""
     st = max(SPLIT_MIN, TEXTURE_SPLIT * fw)
     r = max(2, int(GUIDED_R * fw))
-    pad = 2 * r + int(np.ceil(4 * st)) + 2
-    rows, cols = np.flatnonzero(on.any(1)), np.flatnonzero(on.any(0))
-    H, W = frame.shape[:2]
-    y0, y1 = max(0, rows[0] - pad), min(H, rows[-1] + 1 + pad)
-    x0, x1 = max(0, cols[0] - pad), min(W, cols[-1] + 1 + pad)
-    full = 65535.0 if frame.dtype == np.uint16 else 255.0
-    roi = frame[y0:y1, x0:x1].astype(np.float32)
-    mt, mr = m[y0:y1, x0:x1, 0:1], m[y0:y1, x0:x1, 1:2]
-    I = roi / np.float32(full)
     low = ndi.gaussian_filter(I, (st, st, 0), mode="reflect")  # I - low (pores, stubble, lashes) is never modified
     lo2 = _guided(low, r, GUIDED_EPS)
     d_tone = ndi.gaussian_filter(lo2 - low, (st, st, 0), mode="reflect")  # only the blotch scale: no grain
@@ -346,9 +352,60 @@ def retouch_layer(
         lab1 = lab[red]
         lab2 = lab1.copy()
         lab2[:, 1] -= exc[red] * np.float32(redness)
-        lab2[:, 0] += 0.5 * np.maximum(lmean[red] - lab1[:, 0] - 1.5, 0) * np.clip(exc[red] / 4, 0, 1)  # red, darker: lift
+        lab2[:, 0] += 0.5 * np.maximum(lmean[red] - lab1[:, 0] - 1.5, 0) * np.clip(exc[red] / 4, 0, 1)
         d_red[red] = _rgb(lab2) - _rgb(lab1)
-    d = np.concatenate([d_tone, d_red], -1).astype(np.float32)
+    return np.concatenate([d_tone, d_red], -1).astype(np.float32)
+
+
+def _retouch_layer_prepare(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    face_w: float,
+    strength: float,
+    redness: float,
+    work_face: int | None = RETOUCH_WORK_FACE,
+) -> PreparedRetouch:
+    """Compute one frame's expensive spatial correction, independently of neighbouring frames."""
+    m = np.asarray(mask, np.float32)
+    if m.ndim == 2:
+        m = np.dstack([m, m])
+    on = np.maximum(m[..., 0], m[..., 1]) > 0
+    full = 65535.0 if frame.dtype == np.uint16 else 255.0
+    if strength == 0 or not on.any():
+        return PreparedRetouch(frame, None, None, None, None, (0, 0, 0, 0), full, strength)
+    fw = max(float(face_w), 1.0)
+    st = max(SPLIT_MIN, TEXTURE_SPLIT * fw)
+    r = max(2, int(GUIDED_R * fw))
+    pad = 2 * r + int(np.ceil(4 * st)) + 2
+    rows, cols = np.flatnonzero(on.any(1)), np.flatnonzero(on.any(0))
+    H, W = frame.shape[:2]
+    y0, y1 = max(0, rows[0] - pad), min(H, rows[-1] + 1 + pad)
+    x0, x1 = max(0, cols[0] - pad), min(W, cols[-1] + 1 + pad)
+    roi = frame[y0:y1, x0:x1].astype(np.float32)
+    mt, mr = m[y0:y1, x0:x1, 0:1], m[y0:y1, x0:x1, 1:2]
+    I = roi / np.float32(full)
+    if work_face is not None and fw > work_face:
+        scale = float(work_face) / fw
+        shape = (max(2, round(I.shape[0] * scale)), max(2, round(I.shape[1] * scale)))
+        Is = _resize2_fast(I, shape)
+        mts = _resize2_fast(mt, shape)
+        mrs = _resize2_fast(mr, shape)
+        d = _resize2_fast(_retouch_deltas(Is, mts, mrs, fw * scale, redness), I.shape[:2])
+    else:
+        d = _retouch_deltas(I, mt, mr, fw, redness)
+    return PreparedRetouch(frame, roi, mt, mr, d, (x0, y0, x1, y1), full, strength)
+
+
+def retouch_layer_resolve(
+    prepared: PreparedRetouch,
+    prev: Carry | None = None,
+    carry: float = 0.0,
+) -> tuple[PreparedRetouch, Carry | None]:
+    """Apply the ordered temporal carry to prepared spatial work; return this frame's carry state."""
+    d = prepared.deltas
+    x0, y0, x1, y1 = prepared.box
+    if d is None:
+        return prepared, None
     if prev is not None and carry > 0:
         pd, (px0, py0, px1, py1) = prev
         ix0, iy0, ix1, iy1 = max(x0, px0), max(y0, py0), min(x1, px1), min(y1, py1)
@@ -356,9 +413,82 @@ def retouch_layer(
             here = d.copy()  # the previous deltas placed in this box; this frame's own where it had none
             here[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = pd[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0]
             d = np.float32(carry) * here + np.float32(1 - carry) * d
-    layer = (np.float32(full * strength) * (mt * d[..., :3] + mr * d[..., 3:])).astype(np.float32)
-    out[y0:y1, x0:x1] = np.clip(np.rint(roi + layer), 0, full).astype(frame.dtype)
-    return out, layer, (x0, y0, x1, y1), (d, (x0, y0, x1, y1))
+    resolved = PreparedRetouch(
+        prepared.frame, prepared.roi, prepared.mt, prepared.mr, d, prepared.box, prepared.full, prepared.strength
+    )
+    return resolved, (d, prepared.box)
+
+
+def retouch_layer_render(
+    prepared: PreparedRetouch,
+) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int]]:
+    """Materialise one carry-resolved retouch; independent again, so it can return to the frame pool."""
+    frame, roi = prepared.frame, prepared.roi
+    mt, mr, d = prepared.mt, prepared.mr, prepared.deltas
+    x0, y0, x1, y1 = prepared.box
+    out = frame.copy()
+    if roi is None or mt is None or mr is None or d is None:
+        return out, None, prepared.box
+    layer = (np.float32(prepared.full * prepared.strength) * (mt * d[..., :3] + mr * d[..., 3:])).astype(np.float32)
+    out[y0:y1, x0:x1] = np.clip(np.rint(roi + layer), 0, prepared.full).astype(frame.dtype)
+    return out, layer, (x0, y0, x1, y1)
+
+
+def retouch_layer_finish(
+    prepared: PreparedRetouch,
+    prev: Carry | None = None,
+    carry: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int], Carry | None]:
+    """Apply ordered temporal carry to prepared spatial work and round the finished frame."""
+    resolved, state = retouch_layer_resolve(prepared, prev, carry)
+    out, layer, box = retouch_layer_render(resolved)
+    return out, layer, box, state
+
+
+def retouch_layer_prepare(frame: np.ndarray, mask: np.ndarray, face_w: float, strength: float, redness: float) -> PreparedRetouch:
+    """Prepare the independent spatial part of skin/5 for an ordered frame pool."""
+    return _retouch_layer_prepare(frame, mask, face_w, strength, redness, RETOUCH_WORK_FACE)
+
+
+def _retouch_layer(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    face_w: float,
+    strength: float,
+    redness: float,
+    prev: Carry | None = None,
+    carry: float = 0.0,
+    work_face: int | None = RETOUCH_WORK_FACE,
+) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int], Carry | None]:
+    """Prepare one frame, then apply its ordered temporal carry."""
+    prepared = _retouch_layer_prepare(frame, mask, face_w, strength, redness, work_face)
+    return retouch_layer_finish(prepared, prev, carry)
+
+
+def retouch_layer(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    face_w: float,
+    strength: float,
+    redness: float,
+    prev: Carry | None = None,
+    carry: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int], Carry | None]:
+    """Retouch with the smooth correction field computed at no more than `RETOUCH_WORK_FACE` pixels face width."""
+    return _retouch_layer(frame, mask, face_w, strength, redness, prev, carry, RETOUCH_WORK_FACE)
+
+
+def retouch_layer_reference(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    face_w: float,
+    strength: float,
+    redness: float,
+    prev: Carry | None = None,
+    carry: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int], Carry | None]:
+    """The skin/4 full-resolution filter path, retained as the equivalence and benchmark oracle."""
+    return _retouch_layer(frame, mask, face_w, strength, redness, prev, carry, None)
 
 
 def retouch(frame: np.ndarray, mask: np.ndarray, face_w: float, strength: float, redness: float) -> np.ndarray:

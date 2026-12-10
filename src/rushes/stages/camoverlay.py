@@ -57,10 +57,21 @@ Z = 10  # above the picture, below graphics
 WARN_SHARE = 0.5  # fewer drawn pieces than this share: a warning in camoverlay.json, a notice in qa
 
 
+def _cutout(profile: object) -> bool:
+    """Only the cut-out style reads the matte: the other styles never wait for it (ADR 0020)."""
+    return bool(profile.get("camoverlay.enabled", False)) and profile.get("camoverlay.style") == "cutout"  # type: ignore[attr-defined]
+
+
+def _needs(profile: object) -> list[str]:
+    base = ["work/ingest.json", "work/edl.json", "work/analysis.json", "work/moves.json", "work/broll.json", "work/layout.json"]
+    return base + (["work/matte.json", "work/matte/**"] if _cutout(profile) else [])
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     # matte.json is keyed by the matte stage's own key (its rush, EDL, analysis, code and engine), which changes
-    # whenever its alpha files can, so the piece files need no fingerprint of their own.
-    paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json", "matte.json")]
+    # whenever its alpha files can, so the piece files need no fingerprint of their own. Only the cut-out reads it.
+    paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json")]
+    paths += [ctx.w("matte.json")] if _cutout(ctx.profile) else []
     paths += moves_input(ctx)  # the corner scores follow the camera moves (only when one is placed)
     paths += broll_input(ctx)  # B-roll spans (only when one is placed): the A-roll drawn over them
     paths += layout_input(ctx)  # face beats (only when one is placed): no card inside one, the morph next to it
@@ -192,6 +203,8 @@ def notices(doc: dict) -> list[str]:
     inputs=_inputs,
     outputs=["work/camoverlay.json"],
     tool="ffmpeg",
+    needs=_needs,
+    writes=["work/camoverlay/**", "work/overlays/camoverlay.json"],
 )
 def camoverlay(ctx: Ctx) -> None:
     """Camera picture-in-picture in a smart bottom corner (rounded, circle or cut-out), as registered alpha overlays."""
@@ -233,7 +246,7 @@ def camoverlay(ctx: Ctx) -> None:
     has_track = bool(track and track.get("face_engine"))
     if not has_track:
         log("camoverlay: no face track for the camera (analyze skipped or no face engine); framing the whole picture")
-    matte = _read(ctx, "matte")
+    matte = _read(ctx, "matte") if style == "cutout" else None
     mattes = (matte or {}).get("pieces") or {} if (matte or {}).get("role") == role else {}
 
     # per piece: drawn or skipped, its frames and source

@@ -3,5 +3,6 @@ name = "cpu"
 description = "No GPU: libx264, faster-whisper int8 / whisper.cpp CPU, ONNX Runtime CPU"
 [hardware]
 accel = "cpu"
+encode = "cpu"
 [transcribe]
 model = "small"
