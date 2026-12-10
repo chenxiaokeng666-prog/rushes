@@ -15,19 +15,37 @@ rushes run ./take --set hardware.accel=\"cpu\"
 
 | Key | Values |
 |---|---|
-| `hardware.accel` | `auto`, `cpu`, `cuda`, `rocm`, `vulkan`, `vaapi`, `qsv`, `amf`, `metal`, `videotoolbox`, `directml`, `openvino` |
+| `hardware.accel` | `auto`, `cpu`, `cuda`, `rocm`, `vulkan`, `vaapi`, `qsv`, `amf`, `metal`, `videotoolbox`, `directml`, `openvino`: where models run |
+| `hardware.encode` | `auto` (default), `cpu`, `cuda`, `vaapi`, `qsv`, `amf`, `videotoolbox`: the delivery encoder, apart from `accel` |
+| `hardware.schedule` | `dag` (default: stages start as soon as their inputs exist) or `serial` |
+| `hardware.parallel` | stages at once on the CPU lane; 0 (default) = a quarter of the cores, 1 to 4 |
 | `hardware.codec` | `h264` (default, plays everywhere), `hevc`, `av1` |
 | `hardware.quality` | CRF / CQ / QP scale, lower is better (default 20) |
 
 Hardware presets (`src/rushes/data/profiles/hardware/*.toml`): `cpu`, `nvidia`, `amd`, `intel`, `apple`. They set
-`accel` and a sensible ASR model size.
+`accel` and a sensible ASR model size; `cpu` also sets `encode = "cpu"`, so the tested baseline never touches a GPU.
+
+### Models and the encoder are separate
+
+`hardware.accel` says where **models** run; `hardware.encode` says which **encoder** makes the master and the shorts.
+With `encode = "auto"` the render takes the best encoder that passed this machine's probe, whatever `accel` says (an
+encoder-only `accel` such as `vaapi`, the AMD and Intel presets, is tried first). So `accel = "cuda"`, set to send
+models to a remote worker's NVIDIA card, still encodes with VAAPI on a box whose iGPU has it, instead of asking for
+NVENC it lacks and falling back to the CPU. Name an encoder (`encode = "vaapi"`) to insist on it; one that fails its
+probe falls back to the CPU encoder.
+
+### Stages at once
+
+Independent stages run at the same time, each on a lane: `cpu`, `gpu:<backend>` or `remote:<machine>` (ADR 0017,
+[architecture](architecture.md#the-stage-graph-and-the-scheduler)). `hardware.max_memory_gb` (60 % of RAM, or of the
+cgroup limit when Rushes runs in one) bounds the sum of the running stages' memory, not each stage alone.
 
 ## Per-stage backends
 
 | Stage | Backend family | Order tried with `auto` (CPU always last) |
 |---|---|---|
 | transcribe | whisper.cpp | CUDA, Vulkan, Metal, ROCm/HIP (whichever your build has), CPU |
-| transcribe | faster-whisper (CTranslate2) | CUDA (float16), CPU (int8) |
+| transcribe | faster-whisper (CTranslate2), the `asr` engine family | a remote worker's CUDA, CUDA (float16), CPU (int8) |
 | render, shorts | ffmpeg encode | NVENC (`cuda`), VideoToolbox, QSV, VAAPI, AMF, then libx264 / libx265 / SVT-AV1 |
 | picture (plugins), thumbnails, scan OCR | ONNX Runtime execution providers | CUDA, ROCm/MIGraphX, DirectML, CoreML, OpenVINO, CPU |
 | picture plugins (roadmap) | PyTorch device | CUDA, ROCm (HIP), MPS, CPU |
@@ -50,7 +68,7 @@ Windows DirectML: `pip install "rushes[directml]"`.
 
 ## Another machine's GPU
 
-A box without a good GPU can send heavy engines (matting, depth) to a desktop's GPU on the same network: run
+A box without a good GPU can send heavy engines (matting, depth, speech recognition) to a desktop's GPU on the same network: run
 `python -m rushes.worker serve` there and set `RUSHES_REMOTE_URL` here. Engines try `remote:<backend>` first and fall
 back to local backends. `hardware.remote = "off"` in a profile keeps that profile local even with the variable set, and
 `hardware.remote_families` limits which families go out. See [remote-workers.md](remote-workers.md).

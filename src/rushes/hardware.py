@@ -287,6 +287,28 @@ def pick_encoder(pref: str, codec: str = "h264", caps: dict | None = None) -> tu
     return "cpu", ENCODERS["cpu"].get(codec, "libx264")
 
 
+ENCODES = ["auto", "cpu", "cuda", "vaapi", "qsv", "amf", "videotoolbox"]  # hardware.encode values
+
+
+def delivery_encoder(encode: str, accel: str, codec: str = "h264", caps: dict | None = None) -> tuple[str, str]:
+    """(accel, encoder) for the delivery encode: ``hardware.encode`` apart from ``hardware.accel`` (ADR 0017, finding
+    23). A named encoder is used when it works (else CPU, like `pick_encoder`). ``auto`` takes the best *working* local
+    encoder from the probe cache whatever ``accel`` says; an encoder-only ``accel`` (vaapi, qsv, amf, videotoolbox: the
+    hardware profiles) is tried first, a model backend (cuda for a remote worker) is not a wish for its encoder."""
+    if encode and encode != "auto":
+        return pick_encoder(encode, codec, caps)
+    caps = caps if caps is not None else detect()
+    working = caps.get("ffmpeg", {}).get("working_encoders", {})
+    order = list(STAGE_BACKENDS["render"]["encode"])
+    if accel in ENCODER_ACCELS and accel in ENCODERS:
+        order = [accel, *[a for a in order if a != accel]]
+    for a in order:
+        enc = ENCODERS.get(a, {}).get(codec)
+        if enc and (a == "cpu" or working.get(enc)):
+            return a, enc
+    return "cpu", ENCODERS["cpu"].get(codec, "libx264")
+
+
 def ort_providers(pref: str, caps: dict | None = None) -> list[str]:
     caps = caps if caps is not None else detect(probe_encoders=False)
     order = STAGE_BACKENDS["picture"]["onnx"] if pref == "auto" else [pref, "cpu"]
