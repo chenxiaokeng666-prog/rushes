@@ -451,15 +451,27 @@ def test_proxy_command_caps_decoder_filter_and_encoder_threads(tmp_path):
         assert all(args[i + 1] == "1" for i, arg in enumerate(args) if arg == option)
 
 
-@pytest.mark.parametrize(("live", "expected"), [(1, 12), (2, 6)])
+@pytest.mark.parametrize(("live", "expected"), [(1, (9, 2, 1)), (2, (4, 1, 1))])
 def test_proxy_command_uses_cpu_share_per_live_rush(tmp_path, live, expected):
     from rushes.stages import analyze as A
 
     args = A.proxy_args(tmp_path / "in.mp4", tmp_path / "out.mkv", 5.0, (320, 180), "cpu", A.proxy_threads(12, live))
     input_at, codec_at = args.index("-i"), args.index("-c:v")
-    assert args[args.index("-threads") + 1] == str(expected)
-    assert args[args.index("-filter_threads", input_at, codec_at) + 1] == str(expected)
-    assert args[args.index("-threads", codec_at) + 1] == "1"
+    assert args[args.index("-threads") + 1] == str(expected[0])
+    assert args[args.index("-filter_threads", input_at, codec_at) + 1] == str(expected[1])
+    assert args[args.index("-threads", codec_at) + 1] == str(expected[2])
+
+
+@pytest.mark.parametrize("share", range(3, 65))
+@pytest.mark.parametrize("live", [1, 2, 3, 4])
+def test_proxy_thread_pools_share_one_lease(share, live):
+    """Decoder, scaler and encoder pools split each decode's lease rather than each taking all of it."""
+    from rushes.stages import analyze as A
+
+    per = max(1, share // live)
+    caps = A.proxy_threads(share, live)
+    assert min(caps) >= 1
+    assert sum(caps) <= max(3, per)
 
 
 def test_proxy_decode_restarts_an_unfinished_tail_with_the_released_share(monkeypatch):
@@ -479,7 +491,7 @@ def test_proxy_decode_restarts_an_unfinished_tail_with_the_released_share(monkey
         "main": {"role": "main"},
         "cam": {"role": "cam"},
     }
-    assert calls == [("main", (6, 6, 1)), ("cam", (6, 6, 1)), ("cam", (12, 12, 1))]
+    assert calls == [("main", (4, 1, 1)), ("cam", (4, 1, 1)), ("cam", (9, 2, 1))]
 
 
 def test_sample_count_matches_ffmpeg_fps_rounding_for_fractional_duration(tmp_path, monkeypatch):

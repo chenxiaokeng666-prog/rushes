@@ -544,9 +544,15 @@ def _decode_rush(
 
 
 def proxy_threads(cpu_share: int, live_decodes: int) -> tuple[int, int, int]:
-    """Decoder, filter and encoder caps for one proxy among the decodes that are live in this wave."""
+    """Decoder, filter and encoder caps for one proxy among the decodes that are live in this wave.
+
+    The three FFmpeg pools share one lease: the encoder keeps FFMPEG_THREADS, the scaler a quarter of the rest and the
+    decoder what remains, so their sum stays within the per-decode share (a share under 3 still gets one thread each).
+    """
     per_decode = max(1, int(cpu_share) // max(1, int(live_decodes)))
-    return per_decode, per_decode, FFMPEG_THREADS
+    rest = max(2, per_decode - FFMPEG_THREADS)
+    filt = max(1, rest // 4)
+    return max(1, rest - filt), filt, FFMPEG_THREADS
 
 
 def _decode_roles(
