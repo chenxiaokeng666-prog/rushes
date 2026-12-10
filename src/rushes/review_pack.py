@@ -468,8 +468,11 @@ def pack(
         bl.sort(key=lambda e: e["out0"])
         out["broll"] = bl
     if cards:
+        from .cards import safe_card_data  # noqa: PLC0415
+
         cs = []
-        for c in cards:
+        for raw_card in cards:
+            c = safe_card_data(raw_card)
             cs.append(
                 entry(
                     list(c["key"]),

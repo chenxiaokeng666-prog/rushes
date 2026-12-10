@@ -9,7 +9,7 @@ _FORBIDDEN_SECTIONS = {"llm", "hardware", "publish", "plugins", "cache", "ingest
 # reviewed one by one: keys of a forbidden section that are safe (ingest.audio_track picks an audio stream of a file the
 # take already holds, by auto / index / title substring: never a path, glob or file name)
 _REVIEWED_EXCEPTIONS = {"ingest.audio_track"}
-_TEXT_KEYS = {"package.title", "package.tags", "package.hashtags", "thumbnails.text", "retakes.filler_words", "cards.accent"}
+_TEXT_KEYS = {"package.title", "package.tags", "package.hashtags", "thumbnails.text", "retakes.filler_words"}
 # ids, not free text: each is pattern-checked by the schema and only looked up (a track id in the sound library and the
 # starter pack, never a path; SFX decision ids from the review pack)
 _ID_KEYS = {"sound.music": "^[a-z0-9][a-z0-9._-]{0,63}$", "sound.sfx_mute": "^sfx:[0-9a-f]{10,64}(-[0-9]+)?$"}
@@ -55,11 +55,11 @@ def test_dangerous_keys_are_not_safe(key):
 
 
 def test_source_card_network_keys_are_not_safe_for_remote_callers():
-    """Remote callers cannot activate cards or provide their external source URLs."""
+    """The entire source-card section is unreachable from agents, per-take values and serve clients."""
+    from rushes.schema import SPEC
     from rushes.setkeys import is_safe_set_key
 
-    assert not is_safe_set_key("cards.enabled")
-    assert not is_safe_set_key("cards.sources")
+    assert not any(is_safe_set_key(f"cards.{name}") for name in SPEC["cards"])
 
 
 def test_sound_keys_are_safe_and_the_library_path_is_not():

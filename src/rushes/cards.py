@@ -7,6 +7,7 @@ timing, marker and review decisions can be tested without a browser or network.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import importlib
 import ipaddress
 import json
@@ -15,7 +16,7 @@ import socket
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from PIL import Image
 
@@ -29,6 +30,17 @@ VETO_TOL = 0.0015
 URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 MAX_REDIRECTS = 5
 _NON_PUBLIC_NAMES = ("localhost", ".localhost", ".local", ".internal", ".home", ".lan")
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+}
 
 
 def clean_url(raw: str) -> str:
@@ -66,36 +78,183 @@ def safe_error(error: object) -> str:
     return URL_RE.sub(replace, str(error))
 
 
-def validate_public_url(raw: str, *, resolver=socket.getaddrinfo) -> str:  # noqa: ANN001
-    """Return the clean URL after resolving its host and requiring every address to be globally routable."""
-    target = clean_url(raw)
-    if not target:
+def safe_phrase(raw: object) -> str:
+    """Text safe to persist: embedded HTTP(S) URLs never retain credentials, queries or fragments."""
+    return safe_error(str(raw)).strip()
+
+
+def safe_card_data(value):  # noqa: ANN001, ANN201
+    """Recursively sanitize source-card strings before they cross an artifact, event or review boundary."""
+    if isinstance(value, str):
+        return safe_phrase(value)
+    if isinstance(value, dict):
+        return {key: safe_card_data(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [safe_card_data(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(safe_card_data(item) for item in value)
+    return value
+
+
+@dataclass(frozen=True)
+class _ResolvedTarget:
+    url: str = field(repr=False)
+    host: str
+    port: int
+    family: int
+    address: str
+
+    @property
+    def request_target(self) -> str:
+        parsed = urlsplit(self.url)
+        return urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+
+
+@dataclass(frozen=True)
+class _FetchedResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+
+def _normalize_request_url(raw: str) -> tuple[str, str, int]:
+    """Normalize an ephemeral request URL while retaining its query for the upstream request only."""
+    text = str(raw).strip()
+    try:
+        parsed = urlsplit(text)
+        host = (parsed.hostname or "").rstrip(".").casefold()
+        port = parsed.port
+    except ValueError:
+        raise ValueError("invalid credential-free HTTP(S) URL") from None
+    scheme = parsed.scheme.casefold()
+    if scheme not in ("http", "https") or not host or parsed.username or parsed.password:
         raise ValueError("invalid credential-free HTTP(S) URL")
-    p = urlsplit(target)
-    host = p.hostname or ""
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise ValueError("invalid credential-free HTTP(S) URL") from None
+    port = port or (443 if scheme == "https" else 80)
+    netloc = f"[{host}]" if ":" in host else host
+    if port != (443 if scheme == "https" else 80):
+        netloc += f":{port}"
+    return urlunsplit((scheme, netloc, parsed.path or "/", parsed.query, "")), host, port
+
+
+def _resolve_public_target(raw: str, *, resolver=socket.getaddrinfo) -> _ResolvedTarget:  # noqa: ANN001
+    target, host, port = _normalize_request_url(raw)
     folded = host.casefold()
     if folded == _NON_PUBLIC_NAMES[0] or any(folded.endswith(suffix) for suffix in _NON_PUBLIC_NAMES[1:]):
-        raise ValueError(f"{target}: non-public host")
-    port = p.port or (443 if p.scheme == "https" else 80)
+        raise ValueError(f"{safe_url(target)}: non-public host")
+    addresses: list[tuple[int, ipaddress.IPv4Address | ipaddress.IPv6Address]] = []
     try:
         literal = ipaddress.ip_address(host)
-        addresses = [literal]
+        family = socket.AF_INET6 if literal.version == 6 else socket.AF_INET
+        addresses.append((family, literal))
     except ValueError:
         try:
             answers = resolver(host, port, type=socket.SOCK_STREAM)
         except OSError as e:
-            raise ValueError(f"{target}: host resolution failed: {safe_error(e)}") from None
-        addresses = []
+            raise ValueError(f"{safe_url(target)}: host resolution failed: {safe_error(e)}") from None
         for answer in answers:
             try:
-                addresses.append(ipaddress.ip_address(answer[4][0].split("%", 1)[0]))
+                address = ipaddress.ip_address(answer[4][0].split("%", 1)[0])
+                family = int(answer[0])
             except (IndexError, TypeError, ValueError):
-                raise ValueError(f"{target}: resolver returned an invalid address") from None
+                raise ValueError(f"{safe_url(target)}: resolver returned an invalid address") from None
+            if family not in (socket.AF_INET, socket.AF_INET6) or (family == socket.AF_INET) != (address.version == 4):
+                raise ValueError(f"{safe_url(target)}: resolver returned an invalid address family") from None
+            addresses.append((family, address))
     if not addresses:
-        raise ValueError(f"{target}: host resolved to no addresses")
-    if any(not address.is_global for address in addresses):
-        raise ValueError(f"{target}: host resolves to a non-public address")
-    return target
+        raise ValueError(f"{safe_url(target)}: host resolved to no addresses")
+    if any(not address.is_global for _family, address in addresses):
+        raise ValueError(f"{safe_url(target)}: host resolves to a non-public address")
+    family, address = addresses[0]
+    return _ResolvedTarget(target, host, port, family, str(address))
+
+
+def validate_public_url(raw: str, *, resolver=socket.getaddrinfo) -> str:  # noqa: ANN001
+    """Return the clean URL after resolving its host and requiring every address to be globally routable."""
+    _resolve_public_target(raw, resolver=resolver)
+    return clean_url(raw)
+
+
+def _connected_socket(target: _ResolvedTarget, timeout_s: float):
+    sock = socket.socket(target.family, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    endpoint = (target.address, target.port, 0, 0) if target.family == socket.AF_INET6 else (target.address, target.port)
+    try:
+        sock.connect(endpoint)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, target: _ResolvedTarget, timeout_s: float):
+        super().__init__(target.host, target.port, timeout=timeout_s)
+        self._target = target
+
+    def connect(self) -> None:
+        self.sock = _connected_socket(self._target, float(self.timeout))
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, target: _ResolvedTarget, timeout_s: float):
+        super().__init__(target.host, target.port, timeout=timeout_s)
+        self._target = target
+
+    def connect(self) -> None:
+        raw = _connected_socket(self._target, float(self.timeout))
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self._target.host)
+        except BaseException:
+            raw.close()
+            raise
+
+
+def _pinned_connection(target: _ResolvedTarget, timeout_s: float):
+    cls = _PinnedHTTPSConnection if urlsplit(target.url).scheme == "https" else _PinnedHTTPConnection
+    return cls(target, timeout_s)
+
+
+def _fetch_once(
+    url: str,
+    *,
+    method: str,
+    headers: dict,
+    body: bytes | None,
+    timeout_s: float,
+    resolver=socket.getaddrinfo,  # noqa: ANN001
+    resolved: _ResolvedTarget | None = None,
+    connection_factory=_pinned_connection,  # noqa: ANN001
+) -> _FetchedResponse:
+    """Fetch exactly one HTTP hop through a connection pinned to the address validated by Python."""
+    target = resolved or _resolve_public_target(url, resolver=resolver)
+    request_url, _host, _port = _normalize_request_url(url)
+    if request_url != target.url:
+        target = _resolve_public_target(url, resolver=resolver)
+    clean_headers = {
+        str(name): str(value)
+        for name, value in (headers or {}).items()
+        if str(name).casefold() not in _HOP_HEADERS | {"host", "content-length"}
+    }
+    connection = None
+    try:
+        connection = connection_factory(target, timeout_s)
+        connection.request(str(method or "GET").upper(), target.request_target, body=body, headers=clean_headers)
+        response = connection.getresponse()
+        response_headers: dict[str, str] = {}
+        for name, value in response.getheaders():
+            key = str(name).casefold()
+            if key not in _HOP_HEADERS:
+                response_headers[key] = str(value)
+        return _FetchedResponse(int(response.status), response_headers, response.read())
+    except Exception as e:
+        raise RuntimeError(f"{safe_url(target.url)}: upstream request failed ({type(e).__name__})") from None
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def _redirect_count(request) -> int:  # noqa: ANN001
@@ -106,35 +265,79 @@ def _redirect_count(request) -> int:  # noqa: ANN001
     return count
 
 
-def _guarded_goto(page, target: str, timeout_ms: int, resolver) -> None:  # noqa: ANN001
-    """Navigate with every HTTP(S) request DNS-checked before Chromium is allowed to send it."""
-    failure: dict[str, str] = {}
+def _guarded_goto(page, target: str, timeout_ms: int, resolver, *, fetcher=None) -> None:  # noqa: ANN001
+    """Fulfill every browser request from a Python fetch pinned to a validated public address."""
+    failure: dict[str, tuple[str, str]] = {}
+    pins: dict[str, list[_ResolvedTarget]] = {}
+    fetch = fetcher or _fetch_once
+
+    def fail(kind: str, error: object) -> None:
+        failure.setdefault("error", (kind, safe_error(error)))
+
+    def block_websocket(websocket) -> None:  # noqa: ANN001
+        websocket.close()
 
     def guard(route, request) -> None:  # noqa: ANN001
         try:
-            p = urlsplit(str(request.url))
-            if p.scheme.casefold() in ("http", "https"):
-                validate_public_url(str(request.url), resolver=resolver)
+            request_url, _host, _port = _normalize_request_url(str(request.url))
             navigation = (
                 request.is_navigation_request() if callable(request.is_navigation_request) else request.is_navigation_request
             )
             if navigation and _redirect_count(request) > MAX_REDIRECTS:
                 raise ValueError(f"too many redirects (maximum {MAX_REDIRECTS})")
+            pending = pins.get(request_url) or []
+            resolved = pending.pop(0) if pending else None
+            if not pending:
+                pins.pop(request_url, None)
+            request_headers = getattr(request, "headers", {})
+            if callable(request_headers):
+                request_headers = request_headers()
+            request_body = getattr(request, "post_data_buffer", None)
+            if callable(request_body):
+                request_body = request_body()
+            response = fetch(
+                request_url,
+                method=str(getattr(request, "method", "GET")),
+                headers=dict(request_headers or {}),
+                body=request_body,
+                timeout_s=max(timeout_ms / 1000, 0.001),
+                resolver=resolver,
+                resolved=resolved,
+            )
+            if response.status in _REDIRECT_STATUSES and response.headers.get("location"):
+                if _redirect_count(request) >= MAX_REDIRECTS:
+                    raise ValueError(f"too many redirects (maximum {MAX_REDIRECTS})")
+                redirect = _resolve_public_target(urljoin(request_url, response.headers["location"]), resolver=resolver)
+                pins.setdefault(redirect.url, []).append(redirect)
+                response.headers["location"] = redirect.url
+            route.fulfill(status=response.status, headers=response.headers, body=response.body)
         except (TypeError, ValueError) as e:
-            failure["message"] = safe_error(e)
+            fail("value", e)
             route.abort("blockedbyclient")
-            return
-        route.continue_()
+        except Exception as e:  # noqa: BLE001 - HTTP, TLS and Playwright expose backend-specific failures
+            fail("runtime", e)
+            route.abort("failed")
 
     page.route("**/*", guard)
+    page.route_web_socket("**/*", block_websocket)
+    context = getattr(page, "context", None)
+    if context is not None:
+        context.route("**/*", guard)
+        context.route_web_socket("**/*", block_websocket)
     try:
         page.goto(target, wait_until="domcontentloaded", timeout=timeout_ms)
     except Exception as e:  # noqa: BLE001 - Playwright wraps route aborts in its own error type
         if failure:
-            raise ValueError(failure["message"]) from None
+            kind, message = failure["error"]
+            if kind == "value":
+                raise ValueError(message) from None
+            raise RuntimeError(message) from None
         raise RuntimeError(safe_error(e)) from None
     if failure:
-        raise ValueError(failure["message"])
+        kind, message = failure["error"]
+        if kind == "value":
+            raise ValueError(message)
+        raise RuntimeError(message)
 
 
 def _phrase_matches(words: list[dict], phrase: str) -> list[tuple[int, int]]:
@@ -152,17 +355,18 @@ def detect(words: list[dict], sources: list[dict] | None = None) -> list[dict]:
     """
     out: list[dict] = []
     for source in sources or []:
-        phrase = str(source.get("phrase") or source.get("trigger") or "").strip()
+        raw_phrase = str(source.get("phrase") or source.get("trigger") or "").strip()
+        phrase = safe_phrase(raw_phrase)
         url = clean_url(source.get("url", ""))
-        if not phrase or not url:
+        if not raw_phrase or not phrase or not url:
             continue
-        for w0, w1 in _phrase_matches(words, phrase):
+        for w0, w1 in _phrase_matches(words, raw_phrase):
             out.append({"phrase": phrase, "url": url, "w0": w0, "w1": w1, "source": "explicit"})
     for i, word in enumerate(words):
         text = str(word.get("w", ""))
         for hit in URL_RE.findall(text):
             if url := clean_url(hit):
-                out.append({"phrase": hit.rstrip(".,!?;:)]}"), "url": url, "w0": i, "w1": i, "source": "spoken-url"})
+                out.append({"phrase": safe_phrase(hit), "url": url, "w0": i, "w1": i, "source": "spoken-url"})
     unique: dict[tuple, dict] = {}
     for item in out:
         unique.setdefault((item["w0"], item["w1"], item["url"]), item)
@@ -227,9 +431,9 @@ def capture_page(
 ) -> dict:
     """Capture a page with a fresh, credential-free Playwright context, or return today's cached capture."""
     target = clean_url(url)
+    phrase = safe_phrase(phrase)
     if not target:
         raise ValueError("not a credential-free HTTP(S) URL")
-    validate_public_url(target, resolver=resolver)
     today = day or date.today().isoformat()
     folder = cache_path(target, today, root)
     image = folder / "page.png"
@@ -245,7 +449,10 @@ def capture_page(
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / "page.part.png"
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = pw.chromium.launch(
+            headless=True,
+            args=["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"],
+        )
         try:
             context = browser.new_context(
                 viewport={"width": 1920, "height": 1080},
@@ -273,6 +480,7 @@ def capture_page(
                       };
                     }"""
                 )
+                meta = safe_card_data(meta)
             finally:
                 context.close()
         finally:
@@ -289,6 +497,7 @@ def capture_page(
         "boxes": boxes,
         "metadata": meta,
     }
+    got = safe_card_data(got)
     record.write_text(json.dumps(got, indent=1, ensure_ascii=False))
     return {**got, "image": str(image), "cached": False}
 
@@ -324,7 +533,7 @@ def marker_timing(words: list[dict], w0: int, w1: int, card_out0: float, pieces:
             continue
         out.append(
             {
-                "word": str(word.get("w", "")),
+                "word": safe_phrase(word.get("w", "")),
                 "t0": round(a - card_out0, 6),
                 "t1": round(b - card_out0, 6),
                 "progress": k / len(selected),
@@ -376,8 +585,9 @@ def plan(
             sent_of[i] = sentence
     out = Plan()
     for source in sources or []:
-        phrase = str(source.get("phrase") or source.get("trigger") or "").strip()
-        if phrase and not clean_url(source.get("url", "")):
+        raw_phrase = str(source.get("phrase") or source.get("trigger") or "").strip()
+        phrase = safe_phrase(raw_phrase)
+        if raw_phrase and not clean_url(source.get("url", "")):
             out.dropped.append(
                 {
                     "phrase": phrase,

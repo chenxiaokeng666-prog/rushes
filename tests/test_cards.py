@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import sys
 from types import ModuleType, SimpleNamespace
@@ -33,6 +34,25 @@ def test_detects_explicit_source_and_a_spoken_url():
         ("the field note", "https://example.com/note", 1, 3),
         ("https://example.com/second", "https://example.com/second", 6, 6),
     ]
+
+
+def test_spoken_url_phrase_never_keeps_its_query_token():
+    from rushes.cards import detect, plan
+
+    words = _words("read https://example.com/note?token=secret for the complete field note today", start=1.0)
+    [hit] = detect(words)
+    assert hit["phrase"] == "https://example.com/note"
+    assert "secret" not in json.dumps(hit)
+    got = plan(
+        words,
+        [{"id": 0, "w0": 0, "w1": len(words) - 1}],
+        frame_pieces([(0.0, 10.0)], FPS),
+        10.0,
+        FPS,
+        None,
+    )
+    assert got.cards and got.considered
+    assert "secret" not in json.dumps({"cards": got.cards, "events": got.considered})
 
 
 def test_clean_url_strips_secrets_and_malformed_urls_do_not_crash_planning():
@@ -189,18 +209,27 @@ def test_card_box_moves_a_caption_clear():
 
 
 def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypatch):
-    from rushes.cards import capture_page
+    from rushes.cards import _FetchedResponse, capture_page
 
     calls = []
     fixture = tmp_path / "page.html"
     fixture.write_text(
         '<html><head><meta property="og:site_name" content="Example"></head>'
-        "<body><p>The field note is local test content.</p></body></html>"
+        "<body><p>See https://example.com/note for local test content.</p></body></html>"
     )
+
+    def fetcher(url, **_kwargs):  # noqa: ANN001
+        calls.append(("python_fetch", url))
+        return _FetchedResponse(200, {"content-type": "text/html"}, fixture.read_bytes())
+
+    monkeypatch.setattr("rushes.cards._fetch_once", fetcher)
 
     class Page:
         def route(self, _pattern, handler):
             self.handler = handler
+
+        def route_web_socket(self, _pattern, handler):
+            self.websocket_handler = handler
 
         def set_default_timeout(self, timeout):
             calls.append(("timeout", timeout))
@@ -208,9 +237,11 @@ def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypa
         def goto(self, url, **kwargs):
             calls.append(("goto", url, kwargs))
             request = SimpleNamespace(url=url, redirected_from=None, resource_type="document", is_navigation_request=lambda: True)
-            route = SimpleNamespace(continue_=lambda: None, abort=lambda *_args: None)
+            route = SimpleNamespace(
+                fulfill=lambda **response: setattr(self, "html", response["body"].decode()),
+                abort=lambda *_args: calls.append(("abort",)),
+            )
             self.handler(route, request)
-            self.html = fixture.read_text()  # mocked navigation is fulfilled from a local static file
 
         def screenshot(self, *, path, **kwargs):
             calls.append(("screenshot", kwargs))
@@ -258,7 +289,7 @@ def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypa
 
     got = capture_page(
         "https://example.com/note#fragment",
-        "field note",
+        "https://example.com/note?token=secret",
         day="2026-10-22",
         root=tmp_path,
         timeout_ms=4321,
@@ -272,77 +303,265 @@ def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypa
     assert context["storage_state"] is None and context["service_workers"] == "block" and ("clear_cookies",) in calls
     assert ("timeout", 4321) in calls
     assert next(call[1] for call in calls if call[0] == "goto") == "https://example.com/note"
+    assert next(call[1] for call in calls if call[0] == "python_fetch") == "https://example.com/note"
+    assert "--host-resolver-rules=MAP * ~NOTFOUND" in next(value for name, value in calls if name == "launch")["args"]
+    assert "--disable-background-networking" in next(value for name, value in calls if name == "launch")["args"]
+    assert "secret" not in next(tmp_path.glob("*/capture.json")).read_text()
 
     before = list(calls)
-    cached = capture_page("https://example.com/note", "field note", day="2026-10-22", root=tmp_path, resolver=_public_resolver)
+    cached = capture_page(
+        "https://example.com/note",
+        "https://example.com/note?token=secret",
+        day="2026-10-22",
+        root=tmp_path,
+        resolver=_public_resolver,
+    )
     assert cached["cached"] is True
     assert calls == before
 
 
-def test_capture_rechecks_redirects_and_caps_the_chain_without_network(tmp_path, monkeypatch):
-    from rushes.cards import MAX_REDIRECTS, capture_page
+def test_python_fetch_pins_the_connection_to_the_validated_ip_during_rebinding():
+    from rushes.cards import _fetch_once
 
-    resolved, visited = [], []
+    resolutions, connections = [], []
 
-    def resolver(host, port, **_kwargs):  # noqa: ANN001
-        resolved.append(host)
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+    def rebinding_resolver(host, port, **_kwargs):  # noqa: ANN001
+        resolutions.append((host, port))
+        address = "93.184.216.34" if len(resolutions) == 1 else "169.254.169.254"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
 
-    class Request:
-        resource_type = "document"
+    class Response:
+        status = 200
 
-        def __init__(self, url, previous=None):
-            self.url, self.redirected_from = url, previous
+        def getheaders(self):
+            return [("Content-Type", "text/plain")]
 
-        def is_navigation_request(self):
-            return True
+        def read(self):
+            return b"public response"
+
+    class Connection:
+        def request(self, *_args, **_kwargs):
+            pass
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            pass
+
+    def connection_factory(target, timeout):  # noqa: ANN001
+        connections.append((target.host, target.address, target.port, timeout))
+        return Connection()
+
+    got = _fetch_once(
+        "https://example.com/a?token=secret",
+        method="GET",
+        headers={},
+        body=None,
+        timeout_s=4.0,
+        resolver=rebinding_resolver,
+        connection_factory=connection_factory,
+    )
+    assert got.body == b"public response"
+    assert resolutions == [("example.com", 443)]
+    assert connections == [("example.com", "93.184.216.34", 443, 4.0)]
+
+
+def test_pinned_connection_sends_the_hostname_as_http_host_and_tls_sni(monkeypatch):
+    from rushes import cards
+
+    target = cards._ResolvedTarget("https://example.com/path", "example.com", 443, socket.AF_INET, "93.184.216.34")
+    connected, sent, sni = [], [], []
+
+    class Wire:
+        def sendall(self, data):
+            sent.append(data)
+
+        def close(self):
+            pass
+
+    wire = Wire()
+
+    def connected_socket(got, timeout):  # noqa: ANN001
+        connected.append((got.address, got.port, timeout))
+        return wire
+
+    monkeypatch.setattr(cards, "_connected_socket", connected_socket)
+
+    class TLSContext:
+        def wrap_socket(self, raw, *, server_hostname):  # noqa: ANN001
+            sni.append((raw, server_hostname))
+            return raw
+
+    https = cards._PinnedHTTPSConnection(target, 3.0)
+    https._context = TLSContext()
+    https.request("GET", "/path")
+    assert b"Host: example.com\r\n" in b"".join(sent)
+    assert connected == [("93.184.216.34", 443, 3.0)]
+    assert sni == [(wire, "example.com")]
+
+
+def test_redirect_to_private_ip_is_rejected_before_chromium_sees_it():
+    from rushes.cards import _FetchedResponse, _guarded_goto
+
+    actions = []
+
+    class Page:
+        def route(self, pattern, handler):
+            assert pattern == "**/*"
+            self.handler = handler
+
+        def route_web_socket(self, pattern, handler):
+            assert pattern == "**/*"
+            self.websocket_handler = handler
+
+        def goto(self, url, **_kwargs):
+            request = SimpleNamespace(
+                url=url,
+                method="GET",
+                headers={},
+                post_data_buffer=None,
+                redirected_from=None,
+                is_navigation_request=lambda: True,
+            )
+            route = SimpleNamespace(
+                fulfill=lambda **kwargs: actions.append(("fulfilled", kwargs)),
+                abort=lambda *_args: actions.append(("aborted",)),
+            )
+            self.handler(route, request)
+            if actions and actions[-1][0] == "aborted":
+                raise RuntimeError("navigation aborted at http://169.254.169.254/?token=secret")
+
+    def fetcher(_url, **_kwargs):  # noqa: ANN001
+        return _FetchedResponse(302, {"location": "http://169.254.169.254/?token=secret"}, b"")
+
+    with pytest.raises(ValueError, match="non-public") as error:
+        _guarded_goto(Page(), "https://example.com/start", 1000, _public_resolver, fetcher=fetcher)
+    assert actions == [("aborted",)]
+    assert "token" not in str(error.value)
+
+
+def test_non_http_browser_request_is_aborted_without_fetching():
+    from rushes.cards import _guarded_goto
+
+    actions, fetched = [], []
 
     class Page:
         def route(self, _pattern, handler):
             self.handler = handler
 
-        def set_default_timeout(self, _timeout):
+        def route_web_socket(self, _pattern, _handler):
             pass
 
         def goto(self, _url, **_kwargs):
-            previous = None
-            for n in range(MAX_REDIRECTS + 2):
-                request = Request(f"https://hop{n}.example/path?token=secret", previous)
-                route = SimpleNamespace(
-                    continue_=lambda request=request: visited.append(request.url),
-                    abort=lambda *_args: visited.append("aborted"),
-                )
-                self.handler(route, request)
-                previous = request
-            raise RuntimeError("navigation aborted at https://hop6.example/path?token=secret")
+            request = SimpleNamespace(url="file:///etc/passwd", redirected_from=None, is_navigation_request=lambda: False)
+            route = SimpleNamespace(
+                fulfill=lambda **_kwargs: actions.append("fulfilled"), abort=lambda *_args: actions.append("aborted")
+            )
+            self.handler(route, request)
+            raise RuntimeError("navigation aborted")
 
-        def screenshot(self, **_kwargs):
-            raise AssertionError("redirect failure must stop before a screenshot")
+    def fetcher(*_args, **_kwargs):
+        fetched.append(True)
 
-        def evaluate(self, *_args):
-            raise AssertionError("redirect failure must stop before evaluation")
+    with pytest.raises(ValueError, match=r"HTTP\(S\)"):
+        _guarded_goto(Page(), "https://example.com/start", 1000, _public_resolver, fetcher=fetcher)
+    assert actions == ["aborted"] and fetched == []
 
-    page = Page()
-    context = SimpleNamespace(clear_cookies=lambda: None, new_page=lambda: page, close=lambda: None)
-    browser = SimpleNamespace(new_context=lambda **_kwargs: context, close=lambda: None)
-    playwright = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_kwargs: browser))
 
-    class Manager:
-        def __enter__(self):
-            return playwright
+def test_context_route_blocks_a_private_popup_request():
+    from rushes.cards import _FetchedResponse, _guarded_goto, _resolve_public_target
 
-        def __exit__(self, *_args):
-            return None
+    actions, fetched = [], []
 
-    api = ModuleType("playwright.sync_api")
-    api.sync_playwright = Manager
-    monkeypatch.setitem(sys.modules, "playwright", ModuleType("playwright"))
-    monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
-    with pytest.raises(ValueError, match="too many redirects") as error:
-        capture_page("https://start.example/path", "phrase", root=tmp_path, resolver=resolver)
-    assert visited.count("aborted") == 1
-    assert resolved == ["start.example", *[f"hop{n}.example" for n in range(MAX_REDIRECTS + 2)]]
-    assert "token" not in str(error.value)
+    class Context:
+        def route(self, _pattern, handler):
+            self.handler = handler
+
+        def route_web_socket(self, _pattern, handler):
+            self.websocket_handler = handler
+
+    class Page:
+        context = Context()
+
+        def route(self, _pattern, handler):
+            self.handler = handler
+
+        def route_web_socket(self, _pattern, handler):
+            self.websocket_handler = handler
+
+        def goto(self, url, **_kwargs):
+            main = SimpleNamespace(
+                url=url,
+                method="GET",
+                headers={},
+                post_data_buffer=None,
+                redirected_from=None,
+                is_navigation_request=lambda: True,
+            )
+            self.handler(
+                SimpleNamespace(fulfill=lambda **_kwargs: actions.append("main_fulfilled"), abort=lambda *_args: None), main
+            )
+            popup = SimpleNamespace(
+                url="http://127.0.0.1/admin",
+                redirected_from=None,
+                is_navigation_request=lambda: True,
+            )
+            self.context.handler(
+                SimpleNamespace(
+                    fulfill=lambda **_kwargs: actions.append("popup_fulfilled"),
+                    abort=lambda *_args: actions.append("popup_aborted"),
+                ),
+                popup,
+            )
+
+    def fetcher(url, **kwargs):  # noqa: ANN001
+        _resolve_public_target(url, resolver=kwargs["resolver"])
+        fetched.append(url)
+        return _FetchedResponse(200, {"content-type": "text/html"}, b"<html></html>")
+
+    with pytest.raises(ValueError, match="non-public"):
+        _guarded_goto(Page(), "https://example.com/start", 1000, _public_resolver, fetcher=fetcher)
+    assert fetched == ["https://example.com/start"]
+    assert actions == ["main_fulfilled", "popup_aborted"]
+
+
+def test_websocket_attempt_is_closed_and_never_reaches_the_http_fetcher():
+    from rushes.cards import _FetchedResponse, _guarded_goto
+
+    actions, fetched = [], []
+
+    class Page:
+        def route(self, _pattern, handler):
+            self.handler = handler
+
+        def route_web_socket(self, _pattern, handler):
+            self.websocket_handler = handler
+
+        def goto(self, url, **_kwargs):
+            websocket = SimpleNamespace(close=lambda **kwargs: actions.append(("websocket_closed", kwargs)))
+            self.websocket_handler(websocket)
+            request = SimpleNamespace(
+                url=url,
+                method="GET",
+                headers={},
+                post_data_buffer=None,
+                redirected_from=None,
+                is_navigation_request=lambda: True,
+            )
+            route = SimpleNamespace(
+                fulfill=lambda **_kwargs: actions.append(("http_fulfilled",)),
+                abort=lambda *_args: actions.append(("http_aborted",)),
+            )
+            self.handler(route, request)
+
+    def fetcher(url, **_kwargs):  # noqa: ANN001
+        fetched.append(url)
+        return _FetchedResponse(200, {"content-type": "text/html"}, b"<html></html>")
+
+    _guarded_goto(Page(), "https://example.com/start", 1000, _public_resolver, fetcher=fetcher)
+    assert fetched == ["https://example.com/start"]
+    assert actions == [("websocket_closed", {}), ("http_fulfilled",)]
 
 
 def test_browser_stamp_and_card_cache_key_follow_chromium_templates_and_fonts(ctx_factory, tmp_path, monkeypatch):
@@ -403,11 +622,20 @@ def test_cards_edits_copy_never_persists_a_url_query_token(ctx_factory, monkeypa
     monkeypatch.setattr(
         ctx,
         "edits",
-        lambda: {"cards": [{"phrase": "field note", "url": "https://example.com/note?token=secret#part"}]},
+        lambda: {
+            "cards": [
+                {
+                    "phrase": "see https://example.com/note?token=secret#part",
+                    "url": "https://example.com/note?token=secret#part",
+                }
+            ]
+        },
     )
     [path] = cards_edits(ctx)
     assert "secret" not in path.read_text()
-    assert read_artifact(path, "edits_cards")["cards"] == [{"phrase": "field note", "url": "https://example.com/note"}]
+    assert read_artifact(path, "edits_cards")["cards"] == [
+        {"phrase": "see https://example.com/note", "url": "https://example.com/note"}
+    ]
 
 
 def test_missing_playwright_skips_with_exact_notice(ctx_factory, monkeypatch):
@@ -496,3 +724,30 @@ def test_review_pack_has_vetoable_card_decision():
         {"url": "https://example.com/note", "t": 1.0, "hide": True},
         {"phrase": "the field note", "url": "https://example.com/note"},
     ]
+
+
+def test_review_pack_defensively_sanitizes_a_legacy_card_phrase_and_reason():
+    from rushes.review_pack import markdown, pack
+
+    secret_url = "https://example.com/note?token=secret"
+    edl = {
+        "out_fps": FPS,
+        "runtime": 8.0,
+        "source_duration": 8.0,
+        "pieces": [{"rush": "main", "src0": 0.0, "src1": 8.0, "out0": 0.0, "out1": 8.0, "f0": 0, "f1": 240}],
+    }
+    card = {
+        "id": "card:0123456789",
+        "key": [secret_url, 1000],
+        "url": secret_url,
+        "phrase": f"read {secret_url}",
+        "src": 1.0,
+        "out0": 1.0,
+        "out1": 5.0,
+        "f0": 30,
+        "f1": 150,
+        "reason": f"trigger phrase 'read {secret_url}' names {secret_url}",
+    }
+    got = pack(edl, cards=[card])
+    assert "secret" not in json.dumps(got)
+    assert "secret" not in markdown(got)

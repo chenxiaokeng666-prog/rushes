@@ -58,10 +58,12 @@ def browser_info() -> dict:
 def cards_edits(ctx: Ctx) -> list[Path]:
     """A keyed copy of edits.json's source-card entries and vetoes, isolated from unrelated edit changes."""
     path = ctx.w("edits_cards.json")
-    items = [
-        ({**item, "url": C.safe_url(item.get("url", ""))} if "url" in item else dict(item))
-        for item in (ctx.edits().get("cards") or [])
-    ]
+    items = []
+    for source in ctx.edits().get("cards") or []:
+        item = C.safe_card_data(dict(source))
+        if "url" in item:
+            item["url"] = C.safe_url(item["url"])
+        items.append(item)
     if not items:
         path.unlink(missing_ok=True)
         return []
@@ -111,7 +113,7 @@ def _record(ctx: Ctx, reason: str | None, cards: list[dict] | None = None, dropp
     write_artifact(
         ctx.w("cards.json"),
         "cards",
-        {"reason": reason, "cards": cards or [], "dropped": dropped or [], **extra},
+        C.safe_card_data({"reason": reason, "cards": cards or [], "dropped": dropped or [], **extra}),
     )
 
 
@@ -142,7 +144,8 @@ def _notice(ctx: Ctx, message: str, fix: str) -> None:
 
 
 def _events(ctx: Ctx, considered: list[dict]) -> None:
-    for k, c in enumerate(considered):
+    for k, raw in enumerate(considered):
+        c = C.safe_card_data(raw)
         ctx.events.considering(c["subject"], c["candidates"], c["criteria"], c["scores"])
         ctx.events.decided(
             c["subject"],
