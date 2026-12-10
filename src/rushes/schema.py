@@ -546,8 +546,8 @@ SPEC: dict[str, dict[str, tuple]] = {
     "cards": {
         "enabled": (
             B,
-            "Capture named external pages and show them as tilted source cards over a blurred, dim A-roll plate. "
-            "Off by default; needs the optional cards extra and its Chromium browser.",
+            "Experimental, off by default: capture named external pages and show them as tilted source cards over a "
+            "blurred, dim A-roll plate. Needs the optional cards extra and its Chromium browser.",
             {},
         ),
         "tilt_deg": (F, "Clockwise source-card tilt in degrees.", {"minimum": 3, "maximum": 6}),
