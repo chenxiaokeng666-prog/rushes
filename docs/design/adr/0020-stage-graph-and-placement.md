@@ -86,7 +86,9 @@ keys every stage by the files it reads, so the pipeline knows those files; it ju
   thread; only this run's, never another run's in the same process), joins those threads, gives every running
   stage its `error` event (`interrupted`) and only then releases the run lock. A thread still inside a long C call
   after 30 s keeps the lock: a reaper releases it when the thread ends (a second Ctrl-C ends the process, and the lock
-  with it). On Windows each plugin runs in a kill-on-close Job Object, so its own children go with it. Plugins start through a small exec launcher (`python -I -S`) that arms `PR_SET_PDEATHSIG` on Linux;
+  with it); `rushes draft` holds both of its locks the same way. On Windows each plugin is created suspended, put in a
+  kill-on-close Job Object and only then resumed, so its own children go with it; the job handle is closed once the
+  plugin has been waited for. Plugins start through a small exec launcher (`python -I -S`) that arms `PR_SET_PDEATHSIG` on Linux;
   no `preexec_fn` runs between fork and exec in the threaded process.
 - **Serial mode** (`rushes run --serial`, `hardware.schedule = "serial"` or `RUSHES_SERIAL=1`) runs one stage at a
   time in `STAGE_NAMES` order: the old behaviour, for debugging and for tests that want a fixed order.
@@ -174,8 +176,12 @@ declaration) keep a copy of their outputs in `<take>/_rushes/.stages/<stage>/<ke
 a private temporary folder under a per-stage lock (`rushes.cache.file_lock`: `flock` on POSIX, `msvcrt` on Windows)
 and are renamed into place; the manifest records each file's size and SHA-256. A restore holds the same lock (a prune
 never removes what it copies), accepts only strictly relative manifest paths, regular files and a manifest of this
-stage and key, and walks every directory below the store entry and the run folder through descriptors opened without
-following links (POSIX; Windows checks each parent for links and reparse points just before each move). It hashes each
+stage and key, and walks every directory from the take folder down to each stored file, and below the run folder, through
+descriptors opened without following links (POSIX). Windows has no such calls: it proves each opened file is the
+plain file it checked (same file id, no reparse point) and re-checks every parent before each move, which leaves a
+short window there against another process of the same user rewriting the run folder (one that can already write
+the run folder's files directly). Backups of replaced files live in their own temporary folder, apart from the
+staged tree. It hashes each
 file while copying it into a private temporary tree, moves the files in only when every one matches, and undoes the
 moves already made (restoring what they replaced) if a later one fails. A cache miss in a run folder first looks there: a stored result with the same stage key is copied in (never
 linked: some writers truncate in place) and the stage counts as a cache hit (`note: take store`), with its files

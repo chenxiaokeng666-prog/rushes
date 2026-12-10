@@ -385,20 +385,94 @@ def test_windows_plugin_grandchild_goes_with_the_plugin(tmp_path):
         eng.run({"value": 1, "hang": True}, _ectx(tmp_path))
     pid = int((tmp_path / "scratch" / "child.pid").read_text())
     import ctypes
+    from ctypes import wintypes
 
-    k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    k32.OpenProcess.restype = wintypes.HANDLE  # never truncated to a C int
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     for _ in range(50):
         h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        code = ctypes.c_ulong()
-        alive = bool(h) and k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259  # STILL_ACTIVE
-        if h:
-            k32.CloseHandle(h)
+        if not h:  # gone (ERROR_INVALID_PARAMETER); any other failure is the test's, not a pass
+            assert ctypes.get_last_error() == 87, f"OpenProcess failed: {ctypes.get_last_error()}"
+            break
+        code = wintypes.DWORD()
+        assert k32.GetExitCodeProcess(wintypes.HANDLE(h), ctypes.byref(code))
+        k32.CloseHandle(wintypes.HANDLE(h))
+        alive = code.value == 259  # STILL_ACTIVE
         if not alive:
             break
         time.sleep(0.1)
     else:
         pytest.fail("plugin's child process survived")
     assert os.name == "nt"
+
+
+class _FakeWin:
+    """Stands in for the Windows calls rushes.procs makes (so the order and the failure paths run on any OS)."""
+
+    def __init__(self, assign_ok=True):
+        self.calls, self.assign_ok = [], assign_ok
+
+    def create_job(self):
+        self.calls.append("create")
+        return 77
+
+    def assign(self, job, handle):
+        self.calls.append(("assign", job, handle))
+        return self.assign_ok
+
+    def resume(self, handle):
+        self.calls.append(("resume", handle))
+        return True
+
+    def terminate(self, job):
+        self.calls.append(("terminate", job))
+
+    def close(self, job):
+        self.calls.append(("close", job))
+
+
+class _FakeProc:
+    pid, _handle = 4242, 99
+
+    def __init__(self):
+        self.killed = False
+
+    def poll(self):
+        return None
+
+    def kill(self):
+        self.killed = True
+
+
+def test_a_windows_plugin_starts_suspended_and_runs_only_once_in_its_job(monkeypatch):
+    """Re-review: the plugin is created suspended, assigned to its kill-on-close job, and only then resumed, so nothing
+    it starts can escape the job; if the assignment fails it never runs."""
+    from rushes import procs
+
+    win = _FakeWin()
+    monkeypatch.setattr(procs, "WINDOWS", True)
+    monkeypatch.setattr(procs, "_api", lambda: win)
+    assert procs.start_flags() & 0x4  # CREATE_SUSPENDED
+    p = _FakeProc()
+    procs.put_in_job(p)
+    assert win.calls == ["create", ("assign", 77, 99), ("resume", 99)] and p._rushes_job == 77
+    procs.close_job(p)  # after the plugin was waited for: the handle is released (once)
+    procs.close_job(p)
+    assert win.calls[-1] == ("close", 77) and win.calls.count(("close", 77)) == 1
+
+    bad = _FakeWin(assign_ok=False)
+    monkeypatch.setattr(procs, "_api", lambda: bad)
+    q = _FakeProc()
+    with pytest.raises(OSError):
+        procs.put_in_job(q)
+    assert q.killed and ("resume", 99) not in bad.calls and ("close", 77) in bad.calls
+
+
+def test_off_windows_plugins_start_normally():
+    from rushes import procs
+
+    assert procs.start_flags() == 0 or procs.WINDOWS
 
 
 def test_a_plugin_in_a_job_is_killed_through_its_job(monkeypatch):

@@ -183,8 +183,13 @@ class SubprocessEngine:
                         encoding="utf-8",
                         errors="replace",
                         start_new_session=POSIX,
+                        creationflags=procs.start_flags(),  # Windows: suspended until it is in its Job Object
                     )
-                    procs.put_in_job(proc)  # Windows: the plugin and what it starts go together
+                    try:
+                        procs.put_in_job(proc)  # Windows: the plugin and what it starts go together
+                    except OSError:
+                        proc.wait()
+                        raise
                     _LIVE.add(proc)
             except OSError as e:
                 raise EngineError("unavailable", f"{name}: cannot start: {e}") from e
@@ -228,6 +233,7 @@ class SubprocessEngine:
                 done.set()
                 _kill(proc)
                 proc.wait()
+                procs.close_job(proc)  # Windows: release the job handle (anything left in it ends too)
                 with _LIVE_LOCK:
                     _LIVE.discard(proc)
             if timed_out.is_set() and result is None:
