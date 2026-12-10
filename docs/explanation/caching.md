@@ -35,6 +35,23 @@ GPU and CPU kernels can differ in the last bits, so a key holds the backend **cl
 run on another NVIDIA card reuses results, a CPU fallback does not. A machine whose "auto" resolves to another model
 (a 16 GB GPU picks BiRefNet `portrait`, an 8 GB one `general-lite`) gets another key, never someone else's result.
 
+## The take store: "has another profile of this take made it already?"
+
+Run folders are per profile (`<take>/_rushes/<profile>/`), but some results depend only on the take and the stage's
+own key: ingest, analyze and transcribe (`@stage(share=True)`). They keep a copy of what they produced in
+`<take>/_rushes/stages/<stage>/<key>/`. When another profile of the same take misses in its own folder, it looks there
+first: a stored result with the same key is copied in, recorded as that stage's under that key (so everything after it
+keys exactly as in the first profile) and reported as a cache hit with the note `take store`. Switching from one
+profile to another never re-runs a 13-minute analyze unless a key it reads changed. Files are copied, never linked
+(some writers truncate in place); the three newest keys per stage are kept. Delete `_rushes/` to clear it.
+
+## Running at once without confusing the cache
+
+Stages run concurrently (ADR 0017), so the record of who wrote a file is kept inside each stage's declared footprint
+(`outputs` and `writes`): a file a sibling wrote at the same time is never taken for this stage's. A missing
+declaration costs a content key for the consumers (slower), never a wrong key; a test checks the declarations against
+what the sample run really read and wrote. Every update of `state.json` and of the rush hash memo holds one lock.
+
 ## The range cache: "have I already processed these frames?"
 
 Heavy engines (matte, depth, skin, bokeh) work per **piece** of the edit: a stretch of one rush between two cuts. Their
