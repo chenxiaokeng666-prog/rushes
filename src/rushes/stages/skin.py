@@ -40,6 +40,7 @@ from .. import mezzanine
 from ..artifacts import read_artifact, write_artifact
 from ..cache import hashes_memo, rush_hash
 from ..engines.matte import PREROLL_S, TAIL_CLONE
+from ..events import tick
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
 from ..picture.skin import (
@@ -473,6 +474,13 @@ def _moved(state: Carry | None, pts: np.ndarray, pts_prev: np.ndarray | None) ->
     return warp_prev(d, box, pts_prev, box, pts), box
 
 
+def _as_rgb8(a: np.ndarray, full: float) -> np.ndarray:
+    """A frame on the 0..``full`` scale as 8-bit RGB (for the live frame only)."""
+    if a.dtype == np.uint8:
+        return a
+    return np.clip(np.asarray(a, np.float32) * (255.0 / full), 0, 255).astype(np.uint8)
+
+
 def _retouch_piece(rush: Path, s0: int, frames: int, fps: float, dst: Path, models, params: dict, fmt: dict) -> dict:  # noqa: ANN001
     """Retouch one piece's frames into ``dst`` with a landmarker fresh for this piece (``models[0]`` makes one, so
     the pixels never depend on which pieces ran before); returns its record (frames with a face, measurements)."""
@@ -519,6 +527,8 @@ def _retouch_piece(rush: Path, s0: int, frames: int, fps: float, dst: Path, mode
                     if layer is not None:
                         planes, keep = splice(yuv, layer, box, mask, colour, ypix, full)
                     faces += 1
+                shown = frame if pts is None else out
+                tick(i + 1, image=lambda s=shown: _as_rgb8(s, full))  # progress inside the piece (throttled)
                 keeps.append(keep)
                 try:
                     for pl in planes:
@@ -675,6 +685,8 @@ def skin(ctx: Ctx) -> None:
     models = None
     info: dict = {}
     rhash = None
+    total = sum(q.frames for q, _, _ in placed)
+    before = 0
     try:
         for k, (p, _, _) in enumerate(placed):
             key = mezzanine.piece_name(k)
@@ -705,7 +717,9 @@ def skin(ctx: Ctx) -> None:
                     rec |= meta
                     log(f"skin: piece {key} from the range cache")
                 else:
-                    rec |= _retouch_piece(rush_path, s0, p.frames, out_fps, dst, models, params, fmt)
+                    with ctx.events.piece(piece=k, pieces=len(placed), before=before, frames=p.frames, total=total,
+                                          t_out0=p.out0, fps=out_fps):  # fmt: skip
+                        rec |= _retouch_piece(rush_path, s0, p.frames, out_fps, dst, models, params, fmt)
                     # cached also when no frame had a face (a pass-through result): a re-run skips its decode
                     scratch = ctx.w("scratch") / f"skin-{os.getpid()}-{key}.mkv"
                     _link(dst, scratch)
@@ -718,7 +732,8 @@ def skin(ctx: Ctx) -> None:
                 if writer:
                     mezz[key] = mezzanine.skip_piece(p.frames, reason)
                 log(f"skin: piece {key} passed through ({reason})")
-                ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
+                before += p.frames
+                ctx.events.progress(piece=k, pieces=len(placed), frames=before, fraction=before / max(1, total))
                 continue
             recs[key] = rec
             if writer:
@@ -729,7 +744,8 @@ def skin(ctx: Ctx) -> None:
                 f" texture {rec['texture']:.4f}, shimmer {rec['shimmer'] * 255:.3f}/255"
             )
             ctx.events.frame(dst, t=p.frames / 2 / out_fps, piece=k, t_out=p.out0 + p.frames / 2 / out_fps)  # live, throttled
-            ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
+            before += p.frames
+            ctx.events.progress(piece=k, pieces=len(placed), frames=before, fraction=before / max(1, total))
     finally:
         if models is not None and models[1] is not None:
             models[1].close()
