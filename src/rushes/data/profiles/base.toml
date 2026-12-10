@@ -221,6 +221,7 @@ hold = 5.0
 
 [captions]
 burn = true
+clean_repeats = true
 style = "clean"
 max_chars = 32
 lines = 1

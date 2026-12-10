@@ -28,6 +28,7 @@ from pathlib import Path
 import pysubs2
 
 from .. import overlays as overlays_mod
+from .. import trims as trims_mod
 from ..artifacts import read_artifact, schema_id, write_artifact
 from ..captions_place import BOX_PAD, HALO_BLUR, HALO_OUTLINE, SOFT_BLUR, frame_activity, place_cues
 from ..contract import RushesError
@@ -393,12 +394,70 @@ def chunk_spans(chunks: list[list[list]], src_idx: list[int]) -> list[tuple[int 
     return out
 
 
+def clean_caption_chunks(
+    chunks: list[list[list]],
+    src_idx: list[int],
+    words: list[dict],
+    trims: list[dict],
+    *,
+    filler_mode: str = "keep",
+    lang: str = "en",
+    overrides: list[dict] | None = None,
+) -> tuple[list[list[list]], list[tuple[int | None, int | None]]]:
+    """Clean-verbatim display words while retaining each cue's original source span.
+
+    Kept repeat and false-start decisions are hidden; kept fillers are hidden when the profile itself keeps fillers.
+    Immediate duplicate display words are also collapsed, except the language's grammatical doubles. A cue made only
+    of hidden words retains its final word, so every cue remains renderable. An explicit caption text override protects
+    its cue here; ``apply_overrides`` replaces it afterward exactly as written.
+    """
+    spans = chunk_spans(chunks, src_idx)
+    word_i = [int(w.get("i", k)) for k, w in enumerate(words)]
+    hidden: set[int] = set()
+    for item in trims:
+        reason = item.get("reason")
+        clean = reason in ("repeat", "false_start") or (reason == "filler" and filler_mode == "keep")
+        if item.get("action") == "keep" and clean:
+            a, b = int(item["w0"]), int(item.get("w1", item["w0"]))
+            hidden.update(word_i[k] for k in range(max(0, a), min(len(word_i), b + 1)))
+
+    from ..review_pack import ms  # noqa: PLC0415
+
+    by_i = {int(w.get("i", k)): w for k, w in enumerate(words)}
+    override_starts = {ms(float(o["t"])) for o in overrides or [] if o.get("text") is not None}
+    doubles = trims_mod._DOUBLES.get((lang or "en").split("-")[0].lower(), set())
+    out: list[list[list]] = []
+    at = 0
+    previous = ""
+    for chunk, span in zip(chunks, spans):
+        indices = src_idx[at : at + len(chunk)]
+        at += len(chunk)
+        protected = span[0] in by_i and ms(float(by_i[span[0]]["t0"])) in override_starts
+        cleaned: list[list] = []
+        for token, source_i in zip(chunk, indices):
+            n = trims_mod.norm(token[2])
+            if not protected and source_i in hidden:
+                continue
+            if not protected and n and n == previous and n not in doubles:
+                continue
+            cleaned.append(token)
+            if n:
+                previous = n
+        if not cleaned:  # a cue is never empty
+            cleaned = [chunk[-1]]
+            previous = trims_mod.norm(chunk[-1][2]) or previous
+        out.append(cleaned)
+    return out, spans
+
+
 def apply_overrides(
     chunks: list[list[list]],
     src_idx: list[int],
     words: list[dict],
     overrides: list[dict],
     legacy_src_idx: list[int] | None = None,
+    spans: list[tuple] | None = None,
+    legacy_spans: list[tuple] | None = None,
 ) -> tuple[list[list[list]], list[tuple]]:
     """edits.json ``captions`` (``{t, text?, hide?}``) applied to the chunks. An override matches the cue whose first
     source word starts at take time ``t`` (to the millisecond, as the review pack's caption ``src``). ``hide`` drops
@@ -406,14 +465,20 @@ def apply_overrides(
     SRT/VTT, the lint and the cue list agree. The cue keeps its source span (``w0``/``w1``): its review-pack id
     stays, its rev changes. ``legacy_src_idx`` accepts overrides saved before trimmed words were removed from source
     ranges; the corrected anchor always wins. Returns the chunks and their spans (for ``cue_records``)."""
-    spans = chunk_spans(chunks, src_idx)
+    spans = spans if spans is not None else chunk_spans(chunks, src_idx)
     if not overrides:
         return chunks, spans
     from ..review_pack import ms  # noqa: PLC0415
 
     start = {int(w.get("i", k)): ms(float(w["t0"])) for k, w in enumerate(words)}
     by_t = {ms(float(o["t"])): o for o in overrides}
-    legacy_spans = chunk_spans(chunks, legacy_src_idx) if legacy_src_idx is not None else [(None, None)] * len(chunks)
+    legacy_spans = (
+        legacy_spans
+        if legacy_spans is not None
+        else chunk_spans(chunks, legacy_src_idx)
+        if legacy_src_idx is not None
+        else [(None, None)] * len(chunks)
+    )
     corrected_t = {start[sp[0]] for sp in spans if sp[0] in start}
     out_c, out_s = [], []
     for c, sp, old_sp in zip(chunks, spans, legacy_spans):
@@ -682,7 +747,14 @@ PROBE_WIDTH = 320
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    paths = [ctx.w("edl.json"), ctx.w("words.json"), ctx.w("ingest.json"), ctx.w("analysis.json"), *overlays_mod.files(ctx)]
+    paths = [
+        ctx.w("edl.json"),
+        ctx.w("words.json"),
+        ctx.w("trims.json"),
+        ctx.w("ingest.json"),
+        ctx.w("analysis.json"),
+        *overlays_mod.files(ctx),
+    ]
     paths += moves_input(ctx)  # faces move with the camera moves (only when one is placed)
     paths += broll_input(ctx)  # the A-roll face is off screen under a B-roll span (only when one is placed)
     paths.append(_caption_edits(ctx))  # caption overrides only: other edits reach captions through the EDL
@@ -772,7 +844,7 @@ def _probe(ctx: Ctx, cues: list[dict], pieces: list):  # noqa: ANN202
 
 @stage(
     "captions",
-    reads=["captions", "brand_values", "render.width", "render.height", "platforms"],
+    reads=["captions", "cut.fillers", "transcribe.language", "brand_values", "render.width", "render.height", "platforms"],
     inputs=_inputs,
     outputs=["work/words_out.json", "work/captions.ass"],
 )
@@ -782,7 +854,6 @@ def captions(ctx: Ctx) -> None:
     words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
     trimmed = set(edl.get("trimmed_words") or [])  # one word source for the text and its source indices
     ow = output_words(words, edl["pieces"], trimmed)
-    write_artifact(ctx.w("words_out.json"), "words_out", ow)
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
     cfg = caption_cfg(ctx, W, H)
     C = cfg["captions"]
@@ -793,13 +864,32 @@ def captions(ctx: Ctx) -> None:
     pieces = from_dicts(edl["pieces"], fps)
     runtime = float(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)) or None
     chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]), rules, [p.out1 for p in pieces[:-1]], runtime)
+    src_idx = source_indices(words, edl["pieces"], trimmed)
+    legacy_src_idx = source_indices(words, edl["pieces"])
     ov = ctx.edits().get("captions") or []  # edits.json caption overrides (rushes feedback apply writes them)
+    spans = chunk_spans(chunks, src_idx)
+    legacy_spans = chunk_spans(chunks, legacy_src_idx)
+    if C.get("clean_repeats", True):
+        trim_doc = read_artifact(ctx.w("trims.json"), "trims") if ctx.w("trims.json").exists() else {}
+        trim_items = trim_doc.get("items") or []
+        chunks, spans = clean_caption_chunks(
+            chunks,
+            src_idx,
+            words,
+            trim_items,
+            filler_mode=str(ctx.p("cut.fillers", "keep")),
+            lang=str(ctx.p("transcribe.language", "en")),
+            overrides=ov,
+        )
+    write_artifact(ctx.w("words_out.json"), "words_out", [word for chunk in chunks for word in chunk])
     chunks, spans = apply_overrides(
         chunks,
-        source_indices(words, edl["pieces"], trimmed),
+        src_idx,
         words,
         ov,
-        legacy_src_idx=source_indices(words, edl["pieces"]),
+        legacy_src_idx=legacy_src_idx,
+        spans=spans,
+        legacy_spans=legacy_spans,
     )
     frs = cue_frames(chunks, rules, runtime)
     times = cue_times(chunks, rules, runtime)

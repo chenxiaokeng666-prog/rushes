@@ -115,6 +115,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "camoverlay.shadow",
         # captions
         "captions.burn",
+        "captions.clean_repeats",
         "captions.style",
         "captions.max_chars",
         "captions.lines",

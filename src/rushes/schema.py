@@ -711,6 +711,12 @@ SPEC: dict[str, dict[str, tuple]] = {
     },
     "captions": {
         "burn": (B, "Burn captions into the master.", {}),
+        "clean_repeats": (
+            B,
+            "Clean-verbatim display: omit kept repeats, kept false starts and profile-kept fillers, and collapse "
+            "unlisted immediate duplicate words except grammatical doubles. Caption text overrides stay verbatim.",
+            {},
+        ),
         "style": (
             S,
             "clean = phrase appears; highlight = active word emphasised (vertical formats).",

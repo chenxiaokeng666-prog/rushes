@@ -44,6 +44,7 @@
  "captions.burn",
  "captions.busy",
  "captions.candidates",
+ "captions.clean_repeats",
  "captions.halo_above",
  "captions.lines",
  "captions.max_chars",
