@@ -550,7 +550,8 @@ def edges_gate(
     # lead-in picture gives breathing room, it cannot prove a word complete)
     if hold_ok is not None:  # the held frames the render really joined (master.json), not the planned lead_pad_s
         start["hold_ok"] = bool(hold_ok)
-    start["open_ok"] = not e.get("start_open") or bool(e.get("start_keep"))
+    # voice at the very first frame is uncertain (a whole word looks the same as a cut one): never a failure, a notice
+    start["unconfirmed_open"] = bool(e.get("start_open")) and not e.get("start_keep")
     start["ok"] = all(v for k, v in start.items() if k.endswith("_ok"))
     t1 = float(e.get("last_word_t1", src1))
     a, b = _i(t1, len(env), hop), _i(src1, len(env), hop) + 1

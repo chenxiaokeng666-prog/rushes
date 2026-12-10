@@ -665,7 +665,7 @@ def test_voice_at_the_first_frame_is_open_whatever_the_recogniser_says():
     assert edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e))["start"] == 0
 
 
-def test_an_open_start_fails_the_gate_until_keep_says_it_is_whole(tmp_path):
+def test_an_open_start_warns_and_passes_a_hands_off_run_until_keep_confirms(tmp_path):
     from rushes.stages.cut import build_edl
 
     spec = [("and", 0.0, 0.3), ("there.", 0.35, 0.7), *TAKE[3:8]]  # a lowercase first word may be cut in half
@@ -677,14 +677,14 @@ def test_an_open_start_fails_the_gate_until_keep_says_it_is_whole(tmp_path):
     ok, info = edges.edges_gate(
         edl, _env_for(ctx), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3, lead_pad_s=edl["lead_pad_s"]
     )
-    assert not ok and info["start"]["open_ok"] is False  # the held picture does not rescue it
+    assert ok and info["start"]["unconfirmed_open"] is True  # a warning and a QA notice, never a failed unattended run
     ctx2 = _cut_ctx(tmp_path / "k", spec, [(0.0, 0.75), (5.0, 7.0)], 12.0, edits={"keep": [0]})
     edl2 = build_edl(ctx2)
     assert edl2["edges"]["start_keep"]
     ok2, info2 = edges.edges_gate(
         edl2, _env_for(ctx2), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3, lead_pad_s=edl2["lead_pad_s"]
     )
-    assert info2["start"]["open_ok"] is True
+    assert info2["start"]["unconfirmed_open"] is False
 
 
 def _env_for(ctx):

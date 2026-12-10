@@ -438,6 +438,12 @@ def edges_gates(r: QARun) -> None:
         tail_hold_ok=tail_hold_ok,
     )
     r.info["edges"] = info
+    if info["start"].get("unconfirmed_open"):
+        r.notices.append(
+            "edges_clean: the voice is already sounding at the first frame of the recording, so the first word may be cut "
+            "(not a failure: a whole word looks the same). If it is whole, say so with edits.json keep: [0]; if the take "
+            "should start earlier, record a beat of quiet before the first word"
+        )
     r.gates["edges_clean"] = ok
 
 
@@ -955,7 +961,6 @@ EDGE_WORDS = {
     "scene_ok": "it starts before the scene start (a title or black card)",
     "bus_ok": "the voice is already sounding at the very first or last instant",
     "black_ok": "the first frames are black",
-    "open_ok": "the voice is already sounding at the first frame of the recording, so its first word may be cut (keep the sentence in edits.json to say it is whole)",
     "hold_ok": "the held lead-in or closing picture is not what the cut planned",
     "complete_ok": "voice follows the edit that the transcript does not account for (it may end mid-sentence)",
     "tail_ok": "it ends less than qa.min_tail_s after the last word",
