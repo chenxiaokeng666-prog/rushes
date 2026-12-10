@@ -1150,8 +1150,38 @@
     },
     "max_cps": {
      "type": "number",
-     "description": "Lint: maximum reading speed in characters per second.",
+     "description": "Maximum reading speed in characters per second (spaces count): short cues extend into the gap or merge with a neighbour to meet it; a cue whose speech is faster still is flagged fast. qa gate caption_timing.",
      "minimum": 5
+    },
+    "min_duration": {
+     "type": "number",
+     "description": "Shortest caption cue (s); shorter cues extend into the gap or merge.",
+     "minimum": 0.1,
+     "maximum": 5
+    },
+    "max_duration": {
+     "type": "number",
+     "description": "Longest caption cue (s); longer cues split.",
+     "minimum": 1,
+     "maximum": 30
+    },
+    "min_gap_frames": {
+     "type": "integer",
+     "description": "Smallest gap between consecutive cues, in output frames.",
+     "minimum": 0,
+     "maximum": 30
+    },
+    "pause_split": {
+     "type": "number",
+     "description": "A pause longer than this (s) ends a caption phrase.",
+     "minimum": 0.1,
+     "maximum": 5
+    },
+    "max_late": {
+     "type": "number",
+     "description": "Longest a cue may start after its first word (s); past it the previous cue gives way (ends early, flagged short). qa gate caption_timing.",
+     "minimum": 0,
+     "maximum": 2
     },
     "place": {
      "type": "string",

@@ -128,13 +128,17 @@ class Anchors:
         return None if s is None else self.snap(s[0], s[1], 0.5 / self.fps + 0.001)
 
 
-def caption_cues(words_out: list[list], max_chars: int, lines: int) -> list[dict]:
+def caption_cues(words_out: list[list], max_chars: int, lines: int, cuts: list[float] | None = None) -> list[dict]:
     """The captions stage's cues (``t0``, ``t1``, ``text``) rebuilt from the output-time words, chunked as the stage
-    does. Only for captions.json files without their own ``cues`` list (older runs)."""
+    does (``cuts``: the output times of the joins between pieces). Only for captions.json files without their own
+    ``cues`` list (older runs)."""
     from .stages.captions import chunk_words, cue_records  # noqa: PLC0415
 
-    chunks = chunk_words(words_out, int(max_chars), int(lines))
-    return [{k: c[k] for k in ("t0", "t1", "text")} for c in cue_records(chunks, [], max_chars, lines)]
+    chunks = chunk_words(words_out, int(max_chars), int(lines), cuts=cuts or ())
+    recs = cue_records(chunks, [], max_chars, lines)
+    # t0 is the first word's start (how older runs timed it): the id anchor snaps to that word, never to a frame-snapped
+    # or pushed cue start
+    return [{"t0": ch[0][0], "t1": c["t1"], "text": c["text"]} for ch, c in zip(chunks, recs)]
 
 
 # ------------------------------------------------------------------------------------------------ ids
@@ -610,12 +614,14 @@ def build(
     if cap is not None and cues is None:
         wp = work / "words_out.json"
         if wp.exists():
-            cues = caption_cues(read_artifact(wp, "words_out"), max_chars, lines)
+            cuts = [float(p["out1"]) for p in edl["pieces"][:-1]]
+            cues = caption_cues(read_artifact(wp, "words_out"), max_chars, lines, cuts)
             inputs.append("work/words_out.json")
             cap_src = "work/words_out.json"
             warnings.append(
                 "captions.json has no cue list (written by an older rushes): cues rebuilt from words_out.json with "
-                f"captions.max_chars={max_chars}, lines={lines}; ids anchor on snapped times; re-run captions for exact cues"
+                f"captions.max_chars={max_chars}, lines={lines} and today's caption reading rules (the older run may "
+                "have grouped and timed them differently); ids anchor on snapped times; re-run captions for exact cues"
             )
     if cues:
         check(cap_src, "captions", "captions")
