@@ -445,21 +445,26 @@ def test_sample_take_master_is_blurred_by_edits_redact(sample_run):
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 def test_shorts_are_blurred_too(sample_run):
-    """A redact box over the whole frame for the whole take: the short's picture (above its captions) is smooth."""
+    """A redact box over the whole frame for the whole take: the short's picture (above its captions) loses its edges."""
     from rushes.cli import main
 
     take, out = sample_run.take, sample_run.out
     short = out / "out" / "short_1.mp4"
 
     def top(path: Path) -> float:
+        """The most detailed of a few frames (the reframe follows the subject; the moving square comes and goes)."""
         raw = subprocess.run(
-            ["ffmpeg", "-v", "error", "-ss", "1.0", "-i", str(path), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+            ["ffmpeg", "-v", "error", "-i", str(path), "-vf", "fps=1/2", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
             capture_output=True,
             check=True,
         ).stdout
-        fr = np.frombuffer(raw, np.uint8)
-        h = fr.size // 1080 if fr.size % 1080 == 0 else 0
-        return lap_var(fr.reshape(h, 1080)[: h // 2])  # the top half: no captions there
+        frs = np.frombuffer(raw, np.uint8).reshape(-1, 1920, 1080).astype(np.float64)
+        edge = 0.0
+        for f in frs:  # the sharpest edge above the vertical caption band
+            g = f[: int(1920 * 0.62)]
+            lap = -4 * g[1:-1, 1:-1] + g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:]
+            edge = max(edge, float(np.abs(lap).max()))
+        return edge
 
     before = top(short)
     (take / "edits.json").write_text(
@@ -478,4 +483,4 @@ def test_shorts_are_blurred_too(sample_run):
         "render.height=360",
     ]
     assert main([*args, "--out", str(out), "--json"]) == 0
-    assert before > 1.0 and top(short) <= 0.1 * before
+    assert before >= 20 and top(short) <= 0.3 * before  # a sharp edge before; after, only the blur's soft blob

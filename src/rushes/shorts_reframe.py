@@ -117,9 +117,11 @@ def crop_path(
     move_s: float = 0.5,
     max_speed: float = 0.6,
     pad: float = PAD,
+    centre: float = 0.5,
 ) -> CropPath:
     """The crop path of an ``n``-frame Short. ``bounds``: frames where sentence groups start (0 implied); ``cuts``:
-    frames where the edit cuts; ``max_speed``: frame widths per second."""
+    frames where the edit cuts; ``max_speed``: frame widths per second; ``centre``: where across the crop the face
+    centre is aimed (a share of its width: the middle of the platform's safe width, clear of side buttons)."""
     cw, ch = crop_size(src_w, src_h)
     max_x = src_w - cw
     x = np.zeros(n, np.int64)
@@ -141,7 +143,7 @@ def crop_path(
             s.update(x=int(prev), face=False, reason="no face: holds the previous crop" if a else "no face: centred")
             continue
         fit = has & (lo[a:b] <= hi[a:b])
-        want = float(np.median((left[a:b][has] + right[a:b][has]) / 2)) - cw / 2
+        want = float(np.median((left[a:b][has] + right[a:b][has]) / 2)) - cw * centre
         L = float(np.max(lo[a:b][fit])) if fit.any() else 0.0
         H = float(np.min(hi[a:b][fit])) if fit.any() else float(max_x)
         pL = float(np.max(plo[a:b][fit])) if fit.any() else L
@@ -177,7 +179,7 @@ def crop_path(
         T = max(round(move_s * fps), math.ceil(1.5 * d / vmax) - 1, 2)
         a = b - T // 2
         e = a + T
-        nxt = merged[i + 1]["f0"] if i + 1 < len(merged) else n
+        nxt = merged[i + 1]["f0"] - 1 if i + 1 < len(merged) else n  # it lands before the next segment starts
         if a < max(p["f0"] + 1, busy_until) or e > nxt:
             moves.append(mv | {"reason": "no room to ease: instant reframe"})
             continue

@@ -584,6 +584,12 @@ def build(
         edits_cut=edits_cut,
         stale=stale,
     )
+    sj = run / "out" / "shorts.json"
+    if sj.exists():  # derived from a passed master: listed when the shorts stage ran
+        p["shorts"] = shorts_entries(read_artifact(sj, "shorts"), run)
+        inputs.append("out/shorts.json")
+        if any(e.get("legacy") for e in p["shorts"]):
+            warnings.append("out/shorts.json was written by an older rushes (no review ids): re-run the shorts stage")
     dest = Path(dest) if dest else work / DRAFT_DIR
     draft = sorted((work / DRAFT_DIR).glob("*.mp4")) if (work / DRAFT_DIR).is_dir() else []
     review_md = run / "out" / "review" / "review.md"
@@ -598,6 +604,35 @@ def build(
     write_artifact(dest / "review.json", "review_pack", p)
     (dest / "review.md").write_text(markdown(p))
     return {**p, "path": str(dest / "review.json"), "summary": str(dest / "review.md")}
+
+
+def shorts_entries(items: list[dict], run: Path) -> list[dict]:
+    """Review entries for the Shorts (``short:<h>``, with each crop hold's ``crop:<h>``) from ``out/shorts.json``."""
+    out = []
+    for k, it in enumerate(items, 1):
+        f = Path(str(it.get("file", "")))
+        e = {
+            "n": k,
+            "id": it.get("id") or f"short:legacy-{k}",
+            "rev": it.get("rev") or "",
+            "key": it.get("key") or [],
+            "anchor": "take",
+            "from": it.get("from"),
+            "to": it.get("to"),
+            "out0": _r(float(it["t0"])),
+            "out1": _r(float(it["t1"])),
+            "fit": it.get("fit", "blur"),
+            "file": str(f.relative_to(run)) if f.is_absolute() and f.is_relative_to(run) else str(f),
+            "text": it.get("text", ""),
+        }
+        if not it.get("id"):
+            e["legacy"] = True
+        crop = it.get("crop") or {}
+        if crop:
+            e["crop"] = [{k2: g.get(k2) for k2 in ("id", "out0", "x", "face", "reason")} for g in crop.get("groups") or []]
+            e["moves"] = [{k2: m.get(k2) for k2 in ("kind", "f0", "f1", "reason")} for m in crop.get("moves") or []]
+        out.append(e)
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ summary
@@ -691,6 +726,23 @@ def markdown(p: dict) -> str:
                 ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
             ]
             for e in p["overlays"]
+        ],
+    )
+    table(
+        "Shorts",
+        ["n", "id", "output", "fit", "crop holds", "text"],
+        [
+            [e["n"], _idc(e), f"{_tc(e['out0'])}-{_tc(e['out1'])}", e["fit"], len(e.get("crop") or []), e["text"]]
+            for e in p.get("shorts") or []
+        ],
+    )
+    table(
+        "Short crop holds",
+        ["short", "id", "from (output)", "crop x", "why"],
+        [
+            [e["n"], f"`{g['id']}`", _tc(g["out0"]), g["x"], g["reason"]]
+            for e in p.get("shorts") or []
+            for g in e.get("crop") or []
         ],
     )
     table(

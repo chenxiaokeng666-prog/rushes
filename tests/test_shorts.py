@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -169,13 +170,14 @@ boxes = st.tuples(st.floats(0, 0.9), st.floats(0, 0.9), st.floats(0.05, 1.0), st
 )
 
 
-@settings(max_examples=80, deadline=None)
+@settings(max_examples=120, deadline=None)
 @given(
     ovs=st.lists(
         st.tuples(boxes, st.sampled_from(["camera", "graphic"]), st.floats(0, 20), st.floats(0.5, 10)), min_size=1, max_size=4
-    )
+    ),
+    avoid=st.none() | st.tuples(st.integers(0, 1500), st.integers(60, 600)).map(lambda a: (a[0], a[0] + a[1])),
 )
-def test_replaced_overlays_stay_out_of_the_safe_zones_and_keep_their_side(ovs):
+def test_replaced_overlays_stay_out_of_the_safe_zones_and_keep_their_side(ovs, avoid):
     W, H = 1080, 1920
     sb = safe_box(W, H, PLATS)
     band = caption_band(sb, W, H, size=0.045, lines=2)
@@ -183,15 +185,289 @@ def test_replaced_overlays_stay_out_of_the_safe_zones_and_keep_their_side(ovs):
         {"id": f"o{i}", "kind": k, "out0": t, "out1": t + d, "box": {"x": b[0], "y": b[1], "w": b[2], "h": b[3]}}
         for i, (b, k, t, d) in enumerate(ovs)
     ]
-    placed = place_overlays(src, (1920, 1080), W, H, sb, band["top"])
+    placed = place_overlays(src, (1920, 1080), W, H, sb, band["top"], avoid=avoid)
     assert [p["id"] for p in placed] == [o["id"] for o in src]
     for p, o in zip(placed, src):
         x, y, w, h = p["px"]
         assert w >= 2 and h >= 2 and w % 2 == 0 and h % 2 == 0
         assert x >= sb[0] and y >= sb[1] and x + w <= sb[2] and y + h <= sb[3], (p, sb)
         assert y + h <= band["top"]  # never over the captions
-        if o["box"]["w"] < 0.6:  # a corner element keeps its side
-            left = o["box"]["x"] + o["box"]["w"] / 2 < 0.5
-            assert (x + w / 2 < W / 2) == left or w >= (sb[2] - sb[0]) - 2
+        left = o["box"]["x"] + o["box"]["w"] / 2 < 0.5  # it keeps its side: pinned to that edge of the safe box
+        assert x % 2 == 0 and y % 2 == 0  # 4:2:0: an odd position would move by a pixel when composited
+        assert abs(x - sb[0]) <= 1 if left else abs(x + w - sb[2]) <= 1
         if p["kind"] == "camera":
             assert w <= 0.45 * W + 2
+
+
+@pytest.mark.parametrize("kind", ["camera", "graphic"])
+def test_overlays_move_off_the_face(kind):
+    """A bottom-corner card and a lower third with the face in the middle third: both stay clear of the face."""
+    W, H = 1080, 1920
+    sb = safe_box(W, H, PLATS)
+    band = caption_band(sb, W, H, size=0.045, lines=2)
+    face = (700, 980)
+    src = [
+        {"id": "a", "kind": kind, "out0": 0, "out1": 5, "box": {"x": 0.7, "y": 0.62, "w": 0.25, "h": 0.32}},
+        {"id": "b", "kind": "graphic", "out0": 1, "out1": 4, "box": {"x": 0.05, "y": 0.74, "w": 0.4, "h": 0.12}},
+    ]
+    for p in place_overlays(src, (1920, 1080), W, H, sb, band["top"], avoid=face):
+        _x, y, _w, h = p["px"]
+        assert y + h <= face[0] or y >= face[1], p
+
+
+# ---- audio: renormalised to the Short's target through the chain's gain solver ------------------------------------------
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_short_audio_hits_target_loudness_and_true_peak(tmp_path, channels):
+    import soundfile as sf
+
+    from rushes.audio.dsp import integrated_loudness, true_peak_db
+    from rushes.stages.shorts import short_audio
+
+    sr = 48000
+    rng = np.random.default_rng(3)
+    t = np.arange(sr * 40) / sr
+    bursts = (np.sin(2 * np.pi * 0.7 * t) > -0.2).astype(np.float32)  # speech-like on/off
+    x = rng.standard_normal(len(t)).astype(np.float32) * 0.05 * bursts
+    x[sr * 12 : sr * 12 + 40] = 0.9  # a transient that would clip after the gain
+    if channels == 2:
+        x = np.stack([x, x * 0.8], 1)
+    mix = tmp_path / "mix.wav"
+    sf.write(mix, x, sr, subtype="FLOAT")
+    dst = tmp_path / "short.wav"
+    rep = short_audio(mix, 5.0, 35.0, dst, target=-14.0, tp=-1.0)
+    y, sr2 = sf.read(dst, dtype="float32")
+    assert sr2 == sr and abs(len(y) / sr - 30.0) < 1e-3
+    assert (y.ndim == 2) == (channels == 2)
+    lufs, tp = integrated_loudness(y, sr), true_peak_db(y, sr)
+    assert abs(lufs - -14.0) <= 0.5, lufs
+    assert tp <= -1.0 + 1e-6, tp
+    assert rep["lufs"] == pytest.approx(lufs, abs=0.05) and rep["true_peak"] == pytest.approx(tp, abs=0.05)
+    assert rep["gain_db"] > 0  # it was quieter than the target
+
+
+# ---- the render: a synthetic take with a moving face, a camera card and a graphic ---------------------------------------
+
+import json  # noqa: E402
+import subprocess  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from .conftest import has_ffmpeg  # noqa: E402
+
+ffmpeg_only = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+MW, MH, SW, SH = 960, 540, 540, 960  # master, Short
+BG = 0x30
+FACE = 76  # px square, white, moving right 20 px/s from x = 240
+
+
+def _ff(*args):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
+
+
+def _face_x(t: float) -> float:
+    return 240 + 20 * t
+
+
+def _png(path: Path, rgb: tuple[int, int, int]) -> Path:
+    _ff("-f", "lavfi", "-i", f"color=c=0x{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}:s=64x64:d=0.1", "-frames:v", 1, path)
+    return path
+
+
+SENTS = [
+    (0, 0.6, 2.9, "I built a small robot."),
+    (1, 3.0, 5.9, "The arm moves on its own."),
+    (2, 6.6, 8.9, "The camera follows my face."),
+    (3, 9.0, 11.4, "It works every time."),
+]
+
+
+def _take_ctx(tmp_path: Path, fit: str = "reframe"):
+    import soundfile as sf
+
+    from rushes import overlays as O
+    from rushes.artifacts import write_artifact
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages.cut import timeline
+
+    take = tmp_path / "take"
+    take.mkdir()
+    _ff(
+        *("-f", "lavfi", "-i", f"color=c=0x{BG:02x}{BG:02x}{BG:02x}:s={MW}x{MH}:r=30:d=12"),
+        *("-f", "lavfi", "-i", f"color=c=white:s={FACE}x{FACE}:r=30:d=12"),
+        *("-filter_complex", "[0][1]overlay=x='240+20*t':y=200:eval=frame,format=yuv420p[v]", "-map", "[v]"),
+        *("-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-r", "30"),
+        take / "take.mp4",
+    )
+    over = [
+        "shorts.count=1",
+        "shorts.min_s=8",
+        "shorts.max_s=11",
+        f"shorts.width={SW}",
+        f"shorts.height={SH}",
+        f"shorts.fit={fit}",
+        f"render.width={MW}",
+        f"render.height={MH}",
+    ]
+    prof = load("talking-head", hardware="cpu", overrides=over)
+    prof.values.update({"camoverlay.enabled": True, "graphics.enabled": True})
+    ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
+    ing = {"main": str(take / "take.mp4"), "cam": None, "duration": 12.0, "fps": 30.0, "offsets": {}, "warnings": []}
+    ing |= {"width": MW, "height": MH, "codec": "h264", "rotation": 0, "audio_streams": 0, "audio_file": None}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    pieces = [{"src0": 0.5, "src1": 6.0, "sids": [0, 1]}, {"src0": 6.5, "src1": 11.5, "sids": [2, 3]}]
+    runtime = timeline(pieces, 30.0)
+    edl = {"engine": "words", "fps": 30.0, "out_fps": 30.0, "source": ing["main"], "pieces": pieces, "runtime": runtime}
+    edl |= {"source_duration": 12.0, "cut_sentences": [], "kept_sentences": [0, 1, 2, 3], "chapters": [], "reject": []}
+    edl["warnings"] = []
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    plan = {"layout": "single", "fit": "crop", "pre": [], "width": MW, "height": MH, "pip": None, "plugins_skipped": []}
+    write_artifact(ctx.w("picture.json"), "picture", plan)
+    write_artifact(ctx.w("sentences.json"), "sentences", [{"id": i, "t0": a, "t1": b, "text": t} for i, a, b, t in SENTS])
+
+    def out(t: float) -> float:
+        return t - 0.5 if t < 6.0 else t - 6.5 + 5.5
+
+    words = []
+    for _i, a, b, text in SENTS:
+        ws = text.split()
+        d = (b - a) / len(ws)
+        words += [[round(out(a + k * d), 3), round(out(a + (k + 1) * d) - 0.02, 3), w] for k, w in enumerate(ws)]
+    write_artifact(ctx.w("words_out.json"), "words_out", words)
+    faces = [{"t": k / 5, "box": [_face_x(k / 5) / MW, 200 / MH, FACE / MW, FACE / MH], "score": 0.9} for k in range(60)]
+    for s in faces:
+        s |= {"yaw": 0.0, "pitch": 0.0, "frontal": True, "n": 1}
+    rush = {"rush": "take.mp4", "offset": 0.0, "samples": 60, "face_engine": "fake", "face_reason": None, "faces": faces}
+    rush |= {"face_stats": {"found": 1.0, "present": 1.0, "median_box": faces[30]["box"]}, "frontal": {"share": 1.0}}
+    rush |= {"activity": [], "scenes": []}
+    write_artifact(ctx.w("analysis.json"), "analysis", {"fps": 5.0, "width": 960, "rushes": {"main": rush}})
+    sr = 48000
+    rng = np.random.default_rng(1)
+    x = (rng.standard_normal((round(runtime * sr), 2)) * 0.02).astype(np.float32)
+    sf.write(ctx.w("mix.wav"), x, sr, subtype="FLOAT")
+    ctx.stage = "camoverlay"
+    O.register(ctx, "cam-0001", "camera", 1.0, 9.0, (0.72, 0.64, 0.25, 0.3), _png(tmp_path / "cam.png", (230, 20, 20)), 10)
+    ctx.stage = "graphics"
+    O.register(ctx, "g-0001", "graphic", 2.0, 6.0, (0.05, 0.74, 0.4, 0.12), _png(tmp_path / "g.png", (20, 210, 20)), 20)
+    ctx.stage = "shorts"
+    return ctx
+
+
+def _run_shorts(ctx) -> dict:
+    from rushes.artifacts import read_artifact
+    from rushes.pipeline import load_stages
+
+    load_stages()["shorts"].fn(ctx)
+    return read_artifact(ctx.o("shorts.json"), "shorts")
+
+
+def _frames(path: Path, w: int, h: int, fmt: str = "rgb24") -> np.ndarray:
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", fmt, "-"], capture_output=True, check=True
+    ).stdout
+    c = 3 if fmt == "rgb24" else 1
+    return np.frombuffer(raw, np.uint8).reshape(-1, h, w, c)
+
+
+@ffmpeg_only
+def test_reframed_short_from_the_master(tmp_path):
+    from rushes.audio.dsp import integrated_loudness, true_peak_db
+    from rushes.media import count_frames, probe, video_stream
+    from rushes.shorts_layout import safe_box
+
+    ctx = _take_ctx(tmp_path)
+    items = _run_shorts(ctx)
+    assert len(items) == 1
+    it = items[0]
+    assert it["from"] == 0 and it["to"] == 3 and it["fit"] == "reframe"
+    dst = Path(it["file"])
+    vs = video_stream(probe(dst))
+    assert (vs["width"], vs["height"]) == (SW, SH)
+    assert count_frames(dst) == it["frames"] == round(10.5 * 30)  # frame-exact: the whole window, cut included
+    # review ids: the Short and every crop group
+    assert it["id"].startswith("short:") and all(g["id"].startswith("crop:") for g in it["crop"]["groups"])
+    assert it["crop"]["faces"] > 0 and it["crop"]["size"] == [304, 540]
+    # loudness of the delivered file
+    wav = tmp_path / "a.wav"
+    _ff("-i", dst, "-vn", "-c:a", "pcm_f32le", wav)
+    import soundfile as sf
+
+    y, sr = sf.read(wav, dtype="float32")
+    assert abs(integrated_loudness(y, sr) - -14.0) <= 0.5
+    assert true_peak_db(y, sr) <= -1.0 + 0.1  # the AAC encode may move a peak by a hair
+    assert abs(it["audio"]["lufs"] - -14.0) <= 0.5 and it["audio"]["true_peak"] <= -1.0
+    fr = _frames(dst, SW, SH)
+    gray = fr.astype(int).mean(3)
+    sb = safe_box(SW, SH, [{"aspect": "9:16", "safe_bottom_px": 420, "safe_right_px": 120, "safe_top_px": 150}])
+    band_top = it["captions"]["top"]
+    # the face: whole (never cut by the crop's edges) on every frame, above the overlays and captions
+    fy0, fy1 = round(200 * SH / MH), round((200 + FACE) * SH / MH)
+    for k, g in enumerate(gray):
+        face = g[fy0 + 4 : fy1 - 4] > 200
+        cols = np.flatnonzero(face.any(0))
+        assert cols.size, k
+        assert cols[0] > 0 and cols[-1] < SW - 1, (k, cols[0], cols[-1])
+    # camera card (red) and graphic (green) present where they were re-placed, while they show
+    ov = {o["id"]: o for o in it["overlays"]}
+    assert set(ov) == {"cam-0001", "g-0001"}
+    for oid, t, want in (("cam-0001", 4.0, (230, 20, 20)), ("g-0001", 3.5, (20, 210, 20))):
+        x, y, w, h = ov[oid]["px"]
+        f = round(t * 30)
+        patch = fr[f, y + h // 4 : y + 3 * h // 4, x + w // 4 : x + 3 * w // 4].reshape(-1, 3).mean(0)
+        assert np.abs(patch - np.array(want)).max() < 30, (oid, patch)
+        assert x >= sb[0] and y >= sb[1] and x + w <= sb[2] and y + h <= sb[3]
+    # the safe zones hold nothing but the picture (the flat background there)
+    for f in range(0, len(fr), 15):
+        for zone in (fr[f, sb[3] :, :], fr[f, : sb[1], :]):  # top and bottom: only the flat background
+            assert np.abs(zone.astype(int) - BG).max() <= 12, f
+        right = fr[f, :, sb[2] :].astype(int)  # the face may pass under the buttons; no overlay colour may
+        assert (right.max(2) - right.min(2)).max() <= 40, f
+    # captions were burned: bright text in the caption band on a frame with words
+    assert (gray[round(1.0 * 30), band_top : sb[3]] > 200).sum() > 50
+    # and never inside the right-hand zone
+    assert (gray[:, band_top : sb[3], sb[2] :] > 200).sum() == 0
+
+
+@ffmpeg_only
+def test_blur_fit_still_renders(tmp_path):
+    from rushes.media import count_frames, probe, video_stream
+
+    ctx = _take_ctx(tmp_path, fit="blur")
+    it = _run_shorts(ctx)[0]
+    dst = Path(it["file"])
+    vs = video_stream(probe(dst))
+    assert (vs["width"], vs["height"]) == (SW, SH) and it["fit"] == "blur"
+    assert count_frames(dst) == it["frames"]
+    assert abs(it["audio"]["lufs"] - -14.0) <= 0.5
+    assert json.loads(json.dumps(it))["id"].startswith("short:")
+
+
+# ---- review: every Short and crop hold has a stable id, listed in the review pack ---------------------------------------
+
+
+@ffmpeg_only
+def test_short_and_crop_ids_are_stable_and_in_the_review_pack(tmp_path):
+    from rushes.review_pack import build
+
+    ctx = _take_ctx(tmp_path)
+    a = _run_shorts(ctx)[0]
+    b = _run_shorts(ctx)[0]  # a re-run names the same decisions
+    assert a["id"] == b["id"] and [g["id"] for g in a["crop"]["groups"]] == [g["id"] for g in b["crop"]["groups"]]
+    assert len({g["id"] for g in a["crop"]["groups"]}) == len(a["crop"]["groups"])
+    pk = build(ctx.outdir)
+    assert [e["id"] for e in pk["shorts"]] == [a["id"]]
+    e = pk["shorts"][0]
+    assert e["fit"] == "reframe" and [g["id"] for g in e["crop"]] == [g["id"] for g in a["crop"]["groups"]]
+    assert "out/shorts.json" in pk["inputs"]
+    md = Path(pk["summary"]).read_text()
+    assert a["id"] in md and a["crop"]["groups"][0]["id"] in md
+
+
+def test_short_id_anchors_on_take_time_not_output_time():
+    from rushes.stages.shorts import _ids
+
+    sents = {0: {"id": 0, "t0": 12.5, "t1": 14.0, "text": "x"}}
+    w1 = {"from": 0, "to": 3, "t0": 4.0, "t1": 30.0}
+    w2 = dict(w1, t0=9.0, t1=35.0)  # the same sentences later in the output (an earlier cut changed)
+    assert _ids(w1, sents, None, "reframe")["id"] == _ids(w2, sents, None, "reframe")["id"]

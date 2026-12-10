@@ -204,9 +204,12 @@ def _color(hexs: str, alpha: int = 0) -> pysubs2.Color:
     return pysubs2.Color(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
 
 
-def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int, placed: list[dict] | None = None) -> pysubs2.SSAFile:
+def build_subs(
+    chunks: list[list[list]], ctx_cfg: dict, W: int, H: int, placed: list[dict] | None = None, cx: int | None = None
+) -> pysubs2.SSAFile:
     """ASS for the chunks. ``placed`` (one dict per chunk from ``captions_place.place_cues``) gives each cue its own
-    baseline and style (``halo`` = wide soft dark glow); without it every cue sits at ``captions.position``."""
+    baseline and style (``halo`` = wide soft dark glow); without it every cue sits at ``captions.position``. ``cx``
+    centres the block elsewhere than the middle (a Short keeps it clear of the right-hand platform buttons)."""
     C, B = ctx_cfg["captions"], ctx_cfg["brand"]
     subs = pysubs2.SSAFile()
     subs.info.update({"PlayResX": str(W), "PlayResY": str(H), "WrapStyle": "2", "ScaledBorderAndShadow": "yes"})
@@ -237,7 +240,7 @@ def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int, placed: 
         p = placed[ci] if placed else None
         y = int(H * (p["baseline"] if p else C["position"]))
         glow = bool(p) and p.get("style") == "halo"
-        return f"{{\\an2\\pos({W // 2},{y}){blur if glow else ''}}}", "CapHalo" if glow else "Cap"
+        return f"{{\\an2\\pos({W // 2 if cx is None else cx},{y}){blur if glow else ''}}}", "CapHalo" if glow else "Cap"
 
     accent = (B.get("accent_color") or "#FFFFFF").lstrip("#")
     acc_ass = f"&H00{accent[4:6]}{accent[2:4]}{accent[0:2]}&"

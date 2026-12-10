@@ -53,6 +53,10 @@ class WindowSources:
     colour: Colour | None = None  # decided once per render; None: untagged default for the output height
     redact: dict[str, dict] = field(default_factory=dict)  # id -> blur box (redact.as_windows), box in source coordinates
     src_size: tuple[int, int] | None = None  # source frame size the redaction boxes are normalised to
+    # a derived picture (a Short): the fit makes the base ``base_size`` (default width x height), then ``post`` (filters
+    # on the assembled base, frames stamped in output time) makes it width x height before overlays and captions
+    base_size: tuple[int, int] | None = None
+    post: list[str] = field(default_factory=list)
 
     @property
     def col(self) -> Colour:
@@ -148,8 +152,12 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         for k, oid in enumerate(blurs):
             head += redact_mod.blur_filters(last, f"rb{k}", S.redact[oid]["box"], *S.src_size, f"rd{k}")
             last = f"rb{k}"
-    base_chain = ";".join([*head, f"[{last}]null{pre}[pre]"]) + ";" + fit_chain(S.fit, W, H).replace("[in]", "[pre]")
+    BW, BH = S.base_size or (W, H)
+    base_chain = ";".join([*head, f"[{last}]null{pre}[pre]"]) + ";" + fit_chain(S.fit, BW, BH).replace("[in]", "[pre]")
     cur = picture("base", base_chain)
+    if S.post:
+        g.append(f"[{cur}]" + ",".join(S.post) + "[post]")
+        cur = "post"
     if S.cam and S.pip:
         pp = S.pip
         cw = int(W * pp["size"]) // 2 * 2
