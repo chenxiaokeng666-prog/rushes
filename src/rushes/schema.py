@@ -715,7 +715,7 @@ SPEC: dict[str, dict[str, tuple]] = {
             B,
             "Conservative stutter cleanup: only for resolved English (configured English, or the detected language "
             "when transcribe.language is auto), collapse an immediate case-insensitive repeat of a, an, the, and, "
-            "but, or, I, we, you, he, she, they, my, our or your (never prepositions, so or it, which can "
+            "but, or, I, we, he, she, they, our or your (never prepositions, so, it, you or my, which can "
             "legitimately double: sign in in Chrome). Both tokens "
             "must be punctuation-free, in the same cue and sentence, no more than 0.3 s apart, with no edit cut "
             "between them. Every other word is kept. Caption text overrides stay verbatim.",

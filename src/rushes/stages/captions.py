@@ -95,8 +95,9 @@ class Reading:
 
 MERGE_GAP = 1.2  # never merge two cues across a pause longer than this (s)
 CLEAN_REPEAT_MAX_GAP = 0.3
-# never prepositions, so or it: they can double legitimately ("sign in in Chrome")
-CLEAN_REPEAT_WORDS = frozenset("a an the and but or i we you he she they my our your".split())
+# never prepositions, so, it, you or my: they can double legitimately
+# ("sign in in Chrome", "what makes you you", "my my, look at that")
+CLEAN_REPEAT_WORDS = frozenset("a an the and but or i we he she they our your".split())
 _SENTENCE_END = re.compile(r"""[.?!]["'\N{RIGHT SINGLE QUOTATION MARK}\N{RIGHT DOUBLE QUOTATION MARK}»›)\]}>」』】〕〉》]*$""")
 # Output word times are stored to the microsecond, so a piece shifted by a frame moves its words' differences by up to
 # 2 us. Every grouping decision in seconds compares with this tolerance, always in the same direction, so a time that

@@ -116,6 +116,8 @@ def test_clean_verbatim_keeps_filler_and_repeat_around_sentence_punctuation(midd
         ("Leave it on on Monday.".split(), "en"),
         ("What is that for for this test?".split(), "en"),
         ("It is so so good.".split(), "en"),
+        ("What makes you you is your integrity.".split(), "en"),
+        ("Oh my my look at that.".split(), "en"),
     ],
 )
 def test_clean_verbatim_keeps_review_round_5_and_6_words(texts, lang):
