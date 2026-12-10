@@ -109,6 +109,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "layout.min_s",
         "layout.max_s",
         "layout.target_gap_s",
+        "layout.spread",
         "layout.max_screen_s",
         "layout.min_screen_s",
         "layout.first_beat_s",

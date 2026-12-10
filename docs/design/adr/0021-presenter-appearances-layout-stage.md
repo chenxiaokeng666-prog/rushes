@@ -19,9 +19,10 @@ know which layout is on screen when.
   plan chapters, `work/salience.json` when present, the analyze screen activity and the camera face track, and writes
   `work/layout.json` (`rushes.layout/1`): a back-to-back timeline of `face` / `screen` segments plus one record per
   appearance (id, reason, cues).
-- The choice is a dynamic programme over sentence boundaries and the face time used so far, so it finds the best
-  plan inside `layout.share +/- share_band` whenever a whole-sentence plan lies there (a Lagrangian price per face
-  second, bisected, was tried first: it skipped legal in-band plans when the share jumped); min / max appearance length, a minimum screen gap and a soft maximum screen
+- The choice is a dynamic programme over sentence boundaries and the face time used so far, picked in order: the
+  least screen over `max_screen_s`, then inside `layout.share +/- share_band`, then the cue value. So it lands in the
+  band whenever a whole-sentence plan does (a Lagrangian price per face second, bisected, was tried first: it skipped
+  legal in-band plans when the share jumped; a finite out-of-band penalty let strong cues win over the band); min / max appearance length, a minimum screen gap and a soft maximum screen
   stretch are constraints. Documented tie-breaks make it reproducible. No model is needed; a model's salience only
   enters through `salience.json` (ADR 0002).
 - Face spans are the camera rush rendered full frame and registered as base-layer overlays, the inverse of a B-roll;

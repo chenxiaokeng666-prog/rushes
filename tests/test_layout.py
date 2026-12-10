@@ -278,3 +278,70 @@ def test_no_beat_says_why():
     assert any("no face beat" in w["what"] and "no kept sentence" in w["what"] for w in res.warnings), res.warnings
     res = L.solve(words, sentences, pieces, [], runtime, FPS, {"share": 0.0})
     assert not any(w["what"].startswith(("no face beat (", "no face beat:")) for w in res.warnings)
+
+
+def test_in_band_before_strong_cues():
+    """The band comes first: a strong 18 s opener that alone overshoots 10 % +/- 3 % loses to a legal in-band plan."""
+    sents = [("Welcome to the show, I think this matters.", 18.0), *filler(20, 5.35)]
+    words, sentences, pieces, runtime = take(sents)
+    cfg = {"share": 0.10, "first_beat_s": 0.0, "max_s": 20.0, "close_beat": False, "max_screen_s": 600.0}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    assert abs(res.share - 0.10) <= 0.03 + 1e-9, res.share
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    durs=st.lists(st.floats(min_value=4.0, max_value=9.0), min_size=6, max_size=9),
+    share=st.sampled_from([0.2, 0.33, 0.5]),
+    buckets=st.sampled_from([50, 200, 400]),
+)
+def test_long_takes_in_band_with_coarse_buckets(durs, share, buckets):
+    """Takes longer than the bucket count (face time rounded into buckets): still in band whenever a plan is."""
+    old = L.BUCKETS
+    L.BUCKETS = buckets
+    try:
+        words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+        cfg = {**TUTORIAL, "share": share}
+        res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    finally:
+        L.BUCKETS = old
+    c = L.config(cfg)
+    total = round(runtime * FPS)
+    assert total > buckets
+    g = -(-total // buckets)
+    err = len(durs) * g / 2 / total  # each beat's frames round to a bucket of g frames
+    band = [s for s in legal_shares(res.units, FPS, c, total) if abs(s - share) <= c["share_band"] - err]
+    if band:
+        assert abs(res.share - share) <= c["share_band"] + 1e-9, (res.share, sorted(band))
+
+
+def test_exact_face_frames_up_to_buckets():
+    """Up to BUCKETS frames the face time is exact: a long take (2 min, 3600 frames) is solved frame for frame."""
+    durs = [7.3, 11.9, 8.1, 13.7, 9.2, 12.4, 10.6, 14.1, 8.8, 9.9, 11.2]
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+    total = round(runtime * FPS)
+    assert 1500 < total <= L.BUCKETS
+    for share in (0.2, 0.33, 0.45):
+        res = L.solve(words, sentences, pieces, [], runtime, FPS, {**TUTORIAL, "share": share})
+        c = L.config({**TUTORIAL, "share": share})
+        band = [s for s in legal_shares(res.units, FPS, c, total) if abs(s - share) <= c["share_band"] + 1e-9]
+        if band:
+            assert abs(res.share - share) <= c["share_band"] + 1e-9, (share, res.share, sorted(band)[:3])
+
+
+@settings(max_examples=25, deadline=None)
+@given(n=st.integers(min_value=30, max_value=60), seed=st.integers(min_value=0, max_value=10_000))
+def test_a_third_spreads_over_the_runtime(n, seed):
+    """share 0.33 on a long take: no gap between beats over max_screen_s, and beats in the middle, not only the ends."""
+    import random
+
+    rnd = random.Random(seed)
+    words, sentences, pieces, runtime = take([("a word goes there now.", rnd.uniform(2.5, 7.0)) for _ in range(n)])
+    cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 12.0, "max_screen_s": 40.0}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    face = [(a["out0"], a["out1"]) for a in res.appearances]
+    gaps = [b0 - a1 for (_, a1), (b0, _) in zip(face, face[1:])]
+    assert all(g <= 40.0 + 1e-6 for g in gaps), gaps
+    mid = [a for a in face if runtime / 3 <= (a[0] + a[1]) / 2 <= 2 * runtime / 3]
+    assert len(mid) >= 1, face
+    assert max(gaps) <= 3 * min(gaps) + 12.0, gaps  # roughly even, not piled at the ends

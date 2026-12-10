@@ -55,12 +55,14 @@ All of it is `rushes.layout.solve`: pure, deterministic, no model.
 4. **Solve.** A dynamic programme over the boundaries, and over the face time used so far, picks alternating face
    and screen segments. A face segment lasts `min_s` to `max_s`; a screen segment between two beats lasts at least
    `min_screen_s`. It maximises the face units' `value x seconds`, minus a large cost per second of screen over
-   `max_screen_s`, minus `(gap / target_gap_s)^2` for each gap between two beats (beats spread out) and
-   `2 x (beat / max_s)^2` for each beat (beats stay short). Every reachable face total is kept, so the pick is exact:
-   the best plan inside `share +/- share_band`, with a small pull towards `share` itself; outside the band only when
-   no whole-sentence plan fits it (or keeping in it would leave a screen stretch over `max_screen_s`). With
-   `close_beat`, the best allowed unit of the last `outro_share` is pinned first, so the close always has a beat.
-   Ties: the smaller face total, then fewer switches, then the earlier start.
+   `max_screen_s`, minus `spread x (gap / target_gap_s)^2` for each gap between two beats (beats spread evenly over
+   the video) and `2 x (beat / max_s)^2` for each beat (beats stay short). Every reachable face total is kept and the
+   pick is in order: the least screen over `max_screen_s`, then a share inside `share +/- share_band`, then the best
+   value with a small pull towards `share`. So the result leaves the band only when no whole-sentence plan fits it
+   (or one would need a longer screen stretch), however strong the cues elsewhere. Face time is exact up to 4000
+   frames; on longer videos it is counted in buckets of a few frames and every pick is checked on its exact frames.
+   With `close_beat`, the best allowed unit of the last `outro_share` is pinned first, so the close always has a
+   beat. Ties: the smaller face total, then fewer switches, then the earlier start.
 5. **Reasons.** Each beat's reason is its strongest cue ("face for the hook", "face for an opinion: 'I think ...'",
    "face to close the section before 'Setup'", "face for the close"), else the screen stretch it breaks ("face after
    64 s of screen"), else "face to keep the presenter in view (layout.share)".
@@ -73,7 +75,7 @@ The `base` defaults are a measured reference explainer's pattern: 11 % of the ru
 +/- 3 points), beats of 3 to 7.5 s (median about 5.4 s), a typical gap of 30 s and never more than 67 s, no two beats
 within 6 s, no beat before 45 s (the hook stays on the screen), one beat in the last 10 %, 0.25 s dissolves, chest-up
 framing (the face about 28 % of the frame height). A creator's own channel usually wants more of the creator:
-`screen-tutorial` sets `share = 0.33`, `first_beat_s = 0` (the presenter is the hook), `max_s = 20` and the morph.
+`screen-tutorial` sets `share = 0.33`, `first_beat_s = 0` (the presenter is the hook), `max_s = 20`, `target_gap_s = 20`, `max_screen_s = 40` (a third on the face, spread over the whole video) and the morph.
 
 ## Rendering
 

@@ -263,6 +263,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `min_s` | number | 0.5..60 | layout: shortest face beat (seconds; whole sentences). |
 | `max_s` | number | 1..300 | layout: longest face beat (seconds; a longer sentence stays on the screen). |
 | `target_gap_s` | number | 1..600 | layout: typical screen stretch between two beats; longer stretches cost more (squared). |
+| `spread` | number | 0..100 | layout: how strongly beats spread evenly: the cost of a screen stretch of target_gap_s (it grows with the square); 0 lets cues alone place them. |
 | `max_screen_s` | number | 5..3600 | layout: never longer than this without the face, wherever a sentence allows it. |
 | `min_screen_s` | number | 0..120 | layout: no two beats closer than this (seconds of screen between them). |
 | `first_beat_s` | number | 0.. | layout: no face beat before this output time (the hook stays on the screen); 0 lets the face open the video. |

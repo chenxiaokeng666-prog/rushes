@@ -208,6 +208,7 @@ share_band = 0.03
 min_s = 3.0
 max_s = 7.5
 target_gap_s = 30.0
+spread = 1.0
 max_screen_s = 67.0
 min_screen_s = 6.0
 first_beat_s = 45.0

@@ -1,7 +1,7 @@
 # screen-tutorial: a screen recording with narration, optionally with a camera in the corner.
 description = "Screen recording with voice-over, optional webcam picture-in-picture"
 extends = "base"
-changelog = ["0.1: initial built-in profile", "0.2: camera overlay and the graphics lower third on", "0.3: cut.fillers and cut.false_starts = remove (word-level trims)", "0.3: presenter appearances (layout) on: a third of the runtime on the face, opening with it"]
+changelog = ["0.1: initial built-in profile", "0.2: camera overlay and the graphics lower third on", "0.3: cut.fillers and cut.false_starts = remove (word-level trims)", "0.3: presenter appearances (layout) on: a third of the runtime on the face, opening with it, beats about every 20 s (never over 40 s of screen)"]
 
 [ingest]
 cam = "*cam*"
@@ -25,7 +25,9 @@ enabled = true             # the camera in the calmer bottom corner (replaces th
 enabled = true             # presenter appearances: the camera full frame at the hook, opinions, sections and the close
 share = 0.33               # a creator's own channel: about a third on the face (the reference explainer: 0.11)
 first_beat_s = 0.0         # the presenter is the hook: the face may open the video
-max_s = 20.0               # longer beats than the reference's 7.5 s, so a third of the runtime fits at ~30 s gaps
+max_s = 20.0               # longer beats than the reference's 7.5 s, so a third of the runtime fits
+target_gap_s = 20.0        # a third on the face: beats about every 20 s of screen, spread over the whole video
+max_screen_s = 40.0        # never over 40 s without the face (the reference explainer: 67 s at 11 %)
 transition = "morph"       # the camera card grows into the full frame (camoverlay renders it)
 transition_s = 0.4
 

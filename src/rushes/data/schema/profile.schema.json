@@ -1167,6 +1167,12 @@
      "minimum": 1,
      "maximum": 600
     },
+    "spread": {
+     "type": "number",
+     "description": "layout: how strongly beats spread evenly: the cost of a screen stretch of target_gap_s (it grows with the square); 0 lets cues alone place them.",
+     "minimum": 0,
+     "maximum": 100
+    },
     "max_screen_s": {
      "type": "number",
      "description": "layout: never longer than this without the face, wherever a sentence allows it.",

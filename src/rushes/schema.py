@@ -663,6 +663,11 @@ SPEC: dict[str, dict[str, tuple]] = {
             "layout: typical screen stretch between two beats; longer stretches cost more (squared).",
             {"minimum": 1, "maximum": 600},
         ),
+        "spread": (
+            F,
+            "layout: how strongly beats spread evenly: the cost of a screen stretch of target_gap_s (it grows with the square); 0 lets cues alone place them.",
+            {"minimum": 0, "maximum": 100},
+        ),
         "max_screen_s": (
             F,
             "layout: never longer than this without the face, wherever a sentence allows it.",
