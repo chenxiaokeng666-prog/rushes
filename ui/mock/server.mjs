@@ -12,6 +12,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { statusProfile } from './status-profile.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -342,25 +343,8 @@ function takeOk(res, take, profile = 'talking-head') {
 }
 const prof = (url) => url.searchParams.get('profile') ?? 'talking-head';
 
-function statusProfile(take, url) {
-  const requested = url.searchParams.get('profile');
-  if (requested) return requested;
-  const live = [...runs.values()]
-    .filter((x) => x.take === take && ['running', 'paused'].includes(x.state))
-    .sort((a, b) => b.started - a.started)[0];
-  if (live) return live.profile;
-  const rr = path.join(ROOT, take, '_rushes');
-  if (!exists(rr)) return 'talking-head';
-  const candidates = fs
-    .readdirSync(rr, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && SAFE.test(entry.name) && !entry.name.includes('.'))
-    .map((entry) => [fs.statSync(path.join(rr, entry.name)).mtimeMs, entry.name]);
-  candidates.sort((a, b) => b[0] - a[0] || String(b[1]).localeCompare(String(a[1])));
-  return candidates[0]?.[1] ?? 'talking-head';
-}
-
 route('GET', '/api/takes/{take}/status', (req, res, p, url) => {
-  const profile = statusProfile(p.take, url);
+  const profile = statusProfile(ROOT, runs, p.take, url);
   if (!takeOk(res, p.take, profile)) return;
   const f = path.join(runDir(p.take, profile), 'state.json');
   return exists(f) ? send(res, 200, env('status', schedStatus(readJson(f)))) : fail(res, 404, 'status', 'usage', 'no run yet', `rushes run ${p.take}`);

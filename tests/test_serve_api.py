@@ -79,7 +79,8 @@ def test_token_by_header_query_and_cookie(root):
     assert c.get("/api/takes").status_code == 200  # the cookie now carries it
 
 
-def test_live_server_reloads_rotated_token(root, tmp_path, monkeypatch):
+@pytest.mark.parametrize("rotate_before_guard", [False, True])
+def test_live_server_reloads_rotated_token(root, tmp_path, monkeypatch, rotate_before_guard):
     from rushes.serve import main as serve_main
     from rushes.serve.app import Guard
 
@@ -87,6 +88,7 @@ def test_live_server_reloads_rotated_token(root, tmp_path, monkeypatch):
     old = serve_main.server_token(root)
     path = serve_main.token_path(root)
     cfg = Config(root=root, token=old, token_file=path, hosts=allowed_hosts("127.0.0.1", PORT), port=PORT)
+    new = serve_main.server_token(root, new=True) if rotate_before_guard else None
 
     async def app(_scope, _receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -113,9 +115,9 @@ def test_live_server_reloads_rotated_token(root, tmp_path, monkeypatch):
         await guard(scope, receive, send)
         return next(message["status"] for message in sent if message["type"] == "http.response.start")
 
-    assert asyncio.run(request(old)) == 200
-
-    new = serve_main.server_token(root, new=True)
+    if new is None:
+        assert asyncio.run(request(old)) == 200
+        new = serve_main.server_token(root, new=True)
 
     assert asyncio.run(request(old)) == 401
     assert asyncio.run(request(new)) == 200

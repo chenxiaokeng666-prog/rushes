@@ -106,7 +106,7 @@ class TokenReader:
     def __init__(self, value: str, path: Path | None):
         self._value = value
         self._path = path
-        self._stamp = self._stat()
+        self._stamp: tuple[int, int, int] | None | object = object() if path is not None else None
 
     def _stat(self) -> tuple[int, int, int] | None:
         if self._path is None:
