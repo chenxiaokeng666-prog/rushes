@@ -192,6 +192,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "render.width",
         "render.height",
         "render.fps",
+        "render.bumper_transition_s",
         "render.export_timeline",
         "render.mezzanine",
         "render.keep_mezzanine",

@@ -18,6 +18,50 @@ from .conftest import SAMPLE_ARGS, has_ffmpeg
 QA_KEYS = {"qa.matte_stability": 0.01, "qa.matte_min_area": 0.02, "qa.overlay_margin": 0.02, "qa.min_vmaf": 90.0}
 
 
+def test_blank_frame_and_soft_insert_edge_detectors_use_pixels_not_render_metadata():
+    from rushes.stages.qa import flat_frame_indices, soft_edge_metric
+
+    rng = np.random.default_rng(4)
+    textured = rng.integers(0, 255, (20, 18, 32), dtype=np.uint8)
+    textured[7] = 18
+    assert flat_frame_indices(textured) == [7]
+    hard = np.zeros((20, 18, 32), np.uint8)
+    hard[10:] = 220
+    assert soft_edge_metric(hard, 10, 5)["hard"] is True
+    soft = np.zeros_like(hard)
+    for i in range(5, 15):
+        soft[i] = round((i - 5) / 9 * 220)
+    soft[15:] = 220
+    assert soft_edge_metric(soft, 10, 5)["hard"] is False
+
+
+def test_emphasis_hold_gate_checks_ocr_and_contrast(ctx_factory, monkeypatch):
+    from PIL import Image, ImageDraw
+
+    from rushes.stages import qa
+
+    ctx = ctx_factory(**{"qa.caption_min_contrast": 4.5})
+    image = Image.new("RGB", (640, 360), "#777777")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((190, 250, 450, 330), fill="#101010")
+    draw.rectangle((230, 270, 410, 310), fill="white")  # synthetic high-contrast glyph region
+    monkeypatch.setattr(qa, "_screen_sample", lambda *_a, **_k: image)
+    monkeypatch.setattr(qa, "caption_ocr_text", lambda _im: ("24/7", "rapidocr"))
+    r = qa.QARun(ctx=ctx, Q={"caption_min_contrast": 4.5}, master=Path("master.mp4"), probe={})
+    r._arts["work/edl.json"] = {"fps": 30.0, "runtime": 2.0}
+    r._arts["out/master.json"] = {"intro_frames": 0}
+    captions = {
+        "mode": "emphasis",
+        "cues": [{"t0": 0.2, "t1": 1.4, "text": "24/7"}],
+        "placement": {"cues": [{"box": [190 / 640, 250 / 360, 260 / 640, 80 / 360]}]},
+    }
+    qa.captions_render_gate(r, captions)
+    assert r.gates["captions_render"] is True
+    monkeypatch.setattr(qa, "caption_ocr_text", lambda _im: ("247 junk", "rapidocr"))
+    qa.captions_render_gate(r, captions)
+    assert r.gates["captions_render"] is False
+
+
 # ------------------------------------------------------------------------------------------------ picture layer
 
 

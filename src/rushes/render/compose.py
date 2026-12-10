@@ -394,6 +394,70 @@ def concat_windows(parts: list[tuple[Path, int]], fps: float, dst: Path) -> None
     tmp.replace(dst)
 
 
+def soften_part_join(
+    a: Path,
+    na: int,
+    b: Path,
+    nb: int,
+    mix: int,
+    fps: float,
+    enc: EncoderChoice,
+    col: Colour,
+    dst_a: Path,
+    dst_b: Path,
+) -> int:
+    """Crossfade a butt join in place: each side keeps its frame count, and ``2 * mix`` frames share the dissolve."""
+    mix = max(1, min(int(mix), na, nb))
+    den = 2 * mix + 1
+    graphs = (
+        (
+            f"[0:v]split=2[h][t];[h]trim=end_frame={na - mix},setpts=PTS-STARTPTS[head];"
+            f"[t]trim=start_frame={na - mix},setpts=PTS-STARTPTS[at];"
+            f"[1:v]trim=end_frame={mix},setpts=PTS-STARTPTS[bh];"
+            f"[at][bh]blend=all_expr='A*({2 * mix}-N)/{den}+B*(N+1)/{den}'[m];"
+            f"[head][m]concat=n=2:v=1:a=0[v]"
+            if na > mix
+            else f"[1:v]trim=end_frame={mix},setpts=PTS-STARTPTS[bh];[0:v][bh]blend=all_expr='A*({2 * mix}-N)/{den}+B*(N+1)/{den}'[v]"
+        ),
+        (
+            f"[0:v]trim=start_frame={na - mix},setpts=PTS-STARTPTS[at];"
+            f"[1:v]split=2[h][t];[h]trim=end_frame={mix},setpts=PTS-STARTPTS[bh];"
+            f"[t]trim=start_frame={mix},setpts=PTS-STARTPTS[tail];"
+            f"[at][bh]blend=all_expr='A*({mix}-N)/{den}+B*({mix + 1}+N)/{den}'[m];"
+            f"[m][tail]concat=n=2:v=1:a=0[v]"
+            if nb > mix
+            else f"[0:v]trim=start_frame={na - mix},setpts=PTS-STARTPTS[at];[at][1:v]blend=all_expr='A*({mix}-N)/{den}+B*({mix + 1}+N)/{den}'[v]"
+        ),
+    )
+    rate = fps_rational(fps)
+    for graph, dst, frames in zip(graphs, (dst_a, dst_b), (na, nb), strict=True):
+        graph = graph.rsplit("[v]", 1)[0] + "[joined];[joined]" + cfr_filter(fps)
+        graph += f",tpad=stop_mode=clone:stop=2,trim=end_frame={frames},setpts=N/({rate.numerator}/{rate.denominator})/TB[v]"
+        tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
+        cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(a), "-i", str(b), "-filter_complex", graph, "-map", "[v]"]
+        cmd += [
+            "-an",
+            "-frames:v",
+            str(frames),
+            *enc.cargs,
+            *col.args(),
+            "-pix_fmt",
+            enc.pix_fmt or "yuv420p",
+            "-r",
+            f"{rate.numerator}/{rate.denominator}",
+            str(tmp),
+        ]
+        res = ff.ffmpeg(cmd)
+        if res.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            raise StageFailed(f"softening insert join {a.name}/{b.name} failed:\n{res.stderr[-1500:]}")
+        if count_frames(tmp) != frames:
+            tmp.unlink(missing_ok=True)
+            raise StageFailed(f"softening insert join changed {dst.name}'s frame count", kind="gate_failed")
+        tmp.replace(dst)
+    return mix
+
+
 def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: Path) -> int:
     """An intro/outro clip as a lossless part like the windows: plan size (fit inside, padded), exact rate, the master's
     colour and pixel format. A YUV clip is converted from its own matrix (its tags, or the HD/SD convention when
@@ -407,14 +471,15 @@ def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: P
         own = output_colour(vs)  # tagged, or BT.709 for HD / BT.601 for SD when untagged (as the master decides)
         conv = f"in_color_matrix={own.matrix}:in_range={'pc' if own.src_range == 'pc' else 'tv'}:{conv}"
     vf = (
-        f"{cfr_filter(S.fps)},scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos:{conv},"
+        f"{cfr_filter(S.fps)},trim=end_frame={planned},setpts=N/({S.rate})/TB,"
+        f"scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos:{conv},"
         f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,{S.col.setparams()},"
         f"format={enc.pix_fmt or S.pix_fmt}"
     )
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
     dst.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0:v:0", "-vf", vf, "-an", *enc.cargs, *S.col.args()]
-    cmd += ["-pix_fmt", enc.pix_fmt or S.pix_fmt, "-fps_mode", "passthrough", str(tmp)]
+    cmd += ["-pix_fmt", enc.pix_fmt or S.pix_fmt, "-fps_mode", "passthrough", "-frames:v", str(planned), str(tmp)]
     r = ff.ffmpeg(cmd)
     if r.returncode != 0:
         tmp.unlink(missing_ok=True)

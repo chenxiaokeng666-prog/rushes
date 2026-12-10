@@ -138,6 +138,7 @@
  "plan.chapter_min_gap",
  "plan.chapters",
  "plan.min_chapters",
+ "render.bumper_transition_s",
  "render.export_timeline",
  "render.fps",
  "render.height",

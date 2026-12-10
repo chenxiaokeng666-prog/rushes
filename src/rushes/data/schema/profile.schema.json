@@ -1993,6 +1993,12 @@
      "type": "string",
      "description": "Path to an outro clip joined after the edit (empty = none)."
     },
+    "bumper_transition_s": {
+     "type": "number",
+     "description": "Picture dissolve and presenter-tail overlap at intro/outro sting edges (s); 0 explicitly asks for hard cuts.",
+     "minimum": 0,
+     "maximum": 1
+    },
     "export_timeline": {
      "type": "boolean",
      "description": "Also write an editable timeline (OpenTimelineIO .otio when installed, else an EDL) next to the master."
@@ -2059,6 +2065,12 @@
      "description": "edges_clean gate and cut planner: minimum seconds before the first word; the planner pads when the source has less room.",
      "minimum": 0,
      "maximum": 5
+    },
+    "caption_min_contrast": {
+     "type": "number",
+     "description": "captions_render gate: minimum measured contrast of an emphasis card's glyphs against its backing plate.",
+     "minimum": 1,
+     "maximum": 21
     },
     "contact_sheet": {
      "type": "boolean",
