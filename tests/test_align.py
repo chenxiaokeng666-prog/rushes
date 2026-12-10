@@ -327,7 +327,9 @@ def test_property_alignment_keeps_order(take):
         np.zeros(int(16000 * dur), dtype=np.float32), asr, noisy_emitter(planted_words, T, rng, noise, steps)
     )
     assert [w["w"] for w in out] == [w["w"] for w in asr]
-    assert all(x["t0"] <= y["t0"] + 1e-9 and x["t1"] <= y["t0"] + 1e-9 for x, y in zip(out, out[1:]))
+    # an unheard candidate keeps the recogniser's own interval (it protects the cut), so it may overlap its neighbours
+    heard = [w for w in out if not w.get("unheard")]
+    assert all(x["t0"] <= y["t0"] + 1e-9 and x["t1"] <= y["t0"] + 1e-9 for x, y in zip(heard, heard[1:]))
     placed = [w for w in out if w["aligned"]]
     assert all(x["t1"] <= y["t0"] + 1e-9 for x, y in zip(placed, placed[1:]))
     assert all(w["t1"] > w["t0"] for w in out if align.tokens_of(w["w"]))
@@ -463,7 +465,7 @@ def test_transcribe_keeps_unheard_candidates_in_the_cut_stream(ctx_factory, monk
     ctx.w("voice.wav").write_bytes(b"")
     asr = [("and", 0.2), ("it", 0.4), ("But", 0.6), ("it", 0.7), ("turns", 0.8), ("out.", 1.1)]
     monkeypatch.setattr(tr, "run", lambda *a, **k: None)
-    monkeypatch.setattr(tr, "asr_plan", lambda *a, **k: ("ctc", None))
+    monkeypatch.setattr(tr, "align_mode", lambda *a, **k: ("ctc", "ok"))
     monkeypatch.setattr(tr, "faster_whisper", lambda *a, **k: [{"w": w, "t0": t, "t1": t + 0.1} for w, t in asr])
 
     def fake_align(_ctx, _wav, words):
