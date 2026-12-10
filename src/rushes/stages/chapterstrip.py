@@ -139,6 +139,8 @@ def _inputs(ctx: Ctx) -> list[Path]:
     reads=["chapters", "render.width", "render.height"],
     inputs=_inputs,
     outputs=["work/overlays/chapterstrip.json"],
+    needs=["work/edl.json", *(f"work/overlays/{o}.json" for o in sorted(_PRIOR_OVERLAY_OWNERS))],
+    writes=[f"work/{DIR}/**", "work/overlays/chapterstrip.json"],
 )
 def chapterstrip(ctx: Ctx) -> None:
     """Draw the current chapter as a quiet corner label and register it for captions and the render."""

@@ -390,7 +390,7 @@ def _record(ctx: Ctx, doc: dict) -> None:
     tool="ffmpeg",
     needs=[
         *(f"work/{n}.json" for n in ("edl", "words", "sentences", "analysis", "ingest", "plan", "moves")),
-        "work/overlays/*.json",
+        *(f"work/overlays/{o}.json" for o in sorted(_PRIOR_OVERLAY_OWNERS)),  # only the earlier owners (not chapterstrip)
     ],
     writes=["work/graphics/**", "work/overlays/graphics.json"],
 )
