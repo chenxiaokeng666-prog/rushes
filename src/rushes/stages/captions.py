@@ -753,7 +753,7 @@ def _probe(ctx: Ctx, cues: list[dict], pieces: list):  # noqa: ANN202
     inputs=_inputs,
     outputs=["work/words_out.json", "work/captions.ass"],
     needs=[
-        *("work/edl.json", "work/words.json", "work/ingest.json", "work/analysis.json", "work/moves.json"),
+        *("work/edl.json", "work/words.json", "work/ingest.json", "work/analysis.json", "work/moves.json", "work/broll.json"),
         "work/overlays/*.json",
     ],
     writes=["work/captions.json", "work/edits_captions.json", "out/captions.srt", "out/captions.vtt"],
