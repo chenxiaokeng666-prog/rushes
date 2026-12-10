@@ -345,3 +345,30 @@ def test_scrubbed_env_keeps_windows_startup_variables(monkeypatch):
     assert "AWS_SECRET_ACCESS_KEY" not in env and "RUSHES_ENGINE_OTHER_HOME" not in env
     monkeypatch.setattr(sa.os, "name", "posix")
     assert "SYSTEMROOT" not in sa.scrubbed_env()
+
+
+def test_plugins_start_without_a_preexec_fn(monkeypatch):
+    """Review (ADR 0020): stages start plugins from worker threads; a preexec_fn runs Python between fork and exec,
+    which can deadlock in a threaded process. The death signal is armed by an exec launcher instead."""
+    import subprocess
+
+    from rushes.engines import subprocess_adapter as sa
+
+    seen = []
+    real = subprocess.Popen
+
+    def spy(*a, **k):
+        seen.append(k.get("preexec_fn"))
+        return real(*a, **k)
+
+    monkeypatch.setattr(sa.subprocess, "Popen", spy)
+    assert echo_engine().manifest.id
+    assert seen and all(f is None for f in seen)
+
+
+def test_a_missing_plugin_program_is_unavailable():
+    from rushes.engines.ports import EngineError
+
+    with pytest.raises(EngineError) as e:
+        SubprocessEngine(["/nonexistent/rushes-engine-nope"]).manifest  # noqa: B018
+    assert e.value.kind == "unavailable"

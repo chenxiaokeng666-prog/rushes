@@ -173,20 +173,20 @@ class SubprocessEngine:
                 return f"; stderr: {t}" if t else ""
 
             try:
-                proc = subprocess.Popen(  # noqa: S603 - the command comes from an opted-in plugin
-                    self.cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=err,
-                    env=scrubbed_env(self.env_allow, self.env_prefixes),
-                    encoding="utf-8",
-                    errors="replace",
-                    start_new_session=POSIX,
-                    preexec_fn=_die_with_parent(),  # noqa: PLW1509 - async-signal-safe: one prctl and getppid
-                )
+                with _LIVE_LOCK:  # started and registered as one step: kill_live never misses a plugin
+                    proc = subprocess.Popen(  # noqa: S603 - the command comes from an opted-in plugin
+                        _launch(self.cmd),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=err,
+                        env=scrubbed_env(self.env_allow, self.env_prefixes),
+                        encoding="utf-8",
+                        errors="replace",
+                        start_new_session=POSIX,
+                    )
+                    _LIVE.add(proc)
             except OSError as e:
                 raise EngineError("unavailable", f"{name}: cannot start: {e}") from e
-            _LIVE.add(proc)
             last = [time.monotonic()]
             timed_out = threading.Event()
             done = threading.Event()
@@ -227,7 +227,8 @@ class SubprocessEngine:
                 done.set()
                 _kill(proc)
                 proc.wait()
-                _LIVE.discard(proc)
+                with _LIVE_LOCK:
+                    _LIVE.discard(proc)
             if timed_out.is_set() and result is None:
                 raise EngineError(timeout_kind, f"{name}: no output for {timeout:g} s during {msg['op']}; killed{tail()}")
             if result is None:
@@ -286,37 +287,40 @@ def typed_result(family: str, res: Any, scratch: Path, name: str = "plugin") -> 
 
 # Plugins run in their own session (so `_kill` can take their whole group), which puts them outside the caller's
 # process group: a signal to that group, or the caller's death, does not reach them on its own. Two guards close it:
-# on Linux each plugin arms PR_SET_PDEATHSIG(SIGKILL) and dies when the thread that started it dies (even by
+# on Linux each plugin is started through a launcher that arms PR_SET_PDEATHSIG(SIGKILL), so it dies when the thread that started it dies (even by
 # SIGKILL), and `kill_live()` lets a caller's signal handler (rushes.agent.child) take down every live plugin group.
 _LIVE: set[subprocess.Popen] = set()
-_PR_SET_PDEATHSIG = 1
+_LIVE_LOCK = threading.Lock()
 
 
-def _die_with_parent() -> Callable[[], None] | None:
-    """A preexec_fn arming PR_SET_PDEATHSIG(SIGKILL) in the plugin (Linux only; None elsewhere). libc is looked up
-    before the fork; the getppid re-check covers a parent that died before the prctl."""
+# The death signal is armed by a small exec launcher, not a preexec_fn: plugins start from stage threads (ADR 0020),
+# and Python code between fork and exec can deadlock in a threaded process. The launcher (the same interpreter, -I -S:
+# no site, no user paths) arms PR_SET_PDEATHSIG(SIGKILL), re-checks that its parent is still the one that started it,
+# and execs the plugin, which keeps the signal (it is not set-uid).
+_LAUNCHER = (
+    "import ctypes,os,sys\n"
+    "ctypes.CDLL(None,use_errno=True).prctl(1,9,0,0,0)\n"
+    "os.getppid()==int(sys.argv[1]) or os._exit(137)\n"
+    "os.execv(sys.argv[2],sys.argv[2:])\n"
+)
+
+
+def _launch(cmd: list[str]) -> list[str]:
+    """``cmd`` behind the death-signal launcher on Linux (as is elsewhere). The program is resolved here, so a missing
+    one is an OSError at start (``unavailable``), not a launcher exit."""
+    exe = cmd[0] if os.sep in cmd[0] else (shutil.which(cmd[0]) or cmd[0])
+    if not os.path.isfile(exe) or not os.access(exe, os.X_OK):
+        raise FileNotFoundError(f"no such program: {cmd[0]}")
     if not sys.platform.startswith("linux"):
-        return None
-    import ctypes  # noqa: PLC0415
-
-    try:
-        prctl = ctypes.CDLL(None, use_errno=True).prctl
-    except (OSError, AttributeError):
-        return None
-    parent = os.getpid()
-    kill = int(signal.SIGKILL)
-
-    def arm() -> None:
-        prctl(_PR_SET_PDEATHSIG, kill, 0, 0, 0)
-        if os.getppid() != parent:
-            os.kill(os.getpid(), kill)
-
-    return arm
+        return [exe, *cmd[1:]]
+    return [sys.executable, "-I", "-S", "-c", _LAUNCHER, str(os.getpid()), exe, *cmd[1:]]
 
 
 def kill_live() -> None:
-    """SIGKILL every live plugin's process group (for a signal handler about to exit)."""
-    for proc in list(_LIVE):
+    """SIGKILL every live plugin's process group (for a signal handler about to exit, or an interrupted run)."""
+    with _LIVE_LOCK:
+        live = list(_LIVE)
+    for proc in live:
         _kill(proc)
 
 
