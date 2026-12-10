@@ -277,3 +277,102 @@ def test_engine_present_but_no_face_visible(ctx_factory, tmp_path):
     assert r["face_stats"]["found"] == 0.0 and r["face_stats"]["median_box"] is None
     assert r["frontal"]["share"] == 0.0 and len(r["activity"]) == 2
     assert _has_face(r, 0.0, 2.0) is False  # matte, skin, bokeh skip such pieces with a reason
+
+
+# ------------------------------------------------------------------------------------------------ AN1: progress, speed
+
+
+def _events_of(ctx, stage: str = "analyze") -> list[dict]:
+    import io
+
+    from rushes.events import Events, check_sequence
+
+    buf = io.StringIO()
+    ctx.events = Events(sinks=[buf], throttle_s=0.0, work_file=False)
+    ctx.events.start_run(ctx.outdir, [stage], take=str(ctx.take), profile="t")
+    assert run_stage(ctx, load_stages()[stage])
+    ctx.events.end_run(True, None)
+    evs = [json.loads(x) for x in buf.getvalue().splitlines()]
+    assert check_sequence(evs) == []
+    return evs
+
+
+def test_analyze_reports_progress_per_rush_and_step(ctx_factory, tmp_path, fake_face, monkeypatch):
+    """AN1: a long analyze is never silent: decode and face steps of every rush report samples done, with the rush
+    and step in the message; the fraction never runs backwards (two rushes run side by side)."""
+    import rushes.events as E
+
+    monkeypatch.setattr(E, "PIECE_EVERY_S", 0.0)
+    main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 4)
+    cam = _clip(tmp_path / "cam.mp4", "testsrc=size=320x180:rate=30", 4)
+    ctx = _ctx(ctx_factory, main, 4.0, **{"face.engine": "face/fake"})
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") | {"cam": str(cam), "offsets": {"cam": 0.0}}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    prog = [e for e in _events_of(ctx) if e["type"] == "progress"]
+    msgs = {e.get("message", "").split(" ")[0] + " " + e.get("message", "").split(" ")[1] for e in prog if e.get("message")}
+    assert {"main: face", "cam: face"} <= msgs, msgs
+    fr = [e["fraction"] for e in prog]
+    assert fr == sorted(fr) and 0 < fr[-1] <= 1.0
+    doc = read_artifact(ctx.w("analysis.json"), "analysis")
+    assert set(doc["rushes"]) == {"main", "cam"} and len(doc["rushes"]["cam"]["faces"]) == 20
+
+
+def test_decoder_choice_follows_hardware(monkeypatch):
+    from rushes.stages import analyze as A
+
+    monkeypatch.setattr(A, "_pci_vendors", lambda: {"0x10de"})
+    monkeypatch.setattr(A, "render_node", lambda: "/dev/dri/renderD128")
+    assert A.decoders("auto") == ["cuda", "vaapi", "cpu"]
+    assert A.decoders("cpu") == ["cpu"] and A.decoders("auto", rotated=True) == ["cpu"]
+    assert A.decoders("cuda") == ["cuda", "cpu"] and A.decoders("vaapi") == ["vaapi", "cpu"]
+    assert A.decoders("auto", pix_fmt="yuv444p") == ["cpu"] and A.decoders("auto", pix_fmt="yuv420p10le")[0] == "cuda"
+    monkeypatch.setattr(A, "_pci_vendors", lambda: set())
+    monkeypatch.setattr(A, "render_node", lambda: None)
+    assert A.decoders("auto") == ["cpu"]
+
+
+def test_proxy_falls_back_to_cpu_when_a_hardware_decoder_fails(ctx_factory, tmp_path, fake_face, monkeypatch):
+    from rushes.stages import analyze as A
+
+    monkeypatch.setattr(A, "decoders", lambda accel, rotated=False, pix_fmt=None: ["vaapi", "cpu"])
+    monkeypatch.setattr(A, "render_node", lambda: str(tmp_path / "no-such-render-node"))
+    main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 2)
+    ctx = _ctx(ctx_factory, main, 2.0, **{"face.engine": "face/fake"})
+    assert run_stage(ctx, load_stages()["analyze"])
+    state = json.loads((ctx.outdir / "state.json").read_text())["stages"]["analyze"]
+    assert state["decode"] == {"main": "cpu"}
+    assert len(read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]["faces"]) == 10
+
+
+def _vaapi_works() -> bool:
+    from rushes.hardware import render_node
+
+    node = render_node()
+    if not node:
+        return False
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-hwaccel", "vaapi", "-hwaccel_device", node, "-hwaccel_output_format", "vaapi",
+         "-f", "lavfi", "-i", "testsrc=size=64x64:rate=5:d=0.2", "-f", "null", "-"],
+        capture_output=True,
+    )  # fmt: skip
+    return r.returncode == 0
+
+
+@pytest.mark.skipif(not _vaapi_works(), reason="needs a working VAAPI device")
+def test_vaapi_proxy_samples_match_the_cpu_proxy(tmp_path):
+    """The hardware proxy has the same samples as the CPU one (same timestamps), and nearly the same pixels."""
+    import numpy as np
+
+    from rushes.engines.face import decode
+    from rushes.stages import analyze as A
+
+    src = _clip(tmp_path / "src.mp4", "testsrc2=size=1280x720:rate=60", 3)
+    outs = {}
+    for dec in ("cpu", "vaapi"):
+        out = tmp_path / f"{dec}.mkv"
+        r = subprocess.run(A.proxy_args(src, out, 5.0, (640, 360), dec), capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        outs[dec] = list(decode(out, 5.0, 640, "gray"))
+    assert len(outs["cpu"]) == len(outs["vaapi"]) == 15
+    diff = [float(np.abs(a.astype(int) - b.astype(int)).mean()) for a, b in zip(outs["cpu"], outs["vaapi"])]
+    assert max(diff) < 6.0, diff  # scaler and colour rounding only

@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from ..events import tick
 from ..ffpipe import Pipe
 from ..media import fps_rational, probe, video_stream
 from .ports import EngineCtx, EngineError, FnEngine, Manifest, Port
@@ -164,6 +165,7 @@ def _write_rows(req: FaceReq, ctx: EngineCtx, detect) -> FaceRes:  # noqa: ANN00
         for i, rgb in enumerate(decode(req.rush, req.fps, req.width)):
             fh.write(json.dumps(row(i / req.fps, detect(rgb), (rgb.shape[1], rgb.shape[0])), separators=(",", ":")) + "\n")
             n += 1
+            tick(n)  # samples done (in-piece progress; a no-op outside a run)
     ctx.log(f"{n} frames at {req.fps:g} fps")
     return FaceRes(path=out)
 
