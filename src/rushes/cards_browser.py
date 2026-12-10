@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import time
+from ctypes import CDLL, c_int
 from pathlib import Path
 
 
@@ -14,6 +15,19 @@ def _write_result(path: Path, result: dict) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(result))
     temporary.replace(path)
+
+
+def _become_child_subreaper() -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        libc = CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [c_int, c_int, c_int, c_int, c_int]
+        prctl.restype = c_int
+        prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+    except (AttributeError, OSError):
+        pass
 
 
 def _playwright_manager():  # noqa: ANN202
@@ -123,6 +137,11 @@ def _capture(request: dict) -> dict:
         page.set_default_timeout(timeout_ms)
         page.route("**/*", _local_route(source))
         page.route_web_socket("**/*", lambda websocket: websocket.close())
+        wedge_file = os.environ.get("_RUSHES_TEST_CARDS_WEDGE_PAGE")
+        if wedge_file:
+            Path(wedge_file).write_text(str(os.getpid()))
+            while True:
+                time.sleep(60)
         page.goto(source.as_uri(), wait_until="domcontentloaded", timeout=timeout_ms)
         page.screenshot(path=str(image), full_page=True, animations="disabled", timeout=timeout_ms)
         boxes = page.evaluate(_BOXES_JS, {"phrase": phrase, "scale": 2})
@@ -144,6 +163,7 @@ def _capture(request: dict) -> dict:
 
 
 def main() -> int:
+    _become_child_subreaper()
     request_path, result_path = map(Path, sys.argv[1:3])
     try:
         request = json.loads(request_path.read_text())

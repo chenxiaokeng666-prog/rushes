@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Iterable
 from urllib.parse import unquote, urlsplit
 
 from PIL import Image
@@ -417,15 +418,112 @@ def browser_executable_info(executable: Path) -> dict:
     return info
 
 
-def _kill_browser_group(process: subprocess.Popen) -> None:
-    if os.name == "posix":
+def _process_children_from_proc(pid: int) -> set[int] | None:
+    task_root = Path(f"/proc/{pid}/task")
+    if not task_root.is_dir():
+        return None
+    children: set[int] = set()
+    try:
+        paths = tuple(task_root.glob("*/children"))
+    except OSError:
+        return children
+    for path in paths:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            children.update(int(value) for value in path.read_text().split())
+        except (OSError, ValueError):
+            continue
+    return children
+
+
+def _process_parent_map() -> dict[int, set[int]]:
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed system process-inspection command
+            ["ps", "-axo", "pid=,ppid="],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    children: dict[int, set[int]] = {}
+    for line in result.stdout.splitlines():
+        try:
+            pid, parent = (int(value) for value in line.split())
+        except ValueError:
+            continue
+        children.setdefault(parent, set()).add(pid)
+    return children
+
+
+def _descendant_pids(roots: Iterable[int]) -> set[int]:
+    pending = {int(pid) for pid in roots}
+    descendants: set[int] = set()
+    parent_map: dict[int, set[int]] | None = None
+    while pending:
+        parent = pending.pop()
+        children = _process_children_from_proc(parent)
+        if children is None:
+            if parent_map is None:
+                parent_map = _process_parent_map()
+            children = parent_map.get(parent, set())
+        new = children - descendants
+        descendants.update(new)
+        pending.update(new)
+    return descendants
+
+
+def _process_groups(pids: Iterable[int]) -> set[int]:
+    groups: set[int] = set()
+    for pid in pids:
+        try:
+            groups.add(os.getpgid(pid))
+        except OSError:
+            continue
+    return groups
+
+
+def _kill_browser_tree(process: subprocess.Popen) -> None:
+    if os.name == "nt":  # pragma: no cover - CI exercises POSIX process groups
+        try:
+            subprocess.run(  # noqa: S603 - fixed Windows process-tree termination command
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         except OSError:
             pass
-    else:  # pragma: no cover - CI exercises POSIX process groups
         try:
             process.kill()
+        except OSError:
+            pass
+        process.communicate()
+        return
+
+    descendants = _descendant_pids({process.pid})
+    descendant_groups = _process_groups(descendants)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+    # Chromium can fork or create another process group while the worker group is
+    # being killed. Walk every branch captured before the kill once more.
+    descendants.update(_descendant_pids({process.pid, *descendants}))
+    descendant_groups.update(_process_groups(descendants))
+    try:
+        own_group = os.getpgrp()
+    except OSError:
+        own_group = -1
+    for group in descendant_groups - {own_group, process.pid}:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except OSError:
+            pass
+    for pid in descendants:
+        try:
+            os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
     process.communicate()
@@ -449,8 +547,9 @@ def _run_browser(request: dict, timeout_ms: int) -> dict:
         try:
             process.communicate(timeout=max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            _kill_browser_group(process)
             raise TimeoutError(f"local HTML card exceeded its {timeout_ms} ms deadline") from None
+        finally:
+            _kill_browser_tree(process)
         if process.returncode or not result_path.is_file():
             raise RuntimeError("local HTML browser worker failed")
         result = json.loads(result_path.read_text())
