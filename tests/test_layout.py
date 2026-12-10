@@ -579,6 +579,40 @@ def test_rounded_screen_cap_keeps_the_all_screen_plan_in_band():
     assert not res.warnings
 
 
+def test_zero_frame_minimum_screen_keeps_the_exact_share_edge():
+    """A zero screen separator cannot justify pruning a beat that would merge into the preceding face span."""
+    lengths = [175, 145, 157, 536]
+    words, sentences, pieces, runtime = take([("a word goes there now.", frames / FPS) for frames in lengths], pause=0.0)
+    cfg = {
+        "share": 157 / sum(lengths),
+        "share_band": 0.0,
+        "min_s": 1.0,
+        "max_s": 8.0,
+        "min_screen_s": 0.0,
+        "max_screen_s": 10.0,
+        "first_beat_s": 0.0,
+        "hook_s": 0.0,
+        "close_beat": False,
+    }
+    blocked = [(sentences[0]["t0"] + 0.01, sentences[0]["t1"] - 0.01, "x")]
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=blocked)
+
+    assert [unit.f1 - unit.f0 for unit in res.units] == lengths
+    assert [(span["layout"], span["f1"] - span["f0"]) for span in res.timeline] == [
+        ("screen", 320),
+        ("face", 157),
+        ("screen", 536),
+    ]
+    assert (
+        sum(
+            int(L._screen_overrun(span["f1"] - span["f0"], cfg["max_screen_s"], FPS))
+            for span in res.timeline
+            if span["layout"] == "screen"
+        )
+        == 256
+    )
+
+
 def test_coarse_global_band_search_keeps_the_minimum_unavoidable_overrun():
     """An in-band exact plan wins at the coarse search's minimum overrun even when that overrun is nonzero."""
     durs = [3, 7, 5, 3, 8, 9, 9, 10, 2, 5]
@@ -634,7 +668,8 @@ def exhaustive_plans(units, fps: float, c: dict, total: int) -> list[tuple[int, 
                 legal &= not any(unit.forbidden for unit in units[i:j])
                 face_frames += frames
                 cue += sum(cue_values[i:j])
-                spacing -= L.HOLD * (duration / c["max_s"]) ** 2 + L.SWITCH
+                if c["max_s"] > 0:
+                    spacing -= L.HOLD * (duration / c["max_s"]) ** 2 + L.SWITCH
             else:
                 legal &= not any(unit.pinned for unit in units[i:j])
                 legal &= r in (0, len(runs) - 1) or L._frames_at_least(frames, c["min_screen_s"], fps)
@@ -648,58 +683,122 @@ def exhaustive_plans(units, fps: float, c: dict, total: int) -> list[tuple[int, 
     return out
 
 
-@settings(max_examples=1000, deadline=None)
-@given(
-    sents=st.lists(st.tuples(st.sampled_from(CUED), st.floats(min_value=0.5, max_value=9.0)), min_size=1, max_size=10),
-    blocked=st.lists(st.integers(min_value=0, max_value=9), max_size=4),
-    share=st.sampled_from([0.0, 0.2, 0.33, 0.5, 0.8]),
-    band=st.sampled_from([0.0, 0.03, 0.08]),
-    min_s=non_frame_limit([15, 60, 120]),
-    max_s=non_frame_limit([120, 240, 360]),
-    min_screen=non_frame_limit([15, 60, 150]),
-    max_screen=non_frame_limit([60, 150, 300]),
-    spread=st.sampled_from([0.0, 1.0, 10.0]),
-    buckets=st.sampled_from([20, 40, 4000]),
-)
-def test_exact_order_matches_every_legal_small_plan(
-    sents, blocked, share, band, min_s, max_s, min_screen, max_screen, spread, buckets
-):
-    """The solver's four ranks match exhaustive enumeration, including when its first search is heavily bucketed."""
-    words, sentences, pieces, runtime = take(sents)
-    block = [(sentences[k]["t0"] + 0.05, sentences[k]["t1"] - 0.05, "x") for k in sorted(set(blocked)) if k < len(sentences)]
-    cfg = {
+@st.composite
+def exhaustive_layout_cases(draw):
+    """Frame-native cases across every duration limit and review constraint."""
+    n = draw(st.integers(min_value=1, max_value=9))
+    lengths = draw(st.lists(st.integers(min_value=1, max_value=600), min_size=n, max_size=n))
+    total = sum(lengths)
+
+    def limit():
+        unit = draw(st.sampled_from(lengths))
+        return draw(
+            st.sampled_from(
+                [
+                    0.0,
+                    0.49 / FPS,
+                    0.51 / FPS,
+                    unit / FPS,
+                    (unit + 0.49) / FPS,
+                    (total + 6000) / FPS,
+                ]
+            )
+        )
+
+    statuses = draw(
+        st.lists(
+            st.sampled_from(["free", "blocked", "face_pin", "screen_pin"]),
+            min_size=n,
+            max_size=n,
+        )
+    )
+    equal_cues = draw(st.booleans())
+    if equal_cues:
+        cue = draw(st.sampled_from([-1000, 0, 1000]))
+        cues = [cue] * n
+    else:
+        cues = draw(st.lists(st.sampled_from([-1600, -750, 0, 150, 500, 1000]), min_size=n, max_size=n))
+    share = draw(st.one_of(st.sampled_from([0.0, 0.2, 1 / 3, 0.5, 0.8, 1.0]), st.integers(0, total).map(lambda x: x / total)))
+    return {
+        "lengths": lengths,
+        "statuses": statuses,
+        "cues": cues,
         "share": share,
-        "share_band": band,
-        "min_s": min_s,
-        "max_s": max_s,
-        "min_screen_s": min_screen,
-        "max_screen_s": max_screen,
-        "first_beat_s": 0.0,
-        "hook_s": 0.0,
-        "close_beat": False,
-        "spread": spread,
+        "band": draw(st.sampled_from([0.0, 0.5 / total, 0.03, 0.08, 0.5])),
+        "min_s": limit(),
+        "max_s": limit(),
+        "min_screen_s": limit(),
+        "max_screen_s": limit(),
+        "first_beat_s": limit(),
+        "hook_s": limit(),
+        "spread": draw(st.sampled_from([0.0, 1.0, 10.0, 100.0])),
+        "buckets": draw(st.sampled_from([1, 2, 20, 4000])),
     }
-    old = L.BUCKETS
-    L.BUCKETS = buckets
-    try:
-        res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=block)
-    finally:
-        L.BUCKETS = old
-    c = L.config(cfg)
-    total = round(runtime * FPS)
-    plans = exhaustive_plans(res.units, FPS, c, total)
-    assert plans
-    best_overrun = min(plan[0] for plan in plans)
-    best_off = min(plan[1] for plan in plans if plan[0] == best_overrun)
-    share_winners = [plan for plan in plans if plan[0] == best_overrun and abs(plan[1] - best_off) <= 1e-9]
-    best_cue = max(plan[2] for plan in share_winners)
-    best_spacing = max(plan[3] for plan in share_winners if plan[2] == best_cue)
-    mask = tuple(L.layout_at(res.timeline, unit.f0) == "face" for unit in res.units)
-    got = next(plan for plan in plans if plan[4] == mask)
+
+
+def _assert_four_ranks(plan, plans, units):  # noqa: ANN001
+    mask = tuple(any(i <= k < j and layout == "face" for i, j, layout in plan) for k in range(len(units)))
+    best_overrun = min(candidate[0] for candidate in plans)
+    best_off = min(candidate[1] for candidate in plans if candidate[0] == best_overrun)
+    share_winners = [candidate for candidate in plans if candidate[0] == best_overrun and abs(candidate[1] - best_off) <= 1e-9]
+    best_cue = max(candidate[2] for candidate in share_winners)
+    best_spacing = max(candidate[3] for candidate in share_winners if candidate[2] == best_cue)
+    got = next(candidate for candidate in plans if candidate[4] == mask)
     assert got[0] == best_overrun
     assert abs(got[1] - best_off) <= 1e-9
     assert got[2] == best_cue
     assert got[3] >= best_spacing - 1e-9
+
+
+@settings(max_examples=800, deadline=None)
+@given(case=exhaustive_layout_cases())
+def test_exact_order_matches_every_legal_small_plan(case):
+    """The unpruned reference and every enabled optimization match exhaustive frame-domain enumeration."""
+    import numpy as np
+
+    lengths = case["lengths"]
+    words, sentences, pieces, runtime = take([("a word goes there now.", frames / FPS) for frames in lengths], pause=0.0)
+    blocked = []
+    pins = []
+    for status, sentence in zip(case["statuses"], sentences):
+        if status == "blocked":
+            mid = (sentence["t0"] + sentence["t1"]) / 2
+            blocked.append((mid - 0.001, mid + 0.001, "x"))
+        elif status in ("face_pin", "screen_pin"):
+            pins.append({"t0": sentence["t0"], "t1": sentence["t1"], "layout": status.removesuffix("_pin")})
+    cfg = {
+        "share": case["share"],
+        "share_band": case["band"],
+        "min_s": case["min_s"],
+        "max_s": case["max_s"],
+        "min_screen_s": case["min_screen_s"],
+        "max_screen_s": case["max_screen_s"],
+        "first_beat_s": case["first_beat_s"],
+        "hook_s": case["hook_s"],
+        "close_beat": False,
+        "spread": case["spread"],
+    }
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=blocked, pins=pins)
+    assert [unit.f1 - unit.f0 for unit in res.units] == lengths
+    for unit, cue in zip(res.units, case["cues"]):
+        unit.cue_int = cue
+    c = L.config(cfg)
+    total = sum(lengths)
+    fr = np.array([0, *np.cumsum(lengths)], np.int64)
+    plans = exhaustive_plans(res.units, FPS, c, total)
+    assert plans
+
+    old = L.BUCKETS
+    L.BUCKETS = case["buckets"]
+    try:
+        reference = L._band_plan(res.units, fr, c, FPS, total, total)
+        hints = L._coarse_plans(res.units, FPS, c, total, limit=16)
+        optimized = L._band_plan(res.units, fr, c, FPS, total, total, hints=hints, prune=True)
+    finally:
+        L.BUCKETS = old
+    assert reference is not None and optimized is not None
+    _assert_four_ranks(reference, plans, res.units)
+    _assert_four_ranks(optimized, plans, res.units)
 
 
 def test_exact_band_search_keeps_the_best_objective_per_state():
@@ -778,6 +877,29 @@ def test_global_band_fallback_is_bounded_on_a_long_zero_band_take(monkeypatch):
     assert called == 1
     assert exact_frames == target_frames
     assert elapsed < 5.0, elapsed
+
+
+def test_ten_minute_exact_budget_stays_unpruned(monkeypatch):
+    """The largest in-budget sentence count uses neither graph pruning nor quantized score hints."""
+    import numpy as np
+
+    n = L.EXACT_GRAPH_UNIT_BUDGET
+    lengths = [18000 // n] * n
+    lengths[-1] += 18000 - sum(lengths)
+    fr = np.array([0, *np.cumsum(lengths)], np.int64)
+    units = [
+        L.Unit(k, fr[k] / FPS, fr[k + 1] / FPS, fr[k] / FPS, fr[k + 1] / FPS, "x", ["x"], fr[k], fr[k + 1]) for k in range(n)
+    ]
+    seen = {}
+
+    def band_plan(*args, **kwargs):
+        seen.update(kwargs)
+        return [(0, n, "screen")]
+
+    monkeypatch.setattr(L, "_band_plan", band_plan)
+    monkeypatch.setattr(L, "_coarse_plans", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("quantized")))
+    assert L._search(units, FPS, L.config({"first_beat_s": 0.0}), 18000) == [(0, n, "screen")]
+    assert seen["prune"] is False and seen["accept_hint"] is False and seen["hints"] == []
 
 
 def test_repair_uses_the_rounded_screen_frame_limit():

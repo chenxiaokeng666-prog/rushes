@@ -28,11 +28,11 @@ profile sets its own (``share``, ``first_beat_s``).
    and switch costs, and a small pull toward the target share. Thus spacing cannot displace a cue, while ``spread``
    changes the relative weight of even gaps in the spacing tie-break. A face segment lasts ``min_s``..``max_s`` and holds no
    forbidden unit; a screen segment between two faces lasts at least ``min_screen_s`` and holds no pinned unit. A
-   screen stretch over ``max_screen_s`` with room for a beat inside it is never searched (splitting it there is legal
-   and leaves less over the limit), and a screen stretch only starts where a face segment can end, which keeps the
-   search near linear. An exact suffix DAG computes rank (1); backward bitsets restricted to that overrun compute rank
-   (2); tuple-valued score hints are checked against both exact ranks and an exact reachability-pruned search handles any
-   unproved result. Bucketed share or overrun never accepts or rejects a plan. The score includes ``PULL`` per second
+   typical takes (up to ``EXACT_GRAPH_UNIT_BUDGET`` sentence units) search the unpruned legal graph. Larger takes use
+   screen-edge pruning only when both the face and separating-screen minima round to at least one frame; otherwise they
+   fall back to the unpruned graph. A screen stretch only starts where a face segment can legally end. An exact suffix
+   DAG computes rank (1); backward bitsets restricted to that overrun compute rank (2); above the work budget, bucketed
+   score candidates are checked against both exact ranks. The score includes ``PULL`` per second
    off the target, with the smaller face total breaking score ties. So whenever a
    whole-sentence plan lands in the band without a longer screen stretch, the result does, however strong the cues
    elsewhere. Within a plan, ties go to fewer segments (``SWITCH``), then the earliest segment start. With
@@ -72,6 +72,8 @@ HOLD = 2.0  # value lost by a face segment of max_s, growing with its square: sh
 SWITCH = 1e-6  # value lost per segment: of two equal plans, the one with fewer switches
 PULL = 0.25  # value lost per second of face time off the target share, among the plans inside its band
 BUCKETS = 4000  # face time is counted in at most this many buckets (one frame each on short videos)
+FAST_BUCKETS = 1000  # above the exact-graph budget, bound the score-hint DP without changing either exact leading rank
+EXACT_GRAPH_UNIT_BUDGET = 99  # the former exact-score cutoff was 100 units; units through this count stay unpruned
 CUE_SCALE = 1000  # cue values are ranked in exact thousandths times integer face frames
 NUMBERS = (
     "share", "share_band", "min_s", "max_s", "target_gap_s", "max_screen_s", "min_screen_s", "first_beat_s", "hook_s",
@@ -451,7 +453,8 @@ def _why_none(units: list[Unit], c: dict) -> str:
 def _coarse_plans(units: list[Unit], fps: float, c: dict, total: int, limit: int = 512) -> list[list[tuple[int, int, str]]]:
     """Bucketed tuple-score hints. Quantized share and overrun never decide the returned plan."""
     n = len(units)
-    g = max(1, math.ceil(total / BUCKETS))
+    bucket_limit = min(BUCKETS, FAST_BUCKETS) if len(units) > EXACT_GRAPH_UNIT_BUDGET else BUCKETS
+    g = max(1, math.ceil(total / bucket_limit))
     K = total // g + 2
     fr = np.array([units[0].f0] + [u.f1 for u in units], np.int64)
     fr[0], fr[-1] = 0, total
@@ -480,16 +483,18 @@ def _coarse_plans(units: list[Unit], fps: float, c: dict, total: int, limit: int
     OS = np.full((n + 1, K), DEAD, np.int32)
     Fi = np.zeros((n + 1, K), idx)
     Si = np.zeros((n + 1, K), idx)
-    # a screen stretch over max_screen_s with room for a beat inside it (a run of allowed sentences of min_s..max_s,
-    # min_screen_s clear of both ends) is never best: splitting it there is legal and leaves less screen over the
-    # limit. So a long stretch ending at j starts after the last such room: thr[j] (the start of the room's
-    # beat, less min_screen_s); shorter stretches start anywhere.
-    e0 = np.searchsorted(fr, fr[:-1] + mn_frames, side="left")  # the shortest beat from each boundary
-    e0c = np.minimum(e0, n)
-    room = (e0 <= n) & (fr[e0c] - fr[:-1] <= mx_frames) & (bad[e0c] == bad[:-1])
-    a_f, b_f = fr[:-1][room], fr[e0c][room]
-    o = np.argsort(b_f, kind="stable")
-    a_f, b_f = np.maximum.accumulate(a_f[o]) if len(o) else a_f, b_f[o]
+    # Inserting a beat strictly lowers overrun only when it leaves a positive-frame screen segment on both sides.
+    # With either rounded minimum at zero it can instead merge with an adjacent face span, so retain every edge.
+    prune_screen = mn_frames > 0 and gap_frames > 0
+    if prune_screen:
+        e0 = np.searchsorted(fr, fr[:-1] + mn_frames, side="left")
+        e0c = np.minimum(e0, n)
+        room = (e0 <= n) & (fr[e0c] - fr[:-1] <= mx_frames) & (bad[e0c] == bad[:-1])
+        a_f, b_f = fr[:-1][room], fr[e0c][room]
+        o = np.argsort(b_f, kind="stable")
+        a_f, b_f = np.maximum.accumulate(a_f[o]) if len(o) else a_f, b_f[o]
+    else:
+        a_f = b_f = np.empty(0, dtype=np.int64)
     liveF = np.zeros(n + 1, bool)  # a face segment can end at this boundary (the start counts as one)
     liveF[0] = True
     for j in range(1, n + 1):
@@ -593,13 +598,12 @@ def _coarse_plan(units: list[Unit], fps: float, c: dict, total: int) -> list[tup
 
 
 def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[int, int, str]] | None:
-    """Return the exact lexicographic winner; the bucketed dynamic programme supplies only a score hint."""
-    hints = _coarse_plans(units, fps, c, total)
-    if not hints:
-        return None
+    """Return the lexicographic winner, using the unpruned reference graph throughout the exact work budget."""
+    exact = len(units) <= EXACT_GRAPH_UNIT_BUDGET
+    hints = [] if exact else _coarse_plans(units, fps, c, total)
     fr = np.array([units[0].f0] + [u.f1 for u in units], np.int64)
     fr[0], fr[-1] = 0, total
-    return _band_plan(units, fr, c, fps, total, total, hints=hints)
+    return _band_plan(units, fr, c, fps, total, total, hints=hints, prune=not exact, accept_hint=not exact)
 
 
 @dataclass
@@ -613,8 +617,8 @@ class _PlanGraph:
     screen_ends: list[list[int]]
 
 
-def _plan_graph(units: list[Unit], fr: np.ndarray, c: dict, fps: float) -> _PlanGraph:
-    """Build the alternating-segment DAG, retaining every edge that can belong to a minimum-overrun plan."""
+def _plan_graph(units: list[Unit], fr: np.ndarray, c: dict, fps: float, *, prune: bool = False) -> _PlanGraph:
+    """Build the alternating-segment DAG; the default is the unpruned frame-domain reference graph."""
     n = len(units)
     seconds = fr / fps
     values = np.array([unit.cue_int for unit in units], np.int64)
@@ -640,31 +644,36 @@ def _plan_graph(units: list[Unit], fr: np.ndarray, c: dict, fps: float) -> _Plan
         for i in face_starts[j]:
             face_ends[i].append(j)
 
-    # Once a legal beat fits with min_screen_s clear on both sides, a longer screen edge cannot be part of the
-    # minimum-overrun rank: inserting that beat strictly lowers its overrun. This is the same bounded proof used by
-    # the coarse hint, but all retained edges and every rank below use exact frames.
-    shortest = np.searchsorted(fr, fr[:-1] + min_frames, side="left")
-    clipped = np.minimum(shortest, n)
-    room = (shortest <= n) & (fr[clipped] - fr[:-1] <= max_frames) & (bad[clipped] == bad[:-1])
-    room_starts, room_ends = fr[:-1][room], fr[clipped][room]
-    order = np.argsort(room_ends, kind="stable")
-    room_starts = np.maximum.accumulate(room_starts[order]) if len(order) else room_starts
-    room_ends = room_ends[order]
+    # The room-for-a-beat proof requires positive-frame face and screen separators. Otherwise a nominal separator can
+    # disappear and the inserted beat can merge with its neighbour; disabling the window keeps the full exact graph.
+    prune_screen = prune and min_frames > 0 and min_screen_frames > 0
+    if prune_screen:
+        shortest = np.searchsorted(fr, fr[:-1] + min_frames, side="left")
+        clipped = np.minimum(shortest, n)
+        room = (shortest <= n) & (fr[clipped] - fr[:-1] <= max_frames) & (bad[clipped] == bad[:-1])
+        room_starts, room_ends = fr[:-1][room], fr[clipped][room]
+        order = np.argsort(room_ends, kind="stable")
+        room_starts = np.maximum.accumulate(room_starts[order]) if len(order) else room_starts
+        room_ends = room_ends[order]
+    else:
+        room_starts = room_ends = np.empty(0, dtype=np.int64)
 
     screen_ends: list[list[int]] = [[] for _ in range(n + 1)]
     can_end_face = [bool(starts) for starts in face_starts]
     for j in range(1, n + 1):
         if j < n and not face_ends[j]:
             continue
-        first = int(np.searchsorted(fr, fr[j] - max_screen_frames, side="left"))
-        k = int(np.searchsorted(room_ends, fr[j] - min_screen_frames, side="right"))
-        if k:
-            first = min(
-                first,
-                int(np.searchsorted(fr, room_starts[k - 1] - min_screen_frames, side="left")),
-            )
-        else:
-            first = 0
+        first = 0
+        if prune_screen:
+            first = int(np.searchsorted(fr, fr[j] - max_screen_frames, side="left"))
+            k = int(np.searchsorted(room_ends, fr[j] - min_screen_frames, side="right"))
+            if k:
+                first = min(
+                    first,
+                    int(np.searchsorted(fr, room_starts[k - 1] - min_screen_frames, side="left")),
+                )
+            else:
+                first = 0
         for i in range(first, j):
             if i and not can_end_face[i]:
                 continue
@@ -759,6 +768,62 @@ def _wanted_totals(reachable: int, c: dict, total: int) -> int:
         return 0
     distance = min(item[0] for item in choices)
     return sum(1 << face for off, face in choices if abs(off - distance) <= 1e-9)
+
+
+def _reachable_plan(
+    graph: _PlanGraph,
+    c: dict,
+    fps: float,
+    minimum: int,
+    suffix_face: list[int],
+    suffix_screen: list[int],
+    reach_face: list[int],
+    reach_screen: list[int],
+    wanted: int,
+) -> list[tuple[int, int, str]]:
+    """A rank-one/two exact plan used when the above-budget score hints miss every wanted exact total."""
+    n = len(graph.fr) - 1
+    target = c["share"] * int(graph.fr[-1])
+    pivot = min(int(graph.fr[-1]), max(0, math.floor(target)))
+    candidates = []
+    below = wanted & ((1 << (pivot + 1)) - 1)
+    if below:
+        face = below.bit_length() - 1
+        candidates.append((abs(face - target), face))
+    above = wanted >> (pivot + 1)
+    if above:
+        face = pivot + 1 + ((above & -above).bit_length() - 1)
+        candidates.append((abs(face - target), face))
+    remaining = min(candidates)[1]
+
+    starts = []
+    if suffix_face[0] == minimum and (reach_face[0] >> remaining) & 1:
+        starts.append((int(graph.gain[-1]), 0))
+    if suffix_screen[0] == minimum and (reach_screen[0] >> remaining) & 1:
+        starts.append((0, 1))
+    _, layout = max(starts)
+    plan = []
+    i = 0
+    while i < n:
+        if layout == 0:
+            edges = []
+            for j in graph.face_ends[i]:
+                frames = int(graph.fr[j] - graph.fr[i])
+                if frames <= remaining and suffix_screen[j] == suffix_face[i] and (reach_screen[j] >> (remaining - frames)) & 1:
+                    edges.append((int(graph.gain[j] - graph.gain[i]), -j, j, frames))
+            _, _, j, frames = max(edges)
+            plan.append((i, j, "face"))
+            remaining -= frames
+        else:
+            edges = []
+            for j in graph.screen_ends[i]:
+                excess = int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps))
+                if excess + suffix_face[j] == suffix_screen[i] and (reach_face[j] >> remaining) & 1:
+                    edges.append((-j, j))
+            _, j = max(edges)
+            plan.append((i, j, "screen"))
+        i, layout = j, 1 - layout
+    return plan
 
 
 Score = tuple[int, float]
@@ -1129,10 +1194,12 @@ def _band_plan(
     *,
     hint: list[tuple[int, int, str]] | None = None,
     hints: list[list[tuple[int, int, str]]] | None = None,
+    prune: bool = False,
+    accept_hint: bool = False,
 ) -> list[tuple[int, int, str]] | None:  # noqa: ANN001
-    """Exact winner: minimum overrun, exact in-band/nearest share, integer cue, then spacing."""
+    """Four-rank winner; ``accept_hint`` is the bounded score approximation used only above the work budget."""
     frame_array = np.asarray(fr, dtype=np.int64)
-    graph = _plan_graph(units, frame_array, c, fps)
+    graph = _plan_graph(units, frame_array, c, fps, prune=prune)
     minimum, suffix_face, suffix_screen = _minimum_overrun(graph, c, fps)
     if minimum > max_over:
         return None
@@ -1147,8 +1214,22 @@ def _band_plan(
             adjusted = hint_score[0], hint_score[1] - PULL * abs(hint_face - c["share"] * total) / fps
             valid_hints.append((adjusted, -hint_face, candidate))
     hint = max(valid_hints, key=lambda item: (item[0], item[1]))[2] if valid_hints else hint
-    if valid_hints and len(units) >= 100:
-        return hint
+    if accept_hint:
+        return (
+            hint
+            if valid_hints
+            else _reachable_plan(
+                graph,
+                c,
+                fps,
+                minimum,
+                suffix_face,
+                suffix_screen,
+                reach_face,
+                reach_screen,
+                wanted,
+            )
+        )
     target = c["share"] * total
     lower_limit = min(total, math.floor(target + 1e-9))
     lower = wanted & ((1 << (lower_limit + 1)) - 1) if lower_limit >= 0 else 0
@@ -1190,8 +1271,23 @@ def _band_plan(
 
 
 def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fps: float, total: int) -> list:  # noqa: ANN001
-    """Compatibility entry point: the former local repair is now the exact four-rank search."""
-    return _band_plan(units, fr, c, fps, total, total, hint=segs) or segs
+    """Compatibility entry point using the same exact-budget boundary as production."""
+    exact = len(units) <= EXACT_GRAPH_UNIT_BUDGET
+    hints = [segs] if exact else [segs, *_coarse_plans(units, fps, c, total)]
+    return (
+        _band_plan(
+            units,
+            fr,
+            c,
+            fps,
+            total,
+            total,
+            hints=hints,
+            prune=not exact,
+            accept_hint=not exact,
+        )
+        or segs
+    )
 
 
 def _emit(res: Result, units: list[Unit], segs: list, fps: float, c: dict, total: int, vetoes: list[dict] | None) -> None:
