@@ -17,8 +17,9 @@ Skipped with a recorded reason, never matted as an empty subject:
 
 Off by default (``matte.enabled = false``): then only an empty record is written.
 
-``matte.refine`` (`resolve_refine`): ``auto`` (default) refines the alpha of a coarse engine (``COARSE_MATTES``:
-``matte/mediapipe``) with `rushes.picture.refine.refine` (``colour``: the soft band re-estimated from the frame's
+``matte.refine`` (`resolve_refine`), experimental and ``off`` by default (on the benchmark clip it narrows the band
+but leaves visible seams and carved holes; docs/stages/matte.md): ``auto`` refines the alpha of a coarse engine
+(``COARSE_MATTES``: ``matte/mediapipe``) with `rushes.picture.refine.refine` (``colour``: the soft band re-estimated from the frame's
 local subject and background colours) before it is stored and measured, and leaves every other engine's alpha alone
 (``off``). The engine's range cache never sees the setting (its alpha is refined after), a refined piece is cached in
 the range cache in its own right (``matte-refine``), and the stage key holds the resolved value, dropped when it is
@@ -55,7 +56,8 @@ DIR = "matte"
 # Mean luma difference per second (analyze activity, 0..1) above which the camera counts as moving. A seated talking
 # head measures about 0.005-0.03 on the benchmark clip; a pan or a handheld camera far more.
 STATIC_ACTIVITY = 0.04
-REFINE_ALGO = "matte-refine/1"  # bump when picture.refine changes its pixels (range cache key of refined pieces)
+CHECK_EVERY = 5  # the refinement's blockiness is measured on every 5th frame (its area loss on every frame)
+REFINE_ALGO = "matte-refine/2"  # bump when picture.refine changes its pixels (range cache key of refined pieces)
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
@@ -94,7 +96,10 @@ def alpha_stats(path: Path, static: list[bool], face: list[bool]) -> dict:
 
 def matte_gates(doc: dict, max_flicker: float, min_area: float) -> tuple[dict[str, bool], dict]:
     """qa gates on ``matte.json``: ``matte_stability`` (every measured piece at most ``max_flicker``) and ``matte_empty``
-    (every piece with a face covers at least ``min_area`` of the frame). No gates when no piece was matted."""
+    (every piece with a face covers at least ``min_area`` of the frame). With a refined piece also
+    ``matte_refine_area`` (the refinement lost at most `picture.refine.MAX_AREA_LOSS` of the coarse subject) and
+    ``matte_refine_blocks`` (it added no block structure: blockiness at most ``MAX_BLOCKINESS``). No gates when no piece
+    was matted."""
     done = {k: p for k, p in (doc.get("pieces") or {}).items() if not p.get("skipped")}
     if not done:
         return {}, {}
@@ -112,7 +117,21 @@ def matte_gates(doc: dict, max_flicker: float, min_area: float) -> tuple[dict[st
             "empty": empty,
         }
     }
-    return {"matte_stability": not unstable, "matte_empty": not empty}, info
+    gates = {"matte_stability": not unstable, "matte_empty": not empty}
+    refined = {k: p for k, p in done.items() if p.get("refine")}
+    if refined:  # a refinement must not cut the subject away or draw blocks, whatever the blur's band gate says
+        from ..picture.refine import MAX_AREA_LOSS, MAX_BLOCKINESS  # noqa: PLC0415
+
+        lost = sorted(k for k, p in refined.items() if float(p.get("refine_area_loss") or 0.0) > MAX_AREA_LOSS)
+        blocky = sorted(k for k, p in refined.items() if float(p.get("refine_blockiness") or 1.0) > MAX_BLOCKINESS)
+        gates |= {"matte_refine_area": not lost, "matte_refine_blocks": not blocky}
+        info["matte"] |= {
+            "refine_area_loss_max": MAX_AREA_LOSS,
+            "refine_blockiness_max": MAX_BLOCKINESS,
+            "refine_area_lost": lost,
+            "refine_blocky": blocky,
+        }
+    return gates, info
 
 
 # ------------------------------------------------------------------------------------------------- the stage
@@ -199,9 +218,9 @@ def _link(src: Path, dst: Path) -> None:
 
 # ------------------------------------------------------------------------------------------------- refine
 def resolve_refine(value: str | None, engine_id: str) -> str:
-    """``matte.refine`` as it runs: ``auto`` (or unset) is ``colour`` over a coarse engine (``COARSE_MATTES``) and
-    ``off`` over every other; ``off`` and a method named outright are kept."""
-    v = str(value or "auto")
+    """``matte.refine`` as it runs: ``off`` (the default, also when unset) and a method named outright are kept;
+    ``auto`` is ``colour`` over a coarse engine (``COARSE_MATTES``) and ``off`` over every other."""
+    v = str(value or "off")
     if v != "auto":
         return v
     return "colour" if engine_id in COARSE_MATTES else "off"
@@ -230,28 +249,40 @@ def _sha(path: Path) -> str:
 
 def _refine_piece(
     ctx: Ctx, cache: RangeCache, rhash: str, rush: Path, s0: int, s1: int, fps: float, dst: Path, method: str
-) -> bool:
+) -> tuple[bool, dict]:
     """Refine the alpha at ``dst`` (the engine's, frames ``s0 .. s1`` of ``rush`` at ``fps``) in place, from the range
-    cache when the same alpha was refined before; True on a cache hit."""
+    cache when the same alpha was refined before. Returns ``(hit, checks)``: the harm checks against the coarse alpha
+    (`picture.refine.refine_checks`, the worst ``area_loss`` over every frame and the worst ``blockiness`` over every
+    ``CHECK_EVERY``-th frame), stored with the cached piece."""
     from ..engines.face import display_size  # noqa: PLC0415
-    from ..picture.refine import refine  # noqa: PLC0415
+    from ..picture.refine import refine, refine_checks  # noqa: PLC0415
 
     material = {"algo": REFINE_ALGO, "method": method, "alpha": _sha(dst), "fps": str(fps_rational(fps))}
     key = cache.key(rhash, s0, s1, REFINE_ALGO, material, engine="matte-refine")
     hit = cache.get(key)
-    if hit is not None:
+    meta = ((cache.record(key) or {}).get("meta") or {}) if hit is not None else {}
+    if hit is not None and "area_loss" in meta:
         _link(hit, dst)
-        return True
+        return True, {"area_loss": meta["area_loss"], "blockiness": meta["blockiness"]}
     tmp = ctx.w("scratch") / f"matte-refine-{os.getpid()}-{dst.stem}.mkv"
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    frames = decode_range(rush, s0, s1, fps)
-    n = write_alpha(tmp, (refine(f, a, method) for f, a in zip(frames, read_alpha(dst))), display_size(rush), fps)
+    worst = {"area_loss": 0.0, "blockiness": 1.0}
+
+    def refined():  # noqa: ANN202
+        for i, (f, a) in enumerate(zip(decode_range(rush, s0, s1, fps), read_alpha(dst))):
+            out = refine(f, a, method)
+            c = refine_checks(a, out, blocks=i % CHECK_EVERY == 0)
+            worst["area_loss"] = max(worst["area_loss"], c["area_loss"])
+            worst["blockiness"] = max(worst["blockiness"], c["blockiness"])
+            yield out
+
+    n = write_alpha(tmp, refined(), display_size(rush), fps)
     if n != s1 - s0:
         tmp.unlink(missing_ok=True)
         raise StageFailed(f"matte: refining piece {dst.stem} gave {n} frames; the piece has {s1 - s0}")
     _link(tmp, dst)
-    cache.put(key, tmp)
-    return False
+    cache.put(key, tmp, meta=dict(worst))
+    return False, worst
 
 
 @stage(
@@ -287,14 +318,14 @@ def matte(ctx: Ctx) -> None:
     if not face_track:
         log("matte: no face track for this rush (analyze skipped or no face engine); matting every covered piece")
     bound = ctx.engines.select("matte")
-    method = resolve_refine(ctx.p("matte.refine", "auto"), bound.manifest.id)
+    method = resolve_refine(ctx.p("matte.refine", "off"), bound.manifest.id)
     cache = rhash = None
     if method != "off":
         cap = ctx.p("cache.range_max_gb")
         cache = RangeCache(default_root(), DEFAULT_MAX_GB if cap is None else float(cap))
         rhash = rush_hash(rush_path, hashes_memo(ctx.outdir))
         counts = bound.record(ctx).setdefault("refine_cache", {"hits": 0, "misses": 0})
-        log(f"matte: refine {method} over {bound.manifest.id} (matte.refine = {ctx.p('matte.refine', 'auto')})")
+        log(f"matte: refine {method} over {bound.manifest.id} (matte.refine = {ctx.p('matte.refine', 'off')})")
     out_dir.mkdir(parents=True, exist_ok=True)
     recs: dict[str, dict] = {}
     try:
@@ -318,12 +349,15 @@ def matte(ctx: Ctx) -> None:
                 raise StageFailed(f"matte: piece {key} has {res.frames} alpha frames; the piece has {p.frames}")
             _link(Path(res.alpha), dst)
             if cache is not None:
-                hit = _refine_piece(ctx, cache, rhash or "", rush_path, s0, s1, out_fps, dst, method)
+                hit, checks = _refine_piece(ctx, cache, rhash or "", rush_path, s0, s1, out_fps, dst, method)
                 counts["hits" if hit else "misses"] += 1
             static, face = _frame_flags(rush, s0, p.frames, out_fps, offset)
             stats = alpha_stats(dst, static, face)
             recs[key] = {"engine": bound.manifest.id, "backend": bound.backend, "fps": out_fps, "frames": p.frames}
-            recs[key] |= {"src": [s0, s1], **stats} | ({"refine": method} if method != "off" else {})
+            recs[key] |= {"src": [s0, s1], **stats}
+            if cache is not None:
+                recs[key] |= {"refine": method, "refine_area_loss": checks["area_loss"]}
+                recs[key]["refine_blockiness"] = checks["blockiness"]
             log(f"matte: piece {key} {p.frames} frames, stability {stats['stability']}, area {stats['area']}")
             ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
     finally:

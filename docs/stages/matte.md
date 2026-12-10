@@ -25,16 +25,28 @@ full-resolution luma that may only move the edge inside the low-resolution matte
 the motion-adaptive temporal filter (still pixels average over frames, moving pixels follow at once; strength
 `matte.params.temporal`), and a 0.8 px feather at 1920 px wide.
 
-**Refinement for coarse mattes** (`matte.refine`, default `auto`). A low-resolution matte (`matte/mediapipe`) has a
-wide soft edge: a little alpha over plain background next to the person, too little inside the edge, and now and then a
-soft blob on a nearby object. Background blur over it leaves out-of-range pixels in that band (`bokeh_band_range`).
-With `auto` the stage refines such an engine's alpha before it stores and measures it (`colour`): every band pixel is
-re-estimated from the mean colours of sure subject and sure background around it (`I = a F + (1 - a) B` solved along
-`F - B`), fading back to the engine's alpha where the two colours are alike, and a band pixel with no sure subject
-within about 64 px (at 1920 wide) becomes background. Alpha 1 stays exactly 1. Over every other engine `auto` is `off`:
-BiRefNet's alphas, range-cache keys and stage keys are what they were before the key existed. The engine's range cache
-never sees the setting; refined pieces are cached in their own right, so switching it re-runs only the refinement.
-`matte.json` records `refine` per refined piece, and `state.json` the refine cache hits and misses.
+**Refinement for coarse mattes** (`matte.refine`, default `off`; experimental). A low-resolution matte
+(`matte/mediapipe`) has a wide soft edge: a little alpha over plain background next to the person, too little inside
+the edge, and now and then a soft blob on a nearby object. Background blur over it leaves out-of-range pixels in that
+band (`bokeh_band_range`). `colour` (or `auto`, which is `colour` over `matte/mediapipe` and `off` over every other
+engine) refines the alpha before the stage stores and measures it: every band pixel is re-estimated from smooth local
+models of the sure subject and sure background colours around it (`I = a F + (1 - a) B` solved along `F - B`), fading
+back to the engine's alpha where the two colours are alike or support is thin; a band pixel with no sure subject in
+reach becomes background; alpha never crosses 0.5, is never lowered where the coarse matte is above 0.9, and alpha 1
+stays exactly 1; an edge-aware guided filter on the frame smooths the change. Each refined piece is checked against
+its coarse matte (`refine_area_loss`, `refine_blockiness` in `matte.json`; the `matte_refine_area` and
+`matte_refine_blocks` qa gates).
+
+**Why it is off by default.** On the 1080p benchmark interview it lowers `bokeh_band_range` but does not look better
+than the raw MediaPipe matte: a vertical seam at the side of the crown, slivers along the shoulder, a hole carved into
+the globe beside the hand and stair-stepped wrist edges, where the frame's colours cannot tell subject from
+background. A pixel metric that improves while the picture gets worse is not a fix, and it costs 2 to 3 times the
+matte's own time on CPU. Use `matte/birefnet` (a GPU or a remote worker) for a blurred master that must pass qa;
+`docs/explanation/matting-benchmark.md` has the numbers. When it is on, the engine's range cache never sees the
+setting, refined pieces are cached in their own right (switching it re-runs only the refinement), `matte.json`
+records `refine` per refined piece, and `state.json` the refine cache hits and misses. With `off` (and with `auto`
+over any engine but MediaPipe) BiRefNet's alphas, range-cache keys and stage keys are what they were before the key
+existed.
 
 A piece where the analyze face track has no face at any sample (a screen-only piece, the camera pointed away) is
 **skipped** with a reason in `matte.json`; it never gets an empty subject. Without a face track (analyze skipped, or no
@@ -70,7 +82,7 @@ runtime is installed). An engine that cannot run fails the stage with the fix.
 |---|---|---|
 | `matte.enabled` | `false` | Run the stage. |
 | `matte.engine` | `matte/birefnet` | Engine id. |
-| `matte.refine` | `auto` | `auto` (`colour` over `matte/mediapipe`, `off` over every other engine), `colour` or `off`. |
+| `matte.refine` | `off` | Experimental. `off`, `colour`, or `auto` (`colour` over `matte/mediapipe`, `off` over every other engine). |
 | `matte.params.model` | `auto` | BiRefNet model (`auto`, `hr-matting`, `portrait`, `general-lite`). |
 | `matte.params.temporal` | `0.6` | Temporal filter strength, 0..1. |
 | `matte.params.mediapipe_model` | `multiclass` | MediaPipe segmenter. |
@@ -95,3 +107,6 @@ output rate), frames, rush frame range, `stability` and `area`, or `skipped` wit
 
 - `matte_stability`: every piece's stability at most `qa.matte_stability` (default 0.010, 1 % of pixels per frame).
 - `matte_empty`: every piece with a face covers at least `qa.matte_min_area` (default 0.02) of the frame.
+- `matte_refine_area`, `matte_refine_blocks` (only when `matte.refine` refined a piece): the refinement lost at most
+  1 % of the coarse subject in its box, and added no tile-border structure (blockiness at most 1.5 over the coarse
+  matte's own).

@@ -634,7 +634,14 @@ def test_resolve_refine_auto_is_off_over_a_fine_engine():
     assert resolve_refine("auto", "matte/mediapipe") == "colour"
     assert resolve_refine("off", "matte/mediapipe") == "off"
     assert resolve_refine("colour", "matte/birefnet") == "colour"  # asked for by name: kept
-    assert resolve_refine(None, "matte/mediapipe") == "colour"  # unset reads as auto
+    assert resolve_refine(None, "matte/mediapipe") == "off"  # unset reads as the default, off
+
+
+def test_refine_is_off_by_default():
+    """Experimental: the shipped profile leaves every engine's alpha as it is (docs/stages/matte.md says why)."""
+    from rushes import profiles
+
+    assert profiles.load("base").get("matte.refine") == "off"
 
 
 def test_matte_stage_key_holds_the_resolved_refine(ctx_factory, fake_matte):
@@ -704,6 +711,12 @@ def soft_matte():
     MATTE._engines.pop(m.id, None)
 
 
+def _error(path: Path) -> float:
+    truth = np.zeros((90, 160), np.float32)
+    truth[20:90, 60:100] = 1.0
+    return float(np.mean([np.abs(a - truth).mean() for a in read_alpha(path)]))
+
+
 def _band(path: Path) -> int:
     return sum(int(((a > 0.02) & (a < 0.98)).sum()) for a in read_alpha(path))
 
@@ -719,6 +732,7 @@ def test_matte_refines_pieces_when_asked_and_caches_them(ctx_factory, tmp_path, 
     assert run_stage(ctx, st)
     off = ctx.w("matte") / "0000.mkv"
     band_off = _band(off)
+    _error_off = _error(off)
     doc = read_artifact(ctx.w("matte.json"), "matte")
     assert "refine" not in doc["pieces"]["0000"]  # an off refine leaves the record as it was
 
@@ -727,10 +741,32 @@ def test_matte_refines_pieces_when_asked_and_caches_them(ctx_factory, tmp_path, 
     assert run_stage(ctx2, st)
     doc = read_artifact(ctx2.w("matte.json"), "matte")
     assert doc["pieces"]["0000"]["refine"] == "colour"
-    assert _band(ctx2.w("matte") / "0000.mkv") < band_off / 2
+    assert doc["pieces"]["0000"]["refine_area_loss"] <= 0.01 and doc["pieces"]["0000"]["refine_blockiness"] <= 1.5
+    refined = ctx2.w("matte") / "0000.mkv"
+    assert _band(refined) < band_off and _error(refined) < _error_off  # closer to the block's true edge
     state = json.loads((ctx2.outdir / "state.json").read_text())["stages"]["matte"]
     assert state["range_cache"]["hits"] == 1  # the engine range: unchanged by the refine
     assert state["refine_cache"] == {"hits": 0, "misses": 1}
     assert run_stage(ctx2, st, force=True)
     state = json.loads((ctx2.outdir / "state.json").read_text())["stages"]["matte"]
     assert state["refine_cache"] == {"hits": 1, "misses": 0}
+
+
+def test_refine_harm_gates():
+    """A refined piece that lost subject area or gained block structure fails qa, whatever bokeh's band gate says; no
+    refine gates when nothing was refined."""
+    from rushes.stages.matte import matte_gates
+
+    base = {"engine": "matte/mediapipe", "backend": "cpu", "fps": 30.0, "frames": 10, "stability": 0.001, "area": 0.3}
+    plain = {"pieces": {"0000": dict(base)}}
+    gates, _ = matte_gates(plain, 0.01, 0.02)
+    assert "matte_refine_area" not in gates and "matte_refine_blocks" not in gates
+    good = {"pieces": {"0000": base | {"refine": "colour", "refine_area_loss": 0.001, "refine_blockiness": 1.05}}}
+    gates, _ = matte_gates(good, 0.01, 0.02)
+    assert gates["matte_refine_area"] and gates["matte_refine_blocks"]
+    cut = {"pieces": {"0000": base | {"refine": "colour", "refine_area_loss": 0.08, "refine_blockiness": 1.05}}}
+    gates, info = matte_gates(cut, 0.01, 0.02)
+    assert not gates["matte_refine_area"] and info["matte"]["refine_area_lost"] == ["0000"]
+    tiles = {"pieces": {"0000": base | {"refine": "colour", "refine_area_loss": 0.0, "refine_blockiness": 3.2}}}
+    gates, info = matte_gates(tiles, 0.01, 0.02)
+    assert not gates["matte_refine_blocks"] and info["matte"]["refine_blocky"] == ["0000"]

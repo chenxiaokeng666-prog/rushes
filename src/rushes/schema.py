@@ -294,7 +294,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "refine": (
             S,
-            "Alpha refinement before the matte is stored: colour = re-estimate the soft band from the local subject and "
+            "Experimental, off by default: on the benchmark clip it lowers bokeh_band_range but leaves visible seams and "
+            "carved holes on the head, hands and shoulders. Alpha refinement before the matte is stored: colour = re-estimate the soft band from the local subject and "
             "background colours of the frame (for coarse, low-resolution mattes); off = the engine's alpha as it is; "
             "auto = colour over a coarse engine (matte/mediapipe), off over every other (BiRefNet's alphas and cache keys "
             "stay as they were).",

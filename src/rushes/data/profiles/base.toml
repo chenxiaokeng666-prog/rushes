@@ -133,7 +133,7 @@ crossfade_ms = 10.0
 [matte]
 enabled = false
 engine = "matte/birefnet"
-refine = "auto"
+refine = "off"
 
 [matte.params]
 model = "auto"
