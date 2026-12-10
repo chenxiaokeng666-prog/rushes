@@ -462,6 +462,19 @@ def test_inserted_words_the_audio_does_not_hold_are_marked_unheard():
     assert all(w["aligned"] for w in out if not w.get("unheard"))
 
 
+def test_overlapping_unheard_intervals_are_clipped_without_shrinking_their_union():
+    truth, asr = _phantom_take(["But", "it"], 5)
+    asr[6]["t0"], asr[6]["t1"] = 5.9, 6.2
+    asr[7]["t0"], asr[7]["t1"] = 6.0, 6.3
+
+    out, _n = align.align_words(np.zeros(16000 * 26, dtype=np.float32), asr, fake_emitter(truth, 1300))
+
+    assert [w["w"] for w in out] == [w["w"] for w in asr]
+    assert all(out[k].get("unheard") for k in (6, 7))
+    assert [(out[k]["t0"], out[k]["t1"]) for k in (6, 7)] == [(5.9, 6.2), (6.2, 6.3)]
+    assert all(x["t1"] <= y["t0"] for x, y in zip(out, out[1:]))
+
+
 def test_a_misheard_word_is_never_dropped():
     """A substitution (the audio holds a word there, the recogniser wrote another) is not an insertion: dropping it
     would leave speech unexplained, so it stays (aligned: false, the recogniser's times)."""

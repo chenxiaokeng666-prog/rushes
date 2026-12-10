@@ -258,7 +258,9 @@ def _place_unaligned(out: list[dict], done: list[bool]) -> None:
     they start. Each keeps its recogniser times clamped into that room; with less than ``MIN_ROOM_S`` a word, the
     aligned words around the run give up their places (they join the run) until there is room; a run whose clamped
     times collapse is spread evenly over its room. Unheard words are fixed at their recogniser intervals so they
-    continue to protect the cut; aligned words that conflict with those intervals give up their places."""
+    continue to protect the cut; overlapping consecutive unheard intervals are made disjoint by clipping the later
+    start to the earlier end (and extending it by 1 ms when wholly contained). Aligned words that conflict with
+    those intervals give up their places."""
     n = len(out)
     letters = [bool(tokens_of(w["w"])) for w in out]
     had = list(done)
@@ -266,6 +268,9 @@ def _place_unaligned(out: list[dict], done: list[bool]) -> None:
     for k in range(n):
         if fixed[k]:
             out[k]["t0"], out[k]["t1"] = out[k]["asr_t0"], out[k]["asr_t1"]
+            if k > 0 and fixed[k - 1] and out[k]["t0"] < out[k - 1]["t1"]:
+                out[k]["t0"] = out[k - 1]["t1"]
+                out[k]["t1"] = max(out[k]["t1"], out[k]["t0"] + 0.001)
             done[k] = out[k]["aligned"] = False
 
     next_fixed_t0 = None
