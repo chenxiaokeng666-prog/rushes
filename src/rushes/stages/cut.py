@@ -147,11 +147,13 @@ def drop_slivers(
     """Drop sub-120 ms pause remnants; keep ones holding a whole word and grow them into safe adjacent gaps."""
     forbidden = forbidden or []
     out = [
-        p for p in pieces if p["src1"] - p["src0"] >= 0.12 or any(p["src0"] <= w["t0"] and w["t1"] <= p["src1"] for w in words)
+        p
+        for p in pieces
+        if p["src1"] - p["src0"] >= 0.12 - 1e-6 or any(p["src0"] <= w["t0"] and w["t1"] <= p["src1"] for w in words)
     ]
     for k, p in enumerate(out):
         short = 0.12 - (p["src1"] - p["src0"])
-        if short <= 0:
+        if short <= 1e-6:  # float noise: 0.12 s at 25/50 fps can read 0.11999999999999988
             continue
         lo = out[k - 1]["src1"] if k else 0.0
         hi = out[k + 1]["src0"] if k + 1 < len(out) else duration
@@ -189,7 +191,7 @@ def merge_small(pieces: list[dict], E: dict, forbidden: list[tuple[float, float]
             out.append(dict(p, sids=list(p["sids"])))
     for k, p in enumerate(out):
         short = E["min_piece"] - (p["src1"] - p["src0"])
-        if short <= 0:
+        if short <= 1e-6:  # float noise: 0.12 s at 25/50 fps can read 0.11999999999999988
             continue
         hi = out[k + 1]["src0"] if k + 1 < len(out) else p["src1"] + short
         lo = out[k - 1]["src1"] if k > 0 else 0.0
@@ -235,7 +237,7 @@ def validate(
     for a, b in zip(pieces, pieces[1:]):
         if b["src0"] < a["src1"] - 1e-6:
             rej.append(f"pieces overlap at {b['src0']:.2f}s")
-    if any(p["src1"] - p["src0"] < 0.12 for p in pieces):
+    if any(p["src1"] - p["src0"] < 0.12 - 1e-6 for p in pieces):
         rej.append("stutter: a piece shorter than 120 ms")
     for i in sorted(removed):
         w = words[i]

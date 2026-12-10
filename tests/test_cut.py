@@ -70,6 +70,19 @@ def test_sliver_with_a_whole_kept_word_grows_without_entering_cut_speech():
     assert out[0]["src1"] <= 1.0334
 
 
+def test_exact_120ms_piece_at_25_and_50_fps_is_not_a_stutter():
+    # 0.12 s built from frame steps reads 0.11999999999999988 at 25/50 fps; it must pass both drop_slivers and validate
+    for fps in (25.0, 50.0):
+        src0, src1 = 1.04, 1.16  # src1 - src0 == 0.11999999999999988
+        words = words_of([("yes", src0 + 0.01, src1 - 0.01)])
+        p = [{"src0": src0, "src1": src1, "sids": [0]}]
+        out = drop_slivers(p, words, fps, 2.0)
+        assert out and out[0]["src1"] - out[0]["src0"] >= 0.12 - 1e-6
+        sents = sentences_from_words(words)
+        rej, _ = validate(out, words, {0}, sents, E)
+        assert not any("stutter" in r for r in rej), rej
+
+
 def test_short_piece_grows_but_never_into_cut_speech():
     p = [{"src0": 1.0, "src1": 1.2, "sids": [0]}, {"src0": 5.0, "src1": 6.0, "sids": [1]}]
     out = merge_small(p, E, forbidden=[(1.3, 1.5)])
