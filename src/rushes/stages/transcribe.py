@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 from ..artifacts import write_artifact
-from ..hardware import asr_device
+from ..contract import RushesError
 from ..pipeline import Ctx, StageFailed, stage
 from ..util import jload, log, run, which
 
@@ -182,44 +183,33 @@ def whisper_cpp(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
 
 
 def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
-    try:
-        from faster_whisper import WhisperModel  # noqa: PLC0415
-    except ImportError as e:
+    """faster-whisper through the ``asr`` engine family (ADR 0017): a remote worker with CUDA first when one is
+    configured, then this machine's CUDA, then its CPU, with the busy policy and fallbacks recorded."""
+    import importlib.util  # noqa: PLC0415
+
+    from ..engines.asr import AsrReq  # noqa: PLC0415
+    from ..engines.ports import EngineError  # noqa: PLC0415
+
+    have = "faster_whisper" in sys.modules or importlib.util.find_spec("faster_whisper") is not None
+    if not have and not os.environ.get("RUSHES_REMOTE_URL"):
         raise StageFailed(
             'faster-whisper is not installed: pip install "rushes[asr]"',
             kind="missing_tool",
             fix='pip install "rushes[asr]" or put a transcript.json in the take folder',
-        ) from e
-    device, ctype = asr_device(ctx.p("hardware.accel", "auto"), ctx.caps)
-    root = os.environ.get("RUSHES_MODELS")
-    log(f"transcribe: faster-whisper {ctx.p('transcribe.model')} on {device}/{ctype}")
+        )
+    req = AsrReq(wav16, str(ctx.p("transcribe.model", "small")), str(ctx.p("transcribe.language", "en")), prompt)
     try:
-        model = WhisperModel(ctx.p("transcribe.model", "small"), device=device, compute_type=ctype, download_root=root)
-    except Exception as e:  # noqa: BLE001  GPU init failure -> CPU fallback
-        if device == "cpu":
-            raise
-        log(f"transcribe: {device} failed ({e}); falling back to CPU")
-        model = WhisperModel(ctx.p("transcribe.model", "small"), device="cpu", compute_type="int8", download_root=root)
-    lang = ctx.p("transcribe.language", "en")
-    # Decode here and hand over samples: given a path, faster-whisper decodes through PyAV, whose
-    # keyword API changed under it (av 19 dropped metadata_errors) and broke clean installs.
-    import soundfile as sf  # noqa: PLC0415
+        bound = ctx.engines.select("asr")
+    except RushesError as e:  # e.g. hardware.accel = cuda with no local CUDA and no worker offering it
+        log(f"transcribe: no asr backend for hardware.accel = {ctx.p('hardware.accel', 'auto')} ({e.message}); using the CPU")
+        from ..engines.asr import ASR  # noqa: PLC0415
+        from ..engines.ports import BoundEngine  # noqa: PLC0415
 
-    audio, _sr = sf.read(str(wav16), dtype="float32", always_2d=True)
-    segs, _ = model.transcribe(
-        audio.mean(axis=1),
-        language=None if lang == "auto" else lang,
-        word_timestamps=True,
-        vad_filter=False,
-        condition_on_previous_text=False,
-        initial_prompt=prompt,
-    )
-    words = []
-    for s in segs:
-        for w in s.words or []:
-            if w.word.strip():
-                words.append({"w": w.word.strip(), "t0": round(float(w.start), 3), "t1": round(float(w.end), 3)})
-    return words
+        bound = BoundEngine(ASR.engines()["asr/faster-whisper"], ("cpu",))
+    try:
+        return list(bound.run(req, ctx).words)
+    except EngineError as e:
+        raise StageFailed(f"transcribe: {e.message}", kind=e.envelope_kind, fix=e.fix) from e
 
 
 def align_ctc(ctx: Ctx, wav16: Path, words: list[dict]) -> list[dict]:
@@ -244,33 +234,42 @@ def _inputs(ctx: Ctx) -> list[Path]:
     return [ctx.w("voice.wav")] + ([side] if side else [])
 
 
+def asr_engine(ctx: Ctx) -> str:
+    """``transcribe.engine`` resolved: sidecar, whisper.cpp, faster-whisper or none."""
+    eng = ctx.p("transcribe.engine", "auto")
+    if eng != "auto":
+        return str(eng)
+    wm = os.environ.get("RUSHES_WHISPER_MODEL") or ctx.p("transcribe.whisper_cpp_model")
+    import importlib.util  # noqa: PLC0415
+
+    if _sidecar(ctx.take):
+        return "sidecar"
+    if (which("whisper-cli") or os.environ.get("RUSHES_WHISPER_BIN")) and wm:
+        return "whisper.cpp"
+    if importlib.util.find_spec("faster_whisper") or os.environ.get("RUSHES_REMOTE_URL"):
+        return "faster-whisper"  # a worker may run it although this machine has no faster-whisper
+    return "none"
+
+
 @stage(
     "transcribe",
-    reads=["transcribe", "hardware.accel", "lint.proper", *TRIM_KEYS],
+    reads=[
+        *("transcribe", "hardware.accel", "lint.proper", *TRIM_KEYS),
+        *("asr", "plugins.allow", "hardware.remote", "hardware.remote_families"),
+    ],
     inputs=_inputs,
     outputs=["work/words.json", "work/sentences.json"],
     tool="ffmpeg",
+    engine="asr",
+    uses_engine=lambda ctx: asr_engine(ctx) == "faster-whisper",
     needs=["work/voice.wav"],
     writes=["work/transcribe.json", "work/transcript.txt", "work/voice16.wav", "work/whisper*"],
     share=True,
 )
 def transcribe(ctx: Ctx) -> None:
     """Word-timed transcript in master-audio time: whisper.cpp, faster-whisper, or a sidecar transcript from the take folder."""
-    eng = ctx.p("transcribe.engine", "auto")
+    eng = asr_engine(ctx)
     side = _sidecar(ctx.take)
-    if eng == "auto":
-        wm = os.environ.get("RUSHES_WHISPER_MODEL") or ctx.p("transcribe.whisper_cpp_model")
-        import importlib.util  # noqa: PLC0415
-
-        eng = (
-            "sidecar"
-            if side
-            else "whisper.cpp"
-            if (which("whisper-cli") or os.environ.get("RUSHES_WHISPER_BIN")) and wm
-            else "faster-whisper"
-            if importlib.util.find_spec("faster_whisper")
-            else "none"
-        )
     log(f"transcribe: engine {eng}")
     wav16 = ctx.w("voice16.wav")
     if eng in ("whisper.cpp", "faster-whisper"):
