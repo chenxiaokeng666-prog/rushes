@@ -30,7 +30,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `encode` | string | `auto`, `cpu`, `cuda`, `vaapi`, `qsv`, `amf`, `videotoolbox` | Delivery encoder, apart from hardware.accel (which places models): auto = the best working encoder on this machine (an encoder-only accel such as vaapi first), whatever hardware.accel says; cpu = libx264/libx265/SVT-AV1; a named one falls back to the CPU when its probe fails. |
 | `codec` | string | `h264`, `hevc`, `av1` | Delivery video codec for the master. |
 | `quality` | integer | 0..51 | Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage. |
-| `max_memory_gb` | number | 0.. | Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM). |
+| `max_memory_gb` | number | 0.. | Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower). |
 | `schedule` | string | `dag`, `serial` | How a run orders its stages (ADR 0017): dag = each stage starts as soon as its inputs exist, independent stages run at once; serial = one at a time in the listed order (debugging). rushes run --serial and RUSHES_SERIAL=1 also force serial. |
 | `parallel` | integer | 0.. | Stages that may run at once on this machine's CPU (a local GPU and each remote worker run one at a time; hardware.max_memory_gb bounds the sum). 0 = auto: a quarter of the cores, 1 to 4. |
 | `remote` | string | `auto`, `off` | Remote GPU worker (docs/remote-workers.md): auto uses the worker named by RUSHES_REMOTE_URL when one is set; off keeps every engine on this machine, whatever the environment says. The URL and token stay in environment variables, never in a profile. |
@@ -49,6 +49,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `range_max_gb` | number | 0.. | Size cap, in GB, of the per-piece range cache that heavy engines (matte, depth, ...) share in the user cache folder; least-recently-used entries are pruned past it. `rushes cache gc` prunes on demand. |
+
+## [models]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `auto_fetch_core` | boolean |  | Fetch a missing permissive model a stage needs (the core set: `rushes models fetch --core`; the thumbnail cut-out's BiRefNet) on first need, with progress events, instead of degrading with a warning. Off by default: runs never touch the network unless this is on. |
 
 ## [ingest]
 
@@ -211,6 +217,15 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `min_gap` | number | 0.. | Seconds at least between two link cards (a mention too soon waits for the next one). |
 | `hold` | number | 0.5..60 | Seconds a card stays, clamped to its template's hold window. |
 
+## [moves]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `style` | string | `subtle`, `energetic`, `off` | moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min and max_upscale. |
+| `max_per_min` | number | 0..30 | moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow the cut). 0 = the style's preset (subtle 3, energetic 8). |
+| `max_upscale` | number | 0..2 | moves: the largest effective upscale (scale / source pixels per output pixel) a move may add past the source resolution; qa fails above it. 0 = the style's preset (subtle 1.10, energetic 1.15). A 4K source on a 1080p master has 2x headroom, so its moves stay lossless. |
+| `over_headroom` | string | `cap`, `warn` | moves: cap (scale at most headroom x max_upscale) or warn (keep the planned scale; qa reports the upscale and fails above max_upscale). |
+
 ## [camoverlay]
 
 | Key | Type | Allowed | What it does |
@@ -240,7 +255,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `outline` | number | 0..0.3 | Outline width as a share of the font size. |
 | `srt` | boolean |  | Write captions.srt for platform caption tracks. |
 | `vtt` | boolean |  | Write captions.vtt. |
-| `max_cps` | number | 5.. | Lint: maximum reading speed in characters per second. |
+| `max_cps` | number | 5.. | Maximum reading speed in characters per second (spaces count): short cues extend into the gap or merge with a neighbour to meet it; a cue whose speech is faster still is flagged fast. qa gate caption_timing. |
+| `min_duration` | number | 0.1..5 | Shortest caption cue (s); shorter cues extend into the gap or merge. |
+| `max_duration` | number | 1..30 | Longest caption cue (s); longer cues split. |
+| `min_gap_frames` | integer | 0..30 | Smallest gap between consecutive cues, in output frames. |
+| `pause_split` | number | 0.1..5 | A pause longer than this (s) ends a caption phrase. |
+| `max_late` | number | 0..2 | Longest a cue may start after its first word (s); past it the previous cue gives way (ends early, flagged short). qa gate caption_timing. |
 | `place` | string | `auto`, `off` | auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then candidates); off = every cue at position. |
 | `candidates` | array |  | Alternative baselines (shares of the frame height) tried after position, in order. |
 | `busy` | number | 0..1 | Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only). |

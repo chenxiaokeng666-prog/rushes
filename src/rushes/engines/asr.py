@@ -58,7 +58,10 @@ def faster_whisper(req: AsrReq, ctx: EngineCtx) -> AsrRes:
 
     device, ctype = ("cuda", "float16") if ctx.backend == "cuda" else ("cpu", "int8")
     ctx.log(f"faster-whisper {req.model} on {device}/{ctype}")
-    model = WhisperModel(req.model, device=device, compute_type=ctype, download_root=os.environ.get("RUSHES_MODELS"))
+    from ..stages.transcribe import _quiet_hub  # noqa: PLC0415  (no HF_TOKEN nag while the model loads)
+
+    with _quiet_hub():
+        model = WhisperModel(req.model, device=device, compute_type=ctype, download_root=os.environ.get("RUSHES_MODELS"))
     # Decode here and hand over samples: given a path, faster-whisper decodes through PyAV, whose keyword API changed
     # under it (av 19 dropped metadata_errors) and broke clean installs.
     audio, _sr = sf.read(str(req.audio), dtype="float32", always_2d=True)

@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from rushes.contract import RushesError
 from rushes.events import FRAME_EVERY_S, LIVE_WIDTH, Events, check_sequence, validate
 
 from .conftest import has_ffmpeg
@@ -150,3 +151,22 @@ def test_engine_run_reports_device(ctx_factory):
     b.note_engine(ctx, "cpu")
     dev = [json.loads(x) for x in sink.getvalue().splitlines() if '"device"' in x]
     assert dev and dev[0]["backend"] == "cpu" and dev[0]["engine"] == "matte/fake"
+
+
+def test_notice_event_validates_and_sits_inside_its_stage(run):
+    ev, sink, out, _ = run
+    ev.notice("warning", "no face model", fix="rushes models fetch --core")  # outside a stage: nothing
+    ev.stage_start("matte", "picture")
+    ev.notice("warning", "analyze: no face model (yunet)", fix="rushes models fetch --core", models=["yunet"])
+    ev.done("miss")
+    ev.stage_start("render", "derived")
+    ev.done("miss")
+    ev.end_run(True, None)
+    evs = _events(sink)
+    (n,) = [e for e in evs if e["type"] == "notice"]
+    assert n == {**n, "stage": "matte", "kind": "warning", "fix": "rushes models fetch --core", "models": ["yunet"]}
+    assert check_sequence(evs) == []
+    with pytest.raises(RushesError):
+        validate({**n, "kind": "shout"})
+    with pytest.raises(RushesError):
+        validate({k: v for k, v in n.items() if k != "message"})

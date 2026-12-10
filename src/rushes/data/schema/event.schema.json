@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.event/1",
   "title": "Run event (rushes run --events, work/events.ndjson)",
-  "description": "One line of the progress event stream. A run is run_start, then per stage: start, any number of progress / preview / gate / frame / device, exactly one terminal event (done or error), and finally run_end. In a dag run (ADR 0017) stages overlap and a stage may announce waiting before its start. seq increases by one per event within a run.",
+  "description": "One line of the progress event stream. A run is run_start, then per stage: start, any number of progress / preview / gate / frame / device / notice, exactly one terminal event (done or error), and finally run_end. In a dag run (ADR 0017) stages overlap and a stage may announce waiting before its start. seq increases by one per event within a run.",
   "type": "object",
   "required": [
     "schema",
@@ -22,10 +22,13 @@
         "progress",
         "preview",
         "gate",
+        "considering",
+        "decided",
         "done",
         "error",
         "frame",
         "device",
+        "notice",
         "waiting",
         "run_end"
       ]
@@ -136,7 +139,7 @@
     },
     "message": {
       "type": "string",
-      "description": "progress: short human text; error / run_end (could not start): what went wrong."
+      "description": "progress: short human text; notice: what degraded and why; considering / decided: what is being decided; error / run_end (could not start): what went wrong."
     },
     "path": {
       "type": "string",
@@ -145,7 +148,7 @@
     },
     "kind": {
       "type": "string",
-      "description": "preview: image or video; frame: frame, matte or overlay; error: the error kind (as in the envelope); run_end: why the run could not start (locked)."
+      "description": "preview: image or video; frame: frame, matte or overlay; notice: warning or notice; error: the error kind (as in the envelope); run_end: why the run could not start (locked)."
     },
     "gate": {
       "type": "string",
@@ -178,7 +181,7 @@
     },
     "fix": {
       "type": "string",
-      "description": "error / run_end (could not start): what to do about it."
+      "description": "error / notice / run_end (could not start): what to do about it (notice: one command)."
     },
     "failed": {
       "type": [
@@ -186,6 +189,45 @@
         "null"
       ],
       "description": "run_end: the stage that failed, null when ok."
+    },
+    "candidates": {
+      "type": "array",
+      "description": "considering / decided: the options under evaluation (stage-defined objects or values)."
+    },
+    "criteria": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "considering / decided: what the options are judged on."
+    },
+    "scores": {
+      "type": "array",
+      "description": "considering / decided: a score or evidence per candidate, in candidate order."
+    },
+    "chosen": {
+      "description": "decided: the chosen option (null when every candidate was rejected)."
+    },
+    "reason": {
+      "type": "string",
+      "description": "decided: why, in one line."
+    },
+    "rejected": {
+      "type": "array",
+      "description": "decided: the options not taken."
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "decided: 0-1."
+    },
+    "decision_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "decided: the R2 decision id (rushes.decision-id/1, e.g. move:0123456789), reversible; null when nothing was placed."
     },
     "t_out": {
       "type": "number",
@@ -201,6 +243,14 @@
       "type": "string",
       "minLength": 1,
       "description": "device: the engine id (<family>/<name>)."
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "notice: the model ids it is about (missing models)."
     },
     "lane": {
       "type": "string",
@@ -523,6 +573,86 @@
               "publish_refused",
               "stage_failed",
               "usage"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "considering"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "candidates"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "decided"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "reason"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "notice"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "kind",
+          "message",
+          "fix"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "warning",
+              "notice"
             ]
           }
         }

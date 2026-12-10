@@ -228,6 +228,31 @@ def unavailable_reason(engine_id: str | None = None) -> str:
     return "; ".join(parts) or "no face engine passed its probe"
 
 
+_RUNTIME = {"face/yunet": "onnxruntime", "face/mediapipe": "mediapipe"}  # built-in engines: the module they import
+
+
+def missing_models() -> list[str]:
+    """Core-set models a registered face engine needs here and that are not downloaded, for engines whose runtime is
+    installed (a missing runtime is not fixed by a download). What `rushes.models.degraded` names when the analyze
+    stage finds no face engine."""
+    from ..models import core_ids  # noqa: PLC0415
+
+    try:
+        core = set(core_ids())
+    except Exception:  # noqa: BLE001 - an unreadable registry: nothing to offer
+        return []
+    out: list[str] = []
+    for eid, eng in FACE.engines().items():
+        mod = _RUNTIME.get(eid)
+        if mod and not _have(mod):
+            continue
+        for w in eng.manifest.weights:
+            mid = str(w).split(":")[0]
+            if mid in core and mid not in out and not _model_ok(mid):
+                out.append(mid)
+    return out
+
+
 # ------------------------------------------------------------------------------------------------- YuNet
 YUNET_SIZE = 640  # the 2023mar ONNX export has a fixed 640x640 input; frames are letterboxed into it
 _STRIDES = (8, 16, 32)

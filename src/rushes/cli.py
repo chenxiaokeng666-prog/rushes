@@ -7,7 +7,7 @@
   rushes profile list|show|explain|diff|validate|new|schema
   rushes doctor                                     hardware, accelerators and installed tools
   rushes deps check|bump|docs                       component registry and update tracker
-  rushes models list|fetch|path [id]                hash-verified model weights (fetch is the only download)
+  rushes models list|fetch|path [id] [--core]       hash-verified model weights (fetch is the only download)
   rushes review <take-dir> --profile ...            review pack for agents: strips at each cut, gate table
   rushes signoff cut|look|package|status <take-dir>  staged sign-off before the final render (review.signoff)
   rushes review-pack <take-dir> --profile ...       every decision of the edit with a stable id (work/draft/review.json)
@@ -275,17 +275,29 @@ def cmd_profile(args: argparse.Namespace) -> int:
     raise RushesError("usage", f"unknown profile action {a}")
 
 
+def _missing_core_models() -> list[str]:
+    """Core-set model ids not downloaded yet (offline); [] when the registry cannot be read."""
+    from . import models  # noqa: PLC0415
+
+    try:
+        return models.missing_core()
+    except (OSError, ValueError, KeyError, RushesError):
+        return []
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     from .hardware import (  # noqa: PLC0415
         STAGE_BACKENDS,
         asr_device,
         detect,
         max_memory_gb,
+        memory_source,
         ort_providers,
         pick_encoder,
         stage_plan,
         suggest_profile,
     )
+    from .models import CORE_CMD  # noqa: PLC0415
     from .profiles import load  # noqa: PLC0415
 
     caps = detect(probe_encoders=True)
@@ -305,7 +317,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         plan_warnings = [w for v in stages.values() for w in v["warnings"]]
     except ProfileError as e:
         plan_warnings = [f"per-stage plan unavailable: profile {args.profile or 'talking-head'} is invalid: {e}"]
-    budget = max_memory_gb(prof.get("hardware.max_memory_gb", 0) if prof else 0)
+    core_missing = _missing_core_models()
+    core_warn = [f"core models missing ({', '.join(core_missing)}): {CORE_CMD}"] if core_missing else []
+    mem_gb, mem_from = memory_source()
+    budget = max_memory_gb(prof.get("hardware.max_memory_gb", 0) if prof else 0, total_gb=mem_gb)
     data = {
         "caps": caps,
         "suggested_hardware_profile": suggest_profile(caps),
@@ -313,17 +328,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "stage_backends": STAGE_BACKENDS,
         "stage_plan": stages,
         "max_memory_gb": round(budget, 1),
+        "memory_limit": {"gb": round(mem_gb, 1), "source": mem_from},
+        "core_models": {"missing": core_missing, "fix": CORE_CMD},
         "hyperframes": _hyperframes_status(),
     }
     if args.json:
         if not caps["tools"]["ffmpeg"]:
             err = RushesError("missing_tool", "ffmpeg not found", fix="install ffmpeg 6+ and put it on PATH")
             return emit(envelope("doctor", False, data, err))
-        _out(args, data, "", warnings=plan_warnings)
+        _out(args, data, "", warnings=list(caps.get("device_hints") or []) + core_warn + plan_warnings)
         return 0
     L = [f"rushes {__version__} on {caps['os']} {caps['machine']}, {caps['cpu_count']} CPUs"]
     L.append("GPUs: " + (", ".join(f"{k}: {'; '.join(v['devices'])}" for k, v in caps["gpus"].items()) or "none (CPU baseline)"))
     L.append(f"Vulkan: {'yes' if caps['vulkan'] else 'no'}   VAAPI device: {caps['vaapi_device'] or 'none'}")
+    L.extend(f"  warning: {h}" for h in caps.get("device_hints") or [])
     ff = caps["ffmpeg"]
     if ff.get("present"):
         L.append(f"ffmpeg: {ff['version']}")
@@ -346,6 +364,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"hyperframes {hf['pin']}: "
         + ("installed, telemetry off" if hf["ok"] else f"not ready ({hf['reason']}); run: rushes tools install hyperframes")
     )
+    L.extend(core_warn or ["core models: all fetched"])
     L.append("python extras: " + ", ".join(f"{k}{'' if v else ' (-)'}" for k, v in caps["python"].items()))
     if caps["onnxruntime_providers"]:
         L.append(f"onnxruntime providers: {', '.join(caps['onnxruntime_providers'])}")
@@ -353,7 +372,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"suggested hardware profile: {data['suggested_hardware_profile']}  (rushes run ... --hardware {data['suggested_hardware_profile']})"
     )
     L.append(f"with accel={accel}: " + "; ".join(f"{k}: {v}" for k, v in plan.items()))
-    L.append(f"memory budget per stage: {budget:.1f} GB (hardware.max_memory_gb, 0 = 60 % of RAM)")
+    L.append(
+        f"memory budget per stage: {budget:.1f} GB (hardware.max_memory_gb, 0 = 60 % of usable RAM: "
+        f"{mem_gb:.1f} GB from {mem_from})"
+    )
     L.append("per-stage plan:")
     L.extend(f"  warning: {w}" for w in plan_warnings if not stages)
     for fam, e in stages.items():
@@ -449,14 +471,47 @@ def cmd_models(args: argparse.Namespace) -> int:
             ),
         )
         return 0
+    if args.action == "fetch" and args.core:
+        if args.id:
+            raise RushesError(
+                "usage", f"models fetch takes a model id or --core, not both ({args.id} --core)", fix="drop one of them"
+            )
+        return _models_fetch_core(args)
     if not args.id:
-        raise RushesError("usage", f"models {args.action} needs a model id", fix="rushes models list")
+        fix = "rushes models list" + ("; or rushes models fetch --core for the core set" if args.action == "fetch" else "")
+        raise RushesError("usage", f"models {args.action} needs a model id", fix=fix)
     if args.action == "path":
         p = models.model_path(args.id)
         _out(args, {"id": args.id, "path": str(p)}, str(p))
         return 0
     p = models.fetch(args.id, accept_licence=args.accept_licence)
     _out(args, {"id": args.id, "path": str(p)}, str(p))
+    return 0
+
+
+def _models_fetch_core(args: argparse.Namespace) -> int:
+    """``rushes models fetch --core``: every missing core-set model, verified, with progress on stderr."""
+    import sys  # noqa: PLC0415
+
+    from . import models  # noqa: PLC0415
+
+    shown: dict[str, int] = {}
+
+    def progress(mid: str, name: str, done: int, total: int) -> None:
+        pct = int(100 * done / total) if total else 100
+        if pct >= shown.get(name, -10) + 10 or done >= total:
+            shown[name] = pct
+            print(f"{mid}: {name} {done / 1e6:.1f}/{total / 1e6:.1f} MB ({pct}%)", file=sys.stderr, flush=True)
+
+    reg = models.load()
+    fetched = models.fetch_core(registry=reg, progress=progress)
+    data = {"core": models.core_ids(reg), "fetched": fetched, "missing": models.missing_core(reg)}
+    text = (
+        "\n".join(f"fetched {r['id']}: {r['path']}" for r in fetched)
+        if fetched
+        else f"core models: all fetched ({', '.join(data['core'])})"
+    )
+    _out(args, data, text)
     return 0
 
 
@@ -912,6 +967,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("action", choices=["list", "fetch", "path"])
     p.add_argument("id", nargs="?")
     p.add_argument("--accept-licence", action="store_true", help="fetch: accept a non-permissive (plugin-tier) model licence")
+    p.add_argument("--core", action="store_true", help="fetch: every missing model of the core set (small, permissive)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_models)
 

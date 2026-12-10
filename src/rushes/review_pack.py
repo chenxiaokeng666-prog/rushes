@@ -3,8 +3,9 @@
 The pack is ``work/draft/review.json`` (``rushes.review_pack/1``) plus ``review.md``, a readable summary. It lists the
 kept pieces (``cut:``), the sentences the edit left out (``removed:``), the word-level trims inside kept sentences
 (``trim:``: fillers, repeats, false starts, cut or kept), chapters (``chapter:``), caption cues
-(``caption:``), graphics (``graphic:<kind>:``) and the other overlays (``overlay:<kind>:``), each with its source and
-output times. Feedback refers to decisions by these ids.
+(``caption:``), graphics (``graphic:<kind>:``), the other overlays (``overlay:<kind>:``) and, when the moves stage
+placed any, the camera moves (``move:``; push-in, punch-in, ken-burns), each with its source and output times.
+Feedback refers to decisions by these ids.
 
 Scheme ``rushes.decision-id/1`` (docs/reference/review-pack.md). Every entry has two hashes:
 
@@ -12,7 +13,7 @@ Scheme ``rushes.decision-id/1`` (docs/reference/review-pack.md). Every entry has
   the decision's ``key``, a take-time anchor only (never output time, never list position):
   cut = rush + source span; removed = the sentence's span; trim = rush + the removed words' span; chapter = the plan's sentence (its start word);
   caption = the source word it starts on; graphic = kind + the word (or sentence, or the end) it is tied to;
-  overlay = owner + kind + source start.
+  overlay = owner + kind + source start; move = kind + rush + the Take time of its first frame.
 - ``rev`` answers *what it is now*: 8 hex digits over everything a person can change about it (text, title, params,
   box, placement, duration, end ...). Editing a caption's text keeps its id and changes its rev.
 
@@ -41,7 +42,7 @@ from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, canon, decision_key, dige
 from .timeline import _EPS, Piece, from_dicts, output_fps
 from .util import jload
 
-KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays")
+KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves")
 PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
@@ -125,13 +126,17 @@ class Anchors:
         return None if s is None else self.snap(s[0], s[1], 0.5 / self.fps + 0.001)
 
 
-def caption_cues(words_out: list[list], max_chars: int, lines: int) -> list[dict]:
+def caption_cues(words_out: list[list], max_chars: int, lines: int, cuts: list[float] | None = None) -> list[dict]:
     """The captions stage's cues (``t0``, ``t1``, ``text``) rebuilt from the output-time words, chunked as the stage
-    does. Only for captions.json files without their own ``cues`` list (older runs)."""
+    does (``cuts``: the output times of the joins between pieces). Only for captions.json files without their own
+    ``cues`` list (older runs)."""
     from .stages.captions import chunk_words, cue_records  # noqa: PLC0415
 
-    chunks = chunk_words(words_out, int(max_chars), int(lines))
-    return [{k: c[k] for k in ("t0", "t1", "text")} for c in cue_records(chunks, [], max_chars, lines)]
+    chunks = chunk_words(words_out, int(max_chars), int(lines), cuts=cuts or ())
+    recs = cue_records(chunks, [], max_chars, lines)
+    # t0 is the first word's start (how older runs timed it): the id anchor snaps to that word, never to a frame-snapped
+    # or pushed cue start
+    return [{"t0": ch[0][0], "t1": c["t1"], "text": c["text"]} for ch, c in zip(chunks, recs)]
 
 
 # ------------------------------------------------------------------------------------------------ ids
@@ -196,6 +201,7 @@ def pack(
     edits_cut: set[int] | None = None,
     stale: set[str] | None = None,
     trims: list[dict] | None = None,
+    moves: list[dict] | None = None,
 ) -> dict:
     """The review pack of one edit (pure: no file access).
 
@@ -431,8 +437,34 @@ def pack(
         "graphics": gfx,
         "overlays": ovs,
     }
+    if moves:  # camera moves (work/moves.json): the same ids the moves stage gave them
+        mv = []
+        for m in moves:
+            src = m.get("src0")
+            key = m.get("key") or [m["kind"], m.get("rush", "main"), ms(float(src)) if src is not None else None]
+            e = entry(
+                key,
+                [m["scale0"], m["scale1"], m["ease"], int(m["f1"]) - int(m["f0"]), m["centre"]],
+                "take" if src is not None else "out",
+                kind=str(m["kind"]),
+                out0=_r(m["out0"]),
+                out1=_r(m["out1"]),
+                src=_r(src) if src is not None else None,
+                scale0=float(m["scale0"]),
+                scale1=float(m["scale1"]),
+                ease=str(m["ease"]),
+                reason=str(m.get("reason", "")),
+                ref=str(m.get("id", "")),
+                stale="moves" in stale,
+                _ord=[int(m["f0"])],
+            )
+            mv.append(e)
+        mv.sort(key=lambda e: e["out0"])
+        out["moves"] = mv
     for name, entries in out.items():
-        if name in PREFIX:
+        if name == "moves":
+            assign_ids(entries, lambda e: "move")
+        elif name in PREFIX:
             assign_ids(entries, lambda e, p=PREFIX[name]: p)
         else:
             base = "graphic" if name == "graphics" else "overlay"
@@ -539,6 +571,9 @@ def build(
     if (work / "trims.json").exists():
         trims = read_artifact(work / "trims.json", "trims")
         inputs.append("work/trims.json")
+    mvs = read_artifact(work / "moves.json", "moves") if (work / "moves.json").exists() else None
+    if mvs and mvs.get("moves"):
+        inputs.append("work/moves.json")
     edits_cut: set[int] = set()
     if take is not None and (Path(take) / "edits.json").exists():
         edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
@@ -562,17 +597,21 @@ def build(
     if cap is not None and cues is None:
         wp = work / "words_out.json"
         if wp.exists():
-            cues = caption_cues(read_artifact(wp, "words_out"), max_chars, lines)
+            cuts = [float(p["out1"]) for p in edl["pieces"][:-1]]
+            cues = caption_cues(read_artifact(wp, "words_out"), max_chars, lines, cuts)
             inputs.append("work/words_out.json")
             cap_src = "work/words_out.json"
             warnings.append(
                 "captions.json has no cue list (written by an older rushes): cues rebuilt from words_out.json with "
-                f"captions.max_chars={max_chars}, lines={lines}; ids anchor on snapped times; re-run captions for exact cues"
+                f"captions.max_chars={max_chars}, lines={lines} and today's caption reading rules (the older run may "
+                "have grouped and timed them differently); ids anchor on snapped times; re-run captions for exact cues"
             )
     if cues:
         check(cap_src, "captions", "captions")
     if gfx and gfx.get("cues"):
         check("work/graphics.json", "graphics", "graphics")
+    if mvs and mvs.get("moves"):
+        check("work/moves.json", "moves", "camera moves")
     placement = ((cap or {}).get("placement") or {}).get("cues") or None
     ovs = []
     odir = work / "overlays"
@@ -598,6 +637,7 @@ def build(
         edits_cut=edits_cut,
         stale=stale,
         trims=(trims or {}).get("items") if trims else None,
+        moves=(mvs or {}).get("moves") or None,
     )
     dest = Path(dest) if dest else work / DRAFT_DIR
     draft = sorted((work / DRAFT_DIR).glob("*.mp4")) if (work / DRAFT_DIR).is_dir() else []
@@ -721,6 +761,20 @@ def markdown(p: dict) -> str:
                 ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
             ]
             for e in p["overlays"]
+        ],
+    )
+    table(
+        "Camera moves",
+        ["n", "id", "output", "move", "why"],
+        [
+            [
+                e["n"],
+                _idc(e),
+                f"{_tc(e['out0'])}-{_tc(e['out1'])}",
+                f"{e['kind']} {e['scale0']:.2f}-{e['scale1']:.2f}x",
+                e["reason"],
+            ]
+            for e in p.get("moves") or []
         ],
     )
     table(

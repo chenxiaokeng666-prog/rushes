@@ -18,6 +18,7 @@ from ..stages.picture import fit_chain
 from ..timeline import Piece
 from ..util import log
 from . import ff
+from .camera import Seg, move_filter
 from .compose import ass_filter, run_chain
 
 
@@ -27,7 +28,14 @@ def piece_starts(pieces: list[Piece], fps: float, offset: float = 0.0) -> list[t
     return [(max(0, round((p.src0 + offset) * f)), p.frames) for p in pieces if p.frames > 0]
 
 
-def cut_chain(inp: str, runs: list[tuple[int, int]], fps: float, out: str, prefix: str, colour: Colour | None = None) -> str:
+def cut_chain(
+    inp: str,
+    runs: list[tuple[int, int]],
+    fps: float,
+    out: str,
+    prefix: str,
+    colour: Colour | None = None,
+) -> str:
     """``[inp]`` -> the runs back to back -> ``[out]`` with PTS N / rate (one decode, split per piece)."""
     r = fps_rational(fps)
     k = len(runs)
@@ -52,12 +60,16 @@ def video_graph(
     cam_input: bool,
     main_offset: float = 0.0,
     colour: Colour | None = None,
+    moves: list[Seg] | None = None,
 ) -> str:
-    """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``."""
+    """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``. ``moves`` apply to the
+    main picture only, never to the camera picture-in-picture or the captions."""
     W, H = plan["width"], plan["height"]
+    total = sum(p.frames for p in pieces)
+    mv = move_filter(moves or [], 0, total)  # on output frames, after the picture plan, before the fit (window path)
     g = [
         cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour),
-        "[cut]null" + "".join("," + x for x in plan["pre"]) + "[in]",
+        "[cut]null" + "".join("," + x for x in [*plan["pre"], *([mv] if mv else [])]) + "[in]",
         fit_chain(plan["fit"], W, H),
     ]
     last = "out"

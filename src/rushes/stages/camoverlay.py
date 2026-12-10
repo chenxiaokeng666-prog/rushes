@@ -41,6 +41,8 @@ from ..media import fps_rational, output_colour, probe, video_stream
 from ..picture import camoverlay as C
 from ..pipeline import Ctx, StageFailed, stage
 from ..range_cache import piece_range
+from ..render.camera import cover_region
+from ..render.moves_io import load_segments, moves_input
 from ..timeline import load_pieces, output_fps
 from ..util import log
 from .matte import _coverage, _has_face, rush_frames
@@ -58,7 +60,7 @@ def _cutout(profile: object) -> bool:
 
 
 def _needs(profile: object) -> list[str]:
-    base = ["work/ingest.json", "work/edl.json", "work/analysis.json"]
+    base = ["work/ingest.json", "work/edl.json", "work/analysis.json", "work/moves.json"]
     return base + (["work/matte.json", "work/matte/**"] if _cutout(profile) else [])
 
 
@@ -67,6 +69,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     # whenever its alpha files can, so the piece files need no fingerprint of their own. Only the cut-out reads it.
     paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json")]
     paths += [ctx.w("matte.json")] if _cutout(ctx.profile) else []
+    paths += moves_input(ctx)  # the corner scores follow the camera moves (only when one is placed)
     try:
         ing = json.loads(ctx.w("ingest.json").read_text())
     except (OSError, ValueError):
@@ -272,6 +275,8 @@ def camoverlay(ctx: Ctx) -> None:
     mw, mh = display_size(main_path)
     fit = str(ctx.p("picture.fit") or "pad")
     regions = {side: to_source(r, (mw, mh), (W, H), fit) for side, r in regions_out.items()}
+    segs = load_segments(ctx)  # the base picture's camera moves: score every source area the corner can show
+    regions = {side: cover_region(r, segs) for side, r in regions.items()} if segs else regions
 
     # sentence groups over every drawn piece (never across a skipped one), scored in one decode, corners chosen once:
     # the side and the last placement time carry through skipped pieces, so min_dwell holds across them
