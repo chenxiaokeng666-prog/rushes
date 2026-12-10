@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -217,6 +218,8 @@ def test_public_url_validation_rejects_non_public_targets(url, address):
         ("::ffff:10.0.0.1", False),
         ("2002:0a00:0001::1", False),
         ("2001:0000:0808:0808:0000:0000:f5ff:fffe", False),
+        ("2606:4700:4700:0:0:5efe:a00:1", False),
+        ("2606:4700:4700:0:200:5efe:808:808", False),
         ("0.0.0.0", False),
         ("100.64.0.1", False),
         ("198.18.0.1", False),
@@ -485,6 +488,49 @@ def test_capture_deadline_kills_a_wedged_browser_start_process_group(tmp_path, m
     with pytest.raises(ProcessLookupError):
         os.killpg(group, 0)
     assert "playwright.sync_api" not in sys.modules
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process inspection; Windows cleanup is taskkill /T /F")
+def test_capture_deadline_kills_chromium_after_it_has_started(tmp_path, monkeypatch):
+    from rushes.cards import BrowserUnavailableError, browser_info, capture_page
+
+    info = browser_info()
+    if info["playwright"] == "missing" or not info["chromium_exists"]:
+        pytest.skip("Playwright Chromium is not installed")
+    wedge_file = tmp_path / "browser-processes.json"
+    monkeypatch.setenv("_RUSHES_TEST_CARDS_WEDGE_PAGE", str(wedge_file))
+    try:
+        with pytest.raises(TimeoutError, match="deadline"):
+            capture_page(
+                "https://example.com/page",
+                "field note",
+                day="2026-12-10",
+                root=tmp_path / "cache",
+                timeout_ms=5000,
+                resolver=_public_resolver,
+            )
+    except BrowserUnavailableError as error:
+        pytest.skip(f"Chromium cannot start in this environment: {type(error).__name__}")
+
+    processes = json.loads(wedge_file.read_text())["descendants"]
+
+    def process_name(pid):  # noqa: ANN001
+        result = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], check=False, capture_output=True, text=True, timeout=1)
+        return Path(result.stdout.strip()).name.casefold()
+
+    chromium = {
+        process["pid"]
+        for process in processes
+        if any(name in process["name"].casefold() for name in ("chrome", "chromium", "headless_shell"))
+    }
+    assert chromium, processes
+    deadline = time.monotonic() + 2
+    alive = set(chromium)
+    while alive and time.monotonic() < deadline:
+        alive = {pid for pid in alive if process_name(pid)}
+        if alive:
+            time.sleep(0.02)
+    assert not alive
 
 
 def test_python_fetch_pins_the_connection_to_the_validated_ip_during_rebinding():

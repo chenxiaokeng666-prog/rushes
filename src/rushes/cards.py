@@ -335,6 +335,9 @@ def _public_address(raw: object) -> bool:
     except ValueError:
         return False
     if isinstance(address, ipaddress.IPv6Address):
+        iid_prefix = (int(address) >> 32) & 0xFFFFFFFF
+        if iid_prefix in (0x00005EFE, 0x02005EFE):
+            return False
         if address in ipaddress.IPv6Network("64:ff9b:1::/48"):
             return False
         embedded = address.ipv4_mapped or address.sixtofour
@@ -958,13 +961,91 @@ def browser_executable_info(executable: Path) -> dict:
     return info
 
 
-def _kill_browser_group(process: subprocess.Popen) -> None:
-    if os.name == "posix":
+def _descendant_processes(roots: set[int]) -> set[int]:
+    """Snapshot descendants of roots without trusting process-group membership."""
+    roots = {pid for pid in roots if pid > 0}
+    found: set[int] = set()
+    pending = list(roots)
+    if sys.platform.startswith("linux"):
+        while pending:
+            parent = pending.pop()
+            try:
+                child_files = (Path("/proc") / str(parent) / "task").glob("*/children")
+                children = {int(pid) for child_file in child_files for pid in child_file.read_text().split() if pid.isdigit()}
+            except OSError:
+                continue
+            new = children - roots - found
+            found.update(new)
+            pending.extend(new)
+        return found
+
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed system process-list command
+            ["ps", "-Ao", "pid=,ppid="],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return found
+    children_by_parent: dict[int, set[int]] = {}
+    for line in result.stdout.splitlines():
+        try:
+            pid, parent = map(int, line.split())
+        except ValueError:
+            continue
+        children_by_parent.setdefault(parent, set()).add(pid)
+    while pending:
+        new = children_by_parent.get(pending.pop(), set()) - roots - found
+        found.update(new)
+        pending.extend(new)
+    return found
+
+
+def _kill_browser_tree(process: subprocess.Popen) -> None:
+    if os.name == "nt":  # pragma: no cover - exercised on Windows CI
+        try:
+            subprocess.run(  # noqa: S603 - fixed system process-tree termination command
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                process.kill()
+            except OSError:
+                pass
+    elif os.name == "posix":
+        descendants = _descendant_processes({process.pid})
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except OSError:
             pass
-    else:  # pragma: no cover - CI exercises POSIX process groups
+        own_group = os.getpgrp()
+        for _ in range(2):
+            descendants.update(_descendant_processes({process.pid, *descendants}))
+            groups: set[int] = set()
+            for pid in descendants:
+                try:
+                    group = os.getpgid(pid)
+                except OSError:
+                    continue
+                if group != own_group:
+                    groups.add(group)
+            for group in groups:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except OSError:
+                    pass
+        for pid in descendants:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    else:  # pragma: no cover - supported subprocess platforms are POSIX and Windows
         try:
             process.kill()
         except OSError:
@@ -1058,12 +1139,12 @@ def _run_browser(request: dict, timeout_ms: int, *, resolver=socket.getaddrinfo,
             start_new_session=os.name == "posix",
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
         )
-        selector = selectors.DefaultSelector()
-        if process.stdout is None:
-            _kill_browser_group(process)
-            raise RuntimeError("browser worker response pipe is unavailable")
-        selector.register(process.stdout, selectors.EVENT_READ)
+        selector = None
         try:
+            selector = selectors.DefaultSelector()
+            if process.stdout is None:
+                raise RuntimeError("browser worker response pipe is unavailable")
+            selector.register(process.stdout, selectors.EVENT_READ)
             while process.poll() is None:
                 remaining = _remaining_seconds(deadline, time.monotonic)
                 events = selector.select(remaining)
@@ -1092,12 +1173,10 @@ def _run_browser(request: dict, timeout_ms: int, *, resolver=socket.getaddrinfo,
                 _remaining_seconds(deadline, time.monotonic)
                 _write_browser_message(process, response)
             _remaining_seconds(deadline, time.monotonic)
-        except Exception:
-            if process.poll() is None:
-                _kill_browser_group(process)
-            raise
         finally:
-            selector.close()
+            _kill_browser_tree(process)
+            if selector is not None:
+                selector.close()
             for pipe in (process.stdin, process.stdout):
                 if pipe is not None:
                     try:

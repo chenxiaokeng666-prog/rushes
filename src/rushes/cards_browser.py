@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import importlib.metadata
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
+
+
+def _become_child_subreaper() -> None:
+    """Keep orphaned browser descendants attached to this worker until cleanup."""
+    if not sys.platform.startswith("linux"):
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
 
 
 def _write_result(path: Path, result: dict) -> None:
@@ -213,6 +225,28 @@ def _capture(request: dict) -> dict:
             clear_permissions()
         page = context.new_page()
         page.set_default_timeout(timeout_ms)
+        wedge_file = os.environ.get("_RUSHES_TEST_CARDS_WEDGE_PAGE")
+        if wedge_file:
+            from .cards import _descendant_processes  # noqa: PLC0415
+
+            descendants = sorted(_descendant_processes({os.getpid()}))
+            processes = []
+            for pid in descendants:
+                try:
+                    name = (Path("/proc") / str(pid) / "comm").read_text().strip()
+                except OSError:
+                    result = subprocess.run(  # noqa: S603 - fixed process-inspection command used only by a test hook
+                        ["ps", "-o", "comm=", "-p", str(pid)],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=1,
+                    )
+                    name = Path(result.stdout.strip()).name
+                processes.append({"pid": pid, "name": name})
+            Path(wedge_file).write_text(json.dumps({"worker": os.getpid(), "descendants": processes}))
+            while True:
+                time.sleep(60)
         _guarded_goto(page, target, timeout_ms)
         page.screenshot(path=str(image), full_page=True, animations="disabled", timeout=timeout_ms)
         boxes = page.evaluate(_BOXES_JS, {"phrase": phrase, "scale": 2})
@@ -238,6 +272,7 @@ def main() -> int:
 
     request_path, result_path = map(Path, sys.argv[1:3])
     try:
+        _become_child_subreaper()
         request = json.loads(request_path.read_text())
         value = _browser_info() if request["operation"] == "info" else _capture(request)
         result = {"ok": True, "value": value}
