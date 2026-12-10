@@ -31,9 +31,12 @@ def trims_wanted(ctx: Ctx) -> bool:
     return any(ctx.p(k, "keep") == "remove" for k in TRIM_KEYS)
 
 
-def verbatim_prompt(ctx: Ctx) -> str | None:
+def verbatim_prompt(ctx: Ctx, align: str = "none") -> str | None:
+    """The disfluent prompt, or None. ``auto``: only when trims are on AND the words will be aligned (``align`` is
+    ``ctc``): unaligned fillers can never be cut, so priming for them would only put uh/um in the captions. ``on``
+    always (the user asked)."""
     mode = str(ctx.p("transcribe.verbatim", "auto"))
-    if mode == "off" or (mode == "auto" and not trims_wanted(ctx)):
+    if mode == "off" or (mode == "auto" and (not trims_wanted(ctx) or align != "ctc")):
         return None
     lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
     return VERBATIM_PROMPTS.get(lang)  # none for auto: a prompt in one language would steer the detection
@@ -76,6 +79,12 @@ def align_mode(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str]:
         log(f"transcribe: word-level trims want aligned word times, but {problem}; trims stay in")
         return "none", problem
     return "ctc", "ok"
+
+
+def asr_plan(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str | None]:
+    """(align mode, verbatim prompt), decided before the recogniser runs."""
+    amode, _why = align_mode(ctx, engine, exact)
+    return amode, verbatim_prompt(ctx, amode)
 
 
 def sentences_from_words(words: list[dict], gap: float = 1.6) -> list[dict]:
@@ -222,8 +231,7 @@ def align_ctc(ctx: Ctx, wav16: Path, words: list[dict]) -> list[dict]:
         x = x.mean(axis=1)
     out, n = align.align_words(x, words, align.onnx_emitter(model_path(align.MODEL_ID)), rate)
     log(f"transcribe: aligned {n} of {len(words)} words ({align.MODEL_ID})")
-    out.sort(key=lambda w: w["t0"])
-    return out
+    return out  # in the recogniser's order: align_words keeps the times monotonic
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
@@ -259,22 +267,22 @@ def transcribe(ctx: Ctx) -> None:
     wav16 = ctx.w("voice16.wav")
     if eng in ("whisper.cpp", "faster-whisper"):
         run(["ffmpeg", "-v", "error", "-y", "-i", ctx.w("voice.wav"), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav16])
+    exact = eng == "sidecar" and side is not None and sidecar_timing(side) == "sidecar"
+    amode, prompt = asr_plan(ctx, eng, exact)  # before the recogniser: the prompt depends on it
     if eng == "sidecar":
         if not side:
             raise StageFailed("engine sidecar: put transcript.json / transcript.srt / transcript.vtt in the take folder")
         words = read_sidecar(side)
     elif eng == "whisper.cpp":
-        words = whisper_cpp(ctx, wav16, verbatim_prompt(ctx))
+        words = whisper_cpp(ctx, wav16, prompt)
     elif eng == "faster-whisper":
-        words = faster_whisper(ctx, wav16, verbatim_prompt(ctx))
+        words = faster_whisper(ctx, wav16, prompt)
     else:
         words = []
         log("transcribe: no ASR available; word-based stages fall back to silence detection (install rushes[asr] or whisper.cpp)")
-    words.sort(key=lambda w: w["t0"])
-    exact = eng == "sidecar" and side is not None and sidecar_timing(side) == "sidecar"
+    words.sort(key=lambda w: w["t0"])  # the recogniser's order; alignment keeps it (never re-sorted after)
     timing = "sidecar" if exact else "asr" if words else "none"
-    amode, _why = align_mode(ctx, eng, exact) if words else ("none", "no words")
-    if amode == "ctc":
+    if amode == "ctc" and words:
         words, timing = align_ctc(ctx, wav16, words), "aligned"
     for i, w in enumerate(words):
         w["i"] = i
@@ -290,6 +298,6 @@ def transcribe(ctx: Ctx) -> None:
     write_artifact(
         ctx.w("transcribe.json"),
         "transcribe",
-        {"engine": eng, "words": len(words), "sentences": len(sents), "timing": timing, "verbatim": bool(verbatim_prompt(ctx))},
+        {"engine": eng, "words": len(words), "sentences": len(sents), "timing": timing, "verbatim": bool(prompt)},
     )
     log(f"transcribe: {len(words)} words, {len(sents)} sentences")

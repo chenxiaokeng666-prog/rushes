@@ -182,12 +182,24 @@ def _matches(ref: str, rush: str, t0: float, t1: float) -> bool:
 
 
 FRAME_SLACK = 1 / 23.976  # one frame at the slowest common rate: what snapping a cut point may move it by
+
+
+def removed_slack(duration: float) -> float:
+    """How much of a removed word may lie inside the kept pieces beyond half of it: two frames (the aligner squeezes a
+    filler's letters into a few frames against its neighbour), never more than a quarter of the word (so a short
+    stub cannot sit in a piece). The cut's validator and ``refine`` use the same rule."""
+    return min(2 * FRAME_SLACK, 0.25 * duration)
+
+
+def outside_too_much(w: dict, c0: float, c1: float, extra: float = 0.0) -> bool:
+    """Whether removed word ``w`` lies half or more (beyond ``removed_slack``) outside the removal ``[c0, c1]``;
+    ``extra``: what snapping may still add to the kept side."""
+    d = w["t1"] - w["t0"]
+    out = max(0.0, min(c0, w["t1"]) - w["t0"]) + max(0.0, w["t1"] - max(c1, w["t0"]))
+    return d > 0 and out + extra - removed_slack(d) >= 0.5 * d
+
+
 VETO_SLACK = 0.15  # a veto still names a trim whose words moved by up to this much (same words)
-
-
-def _parse_anchor(ref: str) -> tuple[str, float, float] | None:
-    m = re.fullmatch(r"trim:([^:]+):(\d+)-(\d+)", ref)
-    return (m.group(1), int(m.group(2)) / 1000, int(m.group(3)) / 1000) if m else None
 
 
 def _near(t: dict, t0: float, t1: float) -> bool:
@@ -206,9 +218,10 @@ def annotate(
     profile keeps) -> the ``keep`` entries that name no candidate (``unmatched_vetoes``).
 
     A veto names a trim by its anchor or pack id. When the words moved (a new transcription), it falls back to a
-    candidate of the same words whose ends moved by at most ``VETO_SLACK``: the old span comes from ``previous`` (the
-    last trims.json: the item with that anchor or id, or the one that veto kept), or, for an anchor, from the anchor's
-    own times. A vetoed item records the entry in ``vetoed_by``, so later runs still resolve it."""
+    candidate of the same reason, with words in common, whose ends moved by at most ``VETO_SLACK`` from the old item
+    in ``previous`` (the last trims.json: the item with that anchor or id, or the one that veto kept). Without that
+    item nothing says what the entry named, so there is no fallback. A vetoed item records the entry in
+    ``vetoed_by``, so later runs still resolve it."""
     for t in found:
         t["rush"] = rush
         t["anchor"] = anchor(rush, t["t0"], t["t1"])
@@ -226,12 +239,14 @@ def annotate(
                 if p.get("vetoed_by") == ref or _matches(ref, str(p.get("rush", rush)), float(p["t0"]), float(p["t1"]))
             ]
             for p in old:
-                same = [norm(w) for w in p.get("words") or []]
-                hits += [t for t in found if [norm(w) for w in t["words"]] == same and _near(t, float(p["t0"]), float(p["t1"]))]
-            a = _parse_anchor(ref)
-            if not hits and a and a[0] == rush:
-                hits = [t for t in found if _near(t, a[1], a[2])]
-                hits = hits if len(hits) == 1 else []
+                theirs = {norm(w) for w in p.get("words") or []}
+                hits += [
+                    t
+                    for t in found
+                    if t["reason"] == p.get("reason")
+                    and theirs & {norm(w) for w in t["words"]}
+                    and _near(t, float(p["t0"]), float(p["t1"]))
+                ]
         if not hits:
             unmatched.append(ref)
         for t in hits:
@@ -273,6 +288,7 @@ def refine(
     min_gap: float = 0.2,
     max_pause: float = 0.75,
     min_trim: float = 0.12,
+    fps: float | None = None,
 ) -> None:
     """Set ``cut0``/``cut1`` of every active trim (touching trims are one removal and share them).
 
@@ -282,7 +298,8 @@ def refine(
     frame of the stretch, ``cut1`` the quietest between its last loud frame and the next kept word's onset (less
     ``HEAD``); among frames within 1 dB of the quietest, the one nearest the kept speech. When there is room,
     ``min_gap / 2`` of quiet stays on each side of the join and the pause left stays under ``max_pause``. No removed
-    word may stay half or more (plus ``FRAME_SLACK``) outside its removal. No room (or a word would): ``why: tight``; a removal shorter than ``min_trim``: ``why: min_trim``. The words a removal takes out are listed in
+    word may stay half or more (beyond ``removed_slack``) outside its removal; with ``fps`` the cut points are put on
+    frames first. No room (or a word would): ``why: tight``; a removal shorter than ``min_trim``: ``why: min_trim``. The words a removal takes out are listed in
     the EDL (``trimmed_words``), so captions never show them whatever their aligned times say."""
     loud = _loud_level(env)
     end = len(env) * hop
@@ -310,15 +327,16 @@ def refine(
                 b_start = min(hi, max(b_start, nxt["t0"] - max_pause / 2))
             c0 = _quietest(env, hop, lo, a_end, prefer_late=False)
             c1 = _quietest(env, hop, b_start, hi, prefer_late=True)
+            extra = FRAME_SLACK  # snapping may still widen the kept pieces by a frame
+            if fps:  # put the cut points on frames now (widening the removal), so snapping leaves them where they are
+                s0, s1 = math.floor(c0 * fps + 1e-6) / fps, math.ceil(c1 * fps - 1e-6) / fps
+                # not rounded: a frame instant rounded to 0.1 ms can sit past its frame and snap a frame further
+                c0 = s0 if s0 >= lo - 1e-9 else math.ceil(c0 * fps - 1e-6) / fps
+                c1 = s1 if s1 <= hi + 1e-9 else math.floor(c1 * fps + 1e-6) / fps
+                extra = 0.0
             # whatever the envelope says (one with no quiet in it, or quieter inside the words than around them), no
-            # removed word may stay half or more outside the removal. One frame of slack: the aligner squeezes a
-            # filler's letters into two or three frames against its neighbour, a span that is not its sound. The
-            # cut's validator allows one frame more, for snapping, so what passes here passes there.
-            if any(
-                max(0.0, min(c0, w["t1"]) - w["t0"]) + max(0.0, w["t1"] - max(c1, w["t0"])) - FRAME_SLACK
-                >= 0.5 * (w["t1"] - w["t0"])
-                for w in words[w0 : w1 + 1]
-            ):
+            # removed word may stay half or more outside the removal (``outside_too_much``, the validator's rule)
+            if any(outside_too_much(w, c0, c1, extra) for w in words[w0 : w1 + 1]):
                 why = "tight"
             elif c1 - c0 < min_trim:
                 why = "min_trim"

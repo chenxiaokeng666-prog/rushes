@@ -83,12 +83,13 @@ their cue. Alignment is judged per word: a trim is cut only when its words and t
 stay (`why: unaligned`). The cut points are not the word times (aligned times
 mark letter onsets): each is the quietest 10 ms frame between the kept word and the removed sound, found in the voice
 envelope, nearest the kept speech, with `min_gap` of quiet left when there is room and the pause under `max_pause`.
-Touching trims are one removal, and no removed word may stay half or more (beyond a frame) outside it: else
-`why: tight`. A kept stretch between removals shorter than `min_piece` keeps the later removal
+Touching trims are one removal. Its cut points are put on frames (the removal widens to the next frame, so snapping
+leaves them be), and no removed word may stay half or more outside it, beyond a slack of two frames that is never
+more than a quarter of the word: else `why: tight`. A kept stretch between removals shorter than `min_piece` keeps the later removal
 (`why: min_piece`), so the edit never stutters. The audio stage fades every join (`fade_ms`, 30 ms) and the render
 extracts each piece and concatenates them losslessly, as for any cut. Captions leave the removed words out
 (`trimmed_words` in the EDL). The validator rejects an EDL in which a removed word lies half or more inside the
-pieces (beyond two frames: refine's frame and the one frame snapping may add).
+pieces, beyond the same slack (two frames, at most a quarter of the word): what passes refine passes here.
 
 **Every trim is a review decision.** `work/trims.json` (`rushes.trims/1`) lists every candidate, cut or not:
 
@@ -111,14 +112,17 @@ Keep one (veto) in `edits.json` by its anchor or id; only the cut and later stag
 ```
 
 A new transcription can move the words a little, and with them the anchor and id. An entry that names no candidate
-then falls back to a candidate of the same words whose ends moved by at most 150 ms: the old span and words come
-from the last `trims.json` (the item with that anchor or id, or the one the entry kept before, `vetoed_by`), or, for
-an anchor, from its own times when exactly one candidate is that near. An entry that still names nothing is logged
-and listed in `trims.json` `unmatched_vetoes`; it is never silently dropped.
+then falls back to a candidate of the same reason, with words in common, whose ends moved by at most 150 ms from the
+item it named in the last `trims.json` (the item with that anchor or id, or the one the entry kept before,
+`vetoed_by`). Without that item nothing says which words or kind the entry meant, so there is no fallback. An entry
+that still names nothing is logged and listed in `trims.json` `unmatched_vetoes`; it is never silently dropped.
+
+When `cut.fillers` or `cut.false_starts` is `remove` only because a built-in profile says so (no profile of yours,
+and no `--set`, set it), the cut logs one line naming the profile and the keys that opt out.
 
 On the README demo take (NASA GSFC interview, 52.3 s; hand-labelled fixture in
-`tests/fixtures/disfluency/`): 13 candidates, every labelled filler and false start; 12 cut (one filler kept by
-`min_piece`), precision 1.0, recall 0.92; 52.3 s -> 44.5 s; no click at any of the 11 joins.
+`tests/fixtures/disfluency/`): 13 candidates, every labelled filler and false start, all 13 cut, precision 1.0,
+recall 1.0; 52.3 s -> 43.7 s.
 
 ## GPU and hardware
 

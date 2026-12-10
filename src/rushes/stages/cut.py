@@ -130,9 +130,6 @@ def auto_editor_pieces(src: Path, ctx: Ctx, E: dict, db: float) -> list[dict]:
     return [{"src0": c["offset"] / tb, "src1": (c["offset"] + c["dur"]) / tb, "sids": []} for c in track]
 
 
-SNAP_SLACK = 2 * trimlib.FRAME_SLACK  # refine's frame of slack, and the frame snap may widen a piece by
-
-
 def snap(pieces: list[dict], fps: float, duration: float) -> None:
     """Frame-accurate boundaries: start rounds down, end rounds up, never overlapping the next piece."""
     for i, p in enumerate(pieces):
@@ -196,7 +193,7 @@ def validate(
     trim_spans: list[tuple[float, float]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """``removed``: indices of words a word-level trim takes out of a kept sentence: none may lie half or more inside
-    the pieces, beyond ``SNAP_SLACK`` (the frame ``rushes.trims.refine`` allows, and the frame ``snap`` may add)."""
+    the pieces, beyond ``rushes.trims.removed_slack`` (two frames, at most a quarter of the word)."""
     removed = removed or set()
     rej, warn = [], []
     for a, b in zip(pieces, pieces[1:]):
@@ -206,8 +203,9 @@ def validate(
         rej.append("stutter: a piece shorter than 120 ms")
     for i in sorted(removed):
         w = words[i]
+        d = w["t1"] - w["t0"]
         inside = sum(max(0.0, min(p["src1"], w["t1"]) - max(p["src0"], w["t0"])) for p in pieces)
-        if inside - SNAP_SLACK >= 0.5 * (w["t1"] - w["t0"]) and w["t1"] > w["t0"]:
+        if d > 0 and inside - trimlib.removed_slack(d) >= 0.5 * d:
             rej.append(f"removed word '{w['w']}' at {w['t0']:.2f}s is at least half inside the pieces")
             break
     S = {s["id"]: s for s in sents}
@@ -335,6 +333,22 @@ def write_otio(pieces: list[dict], fps: float, src: str, path: Path) -> bool:
 TRIM_KEYS = (("filler", "fillers"), ("repeat", "repeats"), ("false_start", "false_starts"))
 
 
+def pf5_notice(profile) -> None:  # noqa: ANN001 - rushes.profiles.Profile
+    """One log line when ``cut.fillers`` / ``cut.false_starts`` = remove comes from a built-in profile and no layer of
+    the user's set it: v0.3 turned them on in talking-head and short-vertical (PF5), and nobody should be surprised."""
+    from ..profiles import BUILTIN  # noqa: PLC0415
+
+    on = []
+    for key in ("cut.fillers", "cut.false_starts"):
+        src = str(profile.source.get(key, ""))
+        if profile.get(key) == "remove" and src.endswith(".toml") and Path(src).resolve().parent == BUILTIN.resolve():
+            on.append((key, Path(src).stem))
+    if on:
+        what = " and ".join(k.split(".")[1].replace("_", " ") for k, _ in on)
+        keys = " and ".join(f'{k} = "keep"' for k, _ in on)
+        log(f"cut: the built-in {on[0][1]} profile now removes {what} inside sentences (v0.3); set {keys} to opt out")
+
+
 def word_trims(
     ctx: Ctx, words: list[dict], sent_of: dict[int, int], kept: set[int], ed: dict, E: dict
 ) -> tuple[list[dict], set[int], str, list[str]]:
@@ -342,6 +356,7 @@ def word_trims(
     the active ones remove, word timing, edits.json ``keep_trims`` entries that name no trim). Every candidate is listed; only the kinds the profile removes, not vetoed in
     edits.json ``keep_trims``, on aligned (or sidecar) word times, are cut."""
     kinds = {k for k, key in TRIM_KEYS if ctx.p(f"cut.{key}", "keep") == "remove"}
+    pf5_notice(ctx.profile)
     tr = read_artifact(ctx.w("transcribe.json"), "transcribe") if ctx.w("transcribe.json").exists() else {}
     timing = str(tr.get("timing") or ("sidecar" if tr.get("engine") == "sidecar" else "asr"))
     if not words:
@@ -392,6 +407,7 @@ def word_trims(
         min_gap=float(ctx.p("cut.min_gap", 0.2)),
         max_pause=E["max_pause"],
         min_trim=float(ctx.p("cut.min_trim", 0.12)),
+        fps=float(read_artifact(ctx.w("ingest.json"), "ingest")["fps"]),
     )
     removed = {k for t in found if t["action"] == "cut" for k in range(t["w0"], t["w1"] + 1)}
     return found, removed, timing, unmatched

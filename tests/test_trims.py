@@ -507,11 +507,12 @@ def test_veto_survives_retimed_words_within_150ms(tmp_path):
         tr = read_artifact(ctx.w("trims.json"), "trims")
         assert (tr["items"][0]["action"], tr["items"][0]["why"]) == ("keep", "veto")
         assert tr.get("unmatched_vetoes", []) == []
-    # an anchor 120 ms off, no earlier trims.json to resolve it
+    # an anchor 120 ms off with no earlier trims.json: nothing says which words or kind it named, so no fallback
     ctx.w("trims.json").unlink()
     (tmp_path / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "keep_trims": ["trim:main:1830-1880"]}))
     build_edl(ctx)  # the filler now sits at 1.95-2.00
-    assert read_artifact(ctx.w("trims.json"), "trims")["items"][0]["why"] == "veto"
+    tr = read_artifact(ctx.w("trims.json"), "trims")
+    assert tr["items"][0]["action"] == "cut" and tr["unmatched_vetoes"] == ["trim:main:1830-1880"]
     # 200 ms off: not the same trim
     ctx.w("trims.json").unlink()
     (tmp_path / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "keep_trims": ["trim:main:1750-1800"]}))
@@ -611,3 +612,49 @@ def test_pf5_profiles_remove_fillers_and_false_starts():
     for name in ("base", "podcast-2cam", "screen-tutorial", "vlog", "gameplay"):
         p = load(name, hardware="cpu")
         assert (p.get("cut.fillers"), p.get("cut.false_starts")) == ("keep", "keep"), name
+
+
+def test_moved_veto_needs_the_same_reason_and_overlapping_words():
+    """The fallback re-attaches a veto only to a candidate of the same kind whose words overlap the old ones."""
+    w_new = seq("So uh, we go")
+    found = detect(w_new)
+    (cand,) = found
+    old = {"rush": "main", "reason": "filler", "t0": cand["t0"] - 0.1, "t1": cand["t1"] - 0.1, "words": ["uh,"]}
+    ref = trims.anchor("main", old["t0"], old["t1"])
+    assert trims.annotate(found, "main", keep=[ref], previous=[old]) == []
+    assert found[0]["why"] == "veto" and found[0]["vetoed_by"] == ref
+    for other in ({**old, "reason": "repeat"}, {**old, "words": ["um,"]}):
+        found = detect(w_new)
+        assert trims.annotate(found, "main", keep=[ref], previous=[other]) == [ref]
+        assert found[0]["action"] == "cut"
+
+
+def test_validator_slack_scales_with_a_short_removed_word():
+    """A 60 ms removed stub may not sit inside a kept piece: the slack is min(two frames, a quarter of the word)."""
+    from rushes.stages.cut import validate
+
+    words = words_of([("we", 0.5, 0.7), ("uh", 1.0, 1.06), ("go.", 1.8, 2.0)])
+    sents = [{"id": 0, "t0": 0.5, "t1": 2.0, "w0": 0, "w1": 2}]
+    E = {"max_pause": 0.75, "max_cuts_per_min": 99}
+    inside = [{"src0": 0.3, "src1": 1.05}, {"src0": 1.6, "src1": 2.2}]  # 50 of its 60 ms inside
+    assert any("removed word" in r for r in validate(inside, words, {0}, sents, E, {1})[0])
+    sliver = [{"src0": 0.3, "src1": 1.01}, {"src0": 1.6, "src1": 2.2}]  # 10 ms: fine
+    assert validate(sliver, words, {0}, sents, E, {1})[0] == []
+
+
+def test_builtin_pf5_default_is_announced(tmp_path, capsys, monkeypatch):
+    """A run that gets cut.fillers / cut.false_starts = remove from a built-in profile (no layer of the user's set
+    it) logs one line saying so and how to opt out; a user's own setting is silent."""
+    from rushes.profiles import load
+    from rushes.stages.cut import pf5_notice
+
+    monkeypatch.setattr("rushes.util.QUIET", False)
+    pf5_notice(load("talking-head", hardware="cpu"))
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "talking-head" in err and "cut.fillers" in err and "keep" in err
+    mine = tmp_path / "my-show.toml"
+    mine.write_text('extends = "talking-head"\n[cut]\nfillers = "remove"\nfalse_starts = "remove"\n')
+    pf5_notice(load(str(mine), hardware="cpu"))
+    assert capsys.readouterr().err == ""
+    pf5_notice(load("podcast-2cam", hardware="cpu"))  # keeps both: nothing to say
+    assert capsys.readouterr().err == ""

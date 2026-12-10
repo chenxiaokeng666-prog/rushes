@@ -69,14 +69,30 @@ rushes models fetch wav2vec2-base-960h-onnx      # 378 MB, Apache-2.0
 ```
 
 Without them the transcript keeps the recogniser's times, `cut` lists the trims and keeps them (`why: unaligned`).
-Only English has an alignment model so far; `transcribe.align = ctc` on another language stops with a fix that names
+Only English has an alignment model so far; `transcribe.align = ctc` on another language stops (before the recogniser runs) with a fix that names
 it (use `auto` and the trims stay in, or a `transcript.json` sidecar with exact times).
 
 The forced path is always *some* path, so each chunk (up to 25 s of words) is scored: the mean log-probability of its
 letters at their spikes (at least -2.0) and the share of spikes the model gives 0.5 or more (at least 75 %). On the
 demo take right words scored -0.24 to -0.78 with 91-94 % sure spikes; shuffled, foreign or time-reversed words -5.5
 to -8.6 (26-46 %); words 8 s off their audio -3.8 to -4.1 (60-67 %). A chunk below either bar keeps the recogniser's
-times; every word in `work/words.json` says `aligned: true` or `false` and keeps the recogniser's `asr_t0`/`asr_t1`.
+times. Fillers are left out of every score (the model never learnt them, so a right but very disfluent chunk would
+fail). Inside a passing chunk each word is judged too: the mean over the non-filler words within two of it must be
+at least -1.7, and a non-filler word's own letters at least -6.0 (a lone wrong word among four right ones can lift its
+window; its own letters cannot). On the demo take right words' windows went down to -1.51 and own scores to -5.3
+("a"); words swapped at random (20 %, 30 trials) had windows of -1.85 or less and own scores below -6.0 97 % of the
+time. A word that fails keeps the recogniser's times. Every word in `work/words.json` says `aligned: true` or `false`
+and keeps the recogniser's `asr_t0`/`asr_t1`.
+
+The words stay in the recogniser's order, never re-sorted: a word that did not align is clamped between the aligned
+words around it, the chunk after a failed one never searches before that chunk's recogniser end (less 0.5 s), and
+each chunk aligns the previous chunk's last word again (placed at a chunk's end with nothing after it, a word can run
+late and push the next chunk's first words late; on the demo take "right?" ran 0.6 s into "So Montreal"). An aligned
+filler spans the whole gap between the aligned words around it (a run of fillers shares it): its letters' spikes are
+not its sound, the gap is where it must be, and `cut` finds the sound in it.
+
+`transcribe.verbatim = auto` primes the recogniser only when the words will be aligned: without alignment (no model,
+no onnxruntime, a language without a model) the fillers could never be cut and would only show in the captions.
 `transcribe.json` `timing` is `aligned` when alignment ran, `sidecar` for a JSON sidecar, `asr` for recogniser or
 `.srt`/`.vtt` times.
 
