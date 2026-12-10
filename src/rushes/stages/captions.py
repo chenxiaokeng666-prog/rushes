@@ -65,11 +65,11 @@ def output_words(words: list[dict], pieces: list[dict], trimmed: set[int] | froz
     return ow
 
 
-def source_indices(words: list[dict], pieces: list[dict]) -> list[int]:
-    """The source word index (``i``) behind each entry of ``output_words``: a word's fate does not depend on its
-    neighbours, so the kept words in take order line up one to one with the output words."""
+def source_indices(words: list[dict], pieces: list[dict], trimmed: set[int] | frozenset[int] = frozenset()) -> list[int]:
+    """The source word index (``i``) behind each entry of ``output_words`` (the same ``trimmed``): a word's fate does
+    not depend on its neighbours, so the kept words in take order line up one to one with the output words."""
     ps = from_dicts(pieces)
-    return [int(w.get("i", k)) for k, w in enumerate(words) if words_in_pieces([w], ps)]
+    return [int(w.get("i", k)) for k, w in enumerate(words) if int(w.get("i", k)) not in trimmed and words_in_pieces([w], ps)]
 
 
 @dataclass(frozen=True)
@@ -581,33 +581,41 @@ def build_subs(
     subs = pysubs2.SSAFile()
     subs.info.update({"PlayResX": str(W), "PlayResY": str(H), "WrapStyle": "2", "ScaledBorderAndShadow": "yes"})
     fs = int(round(H * C["size"]))
+    box = float(C.get("box", 0.0) or 0.0)  # translucent box opacity (0 = none: a soft outline and shadow instead)
     st = pysubs2.SSAStyle(
         fontname=B.get("font") or "DejaVu Sans",
         fontsize=fs,
         primarycolor=_color(B.get("text_color") or "#FFFFFF"),
         outlinecolor=_color(B.get("outline_color") or "#101010", 0x40),
-        backcolor=_color("#000000", 0x90),
-        bold=False,
+        backcolor=_color("#000000", 0x70),  # the drop shadow: half-transparent black, softened by the blur below
+        bold=bool(C.get("bold", False)),  # the whole line: the highlight style stays colour-only (no reflow)
         outline=round(fs * C["outline"], 1),
-        shadow=round(fs * 0.025, 1),
+        shadow=round(fs * float(C.get("shadow", 0.025)), 1),
         alignment=pysubs2.Alignment.BOTTOM_CENTER,
         marginl=0,
         marginr=0,
         marginv=0,
     )
+    if box > 0:  # libass BorderStyle 3: the outline colour fills a box around each line; ``outline`` pads it
+        st.borderstyle = 3
+        st.outlinecolor = _color(B.get("outline_color") or "#101010", round(255 * (1 - min(box, 1.0))))
+        st.outline = round(fs * 0.22, 1)
+        st.shadow = 0
     subs.styles["Cap"] = st
     halo = st.copy()
-    halo.outline = round(fs * 0.2, 1)
-    halo.shadow = 0
-    halo.outlinecolor = _color(B.get("outline_color") or "#101010", 0x50)
+    if box <= 0:  # a bright background: a wide soft dark glow (a box already carries its own backdrop)
+        halo.outline = round(fs * 0.2, 1)
+        halo.shadow = 0
+        halo.outlinecolor = _color(B.get("outline_color") or "#101010", 0x50)
     subs.styles["CapHalo"] = halo
     blur = f"\\blur{round(fs * 0.15, 1)}"
+    soft = f"\\blur{round(fs * 0.04, 1)}" if box <= 0 else ""  # a soft edge on the outline and shadow, not a sticker
 
     def at(ci: int) -> tuple[str, str]:
         p = placed[ci] if placed else None
         y = int(H * (p["baseline"] if p else C["position"]))
         glow = bool(p) and p.get("style") == "halo"
-        return f"{{\\an2\\pos({W // 2 if cx is None else cx},{y}){blur if glow else ''}}}", "CapHalo" if glow else "Cap"
+        return f"{{\\an2\\pos({W // 2 if cx is None else cx},{y}){blur if glow else soft}}}", "CapHalo" if glow else "Cap"
 
     ass_c = lambda h: f"&H00{h[4:6]}{h[2:4]}{h[0:2]}&"  # noqa: E731  (ASS colours are BGR)
     acc_ass = ass_c((B.get("accent_color") or "#FFFFFF").lstrip("#"))
@@ -757,7 +765,8 @@ def captions(ctx: Ctx) -> None:
     """Output-time words, readable chunks, styled ASS for burn-in (placed clear of faces and overlays), SRT/VTT tracks and a lint report."""
     edl = read_artifact(ctx.w("edl.json"), "edl")
     words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
-    ow = output_words(words, edl["pieces"], set(edl.get("trimmed_words") or []))
+    trimmed = set(edl.get("trimmed_words") or [])  # one word source for the text and its source indices
+    ow = output_words(words, edl["pieces"], trimmed)
     write_artifact(ctx.w("words_out.json"), "words_out", ow)
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
     cfg = caption_cfg(ctx, W, H)
@@ -770,7 +779,7 @@ def captions(ctx: Ctx) -> None:
     runtime = float(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)) or None
     chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]), rules, [p.out1 for p in pieces[:-1]], runtime)
     ov = ctx.edits().get("captions") or []  # edits.json caption overrides (rushes feedback apply writes them)
-    chunks, spans = apply_overrides(chunks, source_indices(words, edl["pieces"]), words, ov)
+    chunks, spans = apply_overrides(chunks, source_indices(words, edl["pieces"], trimmed), words, ov)
     frs = cue_frames(chunks, rules, runtime)
     times = cue_times(chunks, rules, runtime)
     cue_list = [

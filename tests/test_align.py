@@ -416,3 +416,117 @@ def test_each_filler_of_a_run_gets_the_whole_gap():
     out, _n = align.align_words(np.zeros(16000 * 4, dtype=np.float32), asr, fake_emitter(truth, 200))
     lo, hi = out[0]["t1"], out[3]["t0"]
     assert (out[1]["gap_t0"], out[1]["gap_t1"]) == (out[2]["gap_t0"], out[2]["gap_t1"]) == (lo, hi)
+
+
+# --- #46: words the recogniser added that the audio does not hold ----------------------------------------------------
+
+
+def _phantom_take(extra: list[str], at: int):
+    """24 words, one a second; ``extra`` words inserted (recogniser only) after word ``at``, squeezed into its gap."""
+    vocab = ["we", "use", "temperature", "anomalies", "and", "it", "turns", "out", "that", "if", "you", "look"]
+    truth = [(vocab[k % len(vocab)], 0.5 + 1.0 * k) for k in range(24)]
+    asr = [{"w": w, "t0": t, "t1": t + 0.4} for w, t in truth]
+    base = truth[at][1] + 0.45
+    ins = [{"w": w, "t0": round(base + 0.1 * j, 3), "t1": round(base + 0.1 * j + 0.08, 3)} for j, w in enumerate(extra)]
+    return truth, asr[: at + 1] + ins + asr[at + 1 :]
+
+
+def test_inserted_words_the_audio_does_not_hold_are_marked_unheard():
+    """The NASA take, 1:45: the recogniser wrote "and it But it turns out" where the speaker said "and it turns out".
+    The audio holds no letters for "But it": dropping them aligns every word around them, and nothing in the audio is
+    left unexplained where they were, so they are marked ``unheard`` (transcribe leaves them out of words.json)."""
+    truth, asr = _phantom_take(["But", "it"], 5)
+    out, _n = align.align_words(np.zeros(16000 * 26, dtype=np.float32), asr, fake_emitter(truth, 1300))
+    assert [w["w"] for w in out] == [w["w"] for w in asr]  # the order and the list stay; the flag says it
+    unheard = [w["w"] for w in out if w.get("unheard")]
+    assert unheard == ["But", "it"]
+    assert all(w["aligned"] for w in out if not w.get("unheard"))
+
+
+def test_a_misheard_word_is_never_dropped():
+    """A substitution (the audio holds a word there, the recogniser wrote another) is not an insertion: dropping it
+    would leave speech unexplained, so it stays (aligned: false, the recogniser's times)."""
+    truth, asr = _phantom_take([], 5)
+    asr[9]["w"] = "jumbo"  # the audio says "turns" there
+    out, _n = align.align_words(np.zeros(16000 * 26, dtype=np.float32), asr, fake_emitter(truth, 1300))
+    assert not any(w.get("unheard") for w in out)
+    assert out[9]["aligned"] is False and out[9]["w"] == "jumbo"
+
+
+def test_transcribe_leaves_unheard_words_out_of_words_json(ctx_factory, monkeypatch):
+    """words.json (and so the sentences, trims, captions, chapters and description) never holds a word alignment found
+    the audio does not hold; transcribe.json lists it, and the word indices stay dense."""
+    from rushes.artifacts import read_artifact
+    from rushes.stages import transcribe as tr
+
+    ctx = ctx_factory(**{"transcribe.engine": "faster-whisper", "transcribe.language": "en"})
+    ctx.w("voice.wav").write_bytes(b"")
+    asr = [("and", 0.2), ("it", 0.4), ("But", 0.6), ("it", 0.7), ("turns", 0.8), ("out.", 1.1)]
+    monkeypatch.setattr(tr, "run", lambda *a, **k: None)
+    monkeypatch.setattr(tr, "asr_plan", lambda *a, **k: ("ctc", None))
+    monkeypatch.setattr(tr, "faster_whisper", lambda *a, **k: [{"w": w, "t0": t, "t1": t + 0.1} for w, t in asr])
+
+    def fake_align(_ctx, _wav, words):
+        return [
+            dict(w, asr_t0=w["t0"], asr_t1=w["t1"], aligned=k not in (2, 3), **({"unheard": True} if k in (2, 3) else {}))
+            for k, w in enumerate(words)
+        ]
+
+    monkeypatch.setattr(tr, "align_ctc", fake_align)
+    tr.transcribe(ctx)
+    words = read_artifact(ctx.w("words.json"), "words")
+    assert [w["w"] for w in words] == ["and", "it", "turns", "out."] and [w["i"] for w in words] == [0, 1, 2, 3]
+    assert read_artifact(ctx.w("sentences.json"), "sentences")[0]["text"] == "and it turns out."
+    rec = read_artifact(ctx.w("transcribe.json"), "transcribe")
+    assert [u["w"] for u in rec["unheard"]] == ["But", "it"] and rec["words"] == 4
+
+
+def test_a_one_letter_word_the_audio_holds_is_never_dropped(monkeypatch):
+    """The NASA take, 5:04 ("give us a sense"): "a" failed its local score, and the rest aligned without it, but the
+    audio holds its letter where it would be. One letter frame left unexplained is speech, so the word stays."""
+    truth = [(w, 0.5 + 0.6 * k) for k, w in enumerate("rings that give us a sense of how warm it was then".split())]
+    asr = [{"w": w, "t0": t, "t1": t + 0.3} for w, t in truth]
+    real = align.word_ok
+    monkeypatch.setattr(
+        align, "word_ok", lambda vals, words: {k: v and words[k]["w"] != "a" for k, v in real(vals, words).items()}
+    )
+    out, _n = align.align_words(np.zeros(16000 * 10, dtype=np.float32), asr, fake_emitter(truth, 500))
+    assert not any(w.get("unheard") for w in out)
+
+
+def test_words_the_audio_holds_are_not_dropped_when_neighbours_could_stretch_over_them(monkeypatch):
+    """The NASA take, 5:10 ("the climate was, uh, when those trees grew", verbatim): without "when those" a forced path
+    can stretch the filler before them and "trees" after them over their letters, so the frames between the two
+    neighbours look empty. Every letter the path leaves unexplained counts, wherever it sits: the words stay."""
+    truth = [(w, 0.5 + 0.6 * k) for k, w in enumerate("the climate was a when those trees grew and then".split())]
+    asr = [{"w": w if w != "a" else "uh,", "t0": t, "t1": t + 0.3} for w, t in truth]
+    real = align.word_ok
+    monkeypatch.setattr(
+        align,
+        "word_ok",
+        lambda vals, words: {k: v and words[k]["w"] not in ("when", "those") for k, v in real(vals, words).items()},
+    )
+    out, _n = align.align_words(np.zeros(16000 * 10, dtype=np.float32), asr, fake_emitter(truth, 500))
+    assert not any(w.get("unheard") for w in out)
+
+
+def _filler_on_speech():
+    """The NASA take, 7:44 ("now, uh, we can then"): the chunk's window starts on "we", and a forced path parks the
+    filler's letters on its W and E."""
+    words = [{"w": w, "t0": 0.0, "t1": 0.1} for w in ("uh,", "we", "can", "then")]
+    spikes = {1: "W", 3: "E", 5: "C", 7: "A", 8: "N", 12: "T", 13: "H", 14: "E", 16: "N"}
+    lp = planted(24, {f: align.VOCAB.index(c) for f, c in spikes.items()})
+    return lp, words, [0, 1, 2, 3], {0: False, 1: False, 2: False, 3: True}
+
+
+def test_a_fillers_letters_never_explain_speech():
+    lp, words, idx, ok = _filler_on_speech()
+    assert align._unheard(lp, words, idx, ok) == []
+
+
+def test_the_filler_rule_is_what_keeps_the_word(monkeypatch):
+    """Counted as speech, the filler's letters would cover "we" and the word would be dropped (the false drop a
+    verbatim transcript showed before the rule)."""
+    lp, words, idx, ok = _filler_on_speech()
+    monkeypatch.setattr(align, "_is_filler", lambda w: False)
+    assert align._unheard(lp, words, idx, ok) != []

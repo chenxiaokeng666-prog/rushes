@@ -224,9 +224,12 @@ burn = true
 style = "clean"
 max_chars = 32
 lines = 1
-size = 0.045
+size = 0.05          # v0.3: heavier and a touch larger, readable over bright windows (was 0.045, regular weight)
 position = 0.915
-outline = 0.035
+outline = 0.05       # soft (blurred) dark outline, a share of the font size (was 0.035)
+bold = true
+shadow = 0.06        # soft drop shadow depth, a share of the font size
+box = 0.0            # translucent box behind each line: its opacity, 0 = none
 srt = true
 vtt = true
 max_cps = 17.0

@@ -337,8 +337,18 @@ def transcribe(ctx: Ctx) -> None:
         log("transcribe: no ASR available; word-based stages fall back to silence detection (install rushes[asr] or whisper.cpp)")
     words.sort(key=lambda w: w["t0"])  # the recogniser's order; alignment keeps it (never re-sorted after)
     timing = "sidecar" if exact else "asr" if words else "none"
+    unheard: list[dict] = []
     if amode == "ctc" and words:
         words, timing = align_ctc(ctx, wav16, words), "aligned"
+        # words the recogniser added that the audio does not hold (rushes.align._unheard): never in words.json, so no
+        # caption, trim, chapter or description shows them; listed in transcribe.json for review
+        unheard = [{"w": w["w"], "t0": w["asr_t0"], "t1": w["asr_t1"]} for w in words if w.get("unheard")]
+        words = [w for w in words if not w.get("unheard")]
+        if unheard:
+            log(
+                f"transcribe: {len(unheard)} words the audio does not hold left out: "
+                + ", ".join(f"'{u['w']}' at {u['t0']:.2f}s" for u in unheard[:8])
+            )
     for i, w in enumerate(words):
         w["i"] = i
     proper = ctx.p("lint.proper") or {}
@@ -353,6 +363,13 @@ def transcribe(ctx: Ctx) -> None:
     write_artifact(
         ctx.w("transcribe.json"),
         "transcribe",
-        {"engine": eng, "words": len(words), "sentences": len(sents), "timing": timing, "verbatim": bool(prompt)},
+        {
+            "engine": eng,
+            "words": len(words),
+            "sentences": len(sents),
+            "timing": timing,
+            "verbatim": bool(prompt),
+            "unheard": unheard,
+        },
     )
     log(f"transcribe: {len(words)} words, {len(sents)} sentences")

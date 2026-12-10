@@ -20,6 +20,7 @@ import numpy as np
 
 CHAR_W = 0.58  # average glyph advance as a share of the font size (a wide sans)
 WIDTH_MARGIN = 1.08  # safety margin on the estimated text width (real glyph advances vary by font)
+BOLD_W = 1.14  # a bold weight's advance over the regular one (DejaVu Sans Bold / Book, measured on running text)
 LINE_H = 1.2  # line pitch as a share of the font size
 DESCENT = 0.22  # below the baseline, as a share of the font size
 FACE_PAD = 0.01  # a face box is grown by this much of the frame on every side
@@ -40,7 +41,8 @@ def cue_box(cue: dict, baseline: float, cfg: dict, W: int, H: int) -> Box:
     """Box of ``cue`` set with its last baseline at ``baseline`` (share of the frame height), centred on the frame."""
     fs = float(cfg["size"])  # share of H
     lines = _lines(cue)
-    w = min(0.98, max(len(x) for x in lines) * fs * CHAR_W * WIDTH_MARGIN * H / W) if lines else 0.0
+    cw = CHAR_W * (BOLD_W if cfg.get("bold") else 1.0)
+    w = min(0.98, max(len(x) for x in lines) * fs * cw * WIDTH_MARGIN * H / W) if lines else 0.0
     top = baseline - (len(lines) - 1) * fs * LINE_H - fs
     bottom = baseline + fs * DESCENT
     top = max(0.0, top)

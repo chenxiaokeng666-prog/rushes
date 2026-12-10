@@ -1270,6 +1270,22 @@
      "minimum": 0,
      "maximum": 0.3
     },
+    "bold": {
+     "type": "boolean",
+     "description": "Bold captions (the whole line; the highlight style still changes colour only)."
+    },
+    "shadow": {
+     "type": "number",
+     "description": "Soft drop shadow depth as a share of the font size (0 = none); with the outline it keeps white text readable over bright backgrounds.",
+     "minimum": 0,
+     "maximum": 0.3
+    },
+    "box": {
+     "type": "number",
+     "description": "Opacity of a translucent dark box behind each caption line (0 = no box: the soft outline and shadow only).",
+     "minimum": 0,
+     "maximum": 1
+    },
     "srt": {
      "type": "boolean",
      "description": "Write captions.srt for platform caption tracks."
