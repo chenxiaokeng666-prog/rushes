@@ -1074,7 +1074,7 @@ def test_timings_line_round_trips_through_the_bench_parser():
 
 @ffmpeg_only
 def test_the_worker_half_refuses_requests_outside_the_models_geometry(tmp_path, monkeypatch):
-    """An authenticated client is still not trusted with sizes (protocol 2): the proxy must be the model's input size,
+    """An authenticated client is still not trusted with sizes (protocol 3): the proxy must be the model's input size,
     the low-resolution alpha no wider than it and of a sane shape, the rate finite, the frame count bounded."""
     from rushes.engines import EngineCtx
     from rushes.engines import matte as mt

@@ -9,11 +9,11 @@ is gaming) or fails on its GPU, the run moves on to the local backends, CPU last
 The wire protocol mirrors the subprocess protocol (JSON lines, files for bulk data), over HTTP:
 
     GET    /v1/ping                         -> {"ok": true}                          (no token: a liveness check)
-    GET    /v1/health                       -> {"rushes_worker": 2, "rushes_worker_minor": 1, "version", "busy", "machine",
+    GET    /v1/health                       -> {"rushes_worker": 3, "rushes_worker_minor": 0, "version", "busy", "machine",
                                                 "engines": {id: {version, backends}}, "device_memory_gb": {backend: GB}}
     HEAD   /v1/blobs/<sha256>               -> 200 if the worker has the file, 404 if not
     PUT    /v1/blobs/<sha256>?offset=N[&final=1]  body = the next chunk; final checks the sha256
-    POST   /v1/run   {"rushes_worker": 2, "rushes_worker_minor": 1, "job", "lease_s", ...}
+    POST   /v1/run   {"rushes_worker": 3, "rushes_worker_minor": 0, "job", "lease_s", ...}
            -> JSON lines: {"log": "..."} and {"frames": n} (frames done, throttled; older clients skip them) ...
               then {"ok": true, "job", "res"} or {"ok": false, "error": {kind, message}}
     GET    /v1/jobs/<job>/files/<relpath>   -> a result file
@@ -25,13 +25,12 @@ under its sha256 (in chunks, so proxies never hold a whole file) and reused by l
 dataclasses; ``Path`` fields become ``{"$blob": sha, "name"}`` going out and ``{"$file": relpath}`` coming back, and
 the client downloads result files into the engine's scratch folder, so the result looks exactly like a local one.
 
-Protocol 2.1 adds client job ids, renewable leases/cancellation, tiny-matte batching and multiple in-flight matte
-requests while keeping major 2 wire compatibility. Protocol 2.0 clients get a 120-second legacy lease. Protocol 2:
-an engine may split its work (``remote_split``). ``matte/birefnet`` does: the client makes a lossless
+Protocol 3 includes client job ids, renewable leases/cancellation, tiny-matte batching and multiple in-flight matte
+requests. An engine may split its work (``remote_split``). ``matte/birefnet`` does: the client makes a lossless
 proxy of just the requested range (each frame as the model is given it: squashed to the model's S x S input) and
 sends a ``rushes.engines.matte:MatteLowReq``; the worker returns the 16-bit low-resolution alpha, and the client lifts
 it onto its own full-resolution frames (guided upsample, temporal filter, feather, encode). Whole rush files are no
-longer sent for it. A protocol 1 worker or client refuses the other at the health check (a clear protocol error).
+longer sent for it. A client and worker with different protocol majors refuse each other up front with a clear error.
 
 The worker must run the same engine **version** (it is part of the cache fingerprint); a mismatch fails the probe.
 A remote GPU result counts as the ``gpu`` backend class, like a local GPU result (ADR 0011).
@@ -94,8 +93,8 @@ from ..secrets import SECRETS
 from ..util import log, user_cache_dir
 from .ports import ENGINE_BACKENDS, ENGINE_ERROR_KINDS, Engine, EngineCtx, EngineError, Manifest
 
-PROTOCOL = 2  # major 2: matte/birefnet sends a model-sized proxy and receives the low-resolution alpha
-PROTOCOL_MINOR = 1  # leases/cancel, tiny-piece jobs and batched/concurrent worker inference
+PROTOCOL = 3  # leases/cancel plus batched/concurrent matte proxy inference are required
+PROTOCOL_MINOR = 0
 PREFIX = "remote:"
 CHUNK_BYTES = 32 << 20
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -674,24 +673,17 @@ class Client:
             except ValueError as e:
                 raise EngineError("protocol", "remote worker health is not JSON") from e
         if not isinstance(h, dict) or h.get("rushes_worker") != PROTOCOL:
+            peer = h.get("rushes_worker") if isinstance(h, dict) else h
             raise EngineError(
                 "protocol",
                 redact_url(
-                    f"remote worker speaks protocol {h.get('rushes_worker') if isinstance(h, dict) else h!r}, not {PROTOCOL}"
+                    f"remote worker speaks protocol {peer!r}; this Rushes needs protocol {PROTOCOL}: "
+                    "update the worker (pip install -U rushes on the worker machine)"
                 ),
             )
         self._health = (now, h)
         self._remember(h)
         return h
-
-    def protocol_minor(self) -> int:
-        """The additive major-2 feature level; an older major-2 worker reports no minor and is level zero."""
-        try:
-            answer = self.health()
-        except WorkerBusy:
-            answer = self.known() or {}
-        minor = answer.get("rushes_worker_minor", 0)
-        return int(minor) if isinstance(minor, int) and not isinstance(minor, bool) and minor >= 0 else 0
 
     def has_blob(self, sha: str) -> bool:
         if sha in self._have:
@@ -1173,9 +1165,9 @@ class RemoteEngine:
             if isinstance(material, dict):
                 return material
         except (AttributeError, EngineError):
-            # A first-ever busy answer has no worker facts. A process nonce prevents an unverified stage-cache hit;
-            # the range key uses the advertised value once the worker answers and the job can actually run.
-            return {"unknown_remote_choice": self.client._unknown_cache_nonce}
+            # A first-ever busy answer has no worker facts. Use the configured/default choice below: a transient busy
+            # state must not change the stage key, and a later known health answer can supply a recorded worker choice.
+            pass
         from .. import hardware  # noqa: PLC0415
 
         with hardware.assume_device_memory(worker_backend, device_memory_gb(self.client, worker_backend)):
@@ -1228,7 +1220,7 @@ class RemoteEngine:
         """``timings`` (a `rushes.engines.matte.Timings` or None) gets the upload and download seconds."""
         matte_types = importlib.import_module("rushes.engines.matte")
 
-        if isinstance(req, matte_types.MatteLowReq) and self.client.protocol_minor() >= PROTOCOL_MINOR:
+        if isinstance(req, matte_types.MatteLowReq):
             try:
                 threshold = max(0, int(os.environ.get("RUSHES_REMOTE_TINY_FRAMES") or 48))
             except ValueError:
@@ -1239,7 +1231,7 @@ class RemoteEngine:
         return self._send_one(req, ctx, wait_s, timings)
 
     def _send_tiny(self, req: Any, ctx: EngineCtx, wait_s: int, timings: Any) -> Any:
-        """Coalesce concurrently prepared tiny matte proxies into one protocol-2.1 job and split its result."""
+        """Coalesce concurrently prepared tiny matte proxies into one protocol-3 job and split its result."""
         matte_types = importlib.import_module("rushes.engines.matte")
 
         call = _TinyCall(req, ctx, wait_s, timings)
@@ -1299,24 +1291,20 @@ class RemoteEngine:
             self._check_cancelled(ctx)
         if timings is not None:
             timings.add("upload", time.perf_counter() - t0)
-        minor = self.client.protocol_minor()
         msg = {
             "rushes_worker": PROTOCOL,
-            "rushes_worker_minor": min(PROTOCOL_MINOR, minor),
+            "rushes_worker_minor": PROTOCOL_MINOR,
             "engine": m.id,
             "version": m.version,
             "backend": ctx.backend[len(PREFIX) :],
             "params": ctx.params,
             "req": wire,
         }
-        requested_job = ""
-        if minor >= 1:
-            requested_job = uuid.uuid4().hex
-            msg |= {"job": requested_job, "lease_s": self.client.cfg.lease_s}
+        requested_job = uuid.uuid4().hex
+        msg |= {"job": requested_job, "lease_s": self.client.cfg.lease_s}
         self._check_cancelled(ctx)
         run_kw: dict[str, Any] = {"wait_s": wait_s}
-        if requested_job:
-            run_kw["cancelled"] = self._cancelled
+        run_kw["cancelled"] = self._cancelled
         if ctx.utilization is not None:
             run_kw["on_utilization"] = ctx.utilization
         r = self.client.run(msg, lambda s: ctx.log(f"remote: {s}"), **run_kw)

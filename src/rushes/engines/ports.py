@@ -473,7 +473,11 @@ class BoundEngine:
         }
         if m.terms:
             entry["terms"] = m.terms
-        material = engine_cache_material(self.engine, backend, params=self.params(ctx, backend), req=req)
+        # Request-specific material needs resolved params; the ordinary reporting path does not.  Keeping that path
+        # lazy also lets event/report helpers describe lightweight engine doubles without a complete manifest.
+        request_material = getattr(self.engine, "request_cache_material", None)
+        params = self.params(ctx, backend) if req is not None and callable(request_material) else None
+        material = engine_cache_material(self.engine, backend, params=params, req=req)
         if material:
             entry["cache_material"] = material
         if entry not in used:

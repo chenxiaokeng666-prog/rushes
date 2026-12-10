@@ -321,7 +321,7 @@ configures one, a **remote worker** (8.7). Model downloads, update checks and pu
 
 The remote worker is the second, opt-in exception: with `RUSHES_REMOTE_URL` set in the environment (never in a
 profile; `hardware.remote = "off"` overrides it), engines with a GPU backend send their inputs (whole rush files,
-except matting, which sends a lossless proxy of each range at the model's input size: protocol 2), to `python -m rushes.worker serve` on another machine and fetch the results. The token travels in an
+except matting, which sends a lossless proxy of each range at the model's input size: protocol 3), to `python -m rushes.worker serve` on another machine and fetch the results. The token travels in an
 `Authorization` header over plain HTTP unless a TLS proxy sits in front of the worker, so the worker belongs on a
 trusted local network (ADR 0011 addendum, docs/remote-workers.md).
 

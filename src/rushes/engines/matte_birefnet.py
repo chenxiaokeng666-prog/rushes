@@ -12,7 +12,7 @@ Per frame: the RGB frame squashed to the model's square input, ImageNet-normalis
 matte onto the full-resolution luma and smooths it over time. Needs the ``matte`` extra (onnxruntime). The ONNX
 session is kept between pieces and released at the end of the stage (`rushes.engines.matte.release_models`).
 
-On a remote worker (protocol 2) only the squashed S x S frames travel, as a lossless proxy made by the client, and
+On a remote worker (protocol 3) only the squashed S x S frames travel, as a lossless proxy made by the client, and
 only the low-resolution alpha comes back (`rushes.engines.matte.run_matte_remote`); the client lifts it onto its own
 full-resolution frames. The session's providers are logged with every piece; a GPU backend that onnxruntime cannot
 really run on is ``unavailable`` (`rushes.hardware.ort_session`), never a silent CPU run.
@@ -225,7 +225,7 @@ def birefnet(req: MatteReq | MatteLowReq | MatteLowBatchReq, ctx: EngineCtx) -> 
     model, size = birefnet_model(sess, INPUT_SIZE[name])
     if isinstance(req, MatteLowBatchReq):
         return run_matte_low_batch(req, pipeline_ctx, model, in_size=(size, size))
-    if isinstance(req, MatteLowReq):  # a remote worker's half (protocol 2): the client sent the S x S proxy
+    if isinstance(req, MatteLowReq):  # a remote worker's half (protocol 3): the client sent the S x S proxy
         return run_matte_low(req, pipeline_ctx, model, in_size=(size, size))
     return run_matte(req, pipeline_ctx, model, work_width=size, in_size=lambda w, h: (size, size))
 
@@ -240,7 +240,7 @@ def _remote_split(req: object, ctx: EngineCtx, send) -> object:  # noqa: ANN001
 
 
 birefnet.remote_split = _remote_split  # type: ignore[attr-defined]
-birefnet.remote_batch = True  # type: ignore[attr-defined]  # protocol 2.1: one pipeline over tiny proxy pieces
+birefnet.remote_batch = True  # type: ignore[attr-defined]  # protocol 3: one pipeline over tiny proxy pieces
 
 
 def _remote_cache_material(backend: str) -> dict[str, int]:

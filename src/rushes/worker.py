@@ -35,7 +35,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import uuid
 from collections.abc import Callable, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -47,7 +46,6 @@ from .engines.remote import PROTOCOL, PROTOCOL_MINOR, SHA_RE, decode_value, enco
 from .events import relay
 
 STREAM_HEARTBEAT_S = 5.0  # detects a disconnected streaming client promptly even when an engine is quiet
-LEGACY_LEASE_S = 120.0
 MIN_LEASE_S = 2.0
 MAX_LEASE_S = 300.0
 MAX_CHUNK = 256 << 20
@@ -346,21 +344,16 @@ class Worker:
                     control.cancel("lease expired")
 
     def _start_job(self, msg: dict) -> JobControl:
-        minor = msg.get("rushes_worker_minor", 0)
-        if isinstance(minor, bool) or not isinstance(minor, int) or minor < 0:
-            raise EngineError("protocol", "bad protocol minor")
-        modern = minor >= 1
-        jid = str(msg.get("job") or "") if modern else ""
-        if jid and not JOB_RE.match(jid):
+        jid = str(msg.get("job") or "")
+        if not JOB_RE.match(jid):
             raise EngineError("protocol", "bad client job id")
-        jid = jid or uuid.uuid4().hex
-        raw_lease = msg.get("lease_s") if modern else LEGACY_LEASE_S
+        raw_lease = msg.get("lease_s")
         if isinstance(raw_lease, bool) or not isinstance(raw_lease, (int, float)):
             raise EngineError("protocol", "bad job lease")
         lease = float(raw_lease)
-        if modern and not MIN_LEASE_S <= lease <= MAX_LEASE_S:
+        if not MIN_LEASE_S <= lease <= MAX_LEASE_S:
             raise EngineError("protocol", f"job lease must be {MIN_LEASE_S:g}..{MAX_LEASE_S:g} seconds")
-        control = JobControl(jid, lease if modern else LEGACY_LEASE_S)
+        control = JobControl(jid, lease)
         with self.active_lock:
             if jid in self.active:
                 raise EngineError("protocol", "job id is already running")
@@ -410,7 +403,11 @@ class Worker:
     ) -> dict:
         """Run one job; returns the result line. ``emit`` sends log lines while it runs."""
         if msg.get("rushes_worker") != PROTOCOL:
-            raise EngineError("protocol", f"protocol {msg.get('rushes_worker')!r} is not {PROTOCOL}")
+            raise EngineError(
+                "protocol",
+                f"client speaks protocol {msg.get('rushes_worker')!r}; this worker needs protocol {PROTOCOL}: "
+                "update Rushes on the client machine",
+            )
         control = self._start_job(msg)
         job = self.jobs / control.jid
         try:
@@ -567,11 +564,10 @@ def _stream_run(worker: Worker, msg: dict, write: Callable[[dict], None]) -> Non
     lines: queue.Queue[dict | None] = queue.Queue()
     result: list[dict] = []
     controls: list[JobControl] = []
-    legacy = msg.get("rushes_worker_minor", 0) == 0
     from .utilization import CpuSampler, snapshot  # noqa: PLC0415
 
     sampler = CpuSampler()
-    sampler_enabled = not legacy
+    sampler_enabled = True
 
     def utilization_sample() -> dict | None:
         nonlocal sampler_enabled
@@ -601,15 +597,11 @@ def _stream_run(worker: Worker, msg: dict, write: Callable[[dict], None]) -> Non
                 item = lines.get(timeout=STREAM_HEARTBEAT_S)
             except queue.Empty:
                 sample = utilization_sample()
-                item = {"utilization": sample or {}} if not legacy else {"log": "working"}
+                item = {"utilization": sample or {}}
             worker.last_request = time.monotonic()
             if item is None:
                 break
             write(item)
-            if legacy and controls:
-                # A 2.0 client has no heartbeat endpoint. Every line it successfully receives proves it is still
-                # attached, including the periodic "working" exchange on a quiet engine.
-                controls[0].renew()
         if (sample := utilization_sample()) is not None:
             result[0]["utilization"] = sample
         write(result[0])

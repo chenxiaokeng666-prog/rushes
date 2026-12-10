@@ -23,8 +23,8 @@ input files), and the token is sent over **plain HTTP** unless a TLS proxy is in
 
    Do not install `onnxruntime` (CPU) into the same environment: the two packages overwrite each other. The worker
    loads the CUDA and cuDNN libraries from those pip wheels at start, so no system CUDA install is needed.
-   Client and worker releases are deployed together: protocol 2.0/2.1 keeps the health, lease and cancellation wire
-   exchange compatible, but matte engine outputs are not cross-version compatible. In particular, dynamic BiRefNet
+   Client and worker releases are deployed together. Protocol 3 requires the client and worker to use the same
+   protocol major, and matte engine outputs are not cross-version compatible. In particular, dynamic BiRefNet
    batching intentionally changes the source-derived `matte/birefnet` manifest version. `rushes doctor` reports
    `worker matte/birefnet version X, client Y: update the worker` and keeps that engine local until the worker matches.
 2. Fetch the models the engines need, on the worker: `rushes models fetch birefnet-portrait` (set `RUSHES_MODELS`
@@ -194,7 +194,7 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   concrete value is what the worker runs, what the cache keys hold and what `state.json` records under `resolved`, so
   two workers with different GPUs never share a cache entry. A worker that does not report its memory (an older
   version) gets the engine's unknown-memory choice (BiRefNet: `general-lite`); update it, or name the model.
-- **Matting sends a proxy, not the rush (protocol 2).** For `matte/birefnet` the client decodes only the requested
+- **Matting sends a proxy, not the rush (protocol 3).** For `matte/birefnet` the client decodes only the requested
   range (plus the temporal overlap), squashes each frame to the model's square input (1024 x 1024, or 2048 x 2048
   for `hr-matting`) exactly as a local run does, and writes it losslessly (FFV1). The worker infers each frame and
   returns the low-resolution alpha (1024 px wide, 16-bit FFV1). The client then lifts it onto its own
@@ -231,20 +231,18 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   fresh answer after the worker came back or changed calls `rushes.engines.remote.reset_clients()`.
 - **Only stages that asked.** A disabled stage's cache key never contacts the worker, and the thumbnails cut-out uses
   the worker only when `matte.enabled = true`; with matte off it runs its one still per candidate locally.
-- **Leases and cancellation.** A protocol-2.1 client gives every job an id and a 20-second lease, renewed every 5
+- **Leases and cancellation.** A protocol-3 client gives every job an id and a 20-second lease, renewed every 5
   seconds. Ctrl-C, SIGTERM, a run cancellation, a peer-piece error, or a broken streaming connection sends DELETE and
   trips the same cooperative cancel flag. Cancellation stops that run's heartbeats before DELETE, retries a failed
   DELETE once, and never cancels another run that shares the process-global client. Thus lease expiry remains the
   backstop when DELETE fails. It stops matte decode and inference no later than the current model call plus the
-  lease-check interval. Protocol-2.0 clients still work and receive a 120-second lease from their last request activity.
+  lease-check interval.
 - **Sleep.** On Windows the worker holds a "system required" power request while a job runs and releases it when the
   job ends, so the machine cannot sleep mid-job and an idle worker never keeps it awake. If it sleeps or the worker
   is stopped anyway, the broken connection counts as `unavailable` and the run falls back to local backends.
 
-Protocol reference (version 2.1): see the module docstring of `rushes.engines.remote`. Major 2 remains the compatibility
-boundary: 2.1 adds `rushes_worker_minor`, client job ids, heartbeats, leases, cancellation and tiny-piece batches.
-Older 2.0 clients omit those additive fields and use the legacy lease. A different major is refused at health
-(`remote worker speaks protocol 1, not 2`) and the run stays local.
+Protocol reference (version 3.0): see the module docstring of `rushes.engines.remote`. Client and worker must use the
+same protocol major. A protocol 2 worker is refused at health with instructions to update it, and the run stays local.
 Protocol compatibility does not override engine-manifest compatibility: install the same Rushes build on the client
 and worker. A manifest mismatch is named by doctor/preflight and that backend is not selected.
 

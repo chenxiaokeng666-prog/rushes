@@ -113,20 +113,6 @@ if "remotetest/wait-cancel" not in PORT.engines():
         raise EngineError("failed", "cancelled")
 
 
-if "remotetest/legacy-long" not in PORT.engines():
-
-    @PORT.engine("remotetest/legacy-long", licence="MIT", backends=("cuda",), params={}, version="1")
-    def legacy_long_engine(req: FakeReq, ctx: EngineCtx) -> CopyRes:
-        end = time.monotonic() + 0.35
-        while time.monotonic() < end:
-            if ctx.cancelled():
-                raise EngineError("failed", "cancelled")
-            time.sleep(0.005)
-        out = ctx.scratch / "done.bin"
-        out.write_bytes(b"done")
-        return CopyRes(out, 4, ctx.backend)
-
-
 INFLIGHT_BARRIER: threading.Barrier | None = None
 INFER_SPANS: list[tuple[float, float]] = []
 if "remotetest/split-inflight" not in PORT.engines():
@@ -1085,7 +1071,7 @@ def clip(tmp_path) -> Path:
 
 
 def test_matte_split_sends_a_proxy_and_matches_the_local_run(worker_factory, clip, tmp_path):
-    """Protocol 2: the worker gets the model-sized proxy of the range (never the rush) and returns the low-resolution
+    """Protocol 3: the worker gets the model-sized proxy of the range (never the rush) and returns the low-resolution
     alpha; the client's lift gives exactly the alpha of a local run on the same model."""
     import numpy as np
 
@@ -1112,21 +1098,51 @@ def test_matte_split_sends_a_proxy_and_matches_the_local_run(worker_factory, cli
     assert any(s.startswith("remote: timings for 18 frames") and "infer" in s for s in logs), logs  # the worker's
 
 
-def test_a_protocol_1_worker_is_refused_with_a_clear_error(worker_factory, monkeypatch):
-    import rushes.worker as wk
+def test_a_protocol_2_worker_is_refused_with_update_instructions():
+    class Reply:
+        def __enter__(self):
+            return self
 
-    w = worker_factory()
-    monkeypatch.setattr(wk, "PROTOCOL", 1)
+        def __exit__(self, *args):
+            return None
+
+        @staticmethod
+        def read():
+            return json.dumps({"rushes_worker": 2}).encode()
+
+    client = rm.Client(cfg("http://worker.invalid"))
+    client._req = lambda *args, **kwargs: Reply()
     with pytest.raises(EngineError) as e:
-        rm.Client(cfg(w.url)).health()
-    assert e.value.kind == "protocol" and "protocol 1, not 2" in e.value.message
+        client.health()
+    assert e.value.kind == "protocol"
+    assert e.value.message == (
+        "remote worker speaks protocol 2; this Rushes needs protocol 3: "
+        "update the worker (pip install -U rushes on the worker machine)"
+    )
 
 
-def test_a_protocol_1_client_is_refused_by_the_worker(worker_factory):
-    w = worker_factory()
+def test_a_protocol_2_client_is_refused_by_the_worker(tmp_path):
+    worker = Worker(token=TOKEN, root=tmp_path / "worker", engines=["remotetest/copy"])
     with pytest.raises(EngineError) as e:
-        w.worker.run({"rushes_worker": 1, "engine": "remotetest/copy"}, lambda d: None)
-    assert e.value.kind == "protocol" and "is not 2" in e.value.message
+        worker.run({"rushes_worker": 2, "engine": "remotetest/copy"}, lambda d: None)
+    assert e.value.kind == "protocol" and e.value.message == (
+        "client speaks protocol 2; this worker needs protocol 3: update Rushes on the client machine"
+    )
+
+
+@pytest.mark.parametrize(("missing", "message"), [("job", "bad client job id"), ("lease_s", "bad job lease")])
+def test_protocol_3_worker_requires_job_and_lease(tmp_path, missing, message):
+    worker = Worker(token=TOKEN, root=tmp_path / "worker", engines=["remotetest/copy"])
+    msg = {
+        "rushes_worker": rm.PROTOCOL,
+        "rushes_worker_minor": rm.PROTOCOL_MINOR,
+        "job": "a" * 32,
+        "lease_s": 20.0,
+    }
+    msg.pop(missing)
+    with pytest.raises(EngineError) as error:
+        worker.run(msg, lambda d: None)
+    assert error.value.kind == "protocol" and error.value.message == message
 
 
 def test_tiny_matte_requests_share_one_ordered_remote_job(tmp_path):
@@ -1136,10 +1152,6 @@ def test_tiny_matte_requests_share_one_ordered_remote_job(tmp_path):
 
     class TinyClient:
         cfg = SimpleNamespace()
-
-        @staticmethod
-        def protocol_minor():
-            return rm.PROTOCOL_MINOR
 
     remote = rm.RemoteEngine(ENGINE, TinyClient())
     calls = []
@@ -1264,33 +1276,7 @@ def test_worker_jobs_abort_on_lease_expiry_and_explicit_cancel(tmp_path):
     assert not w.gpu.locked() and not w.active
 
 
-def test_legacy_stream_activity_renews_its_lease(tmp_path, monkeypatch):
-    """A 2.0 client has no heartbeat endpoint; successful streamed working lines renew its generated job lease."""
-    import rushes.worker as worker_module
-
-    monkeypatch.setattr(worker_module, "LEGACY_LEASE_S", 0.08)
-    monkeypatch.setattr(worker_module, "STREAM_HEARTBEAT_S", 0.02)
-    w = Worker(
-        token=TOKEN,
-        root=tmp_path / "worker",
-        engines=["remotetest/legacy-long"],
-        type_prefixes=("rushes.",),
-    )
-    msg = {
-        "rushes_worker": rm.PROTOCOL,
-        "engine": "remotetest/legacy-long",
-        "version": "1",
-        "backend": "cuda",
-        "params": {},
-        "req": rm.encode_value(FakeReq(1), {}),
-    }
-    lines = []
-    worker_module._stream_run(w, msg, lines.append)
-    assert lines[-1]["ok"] is True and not w.active
-
-
-def test_legacy_stream_disconnect_cancels_its_generated_job(tmp_path, monkeypatch):
-    """The handler remembers a 2.0 request's worker-generated id, so disconnect does not wait for lease expiry."""
+def test_stream_disconnect_cancels_its_client_job(tmp_path, monkeypatch):
     import rushes.worker as worker_module
 
     monkeypatch.setattr(worker_module, "STREAM_HEARTBEAT_S", 0.02)
@@ -1303,6 +1289,9 @@ def test_legacy_stream_disconnect_cancels_its_generated_job(tmp_path, monkeypatc
     )
     msg = {
         "rushes_worker": rm.PROTOCOL,
+        "rushes_worker_minor": rm.PROTOCOL_MINOR,
+        "job": "3" * 32,
+        "lease_s": 20.0,
         "engine": "remotetest/wait-cancel",
         "version": "1",
         "backend": "cuda",

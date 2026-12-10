@@ -15,7 +15,7 @@ on the 16-bit grid), lift it onto the full-resolution luma (`rushes.picture.alph
 time (``temporal_filter``, strength ``params.temporal``), feather 0.8 px at 1920 px wide (scaled to the width) and
 encode. The stages overlap on a thread pool and the post-processing runs in tiles that skip provably constant regions
 (`rushes.picture.alpha.MattePost`, the same result as the three whole-frame functions within one 16-bit level); per
-piece a ``timings`` log line gives the seconds per stage. On a remote worker (protocol 2) the work splits:
+piece a ``timings`` log line gives the seconds per stage. On a remote worker (protocol 3) the work splits:
 `run_matte_remote` sends a lossless proxy of the model's input frames, the worker's `run_matte_low` returns the
 low-resolution alpha, and the client lifts it.
 Engines: ``matte/birefnet`` (``matte_birefnet``) and ``matte/mediapipe`` (``matte_mediapipe``), registered in that
@@ -447,7 +447,7 @@ def prep(rgb: np.ndarray, size: tuple[int, int] | None) -> np.ndarray:
 
 @dataclass(frozen=True)
 class MatteLowReq:
-    """The remote half of a matte (protocol 2): ``proxy`` is an FFV1 RGB file of the frames the model is given (made by
+    """The remote half of a matte (protocol 3): ``proxy`` is an FFV1 RGB file of the frames the model is given (made by
     the client with `prep`, lossless), in order; the worker infers each and returns the low-resolution alpha
     (``width`` x ``height``, quantised to 16 bits). ``batch`` is the effective inference width the client fingerprinted
     from worker settings and this geometry (0 is the backward-compatible worker default). The client lifts the result
@@ -457,7 +457,7 @@ class MatteLowReq:
     width: int
     height: int
     fps: float
-    batch: int = 0  # protocol 2.1: effective width fixed by the client; 0 lets an older client use the worker default
+    batch: int = 0  # protocol 3: effective width fixed by the client; 0 uses the worker default
 
 
 @dataclass(frozen=True)
@@ -468,7 +468,7 @@ class MatteLowRes:
 
 @dataclass(frozen=True)
 class MatteLowBatchReq:
-    """Protocol 2.1: several tiny proxy pieces carried by one worker job, in client order."""
+    """Protocol 3: several tiny proxy pieces carried by one worker job, in client order."""
 
     requests: list[MatteLowReq]
 
@@ -493,7 +493,7 @@ class Timings:
         self.c: dict[str, float] = {}  # CPU seconds of the threads that ran a stage (load-independent; not ffmpeg's)
         self.bytes: dict[str, int] = {}
         self.note = ""
-        self.frames: int | None = None  # local-only hint for protocol-2.1 tiny-piece batching
+        self.frames: int | None = None  # local-only hint for protocol-3 tiny-piece batching
         self._lock = threading.Lock()
 
     def add(self, k: str, dt: float, cpu: float | None = None) -> None:
@@ -1182,14 +1182,14 @@ def _run_matte_low_many(
 
 
 def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_size: tuple[int, int] | None = None) -> MatteLowRes:
-    """The worker's half (protocol 2): decode ahead and infer frames in configurable GPU batches."""
+    """The worker's half (protocol 3): decode ahead and infer frames in configurable GPU batches."""
     return _run_matte_low_many([req], ctx, infer, in_size)[0]
 
 
 def run_matte_low_batch(
     req: MatteLowBatchReq, ctx: EngineCtx, infer: Infer | Model, in_size: tuple[int, int] | None = None
 ) -> MatteLowBatchRes:
-    """Protocol 2.1 worker half for tiny pieces: one job and model pipeline, ordered results."""
+    """Protocol 3 worker half for tiny pieces: one job and model pipeline, ordered results."""
     return MatteLowBatchRes(_run_matte_low_many(list(req.requests), ctx, infer, in_size))
 
 
