@@ -297,8 +297,71 @@ def user_profiles_dir() -> Path:
     return Path.home() / ".config" / "rushes" / "profiles"
 
 
+_PROFILE_DIR_FD_SUPPORTED = os.name != "nt" and all(
+    function in os.supports_dir_fd for function in (os.open, os.link, os.unlink, os.rename)
+)
+
+
+def _supports_profile_dir_fd() -> bool:
+    """Whether every dir-fd operation used by the hardened POSIX publisher is available."""
+    return _PROFILE_DIR_FD_SUPPORTED
+
+
+def _write_profile_file(path: Path, text: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            raise ProfileBuilderError("Could not create a private regular temporary profile")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            fd = -1
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _save_profile_by_path(root: Path, filename: str, slug: str, text: str, overwrite: bool) -> None:
+    """Publish without dir-fd operations, for Windows and Python/platform combinations that lack them."""
+    candidate = root / filename
+    temporary = root / f".{slug}.{secrets.token_hex(12)}.tmp"
+    try:
+        _write_profile_file(temporary, text)
+        if overwrite:
+            os.replace(temporary, candidate)
+            return
+        try:
+            os.link(temporary, candidate, follow_symlinks=False)
+        except FileExistsError as e:
+            raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+        except OSError:
+            # Some Windows filesystems do not support hard links. O_EXCL still preserves no-overwrite semantics.
+            try:
+                _write_profile_file(candidate, text)
+            except FileExistsError as e:
+                raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+    except ProfileExistsError:
+        raise
+    except OSError as e:
+        raise ProfileBuilderError(f"Could not save profile '{slug}': {e.strerror or e}") from e
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def save_profile(given: dict[str, Any], *, overwrite: bool = False, directory: Path | None = None) -> Path:
-    """Atomically publish a validated draft with mode 0644 inside one opened profiles directory."""
+    """Atomically publish a validated draft with mode 0644 in the profiles directory."""
     text = build_profile(given)
     slug = profile_slug(given.get("name"))
     root = (directory or user_profiles_dir()).expanduser()
@@ -306,6 +369,9 @@ def save_profile(given: dict[str, Any], *, overwrite: bool = False, directory: P
     root = root.resolve()
     filename = f"{slug}.toml"
     candidate = root / filename
+    if not _supports_profile_dir_fd():
+        _save_profile_by_path(root, filename, slug, text, overwrite)
+        return candidate
     directory_flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
         directory_flags |= os.O_DIRECTORY

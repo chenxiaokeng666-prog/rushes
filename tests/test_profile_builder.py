@@ -1,5 +1,6 @@
 """First-run profile builder: deterministic drafts, reference proposals and CLI flows."""
 
+import errno
 import json
 import os
 import threading
@@ -236,6 +237,31 @@ def test_save_profile_symlink_destination_never_touches_its_target(tmp_path):
     save_profile(answers(description="replacement"), overwrite=True, directory=profiles_dir)
     assert victim.read_text() == "keep me"
     assert destination.is_file() and not destination.is_symlink()
+
+
+def test_save_profile_windows_branch_uses_path_operations(tmp_path, monkeypatch):
+    import rushes.profile_builder as builder
+
+    profiles_dir = tmp_path / "profiles"
+    monkeypatch.setattr(builder, "_supports_profile_dir_fd", lambda: False)
+
+    saved = builder.save_profile(answers(), directory=profiles_dir)
+    assert saved.is_file()
+    with pytest.raises(builder.ProfileExistsError):
+        builder.save_profile(answers(), directory=profiles_dir)
+
+    def unsupported_link(*_args, **_kwargs):
+        raise OSError(errno.ENOTSUP, "no links")
+
+    real_link = os.link
+    monkeypatch.setattr(os, "link", unsupported_link)
+    fallback = builder.save_profile(answers(name="Fallback Profile"), directory=profiles_dir)
+    assert fallback.is_file()
+    monkeypatch.setattr(os, "link", real_link)
+
+    builder.save_profile(answers(description="replacement"), overwrite=True, directory=profiles_dir)
+    assert 'description = "replacement"' in saved.read_text()
+    assert sorted(path.suffix for path in profiles_dir.iterdir()) == [".toml", ".toml"]
 
 
 def test_save_profile_uses_open_directory_when_path_is_swapped(tmp_path, monkeypatch):
