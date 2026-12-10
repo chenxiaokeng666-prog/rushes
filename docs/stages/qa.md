@@ -12,6 +12,12 @@ The gates come in families, one function each in `rushes/stages/qa.py`, run in o
 
 **VMAF is informational, not a gate.** With an ffmpeg built with libvmaf, qa scores each mezzanine piece against the same master frames (both at the master size) and records `info.vmaf` (`min`, `mean`, `pieces`, `threshold` = `qa.min_vmaf`, `below_threshold`, and the reason it is informational). The reference is the picture before the grade, overlays and captions, which the master carries, so a low score can mean those layers rather than encoding loss; the honest reference, the composed window before captions, is not kept. When the fit gives the master another shape than the mezzanine (pad, crop or blurred fill to another aspect ratio) the score would compare different pixels, so it is not measured (`info.vmaf` says why). Without libvmaf `info.vmaf` says "not available".
 
+**Voice consistency is informational, not a gate.** `info.voice_dynamics.voice_lra` is p95-p10 of K-weighted
+three-second timed-phrase windows; between-phrase pauses are excluded. `speech_p90_30s_lufs` lists that series' p90 in each
+30-second wall-clock window containing speech, and `speech_p90_spread_db` is the spread between those window values.
+Analysis frames are selected by overlap with timed phrases, including short and point-aligned words. With no word
+timings, voice consistency is reported as not measured and a notice says that speech was not confirmed.
+
 For a review pack an agent can read (a filmstrip and waveform at each cut, the gate table, the transcript with flags), run `rushes review <take>` afterwards: see [../review.md](../review.md).
 
 ## Status
@@ -88,8 +94,9 @@ Alternatives:
 
 ## Inputs and outputs
 
-- Input: `out/master.mp4`, `work/edl.json`, `work/scan.json`, `work/captions.json`, `work/words_out.json`.
-- `out/qa.json`: `pass`, per-gate results, `failed`, `warned`, `notices`, and details (resolution, durations, loudness figures, black runs, long pauses, caption lint notes, overlay collisions, VMAF or why it was not measured). `audio_offset` is measured after the intro when one is joined (`master.json` `intro_frames`); `info.audio_offset_ms.bumpers` then says the intro and outro audio themselves are not checked, and a master joined by a render that did not record `intro_frames` is not measured and gets a notice (`audio_offset: not checked (...)`).
+- Input: `out/master.mp4`, `work/edl.json`, `work/scan.json`, `work/captions.json`, `work/words_out.json`, and
+  `work/voice_bus.wav` for the informational voice measurements and tone gates.
+- `out/qa.json`: `pass`, per-gate results, `failed`, `warned`, `notices`, and details (resolution, durations, loudness figures, informational voice LRA and per-30-second speech p90 spread, black runs, long pauses, caption lint notes, overlay collisions, VMAF or why it was not measured). `audio_offset` is measured after the intro when one is joined (`master.json` `intro_frames`); `info.audio_offset_ms.bumpers` then says the intro and outro audio themselves are not checked, and a master joined by a render that did not record `intro_frames` is not measured and gets a notice (`audio_offset: not checked (...)`).
 - `out/qa.json` `engines`: one row per stage that ran and engine or external program it used: `stage`, `engine`, `family`, `backend` (for example `cpu`, `remote:cuda`, `encoder libx264`), `version`, `licence`, `isolation` (`inproc`, `subprocess`, `program`). Port engines (matte, face, depth, graphics) come from what `ctx.engines` recorded; external programs and ASR/cut engines get their licence from the component registry. Disabled stages list nothing.
 - `out/qa.json` `plugins`: every out-of-process plugin engine used (opted in through `plugins.allow`) with its licence and terms.
 - `out/contact.jpg`: contact sheet, one frame every few seconds.

@@ -20,8 +20,13 @@ import numpy as np
 
 CHAR_W = 0.58  # average glyph advance as a share of the font size (a wide sans)
 WIDTH_MARGIN = 1.08  # safety margin on the estimated text width (real glyph advances vary by font)
+BOLD_W = 1.14  # a bold weight's advance over the regular one (DejaVu Sans Bold / Book, measured on running text)
 LINE_H = 1.2  # line pitch as a share of the font size
 DESCENT = 0.22  # below the baseline, as a share of the font size
+SOFT_BLUR = 0.04  # plain outline/shadow blur, as a share of the font size (captions.build_subs)
+HALO_OUTLINE = 0.2  # bright-background glow outline, as a share of the font size
+HALO_BLUR = 0.15  # bright-background glow blur, as a share of the font size
+BOX_PAD = 0.22  # libass BorderStyle 3 padding, as a share of the font size
 FACE_PAD = 0.01  # a face box is grown by this much of the frame on every side
 FACE_SLACK = 0.25  # a face sample counts for a cue within this many seconds of it
 EPS = 1e-9
@@ -40,15 +45,24 @@ def _lines(cue: dict) -> list[str]:
 
 
 def cue_box(cue: dict, baseline: float, cfg: dict, W: int, H: int, cx: float = 0.5) -> Box:
-    """Box of ``cue`` set with its last baseline at ``baseline`` (share of the frame height), centred on ``cx`` (share
-    of the frame width; the middle by default)."""
+    """Rendered box of ``cue`` with its last baseline at ``baseline`` (share of frame height), centred on ``cx`` (share
+    of the frame width; the middle by default). It includes the largest outline, shadow, blur, halo or box padding that
+    the configured ASS styles can draw."""
     fs = float(cfg["size"])  # share of H
     lines = _lines(cue)
-    w = min(0.98, max(len(x) for x in lines) * fs * CHAR_W * WIDTH_MARGIN * H / W) if lines else 0.0
+    cw = CHAR_W * (BOLD_W if cfg.get("bold") else 1.0)
+    w = min(0.98, max(len(x) for x in lines) * fs * cw * WIDTH_MARGIN * H / W) if lines else 0.0
     top = baseline - (len(lines) - 1) * fs * LINE_H - fs
     bottom = baseline + fs * DESCENT
-    top = max(0.0, top)
-    return (round(cx - w / 2, 6), round(top, 6), round(w, 6), round(min(1.0, bottom) - top, 6))
+    if float(cfg.get("box", 0.0) or 0.0) > 0:
+        effect = BOX_PAD
+    else:
+        plain = max(float(cfg.get("outline", 0.0)), float(cfg.get("shadow", 0.0))) + SOFT_BLUR
+        effect = max(plain, HALO_OUTLINE + HALO_BLUR)
+    py, px = fs * effect, fs * effect * H / W
+    x0, x1 = max(0.0, cx - w / 2 - px), min(1.0, cx + w / 2 + px)
+    y0, y1 = max(0.0, top - py), min(1.0, bottom + py)
+    return (round(x0, 6), round(y0, 6), round(x1 - x0, 6), round(y1 - y0, 6))
 
 
 def intersection(a: Box, b: Box) -> float:

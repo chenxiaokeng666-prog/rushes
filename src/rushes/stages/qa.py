@@ -48,7 +48,7 @@ from typing import Any
 from .. import edges as edgelib
 from .. import trims as trimlib
 from ..artifacts import artifact_names, read_artifact, write_artifact
-from ..audiolab import dynamics_gates, lag_samples, measure, tone_ratios
+from ..audiolab import BOOM_SOURCE_RISE, dynamics_gates, lag_samples, measure, speech_dynamics, tone_ratios
 from ..gatehelp import failure, track_hint
 from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
@@ -186,6 +186,26 @@ def audio_offset_check(r: QARun, wav: Path) -> None:
 DULL_BELOW = -2.5  # dB: a voice this much darker above 5 kHz than its source gets a notice (never a failure)
 
 
+def voice_dynamics_info(r: QARun) -> None:
+    """Report speech-only voice LRA and the spread of p90 speech level across 30 s windows; never add a gate."""
+    import soundfile as sf  # noqa: PLC0415
+
+    voice = r.ctx.w("voice_bus.wav")
+    if not voice.exists():
+        r.info["voice_dynamics"] = "not measured (no voice bus)"
+        return
+    x, sr = sf.read(str(voice), dtype="float32", always_2d=True)
+    words = [(float(w[0]), float(w[1])) for w in r.words_out]
+    if not words:
+        note = "not measured (no word timings; speech not confirmed)"
+        r.info["voice_dynamics"] = note
+        r.notices.append(f"voice dynamics: {note}")
+        return
+    r.info["voice_dynamics"] = speech_dynamics(x, sr, words) | {
+        "note": "informational; timed speech phrases only, between-phrase pauses excluded"
+    }
+
+
 def harshness_check(r: QARun, wav: Path) -> None:
     """The tone gates: the finished voice (work/voice_bus.wav, the voice chain's output before any music bed or SFX)
     against its source (work/voice_edit.wav), on speech frames (``audiolab.tone_ratios``):
@@ -235,7 +255,7 @@ def harshness_check(r: QARun, wav: Path) -> None:
     if "lowmid_ratio" in delta:
         r.gates["lowmid"] = abs(delta["lowmid_ratio"]) <= lim["max_lowmid"]
     if out["sub150_ratio"] is not None:
-        r.gates["boom"] = out["sub150_ratio"] <= lim["max_boom"] or delta.get("sub150_ratio", 99.0) <= 1.0
+        r.gates["boom"] = out["sub150_ratio"] <= lim["max_boom"] or delta.get("sub150_ratio", 99.0) <= BOOM_SOURCE_RISE
 
 
 def sound_gates(r: QARun) -> None:
@@ -246,6 +266,7 @@ def sound_gates(r: QARun) -> None:
     m = measure(wav, [(w[0], w[1]) for w in ow] or None)
     audio_offset_check(r, wav)
     harshness_check(r, wav)
+    voice_dynamics_info(r)
     wav.unlink()
     target = float(ctx.p("audio.target_lufs"))
     r.info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {

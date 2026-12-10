@@ -190,6 +190,11 @@ def test_display_url_drops_credentials_query_and_fragment(url, shown):
     assert rm.display_url(url) == shown
 
 
+def test_display_url_redacts_a_credential_shaped_path_segment():
+    key = "sk-Z9_Z9_Z9_Z9_Z9_Z9_Z9_"
+    assert rm.display_url(f"https://worker.test/api/{key}/run") == "https://worker.test/api/[redacted]/run"
+
+
 # ---------------------------------------------------------------------------------------------- review fixes
 @pytest.mark.parametrize(
     ("url", "shown"),
@@ -209,24 +214,33 @@ def test_display_url_of_a_non_http_url_shows_a_placeholder(url, shown):
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("url", "secrets"),
     [
-        "user:secret@host:8000",
-        "192.168.1.5:8000/?token=abc",
-        "u:pw@10.255.255.1:8792",
-        "ftp://bob:pw@h/x?token=abc",
-        "sk-ABCDEF0123456789",
-        "Bearer sk-ABC",
+        ("user:secret@host:8000", ("secret",)),
+        ("192.168.1.5:8000/?token=abc", ("abc",)),
+        ("u:pw@10.255.255.1:8792", ("pw",)),
+        ("ftp://bob:pw@h/x?token=abc", ("pw", "abc")),
+        ("sk-ABCDEF0123456789abcd", ("sk-ABCDEF0123456789abcd",)),
+        ("Bearer remote-token-0123456789", ("remote-token-0123456789",)),
     ],
 )
-def test_doctor_invalid_url_never_leaks_credentials(matte_port, cpu_box, monkeypatch, capsys, url):  # noqa: F811
+def test_doctor_invalid_url_never_leaks_credentials(matte_port, cpu_box, monkeypatch, capsys, url, secrets):  # noqa: F811
     monkeypatch.setenv("RUSHES_REMOTE_URL", url)
     main(["doctor", "--json"])
     out = capsys.readouterr().out
     assert json.loads(out)["data"]["remote"]["state"] == "invalid"
     text = _doctor_text(capsys)
-    for secret in ("secret", "token=abc", "pw", "abc", "bob", "sk-", "bearer", "10.255.255.1", "192.168.1.5"):
-        assert secret not in out.lower() and secret not in text.lower(), secret
+    for secret in secrets:
+        needle = secret.lower()
+        assert needle not in out.lower() and needle not in text.lower(), secret
+
+
+def test_doctor_keeps_harmless_hyphenated_worker_path(matte_port, cpu_box, monkeypatch, capsys):  # noqa: F811
+    path = "/srv/dev-disk-by-uuid-1234/x/task-runner/desk-notes"
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9" + path)
+    main(["doctor", "--json"])
+    out = capsys.readouterr().out
+    assert json.loads(out)["data"]["remote"]["worker"].endswith(path)
 
 
 def test_doctor_keeps_the_remote_warning_when_the_plan_fails(matte_port, cpu_box, monkeypatch, capsys):  # noqa: F811

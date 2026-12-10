@@ -426,11 +426,33 @@ SPEC: dict[str, dict[str, tuple]] = {
             "the spectrum passes untouched. (audio.deess is the simple chain's.)",
             {},
         ),
+        "level_lra": (
+            F,
+            "voice chain: slow VAD-gated gain riding before the compressor, toward this speech-only LRA in LU; "
+            "timed words up to 0.5 s apart share a phrase ride, gain is capped at +-6 dB, and untimed audio is never "
+            "ridden. 0 = off; 3-5 = on (4 is a natural, even spoken-voice target).",
+            {"anyOf": [{"const": 0}, {"minimum": 3, "maximum": 5}]},
+        ),
+        "air_db": (
+            F,
+            "voice chain: optional high shelf at 10 kHz after the de-esser, lifting air above 10 kHz without lifting "
+            "2-5 kHz presence. 0 = off; 1-2 dB = on.",
+            {"anyOf": [{"const": 0}, {"minimum": 1, "maximum": 2}]},
+        ),
         "warmth": (
             B,
             "voice chain: warmth, on by default: a broad bell (warmth_shelf_db) on the chest, centred at 1.25 x "
-            "the voice's own median pitch (120-200 Hz; 150 Hz when no pitch is measurable), a mud cut at 300 Hz only on "
-            "measured excess, and opt-in saturation and parallel compression (both 0 by default). qa's lowmid and boom gates keep it from turning boxy or boomy.",
+            "the voice's own median pitch (160-200 Hz; 160 Hz when no pitch is measurable), a mud cut at 300 Hz only on "
+            "measured excess, and opt-in saturation and parallel compression (both 0 by default). qa's lowmid and boom "
+            "gates keep it from turning boxy or boomy.",
+            {},
+        ),
+        "warmth_guard": (
+            B,
+            "voice chain, with audio.warmth: measure the tentative chest bell and ease it when the voice is at risk of "
+            "boom: its median pitch is below 110 Hz, its 150-400 Hz share is above -3 dB, its source or tentative "
+            "sub-150 Hz share exceeds qa.max_boom, or the tentative rise exceeds QA's 1 dB source allowance. false "
+            "always keeps the configured warmth_shelf_db.",
             {},
         ),
         "warmth_shelf_db": (
@@ -988,7 +1010,22 @@ SPEC: dict[str, dict[str, tuple]] = {
         "shadow": (B, "camoverlay: soft two-layer drop shadow under the overlay.", {}),
     },
     "captions": {
+        "mode": (
+            S,
+            "running = full readable captions (the existing default); emphasis = sparse exact spoken-word cards; off = no captions.",
+            {"enum": ["running", "emphasis", "off"]},
+        ),
         "burn": (B, "Burn captions into the master.", {}),
+        "clean_repeats": (
+            B,
+            "Conservative stutter cleanup: only for resolved English (configured English, or the detected language "
+            "when transcribe.language is auto), collapse an immediate case-insensitive repeat of a, an, the, and, "
+            "but, or, I, we, he, she, they, our or your (never prepositions, so, it, you or my, which can "
+            "legitimately double: sign in in Chrome). Both tokens "
+            "must be punctuation-free, in the same cue and sentence, no more than 0.3 s apart, with no edit cut "
+            "between them. Every other word is kept. Caption text overrides stay verbatim.",
+            {},
+        ),
         "style": (
             S,
             "clean = phrase appears; highlight = active word emphasised (vertical formats).",
@@ -1003,6 +1040,18 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"minimum": 0.1, "maximum": 0.98},
         ),
         "outline": (F, "Outline width as a share of the font size.", {"minimum": 0, "maximum": 0.3}),
+        "bold": (B, "Bold captions (the whole line; the highlight style still changes colour only).", {}),
+        "shadow": (
+            F,
+            "Soft drop shadow depth as a share of the font size (0 = none); with the outline it keeps white text readable "
+            "over bright backgrounds.",
+            {"minimum": 0, "maximum": 0.3},
+        ),
+        "box": (
+            F,
+            "Opacity of a translucent dark box behind each caption line (0 = no box: the soft outline and shadow only).",
+            {"minimum": 0, "maximum": 1},
+        ),
         "srt": (B, "Write captions.srt for platform caption tracks.", {}),
         "vtt": (B, "Write captions.vtt.", {}),
         "max_cps": (
@@ -1046,6 +1095,18 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline.",
             {"minimum": 0, "maximum": 255},
         ),
+        "emphasis_build": (B, "Emphasis mode: reveal the exact phrase one spoken word at a time.", {}),
+        "emphasis_overlays": (
+            B,
+            "Emphasis mode: allow a card during graphics cards or B-roll; false keeps those picture moments clear.",
+            {},
+        ),
+        "emphasis_max_per_min": (
+            F,
+            "Emphasis mode: maximum cards per minute of edited runtime (the total is rounded down, with one allowed in a short edit).",
+            {"minimum": 0, "maximum": 12},
+        ),
+        "emphasis_min_gap": (F, "Emphasis mode: minimum seconds between card starts.", {"minimum": 0, "maximum": 600}),
     },
     "intro": {
         "place": (

@@ -41,6 +41,12 @@ from ..util import log
 
 RENDER_DIR = "render"  # work/render/: window parts, the joined picture, filter scripts
 MAX_RUNS = 8  # pieces (open decoders) per window part
+BUNDLED_FONTS = Path(__file__).resolve().parents[1] / "data" / "fonts"
+
+
+def caption_fontsdir(ctx: Ctx) -> str | None:
+    """Brand fonts when configured; emphasis mode otherwise gets the bundled OFL Inter used by its ASS style."""
+    return ctx.p("brand_values.font_dir") or (str(BUNDLED_FONTS) if ctx.p("captions.mode", "running") == "emphasis" else None)
 
 
 def _without_intro_gap(windows: list[Window], intro: dict | None, fps: float) -> list[Window]:
@@ -58,8 +64,8 @@ def _without_intro_gap(windows: list[Window], intro: dict | None, fps: float) ->
 
 
 def load_overlays(ctx: Ctx) -> list[dict]:
-    """Every stage's registered overlays (work/overlays/<stage>.json), merged."""
-    return overlays_mod.load(ctx)
+    """Registered overlays that are clip-composited; caption metadata is already rendered by libass."""
+    return overlays_mod.composited(overlays_mod.load(ctx))
 
 
 def master_audio(ctx: Ctx, strict: bool = True) -> Path:
@@ -201,7 +207,7 @@ def window_path(
         fit=plan.get("fit", "pad"),
         cam=cam,
         pip=plan.get("pip") if cam else None,
-        fontsdir=ctx.p("brand_values.font_dir") or None,
+        fontsdir=caption_fontsdir(ctx),
         colour=colour,
         moves=load_moves(ctx),
         dissolves=load_dissolves(ctx),
@@ -371,7 +377,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         fps,
         plan,
         ass,
-        ctx.p("brand_values.font_dir") or None,
+        caption_fontsdir(ctx),
         cam,
         float(ing.get("offsets", {}).get("main", 0.0)),
         colour,
@@ -401,6 +407,7 @@ def in_source_order(pieces: list[dict]) -> bool:
             "hardware.codec",
             "hardware.quality",
             "captions.burn",
+            "captions.mode",
             "brand_values.font_dir",
         ),
         *("cache.range_max_gb", *MEZZANINE_KEYS),
@@ -433,6 +440,7 @@ def render(ctx: Ctx) -> None:
     )
     burn = (
         bool(ctx.p("captions.burn", True))
+        and ctx.p("captions.mode", "running") != "off"
         and ctx.w("captions.ass").exists()
         and bool(read_artifact(ctx.w("words_out.json"), "words_out"))
     )

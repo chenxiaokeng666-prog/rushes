@@ -189,7 +189,10 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `deplosive` | boolean |  | voice chain: dip the band under 150 Hz when it bursts 6 dB over its own 95th percentile (p/b pops); vowels, whose fundamental lives in that band too, are not touched. |
 | `expander` | boolean |  | voice chain: downward expander (2:1, at most -8 dB) below 12 dB over the measured room tone; quieter pauses without a gate's chop. |
 | `deesser` | boolean |  | voice chain: split-band de-esser on the take's own sibilance band (found from its most sibilant frames), acting 6 dB under loud speech or where the band dominates the voice (an s), 3:1, at most -8 dB; the rest of the spectrum passes untouched. (audio.deess is the simple chain's.) |
-| `warmth` | boolean |  | voice chain: warmth, on by default: a broad bell (warmth_shelf_db) on the chest, centred at 1.25 x the voice's own median pitch (120-200 Hz; 150 Hz when no pitch is measurable), a mud cut at 300 Hz only on measured excess, and opt-in saturation and parallel compression (both 0 by default). qa's lowmid and boom gates keep it from turning boxy or boomy. |
+| `level_lra` | number |  | voice chain: slow VAD-gated gain riding before the compressor, toward this speech-only LRA in LU; timed words up to 0.5 s apart share a phrase ride, gain is capped at +-6 dB, and untimed audio is never ridden. 0 = off; 3-5 = on (4 is a natural, even spoken-voice target). |
+| `air_db` | number |  | voice chain: optional high shelf at 10 kHz after the de-esser, lifting air above 10 kHz without lifting 2-5 kHz presence. 0 = off; 1-2 dB = on. |
+| `warmth` | boolean |  | voice chain: warmth, on by default: a broad bell (warmth_shelf_db) on the chest, centred at 1.25 x the voice's own median pitch (160-200 Hz; 160 Hz when no pitch is measurable), a mud cut at 300 Hz only on measured excess, and opt-in saturation and parallel compression (both 0 by default). qa's lowmid and boom gates keep it from turning boxy or boomy. |
+| `warmth_guard` | boolean |  | voice chain, with audio.warmth: measure the tentative chest bell and ease it when the voice is at risk of boom: its median pitch is below 110 Hz, its 150-400 Hz share is above -3 dB, its source or tentative sub-150 Hz share exceeds qa.max_boom, or the tentative rise exceeds QA's 1 dB source allowance. false always keeps the configured warmth_shelf_db. |
 | `warmth_shelf_db` | number | 0..4 | voice chain, with audio.warmth: the chest bell's gain (dB); 1.5-3 is tasteful. |
 | `warmth_mud_cut` | boolean |  | voice chain, with audio.warmth: cut at 300 Hz when the 150-400 Hz share sits more than 1 dB over the source's (at most 4 dB). |
 | `warmth_saturation` | number | 0..1 | voice chain, with audio.warmth: light tube-style saturation (wet share 0-1; 4x oversampled, no aliasing); 0 = off. 0.2-0.4 adds richness. |
@@ -344,13 +347,18 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
+| `mode` | string | `running`, `emphasis`, `off` | running = full readable captions (the existing default); emphasis = sparse exact spoken-word cards; off = no captions. |
 | `burn` | boolean |  | Burn captions into the master. |
+| `clean_repeats` | boolean |  | Conservative stutter cleanup: only for resolved English (configured English, or the detected language when transcribe.language is auto), collapse an immediate case-insensitive repeat of a, an, the, and, but, or, I, we, he, she, they, our or your (never prepositions, so, it, you or my, which can legitimately double: sign in in Chrome). Both tokens must be punctuation-free, in the same cue and sentence, no more than 0.3 s apart, with no edit cut between them. Every other word is kept. Caption text overrides stay verbatim. |
 | `style` | string | `clean`, `highlight` | clean = phrase appears; highlight = active word emphasised (vertical formats). |
 | `max_chars` | integer | 8..80 | Maximum characters per caption line. |
 | `lines` | integer | 1..2 | Lines per caption (1 or 2). |
 | `size` | number | 0.01..0.2 | Font size as a share of the frame height. |
 | `position` | number | 0.1..0.98 | Baseline of the last line as a share of the frame height from the top. |
 | `outline` | number | 0..0.3 | Outline width as a share of the font size. |
+| `bold` | boolean |  | Bold captions (the whole line; the highlight style still changes colour only). |
+| `shadow` | number | 0..0.3 | Soft drop shadow depth as a share of the font size (0 = none); with the outline it keeps white text readable over bright backgrounds. |
+| `box` | number | 0..1 | Opacity of a translucent dark box behind each caption line (0 = no box: the soft outline and shadow only). |
 | `srt` | boolean |  | Write captions.srt for platform caption tracks. |
 | `vtt` | boolean |  | Write captions.vtt. |
 | `max_cps` | number | 5.. | Maximum reading speed in characters per second (spaces count): short cues extend into the gap or merge with a neighbour to meet it; a cue whose speech is faster still is flagged fast. qa gate caption_timing. |
@@ -363,6 +371,10 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `candidates` | array |  | Alternative baselines (shares of the frame height) tried after position, in order. |
 | `busy` | number | 0..1 | Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only). |
 | `halo_above` | number | 0..255 | Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline. |
+| `emphasis_build` | boolean |  | Emphasis mode: reveal the exact phrase one spoken word at a time. |
+| `emphasis_overlays` | boolean |  | Emphasis mode: allow a card during graphics cards or B-roll; false keeps those picture moments clear. |
+| `emphasis_max_per_min` | number | 0..12 | Emphasis mode: maximum cards per minute of edited runtime (the total is rounded down, with one allowed in a short edit). |
+| `emphasis_min_gap` | number | 0..600 | Emphasis mode: minimum seconds between card starts. |
 
 ## [intro]
 

@@ -55,6 +55,17 @@ def test_pieces_tighten_pauses_and_skip_cut_speech():
     assert not rej
 
 
+def test_unheard_candidate_interval_still_protects_the_cut():
+    """Removing this candidate would turn two short pauses into one pause above max_pause and create a cut through
+    its possible speech. The canonical stream keeps the flagged word and therefore keeps one continuous piece."""
+    w = words_of([("We", 0.2, 0.5), ("a", 1.0, 1.2), ("continue.", 1.7, 2.0)])
+    w[1]["unheard"] = True
+    sents = sentences_from_words(w)
+    pieces = build_pieces(w, {0}, sents, E)
+    assert len(pieces) == 1
+    assert pieces[0]["src0"] <= w[1]["t0"] and pieces[0]["src1"] >= w[1]["t1"]
+
+
 def test_snap_is_frame_accurate():
     p = [{"src0": 1.01, "src1": 2.019, "sids": []}]
     snap(p, 30.0, 10.0)

@@ -13,6 +13,14 @@
     "schema": {
       "const": "rushes.captions/1"
     },
+    "mode": {
+      "enum": [
+        "running",
+        "emphasis",
+        "off"
+      ],
+      "description": "Caption mode used for this report. Omitted by older running-caption reports."
+    },
     "chunks": {
       "type": "integer"
     },
@@ -52,6 +60,30 @@
           },
           "text": {
             "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Deterministic selection reason for an emphasis card."
+          },
+          "words": {
+            "type": "array",
+            "description": "Exact output-time word triples for an emphasis card; Shorts shift these selected words into local time.",
+            "items": {
+              "type": "array",
+              "prefixItems": [
+                {"type": "number"},
+                {"type": "number"},
+                {"type": "string"}
+              ],
+              "minItems": 3,
+              "maxItems": 3
+            }
+          },
+          "accent_i": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2,
+            "description": "Zero-based word receiving the emphasis accent."
           },
           "w0": {
             "type": [

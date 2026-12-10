@@ -119,11 +119,13 @@ def test_whisper_cpp_gets_the_prompt(ctx_factory, monkeypatch, tmp_path):
 
     def fake_run(cmd, **kw):
         seen["cmd"] = [str(c) for c in cmd]
-        ctx.w("whisper.json").write_text(json.dumps({"transcription": []}))
+        ctx.w("whisper.json").write_text(json.dumps({"result": {"language": "en"}, "transcription": []}))
 
     monkeypatch.setattr(tr, "run", fake_run)
-    tr.whisper_cpp(ctx, tmp_path / "v.wav", "So, uh, we")
+    language = {}
+    tr.whisper_cpp(ctx, tmp_path / "v.wav", "So, uh, we", language_out=language)
     assert seen["cmd"][-2:] == ["--prompt", "So, uh, we"]
+    assert language == {"language": "en"}
     tr.whisper_cpp(ctx, tmp_path / "v.wav", None)
     assert "--prompt" not in seen["cmd"]
 
@@ -337,13 +339,32 @@ def test_property_alignment_keeps_order(take):
         np.zeros(int(16000 * dur), dtype=np.float32), asr, noisy_emitter(planted_words, T, rng, noise, steps)
     )
     assert [w["w"] for w in out] == [w["w"] for w in asr]
-    assert all(x["t0"] <= y["t0"] + 1e-9 and x["t1"] <= y["t0"] + 1e-9 for x, y in zip(out, out[1:]))
+    # an unheard candidate keeps the recogniser's own interval (it protects the cut), so it may overlap its neighbours
+    heard = [w for w in out if not w.get("unheard")]
+    assert all(x["t0"] <= y["t0"] + 1e-9 and x["t1"] <= y["t0"] + 1e-9 for x, y in zip(heard, heard[1:]))
     placed = [w for w in out if w["aligned"]]
     assert all(x["t1"] <= y["t0"] + 1e-9 for x, y in zip(placed, placed[1:]))
     assert all(w["t1"] > w["t0"] for w in out if align.tokens_of(w["w"]))
     for w in out:
         if "gap_t0" in w:
             assert w["gap_t0"] <= w["t0"] + 1e-9 and w["t1"] <= w["gap_t1"] + 1e-9
+
+
+def test_unheard_interval_does_not_reorder_aligned_words():
+    """Minimal stored Hypothesis example: restoring an unheard word after placement put it before the preceding
+    aligned word. Its recogniser interval stays fixed, while the conflicting word gives up its alignment."""
+    truth = [("one", 5.8), ("one", 6.1), ("three", 7.3), ("one", 7.6)]
+    asr = [
+        {"w": "one", "t0": 6.1, "t1": 6.6},
+        {"w": "three", "t0": 6.3, "t1": 6.8},
+        {"w": "one", "t0": 6.5, "t1": 7.0},
+        {"w": "one", "t0": 7.6, "t1": 8.1},
+    ]
+    out, _n = align.align_words(np.zeros(16000 * 11, dtype=np.float32), asr, fake_emitter(truth, 550))
+
+    assert out[2].get("unheard") and (out[2]["t0"], out[2]["t1"]) == (6.5, 7.0)
+    assert out[1]["aligned"] is False
+    assert all(x["t1"] <= y["t0"] for x, y in zip(out, out[1:]))
 
 
 def test_overlap_word_that_fails_again_is_placed_not_kept():
@@ -426,3 +447,277 @@ def test_each_filler_of_a_run_gets_the_whole_gap():
     out, _n = align.align_words(np.zeros(16000 * 4, dtype=np.float32), asr, fake_emitter(truth, 200))
     lo, hi = out[0]["t1"], out[3]["t0"]
     assert (out[1]["gap_t0"], out[1]["gap_t1"]) == (out[2]["gap_t0"], out[2]["gap_t1"]) == (lo, hi)
+
+
+# --- #46: words the recogniser added that the audio does not hold ----------------------------------------------------
+
+
+def _phantom_take(extra: list[str], at: int):
+    """24 words, one a second; ``extra`` words inserted (recogniser only) after word ``at``, squeezed into its gap."""
+    vocab = ["we", "use", "temperature", "anomalies", "and", "it", "turns", "out", "that", "if", "you", "look"]
+    truth = [(vocab[k % len(vocab)], 0.5 + 1.0 * k) for k in range(24)]
+    asr = [{"w": w, "t0": t, "t1": t + 0.4} for w, t in truth]
+    base = truth[at][1] + 0.45
+    ins = [{"w": w, "t0": round(base + 0.1 * j, 3), "t1": round(base + 0.1 * j + 0.08, 3)} for j, w in enumerate(extra)]
+    return truth, asr[: at + 1] + ins + asr[at + 1 :]
+
+
+def test_inserted_words_the_audio_does_not_hold_are_marked_unheard():
+    """The NASA take, 1:45: the recogniser wrote "and it But it turns out" where the speaker said "and it turns out".
+    The audio holds no letters for "But it": dropping them aligns every word around them, and nothing in the audio is
+    left unexplained where they were, so they are marked ``unheard`` (transcribe leaves them out of words.json)."""
+    truth, asr = _phantom_take(["But", "it"], 5)
+    out, _n = align.align_words(np.zeros(16000 * 26, dtype=np.float32), asr, fake_emitter(truth, 1300))
+    assert [w["w"] for w in out] == [w["w"] for w in asr]  # the order and the list stay; the flag says it
+    unheard = [w["w"] for w in out if w.get("unheard")]
+    assert unheard == ["But", "it"]
+    assert all(w["aligned"] for w in out if not w.get("unheard"))
+
+
+def test_overlapping_unheard_intervals_are_clipped_without_shrinking_their_union():
+    truth, asr = _phantom_take(["But", "it"], 5)
+    asr[6]["t0"], asr[6]["t1"] = 5.9, 6.2
+    asr[7]["t0"], asr[7]["t1"] = 6.0, 6.3
+
+    out, _n = align.align_words(np.zeros(16000 * 26, dtype=np.float32), asr, fake_emitter(truth, 1300))
+
+    assert [w["w"] for w in out] == [w["w"] for w in asr]
+    assert all(out[k].get("unheard") for k in (6, 7))
+    assert [(out[k]["t0"], out[k]["t1"]) for k in (6, 7)] == [(5.9, 6.2), (6.2, 6.3)]
+    assert all(x["t1"] <= y["t0"] for x, y in zip(out, out[1:]))
+
+
+def _span_union(spans):
+    merged = []
+    for t0, t1 in sorted(spans):
+        if merged and t0 <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], t1))
+        else:
+            merged.append((t0, t1))
+    return sum(t1 - t0 for t0, t1 in merged)
+
+
+def test_overlapping_unheard_anchors_leave_room_for_an_intervening_word():
+    """Review example: fixed [1, 2], an ordinary word, fixed [1.8, 2.1] must never place as [2, 1.8]."""
+    intervals = [(1.0, 2.0), (1.4, 1.6), (1.8, 2.1)]
+    out = [
+        {
+            "i": k,
+            "w": word,
+            "t0": t0,
+            "t1": t1,
+            "asr_t0": t0,
+            "asr_t1": t1,
+            "aligned": False,
+            **({"unheard": True} if k != 1 else {}),
+        }
+        for k, (word, (t0, t1)) in enumerate(zip(("first", "middle", "last"), intervals))
+    ]
+
+    align._place_unaligned(out, [False] * len(out))
+
+    assert [w["i"] for w in out] == [0, 1, 2]
+    assert all(a["t1"] <= b["t0"] for a, b in zip(out, out[1:]))
+    assert all(w["t1"] > w["t0"] for w in out)
+    assert (out[2]["t0"], out[2]["t1"]) == pytest.approx((2.02, 2.12))
+    assert _span_union((out[k]["t0"], out[k]["t1"]) for k in (0, 2)) >= _span_union(intervals[k] for k in (0, 2))
+
+
+@settings(max_examples=500, deadline=None)
+@given(
+    st.lists(
+        st.tuples(
+            st.floats(0.0, 10.0, allow_nan=False, allow_infinity=False),
+            st.floats(0.001, 3.0, allow_nan=False, allow_infinity=False),
+            st.booleans(),
+        ),
+        min_size=1,
+        max_size=20,
+    )
+)
+def test_property_unheard_anchor_normalization_keeps_every_word(spec):
+    """Arbitrary ordered words may have out-of-order, overlapping or contained recogniser intervals and random
+    unheard flags; normalization and placement preserve their order, positive durations and protected union."""
+    out = []
+    original_unheard = []
+    for k, (t0, duration, unheard) in enumerate(spec):
+        t1 = t0 + duration
+        word = {
+            "i": k,
+            "w": "word",
+            "t0": t0,
+            "t1": t1,
+            "asr_t0": t0,
+            "asr_t1": t1,
+            "aligned": False,
+        }
+        if unheard:
+            word["unheard"] = True
+            original_unheard.append((t0, t1))
+        out.append(word)
+
+    align._place_unaligned(out, [False] * len(out))
+
+    assert [w["i"] for w in out] == list(range(len(spec)))
+    assert all(a["t1"] <= b["t0"] for a, b in zip(out, out[1:]))
+    assert all(w["t1"] > w["t0"] for w in out if align.tokens_of(w["w"]))
+    placed_unheard = [(w["t0"], w["t1"]) for w in out if w.get("unheard")]
+    assert _span_union(placed_unheard) + 1e-9 >= _span_union(original_unheard)
+
+
+def test_a_misheard_word_is_never_dropped():
+    """A substitution (the audio holds a word there, the recogniser wrote another) is not an insertion: dropping it
+    would leave speech unexplained, so it stays (aligned: false, the recogniser's times)."""
+    truth, asr = _phantom_take([], 5)
+    asr[9]["w"] = "jumbo"  # the audio says "turns" there
+    out, _n = align.align_words(np.zeros(16000 * 26, dtype=np.float32), asr, fake_emitter(truth, 1300))
+    assert not any(w.get("unheard") for w in out)
+    assert out[9]["aligned"] is False and out[9]["w"] == "jumbo"
+
+
+def test_transcribe_keeps_unheard_candidates_in_the_cut_stream(ctx_factory, monkeypatch):
+    """An uncertain insertion stays in words.json and sentences so its original interval protects the cut. Captions
+    and the packaged description use words_out.json, where the candidate is omitted."""
+    from rushes.artifacts import read_artifact
+    from rushes.stages import transcribe as tr
+
+    ctx = ctx_factory(**{"transcribe.engine": "faster-whisper", "transcribe.language": "en"})
+    ctx.w("voice.wav").write_bytes(b"")
+    asr = [("and", 0.2), ("it", 0.4), ("But", 0.6), ("it", 0.7), ("turns", 0.8), ("out.", 1.1)]
+    monkeypatch.setattr(tr, "run", lambda *a, **k: None)
+    monkeypatch.setattr(tr, "align_mode", lambda *a, **k: ("ctc", "ok"))
+    monkeypatch.setattr(tr, "faster_whisper", lambda *a, **k: [{"w": w, "t0": t, "t1": t + 0.1} for w, t in asr])
+
+    def fake_align(_ctx, _wav, words):
+        return [
+            dict(w, asr_t0=w["t0"], asr_t1=w["t1"], aligned=k not in (2, 3), **({"unheard": True} if k in (2, 3) else {}))
+            for k, w in enumerate(words)
+        ]
+
+    monkeypatch.setattr(tr, "align_ctc", fake_align)
+    tr.transcribe(ctx)
+    words = read_artifact(ctx.w("words.json"), "words")
+    assert [w["w"] for w in words] == [w for w, _t in asr] and [w["i"] for w in words] == list(range(6))
+    assert [v for w in words[2:4] for v in (w["t0"], w["t1"])] == pytest.approx([0.6, 0.7, 0.7, 0.8])
+    assert read_artifact(ctx.w("sentences.json"), "sentences")[0]["text"] == "and it But it turns out."
+    from rushes.stages.captions import output_words
+
+    shown = output_words(words, [{"src0": 0.0, "src1": 2.0, "out0": 0.0, "out1": 2.0}])
+    assert [w[2] for w in shown] == ["And", "it", "turns", "out."]
+    rec = read_artifact(ctx.w("transcribe.json"), "transcribe")
+    assert [u["w"] for u in rec["unheard"]] == ["But", "it"] and rec["words"] == 6
+
+
+def test_transcribe_records_detected_language_for_auto(ctx_factory, monkeypatch):
+    from rushes.artifacts import read_artifact
+    from rushes.stages import transcribe as tr
+
+    ctx = ctx_factory(**{"transcribe.engine": "faster-whisper", "transcribe.language": "auto"})
+    ctx.w("voice.wav").write_bytes(b"")
+    monkeypatch.setattr(tr, "run", lambda *a, **k: None)
+    monkeypatch.setattr(tr, "align_mode", lambda *a, **k: ("none", "off"))
+
+    def fake_asr(*_args, language_out, **_kwargs):
+        language_out["language"] = "ja"
+        return [{"w": "行く。", "t0": 0.0, "t1": 0.2}]
+
+    monkeypatch.setattr(tr, "faster_whisper", fake_asr)
+    tr.transcribe(ctx)
+
+    assert read_artifact(ctx.w("transcribe.json"), "transcribe")["language"] == "ja"
+
+
+@pytest.mark.parametrize("spoken", ["a", "Riya", "twenty", "R2D2"])
+def test_low_snr_words_are_not_marked_unheard_without_positive_silence_evidence(monkeypatch, spoken):
+    """Blank may remain CTC's argmax for real low-SNR speech. Sub-argmax letter emissions in the word's own ASR
+    interval are independent evidence of speech, including a one-letter word, a name, and number words."""
+    phrase = ["we", "heard", spoken, "clearly", "in", "the", "recording", "today"]
+    truth = [(w, 0.5 + 0.7 * k) for k, w in enumerate(phrase)]
+    asr = [{"w": w, "t0": t, "t1": t + 0.35} for w, t in truth]
+    lp = fake_emitter(truth, 350)(np.zeros(1))
+    target = 2
+    lo = int(asr[target]["t0"] / (align.HOP / align.RATE))
+    hi = int(np.ceil(asr[target]["t1"] / (align.HOP / align.RATE)))
+    for token in set(align.tokens_of(spoken)):
+        lp[lo:hi, token] = lp[lo:hi, align.BLANK] - 0.2  # likely speech, but never the frame argmax
+    real = align.word_ok
+    monkeypatch.setattr(
+        align,
+        "word_ok",
+        lambda vals, words: {k: v and k != target for k, v in real(vals, words).items()},
+    )
+    out, _n = align.align_words(np.zeros(16000 * 8, dtype=np.float32), asr, lambda _x: lp)
+    assert not out[target].get("unheard"), out[target]
+
+
+def test_spoken_a_with_blank_logits_is_kept_when_its_interval_has_audio_energy(monkeypatch):
+    """The CTC model may emit blank/noise throughout a real low-SNR one-letter word. Its own waveform still rises
+    above the take's noise floor, so absence of letter emissions is not positive evidence of an insertion."""
+    phrase = ["we", "heard", "a", "quiet", "word", "in", "this", "recording"]
+    truth = [(w, 0.5 + 0.7 * k) for k, w in enumerate(phrase)]
+    asr = [{"w": w, "t0": t, "t1": t + 0.35} for w, t in truth]
+    lp = fake_emitter(truth, 350)(np.zeros(1))
+    target = 2
+    lo = int(asr[target]["t0"] / (align.HOP / align.RATE))
+    hi = int(np.ceil(asr[target]["t1"] / (align.HOP / align.RATE)))
+    lp[lo:hi] = planted(hi - lo, {})  # blank wins and there are no letter emissions at all
+    samples = np.zeros(16000 * 8, dtype=np.float32)
+    samples[lo * align.HOP : hi * align.HOP] = 1e-4  # quiet, but independently above the zero noise floor
+    real = align.word_ok
+    monkeypatch.setattr(
+        align,
+        "word_ok",
+        lambda vals, words: {k: v and k != target for k, v in real(vals, words).items()},
+    )
+    out, _n = align.align_words(samples, asr, lambda _x: lp)
+    assert not out[target].get("unheard"), out[target]
+
+
+def test_a_one_letter_word_the_audio_holds_is_never_dropped(monkeypatch):
+    """The NASA take, 5:04 ("give us a sense"): "a" failed its local score, and the rest aligned without it, but the
+    audio holds its letter where it would be. One letter frame left unexplained is speech, so the word stays."""
+    truth = [(w, 0.5 + 0.6 * k) for k, w in enumerate("rings that give us a sense of how warm it was then".split())]
+    asr = [{"w": w, "t0": t, "t1": t + 0.3} for w, t in truth]
+    real = align.word_ok
+    monkeypatch.setattr(
+        align, "word_ok", lambda vals, words: {k: v and words[k]["w"] != "a" for k, v in real(vals, words).items()}
+    )
+    out, _n = align.align_words(np.zeros(16000 * 10, dtype=np.float32), asr, fake_emitter(truth, 500))
+    assert not any(w.get("unheard") for w in out)
+
+
+def test_words_the_audio_holds_are_not_dropped_when_neighbours_could_stretch_over_them(monkeypatch):
+    """The NASA take, 5:10 ("the climate was, uh, when those trees grew", verbatim): without "when those" a forced path
+    can stretch the filler before them and "trees" after them over their letters, so the frames between the two
+    neighbours look empty. Every letter the path leaves unexplained counts, wherever it sits: the words stay."""
+    truth = [(w, 0.5 + 0.6 * k) for k, w in enumerate("the climate was a when those trees grew and then".split())]
+    asr = [{"w": w if w != "a" else "uh,", "t0": t, "t1": t + 0.3} for w, t in truth]
+    real = align.word_ok
+    monkeypatch.setattr(
+        align,
+        "word_ok",
+        lambda vals, words: {k: v and words[k]["w"] not in ("when", "those") for k, v in real(vals, words).items()},
+    )
+    out, _n = align.align_words(np.zeros(16000 * 10, dtype=np.float32), asr, fake_emitter(truth, 500))
+    assert not any(w.get("unheard") for w in out)
+
+
+def _filler_on_speech():
+    """The NASA take, 7:44 ("now, uh, we can then"): the chunk's window starts on "we", and a forced path parks the
+    filler's letters on its W and E."""
+    words = [{"w": w, "t0": 0.0, "t1": 0.1} for w in ("uh,", "we", "can", "then")]
+    spikes = {1: "W", 3: "E", 5: "C", 7: "A", 8: "N", 12: "T", 13: "H", 14: "E", 16: "N"}
+    lp = planted(24, {f: align.VOCAB.index(c) for f, c in spikes.items()})
+    return lp, words, [0, 1, 2, 3], {0: False, 1: False, 2: False, 3: True}
+
+
+def test_a_fillers_letters_never_explain_speech():
+    lp, words, idx, ok = _filler_on_speech()
+    assert align._unheard(lp, words, idx, ok) == []
+
+
+def test_letter_evidence_also_keeps_the_word_without_the_filler_rule(monkeypatch):
+    """Even if fillers were counted as speech, independent emissions in "we"'s own interval now veto removal."""
+    lp, words, idx, ok = _filler_on_speech()
+    monkeypatch.setattr(align, "_is_filler", lambda w: False)
+    assert align._unheard(lp, words, idx, ok) == []

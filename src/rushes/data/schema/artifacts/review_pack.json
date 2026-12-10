@@ -533,6 +533,10 @@
           "text": {
             "type": "string"
           },
+          "reason": {
+            "type": "string",
+            "description": "Why an emphasis caption was selected; omitted for running captions."
+          },
           "placement": {
             "type": "object",
             "properties": {

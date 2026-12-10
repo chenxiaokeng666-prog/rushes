@@ -263,5 +263,5 @@ def test_stage_fingerprints_leave_out_the_cli():
     for stage in ("ingest", "cut", "render", "shorts"):
         mods = fingerprint_modules(f"rushes.stages.{stage}")
         assert "rushes.cli" not in mods and "rushes.draft" not in mods, stage
-    # 24 at v0.3 R1 (58 with the CLI edge); 31 with the scheduler and the take store (ADR 0020)
-    assert len(fingerprint_modules("rushes.stages.ingest")) <= 32
+    # 24 at v0.3 R1 (58 with the CLI edge); 31 with the scheduler and the take store (ADR 0020); 33 with rushes.secrets
+    assert len(fingerprint_modules("rushes.stages.ingest")) <= 33
