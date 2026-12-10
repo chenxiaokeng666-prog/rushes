@@ -199,7 +199,7 @@ def window_path(
                 dst,
                 fps=fps,
                 frames=frames,
-                audio_bitrate=audio_bitrate or ctx.p("render.audio_bitrate", "320k"),
+                audio_bitrate=audio_bitrate or ctx.p("render.audio_bitrate", "384k"),
                 colour=colour,
             )
             used = {"accel": choice.accel, "encoder": choice.encoder}

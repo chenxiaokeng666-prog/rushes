@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.feedback_log/1",
+  "title": "Applied-feedback log (<run>/feedback_log.json)",
+  "description": "Which feedback entries rushes feedback apply has applied (or recorded as approved), at which rev of the decision, with the edits they made. An entry in the log is not applied again; delete the file to apply everything again.",
+  "type": "object",
+  "required": [
+    "schema",
+    "applied"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.feedback_log/1"
+    },
+    "applied": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "entry",
+          "id",
+          "action",
+          "rev",
+          "changes",
+          "at"
+        ],
+        "properties": {
+          "entry": {
+            "type": "string",
+            "description": "hash of the canonical feedback entry"
+          },
+          "id": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "approve",
+              "reject",
+              "change"
+            ]
+          },
+          "rev": {
+            "type": "string",
+            "description": "the decision's rev when it was applied"
+          },
+          "section": {
+            "type": "string"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "path",
+                "op",
+                "source"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "add",
+                    "remove",
+                    "set"
+                  ]
+                },
+                "value": {},
+                "source": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "at": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.edits_captions/1",
+  "title": "Caption overrides of the take (work/edits_captions.json)",
+  "description": "The captions field of <take>/edits.json alone, copied by the captions stage so its key follows the caption overrides and not every other edit. Rewritten only when they change.",
+  "type": "object",
+  "required": [
+    "schema",
+    "captions"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.edits_captions/1"
+    },
+    "captions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "t": {
+            "type": "number",
+            "minimum": 0,
+            "description": "take time (s) of the source word the cue starts on (the review pack's caption src)"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "description": "the cue's new text"
+          },
+          "hide": {
+            "type": "boolean",
+            "description": "drop the cue"
+          }
+        },
+        "required": [
+          "t"
+        ],
+        "additionalProperties": false
+      },
+      "description": "caption overrides: change the text of, or hide, the cue that starts on the word at take time t"
+    }
+  },
+  "additionalProperties": false
+}
