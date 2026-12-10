@@ -544,7 +544,8 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
 def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fps: float, total: int) -> list:  # noqa: ANN001
     """Coarse buckets (videos over ``BUCKETS`` frames) can miss the band: move the plan into it one sentence at a time
     (extend, shrink, add or drop a beat) or two within ``REPAIR_SPAN`` (a beat moves), each step legal, never adding screen over ``max_screen_s``, taking the step
-    nearest the band (ties: the higher value, then the earlier sentence), until it is in or no step helps."""
+    nearest the band (ties: the higher value, then the earlier sentence). If those local moves get stuck, an exact
+    bitset search finds a globally reachable in-band total without adding any screen over ``max_screen_s``."""
     n = len(units)
     face = np.zeros(n, bool)
     for i, j, lay in segs:
@@ -590,6 +591,10 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
         if best is None:
             break
         _, face, over, f = best
+    if off(f) > 1e-9 and over == 0:
+        exact = _band_plan(units, fr, c, fps, total)
+        if exact is not None:
+            return exact
     out, k = [], 0
     while k < n:
         m = k
@@ -597,6 +602,76 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
             m += 1
         out.append((k, m, "face" if face[k] else "screen"))
         k = m
+    return out
+
+
+def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int) -> list[tuple[int, int, str]] | None:  # noqa: ANN001
+    """An exact-frame in-band plan with no screen time over ``max_screen_s``, or ``None`` when none is reachable.
+
+    Each bit in ``F[j]`` / ``S[j]`` is a reachable exact face-frame total at boundary ``j`` after a face / screen
+    segment. This fallback runs only when coarse buckets and local repair missed the band; limiting totals to the
+    band's upper edge keeps its memory proportional to the target face time rather than the number of plans.
+    """
+    n = len(units)
+    lo = max(0, math.ceil((c["share"] - c["share_band"]) * total - 1e-9))
+    hi = min(total, math.floor((c["share"] + c["share_band"]) * total + 1e-9))
+    if lo > hi:
+        return None
+    limit = (1 << (hi + 1)) - 1
+    F, S = [0] * (n + 1), [0] * (n + 1)
+    bad = np.concatenate([[0], np.cumsum([u.forbidden is not None for u in units])])
+    pin = np.concatenate([[0], np.cumsum([u.pinned for u in units])])
+
+    def face_ok(i: int, j: int) -> bool:
+        dur = (fr[j] - fr[i]) / fps
+        return c["min_s"] - 1e-9 <= dur <= c["max_s"] + 1e-9 and bad[j] == bad[i]
+
+    def screen_ok(i: int, j: int) -> bool:
+        dur = (fr[j] - fr[i]) / fps
+        inner = i > 0 and j < n
+        return (
+            pin[j] == pin[i]
+            and (not inner or dur >= c["min_screen_s"] - 1e-9)
+            and max(0, round((dur - c["max_screen_s"]) * fps)) == 0
+        )
+
+    for j in range(1, n + 1):
+        for i in range(j):
+            if face_ok(i, j):
+                prev = 1 if i == 0 else S[i]
+                F[j] |= (prev << int(fr[j] - fr[i])) & limit
+            if screen_ok(i, j):
+                S[j] |= 1 if i == 0 else F[i]
+
+    reachable = (F[n] | S[n]) & (limit ^ ((1 << lo) - 1))
+    if not reachable:
+        return None
+    target = round(c["share"] * total)
+    below = reachable & ((1 << (min(target, hi) + 1)) - 1)
+    lower = below.bit_length() - 1 if below else None
+    above_bits = reachable >> max(lo, target)
+    upper = max(lo, target) + (above_bits & -above_bits).bit_length() - 1 if above_bits else None
+    face = min((x for x in (lower, upper) if x is not None), key=lambda x: (abs(x - target), x))
+
+    out: list[tuple[int, int, str]] = []
+    j, lay = n, "face" if (F[n] >> face) & 1 else "screen"
+    while j:
+        found = None
+        for i in range(j):
+            if lay == "face" and face_ok(i, j):
+                dur = int(fr[j] - fr[i])
+                if face >= dur and ((i == 0 and face == dur) or (i > 0 and (S[i] >> (face - dur)) & 1)):
+                    found = i
+                    face -= dur
+                    break
+            elif lay == "screen" and screen_ok(i, j) and ((i == 0 and face == 0) or (i > 0 and (F[i] >> face) & 1)):
+                found = i
+                break
+        if found is None:  # the reachability bit above always has a predecessor
+            return None
+        out.append((found, j, lay))
+        j, lay = found, ("screen" if lay == "face" else "face")
+    out.reverse()
     return out
 
 

@@ -249,6 +249,18 @@ def test_codex_case_lands_in_band():
     assert abs(res.share - 0.33) <= 0.03 + 1e-9, res.share
 
 
+def test_coarse_buckets_escape_a_multi_move_local_minimum():
+    """The only pinned-hook plan in the band needs four flips from the coarse DP's preferred plan."""
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in [8.0, 8.0, 8.0, 5.0, 8.0, 8.0]])
+    old = L.BUCKETS
+    L.BUCKETS = 200
+    try:
+        res = L.solve(words, sentences, pieces, [], runtime, FPS, {**TUTORIAL, "share": 0.5})
+    finally:
+        L.BUCKETS = old
+    assert res.share == 0.527426
+
+
 @settings(max_examples=60, deadline=None)
 @given(
     durs=st.lists(st.floats(min_value=0.8, max_value=9.0), min_size=2, max_size=9),
