@@ -87,16 +87,32 @@ def test_progress_derives_fraction_eta_fps(tmp_path, monkeypatch):
     assert p["fraction"] == 0.5 and p["eta_s"] == 3.0 and p["message"] == "encoding" and "fps" not in p
 
 
-def test_progress_throttled_last_piece_passes(tmp_path, monkeypatch):
+def test_progress_throttled_piece_ends_pass(tmp_path, monkeypatch):
+    """The end of every piece always gets through; progress inside a piece (no piece) is throttled."""
     clock = [0.0]
     monkeypatch.setattr("rushes.events._clock", lambda: clock[0])
     ev, buf = _run_events(tmp_path, throttle=1.0)
     ev.stage_start("render", "picture")
     for k in range(10):
         clock[0] += 0.05
+        ev.progress(fraction=(k + 0.5) / 10)
         ev.progress(piece=k, pieces=10)
     prog = [e for e in _lines(buf) if e["type"] == "progress"]
-    assert [e["piece"] for e in prog] == [0, 9]  # the first, then nothing until the last
+    assert [e["piece"] for e in prog if e.get("piece") is not None] == list(range(10))
+    assert len([e for e in prog if e.get("piece") is None]) == 1  # the first, then throttled
+
+
+def test_progress_fraction_never_runs_backwards_in_a_stage(tmp_path):
+    ev, buf = _run_events(tmp_path)
+    ev.stage_start("render", "picture")
+    for f in (0.86, 0.92, 0.82, 0.90, 1.0):  # a GPU encode that fell back to CPU, as measured in review
+        ev.progress(fraction=f)
+    fr = [e["fraction"] for e in _lines(buf) if e["type"] == "progress"]
+    assert fr == [0.86, 0.92, 0.92, 0.92, 1.0]
+    ev.done("miss")
+    ev.stage_start("qa", "gate")  # a new stage starts from 0 again
+    ev.progress(fraction=0.1)
+    assert _lines(buf)[-1]["fraction"] == 0.1
 
 
 def test_broken_sink_dropped_run_continues(tmp_path):

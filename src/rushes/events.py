@@ -126,6 +126,7 @@ class Events:
         self._t_stage = 0.0
         self._started = 0
         self._last_progress = float("-inf")
+        self._high = 0.0  # the stage's highest fraction so far: progress never runs backwards within a stage
         self._last_frame: dict[str, float] = {}
         self._devices: set[tuple] = set()
 
@@ -222,6 +223,7 @@ class Events:
             self.emit("start", name, layer=layer, index=index, of=max(len(self._stages), index + 1))
             self._stage, self._t_stage, self._started = name, _clock(), self._started + 1
             self._last_progress = float("-inf")
+            self._high = 0.0
 
     def done(self, cache: str, note: str | None = None) -> None:
         with self._lock:
@@ -284,13 +286,14 @@ class Events:
             now = _clock()
             if fraction is None and piece is not None and pieces:
                 fraction = (piece + 1) / pieces
-            final = (fraction is not None and fraction >= 1) or (piece is not None and pieces and piece >= pieces - 1)
+            final = (fraction is not None and fraction >= 1) or piece is not None  # every piece's end gets through
             if not final and now - self._last_progress < self.throttle_s:
                 return
             self._last_progress = now
             elapsed = now - self._t_stage
             if fraction is not None:
-                fraction = min(1.0, max(0.0, float(fraction)))
+                fraction = max(self._high, min(1.0, max(0.0, float(fraction))))  # never below an earlier one
+                self._high = fraction
             if fps is None and frames and elapsed > 0:
                 fps = round(frames / elapsed, 2)
             if eta_s is None and fraction and elapsed > 0:
@@ -402,7 +405,7 @@ class _Piece:
         self.last = float("-inf")
         self.last_n = 0
 
-    def tick(self, n: float, image: Any = None, alpha: Any = None) -> None:
+    def tick(self, n: float, image: Any = None, alpha: Any = None, at: int | None = None) -> None:
         n = min(int(n), self.frames)
         now = _clock()
         if n <= self.last_n or now - self.last < PIECE_EVERY_S:
@@ -411,7 +414,7 @@ class _Piece:
         done = self.before + n
         lo, hi = self.span
         self.ev.progress(fraction=lo + (hi - lo) * done / max(1, self.total), frames=done)
-        t = n / self.fps if self.fps else None
+        t = (n if at is None else at) / self.fps if self.fps else None
         t_out = None if self.t_out0 is None or t is None else round(self.t_out0 + t, 3)
         if image is not None:
             self.ev.frame(_Lazy(image), kind=self.kind if alpha is not None else "frame", t_out=t_out, piece=self.piece,
@@ -426,7 +429,7 @@ class _Relay:
     def __init__(self, send: Callable[[dict], None]):
         self.send, self.last, self.last_n = send, float("-inf"), 0
 
-    def tick(self, n: float, image: Any = None, alpha: Any = None) -> None:
+    def tick(self, n: float, image: Any = None, alpha: Any = None, at: int | None = None) -> None:
         n = int(n)
         now = _clock()
         if n <= self.last_n or now - self.last < PIECE_EVERY_S:
@@ -451,14 +454,15 @@ class _Lazy:
 _PIECE: contextvars.ContextVar[_Piece | _Relay | None] = contextvars.ContextVar("rushes_piece", default=None)
 
 
-def tick(n: float, image: Any = None, alpha: Any = None) -> None:
+def tick(n: float, image: Any = None, alpha: Any = None, at: int | None = None) -> None:
     """``n`` frames of the open piece are done (`Events.piece`, or `relay` on a worker); a no-op outside one, so engine
     and stage loops call it unconditionally on every frame. ``image`` (an RGB array or PIL image, or a function making
     one) is the frame just made; ``alpha`` (a 0-1 array, or a function) is laid over it as a matte. Both are made
-    only when a live frame is due."""
+    only when a live frame is due. ``at`` is the frame's index in the piece when ``n`` counts something else (bokeh's
+    two passes count frame-equivalents): it places the live frame's ``t_out``."""
     p = _PIECE.get()
     if p is not None:
-        p.tick(n, image, alpha)
+        p.tick(n, image, alpha, at)
 
 
 @contextlib.contextmanager
@@ -474,6 +478,13 @@ def relay(send: Callable[[dict], None]) -> Iterator[None]:
 def piece_open() -> bool:
     """Whether a tick would be reported (render's ffmpeg asks before adding -progress)."""
     return _PIECE.get() is not None
+
+
+def piece_scratch() -> Path | None:
+    """The open piece's run scratch folder (``work/scratch``), for files that only serve reporting; None outside a run."""
+    p = _PIECE.get()
+    out = getattr(getattr(p, "ev", None), "_outdir", None)
+    return None if out is None else Path(out) / "work" / "scratch"
 
 
 def check_sequence(events: list[dict]) -> list[str]:
@@ -567,14 +578,15 @@ def _live_image(source: Any, t: float, alpha: Any, alpha_t: float):  # noqa: ANN
     elif isinstance(source, Image.Image):
         img = source.convert("RGB")
     else:
-        img = Image.fromarray(_as_u8(np.asarray(source))).convert("RGB")
+        img = Image.fromarray(_as_u8(_stride(np.asarray(source)))).convert("RGB")
     if img.width != LIVE_WIDTH:
         img = img.resize((LIVE_WIDTH, max(2, round(img.height * LIVE_WIDTH / img.width))))
     if alpha is not None:  # the subject as is, the background dimmed and tinted: what the matte keeps
         if isinstance(alpha, (str, Path)):
             a = _grab(Path(alpha), alpha_t, gray=True).resize(img.size)
         else:
-            a = Image.fromarray(_as_u8(np.clip(np.asarray(alpha, np.float32), 0, 1) * 255.0)).convert("L").resize(img.size)
+            small = _stride(np.asarray(alpha))
+            a = Image.fromarray(_as_u8(np.clip(small.astype(np.float32), 0, 1) * 255.0)).convert("L").resize(img.size)
         back = Image.blend(img, Image.new("RGB", img.size, (0, 90, 110)), 0.55)
         img = Image.composite(img, back, a)
     return img
@@ -592,3 +604,10 @@ def _as_u8(a):  # noqa: ANN001, ANN202
     if f.size and float(f.max()) <= 1.0 + 1e-6:
         f = f * 255.0
     return np.clip(f, 0, 255).astype(np.uint8)
+
+
+def _stride(a):  # noqa: ANN001, ANN202
+    """Every k-th row and column, so a frame is about LIVE_WIDTH wide before any conversion (a 4K float frame costs
+    milliseconds, not hundreds of them); the final resize happens in PIL."""
+    k = max(1, a.shape[1] // LIVE_WIDTH) if a.ndim >= 2 else 1
+    return a[::k, ::k] if k > 1 else a

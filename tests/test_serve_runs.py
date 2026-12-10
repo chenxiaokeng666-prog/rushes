@@ -455,7 +455,13 @@ def test_signoff_field_turns_the_render_gate_on(root, fake, monkeypatch):
     assert r.status_code == 202, r.text
     _wait(c, r.json()["data"]["run_id"], lambda v: v["state"] == "done")
     assert "--set=review.signoff=true" in json.loads(argv_file.read_text())
-    for body in ({"signoff": False}, {"signoff": "true"}, {"signoff": 1}, {"signoff": True, "no_signoff": True}):
+    for body in (
+        {"signoff": False},
+        {"signoff": None},
+        {"signoff": "true"},
+        {"signoff": 1},
+        {"signoff": True, "no_signoff": True},
+    ):
         r = c.post("/api/takes/take1/run", json=body, headers=AUTH)
         assert r.status_code == 400, body
     assert c.post("/api/takes/take1/run", json={"set": ["review.signoff=true"]}, headers=AUTH).status_code == 400

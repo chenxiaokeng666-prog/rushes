@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from ..events import piece_open, tick
+from ..events import piece_open, piece_scratch, tick
 
 POLL_S = 0.25  # how often a running command's -progress file is read
 
@@ -23,7 +23,10 @@ def ffmpeg(cmd: Iterable[Any], **k: Any) -> subprocess.CompletedProcess:
     args = [str(c) for c in cmd]
     if not piece_open() or k or not args:
         return subprocess.run(args, capture_output=True, text=True, **k)
-    with tempfile.TemporaryDirectory(prefix="rushes-ff-") as d:
+    scratch = piece_scratch()  # the run's work/scratch: reporting files never go to the system temp folder
+    if scratch is not None:
+        scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ff-progress-", dir=scratch) as d:
         prog, out, err = Path(d) / "progress", Path(d) / "out", Path(d) / "err"
         with open(out, "wb") as fo, open(err, "wb") as fe:
             proc = subprocess.Popen([args[0], "-progress", str(prog), *args[1:]], stdout=fo, stderr=fe)  # noqa: S603

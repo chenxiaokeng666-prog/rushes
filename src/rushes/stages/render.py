@@ -191,10 +191,12 @@ def window_path(
     concat_windows(parts, fps, listing)
     frames = edit_frames + bumper_frames
     dst, used, last = master, None, None
-    for choice in choices or _delivery_choices(ctx):
-        log(f"render: delivery encode with {choice.encoder} ({choice.accel})")
-        try:
-            with ctx.events.piece(piece=None, pieces=None, before=0, frames=frames, total=frames, span=(0.8, 1.0)):
+    # one piece over every attempt: a GPU encode that falls back to CPU starts its count again, which the piece (and
+    # the stage's high-water mark) keeps from running the fraction backwards
+    with ctx.events.piece(piece=None, pieces=None, before=0, frames=frames, total=frames, span=(0.8, 1.0)):
+        for choice in choices or _delivery_choices(ctx):
+            log(f"render: delivery encode with {choice.encoder} ({choice.accel})")
+            try:
                 encode_delivery(
                     listing,
                     audio,
@@ -205,11 +207,14 @@ def window_path(
                     audio_bitrate=audio_bitrate or ctx.p("render.audio_bitrate", "384k"),
                     colour=colour,
                 )
-            used = {"accel": choice.accel, "encoder": choice.encoder}
-            break
-        except StageFailed as e:
-            last = e
-            log(f"render: {choice.encoder} failed; " + ("falling back to CPU" if choice.accel != "cpu" else "no fallback left"))
+                used = {"accel": choice.accel, "encoder": choice.encoder}
+                break
+            except StageFailed as e:
+                last = e
+                log(
+                    f"render: {choice.encoder} failed; "
+                    + ("falling back to CPU" if choice.accel != "cpu" else "no fallback left")
+                )
     if used is None:
         raise last or StageFailed("delivery encode failed")
     ctx.events.progress(fraction=1.0, frames=frames, message="delivery encode")

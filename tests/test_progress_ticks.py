@@ -2,6 +2,7 @@
 
 import io
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -136,3 +137,50 @@ def test_events_of_a_ticked_piece_form_a_valid_run(clocked):
     ev.done("miss")
     ev.end_run(True, None)
     assert check_sequence(_events(sink)) == []
+
+
+def test_tick_timing_index_sets_t_out(clocked):
+    """A two-pass piece (bokeh) reports frame-equivalents for progress and the real frame index for the live frame."""
+    ev, sink, _, clock = clocked
+    with ev.piece(piece=0, pieces=1, before=0, frames=100, total=100, t_out0=5.0, fps=25.0):
+        clock[0] += 5
+        tick(80, image=np.zeros((90, 160, 3), np.uint8), at=50)
+    evs = _events(sink)
+    assert [e["frames"] for e in evs if e["type"] == "progress"] == [80]
+    assert [e["t_out"] for e in evs if e["type"] == "frame"] == [7.0]
+
+
+def test_render_ffmpeg_progress_file_lives_in_the_run(tmp_path, monkeypatch):
+    """The -progress file goes under the run's work/scratch, never the system temp folder."""
+    from rushes.render import ff
+
+    seen = []
+    real = ff.subprocess.Popen
+
+    def spy(args, **k):
+        seen.append(args[args.index("-progress") + 1])
+        return real(args, **k)
+
+    monkeypatch.setattr(ff.subprocess, "Popen", spy)
+    ev = Events(sinks=[io.StringIO()], work_file=False)
+    out = tmp_path / "run"
+    ev.start_run(out, ["render"], take="t", profile="p")
+    ev.stage_start("render", "render")
+    with ev.piece(piece=0, pieces=1, before=0, frames=5, total=5):
+        ff.ffmpeg(
+            ["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=size=64x36:rate=5:duration=1", "-f", "null", "-"]
+        )
+    assert seen and Path(seen[0]).is_relative_to(out / "work" / "scratch")
+    assert not any((out / "work" / "scratch").iterdir())  # removed after the command
+
+
+def test_live_frame_of_a_4k_array_is_cheap():
+    """A 4K float frame is strided down before conversion: tens of ms, not hundreds."""
+    import time
+
+    img = np.random.default_rng(0).random((2160, 3840, 3), dtype=np.float32)
+    a = np.random.default_rng(1).random((2160, 3840), dtype=np.float32)
+    E._live_image(img, 0.0, a, 0.0)  # warm up PIL
+    t0 = time.perf_counter()
+    im = E._live_image(img, 0.0, a, 0.0)
+    assert im.width == E.LIVE_WIDTH and time.perf_counter() - t0 < 0.08

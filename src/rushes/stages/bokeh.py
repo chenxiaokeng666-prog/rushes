@@ -292,7 +292,7 @@ def _bokeh_piece(
                 if ho is not None and hs is not None:
                     halos.append(ho)
                     halos_src.append(hs)
-            tick(PASS1_SHARE * frames + (1 - PASS1_SHARE) * (i + 1), image=out)  # the frame just made (live, throttled)
+            tick(PASS1_SHARE * frames + (1 - PASS1_SHARE) * (i + 1), image=out, at=i + 1)  # the frame just made (live, throttled)
             try:
                 proc.stdin.write(join_planes(*planes))
             except BrokenPipeError:
