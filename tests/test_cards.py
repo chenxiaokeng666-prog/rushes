@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gzip
+import http.client
+import io
 import json
 import socket
 import sys
@@ -137,6 +139,23 @@ def test_public_url_validation_rejects_non_public_targets(url, address):
     resolver = lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
     with pytest.raises(ValueError):
         validate_public_url(url, resolver=resolver)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://224.0.0.1/private",
+        "http://239.255.255.250/private",
+        "http://[ff02::1]/private",
+        "http://[ff0e::1]/private",
+        "http://[64:ff9b:1::a00:1]/private",
+    ],
+)
+def test_public_url_validation_rejects_multicast_and_local_use_nat64(url):
+    from rushes.cards import validate_public_url
+
+    with pytest.raises(ValueError, match="non-public"):
+        validate_public_url(url, resolver=lambda *_args, **_kwargs: [])
 
 
 @pytest.mark.parametrize(
@@ -561,6 +580,48 @@ def test_python_fetch_counts_a_response_header_flood_before_reading_the_body():
         )
 
 
+def test_python_fetch_counts_a_100_continue_header_flood_before_http_parsing():
+    from rushes.cards import _fetch_once
+
+    flood_line = b"X-Flood: " + b"x" * 65_000 + b"\r\n"
+    wire = b"HTTP/1.1 100 Continue\r\n" + flood_line * 81 + b"\r\nHTTP/1.1 200 OK\r\n\r\n"
+
+    class Socket:
+        def makefile(self, *_args, **_kwargs):
+            return io.BytesIO(wire)
+
+        def settimeout(self, _timeout):
+            pass
+
+        def close(self):
+            pass
+
+    class Connection:
+        sock = Socket()
+
+        def request(self, *_args, **_kwargs):
+            pass
+
+        def getresponse(self):
+            response = http.client.HTTPResponse(self.sock)
+            response.begin()
+            return response
+
+        def close(self):
+            self.sock.close()
+
+    with pytest.raises(RuntimeError, match="response exceeds"):
+        _fetch_once(
+            "https://example.com/header-flood",
+            method="GET",
+            headers={},
+            body=None,
+            timeout_s=10.0,
+            resolver=_public_resolver,
+            connection_factory=lambda _target, _timeout: Connection(),
+        )
+
+
 def test_raw_http_reader_counts_chunk_framing_and_trailers():
     from rushes.cards import _CountingReader
 
@@ -906,6 +967,42 @@ def test_card_total_response_budget_aborts_before_a_fourth_large_fulfillment():
     with pytest.raises(ValueError, match="total limit"):
         _guarded_goto(Page(), "https://example.com/start", 1000, _public_resolver, fetcher=fetcher)
     assert actions == ["fulfilled", "fulfilled", "fulfilled", "aborted"]
+
+
+def test_failed_fetch_still_debits_the_card_response_budget():
+    from rushes.cards import MAX_RESPONSE_BYTES, _FetchedResponse, _guarded_goto
+
+    actions, calls = [], []
+
+    class Page:
+        def route(self, _pattern, handler):
+            self.handler = handler
+
+        def route_web_socket(self, _pattern, _handler):
+            pass
+
+        def goto(self, _url, **_kwargs):
+            for number in range(4):
+                request = SimpleNamespace(
+                    url=f"https://example.com/resource-{number}", method="GET", headers={}, post_data_buffer=None
+                )
+                route = SimpleNamespace(
+                    fulfill=lambda **_response: actions.append("fulfilled"),
+                    abort=lambda *_args: actions.append("aborted"),
+                )
+                self.handler(route, request)
+
+    def fetcher(_url, **kwargs):  # noqa: ANN001
+        calls.append(True)
+        kwargs["charge_bytes"](MAX_RESPONSE_BYTES)
+        if len(calls) == 1:
+            raise RuntimeError("failed after reading a response")
+        return _FetchedResponse(200, {}, b"", accounted_bytes=MAX_RESPONSE_BYTES)
+
+    with pytest.raises(RuntimeError, match="source card operation failed"):
+        _guarded_goto(Page(), "https://example.com/start", 1000, _public_resolver, fetcher=fetcher)
+    assert len(calls) == 3
+    assert actions == ["aborted", "fulfilled", "fulfilled", "aborted"]
 
 
 def test_non_http_browser_request_is_aborted_without_fetching():
