@@ -1113,8 +1113,10 @@ def wrap(
 
 _USERINFO = re.compile(r"(?i)\b(https?://)[^/@\s]*@")
 _OPENAI_KEY = re.compile(r"(?i)(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
-_BEARER = re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~-]{20,}(?![A-Za-z0-9._~-])")
-_TOKEN_QUERY = re.compile(r"(?i)([?&]token=)[^&#\s]+")
+_BEARER = re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/-]+=*(?![A-Za-z0-9._~+/=-])")
+_TOKEN_QUERY = re.compile(
+    r"(?i)([?&](?:token|key|api_key|apikey|secret|password|pass|pwd|access_token|auth|sig|signature)=)[^&#\s]+"
+)
 
 
 def redact_url(text: str) -> str:

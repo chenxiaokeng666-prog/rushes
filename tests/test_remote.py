@@ -888,6 +888,25 @@ def test_redact_url_redacts_tokens_without_redacting_hyphenated_paths():
     assert rm.redact_url(f"prefix{key} sk-short") == f"prefix{key} sk-short"
 
 
+def test_redact_url_redacts_full_bearer_token_charset():
+    text = "request failed: Authorization: Bearer AAAA+TAILSECRET/xyz=="
+    assert rm.redact_url(text) == "request failed: Authorization: Bearer [redacted]"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ("token", "key", "api_key", "apikey", "secret", "password", "pass", "pwd", "access_token", "auth", "sig", "signature"),
+)
+def test_redact_url_redacts_credential_query_parameters_case_insensitively(name):
+    name = name.swapcase()
+    assert rm.redact_url(f"https://host/x?{name}=abc&next=1") == f"https://host/x?{name}=[redacted]&next=1"
+    assert rm.redact_url("https://host/x?monkey=abc&compassion=def") == "https://host/x?monkey=abc&compassion=def"
+
+
+def test_redact_url_redacts_mixed_case_query_credentials():
+    assert rm.redact_url("https://host/x?Key=abc&PASSWORD=def") == ("https://host/x?Key=[redacted]&PASSWORD=[redacted]")
+
+
 # ---------------------------------------------------------------------------------------------- matte split (W43)
 def _split_engine():
     """A matte engine with BiRefNet's remote shape (square proxy, `remote_split`) and a cheap deterministic model."""
