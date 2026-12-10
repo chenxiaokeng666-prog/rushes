@@ -425,8 +425,8 @@ def test_least_screen_over_max_is_exact(sents, blocked, max_screen, min_s, sprea
         assert round(got * FPS) <= min(plans), (round(got * FPS), min(plans))
 
 
-def test_an_hour_solves_in_seconds():
-    """60 min, 1200 sentences: under 10 s of CPU and 200 MiB."""
+def _hour(blocked=None):
+    """CPU seconds and traced peak bytes of one solve of a 60 min, 1200-sentence take."""
     import random
     import time
     import tracemalloc
@@ -435,18 +435,68 @@ def test_an_hour_solves_in_seconds():
     words, sentences, pieces, runtime = take([(rnd.choice(CUED), rnd.uniform(1.0, 4.6)) for _ in range(1200)])
     assert runtime > 3500
     cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "target_gap_s": 20.0, "max_screen_s": 40.0}
+    block = blocked(runtime) if blocked else None
     t = time.process_time()
-    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=block)
     cpu = time.process_time() - t
     tracemalloc.start()  # a second run for the memory (tracing slows numpy down several times)
     try:
-        L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+        L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=block)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+    return res, cpu, peak
+
+
+def test_an_hour_solves_in_seconds():
+    """60 min, 1200 sentences: under 10 s of CPU and 200 MiB."""
+    res, cpu, peak = _hour()
     assert res.appearances
     assert cpu < 10.0, cpu
     assert peak < 200 * 2**20, peak / 2**20
+
+
+def test_an_hour_with_no_face_solves_in_seconds():
+    """No face anywhere for an hour: the screen throughout, fast, with the notice."""
+    res, cpu, peak = _hour(lambda rt: [(0.0, rt, "no face in the camera")])
+    assert not res.appearances and any("no face beat" in w["what"] for w in res.warnings)
+    assert cpu < 10.0, cpu
+    assert peak < 200 * 2**20, peak / 2**20
+
+
+def test_an_hour_with_sparse_faces_solves_in_seconds():
+    """The face only in a 30 s island every 10 min: beats only there, fast."""
+
+    def islands(rt):  # blocked everywhere but [600k + 300, 600k + 330)
+        out, t = [], 0.0
+        while t < rt:
+            out.append((t, min(rt, t + 300.0), "no face in the camera"))
+            out.append((t + 330.0, min(rt, t + 600.0), "no face in the camera"))
+            t += 600.0
+        return out
+
+    res, cpu, peak = _hour(islands)
+    assert res.appearances
+    assert all(any(t + 299 <= a["out0"] and a["out1"] <= t + 331 for t in range(0, 3600, 600)) for a in res.appearances)
+    assert cpu < 10.0, cpu
+    assert peak < 200 * 2**20, peak / 2**20
+
+
+def test_the_reference_default_stays_sparse():
+    """Base defaults (11 % +/- 3, first beat after 45 s, spread 1) on a 10 min take: no early beat, share in band."""
+    import random
+
+    from rushes.profiles import load
+
+    base = load("talking-head", hardware="cpu")
+    cfg = {k.split(".", 1)[1]: base.get(k) for k in [f"layout.{x}" for x in L.NUMBERS + ("close_beat", "mode")]}
+    assert cfg["share"] == 0.11 and cfg["first_beat_s"] == 45.0 and cfg["spread"] == 1.0
+    rnd = random.Random(3)
+    words, sentences, pieces, runtime = take([(rnd.choice(CUED), rnd.uniform(2.0, 8.0)) for _ in range(120)])
+    assert 540 < runtime < 720
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    assert res.appearances and res.appearances[0]["out0"] >= 45.0 - 1e-6, res.appearances[0]["out0"]
+    assert 0.08 - 1e-9 <= res.share <= 0.14 + 1e-9, res.share
 
 
 def test_hook_pinned_after_a_long_lead_in():
