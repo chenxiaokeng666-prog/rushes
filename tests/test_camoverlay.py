@@ -492,6 +492,7 @@ def test_overlay_registered_for_caption_avoidance(ctx_factory, tmp_path):
     b = o["box"]
     assert b["y"] > 0.5 and b["y"] + b["h"] <= 1.0 + 1e-9 and (b["x"] > 0.5 or b["x"] + b["w"] < 0.5)
     assert O.boxes_between(ctx, 1.0, 2.0) == [(b["x"], b["y"], b["w"], b["h"])]  # what captions ask
+    assert o["style"] == "rounded"  # qa's overlay_safe reads it (a cut-out may stand on the bottom edge)
     c = o["content"]  # the visible card, inside the box, clear of the frame edge by the profile margin
     assert b["x"] <= c["x"] and b["y"] <= c["y"] and c["x"] + c["w"] <= b["x"] + b["w"] + 1e-9
     assert c["y"] + c["h"] <= b["y"] + b["h"] + 1e-9
