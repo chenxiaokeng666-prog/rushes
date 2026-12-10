@@ -124,3 +124,8 @@ def mediapipe_matte(req: MatteReq, ctx: EngineCtx) -> MatteRes:
 @mediapipe_matte.prober
 def _probe(backend: str) -> bool:
     return backend == "cpu" and importlib.util.find_spec("mediapipe") is not None
+
+
+@mediapipe_matte.models
+def _required_models(params: dict, backend: str) -> tuple[str, ...]:
+    return (MODELS[str(params.get("mediapipe_model") or "multiclass")],)

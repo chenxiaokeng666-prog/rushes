@@ -305,3 +305,12 @@ def _resolve(params: dict, backend: str) -> tuple[dict, str]:
         return params, ""
     model, why = auto_model(backend)
     return {**params, "model": model}, why
+
+
+@birefnet.models
+def _required_models(params: dict, backend: str) -> tuple[str, ...]:
+    """The one concrete registry model selected after ``model = auto`` resolution."""
+    name = str(params.get("model") or "auto")
+    if name == "auto":
+        name = auto_model(backend)[0]
+    return (MODELS[name],)

@@ -299,6 +299,7 @@ class Events:
         profile: str,
         mode: str | None = None,
         deps: dict[str, list[str]] | None = None,
+        stage_plan: dict[str, dict] | None = None,
     ) -> None:
         with self._lock:
             self._outdir = Path(outdir)
@@ -319,7 +320,15 @@ class Events:
             self._mode = mode
             graph = {k: list(v) for k, v in deps.items()} if deps is not None else None
             self.emit(
-                "run_start", None, stages=list(stages), take=take, outdir=str(outdir), profile=profile, mode=mode, deps=graph
+                "run_start",
+                None,
+                stages=list(stages),
+                take=take,
+                outdir=str(outdir),
+                profile=profile,
+                mode=mode,
+                deps=graph,
+                stage_plan=stage_plan or {},
             )
 
     def refused(self, outdir: Path, stages: list[str], err: RushesError, *, take: str, profile: str) -> None:

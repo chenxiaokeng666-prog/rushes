@@ -23,6 +23,7 @@ remote = "auto"
 remote_families = []
 remote_busy = "wait"
 remote_wait_max = 1800
+remote_cold_start_s = 90
 
 [plugins]
 allow = []

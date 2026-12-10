@@ -228,6 +228,23 @@ class Worker:
                 if materials:
                     info[eid]["cache_material"] = materials
             self._probed = (now, {"engines": info, "device_memory_gb": mem})
+        # Model fetches happen outside the worker process. Refresh their cheap verified-stamp status on every health
+        # request, even while the slower runtime/backend probes above stay cached for 60 seconds.
+        from .engines.ports import manifest_models  # noqa: PLC0415
+        from .models import model_path  # noqa: PLC0415
+
+        for eid, eng in self.engines().items():
+            declared = manifest_models(eng.manifest)
+            if not declared:
+                continue
+            present = []
+            for model in declared:
+                try:
+                    model_path(model)
+                    present.append(model)
+                except Exception:  # noqa: BLE001 - health reports absence; it never fails over the model store
+                    pass
+            self._probed[1]["engines"][eid]["models"] = present
         return {
             "rushes_worker": PROTOCOL,
             "rushes_worker_minor": PROTOCOL_MINOR,

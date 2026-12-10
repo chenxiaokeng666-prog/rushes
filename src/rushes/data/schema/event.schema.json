@@ -80,6 +80,32 @@
       },
       "description": "run_start: stage -> the stages of this run it waits for (the derived stage graph)."
     },
+    "stage_plan": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["engine", "lane", "model", "decision", "waited_s"],
+        "properties": {
+          "family": {"type": "string"},
+          "engine": {"type": "string"},
+          "backend": {"type": "string"},
+          "lane": {"type": "string"},
+          "model": {"type": "string"},
+          "params": {"type": "object"},
+          "available": {"type": "boolean"},
+          "decision": {"type": "string"},
+          "waited_s": {"type": "number", "minimum": 0},
+          "attempts": {"type": "integer", "minimum": 0},
+          "remote_reason": {"type": "string"},
+          "candidates": {
+            "type": "array",
+            "items": {"type": "object"}
+          }
+        },
+        "additionalProperties": false
+      },
+      "description": "run_start: heavy stage -> its preflight-resolved engine, model, lane, candidates and cold-start decision."
+    },
     "take": {
       "type": "string"
     },

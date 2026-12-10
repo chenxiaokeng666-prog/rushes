@@ -194,7 +194,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     sched = load_schedule(outdir)
     for k, rec in (sched.get("stages") or {}).items():
         row = st["stages"].setdefault(k, {})
-        row.update(lane=rec.get("lane"), waits_on=rec.get("waits_on") or [], schedule=rec.get("state"))
+        row.update(
+            lane=rec.get("lane"),
+            waits_on=rec.get("waits_on") or [],
+            schedule=rec.get("state"),
+            planned_engine=rec.get("engine"),
+            planned_model=rec.get("model"),
+            lane_decision=rec.get("decision"),
+            remote_waited_s=float(rec.get("waited_s") or 0.0),
+        )
     if sched:
         st["schedule"] = {"mode": sched.get("mode"), "deps": sched.get("deps") or {}}
     rows = [(k, st["stages"].get(k, {})) for k in STAGE_NAMES]
@@ -521,7 +529,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         rem = e.get("remote")
         where = f" (worker {rem['worker']}" + (f", {rem['machine']})" if rem["machine"] else ")") if rem else ""
         workers = f", {e['workers']} workers" if e.get("workers") and not rem else ""
-        L.append(f"  {fam}: {e['engine']} on {e['backend'] or 'disabled'}{where}{workers}")
+        L.append(
+            f"  {fam}: {e['engine']} on {e['backend'] or 'disabled'}{where}{workers}; "
+            f"lane {e.get('lane') or 'disabled'}, model {e.get('model') or 'none'}"
+        )
         if e.get("estimate"):
             L.append(f"    speed: {e['estimate']['text']}")
         if e.get("why"):
