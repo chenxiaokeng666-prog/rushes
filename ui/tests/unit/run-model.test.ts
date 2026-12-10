@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { emptyRun, reduce, reduceAll, runEta, headline, deviceLabel } from '../../src/lib/runModel';
+import { emptyRun, reduce, reduceAll, runEta, headline, deviceLabel, leadStage, overallProgress, withSchedStatus } from '../../src/lib/runModel';
 import type { RushesEvent } from '../../src/lib/types';
 
 let seq = 0;
 const base = (run = 'r1') => ({ schema: 'rushes.event/1' as const, seq: seq++, t: 1000 + seq, run });
-const start = (stages: string[], run = 'r1'): RushesEvent => ({ ...base(run), type: 'run_start', stage: null, stages, take: 'take', outdir: 'out', profile: 'talking-head' });
+const start = (stages: string[], run = 'r1', deps?: Record<string, string[]>, mode?: string): RushesEvent => ({
+  ...base(run), type: 'run_start', stage: null, stages, deps, mode, take: 'take', outdir: 'out', profile: 'talking-head',
+});
 const st = (stage: string, index: number, of: number, layer = 'picture'): RushesEvent => ({ ...base(), type: 'start', stage, layer, index, of });
 const done = (stage: string, secs = 1, cache: 'hit' | 'miss' | 'skip' = 'miss'): RushesEvent => ({ ...base(), type: 'done', stage, secs, cache });
 
@@ -115,6 +117,91 @@ describe('run model', () => {
     expect(runEta(emptyRun(), {})).toBeNull();
   });
 
+  it('ETA follows the emitted DAG critical path through matte, camoverlay and render', () => {
+    seq = 0;
+    const stages = ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render', 'qa', 'package', 'thumbnails', 'shorts'];
+    const deps = {
+      matte: [], skin: ['matte'], bokeh: ['matte'], camoverlay: ['matte'], graphics: [], captions: [],
+      render: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions'],
+      qa: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render'],
+      package: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render'],
+      thumbnails: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render'],
+      shorts: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render'],
+    };
+    const s = reduceAll([
+      start(stages, 'r1', deps, 'dag'),
+      st('matte', 0, stages.length),
+      { ...base(), type: 'progress', stage: 'matte', eta_s: 10, waits_on: ['work/picture.json'] } as RushesEvent,
+    ]);
+    expect(s.deps).toEqual(deps);
+    expect(runEta(s, {
+      skin: 6, bokeh: 7, camoverlay: 15, graphics: 20, captions: 5, render: 12,
+      qa: 4, package: 2, thumbnails: 3, shorts: 6,
+    })).toBe(43);
+  });
+
+  it('takes the DAG from status when an older run_start omitted it', () => {
+    seq = 0;
+    const r = reduceAll([start(['matte', 'camoverlay', 'render']), st('matte', 0, 3), { ...base(), type: 'progress', stage: 'matte', eta_s: 10 }]);
+    const s = withSchedStatus(r, null, { matte: [], camoverlay: ['matte'], render: ['camoverlay'] }, 'dag');
+    expect(s.mode).toBe('dag');
+    expect(s.deps).toEqual({ matte: [], camoverlay: ['matte'], render: ['camoverlay'] });
+    expect(runEta(s, { camoverlay: 5, render: 7 })).toBe(22);
+  });
+
+  it.each([
+    ['serial', 'serial'],
+    ['unknown', 'future-mode'],
+  ])('ETA accumulates all remaining stages for %s schedule mode', (_case, mode) => {
+    seq = 0;
+    const deps = { a: [], b: [], c: ['a', 'b'] };
+    const s = reduceAll([
+      start(['a', 'b', 'c'], 'r1', deps, mode),
+      st('a', 0, 3),
+      { ...base(), type: 'progress', stage: 'a', eta_s: 12 },
+      st('b', 1, 3),
+      { ...base(), type: 'progress', stage: 'b', eta_s: 5 },
+    ]);
+    expect(s.mode).toBe(mode);
+    expect(runEta(s, { c: 7 })).toBe(22);
+  });
+
+  it('ETA stays estimating when a running or waiting stage has no duration estimate', () => {
+    seq = 0;
+    const deps = { root: [], after: ['root'] };
+    const s = reduceAll([start(['root', 'after'], 'r1', deps), st('root', 0, 2)]);
+    expect(runEta(s, { after: 5 })).toBeNull();
+    const live = reduce(s, { ...base(), type: 'progress', stage: 'root', eta_s: 10 });
+    expect(runEta(live, {})).toBeNull();
+  });
+
+  it('ETA does not increase only because time passes during a known stage', () => {
+    seq = 0;
+    const first = reduceAll([start(['root']), st('root', 0, 1), { ...base(), type: 'progress', stage: 'root', eta_s: 12 }]);
+    const initial = runEta(first, {});
+    const later = reduce(first, { ...base(), t: (first.lastT ?? 0) + 4, type: 'device', stage: 'root', backend: 'cpu' });
+    expect(initial).toBe(12);
+    expect(runEta(later, {})).toBe(8);
+    expect(runEta(later, {})).toBeLessThanOrEqual(initial!);
+  });
+
+  it('keeps the longest parallel stage in front and weights progress by expected time', () => {
+    seq = 0;
+    const s = reduceAll([
+      start(['matte', 'thumbnails', 'qa'], 'r1', { matte: [], thumbnails: [], qa: ['matte', 'thumbnails'] }, 'dag'),
+      st('matte', 0, 3),
+      { ...base(), type: 'progress', stage: 'matte', fraction: 0.25, fps: 2.4, eta_s: 300 },
+      st('thumbnails', 1, 3),
+      { ...base(), type: 'progress', stage: 'thumbnails', fraction: 0.8, eta_s: 5 },
+    ]);
+    expect(s.current).toBe('matte');
+    expect(leadStage(s, { matte: 400, thumbnails: 10 })?.name).toBe('matte');
+    expect(runEta(s, { matte: 400, thumbnails: 10, qa: 20 })).toBe(318);
+    expect(overallProgress(s, { matte: 400, thumbnails: 10, qa: 20 })).toBeCloseTo((100 + 8) / 430);
+    const after = reduce(s, done('thumbnails', 4));
+    expect(after.current).toBe('matte');
+  });
+
   it('plain headlines and device labels', () => {
     expect(headline('matte')).toBe('Matting the speaker');
     expect(headline('unknown-stage')).toBe('Running unknown-stage');
@@ -122,6 +209,7 @@ describe('run model', () => {
     expect(deviceLabel('gpu:Radeon 890M')).toEqual({ kind: 'gpu', name: 'Radeon 890M' });
     expect(deviceLabel('cpu')).toEqual({ kind: 'cpu', name: 'CPU' });
     expect(deviceLabel(undefined)).toEqual({ kind: 'cpu', name: 'CPU' });
+    expect(deviceLabel('worker-5080')).toEqual({ kind: 'remote', name: '5080 worker' });
   });
 });
 

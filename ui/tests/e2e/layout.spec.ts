@@ -110,3 +110,19 @@ test('the check itself catches a clipped control', async ({ page }) => {
   await page.waitForTimeout(300);
   expect((await problems(page)).some((p) => p.includes('Direction for the agent'))).toBe(true);
 });
+
+test.describe('390 px layout', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+  for (const [name, path] of [
+    ['progress', '#/take/sample-take/talking-head/run'],
+    ['review', '#/take/sample-take/talking-head/review'],
+    ['outputs', '#/take/sample-take/talking-head/outputs'],
+  ] as const) {
+    test(`${name} stays inside the phone viewport`, async ({ page }) => {
+      await page.goto(path);
+      await page.waitForTimeout(800);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+      await expect(page.getByRole('tab', { name: 'Progress' })).toBeVisible();
+    });
+  }
+});

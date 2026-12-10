@@ -83,4 +83,11 @@
   @media (pointer: coarse) {
     .pill { min-height: 44px; }
   }
+  @media (max-width: 600px) {
+    .bar { flex-wrap: wrap; width: 100%; }
+    .arrow { display: none; }
+    .pill { flex: 1 1 100px; min-width: 0; padding-right: 9px; }
+    .pill small { max-width: 100px; }
+    .pop { width: min(340px, calc(100vw - 36px)); }
+  }
 </style>

@@ -73,4 +73,9 @@
     .pop { gap: 8px; }
   }
   .empty { margin: 0; padding: 10px 12px; color: var(--c-muted); font-size: var(--fs-sm); }
+  @media (max-width: 600px) {
+    .cur { max-width: 170px; padding: 0 9px; }
+    .cur .p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pop { min-width: min(320px, calc(100vw - 20px)); left: auto; right: 0; }
+  }
 </style>

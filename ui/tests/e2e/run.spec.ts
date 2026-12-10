@@ -27,6 +27,7 @@ test('run view follows a live run: stages, frame, device, pause and cancel', asy
   // This mock serves capabilities.signoff: hands-on sends `signoff: true` and the server takes it.
   await page.getByRole('radio', { name: 'Hands-on' }).click();
   const req = page.waitForRequest((r) => r.method() === 'POST' && /\/api\/takes\/[^/]+\/run/.test(r.url()));
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   expect((await req).postDataJSON()).toEqual({ profile: 'talking-head', signoff: true });
   await expect(page.getByText('Live', { exact: true })).toBeVisible();
@@ -37,18 +38,34 @@ test('run view follows a live run: stages, frame, device, pause and cancel', asy
   await expect(page.getByText('Paused', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Resume' }).click();
   await expect(page.getByText('Live', { exact: true })).toBeVisible();
+  let keyPrompt = '';
+  page.once('dialog', async (d) => {
+    keyPrompt = d.message();
+    await d.dismiss();
+  });
+  await page.keyboard.press('P');
+  expect(keyPrompt).toContain('Pause this run?');
+  await expect(page.getByText('Live', { exact: true })).toBeVisible();
+  let cancelPrompt = '';
+  page.once('dialog', async (d) => {
+    cancelPrompt = d.message();
+    await d.accept();
+  });
   await page.getByRole('button', { name: 'Cancel' }).click();
+  expect(cancelPrompt).toContain('Cancel the run for sample-take?');
   await expect(page.getByRole('button', { name: 'Run', exact: true })).toBeVisible({ timeout: 10_000 });
 });
 
 test('agent panel: deciding between, and pick this instead', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/run');
   await waitIdle(page);
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   const deciding = page.getByRole('region', { name: 'Deciding between' });
   await expect(deciding).toBeVisible({ timeout: 20_000 });
   await deciding.getByRole('button', { name: 'Pick this instead' }).first().click();
   await expect(page.getByRole('status').filter({ hasText: 'Asked the agent to use' })).toBeVisible();
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Cancel' }).click();
 });
 
@@ -66,6 +83,7 @@ test('look sliders render a draft (polled, no events) and switch the player to i
 test('live scrub: scrub back through rendered frames, then go live; lanes show what runs where and what waits', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/run');
   await waitIdle(page);
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   const lanes = page.getByRole('region', { name: 'Machine lanes' });
   await expect(lanes).toBeVisible({ timeout: 20_000 });
@@ -107,6 +125,7 @@ test('live scrub: scrub back through rendered frames, then go live; lanes show w
   const tl = (await page.locator('.tl.panel').first().boundingBox())!;
   for (const b of [await slider.boundingBox(), await lanes.boundingBox()]) expect(b!.y + b!.height).toBeLessThanOrEqual(tl.y + 1);
   await page.getByRole('button', { name: 'Resume' }).click();
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByRole('button', { name: 'Run', exact: true })).toBeVisible({ timeout: 10_000 });
 });

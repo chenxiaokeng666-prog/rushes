@@ -52,18 +52,24 @@ All of it is `rushes.layout.solve`: pure, deterministic, no model.
    its own.
 3. **Not allowed** the face: a unit under a B-roll span, in a piece the camera rush does not cover, or where the
    camera's face track sees no face (sample by sample, so a presenter who leaves partway through a piece is caught), one that starts before `first_beat_s`, and one longer than `max_s`.
-4. **Solve.** A dynamic programme over the boundaries, and over the face time used so far, picks alternating face
+4. **Solve.** A dynamic programme over the boundaries, and over the face time used so far, proposes alternating face
    and screen segments. A face segment lasts `min_s` to `max_s`; a screen segment between two beats lasts at least
-   `min_screen_s`. It maximises the face units' `value x seconds`, minus a large cost per second of screen over
-   `max_screen_s`, minus `spread x (gap / target_gap_s)^2` for each gap between two beats (beats spread evenly over
-   the video) and `2 x (beat / max_s)^2` for each beat (beats stay short). Every reachable face total is kept and the
-   pick is in order (the first also inside every step of the programme, so no cue or spacing gain trades against
-   it): the least screen over `max_screen_s`, then a share inside `share +/- share_band`, then the best
-   value with a small pull towards `share`. So the result leaves the band only when no whole-sentence plan fits it
-   (or one would need a longer screen stretch), however strong the cues elsewhere. Face time is exact up to 4000
-   frames (about 2 min); on longer videos it is counted in buckets of a few frames, the pick is checked on its exact
-   frames, and a plan that still falls outside the band is moved into it a sentence or two at a time (never adding
-   screen over `max_screen_s`). That is near-exact rather than a guarantee: qa says when the share misses the band.
+   `min_screen_s`. Within the exact-work budget, the final pick is ordered exactly: first
+   the minimum achievable screen overrun in frames, using one rounded `max_screen_s` frame cap everywhere; then,
+   among only those plans, an exact face-frame share inside `share +/- share_band` if one exists, otherwise the exact
+   share nearest the band; then the largest integer cue score, with each unit's value quantized to exact thousandths
+   before multiplication by its face frames; then the best spacing score. The spacing score includes minus
+   `(spread * x^2 + x^4 / 4)`, where
+   `x = gap / target_gap_s`, for each gap between two beats (beats spread evenly
+   over the video), minus `2 x (beat / max_s)^2` for each beat (beats stay short), and a small pull towards `share`.
+   `spread` is therefore a relative weight inside the spacing tie-break: no spacing gain can replace a cue. A cheap
+   up-front estimate counts legal graph transitions across their possible face-frame states. Within its budget, an
+   exact suffix DAG proves the first rank, exact backward-reachability bitsets restricted to that overrun prove the
+   second, and a reachability-pruned lexicographic tuple search handles the cue and spacing ranks. Above the budget,
+   only overrun and share remain exact. Cue and spacing selection is approximate: the best bucketed hint validated
+   against those two exact ranks is used, or a validated reachable plan when no hint qualifies. Quantized share and
+   quantized overrun never accept or reject a plan. So the result leaves the band only when no minimum-overrun
+   whole-sentence plan fits it, however strong the cues elsewhere.
    With `close_beat`, the best allowed unit of the last `outro_share` is pinned first, so the close always has a
    beat. With `hook_s` above 0 and the face allowed on the first kept sentence (`first_beat_s = 0`, a face in the
    camera), that sentence is pinned as well: the face opens the video, ahead of every other rule; the beat holds the
@@ -80,7 +86,7 @@ The `base` defaults are a measured reference explainer's pattern: 11 % of the ru
 +/- 3 points), beats of 3 to 7.5 s (median about 5.4 s), a typical gap of 30 s and never more than 67 s, no two beats
 within 6 s, no beat before 45 s (the hook stays on the screen), one beat in the last 10 %, 0.25 s dissolves, chest-up
 framing (the face about 28 % of the frame height). A creator's own channel usually wants more of the creator:
-`screen-tutorial` sets `share = 0.33`, `first_beat_s = 0` (the presenter is the hook), `max_s = 20`, `target_gap_s = 20`, `max_screen_s = 40`, `spread = 10` (a third on the face, evenly spread over the whole video) and the morph.
+`screen-tutorial` sets `share = 0.33`, `first_beat_s = 0` (the presenter is the hook), `max_s = 20`, `target_gap_s = 20`, `max_screen_s = 40`, `spread = 10` (a third on the face, with stronger pressure against uneven gaps among equal-cue plans) and the morph.
 
 ## Rendering
 

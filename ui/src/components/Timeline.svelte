@@ -233,4 +233,13 @@
     .handle { min-width: 44px; min-height: 44px; margin-left: -22px; background: transparent; box-shadow: none; }
     .handle::before { content: ""; position: absolute; left: 16px; right: 16px; top: 0; bottom: 0; border-radius: 4px; background: color-mix(in srgb, var(--c-safety) 75%, white); box-shadow: var(--e-2); }
   }
+  @media (max-width: 600px) {
+    .tl { padding: 10px; --lab: 48px; }
+    .rows { row-gap: 6px; }
+    .ruler span { display: none; }
+    .ruler span:first-child, .ruler span:last-child { display: block; }
+    .ruler span:last-child { transform: translateX(-100%); }
+    .headwrap { left: calc(10px + var(--lab)); right: 10px; }
+    .nowave { padding: 0 10px; text-align: center; font-size: var(--fs-xs); }
+  }
 </style>

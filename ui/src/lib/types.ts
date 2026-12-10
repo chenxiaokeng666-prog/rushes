@@ -112,6 +112,10 @@ export interface Status {
   take: string;
   profile: string;
   stages: Record<string, StageState>;
+  schedule?: {
+    mode?: string | null;
+    deps: Record<string, string[]>;
+  };
 }
 
 // ---- rushes.event/1 (docs/reference/events.md), plus the D2 `frame` and `device` events.
@@ -125,6 +129,10 @@ interface EventBase {
 export interface RunStartEvent extends EventBase {
   type: 'run_start';
   stages: string[];
+  /** Scheduler mode. Unknown or absent values are treated as serial by the UI. */
+  mode?: string | null;
+  /** The run's dependency graph: each stage maps to the stages that must finish before it can start. */
+  deps?: Record<string, string[]> | null;
   take: string;
   outdir: string;
   profile: string;

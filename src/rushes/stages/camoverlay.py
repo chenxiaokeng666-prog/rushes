@@ -451,20 +451,42 @@ def _morphs(
         for direction, a, z, card in (("in", f0, f0 + n_in, cards_end.get(f0)), ("out", f1 - n_out, f1, cards_start.get(f1))):
             if z <= a:
                 continue
-            sources = []
+            covered = []
             for p, _, _ in placed:
                 aa, zz = max(a, p.f0), min(z, p.f1)
                 if zz > aa:
                     s0, _ = piece_range(p, fps, fps, offset=cam_off)
-                    sources.append(
-                        {
-                            "path": str(cam_path),
-                            "f0": s0 + (aa - p.f0),
-                            "frames": zz - aa,
-                            "matrix": col.matrix,
-                            "range": col.src_range,
-                        }
-                    )
+                    src = {
+                        "path": str(cam_path),
+                        "f0": s0 + (aa - p.f0),
+                        "frames": zz - aa,
+                        "matrix": col.matrix,
+                        "range": col.src_range,
+                    }
+                    covered.append((aa, zz, src))
+            # An after-hook intro is a deliberate hole between EDL pieces.  The layout solver's sentence-sized beat
+            # may reach into that hole; the sting covers it, so a partial overlap can safely hold the nearest camera
+            # frame while keeping the transition's output span exact.
+            if not covered:
+                log(f"camoverlay: {b['id']} {direction} transition falls inside a non-camera timeline span; skipped")
+                continue
+            sources = []
+            cursor = a
+            previous = None
+            for aa, zz, src in covered:
+                gap = aa - cursor
+                if gap > 0:
+                    if previous is None:  # the transition begins in the gap: hold the first camera frame after it
+                        sources.append({**src, "frames": gap, "hold": True})
+                    else:  # an internal gap: each half holds its nearest camera-side frame
+                        left = (gap + 1) // 2
+                        sources.append({**previous, "f0": previous["f0"] + previous["frames"] - 1, "frames": left, "hold": True})
+                        if gap > left:
+                            sources.append({**src, "frames": gap - left, "hold": True})
+                sources.append(src)
+                previous, cursor = src, zz
+            if cursor < z:  # the transition ends in the gap: hold the last camera frame before it
+                sources.append({**previous, "f0": previous["f0"] + previous["frames"] - 1, "frames": z - cursor, "hold": True})
             oid = f"morph-{i:04d}-{direction}"
             dst = out_dir / f"{oid}.mov"
             run = {"size": list(size), "fps": fps, "frames": z - a, "direction": direction, "sources": sources}

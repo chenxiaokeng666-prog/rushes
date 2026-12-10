@@ -14,6 +14,7 @@ export interface StageView {
   frames: number | null;
   fps: number | null;
   eta_s: number | null;
+  eta_updated: number | null;
   message: string | null;
   secs: number | null;
   cache: 'hit' | 'miss' | 'skip' | null;
@@ -27,6 +28,8 @@ export interface StageView {
   lane: string | null;
   /** SCHED: what the stage waits on before it can start (stage names or short reasons); empty when not waiting. */
   waits_on: string[];
+  /** Whether the scheduler supplied `waits_on`, including an explicit empty list for a root stage. */
+  waits_known: boolean;
 }
 
 export interface Gate {
@@ -41,6 +44,10 @@ export interface RunView {
   take: string | null;
   profile: string | null;
   order: string[];
+  /** The server's stage dependency graph. Null means an older server did not report one. */
+  deps: Record<string, string[]> | null;
+  /** Scheduler mode from run_start, or status for an older event stream. */
+  mode: string | null;
   stages: Record<string, StageView>;
   current: string | null;
   doneCount: number;
@@ -76,7 +83,7 @@ const STAGE_EVENTS = new Set(['start', 'progress', 'device', 'frame', 'preview',
 
 export function emptyRun(): RunView {
   return {
-    run: null, take: null, profile: null, order: [], stages: {}, current: null, doneCount: 0, gates: [], previews: [],
+    run: null, take: null, profile: null, order: [], deps: null, mode: null, stages: {}, current: null, doneCount: 0, gates: [], previews: [],
     log: [], started: null, lastT: null, ended: false, ok: null, failed: null, secs: null, endError: null, notices: [],
   };
 }
@@ -84,8 +91,8 @@ export function emptyRun(): RunView {
 function stage(name: string, index: number): StageView {
   return {
     name, status: 'waiting', layer: layerOf(LAYERS[name]), index, fraction: null, piece: null, pieces: null,
-    frames: null, fps: null, eta_s: null, message: null, secs: null, cache: null, backend: null, engine: null,
-    started: null, frame: null, previews: [], error: null, lane: null, waits_on: [],
+    frames: null, fps: null, eta_s: null, eta_updated: null, message: null, secs: null, cache: null, backend: null, engine: null,
+    started: null, frame: null, previews: [], error: null, lane: null, waits_on: [], waits_known: false,
   };
 }
 
@@ -102,6 +109,8 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
     fresh.take = ev.take;
     fresh.profile = ev.profile;
     fresh.order = [...ev.stages];
+    fresh.deps = dependencyGraph(ev.deps, ev.stages);
+    fresh.mode = typeof ev.mode === 'string' ? ev.mode : null;
     fresh.started = ev.t;
     fresh.lastT = ev.t;
     ev.stages.forEach((n, i) => (fresh.stages[n] = stage(n, i)));
@@ -139,7 +148,6 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       st.index = ev.index;
       st.started = ev.t;
       st.fraction = 0;
-      next.current = name;
       next.log = log(s, ev, `start (${ev.index + 1} of ${ev.of})`);
       break;
     case 'progress':
@@ -151,7 +159,10 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       else if (ev.piece != null && ev.pieces) st.fraction = Math.max(st.fraction ?? 0, (ev.piece + 1) / ev.pieces);
       if (ev.frames != null) st.frames = Math.max(st.frames ?? 0, ev.frames);
       if (ev.fps != null) st.fps = ev.fps;
-      if (ev.eta_s != null) st.eta_s = ev.eta_s;
+      if (ev.eta_s != null) {
+        st.eta_s = ev.eta_s;
+        st.eta_updated = ev.t;
+      }
       if (ev.message != null) st.message = ev.message;
       if (ev.piece != null && ev.pieces) next.log = log(s, ev, `piece ${ev.piece + 1}/${ev.pieces}`);
       break;
@@ -180,8 +191,8 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       st.cache = ev.cache;
       st.fraction = 1;
       st.eta_s = 0;
+      st.eta_updated = ev.t;
       next.doneCount = s.doneCount + (prev.status === 'done' ? 0 : 1);
-      if (s.current === name) next.current = null;
       next.log = log(s, ev, ev.cache === 'hit' ? 'cached' : ev.cache === 'skip' ? 'skipped' : `done in ${fmtSecs(ev.secs)}`);
       break;
     case 'notice': {
@@ -197,10 +208,12 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       st.status = 'failed';
       st.error = { kind: ev.kind, message: ev.message, fix: ev.fix };
       if (ev.secs !== undefined) st.secs = ev.secs;
-      if (s.current === name) next.current = null;
       next.log = log(s, ev, `${ev.kind}: ${ev.message}`);
       break;
   }
+  // Parallel stages can start and finish in any order. Keep `current` on the running stage with the most work left,
+  // rather than whichever stage most recently emitted a start event.
+  next.current = leadStage(next)?.name ?? null;
   return next;
 }
 
@@ -208,26 +221,98 @@ export function reduceAll(events: RushesEvent[], s: RunView = emptyRun()): RunVi
   return events.reduce(reduce, s);
 }
 
+function remaining(st: StageView, now: number, lastSecs: Record<string, number>): number {
+  if (st.eta_s != null) return st.eta_s;
+  const expected = lastSecs[st.name];
+  if (expected != null) return Math.max(0, expected * (1 - (st.fraction ?? 0)));
+  return st.started == null ? 0 : Math.max(0, now - st.started);
+}
+
+/** A stage duration from this instant. Unlike lead selection, an unknown running duration stays unknown. */
+function etaRemaining(st: StageView, now: number, lastSecs: Record<string, number>): number | null {
+  if (st.status === 'done') return 0;
+  if (st.status === 'waiting') {
+    const expected = lastSecs[st.name] ?? st.secs;
+    return expected != null && Number.isFinite(expected) ? Math.max(0, expected) : null;
+  }
+  if (st.status !== 'running') return null;
+  if (st.eta_s != null && Number.isFinite(st.eta_s)) {
+    return Math.max(0, st.eta_s - Math.max(0, now - (st.eta_updated ?? now)));
+  }
+  return null;
+}
+
+/** The running stage with the most work left. With no estimates yet, the one running longest leads. */
+export function leadStage(s: RunView, lastSecs: Record<string, number> = {}): StageView | null {
+  const running = s.order.map((n) => s.stages[n]).filter((st) => st?.status === 'running');
+  if (!running.length) return null;
+  const now = s.lastT ?? 0;
+  return running.reduce((best, st) => (remaining(st, now, lastSecs) > remaining(best, now, lastSecs) ? st : best));
+}
+
 /**
- * Seconds left in the whole run: the current stage's ETA plus each remaining stage's last known duration
- * (from `rushes status`). Null when any of them is unknown, so the UI says "estimating" instead of guessing.
+ * Seconds left in the whole run. Explicit DAG schedules use their critical path; serial, absent and unknown modes
+ * conservatively add every unfinished stage.
+ * Null means at least one unfinished stage has no estimate, so the UI says "estimating".
  */
 export function runEta(s: RunView, lastSecs: Record<string, number>): number | null {
   if (!s.run || s.ended) return null;
-  let total = 0;
-  const cur = s.current ? s.stages[s.current] : null;
-  if (cur) {
-    if (cur.eta_s == null) return null;
-    total += cur.eta_s;
-  }
-  for (const n of s.order) {
-    const st = s.stages[n];
-    if (st.status !== 'waiting') continue;
-    const secs = lastSecs[n];
+  const now = s.lastT ?? 0;
+  const unfinished = s.order.filter((n) => s.stages[n].status === 'running' || s.stages[n].status === 'waiting');
+  const durations = new Map<string, number>();
+  for (const n of unfinished) {
+    const secs = etaRemaining(s.stages[n], now, lastSecs);
     if (secs == null) return null;
-    total += secs;
+    durations.set(n, secs);
+  }
+
+  if (s.mode !== 'dag' || s.deps === null) return unfinished.reduce((sum, n) => sum + durations.get(n)!, 0);
+
+  const deps = s.deps;
+  const finish = new Map<string, number>();
+  const visiting = new Set<string>();
+  const completion = (name: string): number | null => {
+    if (s.stages[name]?.status === 'done') return 0;
+    if (!durations.has(name)) return 0;
+    const known = finish.get(name);
+    if (known != null) return known;
+    if (visiting.has(name)) return null;
+    visiting.add(name);
+    let dependency = 0;
+    for (const parent of deps[name] ?? []) {
+      if (!s.stages[parent]) continue;
+      const parentDone = completion(parent);
+      if (parentDone == null) return null;
+      dependency = Math.max(dependency, parentDone);
+    }
+    visiting.delete(name);
+    const value = dependency + durations.get(name)!;
+    finish.set(name, value);
+    return value;
+  };
+  let total = 0;
+  for (const n of unfinished) {
+    const value = completion(n);
+    if (value == null) return null;
+    total = Math.max(total, value);
   }
   return total;
+}
+
+/** Time-weighted run progress; a multi-hour stage no longer counts the same as a one-second stage. */
+export function overallProgress(s: RunView, lastSecs: Record<string, number>): number | null {
+  if (!s.order.length) return s.run && !s.ended ? null : 0;
+  const known = Object.values(lastSecs).filter((v) => Number.isFinite(v) && v > 0);
+  const fallback = known.length ? known.reduce((a, b) => a + b, 0) / known.length : 1;
+  let total = 0;
+  let done = 0;
+  for (const n of s.order) {
+    const st = s.stages[n];
+    const weight = Math.max(0.001, lastSecs[n] ?? st.secs ?? fallback);
+    total += weight;
+    done += weight * (st.status === 'done' ? 1 : st.status === 'running' ? (st.fraction ?? 0) : 0);
+  }
+  return total ? Math.min(1, done / total) : 0;
 }
 
 const HEADLINES: Record<string, string> = {
@@ -249,6 +334,7 @@ export function deviceLabel(backend: string | null | undefined): { kind: 'cpu' |
   const name = rest.join(':') || kind;
   if (kind === 'remote') return { kind: 'remote', name };
   if (kind === 'gpu') return { kind: 'gpu', name };
+  if (/[-_ ]/.test(backend)) return { kind: laneKind(backend), name: laneLabel(backend) };
   return { kind: 'cpu', name: backend };
 }
 
@@ -309,24 +395,50 @@ export function waitsList(v: unknown): string[] {
 function withSched(st: StageView, ev: unknown): StageView {
   const e = ev as Record<string, unknown>;
   if (typeof e.lane === 'string' && e.lane) st.lane = e.lane;
-  if ('waits_on' in e) st.waits_on = waitsList(e.waits_on);
+  if ('waits_on' in e) {
+    st.waits_on = waitsList(e.waits_on);
+    st.waits_known = true;
+  }
   return st;
 }
 
 /** Lane and waits from `rushes status` (run state) for stages the stream has not placed yet; the stream wins. */
-export function withSchedStatus(r: RunView, stages: Record<string, Record<string, unknown>> | null | undefined): RunView {
-  if (!stages) return r;
+export function withSchedStatus(
+  r: RunView,
+  stages: Record<string, Record<string, unknown>> | null | undefined,
+  deps?: unknown,
+  mode?: unknown,
+): RunView {
+  const statusDeps = r.deps === null ? dependencyGraph(deps, r.order) : r.deps;
+  const statusMode = r.mode === null && typeof mode === 'string' ? mode : r.mode;
+  if (!stages) return statusDeps === r.deps && statusMode === r.mode ? r : { ...r, deps: statusDeps, mode: statusMode };
   let out: Record<string, StageView> | null = null;
   for (const [n, v] of Object.entries(stages)) {
     const st = r.stages[n];
     if (!st || !v || (!('lane' in v) && !('waits_on' in v))) continue;
     const lane = st.lane ?? (typeof v.lane === 'string' && v.lane ? v.lane : null);
-    const waits = st.status === 'waiting' ? waitsList(v.waits_on) : st.waits_on;
-    if (lane === st.lane && waits.join('|') === st.waits_on.join('|')) continue;
+    const hasWaits = 'waits_on' in v;
+    const waits = st.status === 'waiting' && hasWaits ? waitsList(v.waits_on) : st.waits_on;
+    const waitsKnown = st.waits_known || hasWaits;
+    if (lane === st.lane && waits.join('|') === st.waits_on.join('|') && waitsKnown === st.waits_known) continue;
     out ??= { ...r.stages };
-    out[n] = { ...st, lane, waits_on: waits };
+    out[n] = { ...st, lane, waits_on: waits, waits_known: waitsKnown };
   }
-  return out ? { ...r, stages: out } : r;
+  return out || statusDeps !== r.deps || statusMode !== r.mode
+    ? { ...r, deps: statusDeps, mode: statusMode, stages: out ?? r.stages }
+    : r;
+}
+
+/** Normalize dependency metadata while preserving null as the older-server fallback signal. */
+function dependencyGraph(value: unknown, stages: string[]): Record<string, string[]> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const graph: Record<string, string[]> = {};
+  for (const name of stages) {
+    const parents = raw[name];
+    graph[name] = Array.isArray(parents) ? parents.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+  }
+  return graph;
 }
 
 export interface LaneRow {

@@ -13,6 +13,7 @@
   import OutputsView from './OutputsView.svelte';
   import RunSwitcher from '../components/RunSwitcher.svelte';
   import RunNotice from '../components/RunNotice.svelte';
+  import EmptyState from '../components/EmptyState.svelte';
   import { TakeRuns } from '../lib/takeRuns.svelte';
 
   let { take, profile }: { take: string; profile: string } = $props();
@@ -31,8 +32,8 @@
       { keys: '2', what: 'Review view', group: 'General', run: () => app.go({ view: 'review' }) },
       { keys: '3', what: 'Outputs: everything the run made', group: 'General', run: () => app.go({ view: 'outputs' }) },
       { keys: 'I', what: 'Show or hide the agent panel', group: 'General', run: () => (app.agentOpen = !app.agentOpen) },
-      { keys: 'P', what: 'Pause or resume the run', group: 'Run', run: () => (s.active ? control(s.active.state === 'paused' ? 'resume' : 'pause') : undefined) },
-      { keys: 'O', what: 'Open the output folder', group: 'Run', run: () => void openOut() },
+      { keys: 'P', what: 'Pause or resume the run (with confirmation)', group: 'Run', run: () => void confirmKeyControl() },
+      { keys: 'O', what: 'Open the output folder', group: 'Run', run: () => (app.caps.open_folder ? void openOut() : undefined) },
     ]);
     return () => {
       unbind();
@@ -54,6 +55,12 @@
       busy = false;
     }
   }
+  async function startFromHeader() {
+    if (!runs.loaded) await runs.refresh();
+    const completed = runs.row(profile)?.status === 'done' || (s.run.ended && s.run.ok === true);
+    if (completed && !confirm(`Run ${take} again? A new full run may replace outputs for ${profile}.`)) return;
+    await startRun();
+  }
   async function control(action: 'pause' | 'resume' | 'cancel') {
     if (!s.active) return;
     busy = true;
@@ -65,6 +72,17 @@
     } finally {
       busy = false;
     }
+  }
+  function confirmKeyControl() {
+    if (!s.active) return;
+    const action = s.active.state === 'paused' ? 'resume' : 'pause';
+    if (confirm(`${action === 'pause' ? 'Pause' : 'Resume'} this run?`)) void control(action);
+  }
+  function cancelRun() {
+    if (!s.active) return;
+    const current = s.run.current ? s.run.stages[s.run.current] : null;
+    const lost = current?.fraction != null ? ` ${Math.round(current.fraction * 100)}% of ${current.name} has run and will be lost.` : ' Work already completed in the current stage may be lost.';
+    if (confirm(`Cancel the run for ${take}?${lost}`)) void control('cancel');
   }
   async function openOut() {
     try {
@@ -99,22 +117,30 @@
   </span>
   <div class="sp"></div>
   <AutonomyDial />
-  {#if live}
+  {#if live && !s.loadError}
     <button class="btn sm" disabled={busy} onclick={() => control(paused ? 'resume' : 'pause')}><Icon name={paused ? 'play' : 'pause'} size={14} />{paused ? 'Resume' : 'Pause'}</button>
-    <button class="btn sm danger" disabled={busy} onclick={() => control('cancel')}><Icon name="stop" size={14} />Cancel</button>
-  {:else}
-    <button class="btn sm primary" disabled={busy} onclick={startRun}><Icon name="play" size={14} />Run</button>
+    <button class="btn sm danger" disabled={busy} onclick={cancelRun}><Icon name="stop" size={14} />Cancel</button>
+  {:else if !s.loadError}
+    <button class="btn sm primary" disabled={busy} onclick={startFromHeader}><Icon name="play" size={14} />Run</button>
   {/if}
-  <button class="btn sm ghost" onclick={openOut} title="Open the output folder (O)"><Icon name="folder" />Output</button>
+  {#if app.caps.open_folder}<button class="btn sm ghost" onclick={openOut} title="Open the output folder (O)"><Icon name="folder" />Output</button>{/if}
   <button class="btn sm ghost icon" aria-label="Keyboard shortcuts" onclick={() => (app.sheet = true)}><Icon name="keyboard" /></button>
   <button class="btn sm ghost icon" class:on={app.agentOpen} aria-label="Agent panel" aria-pressed={app.agentOpen} onclick={() => (app.agentOpen = !app.agentOpen)}><Icon name="bot" /></button>
 </header>
 
-<RunNotice {s} {runs} {profile} {busy} onresume={startRun} />
+{#if !s.loadError}<RunNotice {s} {runs} {profile} {busy} onresume={startRun} />{/if}
 
 <div class="body" class:agent={app.agentOpen}>
   <div class="view">
-    {#if app.route.view === 'review'}
+    {#if s.loadError}
+      <div class="panel missing">
+        <EmptyState icon="warn" title={s.loadError.status === 404 ? `No take called ${take}` : `No profile called ${profile}`}>
+          <p>{s.loadError.message}</p>
+          {#if s.loadError.fix}<p class="fix">{s.loadError.fix}</p>{/if}
+          <button class="btn" onclick={() => app.go({ view: 'takes', take: null })}>Back to all takes</button>
+        </EmptyState>
+      </div>
+    {:else if app.route.view === 'review'}
       <ReviewView {s} />
     {:else if app.route.view === 'outputs'}
       <OutputsView {s} {runs} />
@@ -150,4 +176,31 @@
     .side { position: fixed; z-index: 30; right: 16px; top: 72px; bottom: 16px; width: min(380px, calc(100vw - 32px)); border-radius: var(--r-xl); box-shadow: var(--e-3); }
   }
   .view { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .missing { flex: 1; display: grid; place-items: center; padding: 24px; }
+  .missing :global(.fix) { color: var(--c-muted); }
+  @media (max-width: 1099px) {
+    .bar { flex-wrap: wrap; padding: 10px 16px; gap: 8px; }
+    .brand { order: 1; }
+    .crumb { order: 1; flex: 1; }
+    .take { max-width: 180px; flex: 1; }
+    .conn { order: 1; }
+    .bar > .sp { display: none; }
+    .bar > :global(.dial) { order: 2; }
+    .bar > :global(.btn) { order: 2; }
+    .tabs { order: 3; width: 100%; margin: 0; }
+    .tabs button { flex: 1; justify-content: center; }
+    .body { overflow-y: auto; overflow-x: hidden; padding: 0 16px 16px; }
+    .view { flex: none; min-height: 100%; }
+  }
+  @media (max-width: 600px) {
+    .bar { padding: 8px 10px; }
+    .brand span { display: none; }
+    .take { max-width: 76px; }
+    .crumb :global(.cur .n) { display: none; }
+    .conn { font-size: var(--fs-xs); }
+    .bar > :global(.dial) { width: 100%; }
+    .body { padding: 0 10px 10px; }
+    .side { top: 8px; right: 8px; bottom: 8px; width: calc(100vw - 16px); }
+    .missing { min-height: 360px; padding: 16px; }
+  }
 </style>

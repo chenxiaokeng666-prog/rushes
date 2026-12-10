@@ -10,7 +10,12 @@ export interface Route {
 }
 
 export function parseHash(hash: string): Route {
-  const parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+  let parts: string[];
+  try {
+    parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+  } catch {
+    return { view: 'takes', take: null, profile: 'talking-head' };
+  }
   if (parts[0] === 'take' && parts[1]) {
     const view = parts[3] === 'review' ? 'review' : parts[3] === 'outputs' ? 'outputs' : 'run';
     return { view, take: parts[1], profile: parts[2] || 'talking-head' };

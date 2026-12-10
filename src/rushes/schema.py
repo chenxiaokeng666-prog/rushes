@@ -860,12 +860,12 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "target_gap_s": (
             F,
-            "layout: typical screen stretch between two beats; longer stretches cost more (squared).",
+            "layout: typical screen stretch between two beats; the secondary spacing cost uses spread*x^2 + x^4/4, where x is stretch / target_gap_s.",
             {"minimum": 1, "maximum": 600},
         ),
         "spread": (
             F,
-            "layout: how strongly beats spread evenly: the cost of a screen stretch of target_gap_s (it grows with the square); 0 lets cues alone place them.",
+            "layout: relative quadratic weight for spreading beats among equally cue-valued plans: each screen stretch costs spread*x^2 + x^4/4, so higher values put more pressure on uneven gaps.",
             {"minimum": 0, "maximum": 100},
         ),
         "max_screen_s": (

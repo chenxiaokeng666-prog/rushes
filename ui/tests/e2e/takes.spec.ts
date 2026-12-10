@@ -43,3 +43,44 @@ test('a take that never ran: the event stream is refused (4404) and the run view
   await expect(src).toContainText('Screen');
   await expect(src).toContainText('Program');
 });
+
+test('bad deep links show an error instead of a fake run', async ({ page }) => {
+  await page.goto('#/take/no-such-take/talking-head/run');
+  await expect(page.getByRole('heading', { name: 'No take called no-such-take' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Back to all takes' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Run', exact: true })).toHaveCount(0);
+  await expect(page.getByText('Reconnecting', { exact: true })).toHaveCount(0);
+});
+
+test('Run again asks before starting a replacement run', async ({ page }) => {
+  await page.route('**/api/takes', (route) =>
+    route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        rushes_json: 1,
+        ok: true,
+        data: [{ take: 'finished-take', path: 'finished-take', videos: ['take.mp4'], profiles: ['talking-head'], runs: [{ profile: 'talking-head', outdir: 'run', status: 'done', master: true, draft: false, running: null }] }],
+      }),
+    }),
+  );
+  await page.goto('');
+  let prompt = '';
+  page.once('dialog', async (d) => {
+    prompt = d.message();
+    await d.dismiss();
+  });
+  await page.getByRole('button', { name: 'Run again' }).click();
+  expect(prompt).toContain('Run finished-take again?');
+});
+
+test('completed take detail asks before starting another run', async ({ page }) => {
+  await page.goto('#/take/sample-take/talking-head/run');
+  await expect(page.getByText('Idle', { exact: true })).toBeVisible();
+  let prompt = '';
+  page.once('dialog', async (d) => {
+    prompt = d.message();
+    await d.dismiss();
+  });
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  expect(prompt).toBe('Run sample-take again? A new full run may replace outputs for talking-head.');
+});

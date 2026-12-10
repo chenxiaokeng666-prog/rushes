@@ -3,7 +3,7 @@
   import { app } from '../lib/app.svelte';
   import type { Session } from '../lib/session.svelte';
   import { bindKeys } from '../lib/keys';
-  import { deviceLabel, fmtSecs, headline, lanes, runEta, withSchedStatus, withStatus } from '../lib/runModel';
+  import { deviceLabel, fmtSecs, headline, lanes, leadStage, overallProgress, runEta, withSchedStatus, withStatus } from '../lib/runModel';
   import { nearestFrame, newestFrame, type KeptFrame } from '../lib/frameStrip';
   import LiveScrub from '../components/LiveScrub.svelte';
   import LanePanel from '../components/LanePanel.svelte';
@@ -21,20 +21,20 @@
   let strip = $state(true);
 
   // Lanes and waits (SCHED) from the stream, filled in from run state for stages the stream has not placed.
-  const r = $derived(withSchedStatus(s.run, s.status?.stages));
+  const r = $derived(withSchedStatus(s.run, s.status?.stages, s.status?.schedule?.deps, s.status?.schedule?.mode));
   // The lane view is for a run in progress; after it, the Device card sums up where stages ran.
   const laneRows = $derived(r.run && !r.ended ? lanes(r) : []);
-  const cur = $derived(r.current ? r.stages[r.current] : null);
+  const cur = $derived(leadStage(r, s.lastSecs));
   const focus = $derived(selected ? r.stages[selected] : cur);
   const eta = $derived(runEta(r, s.lastSecs));
   // Null (indeterminate) only while a run is starting; idle with no run is an empty ring.
-  const overall = $derived(r.order.length ? (r.doneCount + (cur?.fraction ?? 0)) / r.order.length : r.run && !r.ended ? null : 0);
+  const overall = $derived(overallProgress(r, s.lastSecs));
   const gatesBad = $derived(r.gates.filter((g) => !g.ok && !g.warn_only).length);
   const gatesWarn = $derived(r.gates.filter((g) => !g.ok && g.warn_only).length);
   const devices = $derived(
     r.order.map((n) => r.stages[n]).filter((st) => st.backend).map((st) => ({ stage: st.name, engine: st.engine, ...deviceLabel(st.backend) })),
   );
-  const nowDevice = $derived(cur?.backend ? deviceLabel(cur.backend) : devices.length ? devices[devices.length - 1] : deviceLabel(null));
+  const nowDevice = $derived(cur ? deviceLabel(cur.backend ?? cur.lane) : devices.length ? devices[devices.length - 1] : deviceLabel(null));
   const lastFrameT = $derived.by(() => {
     let best: { seq: number; t: number | null } | null = null;
     for (const n of r.order) {
@@ -204,6 +204,7 @@
               {:else if r.ended}{r.doneCount} of {r.order.length} stages in {fmtSecs(r.secs)}
               {:else}{r.doneCount} of {r.order.length} stages done{/if}
             </p>
+            {#if cur}<p class="device"><span class="chip dev {nowDevice.kind}">{nowDevice.kind}</span>{nowDevice.name}{cur.engine ? ` · ${cur.engine}` : ''}</p>{/if}
           </div>
           <div class="kv">
             <div><small>Speed</small><b class="num">{cur?.fps ? `${cur.fps.toFixed(1)} fps` : '–'}</b></div>
@@ -293,6 +294,8 @@
   .now { display: grid; grid-template-columns: auto 1fr; gap: 14px 16px; align-items: center; }
   .now h2 { font-size: var(--fs-xl); }
   .now p { color: var(--c-muted); font-size: var(--fs-sm); margin-top: 2px; }
+  .now .device { display: flex; align-items: center; gap: 7px; margin-top: 7px; }
+  .now .device .chip { height: 20px; padding: 0 7px; font-size: var(--fs-xs); text-transform: uppercase; }
   .kv { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
   .kv div { background: var(--c-raised); border: 1px solid var(--c-line); border-radius: var(--r-md); padding: 8px 10px; }
   .kv small { display: block; color: var(--c-faint); font-size: var(--fs-xs); margin-bottom: 2px; }
@@ -334,4 +337,20 @@
   .seg.running { box-shadow: inset 0 0 0 1px var(--c); }
   .norun { min-height: 76px; display: flex; align-items: center; padding: 0 20px; color: var(--c-muted); font-size: var(--fs-sm); }
   .srcs { margin: 16px auto 0; width: min(440px, 100%); text-align: left; }
+  @media (max-width: 1099px) {
+    .run { height: auto; grid-template-rows: auto auto auto; }
+    .grid { grid-template-columns: minmax(0, 1fr); }
+    .left :global(.frame) { min-height: auto; }
+    .side { overflow: visible; }
+  }
+  @media (max-width: 600px) {
+    .run, .grid, .left, .side { gap: 10px; }
+    .card { padding: 12px; }
+    .now { grid-template-columns: auto minmax(0, 1fr); gap: 10px; }
+    .now h2 { font-size: var(--fs-lg); }
+    .kv { gap: 5px; }
+    .kv div { padding: 7px; min-width: 0; }
+    .kv b { font-size: var(--fs-md); }
+    .strip { max-width: 100%; }
+  }
 </style>

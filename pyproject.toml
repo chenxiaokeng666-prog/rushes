@@ -86,6 +86,7 @@ ignore = ["E501", "E731", "B905", "E702", "E701", "E741"]
 testpaths = ["tests"]
 markers = [
   "e2e: end-to-end pipeline run on the sample take (needs ffmpeg)",
+  "smoke: synthetic end-to-end smoke test (needs ffmpeg)",
   "slow: real models or long media; skipped when the model or extra is missing",
   "node: needs Node >= 22.19 and the pinned HyperFrames (rushes tools install hyperframes); skipped when missing",
 ]
