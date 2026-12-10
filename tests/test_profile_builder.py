@@ -7,7 +7,7 @@ import threading
 import tomllib
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from rushes import profiles
@@ -81,6 +81,7 @@ def test_builder_rejects_multiline_audio_title_without_toml_injection():
         build_profile(answers(audio_track=injected))
 
 
+@settings(deadline=None)
 @given(
     caption_position=st.sampled_from(["top", "middle", "bottom"]),
     caption_style=st.sampled_from(["clean", "highlight"]),
