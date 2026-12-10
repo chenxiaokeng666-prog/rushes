@@ -479,20 +479,61 @@ class Timings:
         return f"timings for {frames} frames: wall {wall:.2f}s = {fps:.1f} fps; " + ", ".join(parts) + cpu + note
 
 
-MATTE_FRAME_BUDGET = 384 * 2**20  # bytes of full-resolution RGB frames all of a matte's queues may hold together
+MATTE_FRAME_BUDGET = 384 * 2**20  # default bytes of frames all of a matte's queues may hold together
+MIN_FRAMES = 9  # the smallest pipeline: one frame in each queue, the decoder's and the post-processing's own
 
 
-def _ahead(W: int, H: int, fixed: int) -> int:
-    """Look-ahead of a matte's per-frame preparation: what `MATTE_FRAME_BUDGET` leaves for it once the other queues
-    (``fixed`` frames: decode, inference, lift, the post-processing's own) are counted; 2 at least, at most the
-    threads + 2 that keep the pool busy. At 4K a frame is 25 MB, so all queues hold at most 16 frames."""
-    frames = max(8, MATTE_FRAME_BUDGET // max(1, W * H * 3))
-    return max(2, min(threads() + 2, frames - fixed))
+def matte_budget() -> int:
+    """Bytes of frames a matte's queues may hold together: ``RUSHES_MATTE_BUDGET_MB``, else `MATTE_FRAME_BUDGET`."""
+    import os  # noqa: PLC0415
+
+    try:
+        mb = float(os.environ.get("RUSHES_MATTE_BUDGET_MB") or 0)
+    except ValueError:
+        mb = 0.0
+    return int(mb * 2**20) if mb > 0 else MATTE_FRAME_BUDGET
 
 
-DECODE_AHEAD = 2  # decoded frames waiting for preparation
-POST_AHEAD = 2  # frames (and their low-resolution maps) waiting for the tiled post-processing, plus one in it and the
-# previous one it keeps for the temporal filter
+@dataclass(frozen=True)
+class Plan:
+    """Queue depths of one matte, in frames: ``decode`` (decoded, waiting), ``ahead`` (being prepared), ``parallel``
+    (models running at once, each with one waiting), ``lift``, ``post`` (waiting for the tiled post-processing)."""
+
+    decode: int
+    ahead: int
+    parallel: int
+    lift: int
+    post: int
+
+    @property
+    def frames(self) -> int:
+        """Full-resolution frames alive at most: the queues, the one the decoder holds, the one being post-processed
+        and the previous one the temporal filter keeps."""
+        return self.decode + 1 + self.ahead + self.parallel + 1 + self.lift + self.post + 2
+
+
+def _plan(W: int, H: int, parallel: int, nthreads: int) -> Plan:
+    """Queue depths that keep every frame in flight within `matte_budget` (a 4K RGB frame is 25 MB: 16 of them at the
+    default): the smallest pipeline (`MIN_FRAMES`) first, then more models in parallel, two-deep queues, and the
+    preparation's look-ahead up to the threads + 2 that keep the pool busy. A size whose smallest pipeline does not
+    fit is refused."""
+    frame = max(1, W * H * 3)
+    budget = matte_budget()
+    cap = budget // frame
+    if cap < MIN_FRAMES:
+        raise EngineError(
+            "bad_input",
+            f"a {W}x{H} matte needs at least {MIN_FRAMES * frame / 2**20:.0f} MiB of frames in flight, more than "
+            f"the {budget / 2**20:.0f} MiB budget",
+            fix="set RUSHES_MATTE_BUDGET_MB higher (the machine needs that much memory free for the matte)",
+        )
+    d = {"decode": 1, "ahead": 1, "parallel": 1, "lift": 1, "post": 1}
+    spare = cap - MIN_FRAMES
+    for key, top in (("parallel", max(1, parallel)), ("decode", 2), ("lift", 2), ("post", 2), ("ahead", nthreads + 2)):
+        add = max(0, min(spare, top - d[key]))
+        d[key] += add
+        spare -= add
+    return Plan(**d)
 
 
 def threads() -> int:
@@ -609,7 +650,13 @@ def _geometry(req: MatteReq, ctx: EngineCtx, work_width: int) -> tuple[int, int,
 
 
 def _finish(
-    req: MatteReq, ctx: EngineCtx, work_width: int, lows: Callable[[object, Timings], Iterable[tuple]], t: Timings, t0: float
+    req: MatteReq,
+    ctx: EngineCtx,
+    work_width: int,
+    lows: Callable[[object, Timings], Iterable[tuple]],
+    t: Timings,
+    t0: float,
+    post_ahead: int = 2,
 ) -> MatteRes:
     """Lift, smooth, feather and encode the low-resolution alphas ``lows(pool, t)`` yields as ``(alpha_u16, frame RGB,
     luma_lo)`` per frame, in order."""
@@ -631,7 +678,7 @@ def _finish(
             return y, pre
 
         def frames() -> Iterator[np.ndarray]:
-            for y, pre in omap(pool, prepared, lows(pool, t), POST_AHEAD):
+            for y, pre in omap(pool, prepared, lows(pool, t), post_ahead):
                 yield post.push(None, y, prepared=pre)  # type: ignore[arg-type]
 
         def written() -> Iterator[np.ndarray]:
@@ -694,14 +741,12 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
     W, H, lo, *_ = _geometry(req, ctx, work_width)
     model = _model(infer)
     size = in_size(W, H) if in_size else None
-    lift_ahead = 2
-    # one frame budget for every queue (`MATTE_FRAME_BUDGET`): decode, inference (``parallel`` + 1), lift, post
-    ahead = _ahead(W, H, DECODE_AHEAD + model.parallel + 1 + lift_ahead + POST_AHEAD + 2)
+    plan = _plan(W, H, model.parallel, threads())  # every queue within one byte budget (`matte_budget`)
 
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
         task = _luma_task(lo, size, t, model.pre)
-        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), DECODE_AHEAD)
-        pres = omap(pool, task, decoded, ahead)
+        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), plan.decode)
+        pres = omap(pool, task, decoded, plan.ahead)
 
         def one(item: tuple) -> tuple:
             y, g, x = item
@@ -712,12 +757,12 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
         fed = _timed(pres, t, "starved")  # time the model waits for its next input (0 when infer is the wall)
 
         def ran() -> Iterator[tuple]:
-            if model.parallel <= 1:
+            if plan.parallel <= 1:
                 for item in fed:
                     yield one(item)
                 return
-            with ThreadPoolExecutor(model.parallel, thread_name_prefix="rushes-matte-infer") as ipool:
-                yield from omap(ipool, one, fed, model.parallel + 1)
+            with ThreadPoolExecutor(plan.parallel, thread_name_prefix="rushes-matte-infer") as ipool:
+                yield from omap(ipool, one, fed, plan.parallel + 1)
 
         lift = _lift(model, lo)
 
@@ -726,9 +771,9 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
                 a = lift(item[0])
             return a, item[1], item[2]
 
-        return omap(pool, lifted, ran(), lift_ahead)
+        return omap(pool, lifted, ran(), plan.lift)
 
-    return _finish(req, ctx, work_width, lows, t, t0)
+    return _finish(req, ctx, work_width, lows, t, t0, plan.post)
 
 
 # ------------------------------------------------------------------------------------------------- remote split
@@ -775,6 +820,56 @@ def read_rgb(path: Path) -> Iterator[np.ndarray]:
 
 MAX_LOW_FRAMES = 100_000  # frames one protocol-2 request may carry (about 55 min at 30 fps; pieces are seconds long)
 MAX_LO_ASPECT = 8  # the low-resolution alpha's height may be at most this many times its width
+MAX_LO_PIXELS = 2048 * 4096  # and at most this many pixels (16 MiB a frame as uint16; hr-matting's 9:16 is 7.5 M)
+
+
+@dataclass(frozen=True)
+class LowBytes:
+    """Bytes one frame takes in each queue of the worker's half (BiRefNet-shaped: an S x S RGB proxy frame, the model's
+    float32 3 x S x S input, its S x S float32 output, the alpha as float and uint16)."""
+
+    rgb: int
+    pre: int
+    lift: int
+    out: int
+
+    @property
+    def frame(self) -> int:
+        """One frame's working set through every stage."""
+        return self.rgb + self.pre + self.lift + self.out
+
+
+def _low_bytes(side: int, lo_px: int) -> LowBytes:
+    sq = side * side
+    return LowBytes(rgb=3 * sq, pre=12 * sq, lift=4 * sq + 6 * lo_px, out=2 * lo_px)
+
+
+def _low_plan(b: LowBytes, nthreads: int) -> tuple[int, int, int, int]:
+    """(decode, ahead, lift, out) queue depths of the worker's half within `matte_budget`, counted in bytes (frames
+    of different stages differ in size): one each first, then the model's look-ahead and the lift's up to the
+    threads + 2 that keep the pool busy. Refused when even that does not fit."""
+    budget = matte_budget()
+    fixed = b.rgb + b.pre + b.lift + b.out  # the decoder's frame, the one in the model, the lift's, the writer's
+
+    def used(d: int, a: int, li: int, o: int) -> int:
+        return fixed + d * b.rgb + a * b.pre + li * b.lift + o * b.out
+
+    q = [1, 1, 1, 1]
+    if used(*q) > budget:
+        raise EngineError(
+            "bad_input",
+            f"this protocol-2 matte needs at least {used(*q) / 2**20:.0f} MiB of frames in flight, more than the "
+            f"{budget / 2**20:.0f} MiB budget",
+            fix="set RUSHES_MATTE_BUDGET_MB higher on the worker",
+        )
+    grown = True
+    while grown:
+        grown = False
+        for i, top in ((1, nthreads + 2), (2, nthreads + 2), (0, 2), (3, 2)):
+            if q[i] < top and used(*[v + (k == i) for k, v in enumerate(q)]) <= budget:
+                q[i] += 1
+                grown = True
+    return q[0], q[1], q[2], q[3]
 
 
 def _check_low(req: MatteLowReq, in_size: tuple[int, int] | None) -> tuple[int, int]:
@@ -787,6 +882,8 @@ def _check_low(req: MatteLowReq, in_size: tuple[int, int] | None) -> tuple[int, 
     max_w = in_size[0] if in_size else 4096
     if not (2 <= w <= max_w and 2 <= h <= MAX_LO_ASPECT * w):
         raise EngineError("bad_input", f"bad low-resolution size {w}x{h} (at most {max_w} wide)")
+    if w * h > MAX_LO_PIXELS:
+        raise EngineError("bad_input", f"low-resolution size {w}x{h} has more than {MAX_LO_PIXELS} pixels")
     fps = float(req.fps)
     if not (math.isfinite(fps) and 1.0 <= fps <= 1000.0):
         raise EngineError("bad_input", f"bad frame rate {req.fps!r}")
@@ -810,7 +907,11 @@ def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_siz
     t = Timings()
     model = _model(infer)
     lo = _check_low(req, in_size)
-    ahead = threads() + 2
+    side = in_size[0] if in_size else 0
+    if not side:
+        vs = video_stream(probe(req.proxy))
+        side = max(int(vs["width"]), int(vs["height"])) if vs else 2
+    n_dec, n_pre, n_lift, n_out = _low_plan(_low_bytes(side, lo[0] * lo[1]), threads())  # queues counted in bytes
     lift = _lift(model, lo)
     out = ctx.scratch / "alpha-lo.mkv"
     with ThreadPoolExecutor(threads(), thread_name_prefix="rushes-matte") as pool:
@@ -833,7 +934,7 @@ def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_siz
                     raise EngineError("bad_input", f"proxy has more than {MAX_LOW_FRAMES} frames")
                 yield x
 
-        pres = omap(pool, pre, prefetch(_timed(frames(), t, "decode"), 4), ahead)
+        pres = omap(pool, pre, prefetch(_timed(frames(), t, "decode"), n_dec), n_pre)
 
         def ran() -> Iterator[object]:
             for x in pres:
@@ -842,7 +943,7 @@ def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_siz
                 t.add("infer", time.perf_counter() - s)
                 yield y
 
-        gen = prefetch(omap(pool, lifted, ran(), ahead), ahead)
+        gen = prefetch(omap(pool, lifted, ran(), n_lift), n_out)
         try:
             n = write_alpha(out, gen, lo, req.fps, raw=True)
         finally:
@@ -868,7 +969,7 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
     t = Timings()
     W, H, lo, *_ = _geometry(req, ctx, work_width)
     size = in_size(W, H)
-    ahead = _ahead(W, H, DECODE_AHEAD + POST_AHEAD + 2)  # the proxy pass and the lift pass each within the budget
+    plan = _plan(W, H, 1, threads())  # the proxy pass and the lift pass each within the byte budget
     proxy = ctx.scratch / f"proxy-{req.f0}-{req.f1}.mkv"
 
     def prepped(rgb: np.ndarray) -> np.ndarray:
@@ -879,8 +980,8 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
 
     s = time.perf_counter()
     with ThreadPoolExecutor(threads(), thread_name_prefix="rushes-matte") as pool:
-        frames = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), DECODE_AHEAD)
-        gen = omap(pool, prepped, frames, ahead)
+        frames = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), plan.decode)
+        gen = omap(pool, prepped, frames, plan.ahead)
         try:
             n, _ = write_rgb(proxy, gen, req.fps)
         finally:
@@ -900,13 +1001,13 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
 
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
         task = _luma_task(lo, None, t)
-        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), DECODE_AHEAD)
-        pres = omap(pool, task, decoded, ahead)
+        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), plan.decode)
+        pres = omap(pool, task, decoded, plan.ahead)
         alphas = read_alpha(Path(res.alpha), raw=True)
         for (y, g, _), a in zip(pres, alphas):
             yield a, y, g
 
-    return _finish(req, ctx, work_width, lows, t, t0)
+    return _finish(req, ctx, work_width, lows, t, t0, plan.post)
 
 
 # ------------------------------------------------------------------------------------------------- fake

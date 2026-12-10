@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from rushes.artifacts import read_artifact, write_artifact
 from rushes.engines.matte import MATTE, MatteReq, fake_engine, read_alpha, write_alpha
@@ -967,3 +969,79 @@ def test_the_worker_half_refuses_requests_outside_the_models_geometry(tmp_path, 
     with pytest.raises(EngineError) as e:
         low()
     assert e.value.kind == "bad_input" and "frames" in e.value.message
+
+
+@settings(deadline=None, max_examples=200)
+@given(st.integers(16, 16384), st.integers(16, 16384), st.integers(1, 4), st.integers(1, 16))
+def test_matte_plan_fits_its_byte_budget_or_refuses(W, H, parallel, nthreads):
+    """Every queue of a matte together holds at most `matte_budget()` bytes of full-resolution frames, at any size: the
+    queues shrink to one frame each before a size that cannot fit the smallest pipeline is refused (no floor of frames
+    regardless of their size, which held about 1.3 GB at 8K)."""
+    from rushes.engines import matte as mt
+
+    frame = W * H * 3
+    try:
+        plan = mt._plan(W, H, parallel, nthreads)
+    except EngineError as e:
+        assert e.kind == "bad_input" and "RUSHES_MATTE_BUDGET_MB" in (e.fix or "")
+        assert mt.MIN_FRAMES * frame > mt.matte_budget()
+        return
+    assert plan.frames * frame <= mt.matte_budget()
+    assert min(plan.decode, plan.ahead, plan.parallel, plan.lift, plan.post) >= 1 and plan.parallel <= parallel
+    assert plan.ahead <= nthreads + 2
+
+
+def test_matte_plan_at_4k_8k_and_with_a_bigger_budget(monkeypatch):
+    from rushes.engines import matte as mt
+
+    monkeypatch.delenv("RUSHES_MATTE_BUDGET_MB", raising=False)
+    p4 = mt._plan(3840, 2160, 3, 8)
+    assert p4.frames <= 16 and p4.parallel == 3
+    with pytest.raises(EngineError) as e:
+        mt._plan(7680, 4320, 3, 8)  # 95 MiB a frame: 8 frames do not fit 384 MiB
+    assert e.value.kind == "bad_input" and "7680x4320" in e.value.message
+    monkeypatch.setenv("RUSHES_MATTE_BUDGET_MB", "1024")
+    p8 = mt._plan(7680, 4320, 3, 8)
+    assert p8.frames * 7680 * 4320 * 3 <= 1024 * 2**20
+
+
+def test_worker_alpha_geometry_has_a_pixel_limit(tmp_path):
+    """Protocol 2: the low-resolution alpha a client may ask for is capped in pixels (`MAX_LO_PIXELS`), so one frame
+    of it is at most 16 MiB as uint16; an hr-matting request of 2048 x 16384 is refused."""
+    from rushes.engines import matte as mt
+
+    req = mt.MatteLowReq(proxy=tmp_path / "none.mkv", width=2048, height=16384, fps=30.0)
+    with pytest.raises(EngineError) as e:
+        mt._check_low(req, None)
+    assert e.value.kind == "bad_input" and "pixels" in e.value.message
+    assert mt.MAX_LO_PIXELS * 2 <= 16 * 2**20
+
+
+@ffmpeg_only
+def test_worker_half_memory_at_the_largest_accepted_geometry(tmp_path, monkeypatch):
+    """At the largest geometry a worker accepts (hr-matting's 2048 x 2048 input, a 2048 x 4096 alpha) its queues are
+    sized in bytes: the traced peak stays within the byte budget plus one frame's working set."""
+    import tracemalloc
+
+    from rushes.engines import EngineCtx
+    from rushes.engines import matte as mt
+
+    monkeypatch.setenv("RUSHES_MATTE_THREADS", "8")
+    monkeypatch.delenv("RUSHES_MATTE_BUDGET_MB", raising=False)
+    S, lo = 2048, (2048, 4096)
+    assert lo[0] * lo[1] <= mt.MAX_LO_PIXELS
+    proxy = tmp_path / "p.mkv"
+    mt.write_rgb(proxy, [np.full((S, S, 3), i * 20, np.uint8) for i in range(10)], 30.0)
+    model = mt.Model(
+        run=lambda x: x[0].mean(axis=0),
+        pre=lambda x: np.ascontiguousarray(x.transpose(2, 0, 1)[None], np.float32) / np.float32(255),
+    )
+    tracemalloc.start()
+    try:
+        res = mt.run_matte_low(mt.MatteLowReq(proxy, lo[0], lo[1], 30.0), EngineCtx("cpu", tmp_path, {}, lambda s: None),
+                               model, in_size=(S, S))  # fmt: skip
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert res.frames == 10
+    assert peak <= mt.matte_budget() + mt._low_bytes(S, lo[0] * lo[1]).frame, peak / 2**20
