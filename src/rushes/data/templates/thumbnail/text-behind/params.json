@@ -3,7 +3,7 @@
   "kind": "thumbnail",
   "concept": "reaction-stat",
   "licence": "Apache-2.0",
-  "description": "A close-up reaction face on the left with one huge transcript-backed number or statistic on the right.",
+  "description": "One huge transcript-backed number on the left, a close-up presenter on the right, and supporting screen context.",
   "params": {
     "headline": {
       "type": "string",
@@ -18,22 +18,22 @@
   },
   "layout": {
     "face": {
-      "cx": 0.28,
+      "cx": 0.76,
       "cy": 0.57,
       "h": 0.54
     },
     "text": {
-      "x": 0.53,
+      "x": 0.04,
       "y": 0.08,
-      "w": 0.42,
+      "w": 0.48,
       "h": 0.68,
       "max_size": 0.27,
       "lines": 2,
-      "align": "right",
+      "align": "left",
       "valign": "center"
     },
     "panel": {
-      "side": "right",
+      "side": "left",
       "from": 0.38,
       "to": 0.7
     },

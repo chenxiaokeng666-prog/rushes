@@ -81,7 +81,7 @@
           },
           "concept": {
             "enum": [
-              "brand-face",
+              "screen-grid",
               "screen-callout",
               "reaction-stat"
             ]
@@ -117,7 +117,15 @@
               "object",
               "null"
             ],
-            "description": "Auditable picker components: eye-contact method/score, expression energy, pause, sharpness, exposure and motion clarity."
+            "description": "Auditable picker components: eye-contact method/score, MAR, jaw, smile, brow/furrow, closed-mouth fallback, pause, sharpness, exposure and motion clarity."
+          },
+          "attempts": {
+            "type": "array",
+            "description": "Bounded hands-off frame/context/copy/grade searches for this slot, with gates and failures for each try."
+          },
+          "warning": {
+            "type": "string",
+            "description": "Present only when every hands-off attempt failed and the best-scoring fallback was shipped."
           },
           "layout_signature": {
             "type": "object",

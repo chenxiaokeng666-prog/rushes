@@ -1331,7 +1331,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         "llm": (
             B,
             "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose "
-            "title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise).",
+            "title variants, a description lead, tags and at least eight complementary thumbnail-copy candidates "
+            "(all validated by code; rules otherwise).",
             {},
         ),
         "title": (S, "Fixed title (overrides generated titles). {topic} and {take} are substituted.", {}),
@@ -1361,13 +1362,14 @@ SPEC: dict[str, dict[str, tuple]] = {
         "templates": (
             L,
             "Thumbnail templates, one per candidate in turn (<kind>/<style>). The professional built-ins are "
-            "thumbnail/split (face + brand background), thumbnail/screen-callout (chrome-free 2-3x UI crop), and "
-            "thumbnail/text-behind (reaction + transcript number).",
+            "thumbnail/split (face over a dimmed screen card/grid), thumbnail/screen-callout (chrome-free 2-3x UI "
+            "crop), and thumbnail/text-behind (reaction + transcript-backed number over screen context).",
             {"items": {"type": S}, "minItems": 1},
         ),
         "attempts": (
             I,
-            "Maximum frame/crop/copy combinations tried for each candidate before keeping its best failed option.",
+            "Maximum frame/crop/copy/grade combinations tried for each candidate. If none passes every gate, the "
+            "best failed option is kept with a warning in thumbnails.json and the run log.",
             {"minimum": 1, "maximum": 24},
         ),
         "context_zoom": (
@@ -1377,7 +1379,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "skin_finish": (
             F,
-            "Very faint thumbnail-only reuse of the deterministic skin smoothing (0 = off; capped at 0.2, never generative).",
+            "Subtle thumbnail-only frequency-separated skin finish with local Lab tone evening (0 = off; capped at "
+            "0.2, pores retained, beard/eyes/brows/lips protected, never generative).",
             {"minimum": 0, "maximum": 0.2},
         ),
         "min_phash_distance": (
@@ -1387,7 +1390,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "face_range": (
             L,
-            "Hard gate: presenter face height as a share of thumbnail height, [min, max] (professional default starts at 40%).",
+            "Hard gate: presenter face height as a share of thumbnail height, [min, max] (professional default "
+            "[0.40, 0.68]); the full face must also remain inside the frame with margin.",
             {"items": {"type": F, "minimum": 0, "maximum": 1}, "minItems": 2, "maxItems": 2},
         ),
         "min_contrast": (

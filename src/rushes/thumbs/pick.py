@@ -5,25 +5,27 @@ time** (the analysis track is in take time; the rush's ``offset`` is added back)
 
 With a face track (the ``analyze`` stage):
 
-1. **Eye contact, as a hard gate.** Iris position inside both eye outlines is used when Face Landmarker provides it.
+1. **Eye contact, as a normal hard gate.** Iris position inside both eye outlines is used when Face Landmarker provides it.
    Otherwise head yaw/pitch is combined with bilateral eye-region symmetry; pose-only is the last deterministic
    fallback. A camera beside the screen may give the take a small constant yaw, so pose combines absolute frontalness
-   with distance from the take's usual lens pose. A frame that fails eye contact is never returned.
+   with distance from the take's usual lens pose. Only the explicitly recorded closed-mouth last resort may relax it.
 2. **Candidates spread over the take:** the take is cut into ``CANDIDATES`` time bins and each bin keeps its best
    sample (look, face size, and a bonus when the moment is a pause between words or just after a sentence end, from
    ``words``, where the mouth is at rest); a candidate within ``GAP_SNAP_S`` of a word gap moves into it.
-3. **Eyes open and an energetic expression, relative to the take.** ``measure(t, rgb)`` returns EAR, MAR, iris gaze,
-   eye symmetry, smile, cheek raise and surprise/open-mouth energy. The take's medians make this speaker's normal
-   expression the baseline. A blink is rejected. A wide mouth during speech is rejected, but an open mouth in a real
-   transcript pause is treated as animation; smile and raised cheeks are strongly preferred. Raised brows alone do
-   not count as energy.
-   decoded frame. EAR is the smaller eye aspect ratio of the two eyes (the six-point formula on MediaPipe Face
+3. **Eyes open, mouth closed and brow relaxed, relative to the take.** ``measure(t, rgb)`` returns EAR, MAR, iris
+   gaze, eye symmetry, smile, cheek raise, jaw opening, and brow geometry/blendshapes. A blink, MAR over the closed-mouth
+   limit, ``jawOpen`` over 0.25, or a brow furrow is rejected. Brow furrow combines ``browDown`` with inner-brow
+   distance and brow height against the take's neutral baseline. Closed-mouth smiles rank first, then a confident
+   closed-mouth neutral with eye contact. Pauses are searched densely because that is where closed mouths occur; an
+   open mouth is never rewarded merely because its timestamp falls in a transcript gap. On each decoded frame, EAR
+   is the smaller eye aspect ratio of the two eyes (the six-point formula on MediaPipe Face
    Landmarker points 33/160/158/133/153/144 and 362/385/387/263/373/380), MAR the inner-lip gap over the mouth width
    (points 13-14 over 78-308), smile the landmarker's mouthSmile blendshapes. The take's median and MAD of EAR and MAR
    come from a sparse sample of ``SAMPLE`` face frames plus the candidates. A candidate with EAR under ``EAR_REJECT``
    x median is rejected (a blink or a squint), the rest are weighted by ``clip(EAR / median, 0, 1)``; MAR above
-   median + three robust spreads is rejected unless it falls in a transcript pause. Each candidate first moves to
-   the best of ``NUDGE_S`` offsets by this weight.
+   the fixed closed-mouth limit is rejected. Each candidate first moves to the best of ``NUDGE_S`` offsets by this
+   weight. If every flattering expression fails, the last resort relaxes brow, blink and eye-contact gates across the
+   take's time bins and pauses, but still requires the best **closed-mouth** frame; a mid-syllable frame is never returned.
 4. Ranked by eye-contact squared x expression-energy squared x pause x sharpness x exposure x motion clarity. The
    first pass keeps expressions apart by a normalised landmark/blendshape embedding as well as ``MIN_GAP_S``; only
    when the take has no three distinct expressions does it fill from the remaining flattering frames. Each pick is
@@ -56,7 +58,11 @@ SCORE_W = 320  # sharpness is measured at this width
 MEASURE_W = 960  # frames are decoded this wide for the landmarker
 EAR_REJECT = 0.75
 MOUTH_SPREAD_FLOOR = 0.005  # landmark noise must not make a nearly constant mouth's MAD hypersensitive
+MAR_OPEN = 0.12  # inner-lip gap / mouth width: above this is visibly mid-syllable, even in a transcript pause
+JAW_OPEN_MAX = 0.25
+BROW_FURROW_MAX = 0.35
 NUDGE_S = (-0.4, -0.2, 0.0, 0.2, 0.4)  # each candidate also tries these offsets (mouths change within a word)
+PAUSE_DENSE_S = (-0.24, -0.12, 0.0, 0.12, 0.24)
 PAUSE_BONUS = 1.25
 GAP_MIN_S = 0.12  # a pause between words at least this long counts
 SENTENCE_TAIL_S = 0.6  # this long after a sentence-ending word counts as a pause
@@ -147,16 +153,25 @@ def expression(points: np.ndarray, blend: dict[str, float] | None = None) -> dic
             offsets.append(float(np.linalg.norm(ic - centre)) / half)
         if len(offsets) == 2:
             gaze = float(np.mean(offsets))
-    smile = surprise = cheek = jaw_open = brow_raise = None
+    mouth_mid = (points[13] + points[14]) / 2
+    corner_mid = (points[61] + points[291]) / 2
+    smile = float(np.clip(((mouth_mid[1] - corner_mid[1]) / max(width, 1e-6) - 0.01) / 0.08, 0.0, 1.0))
+    smile_method = "geometry"
+    surprise = cheek = jaw_open = brow_raise = brow_down = None
     if blend:
-        smile = (blend.get("mouthSmileLeft", 0.0) + blend.get("mouthSmileRight", 0.0)) / 2
+        if "mouthSmileLeft" in blend or "mouthSmileRight" in blend:
+            smile = (blend.get("mouthSmileLeft", 0.0) + blend.get("mouthSmileRight", 0.0)) / 2
+            smile_method = "blendshape"
         cheek = (blend.get("cheekSquintLeft", 0.0) + blend.get("cheekSquintRight", 0.0)) / 2
         eye_wide = (blend.get("eyeWideLeft", 0.0) + blend.get("eyeWideRight", 0.0)) / 2
         jaw_open = blend.get("jawOpen", 0.0)
         brow_raise = blend.get("browInnerUp", 0.0)
+        brow_down = (blend.get("browDownLeft", 0.0) + blend.get("browDownRight", 0.0)) / 2
         surprise = (eye_wide + jaw_open) / 2  # raised brows alone are not an expressive thumbnail
     centre = (points[33] + points[263]) / 2
     scale = max(1e-6, float(np.linalg.norm(points[33] - points[263])))
+    brow_distance = float(np.linalg.norm(points[107] - points[336])) / scale
+    brow_height = float(((points[133, 1] - points[107, 1]) + (points[362, 1] - points[336, 1])) / (2 * scale))
     idx = (10, 33, 133, 159, 145, 263, 362, 386, 374, 61, 291, 78, 308, 13, 14, 152)
     embedding = ((points[list(idx)] - centre) / scale).reshape(-1).astype(float).tolist()
     embedding += [float(smile or 0.0), float(cheek or 0.0), float(surprise or 0.0)]
@@ -166,9 +181,13 @@ def expression(points: np.ndarray, blend: dict[str, float] | None = None) -> dic
         "gaze": gaze,
         "eye_symmetry": symmetry,
         "smile": smile,
+        "smile_method": smile_method,
         "cheek": cheek,
         "jaw_open": jaw_open,
         "brow_raise": brow_raise,
+        "brow_down": brow_down,
+        "brow_distance": brow_distance,
+        "brow_height": brow_height,
         "surprise": surprise,
         "embedding": embedding,
     }
@@ -265,6 +284,15 @@ def _stats(v: list[float]) -> tuple[float, float] | None:
     return med, max(1e-6, 1.4826 * float(np.median(np.abs(a - med))))
 
 
+def _neutral_stats(v: list[float]) -> tuple[float, float] | None:
+    """Upper-middle geometry is the relaxed baseline: furrowing only makes these two brow measures smaller."""
+    stats = _stats(v)
+    if stats is None:
+        return None
+    a = np.asarray(v, float)
+    return float(np.percentile(a, 65)), max(stats[1], 0.008)
+
+
 # ------------------------------------------------------------------------------------------------- pauses
 def pause_at(t: float, words: list[dict] | None) -> bool:
     """True when take time ``t`` falls in a pause between words or just after a sentence end."""
@@ -294,6 +322,19 @@ def snap_to_pause(t: float, words: list[dict] | None) -> float:
             if abs(mid - t) <= GAP_SNAP_S and (best is None or abs(mid - t) < abs(best - t)):
                 best = mid
     return round(best, 3) if best is not None else t
+
+
+def pause_candidates(words: list[dict] | None, t0: float, t1: float) -> list[float]:
+    """Dense take-time samples around real word gaps and sentence tails, clipped to the analyzed face span."""
+    if not words:
+        return []
+    centres = []
+    for a, b in zip(words, words[1:]):
+        g0, g1 = float(a["t1"]), float(b["t0"])
+        if g1 - g0 >= GAP_MIN_S:
+            centres.append((g0 + g1) / 2)
+    centres += [float(w["t1"]) + min(0.18, SENTENCE_TAIL_S / 2) for w in words if str(w.get("w", "")).endswith((".", "?", "!"))]
+    return sorted({round(c + d, 3) for c in centres for d in PAUSE_DENSE_S if t0 <= c + d <= t1})
 
 
 # ------------------------------------------------------------------------------------------------- picking
@@ -371,40 +412,104 @@ def eye_contact(m: dict | None, pose: float) -> dict:
     }
 
 
-def expression_score(m: dict | None, ear: tuple | None, mar: tuple | None, *, between_words: bool = False) -> dict:
-    """Expression gate and strong energy score; neutral is valid but deliberately loses to animation."""
+def _brow_state(m: dict, brow: dict[str, tuple[float, float] | None] | None) -> dict:
+    """Auditable furrow estimate from blendshapes and deviations below the take's neutral brow geometry."""
+    down = m.get("brow_down")
+    inner_up = m.get("brow_raise")
+    blend_furrow = max(0.0, float(down or 0.0) - 0.35 * float(inner_up or 0.0))
+    terms = [blend_furrow]
+    for key in ("brow_distance", "brow_height"):
+        stats = (brow or {}).get(key)
+        value = m.get(key)
+        if stats is None or value is None:
+            continue
+        baseline, spread = stats
+        z = (baseline - float(value)) / max(spread, 0.008)
+        terms.append(float(np.clip((z - 1.5) / 2.0, 0.0, 1.0)))
+    furrow = max(terms)
+    return {
+        "pass": bool(furrow <= BROW_FURROW_MAX),
+        "furrow": round(furrow, 4),
+        "down": None if down is None else round(float(down), 4),
+        "inner_up": None if inner_up is None else round(float(inner_up), 4),
+        "inner_distance": None if m.get("brow_distance") is None else round(float(m["brow_distance"]), 4),
+        "height": None if m.get("brow_height") is None else round(float(m["brow_height"]), 4),
+    }
+
+
+def expression_score(
+    m: dict | None,
+    ear: tuple | None,
+    mar: tuple | None,
+    brow: dict[str, tuple[float, float] | None] | None = None,
+    *,
+    between_words: bool = False,
+    closed_mouth_fallback: bool = False,
+) -> dict:
+    """Hard expression gate. Smiles win; the last resort may relax every gate except an open mouth."""
     if not m:
-        return {"pass": True, "score": 0.72, "energy": 0.0, "eyes": None, "mouth_rel": None}
+        return {
+            "pass": True,
+            "score": 0.72,
+            "energy": 0.0,
+            "eyes": None,
+            "mar": None,
+            "mouth_rel": None,
+            "mouth_open": None,
+            "smile": None,
+            "brow": None,
+        }
     eyes = 1.0
     if ear and m.get("ear") is not None:
         r = m["ear"] / ear[0] if ear[0] > 1e-9 else 1.0
-        if r < EAR_REJECT:
-            return {"pass": False, "score": 0.0, "energy": 0.0, "eyes": round(float(r), 4), "mouth_rel": None}
-        eyes = float(np.clip(r, 0.0, 1.0))
+        if r < EAR_REJECT and not closed_mouth_fallback:
+            return {
+                "pass": False,
+                "score": 0.0,
+                "energy": 0.0,
+                "eyes": round(float(r), 4),
+                "mar": m.get("mar"),
+                "mouth_rel": None,
+                "mouth_open": False,
+                "smile": m.get("smile"),
+                "brow": _brow_state(m, brow),
+                "reason": "blink",
+            }
+        eyes = float(np.clip(r, 0.12 if closed_mouth_fallback else 0.0, 1.0))
     mouth_rel = None
-    mouth_energy = 0.0
     if mar and m.get("mar") is not None:
         spread = max(mar[1], MOUTH_SPREAD_FLOOR, 0.05 * mar[0])
         rel = (m["mar"] - mar[0]) / spread  # 0 = this speaker's usual mouth, negative = more closed
         mouth_rel = float(rel)
-        if rel > 3.0 and not between_words:
-            return {"pass": False, "score": 0.0, "energy": 0.0, "eyes": round(eyes, 4), "mouth_rel": round(rel, 4)}
-        if between_words:
-            mouth_energy = float(np.clip((rel - 0.2) / 2.3, 0.0, 1.0))
-    energy = max(
+    mar_value = m.get("mar")
+    jaw = m.get("jaw_open")
+    mouth_open = bool((mar_value is not None and float(mar_value) > MAR_OPEN) or (jaw is not None and float(jaw) > JAW_OPEN_MAX))
+    brow_state = _brow_state(m, brow)
+    smile = max(
         float(np.clip(m.get("smile") or 0.0, 0.0, 1.0)),
-        float(np.clip(m.get("cheek") or 0.0, 0.0, 1.0)),
-        float(np.clip(m.get("surprise") or 0.0, 0.0, 1.0)),
-        mouth_energy,
+        0.75 * float(np.clip(m.get("cheek") or 0.0, 0.0, 1.0)),
     )
-    score = eyes * (0.72 + 1.28 * energy)
-    return {
-        "pass": True,
-        "score": float(score),
+    energy = smile
+    common = {
         "energy": round(energy, 4),
         "eyes": round(eyes, 4),
+        "mar": None if mar_value is None else round(float(mar_value), 4),
         "mouth_rel": None if mouth_rel is None else round(mouth_rel, 4),
+        "mouth_open": mouth_open,
+        "jaw_open": None if jaw is None else round(float(jaw), 4),
+        "smile": None if m.get("smile") is None else round(float(m["smile"]), 4),
+        "smile_method": m.get("smile_method"),
+        "brow": brow_state,
+        "pause": bool(between_words),
     }
+    if mouth_open:
+        return {"pass": False, "score": 0.0, **common, "reason": "open_mouth"}
+    if not brow_state["pass"] and not closed_mouth_fallback:
+        return {"pass": False, "score": 0.0, **common, "reason": "brow_furrow"}
+    score = eyes * (0.72 + 1.28 * energy)
+    if closed_mouth_fallback and not brow_state["pass"]:
+        score *= 0.55
+    return {"pass": True, "score": float(score), **common, "expression": "smile" if smile >= 0.25 else "neutral"}
 
 
 def expression_weight(m: dict | None, ear: tuple | None, mar: tuple | None, *, between_words: bool = False) -> float:
@@ -480,14 +585,34 @@ def _pick_faces(faces: list[dict], rush: Path, n: int, off: float, words: list[d
     t0, t1 = float(faces[0]["t"]), float(faces[-1]["t"])
     span = max(1e-6, t1 - t0)
     bins: dict[int, tuple[float, float, dict]] = {}
+    fallback_bins: dict[int, tuple[float, float, dict]] = {}
     for lk, s in zip(looks, faces):
-        if lk < MIN_LOOK:
-            continue
         b = min(CANDIDATES - 1, int((float(s["t"]) - t0) / span * CANDIDATES))
         pre = (lk + min(float(s["box"][3]), 0.6)) * (PAUSE_BONUS if pause_at(float(s["t"]), words) else 1.0)
+        if b not in fallback_bins or pre > fallback_bins[b][0]:
+            fallback_bins[b] = (pre, lk, s)
+        if lk < MIN_LOOK:
+            continue
         if b not in bins or pre > bins[b][0]:
             bins[b] = (pre, lk, s)
     cand = [(lk, snap_to_pause(float(s["t"]), words)) for _, lk, s in bins.values()]
+    fallback_cand = [(lk, snap_to_pause(float(s["t"]), words)) for _, lk, s in fallback_bins.values()]
+    for t in pause_candidates(words, t0, t1):
+        j = min(range(len(faces)), key=lambda i: abs(float(faces[i]["t"]) - t))
+        fallback_cand.append((looks[j], t))
+        if looks[j] >= MIN_LOOK:
+            cand.append((looks[j], t))
+    # The same pause can be reached from a bin snap and from the dense search. Keep the strongest pose for that time.
+    by_time: dict[float, float] = {}
+    for lk, t in cand:
+        key = round(t, 3)
+        by_time[key] = max(by_time.get(key, 0.0), lk)
+    cand = [(lk, t) for t, lk in sorted(by_time.items())]
+    fallback_by_time: dict[float, float] = {}
+    for lk, t in fallback_cand:
+        key = round(t, 3)
+        fallback_by_time[key] = max(fallback_by_time.get(key, 0.0), lk)
+    fallback_cand = [(lk, t) for t, lk in sorted(fallback_by_time.items())]
     frames: dict[float, np.ndarray] = {}
 
     def frame(t: float) -> np.ndarray | None:
@@ -509,24 +634,29 @@ def _pick_faces(faces: list[dict], rush: Path, n: int, off: float, words: list[d
         return measured[key]
 
     ear = mar = None
+    brow: dict[str, tuple[float, float] | None] | None = None
     if meas:
         idx = np.linspace(0, len(faces) - 1, min(SAMPLE, len(faces))).round().astype(int)
         sample = [float(faces[i]["t"]) for i in sorted(set(idx))] + [t for _, t in cand]
         ms = [m_at(t) for t in sample]
         ear = _stats([m["ear"] for m in ms if m and m.get("ear") is not None])
         mar = _stats([m["mar"] for m in ms if m and m.get("mar") is not None])
+        brow = {
+            key: _neutral_stats([m[key] for m in ms if m and m.get(key) is not None]) for key in ("brow_distance", "brow_height")
+        }
 
-    def scored(t: float, lk: float) -> tuple[float, dict, dict | None]:
+    def scored(t: float, lk: float, *, closed_mouth_fallback: bool = False) -> tuple[float, dict, dict | None]:
         m = m_at(t)
         contact = eye_contact(m, lk)
         pause = pause_at(t, words)
-        expr = expression_score(m, ear, mar, between_words=pause)
+        expr = expression_score(m, ear, mar, brow, between_words=pause, closed_mouth_fallback=closed_mouth_fallback)
         rgb = frame(t)
-        if rgb is None or not contact["pass"] or not expr["pass"]:
+        if rgb is None or (not contact["pass"] and not closed_mouth_fallback) or not expr["pass"]:
             return 0.0, {}, m
         q = quality(rgb)
         pause_weight = PAUSE_BONUS if pause else 1.0
-        total = contact["score"] ** 2 * expr["score"] ** 2 * pause_weight * max(0.01, q["q"])
+        contact_score = max(0.12, contact["score"]) if closed_mouth_fallback else contact["score"]
+        total = contact_score**2 * expr["score"] ** 2 * pause_weight * max(0.01, q["q"])
         record = {
             "t": round(t + off, 3),
             "total": round(float(total), 4),
@@ -536,6 +666,8 @@ def _pick_faces(faces: list[dict], rush: Path, n: int, off: float, words: list[d
             "pause": pause,
             **{k: round(float(q[k]), 4) for k in ("sharpness", "exposure", "motion_clarity")},
         }
+        if closed_mouth_fallback:
+            record["expression"]["fallback_closed_mouth"] = True
         return float(total), record, m
 
     if meas and ear:
@@ -552,6 +684,16 @@ def _pick_faces(faces: list[dict], rush: Path, n: int, off: float, words: list[d
             continue
         ranked.append((total, t, measured_at, record, lk))
     ranked.sort(key=lambda x: -x[0])
+    if meas and len(ranked) < n:
+        already = {round(t, 3) for _, t, _, _, _ in ranked}
+        fallback = []
+        for lk, t in fallback_cand:
+            if round(t, 3) in already:
+                continue
+            total, record, measured_at = scored(t, lk, closed_mouth_fallback=True)
+            if total > 0:
+                fallback.append((total, t, measured_at, record, lk))
+        ranked += sorted(fallback, key=lambda x: -x[0])
     # First keep both time and expression apart. A second pass fills from the remaining flattering frames when the
     # speaker simply did not make enough different expressions; absence of landmarks never costs a candidate.
     picks: list[tuple[float, dict, float]] = []
@@ -575,8 +717,9 @@ def _pick_faces(faces: list[dict], rush: Path, n: int, off: float, words: list[d
         refined = []
         for t, record, lk in picks:
             opts = [t + k * dt for k in range(-REFINE, REFINE + 1)]
-            best = max(opts, key=lambda u: (scored(u, lk)[0], -abs(u - t)))
-            total, better, _m = scored(best, lk)
+            closed_fallback = bool(record.get("expression", {}).get("fallback_closed_mouth"))
+            best = max(opts, key=lambda u: (scored(u, lk, closed_mouth_fallback=closed_fallback)[0], -abs(u - t)))
+            total, better, _m = scored(best, lk, closed_mouth_fallback=closed_fallback)
             refined.append((best, better, lk) if total > 0 else (t, record, lk))
         picks = refined
     return [record for _t, record, _lk in picks]

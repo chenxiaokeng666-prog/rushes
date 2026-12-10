@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageFilter
 from scipy import ndimage as ndi
 
 from .. import screen as _screen
@@ -48,16 +48,17 @@ def _contains(box: list[int], crop: list[int]) -> bool:
     return _screen.contains(box, crop)
 
 
-def grade_screen(img: Image.Image) -> tuple[Image.Image, dict[str, Any]]:
+def grade_screen(img: Image.Image, variant: int = 0) -> tuple[Image.Image, dict[str, Any]]:
     """A restrained deterministic lift/stretch that makes a cropped UI read at feed size without changing its content."""
     a = np.asarray(img.convert("RGB"), np.float32)
     before = a @ np.array([0.2126, 0.7152, 0.0722], np.float32)
     lo, hi = (float(v) for v in np.percentile(before, (10, 90)))
-    contrast = float(np.clip(78.0 / max(hi - lo, 1.0), 1.0, 1.28))
+    variant = max(0, min(2, int(variant)))
+    contrast = float(np.clip((78.0 + 10.0 * variant) / max(hi - lo, 1.0), 1.0, 1.28 + 0.16 * variant))
     mid = float(np.median(before))
     lifted = np.clip((a - mid) * contrast + mid, 0, 255)
     mean = float((lifted @ np.array([0.2126, 0.7152, 0.0722], np.float32)).mean())
-    gain = float(np.clip(112.0 / max(mean, 1.0), 1.0, 1.22))
+    gain = float(np.clip((112.0 + 4.0 * variant) / max(mean, 1.0), 1.0, 1.22 + 0.06 * variant))
     lifted = np.clip(lifted * gain, 0, 255)
     after = lifted @ np.array([0.2126, 0.7152, 0.0722], np.float32)
     alo, ahi = (float(v) for v in np.percentile(after, (10, 90)))
@@ -68,13 +69,21 @@ def grade_screen(img: Image.Image) -> tuple[Image.Image, dict[str, Any]]:
         "range_after": round(ahi - alo, 2),
         "contrast_gain": round(contrast, 3),
         "brightness_gain": round(gain, 3),
+        "variant": variant,
         "bright": bool(float(after.mean()) >= 92.0),
         "high_contrast": bool(ahi - alo >= 58.0),
     }
     return Image.fromarray(np.rint(lifted).astype(np.uint8), "RGB"), info
 
 
-def salient_crop(img: Image.Image, zoom: float = 2.4, aspect: float = 16 / 9) -> tuple[Image.Image, dict[str, Any]]:
+def salient_crop(
+    img: Image.Image,
+    zoom: float = 2.4,
+    aspect: float = 16 / 9,
+    *,
+    grade_variant: int = 0,
+    focus_max_x: float | None = None,
+) -> tuple[Image.Image, dict[str, Any]]:
     """Crop the most readable non-chrome UI region and return the crop plus deterministic evidence."""
     zoom = float(np.clip(zoom, 2.0, 3.0))
     boxes, ocr_engine = ocr_boxes(img)
@@ -125,15 +134,18 @@ def salient_crop(img: Image.Image, zoom: float = 2.4, aspect: float = 16 / 9) ->
             bx, by, bw, bh = word["box"]
             crop_boxes.append({**word, "box": [bx - x, by - y, bw, bh]})
     bad, reasons = chrome_present(crop, crop_boxes)
-    if crop_boxes:
-        focus_word = max(crop_boxes, key=lambda b: (b["box"][2] * b["box"][3], b["confidence"]))
+    focus_boxes = [b for b in crop_boxes if focus_max_x is None or (b["box"][0] + b["box"][2] / 2) / target_w <= focus_max_x]
+    if focus_boxes:
+        focus_word = max(focus_boxes, key=lambda b: (b["box"][2] * b["box"][3], b["confidence"]))
         bx, by, bw, bh = focus_word["box"]
         focus = [round((bx + bw / 2) / target_w, 4), round((by + bh / 2) / target_h, 4)]
     else:
-        sub = sal[y : y + target_h, x : x + target_w]
+        sub = sal[y : y + target_h, x : x + target_w].copy()
+        if focus_max_x is not None:
+            sub[:, max(1, round(focus_max_x * target_w)) :] = sub.min()
         fy, fx = np.unravel_index(int(np.argmax(ndi.gaussian_filter(sub, max(2, target_h / 36)))), sub.shape)
         focus = [round(fx / target_w, 4), round(fy / target_h, 4)]
-    crop, grade = grade_screen(crop)
+    crop, grade = grade_screen(crop, grade_variant)
     info = {
         "zoom": round(img.width / target_w, 3),
         "region": region,
@@ -148,3 +160,12 @@ def salient_crop(img: Image.Image, zoom: float = 2.4, aspect: float = 16 / 9) ->
         "grade": grade,
     }
     return crop, info
+
+
+def screen_backdrop(img: Image.Image, *, stat: bool = False) -> tuple[Image.Image, dict[str, Any]]:
+    """Keep a zoomed UI crop recognizable behind the presenter while making headline contrast predictable."""
+    radius = max(1.2, img.width / (150 if stat else 190))
+    dim = 0.48 if stat else 0.56
+    softened = img.convert("RGB").filter(ImageFilter.GaussianBlur(radius=radius))
+    softened = ImageEnhance.Brightness(softened).enhance(dim)
+    return softened, {"blur_px": round(radius, 2), "brightness": dim, "kind": "stat" if stat else "screen-grid"}
