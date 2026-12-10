@@ -12,21 +12,24 @@ Two chains, picked by `audio.chain`:
 
 **`voice`** (default): the measured voice finish chain in `rushes.audio.chain`, written in numpy/scipy. Every threshold is relative to the take, so a quiet take and a hot take are treated the same:
 
-1. Pre-gain to a -23 LUFS working level.
+1. Pre-gain to a -23 LUFS working level. Float input that peaks over full scale (a hot track recorded in float keeps its overs) is first scaled down to peak 1.0; this is a pre-scale, not a declip, so clipped tops are not rebuilt. Clipped input is listed under `warnings` in `work/audio.json`, which points to a raw microphone track (`ingest.audio_track`).
 2. High-pass at `audio.highpass` Hz (3rd-order Butterworth, 18 dB/octave).
 3. De-plosive (`audio.deplosive`): only the band under 150 Hz is turned down, and only when it bursts 6 dB over its own 95th percentile, by at most 10 dB. The voice's fundamental also lives in that band, which is why the band's own level is the reference.
 4. Denoise, planned from the pause-floor gate. The chain works out how far the room tone in the pauses must come down so that, after the gain to the target, it lands under `qa.max_pause_floor`. Denoise runs when that is needed, or when the room tone at the working level is above -62 dBFS. It uses DeepFilterNet when its `deep-filter` binary is installed, else ffmpeg `afftdn`, and takes 4-12 dB. The room tone is measured again afterwards, and the denoiser's latency is measured and removed so the voice stays on its words.
 5. Downward expander (`audio.expander`): 2:1 below a threshold 12 dB over the measured room tone, kept between the take's loudness -30 and -18 dB so that quiet speech on a noisy take is never expanded. At most -8 dB. It opens 6 ms early, holds 50 ms and closes over about 60 ms, so pauses get quieter without a gate's chop.
 6. Static EQ (`audio.eq`, flat by default): peaking bells `[Hz, Q, gain dB]`.
-7. De-esser (`audio.deesser`): a split band found from the take's own most sibilant frames (their spectral centroid, about ±0.43 octave). It acts when the band exceeds loud speech minus 6 dB, at 3:1 and at most -8 dB.
+7. De-esser (`audio.deesser`, on by default): a split band found from the take's own most sibilant frames (their spectral centroid, about ±0.43 octave, inside 4-12 kHz). Only that band is turned down; the rest of the spectrum passes untouched. It acts where the band exceeds loud speech minus 6 dB, or comes within 4.5 dB of the broadband level at that moment (the band dominating the voice: an "s", however quiet the take). Ratio 3:1, at most -8 dB.
 8. Leveler (`audio.compress`): a slow RMS 2:1 at the working level (20 ms attack, 300 ms release, soft knee).
-9. Peak catcher: a look-ahead limiter set so that peaks end 14 dB over the loudness that is left. Never more than the ceiling allows.
-10. Linear gain to `audio.target_lufs` (no dynamic loudness normalisation, so nothing pumps).
-11. Music bed (`audio.music`, kept stereo; a mono file goes on both channels): looped to length, sitting `music_duck_db - duck_db` under the voice. It ducks another `duck_db` while the voice speaks, using the words as the speech mask. Pauses between words shorter than `duck_hold` (1.2 s, measured between the words, not the padded speech mask) are held ducked, so the bed does not swell in every breath; it rises only in real gaps. Then the `duck_attack` and `duck_release` ballistics.
-12. SFX bus: each event is measured on its own (max momentary loudness) and placed a set distance under the voice's 95th-percentile momentary loudness.
-13. Master: a stereo bus, with the mono voice and SFX centred at -3 dB per channel (the same pan law ffmpeg uses, so loudness is unchanged) and the beds as they are. Then a linear gain solved with the limiter in the loop, so it lands within 0.05 LU of the target, then a linked 4x-oversampled look-ahead true-peak limiter at `audio.true_peak` - 0.1 dB as a safety that should rarely act.
+9. Tone match (`audio.tone_match`, on by default): leveling and peak catching lift consonants against vowels, which can make the voice brighter than its source. When the processed voice's energy above 5 kHz, relative to the whole band, is more than 0.5 dB over the source's, a high shelf at 4 kHz takes the excess back (at most 4 dB). It never boosts. The chain has no presence or treble boost anywhere unless `audio.eq` adds one.
+10. Peak catcher: a look-ahead limiter set so that peaks end 16 dB over the loudness that is left, or less where the true-peak ceiling needs it (at -14 LUFS and -1.5 dBTP, about 14.9 dB). Its gain reduction is reported (`gr_max_db`, `gr_p99_db`); on the NASA interview excerpt it takes at most 2.4 dB.
+11. Linear gain to `audio.target_lufs` (no dynamic loudness normalisation, so nothing pumps).
+12. Music bed (`audio.music`, kept stereo; a mono file goes on both channels): looped to length, sitting `music_duck_db - duck_db` under the voice. It ducks another `duck_db` while the voice speaks, using the words as the speech mask. Pauses between words shorter than `duck_hold` (1.2 s, measured between the words, not the padded speech mask) are held ducked, so the bed does not swell in every breath; it rises only in real gaps. Then the `duck_attack` and `duck_release` ballistics.
+13. SFX bus: each event is measured on its own (max momentary loudness) and placed a set distance under the voice's 95th-percentile momentary loudness.
+14. Master: a stereo bus, with the mono voice and SFX centred at -3 dB per channel (the same pan law ffmpeg uses, so loudness is unchanged) and the beds as they are. Then a linear gain solved with the limiter in the loop, so it lands within 0.05 LU of the target, then a linked 4x-oversampled look-ahead true-peak limiter at `audio.true_peak` - 0.1 dB as a safety that should rarely act.
 
 Loudness is measured with ITU-R BS.1770-4 in numpy and checked against pyloudnorm in the tests.
+
+No step may produce a sample that is not a number. Every step's output is checked. A few stray NaN or Inf samples (at most 1 in 1000) are set to 0, logged, and listed under `stages.nonfinite`; more than that stops the stage with a plain message that names the step. Before any gate, the stage also checks every bus it wrote (`voice_bus`, `fx_bus`, `mix`). In v0.3 a de-esser NaN on a hot OBS mic track (loud speech, then digital silence) turned the whole mix into full-scale noise. The cause was the running mean square going slightly negative after loud audio; it is now clamped at 0.
 
 **`simple`**: the v0.1 chain, unchanged except for timing. Its afftdn and trim-limiter latencies are now taken back, so the audio stays on the picture. It runs high-pass, denoise (only when the room tone needs it), the optional ffmpeg de-esser (`audio.deess`), a gentle 2:1 leveller, an optional music bed with sidechain ducking, two-pass loudness normalisation, measurement, and one linear trim if the loudness is still off. Its output is then centred in stereo (-3 dB per channel, loudness kept) and measured there, so its levels are per channel like qa's. Its music bed is the v0.1 sidechain duck: mono, no hold. The stereo bed and the duck hold (PF8) need `audio.chain = "voice"`.
 
@@ -43,9 +46,11 @@ With the voice chain, `audio` gates the finished mix (and `qa` gates the deliver
 | `pause_floor` | Room tone in the pauses (10th percentile of 50 ms frames at least 120 ms from any word) is at or below the limit. | `qa.max_pause_floor` |
 | `no_clipping` | No sample reaches full scale. | |
 
+`qa` also has `harshness` (both chains): the delivered voice may be at most `qa.max_harshness` (1 dB) brighter than its source. Brightness is the speech frames' energy above 5 kHz relative to the whole band (`audiolab.hf_ratio`), measured on the delivered audio after any intro and on `work/voice_edit.wav`. `out/qa.json` `info.harshness` holds both numbers and the delta.
+
 `qa` also checks `audio_offset` for both chains. It cross-correlates the delivered audio against the spliced source voice (`work/voice_edit.wav`), which is in sync with the picture by construction, and allows half a frame. It is skipped when an intro or outro is joined.
 
-A failing gate stops the run with the measured values. Gate names listed in `qa.warn_only` only warn.
+A failing gate stops the run with a plain-language cause and a concrete fix (`rushes.gatehelp`), then the gate names and the measured values. For example, a NaN crest reads: "The voice track is clipped or corrupted (crest factor not a number)", with the fix "Try ingest.audio_track = 1 ('Mic raw (edit)'), or turn the de-esser off with audio.deesser = false". The other track it suggests comes from the track choice in `work/ingest.json`. The cause and the fix go to the JSON envelope, state.json and the `error` event. Gate names listed in `qa.warn_only` only warn.
 
 `pause_floor` is in `qa.warn_only` by default until real takes show how often the gate is reachable. When denoise and the expander cannot reach it, `work/audio.json` carries `pause_floor: "unreachable (needs X dB, chain max Y dB: ...)"` with a fix: record in a quieter room or closer to the mic, install deep-filter, or raise `qa.max_pause_floor`. A value that could not be measured is recorded as `not measured` and fails its gate: a pause floor without words, or a missing limiter share in `qa`.
 
@@ -99,6 +104,7 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 | `audio.expander` | `true` | voice chain: downward expander for quieter pauses. |
 | `audio.eq` | `[]` | voice chain: static EQ bells `[Hz, Q, gain dB]`; flat by default. |
 | `audio.deesser` | `true` | voice chain: split-band de-esser on the take's own sibilance band. |
+| `audio.tone_match` | `true` | voice chain: a high shelf takes back any brightness the chain added (never boosts). |
 | `audio.duck_db` | `12.0` | voice chain: how far the music dips while the voice speaks. |
 | `audio.duck_attack` | `0.05` | voice chain: ducking attack (s). |
 | `audio.duck_release` | `0.5` | voice chain: ducking release (s). |
@@ -111,6 +117,7 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 | `qa.min_crest` | `9.0` | voice chain: minimum voice crest (dB). |
 | `qa.max_limiter_share` | `0.05` | voice chain: most time the master limiter may be in gain reduction. |
 | `qa.max_pause_floor` | `-55.0` | voice chain: loudest allowed room tone in the pauses (dBFS). |
+| `qa.max_harshness` | `1.0` | Delivered voice at most this many dB brighter than its source (energy above 5 kHz). |
 
 ## Inputs and outputs
 
