@@ -189,7 +189,7 @@ def whisper_cpp(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
 _HUB_NOISE = re.compile(r"HF_TOKEN|unauthenticated requests", re.IGNORECASE)
 _hub_lock = threading.Lock()
 _hub_depth = 0  # open `_quiet_hub` contexts (threads may load models at once)
-_hub_handle: Callable[[logging.Logger, logging.LogRecord], None] | None = None  # logging.Logger.handle before them
+_ORIG_HANDLE: Callable[[logging.Logger, logging.LogRecord], None] = logging.Logger.handle  # saved once, never cleared
 
 
 def _hub_noise(record: logging.LogRecord) -> bool:
@@ -201,8 +201,7 @@ def _hub_noise(record: logging.LogRecord) -> bool:
 def _quiet_handle(self: logging.Logger, record: logging.LogRecord) -> None:
     if _hub_noise(record):
         return
-    assert _hub_handle is not None
-    _hub_handle(self, record)
+    _ORIG_HANDLE(self, record)
 
 
 @contextlib.contextmanager
@@ -214,10 +213,9 @@ def _quiet_hub() -> Iterator[None]:
     The hub makes its module loggers and its own handler lazily, inside the load, so per-logger or per-handler filters
     set on entry miss some; instead every record of a ``huggingface_hub*`` logger that names the token is dropped
     where ``logging.Logger.handle`` starts, before any filter or handler sees it, for as long as a context is open."""
-    global _hub_depth, _hub_handle
+    global _hub_depth
     with _hub_lock:
         if _hub_depth == 0:
-            _hub_handle = logging.Logger.handle
             logging.Logger.handle = _quiet_handle  # type: ignore[method-assign]
         _hub_depth += 1
     try:
@@ -228,8 +226,7 @@ def _quiet_hub() -> Iterator[None]:
         with _hub_lock:
             _hub_depth -= 1
             if _hub_depth == 0:
-                logging.Logger.handle = _hub_handle  # type: ignore[method-assign]
-                _hub_handle = None
+                logging.Logger.handle = _ORIG_HANDLE  # type: ignore[method-assign]
 
 
 def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:

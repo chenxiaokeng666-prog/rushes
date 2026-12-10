@@ -127,3 +127,19 @@ def test_hub_token_warning_is_dropped_from_handlers_and_loggers_made_during_the_
     assert "HF_TOKEN" not in buf.getvalue() + out.err + out.out
     assert "a real hub warning" in buf.getvalue()
     assert logging.Logger.handle is handle_before  # restored
+
+
+def test_a_late_dispatch_after_the_quiet_context_closes_still_logs(caplog):
+    """A thread already inside the patched ``Logger.handle`` when the last context closes must not raise."""
+    import logging
+
+    from rushes.stages import transcribe
+
+    with transcribe._quiet_hub():
+        pass
+    log = logging.getLogger("rushes.test.late")
+    rec = log.makeRecord(log.name, logging.WARNING, __file__, 1, "still shown", None, None)
+    with caplog.at_level(logging.WARNING, logger=log.name):
+        transcribe._quiet_handle(log, rec)
+    assert "still shown" in caplog.text
+    assert logging.Logger.handle is transcribe._ORIG_HANDLE
