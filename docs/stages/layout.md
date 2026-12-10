@@ -57,7 +57,8 @@ All of it is `rushes.layout.solve`: pure, deterministic, no model.
    `min_screen_s`. It maximises the face units' `value x seconds`, minus a large cost per second of screen over
    `max_screen_s`, minus `spread x (gap / target_gap_s)^2` for each gap between two beats (beats spread evenly over
    the video) and `2 x (beat / max_s)^2` for each beat (beats stay short). Every reachable face total is kept and the
-   pick is in order: the least screen over `max_screen_s`, then a share inside `share +/- share_band`, then the best
+   pick is in order (the first also inside every step of the programme, so no cue or spacing gain trades against
+   it): the least screen over `max_screen_s`, then a share inside `share +/- share_band`, then the best
    value with a small pull towards `share`. So the result leaves the band only when no whole-sentence plan fits it
    (or one would need a longer screen stretch), however strong the cues elsewhere. Face time is exact up to 4000
    frames (about 2 min); on longer videos it is counted in buckets of a few frames, the pick is checked on its exact

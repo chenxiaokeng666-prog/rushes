@@ -397,27 +397,56 @@ def legal_overruns(units, fps: float, c: dict, total: int) -> list[int]:
     return out
 
 
-@settings(max_examples=150, deadline=None)
+CUED = ["a word goes there now.", "I think this matters a lot.", "click here to see 42 of them.", "honestly you will love it."]
+
+
+@settings(max_examples=200, deadline=None)
 @given(
-    durs=st.lists(st.floats(min_value=0.5, max_value=9.0), min_size=3, max_size=11),
+    sents=st.lists(st.tuples(st.sampled_from(CUED), st.floats(min_value=0.5, max_value=9.0)), min_size=3, max_size=11),
     blocked=st.lists(st.integers(min_value=0, max_value=10), max_size=4),
     max_screen=st.sampled_from([3.0, 4.0, 6.0, 10.0]),
     min_s=st.sampled_from([3.0, 6.0, 9.0]),
+    spread=st.sampled_from([0.0, 1.0, 10.0, 100.0]),
+    hook_s=st.sampled_from([0.0, 10.0]),
 )
-def test_least_screen_over_max_is_exact(durs, blocked, max_screen, min_s):
-    """The first rank: no legal plan has less screen over max_screen_s than the result (long forced stretches too)."""
-    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
-    t = [0.0]
-    for d in durs:
-        t.append(t[-1] + d)
-    block = [(t[k] + 0.05, t[k + 1] - 0.05, "x") for k in sorted(set(blocked)) if k < len(durs)]
-    cfg = {**TUTORIAL, "max_screen_s": max_screen, "min_screen_s": 2.0, "hook_s": 0.0, "min_s": min_s, "max_s": 10.0}
+def test_least_screen_over_max_is_exact(sents, blocked, max_screen, min_s, spread, hook_s):
+    """The first rank: no legal plan has less screen over max_screen_s than the result, whatever the cues and the
+    spread weight pull towards (long forced stretches too)."""
+    words, sentences, pieces, runtime = take(sents)
+    block = [(sentences[k]["t0"] + 0.05, sentences[k]["t1"] - 0.05, "x") for k in sorted(set(blocked)) if k < len(sents)]
+    cfg = {**TUTORIAL, "max_screen_s": max_screen, "min_screen_s": 2.0, "hook_s": hook_s, "min_s": min_s, "max_s": 10.0}
+    cfg["spread"] = spread
     res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=block)
     c = L.config(cfg)
     total = round(runtime * FPS)
     got = sum(max(0.0, (s["f1"] - s["f0"]) / FPS - max_screen) for s in res.timeline if s["layout"] == "screen")
-    best = min(legal_overruns(res.units, FPS, c, total))
-    assert round(got * FPS) <= best + 1, (round(got * FPS), best)
+    plans = legal_overruns(res.units, FPS, c, total)
+    if plans:
+        assert round(got * FPS) <= min(plans), (round(got * FPS), min(plans))
+
+
+def test_an_hour_solves_in_seconds():
+    """60 min, 1200 sentences: under 10 s of CPU and 200 MiB."""
+    import random
+    import time
+    import tracemalloc
+
+    rnd = random.Random(5)
+    words, sentences, pieces, runtime = take([(rnd.choice(CUED), rnd.uniform(1.0, 4.6)) for _ in range(1200)])
+    assert runtime > 3500
+    cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "target_gap_s": 20.0, "max_screen_s": 40.0}
+    t = time.process_time()
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    cpu = time.process_time() - t
+    tracemalloc.start()  # a second run for the memory (tracing slows numpy down several times)
+    try:
+        L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert res.appearances
+    assert cpu < 10.0, cpu
+    assert peak < 200 * 2**20, peak / 2**20
 
 
 def test_hook_pinned_after_a_long_lead_in():

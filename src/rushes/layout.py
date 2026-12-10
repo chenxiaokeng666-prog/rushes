@@ -20,12 +20,14 @@ profile sets its own (``share``, ``first_beat_s``).
    is the sum. The phrase lists are profile keys (``layout.opinion``, ``address``, ``demo``, ``cta``, ``visual``), so
    other languages bring their own. Units that start before ``first_beat_s`` are not allowed the face.
 3. **Solve** (``auto``). A dynamic programme over (unit boundary, face time so far) chooses alternating face / screen
-   segments that maximise ``sum over face units of value * seconds - sum over screen segments of (MU * seconds over
-   max_screen_s + spread * (seconds / target_gap_s) ** 2, the square only between two beats) - sum over face segments
-   of HOLD * (seconds / max_s) ** 2 - SWITCH * segments`` (the squares spread the beats out and keep each one short):
-   a face segment lasts ``min_s``..``max_s`` and holds no forbidden unit; a screen segment between two faces lasts at
-   least ``min_screen_s`` and holds no pinned unit. Every reachable face total is kept and the pick is lexicographic:
-   the least screen over ``max_screen_s``, then a share inside ``share +/- share_band`` (checked on the exact frames),
+   segments. First, in every state of the programme, the least screen over ``max_screen_s`` (frames); then the most
+   ``sum over face units of value * seconds - sum over screen segments of spread * (seconds / target_gap_s) ** 2
+   (only between two beats) - sum over face segments of HOLD * (seconds / max_s) ** 2 - SWITCH * segments`` (the
+   squares spread the beats out and keep each one short). A face segment lasts ``min_s``..``max_s`` and holds no
+   forbidden unit; a screen segment between two faces lasts at least ``min_screen_s`` and holds no pinned unit. A
+   screen stretch over ``max_screen_s`` with room for a beat inside it is never searched (splitting it there is legal
+   and leaves less over the limit), which keeps the search near linear. Every reachable face total is kept and the
+   pick is lexicographic: the least screen over ``max_screen_s``, then a share inside ``share +/- share_band`` (checked on the exact frames),
    then the objective less ``PULL`` per second off the target, then the smaller face total. So whenever a
    whole-sentence plan lands in the band without a longer screen stretch, the result does, however strong the cues
    elsewhere. Within a plan, ties go to fewer segments (``SWITCH``), then the earliest segment start. With
@@ -60,7 +62,6 @@ TRANSITIONS = ("morph", "crossfade")
 VETO_TOL = 0.0015
 MAX_ZOOM = 2.0  # the chest-up crop never zooms further into the camera than this
 FACE_Y = 0.42  # the face centre sits this far down the full-frame face crop (when the camera is taller than needed)
-MU = 50.0  # value lost per second of screen over max_screen_s: a stretch is broken wherever a face is allowed
 HOLD = 2.0  # value lost by a face segment of max_s, growing with its square: shorter appearances, more of them
 SWITCH = 1e-6  # value lost per segment: of two equal plans, the one with fewer switches
 PULL = 0.25  # value lost per second of face time off the target share, among the plans inside its band
@@ -425,66 +426,91 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
     pin = np.concatenate([[0], np.cumsum([u.pinned for u in units])])
     mn, mx = c["min_s"], c["max_s"]
     gap, over, tgap = c["min_screen_s"], c["max_screen_s"], max(1.0, c["target_gap_s"])
-    NEG = -1e18
+    NEG, DEAD = -1e18, np.int32(2**30)
+    cap = int(round(over * fps))  # frames of screen allowed in one stretch
     start = np.full(K, NEG)
     start[0] = 0.0
-    zero = np.zeros(K)
+    ostart = np.full(K, DEAD, np.int32)
+    ostart[0] = 0
+    idx = np.int16 if n < 2**15 else np.int32
     F = np.full((n + 1, K), NEG)  # best ending at boundary j with a face segment, by face buckets so far
     S = np.full((n + 1, K), NEG)  # ... with a screen segment
-    OF = np.zeros((n + 1, K))  # seconds of screen over max_screen_s on that best path
-    OS = np.zeros((n + 1, K))
-    Fi = np.zeros((n + 1, K), np.int32)
-    Si = np.zeros((n + 1, K), np.int32)
+    OF = np.full((n + 1, K), DEAD, np.int32)  # frames of screen over max_screen_s on that path (ranked first)
+    OS = np.full((n + 1, K), DEAD, np.int32)
+    Fi = np.zeros((n + 1, K), idx)
+    Si = np.zeros((n + 1, K), idx)
+    # a screen stretch over max_screen_s with room for a beat inside it (a run of allowed sentences of min_s..max_s,
+    # min_screen_s clear of both ends) is never best: splitting it there is legal and leaves less screen over the
+    # limit. So a long stretch ending at j starts after the last such room: thr[j] (the start of the room's
+    # beat, less min_screen_s); shorter stretches start anywhere.
+    e0 = np.searchsorted(B, B[:-1] + mn - 1e-9, side="left")  # the shortest beat from each boundary
+    e0c = np.minimum(e0, n)
+    room = (e0 <= n) & (B[e0c] - B[:-1] <= mx + 1e-9) & (bad[e0c] == bad[:-1])
+    a_s, b_s = B[:-1][room], B[e0c][room]
+    o = np.argsort(b_s, kind="stable")
+    a_s, b_s = np.maximum.accumulate(a_s[o]) if len(o) else a_s, b_s[o]
     for j in range(1, n + 1):
         # face [i, j): after a screen segment ending at i (or the start); its frames move the bucket on
-        best, arg, bo = np.full(K, NEG), np.zeros(K, np.int32), np.zeros(K)
+        best, arg, bo = np.full(K, NEG), np.zeros(K, idx), np.full(K, DEAD, np.int32)
         for i in range(j - 1, -1, -1):
             dur = B[j] - B[i]
             if dur > mx + 1e-9:
                 break
             if dur < mn - 1e-9 or bad[j] - bad[i]:
                 continue
-            prev, po = (start, zero) if i == 0 else (S[i], OS[i])
+            prev, po = (start, ostart) if i == 0 else (S[i], OS[i])
             sh = int(round((fr[j] - fr[i]) / g))
             if sh >= K:
                 continue
-            cand = np.full(K, NEG)
-            cand[sh:] = prev[: K - sh] + (gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH
-            co = np.zeros(K)
-            co[sh:] = po[: K - sh]
-            better = cand >= best  # ties: the earlier start (i runs backwards)
-            best, arg, bo = np.where(better, cand, best), np.where(better, i, arg), np.where(better, co, bo)
-        best[best < NEG / 2] = NEG
+            cand = prev[: K - sh] + ((gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH)
+            co = po[: K - sh]
+            bs, ao, bt = best[sh:], bo[sh:], arg[sh:]  # views: updated in place
+            better = (co < ao) | ((co == ao) & (cand >= bs))  # ties: the earlier start (i runs backwards)
+            bs[better], ao[better], bt[better] = cand[better], co[better], i
+        best[bo == DEAD] = NEG
         F[j], Fi[j], OF[j] = best, arg, bo
         # screen [i, j): after a face segment ending at i (or the start); short only at either end
-        i = np.arange(j)  # every start: the least screen over max_screen_s is exact
+        lo = int(np.searchsorted(B, B[j] - over - 1e-9, side="left"))  # from here on: not over max_screen_s
+        k = int(np.searchsorted(b_s, B[j] - gap - 1e-9, side="right"))
+        if k:
+            lo = min(lo, int(np.searchsorted(B, a_s[k - 1] - gap - 1e-9, side="left")))
+        else:
+            lo = 0
+        i = np.arange(lo, j)
+        if not len(i):
+            continue
         dur = B[j] - B[i]
         ok = (pin[j] - pin[i] == 0) & ((dur >= gap - 1e-9) | (i == 0) | (j == n))
         inner = (i > 0) & (j < n)
-        excess = np.maximum(0.0, dur - over)
-        cost = MU * excess + np.where(inner, c["spread"] * (dur / tgap) ** 2, 0.0) + SWITCH
-        prev = np.where((i == 0)[:, None], start[None, :], F[i])  # row: what precedes a screen segment starting at i
-        po = np.where((i == 0)[:, None], 0.0, OF[i])
-        cand = np.where(ok[:, None], prev - cost[:, None], NEG)
-        k = np.argmax(cand, axis=0)  # ties: the earliest start
+        excess = np.maximum(0, (fr[j] - fr[i]) - cap)
+        cost = np.where(inner, c["spread"] * (dur / tgap) ** 2, 0.0) + SWITCH
+        if lo:  # what precedes a screen segment starting at i: a face segment ending there
+            prev, po = F[lo:j], OF[lo:j]
+        else:  # ... or the start of the video
+            prev, po = np.vstack([start[None, :], F[1:j]]), np.vstack([ostart[None, :], OF[1:j]])
+        oc = np.where(ok[:, None] & (po < DEAD), po + excess[:, None].astype(np.int32), DEAD)
+        omin = oc.min(axis=0)
+        cand = np.where(oc == omin[None, :], prev - cost[:, None], NEG)
+        cand[:, omin >= DEAD] = NEG
+        r = np.argmax(cand, axis=0)  # the least over the limit, then the best value; ties: the earliest start
         cols = np.arange(K)
-        S[j], Si[j], OS[j] = cand[k, cols], i[k], po[k, cols] + excess[k]
-        S[j][S[j] < NEG / 2] = NEG
-    end = np.maximum(F[n], S[n])
-    live = end > NEG / 2
+        S[j], Si[j], OS[j] = cand[r, cols], i[r], np.minimum(omin, DEAD)
+        S[j][OS[j] >= DEAD] = NEG
+    endF = (OF[n] < OS[n]) | ((OF[n] == OS[n]) & (F[n] > S[n]))
+    end = np.where(endF, F[n], S[n])
+    o_end = np.where(endF, OF[n], OS[n])
+    live = o_end < DEAD
     if not live.any():
         return None
-    endF = F[n] > S[n]
-    o_end = np.where(endF, OF[n], OS[n])
     shares = np.arange(K) * g / total
     inband = np.abs(shares - c["share"]) <= c["share_band"] + 1e-9
-    score = end + MU * o_end - PULL * np.abs(shares - c["share"]) * total / fps
+    score = end - PULL * np.abs(shares - c["share"]) * total / fps
     dist = (np.abs(shares - c["share"]) - c["share_band"]) * total / g  # buckets off the band
     off = np.where(inband, 0, 1 + np.floor(np.maximum(0.0, dist)))
     # lexicographic: the least screen over max_screen_s (in frames), then the nearest the band (inside it: 0), then
     # the objective less the pull to the target, then the smaller face total
     ks = np.flatnonzero(live)
-    order = ks[np.lexsort((ks, -score[ks], off[ks], np.round(o_end[ks] * fps)))]
+    order = ks[np.lexsort((ks, -score[ks], off[ks], o_end[ks]))]
 
     def plan(kk: int) -> tuple[list[tuple[int, int, str]], int]:
         cur = "F" if endF[kk] else "S"
