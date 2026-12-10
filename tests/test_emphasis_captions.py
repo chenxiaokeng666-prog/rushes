@@ -84,6 +84,57 @@ def test_density_spacing_and_card_blockers_are_deterministic():
     assert any(c["t0"] == 48 for c in select_emphasis(candidates, runtime=120.0, blockers=blockers, allow_cards=True))
 
 
+def test_layout_face_beat_blocks_emphasis_when_emphasis_overlays_is_true():
+    from rushes.stages.captions import select_emphasis
+
+    candidate = {
+        "t0": 5.0,
+        "t1": 6.2,
+        "score": 100,
+        "text": "42 PERCENT",
+        "words": words("42 percent", start=5.0),
+    }
+    face_beat = {
+        "out0": 4.0,
+        "out1": 8.0,
+        "owner": "layout",
+        "kind": "face",
+        "layer": "base",
+    }
+
+    assert select_emphasis([candidate], runtime=10.0, blockers=[face_beat], allow_cards=True) == []
+
+
+def test_layout_face_mapping_replaces_main_track_with_camera_track():
+    import pytest
+
+    from rushes.stages.captions import layout_faces
+    from rushes.timeline import from_dicts
+
+    pieces = from_dicts(
+        [{"rush": "main", "src0": 0.0, "src1": 3.0, "out0": 0.0, "out1": 3.0, "f0": 0, "f1": 90}],
+        30.0,
+    )
+    main_box = [0.1, 0.7, 0.2, 0.2]
+    cam_box = [0.6, 0.1, 0.2, 0.2]
+    analysis = {
+        "rushes": {
+            "main": {"faces": [{"t": 1.0, "box": main_box}, {"t": 2.0, "box": main_box}]},
+            "cam": {"faces": [{"t": 1.0, "box": cam_box}, {"t": 2.0, "box": cam_box}]},
+        }
+    }
+    layout = {
+        "appearances": [{"out0": 0.5, "out1": 1.5}],
+        "crop": [0, 0, 100, 100],
+        "cam_size": [100, 100],
+    }
+
+    samples = layout_faces(analysis, pieces, layout)["samples"]
+    assert [sample["t"] for sample in samples] == [1.0, 2.0]
+    assert samples[0]["box"] == pytest.approx(cam_box)
+    assert samples[1]["box"] == pytest.approx(main_box)
+
+
 def test_exact_echo_validation_accepts_only_a_two_or_three_word_spoken_substring():
     from rushes.stages.captions import exact_emphasis_echo
 
@@ -200,7 +251,7 @@ def test_running_renderer_is_byte_identical_when_mode_is_explicit():
     assert a == b
 
 
-def test_stage_writes_sparse_cues_and_caption_overlay_metadata(tmp_path):
+def test_stage_writes_sparse_cues_and_blocks_layout_face_beat(tmp_path):
     from rushes.artifacts import read_artifact, write_artifact
     from rushes.pipeline import Ctx
     from rushes.profiles import load
@@ -212,7 +263,12 @@ def test_stage_writes_sparse_cues_and_caption_overlay_metadata(tmp_path):
     prof = load(
         "talking-head",
         hardware="cpu",
-        overrides=['captions.mode="emphasis"', "render.width=640", "render.height=360"],
+        overrides=[
+            'captions.mode="emphasis"',
+            "captions.emphasis_overlays=true",
+            "render.width=640",
+            "render.height=360",
+        ],
     )
     ctx = Ctx(take=take, outdir=out, profile=prof)
     ctx.stage = "captions"
@@ -238,6 +294,28 @@ def test_stage_writes_sparse_cues_and_caption_overlay_metadata(tmp_path):
             "warnings": [],
         },
     )
+    write_artifact(
+        ctx.w("layout.json"),
+        "layout",
+        {
+            "timeline": [
+                {"layout": "face", "f0": 0, "f1": 150, "out0": 0.0, "out1": 5.0},
+                {"layout": "screen", "f0": 150, "f1": 1800, "out0": 5.0, "out1": 60.0},
+            ],
+            "appearances": [
+                {
+                    "id": "layout:fixture",
+                    "key": ["face", 0],
+                    "f0": 0,
+                    "f1": 150,
+                    "out0": 0.0,
+                    "out1": 5.0,
+                    "src": 1.0,
+                    "reason": "fixture face beat",
+                }
+            ],
+        },
+    )
 
     captions(ctx)
     report = read_artifact(ctx.w("captions.json"), "captions")
@@ -247,7 +325,8 @@ def test_stage_writes_sparse_cues_and_caption_overlay_metadata(tmp_path):
     assert len(manifest["overlays"]) == 2
     assert all(o["layer"] == "caption" and o["clip"] is None for o in manifest["overlays"])
     assert load_overlays(ctx) == []  # libass draws these; render must not ask for a clip
-    assert "42" in ctx.w("captions.ass").read_text() and "BIGGEST" in ctx.w("captions.ass").read_text()
+    ass = ctx.w("captions.ass").read_text()
+    assert "42" not in ass and "BIGGEST" in ass and "THINK" in ass
 
 
 def test_emphasis_stage_places_cards_clear_of_floating_overlays(tmp_path):

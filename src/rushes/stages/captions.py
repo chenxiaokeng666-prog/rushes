@@ -235,6 +235,10 @@ def _blocks_emphasis(o: dict) -> bool:
     return owner in {"graphics", "broll"} or "card" in kind or "broll" in kind or o.get("layer") == "base"
 
 
+def _layout_overlay(o: dict) -> bool:
+    return str(o.get("owner", "")).lower() == "layout" and o.get("layer") == "base"
+
+
 def select_emphasis(
     candidates: list[dict],
     runtime: float,
@@ -245,7 +249,7 @@ def select_emphasis(
     allow_cards: bool = False,
 ) -> list[dict]:
     """Score-first deterministic sparse selection, then output order. Graphics cards and B-roll veto a time window
-    unless ``allow_cards`` is explicitly enabled."""
+    unless ``allow_cards`` is explicitly enabled. A full-frame layout face beat always vetoes the window."""
     rate = max(0.0, float(max_per_min))
     cap = max(1, int(max(0.0, float(runtime)) * rate / 60.0 + 1e-9)) if candidates and rate > 0 else 0
     if cap == 0:
@@ -258,8 +262,12 @@ def select_emphasis(
         c["t1"] = min(float(runtime), c["t0"] + 2.8, max(c["t0"] + 1.0, float(c["words"][-1][1]) + 0.35))
         if c["t1"] - c["t0"] < 1.0 - 1e-9 or any(abs(c["t0"] - x["t0"]) < min_gap_s for x in chosen):
             continue
-        if not allow_cards and any(
-            _blocks_emphasis(o) and float(o.get("out0", 0)) < c["t1"] and c["t0"] < float(o.get("out1", 0)) for o in blockers
+        if any(
+            _blocks_emphasis(o)
+            and (not allow_cards or _layout_overlay(o))
+            and float(o.get("out0", 0)) < c["t1"]
+            and c["t0"] < float(o.get("out1", 0))
+            for o in blockers
         ):
             continue
         chosen.append(c)
@@ -1186,6 +1194,22 @@ def beat_faces(analysis: dict | None, pieces: list, doc: dict | None) -> list[di
     return out
 
 
+def layout_faces(
+    analysis: dict | None,
+    pieces: list,
+    doc: dict | None,
+    *,
+    segs: list | None = None,
+    hidden: list[tuple[float, float]] | None = None,
+) -> dict:
+    """Visible output-time faces, replacing the hidden main-rush track with the camera track during layout beats."""
+    beats = face_beats(doc)
+    faces = faces_in_output(analysis, pieces, segs=segs, hidden=[*(hidden or []), *beats])
+    if beats:
+        faces["samples"] = sorted(faces["samples"] + beat_faces(analysis, pieces, doc), key=lambda x: x["t"])
+    return faces
+
+
 def faces_in_output(
     analysis: dict | None, pieces: list, role: str = "main", segs: list | None = None, hidden: list | None = None
 ) -> dict:
@@ -1316,7 +1340,10 @@ def _emphasis_captions(
     for c in candidates:
         c["w0"] = src_idx[int(c["i0"])] if int(c["i0"]) < len(src_idx) else None
         c["w1"] = src_idx[int(c["i1"])] if int(c["i1"]) < len(src_idx) else None
-    blockers = overlays_mod.load(ctx)
+    lay = load_layout(ctx)
+    blockers = overlays_mod.load(ctx) + [
+        {"owner": "layout", "kind": "face", "layer": "base", "out0": out0, "out1": out1} for out0, out1 in face_beats(lay)
+    ]
     cards = select_emphasis(
         candidates,
         runtime,
@@ -1344,7 +1371,7 @@ def _emphasis_captions(
     placed = (
         place_cues(
             cards,
-            faces_in_output(analysis, pieces, segs=segs, hidden=hidden),
+            layout_faces(analysis, pieces, lay, segs=segs, hidden=hidden),
             overlays_mod.floating(blockers),
             activity,
             box_cfg,
@@ -1531,13 +1558,10 @@ def captions(ctx: Ctx) -> None:
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
     lay = load_layout(ctx)
     bspans = load_spans(ctx)
-    hidden = broll_hidden(bspans, fps) + face_beats(lay)
     pinned = [(float(b["out0"]), float(b["out1"])) for b in bspans]  # the B-roll is the content: captions stay low
     segs = load_segments(ctx)  # the base picture's camera moves: faces sit where the moved frame shows them
     rewrap = lambda ci, m: [" ".join(x[2] for x in ln) for ln in split_lines(chunks[ci], m, C["lines"])]  # noqa: E731
-    faces = faces_in_output(analysis, pieces, segs=segs, hidden=hidden)
-    if lay and lay.get("appearances"):  # inside a face beat: the camera face, full frame
-        faces = {"samples": sorted(faces["samples"] + beat_faces(analysis, pieces, lay), key=lambda x: x["t"])}
+    faces = layout_faces(analysis, pieces, lay, segs=segs, hidden=broll_hidden(bspans, fps))
     placed = place_cues(cue_list, faces, ovs, activity, C, W, H, pinned=pinned, rewrap=rewrap) if auto else None
     subs = build_subs(chunks, cfg, W, H, placed, rules, runtime)
     subs.save(str(ctx.w("captions.ass")))
