@@ -558,7 +558,8 @@ def build(
             cap_src = "work/words_out.json"
             warnings.append(
                 "captions.json has no cue list (written by an older rushes): cues rebuilt from words_out.json with "
-                f"captions.max_chars={max_chars}, lines={lines}; ids anchor on snapped times; re-run captions for exact cues"
+                f"captions.max_chars={max_chars}, lines={lines} and today's caption reading rules (the older run may "
+                "have grouped and timed them differently); ids anchor on snapped times; re-run captions for exact cues"
             )
     if cues:
         check(cap_src, "captions", "captions")

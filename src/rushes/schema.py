@@ -457,6 +457,12 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_duration": (F, "Longest caption cue (s); longer cues split.", {"minimum": 1, "maximum": 30}),
         "min_gap_frames": (I, "Smallest gap between consecutive cues, in output frames.", {"minimum": 0, "maximum": 30}),
         "pause_split": (F, "A pause longer than this (s) ends a caption phrase.", {"minimum": 0.1, "maximum": 5}),
+        "max_late": (
+            F,
+            "Longest a cue may start after its first word (s); past it the previous cue gives way (ends early, flagged "
+            "short). qa gate caption_timing.",
+            {"minimum": 0, "maximum": 2},
+        ),
         "place": (
             S,
             "auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then "

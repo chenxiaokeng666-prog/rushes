@@ -179,6 +179,7 @@ min_duration = 0.83
 max_duration = 7.0
 min_gap_frames = 2
 pause_split = 0.5
+max_late = 0.25
 place = "auto"
 candidates = [0.82, 0.7, 0.16]
 busy = 0.06

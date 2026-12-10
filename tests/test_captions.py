@@ -59,8 +59,8 @@ def test_cue_records_carry_their_source_word_range():
     ow = output_words(words, pieces)
     idx = source_indices(words, pieces)
     assert idx == [0, 2, 3] and len(idx) == len(ow)
-    chunks = chunk_words(ow, 6, 1)
-    recs = cue_records(chunks, idx, 6, 1)
+    chunks = chunk_words(ow, 9, 1)  # "Hello big" fits a 9-char line; "world." does not join it
+    recs = cue_records(chunks, idx, 9, 1)
     assert [(r["w0"], r["w1"]) for r in recs] == [(0, 2), (3, 3)]  # word 1 was cut: the first cue skips it
     assert (
         recs[0]["text"] == "Hello big"

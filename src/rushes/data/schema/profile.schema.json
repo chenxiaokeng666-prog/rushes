@@ -931,6 +931,12 @@
      "minimum": 0.1,
      "maximum": 5
     },
+    "max_late": {
+     "type": "number",
+     "description": "Longest a cue may start after its first word (s); past it the previous cue gives way (ends early, flagged short). qa gate caption_timing.",
+     "minimum": 0,
+     "maximum": 2
+    },
     "place": {
      "type": "string",
      "description": "auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then candidates); off = every cue at position.",

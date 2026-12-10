@@ -34,14 +34,23 @@ The picture probe samples the main rush at 2 frames a second at 320 px wide, onl
   - a cue lasts at least `captions.min_duration` (0.83 s) and at most `captions.max_duration` (7 s); a longer chunk is
     split after punctuation or at its widest pause;
   - consecutive cues are at least `captions.min_gap_frames` (2) output frames apart; a gap under 0.5 s closes to exactly
-    that (chained cues), and cue times snap to the output frame grid;
+    that (chained cues). Cue times snap to the output frame grid, and the ASS event edges are written frame-exactly
+    (a whole centisecond 2-12 ms before the frame time), so libass shows exactly the planned blank frames at any rate
+    up to 60 fps (tested by rendering at 24, 29.97 and 60 fps);
   - reading speed is at most `captions.max_cps` (17 characters per second, spaces counted). A cue extends into the gap
     after it to meet its minimum and its reading speed; when the gap is too short it merges with the neighbour across
     the smaller pause, if the merged text still fits the line limit, the pause is under 1.2 s and no cut lies between
     them (a join between pieces is a hard edge, so trimming a cut never regroups captions);
+  - a cue never starts more than `captions.max_late` (0.25 s) after its first word. When a cue's minimum would push
+    the next one later than that, it gives way instead: it ends early and is flagged `short` if that takes it under
+    the minimum. So lateness never builds up over a run of short phrases or jump cuts;
+  - every cue ends by the edit's runtime (cues near the end move earlier, keeping their gaps), so none is lost past
+    the last frame;
   - when no rule can fit a cue, the speech itself is faster than the limit: the cue keeps its words and is flagged
-    `fast` in `captions.json` (`late` when a neighbour's minimum pushed its start). qa lists flagged cues and fails
-    unflagged violations (`caption_timing`).
+    `fast` in `captions.json` (`late` when it starts more than a frame after its first word). qa lists flagged cues and
+    fails unflagged violations (`caption_timing`).
+  - no row is longer than `max_chars` unless it is a single word (or a phrase of a few frames that has to merge to be
+    shown at all).
 - The `clean` style fades a cue in only at the start of a block of chained cues and out only at its end, so
   back-to-back cues cut cleanly instead of dipping.
 - A word is captioned only when at least half of it lies inside kept pieces (its times are clipped to the kept part), so captions follow the cut and a mostly-cut word never leaks in. A word that starts a sentence after a cut gets a capital letter.
@@ -80,6 +89,7 @@ Alternatives:
 | `captions.max_duration` | `7.0` | Longest cue (s). |
 | `captions.min_gap_frames` | `2` | Smallest gap between consecutive cues, in output frames. |
 | `captions.pause_split` | `0.5` | A pause longer than this (s) ends a caption phrase. |
+| `captions.max_late` | `0.25` | Longest a cue may start after its first word (s). |
 | `brand_values.*` | from the brand file | `font`, `font_dir`, `text_color`, `outline_color`, `accent_color` style the captions. |
 
 For vertical frames, a platform profile's `safe_bottom_px` moves the caption position up so it stays clear of the app's interface.
@@ -90,7 +100,7 @@ For vertical frames, a platform profile's `safe_bottom_px` moves the caption pos
 - `work/words_out.json`: `{schema, words: [[start, end, text]]}` in output time.
 - `work/captions.ass`: styled captions for burn-in.
 - `out/captions.srt`, `out/captions.vtt`: caption tracks.
-- `work/captions.json`: chunk count, lint notes, count of chunks ending on a function word, longest line, `cues` (output `t0`/`t1`, `text`, source words `w0`/`w1`, `flags`), `reading` (the rules used), `fast` and `late` counts, `placement` (mode, lifted and halo counts, warnings, each cue's baseline, style and box).
+- `work/captions.json`: chunk count, lint notes, count of chunks ending on a function word, longest line, `cues` (output `t0`/`t1`, `text`, the first word's output start `word_t0`, source words `w0`/`w1`, `flags`), `reading` (the rules used), `fast`, `late` and `short` counts, `placement` (mode, lifted and halo counts, warnings, each cue's baseline, style and box).
 
 ## GPU and hardware
 

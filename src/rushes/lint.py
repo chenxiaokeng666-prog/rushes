@@ -80,23 +80,43 @@ def captions(
     return errs
 
 
-def caption_timing(cues: list[dict], min_s: float, max_s: float, max_cps: float, gap_s: float) -> list[str]:
-    """Reading-standard timing of caption cues (``captions.json`` ``cues``: ``t0``, ``t1``, ``text``, ``flags``): each
-    cue lasts ``min_s``..``max_s``, starts at least ``gap_s`` after the previous one ends, and reads at most ``max_cps``
-    characters per second unless the captions stage flagged it ``fast`` (the speech itself outruns the limit)."""
+def caption_timing(
+    cues: list[dict],
+    min_s: float,
+    max_s: float,
+    max_cps: float,
+    gap_s: float,
+    max_late: float | None = None,
+    runtime: float | None = None,
+    frame_s: float = 1 / 30,
+) -> list[str]:
+    """Reading-standard timing of caption cues (``captions.json`` ``cues``: ``t0``, ``t1``, ``text``, ``word_t0``,
+    ``flags``): each cue lasts ``min_s``..``max_s`` (shorter only when the captions stage flagged it ``short``: it gave
+    way to the next cue or the end), starts at least ``gap_s`` after the previous one ends, reads at most ``max_cps``
+    characters per second unless flagged ``fast`` (the speech itself outruns the limit), starts at most ``max_late``
+    (plus a frame) after its first word, and lies before ``runtime``."""
     errs, tol = [], 1.5e-3  # cue times are stored to the millisecond
     prev_end = None
     for c in sorted(cues, key=lambda c: float(c["t0"])):
         t0, t1 = float(c["t0"]), float(c["t1"])
+        flags = c.get("flags") or []
         dur = t1 - t0
-        if dur < min_s - tol:
+        if dur < min_s - tol and "short" not in flags:
             errs.append(f"{t0:.2f}s: cue lasts {dur:.2f}s (min {min_s}s)")
+        if dur <= 0:
+            errs.append(f"{t0:.2f}s: cue has no duration")
         if dur > max_s + tol:
             errs.append(f"{t0:.2f}s: cue lasts {dur:.2f}s (max {max_s}s)")
         if prev_end is not None and t0 - prev_end < gap_s - tol:
             errs.append(f"{t0:.2f}s: gap of {t0 - prev_end:.3f}s after the previous cue (min {gap_s:.3f}s)")
         cps = len(str(c["text"]).replace("\n", " ")) / max(dur, 1e-3)
-        if cps > max_cps + 1e-6 and "fast" not in (c.get("flags") or []):
+        if cps > max_cps + 1e-6 and "fast" not in flags:
             errs.append(f"{t0:.2f}s: {cps:.1f} chars/s (max {max_cps})")
+        if max_late is not None and c.get("word_t0") is not None:
+            late = t0 - float(c["word_t0"])
+            if late > max_late + frame_s + tol:
+                errs.append(f"{t0:.2f}s: starts {late:.2f}s late after its first word (max {max_late}s)")
+        if runtime is not None and (t0 >= runtime - tol or t1 > runtime + tol):
+            errs.append(f"{t0:.2f}s: cue {t0:.2f}-{t1:.2f}s is not inside the runtime ({runtime:.2f}s): never burned in")
         prev_end = t1
     return errs

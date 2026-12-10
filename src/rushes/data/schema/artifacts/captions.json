@@ -31,7 +31,7 @@
     },
     "cues": {
       "type": "array",
-      "description": "One record per cue in output order: t0, t1 (output seconds), text (rows joined by a newline), w0, w1 (first and last source word, words.json i; the review pack anchors caption ids on w0); flags (fast: reads faster than captions.max_cps because the speech does; late: a neighbour's minimum duration pushed its start), only when a reading rule could not be met.",
+      "description": "One record per cue in output order: t0, t1 (output seconds), text (rows joined by a newline), word_t0 (the first word's output start), w0, w1 (first and last source word, words.json i; the review pack anchors caption ids on w0); flags, only when a reading rule could not be met (fast: reads faster than captions.max_cps because the speech does; late: starts more than a frame after its first word, at most captions.max_late; short: under captions.min_duration because it gave way to the next cue or the end).",
       "items": {
         "type": "object",
         "required": [
@@ -70,9 +70,15 @@
             "items": {
               "enum": [
                 "fast",
-                "late"
+                "late",
+                "short"
               ]
             }
+          },
+          "word_t0": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Output start of the cue's first word (qa measures lateness against it)."
           }
         },
         "additionalProperties": false
@@ -80,7 +86,7 @@
     },
     "reading": {
       "type": "object",
-      "description": "The reading rules the cues were timed with (min_s, max_s, max_cps, gap_frames, fps, pause_s, hold_s, chain_s)."
+      "description": "The reading rules the cues were timed with (min_s, max_s, max_cps, gap_frames, fps, pause_s, hold_s, chain_s, max_late_s)."
     },
     "fast": {
       "type": "integer",
@@ -89,6 +95,10 @@
     "late": {
       "type": "integer",
       "description": "Cues flagged late."
+    },
+    "short": {
+      "type": "integer",
+      "description": "Cues flagged short."
     }
   },
   "additionalProperties": true

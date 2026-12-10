@@ -98,11 +98,12 @@ def shorts(ctx: Ctx) -> None:
     res = []
     for k, win in enumerate(wins, 1):
         T0, T1 = max(0.0, win["t0"] - 0.2), min(edl["runtime"], win["t1"] + 0.35)
-        sub = []
+        sub, joins = [], []  # joins: the short's own cuts in its output time (the master's pieces run back to back)
         for p in edl["pieces"]:
             a, b = max(p["out0"], T0), min(p["out1"], T1)
             if b - a > 0.04:
                 sub.append({"src0": p["src0"] + a - p["out0"], "src1": p["src0"] + b - p["out0"]})
+                joins.append(b - T0)
         wds = [[w[0] - T0, w[1] - T0, w[2]] for w in ow if T0 <= w[0] and w[1] <= T1]
         cfg = caption_cfg(
             ctx,
@@ -117,8 +118,8 @@ def shorts(ctx: Ctx) -> None:
             },
         )
         ass = ctx.w(f"short{k}.ass")
-        rules = reading_rules(cfg["captions"])
-        build_subs(chunk_words(wds, 18, 2, rules), cfg, W, H, rules=rules).save(str(ass))
+        rules, rt = reading_rules(cfg["captions"], ing["fps"]), T1 - T0  # the short renders at the ingest rate
+        build_subs(chunk_words(wds, 18, 2, rules, joins[:-1], rt), cfg, W, H, rules=rules, runtime=rt).save(str(ass))
         aud = ctx.w(f"short{k}.wav")
         run(
             [

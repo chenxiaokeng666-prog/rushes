@@ -229,6 +229,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `max_duration` | number | 1..30 | Longest caption cue (s); longer cues split. |
 | `min_gap_frames` | integer | 0..30 | Smallest gap between consecutive cues, in output frames. |
 | `pause_split` | number | 0.1..5 | A pause longer than this (s) ends a caption phrase. |
+| `max_late` | number | 0..2 | Longest a cue may start after its first word (s); past it the previous cue gives way (ends early, flagged short). qa gate caption_timing. |
 | `place` | string | `auto`, `off` | auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then candidates); off = every cue at position. |
 | `candidates` | array |  | Alternative baselines (shares of the frame height) tried after position, in order. |
 | `busy` | number | 0..1 | Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only). |

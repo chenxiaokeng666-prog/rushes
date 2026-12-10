@@ -20,6 +20,7 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from pathlib import Path
 
 import pysubs2
@@ -75,6 +76,7 @@ class Reading:
     pause_s: float = 0.5  # a pause longer than this ends a phrase
     hold_s: float = 0.18  # a cue holds this long after its last word when there is room
     chain_s: float = 0.5  # a gap shorter than this closes to gap_frames (back-to-back cues)
+    max_late_s: float = 0.25  # a cue never starts more than this after its first word
 
 
 MERGE_GAP = 1.2  # never merge two cues across a pause longer than this (s)
@@ -83,14 +85,31 @@ MERGE_GAP = 1.2  # never merge two cues across a pause longer than this (s)
 def reading_rules(C: dict, fps: float | None = None) -> Reading:
     """The reading rules from a ``[captions]`` profile section (missing keys keep the defaults) at ``fps``."""
     d = Reading()
-    return Reading(
+    r = Reading(
         min_s=float(C.get("min_duration", d.min_s)),
         max_s=float(C.get("max_duration", d.max_s)),
         max_cps=float(C.get("max_cps", d.max_cps)),
         gap_frames=int(C.get("min_gap_frames", d.gap_frames)),
         fps=float(fps or d.fps),
         pause_s=float(C.get("pause_split", d.pause_s)),
+        max_late_s=float(C.get("max_late", d.max_late_s)),
     )
+    if r.min_s > r.max_s:
+        raise RushesError(
+            "profile_invalid",
+            f"captions.min_duration ({r.min_s}) is longer than captions.max_duration ({r.max_s})",
+            fix="set captions.min_duration at or below captions.max_duration",
+        )
+    return r
+
+
+def frame_ms(f: int, fps: float) -> int:
+    """The ASS time (ms, a whole centisecond) for an event edge on output frame ``f``. ffmpeg's ``ass`` filter renders
+    frame k at its time in whole milliseconds (truncated) and an event shows while start <= t < end; a time 2-12 ms
+    before the exact frame time therefore lands frame k on the right side of the edge and frame k-1 on the other, for
+    any rate up to 60 fps, through pysubs2's and libass's centisecond rounding."""
+    exact = Fraction(f * 1000) / Fraction(fps).limit_denominator(1001)
+    return max(0, (math.floor(exact) - 2) // 10 * 10)
 
 
 def _txt(c: list[list]) -> str:
@@ -115,14 +134,31 @@ def _split_point(c: list[list]) -> int:
     return max(ok, key=lambda j: (bool(re.search(r"[.?!,;:]$", c[j - 1][2])), round(c[j][0] - c[j - 1][1], 3), -j))
 
 
-def fit_reading(chunks: list[list[list]], lim: int, r: Reading, cuts: Sequence[float] = ()) -> list[list[list]]:
+def fits(c: list[list], max_chars: int, lines: int) -> bool:
+    """Every row of the chunk (as ``split_lines`` lays it out) is at most ``max_chars``, or the chunk is one word."""
+    return len(c) <= 1 or all(len(_txt(row)) <= max_chars for row in split_lines(c, max_chars, lines))
+
+
+def fit_reading(
+    chunks: list[list[list]],
+    max_chars: int,
+    lines: int,
+    r: Reading,
+    cuts: Sequence[float] = (),
+    runtime: float | None = None,
+) -> list[list[list]]:
     """Split chunks longer than ``max_s`` (or needing more than ``max_s`` at ``max_cps``); merge a chunk whose window
     up to the next cue cannot hold ``max(min_s, chars / max_cps)`` with the neighbour across the smaller pause, when the
-    merged text fits ``lim`` characters, the merged cue fits ``max_s`` and the pause is under ``MERGE_GAP``.
+    merged text still fits the lines, the merged cue fits ``max_s`` and the pause is under ``MERGE_GAP``.
 
     ``cuts`` (output times of the joins between pieces) are hard edges: no merge across one, and a window that ends at
-    one never asks for a merge (the cue extends or pushes instead). Trimming a cut by a frame then never regroups
-    captions, so review-pack caption ids stay stable. Decisions use seconds, not frames, for the same reason."""
+    one never asks for a merge (the cue gives way to the next instead, ``cue_times``). Trimming a cut by a frame then
+    never regroups captions, so review-pack caption ids stay stable. Decisions use seconds, not frames, for the same
+    reason.
+
+    Two degenerate cases merge whatever the text length or cuts, because the cue could not be shown otherwise: a chunk
+    whose next chunk starts fewer than ``gap_frames + 1`` frames after it (no room for one frame and the gap), and with
+    ``runtime`` a last chunk that starts on or after the last frame."""
     out: list[list[list]] = []
     todo = list(chunks)
     while todo:
@@ -132,24 +168,35 @@ def fit_reading(chunks: list[list[list]], lim: int, r: Reading, cuts: Sequence[f
             todo[0:0] = [c[:j], c[j:]]
         else:
             out.append(c)
+    fr = lambda t: round(t * r.fps)  # noqa: E731
+    i = 0
+    while i + 1 < len(out):  # flashes: no room for a frame and the gap before the next cue
+        if fr(out[i + 1][0][0]) - fr(out[i][0][0]) < r.gap_frames + 1:
+            out[i : i + 2] = [out[i] + out[i + 1]]
+            continue
+        i += 1
+    if runtime is not None:
+        last = math.floor(runtime * r.fps + 1e-6) - 1
+        while len(out) > 1 and fr(out[-1][0][0]) >= last:
+            out[-2:] = [out[-2] + out[-1]]
     mid = lambda w: (w[0] + w[1]) / 2  # noqa: E731
     across = lambda a: any(mid(out[a][-1]) < c <= mid(out[a + 1][0]) for c in cuts)  # noqa: E731
 
     def short(i: int) -> bool:
         if i + 1 >= len(out) or across(i):
-            return False  # the last cue extends freely; a cue before a cut extends (or pushes) rather than merges
+            return False  # the last cue extends freely; a cue before a cut gives way rather than merges
         room = out[i + 1][0][0] - out[i][0][0] - r.gap_frames / r.fps
         return room < max(r.min_s, len(_txt(out[i])) / r.max_cps) - 1e-9
 
-    def fits(a: int) -> bool:
+    def can_merge(a: int) -> bool:
         m = out[a] + out[a + 1]
         gap_ok = out[a + 1][0][0] - out[a][-1][1] <= MERGE_GAP and not across(a)
-        return gap_ok and len(_txt(m)) <= lim and not _too_long(m, r)
+        return gap_ok and fits(m, max_chars, lines) and not _too_long(m, r)
 
     i = 0
     while i < len(out):
         if short(i):
-            cands = [(out[a + 1][0][0] - out[a][-1][1], a) for a in (i - 1, i) if 0 <= a < len(out) - 1 and fits(a)]
+            cands = [(out[a + 1][0][0] - out[a][-1][1], a) for a in (i - 1, i) if 0 <= a < len(out) - 1 and can_merge(a)]
             if cands:
                 a = min(cands)[1]
                 out[a : a + 2] = [out[a] + out[a + 1]]
@@ -159,33 +206,65 @@ def fit_reading(chunks: list[list[list]], lim: int, r: Reading, cuts: Sequence[f
     return out
 
 
-def cue_times(chunks: list[list[list]], r: Reading = Reading()) -> list[tuple[float, float, list[str]]]:  # noqa: B008
-    """``(t0, t1, flags)`` per chunk, snapped to frames of ``r.fps``. ``t0`` is the first word (or ``gap_frames``
-    after the previous cue when that one needed its minimum); ``t1`` the latest of last word + hold, ``t0 + min_s`` and
-    ``t0 + chars / max_cps``, capped ``gap_frames`` before the next cue and at ``t0 + max_s``, and never under
-    ``t0 + min_s`` (which may push the next cue: ``late``). Gaps under ``chain_s`` close to ``gap_frames``. ``fast``:
-    the shown reading speed still exceeds ``max_cps`` (the speech outruns the limit)."""
+def cue_frames(
+    chunks: list[list[list]],
+    r: Reading = Reading(),  # noqa: B008
+    runtime: float | None = None,
+) -> list[tuple[int, int, list[str]]]:
+    """``(f0, f1, flags)`` per chunk in output frames of ``r.fps`` (the cue shows on frames f0 .. f1 - 1).
+
+    - ``f0`` is the first word, or ``gap_frames`` after the previous cue when that one runs long; never more than
+      ``max_late_s`` after the first word: past that the previous cue gives way (it ends early, flagged ``short`` when
+      that takes it under ``min_s``), so lateness never builds up over a run of short phrases or jump cuts.
+    - ``f1`` is the latest of last word + hold, ``f0 + min_s`` and ``f0 + chars / max_cps``, capped ``gap_frames``
+      before the next cue's first word and at ``f0 + max_s``; a gap under ``chain_s`` closes to ``gap_frames``.
+    - With ``runtime`` (the edit's output length) every cue ends by it and starts before it: cues near the end move
+      earlier (never later), keeping their gaps.
+    - Flags: ``fast`` (the shown reading speed still exceeds ``max_cps``: the speech outruns the limit), ``late`` (starts
+      more than a frame after its first word), ``short`` (under ``min_s``: it gave way to the next cue or the end)."""
     fps, g = r.fps, r.gap_frames
     fr = lambda t: round(t * fps)  # noqa: E731
     min_f, max_f = math.ceil(r.min_s * fps - 1e-6), math.floor(r.max_s * fps + 1e-6)
-    chain_f = round(r.chain_s * fps)
-    out: list[tuple[float, float, list[str]]] = []
-    prev1: int | None = None
+    chain_f, late_f = round(r.chain_s * fps), max(0, math.floor(r.max_late_s * fps + 1e-6))
+    rt = math.floor(runtime * fps + 1e-6) if runtime is not None else None
+    fs: list[list[int]] = []
     for i, c in enumerate(chunks):
         w0 = fr(c[0][0])
-        f0 = w0 if prev1 is None else max(w0, prev1 + g)
-        chars = len(_txt(c))
-        f1 = max(fr(c[-1][1] + r.hold_s), f0 + _need_f(chars, r))
+        if fs:
+            p = fs[-1]
+            if p[1] + g > w0 + late_f:  # the previous cue would push this one too late: it gives way
+                p[1] = max(p[0] + 1, w0 + late_f - g)
+            f0 = max(w0, p[1] + g)
+        else:
+            f0 = w0
+        f1 = max(fr(c[-1][1] + r.hold_s), f0 + _need_f(len(_txt(c)), r))
         if i + 1 < len(chunks):
             limit = fr(chunks[i + 1][0][0]) - g
             if limit - f1 < chain_f:  # close a small gap (chain), or stop before the next cue
                 f1 = limit
-        f1 = max(min(f1, f0 + max_f), f0 + min_f)
-        t0, t1 = round(f0 / fps, 3), round(f1 / fps, 3)
-        flags = (["late"] if f0 > w0 + 1 else []) + (["fast"] if chars / (t1 - t0) > r.max_cps else [])
-        out.append((t0, t1, flags))
-        prev1 = f1
+        fs.append([f0, max(min(f1, f0 + max_f), f0 + min_f)])
+    if rt is not None:  # end by the runtime: walk back, moving cues earlier and keeping the gaps
+        nxt = rt + g
+        for p in reversed(fs):
+            p[1] = min(p[1], nxt - g)
+            p[0] = max(0, min(p[0], p[1] - 1))
+            p[1] = max(p[1], p[0] + 1)
+            nxt = p[0]
+    out = []
+    for (f0, f1), c in zip(fs, chunks):
+        chars, w0 = len(_txt(c)), fr(c[0][0])
+        flags = (["late"] if f0 > w0 + 1 else []) + (["fast"] if chars * fps / (f1 - f0) > r.max_cps + 1e-9 else [])
+        out.append((f0, f1, flags + (["short"] if f1 - f0 < min_f else [])))
     return out
+
+
+def cue_times(
+    chunks: list[list[list]],
+    r: Reading = Reading(),  # noqa: B008
+    runtime: float | None = None,
+) -> list[tuple[float, float, list[str]]]:
+    """``(t0, t1, flags)`` per chunk in output seconds (millisecond-rounded frame edges of ``cue_frames``)."""
+    return [(round(f0 / r.fps, 3), round(f1 / r.fps, 3), fl) for f0, f1, fl in cue_frames(chunks, r, runtime)]
 
 
 def cue_records(
@@ -194,17 +273,20 @@ def cue_records(
     max_chars: int,
     lines: int,
     rules: Reading = Reading(),  # noqa: B008
+    runtime: float | None = None,
 ) -> list[dict]:
-    """One record per cue for ``captions.json``: output ``t0``/``t1``, the shown ``text`` (rows joined by a newline)
-    and ``w0``/``w1``, the first and last source word (``words.json`` ``i``), which the review pack anchors on; ``flags``
-    (``fast``, ``late``) when a reading rule could not be met."""
+    """One record per cue for ``captions.json``: output ``t0``/``t1``, the shown ``text`` (rows joined by a newline),
+    ``word_t0`` (the first word's output start, for qa's lateness check) and ``w0``/``w1``, the first and last source
+    word (``words.json`` ``i``), which the review pack anchors on; ``flags`` (``fast``, ``late``, ``short``) when a
+    reading rule could not be met."""
     out, k = [], 0
-    for c, (t0, t1, flags) in zip(chunks, cue_times(chunks, rules)):
+    for c, (t0, t1, flags) in zip(chunks, cue_times(chunks, rules, runtime)):
         rows = split_lines(c, int(max_chars), int(lines))
         rec = {
             "t0": t0,
             "t1": t1,
             "text": "\n".join(" ".join(x[2] for x in ln) for ln in rows),
+            "word_t0": c[0][0],
             "w0": src_idx[k] if k < len(src_idx) else None,
             "w1": src_idx[k + len(c) - 1] if k + len(c) - 1 < len(src_idx) else None,
         }
@@ -221,11 +303,14 @@ def chunk_words(
     lines: int = 1,
     rules: Reading = Reading(),  # noqa: B008
     cuts: Sequence[float] = (),
+    runtime: float | None = None,
 ) -> list[list[list]]:
-    """Readable chunks of output words: phrase rules, then the reading rules (``fit_reading``; ``cuts`` are the output
-    times of the joins between pieces)."""
+    """Readable chunks of output words: phrase rules (no row longer than ``max_chars`` unless it is one word), then the
+    reading rules (``fit_reading``; ``cuts`` are the output times of the joins between pieces, ``runtime`` the edit's
+    output length)."""
     lim = max_chars * lines
     txt = lambda c: " ".join(x[2] for x in c)
+    ok = lambda c: fits(c, max_chars, lines)  # noqa: E731
     chunks: list[list[list]] = []
     cur: list[list] = []
     for i, w in enumerate(words):
@@ -238,7 +323,7 @@ def chunk_words(
             or (nxt[0] - w[1] > rules.pause_s)
             or (w[2].endswith(",") and len(t) >= 12)
         )
-        if not brk and nxt and len(t + " " + nxt[2]) > lim:
+        if not brk and nxt and (len(t + " " + nxt[2]) > lim or not ok(cur + [nxt])):
             brk = True
         if brk:
             carry = []
@@ -257,13 +342,13 @@ def chunk_words(
             weak
             and not re.search(r"[.?!]$", c[-1][2])
             and k + 1 < len(chunks)
-            and len(t + " " + txt(chunks[k + 1])) <= lim + 4
+            and ok(c + chunks[k + 1])
             and chunks[k + 1][0][0] - c[-1][1] < 1.2
         ):
             chunks[k + 1] = c + chunks[k + 1]
             chunks.pop(k)
             continue
-        if weak and k > 0 and not re.search(r"[.?!]$", chunks[k - 1][-1][2]) and len(txt(chunks[k - 1]) + " " + t) <= lim + 4:
+        if weak and k > 0 and not re.search(r"[.?!]$", chunks[k - 1][-1][2]) and ok(chunks[k - 1] + c):
             chunks[k - 1] += c
             chunks.pop(k)
             continue
@@ -273,28 +358,28 @@ def chunk_words(
             chunks[k + 1].insert(0, chunks[k].pop())
     chunks = [c for c in chunks if c]
     out = []
-    for c in chunks:  # re-split anything that grew past the limit at the best non-stopword point
-        while len(txt(c)) > lim + 4:
-            cuts = [j for j in range(1, len(c)) if bare(c[j - 1][2]) not in STOP and len(txt(c[:j])) <= lim]
-            if not cuts:
-                break
-            j = max(cuts, key=lambda j: (bool(re.search(r"[,;:]$", c[j - 1][2])), j))
+    for c in chunks:  # re-split anything that grew past the lines, at the best non-function-word point
+        while not ok(c):
+            fit = [j for j in range(1, len(c)) if ok(c[:j])]
+            good = [j for j in fit if bare(c[j - 1][2]) not in STOP] or fit or [1]
+            j = max(good, key=lambda j: (bool(re.search(r"[,;:]$", c[j - 1][2])), j))
             out.append(c[:j])
             c = c[j:]
         out.append(c)
-    return fit_reading(out, lim, rules, cuts)
+    return fit_reading(out, max_chars, lines, rules, cuts, runtime)
 
 
 def split_lines(c: list[list], max_chars: int, lines: int) -> list[list[list]]:
+    """Rows of a chunk: one, or (``lines`` = 2) the balanced split that keeps both rows within ``max_chars``, never
+    ending the first row on a function word when another split fits."""
     if lines < 2 or len(" ".join(x[2] for x in c)) <= max_chars or len(c) < 2:
         return [c]
     best = None
     for k in range(1, len(c)):
-        if bare(c[k - 1][2]) in STOP:
-            continue
-        sc = max(len(" ".join(x[2] for x in c[:k])), len(" ".join(x[2] for x in c[k:])))
-        if best is None or sc < best[0]:
-            best = (sc, k)
+        a, b = len(" ".join(x[2] for x in c[:k])), len(" ".join(x[2] for x in c[k:]))
+        key = (max(a, b) > max_chars, bare(c[k - 1][2]) in STOP, max(a, b))
+        if best is None or key < best[0]:
+            best = (key, k)
     k = best[1] if best else len(c) // 2
     return [c[:k], c[k:]]
 
@@ -316,17 +401,18 @@ def build_subs(
     H: int,
     placed: list[dict] | None = None,
     rules: Reading | None = None,
+    runtime: float | None = None,
 ) -> pysubs2.SSAFile:
     """ASS for the chunks. ``placed`` (one dict per chunk from ``captions_place.place_cues``) gives each cue its own
     baseline and style (``halo`` = wide soft dark glow); without it every cue sits at ``captions.position``. Cue times
     follow ``rules`` (default: the ``[captions]`` keys at 30 fps). The clean style fades a cue in only at the start of a
-    chained block and out only at its end: back-to-back cues cut, they never dip."""
+    chained block and out only at its end: back-to-back cues cut, they never dip. Event edges sit on output frames
+    (``frame_ms``), so the gap libass shows between cues is exactly the frames ``cue_frames`` planned."""
     C, B = ctx_cfg["captions"], ctx_cfg["brand"]
     rules = rules or reading_rules(C)
-    times = cue_times(chunks, rules)
-    touch = [
-        round(times[k + 1][0] * rules.fps) - round(times[k][1] * rules.fps) <= rules.gap_frames for k in range(len(times) - 1)
-    ]
+    frs = cue_frames(chunks, rules, runtime)
+    touch = [frs[k + 1][0] - frs[k][1] <= rules.gap_frames for k in range(len(frs) - 1)]
+    ms = lambda f: frame_ms(f, rules.fps)  # noqa: E731
     subs = pysubs2.SSAFile()
     subs.info.update({"PlayResX": str(W), "PlayResY": str(H), "WrapStyle": "2", "ScaledBorderAndShadow": "yes"})
     fs = int(round(H * C["size"]))
@@ -364,19 +450,20 @@ def build_subs(
     esc = lambda s: s.replace("{", "(").replace("}", ")").replace("\\", "/")
     for ci, c in enumerate(chunks):
         lines = split_lines(c, C["max_chars"], C["lines"])
-        t0, t1 = times[ci][0], times[ci][1]
+        f0, f1 = frs[ci][0], frs[ci][1]
         pos, sty = at(ci)
         if C["style"] == "clean":
             text = "\\N".join(esc(" ".join(x[2] for x in ln)) for ln in lines)
             fin = 0 if ci > 0 and touch[ci - 1] else 80
             fout = 0 if ci < len(touch) and touch[ci] else 80
             fad = f"{{\\fad({fin},{fout})}}" if fin or fout else ""
-            subs.append(pysubs2.SSAEvent(start=round(t0 * 1000), end=round(t1 * 1000), style=sty, text=pos + fad + text))
+            subs.append(pysubs2.SSAEvent(start=ms(f0), end=ms(f1), style=sty, text=pos + fad + text))
             continue
         flat = [w for ln in lines for w in ln]
+        at_f = lambda t: min(max(round(t * rules.fps), f0), f1)  # noqa: E731,B023  (word edges inside the cue's frames)
         for i, w in enumerate(flat):  # word states inside the cue (a late cue starts after its first words)
-            s0 = t0 if i == 0 else min(max(w[0], t0), t1)
-            s1 = min(max(flat[i + 1][0], t0), t1) if i + 1 < len(flat) else t1
+            s0 = f0 if i == 0 else at_f(w[0])
+            s1 = at_f(flat[i + 1][0]) if i + 1 < len(flat) else f1
             if s1 <= s0:
                 continue
             parts, k = [], 0
@@ -387,7 +474,7 @@ def build_subs(
                     seg.append(f"{{\\1c{acc_ass}}}{esc(x[2])}{{\\1c{txt_ass}}}" if k == i else esc(x[2]))
                     k += 1
                 parts.append(" ".join(seg))
-            subs.append(pysubs2.SSAEvent(start=round(s0 * 1000), end=round(s1 * 1000), style=sty, text=pos + "\\N".join(parts)))
+            subs.append(pysubs2.SSAEvent(start=ms(s0), end=ms(s1), style=sty, text=pos + "\\N".join(parts)))
     return subs
 
 
@@ -471,8 +558,10 @@ def captions(ctx: Ctx) -> None:
     fps = output_fps(edl, ing)
     rules = reading_rules(C, fps)
     pieces = from_dicts(edl["pieces"], fps)
-    chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]), rules, [p.out1 for p in pieces[:-1]])
-    times = cue_times(chunks, rules)
+    runtime = float(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)) or None
+    chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]), rules, [p.out1 for p in pieces[:-1]], runtime)
+    frs = cue_frames(chunks, rules, runtime)
+    times = cue_times(chunks, rules, runtime)
     cue_list = [
         {
             "t0": times[ci][0],
@@ -486,14 +575,14 @@ def captions(ctx: Ctx) -> None:
     auto = C.get("place", "auto") == "auto"
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
     placed = place_cues(cue_list, faces_in_output(analysis, pieces), ovs, activity, C, W, H) if auto else None
-    subs = build_subs(chunks, cfg, W, H, placed, rules)
+    subs = build_subs(chunks, cfg, W, H, placed, rules, runtime)
     subs.save(str(ctx.w("captions.ass")))
     plain = pysubs2.SSAFile()
     for ci, c in enumerate(chunks):
         plain.append(
             pysubs2.SSAEvent(
-                start=round(times[ci][0] * 1000),
-                end=round(times[ci][1] * 1000),
+                start=frame_ms(frs[ci][0], fps),
+                end=frame_ms(frs[ci][1], fps),
                 text="\\N".join(" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"])),
             )
         )
@@ -516,10 +605,13 @@ def captions(ctx: Ctx) -> None:
             "lint": probs,
             "ends_on_function_word": ends,
             "max_line": max((len(ln) for _, _, t in cues for ln in t.split("\n")), default=0),
-            "cues": cue_records(chunks, source_indices(words, edl["pieces"]), int(C["max_chars"]), int(C["lines"]), rules),
+            "cues": cue_records(
+                chunks, source_indices(words, edl["pieces"]), int(C["max_chars"]), int(C["lines"]), rules, runtime
+            ),
             "reading": asdict(rules),
             "fast": sum("fast" in f for *_, f in times),
             "late": sum("late" in f for *_, f in times),
+            "short": sum("short" in f for *_, f in times),
             "placement": {
                 "mode": "auto" if auto else "off",
                 "lifted": sum(1 for p in placed or [] if p["baseline"] != float(C["position"])),

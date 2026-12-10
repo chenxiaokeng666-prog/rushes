@@ -220,22 +220,38 @@ def picture_detector_gates(r: QARun) -> None:
 # ------------------------------------------------------------------------------------------------ edit, scan, text
 
 
-def caption_timing_gate(ctx: Ctx, fps: float) -> tuple[bool, dict]:
-    """``caption_timing``: every cue in ``work/captions.json`` within ``captions.min_duration``..``max_duration``, at
-    least ``captions.min_gap_frames`` frames after the previous one, and at most ``captions.max_cps`` unless the stage
-    flagged it ``fast`` (speech faster than the limit: listed under ``info.caption_fast``, not a failure)."""
+def caption_timing_gate(ctx: Ctx, fps: float, runtime: float | None = None) -> tuple[bool, dict]:
+    """``caption_timing``: every cue in ``work/captions.json`` within ``captions.min_duration``..``max_duration``
+    (shorter only when flagged ``short``), at least ``captions.min_gap_frames`` frames after the previous one, at most
+    ``captions.max_cps`` unless flagged ``fast``, at most ``captions.max_late`` after its first word, and inside the
+    edit's ``runtime``. Lists ``info.caption_fast``, ``caption_late``, ``caption_short`` and ``caption_fast_share``
+    (flagged fast cues over all cues; informational)."""
     p = lambda k, d: ctx.p(f"captions.{k}", d)  # noqa: E731
     path = ctx.w("captions.json")
     cues = ((read_artifact(path, "captions") or {}).get("cues") or []) if path.exists() else []
+    fps = float(fps or 30.0)
     max_cps = float(p("max_cps", 17.0))
-    gap_s = int(p("min_gap_frames", 2)) / float(fps or 30.0)
-    errs = caption_timing(cues, float(p("min_duration", 0.83)), float(p("max_duration", 7.0)), max_cps, gap_s)
-    fast = [
-        {"t0": c["t0"], "cps": round(len(str(c["text"]).replace("\n", " ")) / max(c["t1"] - c["t0"], 1e-3), 1)}
-        for c in cues
-        if "fast" in (c.get("flags") or [])
-    ]
-    return not errs, {"caption_timing": errs[:20], "caption_fast": fast[:20]}
+    gap_s = int(p("min_gap_frames", 2)) / fps
+    errs = caption_timing(
+        cues,
+        float(p("min_duration", 0.83)),
+        float(p("max_duration", 7.0)),
+        max_cps,
+        gap_s,
+        max_late=float(p("max_late", 0.25)),
+        runtime=runtime,
+        frame_s=1 / fps,
+    )
+    flagged = lambda f: [c for c in cues if f in (c.get("flags") or [])]  # noqa: E731
+    cps = lambda c: round(len(str(c["text"]).replace("\n", " ")) / max(c["t1"] - c["t0"], 1e-3), 1)  # noqa: E731
+    info = {
+        "caption_timing": errs[:20],
+        "caption_fast": [{"t0": c["t0"], "cps": cps(c)} for c in flagged("fast")][:20],
+        "caption_late": [{"t0": c["t0"], "late_s": round(c["t0"] - c.get("word_t0", c["t0"]), 3)} for c in flagged("late")][:20],
+        "caption_short": [{"t0": c["t0"], "dur": round(c["t1"] - c["t0"], 3)} for c in flagged("short")][:20],
+        "caption_fast_share": round(len(flagged("fast")) / len(cues), 3) if cues else 0.0,
+    }
+    return not errs, info
 
 
 def edit_gates(r: QARun) -> None:
@@ -256,7 +272,7 @@ def edit_gates(r: QARun) -> None:
     r.info["caption_lint"] = cj.get("lint", [])[:20]
     r.info["caption_placement_warnings"] = (cj.get("placement") or {}).get("warnings", [])[:20]
     r.gates["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
-    ok, tinfo = caption_timing_gate(ctx, r.fps)
+    ok, tinfo = caption_timing_gate(ctx, r.fps, float(r.edl.get("runtime") or 0.0) or None)
     r.info.update(tinfo)
     r.gates["caption_timing"] = ok
     text = " ".join(w[2] for w in ow)
@@ -741,6 +757,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     reads=[
         *("qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"),
         *("captions.min_duration", "captions.max_duration", "captions.max_cps", "captions.min_gap_frames"),
+        "captions.max_late",
         "render.keep_mezzanine",
         "audio.chain",
     ],
