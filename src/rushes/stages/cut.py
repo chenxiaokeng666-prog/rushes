@@ -898,7 +898,7 @@ def _cut_inputs(ctx: Ctx) -> list[Path]:
     inputs=_cut_inputs,
     outputs=["work/edl.json", "work/trims.json"],
     needs=[
-        *(f"work/{n}.json" for n in ("ingest", "words", "sentences", "flags", "plan", "transcribe", "salience")),
+        *(f"work/{n}.json" for n in ("ingest", "analysis", "words", "sentences", "flags", "plan", "transcribe", "salience")),
         "work/voice.wav",
     ],
     tool="ffmpeg",
