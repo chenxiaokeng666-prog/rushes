@@ -595,3 +595,35 @@ def test_the_tail_stops_before_cut_speech_that_starts_earlier_than_its_word_time
         forbidden=[(3.3, 4.0)],
     )
     assert pieces[0]["src1"] <= 2.8 - 0.03 + 1e-9 and info["tail_s"] > 0.5
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    st.lists(st.tuples(st.integers(2, 4), st.floats(0.0, 0.08)), min_size=3, max_size=6),
+    st.sampled_from([24.0, 25.0, 29.97, 30.0, 59.94]),
+    st.data(),
+)
+def test_snapping_never_eats_a_kept_word(sentences, fps, data):
+    """A cut sentence that ends where the next begins (gaps under a frame): every kept word stays inside a kept piece."""
+    from rushes.stages.cut import merge_small, snap, validate
+
+    spec, t = [], 1.0
+    for n, gap in sentences:
+        for k in range(n):
+            spec.append((f"w{len(spec)}" + ("." if k == n - 1 else ""), round(t, 3), round(t + 0.17, 3)))
+            t += 0.17 + (gap if k == n - 1 else 0.0)  # words abut inside a sentence, and a sentence may abut the next
+    w = words_of(spec)
+    s = sentences_from_words(w)
+    cut = data.draw(st.integers(0, len(s) - 1))
+    kept = {x["id"] for x in s} - {cut}
+    Ec = {**E, "frame": 1 / fps, "max_pause": 5.0}
+    pieces = build_pieces(w, kept, s, Ec)
+    sent_of = {i: x["id"] for x in s for i in range(x["w0"], x["w1"] + 1)}
+    forbidden = [(x["t0"], x["t1"]) for x in w if sent_of[x["i"]] not in kept]
+    pieces = merge_small(pieces, Ec, forbidden)
+    snap(pieces, fps, t + 2.0)
+    rej, _ = validate(pieces, w, kept, s, Ec)
+    assert not rej, rej
+    for x in w:
+        if sent_of[x["i"]] in kept:
+            assert any(p["src0"] <= x["t0"] + 1 / fps and x["t1"] <= p["src1"] + 1 / fps for p in pieces)

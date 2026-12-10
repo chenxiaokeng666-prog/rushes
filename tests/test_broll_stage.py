@@ -140,7 +140,7 @@ def _run(tmp_path: Path, take: Path, *sets: str) -> Path:
 
     out = tmp_path / "out"
     args = ["run", str(take), "--profile", str(tmp_path / "br.toml"), "--hardware", "cpu", "--out", str(out)]
-    for s in sets:
+    for s in ("cut.lead_in=0", "cut.tail=0", *sets):  # frames are indexed on the edit: no held first picture, no fades
         args += ["--set", s]
     assert main([*args, "--to", "render"]) == 0
     return out
@@ -170,7 +170,8 @@ def test_render_places_the_broll_frame_exact_and_holds_the_last_frame(tmp_path):
     assert sp["overrun_frames"] == 30  # a 2 s clip over a 3 s span: the last second holds
     fr = _frames(out / "out" / "master.mp4")
     fade = round(0.2 * 30)
-    f0, f1 = sp["f0"], sp["f1"]
+    lead = int(read_artifact(out / "out" / "master.json", "master").get("intro_frames") or 0)  # a held first picture
+    f0, f1 = sp["f0"] + lead, sp["f1"] + lead
     assert all(_is("blue", fr[k]) for k in (0, f0 - 2, f0 - 1, f1, f1 + 1, len(fr) - 1))  # the A-roll outside
     assert all(_is("red", fr[k]) for k in range(f0 + fade + 1, f1 - fade - 1))  # the B-roll inside (held at the end)
     ing = read_artifact(out / "work" / "ingest.json", "ingest")

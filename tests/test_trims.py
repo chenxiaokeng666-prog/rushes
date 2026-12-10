@@ -389,6 +389,7 @@ def test_sample_take_keys_off_unchanged(sample_take, tmp_path, monkeypatch):
 
     prof = load("talking-head", hardware="cpu")
     prof.values.update(KEYS_OFF)
+    prof.values.update({"cut.max_pause": 0.75, "cut.pre_roll": 0.25, "cut.post_roll": 0.32})  # the pacing of that golden
     ctx = Ctx(take=sample_take, outdir=tmp_path / "run", profile=prof)
     words = read_sidecar(sample_take / "transcript.json")
     for i, w in enumerate(words):
@@ -562,7 +563,7 @@ def test_trim_joins_count_apart_from_cuts_per_minute():
 @given(takes(), st.data())
 def test_property_random_kept_subsets_validate(take, data):
     """Any subset of kept sentences, trims on: the validator finds nothing to reject."""
-    from rushes.stages.cut import merge_small, place, snap, validate
+    from rushes.stages.cut import drop_slivers, merge_small, place, snap, validate
     from rushes.stages.transcribe import sentences_from_words
 
     words, duration = take
@@ -583,7 +584,7 @@ def test_property_random_kept_subsets_validate(take, data):
     forbidden += [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
     pieces = merge_small(pieces, E, forbidden)
     snap(pieces, 30.0, duration)
-    pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
+    pieces = drop_slivers(pieces, words)
     if not pieces:
         return
     pieces = place(pieces, 30.0)
@@ -599,7 +600,7 @@ def test_cut_fingerprint_leaves_out_the_review_pack():
     # what cut fingerprints beyond the common core every stage has (ingest's set): its own module, the lint it
     # always used, and W1's two leaves; an absolute count breaks whenever main grows the core
     extra = set(mods) - set(fingerprint_modules("rushes.stages.ingest"))
-    assert extra <= {"rushes.stages.cut", "rushes.lint", "rushes.trims", "rushes.decision_id"}, extra
+    assert extra <= {"rushes.stages.cut", "rushes.lint", "rushes.trims", "rushes.edges", "rushes.decision_id"}, extra
     import rushes.decision_id as leaf
 
     assert "from ." not in Path(leaf.__file__).read_text()  # a leaf: standard library only

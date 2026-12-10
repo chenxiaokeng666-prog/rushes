@@ -46,12 +46,12 @@ def build_pieces(words: list[dict], kept_sids: set[int], sents: list[dict], E: d
         for _a, z in cutw:
             if z <= t:
                 b = max(b, z + 0.03)
-        return b
+        return min(b, t)  # the 30 ms margin from cut speech never cuts into the kept word itself
 
     def hi_bound(t: float) -> float:
         for a, _z in cutw:
             if a >= t:
-                return a - 0.03
+                return max(a - 0.03, t)
         return 1e12
 
     pieces: list[dict] = []
@@ -137,13 +137,30 @@ def auto_editor_pieces(src: Path, ctx: Ctx, E: dict, db: float) -> list[dict]:
 
 
 def snap(pieces: list[dict], fps: float, duration: float) -> None:
-    """Frame-accurate boundaries: start rounds down, end rounds up, never overlapping the next piece."""
+    """Frame-accurate boundaries: start rounds down, end rounds up, so snapping never eats a word. Where that makes two
+    pieces overlap (a cut sentence ends where the next starts), the earlier piece gives way: its end moves back to the
+    later start, never the later start forward into its first word."""
     for i, p in enumerate(pieces):
         p["src0"] = max(0.0, math.floor(p["src0"] * fps + 1e-6) / fps)
         p["src1"] = min(duration, math.ceil(p["src1"] * fps - 1e-6) / fps)
         if i and p["src0"] < pieces[i - 1]["src1"]:
-            p["src0"] = pieces[i - 1]["src1"]
+            prev = pieces[i - 1]
+            if p["src0"] - prev["src0"] >= 0.12:
+                prev["src1"] = p["src0"]
+            else:
+                p["src0"] = prev["src1"]
         p["src0"], p["src1"] = round(p["src0"], 4), round(p["src1"], 4)
+
+
+def drop_slivers(pieces: list[dict], words: list[dict]) -> list[dict]:
+    """Pieces under 40 ms go; so does a piece under 120 ms (a stutter) that holds no whole word: what is left of a pause
+    between two trims, which merging cannot grow without touching cut speech."""
+    return [
+        p
+        for p in pieces
+        if p["src1"] - p["src0"] > 0.04
+        and (p["src1"] - p["src0"] >= 0.12 or any(p["src0"] <= w["t0"] and w["t1"] <= p["src1"] for w in words))
+    ]
 
 
 def merge_small(pieces: list[dict], E: dict, forbidden: list[tuple[float, float]] | None = None) -> list[dict]:
@@ -216,12 +233,13 @@ def validate(
             rej.append(f"removed word '{w['w']}' at {w['t0']:.2f}s is at least half inside the pieces")
             break
     S = {s["id"]: s for s in sents}
+    tol = max(0.01, float(E.get("frame", 0.0)))  # a frame snap may move an edge by up to one frame
     for sid in kept_sids:
         s = S[sid]
         for w in words[s["w0"] : s["w1"] + 1]:
             if w["i"] in removed:
                 continue
-            if not any(p["src0"] - 0.01 <= w["t0"] and w["t1"] <= p["src1"] + 0.01 for p in pieces):
+            if not any(p["src0"] - tol <= w["t0"] and w["t1"] <= p["src1"] + tol for p in pieces):
                 rej.append(f"sentence {sid} is only partly kept (word '{w['w']}' at {w['t0']:.2f}s)")
                 break
     for p in pieces:
@@ -546,10 +564,11 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         )  # fmt: skip
     pieces = merge_small(pieces, E, forbidden)
     snap(pieces, ing["fps"], ing["duration"])
-    pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
+    pieces = drop_slivers(pieces, words)
     if not pieces:
         raise StageFailed("the edit is empty (everything was cut); check edits.json, [retakes] and the transcript")
     out_fps = float(ctx.p("render.fps", 0) or 0) or float(ing["fps"])  # frame indices at the output rate
+    E["frame"] = 1.0 / max(float(ing["fps"]), out_fps)
     pieces = place(pieces, out_fps)  # no piece with zero output frames
     if not pieces:
         raise StageFailed("the edit is empty (every kept piece is shorter than one frame)")
