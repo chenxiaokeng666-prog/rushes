@@ -93,7 +93,7 @@ no spaces) of the entry's `key`. Graphics and overlays carry their kind, normali
 | `caption:` | the take-time start of the source word the cue starts on |
 | `graphic:<kind>:` | kind, and the take-time start of the word it is tied to (a sentence's first word, a spoken link's word), then for a card from `edits.json` its ordinal among the cards at that sentence; or `end` |
 | `overlay:<kind>:` | owner, kind, and the rush and take-time start |
-| `move:` | the move's kind (`push-in`, `punch-in`, `ken-burns`), rush and the take-time start of its first frame; listed under `moves` only when the moves stage placed any (`work/moves.json`, the same ids) |
+| `move:` | the move's kind (`push-in`, `punch-in`, `ken-burns`), rush and the take-time start of its first frame; listed under `moves` only when the moves stage placed any (`work/moves.json`, the same ids); feedback `reject` vetoes the move |
 
 The rules that make ids stable:
 

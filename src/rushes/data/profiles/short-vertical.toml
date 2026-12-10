@@ -36,7 +36,8 @@ count = 1
 count = 0
 
 [moves]
-style = "energetic"         # vertical pacing: bigger punch-ins, more pushes (the 9:16 crop of 16:9 has headroom)
+style = "energetic"         # vertical pacing: bigger punch-ins, more pushes. A 16:9 1080p source cropped to 1080x1920
+                            # has headroom 0.56 (capped at 0.56 x 1.15 < 1: no moves); a vertical or 4K source has room
 
 [qa]
 max_true_peak = -1.0
