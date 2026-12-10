@@ -1125,12 +1125,21 @@ def test_property_pitch_fall_and_rise(f0, drop):
     assert edges.pitch_falls(np.zeros(8000, np.float32), 16000, 0.0, 0.5) is None  # silence: no verdict
 
 
-def test_a_flat_pitch_ending_is_unfinished_unless_it_is_a_question():
-    words = words_of([("Fine.", 1.0, 1.5), ("All", 3.0, 3.3), ("done.", 3.4, 3.7), ("Next", 6.0, 6.3)])
+def test_a_flat_pitch_ending_is_unfinished_unless_it_is_a_question_or_followed_by_a_pause():
+    words = words_of([("Fine.", 1.0, 1.5), ("All", 3.0, 3.3), ("done.", 3.4, 3.7), ("Next", 3.8, 4.1)])  # runs straight on
     sents = [{"id": 0, "w0": 0, "w1": 0}, {"id": 1, "w0": 1, "w1": 2}, {"id": 2, "w0": 3, "w1": 3}]
     assert edges.sentence_complete(sents, 1, words, falls=False) is False
     assert edges.sentence_complete(sents, 1, words, falls=True) is True
     assert edges.sentence_complete(sents, 1, words, falls=None) is True  # no verdict: punctuation decides
     assert edges.incomplete_ending(sents, words, within=15.0, cut={2}, falls=lambda w: False) == [1]
-    q = words_of([("Fine.", 1.0, 1.5), ("Why", 3.0, 3.3), ("ready?", 3.4, 3.7), ("Next", 6.0, 6.3)])
+    q = words_of([("Fine.", 1.0, 1.5), ("Why", 3.0, 3.3), ("ready?", 3.4, 3.7), ("Next", 3.8, 4.1)])
     assert edges.sentence_complete(sents, 1, q, falls=False) is True
+    paused = words_of([("Fine.", 1.0, 1.5), ("All", 3.0, 3.3), ("done.", 3.4, 3.7), ("Next", 6.0, 6.3)])
+    assert edges.sentence_complete(sents, 1, paused, falls=False) is True  # a 2 s pause outweighs a one-word pitch track
+
+
+def test_a_flat_pitch_does_not_veto_a_last_sentence_the_source_leaves_quiet_after():
+    words = words_of([("Fine.", 1.0, 1.5), ("Thanks", 3.0, 3.3), ("watching.", 3.4, 3.7)])
+    sents = [{"id": 0, "w0": 0, "w1": 0}, {"id": 1, "w0": 1, "w1": 2}]
+    assert edges.sentence_complete(sents, 1, words, end_t=6.0, falls=False) is True
+    assert edges.sentence_complete(sents, 1, words, end_t=3.9, falls=False) is False  # the source stops right after it

@@ -220,7 +220,8 @@ def sentence_complete(
 ) -> bool:
     """Did the sentence ``sents[k]`` end its thought? No when its last word is a dangling one ("in", "of", "the" ...,
     even with a full stop after it), when the recording stops within ``SOURCE_END_S`` of it (``end_t``), or when ``falls``
-    (the pitch over its last word, ``pitch_falls``) is ``False`` for a statement. Otherwise terminal punctuation (not an
+    (the pitch over its last word, ``pitch_falls``) is ``False`` for a statement that runs straight on (a real pause
+    after it is stronger evidence than a one-word pitch track). Otherwise terminal punctuation (not an
     ellipsis) says yes; the recogniser often leaves the full stop out, so without one it counts as ended when a pause of
     ``min_gap`` or more follows (or, as the recording's last words, ``end_t`` lies that far after it)."""
     w = words[sents[k]["w1"]]
@@ -231,7 +232,8 @@ def sentence_complete(
         return False
     if nxt is None and end_t is not None and end_t - w["t1"] < SOURCE_END_S:
         return False
-    if falls is False and not txt.endswith("?"):
+    paused = (nxt["t0"] - w["t1"] >= min_gap) if nxt is not None else (end_t is not None and end_t - w["t1"] >= SOURCE_END_S)
+    if falls is False and not txt.endswith("?") and not paused:  # a flat voice that runs straight on has not finished
         return False
     if _complete(w["w"]):
         return True
