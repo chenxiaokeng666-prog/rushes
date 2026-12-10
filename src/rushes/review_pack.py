@@ -449,7 +449,15 @@ def pack(
         for b in broll:
             e = entry(
                 list(b["key"]),
-                [int(b["f1"]) - int(b["f0"]), b["layout"], b["playback"], b["overrun"]],
+                # rev: everything a person can change; the window (which part of the clip shows) and its speed too
+                [
+                    int(b["f1"]) - int(b["f0"]),
+                    b["layout"],
+                    b["playback"],
+                    b["overrun"],
+                    int(b.get("clip_f0") or 0),
+                    float(b.get("speed") or 1.0),
+                ],
                 "take",
                 kind=str(b["insert"]),
                 insert=str(b["insert"]),

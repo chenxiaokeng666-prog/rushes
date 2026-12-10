@@ -105,16 +105,53 @@ def output_pts(rate: str, f0: int) -> str:
     return f"setpts=(N+{f0})/({rate})/TB"
 
 
+EASE_STEPS = 6  # an eased fade is this many linear pieces through the smoothstep curve
+
+
+def ease_knots(t0: float, d: float, kind: str, steps: int = EASE_STEPS) -> list[tuple[float, float]]:
+    """``(time, alpha)`` knots of a smoothstep fade over ``[t0, t0 + d]`` (``kind`` ``in`` rises 0 -> 1, ``out`` falls)."""
+    out = []
+    for k in range(steps + 1):
+        x = k / steps
+        v = 3 * x * x - 2 * x**3
+        out.append((t0 + d * x, v if kind == "in" else 1 - v))
+    return out
+
+
+def _eased(t0: float, d: float, kind: str) -> str:
+    """Linear ``fade`` pieces, each enabled over its own stretch only, that together follow ``ease_knots``: outside
+    its stretch a piece passes the frame through, so exactly one piece shapes the alpha at any time. The first fade-in
+    piece also covers everything before the fade (transparent), the last fade-out piece everything after it."""
+    out = ""
+    ks = ease_knots(t0, d, kind)
+    n = len(ks) - 1
+    for k, ((ta, va), (tb, vb)) in enumerate(zip(ks, ks[1:])):
+        slope = abs(vb - va) / (tb - ta)
+        st = ta - (va if kind == "in" else 1 - va) / slope  # alpha = (t - st) / dd in, 1 - (t - st) / dd out
+        if kind == "in" and k == 0:
+            en = f"lt(t,{tb:.6f})"
+        elif kind == "out" and k == n - 1:
+            en = f"gte(t,{ta:.6f})"
+        else:
+            en = f"gte(t,{ta:.6f})*lt(t,{tb:.6f})"
+        out += f",fade=t={kind}:st={st:.6f}:d={1 / slope:.6f}:alpha=1:enable='{en}'"
+    return out
+
+
 def fade_filters(o: dict) -> str:
     """Alpha fades of an overlay (``fade = {in, out}`` seconds, inside ``[out0, out1)``), in output time: a crossfade
-    with what lies under it. "" without fades, so every other overlay's graph is unchanged."""
+    with what lies under it; ``ease = "smooth"`` follows a smoothstep curve (``_eased``) instead of a straight line.
+    "" without fades, so every other overlay's graph is unchanged."""
     fd = o.get("fade") or {}
     a, b = float(fd.get("in") or 0), float(fd.get("out") or 0)
+    smooth = fd.get("ease") == "smooth"
     out = ""
     if a > 0:
-        out += f",fade=t=in:st={float(o['out0']):.6f}:d={a:.6f}:alpha=1"
+        t0 = float(o["out0"])
+        out += _eased(t0, a, "in") if smooth else f",fade=t=in:st={t0:.6f}:d={a:.6f}:alpha=1"
     if b > 0:
-        out += f",fade=t=out:st={float(o['out1']) - b:.6f}:d={b:.6f}:alpha=1"
+        t0 = float(o["out1"]) - b
+        out += _eased(t0, b, "out") if smooth else f",fade=t=out:st={t0:.6f}:d={b:.6f}:alpha=1"
     return out
 
 

@@ -10,7 +10,7 @@ from rushes import broll as B
 from rushes.timeline import frame_pieces
 
 FPS = 30.0
-GIS = {"phrases": ["temperature anomal", "the map"], "min_s": 4.0, "max_s": 10.0}
+GIS = {"kind": "footage", "phrases": ["temperature anomal", "the map"], "min_s": 4.0, "max_s": 10.0}
 
 
 def _words(text: str, start: float = 0.0, step: float = 0.4) -> list[dict]:
@@ -84,7 +84,7 @@ def test_nearby_spans_of_one_insert_merge_and_spacing_drops_the_rest():
 def test_max_per_min():
     words = _words(" ".join((["warming"] + ["x"] * 25) * 4), step=0.5)
     s = _sents(words, [len(words) - 1])
-    ins = {"w": {"phrases": ["warming"], "min_s": 4.0, "max_s": 4.0}}
+    ins = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": 4.0, "max_s": 4.0}}
     p = _plan(words, s, [(0.0, 60.0)], ins, min_gap_s=1.0, max_per_min=2)
     assert len(p.spans) == 2 and any("max_per_min" in d["reason"] for d in p.dropped)
 
@@ -92,7 +92,7 @@ def test_max_per_min():
 def test_veto_removes_exactly_that_span_and_keeps_every_other_id():
     words = _words(" ".join((["warming"] + ["x"] * 59) * 3), step=0.5)  # a mention every 30 s
     s = _sents(words, [len(words) - 1])
-    ins = {"w": {"phrases": ["warming"], "min_s": 4.0, "max_s": 6.0}}
+    ins = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": 4.0, "max_s": 6.0}}
     pieces = frame_pieces([(0.0, 90.0)], FPS)
     base = B.plan(words, s, pieces, [], 90.0, FPS, ins, {"min_gap_s": 5.0, "max_per_min": 4})
     assert len(base.spans) == 3
@@ -116,7 +116,7 @@ def test_veto_removes_exactly_that_span_and_keeps_every_other_id():
 def test_continue_playback_carries_the_clip_position():
     words = _words(" ".join((["warming"] + ["x"] * 59) * 3), step=0.5)
     s = _sents(words, [len(words) - 1])
-    ins = {"w": {"phrases": ["warming"], "min_s": 4.0, "max_s": 4.0, "playback": "continue"}}
+    ins = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": 4.0, "max_s": 4.0, "playback": "continue"}}
     pieces = frame_pieces([(0.0, 90.0)], FPS)
     p = B.plan(words, s, pieces, [], 90.0, FPS, ins, {"min_gap_s": 5.0, "max_per_min": 4}, clip_frames={"w": 300})
     assert [x["clip_f0"] for x in p.spans] == [0, 120, 240]
@@ -156,7 +156,7 @@ def test_span_invariants(cuts, hits, min_s, extra, gap, per_min):
         t += 3.0 + c
     pieces = frame_pieces(spans, FPS)
     runtime = pieces[-1].out1
-    ins = {"w": {"phrases": ["warming"], "min_s": min_s, "max_s": min_s + extra}}
+    ins = {"w": {"kind": "footage", "phrases": ["warming"], "min_s": min_s, "max_s": min_s + extra}}
     cfg = {"min_gap_s": gap, "max_per_min": per_min, "join_guard_s": 0.3}
     p = B.plan(words, sents, pieces, [], runtime, FPS, ins, cfg)
     joins = [q.out0 for q in pieces[1:]]
@@ -290,3 +290,126 @@ def test_captions_hide_the_face_only_in_the_opaque_part_of_a_span():
     assert broll_hidden([{"out0": 3.0, "out1": 9.0, "fade": 0.4}]) == [(3.4, 8.6)]
     assert broll_hidden([{"out0": 3.0, "out1": 3.6, "fade": 0.4}]) == []  # all fade: the face always shows
     assert broll_hidden([{"out0": 3.0, "out1": 9.0}]) == [(3.0, 9.0)]
+
+
+# ---- #45: a data visual stays up long enough to read and shows the part of the clip the speech is about
+DATA = {"phrases": ["warming"], "min_s": 4.0, "max_s": 20.0}  # kind = "data" is the default
+
+
+def _story(first: str, rest: list[str], step: float = 0.5) -> tuple[list[dict], list[dict]]:
+    """Sentences of words ``step`` s apart: ``first`` then each of ``rest`` (one sentence per string)."""
+    texts = [first, *rest]
+    w = _words(" ".join(texts), step=step)
+    ends, k = [], -1
+    for t in texts:
+        k += len(t.split())
+        ends.append(k)
+    return w, _sents(w, ends)
+
+
+def test_a_data_visual_runs_on_through_the_next_sentences_to_at_least_8_s():
+    w, s = _story("the warming is clear .", ["it keeps going up every year .", "and faster in the arctic than elsewhere ."])
+    p = _plan(w, s, [(0.0, 30.0)], {"gis": DATA})
+    [sp] = p.spans
+    dur = sp["out1"] - sp["out0"]
+    assert dur >= 8.0 - 1 / FPS
+    ends = [w[x["w1"]]["t1"] for x in s]
+    assert any(abs(sp["out1"] - e) <= 1 / FPS for e in ends), (sp["out1"], ends)  # on a sentence end, not mid-sentence
+    assert "min_read_s" in sp["length"]
+
+
+def test_a_data_visual_that_cannot_stay_8_s_is_skipped():
+    w, s = _story("the warming is clear .", ["it keeps going up every year .", "and more ."])
+    pieces = frame_pieces([(0.0, 30.0)], FPS)
+    p = B.plan(w, s, pieces, [{"t": 0.0}, {"t": 5.0}], 30.0, FPS, {"gis": DATA}, {})  # a question card at 5 s
+    assert p.spans == []
+    assert "min_read_s" in p.dropped[0]["reason"]
+
+
+def test_min_read_s_is_per_insert_and_footage_keeps_min_s():
+    w, s = _story("the warming is clear .", [" ".join(["x"] * 40) + " ."])
+    short = _plan(w, s, [(0.0, 30.0)], {"gis": {**DATA, "min_read_s": 6.0}})
+    assert 6.0 - 1 / FPS <= short.spans[0]["out1"] - short.spans[0]["out0"]
+    foot = _plan(w, s, [(0.0, 30.0)], {"gis": {**DATA, "kind": "footage"}})
+    assert foot.spans[0]["f1"] - foot.spans[0]["f0"] == round(4.0 * FPS)  # the sentence is 2.5 s: min_s
+
+
+def test_a_following_sentence_on_the_same_topic_keeps_the_visual_up_to_the_clip_length():
+    w, s = _story(
+        "the warming is clear .",
+        ["it keeps going up every year now .", "so warming is the whole story here ok .", "unrelated talk here now ."],
+    )
+    p = B.plan(w, s, frame_pieces([(0.0, 30.0)], FPS), [], 30.0, FPS, {"gis": DATA}, {}, clip_frames={"gis": 900})
+    [sp] = p.spans
+    assert abs(sp["out1"] - w[s[2]["w1"]]["t1"]) <= 1 / FPS  # through the second "warming" sentence, not the last
+    capped = B.plan(w, s, frame_pieces([(0.0, 30.0)], FPS), [], 30.0, FPS, {"gis": DATA}, {}, clip_frames={"gis": 270})
+    assert capped.spans[0]["out1"] < sp["out1"]  # a 9 s clip has no more to show past its length
+
+
+def _one(ins: dict, text: str = "the warming is clear . " + " ".join(["x"] * 30) + " .", frames: int = 900) -> dict:
+    w = _words(text, step=0.5)
+    s = _sents(w, [4, len(w) - 1])
+    p = B.plan(w, s, frame_pieces([(0.0, 30.0)], FPS), [], 30.0, FPS, {"gis": ins}, {}, clip_frames={"gis": frames})
+    return p.spans[0]
+
+
+def test_a_cumulative_animation_shows_its_end_by_default():
+    sp = _one({**DATA, "cumulative": True, "max_s": 8.0})
+    n = sp["f1"] - sp["f0"]
+    assert sp["clip_f0"] == 900 - n
+    assert sp["window"]["mode"] == "end" and "cumulative" in sp["window"]["reason"]
+    assert _one({**DATA, "max_s": 8.0})["clip_f0"] == 0  # not cumulative: from the start
+
+
+def test_a_year_spoken_in_the_span_sets_the_window_end():
+    ins = {**DATA, "max_s": 8.0, "years": [1880, 2023]}
+    sp = _one(ins, "the warming since the 1950s is clear . " + " ".join(["x"] * 30) + " .")
+    n = sp["f1"] - sp["f0"]
+    end = round((1959 - 1880) / (2023 - 1880) * 900)
+    assert sp["clip_f0"] == end - n and sp["window"]["mode"] == "year" and "1950s" in sp["window"]["reason"]
+    late = _one(ins, "the warming up to 2023 is clear . " + " ".join(["x"] * 30) + " .")
+    assert late["clip_f0"] == 900 - (late["f1"] - late["f0"])
+
+
+def test_a_time_hint_wins_and_window_start_keeps_playback():
+    sp = _one({**DATA, "max_s": 8.0, "at_s": 12.5, "cumulative": True})
+    assert sp["clip_f0"] == 375 and sp["window"]["mode"] == "at_s"
+    assert _one({**DATA, "max_s": 8.0, "window": "start", "cumulative": True})["clip_f0"] == 0
+
+
+def test_slow_overrun_stretches_a_short_window_and_hold_is_the_data_default():
+    sp = _one({**DATA, "max_s": 8.0, "cumulative": True, "overrun": "slow"}, frames=180)  # a 6 s clip, an 8 s span
+    n = sp["f1"] - sp["f0"]
+    assert sp["clip_f0"] == 0 and abs(sp["speed"] - 180 / n) < 1e-6
+    held = _one({**DATA, "max_s": 8.0, "cumulative": True}, frames=180)
+    assert held["overrun"] == "hold" and held.get("speed", 1.0) == 1.0
+    floor = _one({**DATA, "max_s": 8.0, "overrun": "slow"}, frames=60)
+    assert floor["speed"] == B.MIN_SPEED  # never slower than half speed: the rest holds
+
+
+def test_window_and_length_choices_keep_the_span_id():
+    a = _one({**DATA, "max_s": 8.0})
+    b = _one({**DATA, "max_s": 12.0, "cumulative": True, "years": [1880, 2023], "min_read_s": 6.0})
+    assert a["id"] == b["id"] and a["key"] == b["key"]
+
+
+def test_a_data_visual_eases_in_and_out_over_about_a_second():
+    sp = _one({**DATA, "max_s": 8.0})
+    assert sp["transition_s"] == 1.0 and sp["ease"] == "smooth"
+    foot = _one({**DATA, "kind": "footage", "max_s": 8.0})
+    assert foot["transition_s"] is None and foot["ease"] == "linear"  # footage: broll.transition_s, linear
+    assert _one({**DATA, "max_s": 8.0, "transition_s": 0.8})["transition_s"] == 0.8
+
+
+def test_eased_fade_filters_follow_smoothstep():
+    from rushes.render.compose import ease_knots, fade_filters
+
+    ks = ease_knots(10.0, 1.0, "in")
+    assert ks[0] == (10.0, 0.0) and ks[-1] == (11.0, 1.0)
+    for t, v in ks:
+        x = t - 10.0
+        assert abs(v - (3 * x * x - 2 * x**3)) < 1e-9
+    f = fade_filters({"out0": 10.0, "out1": 18.0, "fade": {"in": 1.0, "out": 1.0, "ease": "smooth"}})
+    assert f.count("fade=t=in") >= 4 and f.count("fade=t=out") >= 4 and "enable=" in f
+    lin = fade_filters({"out0": 10.0, "out1": 18.0, "fade": {"in": 1.0, "out": 1.0}})
+    assert lin.count("fade=") == 2

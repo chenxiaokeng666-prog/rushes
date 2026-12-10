@@ -137,6 +137,13 @@
               "out": {
                 "type": "number",
                 "minimum": 0
+              },
+              "ease": {
+                "enum": [
+                  "smooth",
+                  "linear"
+                ],
+                "description": "the fade's curve: smooth (smoothstep) or linear (default)"
               }
             },
             "additionalProperties": false

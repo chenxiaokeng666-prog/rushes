@@ -98,6 +98,7 @@
           "overrun": {
             "enum": [
               "hold",
+              "slow",
               "loop"
             ]
           },
@@ -128,6 +129,65 @@
           },
           "overrun_frames": {
             "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "data",
+              "footage"
+            ]
+          },
+          "speed": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1,
+            "description": "playback speed of a slowed window (slow overrun)"
+          },
+          "transition_s": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "the insert's crossfade (null: broll.transition_s)"
+          },
+          "ease": {
+            "enum": [
+              "smooth",
+              "linear"
+            ]
+          },
+          "length": {
+            "type": "string",
+            "description": "why the span is as long as it is (sentence, min_read_s, the same thought)"
+          },
+          "window": {
+            "type": "object",
+            "description": "which part of the clip shows and why: mode (start, end, year, at_s), clip_f0, speed, reason",
+            "required": [
+              "mode",
+              "reason",
+              "clip_f0"
+            ],
+            "properties": {
+              "mode": {
+                "enum": [
+                  "start",
+                  "end",
+                  "year",
+                  "at_s"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "clip_f0": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "speed": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
           }
         },
         "additionalProperties": true
