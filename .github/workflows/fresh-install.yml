@@ -21,6 +21,12 @@ jobs:
         run: uv sync --group dev --extra asr --extra serve --upgrade
       - name: Installed versions
         run: uv pip list
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: "22"}
+      - name: Build the wheel (with the web UI) and check it ships rushes/data/ui
+        run: |
+          uv build --wheel -o dist-wheel
+          if [ -f ui/package.json ]; then unzip -l dist-wheel/*.whl | grep -q 'rushes/data/ui/index.html'; fi
       - name: Tests, with the real ASR smoke test
         env: {RUSHES_ASR_SMOKE: "1"}
         run: uv run pytest -q -n auto
