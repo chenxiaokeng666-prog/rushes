@@ -79,6 +79,7 @@ def register(
     corner: str | None = None,
     reason: str | None = None,
     params: dict | None = None,
+    ease: str | None = None,
 ) -> None:
     """Add (or replace, by ``id``) an overlay of the running stage shown from output time ``out0`` to ``out1`` in ``box``
     (x, y, w, h, each 0..1 of the frame). ``clip`` is a video or a still image, or None when the file comes later. A
@@ -112,6 +113,8 @@ def register(
         extra["layer"] = str(layer)  # "base": part of the picture (a B-roll), not a floating box to keep clear of
     if fade:
         extra["fade"] = {"in": max(0.0, float(fade[0])), "out": max(0.0, float(fade[1]))}  # alpha fades, seconds
+        if ease and ease != "linear":
+            extra["fade"]["ease"] = ease  # smoothstep instead of a straight line
     if corner is not None:
         extra["corner"] = str(corner)
     if reason is not None:

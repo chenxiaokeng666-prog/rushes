@@ -612,12 +612,19 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "inserts": (
             D,
-            'Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. "map" = { file = '
-            '"screen-*", phrases = ["the map"] }. file: glob in the take folder (kept out of ingest.main and '
-            "ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / "
-            "max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; "
-            "overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the "
-            "camoverlay card over it) or screen (B-roll only).",
+            "Insert name -> { file, phrases, kind, min_s, max_s, min_read_s, window, at_s, years, cumulative, "
+            'playback, overrun, layout, transition_s }, e.g. "map" = { file = "screen-*", phrases = ["the map"] }. '
+            "file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place "
+            "it (case-insensitive, the last word a prefix); kind: data (a chart or map to read: stays up min_read_s, "
+            "eased in and out) or footage; min_s / max_s: span length (default 4 / 14); min_read_s: a data span runs "
+            "on through the next sentences to at least this, or is left out (default 8 for data, -1 = default); "
+            "window: which part of the clip shows: auto (a time hint, a spoken year, the end of a cumulative "
+            "animation, else the start), start or end; at_s: clip second the window starts at (-1 = none); years: "
+            "[first, last] year the clip runs through, so a spoken year or decade picks the window; cumulative: the "
+            "animation builds up to its end (auto shows the end); playback: restart (from the clip start each time) "
+            "or continue; overrun: hold (freeze the last frame), slow (stretch the window down to half speed, then "
+            "hold) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen "
+            "(B-roll only); transition_s: this insert's crossfade (data: 1 s eased; -1 = default).",
             {
                 "additionalProperties": {
                     "type": "object",
@@ -628,8 +635,15 @@ SPEC: dict[str, dict[str, tuple]] = {
                         "phrases": {"type": L, "items": {"type": S}},
                         "min_s": {"type": F, "minimum": 0.5},
                         "max_s": {"type": F, "minimum": 0.5},
+                        "kind": {"type": S, "enum": ["data", "footage"]},
+                        "min_read_s": {"type": F, "minimum": -1},
+                        "window": {"type": S, "enum": ["auto", "start", "end"]},
+                        "at_s": {"type": F, "minimum": -1},
+                        "years": {"type": L, "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+                        "cumulative": {"type": B},
+                        "transition_s": {"type": F, "minimum": -1, "maximum": 3},
                         "playback": {"type": S, "enum": ["restart", "continue"]},
-                        "overrun": {"type": S, "enum": ["hold", "loop"]},
+                        "overrun": {"type": S, "enum": ["hold", "slow", "loop"]},
                         "layout": {"type": S, "enum": ["screen+cam", "screen"]},
                     },
                 }
