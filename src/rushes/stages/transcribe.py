@@ -55,9 +55,14 @@ def sidecar_timing(path: Path) -> str:
 
 def align_mode(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str]:
     """(``ctc`` | ``none``, why). auto aligns recogniser output (and cue-spread .srt/.vtt sidecar words) when word-level
-    trims are on and alignment can run; ``exact``: the words already have exact times (a JSON sidecar)."""
+    trims are on and alignment can run; ``exact``: the words already have exact times (a JSON sidecar).
+
+    When trims are wanted but alignment cannot run, it is never a silent skip: a missing aligner model goes through
+    `models.degraded` (fetched now with ``models.auto_fetch_core``, else one WARNING and a ``notice`` event with the
+    fix), anything else (no onnxruntime, an unsupported language) warns the same way (`_align_notice`). ``ctc`` fails
+    the stage instead."""
     from .. import align  # noqa: PLC0415
-    from ..models import _entry, status  # noqa: PLC0415
+    from ..models import degraded  # noqa: PLC0415
 
     mode = str(ctx.p("transcribe.align", "auto"))
     if mode == "none" or engine == "none":
@@ -65,25 +70,61 @@ def align_mode(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str]:
     if mode == "auto" and ((engine == "sidecar" and exact) or not trims_wanted(ctx)):
         return "none", "not needed"
     lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
-    import importlib.util  # noqa: PLC0415
-
-    problem, fix = None, f"rushes models fetch {align.MODEL_ID}"
-    if lang not in align.LANGS:
-        problem = f"no alignment model for language {lang!r} (have: {', '.join(align.LANGS)})"
-        fix = (
-            f"set transcribe.align = auto (or none) for this {lang!r} take: word-level trims then stay in; "
-            "or give exact word times in a transcript.json sidecar"
-        )
-    elif not importlib.util.find_spec("onnxruntime"):
-        problem, fix = 'onnxruntime is not installed (pip install "rushes[align]")', 'pip install "rushes[align]"'
-    elif status(_entry(align.MODEL_ID, None)) != "fetched":
-        problem = f"model not fetched (rushes models fetch {align.MODEL_ID})"
-    if problem:
+    blocked = align.readiness(lang)
+    if blocked and blocked[0] == "model not fetched" and degraded(ctx, [align.MODEL_ID], ALIGN_WHAT):
+        blocked = align.readiness(lang)  # models.auto_fetch_core fetched it
+    if blocked:
+        problem, fix = blocked
         if mode == "ctc":
             raise StageFailed(f"transcribe.align = ctc: {problem}", kind="missing_tool", fix=fix)
+        if problem != "model not fetched":  # degraded already warned for the model
+            _align_notice(ctx, problem, fix)
         log(f"transcribe: word-level trims want aligned word times, but {problem}; trims stay in")
         return "none", problem
     return "ctc", "ok"
+
+
+ALIGN_WHAT = "transcribe: no word alignment, so filler, repeat and false-start cuts stay in"
+
+
+def _align_notice(ctx: Ctx, problem: str, fix: str, what: str = ALIGN_WHAT) -> None:
+    """One WARNING and one ``notice`` event per run and fix: word-level trims are on but cannot be cut."""
+    from .. import align  # noqa: PLC0415
+
+    if fix in ctx.model_notices:
+        return
+    ctx.model_notices.add(fix)
+    msg = f"{what} ({problem})"
+    log(f"WARNING: {msg}; run: {fix}")
+    ctx.events.notice("warning", msg, fix=fix, models=[align.MODEL_ID])
+
+
+def _align_record(ctx: Ctx, why: str) -> dict:
+    """``{"align": {model, problem, fix}}`` for transcribe.json when trims wanted alignment and it could not run (cut
+    names the fix from it without importing the aligner), else ``{}``."""
+    from .. import align  # noqa: PLC0415
+
+    if why == "off" and trims_wanted(ctx) and str(ctx.p("transcribe.align", "auto")) == "none":
+        return {"align": {"model": align.MODEL_ID, "problem": "transcribe.align = none", "fix": 'set transcribe.align = "auto"'}}
+    if why in ("ok", "off", "not needed"):
+        return {}
+    blocked = align.readiness(str(ctx.p("transcribe.language", "en")).split("-")[0].lower())
+    fix = blocked[1] if blocked else f"rushes models fetch {align.MODEL_ID}"
+    return {"align": {"model": align.MODEL_ID, "problem": why, "fix": fix}}
+
+
+def _key_values(ctx: Ctx, values: dict) -> dict:
+    """When word-level trims want alignment and it cannot run here (no onnxruntime, no model), the key says so: once
+    the fix is in, transcribe runs again and aligns. Otherwise the key is the profile values as before."""
+    from .. import align  # noqa: PLC0415
+
+    if str(ctx.p("transcribe.align", "auto")) != "auto" or not trims_wanted(ctx):
+        return values
+    side = _sidecar(ctx.take)
+    if side is not None and sidecar_timing(side) == "sidecar":
+        return values  # exact sidecar times: never aligned
+    blocked = align.readiness(str(ctx.p("transcribe.language", "en")).split("-")[0].lower())
+    return {**values, "transcribe.align_blocked": blocked[0]} if blocked else values
 
 
 def asr_plan(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str | None]:
@@ -298,6 +339,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     "transcribe",
     reads=["transcribe", "hardware.accel", "lint.proper", *TRIM_KEYS],
     inputs=_inputs,
+    key_values=_key_values,
     outputs=["work/words.json", "work/sentences.json"],
     tool="ffmpeg",
 )
@@ -323,7 +365,8 @@ def transcribe(ctx: Ctx) -> None:
     if eng in ("whisper.cpp", "faster-whisper"):
         run(["ffmpeg", "-v", "error", "-y", "-i", ctx.w("voice.wav"), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav16])
     exact = eng == "sidecar" and side is not None and sidecar_timing(side) == "sidecar"
-    amode, prompt = asr_plan(ctx, eng, exact)  # before the recogniser: the prompt depends on it
+    amode, why = align_mode(ctx, eng, exact)  # before the recogniser: the prompt depends on it
+    prompt = verbatim_prompt(ctx, amode)
     if eng == "sidecar":
         if not side:
             raise StageFailed("engine sidecar: put transcript.json / transcript.srt / transcript.vtt in the take folder")
@@ -353,6 +396,13 @@ def transcribe(ctx: Ctx) -> None:
     write_artifact(
         ctx.w("transcribe.json"),
         "transcribe",
-        {"engine": eng, "words": len(words), "sentences": len(sents), "timing": timing, "verbatim": bool(prompt)},
+        {
+            "engine": eng,
+            "words": len(words),
+            "sentences": len(sents),
+            "timing": timing,
+            "verbatim": bool(prompt),
+            **_align_record(ctx, why),
+        },
     )
     log(f"transcribe: {len(words)} words, {len(sents)} sentences")

@@ -380,6 +380,41 @@ def test_unaligned_words_never_cut_inside_sentences(tmp_path):
     assert len(edl["pieces"]) == 1
 
 
+def test_unaligned_trims_warn_with_a_notice_and_the_fix(tmp_path):
+    """Findings #34/#37: a filler cut skipped for want of aligned word times is a loud notice, never a silent log. The
+    fix comes from transcribe.json ``align`` (what blocked the aligner); without it, the re-run is named."""
+    import io
+
+    from rushes.events import Events
+    from rushes.stages.cut import build_edl
+
+    def notices(ctx):
+        sink = io.StringIO()
+        ctx.events = Events(sinks=[sink], throttle_s=0.0, work_file=False)
+        ctx.events.start_run(ctx.outdir, ["cut"], take="take", profile="t")
+        ctx.events.stage_start("cut")
+        ctx.stage = "cut"
+        build_edl(ctx)
+        build_edl(ctx)  # twice in one run: one notice
+        evs = [json.loads(x) for x in sink.getvalue().splitlines() if x.strip()]
+        return [e for e in evs if e["type"] == "notice"]
+
+    ctx = make_ctx(tmp_path / "a", timing="asr", **{"cut.fillers": "remove"})
+    (n,) = notices(ctx)
+    assert n["kind"] == "warning" and n["stage"] == "cut" and "filler" in n["message"]
+    assert "--from transcribe" in n["fix"] and "rushes[align]" in n["fix"]  # a transcript from before the record
+    ctx = make_ctx(tmp_path / "b", timing="asr", **{"cut.fillers": "remove"})
+    rec = {"model": "wav2vec2-base-960h-onnx", "problem": "model not fetched", "fix": "rushes models fetch --core"}
+    tr = {"schema": "rushes.transcribe/1", "engine": "whisper.cpp", "timing": "asr", "align": rec}
+    ctx.w("transcribe.json").write_text(json.dumps(tr))
+    (n,) = notices(ctx)
+    assert n["fix"].startswith("rushes models fetch --core, then") and n["models"] == [rec["model"]]
+    assert "model not fetched" in n["message"]
+    ctx.model_notices.add(rec["fix"])  # transcribe warned in this run: cut does not repeat it
+    ctx.model_notices.discard(n["fix"])
+    assert notices(ctx) == []
+
+
 def test_sample_take_keys_off_unchanged(sample_take, tmp_path, monkeypatch):
     """The CC0 sample take with the base keys: trims are listed but the EDL is what the cut built before W1."""
     from rushes.pipeline import Ctx

@@ -80,7 +80,10 @@ Trims are found only inside sentences the cut keeps. They are cut only on aligne
 (`transcribe.align`): whisper's own times can be a second off, and `.srt`/`.vtt` sidecar words are only spread over
 their cue. Alignment is judged per word: a trim is cut only when its words and the kept word on each side say
 `aligned: true` (`work/words.json`); a chunk the aligner could not place keeps the recogniser's times and its trims
-stay (`why: unaligned`). The cut points are not the word times (aligned times
+stay (`why: unaligned`). When no word is aligned because the aligner could not run (no onnxruntime, the model not
+fetched, `transcribe.align = "none"`, a language without a model), the trims stay too, and the run says so: one
+`WARNING` and a `notice` event with the exact fix (from `work/transcribe.json` `align`), never a silent skip. Once the
+fix is in, the next run re-runs transcribe by itself and aligns. The cut points are not the word times (aligned times
 mark letter onsets): each is the quietest 10 ms frame between the kept word and the removed sound, found in the voice
 envelope, nearest the kept speech, with `min_gap` of quiet left when there is room and the pause under `max_pause`.
 Touching trims are one removal. Its cut points are put on frames (the removal widens to the next frame, so snapping

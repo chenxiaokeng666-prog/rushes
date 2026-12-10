@@ -61,14 +61,21 @@ If no engine is available the stage writes an empty transcript and logs a warnin
 Whisper drops most fillers and stretches the neighbouring words over them; on the README demo take (52.3 s, 11
 fillers, 2 false starts) whisper.cpp large-v3-turbo wrote 0 fillers and drifted up to 1.4 s from the audio. With
 `transcribe.verbatim` it wrote all 11, and the CTC alignment put every word back on its onset. Both are what
-`cut.fillers = "remove"` needs, so both switch on with it (`auto`). Alignment needs the model and onnxruntime:
+`cut.fillers = "remove"` needs, so both switch on with it (`auto`). Alignment needs onnxruntime (the `align`
+extra, also in `rushes[all]`) and the model, which is in the core set:
 
 ```
 pip install "rushes[align]"
-rushes models fetch wav2vec2-base-960h-onnx      # 378 MB, Apache-2.0
+rushes models fetch --core      # includes wav2vec2-base-960h-onnx (378 MB, Apache-2.0)
 ```
 
-Without them the transcript keeps the recogniser's times, `cut` lists the trims and keeps them (`why: unaligned`).
+`rushes doctor` reports whether filler cuts can run (`filler_alignment` in `--json`). Without the model and
+onnxruntime the transcript keeps the recogniser's times, and `cut` lists the trims and keeps them (`why: unaligned`).
+That is never silent: transcribe (or cut, when the transcript comes from the cache) logs one `WARNING` and emits a
+`notice` event with the exact fix, and
+`work/transcribe.json` records it (`align`: `model`, `problem`, `fix`). With `models.auto_fetch_core = true` a
+missing model is fetched on first need instead. The transcribe key holds what blocked the aligner, so the next run
+after the fix re-transcribes and aligns by itself.
 Only English has an alignment model so far; `transcribe.align = ctc` on another language stops (before the recogniser runs) with a fix that names
 it (use `auto` and the trims stay in, or a `transcript.json` sidecar with exact times).
 

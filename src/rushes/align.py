@@ -21,6 +21,7 @@ is not used, only its chunk's.
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import unicodedata
 from collections.abc import Callable
@@ -45,6 +46,37 @@ MIN_ROOM_S = 0.02  # an unaligned word needs at least this much room between the
 VOCAB = ["<pad>", "<s>", "</s>", "<unk>", "|", *"ETAONIHSRDLUMWCFGYPBVK", "'", *"XJQZ"]
 _IDX = {c: i for i, c in enumerate(VOCAB)}
 BLANK = 0
+
+
+def have_onnxruntime() -> bool:
+    """The ``align`` extra (onnxruntime) is installed."""
+    return importlib.util.find_spec("onnxruntime") is not None
+
+
+def readiness(lang: str = "en") -> tuple[str, str] | None:
+    """Why word alignment (and so word-level trims: fillers, repeats, false starts) cannot run here, as ``(problem,
+    fix)`` with one command line that fixes everything missing, or None when it can. Offline: never fetches."""
+    from . import models  # noqa: PLC0415
+    from .contract import RushesError  # noqa: PLC0415
+
+    if lang not in LANGS:
+        return (
+            f"no alignment model for language {lang!r} (have: {', '.join(LANGS)})",
+            f"set transcribe.align = auto (or none) for this {lang!r} take: word-level trims then stay in; "
+            "or give exact word times in a transcript.json sidecar",
+        )
+    pip = 'pip install "rushes[align]"'
+    fetch = models.fix_for([MODEL_ID])
+    try:
+        model_ok = models.status(models._entry(MODEL_ID, None)) == "fetched"
+    except RushesError:  # a registry without the aligner (a test's toy registry): not fetched
+        model_ok = False
+    if not have_onnxruntime():
+        return "onnxruntime is not installed (the align extra)", pip if model_ok else f"{pip} && {fetch}"
+    if not model_ok:
+        return "model not fetched", fetch
+    return None
+
 
 Emitter = Callable[[np.ndarray], np.ndarray]  # 16 kHz mono float samples -> (frames, len(VOCAB)) log-probabilities
 

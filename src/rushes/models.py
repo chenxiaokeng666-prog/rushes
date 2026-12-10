@@ -7,8 +7,9 @@ next to the target, checks size and sha256, and renames into place, so a wrong o
 A plugin-tier model (non-permissive licence) needs ``accept_licence``. If upstream removes a file the entry is
 ``unavailable`` and engines report it (DESIGN section 19).
 
-The **core set** (``core_set: true`` in the registry; `core_ids`) is the small, permissively licensed models a default
-run uses (face finding, face landmarks, the MediaPipe segmenters): ``rushes models fetch --core`` fetches them all, and
+The **core set** (``core_set: true`` in the registry; `core_ids`) is the permissively licensed models a default run
+uses (face finding, face landmarks, the MediaPipe segmenters: 21 MB; the CTC word aligner the built-in profiles' filler
+cuts need: 378 MB): ``rushes models fetch --core`` fetches them all, and
 ``rushes doctor`` names that command while any is missing. A run never downloads on its own: when a stage degrades
 for a missing model, `degraded` logs one WARNING per run with the command and emits a ``notice`` event (``fix``) for
 the GUI. With ``models.auto_fetch_core = true`` in the profile it fetches the model instead, on first need, with
