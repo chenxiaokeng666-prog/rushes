@@ -43,6 +43,10 @@ GUIDED_EPS = 1e-3  # guided filter regularisation on 0..1 luma (smaller follows 
 GUIDED_R_DIV = 192  # guided filter radius = low-res width / this (5 px at 1024 wide), at least 2
 OVERLAP_S = 0.5  # temporal context on each side of a piece (warms the temporal filter)
 TAIL_CLONE = 2  # frames cloned past the end of a rush, as render's run_chain (tpad) clones them
+# A post-processing tile whose values span at most this (4 of 65535 levels) is filled with their midpoint instead of
+# computed (`rushes.picture.alpha.MattePost` ``near``): BiRefNet leaves 0-3 levels of noise on the background and inside
+# the subject, so exact constancy alone computes about 3/4 of every 4K frame. Invisible: a 10-bit picture step is 64.
+FILL_NEAR = 4 / 65535
 PREROLL_S = 1.0  # decode starts this long before a range, so the conform grid is settled at its first frame
 
 TEMPORAL = {
@@ -581,7 +585,7 @@ def _finish(
     n_thr = threads()
     out = ctx.scratch / "alpha.mkv"
     with ThreadPoolExecutor(n_thr, thread_name_prefix="rushes-matte") as pool:
-        post = MattePost((H, W), (lo[1], lo[0]), r, GUIDED_EPS, strength, px, pool, timings=t.d)
+        post = MattePost((H, W), (lo[1], lo[0]), r, GUIDED_EPS, strength, px, pool, timings=t.d, near=FILL_NEAR)
 
         def prepared(item: tuple) -> tuple:
             a16, y, g = item

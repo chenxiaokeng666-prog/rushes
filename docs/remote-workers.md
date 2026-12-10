@@ -189,8 +189,9 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   returns the low-resolution alpha (1024 px wide, 16-bit FFV1). The client then lifts it onto its own
   full-resolution frames: guided upsample, temporal filter, feather, encode. So the worker never decodes, filters or
   encodes 4K, the GPU is never left waiting on its CPU, and a remote result is bit-identical to a local run of the
-  same model on the same backend. On the 4K NASA interview, a 124-frame piece moves about PROXY_MB MB up and
-  ALPHA_MB MB down. Protocol 1 uploaded the whole 6.3 GB source file and downloaded a 4K alpha.
+  same model on the same backend. On the 4K NASA interview, a 124-frame piece moves about 62 MB up (the proxy; 150 MB for 10 s) and
+  about 4 MB down (the low-resolution alpha). Protocol 1 uploaded the whole 6.3 GB source file and downloaded the
+  4K alpha (about 45-70 MB for the same piece).
 - **Inputs once.** Files in a request are uploaded in chunks under their sha256 and reused by later requests, so an
   input (a whole file for other engines) is sent once even when it is processed in many ranges.
 - **Results as files.** The worker returns the result with file references, the client downloads them into the

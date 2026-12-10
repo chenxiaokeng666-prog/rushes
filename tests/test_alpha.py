@@ -187,3 +187,21 @@ def test_mattepost_skips_constant_tiles_exactly():
     for g, e in zip(got, ref):
         assert np.abs(g.astype(np.int32) - e.astype(np.int32)).max() <= 1
         assert np.array_equal(g[:, :96], e[:, :96]) and np.array_equal(g[:, 160:], e[:, 160:])
+
+
+@settings(deadline=None, max_examples=60)
+@given(matte_clips(), st.floats(0, 1), st.sampled_from([0.0, 1.6]), st.integers(1, 8), st.integers(0, 2**31 - 1))
+def test_mattepost_near_fill_stays_within_its_tolerance(clip, s, px, levels, seed):
+    """Near-constant tiles (values spanning at most ``near``) are filled with their midpoint: every output sample stays
+    within 2 x near + 1 16-bit levels of the exact path (the temporal blend contracts any carried error by at least
+    0.4 per frame)."""
+    from rushes.picture.alpha import MattePost
+
+    alphas, lumas = clip
+    rng = np.random.default_rng(seed)
+    noisy = [np.clip(a + rng.integers(0, levels + 1, a.shape) / 65535.0, 0, 1).astype(np.float32) for a in alphas]
+    exact = MattePost(lumas[0].shape, alphas[0].shape, 2, 1e-3, s, px, tile=16)
+    near = MattePost(lumas[0].shape, alphas[0].shape, 2, 1e-3, s, px, tile=16, near=levels / 65535)
+    for a, y in zip(noisy, lumas):
+        e, g = exact.push(a, y), near.push(a, y)
+        assert np.abs(e.astype(np.int32) - g.astype(np.int32)).max() <= 2 * levels + 1

@@ -174,7 +174,12 @@ class MattePost:
     `_resize`, column pass then row pass; the Gaussian's row pass then column pass with a full halo), so they are
     bit-identical. The temporal filter's 9x9 box blur is `scipy.ndimage.uniform_filter`, a running sum whose rounding
     depends on where a line starts, so a tile's blur can differ from the whole frame's in the last float32 bit: an
-    output sample moves by at most one 16-bit level (tested)."""
+    output sample moves by at most one 16-bit level (tested).
+
+    ``near`` (0 = exact) also fills a tile whose values span at most ``near`` with their midpoint on the 16-bit grid:
+    model noise of a few levels on a solid background or inside the subject (BiRefNet leaves 0-3 levels) otherwise
+    makes nearly every tile computed. An output sample then stays within 2 x near + 1 levels of the exact path (each
+    fill is inside the range it replaces, and the temporal blend shrinks a carried error by at least 0.4 a frame)."""
 
     def __init__(
         self,
@@ -188,6 +193,7 @@ class MattePost:
         tile: int = TILE,
         timings: dict[str, float] | None = None,
         chunks: int = 0,
+        near: float = 0.0,
     ):
         self.hi, self.lo = tuple(hi_shape), tuple(lo_shape)
         self.r, self.eps = int(r), float(eps)
@@ -196,6 +202,7 @@ class MattePost:
         self.rad = int(4.0 * self.px + 0.5) if self.px > 0 else 0  # gaussian_filter's radius (truncate 4.0)
         self.halo_t = _MOTION_BLUR // 2
         self.pool = pool
+        self.near = float(near)  # a tile whose values span at most this is filled with their 16-bit midpoint
         self.chunks = int(chunks) or (getattr(pool, "_max_workers", 1) * 2 if pool is not None else 1)
         self.tile = T = max(16, int(tile), self.rad, self.halo_t)  # a feather halo reaches the next tiles only
         H, W = self.hi
@@ -243,8 +250,17 @@ class MattePost:
         """Per tile, the constant ``c`` its guided result is clamped to (min3 == max3 == c over its taps), else None."""
         lo_min = _window_reduce(np.minimum, mn, self._rwin, self._cwin, np.inf)
         hi_max = _window_reduce(np.maximum, mx, self._rwin, self._cwin, -np.inf)
-        same = lo_min == hi_max
-        return {(i, j): (float(lo_min[i, j]) if same[i, j] else None) for i in range(len(self.ys)) for j in range(len(self.xs))}
+        same = (hi_max - lo_min) <= self.near
+        c = self._mid(lo_min, hi_max)
+        return {(i, j): (float(c[i, j]) if same[i, j] else None) for i in range(len(self.ys)) for j in range(len(self.xs))}
+
+    def _mid(self, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+        """The value a near-constant tile is filled with: the range's midpoint on the 16-bit grid (exactly ``lo`` when the
+        range is one value, so exact mode stays bit-identical)."""
+        if self.near <= 0:
+            return lo
+        m = np.rint((np.asarray(lo, np.float64) + np.asarray(hi, np.float64)) * (65535.0 / 2.0)) / 65535.0
+        return np.where(lo == hi, lo, m.astype(np.float32))
 
     def _idx(self, keys: list[tuple[int, int]], halo: int) -> tuple[np.ndarray, np.ndarray]:
         """Row and column indices (n, T + 2 halo) of each tile and its halo, clamped to the frame (``nearest``)."""
@@ -354,7 +370,8 @@ class MattePost:
             mask = self._put(out, chunk, ot)
             v = np.where(mask, ot, ot[:, :1, :1])  # the padding takes the tile's first pixel, always inside
             v0, v1 = v.min(axis=(1, 2)), v.max(axis=(1, 2))
-            res = [float(x) if x == y else None for x, y in zip(v0.tolist(), v1.tolist())]
+            mid = self._mid(v0, v1)
+            res = [float(m) if (y - x) <= self.near else None for x, y, m in zip(v0.tolist(), v1.tolist(), mid.tolist())]
             return res, s1 - s0, time.perf_counter() - s1
 
         for chunk_res in self._chunked(lambda c: (c, stage1(c)), todo):

@@ -801,7 +801,8 @@ def test_fast_run_matte_matches_the_old_path(tmp_path, monkeypatch, pattern):
     """The pipelined, tiled `run_matte` against the old whole-frame loop on a synthetic clip. The one deliberate change
     is the low-resolution alpha on the 16-bit grid (as it crosses the wire to and from a remote worker), which moves an
     output sample by at most 10 16-bit levels (1.5e-4; the guided filter amplifies a 7.6e-6 step by at most
-    1 + 1 / (2 sqrt(eps)) = 16.8); the tiled post-processing itself adds at most 1 level."""
+    1 + 1 / (2 sqrt(eps)) = 16.8); the tiled post-processing adds at most 1 level, and its near-constant fill
+    (`FILL_NEAR`, 4 levels) at most 2 x 4 + 1 by its own bound (on these clips it adds nothing)."""
     from rushes.engines import EngineCtx
     from rushes.engines.matte import luma
 
