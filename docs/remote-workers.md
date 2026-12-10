@@ -68,6 +68,10 @@ machine without any GPU:
 - A worker that is unreachable or refuses the token is logged once (`remote: worker not used (...); ... run locally`)
   and the run stays on this machine.
 - The stage cache key records the same choice (a busy worker keeps its key from its last known health answer).
+- When the worker is busy and the stage falls back to this machine (possibly to another engine, when the worker's
+  engine cannot run here), the result is keyed by what actually ran, and the state record keeps the planned key as
+  `planned_key`. While the worker stays busy a re-run is a cache hit (no CPU re-run every time); once the worker is
+  free the stage runs again on it.
 
 `hardware.accel = "cpu"` keeps everything local. `hardware.accel = "cuda"` (or another model backend) uses the worker
 only when it offers that backend.

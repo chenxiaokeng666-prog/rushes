@@ -179,6 +179,9 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = Fa
     )
     if not backends:  # chosen for the worker only, and the worker is not usable now: the local choice after all
         eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
+        for n in notices:  # the busy notice could not name where the work goes: another engine, on this machine
+            if n.get("to") == "a local engine":
+                n["to"] = f"{eng.manifest.id} on {backends[0]}"
     bound = BoundEngine(eng, backends)
     bound.notices = notices
     check_params(port, bound, ctx)

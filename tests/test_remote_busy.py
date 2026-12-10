@@ -656,3 +656,76 @@ def test_schema_declares_the_policy_keys():
     hw = schema["properties"]["hardware"]["properties"]
     assert hw["remote_busy"]["enum"] == ["wait", "fallback", "fail"]
     assert hw["remote_wait_max"]["minimum"] == 0
+
+
+# ---------------------------------------------------------------------------------------------- re-key after a fallback
+def _busy_stage(ran: list[str]):
+    from rushes import pipeline
+
+    def fn(c):
+        ran.append(c.engines.select("busytest").run(REQ, c).backend)
+        (c.outdir / "work").mkdir(parents=True, exist_ok=True)
+        (c.outdir / "work" / "busy.txt").write_text(ran[-1])
+
+    return pipeline.Stage("busy", fn, reads=["busytest"], inputs=[], outputs=["work/busy.txt"], summary="", engine="busytest")
+
+
+def test_a_busy_fallback_is_keyed_by_what_ran_then_rerun_on_the_free_worker(setup, ft, ctx_factory):
+    """The worker is busy, so the stage falls back to the CPU: the stored key names the CPU run (not the remote one
+    the planned key named), a re-run while the worker is still busy is a hit (no CPU re-run), and once the worker is
+    free the planned key no longer stands for the stored result, so the stage runs again, on the worker."""
+    from rushes import pipeline
+
+    g = setup(paths=("/v1/health", "/v1/run"))
+    ran: list[str] = []
+    st = _busy_stage(ran)
+    vals = {"busytest.engine": "busytest/frames", "hardware.remote_busy": "fallback", "stages.skip": []}
+    planned = pipeline.cache_key(ctx_factory(**vals), st)  # the worker is free: what a run would use
+    g.busy_until = ft.t + 10_000
+    rm.reset_clients()
+    ctx = ctx_factory(**vals)
+    assert pipeline.run_stage(ctx, st) and ran == ["cpu"]
+    rec = json.loads((ctx.outdir / "state.json").read_text())["stages"]["busy"]
+    assert rec["planned_key"] == planned and rec["key"] != planned
+    files = json.loads((ctx.outdir / "state.json").read_text())["files"]
+    assert files["work/busy.txt"]["key"] == rec["key"]  # consumers see the key of what ran
+    rm.reset_clients()
+    assert pipeline.run_stage(ctx_factory(**vals), st) and ran == ["cpu"]  # still busy: a hit, no CPU re-run
+    g.busy_until = ft.t
+    rm.reset_clients()
+    assert pipeline.run_stage(ctx_factory(**vals), st) and ran == ["cpu", "cuda"]
+    rec = json.loads((ctx.outdir / "state.json").read_text())["stages"]["busy"]
+    assert rec["key"] == planned and "planned_key" not in rec
+
+
+def test_a_worker_only_engine_falls_back_to_another_engine_and_is_keyed_by_it(setup, ft, ctx_factory, monkeypatch):
+    """CI2: an engine chosen only because the worker offers it; the worker is busy at run time, so selection takes the
+    local engine after all. The stored key names that local engine, never the worker's."""
+    from rushes import pipeline
+
+    worker_only = lambda b: threading.current_thread() is not threading.main_thread()  # noqa: E731
+    for eid in ("busytest/frames", "busytest/auto"):  # this machine runs neither; the worker runs both
+        monkeypatch.setattr(PORT.engines()[eid], "_probe", worker_only)
+    if "busytest/local" not in PORT.engines():
+
+        @PORT.engine("busytest/local", licence="MIT", backends=("cpu",), params={}, version="1")
+        def local_engine(req: FramesReq, ctx: EngineCtx) -> FramesRes:
+            return FramesRes(frames=req.f1 - req.f0, backend="local-cpu")
+
+    g = setup(paths=("/v1/health", "/v1/run"))
+    ran: list[str] = []
+    st = _busy_stage(ran)
+    vals = {"busytest.engine": "auto", "hardware.remote_busy": "fallback", "stages.skip": []}
+    assert select("busytest", ctx_factory(**vals)).manifest.id == "busytest/frames"  # free: the worker's engine
+    g.busy_until = ft.t + 10_000
+    rm.reset_clients()
+    ctx = ctx_factory(**vals)
+    assert pipeline.run_stage(ctx, st) and ran == ["local-cpu"]
+    saved = json.loads((ctx.outdir / "state.json").read_text())["stages"]["busy"]
+    assert saved["engines"][-1]["engine"] == "busytest/local"
+    assert saved["key"] != saved["planned_key"] == pipeline.cache_key(ctx_factory(**vals), st)
+    rm.reset_clients()
+    assert pipeline.run_stage(ctx_factory(**vals), st) and ran == ["local-cpu"]  # still busy: a hit
+    g.busy_until = ft.t
+    rm.reset_clients()
+    assert pipeline.run_stage(ctx_factory(**vals), st) and ran == ["local-cpu", "cuda"]  # free: the worker's engine
