@@ -94,6 +94,7 @@ class Reading:
 
 
 MERGE_GAP = 1.2  # never merge two cues across a pause longer than this (s)
+CLEAN_REPEAT_MAX_GAP = 0.6  # only collapse a stutter with no meaningful pause between its words
 # Output word times are stored to the microsecond, so a piece shifted by a frame moves its words' differences by up to
 # 2 us. Every grouping decision in seconds compares with this tolerance, always in the same direction, so a time that
 # sits exactly on a threshold (a 0.5 s pause, a 1.2 s gap) is decided the same way before and after the shift.
@@ -403,13 +404,15 @@ def clean_caption_chunks(
     filler_mode: str = "keep",
     lang: str = "en",
     overrides: list[dict] | None = None,
+    cuts: Sequence[float] = (),
 ) -> tuple[list[list[list]], list[tuple[int | None, int | None]]]:
     """Clean-verbatim display words while retaining each cue's original source span.
 
     Kept repeat and false-start decisions are hidden; kept fillers are hidden when the profile itself keeps fillers.
-    Immediate duplicate display words are also collapsed, except the language's grammatical doubles. A cue made only
-    of hidden words retains its final word, so every cue remains renderable. An explicit caption text override protects
-    its cue here; ``apply_overrides`` replaces it afterward exactly as written.
+    Immediate duplicate display words are also collapsed within a sentence when they are close and no edit cut lies
+    between them, except the language's grammatical doubles. A cue made only of hidden words retains its final word,
+    so every cue remains renderable. An explicit caption text override protects its cue here; ``apply_overrides``
+    replaces it afterward exactly as written.
     """
     spans = chunk_spans(chunks, src_idx)
     word_i = [int(w.get("i", k)) for k, w in enumerate(words)]
@@ -428,24 +431,34 @@ def clean_caption_chunks(
     doubles = trims_mod._DOUBLES.get((lang or "en").split("-")[0].lower(), set())
     out: list[list[list]] = []
     at = 0
-    previous = ""
     for chunk, span in zip(chunks, spans):
         indices = src_idx[at : at + len(chunk)]
         at += len(chunk)
         protected = span[0] in by_i and ms(float(by_i[span[0]]["t0"])) in override_starts
         cleaned: list[list] = []
+        previous: list | None = None
         for token, source_i in zip(chunk, indices):
             n = trims_mod.norm(token[2])
             if not protected and source_i in hidden:
                 continue
-            if not protected and n and n == previous and n not in doubles:
+            repeated = (
+                not protected
+                and previous is not None
+                and n
+                and n == trims_mod.norm(previous[2])
+                and n not in doubles
+                and not re.search(r"[.?!]$", previous[2])
+                and token[0] - previous[1] <= CLEAN_REPEAT_MAX_GAP + EPS_T
+                and not any((previous[0] + previous[1]) / 2 < cut <= (token[0] + token[1]) / 2 for cut in cuts)
+            )
+            if repeated:
+                previous = None if re.search(r"[.?!]$", token[2]) else token
                 continue
             cleaned.append(token)
             if n:
-                previous = n
+                previous = None if re.search(r"[.?!]$", token[2]) else token
         if not cleaned:  # a cue is never empty
             cleaned = [chunk[-1]]
-            previous = trims_mod.norm(chunk[-1][2]) or previous
         out.append(cleaned)
     return out, spans
 
@@ -880,6 +893,7 @@ def captions(ctx: Ctx) -> None:
             filler_mode=str(ctx.p("cut.fillers", "keep")),
             lang=str(ctx.p("transcribe.language", "en")),
             overrides=ov,
+            cuts=[p.out1 for p in pieces[:-1]],
         )
     write_artifact(ctx.w("words_out.json"), "words_out", [word for chunk in chunks for word in chunk])
     chunks, spans = apply_overrides(

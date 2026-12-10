@@ -714,7 +714,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         "clean_repeats": (
             B,
             "Clean-verbatim display: omit kept repeats, kept false starts and profile-kept fillers, and collapse "
-            "unlisted immediate duplicate words except grammatical doubles. Caption text overrides stay verbatim.",
+            "unlisted immediate duplicate words only within one cue and sentence, without an edit cut or pause over "
+            "0.6 s, except grammatical doubles. Caption text overrides stay verbatim.",
             {},
         ),
         "style": (

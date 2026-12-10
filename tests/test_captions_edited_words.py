@@ -13,6 +13,7 @@ from rushes.stages.captions import (
     chunk_words,
     clean_caption_chunks,
     cue_records,
+    cue_times,
     output_words,
     source_indices,
 )
@@ -55,6 +56,43 @@ def test_clean_verbatim_respects_grammatical_doubles_and_caption_override_text()
     changed, changed_spans = apply_overrides(cleaned, list(range(5)), words, overrides, spans=spans)
     assert [w[2] for w in changed[0]] == ["Go", "go", "exactly", "as", "written"]
     assert changed_spans == [(0, 4)]
+
+
+def _clean_words(texts, times=None, *, chunks=None, cuts=()):
+    times = times or [(i * 0.3, i * 0.3 + 0.2) for i in range(len(texts))]
+    words = [{"i": i, "w": w, "t0": t0, "t1": t1} for i, (w, (t0, t1)) in enumerate(zip(texts, times))]
+    tokens = [[t0, t1, w] for w, (t0, t1) in zip(texts, times)]
+    chunks = chunks or [tokens]
+    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words, [], cuts=cuts)
+    return cleaned
+
+
+def test_clean_verbatim_keeps_repeat_after_sentence_end():
+    cleaned = _clean_words(["Stop.", "Stop", "right", "there."])
+    assert [w[2] for w in cleaned[0]] == ["Stop.", "Stop", "right", "there."]
+
+
+def test_clean_verbatim_collapses_short_repeat_inside_a_sentence():
+    cleaned = _clean_words(["Please", "and", "and", "then", "continue."])
+    assert [w[2] for w in cleaned[0]] == ["Please", "and", "then", "continue."]
+
+
+def test_clean_verbatim_keeps_repeat_across_an_edit_cut():
+    cleaned = _clean_words(["Wait", "wait", "here."], cuts=(0.25,))
+    assert [w[2] for w in cleaned[0]] == ["Wait", "wait", "here."]
+
+
+def test_clean_verbatim_keeps_repeat_after_a_long_pause():
+    cleaned = _clean_words(["Wait", "wait", "here."], times=[(0.0, 0.2), (1.0, 1.2), (1.3, 1.5)])
+    assert [w[2] for w in cleaned[0]] == ["Wait", "wait", "here."]
+
+
+def test_clean_verbatim_keeps_cue_timing_when_nothing_is_dropped():
+    tokens = [[0.0, 0.2, "Again"], [0.3, 0.5, "again"], [0.6, 0.8, "later."]]
+    chunks = [[tokens[0]], tokens[1:]]
+    cleaned = _clean_words([w[2] for w in tokens], times=[(w[0], w[1]) for w in tokens], chunks=chunks)
+    assert cleaned == chunks
+    assert cue_times(cleaned) == cue_times(chunks)
 
 
 def test_caption_stage_uses_clean_text_for_ass_srt_vtt_and_shared_transcript(tmp_path):
