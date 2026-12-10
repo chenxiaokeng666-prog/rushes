@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 from pathlib import Path
 
 import numpy as np
@@ -24,8 +25,18 @@ def pick(files: list[Path], pattern: str, exclude: set[Path]) -> Path | None:
     return max(c, key=lambda f: f.stat().st_size) if c else None
 
 
+def _outside(files: list[Path], take: Path) -> list[Path]:
+    """Agent sessions (RUSHES_AGENT_GUARD=1): media whose resolved path leaves the take folder (a symlink out)."""
+    if os.environ.get("RUSHES_AGENT_GUARD") != "1":
+        return []
+    root = take.resolve()
+    return [f for f in files if not f.resolve().is_relative_to(root)]
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
-    return media_files(ctx.take)
+    files = media_files(ctx.take)
+    bad = set(_outside(files, ctx.take))
+    return [f for f in files if f not in bad]  # never hash a file the stage will refuse
 
 
 def xcorr_offset(a: np.ndarray, b: np.ndarray, sr: int, max_lag_s: float = 10.0) -> tuple[float, float]:
@@ -52,6 +63,13 @@ def _load8k(p: Path, seconds: int = 180) -> np.ndarray:
 def ingest(ctx: Ctx) -> None:
     """Find the take's files, probe them, extract the master audio (48 kHz mono) and sync extra files by cross-correlation."""
     files = media_files(ctx.take)
+    bad = _outside(files, ctx.take)
+    if bad:
+        raise StageFailed(
+            f"agent session: {', '.join(f.name for f in bad)} in {ctx.take} resolves to a file outside the take folder",
+            kind="usage",
+            fix="copy the media into the take folder instead of linking to it, or run the take yourself without the agent",
+        )
     videos = [f for f in files if f.suffix.lower() in VIDEO_EXT]
     if not videos:
         raise StageFailed(
@@ -65,7 +83,10 @@ def ingest(ctx: Ctx) -> None:
         rest = [v for v in videos if v != cam]
         if not rest:
             raise StageFailed("only a camera file matched; set [ingest] main")
-        main = max(rest, key=lambda f: f.stat().st_size)
+        # An OBS-style program*.* file is the finished composite (camera already in it): it is the base only when
+        # nothing else is left, so a cam + screen + program take puts the screen under the camera, not the camera twice.
+        raw = [v for v in rest if not v.name.lower().startswith("program")]
+        main = max(raw or rest, key=lambda f: f.stat().st_size)
     if cam == main:
         cam = None
     ext_audio = pick(files, aud_pat, {main, cam}) if aud_pat else None

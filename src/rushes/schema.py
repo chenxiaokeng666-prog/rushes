@@ -156,7 +156,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         "min_piece": (F, "No kept piece shorter than this (s); shorter ones merge into a neighbour.", {"minimum": 0}),
         "fade_ms": (I, "Audio fade at every cut, in ms (avoids clicks).", {"minimum": 0, "maximum": 500}),
         "silence_db": (F, "silence/auto-editor engines: level (dBFS) below which audio counts as silence.", {"maximum": 0}),
-        "max_cuts_per_min": (F, "Warn when there are more jump cuts per minute than this.", {"minimum": 0}),
+        "max_cuts_per_min": (F, "Warn when there are more jump cuts per minute than this.", {"minimum": 0, "maximum": 600}),
     },
     "scan": {
         "enabled": (B, "Scan the kept transcript for secrets and personal data before any picture work.", {}),
@@ -206,11 +206,17 @@ SPEC: dict[str, dict[str, tuple]] = {
     },
     "audio": {
         "target_lufs": (
-            F,
-            "Integrated loudness of the master (LUFS). -14 matches YouTube's reference; -16 keeps more dynamics for speech.",
-            {"minimum": -31, "maximum": -5},
+            [F, S],
+            'Integrated loudness of the master (LUFS), or "platform": the first listed platform\'s loudness reference '
+            "(youtube: -14, its playback reference). -16 keeps more dynamics for speech.",
+            {"minimum": -31, "maximum": -5, "pattern": "^platform$"},
         ),
-        "true_peak": (F, "True-peak ceiling (dBTP).", {"minimum": -9, "maximum": 0}),
+        "true_peak": (
+            F,
+            "True-peak ceiling of the mix (dBTP); keep it about 0.5 dB under qa.max_true_peak, the delivered ceiling, "
+            "for the AAC encode's overshoot.",
+            {"minimum": -9, "maximum": 0},
+        ),
         "highpass": (F, "High-pass filter (Hz) for rumble; 0 = off.", {"minimum": 0, "maximum": 300}),
         "denoise": (
             S,
@@ -221,6 +227,24 @@ SPEC: dict[str, dict[str, tuple]] = {
         "deess": (B, "ffmpeg deesser on the voice.", {}),
         "music": (S, "Path to a music bed (licence recorded in the take's manifest); empty = none.", {}),
         "music_duck_db": (F, "Music level under speech, in dB below the voice.", {"minimum": 0, "maximum": 40}),
+        "joins": (
+            S,
+            "How the kept pieces join: crossfade = equal-power crossfade over the pieces' own handles (room tone never "
+            "drops at a cut); roomtone = the cut.fade_ms fades with the take's own room tone under them; fade = the "
+            "v0.1 fades to silence.",
+            {"enum": ["crossfade", "roomtone", "fade"]},
+        ),
+        "crossfade_ms": (
+            F,
+            "Length of the equal-power crossfade at each join (ms), audio.joins = crossfade.",
+            {"minimum": 2, "maximum": 30},
+        ),
+        "duck_hold": (
+            F,
+            "voice chain: pauses in the speech shorter than this (s) keep the music ducked, so the bed does not swell in "
+            "every breath; 0 = release in every gap.",
+            {"minimum": 0, "maximum": 10},
+        ),
         "chain": (
             S,
             "voice = the measured voice finish chain (pre-gain to -23 LUFS, high-pass, de-plosive, conditional denoise, "
@@ -403,9 +427,9 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "busy": (
             F,
-            "camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the "
+            "camoverlay: corner score (edge density + 4 x frame difference, 0..5) above which the corner under the "
             "overlay counts as busy.",
-            {"minimum": 0},
+            {"minimum": 0, "maximum": 5},
         ),
         "calm_ratio": (
             F,
@@ -486,10 +510,10 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "render": {
-        "width": (I, "Master width in pixels.", {"minimum": 16}),
-        "height": (I, "Master height in pixels.", {"minimum": 16}),
-        "fps": (F, "Master frame rate; 0 = keep the source rate.", {"minimum": 0}),
-        "audio_bitrate": (S, "AAC bitrate of the master.", {}),
+        "width": (I, "Master width in pixels.", {"minimum": 16, "maximum": 7680}),
+        "height": (I, "Master height in pixels.", {"minimum": 16, "maximum": 4320}),
+        "fps": (F, "Master frame rate; 0 = keep the source rate.", {"minimum": 0, "maximum": 240}),
+        "audio_bitrate": (S, "AAC bitrate of the master (stereo; YouTube recommends 384k).", {}),
         "intro": (S, "Path to an intro clip joined before the edit (empty = none).", {}),
         "outro": (S, "Path to an outro clip joined after the edit (empty = none).", {}),
         "export_timeline": (
@@ -512,7 +536,12 @@ SPEC: dict[str, dict[str, tuple]] = {
     },
     "qa": {
         "loudness_tolerance": (F, "Master integrated loudness must be within this many LU of the target.", {"minimum": 0}),
-        "max_true_peak": (F, "Master true peak must be at or below this (dBTP).", {"maximum": 0}),
+        "max_true_peak": (
+            [F, S],
+            'Master true peak must be at or below this (dBTP), or "platform": the first listed platform\'s '
+            "true_peak_dbtp (youtube: -1.0).",
+            {"maximum": 0, "pattern": "^platform$"},
+        ),
         "max_black": (F, "Longest allowed black run (s) outside the last 3 s.", {"minimum": 0}),
         "max_freeze": (F, "Longest allowed frozen-picture run (s); 0 = do not check.", {"minimum": 0}),
         "av_sync_ms": (F, "Maximum audio/video duration difference (ms).", {"minimum": 0}),
@@ -534,7 +563,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_pause_floor": (
             F,
             "Voice chain pause-floor gate: room tone in the pauses (10th percentile of frames 120 ms from any word) "
-            "must be at or below this (dBFS).",
+            "must be at or below this (dBFS, per channel: the stereo mix and the delivered master carry the voice centred, "
+            "3 dB under its mono level).",
             {"maximum": 0},
         ),
         "matte_stability": (
@@ -683,6 +713,10 @@ BRAND: dict[str, tuple] = {
 }
 
 
+def _tname(t: str | list[str]) -> str:
+    return " or ".join(t) if isinstance(t, list) else t
+
+
 def _prop(t: tuple) -> dict[str, Any]:
     typ, desc, extra = t
     return {"type": typ, "description": desc, **extra}
@@ -756,14 +790,16 @@ def reference_markdown(ports: list[Port] | None = None) -> str:
         "|---|---|---|",
     ]
     for k, (t, d, _) in TOP.items():
-        lines.append(f"| `{k}` | {t} | {d} |")
+        lines.append(f"| `{k}` | {_tname(t)} | {d} |")
     for sec, keys in SPEC.items():
         lines += ["", f"## [{sec}]", "", "| Key | Type | Allowed | What it does |", "|---|---|---|---|"]
         for k, (t, d, extra) in keys.items():
             allowed = ", ".join(f"`{e}`" for e in extra.get("enum", [])) or (
                 f"{extra.get('minimum', '')}..{extra.get('maximum', '')}" if "minimum" in extra or "maximum" in extra else ""
             )
-            lines.append(f"| `{k}` | {t} | {allowed} | {d.replace('|', '/')} |")
+            if "pattern" in extra and isinstance(t, list):
+                allowed = " or ".join(x for x in (allowed, "`" + extra["pattern"].strip("^$") + "`") if x)
+            lines.append(f"| `{k}` | {_tname(t)} | {allowed} | {d.replace('|', '/')} |")
     for port in _ports(ports):
         params = port.params_schema()["properties"]
         if not params:

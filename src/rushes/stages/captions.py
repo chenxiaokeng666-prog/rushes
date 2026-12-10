@@ -11,6 +11,8 @@ Reading rules (``Reading``, after chunking): a cue lasts at least ``min_duration
 a neighbour when the result still fits; the rest extends into the gap. A cue that still reads faster than the limit is
 the speech itself outrunning it: it keeps its words and is flagged ``fast`` (``late`` when a neighbour's minimum pushed
 its start), never hidden.
+
+The take's edits.json ``captions`` overrides (``{t, text?, hide?}``, `apply_overrides`) then change or hide single cues.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from pathlib import Path
 import pysubs2
 
 from .. import overlays as overlays_mod
-from ..artifacts import read_artifact, write_artifact
+from ..artifacts import read_artifact, schema_id, write_artifact
 from ..captions_place import frame_activity, place_cues
 from ..contract import RushesError
 from ..lint import captions as lint_captions
@@ -274,27 +276,74 @@ def cue_records(
     lines: int,
     rules: Reading = Reading(),  # noqa: B008
     runtime: float | None = None,
+    spans: list[tuple] | None = None,
 ) -> list[dict]:
     """One record per cue for ``captions.json``: output ``t0``/``t1``, the shown ``text`` (rows joined by a newline),
     ``word_t0`` (the first word's output start, for qa's lateness check) and ``w0``/``w1``, the first and last source
     word (``words.json`` ``i``), which the review pack anchors on; ``flags`` (``fast``, ``late``, ``short``) when a
-    reading rule could not be met."""
-    out, k = [], 0
-    for c, (t0, t1, flags) in zip(chunks, cue_times(chunks, rules, runtime)):
+    reading rule could not be met. ``spans`` (from ``apply_overrides``) gives each chunk its source words when
+    overrides changed the chunks."""
+    spans = spans if spans is not None else chunk_spans(chunks, src_idx)
+    out = []
+    for c, (t0, t1, flags), (w0, w1) in zip(chunks, cue_times(chunks, rules, runtime), spans):
         rows = split_lines(c, int(max_chars), int(lines))
         rec = {
             "t0": t0,
             "t1": t1,
             "text": "\n".join(" ".join(x[2] for x in ln) for ln in rows),
             "word_t0": c[0][0],
-            "w0": src_idx[k] if k < len(src_idx) else None,
-            "w1": src_idx[k + len(c) - 1] if k + len(c) - 1 < len(src_idx) else None,
+            "w0": w0,
+            "w1": w1,
         }
         if flags:
             rec["flags"] = flags
         out.append(rec)
+    return out
+
+
+def chunk_spans(chunks: list[list[list]], src_idx: list[int]) -> list[tuple[int | None, int | None]]:
+    """``(w0, w1)`` per chunk: the first and last source word (``words.json`` ``i``) behind it."""
+    out, k = [], 0
+    for c in chunks:
+        out.append((src_idx[k] if k < len(src_idx) else None, src_idx[k + len(c) - 1] if k + len(c) - 1 < len(src_idx) else None))
         k += len(c)
     return out
+
+
+def apply_overrides(
+    chunks: list[list[list]], src_idx: list[int], words: list[dict], overrides: list[dict]
+) -> tuple[list[list[list]], list[tuple]]:
+    """edits.json ``captions`` (``{t, text?, hide?}``) applied to the chunks. An override matches the cue whose first
+    source word starts at take time ``t`` (to the millisecond, as the review pack's caption ``src``). ``hide`` drops
+    the cue; ``text`` replaces its words, spread evenly over the cue's span when the word count differs, so the ASS,
+    SRT/VTT, the lint and the cue list agree. The cue keeps its source span (``w0``/``w1``): its review-pack id
+    stays, its rev changes. Returns the chunks and their spans (for ``cue_records``)."""
+    spans = chunk_spans(chunks, src_idx)
+    if not overrides:
+        return chunks, spans
+    from ..review_pack import ms  # noqa: PLC0415
+
+    start = {int(w.get("i", k)): ms(float(w["t0"])) for k, w in enumerate(words)}
+    by_t = {ms(float(o["t"])): o for o in overrides}
+    out_c, out_s = [], []
+    for c, sp in zip(chunks, spans):
+        o = by_t.get(start.get(sp[0])) if sp[0] is not None else None
+        if o is not None and o.get("hide"):
+            continue
+        if o is not None and o.get("text"):
+            toks = str(o["text"]).split()
+            if len(toks) == len(c):
+                c = [[w[0], w[1], tok] for w, tok in zip(c, toks)]
+            else:
+                a, b = float(c[0][0]), float(c[-1][1])
+                d = (b - a) / len(toks)
+                c = [
+                    [round(a + i * d, 3), round(a + (i + 1) * d, 3) if i + 1 < len(toks) else b, tok]
+                    for i, tok in enumerate(toks)
+                ]
+        out_c.append(c)
+        out_s.append(sp)
+    return out_c, out_s
 
 
 def chunk_words(
@@ -495,11 +544,27 @@ PROBE_WIDTH = 320
 
 def _inputs(ctx: Ctx) -> list[Path]:
     paths = [ctx.w("edl.json"), ctx.w("words.json"), ctx.w("ingest.json"), ctx.w("analysis.json"), *overlays_mod.files(ctx)]
+    paths.append(_caption_edits(ctx))  # caption overrides only: other edits reach captions through the EDL
     try:
         main = json.loads(ctx.w("ingest.json").read_text()).get("main")
     except (OSError, ValueError):
         main = None
     return paths + ([Path(main)] if main and Path(main).is_file() else [])
+
+
+def _caption_edits(ctx: Ctx) -> Path:
+    """``work/edits_captions.json``: the caption overrides of the take's edits.json (``captions``) alone, rewritten
+    only when they change, so the captions key follows them and not every other edit (a cut reaches captions through
+    the EDL already)."""
+    p = ctx.w("edits_captions.json")
+    want = {"schema": schema_id("edits_captions"), "captions": ctx.edits().get("captions") or []}
+    try:
+        same = json.loads(p.read_text()) == want
+    except (OSError, ValueError):
+        same = False
+    if not same:
+        write_artifact(p, "edits_captions", want)
+    return p
 
 
 def faces_in_output(analysis: dict | None, pieces: list, role: str = "main") -> dict:
@@ -560,6 +625,8 @@ def captions(ctx: Ctx) -> None:
     pieces = from_dicts(edl["pieces"], fps)
     runtime = float(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)) or None
     chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]), rules, [p.out1 for p in pieces[:-1]], runtime)
+    ov = ctx.edits().get("captions") or []  # edits.json caption overrides (rushes feedback apply writes them)
+    chunks, spans = apply_overrides(chunks, source_indices(words, edl["pieces"]), words, ov)
     frs = cue_frames(chunks, rules, runtime)
     times = cue_times(chunks, rules, runtime)
     cue_list = [
@@ -605,9 +672,7 @@ def captions(ctx: Ctx) -> None:
             "lint": probs,
             "ends_on_function_word": ends,
             "max_line": max((len(ln) for _, _, t in cues for ln in t.split("\n")), default=0),
-            "cues": cue_records(
-                chunks, source_indices(words, edl["pieces"]), int(C["max_chars"]), int(C["lines"]), rules, runtime
-            ),
+            "cues": cue_records(chunks, [], int(C["max_chars"]), int(C["lines"]), rules, runtime, spans=spans),
             "reading": asdict(rules),
             "fast": sum("fast" in f for *_, f in times),
             "late": sum("late" in f for *_, f in times),

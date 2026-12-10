@@ -62,8 +62,8 @@ def make_pieces(sents, kept, fps, duration, out_fps=None):
 def make_cues(words, pieces):
     """The captions stage's cue records (captions.json ``cues``)."""
     ow = output_words(words, pieces)
-    cuts = [p["out1"] for p in pieces[:-1]]
-    return cue_records(chunk_words(ow, 32, 1, cuts=cuts), source_indices(words, pieces), 32, 1)
+    cuts, rt = [p["out1"] for p in pieces[:-1]], pieces[-1]["out1"]  # as the stage: cuts, and cues end by the runtime
+    return cue_records(chunk_words(ow, 32, 1, cuts=cuts, runtime=rt), source_indices(words, pieces), 32, 1, runtime=rt)
 
 
 def make_graphics(words, sents, pieces, out_fps, specs):

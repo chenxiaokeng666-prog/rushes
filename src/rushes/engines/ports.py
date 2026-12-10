@@ -373,6 +373,20 @@ def backend_class(backend: str) -> str:
     return "cpu" if backend == "cpu" else "gpu"
 
 
+def device_label(engine: Any, backend: str) -> str:
+    """``cpu``, ``gpu:<backend>`` or ``remote:<machine>`` (the worker's own health label, never a host name)."""
+    if not backend or backend == "cpu":
+        return "cpu"
+    if backend.startswith("remote:"):
+        client = getattr(engine, "client", None)
+        if client is None:
+            return "remote:remote worker"
+        from .remote import machine_label  # noqa: PLC0415
+
+        return f"remote:{machine_label(client)}"
+    return f"gpu:{backend}"
+
+
 @dataclass
 class BoundEngine:
     """An engine with its backend chosen: ``backends`` is the probed list, best first, CPU last."""
@@ -417,6 +431,7 @@ class BoundEngine:
             entry["terms"] = m.terms
         if entry not in used:
             used.append(entry)
+        ctx.events.device(device_label(self.engine, backend), engine=m.id)
 
     def run(self, req: Any, ctx: Ctx) -> Any:
         """Run on the current backend; on unavailable/oom move to the next probed backend and record it.
