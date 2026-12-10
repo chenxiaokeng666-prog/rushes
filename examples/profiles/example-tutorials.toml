@@ -23,4 +23,4 @@ hashtags = ["#tutorial"]
 banned = ["\\bcompetitor corp\\b"]     # words this show never publishes
 
 [llm]
-provider = "none"                      # set "openai-compatible" + base_url for a local llama.cpp / Ollama server
+provider = "auto"                      # a local llama.cpp / Ollama server on loopback if one answers; "none" = rules only

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from rushes.engines.matte import MATTE, fake_engine
-from rushes.engines.remote import Client, RemoteConfig
+from rushes.engines.remote import PROTOCOL, Client, RemoteConfig
 from rushes.picture.halo import halo_score
 
 from .conftest import has_ffmpeg
@@ -148,7 +148,7 @@ class FakeClient(Client):
         super().__init__(RemoteConfig(url="http://fake-worker.invalid"))
         self.engine_id, self.up = engine_id, up
         self.h = {
-            "rushes_worker": 1,
+            "rushes_worker": PROTOCOL,
             "busy": False,
             "machine": machine,
             "engines": {engine_id: {"version": version, "backends": list(backends)}},

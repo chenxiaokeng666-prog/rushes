@@ -55,6 +55,7 @@ from ..artifacts import read_artifact, write_artifact
 from ..cache import hashes_memo, rush_hash
 from ..engines.depth import DepthReq, read_depth, release_models
 from ..engines.matte import PREROLL_S, TAIL_CLONE, read_alpha
+from ..events import tick
 from ..ffpipe import Pipe
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
@@ -117,9 +118,11 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
 def _hidden_by_broll(spans: list[dict], f0: int, f1: int, fps: float) -> str | None:
     """The id of a B-roll span whose opaque part (inside its crossfades) hides output frames ``[f0, f1)`` whole."""
+    from ..broll import opaque_frames  # noqa: PLC0415
+
     for s in spans:
-        fade = round(float(s.get("fade") or 0.0) * fps)
-        if int(s["f0"]) + fade <= f0 and f1 <= int(s["f1"]) - fade:
+        ab = opaque_frames(s, fps)
+        if ab and ab[0] <= f0 and f1 <= ab[1]:
             return str(s["id"])
     return None
 
@@ -228,6 +231,9 @@ class _Flicker:
         return round(self.total / self.n, 7) if self.n else None
 
 
+PASS1_SHARE = 0.25  # in-piece progress: the analysis pass's share of a piece's work (pass 2 blurs and encodes)
+
+
 def _bokeh_piece(
     base: Path, b0: int, frames: int, fps: float, alpha: Path, depth: Path | None, dst: Path, p: dict, fmt: dict, ctx_info: dict
 ) -> dict:
@@ -262,6 +268,7 @@ def _bokeh_piece(
             sigmas.append(grain_sigma_luma(now_y, a, prev_y if pair else None))
         prev_y = y_of(pl[0]) * 255.0 if p["grain"] and (i + 1) in gpicks else None
         src_flicker.add(small, ~hole_mask(a_s, grow), bool(static[i]) if i < len(static) else True)
+        tick(PASS1_SHARE * (i + 1))  # progress inside the piece: the analysis pass is the first quarter
     still = sum(1 for s in static[:frames] if s) >= STATIC_SHARE * frames
     plate = clean_plate(samples, sample_a, grow) if still and samples else None
     del samples, sample_a
@@ -441,6 +448,7 @@ def _bokeh_piece(
                 if ho is not None and hs is not None:
                     halos.append(ho)
                     halos_src.append(hs)
+            tick(PASS1_SHARE * frames + (1 - PASS1_SHARE) * (i + 1), image=out, at=i + 1)  # the frame just made (live, throttled)
             try:
                 proc.stdin.write(join_planes(*planes))
             except BrokenPipeError:
@@ -664,6 +672,8 @@ def bokeh(ctx: Ctx) -> None:
     mezz: dict[str, dict] = {}
     bound = None
     rhash = None
+    total = sum(q.frames for q, _, _ in placed)
+    before = 0
     try:
         bspans = load_spans(ctx)
         for k, (p, _, _) in enumerate(placed):
@@ -702,7 +712,8 @@ def bokeh(ctx: Ctx) -> None:
                 elif writer:
                     mezz[key] = mezzanine.skip_piece(p.frames, reason)
                 log(f"bokeh: piece {key} passed through ({reason}){' with the skin retouch' if skin_file else ''}")
-                ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
+                before += p.frames
+                ctx.events.progress(piece=k, pieces=len(placed), frames=before, fraction=before / max(1, total))
                 continue
             if bound is None:
                 bound = ctx.engines.select("depth")
@@ -733,7 +744,9 @@ def bokeh(ctx: Ctx) -> None:
             else:
                 info = {"static": _frame_flags(track, s0, p.frames, out_fps, offset)[0], "track": track, "s0": s0}
                 info["t0"] = p.src0
-                rec |= _bokeh_piece(base, b0, p.frames, out_fps, alpha, depth, dst, params, fmt, info)
+                with ctx.events.piece(piece=k, pieces=len(placed), before=before, frames=p.frames, total=total,
+                                      t_out0=p.out0, fps=out_fps):  # fmt: skip
+                    rec |= _bokeh_piece(base, b0, p.frames, out_fps, alpha, depth, dst, params, fmt, info)
                 scratch = ctx.w("scratch") / f"bokeh-{os.getpid()}-{key}.mkv"
                 _link(dst, scratch)
                 cache.put(
@@ -748,7 +761,8 @@ def bokeh(ctx: Ctx) -> None:
                 f"{rec['source_flicker']}), subject changed {rec['subject_changed']}"
             )
             ctx.events.frame(dst, t=p.frames / 2 / out_fps, piece=k, t_out=p.out0 + p.frames / 2 / out_fps)  # live, throttled
-            ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
+            before += p.frames
+            ctx.events.progress(piece=k, pieces=len(placed), frames=before, fraction=before / max(1, total))
     finally:
         release_models()
     for f in out_dir.glob("*.mkv"):

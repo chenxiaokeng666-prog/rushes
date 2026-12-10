@@ -21,6 +21,7 @@ is not used, only its chunk's.
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import unicodedata
 from collections.abc import Callable
@@ -28,8 +29,10 @@ from pathlib import Path
 
 import numpy as np
 
+from .trims import ALIGN_LANGS
+
 MODEL_ID = "wav2vec2-base-960h-onnx"
-LANGS = ("en",)
+LANGS = ALIGN_LANGS
 RATE = 16000
 HOP = 320  # samples per output frame (20 ms)
 CHUNK_S = 25.0
@@ -45,6 +48,52 @@ MIN_ROOM_S = 0.02  # an unaligned word needs at least this much room between the
 VOCAB = ["<pad>", "<s>", "</s>", "<unk>", "|", *"ETAONIHSRDLUMWCFGYPBVK", "'", *"XJQZ"]
 _IDX = {c: i for i, c in enumerate(VOCAB)}
 BLANK = 0
+
+
+def have_onnxruntime() -> bool:
+    """The ``align`` extra (onnxruntime) is installed."""
+    return importlib.util.find_spec("onnxruntime") is not None
+
+
+def readiness(registry: list[dict] | None = None) -> tuple[str, str] | None:
+    """Why word alignment (and so word-level trims: fillers, repeats, false starts) cannot run on this install, as
+    ``(problem, fix)`` with one command line that fixes everything missing, or None when it can. Offline: never
+    fetches. The language is separate (`language_note`): it is a fact of the take, not of the install."""
+    from . import models  # noqa: PLC0415
+
+    reg = models.load() if registry is None else registry
+    pip = 'pip install "rushes[align]"'
+    fetch = models.fix_for([MODEL_ID], reg)
+    model_ok = not model_missing(reg)
+    if not have_onnxruntime():
+        return "onnxruntime is not installed (the align extra)", pip if model_ok else f"{pip} && {fetch}"
+    if not model_ok:
+        return "model not fetched", fetch
+    return None
+
+
+def model_missing(registry: list[dict] | None = None) -> bool:
+    """The aligner model is not fetched (offline check)."""
+    from . import models  # noqa: PLC0415
+    from .contract import RushesError  # noqa: PLC0415
+
+    try:
+        return models.status(models._entry(MODEL_ID, registry)) != "fetched"
+    except RushesError:  # a registry without the aligner (a test's toy registry): not fetched
+        return True
+
+
+def language_note(lang: str) -> tuple[str, str] | None:
+    """``(problem, option)`` when there is no aligner for ``lang``, so word-level trims stay in on such a take (no
+    install fixes that), else None."""
+    if lang in LANGS:
+        return None
+    return (
+        f"no word aligner for language {lang!r} (only {', '.join(LANGS)} so far)",
+        'set cut.fillers = "keep" (and cut.repeats, cut.false_starts) to drop this note, or give exact word times '
+        "in a transcript.json sidecar",
+    )
+
 
 Emitter = Callable[[np.ndarray], np.ndarray]  # 16 kHz mono float samples -> (frames, len(VOCAB)) log-probabilities
 

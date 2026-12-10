@@ -35,15 +35,69 @@ def test_reject_a_move_writes_a_veto_and_applying_twice_changes_nothing(tmp_path
     assert fb.apply(p, doc, r["edits"], graphics_anchors={})["edits"] == r["edits"]
 
 
-def test_a_move_takes_approve_or_reject_not_change(tmp_path):
+def test_a_move_change_takes_only_its_framing(tmp_path):
     ctx = _run_folder(tmp_path)
     _events(ctx)
     p = _pack(ctx, tmp_path)
     m = p["moves"][0]
-    errs = fb.check_entry({"id": m["id"], "action": "change", "params": {"scale": 1.2}}, fb._index(p))
-    assert errs and "approve or reject" in " ".join(errs)
+    idx = fb._index(p)
+    assert fb.check_entry({"id": m["id"], "action": "change", "params": {"scale": 1.2, "centre": [0.4, 0.5]}}, idx) == []
+    for bad in ({"zoom": 2}, {"scale": 0.5}, {"scale": 9}, {"centre": [0.5]}, {"centre": [2, 0.5]}, {"scale": True}, {}):
+        errs = fb.check_entry({"id": m["id"], "action": "change", "params": bad}, idx)
+        assert errs, bad
     with pytest.raises(RushesError):
         fb.apply(p, {"schema": "rushes.feedback/1", "decisions": [{"id": m["id"], "action": "change", "params": {}}]}, {})
+    assert fb.check_entry({"id": m["id"], "action": "change", "text": "x"}, idx)  # text is not a move's field
+
+
+def test_a_framing_maps_to_edits_and_replaces_a_veto(tmp_path):
+    ctx = _run_folder(tmp_path)
+    _events(ctx)
+    p = _pack(ctx, tmp_path)
+    m = next(e for e in p["moves"] if e["kind"] == "punch-in")
+    assert m["centre"] and len(m["centre"]) == 2  # the pack carries the framing the studio draws
+    t = round(m["src"], 3)
+    veto = {"schema": "rushes.feedback/1", "decisions": [{"id": m["id"], "action": "reject"}]}
+    r = fb.apply(p, veto, {}, graphics_anchors={})
+    doc = {
+        "schema": "rushes.feedback/1",
+        "decisions": [{"id": m["id"], "action": "change", "params": {"centre": [0.4, 0.45], "scale": 1.3}}],
+    }
+    r = fb.apply(p, doc, r["edits"], graphics_anchors={})
+    assert r["edits"]["moves"] == [{"kind": "punch-in", "t": t, "centre": [0.4, 0.45], "scale": 1.3}]
+    assert r["changes"][0]["source"] == m["id"]
+    assert fb.apply(p, doc, r["edits"], graphics_anchors={})["edits"] == r["edits"]
+
+
+def test_the_stage_honours_a_framing_within_the_headroom(tmp_path):
+    ctx = _run_folder(tmp_path)
+    _events(ctx)
+    before = read_artifact(ctx.w("moves.json"), "moves")
+    punch = next(m for m in before["moves"] if m["kind"] == "punch-in")
+    edit = {"kind": "punch-in", "t": round(punch["src0"], 3), "centre": [0.0, 0.0], "scale": 3.0}
+    (ctx.take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "moves": [edit]}))
+    _events(ctx)
+    after = {m["id"]: m for m in read_artifact(ctx.w("moves.json"), "moves")["moves"]}
+    m = after[punch["id"]]  # the same id: a framing changes the move, not which move it is
+    assert m["scale0"] == m["scale1"] and 1.0 <= m["scale1"] <= 3.0  # 3x asked: capped by the headroom
+    assert m["rev"] != punch["rev"] and "framed in review" in m["reason"]
+    h = 0.5 / m["scale1"]
+    assert m["centre"][0] == m["centre"][1] and abs(m["centre"][1][0] - h) < 1e-3 and abs(m["centre"][1][1] - h) < 1e-3
+    others = {k: v for k, v in after.items() if k != punch["id"]}
+    assert all(before_m["rev"] == others[before_m["id"]]["rev"] for before_m in before["moves"] if before_m["id"] in others)
+
+
+def test_reframe_keeps_the_crop_inside_and_the_push_start_wide():
+    from rushes.picture.moves import reframe
+
+    push = {"kind": "push-in", "scale0": 1.0, "scale1": 1.1, "centre": [[0.5, 0.5], [0.5, 0.45]], "reason": "r"}
+    reframe(push, {"kind": "push-in", "t": 1.0, "scale": 1.4, "centre": [0.9, 0.1]}, cap=1.25, head=2.0)
+    assert push["scale0"] == 1.0 and push["scale1"] == 1.25 and push["centre"][0] == [0.5, 0.5]
+    assert push["centre"][1] == [1 - 0.4, 0.4] and push["upscale"] == 0.625
+    punch = {"kind": "punch-in", "scale0": 1.2, "scale1": 1.2, "centre": [[0.5, 0.4], [0.5, 0.4]], "reason": "r"}
+    reframe(punch, {"kind": "punch-in", "t": 1.0, "centre": [0.3, 0.55]}, cap=2.0, head=2.0)
+    assert punch["scale0"] == punch["scale1"] == 1.2 and punch["centre"][0] == punch["centre"][1]
+    assert punch["centre"][1] == pytest.approx([0.5 / 1.2, 0.55], abs=1e-6)  # x pulled in so the crop stays inside
 
 
 def test_the_stage_honours_a_veto_and_keeps_the_other_ids(tmp_path):

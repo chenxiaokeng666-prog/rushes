@@ -15,15 +15,22 @@ the camera instead.
   so it never wobbles), sized relative to the face: the face is `face_share` (default 50 %) of the height of a 16:9
   rounded frame, 42 % of a circle; the cut-out takes a wide crop from above the head down to the bottom of the picture. Without a face track
   (analyze skipped, no face engine) the whole picture is used.
-- **Corner**: kept pieces are joined into sentence groups (a new group starts where a piece shares no sentence with
+- **Corner**: with `corner = "auto"`, the median head yaw in each sentence group's take-time source spans chooses its
+  side: a face looking image-left goes on the left, and a face looking image-right goes on the right, so the speaker
+  faces into the frame. The values come from the existing, smoothed analyze face track. A deadband and hysteresis
+  suppress pose jitter; missing pose preserves the previous side. Kept pieces are joined into sentence groups (a new
+  group starts where a piece shares no sentence with
   the one before). Each group's two bottom corners are scored on the screen under them (edge density plus 4 x frame
   difference, 4 samples a second, 480 px wide, mapped through `picture.fit`). All groups are scored in one decode of
   the screen, which stops after the last kept piece; a screen that cannot be read is recorded in `score_error` and
-  every corner counts as calm. The overlay starts bottom-right,
-  or on the calmer side when bottom-right is busy, and moves only between sentence groups, never mid-sentence: when
+  every corner counts as calm. Screen busyness breaks only a frontal gaze tie and may move an automatic placement
+  only between sentence groups, never mid-sentence: when
   its corner scores above `busy`, the other scores below `calm_ratio` of it, and at least `min_dwell` seconds have
-  passed since it was placed. A group where both corners score above `hide_busy` shows no overlay. The corner and the
-  last placement time carry through skipped pieces and hidden groups, so `min_dwell` holds across them.
+  passed since it was placed. Gaze-driven moves observe the same dwell. A group where both corners score above
+  `hide_busy` shows no overlay. The corner and the
+  last placement time carry through skipped pieces and hidden groups, so `min_dwell` holds across them. An explicit
+  `bottom-left`, `bottom-right`, `top-left` or `top-right` pins the card: busyness neither moves nor hides it. `left`
+  and `right` are aliases for the corresponding bottom corner.
 - **Size**: the rounded and cut-out overlays are `size` of the frame width across; the circle is 0.7 x that, about the
   same area as the rounded frame.
 - **Styles**: `rounded` (default; an analytic anti-aliased rounded rectangle with a faint 1.5 px inset ring at 1080p
@@ -51,11 +58,12 @@ Clips are not range-cached; they are rendered again whenever the stage re-runs.
 |---|---|---|
 | `camoverlay.enabled` | `false` | Run the stage (`true` in `screen-tutorial`). |
 | `camoverlay.style` | `"rounded"` | `rounded`, `circle` or `cutout` (needs `matte.enabled`). |
+| `camoverlay.corner` | `"auto"` | `auto`, an explicit corner, or `left` / `right` (bottom aliases). Explicit values pin placement regardless of busyness. |
 | `camoverlay.size` | `0.22` | Overlay width as a share of the frame width. |
 | `camoverlay.margin` | `0.025` | Gap to the frame edges as a share of the frame width. |
 | `camoverlay.face_share` | `0.5` | Face height as a share of the rounded frame's height. |
-| `camoverlay.busy` | `0.05` | Corner score above which the corner under the overlay is busy. |
-| `camoverlay.calm_ratio` | `0.5` | The other corner must score below this share of the busy one. |
+| `camoverlay.busy` | `0.05` | Corner score above which the corner under the overlay is busy (range 0..5: edge density + 4 x frame difference). Used only by `auto`. |
+| `camoverlay.calm_ratio` | `0.5` | The other corner must score below this share (0..1) of the busy one. Used only by `auto`; it is a ratio, not a pinning control. |
 | `camoverlay.min_dwell` | `4.0` | Seconds in a corner before a move. |
 | `camoverlay.hide_busy` | `0.25` | Both corners above this: the overlay ducks out for that group. |
 | `camoverlay.morph_s` | `0.35` | Seconds of the pop in and out. |
@@ -72,7 +80,7 @@ Clips are not range-cached; they are rendered again whenever the stage re-runs.
   overlay plus room for its shadow, in output time). The render composites it in its window; graphics and captions ask
   `overlays.boxes_between` and keep clear of it. Cleared when the stage starts.
 - `work/camoverlay.json` (`rushes.camoverlay/1`): per piece (drawn with its style, or skipped with a reason), per
-  sentence group (times, corner scores, corner), the framing crops, the overlays, and when they apply `warning`
+  sentence group (times, corner scores, corner and placement reason), the framing crops, the overlays, and when they apply `warning`
   (camera mostly lost) and `score_error` (screen unreadable). Its inputs are keyed on `matte.json`, which changes
   whenever the matte stage's alpha files can.
 
@@ -81,6 +89,7 @@ Clips are not range-cached; they are rendered again whenever the stage re-runs.
 ```
 rushes run <take> --profile screen-tutorial
 rushes run <take> --profile screen-tutorial --set camoverlay.style=circle --only camoverlay render
+rushes run <take> --profile screen-tutorial --set camoverlay.corner=bottom-left --only camoverlay render
 rushes run <take> --profile screen-tutorial --set matte.enabled=true --set camoverlay.style=cutout
 rushes run <take> --profile screen-tutorial --set camoverlay.min_dwell=8 --set camoverlay.hide_busy=0.4
 ```

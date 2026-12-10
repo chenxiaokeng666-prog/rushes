@@ -11,6 +11,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from rushes.engines.face import pose
 from rushes.media import count_frames, probe, video_stream
 from rushes.picture import camoverlay as C
 
@@ -18,7 +19,15 @@ from .conftest import has_ffmpeg
 
 ffmpeg_only = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 
-CFG = {"busy": 0.05, "calm_ratio": 0.5, "min_dwell": 4.0, "hide_busy": 0.25, "morph_s": 0.35, "shadow": True}
+CFG = {
+    "corner": "auto",
+    "busy": 0.05,
+    "calm_ratio": 0.5,
+    "min_dwell": 4.0,
+    "hide_busy": 0.25,
+    "morph_s": 0.35,
+    "shadow": True,
+}
 
 
 def _track(box, n=20, missing=()):  # noqa: ANN001
@@ -67,6 +76,82 @@ def test_sentence_groups_join_pieces_that_share_a_sentence():
 
 
 # ------------------------------------------------------------------------------------------------- corner choice
+@pytest.mark.parametrize(("yaw", "side"), [(-0.4, "left"), (0.4, "right")])
+def test_speaker_yaw_sets_the_auto_corner(yaw, side):
+    track = _track([0.4, 0.2, 0.2, 0.4])
+    for face in track["faces"]:
+        face["yaw"] = yaw
+    groups = [{"t0": 0.0, "t1": 3.0}]
+    calm = {"right": [0.01], "left": [0.01]}
+    decisions = C.corner_decisions(groups, calm, CFG, track, [[(0.0, 3.0)]])
+    assert decisions[0]["corner"] == side
+    assert f"yaw {yaw:+.2f}" in decisions[0]["reason"]
+
+
+def test_landmark_yaw_sign_maps_image_left_nose_to_left_corner():
+    yaw, _pitch, _eyes = pose((0.3, 0.3), (0.7, 0.3), (0.4, 0.5), (0.5, 0.7))
+    track = _track([0.4, 0.2, 0.2, 0.4], n=1)
+    track["faces"][0]["yaw"] = yaw
+    decisions = C.corner_decisions([{"t0": 0.0, "t1": 2.0}], {"right": [0.0], "left": [0.0]}, CFG, track, [[(0.0, 2.0)]])
+    assert yaw < 0 and decisions[0]["corner"] == "left"
+
+
+def test_auto_corner_follows_group_yaw_over_time_and_uses_source_spans():
+    track = _track([0.4, 0.2, 0.2, 0.4], n=60)
+    for face in track["faces"]:
+        face["yaw"] = 0.4 if face["t"] < 3.0 else (-0.4 if 6.0 <= face["t"] < 9.0 else 0.0)
+    groups = _groups([3.0, 3.0])
+    calm = {"right": [0.01, 0.01], "left": [0.01, 0.01]}
+    decisions = C.corner_decisions(groups, calm, {**CFG, "min_dwell": 2.0}, track, [[(6, 9)], [(0, 3)]])
+    assert [d["corner"] for d in decisions] == ["left", "right"]
+
+
+def test_confident_gaze_beats_busyness_and_gaze_move_obeys_min_dwell():
+    track = _track([0.4, 0.2, 0.2, 0.4], n=40)
+    for face in track["faces"]:
+        face["yaw"] = -0.4 if face["t"] < 1.0 else 0.4
+    groups = _groups([1.0, 3.0, 2.0])
+    scores = {"left": [0.2, 0.2, 0.2], "right": [0.01, 0.01, 0.01]}
+    spans = [[(0, 1)], [(1, 4)], [(4, 6)]]
+    decisions = C.corner_decisions(groups, scores, {**CFG, "min_dwell": 4.0}, track, spans)
+    assert [d["corner"] for d in decisions] == ["left", "left", "right"]
+
+
+def test_yaw_deadband_does_not_jitter_and_no_face_preserves_side():
+    track = _track([0.4, 0.2, 0.2, 0.4], n=20)
+    yaws = [-0.4] * 5 + [0.07] * 5 + [None] * 5 + [0.4] * 5
+    for face, yaw in zip(track["faces"], yaws):
+        face["yaw"] = yaw
+        if yaw is None:
+            face["box"] = None
+    groups = _groups([1.0, 1.0, 1.0, 1.0])
+    # Busyness would move left -> right in the hysteresis and missing-pose groups if it were allowed to override gaze.
+    scores = {"left": [0.0, 0.2, 0.2, 0.0], "right": [0.0, 0.0, 0.0, 0.0]}
+    spans = [[(i, i + 1)] for i in range(4)]
+    decisions = C.corner_decisions(groups, scores, {**CFG, "min_dwell": 0.0}, track, spans)
+    assert [d["corner"] for d in decisions] == ["left", "left", "left", "right"]
+
+
+def test_frontal_yaw_uses_busyness_as_tiebreak():
+    track = _track([0.4, 0.2, 0.2, 0.4], n=5)
+    for face in track["faces"]:
+        face["yaw"] = 0.0
+    decisions = C.corner_decisions([{"t0": 0.0, "t1": 1.0}], {"right": [0.2], "left": [0.01]}, CFG, track, [[(0.0, 1.0)]])
+    assert decisions[0]["corner"] == "left"
+
+
+@pytest.mark.parametrize(
+    ("configured", "corner"),
+    [("left", "bottom-left"), ("right", "bottom-right"), ("top-left", "top-left"), ("top-right", "top-right")],
+)
+def test_explicit_corner_is_never_moved_or_hidden_by_busyness(configured, corner):
+    groups = [{"t0": float(i * 5), "t1": float(i * 5 + 5)} for i in range(3)]
+    scores = {"right": [1.0, 0.0, 1.0], "left": [0.0, 1.0, 1.0]}
+    decisions = C.corner_decisions(groups, scores, {**CFG, "corner": configured}, {})
+    assert [d["corner"] for d in decisions] == [corner] * 3
+    assert all(d["reason"] == f"camoverlay.corner = {configured!r} pins {corner}" for d in decisions)
+
+
 def test_moves_to_the_calmer_corner_only_when_its_own_is_busy():
     groups = [{"t0": float(i * 5), "t1": float(i * 5 + 5)} for i in range(4)]
     calm = {"right": [0.01] * 4, "left": [0.01] * 4}
@@ -451,7 +536,13 @@ def _stage_ctx(
     write_artifact(ctx.w("edl.json"), "edl", edl)
     faces = [{"t": i / 5, "box": FACE if present(i / 5) else None} for i in range(30)]
     for f in faces:
-        f |= {"score": 0.9 if f["box"] else None, "yaw": None, "pitch": None, "frontal": bool(f["box"]), "n": int(bool(f["box"]))}
+        f |= {
+            "score": 0.9 if f["box"] else None,
+            "yaw": 0.0 if f["box"] else None,
+            "pitch": 0.0 if f["box"] else None,
+            "frontal": bool(f["box"]),
+            "n": int(bool(f["box"])),
+        }
     rec = {"rush": "x", "offset": 0.0, "samples": 30, "size": [320, 180], "face_engine": "face/fake", "face_reason": None}
     rec |= {"faces": faces, "scenes": [], "activity": [{"t": float(s), "value": 0.01} for s in range(6)]}
     rec["face_stats"] = {"samples": 30, "found": 1.0, "present": 1.0, "median_box": FACE, "jitter": 0.0}
@@ -774,3 +865,72 @@ def test_qa_reports_camoverlay_notices_without_failing(ctx_factory):
     r = qa.QARun(ctx=ctx, Q={}, master=Path("unused.mp4"), probe={})
     qa.notice_family(r)
     assert r.notices == ["camoverlay: camera lost for 80 % of the edit"] and r.gates == {}
+
+
+# ------------------------------------------------------------------------------------------------- card dissolves
+def test_joins_with_the_flag_mix_the_two_frames_around_the_cut_and_keep_the_count():
+    def run(v, n):  # a run of n identical frames of value v
+        return iter([np.full((2, 2, 3), v, np.uint8) for _ in range(n)])
+
+    out = list(C.dissolve_joins([(run(0, 5), False), (run(90, 4), True), (run(90, 3), False), (run(30, 3), True)]))
+    assert len(out) == 15  # nothing added or lost
+    vals = [int(f[0, 0, 0]) for f in out]
+    assert vals[:4] == [0, 0, 0, 0] and vals[4] == 30 and vals[5] == 60  # 2/3 old + 1/3 new, then 1/3 old + 2/3 new
+    assert vals[6:11] == [90, 90, 90, 90, 90]  # the unflagged join is a plain cut
+    assert vals[11] == 70 and vals[12] == 50 and vals[13:] == [30, 30]
+
+
+@ffmpeg_only
+def test_render_run_dissolves_a_flagged_join_and_keeps_the_frame_count(tmp_path):
+    cam = tmp_path / "cam.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30", "-t", 2, "-pix_fmt", "yuv420p", cam)
+    run = {
+        "style": "rounded", "size": [640, 360], "fps": 30.0, "box": [400, 230, 220, 120], "overlay": [20, 20, 140, 80],
+        "crop": [40, 0, 240, 136], "enter": True, "exit": True,
+        "sources": [{"path": str(cam), "f0": 5, "frames": 20}, {"path": str(cam), "f0": 40, "frames": 13, "dissolve": True}],
+    }  # fmt: skip
+    dst = tmp_path / "cam-0000.mov"
+    C.render_run(run, CFG, dst)
+    assert count_frames(dst) == 33
+
+
+def test_styled_rgba_frames_dissolve_alpha_and_colour_with_the_same_weights():
+    """A cut-out's silhouette (alpha) and shadow move with the picture: the mix is of premultiplied RGBA."""
+
+    def run(rgb, alpha, n):
+        f = np.zeros((2, 2, 4), np.uint8)
+        f[..., :3], f[..., 3] = rgb, alpha
+        return iter([f.copy() for _ in range(n)])
+
+    out = list(C.dissolve_joins([(run((200, 0, 0), 255, 3), False), (run((0, 0, 200), 0, 3), True)]))
+    assert len(out) == 6
+    a2, b0 = out[2], out[3]  # the last frame before and the first after the cut
+    assert int(a2[0, 0, 3]) == 170 and int(b0[0, 0, 3]) == 85  # alpha: 2/3 * 255 + 1/3 * 0, then 1/3 * 255 + 2/3 * 0
+    assert tuple(int(v) for v in a2[0, 0, :3]) == (200, 0, 0)  # colour stays the visible picture's, not darkened
+    assert int(b0[0, 0, 0]) == 200 and int(b0[0, 0, 2]) == 0
+    assert int(out[1][0, 0, 3]) == 255 and int(out[4][0, 0, 3]) == 0  # the frames either side are untouched
+
+    both = list(C.dissolve_joins([(run((90, 90, 90), 255, 2), False), (run((30, 30, 30), 255, 2), True)]))
+    assert [int(f[0, 0, 0]) for f in both] == [90, 70, 50, 30] and all(int(f[0, 0, 3]) == 255 for f in both)
+
+
+@ffmpeg_only
+def test_a_cutout_card_dissolves_its_silhouette_across_a_covered_cut(tmp_path):
+    cam = tmp_path / "cam.mp4"
+    _ff("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30", "-t", 2, "-pix_fmt", "yuv420p", cam)
+    left, right = tmp_path / "left.mkv", tmp_path / "right.mkv"
+    for path, x in ((left, 0), (right, 160)):
+        _ff("-f", "lavfi", "-i", f"color=c=black:s=320x180:r=30:d=2,drawbox=x={x}:y=0:w=160:h=180:color=white:t=fill",
+            "-c:v", "ffv1", path)  # fmt: skip
+    run = {
+        "style": "cutout", "size": [640, 360], "fps": 30.0, "box": [0, 0, 160, 90], "overlay": [0, 0, 160, 90],
+        "crop": [0, 0, 320, 180], "enter": False, "exit": False,
+        "sources": [{"path": str(cam), "f0": 0, "frames": 10, "alpha": str(left)},
+                    {"path": str(cam), "f0": 10, "frames": 10, "alpha": str(right), "dissolve": True}],
+    }  # fmt: skip
+    dst = tmp_path / "cut.mov"
+    C.render_run(run, {**CFG, "shadow": False}, dst)
+    assert count_frames(dst) == 20
+    left_px = [int(_alpha_of(dst, 160, 90, f)[45, 40]) for f in (8, 9, 10, 11)]  # inside the left half of the card
+    assert left_px[0] > 250 and left_px[3] < 5  # silhouette: there, then gone
+    assert 150 < left_px[1] < 190 and 75 < left_px[2] < 95  # 2/3 and 1/3, not a hard switch

@@ -1,0 +1,56 @@
+{
+  "name": "subscribe/clean",
+  "kind": "subscribe",
+  "licence": "Apache-2.0",
+  "description": "A quiet, silent subscribe and bell click in a small neutral pill.",
+  "params": {},
+  "box": {
+    "w": 0.28,
+    "h": 0.14
+  },
+  "anchors": [
+    "bottom-right",
+    "bottom-left",
+    "top-right",
+    "top-left"
+  ],
+  "hold": {
+    "min": 3.0,
+    "max": 3.0
+  },
+  "colors": {
+    "text": "#f7f8fa",
+    "surface": "#17191ee8",
+    "accent": "#c8cdd5"
+  },
+  "motion": {
+    "arrive": {
+      "ease": "power4.out",
+      "from": "below",
+      "overlap_frames": 1,
+      "delay": 0.0
+    },
+    "exit": {
+      "ease": "power4.in",
+      "duration": 0.3
+    },
+    "weights": {
+      "heavy": {
+        "travel": 0.035,
+        "duration": 0.18
+      },
+      "normal": {
+        "travel": 0.025,
+        "duration": 0.14
+      },
+      "light": {
+        "travel": 0.02,
+        "duration": 0.11
+      }
+    },
+    "blur": {
+      "text": 8,
+      "surface": 16
+    }
+  }
+}

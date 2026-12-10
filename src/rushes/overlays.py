@@ -31,9 +31,11 @@ def _file(ctx: "Ctx", owner: str) -> Path:
 
 def live(ctx: "Ctx", owner: str) -> bool:
     """True when ``owner``'s overlays belong to this config: the stage is not in ``stages.skip`` and not switched off
-    (``<owner>.enabled = false``). A run that starts after it (``--from render``, ``--only render``) never re-runs, so
-    never clears, a stage that was turned off: its old file stays on disk but is not composited, keyed or avoided."""
-    return owner not in (ctx.p("stages.skip") or []) and ctx.p(f"{owner}.enabled", True) is not False
+    (``<owner>.enabled = false``; the chapter strip uses ``chapters.strip``). A run that starts after it
+    (``--from render``, ``--only render``) never re-runs, so never clears, a stage that was turned off: its old file
+    stays on disk but is not composited, keyed or avoided."""
+    enabled = ctx.p("chapters.strip", False) if owner == "chapterstrip" else ctx.p(f"{owner}.enabled", True)
+    return owner not in (ctx.p("stages.skip") or []) and enabled is not False
 
 
 def files(ctx: "Ctx") -> list[Path]:
@@ -76,6 +78,10 @@ def register(
     style: str | None = None,
     layer: str | None = None,
     fade: tuple[float, float] | None = None,
+    corner: str | None = None,
+    reason: str | None = None,
+    params: dict | None = None,
+    ease: str | None = None,
 ) -> None:
     """Add (or replace, by ``id``) an overlay of the running stage shown from output time ``out0`` to ``out1`` in ``box``
     (x, y, w, h, each 0..1 of the frame). ``clip`` is a video or a still image, or None when the file comes later. A
@@ -109,6 +115,14 @@ def register(
         extra["layer"] = str(layer)  # "base": part of the picture (a B-roll), not a floating box to keep clear of
     if fade:
         extra["fade"] = {"in": max(0.0, float(fade[0])), "out": max(0.0, float(fade[1]))}  # alpha fades, seconds
+        if ease and ease != "linear":
+            extra["fade"]["ease"] = ease  # smoothstep instead of a straight line
+    if corner is not None:
+        extra["corner"] = str(corner)
+    if reason is not None:
+        extra["reason"] = str(reason)
+    if params is not None:
+        extra["params"] = dict(params)
     entry = {
         "id": id,
         "kind": kind,
@@ -136,8 +150,12 @@ def active(ctx: "Ctx", t: float) -> list[dict]:
     return sorted(on, key=lambda o: (int(o.get("z", 0) or 0), str(o["id"])))
 
 
-def boxes_between(ctx: "Ctx", t0: float, t1: float) -> list[tuple]:
+def boxes_between(ctx: "Ctx", t0: float, t1: float, owners: set[str] | frozenset[str] | None = None) -> list[tuple]:
     """Boxes ``(x, y, w, h)`` of floating overlays visible at any time in ``[t0, t1)``, bottom to top."""
-    on = [o for o in floating(load(ctx)) if o["out0"] < t1 and t0 < o["out1"] and o.get("box")]
+    on = [
+        o
+        for o in floating(load(ctx))
+        if (owners is None or o.get("owner") in owners) and o["out0"] < t1 and t0 < o["out1"] and o.get("box")
+    ]
     on.sort(key=lambda o: (int(o.get("z", 0) or 0), str(o["id"])))
     return [(o["box"]["x"], o["box"]["y"], o["box"]["w"], o["box"]["h"]) for o in on]

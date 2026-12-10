@@ -12,6 +12,7 @@ left above max_pause, no stutter pieces, frame-accurate boundaries (so picture a
 
 from __future__ import annotations
 
+import importlib
 import math
 import re
 from pathlib import Path
@@ -140,6 +141,43 @@ def snap(pieces: list[dict], fps: float, duration: float) -> None:
         p["src0"], p["src1"] = round(p["src0"], 4), round(p["src1"], 4)
 
 
+def drop_slivers(
+    pieces: list[dict], words: list[dict], fps: float, duration: float, forbidden: list[tuple[float, float]] | None = None
+) -> list[dict]:
+    """Drop sub-120 ms pause remnants; keep ones holding a whole word and grow them into safe adjacent gaps."""
+    forbidden = forbidden or []
+    out = [
+        p
+        for p in pieces
+        if p["src1"] - p["src0"] >= 0.12 - 1e-6 or any(p["src0"] <= w["t0"] and w["t1"] <= p["src1"] for w in words)
+    ]
+    for k, p in enumerate(out):
+        short = 0.12 - (p["src1"] - p["src0"])
+        if short <= 1e-6:  # float noise: 0.12 s at 25/50 fps can read 0.11999999999999988
+            continue
+        lo = out[k - 1]["src1"] if k else 0.0
+        hi = out[k + 1]["src0"] if k + 1 < len(out) else duration
+        for a, b in forbidden:
+            if b <= p["src0"]:
+                lo = max(lo, b)
+            elif a < p["src0"] < b:
+                lo = p["src0"]
+            if a >= p["src1"]:
+                hi = min(hi, a)
+            elif a < p["src1"] < b:
+                hi = p["src1"]
+        need = math.ceil(short * fps - 1e-6)
+        left_avail = max(0, math.floor((p["src0"] - lo) * fps + 1e-6))
+        right_avail = max(0, math.floor((hi - p["src1"]) * fps + 1e-6))
+        left = min(left_avail, need // 2)
+        right = min(right_avail, need - left)
+        left += min(left_avail - left, need - left - right)
+        right += min(right_avail - right, need - left - right)
+        p["src0"] = round(p["src0"] - left / fps, 4)
+        p["src1"] = round(p["src1"] + right / fps, 4)
+    return out
+
+
 def merge_small(pieces: list[dict], E: dict, forbidden: list[tuple[float, float]] | None = None) -> list[dict]:
     """Join abutting pieces; grow pieces shorter than min_piece into the free space around them (never into cut speech)."""
     forbidden = forbidden or []
@@ -153,7 +191,7 @@ def merge_small(pieces: list[dict], E: dict, forbidden: list[tuple[float, float]
             out.append(dict(p, sids=list(p["sids"])))
     for k, p in enumerate(out):
         short = E["min_piece"] - (p["src1"] - p["src0"])
-        if short <= 0:
+        if short <= 1e-6:  # float noise: 0.12 s at 25/50 fps can read 0.11999999999999988
             continue
         hi = out[k + 1]["src0"] if k + 1 < len(out) else p["src1"] + short
         lo = out[k - 1]["src1"] if k > 0 else 0.0
@@ -199,7 +237,7 @@ def validate(
     for a, b in zip(pieces, pieces[1:]):
         if b["src0"] < a["src1"] - 1e-6:
             rej.append(f"pieces overlap at {b['src0']:.2f}s")
-    if any(p["src1"] - p["src0"] < 0.12 for p in pieces):
+    if any(p["src1"] - p["src0"] < 0.12 - 1e-6 for p in pieces):
         rej.append("stutter: a piece shorter than 120 ms")
     for i in sorted(removed):
         w = words[i]
@@ -350,6 +388,54 @@ def pf5_notice(profile) -> None:  # noqa: ANN001 - rushes.profiles.Profile
         log(f"cut: the built-in {on[0][1]} profile now removes {what} inside sentences (v0.3); set {keys} to opt out")
 
 
+def unaligned_notice(ctx: Ctx, tr: dict) -> None:
+    """Trims the profile removes stay in because the word times are not aligned: one log line and one ``notice``
+    event per run (findings #34/#37: never a silent skip), unless transcribe already said so this run. The hint names
+    only what is missing: transcribe.json ``align`` records it (problem, fix, ``rerun``: the next run after the fix
+    re-transcribes and aligns, ``level``, ``missing`` model ids: the event's ``models``). A transcript without the record predates it: the advice then follows
+    transcribe.align and the language, and `rushes doctor` names what the install lacks."""
+    if trimlib.UNALIGNED_TOLD in ctx.model_notices:
+        return
+    rec = tr.get("align") or {}
+    lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
+    current = rec
+    if rec and not all(k in rec for k in ("problem", "fix", "rerun", "level")):
+        # Schema /1 predates the complete align record. Its advice describes the old run, not today's language,
+        # setting or install, so derive it again; keep its old model id below as event metadata for compatibility.
+        # Notice-only compatibility lookup: keep the optional aligner tree out of cut's stage code fingerprint.
+        align = importlib.import_module("rushes.align")
+        note = align.language_note(lang)
+        if note:
+            current = {"problem": note[0], "fix": note[1], "rerun": False, "level": "notice"}
+        elif str(ctx.p("transcribe.align", "auto")) == "none":
+            blocked = align.readiness()
+            fix = 'set transcribe.align = "auto"' + (f" and {blocked[1]}" if blocked else "")
+            current = {"problem": "transcribe.align = none", "fix": fix, "rerun": True, "level": "warning"}
+        elif (blocked := align.readiness()) is not None:
+            current = {"problem": blocked[0], "fix": blocked[1], "rerun": True, "level": "warning"}
+        else:
+            current = {}
+    level = str(current.get("level") or "warning")
+    if current.get("fix"):
+        problem = str(current.get("problem") or "")
+        fix = str(current["fix"]) + (", then run the take again (transcribe re-runs and aligns)" if current.get("rerun") else "")
+    elif lang not in trimlib.ALIGN_LANGS:  # first: no setting or install aligns this language
+        level, problem = "notice", f"no word aligner for language {lang!r}"
+        fix = 'set cut.fillers = "keep" (and cut.repeats, cut.false_starts) to drop this note'
+    elif str(ctx.p("transcribe.align", "auto")) == "none":
+        problem = "transcribe.align = none"
+        fix = 'set transcribe.align = "auto" (rushes doctor shows whether alignment can run here)'
+    else:
+        problem = "this transcript was made without alignment"
+        fix = "rushes doctor names what filler cuts need here; then rushes run <take> --from transcribe"
+    ctx.model_notices.add(trimlib.UNALIGNED_TOLD)
+    msg = f"cut: filler, repeat and false-start cuts stay in: word times are not aligned (timing {tr.get('timing') or 'asr'}"
+    msg += f"; {problem})" if problem else ")"
+    log(f"{'WARNING' if level == 'warning' else 'note'}: {msg}; {fix}")
+    missing = rec.get("missing") or ([rec["model"]] if rec.get("model") else [])
+    ctx.events.notice(level, msg, fix=fix, models=[str(m) for m in missing] or None)
+
+
 def word_trims(
     ctx: Ctx, words: list[dict], sent_of: dict[int, int], kept: set[int], ed: dict, E: dict
 ) -> tuple[list[dict], set[int], str, list[str]]:
@@ -391,10 +477,7 @@ def word_trims(
             if t["action"] == "cut" and not all(words[k].get("aligned", True) for k in near):
                 t["action"], t["why"] = "keep", "unaligned"
     if timing not in ("aligned", "sidecar"):
-        log(
-            f"cut: word-level trims need aligned word times (transcript timing: {timing}); keeping them. "
-            "Fix: rushes models fetch wav2vec2-base-960h-onnx and pip install 'rushes[align]' (transcribe.align)"
-        )
+        unaligned_notice(ctx, {**tr, "timing": timing})
         for t in found:
             if t["action"] == "cut":
                 t["action"], t["why"] = "keep", "unaligned"
@@ -479,7 +562,8 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     forbidden += [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
     pieces = merge_small(pieces, E, forbidden)
     snap(pieces, ing["fps"], ing["duration"])
-    pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
+    kept_words = [w for w in words if sent_of.get(w["i"]) in kept and w["i"] not in removed]
+    pieces = drop_slivers(pieces, kept_words, ing["fps"], ing["duration"], forbidden)
     if not pieces:
         raise StageFailed("the edit is empty (everything was cut); check edits.json, [retakes] and the transcript")
     out_fps = float(ctx.p("render.fps", 0) or 0) or float(ing["fps"])  # frame indices at the output rate
