@@ -12,6 +12,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { PROFILE_QUESTIONS, profileDraft, profileSlug, validateSaveBody } from './profile-builder.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -297,56 +298,23 @@ route('GET', '/media/{take}/{profile}/live/{stage}/{file}', (req, res, p) => {
 });
 
 // First-run profile builder. The mock keeps saves in memory, but uses the real API's question and response shapes.
-const PROFILE_QUESTIONS = readJson(path.join(HERE, 'profile-questions.json'));
-const profileDefaults = Object.fromEntries(PROFILE_QUESTIONS.map((q) => [q.id, q.default]));
 const mockProfiles = new Map();
-function profileDraft(given) {
-  if (!given || typeof given !== 'object' || Array.isArray(given)) return { toml: null, errors: ['Answers must be a JSON object'] };
-  const unknown = Object.keys(given).filter((k) => !(k in profileDefaults));
-  if (unknown.length) return { toml: null, errors: [`Unknown answer '${unknown[0]}'`] };
-  const a = { ...profileDefaults, ...given };
-  if (!/^[A-Za-z0-9][A-Za-z0-9 _-]*$/.test(a.name ?? '')) return { toml: null, errors: ['Profile name may use letters, numbers, spaces, underscores and hyphens only'] };
-  if (!/^#[0-9a-f]{6}$/i.test(a.accent_colour ?? '')) return { toml: null, errors: ['Accent colour must be written as #RRGGBB'] };
-  const allowed = { base_profile: PROFILE_QUESTIONS[1].choices, caption_position: ['top', 'middle', 'bottom'], caption_style: ['clean', 'highlight'], camoverlay_style: ['rounded', 'circle', 'cutout'], camoverlay_corner: ['auto', 'left', 'right'], pacing: ['calm', 'natural', 'tight'] };
-  for (const [key, choices] of Object.entries(allowed)) if (!choices.includes(a[key])) return { toml: null, errors: [`${key} must be one of: ${choices.join(', ')}`] };
-  const pos = { top: 0.16, middle: 0.7, bottom: 0.915 }[a.caption_position];
-  const pacing = { calm: [1.1, 8], natural: [0.75, 12], tight: [0.5, 20] }[a.pacing];
-  const lines = [
-    '# Built by `rushes profile new --ask`. Only settings that differ from the selected base are written.',
-    ...PROFILE_QUESTIONS.map((q) => `# Answer: ${q.label} = ${a[q.id] === '' || a[q.id] == null ? '(none)' : a[q.id]}`),
-    '', `name = ${JSON.stringify(a.name)}`, `description = ${JSON.stringify(a.description || `Profile for ${a.name}`)}`, `extends = ${JSON.stringify(a.base_profile)}`,
-    '', '[brand_values]', `accent_color = ${JSON.stringify(a.accent_colour)}`,
-    ...(a.brand_font_family ? [`font = ${JSON.stringify(a.brand_font_family)}`] : []),
-    '', '[ingest]', `audio_track = ${typeof a.audio_track === 'number' ? a.audio_track : JSON.stringify(a.audio_track)}`,
-    '', '[cut]', `max_pause = ${pacing[0]}`, `max_cuts_per_min = ${pacing[1]}`,
-    '', '[camoverlay]', `corner = ${JSON.stringify(a.camoverlay_corner)}`, `style = ${JSON.stringify(a.camoverlay_style)}`,
-    '', '[sound]', `ambience = ${JSON.stringify(a.ambience ? 'auto' : 'none')}`,
-    '', '[captions]', `position = ${pos}`, `style = ${JSON.stringify(a.caption_style)}`,
-  ];
-  if (a.intro || a.outro || a.render_fps || a.render_width || a.render_height) {
-    lines.push('', '[render]');
-    if (a.intro) lines.push(`intro = ${JSON.stringify(a.intro)}`);
-    if (a.outro) lines.push(`outro = ${JSON.stringify(a.outro)}`);
-    if (a.render_fps) lines.push(`fps = ${a.render_fps}`);
-    if (a.render_width) lines.push(`width = ${a.render_width}`);
-    if (a.render_height) lines.push(`height = ${a.render_height}`);
-  }
-  return { toml: `${lines.join('\n')}\n`, errors: [] };
-}
 route('GET', '/api/profile/questions', (req, res) => send(res, 200, env('profile questions', PROFILE_QUESTIONS)));
 route('POST', '/api/profile/draft', async (req, res) => {
   const b = await body(req);
   if (!b) return fail(res, 400, 'profile draft', 'usage', 'bad JSON', 'send a JSON body');
-  send(res, 200, env('profile draft', profileDraft(b.answers ?? b)));
+  send(res, 200, env('profile draft', profileDraft('answers' in b ? b.answers : b)));
 });
 route('POST', '/api/profile/save', async (req, res) => {
   const b = await body(req);
   if (!b) return fail(res, 400, 'profile save', 'usage', 'bad JSON', 'send a JSON body');
-  const answers = b.answers ?? Object.fromEntries(Object.entries(b).filter(([k]) => k !== 'overwrite'));
+  const save = validateSaveBody(b);
+  if (save.error) return fail(res, 400, 'profile save', 'usage', save.error, 'send answers and overwrite only');
+  const { answers } = save;
   const draft = profileDraft(answers);
   if (draft.errors.length) return fail(res, 400, 'profile save', 'usage', draft.errors[0], 'fix the profile answers and preview them again');
-  const slug = answers.name.trim().toLowerCase().replace(/[-_ ]+/g, '-');
-  if (mockProfiles.has(slug) && b.overwrite !== true) return fail(res, 409, 'profile save', 'locked', `Profile '${slug}' already exists`, 'send "overwrite": true to replace it');
+  const slug = profileSlug(answers.name);
+  if (mockProfiles.has(slug) && !save.overwrite) return fail(res, 409, 'profile save', 'locked', `Profile '${slug}' already exists`, 'send "overwrite": true to replace it');
   mockProfiles.set(slug, draft.toml);
   send(res, 200, env('profile save', { path: path.join(ROOT, '.config', 'rushes', 'profiles', `${slug}.toml`), name: slug }));
 });

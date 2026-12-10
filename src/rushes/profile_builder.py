@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
+import stat
 import statistics
 import tomllib
 from dataclasses import dataclass
@@ -164,6 +166,8 @@ def _normalise(given: dict[str, Any]) -> dict[str, Any]:
     if isinstance(track, bool) or not isinstance(track, int | str) or (isinstance(track, int) and track < 0):
         raise ProfileBuilderError("Audio track must be a title, 'auto', or a zero-based stream index")
     if isinstance(track, str):
+        if "\n" in track or "\r" in track:
+            raise ProfileBuilderError("Audio track must be one line")
         track = track.strip()
         if not track:
             raise ProfileBuilderError("Audio track must not be empty; use 'auto' for automatic selection")
@@ -231,7 +235,7 @@ def _shown(value: Any) -> str:
         return "(none)"
     if isinstance(value, bool):
         return "on" if value else "off"
-    return str(value)
+    return "".join(f"\\u{ord(char):04x}" if ord(char) < 32 or ord(char) == 127 else char for char in str(value))
 
 
 def build_profile(given: dict[str, Any]) -> str:
@@ -260,11 +264,12 @@ def build_profile(given: dict[str, Any]) -> str:
 
     lines = ["# Built by `rushes profile new --ask`. Only settings that differ from the selected base are written."]
     lines.extend(f"# Answer: {q.label} = {_shown(answer[q.id])}" for q in _QUESTIONS)
+    builtin_base = f"builtin:{answer['base_profile']}"
     lines += [
         "",
         f"name = {_toml_value(answer['name'])}",
         f"description = {_toml_value(description)}",
-        f"extends = {_toml_value(answer['base_profile'])}",
+        f"extends = {_toml_value(builtin_base)}",
     ]
     for section in _SECTIONS:
         values = [(key.split(".", 1)[1], value) for key, value in changed.items() if key.startswith(section + ".")]
@@ -277,8 +282,14 @@ def build_profile(given: dict[str, Any]) -> str:
         parsed = profiles.flatten(tomllib.loads(text))
     except Exception as e:  # pragma: no cover - the writer handles a closed value set
         raise ProfileBuilderError(f"Could not write the profile TOML: {e}") from e
-    if any(key not in ("name", "description", "extends") and base.values.get(key) == value for key, value in parsed.items()):
-        raise ProfileBuilderError("The profile draft repeated a value already supplied by its base")
+    expected = {
+        "name": answer["name"],
+        "description": description,
+        "extends": builtin_base,
+        **changed,
+    }
+    if parsed != expected:
+        raise ProfileBuilderError("The profile draft did not contain exactly the validated answers")
     return text
 
 
@@ -287,41 +298,68 @@ def user_profiles_dir() -> Path:
 
 
 def save_profile(given: dict[str, Any], *, overwrite: bool = False, directory: Path | None = None) -> Path:
-    """Write a validated draft with mode 0644, confined to the selected profiles directory."""
+    """Atomically publish a validated draft with mode 0644 inside one opened profiles directory."""
     text = build_profile(given)
     slug = profile_slug(given.get("name"))
     root = (directory or user_profiles_dir()).expanduser()
     root.mkdir(parents=True, exist_ok=True)
     root = root.resolve()
-    candidate = root / f"{slug}.toml"
-    if candidate.is_symlink():
-        raise ProfileBuilderError("Profile path is a symbolic link; refusing to write it")
-    path = candidate.resolve(strict=False)
-    if not path.is_relative_to(root):
-        raise ProfileBuilderError("Profile path must stay inside the profiles folder")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if not overwrite:
-        flags |= os.O_EXCL
+    filename = f"{slug}.toml"
+    candidate = root / filename
+    directory_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        directory_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_CLOEXEC"):
+        directory_flags |= os.O_CLOEXEC
     if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+        directory_flags |= os.O_NOFOLLOW
     try:
-        fd = os.open(path, flags, 0o644)
-    except FileExistsError as e:
-        raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+        directory_fd = os.open(root, directory_flags)
     except OSError as e:
-        raise ProfileBuilderError(f"Could not save profile '{slug}': {e.strerror or e}") from e
+        raise ProfileBuilderError(f"Could not open the profiles folder: {e.strerror or e}") from e
+    temporary = f".{slug}.{secrets.token_hex(12)}.tmp"
+    fd = -1
     try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(temporary, flags, 0o600, dir_fd=directory_fd)
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            raise ProfileBuilderError("Could not create a private regular temporary profile")
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o644)
-        else:  # pragma: no cover - Windows has no fchmod; chmod applies its portable write bit subset
-            os.chmod(path, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd = -1
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            if overwrite:
+                os.replace(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            else:
+                os.link(
+                    temporary,
+                    filename,
+                    src_dir_fd=directory_fd,
+                    dst_dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+        except FileExistsError as e:
+            raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+        except OSError as e:
+            raise ProfileBuilderError(f"Could not save profile '{slug}': {e.strerror or e}") from e
     finally:
         if fd >= 0:
             os.close(fd)
-    return path
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+        os.close(directory_fd)
+    return candidate
 
 
 def _proposal(value: Any, confidence: float, reason: str) -> dict[str, Any]:

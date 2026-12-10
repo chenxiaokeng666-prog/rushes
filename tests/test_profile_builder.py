@@ -1,6 +1,8 @@
 """First-run profile builder: deterministic drafts, reference proposals and CLI flows."""
 
 import json
+import os
+import threading
 import tomllib
 
 import pytest
@@ -35,14 +37,14 @@ def test_builder_makes_a_valid_minimal_commented_profile():
 
     text = build_profile(answers(camoverlay_corner="left", audio_track=1, intro="intro.mp4"))
     doc = tomllib.loads(text)
-    assert doc["name"] == "My Channel" and doc["extends"] == "talking-head"
+    assert doc["name"] == "My Channel" and doc["extends"] == "builtin:talking-head"
     assert doc["brand_values"] == {"font": "Inter", "accent_color": "#ff8800"}
     assert doc["camoverlay"]["corner"] == "left"
     assert doc["ingest"]["audio_track"] == 1 and doc["render"]["intro"] == "intro.mp4"
     assert "# Answer: Camera corner = left" in text
     assert "# Answer: Outro = (none)" in text
 
-    merged = profiles.load("talking-head")
+    merged = profiles.load("builtin:talking-head")
     merged.values.update(profiles.flatten(doc))
     assert profiles.validate(merged) == []
 
@@ -54,7 +56,28 @@ def test_builder_pins_its_named_built_in_base(tmp_path, monkeypatch):
     local.mkdir()
     (local / "talking-head.toml").write_text('[cut]\nmax_pause = "broken"\n')
     monkeypatch.chdir(tmp_path)
-    assert tomllib.loads(build_profile(answers()))["extends"] == "talking-head"
+    assert tomllib.loads(build_profile(answers()))["extends"] == "builtin:talking-head"
+
+
+def test_saved_builder_profile_inherits_builtin_when_cwd_shadows_it(tmp_path, monkeypatch):
+    from rushes.profile_builder import save_profile
+
+    local = tmp_path / "profiles"
+    local.mkdir()
+    (local / "talking-head.toml").write_text("[cut]\nmax_pause = 9.0\n")
+    saved = save_profile(answers(), directory=tmp_path / "saved")
+    monkeypatch.chdir(tmp_path)
+
+    profile = profiles.load(str(saved))
+    assert profile.get("cut.max_pause") == 0.75
+
+
+def test_builder_rejects_multiline_audio_title_without_toml_injection():
+    from rushes.profile_builder import ProfileBuilderError, build_profile
+
+    injected = 'Mic\nllm.provider = "openai"\nretakes.llm = true'
+    with pytest.raises(ProfileBuilderError, match="Audio track must be one line"):
+        build_profile(answers(audio_track=injected))
 
 
 @given(
@@ -194,3 +217,95 @@ def test_camoverlay_corner_is_a_profile_key_and_safe_override():
 
     assert profiles.load("base").get("camoverlay.corner") == "auto"
     assert is_safe_set_key("camoverlay.corner")
+
+
+def test_save_profile_symlink_destination_never_touches_its_target(tmp_path):
+    from rushes.profile_builder import ProfileExistsError, save_profile
+
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    victim = tmp_path / "victim.toml"
+    victim.write_text("keep me")
+    destination = profiles_dir / "my-channel.toml"
+    destination.symlink_to(victim)
+
+    with pytest.raises(ProfileExistsError):
+        save_profile(answers(), directory=profiles_dir)
+    assert victim.read_text() == "keep me"
+
+    save_profile(answers(description="replacement"), overwrite=True, directory=profiles_dir)
+    assert victim.read_text() == "keep me"
+    assert destination.is_file() and not destination.is_symlink()
+
+
+def test_save_profile_uses_open_directory_when_path_is_swapped(tmp_path, monkeypatch):
+    from rushes.profile_builder import save_profile
+
+    profiles_dir = tmp_path / "profiles"
+    outside = tmp_path / "outside"
+    moved = tmp_path / "profiles-moved"
+    outside.mkdir()
+    real_link = os.link
+
+    def swap_then_link(src, dst, **kwargs):
+        profiles_dir.rename(moved)
+        profiles_dir.symlink_to(outside, target_is_directory=True)
+        return real_link(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "link", swap_then_link)
+    save_profile(answers(), directory=profiles_dir)
+
+    assert not (outside / "my-channel.toml").exists()
+    assert (moved / "my-channel.toml").is_file()
+
+
+def test_overwrite_replaces_hard_link_without_changing_other_name(tmp_path):
+    from rushes.profile_builder import save_profile
+
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    outside = tmp_path / "outside.toml"
+    outside.write_text("keep me")
+    os.link(outside, profiles_dir / "my-channel.toml")
+
+    save_profile(answers(description="new profile"), overwrite=True, directory=profiles_dir)
+
+    assert outside.read_text() == "keep me"
+    assert 'description = "new profile"' in (profiles_dir / "my-channel.toml").read_text()
+    assert (profiles_dir / "my-channel.toml").stat().st_ino != outside.stat().st_ino
+
+
+def test_concurrent_overwrites_publish_only_complete_drafts(tmp_path, monkeypatch):
+    from rushes.profile_builder import build_profile, save_profile
+
+    profiles_dir = tmp_path / "profiles"
+    save_profile(answers(description="old"), directory=profiles_dir)
+    expected = {
+        build_profile(answers(description="first")),
+        build_profile(answers(description="second")),
+    }
+    barrier = threading.Barrier(2)
+    real_replace = os.replace
+
+    def together(src, dst, **kwargs):
+        barrier.wait(timeout=5)
+        return real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", together)
+    errors = []
+
+    def overwrite(description):
+        try:
+            save_profile(answers(description=description), overwrite=True, directory=profiles_dir)
+        except Exception as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=overwrite, args=(description,)) for description in ("first", "second")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert (profiles_dir / "my-channel.toml").read_text() in expected
+    assert sorted(path.name for path in profiles_dir.iterdir()) == ["my-channel.toml"]
