@@ -412,6 +412,40 @@ def legal_overruns(units, fps: float, c: dict, total: int) -> list[int]:
 CUED = ["a word goes there now.", "I think this matters a lot.", "click here to see 42 of them.", "honestly you will love it."]
 
 
+def test_coarse_share_never_displaces_the_exact_minimum_overrun():
+    """Bucketed share is only a hint: exact overrun keeps the face/screen/face plan in this three-sentence take."""
+    lengths = [133, 264, 233]
+    words, sentences, pieces, runtime = take([("a word goes there now.", frames / FPS) for frames in lengths], pause=0.0)
+    cfg = {
+        "share": 0.5,
+        "share_band": 0.08,
+        "min_s": 1.0,
+        "max_s": 9.0,
+        "min_screen_s": 1.0,
+        "max_screen_s": 3.0,
+        "first_beat_s": 0.0,
+        "hook_s": 0.0,
+        "close_beat": False,
+    }
+    old = L.BUCKETS
+    L.BUCKETS = 20
+    try:
+        res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    finally:
+        L.BUCKETS = old
+
+    assert [unit.f1 - unit.f0 for unit in res.units] == lengths
+    assert [span["layout"] for span in res.timeline] == ["face", "screen", "face"]
+    assert (
+        sum(
+            int(L._screen_overrun(span["f1"] - span["f0"], cfg["max_screen_s"], FPS))
+            for span in res.timeline
+            if span["layout"] == "screen"
+        )
+        == 174
+    )
+
+
 def test_coarse_global_band_search_keeps_the_minimum_unavoidable_overrun():
     """An in-band exact plan wins at the coarse search's minimum overrun even when that overrun is nonzero."""
     durs = [3, 7, 5, 3, 8, 9, 9, 10, 2, 5]
@@ -438,6 +472,95 @@ def test_coarse_global_band_search_keeps_the_minimum_unavoidable_overrun():
     got = sum(int(L._screen_overrun(s["f1"] - s["f0"], c["max_screen_s"], FPS)) for s in res.timeline if s["layout"] == "screen")
     assert got == min(legal_overruns(res.units, FPS, c, total)) == 648
     assert abs(res.share - c["share"]) <= c["share_band"] + 1e-9, res.share
+
+
+def exhaustive_plans(units, fps: float, c: dict, total: int) -> list[tuple[int, float, float, tuple[bool, ...]]]:
+    """Exact overrun, band distance, adjusted score and mask for every legal plan."""
+    import itertools
+
+    bounds = [0, *(unit.f1 for unit in units)]
+    target = c["share"] * total
+    lo, hi = (c["share"] - c["share_band"]) * total, (c["share"] + c["share_band"]) * total
+    values = [unit.value * (unit.f1 - unit.f0) / fps for unit in units]
+    out = []
+    for mask in itertools.product((False, True), repeat=len(units)):
+        runs, i = [], 0
+        while i < len(units):
+            j = i + 1
+            while j < len(units) and mask[j] == mask[i]:
+                j += 1
+            runs.append((i, j, mask[i]))
+            i = j
+        legal, overrun, face_frames, score = True, 0, 0, 0.0
+        for r, (i, j, face) in enumerate(runs):
+            frames = bounds[j] - bounds[i]
+            duration = frames / fps
+            if face:
+                legal &= c["min_s"] - 1e-9 <= duration <= c["max_s"] + 1e-9
+                legal &= not any(unit.forbidden for unit in units[i:j])
+                face_frames += frames
+                score += sum(values[i:j]) - L.HOLD * (duration / c["max_s"]) ** 2 - L.SWITCH
+            else:
+                legal &= not any(unit.pinned for unit in units[i:j])
+                legal &= r in (0, len(runs) - 1) or duration >= c["min_screen_s"] - 1e-9
+                overrun += int(L._screen_overrun(frames, c["max_screen_s"], fps))
+                score -= c["spread"] * (duration / max(1.0, c["target_gap_s"])) ** 2 if r not in (0, len(runs) - 1) else 0.0
+                score -= L.SWITCH
+        if legal:
+            off = max(0.0, lo - face_frames, face_frames - hi)
+            out.append((overrun, off, score - L.PULL * abs(face_frames - target) / fps, mask))
+    return out
+
+
+@settings(max_examples=500, deadline=None)
+@given(
+    sents=st.lists(st.tuples(st.sampled_from(CUED), st.floats(min_value=0.5, max_value=9.0)), min_size=1, max_size=10),
+    blocked=st.lists(st.integers(min_value=0, max_value=9), max_size=4),
+    share=st.sampled_from([0.0, 0.2, 0.33, 0.5, 0.8]),
+    band=st.sampled_from([0.0, 0.03, 0.08]),
+    min_s=st.sampled_from([0.5, 2.0, 4.0]),
+    max_s=st.sampled_from([4.0, 8.0, 12.0]),
+    min_screen=st.sampled_from([0.5, 2.0, 5.0]),
+    max_screen=st.sampled_from([2.0, 5.0, 10.0]),
+    spread=st.sampled_from([0.0, 1.0, 10.0]),
+    buckets=st.sampled_from([20, 40, 4000]),
+)
+def test_exact_order_matches_every_legal_small_plan(
+    sents, blocked, share, band, min_s, max_s, min_screen, max_screen, spread, buckets
+):
+    """The solver's three ranks match exhaustive enumeration, including when its first search is heavily bucketed."""
+    words, sentences, pieces, runtime = take(sents)
+    block = [(sentences[k]["t0"] + 0.05, sentences[k]["t1"] - 0.05, "x") for k in sorted(set(blocked)) if k < len(sentences)]
+    cfg = {
+        "share": share,
+        "share_band": band,
+        "min_s": min_s,
+        "max_s": max_s,
+        "min_screen_s": min_screen,
+        "max_screen_s": max_screen,
+        "first_beat_s": 0.0,
+        "hook_s": 0.0,
+        "close_beat": False,
+        "spread": spread,
+    }
+    old = L.BUCKETS
+    L.BUCKETS = buckets
+    try:
+        res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=block)
+    finally:
+        L.BUCKETS = old
+    c = L.config(cfg)
+    total = round(runtime * FPS)
+    plans = exhaustive_plans(res.units, FPS, c, total)
+    assert plans
+    best_overrun = min(plan[0] for plan in plans)
+    best_off = min(plan[1] for plan in plans if plan[0] == best_overrun)
+    best_score = max(plan[2] for plan in plans if plan[0] == best_overrun and abs(plan[1] - best_off) <= 1e-9)
+    mask = tuple(L.layout_at(res.timeline, unit.f0) == "face" for unit in res.units)
+    got = next(plan for plan in plans if plan[3] == mask)
+    assert got[0] == best_overrun
+    assert abs(got[1] - best_off) <= 1e-9
+    assert got[2] >= best_score - 1e-9
 
 
 def test_exact_band_search_keeps_the_best_objective_per_state():
@@ -509,7 +632,6 @@ def test_global_band_fallback_is_bounded_on_a_long_zero_band_take(monkeypatch):
         return band_plan(*args, **kwargs)
 
     monkeypatch.setattr(L, "_band_plan", counted)
-    monkeypatch.setattr(L, "REPAIR_SPAN", -1)  # skip local flips so this regression necessarily reaches the fallback
     started = time.perf_counter()
     plan = L._repair(units, fr, [(0, len(units), "screen")], c, FPS, total)
     elapsed = time.perf_counter() - started
@@ -519,7 +641,7 @@ def test_global_band_fallback_is_bounded_on_a_long_zero_band_take(monkeypatch):
     assert elapsed < 5.0, elapsed
 
 
-def test_repair_uses_the_rounded_screen_frame_limit(monkeypatch):
+def test_repair_uses_the_rounded_screen_frame_limit():
     """A half-frame screen limit gives the exact fallback its full minimum-overrun allowance."""
     import numpy as np
 
@@ -557,8 +679,6 @@ def test_repair_uses_the_rounded_screen_frame_limit(monkeypatch):
         (8, 9, "face"),
         (9, 10, "screen"),
     ]
-    monkeypatch.setattr(L, "REPAIR_SPAN", -1)
-
     repaired = L._repair(units, fr, plan, c, FPS, total)
 
     face_frames = sum(int(fr[j] - fr[i]) for i, j, layout in repaired if layout == "face")

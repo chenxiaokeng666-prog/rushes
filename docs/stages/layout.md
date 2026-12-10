@@ -52,18 +52,18 @@ All of it is `rushes.layout.solve`: pure, deterministic, no model.
    its own.
 3. **Not allowed** the face: a unit under a B-roll span, in a piece the camera rush does not cover, or where the
    camera's face track sees no face (sample by sample, so a presenter who leaves partway through a piece is caught), one that starts before `first_beat_s`, and one longer than `max_s`.
-4. **Solve.** A dynamic programme over the boundaries, and over the face time used so far, picks alternating face
+4. **Solve.** A dynamic programme over the boundaries, and over the face time used so far, proposes alternating face
    and screen segments. A face segment lasts `min_s` to `max_s`; a screen segment between two beats lasts at least
    `min_screen_s`. It maximises the face units' `value x seconds`, minus a large cost per second of screen over
    `max_screen_s`, minus `spread x (gap / target_gap_s)^2` for each gap between two beats (beats spread evenly over
-   the video) and `2 x (beat / max_s)^2` for each beat (beats stay short). Every reachable face total is kept and the
-   pick is in order (the first also inside every step of the programme, so no cue or spacing gain trades against
-   it): the least screen over `max_screen_s`, then a share inside `share +/- share_band`, then the best
-   value with a small pull towards `share`. So the result leaves the band only when no whole-sentence plan fits it
-   (or one would need a longer screen stretch), however strong the cues elsewhere. Face time is exact up to 4000
-   frames (about 2 min); on longer videos it is counted in buckets of a few frames, the pick is checked on its exact
-   frames, and a plan that still falls outside the band is moved into it a sentence or two at a time (never adding
-   screen over `max_screen_s`). That is near-exact rather than a guarantee: qa says when the share misses the band.
+   the video) and `2 x (beat / max_s)^2` for each beat (beats stay short). The final pick is ordered exactly: first
+   the minimum achievable screen overrun in frames, using one rounded `max_screen_s` frame cap everywhere; then,
+   among only those plans, an exact face-frame share inside `share +/- share_band` if one exists, otherwise the exact
+   share nearest the band; then the best value with a small pull towards `share`. An exact suffix DAG proves the
+   first rank, exact backward-reachability bitsets restricted to that overrun prove the second, and an exact score
+   search handles a coarse score hint that cannot prove all three. Quantized share and quantized overrun never accept
+   or reject a plan. So the result leaves the band only when no minimum-overrun whole-sentence plan fits it, however
+   strong the cues elsewhere.
    With `close_beat`, the best allowed unit of the last `outro_share` is pinned first, so the close always has a
    beat. With `hook_s` above 0 and the face allowed on the first kept sentence (`first_beat_s = 0`, a face in the
    camera), that sentence is pinned as well: the face opens the video, ahead of every other rule; the beat holds the
