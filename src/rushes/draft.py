@@ -243,6 +243,7 @@ def render_draft(dctx: Ctx) -> dict:
     from . import redact as redact_mod  # noqa: PLC0415
     from .render import fastpath  # noqa: PLC0415
     from .render.compose import edge_fades  # noqa: PLC0415
+    from .render.moves_io import load_dissolves  # noqa: PLC0415
     from .stages.render import (
         RENDER_DIR,
         _bumpers,
@@ -278,7 +279,17 @@ def render_draft(dctx: Ctx) -> dict:
             fontsdir = dctx.p("brand_values.font_dir") or None
             fades = edge_fades(float(edl.get("fade_in_s") or 0), float(edl.get("fade_out_s") or 0), 0.0, float(edl["runtime"]))
             graph = fastpath.video_graph(
-                pieces, fps, plan, ass if burn else None, fontsdir, cam, off, colour, load_moves(dctx), fades
+                pieces,
+                fps,
+                plan,
+                ass if burn else None,
+                fontsdir,
+                cam,
+                off,
+                colour,
+                load_moves(dctx),
+                load_dissolves(dctx),
+                fades,
             )
             inputs = [["-i", ing["main"]]] + ([["-i", ing["cam"]]] if cam else [])
             frames = sum(p.frames for p in pieces if p.frames > 0)

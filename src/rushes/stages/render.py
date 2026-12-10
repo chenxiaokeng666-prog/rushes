@@ -34,7 +34,7 @@ from ..render.compose import (
     hold_frame,
     join_audio,
 )
-from ..render.moves_io import load_segments, moves_input
+from ..render.moves_io import load_dissolves, load_segments, moves_input
 from ..render.windows import limit_runs, split_windows
 from ..timeline import from_dicts, output_fps
 from ..util import log
@@ -187,6 +187,7 @@ def window_path(
         fontsdir=ctx.p("brand_values.font_dir") or None,
         colour=colour,
         moves=load_moves(ctx),
+        dissolves=load_dissolves(ctx),
     )
     rd = ctx.w(RENDER_DIR)
     for old in [*rd.glob("window_*"), *rd.glob("intro*"), *rd.glob("outro*"), *rd.glob("joined*"), *rd.glob("audio*")]:
@@ -301,6 +302,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         float(ing.get("offsets", {}).get("main", 0.0)),
         colour,
         load_moves(ctx),
+        load_dissolves(ctx),
         edge_fades(float(edl.get("fade_in_s") or 0), float(edl.get("fade_out_s") or 0), 0.0, float(edl["runtime"])),
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)

@@ -19,7 +19,7 @@ from ..timeline import Piece
 from ..util import log
 from . import ff
 from .camera import Seg, move_filter
-from .compose import ass_filter, run_chain
+from .compose import apply_dissolves, ass_filter, run_chain
 
 
 def piece_starts(pieces: list[Piece], fps: float, offset: float = 0.0) -> list[tuple[int, int]]:
@@ -35,6 +35,7 @@ def cut_chain(
     out: str,
     prefix: str,
     colour: Colour | None = None,
+    dissolves: frozenset[int] = frozenset(),
 ) -> str:
     """``[inp]`` -> the runs back to back -> ``[out]`` with PTS N / rate (one decode, split per piece)."""
     r = fps_rational(fps)
@@ -42,7 +43,10 @@ def cut_chain(
     g = [f"[{inp}]split={k}" + "".join(f"[{prefix}s{i}]" for i in range(k))] if k > 1 else [f"[{inp}]null[{prefix}s0]"]
     for i, (a, n) in enumerate(runs):
         g.append(run_chain(f"{prefix}s{i}", a, n, fps, f"{prefix}p{i}", colour))
-    joined = "".join(f"[{prefix}p{i}]" for i in range(k))
+    labels = [f"[{prefix}p{i}]" for i in range(k)]
+    if dissolves:  # cut covers: the joins at these output frames pass through two blended frames
+        labels = apply_dissolves(g, labels, [n for _a, n in runs], 0, dissolves, prefix)
+    joined = "".join(labels)
     g.append(
         f"{joined}concat=n={k}:v=1:a=0,setpts=N/({r.numerator}/{r.denominator})/TB[{out}]"
         if k > 1
@@ -61,6 +65,7 @@ def video_graph(
     main_offset: float = 0.0,
     colour: Colour | None = None,
     moves: list[Seg] | None = None,
+    dissolves: frozenset[int] = frozenset(),
     fades: list[str] | None = None,
 ) -> str:
     """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``. ``moves`` apply to the
@@ -70,7 +75,7 @@ def video_graph(
     total = sum(p.frames for p in pieces)
     mv = move_filter(moves or [], 0, total)  # on output frames, after the picture plan, before the fit (window path)
     g = [
-        cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour),
+        cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour, dissolves),
         "[cut]null" + "".join("," + x for x in [*plan["pre"], *([mv] if mv else [])]) + "[in]",
         fit_chain(plan["fit"], W, H),
     ]

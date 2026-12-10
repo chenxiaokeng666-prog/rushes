@@ -4,7 +4,7 @@ The pack is ``work/draft/review.json`` (``rushes.review_pack/1``) plus ``review.
 kept pieces (``cut:``), the sentences the edit left out (``removed:``), the word-level trims inside kept sentences
 (``trim:``: fillers, repeats, false starts, cut or kept), chapters (``chapter:``), caption cues
 (``caption:``), graphics (``graphic:<kind>:``), the other overlays (``overlay:<kind>:``), when the moves stage placed
-any, the camera moves (``move:``; push-in, punch-in, ken-burns), and the soundscape's choices (``sound``: ``music:``
+any, the camera moves (``move:``; push-in, punch-in, ken-burns; ``cover:``; the quiet cut covers, static reframe and dissolve), and the soundscape's choices (``sound``: ``music:``
 per section, ``ambience:``, ``sfx:`` per sound), each with its source and output times.
 Feedback refers to decisions by these ids.
 
@@ -493,7 +493,7 @@ def pack(
         if name == "broll":
             assign_ids(entries, lambda e: "broll")
         elif name == "moves":
-            assign_ids(entries, lambda e: "move")
+            assign_ids(entries, lambda e: "cover" if e["kind"] in ("cut-cover", "dissolve") else "move")
         elif name == "sound":
             assign_ids(entries, lambda e: e["kind"])
         elif name in PREFIX:
@@ -638,6 +638,9 @@ def build(
         trims = read_artifact(work / "trims.json", "trims")
         inputs.append("work/trims.json")
     mvs = read_artifact(work / "moves.json", "moves") if (work / "moves.json").exists() else None
+    if mvs and mvs.get("dissolves"):  # the quiet cut covers by dissolve are listed (and vetoable) beside the moves
+        flat = {"scale0": 1.0, "scale1": 1.0, "ease": "hold", "centre": [[0.5, 0.5], [0.5, 0.5]]}
+        mvs = {**mvs, "moves": [*(mvs.get("moves") or []), *({**flat, **d} for d in mvs["dissolves"])]}
     if mvs and mvs.get("moves"):
         inputs.append("work/moves.json")
     brs = read_artifact(work / "broll.json", "broll") if (work / "broll.json").exists() else None
