@@ -129,6 +129,8 @@ interface EventBase {
 export interface RunStartEvent extends EventBase {
   type: 'run_start';
   stages: string[];
+  /** Scheduler mode. Unknown or absent values are treated as serial by the UI. */
+  mode?: string | null;
   /** The run's dependency graph: each stage maps to the stages that must finish before it can start. */
   deps?: Record<string, string[]> | null;
   take: string;

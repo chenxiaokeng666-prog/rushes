@@ -21,7 +21,7 @@
   let strip = $state(true);
 
   // Lanes and waits (SCHED) from the stream, filled in from run state for stages the stream has not placed.
-  const r = $derived(withSchedStatus(s.run, s.status?.stages, s.status?.schedule?.deps));
+  const r = $derived(withSchedStatus(s.run, s.status?.stages, s.status?.schedule?.deps, s.status?.schedule?.mode));
   // The lane view is for a run in progress; after it, the Device card sums up where stages ran.
   const laneRows = $derived(r.run && !r.ended ? lanes(r) : []);
   const cur = $derived(leadStage(r, s.lastSecs));

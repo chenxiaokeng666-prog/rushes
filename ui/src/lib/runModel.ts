@@ -46,6 +46,8 @@ export interface RunView {
   order: string[];
   /** The server's stage dependency graph. Null means an older server did not report one. */
   deps: Record<string, string[]> | null;
+  /** Scheduler mode from run_start, or status for an older event stream. */
+  mode: string | null;
   stages: Record<string, StageView>;
   current: string | null;
   doneCount: number;
@@ -81,7 +83,7 @@ const STAGE_EVENTS = new Set(['start', 'progress', 'device', 'frame', 'preview',
 
 export function emptyRun(): RunView {
   return {
-    run: null, take: null, profile: null, order: [], deps: null, stages: {}, current: null, doneCount: 0, gates: [], previews: [],
+    run: null, take: null, profile: null, order: [], deps: null, mode: null, stages: {}, current: null, doneCount: 0, gates: [], previews: [],
     log: [], started: null, lastT: null, ended: false, ok: null, failed: null, secs: null, endError: null, notices: [],
   };
 }
@@ -108,6 +110,7 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
     fresh.profile = ev.profile;
     fresh.order = [...ev.stages];
     fresh.deps = dependencyGraph(ev.deps, ev.stages);
+    fresh.mode = typeof ev.mode === 'string' ? ev.mode : null;
     fresh.started = ev.t;
     fresh.lastT = ev.t;
     ev.stages.forEach((n, i) => (fresh.stages[n] = stage(n, i)));
@@ -248,8 +251,8 @@ export function leadStage(s: RunView, lastSecs: Record<string, number> = {}): St
 }
 
 /**
- * Seconds left in the whole run. Scheduler dependencies form a DAG, so parallel branches contribute their critical
- * path rather than being added together. Older servers without dependency metadata retain the sequential fallback.
+ * Seconds left in the whole run. Explicit DAG schedules use their critical path; serial, absent and unknown modes
+ * conservatively add every unfinished stage.
  * Null means at least one unfinished stage has no estimate, so the UI says "estimating".
  */
 export function runEta(s: RunView, lastSecs: Record<string, number>): number | null {
@@ -263,11 +266,7 @@ export function runEta(s: RunView, lastSecs: Record<string, number>): number | n
     durations.set(n, secs);
   }
 
-  if (s.deps === null) {
-    const running = unfinished.filter((n) => s.stages[n].status === 'running');
-    const waiting = unfinished.filter((n) => s.stages[n].status === 'waiting');
-    return (running.length ? Math.max(...running.map((n) => durations.get(n)!)) : 0) + waiting.reduce((sum, n) => sum + durations.get(n)!, 0);
-  }
+  if (s.mode !== 'dag' || s.deps === null) return unfinished.reduce((sum, n) => sum + durations.get(n)!, 0);
 
   const deps = s.deps;
   const finish = new Map<string, number>();
@@ -408,9 +407,11 @@ export function withSchedStatus(
   r: RunView,
   stages: Record<string, Record<string, unknown>> | null | undefined,
   deps?: unknown,
+  mode?: unknown,
 ): RunView {
   const statusDeps = r.deps === null ? dependencyGraph(deps, r.order) : r.deps;
-  if (!stages) return statusDeps === r.deps ? r : { ...r, deps: statusDeps };
+  const statusMode = r.mode === null && typeof mode === 'string' ? mode : r.mode;
+  if (!stages) return statusDeps === r.deps && statusMode === r.mode ? r : { ...r, deps: statusDeps, mode: statusMode };
   let out: Record<string, StageView> | null = null;
   for (const [n, v] of Object.entries(stages)) {
     const st = r.stages[n];
@@ -423,7 +424,9 @@ export function withSchedStatus(
     out ??= { ...r.stages };
     out[n] = { ...st, lane, waits_on: waits, waits_known: waitsKnown };
   }
-  return out || statusDeps !== r.deps ? { ...r, deps: statusDeps, stages: out ?? r.stages } : r;
+  return out || statusDeps !== r.deps || statusMode !== r.mode
+    ? { ...r, deps: statusDeps, mode: statusMode, stages: out ?? r.stages }
+    : r;
 }
 
 /** Normalize dependency metadata while preserving null as the older-server fallback signal. */

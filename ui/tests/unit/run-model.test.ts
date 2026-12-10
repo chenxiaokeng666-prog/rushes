@@ -4,8 +4,8 @@ import type { RushesEvent } from '../../src/lib/types';
 
 let seq = 0;
 const base = (run = 'r1') => ({ schema: 'rushes.event/1' as const, seq: seq++, t: 1000 + seq, run });
-const start = (stages: string[], run = 'r1', deps?: Record<string, string[]>): RushesEvent => ({
-  ...base(run), type: 'run_start', stage: null, stages, deps, take: 'take', outdir: 'out', profile: 'talking-head',
+const start = (stages: string[], run = 'r1', deps?: Record<string, string[]>, mode?: string): RushesEvent => ({
+  ...base(run), type: 'run_start', stage: null, stages, deps, mode, take: 'take', outdir: 'out', profile: 'talking-head',
 });
 const st = (stage: string, index: number, of: number, layer = 'picture'): RushesEvent => ({ ...base(), type: 'start', stage, layer, index, of });
 const done = (stage: string, secs = 1, cache: 'hit' | 'miss' | 'skip' = 'miss'): RushesEvent => ({ ...base(), type: 'done', stage, secs, cache });
@@ -129,7 +129,7 @@ describe('run model', () => {
       shorts: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render'],
     };
     const s = reduceAll([
-      start(stages, 'r1', deps),
+      start(stages, 'r1', deps, 'dag'),
       st('matte', 0, stages.length),
       { ...base(), type: 'progress', stage: 'matte', eta_s: 10, waits_on: ['work/picture.json'] } as RushesEvent,
     ]);
@@ -143,9 +143,27 @@ describe('run model', () => {
   it('takes the DAG from status when an older run_start omitted it', () => {
     seq = 0;
     const r = reduceAll([start(['matte', 'camoverlay', 'render']), st('matte', 0, 3), { ...base(), type: 'progress', stage: 'matte', eta_s: 10 }]);
-    const s = withSchedStatus(r, null, { matte: [], camoverlay: ['matte'], render: ['camoverlay'] });
+    const s = withSchedStatus(r, null, { matte: [], camoverlay: ['matte'], render: ['camoverlay'] }, 'dag');
+    expect(s.mode).toBe('dag');
     expect(s.deps).toEqual({ matte: [], camoverlay: ['matte'], render: ['camoverlay'] });
     expect(runEta(s, { camoverlay: 5, render: 7 })).toBe(22);
+  });
+
+  it.each([
+    ['serial', 'serial'],
+    ['unknown', 'future-mode'],
+  ])('ETA accumulates all remaining stages for %s schedule mode', (_case, mode) => {
+    seq = 0;
+    const deps = { a: [], b: [], c: ['a', 'b'] };
+    const s = reduceAll([
+      start(['a', 'b', 'c'], 'r1', deps, mode),
+      st('a', 0, 3),
+      { ...base(), type: 'progress', stage: 'a', eta_s: 12 },
+      st('b', 1, 3),
+      { ...base(), type: 'progress', stage: 'b', eta_s: 5 },
+    ]);
+    expect(s.mode).toBe(mode);
+    expect(runEta(s, { c: 7 })).toBe(22);
   });
 
   it('ETA stays estimating when a running or waiting stage has no duration estimate', () => {
@@ -170,7 +188,7 @@ describe('run model', () => {
   it('keeps the longest parallel stage in front and weights progress by expected time', () => {
     seq = 0;
     const s = reduceAll([
-      start(['matte', 'thumbnails', 'qa']),
+      start(['matte', 'thumbnails', 'qa'], 'r1', { matte: [], thumbnails: [], qa: ['matte', 'thumbnails'] }, 'dag'),
       st('matte', 0, 3),
       { ...base(), type: 'progress', stage: 'matte', fraction: 0.25, fps: 2.4, eta_s: 300 },
       st('thumbnails', 1, 3),

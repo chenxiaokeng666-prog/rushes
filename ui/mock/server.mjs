@@ -314,7 +314,7 @@ const depsFor = (stages) => {
 };
 function schedFields(e) {
   if (!SCHED) return e;
-  if (e.type === 'run_start') return { ...e, deps: depsFor(e.stages) };
+  if (e.type === 'run_start') return { ...e, mode: 'dag', deps: depsFor(e.stages) };
   if (e.type !== 'progress' || !e.stage) return e;
   return { ...e, lane: laneOf(e.stage), waits_on: [] };
 }
