@@ -75,7 +75,8 @@ def test_strip_hides_for_hook_cards_and_full_screen_broll(ctx_factory):
     ctx.stage = "broll"
     overlays.register(ctx, "broll-0", "broll", 4.0, 6.0, (0.0, 0.0, 1.0, 1.0), None, 5, layer="base")
     ctx.stage = "graphics"
-    overlays.register(ctx, "card-0", "chapter-card", 12.0, 15.0, (0.2, 0.2, 0.6, 0.5), None, 20)
+    # Production graphics manifests use the generic overlay kind; the cue kind lives in graphics.json.
+    overlays.register(ctx, "card-0", "graphic", 12.0, 15.0, (0.2, 0.2, 0.6, 0.5), None, 20)
     ctx.stage = "chapterstrip"
 
     from rushes.stages.chapterstrip import chapterstrip
@@ -89,7 +90,7 @@ def test_strip_hides_for_hook_cards_and_full_screen_broll(ctx_factory):
     ]
 
 
-def test_strip_is_off_by_default_and_hidden_in_shorts(ctx_factory):
+def test_strip_is_off_by_default_and_hidden_in_vertical_master(ctx_factory):
     from rushes.profiles import load
     from rushes.stages.chapterstrip import chapterstrip
 
@@ -104,10 +105,82 @@ def test_strip_is_off_by_default_and_hidden_in_shorts(ctx_factory):
         ctx_factory,
         chapters=[{"t": 0.0, "title": "Opening"}],
         platforms=["shorts"],
+        **{"render.width": 1080, "render.height": 1920},
     )
     short.stage = "chapterstrip"
     chapterstrip(short)
     assert overlays.load(short) == []
+
+
+def test_long_form_master_keeps_strip_when_shorts_is_also_a_target(ctx_factory):
+    from rushes.stages.chapterstrip import chapterstrip
+
+    ctx = _ctx(
+        ctx_factory,
+        chapters=[{"t": 0.0, "title": "Opening"}],
+        platforms=["youtube", "shorts"],
+    )
+    ctx.stage = "chapterstrip"
+    chapterstrip(ctx)
+
+    assert [(o["out0"], o["out1"]) for o in overlays.load(ctx)] == [(3.0, 30.0)]
+
+
+def test_overlay_dependencies_are_forward_only_and_second_run_is_cached(ctx_factory):
+    from dataclasses import replace
+
+    from rushes.pipeline import load_stages, run_stage
+    from rushes.stages import graphics as graphics_stage
+
+    ctx = _ctx(ctx_factory, chapters=[{"t": 0.0, "title": "Opening"}])
+    stages = load_stages()
+    ran = []
+    ctx.stage = "camoverlay"
+    overlays.register(ctx, "cam-0", "camoverlay", 0.0, 30.0, (0.7, 0.7, 0.2, 0.2), None, 10)
+    ctx.stage = None
+
+    def fake_graphics(c):  # noqa: ANN001
+        ran.append("graphics")
+        write_artifact(c.w("graphics.json"), "graphics", {"engine": None, "reason": "test", "cues": [], "skipped": []})
+        overlays.register(c, "graphic-0", "graphic", 5.0, 8.0, (0.1, 0.7, 0.4, 0.2), None, 20)
+
+    def fake_chapterstrip(c):  # noqa: ANN001
+        ran.append("chapterstrip")
+        overlays.register(c, "chapter-strip-0", "chapter-strip", 3.0, 30.0, (0.03, 0.03, 0.2, 0.05), None, 25)
+
+    graphics = replace(
+        stages["graphics"],
+        fn=fake_graphics,
+        engine=None,
+        tool=None,
+    )
+    chapterstrip = replace(stages["chapterstrip"], fn=fake_chapterstrip)
+
+    assert run_stage(ctx, graphics) and run_stage(ctx, chapterstrip)
+    strip_manifest = ctx.w("overlays") / "chapterstrip.json"
+    assert strip_manifest not in graphics.input_paths(ctx)
+    assert graphics_stage._overlay_boxes(ctx, 3.0, 30.0) == [(0.7, 0.7, 0.2, 0.2)]
+
+    ran.clear()
+    assert run_stage(ctx, graphics) and run_stage(ctx, chapterstrip)
+    assert ran == []
+
+
+def test_chapter_strip_font_content_is_part_of_stage_key(ctx_factory, tmp_path, monkeypatch):
+    from rushes.pipeline import cache_key, load_stages
+    from rushes.stages import chapterstrip as chapterstrip_stage
+
+    ctx = _ctx(ctx_factory, chapters=[{"t": 0.0, "title": "Opening"}])
+    font = tmp_path / "Inter-400.woff2"
+    font.write_bytes(b"font version one")
+    monkeypatch.setattr(chapterstrip_stage, "FONT", font)
+    stage = load_stages()["chapterstrip"]
+
+    first = cache_key(ctx, stage)
+    font.write_bytes(b"font version two, changed")
+
+    assert font in stage.input_paths(ctx)
+    assert cache_key(ctx, stage) != first
 
 
 def test_chapter_strip_keys_are_gui_settable():

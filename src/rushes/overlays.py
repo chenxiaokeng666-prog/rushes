@@ -138,8 +138,12 @@ def active(ctx: "Ctx", t: float) -> list[dict]:
     return sorted(on, key=lambda o: (int(o.get("z", 0) or 0), str(o["id"])))
 
 
-def boxes_between(ctx: "Ctx", t0: float, t1: float) -> list[tuple]:
+def boxes_between(ctx: "Ctx", t0: float, t1: float, owners: set[str] | frozenset[str] | None = None) -> list[tuple]:
     """Boxes ``(x, y, w, h)`` of floating overlays visible at any time in ``[t0, t1)``, bottom to top."""
-    on = [o for o in floating(load(ctx)) if o["out0"] < t1 and t0 < o["out1"] and o.get("box")]
+    on = [
+        o
+        for o in floating(load(ctx))
+        if (owners is None or o.get("owner") in owners) and o["out0"] < t1 and t0 < o["out1"] and o.get("box")
+    ]
     on.sort(key=lambda o: (int(o.get("z", 0) or 0), str(o["id"])))
     return [(o["box"]["x"], o["box"]["y"], o["box"]["w"], o["box"]["h"]) for o in on]

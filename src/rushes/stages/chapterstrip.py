@@ -1,7 +1,7 @@
 """A small current-chapter label, registered as an output-time picture overlay.
 
 The first chapter starts after a short hook. Designed cards and base-layer overlays temporarily suppress the strip;
-the next visible segment resumes the same chapter. Vertical profiles targeting Shorts never draw it.
+the next visible segment resumes the same chapter. Vertical masters never draw it.
 """
 
 from __future__ import annotations
@@ -21,8 +21,10 @@ HOOK_S = 3.0
 FADE_S = 0.2
 Z = 25
 FONTS = Path(__file__).resolve().parents[1] / "data" / "fonts"
+FONT = FONTS / "Inter-400.woff2"
 CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
 STYLES = ("pill", "plain")
+_PRIOR_OVERLAY_OWNERS = frozenset({"broll", "camoverlay", "graphics"})
 
 
 def _empty(ctx: Ctx, reason: str) -> None:
@@ -31,14 +33,15 @@ def _empty(ctx: Ctx, reason: str) -> None:
     log(f"chapterstrip: {reason}")
 
 
-def _shorts_profile(ctx: Ctx) -> bool:
-    names = set(ctx.p("platforms") or []) | set(ctx.profile.platforms)
-    return "shorts" in names
+def _vertical_master(ctx: Ctx) -> bool:
+    return int(ctx.p("render.height")) > int(ctx.p("render.width"))
 
 
 def _covered(o: dict) -> bool:
     """Whether an existing overlay should replace the quiet always-on label."""
     if o.get("layer") == "base":
+        return True
+    if o.get("owner") == "graphics":
         return True
     if str(o.get("kind", "")).endswith("-card"):
         return True
@@ -77,7 +80,7 @@ def spans(chapters: list[dict], runtime: float, blockers: list[dict]) -> list[di
 
 
 def _font(size: int) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(str(FONTS / "Inter-400.woff2"), size)
+    return ImageFont.truetype(str(FONT), size)
 
 
 def _draw(title: str, style: str, width: int, height: int, dst: Path) -> tuple[int, int]:
@@ -126,10 +129,15 @@ def _position(corner: str, w: int, h: int, W: int, H: int) -> tuple[float, float
     return x, y, w / W, h / H
 
 
+def _inputs(ctx: Ctx) -> list[Path]:
+    prior = [f for f in overlays.files(ctx) if f.stem in _PRIOR_OVERLAY_OWNERS]
+    return [ctx.w("edl.json"), FONT, *prior]
+
+
 @stage(
     "chapterstrip",
-    reads=["chapters", "platforms", "render.width", "render.height"],
-    inputs=lambda ctx: [ctx.w("edl.json"), *[f for f in overlays.files(ctx) if f.stem != "chapterstrip"]],
+    reads=["chapters", "render.width", "render.height"],
+    inputs=_inputs,
     outputs=["work/overlays/chapterstrip.json"],
 )
 def chapterstrip(ctx: Ctx) -> None:
@@ -137,8 +145,8 @@ def chapterstrip(ctx: Ctx) -> None:
     if not ctx.p("chapters.strip", False):
         _empty(ctx, "chapters.strip = false")
         return
-    if _shorts_profile(ctx):
-        _empty(ctx, "hidden in Shorts")
+    if _vertical_master(ctx):
+        _empty(ctx, "hidden in a vertical master")
         return
     corner, style = str(ctx.p("chapters.strip_corner")), str(ctx.p("chapters.strip_style"))
     if corner not in CORNERS:
@@ -147,7 +155,7 @@ def chapterstrip(ctx: Ctx) -> None:
         raise StageFailed(f"chapters.strip_style {style!r} is unknown", fix=f"use one of {', '.join(STYLES)}")
     edl = read_artifact(ctx.w("edl.json"), "edl")
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
-    blockers = [o for o in overlays.load(ctx) if o.get("owner") != "chapterstrip"]
+    blockers = [o for o in overlays.load(ctx) if o.get("owner") in _PRIOR_OVERLAY_OWNERS]
     planned = spans(edl.get("chapters") or [], float(edl["runtime"]), blockers)
     out = ctx.w(DIR)
     if not planned:
