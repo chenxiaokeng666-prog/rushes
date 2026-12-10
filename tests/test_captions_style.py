@@ -42,6 +42,16 @@ def test_box_option_is_a_translucent_box():
     assert subs.styles["CapHalo"].borderstyle == 3  # a bright background keeps the box (no glow on top)
 
 
+def test_bright_background_box_does_not_blur_outside_placement_bounds():
+    cap = _base_captions() | {"place": "auto", "box": 0.45}
+    ws = [[0.0, 0.4, "Readable"], [0.5, 0.9, "over"], [1.0, 1.6, "anything."]]
+    placed = [{"baseline": cap["position"], "style": "halo"}]
+    subs = build_subs([ws], {"captions": cap, "brand": {}}, 1920, 1080, placed=placed)
+
+    assert subs.events[0].style == "CapHalo"
+    assert "\\blur" not in subs.events[0].text
+
+
 def test_older_configs_without_the_new_keys_still_build():
     cap = {"style": "clean", "max_chars": 32, "lines": 1, "size": 0.045, "position": 0.9, "outline": 0.035}
     st = build_subs([[[0.0, 0.5, "Hi."]]], {"captions": cap, "brand": {}}, 640, 360).styles["Cap"]

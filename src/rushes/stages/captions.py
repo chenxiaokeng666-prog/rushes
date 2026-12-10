@@ -688,7 +688,7 @@ def build_subs(
         halo.shadow = 0
         halo.outlinecolor = _color(B.get("outline_color") or "#101010", 0x50)
     subs.styles["CapHalo"] = halo
-    blur = f"\\blur{round(fs * HALO_BLUR, 1)}"
+    blur = f"\\blur{round(fs * HALO_BLUR, 1)}" if box <= 0 else ""
     soft = f"\\blur{round(fs * SOFT_BLUR, 1)}" if box <= 0 else ""  # a soft edge on the outline and shadow, not a sticker
 
     def at(ci: int) -> tuple[str, str]:
