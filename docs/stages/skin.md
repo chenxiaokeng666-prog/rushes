@@ -108,7 +108,14 @@ head motion, face about 200 px wide), compensated shimmer is 0.138/255 at 0.5, 0
 ## Speed
 
 The low-frequency correction field is computed at no more than 480 px of face width, then expanded and applied
-through the original full-resolution mask; smaller faces keep the prior path. On the synthetic 3840x2160 benchmark
-with a 960 px face, skin/4's retouch takes 1.43 fps and skin/5 takes 4.84 fps. Face masks and landmarks are outside
-that micro-benchmark. Pieces still run one after another, and the outside check decodes each written piece and its
-source range once more.
+through the original full-resolution mask; smaller faces keep the prior path. Its independent spatial work runs in
+the same bounded, ordered six-worker frame pool as bokeh (at most two pending full-resolution frames per worker).
+Landmark tracking, mask history, change-layer carry, measurements, splice and encoding remain in frame order, so one
+worker and six workers produce the same stored samples. `RUSHES_FRAME_THREADS` changes the worker count for both skin
+and bokeh without changing cache keys or pixels.
+
+Skin and bokeh remain separate cached stages. Bokeh needs its completed skin piece as a stable, hashed base and scans
+it once to build the clean plate before its composite pass. A fused decode would either retain an unbounded piece of
+4K frames, still need a second decode, or make bokeh own skin's output/cache and blur the review boundary; none is a
+one-pass win that preserves the present stage contracts. Pieces still run one after another, and skin's outside check
+decodes each written piece and its source range once more.

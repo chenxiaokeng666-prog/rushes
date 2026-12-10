@@ -526,6 +526,26 @@ def test_piece_pixels_do_not_depend_on_earlier_pieces(ctx_factory, tmp_path, mon
 
 
 @ffmpeg_only
+def test_pooled_skin_stage_is_bit_identical_to_one_worker(ctx_factory, tmp_path, fake_models, monkeypatch):
+    """The frame pool changes scheduling only: ordered carry, splice and encode preserve every stored sample."""
+    import shutil
+
+    main = _face_clip(tmp_path / "take.mkv", 12)
+    monkeypatch.setenv("RUSHES_FRAME_THREADS", "1")
+    ctx, _ = _ctx(ctx_factory, main, 0.4, [(0.0, 0.4)])
+    assert run_stage(ctx, load_stages()["skin"])
+    serial = _yuv(ctx.w("skin") / "0000.mkv", 0, 12)
+
+    shutil.rmtree(ctx.outdir)
+    monkeypatch.setenv("RUSHES_CACHE", str(tmp_path / "pooled-cache"))
+    monkeypatch.setenv("RUSHES_FRAME_THREADS", "4")
+    ctx, _ = _ctx(ctx_factory, main, 0.4, [(0.0, 0.4)])
+    assert run_stage(ctx, load_stages()["skin"])
+    pooled = _yuv(ctx.w("skin") / "0000.mkv", 0, 12)
+    assert np.array_equal(pooled, serial)
+
+
+@ffmpeg_only
 def test_second_run_serves_every_piece_from_the_range_cache(ctx_factory, tmp_path, fake_models):
     """Retouched pieces and pieces where the landmarker found no face are both cached: a forced re-run reads no
     frame through the landmarker and records the same pieces."""

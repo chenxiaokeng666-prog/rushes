@@ -110,4 +110,5 @@ subject samples exact. On the synthetic 3840x2160 benchmark (`scripts/bench_boke
 the bokeh/2 reference steps total 0.45 fps; bokeh/3's serial steps total 4.62 fps and its six-worker frame pool runs
 at 15.24 fps. Dynamic depth and opt-in face sharpen retain their more expensive paths. The render-graph alternative
 was rejected: it would duplicate the cached plate, matte-edge QA, deterministic per-frame grain and
-subject-preservation logic in an ffmpeg graph and make previews and range-cache reuse harder.
+subject-preservation logic in an ffmpeg graph and make previews and range-cache reuse harder. The pool holds at most
+two pending full-resolution frames per worker; `RUSHES_FRAME_THREADS` controls its worker count and skin's together.

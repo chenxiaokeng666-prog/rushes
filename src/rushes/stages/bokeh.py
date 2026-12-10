@@ -56,6 +56,7 @@ from ..cache import hashes_memo, rush_hash
 from ..engines.depth import DepthReq, read_depth, release_models
 from ..engines.matte import PREROLL_S, TAIL_CLONE, read_alpha
 from ..ffpipe import Pipe
+from ..frame_pool import ordered_frame_pool
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
 from ..picture.bokeh import (
@@ -288,9 +289,6 @@ def _bokeh_piece(
     try:
         fast_static = static_blurred is not None and p["face_sharpen"] <= 0
         if fast_static:
-            from collections import deque  # noqa: PLC0415
-            from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-
             try:
                 import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
 
@@ -332,32 +330,15 @@ def _bokeh_piece(
                 return i, planes, a_s, bad, halo
 
             source = enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha)))
-            workers = min(6, os.cpu_count() or 1)
-            with ThreadPoolExecutor(workers, thread_name_prefix="rushes-bokeh") as pool:
-                pending = deque()
-                for item in source:
-                    pending.append(pool.submit(prepare, item))
-                    if len(pending) < workers * 2:
-                        continue
-                    i, planes, a_s, counts, halo = pending.popleft().result()
-                    bad, nb, clipped = counts
-                    band_bad, band_px, band_clipped = band_bad + bad, band_px + nb, band_clipped + clipped
-                    plate_flicker.add(static_blurred, a_s < HOLE_ALPHA, bool(static[i]) if i < len(static) else True)
-                    if halo is not None and halo[0] is not None and halo[1] is not None:
-                        halos.append(halo[0])
-                        halos_src.append(halo[1])
-                    proc.stdin.write(join_planes(*planes))
-                    n += 1
-                while pending:
-                    i, planes, a_s, counts, halo = pending.popleft().result()
-                    bad, nb, clipped = counts
-                    band_bad, band_px, band_clipped = band_bad + bad, band_px + nb, band_clipped + clipped
-                    plate_flicker.add(static_blurred, a_s < HOLE_ALPHA, bool(static[i]) if i < len(static) else True)
-                    if halo is not None and halo[0] is not None and halo[1] is not None:
-                        halos.append(halo[0])
-                        halos_src.append(halo[1])
-                    proc.stdin.write(join_planes(*planes))
-                    n += 1
+            for i, planes, a_s, counts, halo in ordered_frame_pool(source, prepare, thread_name_prefix="rushes-bokeh"):
+                bad, nb, clipped = counts
+                band_bad, band_px, band_clipped = band_bad + bad, band_px + nb, band_clipped + clipped
+                plate_flicker.add(static_blurred, a_s < HOLE_ALPHA, bool(static[i]) if i < len(static) else True)
+                if halo is not None and halo[0] is not None and halo[1] is not None:
+                    halos.append(halo[0])
+                    halos_src.append(halo[1])
+                proc.stdin.write(join_planes(*planes))
+                n += 1
 
         source = [] if fast_static else enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha)))
         for i, (pl, a) in source:

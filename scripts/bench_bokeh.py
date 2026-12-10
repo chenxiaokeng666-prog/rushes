@@ -15,12 +15,12 @@ import argparse
 import os
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Lock
 
 import numpy as np
 
+from rushes.frame_pool import ordered_frame_pipeline, ordered_frame_pool
 from rushes.picture.bokeh import (
     band_range_luma,
     composite_yuv,
@@ -29,7 +29,13 @@ from rushes.picture.bokeh import (
     layered_blur,
 )
 from rushes.picture.plate import resize
-from rushes.picture.skin import retouch_layer, retouch_layer_reference
+from rushes.picture.skin import (
+    retouch_layer,
+    retouch_layer_prepare,
+    retouch_layer_reference,
+    retouch_layer_render,
+    retouch_layer_resolve,
+)
 from rushes.picture.yuv import _resize, join_planes, layout, rgb_to_yuv, splice, yuv_to_rgb, yuv_to_rgb_resized
 
 
@@ -203,8 +209,7 @@ def main() -> None:
         return n
 
     start = time.perf_counter()
-    with ThreadPoolExecutor(args.threads, thread_name_prefix="bokeh-bench") as pool:
-        list(pool.map(current_frame, range(args.frames)))
+    list(ordered_frame_pool(range(args.frames), current_frame, workers=args.threads, thread_name_prefix="bokeh-bench"))
     wall = time.perf_counter() - start
     print(f"\nbokeh/3 ordered frame pool ({args.threads} threads)")
     print(f"  wall                     {wall:8.3f} s  {args.frames / wall:8.2f} fps")
@@ -222,6 +227,27 @@ def main() -> None:
     print("\nskin retouch")
     for name, seconds in skin_rows.items():
         print(f"  {name:24s} {seconds:8.3f} s  {args.frames / seconds:8.2f} fps")
+
+    start = time.perf_counter()
+    state = None
+
+    def resolve_skin(item):  # noqa: ANN001, ANN202
+        nonlocal state
+        item, state = retouch_layer_resolve(item, prev=state, carry=0.5)
+        return item
+
+    pooled = ordered_frame_pipeline(
+        range(args.frames),
+        lambda _: retouch_layer_prepare(s.skin, mask, face_w, 0.5, 0.7),
+        resolve_skin,
+        retouch_layer_render,
+        workers=args.threads,
+        thread_name_prefix="skin-bench",
+    )
+    list(pooled)
+    wall = time.perf_counter() - start
+    print(f"\nskin/5 ordered frame pool ({args.threads} threads)")
+    print(f"  wall                     {wall:8.3f} s  {args.frames / wall:8.2f} fps")
 
 
 if __name__ == "__main__":
