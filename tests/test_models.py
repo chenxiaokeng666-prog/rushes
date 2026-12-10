@@ -201,7 +201,7 @@ def test_core_ids_are_the_flagged_permissive_entries(server):
     assert models.missing_core(reg) == ["toy"]
 
 
-def test_real_core_set_is_small_and_permissive():
+def test_real_core_set_is_permissive_and_under_420_mb():
     reg = models.load()
     core = models.core_ids(reg)
     assert {"yunet", "mediapipe-face-detector"} <= set(core)
@@ -287,7 +287,7 @@ def test_doctor_reports_filler_alignment_readiness(server, monkeypatch, capsys):
     main(["doctor"])
     assert "filler cuts (word alignment): not ready" in capsys.readouterr().out
     monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
-    monkeypatch.setattr(align, "readiness", lambda lang="en": None)
+    monkeypatch.setattr(align, "readiness", lambda registry=None: None)
     main(["doctor", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert env["data"]["filler_alignment"] == {"ready": True, "model": align.MODEL_ID, "problem": None, "fix": None}
@@ -295,6 +295,18 @@ def test_doctor_reports_filler_alignment_readiness(server, monkeypatch, capsys):
     monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}))
     main(["doctor"])
     assert "filler cuts (word alignment): ready" in capsys.readouterr().out
+
+
+def test_doctor_on_another_language_says_so_without_a_warning(tmp_path, monkeypatch):
+    from rushes import align
+    from rushes.cli import _filler_alignment
+    from rushes.profiles import Profile
+
+    monkeypatch.setattr(align, "have_onnxruntime", lambda: False)
+    prof = Profile(name="t", path=tmp_path / "t.toml", values={"transcribe.language": "de", "cut.fillers": "remove"})
+    data, warn = _filler_alignment(prof)
+    assert data["ready"] is False and "'de'" in data["problem"] and 'cut.fillers = "keep"' in data["fix"]
+    assert warn == []
 
 
 # ---------------------------------------------------------------------------------------------- a run that degrades

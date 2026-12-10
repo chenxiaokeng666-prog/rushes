@@ -72,10 +72,11 @@ rushes models fetch --core      # includes wav2vec2-base-960h-onnx (378 MB, Apac
 `rushes doctor` reports whether filler cuts can run (`filler_alignment` in `--json`). Without the model and
 onnxruntime the transcript keeps the recogniser's times, and `cut` lists the trims and keeps them (`why: unaligned`).
 That is never silent: transcribe (or cut, when the transcript comes from the cache) logs one `WARNING` and emits a
-`notice` event with the exact fix, and
-`work/transcribe.json` records it (`align`: `model`, `problem`, `fix`). With `models.auto_fetch_core = true` a
-missing model is fetched on first need instead. The transcribe key holds what blocked the aligner, so the next run
-after the fix re-transcribes and aligns by itself.
+`notice` event whose fix names only what is missing (the model, onnxruntime, or `transcribe.align`), and
+`work/transcribe.json` records it (`align`: `model`, `problem`, `fix`, `rerun`, `level`). With
+`models.auto_fetch_core = true` a missing model is fetched on first need instead. While the install cannot align,
+the transcribe key holds one token for it, so the next run after the fix re-transcribes and aligns by itself. A take
+in another language gets one info notice (no aligner yet; `cut.fillers = "keep"` drops it) and no key change.
 Only English has an alignment model so far; `transcribe.align = ctc` on another language stops (before the recogniser runs) with a fix that names
 it (use `auto` and the trims stay in, or a `transcript.json` sidecar with exact times).
 

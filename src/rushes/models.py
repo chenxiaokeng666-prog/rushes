@@ -18,6 +18,7 @@ progress events.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import os
 import urllib.error
@@ -49,11 +50,21 @@ def models_dir() -> Path:
     return Path(env) if env else user_cache_dir() / "models"
 
 
+_LOAD_CACHE: dict[tuple[str, int, int], list[dict]] = {}
+
+
 def load(path: Path | None = None) -> list[dict]:
+    """The registry's ``models:`` list. The parse (about 100 ms: the file holds every component too) is cached per
+    file version (path, size, mtime); each call returns its own copy."""
     from .deps import registry_path  # noqa: PLC0415
 
-    d = yaml.safe_load((path or registry_path()).read_text())
-    return list(d.get("models") or [])
+    p = path or registry_path()
+    st = p.stat()
+    key = (str(p), st.st_size, st.st_mtime_ns)
+    if key not in _LOAD_CACHE:
+        _LOAD_CACHE.clear()
+        _LOAD_CACHE[key] = list(yaml.safe_load(p.read_text()).get("models") or [])
+    return copy.deepcopy(_LOAD_CACHE[key])
 
 
 def _entry(id: str, registry: list[dict] | None) -> dict:
@@ -261,12 +272,12 @@ def degraded(ctx: Ctx, ids: list[str], what: str, *, fix: str | None = None) -> 
         except RushesError as e:
             problem = f" (models.auto_fetch_core: {e.message})"
             ctx.model_notices.update(f"fetch-failed:{i}" for i in ids)  # one try per model and run (no network)
-    seen = ctx.model_notices
-    names = ", ".join(ids)
+    seen = ctx.model_notices  # one notice per subject (what) and fix: analyze's face models and transcribe's aligner
+    names = ", ".join(ids)  # share `rushes models fetch --core` but are different news
     msg = f"{what}: {'core model' if fix == CORE_CMD else 'model'}{'s' if len(ids) > 1 else ''} {names} "
     msg += f"{'are' if len(ids) > 1 else 'is'} not downloaded{problem}"
-    if fix not in seen:
-        seen.add(fix)
+    if f"{what}\n{fix}" not in seen:
+        seen.add(f"{what}\n{fix}")
         log(f"WARNING: {msg}; run: {fix}")
         ctx.events.notice("warning", msg, fix=fix, models=ids)
     return False

@@ -272,18 +272,22 @@ def _missing_core_models() -> list[str]:
 
 def _filler_alignment(prof) -> tuple[dict, list[str]]:  # noqa: ANN001 - rushes.profiles.Profile or None
     """Whether word-level trims (cut.fillers, cut.repeats, cut.false_starts) can be cut here: the CTC aligner needs
-    onnxruntime and its core model (`align.readiness`). A warning only when the profile removes any of them."""
+    onnxruntime and its core model (`align.readiness`), and a language it has a model for (`align.language_note`). A
+    warning only when the profile removes any of them and the install is what blocks it."""
     from . import align  # noqa: PLC0415
     from .stages.transcribe import TRIM_KEYS  # noqa: PLC0415
 
     lang = str(prof.get("transcribe.language", "en") if prof else "en").split("-")[0].lower()
-    blocked = align.readiness(lang)
+    note = align.language_note(lang)
+    blocked = note or align.readiness()
     data = {"ready": blocked is None, "model": align.MODEL_ID, "problem": None, "fix": None}
     if blocked is None:
         return data, []
     data["problem"], data["fix"] = blocked
     wanted = prof is not None and any(prof.get(k, "keep") == "remove" for k in TRIM_KEYS)
-    return data, [f"filler cuts stay in: word alignment not ready ({blocked[0]}): {blocked[1]}"] if wanted else []
+    if note or not wanted:
+        return data, []
+    return data, [f"filler cuts stay in: word alignment not ready ({blocked[0]}): {blocked[1]}"]
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -383,7 +387,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     L.extend(core_warn or ["core models: all fetched"])
     L.append(
         "filler cuts (word alignment): "
-        + ("ready" if fillers["ready"] else f"not ready ({fillers['problem']}); run: {fillers['fix']}")
+        + (
+            "ready"
+            if fillers["ready"]
+            else f"not ready ({fillers['problem']}); run: {fillers['fix']}"
+            if fill_warn or "language" not in fillers["problem"]
+            else f"{fillers['problem']}; fillers stay in ({fillers['fix']})"
+        )
     )
     L.append("python extras: " + ", ".join(f"{k}{'' if v else ' (-)'}" for k, v in caps["python"].items()))
     if caps["onnxruntime_providers"]:

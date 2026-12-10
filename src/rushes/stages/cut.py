@@ -351,25 +351,33 @@ def pf5_notice(profile) -> None:  # noqa: ANN001 - rushes.profiles.Profile
 
 
 def unaligned_notice(ctx: Ctx, tr: dict) -> None:
-    """Trims the profile removes stay in because the word times are not aligned: one WARNING and one ``notice`` event
-    per run with the exact fix (findings #34/#37: never a silent skip), unless transcribe already told this run. The fix comes from transcribe.json ``align``
-    (what blocked the aligner when transcribe ran); once it is in, the next run re-runs transcribe by itself (its key
-    holds the blocker). A transcript without that record predates it, so the fix names the re-run."""
-    blocked = tr.get("align") or {}
-    lang_fix = str(blocked.get("fix") or "").startswith("set transcribe.align = auto (or none)")
-    if blocked.get("fix"):
-        problem = str(blocked.get("problem") or "")
-        fix = str(blocked["fix"]) if lang_fix else f"{blocked['fix']}, then run the take again (transcribe re-runs and aligns)"
+    """Trims the profile removes stay in because the word times are not aligned: one log line and one ``notice``
+    event per run (findings #34/#37: never a silent skip), unless transcribe already said so this run. The hint names
+    only what is missing: transcribe.json ``align`` records it (problem, fix, ``rerun``: the next run after the fix
+    re-transcribes and aligns, ``level``). A transcript without the record predates it: the advice then follows
+    transcribe.align and the language, and `rushes doctor` names what the install lacks."""
+    if trimlib.UNALIGNED_TOLD in ctx.model_notices:
+        return
+    rec = tr.get("align") or {}
+    lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
+    level = str(rec.get("level") or "warning")
+    if rec.get("fix"):
+        problem = str(rec.get("problem") or "")
+        fix = str(rec["fix"]) + (", then run the take again (transcribe re-runs and aligns)" if rec.get("rerun") else "")
+    elif str(ctx.p("transcribe.align", "auto")) == "none":
+        problem = "transcribe.align = none"
+        fix = 'set transcribe.align = "auto" (rushes doctor shows whether alignment can run here)'
+    elif lang not in trimlib.ALIGN_LANGS:
+        level, problem = "notice", f"no word aligner for language {lang!r}"
+        fix = 'set cut.fillers = "keep" (and cut.repeats, cut.false_starts) to drop this note'
     else:
         problem = "this transcript was made without alignment"
-        fix = 'pip install "rushes[align]" && rushes models fetch --core, then rushes run <take> --from transcribe'
-    if fix in ctx.model_notices or blocked.get("fix") in ctx.model_notices:  # transcribe told this run already
-        return
-    ctx.model_notices.add(fix)
+        fix = "rushes doctor names what filler cuts need here; then rushes run <take> --from transcribe"
+    ctx.model_notices.add(trimlib.UNALIGNED_TOLD)
     msg = f"cut: filler, repeat and false-start cuts stay in: word times are not aligned (timing {tr.get('timing') or 'asr'}"
     msg += f"; {problem})" if problem else ")"
-    log(f"WARNING: {msg}; run: {fix}")
-    ctx.events.notice("warning", msg, fix=fix, models=[str(blocked["model"])] if blocked.get("model") else None)
+    log(f"{'WARNING' if level == 'warning' else 'note'}: {msg}; {fix}")
+    ctx.events.notice(level, msg, fix=fix, models=[str(rec["model"])] if rec.get("model") else None)
 
 
 def word_trims(

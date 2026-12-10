@@ -15,6 +15,7 @@ from pathlib import Path
 from ..artifacts import write_artifact
 from ..hardware import asr_device
 from ..pipeline import Ctx, StageFailed, stage
+from ..trims import UNALIGNED_TOLD
 from ..util import jload, log, run, which
 
 # Disfluent initial prompts: a recogniser primed with fillers writes them down instead of dropping them and stretching
@@ -59,8 +60,8 @@ def align_mode(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str]:
 
     When trims are wanted but alignment cannot run, it is never a silent skip: a missing aligner model goes through
     `models.degraded` (fetched now with ``models.auto_fetch_core``, else one WARNING and a ``notice`` event with the
-    fix), anything else (no onnxruntime, an unsupported language) warns the same way (`_align_notice`). ``ctc`` fails
-    the stage instead."""
+    fix), no onnxruntime warns the same way, a language without an aligner is one info notice (`_unaligned_notice`).
+    ``ctc`` fails the stage instead. What it found is noted for the post-run key (`_key_values`)."""
     from .. import align  # noqa: PLC0415
     from ..models import degraded  # noqa: PLC0415
 
@@ -69,62 +70,98 @@ def align_mode(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str]:
         return "none", "off"
     if mode == "auto" and ((engine == "sidecar" and exact) or not trims_wanted(ctx)):
         return "none", "not needed"
-    lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
-    blocked = align.readiness(lang)
+    lang = _lang(ctx)
+    note = align.language_note(lang)
+    if note:
+        if mode == "ctc":
+            raise StageFailed(
+                f"transcribe.align = ctc: {note[0]}",
+                kind="missing_tool",
+                fix=f"set transcribe.align = auto (or none) for this {lang!r} take: word-level trims then stay in; "
+                "or give exact word times in a transcript.json sidecar",
+            )
+        _unaligned_notice(ctx, "notice", f"{ALIGN_WHAT} ({note[0]})", note[1])
+        log(f"transcribe: {note[0]}; word-level trims stay in")
+        return "none", note[0]
+    blocked = align.readiness()
     if blocked and blocked[0] == "model not fetched" and degraded(ctx, [align.MODEL_ID], ALIGN_WHAT):
-        blocked = align.readiness(lang)  # models.auto_fetch_core fetched it
+        blocked = align.readiness()  # models.auto_fetch_core fetched it
+    ctx.model_notices.add(ALIGN_RAN_BLOCKED if blocked else ALIGN_RAN_READY)
     if blocked:
         problem, fix = blocked
         if mode == "ctc":
             raise StageFailed(f"transcribe.align = ctc: {problem}", kind="missing_tool", fix=fix)
-        if problem != "model not fetched":  # degraded already warned for the model
-            _align_notice(ctx, problem, fix)
+        if problem == "model not fetched":
+            ctx.model_notices.add(UNALIGNED_TOLD)  # degraded warned (or had warned for this subject already)
+        else:
+            _unaligned_notice(ctx, "warning", f"{ALIGN_WHAT} ({problem})", fix)
         log(f"transcribe: word-level trims want aligned word times, but {problem}; trims stay in")
         return "none", problem
     return "ctc", "ok"
 
 
 ALIGN_WHAT = "transcribe: no word alignment, so filler, repeat and false-start cuts stay in"
+# ctx.model_notices entries: what align_mode found in this run, so the post-run key is what ran (not a model fetched
+# by hand while transcribe ran, which must re-run it next time)
+ALIGN_RAN_BLOCKED = "align-ran:blocked"
+ALIGN_RAN_READY = "align-ran:ready"
 
 
-def _align_notice(ctx: Ctx, problem: str, fix: str, what: str = ALIGN_WHAT) -> None:
-    """One WARNING and one ``notice`` event per run and fix: word-level trims are on but cannot be cut."""
+def _lang(ctx: Ctx) -> str:
+    return str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
+
+
+def _unaligned_notice(ctx: Ctx, kind: str, msg: str, fix: str) -> None:
+    """One log line and one ``notice`` event per run: word-level trims are on but cannot be cut."""
     from .. import align  # noqa: PLC0415
 
-    if fix in ctx.model_notices:
+    if UNALIGNED_TOLD in ctx.model_notices:
         return
-    ctx.model_notices.add(fix)
-    msg = f"{what} ({problem})"
-    log(f"WARNING: {msg}; run: {fix}")
-    ctx.events.notice("warning", msg, fix=fix, models=[align.MODEL_ID])
+    ctx.model_notices.add(UNALIGNED_TOLD)
+    log(f"{'WARNING' if kind == 'warning' else 'note'}: {msg}; {fix if kind != 'warning' else 'run: ' + fix}")
+    ctx.events.notice(kind, msg, fix=fix, models=[align.MODEL_ID])
 
 
 def _align_record(ctx: Ctx, why: str) -> dict:
-    """``{"align": {model, problem, fix}}`` for transcribe.json when trims wanted alignment and it could not run (cut
-    names the fix from it without importing the aligner), else ``{}``."""
+    """``{"align": {model, problem, fix, rerun, level}}`` for transcribe.json when trims wanted alignment and it could
+    not run, else ``{}``. Cut names the fix from it without importing the aligner; ``rerun``: once the fix is in, the
+    next run re-transcribes and aligns (false for a language without an aligner); ``level``: warning or notice."""
     from .. import align  # noqa: PLC0415
 
+    base = {"model": align.MODEL_ID}
     if why == "off" and trims_wanted(ctx) and str(ctx.p("transcribe.align", "auto")) == "none":
-        return {"align": {"model": align.MODEL_ID, "problem": "transcribe.align = none", "fix": 'set transcribe.align = "auto"'}}
+        blocked = None if align.language_note(_lang(ctx)) else align.readiness()
+        fix = 'set transcribe.align = "auto"' + (f" and {blocked[1]}" if blocked else "")
+        return {"align": {**base, "problem": "transcribe.align = none", "fix": fix, "rerun": True, "level": "warning"}}
     if why in ("ok", "off", "not needed"):
         return {}
-    blocked = align.readiness(str(ctx.p("transcribe.language", "en")).split("-")[0].lower())
+    note = align.language_note(_lang(ctx))
+    if note:
+        return {"align": {**base, "problem": note[0], "fix": note[1], "rerun": False, "level": "notice"}}
+    blocked = align.readiness()
     fix = blocked[1] if blocked else f"rushes models fetch {align.MODEL_ID}"
-    return {"align": {"model": align.MODEL_ID, "problem": why, "fix": fix}}
+    return {"align": {**base, "problem": why, "fix": fix, "rerun": True, "level": "warning"}}
 
 
 def _key_values(ctx: Ctx, values: dict) -> dict:
-    """When word-level trims want alignment and it cannot run here (no onnxruntime, no model), the key says so: once
-    the fix is in, transcribe runs again and aligns. Otherwise the key is the profile values as before."""
+    """When word-level trims want alignment and this install cannot run it (no onnxruntime, no model), the key holds
+    one coarse token (``transcribe.align_blocked``): once the fix is in, transcribe runs again and aligns, and a
+    partial fix does not change the key again. After a run it is what align_mode found then (an auto-fetch counts).
+    A language without an aligner, no trims, or an aligned install: the profile values as before."""
     from .. import align  # noqa: PLC0415
 
-    if str(ctx.p("transcribe.align", "auto")) != "auto" or not trims_wanted(ctx):
+    if str(ctx.p("transcribe.align", "auto")) != "auto" or not trims_wanted(ctx) or align.language_note(_lang(ctx)):
         return values
     side = _sidecar(ctx.take)
     if side is not None and sidecar_timing(side) == "sidecar":
         return values  # exact sidecar times: never aligned
-    blocked = align.readiness(str(ctx.p("transcribe.language", "en")).split("-")[0].lower())
-    return {**values, "transcribe.align_blocked": blocked[0]} if blocked else values
+    if ALIGN_RAN_BLOCKED in ctx.model_notices:
+        blocked = True
+    elif ALIGN_RAN_READY in ctx.model_notices:
+        blocked = False
+    else:
+        blocked = align.readiness() is not None
+    return {**values, "transcribe.align_blocked": True} if blocked else values
 
 
 def asr_plan(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str | None]:
