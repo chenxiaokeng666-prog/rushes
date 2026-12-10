@@ -474,6 +474,11 @@ def _matte_reason(matte_doc: dict | None) -> str | None:
     outputs=["work/bokeh.json"],
     tool="ffmpeg",
     engine="depth",
+    needs=[
+        *("work/ingest.json", "work/edl.json", "work/analysis.json", "work/matte.json", "work/matte/**"),
+        *("work/skin.json", "work/skin/**", "work/broll.json"),
+    ],
+    writes=["work/bokeh/**", "work/mezz/**", "work/mezz.json"],
 )
 def bokeh(ctx: Ctx) -> None:
     """Clean-plate layered background blur per kept piece with a subject matte, composited with edge decontamination."""

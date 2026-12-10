@@ -48,10 +48,15 @@ def _read(f: Path) -> list[dict]:
     return list(read_artifact(f, "overlays").get("overlays") or [])
 
 
-def load(ctx: "Ctx") -> list[dict]:
-    """All registered overlays, merged over the owning stages (each entry carries ``owner``). Ids are unique across
-    stages (a stage prefixes its own, e.g. ``cam-0003``); a clash is an internal error, never a silent replacement."""
-    out = [o for f in files(ctx) for o in _read(f)]
+def load(ctx: "Ctx", owners: set[str] | frozenset[str] | None = None) -> list[dict]:
+    """Registered overlays from ``owners`` (all owners by default), merged in owner order.
+
+    Owner filtering happens before manifests are opened, so a stage only parses the manifests it declares as inputs.
+    Ids are unique across stages (a stage prefixes its own, e.g. ``cam-0003``); a clash is an internal error, never a
+    silent replacement.
+    """
+    selected = (f for f in files(ctx) if owners is None or f.stem in owners)
+    out = [o for f in selected for o in _read(f)]
     seen: dict[str, str] = {}
     for o in out:
         if o["id"] in seen:
@@ -152,10 +157,6 @@ def active(ctx: "Ctx", t: float) -> list[dict]:
 
 def boxes_between(ctx: "Ctx", t0: float, t1: float, owners: set[str] | frozenset[str] | None = None) -> list[tuple]:
     """Boxes ``(x, y, w, h)`` of floating overlays visible at any time in ``[t0, t1)``, bottom to top."""
-    on = [
-        o
-        for o in floating(load(ctx))
-        if (owners is None or o.get("owner") in owners) and o["out0"] < t1 and t0 < o["out1"] and o.get("box")
-    ]
+    on = [o for o in floating(load(ctx, owners=owners)) if o["out0"] < t1 and t0 < o["out1"] and o.get("box")]
     on.sort(key=lambda o: (int(o.get("z", 0) or 0), str(o["id"])))
     return [(o["box"]["x"], o["box"]["y"], o["box"]["w"], o["box"]["h"]) for o in on]

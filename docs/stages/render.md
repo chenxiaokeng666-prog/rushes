@@ -93,7 +93,7 @@ Set `intro.place = "after_hook"` to open on speech. The audio stage makes the ED
 - `out/master.mp4`: the master (faststart MP4, AAC audio).
 - `out/master.json`: file, runtime, size, encoder used, whether captions were burned, piece count, path (`fast` or `windows`), frames, and on the window path the window count, mezzanine codec and writer.
 - `work/render/` (window path, kept only with `render.keep_mezzanine`): `window_NNNN.mkv` parts, `intro.mkv`/`outro.mkv`, `joined.ffconcat`, `audio_full.wav` (with bumpers), filter scripts.
-- `work/render.filter`: the ffmpeg filter graph, useful when debugging a look.
+- `work/master.filter`: the ffmpeg filter graph, useful when debugging a look.
 
 ## GPU and hardware
 

@@ -225,6 +225,10 @@ def cam_sources(placed: list, f0: int, f1: int, fps: float, cam_path: Path, cam_
     inputs=_inputs,
     outputs=["work/layout.json"],
     tool="ffmpeg",
+    needs=[
+        *(f"work/{n}.json" for n in ("ingest", "edl", "words", "sentences", "analysis", "salience", "broll")),
+    ],
+    writes=["work/layout/**", "work/overlays/layout.json", "work/edits_layout.json"],  # face clips, overlay, vetoes
 )
 def layout(ctx: Ctx) -> None:
     """Presenter appearances: the camera full frame for the hook, opinions, sections, the close and after long screen stretches."""

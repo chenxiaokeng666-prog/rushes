@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .hardware import ACCELS
+from .hardware import ACCELS, ENCODES
 
 if TYPE_CHECKING:
     from .engines import Port
@@ -27,6 +27,13 @@ SPEC: dict[str, dict[str, tuple]] = {
     },
     "hardware": {
         "accel": (S, "Compute backend: auto picks the fastest working one per stage and falls back to CPU.", {"enum": ACCELS}),
+        "encode": (
+            S,
+            "Delivery encoder, apart from hardware.accel (which places models): auto = the best working encoder on this "
+            "machine (an encoder-only accel such as vaapi first), whatever hardware.accel says; cpu = libx264/libx265/"
+            "SVT-AV1; a named one falls back to the CPU when its probe fails.",
+            {"enum": ENCODES},
+        ),
         "codec": (S, "Delivery video codec for the master.", {"enum": ["h264", "hevc", "av1"]}),
         "quality": (
             I,
@@ -36,6 +43,19 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_memory_gb": (
             F,
             "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower).",
+            {"minimum": 0},
+        ),
+        "schedule": (
+            S,
+            "How a run orders its stages (ADR 0020): dag = each stage starts as soon as its inputs exist, independent "
+            "stages run at once; serial = one at a time in the listed order (debugging). rushes run --serial and "
+            "RUSHES_SERIAL=1 also force serial.",
+            {"enum": ["dag", "serial"]},
+        ),
+        "parallel": (
+            I,
+            "Stages that may run at once on this machine's CPU (a local GPU and each remote worker run one at a time; "
+            "hardware.max_memory_gb bounds the sum). 0 = auto: a quarter of the cores, 1 to 4.",
             {"minimum": 0},
         ),
         "remote": (

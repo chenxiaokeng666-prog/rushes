@@ -204,7 +204,7 @@ def drop_mezzanine(ctx: Ctx) -> None:
     "shorts",
     reads=[
         *("shorts", "captions", "brand_values", "picture", "platforms"),
-        *("hardware.accel", "hardware.codec", "hardware.quality", "render.audio_bitrate"),
+        *("hardware.accel", "hardware.encode", "hardware.codec", "hardware.quality", "render.audio_bitrate"),
         *(
             "cache.range_max_gb",
             "camoverlay.enabled",
@@ -218,6 +218,21 @@ def drop_mezzanine(ctx: Ctx) -> None:
     outputs=["out/shorts.json"],
     tool="ffmpeg",
     idle=drop_mezzanine,
+    # the reframe reads the mezzanine qa keeps for it and qa's verdict, so shorts follow qa (ADR 0020)
+    needs=[
+        *(f"work/{f}" for f in ("edl.json", "ingest.json", "words_out.json", "mix.wav", "picture.json", "sentences.json")),
+        *("work/redact.json", "work/analysis.json", "work/mezz.json", "work/mezz/**", "work/overlays/*.json"),
+        *("work/camoverlay/**", "work/graphics/**", "work/broll/**", "work/layout/**", "out/qa.json"),
+    ],
+    writes=[
+        "work/short*.ass",
+        "work/short*.wav",
+        "work/short*.crop",
+        "work/short*/**",
+        "work/short_*.filter",
+        "out/short_*.mp4",
+        "out/short_*.part.mp4",
+    ],
 )
 def shorts(ctx: Ctx) -> None:
     """Find stand-alone 9:16 clips (whole sentences, strong opener) and render them from the master's picture."""

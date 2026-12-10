@@ -596,3 +596,20 @@ def test_open_confines_only_the_chosen_target(root, tmp_path, monkeypatch):
     for what in ("run", "out"):
         assert c.post("/api/takes/take1/open", json={"what": what}, headers=AUTH).status_code == 404, what
     assert c.post("/api/takes/take1/open", json={"what": "nope"}, headers=AUTH).status_code == 400
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_status_serves_lane_and_waits_on_per_stage(served):
+    """ADR 0020: the GUI draws lanes from GET /api/takes/{take}/status: each stage's lane, what it waited on, and the
+    derived graph."""
+    from rushes.pipeline import STAGE_NAMES
+
+    c = make_client(served)
+    r = c.get("/api/takes/take/status", headers=AUTH)
+    assert r.status_code == 200, r.text[:300]
+    data = r.json()["data"]
+    assert data["schedule"]["mode"] == "dag"
+    assert set(data["schedule"]["deps"]["analyze"]) == {"ingest"}
+    for s in STAGE_NAMES:
+        row = data["stages"][s]
+        assert row["lane"] == "cpu" and row["waits_on"] == [] and row["schedule"] == "done", (s, row)

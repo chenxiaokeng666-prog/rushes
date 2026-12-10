@@ -639,6 +639,8 @@ def _link(src: Path, dst: Path) -> None:
     inputs=_inputs,
     outputs=["work/skin.json"],
     tool="ffmpeg",
+    needs=["work/ingest.json", "work/edl.json", "work/analysis.json"],
+    writes=["work/skin/**", "work/mezz/**", "work/mezz.json"],
 )
 def skin(ctx: Ctx) -> None:
     """Very faint deterministic skin evening per kept piece with a face (frequency separation, never generative)."""

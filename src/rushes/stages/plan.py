@@ -123,6 +123,7 @@ def _key_values(ctx: Ctx, values: dict) -> dict:
     reads=["plan", "llm", "retakes.enabled"],
     inputs=["work/sentences.json", "work/flags.json", TAKE_EDITS],
     outputs=["work/plan.json", "work/salience.json"],
+    writes=["work/plan_llm.json"],
     key_values=_key_values,
 )
 def plan(ctx: Ctx) -> None:

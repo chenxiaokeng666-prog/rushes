@@ -397,6 +397,17 @@ def test_graphics_stage_sits_before_captions_and_is_off_by_default(ctx_factory):
     assert overlays.load(ctx) == []  # the stage owns its file: cleared at start
 
 
+def test_graphics_ignores_corrupt_later_overlay_manifest(ctx_factory):
+    from rushes.stages.graphics import _overlay_boxes
+
+    ctx = _ctx(ctx_factory, **{"chapters.strip": True})
+    manifest = ctx.w("overlays") / "chapterstrip.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("{not valid json")
+
+    assert _overlay_boxes(ctx, 0.0, 10.0) == []
+
+
 # ------------------------------------------------------------------------------------------------- engines
 @ffmpeg_only
 def test_fake_engine_clip_has_alpha_and_exact_frames(tmp_path):

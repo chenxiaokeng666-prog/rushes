@@ -204,6 +204,9 @@ def broll_info(f: Path) -> dict:
     outputs=["work/ingest.json", "work/voice.wav"],
     tool="ffmpeg",
     key_values=_key_values,
+    needs=[],
+    writes=["work/cam_audio.wav", "work/main_audio.wav"],
+    share=True,
 )
 def ingest(ctx: Ctx) -> None:
     """Find the take's files, probe them, extract the master audio (48 kHz mono) and sync extra files by cross-correlation."""
