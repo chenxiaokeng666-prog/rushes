@@ -342,9 +342,27 @@ function takeOk(res, take, profile = 'talking-head') {
 }
 const prof = (url) => url.searchParams.get('profile') ?? 'talking-head';
 
+function statusProfile(take, url) {
+  const requested = url.searchParams.get('profile');
+  if (requested) return requested;
+  const live = [...runs.values()]
+    .filter((x) => x.take === take && ['running', 'paused'].includes(x.state))
+    .sort((a, b) => b.started - a.started)[0];
+  if (live) return live.profile;
+  const rr = path.join(ROOT, take, '_rushes');
+  if (!exists(rr)) return 'talking-head';
+  const candidates = fs
+    .readdirSync(rr, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && SAFE.test(entry.name) && !entry.name.includes('.'))
+    .map((entry) => [fs.statSync(path.join(rr, entry.name)).mtimeMs, entry.name]);
+  candidates.sort((a, b) => b[0] - a[0] || String(b[1]).localeCompare(String(a[1])));
+  return candidates[0]?.[1] ?? 'talking-head';
+}
+
 route('GET', '/api/takes/{take}/status', (req, res, p, url) => {
-  if (!takeOk(res, p.take, prof(url))) return;
-  const f = path.join(runDir(p.take, prof(url)), 'state.json');
+  const profile = statusProfile(p.take, url);
+  if (!takeOk(res, p.take, profile)) return;
+  const f = path.join(runDir(p.take, profile), 'state.json');
   return exists(f) ? send(res, 200, env('status', schedStatus(readJson(f)))) : fail(res, 404, 'status', 'usage', 'no run yet', `rushes run ${p.take}`);
 });
 // The same reviewed keys as serve (rushes.setkeys.SAFE_SET_KEYS; tests/test_ui_mock_keys.py keeps them equal).

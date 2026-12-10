@@ -14,10 +14,10 @@ import socket
 import sys
 from pathlib import Path
 
-from ..cache import atomic_write
 from ..contract import RushesError
 from ..util import user_data_dir
 from .guard import TOKEN_BYTES, allowed_hosts, check_bind, is_lan
+from .tokens import load_or_create
 
 
 def token_path(root: Path) -> Path:
@@ -30,20 +30,7 @@ def token_path(root: Path) -> Path:
 def server_token(root: Path, *, new: bool = False) -> str:
     """Load this root's stable server token, or atomically create/rotate it with mode 0600."""
     path = token_path(root)
-    if not new and not path.is_symlink():
-        try:
-            token = path.read_text().strip()
-        except OSError:
-            token = ""
-        if len(token) >= TOKEN_BYTES and token.isascii() and all(c.isalnum() or c in "_-" for c in token):
-            os.chmod(path, 0o600)
-            return token
-    token = secrets.token_urlsafe(TOKEN_BYTES)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    with atomic_write(path, mode=0o600) as tmp:
-        tmp.write_text(token + "\n")
-    return token
+    return load_or_create(path, new=new, generate=lambda: secrets.token_urlsafe(TOKEN_BYTES))
 
 
 def ui_dir(given: str | None) -> Path | None:
@@ -103,6 +90,7 @@ def serve(args) -> int:  # noqa: ANN001
     cfg = Config(
         root=root,
         token=token,
+        token_file=token_path(root),
         hosts=allowed_hosts(host, port),
         port=port,
         ui_dir=ui_dir(args.ui),

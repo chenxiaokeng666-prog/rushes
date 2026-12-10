@@ -15,8 +15,10 @@ rushes serve --root ~/Videos/takes --open
   `rushes serve: http://127.0.0.1:<port>/?t=...` line.
 - `--port` picks a fixed port (default: a free one).
 
-The URL carries a session token; the browser swaps it for a cookie on the first visit. Each start of `rushes serve`
-has a new token, so open the URL it prints each time.
+The URL carries a session token; the browser swaps it for a cookie on the first visit. Rushes keeps one private token
+per served root, so restarting the server does not sign the browser out. Use `rushes serve --new-token` to rotate it;
+all running servers for that root notice the rotation and reject the old token. Anyone who learns a bearer token keeps
+access until you rotate it, so treat the printed URL as a credential.
 
 ## Open it from another computer on your network
 

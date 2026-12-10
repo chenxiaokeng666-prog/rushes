@@ -93,7 +93,8 @@ machine, or inside your LAN when you ask for it.
 - **Token.** Each served root has a random token made with `secrets.token_urlsafe(32)`, stored under the Rushes user
   data directory (`RUSHES_DATA`, then `$XDG_DATA_HOME/rushes`, then the platform default). The root path is hashed for
   the filename; the file is written atomically with mode 0600 and contains no other credential. The token survives
-  restarts so an open browser keeps working. `--new-token` rotates it. Every request carries it, the
+  restarts so an open browser keeps working. Creation and rotation are serialised across servers for the same root;
+  `--new-token` rotates it and running servers immediately reject the old token. Every request carries it, the
   static UI included, in one of three ways: `Authorization: Bearer`, a `t=` query, or the `rushes_t_<port>` cookie.
   A valid `t=` sets the cookie (HttpOnly, SameSite=Lax, Path=/), so the UI's relative asset, media and WebSocket
   URLs work after the first load. The cookie is named per port because browsers send a host's cookies to every port

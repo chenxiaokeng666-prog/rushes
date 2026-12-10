@@ -29,6 +29,7 @@ from ..contract import RushesError, envelope
 from ..setkeys import is_safe_set_key
 from .guard import Refused, check_host, check_origin, confine, cookie_name, safe_name, token_ok
 from .runs import Runs
+from .tokens import TokenReader
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mts"}
 AUDIO_EXT = {".wav", ".flac", ".m4a", ".mp3", ".aac", ".ogg", ".opus"}
@@ -75,7 +76,8 @@ def select_status_profile(take: str, take_dir: Path, runs: Runs, requested: str 
                     candidates.append((run.stat().st_mtime_ns, entry.name))
             except (OSError, Refused):
                 continue
-    return max(candidates)[1] if candidates else DEFAULT_PROFILE
+    held = [candidate for candidate in candidates if runs.lock_held(candidate[1], take)]
+    return max(held or candidates)[1] if candidates else DEFAULT_PROFILE
 
 
 @dataclass
@@ -83,6 +85,7 @@ class Config:
     root: Path
     token: str
     hosts: frozenset[str]
+    token_file: Path | None = None
     port: int = 0
     ui_dir: Path | None = None
     profile_paths: tuple[str, ...] = ()
@@ -120,6 +123,7 @@ class Guard:
 
     def __init__(self, app, cfg: Config):  # noqa: ANN001
         self.app, self.cfg = app, cfg
+        self.token_reader = TokenReader(cfg.token, cfg.token_file)
 
     async def __call__(self, scope, receive, send):  # noqa: ANN001
         if scope["type"] not in ("http", "websocket"):
@@ -143,7 +147,7 @@ class Guard:
                 given_c = c[name].value if name in c else None
             except Exception:  # noqa: BLE001 (a malformed cookie header is no token)
                 given_c = None
-        token = self.cfg.token
+        token = self.token_reader.current()
         if not any(token_ok(g, token) for g in (given_h, given_q, given_c)):
             return await self._refuse(scope, receive, send, 401, "missing or wrong session token")
         if scope["type"] != "http":

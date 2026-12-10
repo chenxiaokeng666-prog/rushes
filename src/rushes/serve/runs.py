@@ -22,6 +22,12 @@ from typing import Any
 from ..cache import RunLock
 from ..contract import RushesError
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+    import msvcrt
+
 KILL_GRACE_S = 5.0
 KEEP_ENDED = 50  # ended runs kept for GET /api/runs; older ones are dropped and their logs closed
 LIVE = ("running", "paused")
@@ -88,6 +94,33 @@ def _locked(outdir: Path) -> RushesError | None:
         return e
 
 
+def _lock_held(outdir: Path) -> bool:
+    """Whether an existing run lock is owned; an unlocked stale ``.lock`` is not live."""
+    try:
+        fd = os.open(Path(outdir) / ".lock", os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        if fcntl is None and os.fstat(fd).st_size == 0:
+            return False
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return True
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        else:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return False
+    finally:
+        os.close(fd)
+
+
 class Runs:
     def __init__(self, cwd: Path):
         self.cwd = cwd
@@ -107,7 +140,10 @@ class Runs:
 
     def live_for_take(self, take: str) -> Run | None:
         """Newest live run of ``take``, across profiles."""
-        return next((r for r in self.list() if r.take == take and r.state in LIVE), None)
+        return next((r for r in self.list() if r.take == take and r.state in LIVE and not r.exited), None)
+
+    def lock_held(self, profile: str, take: str) -> bool:
+        return _lock_held(self.cwd / take / "_rushes" / profile)
 
     def start(self, take: str, profile: str, outdir: Path, argv: list[str], events: bool = True) -> Run:
         """Start ``rushes <argv> --json --events fd:N``. ``locked`` when this server or any process holds the folder."""
