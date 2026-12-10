@@ -98,9 +98,11 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
 def _hidden_by_broll(spans: list[dict], f0: int, f1: int, fps: float) -> str | None:
     """The id of a B-roll span whose opaque part (inside its crossfades) hides output frames ``[f0, f1)`` whole."""
+    from ..broll import opaque_frames  # noqa: PLC0415
+
     for s in spans:
-        fade = round(float(s.get("fade") or 0.0) * fps)
-        if int(s["f0"]) + fade <= f0 and f1 <= int(s["f1"]) - fade:
+        ab = opaque_frames(s, fps)
+        if ab and ab[0] <= f0 and f1 <= ab[1]:
             return str(s["id"])
     return None
 

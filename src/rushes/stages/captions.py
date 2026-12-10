@@ -687,11 +687,19 @@ def _caption_edits(ctx: Ctx) -> Path:
     return p
 
 
-def broll_hidden(spans: list[dict]) -> list[tuple[float, float]]:
+def broll_hidden(spans: list[dict], fps: float | None = None) -> list[tuple[float, float]]:
     """Output intervals where a B-roll span hides the A-roll: its opaque part, inside the crossfades (``fade``), since
-    the face still shows through a fade."""
+    the face still shows through a fade. With ``fps`` (and the span's frames): the opaque frames of
+    ``rushes.broll.opaque_frames``, the same rule moves and bokeh use."""
+    from ..broll import opaque_frames  # noqa: PLC0415
+
     out = []
     for b in spans:
+        if fps and "f0" in b:
+            ab = opaque_frames(b, fps)
+            if ab:
+                out.append((ab[0] / fps, ab[1] / fps))
+            continue
         fade = float(b.get("fade") or 0.0)
         a, z = float(b["out0"]) + fade, float(b["out1"]) - fade
         if z > a:
@@ -788,7 +796,7 @@ def captions(ctx: Ctx) -> None:
     auto = C.get("place", "auto") == "auto"
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
     bspans = load_spans(ctx)
-    hidden = broll_hidden(bspans)
+    hidden = broll_hidden(bspans, fps)
     pinned = [(float(b["out0"]), float(b["out1"])) for b in bspans]  # the B-roll is the content: captions stay low
     segs = load_segments(ctx)  # the base picture's camera moves: faces sit where the moved frame shows them
     rewrap = lambda ci, m: [" ".join(x[2] for x in ln) for ln in split_lines(chunks[ci], m, C["lines"])]  # noqa: E731

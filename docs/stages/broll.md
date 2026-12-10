@@ -56,7 +56,10 @@ with audio is muted (`muted = true`).
 6. **Window.** Each kept span picks the part of the clip that matches what is said, in this order:
    - `at_s`: a clip-time hint in the insert; the window starts there.
    - `years = [first, last]`: the years the clip runs through (the GISTEMP map: `[1880, 2023]`). The latest year or
-     decade spoken in the span ("2023", "the 1950s") sets where the window ends.
+     decade spoken in the span ("2023", "the 1950s") sets where the window ends (`clip_f1`); with two years spoken
+     ("from 1880 to 1950"), the earlier one is where it starts at the latest. An early year bounds the window: the
+     clip plays up to it and then holds (or slows), never past it. Only a bare four-digit word counts ("2,000" and
+     "2.5" do not).
    - `window = "end"`, or `"auto"` with `cumulative = true` (an animation that builds up, such as a map of warming
      over time): the window ends at the clip's end, where the data is latest.
    - Otherwise the clip plays from its `playback` position.
@@ -87,7 +90,9 @@ eases in and out over 1 s (`transition_s` per insert; a smoothstep curve, `fade.
 manifest, drawn as six linear alpha pieces). Footage uses `broll.transition_s` (0.4 s), linear. It sits under the camera card (z 10), the graphics and the captions. Captions, graphics placement and qa's
 overlay gates ignore base-layer overlays, so they do not keep clear of the whole frame.
 
-What happens to the A-roll frames under a span:
+What happens to the A-roll frames under a span. The opaque part is the same frames everywhere
+(`rushes.broll.opaque_frames`): from the first frame at or after `out0 + fade` through the last frame at or before
+`out1 - fade`, as the render evaluates its fades in time (frame-exact at 29.97 fps too).
 
 - **moves:** a span hides the A-roll only in its opaque part, inside the crossfades. A move that lies wholly in that
   part (with the frame after it) is left out; every move that shows, even partly, stays as planned, so it still covers
@@ -102,9 +107,11 @@ What happens to the A-roll frames under a span:
   `layout = "screen"`, the B-roll plays alone. A take that has a camera rush keeps the camera card as before.
 - **captions** do not avoid the A-roll face in the opaque part of a span (it is off screen there), but still avoid it
   in the crossfades. A cue that touches a span keeps the bottom baseline (`captions.position`): the B-roll is the
-  content, so a cue never moves up over it, even when the picture is busy. If the speaker's card blocks the centred
-  cue, the cue steps sideways clear of it (inside a 5% side margin); if no step clears it, it rewraps narrower onto
-  one more row and steps again. Only when nothing clears it does it stay centred at the bottom, with a warning.
+  content, so a cue never moves up over it, even when the picture is busy. If the speaker's card, or the A-roll face
+  still showing through a crossfade, blocks the centred cue, the cue steps sideways clear of it (inside a 5% side
+  margin); if no step clears it, it rewraps narrower onto one more row and steps again. If only the face cannot be
+  cleared, the cue keeps clear of the card (a qa gate) with a warning. Only when nothing clears the card does it stay
+  centred at the bottom, with a warning.
 - **thumbnails** pick face frames from the A-roll's own face track (the main rush), never from B-roll frames.
 - **shorts** cut from the master and may include B-roll spans.
 

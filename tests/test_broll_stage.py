@@ -362,4 +362,8 @@ def test_captions_stage_passes_the_opaque_span_as_hidden(tmp_path, monkeypatch):
     ctx.stage = "captions"
     cap.captions(ctx)
     ((a, b),) = seen["hidden"]
-    assert abs(a - (sp["out0"] + sp["fade"])) < 1e-6 and abs(b - (sp["out1"] - sp["fade"])) < 1e-6
+    from rushes.broll import opaque_frames
+
+    fa, fb = opaque_frames(sp, 30.0)  # the shared frame-exact rule: frame fb - 1 sits at out1 - fade, still opaque
+    assert abs(a - fa / 30.0) < 1e-6 and abs(b - fb / 30.0) < 1e-6
+    assert abs(a - (sp["out0"] + sp["fade"])) < 1e-6 and abs(b - (sp["out1"] - sp["fade"]) - 1 / 30.0) < 1e-6

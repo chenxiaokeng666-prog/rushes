@@ -413,3 +413,65 @@ def test_eased_fade_filters_follow_smoothstep():
     assert f.count("fade=t=in") >= 4 and f.count("fade=t=out") >= 4 and "enable=" in f
     lin = fade_filters({"out0": 10.0, "out1": 18.0, "fade": {"in": 1.0, "out": 1.0}})
     assert lin.count("fade=") == 2
+
+
+# ---- review of 0f7e435
+def test_a_late_mention_reads_its_limits_in_output_time():
+    """A mention at ~30 s with max_s = 20: the limit is start + max_s, not 20 s of output time."""
+    pad = " ".join(["x"] * 60) + " ."  # 30 s of other talk (one sentence)
+    w, s = _story(pad, ["the warming is clear .", "it keeps going up every year .", "and faster in the arctic too ."])
+    p = _plan(w, s, [(0.0, 60.0)], {"gis": DATA})
+    [sp] = p.spans
+    assert sp["out0"] > 29.0 and sp["out1"] - sp["out0"] >= 8.0 - 1 / FPS
+    w2, s2 = _story(
+        pad, ["the warming is clear .", "it keeps going up every year now .", "so warming is the whole story here ok .", "bye ."]
+    )
+    q = B.plan(w2, s2, frame_pieces([(0.0, 60.0)], FPS), [], 60.0, FPS, {"gis": DATA}, {}, clip_frames={"gis": 900})
+    assert abs(q.spans[0]["out1"] - w2[s2[3]["w1"]]["t1"]) <= 1 / FPS  # the same-thought sentence, late in the video
+
+
+def test_an_early_year_bounds_the_window_and_holds_there():
+    ins = {**DATA, "max_s": 8.0, "years": [1880, 2023]}
+    sp = _one(ins, "the warming since 1890 is clear . " + " ".join(["x"] * 30) + " .")
+    stop = round((1890 - 1880) / (2023 - 1880) * 900)
+    assert sp["clip_f0"] == 0 and sp["clip_f1"] == stop and sp["window"]["clip_f1"] == stop
+    assert "holds" in sp["window"]["reason"]
+    slow = _one({**ins, "overrun": "slow"}, "the warming since 1890 is clear . " + " ".join(["x"] * 30) + " .")
+    assert slow["speed"] == B.MIN_SPEED and slow["clip_f1"] == stop
+
+
+def test_a_spoken_range_sets_both_window_edges():
+    ins = {**DATA, "max_s": 8.0, "years": [1880, 2023]}
+    sp = _one(ins, "the warming from 1880 to 1950 is clear . " + " ".join(["x"] * 30) + " .")
+    end = round((1950 - 1880) / (2023 - 1880) * 900)
+    n = sp["f1"] - sp["f0"]
+    assert sp["clip_f1"] == end and sp["clip_f0"] == max(0, end - n)
+    wide = _one(ins, "the warming from 1900 to 2020 is clear . " + " ".join(["x"] * 30) + " .")
+    assert wide["clip_f0"] == wide["clip_f1"] - (wide["f1"] - wide["f0"])  # a wide range: its last span-length
+    narrow = _one(ins, "the warming from 1990 to 2000 is clear . " + " ".join(["x"] * 30) + " .")
+    assert narrow["clip_f0"] == round((1990 - 1880) / 143 * 900)  # a short range starts at its first year
+
+
+def test_numbers_that_are_not_years_leave_the_window_alone():
+    ins = {**DATA, "max_s": 8.0, "years": [1880, 2023], "cumulative": True}
+    for text in ("about 2 degrees of warming", "the warming at 2,000 stations", "warming by 2.5 percent", "warming 19500"):
+        sp = _one(ins, text + " is clear . " + " ".join(["x"] * 30) + " .")
+        assert sp["window"]["mode"] == "end", (text, sp["window"])
+
+
+def test_opaque_frames_are_frame_exact_at_29_97():
+    fps = 30000 / 1001
+    sp = {"f0": 100, "f1": 400, "out0": round(100 / fps, 6), "out1": round(400 / fps, 6), "fade": 0.35}
+    a, b = B.opaque_frames(sp, fps)
+    assert a == 111  # 100 + 10.49 frames: frame 110 is still translucent (a symmetric round said 110)
+    assert b == 390  # frame 389 sits before out1 - fade (389.51), frame 390 after it
+    for k in (a, b - 1):
+        t = k / fps
+        assert sp["out0"] + 0.35 <= t + 1e-6 and t <= sp["out1"] - 0.35 + 1e-6
+    assert B.opaque_frames({**sp, "f1": 115, "out1": round(115 / fps, 6)}, fps) is None
+    from rushes.stages.bokeh import _hidden_by_broll
+    from rushes.stages.captions import broll_hidden
+
+    s = {**sp, "id": "broll:x"}
+    assert _hidden_by_broll([s], 110, 200, fps) is None and _hidden_by_broll([s], 111, 390, fps) == "broll:x"
+    assert broll_hidden([s], fps) == [(111 / fps, 390 / fps)]

@@ -185,9 +185,18 @@
               },
               "speed": {
                 "type": "number"
+              },
+              "clip_f1": {
+                "type": "integer",
+                "minimum": 1
               }
             },
             "additionalProperties": false
+          },
+          "clip_f1": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "the window's end (exclusive clip frame): past it the clip holds, slows or loops"
           }
         },
         "additionalProperties": true

@@ -95,7 +95,7 @@ def clip_filter(
     n = int(sp["f1"]) - int(sp["f0"])
     s0 = int(sp.get("clip_f0") or 0)
     src = str(sp["file"])
-    L = max(1, int(clip_frames))
+    L = max(1, min(int(clip_frames), int(sp.get("clip_f1") or clip_frames)))  # the window's end (a spoken year)
     g: list[str] = []
     if sp.get("overrun") == "loop" and s0 + n > L:
         c = max(1, min(round(xfade_s * fps), L // 3))
@@ -119,14 +119,14 @@ def clip_filter(
         sp_ = float(sp["speed"])
         inputs = [["-i", src]]
         g.append(
-            f"[0:v]{cfr_filter(fps)},trim=start_pts={s0},setpts=(PTS-STARTPTS)/{sp_:.6f},{cfr_filter(fps)},"
+            f"[0:v]{cfr_filter(fps)},trim=start_pts={s0}:end_pts={L},setpts=(PTS-STARTPTS)/{sp_:.6f},{cfr_filter(fps)},"
             f"tpad=stop_mode=clone:stop={n + 2},trim=end_pts={n},setpts=PTS-STARTPTS,{colour_tag}[in]"
         )
     else:
         inputs = [["-i", src]]
         pad = max(0, s0 + n - L) + 2
         g.append(
-            f"[0:v]{cfr_filter(fps)},tpad=stop_mode=clone:stop={pad},"
+            f"[0:v]{cfr_filter(fps)},trim=end_pts={L},tpad=stop_mode=clone:stop={pad},"
             f"trim=start_pts={s0}:end_pts={s0 + n},setpts=PTS-STARTPTS,{colour_tag}[in]"
         )
     g.append(fit_chain(fit, W, H).replace("[out]", "[fit]"))
@@ -227,7 +227,8 @@ def broll(ctx: Ctx) -> None:
             ctx, oid, "broll", sp["out0"], sp["out1"], (0.0, 0.0, 1.0, 1.0), dst, Z, layer="base", fade=(fade, fade), ease=ease
         )
         sp |= {"clip": str(dst), "overlay": oid, "fade": round(fade, 6)}
-        shown = round((clip_frames[sp["insert"]] - int(sp["clip_f0"])) / float(sp.get("speed") or 1.0))
+        end = min(clip_frames[sp["insert"]], int(sp.get("clip_f1") or clip_frames[sp["insert"]]))
+        shown = round((end - int(sp["clip_f0"])) / float(sp.get("speed") or 1.0))
         sp["overrun_frames"] = max(0, int(sp["f1"]) - int(sp["f0"]) - shown)
         log(
             f"broll: {sp['id']} {sp['insert']} {sp['out0']:.2f}-{sp['out1']:.2f} s ({sp['layout']}, clip from frame "

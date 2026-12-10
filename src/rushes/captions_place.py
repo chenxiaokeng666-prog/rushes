@@ -85,12 +85,12 @@ def _shifts(box: Box, hits: list[Box]) -> list[float]:
     return sorted((x for x in xs if x - w / 2 >= SIDE - EPS and x + w / 2 <= 1 - SIDE + EPS), key=lambda x: abs(x - 0.5))
 
 
-def _pinned(c: dict, ci: int, base: float, ov_boxes: list[Box], activity, cfg, W, H, rewrap) -> dict:  # noqa: ANN001
+def _pinned(c: dict, ci: int, base: float, ov_boxes: list[Box], face_boxes: list[Box], cfg, W, H, rewrap) -> dict:  # noqa: ANN001
     """A cue over a B-roll span: the bottom baseline only (the picture is the content). Centred if clear, else stepped
-    sideways clear of the overlays, else rewrapped narrower (``rewrap``) and centred or stepped; else centred with a
-    warning."""
+    sideways, else rewrapped narrower (``rewrap``) and centred or stepped. Clear of overlays and of the A-roll face
+    still showing through a crossfade first; failing that, clear of overlays alone (a qa gate, so it ranks above the
+    face; with a warning); else centred with a warning."""
     t0, t1 = float(c["t0"]), float(c["t1"])
-    hit = lambda box: sum(intersection(box, b) for b in ov_boxes)  # noqa: E731
     layouts = [(None, c)]
     if rewrap is not None:
         longest = max((len(x) for x in _lines(c)), default=0)
@@ -99,24 +99,34 @@ def _pinned(c: dict, ci: int, base: float, ov_boxes: list[Box], activity, cfg, W
             lines = rewrap(ci, m)
             if len(lines) <= max(1, int(cfg.get("lines", 1))) + 1:
                 layouts.append((m, {**c, "lines": list(lines)}))
-    for m, cc in layouts:
-        box = cue_box(cc, base, cfg, W, H)
-        xs = [0.5] + (_shifts(box, [b for b in ov_boxes if intersection(box, b) > EPS]) if hit(box) > EPS else [])
-        for x in xs:
-            bx = cue_box(cc, base, cfg, W, H, x)
-            if hit(bx) <= EPS:
-                d = {"baseline": base, "box": bx, "cx": x}
-                if m is not None:
-                    d |= {"wrap": m, "lines": cc["lines"]}
-                return d
+    for blockers, note in ((ov_boxes + face_boxes, None), (ov_boxes, "the face")):
+        if note and not face_boxes:
+            break
+        hit = lambda box: sum(intersection(box, b) for b in blockers)  # noqa: E731,B023
+        for m, cc in layouts:
+            box = cue_box(cc, base, cfg, W, H)
+            xs = [0.5] + (_shifts(box, [b for b in blockers if intersection(box, b) > EPS]) if hit(box) > EPS else [])
+            for x in xs:
+                bx = cue_box(cc, base, cfg, W, H, x)
+                if hit(bx) <= EPS:
+                    d = {"baseline": base, "box": bx, "cx": x}
+                    if m is not None:
+                        d |= {"wrap": m, "lines": cc["lines"]}
+                    if note:
+                        d["warning"] = (
+                            f"no clear caption position at {t0:.2f}-{t1:.2f} s over a B-roll span: clear of the "
+                            "overlays, over the face showing through the crossfade"
+                        )
+                    return d
     box = cue_box(c, base, cfg, W, H)
     area = max(box[2] * box[3], EPS)
+    ov = sum(intersection(box, b) for b in ov_boxes)
     return {
         "baseline": base,
         "box": box,
         "cx": 0.5,
         "warning": f"no clear caption position at {t0:.2f}-{t1:.2f} s over a B-roll span: kept at the bottom, "
-        f"{hit(box) / area:.0%} of the caption box over an overlay",
+        f"{ov / area:.0%} of the caption box over an overlay",
     }
 
 
@@ -147,7 +157,7 @@ def place_cues(
         t0, t1 = float(c["t0"]), float(c["t1"])
         ov_boxes, face_boxes = _overlay_boxes(overlays, t0, t1), _face_boxes(faces, t0, t1)
         if auto and any(a < t1 and t0 < b for a, b in pinned or []):
-            p = _pinned(c, ci, default, ov_boxes, activity, cfg, W, H, rewrap)
+            p = _pinned(c, ci, default, ov_boxes, face_boxes, cfg, W, H, rewrap)
             info = activity(t0, t1, p["box"]) if activity is not None else {}
             luma = info.get("luma")
             d = dict(c) | p

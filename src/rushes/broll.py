@@ -52,7 +52,7 @@ DEFAULTS = {
 MIN_SPEED = 0.5  # ``slow`` overrun: the slowest a window plays before it holds
 DATA_READ_S = 8.0  # a data visual's default min_read_s
 DATA_TRANSITION_S = 1.0  # and its eased crossfade
-YEAR = re.compile(r"^(\d{4})(s?)$")
+YEAR = re.compile(r"^(\d{4})('?s)?[.,!?;:]*$")  # "2023", "1950s", "1950's,"; never "2,000" or "2.5"
 INSERT_DEFAULTS = {
     "kind": "data",
     "phrases": [],
@@ -101,6 +101,7 @@ class Kept:
     out0: float
     out1: float
     tok: str
+    raw: str = ""
 
 
 def kept_words(words: list[dict], pieces: list[Piece]) -> list[Kept]:
@@ -109,7 +110,7 @@ def kept_words(words: list[dict], pieces: list[Piece]) -> list[Kept]:
     for k, w in enumerate(words):
         got = words_in_pieces([w], pieces)
         if got:
-            out.append(Kept(int(w.get("i", k)), float(w["t0"]), float(got[0][0]), float(got[0][1]), norm(w["w"])))
+            out.append(Kept(int(w.get("i", k)), float(w["t0"]), float(got[0][0]), float(got[0][1]), norm(w["w"]), str(w["w"])))
     return out
 
 
@@ -249,7 +250,7 @@ def plan(
                 nfr = int((clip_frames or {}).get(name) or 0)
                 useful = (nfr / fps / (MIN_SPEED if ic["overrun"] == "slow" else 1.0)) if nfr else ic["max_s"]
                 if read > 0:
-                    limit = min(ic["max_s"], chapter_end(start), float(runtime))
+                    limit = min(start + ic["max_s"], chapter_end(start), float(runtime))  # output time
                     more = _sentences_after(kept, k + len(pt) - 1, sent_of)
                     n_on = 0
                     while end - start < read - 1e-9 and n_on < len(more) and more[n_on][0] <= limit + 1e-9:
@@ -262,7 +263,7 @@ def plan(
                         said = any(
                             matches(q, toks[i : i + len(q)]) for q in map(phrase_tokens, ic["phrases"]) for i in range(a, b + 1)
                         )
-                        if not said or e - start > min(limit, max(read, useful)) + 1e-9:
+                        if not said or e > min(limit, start + max(read, useful)) + 1e-9:
                             break
                         end, n_topic = e, n_topic + 1
                     if n_topic:
@@ -348,25 +349,35 @@ def plan(
         p = pos.get(x["insert"], 0) if x["playback"] == "continue" else 0
         if n and p >= n:
             p = 0
+        stop = n  # the window's end (exclusive clip frame): past it the clip holds, slows or loops
         win = {"mode": "start", "reason": "from the clip's start" if p == 0 else f"continues at clip frame {p}"}
-        yr = _spoken_year(kept, x, ic.get("years") or [])
+        yr = _spoken_years(kept, x, ic.get("years") or [])
         if ic["at_s"] is not None:
             p = max(0, min(round(float(ic["at_s"]) * fps), max(0, n - 1))) if n else round(float(ic["at_s"]) * fps)
             win = {"mode": "at_s", "reason": f"the insert's time hint at_s = {float(ic['at_s']):g} s"}
-        elif yr is not None and n and ic["window"] != "start":
-            (y0, y1), (said, y) = [int(v) for v in ic["years"][:2]], yr
-            stop = round((min(max(y, y0), y1) - y0) / max(1, y1 - y0) * n)
-            p = max(0, min(stop - need, n - need))
-            win = {"mode": "year", "reason": f"{said!r} spoken: the window ends at {y} of {y0}-{y1}"}
+        elif yr and n and ic["window"] != "start":
+            y0, y1 = (int(v) for v in ic["years"][:2])
+            at = lambda y, y0=y0, y1=y1, n=n: round((min(max(y, y0), y1) - y0) / max(1, y1 - y0) * n)  # noqa: E731
+            (said, ylast), first = yr[-1], yr[0][1] if len(yr) > 1 else None
+            stop = max(1, at(ylast))
+            p = max(0, stop - need) if first is None else max(at(first), stop - need)
+            p = min(p, stop - 1)
+            win = {"mode": "year", "reason": f"{said!r} spoken: the window ends at {ylast} of {y0}-{y1}"}
+            if first is not None:
+                win["reason"] = f"{yr[0][0]!r} to {said!r} spoken: the window runs {first}-{ylast} of {y0}-{y1}"
         elif n and (ic["window"] == "end" or (ic["window"] == "auto" and ic["cumulative"])):
             p = max(0, n - need)
             why = "window = end" if ic["window"] == "end" else "a cumulative animation"
             win = {"mode": "end", "reason": f"{why}: shows the clip's end, where the data is latest"}
         x["clip_f0"] = p
-        if n and x["overrun"] == "slow" and n - p < need:
-            x["speed"] = round(max(MIN_SPEED, (n - p) / need), 6)
+        if n:
+            x["clip_f1"] = stop
+        if n and x["overrun"] == "slow" and stop - p < need:
+            x["speed"] = round(max(MIN_SPEED, (stop - p) / need), 6)
             win["reason"] += f"; slowed to {x['speed']:.2f}x to fill the span"
-        win |= {"clip_f0": p, "speed": x.get("speed", 1.0)}
+        if n and stop - p < need and x["overrun"] != "loop":
+            win["reason"] += f"; holds clip frame {stop - 1} past the window"
+        win |= {"clip_f0": p, "speed": x.get("speed", 1.0)} | ({"clip_f1": stop} if n else {})
         x["window"] = win
         x["reason"] += f"; window: {win['reason']}"
         pos[x["insert"]] = p + need
@@ -385,23 +396,40 @@ def plan(
     return out
 
 
-def _spoken_year(kept: list[Kept], span: dict, years: list) -> tuple[str, int] | None:
-    """The latest year (or decade's last year) spoken inside the span within ``years = [first, last]``, as
-    ``(word, year)``."""
+def _spoken_years(kept: list[Kept], span: dict, years: list) -> list[tuple[str, int]]:
+    """The years spoken inside the span within ``years = [first, last]``, as ``(word, year)`` sorted by year: the
+    first and last set the window (one year: where it ends). A decade ("1950s") counts as its last year. Only a bare
+    four-digit word is a year ("2,000" and "2.5" are not)."""
     if len(years) < 2:
-        return None
+        return []
     y0, y1 = int(years[0]), int(years[1])
-    best = None
+    out = []
     for w in kept:
         if not (span["out0"] - 0.5 <= w.out0 < span["out1"]):
             continue
-        m = YEAR.match(w.tok)
+        m = YEAR.match((w.raw or w.tok).strip().strip("\"'(\u201c\u201d"))
         if not m:
             continue
-        y = int(m.group(1)) + (9 if m.group(2) else 0)
-        if y0 <= int(m.group(1)) <= y1 and (best is None or y > best[1]):
-            best = (w.tok, min(y, y1))
-    return best
+        y = int(m.group(1))
+        if y0 <= y <= y1:
+            out.append((w.tok, min(y + (9 if m.group(2) else 0), y1)))
+    return sorted(out, key=lambda t: t[1])
+
+
+def opaque_frames(span: dict, fps: float) -> tuple[int, int] | None:
+    """Output frames ``[a, b)`` where the span's picture is fully opaque, as the render evaluates its fades in time:
+    the first frame at or after ``out0 + fade``, through the last frame at or before ``out1 - fade``. None when the
+    fades meet. One rule for moves, bokeh and captions (a symmetric frame rounding of the fade would call a still
+    translucent frame opaque at a fractional rate such as 29.97)."""
+    f0, f1 = int(span["f0"]), int(span["f1"])
+    fade = float(span.get("fade") or 0.0)
+    if fade <= 0:
+        return (f0, f1) if f1 > f0 else None
+    out0 = float(span.get("out0", f0 / fps))
+    out1 = float(span.get("out1", f1 / fps))
+    a = max(f0, math.ceil((out0 + fade) * fps - 1e-4))
+    b = min(f1, math.floor((out1 - fade) * fps + 1e-4) + 1)
+    return (a, b) if b > a else None
 
 
 def covered(spans: list[dict], f0: int, f1: int) -> dict | None:

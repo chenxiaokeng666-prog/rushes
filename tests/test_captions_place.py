@@ -268,3 +268,34 @@ def test_a_cue_off_the_span_is_placed_as_before():
     [a] = place_cues([c0], {"samples": []}, [ov], None, CFG, W, H)
     [b] = place_cues([c0], {"samples": []}, [ov], None, CFG, W, H, pinned=SPAN)
     assert a["baseline"] == b["baseline"] != CFG["position"]
+
+
+def test_a_pinned_cue_also_keeps_clear_of_the_face_in_a_crossfade():
+    """At a span's entry the A-roll face still shows through the fade: a bottom cue steps clear of it too."""
+    f = face((0.40, 0.80, 0.12, 0.20), t0=3.6, t1=4.4, step=0.1)  # a low face, under the centred cue
+    c0 = cue(3.8, 4.4, "a caption line of thirty-two char")
+    words = c0["text"].split()
+
+    def rewrap(i, m):
+        rows, cur = [], ""
+        for w in words:
+            if cur and len(cur) + 1 + len(w) > m:
+                rows.append(cur)
+                cur = w
+            else:
+                cur = f"{cur} {w}".strip()
+        return rows + [cur]
+
+    ov = [overlay(CARD, 3.84, 13.88, "cam-b0000")]
+    [c] = place_cues([c0], f, ov, None, CFG, W, H, pinned=SPAN, rewrap=rewrap)
+    assert c["baseline"] == CFG["position"]
+    assert inter(c["box"], CARD) == 0 and inter(c["box"], (0.39, 0.79, 0.14, 0.22)) == 0, c
+    assert not c.get("warning")
+
+
+def test_a_pinned_cue_ranks_the_overlay_above_the_face():
+    f = face((0.0, 0.70, 0.70, 0.30), t0=3.6, t1=4.4, step=0.1)  # a face across the left and middle
+    c0 = cue(3.8, 4.4, "a caption line of thirty-two char")
+    [c] = place_cues([c0], f, [overlay(CARD, 3.84, 13.88, "cam-b0000")], None, CFG, W, H, pinned=SPAN)
+    assert c["baseline"] == CFG["position"] and inter(c["box"], CARD) == 0
+    assert "face" in c["warning"]
