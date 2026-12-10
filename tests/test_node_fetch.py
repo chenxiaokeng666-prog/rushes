@@ -219,6 +219,24 @@ def test_fetch_node_replaces_an_incomplete_leftover_folder(server, data_home):
     assert sorted(p.name for p in (data_home / "node").iterdir()) == [VERSION]
 
 
+@posix_only
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+def test_fetch_node_replaces_a_leftover_file_or_symlink_without_a_trace(server, data_home, tmp_path, kind):
+    left = data_home / "node" / VERSION
+    left.parent.mkdir(parents=True)
+    keep = tmp_path / "elsewhere"
+    keep.mkdir()
+    (keep / "mine.txt").write_text("not rushes'")
+    if kind == "file":
+        left.write_text("junk")
+    else:
+        left.symlink_to(keep)  # a folder without bin/node: the link goes, what it points to stays
+    exe = tools.fetch_node(pin=_pin(server, _tarball(VERSION), "linux-x64"), plat="linux-x64")
+    assert exe.is_file() and not left.is_symlink()
+    assert sorted(p.name for p in (data_home / "node").iterdir()) == [VERSION]  # no .old left behind
+    assert (keep / "mine.txt").read_text() == "not rushes'"
+
+
 @pytest.mark.parametrize(("name", "plat"), [("node.tar.xz", "linux-x64"), ("node.zip", "win-x64")])
 def test_fetch_node_corrupt_archive_is_a_plain_error(server, data_home, name, plat):
     pin = _pin(server, b"this is not an archive" * 100, plat, name=name)

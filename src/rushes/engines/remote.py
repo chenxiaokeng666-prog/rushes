@@ -1132,12 +1132,14 @@ def _order(rb: tuple[str, ...], backends: tuple[str, ...], acc: str) -> tuple[st
 # read) gets this long, so a slow trickling answer can take longer in total.
 DOCTOR_PROBE_S = 5.0
 NOT_HTTP = "(not an http(s) URL)"
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+# control characters, Unicode bidi overrides/isolates and line/paragraph separators
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+")
 _ENGINE_ID = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def printable(text: Any, limit: int = 300) -> str:
-    """``text`` with control characters (escape sequences, bells, carriage returns, newlines) replaced by a space,
+    """``text`` with control characters (escape sequences, bells, carriage returns, newlines), Unicode bidi controls and
+    line separators replaced by a space,
     stripped and cut to ``limit``: what a worker says may be printed to a terminal."""
     return _CONTROL.sub(" ", str(text)).strip()[:limit]
 
@@ -1155,18 +1157,14 @@ def _host_port(p: urllib.parse.SplitResult) -> str:
 
 def display_url(url: str) -> str:
     """The worker's address as doctor shows it: scheme, host, port and path; never ``user:password@``, a query or a
-    fragment (where a token could hide). Anything that is not an http(s) URL (no scheme, another scheme) shows only
-    ``host:port`` from a parse that forces it to be an authority, or `NOT_HTTP` when none is found."""
-    raw = str(url).strip()
-    p = urllib.parse.urlsplit(raw)
-    if p.scheme.lower() in ("http", "https") and p.netloc:
-        return f"{p.scheme.lower()}://{_host_port(p)}{p.path.rstrip('/')}"
-    rest = raw.split("://", 1)[1] if "://" in raw else raw
+    fragment (where a token could hide). Anything that is not an http(s) URL with a host (no scheme, another scheme,
+    a token pasted by mistake) is only `NOT_HTTP`: none of it is shown."""
     try:
-        hp = _host_port(urllib.parse.urlsplit("//" + rest))
+        p = urllib.parse.urlsplit(str(url).strip())
+        hp = _host_port(p) if p.scheme.lower() in ("http", "https") else ""
     except ValueError:
         hp = ""
-    return printable(hp, 120) if hp else NOT_HTTP
+    return printable(f"{p.scheme.lower()}://{hp}{p.path.rstrip('/')}", 200) if hp else NOT_HTTP
 
 
 @dataclass

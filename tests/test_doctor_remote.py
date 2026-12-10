@@ -194,19 +194,30 @@ def test_display_url_drops_credentials_query_and_fragment(url, shown):
 @pytest.mark.parametrize(
     ("url", "shown"),
     [
-        ("user:secret@host:8000", "host:8000"),  # no scheme: parses as scheme "user"
-        ("192.168.1.5:8000/?token=abc", "192.168.1.5:8000"),
-        ("u:pw@10.255.255.1:8792", "10.255.255.1:8792"),
-        ("ftp://bob:pw@gpu.lan/x?k=v", "gpu.lan"),
-        ("::::", "(not an http(s) URL)"),
+        ("user:secret@host:8000", rm.NOT_HTTP),  # no scheme: parses as scheme "user"
+        ("192.168.1.5:8000/?token=abc", rm.NOT_HTTP),
+        ("u:pw@10.255.255.1:8792", rm.NOT_HTTP),
+        ("ftp://bob:pw@gpu.lan/x?k=v", rm.NOT_HTTP),
+        ("sk-ABCDEF0123456789", rm.NOT_HTTP),  # a token pasted into the URL variable
+        ("Bearer sk-ABC", rm.NOT_HTTP),
+        ("::::", rm.NOT_HTTP),
+        ("http://gpu.lan:8779/\x1b[2Jx\u202e", "http://gpu.lan:8779/ [2Jx"),  # control and bidi characters stripped
     ],
 )
-def test_display_url_of_a_non_http_url_shows_only_host_and_port(url, shown):
+def test_display_url_of_a_non_http_url_shows_a_placeholder(url, shown):
     assert rm.display_url(url) == shown
 
 
 @pytest.mark.parametrize(
-    "url", ["user:secret@host:8000", "192.168.1.5:8000/?token=abc", "u:pw@10.255.255.1:8792", "ftp://bob:pw@h/x?token=abc"]
+    "url",
+    [
+        "user:secret@host:8000",
+        "192.168.1.5:8000/?token=abc",
+        "u:pw@10.255.255.1:8792",
+        "ftp://bob:pw@h/x?token=abc",
+        "sk-ABCDEF0123456789",
+        "Bearer sk-ABC",
+    ],
 )
 def test_doctor_invalid_url_never_leaks_credentials(matte_port, cpu_box, monkeypatch, capsys, url):  # noqa: F811
     monkeypatch.setenv("RUSHES_REMOTE_URL", url)
@@ -214,8 +225,8 @@ def test_doctor_invalid_url_never_leaks_credentials(matte_port, cpu_box, monkeyp
     out = capsys.readouterr().out
     assert json.loads(out)["data"]["remote"]["state"] == "invalid"
     text = _doctor_text(capsys)
-    for secret in ("secret", "token=abc", "pw", "abc", "bob"):
-        assert secret not in out and secret not in text, secret
+    for secret in ("secret", "token=abc", "pw", "abc", "bob", "sk-", "bearer", "10.255.255.1", "192.168.1.5"):
+        assert secret not in out.lower() and secret not in text.lower(), secret
 
 
 def test_doctor_keeps_the_remote_warning_when_the_plan_fails(matte_port, cpu_box, monkeypatch, capsys):  # noqa: F811
@@ -244,3 +255,7 @@ def test_doctor_strips_control_characters_from_worker_text(matte_port, cpu_box, 
     assert "gaming" in r["reason"] and "5080" in r["machine"]
     text = _doctor_text(capsys)
     assert "\x1b" not in text and "\x07" not in text and "\r" not in text
+
+
+def test_printable_strips_bidi_and_line_separators():
+    assert rm.printable("a\u202eb\u2066c\u2069d\u2028e\u2029f\u202ag") == "a b c d e f g"

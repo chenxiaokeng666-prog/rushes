@@ -78,8 +78,8 @@ A worker that is unreachable, refuses the token or is busy is named with the rea
 local one a run would fall back to. `rushes doctor --json` carries the same as `data.remote` (`state`: `none`, `ok`,
 `busy`, `unreachable`, `refused`, `protocol`, `off` or `invalid`; `reason`, `worker`, `machine`, `engines`,
 `device_memory_gb`) and, per remote family, `stage_plan.<family>.remote` and `.estimate`. The token and any
-`user:password@`, query or fragment of the URL are never printed; a value that is not an http(s) URL shows only its
-`host:port`. Text the worker sends (its GPU name, a busy reason) is printed without control characters.
+`user:password@`, query or fragment of the URL are never printed; a value that is not an http(s) URL is shown only as
+"(not an http(s) URL)". Text the worker sends (its GPU name, a busy reason) is printed without control characters.
 
 ## Notes
 

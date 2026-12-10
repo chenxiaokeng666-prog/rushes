@@ -216,6 +216,17 @@ def _extract(archive: Path, dest: Path, zip_: bool) -> None:
         tf.extractall(dest)  # noqa: S202 - every member checked above
 
 
+def _remove(p: Path) -> None:
+    """Remove ``p`` whatever it is: a link or a file is unlinked (a link's target is never touched), a folder removed."""
+    try:
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+        elif p.is_dir():
+            shutil.rmtree(p)
+    except OSError as e:
+        log(f"node: could not remove {p} ({e}); remove it by hand")
+
+
 def fetch_node(*, pin: dict[str, Any] | None = None, plat: str | None = None) -> Path:
     """Download the pinned Node for ``plat`` (default this machine), check its sha256, unpack it into a temp folder
     beside `private_node_dir` and rename it into place: a failure at any step stores nothing. A complete private Node
@@ -270,7 +281,7 @@ def fetch_node(*, pin: dict[str, Any] | None = None, plat: str | None = None) ->
         got = top / exe.relative_to(dest)
         if not got.is_file():
             raise RushesError("stage_failed", f"node {ver} ({plat}): the archive has no {exe.relative_to(dest)}; nothing stored")
-        if dest.exists() and not exe.is_file():  # a leftover without the binary (an interrupted manual unpack)
+        if (dest.exists() or dest.is_symlink()) and not exe.is_file():  # a leftover without the binary
             os.replace(dest, old)
         try:
             os.replace(top, dest)
@@ -286,7 +297,7 @@ def fetch_node(*, pin: dict[str, Any] | None = None, plat: str | None = None) ->
     finally:
         part.unlink(missing_ok=True)
         shutil.rmtree(tmp, ignore_errors=True)
-        shutil.rmtree(old, ignore_errors=True)
+        _remove(old)
     log(f"node {ver}: ready in {dest}")
     return exe
 
