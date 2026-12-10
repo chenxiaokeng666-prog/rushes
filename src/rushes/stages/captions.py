@@ -410,19 +410,21 @@ def clean_caption_chunks(
 
     Kept repeat and false-start decisions are hidden; kept fillers are hidden when the profile itself keeps fillers.
     Immediate duplicate display words are also collapsed within a sentence when they are close and no edit cut lies
-    between them, except the language's grammatical doubles. A cue made only of hidden words retains its final word,
-    so every cue remains renderable. An explicit caption text override protects its cue here; ``apply_overrides``
-    replaces it afterward exactly as written.
+    between them, except the language's grammatical doubles. An unpunctuated hidden filler is transparent to this
+    rule; every other hidden word breaks contiguity, and sentence-final punctuation still ends the sentence. A cue
+    made only of hidden words retains its final word, so every cue remains renderable. An explicit caption text
+    override protects its cue here; ``apply_overrides`` replaces it afterward exactly as written.
     """
     spans = chunk_spans(chunks, src_idx)
     word_i = [int(w.get("i", k)) for k, w in enumerate(words)]
-    hidden: set[int] = set()
+    hidden: dict[int, set[str]] = {}
     for item in trims:
         reason = item.get("reason")
         clean = reason in ("repeat", "false_start") or (reason == "filler" and filler_mode == "keep")
         if item.get("action") == "keep" and clean:
             a, b = int(item["w0"]), int(item.get("w1", item["w0"]))
-            hidden.update(word_i[k] for k in range(max(0, a), min(len(word_i), b + 1)))
+            for k in range(max(0, a), min(len(word_i), b + 1)):
+                hidden.setdefault(word_i[k], set()).add(reason)
 
     from ..review_pack import ms  # noqa: PLC0415
 
@@ -440,6 +442,8 @@ def clean_caption_chunks(
         for token, source_i in zip(chunk, indices):
             n = trims_mod.norm(token[2])
             if not protected and source_i in hidden:
+                if re.search(r"[.?!]$", token[2]) or hidden[source_i] != {"filler"}:
+                    previous = None
                 continue
             repeated = (
                 not protected

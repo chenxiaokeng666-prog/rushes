@@ -77,6 +77,40 @@ def test_clean_verbatim_collapses_short_repeat_inside_a_sentence():
     assert [w[2] for w in cleaned[0]] == ["Please", "and", "then", "continue."]
 
 
+def test_clean_verbatim_hidden_filler_punctuation_still_ends_the_sentence():
+    texts = ["Go", "um.", "Go", "now."]
+    words = [{"i": i, "w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.2} for i, w in enumerate(texts)]
+    chunks = [[[w["t0"], w["t1"], w["w"]] for w in words]]
+    trims = [{"reason": "filler", "w0": 1, "w1": 1, "action": "keep"}]
+
+    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words, trims, filler_mode="keep")
+
+    assert [w[2] for w in cleaned[0]] == ["Go", "Go", "now."]
+
+
+def test_clean_verbatim_unpunctuated_hidden_filler_is_transparent_to_repeats():
+    """A kept filler is only a display omission, so ``and um and`` follows the adjacent-repeat rule."""
+    texts = ["and", "um", "and"]
+    words = [{"i": i, "w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.2} for i, w in enumerate(texts)]
+    chunks = [[[w["t0"], w["t1"], w["w"]] for w in words]]
+    trims = [{"reason": "filler", "w0": 1, "w1": 1, "action": "keep"}]
+
+    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words, trims, filler_mode="keep")
+
+    assert [w[2] for w in cleaned[0]] == ["and"]
+
+
+def test_clean_verbatim_hidden_false_start_breaks_repeat_contiguity():
+    texts = ["Go", "well", "Go"]
+    words = [{"i": i, "w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.2} for i, w in enumerate(texts)]
+    chunks = [[[w["t0"], w["t1"], w["w"]] for w in words]]
+    trims = [{"reason": "false_start", "w0": 1, "w1": 1, "action": "keep"}]
+
+    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words, trims)
+
+    assert [w[2] for w in cleaned[0]] == ["Go", "Go"]
+
+
 def test_clean_verbatim_keeps_repeat_across_an_edit_cut():
     cleaned = _clean_words(["Wait", "wait", "here."], cuts=(0.25,))
     assert [w[2] for w in cleaned[0]] == ["Wait", "wait", "here."]
