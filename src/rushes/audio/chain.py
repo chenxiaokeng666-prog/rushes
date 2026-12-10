@@ -77,7 +77,7 @@ DEFAULTS: dict = {
     "eq": [],
     "deesser": True,
     "tone_match": True,
-    "warmth": False,
+    "warmth": True,
     "warmth_shelf_db": 2.0,
     "warmth_mud_cut": True,
     "warmth_saturation": 0.0,
@@ -369,8 +369,9 @@ def warmth(
     f0: float | None = None,
     mud_max: float = 4.0,
 ) -> tuple[np.ndarray, dict]:
-    """Body without boom or mud: a broad bell (Q 0.8) of ``shelf_db`` on the chest, centred at 1.25 x the voice's
-    median f0 (``voice_f0``; 120-200 Hz, 150 without a pitch), so a low voice gets it lower; then, with ``mud_cut``, a
+    """Body without boom or mud (on by default: ``audio.warmth``): a broad bell (Q 0.8) of ``shelf_db`` on the chest,
+    centred at 1.25 x the voice's median f0 (``voice_f0``; 120-200 Hz; 150 with ``bell_reason`` recorded when there is
+    no measurable pitch), so a low voice gets it lower; then, with ``mud_cut``, a
     bell at 300 Hz takes back any 150-400 Hz energy (relative to the whole band, speech frames) that sits more than 1 dB
     over the source ``ref`` (or over the input when no ``ref``), at most ``mud_max`` dB. The high-pass already removed
     the rumble under it."""
@@ -378,6 +379,8 @@ def warmth(
     hz = float(np.clip(1.25 * f0, 120.0, 200.0)) if f0 else 150.0
     y = signal.sosfilt(peaking_sos(hz, 0.8, float(shelf_db), sr), x).astype(np.float32) if shelf_db else x
     info: dict = {"f0_hz": f0, "bell_hz": round(hz, 1), "bell_db": float(shelf_db), "mud_db": 0.0}
+    if not f0:  # no pitch to centre on (too few voiced frames): the middle of the chest range, and say so
+        info["bell_reason"] = "no measurable pitch (fewer than 5 voiced frames): the default centre, 150 Hz"
     if mud_cut:
         base = band_ratio(_speech_of(x if ref is None else ref, sr), sr, *LOWMID)
         cut = 0.0

@@ -18,11 +18,11 @@ Two chains, picked by `audio.chain`:
 4. Denoise, planned from the pause-floor gate. The chain works out how far the room tone in the pauses must come down so that, after the gain to the target, it lands under `qa.max_pause_floor`. Denoise runs when that is needed, or when the room tone at the working level is above -62 dBFS. It uses DeepFilterNet when its `deep-filter` binary is installed, else ffmpeg `afftdn`, and takes 4-12 dB. The room tone is measured again afterwards, and the denoiser's latency is measured and removed so the voice stays on its words.
 5. Downward expander (`audio.expander`): 2:1 below a threshold 12 dB over the measured room tone, kept between the take's loudness -30 and -18 dB so that quiet speech on a noisy take is never expanded. At most -8 dB. It opens 6 ms early, holds 50 ms and closes over about 60 ms, so pauses get quieter without a gate's chop.
 6. Static EQ (`audio.eq`, flat by default): peaking bells `[Hz, Q, gain dB]`.
-6b. Warmth (`audio.warmth`, **off by default**; the switch is ready, but the default waits for a listening test). When it is on, these steps run in order:
-   - A broad bell (Q 0.8) of `audio.warmth_shelf_db` (2 dB) on the chest. It is centred at 1.25 times the voice's own median pitch, clamped to 120-200 Hz, so a low voice gets it lower and a high voice higher. The pitch is a deterministic autocorrelation estimate over the loud voiced frames (`chain.voice_f0`).
+6b. Warmth (`audio.warmth`, **on by default**; saturation and parallel compression stay opt-in). The A/B/C listening test on the NASA excerpt (A neutral, B bell + mud cut, C B + saturation) picked B, which is the default. These steps run in order:
+   - A broad bell (Q 0.8) of `audio.warmth_shelf_db` (2 dB) on the chest. It is centred at 1.25 times the voice's own median pitch, clamped to 120-200 Hz, so a low voice gets it lower and a high voice higher. The pitch is a deterministic autocorrelation estimate over the loud voiced frames (`chain.voice_f0`). With no measurable pitch (fewer than 5 voiced frames) the bell sits at 150 Hz and `bell_reason` in the report says why.
    - With `audio.warmth_mud_cut`, a bell at 300 Hz removes any 150-400 Hz share that sits more than 1 dB over the source's, at most 4 dB. It never cuts a voice that is not muddy.
-   - `audio.warmth_saturation` (0-1): light tube-style saturation, an asymmetric tanh run at 4x oversampling, so no harmonic folds back.
-   - `audio.warmth_parallel` (0-1): parallel compression, a fast 4:1 copy mixed under the voice.
+   - `audio.warmth_saturation` (0-1, default 0, opt-in): light tube-style saturation, an asymmetric tanh run at 4x oversampling, so no harmonic folds back.
+   - `audio.warmth_parallel` (0-1, default 0, opt-in): parallel compression, a fast 4:1 copy mixed under the voice.
 
    The high-pass (`audio.highpass`, 70 Hz) still removes rumble under the bell. qa's `lowmid` and `boom` gates (below) keep warmth from turning boxy or boomy, and tone match and `harshness` catch any brightness the saturation adds.
 7. De-esser (`audio.deesser`, on by default): a split band, **adaptive, not a fixed 5-9 kHz**. The band is centred on the spectral centroid (3-12 kHz, clamped to 4.5-8 kHz) of the take's own most sibilant frames, ±0.43 octave, so it spans from 4.5 kHz up to about 10.8 kHz (at most 0.45 x the sample rate). Its lower edge never goes under 4.5 kHz, so a voice with few sibilants keeps its presence band. Only that band is turned down; the rest of the spectrum passes untouched. It acts where the band exceeds loud speech minus 6 dB, or comes within 3 dB of the broadband level at that moment (the band dominating the voice: an "s", however quiet the take). Ratio 3:1, at most -8 dB. On the NASA interview excerpt it takes at most about 2 dB, and the voice ends about 1 dB darker above 5 kHz than the raw source (denoise removes part of that as hiss).
@@ -117,7 +117,7 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 | `audio.expander` | `true` | voice chain: downward expander for quieter pauses. |
 | `audio.eq` | `[]` | voice chain: static EQ bells `[Hz, Q, gain dB]`; flat by default. |
 | `audio.deesser` | `true` | voice chain: split-band de-esser on the take's own sibilance band. |
-| `audio.warmth` | `false` | voice chain: chest bell from the voice's pitch + mud cut on measured excess. |
+| `audio.warmth` | `true` | voice chain: chest bell from the voice's pitch + mud cut on measured excess. |
 | `audio.warmth_shelf_db` | `2.0` | voice chain, with warmth: chest bell gain (dB, 0-4). |
 | `audio.warmth_mud_cut` | `true` | voice chain, with warmth: cut 300 Hz only on measured excess over the source. |
 | `audio.warmth_saturation` | `0.0` | voice chain, with warmth: oversampled tube-style saturation (wet share 0-1). |

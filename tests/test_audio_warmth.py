@@ -1,4 +1,4 @@
-"""Optional warmth (audio.warmth*): a chest bell from the voice's own f0, a mud cut only on measured excess, light
+"""Warmth (audio.warmth*, on by default since the A/B/C listening test): a chest bell from the voice's own f0, a mud cut only on measured excess, light
 oversampled saturation and parallel compression; and the qa tone gates (lowmid, boom) that keep it tasteful."""
 
 from __future__ import annotations
@@ -94,20 +94,44 @@ def test_parallel_compression_lifts_the_quiet_parts():
     )
 
 
-def test_finish_without_warmth_has_no_warmth_step_and_with_it_records_it(tmp_path):
+def test_finish_applies_the_warmth_bell_by_default_and_can_be_turned_off(tmp_path):
+    """Warmth is on by default (Jordan's A/B/C pick: B): the bell from the voice's pitch, the mud cut armed, no saturation
+    and no parallel compression. audio.warmth = false leaves it out."""
     from rushes.audio.chain import finish
 
     x, words = speechlike(6.0, seed=3, room_db=-75.0, level=0.1)
     src = tmp_path / "v.wav"
     sf.write(src, x, SR, subtype="FLOAT")
-    off = finish(src, words, {}, tmp_path / "a")
-    assert "warmth" not in off["stages"] and not any("warmth" in s for s in off["steps"])
-    on = finish(src, words, {"warmth": True, "warmth_saturation": 0.3, "warmth_parallel": 0.2}, tmp_path / "b")
+    on = finish(src, words, {}, tmp_path / "a")
     w = on["stages"]["warmth"]
-    assert w["bell_db"] > 0 and w["saturation"] == 0.3 and w["parallel"]["mix"] == 0.2
-    assert any(s.startswith("warmth") for s in on["steps"])
-    for b in ("voice_bus", "mix"):
-        assert np.isfinite(sf.read(tmp_path / "b" / f"{b}.wav")[0]).all()
+    assert w["bell_db"] == 2.0 and 120 <= w["bell_hz"] <= 200 and w["saturation"] == 0.0 and w["parallel"]["mix"] == 0.0
+    assert any(s.startswith("warmth: bell +2 dB") for s in on["steps"])
+    off = finish(src, words, {"warmth": False}, tmp_path / "b")
+    assert "warmth" not in off["stages"] and not any("warmth" in s for s in off["steps"])
+    opt = finish(src, words, {"warmth_saturation": 0.3, "warmth_parallel": 0.2}, tmp_path / "c")
+    assert opt["stages"]["warmth"]["saturation"] == 0.3 and opt["stages"]["warmth"]["parallel"]["mix"] == 0.2
+    for d in ("a", "b", "c"):
+        for b in ("voice_bus", "mix"):
+            assert np.isfinite(sf.read(tmp_path / d / f"{b}.wav")[0]).all()
+
+
+def test_warmth_without_a_measurable_pitch_falls_back_to_the_default_centre():
+    from rushes.audio.chain import warmth
+
+    noise = (np.random.default_rng(4).standard_normal(3 * SR) * 0.05).astype(np.float32)
+    y, info = warmth(noise, SR, shelf_db=2.0)
+    assert info["f0_hz"] is None and info["bell_hz"] == 150.0 and "no measurable pitch" in info["bell_reason"]
+    assert np.isfinite(y).all()
+    _, voiced = warmth(_voiced(120.0), SR, shelf_db=2.0)
+    assert "bell_reason" not in voiced
+
+
+def test_base_profile_has_warmth_on_and_the_extras_off():
+    from rushes.profiles import load
+
+    p = load("talking-head", hardware="cpu")
+    assert p.get("audio.warmth") is True and p.get("audio.warmth_mud_cut") is True
+    assert p.get("audio.warmth_saturation") == 0.0 and p.get("audio.warmth_parallel") == 0.0
 
 
 def _qa(ctx_factory, tmp_path, master: np.ndarray, source: np.ndarray, **Q):  # noqa: ANN001, ANN202
