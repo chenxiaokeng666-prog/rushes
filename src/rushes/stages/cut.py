@@ -12,6 +12,7 @@ left above max_pause, no stutter pieces, frame-accurate boundaries (so picture a
 
 from __future__ import annotations
 
+import importlib
 import math
 import re
 from pathlib import Path
@@ -360,10 +361,27 @@ def unaligned_notice(ctx: Ctx, tr: dict) -> None:
         return
     rec = tr.get("align") or {}
     lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
-    level = str(rec.get("level") or "warning")
-    if rec.get("fix"):
-        problem = str(rec.get("problem") or "")
-        fix = str(rec["fix"]) + (", then run the take again (transcribe re-runs and aligns)" if rec.get("rerun") else "")
+    current = rec
+    if rec and not all(k in rec for k in ("problem", "fix", "rerun", "level")):
+        # Schema /1 predates the complete align record. Its advice describes the old run, not today's language,
+        # setting or install, so derive it again; keep its old model id below as event metadata for compatibility.
+        # Notice-only compatibility lookup: keep the optional aligner tree out of cut's stage code fingerprint.
+        align = importlib.import_module("rushes.align")
+        note = align.language_note(lang)
+        if note:
+            current = {"problem": note[0], "fix": note[1], "rerun": False, "level": "notice"}
+        elif str(ctx.p("transcribe.align", "auto")) == "none":
+            blocked = align.readiness()
+            fix = 'set transcribe.align = "auto"' + (f" and {blocked[1]}" if blocked else "")
+            current = {"problem": "transcribe.align = none", "fix": fix, "rerun": True, "level": "warning"}
+        elif (blocked := align.readiness()) is not None:
+            current = {"problem": blocked[0], "fix": blocked[1], "rerun": True, "level": "warning"}
+        else:
+            current = {}
+    level = str(current.get("level") or "warning")
+    if current.get("fix"):
+        problem = str(current.get("problem") or "")
+        fix = str(current["fix"]) + (", then run the take again (transcribe re-runs and aligns)" if current.get("rerun") else "")
     elif lang not in trimlib.ALIGN_LANGS:  # first: no setting or install aligns this language
         level, problem = "notice", f"no word aligner for language {lang!r}"
         fix = 'set cut.fillers = "keep" (and cut.repeats, cut.false_starts) to drop this note'
@@ -377,7 +395,8 @@ def unaligned_notice(ctx: Ctx, tr: dict) -> None:
     msg = f"cut: filler, repeat and false-start cuts stay in: word times are not aligned (timing {tr.get('timing') or 'asr'}"
     msg += f"; {problem})" if problem else ")"
     log(f"{'WARNING' if level == 'warning' else 'note'}: {msg}; {fix}")
-    ctx.events.notice(level, msg, fix=fix, models=[str(m) for m in rec.get("missing") or []] or None)
+    missing = rec.get("missing") or ([rec["model"]] if rec.get("model") else [])
+    ctx.events.notice(level, msg, fix=fix, models=[str(m) for m in missing] or None)
 
 
 def word_trims(

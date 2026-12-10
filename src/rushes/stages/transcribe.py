@@ -85,7 +85,10 @@ def align_mode(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str]:
         return "none", note[0]
     auto_fetch = bool(ctx.p("models.auto_fetch_core", False))
     if auto_fetch and align.model_missing():  # checked on its own: onnxruntime missing too must not stop the fetch
-        degraded(ctx, [align.MODEL_ID], ALIGN_WHAT)  # fetched, or (the fetch failed) warned with the model's fix
+        if not degraded(ctx, [align.MODEL_ID], ALIGN_WHAT):
+            # The failed fetch already emitted this run's warning and notice. readiness() may also find a missing
+            # runtime, but that is still the same degraded alignment outcome rather than a second user action here.
+            ctx.model_notices.add(UNALIGNED_TOLD)
     blocked = align.readiness()
     ctx.model_notices.add(ALIGN_RAN_BLOCKED if blocked else ALIGN_RAN_READY)
     if blocked:

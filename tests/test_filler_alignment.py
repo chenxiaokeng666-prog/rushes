@@ -279,6 +279,23 @@ def test_both_missing_with_auto_fetch_fetches_the_model_then_names_onnxruntime(c
     assert n["fix"] == PIP and "models" not in n  # the model is there now: no model id
 
 
+def test_both_missing_with_failed_auto_fetch_emits_one_notice(ctx_factory, ort, fetched, monkeypatch):
+    """A failed model fetch already explains the degraded run; missing onnxruntime must not emit a second notice."""
+    from rushes.pipeline import RushesError
+    from rushes.stages.transcribe import align_mode
+
+    ort(False)
+
+    def fail_fetch(mid, **kwargs):
+        raise RushesError("stage_failed", f"{mid}: download failed: offline", fix="check the network")
+
+    monkeypatch.setattr(models, "fetch", fail_fetch)
+    ctx, sink = _run_ctx(ctx_factory, **TRIMS, **{"models.auto_fetch_core": True})
+    assert align_mode(ctx, "whisper.cpp")[0] == "none"
+    (n,) = _notices(sink)
+    assert n["models"] == [align.MODEL_ID] and "download failed" in n["message"]
+
+
 def test_notice_lists_the_model_only_when_it_is_missing(ctx_factory, ort, fetched):
     """Review round 3: ``models`` lists missing model ids (event schema); onnxruntime or a language is not one."""
     from rushes.stages.transcribe import align_mode

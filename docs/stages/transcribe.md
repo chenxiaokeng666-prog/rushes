@@ -79,7 +79,8 @@ model is what is missing; the notice's `models` lists only those). With
 the transcribe key holds one token for it, so the next run after the fix re-transcribes and aligns by itself. A take
 in another language gets one info notice (no aligner yet; `cut.fillers = "keep"` drops it) and no key change,
 whatever `transcribe.align` says. With `models.auto_fetch_core` the model is fetched even when onnxruntime is
-missing too; the notice then names only onnxruntime.
+missing too; the notice then names only onnxruntime. If that fetch fails, its warning and notice are the only pair
+for the degraded alignment outcome; missing onnxruntime does not add another notice.
 Only English has an alignment model so far; `transcribe.align = ctc` on another language stops (before the recogniser runs) with a fix that names
 it (use `auto` and the trims stay in, or a `transcript.json` sidecar with exact times).
 

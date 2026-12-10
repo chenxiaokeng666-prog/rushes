@@ -455,6 +455,37 @@ def test_unaligned_trims_advice_follows_the_setting_without_a_record(tmp_path):
     assert n["kind"] == "warning" and "--from transcribe" in n["fix"] and "pip" not in n["fix"]
 
 
+def test_unaligned_trims_recomputes_incomplete_legacy_record(tmp_path):
+    """An old align record does not override the current language, but its model id remains event metadata."""
+    import io
+
+    from rushes import align
+    from rushes.events import Events
+    from rushes.stages.cut import build_edl
+
+    ctx = make_ctx(
+        tmp_path,
+        timing="asr",
+        **{"cut.fillers": "remove", "cut.filler_words": ["uh"], "transcribe.align": "none", "transcribe.language": "de"},
+    )
+    legacy = {
+        "schema": "rushes.transcribe/1",
+        "engine": "whisper.cpp",
+        "timing": "asr",
+        "align": {"problem": "transcribe.align = none", "fix": 'set transcribe.align = "auto"', "model": align.MODEL_ID},
+    }
+    ctx.w("transcribe.json").write_text(json.dumps(legacy))
+    sink = io.StringIO()
+    ctx.events = Events(sinks=[sink], throttle_s=0.0, work_file=False)
+    ctx.events.start_run(ctx.outdir, ["cut"], take="take", profile="t")
+    ctx.events.stage_start("cut")
+    ctx.stage = "cut"
+    build_edl(ctx)
+    (notice,) = [e for e in (json.loads(x) for x in sink.getvalue().splitlines() if x.strip()) if e["type"] == "notice"]
+    assert notice["kind"] == "notice" and "transcribe.align" not in notice["fix"]
+    assert notice["models"] == [align.MODEL_ID]
+
+
 def test_sample_take_keys_off_unchanged(sample_take, tmp_path, monkeypatch):
     """The CC0 sample take with the base keys: trims are listed but the EDL is what the cut built before W1."""
     from rushes.pipeline import Ctx
