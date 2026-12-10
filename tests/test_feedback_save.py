@@ -177,3 +177,64 @@ def test_edits_lock_shared_side_needs_no_shared_os_lock(tmp_path, monkeypatch):
     with EditsLock(take, shared=False):
         pass
     assert list((take / ".edits.lock.d").iterdir()) == []
+
+
+def test_edits_lock_never_follows_a_linked_reader_folder_or_gate(tmp_path):
+    """<take>/.edits.lock.d (or .edits.lock) as a link: nothing behind it is opened, locked or deleted, and the lock
+    refuses ("locked" would let a swapped folder bypass it; a link is never trusted)."""
+    import os
+
+    from rushes.cache import EditsLock
+
+    take = tmp_path / "take"
+    take.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "precious.lock").write_text("keep")
+    os.symlink(elsewhere, take / ".edits.lock.d")
+    for shared in (False, True):
+        with pytest.raises(RushesError) as e:
+            EditsLock(take, shared=shared).__enter__()
+        assert e.value.kind == "locked" and ".edits.lock.d" in e.value.message
+    assert (
+        sorted(p.name for p in elsewhere.iterdir()) == ["precious.lock"] and (elsewhere / "precious.lock").read_text() == "keep"
+    )
+    (take / ".edits.lock.d").unlink()
+    gate_target = tmp_path / "gate"
+    (take / ".edits.lock").unlink()
+    os.symlink(gate_target, take / ".edits.lock")
+    with pytest.raises(RushesError):
+        EditsLock(take, shared=False).__enter__()
+    assert not gate_target.exists()
+
+
+def test_edits_lock_reader_files_are_handled_inside_the_checked_folder(tmp_path, monkeypatch):
+    """The reader folder is opened once (no link) and every reader file is listed, opened and removed relative to
+    that descriptor: swapping the folder for a link afterwards changes nothing."""
+    import os
+
+    from rushes.cache import EditsLock
+
+    take = tmp_path / "take"
+    take.mkdir()
+    d = take / ".edits.lock.d"
+    d.mkdir()
+    (d / "1-dead.lock").write_text("")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "1-dead.lock").write_text("keep")
+    real_listdir = os.listdir
+
+    def swap(path):
+        out = real_listdir(path)
+        if not isinstance(path, int):
+            return out
+        os.rename(d, take / ".moved")  # the folder is swapped for a link after it was opened
+        os.symlink(elsewhere, d)
+        return out
+
+    monkeypatch.setattr("rushes.cache.os.listdir", swap)
+    with EditsLock(take, shared=False):
+        pass
+    assert (elsewhere / "1-dead.lock").read_text() == "keep"
+    assert list((take / ".moved").iterdir()) == []  # the stale file went from the folder that was checked

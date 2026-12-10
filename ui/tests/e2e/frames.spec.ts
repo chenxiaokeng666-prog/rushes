@@ -12,3 +12,4 @@ test('kept frames: each listed one is served, nothing else', async ({ request })
   for (const k of [next, 999999]) expect((await request.get(`media/sample-take/talking-head/live/matte/${k}.jpg`, { headers: h })).status()).toBe(404);
   expect((await request.get('media/sample-take/talking-head/live/matte/x.jpg', { headers: h })).status()).toBe(404);
 });
+

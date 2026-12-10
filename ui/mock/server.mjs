@@ -523,8 +523,9 @@ route('POST', '/api/takes/{take}/feedback/apply', (req, res, p, url) => {
   if (!takeOk(res, p.take, prof(url))) return;
   const fb = feedback.get(fbKey(p));
   if (!fb) return fail(res, 400, 'feedback apply', 'usage', `no feedback to apply: ${path.join(ROOT, p.take, 'feedback.json')} not found`, 'save feedback first');
-  const busy = [...runs.values()].find((x) => x.take === p.take && x.profile === prof(url) && ['running', 'paused'].includes(x.state));
-  if (busy) return fail(res, 409, 'feedback apply', 'locked', 'a run holds the run folder', `wait for run ${busy.run_id} or cancel it`);
+  // like serve: edits.json is the take's, so a live run of ANY profile of the take refuses apply
+  const busy = [...runs.values()].find((x) => x.take === p.take && ['running', 'paused'].includes(x.state));
+  if (busy) return fail(res, 409, 'feedback apply', 'locked', `run ${busy.run_id} (${busy.take}, ${busy.profile}) is using the take's edits.json`, `wait for run ${busy.run_id} or cancel it`);
   const changes = [];
   const applied = [];
   // like serve: an overlay's profile section is its pack entry's owner, not a part of its id
