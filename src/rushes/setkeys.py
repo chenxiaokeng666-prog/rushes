@@ -24,6 +24,9 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "plan.chapter_every",
         "plan.chapter_min_gap",
         "plan.min_chapters",
+        "chapters.strip",
+        "chapters.strip_corner",
+        "chapters.strip_style",
         # cut
         "cut.engine",
         "cut.max_pause",

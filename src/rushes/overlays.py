@@ -31,9 +31,11 @@ def _file(ctx: "Ctx", owner: str) -> Path:
 
 def live(ctx: "Ctx", owner: str) -> bool:
     """True when ``owner``'s overlays belong to this config: the stage is not in ``stages.skip`` and not switched off
-    (``<owner>.enabled = false``). A run that starts after it (``--from render``, ``--only render``) never re-runs, so
-    never clears, a stage that was turned off: its old file stays on disk but is not composited, keyed or avoided."""
-    return owner not in (ctx.p("stages.skip") or []) and ctx.p(f"{owner}.enabled", True) is not False
+    (``<owner>.enabled = false``; the chapter strip uses ``chapters.strip``). A run that starts after it
+    (``--from render``, ``--only render``) never re-runs, so never clears, a stage that was turned off: its old file
+    stays on disk but is not composited, keyed or avoided."""
+    enabled = ctx.p("chapters.strip", False) if owner == "chapterstrip" else ctx.p(f"{owner}.enabled", True)
+    return owner not in (ctx.p("stages.skip") or []) and enabled is not False
 
 
 def files(ctx: "Ctx") -> list[Path]:

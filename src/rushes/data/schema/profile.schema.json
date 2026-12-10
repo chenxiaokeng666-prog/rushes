@@ -341,6 +341,34 @@
     }
    }
   },
+  "chapters": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "strip": {
+     "type": "boolean",
+     "description": "Show the current chapter as a small, always-on corner label after the opening hook."
+    },
+    "strip_corner": {
+     "type": "string",
+     "description": "Corner for the chapter strip.",
+     "enum": [
+      "top-left",
+      "top-right",
+      "bottom-left",
+      "bottom-right"
+     ]
+    },
+    "strip_style": {
+     "type": "string",
+     "description": "Chapter strip appearance: a translucent pill or plain text with a soft shadow.",
+     "enum": [
+      "pill",
+      "plain"
+     ]
+    }
+   }
+  },
   "cut": {
    "type": "object",
    "additionalProperties": false,

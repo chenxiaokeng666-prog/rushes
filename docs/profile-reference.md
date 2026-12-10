@@ -103,6 +103,14 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `min_chapters` | integer | 0.. | Fewer chapters than this means none are published (YouTube needs 3). |
 | `llm` | boolean |  | Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps). |
 
+## [chapters]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `strip` | boolean |  | Show the current chapter as a small, always-on corner label after the opening hook. |
+| `strip_corner` | string | `top-left`, `top-right`, `bottom-left`, `bottom-right` | Corner for the chapter strip. |
+| `strip_style` | string | `pill`, `plain` | Chapter strip appearance: a translucent pill or plain text with a soft shadow. |
+
 ## [cut]
 
 | Key | Type | Allowed | What it does |

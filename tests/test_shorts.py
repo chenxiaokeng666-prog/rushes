@@ -394,7 +394,7 @@ def _take_ctx(tmp_path: Path, fit: str = "reframe"):
         f"render.height={MH}",
     ]
     prof = load("talking-head", hardware="cpu", overrides=over)
-    prof.values.update({"camoverlay.enabled": True, "graphics.enabled": True})
+    prof.values.update({"camoverlay.enabled": True, "graphics.enabled": True, "chapters.strip": True})
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     ing = {"main": str(take / "take.mp4"), "cam": None, "duration": 12.0, "fps": 30.0, "offsets": {}, "warnings": []}
     ing |= {"width": MW, "height": MH, "codec": "h264", "rotation": 0, "audio_streams": 0, "audio_file": None}
@@ -433,6 +433,17 @@ def _take_ctx(tmp_path: Path, fit: str = "reframe"):
     O.register(ctx, "cam-0001", "camera", 1.0, 9.0, (0.72, 0.64, 0.25, 0.3), _png(tmp_path / "cam.png", (230, 20, 20)), 10)
     ctx.stage = "graphics"
     O.register(ctx, "g-0001", "graphic", 2.0, 6.0, (0.05, 0.74, 0.4, 0.12), _png(tmp_path / "g.png", (20, 210, 20)), 20)
+    ctx.stage = "chapterstrip"
+    O.register(
+        ctx,
+        "chapter-strip-0001",
+        "chapter-strip",
+        3.0,
+        8.0,
+        (0.04, 0.04, 0.3, 0.08),
+        _png(tmp_path / "strip.png", (80, 80, 80)),
+        25,
+    )
     ctx.stage = "shorts"
     return ctx
 

@@ -70,6 +70,11 @@ chapter_min_gap = 10.0
 min_chapters = 3
 llm = false
 
+[chapters]
+strip = false
+strip_corner = "top-left"
+strip_style = "pill"
+
 [cut]
 engine = "words"
 max_pause = 0.75
