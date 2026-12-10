@@ -521,6 +521,41 @@ def test_global_band_fallback_is_bounded_on_a_long_zero_band_take(monkeypatch):
     assert elapsed < 5.0, elapsed
 
 
+def test_exact_fallback_keeps_a_feasible_zero_width_band():
+    """A bucket winner beside the only feasible total must not displace that exact total on a typical take."""
+    import random
+
+    import numpy as np
+
+    rnd = random.Random(40000)
+    words, sentences, pieces, runtime = take([("a word goes there now.", rnd.uniform(2.8, 3.8)) for _ in range(40)])
+    total = round(runtime * FPS)
+    assert total == 4387
+    target_frames = 1600
+    cfg = {
+        "share": target_frames / total,
+        "share_band": 0.0,
+        "first_beat_s": 0.0,
+        "hook_s": 0.0,
+        "close_beat": False,
+        "min_s": 0.5,
+        "max_s": 4.4,
+        "min_screen_s": 0.5,
+        "max_screen_s": 1000.0,
+    }
+    blocked = [
+        (sentence["t0"] + 0.01, sentence["t1"] - 0.01, "no face in the camera") for k, sentence in enumerate(sentences) if k % 3
+    ]
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=blocked)
+    assert sum(a["f1"] - a["f0"] for a in res.appearances) == target_frames
+    assert not res.warnings
+
+    fr = np.array([res.units[0].f0] + [unit.f1 for unit in res.units], np.int64)
+    plan = L._band_plan(res.units, fr, L.config(cfg), FPS, total, 0)
+    assert plan is not None
+    assert sum(fr[j] - fr[i] for i, j, lay in plan if lay == "face") == target_frames
+
+
 @settings(max_examples=200, deadline=None)
 @given(
     sents=st.lists(st.tuples(st.sampled_from(CUED), st.floats(min_value=0.5, max_value=9.0)), min_size=3, max_size=11),
