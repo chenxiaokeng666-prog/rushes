@@ -9,6 +9,7 @@ from rushes.artifacts import read_artifact
 from rushes.contract import RushesError
 from rushes.pipeline import load_stages
 
+from .test_moves import FPS, make_pieces, run
 from .test_moves_stage import _events, _run_folder
 
 
@@ -33,6 +34,32 @@ def test_reject_a_move_writes_a_veto_and_applying_twice_changes_nothing(tmp_path
     r = fb.apply(p, doc, {}, graphics_anchors={})
     assert r["edits"]["moves"] == [{"kind": "push-in", "t": round(m["src"], 3), "hide": True}]
     assert fb.apply(p, doc, r["edits"], graphics_anchors={})["edits"] == r["edits"]
+
+
+def test_vetoing_one_source_card_split_fragment_keeps_the_other():
+    from rushes.review_pack import pack
+
+    pieces = make_pieces([12.0])
+    whole = run(pieces).moves[0]
+    third = (whole["f1"] - whole["f0"]) // 3
+    card = [whole["f0"] + third, whole["f0"] + 2 * third, "card:source", 0]
+    first = run(pieces, covered=[card])
+    fragments = [m for m in first.moves if "split around source card" in m["reason"]]
+    assert len(fragments) == 2
+    assert len({m["src0"] for m in fragments}) == len({tuple(m["key"]) for m in fragments}) == 2
+
+    edl = {"out_fps": FPS, "runtime": pieces[-1]["out1"], "source_duration": pieces[-1]["src1"], "pieces": pieces}
+    review = pack(edl, moves=first.moves)
+    victim = next(e for e in review["moves"] if e["ref"] == fragments[1]["id"])
+    result = fb.apply(
+        review,
+        {"decisions": [{"id": victim["id"], "action": "reject", "rev": victim["rev"], "key": victim["key"]}]},
+        {},
+    )
+    assert result["edits"]["moves"] == [{"kind": victim["key"][0], "t": victim["key"][2] / 1000, "hide": True}]
+
+    again = run(pieces, covered=[card], vetoes=result["edits"]["moves"])
+    assert {(m["id"], m["rev"]) for m in again.moves} == {(m["id"], m["rev"]) for m in first.moves if m["id"] != victim["id"]}
 
 
 def test_a_move_change_takes_only_its_framing(tmp_path):

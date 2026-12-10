@@ -291,9 +291,15 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
             ed["graphics"] = _upsert(ed.get("graphics") or [], match, upd, drop=("hide",))
         return [{"path": "graphics", "op": "set", "value": {**match, **upd}}], None
     if sec == "moves":  # a veto in take time: the moves stage leaves out the move of that kind starting there
-        if e.get("src") is None:
+        key = e.get("key") or []
+        if len(key) >= 3 and key[2] is not None:
+            kind, anchor_ms = str(key[0]), int(key[2])
+            t = anchor_ms / 1000
+        elif e.get("src") is not None:  # older packs without the canonical move key
+            kind, t = str(e["kind"]), float(e["src"])
+        else:
             return [], "the move has no take-time anchor"
-        new: dict[str, Any] = {"kind": str(e["kind"]), "t": round(float(e["src"]), 3)}
+        new: dict[str, Any] = {"kind": kind, "t": round(t, 3)}
         if act == "reject":
             new["hide"] = True
         else:  # a framing: the moves stage gives the move this crop centre and scale (capped by the headroom)

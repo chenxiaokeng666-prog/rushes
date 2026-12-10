@@ -402,15 +402,8 @@ def plan(
     covers, dissolves, seen = _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head)
     moves += covers
     moves.sort(key=lambda m: m["f0"])
-    for m in moves:  # R2 keys: the move kind and its Take-time start
-        p = pieces[m["piece"]]
-        src = float(p["src0"]) + (m["f0"] - int(p["f0"])) / fps
-        m["rush"] = str(p.get("rush", "main"))
-        m["src0"] = _round(src)
-        m["key"] = [m["kind"], m["rush"], ms(src)]
-        fr = next((v for v in framings if v["kind"] == m["kind"] and abs(float(v["t"]) - m["src0"]) < VETO_TOL), None)
-        if fr is not None and m["kind"] not in COVER_KINDS:  # a cut cover is vetoed, never reframed
-            reframe(m, fr, cap, head)
+    for m in moves:
+        _move_anchor(m, pieces[m["piece"]], fps, ms)
         m["_ord"] = [m["f0"]]
     for d in dissolves:
         _anchor(d, pieces[d["piece"]], fps, rev_of, ms)
@@ -429,9 +422,14 @@ def plan(
             card = next((i for a, b, i in opaque if i.startswith("card:") and a < m["f1"] and m["f0"] < b), "card")
             out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under a source card ({card})"))
             continue
+        for part in parts:
+            _move_anchor(part, pieces[part["piece"]], fps, ms)
         visible.extend(parts)
     moves = visible
     for m in moves:
+        fr = next((v for v in framings if v["kind"] == m["kind"] and abs(float(v["t"]) - m["src0"]) < VETO_TOL), None)
+        if fr is not None and m["kind"] not in COVER_KINDS:  # a cut cover is vetoed, never reframed
+            reframe(m, fr, cap, head)
         m["rev"] = rev_of([m["scale0"], m["scale1"], m["ease"], m["f1"] - m["f0"], m["centre"], m.get("path")])
     assign_ids([m for m in moves if m["kind"] not in COVER_KINDS], lambda m: "move")
     assign_ids([m for m in moves if m["kind"] in COVER_KINDS], lambda m: "cover")
@@ -561,8 +559,9 @@ def plan(
 
 def reframe(m: dict, fr: dict, cap: float, head: float) -> None:
     """A reviewer's framing (edits.json moves ``centre`` / ``scale``) on a planned move, in place: a punch-in holds the
-    new scale and centre, a push-in or Ken Burns ends on them (its start stays wide). The scale is kept within
+    new scale and centre, a push-in or Ken Burns ends on them (its start stays as planned). The scale is kept within
     1..``cap`` (the headroom cap the plan used) and the centre is clamped so the crop stays inside the picture."""
+    m.pop("path", None)  # an explicit sampled path would override the reviewed scale and centre in the renderer
     s1 = min(max(1.0, float(fr.get("scale", m["scale1"]))), max(1.0, cap))
     c1 = fr.get("centre", m["centre"][1])
     c1 = clamp_centre((float(c1[0]), float(c1[1])), s1)
@@ -597,6 +596,14 @@ def _anchor(d: dict, p: dict, fps: float, rev_of, ms) -> None:  # noqa: ANN001
     d["key"] = [d["kind"], d["rush"], ms(src)]
     d["rev"] = rev_of([d["kind"], d["frames"], d["f"]])
     d["_ord"] = [d["f0"]]
+
+
+def _move_anchor(d: dict, p: dict, fps: float, ms) -> None:  # noqa: ANN001
+    """Anchor a move or source-card fragment on the Take time of its first output frame."""
+    src = float(p["src0"]) + (int(d["f0"]) - int(p["f0"])) / fps
+    d["rush"] = str(p.get("rush", "main"))
+    d["src0"] = _round(src)
+    d["key"] = [d["kind"], d["rush"], ms(src)]
 
 
 def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head):  # noqa: ANN001, ANN202, PLR0913
