@@ -81,12 +81,15 @@
             {#if run && run.status !== 'none'}
               <img src={thumb(t, run.profile)} alt="" loading="lazy" onerror={(e) => fallback(e, t, run.profile)} />
             {/if}
-            <span class="badge {run?.running ? 'live' : run?.status ?? 'none'}">
-              {#if run?.running}<i></i>Running{:else}{statusText[run?.status ?? 'none'] ?? run?.status}{/if}
-            </span>
           </button>
           <div class="meta">
-            <h2 title={t.take}>{t.take}</h2>
+            <!-- The status sits beside the name, never over the thumbnail (it would hide a burned-in title). -->
+            <div class="head">
+              <h2 title={t.take}>{t.take}</h2>
+              <span class="badge {run?.running ? 'live' : run?.status ?? 'none'}">
+                {#if run?.running}<i></i>Running{:else}{statusText[run?.status ?? 'none'] ?? run?.status}{/if}
+              </span>
+            </div>
             <p>{t.videos.length} file{t.videos.length === 1 ? '' : 's'}{#if t.profiles.length}{` · ${t.profiles.join(', ')}`}{/if}</p>
             {#if t.videos.length > 1 || t.sources?.length}<div class="srcs"><SourceList sources={takeSources(t)} compact /></div>{/if}
           </div>
@@ -120,7 +123,9 @@
   .th { position: relative; aspect-ratio: 16 / 9; border-radius: 10px; overflow: hidden; border: none; padding: 0; cursor: pointer; background: linear-gradient(135deg, var(--c-raised), var(--c-hover)); }
   .th img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .th.skeleton { cursor: default; }
-  .badge { position: absolute; left: 8px; top: 8px; display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: var(--r-pill); font-size: var(--fs-sm); font-weight: 600; background: rgba(10, 12, 22, 0.78); color: var(--c-text); backdrop-filter: blur(6px); }
+  .head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .head h2 { flex: 1; min-width: 0; }
+  .badge { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: var(--r-pill); font-size: var(--fs-sm); font-weight: 600; background: var(--c-raised); border: 1px solid var(--c-line); color: var(--c-muted); }
   .badge.done { color: var(--c-ok); }
   .badge.failed { color: var(--c-bad); }
   .badge.partial { color: var(--c-warn); }

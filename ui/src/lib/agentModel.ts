@@ -55,6 +55,20 @@ export function emptyAgent(): AgentView {
 
 type Loose = { type: string; run: string; stage: string | null; t: number; seq: number; [k: string]: unknown };
 const str = (v: unknown, d = ''): string => (typeof v === 'string' ? v : d);
+const obj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+// Event payloads come from a file a plugin or another tool may have written: every list is checked item by item.
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+const items = (v: unknown): { text: string; reason: string | null }[] =>
+  Array.isArray(v) ? v.filter(obj).filter((x) => typeof x.text === 'string').map((x) => ({ text: x.text as string, reason: str(x.reason) || null })) : [];
+const candidates = (v: unknown): Candidate[] =>
+  Array.isArray(v)
+    ? v.filter(obj).filter((x) => typeof x.label === 'string').map((x, i) => ({
+        id: str(x.id, `o${i}`), label: x.label as string, score: num(x.score), evidence: str(x.evidence) || undefined, preview: str(x.preview) || undefined,
+      }))
+    : [];
+const rejected = (v: unknown): { label: string; why?: string }[] =>
+  Array.isArray(v) ? v.filter(obj).filter((x) => typeof x.label === 'string').map((x) => ({ label: x.label as string, ...(typeof x.why === 'string' ? { why: x.why } : {}) })) : [];
 
 export function agentReduce(s: AgentView, ev: { type: string; run?: string }): AgentView {
   const e = ev as Loose;
@@ -64,7 +78,7 @@ export function agentReduce(s: AgentView, ev: { type: string; run?: string }): A
     case 'now':
       return { ...s, seen: true, now: { text: str(e.text), stage: e.stage, t: e.t }, waiting: null, preparing: s.preparing.filter((p) => p !== str(e.text)) };
     case 'next':
-      return { ...s, seen: true, next: Array.isArray(e.items) ? (e.items as { text: string; reason?: string }[]).map((x) => ({ text: x.text, reason: x.reason ?? null })) : [{ text: str(e.text), reason: str(e.reason) || null }] };
+      return { ...s, seen: true, next: Array.isArray(e.items) ? items(e.items) : str(e.text) ? [{ text: str(e.text), reason: str(e.reason) || null }] : s.next };
     case 'preparing':
       return { ...s, seen: true, preparing: [...s.preparing.filter((p) => p !== str(e.text)), str(e.text)].slice(-5) };
     case 'considering':
@@ -72,13 +86,13 @@ export function agentReduce(s: AgentView, ev: { type: string; run?: string }): A
         ...s,
         seen: true,
         considering: {
-          id: str(e.id, `c${e.seq}`), question: str(e.question), criteria: (e.criteria as string[]) ?? [],
-          candidates: (e.candidates as Candidate[]) ?? [], stage: e.stage, t: e.t,
+          id: str(e.id, `c${e.seq}`), question: str(e.question), criteria: strings(e.criteria),
+          candidates: candidates(e.candidates), stage: e.stage, t: e.t,
         },
       };
     case 'decided': {
       const d: Decided = {
-        id: str(e.id, `d${e.seq}`), choice: str(e.choice), why: str(e.why), rejected: (e.rejected as Decided['rejected']) ?? [],
+        id: str(e.id, `d${e.seq}`), choice: str(e.choice), why: str(e.why), rejected: rejected(e.rejected),
         confidence: typeof e.confidence === 'number' ? e.confidence : null, decision: str(e.decision) || null, stage: e.stage, t: e.t,
       };
       const considering = s.considering && s.considering.id === str(e.of, s.considering.id) ? null : s.considering;

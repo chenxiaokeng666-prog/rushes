@@ -116,7 +116,7 @@ export class Client {
   async capabilities(): Promise<Capabilities> {
     const c = await this.get<{ serve?: { capabilities?: Partial<Capabilities> } }>('api/contract');
     const caps = c.serve?.capabilities ?? {};
-    return { feedback: !!caps.feedback, draft: !!caps.draft, open_folder: !!caps.open_folder };
+    return { feedback: !!caps.feedback, draft: !!caps.draft, open_folder: !!caps.open_folder, signoff: caps.signoff === true };
   }
   takes(): Promise<Take[]> {
     return this.get<Take[]>('api/takes');
@@ -177,8 +177,12 @@ export class Client {
   media(take: string, profile: string, what: string, query: Record<string, string | number | undefined> = {}): string {
     return this.url(`media/${enc(take)}/${enc(profile)}/${what}`, query, true);
   }
-  preview(take: string, profile: string, path: string): string {
-    return this.media(take, profile, `preview/${path.split('/').map(enc).join('/')}`);
+  /** A run file by its run-relative path (event paths come from a file on disk): null for an empty, absolute or
+   * dot segment, which the server would refuse anyway. */
+  preview(take: string, profile: string, path: string): string | null {
+    const parts = path.split('/');
+    if (!path || parts.some((p) => p === '' || p === '.' || p === '..' || p.includes('\\'))) return null;
+    return this.media(take, profile, `preview/${parts.map(enc).join('/')}`);
   }
   live(take: string, profile: string, stage: string, n: number): string {
     return this.media(take, profile, `live/${enc(stage)}.jpg`, { n });

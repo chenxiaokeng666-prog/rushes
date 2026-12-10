@@ -51,5 +51,6 @@ describe('autonomy dial', () => {
     expect(runRequestFor('p', 'hands-off')).toEqual({ profile: 'p', no_signoff: true });
     expect(runRequestFor('p', 'guided')).toEqual({ profile: 'p' });
     expect(runRequestFor('p', 'hands-on')).toEqual({ profile: 'p', signoff: true });
+    expect(runRequestFor('p', 'hands-on', false)).toEqual({ profile: 'p' }); // serve without capabilities.signoff
   });
 });

@@ -21,6 +21,8 @@ export interface Capabilities {
   feedback: boolean;
   draft: boolean;
   open_folder: boolean;
+  /** `signoff: true` on run / rerun (hands-on); absent on older serves. */
+  signoff: boolean;
 }
 
 export interface TakeRun {

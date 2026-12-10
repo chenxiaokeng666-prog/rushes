@@ -40,4 +40,7 @@
   .running .nm { color: var(--c-text); font-weight: 600; }
   .sel .nm { color: var(--c-accent); }
   button:hover .nm { color: var(--c-text); }
+  @media (pointer: coarse) {
+    .node { min-width: 84px; }
+  }
 </style>

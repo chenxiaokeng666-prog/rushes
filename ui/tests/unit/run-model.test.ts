@@ -169,3 +169,22 @@ describe('in-piece progress (D2-progress)', () => {
     expect(st.fps).toBe(29);
   });
 });
+
+describe('events the model does not know', () => {
+  it('ignores unknown types, keeps extra fields harmless (lane, waits_on) and never takes an unknown layer', () => {
+    seq = 0;
+    const evs = [
+      start(['matte', 'render']),
+      { ...base(), type: 'mystery', stage: 'matte', payload: { a: 1 } } as unknown as RushesEvent,
+      { ...st('matte', 0, 2), layer: 'x);background:url(//evil)' } as unknown as RushesEvent,
+      { ...base(), type: 'progress', stage: 'matte', fraction: 0.5, lane: 'local-cpu', waits_on: ['transcribe'] } as unknown as RushesEvent,
+      { ...base(), type: 'considering', stage: 'render', lane: '5080', waits_on: 'matte', question: 'q', candidates: 'nope' } as unknown as RushesEvent,
+    ];
+    const s = reduceAll(evs);
+    expect(s.order).toEqual(['matte', 'render']);
+    expect(s.stages.matte.status).toBe('running');
+    expect(s.stages.matte.layer).toBe('picture');
+    expect(s.stages.matte.fraction).toBe(0.5);
+    expect(s.stages.render.status).toBe('waiting');
+  });
+});

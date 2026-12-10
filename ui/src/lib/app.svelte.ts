@@ -32,12 +32,13 @@ export interface Toast {
 
 class AppState {
   client = new Client({ base: typeof location === 'undefined' ? 'http://127.0.0.1/' : location.href });
-  caps = $state<Capabilities>({ feedback: false, draft: false, open_folder: false });
+  caps = $state<Capabilities>({ feedback: false, draft: false, open_folder: false, signoff: false });
   capsLoaded = $state(false);
   route = $state<Route>(parseHash(typeof location === 'undefined' ? '' : location.hash));
   toasts = $state<Toast[]>([]);
   sheet = $state(false);
-  agentOpen = $state(true);
+  // Open beside the view on wide screens; on narrower ones (an iPad) it opens as a drawer over the view, closed at first.
+  agentOpen = $state(typeof innerWidth !== 'number' || innerWidth >= 1400);
   private n = 0;
 
   async init(): Promise<void> {

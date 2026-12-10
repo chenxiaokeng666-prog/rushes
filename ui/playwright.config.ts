@@ -5,6 +5,8 @@ import { defineConfig } from '@playwright/test';
 // `rushes serve` instead (tokenised URL); RUSHES_UI_DIST picks the build to serve (default dist).
 const dist = process.env.RUSHES_UI_DIST ?? 'dist';
 const real = process.env.RUSHES_E2E_URL;
+// Two mocks on P and P+1 (RUSHES_E2E_PORT, default 18811): parallel worktrees pick their own.
+const P = Number(process.env.RUSHES_E2E_PORT ?? 18811);
 
 export default defineConfig({
   testDir: 'tests/e2e',
@@ -17,13 +19,13 @@ export default defineConfig({
   projects: real
     ? [{ name: 'real', testMatch: /real\.spec\.ts/, use: { baseURL: real } }]
     : [
-        { name: 'mock', testIgnore: /(soon|real)\.spec\.ts/, use: { baseURL: 'http://127.0.0.1:18811/?t=e2e' } },
-        { name: 'soon', testMatch: /soon\.spec\.ts/, use: { baseURL: 'http://127.0.0.1:18812/?t=e2e' } },
+        { name: 'mock', testIgnore: /(soon|real)\.spec\.ts/, use: { baseURL: `http://127.0.0.1:${P}/?t=e2e` } },
+        { name: 'soon', testMatch: /soon\.spec\.ts/, use: { baseURL: `http://127.0.0.1:${P + 1}/?t=e2e` } },
       ],
   webServer: real
     ? undefined
     : [
-        { command: `node mock/server.mjs --port 18811 --token e2e --speed 12 --ui ${dist}`, url: 'http://127.0.0.1:18811/', reuseExistingServer: false, stdout: 'ignore' },
-        { command: `node mock/server.mjs --port 18812 --token e2e --speed 12 --no-feedback --no-draft --no-open --ui ${dist}`, url: 'http://127.0.0.1:18812/', reuseExistingServer: false, stdout: 'ignore' },
+        { command: `node mock/server.mjs --port ${P} --token e2e --speed 12 --signoff --ui ${dist}`, url: `http://127.0.0.1:${P}/`, reuseExistingServer: false, stdout: 'ignore' },
+        { command: `node mock/server.mjs --port ${P + 1} --token e2e --speed 12 --no-feedback --no-draft --no-open --ui ${dist}`, url: `http://127.0.0.1:${P + 1}/`, reuseExistingServer: false, stdout: 'ignore' },
       ],
 });

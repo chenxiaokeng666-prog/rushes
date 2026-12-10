@@ -60,6 +60,11 @@ export const LAYERS: Record<string, string> = {
   thumbnails: 'derived', shorts: 'derived',
 };
 
+/** The layer names the theme has colours for (--c-<layer>); anything else an event says is drawn as picture, so an
+ * event never picks an arbitrary CSS variable. */
+export const LAYER_NAMES = new Set(['source', 'words', 'safety', 'picture', 'gate', 'derived']);
+export const layerOf = (v: unknown): string => (typeof v === 'string' && LAYER_NAMES.has(v) ? v : 'picture');
+
 const LOG_MAX = 200;
 const STAGE_EVENTS = new Set(['start', 'progress', 'device', 'frame', 'preview', 'gate', 'done', 'error']);
 
@@ -72,7 +77,7 @@ export function emptyRun(): RunView {
 
 function stage(name: string, index: number): StageView {
   return {
-    name, status: 'waiting', layer: LAYERS[name] ?? 'picture', index, fraction: null, piece: null, pieces: null,
+    name, status: 'waiting', layer: layerOf(LAYERS[name]), index, fraction: null, piece: null, pieces: null,
     frames: null, fps: null, eta_s: null, message: null, secs: null, cache: null, backend: null, engine: null,
     started: null, frame: null, previews: [], error: null,
   };
@@ -118,7 +123,7 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
   switch (ev.type) {
     case 'start':
       st.status = 'running';
-      st.layer = ev.layer;
+      st.layer = layerOf(ev.layer);
       st.index = ev.index;
       st.started = ev.t;
       st.fraction = 0;

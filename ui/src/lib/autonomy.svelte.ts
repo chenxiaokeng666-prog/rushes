@@ -25,8 +25,10 @@ class AutonomyState {
 }
 export const autonomy = new AutonomyState();
 
-export function runRequestFor(profile: string, level: Autonomy = autonomy.level): RunRequest {
+/** `canSignoff`: the serve advertises `capabilities.signoff`; without it hands-on runs as guided (an older serve
+ * would ignore the field or refuse it). */
+export function runRequestFor(profile: string, level: Autonomy = autonomy.level, canSignoff = true): RunRequest {
   if (level === 'hands-off') return { profile, no_signoff: true };
-  if (level === 'hands-on') return { profile, signoff: true };
+  if (level === 'hands-on' && canSignoff) return { profile, signoff: true };
   return { profile };
 }

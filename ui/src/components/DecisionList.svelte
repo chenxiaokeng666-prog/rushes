@@ -106,6 +106,10 @@
   .stale { color: var(--c-warn); background: color-mix(in srgb, var(--c-warn) 14%, transparent); }
   .old { color: var(--c-accent); background: var(--c-accent-soft); }
   .acts { display: flex; gap: 6px; }
+  @media (pointer: coarse) {
+    .acts { gap: 8px; }
+    .yn { width: 44px; height: 44px; }
+  }
   .yn { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; border: 1px solid var(--c-line); background: var(--c-surface); color: var(--c-muted); cursor: pointer; transition-property: background-color, color, transform; transition-duration: var(--m-fast); }
   .yn:active { transform: scale(0.94); }
   .yn.yes { background: color-mix(in srgb, var(--c-ok) 18%, transparent); border-color: transparent; color: var(--c-ok); }

@@ -75,6 +75,8 @@
     if (st.frame) return app.client.live(s.take, s.profile, name, st.frame.seq);
     return null;
   };
+  const tiles = $derived(r.order.filter((n) => r.stages[n] && (r.stages[n].status === 'running' || thumbFor(n))));
+
   import SourceList from '../components/SourceList.svelte';
 </script>
 
@@ -100,9 +102,10 @@
     <div class="grid">
       <div class="left">
         <LiveFrame {s} />
-        {#if strip && r.order.length}
+        {#if strip && tiles.length}
+          <!-- Only stages with a picture (their last frame or preview image), and the one running: they fit the row. -->
           <div class="strip" aria-label="Stage previews">
-            {#each r.order as name (name)}
+            {#each tiles as name (name)}
               {@const st = r.stages[name]}
               {@const th = thumbFor(name)}
               <button class="sc {st.status}" class:sel={selected === name} style="--c:var(--c-{st.layer})" onclick={() => (selected = selected === name ? null : name)}>
@@ -233,7 +236,7 @@
   .stagecard h3 { font-size: var(--fs-lg); }
   .err { color: var(--c-bad); font-size: var(--fs-sm); margin-bottom: 10px; }
   .strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; flex: none; }
-  .sc { flex: none; width: 128px; border-radius: var(--r-md); background: var(--c-surface); border: 1px solid var(--c-line); padding: 0; overflow: hidden; cursor: pointer; text-align: left; transition-property: border-color, opacity; transition-duration: var(--m-fast); }
+  .sc { flex: 1 1 0; min-width: 112px; max-width: 200px; border-radius: var(--r-md); background: var(--c-surface); border: 1px solid var(--c-line); padding: 0; overflow: hidden; cursor: pointer; text-align: left; transition-property: border-color, opacity; transition-duration: var(--m-fast); }
   .sc .th { display: block; height: 64px; background: linear-gradient(160deg, var(--c-raised), var(--c-surface)); }
   .sc .th img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .sc.waiting { opacity: 0.55; }

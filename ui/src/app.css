@@ -71,3 +71,11 @@ img, video { outline: 1px solid rgba(255, 255, 255, 0.08); outline-offset: -1px;
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
 }
+
+/* Touch (iPad and other coarse pointers): every tap target at least 44 x 44 px and 8 px from the next. */
+@media (pointer: coarse) {
+  .btn, .btn.sm { min-height: 44px; }
+  .btn.icon, .btn.icon.sm { width: 44px; min-width: 44px; }
+  button, select, [role='tab'], [role='radio'], [role='slider'] { min-height: 44px; min-width: 44px; }
+  input:not([type='range']):not([type='checkbox']):not([type='radio']), textarea { min-height: 44px; }
+}

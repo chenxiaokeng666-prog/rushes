@@ -19,7 +19,11 @@ test('run view follows a live run: stages, frame, device, pause and cancel', asy
   await page.goto('#/take/sample-take/talking-head/run');
   await expect(page.getByLabel('Pipeline stages')).toBeVisible();
   await waitIdle(page);
+  // This mock serves capabilities.signoff: hands-on sends `signoff: true` and the server takes it.
+  await page.getByRole('radio', { name: 'Hands-on' }).click();
+  const req = page.waitForRequest((r) => r.method() === 'POST' && /\/api\/takes\/[^/]+\/run/.test(r.url()));
   await page.getByRole('button', { name: 'Run', exact: true }).click();
+  expect((await req).postDataJSON()).toEqual({ profile: 'talking-head', signoff: true });
   await expect(page.getByText('Live', { exact: true })).toBeVisible();
   // The mock replays the recorded run: a picture stage starts and reports its device and frames.
   await expect(page.getByLabel(/^(matte|skin|bokeh|render): running$/)).toBeVisible({ timeout: 30_000 });

@@ -342,4 +342,7 @@
   .notes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
   .notes li { display: flex; align-items: center; gap: 10px; padding: 4px 8px; border-radius: var(--r-md); background: var(--c-surface); border: 1px solid var(--c-line); font-size: var(--fs-sm); }
   .notes li span { flex: 1; }
+  @media (pointer: coarse) {
+    .note input { min-height: 44px; }
+  }
 </style>
