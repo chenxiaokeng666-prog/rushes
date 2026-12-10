@@ -165,3 +165,14 @@ def test_probe_answers_expire(detect_on, fake, monkeypatch):
     now[0] += llm.PROBE_TTL_S + 1
     llm.detect_local(cfg)
     assert len([r for r in fake.requests if r["path"] == "/v1/models"]) == 2
+
+
+def test_reasoning_models_answer_without_thinking(detect_on, fake):
+    """A reasoning model on llama-server spends max_tokens thinking unless asked not to (the rc1 local model did)."""
+    fake.thinks = True
+    fake.replies = [json.dumps({"topic": "Tracking temperature anomalies"})]
+    cfg = {"provider": "openai-compatible", "base_url": fake.url}
+    ans = llm.ask_tiers(cfg, "s", "u", SCHEMA, _check)
+    assert ans.tier == "local" and fake.completions[0]["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    ans = llm.ask_tiers({**cfg, "thinking": True}, "s", "u", SCHEMA, _check)
+    assert ans.data is None and "reasoning only" in ans.attempts[0]["error"] and "llm.thinking" in ans.attempts[0]["error"]

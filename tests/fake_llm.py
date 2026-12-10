@@ -17,6 +17,7 @@ class FakeLLM:
         self.replies = list(replies or [])
         self.model = model
         self.models_doc = models_doc  # override the /v1/models answer (an unrelated service, a malformed list)
+        self.thinks = False  # a reasoning model: thinks (empty content) unless chat_template_kwargs turns it off
         self.requests: list[dict] = []
         fake = self
 
@@ -47,6 +48,10 @@ class FakeLLM:
                     self._send(404, {"error": "not found"})
                     return
                 reply = fake.replies.pop(0) if len(fake.replies) > 1 else (fake.replies[0] if fake.replies else "{}")
+                if fake.thinks and (body.get("chat_template_kwargs") or {}).get("enable_thinking") is not False:
+                    msg = {"role": "assistant", "content": "", "reasoning_content": "Thinking Process: ..."}
+                    self._send(200, {"choices": [{"message": msg, "finish_reason": "length"}]})
+                    return
                 self._send(200, {"choices": [{"message": {"role": "assistant", "content": reply}}]})
 
             def log_message(self, *a):

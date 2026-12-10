@@ -1010,6 +1010,12 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"items": {"type": S}},
         ),
         "local_model": (S, "Model name for the local tier (empty: the first model the server lists).", {}),
+        "thinking": (
+            B,
+            "Let a reasoning model think before answering (openai-compatible: chat_template_kwargs.enable_thinking). "
+            "Off by default: short validated answers do not need it, and thinking can use up llm.max_tokens.",
+            {},
+        ),
         "detect_timeout": (
             F,
             "Seconds to wait for a local server to answer GET /models; a down endpoint costs at most this.",

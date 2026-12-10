@@ -71,14 +71,17 @@ class Provider:
         base = (self.cfg.get("base_url") or "").rstrip("/") if p == "openai-compatible" else "https://api.openai.com/v1"
         if not self.cfg.get("model") and p == "openai":
             raise LLMError("[llm] model is required for provider openai")
-        body = json.dumps(
-            {
-                "model": self.cfg.get("model") or "local",
-                "temperature": 0.1,
-                "max_tokens": int(self.cfg.get("max_tokens", 1500)),
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            }
-        ).encode()
+        req_body: dict[str, Any] = {
+            "model": self.cfg.get("model") or "local",
+            "temperature": 0.1,
+            "max_tokens": int(self.cfg.get("max_tokens", 1500)),
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        }
+        if p == "openai-compatible":
+            # reasoning models (Qwen3 and the like on llama.cpp / vLLM) otherwise spend max_tokens thinking and return an
+            # empty answer; servers without chat templates ignore the field
+            req_body["chat_template_kwargs"] = {"enable_thinking": bool(self.cfg.get("thinking", False))}
+        body = json.dumps(req_body).encode()
         headers = {"content-type": "application/json"}
         key = self._key()
         if key:
@@ -87,9 +90,17 @@ class Provider:
         opener = _DIRECT if is_loopback(base) else urllib.request.build_opener()
         try:
             with opener.open(req, timeout=int(self.cfg.get("timeout", 300))) as r:
-                return json.loads(r.read())["choices"][0]["message"]["content"]
+                choice = json.loads(r.read())["choices"][0]
         except Exception as e:  # noqa: BLE001
             raise LLMError(f"{p} request to {base} failed: {e}") from e
+        msg = choice.get("message") or {}
+        content = msg.get("content") or ""
+        if not content.strip() and msg.get("reasoning_content"):
+            raise LLMError(
+                f"{p} model at {base} answered with reasoning only (finish_reason {choice.get('finish_reason')}): "
+                "set llm.thinking = false or raise llm.max_tokens"
+            )
+        return content
 
     def _anthropic(self, system: str, user: str) -> str:
         try:

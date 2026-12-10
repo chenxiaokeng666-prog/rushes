@@ -57,7 +57,7 @@ def _sentence_score(text: str, keywords: set[str], ends_topic: bool) -> tuple[fl
     nums = _NUMBER_WORDS.findall(text)
     if nums:
         parts["number"] = 0.35 + 0.05 * min(len(nums) - 1, 2)
-        cues += [f"number: {n}" for n in nums[:3]]
+        cues += [f"number: {n}" for n in dict.fromkeys(n.lower() for n in nums)][:3]
     turns = _has(text, _TURN)
     if turns:
         lead = text.strip().lower().startswith(tuple(turns))

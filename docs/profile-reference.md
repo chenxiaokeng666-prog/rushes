@@ -417,6 +417,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `detect` | boolean |  | Look for a local OpenAI-compatible server on loopback (one GET /models per candidate, cached per run). false: never probe. RUSHES_LLM_DETECT=0 turns it off for a process. |
 | `local_urls` | array |  | Loopback base URLs to try after llm.base_url (llama.cpp 8080, Ollama 11434, LM Studio 1234); other hosts are never probed. |
 | `local_model` | string |  | Model name for the local tier (empty: the first model the server lists). |
+| `thinking` | boolean |  | Let a reasoning model think before answering (openai-compatible: chat_template_kwargs.enable_thinking). Off by default: short validated answers do not need it, and thinking can use up llm.max_tokens. |
 | `detect_timeout` | number | 0.05..10 | Seconds to wait for a local server to answer GET /models; a down endpoint costs at most this. |
 | `api_key_env` | string |  | Environment variable holding the API key (never put keys in profiles). |
 | `timeout` | integer | 1.. | Request timeout in seconds. |
