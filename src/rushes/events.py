@@ -13,6 +13,8 @@ line; it never fails the run. Outside a run every call is a no-op, so stages can
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import json
 import os
@@ -21,7 +23,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, TextIO
+from typing import Any, Callable, Iterable, Iterator, TextIO
 
 import jsonschema
 
@@ -37,6 +39,7 @@ LIVE_DIR = "live"  # work/live/<stage>.jpg: the latest live frame of each stage
 LIVE_WIDTH = 480
 LIVE_QUALITY = 70
 FRAME_EVERY_S = 1.5  # at most one live frame per stage in this many seconds
+PIECE_EVERY_S = 0.75  # inside a long piece: at most one progress event (or worker frame count) in this many seconds
 _IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 _VIDEO = {".mp4", ".mkv", ".mov", ".webm"}
 
@@ -323,6 +326,34 @@ class Events:
             self._devices.add((self._stage, engine, backend))
             self.emit("device", self._stage, backend=backend, engine=engine)
 
+    @contextlib.contextmanager
+    def piece(
+        self,
+        *,
+        piece: int | None,
+        pieces: int | None,
+        before: int,
+        frames: int,
+        total: int,
+        span: tuple[float, float] = (0.0, 1.0),
+        t_out0: float | None = None,
+        fps: float | None = None,
+        kind: str = "frame",
+        source: Path | None = None,
+        src_t0: float = 0.0,
+    ) -> Iterator[None]:
+        """Open a piece for `tick`: code inside it (an engine's frame loop, an ffmpeg call of render) reports frames
+        done in the piece with ``tick(n, image=...)``, and the stage gets ``progress`` (fraction and frames, no
+        ``piece``: that field means a piece just finished) at most every ``PIECE_EVERY_S`` and a live ``frame`` at
+        most every ``FRAME_EVERY_S``. ``before`` frames of ``total`` were done before the piece; the stage's fraction
+        runs over ``span``. Without an image a tick's frame comes from ``source`` at ``src_t0 + n / fps`` (a remote
+        engine's piece), else none. Never changes what the stage computes: reporting only."""
+        tok = _PIECE.set(_Piece(self, piece, pieces, before, frames, total, span, t_out0, fps, kind, source, src_t0))
+        try:
+            yield
+        finally:
+            _PIECE.reset(tok)
+
     def frame(
         self,
         source: Any,
@@ -360,6 +391,89 @@ class Events:
         with self._lock:
             if self._stage == stage:
                 self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece)
+
+
+class _Piece:
+    """The open piece of `Events.piece`: turns frame counts into throttled progress and live frames."""
+
+    def __init__(self, ev, piece, pieces, before, frames, total, span, t_out0, fps, kind, source, src_t0):  # noqa: ANN001
+        self.ev, self.piece, self.pieces, self.before, self.frames, self.total = ev, piece, pieces, before, frames, total
+        self.span, self.t_out0, self.fps, self.kind, self.source, self.src_t0 = span, t_out0, fps, kind, source, src_t0
+        self.last = float("-inf")
+        self.last_n = 0
+
+    def tick(self, n: float, image: Any = None, alpha: Any = None) -> None:
+        n = min(int(n), self.frames)
+        now = _clock()
+        if n <= self.last_n or now - self.last < PIECE_EVERY_S:
+            return
+        self.last, self.last_n = now, n
+        done = self.before + n
+        lo, hi = self.span
+        self.ev.progress(fraction=lo + (hi - lo) * done / max(1, self.total), frames=done)
+        t = n / self.fps if self.fps else None
+        t_out = None if self.t_out0 is None or t is None else round(self.t_out0 + t, 3)
+        if image is not None:
+            self.ev.frame(_Lazy(image), kind=self.kind if alpha is not None else "frame", t_out=t_out, piece=self.piece,
+                          alpha=_Lazy(alpha) if alpha is not None else None)  # fmt: skip
+        elif self.source is not None and t is not None:
+            self.ev.frame(self.source, t=self.src_t0 + t, t_out=t_out, piece=self.piece)
+
+
+class _Relay:
+    """`relay`: a worker's piece. Counts go back to the client as ``{"frames": n}`` lines (throttled), no images."""
+
+    def __init__(self, send: Callable[[dict], None]):
+        self.send, self.last, self.last_n = send, float("-inf"), 0
+
+    def tick(self, n: float, image: Any = None, alpha: Any = None) -> None:
+        n = int(n)
+        now = _clock()
+        if n <= self.last_n or now - self.last < PIECE_EVERY_S:
+            return
+        self.last, self.last_n = now, n
+        try:
+            self.send({"frames": n})
+        except Exception:  # noqa: BLE001 (reporting never fails the engine)
+            pass
+
+
+class _Lazy:
+    """An image (array, PIL image) or a zero-argument function making one: made only when a frame is written."""
+
+    def __init__(self, v: Any):
+        self.v = v
+
+    def get(self) -> Any:
+        return self.v() if callable(self.v) else self.v
+
+
+_PIECE: contextvars.ContextVar[_Piece | _Relay | None] = contextvars.ContextVar("rushes_piece", default=None)
+
+
+def tick(n: float, image: Any = None, alpha: Any = None) -> None:
+    """``n`` frames of the open piece are done (`Events.piece`, or `relay` on a worker); a no-op outside one, so engine
+    and stage loops call it unconditionally on every frame. ``image`` (an RGB array or PIL image, or a function making
+    one) is the frame just made; ``alpha`` (a 0-1 array, or a function) is laid over it as a matte. Both are made
+    only when a live frame is due."""
+    p = _PIECE.get()
+    if p is not None:
+        p.tick(n, image, alpha)
+
+
+@contextlib.contextmanager
+def relay(send: Callable[[dict], None]) -> Iterator[None]:
+    """On a remote worker: ticks inside go to ``send`` as ``{"frames": n}`` (the client turns them into progress)."""
+    tok = _PIECE.set(_Relay(send))
+    try:
+        yield
+    finally:
+        _PIECE.reset(tok)
+
+
+def piece_open() -> bool:
+    """Whether a tick would be reported (render's ffmpeg asks before adding -progress)."""
+    return _PIECE.get() is not None
 
 
 def check_sequence(events: list[dict]) -> list[str]:
@@ -440,19 +554,41 @@ def _grab(path: Path, t: float, gray: bool = False):  # noqa: ANN202
     return im
 
 
-def _live_image(source: Any, t: float, alpha: Path | None, alpha_t: float):  # noqa: ANN202
+def _live_image(source: Any, t: float, alpha: Any, alpha_t: float):  # noqa: ANN202
+    import numpy as np  # noqa: PLC0415
     from PIL import Image  # noqa: PLC0415
 
+    if isinstance(source, _Lazy):
+        source = source.get()
+    if isinstance(alpha, _Lazy):
+        alpha = alpha.get()
     if isinstance(source, (str, Path)):
         img = _grab(Path(source), t)
     elif isinstance(source, Image.Image):
         img = source.convert("RGB")
     else:
-        img = Image.fromarray(source).convert("RGB")
+        img = Image.fromarray(_as_u8(np.asarray(source))).convert("RGB")
     if img.width != LIVE_WIDTH:
         img = img.resize((LIVE_WIDTH, max(2, round(img.height * LIVE_WIDTH / img.width))))
     if alpha is not None:  # the subject as is, the background dimmed and tinted: what the matte keeps
-        a = _grab(Path(alpha), alpha_t, gray=True).resize(img.size)
+        if isinstance(alpha, (str, Path)):
+            a = _grab(Path(alpha), alpha_t, gray=True).resize(img.size)
+        else:
+            a = Image.fromarray(_as_u8(np.clip(np.asarray(alpha, np.float32), 0, 1) * 255.0)).convert("L").resize(img.size)
         back = Image.blend(img, Image.new("RGB", img.size, (0, 90, 110)), 0.55)
         img = Image.composite(img, back, a)
     return img
+
+
+def _as_u8(a):  # noqa: ANN001, ANN202
+    """An image array as 8-bit: floats as 0-1 (or 0-255 when larger), 16-bit as its top byte."""
+    import numpy as np  # noqa: PLC0415
+
+    if a.dtype == np.uint8:
+        return a
+    if a.dtype == np.uint16:
+        return (a >> 8).astype(np.uint8)
+    f = a.astype(np.float32)
+    if f.size and float(f.max()) <= 1.0 + 1e-6:
+        f = f * 255.0
+    return np.clip(f, 0, 255).astype(np.uint8)
