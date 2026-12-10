@@ -44,7 +44,7 @@ from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, _ord_key, assign_ids, can
 from .timeline import _EPS, Piece, from_dicts, output_fps
 from .util import jload
 
-KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves")
+KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound")
 PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home

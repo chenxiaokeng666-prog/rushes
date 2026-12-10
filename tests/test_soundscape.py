@@ -399,3 +399,36 @@ def test_bookends_music_under_intro_and_outro_only(pack):
     assert not np.any(bed[b0:b1])  # silence under the body
     short = ss.choose(list(cat.values()), ss.sections(45.0, _words(45), split=True, max_end=20.0), where="bookends")
     assert [p["chosen"] for p in short] == [None]
+
+
+def test_bookend_minimum_still_finds_both_bookends():
+    words = _words(150.0, gap_every=8, gap=0.8)
+    secs = ss.sections(150.0, words, split=True, max_end=8.0)
+    assert [s["name"] for s in secs] == ["intro", "body", "outro"]
+    assert secs[0]["t1"] <= 8.0 + 1e-6 and 150.0 - secs[2]["t0"] <= 8.0 + 1e-6
+
+
+def test_a_changed_library_file_is_refused_by_its_sha256(tmp_path):
+    y = (np.sin(np.arange(SR * 3) * 0.01) * 0.1).astype(np.float32)
+    f = tmp_path / "bed.wav"
+    sf.write(str(f), np.stack([y, y], 1), SR)
+    meta = {"licence": "CC0-1.0", "source": "made here", "kind": "music", "sha256": ss.Asset("x", f, "music", "library").sha256()}
+    ss.licence_file(f).write_text(json.dumps(meta))
+    assert ss.read_asset(f, "library").licensed
+    sf.write(str(f), np.stack([y, -y], 1), SR)  # the file changed after its licence was recorded
+    a = ss.read_asset(f, "library")
+    assert not a.licensed and "sha256" in a.problem
+
+
+def test_a_track_not_made_to_loop_gets_a_seam_crossfade():
+    n = round(7.3013 * SR)
+    y = np.sin(2 * np.pi * 220 * np.arange(n) / SR).astype(np.float32) * 0.5  # ends mid-cycle
+    y2 = np.stack([y, y], 1)
+    raw = np.abs(np.diff(ss._loop_to(y2, SR * 20)[:, 0])).max()
+    cyc = ss.seam_cycle(y2, SR)
+    assert len(cyc) == n - round(ss.LOOP_XFADE * SR)
+    lp = ss._loop_to(cyc, SR * 20)
+    jumps = np.abs(np.diff(lp[:, 0]))
+    slope = np.abs(np.diff(y)).max()
+    assert raw > 5 * slope  # the plain tile steps at the seam
+    assert jumps.max() <= slope * 1.5  # the crossfade does not (equal power on a correlated tone: at most +3 dB)

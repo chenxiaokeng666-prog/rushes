@@ -9,7 +9,7 @@ licence on record.
   `sound.music_sections = false`, get one section. Each section scores the licensed tracks on mood and tempo. The body
   is chosen first, and the intro and outro get a bonus for keeping the body's track, so the track changes only when
   another one clearly fits better. `none` is always a candidate.
-  - **Level.** The bed sits `sound.music_gap_db` (10 dB) under the voice's loudness between phrases, and
+  - **Level.** The bed sits `sound.music_gap_db` (12 dB) under the voice's loudness between phrases, and
     `sound.music_under_db` (20 dB, usual range 18-25) under it while the voice speaks.
   - **Duck.** The duck uses the voice chain's `audio.duck_attack` / `duck_release`. It holds through pauses shorter than
     `audio.duck_hold`, and starts four attack constants before each word, so the bed is fully down when the word
@@ -104,12 +104,24 @@ To change a choice, set a profile key: from the command line with `--set`, or fr
 key except `sound.library` is in the safe-set allowlist). Only `audio` and `sfx` read these keys, so a swap re-runs
 audio, sfx, render and what follows the master, never a picture stage.
 
+Feedback on the review pack works too: `reject` on a `sfx:` id adds it to `sound.sfx_mute`, on `music:` sets
+`sound.music = "none"`, on `ambience:` sets `sound.ambience = "none"` (docs/how-to/feedback.md). Feedback writes the
+take's `edits.json`, which every stage from `plan` on reads, so a feedback veto re-runs more than a `--set` does.
+
 ```sh
 rushes run <take> --profile talking-head --set sound.music=warm-keys        # one track for the whole video
 rushes run <take> --profile talking-head --set sound.music=none             # no music
 rushes run <take> --profile talking-head --set sound.sfx=off                # no SFX
 rushes run <take> --profile talking-head --set 'sound.sfx_mute=["sfx:0123456789"]'   # drop one sound
 ```
+
+## Loudness with beds
+
+The voice bus sits at the platform target; the beds are added to it, then one master gain and the true-peak limiter
+make the master. The beds lift the pauses over the loudness gate's relative threshold, which pulls the gated
+loudness down, so the gain solve would push the limiter hard to win it back. With beds on, the master gain is bounded
+at what the voice alone needs plus 1 dB (`capped_at_db` in audio.json's master stage when the bound holds): the
+master can end a few tenths of a LU under the target, never with the limiter pumping.
 
 ## Profiles
 
@@ -129,9 +141,9 @@ rushes run <take> --profile talking-head --set 'sound.sfx_mute=["sfx:0123456789"
 | `sound.music_mood` | `"auto"` | auto (upbeat intro, calm body, warm outro), calm, warm, upbeat, focus. |
 | `sound.music_sections` | `true` | Allow the intro and outro their own track. |
 | `sound.music_where` | `"all"` | `all` = music under the whole video; `bookends` = under the intro and outro only. |
-| `sound.bookend_max_s` | `20.0` | With bookends, the longest the intro and the outro may be (s). |
+| `sound.bookend_max_s` | `20.0` | With bookends, the longest the intro and the outro may be (s, 8-60). |
 | `sound.music_under_db` | `20.0` | Music under the voice while it speaks (dB). |
-| `sound.music_gap_db` | `10.0` | Music under the voice's loudness between phrases (dB). |
+| `sound.music_gap_db` | `12.0` | Music under the voice's loudness between phrases (dB). At least 10 keeps the gaps under the loudness gate's relative threshold; more than `music_under_db` is clamped to it, with a notice. |
 | `sound.beat_align` | `false` | Section changes on a beat of the incoming track. |
 | `sound.ambience` | `"none"` | auto, roomtone, pack, none. |
 | `sound.ambience_db` | `-48.0` | Ambience level, dBFS RMS per channel. |

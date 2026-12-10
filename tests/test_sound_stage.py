@@ -141,6 +141,50 @@ def test_measured_master_voice_to_music_while_speaking(ctx_factory, take):
     assert run_stage(ctx, load_stages()["audio"])
     m = measure(ctx.w("mix.wav"), words)
     assert m["I"] == pytest.approx(-14.0, abs=0.5)
+    rep = read_artifact(ctx.w("audio.json"), "audio")
+    master = rep["stages"]["master"]
+    assert master["limiter_share"] <= 0.05 and master["limiter_max_db"] <= 3.0, master
+
+
+def _phrased_voice(dur=150.0, seed=1):
+    """The reviewer's probe voice: phrases of 2-5 s (syllables at 4 Hz, harmonic + noise, 300-3500 Hz) between
+    0.4-1.8 s pauses, over a -62 dBFS room."""
+    from scipy import signal
+
+    rng = np.random.default_rng(seed)
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    words, tt = [], 0.6
+    while tt < dur - 1.5:
+        w0, ph = tt, rng.uniform(2.0, 5.0)
+        while tt < min(w0 + ph, dur - 1.0):
+            wl = rng.uniform(0.18, 0.45)
+            words.append((round(tt, 3), round(tt + wl, 3)))
+            tt += wl + rng.uniform(0.03, 0.12)
+        tt += rng.uniform(0.4, 1.8)
+    f0 = 120 + 15 * np.sin(2 * np.pi * 0.3 * t)
+    phase = 2 * np.pi * np.cumsum(f0) / SR
+    src = sum(np.sin(k * phase) / k for k in range(1, 25)) + 0.3 * rng.standard_normal(n)
+    src = signal.sosfilt(signal.butter(2, [300, 3500], "bandpass", fs=SR, output="sos"), src)
+    env = np.zeros(n)
+    for a, b in words:
+        i, j = int(a * SR), int(b * SR)
+        env[i:j] = np.sin(np.pi * np.arange(j - i) / (j - i)) ** 0.7
+    return (src * env * 0.3 + rng.standard_normal(n) * 10 ** (-62 / 20)).astype(np.float32), words
+
+
+def test_long_take_with_pauses_keeps_the_limiter_idle(ctx_factory):
+    """150 s with real pauses, music and ambience at the talking-head defaults: the beds lift the pauses over the
+    loudness gate, and the master gain must not chase that with the limiter (reviewer probe: share 0.78 before)."""
+    x, words = _phrased_voice()
+    ctx = _ctx(ctx_factory, x, words)
+    assert run_stage(ctx, load_stages()["audio"])
+    rep = read_artifact(ctx.w("audio.json"), "audio")
+    master = rep["stages"]["master"]
+    assert master["limiter_share"] <= 0.05 and master["limiter_max_db"] <= 3.0, master
+    assert rep["gates"].get("limiter", True), rep["gates"]
+    assert abs(rep["out"]["I"] + 14.0) <= 0.5 and rep["out"]["TP"] <= -1.0
+    assert rep["sound"]["decisions"][0]["chosen"]  # music is on
 
 
 # ------------------------------------------------------------------------------------------------ sfx stage, render, qa
@@ -358,3 +402,32 @@ def test_render_key_ignores_sfx_record_and_code_when_sfx_is_off(ctx_factory):
     assert ctx.w("sfx.json").exists() and ctx.w("sfx.json") not in _inputs(ctx)
     mods = set(fingerprint_modules("rushes.stages.sfx"))
     assert not {m for m in mods if m.startswith(("rushes.review_pack", "rushes.trims", "rushes.stages.cut"))}, mods
+
+
+def test_feedback_rejects_sound_choices_through_sound_keys():
+    from rushes import feedback as fb
+
+    def e(kind, i, choice):
+        return {"id": f"{kind}:{i:010x}", "rev": "0" * 8, "key": [kind, i], "kind": kind, "choice": choice}
+
+    pack = {
+        "sound": [e("music", 1, "calm-pad"), e("ambience", 2, "roomtone"), e("sfx", 3, "whoosh-soft"), e("sfx", 4, "pop-soft")]
+    }
+    doc = {"schema": "rushes.feedback/1", "decisions": [{"id": x["id"], "action": "reject"} for x in pack["sound"]]}
+    r = fb.apply(pack, doc, {"schema": "rushes.edits/2"})
+    prof = r["edits"]["profile"]
+    assert prof["sound.music"] == "none" and prof["sound.ambience"] == "none"
+    assert prof["sound.sfx_mute"] == ["sfx:0000000003", "sfx:0000000004"]
+    again = fb.apply(pack, doc, r["edits"])  # set operations: applying twice changes nothing
+    assert again["edits"]["profile"] == prof
+    bad = fb.check_entry({"id": "sfx:0000000003", "action": "change", "params": {}}, fb._index(pack))
+    assert bad
+
+
+def test_gap_over_under_is_clamped_with_a_notice(ctx_factory, take):
+    x, words = take
+    ctx = _ctx(ctx_factory, x, words, **{"sound.music_under_db": 12.0, "sound.music_gap_db": 16.0})
+    load_stages()["audio"].fn(ctx)
+    snd = read_artifact(ctx.w("audio.json"), "audio")["sound"]
+    assert any("clamped" in n for n in snd["notices"])
+    assert snd["levels"]["music"]["gap_db"] == 12.0 and snd["levels"]["music"]["duck_db"] == 0.0

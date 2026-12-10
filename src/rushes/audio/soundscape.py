@@ -234,10 +234,11 @@ def sections(
     ch = [c for c in sorted(chapters or []) if 5.0 <= c <= 30.0]
     t_in = ch[0] if ch else 12.0
     cap = float(max_end) if max_end else 35.0
-    g_in = _gap_near(gaps, min(t_in, cap), 4.0, min(35.0, cap))
+    edge = min(4.0, cap / 4) if max_end else 4.0  # a short bookend cap still leaves a window to end the intro in
+    g_in = _gap_near(gaps, min(t_in, cap), edge, min(35.0, cap))
     t_out = max(runtime - 15.0, runtime - cap)
     lo_out = max(runtime - 30.0, runtime - cap, (g_in[1] if g_in else 0.0) + 20.0)
-    g_out = _gap_near(gaps, t_out, lo_out, runtime - 6.0)
+    g_out = _gap_near(gaps, t_out, lo_out, runtime - (min(6.0, cap / 4) if max_end else 6.0))
     out: list[dict] = []
     t = 0.0
     if g_in:
