@@ -345,6 +345,8 @@ def camoverlay(ctx: Ctx) -> None:
     morph = [x for x in beats if x.get("transition") == "camoverlay"]
     starts, ends = {f0 for f0, _ in faces}, {f1 for _, f1 in faces}
     ovs = []
+    requested_pops = _overlay_pops(ctx)
+    applied_pops: list[dict] = []
     cards_end: dict[int, dict] = {}  # output frame -> the card that ends there (the morph in starts from it)
     cards_start: dict[int, dict] = {}  # ... that starts there (the morph out ends in it)
     n = 0
@@ -371,6 +373,7 @@ def camoverlay(ctx: Ctx) -> None:
             exit_ = (sp["exit"] if z == F1 else True) and not (morph and z in starts)
             run = {"style": s, "size": [W, H], "fps": fps, "box": [bx, by, bw, bh], "overlay": [x - bx, y - by, w, h]}
             run |= {"crop": list(geo[s]["crop"]), "sources": sources, "enter": enter, "exit": exit_}
+            run["pops"] = [{**p, "f": int(p["f"]) - a} for p in requested_pops if a <= int(p["f"]) < z]
             oid = f"cam-{n:04d}"
             n += 1
             dst = out_dir / f"{oid}.mov"
@@ -402,6 +405,7 @@ def camoverlay(ctx: Ctx) -> None:
             ks = [k for k in sp["pieces"] if placed[k][0].f0 < z and a < placed[k][0].f1]
             ovs.append({"id": oid, "out0": out0, "out1": out1, "corner": shown_corner, "reason": why, "style": s, "pieces": ks})
             ovs[-1] |= {"frames": z - a, "clip": str(dst), "box_px": [bx, by, bw, bh], "overlay_px": run["overlay"]}
+            applied_pops += [{**p, "overlay": oid} for p in requested_pops if a <= int(p["f"]) < z]
             geo_card = {"style": s, "crop": list(geo[s]["crop"]), "rect": [x, y, w, h], "shadow": bool(cfg.get("shadow", True))}
             cards_end[z], cards_start[a] = geo_card, geo_card
             log(f"camoverlay: {oid} {out0:.2f}-{out1:.2f} s {s} {side} ({z - a} frames)")
@@ -419,6 +423,7 @@ def camoverlay(ctx: Ctx) -> None:
         )
         log(f"camoverlay: WARNING {doc['warning']}")
     doc |= {"framing": {s: list(g["crop"]) for s, g in geo.items()}, "pieces": recs, "groups": all_groups, "overlays": ovs}
+    doc["pops"] = sorted(applied_pops, key=lambda p: p["f"])
     if beats:
         doc["face_beats"] = [[f0, f1] for f0, f1 in faces]
         doc["morphs"] = morphs
@@ -526,6 +531,19 @@ def _card_cuts(ctx: Ctx) -> dict[str, set[int]]:
             if c.get("card") and c.get("exempt") is None:
                 out.setdefault(str(c["card"]), set()).add(int(c["f"]))
     return out
+
+
+def _overlay_pops(ctx: Ctx) -> list[dict]:
+    """Covered screen cuts where moves asked the visible camera card for its brief emphasis pulse."""
+    f = ctx.w("moves.json")
+    if not f.exists():
+        return []
+    out = []
+    for cut in read_artifact(f, "moves").get("cuts") or []:
+        pop = cut.get("overlay_pop")
+        if pop:
+            out.append({"f": int(cut["f"]), "scale": float(pop["scale"]), "duration_s": float(pop["duration_s"])})
+    return sorted(out, key=lambda p: p["f"])
 
 
 def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict]) -> None:

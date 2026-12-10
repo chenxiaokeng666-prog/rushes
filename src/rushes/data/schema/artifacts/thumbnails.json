@@ -25,7 +25,22 @@
               "number",
               "null"
             ],
-            "description": "Rush time of the real frame; null for a text layout on a plain surface (no usable frame)."
+            "description": "Rush time of the real presenter frame; null for a text layout on a plain surface (no usable frame)."
+          },
+          "context_t": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Main-rush time of the background context frame; null when no usable frame exists."
+          },
+          "subject_role": {
+            "enum": [
+              "main",
+              "cam",
+              null
+            ],
+            "description": "Rush role that supplied the presenter cut-out; null for a text layout."
           },
           "pass": {
             "type": "boolean"

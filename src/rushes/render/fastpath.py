@@ -9,6 +9,7 @@ CPU fallback. The master has exactly ``sum(f1 - f0) = round(runtime * fps)`` fra
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 from ..hardware import ENCODERS, EncoderChoice, delivery_encoder
@@ -35,7 +36,7 @@ def cut_chain(
     out: str,
     prefix: str,
     colour: Colour | None = None,
-    dissolves: frozenset[int] = frozenset(),
+    dissolves: Mapping[int, int] | frozenset[int] = frozenset(),
 ) -> str:
     """``[inp]`` -> the runs back to back -> ``[out]`` with PTS N / rate (one decode, split per piece)."""
     r = fps_rational(fps)
@@ -65,7 +66,7 @@ def video_graph(
     main_offset: float = 0.0,
     colour: Colour | None = None,
     moves: list[Seg] | None = None,
-    dissolves: frozenset[int] = frozenset(),
+    dissolves: Mapping[int, int] | frozenset[int] = frozenset(),
     fades: list[str] | None = None,
     start_pad_frames: int = 0,
 ) -> str:

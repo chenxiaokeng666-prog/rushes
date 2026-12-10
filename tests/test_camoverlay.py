@@ -280,6 +280,14 @@ def test_visibility_pops_in_and_out_over_morph_s(t, expect):
     assert C.visibility(0.1, 0.3, True, True, 0.35) <= 1.0  # short spans: the pops shrink to a third each
 
 
+def test_cut_coverage_pop_is_centred_and_uses_the_recorded_scale_and_duration():
+    pop = {"f": 100, "scale": 1.06, "duration_s": 0.3}
+    assert C.cut_pop_scale(100, [pop], 30.0) == pytest.approx(1.06)
+    assert 1.0 < C.cut_pop_scale(98, [pop], 30.0) < 1.06
+    assert C.cut_pop_scale(95, [pop], 30.0) == 1.0
+    assert C.cut_pop_scale(50, [100], 30.0) == 1.0  # old integer records retain the same defaults
+
+
 def test_corner_geometry():
     w, h = C.corner_size("rounded", (0, 0, 1600, 900), 0.22, 1920, 1080)
     assert (w, h) == (422, 238) and w % 2 == 0 and h % 2 == 0

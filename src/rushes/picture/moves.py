@@ -17,12 +17,14 @@ peak: ``rushes.picture.prosody``) reaches the style's ``min_salience``:
   evidence only lossless moves (scale up to the headroom), so an equal-size screen gets none.
 
 A jump cut no move changes the framing across gets a **cut cover** (the quiet category, ``COVER_KINDS``, id prefix
-``cover:``; never animated, no SFX, outside ``max_per_min`` and ``min_gap_s``) where the face visibly jumps: a static
-reframe (alternating wide and ``Style.cover``) or, for a small jump or no room, a short dissolve. A jump the face does
-not make (under ``SEE_PX``) stays as it is, with the reason in ``cuts``. qa's ``moves_jump_cuts`` only checks cuts with
-no exemption and no dissolve. Each move's ``reason`` quotes the moment
+``cover:``; never animated, no SFX, outside ``max_per_min`` and ``min_gap_s``). A visible face jump gets a static
+reframe (alternating wide and ``Style.cover``) or, for a small jump or no room, a short dissolve. Screen-main cuts
+alternate a subtle screen reframe and, when visible, pulse the camera overlay; without safe scale headroom they
+crossfade. A jump the face does not make (under ``SEE_PX``) stays as it is, with the reason in ``cuts``. qa's
+``moves_jump_cuts`` only checks cuts with no exemption and no dissolve. Each move's ``reason`` quotes the moment
 ("punch-in on a key point: 'The key thing to take away...'", "push-in before the number '1.5 degrees'") and carries a
-``moment`` record. Without salience (or a face engine) nothing is placed.
+``moment`` record. Without salience no decorative move is placed; screen-main cut coverage does not need a face
+engine.
 
 The subject is the piece's median face box (analyze track, main rush, Take time); the crop puts the eye line on the
 upper third of the crop, clamped inside the picture. Moves are accepted best first (highest moment score) while every
@@ -48,6 +50,8 @@ COVER_KINDS = ("cut-cover", "dissolve")  # the quiet category: never animated, n
 SEE_PX = 6.0  # a face that moves less than this across a cut (px at 1080p) makes an invisible jump: left as it is
 STATIC_PX = 30.0  # from this much a jump gets a static reframe; between SEE_PX and this, a short dissolve
 DISSOLVE_FRAMES = 2  # the two frames around the cut are mixed (a morph cut): no frame is added or lost
+CAM_POP_SCALE = 1.06  # the presenter's corner card briefly grows this much at a covered screen cut
+CAM_POP_S = 0.30  # full 1.00 -> CAM_POP_SCALE -> 1.00 pulse, centred on the cut
 EDGE_S = 1.0  # the face is compared over this long before and after the cut
 OPEN_S = 2.5  # a cut-in lands on a salient sentence that starts within this many seconds of the piece start
 PUSH_LEAD_S = 1.0  # a push-in starts at least this long before the salient sentence it builds toward
@@ -199,9 +203,10 @@ def plan(
     style = str(cfg.get("style", "subtle"))
     frames = int(pieces[-1]["f1"]) if pieces else 0
     out = Plan(style, dict(cfg), fps, frames)
-    if style == "off" or not pieces:
+    if not pieces or (style == "off" and not (cfg.get("cover_screen_cuts", True) and cfg.get("screen_main"))):
         return out
-    S = STYLES[style]
+    # ``off`` disables decorative moves. Screen cut coverage has its own switch and uses the quiet subtle framing.
+    S = STYLES["subtle"] if style == "off" else STYLES[style]
     per_min = float(cfg.get("max_per_min") or 0) or S.max_per_min
     max_up = float(cfg.get("max_upscale") or 0) or S.max_upscale
     gap_s = S.min_gap_s if cfg.get("min_gap_s") is None else float(cfg["min_gap_s"])
@@ -213,15 +218,20 @@ def plan(
     out.cfg["headroom"] = head
     # floored to the artifact's 6 decimals: a stored (rounded) scale never lands above the cap
     cap = math.floor(head * max_up * 1e6) / 1e6 if cfg.get("over_headroom", "cap") == "cap" else math.inf
-    if faces is None:
+    if faces is None and not (cfg.get("cover_screen_cuts", True) and cfg.get("screen_main")):
         out.warnings.append("no face track (no face engine): no subject is known, so no moves were placed")
         out.cuts = [
             {"f": int(p["f0"]), "out": _round(p["out0"]), "exempt": "no face track (no face engine)"} for p in pieces[1:]
         ]  # every cut keeps a recorded reason
         return out
+    if faces is None:
+        out.warnings.append(
+            "no face track (no face engine): decorative subject moves were skipped; screen cuts are still covered"
+        )
+        faces = []
     if salience is None:
         out.warnings.append("no salience (work/salience.json): moves follow what is said, so none were placed")
-    sal = {int(x["id"]): x for x in salience or []}
+    sal = {int(x["id"]): x for x in salience or []} if style != "off" else {}
     pro = {int(k): v for k, v in (prosody or {}).items()}
 
     def capped(s: float) -> float:
@@ -473,30 +483,49 @@ def plan(
         i, prev, f = info[k], info[k - 1], int(pieces[k]["f0"])
         step = abs(sc[f] - sc[f - 1]) if sc and 0 < f < len(sc) else 0.0
         why = None
-        if i["chapter"]:
+        screen_cut = i["kind"] == "screen" and prev["kind"] == "screen"
+        hidden = hidden_cut(opaque, f)
+        if i["chapter"] and not screen_cut:
             why = "chapter start"
-        elif i["kind"] != "face" or prev["kind"] != "face":
-            why = "no face"
         elif k in vetoed_punch:
             why = "vetoed in review"
         elif k - 1 in vetoed_punch:
             why = "after a vetoed punch-in"
         elif k in vetoed_dissolve:
             why = "vetoed in review"
-        elif (hid := hidden_cut(opaque, f)) is not None and f not in starts:  # never seen; a kept punch-in covers its own
+        elif hidden is not None and f not in starts:  # never seen; a kept punch-in covers its own
             owner = (
-                "a source card" if hid.startswith("card:") else "a face beat" if hid.startswith("layout:") else "a B-roll span"
+                "a source card"
+                if hidden.startswith("card:")
+                else "a face beat"
+                if hidden.startswith("layout:")
+                else "a B-roll span"
             )
-            why = f"hidden under {owner} ({hid})"
+            why = f"hidden under {owner} ({hidden})"
         elif f in dis_at:
             pass  # a dissolve covers it
+        elif screen_cut and not cfg.get("cover_screen_cuts", True):
+            why = "screen cut coverage disabled"
+        elif screen_cut:
+            why = seen.get(k, NO_COVER) if step < MIN_STEP - 1e-9 else None
+        elif i["kind"] != "face" or prev["kind"] != "face":
+            why = "no face"
         elif step < MIN_STEP - 1e-9:
             why = seen.get(k, NO_COVER)
-        cut = {"f": f, "out": _round(pieces[k]["out0"]), "exempt": why}
+        cut = {"f": f, "out": _round(pieces[k]["out0"]), "exempt": why, **({"screen": True} if screen_cut else {})}
         if i["kind"] == "face" and prev["kind"] == "face":
             cut["jump_px"] = round(_face_jump(prev["edge1"], i["edge0"]), 1)
         if f in dis_at and why is None:
             cut["cover"] = "dissolve"
+            cut["coverage"] = "crossfade" if screen_cut else "dissolve"
+        elif screen_cut and why is None:
+            if f in {int(x) for x in cfg.get("cam_cuts") or []}:
+                cut["coverage"] = "cam-overlay-pop+screen-zoom"
+                cut["overlay_pop"] = {"scale": CAM_POP_SCALE, "duration_s": CAM_POP_S}
+            else:
+                cut["coverage"] = "screen-zoom"
+        elif why is None:
+            cut["coverage"] = "framing-change"
         card = next((str(c[2]) for c in cfg.get("cards") or [] if int(c[0]) < f < int(c[1])), None)
         if card and why is None:
             cut["card"] = card  # the presenter card shows the A-roll here, without the camera moves: camoverlay dissolves it
@@ -509,6 +538,8 @@ def plan(
             ["what is said at the cut (salience)", "how it is said (pause, loudness, pitch)", "minimum gap and per-minute cap",
              "differs from the previous punch-in", "within the headroom cap"]
             if m["kind"] == "punch-in"
+            else ["screen cut coverage", "alternates wide and a subtle screen reframe", "headroom cap", "camera overlay visibility"]
+            if m["kind"] == "cut-cover" and m.get("cover") == "screen-zoom"
             else ["the face jumps across the cut", "room for a static reframe (neighbouring framing)", "headroom cap", "B-roll opaque part"]
             if m["kind"] == "cut-cover"
             else ["what is said (salience)", "how it is said (pause, loudness, pitch)", "per-minute cap and minimum gap",
@@ -625,6 +656,64 @@ def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head):  # noqa: 
     seen: dict[int, str] = {}
     for k in range(1, n):
         i, prev = info[k], info[k - 1]
+        screen_cut = i["kind"] == "screen" and prev["kind"] == "screen"
+        if screen_cut:
+            cfg = out.cfg
+            if not cfg.get("cover_screen_cuts", True):
+                continue
+            if abs(start[k] - end[k - 1]) >= MIN_STEP - 1e-9:
+                continue
+            p = pieces[k]
+            screen_cov = min(S.kb, cap)
+            room = screen_cov >= 1.0 + MIN_STEP - 1e-9 and k not in fixed
+            if room:
+                centre = tuple((cfg.get("screen_centres") or {}).get(k, (0.5, 0.5)))
+                why = f"screen reframe {screen_cov:.2f}x: alternates the framing across the edit cut"
+                if int(p["f0"]) in {int(x) for x in cfg.get("cam_cuts") or []}:
+                    why += f"; camera overlay pops to {CAM_POP_SCALE:.2f}x for {CAM_POP_S:.2f} s"
+                m = _move(
+                    "cut-cover",
+                    k,
+                    p,
+                    int(p["f0"]),
+                    int(p["f1"]),
+                    screen_cov,
+                    screen_cov,
+                    centre,
+                    centre,
+                    "hold",
+                    why,
+                    1.0,
+                    head,
+                )
+                m["cover"] = "screen-zoom"
+                covers.append(m)
+                fixed.add(k)
+                start[k] = end[k] = screen_cov
+                continue
+            want = max(DISSOLVE_FRAMES, round(float(cfg.get("transition_s") or 0.0) * fps))
+            side = max(1, min(want // 2, int(p["f1"]) - int(p["f0"]), int(pieces[k - 1]["f1"]) - int(pieces[k - 1]["f0"])))
+            if side < 1:
+                seen[k] = NO_COVER
+                continue
+            f, o = int(p["f0"]), float(p["out0"])
+            total_frames = side * 2
+            dissolves.append(
+                {
+                    "kind": "dissolve",
+                    "piece": k,
+                    "f": f,
+                    "f0": f - side,
+                    "f1": f + side,
+                    "frames": total_frames,
+                    "out0": _round(o - side / fps),
+                    "out1": _round(o + side / fps),
+                    "reason": f"{total_frames}-frame crossfade: no safe screen zoom fits within moves.max_upscale",
+                    "score": 1.0,
+                    "screen": True,
+                }
+            )
+            continue
         if i["chapter"] or i["kind"] != "face" or prev["kind"] != "face":
             continue
         if abs(start[k] - end[k - 1]) >= MIN_STEP - 1e-9:

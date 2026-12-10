@@ -139,6 +139,48 @@ def test_a_dissolve_mixes_the_two_frames_around_the_cut_and_loses_no_frame():
 
 
 @ffmpeg_only
+def test_a_screen_crossfade_uses_the_recorded_frames_on_each_side():
+    """The layout-transition fallback is a real multi-frame crossfade, still with no duration change."""
+    import subprocess
+
+    from rushes.render.compose import apply_dissolves
+
+    g = [
+        "color=c=red:s=32x32:r=30:d=1[ra]",
+        "color=c=blue:s=32x32:r=30:d=1[rb]",
+        "[ra]setpts=PTS-STARTPTS,trim=end_frame=10[A]",
+        "[rb]trim=end_frame=8[B]",
+    ]
+    labels = apply_dissolves(g, ["[A]", "[B]"], [10, 8], 0, {10: 3}, "t")
+    g.append("".join(labels) + "concat=n=2:v=1:a=0,setpts=N/30/TB,format=rgb24[o]")
+    r = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-filter_complex",
+            ";".join(g),
+            "-map",
+            "[o]",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    px = 32 * 32 * 3
+    first = [tuple(r.stdout[f * px : f * px + 3]) for f in range(18)]
+    assert len(r.stdout) == 18 * px
+    assert first[6][0] > 240 and first[13][2] > 240
+    assert first[7][0] > first[9][0] > first[10][0] > first[12][0]
+    assert first[7][2] < first[9][2] < first[10][2] < first[12][2]
+
+
+@ffmpeg_only
 def test_the_window_path_dissolves_the_join_of_two_runs_and_keeps_the_frame_count(tmp_path):
     from rushes.hardware import mezzanine_encoder
     from rushes.render.compose import Source, WindowSources, compose_window

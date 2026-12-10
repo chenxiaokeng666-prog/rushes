@@ -177,9 +177,10 @@
           },
           "cover": {
             "enum": [
-              "static"
+              "static",
+              "screen-zoom"
             ],
-            "description": "A cut cover (kind cut-cover): a static reframe of the piece after a jump cut where the face visibly jumps; never animated, outside max_per_min and min_gap_s."
+            "description": "A cut cover (kind cut-cover): a static reframe after a visible jump or a subtle screen zoom; never animated, outside max_per_min and min_gap_s."
           },
           "jump_px": {
             "type": "number",
@@ -217,6 +218,39 @@
               "dissolve"
             ],
             "description": "The cut is covered by a short dissolve (render mixes the frames around it) instead of a framing change."
+          },
+          "screen": {
+            "type": "boolean",
+            "description": "Both pieces around this cut are screen segments."
+          },
+          "coverage": {
+            "enum": [
+              "framing-change",
+              "dissolve",
+              "screen-zoom",
+              "cam-overlay-pop+screen-zoom",
+              "crossfade"
+            ],
+            "description": "The visible treatment that prevents this cut from being bare."
+          },
+          "overlay_pop": {
+            "type": "object",
+            "required": [
+              "scale",
+              "duration_s"
+            ],
+            "properties": {
+              "scale": {
+                "type": "number",
+                "exclusiveMinimum": 1
+              },
+              "duration_s": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "additionalProperties": false,
+            "description": "Camera-overlay scale pulse centred on this covered screen cut."
           },
           "jump_px": {
             "type": "number",

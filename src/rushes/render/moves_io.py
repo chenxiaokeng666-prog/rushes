@@ -25,13 +25,12 @@ def load_segments(ctx: Any) -> list[Seg]:
     return move_segments(read_artifact(f, "moves").get("moves") or [])
 
 
-def load_dissolves(ctx: Any) -> frozenset[int]:
-    """The output frames that start a piece the previous one dissolves into (cut covers, work/moves.json
-    ``dissolves``); empty without the file or a dissolve."""
+def load_dissolves(ctx: Any) -> dict[int, int]:
+    """Output cut frame -> frames mixed on each side (cut covers from work/moves.json)."""
     f = ctx.w(FILE)
     if not f.exists():
-        return frozenset()
-    return frozenset(int(d["f"]) for d in read_artifact(f, "moves").get("dissolves") or [])
+        return {}
+    return {int(d["f"]): max(1, int(d.get("frames", 2)) // 2) for d in read_artifact(f, "moves").get("dissolves") or []}
 
 
 def moves_input(ctx: Any) -> list[Path]:

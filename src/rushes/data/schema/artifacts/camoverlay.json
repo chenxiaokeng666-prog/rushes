@@ -223,6 +223,37 @@
         }
       }
     },
+    "pops": {
+      "type": "array",
+      "description": "Brief camera-card emphasis pulses used with a screen zoom to cover screen-main cuts.",
+      "items": {
+        "type": "object",
+        "required": [
+          "f",
+          "overlay",
+          "scale",
+          "duration_s"
+        ],
+        "properties": {
+          "f": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "overlay": {
+            "type": "string"
+          },
+          "scale": {
+            "type": "number",
+            "exclusiveMinimum": 1
+          },
+          "duration_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    },
     "warning": {
       "type": "string",
       "description": "Set when fewer than half the pieces show the camera (qa reports it as a notice)."
