@@ -338,6 +338,23 @@ def test_property_alignment_keeps_order(take):
             assert w["gap_t0"] <= w["t0"] + 1e-9 and w["t1"] <= w["gap_t1"] + 1e-9
 
 
+def test_unheard_interval_does_not_reorder_aligned_words():
+    """Minimal stored Hypothesis example: restoring an unheard word after placement put it before the preceding
+    aligned word. Its recogniser interval stays fixed, while the conflicting word gives up its alignment."""
+    truth = [("one", 5.8), ("one", 6.1), ("three", 7.3), ("one", 7.6)]
+    asr = [
+        {"w": "one", "t0": 6.1, "t1": 6.6},
+        {"w": "three", "t0": 6.3, "t1": 6.8},
+        {"w": "one", "t0": 6.5, "t1": 7.0},
+        {"w": "one", "t0": 7.6, "t1": 8.1},
+    ]
+    out, _n = align.align_words(np.zeros(16000 * 11, dtype=np.float32), asr, fake_emitter(truth, 550))
+
+    assert out[2].get("unheard") and (out[2]["t0"], out[2]["t1"]) == (6.5, 7.0)
+    assert out[1]["aligned"] is False
+    assert all(x["t1"] <= y["t0"] for x, y in zip(out, out[1:]))
+
+
 def test_overlap_word_that_fails_again_is_placed_not_kept():
     """Fuzz trial 98 of the round-2 review: the previous chunk's last word kept its old placement after failing its
     re-alignment, while the new chunk's first word was placed inside it; the words between collapsed to zero."""
