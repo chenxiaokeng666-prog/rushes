@@ -154,3 +154,47 @@ def test_effective_precision_changes_engine_fingerprint(ctx_factory, monkeypatch
     fp32 = BoundEngine(mb.birefnet, ("cuda",))
     assert fp32.params(fp32_ctx)["precision"] == "fp32"
     assert auto.fingerprint(ctx=auto_ctx, req=SimpleNamespace()) != fp32.fingerprint(ctx=fp32_ctx, req=SimpleNamespace())
+
+
+class _EdgeSession:
+    """Logits equal to the reference except a few pixels, as half precision moves a matte's steepest edge pixels."""
+
+    def __init__(self, edge: float):
+        self.edge = edge
+        self.calls = 0
+
+    def run(self, outputs, feeds):  # noqa: ANN001
+        self.calls += 1
+        x = next(iter(feeds.values()))
+        y = np.zeros((len(x), 1, 64, 64), np.float32)
+        y[:, 0, 0, :3] = self.edge
+        return [y]
+
+
+def test_runtime_numerics_guard_keeps_fp16_when_only_a_few_edge_pixels_move():
+    from rushes.engines import matte_birefnet as mb
+
+    mb._NUMERIC_CHECKS.clear()
+    fp16, reference, fallback = _EdgeSession(0.35), _EdgeSession(0.0), _EdgeSession(0.0)
+    key = ("source", "device", "converted-edge", False)
+    guarded = mb._GuardedFp16Session(fp16, lambda: reference, lambda: fallback, key)
+    logs = []
+
+    guarded.run_array("x", "y", np.zeros((1, 3, 64, 64), np.float32), logs.append)
+
+    assert mb._NUMERIC_CHECKS[key] is True and fallback.calls == 0  # max ~22 codes on 3 of 4096 pixels: fp16 kept
+    assert len(logs) == 1 and "passed" in logs[0] and "p99.9" in logs[0]
+
+
+def test_runtime_numerics_guard_rejects_non_finite_fp16():
+    from rushes.engines import matte_birefnet as mb
+
+    mb._NUMERIC_CHECKS.clear()
+    fp16, reference, fallback = _EdgeSession(float("nan")), _EdgeSession(0.0), _EdgeSession(0.0)
+    key = ("source", "device", "converted-nan", False)
+    guarded = mb._GuardedFp16Session(fp16, lambda: reference, lambda: fallback, key)
+    logs = []
+
+    guarded.run_array("x", "y", np.zeros((1, 3, 64, 64), np.float32), logs.append)
+
+    assert mb._NUMERIC_CHECKS[key] is False and "non-finite" in logs[0]

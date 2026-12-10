@@ -87,6 +87,71 @@ def _log(msg: str) -> None:
     print(time.strftime("%Y-%m-%dT%H:%M:%S ") + msg, file=sys.stderr, flush=True)
 
 
+def _gpu_memory() -> str:
+    """``used/total MiB`` of the first NVIDIA GPU for the worker log, or ``""`` (no nvidia-smi, or it failed)."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return ""
+    try:
+        out = subprocess.run(
+            [exe, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.splitlines()[0]
+        used, total = (int(float(v)) for v in out.split(","))
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return ""
+    return f"{used}/{total} MiB"
+
+
+class DeviceSessions:
+    """One model configuration resident per worker at a time. Jobs whose engine, backend and params match share it
+    (a run's pipelined pieces keep overlapping); a job with a different configuration waits until the others finish,
+    is told it is queued, and on its turn the previous sessions are released (their CUDA arenas freed) before its own
+    are built. So two configurations never hold device memory at once."""
+
+    def __init__(self) -> None:
+        self.cv = threading.Condition()
+        self.key: tuple | None = None
+        self.users = 0
+
+    @contextlib.contextmanager
+    def hold(self, key: tuple, control: "JobControl", log: Callable[[str], None]):  # noqa: ANN206
+        with self.cv:
+            if self.users and self.key != key:
+                log("queued: the worker's GPU is busy with another model configuration")
+                t0 = time.monotonic()
+                while self.users and self.key != key:
+                    self.cv.wait(1.0)
+                    control.check()
+                log(f"dequeued after {time.monotonic() - t0:.1f} s")
+            switch = self.key is not None and self.key != key
+            self.key = key
+            self.users += 1
+        if switch:
+            release_sessions()
+            _log(f"released model sessions for a new configuration; GPU {_gpu_memory() or 'unknown'}")
+        try:
+            yield
+        finally:
+            with self.cv:
+                self.users -= 1
+                self.cv.notify_all()
+
+
+def release_sessions() -> None:
+    """Drop every cached ONNX session (matte, depth) and collect, so their device arenas are returned."""
+    import gc  # noqa: PLC0415
+
+    from .engines import depth, matte  # noqa: PLC0415
+
+    matte.release_models()
+    depth.release_models()
+    gc.collect()
+
+
 def busy_from_cmd(cmd: str) -> Callable[[], str]:
     """A busy check that runs ``cmd``: exit 0 = free (""), otherwise busy with the first output line as the reason."""
     argv: str | list[str] = cmd if os.name == "nt" else shlex.split(cmd)  # Windows parses its own command lines
@@ -172,6 +237,7 @@ class Worker:
         self.keep_awake = keep_awake
         self.device_memory = device_memory  # backend -> total GB (None: unknown); default `hardware.gpu_vram_gb`
         self.gpu = threading.Lock()  # model calls are serialized; request decode/encode/network work overlaps them
+        self.sessions = DeviceSessions()  # one model configuration resident at a time
         self.inflight = threading.BoundedSemaphore(max(2, int(max_inflight)))
         self.active: dict[str, JobControl] = {}
         self.active_lock = threading.Lock()
@@ -475,18 +541,26 @@ class Worker:
             from .engines.matte import MatteLowBatchReq, MatteLowBatchRes, MatteLowReq  # noqa: PLC0415
 
             split = isinstance(req, (MatteLowReq, MatteLowBatchReq))
+
+            def job_log(line: object) -> None:
+                text = str(line)[:500]
+                _log(f"job {control.jid[:8]} {eid}: {text}")
+                emit({"log": text})
+
             ctx = EngineCtx(
                 backend=backend,
                 scratch=out,
                 params=params,
-                log=lambda s: emit({"log": str(s)[:500]}),
+                log=job_log,
                 threads=thread_count(),
                 infer_lock=self.gpu if split else None,
                 cancelled=control.event.is_set,
             )
-            with self.inflight, self.keep_awake():
+            session_key = (eid, backend, json.dumps(params, sort_keys=True, default=str))
+            with self.inflight, self.keep_awake(), self.sessions.hold(session_key, control, job_log):
                 control.check()
                 gate = contextlib.nullcontext() if split else self.gpu
+                _log(f"job {control.jid[:8]} {eid} on {backend} starts; GPU {_gpu_memory() or 'unknown'}")
                 with gate:
                     reason = self.busy_check()  # again after this request has reached its bounded execution slot
                     if reason:
@@ -521,7 +595,7 @@ class Worker:
                     except Exception as e:  # noqa: BLE001 - reported to the client, which decides
                         raise EngineError("failed", f"{eid} on the worker's {backend}: {type(e).__name__}: {e}") from e
                     control.check()
-                    emit({"log": f"{eid} on {backend}: {time.monotonic() - t0:.2f} s"})
+                    job_log(f"{eid} on {backend}: {time.monotonic() - t0:.2f} s; GPU {_gpu_memory() or 'unknown'}")
             wire = encode_value(res, {}, files_root=out)
             shutil.rmtree(inputs, ignore_errors=True)
             return {"ok": True, "job": control.jid, "res": wire}

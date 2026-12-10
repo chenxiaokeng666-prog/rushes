@@ -75,8 +75,13 @@ _MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 _STD = np.array([0.229, 0.224, 0.225], np.float32)
 FP32_OPS = ("Resize", "ReduceMean", "Softmax", "Sigmoid")
 FP16_RECIPE = 2  # bump when the conversion recipe (block list, output casts) changes: a new cached copy
-MAX_FP16_ALPHA_DIFF = 4 / 255
+# fp16 vs fp32 self-check on one frame. A handful of edge pixels always move a few percent in half precision (the
+# sigmoid is steepest exactly at the matte edge), so the gate is on the bulk of the frame, not its single worst pixel:
+# the mean and the 99.9th percentile must be tiny, and the worst pixel only has to rule out garbage (NaN, inverted or
+# collapsed alpha).
 MEAN_FP16_ALPHA_DIFF = 0.5 / 255
+P999_FP16_ALPHA_DIFF = 4 / 255
+MAX_FP16_ALPHA_DIFF = 64 / 255
 _FP16_LOCK = threading.Lock()
 _NUMERIC_LOCK = threading.Lock()
 _NUMERIC_CHECKS: dict[tuple[str, str, str, bool], bool] = {}
@@ -374,15 +379,20 @@ class _GuardedFp16Session:
         a16 = 1.0 / (1.0 + np.exp(-fp16_raw.astype(np.float32)))
         a32 = 1.0 / (1.0 + np.exp(-fp32_raw.astype(np.float32)))
         diff = np.abs(a16 - a32)
+        finite = bool(np.isfinite(a16).all())
         maximum, mean = float(diff.max(initial=0)), float(diff.mean())
-        safe = maximum <= MAX_FP16_ALPHA_DIFF and mean <= MEAN_FP16_ALPHA_DIFF
+        p999 = float(np.quantile(diff, 0.999)) if diff.size else 0.0
+        safe = finite and maximum <= MAX_FP16_ALPHA_DIFF and p999 <= P999_FP16_ALPHA_DIFF and mean <= MEAN_FP16_ALPHA_DIFF
         with _NUMERIC_LOCK:
             _NUMERIC_CHECKS[self._key] = safe
         if safe:
-            log(f"fp16 numerics check passed (max {maximum * 255:.3f}, mean {mean * 255:.3f} alpha codes)")
+            log(
+                f"fp16 numerics check passed (max {maximum * 255:.3f}, p99.9 {p999 * 255:.3f}, mean {mean * 255:.3f} alpha codes)"
+            )
             return fp16_raw if len(x) == 1 else _ort_run(self._fp16, inp, out, x, io_binding=True)
         log(
-            f"fp16 numerics check failed (max {maximum * 255:.3f}, mean {mean * 255:.3f} alpha codes); "
+            f"fp16 numerics check failed (max {maximum * 255:.3f}, p99.9 {p999 * 255:.3f}, mean {mean * 255:.3f} alpha codes"
+            f"{'' if finite else ', non-finite'}); "
             "falling back to fp32 for this model and device"
         )
         return _ort_run(self._fp32_fallback(), inp, out, x, io_binding=True)

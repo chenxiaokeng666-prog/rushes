@@ -101,8 +101,9 @@ steady-state speed; use `"heuristic"` when worker startup time matters more. `ma
 one fp16 ONNX copy next to the downloaded model when the converter is installed, while keeping float32 inputs and
 outputs. Its name is keyed by the source SHA-256 and converter version, and a `.sha256` sidecar verifies the converted
 file. This is CUDA-only; other backends resolve to fp32. On a worker, the first fp16 frame is also inferred with a
-low-memory CPU fp32 reference, so full fp16 and fp32 CUDA arenas never coexist. Rushes keeps fp16 only when maximum
-alpha drift is at most 4/255 and mean drift at most 0.5/255; otherwise the worker logs the measured drift, releases
+low-memory CPU fp32 reference, so full fp16 and fp32 CUDA arenas never coexist. Rushes keeps fp16 only when the mean
+alpha drift is at most 0.5/255, the 99.9th percentile at most 4/255 and every pixel within 64/255 (a few matte-edge
+pixels always move in half precision; the bulk of the frame must not), with no non-finite values; otherwise the worker logs the measured drift, releases
 fp16 and uses fp32 CUDA for that model and device. The resolved precision and converter version are in the range-cache
 fingerprint and `state.json` `engines[].cache_material`.
 

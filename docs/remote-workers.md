@@ -234,8 +234,8 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   that advertises `onnxconverter-common`, otherwise fp32; the concrete precision and converter version enter the
   range-cache fingerprint and `state.json` beside `inference_batch`. The worker caches the converted ONNX beside the
   source model by source SHA and converter version. On its first frame it compares fp16 with a low-memory CPU fp32
-  reference (avoiding two resident CUDA sessions) and falls back to fp32 CUDA when maximum drift exceeds 4/255 or mean
-  drift exceeds 0.5/255. `matte.params.cuda_algo` selects exhaustive or heuristic cuDNN search.
+  reference (avoiding two resident CUDA sessions) and falls back to fp32 CUDA when the mean drift exceeds 0.5/255, the
+  99.9th-percentile drift exceeds 4/255, any pixel drifts more than 64/255, or fp16 is not finite. `matte.params.cuda_algo` selects exhaustive or heuristic cuDNN search.
   `matte.params.trt = true` opts into TensorRT and its models-cache engine cache; leave it off unless minutes of
   first-build latency are acceptable. Verify the worker stream contains `onnxruntime providers`, `effective precision`,
   and `fp16 numerics check`, and verify `state.json` `engines[].cache_material.precision`.
@@ -254,6 +254,11 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   fresh answer after the worker came back or changed calls `rushes.engines.remote.reset_clients()`.
 - **Only work that is needed.** A disabled stage's cache key never contacts the worker. The thumbnail cut-out is an
   independent portrait-matte consumer and may use a configured worker even when the full-video matte stage is off.
+- **One model configuration on the GPU.** Jobs with the same engine, backend and params share the worker's model
+  session (a run's pipelined pieces overlap); a job with a different configuration is told it is queued and waits,
+  and on its turn the previous sessions are released before its own are built, so two configurations never compete
+  for device memory. The worker log (stderr) has a line per job start and end with the GPU memory in use, and every
+  engine log line (per-piece timings, the fp16 self-check) prefixed with the job id.
 - **Leases and cancellation.** A protocol-3 client gives every job an id and a 20-second lease, renewed every 5
   seconds. Ctrl-C, SIGTERM, a run cancellation, a peer-piece error, or a broken streaming connection sends DELETE and
   trips the same cooperative cancel flag. Cancellation stops that run's heartbeats before DELETE, retries a failed
