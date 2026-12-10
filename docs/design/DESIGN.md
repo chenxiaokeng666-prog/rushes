@@ -83,7 +83,7 @@ run on a laptop, safe to publish from, and good enough to replace manual editing
 
 | # | Goal | Measured by |
 |---|---|---|
-| G1 | Any repeatable format, not one channel's style | 6 built-in profiles at v0.1; podcast multicam, gameplay, vertical-first and screen tutorials with zoom by v0.3 |
+| G1 | Any repeatable format, not one channel's style | 8 built-in profiles; podcast multicam, gameplay, vertical-first and screen tutorials with zoom by v0.3 |
 | G2 | One file per format, layered | `profile explain` shows the source of every value; agents change formats by editing profiles only |
 | G3 | Best mature tool per stage, build only true gaps | every stage has a registry entry with a licence tier; home-built components are listed as gaps with a reason |
 | G4 | Visibly professional picture | matte stability and halo gates; a published benchmark clip comparing engines; skin pass never generative |
@@ -134,7 +134,9 @@ run on a laptop, safe to publish from, and good enough to replace manual editing
 | `short-vertical` | any, 9:16 | word-highlight captions, subject reframe | v0.1 basic, v0.3 vertical-first |
 | `podcast-2cam` | 2+ cameras + recorders | diarisation, speaker-driven switching | v0.3 |
 | `gameplay` | game capture + facecam | game/voice separation, highlight scorer, facecam cut-out | v0.3 |
-| `interview`, `music-video`, `explainer` | community or later | | after v1.0 |
+| `news-explainer` | narration + designed visuals | B-roll, graphics, presenter beats | v0.3 profile |
+| `voiceover-essay` | narration + illustrative footage | B-roll, chapter strip, sparse emphasis | v0.3 profile |
+| `interview`, `music-video` | community or later | | after v1.0 |
 
 ## 4. Principles
 

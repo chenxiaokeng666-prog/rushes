@@ -25,8 +25,9 @@ rushes profile explain talking-head --keys cut captions
 rushes profile new my-show --extends talking-head     # writes profiles/my-show.toml
 ```
 
-Pick the closest built-in (talking-head, screen-tutorial, vlog, short-vertical, podcast-2cam, gameplay). Only write
-keys that differ. Validate after every edit: `rushes profile validate my-show`.
+Pick the closest built-in (talking-head, screen-tutorial, vlog, short-vertical, podcast-2cam, gameplay,
+news-explainer, voiceover-essay). Only write keys that differ. Validate after every edit:
+`rushes profile validate my-show`.
 
 ## 3. Run
 

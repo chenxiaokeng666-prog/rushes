@@ -1,6 +1,6 @@
 # Remote workers
 
-Run Rushes' heavy engines (matting, depth and other model inference) on another machine's GPU over your local network,
+Run Rushes' heavy engines (matting, depth, speech recognition and other model inference) on another machine's GPU over your local network,
 for example a desktop with an NVIDIA card, while the edit itself runs on a small always-on box.
 
 A remote worker is `python -m rushes.worker serve` on the GPU machine. On the machine that runs Rushes, set
@@ -34,6 +34,11 @@ input files), and the token is sent over **plain HTTP** unless a TLS proxy is in
        --allow-ip 192.168.1.10 --engines matte/birefnet --idle-exit 1800
    ```
 
+   Add `asr/faster-whisper` to `--engines` (and `pip install "rushes[asr]"` on the worker) to transcribe there too:
+   speech recognition is the `asr` engine family, so with the worker set it runs on its CUDA first and falls back to
+   this machine like any other engine. Only faster-whisper goes out; whisper.cpp and sidecar transcripts stay local.
+   While the worker transcribes or mattes, this machine runs the stages that do not need it (audio, captions) at the
+   same time (ADR 0020).
 5. Allow TCP 8792 **from the client's address only** in the host firewall. Never forward the port from your router.
    The worker speaks plain HTTP: keep it on a network you trust, or put it behind a TLS proxy.
 

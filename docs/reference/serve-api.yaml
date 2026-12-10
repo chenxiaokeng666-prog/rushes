@@ -85,6 +85,50 @@ paths:
       responses:
         "200": {$ref: "#/components/responses/Envelope"}
         "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/profile/questions:
+    get:
+      tags: [serve]
+      summary: First-run profile question schema (id, label, kind, choices, default and help)
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/profile/draft:
+    post:
+      tags: [serve]
+      summary: Build a deterministic TOML preview without writing it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [answers]
+              properties:
+                answers: {type: object, additionalProperties: true}
+      responses:
+        "200": {description: "envelope; data has toml and errors", content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "415": {$ref: "#/components/responses/Error"}
+  /api/profile/save:
+    post:
+      tags: [serve]
+      summary: Save a validated draft in the user profiles folder with mode 0644
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [answers]
+              properties:
+                answers: {type: object, additionalProperties: true}
+                overwrite: {type: boolean, default: false}
+      responses:
+        "200": {$ref: "#/components/responses/Envelope"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/Error"}
+        "415": {$ref: "#/components/responses/Error"}
   /api/takes:
     get:
       tags: [serve]

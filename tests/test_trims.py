@@ -343,6 +343,45 @@ def test_cut_removes_filler_and_writes_trims(tmp_path):
     assert tr["kinds"] == ["filler"] and tr["removed_s"] > 0.4
 
 
+@pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="needs ffmpeg")
+def test_cut_plans_intro_frames_from_the_conformed_video_not_an_audio_tail(tmp_path):
+    import subprocess
+
+    from rushes.stages.cut import build_edl
+
+    intro = tmp_path / "intro.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x36:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            str(intro),
+        ],
+        check=True,
+    )
+    ctx = make_ctx(
+        tmp_path,
+        **{"intro.place": "after_hook", "render.intro": str(intro), "render.export_timeline": False},
+    )
+    edl = build_edl(ctx)
+    assert edl["intro"]["frames"] == 60
+
+
 def test_veto_in_edits_keeps_that_filler(tmp_path):
     from rushes.artifacts import read_artifact
     from rushes.stages.cut import build_edl
@@ -496,6 +535,7 @@ def test_sample_take_keys_off_unchanged(sample_take, tmp_path, monkeypatch):
 
     prof = load("talking-head", hardware="cpu")
     prof.values.update(KEYS_OFF)
+    prof.values.update({"cut.max_pause": 0.75, "cut.pre_roll": 0.25, "cut.post_roll": 0.32})  # the pacing of that golden
     ctx = Ctx(take=sample_take, outdir=tmp_path / "run", profile=prof)
     words = read_sidecar(sample_take / "transcript.json")
     for i, w in enumerate(words):
@@ -723,7 +763,9 @@ def test_cut_fingerprint_leaves_out_the_review_pack():
     # what cut fingerprints beyond the common core every stage has (ingest's set): its own module, the lint it
     # always used, and W1's two leaves; an absolute count breaks whenever main grows the core
     extra = set(mods) - set(fingerprint_modules("rushes.stages.ingest"))
-    assert extra <= {"rushes.stages.cut", "rushes.lint", "rushes.trims", "rushes.decision_id"}, extra
+    assert extra <= {"rushes.stages.cut", "rushes.lint", "rushes.trims", "rushes.edges", "rushes.decision_id", "rushes.intro"}, (
+        extra
+    )
     import rushes.decision_id as leaf
 
     assert "from ." not in Path(leaf.__file__).read_text()  # a leaf: standard library only

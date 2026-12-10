@@ -17,7 +17,17 @@ from pathlib import Path
 
 from .. import redact as redact_mod
 from ..hardware import EncoderChoice
-from ..media import Colour, audio_streams, cfr_filter, count_frames, fps_rational, output_colour, probe, video_stream
+from ..media import (
+    Colour,
+    audio_streams,
+    cfr_filter,
+    conformed_frame_count,
+    count_frames,
+    fps_rational,
+    output_colour,
+    probe,
+    video_stream,
+)
 from ..pipeline import StageFailed
 from ..stages.picture import fit_chain
 from . import ff
@@ -354,6 +364,7 @@ def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: P
     colour and pixel format. A YUV clip is converted from its own matrix (its tags, or the HD/SD convention when
     untagged), an RGB one with the master's. Returns its frame count (counted, not assumed)."""
     S = sources
+    planned = conformed_frame_count(src, S.fps)
     W, H = S.width, S.height
     vs = video_stream(probe(src)) or {}
     conv = S.col.to_rgb_overlay()
@@ -377,11 +388,34 @@ def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: P
     if n <= 0:
         tmp.unlink(missing_ok=True)
         raise StageFailed(f"{src.name} has no video frames")
+    if n != planned:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(
+            f"conforming {src.name} wrote {n} frames; the shared CFR count is {planned}",
+            kind="gate_failed",
+        )
     tmp.replace(dst)
     return n
 
 
-def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, channels: int = 1) -> None:
+def hold_frame(one: Path, dst: Path, frames: int, fps: float, enc: EncoderChoice, col: Colour) -> None:
+    """``frames`` copies of the single frame in ``one``, as a lossless part like the windows (the lead-in hold)."""
+    r = fps_rational(fps)
+    rate = f"{r.numerator}/{r.denominator}"
+    vf = f"loop=loop={frames - 1}:size=1:start=0,setpts=N/({rate})/TB"
+    tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(one), "-vf", vf, "-an", "-frames:v", str(frames), *enc.cargs, *col.args()]
+    res = ff.ffmpeg([*cmd, "-pix_fmt", enc.pix_fmt or "yuv420p", "-r", rate, str(tmp)])
+    if res.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"holding the first frame failed:\n{res.stderr[-1500:]}")
+    if count_frames(tmp) != frames:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"the held first frame has the wrong length (need {frames} frames)")
+    tmp.replace(dst)
+
+
+def join_audio(segments: list[tuple], fps: float, dst: Path, channels: int = 1) -> None:
     """PCM audio for the whole master: each segment (a bumper's audio, the finished mix; None = silence) padded or cut
     to exactly its frames' duration, sample boundaries placed cumulatively so nothing drifts. Encoded once later."""
     sr = 48000
@@ -389,7 +423,9 @@ def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, c
     cmd = ["ffmpeg", "-v", "error", "-y"]
     g, labels, done, k = [], [], 0, 0
     total = 0
-    for path, frames in segments:
+    for segment in segments:
+        path, frames = segment[:2]
+        start_frame = int(segment[2]) if len(segment) > 2 else 0
         total += frames
         end = round(total * sr / fps)
         ns, done = end - done, end
@@ -397,9 +433,10 @@ def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, c
             cmd += ["-i", str(path)]
         else:
             cmd += ["-f", "lavfi", "-i", f"anullsrc=r={sr}:cl={layout}"]
+        start_sample = round(start_frame * sr / fps)
         g.append(
             f"[{k}:a]aresample={sr},aformat=sample_fmts=flt:sample_rates={sr}:channel_layouts={layout},"
-            f"apad,atrim=end_sample={ns},asetpts=N/SR/TB[a{k}]"
+            f"apad,atrim=start_sample={start_sample}:end_sample={start_sample + ns},asetpts=N/SR/TB[a{k}]"
         )
         labels.append(f"[a{k}]")
         k += 1
@@ -412,6 +449,19 @@ def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, c
     tmp.replace(dst)
 
 
+def edge_fades(fade_in: float, fade_out: float, start_s: float, edit_s: float) -> list[str]:
+    """The picture fade-up and fade-down of the edit (``edl.json`` ``fade_in_s`` / ``fade_out_s``: the source had no room
+    for the lead-in or tail beat), as ffmpeg filters on the output timeline: the edit runs ``start_s`` (an intro before it)
+    for ``edit_s`` seconds. Empty when both are 0."""
+    out = []
+    if fade_in > 0:
+        out.append(f"fade=t=in:st={start_s:.6f}:d={min(fade_in, edit_s / 2):.6f}")
+    if fade_out > 0:
+        d = min(fade_out, edit_s / 2)
+        out.append(f"fade=t=out:st={start_s + edit_s - d:.6f}:d={d:.6f}")
+    return out
+
+
 def encode_delivery(
     src: Path,
     audio: Path,
@@ -422,12 +472,14 @@ def encode_delivery(
     frames: int,
     audio_bitrate: str = "384k",
     colour: Colour | None = None,
+    fades: list[str] | None = None,
 ) -> None:
     """The single lossy encode: the lossless picture (an ffconcat list of parts, or one file), re-stamped on the
-    exact CFR grid, plus the finished audio padded or cut to the picture's duration; colour tags on the output."""
+    exact CFR grid, plus the finished audio padded or cut to the picture's duration; colour tags on the output.
+    ``fades``: ``edge_fades`` filters, applied on the re-stamped picture."""
     r = fps_rational(fps)
     rate = f"{r.numerator}/{r.denominator}"
-    vf = [f"setpts=N/({rate})/TB", "format=yuv420p", *enc.vf_tail]
+    vf = [f"setpts=N/({rate})/TB", *(fades or []), "format=yuv420p", *enc.vf_tail]
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
     demux = ["-f", "concat", "-safe", "0"] if Path(src).suffix == ".ffconcat" else []
     cmd = ["ffmpeg", "-v", "error", "-y", *enc.pre, *demux, "-i", str(src), "-i", str(audio), "-map", "0:v", "-map", "1:a"]

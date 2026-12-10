@@ -13,7 +13,7 @@ changelog = ["v1: talking-head A-roll + screen B-roll inserts (broll), speaker i
 main = "cam*"                 # the interview is the A-roll; B-roll files (broll.inserts) never count as main or cam
 
 [cut]
-max_pause = 0.7               # the silent black question cards between answers go with the pauses
+max_pause = 0.9               # the silent black question cards between answers go with the pauses
 fillers = "remove"
 false_starts = "remove"
 

@@ -86,6 +86,19 @@
       "videotoolbox"
      ]
     },
+    "encode": {
+     "type": "string",
+     "description": "Delivery encoder, apart from hardware.accel (which places models): auto = the best working encoder on this machine (an encoder-only accel such as vaapi first), whatever hardware.accel says; cpu = libx264/libx265/SVT-AV1; a named one falls back to the CPU when its probe fails.",
+     "enum": [
+      "auto",
+      "cpu",
+      "cuda",
+      "vaapi",
+      "qsv",
+      "amf",
+      "videotoolbox"
+     ]
+    },
     "codec": {
      "type": "string",
      "description": "Delivery video codec for the master.",
@@ -104,6 +117,19 @@
     "max_memory_gb": {
      "type": "number",
      "description": "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower).",
+     "minimum": 0
+    },
+    "schedule": {
+     "type": "string",
+     "description": "How a run orders its stages (ADR 0020): dag = each stage starts as soon as its inputs exist, independent stages run at once; serial = one at a time in the listed order (debugging). rushes run --serial and RUSHES_SERIAL=1 also force serial.",
+     "enum": [
+      "dag",
+      "serial"
+     ]
+    },
+    "parallel": {
+     "type": "integer",
+     "description": "Stages that may run at once on this machine's CPU (a local GPU and each remote worker run one at a time; hardware.max_memory_gb bounds the sum). 0 = auto: a quarter of the cores, 1 to 4.",
      "minimum": 0
     },
     "remote": {
@@ -182,6 +208,10 @@
     "cam": {
      "type": "string",
      "description": "Glob for a separate camera file (picture-in-picture layouts); empty = none."
+    },
+    "cam_as_main_when_alone": {
+     "type": "boolean",
+     "description": "Use a file matched by ingest.cam as the main video when it is the take's only non-B-roll video. Off by default so profiles that require gameplay or screen footage still fail when only a camera file exists."
     },
     "audio": {
      "type": "string",
@@ -397,6 +427,43 @@
      "type": "number",
      "description": "Seconds kept after speech ends (beat).",
      "minimum": 0
+    },
+    "lead_in": {
+     "type": "number",
+     "description": "Quiet kept before the first word of the video (s): the lead-in beat. Taken from the source's room before the voice, never before the scene start; 0 starts on the first breath.",
+     "minimum": 0,
+     "maximum": 5
+    },
+    "tail": {
+     "type": "number",
+     "description": "Quiet kept after the last word of the video (s): the tail beat. Taken from the source after the voice, never into speech the cut removes or past the source's end.",
+     "minimum": 0,
+     "maximum": 5
+    },
+    "lead_pad": {
+     "type": "boolean",
+     "description": "Where the source has less room before the first word than lead_in, hold the first picture (silent) for the rest of the lead-in, joined in front of the edit like an intro. false = fade the picture up instead (edge_fade)."
+    },
+    "key_pause": {
+     "type": "number",
+     "description": "A pause after a key point (a question, a stressed return; the plan's salience when there is one) up to this long (s) is kept whole, so emphasis lands; keep it at or under qa.max_pause.",
+     "minimum": 0
+    },
+    "key_post": {
+     "type": "number",
+     "description": "A longer pause after a key point is tightened to this much quiet after the last word (s), not post_roll.",
+     "minimum": 0
+    },
+    "end_complete_within_s": {
+     "type": "number",
+     "description": "The edit never ends on a sentence without terminal punctuation (the source stopped mid-sentence) when a complete sentence ended within this many seconds before it: it ends there instead, plus the tail beat, and says so in the review warnings. 0 = off.",
+     "minimum": 0
+    },
+    "edge_fade": {
+     "type": "number",
+     "description": "Where the source has less room than lead_in or tail, the picture fades up from / down to black over this long (s) instead; 0 = never fade.",
+     "minimum": 0,
+     "maximum": 5
     },
     "min_piece": {
      "type": "number",
@@ -1205,6 +1272,155 @@
     }
    }
   },
+  "layout": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "layout: presenter appearances in a screen recording with a camera rush: the camera full frame (face) at the hook, opinions, section edges and the close, the screen with the camera card elsewhere. Off in base (a talking-head take is the face throughout); on in screen-tutorial."
+    },
+    "mode": {
+     "type": "string",
+     "description": "layout: auto (solve the beats), screen (never the full-frame face) or face (always, where allowed).",
+     "enum": [
+      "auto",
+      "screen",
+      "face"
+     ]
+    },
+    "share": {
+     "type": "number",
+     "description": "layout: target share of the runtime on the full-frame face (reference explainer 0.11; a creator's own channel ~0.33).",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "share_band": {
+     "type": "number",
+     "description": "layout: a share further than this from layout.share is a qa notice.",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "min_s": {
+     "type": "number",
+     "description": "layout: shortest face beat (seconds; whole sentences).",
+     "minimum": 0.5,
+     "maximum": 60
+    },
+    "max_s": {
+     "type": "number",
+     "description": "layout: longest face beat (seconds; a longer sentence stays on the screen).",
+     "minimum": 1,
+     "maximum": 300
+    },
+    "target_gap_s": {
+     "type": "number",
+     "description": "layout: typical screen stretch between two beats; longer stretches cost more (squared).",
+     "minimum": 1,
+     "maximum": 600
+    },
+    "spread": {
+     "type": "number",
+     "description": "layout: how strongly beats spread evenly: the cost of a screen stretch of target_gap_s (it grows with the square); 0 lets cues alone place them.",
+     "minimum": 0,
+     "maximum": 100
+    },
+    "max_screen_s": {
+     "type": "number",
+     "description": "layout: never longer than this without the face, wherever a sentence allows it.",
+     "minimum": 5,
+     "maximum": 3600
+    },
+    "min_screen_s": {
+     "type": "number",
+     "description": "layout: no two beats closer than this (seconds of screen between them).",
+     "minimum": 0,
+     "maximum": 120
+    },
+    "first_beat_s": {
+     "type": "number",
+     "description": "layout: no face beat before this output time (the hook stays on the screen); 0 lets the face open the video.",
+     "minimum": 0
+    },
+    "hook_s": {
+     "type": "number",
+     "description": "layout: with first_beat_s = 0, sentences starting in the first hook_s seconds count as the hook (a face cue).",
+     "minimum": 0,
+     "maximum": 120
+    },
+    "outro_share": {
+     "type": "number",
+     "description": "layout: the close is the last outro_share of the runtime (a face cue).",
+     "minimum": 0,
+     "maximum": 0.5
+    },
+    "close_beat": {
+     "type": "boolean",
+     "description": "layout: the close always gets one face beat (the best allowed sentence in it)."
+    },
+    "busy": {
+     "type": "number",
+     "description": "layout: screen activity (analyze, mean frame difference 0-1) above this means the screen is busy: stay on it.",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "face_height": {
+     "type": "number",
+     "description": "layout: chest-up framing: the face is this share of the full-frame crop's height (0 = the whole camera picture).",
+     "minimum": 0,
+     "maximum": 0.9
+    },
+    "transition": {
+     "type": "string",
+     "description": "layout: crossfade, or morph (the camoverlay card grows into the full frame; needs camoverlay on).",
+     "enum": [
+      "crossfade",
+      "morph"
+     ]
+    },
+    "transition_s": {
+     "type": "number",
+     "description": "layout: crossfade or morph length (seconds, inside the beat).",
+     "minimum": 0,
+     "maximum": 2
+    },
+    "opinion": {
+     "type": "array",
+     "description": "layout: phrases that mark an opinion or a personal line (face cue; whole words, case-insensitive; your language's own).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "address": {
+     "type": "array",
+     "description": "layout: words of direct address (a weak face cue, ignored when the sentence is about the screen).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "demo": {
+     "type": "array",
+     "description": "layout: phrases that point at the screen (stay on the screen, strongly so while the screen is busy).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "cta": {
+     "type": "array",
+     "description": "layout: call-to-action phrases (face cue).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "visual": {
+     "type": "array",
+     "description": "layout: phrases that need the picture (a quote, a list, a figure); numbers and quotation marks count too.",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
   "moves": {
    "type": "object",
    "additionalProperties": false,
@@ -1474,6 +1690,20 @@
     }
    }
   },
+  "intro": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "place": {
+     "type": "string",
+     "description": "Where the intro sting plays: start keeps the existing head placement; after_hook opens on a complete spoken hook, then inserts the sting at a sentence and word boundary (falling back to start for a short edit).",
+     "enum": [
+      "start",
+      "after_hook"
+     ]
+    }
+   }
+  },
   "render": {
    "type": "object",
    "additionalProperties": false,
@@ -1562,6 +1792,11 @@
     "max_pause": {
      "type": "number",
      "description": "Longest pause left between words in the master (s).",
+     "minimum": 0
+    },
+    "min_tail_s": {
+     "type": "number",
+     "description": "edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word.",
      "minimum": 0
     },
     "contact_sheet": {
@@ -1950,6 +2185,16 @@
      "type": "integer",
      "description": "Maximum tokens per reply.",
      "minimum": 64
+    }
+   }
+  },
+  "asr": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "engine": {
+     "type": "string",
+     "description": "asr engine id, or auto (the first allowed engine whose backend probe passes)."
     }
    }
   },

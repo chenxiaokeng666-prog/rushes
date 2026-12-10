@@ -41,6 +41,7 @@ from ..artifacts import read_artifact, write_artifact
 from ..cache import hashes_memo, rush_hash
 from ..engines.matte import PREROLL_S, TAIL_CLONE
 from ..events import tick
+from ..frame_pool import ordered_frame_pipeline
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
 from ..picture.skin import (
@@ -50,7 +51,9 @@ from ..picture.skin import (
     face_box,
     face_width,
     luma,
-    retouch_layer,
+    retouch_layer_prepare,
+    retouch_layer_render,
+    retouch_layer_resolve,
     rgb_in_filter,
     skin_mask,
 )
@@ -61,7 +64,7 @@ from ..util import log
 from .matte import _coverage, _has_face, rush_frames
 
 DIR = "skin"
-ALGO = "skin/4"  # bump when the retouch or the mask changes the pixels (range cache key)
+ALGO = "skin/5"  # low-frequency correction at capped face resolution; bump when retouch/mask pixels change
 LANDMARKER_MODEL = "mediapipe-face-landmarker"
 SEGMENTER_MODEL = "mediapipe-selfie-multiclass"
 _SHA = {LANDMARKER_MODEL: "64184e229b26", SEGMENTER_MODEL: "c6748b1253a9"}
@@ -490,7 +493,7 @@ def _retouch_piece(rush: Path, s0: int, frames: int, fps: float, dst: Path, mode
     tmp = dst.with_name(f".{dst.stem}.part{dst.suffix}")
     meter = _Meter(full)
     keeps: list[Keep | None] = []
-    pts_prev = mask_prev = seg = state = None
+    mask_prev = seg = state = track_prev = carry_prev = None
     n = faces = 0
     landmarker = new_landmarker()
     with tempfile.TemporaryFile() as err:
@@ -501,34 +504,77 @@ def _retouch_piece(rush: Path, s0: int, frames: int, fps: float, dst: Path, mode
                 _decode(rush, s0, s0 + frames, fps, colour, pix, size),
                 _decode_yuv(rush, s0, s0 + frames, fps, colour, ypix, size),
             )
-            for i, (frame, yuv) in enumerate(frames_in):
-                pts = landmarker.detect(frame if pix == "rgb24" else (frame >> 8).astype(np.uint8), round(i * 1000 / fps))
+            try:
+                import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+                cv2.setNumThreads(1)  # frame workers own parallelism; avoid nested OpenCV pools
+            except ImportError:
+                pass
+
+            def inputs():  # noqa: ANN202
+                nonlocal mask_prev, seg, track_prev
+                for i, (frame, yuv) in enumerate(frames_in):
+                    pts = landmarker.detect(frame if pix == "rgb24" else (frame >> 8).astype(np.uint8), round(i * 1000 / fps))
+                    mask = None
+                    fw = 0.0
+                    reset = pts is None
+                    if pts is None:
+                        track_prev = mask_prev = None
+                    else:
+                        fw = face_width(pts)
+                        if track_prev is not None:
+                            jump = float(np.median(np.linalg.norm(pts - track_prev, axis=1))) / max(fw, 1.0)
+                            if jump < JUMP:
+                                pts = LANDMARK_EMA * track_prev + (1 - LANDMARK_EMA) * pts
+                                reset = False
+                            else:
+                                mask_prev = None  # the face moved fast: no lagging mask or carried change
+                                reset = True
+                        if segmenter is not None and (seg is None or i % SEG_EVERY == 0):
+                            seg = _segment(segmenter, frame, pts, seg)
+                        mask = skin_mask(frame, pts, seg, mask_prev, protect_beard=params["protect_beard"])
+                        mask_prev = mask
+                        track_prev = pts
+                    yield i, frame, yuv, pts, mask, fw, reset
+
+            def prepare(item):  # noqa: ANN001, ANN202
+                i, frame, yuv, pts, mask, fw, reset = item
+                prepared = (
+                    retouch_layer_prepare(frame, mask, fw, params["strength"], params["redness"]) if mask is not None else None
+                )
+                return i, frame, yuv, pts, mask, prepared, reset
+
+            def resolve(item):  # noqa: ANN001, ANN202
+                nonlocal carry_prev, state
+                i, frame, yuv, pts, mask, prepared, reset = item
+                if prepared is None or pts is None:
+                    state = carry_prev = None
+                    return i, frame, yuv, pts, mask, None
+                if reset:
+                    state = None
+                resolved, state = retouch_layer_resolve(prepared, prev=_moved(state, pts, carry_prev), carry=CARRY)
+                carry_prev = pts
+                return i, frame, yuv, pts, mask, resolved
+
+            def finish(item):  # noqa: ANN001, ANN202
+                i, frame, yuv, pts, mask, resolved = item
+                rendered = retouch_layer_render(resolved) if resolved is not None else (frame.copy(), None, (0, 0, 0, 0))
+                return i, frame, yuv, pts, mask, rendered
+
+            for _i, frame, yuv, pts, mask, rendered in ordered_frame_pipeline(
+                inputs(), prepare, resolve, finish, thread_name_prefix="rushes-skin"
+            ):
                 planes, keep = yuv, None
-                if pts is None:
-                    pts_prev = mask_prev = state = None
+                out, layer, box = rendered
+                if pts is None or mask is None:
                     meter.add(frame, frame, np.zeros((1, 1, 2), np.float32), None, (0, 0, 0, 0))
                 else:
-                    fw = face_width(pts)
-                    if pts_prev is not None:
-                        jump = float(np.median(np.linalg.norm(pts - pts_prev, axis=1))) / max(fw, 1.0)
-                        if jump < JUMP:
-                            pts = LANDMARK_EMA * pts_prev + (1 - LANDMARK_EMA) * pts
-                        else:
-                            mask_prev = state = None  # the face moved fast: no lagging mask, no carried change
-                    if segmenter is not None and (seg is None or i % SEG_EVERY == 0):
-                        seg = _segment(segmenter, frame, pts, seg)
-                    mask = skin_mask(frame, pts, seg, mask_prev, protect_beard=params["protect_beard"])
-                    mask_prev = mask
-                    out, layer, box, state = retouch_layer(
-                        frame, mask, fw, params["strength"], params["redness"], prev=_moved(state, pts, pts_prev), carry=CARRY
-                    )
-                    pts_prev = pts
                     meter.add(frame, out, mask, layer, box, pts)
                     if layer is not None:
                         planes, keep = splice(yuv, layer, box, mask, colour, ypix, full)
                     faces += 1
                 shown = frame if pts is None else out
-                tick(i + 1, image=lambda s=shown: _as_rgb8(s, full))  # progress inside the piece (throttled)
+                tick(_i + 1, image=lambda s=shown: _as_rgb8(s, full))  # progress inside the piece (throttled)
                 keeps.append(keep)
                 try:
                     for pl in planes:
@@ -639,6 +685,8 @@ def _link(src: Path, dst: Path) -> None:
     inputs=_inputs,
     outputs=["work/skin.json"],
     tool="ffmpeg",
+    needs=["work/ingest.json", "work/edl.json", "work/analysis.json"],
+    writes=["work/skin/**", "work/mezz/**", "work/mezz.json"],
 )
 def skin(ctx: Ctx) -> None:
     """Very faint deterministic skin evening per kept piece with a face (frequency separation, never generative)."""

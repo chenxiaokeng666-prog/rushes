@@ -30,7 +30,8 @@ def test_sample_take_end_to_end(sample_run):
     schema = Path(__file__).resolve().parents[1] / "src" / "rushes" / "data" / "schema" / "artifacts" / "edl.json"
     jsonschema.validate(edl, json.loads(schema.read_text()))
     assert sum(p["f1"] - p["f0"] for p in edl["pieces"]) == round(edl["runtime"] * edl["out_fps"])
-    assert count_frames(out / "out" / "master.mp4") == sum(p["f1"] - p["f0"] for p in edl["pieces"])  # frame-exact master
+    pad = round(float(edl.get("lead_pad_s") or 0) * edl["out_fps"])  # the held lead-in picture in front of the edit
+    assert count_frames(out / "out" / "master.mp4") == sum(p["f1"] - p["f0"] for p in edl["pieces"]) + pad  # frame-exact
     assert qa["gates"]["frame_count"]
     # PF7/PF8: YouTube long-form loudness from the platform file, measured on the delivered master; stereo AAC
     from rushes.media import audio_streams, probe

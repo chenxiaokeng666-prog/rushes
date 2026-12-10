@@ -107,7 +107,15 @@ head motion, face about 200 px wide), compensated shimmer is 0.138/255 at 0.5, 0
 
 ## Speed
 
-On a 1080p interview (face about 200 px wide) one CPU process takes roughly 120-150 ms a frame (mask about 25 ms,
-retouch about 25 ms, landmarks about 25 ms, decode, encode and measurements the rest), about 4x real time. Pieces run
-one after another in one process (no piece-level parallelism yet); memory stays under 0.5 GB. The outside check
+The low-frequency correction field is computed at no more than 480 px of face width, then expanded and applied
+through the original full-resolution mask; smaller faces keep the prior path. Its independent spatial work uses the
+same ordered six-worker implementation as bokeh, with at most two pending full-resolution frames per worker.
+Landmark tracking, mask history, change-layer carry, measurements, splice and encoding remain in frame order, so one
+worker and six workers produce the same stored samples. `RUSHES_FRAME_THREADS` changes the worker count for both skin
+and bokeh without changing cache keys or pixels.
+
+Skin and bokeh remain separate cached stages. Bokeh needs its completed skin piece as a stable, hashed base and scans
+it once to build the clean plate before its composite pass. A fused decode would either retain an unbounded piece of
+4K frames, still need a second decode, or make bokeh own skin's output/cache and blur the review boundary; none is a
+one-pass win that preserves the present stage contracts. Pieces still run one after another, and skin's outside check
 decodes each written piece and its source range once more.

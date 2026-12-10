@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..hardware import ENCODERS, EncoderChoice, pick_encoder
+from ..hardware import ENCODERS, EncoderChoice, delivery_encoder
 from ..media import Colour, fps_rational
 from ..pipeline import Ctx, StageFailed
 from ..stages.picture import fit_chain
@@ -66,9 +66,11 @@ def video_graph(
     colour: Colour | None = None,
     moves: list[Seg] | None = None,
     dissolves: frozenset[int] = frozenset(),
+    fades: list[str] | None = None,
 ) -> str:
     """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``. ``moves`` apply to the
-    main picture only, never to the camera picture-in-picture or the captions."""
+    main picture only, never to the camera picture-in-picture or the captions. ``fades``: ``compose.edge_fades``
+    filters, the last step before the pixel format (captions fade with the picture)."""
     W, H = plan["width"], plan["height"]
     total = sum(p.frames for p in pieces)
     mv = move_filter(moves or [], 0, total)  # on output frames, after the picture plan, before the fit (window path)
@@ -89,16 +91,20 @@ def video_graph(
         g.append(f"[out][cam]overlay={x}:{y}:eof_action=pass[pip]")
         last = "pip"
     tail = [ass_filter(ass, fontsdir)] if ass is not None else []
+    tail += fades or []
     tail.append("format=yuv420p")
     g.append(f"[{last}]" + ",".join(tail) + "[v]")
     return ";".join(g)
 
 
 def delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
-    """The profile's delivery encoders: ``hardware.accel`` picks the first, CPU follows a GPU encoder as the fallback."""
+    """The profile's delivery encoders: ``hardware.encode`` picks the first (``auto``: the best working local encoder,
+    whatever ``hardware.accel`` says, ADR 0020), CPU follows a GPU encoder as the fallback."""
     codec = ctx.p("hardware.codec", "h264")
     q = int(ctx.p("hardware.quality", 20))
-    accel, enc = pick_encoder(ctx.p("hardware.accel", "auto"), codec, ctx.caps)
+    accel, enc = delivery_encoder(
+        str(ctx.p("hardware.encode", "auto") or "auto"), str(ctx.p("hardware.accel", "auto")), codec, ctx.caps
+    )
     tries = [EncoderChoice.delivery(accel, enc, q)]
     if accel != "cpu":
         tries.append(EncoderChoice.delivery("cpu", ENCODERS["cpu"][codec], q))
@@ -124,7 +130,7 @@ def encode(
         choices = delivery_choices(ctx)
     r = fps_rational(fps)
     rate = f"{r.numerator}/{r.denominator}"
-    gf = ctx.w("render.filter")
+    gf = ctx.w(f"{dst.stem}.filter")  # one per output: the master and the shorts encode at the same time (ADR 0020)
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
     last_err = ""
     for ch in choices:

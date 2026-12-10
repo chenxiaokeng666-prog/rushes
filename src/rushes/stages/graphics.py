@@ -522,6 +522,11 @@ def _record(ctx: Ctx, doc: dict) -> None:
     outputs=["work/graphics.json"],
     engine="graphics",
     tool="ffmpeg",
+    needs=[
+        *(f"work/{n}.json" for n in ("edl", "words", "sentences", "analysis", "ingest", "plan", "salience", "broll", "moves")),
+        *(f"work/overlays/{o}.json" for o in sorted(_PRIOR_OVERLAY_OWNERS)),  # only the earlier owners (not chapterstrip)
+    ],
+    writes=["work/graphics/**", "work/overlays/graphics.json"],
 )
 def graphics(ctx: Ctx) -> None:
     """Designed cards (lower third, link, chapter, end) as alpha clips placed clear of the face and other overlays."""

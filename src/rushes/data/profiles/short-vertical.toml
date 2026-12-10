@@ -8,6 +8,11 @@ changelog = ["0.1: initial built-in profile", "0.3: energetic camera moves (move
 max_pause = 0.45
 pre_roll = 0.12
 post_roll = 0.18
+lead_in = 0.2               # shorts start on the hook
+tail = 0.3
+key_pause = 0.7
+key_post = 0.3
+edge_fade = 0.2
 fillers = "remove"  # word-level trims (v0.3): each stays a vetoable trim: decision
 false_starts = "remove"
 

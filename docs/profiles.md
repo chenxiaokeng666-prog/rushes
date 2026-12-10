@@ -19,6 +19,24 @@ platforms = ["youtube", "shorts"] loads platform specs used by QA, captions safe
 
 Only write what differs. `rushes profile explain <name>` prints every effective value and the file it came from.
 
+Prefix an inheritance target with `builtin:` when it must resolve to the profile shipped with Rushes, regardless of
+same-named files earlier on the search path. For example, `extends = "builtin:talking-head"` always inherits the
+built-in talking-head profile. First-run profile drafts use this qualified form so their minimized settings remain
+stable when a project has its own `profiles/talking-head.toml`.
+
+## Built-in profiles
+
+| Profile | Best starting point for |
+|---|---|
+| `talking-head` | one speaker on camera with tight pacing |
+| `screen-tutorial` | a screen recording with narration and an optional camera overlay |
+| `vlog` | handheld footage with looser pacing |
+| `short-vertical` | vertical short-form video with highlighted captions |
+| `podcast-2cam` | a two-camera conversation |
+| `gameplay` | commentary over game capture |
+| `news-explainer` | a narrated news or analysis explainer led by designed visuals |
+| `voiceover-essay` | a narrated essay led by illustrative footage and chapters |
+
 ## Where profiles live
 
 First match wins: `--profile-path DIR`, `$RUSHES_PROFILE_PATH` (path-separated list), `./profiles`,

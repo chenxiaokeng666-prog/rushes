@@ -31,6 +31,7 @@ The whole `[ingest]` section.
 |---|---|---|
 | `ingest.main` | `""` | Glob (relative to the take folder) for the main video. Empty means the largest video file. |
 | `ingest.cam` | `""` | Glob for a separate camera file (picture-in-picture layouts). Empty means none. |
+| `ingest.cam_as_main_when_alone` | `false` | When true, a sole file matched by `ingest.cam` becomes the main video. `news-explainer` enables this for presenter-only takes; other built-in profiles keep the missing-main failure. |
 | `ingest.audio` | `""` | Glob for a separate audio recorder file to use as the master audio. Empty means the main file's own audio. |
 | `ingest.audio_track` | `"auto"` | Which audio stream is the voice: `auto`, a stream index (`0` = first), or part of a stream title. See below. |
 | `ingest.sync` | `"xcorr"` | `xcorr` measures offsets by audio cross-correlation. `none` assumes all files start together (offset 0). |
@@ -75,7 +76,7 @@ rushes run <take> --profile talking-head --set ingest.main='*main*' --set ingest
 rushes run <take> --profile talking-head --set ingest.sync=none --only ingest
 ```
 
-The stage fails with a clear message when there is no video file, when only the camera file matched, or when no audio stream can be found.
+The stage fails with a clear message when there is no video file, when only the camera file matched and `ingest.cam_as_main_when_alone` is false, or when no audio stream can be found.
 
 ## How to update the tool
 
