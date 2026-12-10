@@ -1,6 +1,7 @@
 """The progress event stream (``rushes.event/1``): what a run is doing, as one JSON object per line.
 
-A run is ``run_start``, then per stage ``start``, any number of ``progress`` / ``preview`` / ``gate``, exactly one
+A run is ``run_start``, then per stage ``start``, any number of ``progress`` / ``preview`` / ``gate`` (and the agent-mind
+``considering`` / ``decided`` pairs a stage reports about its choices), exactly one
 terminal event (``done`` with the cache outcome, or ``error`` with the kind and fix), and finally ``run_end``. The
 schema is ``data/schema/event.schema.json``, also served by ``rushes contract --json`` under ``events``.
 
@@ -32,7 +33,7 @@ SCHEMA_ID = "rushes.event/1"
 SCHEMA_FILE = Path(__file__).parent / "data" / "schema" / "event.schema.json"
 WORK_FILE = "events.ndjson"  # work/events.ndjson
 TERMINAL = ("done", "error")
-IN_STAGE = ("progress", "preview", "gate", "frame", "device", "notice")
+IN_STAGE = ("progress", "preview", "gate", "frame", "device", "notice", "considering", "decided")
 NOTICE_KINDS = ("warning", "notice")
 LIVE_DIR = "live"  # work/live/<stage>.jpg: the latest live frame of each stage
 LIVE_WIDTH = 480
@@ -370,6 +371,34 @@ class Events:
         with self._lock:
             if self._stage == stage:
                 self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece)
+
+    def considering(self, message: str, candidates: list, criteria: list[str] | None = None, scores: list | None = None) -> None:
+        """Agent mind (DESIGN North Star): options the running stage is weighing, the criteria and a score per option."""
+        with self._lock:
+            if self._stage is None:
+                return
+            self.emit("considering", self._stage, message=message, candidates=list(candidates), criteria=criteria, scores=scores)
+
+    def decided(
+        self,
+        message: str,
+        reason: str,
+        *,
+        chosen: Any = None,
+        decision_id: str | None = None,
+        candidates: list | None = None,
+        criteria: list[str] | None = None,
+        scores: list | None = None,
+        rejected: list | None = None,
+        confidence: float | None = None,
+    ) -> None:
+        """Agent mind: what the running stage chose, why, the rejected options, confidence and the R2 decision id."""
+        with self._lock:
+            if self._stage is None:
+                return
+            fields = {"candidates": candidates, "criteria": criteria, "scores": scores, "rejected": rejected}
+            ev = {"message": message, "reason": reason, "confidence": confidence, **fields}
+            self.emit("decided", self._stage, chosen=chosen, decision_id=decision_id, **ev)
 
 
 def check_sequence(events: list[dict]) -> list[str]:

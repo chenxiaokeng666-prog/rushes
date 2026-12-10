@@ -2,7 +2,7 @@
 description = "Vertical short-form video (9:16), punchy pacing, word-highlight captions"
 extends = "talking-head"
 platforms = ["shorts", "tiktok", "reels"]
-changelog = ["0.1: initial built-in profile", "0.3: cut.fillers and cut.false_starts = remove (word-level trims)"]
+changelog = ["0.1: initial built-in profile", "0.3: energetic camera moves (moves.style)", "0.3: cut.fillers and cut.false_starts = remove (word-level trims)"]
 
 [cut]
 max_pause = 0.45
@@ -36,6 +36,10 @@ count = 1
 
 [shorts]
 count = 0
+
+[moves]
+style = "energetic"         # vertical pacing: bigger punch-ins, more pushes. A 16:9 1080p source cropped to 1080x1920
+                            # has headroom 0.56 (capped at 0.56 x 1.15 < 1: no moves); a vertical or 4K source has room
 
 [qa]
 max_true_peak = -1.0

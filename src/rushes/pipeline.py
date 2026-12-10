@@ -5,7 +5,7 @@ Stages run in layers, most fundamental first, and nothing is derived from a mast
   1 source   ingest -> analyze (face track, screen activity)
   2 words    transcribe -> retakes -> plan -> cut (EDL, validated)
   3 safety   scan (secrets / personal data on what is kept) before any pixels are finished
-  4 picture  picture -> audio -> matte -> skin -> bokeh -> camoverlay -> graphics -> captions -> render (the master)
+  4 picture  picture -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> render (the master)
   5 gate     qa (deterministic gates on the master)
   6 derived  package -> thumbnails -> shorts        (publish is a separate, explicit command)
 
@@ -16,6 +16,7 @@ profile key and re-run: only the stages that read it (and the stages whose input
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib
 import inspect
 import json
@@ -49,6 +50,7 @@ STAGE_NAMES = [
     "matte",
     "skin",
     "bokeh",
+    "moves",
     "camoverlay",
     "graphics",
     "captions",
@@ -71,6 +73,7 @@ LAYERS = {
     "matte": "picture",
     "skin": "picture",
     "bokeh": "picture",
+    "moves": "picture",
     "camoverlay": "picture",
     "graphics": "picture",
     "captions": "picture",
@@ -93,6 +96,7 @@ MODULES = {
     "matte": "matte",
     "skin": "skin",
     "bokeh": "bokeh",
+    "moves": "moves",
     "camoverlay": "camoverlay",
     "graphics": "graphics",
     "captions": "captions",
@@ -140,6 +144,9 @@ MEZZANINE_KEYS = ["stages.skip", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]
 # A stage input in the take folder: the edits file people and agents write (``inputs=[..., TAKE_EDITS]``). Every stage
 # that calls ``ctx.edits()`` declares it, so editing edits.json re-runs exactly those stages.
 TAKE_EDITS = "<take>/edits.json"
+# edits.json sections a stage reads through its own keyed copy, left out of the file's key for every other stage:
+# a camera-move veto (``moves``, the moves stage's work/edits_moves.json) re-runs no stage that reads the rest
+EDITS_KEY_EXCLUDED = ("moves",)
 
 
 class StageFailed(RushesError):
@@ -338,7 +345,8 @@ def _input_fps(ctx: Ctx, paths: list[Path], consumer: str | None = None) -> list
     hash (matte.json lists work/matte/<piece>.mkv; camoverlay and bokeh read the alphas through it), so an index that
     came out byte-identical over changed alphas must still re-run its consumers. The producer's key vouches for both."""
     paths = [Path(p) for p in paths]
-    is_rush = [p.is_file() and not p.is_relative_to(ctx.outdir) for p in paths]
+    edits = Path(ctx.take) / "edits.json"
+    is_rush = [p.is_file() and not p.is_relative_to(ctx.outdir) and p != edits for p in paths]
     hashes = iter(rush_hashes([p for p, r in zip(paths, is_rush) if r], hashes_memo(ctx.outdir)))
     produced = load_state(ctx).get("files") or {}
     out = []
@@ -346,8 +354,24 @@ def _input_fps(ctx: Ctx, paths: list[Path], consumer: str | None = None) -> list
         if r:
             out.append(f"{p.name}:{next(hashes)}")
             continue
+        if p == edits:
+            out.append(edits_fp(p))
+            continue
         out.append(run_file_fp(ctx.outdir, produced, p, consumer))
     return out
+
+
+def edits_fp(p: Path) -> str:
+    """The key of the take's edits.json: its content without ``EDITS_KEY_EXCLUDED`` (a file that does not parse is
+    keyed whole, so the stage that reads it reports the error)."""
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return fhash([p])
+    if not isinstance(data, dict):
+        return fhash([p])
+    view = {k: v for k, v in data.items() if k not in EDITS_KEY_EXCLUDED}
+    return "edits.json:" + hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def run_file_fp(outdir: Path, produced: dict, p: Path, consumer: str | None = None) -> str:

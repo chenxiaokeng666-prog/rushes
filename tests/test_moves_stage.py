@@ -1,0 +1,173 @@
+"""The moves stage: work/moves.json, agent-mind events, profile defaults, keys with moves off."""
+
+import io
+import json
+
+import pytest
+
+from rushes.artifacts import read_artifact, write_artifact
+from rushes.events import Events, check_sequence
+from rushes.pipeline import Ctx, cache_key, load_stages, run_stage
+from rushes.profiles import load
+
+from .test_moves import face_track, make_pieces, words_for
+
+
+def _run_folder(tmp_path, overrides=(), profile="talking-head", src=(1920, 1080)):
+    take = tmp_path / "take"
+    take.mkdir(exist_ok=True)
+    prof = load(profile, hardware="cpu", overrides=["render.width=1920", "render.height=1080", *overrides])
+    ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
+    pieces = make_pieces([12.0, 3.0, 3.0, 4.0, 3.0])
+    ing = {"main": str(take / "main.mp4"), "duration": 40.0, "fps": 30.0, "offsets": {}, "width": src[0], "height": src[1]}
+    ing |= {"codec": "h264", "rotation": 0, "audio_streams": 1, "audio_file": None, "warnings": []}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    edl = {"engine": "words", "fps": 30.0, "out_fps": 30.0, "source": ing["main"], "pieces": pieces}
+    edl |= {"runtime": pieces[-1]["out1"], "chapters": [], "cut_sentences": [], "kept_sentences": list(range(5))}
+    edl |= {"source_duration": 40.0, "reject": [], "warnings": []}
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    faces = face_track(pieces)
+    rush = {"rush": "main.mp4", "offset": 0.0, "samples": len(faces), "face_engine": "face/fake", "face_reason": None}
+    rush |= {"faces": faces, "activity": [], "scenes": []}
+    rush["face_stats"] = {"samples": len(faces), "found": 1.0, "present": 1.0, "median_box": faces[0]["box"]}
+    rush["frontal"] = {"share": 1.0, "of_faces": 1.0, "yaw_max": 0.35, "pitch_max": 0.5}
+    an = {"fps": 2.0, "width": 480, "rushes": {"main": rush}}
+    write_artifact(ctx.w("analysis.json"), "analysis", an)
+    write_artifact(ctx.w("words.json"), "words", words_for(pieces, first={1: "never"}))
+    write_artifact(
+        ctx.w("picture.json"), "picture", {"layout": "single", "fit": "crop", "pre": [], "width": 1920, "height": 1080}
+    )
+    return ctx
+
+
+def _events(ctx):
+    buf = io.StringIO()
+    ctx.events = Events(sinks=[buf], throttle_s=0.0, work_file=False)
+    ctx.events.start_run(ctx.outdir, ["moves"], take=str(ctx.take), profile="t")
+    assert run_stage(ctx, load_stages()["moves"])
+    ctx.events.end_run(True, None)
+    evs = [json.loads(x) for x in buf.getvalue().splitlines()]
+    assert check_sequence(evs) == []
+    return evs
+
+
+@pytest.fixture(autouse=True)
+def _validate(monkeypatch):
+    monkeypatch.setenv("RUSHES_VALIDATE_ARTIFACTS", "1")  # artifacts and events checked against their schemas
+
+
+def test_stage_writes_moves_and_agent_mind_events(tmp_path):
+    ctx = _run_folder(tmp_path)
+    evs = _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    assert doc["style"] == "subtle" and doc["moves"]
+    kinds = {m["kind"] for m in doc["moves"]}
+    assert {"push-in", "punch-in"} <= kinds
+    cons = [e for e in evs if e["type"] == "considering"]
+    dec = [e for e in evs if e["type"] == "decided"]
+    assert len(cons) == len(dec) >= len(doc["moves"])
+    assert {e["decision_id"] for e in dec if e.get("decision_id")} == {m["id"] for m in doc["moves"]}
+    for e in dec:
+        assert e["reason"] and "confidence" in e
+    for e in cons:
+        assert e["candidates"] and e["criteria"]
+
+
+def test_off_writes_no_moves_and_no_decisions(tmp_path):
+    ctx = _run_folder(tmp_path, ["moves.style=off"])
+    evs = _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    assert doc["moves"] == [] and doc["cuts"] == []
+    assert not [e for e in evs if e["type"] in ("considering", "decided")]
+
+
+def test_profile_defaults():
+    assert load("talking-head").get("moves.style") == "subtle"
+    assert load("screen-tutorial").get("moves.style") == "subtle"
+    assert load("short-vertical").get("moves.style") == "energetic"
+    assert load("gameplay").get("moves.style") == "off"
+    assert load("base").get("moves.over_headroom") == "cap"
+
+
+def test_no_other_stage_reads_a_moves_key():
+    for name, st in load_stages().items():
+        if name != "moves":
+            assert not any(r == "moves" or r.startswith("moves.") for r in st.reads), name
+
+
+def test_moves_keys_change_no_other_stage_key(tmp_path):
+    """Changing any moves key re-keys only the moves stage before render (render and qa key on moves.json)."""
+    stages = load_stages()
+    a = _run_folder(tmp_path, ["moves.style=off"])
+    over = ["render.width=1920", "render.height=1080", "moves.style=energetic", "moves.max_per_min=5"]
+    prof = load("talking-head", hardware="cpu", overrides=[*over, "moves.over_headroom=warn", "moves.max_upscale=1.2"])
+    b = Ctx(take=a.take, outdir=a.outdir, profile=prof)  # the same run folder, other moves keys
+    upstream = [n for n in stages if n not in ("moves", "render", "qa", "package", "thumbnails", "shorts")]
+    for n in upstream:
+        assert cache_key(a, stages[n]) == cache_key(b, stages[n]), n
+    assert cache_key(a, stages["moves"]) != cache_key(b, stages["moves"])
+
+
+def test_qa_runs_the_moves_gates_and_notices(tmp_path):
+    from rushes.stages.qa import NOTICE_SOURCES, picture_layer_gates
+
+    ctx = _run_folder(tmp_path, src=(1920, 1080))  # 1080p on 1080p: punch-ins past the headroom, within max_upscale
+    _events(ctx)
+    gates, info = picture_layer_gates(ctx, ctx.profile.section("qa"))
+    assert gates == {"moves_smooth": True, "moves_softness": True, "moves_jump_cuts": True}
+    assert 1.0 < info["moves"]["max_upscale"] <= 1.10
+    assert any(e.artifact == "moves" for e in NOTICE_SOURCES)
+    from rushes.stages.moves import notices
+
+    assert any("effective upscale" in n for n in notices(read_artifact(ctx.w("moves.json"), "moves")))
+
+
+def test_4k_source_moves_are_lossless(tmp_path):
+    from rushes.stages.moves import notices
+
+    ctx = _run_folder(tmp_path, src=(3840, 2160))
+    _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    assert doc["headroom"] == 2.0 and doc["moves"] and all(m["upscale"] <= 1.0 for m in doc["moves"])
+    assert not notices(doc)
+
+
+def test_review_pack_lists_moves_with_the_stage_ids(tmp_path):
+    from rushes.review_pack import build, markdown
+
+    ctx = _run_folder(tmp_path)
+    _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    p = build(ctx.outdir, tmp_path / "pack")
+    assert [e["id"] for e in p["moves"]] == [m["id"] for m in doc["moves"]]
+    assert p["counts"]["moves"] == len(doc["moves"]) and all(e["reason"] for e in p["moves"])
+    assert "## Camera moves" in markdown(p)
+
+
+@pytest.mark.parametrize(
+    ("src", "size"),
+    [((1280, 720), (1920, 1080)), ((1920, 1080), (1080, 1920)), ((3840, 2160), (1920, 1080))],
+)
+def test_draft_plans_the_same_moves_as_the_master(tmp_path, src, size):
+    """The draft renders at 480p, but the moves are planned against the master's size, so it previews them as is."""
+    from rushes.draft import draft_profile
+
+    over = [f"render.width={size[0]}", f"render.height={size[1]}"]
+    ctx = _run_folder(tmp_path, over, src=src)
+    _events(ctx)
+    master = read_artifact(ctx.w("moves.json"), "moves")
+    ctx.profile = draft_profile(ctx.profile)
+    assert int(ctx.p("render.height")) == 480 or size[1] <= 480
+    _events(ctx)
+    draft = read_artifact(ctx.w("moves.json"), "moves")
+    assert draft["headroom"] == master["headroom"]
+    assert draft["moves"] == master["moves"] and draft["cuts"] == master["cuts"]
+
+
+@pytest.mark.parametrize("rotation", [90, -90, 270])
+def test_rotated_phone_footage_uses_the_decoded_size(tmp_path, rotation):
+    ctx = _run_folder(tmp_path, ["render.width=1080", "render.height=1920"], src=(1920, 1080))
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") | {"rotation": rotation}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    _events(ctx)
+    assert read_artifact(ctx.w("moves.json"), "moves")["headroom"] == 1.0  # 1080x1920 decoded into 1080x1920

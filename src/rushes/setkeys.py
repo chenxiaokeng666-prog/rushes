@@ -68,6 +68,11 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "bokeh.keep_sharp",
         "bokeh.grain",
         "bokeh.face_sharpen",
+        # camera moves on the base picture
+        "moves.style",
+        "moves.max_per_min",
+        "moves.max_upscale",
+        "moves.over_headroom",
         # graphics options
         "graphics.enabled",
         "graphics.link_cards",
