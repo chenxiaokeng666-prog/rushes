@@ -264,3 +264,22 @@ def test_warmth_guard_keeps_a_cap_crossing_voice_inside_the_original_qa_boom_con
     assert info["bell_db"] < 2.0
     assert out_tone["sub150_ratio"] <= -6.0 or out_tone["sub150_ratio"] - src_tone["sub150_ratio"] <= 1.0
     assert _qa(ctx_factory, tmp_path, voice, source).gates["boom"]
+
+
+def test_warmth_guard_accounts_for_boom_headroom_used_by_eq(ctx_factory, tmp_path):
+    from rushes.audio.chain import warmth
+    from rushes.audio.dsp import peaking_sos
+    from rushes.audiolab import BOOM_SOURCE_RISE, tone_ratios
+
+    source = _voiced(145.0, dur=4.0)
+    eq_voice = signal.sosfilt(peaking_sos(90.0, 0.8, 5.1, SR), source).astype(np.float32)
+    source_boom = tone_ratios(source, SR)["sub150_ratio"]
+    eq_rise = tone_ratios(eq_voice, SR)["sub150_ratio"] - source_boom
+    assert eq_rise == pytest.approx(0.89, abs=0.01)
+
+    voice, info = warmth(eq_voice, SR, shelf_db=2.0, mud_cut=False, ref=source, f0=145.0)
+    finished_rise = tone_ratios(voice, SR)["sub150_ratio"] - source_boom
+
+    assert 0 <= info["bell_db"] < 1.45
+    assert finished_rise <= BOOM_SOURCE_RISE
+    assert _qa(ctx_factory, tmp_path, voice, source).gates["boom"]

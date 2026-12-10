@@ -35,6 +35,7 @@ from scipy.ndimage import minimum_filter1d
 
 from ..audiolab import (
     BOOM_CUT,
+    BOOM_SOURCE_RISE,
     HF_CUT,
     LOWMID,
     band_ratio,
@@ -81,10 +82,9 @@ BED_HEADROOM = 1.0  # dB: with soundscape beds, the most master gain over what t
 SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
 CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
 BELL_LOW = 160.0  # Hz: the warmth bell's lowest centre, above qa's boom band (under 150 Hz)
-BOOM_RISE = 0.2  # dB: the warmth bell lifts the speech share under 150 Hz at most this (qa boom allows 1 over the source)
-BOOM_SAFETY = 0.05  # dB: measurement headroom under the warmth contribution and qa boom limits
+BOOM_RISE = 0.2  # dB: reserve for the later de-esser and dynamics stages to reshape the sub-150 share
+BOOM_SAFETY = 0.05  # dB: measurement headroom under the QA boom limits
 BOOM_MAX = -6.0  # dB: default qa.max_boom, overridden internally when the profile changes it
-BOOM_SOURCE_RISE = 1.0  # dB: the original QA allowance over the source's sub-150 share
 BOOM_F0 = 110.0  # Hz: only a voice well below a normal male pitch is inherently at risk from the chest bell
 BOOM_LOWMID = -3.0  # dB relative to the whole: the 150-400 Hz band already holds at least half the voice energy
 GUARDED_BELL_MAX = 1.5  # dB: initial easing for a voice that meets either boom-risk test
@@ -542,8 +542,9 @@ def warmth(
     centred at 1.25 x the voice's median f0 (``voice_f0``; 160-200 Hz; 160 with ``bell_reason`` recorded when there is
     no measurable pitch). With ``guard``, every tentative bell is measured. A voice is guarded when its pitch is under
     110 Hz, its 150-400 Hz share is already above -3 dB, its source or tentative output exceeds ``max_boom``, or the
-    tentative output rises over 1 dB above the source under 150 Hz. The guarded bell is reduced until its contribution
-    under 150 Hz is safely below 0.2 dB. Then, with ``mud_cut``, a
+    tentative output rises over 1 dB above the source under 150 Hz. The guarded bell is reduced until the finished
+    sub-150 Hz share is safely inside either QA limit: the absolute cap or the source-relative allowance. Its local
+    contribution also stays under 0.2 dB, reserving room for the later dynamics stages. Then, with ``mud_cut``, a
     bell at 300 Hz takes back any 150-400 Hz energy (relative to the whole band, speech frames) that sits more than 1 dB
     over the source ``ref`` (or over the input when no ``ref``), at most ``mud_max`` dB. The high-pass already removed
     the rumble under it."""
@@ -569,21 +570,27 @@ def warmth(
     at_risk = low_voice or body_heavy or source_boom or output_boom or excess_rise
     if guard and shelf_db and at_risk:
         eased = min(float(shelf_db), GUARDED_BELL_MAX) if low_voice or body_heavy or source_boom else float(shelf_db)
-        target_rise = BOOM_RISE - BOOM_SAFETY
 
         def bell_at(gain: float) -> tuple[np.ndarray, float | None]:
             candidate = x if gain == 0 else signal.sosfilt(peaking_sos(hz, 0.8, gain, sr), x).astype(np.float32)
             boom = band_ratio(_speech_of(candidate, sr), sr, 0.0, BOOM_CUT)
             return candidate, boom
 
+        def boom_safe(boom: float) -> bool:
+            qa_safe = boom <= max_boom - BOOM_SAFETY or (
+                source_boom_ratio is not None and boom - source_boom_ratio <= BOOM_SOURCE_RISE - BOOM_SAFETY
+            )
+            local_safe = input_boom is not None and boom - input_boom <= BOOM_RISE - BOOM_SAFETY
+            return qa_safe and local_safe
+
         candidate, candidate_boom = bell_at(eased)
-        candidate_rise = candidate_boom - input_boom if candidate_boom is not None and input_boom is not None else None
-        if candidate_rise is not None and candidate_rise > target_rise:
+        candidate_ok = candidate_boom is not None and boom_safe(candidate_boom)
+        if candidate_boom is not None and not candidate_ok:
             lo, hi = 0.0, eased
             for _ in range(12):
                 mid = (lo + hi) / 2
                 _candidate, mid_boom = bell_at(mid)
-                if mid_boom is not None and mid_boom - input_boom <= target_rise:
+                if mid_boom is not None and boom_safe(mid_boom):
                     lo = mid
                 else:
                     hi = mid

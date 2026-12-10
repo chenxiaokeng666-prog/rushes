@@ -90,6 +90,7 @@ HF_CUT = 5000.0  # Hz: the high band of ``hf_ratio`` (sibilance and air)
 
 LOWMID = (150.0, 400.0)  # Hz: chest and mud: where warmth adds and boxiness lives
 BOOM_CUT = 150.0  # Hz: energy under this is boom (with the fundamental of a low voice)
+BOOM_SOURCE_RISE = 1.0  # dB: QA allows this much more sub-150 share than the original source
 
 
 def band_ratio(sp: np.ndarray, sr: int, lo: float | None, hi: float | None) -> float | None:

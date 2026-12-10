@@ -48,7 +48,7 @@ from typing import Any
 from .. import edges as edgelib
 from .. import trims as trimlib
 from ..artifacts import artifact_names, read_artifact, write_artifact
-from ..audiolab import dynamics_gates, lag_samples, measure, speech_dynamics, tone_ratios
+from ..audiolab import BOOM_SOURCE_RISE, dynamics_gates, lag_samples, measure, speech_dynamics, tone_ratios
 from ..gatehelp import failure, track_hint
 from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
@@ -57,7 +57,6 @@ from ..timeline import from_dicts, output_fps
 from ..util import log, out, run, stderr_of
 
 Gates = dict[str, bool]
-BOOM_SOURCE_RISE = 1.0  # dB: a boomy source passes only when the chain does not make it materially boomier
 
 
 # ------------------------------------------------------------------------------------------------ shared run state
