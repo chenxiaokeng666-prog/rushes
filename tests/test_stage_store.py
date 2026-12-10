@@ -1,6 +1,7 @@
 """Finding 28 (ADR 0020): stage results are shared across the profiles of one take when the stage key matches."""
 
 import json
+import os
 
 import pytest
 
@@ -161,8 +162,11 @@ def test_restore_verifies_what_it_copies_and_commits_nothing_on_a_mismatch(ctx_f
     _plant(ctx, "k1", {"work/a.bin": b"a" * 10, "work/b.bin": b"b" * 10})
     real = stage_store.shutil.copyfileobj
 
-    def tamper(src, dst, *a, **k):  # the second file changes between any check and the copy
-        if getattr(src, "name", "").endswith("b.bin"):
+    copies = []
+
+    def tamper(src, dst, *a, **k):  # the second file (b.bin) changes between any check and the copy
+        copies.append(src)
+        if len(copies) == 2:
             dst.write(b"X" * 10)
             return None
         return real(src, dst, *a, **k)
@@ -195,3 +199,63 @@ def test_the_store_imports_no_posix_only_module():
     tree = ast.parse(inspect.getsource(stage_store))
     names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import | ast.ImportFrom) for a in n.names}
     assert "fcntl" not in names and "msvcrt" not in names
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the descriptor-based commit is POSIX; Windows checks each parent")
+def test_a_parent_swapped_for_a_link_after_the_copy_never_receives_a_file(ctx_factory, tmp_path, monkeypatch):
+    """Re-review (TOCTOU): a run-folder directory replaced by a link between the checks and the commit does not
+    redirect the restore outside the run folder."""
+    ctx = ctx_factory()
+    _plant(ctx, "k1", {"work/a.bin": b"a"})
+    (ctx.outdir / "work").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real = stage_store._copy_in
+
+    def swap(*a, **k):
+        res = real(*a, **k)
+        (ctx.outdir / "work").rmdir()
+        (ctx.outdir / "work").symlink_to(outside)
+        return res
+
+    monkeypatch.setattr(stage_store, "_copy_in", swap)
+    assert stage_store.restore(ctx, "analyze", "k1") is None
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="O_NOFOLLOW")
+def test_a_store_directory_swapped_for_a_link_is_never_read_through(ctx_factory, tmp_path):
+    ctx = ctx_factory()
+    d = _plant(ctx, "k1", {"work/a.bin": b"secret"})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "a.bin").write_bytes(b"secret")  # same bytes, same hash: only the path check can refuse it
+    import shutil
+
+    shutil.rmtree(d / "files" / "work")
+    (d / "files" / "work").symlink_to(outside)
+    assert stage_store.restore(ctx, "analyze", "k1") is None
+    assert not (ctx.outdir / "work" / "a.bin").exists()
+
+
+def test_a_failed_commit_rolls_back_every_file_it_moved(ctx_factory, monkeypatch):
+    """Re-review: if the second move fails, the first restored file is taken out again and the file it replaced is
+    put back, so nothing half-restored is left for the re-run to trust."""
+    ctx = ctx_factory()
+    _plant(ctx, "k1", {"work/a.bin": b"new-a", "work/b.bin": b"new-b"})
+    (ctx.outdir / "work").mkdir(parents=True)
+    (ctx.outdir / "work" / "a.bin").write_bytes(b"old-a")
+    real = stage_store._move
+    calls = []
+
+    def flaky(*a, **k):
+        calls.append(a)
+        if len(calls) == 3:  # a.bin backed up and moved in; b.bin's move fails
+            raise OSError("disk full")
+        return real(*a, **k)
+
+    monkeypatch.setattr(stage_store, "_move", flaky)
+    assert stage_store.restore(ctx, "analyze", "k1") is None
+    assert (ctx.outdir / "work" / "a.bin").read_bytes() == b"old-a"
+    assert not (ctx.outdir / "work" / "b.bin").exists()
+    assert [p.name for p in ctx.outdir.iterdir() if p.name.startswith(".store-")] == []

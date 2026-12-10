@@ -5,8 +5,9 @@ keep a copy of what they produced in ``<take>/_rushes/.stages/<stage>/<key>/`` (
 ``--out`` says; a dot name no profile can take and the GUI never lists), with a ``manifest.json`` naming each file with
 its size and SHA-256 and the stage record. A save writes a private temporary folder under a per-stage lock and renames
 it into place. A restore, under the same lock (a prune never removes what it copies), accepts only strictly relative
-paths that stay inside the run folder and regular files (no links), hashes each file as it copies it into a private
-temporary tree and moves the tree into place only when every file matches. Another profile of the same take whose stage key is the same
+paths and regular files, walks every directory without following links (descriptors on POSIX), hashes each file as it
+copies it into a private temporary tree, and moves the files in only when every one matches, undoing the moves made
+if a later one fails. Another profile of the same take whose stage key is the same
 copies them in instead of re-running: switching profile never re-runs analyze or transcribe unless a key they read
 changed. Files are copied, never linked: some writers truncate in place. The newest ``KEEP`` keys per stage stay.
 """
@@ -119,10 +120,160 @@ def save(ctx: Ctx, name: str, key: str, produced: list[str], record: dict[str, A
         return False
 
 
+# On POSIX every path below the trusted roots (the store entry, the run folder) is walked one name at a time through
+# directory descriptors opened with O_NOFOLLOW, and files are created, moved and opened relative to those descriptors:
+# a directory swapped for a link after a check cannot redirect a read or a write. Windows has no such calls (no
+# dir_fd): there each parent is checked for links and reparse points right before the move, a narrower window.
+_FD = os.name == "posix" and os.open in os.supports_dir_fd and os.rename in os.supports_dir_fd
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRFLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+
+
+class _Dirs:
+    """Directory handles below one trusted root, by relative parent path ("" is the root): descriptors on POSIX,
+    checked Paths elsewhere. ``create`` makes missing directories (never following a link)."""
+
+    def __init__(self, root: Path, create: bool):
+        self.root, self.create = Path(root), create
+        self._open: dict[str, Any] = {}
+        if _FD:
+            self._open[""] = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        else:
+            self._open[""] = self.root
+
+    def get(self, parent: str) -> Any:
+        if parent in self._open:
+            return self._open[parent]
+        up, _, leaf = parent.rpartition("/")
+        base = self.get(up)
+        if _FD:
+            try:
+                fd = os.open(leaf, _DIRFLAGS, dir_fd=base)
+            except FileNotFoundError:
+                if not self.create:
+                    raise
+                os.mkdir(leaf, 0o755, dir_fd=base)
+                fd = os.open(leaf, _DIRFLAGS, dir_fd=base)
+            self._open[parent] = fd
+            return fd
+        p = base / leaf
+        if self.create:
+            p.mkdir(exist_ok=True)
+        _check_plain_dir(p)
+        self._open[parent] = p
+        return p
+
+    def recheck(self) -> None:
+        """Windows: every parent still a plain directory right before a move (POSIX holds descriptors)."""
+        if not _FD:
+            for p in self._open.values():
+                _check_plain_dir(p)
+
+    def close(self) -> None:
+        if _FD:
+            for fd in self._open.values():
+                os.close(fd)
+        self._open.clear()
+
+
+def _check_plain_dir(p: Path) -> None:
+    st = os.lstat(p)
+    if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+        raise OSError(f"{p} is not a plain directory")
+
+
+def _open_read(dirs: _Dirs, rel: str) -> int:
+    parent, _, leaf = rel.rpartition("/")
+    base = dirs.get(parent)
+    if _FD:
+        return os.open(leaf, os.O_RDONLY | _NOFOLLOW, dir_fd=base)
+    if os.path.islink(base / leaf):
+        raise OSError(f"{rel} is a link")
+    return os.open(base / leaf, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+
+def _open_write(dirs: _Dirs, rel: str) -> int:
+    parent, _, leaf = rel.rpartition("/")
+    base = dirs.get(parent)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | getattr(os, "O_BINARY", 0)
+    return os.open(leaf, flags, 0o644, dir_fd=base) if _FD else os.open(base / leaf, flags, 0o644)
+
+
+def _exists(dirs: _Dirs, rel: str) -> bool:
+    parent, _, leaf = rel.rpartition("/")
+    base = dirs.get(parent)
+    try:
+        os.lstat(leaf, dir_fd=base) if _FD else os.lstat(base / leaf)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _move(src: _Dirs, src_rel: str, dst: _Dirs, dst_rel: str) -> None:
+    """Rename ``src_rel`` (below ``src``) to ``dst_rel`` (below ``dst``), atomically replacing a file there."""
+    sp, _, sl = src_rel.rpartition("/")
+    dp, _, dl = dst_rel.rpartition("/")
+    sb, db = src.get(sp), dst.get(dp)
+    if _FD:
+        os.rename(sl, dl, src_dir_fd=sb, dst_dir_fd=db)
+    else:
+        src.recheck()
+        dst.recheck()
+        os.replace(sb / sl, db / dl)
+
+
+def _copy_in(store: _Dirs, tmp: _Dirs, plan: list[tuple[str, dict]], name: str) -> bool:
+    """Copy each planned file from the store into the private temporary tree, hashing as it goes (one read). True when
+    every file is a regular file of the manifest's size and SHA-256."""
+    for rel, f in plan:
+        fi = _open_read(store, rel)
+        try:
+            st = os.fstat(fi)
+            if not stat.S_ISREG(st.st_mode) or st.st_size != f.get("size"):
+                return False
+            fo = _open_write(tmp, rel)
+            with os.fdopen(fi, "rb", closefd=False) as r, os.fdopen(fo, "wb") as w:
+                hw = _Hashing(w)
+                shutil.copyfileobj(r, hw, 1 << 20)
+        finally:
+            os.close(fi)
+        if hw.n != f["size"] or hw.h.hexdigest() != f["sha256"]:
+            log(f"{name}: the take store's copy of {rel} is not the one it kept; running the stage")
+            return False
+    return True
+
+
+def _commit(tmp: _Dirs, out: _Dirs, rels: list[str]) -> None:
+    """Move every staged file into the run folder; on any failure, undo the moves already made (each file a restore
+    replaced comes back from its backup in the temporary tree) and raise."""
+    done: list[tuple[str, str | None]] = []  # (rel, backup rel in tmp or None)
+    try:
+        for i, rel in enumerate(rels):
+            backup = None
+            if _exists(out, rel):
+                backup = f".backup/{i}"
+                tmp.get(".backup")
+                _move(out, rel, tmp, backup)
+            done.append((rel, backup))
+            _move(tmp, rel, out, rel)
+    except BaseException:
+        for rel, backup in reversed(done):
+            try:
+                if backup is None:
+                    parent, _, leaf = rel.rpartition("/")
+                    base = out.get(parent)
+                    os.unlink(leaf, dir_fd=base) if _FD else os.unlink(base / leaf)
+                else:
+                    _move(tmp, backup, out, rel)
+            except OSError as e:
+                log(f"take store: could not undo the restore of {rel} ({e})")
+        raise
+
+
 def restore(ctx: Ctx, name: str, key: str) -> dict | None:
     """Copy a stored result for ``key`` into the run folder; its stage record, or None when there is none or it is not
-    exactly what its manifest says (paths, links, sizes, SHA-256). Nothing is written to the run folder unless every
-    file checks out."""
+    exactly what its manifest says (paths, links, sizes, SHA-256). Nothing is left in the run folder unless every file
+    checks out and every move succeeds."""
     d = entry(ctx, name, key)
     out = Path(ctx.outdir)
     try:
@@ -130,34 +281,33 @@ def restore(ctx: Ctx, name: str, key: str) -> dict | None:
             man = json.loads((d / MANIFEST).read_text())
             if man.get("schema") != SCHEMA or man.get("key") != key or man.get("stage") != name:
                 return None
-            files = list(man.get("files") or [])
             plan = []
-            for f in files:
+            for f in list(man.get("files") or []):
                 rel = _safe_rel(f.get("path"))
-                if rel is None or not _inside(out, out / rel):
+                if rel is None or rel.split("/")[0].startswith(".store-"):
                     log(f"{name}: the take store's manifest names {f.get('path')!r}, outside the run folder; ignored")
                     return None
-                src = d / "files" / rel
-                st = os.lstat(src)
-                if not stat.S_ISREG(st.st_mode) or not _inside(d / "files", src) or st.st_size != f.get("size"):
-                    return None
-                plan.append((src, rel, f))
+                plan.append((rel, f))
+            if os.path.islink(d / "files"):
+                return None
             out.mkdir(parents=True, exist_ok=True)
-            tmp = Path(tempfile.mkdtemp(prefix=".store-", dir=out))
+            tmp_path = Path(tempfile.mkdtemp(prefix=".store-", dir=out))
+            store = _Dirs(d / "files", create=False)
+            tmp = _Dirs(tmp_path, create=True)
+            dest = _Dirs(out, create=True)
             try:
-                for src, rel, f in plan:
-                    size, sha = _copy(src, tmp / rel)
-                    if size != f["size"] or sha != f["sha256"]:
-                        log(f"{name}: the take store's copy of {rel} is not the one it kept; running the stage")
-                        return None
-                for _src, rel, _f in plan:  # every file checked: move them in
-                    (out / rel).parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(tmp / rel, out / rel)
+                if not _copy_in(store, tmp, plan, name):
+                    return None
+                _commit(tmp, dest, [rel for rel, _ in plan])
             finally:
-                shutil.rmtree(tmp, ignore_errors=True)
+                for h in (store, tmp, dest):
+                    h.close()
+                shutil.rmtree(tmp_path, ignore_errors=True)
             (d / MANIFEST).touch()  # most recently used
             return dict(man.get("record") or {})
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        if not isinstance(e, FileNotFoundError):
+            log(f"{name}: not restored from the take store ({e})")
         return None
 
 
