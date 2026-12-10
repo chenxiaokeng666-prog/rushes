@@ -17,7 +17,7 @@ family function there, or, for a picture-layer stage with its own ``<stage>_gate
 - ``edit_gates``: no long pauses, platform duration limits, EDL valid, scan clean (blurred on-screen hits listed under
   ``info.redactions``, masked), caption lint, content lint on the captions.
 - ``picture_layer_gates``: each picture stage's own gate function on its artifact when that stage ran (matte, skin,
-  bokeh); never re-implemented here.
+  bokeh, moves: ``moves_smooth``, ``moves_softness``, ``moves_jump_cuts``); never re-implemented here.
 - ``notice_family``: notices a stage reports (camoverlay; skin and bokeh when on but nothing was processed), listed
   under ``notices``, never a failure.
 - ``overlay_gates``: no overlay over a burned caption, no two overlays over each other at the same time, every overlay
@@ -270,6 +270,7 @@ PICTURE_LAYER_GATES: list[StageGates] = [
     ),
     StageGates("skin", "rushes.stages.skin", "skin_gates"),
     StageGates("bokeh", "rushes.stages.bokeh", "bokeh_gates"),
+    StageGates("moves", "rushes.stages.moves", "moves_gates"),  # jitter, softness, jump-cut framing (PF1)
 ]
 
 
@@ -308,6 +309,7 @@ NOTICE_SOURCES: list[StageGates] = [
     StageGates("camoverlay", "rushes.stages.camoverlay", "notices"),
     StageGates("skin", "rushes.stages.skin", "notices"),
     StageGates("bokeh", "rushes.stages.bokeh", "notices"),
+    StageGates("moves", "rushes.stages.moves", "notices"),
 ]
 
 

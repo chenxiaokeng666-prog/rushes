@@ -200,7 +200,17 @@ def _sfx_ctx(ctx_factory, events_at=(3.0, 4.0, 11.0, 25.0, 33.0), moves=(), **ov
     doc = {"engine": "test", "reason": None, "cues": [_gfx(i, t) for i, t in enumerate(events_at)], "skipped": []}
     write_artifact(ctx.w("graphics.json"), "graphics", doc)
     if moves:
-        ctx.w("moves.json").write_text(json.dumps({"schema": "rushes.moves/1", "moves": list(moves)}))
+        mv = []
+        for i, m in enumerate(moves):  # schema-valid moves, as the moves stage writes them
+            f0 = round(m["out0"] * 30)
+            mv.append(
+                {"f0": f0, "f1": f0 + 60, "out1": m["out0"] + 2.0, "scale0": 1.0, "scale1": 1.1}
+                | {"centre": [[0.5, 0.4], [0.5, 0.4]], "ease": "ease-in-out", "reason": "test"}
+                | m
+                | {"id": f"move:{i:010x}"}
+            )
+        doc = {"schema": "rushes.moves/1", "style": "subtle", "over_headroom": "cap", "max_upscale": 0.0, "headroom": 1.5}
+        write_artifact(ctx.w("moves.json"), "moves", doc | {"fps": 30.0, "frames": 1200, "moves": mv, "cuts": [], "warnings": []})
     return ctx
 
 

@@ -277,3 +277,94 @@ def test_engine_present_but_no_face_visible(ctx_factory, tmp_path):
     assert r["face_stats"]["found"] == 0.0 and r["face_stats"]["median_box"] is None
     assert r["frontal"]["share"] == 0.0 and len(r["activity"]) == 2
     assert _has_face(r, 0.0, 2.0) is False  # matte, skin, bokeh skip such pieces with a reason
+
+
+# ---------------------------------------------------------------------------------------------- a missing core model (CI2)
+@pytest.fixture
+def needs_toy_model(tmp_path, monkeypatch):
+    """A face engine that needs the core-set model "toy" (served by a local file server), and nothing else."""
+    import dataclasses
+    import hashlib
+    import http.server
+    import threading
+
+    from rushes import models
+    from rushes.engines.ports import FnEngine
+
+    blob = b"toy face weights " * 100
+    www = tmp_path / "www"
+    www.mkdir()
+    (www / "w.bin").write_bytes(blob)
+
+    class H(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=str(www), **k)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=lambda: srv.serve_forever(poll_interval=0.02), daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/w.bin"
+    reg = [
+        {
+            "id": "toy",
+            "name": "Toy",
+            "licence": "MIT",
+            "tier": "core",
+            "core_set": True,
+            "files": [{"name": "w.bin", "url": url, "sha256": hashlib.sha256(blob).hexdigest(), "size": len(blob)}],
+        }
+    ]
+    monkeypatch.setattr(models, "load", lambda path=None: reg)
+    base = fake_engine(BOX, id="face/needs-toy")
+    eng = FnEngine(dataclasses.replace(base.manifest, weights=("toy:0123456789ab",)), base.fn)
+    eng.prober(lambda b: b == "cpu" and models.status(reg[0]) == "fetched")
+    monkeypatch.setattr(FACE, "_engines", {eng.manifest.id: eng})
+    yield eng
+    srv.shutdown()
+
+
+def _with_events(ctx):
+    import io
+
+    from rushes.events import Events
+
+    sink = io.StringIO()
+    ctx.events = Events(sinks=[sink], throttle_s=0.0, work_file=False)
+    ctx.events.start_run(ctx.outdir, ["analyze"], take="take", profile="t")
+    return sink
+
+
+def test_missing_core_face_model_warns_once_and_emits_a_notice(ctx_factory, tmp_path, monkeypatch, needs_toy_model):
+    from rushes import models
+
+    logs: list[str] = []
+    monkeypatch.setattr(models, "log", logs.append)
+    main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 2)
+    ctx = _ctx(ctx_factory, main, 2.0)
+    sink = _with_events(ctx)
+    assert run_stage(ctx, load_stages()["analyze"])
+    r = read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]
+    assert r["face_engine"] is None and r["faces"] == []
+    assert [x for x in logs if x.startswith("WARNING")] == [
+        "WARNING: analyze: no face engine, face tracks stay empty: core model toy is not downloaded; "
+        "run: rushes models fetch --core"
+    ]
+    evs = [json.loads(x) for x in sink.getvalue().splitlines()]
+    (n,) = [e for e in evs if e["type"] == "notice"]
+    assert n["stage"] == "analyze" and n["fix"] == "rushes models fetch --core"
+    assert not [p for p in models.models_dir().rglob("*") if p.is_file()]  # offline-safe by default
+
+
+def test_auto_fetch_core_fetches_the_face_model_and_tracks_faces(ctx_factory, tmp_path, needs_toy_model):
+    main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 2)
+    ctx = _ctx(ctx_factory, main, 2.0, **{"models.auto_fetch_core": True})
+    sink = _with_events(ctx)
+    assert run_stage(ctx, load_stages()["analyze"])
+    r = read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]
+    assert r["face_engine"] == "face/needs-toy" and r["faces"]
+    evs = [json.loads(x) for x in sink.getvalue().splitlines()]
+    assert not [e for e in evs if e["type"] == "notice"]
+    assert any("fetching toy" in (e.get("message") or "") for e in evs if e["type"] == "progress")
+    assert "models.auto_fetch_core" in load_stages()["analyze"].reads

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
 import re
+import threading
+import warnings
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from ..artifacts import write_artifact
@@ -181,6 +186,49 @@ def whisper_cpp(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
     return words
 
 
+_HUB_NOISE = re.compile(r"HF_TOKEN|unauthenticated requests", re.IGNORECASE)
+_hub_lock = threading.Lock()
+_hub_depth = 0  # open `_quiet_hub` contexts (threads may load models at once)
+_ORIG_HANDLE: Callable[[logging.Logger, logging.LogRecord], None] = logging.Logger.handle  # saved once, never cleared
+
+
+def _hub_noise(record: logging.LogRecord) -> bool:
+    return (record.name == "huggingface_hub" or record.name.startswith("huggingface_hub.")) and bool(
+        _HUB_NOISE.search(record.getMessage())
+    )
+
+
+def _quiet_handle(self: logging.Logger, record: logging.LogRecord) -> None:
+    if _hub_noise(record):
+        return
+    _ORIG_HANDLE(self, record)
+
+
+@contextlib.contextmanager
+def _quiet_hub() -> Iterator[None]:
+    """huggingface_hub's "unauthenticated requests ... set a HF_TOKEN" warning (faster-whisper fetches or checks its
+    model through the hub) never reaches the user's log: dropped from ``logging`` and from ``warnings`` while the model
+    loads. Rushes never reads or asks for a token; other hub messages still show.
+
+    The hub makes its module loggers and its own handler lazily, inside the load, so per-logger or per-handler filters
+    set on entry miss some; instead every record of a ``huggingface_hub*`` logger that names the token is dropped
+    where ``logging.Logger.handle`` starts, before any filter or handler sees it, for as long as a context is open."""
+    global _hub_depth
+    with _hub_lock:
+        if _hub_depth == 0:
+            logging.Logger.handle = _quiet_handle  # type: ignore[method-assign]
+        _hub_depth += 1
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r"(?is).*(HF_TOKEN|unauthenticated requests)")
+            yield
+    finally:
+        with _hub_lock:
+            _hub_depth -= 1
+            if _hub_depth == 0:
+                logging.Logger.handle = _ORIG_HANDLE  # type: ignore[method-assign]
+
+
 def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
     try:
         from faster_whisper import WhisperModel  # noqa: PLC0415
@@ -194,12 +242,14 @@ def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dic
     root = os.environ.get("RUSHES_MODELS")
     log(f"transcribe: faster-whisper {ctx.p('transcribe.model')} on {device}/{ctype}")
     try:
-        model = WhisperModel(ctx.p("transcribe.model", "small"), device=device, compute_type=ctype, download_root=root)
+        with _quiet_hub():
+            model = WhisperModel(ctx.p("transcribe.model", "small"), device=device, compute_type=ctype, download_root=root)
     except Exception as e:  # noqa: BLE001  GPU init failure -> CPU fallback
         if device == "cpu":
             raise
         log(f"transcribe: {device} failed ({e}); falling back to CPU")
-        model = WhisperModel(ctx.p("transcribe.model", "small"), device="cpu", compute_type="int8", download_root=root)
+        with _quiet_hub():
+            model = WhisperModel(ctx.p("transcribe.model", "small"), device="cpu", compute_type="int8", download_root=root)
     lang = ctx.p("transcribe.language", "en")
     # Decode here and hand over samples: given a path, faster-whisper decodes through PyAV, whose
     # keyword API changed under it (av 19 dropped metadata_errors) and broke clean installs.

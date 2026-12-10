@@ -6,6 +6,13 @@ next to the target, checks size and sha256, and renames into place, so a wrong o
 ``model_path`` is offline: it returns the verified location or raises ``missing_tool`` with the fetch command.
 A plugin-tier model (non-permissive licence) needs ``accept_licence``. If upstream removes a file the entry is
 ``unavailable`` and engines report it (DESIGN section 19).
+
+The **core set** (``core_set: true`` in the registry; `core_ids`) is the small, permissively licensed models a default
+run uses (face finding, face landmarks, the MediaPipe segmenters): ``rushes models fetch --core`` fetches them all, and
+``rushes doctor`` names that command while any is missing. A run never downloads on its own: when a stage degrades
+for a missing model, `degraded` logs one WARNING per run with the command and emits a ``notice`` event (``fix``) for
+the GUI. With ``models.auto_fetch_core = true`` in the profile it fetches the model instead, on first need, with
+progress events.
 """
 
 from __future__ import annotations
@@ -15,16 +22,24 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
 
 from .cache import atomic_write
 from .contract import RushesError
-from .util import user_cache_dir
+from .util import log, user_cache_dir
+
+if TYPE_CHECKING:
+    from .pipeline import Ctx
 
 CHUNK = 1 << 20
 TIMEOUT_S = 60
+CORE_CMD = "rushes models fetch --core"
+# progress(model id, file name, bytes so far, file size): called per chunk while a file downloads
+Progress = Callable[[str, str, int, int], None]
 
 
 def models_dir() -> Path:
@@ -122,7 +137,7 @@ class _HttpsOnly(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _download(f: dict, dest: Path, mid: str) -> None:
+def _download(f: dict, dest: Path, mid: str, progress: Progress | None = None) -> None:
     _check_url(f["url"])
     req = urllib.request.Request(f["url"], headers={"user-agent": "rushes-models"})
     try:
@@ -135,6 +150,8 @@ def _download(f: dict, dest: Path, mid: str) -> None:
                     out.write(chunk)
                     if n > f["size"]:
                         break
+                    if progress is not None:
+                        progress(mid, f["name"], n, f["size"])
             if n != f["size"]:
                 raise RushesError(
                     "stage_failed",
@@ -162,7 +179,7 @@ def _download(f: dict, dest: Path, mid: str) -> None:
         raise RushesError("stage_failed", f"{mid}: download failed: {e}", fix="check the network and retry") from e
 
 
-def fetch(id: str, *, accept_licence: bool = False, registry: list[dict] | None = None) -> Path:
+def fetch(id: str, *, accept_licence: bool = False, registry: list[dict] | None = None, progress: Progress | None = None) -> Path:
     """Download and verify a model (the only network use); returns :func:`model_path`. Safe to repeat."""
     m = _entry(id, registry)
     if m["tier"] != "core" and not accept_licence:
@@ -177,5 +194,78 @@ def fetch(id: str, *, accept_licence: bool = False, registry: list[dict] | None 
         )
     for p, f in zip(_files(m), m["files"], strict=True):
         if not _intact(p, f, deep=True):
-            _download(f, p, id)
+            _download(f, p, id, progress)
     return model_path(id, registry=registry)
+
+
+# ------------------------------------------------------------------------------------------------- the core set
+def core_ids(registry: list[dict] | None = None) -> list[str]:
+    """The core set: entries flagged ``core_set: true`` that are permissive (``tier: core``) and still available."""
+    reg = load() if registry is None else registry
+    return [m["id"] for m in reg if m.get("core_set") and m.get("tier") == "core" and not m.get("unavailable")]
+
+
+def missing_core(registry: list[dict] | None = None) -> list[str]:
+    """Core-set models that are not fetched (offline)."""
+    reg = load() if registry is None else registry
+    return [i for i in core_ids(reg) if status(_entry(i, reg)) != "fetched"]
+
+
+def fetch_core(*, registry: list[dict] | None = None, progress: Progress | None = None) -> list[dict]:
+    """Fetch every missing core-set model (verified, as `fetch`); ``[{id, path}]`` of what was fetched."""
+    reg = load() if registry is None else registry
+    return [{"id": i, "path": str(fetch(i, registry=reg, progress=progress))} for i in missing_core(reg)]
+
+
+def fix_for(ids: list[str], registry: list[dict] | None = None) -> str:
+    """The one command that fetches ``ids``: ``rushes models fetch --core`` when they are all in the core set."""
+    core = set(core_ids(registry))
+    if ids and all(i in core for i in ids):
+        return CORE_CMD
+    return "; ".join(f"rushes models fetch {i}" for i in ids) or CORE_CMD
+
+
+def degraded(ctx: Ctx, ids: list[str], what: str, *, fix: str | None = None) -> bool:
+    """A stage is about to degrade (``what``) because models ``ids`` are not downloaded.
+
+    With ``models.auto_fetch_core`` on, fetch them now (permissive models only; progress events) and return True: the
+    caller tries again. Otherwise (or when the fetch fails) log one WARNING per run naming the command, emit a
+    ``notice`` event with the fix (``fix``, default `fix_for`), and return False. Never touches the network unless the
+    profile asked for it."""
+    ids = [i for i in dict.fromkeys(ids) if i]
+    if not ids:
+        return False
+    fix = fix or fix_for(ids)
+    problem = ""
+    failed = [i for i in ids if f"fetch-failed:{i}" in ctx.model_notices]
+    if ctx.p("models.auto_fetch_core", False) and failed:
+        problem = " (models.auto_fetch_core: the fetch failed earlier in this run)"
+    elif ctx.p("models.auto_fetch_core", False):
+        try:
+            reg = load()
+            for mid in ids:
+                if _entry(mid, reg).get("tier") != "core":
+                    raise RushesError("licence_blocked", f"{mid} is not a permissive model", fix=fix)
+                last = [-1.0]
+
+                def tell(m: str, name: str, done: int, total: int, _last: list[float] = last) -> None:
+                    frac = done / total if total else 1.0
+                    if frac - _last[0] >= 0.05 or done >= total:
+                        _last[0] = frac
+                        ctx.events.progress(message=f"fetching {m} ({name}): {frac:.0%} of {total / 1e6:.1f} MB")
+
+                fetch(mid, registry=reg, progress=tell)
+                log(f"models: fetched {mid} (models.auto_fetch_core)")
+            return True
+        except RushesError as e:
+            problem = f" (models.auto_fetch_core: {e.message})"
+            ctx.model_notices.update(f"fetch-failed:{i}" for i in ids)  # one try per model and run (no network)
+    seen = ctx.model_notices
+    names = ", ".join(ids)
+    msg = f"{what}: {'core model' if fix == CORE_CMD else 'model'}{'s' if len(ids) > 1 else ''} {names} "
+    msg += f"{'are' if len(ids) > 1 else 'is'} not downloaded{problem}"
+    if fix not in seen:
+        seen.add(fix)
+        log(f"WARNING: {msg}; run: {fix}")
+        ctx.events.notice("warning", msg, fix=fix, models=ids)
+    return False

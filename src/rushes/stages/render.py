@@ -21,6 +21,7 @@ from ..hardware import EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt
 from ..media import Colour, audio_streams, count_frames, fps_rational, output_colour, probe, video_stream
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_writer, stage
 from ..render import fastpath
+from ..render.camera import Seg
 from ..render.compose import (
     Source,
     WindowSources,
@@ -30,6 +31,7 @@ from ..render.compose import (
     encode_delivery,
     join_audio,
 )
+from ..render.moves_io import load_segments, moves_input
 from ..render.windows import limit_runs, split_windows
 from ..timeline import from_dicts, output_fps
 from ..util import log
@@ -43,25 +45,32 @@ def load_overlays(ctx: Ctx) -> list[dict]:
     return overlays_mod.load(ctx)
 
 
-def master_audio(ctx: Ctx) -> Path:
+def master_audio(ctx: Ctx, strict: bool = True) -> Path:
     """The audio the master carries: the sfx stage's ``work/mix_sfx.wav`` when its record names it (SFX placed), else
-    the audio stage's ``work/mix.wav`` (no SFX: exactly the audio a run without the sfx stage delivers)."""
+    the audio stage's ``work/mix.wav`` (no SFX: exactly the audio a run without the sfx stage delivers). ``strict``:
+    a named file that is missing fails (the render); otherwise its path is returned (the cache key: a miss)."""
     rec = ctx.w("sfx.json")
     if rec.exists() and "sfx" not in (ctx.p("stages.skip") or []):
         mix = str(read_artifact(rec, "sfx").get("mix") or "")
         if mix.startswith("work/") and mix != "work/mix.wav":
-            if not (ctx.outdir / mix).exists():  # never a silent fallback to the master without its SFX
+            if strict and not (ctx.outdir / mix).exists():  # never a silent fallback to the master without its SFX
                 raise StageFailed(f"{mix} is missing, but work/sfx.json says the master carries it", fix="rushes run --from sfx")
             return ctx.outdir / mix
     return ctx.w("mix.wav")
 
 
+def load_moves(ctx: Ctx) -> list[Seg]:
+    """The camera moves of work/moves.json as renderer segments (``stages.moves.load_segments``)."""
+    return load_segments(ctx)
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     fixed = ["edl.json", "picture.json", "captions.ass", "ingest.json", "redact.json"]
-    master = master_audio(ctx)  # sfx.json keys the render only when it carries SFX (mix_sfx.wav)
+    master = master_audio(ctx, strict=False)  # sfx.json keys the render only when it carries SFX (mix_sfx.wav)
     audio = [master] + ([ctx.w("sfx.json")] if master != ctx.w("mix.wav") else [])
     if mezzanine_writer(ctx):  # keyed on the writer's manifest, never on what happens to sit in work/mezz
         fixed.append(mezzanine.MANIFEST)
+    fixed += [p.name for p in moves_input(ctx)]  # only when a move is placed: off leaves the render key as it was
     clips = []
     try:
         clips = [Path(o["clip"]) for o in load_overlays(ctx) if o.get("clip")]
@@ -164,6 +173,7 @@ def window_path(
         pip=plan.get("pip") if cam else None,
         fontsdir=ctx.p("brand_values.font_dir") or None,
         colour=colour,
+        moves=load_moves(ctx),
     )
     rd = ctx.w(RENDER_DIR)
     for old in [*rd.glob("window_*"), *rd.glob("intro*"), *rd.glob("outro*"), *rd.glob("joined*"), *rd.glob("audio*")]:
@@ -254,6 +264,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         cam,
         float(ing.get("offsets", {}).get("main", 0.0)),
         colour,
+        load_moves(ctx),
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)
     used = fastpath.encode(ctx, graph, inputs, master_audio(ctx), fps, frames, ctx.o("master.mp4"), colour)

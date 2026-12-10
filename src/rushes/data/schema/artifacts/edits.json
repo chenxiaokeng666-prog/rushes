@@ -184,6 +184,38 @@
       },
       "description": "caption overrides: change the text of, or hide, the cue that starts on the word at take time t"
     },
+    "moves": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "enum": [
+              "push-in",
+              "punch-in",
+              "ken-burns"
+            ],
+            "description": "the move kind (the review pack's moves kind)"
+          },
+          "t": {
+            "type": "number",
+            "minimum": 0,
+            "description": "take time (s) the move starts at (the review pack's moves src)"
+          },
+          "hide": {
+            "const": true,
+            "description": "veto the move: the moves stage leaves it out"
+          }
+        },
+        "required": [
+          "kind",
+          "t",
+          "hide"
+        ],
+        "additionalProperties": false
+      },
+      "description": "camera-move vetoes (rushes feedback reject of a move: id): the moves stage leaves out the move of that kind starting at take time t"
+    },
     "graphics": {
       "type": "array",
       "items": {
