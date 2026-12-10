@@ -278,6 +278,9 @@ candidates = [0.82, 0.7, 0.16]
 busy = 0.06
 halo_above = 150
 
+[intro]
+place = "after_hook"
+
 [render]
 width = 1920
 height = 1080

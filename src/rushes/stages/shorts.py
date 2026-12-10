@@ -39,12 +39,12 @@ from ..contract import RushesError
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import audio_streams, count_frames, fps_rational, output_colour, probe, video_stream
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_writer, stage
-from ..render.compose import Source, WindowSources, _esc, compose_window, concat_windows, encode_delivery
+from ..render.compose import Source, WindowSources, _esc, compose_window, concat_windows, encode_delivery, run_chain
 from ..render.fastpath import cut_chain, delivery_choices, encode, piece_starts
 from ..render.windows import limit_runs, overlay_frames, split_windows
 from ..shorts_layout import caption_band, place_overlays, safe_box
 from ..shorts_reframe import crop_path, crop_y, sendcmd_lines
-from ..timeline import frame_pieces, from_dicts, output_fps
+from ..timeline import frame_pieces, from_dicts, intro_frame_range, output_fps
 from ..util import log, norm_words
 from .captions import build_subs, caption_cfg, chunk_words, faces_in_output, reading_rules
 from .cut import out_time
@@ -182,7 +182,8 @@ def _inputs(ctx: Ctx) -> list[Path]:
         clips = [Path(o["clip"]) for o in overlays_mod.load(ctx) if o.get("clip")]
     except Exception:  # noqa: BLE001 - a broken manifest is reported by the stage itself
         clips = []
-    return [ctx.w(f) for f in fixed] + overlays_mod.files(ctx) + clips + [ctx.o("qa.json"), ctx.take / "edits.json"]
+    intro = [Path(str(ctx.p("render.intro"))).expanduser()] if ctx.p("render.intro") else []
+    return [ctx.w(f) for f in fixed] + overlays_mod.files(ctx) + clips + intro + [ctx.o("qa.json"), ctx.take / "edits.json"]
 
 
 def drop_mezzanine(ctx: Ctx) -> None:
@@ -204,7 +205,14 @@ def drop_mezzanine(ctx: Ctx) -> None:
     reads=[
         *("shorts", "captions", "brand_values", "picture", "platforms"),
         *("hardware.accel", "hardware.encode", "hardware.codec", "hardware.quality", "render.audio_bitrate"),
-        *("cache.range_max_gb", "camoverlay.enabled", "graphics.enabled", "render.keep_mezzanine", *MEZZANINE_KEYS),
+        *(
+            "cache.range_max_gb",
+            "camoverlay.enabled",
+            "graphics.enabled",
+            "render.intro",
+            "render.keep_mezzanine",
+            *MEZZANINE_KEYS,
+        ),
     ],
     inputs=_inputs,
     outputs=["out/shorts.json"],
@@ -294,6 +302,47 @@ def _check(dst: Path, frames: int, fps: float) -> None:
         raise StageFailed(f"{dst.name}: audio lasts {da:.3f} s, the picture {dv:.3f} s", kind="gate_failed")
 
 
+def _intro_run(ctx: Ctx, edl: dict, f0: int, f1: int) -> tuple[int, Source] | None:
+    """The part of an after-hook sting intersecting ``[f0, f1)``, in that window's frame coordinates."""
+    span = intro_frame_range(edl)
+    if span is None:
+        return None
+    clip = Path(str(ctx.p("render.intro") or "")).expanduser()
+    if not clip.is_file():
+        raise StageFailed(f"intro clip not found: {clip}", fix="fix render.intro or set it to an empty string")
+    a, b = max(f0, span[0]), min(f1, span[1])
+    if b <= a:
+        return None
+    return a - f0, Source(str(clip), a - span[0], b - a)
+
+
+def _fit_redactions(
+    boxes: list[dict], t0: float, t1: float, f0: int, f1: int, intro: tuple[int, int] | None, fps: float
+) -> tuple[list[dict], float]:
+    """Map output-time redactions onto the legacy fit path's A-roll-only stream.
+
+    That stream has an intersecting after-hook sting removed until the fitted A-roll and sting are joined. Split a
+    box at the removed span and shift its post-sting frames left; source-frame box coordinates stay unchanged.
+    """
+    if intro is None:
+        return boxes, t1
+    n = f1 - f0
+    a, b = max(0, intro[0] - f0), min(n, intro[1] - f0)
+    if b <= a:
+        return boxes, t1
+    gap = b - a
+    mapped = []
+    for box in boxes:
+        q0 = max(0, round((float(box["t0"]) - t0) * fps))
+        q1 = min(n, round((float(box["t1"]) - t0) * fps))
+        for x0, x1, shift in ((q0, min(q1, a), 0), (max(q0, b), q1, gap)):
+            if x1 > x0:
+                hit = dict(box)
+                hit["t0"], hit["t1"] = t0 + (x0 - shift) / fps, t0 + (x1 - shift) / fps
+                mapped.append(hit)
+    return mapped, t0 + (n - gap) / fps
+
+
 def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
     """The v0.1 single pass from the source: ``shorts.fit`` blur (letterbox on a blurred fill), crop or pad."""
     S = ctx.profile.section("shorts")
@@ -303,12 +352,17 @@ def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
     colour = output_colour(video_stream(probe(ing["main"])))
     boxes = redact_mod.load(ctx)
     src_size = redact_mod.frame_size(ing["main"]) if boxes else (0, 0)
-    sub, joins = [], []  # joins: the short's own cuts in its output time (the master's pieces run back to back)
+    fps = output_fps(edl, ing)
+    f = float(fps_rational(fps))
+    F0, F1 = round(T0 * f), round(T1 * f)
+    sub, joins = [], set()
     for p in edl["pieces"]:
         a, b = max(p["out0"], T0), min(p["out1"], T1)
         if b - a > 0.04:
             sub.append({"src0": p["src0"] + a - p["out0"], "src1": p["src0"] + b - p["out0"]})
-            joins.append(b - T0)
+        for edge in (float(p["out0"]), float(p["out1"])):
+            if T0 < edge < T1:
+                joins.add(edge - T0)
     cfg = caption_cfg(
         ctx,
         W,
@@ -322,27 +376,50 @@ def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
         },
     )
     ass = ctx.w(f"short{k}.ass")
-    rules, rt = reading_rules(cfg["captions"], ing["fps"]), T1 - T0  # this fit renders at the ingest rate
-    build_subs(chunk_words(_caption_words(ctx, T0, T1), 18, 2, rules, joins[:-1], rt), cfg, W, H, rules=rules, runtime=rt).save(
-        str(ass)
-    )
-    fps = ing["fps"]
+    rules, rt = reading_rules(cfg["captions"], f), T1 - T0
+    build_subs(
+        chunk_words(_caption_words(ctx, T0, T1), 18, 2, rules, sorted(joins), rt), cfg, W, H, rules=rules, runtime=rt
+    ).save(str(ass))
     fd = ctx.p("brand_values.font_dir")
     main_off = float(ing.get("offsets", {}).get("main", 0.0))
     sp = frame_pieces([(x["src0"], x["src1"]) for x in sub], fps)  # frame-exact, like the master
-    blur = redact_mod.short_graph(boxes, "bin", "bout", *src_size, T0, T1, fps)
+    intro = _intro_run(ctx, edl, F0, F1)
+    fit_boxes, fit_t1 = _fit_redactions(boxes, T0, T1, F0, F1, intro_frame_range(edl), f)
+    blur = redact_mod.short_graph(fit_boxes, "bin", "bout", *src_size, T0, fit_t1, fps)
     pre = "".join("," + x for x in plan["pre"])
     graph = (  # redaction blurs run on the source frame, before the plan and the fit
         cut_chain("0:v", piece_starts(sp, fps, main_off), fps, "cut", "m")
         + (f";[cut]{colour.tag()}[bin];{';'.join(blur)};[bout]null{pre}[in];" if blur else f";[cut]{colour.tag()}{pre}[in];")
         + fit_chain(S["fit"], W, H)
-        + f";[out]ass='{_esc(ass)}'"
-        + (f":fontsdir='{_esc(fd)}'" if fd else "")
-        + ",format=yuv420p[v]"
     )
+    inputs = [["-i", ing["main"]]]
+    last = "out"
+    if intro is not None:
+        at, src = intro
+        before, after = at, sum(x.frames for x in sp) - at
+        labels = []
+        if before:
+            if after:
+                graph += f";[out]split=2[ar0][ar1];[ar0]trim=end_frame={before},setpts=PTS-STARTPTS[before]"
+            else:
+                graph += f";[out]trim=end_frame={before},setpts=PTS-STARTPTS[before]"
+            labels.append("[before]")
+        graph += ";" + run_chain("1:v", src.start, src.frames, fps, "sting_in", colour)
+        graph += ";" + fit_chain("pad", W, H).replace("[in]", "[sting_in]").replace("[out]", "[sting]")
+        labels.append("[sting]")
+        if after:
+            if before:
+                graph += f";[ar1]trim=start_frame={before},setpts=PTS-STARTPTS[after]"
+            else:
+                graph += ";[out]null[after]"
+            labels.append("[after]")
+        graph += f";{''.join(labels)}concat=n={len(labels)}:v=1:a=0[joined]"
+        last = "joined"
+        inputs.append(["-i", src.path])
+    graph += f";[{last}]ass='{_esc(ass)}'" + (f":fontsdir='{_esc(fd)}'" if fd else "") + ",format=yuv420p[v]"
     dst = ctx.o(f"short_{k}.mp4")
-    frames = sum(x.frames for x in sp)
-    used = encode(ctx, graph, [["-i", ing["main"]]], aud, fps, frames, dst, colour)
+    frames = F1 - F0
+    used = encode(ctx, graph, inputs, aud, fps, frames, dst, colour)
     _check(dst, frames, fps)
     return {"file": str(dst), "encoder": used, "frames": frames}
 
@@ -380,6 +457,10 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
         m = mezz.get(i)
         src = Source(str(m), a - p.f0, b - a) if m else Source(ing["main"], max(0, round((p.src0 + off) * f)) + a - p.f0, b - a)
         base.append((a - S0, src))
+    intro = _intro_run(ctx, edl, S0, S1)
+    if intro is not None:
+        base.append(intro)
+        base.sort(key=lambda item: item[0])
     sw, sh = display_size(Path(ing["main"]))
     sw, sh = sw // 2 * 2, sh // 2 * 2
     # the crop path: the face track in Short time, sentence groups, the edit's cuts
