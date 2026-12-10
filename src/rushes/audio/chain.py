@@ -31,7 +31,18 @@ import soundfile as sf
 from scipy import signal
 from scipy.ndimage import minimum_filter1d
 
-from ..audiolab import HF_CUT, LOWMID, band_ratio, frames, lag_samples, limiter_share, measure, pause_mask, speech_hf_ratio
+from ..audiolab import (
+    BOOM_CUT,
+    HF_CUT,
+    LOWMID,
+    band_ratio,
+    frames,
+    lag_samples,
+    limiter_share,
+    measure,
+    pause_mask,
+    speech_hf_ratio,
+)
 from ..util import log, which
 from .dsp import (
     STEP_S,
@@ -64,6 +75,8 @@ CENTRE = float(np.sqrt(0.5))  # the mono voice centred in the stereo master: -3 
 BED_HEADROOM = 1.0  # dB: with soundscape beds, the most master gain over what the voice alone needs
 SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
 CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
+BELL_LOW = 160.0  # Hz: the warmth bell's lowest centre, above qa's boom band (under 150 Hz)
+BOOM_RISE = 0.2  # dB: the warmth bell lifts the speech share under 150 Hz at most this (qa boom allows 1 over the source)
 SIB_LOW = 4500.0  # Hz: the de-esser band never reaches under this (the presence band stays whole)
 DEESS_REL = -3.0  # dB: the de-esser also acts where its band comes within this of the broadband level (an "s")
 TONE_TOL = 0.5  # dB: tone match leaves the voice alone while it is at most this much brighter than the source
@@ -395,11 +408,24 @@ def warmth(
     over the source ``ref`` (or over the input when no ``ref``), at most ``mud_max`` dB. The high-pass already removed
     the rumble under it."""
     f0 = voice_f0(x, sr) if f0 is None else f0
-    hz = float(np.clip(1.25 * f0, 120.0, 200.0)) if f0 else 150.0
+    hz = float(np.clip(1.25 * f0, BELL_LOW, 200.0)) if f0 else BELL_LOW
     y = signal.sosfilt(peaking_sos(hz, 0.8, float(shelf_db), sr), x).astype(np.float32) if shelf_db else x
-    info: dict = {"f0_hz": f0, "bell_hz": round(hz, 1), "bell_db": float(shelf_db), "mud_db": 0.0}
+    reasons = []
     if not f0:  # no pitch to centre on (too few voiced frames): the middle of the chest range, and say so
-        info["bell_reason"] = "no measurable pitch (fewer than 5 voiced frames): the default centre, 150 Hz"
+        reasons.append(f"no measurable pitch (fewer than 5 voiced frames): the default centre, {BELL_LOW:g} Hz")
+    if shelf_db:  # never boomier: a bell that lifts the share under 150 Hz by more than BOOM_RISE is eased
+        b0 = band_ratio(_speech_of(x, sr), sr, 0.0, BOOM_CUT)  # the bell's own lift, over its input
+        b1 = band_ratio(_speech_of(y, sr), sr, 0.0, BOOM_CUT)
+        if b0 is not None and b1 is not None and b1 - b0 > BOOM_RISE:
+            eased = round(float(shelf_db) * BOOM_RISE / (b1 - b0), 2)
+            reasons.append(
+                f"bell eased from {float(shelf_db):g} to {eased:g} dB: it lifted the share under 150 Hz by {b1 - b0:.1f} dB"
+            )
+            shelf_db = eased
+            y = signal.sosfilt(peaking_sos(hz, 0.8, shelf_db, sr), x).astype(np.float32)
+    info: dict = {"f0_hz": f0, "bell_hz": round(hz, 1), "bell_db": float(shelf_db), "mud_db": 0.0}
+    if reasons:
+        info["bell_reason"] = "; ".join(reasons)
     if mud_cut:
         base = band_ratio(_speech_of(x if ref is None else ref, sr), sr, *LOWMID)
         cut = 0.0
