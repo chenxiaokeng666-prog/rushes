@@ -112,6 +112,10 @@ def test_clean_verbatim_keeps_filler_and_repeat_around_sentence_punctuation(midd
         ("Weil Fliegen fliegen koennen.".split(), "de"),
         ("I had had enough.".split(), "en"),
         ("I know that that works.".split(), "en"),
+        ("Sign in in Chrome.".split(), "en"),
+        ("Leave it on on Monday.".split(), "en"),
+        ("What is that for for this test?".split(), "en"),
+        ("It is so so good.".split(), "en"),
     ],
 )
 def test_clean_verbatim_keeps_review_round_5_and_6_words(texts, lang):
