@@ -55,8 +55,9 @@ def test_align_words_moves_drifted_words_and_keeps_asr_times():
         assert w["t1"] > w["t0"]
         if k != 1:
             assert w["t0"] == pytest.approx(t, abs=0.021)
-    # the filler: the model never learnt fillers, so its spikes are not its sound; it spans the gap it must lie in
-    assert (out[1]["t0"], out[1]["t1"]) == (out[0]["t1"], out[2]["t0"])
+    # the filler: the model never learnt fillers, so its spikes are not its sound; its gap is where it must lie
+    assert (out[1]["gap_t0"], out[1]["gap_t1"]) == (out[0]["t1"], out[2]["t0"])
+    assert out[0]["t1"] <= out[1]["t0"] < out[1]["t1"] <= out[2]["t0"]  # its own times stay its letters' times
     assert out[2]["asr_t0"] == pytest.approx(2.8 - 0.9)
     assert all(a["t1"] <= b["t0"] for a, b in zip(out, out[1:]))  # no word ends after the next starts
 
@@ -275,18 +276,116 @@ def test_failed_middle_chunk_keeps_word_order(monkeypatch):
     assert all(out[k]["aligned"] for k in range(c, d))
 
 
-@settings(max_examples=60, deadline=None)
-@given(st.lists(st.floats(-1.5, 1.5), min_size=40, max_size=40), st.sets(st.integers(0, 39), max_size=12))
-def test_property_alignment_keeps_order(drift, wrong):
-    vocab = ["one", "two", "three", "four"]
-    truth = [(vocab[k % 4], 1.0 + 1.5 * k) for k in range(40)]
-    asr = [{"w": w, "t0": max(0.0, t + d), "t1": max(0.0, t + d) + 0.3} for (w, t), d in zip(truth, drift)]
+def noisy_emitter(words_at, T, rng, noise, steps):
+    """Like fake_emitter, with uneven letter spacing (1-3 frames, per word) and Gaussian noise on the log-probs."""
+    spikes = {}
+    for (w, t), step in zip(words_at, steps):
+        f = round(t / 0.02)
+        for k, tok in enumerate(align.tokens_of(w)):
+            spikes[f + step * k] = tok
+    lp = planted(T, spikes)
+    if noise:
+        lp = align.log_softmax(lp + rng.normal(0, noise, lp.shape))
+    return lambda x: lp
+
+
+TAKE_VOCAB = ["one", "two", "three", "four", "uh", "the", "a", "um", "seven", "2023"]
+
+
+@st.composite
+def drifted_takes(draw):
+    n = draw(st.integers(20, 50))
+    t, truth = 1.0, []
+    for _ in range(n):
+        truth.append((draw(st.sampled_from(TAKE_VOCAB)), round(t, 2)))
+        t += draw(st.sampled_from([0.3, 0.5, 0.8, 1.2, 2.0]))
+    asr = []
+    for w, tt in truth:
+        d = draw(st.floats(-1.5, 1.5)) if draw(st.booleans()) else draw(st.floats(-0.2, 0.2))
+        a0 = max(0.0, tt + d)
+        asr.append({"w": w, "t0": round(a0, 3), "t1": round(a0 + draw(st.floats(0.1, 0.5)), 3)})
     asr.sort(key=lambda w: w["t0"])  # the recogniser's own order is by time
-    planted = [("zebra" if k in wrong else w, t) for k, (w, t) in enumerate(truth)]
-    out, _n = align.align_words(np.zeros(16000 * 64, dtype=np.float32), asr, fake_emitter(planted, 3200))
+    rate = draw(st.sampled_from([0.0, 0.1, 0.3]))
+    wrong = {k for k in range(n) if draw(st.floats(0, 1)) < rate}
+    planted_words = [("zebra" if k in wrong else w, tt) for k, (w, tt) in enumerate(truth)]
+    steps = [draw(st.sampled_from([1, 2, 3])) for _ in range(n)]
+    noise = draw(st.sampled_from([0.0, 0.5, 1.5]))
+    seed = draw(st.integers(0, 2**16))
+    return asr, planted_words, steps, noise, seed, t + 3
+
+
+@settings(max_examples=150, deadline=None)
+@given(drifted_takes())
+def test_property_alignment_keeps_order(take):
+    """Recogniser drift up to 1.5 s, wrong words, noise and uneven letter spacing: the words keep the recogniser's
+    order; aligned words never overlap one another (unaligned words between them skipped) nor any unaligned word;
+    every word with letters ends after it starts."""
+    asr, planted_words, steps, noise, seed, dur = take
+    rng = np.random.default_rng(seed)
+    T = int(dur / 0.02)
+    out, _n = align.align_words(
+        np.zeros(int(16000 * dur), dtype=np.float32), asr, noisy_emitter(planted_words, T, rng, noise, steps)
+    )
     assert [w["w"] for w in out] == [w["w"] for w in asr]
-    assert all(x["t0"] <= y["t0"] + 1e-9 for x, y in zip(out, out[1:]))
-    assert all(w["t0"] <= w["t1"] for w in out)
+    assert all(x["t0"] <= y["t0"] + 1e-9 and x["t1"] <= y["t0"] + 1e-9 for x, y in zip(out, out[1:]))
+    placed = [w for w in out if w["aligned"]]
+    assert all(x["t1"] <= y["t0"] + 1e-9 for x, y in zip(placed, placed[1:]))
+    assert all(w["t1"] > w["t0"] for w in out if align.tokens_of(w["w"]))
+    for w in out:
+        if "gap_t0" in w:
+            assert w["gap_t0"] <= w["t0"] + 1e-9 and w["t1"] <= w["gap_t1"] + 1e-9
+
+
+def test_overlap_word_that_fails_again_is_placed_not_kept():
+    """Fuzz trial 98 of the round-2 review: the previous chunk's last word kept its old placement after failing its
+    re-alignment, while the new chunk's first word was placed inside it; the words between collapsed to zero."""
+    import random
+
+    r = random.Random(98)
+    rng = np.random.default_rng(98)
+    vocab = ["one", "two", "three", "four", "uh", "the", "a", "um", "seven"]
+    n, t, truth = r.randint(20, 60), 1.0, []
+    for _ in range(n):
+        truth.append((r.choice(vocab), round(t, 2)))
+        t += r.choice([0.3, 0.5, 0.8, 1.2, 2.0])
+    T = int((t + 3) / 0.02)
+    asr = []
+    for w, tt in truth:
+        d = r.uniform(-1.5, 1.5) if r.random() < 0.5 else r.uniform(-0.2, 0.2)
+        asr.append({"w": w, "t0": max(0.0, tt + d), "t1": max(0.0, tt + d) + r.uniform(0.1, 0.5)})
+    asr.sort(key=lambda w: w["t0"])
+    wrong = {k for k in range(n) if r.random() < r.choice([0, 0.1, 0.3])}
+    plant = [("zebra" if k in wrong else w, tt) for k, (w, tt) in enumerate(truth)]
+    spikes = {}
+    for w, tt in plant:
+        f, step = round(tt / 0.02), rng.choice([1, 2, 3])
+        for k, tok in enumerate(align.tokens_of(w)):
+            spikes[f + step * k] = tok
+    lp = planted(T, spikes)
+    noise = r.choice([0, 0.5, 1.5])
+    if noise:
+        lp = align.log_softmax(lp + rng.normal(0, noise, lp.shape))
+    out, _n = align.align_words(np.zeros(int(16000 * (t + 3)), dtype=np.float32), asr, lambda x: lp)
+    assert all(x["t1"] <= y["t0"] + 1e-9 for x, y in zip(out, out[1:]))
+    assert all(w["t1"] > w["t0"] for w in out if align.tokens_of(w["w"]))
+
+
+def test_a_kept_filler_does_not_cover_the_pause():
+    """An aligned filler keeps its letters' times in t0/t1 (the gap only in gap_t0/gap_t1): the cut still tightens
+    the long pause next to a filler it keeps, as it would with no filler there."""
+    from rushes.stages.cut import build_pieces
+
+    truth = [("we", 0.5), ("uh", 1.0), ("go", 3.6), ("now", 4.0)]
+    asr = [{"w": w, "t0": t, "t1": t + 0.2} for w, t in truth]
+    out, _n = align.align_words(np.zeros(16000 * 5, dtype=np.float32), asr, fake_emitter(truth, 250))
+    for i, w in enumerate(out):
+        w["i"] = i
+    assert out[1]["gap_t1"] == out[2]["t0"] and out[1]["t1"] < 1.5
+    sents = [{"id": 0, "t0": out[0]["t0"], "t1": out[-1]["t1"], "w0": 0, "w1": 3, "text": "we uh go now"}]
+    E = {"max_pause": 0.75, "pre_roll": 0.25, "post_roll": 0.32, "min_piece": 0.6}
+    pieces = build_pieces(out, {0}, sents, E)
+    assert len(pieces) == 2  # the 2 s pause after the kept "uh" is tightened
+    assert pieces[0]["src1"] < out[2]["t0"] - 1.0
 
 
 def test_no_verbatim_prompt_unless_alignment_will_run(ctx_factory):
@@ -311,9 +410,9 @@ def test_verbatim_prompt_in_auto_follows_the_align_mode(ctx_factory):
     assert verbatim_prompt(on, "none") is None
 
 
-def test_a_run_of_fillers_shares_the_gap_between_aligned_words():
+def test_each_filler_of_a_run_gets_the_whole_gap():
     truth = [("so", 0.4), ("uh", 1.0), ("um", 1.4), ("we", 2.4)]
     asr = [{"w": w, "t0": t, "t1": t + 0.2} for w, t in truth]
     out, _n = align.align_words(np.zeros(16000 * 4, dtype=np.float32), asr, fake_emitter(truth, 200))
     lo, hi = out[0]["t1"], out[3]["t0"]
-    assert out[1]["t0"] == lo and out[2]["t1"] == hi and out[1]["t1"] == out[2]["t0"] == pytest.approx((lo + hi) / 2, abs=0.001)
+    assert (out[1]["gap_t0"], out[1]["gap_t1"]) == (out[2]["gap_t0"], out[2]["gap_t1"]) == (lo, hi)

@@ -46,7 +46,7 @@ Alternatives:
 | `cut.fade_ms` | `30` | Audio fade at every cut, in ms. Applied by `audio`. |
 | `cut.silence_db` | `-35.0` | `silence` and `auto-editor` engines: level (dBFS) below which audio counts as silence. |
 | `cut.max_cuts_per_min` | `12.0` | Warn when there are more jump cuts per minute than this. Joins a word-level trim made are counted apart (`trims.json` `joins`, and the cut's log line), not here. |
-| `cut.fillers` | `"keep"` | `remove`: cut filler sounds (uh, um, er; per language) inside kept sentences. `keep`: list them in `work/trims.json` only. `talking-head` and `short-vertical` set `remove` (with `cut.false_starts`); `vlog` and the rest keep. |
+| `cut.fillers` | `"keep"` | `remove`: cut filler sounds (uh, um, er; per language) inside kept sentences. `keep`: list them in `work/trims.json` only. `talking-head`, `short-vertical` and `screen-tutorial` set `remove` (with `cut.false_starts`); `vlog` and the rest keep. |
 | `cut.repeats` | `"keep"` | Immediate repeats ("the the"): `keep` or `remove`. |
 | `cut.false_starts` | `"keep"` | An abandoned phrase restarted ("if you are, if you have"): `keep` or `remove`. |
 | `cut.filler_words` | `[]` | Extra words that count as fillers for this speaker (the built-in lists hold sounds only). |
@@ -103,7 +103,7 @@ pieces, beyond the same slack (two frames, at most a quarter of the word): what 
 | `cut0`, `cut1` | the source span actually removed (cut only) |
 | `vetoed_by` | the `keep_trims` entry that kept it when the words had moved (below) |
 
-and, for the whole file: `timing`, `kinds`, `removed_s`, `joins` (joins the cut trims made) and `unmatched_vetoes`.
+and, for the whole file: `timing`, `kinds`, `removed_s`, `joins` (joins the cut trims made), `unmatched_vetoes` and `aligned_share` (share of the words alignment placed; absent without alignment).
 
 Keep one (veto) in `edits.json` by its anchor or id; only the cut and later stages re-run:
 
@@ -137,7 +137,7 @@ rushes run <take> --profile talking-head --set cut.engine=silence --set cut.sile
 rushes run <take> --profile talking-head --set cut.engine=auto-editor --only cut
 ```
 
-`talking-head` and `short-vertical` remove fillers and false starts inside sentences. Repeats too, or none of them:
+`talking-head`, `short-vertical` and `screen-tutorial` remove fillers and false starts inside sentences. Repeats too, or none of them:
 
 ```
 rushes run <take> --profile talking-head --set cut.repeats=remove

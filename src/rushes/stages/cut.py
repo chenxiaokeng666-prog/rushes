@@ -203,8 +203,9 @@ def validate(
         rej.append("stutter: a piece shorter than 120 ms")
     for i in sorted(removed):
         w = words[i]
-        d = w["t1"] - w["t0"]
-        inside = sum(max(0.0, min(p["src1"], w["t1"]) - max(p["src0"], w["t0"])) for p in pieces)
+        t0, t1 = trimlib.sound_span(w)
+        d = t1 - t0
+        inside = sum(max(0.0, min(p["src1"], t1) - max(p["src0"], t0)) for p in pieces)
         if d > 0 and inside - trimlib.removed_slack(d) >= 0.5 * d:
             rej.append(f"removed word '{w['w']}' at {w['t0']:.2f}s is at least half inside the pieces")
             break
@@ -335,7 +336,7 @@ TRIM_KEYS = (("filler", "fillers"), ("repeat", "repeats"), ("false_start", "fals
 
 def pf5_notice(profile) -> None:  # noqa: ANN001 - rushes.profiles.Profile
     """One log line when ``cut.fillers`` / ``cut.false_starts`` = remove comes from a built-in profile and no layer of
-    the user's set it: v0.3 turned them on in talking-head and short-vertical (PF5), and nobody should be surprised."""
+    the user's set it: v0.3 turned them on in talking-head, short-vertical and screen-tutorial (PF5), and nobody should be surprised."""
     from ..profiles import BUILTIN  # noqa: PLC0415
 
     on = []
@@ -413,7 +414,20 @@ def word_trims(
     return found, removed, timing, unmatched
 
 
-def write_trims(ctx: Ctx, found: list[dict], timing: str, joins: int = 0, unmatched: list[str] | None = None) -> None:
+def aligned_share(words: list[dict]) -> float | None:
+    """Share of the words alignment placed (``aligned: true``), or None when alignment did not run."""
+    flags = [w["aligned"] for w in words if "aligned" in w]
+    return round(sum(flags) / len(flags), 4) if flags else None
+
+
+def write_trims(
+    ctx: Ctx,
+    found: list[dict],
+    timing: str,
+    joins: int = 0,
+    unmatched: list[str] | None = None,
+    share: float | None = None,
+) -> None:
     keys = ("anchor", "id", "rush", "reason", "w0", "w1", "t0", "t1", "words", "action", "why", "vetoed_by", "cut0", "cut1")
     items = [{k: t[k] for k in keys if k in t} for t in found]
     spans = sorted({(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"})
@@ -426,6 +440,8 @@ def write_trims(ctx: Ctx, found: list[dict], timing: str, joins: int = 0, unmatc
     }
     if unmatched:
         doc["unmatched_vetoes"] = list(unmatched)
+    if share is not None:
+        doc["aligned_share"] = share
     write_artifact(ctx.w("trims.json"), "trims", doc)
 
 
@@ -500,7 +516,8 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         edl["trimmed_words"] = sorted(removed)  # word-level trims (work/trims.json): captions leave these words out
     write_artifact(ctx.w("edl.json"), "edl", edl)
     joins = trim_joins(pieces, [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"])
-    write_trims(ctx, found, timing, joins, unmatched)
+    share = aligned_share(words)
+    write_trims(ctx, found, timing, joins, unmatched, share)
     if ctx.p("render.export_timeline", True):
         if not write_otio(pieces, ing["fps"], ing["main"], ctx.o("timeline.otio")):
             write_cmx_edl(pieces, ing["fps"], Path(ing["main"]).name, ctx.o("timeline.edl"))
@@ -508,6 +525,7 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         f"cut ({eng}): {len(pieces)} pieces, {ing['duration']:.1f}s -> {total:.1f}s, {len(cut)} sentences cut, "
         f"{len(chs)} chapters"
         + (f", {sum(t['action'] == 'cut' for t in found)} of {len(found)} word-level trims cut ({joins} joins)" if found else "")
+        + (f", {share:.0%} of words aligned" if share is not None else "")
         + (f"; warnings: {warn}" if warn else "")
     )
     if rej:

@@ -191,11 +191,18 @@ def removed_slack(duration: float) -> float:
     return min(2 * FRAME_SLACK, 0.25 * duration)
 
 
+def sound_span(w: dict) -> tuple[float, float]:
+    """Where a word's sound is, for judging a removal: an aligned filler's gap (``gap_t0``/``gap_t1``, see
+    ``rushes.align``: its letters' times are not its sound), else its times."""
+    return float(w.get("gap_t0", w["t0"])), float(w.get("gap_t1", w["t1"]))
+
+
 def outside_too_much(w: dict, c0: float, c1: float, extra: float = 0.0) -> bool:
-    """Whether removed word ``w`` lies half or more (beyond ``removed_slack``) outside the removal ``[c0, c1]``;
-    ``extra``: what snapping may still add to the kept side."""
-    d = w["t1"] - w["t0"]
-    out = max(0.0, min(c0, w["t1"]) - w["t0"]) + max(0.0, w["t1"] - max(c1, w["t0"]))
+    """Whether removed word ``w`` (its ``sound_span``) lies half or more (beyond ``removed_slack``) outside the
+    removal ``[c0, c1]``; ``extra``: what snapping may still add to the kept side."""
+    t0, t1 = sound_span(w)
+    d = t1 - t0
+    out = max(0.0, min(c0, t1) - t0) + max(0.0, t1 - max(c1, t0))
     return d > 0 and out + extra - removed_slack(d) >= 0.5 * d
 
 
@@ -308,8 +315,11 @@ def refine(
         first, last = words[w0], words[w1]
         prev = words[w0 - 1] if w0 > 0 else None
         nxt = words[w1 + 1] if w1 + 1 < len(words) else None
-        lo = prev["t1"] + TAIL if prev else max(0.0, first["t0"] - 0.5)
-        hi = nxt["t0"] - HEAD if nxt else min(end, last["t1"] + 0.5)
+        # a kept filler next to the removal: its whole gap is kept (where in it its sound is, nothing says)
+        p_end = sound_span(prev)[1] if prev else 0.0
+        n_start = sound_span(nxt)[0] if nxt else end
+        lo = p_end + TAIL if prev else max(0.0, first["t0"] - 0.5)
+        hi = n_start - HEAD if nxt else min(end, last["t1"] + 0.5)
         why = None
         if hi - lo < min_trim:
             why = "tight"
@@ -320,11 +330,11 @@ def refine(
             b_start = (i0 + hot[-1] + 1) * hop if len(hot) else (lo + hi) / 2
             a_end, b_start = max(lo, min(a_end, hi)), min(hi, max(b_start, lo))
             if prev:
-                lo = max(lo, min(prev["t1"] + min_gap / 2, a_end))
-                a_end = max(lo, min(a_end, prev["t1"] + max_pause / 2))
+                lo = max(lo, min(p_end + min_gap / 2, a_end))
+                a_end = max(lo, min(a_end, p_end + max_pause / 2))
             if nxt:
-                hi = min(hi, max(nxt["t0"] - min_gap / 2, b_start))
-                b_start = min(hi, max(b_start, nxt["t0"] - max_pause / 2))
+                hi = min(hi, max(n_start - min_gap / 2, b_start))
+                b_start = min(hi, max(b_start, n_start - max_pause / 2))
             c0 = _quietest(env, hop, lo, a_end, prefer_late=False)
             c1 = _quietest(env, hop, b_start, hi, prefer_late=True)
             extra = FRAME_SLACK  # snapping may still widen the kept pieces by a frame

@@ -608,10 +608,10 @@ def test_cut_fingerprint_leaves_out_the_review_pack():
 def test_pf5_profiles_remove_fillers_and_false_starts():
     from rushes.profiles import load
 
-    for name in ("talking-head", "short-vertical"):
+    for name in ("talking-head", "short-vertical", "screen-tutorial"):
         p = load(name, hardware="cpu")
         assert (p.get("cut.fillers"), p.get("cut.false_starts"), p.get("cut.repeats")) == ("remove", "remove", "keep"), name
-    for name in ("base", "podcast-2cam", "screen-tutorial", "vlog", "gameplay"):
+    for name in ("base", "podcast-2cam", "vlog", "gameplay"):
         p = load(name, hardware="cpu")
         assert (p.get("cut.fillers"), p.get("cut.false_starts")) == ("keep", "keep"), name
 
@@ -660,3 +660,25 @@ def test_builtin_pf5_default_is_announced(tmp_path, capsys, monkeypatch):
     assert capsys.readouterr().err == ""
     pf5_notice(load("podcast-2cam", hardware="cpu"))  # keeps both: nothing to say
     assert capsys.readouterr().err == ""
+
+
+def test_trims_json_gives_the_aligned_share(tmp_path):
+    from rushes.artifacts import read_artifact
+    from rushes.stages.cut import build_edl
+
+    n = len(SPEECH)
+    ctx = make_ctx(tmp_path, aligned=[True] * (n - 1) + [False], **{"cut.fillers": "remove"})
+    build_edl(ctx)
+    assert read_artifact(ctx.w("trims.json"), "trims")["aligned_share"] == round((n - 1) / n, 4)
+    ctx2 = make_ctx(tmp_path / "b", timing="sidecar", **{"cut.fillers": "remove"})
+    build_edl(ctx2)
+    assert "aligned_share" not in read_artifact(ctx2.w("trims.json"), "trims")
+
+
+def test_the_guard_judges_a_filler_by_its_gap():
+    """An aligned filler's letters' times are not its sound; the removal must cover its gap (gap_t0/gap_t1)."""
+    w = {"w": "uh", "t0": 1.85, "t1": 1.90, "gap_t0": 1.20, "gap_t1": 2.30}
+    assert trims.sound_span(w) == (1.20, 2.30)
+    assert not trims.outside_too_much(w, 1.30, 2.25)
+    assert trims.outside_too_much(w, 1.80, 1.95)  # covers the letters, not the sound
+    assert trims.sound_span({"w": "so", "t0": 0.5, "t1": 0.7}) == (0.5, 0.7)

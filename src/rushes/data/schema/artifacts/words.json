@@ -36,6 +36,14 @@
             "type": "boolean",
             "description": "transcribe.align = ctc ran: whether this word's chunk aligned (false: recogniser times kept)"
           },
+          "gap_t0": {
+            "type": "number",
+            "description": "an aligned filler: start of the gap between the aligned words around it, where its sound must be (t0/t1 stay its letters' times)"
+          },
+          "gap_t1": {
+            "type": "number",
+            "description": "an aligned filler: end of that gap"
+          },
           "asr_t0": {
             "type": "number",
             "description": "the recogniser's start time (aligned transcripts)"

@@ -81,15 +81,26 @@ fail). Inside a passing chunk each word is judged too: the mean over the non-fil
 at least -1.7, and a non-filler word's own letters at least -6.0 (a lone wrong word among four right ones can lift its
 window; its own letters cannot). On the demo take right words' windows went down to -1.51 and own scores to -5.3
 ("a"); words swapped at random (20 %, 30 trials) had windows of -1.85 or less and own scores below -6.0 97 % of the
-time. A word that fails keeps the recogniser's times. Every word in `work/words.json` says `aligned: true` or `false`
+time. A second speaker (another public-domain NASA GSFC interview, 300 s, 700 words) held the same bars with
+less room: 683 of 700 words aligned, the 17 that did not (2.4 %) sat in repeats ("the, the"), around a lone
+filler or in a chunk the recogniser had misplaced, with windows down to -2.12; swapped words were caught 98 % of the
+time (windows below -1.7 92 %, own scores below -6.0 95 %). A right word that fails costs little (it keeps its
+recogniser times and a trim next to it is not cut); a wrong word placed costs a bad cut, so the bars stay where they
+are. A word that fails keeps the recogniser's times. Every word in `work/words.json` says `aligned: true` or `false`
 and keeps the recogniser's `asr_t0`/`asr_t1`.
 
-The words stay in the recogniser's order, never re-sorted: a word that did not align is clamped between the aligned
-words around it, the chunk after a failed one never searches before that chunk's recogniser end (less 0.5 s), and
-each chunk aligns the previous chunk's last word again (placed at a chunk's end with nothing after it, a word can run
-late and push the next chunk's first words late; on the demo take "right?" ran 0.6 s into "So Montreal"). An aligned
-filler spans the whole gap between the aligned words around it (a run of fillers shares it): its letters' spikes are
-not its sound, the gap is where it must be, and `cut` finds the sound in it.
+The words stay in the recogniser's order, never re-sorted, and never overlap: a run of words that did not align sits
+between the aligned words around it (each its recogniser times clamped into that room; with under 20 ms a word, the
+aligned words around the run join it until there is room; a run whose clamped times collapse is spread evenly), the
+chunk after a failed one never searches before that chunk's recogniser end (less 1.4 s, the most the recogniser
+drifted on the demo take), and each chunk aligns the previous chunk's last word again (placed at a chunk's end with
+nothing after it, a word can run late and push the next chunk's first words late; on the demo take "right?" ran 0.6 s
+into "So Montreal"; if it fails there it is placed with the words that did not align, never kept where its new
+neighbours may now sit). An aligned filler keeps its letters' times in `t0`/`t1` and gets `gap_t0`/`gap_t1`, the
+whole gap between the aligned words around it: its letters' spikes are not its sound, the gap is where it must be.
+Only `cut`'s word-level trims read the gap (to find a removed filler's sound, and to keep a kept filler's gap out of a
+removal next to it); pause tightening, captions and loudness see the letters' times, so a kept filler never hides the
+pause around it. `work/trims.json` `aligned_share` (and the cut log line) says what share of words aligned.
 
 `transcribe.verbatim = auto` primes the recogniser only when the words will be aligned: without alignment (no model,
 no onnxruntime, a language without a model) the fillers could never be cut and would only show in the captions.

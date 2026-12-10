@@ -10,6 +10,7 @@
     "timing": {"enum": ["aligned", "asr", "sidecar", "none"], "description": "where the word times came from (trims are cut only on aligned or sidecar times)"},
     "kinds": {"type": "array", "items": {"enum": ["filler", "repeat", "false_start"]}, "description": "kinds the profile removes"},
     "removed_s": {"type": "number", "minimum": 0, "description": "source seconds the cut trims remove"},
+    "aligned_share": {"type": "number", "minimum": 0, "maximum": 1, "description": "share of the transcript's words alignment placed (aligned: true); absent when alignment did not run"},
     "joins": {"type": "integer", "minimum": 0, "description": "joins the cut trims made (counted apart from cut.max_cuts_per_min)"},
     "unmatched_vetoes": {"type": "array", "items": {"type": "string"}, "description": "edits.json keep_trims entries that name no trim (not even the same words within 150 ms)"},
     "items": {
