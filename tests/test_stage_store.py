@@ -104,3 +104,94 @@ def test_a_stored_file_changed_since_is_a_miss(ctx_factory):
     f = stage_store.entry(ctx, "analyze", "k1") / "files" / rels[0]
     f.write_bytes(b"\xff" * 4096)  # same size, other bytes
     assert stage_store.restore(ctx, "analyze", "k1") is None
+
+
+def _plant(ctx, key, files, record=None, stage="analyze"):
+    """A hand-written store entry: manifest naming ``files`` ({path: bytes}), stored under files/."""
+    import hashlib
+
+    d = stage_store.entry(ctx, stage, key)
+    rows = []
+    for rel, data in files.items():
+        p = d / "files" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        rows.append({"path": rel, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    man = {"schema": stage_store.SCHEMA, "stage": stage, "key": key, "files": rows, "record": record or {}}
+    (d / stage_store.MANIFEST).write_text(json.dumps(man))
+    return d
+
+
+@pytest.mark.parametrize("bad", ["/tmp/escape.txt", "../escape.txt", "work/../../escape.txt", "work/./x", ""])
+def test_a_manifest_path_outside_the_run_folder_is_refused(ctx_factory, tmp_path, bad):
+    """Review: a planted manifest never makes restore write outside the run folder."""
+    ctx = ctx_factory()
+    _plant(ctx, "k1", {"work/ok.bin": b"ok"})
+    d = stage_store.entry(ctx, "analyze", "k1")
+    man = json.loads((d / stage_store.MANIFEST).read_text())
+    man["files"].append({"path": bad, "size": 1, "sha256": "0" * 64})
+    (d / stage_store.MANIFEST).write_text(json.dumps(man))
+    assert stage_store.restore(ctx, "analyze", "k1") is None
+    assert not (tmp_path / "escape.txt").exists() and not (ctx.outdir / "work" / "ok.bin").exists()
+
+
+def test_a_symlink_in_the_store_is_refused(ctx_factory, tmp_path):
+    ctx = ctx_factory()
+    d = _plant(ctx, "k1", {"work/a.bin": b"secret"})
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"secret")
+    (d / "files" / "work" / "a.bin").unlink()
+    (d / "files" / "work" / "a.bin").symlink_to(outside)
+    assert stage_store.restore(ctx, "analyze", "k1") is None
+
+
+def test_a_manifest_of_another_stage_is_refused(ctx_factory):
+    ctx = ctx_factory()
+    _plant(ctx, "k1", {"work/a.bin": b"x"}, stage="transcribe")
+    import shutil
+
+    shutil.move(stage_store.entry(ctx, "transcribe", "k1"), stage_store.entry(ctx, "analyze", "k1"))
+    assert stage_store.restore(ctx, "analyze", "k1") is None
+
+
+def test_restore_verifies_what_it_copies_and_commits_nothing_on_a_mismatch(ctx_factory, monkeypatch):
+    """Review: the file is hashed as it is copied (one read), so a change after a separate check cannot slip in; a
+    mismatch leaves the run folder untouched."""
+    ctx = ctx_factory()
+    _plant(ctx, "k1", {"work/a.bin": b"a" * 10, "work/b.bin": b"b" * 10})
+    real = stage_store.shutil.copyfileobj
+
+    def tamper(src, dst, *a, **k):  # the second file changes between any check and the copy
+        if getattr(src, "name", "").endswith("b.bin"):
+            dst.write(b"X" * 10)
+            return None
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(stage_store.shutil, "copyfileobj", tamper)
+    assert stage_store.restore(ctx, "analyze", "k1") is None
+    assert not (ctx.outdir / "work" / "a.bin").exists() and not (ctx.outdir / "work" / "b.bin").exists()
+
+
+def test_restore_holds_the_stage_lock_against_a_prune(ctx_factory, monkeypatch):
+    ctx = ctx_factory()
+    _plant(ctx, "k1", {"work/a.bin": b"a"})
+    held = []
+    real = stage_store._locked
+
+    def spy(stage_dir):
+        held.append(stage_dir)
+        return real(stage_dir)
+
+    monkeypatch.setattr(stage_store, "_locked", spy)
+    assert stage_store.restore(ctx, "analyze", "k1") == {}
+    assert held == [stage_store.root(ctx) / "analyze"]
+
+
+def test_the_store_imports_no_posix_only_module():
+    """Review: fcntl is POSIX only; the store locks through rushes.cache's portable lock."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(stage_store))
+    names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import | ast.ImportFrom) for a in n.names}
+    assert "fcntl" not in names and "msvcrt" not in names
