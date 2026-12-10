@@ -170,15 +170,29 @@ function stream(take, profile) {
     const f = path.join(runDir(take, profile), 'work', 'events.ndjson');
     const recorded = exists(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
     const events = withAgent(recorded).map(({ _hold, ...e }, i) => ({ ...e, seq: i }));
-    const liveCount = {};
-    for (const e of events) if (e.type === 'frame') liveCount[e.stage] = (liveCount[e.stage] ?? -1) + 1;
-    streams.set(k, { events, sockets: new Set(), liveCount });
+    const s = { events: [], sockets: new Set(), liveCount: {}, kept: {} };
+    for (const e of events) keep(s, e);
+    s.events = events;
+    streams.set(k, s);
   }
   return streams.get(k);
 }
+// Like serve (events.py): a frame event carries `kept`, its index among the stage's kept frames in this run (from 0,
+// at most KEEP_MAX); a new run starts over.
+const KEEP_MAX = 600;
+function keep(s, e) {
+  if (e.type === 'run_start') s.kept = {};
+  if (e.type !== 'frame') return;
+  s.liveCount[e.stage] = (s.liveCount[e.stage] ?? -1) + 1;
+  const k = s.kept[e.stage] ?? 0;
+  if (k < KEEP_MAX && e.kept === undefined) {
+    e.kept = k;
+    s.kept[e.stage] = k + 1;
+  }
+}
 function emit(s, e) {
+  keep(s, e);
   s.events.push(e);
-  if (e.type === 'frame') s.liveCount[e.stage] = (s.liveCount[e.stage] ?? -1) + 1;
   for (const ws of s.sockets) if (ws.readyState === 1) ws.send(JSON.stringify(e));
 }
 
@@ -284,21 +298,30 @@ function schedStatus(st) {
 const routes = [];
 const route = (method, pattern, fn) => routes.push({ method, re: new RegExp(`^${pattern.replace(/\{(\w+)\}/g, '(?<$1>[^/]+)')}$`), fn });
 
+// serve's _kept_frames: the frame events of the stage with `kept`, in the latest run, oldest first.
+function keptFrames(take, profile, stage) {
+  const evs = stream(take, profile).events;
+  const start = evs.findLastIndex((e) => e.type === 'run_start');
+  return evs.slice(Math.max(0, start)).filter((e) => e.type === 'frame' && e.stage === stage && Number.isInteger(e.kept)).map((e) => ({ k: e.kept, seq: e.seq, t_out: e.t_out ?? null, piece: e.piece ?? null, kind: e.kind }));
+}
 // Like serve: #22 frame history, the kept live frames of a stage, listed (envelope) and served by index.
 route('GET', '/api/takes/{take}/frames', (req, res, p, url) => {
   if (!takeOk(res, p.take, prof(url))) return;
   if (!CAPS.frame_history) return fail(res, 501, 'serve frames', 'usage', 'frame history is not available yet (GUI2 ask)', 'use the live frame');
   const stage = url.searchParams.get('stage') ?? '';
-  const evs = stream(p.take, prof(url)).events.filter((e) => e.type === 'frame' && e.stage === stage);
-  send(res, 200, env('serve frames', { stage, frames: evs.map((e, k) => ({ k, seq: e.seq, t_out: e.t_out ?? null, piece: e.piece ?? null, kind: e.kind })) }));
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(stage)) return fail(res, 400, 'serve frames', 'usage', `stage ${JSON.stringify(stage)}`, '?stage=<a stage name>, e.g. matte');
+  send(res, 200, env('serve frames', { stage, frames: keptFrames(p.take, prof(url), stage) }));
 });
 route('GET', '/media/{take}/{profile}/live/{stage}/{file}', (req, res, p) => {
   if (!takeOk(res, p.take, p.profile)) return;
   if (!CAPS.frame_history) return fail(res, 404, 'serve media', 'usage', 'no frame history', 'use the live frame');
-  const k = parseInt(p.file, 10);
+  const m = /^(\d{1,6})\.jpg$/.exec(p.file);
+  const k = m ? Number(m[1]) : -1;
   const dir = path.join(runDir(p.take, p.profile), 'mock', 'live', p.stage);
   const files = exists(dir) ? fs.readdirSync(dir).filter((x) => x.endsWith('.jpg')).sort((a, b) => parseInt(a) - parseInt(b)) : [];
-  if (!files.length || !Number.isFinite(k)) return fail(res, 404, 'serve media', 'usage', `no kept frame ${p.file} for ${p.stage}`, 'list them first');
+  // like serve: only an index a frame event of this run kept; the picture is FIXTURE-ONLY (the mock has a few stills
+  // per stage, so kept frame k shows one of them)
+  if (!files.length || !keptFrames(p.take, p.profile, p.stage).some((f) => f.k === k)) return fail(res, 404, 'serve media', 'usage', `not found: kept frame ${p.file.replace(/\.jpg$/, '')} of ${p.stage}`, 'list them with GET /api/takes/{take}/frames?stage=');
   sendFile(req, res, path.join(dir, files[k % files.length]), { 'Cache-Control': 'no-store' });
 });
 
@@ -407,7 +430,7 @@ route('GET', '/api/takes/{take}/review-pack', (req, res, p, url) => {
   const f = path.join(runDir(p.take, prof(url)), 'work', 'draft', 'review.json');
   return exists(f) ? send(res, 200, env('review-pack', arrangeFixture(readJson(f)))) : fail(res, 400, 'review-pack', 'usage', 'no work/edl.json yet', `rushes run ${p.take} --to cut`);
 });
-const fbKey = (p, url) => `${p.take}/${prof(url)}`;
+const fbKey = (p) => p.take; // like serve: one feedback file per take (<take>/feedback.json), whatever the profile
 const notYet = (res, cmd) => fail(res, 501, cmd, 'usage', 'feedback is not available yet (R3)', 'it comes with the R3 feedback step');
 // The rushes.feedback/1 shape (schema/artifacts/feedback.json), checked as strictly as the real file: no unknown keys.
 const FB_ID = /^(cut|removed|chapter|caption|move|music|ambience|sfx|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$/;
@@ -424,7 +447,7 @@ function moveParamsErrors(p) {
   if ('scale' in p && !(num(p.scale) && p.scale >= 1 && p.scale <= MOVE_SCALE_MAX)) errs.push(`params.scale must be a number 1-${MOVE_SCALE_MAX}`);
   return errs;
 }
-function feedbackErrors(b) {
+function feedbackErrors(b, pack = null) {
   const errs = [];
   if (!b || typeof b !== 'object') return ['not an object'];
   for (const k of Object.keys(b)) if (!['schema', 'decisions', 'notes', 'text', 'profile'].includes(k)) errs.push(`unknown key ${k}`);
@@ -436,7 +459,11 @@ function feedbackErrors(b) {
   }
   const seen = new Set();
   if (b.schema !== undefined && b.schema !== 'rushes.feedback/1') errs.push('schema must be rushes.feedback/1');
+  const ids = pack ? new Map(Object.values(pack).filter(Array.isArray).flat().filter((x) => x && typeof x.id === 'string').map((x) => [x.id, x])) : null;
   for (const [i, d] of (b.decisions ?? []).entries()) {
+    const entry = ids?.get(d.id);
+    // like serve (feedback.save): with a pack, each id must be one of it (without one, apply checks later)
+    if (ids && !entry) errs.push(`decision ${i}: unknown decision id ${JSON.stringify(d.id)}`);
     for (const k of Object.keys(d)) if (!FB_DEC_KEYS.has(k)) errs.push(`decision ${i}: unknown key ${k}`);
     if (seen.has(d.id)) errs.push(`decision ${d.id} appears twice`);
     seen.add(d.id);
@@ -448,7 +475,7 @@ function feedbackErrors(b) {
       const allowed = FB_CHANGE[String(d.id).split(':', 1)[0]] ?? [];
       if (!given.length || given.some((f) => !allowed.includes(f))) errs.push(`decision ${i}: change ${given.join(',') || '(nothing)'} not taken by ${d.id}`);
       if (d.params && String(d.id).startsWith('overlay:')) {
-        const owner = String(d.id).split(':')[1];
+        const owner = entry?.owner ?? String(d.id).split(':')[1]; // the pack entry's owner, as serve reads it
         for (const k of Object.keys(d.params)) if (!MOCK_SAFE_SET.has(`${owner}.${k}`)) errs.push(`decision ${i}: ${owner}.${k}: not a profile key a take may set (rushes.setkeys.SAFE_SET_KEYS)`);
       }
       if (String(d.id).startsWith('move:') && 'params' in d) errs.push(...moveParamsErrors(d.params).map((m) => `decision ${i}: ${m}`));
@@ -465,16 +492,17 @@ function feedbackErrors(b) {
 route('GET', '/api/takes/{take}/feedback', (req, res, p, url) => {
   if (!CAPS.feedback) return notYet(res, 'feedback show');
   if (!takeOk(res, p.take, prof(url))) return;
-  send(res, 200, env('feedback show', feedback.get(fbKey(p, url)) ?? { schema: 'rushes.feedback/1', decisions: [], notes: [] }));
+  send(res, 200, env('feedback show', feedback.get(fbKey(p)) ?? { schema: 'rushes.feedback/1', decisions: [], notes: [] }));
 });
 route('POST', '/api/takes/{take}/feedback', async (req, res, p, url) => {
   if (!CAPS.feedback) return notYet(res, 'feedback save');
   if (!takeOk(res, p.take, prof(url))) return;
   const b = await body(req);
-  const bad = feedbackErrors(b);
+  const pf = path.join(runDir(p.take, prof(url)), 'work', 'draft', 'review.json');
+  const bad = feedbackErrors(b, exists(pf) ? arrangeFixture(readJson(pf)) : null);
   if (bad.length) return fail(res, 400, 'feedback save', 'usage', `bad feedback: ${bad.join('; ')}`, 'use the ids and fields of the current review pack');
   const fb = { schema: 'rushes.feedback/1', ...(b.decisions ? { decisions: b.decisions } : { decisions: [] }), notes: b.notes ?? [], ...(b.text ? { text: b.text } : {}), ...(b.profile ? { profile: b.profile } : {}) };
-  feedback.set(fbKey(p, url), fb);
+  feedback.set(fbKey(p), fb);
   // like serve: the file is the take's own <take>/feedback.json
   send(res, 200, env('feedback save', { path: path.join(ROOT, p.take, 'feedback.json'), ...fb }));
 });
@@ -483,7 +511,7 @@ route('POST', '/api/takes/{take}/feedback', async (req, res, p, url) => {
 route('POST', '/api/takes/{take}/feedback/apply', (req, res, p, url) => {
   if (!CAPS.feedback) return notYet(res, 'feedback apply');
   if (!takeOk(res, p.take, prof(url))) return;
-  const fb = feedback.get(fbKey(p, url));
+  const fb = feedback.get(fbKey(p));
   if (!fb) return fail(res, 400, 'feedback apply', 'usage', `no feedback to apply: ${path.join(ROOT, p.take, 'feedback.json')} not found`, 'save feedback first');
   const busy = [...runs.values()].find((x) => x.take === p.take && x.profile === prof(url) && ['running', 'paused'].includes(x.state));
   if (busy) return fail(res, 409, 'feedback apply', 'locked', 'a run holds the run folder', `wait for run ${busy.run_id} or cancel it`);
@@ -673,7 +701,9 @@ function mockOutput(take, profile, rel) {
   const to = m.outputs?.[rel] ?? (rel === 'out/master.mp4' ? m.master : null);
   return to ? path.resolve(REPO, to) : null;
 }
-const KIND = (n) => (/\.(mp4|mov|mkv|webm)$/i.test(n) ? 'video' : /\.(jpe?g|png|webp|gif)$/i.test(n) ? 'image' : /\.json$/i.test(n) ? 'json' : 'text');
+// serve's _kind: by extension; `other` (HTML and SVG included) is sent as application/octet-stream
+const KINDS = [['video', /\.(mp4|mov|mkv|webm|m4v|avi|mts)$/i], ['image', /\.(jpe?g|png|webp|gif)$/i], ['audio', /\.(wav|flac|m4a|mp3|aac|ogg|opus)$/i], ['json', /\.json$/i], ['text', /\.(txt|srt|vtt|ass|ssa|md|csv|tsv|edl|log|xml|fcpxml|otio|ya?ml|toml)$/i]];
+const KIND = (n) => KINDS.find(([, re]) => re.test(n))?.[0] ?? 'other';
 function outputs(take, profile) {
   const rd = runDir(take, profile);
   const names = new Set(exists(path.join(rd, 'out')) ? fs.readdirSync(path.join(rd, 'out')) : []);
@@ -705,5 +735,9 @@ route('GET', '/media/{take}/{profile}/file/{name}', (req, res, p, url) => {
     res.writeHead(200, { 'Content-Type': `${KIND(p.name) === 'json' ? 'application/json' : 'text/plain'}; charset=utf-8`, 'Cache-Control': 'no-store', ...extra });
     return res.end(fs.readFileSync(f));
   }
-  sendFile(req, res, f, extra);
+  if (KIND(p.name) === 'other') {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', ...extra });
+    return res.end(fs.readFileSync(f));
+  }
+  sendFile(req, res, f, { 'Cache-Control': 'no-store', ...extra });
 });

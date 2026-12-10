@@ -6,6 +6,7 @@ and the final envelope, and pauses (SIGSTOP), resumes (SIGCONT) or cancels (SIGT
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -17,7 +18,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from ..cache import RunLock
 from ..contract import RushesError
@@ -93,6 +94,7 @@ class Runs:
         self.cwd = cwd
         self._runs: dict[str, Run] = {}
         self._lock = threading.Lock()
+        self._held: dict[Path, int] = {}  # run folders a server-side writer (feedback apply) holds: no run starts there
         self.prefix = [sys.executable, "-m", "rushes"]  # the CLI (tests put a stand-in here)
 
     def list(self) -> list[Run]:
@@ -105,6 +107,29 @@ class Runs:
     def live_for(self, outdir: Path) -> Run | None:
         return next((r for r in self.list() if r.outdir == outdir and r.state in LIVE), None)
 
+    @contextlib.contextmanager
+    def hold(self, outdir: Path) -> Iterator[None]:
+        """Hold ``outdir`` for a writer in this server (feedback apply): ``locked`` when a run this server accepted is
+        live there (registered under the same lock as ``start``, so also before its process has taken the folder
+        lock), and no run starts there until the block ends."""
+        key = Path(os.path.realpath(outdir))
+        with self._lock:
+            mine = next((r for r in self._runs.values() if Path(os.path.realpath(r.outdir)) == key and r.state in LIVE), None)
+            if mine:
+                raise RushesError(
+                    "locked",
+                    f"run {mine.run_id} of this server holds {outdir}",
+                    fix=f"wait, or POST /api/runs/{mine.run_id}/cancel",
+                )
+            self._held[key] = self._held.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._held[key] -= 1
+                if not self._held[key]:
+                    del self._held[key]
+
     def start(self, take: str, profile: str, outdir: Path, argv: list[str], events: bool = True) -> Run:
         """Start ``rushes <argv> --json --events fd:N``. ``locked`` when this server or any process holds the folder."""
         with self._lock:
@@ -115,6 +140,8 @@ class Runs:
                     f"run {mine.run_id} of this server holds {outdir}",
                     fix=f"wait, or POST /api/runs/{mine.run_id}/cancel",
                 )
+            if Path(os.path.realpath(outdir)) in self._held:
+                raise RushesError("locked", f"feedback is being applied in {outdir}", fix="wait a moment and start the run again")
             err = _locked(outdir)
             if err:
                 raise err

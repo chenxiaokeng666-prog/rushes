@@ -503,7 +503,7 @@ def apply_to_run(ctx: Any, base_profile: Any, *, force: bool = False, dry_run: b
     without the take's own values (they are checked again on top of it). Returns the command's data."""
     from . import review_pack  # noqa: PLC0415
     from .artifacts import _check, schema_id, write_artifact  # noqa: PLC0415
-    from .cache import RunLock  # noqa: PLC0415
+    from .cache import EditsLock, RunLock  # noqa: PLC0415
     from .overlays import live  # noqa: PLC0415
     from .profiles import with_take_values  # noqa: PLC0415
     from .signoff import where  # noqa: PLC0415
@@ -511,7 +511,7 @@ def apply_to_run(ctx: Any, base_profile: Any, *, force: bool = False, dry_run: b
 
     take, run = Path(ctx.take), Path(ctx.outdir)
     doc = load(take)
-    with RunLock(run):
+    with RunLock(run), EditsLock(take, shared=False):  # edits.json is the take's: every profile shares it
         pack = review_pack.build(
             run,
             take=take,

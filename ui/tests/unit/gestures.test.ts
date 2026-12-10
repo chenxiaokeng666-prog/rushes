@@ -6,6 +6,7 @@ import {
   baselineOf,
   cameraPlaces,
   clampCentre,
+  bandCrossing,
   clampView,
   gripX,
   CORNERS4,
@@ -152,5 +153,15 @@ describe('the captions grip keeps clear of the boxes on its row', () => {
         },
       ),
     );
+  });
+});
+
+describe('the captions band shows what it crosses', () => {
+  it('lists the boxes overlapping its rows', () => {
+    const lower = { x: 0.04, y: 0.74, w: 0.36, h: 0.14, id: 'lt' };
+    const cam = { x: 0.755, y: 0.6, w: 0.22, h: 0.375, id: 'cam' };
+    expect(bandCrossing([lower, cam], 0.72, 0.775).map((b) => b.id)).toEqual(['lt', 'cam']);
+    expect(bandCrossing([lower, cam], 0.3, 0.355)).toEqual([]);
+    expect(bandCrossing([{ ...cam, x: 0.97 }], 0.72, 0.775)).toEqual([]); // outside the band's width
   });
 });

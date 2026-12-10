@@ -245,3 +245,51 @@ class RunLock:
                 msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
             os.close(self._fd)
             self._fd = None
+
+
+class EditsLock:
+    """The take's ``edits.json`` is shared by every profile (each with its own run folder and ``RunLock``), so it has
+    its own lock, ``<take>/.edits.lock``: a run of any profile holds it shared for as long as it runs, and
+    ``rushes feedback apply`` holds it exclusively while it reads and rewrites edits.json. Two applies cannot
+    interleave, and apply never rewrites edits.json under a running stage; runs of several profiles still run
+    together. Non-blocking: a conflict is ``RushesError("locked")``. A take folder where the lock file cannot be
+    created (read-only) is not locked (edits.json cannot be written there either). On Windows only the exclusive
+    side locks (msvcrt has no shared locks)."""
+
+    def __init__(self, take: Path, *, shared: bool):
+        self.path = Path(take) / ".edits.lock"
+        self.shared = shared
+        self._fd: int | None = None
+
+    def __enter__(self) -> EditsLock:
+        if fcntl is None and self.shared:
+            return self
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError:
+            return self
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, (fcntl.LOCK_SH if self.shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            os.close(fd)
+            doing = "feedback is being applied to" if self.shared else "a run of this take is using"
+            raise RushesError(
+                "locked",
+                f"{doing} {self.path.parent / 'edits.json'}",
+                fix="wait for it to finish (any profile of the take), then try again",
+            ) from None
+        self._fd = fd
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._fd is not None:
+            if fcntl is not None:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            else:
+                os.lseek(self._fd, 0, 0)
+                msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+            os.close(self._fd)
+            self._fd = None

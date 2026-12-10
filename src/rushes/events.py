@@ -17,7 +17,6 @@ from __future__ import annotations
 import functools
 import json
 import os
-import shutil
 import sys
 import threading
 import time
@@ -107,6 +106,43 @@ def open_target(spec: str) -> TextIO:
         return open(spec, "a", buffering=1, encoding="utf-8")  # noqa: SIM115 (closed by Events.close)
     except OSError as e:
         raise RushesError("usage", f"--events {spec}: cannot write ({e.strerror})", fix=fix) from None
+
+
+def _keep_copy(frame: Path, live: Path, stage: str, k: int) -> None:
+    """Copy ``frame`` to ``live/<stage>/<k>.jpg`` (k 0 first clears the folder's older ``*.jpg``) without following a
+    link: a ``live/<stage>`` that is a link (or a file) is removed and made a real folder, the folder is used through a
+    descriptor opened with O_NOFOLLOW, and the copy is written to a temporary file and renamed over the target (a
+    link there is replaced, never written through)."""
+    d = live / stage
+    if os.path.islink(d) or (os.path.lexists(d) and not os.path.isdir(d)):
+        os.unlink(d)  # the link itself, never what it points to
+    d.mkdir(parents=True, exist_ok=True)
+    data = frame.read_bytes()
+    name, tmp = f"{k}.jpg", f".{k}.jpg.{os.getpid()}.tmp"
+    nofollow, directory = getattr(os, "O_NOFOLLOW", 0), getattr(os, "O_DIRECTORY", 0)
+    if not (nofollow and directory and os.open in os.supports_dir_fd):  # Windows: by path, links checked above
+        if k == 0:
+            for old in d.glob("*.jpg"):
+                old.unlink(missing_ok=True)
+        (d / tmp).write_bytes(data)
+        os.replace(d / tmp, d / name)
+        return
+    dfd = os.open(d, os.O_RDONLY | directory | nofollow)
+    try:
+        if k == 0:
+            for old in os.listdir(dfd):
+                if old.endswith(".jpg"):
+                    os.unlink(old, dir_fd=dfd)  # unlinks a link itself; never follows it
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o644, dir_fd=dfd)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+        finally:
+            os.close(fd)
+        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os.close(dfd)
 
 
 class Events:
@@ -383,13 +419,8 @@ class Events:
         k = self._kept.get(stage, 0)
         if k >= KEEP_MAX:
             return None
-        hist = frame.parent / stage
         try:
-            if k == 0 and hist.is_dir():
-                for old in hist.glob("*.jpg"):
-                    old.unlink(missing_ok=True)
-            hist.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(frame, hist / f"{k}.jpg")
+            _keep_copy(frame, frame.parent, stage, k)
         except OSError as e:
             log(f"events: live frame of {stage} not kept ({e})")
             return None

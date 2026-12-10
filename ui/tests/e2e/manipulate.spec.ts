@@ -67,6 +67,9 @@ test('drag the captions band up; arrow keys nudge it; it is saved as captions.po
   await page.mouse.up();
   const moved = page.getByRole('button', { name: /^Captions baseline: 7\d(\.\d)?%/ });
   await expect(moved).toBeVisible();
+  // at that height it crosses the camera (bottom right, 60%-97.5%): the band says so
+  await expect(moved).toHaveAttribute('aria-label', /, crosses the (lower-third and the )?camera;/);
+  await expect(page.locator('.band .crossing')).toContainText('camera');
   await moved.focus();
   await page.keyboard.press('ArrowDown');
   const label = (await page.getByRole('button', { name: /^Captions baseline:/ }).getAttribute('aria-label'))!;

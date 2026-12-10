@@ -195,3 +195,40 @@ def test_notice_event_validates_and_sits_inside_its_stage(run):
         validate({**n, "kind": "shout"})
     with pytest.raises(RushesError):
         validate({k: v for k, v in n.items() if k != "message"})
+
+
+def test_kept_frames_never_follow_a_stage_folder_link(run, tmp_path):
+    """work/live/<stage> as a link (to a photo folder, say): the link is replaced by the run's own folder; nothing
+    behind it is deleted or written."""
+    ev, sink, out, clock = run
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    (photos / "holiday.jpg").write_bytes(b"precious")
+    live = out / "work" / "live"
+    live.mkdir(parents=True)
+    import os
+
+    os.symlink(photos, live / "matte")
+    ev.stage_start("matte", "picture")
+    ev.frame(np.full((36, 64, 3), 90, np.uint8))
+    assert sorted(p.name for p in photos.iterdir()) == ["holiday.jpg"] and (photos / "holiday.jpg").read_bytes() == b"precious"
+    assert (live / "matte").is_dir() and not (live / "matte").is_symlink()
+    assert sorted(p.name for p in (live / "matte").iterdir()) == ["0.jpg"]  # no temp file left
+    ev.done("miss")
+
+
+def test_kept_frame_replaces_a_link_without_following_it(run, tmp_path):
+    ev, sink, out, clock = run
+    target = tmp_path / "t.jpg"
+    target.write_bytes(b"keep me")
+    hist = out / "work" / "live" / "matte"
+    hist.mkdir(parents=True)
+    import os
+
+    ev.stage_start("matte", "picture")
+    ev.frame(np.full((36, 64, 3), 90, np.uint8))
+    clock[0] += FRAME_EVERY_S
+    os.symlink(target, hist / "1.jpg")
+    ev.frame(np.full((36, 64, 3), 90, np.uint8))
+    assert target.read_bytes() == b"keep me" and not (hist / "1.jpg").is_symlink()
+    ev.done("miss")

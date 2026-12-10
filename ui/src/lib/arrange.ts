@@ -107,6 +107,13 @@ export const dragBaseline = (from: number, dy: number): number => clamp(r3(from 
 /** Arrow keys: a hundredth per press, a tenth with Shift. */
 export const nudgeBaseline = (from: number, dir: -1 | 1, big = false): number => dragBaseline(from, dir * (big ? 0.1 : 0.01));
 
+/** The boxes the captions band crosses: those overlapping its rows [top, bottom] within its width [lo, hi] (all
+ *  fractions of the picture). The studio shows the clash; where the captions really land is the captions stage's
+ *  call (it moves a cue that would cover an overlay). */
+export function bandCrossing<B extends { x: number; y: number; w: number; h: number }>(boxes: readonly B[], top: number, bottom: number, lo = 0.04, hi = 0.96): B[] {
+  return boxes.filter((b) => b.y < bottom && b.y + b.h > top && b.x < hi && b.x + b.w > lo);
+}
+
 /** Where the captions band's grip goes across the picture (0-1, its centre): the middle of the widest free span of
  *  the band's row, so it never lands on a lower third or the camera beside it. `row` is the grip's [top, bottom] and
  *  `w` its width, as fractions of the picture; a box only blocks when it overlaps that row. */

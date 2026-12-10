@@ -3,7 +3,7 @@
 // through the media endpoints, and says which text outputs need a newer server.
 import { ApiError, type Client } from './api';
 
-export type OutputKind = 'video' | 'image' | 'json' | 'text';
+export type OutputKind = 'video' | 'image' | 'audio' | 'json' | 'text' | 'other';
 export interface OutputFile {
   /** Path in the run folder, e.g. out/master.mp4. */
   path: string;
@@ -52,8 +52,15 @@ export function grouped(files: OutputFile[]): Partial<Record<Group, OutputFile[]
   return out;
 }
 
-export const kindOf = (path: string): OutputKind =>
-  /\.(mp4|mov|mkv|webm|m4v)$/i.test(path) ? 'video' : /\.(jpe?g|png|webp|gif)$/i.test(path) ? 'image' : /\.json$/i.test(path) ? 'json' : 'text';
+// serve's _kind (src/rushes/serve/app.py): by extension; `other` is sent as application/octet-stream
+const KINDS: [OutputKind, RegExp][] = [
+  ['video', /\.(mp4|mov|mkv|webm|m4v|avi|mts)$/i],
+  ['image', /\.(jpe?g|png|webp|gif)$/i],
+  ['audio', /\.(wav|flac|m4a|mp3|aac|ogg|opus)$/i],
+  ['json', /\.json$/i],
+  ['text', /\.(txt|srt|vtt|ass|ssa|md|csv|tsv|edl|log|xml|fcpxml|otio|ya?ml|toml)$/i],
+];
+export const kindOf = (path: string): OutputKind => KINDS.find(([, re]) => re.test(path))?.[0] ?? 'other';
 /** serve's preview endpoint takes images and videos only (MEDIA_EXT). */
 export const previewable = (path: string): boolean => kindOf(path) === 'video' || kindOf(path) === 'image';
 

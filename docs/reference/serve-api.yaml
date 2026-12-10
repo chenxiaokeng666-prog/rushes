@@ -232,7 +232,8 @@ paths:
       tags: [cli]
       summary: rushes feedback save <take> --file - (checks, then writes <take>/feedback.json; command "feedback save")
       description: |
-        Checked before anything is written (400 with a fix otherwise): the rushes.feedback/1 schema, at most 1 MiB,
+        Checked before anything is written (400 with a fix otherwise): the rushes.feedback/1 schema, at most 1 MiB
+        (refused from Content-Length, or once the body passes it, before it is all read); an unknown profile is profile_invalid,
         each id once, each decision against the run's current review pack (work/draft/review.json, when there is one:
         the id exists, the action and fields suit its section, overlay params are reviewed keys of their owner),
         move framing params, and the top-level `profile`: SAFE_SET_KEYS only, values valid for the profile schema.
@@ -247,7 +248,7 @@ paths:
   /api/takes/{take}/feedback/apply:
     post:
       tags: [cli]
-      summary: rushes feedback apply <take> (maps feedback.json onto edits.json; starts no run)
+      summary: rushes feedback apply <take> (maps feedback.json onto edits.json; starts no run). 409 while a run of the take (any profile) is live (edits.json is shared)
       parameters: [{$ref: "#/components/parameters/take"}, {$ref: "#/components/parameters/profile"}]
       requestBody:
         content:
@@ -404,7 +405,7 @@ paths:
   /media/{take}/{profile}/file/{name}:
     get:
       tags: [media]
-      summary: A file directly under out/ (a safe name; links refused). Text as text/plain, JSON as application/json
+      summary: "A file directly under out/ (a safe name; a link anywhere in the path refused, opened once without following one). Text as text/plain, JSON as application/json, media by type, anything else application/octet-stream"
       parameters:
         - {$ref: "#/components/parameters/take"}
         - {$ref: "#/components/parameters/profile_path"}

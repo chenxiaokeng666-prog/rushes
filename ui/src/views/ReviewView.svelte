@@ -16,6 +16,7 @@
   import {
     arrangeable, BASELINE_DEFAULT, baselineOf, cropRect, dragBaseline, dragCentre, earliestStage, FIT, framingOf, marginFor, nearest,
     nudgeBaseline, panBy, pinchScale, placeBox, placeLabel, resized, step, zoomAt, type Arrangeable, type Framing, type Place, type View,
+    bandCrossing,
     gripX,
   } from '../lib/arrange';
   import type { MoveEntry } from '../lib/types';
@@ -283,6 +284,8 @@
   const capBase = $derived(pack ? baselineOf(pack.captions) : BASELINE_DEFAULT);
   // the master / draft chip sits top left; a box shown there (the camera in that corner) sends it top right
   const chipMoved = $derived(activeBoxes.some((b) => { const x = live[b.id] ?? b.box; return x.x < 0.2 && x.y < 0.15; }));
+  // what the band crosses at its current height (shown; the captions stage decides where cues really land)
+  const crossed = $derived.by(() => (arrange ? bandCrossing(activeBoxes.map((b) => ({ ...placed(b), label: b.label })), band - capH, band).map((b) => b.label) : []));
   let stageW = $state(0);
   let stageH = $state(0);
   // the grip: about 96 x 44 px, centred on the band's middle line
@@ -533,18 +536,19 @@
               {/if}
               {#if arrange && pack?.captions.length}
                 <!-- the captions band: where every caption's last line sits (captions.position) -->
-                <div class="band" class:moved={!!bandChange} class:held={bandLive !== null} style="top:{(band - capH) * 100}%;height:{capH * 100}%">
+                <div class="band" class:moved={!!bandChange} class:held={bandLive !== null} class:clash={crossed.length > 0} style="top:{(band - capH) * 100}%;height:{capH * 100}%">
                   <!-- the grip is a pill in the widest free span of its row, clear of the lower third and the camera -->
                   <button
                     class="pill"
                     style="left:{gripLeft * 100}%"
-                    aria-label="Captions baseline: {Math.round(band * 1000) / 10}% of the height; drag up or down, or arrow keys"
+                    aria-label="Captions baseline: {Math.round(band * 1000) / 10}% of the height{crossed.length ? `, crosses the ${crossed.join(' and the ')}` : ''}; drag up or down, or arrow keys"
                     onpointerdown={bandDown}
                     onpointermove={bandMove}
                     onpointerup={bandUp}
                     onpointercancel={bandUp}
                     onkeydown={bandKey}
-                  ><Icon name="updown" size={14} />{Math.round(band * 1000) / 10}%</button>
+                  ><Icon name={crossed.length ? 'warn' : 'updown'} size={14} />{Math.round(band * 1000) / 10}%</button>
+                  {#if crossed.length}<span class="crossing">crosses the {crossed.join(' and the ')}</span>{/if}
                 </div>
               {/if}
               {#if dragging?.ar}
@@ -665,7 +669,14 @@
   .box .size { position: absolute; right: -52px; top: -52px; width: 44px; height: 44px; min-width: 44px; min-height: 44px; display: grid; place-items: center; background: none; border: none; padding: 0; cursor: nesw-resize; touch-action: none; }
   .box .size.l { right: auto; left: -52px; cursor: nwse-resize; }
   .box .size.b { top: auto; bottom: -52px; }
-  .box .size i { width: 16px; height: 16px; border-radius: 5px; background: var(--c-derived); border: 2px solid var(--c-bg); }
+  /* the grip reads as the box's own corner pulled outward: a bracket in the 8 px gap's corner nearest the box */
+  .box .size { align-items: end; justify-items: start; }
+  .box .size.l { justify-items: end; }
+  .box .size.b { align-items: start; }
+  .box .size i { width: 18px; height: 18px; border: 0 solid var(--c-derived); border-top-width: 4px; border-right-width: 4px; border-radius: 0 6px 0 0; filter: drop-shadow(0 0 1px var(--c-bg)); }
+  .box .size.l i { border-right-width: 0; border-left-width: 4px; border-radius: 6px 0 0 0; }
+  .box .size.b i { border-top-width: 0; border-bottom-width: 4px; border-radius: 0 0 6px 0; }
+  .box .size.l.b i { border-radius: 0 0 0 6px; }
   .stage { touch-action: none; }
   .content { position: absolute; inset: 0; transform-origin: 0 0; }
   .stage.zoomed video { cursor: grab; }
@@ -674,6 +685,9 @@
   .crop span { position: absolute; top: 4px; left: 4px; font-size: var(--fs-xs); padding: 1px 6px; border-radius: 4px; font-weight: 600; color: var(--c-bg); pointer-events: none; white-space: nowrap; }
   .crop .grab { position: absolute; inset: 0; width: 100%; height: 100%; background: none; border: none; touch-action: none; }
   .band.moved, .band.held { border-style: solid; border-color: var(--c-accent); }
+  .band.clash { border-color: var(--c-warn); background: color-mix(in srgb, var(--c-warn) 14%, transparent); }
+  .band.clash .pill { background: var(--c-warn); }
+  .band .crossing { position: absolute; right: 0; bottom: calc(100% + 4px); font: 600 var(--fs-xs) / 1.2 inherit; color: var(--c-bg); background: var(--c-warn); padding: 2px 8px; border-radius: 4px; white-space: nowrap; pointer-events: none; }
   .band.moved .pill, .crop.moved span { background: var(--c-accent); }
   .crop { position: absolute; border: 2px solid color-mix(in srgb, var(--c-picture) 85%, white); border-radius: 4px; box-shadow: 0 0 0 200vmax rgba(4, 5, 12, 0.5); }
   .crop span { background: var(--c-picture); }

@@ -102,3 +102,57 @@ def test_feedback_schema_takes_profile_and_move_framing():
     ):
         with pytest.raises(RushesError):
             _check("edits", {"schema": "rushes.edits/2", "moves": [bad]}, "x")
+
+
+def test_cli_save_refuses_an_oversized_file_or_stdin_before_reading_it(tmp_path, capsys, monkeypatch):
+    import io
+
+    take, run, _ = _synthetic_run(tmp_path)
+    big = tmp_path / "big.json"
+    with open(big, "wb") as f:
+        f.truncate(fb.MAX_BYTES + 10)
+    reads = []
+    real = type(big).read_bytes
+    monkeypatch.setattr(type(big), "read_bytes", lambda self: reads.append(self) or real(self))
+    rc, env = _cli(capsys, "feedback", "save", str(take), "--out", str(run), "--file", str(big))
+    assert rc == 2 and "too large" in env["error"]["message"] and not reads
+
+    class Stdin:
+        buffer = io.BytesIO(b"{" + b" " * (fb.MAX_BYTES + 10) + b"}")
+
+    monkeypatch.setattr("sys.stdin", Stdin())
+    rc, env = _cli(capsys, "feedback", "save", str(take), "--out", str(run), "--file", "-")
+    assert rc == 2 and "too large" in env["error"]["message"]
+    assert Stdin.buffer.tell() <= fb.MAX_BYTES + 1
+
+
+def test_edits_json_is_shared_by_every_profile_of_the_take(tmp_path):
+    """Apply holds the take's edits lock exclusively; a run of any profile holds it shared. Two applies (two
+    profiles, two run folders) cannot interleave, and apply never rewrites edits.json under a running stage."""
+    from rushes.cache import EditsLock
+
+    take = tmp_path / "take"
+    take.mkdir()
+    with EditsLock(take, shared=True), EditsLock(take, shared=True):  # runs of two profiles: fine together
+        with pytest.raises(RushesError) as e:
+            EditsLock(take, shared=False).__enter__()
+        assert e.value.kind == "locked" and "edits.json" in e.value.message
+    with EditsLock(take, shared=False):
+        with pytest.raises(RushesError):
+            EditsLock(take, shared=True).__enter__()
+        with pytest.raises(RushesError):
+            EditsLock(take, shared=False).__enter__()
+    with EditsLock(take, shared=False):
+        pass  # released
+
+
+def test_apply_refuses_while_another_profile_runs_the_take(tmp_path, capsys):
+    from rushes.cache import EditsLock
+
+    take, run, p = _synthetic_run(tmp_path)
+    (take / "feedback.json").write_text(json.dumps(_doc({"id": p["cuts"][0]["id"], "action": "reject"})))
+    with EditsLock(take, shared=True):  # a run of another profile (another run folder)
+        rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run))
+    assert rc != 0 and env["error"]["kind"] == "locked" and not (take / "edits.json").exists()
+    rc, env = _cli(capsys, "feedback", "apply", str(take), "--out", str(run))
+    assert rc == 0 and (take / "edits.json").exists()

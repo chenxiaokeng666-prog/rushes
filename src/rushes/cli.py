@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 import traceback
 from pathlib import Path
@@ -880,7 +881,7 @@ def cmd_feedback(args: argparse.Namespace) -> int:
             raise RushesError(
                 "usage", "feedback save needs --file", fix="rushes feedback save <take> --file feedback.json (- reads stdin)"
             )
-        raw = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
+        raw = _read_bounded(args.file, feedback.MAX_BYTES)
         try:
             doc = json.loads(raw)
         except ValueError as e:
@@ -1191,6 +1192,26 @@ def main(argv: list[str] | None = None) -> int:
     prefix = {"profile_invalid": "profile error: ", "publish_refused": "publish refused: "}.get(err.kind, "")
     print(prefix + err.message, file=sys.stderr)
     return EXIT[err.envelope_kind]
+
+
+def _read_bounded(name: str, limit: int) -> bytes:
+    """``name`` (``-``: stdin) read whole, refused once it is known to pass ``limit`` bytes: a regular file by its
+    size before reading, any stream by reading at most ``limit + 1`` bytes."""
+    too_big = RushesError("usage", f"{name} is too large (over {limit} bytes)", fix="keep feedback to ids, votes and short notes")
+    try:
+        if name == "-":
+            raw = sys.stdin.buffer.read(limit + 1)
+        else:
+            with open(name, "rb") as f:
+                st = os.fstat(f.fileno())
+                if stat.S_ISREG(st.st_mode) and st.st_size > limit:
+                    raise too_big
+                raw = f.read(limit + 1)
+    except OSError as e:
+        raise RushesError("usage", f"cannot read {name} ({e.strerror})", fix="pass a readable JSON file") from None
+    if len(raw) > limit:
+        raise too_big
+    return raw
 
 
 def _as_error(e: BaseException) -> RushesError:

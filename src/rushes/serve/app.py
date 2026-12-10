@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import json
+import mimetypes
 import os
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode
 
 import anyio
 from starlette.applications import Starlette
+from starlette.background import BackgroundTask
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
@@ -26,12 +28,34 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..contract import RushesError, envelope
+from ..profiles import ProfileError
 from ..setkeys import is_safe_set_key
+from . import guard
 from .guard import Refused, check_host, check_origin, confine, cookie_name, safe_name, token_ok
 from .runs import Runs
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mts"}
 AUDIO_EXT = {".wav", ".flac", ".m4a", ".mp3", ".aac", ".ogg", ".opus"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+# out/ files served as text/plain (never as a page); anything else that is not media is application/octet-stream
+TEXT_EXT = {
+    ".txt",
+    ".srt",
+    ".vtt",
+    ".ass",
+    ".ssa",
+    ".md",
+    ".csv",
+    ".tsv",
+    ".edl",
+    ".log",
+    ".xml",
+    ".fcpxml",
+    ".otio",
+    ".yaml",
+    ".yml",
+    ".toml",
+}
 MEDIA_EXT = VIDEO_EXT | {".jpg", ".jpeg", ".png", ".webp", ".gif", ".wav", ".m4a", ".mp3"}
 STATUS = {"usage": 400, "profile_invalid": 400, "locked": 409, "gate_failed": 409, "missing_tool": 503}
 DEFAULT_PROFILE = "talking-head"
@@ -238,6 +262,9 @@ def build_app(cfg: Config) -> Starlette:
                     return _err(command, "usage", e.what if e.plain else f"not found: {e.what}", e.fix, 404)
                 except RushesError as e:
                     return _json(envelope(command, False, {}, e))
+                except ProfileError as e:  # as `rushes` reports it (cli._as_error)
+                    fix = "run `rushes profile validate <name>` or `rushes profile explain <name>`"
+                    return _json(envelope(command, False, {}, RushesError("profile_invalid", str(e), fix=fix)))
                 except NotImplementedError as e:
                     return _err(command, "usage", str(e), "not available on this platform", 501)
 
@@ -344,10 +371,7 @@ def build_app(cfg: Config) -> Starlette:
         t = take_dir(take)
         prof = profile_of(request.query_params.get("profile"))
         _, run = run_dir(take, prof)
-        raw = await request.body()
-        if len(raw) > feedback.MAX_BYTES:
-            raise RushesError("usage", "the feedback body is too large", fix="send ids, votes and short notes only")
-        doc = await _body(request)
+        doc = _parse(await _bounded_body(request, feedback.MAX_BYTES, "the feedback body"))
 
         def save() -> dict:
             return feedback.save(t, run, doc, load(prof, profile_dirs(), None, None))
@@ -356,14 +380,20 @@ def build_app(cfg: Config) -> Starlette:
 
     @handle("feedback apply")
     async def feedback_apply_ep(request: Request) -> Response:
-        t = take_dir(request.path_params["take"])
+        take = request.path_params["take"]
+        t = take_dir(take)
         body = await _body(request)
-        argv = ["feedback", "apply", str(t), "--profile", profile_of(request.query_params.get("profile") or body.get("profile"))]
+        prof = profile_of(request.query_params.get("profile") or body.get("profile"))
+        _, run = run_dir(take, prof)
+        argv = ["feedback", "apply", str(t), "--profile", prof]
         if body.get("force") is True:
             argv.append("--force")
         if body.get("dry_run") is True:
             argv.append("--dry-run")
-        return await cli([*argv, *profile_flags()])
+        # a run this server accepted holds the folder from the moment it is registered (before its process takes the
+        # lock), and no run starts here while apply holds it
+        with runs.hold(run):
+            return await cli([*argv, *profile_flags()])
 
     # -------------------------------------------------------------------------------- outputs and frame history
 
@@ -372,14 +402,11 @@ def build_app(cfg: Config) -> Starlette:
         take = request.path_params["take"]
         prof = profile_of(request.query_params.get("profile"))
         _, run = run_dir(take, prof)
-        files = []
-        out = _inside(run, "out")
-        for p in sorted(out.iterdir()) if out is not None and out.is_dir() else []:
-            f = _inside(out, p.name) if safe_name(p.name) else None
-            if f is None or not f.is_file():  # a link out of the run folder, a folder or an odd name: not listed
-                continue
-            st = f.stat()
-            files.append({"path": f"out/{p.name}", "size": st.st_size, "mtime": round(st.st_mtime, 3), "kind": _kind(p.name)})
+        files = [  # regular files only: a link (even one inside the run), a folder or an odd name is not listed
+            {"path": f"out/{name}", "size": st.st_size, "mtime": round(st.st_mtime, 3), "kind": _kind(name)}
+            for name, st in await anyio.to_thread.run_sync(guard.files_beneath, run, "out")
+            if safe_name(name)
+        ]
         return _ok("serve outputs", {"take": take, "profile": prof, "running": runs.live_for(run) is not None, "files": files})
 
     @handle("serve media")
@@ -388,17 +415,12 @@ def build_app(cfg: Config) -> Starlette:
         name = request.path_params["name"]
         if not safe_name(name) or name.startswith("."):
             raise _NotFound(f"file {name!r}", "a file name directly under out/")
-        p = in_run(run, f"out/{name}", rerun_cmd(take, prof))
-        if not p.is_file():
-            raise _NotFound(f"out/{name} is not there yet", "wait for the stage that writes it", plain=True)
-        kind = _kind(name)
         headers = {"Cache-Control": "no-store"}
         if request.query_params.get("download"):
             headers["Content-Disposition"] = f'attachment; filename="{name}"'
-        if kind in ("text", "json"):  # never rendered as a page: plain text or JSON, nosniff from the guard
-            media = "application/json" if kind == "json" else "text/plain"
-            return FileResponse(p, media_type=f"{media}; charset=utf-8", headers=headers)
-        return FileResponse(p, headers=headers)
+        return _send_beneath(
+            run, f"out/{name}", (f"out/{name} is not there yet", "wait for the stage that writes it"), headers, _media_type(name)
+        )
 
     @handle("serve frames")
     async def frames_ep(request: Request) -> Response:
@@ -418,12 +440,12 @@ def build_app(cfg: Config) -> Starlette:
         stage, k = request.path_params["stage"], request.path_params["k"]
         if not safe_name(stage) or not k.isdigit() or len(k) > 6:
             raise _NotFound(f"kept frame {stage}/{k}", "list them with GET /api/takes/{take}/frames?stage=")
-        return _file(
-            in_run(run, f"work/live/{stage}/{int(k)}.jpg"),
-            f"kept frame {k} of {stage}",
-            "list them with GET /api/takes/{take}/frames?stage=",
-            request,
-            no_store=True,
+        return _send_beneath(
+            run,
+            f"work/live/{stage}/{int(k)}.jpg",
+            (f"kept frame {k} of {stage}", "list them with GET /api/takes/{take}/frames?stage="),
+            {"Cache-Control": "no-store"},
+            "image/jpeg",
         )
 
     # -------------------------------------------------------------------------------- runs
@@ -757,12 +779,38 @@ async def _follow(ws: WebSocket, path: Path) -> None:
 
 
 def _kind(name: str) -> str:
+    """video | image | audio | json | text | other, by extension."""
     ext = Path(name).suffix.lower()
-    if ext in VIDEO_EXT:
-        return "video"
-    if ext in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
-        return "image"
-    return "json" if ext == ".json" else "text"
+    for kind, exts in (("video", VIDEO_EXT), ("image", IMAGE_EXT), ("audio", AUDIO_EXT), ("json", {".json"}), ("text", TEXT_EXT)):
+        if ext in exts:
+            return kind
+    return "other"
+
+
+def _media_type(name: str) -> str:
+    """Text as text/plain and JSON as JSON (never rendered as a page; nosniff comes from the guard), media by type,
+    anything else (HTML and SVG included) as application/octet-stream."""
+    kind = _kind(name)
+    if kind in ("text", "json"):
+        return f"{'application/json' if kind == 'json' else 'text/plain'}; charset=utf-8"
+    if kind == "other":
+        return "application/octet-stream"
+    return mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
+def _send_beneath(run: Path, rel: str, missing: tuple[str, str], headers: dict, media_type: str) -> Response:
+    """Send ``run/rel`` from one descriptor opened without following a link in any part of ``rel`` (a part swapped
+    for a link after that is not followed either). A link, a folder or a missing file is 404."""
+    try:
+        fd = guard.open_beneath(run, rel)
+    except Refused:
+        raise _NotFound(*missing, plain=True) from None
+    path = guard.fd_path(fd)
+    if path is None:  # no /proc or /dev/fd (Windows): the path, already checked for links
+        os.close(fd)
+        path = str(confine(run, rel))
+        return FileResponse(path, media_type=media_type, headers=headers)
+    return FileResponse(path, media_type=media_type, headers=headers, background=BackgroundTask(os.close, fd))
 
 
 def _kept_frames(run: Path, events: Path, stage: str) -> list[dict]:
@@ -785,8 +833,15 @@ def _kept_frames(run: Path, events: Path, stage: str) -> list[dict]:
                 out.append(
                     {"k": e["kept"], "seq": e.get("seq"), "t_out": e.get("t_out"), "piece": e.get("piece"), "kind": e.get("kind")}
                 )
-    live = _inside(run, "work/live", stage)
-    return [x for x in out if live is not None and (live / f"{x['k']}.jpg").is_file()]
+    return [x for x in out if _regular_beneath(run, f"work/live/{stage}/{x['k']}.jpg")]
+
+
+def _regular_beneath(base: Path, rel: str) -> bool:
+    try:
+        os.close(guard.open_beneath(base, rel))
+    except Refused:
+        return False
+    return True
 
 
 def _is_json(content_type: str | None) -> bool:
@@ -953,8 +1008,26 @@ def _state(od: Path) -> str:
     return "done" if (f := _inside(od, "out/master.mp4")) and f.is_file() else "partial"
 
 
+async def _bounded_body(request: Request, limit: int, what: str) -> bytes:
+    """The request body, refused as soon as it is known to pass ``limit`` bytes (Content-Length, or while it streams):
+    never buffered past ``limit + 1``."""
+    too_big = RushesError("usage", f"{what} is too large (over {limit} bytes)", fix="send ids, votes and short notes only")
+    n = request.headers.get("content-length")
+    if n is not None and (not n.isdigit() or int(n) > limit):
+        raise too_big
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > limit:
+            raise too_big
+    return bytes(buf)
+
+
 async def _body(request: Request) -> dict:
-    raw = await request.body()
+    return _parse(await request.body())
+
+
+def _parse(raw: bytes) -> dict:
     if not raw.strip():
         return {}
     try:
