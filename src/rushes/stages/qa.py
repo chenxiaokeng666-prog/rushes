@@ -356,7 +356,13 @@ def _qa_gray_frames(path: Path, width: int = 96) -> np.ndarray:
 
 def insert_picture_gates(r: QARun, frames: np.ndarray) -> None:
     edges = list(r.master_json.get("insert_edges") or [])
-    blank = flat_frame_indices(frames)
+    # the edit's own fade-up from / fade-down to black (edl fade_in_s / fade_out_s) is asked for: not a blank frame
+    off = round(master_offset_s(r.edl, r.master_json) * r.fps)
+    runtime_frames = round(float(r.edl.get("runtime") or 0.0) * r.fps)
+    fade_in = math.ceil(float(r.edl.get("fade_in_s") or 0.0) * r.fps)
+    fade_out = math.ceil(float(r.edl.get("fade_out_s") or 0.0) * r.fps)
+    faded = set(range(off, off + fade_in)) | set(range(off + runtime_frames - fade_out, off + runtime_frames))
+    blank = [i for i in flat_frame_indices(frames) if i not in faded]
     boundaries = [int(e["frame"]) for e in edges]
     near = [i for i in blank if any(abs(i - b) <= round(0.5 * r.fps) for b in boundaries)]
     r.gates["no_blank_frames"] = not blank
@@ -430,6 +436,26 @@ def _screen_sample(path: Path, t: float, width: int = 960):  # noqa: ANN202
 
 def _normal_ocr_text(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(text).casefold())
+
+
+def caption_ocr_matches(intended: str, got: str) -> bool | None:
+    """Does OCR of a card agree with its intended text? True when the intended characters appear in reading order
+    (stray marks from the plate's edge allowed) or nearly so (one misread glyph in ten); None when OCR read nothing
+    (an unreadable stylised face: contrast alone decides); False for different text (the garbled "24 -7" class)."""
+    a, b = _normal_ocr_text(intended), _normal_ocr_text(got)
+    if not b:
+        return None
+    if not a:
+        return False
+    if a in b:
+        return True
+    import difflib  # noqa: PLC0415
+
+    best = max(
+        (difflib.SequenceMatcher(None, a, b[i : i + len(a)]).ratio() for i in range(max(1, len(b) - len(a) + 1))),
+        default=0.0,
+    )
+    return best >= 0.9 and len(b) <= 2 * len(a) + 6
 
 
 def caption_contrast_ratio(rgb: np.ndarray) -> float:
@@ -529,15 +555,15 @@ def captions_render_gate(r: QARun, captions: dict) -> None:
 
             ocr_crop = ocr_crop.resize((max(1, round(ocr_crop.width * 96 / ocr_crop.height)), 96), Image.Resampling.LANCZOS)
         got, engine = caption_ocr_text(ocr_crop)
-        intended = _normal_ocr_text(str(cue.get("text") or ""))
-        matched = engine is None or (bool(intended) and intended == _normal_ocr_text(got))
+        agree = caption_ocr_matches(str(cue.get("text") or ""), got) if engine is not None else None
+        matched = agree is not False
         checks.append(
             {
                 "text": cue.get("text"),
                 "time": round(offset + (t0 + t1) / 2, 3),
                 "contrast": round(ratio, 2),
                 "minimum": minimum,
-                "ocr": {"engine": engine or "skipped (OCR extra not installed)", "text": got, "match": matched},
+                "ocr": {"engine": engine or "skipped (OCR extra not installed)", "text": got, "match": agree},
                 "pass": ratio >= minimum and matched,
             }
         )

@@ -237,6 +237,19 @@ GATE_HELP: dict[str, GateHelp] = {
         "if the detected content rectangle is wrong.",
     ),
     # ---- overlays
+    "captions_render": GateHelp(
+        "An emphasis card's text is too faint against its plate, or OCR of the rendered card reads different words.",
+        "Re-run from captions; raise contrast (qa.caption_min_contrast is the floor) or shorten the phrase; check the "
+        "card's text in work/captions.json.",
+    ),
+    "no_blank_frames": GateHelp(
+        "The master has a flat, empty frame (a blank or black picture) outside the edit's own fade-up and fade-down.",
+        "Check render.intro / render.outro and the sting slot (render.bumper_transition_s); re-run from render.",
+    ),
+    "soft_insert_edges": GateHelp(
+        "An intro, sting or outro joins with a hard picture jump where a dissolve was asked for.",
+        "Keep render.bumper_transition_s above 0 (0.3 s by default) and re-run from render.",
+    ),
     "overlays_not_blank": GateHelp(
         "A graphic shows an empty box (flat, edgeless) at its intro, middle or outro: the card appears before its content.",
         "Hands-off trims the blank head or tail once and re-renders; if it stays blank, check the graphic's source in "

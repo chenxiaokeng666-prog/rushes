@@ -488,3 +488,28 @@ def test_enabled_pixel_stage_that_changed_nothing_is_a_qa_notice(ctx_factory, st
     r = qa_mod.QARun(ctx=ctx, Q={}, master=Path("unused.mp4"), probe={})
     qa_mod.notice_family(r)
     assert any(x.startswith(f"{stage}: enabled but no piece") for x in r.notices)
+
+
+def test_caption_ocr_agreement_tolerates_plate_marks_but_not_other_text():
+    from rushes.stages.qa import caption_ocr_matches
+
+    assert caption_ocr_matches("TWO RELIABLE", "‘TWO RELIABLE psu") is True  # stray marks at the plate edge
+    assert caption_ocr_matches("SEVEN PRACTICAL", "SEVEN PRACTlCAL") is True  # one misread glyph
+    assert caption_ocr_matches("THREE USEFUL", "") is None  # nothing read: contrast decides
+    assert caption_ocr_matches("FIVE SMALL", "FOUR LARGE") is False and caption_ocr_matches("ONE TOOL", "ONE TOOL BOX") is True
+
+
+def test_no_blank_frames_allows_the_edits_own_fade_up():
+    from types import SimpleNamespace
+
+    from rushes.stages.qa import insert_picture_gates
+
+    frames = np.full((30, 18, 32), 120, np.uint8)
+    frames[:, :, ::2] = 40  # textured picture
+    frames[0] = 0  # the first frame of a 0.3 s fade-up from black
+    r = SimpleNamespace(master_json={}, fps=10.0, edl={"runtime": 3.0, "fade_in_s": 0.3, "out_fps": 10.0}, gates={}, info={})
+    insert_picture_gates(r, frames)
+    assert r.gates["no_blank_frames"] is True
+    r.edl["fade_in_s"] = 0.0
+    insert_picture_gates(r, frames)
+    assert r.gates["no_blank_frames"] is False and r.info["blank_frames"]["first"][0]["frame"] == 0

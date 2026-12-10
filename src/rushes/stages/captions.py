@@ -1479,10 +1479,15 @@ def _emphasis_captions(
             and float(cards[k]["t0"]) < float(o.get("out1", 0))
         ]
         if active and any(intersection(p["box"], b) > 1e-9 for b in active):
-            for cx_ in (0.68, 0.32, 0.76, 0.24):
-                box = cue_box(cards[k], p["baseline"], box_cfg, W, H, cx_)
+            # sideways first (still a lower third), then up the frame: a card never sits under the camera card, a
+            # chapter strip or a graphic (overlay_captions)
+            base0 = float(p["baseline"])
+            tries = [(base0, cx_) for cx_ in (0.68, 0.32, 0.76, 0.24)]
+            tries += [(b_, cx_) for b_ in (0.6, 0.5, 0.4, 0.3, 0.2) for cx_ in (float(p.get("cx", 0.5)), 0.5, 0.68, 0.32)]
+            for b_, cx_ in tries:
+                box = cue_box(cards[k], b_, box_cfg, W, H, cx_)
                 if not any(intersection(box, b) > 1e-9 for b in active):
-                    p.update(cx=cx_, box=box)
+                    p.update(cx=cx_, box=box, baseline=b_)
                     p.pop("warning", None)
                     break
     subs = build_emphasis_subs(cards, cfg, W, H, placed)
