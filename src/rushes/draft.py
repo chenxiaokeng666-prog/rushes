@@ -31,7 +31,7 @@ from .artifacts import read_artifact, write_artifact
 from .contract import ERROR_KINDS, RushesError
 from .draft_held import DIR, HELD, draft_dir
 from .hardware import EncoderChoice
-from .media import count_frames, output_colour, probe, video_stream
+from .media import audio_streams, count_frames, output_colour, probe, video_stream
 from .pipeline import Ctx, StageFailed, _edits_lock, _file_id, _run, load_state, run_lock, state_path
 from .profiles import Profile
 from .templates import FONTS_DIR
@@ -242,7 +242,7 @@ def render_draft(dctx: Ctx) -> dict:
     captions last), at the draft size, encoded once with the draft encoder to ``work/draft/draft.mp4``."""
     from . import redact as redact_mod  # noqa: PLC0415
     from .render import fastpath  # noqa: PLC0415
-    from .render.compose import edge_fades  # noqa: PLC0415
+    from .render.compose import edge_fades, join_audio  # noqa: PLC0415
     from .render.moves_io import load_dissolves  # noqa: PLC0415
     from .stages.render import (
         RENDER_DIR,
@@ -263,11 +263,11 @@ def render_draft(dctx: Ctx) -> dict:
     colour = output_colour(video_stream(probe(ing["main"])))
     fps = output_fps(edl, ing)
     dst = dctx.outdir / VIDEO
+    pad_n = lead_pad_frames(edl, fps)
     fast = (
         not overlays.load(dctx)
         and not redact_mod.load(dctx)
         and not _bumpers(dctx)
-        and not lead_pad_frames(edl, fps)
         and not tail_pad_frames(edl, fps)
         and in_source_order(edl["pieces"])
     )
@@ -277,7 +277,12 @@ def render_draft(dctx: Ctx) -> dict:
             cam = bool(plan.get("pip") and ing.get("cam"))
             off = float(ing.get("offsets", {}).get("main", 0.0))
             fontsdir = dctx.p("brand_values.font_dir") or None
-            fades = edge_fades(float(edl.get("fade_in_s") or 0), float(edl.get("fade_out_s") or 0), 0.0, float(edl["runtime"]))
+            fades = edge_fades(
+                float(edl.get("fade_in_s") or 0),
+                float(edl.get("fade_out_s") or 0),
+                pad_n / fps,
+                float(edl["runtime"]),
+            )
             graph = fastpath.video_graph(
                 pieces,
                 fps,
@@ -290,10 +295,20 @@ def render_draft(dctx: Ctx) -> dict:
                 load_moves(dctx),
                 load_dissolves(dctx),
                 fades,
+                start_pad_frames=pad_n,
             )
             inputs = [["-i", ing["main"]]] + ([["-i", ing["cam"]]] if cam else [])
-            frames = sum(p.frames for p in pieces if p.frames > 0)
-            fastpath.encode(dctx, graph, inputs, dctx.w("mix.wav"), fps, frames, dst, colour, [encoder()], AUDIO_BITRATE)
+            edit_frames = sum(p.frames for p in pieces if p.frames > 0)
+            frames = edit_frames + pad_n
+            audio = dctx.w("mix.wav")
+            if pad_n:
+                rd = dctx.w(RENDER_DIR)
+                rd.mkdir(parents=True, exist_ok=True)
+                padded = rd / "audio_full.wav"
+                channels = int((audio_streams(probe(audio)) or [{}])[0].get("channels") or 1)
+                join_audio([(None, pad_n), (audio, edit_frames)], fps, padded, channels)
+                audio = padded
+            fastpath.encode(dctx, graph, inputs, audio, fps, frames, dst, colour, [encoder()], AUDIO_BITRATE)
             info = {"path": "fast", "frames": frames, "windows": 0}
         else:
             info = window_path(

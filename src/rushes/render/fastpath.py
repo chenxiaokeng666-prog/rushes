@@ -67,10 +67,12 @@ def video_graph(
     moves: list[Seg] | None = None,
     dissolves: frozenset[int] = frozenset(),
     fades: list[str] | None = None,
+    start_pad_frames: int = 0,
 ) -> str:
     """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``. ``moves`` apply to the
     main picture only, never to the camera picture-in-picture or the captions. ``fades``: ``compose.edge_fades``
-    filters, the last step before the pixel format (captions fade with the picture)."""
+    filters, the last step before the pixel format (captions fade with the picture). ``start_pad_frames`` prepends
+    clones of the first frame while keeping subtitle timestamps on the unpadded edit timeline."""
     W, H = plan["width"], plan["height"]
     total = sum(p.frames for p in pieces)
     mv = move_filter(moves or [], 0, total)  # on output frames, after the picture plan, before the fit (window path)
@@ -90,7 +92,14 @@ def video_graph(
         g.append(f"[camcut]scale={cw}:-2:flags=lanczos[cam]")
         g.append(f"[out][cam]overlay={x}:{y}:eof_action=pass[pip]")
         last = "pip"
-    tail = [ass_filter(ass, fontsdir)] if ass is not None else []
+    tail = []
+    if start_pad_frames:
+        rate = fps_rational(fps)
+        tail.append(f"tpad=start_mode=clone:start={start_pad_frames}")
+    if ass is not None:
+        tail.append(ass_filter(ass, fontsdir))
+    if start_pad_frames:
+        tail.append(f"setpts=PTS+{start_pad_frames}/({rate.numerator}/{rate.denominator})/TB")
     tail += fades or []
     tail.append("format=yuv420p")
     g.append(f"[{last}]" + ",".join(tail) + "[v]")
