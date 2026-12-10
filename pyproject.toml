@@ -48,6 +48,7 @@ face = ["onnxruntime>=1.18", "mediapipe>=0.10.14"]  # MIT, Apache-2.0 (YuNet run
 # graphics: the thumbnail and card scorecard's feed-size OCR. HyperFrames itself is a pinned Node program, installed by
 # `rushes tools install hyperframes` (Node >= 22.19), never a Python dependency.
 graphics = ["rapidocr>=3.0", "onnxruntime>=1.18"]  # Apache-2.0, MIT
+cards = ["playwright>=1.49"]                       # Apache-2.0; browser installed explicitly by the user
 publish = ["google-api-python-client>=2.100", "google-auth-oauthlib>=1.2"]  # Apache-2.0
 llm-anthropic = ["anthropic>=0.40"]                 # MIT
 agent = ["mcp>=2.3,<3"]                             # MIT (tree: MIT/BSD/Apache-2.0); `rushes mcp`, agent adapters (spike)
@@ -55,7 +56,7 @@ cuda = ["faster-whisper>=1.1", "onnxruntime-gpu>=1.18"]   # NVIDIA: CTranslate2 
 rocm = ["onnxruntime-rocm>=1.18; platform_system == 'Linux'"]  # AMD ROCm EP (wheels from AMD's index; see docs/hardware.md)
 directml = ["onnxruntime-directml>=1.18; platform_system == 'Windows'"]
 apple = ["onnxruntime>=1.18"]                        # CoreML EP ships in the default macOS wheel
-all = ["rushes[asr,align,cut,audio,ocr,matte,face,graphics,publish]"]
+all = ["rushes[asr,align,cut,audio,ocr,matte,face,graphics,cards,publish]"]
 serve = ["starlette>=0.46", "uvicorn>=0.34", "websockets>=14", "segno>=1.6"]  # BSD-3 x3, BSD-3 (QR); scripts/licence_check.py
 
 [project.scripts]

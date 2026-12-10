@@ -76,6 +76,7 @@ def register(
     style: str | None = None,
     layer: str | None = None,
     fade: tuple[float, float] | None = None,
+    plate: dict | None = None,
 ) -> None:
     """Add (or replace, by ``id``) an overlay of the running stage shown from output time ``out0`` to ``out1`` in ``box``
     (x, y, w, h, each 0..1 of the frame). ``clip`` is a video or a still image, or None when the file comes later. A
@@ -109,6 +110,11 @@ def register(
         extra["layer"] = str(layer)  # "base": part of the picture (a B-roll), not a floating box to keep clear of
     if fade:
         extra["fade"] = {"in": max(0.0, float(fade[0])), "out": max(0.0, float(fade[1]))}  # alpha fades, seconds
+    if plate:
+        extra["plate"] = {
+            "blur": max(0.0, min(100.0, float(plate.get("blur", 18.0)))),
+            "dim": max(0.0, min(1.0, float(plate.get("dim", 0.45)))),
+        }
     entry = {
         "id": id,
         "kind": kind,

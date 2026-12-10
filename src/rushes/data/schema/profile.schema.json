@@ -929,6 +929,76 @@
     }
    }
   },
+  "cards": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "Capture named external pages and show them as tilted source cards over a blurred, dim A-roll plate. Off by default; needs the optional cards extra and its Chromium browser."
+    },
+    "tilt_deg": {
+     "type": "number",
+     "description": "Clockwise source-card tilt in degrees.",
+     "minimum": 3,
+     "maximum": 6
+    },
+    "min_s": {
+     "type": "number",
+     "description": "Minimum source-card duration in seconds.",
+     "minimum": 3,
+     "maximum": 6
+    },
+    "max_s": {
+     "type": "number",
+     "description": "Maximum source-card duration in seconds.",
+     "minimum": 3,
+     "maximum": 6
+    },
+    "accent": {
+     "type": "string",
+     "description": "Marker-sweep accent as a six-digit CSS hex colour.",
+     "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "sources": {
+     "type": "array",
+     "description": "Explicit external sources: each entry has an HTTP(S) url and the phrase that triggers its card. Directly spoken HTTP(S) URLs are detected without an entry.",
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "url"
+      ],
+      "properties": {
+       "url": {
+        "type": "string",
+        "pattern": "^https?://"
+       },
+       "phrase": {
+        "type": "string",
+        "minLength": 1
+       },
+       "trigger": {
+        "type": "string",
+        "minLength": 1
+       }
+      },
+      "anyOf": [
+       {
+        "required": [
+         "phrase"
+        ]
+       },
+       {
+        "required": [
+         "trigger"
+        ]
+       }
+      ]
+     }
+    }
+   }
+  },
   "graphics": {
    "type": "object",
    "additionalProperties": false,

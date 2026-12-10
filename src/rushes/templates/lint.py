@@ -41,6 +41,7 @@ BLUR_TEXT_MAX = 10.0
 BLUR_SURFACE_MAX = 20.0
 BLUR_FULL_FRAME = (18.0, 20.0)
 MIN_CONTRAST = 4.5
+GENERIC_FONTS = {"serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui"}
 STILL_KIND = "thumbnail"  # still templates (rushes.thumbs): no motion, no exit, the still runtime
 STILL_ENGINE_FILES = ("fonts.css", "vars.js", "rushes-thumb.js")
 
@@ -76,7 +77,8 @@ def lint_template(d: Path) -> list[str]:
     except ValueError as e:
         spec = e
     still = isinstance(spec, dict) and spec.get("kind") == STILL_KIND
-    errs += _refs(d, html_p, html, STILL_ENGINE_FILES if still else ENGINE_FILES)
+    runtime_assets = tuple(spec.get("runtime_assets") or ()) if isinstance(spec, dict) else ()
+    errs += _refs(d, html_p, html, (*STILL_ENGINE_FILES, *runtime_assets) if still else (*ENGINE_FILES, *runtime_assets))
     errs += _fonts(html)
     errs += _root(html, still)
     for p, txt in texts.items():
@@ -136,7 +138,7 @@ def _fonts(html: str) -> list[str]:
     out = []
     for m in _FONT_FAMILY.finditer(html):
         first = m.group(1).split(",")[0].strip().strip("\"'")
-        if first.lower().startswith("var(--font") or first.lower() in declared:
+        if first.lower().startswith("var(--font") or first.lower() in declared or first.lower() in GENERIC_FONTS:
             continue
         out.append(f"index.html: font-family {first!r} is not loaded (use var(--font) or declare it with @font-face)")
     return out

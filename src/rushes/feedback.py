@@ -23,6 +23,8 @@ decision            reject                                               change
 ``ambience:``       ``profile["sound.ambience"] = "none"``               (not supported: ``sound.ambience``)
 ``broll:``          ``broll`` ``{insert, t, hide}`` (the broll stage     (not supported)
                     leaves that span out)
+``card:``           ``cards`` ``{url, t, hide}`` (the cards stage        (not supported)
+                    leaves that source card out)
 ==================  ===================================================  ===============================================
 
 Notes at output times and free text are never applied: they are listed for the agent driving Rushes (``for_agent``),
@@ -49,6 +51,7 @@ SECTION["overlay"] = "overlays"
 SECTION["move"] = "moves"
 SECTION |= {"music": "sound", "ambience": "sound", "sfx": "sound"}
 SECTION["broll"] = "broll"
+SECTION["card"] = "cards"
 CHANGE_FIELDS = {
     "cuts": (),
     "removed": (),
@@ -59,6 +62,7 @@ CHANGE_FIELDS = {
     "moves": (),
     "sound": (),
     "broll": (),
+    "cards": (),
 }
 ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place")
 CONFLICT = "changed since you reviewed it"
@@ -264,6 +268,17 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
         items = [b for b in ed.get("broll") or [] if not (b.get("insert") == new["insert"] and ms(float(b["t"])) == ms(new["t"]))]
         ed["broll"] = sorted([*items, new], key=lambda b: (float(b["t"]), canon(b)))
         return [{"path": "broll", "op": "set", "value": new}], None
+    if sec == "cards":
+        if act != "reject":
+            return [], "a source card takes only approve or reject"
+        new = {"url": str(e["url"]), "t": round(float(e["src"]), 3), "hide": True}
+        items = [
+            c
+            for c in ed.get("cards") or []
+            if "t" not in c or not (c.get("url") == new["url"] and ms(float(c["t"])) == ms(new["t"]))
+        ]
+        ed["cards"] = sorted([*items, new], key=canon)
+        return [{"path": "cards", "op": "set", "value": new}], None
     # overlays: profile values of the owner stage (they apply to every overlay of that owner)
     owner = str(e.get("owner") or "")
     prof = ed.setdefault("profile", {})
@@ -276,7 +291,7 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
 def _near(pack: dict, t: float) -> list[str]:
     """Ids of the decisions on screen at output time ``t`` (for a note)."""
     out = []
-    for sec in ("cuts", "captions", "graphics", "overlays", "moves", "broll"):
+    for sec in ("cuts", "captions", "graphics", "overlays", "moves", "broll", "cards"):
         for e in pack.get(sec) or []:
             a, b = (e.get("t0"), e.get("t1")) if sec == "captions" else (e.get("out0"), e.get("out1"))
             if a is not None and b is not None and a <= t < b:
@@ -413,7 +428,7 @@ def propose(provider: Any, pack: dict, for_agent: dict) -> tuple[list[dict], lis
     system = (
         "You turn a reviewer's notes on a video edit into structured decisions. Use only decision ids from the list. "
         "action is approve, reject or change; change takes text (captions), title (chapters), params/hold/place "
-        "(graphics) or params (overlays). Cuts, removed sentences, camera moves and B-roll spans take only approve or reject. Reply with JSON only: "
+        "(graphics) or params (overlays). Cuts, removed sentences, camera moves, B-roll spans and source cards take only approve or reject. Reply with JSON only: "
         '{"decisions": [{"id": "...", "action": "...", "why": "..."}]}'
     )
     schema = proposal_schema()

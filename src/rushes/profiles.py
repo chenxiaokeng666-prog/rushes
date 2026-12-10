@@ -373,6 +373,8 @@ def validate(prof: Profile) -> list[str]:
         )
     if prof.get("shorts.min_s", 0) > prof.get("shorts.max_s", 1e9):
         errs.append("shorts.min_s is larger than shorts.max_s")
+    if prof.get("cards.min_s", 0) > prof.get("cards.max_s", 1e9):
+        errs.append("cards.min_s is larger than cards.max_s")
     return errs
 
 

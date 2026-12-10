@@ -47,6 +47,7 @@ class GraphicsReq:
     fps: float
     width: int
     height: int
+    assets: dict[str, Path] = field(default_factory=dict, hash=False)
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,14 @@ def prepare_project(req: GraphicsReq, dst: Path) -> dict[str, Any]:
     if dst.exists():
         shutil.rmtree(dst)
     shutil.copytree(req.template, dst)
+    for name, source in req.assets.items():
+        rel = Path(name)
+        if rel.is_absolute() or ".." in rel.parts or len(rel.parts) != 1:
+            raise EngineError("bad_input", f"graphics asset name must be one local filename, got {name!r}")
+        src = Path(source)
+        if not src.is_file():
+            raise EngineError("bad_input", f"graphics asset is missing: {src}")
+        shutil.copyfile(src, dst / rel)
     text = fill_params(spec, {k: v for k, v in req.params.items() if k not in RESERVED})
     colors = {**(spec.get("colors") or {}), **(req.params.get("colors") or {})}
     vars_ = {

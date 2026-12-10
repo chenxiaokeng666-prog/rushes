@@ -22,7 +22,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^(cut|removed|chapter|caption|move|music|ambience|sfx|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$",
+            "pattern": "^(cut|removed|chapter|caption|move|music|ambience|sfx|card|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$",
             "description": "a decision id from the review pack (rushes review-pack)"
           },
           "action": {

@@ -303,6 +303,26 @@
         "additionalProperties": false
       },
       "description": "B-roll vetoes (rushes feedback reject of a broll: id): the broll stage leaves out the span of that insert anchored at take time t"
+    },
+    "cards": {
+      "type": "array",
+      "description": "Explicit source-card entries ({url, phrase}) and review vetoes ({url, t, hide}).",
+      "items": {
+        "type": "object",
+        "properties": {
+          "url": {"type": "string", "pattern": "^https?://"},
+          "phrase": {"type": "string", "minLength": 1},
+          "trigger": {"type": "string", "minLength": 1},
+          "t": {"type": "number", "minimum": 0},
+          "hide": {"const": true}
+        },
+        "oneOf": [
+          {"required": ["url", "phrase"]},
+          {"required": ["url", "trigger"]},
+          {"required": ["url", "t", "hide"]}
+        ],
+        "additionalProperties": false
+      }
     }
   },
   "additionalProperties": false

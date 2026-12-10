@@ -206,6 +206,14 @@ max_per_min = 0.0
 max_upscale = 0.0
 over_headroom = "cap"
 
+[cards]
+enabled = false
+tilt_deg = 4.5
+min_s = 3.0
+max_s = 6.0
+accent = "#e7c85b"
+sources = []
+
 [graphics]
 enabled = false
 engine = "graphics/hyperframes"

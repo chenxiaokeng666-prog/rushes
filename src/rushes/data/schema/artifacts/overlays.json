@@ -140,6 +140,16 @@
               }
             },
             "additionalProperties": false
+          },
+          "plate": {
+            "type": "object",
+            "description": "Full-frame treatment applied to the picture below this overlay (source cards use a blurred, dim A-roll plate).",
+            "required": ["blur", "dim"],
+            "properties": {
+              "blur": {"type": "number", "minimum": 0, "maximum": 100},
+              "dim": {"type": "number", "minimum": 0, "maximum": 1}
+            },
+            "additionalProperties": false
           }
         },
         "required": [

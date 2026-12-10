@@ -44,7 +44,7 @@ from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, _ord_key, assign_ids, can
 from .timeline import _EPS, Piece, from_dicts, output_fps
 from .util import jload
 
-KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll")
+KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll", "cards")
 PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
@@ -163,6 +163,7 @@ def pack(
     trims: list[dict] | None = None,
     moves: list[dict] | None = None,
     broll: list[dict] | None = None,
+    cards: list[dict] | None = None,
 ) -> dict:
     """The review pack of one edit (pure: no file access).
 
@@ -466,8 +467,31 @@ def pack(
             bl.append(e)
         bl.sort(key=lambda e: e["out0"])
         out["broll"] = bl
+    if cards:
+        cs = []
+        for c in cards:
+            cs.append(
+                entry(
+                    list(c["key"]),
+                    [int(c["f1"]) - int(c["f0"]), c["url"], c["phrase"]],
+                    "take",
+                    url=str(c["url"]),
+                    phrase=str(c["phrase"]),
+                    out0=_r(c["out0"]),
+                    out1=_r(c["out1"]),
+                    src=_r(c["src"]),
+                    reason=str(c.get("reason", "")),
+                    ref=str(c.get("id", "")),
+                    stale="cards" in stale,
+                    _ord=[int(c["f0"])],
+                )
+            )
+        cs.sort(key=lambda e: e["out0"])
+        out["cards"] = cs
     for name, entries in out.items():
-        if name == "broll":
+        if name == "cards":
+            assign_ids(entries, lambda e: "card")
+        elif name == "broll":
             assign_ids(entries, lambda e: "broll")
         elif name == "moves":
             assign_ids(entries, lambda e: "move")
@@ -619,6 +643,9 @@ def build(
     brs = read_artifact(work / "broll.json", "broll") if (work / "broll.json").exists() else None
     if brs and brs.get("spans"):
         inputs.append("work/broll.json")
+    cards_doc = read_artifact(work / "cards.json", "cards") if (work / "cards.json").exists() else None
+    if cards_doc and cards_doc.get("cards"):
+        inputs.append("work/cards.json")
     edits_cut: set[int] = set()
     if take is not None and (Path(take) / "edits.json").exists():
         edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
@@ -664,12 +691,14 @@ def build(
             check("work/sfx.json", "sound:sfx", "sound effects")
     if brs and brs.get("spans"):
         check("work/broll.json", "broll", "B-roll spans")
+    if cards_doc and cards_doc.get("cards"):
+        check("work/cards.json", "cards", "source cards")
     placement = ((cap or {}).get("placement") or {}).get("cues") or None
     ovs = []
     odir = work / "overlays"
     for f in sorted(odir.glob("*.json")) if odir.is_dir() else []:
-        if f.stem in ("graphics", "broll") or (live is not None and not live(f.stem)):
-            continue  # graphics and B-roll are listed from graphics.json and broll.json, with their own ids
+        if f.stem in ("graphics", "broll", "cards") or (live is not None and not live(f.stem)):
+            continue  # these stages are listed from their own artifacts, with their own ids
         rel = f"work/overlays/{f.name}"
         inputs.append(rel)
         got = [dict(o, owner=o.get("owner") or f.stem) for o in read_artifact(f, "overlays").get("overlays") or []]
@@ -692,6 +721,7 @@ def build(
         trims=(trims or {}).get("items") if trims else None,
         moves=(mvs or {}).get("moves") or None,
         broll=(brs or {}).get("spans") or None,
+        cards=(cards_doc or {}).get("cards") or None,
     )
     sj = run / "out" / "shorts.json"
     if sj.exists():  # derived from a passed master: listed when the shorts stage ran
@@ -902,6 +932,14 @@ def markdown(p: dict) -> str:
         [
             [e["n"], _idc(e), f"{_tc(e['out0'])}-{_tc(e['out1'])}", f"{e['insert']} ({e['layout']})", e["reason"]]
             for e in p.get("broll") or []
+        ],
+    )
+    table(
+        "Source cards",
+        ["n", "id", "output", "source", "why"],
+        [
+            [e["n"], _idc(e), f"{_tc(e['out0'])}-{_tc(e['out1'])}", f"{e['phrase']} / {e['url']}", e["reason"]]
+            for e in p.get("cards") or []
         ],
     )
     table(

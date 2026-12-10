@@ -1,0 +1,273 @@
+"""Source cards: capture named external pages and present them over a blurred A-roll plate."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import importlib.util
+import json
+import shutil
+from datetime import date
+from pathlib import Path
+
+from .. import cards as C
+from .. import overlays
+from ..artifacts import read_artifact, schema_id, write_artifact
+from ..engines.graphics import GraphicsReq
+from ..engines.ports import EngineError
+from ..media import count_frames
+from ..pipeline import Ctx, StageFailed, stage
+from ..templates import fill_params, load_spec, resolve
+from ..templates.lint import lint_template
+from ..timeline import from_dicts, output_fps
+from ..util import log
+
+INSTALL_FIX = "pip install 'rushes[cards]' && playwright install chromium"
+
+
+def playwright_available() -> bool:
+    try:
+        return importlib.util.find_spec("playwright.sync_api") is not None
+    except (ImportError, ModuleNotFoundError):
+        return False
+
+
+def cards_edits(ctx: Ctx) -> list[Path]:
+    """A keyed copy of edits.json's source-card entries and vetoes, isolated from unrelated edit changes."""
+    path = ctx.w("edits_cards.json")
+    items = ctx.edits().get("cards") or []
+    if not items:
+        path.unlink(missing_ok=True)
+        return []
+    wanted = {"schema": schema_id("edits_cards"), "cards": items}
+    try:
+        same = json.loads(path.read_text()) == wanted
+    except (OSError, ValueError):
+        same = False
+    if not same:
+        write_artifact(path, "edits_cards", {"cards": items})
+    return [path]
+
+
+def _inputs(ctx: Ctx) -> list[Path]:
+    if not ctx.p("cards.enabled", False):
+        return []
+    daily = ctx.w("cards_date.txt")
+    today = date.today().isoformat() + "\n"
+    if not daily.exists() or daily.read_text() != today:
+        daily.parent.mkdir(parents=True, exist_ok=True)
+        daily.write_text(today)
+    dependency = ctx.w("cards_playwright.txt")
+    try:
+        installed = importlib.metadata.version("playwright")
+    except importlib.metadata.PackageNotFoundError:
+        installed = "missing"
+    stamp = installed + "\n"
+    if not dependency.exists() or dependency.read_text() != stamp:
+        dependency.write_text(stamp)
+    return [
+        ctx.w("edl.json"),
+        ctx.w("words.json"),
+        ctx.w("sentences.json"),
+        daily,
+        dependency,
+    ] + cards_edits(ctx)
+
+
+def _record(ctx: Ctx, reason: str | None, cards: list[dict] | None = None, dropped: list[dict] | None = None, **extra) -> None:  # noqa: ANN003
+    write_artifact(
+        ctx.w("cards.json"),
+        "cards",
+        {"reason": reason, "cards": cards or [], "dropped": dropped or [], **extra},
+    )
+
+
+def load_cards(ctx: Ctx) -> list[dict]:
+    path = ctx.w("cards.json")
+    return list(read_artifact(path, "cards").get("cards") or []) if path.exists() else []
+
+
+def cards_input(ctx: Ctx) -> list[Path]:
+    """Cards manifest for later picture stages, only when at least one card was placed."""
+    try:
+        return [ctx.w("cards.json")] if load_cards(ctx) else []
+    except Exception:  # noqa: BLE001
+        return [ctx.w("cards.json")]
+
+
+def opaque_frames(ctx: Ctx) -> list[list]:
+    """Output frame ranges where the card scene owns the picture and camera moves must stop."""
+    path = ctx.w("cards.json")
+    doc = read_artifact(path, "cards") if path.exists() else {}
+    fps = float(doc.get("fps") or 30.0)
+    return [[int(c["f0"]), int(c["f1"]), str(c["id"]), round(float(c.get("fade") or 0.35) * fps)] for c in doc.get("cards") or []]
+
+
+def _notice(ctx: Ctx, message: str, fix: str) -> None:
+    log(f"WARNING: {message}; fix: {fix}")
+    ctx.events.notice("warning", message, fix=fix)
+
+
+def _events(ctx: Ctx, considered: list[dict]) -> None:
+    for k, c in enumerate(considered):
+        ctx.events.considering(c["subject"], c["candidates"], c["criteria"], c["scores"])
+        ctx.events.decided(
+            c["subject"],
+            c["reason"],
+            chosen=c["chosen"],
+            decision_id=c["decision_id"],
+            rejected=c["rejected"],
+            confidence=c["confidence"],
+        )
+        ctx.events.progress(piece=k, pieces=len(considered))
+
+
+@stage(
+    "cards",
+    reads=["cards", "render.width", "render.height", "brand_values"],
+    inputs=_inputs,
+    outputs=["work/cards.json"],
+    engine="graphics",
+    tool="ffmpeg",
+)
+def cards(ctx: Ctx) -> None:
+    """Capture and render external source pages named in the kept transcript."""
+    shutil.rmtree(ctx.w("cards"), ignore_errors=True)
+    if not ctx.p("cards.enabled", False):
+        _record(ctx, "cards.enabled = false")
+        return
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
+    sentences = read_artifact(ctx.w("sentences.json"), "sentences") if ctx.w("sentences.json").exists() else []
+    edit_cards = (read_artifact(ctx.w("edits_cards.json"), "edits_cards") if ctx.w("edits_cards.json").exists() else {}).get(
+        "cards"
+    ) or []
+    sources = [*(ctx.p("cards.sources") or []), *(c for c in edit_cards if c.get("phrase") or c.get("trigger"))]
+    fps = output_fps(edl)
+    p = C.plan(
+        words,
+        sentences,
+        from_dicts(edl["pieces"], fps),
+        float(edl["runtime"]),
+        fps,
+        sources,
+        min_s=float(ctx.p("cards.min_s", 3.0)),
+        max_s=float(ctx.p("cards.max_s", 6.0)),
+        vetoes=[c for c in edit_cards if "t" in c],
+    )
+    if not p.cards:
+        _events(ctx, p.considered)
+        _record(ctx, "no source trigger placed a card", dropped=p.dropped)
+        return
+    if not playwright_available():
+        msg = f"cards: Playwright is not installed; {len(p.cards)} source card(s) skipped"
+        _notice(ctx, msg, INSTALL_FIX)
+        _record(
+            ctx,
+            msg,
+            dropped=p.dropped + [{**c, "reason": "Playwright is not installed"} for c in p.cards],
+            notice={"message": msg, "fix": INSTALL_FIX},
+        )
+        return
+    try:
+        engine = ctx.engines.select("graphics")
+    except EngineError as e:
+        msg = f"cards: graphics engine unavailable; {len(p.cards)} source card(s) skipped"
+        _notice(ctx, msg, e.fix or "rushes tools install hyperframes")
+        _record(ctx, msg, dropped=p.dropped + [{**c, "reason": str(e)} for c in p.cards], notice={"message": msg, "fix": e.fix})
+        return
+
+    template = resolve("source-card/clean")
+    errors = lint_template(template)
+    if errors:
+        raise StageFailed(
+            f"template {template} fails the lint: {'; '.join(errors[:5])}", kind="gate_failed", fix="fix the template"
+        )
+    spec = load_spec(template)
+    W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
+    box = C.CARD_BOX
+    bw, bh = max(2, round(box[2] * W / 2) * 2), max(2, round(box[3] * H / 2) * 2)
+    brand = ctx.profile.section("brand_values")
+    accent = str(ctx.p("cards.accent", "#e7c85b"))
+    extra: dict = {"scale": H / 1080, "colors": {"accent": accent}}
+    if brand.get("font") and brand.get("font_dir"):
+        extra |= {"font_family": brand["font"], "font_dir": str(brand["font_dir"])}
+    folder = ctx.w("cards")
+    folder.mkdir(parents=True, exist_ok=True)
+    done, dropped = [], list(p.dropped)
+    today = date.today().isoformat()
+    for n, card in enumerate(p.cards):
+        try:
+            capture = C.capture_page(card["url"], card["phrase"], day=today)
+            boxes = list(capture.get("boxes") or [])
+            timing = list(card.get("marker") or [])
+            if not boxes:
+                raise RuntimeError("the trigger phrase was not found in the captured page text")
+            markers = [{**b, **timing[min(i, len(timing) - 1)]} for i, b in enumerate(boxes)] if timing else []
+            params = fill_params(
+                spec,
+                {
+                    "source_caption": C.source_caption(card["url"], capture.get("metadata"), today),
+                    "marker_json": json.dumps(markers, separators=(",", ":")),
+                    "image_width": str(int(capture["width"])),
+                    "image_height": str(int(capture["height"])),
+                    "tilt_deg": str(float(ctx.p("cards.tilt_deg", 4.5))),
+                },
+            )
+            req = GraphicsReq(
+                template,
+                {**params, **extra},
+                (card["f1"] - card["f0"]) / fps,
+                fps,
+                bw,
+                bh,
+                assets={"page.png": Path(capture["image"])},
+            )
+            result, _backend, scratch = engine.attempt(req, ctx)
+            clip = folder / f"card-{n:04d}.mov"
+            shutil.copyfile(result.clip, clip)
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
+            expected = card["f1"] - card["f0"]
+            if count_frames(clip) != expected:
+                raise StageFailed(f"{clip.name}: source card clip is not {expected} frames", kind="gate_failed")
+            overlay_id = f"source-card-{n:04d}"
+            overlays.register(
+                ctx,
+                overlay_id,
+                "source-card",
+                card["out0"],
+                card["out1"],
+                box,
+                clip,
+                18,
+                fade=(float(card["fade"]), float(card["fade"])),
+                plate={"blur": 18.0, "dim": 0.48},
+            )
+            done.append(
+                card
+                | {
+                    "overlay": overlay_id,
+                    "clip": str(clip),
+                    "capture": str(capture["image"]),
+                    "capture_cached": bool(capture.get("cached")),
+                    "metadata": capture.get("metadata") or {},
+                    "source_caption": params["source_caption"],
+                    "tilt_deg": float(params["tilt_deg"]),
+                    "accent": accent,
+                }
+            )
+        except (EngineError, StageFailed):
+            raise
+        except Exception as e:  # noqa: BLE001 - one unreachable page does not lose the rest of the cards
+            reason = f"capture/render failed: {type(e).__name__}: {e}"
+            dropped.append(card | {"reason": reason})
+            browser_missing = any(word in f"{type(e).__name__}: {e}".lower() for word in ("playwright", "browser", "executable"))
+            _notice(
+                ctx,
+                f"cards: {card['url']} skipped ({e})",
+                INSTALL_FIX if browser_missing else "check the URL and try again",
+            )
+    _events(ctx, [c for c in p.considered if c.get("decision_id") in {d["id"] for d in done}])
+    reason = None if done else "no source page could be captured and rendered"
+    _record(ctx, reason, done, dropped, engine=engine.manifest.id, fps=fps)
+    log(f"cards: {len(done)} placed, {len(dropped)} skipped")

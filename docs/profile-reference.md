@@ -225,6 +225,17 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `grain` | boolean |  | bokeh: add the camera's own noise (measured on flat background) back where the blur removed it, so the background does not look plastic next to the face. |
 | `face_sharpen` | number | 0..1 | bokeh: a very gentle unsharp mask on the face (fine detail only, clipped; never a model). 0 = off; 0.35 is a typical gentle value. It is the only change bokeh may make to the subject. |
 
+## [cards]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | Capture named external pages and show them as tilted source cards over a blurred, dim A-roll plate. Off by default; needs the optional cards extra and its Chromium browser. |
+| `tilt_deg` | number | 3..6 | Clockwise source-card tilt in degrees. |
+| `min_s` | number | 3..6 | Minimum source-card duration in seconds. |
+| `max_s` | number | 3..6 | Maximum source-card duration in seconds. |
+| `accent` | string |  | Marker-sweep accent as a six-digit CSS hex colour. |
+| `sources` | array |  | Explicit external sources: each entry has an HTTP(S) url and the phrase that triggers its card. Directly spoken HTTP(S) URLs are detected without an entry. |
+
 ## [graphics]
 
 | Key | Type | Allowed | What it does |

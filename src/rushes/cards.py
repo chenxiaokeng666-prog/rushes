@@ -1,0 +1,321 @@
+"""Deterministic source-card detection and placement on the edited timeline.
+
+Browser capture and template rendering live in :mod:`rushes.stages.cards`; this module stays pure so trigger,
+timing, marker and review decisions can be tested without a browser or network.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+from PIL import Image
+
+from .broll import kept_words, norm, phrase_tokens
+from .decision_id import decision_key, ms
+from .timeline import Piece, to_output
+from .util import user_cache_dir
+
+CARD_BOX = (0.06, 0.22, 0.88, 0.70)
+VETO_TOL = 0.0015
+URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+
+
+def clean_url(raw: str) -> str:
+    """A capture URL stripped of punctuation speech-to-text commonly attaches to it."""
+    url = str(raw).strip().rstrip(".,!?;:)]}\"'")
+    p = urlsplit(url)
+    if p.scheme.casefold() not in ("http", "https") or not p.netloc or p.username or p.password:
+        return ""
+    return urlunsplit((p.scheme.casefold(), p.netloc, p.path or "", p.query, ""))
+
+
+def _phrase_matches(words: list[dict], phrase: str) -> list[tuple[int, int]]:
+    want = phrase_tokens(phrase)
+    got = [norm(w.get("w", "")) for w in words]
+    n = len(want)
+    return [(i, i + n - 1) for i in range(len(got) - n + 1) if n and got[i : i + n] == want]
+
+
+def detect(words: list[dict], sources: list[dict] | None = None) -> list[dict]:
+    """Find explicit source triggers and directly spoken HTTP(S) URLs, in take-word order.
+
+    Explicit entries accept ``phrase`` (preferred) or ``trigger`` plus ``url``. A URL is never guessed for a vague
+    mention: phrases such as a paper or article therefore need an explicit source entry.
+    """
+    out: list[dict] = []
+    for source in sources or []:
+        phrase = str(source.get("phrase") or source.get("trigger") or "").strip()
+        url = clean_url(source.get("url", ""))
+        if not phrase or not url:
+            continue
+        for w0, w1 in _phrase_matches(words, phrase):
+            out.append({"phrase": phrase, "url": url, "w0": w0, "w1": w1, "source": "explicit"})
+    for i, word in enumerate(words):
+        text = str(word.get("w", ""))
+        for hit in URL_RE.findall(text):
+            if url := clean_url(hit):
+                out.append({"phrase": hit.rstrip(".,!?;:)]}"), "url": url, "w0": i, "w1": i, "source": "spoken-url"})
+    unique: dict[tuple, dict] = {}
+    for item in out:
+        unique.setdefault((item["w0"], item["w1"], item["url"]), item)
+    return sorted(unique.values(), key=lambda x: (x["w0"], x["w1"], x["url"]))
+
+
+def cache_path(url: str, day: str | None = None, root: Path | None = None) -> Path:
+    """Daily capture cache directory. The URL and ISO date are the whole key."""
+    today = day or date.today().isoformat()
+    key = hashlib.sha256(f"{clean_url(url)}\n{today}".encode()).hexdigest()[:24]
+    return Path(root or user_cache_dir() / "cards") / f"{today}-{key}"
+
+
+_BOXES_JS = r"""
+({phrase, scale}) => {
+  const norm = s => (s.toLocaleLowerCase().match(/[\p{L}\p{N}']+/gu) || []);
+  const want = norm(phrase);
+  const words = [];
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walk.nextNode())) {
+    const parent = node.parentElement;
+    if (!parent || ['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(parent.tagName)) continue;
+    const text = node.nodeValue || '';
+    const rx = /[\p{L}\p{N}']+/gu;
+    let m;
+    while ((m = rx.exec(text))) words.push({node, start: m.index, end: m.index + m[0].length, tok: m[0].toLocaleLowerCase()});
+  }
+  if (!want.length || words.length < want.length) return [];
+  const dist = (a, b) => {
+    const d = Array.from({length: a.length + 1}, (_, i) => [i, ...Array(b.length).fill(0)]);
+    for (let j = 0; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+      d[i][j] = Math.min(d[i-1][j] + 1, d[i][j-1] + 1, d[i-1][j-1] + (a[i-1] === b[j-1] ? 0 : 1));
+    return d[a.length][b.length];
+  };
+  let best = null;
+  for (let i = 0; i <= words.length - want.length; i++) {
+    const have = words.slice(i, i + want.length).map(x => x.tok);
+    const score = 1 - dist(want, have) / Math.max(want.length, have.length, 1);
+    if (!best || score > best.score) best = {i, score};
+  }
+  if (!best || best.score < 0.6) return [];
+  return words.slice(best.i, best.i + want.length).map(w => {
+    const range = document.createRange();
+    range.setStart(w.node, w.start); range.setEnd(w.node, w.end);
+    const rect = range.getBoundingClientRect();
+    return {x: rect.x * scale, y: (rect.y + scrollY) * scale, w: rect.width * scale, h: rect.height * scale};
+  }).filter(r => r.w > 0 && r.h > 0);
+}
+"""
+
+
+def capture_page(
+    url: str,
+    phrase: str,
+    *,
+    day: str | None = None,
+    root: Path | None = None,
+    timeout_ms: int = 15000,
+) -> dict:
+    """Capture a page with a fresh, credential-free Playwright context, or return today's cached capture."""
+    target = clean_url(url)
+    if not target:
+        raise ValueError(f"not a credential-free HTTP(S) URL: {url!r}")
+    today = day or date.today().isoformat()
+    folder = cache_path(target, today, root)
+    image = folder / "page.png"
+    record = folder / "capture.json"
+    if image.is_file() and record.is_file():
+        got = json.loads(record.read_text())
+        if got.get("url") == target and got.get("date_key") == today and got.get("phrase") == phrase:
+            return {**got, "image": str(image), "cached": True}
+
+    # Delayed import is the optional-extra boundary. Nothing imports browser code while source cards are off.
+    sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
+
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / "page.part.png"
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(
+                viewport={"width": 1920, "height": 1080},
+                device_scale_factor=2,
+                color_scheme="dark",
+                locale="en-US",
+                java_script_enabled=True,
+                storage_state=None,
+            )
+            try:
+                context.clear_cookies()
+                page = context.new_page()
+                page.set_default_timeout(timeout_ms)
+                page.goto(target, wait_until="domcontentloaded", timeout=timeout_ms)
+                page.screenshot(path=str(tmp), full_page=True, animations="disabled")
+                boxes = page.evaluate(_BOXES_JS, {"phrase": phrase, "scale": 2})
+                meta = page.evaluate(
+                    """() => {
+                      const content = sels => { for (const s of sels) { const e = document.querySelector(s); if (e && e.content) return e.content; } return ''; };
+                      return {
+                        title: content(['meta[property="og:title"]', 'meta[name="title"]']) || document.title || '',
+                        publisher: content(['meta[property="og:site_name"]', 'meta[name="publisher"]', 'meta[name="application-name"]']),
+                        date: content(['meta[property="article:published_time"]', 'meta[name="date"]', 'meta[name="publication_date"]'])
+                      };
+                    }"""
+                )
+            finally:
+                context.close()
+        finally:
+            browser.close()
+    tmp.replace(image)
+    with Image.open(image) as im:
+        width, height = im.size
+    got = {
+        "url": target,
+        "date_key": today,
+        "width": width,
+        "height": height,
+        "phrase": phrase,
+        "boxes": boxes,
+        "metadata": meta,
+    }
+    record.write_text(json.dumps(got, indent=1, ensure_ascii=False))
+    return {**got, "image": str(image), "cached": False}
+
+
+def source_caption(url: str, metadata: dict | None, fallback_date: str) -> str:
+    """``PUBLISHER - DOMAIN/PATH - DATE`` for the card's lower-left trust caption."""
+    p = urlsplit(clean_url(url))
+    meta = metadata or {}
+    publisher = str(meta.get("publisher") or p.hostname or "SOURCE").strip()
+    address = (p.netloc + (p.path.rstrip("/") or "")).lstrip("/")
+    raw_date = str(meta.get("date") or fallback_date).strip()[:10]
+    try:
+        shown_date = date.fromisoformat(raw_date).strftime("%d %B %Y")
+    except ValueError:
+        shown_date = raw_date
+    return f"{publisher} - {address} - {shown_date}".upper()
+
+
+@dataclass
+class Plan:
+    cards: list[dict] = field(default_factory=list)
+    dropped: list[dict] = field(default_factory=list)
+    considered: list[dict] = field(default_factory=list)
+
+
+def marker_timing(words: list[dict], w0: int, w1: int, card_out0: float, pieces: list[Piece]) -> list[dict]:
+    """Per-word marker sweep timing, relative to the card's output start."""
+    selected = words[int(w0) : int(w1) + 1]
+    out = []
+    for k, word in enumerate(selected, 1):
+        a, b = to_output(pieces, float(word["t0"])), to_output(pieces, float(word["t1"]))
+        if a is None or b is None:
+            continue
+        out.append(
+            {
+                "word": str(word.get("w", "")),
+                "t0": round(a - card_out0, 6),
+                "t1": round(b - card_out0, 6),
+                "progress": k / len(selected),
+            }
+        )
+    return out
+
+
+def _record(card: dict, chosen: bool) -> dict:
+    pick = {"url": card["url"], "out0": card["out0"], "out1": card["out1"]} if chosen else None
+    return {
+        "subject": f"source card for {card['url']} at {card['out0']:.2f} s",
+        "candidates": [{"url": card["url"]}, {"url": None}],
+        "criteria": [
+            "external source named",
+            "trigger phrase",
+            "sentence boundary",
+            "cards.min_s / cards.max_s",
+            "review vetoes",
+        ],
+        "scores": [1.0 if chosen else 0.0, 0.0 if chosen else 1.0],
+        "chosen": pick,
+        "reason": card["reason"] if chosen else "no source card: " + card["reason"],
+        "rejected": [] if chosen else [{"url": card["url"]}],
+        "confidence": 1.0,
+        "decision_id": card["id"] if chosen else None,
+    }
+
+
+def plan(
+    words: list[dict],
+    sentences: list[dict],
+    pieces: list[Piece],
+    runtime: float,
+    fps: float,
+    sources: list[dict] | None,
+    *,
+    min_s: float = 3.0,
+    max_s: float = 6.0,
+    vetoes: list[dict] | None = None,
+) -> Plan:
+    """Place one card at the sentence containing each source trigger, on the output frame grid."""
+    lo, hi = max(0.0, float(min_s)), max(float(min_s), float(max_s))
+    kept = kept_words(words, pieces)
+    by_i = {w.i: w for w in kept}
+    sent_of: dict[int, dict] = {}
+    for sentence in sentences or []:
+        for i in range(int(sentence["w0"]), int(sentence["w1"]) + 1):
+            sent_of[i] = sentence
+    out = Plan()
+    total = round(float(runtime) * fps)
+    for hit in detect(words, sources):
+        first = by_i.get(int(words[hit["w0"]].get("i", hit["w0"])))
+        last = by_i.get(int(words[hit["w1"]].get("i", hit["w1"])))
+        if first is None or last is None:
+            continue
+        sentence = sent_of.get(first.i)
+        members = [by_i[i] for i in range(int(sentence["w0"]), int(sentence["w1"]) + 1) if i in by_i] if sentence else [first]
+        sentence_start = members[0].out0 if members else first.out0
+        sentence_end = members[-1].out1 if members else last.out1
+        duration = min(hi, sentence_end - sentence_start)
+        latest = max(sentence_start, sentence_end - duration)
+        start = max(sentence_start, min(first.out0 - 0.35, latest))
+        end = min(start + duration, sentence_end, float(runtime))
+        f0, f1 = round(start * fps), min(total, round(end * fps))
+        card = {
+            **hit,
+            "src": round(first.src, 6),
+            "f0": f0,
+            "f1": f1,
+            "out0": round(f0 / fps, 6),
+            "out1": round(f1 / fps, 6),
+            "fade": 0.35,
+            "box": {"x": CARD_BOX[0], "y": CARD_BOX[1], "w": CARD_BOX[2], "h": CARD_BOX[3]},
+        }
+        card["key"] = [card["url"], ms(first.src)]
+        card["id"] = decision_key("card", card["key"])
+        card["reason"] = f"trigger phrase {card['phrase']!r} names {card['url']}"
+        if f1 - f0 < round(lo * fps):
+            card["reason"] = f"shorter than cards.min_s ({lo:g} s) inside its sentence"
+            out.dropped.append(card)
+            out.considered.append(_record(card, False))
+            continue
+        hidden = any(
+            clean_url(v.get("url", "")) == card["url"]
+            and abs(float(v.get("t", -999)) - card["src"]) < VETO_TOL
+            and v.get("hide", True)
+            for v in vetoes or []
+        )
+        if hidden:
+            card["reason"] = f"vetoed in review ({card['id']})"
+            out.dropped.append(card)
+            out.considered.append(_record(card, False))
+            continue
+        card["marker"] = marker_timing(words, hit["w0"], hit["w1"], card["out0"], pieces)
+        out.cards.append(card)
+        out.considered.append(_record(card, True))
+    return out

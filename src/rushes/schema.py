@@ -543,6 +543,40 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"minimum": 0, "maximum": 1},
         ),
     },
+    "cards": {
+        "enabled": (
+            B,
+            "Capture named external pages and show them as tilted source cards over a blurred, dim A-roll plate. "
+            "Off by default; needs the optional cards extra and its Chromium browser.",
+            {},
+        ),
+        "tilt_deg": (F, "Clockwise source-card tilt in degrees.", {"minimum": 3, "maximum": 6}),
+        "min_s": (F, "Minimum source-card duration in seconds.", {"minimum": 3, "maximum": 6}),
+        "max_s": (F, "Maximum source-card duration in seconds.", {"minimum": 3, "maximum": 6}),
+        "accent": (
+            S,
+            "Marker-sweep accent as a six-digit CSS hex colour.",
+            {"pattern": "^#[0-9a-fA-F]{6}$"},
+        ),
+        "sources": (
+            L,
+            "Explicit external sources: each entry has an HTTP(S) url and the phrase that triggers its card. "
+            "Directly spoken HTTP(S) URLs are detected without an entry.",
+            {
+                "items": {
+                    "type": D,
+                    "additionalProperties": False,
+                    "required": ["url"],
+                    "properties": {
+                        "url": {"type": S, "pattern": "^https?://"},
+                        "phrase": {"type": S, "minLength": 1},
+                        "trigger": {"type": S, "minLength": 1},
+                    },
+                    "anyOf": [{"required": ["phrase"]}, {"required": ["trigger"]}],
+                }
+            },
+        ),
+    },
     "graphics": {
         "enabled": (
             B,

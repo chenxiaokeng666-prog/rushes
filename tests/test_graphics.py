@@ -24,7 +24,7 @@ from .conftest import has_ffmpeg
 ffmpeg_only = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 GOLDEN = Path(__file__).parent / "golden"
 FPS = 30.0
-KINDS = ("lower-third", "link-card", "chapter-card", "end-card")
+KINDS = ("lower-third", "link-card", "chapter-card", "end-card", "source-card")
 
 
 @pytest.fixture

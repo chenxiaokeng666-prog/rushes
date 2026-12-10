@@ -90,6 +90,10 @@
         "broll": {
           "type": "integer",
           "minimum": 0
+        },
+        "cards": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -1123,6 +1127,30 @@
           "ref": {
             "type": "string"
           }
+        },
+        "additionalProperties": false
+      }
+    },
+    "cards": {
+      "type": "array",
+      "description": "External source-card decisions, one per captured page mention.",
+      "items": {
+        "type": "object",
+        "required": ["id", "rev", "n", "anchor", "key", "stale", "url", "phrase", "out0", "out1", "src", "reason", "ref"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^card:[0-9a-f]{10,64}(-[0-9]+)?$"},
+          "rev": {"type": "string", "pattern": "^[0-9a-f]{8}$"},
+          "n": {"type": "integer", "minimum": 1},
+          "anchor": {"enum": ["take", "out"]},
+          "key": {"type": "array", "minItems": 1},
+          "stale": {"type": "boolean"},
+          "url": {"type": "string"},
+          "phrase": {"type": "string"},
+          "out0": {"type": "number", "minimum": 0},
+          "out1": {"type": "number", "minimum": 0},
+          "src": {"type": "number", "minimum": 0},
+          "reason": {"type": "string"},
+          "ref": {"type": "string"}
         },
         "additionalProperties": false
       }

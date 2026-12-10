@@ -9,7 +9,7 @@ _FORBIDDEN_SECTIONS = {"llm", "hardware", "publish", "plugins", "cache", "ingest
 # reviewed one by one: keys of a forbidden section that are safe (ingest.audio_track picks an audio stream of a file the
 # take already holds, by auto / index / title substring: never a path, glob or file name)
 _REVIEWED_EXCEPTIONS = {"ingest.audio_track"}
-_TEXT_KEYS = {"package.title", "package.tags", "package.hashtags", "thumbnails.text", "retakes.filler_words"}
+_TEXT_KEYS = {"package.title", "package.tags", "package.hashtags", "thumbnails.text", "retakes.filler_words", "cards.accent"}
 # ids, not free text: each is pattern-checked by the schema and only looked up (a track id in the sound library and the
 # starter pack, never a path; SFX decision ids from the review pack)
 _ID_KEYS = {"sound.music": "^[a-z0-9][a-z0-9._-]{0,63}$", "sound.sfx_mute": "^sfx:[0-9a-f]{10,64}(-[0-9]+)?$"}

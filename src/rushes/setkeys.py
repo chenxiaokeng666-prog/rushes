@@ -95,6 +95,12 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "moves.max_per_min",
         "moves.max_upscale",
         "moves.over_headroom",
+        # external source cards (sources holds URLs and stays out)
+        "cards.enabled",
+        "cards.tilt_deg",
+        "cards.min_s",
+        "cards.max_s",
+        "cards.accent",
         # graphics options
         "graphics.enabled",
         "graphics.link_cards",

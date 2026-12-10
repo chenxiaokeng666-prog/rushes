@@ -1,0 +1,48 @@
+{
+  "name": "source-card/clean",
+  "kind": "source-card",
+  "licence": "Apache-2.0",
+  "description": "A captured external page, tilted over a dark plate, with a word-timed marker and source caption.",
+  "runtime_assets": ["page.png"],
+  "params": {
+    "source_caption": {
+      "type": "string",
+      "default": "SOURCE - EXAMPLE.COM/PAGE - 01 JANUARY 2026",
+      "maxLength": 240
+    },
+    "marker_json": {
+      "type": "string",
+      "default": "[]",
+      "maxLength": 20000
+    },
+    "image_width": {
+      "type": "string",
+      "default": "3840",
+      "pattern": "^[1-9][0-9]*$"
+    },
+    "image_height": {
+      "type": "string",
+      "default": "2160",
+      "pattern": "^[1-9][0-9]*$"
+    },
+    "tilt_deg": {
+      "type": "string",
+      "default": "4.5",
+      "pattern": "^(3(\\.[0-9]+)?|4(\\.[0-9]+)?|5(\\.[0-9]+)?|6(\\.0+)?)$"
+    }
+  },
+  "box": {"w": 0.88, "h": 0.70},
+  "anchors": ["center"],
+  "hold": {"min": 3.0, "max": 6.0},
+  "colors": {"text": "#ffffff", "surface": "#111419", "accent": "#e7c85b"},
+  "motion": {
+    "arrive": {"ease": "power4.out", "from": "below", "overlap_frames": 1, "delay": 0.0},
+    "exit": {"ease": "power4.in", "duration": 0.35},
+    "weights": {
+      "heavy": {"travel": 0.055, "duration": 0.30},
+      "normal": {"travel": 0.04, "duration": 0.28},
+      "light": {"travel": 0.035, "duration": 0.22}
+    },
+    "blur": {"text": 8, "surface": 18}
+  }
+}

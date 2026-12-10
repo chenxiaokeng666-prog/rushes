@@ -1,0 +1,67 @@
+<!doctype html>
+<!-- Rushes built-in template source-card/clean (Apache-2.0). -->
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="fonts.css">
+<style>
+  html, body { margin: 0; background: transparent; }
+  #root { position: absolute; inset: 0; overflow: hidden; font-family: var(--font); color: var(--text); }
+  .entry { position: absolute; inset: 3.5% 2.5% 9% 2.5%; }
+  .entry > [data-part] { position: absolute; inset: 0; }
+  .tilt { position: absolute; inset: 0; transform-origin: 50% 55%; transform: perspective(1200px) rotateX(2deg) rotateZ(calc(1deg * var(--tilt))); }
+  .card { position: absolute; inset: 2.5%; overflow: hidden; border-radius: calc(7px * var(--s)); background: var(--surface);
+    box-shadow: 0 calc(24px * var(--s)) calc(52px * var(--s)) #00000099, 0 calc(6px * var(--s)) calc(16px * var(--s)) #00000080; }
+  .shot { position: absolute; inset: 0 0 11% 0; overflow: hidden; background: var(--surface); }
+  .page-layer { position: absolute; left: 0; top: 0; width: 100%; transform: translate3d(0, 0, 0); }
+  .page { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .marker { position: absolute; transform-origin: left center; background: color-mix(in srgb, var(--accent) 68%, transparent);
+    border-radius: calc(2px * var(--s)); pointer-events: none; }
+  .source { position: absolute; left: 5%; bottom: 1.8%; max-width: 88%; color: var(--text); font-family: monospace;
+    font-size: calc(13px * var(--s)); font-weight: 700; letter-spacing: calc(1.15px * var(--s)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="4.5" data-width="1690" data-height="756">
+  <div class="entry" data-exit>
+    <div data-part="heavy" data-surface>
+      <div class="tilt">
+        <div class="card">
+          <div class="shot" id="shot"><div class="page-layer" id="page-layer"><img class="page" src="page.png" alt=""></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="source" data-part="normal"><span data-var="source_caption"></span></div>
+</div>
+<script src="vars.js"></script>
+<script src="rushes-motion.js"></script>
+<script>
+(function () {
+  "use strict";
+  var V = window.RUSHES_VARS || {};
+  document.documentElement.style.setProperty("--tilt", String(Number(V.tilt_deg) || 4.5));
+  var shot = document.getElementById("shot"), pageLayer = document.getElementById("page-layer"), marks = [];
+  pageLayer.style.aspectRatio = String(Number(V.image_width) || 1) + " / " + String(Number(V.image_height) || 1);
+  try { marks = JSON.parse(V.marker_json || "[]"); } catch (_e) { marks = []; }
+  marks.forEach(function (m) {
+    var e = document.createElement("div"); e.className = "marker";
+    e.style.left = (100 * m.x / V.image_width) + "%";
+    e.style.top = (100 * m.y / V.image_height) + "%";
+    e.style.width = (100 * m.w / V.image_width) + "%";
+    e.style.height = (100 * m.h / V.image_height) + "%";
+    e.style.transform = "scaleX(0)"; pageLayer.appendChild(e); m.el = e;
+  });
+  function draw(time) {
+    var duration = Number(V.duration) || 1, drift = Math.max(0, duration - 3) * 0.012;
+    pageLayer.style.transform = "translate3d(0," + (-100 * drift * Math.min(1, time / duration)) + "%,0)";
+    Array.prototype.forEach.call(pageLayer.querySelectorAll(".marker"), function (e, i) {
+      var m = marks[i], span = Math.max(0.001, Number(m.t1) - Number(m.t0));
+      var q = Math.max(0, Math.min(1, (time - Number(m.t0)) / span)); e.style.transform = "scaleX(" + q.toFixed(4) + ")";
+    });
+  }
+  window.addEventListener("hf-seek", function (ev) { draw(ev.detail.time); }); draw(0);
+})();
+</script>
+</body>
+</html>
