@@ -7,6 +7,7 @@ base, and validated with the normal profile validator before TOML is returned.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import secrets
 import stat
 import statistics
 import tomllib
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -297,8 +299,10 @@ def user_profiles_dir() -> Path:
     return Path.home() / ".config" / "rushes" / "profiles"
 
 
-_PROFILE_DIR_FD_SUPPORTED = os.name != "nt" and all(
-    function in os.supports_dir_fd for function in (os.open, os.link, os.unlink, os.rename)
+_PROFILE_DIR_FD_SUPPORTED = (
+    os.name != "nt"
+    and all(function in os.supports_dir_fd for function in (os.open, os.link, os.unlink, os.rename, os.stat))
+    and os.stat in os.supports_follow_symlinks
 )
 
 
@@ -330,6 +334,96 @@ def _write_profile_file(path: Path, text: str) -> None:
             os.close(fd)
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _rename_noreplace(
+    source: str | Path,
+    destination: str | Path,
+    *,
+    src_dir_fd: int | None = None,
+    dst_dir_fd: int | None = None,
+) -> bool:
+    """Use Linux renameat2 when available; return false when the primitive is unsupported."""
+    if _is_windows():
+        return False
+    try:
+        import ctypes  # noqa: PLC0415
+
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except (AttributeError, OSError):
+        return False
+    source_fd = -100 if src_dir_fd is None else src_dir_fd
+    destination_fd = -100 if dst_dir_fd is None else dst_dir_fd
+    result = renameat2(
+        source_fd,
+        os.fsencode(source),
+        destination_fd,
+        os.fsencode(destination),
+        1,  # RENAME_NOREPLACE
+    )
+    if result == 0:
+        return True
+    error = ctypes.get_errno()
+    if error == errno.EEXIST:
+        raise FileExistsError(error, os.strerror(error), destination)
+    unsupported = {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP}
+    if hasattr(errno, "EOPNOTSUPP"):
+        unsupported.add(errno.EOPNOTSUPP)
+    if error in unsupported:
+        return False
+    raise OSError(error, os.strerror(error), destination)
+
+
+def _lock_flags() -> int:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    return flags
+
+
+def _publish_with_path_lock(temporary: Path, candidate: Path, slug: str) -> None:
+    lock = candidate.with_name(f".{candidate.name}.lock")
+    try:
+        lock_fd = os.open(lock, _lock_flags(), 0o600)
+    except FileExistsError as e:
+        raise ProfileBuilderError(f"Could not save profile '{slug}': publication lock already exists") from e
+    try:
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ProfileExistsError(f"Profile '{slug}' already exists")
+        os.rename(temporary, candidate)
+    finally:
+        os.close(lock_fd)
+        with suppress(FileNotFoundError):
+            lock.unlink()
+
+
+def _publish_no_replace_by_path(temporary: Path, candidate: Path, slug: str) -> None:
+    try:
+        os.link(temporary, candidate, follow_symlinks=False)
+        return
+    except FileExistsError as e:
+        raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+    except OSError:
+        pass
+    try:
+        if _is_windows():
+            os.rename(temporary, candidate)
+            return
+        if _rename_noreplace(temporary, candidate):
+            return
+        _publish_with_path_lock(temporary, candidate, slug)
+    except FileExistsError as e:
+        raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+
+
 def _save_profile_by_path(root: Path, filename: str, slug: str, text: str, overwrite: bool) -> None:
     """Publish without dir-fd operations, for Windows and Python/platform combinations that lack them."""
     candidate = root / filename
@@ -339,16 +433,7 @@ def _save_profile_by_path(root: Path, filename: str, slug: str, text: str, overw
         if overwrite:
             os.replace(temporary, candidate)
             return
-        try:
-            os.link(temporary, candidate, follow_symlinks=False)
-        except FileExistsError as e:
-            raise ProfileExistsError(f"Profile '{slug}' already exists") from e
-        except OSError:
-            # Some Windows filesystems do not support hard links. O_EXCL still preserves no-overwrite semantics.
-            try:
-                _write_profile_file(candidate, text)
-            except FileExistsError as e:
-                raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+        _publish_no_replace_by_path(temporary, candidate, slug)
     except ProfileExistsError:
         raise
     except OSError as e:
@@ -358,6 +443,48 @@ def _save_profile_by_path(root: Path, filename: str, slug: str, text: str, overw
             temporary.unlink()
         except FileNotFoundError:
             pass
+
+
+def _publish_with_dir_fd_lock(temporary: str, filename: str, slug: str, directory_fd: int) -> None:
+    lock = f".{filename}.lock"
+    try:
+        lock_fd = os.open(lock, _lock_flags(), 0o600, dir_fd=directory_fd)
+    except FileExistsError as e:
+        raise ProfileBuilderError(f"Could not save profile '{slug}': publication lock already exists") from e
+    try:
+        try:
+            os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ProfileExistsError(f"Profile '{slug}' already exists")
+        os.rename(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        os.close(lock_fd)
+        with suppress(FileNotFoundError):
+            os.unlink(lock, dir_fd=directory_fd)
+
+
+def _publish_no_replace_by_dir_fd(temporary: str, filename: str, slug: str, directory_fd: int) -> None:
+    try:
+        os.link(
+            temporary,
+            filename,
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+            follow_symlinks=False,
+        )
+        return
+    except FileExistsError as e:
+        raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+    except OSError:
+        pass
+    try:
+        if _rename_noreplace(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd):
+            return
+        _publish_with_dir_fd_lock(temporary, filename, slug, directory_fd)
+    except FileExistsError as e:
+        raise ProfileExistsError(f"Profile '{slug}' already exists") from e
 
 
 def save_profile(given: dict[str, Any], *, overwrite: bool = False, directory: Path | None = None) -> Path:
@@ -406,13 +533,7 @@ def save_profile(given: dict[str, Any], *, overwrite: bool = False, directory: P
             if overwrite:
                 os.replace(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             else:
-                os.link(
-                    temporary,
-                    filename,
-                    src_dir_fd=directory_fd,
-                    dst_dir_fd=directory_fd,
-                    follow_symlinks=False,
-                )
+                _publish_no_replace_by_dir_fd(temporary, filename, slug, directory_fd)
         except FileExistsError as e:
             raise ProfileExistsError(f"Profile '{slug}' already exists") from e
         except OSError as e:
