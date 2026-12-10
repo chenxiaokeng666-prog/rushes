@@ -156,7 +156,7 @@ target_lufs = -14.0
 | `podcast-2cam` | two-person podcast (v0.1: wide shot only, camera switching on the roadmap) |
 | `gameplay` | commentary over game capture (v0.1: silence tightening and captions) |
 | `news-explainer` | narrated news or analysis with designed visuals and periodic presenter beats |
-| `voiceover-essay` | narration over illustrative footage with a chapter strip and sparse emphasis |
+| `voiceover-essay` | narration over illustrative footage with a chapter strip |
 
 ```bash
 rushes profile new my-tutorials --extends screen-tutorial   # start your own

@@ -30,6 +30,7 @@ auto_fetch_core = false
 [ingest]
 main = ""
 cam = ""
+cam_as_main_when_alone = false
 audio = ""
 audio_track = "auto"
 sync = "xcorr"

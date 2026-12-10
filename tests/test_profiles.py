@@ -55,6 +55,11 @@ def test_narrated_profiles_use_available_graceful_features():
     assert "emphasis" not in essay.get("description").lower()
 
 
+def test_camera_only_fallback_is_enabled_only_for_news_explainer():
+    for name in BUILTINS:
+        assert P.load(name).get("ingest.cam_as_main_when_alone") is (name == "news-explainer")
+
+
 @pytest.mark.parametrize("name", BUILTINS)
 def test_builtin_profiles_default_to_no_move_sfx(name):
     prof = P.load(name)

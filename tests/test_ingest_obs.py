@@ -84,6 +84,24 @@ def test_program_is_the_base_only_when_nothing_else_is_left(tmp_path):
 
 
 @ffmpeg_only
+@pytest.mark.parametrize("profile_name", ["gameplay", "screen-tutorial"])
+def test_auxiliary_camera_profiles_reject_a_camera_only_take(tmp_path, profile_name):
+    from rushes.pipeline import Ctx, StageFailed
+    from rushes.profiles import load
+    from rushes.stages.ingest import ingest
+
+    take = tmp_path / "take"
+    take.mkdir()
+    _clip(take / "cam.mp4", "320x180")
+    profile = load(profile_name, hardware="cpu")
+    assert profile.get("ingest.cam_as_main_when_alone") is False
+    ctx = Ctx(take=take, outdir=tmp_path / "run", profile=profile)
+    ctx.stage = "ingest"
+    with pytest.raises(StageFailed, match=r"^only a camera file matched; set \[ingest\] main$"):
+        ingest(ctx)
+
+
+@ffmpeg_only
 @pytest.mark.parametrize("with_screen", [False, True])
 def test_news_explainer_plans_presenter_only_or_presenter_with_screen(tmp_path, with_screen):
     from rushes.artifacts import read_artifact
@@ -98,6 +116,7 @@ def test_news_explainer_plans_presenter_only_or_presenter_with_screen(tmp_path, 
         _clip(take / "screen.mkv", "640x360")
     profile = load("news-explainer", hardware="cpu")
     assert profile.get("layout.enabled") is True
+    assert profile.get("ingest.cam_as_main_when_alone") is True
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=profile)
     ctx.stage = "ingest"
     ingest(ctx)
