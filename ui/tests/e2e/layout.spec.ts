@@ -5,7 +5,7 @@ import { expect, test, type Page } from '@playwright/test';
 // rows that are scrolled away; anything else must be fully visible without scrolling.
 test.use({ viewport: { width: 1920, height: 1080 } });
 
-const SCROLL_LISTS = ['.dl ol', '.agent .scroll', '.notes', '.stepper', '.strip', '.queue', '.decs'];
+const SCROLL_LISTS = ['.dl ol', '.agent .scroll', '.notes', '.stepper', '.strip', '.queue', '.decs', '.outputs .side'];
 
 async function problems(page: Page): Promise<string[]> {
   return page.evaluate((lists) => {
@@ -73,6 +73,15 @@ test('review view: no clipped or overlapping controls at 1080p, look drawer clos
   expect(await problems(page)).toEqual([]);
   await page.getByRole('tab', { name: 'Before / after' }).click();
   await page.waitForTimeout(600);
+  expect(await problems(page)).toEqual([]);
+});
+
+test('outputs view: no clipped or overlapping controls at 1080p, run switcher open', async ({ page }) => {
+  await page.goto('#/take/sample-take/talking-head/outputs');
+  await expect(page.getByRole('region', { name: 'Thumbnails' }).getByRole('img').first()).toBeVisible();
+  expect(await problems(page)).toEqual([]);
+  await page.getByRole('button', { name: /^Run: talking-head/ }).click();
+  await expect(page.getByRole('listbox', { name: 'Runs of this take' })).toBeVisible();
   expect(await problems(page)).toEqual([]);
 });
 

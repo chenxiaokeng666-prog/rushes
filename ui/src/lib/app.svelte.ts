@@ -2,7 +2,7 @@
 import { ApiError, Client } from './api';
 import type { Capabilities } from './types';
 
-export type View = 'takes' | 'run' | 'review';
+export type View = 'takes' | 'run' | 'review' | 'outputs';
 export interface Route {
   view: View;
   take: string | null;
@@ -12,7 +12,7 @@ export interface Route {
 export function parseHash(hash: string): Route {
   const parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
   if (parts[0] === 'take' && parts[1]) {
-    const view = parts[3] === 'review' ? 'review' : 'run';
+    const view = parts[3] === 'review' ? 'review' : parts[3] === 'outputs' ? 'outputs' : 'run';
     return { view, take: parts[1], profile: parts[2] || 'talking-head' };
   }
   return { view: 'takes', take: null, profile: 'talking-head' };
