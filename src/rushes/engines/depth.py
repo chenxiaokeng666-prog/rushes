@@ -77,9 +77,9 @@ def release_models() -> None:
         fn()
 
 
-def read_depth(path: Path) -> Iterator[np.ndarray]:
+def read_depth(path: Path, threads_: int | None = None) -> Iterator[np.ndarray]:
     """Disparity maps of a depth file, float32 in [0, 1] (near = 1)."""
-    return read_alpha(path)
+    return read_alpha(path, threads_=threads_)
 
 
 def _check(req: DepthReq) -> None:

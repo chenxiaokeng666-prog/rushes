@@ -300,7 +300,11 @@ def _bokeh_piece(
     from ..compute import split  # noqa: PLC0415
 
     budget = frame_workers(ctx_info.get("threads"), reserve=0)
-    pool_threads, base_threads, alpha_threads, encode_threads = split((3, 1, 1, 1), total=budget)
+    if depth is not None:  # the depth decoder runs beside the alpha decoder: it takes its own slice of the lease
+        pool_threads, base_threads, alpha_threads, encode_threads, depth_threads = split((3, 1, 1, 1, 1), total=budget)
+    else:
+        pool_threads, base_threads, alpha_threads, encode_threads = split((3, 1, 1, 1), total=budget)
+        depth_threads = 1
     size, colour, lay, out_pix, kind = fmt["size"], fmt["colour"], fmt["lay"], fmt["out_pix"], fmt["kind"]
     W, H = size
     work = (min(W, WORK_WIDTH), max(2, round(min(W, WORK_WIDTH) * H / W)))
@@ -349,7 +353,7 @@ def _bokeh_piece(
     band_bad = band_px = band_clipped = 0
     focus = None
     n = 0
-    maps = read_depth(depth) if depth is not None else None
+    maps = read_depth(depth, threads_=depth_threads) if depth is not None else None
     static_blurred = layered_blur(plate, None, max_coc) if plate is not None and maps is None else None
     static_backgrounds = (
         composite_yuv_backgrounds(static_blurred, plate, size, colour.matrix, colour.src_range, lay)
