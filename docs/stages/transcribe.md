@@ -50,7 +50,7 @@ Environment: `RUSHES_WHISPER_BIN` (path to `whisper-cli`), `RUSHES_WHISPER_MODEL
 - `work/words.json`: `{schema, words: [{i, w, t0, t1}]}`.
 - `work/sentences.json`: `{schema, sentences: [{id, w0, w1, t0, t1, text}]}`.
 - `work/transcript.txt`: one line per sentence, `[id] start-end text`. Use this to read sentence ids for `edits.json`.
-- `work/transcribe.json`: engine used, counts, `timing` (`aligned`, `asr`, `sidecar`, `none`) and `verbatim`. Aligned words keep the recogniser's times in `asr_t0`/`asr_t1`. `work/voice16.wav` is the 16 kHz copy fed to the engine.
+- `work/transcribe.json`: engine used, counts, `timing` (`aligned`, `asr`, `sidecar`, `none`) and `verbatim`. Aligned words keep the recogniser's times in `asr_t0`/`asr_t1`. `unheard` lists words the recogniser wrote that the audio does not hold (alignment found no letters for them where they would be, and every word around them aligns without them; a misheard word is never dropped): they are left out of `words.json`, so no caption, trim, chapter or description shows them. `work/voice16.wav` is the 16 kHz copy fed to the engine.
 
 Sidecar formats: JSON as `[{"w", "t0", "t1"}]` or `{"words": [...]}`; SRT and VTT cue text is spread evenly across the cue, so word timing from those is approximate.
 

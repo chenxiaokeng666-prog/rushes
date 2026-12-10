@@ -146,6 +146,7 @@ def test_cold_draft_is_fast_never_writes_out_and_full_run_reuses_it(sample_take,
         float(edl.get("lead_pad_s") or 0) * float(edl["out_fps"])
     )  # frame-exact proxy
     assert rec["video"]["height"] <= 480 and rec["video"]["captions_burned"]
+    assert rec["video"]["path"] == "fast"  # the short held lead-in stays in the single-pass draft renderer
     assert json.loads((ctx.outdir / "work" / "draft" / "draft.json").read_text())["tier"] == "draft"
     assert set(shared) == set(SHARED_STAGES)  # nothing tier-dependent ran in the run folder (before the full run)
     assert got["ok"]  # the full tier after the draft: every stage, qa included

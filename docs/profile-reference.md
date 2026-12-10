@@ -337,12 +337,16 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `burn` | boolean |  | Burn captions into the master. |
+| `clean_repeats` | boolean |  | Conservative stutter cleanup: only for resolved English (configured English, or the detected language when transcribe.language is auto), collapse an immediate case-insensitive repeat of a, an, the, and, but, or, I, we, he, she, they, our or your (never prepositions, so, it, you or my, which can legitimately double: sign in in Chrome). Both tokens must be punctuation-free, in the same cue and sentence, no more than 0.3 s apart, with no edit cut between them. Every other word is kept. Caption text overrides stay verbatim. |
 | `style` | string | `clean`, `highlight` | clean = phrase appears; highlight = active word emphasised (vertical formats). |
 | `max_chars` | integer | 8..80 | Maximum characters per caption line. |
 | `lines` | integer | 1..2 | Lines per caption (1 or 2). |
 | `size` | number | 0.01..0.2 | Font size as a share of the frame height. |
 | `position` | number | 0.1..0.98 | Baseline of the last line as a share of the frame height from the top. |
 | `outline` | number | 0..0.3 | Outline width as a share of the font size. |
+| `bold` | boolean |  | Bold captions (the whole line; the highlight style still changes colour only). |
+| `shadow` | number | 0..0.3 | Soft drop shadow depth as a share of the font size (0 = none); with the outline it keeps white text readable over bright backgrounds. |
+| `box` | number | 0..1 | Opacity of a translucent dark box behind each caption line (0 = no box: the soft outline and shadow only). |
 | `srt` | boolean |  | Write captions.srt for platform caption tracks. |
 | `vtt` | boolean |  | Write captions.vtt. |
 | `max_cps` | number | 5.. | Maximum reading speed in characters per second (spaces count): short cues extend into the gap or merge with a neighbour to meet it; a cue whose speech is faster still is flagged fast. qa gate caption_timing. |

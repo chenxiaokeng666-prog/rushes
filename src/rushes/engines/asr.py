@@ -1,9 +1,10 @@
 """The ``asr`` port: speech in, word-timed words out (ADR 0020, clean-install finding 10).
 
-``AsrReq(audio, model, language, prompt)`` -> ``AsrRes(words)``: ``audio`` is the 16 kHz mono voice the transcribe
-stage made, ``words`` are ``{"w", "t0", "t1"}`` in seconds of that audio. Behind the normal engine selection, so a
-remote worker that offers CUDA takes it first (``remote:cuda``) and a busy or missing worker falls back to this
-machine under ``hardware.remote_busy``, exactly like matting.
+``AsrReq(audio, model, language, prompt)`` -> ``AsrRes(words, language)``: ``audio`` is the 16 kHz mono voice the
+transcribe stage made, ``words`` are ``{"w", "t0", "t1"}`` in seconds of that audio, and ``language`` is the detected
+language (empty when unknown). Behind the normal engine selection, so a remote worker that offers CUDA takes it first
+(``remote:cuda``) and a busy or missing worker falls back to this machine under ``hardware.remote_busy``, exactly like
+matting.
 
 Engines (``asr.engine``, default ``auto``):
 
@@ -34,6 +35,7 @@ class AsrReq:
 @dataclass(frozen=True)
 class AsrRes:
     words: list
+    language: str = ""
 
 
 ASR: Port[AsrReq, AsrRes] = Port("asr", result=AsrRes)
@@ -65,7 +67,7 @@ def faster_whisper(req: AsrReq, ctx: EngineCtx) -> AsrRes:
     # Decode here and hand over samples: given a path, faster-whisper decodes through PyAV, whose keyword API changed
     # under it (av 19 dropped metadata_errors) and broke clean installs.
     audio, _sr = sf.read(str(req.audio), dtype="float32", always_2d=True)
-    segs, _ = model.transcribe(
+    segs, info = model.transcribe(
         audio.mean(axis=1),
         language=None if req.language == "auto" else req.language,
         word_timestamps=True,
@@ -78,7 +80,8 @@ def faster_whisper(req: AsrReq, ctx: EngineCtx) -> AsrRes:
         for w in s.words or []:
             if w.word.strip():
                 words.append({"w": w.word.strip(), "t0": round(float(w.start), 3), "t1": round(float(w.end), 3)})
-    return AsrRes(words)
+    language = str(getattr(info, "language", "") or "").split("-")[0].lower()
+    return AsrRes(words, language)
 
 
 @faster_whisper.prober

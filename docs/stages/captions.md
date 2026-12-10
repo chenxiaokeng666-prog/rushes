@@ -19,7 +19,7 @@ With `captions.place = "auto"` each cue is placed on its own, in output time. Ca
 
 Over a B-roll span (`work/broll.json`) the B-roll is the content, so a cue that touches a span keeps the default baseline and never moves up over the picture, busy or not. If an overlay (the speaker's card) blocks the centred cue, the cue steps sideways clear of it, inside a 5% side margin. If no step clears it, it rewraps narrower onto one more row and steps again. If nothing clears it, it stays centred at the bottom with a warning. `placement.cues` marks such cues `over_broll`, with `cx` (the centre, share of the width) and `wrap` (the narrower line length) when they moved.
 
-If no candidate is clear, the least-overlapping one is used and a warning is written to `work/captions.json` (`placement.warnings`) and shown by `qa`. When the mean luma behind the chosen box is above `captions.halo_above`, the cue gets the halo style: a wide, soft, dark glow instead of the plain outline (never a box). Captions stay the last burned layer. `captions.place = "off"` keeps every cue at `captions.position`.
+If no candidate is clear, the least-overlapping one is used and a warning is written to `work/captions.json` (`placement.warnings`) and shown by `qa`. When the mean luma behind the chosen box is above `captions.halo_above`, the cue gets the halo style: a wide, soft, dark glow instead of the plain outline (never a box). Captions stay the last burned layer. The default style (v0.3) is bold white text with a soft dark outline and a soft drop shadow, so it reads over bright windows without a box; `captions.box` adds a translucent box for busier footage. `captions.place = "off"` keeps every cue at `captions.position`.
 
 The picture probe samples the main rush at 2 frames a second at 320 px wide, only at the cues' middle instants. Without a video main rush it is skipped (faces and overlays still apply).
 
@@ -88,13 +88,16 @@ Alternatives:
 | `captions.style` | `"clean"` | `clean`: the phrase appears. `highlight`: the active word is emphasised. |
 | `captions.max_chars` | `32` | Maximum characters per caption line. |
 | `captions.lines` | `1` | Lines per caption (1 or 2). |
-| `captions.size` | `0.045` | Font size as a share of the frame height. |
+| `captions.size` | `0.05` | Font size as a share of the frame height. |
 | `captions.position` | `0.915` | Baseline of the last line as a share of the frame height from the top. |
 | `captions.place` | `"auto"` | `auto`: faces, overlays and busy UI steer each cue; `off`: fixed at `position`. |
 | `captions.candidates` | `[0.82, 0.7, 0.16]` | Alternative baselines tried after `position`, in order. |
 | `captions.busy` | `0.06` | Share of strong-edge pixels behind the caption above which a spot is busy UI. |
 | `captions.halo_above` | `150` | Mean background luma (0-255) above which the halo style is used. |
-| `captions.outline` | `0.035` | Outline width as a share of the font size. |
+| `captions.outline` | `0.05` | Outline width as a share of the font size (softened by a small blur). |
+| `captions.bold` | `true` | Bold captions (the whole line; the highlight style still changes colour only). |
+| `captions.shadow` | `0.06` | Soft drop shadow depth as a share of the font size (0 = none). |
+| `captions.box` | `0.0` | Opacity of a translucent dark box behind each line (0 = none; the halo is then not used). |
 | `captions.srt` | `true` | Write `captions.srt`. |
 | `captions.vtt` | `true` | Write `captions.vtt`. |
 | `captions.max_cps` | `17.0` | Maximum reading speed in characters per second; enforced by extending and merging cues. |

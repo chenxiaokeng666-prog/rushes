@@ -17,6 +17,18 @@ chunk says ``aligned: true``. Measured on the README demo take: right words scor
 >= 0.5); shuffled, foreign or time-reversed words -5.5 to -8.6 (26-46 %); words shifted 8 s off their audio -3.8 to
 -4.1 (60-67 %). Fillers alone score low (the model was trained on read speech without them), so a single word's score
 is not used, only its chunk's.
+
+The recogniser also *adds* words now and then (whisper repeats a phrase at a segment edge: "and it But it turns out"
+for "and it turns out"). In an aligned chunk, a run of words that fail their local score is tried without 1 to
+``MAX_UNHEARD`` consecutive words of it (``_unheard``): the rest must then align surely, the audio between the words
+around the gap must hold no argmax letters, and the candidate's own recogniser interval must have neither sub-argmax
+letter emissions nor energy above the take's noise floor. Only then is it marked ``unheard: true``. A misheard or
+low-SNR word is not hidden: its speech evidence vetoes the flag. Flagged candidates remain in canonical words and
+sentences to protect the cut; captions may omit them.
+A filler is never dropped and its tokens explain no letter (the model never learnt fillers: a path may park them on
+real speech). On the NASA interview (1428 words) this marks the two added words at 1:45 of the edit ("and it turns
+out") and nothing else; on its verbatim transcript (1635 words, no added words) it marks none. Kept on purpose: a one-letter "a" the audio
+holds, and words a filler's path sat on.
 """
 
 from __future__ import annotations
@@ -45,7 +57,13 @@ MIN_WORD_LOGP = -1.7  # a word's local window mean letter log-probability (demo:
 MIN_OWN_LOGP = -6.0  # a non-filler word's own mean letter log-probability (demo: right >= -5.3, 97 % of swapped below)
 FLOOR_BACK_S = 1.4  # after a failed chunk the next one searches from its last recogniser end, less this (the most
 # whisper drifted on the demo take)
+MAX_UNHEARD = 3  # at most this many consecutive words of a failing run may be found unheard at once
+MAX_GAP_LETTERS = 0  # frames whose best guess is a letter allowed where unheard words were (one is a word: "a")
+MAX_UNHEARD_LETTER_P = 0.05  # above this letter probability in a word's own ASR interval, keep it (low-SNR speech)
+MAX_UNHEARD_ENERGY_RATIO = 1.05  # interval must stay within 5 % of the take's quiet-frame RMS floor
+ENERGY_EPS = 1e-7  # float-audio tolerance above that floor
 MIN_ROOM_S = 0.02  # an unaligned word needs at least this much room between the aligned words around it
+MIN_ANCHOR_S = 0.001  # a contained unheard anchor still has a positive interval
 VOCAB = ["<pad>", "<s>", "</s>", "<unk>", "|", *"ETAONIHSRDLUMWCFGYPBVK", "'", *"XJQZ"]
 _IDX = {c: i for i, c in enumerate(VOCAB)}
 BLANK = 0
@@ -239,23 +257,200 @@ def word_ok(vals: dict[int, list[float]], words: list[dict]) -> dict[int, bool]:
     }
 
 
+def _force(logp: np.ndarray, words: list[dict], idx: list[int]) -> tuple[list[int], list[int], list[int]] | None:
+    """The forced path of words ``idx`` (in order) over ``logp``: (frames, tokens, owner word per token), or None."""
+    toks, owner = [], []
+    for k in idx:
+        for t in tokens_of(words[k]["w"]):
+            toks.append(t)
+            owner.append(k)
+    frames = ctc_align(logp, toks) if len(logp) else None
+    return None if frames is None else (frames, toks, owner)
+
+
+def _path_ok(logp: np.ndarray, words: list[dict], path: tuple[list[int], list[int], list[int]]) -> dict[int, bool] | None:
+    """``word_ok`` per word of a forced path, or None when the path fails ``chunk_ok``."""
+    frames, toks, owner = path
+    if not chunk_ok(logp, frames, toks, [not _is_filler(words[k]["w"]) for k in owner]):
+        return None
+    vals: dict[int, list[float]] = {}
+    for k, fr, t in zip(owner, frames, toks):
+        vals.setdefault(k, []).append(float(logp[fr, t]))
+    return word_ok(vals, words)
+
+
+def _loose(letter: np.ndarray, frames: list[int], lo: int = 0, hi: int | None = None) -> int:
+    """Frames in ``[lo, hi)`` whose best guess is a letter that no token of the path sits on (``frames``: the
+    path's frames that explain a letter; a filler's do not, the model never learnt fillers)."""
+    on = np.zeros(len(letter), dtype=bool)
+    on[np.asarray(frames, dtype=int)] = True
+    return int((letter & ~on)[lo:hi].sum())
+
+
+def _unheard(
+    logp: np.ndarray,
+    words: list[dict],
+    idx: list[int],
+    ok: dict[int, bool],
+    frame0: int = 0,
+    energy: np.ndarray | None = None,
+    noise_floor: float = 0.0,
+) -> list[int]:
+    """Words of ``idx`` the audio does not hold: for each run of words that fail ``word_ok`` (in order), the fewest
+    consecutive words of it (at most ``MAX_UNHEARD``; the better chunk score on a tie) without which every other word
+    of the run aligns, and no frame whose best guess is a letter is left without a token (``_loose``, at most
+    ``MAX_GAP_LETTERS``), and whose own recogniser interval has no letter emission even below argmax: a misheard or
+    low-SNR word leaves independent speech evidence, even one letter; an added one leaves nothing. ``frame0`` is the
+    first global CTC frame in ``logp``; optional ``energy`` is per-frame RMS for the same local window."""
+    letter = logp.argmax(axis=1) > 4  # a letter (or ') is the frame's best guess: not blank, <s>, </s>, <unk> or |
+    runs, cur = [], []
+    for k in idx:
+        if not ok.get(k, True) and tokens_of(words[k]["w"]):
+            cur.append(k)
+        elif cur:
+            runs.append(cur)
+            cur = []
+    if cur:
+        runs.append(cur)
+
+    def spoken(path: tuple[list[int], list[int], list[int]]) -> list[int]:  # frames of the path's non-filler letters
+        return [f for f, o in zip(path[0], path[2]) if not _is_filler(words[o]["w"])]
+
+    full = _force(logp, words, idx)
+    base = _loose(letter, spoken(full)) if full else 0
+    for run in runs:
+        best = None
+        for n in range(1, min(MAX_UNHEARD, len(run)) + 1):
+            for a in reversed(range(len(run) - n + 1)):  # on a tie the later words go (the recogniser's repeat)
+                gone = set(run[a : a + n])
+                if any(_is_filler(words[k]["w"]) for k in gone):
+                    continue  # the model never learnt fillers: no letters for one proves nothing (never dropped)
+                emitted = False
+                for k in gone:
+                    lo = max(0, math.floor(float(words[k]["t0"]) / (HOP / RATE)) - frame0)
+                    hi = min(len(logp), math.ceil(float(words[k]["t1"]) / (HOP / RATE)) - frame0)
+                    if hi > lo and float(np.exp(logp[lo:hi, 5:]).sum(axis=1).max()) > MAX_UNHEARD_LETTER_P:
+                        emitted = True
+                        break
+                    if energy is not None and hi > lo:
+                        quiet = noise_floor * MAX_UNHEARD_ENERGY_RATIO + ENERGY_EPS
+                        if float(energy[lo:hi].max()) > quiet:
+                            emitted = True
+                            break
+                if emitted:
+                    continue  # blank/noise may win argmax throughout low-SNR speech; letter mass or audio energy counts
+                rest = [k for k in idx if k not in gone]
+                path = _force(logp, words, rest)
+                okd = _path_ok(logp, words, path) if path else None
+                # every word that aligned still does, and each other word of the run now aligns surely (most of its
+                # letters at p >= 0.5: a misheard word must not pass by borrowing its neighbours' letters)
+                if okd is None or not all(okd.get(k, False) for k in rest if ok.get(k, True) or k in run):
+                    continue
+                frames, toks, owner = path
+                sure: dict[int, list[bool]] = {}
+                for f, t, o in zip(frames, toks, owner):
+                    sure.setdefault(o, []).append(bool(logp[f, t] >= math.log(0.5)))
+                if any(np.mean(sure[k]) < MIN_SURE for k in run if k not in gone and k in sure and not _is_filler(words[k]["w"])):
+                    continue
+                # no letter left unexplained: none more in the chunk than the full path leaves (a forced path can
+                # stretch a neighbour, or a filler, over a dropped word's letters, so the frames between the
+                # neighbours alone prove nothing), and none from the word before the gap to the word after it
+                said = spoken(path)
+                if _loose(letter, said) > base + MAX_GAP_LETTERS:
+                    continue
+                spoke = [o for o in owner if not _is_filler(words[o]["w"])]  # the spoken words around the gap
+                prev = max((o for o in spoke if o < min(gone)), default=None)
+                nxt = min((o for o in spoke if o > max(gone)), default=None)
+                lo = min(f for f, o in zip(frames, owner) if o == prev) if prev is not None else 0
+                hi = max(f for f, o in zip(frames, owner) if o == nxt) + 1 if nxt is not None else len(logp)
+                if _loose(letter, said, lo, hi) > MAX_GAP_LETTERS:
+                    continue
+                score = float(np.mean([logp[f, t] for f, t in zip(frames, toks)]))
+                if best is None or score > best[0]:
+                    best = (score, sorted(gone))
+            if best:
+                return best[1]
+    return []
+
+
+def _normalize_unheard_anchors(out: list[dict], done: list[bool], fixed: list[bool]) -> None:
+    """Put unheard anchors in output order before any other word is placed.
+
+    Each anchor keeps at least the part of its original interval not protected by an earlier anchor. If it must move
+    forward to clear an earlier anchor and the ordinary words between them, that marginal duration moves with it;
+    thus the union of protected time never gets shorter. An anchor wholly covered by earlier anchors keeps a minimal
+    positive interval at the end.
+    """
+    covered: list[tuple[float, float]] = []  # disjoint union of the original anchors seen so far
+    prev_k = -1
+    prev_t1 = 0.0
+    for k, is_fixed in enumerate(fixed):
+        if not is_fixed:
+            continue
+        original_t0 = float(out[k]["asr_t0"])
+        original_t1 = max(original_t0, float(out[k]["asr_t1"]))
+        overlap = sum(max(0.0, min(original_t1, b) - max(original_t0, a)) for a, b in covered)
+        marginal = max(0.0, original_t1 - original_t0 - overlap)
+
+        merged: list[tuple[float, float]] = []
+        for a, b in sorted([*covered, (original_t0, original_t1)]):
+            if merged and a <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        covered = merged
+
+        between = k if prev_k < 0 else k - prev_k - 1
+        t0 = max(original_t0, prev_t1 + between * MIN_ROOM_S)
+        t1 = max(original_t1, t0 + max(marginal, MIN_ANCHOR_S))
+        out[k]["t0"], out[k]["t1"] = t0, t1
+        done[k] = out[k]["aligned"] = False
+        prev_k, prev_t1 = k, t1
+
+
 def _place_unaligned(out: list[dict], done: list[bool]) -> None:
     """Every run of words that did not align (failed chunk, low local score, no letters) sits between the aligned
     words around it, so the words keep the recogniser's order, never overlap an aligned word and never end before
     they start. Each keeps its recogniser times clamped into that room; with less than ``MIN_ROOM_S`` a word, the
     aligned words around the run give up their places (they join the run) until there is room; a run whose clamped
-    times collapse is spread evenly over its room."""
+    times collapse is spread evenly over its room. Unheard words are normalized first as ordered fixed anchors, with
+    room for every ordinary word between them and without shortening their protected union. Aligned words that
+    conflict with those intervals give up their places."""
     n = len(out)
     letters = [bool(tokens_of(w["w"])) for w in out]
     had = list(done)
+    fixed = [bool(w.get("unheard")) for w in out]
+    _normalize_unheard_anchors(out, done, fixed)
+
+    next_fixed_t0 = None
+    next_fixed = [None] * n
+    for k in range(n - 1, -1, -1):
+        if fixed[k]:
+            next_fixed_t0 = out[k]["t0"]
+        else:
+            next_fixed[k] = next_fixed_t0
+    prev_fixed_t1 = None
+    for k in range(n):
+        if fixed[k]:
+            prev_fixed_t1 = out[k]["t1"]
+        elif done[k] and (
+            (prev_fixed_t1 is not None and out[k]["t0"] < prev_fixed_t1)
+            or (next_fixed[k] is not None and out[k]["t1"] > next_fixed[k])
+        ):
+            done[k] = out[k]["aligned"] = False
+            out[k]["t0"], out[k]["t1"] = out[k]["asr_t0"], out[k]["asr_t1"]
+
+    def settled(k: int) -> bool:
+        return done[k] or fixed[k]
+
     k = 0
     while k < n:
-        if done[k]:
+        if settled(k):
             k += 1
             continue
         a = k
         b = k
-        while b + 1 < n and not done[b + 1]:
+        while b + 1 < n and not settled(b + 1):
             b += 1
         while True:
             lo = out[a - 1]["t1"] if a > 0 else 0.0
@@ -265,16 +460,21 @@ def _place_unaligned(out: list[dict], done: list[bool]) -> None:
                 hi = max(hi, lo + need)
             if hi - lo >= need - 1e-9 or (a == 0 and b + 1 >= n):
                 break
-            if a > 0:  # no room: the aligned words around the run join it
+            grew = False
+            if a > 0 and not fixed[a - 1]:  # no room: the aligned words around the run join it
                 a -= 1
                 done[a] = out[a]["aligned"] = False
-                while a > 0 and not done[a - 1]:
+                while a > 0 and not settled(a - 1):
                     a -= 1
-            if b + 1 < n:
+                grew = True
+            if b + 1 < n and not fixed[b + 1]:
                 b += 1
                 done[b] = out[b]["aligned"] = False
-                while b + 1 < n and not done[b + 1]:
+                while b + 1 < n and not settled(b + 1):
                     b += 1
+                grew = True
+            if not grew:
+                break  # fixed recogniser intervals are never moved, even when they leave no room between them
         run = range(a, b + 1)
         t = lo
         placed = []
@@ -285,9 +485,12 @@ def _place_unaligned(out: list[dict], done: list[bool]) -> None:
             t = t1
         if any(t1 - t0 < MIN_ROOM_S / 2 for (t0, t1), j in zip(placed, run) if letters[j]):
             step = (hi - lo) / len(run)
-            placed = [(lo + step * i, lo + step * (i + 1)) for i in range(len(run))]
+            # Pin the run's outer boundaries: recomputing ``lo + step * len(run)`` can exceed ``hi`` by one ULP,
+            # making the last ordinary word overlap the fixed anchor that supplied ``hi``.
+            edges = [lo, *(lo + step * i for i in range(1, len(run))), hi]
+            placed = list(zip(edges, edges[1:]))
         for (t0, t1), j in zip(placed, run):
-            out[j]["t0"], out[j]["t1"] = round(t0, 3), round(t1, 3)
+            out[j]["t0"], out[j]["t1"] = t0, t1
             if not letters[j]:  # a number between two words that aligned counts as aligned
                 out[j]["aligned"] = 0 < j < n - 1 and had[j - 1] and had[j + 1] and done[j - 1] and done[j + 1]
         k = b + 1
@@ -398,6 +601,13 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
     logp = emit(samples)
     fs = HOP / RATE
     T = logp.shape[0]
+    energy = np.zeros(T, dtype=np.float64)
+    n_energy = min(T, len(samples) // HOP)
+    if n_energy:
+        energy[:n_energy] = np.sqrt(
+            np.mean(np.asarray(samples[: n_energy * HOP], dtype=np.float64).reshape(n_energy, HOP) ** 2, axis=1)
+        )
+    noise_floor = float(np.percentile(energy[:n_energy], 10)) if n_energy else 0.0
     out = [dict(w, asr_t0=w["t0"], asr_t1=w["t1"], aligned=False) for w in words]
     done = [False] * len(out)
     end_f: dict[int, int] = {}  # aligned word -> the frame after its last letter
@@ -410,23 +620,29 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
             floor_f = end_f.get(a - 2, math.floor(out[a - 1]["t0"] / fs))
         f0 = max(floor_f, math.floor((words[s]["t0"] - MARGIN_S) / fs))
         f1 = min(T, math.ceil((words[b - 1]["t1"] + MARGIN_S) / fs))
-        toks, owner = [], []
-        for k in range(s, b):
-            for t in tokens_of(words[k]["w"]):
-                toks.append(t)
-                owner.append(k)
-        frames = ctc_align(logp[f0:f1], toks) if f1 > f0 else None
-        keep = [not _is_filler(words[k]["w"]) for k in owner]
-        if frames is None or not chunk_ok(logp[f0:f1], frames, toks, keep):
+        idx = [k for k in range(s, b) if not out[k].get("unheard")]
+        path = _force(logp[f0:f1], words, idx) if f1 > f0 else None
+        ok = _path_ok(logp[f0:f1], words, path) if path else None
+        if ok is None:
             # a failed chunk: the next one never searches before this one's recogniser end (less a little)
             floor_f = max(end_f.get(a - 1, floor_f), min(T, math.floor((words[b - 1]["t1"] - FLOOR_BACK_S) / fs)))
             continue
+        while not all(ok.values()):  # words the recogniser added (the audio holds none of their letters): drop, again
+            gone = _unheard(logp[f0:f1], words, idx, ok, f0, energy[f0:f1], noise_floor)
+            if not gone:
+                break
+            for k in gone:
+                out[k]["unheard"] = True
+                done[k] = out[k]["aligned"] = False
+                out[k]["t0"], out[k]["t1"] = out[k]["asr_t0"], out[k]["asr_t1"]
+                end_f.pop(k, None)
+            idx = [k for k in idx if k not in gone]
+            path = _force(logp[f0:f1], words, idx)
+            ok = _path_ok(logp[f0:f1], words, path)  # _unheard checked this path passes
+        frames, toks, owner = path
         spans: dict[int, list[int]] = {}
-        vals: dict[int, list[float]] = {}
-        for k, fr, t in zip(owner, frames, toks):
+        for k, fr in zip(owner, frames):
             spans.setdefault(k, []).append(f0 + fr)
-            vals.setdefault(k, []).append(float(logp[f0 + fr, t]))
-        ok = word_ok(vals, words)
         for k, fr in spans.items():
             if not ok[k]:
                 # this word's neighbourhood does not hold its letters: recogniser times, placed below. The previous

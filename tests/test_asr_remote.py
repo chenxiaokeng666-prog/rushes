@@ -27,7 +27,7 @@ def fake_whisper(monkeypatch):
     def fn(req, ctx):
         seen.append(ctx.backend)
         assert Path(req.audio).read_bytes() == b"RIFF-fake"
-        return AsrRes([dict(w) for w in WORDS])
+        return AsrRes([dict(w) for w in WORDS], "en")
 
     monkeypatch.setattr(eng, "fn", fn)
     monkeypatch.setattr(eng, "_probe", lambda b: True)
@@ -62,8 +62,10 @@ def test_transcription_goes_to_the_worker_first(worker, fake_whisper, ctx_factor
     monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
     ctx = ctx_factory(**{"hardware.accel": "cuda", "transcribe.model": "small", "transcribe.engine": "faster-whisper"})
     ctx.stage = "transcribe"
-    words = tr.faster_whisper(ctx, _wav(ctx))
+    language = {}
+    words = tr.faster_whisper(ctx, _wav(ctx), language_out=language)
     assert words == WORDS
+    assert language == {"language": "en"}
     assert fake_whisper == ["cuda"]  # ran by the worker's in-process engine on its CUDA backend
     used = ctx.state["stages"]["transcribe"]["engines"]
     assert used[0]["engine"] == "asr/faster-whisper" and used[0]["backend"].startswith("remote:")
