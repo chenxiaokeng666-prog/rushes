@@ -14,6 +14,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "examples" / "sample-take"
 os.environ.setdefault("RUSHES_QUIET", "1")
+# the suite decides the schedule itself (hardware.schedule, --serial): a RUSHES_SERIAL=1 in the shell would turn the
+# DAG tests (and the session sample run) serial
+os.environ.pop("RUSHES_SERIAL", None)
 # CI runs deterministic only: no test probes a developer's local LLM server (tests that want one turn this on and
 # start their own fake, tests/fake_llm.py)
 os.environ["RUSHES_LLM_DETECT"] = "0"
@@ -102,6 +105,7 @@ class SampleRun:
     envelope: dict  # its JSON envelope
     network: list[str]  # socket calls attempted during that run (must stay empty)
     seconds: float = 0.0  # wall time of that run
+    base: Path | None = None  # the copy's root: session.json and access.json (what each stage read and wrote)
 
 
 def _blocked(calls: list[str]):
@@ -117,6 +121,8 @@ def _blocked(calls: list[str]):
 
 def _build_sample_run(base: Path) -> None:
     from rushes.cli import main
+
+    from .access_recorder import recording
 
     take = base / "take"
     take.mkdir(parents=True)
@@ -134,9 +140,11 @@ def _build_sample_run(base: Path) -> None:
         mp.setattr(socket, "create_connection", refuse("create_connection"))
         mp.setattr(socket, "getaddrinfo", refuse("getaddrinfo"))
         t0 = time.perf_counter()
-        rc = main(["run", str(take), *SAMPLE_ARGS, "--out", str(base / "out"), "--json"])
+        with recording(base / "out") as access:  # ADR 0020: the declarations are checked against this
+            rc = main(["run", str(take), *SAMPLE_ARGS, "--out", str(base / "out"), "--json"])
         seconds = time.perf_counter() - t0
     info = {"rc": rc, "envelope": json.loads(buf.getvalue()), "network": calls, "seconds": seconds}
+    (base / "access.json").write_text(json.dumps(access, indent=1))
     (base / "session.json").write_text(json.dumps(info))
 
 
@@ -187,4 +195,4 @@ def sample_run(_sample_run_base, tmp_path, monkeypatch) -> SampleRun:
     monkeypatch.setenv("RUSHES_MODELS", str(dst / "models"))
     monkeypatch.setenv("RUSHES_CACHE", str(dst / "usercache"))
     info = json.loads((dst / "session.json").read_text())
-    return SampleRun(dst / "take", dst / "out", info["rc"], info["envelope"], info["network"], info["seconds"])
+    return SampleRun(dst / "take", dst / "out", info["rc"], info["envelope"], info["network"], info["seconds"], dst)

@@ -209,6 +209,7 @@ def build_redactions(ctx: Ctx, edl: dict, hits: list[dict], blur_hits: bool) -> 
     inputs=["work/edl.json", "work/sentences.json", TAKE_EDITS],
     outputs=["work/scan.json", "work/redact.json"],
     tool="ffmpeg",
+    writes=["work/edl.json", "work/scan_frames/**"],  # scan drops kept sentences that show a secret: it rewrites the EDL
 )
 def scan(ctx: Ctx) -> None:
     """Secrets and personal data in the kept transcript (and optionally on screen, via OCR), before any picture work."""

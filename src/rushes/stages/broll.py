@@ -169,6 +169,8 @@ def render_clip(
     inputs=_inputs,
     outputs=["work/broll.json"],
     tool="ffmpeg",
+    needs=["work/ingest.json", "work/edl.json", "work/words.json", "work/sentences.json"],
+    writes=["work/broll/**", "work/overlays/broll.json", "work/edits_broll.json"],
 )
 def broll(ctx: Ctx) -> None:
     """B-roll inserts: spans where their phrases are spoken, a fitted clip per span, laid over the A-roll picture."""

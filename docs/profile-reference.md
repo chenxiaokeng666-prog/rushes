@@ -27,9 +27,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `accel` | string | `auto`, `cpu`, `cuda`, `rocm`, `coreml`, `directml`, `openvino`, `mps`, `vulkan`, `vaapi`, `qsv`, `amf`, `metal`, `videotoolbox` | Compute backend: auto picks the fastest working one per stage and falls back to CPU. |
+| `encode` | string | `auto`, `cpu`, `cuda`, `vaapi`, `qsv`, `amf`, `videotoolbox` | Delivery encoder, apart from hardware.accel (which places models): auto = the best working encoder on this machine (an encoder-only accel such as vaapi first), whatever hardware.accel says; cpu = libx264/libx265/SVT-AV1; a named one falls back to the CPU when its probe fails. |
 | `codec` | string | `h264`, `hevc`, `av1` | Delivery video codec for the master. |
 | `quality` | integer | 0..51 | Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage. |
 | `max_memory_gb` | number | 0.. | Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower). |
+| `schedule` | string | `dag`, `serial` | How a run orders its stages (ADR 0020): dag = each stage starts as soon as its inputs exist, independent stages run at once; serial = one at a time in the listed order (debugging). rushes run --serial and RUSHES_SERIAL=1 also force serial. |
+| `parallel` | integer | 0.. | Stages that may run at once on this machine's CPU (a local GPU and each remote worker run one at a time; hardware.max_memory_gb bounds the sum). 0 = auto: a quarter of the cores, 1 to 4. |
 | `remote` | string | `auto`, `off` | Remote GPU worker (docs/remote-workers.md): auto uses the worker named by RUSHES_REMOTE_URL when one is set; off keeps every engine on this machine, whatever the environment says. The URL and token stay in environment variables, never in a profile. |
 | `remote_families` | array |  | Engine families the remote worker may run, e.g. ["matte"]. Empty = every family with a GPU backend; RUSHES_REMOTE_FAMILIES, when set, restricts further (a family must be in both). |
 | `remote_busy` | string | `wait`, `fallback`, `fail` | What a run does when the remote worker is busy (its owner is using the GPU): wait = retry until it is free, for at most hardware.remote_wait_max seconds per run, then run on this machine with a warning; fallback = run on this machine at once, with a warning, a notice in state.json and qa.json and a time estimate; fail = stop the stage (engine_unavailable). Never part of a stage key. |
@@ -262,6 +265,34 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `join_guard_s` | number | 0..2 | broll: a span never starts within this many seconds of a cut join (it moves to just after it). |
 | `transition_s` | number | 0..2 | broll: crossfade in and out of each span (seconds, inside the span). |
 
+## [layout]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | layout: presenter appearances in a screen recording with a camera rush: the camera full frame (face) at the hook, opinions, section edges and the close, the screen with the camera card elsewhere. Off in base (a talking-head take is the face throughout); on in screen-tutorial. |
+| `mode` | string | `auto`, `screen`, `face` | layout: auto (solve the beats), screen (never the full-frame face) or face (always, where allowed). |
+| `share` | number | 0..1 | layout: target share of the runtime on the full-frame face (reference explainer 0.11; a creator's own channel ~0.33). |
+| `share_band` | number | 0..1 | layout: a share further than this from layout.share is a qa notice. |
+| `min_s` | number | 0.5..60 | layout: shortest face beat (seconds; whole sentences). |
+| `max_s` | number | 1..300 | layout: longest face beat (seconds; a longer sentence stays on the screen). |
+| `target_gap_s` | number | 1..600 | layout: typical screen stretch between two beats; longer stretches cost more (squared). |
+| `spread` | number | 0..100 | layout: how strongly beats spread evenly: the cost of a screen stretch of target_gap_s (it grows with the square); 0 lets cues alone place them. |
+| `max_screen_s` | number | 5..3600 | layout: never longer than this without the face, wherever a sentence allows it. |
+| `min_screen_s` | number | 0..120 | layout: no two beats closer than this (seconds of screen between them). |
+| `first_beat_s` | number | 0.. | layout: no face beat before this output time (the hook stays on the screen); 0 lets the face open the video. |
+| `hook_s` | number | 0..120 | layout: with first_beat_s = 0, sentences starting in the first hook_s seconds count as the hook (a face cue). |
+| `outro_share` | number | 0..0.5 | layout: the close is the last outro_share of the runtime (a face cue). |
+| `close_beat` | boolean |  | layout: the close always gets one face beat (the best allowed sentence in it). |
+| `busy` | number | 0..1 | layout: screen activity (analyze, mean frame difference 0-1) above this means the screen is busy: stay on it. |
+| `face_height` | number | 0..0.9 | layout: chest-up framing: the face is this share of the full-frame crop's height (0 = the whole camera picture). |
+| `transition` | string | `crossfade`, `morph` | layout: crossfade, or morph (the camoverlay card grows into the full frame; needs camoverlay on). |
+| `transition_s` | number | 0..2 | layout: crossfade or morph length (seconds, inside the beat). |
+| `opinion` | array |  | layout: phrases that mark an opinion or a personal line (face cue; whole words, case-insensitive; your language's own). |
+| `address` | array |  | layout: words of direct address (a weak face cue, ignored when the sentence is about the screen). |
+| `demo` | array |  | layout: phrases that point at the screen (stay on the screen, strongly so while the screen is busy). |
+| `cta` | array |  | layout: call-to-action phrases (face cue). |
+| `visual` | array |  | layout: phrases that need the picture (a quote, a list, a figure); numbers and quotation marks count too. |
+
 ## [moves]
 
 | Key | Type | Allowed | What it does |
@@ -313,6 +344,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `candidates` | array |  | Alternative baselines (shares of the frame height) tried after position, in order. |
 | `busy` | number | 0..1 | Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only). |
 | `halo_above` | number | 0..255 | Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline. |
+
+## [intro]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `place` | string | `start`, `after_hook` | Where the intro sting plays: start keeps the existing head placement; after_hook opens on a complete spoken hook, then inserts the sting at a sentence and word boundary (falling back to start for a short edit). |
 
 ## [render]
 

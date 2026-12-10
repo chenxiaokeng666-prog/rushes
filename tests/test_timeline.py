@@ -177,6 +177,47 @@ def _count_frames(path: Path, vf: str) -> int:
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_conformed_frame_count_uses_video_timestamps_not_container_duration(tmp_path):
+    from rushes.media import conformed_frame_count
+
+    tail = tmp_path / "audio-tail.mp4"
+    _ff(
+        *(
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x36:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.1",
+        ),
+        *("-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"),
+        tail,
+    )
+    assert conformed_frame_count(tail, 30.0) == 60
+
+    vfr = tmp_path / "vfr.mp4"
+    _ff(
+        *(
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x36:rate=40",
+            "-t",
+            "3",
+            "-vf",
+            "setpts=(floor(N/2)*0.075+mod(N\\,2)*0.05)/TB",
+            "-fps_mode",
+            "vfr",
+        ),
+        *("-c:v", "libx264", "-preset", "ultrafast"),
+        vfr,
+    )
+    assert conformed_frame_count(vfr, 30.0) == 89
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 def test_vfr_source_conformed_and_frames_sum(tmp_path):
     from rushes.media import cfr_filter, detect_vfr
     from rushes.pipeline import Ctx

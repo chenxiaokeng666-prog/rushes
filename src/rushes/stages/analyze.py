@@ -374,6 +374,7 @@ class _Progress:
 
     def __init__(self, ctx: Ctx, plan: dict[str, tuple[int, bool]]):
         self.ctx, self.plan = ctx, plan
+        self.stage = ctx.events.open_stage  # made in the stage's thread; the rush threads report for it (dag runs)
         self.total = max(1, sum(n * (2 if face else 1) for n, face in plan.values()))
         self.done: dict[tuple[str, str], int] = {}
         self.lock = threading.Lock()
@@ -386,7 +387,10 @@ class _Progress:
                 self.done[(role, what)] = min(n, int(msg.get("frames") or 0))
                 done = sum(self.done.values())
             self.ctx.events.progress(
-                fraction=done / self.total, frames=done, message=f"{role}: {what} {self.done[(role, what)]}/{n}"
+                fraction=done / self.total,
+                frames=done,
+                message=f"{role}: {what} {self.done[(role, what)]}/{n}",
+                stage=self.stage,
             )
 
         return relay(send)
@@ -396,7 +400,9 @@ class _Progress:
             n = self.plan[role][0]
             self.done[(role, what)] = n
             done = sum(self.done.values())
-        self.ctx.events.progress(fraction=done / self.total, frames=done, message=f"{role}: {what} {n}/{n}", force=True)
+        self.ctx.events.progress(
+            fraction=done / self.total, frames=done, message=f"{role}: {what} {n}/{n}", force=True, stage=self.stage
+        )
 
 
 def analysis_workers(ctx: Ctx) -> int:
@@ -589,6 +595,9 @@ def analyze_rush(
     outputs=["work/analysis.json"],
     tool="ffmpeg",
     engine="face",
+    needs=["work/ingest.json"],
+    writes=["work/analyze/**", f"work/{ROLE_CACHE}/**"],
+    share=True,
 )
 def analyze(ctx: Ctx) -> None:
     """Face track (face port) and screen activity per rush with picture, on a low-rate proxy."""

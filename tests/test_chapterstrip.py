@@ -166,6 +166,22 @@ def test_overlay_dependencies_are_forward_only_and_second_run_is_cached(ctx_fact
     assert ran == []
 
 
+def test_missing_strip_png_reruns_chapterstrip(ctx_factory):
+    from rushes.pipeline import load_stages, load_state, run_stage
+
+    ctx = _ctx(ctx_factory, chapters=[{"t": 0.0, "title": "Opening"}])
+    stage = load_stages()["chapterstrip"]
+    clip = ctx.w("chapterstrip") / "strip-0000.png"
+
+    assert run_stage(ctx, stage)
+    assert clip.is_file()
+    assert load_state(ctx)["stages"]["chapterstrip"]["made"] == ["work/chapterstrip/strip-0000.png"]
+    clip.unlink()
+
+    assert run_stage(ctx, stage)
+    assert clip.is_file()
+
+
 def test_chapter_strip_font_content_is_part_of_stage_key(ctx_factory, tmp_path, monkeypatch):
     from rushes.pipeline import cache_key, load_stages
     from rushes.stages import chapterstrip as chapterstrip_stage
