@@ -43,7 +43,7 @@ from .util import jload
 ID_SCHEME = "rushes.decision-id/1"
 HASH_LEN = 10  # hex digits of an id hash (lengthened on a clash)
 REV_LEN = 8
-KINDS = ("cuts", "removed", "chapters", "captions", "graphics", "overlays")
+KINDS = ("cuts", "removed", "chapters", "captions", "graphics", "overlays", "moves")
 PREFIX = {"cuts": "cut", "removed": "removed", "chapters": "chapter", "captions": "caption"}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home

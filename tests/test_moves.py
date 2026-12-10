@@ -282,6 +282,8 @@ def mixed_track(pieces, has_face, box):
 
 @given(e=edits(), style=styles, head=st.floats(0.5, 2.5), per_min=st.integers(0, 10), max_up=st.sampled_from([0, 1.0, 1.05, 1.2]),
        text_cap=st.sampled_from([None, 1.0, 1.02, 1.1]))  # fmt: skip
+@example(e=([1.0] * 4, [True] * 4, [0.0, 0.0, 0.25, 0.25]), style="energetic", head=1.1171875, per_min=0, max_up=1.0,
+         text_cap=None)  # a headroom rounded up once let the cap pass the true headroom  # fmt: skip
 @settings(max_examples=80, deadline=None)
 def test_properties_mixed_face_and_screen_with_overrides(e, style, head, per_min, max_up, text_cap):
     from rushes.render.camera import transform_at, zoom_box
@@ -311,3 +313,13 @@ def test_properties_mixed_face_and_screen_with_overrides(e, style, head, per_min
         assert sum(a <= b < a + 60 for b in starts) <= cap_n
     gates, _ = M.gates(plan.doc())
     assert all(gates.values()), gates
+
+
+def test_a_vetoed_punch_in_leaves_its_cut_uncovered_with_the_reason():
+    pieces = make_pieces([3.0] * 3)
+    first = run(pieces)
+    punch = next(m for m in first.moves if m["kind"] == "punch-in")
+    plan = run(pieces, vetoes=[{"kind": "punch-in", "t": round(punch["src0"], 3), "hide": True}])
+    assert punch["id"] not in {m["id"] for m in plan.moves}
+    assert {c["f"]: c["exempt"] for c in plan.cuts}[punch["f0"]] == "vetoed in review"
+    assert all(M.gates(plan.doc())[0].values())

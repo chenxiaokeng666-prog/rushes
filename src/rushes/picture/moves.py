@@ -37,6 +37,7 @@ EYE_LINE = 0.4  # eyes sit this far down the face box
 THIRD = 1 / 3  # where the eye line lands in the crop
 JITTER_RATIO = 0.5  # largest second difference / largest first difference of a smooth path
 WINDOW_S = 60.0
+VETO_TOL = 0.0015  # a veto's take time (3 decimals in edits.json) matches the move starting within this
 CUT_FLAGS = {"retake", "filler", "false_start", "fragment"}
 # A short, neutral list of words speakers lean on; numbers and superlatives count too.
 EMPHASIS = {
@@ -169,7 +170,9 @@ def plan(
     per_min = float(cfg.get("max_per_min") or 0) or S.max_per_min
     max_up = float(cfg.get("max_upscale") or 0) or S.max_upscale
     out.cfg["_max_per_min"], out.cfg["_max_upscale"] = per_min, max_up
-    head = _round(float(cfg.get("headroom") or 1.0))  # the value moves.json stores, so the gate sees the same cap
+    # floored to the 6 decimals moves.json stores: the gate sees the same cap, and it never exceeds the true headroom
+    head = math.floor(float(cfg.get("headroom") or 1.0) * 1e6) / 1e6
+    out.cfg["headroom"] = head
     # floored to the artifact's 6 decimals: a stored (rounded) scale never lands above the cap
     cap = math.floor(head * max_up * 1e6) / 1e6 if cfg.get("over_headroom", "cap") == "cap" else math.inf
     if faces is None:
@@ -186,6 +189,11 @@ def plan(
     punch_ok = lo_p >= 1.0 + MIN_STEP - 1e-9
     if not punch_ok:
         out.warnings.append(f"no headroom for punch-ins (scale cap {cap:.3f}); jump cuts stay uncovered")
+
+    vetoes = [(str(v["kind"]), float(v["t"])) for v in cfg.get("vetoes") or []]  # edits.json moves (review rejects)
+
+    def vetoed(kind: str, src: float) -> bool:
+        return any(k == kind and abs(t - src) < VETO_TOL for k, t in vetoes)
 
     chap_t = sorted(float(c["t"]) for c in chapters or [])
     flags = {int(k): set(v) for k, v in (flags or {}).items()}
@@ -228,6 +236,8 @@ def plan(
             exempt = "no face"
         elif not punch_ok:
             exempt = "no headroom"
+        elif scale[k - 1] == 1.0 and vetoed("punch-in", float(pieces[k]["src0"])):
+            exempt = "vetoed in review"
         if exempt is None and scale[k - 1] == 1.0:
             score = (0.5 if i["after"] else 0.0) + (0.3 if i["emph"] else 0.0) + 0.2
             want = hi_p if score >= 0.5 else lo_p
@@ -303,6 +313,10 @@ def plan(
         f1 = int(p["f1"])
         f0 = max(int(p["f0"]), f1 - round(length * fps))
         span = (dur - S.push_dur[0]) / max(1e-9, S.push_dur[1] - S.push_dur[0])
+        kind = "push-in" if i["kind"] == "face" else "ken-burns"
+        if vetoed(kind, float(p["src0"]) + (f0 - int(p["f0"])) / fps):
+            out.considered.append(_skip(p, kind, "vetoed in review"))
+            continue
         if i["kind"] == "face":
             nxt = scale[k + 1] if k + 1 < len(pieces) and out_cut(out.cuts, pieces[k + 1]) is None else math.inf
             s1 = min(S.push[0] + (S.push[1] - S.push[0]) * min(1.0, span), nxt - MIN_STEP, capped(S.push[1]))

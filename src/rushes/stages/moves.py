@@ -13,7 +13,7 @@ framing) and ``notices`` (effective upscale, planning warnings) on the artifact.
 
 from __future__ import annotations
 
-from ..artifacts import read_artifact, write_artifact
+from ..artifacts import read_artifact, schema_id, write_artifact
 from ..picture import moves as M
 from ..pipeline import Ctx, stage
 from ..timeline import output_fps
@@ -102,10 +102,35 @@ def notices(doc: dict) -> list[str]:
     return M.notices(doc) if doc.get("style") != "off" else []
 
 
+def move_edits(ctx: Ctx) -> list:
+    """``[work/edits_moves.json]``: the take's move vetoes (edits.json ``moves``, written by ``rushes feedback apply``
+    for a rejected ``move:`` id) alone, rewritten only when they change, so the moves key follows them and no other
+    edit; nothing (and no file) without a veto."""
+    import json  # noqa: PLC0415
+
+    p = ctx.w("edits_moves.json")
+    vetoes = ctx.edits().get("moves") or []
+    if not vetoes:
+        p.unlink(missing_ok=True)
+        return []
+    want = {"schema": schema_id("edits_moves"), "moves": vetoes}
+    try:
+        same = json.loads(p.read_text()) == want
+    except (OSError, ValueError):
+        same = False
+    if not same:
+        write_artifact(p, "edits_moves", want)
+    return [p]
+
+
+def _inputs(ctx: Ctx) -> list:
+    return [ctx.w(f"{n}.json") for n in INPUTS] + move_edits(ctx)
+
+
 @stage(
     "moves",
     reads=["moves", "render.width", "render.height"],
-    inputs=[f"work/{n}.json" for n in INPUTS],
+    inputs=_inputs,
     outputs=["work/moves.json"],
 )
 def moves(ctx: Ctx) -> None:
@@ -123,6 +148,7 @@ def moves(ctx: Ctx) -> None:
         "max_upscale": float(ctx.p("moves.max_upscale", 0) or 0),
         "over_headroom": str(ctx.p("moves.over_headroom", "cap")),
         "headroom": head,
+        "vetoes": (_read(ctx, "edits_moves") or {}).get("moves") or [],
     }
     if style != "off":
         kb = M.STYLES[style].kb
