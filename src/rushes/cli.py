@@ -91,7 +91,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     for s in (args.from_, args.to, *(args.only or [])):
         if s and s not in STAGE_NAMES:
             raise RushesError("usage", f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", fix="use one of `rushes stages`")
-    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof, no_signoff=args.no_signoff)
+    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof, no_signoff=args.no_signoff, serial=args.serial)
     from .profiles import warnings as profile_warnings  # noqa: PLC0415
     from .util import log  # noqa: PLC0415
 
@@ -174,13 +174,28 @@ def cmd_draft(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    from .pipeline import STAGE_NAMES, Ctx, load_state  # noqa: PLC0415
+    from .pipeline import STAGE_NAMES, Ctx, load_schedule, load_state  # noqa: PLC0415
 
     take = Path(args.take).resolve()
     prof = _load(args)
-    st = load_state(Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof))
+    outdir = _outdir(take, prof.name, args.out)
+    st = load_state(Ctx(take=take, outdir=outdir, profile=prof))
+    # the lanes of the last (or the running) run, for the GUI (ADR 0020): lane, what it waits on, its schedule state
+    sched = load_schedule(outdir)
+    for k, rec in (sched.get("stages") or {}).items():
+        row = st["stages"].setdefault(k, {})
+        row.update(lane=rec.get("lane"), waits_on=rec.get("waits_on") or [], schedule=rec.get("state"))
+    if sched:
+        st["schedule"] = {"mode": sched.get("mode"), "deps": sched.get("deps") or {}}
     rows = [(k, st["stages"].get(k, {})) for k in STAGE_NAMES]
-    _out(args, st, "\n".join(f"{k:<11} {s.get('status', '-'):<8} {s.get('at', ''):<21} {s.get('secs', '')}" for k, s in rows))
+    _out(
+        args,
+        st,
+        "\n".join(
+            f"{k:<11} {s.get('status', '-'):<8} {s.get('at', ''):<21} {s.get('secs', ''):<7} {s.get('lane') or ''}"
+            for k, s in rows
+        ),
+    )
     return 0
 
 
@@ -296,11 +311,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from .hardware import (  # noqa: PLC0415
         STAGE_BACKENDS,
         asr_device,
+        delivery_encoder,
         detect,
         max_memory_gb,
         memory_source,
         ort_providers,
-        pick_encoder,
         stage_plan,
         suggest_profile,
     )
@@ -309,7 +324,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     caps = detect(probe_encoders=True)
     accel = args.accel or "auto"
-    enc = pick_encoder(accel, "h264", caps)
+    try:  # the encoder the render will use: hardware.encode apart from accel (ADR 0020, finding 23)
+        encode = str(load(args.profile or "talking-head").get("hardware.encode", "auto") or "auto")
+    except ProfileError:
+        encode = "auto"
+    enc = delivery_encoder(encode, accel, "h264", caps)
     plan = {
         "render/shorts encode": f"{enc[1]} ({enc[0]})",
         "transcribe (faster-whisper)": "/".join(asr_device(accel, caps)),
@@ -1001,6 +1020,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="stream progress events (rushes.event/1) as JSON lines: - (stdout, envelope last), fd:N or a file path",
     )
     p.add_argument("--no-signoff", action="store_true", help="render without the sign-offs review.signoff asks for")
+    p.add_argument(
+        "--serial", action="store_true", help="one stage at a time in the layer order (default: stages run as a graph)"
+    )
     p.add_argument(
         "--tier", choices=["full", "draft"], default="full", help="full (default) or draft: the same as `rushes draft`"
     )

@@ -431,7 +431,8 @@ def plan(
     for m in moves:
         under = next((i for a, b, i in opaque if a < m["f0"] and m["f1"] < b), None)
         if under is not None:
-            out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under a B-roll span ({under})"))
+            what = "a face beat" if under.startswith("layout:") else "a B-roll span"
+            out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under {what} ({under})"))
             continue
         if not vetoed(m["kind"], m["src0"]):
             kept.append(m)
@@ -473,8 +474,8 @@ def plan(
             why = "after a vetoed punch-in"
         elif k in vetoed_dissolve:
             why = "vetoed in review"
-        elif hidden_cut(opaque, f) is not None and f not in starts:  # never seen; a kept punch-in covers its own cut
-            why = f"hidden under a B-roll span ({hidden_cut(opaque, f)})"
+        elif (hid := hidden_cut(opaque, f)) is not None and f not in starts:  # never seen; a kept punch-in covers its own
+            why = f"hidden under {'a face beat' if hid.startswith('layout:') else 'a B-roll span'} ({hid})"
         elif f in dis_at:
             pass  # a dissolve covers it
         elif step < MIN_STEP - 1e-9:

@@ -251,7 +251,8 @@ def test_property_runner_sequences_well_formed(plan, monkeypatch):
     with tempfile.TemporaryDirectory() as d:
         take = Path(d) / "take"
         take.mkdir()
-        prof = Profile(name="t", path=Path(d) / "t.toml", values={"stages.skip": skip, "hardware.accel": "cpu"})
+        values = {"stages.skip": skip, "hardware.accel": "cpu", "hardware.schedule": "serial"}  # the pre-0020 order
+        prof = Profile(name="t", path=Path(d) / "t.toml", values=values)
         for attempt in range(2):
             ctx = pipeline.Ctx(take=take, outdir=Path(d) / "out", profile=prof)
             ctx.events.throttle_s = 0.0
@@ -275,6 +276,43 @@ def test_property_runner_sequences_well_formed(plan, monkeypatch):
                 else:
                     want = {"fail": "stage_failed", "crash": "internal", "interrupt": "interrupted"}[b]
                     assert e["type"] == "error" and e["kind"] == want
+
+
+@settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(plan=st.lists(st.tuples(st.sampled_from(BEHAVIOURS), st.integers(0, 4)), min_size=1, max_size=6))
+def test_property_dag_runner_sequences_well_formed(plan, monkeypatch):
+    """The same stages run as a DAG (independent, so they overlap): the interleaved stream is still well formed, every
+    stage that started has exactly one terminal event, and the run fails exactly when one stage did."""
+    import tempfile
+    from pathlib import Path
+
+    from rushes import pipeline
+    from rushes.profiles import Profile
+
+    stages = _fake_stages(plan)
+    names = list(stages)
+    monkeypatch.setattr(pipeline, "load_stages", lambda: stages)
+    skip = [n for n, (b, _) in zip(names, plan) if b == "skip"]
+    bad = {n for n, (b, _) in zip(names, plan) if b in ("fail", "crash", "interrupt")}
+    with tempfile.TemporaryDirectory() as d:
+        take = Path(d) / "take"
+        take.mkdir()
+        values = {"stages.skip": skip, "hardware.accel": "cpu", "hardware.parallel": 3}
+        prof = Profile(name="t", path=Path(d) / "t.toml", values=values)
+        ctx = pipeline.Ctx(take=take, outdir=Path(d) / "out", profile=prof)
+        ctx.events.throttle_s = 0.0
+        try:
+            ok = pipeline.run(ctx, only=names)
+        except KeyboardInterrupt:
+            ok = None
+        evs = _read_events(ctx.outdir)
+        assert check_sequence(evs) == [], (plan, evs)
+        started = {e["stage"] for e in evs if e["type"] == "start"}
+        terminal = [e["stage"] for e in evs if e["type"] in ("done", "error")]
+        assert sorted(terminal) == sorted(started)
+        assert (ok is True) == (not bad)
+        if not any(b == "interrupt" for b, _ in plan):
+            assert started == set(names)  # no dependencies: a failure cancels nothing else
 
 
 # ------------------------------------------------------------------------------------------------ contract and CLI
@@ -313,14 +351,16 @@ def _stdout_lines(out: str) -> tuple[list[dict], dict]:
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 def test_sample_run_events_every_stage_in_order(sample_run):
-    """The session's full sample-take run: work/events.ndjson has start then done for every stage, in order."""
+    """The session's full sample-take run (a dag run, ADR 0020): work/events.ndjson has start then done for every
+    stage, each after its dependencies ended (check_sequence), with the lane it ran on."""
     from rushes.pipeline import STAGE_NAMES
 
     evs = _read_events(sample_run.out)
     assert check_sequence(evs) == []
-    assert evs[0]["stages"] == STAGE_NAMES and evs[-1]["ok"] is True
-    assert [e["stage"] for e in evs if e["type"] == "start"] == STAGE_NAMES
-    assert [e["stage"] for e in evs if e["type"] == "done"] == STAGE_NAMES
+    assert evs[0]["stages"] == STAGE_NAMES and evs[0]["mode"] == "dag" and evs[-1]["ok"] is True
+    assert sorted(e["stage"] for e in evs if e["type"] == "start") == sorted(STAGE_NAMES)
+    assert sorted(e["stage"] for e in evs if e["type"] == "done") == sorted(STAGE_NAMES)
+    assert all(e.get("lane") for e in evs if e["type"] in ("start", "done"))
     assert all(e["cache"] in ("miss", "skip") for e in evs if e["type"] == "done")  # a fresh run folder
     assert any(e["type"] == "gate" and e["stage"] == "qa" for e in evs)
     prog = [e for e in evs if e["type"] == "progress" and e["stage"] == "render"]
@@ -338,7 +378,7 @@ def test_rerun_events_on_stdout_cached_hits(sample_run, capfd):
     assert rc == 0 and env["ok"] is True and env["command"] == "run"
     assert check_sequence(evs) == []
     done = {e["stage"]: e["cache"] for e in evs if e["type"] == "done"}
-    assert list(done) == STAGE_NAMES
+    assert sorted(done) == sorted(STAGE_NAMES)
     # a stage that ran in the session run is a hit now; only a stage in stages.skip reports skip
     assert done == {s: {"miss": "hit", "skip": "skip"}[c] for s, c in before.items()}
     assert _read_events(sample_run.out) == evs  # the work file holds the same run

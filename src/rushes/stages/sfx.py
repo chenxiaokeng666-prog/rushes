@@ -63,6 +63,8 @@ def _anchor(pieces: list, t: float) -> tuple[str, int] | None:
     ],
     inputs=_inputs,
     outputs=["work/sfx.json"],  # and work/mix_sfx.wav when SFX are placed (state "made": missing = re-run)
+    needs=[f"work/{f}" for f in ("mix.wav", "audio.json", "edl.json", "graphics.json", "camoverlay.json", "moves.json")],
+    writes=["work/mix_sfx.wav"],
 )
 def sfx(ctx: Ctx) -> None:
     """Rare SFX on the picture-event groups allowed by ``sound.sfx_on``; never on a plain cut."""
