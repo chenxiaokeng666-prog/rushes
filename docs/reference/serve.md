@@ -49,13 +49,19 @@ and `contract`. The HTTP status follows the error kind:
 | 501 | not in this build: pause on Windows |
 | 503 | `missing_tool` (ffmpeg, or no `xdg-open` for the open-folder endpoint) |
 | 415 | a POST without `Content-Type: application/json` |
+| 411 / 413 / 429 / 507 | an upload without `Content-Length` / over the upload limit / while 2 others run / that would leave under 1 GiB free |
 
 ## Endpoints in short
 
 | Endpoint | Mirrors |
 |---|---|
-| `GET /api/contract` | `rushes contract` (with `serve.capabilities`: `feedback`, `draft`, `pause`, `open_folder`, `outputs`, `frame_history`, `cam_corner`, `signoff`: run bodies take `"signoff": true`) |
+| `GET /api/contract` | `rushes contract` (with `serve.capabilities`: `feedback`, `draft`, `pause`, `open_folder`, `outputs`, `frame_history`, `cam_corner`, `signoff`: run bodies take `"signoff": true`, `new_take`, `upload`, `example`, `source_media`) |
 | `GET /api/takes` | the takes under the root, their run folders and states |
+| `GET /api/profiles` | `rushes profile list` (name and description; the profiles a run of this server can use) |
+| `POST /api/takes {name, exist_ok?}` | make a new take folder under the root (201; 409 when it exists, unless `exist_ok`) |
+| `GET /api/takes/{take}/files` | the take's video and audio files (also for an empty folder) and a count of the rest |
+| `PUT /api/takes/{take}/upload/{name}` | upload one video or audio file (raw body with `Content-Length`); never overwrites |
+| `POST /api/takes/example {}` | copy the bundled CC0 sample take to `<root>/sample-take` (501 when the install has none) |
 | `GET /api/takes/{take}/status?profile=` | `rushes status`; without `profile`, the take's running run, newest run folder, then `talking-head` |
 | `POST /api/takes/{take}/run` | `rushes run ... --events fd:N` in a subprocess (202 with `run_id`; 409 when locked) |
 | `POST /api/takes/{take}/rerun {profile, stage}` | `rushes run --force --only <stage>` |
@@ -68,8 +74,10 @@ and `contract`. The HTTP status follows the error kind:
 | `GET /api/takes/{take}/outputs?profile=` | the files directly under `out/`: path, size, mtime, kind |
 | `GET /api/takes/{take}/frames?stage=` | the stage's kept live frames (`work/live/<stage>/<k>.jpg`, the `kept` of its `frame` events) |
 | `GET /api/takes/{take}/qa` | `out/qa.json` |
-| `GET /api/takes/{take}/data/{words,edl,peaks}` | `work/words_out.json`, `work/edl.json`, audio peaks (cached in `work/peaks.json`) |
+| `GET /api/takes/{take}/data/{words,edl,peaks}` | `work/words_out.json`, `work/edl.json`, audio peaks of the master, else the draft, else the take's own audio (`from`: master, draft or source; 404 "no audio track") |
 | `POST /api/takes/{take}/open {profile, what}` | open the out, run or take folder in the file manager on the serve host |
+| `GET /media/{take}/source/{name}` | a video or audio file directly in the take folder, with HTTP Range (the take before any run) |
+| `GET\|HEAD /media/{take}/source/{name}/poster.jpg?at=` | one JPEG frame of a source video, `at` in whole seconds (cached in `<take>/_rushes/_posters/`); HEAD answers the headers only |
 | `GET /media/{take}/{profile}/master`, `/draft` | `out/master.mp4`, `work/draft/draft.mp4`, with HTTP Range |
 | `GET /media/{take}/{profile}/preview/{path}` | a file a `preview` event names (images and videos under `out/` or `work/`) |
 | `GET /media/{take}/{profile}/live/{stage}.jpg` | the stage's latest live frame (`frame` events) |
@@ -122,6 +130,20 @@ machine, or inside your LAN when you ask for it.
   and must stay inside the root (or the run folder, for media). A symlink that leaves it answers 404, the same as a
   missing file, so nothing about the outside leaks. The source video that before / after reads must also lie under
   the root. A property test (Hypothesis) checks the confinement function against arbitrary segments.
+- **Writes.** The server writes only where you ask it to: new take folders (one `mkdir` directly under the root,
+  never through a link), uploads and the sample take into such a folder. An upload is a `PUT` (cross-site, that
+  needs a preflight, which the Origin check refuses; the SameSite=Lax cookie is not sent with it). Its name is a
+  single safe segment with a video or audio extension; the body goes to a hidden temp file created with `O_EXCL`
+  and `O_NOFOLLOW` beneath a descriptor of the take folder opened without following links, and gets its name with
+  a hard link, so an existing file is never replaced. Where hard links fail (some network and FAT file systems) the
+  temp file is renamed with `renameat2(RENAME_NOREPLACE)` on Linux, which is atomic and refuses a taken name; on
+  any other POSIX system the upload is refused with an error that says the file system cannot publish safely,
+  rather than rename over a file made in between. Limits: `Content-Length` required, 64 GiB per file, two uploads at
+  once, and 1 GiB left free on the take's disk after the uploads that are running have taken their full
+  `Content-Length` (two uploads that each fit do not together eat the reserve: the second is a 507). The JSON bodies
+  of `POST /api/takes` and `POST /api/takes/example` are read with a 64 KiB limit (413 past it). Windows has no
+  `openat`: there the same steps go by path after link checks (and `os.rename` refuses an existing name), and a
+  file created between a check and the rename could be replaced (best effort).
 - **Settings over the API.** `set` on run and rerun takes only the keys in `rushes.setkeys.SAFE_SET_KEYS`, the one
   reviewed list that agents and `edits.json` use too: creative and quality choices, never network, credential, path,
   plugin or gate keys. Anything else is a 400 naming the key. Without this a client could, for example, set
@@ -138,8 +160,20 @@ machine, or inside your LAN when you ask for it.
   (the stderr tail is kept). The open-folder endpoint runs `xdg-open`, `open`
   or `explorer` with the path as one argument, and only for a client on the same machine (loopback).
 - **Load.** Work that runs ffmpeg on a GET (before / after frames, the first waveform) runs at most two at a time.
+  ffprobe and ffmpeg on a take's own files (listing, waveform, poster) also share two slots, run under a timeout
+  (30 s probe, 60 s poster, 10 min waveform) after which the process is killed, and have their output capped; the
+  waveform is read from ffmpeg in chunks into a fixed-size aggregator, so memory does not depend on the length of
+  the file. Identical requests at the same time share one run. Those files are opened beneath the take folder without
+  following a link and ffmpeg / ffprobe are handed that open descriptor (`/proc/self/fd/N` or `/dev/fd/N`), so a name
+  swapped for a link afterwards changes nothing; Windows has no such path and gets the file name (a swap in between
+  could be followed, best effort).
   Waveform peaks are decoded once at 20000 buckets into `work/peaks.json` and folded to each request's `n`; the
-  cache is written through a fresh `mkstemp` file and `os.replace`, so a planted link is never written through. A
+  cache is written through a fresh `mkstemp` file and `os.replace`, so a planted link is never written through. Before
+  a master exists they come from the take's own audio and are cached in `work/peaks/source-<key>.json`; source
+  posters in `<take>/_rushes/_posters/`. Both caches are written beneath the take folder from descriptors opened
+  without following links, through an `O_EXCL` temp file. They are bounded: a new source-peaks file replaces the
+  older ones of the same file and stream, a poster's `at` is cut down to whole seconds, and a take keeps at most 24
+  posters (the oldest are deleted). In memory, probe results are kept in a least-recently-used map of fixed size. A
   take and profile accept up to 8 event WebSockets and the server 32 in all (the next one closes with 1013, try
   again later). A take that has never run with the profile has no run folder: its socket closes with 4404 (connect
   again once a run has started). An events line longer than 1 MiB is dropped rather than buffered.

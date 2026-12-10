@@ -42,4 +42,13 @@ describe('licence check', () => {
     expect(execFileSync('node', [script, '--lock', f]).toString()).toContain('licence check passed');
     expect(execFileSync('node', [script]).toString()).toContain('licence check passed');
   });
+
+  it('a reviewed package without a licence field passes only at the reviewed version', () => {
+    const f = lock({ 'svelte-toolbelt': { version: '0.10.7' }, other: {} });
+    const rows = check(f) as { name: string; ok: boolean; licence: string | null }[];
+    expect(rows.find((r) => r.name === 'svelte-toolbelt')).toMatchObject({ ok: true, licence: 'MIT' });
+    expect(rows.find((r) => r.name === 'other')?.ok).toBe(false);
+    const g = lock({ 'svelte-toolbelt': { version: '0.11.0' } });
+    expect((check(g) as { ok: boolean }[])[0].ok).toBe(false);
+  });
 });

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { Slider } from '$lib/components/ui/slider';
+  import { Button } from '$lib/components/ui/button';
   import { app } from '../lib/app.svelte';
   import type { Session } from '../lib/session.svelte';
   import type { Decision } from '../lib/reviewModel';
@@ -64,40 +66,40 @@
   <form class="dir" onsubmit={(e) => (e.preventDefault(), propose())}>
     <Icon name="spark" />
     <input bind:value={direction} placeholder="Tell the agent: “tighter cut in the intro”, “less blur”…" aria-label="Direction for the agent" />
-    <button class="btn sm primary" disabled={!direction.trim()}><Icon name="send" size={14} />Propose</button>
-    <button type="button" class="btn sm ghost" aria-expanded={lookOpen} aria-controls="look-drawer" onclick={() => (lookOpen = !lookOpen)}>Look<Icon name={lookOpen ? 'up' : 'down'} size={12} /></button>
+    <Button type="submit" variant="default" size="sm" disabled={!direction.trim()}><Icon name="send" size={14} />Propose</Button>
+    <Button type="button" variant="ghost" size="sm" aria-expanded={lookOpen} aria-controls="look-drawer" onclick={() => (lookOpen = !lookOpen)}>Look<Icon name={lookOpen ? 'up' : 'down'} size={12} /></Button>
   </form>
 
   {#if s.changes.length}
     <div class="proposed">
       <span class="label">Proposed edits · applied when you save and apply feedback</span>
       <ul>
-        {#each s.changes as c (c.id)}<li><span>{c.label}</span><button class="btn ghost icon sm" aria-label="Drop {c.label}" onclick={() => s.edit((fb, ch) => ({ fb, changes: ch.filter((x) => x.id !== c.id) }))}><Icon name="x" size={12} /></button></li>{/each}
+        {#each s.changes as c (c.id)}<li><span>{c.label}</span><Button variant="ghost" size="icon-sm" aria-label="Drop {c.label}" onclick={() => s.edit((fb, ch) => ({ fb, changes: ch.filter((x) => x.id !== c.id) }))}><Icon name="x" size={12} /></Button></li>{/each}
       </ul>
     </div>
   {/if}
 
   {#if lookOpen}
   <div class="row enter" id="look-drawer">
-    <label class="slider">
-      <span>Background blur <b class="num">{blur.toFixed(2)}</b></span>
-      <input type="range" min="0" max="1.5" step="0.05" bind:value={blur} />
-    </label>
-    <label class="slider">
-      <span>Skin evening <b class="num">{skin.toFixed(2)}</b></span>
-      <input type="range" min="0" max="0.8" step="0.05" bind:value={skin} />
-    </label>
-    <button class="btn sm" disabled={previewing} onclick={previewLook} title={app.caps.draft ? 'Render a draft with these values' : 'Coming soon: needs draft renders (R1)'}>
+    <div class="slider">
+      <span id="lbl-blur">Background blur <b class="num">{blur.toFixed(2)}</b></span>
+      <Slider type="single" bind:value={blur} min={0} max={1.5} step={0.05} aria-labelledby="lbl-blur" thumbLabel="Background blur" />
+    </div>
+    <div class="slider">
+      <span id="lbl-skin">Skin evening <b class="num">{skin.toFixed(2)}</b></span>
+      <Slider type="single" bind:value={skin} min={0} max={0.8} step={0.05} aria-labelledby="lbl-skin" thumbLabel="Skin evening" />
+    </div>
+    <Button variant="outline" size="sm" disabled={previewing} onclick={previewLook} title={app.caps.draft ? 'Render a draft with these values' : 'Coming soon: needs draft renders (R1)'}>
       Preview draft{#if !app.caps.draft}<span class="soon">soon</span>{/if}
-    </button>
+    </Button>
   </div>
   {/if}
 
   {#if current?.kind === 'caption'}
     <div class="row nudge">
       <span>Caption at <span class="mono num">{fmtTime(current.t0, true)}</span></span>
-      <button class="btn sm" onclick={() => nudge(current, -1)} aria-label="Caption one frame earlier">&minus;1 frame</button>
-      <button class="btn sm" onclick={() => nudge(current, 1)} aria-label="Caption one frame later">+1 frame</button>
+      <Button variant="outline" size="sm" onclick={() => nudge(current, -1)} aria-label="Caption one frame earlier">&minus;1 frame</Button>
+      <Button variant="outline" size="sm" onclick={() => nudge(current, 1)} aria-label="Caption one frame later">+1 frame</Button>
     </div>
   {/if}
 </section>
@@ -110,7 +112,6 @@
   .row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
   .slider { display: flex; flex-direction: column; gap: 2px; min-width: 200px; flex: 1; font-size: var(--fs-sm); color: var(--c-muted); }
   .slider b { color: var(--c-text); font-weight: 600; }
-  input[type='range'] { accent-color: var(--c-accent); width: 100%; }
   .soon { margin-left: 6px; font-size: var(--fs-xs); color: var(--c-warn); }
   .proposed ul { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
   .proposed li { display: inline-flex; align-items: center; gap: 4px; padding-left: 10px; border-radius: var(--r-pill); background: var(--c-accent-soft); font-size: var(--fs-sm); }

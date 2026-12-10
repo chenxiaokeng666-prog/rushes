@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CONTRAST_PAIRS, THEMES, contrast, cssVars } from '../../src/lib/tokens';
+import { CONTRAST_PAIRS, STATUS_HUES, THEMES, contrast, cssVars, shadcnVars, type Palette } from '../../src/lib/tokens';
 
 describe('design tokens', () => {
   for (const [name, p] of Object.entries(THEMES)) {
@@ -30,5 +30,31 @@ describe('design tokens', () => {
         }
       }
     }
+  });
+
+  it('black and white only: every token is a neutral grey except the status hues (red, amber)', () => {
+    for (const [name, t] of Object.entries(THEMES)) {
+      for (const [k, v] of Object.entries(t) as [keyof Palette, string][]) {
+        if (STATUS_HUES.has(k)) continue;
+        const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(v) ?? /^rgba\((\d+), (\d+), (\d+), [\d.]+\)$/.exec(v);
+        expect(m, `${name}.${k} = ${v}`).not.toBeNull();
+        const [r, g, b] = m!.slice(1, 4).map((x) => (x.length === 2 && /[a-f]/i.test(x) ? parseInt(x, 16) : v.startsWith('#') ? parseInt(x, 16) : Number(x)));
+        expect(r === g && g === b, `${name}.${k} = ${v} is not a neutral grey`).toBe(true);
+      }
+    }
+  });
+
+  it('dark and light mirror each other: white primary on dark, black primary on light', () => {
+    expect(THEMES.dark.accent.toLowerCase()).toBe('#fafafa');
+    expect(THEMES.light.accent.toLowerCase()).toBe('#0a0a0a');
+    expect(contrast(THEMES.dark.accentText, THEMES.dark.accent)).toBeGreaterThan(15);
+    expect(contrast(THEMES.light.accentText, THEMES.light.accent)).toBeGreaterThan(15);
+  });
+
+  it('the component library reads the same palette', () => {
+    const v = shadcnVars(THEMES.dark);
+    expect(v['--primary']).toBe(THEMES.dark.accent);
+    expect(v['--ring']).toBe(THEMES.dark.text);
+    expect(v['--destructive']).toBe(THEMES.dark.bad);
   });
 });

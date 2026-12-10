@@ -108,6 +108,7 @@ def test_peaks_cached(served):
     assert r.status_code == 200, r.text[:300]
     d = r.json()["data"]
     assert d["schema"] == "rushes.peaks/1" and d["source"] == "out/master.mp4" and len(d["peaks"]) == 500
+    assert d["from"] == "master"
     assert all(-1 <= lo <= hi <= 1 for lo, hi in d["peaks"]) and max(hi for _, hi in d["peaks"]) > 0.01
     cache = served / "take" / "_rushes" / "talking-head" / "work" / "peaks.json"
     m = cache.stat().st_mtime_ns

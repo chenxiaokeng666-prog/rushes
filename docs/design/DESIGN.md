@@ -524,6 +524,40 @@ v0.1's `rushes.llm` stays the only path to a model. Additions:
   before publishing.
 - A thin MCP server may be generated from the contract after v1.0 (not a goal before).
 
+### 8.10 Web UI look and components
+
+The studio (`rushes serve`, ADR 0019) is black and white. `ui/src/lib/tokens.ts` is the single source; a unit test
+checks every contrast pair (WCAG AA) and that every colour token is a neutral grey except the two status hues.
+
+| Token | Dark (default) | Light | Use |
+|---|---|---|---|
+| `bg` / `surface` / `raised` / `hover` | `#0a0a0a` / `#111111` / `#1a1a1a` / `#242424` | `#ffffff` / `#fafafa` / `#f2f2f2` / `#e8e8e8` | page, panels, controls, hover |
+| `line` | `#2a2a2a` | `#dcdcdc` | borders |
+| `text` / `muted` / `faint` | `#f5f5f5` / `#a3a3a3` / `#8c8c8c` | `#0a0a0a` / `#4d4d4d` / `#666666` | text by importance |
+| `accent` / `accentText` | `#fafafa` / `#0a0a0a` | `#0a0a0a` / `#fafafa` | primary actions, the current item |
+| `ok` | `#e5e5e5` | `#262626` | done (with an icon and a word, never colour alone) |
+| `warn` | `#d4b06a` | `#7a5a00` | needs attention (muted amber) |
+| `bad` | `#f2726f` | `#c0262d` | errors and destructive actions (restrained red) |
+| pipeline layers | grey ramp `#767676` to `#f5f5f5` | grey ramp `#262626` to `#757575` | stepper and timeline lanes, always labelled |
+
+Hierarchy comes from contrast, weight, size and spacing, never from hue. Focus is a 2 px ring in the text colour
+(white on dark, black on light). The video area stays black in both themes. Motion is 150 to 200 ms and off under
+`prefers-reduced-motion`. App chrome is not selectable text (no stray caret or selection when clicking around); paths,
+commands and transcripts stay selectable.
+
+Generic controls come from maintained open-source libraries, not hand-rolled code: shadcn-svelte components (MIT,
+copied into `ui/src/lib/components/ui`) on bits-ui primitives (MIT: dialog, tabs, radio group, select, dropdown menu,
+tooltip, slider, with their keyboard and focus behaviour), Tailwind CSS v4 (MIT, build time), Lucide icons (ISC) and
+svelte-sonner toasts (MIT). The shadcn colour variables are written from the same palette (`shadcnVars`). Domain views
+(timeline, before / after, live scrub, the preview box) stay custom.
+
+The home page lists projects (take folders) with a state and one next action each (not started, running with a
+percentage, needs review, done, stopped), and leads with **New project**: name a folder, add footage (upload, or copy
+files into the folder shown; files are picked up as they arrive), pick or make a profile, start. The run view's preview
+box is a state machine with something useful in every state: where to add footage, the take itself before a run (with
+its facts and Start run), the stage checklist while a run starts, the live frame, the cause and fix of a failure with
+Retry, and the finished video.
+
 ## 9. Profile system
 
 ADR 0001. v0.1 already implements most of this; additions are marked **new**.

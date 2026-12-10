@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '$lib/components/ui/button';
   import { app } from '../lib/app.svelte';
   import type { SignoffGroup, SignoffStatus } from '../lib/types';
   import { signoffView } from '../lib/reviewModel';
@@ -53,7 +54,7 @@
       <p>Covers {open.stages.join(', ')}.{#if signoffView(open) === 'stale'} Changed since: {open.changed.join(', ') || 'its inputs'}.{/if}</p>
       {#if open.can_sign}
         <textarea bind:value={note} rows="2" placeholder="Note (optional)" aria-label="Note"></textarea>
-        <div class="row"><button class="btn sm ghost" onclick={() => (open = null)}>Cancel</button><button class="btn sm primary" disabled={busy} onclick={sign}>{signoffView(open) === 'signed' ? 'Sign again' : 'Sign off'}</button></div>
+        <div class="row"><Button variant="ghost" size="sm" onclick={() => (open = null)}>Cancel</Button><Button variant="default" size="sm" disabled={busy} onclick={sign}>{signoffView(open) === 'signed' ? 'Sign again' : 'Sign off'}</Button></div>
       {:else}
         <p class="muted">{open.missing.length ? `Run up to ${open.missing[open.missing.length - 1]} first.` : 'Sign the earlier groups first.'}</p>
       {/if}

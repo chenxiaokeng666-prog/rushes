@@ -1,4 +1,6 @@
 <script lang="ts">
+  import * as Tabs from '$lib/components/ui/tabs';
+  import { Button } from '$lib/components/ui/button';
   import { onMount } from 'svelte';
   import { app } from '../lib/app.svelte';
   import type { Session } from '../lib/session.svelte';
@@ -475,11 +477,11 @@
   <div class="toolbar">
     <SignoffBar take={s.take} profile={s.profile} status={signoff} onchange={(v) => (signoff = v)} />
     <div class="sp"></div>
-    <button class="btn sm ghost icon" disabled={!s.canUndo} onclick={() => s.undo()} aria-label="Undo (Ctrl+Z)" title="Undo (Ctrl+Z)"><Icon name="undo" /></button>
-    <button class="btn sm ghost icon" disabled={!s.canRedo} onclick={() => s.redo()} aria-label="Redo (Ctrl+Y)" title="Redo (Ctrl+Y)"><Icon name="redo" /></button>
+    <Button variant="ghost" size="icon-sm" disabled={!s.canUndo} onclick={() => s.undo()} aria-label="Undo (Ctrl+Z)" title="Undo (Ctrl+Z)"><Icon name="undo" /></Button>
+    <Button variant="ghost" size="icon-sm" disabled={!s.canRedo} onclick={() => s.redo()} aria-label="Redo (Ctrl+Y)" title="Redo (Ctrl+Y)"><Icon name="redo" /></Button>
     {#if app.caps.feedback && s.fbAvailable !== false}
-      <button class="btn sm" disabled={saving || !s.fb.dirty} onclick={save}>Save feedback {#if s.fb.dirty}<i class="dirty" aria-label="unsaved"></i>{/if}</button>
-      <button class="btn sm primary" disabled={saving} onclick={apply} title={rerunFrom ? `Apply the feedback to edits.json, then run the take again from ${rerunFrom}` : 'Apply the feedback to edits.json'}><Icon name="rerun" size={14} />{rerunFrom ? `Apply and re-run from ${rerunFrom}` : 'Apply'}</button>
+      <Button variant="outline" size="sm" disabled={saving || !s.fb.dirty} onclick={save}>Save feedback {#if s.fb.dirty}<i class="dirty" aria-label="unsaved"></i>{/if}</Button>
+      <Button variant="default" size="sm" disabled={saving} onclick={apply} title={rerunFrom ? `Apply the feedback to edits.json, then run the take again from ${rerunFrom}` : 'Apply the feedback to edits.json'}><Icon name="rerun" size={14} />{rerunFrom ? `Apply and re-run from ${rerunFrom}` : 'Apply'}</Button>
     {:else}
       <span class="soon" title="Saving and applying feedback come with the R3 feedback step">Feedback: coming soon</span>
     {/if}
@@ -531,8 +533,8 @@
                     onwheel={(e) => cropWheel(e, m)}
                   ></button>
                   <div class="zoomer">
-                    <button class="btn sm icon" aria-label="Zoom the {m.kind} out" onclick={() => cropZoom(m, 1 / 1.1)} onpointerdown={(e) => e.stopPropagation()}>−</button>
-                    <button class="btn sm icon" aria-label="Zoom the {m.kind} in" onclick={() => cropZoom(m, 1.1)} onpointerdown={(e) => e.stopPropagation()}>+</button>
+                    <Button variant="outline" size="icon-sm" aria-label="Zoom the {m.kind} out" onclick={() => cropZoom(m, 1 / 1.1)} onpointerdown={(e) => e.stopPropagation()}>−</Button>
+                    <Button variant="outline" size="icon-sm" aria-label="Zoom the {m.kind} in" onclick={() => cropZoom(m, 1.1)} onpointerdown={(e) => e.stopPropagation()}>+</Button>
                   </div>
                 </div>
               {/if}
@@ -578,26 +580,28 @@
             {#if source !== 'ba'}<span class="srcchip chip" class:right={chipMoved}>{source === 'draft' && draftOk ? 'draft' : 'master'}</span>{/if}
           </div>
           <div class="ctrl">
-            <button class="btn icon play" onclick={toggle} aria-label={playing ? 'Pause' : 'Play'} disabled={source === 'ba'}><Icon name={playing ? 'pause' : 'play'} /></button>
+            <Button variant="default" size="icon" class="play rounded-xl" onclick={toggle} aria-label={playing ? 'Pause' : 'Play'} disabled={source === 'ba'}><Icon name={playing ? 'pause' : 'play'} /></Button>
             <span class="tc mono num">{fmtTime(t + off, true)} <span>/ {fmtTime(duration + off, true)}</span></span>
-            <button class="btn sm ghost" class:on={arrange} aria-pressed={arrange} onclick={() => (arrange = !arrange)} disabled={!(boxes.some((b) => b.ar) || pack?.captions.length || pack?.moves?.length) || source === 'ba'} title="Drag graphics, the camera, the captions band and a camera move's crop">Arrange</button>
-            <button class="btn sm ghost" class:on={editCuts} aria-pressed={editCuts} onclick={() => (editCuts = !editCuts)}>Edit cuts</button>
+            <Button size="sm" variant={arrange ? 'secondary' : 'ghost'} aria-pressed={arrange} onclick={() => (arrange = !arrange)} disabled={!(boxes.some((b) => b.ar) || pack?.captions.length || pack?.moves?.length) || source === 'ba'} title="Drag graphics, the camera, the captions band and a camera move's crop">Arrange</Button>
+            <Button size="sm" variant={editCuts ? 'secondary' : 'ghost'} aria-pressed={editCuts} onclick={() => (editCuts = !editCuts)}>Edit cuts</Button>
             <div class="sp"></div>
             <div class="zoom" role="group" aria-label="Picture zoom">
-              <button class="btn sm ghost icon" onclick={() => zoomBy(0.8)} disabled={view.z <= 1 || source === 'ba'} aria-label="Zoom out (-)" title="Zoom out (-)">−</button>
-              <button class="btn sm ghost zlabel mono num" onclick={() => (view = FIT)} disabled={source === 'ba'} aria-label="Fit the picture (0); zoom {Math.round(view.z * 100)}%" title="Fit (0); pinch or Ctrl + wheel to zoom">{Math.round(view.z * 100)}%</button>
-              <button class="btn sm ghost icon" onclick={() => zoomBy(1.25)} disabled={view.z >= 4 || source === 'ba'} aria-label="Zoom in (+)" title="Zoom in (+)">+</button>
+              <Button variant="ghost" size="icon-sm" onclick={() => zoomBy(0.8)} disabled={view.z <= 1 || source === 'ba'} aria-label="Zoom out (-)" title="Zoom out (-)">−</Button>
+              <Button variant="ghost" size="sm" class="zlabel mono num" onclick={() => (view = FIT)} disabled={source === 'ba'} aria-label="Fit the picture (0); zoom {Math.round(view.z * 100)}%" title="Fit (0); pinch or Ctrl + wheel to zoom">{Math.round(view.z * 100)}%</Button>
+              <Button variant="ghost" size="icon-sm" onclick={() => zoomBy(1.25)} disabled={view.z >= 4 || source === 'ba'} aria-label="Zoom in (+)" title="Zoom in (+)">+</Button>
             </div>
             {#if source === 'ba'}
               <select bind:value={baStage} aria-label="Stage to compare">
                 <option value="skin">skin</option><option value="bokeh">bokeh</option><option value="render">render</option>
               </select>
             {/if}
-            <div class="seg" role="tablist" aria-label="Picture">
-              <button role="tab" aria-selected={source === 'draft'} class:on={source === 'draft'} disabled={!draftOk} title={app.caps.draft ? (draftOk ? 'The draft render' : 'No draft yet') : 'Draft renders: coming soon (R1)'} onclick={() => (source = 'draft')}>Draft{#if !app.caps.draft}<small>soon</small>{/if}</button>
-              <button role="tab" aria-selected={source === 'master'} class:on={source === 'master'} onclick={() => (source = 'master')}>Master</button>
-              <button role="tab" aria-selected={source === 'ba'} class:on={source === 'ba'} onclick={() => (source = 'ba')}>Before / after</button>
-            </div>
+            <Tabs.Root value={source} onValueChange={(v) => (source = v as typeof source)}>
+              <Tabs.List aria-label="Picture" class="h-8">
+                <Tabs.Trigger value="draft" disabled={!draftOk} title={app.caps.draft ? (draftOk ? 'The draft render' : 'No draft yet') : 'Draft renders: coming soon (R1)'}>Draft{#if !app.caps.draft}<small class="soon">soon</small>{/if}</Tabs.Trigger>
+                <Tabs.Trigger value="master">Master</Tabs.Trigger>
+                <Tabs.Trigger value="ba">Before / after</Tabs.Trigger>
+              </Tabs.List>
+            </Tabs.Root>
           </div>
         </div>
 
@@ -606,12 +610,12 @@
           <span class="at mono num">{fmtTime(t, true)}</span>
           <input bind:this={noteBox} bind:value={noteText} placeholder="Note at the playhead…" aria-label="Note at the playhead" />
           <span class="kbd">N</span>
-          <button class="btn sm" disabled={!noteText.trim()}>Add</button>
+          <Button type="submit" variant="outline" size="sm" disabled={!noteText.trim()}>Add</Button>
         </form>
         {#if s.fb.notes.length}
           <ul class="notes">
             {#each s.fb.notes as n, i (i)}
-              <li><button class="at mono num" onclick={() => seek(n.t)}>{fmtTime(n.t, true)}</button><span>{n.text}</span><button class="btn ghost icon sm" aria-label="Remove note" onclick={() => s.edit((fb, ch) => ({ fb: removeNote(fb, i), changes: ch }))}><Icon name="x" size={12} /></button></li>
+              <li><button class="at mono num" onclick={() => seek(n.t)}>{fmtTime(n.t, true)}</button><span>{n.text}</span><Button variant="ghost" size="icon-sm" aria-label="Remove note" onclick={() => s.edit((fb, ch) => ({ fb: removeNote(fb, i), changes: ch }))}><Icon name="x" size={12} /></Button></li>
             {/each}
           </ul>
         {/if}
@@ -626,6 +630,7 @@
     {duration}
     bind:time={t}
     peaks={s.peaks}
+    waveState={s.peaksState}
     words={s.words}
     pieces={s.edl?.pieces ?? []}
     notes={s.fb.notes}
@@ -652,12 +657,12 @@
   .left > :global(*) { flex: none; }
   .left > .player { flex: 1 1 0; min-height: 220px; display: flex; flex-direction: column; }
   .player { padding: 10px; }
-  .stage { position: relative; flex: 1 1 0; min-height: 0; aspect-ratio: 16 / 9; max-width: 100%; margin: 0 auto; border-radius: var(--r-lg); overflow: hidden; background: #05060c; }
+  .stage { position: relative; flex: 1 1 0; min-height: 0; aspect-ratio: 16 / 9; max-width: 100%; margin: 0 auto; border-radius: var(--r-lg); overflow: hidden; background: #000000; }
   .stage :global(.ba) { margin: 0; height: 100%; }
   .stage :global(.ba .stack) { height: 100%; }
   video { width: 100%; height: 100%; display: block; object-fit: contain; outline: none; cursor: pointer; }
   .srcchip.right { left: auto; right: 10px; }
-  .srcchip { position: absolute; left: 10px; top: 10px; background: rgba(8, 9, 18, 0.72); color: var(--c-text); border-color: rgba(255, 255, 255, 0.1); pointer-events: none; }
+  .srcchip { position: absolute; left: 10px; top: 10px; background: rgba(0, 0, 0, 0.72); color: var(--c-text); border-color: rgba(255, 255, 255, 0.1); pointer-events: none; }
   .box { position: absolute; border: 1.5px dashed color-mix(in srgb, var(--c-derived) 85%, white); border-radius: 6px; pointer-events: none; }
   .box span { position: absolute; top: 4px; left: 4px; max-width: calc(100% - 8px); overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-xs); background: var(--c-derived); color: var(--c-bg); padding: 1px 6px; border-radius: 4px; font-weight: 600; pointer-events: none; white-space: nowrap; }
   .box.edit { pointer-events: auto; background: color-mix(in srgb, var(--c-derived) 12%, transparent); }
@@ -691,28 +696,21 @@
   .band.clash .pill { background: var(--c-warn); }
   .band .crossing { position: absolute; right: 0; bottom: calc(100% + 4px); font: 600 var(--fs-xs) / 1.2 inherit; color: var(--c-bg); background: var(--c-warn); padding: 2px 8px; border-radius: 4px; white-space: nowrap; pointer-events: none; }
   .band.moved .pill, .crop.moved span { background: var(--c-accent); }
-  .crop { position: absolute; border: 2px solid color-mix(in srgb, var(--c-picture) 85%, white); border-radius: 4px; box-shadow: 0 0 0 200vmax rgba(4, 5, 12, 0.5); }
+  .crop { position: absolute; border: 2px solid color-mix(in srgb, var(--c-picture) 85%, white); border-radius: 4px; box-shadow: 0 0 0 200vmax rgba(0, 0, 0, 0.5); }
   .crop span { background: var(--c-picture); }
   .crop .grab { cursor: move; }
   .crop.held .grab { cursor: grabbing; }
   .crop.moved { border-color: var(--c-accent); }
   .zoomer { position: absolute; right: 6px; top: 6px; display: flex; gap: 8px; }
-  .zoomer .btn { min-width: 32px; min-height: 32px; font-size: 18px; line-height: 1; background: rgba(8, 9, 18, 0.72); }
+  .zoomer :global([data-slot='button']) { min-width: 32px; min-height: 32px; font-size: 18px; line-height: 1; background: rgba(0, 0, 0, 0.72); color: #fafafa; }
   .zoom { display: flex; align-items: center; gap: 8px; }
-  .zlabel { min-width: 56px; justify-content: center; }
+  :global(.zlabel) { min-width: 56px; justify-content: center; }
   .slot { position: absolute; border: 1.5px dashed rgba(255, 255, 255, 0.28); border-radius: 6px; pointer-events: none; }
   .slot.hit { border: 2px solid var(--c-accent); background: color-mix(in srgb, var(--c-accent) 22%, transparent); }
   .ctrl { display: flex; align-items: center; gap: 10px; padding: 10px 4px 0; }
-  .play { border-radius: 12px; background: var(--c-text); color: var(--c-bg); border: none; }
-  .play:hover { background: var(--c-text); filter: brightness(0.92); }
   .tc { font-size: var(--fs-md); }
   .tc span { color: var(--c-faint); }
-  .btn.on { color: var(--c-accent); background: var(--c-accent-soft); }
-  .seg { display: flex; padding: 3px; gap: 2px; background: var(--c-raised); border: 1px solid var(--c-line); border-radius: var(--r-md); }
-  .seg button { display: inline-flex; gap: 4px; align-items: baseline; border: none; background: none; color: var(--c-muted); padding: 5px 11px; border-radius: 7px; cursor: pointer; font-size: var(--fs-sm); }
-  .seg button.on { background: var(--c-hover); color: var(--c-text); }
-  .seg button:disabled { opacity: 0.6; cursor: not-allowed; }
-  .seg small { font-size: 10px; color: var(--c-warn); }
+  .soon { font-size: 10px; color: var(--c-faint); }
   select { background: var(--c-raised); color: var(--c-text); border: 1px solid var(--c-line); border-radius: var(--r-sm); padding: 5px 8px; font: inherit; }
   .note { display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 14px; color: var(--c-muted); }
   .note input { flex: 1; min-height: 34px; background: transparent; border: none; color: var(--c-text); font: inherit; }
@@ -724,7 +722,7 @@
   .notes li span { flex: 1; }
   @media (pointer: coarse) {
     .note input { min-height: 44px; }
-    .zoomer .btn { min-width: 44px; min-height: 44px; }
+    .zoomer :global([data-slot='button']) { min-width: 44px; min-height: 44px; }
   }
   @media (max-width: 1099px) {
     .review { height: auto; grid-template-rows: auto auto auto; }

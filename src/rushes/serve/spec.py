@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 # (method, path, the CLI command it mirrors or None for serve-only). docs/reference/serve-api.yaml is the full spec;
 # a test keeps the two and the app's routes in step.
 ENDPOINTS: list[tuple[str, str, str | None]] = [
@@ -10,6 +12,11 @@ ENDPOINTS: list[tuple[str, str, str | None]] = [
     ("POST", "/api/profile/draft", None),
     ("POST", "/api/profile/save", None),
     ("GET", "/api/takes", None),
+    ("POST", "/api/takes", None),
+    ("POST", "/api/takes/example", None),
+    ("GET", "/api/profiles", "profile list"),
+    ("GET", "/api/takes/{take}/files", None),
+    ("PUT", "/api/takes/{take}/upload/{name}", None),
     ("GET", "/api/takes/{take}/status", "status"),
     ("POST", "/api/takes/{take}/run", "run"),
     ("POST", "/api/takes/{take}/rerun", "run"),
@@ -30,6 +37,8 @@ ENDPOINTS: list[tuple[str, str, str | None]] = [
     ("POST", "/api/takes/{take}/open", None),
     ("GET", "/api/takes/{take}/outputs", None),
     ("GET", "/api/takes/{take}/frames", None),
+    ("GET", "/media/{take}/source/{name}", None),
+    ("GET", "/media/{take}/source/{name}/poster.jpg", None),
     ("GET", "/media/{take}/{profile}/master", None),
     ("GET", "/media/{take}/{profile}/draft", None),
     ("GET", "/media/{take}/{profile}/preview/{path}", None),
@@ -60,7 +69,24 @@ def capabilities(parser) -> dict:  # noqa: ANN001
         "lan": True,
         "open_folder": True,  # the API sets it per request: true only for a loopback client
         "signoff": True,  # run / rerun bodies take "signoff": true (hands-on: the render waits for sign-off)
+        "new_take": True,  # POST /api/takes and GET /api/takes/{take}/files
+        "upload": True,  # PUT /api/takes/{take}/upload/{name}
+        "source_media": True,  # GET /media/{take}/source/{name} (Range) and .../poster.jpg: the take before any run
+        "example": _example_bundled(),  # POST /api/takes/example: false in an install without the sample take
     }
+
+
+SAMPLE_TAKE = "sample-take"
+
+
+def example_source() -> Path:
+    """The bundled CC0 sample take: rushes.examples.EXAMPLES_DIR / "sample-take" (a source checkout; not in a wheel).
+    Computed here, not imported, so the contract pulls in no more modules (stage fingerprints stay small)."""
+    return Path(__file__).resolve().parents[3] / "examples" / SAMPLE_TAKE
+
+
+def _example_bundled() -> bool:
+    return (example_source() / "take.mp4").is_file()
 
 
 def describe(parser) -> dict:  # noqa: ANN001
