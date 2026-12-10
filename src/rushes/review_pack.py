@@ -3,7 +3,8 @@
 The pack is ``work/draft/review.json`` (``rushes.review_pack/1``) plus ``review.md``, a readable summary. It lists the
 kept pieces (``cut:``), the sentences the edit left out (``removed:``), chapters (``chapter:``), caption cues
 (``caption:``), graphics (``graphic:<kind>:``) and the other overlays (``overlay:<kind>:``), each with its source and
-output times. Feedback refers to decisions by these ids.
+output times, and the soundscape's choices (``sound``: ``music:`` per section, ``ambience:``, ``sfx:`` per sound).
+Feedback refers to decisions by these ids.
 
 Scheme ``rushes.decision-id/1`` (docs/reference/review-pack.md). Every entry has two hashes:
 
@@ -11,7 +12,8 @@ Scheme ``rushes.decision-id/1`` (docs/reference/review-pack.md). Every entry has
   the decision's ``key``, a take-time anchor only (never output time, never list position):
   cut = rush + source span; removed = the sentence's span; chapter = the plan's sentence (its start word);
   caption = the source word it starts on; graphic = kind + the word (or sentence, or the end) it is tied to;
-  overlay = owner + kind + source start.
+  overlay = owner + kind + source start; music = its section (intro / body / outro); ambience = the bed (one);
+  sfx = the event kind + rush + the take time of the event.
 - ``rev`` answers *what it is now*: 8 hex digits over everything a person can change about it (text, title, params,
   box, placement, duration, end ...). Editing a caption's text keeps its id and changes its rev.
 
@@ -220,6 +222,7 @@ def pack(
     flags: dict | None = None,
     edits_cut: set[int] | None = None,
     stale: set[str] | None = None,
+    sound: list[dict] | None = None,
 ) -> dict:
     """The review pack of one edit (pure: no file access).
 
@@ -421,8 +424,32 @@ def pack(
     ovs.sort(key=lambda e: (e["out0"], e["owner"], canon(e["key"])))
 
     out = {"cuts": cuts, "removed": removed, "chapters": chapters, "captions": captions, "graphics": gfx, "overlays": ovs}
+    if sound:  # the soundscape (work/audio.json sound.decisions, work/sfx.json events): ids as the stages gave them
+        snd = []
+        for d in sound:
+            kind = str(d["kind"])
+            key = list(d["key"])
+            e = entry(
+                key,
+                [d.get("choice"), d.get("t0"), d.get("t1")],
+                "take" if kind == "sfx" and "out" not in key else ("out" if kind == "sfx" else "section"),
+                kind=kind,
+                choice=str(d.get("choice") or "none"),
+                out0=None if d.get("t0") is None else _r(d["t0"]),
+                out1=None if d.get("t1") is None else _r(d["t1"]),
+                reason=str(d.get("reason") or ""),
+                ref=str(d.get("ref") or ""),
+                stale=f"sound:{'sfx' if kind == 'sfx' else 'beds'}" in stale,
+                _ord=[d.get("t0") or 0.0, kind],
+                **({"candidates": [str(c) for c in d["candidates"]]} if d.get("candidates") else {}),
+            )
+            snd.append(e)
+        snd.sort(key=lambda e: (e["out0"] or 0.0, e["kind"]))
+        out["sound"] = snd
     for name, entries in out.items():
-        if name in PREFIX:
+        if name == "sound":
+            assign_ids(entries, lambda e: e["kind"])
+        elif name in PREFIX:
             assign_ids(entries, lambda e, p=PREFIX[name]: p)
         else:
             base = "graphic" if name == "graphics" else "overlay"
@@ -459,6 +486,38 @@ def _opt(work: Path, name: str, artifact: str, inputs: list[str], missing: list[
         return None
     inputs.append(f"work/{name}.json")
     return read_artifact(p, artifact)
+
+
+def _sound(work: Path, inputs: list[str]) -> list[dict]:
+    """The soundscape's decisions: music sections and the ambience (work/audio.json), each placed SFX (work/sfx.json)."""
+    out: list[dict] = []
+    if (work / "audio.json").exists():
+        for d in (read_artifact(work / "audio.json", "audio").get("sound") or {}).get("decisions") or []:
+            cands = [c["id"] if isinstance(c, dict) else c for c in d.get("candidates") or []]
+            out.append(
+                {
+                    "kind": d["kind"],
+                    "key": d["key"],
+                    "choice": d.get("chosen"),
+                    "t0": d.get("t0"),
+                    "t1": d.get("t1"),
+                    "reason": d.get("reason"),
+                    "ref": d.get("id"),
+                    "candidates": cands,
+                }  # fmt: skip
+            )
+        if out:
+            inputs.append("work/audio.json")
+    if (work / "sfx.json").exists():
+        evs = read_artifact(work / "sfx.json", "sfx").get("events") or []
+        for e in evs:
+            reason = f"{e['asset']} on the {e['kind']} ({e.get('ref') or 'event'})"
+            out.append(
+                {"kind": "sfx", "key": e["key"], "choice": e["asset"], "t0": e["t"], "t1": None, "reason": reason, "ref": e["id"]}
+            )
+        if evs:
+            inputs.append("work/sfx.json")
+    return out
 
 
 def _state(run: Path) -> dict:
@@ -525,6 +584,7 @@ def build(
     flags = _opt(work, "flags", "flags", inputs, missing, "removed sentences carry no retake reasons")
     cap = _opt(work, "captions", "captions", inputs, missing, "no caption cues or placement")
     gfx = _opt(work, "graphics", "graphics", inputs, missing, "no graphics")
+    sound = _sound(work, inputs)
     edits_cut: set[int] = set()
     if take is not None and (Path(take) / "edits.json").exists():
         edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
@@ -559,6 +619,11 @@ def build(
         check(cap_src, "captions", "captions")
     if gfx and gfx.get("cues"):
         check("work/graphics.json", "graphics", "graphics")
+    if sound:
+        if any(d["kind"] != "sfx" for d in sound):
+            check("work/audio.json", "sound:beds", "music and ambience choices")
+        if any(d["kind"] == "sfx" for d in sound):
+            check("work/sfx.json", "sound:sfx", "sound effects")
     placement = ((cap or {}).get("placement") or {}).get("cues") or None
     ovs = []
     odir = work / "overlays"
@@ -583,6 +648,7 @@ def build(
         flags=flags,
         edits_cut=edits_cut,
         stale=stale,
+        sound=sound or None,
     )
     dest = Path(dest) if dest else work / DRAFT_DIR
     draft = sorted((work / DRAFT_DIR).glob("*.mp4")) if (work / DRAFT_DIR).is_dir() else []
@@ -691,6 +757,14 @@ def markdown(p: dict) -> str:
                 ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
             ]
             for e in p["overlays"]
+        ],
+    )
+    table(
+        "Sound",
+        ["n", "id", "output", "choice", "why"],
+        [
+            [e["n"], _idc(e), "-" if e["out0"] is None else _tc(e["out0"]), f"{e['kind']}: {e['choice']}", e["reason"]]
+            for e in p.get("sound") or []
         ],
     )
     table(

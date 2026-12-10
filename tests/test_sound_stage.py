@@ -141,3 +141,172 @@ def test_measured_master_voice_to_music_while_speaking(ctx_factory, take):
     assert run_stage(ctx, load_stages()["audio"])
     m = measure(ctx.w("mix.wav"), words)
     assert m["I"] == pytest.approx(-14.0, abs=0.5)
+
+
+# ------------------------------------------------------------------------------------------------ sfx stage, render, qa
+def _two_piece_edl(ctx, dur=40.0, cut=20.0):
+    p = [
+        {"rush": "main", "src0": 0.0, "src1": cut, "out0": 0.0, "out1": cut, "f0": 0, "f1": round(cut * 30), "sids": [0]},
+        {
+            "rush": "main",
+            "src0": cut + 2,
+            "src1": dur + 2,
+            "out0": cut,
+            "out1": dur,
+            "f0": round(cut * 30),
+            "f1": round(dur * 30),
+            "sids": [1],
+        },
+    ]
+    edl = {"engine": "words", "fps": 30.0, "out_fps": 30.0, "source": "take.mp4", "pieces": p, "runtime": dur}
+    edl |= {
+        "source_duration": dur + 2,
+        "cut_sentences": [],
+        "kept_sentences": [0, 1],
+        "chapters": [],
+        "reject": [],
+        "warnings": [],
+    }
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+
+
+def _gfx(i, t):
+    f0 = round(t * 30)
+    return {
+        "id": f"gfx-{i:03d}-lower-third",
+        "kind": "lower-third",
+        "template": "lower-third/clean",
+        "params": {},
+        "f0": f0,
+        "f1": f0 + 90,
+        "out0": f0 / 30,
+        "out1": (f0 + 90) / 30,
+        "frames": 90,
+        "box": {"x": 0.05, "y": 0.7, "w": 0.4, "h": 0.2},
+        "clip": f"work/graphics/gfx-{i:03d}.mov",
+    }
+
+
+def _sfx_ctx(ctx_factory, events_at=(3.0, 4.0, 11.0, 25.0, 33.0), moves=(), **over):
+    ctx = ctx_factory(**_values(**over))
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    dur = 40.0
+    rng = np.random.default_rng(0)
+    sf.write(str(ctx.w("mix.wav")), (rng.standard_normal((round(dur * SR), 2)) * 0.01).astype(np.float32), SR, subtype="FLOAT")
+    write_artifact(
+        ctx.w("audio.json"), "audio", {"steps": [], "gates": {}, "pass": True, "stages": {"voice_bus": {"M_p95": -12.0}}}
+    )
+    _two_piece_edl(ctx, dur)
+    doc = {"engine": "test", "reason": None, "cues": [_gfx(i, t) for i, t in enumerate(events_at)], "skipped": []}
+    write_artifact(ctx.w("graphics.json"), "graphics", doc)
+    if moves:
+        ctx.w("moves.json").write_text(json.dumps({"schema": "rushes.moves/1", "moves": list(moves)}))
+    return ctx
+
+
+def test_sfx_off_leaves_the_mix_untouched(ctx_factory):
+    from rushes.stages.render import master_audio
+
+    ctx = _sfx_ctx(ctx_factory, **{"sound.sfx": "off"})
+    assert run_stage(ctx, load_stages()["sfx"])
+    doc = read_artifact(ctx.w("sfx.json"), "sfx")
+    assert doc["mix"] == "work/mix.wav" and doc["events"] == [] and not ctx.w("mix_sfx.wav").exists()
+    assert master_audio(ctx) == ctx.w("mix.wav")  # the render muxes the audio stage's own file: bit-identical
+
+
+def test_sfx_on_picture_events_within_the_cap_never_on_a_cut(ctx_factory):
+    from rushes.stages.render import master_audio
+
+    moves = [{"id": "mv-1", "kind": "punch-in", "out0": 20.0}, {"id": "mv-2", "kind": "push-in", "out0": 28.0}]
+    ctx = _sfx_ctx(ctx_factory, moves=moves, **{"sound.sfx_max_per_min": 3})
+    buf = _events(ctx, "sfx")
+    ctx.events.stage_start("sfx")
+    load_stages()["sfx"].fn(ctx)
+    doc = read_artifact(ctx.w("sfx.json"), "sfx")
+    ts = [e["t"] for e in doc["events"]]
+    event_times = {3.0, 4.0, 11.0, 25.0, 33.0, 20.0}
+    assert ts and all(any(abs(t - x) < 1e-6 for x in event_times) for t in ts)  # every SFX sits on an event
+    assert len(ts) <= 3  # the cap over the 40 s edit (one window)
+    assert 28.0 not in ts  # a push-in is silent in the subtle style
+    assert all(e["id"].startswith("sfx:") for e in doc["events"])
+    assert {a["id"] for a in doc["assets"]} <= {"whoosh-soft", "click-soft", "swish-soft"} and all(
+        a["licensed"] for a in doc["assets"]
+    )
+    reasons = {s["reason"] for s in doc["skipped"]}
+    assert any("of another sound" in r for r in reasons)  # 3.0 and 4.0 are 1 s apart
+    assert master_audio(ctx) == ctx.w("mix_sfx.wav")
+    y, _ = sf.read(str(ctx.w("mix_sfx.wav")), dtype="float32", always_2d=True)
+    x, _ = sf.read(str(ctx.w("mix.wav")), dtype="float32", always_2d=True)
+    diff = np.abs(y - x).max(1)
+    near = np.zeros(len(diff), bool)
+    for t in ts:
+        near[round(t * SR) : round((t + 0.7) * SR)] = True
+    assert diff[~near].max() < 1e-3 and diff[near].max() > 1e-3  # sound only on its events (the plain cut at 20 s
+    # carries one only because a punch-in is there)
+    ev = _lines(buf)
+    assert [e["type"] for e in ev].count("decided") == len(ts)
+    assert all(e["decision_id"] in {d["id"] for d in doc["events"]} for e in ev if e["type"] == "decided")
+
+
+def test_sfx_mute_by_decision_id(ctx_factory):
+    ctx = _sfx_ctx(ctx_factory, events_at=(5.0, 15.0))
+    assert run_stage(ctx, load_stages()["sfx"])
+    first = read_artifact(ctx.w("sfx.json"), "sfx")["events"]
+    assert len(first) == 2
+    ctx2 = _sfx_ctx(ctx_factory, events_at=(5.0, 15.0), **{"sound.sfx_mute": [first[0]["id"]]})
+    assert run_stage(ctx2, load_stages()["sfx"])
+    doc = read_artifact(ctx2.w("sfx.json"), "sfx")
+    assert [e["id"] for e in doc["events"]] == [first[1]["id"]]
+    assert any(s["reason"].startswith("muted") for s in doc["skipped"])
+
+
+def _qa_run(ctx):
+    from pathlib import Path
+
+    from rushes.stages.qa import QARun
+
+    return QARun(ctx=ctx, Q={}, master=Path("master.mp4"), probe={})
+
+
+def test_qa_refuses_an_unlicensed_track_with_a_fix(ctx_factory, take, tmp_path):
+    from rushes.stages.qa import sound_licence_gates
+
+    x, words = take
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    sf.write(str(lib / "mine.wav"), np.random.default_rng(1).standard_normal((SR * 4, 2)).astype(np.float32) * 0.05, SR)
+    bad = _ctx(ctx_factory, x, words, **{"sound.library": str(lib), "sound.music": "mine", "sound.ambience": "none"})
+    assert run_stage(bad, load_stages()["audio"])
+    r = _qa_run(bad)
+    sound_licence_gates(r)
+    assert r.gates["sound_licence"] is False
+    assert "licence.json" in r.info["sound_licence"]["fix"] and "mine" in r.info["sound_licence"]["refused"][0]
+    good = _ctx(ctx_factory, x, words)
+    assert run_stage(good, load_stages()["audio"])
+    r2 = _qa_run(good)
+    sound_licence_gates(r2)
+    assert r2.gates["sound_licence"] is True and r2.info["sound_assets"]
+    off = _ctx(ctx_factory, x, words, **OFF)
+    assert run_stage(off, load_stages()["audio"])
+    r3 = _qa_run(off)
+    sound_licence_gates(r3)
+    assert "sound_licence" not in r3.gates
+
+
+def test_review_pack_lists_sound_decisions_with_the_stage_ids(ctx_factory, take):
+    from rushes.review_pack import build
+
+    x, words = take
+    ctx = _ctx(ctx_factory, x, words)
+    assert run_stage(ctx, load_stages()["audio"])
+    doc = {"engine": "test", "reason": None, "cues": [_gfx(0, 3.0), _gfx(1, 11.0)], "skipped": []}
+    write_artifact(ctx.w("graphics.json"), "graphics", doc)
+    assert run_stage(ctx, load_stages()["sfx"])
+    p = build(ctx.outdir)  # validated against rushes.review_pack/1 on write
+    snd = p["sound"]
+    assert p["counts"]["sound"] == len(snd)
+    assert {e["kind"] for e in snd} == {"music", "ambience", "sfx"}
+    aj = read_artifact(ctx.w("audio.json"), "audio")["sound"]["decisions"]
+    sj = read_artifact(ctx.w("sfx.json"), "sfx")["events"]
+    assert {e["id"] for e in snd} == {d["id"] for d in aj} | {e["id"] for e in sj}
+    assert "Sound" in (ctx.w("draft") / "review.md").read_text()
