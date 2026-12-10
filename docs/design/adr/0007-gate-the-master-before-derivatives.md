@@ -1,7 +1,8 @@
 # 0007: Gate the master before any derivative; gates are code with thresholds in the profile
 
 ## Status
-Accepted (v0.1).
+Accepted (v0.1). Amended by [0017](0017-stage-graph-and-placement.md): derivatives are prepared before the gate and
+released only by it.
 
 ## Date
 2026-12-09
