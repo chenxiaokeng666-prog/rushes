@@ -82,6 +82,9 @@ SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
 CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
 BELL_LOW = 160.0  # Hz: the warmth bell's lowest centre, above qa's boom band (under 150 Hz)
 BOOM_RISE = 0.2  # dB: the warmth bell lifts the speech share under 150 Hz at most this (qa boom allows 1 over the source)
+BOOM_SAFETY = 0.05  # dB: measurement headroom under the warmth contribution and qa boom limits
+BOOM_MAX = -6.0  # dB: default qa.max_boom, overridden internally when the profile changes it
+BOOM_SOURCE_RISE = 1.0  # dB: the original QA allowance over the source's sub-150 share
 BOOM_F0 = 110.0  # Hz: only a voice well below a normal male pitch is inherently at risk from the chest bell
 BOOM_LOWMID = -3.0  # dB relative to the whole: the 150-400 Hz band already holds at least half the voice energy
 GUARDED_BELL_MAX = 1.5  # dB: initial easing for a voice that meets either boom-risk test
@@ -533,12 +536,14 @@ def warmth(
     f0: float | None = None,
     mud_max: float = 4.0,
     guard: bool = True,
+    max_boom: float = BOOM_MAX,
 ) -> tuple[np.ndarray, dict]:
     """Body without boom or mud (on by default: ``audio.warmth``): a broad bell (Q 0.8) of ``shelf_db`` on the chest,
     centred at 1.25 x the voice's median f0 (``voice_f0``; 160-200 Hz; 160 with ``bell_reason`` recorded when there is
-    no measurable pitch). With ``guard``, the bell is eased only for a voice under 110 Hz or whose 150-400 Hz share is
-    already above -3 dB; when pitch is unknown, a measured rise over 0.2 dB under 150 Hz is the fallback risk test.
-    Then, with ``mud_cut``, a
+    no measurable pitch). With ``guard``, every tentative bell is measured. A voice is guarded when its pitch is under
+    110 Hz, its 150-400 Hz share is already above -3 dB, its source or tentative output exceeds ``max_boom``, or the
+    tentative output rises over 1 dB above the source under 150 Hz. The guarded bell is reduced until its contribution
+    under 150 Hz is safely below 0.2 dB. Then, with ``mud_cut``, a
     bell at 300 Hz takes back any 150-400 Hz energy (relative to the whole band, speech frames) that sits more than 1 dB
     over the source ``ref`` (or over the input when no ``ref``), at most ``mud_max`` dB. The high-pass already removed
     the rumble under it."""
@@ -552,28 +557,54 @@ def warmth(
     lowmid = band_ratio(speech, sr, *LOWMID)
     low_voice = f0 is not None and f0 < BOOM_F0
     body_heavy = lowmid is not None and lowmid > BOOM_LOWMID
-    rise = None
-    if guard and shelf_db and (f0 is None or low_voice or body_heavy):
-        b0 = band_ratio(speech, sr, 0.0, BOOM_CUT)
-        b1 = band_ratio(_speech_of(y, sr), sr, 0.0, BOOM_CUT)
-        rise = b1 - b0 if b0 is not None and b1 is not None else None
-    unknown_pitch_rise = f0 is None and rise is not None and rise > BOOM_RISE
-    if guard and shelf_db and (low_voice or body_heavy or unknown_pitch_rise):
-        eased = min(float(shelf_db), GUARDED_BELL_MAX)
-        if rise is not None and rise > BOOM_RISE:
-            eased = min(eased, float(shelf_db) * BOOM_RISE / rise)
-        eased = round(eased, 2)
+    input_boom = band_ratio(speech, sr, 0.0, BOOM_CUT) if guard and shelf_db else None
+    source_boom_ratio = (
+        band_ratio(_speech_of(x if ref is None else ref, sr), sr, 0.0, BOOM_CUT) if input_boom is not None else None
+    )
+    b1 = band_ratio(_speech_of(y, sr), sr, 0.0, BOOM_CUT) if input_boom is not None else None
+    source_rise = b1 - source_boom_ratio if source_boom_ratio is not None and b1 is not None else None
+    source_boom = source_boom_ratio is not None and source_boom_ratio > max_boom
+    output_boom = b1 is not None and b1 > max_boom - BOOM_SAFETY
+    excess_rise = source_rise is not None and source_rise > BOOM_SOURCE_RISE - BOOM_SAFETY
+    at_risk = low_voice or body_heavy or source_boom or output_boom or excess_rise
+    if guard and shelf_db and at_risk:
+        eased = min(float(shelf_db), GUARDED_BELL_MAX) if low_voice or body_heavy or source_boom else float(shelf_db)
+        target_rise = BOOM_RISE - BOOM_SAFETY
+
+        def bell_at(gain: float) -> tuple[np.ndarray, float | None]:
+            candidate = x if gain == 0 else signal.sosfilt(peaking_sos(hz, 0.8, gain, sr), x).astype(np.float32)
+            boom = band_ratio(_speech_of(candidate, sr), sr, 0.0, BOOM_CUT)
+            return candidate, boom
+
+        candidate, candidate_boom = bell_at(eased)
+        candidate_rise = candidate_boom - input_boom if candidate_boom is not None and input_boom is not None else None
+        if candidate_rise is not None and candidate_rise > target_rise:
+            lo, hi = 0.0, eased
+            for _ in range(12):
+                mid = (lo + hi) / 2
+                _candidate, mid_boom = bell_at(mid)
+                if mid_boom is not None and mid_boom - input_boom <= target_rise:
+                    lo = mid
+                else:
+                    hi = mid
+            eased = np.floor(lo * 100) / 100
+            candidate, candidate_boom = bell_at(eased)
+        eased = float(eased)
         if eased < float(shelf_db):
             risks = []
             if low_voice:
                 risks.append(f"f0 {f0:g} Hz is below {BOOM_F0:g} Hz")
             if body_heavy:
                 risks.append(f"150-400 Hz share is {lowmid:g} dB")
-            if rise is not None and rise > BOOM_RISE:
-                risks.append(f"the bell lifted the share under 150 Hz by {rise:.1f} dB")
+            if source_boom:
+                risks.append(f"source share under 150 Hz is {source_boom_ratio:g} dB, over the {max_boom:g} dB cap")
+            elif output_boom:
+                risks.append(f"the tentative bell put the share under 150 Hz at {b1:g} dB, over the {max_boom:g} dB cap")
+            if excess_rise:
+                risks.append(f"the tentative chain lifted the share under 150 Hz by {source_rise:.1f} dB")
             reasons.append(f"bell eased from {float(shelf_db):g} to {eased:g} dB: " + "; ".join(risks))
             shelf_db = eased
-            y = signal.sosfilt(peaking_sos(hz, 0.8, shelf_db, sr), x).astype(np.float32)
+            y = candidate
     info: dict = {"f0_hz": f0, "bell_hz": round(hz, 1), "bell_db": float(shelf_db), "mud_db": 0.0}
     if reasons:
         info["bell_reason"] = "; ".join(reasons)
@@ -956,6 +987,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
             bool(C["warmth_mud_cut"]),
             ref=x_in,
             guard=bool(C["warmth_guard"]),
+            max_boom=float(C.get("max_boom", BOOM_MAX)),
         )
         x = _finite(x, "warmth", S)
         sat, par = float(C["warmth_saturation"]), float(C["warmth_parallel"])

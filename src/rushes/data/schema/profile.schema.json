@@ -793,7 +793,7 @@
     },
     "warmth_guard": {
      "type": "boolean",
-     "description": "voice chain, with audio.warmth: ease the chest bell only when the measured voice is at risk of boom: its median pitch is below 110 Hz or its 150-400 Hz share is above -3 dB; when pitch is unknown, use a measured rise over 0.2 dB under 150 Hz as the fallback. false always keeps the configured warmth_shelf_db."
+     "description": "voice chain, with audio.warmth: measure the tentative chest bell and ease it when the voice is at risk of boom: its median pitch is below 110 Hz, its 150-400 Hz share is above -3 dB, its source or tentative sub-150 Hz share exceeds qa.max_boom, or the tentative rise exceeds QA's 1 dB source allowance. false always keeps the configured warmth_shelf_db."
     },
     "warmth_shelf_db": {
      "type": "number",
@@ -1843,7 +1843,7 @@
     },
     "max_boom": {
      "type": "number",
-     "description": "Boom gate: the finished voice's share under 150 Hz (dB relative to the whole band) at most this, unless it is no more than 1.5 dB over its source's, allowing the default warmth bell on a guard-approved voice.",
+     "description": "Boom gate: the finished voice's share under 150 Hz (dB relative to the whole band) at most this, unless it is no more than 1 dB over its source's.",
      "maximum": 0
     },
     "max_pause_floor": {

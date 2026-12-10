@@ -324,9 +324,16 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]], edl:
             fix="install deep-filter or set [audio] denoise to a built-in engine",
         )
     max_floor = float(ctx.p("qa.max_pause_floor", -55.0))
+    max_boom = float(ctx.p("qa.max_boom", -6.0))
     beds_fn, sound = soundrun.plan_beds(ctx, A, words, edl)
     try:
-        rep = voice_chain.finish(edit, words, {**A, "sfx": [], "max_pause_floor": max_floor}, ctx.work, beds_fn=beds_fn)
+        rep = voice_chain.finish(
+            edit,
+            words,
+            {**A, "sfx": [], "max_pause_floor": max_floor, "max_boom": max_boom},
+            ctx.work,
+            beds_fn=beds_fn,
+        )
     except voice_chain.NonFiniteAudio as e:
         cause, fix = explain("finite", {"bus": f"voice after the {e.step} step", "track_hint": _hint(ctx)})
         raise StageFailed(f"audio: {cause} ({e})", kind="gate_failed", fix=fix) from e
@@ -384,7 +391,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     "audio",
     reads=[
         *("audio", "cut.fade_ms", "qa.loudness_tolerance", "qa.max_true_peak"),
-        *("qa.min_crest", "qa.max_limiter_share", "qa.max_pause_floor", "qa.warn_only"),
+        *("qa.min_crest", "qa.max_limiter_share", "qa.max_pause_floor", "qa.max_boom", "qa.warn_only"),
         *("sound.library", "sound.music", "sound.music_mood", "sound.music_sections", "sound.music_under_db"),
         *(
             "sound.music_where",
