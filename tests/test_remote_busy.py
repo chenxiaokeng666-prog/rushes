@@ -752,7 +752,9 @@ def test_worker_only_engine_refused_at_run_time_falls_back_to_the_local_engine(s
     saved = json.loads((ctx.outdir / "state.json").read_text())["stages"]["busy"]
     assert saved["status"] == "done" and saved["engines"][-1]["engine"] == "busytest/local"
     assert any(f["to"] == "busytest/local:cpu" for f in saved["fallbacks"])
-    assert any(n["kind"] == "remote_busy" and n["to"] == "busytest/local on cpu" for n in saved["notices"])
+    n = next(n for n in saved["notices"] if n["kind"] == "remote_busy")
+    assert n["to"] == "busytest/local on cpu"
+    assert "running busytest/local on cpu instead" in n["message"] and "a local backend" not in n["message"]
     assert saved["key"] != saved["planned_key"]
 
 
@@ -780,3 +782,43 @@ def test_health_busy_flag_makes_a_rerun_a_hit(setup, ft, ctx_factory):
         rm.reset_clients()
         assert pipeline.run_stage(ctx_factory(**vals), st)
     assert ran == ["cpu"]
+
+
+def test_run_only_gate_busy_makes_a_rerun_a_hit_until_the_busy_mark_expires(setup, ft, ctx_factory, monkeypatch):
+    """Re-review: a gate that refuses only /v1/run (health is 200 and not busy). The refusal is kept next to the kept
+    health answer until now + retry_after, so later runs see the worker as busy: 1 CPU run, then hits. Once the mark
+    has expired and the worker is free, the stage runs again on the worker, and that success clears the mark."""
+    from rushes import pipeline
+
+    monkeypatch.setattr(rm, "_wall", lambda: 1_000_000.0 + ft.t)
+    g = setup(busy_until=10_000, paths=("/v1/run",), retry_after=300)
+    ran: list[str] = []
+    st = _busy_stage(ran)
+    vals = {"busytest.engine": "busytest/frames", "hardware.remote_busy": "fallback", "stages.skip": []}
+    for _ in range(3):
+        rm.reset_clients()
+        assert pipeline.run_stage(ctx_factory(**vals), st)
+    assert ran == ["cpu"]
+    assert len(list(rm.known_health_dir().glob("*.busy"))) == 1
+    g.busy_until = ft.t
+    ft.t += 301
+    rm.reset_clients()
+    ctx = ctx_factory(**vals)
+    assert pipeline.run_stage(ctx, st) and ran == ["cpu", "cuda"]
+    rec = json.loads((ctx.outdir / "state.json").read_text())["stages"]["busy"]
+    assert "planned_key" not in rec
+    assert list(rm.known_health_dir().glob("*.busy")) == []
+
+
+@pytest.mark.parametrize(("retry_after", "kept"), [(None, 300.0), (120.0, 120.0), (100_000.0, 3600.0)])
+def test_busy_mark_lasts_retry_after_with_a_default_and_a_cap(setup, ft, monkeypatch, retry_after, kept):
+    monkeypatch.setattr(rm, "_wall", lambda: 1_000_000.0 + ft.t)
+    g = setup()
+    c = rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN))
+    c.mark_busy(rm.WorkerBusy("the owner is gaming", retry_after))
+    fresh = rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN))  # another process: reads the file
+    assert fresh.busy_reason() == "the owner is gaming"
+    ft.t += kept - 1
+    assert rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN)).busy_reason() == "the owner is gaming"
+    ft.t += 2
+    assert rm.Client(rm.RemoteConfig(url=g.url, token=TOKEN)).busy_reason() == ""

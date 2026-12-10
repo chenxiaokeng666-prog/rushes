@@ -89,6 +89,8 @@ POLL_S = 60.0  # seconds between tries when a busy answer gives no retry_after
 _clock = time.monotonic  # the busy-wait clock and sleeper (tests replace them; nothing here sleeps in a test)
 _sleep = time.sleep
 _wall = time.time  # the kept health answer's ``saved_at`` and its age (tests replace it)
+BUSY_MARK_DEFAULT_S = 300.0  # how long a refused job marks the worker busy when the refusal gave no retry_after
+BUSY_MARK_MAX_S = 3600.0  # the longest a refusal marks it busy, whatever retry_after said
 KNOWN_MAX_AGE_S = 30 * 86400.0  # a kept health answer older than this is ignored (the worker's GPU may have changed)
 
 
@@ -510,22 +512,43 @@ class Client:
             "saved_at": float(_wall()),
         }
         self._known = keep
-        f = self._known_file()
-        tmp = f.with_name(f".{f.name}.{uuid.uuid4().hex}.tmp")
+        _write_private(self._known_file(), keep, "the worker's health answer")
+
+    def _busy_file(self) -> Path:
+        return self._known_file().with_suffix(".busy")
+
+    def mark_busy(self, e: WorkerBusy) -> None:
+        """Keep that the worker refused a job as busy, next to its kept health answer, until now + ``retry_after``
+        (`BUSY_MARK_DEFAULT_S` when it gave none, at most `BUSY_MARK_MAX_S`): a gate that refuses only ``/v1/run``
+        answers health 200, so without this mark a later run would not know a fallback result still stands."""
+        ra = e.retry_after if e.retry_after is not None else BUSY_MARK_DEFAULT_S
+        doc = {"until": float(_wall()) + min(max(ra, 0.0), BUSY_MARK_MAX_S), "reason": e.reason[:300]}
+        _write_private(self._busy_file(), doc, "that the worker is busy")
+
+    def clear_busy(self) -> None:
+        """Drop the busy mark (`mark_busy`): the worker ran a job."""
         try:
-            f.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as out:
-                out.write(json.dumps(keep, sort_keys=True))
-            os.replace(tmp, f)
-        except OSError as e:  # a convenience for keys while the worker is busy: never fail over it
-            tmp.unlink(missing_ok=True)
-            log(f"remote: cannot keep the worker's health answer ({e})")
+            self._busy_file().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def busy_mark(self) -> str:
+        """The reason of a busy mark (`mark_busy`) that has not expired; "" when there is none."""
+        try:
+            doc = json.loads(self._busy_file().read_text())
+            until, reason = float(doc["until"]), doc.get("reason")
+        except (OSError, ValueError, TypeError, KeyError):
+            return ""
+        return (reason if isinstance(reason, str) and reason else "busy") if until > _wall() else ""
 
     def busy_reason(self) -> str:
         """Why the worker is busy right now ("" when it is free or does not answer): a busy answer to the health check
         (a gate's 503) or a health of 200 whose ``busy`` field names a reason (the worker's ``--busy-cmd``). Asks the
-        health once per client; never waits."""
+        health once per client; never waits. A job refused as busy (`mark_busy`) counts until its mark expires, since a
+        gate that guards only ``/v1/run`` answers health 200 meanwhile."""
+        marked = self.busy_mark()
+        if marked:
+            return marked
         try:
             h = self.health()
         except WorkerBusy as e:
@@ -632,6 +655,7 @@ class Client:
                         on_log(obj["log"])
                     continue
                 if obj["ok"] is True:
+                    self.clear_busy()
                     return obj
                 e = obj.get("error") if isinstance(obj.get("error"), dict) else {}
                 kind = e.get("kind") if e.get("kind") in ENGINE_ERROR_KINDS else "protocol"
@@ -668,6 +692,21 @@ class Client:
                 r.read()
         except EngineError:
             pass  # the worker also deletes jobs nobody collected
+
+
+def _write_private(f: Path, doc: dict, what: str) -> None:
+    """Write ``doc`` as JSON to ``f`` atomically through a private temp file (mode 0600, unique per process and thread,
+    removed on any error). A convenience for keys while the worker is busy: an error is logged, never raised."""
+    tmp = f.with_name(f".{f.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as out:
+            out.write(json.dumps(doc, sort_keys=True))
+        os.replace(tmp, f)
+    except OSError as e:
+        tmp.unlink(missing_ok=True)
+        log(f"remote: cannot keep {what} ({e})")
 
 
 def _known_ok(doc: Any) -> bool:
@@ -918,12 +957,22 @@ class RemoteEngine:
         try:
             return self.client.while_busy(lambda w: self._run_remote(req, ctx, w), self.policy, self._on_wait)
         except WorkerBusy as e:
+            self.client.mark_busy(e)
             if self.policy.mode == "fail":
                 raise busy_failure(e) from e
-            to = self.local[0] if self.local else "a local backend"
-            e.notice = busy_notice(self.manifest.id, req, ctx.backend, to, e, self.policy, self.client.waited)
-            log(f"WARNING: {self.manifest.id}: {e.notice['message']}")
-            self.notify(e.notice["message"])
+            waited, policy, rid, err = self.client.waited, self.policy, self.manifest.id, e  # `e` ends with the block
+
+            def renotice(engine_id: str, backend: str) -> dict:
+                n = busy_notice(engine_id, req, ctx.backend, backend, err, policy, waited)
+                return {**n, "engine": rid}
+
+            e.renotice = renotice
+            if self.local:
+                e.notice = renotice(rid, self.local[0])
+                log(f"WARNING: {rid}: {e.notice['message']}")
+                self.notify(e.notice["message"])
+            else:  # no local backend here: the stage's local engine choice (`BoundEngine.to_local`) says where it went
+                e.notice = renotice(rid, "a local engine")
             raise
 
     def _run_remote(self, req: Any, ctx: EngineCtx, wait_s: int) -> Any:

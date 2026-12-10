@@ -75,6 +75,8 @@ class EngineError(RushesError):
 
     fallback: bool = True
     notice: dict[str, Any] | None = None
+    # rebuilds ``notice`` for a move to another engine: (engine id, backend) -> notice (`BoundEngine.to_local`)
+    renotice: Callable[[str, str], dict[str, Any]] | None = None
 
     def __init__(
         self,
@@ -460,9 +462,14 @@ class BoundEngine:
         rec = self.record(ctx)
         dest = f"{loc.manifest.id}:{loc.backend}"
         rec.setdefault("fallbacks", []).append({"from": f"{m.id}:{self.backend}", "to": dest, "kind": e.kind})
-        if e.notice is not None:
-            self._notice(rec, {**e.notice, "to": f"{loc.manifest.id} on {loc.backend}"})
-        log(f"{m.id}: {e.kind} on {self.backend} ({e.message}); running {loc.manifest.id} on {loc.backend} instead")
+        to = f"{loc.manifest.id} on {loc.backend}"
+        if e.renotice is not None:
+            n = e.renotice(loc.manifest.id, loc.backend)
+            self._notice(rec, {**n, "to": to})
+            log(f"WARNING: {m.id}: {n['message']}")
+        elif e.notice is not None:
+            self._notice(rec, {**e.notice, "to": to})
+        log(f"{m.id}: {e.kind} on {self.backend} ({e.message}); running {to} instead")
         return loc
 
     def attempt(self, req: Any, ctx: Ctx, lookup: Callable[[str], Any | None] | None = None) -> tuple[Any, str, Path | None]:

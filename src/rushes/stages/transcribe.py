@@ -7,8 +7,9 @@ import json
 import logging
 import os
 import re
+import threading
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from ..artifacts import write_artifact
@@ -185,37 +186,50 @@ def whisper_cpp(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
     return words
 
 
-_HUB_LOGGERS = ("huggingface_hub.utils._http", "huggingface_hub.file_download", "huggingface_hub._snapshot_download")
 _HUB_NOISE = re.compile(r"HF_TOKEN|unauthenticated requests", re.IGNORECASE)
+_hub_lock = threading.Lock()
+_hub_depth = 0  # open `_quiet_hub` contexts (threads may load models at once)
+_hub_handle: Callable[[logging.Logger, logging.LogRecord], None] | None = None  # logging.Logger.handle before them
 
 
-class _HubNoise(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        return not _HUB_NOISE.search(record.getMessage())
+def _hub_noise(record: logging.LogRecord) -> bool:
+    return (record.name == "huggingface_hub" or record.name.startswith("huggingface_hub.")) and bool(
+        _HUB_NOISE.search(record.getMessage())
+    )
+
+
+def _quiet_handle(self: logging.Logger, record: logging.LogRecord) -> None:
+    if _hub_noise(record):
+        return
+    assert _hub_handle is not None
+    _hub_handle(self, record)
 
 
 @contextlib.contextmanager
 def _quiet_hub() -> Iterator[None]:
     """huggingface_hub's "unauthenticated requests ... set a HF_TOKEN" warning (faster-whisper fetches or checks its
-    model through the hub) never reaches the user's log: dropped from the hub's loggers and from ``warnings`` while
-    the model loads. Rushes never reads or asks for a token; other hub messages still show."""
-    f = _HubNoise()
-    # a logger filter only sees records made on that logger, and the hub creates its module loggers lazily (the HTTP
-    # one on its first request, inside the model load): filter the known emitters by name, every hub logger that
-    # exists, and the handlers a propagated record ends at (root's, the hub's own)
-    names = {"huggingface_hub", *_HUB_LOGGERS, *(n for n in logging.root.manager.loggerDict if n.startswith("huggingface_hub."))}
-    loggers = [logging.getLogger(n) for n in sorted(names)]
-    handlers = [*logging.root.handlers, *logging.getLogger("huggingface_hub").handlers, logging.lastResort]
-    targets = [*loggers, *(h for h in handlers if h is not None)]
-    for t in targets:
-        t.addFilter(f)
+    model through the hub) never reaches the user's log: dropped from ``logging`` and from ``warnings`` while the model
+    loads. Rushes never reads or asks for a token; other hub messages still show.
+
+    The hub makes its module loggers and its own handler lazily, inside the load, so per-logger or per-handler filters
+    set on entry miss some; instead every record of a ``huggingface_hub*`` logger that names the token is dropped
+    where ``logging.Logger.handle`` starts, before any filter or handler sees it, for as long as a context is open."""
+    global _hub_depth, _hub_handle
+    with _hub_lock:
+        if _hub_depth == 0:
+            _hub_handle = logging.Logger.handle
+            logging.Logger.handle = _quiet_handle  # type: ignore[method-assign]
+        _hub_depth += 1
     try:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=r"(?is).*(HF_TOKEN|unauthenticated requests)")
             yield
     finally:
-        for t in targets:
-            t.removeFilter(f)
+        with _hub_lock:
+            _hub_depth -= 1
+            if _hub_depth == 0:
+                logging.Logger.handle = _hub_handle  # type: ignore[method-assign]
+                _hub_handle = None
 
 
 def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:

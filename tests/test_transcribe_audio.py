@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
@@ -99,3 +100,30 @@ def test_hub_token_warning_never_reaches_the_user_log(tmp_path, monkeypatch, cap
     assert not [w for w in got if "HF_TOKEN" in str(w.message)]
     assert any("a real hub error" in r.getMessage() for r in caplog.records)
     assert logging.getLogger("huggingface_hub").level == level  # restored
+
+
+def test_hub_token_warning_is_dropped_from_handlers_and_loggers_made_during_the_load(capfd):
+    """Re-review: no basicConfig; a hub module logger outside the known list and a handler the hub adds to its own
+    logger inside the load are both created lazily, and the HF_TOKEN line still never shows; other lines do."""
+    import io
+
+    from rushes.stages.transcribe import _quiet_hub
+
+    text = "You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits"
+    buf = io.StringIO()
+    parent = logging.getLogger("huggingface_hub")
+    logging.root.manager.loggerDict.pop("huggingface_hub.hf_api", None)
+    handler = logging.StreamHandler(buf)
+    handle_before = logging.Logger.handle
+    try:
+        with _quiet_hub():
+            parent.addHandler(handler)  # the hub configures its library logger on first use
+            api = logging.getLogger("huggingface_hub.hf_api")
+            api.warning(text)
+            api.warning("a real hub warning")
+    finally:
+        parent.removeHandler(handler)
+    out = capfd.readouterr()
+    assert "HF_TOKEN" not in buf.getvalue() + out.err + out.out
+    assert "a real hub warning" in buf.getvalue()
+    assert logging.Logger.handle is handle_before  # restored

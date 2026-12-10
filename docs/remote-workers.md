@@ -73,7 +73,9 @@ machine without any GPU:
   engine cannot run here), the result is keyed by what actually ran, and the state record keeps the planned key as
   `planned_key`. While the worker stays busy (a gate answers 503, or the worker's health says `busy` because its
   `--busy-cmd` refuses jobs) a re-run is a cache hit (no CPU re-run every time); once the worker is free the stage
-  runs again on it.
+  runs again on it. A gate that refuses only `/v1/run` answers health normally, so a refused job is also kept as a
+  busy mark next to the kept health answer (`remote-health/<id>.busy`) until its `retry_after` (300 s without one,
+  at most 1 h) has passed; a job the worker runs clears it.
 - Logged worker URLs never carry `user:password@`.
 
 - The thumbnail cut-out (one matte per candidate still) stays on this machine while `matte.enabled = false`, unless
