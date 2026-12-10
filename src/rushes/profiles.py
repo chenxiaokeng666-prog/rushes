@@ -88,6 +88,14 @@ def _agent_guard(layers: list[Path]) -> None:
 
 
 def find(name: str, extra: list[str] | None = None, sub: str = "") -> Path:
+    if name.startswith("builtin:"):
+        builtin_name = name.removeprefix("builtin:")
+        if not builtin_name or Path(builtin_name).name != builtin_name or Path(builtin_name).suffix:
+            raise ProfileError(f"invalid built-in profile name '{name}'")
+        candidate = BUILTIN / sub / f"{builtin_name}.toml" if sub else BUILTIN / f"{builtin_name}.toml"
+        if candidate.is_file():
+            return candidate.resolve()
+        raise ProfileError(f"no built-in {sub.rstrip('/') or 'profile'} named '{builtin_name}'")
     p = Path(name).expanduser()
     if p.suffix == ".toml" and p.exists():
         return p.resolve()

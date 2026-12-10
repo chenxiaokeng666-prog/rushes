@@ -12,6 +12,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { PROFILE_QUESTIONS, profileDraft, profileSlug, validateDraftBody, validateSaveBody } from './profile-builder.mjs';
 import { statusProfile } from './status-profile.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -334,6 +335,30 @@ route('GET', '/media/{take}/{profile}/live/{stage}/{file}', (req, res, p) => {
   const still = m && keptFrames(p.take, p.profile, p.stage).some((f) => f.k === Number(m[1])) ? stream(p.take, p.profile).keptStill[p.stage][Number(m[1])] : null;
   if (!still) return fail(res, 404, 'serve media', 'usage', `not found: kept frame ${p.file.replace(/\.jpg$/, '')} of ${p.stage}`, 'list them with GET /api/takes/{take}/frames?stage=');
   sendFile(req, res, still, { 'Cache-Control': 'no-store' });
+});
+
+// First-run profile builder. The mock keeps saves in memory, but uses the real API's question and response shapes.
+const mockProfiles = new Map();
+route('GET', '/api/profile/questions', (req, res) => send(res, 200, env('profile questions', PROFILE_QUESTIONS)));
+route('POST', '/api/profile/draft', async (req, res) => {
+  const b = await body(req);
+  if (!b) return fail(res, 400, 'profile draft', 'usage', 'bad JSON', 'send a JSON body');
+  const draft = validateDraftBody(b);
+  if (draft.error) return fail(res, 400, 'profile draft', 'usage', draft.error, 'send an object of profile answers');
+  send(res, 200, env('profile draft', profileDraft(draft.answers)));
+});
+route('POST', '/api/profile/save', async (req, res) => {
+  const b = await body(req);
+  if (!b) return fail(res, 400, 'profile save', 'usage', 'bad JSON', 'send a JSON body');
+  const save = validateSaveBody(b);
+  if (save.error) return fail(res, 400, 'profile save', 'usage', save.error, 'send answers and overwrite only');
+  const { answers } = save;
+  const draft = profileDraft(answers);
+  if (draft.errors.length) return fail(res, 400, 'profile save', 'usage', draft.errors[0], 'fix the profile answers and preview them again');
+  const slug = profileSlug(answers.name);
+  if (mockProfiles.has(slug) && !save.overwrite) return fail(res, 409, 'profile save', 'locked', `Profile '${slug}' already exists`, 'send "overwrite": true to replace it');
+  mockProfiles.set(slug, draft.toml);
+  send(res, 200, env('profile save', { path: path.join(ROOT, '.config', 'rushes', 'profiles', `${slug}.toml`), name: slug }));
 });
 
 route('GET', '/api/contract', (req, res) => {

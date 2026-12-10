@@ -8,7 +8,16 @@ from rushes.schema import SPEC, json_schema, reference_markdown
 
 from .conftest import ROOT
 
-BUILTINS = ["talking-head", "screen-tutorial", "podcast-2cam", "vlog", "gameplay", "short-vertical"]
+BUILTINS = [
+    "talking-head",
+    "screen-tutorial",
+    "podcast-2cam",
+    "vlog",
+    "gameplay",
+    "short-vertical",
+    "news-explainer",
+    "voiceover-essay",
+]
 
 
 @pytest.mark.parametrize("name", BUILTINS)
@@ -16,6 +25,39 @@ def test_builtin_profiles_valid(name):
     prof = P.load(name)
     assert not P.validate(prof)
     assert prof.get("publish.privacy") == "private"
+
+
+def test_every_builtin_profile_has_no_unknown_keys():
+    names = sorted(p.stem for p in P.BUILTIN.glob("*.toml"))
+    for name in names:
+        prof = P.load(name, validate_it=False)
+        assert not [error for error in P.validate(prof) if "unknown" in error], name
+
+
+@pytest.mark.parametrize("name", ["news-explainer", "voiceover-essay"])
+def test_narrated_builtin_profiles_resolve_from_base(name, capsys):
+    from rushes.cli import main
+
+    prof = P.load(name)
+    assert [path.stem for path in prof.chain] == [name, "base"]
+    assert main(["profile", "show", name]) == 0
+    assert "unknown key" not in capsys.readouterr().err
+
+
+def test_narrated_profiles_use_available_graceful_features():
+    news = P.load("news-explainer")
+    essay = P.load("voiceover-essay")
+    assert news.get("layout.enabled") is True
+    assert essay.get("transcribe.align") == "auto"
+    assert essay.get("chapters.strip") is True
+    assert essay.get("graphics.subscribe") is True
+    assert essay.get("package.category") == "22"
+    assert "emphasis" not in essay.get("description").lower()
+
+
+def test_camera_only_fallback_is_enabled_only_for_news_explainer():
+    for name in BUILTINS:
+        assert P.load(name).get("ingest.cam_as_main_when_alone") is (name == "news-explainer")
 
 
 @pytest.mark.parametrize("name", BUILTINS)
@@ -113,6 +155,14 @@ def test_user_profile_shadows_and_extends_builtin(tmp_path):
     prof = P.load("talking-head", [str(tmp_path)])
     assert prof.get("cut.max_pause") == 0.6
     assert prof.get("picture.fit") == "crop"  # still inherits the built-in talking-head
+
+
+def test_builtin_qualified_profile_ignores_search_path_shadow(tmp_path):
+    (tmp_path / "talking-head.toml").write_text("[cut]\nmax_pause = 9.0\n")
+    prof = P.load("builtin:talking-head", [str(tmp_path)])
+    assert prof.path == (P.BUILTIN / "talking-head.toml").resolve()
+    builtin = tomllib.loads((P.BUILTIN / "talking-head.toml").read_text())
+    assert prof.get("cut.max_pause") == builtin["cut"]["max_pause"] != 9.0
 
 
 def test_brand_file(tmp_path):

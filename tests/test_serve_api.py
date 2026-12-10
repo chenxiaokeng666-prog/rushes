@@ -11,6 +11,7 @@ import pytest
 pytest.importorskip("starlette")
 pytest.importorskip("httpx")
 
+import httpx  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
 from rushes.cli import main  # noqa: E402
@@ -196,6 +197,70 @@ def test_static_ui_needs_token(tmp_path, root):
     assert c.get("/assets/app.js").status_code == 401
     assert c.get(f"/?t={TOKEN}").text == "<html>ui</html>"
     assert c.get("/assets/app.js").status_code == 200  # cookie
+
+
+def test_profile_builder_endpoints_preview_save_and_confine(tmp_path, root, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    async def scenario():
+        cfg = Config(root=root, token=TOKEN, hosts=allowed_hosts("127.0.0.1", PORT), port=PORT)
+        transport = httpx.ASGITransport(app=build_app(cfg), client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
+            q = await c.get("/api/profile/questions", headers=AUTH)
+            assert q.status_code == 200 and q.json()["data"][0]["id"] == "name"
+            answers = {
+                "name": "My Channel",
+                "base_profile": "talking-head",
+                "brand_font_family": "Inter",
+                "brand_font_file": "",
+                "accent_colour": "#ff8800",
+                "caption_position": "bottom",
+                "caption_style": "clean",
+                "camoverlay_style": "rounded",
+                "camoverlay_corner": "auto",
+                "audio_track": "auto",
+                "ambience": True,
+                "pacing": "natural",
+                "intro": "",
+                "outro": "",
+            }
+            preview = await c.post("/api/profile/draft", json={"answers": answers}, headers=AUTH)
+            assert preview.status_code == 200 and preview.json()["data"]["errors"] == []
+            assert 'name = "My Channel"' in preview.json()["data"]["toml"]
+            bad = await c.post("/api/profile/draft", json={"answers": answers | {"pacing": "frantic"}}, headers=AUTH)
+            assert bad.status_code == 200 and bad.json()["data"]["toml"] is None and bad.json()["data"]["errors"]
+
+            saved = await c.post("/api/profile/save", json={"answers": answers}, headers=AUTH)
+            assert saved.status_code == 200
+            path = Path(saved.json()["data"]["path"])
+            assert path == tmp_path / "home" / ".config" / "rushes" / "profiles" / "my-channel.toml"
+            assert path.stat().st_mode & 0o777 == 0o644
+            again = await c.post("/api/profile/save", json={"answers": answers}, headers=AUTH)
+            assert again.status_code == 409 and again.json()["error"]["kind"] == "locked"
+            overwritten = await c.post("/api/profile/save", json={"answers": answers, "overwrite": True}, headers=AUTH)
+            assert overwritten.status_code == 200
+
+            escaped = await c.post("/api/profile/save", json={"answers": answers | {"name": "../outside"}}, headers=AUTH)
+            assert escaped.status_code == 400
+            assert not (tmp_path / "home" / ".config" / "rushes" / "outside.toml").exists()
+
+    asyncio.run(scenario())
+
+
+def test_profile_builder_endpoints_require_the_normal_token(root):
+    async def scenario():
+        cfg = Config(root=root, token=TOKEN, hosts=allowed_hosts("127.0.0.1", PORT), port=PORT)
+        transport = httpx.ASGITransport(app=build_app(cfg), client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
+            for method, path in (
+                ("get", "/api/profile/questions"),
+                ("post", "/api/profile/draft"),
+                ("post", "/api/profile/save"),
+            ):
+                r = await c.get(path) if method == "get" else await c.post(path, json={})
+                assert r.status_code == 401, path
+
+    asyncio.run(scenario())
 
 
 # ------------------------------------------------------------------------------------------------ confinement

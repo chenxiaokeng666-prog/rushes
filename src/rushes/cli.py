@@ -4,7 +4,7 @@
   rushes draft <take-dir> --profile talking-head    fast 480p/720p review proxy in work/draft/ (never out/)
   rushes status <take-dir> --profile talking-head   stage table
   rushes stages                                     the stages, their layer and the profile keys each reads
-  rushes profile list|show|explain|diff|validate|new|schema
+  rushes profile list|show|explain|diff|validate|new|suggest|schema
   rushes doctor                                     hardware, accelerators and installed tools
   rushes deps check|bump|docs                       component registry and update tracker
   rushes models list|fetch|path [id] [--core]       hash-verified model weights (fetch is the only download)
@@ -231,7 +231,25 @@ def cmd_profile(args: argparse.Namespace) -> int:
 
         sys.stdout.write(reference_markdown() if args.markdown else json.dumps(json_schema(), indent=1) + "\n")
         return 0
+    if a == "suggest":
+        from .profile_builder import ProfileBuilderError, suggest_from_reference  # noqa: PLC0415
+
+        if not args.name:
+            raise ProfileBuilderError("Reference video is required: rushes profile suggest <video>")
+        proposals = suggest_from_reference(args.name)
+        _out(args, proposals, json.dumps(proposals, indent=2))
+        return 0
     if a == "new":
+        if args.ask or args.answers:
+            from .profile_builder import save_profile, user_profiles_dir  # noqa: PLC0415
+
+            answers = _profile_builder_answers(args)
+            dest = Path(args.dir).expanduser() if args.dir else user_profiles_dir()
+            p = save_profile(answers, directory=dest)
+            _out(args, {"path": str(p)}, str(p))
+            return 0
+        if not args.name:
+            raise RushesError("usage", "profile name required", fix="rushes profile new <name>, or rushes profile new --ask")
         dest = Path(args.dir or "profiles")
         p = P.new(args.name, args.extends or "talking-head", dest, args.description or "")
         _out(args, {"path": str(p)}, str(p))
@@ -277,6 +295,58 @@ def cmd_profile(args: argparse.Namespace) -> int:
         )
         return 0
     raise RushesError("usage", f"unknown profile action {a}")
+
+
+def _profile_builder_answers(args: argparse.Namespace) -> dict:
+    from .profile_builder import ProfileBuilderError, defaults, questions  # noqa: PLC0415
+
+    initial: dict = {}
+    if args.answers:
+        try:
+            initial = json.loads(Path(args.answers).read_text())
+        except OSError as e:
+            raise ProfileBuilderError(f"Could not read answers file: {e}") from e
+        except json.JSONDecodeError as e:
+            raise ProfileBuilderError(f"Answers file is not valid JSON: line {e.lineno}, column {e.colno}: {e.msg}") from e
+        if not isinstance(initial, dict):
+            raise ProfileBuilderError("Answers file must contain one JSON object")
+    if args.name:
+        initial.setdefault("name", args.name)
+    if args.extends:
+        initial.setdefault("base_profile", args.extends)
+    if args.description:
+        initial.setdefault("description", args.description)
+    if args.answers:
+        return initial
+
+    answer = defaults() | initial
+    for q in questions():
+        default = answer[q["id"]]
+        choices = "/".join(str(x).lower() for x in q["choices"])
+        shown = "" if default is None else ("yes" if default is True else "no" if default is False else str(default))
+        prompt = q["label"] + (f" ({choices})" if choices else "") + f" [{shown}]: "
+        raw = input(prompt).strip()
+        if not raw:
+            continue
+        if q["kind"] == "boolean":
+            if raw.lower() not in ("y", "yes", "on", "true", "n", "no", "off", "false"):
+                raise ProfileBuilderError(f"{q['label']} must be yes or no")
+            answer[q["id"]] = raw.lower() in ("y", "yes", "on", "true")
+        elif q["kind"] == "integer":
+            try:
+                answer[q["id"]] = int(raw)
+            except ValueError:
+                raise ProfileBuilderError(f"{q['label']} must be an integer") from None
+        elif q["kind"] == "number":
+            try:
+                answer[q["id"]] = float(raw)
+            except ValueError:
+                raise ProfileBuilderError(f"{q['label']} must be a number") from None
+        elif q["id"] == "audio_track" and raw.isdigit():
+            answer[q["id"]] = int(raw)
+        else:
+            answer[q["id"]] = raw
+    return answer
 
 
 def _missing_core_models() -> list[str]:
@@ -1117,8 +1187,8 @@ def build_parser() -> argparse.ArgumentParser:
     common(p, profile=False)
     p.set_defaults(fn=cmd_stages)
 
-    p = sub.add_parser("profile", help="list, show, explain, diff, validate or create profiles")
-    p.add_argument("action", choices=["list", "show", "explain", "diff", "validate", "new", "schema"])
+    p = sub.add_parser("profile", help="list, show, explain, diff, validate, create or suggest profiles")
+    p.add_argument("action", choices=["list", "show", "explain", "diff", "validate", "new", "suggest", "schema"])
     p.add_argument("name", nargs="?")
     p.add_argument("other", nargs="?", help="second profile for diff")
     p.add_argument("--profile-path", action="append", default=[])
@@ -1126,8 +1196,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--set", action="append", default=[])
     p.add_argument("--keys", nargs="+", help="explain: only these keys/sections")
     p.add_argument("--extends", help="new: base profile (default talking-head)")
-    p.add_argument("--dir", help="new: destination folder (default ./profiles)")
+    p.add_argument("--dir", help="new: destination folder (hand-written default: ./profiles; --ask default: user profiles)")
     p.add_argument("--description")
+    p.add_argument("--ask", action="store_true", help="new: ask first-run questions (default destination: user profiles folder)")
+    p.add_argument("--answers", help="new: read the first-run answers from a JSON object instead of prompting")
     p.add_argument("--markdown", action="store_true", help="schema: print the reference as markdown")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_profile)
