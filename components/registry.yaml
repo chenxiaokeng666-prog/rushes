@@ -17,7 +17,7 @@
 #   used_by: the Rushes stage that calls it.
 
 schema_version: 1
-as_of: '2026-12-08'
+as_of: '2026-12-10'
 components:
 - id: ffmpeg
   stage: foundation
@@ -596,6 +596,27 @@ components:
   - cpu
   - apple
   notes: Face landmarks + blendshapes for skin masks, expression picking and reframing.
+- id: onnxconverter-common
+  stage: picture
+  name: ONNX Converter Common
+  repo: https://github.com/microsoft/onnxconverter-common
+  homepage: https://github.com/microsoft/onnxconverter-common
+  licence: MIT
+  licence_flags: []
+  licence_fit_for_core: core
+  pinned_version: v1.16.0
+  update_source:
+    type: pypi
+    id: onnxconverter-common
+  install: pip install onnxconverter-common
+  used_by:
+  - matte
+  fallback: fp32 ONNX inference
+  format_coverage:
+  - all
+  hardware_profiles:
+  - cuda
+  notes: Builds a keep-IO-types fp16 copy of BiRefNet once; the source hash, converter version and converted hash guard its cache.
 - id: colour-science-ffmpeg-lut3d
   stage: picture
   name: colour-science + ffmpeg lut3d (+ OpenColorIO)

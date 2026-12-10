@@ -559,7 +559,7 @@ def test_doctor_plan_shows_resolved_matte_model(tmp_path):
     m = hardware.stage_plan(prof, caps).get("matte")
     if m is None or m["engine"] is None:
         pytest.skip("onnxruntime is not installed")
-    assert m["params"] == {"model": "general-lite"} and "auto on CPU" in m["why"]
+    assert m["params"] == {"model": "general-lite", "precision": "fp32"} and "auto on CPU" in m["why"]
 
 
 def test_auto_model_is_resolved_once_per_backend_and_again_on_fallback(ctx_factory, monkeypatch):
@@ -604,7 +604,7 @@ def test_key_time_resolution_writes_no_record(ctx_factory, monkeypatch):
     record appears when the engine runs, with the same choice."""
     from rushes import hardware
     from rushes.engines import BoundEngine, FnEngine, builtin_ports
-    from rushes.engines.matte_birefnet import _resolve, birefnet
+    from rushes.engines.matte_birefnet import _effective_precision, _resolve, birefnet
     from rushes.engines.ports import PORTS
     from rushes.engines.select import check_params
 
@@ -615,7 +615,7 @@ def test_key_time_resolution_writes_no_record(ctx_factory, monkeypatch):
     ctx = ctx_factory(**{"matte.params.model": "auto"})
     ctx.stage = "matte"
     bound = BoundEngine(eng, ("cuda", "cpu"))
-    assert bound.resolved_changes(ctx) == {"model": "portrait"}
+    assert bound.resolved_changes(ctx) == {"model": "portrait", "precision": _effective_precision("auto", "cuda")}
     check_params(PORTS["matte"], bound, ctx)
     assert "resolved" not in ctx.state.get("stages", {}).get("matte", {})
     bound.attempt(0, ctx)
@@ -1303,11 +1303,14 @@ def test_remote_birefnet_effective_batch_budget_changes_range_fingerprint_and_re
     ctx.stage = "matte"
     small = BoundEngine(rm.RemoteEngine(birefnet, BatchClient(64 * 2**20)), ("remote:cuda",))
     normal = BoundEngine(rm.RemoteEngine(birefnet, BatchClient(MATTE_FRAME_BUDGET)), ("remote:cuda",))
-    assert engine_cache_material(small.engine, "remote:cuda", params=small.params(ctx), req=req) == {"inference_batch": 1}
-    assert engine_cache_material(normal.engine, "remote:cuda", params=normal.params(ctx), req=req) == {"inference_batch": 4}
+    small_material = engine_cache_material(small.engine, "remote:cuda", params=small.params(ctx), req=req)
+    normal_material = engine_cache_material(normal.engine, "remote:cuda", params=normal.params(ctx), req=req)
+    assert small_material["inference_batch"] == 1 and normal_material["inference_batch"] == 4
+    assert small_material["precision"] in ("fp16", "fp32") and normal_material["precision"] == small_material["precision"]
     assert small.fingerprint(ctx=ctx, req=req) != normal.fingerprint(ctx=ctx, req=req)
     normal.note_engine(ctx, "remote:cuda", req)
-    assert ctx.state["stages"]["matte"]["engines"][0]["cache_material"] == {"inference_batch": 4}
+    recorded = ctx.state["stages"]["matte"]["engines"][0]["cache_material"]
+    assert recorded["inference_batch"] == 4 and recorded["precision"] in ("fp16", "fp32")
 
 
 def test_worker_plan_takes_the_smallest_pipeline_when_memory_allows(monkeypatch):

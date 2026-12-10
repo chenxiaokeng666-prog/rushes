@@ -643,10 +643,19 @@ class _CpuShareGuard:
 
     def run(self, *a, **k):  # noqa: ANN002, ANN003, ANN201
         out = self._sess.run(*a, **k)
+        self._after_run()
+        return out
+
+    def run_with_iobinding(self, *a, **k):  # noqa: ANN002, ANN003, ANN201
+        """Keep the GPU-node guard active when an engine uses ONNX Runtime I/O binding."""
+        out = self._sess.run_with_iobinding(*a, **k)
+        self._after_run()
+        return out
+
+    def _after_run(self) -> None:
         self._runs += 1
         if self._runs == self.CHECK_RUN:
             self._check()
-        return out
 
     def _check(self) -> None:
         from .engines.ports import EngineError  # noqa: PLC0415 - engines import hardware
@@ -691,7 +700,16 @@ class _CpuShareGuard:
             )
 
 
-def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, threads: int = 0):  # noqa: ANN201
+def ort_session(
+    model: Path,
+    providers: list[str],
+    *,
+    low_memory: bool = False,
+    threads: int = 0,
+    graph_optimization: str | None = None,
+    provider_options: dict[str, dict[str, object]] | None = None,
+    prepend_providers: list[str] | None = None,
+):  # noqa: ANN201
     """An ONNX Runtime session with the CPU memory arena disabled (about 0.4 GB saved per worker).
 
     ``low_memory`` (big vision models such as BiRefNet): no memory pattern pre-planning and no graph optimisation
@@ -715,15 +733,24 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
         opts.enable_mem_pattern = False
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
         opts.inter_op_num_threads = 1
+    if graph_optimization == "all":
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    elif graph_optimization not in (None, "disabled"):
+        raise ValueError(f"unknown ONNX Runtime graph optimization {graph_optimization!r}")
     if threads > 0:
         opts.intra_op_num_threads = int(threads)
-    names = ort_provider_names(providers, ort.get_available_providers())
+    available = ort.get_available_providers()
+    names = [n for n in (prepend_providers or []) if n in available]
+    names += [n for n in ort_provider_names(providers, available) if n not in names]
     gpu = [n for n in names if n != "CPUExecutionProvider"]
     wanted = [b for b in providers if model_backend(b) != "cpu" and b != "CPUExecutionProvider"]
     if wanted and gpu:  # profile the first runs to see where the nodes went (`_CpuShareGuard`)
         opts.enable_profiling = True
         opts.profile_file_prefix = str(Path(tempfile.gettempdir()) / f"rushes-ort-{os.getpid()}-{Path(model).stem}")
-    sess = ort.InferenceSession(str(model), sess_options=opts, providers=names)
+    kwargs: dict[str, object] = {"sess_options": opts, "providers": names}
+    if provider_options:
+        kwargs["provider_options"] = [provider_options.get(name, {}) for name in names]
+    sess = ort.InferenceSession(str(model), **kwargs)
     if wanted:
         active = list(sess.get_providers() or [])
         if not active or active[0] not in gpu:
