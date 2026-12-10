@@ -92,7 +92,12 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "ingest": {
-        "main": (S, "Glob (relative to the take folder) for the main video; empty = the largest video file.", {}),
+        "main": (
+            S,
+            "Glob (relative to the take folder) for the main video; empty = the largest video file (B-roll files of "
+            "broll.inserts never count).",
+            {},
+        ),
         "cam": (S, "Glob for a separate camera file (picture-in-picture layouts); empty = none.", {}),
         "audio": (S, "Glob for a separate audio recorder file to use as the master audio; empty = the main file's audio.", {}),
         "audio_track": (I, "Audio stream index in the main file to use as the voice (0 = first).", {"minimum": 0}),
@@ -459,6 +464,49 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "min_gap": (F, "Seconds at least between two link cards (a mention too soon waits for the next one).", {"minimum": 0}),
         "hold": (F, "Seconds a card stays, clamped to its template's hold window.", {"minimum": 0.5, "maximum": 60}),
+    },
+    "broll": {
+        "enabled": (
+            B,
+            "broll: lay the inserts of broll.inserts over the A-roll where their phrases are spoken (the voice goes "
+            "on). Nothing happens without inserts.",
+            {},
+        ),
+        "inserts": (
+            D,
+            'Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. "map" = { file = '
+            '"screen-*", phrases = ["the map"] }. file: glob in the take folder (kept out of ingest.main and '
+            "ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / "
+            "max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; "
+            "overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the "
+            "camoverlay card over it) or screen (B-roll only).",
+            {
+                "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["file", "phrases"],
+                    "properties": {
+                        "file": {"type": S},
+                        "phrases": {"type": L, "items": {"type": S}},
+                        "min_s": {"type": F, "minimum": 0.5},
+                        "max_s": {"type": F, "minimum": 0.5},
+                        "playback": {"type": S, "enum": ["restart", "continue"]},
+                        "overrun": {"type": S, "enum": ["hold", "loop"]},
+                        "layout": {"type": S, "enum": ["screen+cam", "screen"]},
+                    },
+                }
+            },
+        ),
+        "max_per_min": (F, "broll: at most this many spans start in any 60 s (0 = no cap).", {"minimum": 0, "maximum": 30}),
+        "min_gap_s": (F, "broll: seconds at least between the end of one span and the start of the next.", {"minimum": 0}),
+        "lead_s": (F, "broll: a span starts this long before its phrase.", {"minimum": 0, "maximum": 2}),
+        "merge_gap_s": (F, "broll: spans of one insert this close (or overlapping) become one.", {"minimum": 0}),
+        "join_guard_s": (
+            F,
+            "broll: a span never starts within this many seconds of a cut join (it moves to just after it).",
+            {"minimum": 0, "maximum": 2},
+        ),
+        "transition_s": (F, "broll: crossfade in and out of each span (seconds, inside the span).", {"minimum": 0, "maximum": 2}),
     },
     "moves": {
         "style": (

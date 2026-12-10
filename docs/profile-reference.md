@@ -57,7 +57,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `main` | string |  | Glob (relative to the take folder) for the main video; empty = the largest video file. |
+| `main` | string |  | Glob (relative to the take folder) for the main video; empty = the largest video file (B-roll files of broll.inserts never count). |
 | `cam` | string |  | Glob for a separate camera file (picture-in-picture layouts); empty = none. |
 | `audio` | string |  | Glob for a separate audio recorder file to use as the master audio; empty = the main file's audio. |
 | `audio_track` | integer | 0.. | Audio stream index in the main file to use as the voice (0 = first). |
@@ -213,6 +213,19 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `end_card` | object |  | End card over the last graphics.hold seconds: template ("" = none), title, subtitle. |
 | `min_gap` | number | 0.. | Seconds at least between two link cards (a mention too soon waits for the next one). |
 | `hold` | number | 0.5..60 | Seconds a card stays, clamped to its template's hold window. |
+
+## [broll]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | broll: lay the inserts of broll.inserts over the A-roll where their phrases are spoken (the voice goes on). Nothing happens without inserts. |
+| `inserts` | object |  | Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. "map" = { file = "screen-*", phrases = ["the map"] }. file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen (B-roll only). |
+| `max_per_min` | number | 0..30 | broll: at most this many spans start in any 60 s (0 = no cap). |
+| `min_gap_s` | number | 0.. | broll: seconds at least between the end of one span and the start of the next. |
+| `lead_s` | number | 0..2 | broll: a span starts this long before its phrase. |
+| `merge_gap_s` | number | 0.. | broll: spans of one insert this close (or overlapping) become one. |
+| `join_guard_s` | number | 0..2 | broll: a span never starts within this many seconds of a cut join (it moves to just after it). |
+| `transition_s` | number | 0..2 | broll: crossfade in and out of each span (seconds, inside the span). |
 
 ## [moves]
 

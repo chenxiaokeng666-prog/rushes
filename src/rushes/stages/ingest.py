@@ -59,7 +59,51 @@ def _load8k(p: Path, seconds: int = 180) -> np.ndarray:
     return x[::step]
 
 
-@stage("ingest", reads=["ingest"], inputs=_inputs, outputs=["work/ingest.json", "work/voice.wav"], tool="ffmpeg")
+def broll_files(ctx: Ctx, videos: list[Path]) -> dict[str, Path | None]:
+    """Insert name -> its B-roll file (the largest video matching the insert's ``file`` glob), when broll is on."""
+    if not ctx.p("broll.enabled", True):
+        return {}
+    out: dict[str, Path | None] = {}
+    for name, ins in sorted((ctx.p("broll.inserts") or {}).items()):
+        pat = str((ins or {}).get("file") or "")
+        out[name] = pick(videos, pat, set()) if pat else None
+    return out
+
+
+def _key_values(ctx: Ctx, values: dict) -> dict:
+    """broll keys enter ingest's key only when broll places something: off, or no inserts, keeps the old key."""
+    if not values.get("broll.enabled", True) or not values.get("broll.inserts"):
+        return {k: v for k, v in values.items() if not k.startswith("broll.")}
+    return values
+
+
+def broll_info(f: Path) -> dict:
+    """A B-roll file as the broll stage needs it: duration, rate, frames, size, audio (always muted)."""
+    pr = probe(f)
+    vs = video_stream(pr) or {}
+    fps = fps_of(vs) if vs else 0.0
+    dur = float(pr.get("format", {}).get("duration") or 0.0)
+    has_audio = bool(audio_streams(pr))
+    return {
+        "file": str(f),
+        "duration": dur,
+        "fps": fps,
+        "frames": int(vs.get("nb_frames") or 0) or round(dur * fps),
+        "width": vs.get("width"),
+        "height": vs.get("height"),
+        "has_audio": has_audio,
+        "muted": has_audio,  # the A-roll's audio is the master throughout; a B-roll's own sound is never mixed
+    }
+
+
+@stage(
+    "ingest",
+    reads=["ingest", "broll.enabled", "broll.inserts"],
+    inputs=_inputs,
+    outputs=["work/ingest.json", "work/voice.wav"],
+    tool="ffmpeg",
+    key_values=_key_values,
+)
 def ingest(ctx: Ctx) -> None:
     """Find the take's files, probe them, extract the master audio (48 kHz mono) and sync extra files by cross-correlation."""
     files = media_files(ctx.take)
@@ -76,6 +120,14 @@ def ingest(ctx: Ctx) -> None:
             f"no video files in {ctx.take} (looked for {', '.join(sorted(VIDEO_EXT))})",
             fix="put the take's video file in the take folder",
         )
+    brolls = broll_files(ctx, videos)
+    inserts = {f for f in brolls.values() if f is not None}
+    videos = [v for v in videos if v not in inserts]  # a B-roll is never the main or the camera rush
+    if not videos:
+        raise StageFailed(
+            f"every video in {ctx.take} is a B-roll insert ({', '.join(sorted(f.name for f in inserts))})",
+            fix="add the A-roll (the take with the voice) or narrow the broll.inserts file globs",
+        )
     cam_pat, aud_pat, main_pat = ctx.p("ingest.cam"), ctx.p("ingest.audio"), ctx.p("ingest.main")
     cam = pick(videos, cam_pat, set()) if cam_pat else None
     main = pick(videos, main_pat, {cam} if cam else set()) if main_pat else None
@@ -89,7 +141,7 @@ def ingest(ctx: Ctx) -> None:
         main = max(raw or rest, key=lambda f: f.stat().st_size)
     if cam == main:
         cam = None
-    ext_audio = pick(files, aud_pat, {main, cam}) if aud_pat else None
+    ext_audio = pick([f for f in files if f not in inserts], aud_pat, {main, cam}) if aud_pat else None
     pr = probe(main)
     vs = video_stream(pr)
     if vs is None:
@@ -109,6 +161,20 @@ def ingest(ctx: Ctx) -> None:
         "offsets": {},
         "warnings": [],
     }
+    if brolls:
+        info["broll"] = {}
+        for name, f in brolls.items():
+            if f is None:
+                msg = f"broll insert {name!r}: no video matches its file glob; it is left out"
+                info["warnings"].append(msg)
+                log("ingest: WARNING: " + msg)
+                continue
+            info["broll"][name] = broll_info(f)
+            b = info["broll"][name]
+            log(
+                f"ingest: broll {name}={f.name} {b['width']}x{b['height']}@{b['fps']:.2f} {b['duration']:.1f}s"
+                + (" (its audio is muted)" if b["has_audio"] else " (no audio)")
+            )
     # Variable frame rate (phone footage): recorded here; the conform to CFR at the average rate (info["fps"]) happens
     # at the first decode that needs frames (media.cfr_filter), and every piece's frame maths uses that rate.
     vfr, ev = detect_vfr(main, vs)

@@ -167,6 +167,17 @@ face_sharpen = 0.0
 [depth]
 engine = "depth/flat"
 
+[broll]
+enabled = true
+max_per_min = 2.0
+min_gap_s = 15.0
+lead_s = 0.2
+merge_gap_s = 2.0
+join_guard_s = 0.3
+transition_s = 0.4
+
+[broll.inserts]
+
 [moves]
 style = "subtle"
 max_per_min = 0.0
