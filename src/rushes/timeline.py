@@ -108,6 +108,29 @@ def master_offset_s(edl: dict, master: dict | None = None) -> float:
     return round(round(float(edl.get("master_offset_s", edl.get("lead_pad_s") or 0.0)) * fps) / fps, 6)
 
 
+def planned_bumpers(intro: str | None, outro: str | None, fps: float) -> tuple[float, float]:
+    """``(intro_s, outro_s)``: how long the configured ``render.intro`` / ``render.outro`` clips will make the master at
+    ``fps`` (probed length, whole frames), so the exports made before the render are already in master time. A clip that
+    is missing counts 0 here (the render stops with its own error)."""
+    from pathlib import Path
+
+    from .media import duration
+
+    out = []
+    for v in (intro, outro):
+        p = Path(v).expanduser() if v else None
+        out.append(round(round(duration(p) * fps) / fps, 4) if p is not None and p.exists() else 0.0)
+    return out[0], out[1]
+
+
+def master_tail_s(edl: dict, master: dict | None = None) -> float:
+    """Seconds the master carries after the edit (an outro): what was joined, else what the cut planned."""
+    fps = output_fps(edl)
+    if master is not None and "bumper_frames" in master and "intro_frames" in master:
+        return round((int(master["bumper_frames"]) - int(master["intro_frames"])) / fps, 6)
+    return round(float(edl.get("master_tail_s") or 0.0), 6)
+
+
 def master_chapters(edl: dict, master: dict | None = None) -> list[dict]:
     """The EDL's chapters in master time (each ``t`` plus ``master_offset_s``)."""
     off = master_offset_s(edl, master)
@@ -115,8 +138,8 @@ def master_chapters(edl: dict, master: dict | None = None) -> list[dict]:
 
 
 def master_runtime(edl: dict, master: dict | None = None) -> float:
-    """The edit's runtime plus what the master carries in front of it."""
-    return round(float(edl["runtime"]) + master_offset_s(edl, master), 3)
+    """The edit's runtime plus what the master carries in front of it (and after it: an outro)."""
+    return round(float(edl["runtime"]) + master_offset_s(edl, master) + master_tail_s(edl, master), 3)
 
 
 # Older EDLs named the main rush "primary"; pieces now carry the ingest role ("main", "cam").

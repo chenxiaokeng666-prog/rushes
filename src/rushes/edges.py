@@ -148,15 +148,21 @@ def edge_fragments(
     cut in half), so it is never dropped: the cut flags it and ``edges_clean`` fails until ``keep`` says it is whole.
     Never the only sentence."""
     out: dict[str, int | None] = {"start": None, "end": None}
-    if len(sents) < 2 or not len(env):
+    if not sents or not len(env):
         return out
     thr = floor + margin
-    last = words[sents[-1]["w1"]]
-    a, b = _i(last["t1"] - 0.1, len(env), hop), _i(min(last["t1"], duration), len(env), hop) + 1
-    if duration - last["t1"] <= tol and float(np.mean(env[a:b])) > thr:
-        out["end"] = sents[-1]["id"]
-    if float(np.mean(env[: max(2, int(round(0.1 / hop)))])) > thr:
-        out["start"] = sents[0]["id"]
+    if len(sents) >= 2:  # never the only sentence
+        last = words[sents[-1]["w1"]]
+        a, b = _i(last["t1"] - 0.1, len(env), hop), _i(min(last["t1"], duration), len(env), hop) + 1
+        if duration - last["t1"] <= tol and float(np.mean(env[a:b])) > thr:
+            out["end"] = sents[-1]["id"]
+    if bool(np.all(env[:3] > thr)):  # a short voiced onset counts: the first 30 ms, not an average over 100 ms
+        first = words[sents[0]["w0"]]
+        text = str(first.get("w") or first.get("word") or "").lstrip("\"'([")
+        # voice from the first frame, a first word that begins a sentence (capital, number) and sits at the start: it looks
+        # whole, so only a note; a lowercase first word, or one the voice precedes by a beat, may be a word cut in half
+        looks_whole = bool(text) and (text[0].isupper() or text[0].isdigit()) and first["t0"] <= START_WHOLE_T0
+        out["start" if not looks_whole else "start_note"] = sents[0]["id"]
     return out
 
 
@@ -214,7 +220,8 @@ def split_open_tail(
     return sents
 
 
-ABS_SILENT_DB = -60.0  # nobody speaks under this: a black card's digital silence, not a quiet voice or a noisy room
+START_WHOLE_T0 = 0.3  # a capitalised first word this close to t = 0 with voice from frame 0 looks whole
+ABS_SILENT_DB = -80.0  # nobody speaks under this: a black card's digital silence, not a quiet voice or a noisy room
 
 
 def unaligned_sentences(words: list[dict], sents: list[dict]) -> list[dict]:
@@ -222,12 +229,12 @@ def unaligned_sentences(words: list[dict], sents: list[dict]) -> list[dict]:
 
 
 def absolutely_silent(sents: list[dict], ids: set[int], env: np.ndarray, hop: float = HOP) -> set[int]:
-    """The sentences among ``ids`` with no sound at all under them (at most 5 % of their frames over ``ABS_SILENT_DB``):
+    """The sentences among ``ids`` with no sound at all under them (at most 2 % of their frames over ``ABS_SILENT_DB``):
     the only ones a failed validation may drop without losing audio."""
     out = set()
     for s in sents:
         a, b = _i(s["t0"], len(env), hop), _i(s["t1"], len(env), hop) + 1
-        if s["id"] in ids and len(env) and b > a and float(np.mean(env[a:b] > ABS_SILENT_DB)) <= 0.05:
+        if s["id"] in ids and len(env) and b > a and float(np.mean(env[a:b] > ABS_SILENT_DB)) <= 0.02:
             out.add(s["id"])
     return out
 
@@ -236,7 +243,7 @@ def silent_sentences(
     words: list[dict], sents: list[dict], env: np.ndarray, floor: float, hop: float = HOP, max_voiced: float = 0.2
 ) -> tuple[list[int], list[int]]:
     """``(drop, review)``: sentences whose words are all unaligned (the aligner found no letters there) and whose span is
-    silent. ``drop`` = silent in absolute terms (at most 5 % of the frames over ``ABS_SILENT_DB``: a recogniser's
+    silent. ``drop`` = silent in absolute terms (at most 2 % of the frames over ``ABS_SILENT_DB``: a recogniser's
     hallucination over a black card), safe to remove. ``review`` = only quiet next to the floor (the voice envelope over
     floor + 6 dB for at most ``max_voiced`` of the span): could be quiet real speech the aligner failed on (an accent, a
     noisy room), so it is a warning for the reviewer, never a drop."""
@@ -249,7 +256,7 @@ def silent_sentences(
         a, b = _i(s["t0"], len(env), hop), _i(s["t1"], len(env), hop) + 1
         if b <= a:
             continue
-        if float(np.mean(env[a:b] > ABS_SILENT_DB)) <= 0.05:
+        if float(np.mean(env[a:b] > ABS_SILENT_DB)) <= 0.02:
             drop.append(s["id"])
         elif float(np.mean(env[a:b] > thr)) <= max_voiced:
             review.append(s["id"])
@@ -360,6 +367,9 @@ def fit_edges(
     p0["src0"] = max(lo, min(p0["src0"], onset - lead_in))
     wl = kw[-1]
     ve = voice_end(env, wl["t1"], floor, hi=duration, hop=hop)
+    nx = next((w for w in words[wl["i"] + 1 :] if sent_of.get(w["i"]) not in kept), None)
+    if nx is not None and nx["t0"] - wl["t1"] < 0.15 and nx["t0"] < ve:
+        ve = max(wl["t1"], nx["t0"] - 0.02)  # speech the cut removes runs straight on: the last word's voice ends where it began
     # cut speech after the last word starts where the voice does (its word time can run late): walk back to it, but
     # never into the voice that ends the last word
     nxt_cut = [onset_back(env, a, floor, lo=ve, hop=hop) for a, _b in forbidden if a >= wl["t1"] - 1e-6]
@@ -425,6 +435,8 @@ def edges_gate(
     black_ok: bool | None = None,
     lead_pad_s: float = 0.0,
     hold_ok: bool | None = None,
+    tail_pad_s: float = 0.0,
+    tail_hold_ok: bool | None = None,
     hop: float = HOP,
 ) -> tuple[bool, dict]:
     """The qa gate ``edges_clean`` on the finished edit; ``env`` is the source voice's envelope, ``bus_env`` the finished
@@ -433,7 +445,9 @@ def edges_gate(
     word is a sentence end at least ``MIN_SOURCE_END`` before the source end, the level drops under floor + 6 dB within the
     tail, the master runs at least ``min_tail_s`` past the word, the last 0.1 s of the voice are quiet. A fragment the user
     kept (``edits.json`` ``keep``; ``edges.override``) is reported, not failed. ``lead_pad_s``: the render holds the first
-    picture, silent, that long in front of the edit: it counts to the lead and covers the voice bus's head."""
+    picture, silent, that long in front of the edit: it counts to the lead and covers the voice bus's head.
+    ``tail_pad_s``: the same at the end, after the last word (the speech runs straight on in the source, so the tail
+    beat is a held last picture over silence; ``master_s`` already includes it)."""
     e = edl.get("edges") or {}
     pieces = edl["pieces"]
     floor = floor_db(env)
@@ -471,10 +485,14 @@ def edges_gate(
         "source_end_ok": float(edl.get("source_duration", 0.0)) - t1 >= MIN_SOURCE_END - 1e-6 or override,
         "sentence_ok": bool(e.get("sentence_end", True)) or override,
         "complete_ok": float(e.get("unaccounted_s", 0.0)) < 0.3 or override,
-        "quiet_ok": bool(len(env) == 0 or np.any(env[a:b] <= thr)) or override,
+        "quiet_ok": bool(len(env) == 0 or np.any(env[a:b] <= thr)) or override or tail_pad_s >= BUS_TAIL_S,
     }
+    if tail_hold_ok is not None:
+        end["hold_ok"] = tail_hold_ok
     if bus_env is not None and len(bus_env):
         bthr = bus_threshold(bus_env)
-        end["bus_ok"] = bool(np.max(bus_env[-max(1, int(round(BUS_TAIL_S / hop))) :]) <= bthr) or override
+        end["bus_ok"] = (
+            bool(np.max(bus_env[-max(1, int(round(BUS_TAIL_S / hop))) :]) <= bthr) or override or tail_pad_s >= BUS_TAIL_S
+        )
     end["ok"] = all(v for k, v in end.items() if k.endswith("_ok"))
     return bool(start["ok"] and end["ok"]), {"start": start, "end": end, "override": override}

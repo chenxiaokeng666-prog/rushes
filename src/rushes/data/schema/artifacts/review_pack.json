@@ -35,6 +35,7 @@
       "type": "number",
       "minimum": 0
     },
+    "master_offset_s": {"type": "number", "minimum": 0, "description": "seconds the master carries in front of the edit (held lead-in picture, intro clip); every time in the pack is edit time, a player adds this"},
     "source_duration": {
       "type": "number",
       "minimum": 0

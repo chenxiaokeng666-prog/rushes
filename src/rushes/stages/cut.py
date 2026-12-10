@@ -21,7 +21,7 @@ from .. import trims as trimlib
 from ..artifacts import read_artifact, write_artifact
 from ..lint import chapters as lint_chapters
 from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
-from ..timeline import frame_pieces, from_dicts, master_offset_s, to_output
+from ..timeline import frame_pieces, from_dicts, master_offset_s, planned_bumpers, to_output
 from ..util import jload, log, run, stderr_of, which
 
 CUT_FLAGS = {"retake", "filler", "editor", "fragment", "false_start", "tangent", "aside_to_editor", "scan"}
@@ -528,8 +528,12 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         float(ctx.p("cut.key_pause", E["max_pause"])),
         float(ctx.p("cut.key_post", E["post_roll"])),
     )
+    if frag.get("start_note") is not None:
+        warn_edges.append(
+            f"the voice sounds from the first frame of the recording: sentence {frag['start_note']} looks whole (it starts with a capital and sits at the start), kept as is"
+        )
     for side, sid in frag.items():
-        if sid is None:
+        if sid is None or side == "start_note":
             continue
         txt = next(x["text"] for x in sents if x["id"] == sid)
         if side == "start":  # indeterminate: never dropped; edges_clean fails until keep says the first word is whole
@@ -650,9 +654,23 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         edl["lead_s"], edl["tail_s"] = edge_info["lead_s"], edge_info["tail_s"]
         short_lead, short_tail = edge_info["lead_s"] < lead_in - 0.05, edge_info["tail_s"] < tail_beat - 0.05
         pad = round((lead_in - edge_info["lead_s"]) * out_fps) / out_fps if short_lead and ctx.p("cut.lead_pad", True) else 0.0
+        intro_s, outro_s = planned_bumpers(ctx.p("render.intro"), ctx.p("render.outro"), out_fps)
+        pad = 0.0 if intro_s else pad  # the render joins the user's intro instead of holding a picture
         edl["lead_pad_s"] = round(pad, 4)  # the render holds the first picture this long in front of the edit
+        edl["master_offset_s"] = round(intro_s or pad, 4)  # everything the master carries in front of the edit
         edl["fade_in_s"] = fade if fade and short_lead and not pad else 0.0  # else the picture fades up from black
-        edl["fade_out_s"] = fade if fade and short_tail else 0.0
+        tail_pad = (
+            round((tail_beat - edge_info["tail_s"]) * out_fps) / out_fps
+            if edge_info["tail_s"] < float(ctx.p("qa.min_tail_s", 0.3)) and ctx.p("cut.lead_pad", True)
+            else 0.0
+        )
+        edl["tail_pad_s"] = round(tail_pad, 4)  # the render holds the last picture this long after the edit, silent
+        edl["fade_out_s"] = fade if fade and short_tail and not tail_pad else 0.0  # a tail pad is silent and still
+        edl["master_tail_s"] = round(outro_s + tail_pad, 4)  # everything the master carries after the edit
+    else:
+        intro_s, outro_s = planned_bumpers(ctx.p("render.intro"), ctx.p("render.outro"), out_fps)
+        if intro_s or outro_s:
+            edl["master_offset_s"], edl["master_tail_s"] = intro_s, outro_s
     if removed:
         edl["trimmed_words"] = sorted(removed)  # word-level trims (work/trims.json): captions leave these words out
     write_artifact(ctx.w("edl.json"), "edl", edl)
@@ -692,7 +710,16 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
 
 @stage(
     "cut",
-    reads=["cut", "plan.chapter_min_gap", "plan.min_chapters", "render.export_timeline", "render.fps", "transcribe.language"],
+    reads=[
+        "cut",
+        "plan.chapter_min_gap",
+        "plan.min_chapters",
+        "render.export_timeline",
+        "render.fps",
+        "render.intro",
+        "render.outro",
+        "transcribe.language",
+    ],
     inputs=[
         "work/ingest.json",
         "work/words.json",

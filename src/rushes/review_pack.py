@@ -41,7 +41,7 @@ from typing import Callable
 from .artifacts import read_artifact, write_artifact
 from .contract import RushesError
 from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, _ord_key, assign_ids, canon, decision_key, digest, ms, rev_of  # noqa: F401
-from .timeline import _EPS, Piece, from_dicts, output_fps
+from .timeline import _EPS, Piece, from_dicts, master_offset_s, output_fps
 from .util import jload
 
 KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll")
@@ -163,8 +163,10 @@ def pack(
     trims: list[dict] | None = None,
     moves: list[dict] | None = None,
     broll: list[dict] | None = None,
+    master: dict | None = None,
 ) -> dict:
-    """The review pack of one edit (pure: no file access).
+    """The review pack of one edit (pure: no file access). ``master``: ``master.json`` (what the render joined in front of
+    the edit; every time in the pack is edit time, ``master_offset_s`` is what a player adds).
 
     ``cues``: caption cues in output time (``captions.json`` ``cues``, with source words ``w0``/``w1``, or
     ``caption_cues``); ``placement``: the placed boxes, one per cue; ``graphics``: ``graphics.json`` cues;
@@ -484,6 +486,7 @@ def pack(
         "id_scheme": ID_SCHEME,
         "out_fps": fps,
         "runtime": _r(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)),
+        **({"master_offset_s": off} if (off := master_offset_s(edl, master)) else {}),
         "source_duration": _r(edl.get("source_duration") or 0.0),
         "counts": {k: len(v) for k, v in out.items()},
         **{k: [_order(e) for e in v] for k, v in out.items()},
@@ -692,6 +695,7 @@ def build(
         trims=(trims or {}).get("items") if trims else None,
         moves=(mvs or {}).get("moves") or None,
         broll=(brs or {}).get("spans") or None,
+        master=jload(run / "out" / "master.json") if (run / "out" / "master.json").exists() else None,
     )
     sj = run / "out" / "shorts.json"
     if sj.exists():  # derived from a passed master: listed when the shorts stage ran

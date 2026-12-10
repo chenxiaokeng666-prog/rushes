@@ -395,7 +395,8 @@ def edges_gates(r: QARun) -> None:
     bus_p = ctx.w("voice_bus.wav")
     bus = trimlib.envelope_file(bus_p, edgelib.HOP) if bus_p.exists() else None
     pad = float(edl.get("lead_pad_s") or 0.0)  # the render's own held first picture is not a bumper
-    bumpers = int(r.master_json.get("bumper_frames") or 0) - round(pad * r.fps)
+    tpad = float(edl.get("tail_pad_s") or 0.0)  # the held last picture is not a bumper either
+    bumpers = int(r.master_json.get("bumper_frames") or 0) - round(pad * r.fps) - round(tpad * r.fps)
     black_ok = None
     if bumpers <= 0:  # an intro joined in front is not the edit's own start
         e = stderr_of(
@@ -418,18 +419,23 @@ def edges_gates(r: QARun) -> None:
     hold_ok = None
     if pad > 0:  # what the render really joined in front, not what the cut planned
         hold_ok = int(r.master_json.get("intro_frames") or 0) == round(pad * r.fps)
+    tail_hold_ok = None
+    if tpad > 0:
+        tail_hold_ok = int(r.master_json.get("tail_pad_frames") or 0) == round(tpad * r.fps)
     ow = r.words_out
     runtime = float(edl.get("runtime") or r.duration)
     ok, info = edgelib.edges_gate(
         edl,
         trimlib.envelope_file(voice, edgelib.HOP),
         min_tail_s=float(r.Q.get("min_tail_s", 0.3)),
-        master_s=runtime,
+        master_s=runtime + tpad,
         last_word_out_s=float(ow[-1][1]) if ow else runtime,
         bus_env=None if bumpers > 0 else bus,
         black_ok=black_ok,
         lead_pad_s=pad,
         hold_ok=hold_ok,
+        tail_pad_s=tpad,
+        tail_hold_ok=tail_hold_ok,
     )
     r.info["edges"] = info
     r.gates["edges_clean"] = ok
@@ -947,7 +953,7 @@ EDGE_WORDS = {
     "bus_ok": "the voice is already sounding at the very first or last instant",
     "black_ok": "the first frames are black",
     "open_ok": "the voice is already sounding at the first frame of the recording, so its first word may be cut (keep the sentence in edits.json to say it is whole)",
-    "hold_ok": "the held lead-in picture is not what the cut planned",
+    "hold_ok": "the held lead-in or closing picture is not what the cut planned",
     "complete_ok": "voice follows the edit that the transcript does not account for (it may end mid-sentence)",
     "tail_ok": "it ends less than qa.min_tail_s after the last word",
     "source_end_ok": "the last word runs into the end of the recording",

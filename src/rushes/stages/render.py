@@ -102,6 +102,11 @@ def lead_pad_frames(edl: dict, fps: float) -> int:
     return max(0, round(float(edl.get("lead_pad_s") or 0.0) * fps))
 
 
+def tail_pad_frames(edl: dict, fps: float) -> int:
+    """Frames of the held last picture the render puts after the edit (``edl.json`` ``tail_pad_s``)."""
+    return max(0, round(float(edl.get("tail_pad_s") or 0.0) * fps))
+
+
 def _bumpers(ctx: Ctx) -> list[tuple[str, Path]]:
     out = []
     for role in ("intro", "outro"):
@@ -213,6 +218,15 @@ def window_path(
         intro_frames = pad_n
         parts.insert(0, (hold, pad_n))
         audio_segments.insert(0, (None, pad_n))
+    tail_n = tail_pad_frames(edl, fps)
+    if tail_n and windows:  # the speech runs straight on in the source: hold the last picture, silent, after the last word
+        one, hold = rd / "tail_pad_one.mkv", rd / "tail_pad.mkv"
+        wl = windows[-1]
+        compose_window(replace(wl, out0=wl.out1 - 1 / fps, f0=wl.f1 - 1), sources, None, enc, one)
+        hold_frame(one, hold, tail_n, fps, enc, sources.col)
+        bumper_frames += tail_n
+        parts.append((hold, tail_n))
+        audio_segments.append((None, tail_n))
     for role, clip in _bumpers(ctx):  # intro/outro: lossless parts at the head/tail, audio joined as PCM
         n = conform_bumper(clip, sources, enc, rd / f"{role}.mkv")
         bumper_frames += n
@@ -266,6 +280,7 @@ def window_path(
         "frames": frames,
         "bumper_frames": bumper_frames,
         "intro_frames": intro_frames,
+        "tail_pad_frames": tail_n,
     }
 
 
@@ -331,6 +346,7 @@ def render(ctx: Ctx) -> None:
         and not redact_mod.load(ctx)
         and not _bumpers(ctx)
         and not lead_pad_frames(edl, output_fps(edl, ing))
+        and not tail_pad_frames(edl, output_fps(edl, ing))
         and in_source_order(edl["pieces"])
     )
     rd = ctx.w(RENDER_DIR)

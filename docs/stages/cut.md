@@ -179,3 +179,10 @@ Registry ids: `auto-editor`, `opentimelineio`, `ffmpeg`, `pyannote-audio` (roadm
 rushes deps check auto-editor opentimelineio
 rushes deps bump auto-editor
 ```
+
+### Held last picture and master time (PACE review round)
+
+- When speech the cut removes runs straight on after the last kept word (no silence to give `cut.tail`), the render holds the last picture over silence for the missing part of the tail beat (`edl.json` `tail_pad_s`, frames in `master.json` `tail_pad_frames`); `cut.lead_pad = false` turns this and the lead hold off.
+- Voice at the recording's first frame: a capitalised first word that starts at the very start only produces a note; a lowercase first word (or one the voice precedes by more than 0.3 s) is flagged open and `edges_clean` fails until `edits.json` `keep` says it is whole.
+- `no_voice` drops need digital silence (at most 2 % of the span over -80 dBFS and no aligned word); quiet speech is only reviewed.
+- `edl.json` `master_offset_s` / `master_tail_s` are what the master carries before and after the edit (the held picture or `render.intro`; the tail pad plus `render.outro`). SRT/VTT, chapters, CMX/OTIO, runtime and the review pack's `master_offset_s` add them.

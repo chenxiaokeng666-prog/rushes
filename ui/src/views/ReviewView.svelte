@@ -38,6 +38,8 @@
   const curD = $derived(cur >= 0 ? list[cur] : null);
   const duration = $derived(pack?.runtime ?? s.duration);
   const fps = $derived(pack?.out_fps ?? 30);
+  // The player shows the master, which can start with a held lead-in picture or an intro: every time here is edit time.
+  const off = $derived(pack?.master_offset_s ?? 0);
   const src = $derived(source === 'draft' && draftOk ? app.client.media(s.take, s.profile, 'draft', { n: draftN || undefined }) : app.client.media(s.take, s.profile, 'master'));
   const boxes = $derived(
     pack
@@ -95,7 +97,7 @@
   }
   function seek(x: number) {
     t = Math.min(Math.max(0, x), duration || 0);
-    if (video && Math.abs(video.currentTime - t) > 0.01) video.currentTime = t;
+    if (video && Math.abs(video.currentTime - (t + off)) > 0.01) video.currentTime = t + off;
   }
   function jump(d: number) {
     const vis = list.map((x, i) => ({ x, i })).filter(({ x }) => !kinds || kinds.has(x.kind));
@@ -107,12 +109,12 @@
   let lastSet = 0;
   $effect(() => {
     const x = t;
-    if (video && !playing && Math.abs(video.currentTime - x) > 0.05 && performance.now() - lastSet > 30) video.currentTime = x;
+    if (video && !playing && Math.abs(video.currentTime - (x + off)) > 0.05 && performance.now() - lastSet > 30) video.currentTime = x + off;
   });
   function ontime() {
     if (!video) return;
     lastSet = performance.now();
-    t = video.currentTime;
+    t = Math.max(0, video.currentTime - off);
   }
   function onvote(d: Decision, a: 'approve' | 'reject') {
     if (!d.votable) return app.toast('info', 'A word trim is shown for context; feedback cannot approve or reject it.');
@@ -245,7 +247,7 @@
           </div>
           <div class="ctrl">
             <button class="btn icon play" onclick={toggle} aria-label={playing ? 'Pause' : 'Play'} disabled={source === 'ba'}><Icon name={playing ? 'pause' : 'play'} /></button>
-            <span class="tc mono num">{fmtTime(t, true)} <span>/ {fmtTime(duration, true)}</span></span>
+            <span class="tc mono num">{fmtTime(t + off, true)} <span>/ {fmtTime(duration + off, true)}</span></span>
             <button class="btn sm ghost" class:on={editBoxes} aria-pressed={editBoxes} onclick={() => (editBoxes = !editBoxes)} disabled={!boxes.length || source === 'ba'}>Edit boxes</button>
             <button class="btn sm ghost" class:on={editCuts} aria-pressed={editCuts} onclick={() => (editCuts = !editCuts)}>Edit cuts</button>
             <div class="sp"></div>

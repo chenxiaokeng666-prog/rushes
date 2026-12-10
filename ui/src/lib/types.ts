@@ -313,6 +313,8 @@ export interface ReviewPack {
   id_scheme: string;
   out_fps: number;
   runtime: number;
+  /** Seconds the master carries in front of the edit (held lead-in picture, intro clip); pack times are edit time. */
+  master_offset_s?: number;
   source_duration: number;
   counts: Record<string, number>;
   cuts: CutEntry[];

@@ -139,7 +139,7 @@ def test_the_only_sentence_is_never_dropped():
     w = words_of([("one", 0.0, 0.3), ("two", 0.4, 6.0)])
     s = sentences_from_words(w)
     e = env_of(6.0, [(0.0, 6.0)])
-    assert edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e)) == {"start": None, "end": None}
+    assert edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e))["end"] is None  # never the only sentence
 
 
 def test_open_tail_splits_at_the_last_long_pause():
@@ -395,7 +395,7 @@ def test_gate_checks_the_voice_bus_edges():
 # ------------------------------------------------------------------ the cut stage end to end (synthetic)
 
 
-def _cut_ctx(tmp_path, spec, voiced, duration, edits=None, scenes=None, aligned=True):
+def _cut_ctx(tmp_path, spec, voiced, duration, edits=None, scenes=None, aligned=True, silent=()):
     import json
 
     import soundfile as sf
@@ -422,6 +422,8 @@ def _cut_ctx(tmp_path, spec, voiced, duration, edits=None, scenes=None, aligned=
     for a, b in voiced:
         m = (t >= a) & (t < b)
         x[m] += 0.3 * np.sin(2 * np.pi * 140 * t[m])
+    for a, b in silent:  # digital silence: a black card's sound
+        x[(t >= a) & (t < b)] = 0.0
     sf.write(ctx.w("voice.wav"), x.astype(np.float32), rate)
     return ctx
 
@@ -540,7 +542,7 @@ def _silent_dup_ctx(tmp_path):
     import json
 
     spec = [*TAKE[:3], ("So", 4.0, 4.2), ("why", 4.3, 4.5), ("2023", 4.6, 4.7), ("special?", 4.75, 4.9), *TAKE[3:8]]
-    ctx = _cut_ctx(tmp_path, spec, [(2.0, 3.6), (5.0, 7.0)], 12.0)
+    ctx = _cut_ctx(tmp_path, spec, [(2.0, 3.6), (5.0, 7.0)], 12.0, silent=[(3.8, 4.95)])
     words = json.loads(ctx.w("words.json").read_text())["words"]
     for w in words[3:7]:
         w["aligned"] = False  # the recogniser made it up over a silent card
@@ -651,7 +653,7 @@ def test_a_removed_filler_right_before_the_first_word_does_not_push_the_start_in
     assert pieces[0]["src0"] <= 1.4
 
 
-# ------------------------------------------------------------------ review round (Codex findings 1-5)
+# ------------------------------------------------------------------ review round (findings 1-5)
 
 
 def test_voice_at_the_first_frame_is_open_whatever_the_recogniser_says():
@@ -665,7 +667,7 @@ def test_voice_at_the_first_frame_is_open_whatever_the_recogniser_says():
 def test_an_open_start_fails_the_gate_until_keep_says_it_is_whole(tmp_path):
     from rushes.stages.cut import build_edl
 
-    spec = [("Hello", 0.0, 0.3), ("there.", 0.35, 0.7), *TAKE[3:8]]
+    spec = [("and", 0.0, 0.3), ("there.", 0.35, 0.7), *TAKE[3:8]]  # a lowercase first word may be cut in half
     ctx = _cut_ctx(tmp_path, spec, [(0.0, 0.75), (5.0, 7.0)], 12.0)
     edl = build_edl(ctx)
     assert 0 in edl["kept_sentences"]  # never dropped: a clean "Hello there." looks the same as a cut-off word
@@ -853,7 +855,7 @@ def test_draft_and_full_agree_on_master_time_cues_chapters_and_runtime(fps, pad,
         assert master_chapters(edl, None) == edl["chapters"] and master_runtime(edl) == pytest.approx(runtime, abs=1e-3)
 
 
-# ------------------------------------------------------------------ the edit ends on a complete sentence (coordinator rule)
+# ------------------------------------------------------------------ the edit ends on a complete sentence
 
 # the NASA head excerpt's last four sentences (words.json timings): the source stops mid-sentence
 NASA_END = [
@@ -937,3 +939,82 @@ def test_cut_ends_on_the_last_complete_sentence_and_records_a_review(tmp_path):
     (tmp_path / "b").mkdir()
     ctx2 = _cut_ctx(tmp_path / "b", spec, [(2.0, 3.6), (5.0, 6.9)], 12.0, edits={"keep": [1]})
     assert 1 in build_edl(ctx2)["kept_sentences"]
+
+
+# ------------------------------------------------------------------ second review round
+
+
+def test_start_open_on_a_one_sentence_take_and_on_a_short_onset():
+    w = words_of([("rest", 0.6, 1.2), ("of.", 1.25, 1.6)])
+    s = sentences_from_words(w)
+    assert len(s) == 1
+    e = env_of(4.0, [(0.0, 1.7)])
+    assert edges.edge_fragments(w, s, e, 4.0, edges.floor_db(e))["start"] == 0
+    # a voiced onset of 40 ms at frame 0 inside 100 ms of quiet: the average would miss it
+    e2 = env_of(6.0, [(0.0, 0.04), (3.0, 3.8)])
+    w2 = words_of([("rest", 0.6, 0.9), ("of.", 0.95, 1.2), ("New", 3.0, 3.3), ("one.", 3.4, 3.8)])
+    assert edges.edge_fragments(w2, sentences_from_words(w2), e2, 6.0, edges.floor_db(e2))["start"] == 0
+
+
+def test_a_capitalised_first_word_at_the_start_is_a_note_not_an_open_start():
+    w = words_of([("Hello", 0.05, 0.4), ("there.", 0.45, 0.9), ("New", 3.0, 3.3), ("one.", 3.4, 3.8)])
+    s = sentences_from_words(w)
+    e = env_of(6.0, [(0.0, 0.95), (3.0, 3.85)])
+    out = edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e))
+    assert out["start"] is None and out["start_note"] == 0
+
+
+def test_quiet_speech_unaligned_is_never_dropped_as_silence():
+    s = [{"id": 0, "t0": 1.0, "t1": 2.0}]
+    e = np.full(300, -70.0)  # a very quiet voice or a quiet room: -70 dBFS is not absolute silence
+    assert edges.absolutely_silent(s, {0}, e) == set()
+    assert edges.absolutely_silent(s, {0}, np.full(300, -150.0)) == {0}
+
+
+def test_runon_speech_after_the_last_word_gets_a_tail_pad(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    # sentence 0 ends and the next (cut) sentence starts 40 ms later: no silence to give a tail
+    spec = [
+        ("Hello", 2.0, 2.4),
+        ("there", 2.5, 2.9),
+        ("everyone.", 3.0, 3.6),
+        ("We're", 3.64, 3.9),
+        ("seeing", 4.0, 4.4),
+        ("those", 4.5, 4.9),
+    ]
+    ctx = _cut_ctx(tmp_path, spec, [(2.0, 4.9)], 10.0)
+    edl = build_edl(ctx)
+    assert edl["kept_sentences"] == [0]
+    assert edl["pieces"][-1]["src1"] <= 3.75 and edl["tail_s"] < 0.3
+    assert edl["tail_pad_s"] >= 0.3 and edl["master_tail_s"] == pytest.approx(edl["tail_pad_s"]) and edl["fade_out_s"] == 0.0
+
+
+def test_a_configured_intro_and_outro_are_planned_into_the_master_time(tmp_path, monkeypatch):
+    from rushes import timeline
+
+    monkeypatch.setattr("rushes.media.duration", lambda p: 2.0)
+    (tmp_path / "i.mp4").write_bytes(b"x")
+    assert timeline.planned_bumpers(str(tmp_path / "i.mp4"), None, 30.0) == (2.0, 0.0)
+    assert timeline.planned_bumpers(str(tmp_path / "nope.mp4"), str(tmp_path / "i.mp4"), 30.0) == (0.0, 2.0)
+    edl = {"out_fps": 30.0, "runtime": 10.0, "master_offset_s": 2.0, "master_tail_s": 1.5}
+    assert timeline.master_offset_s(edl) == 2.0 and timeline.master_runtime(edl) == 13.5
+    done = {"intro_frames": 60, "bumper_frames": 105}
+    assert timeline.master_runtime(edl, done) == pytest.approx(10.0 + 2.0 + 1.5)
+
+
+def test_review_pack_and_before_after_carry_the_master_offset(tmp_path):
+    import json
+
+    from rushes import review_pack
+    from rushes.serve.media import _master_offset
+
+    pieces = [{"src0": 0.0, "src1": 2.0, "out0": 0.0, "out1": 2.0, "f0": 0, "f1": 60, "sids": [0], "rush": "main"}]
+    edl = {"fps": 30.0, "out_fps": 30.0, "pieces": pieces, "runtime": 2.0, "chapters": [], "lead_pad_s": 0.5}
+    assert review_pack.pack(edl)["master_offset_s"] == 0.5
+    assert "master_offset_s" not in review_pack.pack({**edl, "lead_pad_s": 0.0})
+    assert review_pack.pack(edl, master={"intro_frames": 30})["master_offset_s"] == 1.0
+    (tmp_path / "out").mkdir()
+    assert _master_offset(tmp_path, edl) == 0.5
+    (tmp_path / "out" / "master.json").write_text(json.dumps({"intro_frames": 45}))
+    assert _master_offset(tmp_path, edl) == 1.5
