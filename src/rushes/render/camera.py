@@ -60,6 +60,12 @@ def rect(s: float, cx: float, cy: float) -> tuple[float, float, float, float]:
     return min(1.0 - w, max(0.0, cx - w / 2)), min(1.0 - w, max(0.0, cy - w / 2)), w, w
 
 
+def _width_share(s0: float, s1: float, s: float, e: float) -> float:
+    """How much of the crop-width change ``1/s0 -> 1/s1`` is done at scale ``s`` (``e`` when the scale holds)."""
+    d = 1.0 / s0 - 1.0 / s1
+    return e if abs(d) < 1e-12 else (1.0 / s0 - 1.0 / s) / d
+
+
 @dataclass(frozen=True)
 class Seg:
     """Output frames ``[f0, f1)``: scale ``s0 -> s1`` and centre ``c0 -> c1`` along ``ease``. The last frame reaches the
@@ -78,12 +84,13 @@ class Seg:
         return max(1, self.f1 - 1 - self.f0)
 
     def at(self, f: int) -> tuple[float, float, float]:
+        """Scale and centre of frame ``f``. The centre follows the share of the crop-width change done (``v``), not
+        the ease itself: every in-between rectangle is then a mix of the start and end ones, so whatever both show
+        (the face) stays in frame all the way, even at the picture's edge."""
         e = ease(self.ease, (f - self.f0) / self.span)
-        return (
-            self.s0 + (self.s1 - self.s0) * e,
-            self.c0[0] + (self.c1[0] - self.c0[0]) * e,
-            self.c0[1] + (self.c1[1] - self.c0[1]) * e,
-        )
+        s = self.s0 + (self.s1 - self.s0) * e
+        v = _width_share(self.s0, self.s1, s, e)
+        return s, self.c0[0] + (self.c1[0] - self.c0[0]) * v, self.c0[1] + (self.c1[1] - self.c0[1]) * v
 
 
 def sample(segs: list[Seg], n: int) -> tuple[list[float], list[float], list[float]]:
@@ -98,6 +105,33 @@ def sample(segs: list[Seg], n: int) -> tuple[list[float], list[float], list[floa
     return sc, cx, cy
 
 
+def transform_at(segs: list[Seg], f: int) -> tuple[float, float, float]:
+    """Scale and crop centre (the clamped rectangle's centre) of output frame ``f``, as ``sample`` has it: the last
+    segment covering ``f`` wins; ``(1, 0.5, 0.5)`` outside every segment."""
+    out = (1.0, 0.5, 0.5)
+    for g in segs:
+        if g.f0 <= f < g.f1:
+            s, x, y = g.at(f)
+            rx, ry, w, h = rect(s, x, y)
+            out = (s, rx + w / 2, ry + h / 2)
+    return out
+
+
+def zoom_box(box, s: float, cx: float, cy: float) -> list[float]:  # noqa: ANN001
+    """A box ``[x, y, w, h]`` (normalised to the source picture) where it lands in the moved picture (scale ``s``,
+    crop centre ``(cx, cy)``); it may reach outside 0..1 when the move crops it."""
+    x0, y0, _, _ = rect(s, cx, cy)
+    x, y, w, h = (float(v) for v in box[:4])
+    return [(x - x0) * s, (y - y0) * s, w * s, h * s]
+
+
+def unzoom_region(region, s: float, cx: float, cy: float) -> tuple[float, float, float, float]:  # noqa: ANN001
+    """The inverse of ``zoom_box``: a region of the moved picture -> the source area it shows."""
+    x0, y0, _, _ = rect(s, cx, cy)
+    x, y, w, h = (float(v) for v in region[:4])
+    return x0 + x / s, y0 + y / s, w / s, h / s
+
+
 def _num(v: float) -> str:
     return f"{float(v):.9g}"
 
@@ -110,9 +144,11 @@ def _param_expr(segs: list[Seg], at: int, which: str) -> str:
         u = f"clip((in-1+{at - g.f0})/{g.span},0,1)"
         e = _ease_expr(g.ease, u)
         s = f"({_num(g.s0)}+{_num(g.s1 - g.s0)}*{e})"
+        d = 1.0 / g.s0 - 1.0 / g.s1
+        v = e if abs(d) < 1e-12 else f"(({_num(1.0 / g.s0)}-1/{s})/{_num(d)})"  # Seg.at: the crop-width share
         axis = "x" if which[0] == "x" else "y"
         c0, c1 = (g.c0[0], g.c1[0]) if axis == "x" else (g.c0[1], g.c1[1])
-        c = f"({_num(c0)}+{_num(c1 - c0)}*{e})"
+        c = f"({_num(c0)}+{_num(c1 - c0)}*{v})"
         size = "W" if axis == "x" else "H"
         lo = f"clip({c}-0.5/{s},0,1-1/{s})"
         far = which in ("x1", "x3") if axis == "x" else which in ("y2", "y3")

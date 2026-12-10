@@ -11,7 +11,8 @@ Three kinds, all on the output frame grid, rendered by ``rushes.render.camera``:
   piece's last frame (it resets at the cut). Its end scale stays ``MIN_STEP`` below the next tight scale, so the cut
   after it still changes framing.
 - **ken-burns**: the same slow push, centred, on screen pieces (a face track that shows no face), capped where
-  on-screen text would go soft (``text_cap``).
+  on-screen text would go soft (``text_cap``, from OCR line heights); without that evidence only lossless moves
+  (scale up to the headroom), so an equal-size screen gets none.
 
 The subject is the piece's median face box (analyze track, main rush, Take time); the crop puts the eye line on the
 upper third of the crop, clamped inside the picture. Without a face engine nothing is placed (no subject is known).
@@ -34,7 +35,6 @@ MIN_STEP = 0.04  # the smallest scale change that reads as a new framing at a ju
 PUNCH_GAP = 0.02  # two punch-in scales differ by at least this
 EYE_LINE = 0.4  # eyes sit this far down the face box
 THIRD = 1 / 3  # where the eye line lands in the crop
-SCREEN_CAP = 1.04  # Ken Burns cap on a screen without OCR line heights (conservative)
 JITTER_RATIO = 0.5  # largest second difference / largest first difference of a smooth path
 WINDOW_S = 60.0
 CUT_FLAGS = {"retake", "filler", "false_start", "fragment"}
@@ -250,6 +250,20 @@ def plan(
         elif exempt is not None:
             scale[k] = 1.0
         out.cuts.append({"f": int(pieces[k]["f0"]), "out": _round(pieces[k]["out0"]), "exempt": exempt})
+        if exempt is not None:  # agent mind: a jump cut left uncovered is a decision too (no move, no id)
+            out.considered.append(
+                {
+                    "subject": f"jump cut at {float(pieces[k]['out0']):.2f} s",
+                    "candidates": [{"scale": 1.0, "score": 1.0}, {"scale": round(lo_p, 4), "score": 0.0}],
+                    "criteria": ["chapter start", "a face on both sides", "headroom for a punch-in"],
+                    "scores": [1.0, 0.0],
+                    "chosen": None,
+                    "reason": f"jump cut left uncovered: {exempt}",
+                    "rejected": [{"kind": "punch-in"}],
+                    "confidence": 1.0,
+                    "decision_id": None,
+                }
+            )
 
     # moves: punch-ins hold their scale over the piece
     moves: list[dict] = []
@@ -303,7 +317,9 @@ def plan(
             )
             cands.append(_move("push-in", k, p, f0, f1, 1.0, s1, c0, c1, "ease-in-out", why, score, head))
         else:
-            lim = min(S.kb, float(text_cap) if text_cap else SCREEN_CAP, capped(S.kb))
+            # no OCR line heights known: lossless only (a 4K or 1440p screen still moves; an equal-size one does not)
+            legible = float(text_cap) if text_cap else max(1.0, head)
+            lim = min(S.kb, legible, capped(S.kb))
             if lim < 1.01:
                 out.considered.append(_skip(p, "ken-burns", f"text would go soft (cap {lim:.3f})"))
                 continue

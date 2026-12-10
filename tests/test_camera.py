@@ -89,3 +89,29 @@ def test_move_filter_matches_reference_path(tmp_path):
         yy, xx = np.mgrid[0:H, 0:W]
         gx, gy = (f * xx).sum() / tot, (f * yy).sum() / tot  # perspective maps pixel index to pixel index
         assert abs(gx - ex) < 0.5 and abs(gy - ey) < 0.5, (k, gx, ex, gy, ey)
+
+
+box_st = st.tuples(st.floats(0, 0.8), st.floats(0, 0.8), st.floats(0.01, 0.2), st.floats(0.01, 0.2))
+
+
+@given(b=box_st, s=scale, c=st.tuples(unit, unit))
+def test_zoom_box_and_unzoom_region_are_inverse(b, s, c):
+    from rushes.render.camera import unzoom_region, zoom_box
+
+    cx, cy = clamp_centre(c, s)
+    z = zoom_box(list(b), s, cx, cy)
+    assert z[2] == pytest.approx(b[2] * s) and z[3] == pytest.approx(b[3] * s)
+    assert list(unzoom_region(tuple(z), s, cx, cy)) == pytest.approx(list(b), abs=1e-9)
+
+
+def test_transform_at_follows_the_segment_and_is_identity_outside():
+    from rushes.render.camera import transform_at
+
+    g = Seg(10, 20, 1.0, 1.2, (0.5, 0.5), (0.5, 0.4), "linear")
+    assert transform_at([g], 5) == (1.0, 0.5, 0.5)
+    assert transform_at([g], 20) == (1.0, 0.5, 0.5)
+    s, _, _ = transform_at([g], 19)
+    assert s == pytest.approx(1.2)
+    sc, cx, cy = sample([g], 30)
+    for f in range(30):
+        assert transform_at([g], f) == pytest.approx((sc[f], cx[f], cy[f]))

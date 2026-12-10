@@ -232,3 +232,82 @@ def test_off_plans_nothing():
     pieces = make_pieces([12.0, 3.0])
     plan = run(pieces, style="off")
     assert plan.moves == [] and plan.cuts == []
+
+
+def test_screen_without_ocr_evidence_gets_no_ken_burns_at_headroom_1():
+    pieces = make_pieces([10.0, 10.0])
+    fz = [{"t": i / 2, "box": None} for i in range(60)]
+    plan = M.plan(pieces, words_for(pieces), fz, FPS, cfg(headroom=1.0), chapters=[])
+    assert not [m for m in plan.moves if m["kind"] == "ken-burns"]
+    assert any(c["reason"].startswith("no ken-burns") for c in plan.considered)
+
+
+def test_screen_without_ocr_evidence_moves_losslessly_with_headroom():
+    pieces = make_pieces([10.0, 10.0])
+    fz = [{"t": i / 2, "box": None} for i in range(60)]
+    plan = M.plan(pieces, words_for(pieces), fz, FPS, cfg(headroom=1.333), chapters=[])  # 1440p into 1080p
+    kb = [m for m in plan.moves if m["kind"] == "ken-burns"]
+    assert kb and all(m["upscale"] <= 1.0 + 1e-9 and m["scale1"] <= M.STYLES["subtle"].kb + 1e-9 for m in kb)
+
+
+def test_exempt_jump_cuts_are_recorded_as_decisions():
+    pieces = make_pieces([3.0] * 4)
+    plan = run(pieces, chapters=[{"t": pieces[2]["out0"], "title": "two"}])
+    ex = [c for c in plan.considered if "jump cut" in c["subject"] and c["chosen"] is None]
+    assert len(ex) == sum(c["exempt"] is not None for c in plan.cuts) == 1
+    assert "chapter start" in ex[0]["reason"] and ex[0]["decision_id"] is None
+
+
+edge = st.floats(0.0, 1.0, allow_nan=False)
+
+
+@st.composite
+def edits(draw):
+    d = draw(st.lists(st.floats(0.6, 16.0, allow_nan=False), min_size=1, max_size=18))
+    has_face = draw(st.lists(st.booleans(), min_size=len(d), max_size=len(d)))
+    w, h = draw(st.floats(0.05, 0.25)), draw(st.floats(0.08, 0.35))
+    x, y = draw(edge) * (1 - w), draw(edge) * (1 - h)  # anywhere, edges included
+    return d, has_face, [x, y, w, h]
+
+
+def mixed_track(pieces, has_face, box):
+    out = []
+    for p, f in zip(pieces, has_face):
+        t = p["src0"]
+        while t < p["src1"]:
+            out.append({"t": round(t, 4), "box": list(box) if f else None, "frontal": True})
+            t += 0.5
+    return out
+
+
+@given(e=edits(), style=styles, head=st.floats(0.5, 2.5), per_min=st.integers(0, 10), max_up=st.sampled_from([0, 1.0, 1.05, 1.2]),
+       text_cap=st.sampled_from([None, 1.0, 1.02, 1.1]))  # fmt: skip
+@settings(max_examples=80, deadline=None)
+def test_properties_mixed_face_and_screen_with_overrides(e, style, head, per_min, max_up, text_cap):
+    from rushes.render.camera import transform_at, zoom_box
+
+    d, has_face, box = e
+    pieces = make_pieces(d)
+    c = cfg(style=style, headroom=head, max_per_min=per_min, max_upscale=max_up, text_cap=text_cap)
+    plan = M.plan(pieces, words_for(pieces), mixed_track(pieces, has_face, box), FPS, c, chapters=[])
+    S = M.STYLES[style]
+    allowed = max_up or S.max_upscale
+    cap_n = per_min or S.max_per_min
+    segs = M.segments(plan.moves)
+    for m in plan.moves:
+        p = pieces[m["piece"]]
+        assert p["f0"] <= m["f0"] < m["f1"] <= p["f1"]  # every move inside its piece
+        assert m["scale1"] <= max(1.0, head * allowed) + 1e-9 and m["upscale"] <= max(1.0 / head, allowed) + 1e-9
+        if m["kind"] == "ken-burns":
+            assert not has_face[m["piece"]] and m["scale1"] <= S.kb + 1e-9
+            assert m["scale1"] <= (text_cap if text_cap else max(1.0, head)) + 1e-9  # no OCR evidence: lossless only
+        else:
+            assert has_face[m["piece"]]
+            for f in range(m["f0"], m["f1"], 7):  # the face stays inside the crop, edges included
+                zx, zy, zw, zh = zoom_box(box, *transform_at(segs, f))
+                assert zx >= -1e-5 and zy >= -1e-5 and zx + zw <= 1 + 1e-5 and zy + zh <= 1 + 1e-5, (f, m)  # 6-decimal centres
+    starts = sorted(m["out0"] for m in plan.moves if m["kind"] != "punch-in")
+    for a in starts:
+        assert sum(a <= b < a + 60 for b in starts) <= cap_n
+    gates, _ = M.gates(plan.doc())
+    assert all(gates.values()), gates
