@@ -1,7 +1,7 @@
 """package: title, description, tags, chapters and upload metadata, derived from the passed master.
 
-Rules first (ADR 0002): the deterministic title is ``package.title``, else the take folder name when it reads like a
-title a person chose, else the plan topic or the best transcript phrase (``rushes.phrases``), else "Untitled video";
+Rules first (ADR 0002): the deterministic title is ``package.title``, else the plan topic or the best transcript
+phrase (``rushes.phrases``), else the take folder name only when it reads like a title, else "Untitled video";
 never a label such as "take_03" or "Project test". With ``package.llm`` the model tier (a local server first, then a
 configured hosted provider) proposes title variants, a description lead, tags and thumbnail text; every string is
 validated (phrase, length, lint) and bad ones are dropped. Code scores the titles, writes the chapters (the model never
@@ -53,19 +53,21 @@ def score_title(t: str, keywords: list[str], max_len: int) -> tuple[float, list[
 
 
 def fallback_title(ctx: Ctx, topic: str, sentences: list[str] | None = None, topic_tier: str = "rules") -> tuple[str, str, str]:
-    """(title, tier, why) without a model: ``package.title``; the folder name when it reads like a title; the plan
-    topic when it is a phrase; the best transcript phrase; else the neutral title."""
+    """(title, tier, why) without a model: ``package.title``; the plan topic when it is a phrase; the best transcript
+    phrase; only then the folder name when it reads like a title; else the neutral title."""
     fixed = ctx.p("package.title") or ""
     if fixed:
         return fixed.replace("{topic}", topic).replace("{take}", ctx.take.name).strip(), "profile", "package.title"
-    named = human_title(ctx.take.name)
-    if named:
-        return named, "folder", "the take folder name reads like a title"
     if topic and not proposal_problems(topic, "topic"):
         tier = topic_tier if topic_tier in ("local", "hosted") else "rules"
         return sentence_case(topic), tier, f"the plan topic phrase ({tier})"
     title, why = rules_title(sentences or [])
-    return title, ("neutral" if title == NEUTRAL_TITLE else "rules"), why
+    if title != NEUTRAL_TITLE:
+        return title, "rules", why
+    named = human_title(ctx.take.name)  # only when the content gave nothing (finding 49: never "Nasa gavin")
+    if named:
+        return named, "folder", "no content phrase; the take folder name reads like a title"
+    return title, "neutral", why
 
 
 def rules_thumb_text(sentences: list[str], max_words: int, title: str = "") -> list[str]:
@@ -148,12 +150,13 @@ def package(ctx: Ctx) -> None:
         )
         tier = ans.record()
         if ans.data is not None:
+            log(f"package: title variants, lead, tags and thumbnail text from {ans.where()}")
             dropped = [t for t in ans.data["titles"] if not good_title(t)]
             copy = {**ans.data, "titles": [" ".join(t.split()) for t in ans.data["titles"] if good_title(t)]}
             if dropped:
                 copy["dropped_titles"] = dropped
         else:
-            log(f"package: deterministic copy ({ans.why})")
+            log(f"package: rules title and copy; the model tier gave nothing usable: {ans.why}")
     det, det_tier, det_why = fallback_title(ctx, plan.get("topic", ""), sents, plan.get("topic_source", "rules"))
     cands = [] if P["title"] else [{"title": t, "tier": tier["tier"], "source": tier["why"]} for t in copy.get("titles", [])]
     if not cands or det_tier != "neutral":

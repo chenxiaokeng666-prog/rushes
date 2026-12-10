@@ -294,10 +294,17 @@ class TierAnswer:
     data: Any  # the validated proposal, or None (callers keep their rules result)
     tier: str | None  # "local" / "hosted", or None
     why: str
-    attempts: list[dict] = field(default_factory=list)  # {tier, why, ok, error}
+    attempts: list[dict] = field(default_factory=list)  # {tier, why, ok, error, url, model}
+    url: str | None = None  # the server that answered (None: hosted SDK or no answer)
+    model: str | None = None  # the model name sent
 
     def record(self) -> dict:
-        return {"tier": self.tier or "rules", "why": self.why, "attempts": self.attempts}
+        return {"tier": self.tier or "rules", "why": self.why, "attempts": self.attempts, "url": self.url, "model": self.model}
+
+    def where(self) -> str:
+        """Human text: "the local tier at <url> (model <m>)"."""
+        at = f" at {self.url}" if self.url else ""
+        return f"the {self.tier} tier{at} (model {self.model or 'default'})"
 
 
 def ask_tiers(
@@ -324,14 +331,16 @@ def ask_tiers(
                 continue
             if model and not t.provider.cfg.get("model"):
                 t.provider.cfg = {**t.provider.cfg, "model": model}
+        model = t.provider.cfg.get("model") or None
         try:
             data = ask_json(t.provider, system, user, schema, check)
         except LLMError as e:
             msg = str(e)[:300]
-            attempts.append({"tier": t.name, "why": t.why, "ok": False, "error": msg})
+            attempts.append({"tier": t.name, "why": t.why, "ok": False, "error": msg, "url": t.url, "model": model})
             log(f"{label}: {t.name} tier proposal rejected ({msg})")
             continue
-        attempts.append({"tier": t.name, "why": t.why, "ok": True})
-        return TierAnswer(data, t.name, f"{t.name} tier proposal passed validation ({t.why})", attempts)
+        attempts.append({"tier": t.name, "why": t.why, "ok": True, "url": t.url, "model": model})
+        why = f"{t.name} tier proposal passed validation ({t.why})"
+        return TierAnswer(data, t.name, why, attempts, url=t.url, model=model)
     fails = "; ".join(f"{a['tier']}: {a['error']}" for a in attempts)
     return TierAnswer(None, None, f"no valid model proposal ({fails})" + (f"; {note}" if note else ""), attempts)

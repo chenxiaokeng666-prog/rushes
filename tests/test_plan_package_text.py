@@ -154,16 +154,17 @@ def test_plan_key_follows_the_local_endpoint(tmp_path, fake):
     [
         ("Project test", "Use temperature anomalies", "rules"),
         ("take_03", "", "rules"),
-        ("How Weather Stations Agree", "Use temperature anomalies", "folder"),
+        ("Nasa gavin", "Use temperature anomalies", "rules"),  # finding 49: content wins over a folder name
+        ("How Weather Stations Agree", "", "folder"),  # only when the transcript has no phrase
         ("untitled", "", "neutral"),
     ],
 )
 def test_fallback_title_never_a_label(tmp_path, folder, topic, want_tier):
     ctx = _ctx(tmp_path, name=folder)
-    sents = SENTS if want_tier != "neutral" else ["Um.", "It is what it is."]
+    sents = SENTS if want_tier == "rules" else ["Um.", "It is what it is."]
     title, tier, why = fallback_title(ctx, topic, sents)
     assert tier == want_tier, why
-    assert "test" not in title.lower() and "take" not in title.lower()
+    assert "test" not in title.lower() and "take" not in title.lower() and "gavin" not in title.lower()
     if tier == "neutral":
         assert title == NEUTRAL_TITLE
 
@@ -231,3 +232,113 @@ def test_rules_thumb_text_complements_the_title():
     tt = rules_thumb_text(SENTS, 4, "Why NASA tracks temperature anomalies")
     assert all(not {w.lower() for w in tokens(t)} & {"temperature", "anomalies"} and len(tokens(t)) <= 4 for t in tt)
     assert rules_thumb_text(SENTS, 0, "") == []
+
+
+# ------------------------------------------------------------------------- topic-shift chapters (finding 49)
+TOPICS = [
+    ("ocean buoys measure sea surface temperature and the buoys drift with ocean currents.", 9),
+    ("satellites orbit the planet and satellite sensors scan the atmosphere every day.", 22),
+    ("glaciers retreat in the mountains and glacier ice melts into mountain rivers.", 13),
+]
+
+
+def _topic_sents(pause_between=2.5, dur=9.0):
+    """Three topics of unequal length (81 s, 198 s, 117 s of speech), a pause before each new topic."""
+    sents, t, i = [], 0.0, 0
+    for k, (text, n) in enumerate(TOPICS):
+        if k:
+            t += pause_between
+        for _ in range(n):
+            sents.append({"id": i, "t0": t, "t1": t + dur, "text": text[0].upper() + text[1:]})
+            t += dur + 0.3
+            i += 1
+    return sents
+
+
+def test_chapters_start_at_topic_shifts_not_every_n_seconds():
+    from rushes.stages.plan import rule_chapters
+
+    sents = _topic_sents()
+    chs = rule_chapters(sents, set(), 120.0, min_gap=10.0)
+    assert [c["id"] for c in chs] == [0, 9, 31], chs  # the first sentence of each topic
+    assert "Buoy" not in chs[1]["title"] and any(w in chs[1]["title"].lower() for w in ("satellite", "orbit", "sensor"))
+    assert any(w in chs[2]["title"].lower() for w in ("glacier", "ice", "mountain"))
+
+
+def test_chapter_rules_hold_for_any_spacing():
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from rushes.stages.plan import rule_chapters
+
+    @settings(max_examples=60, deadline=None)
+    @given(st.floats(30, 400), st.floats(5, 40), st.floats(0, 4))
+    def prop(every, min_gap, pause):
+        sents = _topic_sents(pause_between=pause)
+        chs = rule_chapters(sents, set(), every, min_gap=min_gap)
+        assert chs[0]["id"] == 0 and chs[0]["title"] == "Intro"
+        starts = {s["id"]: s["t0"] for s in sents}
+        ts = [starts[c["id"]] for c in chs]
+        assert ts == sorted(ts) and len(set(ts)) == len(ts)
+        assert all(b - a >= min_gap for a, b in zip(ts, ts[1:]))
+        if len(chs) > 1:
+            assert sents[-1]["t1"] - ts[-1] >= min_gap  # the last chapter is long enough too
+
+    prop()
+
+
+# --------------------------------------------------------------- profile [llm] reaches plan and package (finding 49)
+def _profile_with_llm(tmp_path, url):
+    d = tmp_path / "profiles"
+    d.mkdir(exist_ok=True)
+    (d / "mine.toml").write_text(
+        f'extends = "talking-head"\n[llm]\nprovider = "openai-compatible"\nbase_url = "{url}"\n[plan]\nchapter_every = 40.0\n'
+    )
+    return load("mine", extra=[str(d)], hardware="cpu")
+
+
+def test_profile_llm_reaches_the_planner_and_package(tmp_path, sample_run, monkeypatch):
+    """The rc1 finding: a profile [llm] with a local base_url was ignored. Detection stays off here: the profile names it."""
+    from rushes.stages import package as pkg_mod
+    from rushes.stages import plan as plan_mod
+
+    lines = []
+    monkeypatch.setattr(plan_mod, "log", lambda *a: lines.append(" ".join(map(str, a))))
+    monkeypatch.setattr(pkg_mod, "log", lambda *a: lines.append(" ".join(map(str, a))))
+    f = FakeLLM(
+        [
+            json.dumps({"topic": "How stations track temperature anomalies", "chapters": [
+                {"id": 0, "title": "Intro"}, {"id": 2, "title": "Why stations disagree"}]}),
+            json.dumps({"titles": ["How weather stations agree on global warming"], "lead": "A short sample take here.",
+                        "tags": ["climate"]}),
+        ],
+        model="profile-model",
+    )  # fmt: skip
+    try:
+        prof = _profile_with_llm(tmp_path, f.url)
+        assert prof.get("plan.llm") is True and prof.get("package.llm") is True  # inherited defaults
+        ctx = Ctx(take=tmp_path / "take", outdir=tmp_path / "take" / "_rushes" / "t", profile=prof)
+        (tmp_path / "take").mkdir()
+        _sentences(ctx)
+        plan(ctx)
+        p = read_artifact(ctx.w("plan.json"), "plan")
+        assert p["text_tier"]["tier"] == "local" and p["source"] == "llm"
+        assert any(f.url in x and "profile-model" in x for x in lines if x.startswith("plan:")), lines
+        pctx = Ctx(take=tmp_path / "take", outdir=sample_run.out, profile=prof)
+        package(pctx)
+        cp = read_artifact(pctx.w("copy.json"), "copy")
+        assert cp["text_tier"]["tier"] == "local" and cp["title_source"]["tier"] == "local"
+        assert any(f.url in x and "profile-model" in x for x in lines if x.startswith("package:")), lines
+    finally:
+        f.close()
+
+
+def test_fallback_to_rules_says_why(tmp_path, monkeypatch):
+    from rushes.stages import plan as plan_mod
+
+    lines = []
+    monkeypatch.setattr(plan_mod, "log", lambda *a: lines.append(" ".join(map(str, a))))
+    ctx = _ctx(tmp_path, **{"llm.provider": "openai-compatible", "llm.base_url": closed_port_url()})
+    _sentences(ctx)
+    plan(ctx)
+    assert any("rules" in x and "endpoint down" in x for x in lines), lines
