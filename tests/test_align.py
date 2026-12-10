@@ -109,11 +109,13 @@ def test_whisper_cpp_gets_the_prompt(ctx_factory, monkeypatch, tmp_path):
 
     def fake_run(cmd, **kw):
         seen["cmd"] = [str(c) for c in cmd]
-        ctx.w("whisper.json").write_text(json.dumps({"transcription": []}))
+        ctx.w("whisper.json").write_text(json.dumps({"result": {"language": "en"}, "transcription": []}))
 
     monkeypatch.setattr(tr, "run", fake_run)
-    tr.whisper_cpp(ctx, tmp_path / "v.wav", "So, uh, we")
+    language = {}
+    tr.whisper_cpp(ctx, tmp_path / "v.wav", "So, uh, we", language_out=language)
     assert seen["cmd"][-2:] == ["--prompt", "So, uh, we"]
+    assert language == {"language": "en"}
     tr.whisper_cpp(ctx, tmp_path / "v.wav", None)
     assert "--prompt" not in seen["cmd"]
 
@@ -486,6 +488,25 @@ def test_transcribe_keeps_unheard_candidates_in_the_cut_stream(ctx_factory, monk
     assert [w[2] for w in shown] == ["And", "it", "turns", "out."]
     rec = read_artifact(ctx.w("transcribe.json"), "transcribe")
     assert [u["w"] for u in rec["unheard"]] == ["But", "it"] and rec["words"] == 6
+
+
+def test_transcribe_records_detected_language_for_auto(ctx_factory, monkeypatch):
+    from rushes.artifacts import read_artifact
+    from rushes.stages import transcribe as tr
+
+    ctx = ctx_factory(**{"transcribe.engine": "faster-whisper", "transcribe.language": "auto"})
+    ctx.w("voice.wav").write_bytes(b"")
+    monkeypatch.setattr(tr, "run", lambda *a, **k: None)
+    monkeypatch.setattr(tr, "align_mode", lambda *a, **k: ("none", "off"))
+
+    def fake_asr(*_args, language_out, **_kwargs):
+        language_out["language"] = "ja"
+        return [{"w": "行く。", "t0": 0.0, "t1": 0.2}]
+
+    monkeypatch.setattr(tr, "faster_whisper", fake_asr)
+    tr.transcribe(ctx)
+
+    assert read_artifact(ctx.w("transcribe.json"), "transcribe")["language"] == "ja"
 
 
 @pytest.mark.parametrize("spoken", ["a", "Riya", "twenty", "R2D2"])

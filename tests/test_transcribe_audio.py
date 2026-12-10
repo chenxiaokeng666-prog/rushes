@@ -37,15 +37,17 @@ def test_faster_whisper_is_given_float32_mono_samples(tmp_path, monkeypatch):
         def transcribe(self, audio, **kw):
             seen["audio"] = audio
             w = types.SimpleNamespace(word=" hello", start=np.float64(0.1), end=np.float64(0.4))  # array input gives numpy times
-            return iter([types.SimpleNamespace(words=[w])]), None
+            return iter([types.SimpleNamespace(words=[w])]), types.SimpleNamespace(language="en")
 
     monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=WhisperModel))
     monkeypatch.setattr(transcribe, "asr_device", lambda accel, caps: ("cpu", "int8"))
-    words = transcribe.faster_whisper(_Ctx(), wav)
+    language = {}
+    words = transcribe.faster_whisper(_Ctx(), wav, language_out=language)
     audio = seen["audio"]
     assert isinstance(audio, np.ndarray) and audio.dtype == np.float32 and audio.ndim == 1
     assert len(audio) == sr and abs(float(np.abs(audio).max()) - 0.25) < 1e-3
     assert words == [{"w": "hello", "t0": 0.1, "t1": 0.4}]
+    assert language == {"language": "en"}
     assert all(type(w[k]) is float for w in words for k in ("t0", "t1"))
 
 
