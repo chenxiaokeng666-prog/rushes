@@ -103,3 +103,31 @@ def test_the_key_holds_the_asr_engine_only_when_faster_whisper_runs(ctx_factory,
     assert engine_in_use(ctx, st)
     side = ctx_factory(**{"transcribe.engine": "sidecar"})
     assert not engine_in_use(side, st)
+
+
+@pytest.mark.parametrize(("busy", "local_claim"), [("fallback", True), ("wait", True), ("fail", False)])
+def test_a_remote_stage_claims_its_local_fallback_memory(busy, local_claim, worker, fake_whisper, ctx_factory, monkeypatch):
+    """Review (#10): with remote_busy = fallback (or wait, which falls back after remote_wait_max) the stage may run
+    here after all, so its remote placement claims the memory its local backend would; with fail it never runs here."""
+    from rushes.hardware import max_memory_gb, workers_for
+
+    monkeypatch.setenv("RUSHES_REMOTE_URL", worker)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"hardware.accel": "cuda", "transcribe.engine": "faster-whisper", "hardware.remote_busy": busy})
+    pl = placement(ctx, load_stages()["transcribe"])
+    assert pl.lane.startswith("remote:")
+    mem = ASR.engines()["asr/faster-whisper"].manifest.mem_gb
+    budget = max_memory_gb(ctx.p("hardware.max_memory_gb", 0))
+    import os
+
+    # the fake probe says this machine has CUDA too: the fallback would be local CUDA, claiming the model's memory
+    assert pl.mem_gb == pytest.approx(mem if local_claim else 0.25)
+    # a machine whose only local backend is the CPU: the fallback's pool, sized to the budget as it would run
+    import types
+
+    eng = ASR.engines()["asr/faster-whisper"]
+    stub = types.SimpleNamespace(engine=eng, manifest=eng.manifest, backend="remote:cuda", backends=("remote:cuda", "cpu"))
+    monkeypatch.setattr(type(ctx.engines), "select", lambda self, fam, **k: stub)
+    pl = placement(ctx, load_stages()["transcribe"])
+    cpu_claim = min(budget, mem * workers_for(mem, budget, os.cpu_count() or 1))
+    assert pl.lane.startswith("remote:") and pl.mem_gb == pytest.approx(cpu_claim if local_claim else 0.25)

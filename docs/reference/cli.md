@@ -74,5 +74,5 @@ With `--events -` stdout holds the events, then the envelope as the last line, o
 | `frame` | a live frame: `path` (work/live/<stage>.jpg), `kind` (frame / matte / overlay), `t_out`, `piece` |
 | `device` | where the stage's engine runs: `backend` (cpu, gpu:<backend>, remote:<machine>), `engine` |
 | `notice` | the stage goes on degraded: `kind` (warning / notice), `message`, `fix` (one command), `models` |
-| `waiting` | a stage cannot start yet: `waits_on` (missing inputs, `slot:<lane>` or `memory`), `lane` |
+| `waiting` | a stage cannot start yet: `waits_on` (missing inputs, `slot:<lane>`, `memory` or `placement`), `lane` |
 | `run_end` | `ok`, `failed` (the stage, or null), `secs`; a run that could not start (`locked`): `kind`, `message`, `fix` |

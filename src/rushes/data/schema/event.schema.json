@@ -263,7 +263,7 @@
         "type": "string",
         "minLength": 1
       },
-      "description": "waiting: what the stage waits for: missing inputs (work/words.json), or slot:<lane> / memory when its inputs exist but the lane or the memory budget is full."
+      "description": "waiting: what the stage waits for: missing inputs (work/words.json), or slot:<lane> / memory when its inputs exist but the lane or the memory budget is full, or placement while a slow placement (a remote probe) runs."
     }
   },
   "additionalProperties": false,

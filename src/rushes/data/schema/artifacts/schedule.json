@@ -17,7 +17,7 @@
         "properties": {
           "state": {"enum": ["pending", "waiting", "running", "done", "failed", "cancelled"]},
           "lane": {"type": ["string", "null"], "description": "cpu, gpu:<backend> or remote:<machine>; null before it is placed"},
-          "waits_on": {"type": "array", "items": {"type": "string"}, "description": "while waiting: missing inputs, slot:<lane> or memory"},
+          "waits_on": {"type": "array", "items": {"type": "string"}, "description": "while waiting: missing inputs, slot:<lane>, memory or placement"},
           "start": {"type": ["number", "null"]},
           "end": {"type": ["number", "null"]}
         }

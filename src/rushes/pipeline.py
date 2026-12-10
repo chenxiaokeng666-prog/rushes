@@ -833,15 +833,22 @@ def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
             bound = ctx.engines.select(st.engine, probe=True)
         except RushesError:
             return Placement("cpu", st.mem_gb)
+        mem = float(bound.manifest.mem_gb)
+
+        def here(b: str) -> float:  # what the engine claims on this machine on backend b
+            return min(budget, mem * workers_for(mem, budget, os.cpu_count() or 1)) if b == "cpu" else mem
+
         b = bound.backend
         if b.startswith("remote:"):
             from .engines.ports import device_label  # noqa: PLC0415
+            from .engines.remote import policy_from  # noqa: PLC0415
 
-            return Placement(device_label(bound.engine, b), 0.25)
-        mem = float(bound.manifest.mem_gb)
-        if b == "cpu":
-            return Placement("cpu", min(budget, mem * workers_for(mem, budget, os.cpu_count() or 1)))
-        return Placement(f"gpu:{b}", mem)
+            # a busy or unreachable worker falls back to the local backends unless remote_busy = fail: the stage may
+            # run here after all, so it claims what its local fallback would (the per-stage memory rule holds)
+            local = [x for x in bound.backends if not x.startswith("remote:")]
+            claim = here(local[0]) if local and policy_from(ctx.p).mode != "fail" else 0.25
+            return Placement(device_label(bound.engine, b), claim)
+        return Placement("cpu", here(b)) if b == "cpu" else Placement(f"gpu:{b}", here(b))
     if st.name in ("render", "shorts"):
         from .hardware import delivery_encoder  # noqa: PLC0415
 
@@ -955,6 +962,11 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
         return ok
     except BaseException as e:  # the open stages get their error events; the exception goes on to the CLI
         if mode == "dag":
+            # the stage and placement threads never see the interruption (it reaches the main thread only), so their
+            # plugin engines' clean-up never runs: take every live plugin's process group down here
+            from .engines.subprocess_adapter import kill_live  # noqa: PLC0415
+
+            kill_live()
             running = list(ex.running())
             ctx.failed = ctx.failed or ex.failed or (running[0] if running else None)
             for n in running:  # never leave "running" behind (the threads may still be ending)

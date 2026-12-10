@@ -48,7 +48,7 @@ run_end  (ok, failed)
 In a `dag` run (the default, ADR 0020) stages overlap: their events interleave, each stage's events still lie between
 its `start` and its terminal event, and a stage starts only after every stage `run_start.deps` lists for it has ended.
 A stage that cannot start yet may say so with `waiting` (`waits_on`: the missing inputs such as `work/words.json`, or
-`slot:<lane>` / `memory`). A failure cancels only the stages that depend on it: they never start. In a `serial` run
+`slot:<lane>` / `memory` / `placement`). A failure cancels only the stages that depend on it: they never start. In a `serial` run
 (`rushes run --serial`) every `start` has exactly one terminal event, `done` or `error`, before the next stage starts. `progress`, `preview`,
 `gate`, `frame` and `device` appear only between a stage's `start` and its terminal event. `seq` counts from 0 with no gaps, and every
 event of a run carries the same `run` id. A stage that fails ends with `error`, and the run stops there: `run_end` has
@@ -63,7 +63,7 @@ Every event has `schema`, `type`, `seq`, `t` (Unix seconds), `run` and `stage` (
 | Type | Fields |
 |---|---|
 | `run_start` | `stages` (this run's stages, in order), `take`, `outdir`, `profile`, `mode` (`serial` or `dag`), `deps` (stage -> the stages it waits for) |
-| `waiting` | before a stage starts: `waits_on` (missing inputs, or `slot:<lane>` / `memory`), `lane` once placed |
+| `waiting` | before a stage starts: `waits_on` (missing inputs, or `slot:<lane>` / `memory` / `placement`), `lane` once placed |
 | `start` | `layer` (source, words, safety, picture, gate, derived), `index` of `of`, `lane` (`cpu`, `gpu:<backend>`, `remote:<machine>`) |
 | `progress` | each when known: `fraction` (0-1), `piece` of `pieces` (0-based: the piece just finished), `frames` (done so far), `fps`, `eta_s`, `message` |
 | `preview` | `path` (relative to the run folder), `kind` (`image` / `video`), `piece` |

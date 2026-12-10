@@ -250,3 +250,25 @@ def test_cli_serial_flag_reaches_the_runner(tmp_path, monkeypatch):
     for extra in (["--serial"], []):
         main(["run", str(take), "--hardware", "cpu", "--out", str(tmp_path / "out"), "--json", *extra])
     assert seen == ["serial", "dag"]
+
+
+def test_a_slow_placement_never_stalls_the_other_stages():
+    """Review: placing a stage may probe a remote worker for minutes (RUSHES_REMOTE_PROBE_TIMEOUT); it happens outside
+    the executor's lock, so an independent stage is admitted, runs and finishes meanwhile."""
+    b_done = threading.Event()
+
+    def place(n):
+        if n == "a":
+            assert b_done.wait(5), "b never ran while a was being placed"
+        return Placement("cpu", 0.1)
+
+    def run_one(n, pl):
+        if n == "b":
+            b_done.set()
+        return True
+
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("r", Executor(["a", "b"], {}, place, run_one, slots=lambda _: 2).run()))
+    t.start()
+    t.join(10)
+    assert not t.is_alive() and out["r"].ok

@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 import re
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
@@ -138,6 +139,9 @@ def lane_kind(lane: str) -> str:
     return lane.split(":", 1)[0]
 
 
+PLACEMENT_SAY_S = 1.0  # a placement slower than this (a remote probe) shows as waiting on "placement"
+
+
 class Executor:
     """Run a stage graph. ``run_one(name, placement) -> bool`` runs a stage (in a worker thread; in the calling thread
     when ``serial``) and says whether it succeeded; an exception counts as a failure and is re-raised by ``run`` once
@@ -180,6 +184,7 @@ class Executor:
         self._errors: list[BaseException] = []
         self._said: dict[str, tuple] = {}
         self._placed: dict[str, Placement] = {}
+        self._placing: dict[str, float] = {}  # placements computing in their own thread (a probe may take minutes)
         self.failed: str | None = None
 
     # -------------------------------------------------------------------------------------------- helpers
@@ -221,6 +226,26 @@ class Executor:
         if name not in self._placed:
             self._placed[name] = self.place(name)
         return self._placed[name]
+
+    def _place_async(self, name: str) -> None:
+        """Compute ``name``'s placement outside the lock (called with it held): placing may probe a remote worker."""
+        self._placing[name] = time.monotonic()
+
+        def go() -> None:
+            try:
+                pl = self.place(name)
+            except BaseException as e:  # noqa: BLE001 - handed to the calling thread
+                with self._cv:
+                    self._errors.append(e)
+                    self._placing.pop(name, None)
+                    self._cv.notify_all()
+                return
+            with self._cv:
+                self._placed[name] = pl
+                self._placing.pop(name, None)
+                self._cv.notify_all()
+
+        threading.Thread(target=go, name=f"place-{name}", daemon=True).start()
 
     # -------------------------------------------------------------------------------------------- run
     def run(self) -> Outcome:
@@ -272,7 +297,13 @@ class Executor:
                     if waiting_for:
                         self._say(n, "waiting", None, list(self.missing(n, waiting_for)))
                         continue
-                    pl = self._placement(n)
+                    if n not in self._placed:
+                        if n not in self._placing:
+                            self._place_async(n)
+                        elif time.monotonic() - self._placing[n] > PLACEMENT_SAY_S:  # a slow probe: say so
+                            self._say(n, "waiting", None, ["placement"])
+                        continue
+                    pl = self._placed[n]
                     why = self._admit(pl)
                     if why is not None:
                         self._say(n, "waiting", pl, [why])
@@ -284,7 +315,7 @@ class Executor:
                     started = True
                 if started:
                     continue
-                if not self._running:  # nothing runs and nothing can start: only a bug in the graph gets here
+                if not self._running and not self._placing:  # nothing runs or is placed, nothing can start: a bug
                     raise RuntimeError(f"scheduler stalled with {pending} pending")
                 self._cv.wait(self.poll_s)
         if self._errors:
