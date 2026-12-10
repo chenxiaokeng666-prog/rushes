@@ -165,10 +165,11 @@ def _fsync_dir(d: Path) -> None:
 
 
 @contextmanager
-def atomic_write(path: Path) -> Iterator[Path]:
+def atomic_write(path: Path, mode: int | None = None) -> Iterator[Path]:
     """Yield a temp path next to ``path``; rename it into place only if the block finishes.
 
-    The result keeps the existing file's mode, or 0o666 & ~umask for a new one (mkstemp alone would make it 0600).
+    The result uses ``mode`` when given; otherwise it keeps the existing file's mode, or 0o666 & ~umask for a new
+    one (mkstemp alone would make it 0600).
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -177,14 +178,16 @@ def atomic_write(path: Path) -> Iterator[Path]:
     tmp = Path(name)
     try:
         yield tmp
-        if path.exists():
-            mode = path.stat().st_mode & 0o7777
+        if mode is not None:
+            result_mode = mode
+        elif path.exists():
+            result_mode = path.stat().st_mode & 0o7777
         else:
             umask = os.umask(0)
             os.umask(umask)
-            mode = 0o666 & ~umask
+            result_mode = 0o666 & ~umask
         if tmp.is_file():
-            os.chmod(tmp, mode)
+            os.chmod(tmp, result_mode)
             with open(tmp, "r+b") as f:
                 os.fsync(f.fileno())
         os.replace(tmp, path)

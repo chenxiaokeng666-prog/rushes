@@ -1144,6 +1144,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--root", default=".", help="folder whose subfolders are takes (default: the current folder)")
     p.add_argument("--host", default="127.0.0.1", help="bind address: loopback (default) or a private LAN address")
     p.add_argument("--port", type=int, default=0, help="port (default 0: a free one)")
+    p.add_argument("--new-token", action="store_true", help="replace this root's saved server token")
     p.add_argument("--open", action="store_true", help="open the default browser on the tokenised URL")
     p.add_argument("--ui", help="folder of the built web UI (default: the packaged one, else a placeholder page)")
     p.add_argument("--profile-path", action="append", default=[], help="extra profile directory (repeatable)")

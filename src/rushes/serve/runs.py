@@ -105,6 +105,10 @@ class Runs:
     def live_for(self, outdir: Path) -> Run | None:
         return next((r for r in self.list() if r.outdir == outdir and r.state in LIVE), None)
 
+    def live_for_take(self, take: str) -> Run | None:
+        """Newest live run of ``take``, across profiles."""
+        return next((r for r in self.list() if r.take == take and r.state in LIVE), None)
+
     def start(self, take: str, profile: str, outdir: Path, argv: list[str], events: bool = True) -> Run:
         """Start ``rushes <argv> --json --events fd:N``. ``locked`` when this server or any process holds the folder."""
         with self._lock:

@@ -56,6 +56,28 @@ SECURITY_HEADERS = (
 )
 
 
+def select_status_profile(take: str, take_dir: Path, runs: Runs, requested: str | None) -> str:
+    """Requested profile, else the newest live run, newest safe run folder, or the default profile."""
+    if requested:
+        return requested
+    if live := runs.live_for_take(take):
+        return live.profile
+    try:
+        rr = confine(take_dir, "_rushes")
+    except Refused:
+        rr = None
+    candidates: list[tuple[int, str]] = []
+    if rr is not None and rr.is_dir():
+        for entry in rr.iterdir():
+            try:
+                run = confine(rr, entry.name) if safe_name(entry.name) and "." not in entry.name else None
+                if run is not None and run.is_dir():
+                    candidates.append((run.stat().st_mtime_ns, entry.name))
+            except (OSError, Refused):
+                continue
+    return max(candidates)[1] if candidates else DEFAULT_PROFILE
+
+
 @dataclass
 class Config:
     root: Path
@@ -289,7 +311,8 @@ def build_app(cfg: Config) -> Starlette:
     async def status_ep(request: Request) -> Response:
         take = request.path_params["take"]
         t = take_dir(take)
-        return await cli(["status", str(t), "--profile", profile_of(request.query_params.get("profile")), *profile_flags()])
+        prof = profile_of(select_status_profile(take, t, runs, request.query_params.get("profile")))
+        return await cli(["status", str(t), "--profile", prof, *profile_flags()])
 
     @handle("review-pack")
     async def review_pack_ep(request: Request) -> Response:

@@ -30,7 +30,7 @@ minor release.
 | `qa` | beta | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | the QA verdict of a take's run (out/qa.json): pass, failed and warned gates |
 | `mcp` | beta | - | `--json` `--list` `--root` | serve the Rushes tools to an agent over MCP on stdio (spike; needs rushes[agent]) |
 | `agent` | beta | - | `--adapter` `--cwd` `--json` `--max-turns` `--model` `--prompt` `--script` `--timeout` | run your own logged-in agent CLI with the Rushes tools (spike) |
-| `serve` | beta | - | `--host` `--json` `--open` `--port` `--profile-path` `--root` `--ui` | local API and web UI for a folder of takes: 127.0.0.1 (or a private LAN address), session token |
+| `serve` | beta | - | `--host` `--json` `--new-token` `--open` `--port` `--profile-path` `--root` `--ui` | local API and web UI for a folder of takes: 127.0.0.1 (or a private LAN address), session token |
 | `contract` | beta | - | `--json` `--markdown` | the JSON contract: commands, flags, error kinds, exit codes |
 
 `rushes run --tier draft --json` is `rushes draft --json` under the `run` command: its `data` is the draft record

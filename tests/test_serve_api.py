@@ -186,6 +186,44 @@ def test_profile_must_be_a_name(root):
         assert r.status_code == 400 and r.json()["error"]["kind"] == "usage", p
 
 
+def test_status_without_profile_uses_running_run(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Run, Runs
+
+    newest = root / "take1" / "_rushes" / "vlog"
+    running = root / "take1" / "_rushes" / "screen-tutorial"
+    newest.mkdir(parents=True)
+    running.mkdir()
+    os.utime(newest, (200, 200))
+    os.utime(running, (100, 100))
+    runs = Runs(root)
+    run = Run("live", "take1", "screen-tutorial", running.resolve(), [])
+    runs._runs[run.run_id] = run
+
+    assert select_status_profile("take1", root / "take1", runs, None) == "screen-tutorial"
+
+
+def test_status_without_profile_uses_most_recent_run_folder(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Runs
+
+    old = root / "take1" / "_rushes" / "talking-head"
+    newest = root / "take1" / "_rushes" / "vlog"
+    old.mkdir(parents=True)
+    newest.mkdir()
+    os.utime(old, (100, 100))
+    os.utime(newest, (200, 200))
+
+    assert select_status_profile("take1", root / "take1", Runs(root), None) == "vlog"
+
+
+def test_status_without_profile_uses_default_when_take_has_no_run(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Runs
+
+    assert select_status_profile("take1", root / "take1", Runs(root), None) == "talking-head"
+
+
 def test_preview_only_media_under_out_or_work(root):
     run = root / "take1" / "_rushes" / "talking-head"
     (run / "out").mkdir(parents=True)

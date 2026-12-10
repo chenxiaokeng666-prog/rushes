@@ -17,6 +17,7 @@ rushes serve --root ~/videos --open         # 127.0.0.1, a free port; opens the 
 | `--root DIR` | `.` | the folder whose subfolders are takes (a take is a folder with a video file or a `_rushes/` run folder) |
 | `--host ADDR` | `127.0.0.1` | the bind address: loopback, or a private LAN address (see [LAN](#on-a-lan)) |
 | `--port N` | `0` | `0` picks a free port |
+| `--new-token` | off | replace this root's saved server token (existing browser sessions must reopen the printed URL) |
 | `--open` | off | open the default browser on the URL with the token |
 | `--ui DIR` | packaged UI | the built web UI (`index.html` and its assets). Without one, `/` is a placeholder page |
 | `--profile-path DIR` | - | extra profile folders. `<root>/profiles/` is always searched |
@@ -55,7 +56,7 @@ and `contract`. The HTTP status follows the error kind:
 |---|---|
 | `GET /api/contract` | `rushes contract` (with `serve.capabilities`: `feedback`, `draft`, `pause`, `open_folder`) |
 | `GET /api/takes` | the takes under the root, their run folders and states |
-| `GET /api/takes/{take}/status?profile=` | `rushes status` |
+| `GET /api/takes/{take}/status?profile=` | `rushes status`; without `profile`, the take's running run, newest run folder, then `talking-head` |
 | `POST /api/takes/{take}/run` | `rushes run ... --events fd:N` in a subprocess (202 with `run_id`; 409 when locked) |
 | `POST /api/takes/{take}/rerun {profile, stage}` | `rushes run --force --only <stage>` |
 | `GET /api/runs`, `GET /api/runs/{id}` | the runs this server started: `running`, `paused`, `done`, `failed`, `cancelled` |
@@ -89,7 +90,10 @@ machine, or inside your LAN when you ask for it.
   172.16.0.0/12, 192.168.0.0/16, fc00::/7; not link-local fe80::/10, whose zone id a browser URL cannot carry). `0.0.0.0` and `::` are refused rather than checked
   interface by interface: a wildcard bind also listens on any public interface the machine has or gets later (a VPN,
   a new network). Names are refused too: they resolve to whatever the resolver says.
-- **Token.** Each process makes a random token with `secrets.token_urlsafe(32)`. Every request carries it, the
+- **Token.** Each served root has a random token made with `secrets.token_urlsafe(32)`, stored under the Rushes user
+  data directory (`RUSHES_DATA`, then `$XDG_DATA_HOME/rushes`, then the platform default). The root path is hashed for
+  the filename; the file is written atomically with mode 0600 and contains no other credential. The token survives
+  restarts so an open browser keeps working. `--new-token` rotates it. Every request carries it, the
   static UI included, in one of three ways: `Authorization: Bearer`, a `t=` query, or the `rushes_t_<port>` cookie.
   A valid `t=` sets the cookie (HttpOnly, SameSite=Lax, Path=/), so the UI's relative asset, media and WebSocket
   URLs work after the first load. The cookie is named per port because browsers send a host's cookies to every port

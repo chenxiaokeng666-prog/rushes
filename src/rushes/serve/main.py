@@ -1,11 +1,12 @@
 """``rushes serve``: the local API and web UI (v0.3 D2). Needs the ``serve`` extra (``pip install 'rushes[serve]'``).
 
-Binds 127.0.0.1 (or, opt-in, a private LAN address), requires a per-process session token on every request, checks
-Host and Origin, confines every path under ``--root``, and makes no network call. See docs/reference/serve.md.
+Binds 127.0.0.1 (or, opt-in, a private LAN address), requires a root-scoped session token on every request, checks Host
+and Origin, confines every path under ``--root``, and makes no network call. See docs/reference/serve.md.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -13,8 +14,36 @@ import socket
 import sys
 from pathlib import Path
 
+from ..cache import atomic_write
 from ..contract import RushesError
+from ..util import user_data_dir
 from .guard import TOKEN_BYTES, allowed_hosts, check_bind, is_lan
+
+
+def token_path(root: Path) -> Path:
+    """Private token file for the canonical served root, named by its path digest rather than leaking the path."""
+    canonical = os.path.normcase(os.path.realpath(root))
+    root_id = hashlib.sha256(os.fsencode(canonical)).hexdigest()
+    return user_data_dir() / "serve" / "tokens" / root_id
+
+
+def server_token(root: Path, *, new: bool = False) -> str:
+    """Load this root's stable server token, or atomically create/rotate it with mode 0600."""
+    path = token_path(root)
+    if not new and not path.is_symlink():
+        try:
+            token = path.read_text().strip()
+        except OSError:
+            token = ""
+        if len(token) >= TOKEN_BYTES and token.isascii() and all(c.isalnum() or c in "_-" for c in token):
+            os.chmod(path, 0o600)
+            return token
+    token = secrets.token_urlsafe(TOKEN_BYTES)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    with atomic_write(path, mode=0o600) as tmp:
+        tmp.write_text(token + "\n")
+    return token
 
 
 def ui_dir(given: str | None) -> Path | None:
@@ -68,7 +97,7 @@ def serve(args) -> int:  # noqa: ANN001
         raise RushesError("usage", f"cannot bind {host}:{args.port} ({e.strerror})", fix="pick another --port, or 0") from None
     sock.listen(64)
     port = sock.getsockname()[1]
-    token = secrets.token_urlsafe(TOKEN_BYTES)
+    token = server_token(root, new=args.new_token)
     hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     url = f"http://{hp}/?t={token}"
     cfg = Config(
