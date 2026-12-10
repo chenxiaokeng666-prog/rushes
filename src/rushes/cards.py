@@ -96,6 +96,7 @@ _CREDENTIAL_HEADER_MARKERS = (
 _MAX_BOX_WORDS = 12_000
 _MAX_BOX_PHRASE_WORDS = 24
 _MAX_BOX_TEXT_NODES = 20_000
+UNSUPPORTED_PLAYWRIGHT_ERROR = "unsupported Playwright version for offline isolation"
 _PLAYWRIGHT_DISABLED_BROWSER_FEATURES = (
     "AvoidUnnecessaryBeforeUnloadCheckSync",
     "DestroyProfileOnBrowserClose",
@@ -114,12 +115,11 @@ _PLAYWRIGHT_DISABLED_BROWSER_FEATURES = (
     "msForceBrowserSignIn",
     "msEdgeUpdateLaunchServicesPreferredVersion",
 )
+_PLAYWRIGHT_DEFAULTS_MINOR = (1, 65)
 _RUSHES_DISABLED_BROWSER_FEATURES = (
     "NetworkPrediction",
     "NoStatePrefetch",
-    "OptimizationHints",
     "PreconnectOnRedirect",
-    "PreconnectToSearch",
     "Prerender2",
     "SpeculationRules",
     "SpeculationRulesFetchFromHeader",
@@ -201,6 +201,7 @@ _SAFE_ERRORS = {
         "invalid screenshot image",
         "invalid local HTML file",
         "local source file not found",
+        UNSUPPORTED_PLAYWRIGHT_ERROR,
     )
 }
 
@@ -1615,6 +1616,8 @@ def _run_browser(request: dict, timeout_ms: int, *, resolver=socket.getaddrinfo,
             raise RuntimeError("source card browser worker failed")
         result = json.loads(result_path.read_text())
         if not isinstance(result, dict) or not result.get("ok"):
+            if isinstance(result, dict) and result.get("error") == UNSUPPORTED_PLAYWRIGHT_ERROR:
+                raise BrowserUnavailableError(UNSUPPORTED_PLAYWRIGHT_ERROR)
             if isinstance(result, dict) and result.get("playwright_error"):
                 raise BrowserUnavailableError("source card browser worker failed")
             detail = (

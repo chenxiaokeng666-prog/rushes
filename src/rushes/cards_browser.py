@@ -245,7 +245,18 @@ def _capture(request: dict) -> dict:
 
 
 def _chromium_launch_options(timeout_ms: int, proxy_port: int) -> dict:
-    from .cards import _DISABLED_BROWSER_FEATURES, _PLAYWRIGHT_DISABLED_BROWSER_FEATURES  # noqa: PLC0415
+    from .cards import (  # noqa: PLC0415
+        _DISABLED_BROWSER_FEATURES,
+        _PLAYWRIGHT_DEFAULTS_MINOR,
+        _PLAYWRIGHT_DISABLED_BROWSER_FEATURES,
+        UNSUPPORTED_PLAYWRIGHT_ERROR,
+    )
+
+    installed = importlib.metadata.version("playwright")
+    minor = tuple(int(part) for part in installed.split(".")[:2] if part.isdigit())
+    inside_namespace = sys.platform.startswith("linux") and os.environ.get("_RUSHES_CARDS_NETWORK_NAMESPACE") == "1"
+    if minor != _PLAYWRIGHT_DEFAULTS_MINOR and not inside_namespace:
+        raise RuntimeError(UNSUPPORTED_PLAYWRIGHT_ERROR)
 
     return {
         "headless": True,
@@ -253,6 +264,7 @@ def _chromium_launch_options(timeout_ms: int, proxy_port: int) -> dict:
         "ignore_default_args": [f"--disable-features={','.join(_PLAYWRIGHT_DISABLED_BROWSER_FEATURES)}"],
         "args": [
             "--disable-background-networking",
+            "--disable-preconnect",
             "--disable-quic",
             "--disable-webrtc",
             "--dns-prefetch-disable",

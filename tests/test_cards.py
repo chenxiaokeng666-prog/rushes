@@ -1681,7 +1681,7 @@ def test_local_html_browser_cannot_open_a_loopback_socket(tmp_path):
         listener.close()
 
 
-def test_chromium_launch_replaces_playwright_disable_features_with_merged_switch():
+def test_chromium_launch_replaces_playwright_disable_features_with_merged_switch(monkeypatch):
     from rushes.cards import (
         _DISABLED_BROWSER_FEATURES,
         _PLAYWRIGHT_DISABLED_BROWSER_FEATURES,
@@ -1689,6 +1689,7 @@ def test_chromium_launch_replaces_playwright_disable_features_with_merged_switch
     )
     from rushes.cards_browser import _chromium_launch_options
 
+    monkeypatch.setattr("rushes.cards_browser.importlib.metadata.version", lambda _name: "1.65.3")
     options = _chromium_launch_options(5_000, 1234)
     disable_features = [arg for arg in options["args"] if arg.startswith("--disable-features=")]
     assert len(disable_features) == 1
@@ -1697,6 +1698,30 @@ def test_chromium_launch_replaces_playwright_disable_features_with_merged_switch
     assert "MediaRouter" in features
     assert set(_RUSHES_DISABLED_BROWSER_FEATURES) <= features
     assert options["ignore_default_args"] == [f"--disable-features={','.join(_PLAYWRIGHT_DISABLED_BROWSER_FEATURES)}"]
+
+
+def test_chromium_launch_refuses_unknown_playwright_minor_outside_namespace(monkeypatch):
+    from rushes.cards import UNSUPPORTED_PLAYWRIGHT_ERROR
+    from rushes.cards_browser import _chromium_launch_options
+
+    monkeypatch.setattr("rushes.cards_browser.importlib.metadata.version", lambda _name: "1.66.0")
+    monkeypatch.delenv("_RUSHES_CARDS_NETWORK_NAMESPACE", raising=False)
+
+    with pytest.raises(RuntimeError, match=f"^{UNSUPPORTED_PLAYWRIGHT_ERROR}$"):
+        _chromium_launch_options(5_000, 1234)
+
+
+def test_chromium_launch_allows_unknown_playwright_minor_inside_namespace(monkeypatch):
+    from rushes.cards import _DISABLED_BROWSER_FEATURES
+    from rushes.cards_browser import _chromium_launch_options
+
+    monkeypatch.setattr("rushes.cards_browser.importlib.metadata.version", lambda _name: "1.66.0")
+    monkeypatch.setenv("_RUSHES_CARDS_NETWORK_NAMESPACE", "1")
+    monkeypatch.setattr("rushes.cards_browser.sys.platform", "linux")
+
+    options = _chromium_launch_options(5_000, 1234)
+    disable_features = [arg for arg in options["args"] if arg.startswith("--disable-features=")]
+    assert disable_features == [f"--disable-features={','.join(_DISABLED_BROWSER_FEATURES)}"]
 
 
 def test_local_html_resource_hints_are_removed_before_loading(tmp_path):
