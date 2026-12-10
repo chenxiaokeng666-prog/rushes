@@ -387,6 +387,14 @@ def build_app(cfg: Config) -> Starlette:
             argv.append(f"--set={s}")
         if body.get("force"):
             argv.append("--force")
+        if "signoff" in body:  # hands-on: the render waits for sign-off. Only on: off is no_signoff
+            if body["signoff"] is not True:
+                raise RushesError(
+                    "usage", f"signoff {body['signoff']!r}", fix='"signoff": true, or "no_signoff": true to render without'
+                )
+            if body.get("no_signoff"):
+                raise RushesError("usage", "signoff and no_signoff together", fix="send one of them")
+            argv.append("--set=review.signoff=true")  # a fixed value, not through the set allowlist
         if body.get("no_signoff"):
             argv.append("--no-signoff")
         tier = body.get("tier") or "full"
@@ -397,9 +405,11 @@ def build_app(cfg: Config) -> Starlette:
 
             if not capabilities(build_parser())["draft"]:
                 raise NotImplementedError("the draft tier (R1) is not in this build")
-            if any(body.get(k) for k in ("from", "to", "only", "no_signoff")):
+            if any(body.get(k) for k in ("from", "to", "only", "no_signoff", "signoff")):
                 raise RushesError(
-                    "usage", "the draft tier runs its own stage set", fix="drop from, to, only and no_signoff for a draft"
+                    "usage",
+                    "the draft tier runs its own stage set",
+                    fix="drop from, to, only, signoff and no_signoff for a draft",
                 )
             argv += ["--tier", "draft"]
             if body.get("height") is not None:

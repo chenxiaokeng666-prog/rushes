@@ -368,6 +368,7 @@ def test_contract_serve_section(root, capsys):
     assert c.get("/api/contract", headers=AUTH).json()["data"]["serve"]["capabilities"]["open_folder"] is False
     c = make_client(root)
     assert c.get("/api/contract", headers=AUTH).json()["data"]["serve"]["capabilities"]["open_folder"] is True
+    assert c.get("/api/contract", headers=AUTH).json()["data"]["serve"]["capabilities"]["signoff"] is True
 
 
 def test_openapi_lists_every_route(root):
