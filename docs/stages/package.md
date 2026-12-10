@@ -15,8 +15,11 @@ Builds the upload metadata from the passed master: a title (chosen from scored v
 The deterministic title, in order:
 
 1. `package.title`, when set.
-2. The take folder name, only when it reads like a title a person chose: it has spaces and some capitals, two or more words, and no label word such as test, take, untitled, draft, raw, final, clip, copy or export, and no date or version number. `take_03` or `Project test` never becomes a title.
-3. The plan topic, when it is a phrase (see [plan](plan.md#rules-titles-are-real-phrases)), else the best transcript phrase.
+2. The plan topic, when it is a phrase (see [plan](plan.md#rules-titles-are-real-phrases)), keeping the tier that
+   produced it, else the best transcript phrase.
+3. Only when the transcript gives no phrase: the take folder name, when it reads like a title a person chose (spaces
+   and some capitals, two or more words, no label word such as test, take, untitled, draft, raw, final, clip, copy or
+   export, no date or version number). `take_03` or `Project test` never becomes a title.
 4. `Untitled video`.
 
 Model titles are scored together with it; `Untitled video` is only a candidate when there is nothing else. Keyword research and a richer packaging planner are on the roadmap.
@@ -66,6 +69,7 @@ Alternatives:
 - `work/thumb_text.json` (`{schema, items: [...]}`): thumbnail text options: the model's (filtered for phrase, length and overlap with the title), else the title when it fits in `thumbnails.max_words`, else a short transcript phrase, else none.
 - `work/copy.json`: always written. The validated model answer when one was used, plus `text_tier` (`{tier, why, attempts}`), `title_source` and `thumb_source` (`{tier, why}`): which tier produced the text and why.
 - Events: a `decided` event for the title (with every candidate and score) and one for the thumbnail text.
+- Log: which server and model wrote the copy, or why the rules title was used.
 
 The stage key holds the resolved local endpoint when `package.llm` is on, so starting a local server re-runs `package`.
 

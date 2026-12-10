@@ -4,7 +4,40 @@
 
 ## What it does
 
-Decides the chapters of the video and a short topic line. Rules always run first: a chapter starts about every `chapter_every` seconds of kept speech, snapped to a sentence start, and is titled with a short phrase from its first sentences. The topic is the best phrase of the whole transcript. Then the model tier may propose chapters and a topic instead (see [models](../models.md#text-model-tier)): a local server first, a hosted provider only when you configured one. The model only picks sentence ids and wording. Code supplies every timestamp, checks every proposal, and keeps the rules result when no tier gives a valid one.
+Decides the chapters of the video and a short topic line. Rules always run first: chapters start where the topic changes, about one per `chapter_every` seconds of kept speech, at sentence starts, and each is titled with a short phrase of its own. The topic is the best phrase of the whole transcript. Then the model tier may propose chapters and a topic instead (see [models](../models.md#text-model-tier)): a local server first, a hosted provider only when you configured one. The model only picks sentence ids and wording. Code supplies every timestamp, checks every proposal, and keeps the rules result when no tier gives a valid one.
+
+### Rules chapters start at topic changes
+
+At every kept sentence start, `plan` compares the content words of the speech before it with the speech after it
+(a window of `chapter_every / 3` seconds, 15 to 60 s; one minus their cosine similarity, TextTiling style) and adds a
+bonus for a long pause before the sentence (an interviewer's question, a cut card). It asks for about
+`kept speech / chapter_every` chapters and takes the sentence starts with the biggest changes, nearest the even split
+on ties, keeping every chapter at least `max(chapter_min_gap, chapter_every / 3)` long (the first and the last too).
+The first chapter is the first kept sentence, titled "Intro". `cut` then applies YouTube's rules: first at 0:00, at
+least 3 chapters, each at least `chapter_min_gap` long, or none are published. A chapter title is the best phrase of
+the chapter itself, scored by the words that chapter keeps coming back to.
+
+A model, when one answers, is asked for chapters at topic changes as well; its chapter starts must be at least
+`chapter_min_gap` apart.
+
+### Sentence salience
+
+`plan` also writes `work/salience.json` (`rushes.salience/1`): for every kept sentence a `score` (0-1), one `reason`
+and the `cues` behind it, so later stages (camera moves) act only on what is said.
+
+| Reason | Rules cue |
+|---|---|
+| `number` | a figure, year, percentage or quantity word |
+| `turn` | "but", "however", "turns out", "actually", "instead" ... |
+| `emphasis` | a superlative or intensifier ("most", "biggest", "never", "really important"), an exclamation |
+| `punchline` | the sentence that ends a topic (the last before a chapter, or the last of the video) |
+| `key_point` | a signposted point ("the point is", "that's why") or a sentence dense in the transcript's keywords |
+| `none` | score under 0.15 |
+
+With a model, its picks (id, score 0-1, reason) replace the rules entry for those sentences; every other sentence
+keeps its rules score capped at 0.4, so the picks stand out. A pick for an unknown or cut sentence, a score outside
+0-1 or an unknown reason is dropped and listed in `dropped`. `source` is `rules`, `local` or `hosted` for the file
+and for each sentence. Fragments and fillers ("um, okay") score near zero.
 
 ### Rules titles are real phrases
 
@@ -51,6 +84,10 @@ Alternatives:
 - Input: `work/sentences.json`, `work/flags.json` (flagged sentences are left out of the chapter choice).
 - `work/plan.json`: `{chapters: [{id, title}], source, topic, topic_source, topic_why, text_tier, keywords}`. `source` is `edits.json`, `rules`, `llm` or `disabled`. `topic_source` is `rules`, `local`, `hosted` or `none`. `text_tier` is `{tier, why, attempts}`: which tier produced the chapters, why, and one record per model tier asked (`tier`, `why`, `ok`, `error`, never a key).
 - `work/plan_llm.json`: the validated model answer and its `tier`, when one was used.
+- `work/salience.json` (`rushes.salience/1`): `{source, why, dropped, sentences: [{id, score, reason, cues, source}]}`,
+  ids are take sentence ids; cut sentences are left out.
+- Log: which server and model produced the chapters (`plan: chapters and topic from the local tier at <url> (model
+  <m>)`), or why the rules result was used.
 - Events: a `decided` event for the chapter titles and one for the topic line, each naming the tier and the reason.
 
 The stage key holds the resolved local endpoint when `plan.llm` is on, so starting a local server re-runs `plan`.
