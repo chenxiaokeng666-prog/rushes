@@ -101,6 +101,19 @@ def output_pts(rate: str, f0: int) -> str:
     return f"setpts=(N+{f0})/({rate})/TB"
 
 
+def fade_filters(o: dict) -> str:
+    """Alpha fades of an overlay (``fade = {in, out}`` seconds, inside ``[out0, out1)``), in output time: a crossfade
+    with what lies under it. "" without fades, so every other overlay's graph is unchanged."""
+    fd = o.get("fade") or {}
+    a, b = float(fd.get("in") or 0), float(fd.get("out") or 0)
+    out = ""
+    if a > 0:
+        out += f",fade=t=in:st={float(o['out0']):.6f}:d={a:.6f}:alpha=1"
+    if b > 0:
+        out += f",fade=t=out:st={float(o['out1']) - b:.6f}:d={b:.6f}:alpha=1"
+    return out
+
+
 STILL_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
@@ -185,7 +198,7 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         bx, by = round(float(box["x"]) * W), round(float(box["y"]) * H)
         g.append(
             f"[{i}:v]{cfr_filter(fps)},trim=start_pts={k0}:end_pts={k0 + n},{output_pts(S.rate, w.f0)},"
-            f"scale={bw}:{bh}:flags=lanczos:{S.col.to_rgb_overlay()},format=yuva420p[ov{k}]"
+            f"scale={bw}:{bh}:flags=lanczos:{S.col.to_rgb_overlay()},format=yuva420p{fade_filters(o)}[ov{k}]"
         )
         g.append(f"[{cur}][ov{k}]overlay={bx}:{by}:eof_action=pass:format=auto[c{k}]")
         cur = f"c{k}"

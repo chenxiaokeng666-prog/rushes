@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 ffmpeg_only = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
@@ -87,3 +88,138 @@ def test_ingest_key_ignores_broll_while_it_is_off():
     assert _key_values(None, base) == {"ingest.main": ""}
     assert _key_values(None, base | {"broll.enabled": False, "broll.inserts": INS}) == {"ingest.main": ""}
     assert _key_values(None, base | {"broll.inserts": INS})["broll.inserts"] == INS
+
+
+# ------------------------------------------------------------------------------------------------- end to end
+W_, H_ = 320, 180
+
+
+def _take(tmp_path: Path, *, overrun: str = "hold", layout: str = "screen", playback: str = "restart", extra: str = "") -> Path:  # noqa: E501
+    """A 10 s blue A-roll with a voice, a 2 s red screen B-roll, words every 0.4 s ("warming" at 3.0 s), a profile."""
+    import json
+
+    take = tmp_path / "take"
+    take.mkdir()
+    _aroll(take / "cam.mp4", 10.0)
+    _screen(take / "screen-map.mp4", 2.0, "640x360", colour="red")
+    words = [
+        {"w": "warming" if k == 7 else f"w{k}", "t0": round(0.2 + k * 0.4, 3), "t1": round(0.5 + k * 0.4, 3)} for k in range(24)
+    ]
+    (take / "transcript.json").write_text(json.dumps({"words": words}))
+    (tmp_path / "br.toml").write_text(
+        f"""extends = "talking-head"
+[ingest]
+main = "cam*"
+[render]
+width = {W_}
+height = {H_}
+[cut]
+fillers = "keep"
+false_starts = "keep"
+[moves]
+style = "off"
+[qa]
+warn_only = ["pause_floor", "crest", "limiter"]  # a sine is no voice
+[broll]
+transition_s = 0.2
+[broll.inserts.map]
+file = "screen-map*"
+phrases = ["warming"]
+min_s = 2.0
+max_s = 3.0
+overrun = "{overrun}"
+layout = "{layout}"
+playback = "{playback}"
+{extra}"""
+    )
+    return take
+
+
+def _run(tmp_path: Path, take: Path, *sets: str) -> Path:
+    from rushes.cli import main
+
+    out = tmp_path / "out"
+    args = ["run", str(take), "--profile", str(tmp_path / "br.toml"), "--hardware", "cpu", "--out", str(out)]
+    for s in sets:
+        args += ["--set", s]
+    assert main([*args, "--to", "render"]) == 0
+    return out
+
+
+def _frames(path: Path) -> np.ndarray:
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True
+    ).stdout
+    return np.frombuffer(raw, np.uint8).reshape(-1, H_, W_, 3).astype(float)
+
+
+def _is(colour: str, f: np.ndarray) -> bool:
+    m = f[20:-20, 20:-20].reshape(-1, 3).mean(0)
+    return {"red": m[0] > 200 and m[2] < 50, "blue": m[2] > 200 and m[0] < 50}[colour]
+
+
+@ffmpeg_only
+def test_render_places_the_broll_frame_exact_and_holds_the_last_frame(tmp_path):
+    from rushes.artifacts import read_artifact
+
+    out = _run(tmp_path, _take(tmp_path))
+    doc = read_artifact(out / "work" / "broll.json", "broll")
+    assert len(doc["spans"]) == 1
+    sp = doc["spans"][0]
+    assert sp["id"].startswith("broll:") and sp["f1"] - sp["f0"] == 90  # 3 s at 30 fps (max_s)
+    assert sp["overrun_frames"] == 30  # a 2 s clip over a 3 s span: the last second holds
+    fr = _frames(out / "out" / "master.mp4")
+    fade = round(0.2 * 30)
+    f0, f1 = sp["f0"], sp["f1"]
+    assert all(_is("blue", fr[k]) for k in (0, f0 - 2, f0 - 1, f1, f1 + 1, len(fr) - 1))  # the A-roll outside
+    assert all(_is("red", fr[k]) for k in range(f0 + fade + 1, f1 - fade - 1))  # the B-roll inside (held at the end)
+    ing = read_artifact(out / "work" / "ingest.json", "ingest")
+    assert ing["main"].endswith("cam.mp4")
+    # the voice goes on: the master audio is the A-roll's tone through the span
+    pcm = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(out / "out" / "master.mp4"), "-ac", "1", "-ar", "8000", "-f", "f32le", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    a = np.frombuffer(pcm, np.float32)
+    seg = a[int(sp["out0"] * 8000) + 800 : int(sp["out1"] * 8000) - 800]
+    assert np.sqrt((seg**2).mean()) > 0.01
+
+
+@ffmpeg_only
+def test_loop_overrun_crossfades_back_to_the_start(tmp_path):
+    """A clip red for 1 s then green for 1 s, looped over a 3 s span: green before the seam, red again after it."""
+    from rushes.artifacts import read_artifact
+
+    take = _take(tmp_path, overrun="loop")
+    _ff("-f", "lavfi", "-i", "color=c=red:s=640x360:r=30:d=1", "-f", "lavfi", "-i", "color=c=green:s=640x360:r=30:d=1",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1[v]", "-map", "[v]", "-c:v", "libx264", "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p", take / "screen-map.mp4")  # fmt: skip
+    out = _run(tmp_path, take)
+    sp = read_artifact(out / "work" / "broll.json", "broll")["spans"][0]
+    fr = _frames(out / "out" / "master.mp4")
+    f0 = sp["f0"]
+    g = fr[f0 + 45].reshape(-1, 3).mean(0)  # 1.5 s in: the green half
+    r = fr[f0 + 70].reshape(-1, 3).mean(0)  # 2.33 s in: past the 0.2 s seam crossfade, red again
+    assert g[1] > 100 and g[0] < 60, g
+    assert r[0] > 200 and r[1] < 60, r
+
+
+@ffmpeg_only
+def test_broll_off_keeps_every_key_and_writes_no_overlay(tmp_path):
+    from rushes.pipeline import Ctx, load_stages
+    from rushes.profiles import load
+
+    take = _take(tmp_path)
+    out = _run(tmp_path, take, "broll.enabled=false")
+    assert not (out / "work" / "overlays" / "broll.json").exists()
+    assert not (out / "work" / "broll").exists()
+    prof = load(str(tmp_path / "br.toml"), hardware="cpu")
+    prof.values["broll.enabled"] = False
+    ctx = Ctx(take=take, outdir=out, profile=prof)
+    st = load_stages()
+    from rushes.stages.broll import broll_input
+
+    assert broll_input(ctx) == []  # moves, bokeh, camoverlay and render key on broll.json only when it places a span
+    for name in ("moves", "bokeh", "camoverlay", "render"):
+        assert ctx.w("broll.json") not in st[name].input_paths(ctx)

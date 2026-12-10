@@ -421,7 +421,7 @@ def overlay_gates(
 def overlay_family(r: QARun) -> None:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
-    ovs = overlays_mod.load(r.ctx)
+    ovs = overlays_mod.floating(overlays_mod.load(r.ctx))  # B-roll (base layer): picture, not a floating box
     if not ovs:
         return
     cues: list[dict] = []

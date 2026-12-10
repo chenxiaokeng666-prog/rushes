@@ -136,7 +136,7 @@ def flatten(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     return out
 
 
-_DICT_KEYS = {"lint.proper", "brand_values.links", "graphics.links", "graphics.lower_third", "graphics.end_card"}
+_DICT_KEYS = {"lint.proper", "brand_values.links", "graphics.links", "broll.inserts", "graphics.lower_third", "graphics.end_card"}
 
 
 def unflatten(flat: dict[str, Any]) -> dict[str, Any]:

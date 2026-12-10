@@ -46,6 +46,7 @@ STAGE_NAMES = [
     "cut",
     "scan",
     "picture",
+    "broll",
     "audio",
     "matte",
     "skin",
@@ -69,6 +70,7 @@ LAYERS = {
     "cut": "words",
     "scan": "safety",
     "picture": "picture",
+    "broll": "picture",
     "audio": "picture",
     "matte": "picture",
     "skin": "picture",
@@ -92,6 +94,7 @@ MODULES = {
     "cut": "cut",
     "scan": "scan",
     "picture": "picture",
+    "broll": "broll",
     "audio": "audio",
     "matte": "matte",
     "skin": "skin",
@@ -145,8 +148,9 @@ MEZZANINE_KEYS = ["stages.skip", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]
 # that calls ``ctx.edits()`` declares it, so editing edits.json re-runs exactly those stages.
 TAKE_EDITS = "<take>/edits.json"
 # edits.json sections a stage reads through its own keyed copy, left out of the file's key for every other stage:
-# a camera-move veto (``moves``, the moves stage's work/edits_moves.json) re-runs no stage that reads the rest
-EDITS_KEY_EXCLUDED = ("moves",)
+# a camera-move veto (``moves``, the moves stage's work/edits_moves.json) or a B-roll veto (``broll``, the broll
+# stage's work/edits_broll.json) re-runs no stage that reads the rest
+EDITS_KEY_EXCLUDED = ("moves", "broll")
 
 
 class StageFailed(RushesError):

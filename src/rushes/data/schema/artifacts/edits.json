@@ -275,6 +275,34 @@
         "pattern": "^[a-z_]+(\\.[a-z0-9_]+)+$"
       },
       "description": "per-take profile values ({\"<dotted key>\": value}), layered after --set; checked like a profile"
+    },
+    "broll": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "insert": {
+            "type": "string",
+            "description": "the insert name (the review pack's broll insert)"
+          },
+          "t": {
+            "type": "number",
+            "minimum": 0,
+            "description": "take time (s) of the span's anchor word (the review pack's broll src)"
+          },
+          "hide": {
+            "const": true,
+            "description": "veto the span: the broll stage leaves it out"
+          }
+        },
+        "required": [
+          "insert",
+          "t",
+          "hide"
+        ],
+        "additionalProperties": false
+      },
+      "description": "B-roll vetoes (rushes feedback reject of a broll: id): the broll stage leaves out the span of that insert anchored at take time t"
     }
   },
   "additionalProperties": false
