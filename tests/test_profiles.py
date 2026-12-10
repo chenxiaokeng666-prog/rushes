@@ -157,6 +157,13 @@ def test_user_profile_shadows_and_extends_builtin(tmp_path):
     assert prof.get("picture.fit") == "crop"  # still inherits the built-in talking-head
 
 
+def test_builtin_qualified_profile_ignores_search_path_shadow(tmp_path):
+    (tmp_path / "talking-head.toml").write_text("[cut]\nmax_pause = 9.0\n")
+    prof = P.load("builtin:talking-head", [str(tmp_path)])
+    assert prof.path == (P.BUILTIN / "talking-head.toml").resolve()
+    assert prof.get("cut.max_pause") == 0.75
+
+
 def test_brand_file(tmp_path):
     (tmp_path / "brand.toml").write_text(
         '[brand]\nname = "Example Show"\naccent_color = "#ff8800"\n[brand.links]\nSite = "https://example.org"\n'
