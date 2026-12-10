@@ -340,13 +340,12 @@ def transcribe(ctx: Ctx) -> None:
     unheard: list[dict] = []
     if amode == "ctc" and words:
         words, timing = align_ctc(ctx, wav16, words), "aligned"
-        # words the recogniser added that the audio does not hold (rushes.align._unheard): never in words.json, so no
-        # caption, trim, chapter or description shows them; listed in transcribe.json for review
+        # Possible recogniser insertions stay in canonical words/sentences so cuts and plans protect their original
+        # audio. Captions filters the flag from words_out.json (and therefore the packaged description).
         unheard = [{"w": w["w"], "t0": w["asr_t0"], "t1": w["asr_t1"]} for w in words if w.get("unheard")]
-        words = [w for w in words if not w.get("unheard")]
         if unheard:
             log(
-                f"transcribe: {len(unheard)} words the audio does not hold left out: "
+                f"transcribe: {len(unheard)} possible inserted words left out of captions and description: "
                 + ", ".join(f"'{u['w']}' at {u['t0']:.2f}s" for u in unheard[:8])
             )
     for i, w in enumerate(words):

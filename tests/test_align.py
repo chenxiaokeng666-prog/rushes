@@ -453,9 +453,9 @@ def test_a_misheard_word_is_never_dropped():
     assert out[9]["aligned"] is False and out[9]["w"] == "jumbo"
 
 
-def test_transcribe_leaves_unheard_words_out_of_words_json(ctx_factory, monkeypatch):
-    """words.json (and so the sentences, trims, captions, chapters and description) never holds a word alignment found
-    the audio does not hold; transcribe.json lists it, and the word indices stay dense."""
+def test_transcribe_keeps_unheard_candidates_in_the_cut_stream(ctx_factory, monkeypatch):
+    """An uncertain insertion stays in words.json and sentences so its original interval protects the cut. Captions
+    and the packaged description use words_out.json, where the candidate is omitted."""
     from rushes.artifacts import read_artifact
     from rushes.stages import transcribe as tr
 
@@ -475,10 +475,61 @@ def test_transcribe_leaves_unheard_words_out_of_words_json(ctx_factory, monkeypa
     monkeypatch.setattr(tr, "align_ctc", fake_align)
     tr.transcribe(ctx)
     words = read_artifact(ctx.w("words.json"), "words")
-    assert [w["w"] for w in words] == ["and", "it", "turns", "out."] and [w["i"] for w in words] == [0, 1, 2, 3]
-    assert read_artifact(ctx.w("sentences.json"), "sentences")[0]["text"] == "and it turns out."
+    assert [w["w"] for w in words] == [w for w, _t in asr] and [w["i"] for w in words] == list(range(6))
+    assert [v for w in words[2:4] for v in (w["t0"], w["t1"])] == pytest.approx([0.6, 0.7, 0.7, 0.8])
+    assert read_artifact(ctx.w("sentences.json"), "sentences")[0]["text"] == "and it But it turns out."
+    from rushes.stages.captions import output_words
+
+    shown = output_words(words, [{"src0": 0.0, "src1": 2.0, "out0": 0.0, "out1": 2.0}])
+    assert [w[2] for w in shown] == ["And", "it", "turns", "out."]
     rec = read_artifact(ctx.w("transcribe.json"), "transcribe")
-    assert [u["w"] for u in rec["unheard"]] == ["But", "it"] and rec["words"] == 4
+    assert [u["w"] for u in rec["unheard"]] == ["But", "it"] and rec["words"] == 6
+
+
+@pytest.mark.parametrize("spoken", ["a", "Riya", "twenty", "R2D2"])
+def test_low_snr_words_are_not_marked_unheard_without_positive_silence_evidence(monkeypatch, spoken):
+    """Blank may remain CTC's argmax for real low-SNR speech. Sub-argmax letter emissions in the word's own ASR
+    interval are independent evidence of speech, including a one-letter word, a name, and number words."""
+    phrase = ["we", "heard", spoken, "clearly", "in", "the", "recording", "today"]
+    truth = [(w, 0.5 + 0.7 * k) for k, w in enumerate(phrase)]
+    asr = [{"w": w, "t0": t, "t1": t + 0.35} for w, t in truth]
+    lp = fake_emitter(truth, 350)(np.zeros(1))
+    target = 2
+    lo = int(asr[target]["t0"] / (align.HOP / align.RATE))
+    hi = int(np.ceil(asr[target]["t1"] / (align.HOP / align.RATE)))
+    for token in set(align.tokens_of(spoken)):
+        lp[lo:hi, token] = lp[lo:hi, align.BLANK] - 0.2  # likely speech, but never the frame argmax
+    real = align.word_ok
+    monkeypatch.setattr(
+        align,
+        "word_ok",
+        lambda vals, words: {k: v and k != target for k, v in real(vals, words).items()},
+    )
+    out, _n = align.align_words(np.zeros(16000 * 8, dtype=np.float32), asr, lambda _x: lp)
+    assert not out[target].get("unheard"), out[target]
+
+
+def test_spoken_a_with_blank_logits_is_kept_when_its_interval_has_audio_energy(monkeypatch):
+    """The CTC model may emit blank/noise throughout a real low-SNR one-letter word. Its own waveform still rises
+    above the take's noise floor, so absence of letter emissions is not positive evidence of an insertion."""
+    phrase = ["we", "heard", "a", "quiet", "word", "in", "this", "recording"]
+    truth = [(w, 0.5 + 0.7 * k) for k, w in enumerate(phrase)]
+    asr = [{"w": w, "t0": t, "t1": t + 0.35} for w, t in truth]
+    lp = fake_emitter(truth, 350)(np.zeros(1))
+    target = 2
+    lo = int(asr[target]["t0"] / (align.HOP / align.RATE))
+    hi = int(np.ceil(asr[target]["t1"] / (align.HOP / align.RATE)))
+    lp[lo:hi] = planted(hi - lo, {})  # blank wins and there are no letter emissions at all
+    samples = np.zeros(16000 * 8, dtype=np.float32)
+    samples[lo * align.HOP : hi * align.HOP] = 1e-4  # quiet, but independently above the zero noise floor
+    real = align.word_ok
+    monkeypatch.setattr(
+        align,
+        "word_ok",
+        lambda vals, words: {k: v and k != target for k, v in real(vals, words).items()},
+    )
+    out, _n = align.align_words(samples, asr, lambda _x: lp)
+    assert not out[target].get("unheard"), out[target]
 
 
 def test_a_one_letter_word_the_audio_holds_is_never_dropped(monkeypatch):
@@ -524,9 +575,8 @@ def test_a_fillers_letters_never_explain_speech():
     assert align._unheard(lp, words, idx, ok) == []
 
 
-def test_the_filler_rule_is_what_keeps_the_word(monkeypatch):
-    """Counted as speech, the filler's letters would cover "we" and the word would be dropped (the false drop a
-    verbatim transcript showed before the rule)."""
+def test_letter_evidence_also_keeps_the_word_without_the_filler_rule(monkeypatch):
+    """Even if fillers were counted as speech, independent emissions in "we"'s own interval now veto removal."""
     lp, words, idx, ok = _filler_on_speech()
     monkeypatch.setattr(align, "_is_filler", lambda w: False)
-    assert align._unheard(lp, words, idx, ok) != []
+    assert align._unheard(lp, words, idx, ok) == []

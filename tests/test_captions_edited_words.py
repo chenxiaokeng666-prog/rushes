@@ -9,6 +9,7 @@ from rushes.stages.captions import (
     Reading,
     apply_overrides,
     bare,
+    chunk_spans,
     chunk_words,
     cue_records,
     output_words,
@@ -107,3 +108,44 @@ def test_a_trim_before_a_cue_does_not_shift_its_source_words():
     ow = output_words(words, pieces, {1})
     recs = cue_records(chunk_words(ow, 32, 1), src, 32, 1)
     assert [(r["text"], r["w0"], r["w1"]) for r in recs] == [("And it turns out.", 0, 4), ("Then more.", 5, 6)]
+
+
+def test_saved_override_with_the_legacy_shifted_anchor_still_applies():
+    """Before trimmed words were removed from source indices, a saved override after a filler trim used the source
+    time of an earlier word. Correct anchors win, but that old anchor remains a compatibility fallback."""
+    words = [
+        {"i": 0, "w": "Start.", "t0": 1.0, "t1": 1.2},
+        {"i": 1, "w": "um", "t0": 1.3, "t1": 1.5},
+        {"i": 2, "w": "Second", "t0": 3.0, "t1": 3.2},
+        {"i": 3, "w": "caption", "t0": 3.3, "t1": 3.6},
+        {"i": 4, "w": "here.", "t0": 3.7, "t1": 4.0},
+    ]
+    pieces = [vars(p) for p in frame_pieces([(0.9, 1.6), (2.9, 4.1)], 30.0)]
+    ow = output_words(words, pieces, {1})
+    chunks = chunk_words(ow, 12, 1)
+    corrected = source_indices(words, pieces, {1})
+    legacy = source_indices(words, pieces)
+    assert chunk_spans(chunks, corrected)[1][0] == 2
+    assert chunk_spans(chunks, legacy)[1][0] == 1
+    changed, spans = apply_overrides(
+        chunks,
+        corrected,
+        words,
+        [{"t": words[1]["t0"], "text": "Saved legacy text"}],
+        legacy_src_idx=legacy,
+    )
+    recs = cue_records(changed, corrected, 12, 1, spans=spans)
+    assert recs[1]["text"].replace("\n", " ") == "Saved legacy text"
+    assert (recs[1]["w0"], recs[1]["w1"]) == (2, 3)
+    preferred, preferred_spans = apply_overrides(
+        chunks,
+        corrected,
+        words,
+        [
+            {"t": words[1]["t0"], "text": "Old anchor"},
+            {"t": words[2]["t0"], "text": "Correct anchor"},
+        ],
+        legacy_src_idx=legacy,
+    )
+    preferred_recs = cue_records(preferred, corrected, 12, 1, spans=preferred_spans)
+    assert preferred_recs[1]["text"].replace("\n", " ") == "Correct anchor"

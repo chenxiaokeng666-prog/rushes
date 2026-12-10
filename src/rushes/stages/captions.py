@@ -29,7 +29,7 @@ import pysubs2
 
 from .. import overlays as overlays_mod
 from ..artifacts import read_artifact, schema_id, write_artifact
-from ..captions_place import frame_activity, place_cues
+from ..captions_place import BOX_PAD, HALO_BLUR, HALO_OUTLINE, SOFT_BLUR, frame_activity, place_cues
 from ..contract import RushesError
 from ..lint import MIN_FLASH_S
 from ..lint import captions as lint_captions
@@ -51,8 +51,9 @@ def bare(w: str) -> str:
 
 def output_words(words: list[dict], pieces: list[dict], trimmed: set[int] | frozenset[int] = frozenset()) -> list[list]:
     """[[t0, t1, text]] in output time for every word at least half inside kept pieces (timeline.words_in_pieces),
-    except the words a word-level trim removed (the EDL's ``trimmed_words``)."""
-    words = [w for k, w in enumerate(words) if int(w.get("i", k)) not in trimmed] if trimmed else words
+    except possible recogniser insertions (``unheard``) and words a word-level trim removed (the EDL's
+    ``trimmed_words``). Canonical words and sentences keep ``unheard`` candidates so they cannot change the cut."""
+    words = [w for k, w in enumerate(words) if not w.get("unheard") and int(w.get("i", k)) not in trimmed]
     ow = [[t0, t1, w] for t0, t1, w in words_in_pieces(words, from_dicts(pieces))]  # to the microsecond (timeline)
     for i, w in enumerate(ow[:-1]):  # a word before a long break (cut tail) closes the sentence
         if ow[i + 1][0] - w[1] > 1.0 and not re.search(r"[.?!,;:]$", w[2]) and ow[i + 1][2][:1].isupper():
@@ -69,7 +70,11 @@ def source_indices(words: list[dict], pieces: list[dict], trimmed: set[int] | fr
     """The source word index (``i``) behind each entry of ``output_words`` (the same ``trimmed``): a word's fate does
     not depend on its neighbours, so the kept words in take order line up one to one with the output words."""
     ps = from_dicts(pieces)
-    return [int(w.get("i", k)) for k, w in enumerate(words) if int(w.get("i", k)) not in trimmed and words_in_pieces([w], ps)]
+    return [
+        int(w.get("i", k))
+        for k, w in enumerate(words)
+        if not w.get("unheard") and int(w.get("i", k)) not in trimmed and words_in_pieces([w], ps)
+    ]
 
 
 @dataclass(frozen=True)
@@ -389,13 +394,18 @@ def chunk_spans(chunks: list[list[list]], src_idx: list[int]) -> list[tuple[int 
 
 
 def apply_overrides(
-    chunks: list[list[list]], src_idx: list[int], words: list[dict], overrides: list[dict]
+    chunks: list[list[list]],
+    src_idx: list[int],
+    words: list[dict],
+    overrides: list[dict],
+    legacy_src_idx: list[int] | None = None,
 ) -> tuple[list[list[list]], list[tuple]]:
     """edits.json ``captions`` (``{t, text?, hide?}``) applied to the chunks. An override matches the cue whose first
     source word starts at take time ``t`` (to the millisecond, as the review pack's caption ``src``). ``hide`` drops
     the cue; ``text`` replaces its words, spread evenly over the cue's span when the word count differs, so the ASS,
     SRT/VTT, the lint and the cue list agree. The cue keeps its source span (``w0``/``w1``): its review-pack id
-    stays, its rev changes. Returns the chunks and their spans (for ``cue_records``)."""
+    stays, its rev changes. ``legacy_src_idx`` accepts overrides saved before trimmed words were removed from source
+    ranges; the corrected anchor always wins. Returns the chunks and their spans (for ``cue_records``)."""
     spans = chunk_spans(chunks, src_idx)
     if not overrides:
         return chunks, spans
@@ -403,9 +413,14 @@ def apply_overrides(
 
     start = {int(w.get("i", k)): ms(float(w["t0"])) for k, w in enumerate(words)}
     by_t = {ms(float(o["t"])): o for o in overrides}
+    legacy_spans = chunk_spans(chunks, legacy_src_idx) if legacy_src_idx is not None else [(None, None)] * len(chunks)
+    corrected_t = {start[sp[0]] for sp in spans if sp[0] in start}
     out_c, out_s = [], []
-    for c, sp in zip(chunks, spans):
+    for c, sp, old_sp in zip(chunks, spans, legacy_spans):
         o = by_t.get(start.get(sp[0])) if sp[0] is not None else None
+        old_t = start.get(old_sp[0]) if old_sp[0] is not None else None
+        if o is None and old_t not in corrected_t:
+            o = by_t.get(old_t)
         if o is not None and o.get("hide"):
             continue
         if o is not None and o.get("text"):
@@ -599,17 +614,17 @@ def build_subs(
     if box > 0:  # libass BorderStyle 3: the outline colour fills a box around each line; ``outline`` pads it
         st.borderstyle = 3
         st.outlinecolor = _color(B.get("outline_color") or "#101010", round(255 * (1 - min(box, 1.0))))
-        st.outline = round(fs * 0.22, 1)
+        st.outline = round(fs * BOX_PAD, 1)
         st.shadow = 0
     subs.styles["Cap"] = st
     halo = st.copy()
     if box <= 0:  # a bright background: a wide soft dark glow (a box already carries its own backdrop)
-        halo.outline = round(fs * 0.2, 1)
+        halo.outline = round(fs * HALO_OUTLINE, 1)
         halo.shadow = 0
         halo.outlinecolor = _color(B.get("outline_color") or "#101010", 0x50)
     subs.styles["CapHalo"] = halo
-    blur = f"\\blur{round(fs * 0.15, 1)}"
-    soft = f"\\blur{round(fs * 0.04, 1)}" if box <= 0 else ""  # a soft edge on the outline and shadow, not a sticker
+    blur = f"\\blur{round(fs * HALO_BLUR, 1)}"
+    soft = f"\\blur{round(fs * SOFT_BLUR, 1)}" if box <= 0 else ""  # a soft edge on the outline and shadow, not a sticker
 
     def at(ci: int) -> tuple[str, str]:
         p = placed[ci] if placed else None
@@ -779,7 +794,13 @@ def captions(ctx: Ctx) -> None:
     runtime = float(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)) or None
     chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]), rules, [p.out1 for p in pieces[:-1]], runtime)
     ov = ctx.edits().get("captions") or []  # edits.json caption overrides (rushes feedback apply writes them)
-    chunks, spans = apply_overrides(chunks, source_indices(words, edl["pieces"], trimmed), words, ov)
+    chunks, spans = apply_overrides(
+        chunks,
+        source_indices(words, edl["pieces"], trimmed),
+        words,
+        ov,
+        legacy_src_idx=source_indices(words, edl["pieces"]),
+    )
     frs = cue_frames(chunks, rules, runtime)
     times = cue_times(chunks, rules, runtime)
     cue_list = [

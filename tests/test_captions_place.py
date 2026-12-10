@@ -188,6 +188,32 @@ def test_width_estimate_has_a_margin_and_missing_probe_is_recorded():
     assert c["luma"] is None  # no picture probe: the stage counts these as no_luma_probe
 
 
+@pytest.mark.parametrize("W,H", [(1920, 1080), (3840, 2160)])
+@pytest.mark.parametrize(
+    "mode,extent",
+    [
+        ({"outline": 0.05, "shadow": 0.06, "box": 0.0}, 0.35),
+        ({"outline": 0.05, "shadow": 0.06, "box": 0.0, "font": "Brand Sans"}, 0.35),
+        ({"outline": 0.05, "shadow": 0.06, "box": 0.7}, 0.22),
+    ],
+)
+def test_cue_box_includes_plain_halo_and_box_effect_extents(W, H, mode, extent):
+    """The recorded placement/QA box encloses the largest effect that libass can render: plain outline/shadow,
+    the optional halo, or BorderStyle 3 padding. Pixel padding scales at 1080p and 4K, including a brand font."""
+    cfg = CFG | mode
+    b = cue_box(cue(text="MMMM"), 0.8, cfg, W, H)
+    fs = cfg["size"]
+    core_w = 4 * fs * 0.58 * 1.08 * H / W
+    core_top, core_bottom = 0.8 - fs, 0.8 + fs * 0.22
+    pad_x = ((b[2] - core_w) / 2) * W
+    pad_top = (core_top - b[1]) * H
+    pad_bottom = (b[1] + b[3] - core_bottom) * H
+    expected = extent * fs * H
+    assert pad_x >= expected - 1.1
+    assert pad_top >= expected - 1.1
+    assert pad_bottom >= expected - 1.1
+
+
 def test_an_overlay_hit_ranks_strictly_above_a_face_hit_at_a_broll_span_edge():
     """A cue straddling a B-roll span's start: the speaker's card (an overlay, a qa gate) appears at 3.84 s, the
     A-roll face still shows through the crossfade. Every position touches something; the cue must take the one clear

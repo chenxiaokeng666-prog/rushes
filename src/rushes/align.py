@@ -20,12 +20,14 @@ is not used, only its chunk's.
 
 The recogniser also *adds* words now and then (whisper repeats a phrase at a segment edge: "and it But it turns out"
 for "and it turns out"). In an aligned chunk, a run of words that fail their local score is tried without 1 to
-``MAX_UNHEARD`` consecutive words of it (``_unheard``): when the rest of the run then aligns and the audio between the
-words around the gap holds no letters (no frame whose best guess is a letter, ``MAX_GAP_LETTERS``), the audio never
-held them and they are marked ``unheard: true``. A misheard word is not dropped: its speech would be left unexplained.
+``MAX_UNHEARD`` consecutive words of it (``_unheard``): the rest must then align surely, the audio between the words
+around the gap must hold no argmax letters, and the candidate's own recogniser interval must have neither sub-argmax
+letter emissions nor energy above the take's noise floor. Only then is it marked ``unheard: true``. A misheard or
+low-SNR word is not hidden: its speech evidence vetoes the flag. Flagged candidates remain in canonical words and
+sentences to protect the cut; captions may omit them.
 A filler is never dropped and its tokens explain no letter (the model never learnt fillers: a path may park them on
-real speech). On the NASA interview (1428 words) this drops the two added words at 1:45 of the edit ("and it turns
-out") and nothing else; on its verbatim transcript (1635 words, no added words) it drops none. Kept on purpose: a one-letter "a" the audio
+real speech). On the NASA interview (1428 words) this marks the two added words at 1:45 of the edit ("and it turns
+out") and nothing else; on its verbatim transcript (1635 words, no added words) it marks none. Kept on purpose: a one-letter "a" the audio
 holds, and words a filler's path sat on.
 """
 
@@ -53,6 +55,9 @@ FLOOR_BACK_S = 1.4  # after a failed chunk the next one searches from its last r
 # whisper drifted on the demo take)
 MAX_UNHEARD = 3  # at most this many consecutive words of a failing run may be found unheard at once
 MAX_GAP_LETTERS = 0  # frames whose best guess is a letter allowed where unheard words were (one is a word: "a")
+MAX_UNHEARD_LETTER_P = 0.05  # above this letter probability in a word's own ASR interval, keep it (low-SNR speech)
+MAX_UNHEARD_ENERGY_RATIO = 1.05  # interval must stay within 5 % of the take's quiet-frame RMS floor
+ENERGY_EPS = 1e-7  # float-audio tolerance above that floor
 MIN_ROOM_S = 0.02  # an unaligned word needs at least this much room between the aligned words around it
 VOCAB = ["<pad>", "<s>", "</s>", "<unk>", "|", *"ETAONIHSRDLUMWCFGYPBVK", "'", *"XJQZ"]
 _IDX = {c: i for i, c in enumerate(VOCAB)}
@@ -161,11 +166,21 @@ def _loose(letter: np.ndarray, frames: list[int], lo: int = 0, hi: int | None = 
     return int((letter & ~on)[lo:hi].sum())
 
 
-def _unheard(logp: np.ndarray, words: list[dict], idx: list[int], ok: dict[int, bool]) -> list[int]:
+def _unheard(
+    logp: np.ndarray,
+    words: list[dict],
+    idx: list[int],
+    ok: dict[int, bool],
+    frame0: int = 0,
+    energy: np.ndarray | None = None,
+    noise_floor: float = 0.0,
+) -> list[int]:
     """Words of ``idx`` the audio does not hold: for each run of words that fail ``word_ok`` (in order), the fewest
     consecutive words of it (at most ``MAX_UNHEARD``; the better chunk score on a tie) without which every other word
     of the run aligns, and no frame whose best guess is a letter is left without a token (``_loose``, at most
-    ``MAX_GAP_LETTERS``): a misheard word leaves its speech unexplained, even one letter; an added one leaves nothing."""
+    ``MAX_GAP_LETTERS``), and whose own recogniser interval has no letter emission even below argmax: a misheard or
+    low-SNR word leaves independent speech evidence, even one letter; an added one leaves nothing. ``frame0`` is the
+    first global CTC frame in ``logp``; optional ``energy`` is per-frame RMS for the same local window."""
     letter = logp.argmax(axis=1) > 4  # a letter (or ') is the frame's best guess: not blank, <s>, </s>, <unk> or |
     runs, cur = [], []
     for k in idx:
@@ -189,6 +204,20 @@ def _unheard(logp: np.ndarray, words: list[dict], idx: list[int], ok: dict[int, 
                 gone = set(run[a : a + n])
                 if any(_is_filler(words[k]["w"]) for k in gone):
                     continue  # the model never learnt fillers: no letters for one proves nothing (never dropped)
+                emitted = False
+                for k in gone:
+                    lo = max(0, math.floor(float(words[k]["t0"]) / (HOP / RATE)) - frame0)
+                    hi = min(len(logp), math.ceil(float(words[k]["t1"]) / (HOP / RATE)) - frame0)
+                    if hi > lo and float(np.exp(logp[lo:hi, 5:]).sum(axis=1).max()) > MAX_UNHEARD_LETTER_P:
+                        emitted = True
+                        break
+                    if energy is not None and hi > lo:
+                        quiet = noise_floor * MAX_UNHEARD_ENERGY_RATIO + ENERGY_EPS
+                        if float(energy[lo:hi].max()) > quiet:
+                            emitted = True
+                            break
+                if emitted:
+                    continue  # blank/noise may win argmax throughout low-SNR speech; letter mass or audio energy counts
                 rest = [k for k in idx if k not in gone]
                 path = _force(logp, words, rest)
                 okd = _path_ok(logp, words, path) if path else None
@@ -382,6 +411,13 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
     logp = emit(samples)
     fs = HOP / RATE
     T = logp.shape[0]
+    energy = np.zeros(T, dtype=np.float64)
+    n_energy = min(T, len(samples) // HOP)
+    if n_energy:
+        energy[:n_energy] = np.sqrt(
+            np.mean(np.asarray(samples[: n_energy * HOP], dtype=np.float64).reshape(n_energy, HOP) ** 2, axis=1)
+        )
+    noise_floor = float(np.percentile(energy[:n_energy], 10)) if n_energy else 0.0
     out = [dict(w, asr_t0=w["t0"], asr_t1=w["t1"], aligned=False) for w in words]
     done = [False] * len(out)
     end_f: dict[int, int] = {}  # aligned word -> the frame after its last letter
@@ -402,7 +438,7 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
             floor_f = max(end_f.get(a - 1, floor_f), min(T, math.floor((words[b - 1]["t1"] - FLOOR_BACK_S) / fs)))
             continue
         while not all(ok.values()):  # words the recogniser added (the audio holds none of their letters): drop, again
-            gone = _unheard(logp[f0:f1], words, idx, ok)
+            gone = _unheard(logp[f0:f1], words, idx, ok, f0, energy[f0:f1], noise_floor)
             if not gone:
                 break
             for k in gone:
@@ -428,5 +464,9 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
         if spans:
             floor_f = max(floor_f, max(fr[-1] for fr in spans.values()) + 1)
     _place_unaligned(out, done)
+    for w in out:
+        if w.get("unheard"):
+            # Canonical words retain candidates so cuts and plans protect the recogniser's original audio interval.
+            w["t0"], w["t1"] = w["asr_t0"], w["asr_t1"]
     _spread_fillers(out, done)
     return out, sum(done)
