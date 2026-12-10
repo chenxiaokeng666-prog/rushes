@@ -144,6 +144,8 @@ def _inputs(ctx: Ctx) -> list[Path]:
 )
 def chapterstrip(ctx: Ctx) -> None:
     """Draw the current chapter as a quiet corner label and register it for captions and the render."""
+    stage_state = ctx.state.setdefault("stages", {}).setdefault("chapterstrip", {})
+    stage_state["made"] = []
     if not ctx.p("chapters.strip", False):
         _empty(ctx, "chapters.strip = false")
         return
@@ -157,7 +159,7 @@ def chapterstrip(ctx: Ctx) -> None:
         raise StageFailed(f"chapters.strip_style {style!r} is unknown", fix=f"use one of {', '.join(STYLES)}")
     edl = read_artifact(ctx.w("edl.json"), "edl")
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
-    blockers = [o for o in overlays.load(ctx) if o.get("owner") in _PRIOR_OVERLAY_OWNERS]
+    blockers = overlays.load(ctx, owners=_PRIOR_OVERLAY_OWNERS)
     planned = spans(edl.get("chapters") or [], float(edl["runtime"]), blockers)
     out = ctx.w(DIR)
     if not planned:
@@ -166,9 +168,11 @@ def chapterstrip(ctx: Ctx) -> None:
     shutil.rmtree(out, ignore_errors=True)
     write_artifact(ctx.w("overlays") / "chapterstrip.json", "overlays", {"owner": "chapterstrip", "overlays": []})
     out.mkdir(parents=True, exist_ok=True)
+    made = []
     for i, item in enumerate(planned):
         clip = out / f"strip-{i:04d}.png"
         w, h = _draw(item["title"], style, W, H, clip)
+        made.append(clip.relative_to(ctx.outdir).as_posix())
         fade = min(FADE_S, (item["out1"] - item["out0"]) / 3)
         overlays.register(
             ctx,
@@ -182,4 +186,5 @@ def chapterstrip(ctx: Ctx) -> None:
             style=style,
             fade=(fade, fade),
         )
+    stage_state["made"] = made
     log(f"chapterstrip: {len(planned)} visible span(s)")
