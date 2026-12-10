@@ -44,6 +44,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .. import edges as edgelib
+from .. import trims as trimlib
 from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audiolab import dynamics_gates, lag_samples, measure, tone_ratios
 from ..gatehelp import failure, track_hint
@@ -383,6 +385,50 @@ def edit_gates(r: QARun) -> None:
     r.gates["lint"] = not hard
 
 
+def edges_gates(r: QARun) -> None:
+    """``edges_clean`` (PACE, findings 52 and 53): the video neither starts inside the first word nor ends on the last
+    (``rushes.edges.edges_gate``). Only for a words-engine edit that recorded its edges (``work/edl.json`` ``edges``)."""
+    ctx, edl = r.ctx, r.edl
+    voice = ctx.w("voice.wav")
+    if not edl.get("edges") or not voice.exists():
+        return
+    bus_p = ctx.w("voice_bus.wav")
+    bus = trimlib.envelope_file(bus_p, edgelib.HOP) if bus_p.exists() else None
+    bumpers = int(r.master_json.get("bumper_frames") or 0)
+    black_ok = None
+    if not bumpers:  # an intro joined in front is not the edit's own start
+        e = stderr_of(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-t",
+                "0.4",
+                "-i",
+                r.master,
+                "-vf",
+                "scale=320:-2,blackdetect=d=0.1:pix_th=0.06",
+                "-an",
+                "-f",
+                "null",
+                "-",
+            ]
+        )
+        black_ok = not [x for x in re.findall(r"black_start:([\d.]+)", e) if float(x) < 0.2]
+    ow = r.words_out
+    runtime = float(edl.get("runtime") or r.duration)
+    ok, info = edgelib.edges_gate(
+        edl,
+        trimlib.envelope_file(voice, edgelib.HOP),
+        min_tail_s=float(r.Q.get("min_tail_s", 0.3)),
+        master_s=runtime,
+        last_word_out_s=float(ow[-1][1]) if ow else runtime,
+        bus_env=None if bumpers else bus,
+        black_ok=black_ok,
+    )
+    r.info["edges"] = info
+    r.gates["edges_clean"] = ok
+
+
 # ------------------------------------------------------------------------------------------------ picture layer
 
 
@@ -713,6 +759,7 @@ GATE_FAMILIES: list[Callable[[QARun], None]] = [
     sound_licence_gates,
     picture_detector_gates,
     edit_gates,
+    edges_gates,
     picture_layer_family,
     notice_family,
     engine_notice_family,
@@ -888,6 +935,29 @@ def _tone_facts(t: object) -> dict:
     }
 
 
+EDGE_WORDS = {
+    "lead_ok": "it starts less than 0.1 s before the first word",
+    "scene_ok": "it starts before the scene start (a title or black card)",
+    "bus_ok": "the voice is already sounding at the very first or last instant",
+    "black_ok": "the first frames are black",
+    "tail_ok": "it ends less than qa.min_tail_s after the last word",
+    "source_end_ok": "the last word runs into the end of the recording",
+    "sentence_ok": "it ends before a sentence is finished",
+    "quiet_ok": "the voice is still sounding where the video ends",
+}
+
+
+def edges_problem(info: object) -> str:
+    """The failed ``edges_clean`` checks (``info.edges``), in words."""
+    got = [
+        EDGE_WORDS[k]
+        for side in ("start", "end")
+        for k, v in ((info or {}).get(side) or {}).items()
+        if v is False and k in EDGE_WORDS
+    ]
+    return "; ".join(dict.fromkeys(got)) or "unmeasured"
+
+
 def _facts(r: QARun) -> dict:
     """The measured numbers the plain-language failure texts (``rushes.gatehelp``) fill in."""
     lo = r.info.get("loudness") or {}
@@ -897,6 +967,7 @@ def _facts(r: QARun) -> dict:
     return {
         **{k: v for k, v in lo.items() if not isinstance(v, (dict, list))},
         "min_crest": r.Q.get("min_crest"),
+        "edges_problem": edges_problem(r.info.get("edges")),
         "delta_db": h.get("delta_db"),
         **_tone_facts(r.info.get("tone")),
         "audio_offset_ms": off.get("value") if isinstance(off, dict) else None,
@@ -908,7 +979,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
-    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json", "work/voice.wav"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     present = [p for f in ("work/words_out.json", "work/voice_edit.wav", "work/voice_bus.wav") if (p := ctx.outdir / f).exists()]
     return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)

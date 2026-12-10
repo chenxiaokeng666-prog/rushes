@@ -1,0 +1,367 @@
+"""edges: how an edit begins and ends, and where its pauses stay (PACE, findings 52 and 53).
+
+Everything here reads the voice's level envelope (``rushes.trims.envelope_file``, 10 ms frames) and the word times,
+never a model:
+
+* ``onset_back`` / ``voice_end``: where the voice really starts and stops. Whisper's word times can be a second late
+  (and a number such as "2023" was never aligned), so the first word's own time is not trusted: the start walks back
+  along the envelope to the first frame of the voiced run. The end walks forward to the last voiced frame.
+* ``edge_fragments``: a sentence that is cut off by the edge of the source (the recording stops, or begins, with the
+  voice still going) is a fragment. The cut drops it and says so (an EDL warning); ``edits.json`` ``keep`` overrides.
+* ``fit_edges``: the lead-in beat (``cut.lead_in``) and the tail beat (``cut.tail``) around the first and last word, never
+  before the scene start the analyze stage found (a black card ends there), never into speech the cut removes.
+* ``KeyPoints``: which sentences end on a key point, so the cut keeps a longer pause after them (``cut.key_pause``).
+  Per-sentence salience from the plan stage is read when there is one; the rules fallback (a question, a colon, a pause
+  before a stressed word) stands behind the same interface.
+* ``edges_gate``: the qa gate ``edges_clean`` on the finished edit.
+
+Floors and thresholds are relative: the voice's own quiet level (10th percentile of the envelope, never below -70 dBFS)
+plus a margin, so a quiet room and a noisy one are judged alike.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Protocol
+
+import numpy as np
+
+HOP = 0.01  # envelope frame (s)
+FLOOR_MIN = -70.0  # the quiet level is never taken lower than this (digital silence reads -180)
+VOICED_DB = 6.0  # voiced = floor + this
+FRAGMENT_DB = 10.0  # a fragment's voice is still this far over the floor at the source edge
+EDGE_TOL = 0.15  # a word this close to the source's first/last instant touches it
+MAX_BACK = 1.0  # the longest walk back to an onset; a longer voiced run is noise, not a word
+DIP_FRAMES = 3  # a dip this short (30 ms) inside a word does not end the voiced run
+SENTENCE_END = re.compile(r"[.?!][\"')]*$")
+MIN_START_LEAD = 0.1  # gate: the first piece starts at least this long before the onset
+MIN_SOURCE_END = 0.15  # gate: the last kept word ends at least this long before the source end
+BUS_HEAD_S = 0.15
+BUS_TAIL_S = 0.25
+
+
+def floor_db(env: np.ndarray) -> float:
+    """The voice's own quiet level: the 10th percentile of the envelope, or 25 dB under its median for a take that is
+    voiced nearly throughout (the 10th percentile within 10 dB of a median over -45 dBFS), never below ``FLOOR_MIN``."""
+    if len(env) == 0:
+        return FLOOR_MIN
+    x = np.maximum(np.asarray(env, dtype=float), FLOOR_MIN)
+    p10, med = float(np.percentile(x, 10)), float(np.median(x))
+    return max(FLOOR_MIN, p10 if med - p10 >= 10.0 or med <= -45.0 else med - 25.0)
+
+
+def _i(t: float, n: int, hop: float = HOP) -> int:
+    return max(0, min(n - 1, int(round(t / hop))))
+
+
+def onset_back(
+    env: np.ndarray,
+    t: float,
+    floor: float,
+    lo: float = 0.0,
+    margin: float = VOICED_DB,
+    max_back: float = MAX_BACK,
+    hop: float = HOP,
+) -> float:
+    """The start of the voiced run that ``t`` lies in (or just before): walk back while the level stays over
+    ``floor + margin`` (dips of 30 ms do not end it), never before ``lo``. ``t`` itself when no voice is near it, or when
+    the run reaches back more than ``max_back`` (room noise, not a word)."""
+    n = len(env)
+    if n == 0:
+        return t
+    thr = floor + margin
+    i = _i(t, n, hop)
+    if not np.any(env[max(0, i - 1) : i + 3] > thr):
+        return t
+    lo_i = max(0, int(round(lo / hop)))
+    j, k, gap = i, i, 0
+    while k > lo_i:
+        k -= 1
+        if (i - k) * hop > max_back:
+            return t
+        if env[k] > thr:
+            j, gap = k, 0
+        else:
+            gap += 1
+            if gap > DIP_FRAMES:
+                break
+    return max(lo, round(j * hop, 4)) if j < i else t
+
+
+def voice_end(
+    env: np.ndarray,
+    t: float,
+    floor: float,
+    hi: float | None = None,
+    margin: float = VOICED_DB,
+    max_fwd: float = 0.5,
+    hop: float = HOP,
+) -> float:
+    """Where the voice that is sounding at word end ``t`` stops: the first frame from just before ``t`` that starts 30 ms
+    under ``floor + margin``, at most ``max_fwd`` later (the cap when the voice runs on) and never past ``hi``."""
+    n = len(env)
+    top = hi if hi is not None else n * hop
+    if n == 0:
+        return min(t, top)
+    thr = floor + margin
+    k = _i(t - 0.03, n, hop)
+    end_k = min(n, int(round((t + max_fwd) / hop)))
+    while k < end_k:
+        if np.all(env[k : k + DIP_FRAMES] <= thr):
+            return min(round(k * hop, 4), top)
+        k += 1
+    return min(round(end_k * hop, 4), top)
+
+
+def onset_after(
+    env: np.ndarray, t: float, floor: float, within: float = 3.0, margin: float = VOICED_DB, hop: float = HOP
+) -> float | None:
+    """The first voiced frame at or after ``t`` (None when there is none within ``within`` s)."""
+    n = len(env)
+    thr = floor + margin
+    for k in range(_i(t, n, hop), min(n, int(round((t + within) / hop)))):
+        if env[k] > thr:
+            return round(k * hop, 4)
+    return None
+
+
+# ------------------------------------------------------------------------------------------------ fragments
+
+
+def edge_fragments(
+    words: list[dict],
+    sents: list[dict],
+    env: np.ndarray,
+    duration: float,
+    floor: float,
+    hop: float = HOP,
+    tol: float = EDGE_TOL,
+    margin: float = FRAGMENT_DB,
+) -> dict[str, int | None]:
+    """The sentences the source's own edges cut off: ``end`` = the last sentence when its last word ends within ``tol`` of
+    the source end with the voice still ``margin`` dB over the floor; ``start`` = the first sentence when its first word
+    begins within ``tol`` of t = 0 with the voice already sounding. Never the only sentence."""
+    out: dict[str, int | None] = {"start": None, "end": None}
+    if len(sents) < 2 or not len(env):
+        return out
+    thr = floor + margin
+    last = words[sents[-1]["w1"]]
+    a, b = _i(last["t1"] - 0.1, len(env), hop), _i(min(last["t1"], duration), len(env), hop) + 1
+    if duration - last["t1"] <= tol and float(np.mean(env[a:b])) > thr:
+        out["end"] = sents[-1]["id"]
+    first = words[sents[0]["w0"]]
+    if first["t0"] <= tol and float(np.mean(env[: max(2, int(round(0.1 / hop)))])) > thr:
+        out["start"] = sents[0]["id"]
+    return out
+
+
+def split_open_tail(
+    sents: list[dict], words: list[dict], end_t: float, tol: float = EDGE_TOL, min_gap: float = 0.5, min_left: int = 3
+) -> list[dict]:
+    """A recording that stops mid-sentence leaves a last "sentence" that runs on from the last complete thought (the
+    recogniser punctuates little). When the last sentence reaches the source end, split it at its last pause of
+    ``min_gap`` or more that leaves ``min_left`` words before it: the first part is a sentence, the rest the fragment."""
+    if not sents or end_t - words[sents[-1]["w1"]]["t1"] > tol:
+        return sents
+    s = sents[-1]
+    for k in range(s["w1"], s["w0"] + min_left - 1, -1):  # k = first word of the right part
+        if words[k]["t0"] - words[k - 1]["t1"] >= min_gap:
+            left = {**s, "w1": k - 1, "t1": words[k - 1]["t1"], "text": " ".join(w["w"] for w in words[s["w0"] : k])}
+            right = {
+                **s,
+                "id": s["id"] + 1,
+                "w0": k,
+                "t0": words[k]["t0"],
+                "text": " ".join(w["w"] for w in words[k : s["w1"] + 1]),
+            }
+            return [*sents[:-1], left, right]
+    return sents
+
+
+# ------------------------------------------------------------------------------------------------ key points
+
+
+class KeyPoints(Protocol):
+    """Which sentences end on a key point (the cut keeps a longer pause after them)."""
+
+    def key_sentences(self, sents: list[dict], words: list[dict], env: np.ndarray, floor: float) -> set[int]: ...
+
+
+class RulesKeyPoints:
+    """The rules fallback while the plan stage has no per-sentence salience: a sentence that asks (``?``) or introduces
+    (``:``), and one whose next sentence opens with a stressed word after a pause (the next sentence's first 0.3 s peaks at
+    least ``stress_db`` over the speech's median level)."""
+
+    def __init__(self, stress_db: float = 6.0, min_gap: float = 0.5, hop: float = HOP):
+        self.stress_db, self.min_gap, self.hop = stress_db, min_gap, hop
+
+    def key_sentences(self, sents: list[dict], words: list[dict], env: np.ndarray, floor: float) -> set[int]:
+        keys: set[int] = set()
+        if not len(env):
+            return keys
+        voiced = env[env > floor + VOICED_DB]
+        med = float(np.median(voiced)) if len(voiced) else None
+        for s, nxt in zip(sents, sents[1:]):
+            if s["text"].rstrip().endswith(("?", ":")):
+                keys.add(s["id"])
+                continue
+            w, w2 = words[s["w1"]], words[nxt["w0"]]
+            if med is None or w2["t0"] - w["t1"] < self.min_gap:
+                continue
+            a, b = _i(w2["t0"], len(env), self.hop), _i(w2["t0"] + 0.3, len(env), self.hop) + 1
+            if float(np.max(env[a:b])) >= med + self.stress_db:
+                keys.add(s["id"])
+        return keys
+
+
+class SalienceKeyPoints:
+    """Per-sentence salience from ``work/plan.json`` (``salience``: ``[{id, score}]`` or ``{id: score}``)."""
+
+    def __init__(self, scores: dict[int, float], threshold: float = 0.5):
+        self.scores, self.threshold = scores, threshold
+
+    def key_sentences(self, sents: list[dict], words: list[dict], env: np.ndarray, floor: float) -> set[int]:
+        return {i for i, v in self.scores.items() if v >= self.threshold}
+
+
+def key_points(plan: dict | None) -> KeyPoints:
+    """The plan's salience when it has one, else the rules."""
+    sal = (plan or {}).get("salience")
+    if sal:
+        items = sal.items() if isinstance(sal, dict) else ((x["id"], x.get("score", 0.0)) for x in sal)
+        return SalienceKeyPoints({int(k): float(v) for k, v in items})
+    return RulesKeyPoints()
+
+
+# ------------------------------------------------------------------------------------------------ the edges of the edit
+
+
+def fit_edges(
+    pieces: list[dict],
+    words: list[dict],
+    kept: set[int],
+    sents: list[dict],
+    env: np.ndarray,
+    floor: float,
+    *,
+    duration: float,
+    scene_starts: list[float],
+    lead_in: float,
+    tail: float,
+    post_roll: float,
+    forbidden: list[tuple[float, float]],
+    hop: float = HOP,
+) -> dict:
+    """Give the first piece its lead-in beat and the last its tail beat (in place), measured from the envelope:
+
+    * start: ``max(room, onset - lead_in)`` where ``onset`` walks back from the first kept word along the envelope and
+      ``room`` is the latest of the scene start, the end of speech the cut removes and t = 0. A piece whose first word
+      lies in a later scene never starts before that scene (a black card ends there).
+    * end: the last piece runs to ``voice_end + max(post_roll, tail)``, held back by the source end and cut speech.
+
+    Returns the facts the EDL records under ``edges`` (``onset``, ``lead_s``, ``tail_s``, ``scene_start``,
+    ``last_word_t1``, ``sentence_end``, ...)."""
+    sent_of = {i: s["id"] for s in sents for i in range(s["w0"], s["w1"] + 1)}
+    kw = [w for w in words if sent_of.get(w["i"]) in kept]
+    if not pieces or not kw:
+        return {}
+    for p in pieces:  # never start in a scene before the one the piece's first word is in
+        first = next((w for w in kw if w["t1"] > p["src0"]), None)
+        if first is not None:
+            c = max((x for x in scene_starts if x <= first["t0"] + 0.01), default=0.0)
+            if p["src0"] < c < p["src1"]:
+                p["src0"] = c
+    p0, pn = pieces[0], pieces[-1]
+    w0 = next((w for w in kw if w["t1"] > p0["src0"]), kw[0])
+    scene = max((x for x in scene_starts if x <= w0["t0"] + 0.01), default=0.0)
+    lo = max([scene, 0.0] + [b + 0.03 for _a, b in forbidden if b <= w0["t0"]])
+    onset = onset_back(env, w0["t0"], floor, lo=lo, hop=hop)
+    p0["src0"] = max(lo, min(p0["src0"], onset - lead_in))
+    wl = kw[-1]
+    ve = voice_end(env, wl["t1"], floor, hi=duration, hop=hop)
+    hi = min([duration] + [a - 0.03 for a, _b in forbidden if a >= wl["t1"] - 1e-6])
+    pn["src1"] = min(hi, max(pn["src1"], ve + max(post_roll, tail)))
+    nxt = words[wl["i"] + 1] if wl["i"] + 1 < len(words) else None
+    text = next((s["text"] for s in sents if s["id"] == sent_of[wl["i"]]), "")
+    info = {
+        "onset": round(onset, 4),
+        "scene_start": round(scene, 4),
+        "first_word_t0": w0["t0"],
+        "voice_end": round(ve, 4),
+        "last_word_t1": wl["t1"],
+        "sentence_end": bool(SENTENCE_END.search(text.rstrip()) or nxt is None or nxt["t0"] - wl["t1"] >= 0.4),
+    }
+    return edge_report(pieces, info, duration)
+
+
+def edge_report(pieces: list[dict], info: dict, duration: float) -> dict:
+    """The final lead-in and tail (after the frame snap): ``lead_s`` (first piece start to the onset), ``tail_s`` (last word
+    to the end of the last piece), ``source_end_s`` (last word to the source end)."""
+    if not info or not pieces:
+        return info
+    return {
+        **info,
+        "lead_s": round(max(0.0, info["onset"] - pieces[0]["src0"]), 3),
+        "tail_s": round(pieces[-1]["src1"] - info["last_word_t1"], 3),
+        "source_end_s": round(duration - info["last_word_t1"], 3),
+    }
+
+
+# ------------------------------------------------------------------------------------------------ the gate
+
+
+def edges_gate(
+    edl: dict,
+    env: np.ndarray,
+    *,
+    min_tail_s: float,
+    master_s: float,
+    last_word_out_s: float,
+    bus_env: np.ndarray | None = None,
+    black_ok: bool | None = None,
+    hop: float = HOP,
+) -> tuple[bool, dict]:
+    """The qa gate ``edges_clean`` on the finished edit; ``env`` is the source voice's envelope, ``bus_env`` the finished
+    voice's (``work/voice_bus.wav``). Start: the first piece starts at least ``MIN_START_LEAD`` before the voice onset, at or
+    after the scene start, the first 0.15 s of the voice are quiet, no black frames in the first 0.2 s. End: the last kept
+    word is a sentence end at least ``MIN_SOURCE_END`` before the source end, the level drops under floor + 6 dB within the
+    tail, the master runs at least ``min_tail_s`` past the word, the last 0.25 s of the voice are quiet. A fragment the user
+    kept (``edits.json`` ``keep``; ``edges.override``) is reported, not failed."""
+    e = edl.get("edges") or {}
+    pieces = edl["pieces"]
+    floor = floor_db(env)
+    thr = floor + VOICED_DB
+    override = bool(e.get("override"))
+    src0, src1 = float(pieces[0]["src0"]), float(pieces[-1]["src1"])
+    voiced_at_start = len(env) > 0 and bool(np.any(env[_i(src0, len(env), hop) : _i(src0, len(env), hop) + 3] > thr))
+    if voiced_at_start:
+        onset = onset_back(env, src0, floor, lo=0.0, hop=hop)
+        lead = onset - src0
+    else:
+        onset = onset_after(env, src0, floor, hop=hop)
+        lead = float("inf") if onset is None else onset - src0
+    start = {
+        "lead_s": None if lead == float("inf") else round(lead, 3),
+        "lead_ok": lead >= MIN_START_LEAD - 1e-6,
+        "scene_ok": src0 >= float(e.get("scene_start", 0.0)) - 1e-3,
+    }
+    if bus_env is not None and len(bus_env):
+        bthr = floor_db(bus_env) + VOICED_DB
+        start["bus_ok"] = bool(np.max(bus_env[: max(1, int(round(BUS_HEAD_S / hop)))]) <= bthr)
+    if black_ok is not None:
+        start["black_ok"] = bool(black_ok)
+    start["ok"] = all(v for k, v in start.items() if k.endswith("_ok"))
+    t1 = float(e.get("last_word_t1", src1))
+    a, b = _i(t1, len(env), hop), _i(src1, len(env), hop) + 1
+    end = {
+        "tail_s": round(master_s - last_word_out_s, 3),
+        "tail_ok": master_s - last_word_out_s >= min_tail_s - 1e-6,
+        "source_end_ok": float(edl.get("source_duration", 0.0)) - t1 >= MIN_SOURCE_END - 1e-6 or override,
+        "sentence_ok": bool(e.get("sentence_end", True)) or override,
+        "quiet_ok": bool(len(env) == 0 or np.any(env[a:b] <= thr)) or override,
+    }
+    if bus_env is not None and len(bus_env):
+        bthr = floor_db(bus_env) + VOICED_DB
+        end["bus_ok"] = bool(np.max(bus_env[-max(1, int(round(BUS_TAIL_S / hop))) :]) <= bthr) or override
+    end["ok"] = all(v for k, v in end.items() if k.endswith("_ok"))
+    return bool(start["ok"] and end["ok"]), {"start": start, "end": end, "override": override}

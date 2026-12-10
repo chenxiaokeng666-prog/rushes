@@ -121,6 +121,12 @@ GATE_HELP: dict[str, GateHelp] = {
         "A pause between words is longer than qa.max_pause.",
         "Lower cut.max_pause so the cut removes it, or raise qa.max_pause.",
     ),
+    "edges_clean": GateHelp(
+        "The video starts or ends too abruptly: {edges_problem}.",
+        "Raise cut.lead_in / cut.tail (or cut.pre_roll / cut.post_roll) so there is a beat before the first and after the "
+        "last word; if the recording itself stops in the middle of a sentence, drop that sentence (it is dropped "
+        "automatically unless edits.json keeps it) or set qa.min_tail_s lower.",
+    ),
     "platform_*": GateHelp(
         "The video is longer than a target platform allows.",
         "Cut it shorter (cut.max_pause, retakes.enabled, or remove sections in edits.json), or take that platform out of "

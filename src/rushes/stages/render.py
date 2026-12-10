@@ -28,6 +28,7 @@ from ..render.compose import (
     compose_window,
     concat_windows,
     conform_bumper,
+    edge_fades,
     encode_delivery,
     join_audio,
 )
@@ -226,6 +227,9 @@ def window_path(
                 frames=frames,
                 audio_bitrate=audio_bitrate or ctx.p("render.audio_bitrate", "384k"),
                 colour=colour,
+                fades=edge_fades(
+                    float(edl.get("fade_in_s") or 0), float(edl.get("fade_out_s") or 0), intro_frames / f, edit_frames / f
+                ),
             )
             used = {"accel": choice.accel, "encoder": choice.encoder}
             break
@@ -265,6 +269,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         float(ing.get("offsets", {}).get("main", 0.0)),
         colour,
         load_moves(ctx),
+        edge_fades(float(edl.get("fade_in_s") or 0), float(edl.get("fade_out_s") or 0), 0.0, float(edl["runtime"])),
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)
     used = fastpath.encode(ctx, graph, inputs, master_audio(ctx), fps, frames, ctx.o("master.mp4"), colour)

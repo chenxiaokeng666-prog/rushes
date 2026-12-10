@@ -16,6 +16,7 @@ import math
 import re
 from pathlib import Path
 
+from .. import edges as edgelib
 from .. import trims as trimlib
 from ..artifacts import read_artifact, write_artifact
 from ..lint import chapters as lint_chapters
@@ -27,7 +28,9 @@ CUT_FLAGS = {"retake", "filler", "editor", "fragment", "false_start", "tangent",
 
 
 def build_pieces(words: list[dict], kept_sids: set[int], sents: list[dict], E: dict) -> list[dict]:
-    """Kept words -> pieces [{src0, src1, sids}]. Pauses above max_pause are tightened; cut speech is never re-included."""
+    """Kept words -> pieces [{src0, src1, sids}]. Pauses above max_pause are tightened; cut speech is never re-included.
+    After a key point (``E["key_sids"]``, see ``rushes.edges.KeyPoints``) a pause up to ``E["key_pause"]`` stays whole, and
+    a longer one is tightened to ``E["key_post"]`` of quiet instead of ``post_roll``."""
     sent_of = {}
     for s in sents:
         for i in range(s["w0"], s["w1"] + 1):
@@ -35,6 +38,8 @@ def build_pieces(words: list[dict], kept_sids: set[int], sents: list[dict], E: d
     kw = [w for w in words if sent_of.get(w["i"]) in kept_sids]
     cutw = sorted((w["t0"], w["t1"]) for w in words if sent_of.get(w["i"]) not in kept_sids)
     pre, post, maxp = E["pre_roll"], E["post_roll"], E["max_pause"]
+    keys = E.get("key_sids") or set()
+    key_max, key_post = max(maxp, E.get("key_pause", maxp)), max(post, E.get("key_post", post))
 
     def lo_bound(t: float) -> float:
         b = 0.0
@@ -59,12 +64,13 @@ def build_pieces(words: list[dict], kept_sids: set[int], sents: list[dict], E: d
         p = cur["last"]
         contiguous = w["i"] == p["i"] + 1
         gap = w["t0"] - p["t1"]
-        if contiguous and gap <= maxp:
+        key = sent_of[p["i"]] in keys and sid != sent_of[p["i"]]  # the pause after a key point's last word
+        if contiguous and gap <= (key_max if key else maxp):
             cur["last"] = w
             if sid != cur["sids"][-1]:
                 cur["sids"].append(sid)
             continue
-        cur["src1"] = min(p["t1"] + post, hi_bound(p["t1"]), (w["t0"] - 0.05) if contiguous else 1e12)
+        cur["src1"] = min(p["t1"] + (key_post if key else post), hi_bound(p["t1"]), (w["t0"] - 0.05) if contiguous else 1e12)
         pieces.append(cur)
         cur = {"src0": max(w["t0"] - pre, lo_bound(w["t0"]), cur["src1"] if contiguous else 0.0), "sids": [sid], "last": w}
     if cur:
@@ -228,11 +234,17 @@ def validate(
                 ):
                     rej.append(f"boundary {b:.2f}s falls inside kept word '{w['w']}'")
                     break
+    keys, sid_of = E.get("key_sids") or set(), {i: s["id"] for s in sents for i in range(s["w0"], s["w1"] + 1)}
+
+    def allowed(w1: dict, w2: dict) -> float:  # a key point's closing pause may be longer (cut.key_pause)
+        key = sid_of.get(w1["i"]) in keys and sid_of.get(w2["i"]) != sid_of.get(w1["i"])
+        return max(E["max_pause"], E.get("key_pause", 0.0)) if key else E["max_pause"]
+
     inside = [
         round(w2["t0"] - w1["t1"], 2)
         for p in pieces
         for w1, w2 in zip(words, words[1:])
-        if p["src0"] <= w1["t1"] and w2["t0"] <= p["src1"] and w2["t0"] - w1["t1"] > E["max_pause"] + 0.05
+        if p["src0"] <= w1["t1"] and w2["t0"] <= p["src1"] and w2["t0"] - w1["t1"] > allowed(w1, w2) + 0.05
     ]
     if inside:
         rej.append(f"{len(inside)} pauses above {E['max_pause']}s left inside pieces: {inside[:5]}")
@@ -445,20 +457,58 @@ def write_trims(
     write_artifact(ctx.w("trims.json"), "trims", doc)
 
 
+def scene_starts(ctx: Ctx) -> list[float]:
+    """Where the analyze stage found hard picture cuts in the main rush (a scene starts there), in source time."""
+    p = ctx.w("analysis.json")
+    if not p.exists():
+        return []
+    try:
+        main = (jload(p).get("rushes") or {}).get("main") or {}
+        return sorted(float(x["t"]) for x in main.get("scenes") or [])
+    except Exception:  # noqa: BLE001 - scene starts are a safeguard, never a reason to stop the cut
+        return []
+
+
 def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     ing = read_artifact(ctx.w("ingest.json"), "ingest")
     words = read_artifact(ctx.w("words.json"), "words")
     sents = read_artifact(ctx.w("sentences.json"), "sentences")
     flags = {int(k): v for k, v in read_artifact(ctx.w("flags.json"), "flags").items()} if ctx.w("flags.json").exists() else {}
     plan = read_artifact(ctx.w("plan.json"), "plan") if ctx.w("plan.json").exists() else {"chapters": []}
-    E = {k: float(ctx.p(f"cut.{k}")) for k in ("max_pause", "pre_roll", "post_roll", "min_piece", "max_cuts_per_min")}
+    E: dict = {k: float(ctx.p(f"cut.{k}")) for k in ("max_pause", "pre_roll", "post_roll", "min_piece", "max_cuts_per_min")}
     eng = ctx.p("cut.engine", "words")
     if eng == "words" and not words:
         log("cut: no transcript; using the silence engine")
         eng = "silence"
     ed = ctx.edits()
+    warn_edges: list[str] = []
     cut = {k for k, v in flags.items() if CUT_FLAGS & set(v)} | {int(x) for x in ed.get("cut", [])} | set(extra_cut or ())
-    cut -= {int(x) for x in ed.get("keep", [])}
+    keep_ids = {int(x) for x in ed.get("keep", [])}
+    env, floor, frag, key_sids = None, edgelib.FLOOR_MIN, {"start": None, "end": None}, set()
+    if eng == "words" and ctx.w("voice.wav").exists():
+        env = trimlib.envelope_file(ctx.w("voice.wav"), edgelib.HOP)
+        floor = edgelib.floor_db(env)
+        frag = edgelib.edge_fragments(words, sents, env, ing["duration"], floor)
+        key_sids = edgelib.key_points(plan).key_sentences(sents, words, env, floor)
+    E["key_sids"], E["key_pause"], E["key_post"] = (
+        key_sids,
+        float(ctx.p("cut.key_pause", E["max_pause"])),
+        float(ctx.p("cut.key_post", E["post_roll"])),
+    )
+    edge_cut = {v for v in frag.values() if v is not None}
+    for side, sid in frag.items():
+        if sid is None:
+            continue
+        txt = next(x["text"] for x in sents if x["id"] == sid)
+        if sid in keep_ids:
+            warn_edges.append(f"kept sentence {sid} ({txt!r}) although the recording cuts it off at its {side} (edits.json keep)")
+        else:
+            warn_edges.append(
+                f"dropped sentence {sid} ({txt!r}): the recording cuts it off at its {side} with the voice still sounding; "
+                f"keep it with edits.json keep: [{sid}]"
+            )
+    cut |= edge_cut
+    cut -= keep_ids
     kept = {s["id"] for s in sents if s["id"] not in cut}
     db = float(ctx.p("cut.silence_db", -35))
     sent_of = {i: s["id"] for s in sents for i in range(s["w0"], s["w1"] + 1)}
@@ -477,6 +527,13 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         pieces = [{"src0": 0.0, "src1": ing["duration"], "sids": [s["id"] for s in sents]}]
     forbidden = [(w["t0"], w["t1"]) for w in words if sent_of.get(w["i"]) not in kept] if eng == "words" else []
     forbidden += [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
+    edge_info: dict = {}
+    lead_in, tail_beat = float(ctx.p("cut.lead_in", 0.0)), float(ctx.p("cut.tail", 0.0))
+    if eng == "words" and env is not None and pieces:
+        edge_info = edgelib.fit_edges(
+            pieces, words, kept, sents, env, floor, duration=ing["duration"], scene_starts=scene_starts(ctx),
+            lead_in=lead_in, tail=tail_beat, post_roll=E["post_roll"], forbidden=forbidden,
+        )  # fmt: skip
     pieces = merge_small(pieces, E, forbidden)
     snap(pieces, ing["fps"], ing["duration"])
     pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
@@ -493,6 +550,16 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     else:
         rej, warn = [], []
         kept = {s["id"] for s in sents if any(p["src0"] - 0.01 <= s["t0"] and s["t1"] <= p["src1"] + 0.01 for p in pieces)}
+    edge_info = edgelib.edge_report(pieces, edge_info, ing["duration"]) if edge_info else {}
+    if edge_info and any(v in keep_ids for v in frag.values() if v is not None):
+        edge_info["override"] = True
+    warn += warn_edges
+    if edge_info and edge_info["lead_s"] < lead_in - 0.05:
+        warn.append(
+            f"lead-in beat {edge_info['lead_s']:.2f}s, under cut.lead_in {lead_in}s: the source has no room before the first word"
+        )
+    if edge_info and edge_info["tail_s"] < tail_beat - 0.05:
+        warn.append(f"tail beat {edge_info['tail_s']:.2f}s, under cut.tail {tail_beat}s: the source ends or speech follows")
     chs, ch_probs = chapters_out(plan, pieces, sents, kept, total, ctx) if plan.get("chapters") else ([], [])
     if ch_probs:
         warn.append("chapters dropped: " + "; ".join(ch_probs))
@@ -512,6 +579,14 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         "reject": rej,
         "warnings": warn,
     }
+    if edge_info:
+        fade = float(ctx.p("cut.edge_fade", 0.0))
+        edl["edges"] = edge_info
+        edl["lead_s"], edl["tail_s"] = edge_info["lead_s"], edge_info["tail_s"]
+        edl["fade_in_s"] = (
+            fade if fade and edge_info["lead_s"] < lead_in - 0.05 else 0.0
+        )  # picture fades where the source has no room
+        edl["fade_out_s"] = fade if fade and edge_info["tail_s"] < tail_beat - 0.05 else 0.0
     if removed:
         edl["trimmed_words"] = sorted(removed)  # word-level trims (work/trims.json): captions leave these words out
     write_artifact(ctx.w("edl.json"), "edl", edl)
@@ -542,6 +617,7 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         "work/sentences.json",
         "work/flags.json",
         "work/plan.json",
+        "work/analysis.json",
         "work/transcribe.json",
         "work/voice.wav",
         TAKE_EDITS,

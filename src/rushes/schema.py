@@ -187,6 +187,35 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_pause": (F, "Pauses longer than this (s) are tightened.", {"minimum": 0.1}),
         "pre_roll": (F, "Seconds kept before speech starts (breath).", {"minimum": 0}),
         "post_roll": (F, "Seconds kept after speech ends (beat).", {"minimum": 0}),
+        "lead_in": (
+            F,
+            "Quiet kept before the first word of the video (s): the lead-in beat. Taken from the source's room before "
+            "the voice, never before the scene start; 0 starts on the first breath.",
+            {"minimum": 0, "maximum": 5},
+        ),
+        "tail": (
+            F,
+            "Quiet kept after the last word of the video (s): the tail beat. Taken from the source after the voice, "
+            "never into speech the cut removes or past the source's end.",
+            {"minimum": 0, "maximum": 5},
+        ),
+        "key_pause": (
+            F,
+            "A pause after a key point (a question, a stressed return; the plan's salience when there is one) up to this "
+            "long (s) is kept whole, so emphasis lands; keep it at or under qa.max_pause.",
+            {"minimum": 0},
+        ),
+        "key_post": (
+            F,
+            "A longer pause after a key point is tightened to this much quiet after the last word (s), not post_roll.",
+            {"minimum": 0},
+        ),
+        "edge_fade": (
+            F,
+            "Where the source has less room than lead_in or tail, the picture fades up from / down to black over this "
+            "long (s) instead; 0 = never fade.",
+            {"minimum": 0, "maximum": 5},
+        ),
         "min_piece": (F, "No kept piece shorter than this (s); shorter ones merge into a neighbour.", {"minimum": 0}),
         "fade_ms": (I, "Audio fade at every cut, in ms (avoids clicks).", {"minimum": 0, "maximum": 500}),
         "silence_db": (F, "silence/auto-editor engines: level (dBFS) below which audio counts as silence.", {"maximum": 0}),
@@ -806,6 +835,11 @@ SPEC: dict[str, dict[str, tuple]] = {
         "max_freeze": (F, "Longest allowed frozen-picture run (s); 0 = do not check.", {"minimum": 0}),
         "av_sync_ms": (F, "Maximum audio/video duration difference (ms).", {"minimum": 0}),
         "max_pause": (F, "Longest pause left between words in the master (s).", {"minimum": 0}),
+        "min_tail_s": (
+            F,
+            "edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word.",
+            {"minimum": 0},
+        ),
         "contact_sheet": (B, "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance.", {}),
         "warn_only": (L, "Gate names that warn instead of failing.", {"items": {"type": S}}),
         "min_crest": (

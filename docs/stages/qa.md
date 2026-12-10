@@ -33,6 +33,7 @@ Every gate is a measurement against a number, so the same master always gets the
 | `no_black` | No black run of `qa.max_black` seconds or more, except in the last 3 seconds. |
 | `no_freeze` | No frozen picture for `qa.max_freeze` seconds (only when above 0). |
 | `pauses` | No gap between words longer than `qa.max_pause`. |
+| `edges_clean` | The video neither starts in the first word nor ends on the last (words-engine edits). Start: the first piece begins at least 0.1 s before the voice's onset on the source envelope, at or after the scene start, the first 0.15 s of the finished voice (`work/voice_bus.wav`) are quiet, and the first 0.2 s have no black run of 0.1 s. End: the last kept word is a sentence end and ends at least 0.15 s before the source's end, the level falls under the floor + 6 dB inside the tail, the master runs at least `qa.min_tail_s` (0.3) past the word, and the last 0.25 s of the finished voice are quiet. A cut-off sentence kept on purpose (`edits.json` `keep`) is listed in `info.edges.override`, not failed. Details in `qa.json` `info.edges`. |
 | `platform_<name>` | Duration within the platform's limit, for platforms whose orientation matches the master. |
 | `edl_valid` | The edit list has no validator rejections. |
 | `scan_clean` | `scan` left nothing to review. |

@@ -310,6 +310,19 @@ def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, c
     tmp.replace(dst)
 
 
+def edge_fades(fade_in: float, fade_out: float, start_s: float, edit_s: float) -> list[str]:
+    """The picture fade-up and fade-down of the edit (``edl.json`` ``fade_in_s`` / ``fade_out_s``: the source had no room
+    for the lead-in or tail beat), as ffmpeg filters on the output timeline: the edit runs ``start_s`` (an intro before it)
+    for ``edit_s`` seconds. Empty when both are 0."""
+    out = []
+    if fade_in > 0:
+        out.append(f"fade=t=in:st={start_s:.6f}:d={min(fade_in, edit_s / 2):.6f}")
+    if fade_out > 0:
+        d = min(fade_out, edit_s / 2)
+        out.append(f"fade=t=out:st={start_s + edit_s - d:.6f}:d={d:.6f}")
+    return out
+
+
 def encode_delivery(
     src: Path,
     audio: Path,
@@ -320,12 +333,14 @@ def encode_delivery(
     frames: int,
     audio_bitrate: str = "384k",
     colour: Colour | None = None,
+    fades: list[str] | None = None,
 ) -> None:
     """The single lossy encode: the lossless picture (an ffconcat list of parts, or one file), re-stamped on the
-    exact CFR grid, plus the finished audio padded or cut to the picture's duration; colour tags on the output."""
+    exact CFR grid, plus the finished audio padded or cut to the picture's duration; colour tags on the output.
+    ``fades``: ``edge_fades`` filters, applied on the re-stamped picture."""
     r = fps_rational(fps)
     rate = f"{r.numerator}/{r.denominator}"
-    vf = [f"setpts=N/({rate})/TB", "format=yuv420p", *enc.vf_tail]
+    vf = [f"setpts=N/({rate})/TB", *(fades or []), "format=yuv420p", *enc.vf_tail]
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
     demux = ["-f", "concat", "-safe", "0"] if Path(src).suffix == ".ffconcat" else []
     cmd = ["ffmpeg", "-v", "error", "-y", *enc.pre, *demux, "-i", str(src), "-i", str(audio), "-map", "0:v", "-map", "1:a"]

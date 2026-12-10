@@ -111,6 +111,11 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `max_pause` | number | 0.1.. | Pauses longer than this (s) are tightened. |
 | `pre_roll` | number | 0.. | Seconds kept before speech starts (breath). |
 | `post_roll` | number | 0.. | Seconds kept after speech ends (beat). |
+| `lead_in` | number | 0..5 | Quiet kept before the first word of the video (s): the lead-in beat. Taken from the source's room before the voice, never before the scene start; 0 starts on the first breath. |
+| `tail` | number | 0..5 | Quiet kept after the last word of the video (s): the tail beat. Taken from the source after the voice, never into speech the cut removes or past the source's end. |
+| `key_pause` | number | 0.. | A pause after a key point (a question, a stressed return; the plan's salience when there is one) up to this long (s) is kept whole, so emphasis lands; keep it at or under qa.max_pause. |
+| `key_post` | number | 0.. | A longer pause after a key point is tightened to this much quiet after the last word (s), not post_roll. |
+| `edge_fade` | number | 0..5 | Where the source has less room than lead_in or tail, the picture fades up from / down to black over this long (s) instead; 0 = never fade. |
 | `min_piece` | number | 0.. | No kept piece shorter than this (s); shorter ones merge into a neighbour. |
 | `fade_ms` | integer | 0..500 | Audio fade at every cut, in ms (avoids clicks). |
 | `silence_db` | number | ..0 | silence/auto-editor engines: level (dBFS) below which audio counts as silence. |
@@ -325,6 +330,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `max_freeze` | number | 0.. | Longest allowed frozen-picture run (s); 0 = do not check. |
 | `av_sync_ms` | number | 0.. | Maximum audio/video duration difference (ms). |
 | `max_pause` | number | 0.. | Longest pause left between words in the master (s). |
+| `min_tail_s` | number | 0.. | edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word. |
 | `contact_sheet` | boolean |  | Write out/contact.jpg (one frame every few seconds) for a quick human or model glance. |
 | `warn_only` | array |  | Gate names that warn instead of failing. |
 | `min_crest` | number | 0.. | Voice chain crest gate: the voice's crest (sample peak and 400 ms window median over speech RMS) must be at least this (dB). Natural speech is 13-16; limiter-flattened speech 8-10. |

@@ -1,0 +1,510 @@
+"""PACE (#52, #53): how an edit begins and ends. Synthetic envelopes and words only."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from rushes import align, edges
+from rushes.stages.cut import build_pieces
+from rushes.stages.transcribe import sentences_from_words
+
+HOP = 0.01
+E = {"max_pause": 0.9, "pre_roll": 0.35, "post_roll": 0.45, "min_piece": 0.6, "max_cuts_per_min": 99}
+
+
+def env_of(total: float, voiced: list[tuple[float, float]], floor: float = -60.0, level: float = -25.0) -> np.ndarray:
+    e = np.full(int(round(total / HOP)), floor)
+    for a, b in voiced:
+        e[int(round(a / HOP)) : int(round(b / HOP))] = level
+    return e
+
+
+def words_of(spec: list[tuple[str, float, float]], aligned: bool = True) -> list[dict]:
+    return [{"w": w, "t0": a, "t1": b, "i": i, "aligned": aligned} for i, (w, a, b) in enumerate(spec)]
+
+
+# ------------------------------------------------------------------ digits for the aligner
+
+
+def test_spell_years_and_numbers():
+    assert align.spell_number("2023") == "twenty twenty three"
+    assert align.spell_number("1999") == "nineteen ninety nine"
+    assert align.spell_number("2000") == "two thousand"
+    assert align.spell_number("2007") == "two thousand seven"
+    assert align.spell_number("42") == "forty two"
+    assert align.spell_number("1,250") == "one thousand two hundred fifty"
+    assert align.spell_number("3.5") == "three point five"
+    assert align.spell_number("10%") == "ten percent"
+    assert align.spell_number("3rd") == "third"
+    assert align.spell_number("hello") == "hello"
+
+
+def test_digits_have_tokens():
+    assert align.tokens_of("2023") == align.tokens_of("twenty twenty three")
+    assert len(align.tokens_of("2023")) == len("TWENTYTWENTYTHREE")
+    assert align.tokens_of("Uh,") == [align._IDX["U"], align._IDX["H"]]
+
+
+@given(st.integers(min_value=0, max_value=10**9))
+def test_every_integer_spells_to_letters(n):
+    s = align.spell_number(str(n))
+    assert s and s.replace(" ", "").isalpha()
+    assert align.tokens_of(str(n))
+
+
+# ------------------------------------------------------------------ onset and offset on the envelope
+
+
+def test_onset_back_finds_the_start_of_the_voiced_run():
+    e = env_of(5.0, [(1.0, 2.0)])
+    floor = edges.floor_db(e)
+    assert edges.onset_back(e, 1.6, floor) == pytest.approx(1.0, abs=0.02)  # a late word time walks back to the real start
+
+
+def test_onset_back_never_goes_before_the_limit():
+    e = env_of(5.0, [(0.0, 2.0)])
+    assert edges.onset_back(e, 1.0, edges.floor_db(e), lo=0.4) >= 0.4
+
+
+def test_onset_back_a_run_that_never_ends_keeps_the_time():
+    e = env_of(5.0, [(0.0, 5.0)])
+    assert edges.onset_back(e, 3.0, edges.floor_db(e), max_back=1.0) == 3.0
+
+
+def test_voice_end_walks_forward():
+    e = env_of(5.0, [(1.0, 2.5)])
+    assert edges.voice_end(e, 2.0, edges.floor_db(e)) == pytest.approx(2.5, abs=0.03)
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.floats(0.5, 3.0), st.floats(0.2, 1.5), st.floats(0.0, 0.5))
+def test_onset_back_is_between_limit_and_time(a, d, late):
+    e = env_of(8.0, [(a, a + d)])
+    t = min(a + d - 0.05, a + late)
+    got = edges.onset_back(e, t, edges.floor_db(e), lo=0.0)
+    assert 0.0 <= got <= t + 1e-9
+    assert got == pytest.approx(a, abs=0.03)
+
+
+# ------------------------------------------------------------------ an edge fragment
+
+
+def _tail_words(end: float, fragment: bool):
+    spec = [
+        ("We", 1.0, 1.2),
+        ("have", 1.3, 1.5),
+        ("more", 1.6, 1.8),
+        ("data.", 1.9, 2.3),
+        ("And", 3.0, 3.2),
+        ("then", 3.3, 3.5),
+        ("we", 3.6, end if fragment else 3.8),
+    ]
+    return words_of(spec)
+
+
+def test_end_fragment_is_found_by_position_and_energy():
+    w = _tail_words(6.0, True)
+    s = sentences_from_words(w)
+    e = env_of(6.0, [(1.0, 2.3), (3.0, 6.0)])
+    got = edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e))
+    assert got == {"start": None, "end": s[-1]["id"]}
+
+
+def test_a_clean_ending_is_not_a_fragment():
+    w = _tail_words(6.0, False)
+    s = sentences_from_words(w)
+    e = env_of(6.0, [(1.0, 2.3), (3.0, 3.8)])
+    assert edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e)) == {"start": None, "end": None}
+
+
+def test_a_word_ending_near_the_end_in_silence_is_not_a_fragment():
+    w = _tail_words(6.0, True)
+    s = sentences_from_words(w)
+    e = env_of(6.0, [(1.0, 2.3), (3.0, 3.8)])  # the audio is already quiet at the end
+    assert edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e))["end"] is None
+
+
+def test_start_fragment_mirrors_the_end():
+    w = words_of([("rest", 0.0, 0.3), ("of", 0.35, 0.5), ("it.", 0.55, 0.9), ("New", 2.0, 2.3), ("one.", 2.4, 2.8)])
+    s = sentences_from_words(w)
+    e = env_of(4.0, [(0.0, 0.9), (2.0, 2.8)])
+    got = edges.edge_fragments(w, s, e, 4.0, edges.floor_db(e))
+    assert got["start"] == s[0]["id"] and got["end"] is None
+
+
+def test_the_only_sentence_is_never_dropped():
+    w = words_of([("one", 0.0, 0.3), ("two", 0.4, 6.0)])
+    s = sentences_from_words(w)
+    e = env_of(6.0, [(0.0, 6.0)])
+    assert edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e)) == {"start": None, "end": None}
+
+
+def test_open_tail_splits_at_the_last_long_pause():
+    w = words_of(
+        [
+            ("We", 1.0, 1.2),
+            ("have", 1.3, 1.5),
+            ("longer", 1.6, 1.9),
+            ("series", 2.0, 2.4),
+            ("and", 3.3, 3.5),
+            ("we", 3.6, 3.7),
+            ("have", 3.8, 5.0),
+        ]
+    )
+    plain = sentences_from_words(w)
+    assert len(plain) == 1
+    s = sentences_from_words(w, end_t=5.05)
+    assert [x["text"] for x in s] == ["We have longer series", "and we have"]
+    assert s[0]["w1"] + 1 == s[1]["w0"] and [x["id"] for x in s] == [0, 1]
+
+
+def test_open_tail_not_split_when_the_take_ends_cleanly():
+    w = words_of(
+        [("We", 1.0, 1.2), ("have", 1.3, 1.5), ("longer", 1.6, 1.9), ("series", 2.0, 2.4), ("and", 3.3, 3.5), ("so", 3.6, 3.9)]
+    )
+    assert len(sentences_from_words(w, end_t=9.0)) == 1
+
+
+# ------------------------------------------------------------------ fitting the edges
+
+
+def test_fit_edges_lead_in_tail_and_scene_start():
+    # a black card until 9.943; the voice starts at 10.0 but the transcript says 10.7 (unaligned)
+    w = words_of(
+        [("twenty", 10.7, 11.0), ("was", 11.2, 11.4), ("it.", 11.5, 12.0), ("Next", 14.0, 14.3), ("up.", 14.4, 14.9)],
+        aligned=False,
+    )
+    s = sentences_from_words(w)
+    e = env_of(16.0, [(10.0, 12.05), (14.0, 14.95)], floor=-70.0)
+    sents_kept = {x["id"] for x in s}
+    pieces = build_pieces(w, sents_kept, s, E)
+    info = edges.fit_edges(
+        pieces,
+        w,
+        sents_kept,
+        s,
+        e,
+        edges.floor_db(e),
+        duration=16.0,
+        scene_starts=[9.943],
+        lead_in=0.8,
+        tail=0.7,
+        post_roll=0.45,
+        forbidden=[],
+    )
+    assert pieces[0]["src0"] >= 9.943 - 1e-9  # never before the scene start
+    assert info["onset"] == pytest.approx(10.0, abs=0.03)  # the envelope, not the late word time
+    assert pieces[0]["src0"] < info["onset"]
+    assert pieces[-1]["src1"] - 14.9 >= 0.69 and info["tail_s"] >= 0.69
+
+
+def test_fit_edges_lead_in_uses_the_room_there_is():
+    w = words_of([("Hello", 5.0, 5.4), ("there.", 5.5, 6.0)])
+    s = sentences_from_words(w)
+    e = env_of(10.0, [(5.0, 6.05)])
+    pieces = build_pieces(w, {0}, s, E)
+    info = edges.fit_edges(
+        pieces,
+        w,
+        {0},
+        s,
+        e,
+        edges.floor_db(e),
+        duration=10.0,
+        scene_starts=[],
+        lead_in=0.8,
+        tail=0.7,
+        post_roll=0.45,
+        forbidden=[],
+    )
+    assert info["lead_s"] == pytest.approx(0.8, abs=0.03)
+    assert info["tail_s"] >= 0.65
+
+
+def test_fit_edges_tail_is_limited_by_the_source_end_and_cut_speech():
+    w = words_of([("Hello", 1.0, 1.4), ("there.", 1.5, 2.0), ("Cut", 2.2, 2.5), ("me.", 2.6, 3.0)])
+    s = sentences_from_words(w)
+    e = env_of(5.0, [(1.0, 2.05), (2.2, 3.0)])
+    pieces = build_pieces(w, {0}, s, E)
+    info = edges.fit_edges(
+        pieces,
+        w,
+        {0},
+        s,
+        e,
+        edges.floor_db(e),
+        duration=5.0,
+        scene_starts=[],
+        lead_in=0.8,
+        tail=0.7,
+        post_roll=0.45,
+        forbidden=[(2.2, 3.0)],
+    )
+    assert pieces[-1]["src1"] <= 2.2 - 0.03 + 1e-9
+    assert info["tail_s"] < 0.7
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.floats(0.3, 6.0), st.floats(0.3, 2.0), st.floats(0.0, 3.0), st.floats(0.0, 1.0), st.floats(0.0, 1.0))
+def test_fit_edges_invariants(start, dur, scene, lead_in, tail):
+    end = start + dur
+    w = words_of([("a", start, start + dur / 2), ("b.", start + dur / 2 + 0.05, end)])
+    s = sentences_from_words(w)
+    total = end + 3.0
+    e = env_of(total, [(start, end)])
+    pieces = build_pieces(w, {0}, s, E)
+    edges.fit_edges(
+        pieces,
+        w,
+        {0},
+        s,
+        e,
+        edges.floor_db(e),
+        duration=total,
+        scene_starts=[min(scene, start - 0.01)],
+        lead_in=lead_in,
+        tail=tail,
+        post_roll=0.3,
+        forbidden=[],
+    )
+    p = pieces[0]
+    assert p["src0"] >= min(scene, start - 0.01) - 1e-9 and p["src0"] >= 0
+    assert p["src1"] <= total + 1e-9 and p["src0"] < p["src1"]
+    assert p["src0"] <= start + 1e-9 and p["src1"] >= end - 1e-9
+
+
+# ------------------------------------------------------------------ key points keep their pause
+
+
+def test_a_key_pause_is_kept_longer_than_a_plain_one():
+    w = words_of(
+        [("One", 1.0, 1.3), ("two.", 1.4, 1.8), ("Three", 2.9, 3.2), ("four.", 3.3, 3.7), ("Five", 4.8, 5.1), ("six.", 5.2, 5.6)]
+    )
+    s = sentences_from_words(w)
+    plain = build_pieces(w, {0, 1, 2}, s, E)
+    key = build_pieces(w, {0, 1, 2}, s, {**E, "key_sids": {0}, "key_pause": 1.3, "key_post": 0.7})
+    assert len(plain) == 3  # a 1.1 s pause is above max_pause 0.9: cut
+    assert len(key) == 2 and key[0]["src1"] > 3.5 - 1  # after sentence 0 the 1.1 s pause stays whole
+    assert key[0]["src1"] >= 3.2  # ... through to the next sentence
+
+
+def test_rules_pick_questions_and_stressed_returns():
+    w = words_of(
+        [
+            ("Why", 1.0, 1.2),
+            ("does", 1.3, 1.5),
+            ("it", 1.6, 1.7),
+            ("work?", 1.8, 2.2),
+            ("Because", 3.0, 3.4),
+            ("it", 3.5, 3.6),
+            ("does.", 3.7, 4.1),
+            ("Then", 4.9, 5.1),
+            ("this.", 5.2, 5.6),
+        ]
+    )
+    s = sentences_from_words(w)
+    e = env_of(7.0, [(1.0, 2.2), (3.0, 4.1), (4.9, 5.6)])
+    e[490:510] = -10.0  # "Then" is stressed after the pause
+    keys = edges.RulesKeyPoints().key_sentences(s, w, e, edges.floor_db(e))
+    assert 0 in keys  # a question: the answer follows after a beat
+    assert 1 in keys  # a pause before a stressed word
+    assert 2 not in keys
+
+
+def test_salience_source_reads_plan_scores():
+    src = edges.key_points({"salience": [{"id": 3, "score": 0.9}, {"id": 4, "score": 0.1}]})
+    assert src.key_sentences([], [], np.zeros(0), -60.0) == {3}
+    assert isinstance(edges.key_points({}), edges.RulesKeyPoints)
+
+
+# ------------------------------------------------------------------ the gate
+
+
+def _edl(**kw):
+    base = {
+        "pieces": [{"src0": 9.2, "src1": 20.0}],
+        "source_duration": 30.0,
+        "edges": {"last_word_t1": 19.3, "sentence_end": True, "onset": 10.0, "scene_start": 0.0, "override": False},
+    }
+    base["edges"].update(kw)
+    return base
+
+
+def _env():
+    return env_of(30.0, [(10.0, 19.3)], floor=-60.0)
+
+
+def test_gate_passes_a_clean_edit():
+    ok, info = edges.edges_gate(_edl(), _env(), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3)
+    assert ok, info
+
+
+def test_gate_fails_a_start_inside_the_word():
+    edl = _edl()
+    edl["pieces"][0]["src0"] = 10.05
+    ok, info = edges.edges_gate(edl, _env(), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3)
+    assert not ok and info["start"]["ok"] is False
+
+
+def test_gate_fails_before_the_scene_start():
+    ok, info = edges.edges_gate(_edl(scene_start=9.5), _env(), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3)
+    assert not ok and info["start"]["scene_ok"] is False
+
+
+def test_gate_fails_a_short_tail():
+    ok, info = edges.edges_gate(_edl(), _env(), min_tail_s=0.3, master_s=10.5, last_word_out_s=10.3)
+    assert not ok and info["end"]["tail_ok"] is False
+
+
+def test_gate_fails_when_the_voice_runs_to_the_cut():
+    edl = _edl(last_word_t1=19.3)
+    edl["pieces"][0]["src1"] = 19.5
+    e = env_of(30.0, [(10.0, 25.0)])
+    ok, info = edges.edges_gate(edl, e, min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3)
+    assert not ok and info["end"]["quiet_ok"] is False
+
+
+def test_gate_fails_a_word_cut_off_at_the_source_end():
+    ok, info = edges.edges_gate(_edl(last_word_t1=29.95), _env(), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3)
+    assert not ok and info["end"]["source_end_ok"] is False
+
+
+def test_gate_fails_when_not_a_sentence_end():
+    ok, info = edges.edges_gate(_edl(sentence_end=False), _env(), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3)
+    assert not ok and info["end"]["sentence_ok"] is False
+
+
+def test_gate_accepts_a_kept_fragment_when_the_user_says_so():
+    edl = _edl(last_word_t1=29.95, sentence_end=False, override=True)
+    ok, info = edges.edges_gate(edl, _env(), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3)
+    assert ok and info["override"] is True
+
+
+def test_gate_checks_the_voice_bus_edges():
+    bus = env_of(11.0, [(0.05, 10.0)])
+    ok, info = edges.edges_gate(_edl(), _env(), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3, bus_env=bus)
+    assert not ok and info["start"]["bus_ok"] is False
+    bus = env_of(11.0, [(0.5, 10.0)])
+    ok, _ = edges.edges_gate(_edl(), _env(), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3, bus_env=bus)
+    assert ok
+
+
+# ------------------------------------------------------------------ the cut stage end to end (synthetic)
+
+
+def _cut_ctx(tmp_path, spec, voiced, duration, edits=None, scenes=None, aligned=True):
+    import json
+
+    import soundfile as sf
+
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+
+    ctx = Ctx(take=tmp_path, outdir=tmp_path / "run", profile=load("talking-head", hardware="cpu"))
+    words = words_of(spec, aligned)
+    sents = sentences_from_words(words, end_t=duration)
+    ing = {"main": str(tmp_path / "take.mp4"), "duration": duration, "fps": 30.0}
+    ctx.w("words.json").write_text(json.dumps({"schema": "rushes.words/1", "words": words}))
+    ctx.w("sentences.json").write_text(json.dumps({"schema": "rushes.sentences/1", "sentences": sents}))
+    ctx.w("ingest.json").write_text(json.dumps(ing))
+    ctx.w("transcribe.json").write_text(json.dumps({"schema": "rushes.transcribe/1", "engine": "whisper.cpp", "timing": "asr"}))
+    if scenes:
+        main = {"scenes": [{"t": t, "frame": 0, "score": 1.0} for t in scenes]}
+        ctx.w("analysis.json").write_text(json.dumps({"schema": "rushes.analysis/1", "rushes": {"main": main}}))
+    if edits is not None:
+        (tmp_path / "edits.json").write_text(json.dumps(edits))
+    rate = 16000
+    t = np.arange(int(duration * rate)) / rate
+    x = 0.0005 * np.random.default_rng(0).standard_normal(len(t))
+    for a, b in voiced:
+        m = (t >= a) & (t < b)
+        x[m] += 0.3 * np.sin(2 * np.pi * 140 * t[m])
+    sf.write(ctx.w("voice.wav"), x.astype(np.float32), rate)
+    return ctx
+
+
+TAKE = [
+    ("Hello", 2.0, 2.4),
+    ("there", 2.5, 2.9),
+    ("everyone.", 3.0, 3.6),
+    ("Here", 5.0, 5.3),
+    ("is", 5.4, 5.5),
+    ("the", 5.6, 5.7),
+    ("second", 5.8, 6.2),
+    ("point.", 6.3, 6.9),
+    ("And", 8.0, 8.2),
+    ("so", 8.3, 8.5),
+    ("we", 8.6, 9.0),
+]
+VOICE = [(2.0, 3.6), (5.0, 6.9), (8.0, 9.0)]
+
+
+def test_cut_drops_the_fragment_at_the_source_end_and_gives_a_tail(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    ctx = _cut_ctx(tmp_path, TAKE, VOICE, 9.02)
+    edl = build_edl(ctx)
+    assert not edl["reject"]
+    assert any("dropped sentence" in w and "recording cuts it off" in w for w in edl["warnings"])
+    assert 2 not in edl["kept_sentences"] and 1 in edl["kept_sentences"]
+    assert edl["pieces"][-1]["src1"] <= 7.95 and edl["tail_s"] >= 0.45  # the last kept word ends at 6.9
+    assert edl["edges"]["sentence_end"] and edl["lead_s"] >= 0.75 and edl["pieces"][0]["src0"] <= 2.0 - 0.75 + 0.05
+
+
+def test_edits_keep_overrides_the_fragment_drop(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    ctx = _cut_ctx(tmp_path, TAKE, VOICE, 9.02, edits={"keep": [2]})
+    edl = build_edl(ctx)
+    assert 2 in edl["kept_sentences"] and edl["edges"]["override"] is True
+    assert any("kept sentence 2" in w for w in edl["warnings"])
+    assert edl["tail_s"] < 0.1  # the source ends with the voice: nothing to give
+
+
+def test_cut_never_starts_before_the_scene_start(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    ctx = _cut_ctx(tmp_path, TAKE, VOICE, 12.0, scenes=[1.9])
+    edl = build_edl(ctx)
+    assert edl["pieces"][0]["src0"] >= 1.9 - 1e-6 and edl["edges"]["scene_start"] == 1.9
+    assert edl["lead_s"] < 0.8 and edl["fade_in_s"] > 0  # no room: the picture fades up instead
+
+
+def test_a_late_first_word_time_starts_at_the_real_onset(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    late = [("Hello", 2.6, 2.9), *TAKE[1:8]]  # the recogniser says 0.6 s late; the voice starts at 2.0
+    ctx = _cut_ctx(tmp_path, late, VOICE[:2], 12.0, aligned=False)
+    edl = build_edl(ctx)
+    assert edl["pieces"][0]["src0"] < 2.0 and edl["edges"]["onset"] == pytest.approx(2.0, abs=0.03)
+
+
+def test_the_defaults_are_a_natural_rhythm():
+    from rushes.profiles import load
+
+    p = load("talking-head", hardware="cpu")
+    assert p.get("cut.lead_in") >= 0.5 and p.get("cut.tail") >= 0.5
+    assert p.get("cut.max_pause") >= 0.9 and p.get("cut.post_roll") >= 0.4 and p.get("cut.pre_roll") >= 0.3
+    assert p.get("cut.key_pause") <= p.get("qa.max_pause")
+
+
+def test_edge_fades_are_ffmpeg_filters():
+    from rushes.render.compose import edge_fades
+
+    assert edge_fades(0, 0, 0, 10) == []
+    assert edge_fades(0.4, 0.4, 0, 10) == ["fade=t=in:st=0.000000:d=0.400000", "fade=t=out:st=9.600000:d=0.400000"]
+    assert edge_fades(0.4, 0, 2.0, 10) == ["fade=t=in:st=2.000000:d=0.400000"]
+    assert edge_fades(5, 5, 0, 2)[0].endswith("d=1.000000")  # never more than half the edit
+
+
+def test_gate_help_names_the_problem():
+    from rushes.gatehelp import explain
+    from rushes.stages.qa import edges_problem
+
+    info = {"start": {"lead_ok": False, "scene_ok": True}, "end": {"tail_ok": False, "quiet_ok": True}}
+    cause, fix = explain("edges_clean", {"edges_problem": edges_problem(info)})
+    assert "less than 0.1 s before the first word" in cause and "qa.min_tail_s" in cause
+    assert "cut.lead_in" in fix and "cut.tail" in fix

@@ -61,9 +61,11 @@ def video_graph(
     main_offset: float = 0.0,
     colour: Colour | None = None,
     moves: list[Seg] | None = None,
+    fades: list[str] | None = None,
 ) -> str:
     """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``. ``moves`` apply to the
-    main picture only, never to the camera picture-in-picture or the captions."""
+    main picture only, never to the camera picture-in-picture or the captions. ``fades``: ``compose.edge_fades``
+    filters, the last step before the pixel format (captions fade with the picture)."""
     W, H = plan["width"], plan["height"]
     total = sum(p.frames for p in pieces)
     mv = move_filter(moves or [], 0, total)  # on output frames, after the picture plan, before the fit (window path)
@@ -84,6 +86,7 @@ def video_graph(
         g.append(f"[out][cam]overlay={x}:{y}:eof_action=pass[pip]")
         last = "pip"
     tail = [ass_filter(ass, fontsdir)] if ass is not None else []
+    tail += fades or []
     tail.append("format=yuv420p")
     g.append(f"[{last}]" + ",".join(tail) + "[v]")
     return ";".join(g)

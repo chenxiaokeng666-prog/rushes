@@ -241,6 +241,7 @@ def render_draft(dctx: Ctx) -> dict:
     captions last), at the draft size, encoded once with the draft encoder to ``work/draft/draft.mp4``."""
     from . import redact as redact_mod  # noqa: PLC0415
     from .render import fastpath  # noqa: PLC0415
+    from .render.compose import edge_fades  # noqa: PLC0415
     from .stages.render import RENDER_DIR, _bumpers, in_source_order, load_moves, window_path  # noqa: PLC0415
     from .timeline import from_dicts, output_fps  # noqa: PLC0415
 
@@ -259,7 +260,10 @@ def render_draft(dctx: Ctx) -> dict:
             cam = bool(plan.get("pip") and ing.get("cam"))
             off = float(ing.get("offsets", {}).get("main", 0.0))
             fontsdir = dctx.p("brand_values.font_dir") or None
-            graph = fastpath.video_graph(pieces, fps, plan, ass if burn else None, fontsdir, cam, off, colour, load_moves(dctx))
+            fades = edge_fades(float(edl.get("fade_in_s") or 0), float(edl.get("fade_out_s") or 0), 0.0, float(edl["runtime"]))
+            graph = fastpath.video_graph(
+                pieces, fps, plan, ass if burn else None, fontsdir, cam, off, colour, load_moves(dctx), fades
+            )
             inputs = [["-i", ing["main"]]] + ([["-i", ing["cam"]]] if cam else [])
             frames = sum(p.frames for p in pieces if p.frames > 0)
             fastpath.encode(dctx, graph, inputs, dctx.w("mix.wav"), fps, frames, dst, colour, [encoder()], AUDIO_BITRATE)

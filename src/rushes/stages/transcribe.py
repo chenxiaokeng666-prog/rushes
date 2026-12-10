@@ -92,8 +92,10 @@ def asr_plan(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str | Non
     return amode, verbatim_prompt(ctx, amode)
 
 
-def sentences_from_words(words: list[dict], gap: float = 1.6) -> list[dict]:
-    """End a sentence on . ? ! or on a long pause after at least 4 words (unscripted speech runs on)."""
+def sentences_from_words(words: list[dict], gap: float = 1.6, end_t: float | None = None) -> list[dict]:
+    """End a sentence on . ? ! or on a long pause after at least 4 words (unscripted speech runs on). ``end_t`` (the
+    source's duration): a last sentence that runs to it is split at its last long pause (``edges.split_open_tail``), so
+    the cut can drop the cut-off part and keep the complete thought before it."""
     sents, cur = [], []
     for i, w in enumerate(words):
         cur.append(w)
@@ -111,6 +113,10 @@ def sentences_from_words(words: list[dict], gap: float = 1.6) -> list[dict]:
                 }
             )
             cur = []
+    if end_t is not None:
+        from ..edges import split_open_tail  # noqa: PLC0415
+
+        sents = split_open_tail(sents, words, end_t)
     return sents
 
 
@@ -289,6 +295,16 @@ def align_ctc(ctx: Ctx, wav16: Path, words: list[dict]) -> list[dict]:
     return out  # in the recogniser's order: align_words keeps the times monotonic
 
 
+def _voice_seconds(ctx: Ctx) -> float | None:
+    """Duration of the take's voice (the source's end, for a recording that stops mid-sentence), None when unreadable."""
+    try:
+        import soundfile as sf  # noqa: PLC0415
+
+        return float(sf.info(str(ctx.w("voice.wav"))).duration)
+    except Exception:  # noqa: BLE001 - a hint for the sentence split only
+        return None
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     side = _sidecar(ctx.take)
     return [ctx.w("voice.wav")] + ([side] if side else [])
@@ -346,7 +362,7 @@ def transcribe(ctx: Ctx) -> None:
         b = re.sub(r"[^\w]", "", w["w"]).lower()
         if b in proper:
             w["w"] = w["w"].replace(re.sub(r"[^\w]", "", w["w"]), proper[b])
-    sents = sentences_from_words(words, float(ctx.p("transcribe.sentence_gap", 1.6)))
+    sents = sentences_from_words(words, float(ctx.p("transcribe.sentence_gap", 1.6)), _voice_seconds(ctx))
     write_artifact(ctx.w("words.json"), "words", words)
     write_artifact(ctx.w("sentences.json"), "sentences", sents)
     ctx.w("transcript.txt").write_text("\n".join(f"[{s['id']}] {s['t0']:.1f}-{s['t1']:.1f} {s['text']}" for s in sents))

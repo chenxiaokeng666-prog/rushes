@@ -72,9 +72,14 @@ llm = false
 
 [cut]
 engine = "words"
-max_pause = 0.75
-pre_roll = 0.25
-post_roll = 0.32
+max_pause = 0.9              # a natural rhythm, not maximum tightness: shorter pauses stay as spoken
+pre_roll = 0.35
+post_roll = 0.45
+lead_in = 0.8                # a beat of room before the first word; the video never starts on the first breath
+tail = 0.7                   # and after the last word
+key_pause = 1.1              # after a key point a pause up to this stays whole
+key_post = 0.65
+edge_fade = 0.4              # picture fade-up / fade-down where the source has no room for the beats (0 = off)
 min_piece = 0.6
 fade_ms = 30
 silence_db = -35.0
@@ -258,6 +263,7 @@ max_black = 0.5
 max_freeze = 0.0
 av_sync_ms = 100.0
 max_pause = 1.2
+min_tail_s = 0.3
 contact_sheet = true
 warn_only = ["pause_floor"]  # pause_floor: until real-take evidence (VMAF is informational, not a gate)
 min_crest = 9.0

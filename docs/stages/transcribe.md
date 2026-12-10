@@ -68,6 +68,13 @@ pip install "rushes[align]"
 rushes models fetch wav2vec2-base-960h-onnx      # 378 MB, Apache-2.0
 ```
 
+Numbers are spelled out for the aligner ("2023" -> "twenty twenty three", "10%" -> "ten percent", "3rd" -> "third"; a
+four-digit number from 1100 to 2099 reads as a year), because the model reads letters. A take that opens on a number
+used to leave that word unaligned, with the recogniser's late time standing, so the video began inside it.
+
+A last sentence that reaches the end of the recording is split at its last pause of 0.5 s or more (at least three words
+before it), so the cut can drop only the part the recording cuts off (`cut`, "How the video begins and ends").
+
 Without them the transcript keeps the recogniser's times, `cut` lists the trims and keeps them (`why: unaligned`).
 Only English has an alignment model so far; `transcribe.align = ctc` on another language stops (before the recogniser runs) with a fix that names
 it (use `auto` and the trims stay in, or a `transcript.json` sidecar with exact times).

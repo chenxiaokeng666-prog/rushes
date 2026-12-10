@@ -370,6 +370,34 @@
      "description": "Seconds kept after speech ends (beat).",
      "minimum": 0
     },
+    "lead_in": {
+     "type": "number",
+     "description": "Quiet kept before the first word of the video (s): the lead-in beat. Taken from the source's room before the voice, never before the scene start; 0 starts on the first breath.",
+     "minimum": 0,
+     "maximum": 5
+    },
+    "tail": {
+     "type": "number",
+     "description": "Quiet kept after the last word of the video (s): the tail beat. Taken from the source after the voice, never into speech the cut removes or past the source's end.",
+     "minimum": 0,
+     "maximum": 5
+    },
+    "key_pause": {
+     "type": "number",
+     "description": "A pause after a key point (a question, a stressed return; the plan's salience when there is one) up to this long (s) is kept whole, so emphasis lands; keep it at or under qa.max_pause.",
+     "minimum": 0
+    },
+    "key_post": {
+     "type": "number",
+     "description": "A longer pause after a key point is tightened to this much quiet after the last word (s), not post_roll.",
+     "minimum": 0
+    },
+    "edge_fade": {
+     "type": "number",
+     "description": "Where the source has less room than lead_in or tail, the picture fades up from / down to black over this long (s) instead; 0 = never fade.",
+     "minimum": 0,
+     "maximum": 5
+    },
     "min_piece": {
      "type": "number",
      "description": "No kept piece shorter than this (s); shorter ones merge into a neighbour.",
@@ -1432,6 +1460,11 @@
     "max_pause": {
      "type": "number",
      "description": "Longest pause left between words in the master (s).",
+     "minimum": 0
+    },
+    "min_tail_s": {
+     "type": "number",
+     "description": "edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word.",
      "minimum": 0
     },
     "contact_sheet": {
