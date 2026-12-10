@@ -773,7 +773,7 @@ def test_master_offset_is_one_frame_exact_number(tmp_path):
     assert master_offset_s({"out_fps": 30.0}) == 0.0
     assert master_offset_s({"out_fps": 30.0, "lead_pad_s": 0.5, "master_offset_s": 1.0}) == 1.0  # an intro/sting adds here
     pieces = [{"src0": 2.0, "src1": 4.0, "out0": 0.0, "out1": 2.0}]
-    write_cmx_edl(pieces, 30.0, "r", tmp_path / "a.edl", 1.0)
+    write_cmx_edl(pieces, 30.0, "r", tmp_path / "a.edl", offset=1.0)
     assert "00:00:01:00 00:00:03:00" in (tmp_path / "a.edl").read_text()  # record times start at the offset
 
 
@@ -996,11 +996,29 @@ def test_runon_speech_after_the_last_word_gets_a_tail_pad(tmp_path):
     assert edl["tail_pad_s"] >= 0.3 and edl["master_tail_s"] == pytest.approx(edl["tail_pad_s"]) and edl["fade_out_s"] == 0.0
 
 
-def test_a_configured_intro_and_outro_are_planned_into_the_master_time(tmp_path, monkeypatch):
+def test_a_configured_intro_and_outro_are_planned_into_the_master_time(tmp_path):
+    import subprocess
+
     from rushes import timeline
 
-    monkeypatch.setattr("rushes.media.duration", lambda p: 2.0)
-    (tmp_path / "i.mp4").write_bytes(b"x")
+    r = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x36:r=30:d=2.0",
+            "-pix_fmt",
+            "yuv420p",
+            str(tmp_path / "i.mp4"),
+        ],
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("needs ffmpeg")
     assert timeline.planned_bumpers(str(tmp_path / "i.mp4"), None, 30.0) == (2.0, 0.0)
     assert timeline.planned_bumpers(str(tmp_path / "nope.mp4"), str(tmp_path / "i.mp4"), 30.0) == (0.0, 2.0)
     edl = {"out_fps": 30.0, "runtime": 10.0, "master_offset_s": 2.0, "master_tail_s": 1.5}
