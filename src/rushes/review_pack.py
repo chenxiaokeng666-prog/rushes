@@ -44,7 +44,7 @@ from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, _ord_key, assign_ids, can
 from .timeline import _EPS, Piece, from_dicts, master_offset_s, output_fps
 from .util import jload
 
-KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll")
+KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll", "layout")
 PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
@@ -164,6 +164,7 @@ def pack(
     moves: list[dict] | None = None,
     broll: list[dict] | None = None,
     master: dict | None = None,
+    layout: list[dict] | None = None,
 ) -> dict:
     """The review pack of one edit (pure: no file access). ``master``: ``master.json`` (what the render joined in front of
     the edit; every time in the pack is edit time, ``master_offset_s`` is what a player adds).
@@ -489,9 +490,32 @@ def pack(
             bl.append(e)
         bl.sort(key=lambda e: e["out0"])
         out["broll"] = bl
+    if layout:  # face beats (work/layout.json): the same ids the layout stage gave them
+        ly = []
+        for a in layout:
+            e = entry(
+                list(a["key"]),
+                [int(a["f1"]) - int(a["f0"]), a.get("sids") or []],
+                "take",
+                kind="face",
+                out0=_r(a["out0"]),
+                out1=_r(a["out1"]),
+                src=_r(a["src"]),
+                text=str(a.get("text", "")),
+                reason=str(a.get("reason", "")),
+                cues=[str(c) for c in a.get("cues") or []],
+                ref=str(a.get("id", "")),
+                stale="layout" in stale,
+                _ord=[int(a["f0"])],
+            )
+            ly.append(e)
+        ly.sort(key=lambda e: e["out0"])
+        out["layout"] = ly
     for name, entries in out.items():
         if name == "broll":
             assign_ids(entries, lambda e: "broll")
+        elif name == "layout":
+            assign_ids(entries, lambda e: "layout")
         elif name == "moves":
             assign_ids(entries, lambda e: "cover" if e["kind"] in ("cut-cover", "dissolve") else "move")
         elif name == "sound":
@@ -646,6 +670,9 @@ def build(
     brs = read_artifact(work / "broll.json", "broll") if (work / "broll.json").exists() else None
     if brs and brs.get("spans"):
         inputs.append("work/broll.json")
+    lay = read_artifact(work / "layout.json", "layout") if (work / "layout.json").exists() else None
+    if lay and lay.get("appearances"):
+        inputs.append("work/layout.json")
     edits_cut: set[int] = set()
     if take is not None and (Path(take) / "edits.json").exists():
         edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
@@ -691,12 +718,14 @@ def build(
             check("work/sfx.json", "sound:sfx", "sound effects")
     if brs and brs.get("spans"):
         check("work/broll.json", "broll", "B-roll spans")
+    if lay and lay.get("appearances"):
+        check("work/layout.json", "layout", "face beats")
     placement = ((cap or {}).get("placement") or {}).get("cues") or None
     ovs = []
     odir = work / "overlays"
     for f in sorted(odir.glob("*.json")) if odir.is_dir() else []:
-        if f.stem in ("graphics", "broll") or (live is not None and not live(f.stem)):
-            continue  # graphics and B-roll are listed from graphics.json and broll.json, with their own ids
+        if f.stem in ("graphics", "broll", "layout") or (live is not None and not live(f.stem)):
+            continue  # graphics, B-roll and face beats are listed from their own artifacts, with their own ids
         rel = f"work/overlays/{f.name}"
         inputs.append(rel)
         got = [dict(o, owner=o.get("owner") or f.stem) for o in read_artifact(f, "overlays").get("overlays") or []]
@@ -720,6 +749,7 @@ def build(
         moves=(mvs or {}).get("moves") or None,
         broll=(brs or {}).get("spans") or None,
         master=jload(run / "out" / "master.json") if (run / "out" / "master.json").exists() else None,
+        layout=(lay or {}).get("appearances") or None,
     )
     sj = run / "out" / "shorts.json"
     if sj.exists():  # derived from a passed master: listed when the shorts stage ran
@@ -933,6 +963,11 @@ def markdown(p: dict) -> str:
             [e["n"], _idc(e), f"{_tc(e['out0'])}-{_tc(e['out1'])}", f"{e['insert']} ({e['layout']})", e["reason"]]
             for e in p.get("broll") or []
         ],
+    )
+    table(
+        "Face beats",
+        ["n", "id", "output", "why"],
+        [[e["n"], _idc(e), f"{_tc(e['out0'])}-{_tc(e['out1'])}", e["reason"]] for e in p.get("layout") or []],
     )
     table(
         "Captions",

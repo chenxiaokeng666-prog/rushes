@@ -39,6 +39,8 @@ from ..render.moves_io import load_segments, moves_input
 from ..timeline import from_dicts, master_offset_s, output_fps, to_take, words_in_pieces
 from ..util import log
 from .broll import broll_input, load_spans
+from .layout import layout_input
+from .layout import load as load_layout
 
 STOP = set(
     "and the of to my i a an in on at for with but or so that this is was it as from by be are like your our their his her".split()
@@ -664,6 +666,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     paths = [ctx.w("edl.json"), ctx.w("words.json"), ctx.w("ingest.json"), ctx.w("analysis.json"), *overlays_mod.files(ctx)]
     paths += moves_input(ctx)  # faces move with the camera moves (only when one is placed)
     paths += broll_input(ctx)  # the A-roll face is off screen under a B-roll span (only when one is placed)
+    paths += layout_input(ctx)  # inside a face beat the camera face is the face to keep clear of
     paths.append(_caption_edits(ctx))  # caption overrides only: other edits reach captions through the EDL
     try:
         main = json.loads(ctx.w("ingest.json").read_text()).get("main")
@@ -704,6 +707,32 @@ def broll_hidden(spans: list[dict], fps: float | None = None) -> list[tuple[floa
         a, z = float(b["out0"]) + fade, float(b["out1"]) - fade
         if z > a:
             out.append((a, z))
+    return out
+
+
+def face_beats(doc: dict | None) -> list[tuple[float, float]]:
+    """Output intervals of the face beats in a layout.json document (the main picture is off screen there)."""
+    return [(float(a["out0"]), float(a["out1"])) for a in (doc or {}).get("appearances") or []]
+
+
+def beat_faces(analysis: dict | None, pieces: list, doc: dict | None) -> list[dict]:
+    """The camera's face samples inside the face beats, as the full-frame face shows them (through the layout crop)."""
+    beats = face_beats(doc)
+    crop, size = (doc or {}).get("crop"), (doc or {}).get("cam_size")
+    if not beats or not crop or not size:
+        return []
+    cx, cy, cw, ch = (float(v) for v in crop)
+    sw, sh = (float(v) for v in size)
+    out = []
+    for s in faces_in_output(analysis, pieces, role="cam")["samples"]:
+        if not any(a <= s["t"] < b for a, b in beats):
+            continue
+        x, y, w, h = s["box"][:4]
+        x0, y0 = (x * sw - cx) / cw, (y * sh - cy) / ch
+        x1, y1 = ((x + w) * sw - cx) / cw, ((y + h) * sh - cy) / ch
+        x0, y0, x1, y1 = (min(1.0, max(0.0, v)) for v in (x0, y0, x1, y1))
+        if x1 > x0 and y1 > y0:
+            out.append({"t": s["t"], "box": [x0, y0, x1 - x0, y1 - y0]})
     return out
 
 
@@ -795,26 +824,16 @@ def captions(ctx: Ctx) -> None:
     ovs = overlays_mod.floating(overlays_mod.load(ctx))  # a B-roll (base layer) is picture, not a box to avoid
     auto = C.get("place", "auto") == "auto"
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
+    lay = load_layout(ctx)
     bspans = load_spans(ctx)
-    hidden = broll_hidden(bspans, fps)
+    hidden = broll_hidden(bspans, fps) + face_beats(lay)
     pinned = [(float(b["out0"]), float(b["out1"])) for b in bspans]  # the B-roll is the content: captions stay low
     segs = load_segments(ctx)  # the base picture's camera moves: faces sit where the moved frame shows them
     rewrap = lambda ci, m: [" ".join(x[2] for x in ln) for ln in split_lines(chunks[ci], m, C["lines"])]  # noqa: E731
-    placed = (
-        place_cues(
-            cue_list,
-            faces_in_output(analysis, pieces, segs=segs, hidden=hidden),
-            ovs,
-            activity,
-            C,
-            W,
-            H,
-            pinned=pinned,
-            rewrap=rewrap,
-        )
-        if auto
-        else None
-    )
+    faces = faces_in_output(analysis, pieces, segs=segs, hidden=hidden)
+    if lay and lay.get("appearances"):  # inside a face beat: the camera face, full frame
+        faces = {"samples": sorted(faces["samples"] + beat_faces(analysis, pieces, lay), key=lambda x: x["t"])}
+    placed = place_cues(cue_list, faces, ovs, activity, C, W, H, pinned=pinned, rewrap=rewrap) if auto else None
     subs = build_subs(chunks, cfg, W, H, placed, rules, runtime)
     subs.save(str(ctx.w("captions.ass")))
     plain = pysubs2.SSAFile()

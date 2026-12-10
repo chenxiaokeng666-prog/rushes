@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.edits_layout/1",
+  "title": "Presenter appearance vetoes and pins of the take (work/edits_layout.json)",
+  "description": "The layout field of <take>/edits.json alone, copied by the layout stage (only when it holds an entry) so its key follows them and not every other edit.",
+  "type": "object",
+  "required": [
+    "schema",
+    "layout"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.edits_layout/1"
+    },
+    "layout": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "oneOf": [
+          {
+            "properties": {
+              "t": {
+                "type": "number",
+                "minimum": 0,
+                "description": "take time (s) of the appearance's first word (the review pack's layout src)"
+              },
+              "hide": {
+                "const": true,
+                "description": "veto the appearance: the layout stage leaves it on the screen"
+              }
+            },
+            "required": [
+              "t",
+              "hide"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "properties": {
+              "t0": {
+                "type": "number",
+                "minimum": 0,
+                "description": "take time (s): first sentence start of the pinned range"
+              },
+              "t1": {
+                "type": "number",
+                "minimum": 0,
+                "description": "take time (s): the pinned range ends before this"
+              },
+              "layout": {
+                "enum": [
+                  "face",
+                  "screen"
+                ],
+                "description": "face: these sentences show the face (a moved beat); screen: they never do"
+              }
+            },
+            "required": [
+              "t0",
+              "t1",
+              "layout"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -32,6 +32,7 @@ from typing import ClassVar
 
 import numpy as np
 
+from ..events import tick
 from ..ffpipe import Pipe
 from ..media import cfr_filter, fps_rational, probe, video_stream
 from .face import display_size
@@ -688,19 +689,22 @@ def _finish(
                 pre = post.prepare(a16.astype(np.float32) / np.float32(65535), g)
             return y, pre
 
-        def frames() -> Iterator[np.ndarray]:
+        def frames() -> Iterator[tuple[np.ndarray, np.ndarray]]:
             for y, pre in omap(pool, prepared, lows(pool, t), post_ahead):
-                yield post.push(None, y, prepared=pre)  # type: ignore[arg-type]
+                yield post.push(None, y, prepared=pre), y  # type: ignore[arg-type]
 
         def written() -> Iterator[np.ndarray]:
             it = prefetch(frames(), 2)
+            done = 0
             while True:
                 s = time.perf_counter()
                 try:
-                    q = next(it)
+                    q, y = next(it)
                 except StopIteration:
                     return
                 t.add("wait", time.perf_counter() - s)
+                done += 1
+                tick(done, image=y, alpha=q)  # consumer thread keeps the open Events.piece context
                 yield q
 
         s = time.perf_counter()
@@ -963,9 +967,18 @@ def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_siz
                 yield y
 
         gen = prefetch(omap(pool, lifted, ran(), n_lift), n_out)
+
+        def reported() -> Iterator[np.ndarray]:
+            for i, a in enumerate(gen, 1):
+                tick(i)  # relayed to the protocol-2 client while inference is still running
+                yield a
+
+        report = reported()
         try:
-            n = write_alpha(out, gen, lo, req.fps, raw=True)
+            n = write_alpha(out, report, lo, req.fps, raw=True)
+            tick(n, force=True)
         finally:
+            report.close()
             gen.close()
     if n == 0:
         raise EngineError("bad_input", f"{Path(req.proxy).name} has no frames")
