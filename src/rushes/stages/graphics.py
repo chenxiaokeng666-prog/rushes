@@ -40,12 +40,12 @@ from ..engines.graphics import GraphicsReq
 from ..media import count_frames
 from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
 from ..render.camera import moved_box
+from ..render.moves_io import load_segments, moves_input
 from ..templates import BUILTIN_DIR, FONTS_DIR, fill_params, load_spec, resolve
 from ..templates.lint import MIN_CONTRAST, accent_is_text, lint_template, surface_contrast
 from ..timeline import Piece, from_dicts, output_fps, to_output, to_take, words_in_pieces
 from ..util import log
 from .cut import plan_sentence
-from .moves import load_segments, moves_input
 
 DIR = "graphics"
 Z = 20  # above a camera picture-in-picture (camoverlay), below captions (burned last)

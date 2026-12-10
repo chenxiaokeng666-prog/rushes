@@ -105,6 +105,22 @@ def sample(segs: list[Seg], n: int) -> tuple[list[float], list[float], list[floa
     return sc, cx, cy
 
 
+def move_segments(moves: list[dict]) -> list[Seg]:
+    """The renderer's segments for a move list: eased moves as one segment, an explicit ``path`` (``[[frame, scale,
+    cx, cy], ...]``, e.g. a zoom spring or a drawn path) as linear pieces between its keyframes."""
+    segs: list[Seg] = []
+    for m in moves:
+        path = m.get("path")
+        if path:
+            pts = sorted(path, key=lambda q: q[0])
+            for a, b in zip(pts, pts[1:]):
+                segs.append(Seg(int(a[0]), int(b[0]) + 1, float(a[1]), float(b[1]), (a[2], a[3]), (b[2], b[3]), "linear"))
+            continue
+        c0, c1 = m["centre"]
+        segs.append(Seg(int(m["f0"]), int(m["f1"]), float(m["scale0"]), float(m["scale1"]), tuple(c0), tuple(c1), m["ease"]))
+    return segs
+
+
 def transform_at(segs: list[Seg], f: int) -> tuple[float, float, float]:
     """Scale and crop centre (the clamped rectangle's centre) of output frame ``f``, as ``sample`` has it: the last
     segment covering ``f`` wins; ``(1, 0.5, 0.5)`` outside every segment."""

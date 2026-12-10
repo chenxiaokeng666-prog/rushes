@@ -31,10 +31,10 @@ from ..render.compose import (
     encode_delivery,
     join_audio,
 )
+from ..render.moves_io import load_segments, moves_input
 from ..render.windows import limit_runs, split_windows
 from ..timeline import from_dicts, output_fps
 from ..util import log
-from .moves import load_segments, moves_input
 
 RENDER_DIR = "render"  # work/render/: window parts, the joined picture, filter scripts
 MAX_RUNS = 8  # pieces (open decoders) per window part

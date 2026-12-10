@@ -29,7 +29,7 @@ import math
 import re
 from dataclasses import dataclass, field
 
-from ..render.camera import Seg, clamp_centre, sample
+from ..render.camera import Seg, clamp_centre, move_segments, sample
 
 MIN_STEP = 0.04  # the smallest scale change that reads as a new framing at a jump cut
 PUNCH_GAP = 0.02  # two punch-in scales differ by at least this
@@ -455,20 +455,7 @@ def _skip(p: dict, kind: str, why: str, m: dict | None = None) -> dict:
 # ------------------------------------------------------------------------------------------------ rendering + gates
 
 
-def segments(moves: list[dict]) -> list[Seg]:
-    """The renderer's segments for a move list: eased moves as one segment, an explicit ``path`` (``[[frame, scale,
-    cx, cy], ...]``, e.g. a zoom spring or a drawn path) as linear pieces between its keyframes."""
-    segs: list[Seg] = []
-    for m in moves:
-        path = m.get("path")
-        if path:
-            pts = sorted(path, key=lambda q: q[0])
-            for a, b in zip(pts, pts[1:]):
-                segs.append(Seg(int(a[0]), int(b[0]) + 1, float(a[1]), float(b[1]), (a[2], a[3]), (b[2], b[3]), "linear"))
-            continue
-        c0, c1 = m["centre"]
-        segs.append(Seg(int(m["f0"]), int(m["f1"]), float(m["scale0"]), float(m["scale1"]), tuple(c0), tuple(c1), m["ease"]))
-    return segs
+segments = move_segments  # the renderer's segments for a move list (rushes.render.camera)
 
 
 def _jitter(values: list[float]) -> float:

@@ -67,3 +67,22 @@ def test_consumers_key_on_moves_json_only_when_moves_are_placed(tmp_path, stage)
     m |= {"scale1": 1.1, "centre": [[0.5, 0.45], [0.5, 0.45]], "ease": "hold", "reason": "test"}
     write_artifact(ctx.w("moves.json"), "moves", doc | {"style": "subtle", "moves": [m]})
     assert ctx.w("moves.json") in mod._inputs(ctx)
+
+
+@pytest.mark.parametrize("stage", ["captions", "graphics", "camoverlay", "render"])
+def test_stages_after_the_moves_do_not_key_on_the_planner(stage):
+    """They read work/moves.json through rushes.render.moves_io, never the planner or the moves stage, so editing the
+    planner (or the moves stage) does not re-key them with moves off."""
+    from rushes.cache import fingerprint_modules
+
+    mods = set(fingerprint_modules(f"rushes.stages.{stage}"))
+    assert "rushes.render.moves_io" in mods
+    assert not mods & {"rushes.picture.moves", "rushes.stages.moves"}
+
+
+def test_moves_io_is_light():
+    from rushes.cache import fingerprint_modules
+
+    io = set(fingerprint_modules("rushes.render.moves_io"))
+    base = set(fingerprint_modules("rushes.artifacts"))
+    assert io - base <= {"rushes.render", "rushes.render.camera", "rushes.render.moves_io"}

@@ -42,10 +42,10 @@ from ..picture import camoverlay as C
 from ..pipeline import Ctx, StageFailed, stage
 from ..range_cache import piece_range
 from ..render.camera import cover_region
+from ..render.moves_io import load_segments, moves_input
 from ..timeline import load_pieces, output_fps
 from ..util import log
 from .matte import _coverage, _has_face, rush_frames
-from .moves import load_segments, moves_input
 
 DIR = "camoverlay"
 SCORE_FPS = 4.0
