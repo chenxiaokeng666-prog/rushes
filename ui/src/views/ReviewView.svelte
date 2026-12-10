@@ -313,7 +313,7 @@
               {#each activeBoxes as b (b.id)}
                 {@const bx = live[b.id] ?? b.box}
                 <div class="box" class:edit={arrange} class:held={drag?.id === b.id} class:moved={s.changes.some((c) => c.id === b.id)} style="left:{bx.x * 100}%;top:{bx.y * 100}%;width:{bx.w * 100}%;height:{bx.h * 100}%">
-                  <span>{b.label}{#if arrange && b.ar} · {placeLabel(placeOf(b) ?? '')}{/if}</span>
+                  <span>{b.label}{#if arrange && b.ar}{' · '}{placeLabel(placeOf(b) ?? '')}{/if}</span>
                   {#if arrange && b.ar}
                     <button class="move" aria-label="Place {b.label}: {placeLabel(placeOf(b) ?? '')}; drag, or arrow keys" onpointerdown={(e) => boxDown(e, b, 'move')} onkeydown={(e) => boxKey(e, b)}></button>
                     {#if b.ar.kind === 'camera'}
@@ -416,7 +416,7 @@
   .box .size i { width: 16px; height: 16px; border-radius: 5px; background: var(--c-derived); border: 2px solid var(--c-bg); }
   .stage.arranging { touch-action: none; }
   .slot { position: absolute; border: 1.5px dashed rgba(255, 255, 255, 0.28); border-radius: 6px; pointer-events: none; }
-  .slot.hit { border-color: var(--c-accent); background: color-mix(in srgb, var(--c-accent) 14%, transparent); }
+  .slot.hit { border: 2px solid var(--c-accent); background: color-mix(in srgb, var(--c-accent) 22%, transparent); }
   .ctrl { display: flex; align-items: center; gap: 10px; padding: 10px 4px 0; }
   .play { border-radius: 12px; background: var(--c-text); color: var(--c-bg); border: none; }
   .play:hover { background: var(--c-text); filter: brightness(0.92); }
