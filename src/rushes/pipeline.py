@@ -5,7 +5,7 @@ Stages run in layers, most fundamental first, and nothing is derived from a mast
   1 source   ingest -> analyze (face track, screen activity)
   2 words    transcribe -> retakes -> plan -> cut (EDL, validated)
   3 safety   scan (secrets / personal data on what is kept) before any pixels are finished
-  4 picture  picture -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> render (the master)
+  4 picture  picture -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> sfx -> render (the master)
   5 gate     qa (deterministic gates on the master)
   6 derived  package -> thumbnails -> shorts        (publish is a separate, explicit command)
 
@@ -54,6 +54,7 @@ STAGE_NAMES = [
     "camoverlay",
     "graphics",
     "captions",
+    "sfx",
     "render",
     "qa",
     "package",
@@ -77,6 +78,7 @@ LAYERS = {
     "camoverlay": "picture",
     "graphics": "picture",
     "captions": "picture",
+    "sfx": "picture",
     "render": "picture",
     "qa": "gate",
     "package": "derived",
@@ -100,6 +102,7 @@ MODULES = {
     "camoverlay": "camoverlay",
     "graphics": "graphics",
     "captions": "captions",
+    "sfx": "sfx",
     "render": "render",
     "qa": "qa",
     "package": "package",
@@ -542,6 +545,7 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     if prev.get("planned_key") == key and prev.get("key") != key and _planned_worker_busy(ctx, st):
         key = prev["key"]
     have_outputs = all((ctx.outdir / o).exists() for o in st.outputs)
+    have_outputs &= all((ctx.outdir / o).exists() for o in prev.get("made") or [])  # outputs a run chose to write
     if have_outputs and prev.get("status") == "done" and prev.get("key") == key and not force:
         bad = [r for o in st.outputs if (r := stale_reason(ctx.outdir / o))]
         if bad:  # a corrupt or invalid artifact is a cache miss, not a failure

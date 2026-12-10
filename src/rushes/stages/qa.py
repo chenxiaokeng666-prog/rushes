@@ -10,6 +10,9 @@ family function there, or, for a picture-layer stage with its own ``<stage>_gate
   delivered audio against the spliced source voice, within half a frame; measured after the intro when one is joined),
   and with ``audio.chain = "voice"`` the voice dynamics gates (``crest``, ``pause_floor`` on the delivered AAC,
   ``limiter`` from work/audio.json).
+- ``sound_licence_gates``: ``sound_licence``, every music / ambience / SFX asset of the master licensed for publishing
+  (work/audio.json, work/sfx.json), with a fix text; the asset records in ``info.sound_assets``. With music or
+  ambience beds, ``pause_floor`` gates the voice's own floor (the beds fill pauses by design).
 - ``picture_detector_gates``: no black runs, optional frozen-picture check.
 - ``edit_gates``: no long pauses, platform duration limits, EDL valid, scan clean (blurred on-screen hits listed under
   ``info.redactions``, masked), caption lint, caption reading timing (``caption_timing``: cue duration, gaps, reading
@@ -188,6 +191,11 @@ def sound_gates(r: QARun) -> None:
     if ctx.p("audio.chain") == "voice":  # the voice dynamics gates, on the delivered AAC
         aj = r.art("work/audio.json", "audio", {})
         share = aj.get("limiter_share")
+        vf = aj.get("voice_floor_in_master")
+        if vf is not None:  # music or ambience beds fill the pauses by design: the voice's own floor is gated
+            r.info["loudness"]["floor_pause_master"] = m.get("floor_pause")
+            m = {**m, "floor_pause": vf}
+            r.info["loudness"]["floor_pause"] = vf
         r.gates |= dynamics_gates(m, share, float(Q["min_crest"]), float(Q["max_limiter_share"]), float(Q["max_pause_floor"]))
         r.info["loudness"] |= {
             "crest999": m.get("crest999"),
@@ -615,9 +623,37 @@ def vmaf_family(r: QARun) -> None:
 
 # ------------------------------------------------------------------------------------------------ the registry
 
+LICENCE_FIX = (
+    "put a <name>.licence.json next to the file (licence: CC0-1.0, public domain, or the licence with its terms; source; "
+    "author; title; kind) - see docs/stages/soundscape.md - or choose another track (sound.music = auto or a licensed "
+    "id) or none (sound.music = none, sound.sfx = off)"
+)
+
+
+def sound_licence_gates(r: QARun) -> None:
+    """``sound_licence``: every music, ambience and SFX asset in the master has a licence that allows publishing
+    (recorded in work/audio.json and work/sfx.json, the provenance); the records go to ``info.sound_assets``."""
+    aj = r.art("work/audio.json", "audio", {}) or {}
+    assets = list(((aj.get("sound") or {}).get("assets")) or [])
+    sj = r.art("work/sfx.json", "sfx", None)
+    if sj and sj.get("mix") == "work/mix_sfx.wav" and "sfx" not in (r.ctx.p("stages.skip") or []):
+        assets += list(sj.get("assets") or [])
+    if not assets:
+        return
+    r.info["sound_assets"] = assets
+    bad = [a for a in assets if not a.get("licensed")]
+    r.gates["sound_licence"] = not bad
+    if bad:
+        r.info["sound_licence"] = {
+            "refused": [f"{a.get('id')} ({a.get('file') or a.get('origin')}): {a.get('problem', 'no licence')}" for a in bad],
+            "fix": LICENCE_FIX,
+        }
+
+
 GATE_FAMILIES: list[Callable[[QARun], None]] = [
     master_gates,
     sound_gates,
+    sound_licence_gates,
     picture_detector_gates,
     edit_gates,
     picture_layer_family,
@@ -789,7 +825,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
-    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     present = [p for f in ("work/words_out.json", "work/voice_edit.wav") if (p := ctx.outdir / f).exists()]
     return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)

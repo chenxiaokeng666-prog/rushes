@@ -82,6 +82,10 @@
         "moves": {
           "type": "integer",
           "minimum": 0
+        },
+        "sound": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -941,6 +945,93 @@
           "ref": {
             "type": "string",
             "description": "the id in work/moves.json"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "sound": {
+      "type": "array",
+      "description": "the soundscape's choices, present when it made any: music per section (music:<hash> over [\"music\", section]), the ambience bed (ambience:<hash> over [\"ambience\"]) and each SFX (sfx:<hash> over the event kind, rush and the Take time of the event, ms); swap or mute them with the sound.* profile keys",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "rev",
+          "n",
+          "anchor",
+          "key",
+          "stale",
+          "kind",
+          "choice",
+          "out0",
+          "out1",
+          "reason",
+          "ref"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(music|ambience|sfx):[0-9a-f]{10,64}(-[0-9]+)?$"
+          },
+          "rev": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}$"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "anchor": {
+            "enum": [
+              "take",
+              "out",
+              "section"
+            ]
+          },
+          "key": {
+            "type": "array",
+            "minItems": 1
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "music",
+              "ambience",
+              "sfx"
+            ]
+          },
+          "choice": {
+            "type": "string",
+            "description": "the track, ambience source or SFX asset chosen; none when none"
+          },
+          "out0": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "out1": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string",
+            "description": "the id in work/audio.json or work/sfx.json"
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "the options that were weighed"
           }
         },
         "additionalProperties": false

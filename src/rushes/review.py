@@ -42,6 +42,7 @@ DETAIL_KEYS: dict[str, tuple[str, tuple[str, ...]]] = {
     "crest": ("loudness", ("crest", "crest999")),
     "limiter": ("loudness", ("limiter_share",)),
     "pause_floor": ("loudness", ("floor_pause", "pause_floor_note")),
+    "sound_licence": ("sound_licence", ()),
     "no_black": ("black_runs", ()),
     "no_freeze": ("freeze_starts", ()),
     "pauses": ("long_pauses", ()),

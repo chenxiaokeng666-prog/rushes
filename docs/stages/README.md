@@ -24,7 +24,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | cut | words | Builds and validates the edit decision list; exports an editable timeline. | Full | [cut](cut.md) |
 | scan | safety | Looks for secrets and personal data in what the edit keeps. | Simple | [scan](scan.md) |
 | picture | picture | Plans layout, fit, denoise, LUT and grade. | Simple | [picture](picture.md) |
-| audio | picture | Cuts, cleans and levels the voice to a loudness target. | Full (with roadmap items) | [audio](audio.md) |
+| audio | picture | Cuts, cleans and levels the voice to a loudness target; mixes the soundscape's music and ambience beds ([soundscape](soundscape.md)). | Full (with roadmap items) | [audio](audio.md) |
 | matte | picture | Soft subject alpha per kept piece with a face (matte port: BiRefNet or MediaPipe + temporal filter). Off by default. | Full (v0.2) | [matte](matte.md) |
 | skin | picture | Very faint deterministic skin evening on the face (frequency separation, guided filter, redness pull; never generative). Off by default. | Full (v0.2) | [skin](skin.md) |
 | bokeh | picture | Background blur behind the subject like a fast lens: clean plate, disc kernels in linear light, edge decontamination, subject bit-exact. Off by default. | Full (v0.2) | [bokeh](bokeh.md) |
@@ -32,6 +32,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | camoverlay | picture | The camera over the screen in the calmer bottom corner (rounded, circle or cut-out), registered as overlays so captions and graphics avoid it. Off by default; on in screen-tutorial. | Full (v0.2) | [camoverlay](camoverlay.md) |
 | graphics | picture | Lower third, link, chapter and end cards as alpha clips (HyperFrames, pinned, telemetry off) placed clear of the face. Off by default; on in screen-tutorial. | Full (v0.2) | [graphics](graphics.md) |
 | captions | picture | Readable caption chunks, styled ASS for burn-in, SRT and VTT. | Full | [captions](captions.md) |
+| sfx | picture | Soft SFX on graphic entrances, screen transitions and punch-ins, capped per minute, licence-checked; mixed after the picture layers exist. Off in base; subtle in talking-head and screen-tutorial. | Full (v0.3) | [soundscape](soundscape.md) |
 | render | picture | Renders the master in one ffmpeg pass. | Full | [render](render.md) |
 | qa | gate | Deterministic gates on the master. | Full | [qa](qa.md) |
 | package | derived | Title variants, description, chapters, tags, upload metadata. | Simple | [package](package.md) |

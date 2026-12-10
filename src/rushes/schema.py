@@ -335,6 +335,86 @@ SPEC: dict[str, dict[str, tuple]] = {
         "duck_attack": (F, "voice chain: music ducking attack (s).", {"minimum": 0.001, "maximum": 2}),
         "duck_release": (F, "voice chain: music ducking release (s).", {"minimum": 0.01, "maximum": 5}),
     },
+    "sound": {
+        "library": (
+            S,
+            "Folder of your own music, ambience and SFX (searched recursively); each audio needs a <name>.licence.json "
+            "next to it (licence, source, author, title, kind, optional mood, bpm, beat0). Empty = the bundled CC0 "
+            "starter pack only.",
+            {},
+        ),
+        "music": (
+            S,
+            'The music bed: "auto" = chosen per section (intro / body / outro) by mood and tempo from the library and '
+            'the starter pack; "none" = no music; or a track id (a licence file\'s id, else the name without its '
+            "extension) for the whole video.",
+            {"pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+        ),
+        "music_mood": (
+            S,
+            "The mood the bed is chosen for; auto = an upbeat intro, a calm body and a warm outro.",
+            {"enum": ["auto", "calm", "warm", "upbeat", "focus"]},
+        ),
+        "music_sections": (
+            B,
+            "Let the intro and outro have their own track (they change only when another track clearly fits better); "
+            "false = one track for the whole video.",
+            {},
+        ),
+        "music_where": (
+            S,
+            "Where the music plays: all = the whole video; bookends = under the intro and the outro only (the body gets "
+            "none; the bed fades out in the first word gap after the intro and back in for the outro; an edit under 60 "
+            "s gets no music).",
+            {"enum": ["all", "bookends"]},
+        ),
+        "bookend_max_s": (
+            F,
+            "With music_where = bookends: the intro and the outro last at most this long (s).",
+            {"minimum": 8, "maximum": 60},
+        ),
+        "music_under_db": (
+            F,
+            "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range).",
+            {"minimum": 12, "maximum": 40},
+        ),
+        "music_gap_db": (
+            F,
+            "How far the music sits under the voice's loudness in the gaps between phrases (dB); the duck is "
+            "music_under_db - music_gap_db (attack, release and hold: audio.duck_*). At least 10 keeps the gaps under "
+            "the loudness gate's relative threshold; more than music_under_db is clamped to it, with a notice.",
+            {"minimum": 0, "maximum": 30},
+        ),
+        "beat_align": (
+            B,
+            "Start each section's track on the phase that puts one of its beats on the crossfade (beats from the "
+            "licence file's bpm and beat0, else a built-in beat tracker).",
+            {},
+        ),
+        "ambience": (
+            S,
+            "A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's "
+            "own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
+            {"enum": ["auto", "roomtone", "pack", "none"]},
+        ),
+        "ambience_db": (F, "Level of the ambience bed (dBFS RMS per channel).", {"minimum": -60, "maximum": -40}),
+        "sfx": (
+            S,
+            "Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a "
+            "click on punch-ins; energetic = also on push-ins, a little louder; off.",
+            {"enum": ["subtle", "energetic", "off"]},
+        ),
+        "sfx_max_per_min": (
+            I,
+            "At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8).",
+            {"minimum": 0, "maximum": 30},
+        ),
+        "sfx_mute": (
+            L,
+            'SFX decision ids to leave out (from the review pack, e.g. "sfx:0123456789").',
+            {"items": {"type": S, "pattern": "^sfx:[0-9a-f]{10,64}(-[0-9]+)?$"}},
+        ),
+    },
     "matte": {
         "enabled": (
             B,

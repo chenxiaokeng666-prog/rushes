@@ -174,6 +174,25 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `duck_attack` | number | 0.001..2 | voice chain: music ducking attack (s). |
 | `duck_release` | number | 0.01..5 | voice chain: music ducking release (s). |
 
+## [sound]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `library` | string |  | Folder of your own music, ambience and SFX (searched recursively); each audio needs a <name>.licence.json next to it (licence, source, author, title, kind, optional mood, bpm, beat0). Empty = the bundled CC0 starter pack only. |
+| `music` | string |  | The music bed: "auto" = chosen per section (intro / body / outro) by mood and tempo from the library and the starter pack; "none" = no music; or a track id (a licence file's id, else the name without its extension) for the whole video. |
+| `music_mood` | string | `auto`, `calm`, `warm`, `upbeat`, `focus` | The mood the bed is chosen for; auto = an upbeat intro, a calm body and a warm outro. |
+| `music_sections` | boolean |  | Let the intro and outro have their own track (they change only when another track clearly fits better); false = one track for the whole video. |
+| `music_where` | string | `all`, `bookends` | Where the music plays: all = the whole video; bookends = under the intro and the outro only (the body gets none; the bed fades out in the first word gap after the intro and back in for the outro; an edit under 60 s gets no music). |
+| `bookend_max_s` | number | 8..60 | With music_where = bookends: the intro and the outro last at most this long (s). |
+| `music_under_db` | number | 12..40 | How far the music sits under the voice while it speaks (dB; 18-25 is the usual range). |
+| `music_gap_db` | number | 0..30 | How far the music sits under the voice's loudness in the gaps between phrases (dB); the duck is music_under_db - music_gap_db (attack, release and hold: audio.duck_*). At least 10 keeps the gaps under the loudness gate's relative threshold; more than music_under_db is clamped to it, with a notice. |
+| `beat_align` | boolean |  | Start each section's track on the phase that puts one of its beats on the crossfade (beats from the licence file's bpm and beat0, else a built-in beat tracker). |
+| `ambience` | string | `auto`, `roomtone`, `pack`, `none` | A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none. |
+| `ambience_db` | number | -60..-40 | Level of the ambience bed (dBFS RMS per channel). |
+| `sfx` | string | `subtle`, `energetic`, `off` | Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a click on punch-ins; energetic = also on push-ins, a little louder; off. |
+| `sfx_max_per_min` | integer | 0..30 | At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8). |
+| `sfx_mute` | array |  | SFX decision ids to leave out (from the review pack, e.g. "sfx:0123456789"). |
+
 ## [matte]
 
 | Key | Type | Allowed | What it does |

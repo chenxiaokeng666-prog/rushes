@@ -18,6 +18,9 @@ decision            reject                                               change
                     overlay of that owner)
 ``move:``           ``moves`` ``{kind, t, hide}`` (the moves stage       (not supported)
                     leaves that move out)
+``sfx:``            ``profile["sound.sfx_mute"]`` gets the id            (not supported)
+``music:``          ``profile["sound.music"] = "none"`` (every section)  (not supported: swap with ``sound.music``)
+``ambience:``       ``profile["sound.ambience"] = "none"``               (not supported: ``sound.ambience``)
 ==================  ===================================================  ===============================================
 
 Notes at output times and free text are never applied: they are listed for the agent driving Rushes (``for_agent``),
@@ -42,6 +45,7 @@ LOG_FILE = "feedback_log.json"
 SECTION = {"cut": "cuts", "removed": "removed", "chapter": "chapters", "caption": "captions", "graphic": "graphics"}
 SECTION["overlay"] = "overlays"
 SECTION["move"] = "moves"
+SECTION |= {"music": "sound", "ambience": "sound", "sfx": "sound"}
 CHANGE_FIELDS = {
     "cuts": (),
     "removed": (),
@@ -50,6 +54,7 @@ CHANGE_FIELDS = {
     "graphics": ("params", "hold", "place"),
     "overlays": ("params",),
     "moves": (),
+    "sound": (),
 }
 ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place")
 CONFLICT = "changed since you reviewed it"
@@ -237,6 +242,17 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
         items = [m for m in ed.get("moves") or [] if not (m.get("kind") == new["kind"] and ms(float(m["t"])) == ms(new["t"]))]
         ed["moves"] = sorted([*items, new], key=lambda m: (float(m["t"]), canon(m)))
         return [{"path": "moves", "op": "set", "value": new}], None
+    if sec == "sound":  # profile values the audio / sfx stages read: a veto re-runs only audio or sfx and the render
+        prof = ed.setdefault("profile", {})
+        if e["kind"] == "sfx":
+            k, v, scope = "sound.sfx_mute", sorted({*(prof.get("sound.sfx_mute") or []), e["id"]}), "this sound"
+        elif e["kind"] == "music":
+            k, v, scope = "sound.music", "none", "the music under every section"
+        else:
+            k, v, scope = "sound.ambience", "none", "the ambience bed"
+        prof[k] = v
+        ed["profile"] = dict(sorted(prof.items()))
+        return [{"path": f"profile.{k}", "op": "set", "value": v, "scope": scope}], None
     # overlays: profile values of the owner stage (they apply to every overlay of that owner)
     owner = str(e.get("owner") or "")
     prof = ed.setdefault("profile", {})
