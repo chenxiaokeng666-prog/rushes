@@ -1,0 +1,530 @@
+"""Presenter appearances: the pure planner (rushes.layout)."""
+
+from __future__ import annotations
+
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from rushes import layout as L
+from rushes.timeline import frame_pieces
+
+FPS = 30.0
+
+
+def take(sents: list[tuple[str, float]], pause: float = 0.4):
+    """words.json, sentences.json, one piece over all of it and the runtime for (text, seconds) sentences."""
+    words, sentences, t = [], [], 0.0
+    for sid, (text, dur) in enumerate(sents):
+        toks = text.split()
+        step = dur / len(toks)
+        w0 = len(words)
+        for k, tok in enumerate(toks):
+            words.append({"i": len(words), "w": tok, "t0": round(t + k * step, 3), "t1": round(t + (k + 1) * step - 0.02, 3)})
+        sentences.append({"id": sid, "w0": w0, "w1": len(words) - 1, "t0": t, "t1": t + dur, "text": text})
+        t += dur + pause
+    pieces = frame_pieces([(0.0, t)], FPS)
+    return words, sentences, pieces, pieces[-1].out1
+
+
+def filler(n: int, dur: float = 5.0) -> list[tuple[str, float]]:
+    names = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"]
+    return [(f"the {names[k % 10]} setting changes the output value.", dur) for k in range(n)]
+
+
+OPEN = {"first_beat_s": 0, "share": 0.33, "max_s": 25.0}  # a creator profile: the face opens, a third of the runtime
+
+
+def run(sents, cfg=None, **kw):
+    words, sentences, pieces, runtime = take(sents)
+    return L.solve(words, sentences, pieces, kw.pop("chapters", []), runtime, FPS, {**OPEN, **(cfg or {})}, **kw), runtime
+
+
+def test_switches_only_at_sentence_boundaries_and_cover_runtime():
+    res, runtime = run([("Welcome to the show today.", 4.0), *filler(30)])
+    bounds = {u.f0 for u in res.units} | {res.units[-1].f1}
+    tl = res.timeline
+    assert tl[0]["f0"] == 0 and tl[-1]["f1"] == round(runtime * FPS)
+    for a, b in zip(tl, tl[1:]):
+        assert a["f1"] == b["f0"] and a["layout"] != b["layout"]
+        assert a["f1"] in bounds
+    for a in res.appearances:  # a complete thought: never inside a sentence
+        for u in res.units:
+            assert not (u.f0 < a["f0"] < u.f1) and not (u.f0 < a["f1"] < u.f1)
+
+
+def test_hook_gets_the_face_with_its_reason():
+    res, _ = run([("Welcome to the show today.", 4.0), *filler(30)])
+    first = res.appearances[0]
+    assert first["f0"] == 0
+    assert first["reason"] == "face for the hook"
+    assert first["id"].startswith("layout:")
+
+
+def test_opinion_gets_the_face_and_demo_stays_on_screen():
+    sents = [*filler(8), ("Honestly I think this is the best way to work.", 5.0), *filler(8)]
+    sents += [("Now click here and you can see the panel.", 5.0), *filler(8)]
+    res, _ = run(sents, {"hook_s": 0, "outro_share": 0, "close_beat": False, "share": 0.2})
+    opin = next(u for u in res.units if u.sid == 8)
+    demo = next(u for u in res.units if u.sid == 17)
+    face = [(a["f0"], a["f1"]) for a in res.appearances]
+    assert any(a <= opin.f0 and opin.f1 <= b for a, b in face)
+    assert not any(a < demo.f1 and demo.f0 < b for a, b in face)
+    a = next(a for a in res.appearances if 8 in a["sids"])
+    assert a["reason"].startswith("face for an opinion: 'Honestly")
+
+
+def test_share_lands_near_target():
+    for share in (0.11, 0.2, 0.33):
+        res, _ = run(filler(60), {"share": share, "max_screen_s": 300})
+        assert abs(res.share - share) < 0.05, (share, res.share)
+
+
+def test_reference_defaults_no_face_in_the_hook_and_a_close_beat():
+    sents = [("Welcome to the show today.", 4.0), *filler(70, 5.0), ("That is the whole story.", 4.0)]
+    words, sentences, pieces, runtime = take(sents)
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {})
+    assert res.appearances and res.appearances[0]["out0"] >= 45.0 - 1e-6
+    assert any(a["out1"] > runtime * 0.9 for a in res.appearances)
+    for a in res.appearances:
+        assert 3.0 - 1e-6 <= a["out1"] - a["out0"] <= 7.5 + 1e-6
+    tl = res.timeline
+    gaps = [(s["f1"] - s["f0"]) / FPS for s in tl[1:-1] if s["layout"] == "screen"]
+    assert max(gaps) <= 67.0 + 1e-6 and min(gaps) >= 6.0 - 1e-6
+    assert abs(res.share - 0.11) <= 0.03 + 1e-6, res.share
+
+
+def test_numbers_and_quotes_stay_on_screen():
+    sents = [*filler(10), ("It grew by 42 percent in 2020.", 5.0), *filler(10)]
+    res, _ = run(sents, {"share": 0.1, "hook_s": 0})
+    u = next(u for u in res.units if u.sid == 10)
+    assert any(c["cue"] == "visual" for c in u.cues) and u.value < 0
+
+
+def test_min_and_max_appearance_lengths():
+    res, _ = run(filler(60, 2.0), {"min_s": 6.0, "max_s": 12.0})
+    assert res.appearances
+    for a in res.appearances:
+        d = (a["f1"] - a["f0"]) / FPS
+        assert 6.0 - 0.1 <= d <= 12.0 + 0.1
+
+
+def test_long_screen_stretch_is_broken():
+    sents = [("Now click here and type the value.", 5.0)] * 40  # demo everywhere: the face only to break stretches
+    res, _ = run(sents, {"share": 0.0, "max_screen_s": 60, "hook_s": 0, "outro_share": 0, "close_beat": False})
+    longest = max(s["f1"] - s["f0"] for s in res.timeline if s["layout"] == "screen") / FPS
+    assert longest <= 60 + 6
+    assert any(a["reason"].startswith("face after") for a in res.appearances)
+
+
+def test_blocked_units_never_face():
+    res, runtime = run(filler(30), {"mode": "face"}, blocked=[(20.0, 40.0, "under a B-roll span")])
+    for a in res.appearances:
+        assert a["out1"] <= 20.0 + 1e-6 or a["out0"] >= 40.0 - 1e-6
+    assert any(d.get("dropped") == "under a B-roll span" for d in res.dropped)
+
+
+def test_modes_screen_and_face():
+    res, runtime = run(filler(10), {"mode": "screen"})
+    assert res.appearances == [] and res.timeline == [
+        {"layout": "screen", "f0": 0, "f1": round(runtime * FPS), "out0": 0.0, "out1": round(round(runtime * FPS) / FPS, 6)}
+    ]
+    res, _ = run(filler(10), {"mode": "face"})
+    assert res.share == 1.0 and len(res.appearances) == 1
+
+
+def test_veto_removes_one_appearance_and_keeps_the_other_ids():
+    sents = [("Welcome to the show today.", 4.0), *filler(30)]
+    res, _ = run(sents)
+    assert len(res.appearances) >= 2
+    gone = res.appearances[1]
+    res2, _ = run(sents, vetoes=[{"t": gone["src"], "hide": True}])
+    ids = [a["id"] for a in res.appearances]
+    ids2 = [a["id"] for a in res2.appearances]
+    assert ids2 == [i for i in ids if i != gone["id"]]
+    assert any(d.get("id") == gone["id"] for d in res2.dropped)
+
+
+def test_pin_forces_face_and_screen_pin_forbids():
+    sents = filler(30)
+    words, sentences, pieces, runtime = take(sents)
+    t = sentences[12]["t0"]
+    res = L.solve(
+        words, sentences, pieces, [], runtime, FPS, {**OPEN, "share": 0.1}, pins=[{"t0": t, "t1": t + 1, "layout": "face"}]
+    )
+    assert any(12 in a["sids"] for a in res.appearances)
+    res = L.solve(
+        words, sentences, pieces, [], runtime, FPS, {**OPEN, "share": 0.9}, pins=[{"t0": t, "t1": t + 1, "layout": "screen"}]
+    )
+    assert not any(12 in a["sids"] for a in res.appearances)
+
+
+def test_section_cue_and_salience():
+    sents = filler(30)
+    words, sentences, pieces, runtime = take(sents)
+    ch = [{"t": 0.0, "title": "Intro"}, {"t": sentences[15]["t0"] - 0.2, "title": "Setup"}]
+    quiet = {**OPEN, "hook_s": 0, "outro_share": 0, "close_beat": False}
+    res = L.solve(words, sentences, pieces, ch, runtime, FPS, {**quiet, "share": 0.15})
+    assert any("'Setup'" in a["reason"] and ({14, 15} & set(a["sids"])) for a in res.appearances)
+    sal = {22: {"score": 1.0, "reason": "punchline"}}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {**quiet, "share": 0.1}, salience=sal)
+    assert any(22 in a["sids"] for a in res.appearances)
+
+
+def test_cue_lists_are_overridable():
+    sents = [*filler(10), ("Ich denke das ist der beste Weg.", 5.0), *filler(10)]
+    cfg = {"share": 0.1, "hook_s": 0, "outro_share": 0, "close_beat": False, "opinion": ["ich denke"]}
+    res, _ = run(sents, cfg)
+    assert any(a["reason"].startswith("face for an opinion: 'Ich denke") for a in res.appearances)
+
+
+def test_busy_screen_with_demo_speech_stays_on_screen():
+    sents = filler(30)
+    act = [(s, 0.2) for s in range(60, 90)]  # screen moving in take seconds 60-90
+    res, _ = run([*sents[:12], ("Look at this part now.", 5.0), *sents[12:]], {"share": 0.5}, activity=act)
+    busy = [u for u in res.units if any(c["cue"] == "busy" for c in u.cues)]
+    assert busy
+
+
+def test_deterministic():
+    sents = [("Welcome to the show today.", 4.0), *filler(40)]
+    a, _ = run(sents)
+    b, _ = run(sents)
+    assert a.timeline == b.timeline and [x["id"] for x in a.appearances] == [x["id"] for x in b.appearances]
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    durs=st.lists(st.floats(min_value=0.8, max_value=9.0), min_size=3, max_size=40),
+    share=st.floats(min_value=0.0, max_value=0.8),
+)
+def test_invariants(durs, share):
+    sents = [("a word goes there now.", d) for d in durs]
+    words, sentences, pieces, runtime = take(sents)
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {"share": share, "min_s": 3, "max_s": 25, "first_beat_s": 0})
+    total = round(runtime * FPS)
+    assert res.timeline[0]["f0"] == 0 and res.timeline[-1]["f1"] == total
+    for a, b in zip(res.timeline, res.timeline[1:]):
+        assert a["f1"] == b["f0"]
+    for a in res.appearances:
+        assert 3 - 1e-6 <= (a["f1"] - a["f0"]) / FPS <= 25 + 1e-6
+
+
+# ------------------------------------------------------------------------------------------------ share: exhaustive check
+# max_screen_s is a soft rule that outranks the share band; out of reach here, so the band decides
+TUTORIAL = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "close_beat": False, "max_screen_s": 600.0}
+
+
+def legal_shares(units, fps: float, c: dict, total: int) -> list[float]:
+    """Every face share a whole-sentence plan can reach under the hard rules (exhaustive; small cases only)."""
+    import itertools
+
+    n = len(units)
+    out = []
+    for mask in itertools.product((0, 1), repeat=n):
+        runs, k = [], 0
+        while k < n:  # maximal runs of one layout
+            m = k
+            while m < n and mask[m] == mask[k]:
+                m += 1
+            runs.append((k, m, mask[k]))
+            k = m
+        ok = True
+        for r, (i, j, face) in enumerate(runs):
+            dur = (units[j - 1].f1 - units[i].f0) / fps
+            if face:
+                ok &= c["min_s"] - 1e-9 <= dur <= c["max_s"] + 1e-9 and not any(u.forbidden for u in units[i:j])
+            else:
+                ok &= any(u.pinned for u in units[i:j]) is False
+                if 0 < r < len(runs) - 1:
+                    ok &= dur >= c["min_screen_s"] - 1e-9
+        if ok:
+            out.append(sum(units[j - 1].f1 - units[i].f0 for i, j, f in runs if f) / total)
+    return out
+
+
+def test_codex_case_lands_in_band():
+    durs = [2.02, 7.61, 7.65, 3.84, 2.01, 1.17, 1.75, 7.08, 7.94]
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, TUTORIAL)
+    assert abs(res.share - 0.33) <= 0.03 + 1e-9, res.share
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    durs=st.lists(st.floats(min_value=0.8, max_value=9.0), min_size=2, max_size=9),
+    share=st.sampled_from([0.11, 0.2, 0.33, 0.5]),
+)
+def test_in_band_whenever_a_legal_plan_is(durs, share):
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+    cfg = {**TUTORIAL, "share": share}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    c = L.config(cfg)
+    total = round(runtime * FPS)
+    band = [s for s in legal_shares(res.units, FPS, c, total) if abs(s - share) <= c["share_band"] + 1e-9]
+    if band:
+        assert abs(res.share - share) <= c["share_band"] + 1e-9, (res.share, sorted(band))
+
+
+def test_no_beat_says_why():
+    """share > 0 and no beat placed: a warning names the rule that ruled the units out, with counts."""
+    words, sentences, pieces, runtime = take(filler(8, 4.0))
+    res = L.solve(
+        words, sentences, pieces, [], runtime, FPS, {"share": 0.2}, blocked=[(0.0, runtime, "under a B-roll span (broll:1)")]
+    )
+    assert not res.appearances
+    what = " ".join(w["what"] for w in res.warnings)
+    assert "no face beat" in what and "8 sentence(s)" in what and "under a B-roll span: 8" in what, what
+    res = L.solve([], [], pieces, [], runtime, FPS, {"share": 0.2})
+    assert any("no face beat" in w["what"] and "no kept sentence" in w["what"] for w in res.warnings), res.warnings
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {"share": 0.0})
+    assert not any(w["what"].startswith(("no face beat (", "no face beat:")) for w in res.warnings)
+
+
+def test_in_band_before_strong_cues():
+    """The band comes first: a strong 18 s opener that alone overshoots 10 % +/- 3 % loses to a legal in-band plan."""
+    sents = [("Welcome to the show, I think this matters.", 18.0), *filler(20, 5.35)]
+    words, sentences, pieces, runtime = take(sents)
+    # hook_s 0: no hard hook beat (with one, the face opens the video whatever the band says)
+    cfg = {"share": 0.10, "first_beat_s": 0.0, "max_s": 20.0, "close_beat": False, "max_screen_s": 600.0, "hook_s": 0.0}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    assert abs(res.share - 0.10) <= 0.03 + 1e-9, res.share
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    durs=st.lists(st.floats(min_value=4.0, max_value=9.0), min_size=6, max_size=11),
+    share=st.sampled_from([0.2, 0.33, 0.5]),
+    buckets=st.sampled_from([200, 400]),  # g = 2-15 frames, as a 5-60 min video
+)
+def test_long_takes_in_band_with_coarse_buckets(durs, share, buckets):
+    """Takes longer than the bucket count (face time rounded into buckets): still in band whenever a plan is."""
+    old = L.BUCKETS
+    L.BUCKETS = buckets
+    try:
+        words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+        cfg = {**TUTORIAL, "share": share}
+        res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    finally:
+        L.BUCKETS = old
+    c = L.config(cfg)
+    total = round(runtime * FPS)
+    assert total > buckets
+    # each beat rounds to a bucket, so the bucket DP alone can miss an in-band plan; the repair finds it
+    band = [s for s in legal_shares(res.units, FPS, c, total) if abs(s - share) <= c["share_band"] + 1e-9]
+    if band:
+        assert abs(res.share - share) <= c["share_band"] + 1e-9, (res.share, sorted(band))
+
+
+def test_exact_face_frames_up_to_buckets():
+    """Up to BUCKETS frames the face time is exact: a long take (2 min, 3600 frames) is solved frame for frame."""
+    durs = [7.3, 11.9, 8.1, 13.7, 9.2, 12.4, 10.6, 14.1, 8.8, 9.9, 11.2]
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+    total = round(runtime * FPS)
+    assert 1500 < total <= L.BUCKETS
+    for share in (0.2, 0.33, 0.45):
+        res = L.solve(words, sentences, pieces, [], runtime, FPS, {**TUTORIAL, "share": share})
+        c = L.config({**TUTORIAL, "share": share})
+        band = [s for s in legal_shares(res.units, FPS, c, total) if abs(s - share) <= c["share_band"] + 1e-9]
+        if band:
+            assert abs(res.share - share) <= c["share_band"] + 1e-9, (share, res.share, sorted(band)[:3])
+
+
+@settings(max_examples=25, deadline=None)
+@given(n=st.integers(min_value=30, max_value=60), seed=st.integers(min_value=0, max_value=10_000))
+def test_a_third_spreads_over_the_runtime(n, seed):
+    """share 0.33 on a long take: no gap between beats over max_screen_s, and beats in the middle, not only the ends."""
+    import random
+
+    rnd = random.Random(seed)
+    words, sentences, pieces, runtime = take([("a word goes there now.", rnd.uniform(2.5, 7.0)) for _ in range(n)])
+    cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 12.0, "max_screen_s": 40.0}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    face = [(a["out0"], a["out1"]) for a in res.appearances]
+    gaps = [b0 - a1 for (_, a1), (b0, _) in zip(face, face[1:])]
+    assert all(g <= 40.0 + 1e-6 for g in gaps), gaps
+    mid = [a for a in face if runtime / 3 <= (a[0] + a[1]) / 2 <= 2 * runtime / 3]
+    assert len(mid) >= 1, face
+    assert max(gaps) <= 3 * min(gaps) + 12.0, gaps  # roughly even, not piled at the ends
+
+
+def test_the_face_opens_the_video():
+    """The proof take's shape: a 12.3 s opener, a no-face cutaway in the middle forcing a long screen stretch. The hook
+    beat is held on the first sentence (alone: with the next one it would pass max_s) instead of moving to shorten
+    the stretch."""
+    durs = [12.28, 2.64, 6.77, 15.08, 20.99, 18.45, 5.37, 2.70, 0.93, 8.61, 7.14, 4.54, 3.20]
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+    t3, t6 = sum(durs[:3]), sum(durs[:6])
+    cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "target_gap_s": 20.0, "max_screen_s": 40.0}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=[(t3, t6, "no face in the camera")])
+    first = res.appearances[0]
+    assert first["out0"] == 0.0, (first["out0"], first["out1"])
+    # max_s too short for the first two sentences: the beat ends on the first one, it does not move
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "max_s": 14.0}, blocked=[(t3, t6, "no face in the camera")])
+    first = res.appearances[0]
+    assert first["out0"] == 0.0 and first["f1"] == res.units[0].f1, (first["out0"], first["out1"])
+    # no hook beat when the face may not open the video
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "hook_s": 0.0}, blocked=[(0.0, 12.0, "x")])
+    assert all(a["out0"] > 1.0 for a in res.appearances)
+
+
+def legal_overruns(units, fps: float, c: dict, total: int) -> list[int]:
+    """Every whole-sentence plan's frames of screen over max_screen_s (exhaustive; small cases only)."""
+    import itertools
+
+    n = len(units)
+    B = [0] + [u.f1 for u in units[:-1]] + [total]
+    out = []
+    for mask in itertools.product((0, 1), repeat=n):
+        runs, k = [], 0
+        while k < n:
+            m = k
+            while m < n and mask[m] == mask[k]:
+                m += 1
+            runs.append((k, m, mask[k]))
+            k = m
+        ok, over = True, 0.0
+        for r, (i, j, face) in enumerate(runs):
+            dur = (B[j] - B[i]) / fps
+            if face:
+                ok &= c["min_s"] - 1e-9 <= dur <= c["max_s"] + 1e-9 and not any(u.forbidden for u in units[i:j])
+            else:
+                ok &= not any(u.pinned for u in units[i:j])
+                if 0 < r < len(runs) - 1:
+                    ok &= dur >= c["min_screen_s"] - 1e-9
+                over += max(0.0, dur - c["max_screen_s"])
+        if ok:
+            out.append(round(over * fps))
+    return out
+
+
+CUED = ["a word goes there now.", "I think this matters a lot.", "click here to see 42 of them.", "honestly you will love it."]
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    sents=st.lists(st.tuples(st.sampled_from(CUED), st.floats(min_value=0.5, max_value=9.0)), min_size=3, max_size=11),
+    blocked=st.lists(st.integers(min_value=0, max_value=10), max_size=4),
+    max_screen=st.sampled_from([3.0, 4.0, 6.0, 10.0]),
+    min_s=st.sampled_from([3.0, 6.0, 9.0]),
+    spread=st.sampled_from([0.0, 1.0, 10.0, 100.0]),
+    hook_s=st.sampled_from([0.0, 10.0]),
+)
+def test_least_screen_over_max_is_exact(sents, blocked, max_screen, min_s, spread, hook_s):
+    """The first rank: no legal plan has less screen over max_screen_s than the result, whatever the cues and the
+    spread weight pull towards (long forced stretches too)."""
+    words, sentences, pieces, runtime = take(sents)
+    block = [(sentences[k]["t0"] + 0.05, sentences[k]["t1"] - 0.05, "x") for k in sorted(set(blocked)) if k < len(sents)]
+    cfg = {**TUTORIAL, "max_screen_s": max_screen, "min_screen_s": 2.0, "hook_s": hook_s, "min_s": min_s, "max_s": 10.0}
+    cfg["spread"] = spread
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=block)
+    c = L.config(cfg)
+    total = round(runtime * FPS)
+    got = sum(max(0.0, (s["f1"] - s["f0"]) / FPS - max_screen) for s in res.timeline if s["layout"] == "screen")
+    plans = legal_overruns(res.units, FPS, c, total)
+    if plans:
+        assert round(got * FPS) <= min(plans), (round(got * FPS), min(plans))
+
+
+def _hour(blocked=None):
+    """CPU seconds and traced peak bytes of one solve of a 60 min, 1200-sentence take."""
+    import random
+    import time
+    import tracemalloc
+
+    rnd = random.Random(5)
+    words, sentences, pieces, runtime = take([(rnd.choice(CUED), rnd.uniform(1.0, 4.6)) for _ in range(1200)])
+    assert runtime > 3500
+    cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "target_gap_s": 20.0, "max_screen_s": 40.0}
+    block = blocked(runtime) if blocked else None
+    t = time.process_time()
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=block)
+    cpu = time.process_time() - t
+    tracemalloc.start()  # a second run for the memory (tracing slows numpy down several times)
+    try:
+        L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=block)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    return res, cpu, peak
+
+
+def test_an_hour_solves_in_seconds():
+    """60 min, 1200 sentences: under 10 s of CPU and 200 MiB."""
+    res, cpu, peak = _hour()
+    assert res.appearances
+    assert cpu < 10.0, cpu
+    assert peak < 200 * 2**20, peak / 2**20
+
+
+def test_an_hour_with_no_face_solves_in_seconds():
+    """No face anywhere for an hour: the screen throughout, fast, with the notice."""
+    res, cpu, peak = _hour(lambda rt: [(0.0, rt, "no face in the camera")])
+    assert not res.appearances and any("no face beat" in w["what"] for w in res.warnings)
+    assert cpu < 10.0, cpu
+    assert peak < 200 * 2**20, peak / 2**20
+
+
+def test_an_hour_with_sparse_faces_solves_in_seconds():
+    """The face only in a 30 s island every 10 min: beats only there, fast."""
+
+    def islands(rt):  # blocked everywhere but [600k + 300, 600k + 330)
+        out, t = [], 0.0
+        while t < rt:
+            out.append((t, min(rt, t + 300.0), "no face in the camera"))
+            out.append((t + 330.0, min(rt, t + 600.0), "no face in the camera"))
+            t += 600.0
+        return out
+
+    res, cpu, peak = _hour(islands)
+    assert res.appearances
+    assert all(any(t + 299 <= a["out0"] and a["out1"] <= t + 331 for t in range(0, 3600, 600)) for a in res.appearances)
+    assert cpu < 10.0, cpu
+    assert peak < 200 * 2**20, peak / 2**20
+
+
+def test_the_reference_default_stays_sparse():
+    """Base defaults (11 % +/- 3, first beat after 45 s, spread 1) on a 10 min take: no early beat, share in band."""
+    import random
+
+    from rushes.profiles import load
+
+    base = load("talking-head", hardware="cpu")
+    cfg = {k.split(".", 1)[1]: base.get(k) for k in [f"layout.{x}" for x in L.NUMBERS + ("close_beat", "mode")]}
+    assert cfg["share"] == 0.11 and cfg["first_beat_s"] == 45.0 and cfg["spread"] == 1.0
+    rnd = random.Random(3)
+    words, sentences, pieces, runtime = take([(rnd.choice(CUED), rnd.uniform(2.0, 8.0)) for _ in range(120)])
+    assert 540 < runtime < 720
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    assert res.appearances and res.appearances[0]["out0"] >= 45.0 - 1e-6, res.appearances[0]["out0"]
+    assert 0.08 - 1e-9 <= res.share <= 0.14 + 1e-9, res.share
+
+
+def test_hook_pinned_after_a_long_lead_in():
+    """A kept lead-in puts the first sentence after hook_s: it is still the hook beat (hook_s does not gate the pin)."""
+    words, sentences, pieces, runtime = take(filler(10, 4.5))
+    shift = 12.0  # the first word at 12 s, as after a retained lead-in
+    for x in (*words, *sentences):
+        x["t0"] += shift
+        x["t1"] += shift
+    pieces = frame_pieces([(0.0, runtime + shift)], FPS)
+    runtime = pieces[-1].out1
+    cfg = {"share": 0.2, "first_beat_s": 0.0, "max_s": 20.0, "hook_s": 10.0}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    assert res.appearances and res.appearances[0]["sids"][0] == res.units[0].sid, [a["out0"] for a in res.appearances]
+
+
+def test_a_stronger_spread_evens_the_gaps():
+    """screen-tutorial's spread 10: never a larger largest gap than spread 1, the share still in band, the hook kept."""
+    import random
+
+    for seed in range(4):
+        rnd = random.Random(seed)
+        words, sentences, pieces, runtime = take([(rnd.choice(CUED), rnd.uniform(2.5, 7.0)) for _ in range(30)])
+        cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "target_gap_s": 20.0, "max_screen_s": 40.0}
+        big = []
+        for spread in (1.0, 10.0):
+            res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "spread": spread})
+            aps = res.appearances
+            assert aps[0]["out0"] == 0.0 and abs(res.share - 0.33) <= 0.03 + 1e-9
+            big.append(max(b["out0"] - a["out1"] for a, b in zip(aps, aps[1:])))
+        assert big[1] <= big[0] + 1e-6, (seed, big)

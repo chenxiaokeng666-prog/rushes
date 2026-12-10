@@ -46,6 +46,8 @@ from ..render.moves_io import load_segments, moves_input
 from ..timeline import load_pieces, output_fps
 from ..util import log
 from .broll import broll_input, load_spans
+from .layout import layout_input
+from .layout import load as load_layout
 from .matte import _coverage, _has_face, rush_frames
 
 DIR = "camoverlay"
@@ -61,6 +63,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json", "matte.json")]
     paths += moves_input(ctx)  # the corner scores follow the camera moves (only when one is placed)
     paths += broll_input(ctx)  # B-roll spans (only when one is placed): the A-roll drawn over them
+    paths += layout_input(ctx)  # face beats (only when one is placed): no card inside one, the morph next to it
     try:
         ing = json.loads(ctx.w("ingest.json").read_text())
     except (OSError, ValueError):
@@ -323,55 +326,73 @@ def camoverlay(ctx: Ctx) -> None:
     out_dir = ctx.w(DIR)
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True)
+    lay = load_layout(ctx) or {}
+    beats = list(lay.get("appearances") or [])
+    faces = [(int(x["f0"]), int(x["f1"])) for x in beats]
+    morph = [x for x in beats if x.get("transition") == "camoverlay"]
+    starts, ends = {f0 for f0, _ in faces}, {f1 for _, f1 in faces}
     ovs = []
-    for n, sp in enumerate(spans_out):
+    cards_end: dict[int, dict] = {}  # output frame -> the card that ends there (the morph in starts from it)
+    cards_start: dict[int, dict] = {}  # ... that starts there (the morph out ends in it)
+    n = 0
+    for sp in spans_out:
         s, side = sp["style"], sp["corner"]
         w, h = geo[s]["size"]
         x, y = geo[s][side]
         bx, by, bw, bh = C.overlay_box(x, y, w, h, W, H)
-        first, last = placed[sp["pieces"][0]][0], placed[sp["pieces"][-1]][0]
-        sources = [recs[f"{k:04d}"]["src"] for k in sp["pieces"]]
-        run = {"style": s, "size": [W, H], "fps": fps, "box": [bx, by, bw, bh], "overlay": [x - bx, y - by, w, h]}
-        run |= {"crop": list(geo[s]["crop"]), "sources": sources, "enter": sp["enter"], "exit": sp["exit"]}
-        oid = f"cam-{n:04d}"
-        dst = out_dir / f"{oid}.mov"
-        try:
-            C.render_run(run, cfg, dst)
-        except RuntimeError as e:
-            raise StageFailed(f"camoverlay: span {oid}: {e}") from e
-        box = (bx / W, by / H, bw / W, bh / H)
-        card = (x / W, y / H, w / W, h / H)  # the visible card; the box adds the shadow room
-        reasons = list(dict.fromkeys(decisions[i]["reason"] for i in sp["groups"]))
-        why = "; ".join(reasons)
-        shown_corner = C.normalise_corner(side)
-        overlays.register(
-            ctx,
-            oid,
-            "camera",
-            first.out0,
-            last.out1,
-            box,
-            dst,
-            Z,
-            content=card,
-            style=s,
-            corner=shown_corner,
-            reason=why,
-            params={"corner": shown_corner},
-        )
-        ovs.append(
-            {
-                "id": oid,
-                "out0": first.out0,
-                "out1": last.out1,
-                "corner": shown_corner,
-                "reason": why,
-                "style": s,
-                "pieces": sp["pieces"],
-            }
-        )
-        ovs[-1] |= {"frames": last.f1 - first.f0, "clip": str(dst), "box_px": [bx, by, bw, bh], "overlay_px": run["overlay"]}
-        log(f"camoverlay: {oid} {first.out0:.2f}-{last.out1:.2f} s {s} {side} ({last.f1 - first.f0} frames)")
+        F0, F1 = placed[sp["pieces"][0]][0].f0, placed[sp["pieces"][-1]][0].f1
+        for a, z in C.subtract((F0, F1), faces):
+            sources = []
+            for k in sp["pieces"]:
+                p = placed[k][0]
+                aa, zz = max(a, p.f0), min(z, p.f1)
+                if zz <= aa:
+                    continue
+                src = dict(recs[f"{k:04d}"]["src"])
+                src["f0"] = int(src["f0"]) + (aa - p.f0)
+                src["frames"] = zz - aa
+                if "alpha" in src:
+                    src["alpha_f0"] = aa - p.f0
+                sources.append(src)
+            enter = (sp["enter"] if a == F0 else True) and not (morph and a in ends)
+            exit_ = (sp["exit"] if z == F1 else True) and not (morph and z in starts)
+            run = {"style": s, "size": [W, H], "fps": fps, "box": [bx, by, bw, bh], "overlay": [x - bx, y - by, w, h]}
+            run |= {"crop": list(geo[s]["crop"]), "sources": sources, "enter": enter, "exit": exit_}
+            oid = f"cam-{n:04d}"
+            n += 1
+            dst = out_dir / f"{oid}.mov"
+            try:
+                C.render_run(run, cfg, dst)
+            except RuntimeError as e:
+                raise StageFailed(f"camoverlay: span {oid}: {e}") from e
+            box = (bx / W, by / H, bw / W, bh / H)
+            card = (x / W, y / H, w / W, h / H)  # the visible card; the box adds the shadow room
+            out0, out1 = a / fps, z / fps
+            reasons = list(dict.fromkeys(decisions[i]["reason"] for i in sp["groups"]))
+            why = "; ".join(reasons)
+            shown_corner = C.normalise_corner(side)
+            overlays.register(
+                ctx,
+                oid,
+                "camera",
+                out0,
+                out1,
+                box,
+                dst,
+                Z,
+                content=card,
+                style=s,
+                corner=shown_corner,
+                reason=why,
+                params={"corner": shown_corner},
+            )
+            ks = [k for k in sp["pieces"] if placed[k][0].f0 < z and a < placed[k][0].f1]
+            ovs.append({"id": oid, "out0": out0, "out1": out1, "corner": shown_corner, "reason": why, "style": s, "pieces": ks})
+            ovs[-1] |= {"frames": z - a, "clip": str(dst), "box_px": [bx, by, bw, bh], "overlay_px": run["overlay"]}
+            geo_card = {"style": s, "crop": list(geo[s]["crop"]), "rect": [x, y, w, h], "shadow": bool(cfg.get("shadow", True))}
+            cards_end[z], cards_start[a] = geo_card, geo_card
+            log(f"camoverlay: {oid} {out0:.2f}-{out1:.2f} s {s} {side} ({z - a} frames)")
+    morphs = _morphs(ctx, morph, lay, cards_end, cards_start, placed, fps, (W, H), out_dir)
     for r in recs.values():
         r.pop("src", None)
     doc = {"reason": None, "style": style, "rush": cam_path.name, "role": role, "face_track": has_track}
@@ -385,9 +406,65 @@ def camoverlay(ctx: Ctx) -> None:
         )
         log(f"camoverlay: WARNING {doc['warning']}")
     doc |= {"framing": {s: list(g["crop"]) for s, g in geo.items()}, "pieces": recs, "groups": all_groups, "overlays": ovs}
+    if beats:
+        doc["face_beats"] = [[f0, f1] for f0, f1 in faces]
+        doc["morphs"] = morphs
     write_artifact(ctx.w("camoverlay.json"), "camoverlay", doc)
     shown = sum(1 for g in all_groups if g["corner"] != "hidden")
     log(f"camoverlay: {len(ovs)} span(s), {shown}/{len(all_groups)} sentence group(s) shown, {len(drawn)}/{len(recs)} piece(s)")
+
+
+def _morphs(
+    ctx: Ctx,
+    beats: list[dict],
+    lay: dict,
+    cards_end: dict,
+    cards_start: dict,
+    placed: list,
+    fps: float,
+    size: tuple,
+    out_dir: Path,
+) -> list[dict]:
+    """The transitions into and out of each face beat the layout stage handed over (``transition = camoverlay``): the
+    card next to it grows into the full frame (or shrinks back), or, with no card shown there, the face fades in."""
+    if not beats:
+        return []
+    cam_path, cam_off = placed[0][1], placed[0][2]
+    col = output_colour(video_stream(probe(cam_path)))
+    out = []
+    for i, b in enumerate(beats):
+        f0, f1 = int(b["f0"]), int(b["f1"])
+        n_in, n_out = (int(v) for v in b.get("transition_frames") or (0, 0))
+        for direction, a, z, card in (("in", f0, f0 + n_in, cards_end.get(f0)), ("out", f1 - n_out, f1, cards_start.get(f1))):
+            if z <= a:
+                continue
+            sources = []
+            for p, _, _ in placed:
+                aa, zz = max(a, p.f0), min(z, p.f1)
+                if zz > aa:
+                    s0, _ = piece_range(p, fps, fps, offset=cam_off)
+                    sources.append(
+                        {
+                            "path": str(cam_path),
+                            "f0": s0 + (aa - p.f0),
+                            "frames": zz - aa,
+                            "matrix": col.matrix,
+                            "range": col.src_range,
+                        }
+                    )
+            oid = f"morph-{i:04d}-{direction}"
+            dst = out_dir / f"{oid}.mov"
+            run = {"size": list(size), "fps": fps, "frames": z - a, "direction": direction, "sources": sources}
+            run |= {"cam_size": list(lay.get("cam_size") or display_size(cam_path)), "full_crop": list(lay["crop"]), "card": card}
+            try:
+                C.render_morph(run, dst)
+            except RuntimeError as e:
+                raise StageFailed(f"camoverlay: {oid}: {e}") from e
+            overlays.register(ctx, oid, "camera", a / fps, z / fps, (0.0, 0.0, 1.0, 1.0), dst, Z, layer="base")
+            kind = "fade" if card is None or card.get("style") == "cutout" else "morph"
+            out.append({"id": oid, "beat": b["id"], "direction": direction, "f0": a, "f1": z, "kind": kind, "clip": str(dst)})
+            log(f"camoverlay: {oid} {kind} {direction} of {b['id']} ({z - a} frames)")
+    return out
 
 
 def _geometry(track: dict | None, style: str, cfg: dict, src: tuple[int, int], W: int, H: int) -> dict:
