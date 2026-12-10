@@ -6,7 +6,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 - Bokeh's CPU path now keeps the plate and blur at 960 px, converts them directly into planar YUV backgrounds, and
   composites frames in a six-worker ordered frame pool without materialising full-resolution float RGB. The
-  bokeh/3 cache version records the deliberate soft-edge change (within 14 stored 8-bit levels of bokeh/2 on the
+  bokeh/3 (now bokeh/4, after the TV-range clamp) cache version records the deliberate soft-edge change (within 14 stored 8-bit levels of bokeh/2 on the
   synthetic equivalence scene; 99% of samples are exact). Its range QA includes the one-code-value uncertainty of
   comparing two rounded luma planes, while its 1e-4 gate remains unchanged. Skin/5 similarly caps its low-frequency
   correction work at a 480 px face width and now runs that independent work in the same bounded ordered frame pool;

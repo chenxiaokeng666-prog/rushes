@@ -92,7 +92,7 @@ from .broll import broll_input, load_spans
 from .matte import _coverage, _frame_flags, _has_face, rush_frames
 
 DIR = "bokeh"
-ALGO = "bokeh/3"  # low-res RGB -> planar YUV composite; bump when its pixels change (range cache key)
+ALGO = "bokeh/4"  # bokeh/3 + TV-range clamp and band-gate metadata; bump when its pixels change (range cache key)
 WORK_WIDTH = 960  # plate, depth, blur and the flicker measurements at most this wide (the blur hides the resolution)
 PLATE_SAMPLES = 48  # frames spread over a piece that build its clean plate
 MAX_COC_SHARE = 0.025  # the largest blur disc's diameter at strength 1, as a share of the frame width
