@@ -346,19 +346,16 @@ def plan(
     assign_ids(moves, lambda m: "move")
     # review vetoes come off last: the plan (alternation, push end scales, per-minute slots, ids) stays as if every
     # move were placed, so rejecting one move removes exactly that id and changes no other move
-    # B-roll spans (work/broll.json) replace the A-roll picture: no move is placed under one (``cfg["covered"]``,
-    # ``[f0, f1, id]`` output frames), also after the plan, so every other move keeps its id
-    covered = [(int(a), int(b), str(i)) for a, b, i in cfg.get("covered") or []]
+    # B-roll spans (work/broll.json) hide the A-roll only in their opaque part, inside the crossfades
+    # (``cfg["covered"]``: ``[f0, f1, id, fade_frames]`` output frames). A move that lies wholly in it (and the frame
+    # after it too, so the next cut is hidden as well) is left out; every move that shows, even partly, stays as
+    # planned. Applied after the plan, so every other move keeps its id.
+    opaque = opaque_ranges(cfg.get("covered") or [])
     kept = []
     for m in moves:
-        under = next((i for a, b, i in covered if a < m["f1"] and m["f0"] < b), None)
+        under = next((i for a, b, i in opaque if a < m["f0"] and m["f1"] < b), None)
         if under is not None:
-            p = pieces[m["piece"]]
-            out.considered.append(_skip(p, m["kind"], f"under a B-roll span ({under})"))
-            if m["kind"] == "punch-in":  # as a veto: this cut and the next one keep the wide framing
-                _exempt(out, p, f"its punch-in would run under a B-roll span ({under})", lo_p)
-                if m["piece"] + 1 < len(pieces):
-                    _exempt(out, pieces[m["piece"] + 1], f"after a punch-in left out under a B-roll span ({under})", lo_p)
+            out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under a B-roll span ({under})"))
             continue
         if not vetoed(m["kind"], m["src0"]):
             kept.append(m)
@@ -370,10 +367,11 @@ def plan(
             if m["piece"] + 1 < len(pieces):
                 _exempt(out, pieces[m["piece"] + 1], "after a vetoed punch-in", lo_p)
     moves = kept
-    for a, b, i in covered:  # a jump cut the B-roll hides is never seen: nothing to cover
-        for p in pieces:
-            if a <= int(p["f0"]) <= b:
-                _exempt(out, p, f"hidden under a B-roll span ({i})", lo_p)
+    starts = {int(m["f0"]) for m in moves if m["kind"] == "punch-in"}
+    for p in pieces:  # a jump cut the B-roll hides (both its frames opaque) is never seen; a kept punch-in covers its own
+        hid = hidden_cut(opaque, int(p["f0"]))
+        if hid is not None and int(p["f0"]) not in starts:
+            _exempt(out, p, f"hidden under a B-roll span ({hid})", lo_p)
     for m in moves:
         m.pop("_ord", None)
         crit = (
@@ -402,6 +400,23 @@ def plan(
         )
     out.moves = moves
     return out
+
+
+def opaque_ranges(covered: list) -> list[tuple[int, int, str]]:
+    """B-roll spans ``[f0, f1, id(, fade_frames)]`` -> their opaque output frames ``[f0 + fade, f1 - fade)`` with the id
+    (the crossfades show the A-roll; empty when the fades meet)."""
+    out = []
+    for c in covered:
+        a, b, i = int(c[0]), int(c[1]), str(c[2])
+        fade = int(c[3]) if len(c) > 3 else 0
+        if b - fade > a + fade:
+            out.append((a + fade, b - fade, i))
+    return out
+
+
+def hidden_cut(opaque: list[tuple[int, int, str]], f: int) -> str | None:
+    """The span hiding the cut into output frame ``f``: both frames ``f - 1`` and ``f`` in its opaque part, else None."""
+    return next((i for a, b, i in opaque if a <= f - 1 and f < b), None)
 
 
 def _exempt(out: Plan, piece: dict, why: str, lo_p: float) -> None:

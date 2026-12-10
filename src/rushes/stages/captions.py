@@ -683,6 +683,18 @@ def _caption_edits(ctx: Ctx) -> Path:
     return p
 
 
+def broll_hidden(spans: list[dict]) -> list[tuple[float, float]]:
+    """Output intervals where a B-roll span hides the A-roll: its opaque part, inside the crossfades (``fade``), since
+    the face still shows through a fade."""
+    out = []
+    for b in spans:
+        fade = float(b.get("fade") or 0.0)
+        a, z = float(b["out0"]) + fade, float(b["out1"]) - fade
+        if z > a:
+            out.append((a, z))
+    return out
+
+
 def faces_in_output(
     analysis: dict | None, pieces: list, role: str = "main", segs: list | None = None, hidden: list | None = None
 ) -> dict:
@@ -771,7 +783,7 @@ def captions(ctx: Ctx) -> None:
     ovs = overlays_mod.floating(overlays_mod.load(ctx))  # a B-roll (base layer) is picture, not a box to avoid
     auto = C.get("place", "auto") == "auto"
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
-    hidden = [(float(b["out0"]), float(b["out1"])) for b in load_spans(ctx)]
+    hidden = broll_hidden(load_spans(ctx))
     segs = load_segments(ctx)  # the base picture's camera moves: faces sit where the moved frame shows them
     placed = (
         place_cues(cue_list, faces_in_output(analysis, pieces, segs=segs, hidden=hidden), ovs, activity, C, W, H)

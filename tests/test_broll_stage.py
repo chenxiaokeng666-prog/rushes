@@ -294,3 +294,28 @@ def test_review_pack_lists_the_span_and_a_reject_vetoes_exactly_it(tmp_path, mon
     broll(ctx)
     doc2 = read_artifact(out / "work" / "broll.json", "broll")
     assert doc2["spans"] == [] and any(d["reason"].startswith(f"vetoed in review ({sp['id']})") for d in doc2["dropped"])
+
+
+@ffmpeg_only
+def test_captions_stage_passes_the_opaque_span_as_hidden(tmp_path, monkeypatch):
+    from rushes.artifacts import read_artifact
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages import captions as cap
+
+    take = _take(tmp_path)
+    out = _run(tmp_path, take)
+    sp = read_artifact(out / "work" / "broll.json", "broll")["spans"][0]
+    seen = {}
+    real = cap.faces_in_output
+
+    def spy(*a, **k):  # noqa: ANN002, ANN003, ANN202
+        seen.update(k)
+        return real(*a, **k)
+
+    monkeypatch.setattr(cap, "faces_in_output", spy)
+    ctx = Ctx(take=take, outdir=out, profile=load(str(tmp_path / "br.toml"), hardware="cpu"))
+    ctx.stage = "captions"
+    cap.captions(ctx)
+    ((a, b),) = seen["hidden"]
+    assert abs(a - (sp["out0"] + sp["fade"])) < 1e-6 and abs(b - (sp["out1"] - sp["fade"])) < 1e-6
