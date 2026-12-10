@@ -455,6 +455,30 @@ def cgroup_limit_gb(proc_cgroup: str | None = None, root: str | None = None) -> 
 
 PROC_CGROUP = "/proc/self/cgroup"
 CGROUP_ROOT = "/sys/fs/cgroup"
+PROC_MEMINFO = "/proc/meminfo"
+
+
+def mem_headroom_bytes(meminfo: str | None = None, proc_cgroup: str | None = None, root: str | None = None) -> int:
+    """Memory this process could still take now, in bytes: ``MemAvailable`` (``/proc/meminfo``), lowered to its
+    cgroup's headroom (the limit `cgroup_limit_gb` finds minus ``memory.current``, or ``memory.usage_in_bytes`` under
+    cgroup v1) when that is less. Without ``/proc/meminfo`` (not Linux): half the RAM it may use."""
+    avail: int | None = None
+    try:
+        for line in Path(meminfo or PROC_MEMINFO).read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                avail = int(line.split()[1]) * 1024
+                break
+    except (OSError, ValueError, IndexError):
+        avail = None
+    if avail is None:
+        return int(0.5 * total_ram_gb(root) * 1024**3)
+    lim = cgroup_limit_gb(proc_cgroup, root)
+    if lim is not None:
+        where = Path(lim[1])
+        limit = _read_int(str(where)) or int(lim[0] * 1024**3)
+        used = _read_int(str(where.parent / "memory.current")) or _read_int(str(where.parent / "memory.usage_in_bytes"))
+        avail = min(avail, max(0, limit - (used or 0)))
+    return avail
 
 
 def total_ram_gb(cgroup_root: str | None = None) -> float:

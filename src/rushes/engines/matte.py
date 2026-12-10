@@ -504,6 +504,8 @@ class Plan:
     parallel: int
     lift: int
     post: int
+    budget: int = MATTE_FRAME_BUDGET  # the bytes of frames it was sized for
+    raised: bool = False  # the budget was raised to the smallest pipeline for this size (`_plan`)
 
     @property
     def frames(self) -> int:
@@ -516,24 +518,33 @@ def _plan(W: int, H: int, parallel: int, nthreads: int) -> Plan:
     """Queue depths that keep every frame in flight within `matte_budget` (a 4K RGB frame is 25 MB: 16 of them at the
     default): the smallest pipeline (`MIN_FRAMES`) first, then more models in parallel, two-deep queues, and the
     preparation's look-ahead up to the threads + 2 that keep the pool busy. A size whose smallest pipeline does not
-    fit is refused."""
+    fit (8K at the default) gets exactly that pipeline's bytes as its budget when they fit a quarter of the free
+    memory (`rushes.hardware.mem_headroom_bytes`: MemAvailable, or the cgroup's headroom); only otherwise is it
+    refused."""
+    from .. import hardware  # noqa: PLC0415
+
     frame = max(1, W * H * 3)
     budget = matte_budget()
+    raised = False
+    if budget // frame < MIN_FRAMES:  # a valid source must still run: the smallest pipeline, if memory allows
+        need = MIN_FRAMES * frame
+        safe = hardware.mem_headroom_bytes() // 4
+        if need > safe:
+            raise EngineError(
+                "bad_input",
+                f"a {W}x{H} matte needs at least {need / 2**20:.0f} MiB of frames in flight, more than the "
+                f"{budget / 2**20:.0f} MiB budget and a quarter of the free memory ({safe / 2**20:.0f} MiB)",
+                fix="free memory, or set RUSHES_MATTE_BUDGET_MB higher on a machine that has it",
+            )
+        budget, raised = need, True
     cap = budget // frame
-    if cap < MIN_FRAMES:
-        raise EngineError(
-            "bad_input",
-            f"a {W}x{H} matte needs at least {MIN_FRAMES * frame / 2**20:.0f} MiB of frames in flight, more than "
-            f"the {budget / 2**20:.0f} MiB budget",
-            fix="set RUSHES_MATTE_BUDGET_MB higher (the machine needs that much memory free for the matte)",
-        )
     d = {"decode": 1, "ahead": 1, "parallel": 1, "lift": 1, "post": 1}
     spare = cap - MIN_FRAMES
     for key, top in (("parallel", max(1, parallel)), ("decode", 2), ("lift", 2), ("post", 2), ("ahead", nthreads + 2)):
         add = max(0, min(spare, top - d[key]))
         d[key] += add
         spare -= add
-    return Plan(**d)
+    return Plan(**d, budget=budget, raised=raised)
 
 
 def threads() -> int:
@@ -742,6 +753,9 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
     model = _model(infer)
     size = in_size(W, H) if in_size else None
     plan = _plan(W, H, model.parallel, threads())  # every queue within one byte budget (`matte_budget`)
+    if plan.raised:
+        ctx.log(f"warning: a {W}x{H} matte does not fit the {matte_budget() / 2**20:.0f} MiB frame budget; "
+                f"using {plan.budget / 2**20:.0f} MiB (the smallest pipeline) for this run")  # fmt: skip
 
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
         task = _luma_task(lo, size, t, model.pre)
@@ -855,13 +869,18 @@ def _low_plan(b: LowBytes, nthreads: int) -> tuple[int, int, int, int]:
         return fixed + d * b.rgb + a * b.pre + li * b.lift + o * b.out
 
     q = [1, 1, 1, 1]
-    if used(*q) > budget:
-        raise EngineError(
-            "bad_input",
-            f"this protocol-2 matte needs at least {used(*q) / 2**20:.0f} MiB of frames in flight, more than the "
-            f"{budget / 2**20:.0f} MiB budget",
-            fix="set RUSHES_MATTE_BUDGET_MB higher on the worker",
-        )
+    if used(*q) > budget:  # as `_plan`: the smallest pipeline when a quarter of the free memory holds it
+        from .. import hardware  # noqa: PLC0415
+
+        safe = hardware.mem_headroom_bytes() // 4
+        if used(*q) > safe:
+            raise EngineError(
+                "bad_input",
+                f"this protocol-2 matte needs at least {used(*q) / 2**20:.0f} MiB of frames in flight, more than the "
+                f"{budget / 2**20:.0f} MiB budget and a quarter of the free memory ({safe / 2**20:.0f} MiB)",
+                fix="free memory, or set RUSHES_MATTE_BUDGET_MB higher on the worker",
+            )
+        return 1, 1, 1, 1
     grown = True
     while grown:
         grown = False
@@ -970,6 +989,9 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
     W, H, lo, *_ = _geometry(req, ctx, work_width)
     size = in_size(W, H)
     plan = _plan(W, H, 1, threads())  # the proxy pass and the lift pass each within the byte budget
+    if plan.raised:
+        ctx.log(f"warning: a {W}x{H} matte does not fit the {matte_budget() / 2**20:.0f} MiB frame budget; "
+                f"using {plan.budget / 2**20:.0f} MiB (the smallest pipeline) for this run")  # fmt: skip
     proxy = ctx.scratch / f"proxy-{req.f0}-{req.f1}.mkv"
 
     def prepped(rgb: np.ndarray) -> np.ndarray:

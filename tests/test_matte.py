@@ -972,37 +972,79 @@ def test_the_worker_half_refuses_requests_outside_the_models_geometry(tmp_path, 
 
 
 @settings(deadline=None, max_examples=200)
-@given(st.integers(16, 16384), st.integers(16, 16384), st.integers(1, 4), st.integers(1, 16))
-def test_matte_plan_fits_its_byte_budget_or_refuses(W, H, parallel, nthreads):
-    """Every queue of a matte together holds at most `matte_budget()` bytes of full-resolution frames, at any size: the
-    queues shrink to one frame each before a size that cannot fit the smallest pipeline is refused (no floor of frames
-    regardless of their size, which held about 1.3 GB at 8K)."""
+@given(st.integers(16, 16384), st.integers(16, 16384), st.integers(1, 4), st.integers(1, 16), st.integers(0, 64))
+def test_matte_plan_fits_its_byte_budget_or_refuses(W, H, parallel, nthreads, free_gib):
+    """Every queue of a matte together holds at most its byte budget of full-resolution frames, at any size: the queues
+    shrink to one frame each; a size whose smallest pipeline exceeds `matte_budget()` gets exactly that pipeline's
+    bytes when they fit a quarter of the free memory (`rushes.hardware.mem_headroom_bytes`), and only otherwise is
+    refused (no floor of frames regardless of their size, which held about 1.3 GB at 8K)."""
+    from rushes import hardware
     from rushes.engines import matte as mt
 
     frame = W * H * 3
+    saved = hardware.mem_headroom_bytes
+    hardware.mem_headroom_bytes = lambda: free_gib * 2**30
     try:
         plan = mt._plan(W, H, parallel, nthreads)
     except EngineError as e:
         assert e.kind == "bad_input" and "RUSHES_MATTE_BUDGET_MB" in (e.fix or "")
-        assert mt.MIN_FRAMES * frame > mt.matte_budget()
+        assert mt.MIN_FRAMES * frame > max(mt.matte_budget(), free_gib * 2**30 // 4)
         return
-    assert plan.frames * frame <= mt.matte_budget()
+    finally:
+        hardware.mem_headroom_bytes = saved
+    assert plan.frames * frame <= plan.budget
+    assert plan.budget == mt.matte_budget() or plan.budget == mt.MIN_FRAMES * frame <= free_gib * 2**30 // 4
     assert min(plan.decode, plan.ahead, plan.parallel, plan.lift, plan.post) >= 1 and plan.parallel <= parallel
     assert plan.ahead <= nthreads + 2
 
 
 def test_matte_plan_at_4k_8k_and_with_a_bigger_budget(monkeypatch):
+    """8K at the default budget runs at the smallest pipeline when the machine has the memory (logged as a raised
+    budget), and is refused only when a quarter of the free memory cannot hold it either."""
+    from rushes import hardware
     from rushes.engines import matte as mt
 
     monkeypatch.delenv("RUSHES_MATTE_BUDGET_MB", raising=False)
+    monkeypatch.setattr(hardware, "mem_headroom_bytes", lambda: 64 * 2**30)
     p4 = mt._plan(3840, 2160, 3, 8)
-    assert p4.frames <= 16 and p4.parallel == 3
+    assert p4.frames <= 16 and p4.parallel == 3 and not p4.raised
+    p8 = mt._plan(7680, 4320, 3, 8)  # 95 MiB a frame: the smallest pipeline is 9 of them, 890 MiB
+    assert p8.raised and p8.frames == mt.MIN_FRAMES and p8.budget == mt.MIN_FRAMES * 7680 * 4320 * 3
+    monkeypatch.setattr(hardware, "mem_headroom_bytes", lambda: 2 * 2**30)  # a quarter is 512 MiB: too little
     with pytest.raises(EngineError) as e:
-        mt._plan(7680, 4320, 3, 8)  # 95 MiB a frame: 8 frames do not fit 384 MiB
+        mt._plan(7680, 4320, 3, 8)
     assert e.value.kind == "bad_input" and "7680x4320" in e.value.message
-    monkeypatch.setenv("RUSHES_MATTE_BUDGET_MB", "1024")
+    monkeypatch.setenv("RUSHES_MATTE_BUDGET_MB", "1024")  # an explicit budget is the starting point
     p8 = mt._plan(7680, 4320, 3, 8)
-    assert p8.frames * 7680 * 4320 * 3 <= 1024 * 2**20
+    assert not p8.raised and p8.frames * 7680 * 4320 * 3 <= 1024 * 2**20
+
+
+def test_mem_headroom_is_the_lowest_of_memavailable_and_the_cgroup(tmp_path):
+    from rushes import hardware
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       32000000 kB\nMemAvailable:   8000000 kB\n")
+    (tmp_path / "cg" / "job").mkdir(parents=True)
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/job\n")
+    assert hardware.mem_headroom_bytes(str(meminfo), str(proc), str(tmp_path / "cg")) == 8000000 * 1024
+    (tmp_path / "cg" / "job" / "memory.max").write_text(str(3 * 2**30))
+    (tmp_path / "cg" / "job" / "memory.current").write_text(str(2 * 2**30))
+    assert hardware.mem_headroom_bytes(str(meminfo), str(proc), str(tmp_path / "cg")) == 2**30
+
+
+def test_worker_plan_takes_the_smallest_pipeline_when_memory_allows(monkeypatch):
+    from rushes import hardware
+    from rushes.engines import matte as mt
+
+    monkeypatch.setenv("RUSHES_MATTE_BUDGET_MB", "64")
+    b = mt._low_bytes(2048, 2048 * 4096)
+    monkeypatch.setattr(hardware, "mem_headroom_bytes", lambda: 16 * 2**30)
+    assert mt._low_plan(b, 8) == (1, 1, 1, 1)
+    monkeypatch.setattr(hardware, "mem_headroom_bytes", lambda: 2**28)
+    with pytest.raises(EngineError) as e:
+        mt._low_plan(b, 8)
+    assert e.value.kind == "bad_input"
 
 
 def test_worker_alpha_geometry_has_a_pixel_limit(tmp_path):
