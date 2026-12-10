@@ -13,6 +13,7 @@ to look things up, explanations for the reasons.
 
 | Page | What |
 |---|---|
+| [how-to/gui.md](how-to/gui.md) | Open the studio in your browser (`rushes serve`), also from another computer on your LAN |
 | [how-to/background-blur.md](how-to/background-blur.md) | Blur the room behind a speaker and even out skin (matte, skin, bokeh) |
 | [how-to/camera-overlay.md](how-to/camera-overlay.md) | Put your camera over a screen recording, clear of the action, captions and cards |
 | [how-to/graphics.md](how-to/graphics.md) | Lower third, link cards, chapter and end cards, in your brand |
