@@ -101,7 +101,15 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `chapter_every` | number | 10.. | Rule-based chapters: target spacing in seconds of output time. |
 | `chapter_min_gap` | number | 0.. | Minimum seconds between chapters (YouTube needs 10). |
 | `min_chapters` | integer | 0.. | Fewer chapters than this means none are published (YouTube needs 3). |
-| `llm` | boolean |  | Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps). |
+| `llm` | boolean |  | Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose chapters and the topic line; it picks sentence ids, code supplies timestamps and validates every title. No tier or no valid proposal: the rules result. |
+
+## [chapters]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `strip` | boolean |  | Show the current chapter as a small, always-on corner label after the opening hook. |
+| `strip_corner` | string | `top-left`, `top-right`, `bottom-left`, `bottom-right` | Corner for the chapter strip. |
+| `strip_style` | string | `pill`, `plain` | Chapter strip appearance: a translucent pill or plain text with a soft shadow. |
 
 ## [cut]
 
@@ -190,13 +198,14 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `music_sections` | boolean |  | Let the intro and outro have their own track (they change only when another track clearly fits better); false = one track for the whole video. |
 | `music_where` | string | `all`, `bookends` | Where the music plays: all = the whole video; bookends = under the intro and the outro only (the body gets none; the bed fades out in the first word gap after the intro and back in for the outro; an edit under 60 s gets no music). |
 | `bookend_max_s` | number | 8..60 | With music_where = bookends: the intro and the outro last at most this long (s). |
-| `music_under_db` | number | 12..40 | How far the music sits under the voice while it speaks (dB; 18-25 is the usual range). |
+| `music_under_db` | number | 12..40 | How far the music sits under the voice while it speaks (dB; 18-25 is the usual range; talking-head and screen-tutorial default to 24). |
 | `music_gap_db` | number | 0..30 | How far the music sits under the voice's loudness in the gaps between phrases (dB); the duck is music_under_db - music_gap_db (attack, release and hold: audio.duck_*). At least 10 keeps the gaps under the loudness gate's relative threshold; more than music_under_db is clamped to it, with a notice. |
 | `beat_align` | boolean |  | Start each section's track on the phase that puts one of its beats on the crossfade (beats from the licence file's bpm and beat0, else a built-in beat tracker). |
-| `ambience` | string | `auto`, `roomtone`, `pack`, `none` | A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none. |
-| `ambience_db` | number | -60..-40 | Level of the ambience bed (dBFS RMS per channel). |
-| `sfx` | string | `subtle`, `energetic`, `off` | Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a click on punch-ins; energetic = also on push-ins, a little louder; off. |
-| `sfx_max_per_min` | integer | 0..30 | At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8). |
+| `ambience` | string | `auto`, `roomtone`, `pack`, `none` | A continuous room bed in gaps, ducked another 24 dB under actual speech, so no cut drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none. |
+| `ambience_db` | number | -60..-40 | Level of the ambience bed in gaps (dBFS RMS per channel; base defaults to -58, just below the -55 pause-floor ceiling). |
+| `sfx` | string | `subtle`, `energetic`, `off` | Sound design on the picture-event groups allowed by sfx_on. Taste rule: sound supports, never distracts. subtle uses soft whooshes and clicks; energetic also supports push-ins and Ken Burns moves; off. |
+| `sfx_on` | array |  | Picture-event groups allowed to carry SFX: graphics, transitions (camera-overlay entrances), or moves (punch-ins, push-ins and Ken Burns). The default is graphics only; camera moves stay silent. |
+| `sfx_max_per_min` | integer | 0..30 | At most this many SFX in any 60 s (base defaults to 1; 0 = the style's: subtle 4, energetic 8). |
 | `sfx_mute` | array |  | SFX decision ids to leave out (from the review pack, e.g. "sfx:0123456789"). |
 
 ## [matte]
@@ -229,12 +238,13 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `enabled` | boolean |  | Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face. |
+| `enabled` | boolean |  | Designed cards (lower third, link cards, chapter cards, subscribe, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face. |
 | `style` | string |  | Template style used for rule cues: <kind>/<style> (built-in: clean). |
 | `lower_third` | object |  | Lower third: template ("" = none), at = "first_sentence" or "off", title (empty = the brand name), subtitle. |
 | `link_cards` | boolean |  | Show a link card when a phrase in graphics.links is spoken (once per link). |
 | `links` | object |  | Spoken phrase -> {label, url}, e.g. "the docs" = { label = "Docs", url = "https://example.org/docs" }; the card shows the label and the address without its scheme. |
 | `chapter_cards` | boolean |  | Show a chapter card at each chapter after the first. |
+| `subscribe` | boolean |  | Show one silent, subtle subscribe-and-bell click animation after value has landed, clear of B-roll and other graphics. |
 | `end_card` | object |  | End card over the last graphics.hold seconds: template ("" = none), title, subtitle. |
 | `min_gap` | number | 0.. | Seconds at least between two link cards (a mention too soon waits for the next one). |
 | `hold` | number | 0.5..60 | Seconds a card stays, clamped to its template's hold window. |
@@ -244,7 +254,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `enabled` | boolean |  | broll: lay the inserts of broll.inserts over the A-roll where their phrases are spoken (the voice goes on). Nothing happens without inserts. |
-| `inserts` | object |  | Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. "map" = { file = "screen-*", phrases = ["the map"] }. file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen (B-roll only). |
+| `inserts` | object |  | Insert name -> { file, phrases, kind, min_s, max_s, min_read_s, window, at_s, years, cumulative, playback, overrun, layout, transition_s }, e.g. "map" = { file = "screen-*", phrases = ["the map"] }. file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); kind: data (a chart or map to read: stays up min_read_s, eased in and out) or footage; min_s / max_s: span length (default 4 / 14); min_read_s: a data span runs on through the next sentences to at least this, or is left out (default 8 for data, -1 = default); window: which part of the clip shows: auto (a time hint, a spoken year, the end of a cumulative animation, else the start), start or end; at_s: clip second the window starts at (-1 = none); years: [first, last] year the clip runs through, so a spoken year or decade picks the window; cumulative: the animation builds up to its end (auto shows the end); playback: restart (from the clip start each time) or continue; overrun: hold (freeze the last frame), slow (stretch the window down to half speed, then hold) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen (B-roll only); transition_s: this insert's crossfade (data: 1 s eased; -1 = default). |
 | `max_per_min` | number | 0..30 | broll: at most this many spans start in any 60 s (0 = no cap). |
 | `min_gap_s` | number | 0.. | broll: seconds at least between the end of one span and the start of the next. |
 | `lead_s` | number | 0..2 | broll: a span starts this long before its phrase. |
@@ -256,8 +266,10 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `style` | string | `subtle`, `energetic`, `off` | moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min and max_upscale. |
-| `max_per_min` | number | 0..30 | moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow the cut). 0 = the style's preset (subtle 3, energetic 8). |
+| `style` | string | `subtle`, `energetic`, `off` | moves: camera moves on the base picture (never on overlays or captions), placed only on what the speaker stresses (key points, numbers, turns, punchlines): subtle (slow push-ins, gentle punch-ins), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min, min_gap_s, min_salience and max_upscale. |
+| `max_per_min` | number | 0..30 | moves: at most this many moves (punch-ins, push-ins, Ken Burns) in any 60 s. 0 = the style's preset (subtle 3, energetic 6). |
+| `min_gap_s` | number | 0..120 | moves: least seconds between the starts of two moves. 0 = the style's preset (subtle 12, energetic 6). |
+| `min_salience` | number | 0..1 | moves: the least salience (work/salience.json score, plus up to 0.15 for a pause, loudness or pitch peak) a sentence needs to get a move. Higher = fewer, stronger moments. 0 = the style's preset (subtle 0.5, energetic 0.4). |
 | `max_upscale` | number | 0..2 | moves: the largest effective upscale (scale / source pixels per output pixel) a move may add past the source resolution; qa fails above it. 0 = the style's preset (subtle 1.10, energetic 1.15). A 4K source on a 1080p master has 2x headroom, so its moves stay lossless. |
 | `over_headroom` | string | `cap`, `warn` | moves: cap (scale at most headroom x max_upscale) or warn (keep the planned scale; qa reports the upscale and fails above max_upscale). |
 
@@ -266,8 +278,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `enabled` | boolean |  | Place the camera over the screen in a bottom corner that keeps clear of the action (screen formats); registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on. |
-| `corner` | string | `auto`, `left`, `right` | camoverlay: auto moves between bottom corners to avoid busy screen areas; left or right holds that corner. |
 | `style` | string | `rounded`, `circle`, `cutout` | camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte stage, falls back to rounded per sentence group without one). |
+| `corner` | string | `auto`, `bottom-left`, `bottom-right`, `top-left`, `top-right`, `left`, `right` | camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the frontal tie-break; an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the corresponding bottom corner. |
 | `size` | number | 0.05..0.6 | camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across). |
 | `margin` | number | 0..0.2 | camoverlay: gap to the frame edges as a share of the frame width. |
 | `face_share` | number | 0.1..0.9 | camoverlay: face height as a share of the rounded frame's height (the framing is relative to the face). |
@@ -343,7 +355,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `llm` | boolean |  | Ask the configured LLM for title variants, a description lead and tags (all validated by code). |
+| `llm` | boolean |  | Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise). |
 | `title` | string |  | Fixed title (overrides generated titles). {topic} and {take} are substituted. |
 | `description` | string |  | Description template. Fields: {lead} {chapters} {links} {hashtags} {credits}. |
 | `tags` | array |  | Tags always added. |
@@ -412,9 +424,14 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `provider` | string | `none`, `openai-compatible`, `openai`, `anthropic` | none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. |
+| `provider` | string | `auto`, `none`, `openai-compatible`, `openai`, `anthropic` | auto = a local OpenAI-compatible server when one answers on loopback (llm.base_url, then llm.local_urls), else deterministic only; none = deterministic only; openai-compatible = the server at llm.base_url (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. With openai or anthropic a detected local server is still asked first. |
 | `base_url` | string |  | Base URL for openai-compatible servers, e.g. http://127.0.0.1:8080/v1 (llama.cpp) or http://127.0.0.1:11434/v1 (Ollama). |
 | `model` | string |  | Model name sent to the provider. |
+| `detect` | boolean |  | Look for a local OpenAI-compatible server on loopback (one GET /models per candidate, cached per run). false: never probe. RUSHES_LLM_DETECT=0 turns it off for a process. |
+| `local_urls` | array |  | Loopback base URLs to try after llm.base_url (llama.cpp 8080, Ollama 11434, LM Studio 1234); other hosts are never probed. |
+| `local_model` | string |  | Model name for the local tier (empty: the first model the server lists). |
+| `thinking` | boolean |  | Let a reasoning model think before answering (openai-compatible: chat_template_kwargs.enable_thinking). Off by default: short validated answers do not need it, and thinking can use up llm.max_tokens. |
+| `detect_timeout` | number | 0.05..10 | Seconds to wait for a local server to answer GET /models; a down endpoint costs at most this. |
 | `api_key_env` | string |  | Environment variable holding the API key (never put keys in profiles). |
 | `timeout` | integer | 1.. | Request timeout in seconds. |
 | `max_tokens` | integer | 64.. | Maximum tokens per reply. |

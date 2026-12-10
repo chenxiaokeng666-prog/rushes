@@ -22,7 +22,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^(cut|removed|chapter|caption|move|music|ambience|sfx|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$",
+            "pattern": "^(cut|removed|chapter|caption|move|cover|music|ambience|sfx|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$",
             "description": "a decision id from the review pack (rushes review-pack)"
           },
           "action": {
@@ -53,7 +53,7 @@
           },
           "params": {
             "type": "object",
-            "description": "change: a graphic's params (merged), or an overlay owner's profile values"
+            "description": "change: a graphic's params (merged), an overlay owner's profile values, or a move's framing {centre: [x, y], scale}"
           },
           "hold": {
             "type": "number",
@@ -71,6 +71,11 @@
               "center"
             ],
             "description": "change: a graphic's placement, tried first"
+          },
+          "time": {
+            "type": "number",
+            "minimum": 0,
+            "description": "change: move a graphic to this output time in seconds"
           },
           "note": {
             "type": "string",
@@ -104,6 +109,10 @@
     "text": {
       "type": "string",
       "description": "free text for whoever drives rushes"
+    },
+    "profile": {
+      "type": "object",
+      "description": "per-take profile values to set in edits.json profile (only rushes.setkeys.SAFE_SET_KEYS keys, checked against the profile schema): the studio's captions band writes captions.position here"
     }
   },
   "additionalProperties": false

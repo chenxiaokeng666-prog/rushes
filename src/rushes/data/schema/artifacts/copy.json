@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.copy/1",
   "title": "Description copy (work/copy.json)",
-  "description": "LLM-proposed copy after validation.",
+  "description": "Package copy: the model tier's validated proposal (titles, lead, tags, thumb_text) when one was used, and always the tier record (text_tier) and where the title and thumbnail text came from.",
   "type": "object",
   "required": [
     "schema"
@@ -10,6 +10,46 @@
   "properties": {
     "schema": {
       "const": "rushes.copy/1"
+    },
+    "text_tier": {
+      "type": "object",
+      "description": "Which text tier produced this and why: tier (rules, local, hosted, edits.json, disabled), why, attempts (one per model tier asked: tier, why, ok, error).",
+      "properties": {
+        "tier": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "title_source": {
+      "type": "object",
+      "properties": {
+        "tier": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        }
+      }
+    },
+    "thumb_source": {
+      "type": "object",
+      "properties": {
+        "tier": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        }
+      }
     }
   },
   "additionalProperties": true

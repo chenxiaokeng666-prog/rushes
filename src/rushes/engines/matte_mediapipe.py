@@ -14,12 +14,13 @@ from pathlib import Path
 
 import numpy as np
 
-from .matte import MATTE, OVERLAP_S, TEMPORAL, MatteReq, MatteRes, run_matte
+from .matte import MATTE, OVERLAP_S, TEMPORAL, MatteReq, MatteRes, Model, low_size, run_matte
 from .ports import EngineCtx, EngineError
 
 MODELS = {"multiclass": "mediapipe-selfie-multiclass", "selfie": "mediapipe-selfie-segmenter"}
 _SHA = {"multiclass": "c6748b1253a9", "selfie": "191ac9529ae5"}
 INFER_WIDTH = 640  # frames are downscaled to this before the segmenter (it works at 256 px internally)
+SEGMENTERS = 3  # segmenter instances run in parallel (each about 0.1 GB)
 # Confidence levels: the multiclass segmenter leaves about 0.08 "person" on plain background everywhere (measured on
 # the benchmark clip) and about 0.98 inside the subject, so its confidence is stretched from [LO, HI] to [0, 1];
 # otherwise every composite keeps 8 % of the old background.
@@ -87,18 +88,32 @@ def mediapipe_matte(req: MatteReq, ctx: EngineCtx) -> MatteRes:
         output_confidence_masks=True,
         output_category_mask=False,
     )
-    with vision.ImageSegmenter.create_from_options(opts) as seg:
+    # The segmenter runs one frame at a time on one core (about 70 ms a frame at 640 px on the benchmark box): a few
+    # instances, each used by one thread at a time, keep a 4K piece at speed. IMAGE mode keeps no state between frames,
+    # so which instance segments a frame never changes its result.
+    import queue  # noqa: PLC0415
+    from contextlib import ExitStack  # noqa: PLC0415
+
+    with ExitStack() as stack:
+        free: queue.Queue = queue.Queue()
+        for _ in range(SEGMENTERS):
+            free.put(stack.enter_context(vision.ImageSegmenter.create_from_options(opts)))
 
         def infer(rgb: np.ndarray) -> np.ndarray:
             H, W = rgb.shape[:2]
             w = min(W, INFER_WIDTH)
             small = rgb if w == W else np.asarray(Image.fromarray(rgb).resize((w, max(2, round(H * w / W))), Image.BILINEAR))
-            res = seg.segment(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(small)))
-            first = np.asarray(res.confidence_masks[0].numpy_view(), np.float32).reshape(small.shape[:2])
+            seg = free.get()
+            try:
+                res = seg.segment(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(small)))
+                first = np.asarray(res.confidence_masks[0].numpy_view(), np.float32).reshape(small.shape[:2])
+            finally:
+                free.put(seg)
             # multiclass: 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 others -> person = 1 - background
             return levels(1.0 - first if name == "multiclass" else first)
 
-        return run_matte(req, ctx, infer, work_width=INFER_WIDTH)
+        model = Model(run=infer, parallel=SEGMENTERS)
+        return run_matte(req, ctx, model, work_width=INFER_WIDTH, in_size=lambda w, h: low_size((w, h), INFER_WIDTH))
 
 
 @mediapipe_matte.prober

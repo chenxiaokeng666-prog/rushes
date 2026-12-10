@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import os
 import re
+import stat
 from pathlib import Path
 
 from ..contract import RushesError
@@ -101,3 +102,110 @@ def confine(base: Path, *parts: str) -> Path:
     if p != root and not p.is_relative_to(root):
         raise Refused("/".join(segs))
     return p
+
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_AT = bool(_NOFOLLOW and _DIRECTORY and os.open in os.supports_dir_fd)  # openat-style walks (POSIX)
+
+
+def _segs(rel: str) -> list[str]:
+    if not isinstance(rel, str) or not rel or "\\" in rel or "\x00" in rel or rel.startswith("/"):
+        raise Refused(rel)
+    segs = rel.split("/")
+    if any(s in ("", ".", "..") for s in segs):
+        raise Refused(rel)
+    return segs
+
+
+def _open_dir_beneath(base: Path, segs: list[str]) -> int:
+    """A descriptor of the folder ``base/segs``, each part opened from its parent's descriptor without following a
+    link. ``base`` itself is resolved (it is confined by the caller)."""
+    fd = os.open(os.path.realpath(base), os.O_RDONLY | _DIRECTORY)
+    try:
+        for seg in segs:
+            nfd = os.open(seg, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _no_links(base: Path, segs: list[str]) -> Path:
+    """Without openat (Windows): ``base/segs`` when no part of it is a link (checked with lstat; racy, best effort)."""
+    p = Path(os.path.realpath(base))
+    for seg in segs:
+        p = p / seg
+        if os.path.islink(p):
+            raise Refused("/".join(segs))
+    return p
+
+
+def _open_checked(base: Path, segs: list[str]) -> int:
+    """Without openat (Windows): open by path, then check AFTER the open that no part is a link and that the path
+    still names the very file opened (same device and file id), so a swap before or after the open is refused."""
+    p = _no_links(base, segs)
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        _no_links(base, segs)
+        a, b = os.fstat(fd), os.lstat(p)
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) or not stat.S_ISREG(b.st_mode):
+            raise OSError("changed while opened")
+    except (OSError, Refused):
+        os.close(fd)
+        raise OSError("refused") from None
+    return fd
+
+
+def open_beneath(base: Path, rel: str) -> int:
+    """Open the regular file ``base/rel`` for reading and return the descriptor. No part of ``rel`` may be a link
+    (each is opened from its parent's descriptor with O_NOFOLLOW, so a part swapped for a link after any check is not
+    followed either), and the file must be a regular file. Serve what this descriptor holds, never the path again.
+    Raises ``Refused`` (answered 404) otherwise, or when it is missing."""
+    segs = _segs(rel)
+    try:
+        if _AT:
+            dfd = _open_dir_beneath(base, segs[:-1])
+            try:
+                fd = os.open(segs[-1], os.O_RDONLY | _NOFOLLOW | _NONBLOCK, dir_fd=dfd)
+            finally:
+                os.close(dfd)
+        else:
+            fd = _open_checked(base, segs)
+    except OSError:
+        raise Refused(rel) from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise Refused(rel)
+    return fd
+
+
+def files_beneath(base: Path, rel: str) -> list[tuple[str, os.stat_result]]:
+    """The regular files directly in the folder ``base/rel`` (no part of ``rel`` a link), links and folders left
+    out, sorted by name. Empty when the folder is missing or reached through a link."""
+    segs = _segs(rel)
+    try:
+        if _AT and os.scandir in os.supports_fd:
+            fd = _open_dir_beneath(base, segs)
+            try:
+                with os.scandir(fd) as it:
+                    found = [(e.name, e.stat(follow_symlinks=False)) for e in it if e.is_file(follow_symlinks=False)]
+            finally:
+                os.close(fd)
+        else:
+            d = _no_links(base, segs)
+            found = [(e.name, e.stat(follow_symlinks=False)) for e in os.scandir(d) if e.is_file(follow_symlinks=False)]
+    except (OSError, Refused):
+        return []
+    return sorted(found)
+
+
+def fd_path(fd: int) -> str | None:
+    """A path that opens the same open file as ``fd`` (Linux /proc/self/fd, BSD and macOS /dev/fd), or None."""
+    for p in (f"/proc/self/fd/{fd}", f"/dev/fd/{fd}"):
+        if os.path.exists(p):
+            return p
+    return None

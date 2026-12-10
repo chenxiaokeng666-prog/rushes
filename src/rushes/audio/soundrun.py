@@ -135,7 +135,7 @@ def plan_beds(ctx: Ctx, A: dict, words: list[tuple[float, float]], edl: dict) ->
         )
         gap_db = under_db
     pack_amb = next((a for a in cat if a.kind == "ambience" and a.licensed), None)
-    level = float(S.get("ambience_db", -48.0))
+    level = float(S.get("ambience_db", -58.0))
 
     def beds_fn(vbus: np.ndarray, sr: int, w: list[tuple[float, float]]) -> tuple[list[np.ndarray], dict]:
         out: list[np.ndarray] = []

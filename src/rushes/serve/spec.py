@@ -20,22 +20,26 @@ ENDPOINTS: list[tuple[str, str, str | None]] = [
     ("POST", "/api/runs/{run_id}/resume", None),
     ("WS", "/api/events/{take}", None),
     ("GET", "/api/takes/{take}/review-pack", "review-pack"),
-    ("GET", "/api/takes/{take}/feedback", "feedback"),
-    ("POST", "/api/takes/{take}/feedback", "feedback"),
+    ("GET", "/api/takes/{take}/feedback", "feedback show"),
+    ("POST", "/api/takes/{take}/feedback", "feedback save"),
     ("POST", "/api/takes/{take}/feedback/apply", "feedback apply"),
     ("GET", "/api/takes/{take}/signoff", "signoff status"),
     ("POST", "/api/takes/{take}/signoff/{group}", "signoff"),
     ("GET", "/api/takes/{take}/qa", None),
     ("GET", "/api/takes/{take}/data/{name}", None),
     ("POST", "/api/takes/{take}/open", None),
+    ("GET", "/api/takes/{take}/outputs", None),
+    ("GET", "/api/takes/{take}/frames", None),
     ("GET", "/media/{take}/{profile}/master", None),
     ("GET", "/media/{take}/{profile}/draft", None),
     ("GET", "/media/{take}/{profile}/preview/{path}", None),
     ("GET", "/media/{take}/{profile}/live/{stage}.jpg", None),
+    ("GET", "/media/{take}/{profile}/live/{stage}/{k}.jpg", None),
+    ("GET", "/media/{take}/{profile}/file/{name}", None),
     ("GET", "/media/{take}/{profile}/beforeafter/{stage}", None),
 ]
 
-FEEDBACK_LIVE = False  # R3 (rushes feedback) is wired in once it merges; until then the endpoints answer 501
+FEEDBACK_LIVE = True  # R3 (rushes feedback): show, save and apply are wired in
 
 
 def capabilities(parser) -> dict:  # noqa: ANN001
@@ -43,12 +47,19 @@ def capabilities(parser) -> dict:  # noqa: ANN001
     ``parser`` is ``rushes.cli.build_parser()``, passed in: the CLI must stay out of every stage fingerprint."""
     sub = next(a for a in parser._actions if getattr(a, "choices", None) and hasattr(a, "_name_parser_map"))  # noqa: SLF001
     run_flags = {s for a in sub.choices["run"]._actions for s in a.option_strings}  # noqa: SLF001
+    from ..setkeys import is_safe_set_key  # noqa: PLC0415
+
     return {
         "feedback": FEEDBACK_LIVE and "feedback" in sub.choices,
+        "outputs": True,  # GET /outputs and /media/.../file/{name}
+        "frame_history": True,  # GET /frames and /media/.../live/{stage}/{k}.jpg (kept live frames)
+        # the camera's corner can be pinned from the studio once camoverlay.corner is a reviewed key (SAFE_SET_KEYS)
+        "cam_corner": is_safe_set_key("camoverlay.corner"),
         "draft": "--tier" in run_flags,
         "pause": hasattr(__import__("signal"), "SIGSTOP"),
         "lan": True,
         "open_folder": True,  # the API sets it per request: true only for a loopback client
+        "signoff": True,  # run / rerun bodies take "signoff": true (hands-on: the render waits for sign-off)
     }
 
 
