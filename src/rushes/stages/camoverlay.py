@@ -403,6 +403,19 @@ def _geometry(track: dict | None, style: str, cfg: dict, src: tuple[int, int], W
     return geo
 
 
+def _card_cuts(ctx: Ctx) -> dict[str, set[int]]:
+    """``{B-roll span id: {output frame of each covered cut inside its presenter card}}`` from work/moves.json (the
+    moves stage tags them ``cuts[].card``): the card shows the A-roll without the camera moves, so these cuts are
+    dissolved in the card itself."""
+    f = ctx.w("moves.json")
+    out: dict[str, set[int]] = {}
+    if f.exists():
+        for c in read_artifact(f, "moves").get("cuts") or []:
+            if c.get("card") and c.get("exempt") is None:
+                out.setdefault(str(c["card"]), set()).add(int(c["f"]))
+    return out
+
+
 def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict]) -> None:
     """The A-roll speaker in the card over each ``screen+cam`` B-roll span (a take without a camera rush).
 
@@ -428,6 +441,9 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
     regions = {side: C.score_region(*geo[style][side], *geo[style]["size"], W, H) for side in C.SIDES}
     groups, sources, source_spans, recs, styles, scores = [], [], [], {}, [], {sd: [] for sd in C.SIDES}
     errors = []
+    cut_cards = _card_cuts(ctx)  # {span id: output frames of the covered cuts inside its card}
+    joins_of: list[list[int]] = []  # per kept span: its cut-cover joins
+    dissolves: list[dict] = []
     for b in bspans:
         f0, f1 = int(b["f0"]), int(b["f1"])
         srcs, fallback, src_t, ks = [], None, [], []
@@ -447,12 +463,18 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
                         "matte.json has no record" if not mattes else "no matte file"
                     )
                     fallback = f"no matte for piece {key} ({why}); drawn rounded"
+            if a in cut_cards.get(str(b["id"]), ()) and srcs:  # a covered cut: the card dissolves it like the base would
+                src["dissolve"] = True
             srcs.append(src)
             ks.append(k)
             src_t.append((p.src0 + (a - p.f0) / fps, p.src0 + (z - p.f0) / fps))
         rec = {"frames": f1 - f0, "broll": b["id"]}
         if has_track and not any(_has_face(track, x, y) for x, y in src_t):
             rec["skipped"] = "no face in the A-roll under this B-roll span"
+            dissolves += [
+                {"f": int(f), "broll": str(b["id"]), "overlay": None, "frames": 0}
+                for f in sorted(cut_cards.get(str(b["id"]), ()))
+            ]
             recs[b["id"]] = rec
             log(f"camoverlay: {b['id']} no card ({rec['skipped']})")
             continue
@@ -464,6 +486,7 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
         groups.append({"t0": float(b["out0"]), "t1": float(b["out1"]), "f0": f0, "f1": f1, "pieces": ks, "broll": b["id"]})
         sources.append(srcs)
         source_spans.append(src_t)
+        joins_of.append(sorted(cut_cards.get(str(b["id"]), ())))
         styles.append(s)
         clip = Path(str(b.get("clip") or ""))
         sc, err = group_scores(clip, 0.0, [[(0.0, (f1 - f0) / fps)]], regions) if clip.is_file() else ({}, "no B-roll clip")
@@ -482,6 +505,7 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
         all_groups[-1]["scores"] = {sd: scores[sd][n] for sd in C.SIDES}
         all_groups[-1]["reason"] = decisions[n]["reason"]
         if c == "hidden":
+            dissolves += [{"f": f, "broll": g["broll"], "overlay": None, "frames": 0} for f in joins_of[n]]
             continue
         w, h = geo[s]["size"]
         x, y = geo[s][c]
@@ -526,10 +550,16 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
             }
         )
         ovs[-1] |= {"frames": g["f1"] - g["f0"], "clip": str(dst), "box_px": [bx, by, bw, bh], "overlay_px": run["overlay"]}
+        dissolves += [
+            {"f": f, "broll": g["broll"], "overlay": oid, "frames": C.DISSOLVE_FRAMES}
+            for f in joins_of[n]
+            if any(x.get("dissolve") for x in srcs)
+        ]
         log(f"camoverlay: {oid} over {g['broll']} {g['t0']:.2f}-{g['t1']:.2f} s {s} {c}")
     doc = {"reason": None, "style": style, "rush": main_path.name, "role": role, "face_track": has_track, "source": "broll"}
     if errors:
         doc["score_error"] = "; ".join(dict.fromkeys(errors))
     doc |= {"framing": {s: list(g["crop"]) for s, g in geo.items()}, "pieces": recs, "groups": all_groups, "overlays": ovs}
+    doc["dissolves"] = sorted(dissolves, key=lambda d: d["f"])
     write_artifact(ctx.w("camoverlay.json"), "camoverlay", doc)
     log(f"camoverlay: {len(ovs)} card(s) over {len(bspans)} B-roll span(s) from the A-roll")
