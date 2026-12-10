@@ -276,6 +276,7 @@ class Events:
         fps: float | None = None,
         eta_s: float | None = None,
         message: str | None = None,
+        force: bool = False,
     ) -> None:
         """Report progress of the running stage. Without ``fraction``, ``piece`` of ``pieces`` (0-based, the piece just
         finished) gives it; without ``fps`` / ``eta_s``, frames and the stage's elapsed time give them. Throttled to
@@ -287,7 +288,7 @@ class Events:
             if fraction is None and piece is not None and pieces:
                 fraction = (piece + 1) / pieces
             final = (fraction is not None and fraction >= 1) or piece is not None  # every piece's end gets through
-            if not final and now - self._last_progress < self.throttle_s:
+            if not force and not final and now - self._last_progress < self.throttle_s:
                 return
             self._last_progress = now
             elapsed = now - self._t_stage
@@ -405,10 +406,10 @@ class _Piece:
         self.last = float("-inf")
         self.last_n = 0
 
-    def tick(self, n: float, image: Any = None, alpha: Any = None, at: int | None = None) -> None:
+    def tick(self, n: float, image: Any = None, alpha: Any = None, at: int | None = None, *, force: bool = False) -> None:
         n = min(int(n), self.frames)
         now = _clock()
-        if n <= self.last_n or now - self.last < PIECE_EVERY_S:
+        if n < self.last_n or (not force and (n <= self.last_n or now - self.last < PIECE_EVERY_S)):
             return
         self.last, self.last_n = now, n
         done = self.before + n
@@ -429,10 +430,10 @@ class _Relay:
     def __init__(self, send: Callable[[dict], None]):
         self.send, self.last, self.last_n = send, float("-inf"), 0
 
-    def tick(self, n: float, image: Any = None, alpha: Any = None, at: int | None = None) -> None:
+    def tick(self, n: float, image: Any = None, alpha: Any = None, at: int | None = None, *, force: bool = False) -> None:
         n = int(n)
         now = _clock()
-        if n <= self.last_n or now - self.last < PIECE_EVERY_S:
+        if n < self.last_n or (not force and (n <= self.last_n or now - self.last < PIECE_EVERY_S)):
             return
         self.last, self.last_n = now, n
         try:
@@ -454,7 +455,7 @@ class _Lazy:
 _PIECE: contextvars.ContextVar[_Piece | _Relay | None] = contextvars.ContextVar("rushes_piece", default=None)
 
 
-def tick(n: float, image: Any = None, alpha: Any = None, at: int | None = None) -> None:
+def tick(n: float, image: Any = None, alpha: Any = None, at: int | None = None, *, force: bool = False) -> None:
     """``n`` frames of the open piece are done (`Events.piece`, or `relay` on a worker); a no-op outside one, so engine
     and stage loops call it unconditionally on every frame. ``image`` (an RGB array or PIL image, or a function making
     one) is the frame just made; ``alpha`` (a 0-1 array, or a function) is laid over it as a matte. Both are made
@@ -462,7 +463,7 @@ def tick(n: float, image: Any = None, alpha: Any = None, at: int | None = None) 
     two passes count frame-equivalents): it places the live frame's ``t_out``."""
     p = _PIECE.get()
     if p is not None:
-        p.tick(n, image, alpha, at)
+        p.tick(n, image, alpha, at, force=force)
 
 
 @contextlib.contextmanager

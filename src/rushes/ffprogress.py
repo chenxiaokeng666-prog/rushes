@@ -43,6 +43,9 @@ def run(args: list[str], *, text: bool = True, scratch: Path | None = None) -> s
                 proc.kill()
                 proc.wait()
                 raise
+        n = frames_done(prog)
+        if n:
+            tick(n, force=True)
         so, se = out.read_bytes(), err.read_bytes()
     if text:
         return subprocess.CompletedProcess(args, rc, so.decode(errors="replace"), se.decode(errors="replace"))

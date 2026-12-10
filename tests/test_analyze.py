@@ -310,69 +310,222 @@ def test_analyze_reports_progress_per_rush_and_step(ctx_factory, tmp_path, fake_
     write_artifact(ctx.w("ingest.json"), "ingest", ing)
     prog = [e for e in _events_of(ctx) if e["type"] == "progress"]
     msgs = {e.get("message", "").split(" ")[0] + " " + e.get("message", "").split(" ")[1] for e in prog if e.get("message")}
-    assert {"main: face", "cam: face"} <= msgs, msgs
+    assert {"main: decode", "main: face", "cam: decode", "cam: face"} <= msgs, msgs
     fr = [e["fraction"] for e in prog]
-    assert fr == sorted(fr) and 0 < fr[-1] <= 1.0
+    assert fr == sorted(fr) and fr[-1] == 1.0
+    for role in ("main", "cam"):
+        for step in ("decode", "face"):
+            assert any(e.get("message") == f"{role}: {step} 20/20" for e in prog)
     doc = read_artifact(ctx.w("analysis.json"), "analysis")
     assert set(doc["rushes"]) == {"main", "cam"} and len(doc["rushes"]["cam"]["faces"]) == 20
 
 
-def test_decoder_choice_follows_hardware(monkeypatch):
+@pytest.mark.parametrize(
+    ("accel", "pix_fmt", "color_range"),
+    [
+        ("cuda", "yuv420p", "tv"),
+        ("cuda", "yuvj420p", "pc"),
+        ("cuda", "yuv420p10le", "tv"),
+        ("cuda", "p010le", "pc"),
+        ("vaapi", "yuv420p", "tv"),
+        ("vaapi", "yuvj420p", "pc"),
+        ("vaapi", "yuv420p10le", "tv"),
+        ("vaapi", "p010le", "pc"),
+    ],
+)
+def test_analysis_decoder_is_cpu_for_cuda_vaapi_every_range_and_depth(accel, pix_fmt, color_range):
     from rushes.stages import analyze as A
 
-    monkeypatch.setattr(A, "_pci_vendors", lambda: {"0x10de"})
-    monkeypatch.setattr(A, "render_node", lambda: "/dev/dri/renderD128")
-    assert A.decoders("auto") == ["cuda", "vaapi", "cpu"]
-    assert A.decoders("cpu") == ["cpu"] and A.decoders("auto", rotated=True) == ["cpu"]
-    assert A.decoders("cuda") == ["cuda", "cpu"] and A.decoders("vaapi") == ["vaapi", "cpu"]
-    assert A.decoders("auto", pix_fmt="yuv444p") == ["cpu"] and A.decoders("auto", pix_fmt="yuv420p10le")[0] == "cuda"
-    monkeypatch.setattr(A, "_pci_vendors", lambda: set())
-    monkeypatch.setattr(A, "render_node", lambda: None)
-    assert A.decoders("auto") == ["cpu"]
+    assert A.decoders(accel, pix_fmt=pix_fmt, color_range=color_range) == ["cpu"]
 
 
-def test_proxy_falls_back_to_cpu_when_a_hardware_decoder_fails(ctx_factory, tmp_path, fake_face, monkeypatch):
+def test_proxy_command_fails_on_decode_errors_and_normalizes_range(tmp_path):
     from rushes.stages import analyze as A
 
-    monkeypatch.setattr(A, "decoders", lambda accel, rotated=False, pix_fmt=None: ["vaapi", "cpu"])
-    monkeypatch.setattr(A, "render_node", lambda: str(tmp_path / "no-such-render-node"))
+    args = A.proxy_args(tmp_path / "in.mp4", tmp_path / "out.mkv", 5.0, (320, 180), "cpu")
+    assert "-xerror" in args
+    vf = args[args.index("-vf") + 1]
+    assert "in_range=auto" in vf and "out_range=full" in vf and "flags=area" in vf
+
+
+def test_proxy_validation_rejects_successful_truncated_output(tmp_path):
+    from rushes.pipeline import StageFailed
+    from rushes.stages import analyze as A
+
+    proxy = _clip(tmp_path / "short.mkv", "testsrc2=size=320x180:rate=5", 1)
+    with pytest.raises(StageFailed, match="samples"):
+        A.validate_proxy(proxy, expected_samples=10, fps=5.0)
+
+
+def test_low_memory_budget_caps_peak_analysis_ffmpeg_jobs(ctx_factory, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rushes.stages import analyze as A
+
+    ctx = ctx_factory(**{"hardware.max_memory_gb": 0.25})
+    monkeypatch.setattr(A.os, "cpu_count", lambda: 16)
+    jobs = A.analysis_workers(ctx)
+    assert jobs == 1
+    slots = threading.BoundedSemaphore(jobs)
+    active = peak = 0
+    lock = threading.Lock()
+
+    def fake_run(cmd, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.03)
+        with lock:
+            active -= 1
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(A, "run", fake_run)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda _: A._ffmpeg(["-version"], slots=slots), range(8)))
+    assert peak == 1
+
+
+def test_face_scans_follow_stable_role_order_after_parallel_proxy_decode(ctx_factory, tmp_path, monkeypatch):
+    import dataclasses
+    import threading
+    import time
+
+    from rushes.engines.ports import FnEngine
+    from rushes.stages import analyze as A
+
+    calls = []
+    base = fake_engine(BOX, id="face/ordered")
+
+    def ordered(req, ectx):
+        calls.append(Path(req.rush).stem)
+        return base.run(req, ectx)
+
+    eng = FnEngine(dataclasses.replace(base.manifest), ordered)
+    FACE.register(eng)
     main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 2)
-    ctx = _ctx(ctx_factory, main, 2.0, **{"face.engine": "face/fake"})
+    cam = _clip(tmp_path / "cam.mp4", "testsrc=size=320x180:rate=30", 2)
+    ctx = _ctx(ctx_factory, main, 2.0, **{"face.engine": "face/ordered", "hardware.max_memory_gb": 8.0})
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") | {"cam": str(cam), "offsets": {"cam": 0.0}}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    original_proxy = A._proxy
+    cam_decoded = threading.Event()
+
+    def delayed_proxy(*args, **kwargs):
+        out = original_proxy(*args, **kwargs)
+        role = args[2]
+        if role == "cam":
+            cam_decoded.set()
+        else:
+            assert cam_decoded.wait(10)
+            time.sleep(0.1)
+        return out
+
+    monkeypatch.setattr(A, "_proxy", delayed_proxy)
+    try:
+        assert run_stage(ctx, load_stages()["analyze"])
+    finally:
+        FACE._engines.pop("face/ordered", None)
+    assert calls == ["main", "cam"]
+
+
+def test_role_checkpoint_key_changes_for_every_analysis_input():
+    from rushes.stages import analyze as A
+
+    values = {
+        "source_hash": "source-a",
+        "offset": 0.0,
+        "settings": {"fps": 5.0, "width": 320},
+        "engine_fp": "face/fake:1:cpu",
+        "engine_params": {"threshold": 0.5},
+        "ffmpeg_fp": "ffmpeg-7",
+        "code_fp": "code-a",
+        "decoder": "cpu",
+    }
+    base = A.role_key(**values)
+    changes = {
+        "source_hash": "source-b",
+        "offset": 0.25,
+        "settings": {"fps": 6.0, "width": 320},
+        "engine_fp": "face/fake:2:cpu",
+        "engine_params": {"threshold": 0.6},
+        "ffmpeg_fp": "ffmpeg-8",
+        "code_fp": "code-b",
+        "decoder": "gpu",
+    }
+    for field, changed in changes.items():
+        assert A.role_key(**(values | {field: changed})) != base, field
+
+
+def test_changed_cam_reuses_exact_main_role_checkpoint(ctx_factory, tmp_path, fake_face, monkeypatch):
+    from rushes.stages import analyze as A
+
+    main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 1)
+    cam = _clip(tmp_path / "cam.mp4", "testsrc=size=320x180:rate=30", 1)
+    ctx = _ctx(ctx_factory, main, 1.0, **{"face.engine": "face/fake"})
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") | {"cam": str(cam), "offsets": {"cam": 0.0}}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    calls = []
+    original_proxy = A._proxy
+
+    def counted_proxy(*args, **kwargs):
+        calls.append(args[2])
+        return original_proxy(*args, **kwargs)
+
+    monkeypatch.setattr(A, "_proxy", counted_proxy)
+    assert run_stage(ctx, load_stages()["analyze"])
+    calls.clear()
+    replacement = _clip(tmp_path / "cam-new.mp4", "smptebars=size=320x180:rate=30", 1)
+    write_artifact(ctx.w("ingest.json"), "ingest", ing | {"cam": str(replacement)})
+    assert run_stage(ctx, load_stages()["analyze"])
+    assert calls == ["cam"]
+
+
+def test_interrupted_analyze_recovers_completed_role_checkpoint(ctx_factory, tmp_path, monkeypatch):
+    import dataclasses
+
+    from rushes.engines.ports import FnEngine
+    from rushes.stages import analyze as A
+
+    fail_cam = True
+    base = fake_engine(BOX, id="face/recover")
+
+    def flaky(req, ectx):
+        if Path(req.rush).stem == "cam" and fail_cam:
+            raise RuntimeError("interrupted cam scan")
+        return base.run(req, ectx)
+
+    FACE.register(FnEngine(dataclasses.replace(base.manifest), flaky))
+    main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 1)
+    cam = _clip(tmp_path / "cam.mp4", "testsrc=size=320x180:rate=30", 1)
+    ctx = _ctx(ctx_factory, main, 1.0, **{"face.engine": "face/recover"})
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") | {"cam": str(cam), "offsets": {"cam": 0.0}}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    calls = []
+    original_proxy = A._proxy
+
+    def counted_proxy(*args, **kwargs):
+        calls.append(args[2])
+        return original_proxy(*args, **kwargs)
+
+    monkeypatch.setattr(A, "_proxy", counted_proxy)
+    try:
+        assert not run_stage(ctx, load_stages()["analyze"])
+        assert (ctx.w("analyze-roles") / "main.json").is_file()
+        calls.clear()
+        fail_cam = False
+        assert run_stage(ctx, load_stages()["analyze"])
+    finally:
+        FACE._engines.pop("face/recover", None)
+    assert calls == ["cam"]
+
+
+def test_proxy_records_cpu_when_gpu_acceleration_is_requested(ctx_factory, tmp_path, fake_face):
+    main = _clip(tmp_path / "take.mp4", "testsrc2=size=320x180:rate=30", 2)
+    ctx = _ctx(ctx_factory, main, 2.0, **{"face.engine": "face/fake", "hardware.accel": "cuda"})
     assert run_stage(ctx, load_stages()["analyze"])
     state = json.loads((ctx.outdir / "state.json").read_text())["stages"]["analyze"]
     assert state["decode"] == {"main": "cpu"}
     assert len(read_artifact(ctx.w("analysis.json"), "analysis")["rushes"]["main"]["faces"]) == 10
-
-
-def _vaapi_works() -> bool:
-    from rushes.hardware import render_node
-
-    node = render_node()
-    if not node:
-        return False
-    r = subprocess.run(
-        ["ffmpeg", "-v", "error", "-hwaccel", "vaapi", "-hwaccel_device", node, "-hwaccel_output_format", "vaapi",
-         "-f", "lavfi", "-i", "testsrc=size=64x64:rate=5:d=0.2", "-f", "null", "-"],
-        capture_output=True,
-    )  # fmt: skip
-    return r.returncode == 0
-
-
-@pytest.mark.skipif(not _vaapi_works(), reason="needs a working VAAPI device")
-def test_vaapi_proxy_samples_match_the_cpu_proxy(tmp_path):
-    """The hardware proxy has the same samples as the CPU one (same timestamps), and nearly the same pixels."""
-    import numpy as np
-
-    from rushes.engines.face import decode
-    from rushes.stages import analyze as A
-
-    src = _clip(tmp_path / "src.mp4", "testsrc2=size=1280x720:rate=60", 3)
-    outs = {}
-    for dec in ("cpu", "vaapi"):
-        out = tmp_path / f"{dec}.mkv"
-        r = subprocess.run(A.proxy_args(src, out, 5.0, (640, 360), dec), capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr
-        outs[dec] = list(decode(out, 5.0, 640, "gray"))
-    assert len(outs["cpu"]) == len(outs["vaapi"]) == 15
-    diff = [float(np.abs(a.astype(int) - b.astype(int)).mean()) for a, b in zip(outs["cpu"], outs["vaapi"])]
-    assert max(diff) < 6.0, diff  # scaler and colour rounding only
