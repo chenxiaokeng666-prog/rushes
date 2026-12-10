@@ -55,6 +55,7 @@ rocm = ["onnxruntime-rocm>=1.18; platform_system == 'Linux'"]  # AMD ROCm EP (wh
 directml = ["onnxruntime-directml>=1.18; platform_system == 'Windows'"]
 apple = ["onnxruntime>=1.18"]                        # CoreML EP ships in the default macOS wheel
 all = ["rushes[asr,cut,audio,ocr,matte,face,graphics,publish]"]
+serve = ["starlette>=0.46", "uvicorn>=0.34", "websockets>=14", "segno>=1.6"]  # BSD-3 x3, BSD-3 (QR); scripts/licence_check.py
 
 [project.scripts]
 rushes = "rushes.cli:main"
@@ -84,4 +85,4 @@ markers = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "hypothesis>=6.100", "ty", "pytest-xdist>=3.8", "mcp>=2.3,<3"]  # pytest-xdist, execnet, mcp: MIT
+dev = ["pytest>=8", "ruff>=0.6", "hypothesis>=6.100", "ty", "pytest-xdist>=3.8", "mcp>=2.3,<3", "httpx>=0.27"]  # pytest-xdist, execnet, mcp: MIT; httpx (BSD-3): the serve test client
