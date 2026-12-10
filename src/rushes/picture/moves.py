@@ -1008,7 +1008,10 @@ def gates(doc: dict) -> tuple[dict[str, bool], dict]:
         if not ok:
             jitter[str(m.get("id"))] = round(j, 4)
             smooth = False
-    peak = max((max(g.s0, g.s1) for m in moves for g in segments([m])), default=None)
+    # Screen captures use screen.max_zoom and their own resolution clamp. Camera softness remains governed by
+    # moves.max_upscale; mixing the caps would make an intentional 4K UI crop fail the camera gate.
+    camera_moves = [m for m in moves if m.get("kind") != "screen-reframe"]
+    peak = max((max(g.s0, g.s1) for m in camera_moves for g in segments([m])), default=None)
     up = peak / head if peak is not None else 1.0  # the upscale a move adds; the fit's own is not a move's
     total = max([int(doc.get("frames") or 0), *(g.f1 for m in moves for g in segments([m]))])
     sc, _, _ = sample(segments(moves), total) if total else ([], [], [])
@@ -1033,6 +1036,7 @@ def gates(doc: dict) -> tuple[dict[str, bool], dict]:
     info = {
         "moves": {
             "count": len(moves),
+            "screen_reframes": sum(m.get("kind") == "screen-reframe" for m in moves),
             "max_upscale": round(up, 4),
             "upscaled": up > 1.0 + 1e-9,
             "allowed_upscale": max_up,

@@ -256,6 +256,11 @@ demo = ["here", "click", "you can see", "as you can see", "over here", "right he
 cta = ["subscribe", "thanks for watching", "thank you for watching", "let me know", "in the comments", "see you", "next video", "in the description", "hit the bell", "leave a comment"]
 visual = ["according to", "quote", "for example", "step one", "number one", "percent", "the chart", "the graph"]
 
+[screen]
+reframe = "auto"
+max_zoom = 2.5
+crop_chrome = true
+
 [moves]
 style = "subtle"
 cover_screen_cuts = true
@@ -340,7 +345,7 @@ av_sync_ms = 100.0
 max_pause = 1.2
 min_tail_s = 0.3
 contact_sheet = true
-warn_only = ["pause_floor"]  # pause_floor: until real-take evidence (VMAF is informational, not a gate)
+warn_only = ["pause_floor", "screen_readable"]  # readability warns; visible OS/browser chrome still fails
 min_crest = 9.0
 max_limiter_share = 0.05
 max_pause_floor = -55.0

@@ -45,6 +45,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .. import edges as edgelib
 from .. import trims as trimlib
 from ..artifacts import artifact_names, read_artifact, write_artifact
@@ -53,6 +55,7 @@ from ..gatehelp import failure, track_hint
 from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
+from ..screen import frame_gates, ocr_boxes
 from ..timeline import from_dicts, output_fps
 from ..util import log, out, run, stderr_of
 
@@ -310,6 +313,66 @@ def picture_detector_gates(r: QARun) -> None:
         fr = [float(x) for x in re.findall(r"freeze_start: ([\d.]+)", e)]
         r.info["freeze_starts"] = fr
         r.gates["no_freeze"] = not fr
+
+
+def _screen_sample(path: Path, t: float, width: int = 960):  # noqa: ANN202
+    """A small RGB master frame for screen-only QA, or None when this sample cannot be decoded."""
+    from PIL import Image  # noqa: PLC0415
+
+    try:
+        v = video_stream(probe(path)) or {}
+        sw, sh = int(v.get("width") or 0), int(v.get("height") or 0)
+        if not sw or not sh:
+            return None
+        w, h = min(width, sw), max(2, round(sh * min(width, sw) / sw / 2) * 2)
+        raw = run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-ss",
+                f"{max(0.0, t):.6f}",
+                "-i",
+                path,
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                f"scale={w}:{h}:flags=area",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "-",
+            ],
+            capture_output=True,
+        ).stdout
+        return Image.frombytes("RGB", (w, h), raw) if len(raw) == w * h * 3 else None
+    except Exception:  # noqa: BLE001 - record unmeasured evidence rather than crashing on one sample
+        return None
+
+
+def screen_master_gates(r: QARun) -> None:
+    """Gate rendered screen readability and remaining browser/OS chrome on sampled screen segments."""
+    doc = r.art("work/screen.json", "screen", None)
+    if not doc or not doc.get("enabled") or not doc.get("segments"):
+        return
+    spans = doc.get("segments") or []
+    picks = np.linspace(0, len(spans) - 1, min(7, len(spans))).round().astype(int)
+    times = [((int(spans[i]["f0"]) + int(spans[i]["f1"]) - 1) / 2) / r.fps for i in sorted(set(picks))]
+    frames = [f for t in times if (f := _screen_sample(r.master, t)) is not None]
+    box_sets = []
+    for frame in frames:
+        boxes, _engine = ocr_boxes(frame)
+        box_sets.append(boxes)
+    gates, info = frame_gates(frames, box_sets)
+    r.gates.update(gates)
+    r.info["screen"] = info | {
+        "content_rect": doc.get("content_rect"),
+        "crop_chrome": bool(doc.get("crop_chrome")),
+    }
 
 
 # ------------------------------------------------------------------------------------------------ edit, scan, text
@@ -831,6 +894,7 @@ GATE_FAMILIES: list[Callable[[QARun], None]] = [
     sound_gates,
     sound_licence_gates,
     picture_detector_gates,
+    screen_master_gates,
     edit_gates,
     edges_gates,
     picture_layer_family,
@@ -1002,7 +1066,7 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
 def _needs(profile: object) -> list[str]:
     """What qa reads in the run folder (ADR 0020): the master, the stage records its gates and notices read, the
     mezzanine it compares against, the overlays."""
-    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
+    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json", "work/screen.json"]
     fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     fixed += ["work/sfx.json", "work/mix_sfx.wav", "work/voice_bus.wav", "work/voice.wav"]
@@ -1064,7 +1128,7 @@ def _facts(r: QARun) -> dict:
 def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
-    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
+    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json", "work/screen.json"]
     fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json", "work/voice.wav"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     present = [p for f in ("work/words_out.json", "work/voice_edit.wav", "work/voice_bus.wav") if (p := ctx.outdir / f).exists()]
