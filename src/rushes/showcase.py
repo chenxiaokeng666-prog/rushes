@@ -14,6 +14,10 @@ from .contract import RushesError
 from .range_cache import DEFAULT_MAX_GB, RangeCache, default_root
 from .util import fhash, jsave
 
+LABEL_HOLD = 0.8
+TRANSITION = 0.25
+MIN_WINDOW = 3.0
+
 
 @dataclass(frozen=True)
 class Layer:
@@ -229,7 +233,7 @@ def _best_window(events: list[float], runtime: float, duration: float) -> tuple[
 
 
 def pick_windows(run_dir: Path, layers: list[Layer], length: int | float) -> list[Window]:
-    """Pick one deterministic 3-8 second high-change window per layer; paths and clocks never enter the choice."""
+    """Distribute the assembled target length over deterministic high-change windows."""
     run = Path(run_dir)
     edl_doc = _json(run / "work" / "edl.json")
     edl = _payload(edl_doc, "edl")
@@ -238,7 +242,24 @@ def pick_windows(run_dir: Path, layers: list[Layer], length: int | float) -> lis
     runtime = float(edl.get("runtime") or 0)
     if runtime <= 0:
         raise RushesError("usage", "work/edl.json has no positive runtime", fix="re-run the cut stage")
-    duration = min(8.0, max(3.0, float(length) / max(1, len(layers))))
+    count = len(layers)
+    clip_total = float(length) - count * LABEL_HOLD + max(0, count - 1) * TRANSITION
+    minimum = count * MIN_WINDOW
+    maximum = count * runtime
+    if clip_total < minimum:
+        raise RushesError(
+            "usage",
+            f"showcase cannot fit {length:g} seconds across {count} layers",
+            fix=f"choose fewer layers or a length of at least {minimum + count * LABEL_HOLD - max(0, count - 1) * TRANSITION:g}",
+        )
+    if clip_total > maximum:
+        possible = maximum + count * LABEL_HOLD - max(0, count - 1) * TRANSITION
+        raise RushesError(
+            "usage",
+            f"showcase cannot reach {length:g} seconds with {count} layers from a {runtime:g}-second run",
+            fix=f"choose more layers or a length no greater than {possible:g}",
+        )
+    duration = clip_total / count
     out = []
     for layer in layers:
         start, end = _best_window(_events(run, edl, layer.id), runtime, duration)
@@ -375,7 +396,7 @@ def render_layer(run_dir: Path, layer: Layer, window: Window, out: Path) -> Path
         copy = Path(temporary) / "run"
         _copy_run(run, copy)
         profile = Profile(str(state.get("profile") or "showcase"), Path("showcase.toml"), values)
-        ctx = Ctx(take=take, outdir=copy, profile=profile)
+        ctx = Ctx(take=take, outdir=copy, profile=profile, apply_take_profile=False)
         ing = read_artifact(ctx.w("ingest.json"), "ingest")
         edl = read_artifact(ctx.w("edl.json"), "edl")
         plan = read_artifact(ctx.w("picture.json"), "picture")
@@ -454,26 +475,24 @@ def assemble(clips: list[Path], labels: list[str], out: Path) -> Path:
     durations: list[float] = []
     filters: list[str] = []
     cmd = ["ffmpeg", "-v", "error", "-y"]
-    label_hold = 0.8  # a brief labelled hold keeps seven 8 s default windows at the 60 s acceptance floor
     for i, (clip, label) in enumerate(zip(clips, labels, strict=True)):
         info = probe(clip)
         stream = video_stream(info)
         duration = float(info.get("format", {}).get("duration") or 0)
-        durations.append(duration + label_hold)
+        durations.append(duration + LABEL_HOLD)
         ass = out.parent / f".{out.stem}-label-{i}.ass"
         _ass_label(ass, label, int(stream.get("width") or 1920), int(stream.get("height") or 1080), duration)
         cmd += ["-i", str(clip)]
-        filters.append(f"[{i}:v]tpad=start_mode=clone:start_duration={label_hold},ass='{_esc(ass)}'[lv{i}]")
-        filters.append(f"[{i}:a]aresample=48000,adelay={round(label_hold * 1000)}:all=1[la{i}]")
-    transition = 0.25
+        filters.append(f"[{i}:v]tpad=start_mode=clone:start_duration={LABEL_HOLD},ass='{_esc(ass)}'[lv{i}]")
+        filters.append(f"[{i}:a]aresample=48000,adelay={round(LABEL_HOLD * 1000)}:all=1[la{i}]")
     video, audio = "lv0", "la0"
     elapsed = durations[0]
     for i in range(1, len(clips)):
-        offset = max(0.0, elapsed - transition)
-        filters.append(f"[{video}][lv{i}]xfade=transition=fade:duration={transition}:offset={offset:.6f}[xv{i}]")
-        filters.append(f"[{audio}][la{i}]acrossfade=d={transition}[xa{i}]")
+        offset = max(0.0, elapsed - TRANSITION)
+        filters.append(f"[{video}][lv{i}]xfade=transition=fade:duration={TRANSITION}:offset={offset:.6f}[xv{i}]")
+        filters.append(f"[{audio}][la{i}]acrossfade=d={TRANSITION}[xa{i}]")
         video, audio = f"xv{i}", f"xa{i}"
-        elapsed += durations[i] - transition
+        elapsed += durations[i] - TRANSITION
     choice = EncoderChoice.delivery("cpu", ENCODERS["cpu"]["h264"])
     tmp = out.with_name(f".{out.stem}.part{out.suffix}")
     cmd += [
@@ -517,8 +536,16 @@ def build_showcase(
     layers = layers_for(_profile(run), requested)
     if not layers:
         raise RushesError("usage", "no requested showcase layers are enabled in this run", fix="choose enabled layers")
-    windows = pick_windows(run, layers, length)
     target = Path(out).resolve() if out else run / "out" / "showcase.mp4"
+    if out is not None:
+        for parent in (target.parent, *target.parents):
+            if parent.name == "out" and (parent.parent / "state.json").is_file():
+                raise RushesError(
+                    "usage",
+                    f"refusing showcase --out inside a run's out/ folder: {target}",
+                    fix="write the showcase outside every run folder, or omit --out for the safe showcase.mp4 default",
+                )
+    windows = pick_windows(run, layers, length)
     clips_dir = run / "work" / "showcase"
     clips_dir.mkdir(parents=True, exist_ok=True)
     cache = RangeCache(default_root(), DEFAULT_MAX_GB)

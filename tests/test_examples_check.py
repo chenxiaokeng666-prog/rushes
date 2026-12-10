@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 
 import jsonschema
+import pytest
 
 from rushes import examples
 from rushes.cli import build_parser, main
@@ -81,6 +82,23 @@ def test_model_tier_text_change_is_reported_but_never_fails(tmp_path):
     path.write_text(json.dumps(doc))
     text = _by_stage(compare(expected, run))["model_text"]
     assert text.status == "match" and text.delta["changed"] == 2 and "reported only" in text.cause
+
+
+@pytest.mark.parametrize("decision_id", ["graphic:link-card:0123456789ab", "overlay:lower-third:abcdef012345"])
+def test_compound_decision_id_change_never_reports_a_false_match(tmp_path, decision_id):
+    expected, run = _copy(tmp_path)
+    for root in (expected, run / "work"):
+        path = root / "decisions.json"
+        doc = json.loads(path.read_text())
+        doc.setdefault("decisions", []).append({"id": decision_id})
+        path.write_text(json.dumps(doc))
+    path = run / "work" / "decisions.json"
+    doc = json.loads(path.read_text())
+    doc["decisions"][-1]["id"] = decision_id.rsplit(":", 1)[0] + ":fedcba987654"
+    path.write_text(json.dumps(doc))
+    result = _by_stage(compare(expected, run))["decisions"]
+    assert result.status == "differs"
+    assert result.delta == {"missing": [decision_id], "added": [doc["decisions"][-1]["id"]]}
 
 
 def test_cli_json_validates_and_doctor_hint_names_known_example(tmp_path, monkeypatch, capsys):

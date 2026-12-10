@@ -246,11 +246,14 @@ class Ctx:
     events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
     model_notices: set[str] = field(default_factory=set)  # this run's model notices and markers (cleared by _run)
     no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
+    apply_take_profile: bool = True  # historical consumers can use their recorded resolved profile without current edits
 
     def __post_init__(self) -> None:
         """Per-take profile values (edits.json ``profile``, written by ``rushes feedback apply`` or by hand) are
         layered over the profile here, so every command on this take (run, status, signoff, review-pack) sees the same
         values and the stage keys follow them through the normal cache."""
+        if not self.apply_take_profile:
+            return
         f = Path(self.take) / "edits.json"
         if f.exists():
             values = read_artifact(f, "edits").get("profile") or {}

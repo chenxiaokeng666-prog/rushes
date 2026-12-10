@@ -6,7 +6,9 @@ import io
 import json
 import urllib.error
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, Lock
 
 import pytest
 
@@ -80,6 +82,68 @@ def test_fetch_integrity_failure_removes_part_and_final(server, registry, change
     folder = examples.cache_dir("synthetic")
     assert exc.value.kind == "bad_input" and detail in exc.value.message
     assert not (folder / "clip.bin").exists() and not (folder / "clip.bin.part").exists()
+
+
+def test_concurrent_downloads_use_independent_verified_partial_files(registry, monkeypatch):
+    folder = registry / "cache"
+    folder.mkdir(parents=True)
+    dest = folder / "clip.bin"
+    file = examples.File("clip.bin", "https://fixtures.invalid/clip.bin", "", len(BLOB), hashlib.sha256(BLOB).hexdigest())
+    second_open = Event()
+    first_open = Event()
+    first_done = Event()
+    assigned = 0
+    guard = Lock()
+
+    class Reply(io.BytesIO):
+        def __init__(self, order):
+            super().__init__(BLOB)
+            self.order = order
+            self.first_read = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+        def read(self, size=-1):
+            if self.first_read:
+                self.first_read = False
+                if self.order == 0:
+                    assert second_open.wait(2)
+                else:
+                    second_open.set()
+                    assert first_done.wait(2)
+            return super().read(size)
+
+    class Opener:
+        def open(self, request, timeout=None):
+            nonlocal assigned
+            with guard:
+                order = assigned
+                assigned += 1
+            if order == 0:
+                first_open.set()
+            return Reply(order)
+
+    monkeypatch.setattr(examples.urllib.request, "build_opener", lambda *args: Opener())
+
+    def download(order):
+        try:
+            examples._download(file.url, file, dest, None)
+        finally:
+            if order == 0:
+                first_done.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(download, 0)]
+        assert first_open.wait(2)
+        futures.append(pool.submit(download, 1))
+        for future in futures:
+            future.result()
+    assert dest.read_bytes() == BLOB
+    assert not list(folder.glob("*.part*"))
 
 
 def test_official_404_falls_back_to_mirror(server, registry):

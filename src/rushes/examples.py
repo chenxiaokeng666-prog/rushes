@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import tempfile
 import tomllib
 import urllib.error
 import urllib.parse
@@ -191,11 +192,14 @@ class _PublicRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def _download(url: str, file: File, dest: Path, progress: Progress | None) -> None:
-    part = dest.with_name(dest.name + ".part")
-    part.unlink(missing_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".part", dir=dest.parent)
+    part = Path(name)
     request = urllib.request.Request(url, headers={"user-agent": "rushes-examples"})
     try:
-        with urllib.request.build_opener(_PublicRedirects).open(request, timeout=TIMEOUT_S) as response, open(part, "wb") as out:
+        with (
+            os.fdopen(fd, "wb") as out,
+            urllib.request.build_opener(_PublicRedirects).open(request, timeout=TIMEOUT_S) as response,
+        ):
             digest, count = hashlib.sha256(), 0
             while chunk := response.read(CHUNK):
                 count += len(chunk)

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from rushes.cli import main
+from rushes.contract import RushesError
 from rushes.pipeline import Ctx, mark
 from rushes.profiles import Profile
 from rushes.showcase import LAYERS, Window, build_showcase, layers_for, pick_windows, render_layer
@@ -111,10 +112,30 @@ def test_pick_windows_is_deterministic_and_path_independent(tmp_path):
     shutil.copytree(run, copy)
     three = pick_windows(copy, selected, 75)
     assert one == two == three
-    assert all(0 <= w.start < w.end <= 42 and w.end - w.start <= 8 for w in one)
-    assert next(w for w in one if w.layer == "audio").start == 4
+    assert all(0 <= w.start < w.end <= 42 for w in one)
+    assert sum(w.duration for w in one) + len(one) * 0.8 - (len(one) - 1) * 0.25 == pytest.approx(75)
+    audio = next(w for w in one if w.layer == "audio")
+    assert audio.start <= 4 <= audio.end
     assert next(w for w in one if w.layer == "moves").start <= 10 <= next(w for w in one if w.layer == "moves").end
     assert next(w for w in one if w.layer == "graphics").start >= 21
+
+
+def test_pick_windows_distributes_requested_length_across_few_layers(tmp_path):
+    run = _run(tmp_path)
+    selected = layers_for(json.loads((run / "state.json").read_text())["profile_values"], ["raw", "final"])
+    windows = pick_windows(run, selected, 75)
+    assert [window.duration for window in windows] == pytest.approx([36.825, 36.825])
+    assert sum(window.duration for window in windows) + 2 * 0.8 - 0.25 == pytest.approx(75)
+
+
+def test_pick_windows_refuses_length_longer_than_layers_can_supply(tmp_path):
+    run = _run(tmp_path)
+    doc = json.loads((run / "work" / "edl.json").read_text())
+    doc["runtime"] = 20
+    (run / "work" / "edl.json").write_text(json.dumps(doc))
+    selected = layers_for(json.loads((run / "state.json").read_text())["profile_values"], ["raw", "final"])
+    with pytest.raises(RushesError, match="cannot reach 60 seconds"):
+        pick_windows(run, selected, 60)
 
 
 def test_build_showcase_second_run_is_all_cache_hits(tmp_path, monkeypatch):
@@ -181,6 +202,7 @@ def test_render_layer_uses_selected_normal_window_path_and_stage_switches(tmp_pa
     (run / "work" / "picture.json").write_text(json.dumps({"width": 640, "height": 360, "fit": "pad", "pre": []}))
     (run / "work" / "mix.wav").write_bytes(b"mastered")
     (run / "work" / "voice_edit.wav").write_bytes(b"cut audio")
+    (take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "profile": {"render.audio_bitrate": "999k"}}))
     called = {}
 
     def window_path(ctx, ing, edl, plan, ass, writer, colour, **kwargs):
@@ -196,6 +218,7 @@ def test_render_layer_uses_selected_normal_window_path_and_stage_switches(tmp_pa
     assert out.read_bytes() == b"clip" and called["range"] == (120, 300)
     assert called["audio"] == b"cut audio"
     assert called["profile"]["captions.burn"] is False
+    assert called["profile"]["render.audio_bitrate"] == "128k"
     assert {"captions", "moves", "graphics", "sfx"} <= set(called["profile"]["stages.skip"])
 
 
@@ -218,3 +241,18 @@ def test_showcase_length_is_cli_bounded(tmp_path, capsys):
     rc = main(["showcase", str(run), "--length", "45", "--json"])
     env = json.loads(capsys.readouterr().out)
     assert rc == 2 and env["error"]["kind"] == "usage"
+
+
+@pytest.mark.parametrize("name", ["master.mp4", "nested/reel.mp4"])
+def test_showcase_refuses_explicit_output_inside_any_runs_out_folder(tmp_path, name):
+    run = _run(tmp_path / "source")
+    other = _run(tmp_path / "other")
+    target = other / "out" / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"original video")
+    sidecar = target.with_suffix(".json")
+    sidecar.write_bytes(b"original metadata")
+    with pytest.raises(RushesError, match="run's out"):
+        build_showcase(run, out=target)
+    assert target.read_bytes() == b"original video"
+    assert sidecar.read_bytes() == b"original metadata"

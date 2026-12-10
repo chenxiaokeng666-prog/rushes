@@ -12,7 +12,7 @@ from typing import Any, Literal
 from .contract import RushesError
 
 Status = Literal["match", "close", "differs"]
-_DECISION_ID = re.compile(r"^[a-z][a-z0-9_-]*:[0-9a-f]{10,}(?:-[0-9]+)?$")
+_DECISION_ID = re.compile(r"^[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)*:[0-9a-f]{10,}(?:-[0-9]+)?$")
 
 
 @dataclass(frozen=True)
