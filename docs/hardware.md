@@ -33,8 +33,13 @@ Hardware presets (`src/rushes/data/profiles/hardware/*.toml`): `cpu`, `nvidia`, 
 | picture plugins (roadmap) | PyTorch device | CUDA, ROCm (HIP), MPS, CPU |
 | audio | ffmpeg filters, DeepFilterNet | CPU (real-time on one core) |
 
-Encoders are probed with a 0.2 s test encode and the result is cached per ffmpeg build
-(`~/.cache/rushes/encoder_probe.json`): an encoder that ffmpeg lists but the driver cannot open is never chosen.
+Encoders are probed with a 0.2 s test encode and the result is cached (`~/.cache/rushes/encoder_probe.json`): an
+encoder that ffmpeg lists but the driver cannot open is never chosen. The cache is keyed on the ffmpeg build, which GPU
+device nodes (`/dev/dri/renderD*`, `/dev/nvidia*`) your user can read and write, and your group ids, and it expires
+after 7 days. So after `sudo usermod -aG render $USER` and a new login, the next run probes again and picks up VAAPI.
+When a device node exists but your user cannot open it, `rushes doctor` says so and names the node's group, for
+example `VAAPI / QSV unavailable: /dev/dri/renderD128 is not accessible (not in group render): sudo usermod -aG render
+$USER, then log out and back in`.
 
 ## By vendor
 

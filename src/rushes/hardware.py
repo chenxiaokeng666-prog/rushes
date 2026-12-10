@@ -15,6 +15,7 @@ import os
 import platform
 import re
 import subprocess
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,7 +154,10 @@ def detect(probe_encoders: bool = True) -> dict:
             ct2_cuda = ctranslate2.get_cuda_device_count()
         except Exception:  # noqa: BLE001
             ct2_cuda = 0
+    devices = gpu_devices()
     return {
+        "gpu_devices": devices,
+        "device_hints": device_hints(devices),
         "os": sysname,
         "machine": mach,
         "cpu_count": os.cpu_count(),
@@ -169,16 +173,88 @@ def detect(probe_encoders: bool = True) -> dict:
     }
 
 
+# GPU device nodes the hardware encoders open: VAAPI / QSV through a DRM render node, NVENC through the NVIDIA nodes.
+GPU_DEVICE_GLOBS: tuple[str, ...] = ("/dev/dri/renderD*", "/dev/nvidia*")
+PROBE_TTL_S = 7 * 86400.0  # the encoder probe is redone at least weekly (drivers and groups change under it)
+_wall = time.time  # the probe cache's clock (tests replace it)
+
+
+def _dev_access(path: str) -> bool:
+    return os.access(path, os.R_OK | os.W_OK)
+
+
+def _group_ids() -> list[int]:
+    try:
+        return sorted(set(os.getgroups()) | {os.getegid()})
+    except (OSError, AttributeError):  # not on Unix
+        return []
+
+
+def _dev_group(path: str) -> tuple[str, int | None]:
+    """The owning group of a device node: (name, gid); ("", None) when unknown."""
+    try:
+        gid = os.stat(path).st_gid
+    except OSError:
+        return "", None
+    try:
+        import grp  # noqa: PLC0415 - Unix only
+
+        return grp.getgrgid(gid).gr_name, gid
+    except (ImportError, KeyError):
+        return str(gid), gid
+
+
+def gpu_devices() -> list[dict]:
+    """Each GPU device node (`GPU_DEVICE_GLOBS`) with whether this user may read and write it, its group and whether
+    the user is in that group (by the process's group ids: a group added since login counts after the next login)."""
+    import glob  # noqa: PLC0415
+
+    groups = set(_group_ids())
+    out = []
+    for pattern in GPU_DEVICE_GLOBS:
+        for path in sorted(glob.glob(pattern)):
+            name, gid = _dev_group(path)
+            out.append({"path": path, "access": _dev_access(path), "group": name, "gid": gid, "in_group": gid in groups})
+    return out
+
+
+def device_hints(devices: list[dict]) -> list[str]:
+    """Why a hardware encoder cannot work although its device exists: one line per node this user cannot open."""
+    hints = []
+    for d in devices:
+        if d["access"]:
+            continue
+        what = "NVENC" if "/nvidia" in d["path"] else "VAAPI / QSV"
+        if d["group"] and not d["in_group"]:
+            hints.append(
+                f"{what} unavailable: {d['path']} is not accessible (not in group {d['group']}): "
+                f"sudo usermod -aG {d['group']} $USER, then log out and back in"
+            )
+        else:
+            hints.append(f"{what} unavailable: {d['path']} is not accessible; check its permissions (ls -l {d['path']})")
+    return hints
+
+
+def _probe_key(ver: list[str], listed: list[str]) -> str:
+    """What the encoder probe result depends on: the ffmpeg build, the listed encoders, the render node, which GPU
+    device nodes this user can open, and the user's groups."""
+    devs = [[d["path"], d["access"]] for d in gpu_devices()]
+    return json.dumps([ver, listed, render_node(), devs, _group_ids()])
+
+
 def working_encoders(listed: list[str]) -> dict[str, bool]:
-    """Probe each listed hardware encoder with a 0.2 s test encode (listing != working). Cached per ffmpeg build."""
+    """Probe each listed hardware encoder with a 0.2 s test encode (listing != working). Cached per ffmpeg build, GPU
+    device access and group ids (`_probe_key`), for at most `PROBE_TTL_S`."""
     ver = _cmd(["ffmpeg", "-version"]).splitlines()[:1]
-    key = json.dumps([ver, listed, render_node()])
+    key = _probe_key(ver, listed)
     cf = encoder_probe_file()
     try:
         c = json.loads(cf.read_text())
-        if c.get("key") == key:
+        saved = c.get("saved_at")
+        fresh = isinstance(saved, (int, float)) and 0 <= _wall() - saved < PROBE_TTL_S
+        if c.get("key") == key and fresh:
             return c["result"]
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         pass
     res = {}
     for enc in listed:
@@ -207,7 +283,7 @@ def working_encoders(listed: list[str]) -> dict[str, bool]:
             res[enc] = False
     try:
         cf.parent.mkdir(parents=True, exist_ok=True)
-        cf.write_text(json.dumps({"key": key, "result": res}))
+        cf.write_text(json.dumps({"key": key, "saved_at": _wall(), "result": res}))
     except OSError:
         pass
     return res

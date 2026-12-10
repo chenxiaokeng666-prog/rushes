@@ -299,11 +299,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if not caps["tools"]["ffmpeg"]:
             err = RushesError("missing_tool", "ffmpeg not found", fix="install ffmpeg 6+ and put it on PATH")
             return emit(envelope("doctor", False, data, err))
-        _out(args, data, "", warnings=plan_warnings)
+        _out(args, data, "", warnings=list(caps.get("device_hints") or []) + plan_warnings)
         return 0
     L = [f"rushes {__version__} on {caps['os']} {caps['machine']}, {caps['cpu_count']} CPUs"]
     L.append("GPUs: " + (", ".join(f"{k}: {'; '.join(v['devices'])}" for k, v in caps["gpus"].items()) or "none (CPU baseline)"))
     L.append(f"Vulkan: {'yes' if caps['vulkan'] else 'no'}   VAAPI device: {caps['vaapi_device'] or 'none'}")
+    L.extend(f"  warning: {h}" for h in caps.get("device_hints") or [])
     ff = caps["ffmpeg"]
     if ff.get("present"):
         L.append(f"ffmpeg: {ff['version']}")

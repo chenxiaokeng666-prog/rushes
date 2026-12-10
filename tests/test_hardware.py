@@ -332,3 +332,110 @@ def test_memory_detection_macos_sysctl(monkeypatch):
 
 def test_max_memory_key_in_schema():
     assert load("talking-head").get("hardware.max_memory_gb") == 0
+
+
+# ------------------------------------------------------------------------------------------------ encoder probe cache
+@pytest.fixture
+def probe_env(tmp_path, monkeypatch):
+    """Fake GPU device nodes, group ids and ffmpeg: counts the test encodes the probe runs."""
+    dev = tmp_path / "dev"
+    (dev / "dri").mkdir(parents=True)
+    node = dev / "dri" / "renderD128"
+    node.write_text("")
+    state = {"access": {str(node): False}, "groups": [100], "probes": 0}
+    monkeypatch.setattr(hardware, "GPU_DEVICE_GLOBS", (str(dev / "dri" / "renderD*"), str(dev / "nvidia*")))
+    monkeypatch.setattr(hardware, "_dev_access", lambda p: state["access"].get(str(p), False))
+    monkeypatch.setattr(hardware, "_group_ids", lambda: sorted(state["groups"]))
+    monkeypatch.setattr(hardware, "render_node", lambda: str(node))
+    monkeypatch.setattr(hardware, "_cmd", lambda args, timeout=10: "ffmpeg version 7.1-test\n")
+
+    def fake_run(cmd, **k):
+        state["probes"] += 1
+        ok = state["access"][str(node)]
+        return types.SimpleNamespace(returncode=0 if ok else 1)
+
+    monkeypatch.setattr(hardware.subprocess, "run", fake_run)
+    state["node"] = node
+    state["dev"] = dev
+    return state
+
+
+def test_encoder_probe_is_cached(probe_env):
+    assert hardware.working_encoders(["h264_vaapi"]) == {"h264_vaapi": False}
+    assert hardware.working_encoders(["h264_vaapi"]) == {"h264_vaapi": False}
+    assert probe_env["probes"] == 1
+
+
+def test_encoder_probe_reruns_when_device_access_changes(probe_env):
+    assert hardware.working_encoders(["h264_vaapi"]) == {"h264_vaapi": False}
+    probe_env["access"][str(probe_env["node"])] = True  # the user was added to the render group and logged in again
+    assert hardware.working_encoders(["h264_vaapi"]) == {"h264_vaapi": True}
+    assert probe_env["probes"] == 2
+
+
+def test_encoder_probe_reruns_when_groups_change(probe_env):
+    hardware.working_encoders(["h264_vaapi"])
+    probe_env["groups"].append(105)
+    hardware.working_encoders(["h264_vaapi"])
+    assert probe_env["probes"] == 2
+
+
+def test_encoder_probe_reruns_when_a_device_appears(probe_env):
+    hardware.working_encoders(["h264_vaapi"])
+    (probe_env["dev"] / "nvidia0").write_text("")
+    hardware.working_encoders(["h264_vaapi"])
+    assert probe_env["probes"] == 2
+
+
+def test_encoder_probe_expires_after_seven_days(probe_env, monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr(hardware, "_wall", lambda: now[0])
+    hardware.working_encoders(["h264_vaapi"])
+    now[0] += 6 * 86400
+    hardware.working_encoders(["h264_vaapi"])
+    assert probe_env["probes"] == 1
+    now[0] += 2 * 86400
+    hardware.working_encoders(["h264_vaapi"])
+    assert probe_env["probes"] == 2
+
+
+def test_an_old_cache_without_the_new_key_is_reprobed(probe_env):
+    hardware.encoder_probe_file().parent.mkdir(parents=True, exist_ok=True)
+    hardware.encoder_probe_file().write_text(json.dumps({"key": "old", "result": {"h264_vaapi": False}}))
+    hardware.working_encoders(["h264_vaapi"])
+    assert probe_env["probes"] == 1
+
+
+def test_device_hint_names_the_devices_group(probe_env, monkeypatch):
+    node = probe_env["node"]
+    monkeypatch.setattr(hardware, "_dev_group", lambda p: ("render", 992))
+    devs = hardware.gpu_devices()
+    assert devs == [{"path": str(node), "access": False, "group": "render", "gid": 992, "in_group": False}]
+    hints = hardware.device_hints(devs)
+    assert len(hints) == 1
+    h = hints[0]
+    assert "VAAPI" in h and str(node) in h and "not in group render" in h and "sudo usermod -aG render $USER" in h
+    probe_env["access"][str(node)] = True
+    assert hardware.device_hints(hardware.gpu_devices()) == []
+
+
+def test_nvidia_hint_and_a_group_member_without_access(probe_env, monkeypatch):
+    nv = probe_env["dev"] / "nvidia0"
+    nv.write_text("")
+    monkeypatch.setattr(hardware, "_dev_group", lambda p: ("video", 44))
+    probe_env["groups"].append(44)
+    hints = hardware.device_hints(hardware.gpu_devices())
+    assert any("NVENC" in h and str(nv) in h for h in hints)
+    assert all("usermod" not in h for h in hints)  # already in the group: the permissions are the problem
+
+
+def test_doctor_prints_the_device_hint(capsys, monkeypatch):
+    hint = "VAAPI unavailable: /dev/dri/renderD128 is not accessible (not in group render): sudo usermod -aG render $USER"
+    caps = dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}, gpu_devices=[], device_hints=[hint])
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    main(["doctor", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert hint in env["warnings"]
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}, tools={}, node=""))
+    main(["doctor"])
+    assert hint in capsys.readouterr().out
