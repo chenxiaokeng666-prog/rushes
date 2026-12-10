@@ -1,9 +1,12 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { app } from '../lib/app.svelte';
   import type { Session } from '../lib/session.svelte';
   import { bindKeys } from '../lib/keys';
-  import { deviceLabel, fmtSecs, headline, runEta, withStatus } from '../lib/runModel';
+  import { deviceLabel, fmtSecs, headline, lanes, runEta, withSchedStatus, withStatus } from '../lib/runModel';
+  import { nearestFrame, newestFrame, type KeptFrame } from '../lib/frameStrip';
+  import LiveScrub from '../components/LiveScrub.svelte';
+  import LanePanel from '../components/LanePanel.svelte';
   import Stepper from '../components/Stepper.svelte';
   import LiveFrame from '../components/LiveFrame.svelte';
   import Ring from '../components/Ring.svelte';
@@ -17,7 +20,10 @@
   let scrub = $state(0);
   let strip = $state(true);
 
-  const r = $derived(s.run);
+  // Lanes and waits (SCHED) from the stream, filled in from run state for stages the stream has not placed.
+  const r = $derived(withSchedStatus(s.run, s.status?.stages));
+  // The lane view is for a run in progress; after it, the Device card sums up where stages ran.
+  const laneRows = $derived(r.run && !r.ended ? lanes(r) : []);
   const cur = $derived(r.current ? r.stages[r.current] : null);
   const focus = $derived(selected ? r.stages[selected] : cur);
   const eta = $derived(runEta(r, s.lastSecs));
@@ -39,10 +45,61 @@
   });
   const PICTURE = new Set(['skin', 'bokeh', 'render']);
 
-  // The playhead follows the live frame while the run is going; scrubbing takes over until the next frame.
+  // #22 live scrub: the stage whose rendered frames to scrub (the running one, else the last that kept frames).
+  const autoStage = $derived.by(() => {
+    const fs = s.frames.byStage;
+    if (r.current && fs[r.current]?.length) return r.current;
+    let best: string | null = null;
+    let seq = -1;
+    for (const n of r.order) {
+      const f = newestFrame(fs[n] ?? []);
+      if (f && f.seq > seq) [best, seq] = [n, f.seq];
+    }
+    return best;
+  });
+  let following = $state(true);
+  let pinned = $state<KeptFrame | null>(null);
+  // While the user holds a rendered frame, the scrub stays on that stage even if a later stage starts sending frames;
+  // following, it moves to the newest stage.
+  let holdStage = $state<string | null>(null);
+  $effect(() => {
+    const f = following;
+    untrack(() => (holdStage = f ? null : (holdStage ?? autoStage)));
+  });
+  const scrubStage = $derived(!following && holdStage ? holdStage : autoStage);
+  const kept = $derived(scrubStage ? (s.frames.byStage[scrubStage] ?? []) : []);
+  // With kept frames on the server (frame_history), a page opened mid-run loads what was rendered before it.
+  $effect(() => {
+    const st = r.current;
+    if (st && app.caps.frame_history && !untrack(() => s.frames.byStage[st])) s.frames.reload(st, true);
+  });
+
+  // The playhead follows the live frame while following; a pinned frame holds it; moving the timeline playhead by
+  // hand while frames are kept pins the nearest rendered frame (the timeline is a second scrub bar).
+  let autoT = -1;
+  const setScrub = (t: number) => {
+    autoT = t;
+    scrub = t;
+  };
   $effect(() => {
     const t = lastFrameT;
-    if (t != null && !r.ended) scrub = t;
+    if (t != null && !r.ended && following) untrack(() => setScrub(t));
+  });
+  $effect(() => {
+    const p = pinned;
+    if (p) untrack(() => setScrub(p.t_out));
+  });
+  $effect(() => {
+    const t = scrub;
+    untrack(() => {
+      if (t === autoT || !kept.length || r.ended) return;
+      const f = nearestFrame(kept, t);
+      if (f) {
+        following = false;
+        pinned = f;
+        autoT = f.t_out;
+      }
+    });
   });
 
   onMount(() =>
@@ -99,7 +156,10 @@
 
     <div class="grid">
       <div class="left">
-        <LiveFrame {s} />
+        <LiveFrame {s} pinned={following ? null : pinned} pinnedStage={scrubStage} />
+        {#if scrubStage && kept.length}
+          <LiveScrub frames={kept} stage={scrubStage} duration={s.duration} bind:following bind:pinned />
+        {/if}
         {#if strip && r.order.length}
           <div class="strip" aria-label="Stage previews">
             {#each r.order as name (name)}
@@ -149,6 +209,9 @@
           </div>
         </section>
 
+        {#if laneRows.length}
+          <LanePanel rows={laneRows} run={r} />
+        {:else}
         <section class="panel card">
           <header><span class="label">Device</span><div class="sp"></div><span class="chip dev {nowDevice.kind}">{nowDevice.kind === 'remote' ? 'remote' : nowDevice.kind === 'gpu' ? 'GPU' : 'CPU'}</span></header>
           <div class="devrow">
@@ -161,6 +224,7 @@
             </ul>
           {/if}
         </section>
+        {/if}
 
         {#if s.sources.length}
           <section class="panel card" aria-label="Sources">

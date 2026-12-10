@@ -23,6 +23,10 @@ export interface StageView {
   frame: { path: string; kind: string; t_out: number | null; seq: number } | null;
   previews: { path: string; kind: string; seq: number }[];
   error: { kind: string; message: string; fix: string } | null;
+  /** SCHED: the machine lane the stage runs on (`local-cpu`, `local-vaapi`, `worker-5080`), when the API says. */
+  lane: string | null;
+  /** SCHED: what the stage waits on before it can start (stage names or short reasons); empty when not waiting. */
+  waits_on: string[];
 }
 
 export interface Gate {
@@ -74,7 +78,7 @@ function stage(name: string, index: number): StageView {
   return {
     name, status: 'waiting', layer: LAYERS[name] ?? 'picture', index, fraction: null, piece: null, pieces: null,
     frames: null, fps: null, eta_s: null, message: null, secs: null, cache: null, backend: null, engine: null,
-    started: null, frame: null, previews: [], error: null,
+    started: null, frame: null, previews: [], error: null, lane: null, waits_on: [],
   };
 }
 
@@ -110,11 +114,17 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
     return next;
   }
   const name = ev.stage;
+  if (name && (ev as { type: string }).type === 'considering' && s.stages[name] && hasSched(ev)) {
+    // A scheduling choice (SCHED): the agent event carries the lane and what the stage waits on.
+    next.stages = { ...s.stages, [name]: withSched({ ...s.stages[name] }, ev) };
+    return next;
+  }
   if (!name || !STAGE_EVENTS.has(ev.type)) return next;
   const prev = s.stages[name] ?? stage(name, s.order.length);
   const st: StageView = { ...prev };
   if (!s.stages[name]) next.order = [...s.order, name];
   next.stages = { ...s.stages, [name]: st };
+  if (hasSched(ev)) withSched(st, ev);
   switch (ev.type) {
     case 'start':
       st.status = 'running';
@@ -265,4 +275,90 @@ export function withStatus(r: RunView, stages: Record<string, { status: string; 
     out[n] = s;
   });
   return { ...r, order, stages: out };
+}
+
+// ---- SCHED lanes (GUI2). `lane` / `waits_on` arrive on progress and considering events and in run state.
+
+function hasSched(ev: unknown): boolean {
+  const e = ev as Record<string, unknown>;
+  return 'lane' in e || 'waits_on' in e;
+}
+
+/** `waits_on` as a list: the API may send one string, a list, or null (nothing). */
+export function waitsList(v: unknown): string[] {
+  if (Array.isArray(v)) return v.filter((x): x is string => typeof x === 'string' && x.length > 0);
+  return typeof v === 'string' && v ? [v] : [];
+}
+
+function withSched(st: StageView, ev: unknown): StageView {
+  const e = ev as Record<string, unknown>;
+  if (typeof e.lane === 'string' && e.lane) st.lane = e.lane;
+  if ('waits_on' in e) st.waits_on = waitsList(e.waits_on);
+  return st;
+}
+
+/** Lane and waits from `rushes status` (run state) for stages the stream has not placed yet; the stream wins. */
+export function withSchedStatus(r: RunView, stages: Record<string, Record<string, unknown>> | null | undefined): RunView {
+  if (!stages) return r;
+  let out: Record<string, StageView> | null = null;
+  for (const [n, v] of Object.entries(stages)) {
+    const st = r.stages[n];
+    if (!st || !v || (!('lane' in v) && !('waits_on' in v))) continue;
+    const lane = st.lane ?? (typeof v.lane === 'string' && v.lane ? v.lane : null);
+    const waits = st.status === 'waiting' ? waitsList(v.waits_on) : st.waits_on;
+    if (lane === st.lane && waits.join('|') === st.waits_on.join('|')) continue;
+    out ??= { ...r.stages };
+    out[n] = { ...st, lane, waits_on: waits };
+  }
+  return out ? { ...r, stages: out } : r;
+}
+
+export interface LaneRow {
+  id: string;
+  label: string;
+  kind: 'cpu' | 'gpu' | 'remote';
+  running: StageView[];
+  queued: StageView[];
+  done: number;
+}
+
+const LANE_ORDER = ['cpu', 'vaapi', 'gpu', 'worker', '5080'];
+
+/** A lane id for people: `local-cpu` -> `local CPU`, `local-vaapi` -> `local VAAPI`, `worker-5080` -> `5080 worker`. */
+export function laneLabel(id: string): string {
+  const parts = id.split(/[-_ ]+/).filter(Boolean);
+  const up = (p: string) => (/^(cpu|gpu|vaapi|cuda|rocm|npu|qsv|nvenc)$/i.test(p) ? p.toUpperCase() : p);
+  if (parts[0]?.toLowerCase() === 'worker' && parts.length > 1) return `${parts.slice(1).map(up).join(' ')} worker`;
+  return parts.map(up).join(' ');
+}
+
+export function laneKind(id: string): LaneRow['kind'] {
+  const s = id.toLowerCase();
+  if (/worker|remote|5080|4090|cuda/.test(s)) return 'remote';
+  if (/vaapi|gpu|rocm|qsv|nvenc|npu/.test(s)) return 'gpu';
+  return 'cpu';
+}
+
+/** Lanes in a stable order (CPU, then the local GPU, then workers), each with its running and queued stages. */
+export function lanes(r: RunView): LaneRow[] {
+  const by = new Map<string, LaneRow>();
+  for (const n of r.order) {
+    const st = r.stages[n];
+    if (!st?.lane) continue;
+    let row = by.get(st.lane);
+    if (!row) by.set(st.lane, (row = { id: st.lane, label: laneLabel(st.lane), kind: laneKind(st.lane), running: [], queued: [], done: 0 }));
+    if (st.status === 'running') row.running.push(st);
+    else if (st.status === 'waiting') row.queued.push(st);
+    else if (st.status === 'done') row.done++;
+  }
+  const rank = (id: string) => {
+    const i = LANE_ORDER.findIndex((k) => id.toLowerCase().includes(k));
+    return i < 0 ? LANE_ORDER.length : i;
+  };
+  return [...by.values()].sort((a, b) => rank(a.id) - rank(b.id) || a.id.localeCompare(b.id));
+}
+
+/** One wait reason for people: a stage name reads "for <stage>", anything else is shown as sent. */
+export function waitText(w: string, r: RunView): string {
+  return r.stages[w] ? `for ${w}` : w;
 }

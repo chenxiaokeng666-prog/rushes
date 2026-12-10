@@ -2,8 +2,10 @@
   import { app } from '../lib/app.svelte';
   import type { Session } from '../lib/session.svelte';
   import { fmtTime, headline } from '../lib/runModel';
+  import type { KeptFrame } from '../lib/frameStrip';
 
-  let { s }: { s: Session } = $props();
+  // `pinned`: a rendered frame the user scrubbed to (#22); null follows the live frame.
+  let { s, pinned = null, pinnedStage = null }: { s: Session; pinned?: KeptFrame | null; pinnedStage?: string | null } = $props();
 
   // The stage whose frame to show: the running one if it has a frame, else the latest that had one.
   const latest = $derived.by(() => {
@@ -19,7 +21,9 @@
   });
   const lastImage = $derived([...s.run.previews].reverse().find((p) => p.kind === 'image') ?? null);
   const wanted = $derived(
-    latest?.frame
+    pinned
+      ? pinned.src
+      : latest?.frame
       ? app.client.live(s.take, s.profile, latest.name, latest.frame.seq)
       : lastImage
         ? app.client.preview(s.take, s.profile, lastImage.path)
@@ -40,7 +44,7 @@
     img.src = src;
   });
 
-  const tOut = $derived(latest?.frame?.t_out ?? null);
+  const tOut = $derived(pinned ? pinned.t_out : (latest?.frame?.t_out ?? null));
   // Caption words around the frame's output time: the ones already spoken are lit, the current one highlighted.
   const line = $derived.by(() => {
     const w = s.words?.words;
@@ -59,7 +63,10 @@
       <img class="enter" src={shown} alt={latest ? `Live ${latest.name} frame` : 'Latest preview'} />
     {/key}
     <div class="chips">
-      {#if latest}
+      {#if pinned}
+        <span class="chip pin"><i></i>{pinnedStage ?? latest?.name ?? 'rendered'} · rendered frame</span>
+        <span class="chip num">{fmtTime(pinned.t_out, true)}</span>
+      {:else if latest}
         <span class="chip live" class:on={s.run.current === latest.name}><i></i>{latest.name} {kindLabel}</span>
         {#if tOut !== null}<span class="chip num">{fmtTime(tOut, true)}</span>{/if}
       {:else if lastImage}
@@ -103,6 +110,7 @@
   .chips { position: absolute; left: 14px; top: 14px; display: flex; gap: 8px; }
   .chips .chip { background: rgba(8, 9, 18, 0.72); backdrop-filter: blur(8px); border-color: rgba(255, 255, 255, 0.1); color: var(--c-text); }
   .live i { width: 7px; height: 7px; border-radius: 50%; background: var(--c-faint); }
+  .pin i { width: 7px; height: 7px; border-radius: 2px; background: var(--c-text); }
   .live.on i { background: var(--c-picture); box-shadow: 0 0 8px var(--c-picture); animation: pulse 1.6s ease-in-out infinite; }
   .cap { position: absolute; left: 50%; bottom: 6%; transform: translateX(-50%); width: max-content; max-width: 90%; text-align: center; font-weight: 650; font-size: clamp(16px, 2.1vw, 30px); line-height: 1.25; text-shadow: 0 2px 10px rgba(0, 0, 0, 0.8); }
   .cap span { transition: color var(--m-base) var(--m-ease); }

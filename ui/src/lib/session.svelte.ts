@@ -1,5 +1,6 @@
 // One take + profile: its live event stream (WebSocket, reconnecting), the run model, and the run data the views
 // draw from (status, words, EDL, peaks, the live run). Created by a view, closed when it unmounts.
+import { FrameHistory } from './frames.svelte';
 import { app } from './app.svelte';
 import { changesFrom, plainText, withChanges, type Change } from './changes';
 import { emptyRun, reduce, type RunView } from './runModel';
@@ -24,6 +25,8 @@ export class Session {
   peaks = $state<Peaks | null>(null);
   active = $state<Run | null>(null);
   lastSecs = $state<Record<string, number>>({});
+  /** #22 live scrub: frames each stage rendered so far in this run. */
+  readonly frames: FrameHistory;
 
   // Feedback on the review pack (R3), shared by the review view and the agent panel, with undo / redo.
   fb = $state<FeedbackState>(emptyFeedback());
@@ -43,11 +46,14 @@ export class Session {
   private poll: ReturnType<typeof setInterval> | null = null;
   private pending: RushesEvent[] = [];
   private raf = 0;
+  private statusTick = 0;
 
   constructor(
     readonly take: string,
     readonly profile: string,
-  ) {}
+  ) {
+    this.frames = new FrameHistory(take, profile);
+  }
 
   open(): void {
     this.connect();
@@ -57,6 +63,7 @@ export class Session {
 
   close(): void {
     this.closed = true;
+    this.frames.dispose();
     this.ws?.close();
     if (this.poll) clearInterval(this.poll);
     if (this.raf) cancelAnimationFrame(this.raf);
@@ -112,6 +119,8 @@ export class Session {
     for (const e of batch) {
       r = reduce(r, e);
       a = agentReduce(a, e);
+      if (e.type === 'run_start') this.frames.reset(e.run);
+      else if (e.type === 'frame') this.frames.onFrame(e);
       if (e.type === 'run_end' || (e.type === 'done' && ['cut', 'render', 'captions'].includes(e.stage))) ended = true;
     }
     this.run = r;
@@ -157,6 +166,14 @@ export class Session {
       this.active = runs.find((r) => r.take === this.take && r.profile === this.profile && (r.state === 'running' || r.state === 'paused')) ?? null;
       // The stream was refused because nothing had run yet: open it now that a run exists.
       if (this.active && this.conn === 'norun') this.connect();
+      // SCHED: run state carries each stage's lane and what it waits on; re-read it now and then while a run goes.
+      if (this.active && ++this.statusTick % 3 === 0) {
+        try {
+          this.status = await app.client.status(this.take, this.profile);
+        } catch {
+          /* keep the last status */
+        }
+      }
     } catch {
       /* the socket shows the connection state */
     }

@@ -16,6 +16,7 @@ import type {
   Status,
   Take,
   WordsOut,
+  FrameIndex,
 } from './types';
 
 export class ApiError extends Error {
@@ -116,7 +117,7 @@ export class Client {
   async capabilities(): Promise<Capabilities> {
     const c = await this.get<{ serve?: { capabilities?: Partial<Capabilities> } }>('api/contract');
     const caps = c.serve?.capabilities ?? {};
-    return { feedback: !!caps.feedback, draft: !!caps.draft, open_folder: !!caps.open_folder };
+    return { feedback: !!caps.feedback, draft: !!caps.draft, open_folder: !!caps.open_folder, frame_history: !!caps.frame_history };
   }
   takes(): Promise<Take[]> {
     return this.get<Take[]>('api/takes');
@@ -182,6 +183,14 @@ export class Client {
   }
   live(take: string, profile: string, stage: string, n: number): string {
     return this.media(take, profile, `live/${enc(stage)}.jpg`, { n });
+  }
+  /** GUI2 ask (capability `frame_history`): the live frames the run kept for a stage, oldest first. */
+  frameIndex(take: string, profile: string, stage: string): Promise<FrameIndex> {
+    return this.get<FrameIndex>(`api/takes/${enc(take)}/frames`, { profile, stage });
+  }
+  /** GUI2 ask (capability `frame_history`): kept live frame k of a stage. */
+  keptFrame(take: string, profile: string, stage: string, k: number): string {
+    return this.media(take, profile, `live/${enc(stage)}/${k}.jpg`);
   }
   beforeAfter(take: string, profile: string, stage: string, at: number, view: 'side' | 'before' | 'after' = 'side', h = 720): string {
     return this.media(take, profile, `beforeafter/${enc(stage)}`, { at: at.toFixed(3), view, h });
