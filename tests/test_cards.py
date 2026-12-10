@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import ntpath
+import nturl2path
 import os
 import subprocess
 import sys
 import threading
 import time
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from urllib.request import url2pathname
 
 import pytest
 from PIL import Image
@@ -362,6 +365,26 @@ def test_local_route_allows_only_discovered_page_files(tmp_path):
         ("block", "blockedbyclient"),
         ("block", "blockedbyclient"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("url", "decoder", "path_type", "expected"),
+    [
+        ("file:///tmp/source%20card.html", url2pathname, Path, Path("/tmp/source card.html")),
+        (
+            "file:///C:/source%20card.html",
+            nturl2path.url2pathname,
+            PureWindowsPath,
+            PureWindowsPath(ntpath.join("C:\\", "source card.html")),
+        ),
+        ("file://server/share/card.html", url2pathname, Path, None),
+        ("file://server/share/card.html", nturl2path.url2pathname, PureWindowsPath, None),
+    ],
+)
+def test_file_url_path_uses_os_semantics_and_refuses_hosts(url, decoder, path_type, expected):  # noqa: ANN001
+    from rushes.cards import _file_url_path
+
+    assert _file_url_path(url, decoder=decoder, path_type=path_type) == expected
 
 
 def test_capture_deadline_kills_a_wedged_start_process_group(tmp_path, monkeypatch):

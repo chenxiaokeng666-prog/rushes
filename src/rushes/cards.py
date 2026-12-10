@@ -16,9 +16,10 @@ import time
 from dataclasses import dataclass, field
 from datetime import date
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Iterable
 from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 from PIL import Image
 
@@ -222,20 +223,24 @@ _BOXES_JS = (
 )
 
 
-def _file_url_path(url: str) -> Path | None:
-    """Decode a local Chromium request URL without importing a URL/network module."""
-    if not url.startswith("file:///"):
-        return None
-    raw = url[7:].split("?", 1)[0].split("#", 1)[0]
+def _file_url_path(url: str, *, decoder=url2pathname, path_type=Path) -> PurePath | None:  # noqa: ANN001
+    """Decode a hostless local Chromium request URL using the selected OS path semantics."""
     try:
-        decoded = re.sub(
-            rb"%([0-9a-fA-F]{2})",
-            lambda match: bytes([int(match.group(1), 16)]),
-            raw.encode("ascii"),
-        ).decode("utf-8")
-    except (UnicodeDecodeError, UnicodeEncodeError, ValueError):
+        parts = urlsplit(url)
+    except ValueError:
         return None
-    return Path("/" + decoded.lstrip("/"))
+    if parts.scheme.casefold() != "file" or parts.netloc or not parts.path.startswith("/") or parts.path.startswith("//"):
+        return None
+    try:
+        if re.search(r"%(?![0-9a-fA-F]{2})", parts.path):
+            return None
+        unquote(parts.path, errors="strict")
+        decoded = decoder(parts.path)
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if decoded.startswith(("//", "\\\\")):
+        return None
+    return path_type(decoded)
 
 
 class _LocalAssetParser(HTMLParser):
