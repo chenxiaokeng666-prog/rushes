@@ -28,8 +28,9 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 from scipy import signal
+from scipy.ndimage import minimum_filter1d
 
-from ..audiolab import HF_CUT, frames, lag_samples, limiter_share, measure, pause_mask, speech_hf_ratio
+from ..audiolab import HF_CUT, LOWMID, band_ratio, frames, lag_samples, limiter_share, measure, pause_mask, speech_hf_ratio
 from ..util import log, which
 from .dsp import (
     STEP_S,
@@ -75,6 +76,11 @@ DEFAULTS: dict = {
     "eq": [],
     "deesser": True,
     "tone_match": True,
+    "warmth": False,
+    "warmth_shelf_db": 2.0,
+    "warmth_mud_cut": True,
+    "warmth_saturation": 0.0,
+    "warmth_parallel": 0.0,
     "compress": True,
     "music": "",
     "music_duck_db": 18.0,
@@ -316,6 +322,124 @@ def deesser(
     }
 
 
+def voice_f0(x: np.ndarray, sr: int, frame_s: float = 0.04, fmin: float = 70.0, fmax: float = 400.0) -> float | None:
+    """The voice's median fundamental (Hz): normalised autocorrelation of each loud frame (within 25 dB of the loudest
+    10 %), its first peak between ``fmin`` and ``fmax`` taken when it is at least 0.5 (voiced), parabolic-interpolated.
+    None when fewer than 5 frames are voiced (noise, silence, no voice)."""
+    hop = round(sr / 8000)  # pitch needs no more than 8 kHz
+    y = signal.resample_poly(x.astype(np.float64), 1, hop) if hop > 1 else x.astype(np.float64)
+    fs = sr / hop
+    n = round(frame_s * fs)
+    m = len(y) // n
+    if m < 5:
+        return None
+    fr = y[: m * n].reshape(m, n)
+    fr = fr - fr.mean(1, keepdims=True)
+    e = (fr**2).mean(1)
+    if not (e > 0).any():
+        return None
+    edb = 10 * np.log10(e + 1e-24)
+    loud = edb > np.percentile(edb, 90) - 25
+    lo, hi = int(fs / fmax), min(n - 2, int(fs / fmin) + 1)
+    f0s = []
+    win = np.hanning(n)
+    for f in fr[loud]:
+        f = f * win
+        spec = np.fft.rfft(f, 2 * n)
+        ac = np.fft.irfft(np.abs(spec) ** 2)[:n]
+        if ac[0] <= 0:
+            continue
+        ac = ac / ac[0] / np.maximum(1 - np.arange(n) / n, 0.25)  # unbias the window's taper
+        k = lo + int(np.argmax(ac[lo:hi]))
+        if ac[k] < 0.5 or k <= lo or k >= hi - 1:
+            continue
+        a, b, c = ac[k - 1], ac[k], ac[k + 1]
+        d = 0.5 * (a - c) / (a - 2 * b + c) if (a - 2 * b + c) != 0 else 0.0
+        f0s.append(fs / (k + d))
+    return round(float(np.median(f0s)), 1) if len(f0s) >= 5 else None
+
+
+def warmth(
+    x: np.ndarray,
+    sr: int,
+    shelf_db: float = 2.0,
+    mud_cut: bool = True,
+    ref: np.ndarray | None = None,
+    f0: float | None = None,
+    mud_max: float = 4.0,
+) -> tuple[np.ndarray, dict]:
+    """Body without boom or mud: a broad bell (Q 0.8) of ``shelf_db`` on the chest, centred at 1.25 x the voice's
+    median f0 (``voice_f0``; 120-200 Hz, 150 without a pitch), so a low voice gets it lower; then, with ``mud_cut``, a
+    bell at 300 Hz takes back any 150-400 Hz energy (relative to the whole band, speech frames) that sits more than 1 dB
+    over the source ``ref`` (or over the input when no ``ref``), at most ``mud_max`` dB. The high-pass already removed
+    the rumble under it."""
+    f0 = voice_f0(x, sr) if f0 is None else f0
+    hz = float(np.clip(1.25 * f0, 120.0, 200.0)) if f0 else 150.0
+    y = signal.sosfilt(peaking_sos(hz, 0.8, float(shelf_db), sr), x).astype(np.float32) if shelf_db else x
+    info: dict = {"f0_hz": f0, "bell_hz": round(hz, 1), "bell_db": float(shelf_db), "mud_db": 0.0}
+    if mud_cut:
+        base = band_ratio(_speech_of(x if ref is None else ref, sr), sr, *LOWMID)
+        cut = 0.0
+        for _ in range(3):
+            now = band_ratio(_speech_of(y, sr), sr, *LOWMID)
+            if base is None or now is None or now - base <= 1.0 or cut >= mud_max:
+                break
+            cut = float(min(mud_max, cut + (now - base - 0.5) * 1.6))
+            y = signal.sosfilt(
+                peaking_sos(300.0, 1.0, -cut, sr),
+                x if not shelf_db else signal.sosfilt(peaking_sos(hz, 0.8, float(shelf_db), sr), x),
+            ).astype(np.float32)
+        info["mud_db"] = round(-cut, 2)
+    return y, info
+
+
+def _speech_of(x: np.ndarray, sr: int) -> np.ndarray:
+    fr, _n = frames(np.asarray(x, np.float32), sr)
+    if len(fr) == 0:
+        return np.zeros(0, np.float32)
+    fdb = 20 * np.log10(np.sqrt((fr.astype(np.float64) ** 2).mean(1)) + 1e-12)
+    return fr[fdb > np.percentile(fdb, 95) - 30].ravel()
+
+
+def saturate(x: np.ndarray, sr: int, amount: float, over: int = 4) -> np.ndarray:
+    """Light tube-style saturation, ``amount`` 0-1: an asymmetric tanh curve (even and odd harmonics) run at ``over`` x
+    the sample rate and filtered back down, so the new harmonics above Nyquist never fold back (no aliasing). The drive
+    is set from the signal's own peak so the effect is the same on a quiet and a hot take; ``amount`` is the wet share.
+    Level-neutral at low levels (unit slope at 0) and never louder than the input's peak."""
+    if amount <= 0 or not len(x):
+        return x
+    pk = float(np.abs(x).max())
+    if pk <= 0:
+        return x
+    up = signal.resample_poly(x.astype(np.float64), over, 1)
+    k = 1.2 / pk  # the peak drives tanh to about 0.83: gentle
+    b = 0.15  # asymmetry: a little 2nd harmonic
+    w = (np.tanh(k * up + b) - np.tanh(b)) / (k * (1 - np.tanh(b) ** 2))
+    y = signal.resample_poly(w, 1, over)[: len(x)]
+    out = (1 - amount) * x + amount * y
+    m = float(np.abs(out).max())
+    return (out * (pk / m if m > pk else 1.0)).astype(np.float32)
+
+
+def parallel_compress(
+    x: np.ndarray, sr: int, mix: float, ratio: float = 4.0, threshold_below: float = 20.0
+) -> tuple[np.ndarray, dict]:
+    """New York compression: a fast 4:1 copy (5 ms look-ahead, 120 ms release, threshold ``threshold_below`` dB under loud speech)
+    mixed under the dry voice at ``mix`` (0-1). The quiet detail comes up, the peaks stay; the later linear gain sets
+    the level again."""
+    if mix <= 0:
+        return x, {"mix": 0.0}
+    step = step_of(sr)
+    lvl = ctrl(rms_env_db(x, round(0.005 * sr)), step)
+    thr = float(np.percentile(lvl, 95)) - threshold_below
+    req = minimum_filter1d(np.minimum(0.0, (lvl - thr) * (1 / ratio - 1)), 11, mode="nearest")  # 5 ms look-ahead
+    g = ballistics(req, STEP_S, 0.001, 0.12)
+    wet = _gain_curve(x, g, step)
+    # matched to the dry loudness before mixing, so mix is a share, not a level change
+    wet = wet * np.float32(np.sqrt((x.astype(np.float64) ** 2).mean() / max((wet.astype(np.float64) ** 2).mean(), 1e-24)))
+    return ((x + mix * wet) / (1 + mix)).astype(np.float32), {"mix": float(mix), "threshold_dbfs": round(thr, 1)}
+
+
 def tone_match(
     x: np.ndarray, sr: int, ref: float | None, tol: float = TONE_TOL, cap: float = TONE_MAX
 ) -> tuple[np.ndarray, dict]:
@@ -552,6 +676,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     warn: list[str] = []
     x = _finite(x, "input", S)
     src_hf = speech_hf_ratio(x, sr)
+    x_in = x
     rep: dict = {"chain": "voice", "in": measure(voice, words or None), "stages": S, "steps": steps, "warnings": warn}
     target, tp = float(C["target_lufs"]), float(C["true_peak"])
 
@@ -613,6 +738,20 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     if C["eq"]:
         x = _finite(eq(x, sr, C["eq"]), "eq", S)
         steps.append("eq " + ", ".join(f"{f:g} Hz Q{q:g} {g:+g} dB" for f, q, g in C["eq"]))
+    if C.get("warmth"):
+        x, w = warmth(x, sr, float(C["warmth_shelf_db"]), bool(C["warmth_mud_cut"]), ref=x_in)
+        x = _finite(x, "warmth", S)
+        sat, par = float(C["warmth_saturation"]), float(C["warmth_parallel"])
+        if sat > 0:
+            x = _finite(saturate(x, sr, sat), "saturation", S)
+        x, w["parallel"] = parallel_compress(x, sr, par)
+        x = _finite(x, "parallel compression", S)
+        S["warmth"] = w | {"saturation": sat}
+        steps.append(
+            f"warmth: bell {w['bell_db']:+g} dB at {w['bell_hz']:g} Hz (f0 {w['f0_hz']} Hz), mud {w['mud_db']:+g} dB"
+            + (f", saturation {sat:g}" if sat > 0 else "")
+            + (f", parallel {par:g}" if par > 0 else "")
+        )
     if C["deesser"]:
         x, S["deesser"] = deesser(x, sr)
         x = _finite(x, "de-esser", S)

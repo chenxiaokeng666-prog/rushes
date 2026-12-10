@@ -325,6 +325,36 @@ SPEC: dict[str, dict[str, tuple]] = {
             "the spectrum passes untouched. (audio.deess is the simple chain's.)",
             {},
         ),
+        "warmth": (
+            B,
+            "voice chain: optional warmth, off by default: a broad bell (warmth_shelf_db) on the chest, centred at 1.25 x "
+            "the voice's own median pitch (120-200 Hz), a mud cut at 300 Hz only on measured excess, and optional "
+            "saturation and parallel compression. qa's lowmid and boom gates keep it from turning boxy or boomy.",
+            {},
+        ),
+        "warmth_shelf_db": (
+            F,
+            "voice chain, with audio.warmth: the chest bell's gain (dB); 1.5-3 is tasteful.",
+            {"minimum": 0, "maximum": 4},
+        ),
+        "warmth_mud_cut": (
+            B,
+            "voice chain, with audio.warmth: cut at 300 Hz when the 150-400 Hz share sits more than 1 dB over the "
+            "source's (at most 4 dB).",
+            {},
+        ),
+        "warmth_saturation": (
+            F,
+            "voice chain, with audio.warmth: light tube-style saturation (wet share 0-1; 4x oversampled, no aliasing); "
+            "0 = off. 0.2-0.4 adds richness.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "warmth_parallel": (
+            F,
+            "voice chain, with audio.warmth: parallel (New York) compression, the share of a fast 4:1 copy mixed under "
+            "the voice (0-1); 0 = off.",
+            {"minimum": 0, "maximum": 1},
+        ),
         "tone_match": (
             B,
             "voice chain: when the processed voice comes out brighter than its source (energy above 5 kHz, more than "
@@ -611,6 +641,18 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Harshness gate: the delivered voice may be at most this many dB brighter than its source voice (speech "
             "energy above 5 kHz relative to the whole band).",
             {"minimum": 0},
+        ),
+        "max_lowmid": (
+            F,
+            "Low-mid gate: the delivered voice's 150-400 Hz share (relative to the whole band) within this many dB of "
+            "its source's, either way.",
+            {"minimum": 0},
+        ),
+        "max_boom": (
+            F,
+            "Boom gate: the delivered voice's share under 150 Hz (dB relative to the whole band) at most this, unless "
+            "it is no more than 1 dB over its source's.",
+            {"maximum": 0},
         ),
         "max_pause_floor": (
             F,

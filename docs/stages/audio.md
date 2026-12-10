@@ -18,6 +18,13 @@ Two chains, picked by `audio.chain`:
 4. Denoise, planned from the pause-floor gate. The chain works out how far the room tone in the pauses must come down so that, after the gain to the target, it lands under `qa.max_pause_floor`. Denoise runs when that is needed, or when the room tone at the working level is above -62 dBFS. It uses DeepFilterNet when its `deep-filter` binary is installed, else ffmpeg `afftdn`, and takes 4-12 dB. The room tone is measured again afterwards, and the denoiser's latency is measured and removed so the voice stays on its words.
 5. Downward expander (`audio.expander`): 2:1 below a threshold 12 dB over the measured room tone, kept between the take's loudness -30 and -18 dB so that quiet speech on a noisy take is never expanded. At most -8 dB. It opens 6 ms early, holds 50 ms and closes over about 60 ms, so pauses get quieter without a gate's chop.
 6. Static EQ (`audio.eq`, flat by default): peaking bells `[Hz, Q, gain dB]`.
+6b. Warmth (`audio.warmth`, **off by default**; the switch is ready, but the default waits for a listening test). When it is on, these steps run in order:
+   - A broad bell (Q 0.8) of `audio.warmth_shelf_db` (2 dB) on the chest. It is centred at 1.25 times the voice's own median pitch, clamped to 120-200 Hz, so a low voice gets it lower and a high voice higher. The pitch is a deterministic autocorrelation estimate over the loud voiced frames (`chain.voice_f0`).
+   - With `audio.warmth_mud_cut`, a bell at 300 Hz removes any 150-400 Hz share that sits more than 1 dB over the source's, at most 4 dB. It never cuts a voice that is not muddy.
+   - `audio.warmth_saturation` (0-1): light tube-style saturation, an asymmetric tanh run at 4x oversampling, so no harmonic folds back.
+   - `audio.warmth_parallel` (0-1): parallel compression, a fast 4:1 copy mixed under the voice.
+
+   The high-pass (`audio.highpass`, 70 Hz) still removes rumble under the bell. qa's `lowmid` and `boom` gates (below) keep warmth from turning boxy or boomy, and tone match and `harshness` catch any brightness the saturation adds.
 7. De-esser (`audio.deesser`, on by default): a split band found from the take's own most sibilant frames (their spectral centroid, about ±0.43 octave, inside 4-12 kHz). Only that band is turned down; the rest of the spectrum passes untouched. It acts where the band exceeds loud speech minus 6 dB, or comes within 4.5 dB of the broadband level at that moment (the band dominating the voice: an "s", however quiet the take). Ratio 3:1, at most -8 dB.
 8. Leveler (`audio.compress`): a slow RMS 2:1 at the working level (20 ms attack, 300 ms release, soft knee).
 9. Tone match (`audio.tone_match`, on by default): leveling and peak catching lift consonants against vowels, which can make the voice brighter than its source. When the processed voice's energy above 5 kHz, relative to the whole band, is more than 0.5 dB over the source's, a high shelf at 4 kHz takes the excess back (at most 4 dB). It never boosts. The chain has no presence or treble boost anywhere unless `audio.eq` adds one.
@@ -46,7 +53,7 @@ With the voice chain, `audio` gates the finished mix (and `qa` gates the deliver
 | `pause_floor` | Room tone in the pauses (10th percentile of 50 ms frames at least 120 ms from any word) is at or below the limit. | `qa.max_pause_floor` |
 | `no_clipping` | No sample reaches full scale. | |
 
-`qa` also has `harshness` (both chains): the delivered voice may be at most `qa.max_harshness` (1 dB) brighter than its source. Brightness is the speech frames' energy above 5 kHz relative to the whole band (`audiolab.hf_ratio`), measured on the delivered audio after any intro and on `work/voice_edit.wav`. `out/qa.json` `info.harshness` holds both numbers and the delta.
+`qa` also gates the tone, on both chains (numbers in `out/qa.json` `info.tone`: source, master and delta of each ratio): `lowmid` (the 150-400 Hz share within `qa.max_lowmid`, 3 dB, of the source's, either way) and `boom` (the share under 150 Hz at most `qa.max_boom`, -6 dB, or no more than 1 dB over the source's). `qa` also has `harshness` (both chains): the delivered voice may be at most `qa.max_harshness` (1 dB) brighter than its source. Brightness is the speech frames' energy above 5 kHz relative to the whole band (`audiolab.hf_ratio`), measured on the delivered audio after any intro and on `work/voice_edit.wav`. `out/qa.json` `info.harshness` holds both numbers and the delta.
 
 `qa` also checks `audio_offset` for both chains. It cross-correlates the delivered audio against the spliced source voice (`work/voice_edit.wav`), which is in sync with the picture by construction, and allows half a frame. It is skipped when an intro or outro is joined.
 
@@ -104,6 +111,11 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 | `audio.expander` | `true` | voice chain: downward expander for quieter pauses. |
 | `audio.eq` | `[]` | voice chain: static EQ bells `[Hz, Q, gain dB]`; flat by default. |
 | `audio.deesser` | `true` | voice chain: split-band de-esser on the take's own sibilance band. |
+| `audio.warmth` | `false` | voice chain: chest bell from the voice's pitch + mud cut on measured excess. |
+| `audio.warmth_shelf_db` | `2.0` | voice chain, with warmth: chest bell gain (dB, 0-4). |
+| `audio.warmth_mud_cut` | `true` | voice chain, with warmth: cut 300 Hz only on measured excess over the source. |
+| `audio.warmth_saturation` | `0.0` | voice chain, with warmth: oversampled tube-style saturation (wet share 0-1). |
+| `audio.warmth_parallel` | `0.0` | voice chain, with warmth: parallel compression (share 0-1). |
 | `audio.tone_match` | `true` | voice chain: a high shelf takes back any brightness the chain added (never boosts). |
 | `audio.duck_db` | `12.0` | voice chain: how far the music dips while the voice speaks. |
 | `audio.duck_attack` | `0.05` | voice chain: ducking attack (s). |
@@ -117,6 +129,8 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 | `qa.min_crest` | `9.0` | voice chain: minimum voice crest (dB). |
 | `qa.max_limiter_share` | `0.05` | voice chain: most time the master limiter may be in gain reduction. |
 | `qa.max_pause_floor` | `-55.0` | voice chain: loudest allowed room tone in the pauses (dBFS). |
+| `qa.max_lowmid` | `3.0` | Delivered 150-400 Hz share within this many dB of the source's. |
+| `qa.max_boom` | `-6.0` | Delivered share under 150 Hz at most this (dB), unless no boomier than the source. |
 | `qa.max_harshness` | `1.0` | Delivered voice at most this many dB brighter than its source (energy above 5 kHz). |
 
 ## Inputs and outputs

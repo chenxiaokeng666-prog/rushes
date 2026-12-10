@@ -78,6 +78,15 @@ GATE_HELP: dict[str, GateHelp] = {
         "Keep audio.deesser = true and audio.tone_match = true, remove any treble boost from audio.eq, or raise "
         "qa.max_harshness.",
     ),
+    "lowmid": GateHelp(
+        "The voice's low-mids (150-400 Hz) moved {lowmid_delta} dB from the source: boxy or muddy when up, thin when down.",
+        "Lower audio.warmth_shelf_db, keep audio.warmth_mud_cut = true, or turn warmth off with audio.warmth = false; "
+        "check audio.eq for a bell there; or widen qa.max_lowmid.",
+    ),
+    "boom": GateHelp(
+        "The voice booms: {sub150} dB of its energy sits under 150 Hz (the cap is {max_boom} dB).",
+        "Raise audio.highpass (80-100 Hz), lower audio.warmth_shelf_db or set audio.warmth = false, or raise qa.max_boom.",
+    ),
     "audio_offset": GateHelp(
         "The delivered sound runs {audio_offset_ms} ms off the picture.",
         "Re-run the render (rushes run --from render); if it persists, check render.fps and ingest.sync.",

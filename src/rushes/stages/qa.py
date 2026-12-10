@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from ..artifacts import artifact_names, read_artifact, write_artifact
-from ..audiolab import dynamics_gates, lag_samples, measure, speech_hf_ratio
+from ..audiolab import dynamics_gates, lag_samples, measure, tone_ratios
 from ..gatehelp import failure, track_hint
 from ..lint import lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
@@ -171,27 +171,43 @@ def audio_offset_check(r: QARun, wav: Path) -> None:
 
 
 def harshness_check(r: QARun, wav: Path) -> None:
-    """The ``harshness`` gate: the delivered voice may be at most ``qa.max_harshness`` dB brighter than its source.
+    """The tone gates, the delivered voice against its source (work/voice_edit.wav), on speech frames
+    (``audiolab.tone_ratios``; the delivered audio after any intro):
 
-    Brightness = speech-frame energy above 5 kHz relative to the whole band (``audiolab.hf_ratio``), on the delivered
-    audio (after any intro) and on the spliced source voice (work/voice_edit.wav). Both numbers and the delta go to
-    ``info.harshness``; with no spliced voice or too little speech it is recorded as not checked."""
+    - ``harshness``: at most ``qa.max_harshness`` dB brighter (energy above 5 kHz relative to the whole band);
+    - ``lowmid``: the 150-400 Hz share within ``qa.max_lowmid`` dB of the source's, either way (warmth not mud, not thin);
+    - ``boom``: the share under 150 Hz at or under ``qa.max_boom`` dB, or not over the source's + 1 dB (a boomy source
+      the chain did not make boomier passes).
+
+    Every number and delta goes to ``info.tone`` (``info.harshness`` keeps the harshness numbers); with no spliced voice
+    or too little speech they are recorded as not checked."""
     import soundfile as sf  # noqa: PLC0415
 
     voice = r.ctx.w("voice_edit.wav")
     skip = audio_offset_skip(r.master_json, r.fps) if r.ctx.w("edl.json").exists() else 0.0
     if not voice.exists() or isinstance(skip, str):
-        r.info["harshness"] = "not checked (no spliced voice)" if not voice.exists() else skip
+        r.info["harshness"] = r.info["tone"] = "not checked (no spliced voice)" if not voice.exists() else skip
         return
     x, sr = sf.read(str(voice), dtype="float32", always_2d=True)
     y, sr2 = sf.read(str(wav), dtype="float32", always_2d=True)
-    src, out = speech_hf_ratio(x, sr), speech_hf_ratio(y[int(round(skip * sr2)) :], sr2)
-    if src is None or out is None:
-        r.info["harshness"] = "not checked (too little speech)"
+    src, out = tone_ratios(x, sr), tone_ratios(y[int(round(skip * sr2)) :], sr2)
+    if src["hf_ratio"] is None or out["hf_ratio"] is None:
+        r.info["harshness"] = r.info["tone"] = "not checked (too little speech)"
         return
-    lim = float(r.Q.get("max_harshness", 1.0))
-    r.info["harshness"] = {"source_hf_ratio": src, "master_hf_ratio": out, "delta_db": round(out - src, 2), "max_db": lim}
-    r.gates["harshness"] = out - src <= lim
+    delta = {k: round(out[k] - src[k], 2) for k in src if out[k] is not None and src[k] is not None}
+    lim = {k: float(r.Q.get(k, d)) for k, d in (("max_harshness", 1.0), ("max_lowmid", 3.0), ("max_boom", -6.0))}
+    r.info["tone"] = {"source": src, "master": out, "delta": delta, "limits": lim}
+    r.info["harshness"] = {
+        "source_hf_ratio": src["hf_ratio"],
+        "master_hf_ratio": out["hf_ratio"],
+        "delta_db": delta["hf_ratio"],
+        "max_db": lim["max_harshness"],
+    }
+    r.gates["harshness"] = delta["hf_ratio"] <= lim["max_harshness"]
+    if "lowmid_ratio" in delta:
+        r.gates["lowmid"] = abs(delta["lowmid_ratio"]) <= lim["max_lowmid"]
+    if out["sub150_ratio"] is not None:
+        r.gates["boom"] = out["sub150_ratio"] <= lim["max_boom"] or delta.get("sub150_ratio", 99.0) <= 1.0
 
 
 def sound_gates(r: QARun) -> None:
@@ -734,6 +750,16 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     )
 
 
+def _tone_facts(t: object) -> dict:
+    if not isinstance(t, dict):
+        return {}
+    return {
+        "lowmid_delta": t["delta"].get("lowmid_ratio"),
+        "sub150": t["master"].get("sub150_ratio"),
+        "max_boom": t["limits"].get("max_boom"),
+    }
+
+
 def _facts(r: QARun) -> dict:
     """The measured numbers the plain-language failure texts (``rushes.gatehelp``) fill in."""
     lo = r.info.get("loudness") or {}
@@ -744,6 +770,7 @@ def _facts(r: QARun) -> dict:
         **{k: v for k, v in lo.items() if not isinstance(v, (dict, list))},
         "min_crest": r.Q.get("min_crest"),
         "delta_db": h.get("delta_db"),
+        **_tone_facts(r.info.get("tone")),
         "audio_offset_ms": off.get("value") if isinstance(off, dict) else None,
         "track_hint": track_hint(read_artifact(ing, "ingest") if ing.exists() else None),
     }

@@ -1,0 +1,138 @@
+"""Optional warmth (audio.warmth*): a chest bell from the voice's own f0, a mud cut only on measured excess, light
+oversampled saturation and parallel compression; and the qa tone gates (lowmid, boom) that keep it tasteful."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+from scipy import signal
+
+from .conftest import has_ffmpeg
+from .test_audio_chain import SR, speechlike
+
+pytestmark = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+
+
+def _voiced(f0: float, dur: float = 3.0, seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(dur * SR)) / SR
+    ph = 2 * np.pi * np.cumsum(f0 * (1 + 0.03 * np.sin(2 * np.pi * 0.5 * t))) / SR
+    x = sum(np.sin(k * ph) / k for k in range(1, 25)) * (np.sin(2 * np.pi * 1.5 * t) > -0.3)
+    return (0.1 * x + 1e-4 * rng.standard_normal(len(t))).astype(np.float32)
+
+
+def _band(x: np.ndarray, lo: float, hi: float) -> float:
+    y = signal.sosfiltfilt(signal.butter(4, [lo, hi], "bandpass", fs=SR, output="sos"), x.astype(np.float64))
+    return float(10 * np.log10((y**2).mean() + 1e-24))
+
+
+@pytest.mark.parametrize("f0", [95.0, 130.0, 210.0])
+def test_voice_f0_is_the_median_pitch(f0):
+    from rushes.audio.chain import voice_f0
+
+    assert voice_f0(_voiced(f0), SR) == pytest.approx(f0, rel=0.05)
+
+
+def test_voice_f0_of_noise_or_silence_is_none():
+    from rushes.audio.chain import voice_f0
+
+    assert voice_f0(np.zeros(SR, np.float32), SR) is None
+    assert voice_f0(np.random.default_rng(1).standard_normal(2 * SR).astype(np.float32) * 0.1, SR) is None
+
+
+def test_warmth_bell_follows_the_voice_and_adds_body():
+    from rushes.audio.chain import warmth
+
+    lo, hi = _voiced(100.0), _voiced(200.0)
+    y, info = warmth(lo, SR, shelf_db=2.5)
+    _, info_hi = warmth(hi, SR, shelf_db=2.5)
+    assert 120 <= info["bell_hz"] < info_hi["bell_hz"] <= 200
+    body = _band(y, 120, 200) - _band(lo, 120, 200)
+    rest = _band(y, 1000, 3000) - _band(lo, 1000, 3000)
+    assert 1.0 <= body <= 3.0 and abs(rest) < 0.3
+
+
+def test_mud_cut_only_on_measured_excess():
+    from rushes.audio.chain import warmth
+    from rushes.audio.dsp import peaking_sos
+
+    x = _voiced(120.0)
+    muddy = signal.sosfilt(peaking_sos(300, 1.0, 8.0, SR), x).astype(np.float32)
+    _, clean = warmth(x, SR, shelf_db=0.0, mud_cut=True, ref=x)
+    y, info = warmth(muddy, SR, shelf_db=0.0, mud_cut=True, ref=x)
+    assert clean["mud_db"] == 0.0
+    assert info["mud_db"] < -1.0 and _band(y, 250, 400) < _band(muddy, 250, 400) - 1.0
+
+
+def test_saturation_adds_harmonics_without_aliasing():
+    from rushes.audio.chain import saturate
+
+    t = np.arange(SR) / SR
+    x = (0.3 * np.sin(2 * np.pi * 200 * t)).astype(np.float32)
+    y = saturate(x, SR, 0.5)
+    spec = lambda v: 20 * np.log10(np.abs(np.fft.rfft(v * np.hanning(len(v)))) + 1e-12)  # noqa: E731
+    sx, sy = spec(x), spec(y)
+    assert sy[600] - sy[200] > -60 and sy[600] > sx[600] + 20  # a 3rd harmonic appears
+    hf = (0.3 * np.sin(2 * np.pi * 7000 * t)).astype(np.float32)
+    s = spec(saturate(hf, SR, 1.0))
+    # 7 kHz -> 21 kHz (in band) and 35 kHz, which would fold to 13 kHz without oversampling
+    assert s[13000] < s[7000] - 70
+    assert np.isfinite(y).all() and np.abs(y).max() <= np.abs(x).max() * 1.05
+
+
+def test_parallel_compression_lifts_the_quiet_parts():
+    from rushes.audio.chain import parallel_compress
+
+    x, _ = speechlike(6.0, seed=2, level=0.1)
+    y, info = parallel_compress(x, SR, 0.5)
+    assert np.isfinite(y).all() and info["mix"] == 0.5
+    assert 20 * np.log10(np.abs(y).max() / np.sqrt((y.astype(np.float64) ** 2).mean())) < 20 * np.log10(
+        np.abs(x).max() / np.sqrt((x.astype(np.float64) ** 2).mean())
+    )
+
+
+def test_finish_without_warmth_has_no_warmth_step_and_with_it_records_it(tmp_path):
+    from rushes.audio.chain import finish
+
+    x, words = speechlike(6.0, seed=3, room_db=-75.0, level=0.1)
+    src = tmp_path / "v.wav"
+    sf.write(src, x, SR, subtype="FLOAT")
+    off = finish(src, words, {}, tmp_path / "a")
+    assert "warmth" not in off["stages"] and not any("warmth" in s for s in off["steps"])
+    on = finish(src, words, {"warmth": True, "warmth_saturation": 0.3, "warmth_parallel": 0.2}, tmp_path / "b")
+    w = on["stages"]["warmth"]
+    assert w["bell_db"] > 0 and w["saturation"] == 0.3 and w["parallel"]["mix"] == 0.2
+    assert any(s.startswith("warmth") for s in on["steps"])
+    for b in ("voice_bus", "mix"):
+        assert np.isfinite(sf.read(tmp_path / "b" / f"{b}.wav")[0]).all()
+
+
+def _qa(ctx_factory, tmp_path, master: np.ndarray, source: np.ndarray, **Q):  # noqa: ANN001, ANN202
+    from rushes.stages import qa
+
+    ctx = ctx_factory()
+    ctx.w("x").parent.mkdir(parents=True, exist_ok=True)
+    sf.write(ctx.w("voice_edit.wav"), source, SR, subtype="FLOAT")
+    wav = tmp_path / "d.wav"
+    sf.write(wav, np.stack([master, master], 1), SR, subtype="FLOAT")
+    r = qa.QARun(ctx=ctx, Q={"max_harshness": 1.0, "max_lowmid": 3.0, "max_boom": -6.0, **Q}, master=Path("u.mp4"), probe={})
+    qa.harshness_check(r, wav)
+    return r
+
+
+def test_qa_lowmid_and_boom_gates(ctx_factory, tmp_path):
+    from rushes.audio.dsp import peaking_sos
+
+    x = _voiced(120.0, dur=4.0)
+    ok = _qa(ctx_factory, tmp_path, x, x)
+    assert ok.gates["lowmid"] and ok.gates["boom"] and ok.gates["harshness"]
+    t = ok.info["tone"]
+    assert {"source", "master", "delta"} <= set(t) and "lowmid_ratio" in t["master"] and "sub150_ratio" in t["master"]
+    muddy = signal.sosfilt(peaking_sos(250, 0.8, 9.0, SR), x).astype(np.float32)
+    assert _qa(ctx_factory, tmp_path, muddy, x).gates["lowmid"] is False
+    boomy = signal.sosfilt(peaking_sos(90, 0.8, 14.0, SR), x).astype(np.float32)
+    assert _qa(ctx_factory, tmp_path, boomy, x).gates["boom"] is False
+    assert _qa(ctx_factory, tmp_path, boomy, boomy).gates["boom"]  # a boomy source the chain did not make boomier passes

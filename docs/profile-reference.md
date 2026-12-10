@@ -164,6 +164,11 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `deplosive` | boolean |  | voice chain: dip the band under 150 Hz when it bursts 6 dB over its own 95th percentile (p/b pops); vowels, whose fundamental lives in that band too, are not touched. |
 | `expander` | boolean |  | voice chain: downward expander (2:1, at most -8 dB) below 12 dB over the measured room tone; quieter pauses without a gate's chop. |
 | `deesser` | boolean |  | voice chain: split-band de-esser on the take's own sibilance band (found from its most sibilant frames), acting 6 dB under loud speech or where the band dominates the voice (an s), 3:1, at most -8 dB; the rest of the spectrum passes untouched. (audio.deess is the simple chain's.) |
+| `warmth` | boolean |  | voice chain: optional warmth, off by default: a broad bell (warmth_shelf_db) on the chest, centred at 1.25 x the voice's own median pitch (120-200 Hz), a mud cut at 300 Hz only on measured excess, and optional saturation and parallel compression. qa's lowmid and boom gates keep it from turning boxy or boomy. |
+| `warmth_shelf_db` | number | 0..4 | voice chain, with audio.warmth: the chest bell's gain (dB); 1.5-3 is tasteful. |
+| `warmth_mud_cut` | boolean |  | voice chain, with audio.warmth: cut at 300 Hz when the 150-400 Hz share sits more than 1 dB over the source's (at most 4 dB). |
+| `warmth_saturation` | number | 0..1 | voice chain, with audio.warmth: light tube-style saturation (wet share 0-1; 4x oversampled, no aliasing); 0 = off. 0.2-0.4 adds richness. |
+| `warmth_parallel` | number | 0..1 | voice chain, with audio.warmth: parallel (New York) compression, the share of a fast 4:1 copy mixed under the voice (0-1); 0 = off. |
 | `tone_match` | boolean |  | voice chain: when the processed voice comes out brighter than its source (energy above 5 kHz, more than 0.5 dB over), a high shelf takes the excess back (at most 4 dB). Never boosts; the chain has no presence or treble boost unless audio.eq adds one. |
 | `duck_db` | number | 0..40 | voice chain: how far the music bed dips while the voice speaks (dB); between phrases it sits music_duck_db - duck_db under the voice. |
 | `duck_attack` | number | 0.001..2 | voice chain: music ducking attack (s). |
@@ -273,6 +278,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `min_crest` | number | 0.. | Voice chain crest gate: the voice's crest (sample peak and 400 ms window median over speech RMS) must be at least this (dB). Natural speech is 13-16; limiter-flattened speech 8-10. |
 | `max_limiter_share` | number | 0..1 | Voice chain limiter gate: the master limiter may be in gain reduction (> 0.5 dB) at most this share of the time (0.05 = 5 %). |
 | `max_harshness` | number | 0.. | Harshness gate: the delivered voice may be at most this many dB brighter than its source voice (speech energy above 5 kHz relative to the whole band). |
+| `max_lowmid` | number | 0.. | Low-mid gate: the delivered voice's 150-400 Hz share (relative to the whole band) within this many dB of its source's, either way. |
+| `max_boom` | number | ..0 | Boom gate: the delivered voice's share under 150 Hz (dB relative to the whole band) at most this, unless it is no more than 1 dB over its source's. |
 | `max_pause_floor` | number | ..0 | Voice chain pause-floor gate: room tone in the pauses (10th percentile of frames 120 ms from any word) must be at or below this (dBFS, per channel: the stereo mix and the delivered master carry the voice centred, 3 dB under its mono level). |
 | `matte_stability` | number | 0..1 | matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses 0.5 per frame on static-camera frames (0.010 = 1 %). |
 | `matte_min_area` | number | 0..1 | matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face. |

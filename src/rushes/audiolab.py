@@ -6,6 +6,8 @@ crest, crest_med       transient peak vs speech RMS; crest_med = median over 400
 crest999               like crest, with the 99.9th percentile of |x| in speech frames as the peak (robust to one stray peak)
 hf_ratio               speech-frame energy above 5 kHz relative to the whole band (dB): brightness / harshness; the qa
                        ``harshness`` gate compares the master's with the source voice's
+lowmid_ratio           speech energy at 150-400 Hz relative to the whole band (dB): warmth / mud (qa ``lowmid``)
+sub150_ratio           speech energy under 150 Hz relative to the whole band (dB): boom (qa ``boom``)
 bands                  speech-frame energy per band relative to the 400-1k band (dB): boom < 120 Hz ... air 9-16 kHz
 floor, floor_pause     noise floor (quietest 10 % of 50 ms frames); floor_pause = room tone away from any word
 clipped                samples at full scale
@@ -85,9 +87,13 @@ def band_balance(sp: np.ndarray, sr: int) -> dict[str, float]:
 HF_CUT = 5000.0  # Hz: the high band of ``hf_ratio`` (sibilance and air)
 
 
-def hf_ratio(sp: np.ndarray, sr: int, cut: float = HF_CUT) -> float | None:
-    """Energy above ``cut`` Hz relative to the whole band (dB) of ``sp`` (speech frames, joined); None when too short or
-    silent. A voice made brighter by processing reads higher than its source."""
+LOWMID = (150.0, 400.0)  # Hz: chest and mud: where warmth adds and boxiness lives
+BOOM_CUT = 150.0  # Hz: energy under this is boom (with the fundamental of a low voice)
+
+
+def band_ratio(sp: np.ndarray, sr: int, lo: float | None, hi: float | None) -> float | None:
+    """Energy of ``sp`` (speech frames, joined) between ``lo`` and ``hi`` Hz (None: open) relative to the whole band, dB;
+    None when too short or silent."""
     from scipy import signal  # noqa: PLC0415
 
     if sp.size < 4096:
@@ -96,17 +102,42 @@ def hf_ratio(sp: np.ndarray, sr: int, cut: float = HF_CUT) -> float | None:
     tot = float(p.sum())
     if not np.isfinite(tot) or tot <= 0:
         return None
-    return round(float(10 * np.log10(float(p[f >= cut].sum()) / tot + 1e-20)), 2)
+    sel = (f >= (lo or 0.0)) & (f < (hi or np.inf))
+    return round(float(10 * np.log10(float(p[sel].sum()) / tot + 1e-20)), 2)
 
 
-def speech_hf_ratio(x: np.ndarray, sr: int) -> float | None:
-    """``hf_ratio`` of the speech frames of ``x`` (mono or ``(n, channels)``), picked as ``measure`` picks them."""
+def hf_ratio(sp: np.ndarray, sr: int, cut: float = HF_CUT) -> float | None:
+    """Energy above ``cut`` Hz relative to the whole band (dB) of ``sp`` (speech frames, joined); None when too short or
+    silent. A voice made brighter by processing reads higher than its source."""
+    return band_ratio(sp, sr, cut, None)
+
+
+def _speech(x: np.ndarray, sr: int) -> np.ndarray | None:
     x = x.mean(1) if x.ndim > 1 else x
     fr, _n = frames(np.asarray(x, np.float32), sr)
     if len(fr) == 0:
         return None
     fdb = 20 * np.log10(np.sqrt((fr.astype(np.float64) ** 2).mean(1)) + 1e-12)
-    return hf_ratio(fr[fdb > np.percentile(fdb, 95) - 30].ravel(), sr)
+    return fr[fdb > np.percentile(fdb, 95) - 30].ravel()
+
+
+def tone_ratios(x: np.ndarray, sr: int) -> dict[str, float | None]:
+    """The tone of the speech frames of ``x``: ``hf_ratio`` (> 5 kHz), ``lowmid_ratio`` (150-400 Hz) and
+    ``sub150_ratio`` (< 150 Hz), each relative to the whole band, dB."""
+    sp = _speech(x, sr)
+    if sp is None:
+        return {"hf_ratio": None, "lowmid_ratio": None, "sub150_ratio": None}
+    return {
+        "hf_ratio": hf_ratio(sp, sr),
+        "lowmid_ratio": band_ratio(sp, sr, *LOWMID),
+        "sub150_ratio": band_ratio(sp, sr, None, BOOM_CUT),
+    }
+
+
+def speech_hf_ratio(x: np.ndarray, sr: int) -> float | None:
+    """``hf_ratio`` of the speech frames of ``x`` (mono or ``(n, channels)``), picked as ``measure`` picks them."""
+    sp = _speech(x, sr)
+    return None if sp is None else hf_ratio(sp, sr)
 
 
 def momentary_series(path: str | Path) -> list[float]:
@@ -202,6 +233,8 @@ def measure(path: str | Path, words: list[tuple[float, float]] | None = None) ->
         res["crest_med"] = cm
     res["bands"] = band_balance(sp, sr)
     res["hf_ratio"] = hf_ratio(sp, sr)
+    res["lowmid_ratio"] = band_ratio(sp, sr, *LOWMID)
+    res["sub150_ratio"] = band_ratio(sp, sr, None, BOOM_CUT)
     if words:
         pm = pause_mask(len(frms), n, sr, words) & (frms > 1e-5)
         res["floor_pause"] = round(float(np.percentile(fdb[pm], 10)), 1) if pm.sum() >= 4 else None
