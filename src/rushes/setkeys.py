@@ -61,6 +61,8 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "sound.music",
         "sound.music_mood",
         "sound.music_sections",
+        "sound.music_where",
+        "sound.bookend_max_s",
         "sound.music_under_db",
         "sound.music_gap_db",
         "sound.beat_align",

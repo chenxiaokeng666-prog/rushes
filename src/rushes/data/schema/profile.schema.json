@@ -700,6 +700,20 @@
      "type": "boolean",
      "description": "Let the intro and outro have their own track (they change only when another track clearly fits better); false = one track for the whole video."
     },
+    "music_where": {
+     "type": "string",
+     "description": "Where the music plays: all = the whole video; bookends = under the intro and the outro only (the body gets none; the bed fades out in the first word gap after the intro and back in for the outro; an edit under 60 s gets no music).",
+     "enum": [
+      "all",
+      "bookends"
+     ]
+    },
+    "bookend_max_s": {
+     "type": "number",
+     "description": "With music_where = bookends: the intro and the outro last at most this long (s).",
+     "minimum": 5,
+     "maximum": 60
+    },
     "music_under_db": {
      "type": "number",
      "description": "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range).",

@@ -352,6 +352,18 @@ SPEC: dict[str, dict[str, tuple]] = {
             "false = one track for the whole video.",
             {},
         ),
+        "music_where": (
+            S,
+            "Where the music plays: all = the whole video; bookends = under the intro and the outro only (the body gets "
+            "none; the bed fades out in the first word gap after the intro and back in for the outro; an edit under 60 "
+            "s gets no music).",
+            {"enum": ["all", "bookends"]},
+        ),
+        "bookend_max_s": (
+            F,
+            "With music_where = bookends: the intro and the outro last at most this long (s).",
+            {"minimum": 5, "maximum": 60},
+        ),
         "music_under_db": (
             F,
             "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range).",

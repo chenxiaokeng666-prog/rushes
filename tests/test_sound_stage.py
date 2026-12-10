@@ -310,3 +310,14 @@ def test_review_pack_lists_sound_decisions_with_the_stage_ids(ctx_factory, take)
     sj = read_artifact(ctx.w("sfx.json"), "sfx")["events"]
     assert {e["id"] for e in snd} == {d["id"] for d in aj} | {e["id"] for e in sj}
     assert "Sound" in (ctx.w("draft") / "review.md").read_text()
+
+
+def test_bookends_on_a_short_edit_play_no_music_but_keep_the_ambience(ctx_factory, take):
+    x, words = take
+    ctx = _ctx(ctx_factory, x, words, **{"sound.music_where": "bookends"})
+    load_stages()["audio"].fn(ctx)
+    rep = read_artifact(ctx.w("audio.json"), "audio")
+    assert rep["pass"], rep["gates"]
+    kinds = {d["kind"]: d for d in rep["sound"]["decisions"]}
+    assert kinds["music"]["chosen"] is None and "bookends" in kinds["music"]["reason"]
+    assert kinds["ambience"]["chosen"] in ("roomtone", "pack")

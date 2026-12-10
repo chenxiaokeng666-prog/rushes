@@ -365,3 +365,37 @@ def test_seeded_room_tone_has_no_fixed_cycle():
     assert np.allclose(a[SR : SR + 4800], a[SR + period : SR + period + 4800])
     assert not np.allclose(b[SR : SR + 4800], b[SR + period : SR + period + 4800])
     assert abs(ss.rms_db(a) - ss.rms_db(b)) < 1.0
+
+
+def test_bookends_music_under_intro_and_outro_only(pack):
+    """music_where = bookends: the body gets none, intro and outro at most bookend_max_s, every fade in a word gap
+    (50 ms clear of words), silence under the body; an edit under 60 s gets no music."""
+    dur = 180.0
+    words = _words(dur, gap_every=10, gap=0.8)
+    cat = {a.id: a for a in ss.catalogue(pack, None)}
+    secs = ss.sections(dur, words, chapters=[40.0], split=True, max_end=20.0)
+    assert [s["name"] for s in secs] == ["intro", "body", "outro"]
+    assert secs[0]["t1"] <= 20.0 + 1e-6 and dur - secs[2]["t0"] <= 20.0 + 1e-6
+    picks = ss.choose(list(cat.values()), secs, where="bookends")
+    by = {p["section"]: p for p in picks}
+    assert by["body"]["chosen"] is None and "bookends" in by["body"]["reason"]
+    assert by["intro"]["chosen"] and by["outro"]["chosen"]
+    loaded = {p["chosen"]: sf.read(str(cat[p["chosen"]].path), dtype="float32", always_2d=True)[0] for p in picks if p["chosen"]}
+    voice = _speechy(words, dur)
+    act = speech_activity(voice, SR, words)
+    bed, info = ss.music_bed(
+        picks, loaded, cat, voice, SR, act, words, under_db=20.0, gap_db=10.0, attack=0.05, release=0.5, hold=1.2
+    )
+    gaps = ss.word_gaps(words, dur)
+    for f in info["fades"]:
+        assert any(g0 - 1e-6 <= f["t0"] and f["t1"] <= g1 + 1e-6 for g0, g1 in gaps), f
+    inner = info["fades"][1:-1]  # the fades out of the intro and into the outro
+    assert [f["kind"] for f in inner] == ["out", "in"], info["fades"]
+    for f in inner:
+        assert all(f["t1"] <= a - 0.05 + 1e-6 or f["t0"] >= b + 0.05 - 1e-6 for a, b in words), f
+    assert info["fades"][0]["t1"] <= words[0][0] + 1e-6  # head fade ends at the first word
+    assert info["fades"][-1]["t0"] >= words[-1][1] - 1e-6  # tail fade starts after the last word
+    b0, b1 = round(by["body"]["t0"] * SR) + SR * 3, round(by["body"]["t1"] * SR) - SR * 3
+    assert not np.any(bed[b0:b1])  # silence under the body
+    short = ss.choose(list(cat.values()), ss.sections(45.0, _words(45), split=True, max_end=20.0), where="bookends")
+    assert [p["chosen"] for p in short] == [None]

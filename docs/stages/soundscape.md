@@ -16,6 +16,10 @@ licence on record.
     starts.
   - **Section changes.** A change is an equal-power crossfade inside a word gap of at least 0.5 s (at most 2 s long,
     50 ms clear of the words). The head fade ends at the first word, and the tail fade starts after the last word.
+  - **Bookends.** With `sound.music_where = "bookends"`, only the intro and the outro get music, and the body gets
+    `none` (its decision says why). The intro and the outro last at most `sound.bookend_max_s` (20 s). The bed fades out
+    with an equal-power fade in the word gap that ends the intro, and fades back in the same way in the gap before the
+    outro. Edits under 60 s get no music in this mode, but the ambience stays.
   - **Beat alignment.** With `sound.beat_align`, the incoming track starts on the phase that puts one of its beats on
     the crossfade centre. The beats come from the licence file's `bpm` and `beat0`, or from a small built-in tracker
     (spectral flux onset envelope, autocorrelation tempo, comb phase).
@@ -124,6 +128,8 @@ rushes run <take> --profile talking-head --set 'sound.sfx_mute=["sfx:0123456789"
 | `sound.music` | `"none"` | `auto`, `none` or a track id. |
 | `sound.music_mood` | `"auto"` | auto (upbeat intro, calm body, warm outro), calm, warm, upbeat, focus. |
 | `sound.music_sections` | `true` | Allow the intro and outro their own track. |
+| `sound.music_where` | `"all"` | `all` = music under the whole video; `bookends` = under the intro and outro only. |
+| `sound.bookend_max_s` | `20.0` | With bookends, the longest the intro and the outro may be (s). |
 | `sound.music_under_db` | `20.0` | Music under the voice while it speaks (dB). |
 | `sound.music_gap_db` | `10.0` | Music under the voice's loudness between phrases (dB). |
 | `sound.beat_align` | `false` | Section changes on a beat of the incoming track. |

@@ -213,18 +213,22 @@ def crossfade_in(gap: tuple[float, float]) -> tuple[float, float]:
     return (round(c - ln / 2, 4), round(c + ln / 2, 4))
 
 
-def sections(runtime: float, words: Words, chapters: list[float] | None = None, split: bool = True) -> list[dict]:
+def sections(
+    runtime: float, words: Words, chapters: list[float] | None = None, split: bool = True, max_end: float | None = None
+) -> list[dict]:
     """intro / body / outro in output time, split at word gaps (``fade``: the crossfade into the section). One body
     section under 60 s, without words or with ``split`` off. The intro ends at the first chapter inside 5-30 s (else
-    near 12 s), the outro starts near the last 15 s; a boundary without a word gap of MIN_GAP nearby is dropped."""
+    near 12 s), the outro starts near the last 15 s; a boundary without a word gap of MIN_GAP nearby is dropped.
+    ``max_end``: the intro and the outro last at most this long (bookends)."""
     if not split or runtime < 60 or not words:
         return [{"name": "body", "t0": 0.0, "t1": round(runtime, 4)}]
     gaps = word_gaps(words, runtime)
     ch = [c for c in sorted(chapters or []) if 5.0 <= c <= 30.0]
     t_in = ch[0] if ch else 12.0
-    g_in = _gap_near(gaps, t_in, 4.0, 35.0)
-    t_out = runtime - 15.0
-    lo_out = max(runtime - 30.0, (g_in[1] if g_in else 0.0) + 20.0)
+    cap = float(max_end) if max_end else 35.0
+    g_in = _gap_near(gaps, min(t_in, cap), 4.0, min(35.0, cap))
+    t_out = max(runtime - 15.0, runtime - cap)
+    lo_out = max(runtime - 30.0, runtime - cap, (g_in[1] if g_in else 0.0) + 20.0)
     g_out = _gap_near(gaps, t_out, lo_out, runtime - 6.0)
     out: list[dict] = []
     t = 0.0
@@ -260,10 +264,14 @@ def score(a: Asset, mood: str | None, tempo: tuple[float, float]) -> float:
     return round(s, 3)
 
 
-def choose(tracks: list[Asset], secs: list[dict], mood: str = "auto", forced: str | None = None) -> list[dict]:
+def choose(
+    tracks: list[Asset], secs: list[dict], mood: str = "auto", forced: str | None = None, where: str = "all"
+) -> list[dict]:
     """One decision per section: candidates (every licensed music track and "none") with scores, the choice, why.
     The body is chosen first; the intro and outro get a continuity bonus toward the body's track. ``forced``: a track
-    id for every section (``sound.music``), used even when unlicensed (the qa gate then refuses the master)."""
+    id for every section (``sound.music``), used even when unlicensed (the qa gate then refuses the master).
+    ``where = "bookends"``: the body gets none (music under the intro and outro only; an edit with no intro or outro
+    gets none at all)."""
     music = [a for a in tracks if a.kind == "music"]
     by_id = {a.id: a for a in music}
     order = sorted(range(len(secs)), key=lambda i: secs[i]["name"] != "body")
@@ -283,7 +291,13 @@ def choose(tracks: list[Asset], secs: list[dict], mood: str = "auto", forced: st
             cands.append({"id": a.id, "score": round(sc, 3), "mood": a.mood, "bpm": a.bpm})
         cands.sort(key=lambda c: (-c["score"], c["id"]))
         cands.append({"id": "none", "score": NONE_SCORE, "mood": None, "bpm": None})
-        if forced:
+        if where == "bookends" and s["name"] == "body":
+            chosen = None
+            why = "sound.music_where = bookends: no music under the body" + (
+                "" if len(secs) > 1 else " (no intro or outro: under 60 s or no word gap to end them in)"
+            )
+            conf = 1.0
+        elif forced:
             chosen = forced if forced in by_id else None
             why = f"sound.music = {forced!r}" if chosen else f"sound.music = {forced!r} is not in the library or the pack"
             conf = 1.0
@@ -445,6 +459,10 @@ def music_bed(
         a = fin[0] if fin else 0.0
         b = nxt[1] if nxt else runtime
         rec = {"track": r["chosen"], "t0": round(a, 4), "t1": round(b, 4)}
+        if fin and i > 0:  # the change into this run: a crossfade, or a fade in / out against no music
+            prev = runs[i - 1]["chosen"]
+            kind = "crossfade" if prev and r["chosen"] else ("in" if r["chosen"] else "out")
+            info["fades"].append({"kind": kind, "t0": fin[0], "t1": fin[1]})
         if r["chosen"] is None:
             info["runs"].append(rec)
             continue
@@ -471,8 +489,6 @@ def music_bed(
         bed[s0:s1] += (lane * g[:, None]).astype(np.float32)
         rec["gain_db"] = round(gains[r["chosen"]], 2)
         info["runs"].append(rec)
-        if fin:
-            info["fades"].append({"kind": "crossfade", "t0": fin[0], "t1": fin[1]})
     gaps = word_gaps(words, runtime)
     head = (0.0, min(XFADE_MAX, gaps[0][1] if words else 1.5))
     if words and head[1] < 0.2:

@@ -100,8 +100,11 @@ def plan_beds(ctx: Ctx, A: dict, words: list[tuple[float, float]], edl: dict) ->
     chapters = [float(c["t"]) for c in edl.get("chapters") or []]
     picks: list[dict] = []
     if music != "none":
-        secs = ss.sections(runtime, words, chapters, split=bool(S.get("music_sections", True)))
-        picks = ss.choose(cat, secs, str(S.get("music_mood", "auto")), None if music == "auto" else music)
+        where = str(S.get("music_where", "all"))
+        book = where == "bookends"
+        split = book or bool(S.get("music_sections", True))
+        secs = ss.sections(runtime, words, chapters, split=split, max_end=float(S.get("bookend_max_s", 20.0)) if book else None)
+        picks = ss.choose(cat, secs, str(S.get("music_mood", "auto")), None if music == "auto" else music, where=where)
         for p in picks:
             p["id"] = did("music", p["key"])
             cands = [c["id"] for c in p["candidates"]]
