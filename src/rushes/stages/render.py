@@ -163,7 +163,9 @@ def window_path(
     parts: list[tuple[Path, int]] = []
     for i, w in enumerate(windows):
         dst = rd / f"window_{i:04d}.mkv"
-        compose_window(w, sources, ass, enc, dst)
+        before = sum(n for _, n in parts)
+        with ctx.events.piece(piece=i, pieces=len(windows), before=before, frames=w.frames, total=edit_frames, span=(0.0, 0.8)):
+            compose_window(w, sources, ass, enc, dst)  # its ffmpeg reports frames while it runs (render.ff)
         parts.append((dst, w.frames))
         ctx.events.frame(dst, t=w.frames / 2 / fps, piece=i, t_out=w.out0 + w.frames / 2 / fps)  # live, throttled
         done = sum(n for _, n in parts)  # windows are most of the work; the delivery encode is the last fifth
@@ -192,16 +194,17 @@ def window_path(
     for choice in choices or _delivery_choices(ctx):
         log(f"render: delivery encode with {choice.encoder} ({choice.accel})")
         try:
-            encode_delivery(
-                listing,
-                audio,
-                choice,
-                dst,
-                fps=fps,
-                frames=frames,
-                audio_bitrate=audio_bitrate or ctx.p("render.audio_bitrate", "384k"),
-                colour=colour,
-            )
+            with ctx.events.piece(piece=None, pieces=None, before=0, frames=frames, total=frames, span=(0.8, 1.0)):
+                encode_delivery(
+                    listing,
+                    audio,
+                    choice,
+                    dst,
+                    fps=fps,
+                    frames=frames,
+                    audio_bitrate=audio_bitrate or ctx.p("render.audio_bitrate", "384k"),
+                    colour=colour,
+                )
             used = {"accel": choice.accel, "encoder": choice.encoder}
             break
         except StageFailed as e:
@@ -241,7 +244,8 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         colour,
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)
-    used = fastpath.encode(ctx, graph, inputs, ctx.w("mix.wav"), fps, frames, ctx.o("master.mp4"), colour)
+    with ctx.events.piece(piece=None, pieces=None, before=0, frames=frames, total=frames):  # one long encode
+        used = fastpath.encode(ctx, graph, inputs, ctx.w("mix.wav"), fps, frames, ctx.o("master.mp4"), colour)
     ctx.events.progress(fraction=1.0, frames=frames, message="single-pass encode")
     return {"encoder": used, "path": "fast", "frames": frames, "bumper_frames": 0, "intro_frames": 0}
 
