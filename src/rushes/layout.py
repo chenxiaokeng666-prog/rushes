@@ -402,7 +402,7 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
     the target), else the plan whose share is nearest the target: a dynamic programme over (unit boundary, face time
     so far), so no legal in-band plan is missed. Face time is counted in buckets of ``g`` frames: one frame (exact)
     when the video has at most ``BUCKETS`` frames; above that each beat rounds to its bucket, so a plan within
-    ``beats x g / 2`` frames of a band edge may be missed (every pick is checked on its exact frames). None when no
+    ``beats x g`` frames of a band edge may be missed (every pick is checked on its exact frames). None when no
     plan holds the pins."""
     n = len(units)
     g = max(1, math.ceil(total / BUCKETS))
@@ -475,7 +475,8 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
     shares = np.arange(K) * g / total
     inband = np.abs(shares - c["share"]) <= c["share_band"] + 1e-9
     score = end + MU * o_end - PULL * np.abs(shares - c["share"]) * total / fps
-    off = np.maximum(0, np.round((np.abs(shares - c["share"]) - c["share_band"]) * total / g))  # buckets off the band
+    dist = (np.abs(shares - c["share"]) - c["share_band"]) * total / g  # buckets off the band
+    off = np.where(inband, 0, 1 + np.floor(np.maximum(0.0, dist)))
     # lexicographic: the least screen over max_screen_s (in frames), then the nearest the band (inside it: 0), then
     # the objective less the pull to the target, then the smaller face total
     ks = np.flatnonzero(live)

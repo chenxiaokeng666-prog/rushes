@@ -309,7 +309,8 @@ def test_long_takes_in_band_with_coarse_buckets(durs, share, buckets):
     total = round(runtime * FPS)
     assert total > buckets
     g = -(-total // buckets)
-    err = len(durs) * g / 2 / total  # each beat's frames round to a bucket of g frames
+    # each beat rounds to a bucket of g frames, so two plans sharing a bucket differ by up to beats x g frames
+    err = len(durs) * g / total
     band = [s for s in legal_shares(res.units, FPS, c, total) if abs(s - share) <= c["share_band"] - err]
     if band:
         assert abs(res.share - share) <= c["share_band"] + 1e-9, (res.share, sorted(band))
