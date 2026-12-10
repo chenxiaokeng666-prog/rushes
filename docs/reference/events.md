@@ -45,8 +45,8 @@ run_start
 run_end  (ok, failed)
 ```
 
-Every `start` has exactly one terminal event, `done` or `error`, before the next stage starts. `progress`, `preview`
-and `gate` appear only between a stage's `start` and its terminal event. `seq` counts from 0 with no gaps, and every
+Every `start` has exactly one terminal event, `done` or `error`, before the next stage starts. `progress`, `preview`,
+`gate`, `frame` and `device` appear only between a stage's `start` and its terminal event. `seq` counts from 0 with no gaps, and every
 event of a run carries the same `run` id. A stage that fails ends with `error`, and the run stops there: `run_end` has
 `ok: false` and `failed` names the stage. An interruption (Ctrl-C) or an unexpected exception still gives the open
 stage its `error` event (`interrupted` or `internal`) and the run its `run_end`. `rushes.events.check_sequence(events)`
@@ -63,6 +63,8 @@ Every event has `schema`, `type`, `seq`, `t` (Unix seconds), `run` and `stage` (
 | `progress` | each when known: `fraction` (0-1), `piece` of `pieces` (0-based: the piece just finished), `frames` (done so far), `fps`, `eta_s`, `message` |
 | `preview` | `path` (relative to the run folder), `kind` (`image` / `video`), `piece` |
 | `gate` | `gate` (the name in `out/qa.json`, or `render.frame_count` / `render.av_duration`), `ok`, `warn_only` |
+| `frame` | a live frame: `path` (`work/live/<stage>.jpg`, run-relative), `kind` (`frame`, `matte`: the source with the mask laid over it, `overlay`), and when known `t_out` (output seconds) and `piece` |
+| `device` | where the stage's engine runs: `backend` (`cpu`, `gpu:<backend>` such as `gpu:vulkan`, or `remote:<machine>`, the worker's own label, never a host name) and `engine` (`<family>/<name>`); once per engine and backend in a stage, so a fallback shows as a second `device` |
 | `considering` | agent mind: `message` (what is being decided), `candidates`, `criteria`, `scores` (one per candidate) |
 | `decided` | agent mind: `message`, `reason`, `chosen` (null: nothing placed), `rejected`, `confidence` (0-1), `decision_id` (the R2 id, e.g. `move:0123456789`) |
 | `done` | `secs`, `cache`: `hit` (cached result reused), `miss` (the stage ran), `skip` (`stages.skip`); `note` |
@@ -76,8 +78,8 @@ New optional fields may be added within version 1. A change to an existing field
 
 | Stage | Progress | Previews | Gates |
 |---|---|---|---|
-| matte, skin, bokeh | every piece (skipped pieces too), with frames | - | - |
-| render | every window (the first 80 %), then the delivery encode; the single-pass fast path reports when its encode ends | `out/master.mp4` | its own failures (`render.frame_count`, `render.av_duration`) |
+| matte, skin, bokeh | every piece (skipped pieces too), with frames; a live `frame` (matte: `kind: matte`) | - | - |
+| render | every window (the first 80 %, with a live `frame`), then the delivery encode; the single-pass fast path reports when its encode ends | `out/master.mp4` | its own failures (`render.frame_count`, `render.av_duration`) |
 | moves | one per move decision (also a `considering` + `decided` pair each, with the `move:` id) | - | - |
 | qa | - | `out/contact.jpg` | every gate, `warn_only` flagged |
 | thumbnails | - | each `out/thumbnail_<n>.jpg` | - |
@@ -86,6 +88,15 @@ New optional fields may be added within version 1. A change to an existing field
 Without a `fraction`, `piece` of `pieces` gives one. `fps` comes from `frames` and the stage's elapsed time, and `eta_s`
 from `fraction` and the elapsed time. Durations, fps, ETA and the throttle use a monotonic clock; only `t` is wall
 time. Progress is throttled to one event every 0.2 s per stage. The last piece and `fraction: 1` always get through.
+
+## Live frames and devices
+
+Long stages keep `work/live/<stage>.jpg` up to date: a JPEG about 480 px wide (quality 70), replaced atomically (a
+temporary file, then a rename), at most once every 1.5 s per stage, each announced by a `frame` event. The file name
+stays the same, so a viewer adds the event's `seq` as a cache-buster. `rushes serve` serves it at
+`/media/<take>/<profile>/live/<stage>.jpg`. Making a frame never fails a run: a frame that cannot be read is logged
+and skipped. Engines report where they run with `device` when they run (`BoundEngine.note_engine`); stages without an
+engine send none.
 
 ## Reading the stream
 

@@ -582,6 +582,7 @@ def bokeh(ctx: Ctx) -> None:
                 f"{rec['halo']} (source {rec['halo_source']}), flicker {rec['plate_flicker']} (source "
                 f"{rec['source_flicker']}), subject changed {rec['subject_changed']}"
             )
+            ctx.events.frame(dst, t=p.frames / 2 / out_fps, piece=k, t_out=p.out0 + p.frames / 2 / out_fps)  # live, throttled
             ctx.events.progress(piece=k, pieces=len(placed), frames=sum(q.frames for q, _, _ in placed[: k + 1]))
     finally:
         release_models()

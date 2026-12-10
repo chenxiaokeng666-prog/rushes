@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.event/1",
   "title": "Run event (rushes run --events, work/events.ndjson)",
-  "description": "One line of the progress event stream. A run is run_start, then per stage: start, any number of progress / preview / gate, exactly one terminal event (done or error), and finally run_end. seq increases by one per event within a run.",
+  "description": "One line of the progress event stream. A run is run_start, then per stage: start, any number of progress / preview / gate / frame / device, exactly one terminal event (done or error), and finally run_end. seq increases by one per event within a run.",
   "type": "object",
   "required": [
     "schema",
@@ -26,6 +26,8 @@
         "decided",
         "done",
         "error",
+        "frame",
+        "device",
         "run_end"
       ]
     },
@@ -93,7 +95,7 @@
     "piece": {
       "type": "integer",
       "minimum": 0,
-      "description": "progress / preview: EDL piece index (or the stage's own unit: a render window, a thumbnail)."
+      "description": "progress / preview / frame: EDL piece index (or the stage's own unit: a render window, a thumbnail)."
     },
     "pieces": {
       "type": "integer",
@@ -122,11 +124,11 @@
     "path": {
       "type": "string",
       "minLength": 1,
-      "description": "preview: the file, relative to the run folder when inside it."
+      "description": "preview / frame: the file, relative to the run folder when inside it (frame: work/live/<stage>.jpg)."
     },
     "kind": {
       "type": "string",
-      "description": "preview: image or video; error: the error kind (as in the envelope); run_end: why the run could not start (locked)."
+      "description": "preview: image or video; frame: frame, matte or overlay; error: the error kind (as in the envelope); run_end: why the run could not start (locked)."
     },
     "gate": {
       "type": "string",
@@ -206,6 +208,21 @@
         "null"
       ],
       "description": "decided: the R2 decision id (rushes.decision-id/1, e.g. move:0123456789), reversible; null when nothing was placed."
+    },
+    "t_out": {
+      "type": "number",
+      "minimum": 0,
+      "description": "frame: the output time (seconds) the live frame shows, when known."
+    },
+    "backend": {
+      "type": "string",
+      "minLength": 1,
+      "description": "device: where the stage's engine runs: cpu, gpu:<backend> (cuda, rocm, vulkan ...) or remote:<machine>."
+    },
+    "engine": {
+      "type": "string",
+      "minLength": 1,
+      "description": "device: the engine id (<family>/<name>)."
     }
   },
   "additionalProperties": false,
@@ -397,6 +414,62 @@
               "stage_failed",
               "usage"
             ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "frame"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "path",
+          "kind"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "frame",
+              "matte",
+              "overlay"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "device"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "stage",
+          "backend"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
           }
         }
       }
