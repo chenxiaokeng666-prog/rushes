@@ -1073,7 +1073,7 @@
    "properties": {
     "enabled": {
      "type": "boolean",
-     "description": "Experimental, off by default: show user-supplied local HTML or screenshot files as tilted source cards over a blurred, dim A-roll plate. Local HTML needs the optional cards extra and its Chromium browser; the rc3 fallback never fetches source material from the network."
+     "description": "Experimental, off by default: show named local HTML, screenshot, or network page captures as tilted source cards over a blurred, dim A-roll plate. Browser capture needs the optional cards extra and Chromium; network capture is Linux-only."
     },
     "tilt_deg": {
      "type": "number",
@@ -1100,7 +1100,7 @@
     },
     "sources": {
      "type": "array",
-     "description": "Named sources: each entry has an HTTP(S) URL used only as its identity/caption, the phrase that triggers its card, and either a local html or screenshot path. An entry without local material is skipped; no network capture is attempted.",
+     "description": "Named sources: each entry has an HTTP(S) URL and the phrase that triggers its card. An optional local html or screenshot path supplies offline material; without one, the URL is captured from the network on Linux.",
      "items": {
       "type": "object",
       "additionalProperties": false,

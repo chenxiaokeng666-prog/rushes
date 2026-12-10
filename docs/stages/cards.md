@@ -1,27 +1,23 @@
 # Source cards (`cards`)
 
-The experimental, off-by-default `cards` stage floats user-supplied source material over the edit for the sentence
-that names it. The source is tilted 3--6 degrees with a soft shadow; the lower picture layers become a blurred, dim
-plate; a marker sweeps in time with the spoken source phrase; and a monospace caption credits its publisher, path and
-date.
+The experimental, off-by-default `cards` stage floats a named source over the edit for the sentence that cites it.
+The capture is tilted 3--6 degrees over a blurred, dim A-roll plate, with a word-timed marker and a publisher/path/date caption.
+Each card is a stable, vetoable `card:` decision.
 
-The rc3 fallback performs no network capture. It accepts only a local HTML file or a screenshot image supplied by the
-user. A source without either file is skipped with a warning notice. Network capture is planned to return in a later
-release.
-
-Local HTML rendering needs the optional browser support:
+Install browser support for local HTML and network captures:
 
 ```bash
 pip install 'rushes[cards]' && playwright install chromium
 ```
 
-Screenshots do not need Playwright. When an HTML source is selected but browser support is unavailable, the stage
-emits a warning notice containing that exact installation fix and skips only the HTML cards.
+Supplied screenshots do not need Playwright. Missing browser support emits a warning with that exact installation fix;
+it does not silently omit browser-backed cards.
 
-## Choose sources
+## Choose local or network material
 
-Every source keeps an HTTP(S) URL as its stable name and caption; rc3 never opens that URL. Give it a transcript
-`phrase` (or `trigger`) and exactly one local material path:
+Every explicit source has a transcript `phrase` (or `trigger`) and an HTTP(S) URL used as its stable identity and caption.
+Add one local `html` or `screenshot` path to use offline material. If neither is present, Rushes captures the URL from
+the network. Directly spoken HTTP(S) URLs are network sources.
 
 ```toml
 [cards]
@@ -33,34 +29,52 @@ accent = "#e7c85b"
 sources = [
   { phrase = "the field note", url = "https://example.com/notes/field", html = "sources/field.html" },
   { trigger = "on the repository", url = "https://example.com/repo", screenshot = "sources/repo.png" },
+  { phrase = "the release notes", url = "https://example.com/releases" },
 ]
 ```
 
 Profile paths are relative to the profile file; paths in `edits.json` are relative to the take folder. The same source
-objects may be put in `edits.json` under `cards`. Source paths are deliberately not GUI safe-set keys. A legacy
-`{phrase, url}` mapping and a directly spoken URL are still detected, but without supplied local material they produce
-a clear skip notice and no network attempt.
+objects may be placed under `cards` in `edits.json`. Local material paths are not GUI safe-set keys.
 
-Each match is bounded by its sentence and clamped to `min_s`--`max_s`. A source card is an opaque picture interval for
-camera-move planning: A-roll remains underneath only as the blurred plate. The registered card box makes captions and
-later graphics avoid it. The take's own screen recording is never turned into a card.
+Each match is sentence-bounded and clamped to `min_s`--`max_s`. The take's own screen recording is never turned into a
+source card. The registered card box makes captions, later graphics, and camera moves avoid it.
 
-## Offline rendering
+## Local capture
 
-HTML opens as `file://` in a fresh Chromium context with JavaScript and service workers disabled. Chromium routing
-allows the main file and subresources only when their resolved paths stay inside that HTML file's directory. All other
-requests, including every network scheme and local paths outside that directory, are blocked. The capture is rendered
-at a 1920x1080 viewport and device scale 2. The browser finds the trigger phrase in visible page text and uses its word
-rectangles for the timed marker; if the phrase is absent, that card is skipped.
+A local HTML card opens from `file://` in a fresh Chromium context with JavaScript and service workers disabled.
+Rushes parses the page without walking its directory and permits only the HTML file and the bounded set of referenced
+stylesheets, images, SVGs, and fonts whose resolved paths remain inside that file's folder. Host/UNC file URLs,
+dotfiles, unreferenced files, paths outside the folder, network URLs, and unsupported extensions are refused.
+Resource-hint links are removed before loading.
 
-A supplied screenshot is copied and validated locally. Because it has no DOM text positions, its word-timed marker
-sweeps along a narrow strip near the image's lower edge. Both input forms retain the same tilted card, source caption,
-blurred plate, duration and placement behavior.
+The browser has QUIC, WebRTC, DNS prefetch, preconnect, speculative loading, and direct network resolution disabled.
+It is pointed at a closed loopback proxy. On Linux Rushes also tries a user and network namespace; if namespaces are
+unavailable, local capture continues behind the closed proxy and records that fallback warning in the card reason.
+On non-Linux systems local capture uses the same closed-proxy containment and records the warning. Local HTML remains
+available off Linux.
+
+A supplied screenshot is validated and copied locally. Because it has no DOM text positions, its marker sweeps along
+a deterministic strip near the lower edge. Screenshots never launch Chromium.
+
+## Network capture and containment
+
+Network capture is experimental, Linux-only, and disabled unless `cards.enabled = true`. A cache miss on another
+platform is skipped with `network capture needs Linux in this release`; local HTML and screenshot cards still work.
+
+Chromium runs without a usable network path inside a user and network namespace, behind a closed proxy, under a
+subreaper supervisor that kills and reaps the worker's descendants. Chromium never fetches a page itself. Each HTTP
+request is handed to the Python h11 transport, which resolves DNS in a killable child, accepts only effectively global
+unicast addresses and ports 80/443, pins the socket to the validated address, revalidates every redirect hop, and sends
+only identity encoding. Request credentials and response cookies/authentication headers are stripped; resource hints
+are removed before fulfillment.
+
+Each response, including raw framing and headers, is limited to 5 MB; all responses for one card share a 15 MB budget.
+Resolution, fetching, navigation, bounded DOM inspection, and the screenshot share a 30-second wall-clock deadline.
+A successful capture is cached by query- and fragment-free URL plus date. A page whose cited phrase cannot be located
+is skipped instead of drawing a misleading highlight.
 
 ## Review and outputs
 
-Every placed card is a stable, vetoable `card:` decision in the review pack. Rejecting it writes a `{url, t, hide}`
-entry to `edits.json`; re-running removes that one card while leaving its source mapping intact.
-
-The stage writes `work/cards.json`, copied or rendered captures and alpha clips under `work/cards/`, plus entries in
-`work/overlays.json`. The edits/feedback/review-pack flow is unchanged.
+Rejecting a card writes a `{url, t, hide}` veto while preserving its source mapping. The stage writes `work/cards.json`,
+local captures and alpha clips under `work/cards/`, daily network captures in the user cache, and registrations in
+`work/overlays.json`. The edits, feedback, and review-pack flow is the same for local and network cards.

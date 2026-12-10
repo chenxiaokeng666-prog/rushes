@@ -668,9 +668,9 @@ SPEC: dict[str, dict[str, tuple]] = {
     "cards": {
         "enabled": (
             B,
-            "Experimental, off by default: show user-supplied local HTML or screenshot files as tilted source cards "
-            "over a blurred, dim A-roll plate. Local HTML needs the optional cards extra and its Chromium browser; "
-            "the rc3 fallback never fetches source material from the network.",
+            "Experimental, off by default: show named local HTML, screenshot, or network page captures as tilted "
+            "source cards over a blurred, dim A-roll plate. Browser capture needs the optional cards extra and "
+            "Chromium; network capture is Linux-only.",
             {},
         ),
         "tilt_deg": (F, "Clockwise source-card tilt in degrees.", {"minimum": 3, "maximum": 6}),
@@ -683,9 +683,9 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "sources": (
             L,
-            "Named sources: each entry has an HTTP(S) URL used only as its identity/caption, the phrase that triggers "
-            "its card, and either a local html or screenshot path. An entry without local material is skipped; no "
-            "network capture is attempted.",
+            "Named sources: each entry has an HTTP(S) URL and the phrase that triggers its card. An optional local "
+            "html or screenshot path supplies offline material; without one, the URL is captured from the network "
+            "on Linux.",
             {
                 "items": {
                     "type": D,

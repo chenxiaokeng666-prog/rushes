@@ -252,12 +252,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `enabled` | boolean |  | Experimental, off by default: show user-supplied local HTML or screenshot files as tilted source cards over a blurred, dim A-roll plate. Local HTML needs the optional cards extra and its Chromium browser; the rc3 fallback never fetches source material from the network. |
+| `enabled` | boolean |  | Experimental, off by default: show named local HTML, screenshot, or network page captures as tilted source cards over a blurred, dim A-roll plate. Browser capture needs the optional cards extra and Chromium; network capture is Linux-only. |
 | `tilt_deg` | number | 3..6 | Clockwise source-card tilt in degrees. |
 | `min_s` | number | 3..6 | Minimum source-card duration in seconds. |
 | `max_s` | number | 3..6 | Maximum source-card duration in seconds. |
 | `accent` | string |  | Marker-sweep accent as a six-digit CSS hex colour. |
-| `sources` | array |  | Named sources: each entry has an HTTP(S) URL used only as its identity/caption, the phrase that triggers its card, and either a local html or screenshot path. An entry without local material is skipped; no network capture is attempted. |
+| `sources` | array |  | Named sources: each entry has an HTTP(S) URL and the phrase that triggers its card. An optional local html or screenshot path supplies offline material; without one, the URL is captured from the network on Linux. |
 
 ## [graphics]
 

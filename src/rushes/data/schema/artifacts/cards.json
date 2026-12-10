@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.cards/1",
-  "title": "Offline source cards",
+  "title": "Local and network source cards",
   "type": "object",
   "required": ["schema", "cards", "dropped"],
   "properties": {
