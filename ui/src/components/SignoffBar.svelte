@@ -80,4 +80,7 @@
   textarea { background: var(--c-raised); color: var(--c-text); border: 1px solid var(--c-line); border-radius: var(--r-md); padding: 8px; font: inherit; resize: vertical; }
   .row { display: flex; justify-content: flex-end; gap: 8px; }
   .muted { color: var(--c-muted); }
+  @media (pointer: coarse) {
+    .pill { min-height: 44px; }
+  }
 </style>

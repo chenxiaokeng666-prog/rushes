@@ -2,7 +2,7 @@
 # facecam layout and a highlight scorer are on the roadmap (docs/stages/cut.md).
 description = "Gameplay with commentary (v0.1 stub: silence tightening + captions)"
 extends = "base"
-changelog = ["0.1: stub profile"]
+changelog = ["0.1: stub profile", "0.3: camera moves off (moves.style)"]
 
 [ingest]
 cam = "*cam*"
@@ -25,3 +25,6 @@ category = "20"
 
 [shorts]
 count = 2
+
+[moves]
+style = "off"               # HUD text and an already moving game camera: no camera moves

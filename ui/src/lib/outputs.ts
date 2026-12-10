@@ -67,9 +67,10 @@ export function bytes(n: number | null | undefined): string {
 
 /** Where a file is served: images and videos through preview (serve today), the rest through the file endpoint (ask A4). */
 export function fileUrl(c: Client, take: string, profile: string, path: string, download = false): string {
-  if (previewable(path) && !download) return c.preview(take, profile, path);
+  // preview() refuses an empty, absolute or dot segment: such a name gets no link
+  if (previewable(path) && !download) return c.preview(take, profile, path) ?? 'about:blank';
   const name = path.replace(/^out\//, '');
-  return previewable(path) ? c.preview(take, profile, path) : c.media(take, profile, `file/${encodeURIComponent(name)}`, download ? { download: 1 } : {});
+  return previewable(path) ? (c.preview(take, profile, path) ?? 'about:blank') : c.media(take, profile, `file/${encodeURIComponent(name)}`, download ? { download: 1 } : {});
 }
 /** A link to share or paste: the same URL without the session token (the browser's cookie carries it). */
 export function shareLink(url: string): string {
@@ -108,6 +109,7 @@ export async function loadOutputs(c: Client, take: string, profile: string, f: F
   }
   const probe = async (path: string): Promise<OutputFile | null> => {
     const url = path === 'out/master.mp4' ? c.media(take, profile, 'master') : c.preview(take, profile, path);
+    if (!url) return null;
     try {
       const r = await f(url, { headers: { Range: 'bytes=0-0' } });
       if (!r.ok) return null;

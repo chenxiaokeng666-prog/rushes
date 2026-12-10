@@ -41,7 +41,19 @@ WS_PER_TAKE = 8  # event sockets per take and profile
 WS_TOTAL = 32  # event sockets in all
 WS_MAX_LINE = 1 << 20  # a partial events line longer than this is dropped (a broken writer must not grow memory)
 # The page URL carries ?t=<token>: never leak it in a Referer; no MIME sniffing; no framing by other sites.
-SECURITY_HEADERS = ((b"referrer-policy", b"no-referrer"), (b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"))
+# The UI's policy (ui/index.html carries the same one as a meta tag; tests/test_serve_csp.py keeps them equal), plus
+# frame-ancestors, which only a header can set. Event sockets are same-origin, so connect-src 'self' covers ws:.
+CSP = (
+    "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; "
+    "form-action 'none'; frame-ancestors 'none'"
+)
+SECURITY_HEADERS = (
+    (b"referrer-policy", b"no-referrer"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"content-security-policy", CSP.encode()),
+)
 
 
 @dataclass
@@ -71,8 +83,11 @@ def _ok(command: str, data: object, status: int = 200) -> Response:
 
 
 class _NotFound(Exception):
-    def __init__(self, what: str, fix: str = "list takes with GET /api/takes"):
-        self.what, self.fix = what, fix
+    """404. ``what`` names the missing thing (``not found: take x``); ``plain`` messages are whole sentences already
+    (a media file's "no master yet") and go out as they are."""
+
+    def __init__(self, what: str, fix: str = "list takes with GET /api/takes", plain: bool = False):
+        self.what, self.fix, self.plain = what, fix, plain
 
 
 # ------------------------------------------------------------------------------------------------ guard middleware
@@ -220,7 +235,7 @@ def build_app(cfg: Config) -> Starlette:
                 try:
                     return await fn(request)
                 except _NotFound as e:
-                    return _err(command, "usage", f"not found: {e.what}", e.fix, 404)
+                    return _err(command, "usage", e.what if e.plain else f"not found: {e.what}", e.fix, 404)
                 except RushesError as e:
                     return _json(envelope(command, False, {}, e))
                 except NotImplementedError as e:
@@ -440,7 +455,7 @@ def build_app(cfg: Config) -> Starlette:
                     doc = await anyio.to_thread.run_sync(media.peaks, run, n, rerun_cmd(take, prof))
                 return _ok("serve data", doc)
             except media.NotThere as e:
-                raise _NotFound(e.message, e.fix) from None
+                raise _NotFound(e.message, e.fix, plain=True) from None
         rel = {"words": "work/words_out.json", "edl": "work/edl.json"}.get(name)
         if rel is None:
             raise _NotFound(f"data {name!r}", "use words, edl or peaks")
@@ -519,7 +534,7 @@ def build_app(cfg: Config) -> Starlette:
             async with heavy:
                 png = await anyio.to_thread.run_sync(media.before_after, root, run, stage, at, view, h, rerun_cmd(take, prof))
         except media.NotThere as e:
-            raise _NotFound(e.message, e.fix) from None
+            raise _NotFound(e.message, e.fix, plain=True) from None
         return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     # -------------------------------------------------------------------------------- events

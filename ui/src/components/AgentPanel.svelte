@@ -165,6 +165,9 @@
   .ask p { display: flex; gap: 6px; align-items: flex-start; font-weight: 500; }
   .ask small { color: var(--c-muted); display: block; margin: 4px 0 8px; }
   .opts { display: flex; flex-wrap: wrap; gap: 6px; }
+  @media (pointer: coarse) {
+    .opts { gap: 8px; }
+  }
   .dh { display: flex; align-items: center; justify-content: space-between; }
   select { background: var(--c-raised); color: var(--c-text); border: 1px solid var(--c-line); border-radius: var(--r-sm); padding: 3px 6px; font: inherit; font-size: var(--fs-sm); }
   .decs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }

@@ -41,6 +41,8 @@
     onmarker?: (id: string) => void;
   } = $props();
 
+  // Touch screens: the thin decision marks are not tap targets (see the style); the list is.
+  const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
   let track = $state<HTMLDivElement | null>(null);
   let dragging = $state<null | { kind: 'head' } | { kind: 'cut'; i: number; edge: 'in' | 'out'; t: number }>(null);
 
@@ -186,6 +188,7 @@
             style="left:{pct(m.t0)};{m.t1 > m.t0 ? `width:${pct(m.t1 - m.t0)}` : ''};--mc:{m.color}"
             title={m.label}
             aria-label={m.label}
+            tabindex={coarse ? -1 : 0}
             onclick={() => onmarker?.(m.id)}
           ></button>
         {/each}
@@ -223,4 +226,11 @@
   .headwrap { position: absolute; top: 8px; bottom: 8px; left: calc(18px + var(--lab)); right: 18px; pointer-events: none; }
   .playhead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--c-text); border-radius: 1px; box-shadow: 0 0 10px rgba(255, 255, 255, 0.35); }
   .playhead span { position: absolute; top: -2px; left: 6px; font-size: 11px; padding: 1px 5px; border-radius: 4px; background: var(--c-text); color: var(--c-bg); white-space: nowrap; }
+  /* Touch: the decision marks are too thin to tap; a tap on the timeline seeks there, and the decision list
+     (44 px rows and buttons) is the way to pick one. Cut handles grow to a 44 px grip. */
+  @media (pointer: coarse) {
+    .mark { pointer-events: none; min-height: 0; min-width: 0; }
+    .handle { min-width: 44px; min-height: 44px; margin-left: -22px; background: transparent; box-shadow: none; }
+    .handle::before { content: ""; position: absolute; left: 16px; right: 16px; top: 0; bottom: 0; border-radius: 4px; background: color-mix(in srgb, var(--c-safety) 75%, white); box-shadow: var(--e-2); }
+  }
 </style>

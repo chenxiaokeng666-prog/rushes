@@ -22,9 +22,9 @@
 
   const FILTERS: { label: string; kinds: DecisionKind[] | null }[] = [
     { label: 'All', kinds: null },
-    { label: 'Cuts', kinds: ['cut', 'removed'] },
+    { label: 'Cuts', kinds: ['cut', 'removed', 'trim'] },
     { label: 'Captions', kinds: ['caption'] },
-    { label: 'Graphics', kinds: ['graphic', 'overlay', 'chapter'] },
+    { label: 'Graphics', kinds: ['graphic', 'overlay', 'chapter', 'move'] },
   ];
   let fi = $state(0);
   $effect(() => {
@@ -74,8 +74,10 @@
             <span class="text">{d.text}</span>
           </button>
           <span class="acts">
+            {#if !d.votable}<span class="ro" title="Shown for context: feedback cannot approve or reject a word trim">info</span>{:else}
             <button class="yn" class:yes={v?.action === 'approve'} aria-pressed={v?.action === 'approve'} aria-label="Approve {d.label}" onclick={() => onvote(d, 'approve')}><Icon name="check" size={14} /></button>
             <button class="yn" class:no={v?.action === 'reject'} aria-pressed={v?.action === 'reject'} aria-label="Reject {d.label}" onclick={() => onvote(d, 'reject')}><Icon name="x" size={14} /></button>
+            {/if}
           </span>
         </li>
       {/each}
@@ -106,7 +108,12 @@
   .stale { color: var(--c-warn); background: color-mix(in srgb, var(--c-warn) 14%, transparent); }
   .old { color: var(--c-accent); background: var(--c-accent-soft); }
   .acts { display: flex; gap: 6px; }
+  @media (pointer: coarse) {
+    .acts { gap: 8px; }
+    .yn { width: 44px; height: 44px; }
+  }
   .yn { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; border: 1px solid var(--c-line); background: var(--c-surface); color: var(--c-muted); cursor: pointer; transition-property: background-color, color, transform; transition-duration: var(--m-fast); }
+  .ro { font-size: var(--fs-xs, 11px); color: var(--c-faint, var(--c-muted)); padding: 0 6px; }
   .yn:active { transform: scale(0.94); }
   .yn.yes { background: color-mix(in srgb, var(--c-ok) 18%, transparent); border-color: transparent; color: var(--c-ok); }
   .yn.no { background: color-mix(in srgb, var(--c-bad) 18%, transparent); border-color: transparent; color: var(--c-bad); }

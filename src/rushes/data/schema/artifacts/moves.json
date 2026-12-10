@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.moves/1",
+  "title": "Camera moves (work/moves.json)",
+  "description": "Moves the render applies to the base picture before the overlays (DESIGN 10.10b): push-in, punch-in (jump-cut cover, PF1) and ken-burns, each an R2 decision (move:<hash>) with a reason. cuts: every jump cut with the reason it is exempt from the framing change (null: covered). Read by render (camera crop + one scale), qa (moves_smooth, moves_softness, moves_jump_cuts) and the review pack.",
+  "type": "object",
+  "required": [
+    "schema",
+    "style",
+    "over_headroom",
+    "max_upscale",
+    "headroom",
+    "fps",
+    "frames",
+    "moves",
+    "cuts",
+    "warnings"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.moves/1"
+    },
+    "style": {
+      "enum": [
+        "subtle",
+        "energetic",
+        "off"
+      ]
+    },
+    "over_headroom": {
+      "enum": [
+        "cap",
+        "warn"
+      ]
+    },
+    "max_upscale": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Effective upscale allowed past the source resolution (the style's preset when the profile says 0)."
+    },
+    "max_per_min": {
+      "type": "number",
+      "minimum": 0
+    },
+    "headroom": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Source pixels per output pixel through the picture fit."
+    },
+    "fps": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "frames": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "moves": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "out0",
+          "out1",
+          "f0",
+          "f1",
+          "scale0",
+          "scale1",
+          "centre",
+          "ease",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^move:[0-9a-f]{10,}(-[0-9]+)?$"
+          },
+          "kind": {
+            "enum": [
+              "push-in",
+              "punch-in",
+              "ken-burns"
+            ]
+          },
+          "piece": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "out0": {
+            "type": "number"
+          },
+          "out1": {
+            "type": "number"
+          },
+          "f0": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "f1": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "scale0": {
+            "type": "number",
+            "minimum": 1
+          },
+          "scale1": {
+            "type": "number",
+            "minimum": 1
+          },
+          "centre": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "description": "Crop centre at the start and the end, source-normalised."
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "items": {
+                "type": "number"
+              }
+            },
+            "description": "Optional explicit keyframes [frame, scale, cx, cy] (linear between them), replacing the eased scale and centre."
+          },
+          "ease": {
+            "enum": [
+              "linear",
+              "ease-in-out",
+              "ease-out",
+              "hold"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "score": {
+            "type": "number"
+          },
+          "upscale": {
+            "type": "number",
+            "description": "Largest effective upscale of this move (scale / headroom)."
+          },
+          "rush": {
+            "type": "string"
+          },
+          "src0": {
+            "type": "number",
+            "description": "Take time of the move's first frame (its decision anchor)."
+          },
+          "key": {
+            "type": "array"
+          },
+          "rev": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "cuts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "f",
+          "out",
+          "exempt"
+        ],
+        "properties": {
+          "f": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "out": {
+            "type": "number"
+          },
+          "exempt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false
+}

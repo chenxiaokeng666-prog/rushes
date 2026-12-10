@@ -7,6 +7,11 @@ test('agent panel shows decisions with reasons from a recorded run (audit view)'
   const agent = page.getByRole('complementary', { name: 'Agent' });
   await expect(agent).toContainText('Keep the second attempt');
   await expect(agent).toContainText('not: First attempt (false start)');
+  // serve's own shapes (events.py): decided with message / chosen / reason / decision_id, and a notice
+  await expect(agent).toContainText('punch-in at 12.40 s');
+  await expect(agent).toContainText('covers the jump cut at 12.40 s');
+  await expect(agent).toContainText('move:5c1e0a9b2d');
+  await expect(page.getByRole('region', { name: 'Notices' })).toContainText('no face track on piece 4');
   await expect(agent.getByRole('button', { name: 'Let the agent decide' })).toBeVisible();
 });
 
@@ -19,7 +24,11 @@ test('run view follows a live run: stages, frame, device, pause and cancel', asy
   await page.goto('#/take/sample-take/talking-head/run');
   await expect(page.getByLabel('Pipeline stages')).toBeVisible();
   await waitIdle(page);
+  // This mock serves capabilities.signoff: hands-on sends `signoff: true` and the server takes it.
+  await page.getByRole('radio', { name: 'Hands-on' }).click();
+  const req = page.waitForRequest((r) => r.method() === 'POST' && /\/api\/takes\/[^/]+\/run/.test(r.url()));
   await page.getByRole('button', { name: 'Run', exact: true }).click();
+  expect((await req).postDataJSON()).toEqual({ profile: 'talking-head', signoff: true });
   await expect(page.getByText('Live', { exact: true })).toBeVisible();
   // The mock replays the recorded run: a picture stage starts and reports its device and frames.
   await expect(page.getByLabel(/^(matte|skin|bokeh|render): running$/)).toBeVisible({ timeout: 30_000 });

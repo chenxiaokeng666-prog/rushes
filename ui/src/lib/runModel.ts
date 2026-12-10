@@ -54,6 +54,8 @@ export interface RunView {
   failed: string | null;
   secs: number | null;
   endError: { kind: string; message: string; fix: string } | null;
+  /** Stages that went on degraded (notice events), newest last; one per stage and message. */
+  notices: { stage: string; kind: string; message: string; fix: string | null; t: number }[];
 }
 
 /** The default layer of each stage, used before its `start` event says so. */
@@ -64,19 +66,24 @@ export const LAYERS: Record<string, string> = {
   thumbnails: 'derived', shorts: 'derived',
 };
 
+/** The layer names the theme has colours for (--c-<layer>); anything else an event says is drawn as picture, so an
+ * event never picks an arbitrary CSS variable. */
+export const LAYER_NAMES = new Set(['source', 'words', 'safety', 'picture', 'gate', 'derived']);
+export const layerOf = (v: unknown): string => (typeof v === 'string' && LAYER_NAMES.has(v) ? v : 'picture');
+
 const LOG_MAX = 200;
-const STAGE_EVENTS = new Set(['start', 'progress', 'device', 'frame', 'preview', 'gate', 'done', 'error']);
+const STAGE_EVENTS = new Set(['start', 'progress', 'device', 'frame', 'preview', 'gate', 'done', 'error', 'notice']);
 
 export function emptyRun(): RunView {
   return {
     run: null, take: null, profile: null, order: [], stages: {}, current: null, doneCount: 0, gates: [], previews: [],
-    log: [], started: null, lastT: null, ended: false, ok: null, failed: null, secs: null, endError: null,
+    log: [], started: null, lastT: null, ended: false, ok: null, failed: null, secs: null, endError: null, notices: [],
   };
 }
 
 function stage(name: string, index: number): StageView {
   return {
-    name, status: 'waiting', layer: LAYERS[name] ?? 'picture', index, fraction: null, piece: null, pieces: null,
+    name, status: 'waiting', layer: layerOf(LAYERS[name]), index, fraction: null, piece: null, pieces: null,
     frames: null, fps: null, eta_s: null, message: null, secs: null, cache: null, backend: null, engine: null,
     started: null, frame: null, previews: [], error: null, lane: null, waits_on: [],
   };
@@ -128,7 +135,7 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
   switch (ev.type) {
     case 'start':
       st.status = 'running';
-      st.layer = ev.layer;
+      st.layer = layerOf(ev.layer);
       st.index = ev.index;
       st.started = ev.t;
       st.fraction = 0;
@@ -177,6 +184,15 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       if (s.current === name) next.current = null;
       next.log = log(s, ev, ev.cache === 'hit' ? 'cached' : ev.cache === 'skip' ? 'skipped' : `done in ${fmtSecs(ev.secs)}`);
       break;
+    case 'notice': {
+      if (typeof ev.message !== 'string') break;
+      const kind = ev.kind === 'warning' ? 'warning' : 'notice';
+      const fix = typeof ev.fix === 'string' && ev.fix ? ev.fix : null;
+      const keep = s.notices.filter((n) => !(n.stage === name && n.message === ev.message));
+      next.notices = [...keep, { stage: name, kind, message: ev.message, fix, t: ev.t }].slice(-20);
+      next.log = log(s, ev, `${kind}: ${ev.message}`);
+      break;
+    }
     case 'error':
       st.status = 'failed';
       st.error = { kind: ev.kind, message: ev.message, fix: ev.fix };

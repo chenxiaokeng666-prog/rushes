@@ -32,6 +32,8 @@ const NO_OUTPUTS = argv.includes('--no-outputs');
 // `--no-frame-history` turns it off. `--no-sched` drops the SCHED lane fields (lane / waits_on) the mock adds.
 CAPS.frame_history = !argv.includes('--no-frame-history');
 const SCHED = !argv.includes('--no-sched');
+// `signoff: true` on run / rerun (hands-on) arrives with a newer serve (capabilities.signoff); off unless --signoff.
+if (argv.includes('--signoff')) CAPS.signoff = true;
 const SAFE = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
 
 // ---------------------------------------------------------------- helpers
@@ -67,6 +69,17 @@ function cookie(req, name) {
 }
 // Like serve: the session cookie is per port, so two servers on one host do not share it.
 const COOKIE = `rushes_t_${PORT}`;
+// Like serve's Guard: the Host must be this server's address (421), a browser Origin must be its own (403, no CORS).
+function guardHostOrigin(req) {
+  const port = server.address()?.port ?? PORT;
+  const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+  const host = String(req.headers.host ?? '').toLowerCase();
+  if (!hosts.has(host)) return [421, "the Host header is not this server's address", "use the address the server printed (127.0.0.1 or its LAN address, with the port)"];
+  const origin = req.headers.origin;
+  if (origin !== undefined && !new Set([...hosts].map((h) => `http://${h}`)).has(String(origin).toLowerCase()))
+    return [403, `Origin ${origin} is not allowed`, "load the UI from the server's own address"];
+  return null;
+}
 function authed(req, url) {
   const h = req.headers.authorization ?? '';
   const given = h.startsWith('Bearer ') ? h.slice(7) : url.searchParams.get('t') ?? cookie(req, COOKIE);
@@ -177,7 +190,7 @@ const AGENT = exists(path.join(HERE, 'fixtures', 'agent-events.json')) ? readJso
 // Fixture agent-mind events go in right after their stage starts, until the backend emits its own.
 function withAgent(evs) {
   if (evs.some((e) => ['now', 'decided', 'considering'].includes(e.type))) return evs;
-  return evs.flatMap((e) => (e.type === 'start' && Array.isArray(AGENT[e.stage]) ? [e, ...AGENT[e.stage].map((x) => ({ ...x, stage: e.stage, t: e.t }))] : [e]));
+  return evs.flatMap((e) => (e.type === 'start' && Array.isArray(AGENT[e.stage]) ? [e, ...AGENT[e.stage].map((x) => ({ schema: e.schema, run: e.run, seq: e.seq, ...x, stage: e.stage, t: e.t }))] : [e]));
 }
 
 function startRun(take, profile, argvList, filter) {
@@ -334,10 +347,19 @@ route('GET', '/api/takes/{take}/status', (req, res, p, url) => {
   const f = path.join(runDir(p.take, prof(url)), 'state.json');
   return exists(f) ? send(res, 200, env('status', schedStatus(readJson(f)))) : fail(res, 404, 'status', 'usage', 'no run yet', `rushes run ${p.take}`);
 });
-const MOCK_SAFE_SET = new Set(['skin.strength', 'bokeh.strength']);
+// The same reviewed keys as serve (rushes.setkeys.SAFE_SET_KEYS; tests/test_ui_mock_keys.py keeps them equal).
+const MOCK_SAFE_SET = new Set(readJson(path.join(HERE, 'safe-set-keys.json')));
+// Run / rerun bodies take these keys and nothing else: an unknown key is a 400, never silently dropped (the
+// behaviour asked of serve, so an older serve cannot quietly ignore `signoff`).
+const RUN_KEYS = ['profile', 'from', 'to', 'only', 'set', 'force', 'no_signoff', 'tier', 'height'];
 async function startFrom(req, res, p, filterFn) {
   const b = await body(req);
   if (!b) return fail(res, 400, 'serve run', 'usage', 'bad JSON', 'send a JSON body');
+  const allowed = new Set([...RUN_KEYS, ...(CAPS.signoff ? ['signoff'] : []), ...(filterFn.rerun ? ['stage'] : [])]);
+  const unknown = Object.keys(b).filter((k) => !allowed.has(k));
+  if (unknown.length) return fail(res, 400, 'serve run', 'usage', `unknown key ${unknown.join(', ')}`, `the run body takes ${[...allowed].join(', ')}`);
+  if ('signoff' in b && b.signoff !== true) return fail(res, 400, 'serve run', 'usage', `signoff ${JSON.stringify(b.signoff)}`, '"signoff": true, or "no_signoff": true to render without');
+  if (b.signoff && b.no_signoff) return fail(res, 400, 'serve run', 'usage', 'signoff and no_signoff together', 'send one of them');
   const profile = b.profile ?? 'talking-head';
   if (!takeOk(res, p.take, profile)) return;
   if (b.tier === 'draft' && !CAPS.draft) return fail(res, 501, 'serve run', 'usage', 'draft renders are not available yet (R1)', 'run the full tier');
@@ -360,7 +382,7 @@ async function startFrom(req, res, p, filterFn) {
   send(res, 202, env('serve run', view(r)));
 }
 route('POST', '/api/takes/{take}/run', (req, res, p) => startFrom(req, res, p, (b) => b.only ?? null));
-route('POST', '/api/takes/{take}/rerun', (req, res, p) => startFrom(req, res, p, (b) => [b.stage]));
+route('POST', '/api/takes/{take}/rerun', (req, res, p) => startFrom(req, res, p, Object.assign((b) => [b.stage], { rerun: true })));
 
 route('GET', '/api/takes/{take}/review-pack', (req, res, p, url) => {
   if (!takeOk(res, p.take, prof(url))) return;
@@ -370,7 +392,7 @@ route('GET', '/api/takes/{take}/review-pack', (req, res, p, url) => {
 const fbKey = (p, url) => `${p.take}/${prof(url)}`;
 const notYet = (res, cmd) => fail(res, 501, cmd, 'usage', 'feedback is not available yet (R3)', 'it comes with the R3 feedback step');
 // The rushes.feedback/1 shape (schema/artifacts/feedback.json), checked as strictly as the real file: no unknown keys.
-const FB_ID = /^(cut|removed|chapter|caption|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$/;
+const FB_ID = /^(cut|removed|chapter|caption|move|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$/;
 const FB_DEC_KEYS = new Set(['id', 'action', 'rev', 'key', 'text', 'title', 'params', 'hold', 'place', 'note']);
 const FB_PLACES = new Set(['top-left', 'top-right', 'bottom-left', 'bottom-right', 'top-center', 'bottom-center', 'center']);
 const FB_CHANGE = { caption: ['text'], chapter: ['title'], graphic: ['params', 'hold', 'place'], overlay: ['params'] };
@@ -486,7 +508,7 @@ route('GET', '/media/{take}/{profile}/beforeafter/{stage}', (req, res, p, url) =
   const f = path.join(dir, `${p.stage}-${viewName}.png`);
   if (p.stage === 'skin')
     // The mock's skin pictures stand for a real run whose passed master removed work/mezz: answer as the server does.
-    return fail(res, 404, 'serve media', 'not_there', 'skin picture for piece 3 (work/mezz is removed after a passed master)', 'rushes run <take> --force --only skin --set render.keep_mezzanine=true');
+    return fail(res, 404, 'serve media', 'usage', 'no skin picture for piece 3: the stage pictures (work/mezz) are removed once the master passes QA', 'rushes run <take> --profile talking-head --force --only skin --set render.keep_mezzanine=true');
   if (!exists(f)) return fail(res, 404, 'serve media', 'usage', `no picture for ${p.stage}`, 'stages with a picture: skin, bokeh, render');
   sendFile(req, res, f);
 });
@@ -504,7 +526,15 @@ function preview(req, res, take, profile, rel) {
 }
 
 // ---------------------------------------------------------------- server
+// The same policy serve sends (rushes.serve.app.CSP; tests/test_serve_csp.py checks the text), so the suite runs the
+// built UI under it.
+const CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const server = http.createServer(async (req, res) => {
+  res.setHeader('Content-Security-Policy', CSP);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  const refused = guardHostOrigin(req);
+  if (refused) return fail(res, refused[0], 'serve', 'usage', refused[1], refused[2]);
   const url = new URL(req.url, `http://${req.headers.host}`);
   if (!authed(req, url)) {
     if (url.pathname === '/' || url.pathname === '/index.html') return fail(res, 401, 'serve', 'usage', 'open the URL serve printed (with ?t=)', 'rushes serve --open');
@@ -547,17 +577,21 @@ const server = http.createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ noServer: true });
 server.on('upgrade', (req, socket, head) => {
+  if (guardHostOrigin(req)) return socket.destroy();
   const url = new URL(req.url, `http://${req.headers.host}`);
   const m = /^\/api\/events\/([^/]+)$/.exec(url.pathname);
   if (!m || !authed(req, url)) return socket.destroy();
   const take = decodeURIComponent(m[1]);
   const profile = url.searchParams.get('profile') ?? 'talking-head';
-  if (!SAFE.test(take) || !exists(path.join(ROOT, take))) return socket.destroy();
   wss.handleUpgrade(req, socket, head, (ws) => {
-    // Like serve: 4404 when this take never ran with this profile (no run folder, no live run).
+    // Like serve: 1008 for a take or profile it does not know, 4404 when this take never ran with this profile
+    // (no run folder, no live run), 1013 past 8 sockets per take and profile or 32 in all.
+    if (!SAFE.test(take) || !exists(path.join(ROOT, take)) || !/^[a-z0-9][a-z0-9-]*$/.test(profile)) return ws.close(1008, 'unknown take');
     const live = [...runs.values()].some((x) => x.take === take && x.profile === profile && ['running', 'paused'].includes(x.state));
     if (!live && !exists(runDir(take, profile))) return ws.close(4404, 'no run yet');
     const s = stream(take, profile);
+    const total = [...streams.values()].reduce((n, x) => n + x.sockets.size, 0);
+    if (s.sockets.size >= 8 || total >= 32) return ws.close(1013, 'too many event sockets');
     for (const e of s.events) ws.send(JSON.stringify(e));
     s.sockets.add(ws);
     ws.on('close', () => s.sockets.delete(ws));

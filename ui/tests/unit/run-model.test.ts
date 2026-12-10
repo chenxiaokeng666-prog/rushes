@@ -169,3 +169,37 @@ describe('in-piece progress (D2-progress)', () => {
     expect(st.fps).toBe(29);
   });
 });
+
+describe('events the model does not know', () => {
+  it('ignores unknown types, keeps extra fields harmless (lane, waits_on) and never takes an unknown layer', () => {
+    seq = 0;
+    const evs = [
+      start(['matte', 'render']),
+      { ...base(), type: 'mystery', stage: 'matte', payload: { a: 1 } } as unknown as RushesEvent,
+      { ...st('matte', 0, 2), layer: 'x);background:url(//evil)' } as unknown as RushesEvent,
+      { ...base(), type: 'progress', stage: 'matte', fraction: 0.5, lane: 'local-cpu', waits_on: ['transcribe'] } as unknown as RushesEvent,
+      { ...base(), type: 'considering', stage: 'render', lane: '5080', waits_on: 'matte', question: 'q', candidates: 'nope' } as unknown as RushesEvent,
+    ];
+    const s = reduceAll(evs);
+    expect(s.order).toEqual(['matte', 'render']);
+    expect(s.stages.matte.status).toBe('running');
+    expect(s.stages.matte.layer).toBe('picture');
+    expect(s.stages.matte.fraction).toBe(0.5);
+    expect(s.stages.render.status).toBe('waiting');
+  });
+});
+
+describe('notice events', () => {
+  it('lists each degraded stage once with its fix, and logs it', () => {
+    seq = 0;
+    const n = (message: string, kind = 'warning'): RushesEvent =>
+      ({ ...base(), type: 'notice', stage: 'moves', kind, message, fix: 'rushes run t --only analyze' }) as RushesEvent;
+    const s = reduceAll([start(['moves']), st('moves', 0, 1), n('no face track'), n('no face track'), n('slow path', 'other'), { ...base(), type: 'notice', stage: 'moves', message: 7 } as unknown as RushesEvent]);
+    expect(s.notices.map((x) => [x.kind, x.message, x.fix])).toEqual([
+      ['warning', 'no face track', 'rushes run t --only analyze'],
+      ['notice', 'slow path', 'rushes run t --only analyze'],
+    ]);
+    expect(s.log[0].text).toBe('notice: slow path');
+    expect(s.stages.moves.status).toBe('running');
+  });
+});

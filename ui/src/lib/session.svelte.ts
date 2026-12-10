@@ -14,6 +14,15 @@ import { ApiError } from './api';
  *  busy: 1013, too many event sockets; it retries slowly. */
 export type Conn = 'connecting' | 'live' | 'retrying' | 'norun' | 'busy' | 'closed';
 
+/** An event the reducers can take: an object with a string type; a run_start must list its stages. */
+export function usable(ev: unknown): ev is RushesEvent {
+  if (typeof ev !== 'object' || ev === null || Array.isArray(ev)) return false;
+  const e = ev as { type?: unknown; stages?: unknown };
+  if (typeof e.type !== 'string') return false;
+  if (e.type === 'run_start' && !(Array.isArray(e.stages) && e.stages.every((x) => typeof x === 'string'))) return false;
+  return true;
+}
+
 export class Session {
   run = $state<RunView>(emptyRun());
   agent = $state<AgentView>(emptyAgent());
@@ -85,11 +94,14 @@ export class Session {
       this.retry = 0;
     };
     ws.onmessage = (m) => {
+      let ev: unknown;
       try {
-        this.pending.push(JSON.parse(String(m.data)) as RushesEvent);
+        ev = JSON.parse(String(m.data));
       } catch {
         return;
       }
+      if (!usable(ev)) return; // a stray line never drops the rest of the batch
+      this.pending.push(ev);
       // Batch a replay burst into one state change per frame.
       if (!this.raf) this.raf = requestAnimationFrame(() => this.flush());
     };
@@ -117,8 +129,12 @@ export class Session {
     let a = this.agent;
     let ended = false;
     for (const e of batch) {
-      r = reduce(r, e);
-      a = agentReduce(a, e);
+      try {
+        r = reduce(r, e);
+        a = agentReduce(a, e);
+      } catch {
+        continue; // one malformed event is skipped; the rest of the batch still applies
+      }
       if (e.type === 'run_start') this.frames.reset(e.run);
       else if (e.type === 'frame') this.frames.onFrame(e);
       if (e.type === 'run_end' || (e.type === 'done' && ['cut', 'render', 'captions'].includes(e.stage))) ended = true;

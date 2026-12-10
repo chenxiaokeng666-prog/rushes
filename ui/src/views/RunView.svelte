@@ -132,6 +132,8 @@
     if (st.frame) return app.client.live(s.take, s.profile, name, st.frame.seq);
     return null;
   };
+  const tiles = $derived(r.order.filter((n) => r.stages[n] && (r.stages[n].status === 'running' || thumbFor(n))));
+
   import SourceList from '../components/SourceList.svelte';
 </script>
 
@@ -160,9 +162,10 @@
         {#if scrubStage && kept.length}
           <LiveScrub frames={kept} stage={scrubStage} duration={s.duration} bind:following bind:pinned />
         {/if}
-        {#if strip && r.order.length}
+        {#if strip && tiles.length}
+          <!-- Only stages with a picture (their last frame or preview image), and the one running: they fit the row. -->
           <div class="strip" aria-label="Stage previews">
-            {#each r.order as name (name)}
+            {#each tiles as name (name)}
               {@const st = r.stages[name]}
               {@const th = thumbFor(name)}
               <button class="sc {st.status}" class:sel={selected === name} style="--c:var(--c-{st.layer})" onclick={() => (selected = selected === name ? null : name)}>
@@ -208,6 +211,17 @@
             <div><small>Run left</small><b class="num">{eta != null ? fmtSecs(eta) : cur ? 'estimating' : '–'}</b></div>
           </div>
         </section>
+
+        {#if r.notices.length}
+          <section class="panel card notices" aria-label="Notices">
+            <header><span class="label">Going on degraded</span><div class="sp"></div><span class="num muted">{r.notices.length}</span></header>
+            <ul>
+              {#each r.notices.slice(-4) as n (n.stage + n.message)}
+                <li class={n.kind}><i></i><div><b>{n.stage}</b> {n.message}{#if n.fix}<span class="mono">{n.fix}</span>{/if}</div></li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
 
         {#if laneRows.length}
           <LanePanel rows={laneRows} run={r} />
@@ -271,6 +285,11 @@
   .sp { flex: 1; }
   .muted { color: var(--c-muted); }
   .small { font-size: var(--fs-sm); }
+  .notices ul { list-style: none; display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; }
+  .notices li { display: grid; grid-template-columns: 8px minmax(0, 1fr); gap: 10px; font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .notices li i { width: 8px; height: 8px; border-radius: 50%; margin-top: 6px; background: var(--c-muted); }
+  .notices li.warning i { background: var(--c-warn, var(--c-safety)); }
+  .notices .mono { display: block; color: var(--c-muted); margin-top: 2px; }
   .now { display: grid; grid-template-columns: auto 1fr; gap: 14px 16px; align-items: center; }
   .now h2 { font-size: var(--fs-xl); }
   .now p { color: var(--c-muted); font-size: var(--fs-sm); margin-top: 2px; }
@@ -297,7 +316,7 @@
   .stagecard h3 { font-size: var(--fs-lg); }
   .err { color: var(--c-bad); font-size: var(--fs-sm); margin-bottom: 10px; }
   .strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; flex: none; }
-  .sc { flex: none; width: 128px; border-radius: var(--r-md); background: var(--c-surface); border: 1px solid var(--c-line); padding: 0; overflow: hidden; cursor: pointer; text-align: left; transition-property: border-color, opacity; transition-duration: var(--m-fast); }
+  .sc { flex: 1 1 0; min-width: 112px; max-width: 200px; border-radius: var(--r-md); background: var(--c-surface); border: 1px solid var(--c-line); padding: 0; overflow: hidden; cursor: pointer; text-align: left; transition-property: border-color, opacity; transition-duration: var(--m-fast); }
   .sc .th { display: block; height: 64px; background: linear-gradient(160deg, var(--c-raised), var(--c-surface)); }
   .sc .th img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .sc.waiting { opacity: 0.55; }

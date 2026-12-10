@@ -5,7 +5,7 @@ import { expect, test, type Page } from '@playwright/test';
 // rows that are scrolled away; anything else must be fully visible without scrolling.
 test.use({ viewport: { width: 1920, height: 1080 } });
 
-const SCROLL_LISTS = ['.dl ol', '.agent .scroll', '.notes', '.stepper', '.strip', '.queue', '.decs', '.outputs .side'];
+const SCROLL_LISTS = ['.run .side', '.dl ol', '.agent .scroll', '.notes', '.stepper', '.strip', '.queue', '.decs', '.outputs .side'];
 
 async function problems(page: Page): Promise<string[]> {
   return page.evaluate((lists) => {
@@ -20,6 +20,18 @@ async function problems(page: Page): Promise<string[]> {
     const inList = (el: Element) => lists.some((l) => el.closest(l));
     const overlay = (el: Element) => !!el.closest('[role="dialog"], .toast, .pop, .box');
     const panels = [...document.querySelectorAll('.panel')].filter((p) => visible(p) && !overlay(p));
+    // A panel's visible part: inside a scrolling column (the run view's side), what is scrolled away covers nothing.
+    const seen = (p: Element) => {
+      const r = p.getBoundingClientRect();
+      const q = { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+      for (let a = p.parentElement; a && a !== document.body; a = a.parentElement) {
+        const cs = getComputedStyle(a);
+        if (!/(auto|scroll|hidden|clip)/.test(cs.overflowX + cs.overflowY)) continue;
+        const c = a.getBoundingClientRect();
+        q.left = Math.max(q.left, c.left); q.top = Math.max(q.top, c.top); q.right = Math.min(q.right, c.right); q.bottom = Math.min(q.bottom, c.bottom);
+      }
+      return q;
+    };
     for (const el of document.querySelectorAll(sel)) {
       if (!visible(el) || overlay(el)) continue;
       const r = el.getBoundingClientRect();
@@ -44,7 +56,7 @@ async function problems(page: Page): Promise<string[]> {
       // 2. The visible part overlaps a panel that is not one of its ancestors.
       for (const p of panels) {
         if (p.contains(el) || el.contains(p)) continue;
-        const q = p.getBoundingClientRect();
+        const q = seen(p);
         const ix = Math.min(v.right, q.right) - Math.max(v.left, q.left);
         const iy = Math.min(v.bottom, q.bottom) - Math.max(v.top, q.top);
         if (ix > 1 && iy > 1) out.push(`overlaps a panel: "${name(el)}" over ${p.className}`);

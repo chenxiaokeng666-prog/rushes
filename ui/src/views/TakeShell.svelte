@@ -44,7 +44,7 @@
   async function startRun() {
     busy = true;
     try {
-      await app.client.run(take, runRequestFor(profile));
+      await app.client.run(take, runRequestFor(profile, autonomy.level, app.caps.signoff));
       await s.refreshRun();
       void runs.refresh();
       app.go({ view: 'run' });
@@ -123,7 +123,7 @@
     {/if}
   </div>
   {#if app.agentOpen}
-    <AgentPanel {s} />
+    <div class="side"><AgentPanel {s} /></div>
   {/if}
 </div>
 
@@ -143,5 +143,11 @@
   .btn.on { color: var(--c-accent); }
   .body { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr; gap: 16px; padding: 0 24px 20px; }
   .body.agent { grid-template-columns: minmax(0, 1fr) 360px; }
+  .side { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .side > :global(*) { flex: 1; min-height: 0; }
+  @media (max-width: 1399px) {
+    .body.agent { grid-template-columns: minmax(0, 1fr); }
+    .side { position: fixed; z-index: 30; right: 16px; top: 72px; bottom: 16px; width: min(380px, calc(100vw - 32px)); border-radius: var(--r-xl); box-shadow: var(--e-3); }
+  }
   .view { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 </style>
