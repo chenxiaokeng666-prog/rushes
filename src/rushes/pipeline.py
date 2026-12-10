@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from . import overlays
+from . import overlays, procs
 from .artifacts import read_artifact, stale_reason, write_artifact
 from .cache import RunLock, hashes_memo, rush_hashes, stage_key
 from .contract import RushesError
@@ -304,6 +304,9 @@ class Ctx:
     no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
     serial: bool = False  # ``rushes run --serial``: one stage at a time in STAGE_NAMES order (ADR 0020)
     _shared: dict = field(default_factory=dict, repr=False)  # what every stage's view of the run shares (caps)
+    # called by the engine layer before an engine runs on a backend (``BoundEngine.attempt``): the runner re-admits the
+    # stage on that backend's lane when it is not the one it was placed on (a remote worker's fallback, ADR 0020)
+    on_backend: Callable[[Any, str], None] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Per-take profile values (edits.json ``profile``, written by ``rushes feedback apply`` or by hand) are
@@ -710,6 +713,9 @@ def _run_stage(ctx: Ctx, st: Stage, force: bool, lane: str | None) -> bool:
     finally:
         ctx.stage = None
     secs = round(time.time() - t, 1)
+    if cancelled(ctx):  # the run was interrupted while this stage worked: nothing of it is kept or announced
+        mark(ctx, st.name, "failed", key=None, secs=secs, error="interrupted", kind="interrupted")
+        return False
     info = {**ctx.state["stages"].get(st.name, {}), **info}  # engine, backend, fallbacks recorded by ctx.engines
     if ok:
         # post-run key: a stage may rewrite an input (scan -> edl)
@@ -822,33 +828,18 @@ def cpu_slots(ctx: Ctx) -> int:
 def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
     """The lane a stage runs on and the memory it claims here (ADR 0020). An engine stage goes where its engine
     selection (the one its cache key uses) puts it; render and shorts where their encoder is; the rest on the CPU."""
-    from .hardware import max_memory_gb, workers_for  # noqa: PLC0415
     from .sched import Placement  # noqa: PLC0415
 
     if st.name in (ctx.p("stages.skip") or []) or not stage_enabled(ctx, st):
         return Placement("cpu", 0.0, free=True)
-    budget = max_memory_gb(ctx.p("hardware.max_memory_gb", 0))
     if engine_in_use(ctx, st):
         try:
             bound = ctx.engines.select(st.engine, probe=True)
         except RushesError:
             return Placement("cpu", st.mem_gb)
-        mem = float(bound.manifest.mem_gb)
-
-        def here(b: str) -> float:  # what the engine claims on this machine on backend b
-            return min(budget, mem * workers_for(mem, budget, os.cpu_count() or 1)) if b == "cpu" else mem
-
-        b = bound.backend
-        if b.startswith("remote:"):
-            from .engines.ports import device_label  # noqa: PLC0415
-            from .engines.remote import policy_from  # noqa: PLC0415
-
-            # a busy or unreachable worker falls back to the local backends unless remote_busy = fail: the stage may
-            # run here after all, so it claims what its local fallback would (the per-stage memory rule holds)
-            local = [x for x in bound.backends if not x.startswith("remote:")]
-            claim = here(local[0]) if local and policy_from(ctx.p).mode != "fail" else 0.25
-            return Placement(device_label(bound.engine, b), claim)
-        return Placement("cpu", here(b)) if b == "cpu" else Placement(f"gpu:{b}", here(b))
+        # a busy or unreachable worker hands the stage to a local backend (or another local engine) at run time: the
+        # engine layer reports the backend it is about to use (ctx.on_backend) and the runner re-admits the stage there
+        return backend_placement(ctx, bound, bound.backend)
     if st.name in ("render", "shorts"):
         from .hardware import delivery_encoder  # noqa: PLC0415
 
@@ -859,6 +850,42 @@ def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
             accel = "cpu"
         return Placement("cpu" if accel == "cpu" else f"gpu:{accel}", st.mem_gb)
     return Placement("cpu", st.mem_gb)
+
+
+def backend_placement(ctx: Ctx, bound: Any, backend: str):  # noqa: ANN201 - rushes.sched.Placement
+    """The lane and the local memory claim of ``bound`` (a BoundEngine) running on ``backend``: a remote worker's lane
+    claims almost nothing here; the CPU what its worker pool will use; a local GPU the model's memory."""
+    from .engines.ports import device_label  # noqa: PLC0415
+    from .hardware import max_memory_gb, workers_for  # noqa: PLC0415
+    from .sched import Placement  # noqa: PLC0415
+
+    if backend.startswith("remote:"):
+        return Placement(device_label(bound.engine, backend), 0.25)
+    mem = float(bound.manifest.mem_gb)
+    if backend == "cpu":
+        budget = max_memory_gb(ctx.p("hardware.max_memory_gb", 0))
+        return Placement("cpu", min(budget, mem * workers_for(mem, budget, os.cpu_count() or 1)))
+    return Placement(f"gpu:{backend}", mem)
+
+
+def cancel_run(ctx: Ctx) -> None:
+    """Mark the run (every stage's view of it) cancelled: a stage that returns afterwards records "interrupted"."""
+    ctx._shared["cancelled"] = True
+
+
+def cancelled(ctx: Ctx) -> bool:
+    return bool(ctx._shared.get("cancelled"))
+
+
+def stop_threads(ex: Any, children: Any, timeout: float = 30.0) -> list[str]:
+    """After an interruption reached the main thread: refuse new processes from the run's threads, kill the ones they
+    started (ffmpeg, plugins and their groups), and join every stage and placement thread, so nothing of this run is
+    still going when the run lock is released. The names of threads still alive after ``timeout``."""
+    from .engines.subprocess_adapter import kill_live  # noqa: PLC0415
+
+    children.cancel()
+    kill_live()
+    return ex.stop(timeout)
 
 
 def encode_choice(ctx: Ctx) -> str:
@@ -931,6 +958,7 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
     mode = schedule_mode(ctx)
     deps = run_graph(ctx, stages, names)
     ctx.failed = None
+    ctx._shared.pop("cancelled", None)  # a Ctx reused for another run (serve) starts uncancelled
     ctx.events.start_run(
         ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name, mode=mode, deps={n: sorted(deps[n]) for n in names}
     )
@@ -941,9 +969,14 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
         sctx = ctx if mode == "serial" else ctx.for_stage(n)
         if mode == "serial":
             ctx.failed = n
-        return run_stage(sctx, stages[n], force=force and (not only or n in only), lane=pl.lane)
+        sctx.on_backend = lambda bound, b: ex.relane(n, backend_placement(ctx, bound, b))
+        try:
+            return run_stage(sctx, stages[n], force=force and (not only or n in only), lane=pl.lane)
+        finally:
+            sctx.on_backend = None
 
     slots = cpu_slots(ctx)
+    children = procs.Children()  # what the stage and placement threads start (an interruption stops them)
     ex = Executor(
         names,
         deps,
@@ -954,6 +987,7 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
         serial=mode == "serial",
         on_state=sched.update,
         missing=lambda n, w: _missing_inputs(ctx, stages, n, w),
+        thread_init=children.bind,
     )
     try:
         out = ex.run()
@@ -962,14 +996,16 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
         return ok
     except BaseException as e:  # the open stages get their error events; the exception goes on to the CLI
         if mode == "dag":
-            # the stage and placement threads never see the interruption (it reaches the main thread only), so their
-            # plugin engines' clean-up never runs: take every live plugin's process group down here
-            from .engines.subprocess_adapter import kill_live  # noqa: PLC0415
-
-            kill_live()
+            # the stage and placement threads never see the interruption (it reaches the main thread only): cancel,
+            # kill what they started and join them before the run lock is released (a second run cannot race them)
             running = list(ex.running())
+            cancel_run(ctx)
+            alive = stop_threads(ex, children)
+            if alive:
+                log(f"run: {', '.join(alive)} still ending after the interruption")
             ctx.failed = ctx.failed or ex.failed or (running[0] if running else None)
-            for n in running:  # never leave "running" behind (the threads may still be ending)
+            done_now = {k for k, r in load_state(ctx)["stages"].items() if r.get("status") == "done"}
+            for n in [r for r in running if r not in done_now]:  # never leave "running" behind
                 mark(ctx, n, "failed", key=None, error="interrupted" if isinstance(e, KeyboardInterrupt) else str(e)[:2000],
                      kind="interrupted" if isinstance(e, KeyboardInterrupt) else "internal")  # fmt: skip
         ctx.events.abort(e)

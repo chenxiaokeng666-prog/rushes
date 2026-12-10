@@ -167,6 +167,7 @@ class Executor:
         on_state: Callable[[str, str, Placement | None, list[str]], None] | None = None,
         missing: Callable[[str, set[str]], list[str]] | None = None,
         poll_s: float = 0.25,
+        thread_init: Callable[[], None] | None = None,
     ):
         self.names = list(names)
         self.deps = {n: set(deps.get(n, ())) & set(self.names) for n in self.names}
@@ -178,12 +179,17 @@ class Executor:
         self.on_state = on_state or (lambda *a: None)
         self.missing = missing or (lambda n, waiting_for: sorted(waiting_for))
         self.poll_s = poll_s
+        self.thread_init = thread_init or (lambda: None)
         self.state = dict.fromkeys(self.names, "pending")
+        self._threads: list[threading.Thread] = []  # every stage and placement thread (stop() joins them)
+        self._stopping = False
         self._cv = threading.Condition()
         self._running: dict[str, Placement] = {}
         self._errors: list[BaseException] = []
         self._said: dict[str, tuple] = {}
         self._placed: dict[str, Placement] = {}
+        self._lanes: dict[str, Placement] = {}  # a stage's lane after a relane
+        self._moving: set[str] = set()  # running stages waiting for admission on their new lane
         self._placing: dict[str, float] = {}  # placements computing in their own thread (a probe may take minutes)
         self.failed: str | None = None
 
@@ -233,6 +239,7 @@ class Executor:
 
         def go() -> None:
             try:
+                self.thread_init()
                 pl = self.place(name)
             except BaseException as e:  # noqa: BLE001 - handed to the calling thread
                 with self._cv:
@@ -245,7 +252,12 @@ class Executor:
                 self._placing.pop(name, None)
                 self._cv.notify_all()
 
-        threading.Thread(target=go, name=f"place-{name}", daemon=True).start()
+        self._spawn(go, f"place-{name}")
+
+    def _spawn(self, target: Callable[[], None], name: str) -> None:
+        t = threading.Thread(target=target, name=name, daemon=True)
+        self._threads.append(t)
+        t.start()
 
     # -------------------------------------------------------------------------------------------- run
     def run(self) -> Outcome:
@@ -268,6 +280,7 @@ class Executor:
     def _worker(self, name: str, pl: Placement) -> None:
         ok = False
         try:
+            self.thread_init()
             ok = bool(self.run_one(name, pl))
         except BaseException as e:  # noqa: BLE001 - handed to the calling thread
             with self._cv:
@@ -276,7 +289,7 @@ class Executor:
             with self._cv:
                 self._running.pop(name, None)
                 self._finish(name, ok)
-                self._say(name, self.state[name], pl, [])
+                self._say(name, self.state[name], self._said_pl(name, pl), [])
                 self._cv.notify_all()
 
     def _run_dag(self) -> Outcome:
@@ -289,7 +302,7 @@ class Executor:
                             self.state[n] = "cancelled"
                             self._say(n, "cancelled", None, [])
                 pending = [n for n in self.names if self.state[n] == "pending"]
-                if not pending and not self._running:
+                if not pending and not self._running and not self._moving:
                     break
                 started = False
                 for n in pending:
@@ -311,16 +324,63 @@ class Executor:
                     self.state[n] = "running"
                     self._running[n] = pl
                     self._say(n, "running", pl, [])
-                    threading.Thread(target=self._worker, args=(n, pl), name=f"stage-{n}", daemon=True).start()
+                    self._spawn(lambda n=n, pl=pl: self._worker(n, pl), f"stage-{n}")
                     started = True
                 if started:
                     continue
-                if not self._running and not self._placing:  # nothing runs or is placed, nothing can start: a bug
+                if (
+                    not self._running and not self._placing and not self._moving
+                ):  # nothing runs or is placed, nothing can start: a bug
                     raise RuntimeError(f"scheduler stalled with {pending} pending")
                 self._cv.wait(self.poll_s)
         if self._errors:
             raise self._errors[0]
         return Outcome(self.failed is None and all(s == "done" for s in self.state.values()), self.failed, dict(self.state))
+
+    def _said_pl(self, name: str, pl: Placement) -> Placement:
+        return self._lanes.get(name, pl)
+
+    def relane(self, name: str, pl: Placement) -> None:
+        """A running stage moves to another lane (a remote worker refused it and a local backend runs it): it gives up
+        its claim and waits, like any stage, until the new lane has a slot and the memory budget room (ADR 0020).
+        Called from the stage's own thread; a no-op in serial mode and for the same lane and claim."""
+        with self._cv:
+            cur = self._running.get(name)
+            if self.serial or cur is None or (cur.lane == pl.lane and cur.mem_gb >= pl.mem_gb):
+                if self.serial and cur is not None:
+                    self._lanes[name] = pl
+                return
+            self._running.pop(name)
+            self._moving.add(name)
+            self._cv.notify_all()
+            try:
+                while True:
+                    if self._stopping:
+                        raise KeyboardInterrupt(f"{name}: the run was interrupted")
+                    why = self._admit(pl)
+                    if why is None:
+                        self._running[name] = pl
+                        self._lanes[name] = pl
+                        self._say(name, "running", pl, [])
+                        return
+                    self._say(name, "waiting", pl, [why])
+                    self._cv.wait(self.poll_s)
+            finally:
+                self._moving.discard(name)
+
+    def stop(self, timeout: float = 30.0) -> list[str]:
+        """After an interruption: start nothing more, then wait for every stage and placement thread to end (their
+        child processes are killed by the caller first). The names of threads still alive after ``timeout``."""
+        with self._cv:
+            self._stopping = True
+            for n in self.names:
+                if self.state[n] == "pending":
+                    self.state[n] = "cancelled"
+            self._cv.notify_all()
+        end = time.monotonic() + timeout
+        for t in list(self._threads):
+            t.join(max(0.0, end - time.monotonic()))
+        return [t.name for t in self._threads if t.is_alive()]
 
     def running(self) -> dict[str, Placement]:
         with self._cv:

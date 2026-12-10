@@ -272,3 +272,117 @@ def test_a_slow_placement_never_stalls_the_other_stages():
     t.start()
     t.join(10)
     assert not t.is_alive() and out["r"].ok
+
+
+def test_a_fallback_re_admits_the_stage_on_its_new_lane():
+    """Review (#10): a stage placed on a worker that falls back to this CPU waits for a CPU slot (hardware.parallel = 1)
+    instead of overlapping the stage already running there."""
+    spans: dict[str, list[float]] = {}
+    b_started = threading.Event()
+    ex: Executor
+
+    def place(n):
+        return Placement("remote:pc", 0.25) if n == "a" else Placement("cpu", 1.0)
+
+    def run_one(n, pl):
+        if n == "a":
+            assert b_started.wait(5)
+            ex.relane("a", Placement("cpu", 1.0))  # the worker refused: the local CPU backend runs it
+        else:
+            b_started.set()
+            time.sleep(0.3)
+        spans[n] = [time.monotonic()]
+        time.sleep(0.2)
+        spans[n].append(time.monotonic())
+        return True
+
+    ex = Executor(["a", "b"], {}, place, run_one, slots=lambda lane: 1)
+    assert ex.run().ok
+    (a0, a1), (b0, b1) = spans["a"], spans["b"]
+    assert a1 <= b0 or b1 <= a0, "the fallback overlapped the CPU stage"
+
+
+def test_a_fallback_never_waits_on_its_own_claim():
+    ex: Executor
+
+    def run_one(n, pl):
+        ex.relane(n, Placement("cpu", 5.0))  # bigger than what it held, alone: it may go on
+        return True
+
+    ex = Executor(["a"], {}, lambda n: Placement("remote:pc", 0.25), run_one, budget_gb=4.0)
+    assert ex.run().ok
+
+
+def test_an_interrupted_run_stops_its_threads_and_children_before_it_returns(tmp_path):
+    """Review: Ctrl-C reaches only the main thread. The runner cancels (no new child process starts), kills every
+    child a stage or placement thread started (ffmpeg included, not only plugins) and joins those threads before the
+    run lock is released, so no stage of this run finishes after it."""
+    import subprocess
+
+    from rushes import procs
+    from rushes.pipeline import stop_threads
+
+    children = procs.Children()
+    spawned = threading.Event()
+    after: list[str] = []
+
+    def run_one(n, pl):
+        p = subprocess.Popen(["sleep", "30"])
+        spawned.set()
+        p.wait()
+        time.sleep(0.2)
+        after.append(n)  # the stage's own clean-up still runs, before the runner returns
+        return True
+
+    def missing(n, waiting_for):  # asked on every pass of the main loop while b waits for a
+        if spawned.is_set():
+            raise KeyboardInterrupt
+        return sorted(waiting_for)
+
+    ex = Executor(
+        ["a", "b"],
+        {"b": {"a"}},
+        lambda n: Placement("cpu", 0.1),
+        run_one,
+        missing=missing,
+        thread_init=children.bind,
+        poll_s=0.05,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        try:
+            ex.run()
+        except KeyboardInterrupt:
+            alive = stop_threads(ex, children, timeout=10)
+            assert alive == []
+            raise
+    assert after == ["a"]
+    assert all(p.poll() is not None for p in children.started)
+    children.bind()  # a cancelled run starts no more processes from its threads
+    try:
+        with pytest.raises(OSError):
+            subprocess.Popen(["true"])
+    finally:
+        procs.unbind()
+
+
+def test_a_stage_that_ends_after_a_cancel_is_never_recorded_done(ctx_factory):
+    """Review: a cancelled run's stage thread may still return from its work; it records "interrupted", emits no
+    event and keeps nothing (no cache entry a later run would trust)."""
+    import json
+
+    from rushes import pipeline
+
+    ctx = ctx_factory(**{"stages.skip": []})
+    seen = []
+    ctx.events.done = lambda *a, **k: seen.append(("done", a))  # type: ignore[method-assign]
+    ctx.events.error = lambda *a, **k: seen.append(("error", a))  # type: ignore[method-assign]
+
+    def fn(c):
+        pipeline.cancel_run(c)  # the main thread cancels while the stage still works
+
+    st = pipeline.Stage("late", fn, reads=[], inputs=[], outputs=[], summary="")
+    assert not pipeline.run_stage(ctx, st)
+    rec = json.loads((ctx.outdir / "state.json").read_text())["stages"]["late"]
+    assert rec["status"] == "failed" and rec["kind"] == "interrupted" and rec.get("key") is None
+    assert seen == []
+    assert pipeline.cancelled(ctx.for_stage("late"))

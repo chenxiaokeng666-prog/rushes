@@ -105,29 +105,25 @@ def test_the_key_holds_the_asr_engine_only_when_faster_whisper_runs(ctx_factory,
     assert not engine_in_use(side, st)
 
 
-@pytest.mark.parametrize(("busy", "local_claim"), [("fallback", True), ("wait", True), ("fail", False)])
-def test_a_remote_stage_claims_its_local_fallback_memory(busy, local_claim, worker, fake_whisper, ctx_factory, monkeypatch):
-    """Review (#10): with remote_busy = fallback (or wait, which falls back after remote_wait_max) the stage may run
-    here after all, so its remote placement claims the memory its local backend would; with fail it never runs here."""
-    from rushes.hardware import max_memory_gb, workers_for
+def test_a_remote_stage_is_placed_on_the_worker_lane_and_re_admitted_where_it_falls_back(
+    fake_whisper, worker, ctx_factory, monkeypatch
+):
+    """Review (#10): placement names the worker's lane (it claims almost nothing here); when the worker refuses at run
+    time, the engine layer reports the local backend before it runs there, and the runner re-admits the stage on that
+    lane with that backend's claim (rushes.pipeline.backend_placement)."""
+    from rushes.pipeline import backend_placement
 
     monkeypatch.setenv("RUSHES_REMOTE_URL", worker)
     monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
-    ctx = ctx_factory(**{"hardware.accel": "cuda", "transcribe.engine": "faster-whisper", "hardware.remote_busy": busy})
+    ctx = ctx_factory(**{"hardware.accel": "cuda", "transcribe.engine": "faster-whisper"})
     pl = placement(ctx, load_stages()["transcribe"])
-    assert pl.lane.startswith("remote:")
-    mem = ASR.engines()["asr/faster-whisper"].manifest.mem_gb
-    budget = max_memory_gb(ctx.p("hardware.max_memory_gb", 0))
-    import os
+    assert pl.lane.startswith("remote:") and pl.mem_gb == pytest.approx(0.25)
 
-    # the fake probe says this machine has CUDA too: the fallback would be local CUDA, claiming the model's memory
-    assert pl.mem_gb == pytest.approx(mem if local_claim else 0.25)
-    # a machine whose only local backend is the CPU: the fallback's pool, sized to the budget as it would run
-    import types
-
-    eng = ASR.engines()["asr/faster-whisper"]
-    stub = types.SimpleNamespace(engine=eng, manifest=eng.manifest, backend="remote:cuda", backends=("remote:cuda", "cpu"))
-    monkeypatch.setattr(type(ctx.engines), "select", lambda self, fam, **k: stub)
-    pl = placement(ctx, load_stages()["transcribe"])
-    cpu_claim = min(budget, mem * workers_for(mem, budget, os.cpu_count() or 1))
-    assert pl.lane.startswith("remote:") and pl.mem_gb == pytest.approx(cpu_claim if local_claim else 0.25)
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")  # the worker is gone by run time
+    monkeypatch.setenv("RUSHES_REMOTE_PROBE_TIMEOUT", "1")
+    run_ctx = ctx_factory(**{"transcribe.engine": "faster-whisper"})
+    run_ctx.stage = "transcribe"
+    asked = []
+    run_ctx.on_backend = lambda bound, b: asked.append(backend_placement(run_ctx, bound, b))
+    assert tr.faster_whisper(run_ctx, _wav(run_ctx)) == WORDS
+    assert asked and not asked[-1].lane.startswith("remote:")

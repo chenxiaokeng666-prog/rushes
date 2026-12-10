@@ -66,17 +66,24 @@ keys every stage by the files it reads, so the pipeline knows those files; it ju
   each remote worker: one, as a worker runs one job at a time), and every local stage claims its memory estimate
   against `hardware.max_memory_gb` (60 % of RAM, or of the cgroup limit when the process runs in one). An engine
   stage on the CPU claims what its worker pool will use (engine `mem_gb` times its workers). A stage on a remote lane
-  claims what its local fallback would (the CPU pool or the local GPU model) whenever one is possible, which is every
-  `remote_busy` but `fail` with a local backend: a busy or unreachable worker hands the stage to this machine at run
-  time, and the per-stage memory rule must still hold then. With `fail` (or no local backend) it claims 0.25 GB.
+  claims 0.25 GB. When the worker refuses at run time (busy, unreachable) and a local backend, or another local
+  engine, takes the stage, the engine layer reports that backend before it runs (`Ctx.on_backend`): the stage gives
+  up its remote slot and is re-admitted, like any stage, on the new lane with that backend's claim, so a fallback
+  never overlaps a full CPU lane or breaks the memory budget. The same holds for a local backend fallback
+  (`cuda` to `cpu`).
   The `gpu:<backend>` lanes are per backend, not per device: a local encoder lane (`gpu:vaapi`) and a model lane
   (`gpu:rocm`, `gpu:vulkan`) may run at once on one integrated GPU. They share its engines and memory bandwidth, not
   its encoder block, and on the 890M the two together finish sooner than one after the other; a shared GPU token is a
   follow-up if a machine shows otherwise. A stage larger than the whole budget runs only when nothing else does. Ties go to
   `STAGE_NAMES` order, so a run is reproducible in what it starts first.
 - **Failure** of a stage cancels its dependants (transitively) and nothing else: independent stages run to their end
-  (their results are cached for the re-run), and the run fails, naming the first stage that failed. Ctrl-C stops
-  admitting stages, gives every running stage its `error` event (`interrupted`) and exits.
+  (their results are cached for the re-run), and the run fails, naming the first stage that failed. Ctrl-C reaches the
+  main thread only: the runner cancels the run (a stage that returns afterwards records `interrupted`, keeps nothing
+  and emits no event), refuses new child processes from the run's threads, kills every child they started (ffmpeg,
+  plugins and their process groups: `rushes.procs` records each `subprocess.Popen` made from a stage or placement
+  thread), joins those threads, gives every running stage its `error` event (`interrupted`) and only then releases
+  the run lock. Plugins start through a small exec launcher (`python -I -S`) that arms `PR_SET_PDEATHSIG` on Linux;
+  no `preexec_fn` runs between fork and exec in the threaded process.
 - **Serial mode** (`rushes run --serial`, `hardware.schedule = "serial"` or `RUSHES_SERIAL=1`) runs one stage at a
   time in `STAGE_NAMES` order: the old behaviour, for debugging and for tests that want a fixed order.
 - **Safety under concurrency**: each stage runs on its own view of the run context (its name and its event emitter;
@@ -160,8 +167,11 @@ transcripts stay local programs.
 Stages whose result depends only on the take and their own key (ingest, analyze, transcribe: `share = True` in the
 declaration) keep a copy of their outputs in `<take>/_rushes/.stages/<stage>/<key>/`: anchored to the take (a custom
 `--out` does not move it) under a dot name that no profile can take and the GUI never lists as a profile. Saves go to
-a private temporary folder under a per-stage `flock` and are renamed into place; the manifest records each file's size
-and SHA-256 and a restore checks them. A cache miss in a run folder first looks there: a stored result with the same stage key is copied in (never
+a private temporary folder under a per-stage lock (`rushes.cache.file_lock`: `flock` on POSIX, `msvcrt` on Windows)
+and are renamed into place; the manifest records each file's size and SHA-256. A restore holds the same lock (a prune
+never removes what it copies), accepts only strictly relative manifest paths that stay inside the run folder, regular
+files (no links) and a manifest of this stage and key, hashes each file while copying it into a private temporary
+tree and moves the files in only when every one matches. A cache miss in a run folder first looks there: a stored result with the same stage key is copied in (never
 linked: some writers truncate in place) and the stage counts as a cache hit (`note: take store`), with its files
 recorded as produced under that key, so its consumers' keys are the same as in the profile that made it. Switching
 profile on a take therefore never re-runs analyze or transcribe unless a key they read changed. The store keeps the
