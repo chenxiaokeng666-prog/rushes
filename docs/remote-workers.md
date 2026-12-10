@@ -57,6 +57,19 @@ rushes run ./take
 `state.json` records the backend each stage used (`remote:cuda`) and any fallback (`{"from": "remote:cuda", "to":
 "cpu", "kind": "unavailable"}`).
 
+At run start, before ingest, Rushes plans matte, depth and faster-whisper ASR completely. A configured worker gets a
+bounded cold-start window (`hardware.remote_cold_start_s`, 90 seconds by default) with exponential-backoff health
+retries. If it answers inside that window, its GPU lane is used. The worker health manifest advertises which
+registry models are actually fetched; Rushes resolves `model = "auto"` separately for the worker and each possible
+local fallback, then verifies all of them. A worker missing its selected model is skipped with the worker-side fix
+(`rushes models fetch <id>`), and the local lane is planned. A missing local model is fetched before ingest only when
+`models.auto_fetch_core = true`; otherwise the run fails immediately with that same exact command. Model absence is
+never first discovered after a heavy stage has started.
+
+The resulting engine, concrete model, lane, candidates, decision and cold-start wait are in the `run_start` event and
+`work/schedule.json`; `rushes status --json` and the serve status endpoint expose the same planned values. `rushes
+doctor` reports the planned lane/model without starting a run and explains a worker model mismatch.
+
 | Variable | Meaning |
 |---|---|
 | `RUSHES_REMOTE_URL` | `http(s)://host:port[/prefix]` of the worker, or of a proxy in front of it. Unset = no remote worker. |
@@ -99,7 +112,7 @@ machine without any GPU:
 `hardware.accel = "cpu"` keeps everything local. `hardware.accel = "cuda"` (or another model backend) uses the worker
 only when it offers that backend.
 
-Four profile keys control the worker per profile; the URL and the token stay in the environment, never in a profile:
+Five profile keys control the worker per profile; the URL and the token stay in the environment, never in a profile:
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -107,6 +120,7 @@ Four profile keys control the worker per profile; the URL and the token stay in 
 | `hardware.remote_families` | `[]` | Families the worker may run, e.g. `["matte"]`. Empty = every family with a GPU backend. With `RUSHES_REMOTE_FAMILIES` also set, a family must be in both. |
 | `hardware.remote_busy` | `"wait"` | What a run does when the worker is busy: `wait`, `fallback` or `fail` (see below). |
 | `hardware.remote_wait_max` | `1800` | Seconds a run may wait in total for a busy worker before it falls back. |
+| `hardware.remote_cold_start_s` | `90` | Seconds run preflight retries unavailable health checks before it plans local lanes; `0` makes one attempt. |
 
 ### When the worker is busy
 

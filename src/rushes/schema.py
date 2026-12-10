@@ -100,6 +100,12 @@ SPEC: dict[str, dict[str, tuple]] = {
             "back to this machine.",
             {"minimum": 0},
         ),
+        "remote_cold_start_s": (
+            F,
+            "Seconds run preflight retries a configured remote worker while it cold-starts before planning heavy "
+            "model stages on local fallback lanes. The retry uses bounded backoff; 0 makes one health attempt.",
+            {"minimum": 0},
+        ),
     },
     "plugins": {
         "allow": (

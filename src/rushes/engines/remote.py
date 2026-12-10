@@ -429,6 +429,8 @@ class Client:
         self._jobs_lock = threading.Lock()
         self.said_local = False  # a worker that is not used (unreachable, refused) was already logged
         self.said_mismatches: set[str] = set()
+        self.blocked_engines: dict[str, str] = {}  # preflight: worker lacks the concrete model this run selected
+        self.cold_start: dict[str, Any] = {"attempts": 0, "waited_s": 0.0, "decision": "not_checked"}
 
     def __getstate__(self) -> dict[str, Any]:
         """A fresh connectionless client for a spawned process (bench rows and injected test workers)."""
@@ -544,6 +546,51 @@ class Client:
             return self.health(wait_s=wait_s)
 
         return self.while_busy(once, policy, on_wait)
+
+    def wait_for_cold_start(
+        self,
+        window_s: float,
+        on_wait: Callable[[EngineError, float, float], None] | None = None,
+    ) -> dict:
+        """Retry unavailable health answers with bounded exponential backoff for run preflight.
+
+        A failed ordinary probe is memoized in ``_down`` so cache-key selection does not repeatedly hit a dead
+        worker. Preflight deliberately clears only that unavailable answer between tries: a worker that finishes
+        cold-starting inside ``window_s`` is selected, while token and protocol failures return immediately.
+        ``cold_start`` records the attempts, wait and final decision for the run plan/events.
+        """
+        window = max(0.0, float(window_s))
+        started, attempts, delay = self.now(), 0, 1.0
+        tell = on_wait or (lambda e, pause, elapsed: None)
+        while True:
+            attempts += 1
+            if self._down is not None and not isinstance(self._down, WorkerBusy):
+                self._down = None
+            try:
+                answer = self.health(max_age=0.0)
+                waited = max(0.0, self.now() - started)
+                self.cold_start = {"attempts": attempts, "waited_s": round(waited, 3), "decision": "remote"}
+                return answer
+            except EngineError as e:
+                elapsed = max(0.0, self.now() - started)
+                retryable = e.kind == "unavailable" and not isinstance(e, WorkerBusy) and "token" not in e.fix
+                left = max(0.0, window - elapsed)
+                if not retryable or left <= 0:
+                    self.cold_start = {
+                        "attempts": attempts,
+                        "waited_s": round(elapsed, 3),
+                        "decision": "local",
+                        "reason": e.message,
+                    }
+                    raise
+                pause = min(delay, left)
+                tell(e, pause, elapsed)
+                before = self.now()
+                self.pause(pause)
+                # Injected clocks used by callers/tests need not advance during a no-op sleeper.
+                if self.now() <= before and self._clock is not None:
+                    started -= pause
+                delay = min(delay * 2.0, 10.0)
 
     def known(self) -> dict | None:
         """This worker's last health answer kept in `known_health_dir` (from this or an earlier process), or None: no
@@ -1000,6 +1047,8 @@ def offers(
 
 def all_remote_backends(engine: Engine, client: Client) -> tuple[str, ...]:
     """Every ``remote:<b>`` backend the worker offers for this engine (same id and version), GPU only, or ``()``."""
+    if engine.manifest.id in client.blocked_engines:
+        return ()
     try:
         h = client.health_or_known()
     except EngineError:
@@ -1551,6 +1600,8 @@ def doctor_probe(env: Mapping[str, str] = os.environ, *, remote: str = "auto", w
         if isinstance(eid, str) and _ENGINE_ID.match(eid) and isinstance(info, dict):  # worker text reaches a terminal
             bs = [b for b in info.get("backends") or [] if b in ENGINE_BACKENDS]
             engines[eid] = {"version": printable(redact_url(info.get("version") or ""), 80), "backends": bs}
+            if isinstance(info.get("models"), list):
+                engines[eid]["models"] = [printable(x, 100) for x in info["models"] if isinstance(x, str)][:100]
     mem = h.get("device_memory_gb") if isinstance(h.get("device_memory_gb"), dict) else {}
     mismatches: list[str] = []
     try:

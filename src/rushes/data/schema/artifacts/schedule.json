@@ -19,7 +19,11 @@
           "lane": {"type": ["string", "null"], "description": "cpu, gpu:<backend> or remote:<machine>; null before it is placed"},
           "waits_on": {"type": "array", "items": {"type": "string"}, "description": "while waiting: missing inputs, slot:<lane>, memory or placement"},
           "start": {"type": ["number", "null"]},
-          "end": {"type": ["number", "null"]}
+          "end": {"type": ["number", "null"]},
+          "engine": {"type": ["string", "null"], "description": "preflight-resolved engine for a heavy stage"},
+          "model": {"type": ["string", "null"], "description": "preflight-resolved model for a heavy stage"},
+          "decision": {"type": ["string", "null"], "description": "preflight lane decision"},
+          "waited_s": {"type": "number", "minimum": 0, "description": "remote cold-start wait"}
         }
       }
     }

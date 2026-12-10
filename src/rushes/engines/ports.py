@@ -239,6 +239,7 @@ class FnEngine:
         self.fn = fn
         self._probe: Callable[[str], bool] | None = None
         self._resolve: Callable[[dict, str], tuple[dict, str]] | None = None
+        self._required_models: Callable[[dict, str], tuple[str, ...]] | None = None
 
     def prober(self, fn: Callable[[str], bool]) -> Callable[[str], bool]:
         """Decorator: a live backend check (e.g. a one-tensor inference). Without one, every listed backend passes."""
@@ -250,6 +251,18 @@ class FnEngine:
         ones. `BoundEngine.params` applies it, so cache keys, records and `rushes doctor` see the resolved values."""
         self._resolve = fn
         return fn
+
+    def models(self, fn: Callable[[dict, str], tuple[str, ...]]) -> Callable[[dict, str], tuple[str, ...]]:
+        """Decorator naming the registry model ids required by already-resolved params on one backend.
+
+        A manifest may list several alternative weights. Preflight uses this hook to check only the concrete choice
+        (for example the BiRefNet model selected from ``model = "auto"``), locally and on a remote worker.
+        """
+        self._required_models = fn
+        return fn
+
+    def required_models(self, params: dict, backend: str) -> tuple[str, ...]:
+        return self._required_models(dict(params), backend) if self._required_models else manifest_models(self.manifest)
 
     def resolve_params(self, params: dict, backend: str) -> tuple[dict, str]:
         """``(params, why)``: the resolver's choice, or the params unchanged and "" without one."""
@@ -279,6 +292,26 @@ class FnEngine:
 
     def __call__(self, req: Any, ctx: EngineCtx) -> Any:
         return self.fn(req, ctx)
+
+
+def manifest_models(manifest: Manifest) -> tuple[str, ...]:
+    """Registry model ids declared in ``manifest.weights`` (``id:sha-prefix``), in manifest order."""
+    if manifest.isolation != "inproc":
+        return ()  # a subprocess plugin owns and preflights its weights
+    out: list[str] = []
+    for weight in manifest.weights:
+        model, sep, digest = weight.rpartition(":")
+        model_id = model and all(c.isalnum() or c in "._-" for c in model)
+        if sep and model_id and len(digest) >= 8 and all(c in "0123456789abcdef" for c in digest.lower()):
+            out.append(model)
+    return tuple(dict.fromkeys(out))
+
+
+def required_models(engine: Any, params: dict, backend: str) -> tuple[str, ...]:
+    """Registry models ``engine`` needs for resolved ``params`` on ``backend``; unwrap a remote engine."""
+    inner = getattr(engine, "inner", engine)
+    get = getattr(inner, "required_models", None)
+    return tuple(get(params, backend.removeprefix("remote:"))) if callable(get) else manifest_models(inner.manifest)
 
 
 PORTS: dict[str, Port] = {}
