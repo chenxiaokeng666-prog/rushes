@@ -1128,6 +1128,33 @@ def test_matte_stride_remote_proxy_contains_only_keyframes(worker_factory, clip,
         assert np.array_equal(a, b)
 
 
+def test_matte_stride_remote_range_past_the_rush_end_keys_the_last_decoded_frame(worker_factory, clip, tmp_path, monkeypatch):
+    """Regression (12-10, nasa-gavin-30): the range cache pads the last piece by ``overlap_s`` past the rush's end, so
+    the decode stops early (the rush's frames plus ``TAIL_CLONE`` clones). Like stride 1 and the local stride path, the
+    remote stride path keys the last frame it actually decoded instead of failing "yielded 59 of 65 matte keyframes"."""
+    pytest.importorskip("cv2")
+    import numpy as np
+
+    from rushes.engines import matte as mt
+    from rushes.engines.matte import TAIL_CLONE, MatteReq, read_alpha
+
+    monkeypatch.setattr(mt, "WARP_DISAGREEMENT", 2.0)
+    eng = _split_engine()
+    w = worker_factory(engines=["matte/fakesplit"])
+    remote = rm.RemoteEngine(eng, rm.Client(cfg(w.url)))
+    for stride, f0 in ((2, 13), (2, 14), (3, 13)):  # decoded count odd / even against the stride
+        req = MatteReq(rush=clip, f0=f0, f1=45, fps=30.0, stride=stride)  # the 1 s clip has 30 frames
+        rctx = EngineCtx("remote:cuda", tmp_path / f"r-{stride}-{f0}", {"temporal": 0.0}, lambda s: None)
+        rctx.scratch.mkdir()
+        got = remote.run(req, rctx)
+        lctx = EngineCtx("cpu", tmp_path / f"l-{stride}-{f0}", {"temporal": 0.0}, lambda s: None)
+        lctx.scratch.mkdir()
+        want = eng.run(req, lctx)
+        assert got.frames == want.frames == 30 + TAIL_CLONE - f0, (stride, f0)
+        for a, b in zip(read_alpha(got.alpha, raw=True), read_alpha(want.alpha, raw=True), strict=True):
+            assert np.array_equal(a, b), (stride, f0)
+
+
 def test_a_protocol_2_worker_is_refused_with_update_instructions():
     class Reply:
         def __enter__(self):
