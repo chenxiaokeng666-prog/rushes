@@ -441,6 +441,8 @@ def _process_children_from_proc(pid: int) -> set[int] | None:
 
 
 def _process_parent_map() -> dict[int, set[int]]:
+    if os.name == "nt":  # pragma: no cover - exercised on Windows
+        return _windows_process_parent_map()
     try:
         result = subprocess.run(  # noqa: S603 - fixed system process-inspection command
             ["ps", "-axo", "pid=,ppid="],
@@ -458,6 +460,49 @@ def _process_parent_map() -> dict[int, set[int]]:
         except ValueError:
             continue
         children.setdefault(parent, set()).add(pid)
+    return children
+
+
+def _windows_process_parent_map() -> dict[int, set[int]]:
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snapshot == ctypes.c_void_p(-1).value:
+        return {}
+    entry = ProcessEntry()
+    entry.dwSize = ctypes.sizeof(entry)
+    children: dict[int, set[int]] = {}
+    try:
+        found = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while found:
+            children.setdefault(int(entry.th32ParentProcessID), set()).add(int(entry.th32ProcessID))
+            found = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
     return children
 
 
@@ -488,17 +533,19 @@ def _process_groups(pids: Iterable[int]) -> set[int]:
     return groups
 
 
-def _kill_browser_tree(process: subprocess.Popen) -> None:
+def _kill_browser_tree(process: subprocess.Popen, tracked: set[int] | None = None) -> None:
+    tracked = set() if tracked is None else tracked
     if os.name == "nt":  # pragma: no cover - CI exercises POSIX process groups
-        try:
-            subprocess.run(  # noqa: S603 - fixed Windows process-tree termination command
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            pass
+        for pid in {process.pid, *tracked}:
+            try:
+                subprocess.run(  # noqa: S603 - fixed Windows process-tree termination command
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
         try:
             process.kill()
         except OSError:
@@ -506,7 +553,19 @@ def _kill_browser_tree(process: subprocess.Popen) -> None:
         process.communicate()
         return
 
-    descendants = _descendant_pids({process.pid})
+    if sys.platform.startswith("linux"):
+        if process.poll() is None:
+            try:
+                process.terminate()
+                process.communicate(timeout=1)
+                return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        else:
+            process.communicate()
+            return
+
+    descendants = tracked | _descendant_pids({process.pid})
     descendant_groups = _process_groups(descendants)
     try:
         os.killpg(process.pid, signal.SIGKILL)
@@ -549,12 +608,17 @@ def _run_browser(request: dict, timeout_ms: int) -> dict:
             start_new_session=os.name == "posix",
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,  # type: ignore[attr-defined]
         )
+        tracked: set[int] = set()
         try:
-            process.communicate(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            raise TimeoutError(f"local HTML card exceeded its {timeout_ms} ms deadline") from None
+            while process.poll() is None:
+                if not sys.platform.startswith("linux"):
+                    tracked.update(_descendant_pids({process.pid}))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"local HTML card exceeded its {timeout_ms} ms deadline")
+                time.sleep(min(0.02, remaining))
         finally:
-            _kill_browser_tree(process)
+            _kill_browser_tree(process, tracked)
         if process.returncode or not result_path.is_file():
             raise RuntimeError("local HTML browser worker failed")
         result = json.loads(result_path.read_text())

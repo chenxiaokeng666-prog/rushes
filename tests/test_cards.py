@@ -423,6 +423,24 @@ def test_browser_info_deadline_kills_a_wedged_start_process_group(tmp_path, monk
         os.killpg(group, 0)
 
 
+def test_worker_exit_kills_a_detached_child(tmp_path, monkeypatch):
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux subreaper test")
+
+    from rushes.cards import _run_browser
+
+    marker = tmp_path / "detached-pid"
+    monkeypatch.setenv("_RUSHES_TEST_CARDS_DETACHED_CHILD", str(marker))
+
+    _run_browser({"operation": "info"}, 2_000)
+
+    pid = int(marker.read_text())
+    deadline = time.monotonic() + 2
+    while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not Path(f"/proc/{pid}").exists()
+
+
 def _process_label(pid: int) -> str:
     if sys.platform.startswith("linux"):
         try:
