@@ -449,6 +449,38 @@ def join_audio(segments: list[tuple], fps: float, dst: Path, channels: int = 1) 
     tmp.replace(dst)
 
 
+def trim_audio(src: Path, start: float, frames: int, fps: float, dst: Path) -> None:
+    """Cut one output-frame range from ``src`` to PCM, padding its tail so delivery gets exactly ``frames / fps``.
+
+    Showcase uses this beside :func:`compose_window`: picture keeps its original output timestamps while the selected
+    audio range starts at zero for the range delivery encode.
+    """
+    duration = frames / fps
+    tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    result = ff.ffmpeg(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-ss",
+            f"{start:.9f}",
+            "-i",
+            str(src),
+            "-af",
+            f"apad,atrim=end={duration:.9f},asetpts=N/SR/TB",
+            "-c:a",
+            "pcm_f32le",
+            str(tmp),
+        ]
+    )
+    if result.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"trimming {src.name} for a render range failed:\n{result.stderr[-1500:]}")
+    tmp.replace(dst)
+
+
 def edge_fades(fade_in: float, fade_out: float, start_s: float, edit_s: float) -> list[str]:
     """The picture fade-up and fade-down of the edit (``edl.json`` ``fade_in_s`` / ``fade_out_s``: the source had no room
     for the lead-in or tail beat), as ffmpeg filters on the output timeline: the edit runs ``start_s`` (an intro before it)

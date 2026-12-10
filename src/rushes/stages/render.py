@@ -145,11 +145,14 @@ def window_path(
     dst: Path | None = None,
     choices: list[EncoderChoice] | None = None,
     audio_bitrate: str | None = None,
+    frame_range: tuple[int, int] | None = None,
 ) -> dict:
     """Mezzanine/source pieces -> windows (overlays, captions last) -> FFV1 parts (+ bumper parts) -> one encode.
 
     ``dst`` (default ``out/master.mp4``), ``choices`` (default the profile's delivery encoders) and ``audio_bitrate``
-    (default ``render.audio_bitrate``) let the draft tier (``rushes.draft``) render the same windows to its own proxy."""
+    (default ``render.audio_bitrate``) let the draft tier (``rushes.draft``) render the same windows to its own proxy.
+    ``frame_range`` renders only that original output-frame interval (showcase); overlays, captions and moves keep
+    their original timestamps while its delivery starts at zero."""
     master = dst or ctx.o("master.mp4")
     fps = output_fps(edl, ing)
     r = fps_rational(fps)
@@ -214,7 +217,25 @@ def window_path(
     windows = split_windows(float(edl["runtime"]), fps, [*overlays, *blur])
     windows = _without_intro_gap(windows, intro_decision, fps)
     windows = limit_runs(windows, [p.f0 for p in pieces], fps, int(MAX_RUNS))  # bounded decoders per window
+    selected = None
+    if frame_range is not None:
+        lo, hi = (int(value) for value in frame_range)
+        total = round(float(edl["runtime"]) * fps)
+        lo, hi = max(0, lo), min(total, hi)
+        if hi <= lo:
+            raise StageFailed(f"render range {lo}-{hi} is empty", kind="gate_failed")
+        selected = (lo, hi)
+        windows = [
+            Window(max(lo, w.f0) / fps, min(hi, w.f1) / fps, max(lo, w.f0), min(hi, w.f1), w.overlays)
+            for w in windows
+            if w.f0 < hi and lo < w.f1
+        ]
     edit_frames = sum(w.frames for w in windows)
+    if selected and not edit_frames:
+        raise StageFailed(
+            f"render range {selected[0]}-{selected[1]} contains only the configured intro",
+            kind="gate_failed",
+        )
     parts: list[tuple[Path, int]] = []
     for i, w in enumerate(windows):
         dst = rd / f"window_{i:04d}.mkv"
@@ -227,9 +248,15 @@ def window_path(
         ctx.events.progress(fraction=0.8 * done / max(1, edit_frames), piece=i, pieces=len(windows), frames=done)
     mix = master_audio(ctx)
     timeline_frames = round(float(edl["runtime"]) * f)
-    audio_segments: list[tuple] = [(mix, timeline_frames)]
+    spans: list[list[int]] = []
+    for w in windows:
+        if spans and spans[-1][1] == w.f0:
+            spans[-1][1] = w.f1
+        else:
+            spans.append([w.f0, w.f1])
+    audio_segments: list[tuple] = [(mix, hi - lo, lo) for lo, hi in spans] if selected else [(mix, timeline_frames)]
     bumper_frames = intro_frames = timeline_intro_frames = 0
-    tail_n = tail_pad_frames(edl, fps)
+    tail_n = 0 if selected else tail_pad_frames(edl, fps)
     if tail_n and windows:  # the speech runs straight on in the source: hold the last picture, silent, after the last word
         one, hold = rd / "tail_pad_one.mkv", rd / "tail_pad.mkv"
         wl = windows[-1]
@@ -238,7 +265,7 @@ def window_path(
         bumper_frames += tail_n
         parts.append((hold, tail_n))
         audio_segments.append((None, tail_n))
-    for role, clip in _bumpers(ctx):  # intro/outro: lossless parts at the head/tail, audio joined as PCM
+    for role, clip in [] if selected else _bumpers(ctx):  # a selected edit range never includes delivery bumpers
         n = conform_bumper(clip, sources, enc, rd / f"{role}.mkv")
         bumper_frames += n
         if role == "intro":
@@ -261,7 +288,7 @@ def window_path(
         else:
             parts.append((rd / f"{role}.mkv", n))
             audio_segments.append((clip, n))
-    pad_n = lead_pad_frames(edl, fps)
+    pad_n = 0 if selected else lead_pad_frames(edl, fps)
     if pad_n and windows and not intro_frames:  # no room before the first word, and no user intro in front of the edit
         one, hold = rd / "intro_pad_one.mkv", rd / "intro_pad.mkv"
         w0 = windows[0]  # its first frame, plan and overlays included, without captions: held, in front of the edit
@@ -272,9 +299,9 @@ def window_path(
         parts.insert(0, (hold, pad_n))
         audio_segments.insert(0, (None, pad_n))
     audio = mix
-    if bumper_frames:
+    if selected or bumper_frames:
         ch = int((audio_streams(probe(audio)) or [{}])[0].get("channels") or 1)
-        audio = rd / "audio_full.wav"
+        audio = rd / ("audio_range.wav" if selected else "audio_full.wav")
         join_audio(audio_segments, fps, audio, ch)
     listing = rd / "joined.ffconcat"
     concat_windows(parts, fps, listing)
@@ -296,7 +323,10 @@ def window_path(
                     audio_bitrate=audio_bitrate or ctx.p("render.audio_bitrate", "384k"),
                     colour=colour,
                     fades=edge_fades(
-                        float(edl.get("fade_in_s") or 0), float(edl.get("fade_out_s") or 0), intro_frames / f, edit_frames / f
+                        float(edl.get("fade_in_s") or 0) if not selected or selected[0] == 0 else 0.0,
+                        float(edl.get("fade_out_s") or 0) if not selected or selected[1] == timeline_frames else 0.0,
+                        intro_frames / f,
+                        (edit_frames if selected else timeline_frames) / f,
                     ),
                 )
                 used = {"accel": choice.accel, "encoder": choice.encoder}
@@ -310,7 +340,7 @@ def window_path(
     if used is None:
         raise last or StageFailed("delivery encode failed")
     ctx.events.progress(fraction=1.0, frames=frames, message="delivery encode")
-    return {
+    result = {
         "encoder": used,
         "path": "windows",
         "windows": len(windows),
@@ -324,6 +354,9 @@ def window_path(
         "timeline_intro_frames": timeline_intro_frames,
         "intro_place": (intro_decision or {}).get("place", "start"),
     }
+    if selected:
+        result["frame_range"] = list(selected)
+    return result
 
 
 def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colour: Colour) -> dict:

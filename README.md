@@ -48,6 +48,16 @@ B-roll), linked to its unedited source and licence. Re-make it with the profile 
 |---|---|---|---|---|
 | interview with screen B-roll | _coming soon_ | | | _attribution goes here_ |
 
+When the first example lands, reproduce it without putting footage in the checkout:
+
+```bash
+rushes examples fetch <slug>   # public source files -> verified user cache
+rushes showcase <run>          # deterministic 60-90 s layer-by-layer reel
+```
+
+Then compare the run's decisions and QA measurements with the recorded result: `rushes examples check <slug> <run>`.
+See the [example reproduction guide](docs/how-to/reproduce-examples.md).
+
 ## What it is
 
 Making a video from raw takes means a dozen separate jobs: sync, transcribe, cut silences and retakes, fix the sound,

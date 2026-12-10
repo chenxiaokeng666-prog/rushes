@@ -312,6 +312,7 @@ class Ctx:
     events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
     model_notices: set[str] = field(default_factory=set)  # this run's model notices and markers (cleared by _run)
     no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
+    apply_take_profile: bool = True  # historical consumers can use their recorded resolved profile without current edits
     serial: bool = False  # ``rushes run --serial``: one stage at a time in STAGE_NAMES order (ADR 0020)
     _shared: dict = field(default_factory=dict, repr=False)  # what every stage's view of the run shares (caps)
     # called by the engine layer before an engine runs on a backend (``BoundEngine.attempt``): the runner re-admits the
@@ -322,6 +323,8 @@ class Ctx:
         """Per-take profile values (edits.json ``profile``, written by ``rushes feedback apply`` or by hand) are
         layered over the profile here, so every command on this take (run, status, signoff, review-pack) sees the same
         values and the stage keys follow them through the normal cache."""
+        if not self.apply_take_profile:
+            return
         f = Path(self.take) / "edits.json"
         if f.exists():
             values = read_artifact(f, "edits").get("profile") or {}
@@ -614,6 +617,7 @@ def load_state(ctx: Ctx) -> dict:
         "schema": STATE_SCHEMA,
         "take": str(ctx.take),
         "profile": ctx.profile.name,
+        "profile_values": ctx.profile.values,
         "created": now(),
         "stages": {},
         "history": [],
@@ -628,6 +632,9 @@ def load_state(ctx: Ctx) -> dict:
     if st.get("schema") not in (STATE_SCHEMA, 2):
         note = f"state schema {st.get('schema', 1)} -> {STATE_SCHEMA}: every stage re-runs"
         return {**fresh, "created": st.get("created", fresh["created"]), "history": st.get("history", []), "notes": [note]}
+    # A later showcase must use the effective values of this run, including --set and per-take edits. The profile name
+    # alone cannot reproduce a custom path or command-line override.
+    st["profile_values"] = ctx.profile.values
     return st
 
 

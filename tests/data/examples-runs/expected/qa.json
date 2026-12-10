@@ -1,0 +1,6 @@
+{
+  "pass": true,
+  "gates": {"loudness": true, "frame_count": true},
+  "failed": [],
+  "info": {"loudness": {"I": -14.0}}
+}

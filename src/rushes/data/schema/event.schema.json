@@ -448,6 +448,7 @@
           },
           "kind": {
             "enum": [
+              "bad_input",
               "engine_unavailable",
               "gate_failed",
               "internal",
@@ -567,6 +568,7 @@
           },
           "kind": {
             "enum": [
+              "bad_input",
               "engine_unavailable",
               "gate_failed",
               "internal",
