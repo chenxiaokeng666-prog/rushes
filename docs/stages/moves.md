@@ -14,7 +14,8 @@ placed on something the speaker says, and its reason says what, in his words:
   (`key_point`, `emphasis`, `number`, `punchline`, `turn`) per kept sentence. A sentence needs `moves.min_salience`
   (subtle 0.5) to get a move; everything under it is left alone.
 - **How it is said** (`rushes.picture.prosody`, cheap and CPU only: the cut stage's RMS envelope plus a short
-  autocorrelation pitch estimate on the voice track): a pause of 0.4 s or more before the sentence, a loudness peak and
+  autocorrelation pitch estimate on `voice.wav`, a stage input, resampled to 16 kHz in blocks and processed in chunks; the
+  lowest strong autocorrelation peak wins, so a loud second harmonic is not read as an octave error): a pause of 0.4 s or more before the sentence, a loudness peak and
   a pitch peak (each at least 0.75 standard deviations above the take's usual sentence). The strongest cue adds up to
   0.15 to the salience, and only when the salience is already 0.2 or more: delivery can tip a borderline point over the
   line, never make a flat sentence a point. The cues that did are named in the reason.
@@ -23,8 +24,7 @@ placed on something the speaker says, and its reason says what, in his words:
 |---|---|---|
 | **Punch-in** (cut-in) | a salient sentence starts within 2.5 s of a jump cut (a piece start): the framing tightens for that piece and the cut back to wide is covered by the same change | `punch-in on a key point: 'The key thing to take away...' (after a 0.9 s pause, pitch peak)` |
 | **Push-in** | a face piece of at least 6 s with a salient sentence in it: an eased push toward the face that starts at least 1 s before the sentence and ends on the piece's last frame, so it resets at the cut | `push-in before the number '1.5 degrees'; 4% over 7.2 s toward the face` |
-| **Ken Burns** | a screen piece (a face track with no face) of at least 6 s while a salient sentence is said | `ken-burns on the screen during a turn in the argument: 'But it turns out that...'` |
-| **Cover** | a jump cut where a retake, filler or false start was cut, with nothing salient to land on: still covered, ranked after every real moment | `punch-in covering the jump cut where a retake was cut: '...'` |
+| **Ken Burns** | a screen piece (a face track with no face) of at least 6 s with a salient sentence in it: the push starts 1 s before the sentence (or before its part in this piece) and ends on the piece's last frame | `ken-burns on the screen during a turn in the argument: 'But it turns out that...'` |
 
 Every move records its moment (`moment`: sentence id, score, salience reason, cues, text, delivery cues) in
 `work/moves.json`.
@@ -36,7 +36,7 @@ Every move records its moment (`moment`: sentence id, score, salience reason, cu
   framing.
 - **Jump cuts are covered by the quiet category, not by more moves.** Moves are rare on purpose, so the jump cuts
   between them are handled by **cut covers** (below). `moves_jump_cuts` only checks cuts with no exemption and no
-  dissolve, so the gate stays honest: it still fails when a planned cover does not change the framing.
+  dissolve, so the gate stays honest: it still fails when a planned cover does not change the framing, and when a cut recorded as `no visible jump` carries a measured face jump (`cuts[].jump_px`) of 6 px or more. Without a face engine every cut records `no face track`; without `salience.json` no move is placed but the covers still are.
 - **Ken Burns text cap.** Capped where on-screen text would go soft. With OCR line heights (scan) under 18 output
   pixels the move stays lossless; without that evidence it is lossless only, up to the headroom: a 4K or 1440p screen
   on a 1080p master still moves, an equal-size screen gets no Ken Burns.
@@ -59,7 +59,7 @@ at 1080p) and chooses:
 | 6-30 px | a **2-frame dissolve** (a morph cut): the last frame before and the first after the cut are mixed 2/3 + 1/3 and 1/3 + 2/3; no frame is added or lost, audio sync is untouched | `cover:...` `2-frame dissolve: the face jumps 11 px at the cut (1080p)` |
 | 30 px and up | a **static reframe**: the piece after the cut is held at a fixed scale (subtle 1.07x, energetic 1.10x, within the headroom cap), centred on the face, then the next cut returns to wide, so framings alternate; no animation | `cover:...` `static reframe 1.07x: the face jumps 58 px at the cut (1080p)` |
 
-A static reframe needs room: a piece that already has a move, a neighbour whose framing would then match, or a scale
+A cut where a retake, filler or false start was cut is always covered (a dissolve at least, even when the face did not move), whatever `max_per_min` and `min_gap_s` say. A static reframe needs room: a piece that already has a move, a neighbour whose framing would then match, or a scale
 cap under 1.04x fall back to a dissolve. Chapter starts, screen pieces and cuts hidden under the opaque part of a
 B-roll span get no cover (a cover under a span's opaque part is dropped; a hidden cut is exempt as before). Covers are
 decisions with ids `cover:<hash>`, listed in the review pack's moves section next to the moves; rejecting one writes

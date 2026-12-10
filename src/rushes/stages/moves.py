@@ -116,22 +116,35 @@ def _covered(ctx: Ctx) -> list:
     return [[int(s["f0"]), int(s["f1"]), str(s["id"]), round(float(s.get("fade") or 0.0) * fps)] for s in load_spans(ctx)]
 
 
+def _voice_16k(path):  # noqa: ANN001, ANN202
+    """The voice track as mono float32 at 16 kHz, read in blocks (a long take at 48 kHz is never held as float64)."""
+    import numpy as np  # noqa: PLC0415
+    import soundfile as sf  # noqa: PLC0415
+    from scipy.signal import resample_poly  # noqa: PLC0415
+
+    info = sf.info(str(path))
+    up, down = 16000, int(info.samplerate)
+    g = np.gcd(up, down)
+    parts = []
+    for b in sf.blocks(str(path), blocksize=down * 30, dtype="float32", always_2d=True):
+        m = b.mean(axis=1)
+        parts.append(resample_poly(m, up // g, down // g).astype("float32") if down != up else m)
+    return np.concatenate(parts) if parts else np.zeros(0, "float32")
+
+
 def delivery(ctx: Ctx, sentences: list[dict], words: list[dict]) -> dict[int, dict]:
     """How each sentence is said (pause before, loudness peak, pitch peak) from the voice track, cheap and on the CPU:
     the cut stage's own RMS envelope and a short autocorrelation pitch estimate. Nothing without a voice track."""
-    import numpy as np  # noqa: PLC0415
-    import soundfile as sf  # noqa: PLC0415
 
     from .. import trims  # noqa: PLC0415
     from ..picture import prosody  # noqa: PLC0415
 
     env = pitch = None
+    voice = ctx.w("voice.wav")  # always from ingest's voice track (never a derived copy that could go stale)
     try:
-        if ctx.w("voice.wav").exists():
-            env = trims.envelope_file(ctx.w("voice.wav"), 0.01)
-            small = ctx.w("voice16.wav")
-            x, rate = sf.read(str(small if small.exists() else ctx.w("voice.wav")), dtype="float32", always_2d=False)
-            pitch = prosody.pitch_track(np.asarray(x), int(rate))
+        if voice.exists():
+            env = trims.envelope_file(voice, 0.01)
+            pitch = prosody.pitch_track(_voice_16k(voice), 16000)
     except Exception as e:  # noqa: BLE001 - delivery only tips borderline sentences; what is said still drives the moves
         log(f"moves: no delivery cues ({type(e).__name__}: {e}); using what is said and the pauses only")
         env = pitch = None
@@ -142,7 +155,8 @@ def _inputs(ctx: Ctx) -> list:
     # move_edits writes work/edits_moves.json while the key is computed (as captions does with edits_captions.json)
     from .broll import broll_input  # noqa: PLC0415
 
-    return [ctx.w(f"{n}.json") for n in INPUTS] + move_edits(ctx) + broll_input(ctx)
+    voice = [ctx.w("voice.wav")] if ctx.w("voice.wav").exists() else []  # the delivery cues read the voice track
+    return [ctx.w(f"{n}.json") for n in INPUTS] + voice + move_edits(ctx) + broll_input(ctx)
 
 
 @stage(

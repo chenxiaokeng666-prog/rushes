@@ -51,7 +51,6 @@ DISSOLVE_FRAMES = 2  # the two frames around the cut are mixed (a morph cut): no
 EDGE_S = 1.0  # the face is compared over this long before and after the cut
 OPEN_S = 2.5  # a cut-in lands on a salient sentence that starts within this many seconds of the piece start
 PUSH_LEAD_S = 1.0  # a push-in starts at least this long before the salient sentence it builds toward
-COVER_SCORE = 0.3  # a cut after a retake / filler / false start with nothing salient: covered, but after every real moment
 STRONG = 0.75  # a moment at least this strong takes the larger punch-in scale
 PUNCH_GAP = 0.02  # two punch-in scales differ by at least this
 EYE_LINE = 0.4  # eyes sit this far down the face box
@@ -216,11 +215,13 @@ def plan(
     cap = math.floor(head * max_up * 1e6) / 1e6 if cfg.get("over_headroom", "cap") == "cap" else math.inf
     if faces is None:
         out.warnings.append("no face track (no face engine): no subject is known, so no moves were placed")
+        out.cuts = [
+            {"f": int(p["f0"]), "out": _round(p["out0"]), "exempt": "no face track (no face engine)"} for p in pieces[1:]
+        ]  # every cut keeps a recorded reason
         return out
     if salience is None:
         out.warnings.append("no salience (work/salience.json): moves follow what is said, so none were placed")
-        return out
-    sal = {int(x["id"]): x for x in salience}
+    sal = {int(x["id"]): x for x in salience or []}
     pro = {int(k): v for k, v in (prosody or {}).items()}
 
     def capped(s: float) -> float:
@@ -292,8 +293,6 @@ def plan(
                 mo = opening(i)
                 if mo:
                     cands.append({"kind": "punch-in", "k": k, "score": mo["score"], "mo": mo, "t": i["o0"]})
-                elif i["after"]:  # a visible jump (a retake, filler or false start was cut here) with nothing salient
-                    cands.append({"kind": "punch-in", "k": k, "score": COVER_SCORE, "mo": None, "t": i["o0"]})
             mo = inside(i)
             if mo and dur >= S.push_dur[0]:
                 t_m = i["o0"] + (mo["t0"] - i["a"])
@@ -309,9 +308,11 @@ def plan(
                                   "length": length})  # fmt: skip
         else:
             mo = over(i)
-            if mo and dur >= S.push_dur[0]:
-                cands.append({"kind": "ken-burns", "k": k, "score": mo["score"], "mo": mo, "t": i["o1"] - min(dur, S.push_dur[1]),
-                              "length": min(dur, S.push_dur[1])})  # fmt: skip
+            if mo and dur >= S.push_dur[0]:  # the push starts just before the sentence (or its part in this piece)
+                t_m = i["o0"] + max(0.0, mo["t0"] - i["a"])
+                length = max(S.push_dur[0], min(dur, i["o1"] - (t_m - PUSH_LEAD_S)))
+                cands.append({"kind": "ken-burns", "k": k, "score": mo["score"], "mo": mo, "t": i["o1"] - length,
+                              "length": length})  # fmt: skip
 
     # accepted best first under: moves.max_per_min in any 60 s, the minimum gap, one move per piece, no two punch-ins
     # side by side (a punch-in is covered back to wide by the next cut), a push-in keeps room under the next punch-in
@@ -368,7 +369,7 @@ def plan(
         span = (dur - S.push_dur[0]) / max(1e-9, S.push_dur[1] - S.push_dur[0])
         if c["kind"] == "punch-in":
             ctr = _centre(i["box"], scale[k])
-            why = _say("punch-in", mo, W) if mo else _cover_say(i, S_of, p)
+            why = _say("punch-in", mo, W)
             m = _move("punch-in", k, p, int(p["f0"]), f1, scale[k], scale[k], ctr, ctr, "hold", why, c["score"], head)
             m["cands"] = [{"scale": round(lo_p, 4), "score": round(1 - c["score"], 3)}, {"scale": round(hi_p, 4), "score": round(c["score"], 3)}]  # fmt: skip
         elif c["kind"] == "push-in":
@@ -476,6 +477,8 @@ def plan(
         elif step < MIN_STEP - 1e-9:
             why = seen.get(k, NO_COVER)
         cut = {"f": f, "out": _round(pieces[k]["out0"]), "exempt": why}
+        if i["kind"] == "face" and prev["kind"] == "face":
+            cut["jump_px"] = round(_face_jump(prev["edge1"], i["edge0"]), 1)
         if f in dis_at and why is None:
             cut["cover"] = "dissolve"
         out.cuts.append(cut)
@@ -581,7 +584,8 @@ def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head, punch_ok):
         if abs(start[k] - end[k - 1]) >= MIN_STEP - 1e-9:
             continue  # the framing already changes across this cut
         delta = _face_jump(prev["edge1"], i["edge0"])
-        if delta < SEE_PX:
+        forced = i["after"]  # a retake / filler / false start was cut here: covered whatever the jump
+        if delta < SEE_PX and not forced:
             seen[k] = f"no visible jump (the face moves {delta:.0f} px at 1080p)"
             continue
         p = pieces[k]
@@ -590,7 +594,9 @@ def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head, punch_ok):
         score = min(1.0, delta / (2 * STATIC_PX))
         if delta >= STATIC_PX and room:
             c = _centre(i["box"], cov)
-            why = f"static reframe {cov:.2f}x: the face jumps {delta:.0f} px at the cut (1080p)"
+            why = f"static reframe {cov:.2f}x: the face jumps {delta:.0f} px at the cut (1080p)" + (
+                f"; a {forced} was cut here" if forced else ""
+            )
             m = _move("cut-cover", k, p, int(p["f0"]), int(p["f1"]), cov, cov, c, c, "hold", why, score, head)
             m["cover"], m["jump_px"] = "static", round(delta, 1)
             covers.append(m)
@@ -602,8 +608,10 @@ def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head, punch_ok):
             seen[k] = NO_COVER
             continue
         why = f"{DISSOLVE_FRAMES}-frame dissolve: the face jumps {delta:.0f} px at the cut (1080p)" + (
-            "" if delta < STATIC_PX else ", no room for a static reframe next to the neighbouring framing"
+            f"; a {forced} was cut here" if forced else ""
         )
+        if delta >= STATIC_PX:
+            why += ", no room for a static reframe next to the neighbouring framing"
         o = float(p["out0"])
         dissolves.append(
             {"kind": "dissolve", "piece": k, "f": f, "f0": f - 1, "f1": f + 1, "frames": DISSOLVE_FRAMES,
@@ -708,12 +716,6 @@ def _say(kind: str, mo: dict, words: list[dict], secs: float = 0.0, s1: float = 
     elif kind == "ken-burns":
         text += f"; {(s1 - 1) * 100:.0f}% over {secs:.1f} s (text-legibility cap {lim:.2f}x)"
     return text
-
-
-def _cover_say(i: dict, S_of: dict[int, dict], p: dict) -> str:
-    first = next((S_of[s] for s in p.get("sids") or [] if s in S_of), None)
-    q = f": '{_quote(str(first.get('text') or ''))}'" if first else ""
-    return f"punch-in covering the jump cut where a {i['after']} was cut{q}"
 
 
 def opaque_ranges(covered: list) -> list[tuple[int, int, str]]:
@@ -834,6 +836,12 @@ def gates(doc: dict) -> tuple[dict[str, bool], dict]:
         for c in doc.get("cuts") or []
         if c.get("exempt") is None and c.get("cover") != "dissolve" and abs(sc[c["f"]] - sc[c["f"] - 1]) < MIN_STEP - 1e-9
     ]
+    liars = [  # a cut recorded as invisible must be one: no cut with a visible face jump may hide behind that reason
+        c["f"]
+        for c in doc.get("cuts") or []
+        if str(c.get("exempt") or "").startswith("no visible jump") and float(c.get("jump_px") or 0) >= SEE_PX
+    ]
+    same = sorted({*same, *liars})
     g = {"moves_smooth": smooth, "moves_softness": up <= max_up + 1e-9, "moves_jump_cuts": not same}
     info = {
         "moves": {

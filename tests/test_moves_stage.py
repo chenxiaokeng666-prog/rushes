@@ -202,3 +202,27 @@ def test_the_stage_reads_delivery_from_the_voice_track(tmp_path):
     sf.write(str(ctx.w("voice.wav")), (0.1 * np.random.default_rng(1).standard_normal(16000 * 40)).astype("float32"), 16000)
     _events(ctx)
     assert read_artifact(ctx.w("moves.json"), "moves")["moves"]
+
+
+def test_the_voice_track_is_a_moves_input_so_a_new_track_re_plans(tmp_path):
+    import numpy as np
+    import soundfile as sf
+
+    ctx = _run_folder(tmp_path)
+    st = load_stages()["moves"]
+    assert ctx.w("voice.wav") not in st.input_paths(ctx)
+    sf.write(str(ctx.w("voice.wav")), np.zeros(16000, "float32"), 16000)
+    assert ctx.w("voice.wav") in st.input_paths(ctx)
+
+
+def test_delivery_reads_a_48k_voice_track_in_blocks(tmp_path):
+    import numpy as np
+    import soundfile as sf
+
+    from rushes.stages.moves import _voice_16k
+
+    p = tmp_path / "v.wav"
+    t = np.arange(48000 * 3) / 48000
+    sf.write(str(p), (0.3 * np.sin(2 * np.pi * 200 * t)).astype("float32"), 48000)
+    x = _voice_16k(p)
+    assert abs(len(x) - 16000 * 3) <= 2 and x.dtype == np.float32

@@ -151,8 +151,9 @@ def test_a_visible_cut_after_a_retake_is_covered_even_with_nothing_salient_said(
     sents = [*sentences_for(pieces), {"id": 9, "t0": pieces[1]["src0"] - 0.8, "t1": pieces[1]["src0"] - 0.1}]
     plan = plan_(pieces, words_for(pieces), face_track(pieces), FPS, cfg(), chapters=[], flags=flags, sentences=sents,
                  cut_sids=[9], salience=salience_for(pieces, [0, 0, 0]))  # fmt: skip
-    (m,) = [m for m in plan.moves if m["kind"] == "punch-in"]
-    assert "where a retake was cut" in m["reason"] and m["scale0"] == M.STYLES["subtle"].punch[1] and "moment" not in m
+    assert not [m for m in plan.moves if m["kind"] == "punch-in"]  # not a move: a cut cover (quiet, always placed)
+    (c,) = [*plan.dissolves, *(m for m in plan.moves if m["kind"] == "cut-cover")]
+    assert "retake" in c["reason"] and c["id"].startswith("cover:")
 
 
 def test_push_in_on_long_wide_piece_toward_the_face():

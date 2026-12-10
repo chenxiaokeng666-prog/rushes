@@ -54,3 +54,28 @@ def test_without_audio_only_pauses_count():
     pr = P.sentence_prosody(sents, words, None, None)
     assert pr[5]["cues"] == ["after a 1.2 s pause"] and pr[5]["lift"] == 1.0
     assert pr[3]["lift"] == 0.0
+
+
+def test_a_strong_second_harmonic_is_not_an_octave_high_pitch():
+    t = np.arange(RATE) / RATE
+    x = 0.3 * np.sin(2 * np.pi * 120 * t) + 0.5 * np.sin(4 * np.pi * 120 * t)  # the 2nd harmonic is louder
+    hz = P.pitch_track(x, RATE)
+    v = hz[hz > 0]
+    assert len(v) and abs(float(np.median(v)) - 120.0) < 8
+
+
+def test_a_nan_in_the_envelope_does_not_disable_the_take_wide_scores():
+    from rushes.trims import envelope
+
+    sents, words, x = _take()
+    env = envelope(x, RATE, 0.01)
+    env[int(sents[2]["t0"] * 100) + 3] = np.nan
+    pr = P.sentence_prosody(sents, words, env, P.pitch_track(x, RATE))
+    assert pr[5]["lift"] > 0.5 and any("loudness" in c for c in pr[5]["cues"])
+
+
+def test_the_pitch_track_is_chunked_and_gives_the_same_answer():
+    x = np.concatenate([tone(150 + 5 * i, 1.0, 0.2) for i in range(8)])
+    whole = P.pitch_track(x, RATE)
+    assert len(whole) > 300
+    assert np.array_equal(whole, P.pitch_track(x, RATE, chunk_frames=37))

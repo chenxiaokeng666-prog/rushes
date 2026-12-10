@@ -179,3 +179,65 @@ def test_rejecting_a_cover_vetoes_exactly_it(tmp_path):
     a_ids = {m["id"] for m in after["moves"]} | {d["id"] for d in after["dissolves"]}
     b_ids = {m["id"] for m in before["moves"]} | {d["id"] for d in before["dissolves"]}
     assert a_ids == b_ids - {c["id"]}
+
+
+# ------------------------------------------------------------------ review findings (Codex, 01ae85f)
+
+
+def test_a_cut_after_a_retake_is_always_covered_whatever_the_density():
+    """The retake cover is a cut cover, not a move: min_gap_s and the per-minute cap never drop it."""
+    pieces = make_pieces([3.0] * 6)
+    flags = {"90": ["retake"], "91": ["retake"]}
+    sents = [*sentences_for(pieces), {"id": 90, "t0": pieces[1]["src0"] - 0.8, "t1": pieces[1]["src0"] - 0.1},
+             {"id": 91, "t0": pieces[3]["src0"] - 0.8, "t1": pieces[3]["src0"] - 0.1}]  # fmt: skip
+    p = M.plan(pieces, words_for(pieces), track(pieces, [box()] * 6), FPS, cfg(min_gap_s=60, max_per_min=1), chapters=[],
+               flags=flags, sentences=sents, cut_sids=[90, 91], salience=salience_for(pieces, [0] * 6))  # fmt: skip
+    cut = {c["f"]: c for c in p.cuts}
+    for k in (1, 3):  # the face did not even move: a retake was cut here, so it is covered anyway
+        c = cut[pieces[k]["f0"]]
+        assert c["exempt"] is None, c
+    covers = [m for m in p.moves if m["kind"] == "cut-cover"] + p.dissolves
+    assert len(covers) == 2 and all("retake" in x["reason"] for x in covers)
+    assert all(M.gates(p.doc())[0].values())
+
+
+def test_missing_salience_and_missing_faces_still_record_every_cut():
+    pieces = make_pieces([3.0] * 4)
+    p = M.plan(pieces, words_for(pieces), track(pieces, [box(), box(0.03), box(0.03), box(0.03)]), FPS, cfg(), chapters=[])
+    assert [m["kind"] for m in p.moves] == ["cut-cover"] and len(p.cuts) == 3  # covers need no salience
+    assert any("salience" in w for w in p.warnings)
+    q = M.plan(pieces, words_for(pieces), None, FPS, cfg(), chapters=[])
+    assert len(q.cuts) == 3 and all(c["exempt"] and "no face" in c["exempt"] for c in q.cuts)
+    assert all(M.gates(q.doc())[0].values())
+
+
+def test_the_gate_fails_a_visible_jump_that_claims_to_be_invisible():
+    pieces = make_pieces([3.0] * 3)
+    doc = plan(pieces, [box(), box(0.03), box(0.03)]).doc()
+    assert all(M.gates(doc)[0].values())
+    doc["moves"], doc["dissolves"] = [], []  # the cover is gone, the cut now says nothing visible happened
+    doc["cuts"][0]["exempt"] = "no visible jump (the face moves 1 px at 1080p)"
+    assert not M.gates(doc)[0]["moves_jump_cuts"]  # its recorded jump is 58 px
+
+
+def test_ken_burns_follows_an_early_salient_sentence():
+    pieces = make_pieces([20.0])
+    fz = [{"t": i / 2, "box": None} for i in range(60)]
+    sents = sentences_for(pieces)
+    sents[0] |= {"t0": pieces[0]["src0"] + 0.2, "t1": pieces[0]["src0"] + 1.2}
+    p = M.plan(pieces, words_for(pieces), fz, FPS, cfg(), chapters=[], sentences=sents, salience=salience_for(pieces, [0.9]))
+    (m,) = [m for m in p.moves if m["kind"] == "ken-burns"]
+    assert m["out0"] <= 0.2 + 1.0 + 1e-6  # it starts at the point, not 12 s before the cut
+    assert m["f1"] == pieces[0]["f1"]
+
+
+def test_ken_burns_on_a_sentence_split_across_a_cut():
+    pieces = make_pieces([10.0, 10.0])
+    fz = [{"t": i / 2, "box": None} for i in range(80)]
+    sents = sentences_for(pieces)
+    sents[0] |= {"t0": pieces[1]["src0"] - 1.0, "t1": pieces[1]["src0"] + 3.0}  # starts in piece 0, ends in piece 1
+    p = M.plan(pieces, words_for(pieces), fz, FPS, cfg(min_gap_s=0), chapters=[], sentences=sents,
+               salience=salience_for(pieces, [0.9, 0]))  # fmt: skip
+    for m in (m for m in p.moves if m["kind"] == "ken-burns"):
+        assert pieces[m["piece"]]["f0"] <= m["f0"] < m["f1"] <= pieces[m["piece"]]["f1"]
+        assert m["f1"] - m["f0"] >= 6 * FPS - 1

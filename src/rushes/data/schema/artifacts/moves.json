@@ -217,6 +217,10 @@
               "dissolve"
             ],
             "description": "The cut is covered by a short dissolve (render mixes the frames around it) instead of a framing change."
+          },
+          "jump_px": {
+            "type": "number",
+            "description": "How far the face jumps across this cut, px at 1080p (cuts with a face on both sides); qa fails a cut that says 'no visible jump' with 6 px or more."
           }
         },
         "additionalProperties": false

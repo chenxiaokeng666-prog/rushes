@@ -27,31 +27,50 @@ FRAME_S = 0.04  # pitch analysis window
 HOP_S = 0.02
 
 
-def pitch_track(x: np.ndarray, rate: int, hop_s: float = HOP_S) -> np.ndarray:
-    """Hz per ``hop_s`` (0 where unvoiced): normalised autocorrelation peak per window, voiced above 0.45 and above a floor
-    a tenth of the speech level. A cheap estimate (octave errors are possible) used only through z-scores over a whole take."""
-    x = np.asarray(x, dtype=np.float64)
+def pitch_track(x: np.ndarray, rate: int, hop_s: float = HOP_S, chunk_frames: int = 1500) -> np.ndarray:
+    """Hz per ``hop_s`` (0 where unvoiced): normalised autocorrelation per window, voiced above 0.45 and above a floor
+    a tenth of the speech level. The lowest local peak within 10 % of the best wins, so a strong second harmonic
+    is not read as an octave-high pitch. Frames are processed ``chunk_frames`` at a time (bounded memory on a long take;
+    the answer does not depend on the chunk size). A cheap estimate, used only through z-scores over a whole take."""
+    x = np.asarray(x, dtype=np.float32)
     if x.ndim > 1:
         x = x.mean(axis=1)
+    x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     n, h = int(rate * FRAME_S), max(1, int(rate * hop_s))
     if len(x) < n + h:
         return np.zeros(0)
     lo, hi = int(rate / F0_HI), min(int(rate / F0_LO), n - 1)
-    frames = np.lib.stride_tricks.sliding_window_view(x, n)[::h]
-    frames = frames - frames.mean(axis=1, keepdims=True)
-    rms = np.sqrt((frames**2).mean(axis=1))
+    view = np.lib.stride_tricks.sliding_window_view(x, n)[::h]
+    rms = np.concatenate([np.sqrt(((v - v.mean(axis=1, keepdims=True)) ** 2).mean(axis=1)) for v in _chunks(view, chunk_frames)])
     floor = max(1e-4, 0.1 * float(np.percentile(rms, 95)))  # well under the speech level, over room noise
     size = 1 << (2 * n - 1).bit_length()
-    spec = np.fft.rfft(frames * np.hanning(n), size, axis=1)
-    ac = np.fft.irfft(spec * np.conj(spec), size, axis=1)[:, : hi + 1]
-    ac = ac / np.maximum(ac[:, :1], 1e-12)
-    lag = lo + ac[:, lo : hi + 1].argmax(axis=1)
-    peak = ac[np.arange(len(ac)), lag]
+    win = np.hanning(n).astype(np.float32)
+    out = []
+    for v in _chunks(view, chunk_frames):
+        f = v - v.mean(axis=1, keepdims=True)
+        spec = np.fft.rfft(f * win, size, axis=1)
+        ac = np.fft.irfft(spec * np.conj(spec), size, axis=1)[:, : hi + 1]
+        ac = ac / np.maximum(ac[:, :1], 1e-12)
+        seg = ac[:, lo : hi + 1]
+        best = seg.max(axis=1)
+        pad = np.pad(seg, ((0, 0), (1, 1)), constant_values=-1.0)
+        top = (seg >= pad[:, :-2]) & (seg >= pad[:, 2:]) & (seg >= 0.9 * best[:, None])  # local maxima near the best
+        lag = lo + top.argmax(axis=1)  # the first (lowest) one: the fundamental, not its octave
+        peak = ac[np.arange(len(ac)), lag]
+        out.append((peak, lag))
+    peak = np.concatenate([p for p, _ in out])
+    lag = np.concatenate([lg for _, lg in out])
     voiced = (peak > 0.45) & (rms > floor)
     return np.where(voiced, rate / lag, 0.0)
 
 
+def _chunks(a: np.ndarray, size: int):  # noqa: ANN202
+    for i in range(0, len(a), size):
+        yield np.ascontiguousarray(a[i : i + size])
+
+
 def _z(vals: dict[int, float]) -> dict[int, float]:
+    vals = {k: v for k, v in vals.items() if np.isfinite(v)}  # one NaN must not disable the take-wide scores
     if len(vals) < 4:
         return dict.fromkeys(vals, 0.0)
     a = np.array(list(vals.values()))
