@@ -2052,3 +2052,13 @@ def test_source_caption_prefers_local_html_metadata():
         )
         == "FIELD DESK - EXAMPLE.COM/NOTES/FIELD - 22 OCTOBER 2026"
     )
+
+
+def test_default_resolver_is_looked_up_at_call_time(monkeypatch):
+    """The default resolver is the system one at call time, never a function captured when the module was imported."""
+    import inspect
+
+    from rushes import cards
+
+    for fn in (cards._resolve_public_target, cards.validate_public_url, cards._run_browser):
+        assert inspect.signature(fn).parameters["resolver"].default is None
