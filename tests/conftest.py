@@ -14,6 +14,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "examples" / "sample-take"
 os.environ.setdefault("RUSHES_QUIET", "1")
+# the suite decides the schedule itself (hardware.schedule, --serial): a RUSHES_SERIAL=1 in the shell would turn the
+# DAG tests (and the session sample run) serial
+os.environ.pop("RUSHES_SERIAL", None)
 
 
 @pytest.fixture

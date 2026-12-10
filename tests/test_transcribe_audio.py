@@ -157,3 +157,34 @@ def test_a_late_dispatch_after_the_quiet_context_closes_still_logs(caplog):
         transcribe._quiet_handle(log, rec)
     assert "still shown" in caplog.text
     assert logging.Logger.handle is transcribe._ORIG_HANDLE
+
+
+def test_quiet_hub_is_safe_when_stages_overlap():
+    """Review (ADR 0020): two stages loading models at once enter and leave in any order; the warning filters are the
+    same afterwards (warnings.catch_warnings swaps a process-wide list and would leak one context's filter)."""
+    import threading
+    import warnings
+
+    from rushes.stages.transcribe import _quiet_hub
+
+    before = list(warnings.filters)
+    a_in, b_in, a_out = threading.Event(), threading.Event(), threading.Event()
+
+    def a():
+        with _quiet_hub():
+            a_in.set()
+            b_in.wait(5)
+        a_out.set()
+
+    def b():
+        a_in.wait(5)
+        with _quiet_hub():
+            b_in.set()
+            a_out.wait(5)
+
+    ts = [threading.Thread(target=a), threading.Thread(target=b)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(10)
+    assert list(warnings.filters) == before

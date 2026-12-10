@@ -631,3 +631,26 @@ def test_cam_rush_matte_reason_says_the_camera_stays_unblurred():
 
     why = _matte_reason({"role": "cam", "reason": None, "pieces": {}})
     assert "blurs its own" not in why and "not blurred" in why
+
+
+def test_clean_plate_raises_no_warning_and_touches_no_warning_filters(monkeypatch):
+    """Review (ADR 0020): stages overlap, so the plate never swaps the process-wide warning filters; a pixel the
+    subject never left gives no all-NaN warning either."""
+    import warnings
+
+    import numpy as np
+
+    from rushes.picture.plate import clean_plate
+
+    frames = [np.full((8, 8, 3), v, np.float32) for v in (0.2, 0.4)]
+    alphas = [np.zeros((8, 8), np.float32) for _ in frames]
+    for a in alphas:
+        a[2:6, 2:6] = 1.0  # the subject covers the middle on every frame: never seen there
+    before = list(warnings.filters)
+    with warnings.catch_warnings(record=True) as got:
+        warnings.simplefilter("always")
+        # a swap of the process-wide filters is a bug here: the plate module gets no warnings module to swap with
+        monkeypatch.setattr("rushes.picture.plate.warnings", None, raising=False)
+        plate = clean_plate(frames, alphas)
+    assert not got and plate.shape == (8, 8, 3) and np.isfinite(plate).all()
+    assert list(warnings.filters) == before

@@ -215,19 +215,33 @@ def _quiet_hub() -> Iterator[None]:
     set on entry miss some; instead every record of a ``huggingface_hub*`` logger that names the token is dropped
     where ``logging.Logger.handle`` starts, before any filter or handler sees it, for as long as a context is open."""
     global _hub_depth
+    # Stages overlap (ADR 0020): warnings.catch_warnings swaps the process-wide filter list and, entered and left in
+    # another order by two threads, leaks one context's list. One filter is added by the first context open and
+    # removed by the last, under the same lock as the logging patch.
     with _hub_lock:
         if _hub_depth == 0:
             logging.Logger.handle = _quiet_handle  # type: ignore[method-assign]
+            warnings.filterwarnings("ignore", message=_HUB_WARNING)
         _hub_depth += 1
     try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=r"(?is).*(HF_TOKEN|unauthenticated requests)")
-            yield
+        yield
     finally:
         with _hub_lock:
             _hub_depth -= 1
             if _hub_depth == 0:
                 logging.Logger.handle = _ORIG_HANDLE  # type: ignore[method-assign]
+                _drop_hub_filter()
+
+
+_HUB_WARNING = r"(?is).*(HF_TOKEN|unauthenticated requests)"
+
+
+def _drop_hub_filter() -> None:
+    for f in list(warnings.filters):
+        if f[0] == "ignore" and f[1] is not None and getattr(f[1], "pattern", None) == _HUB_WARNING:
+            warnings.filters.remove(f)
+            break
+    getattr(warnings, "_filters_mutated", lambda: None)()  # drop the cached "already warned" decisions
 
 
 def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
