@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+import threading
 import time
 from html.parser import HTMLParser
 from pathlib import Path
@@ -395,6 +398,82 @@ def test_browser_info_deadline_kills_a_wedged_start_process_group(tmp_path, monk
     group = int(group_file.read_text())
     with pytest.raises(ProcessLookupError):
         os.killpg(group, 0)
+
+
+def _process_label(pid: int) -> str:
+    if sys.platform.startswith("linux"):
+        try:
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0", 1)[0].decode(errors="replace")
+            name = Path(f"/proc/{pid}/comm").read_text().strip()
+            return f"{name} {command}"
+        except OSError:
+            return ""
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "comm=", "-p", str(pid)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip()
+
+
+def test_capture_deadline_kills_chromium_started_in_a_detached_group(tmp_path, monkeypatch):
+    if os.name != "posix":
+        pytest.skip("POSIX process inspection test")
+
+    from rushes.cards import BrowserUnavailableError, _descendant_pids, browser_info, capture_html
+
+    browser = browser_info()
+    if browser["playwright"] == "missing":
+        pytest.skip("Playwright is not installed")
+    if not browser["chromium_exists"]:
+        pytest.skip("Chromium is not installed")
+
+    html = tmp_path / "page.html"
+    output = tmp_path / "capture.png"
+    wedge_file = tmp_path / "page-wedge"
+    html.write_text("<p>field note</p>")
+    monkeypatch.setenv("_RUSHES_TEST_CARDS_WEDGE_PAGE", str(wedge_file))
+    errors: list[BaseException] = []
+
+    def capture() -> None:
+        try:
+            capture_html(html, "field note", output, timeout_ms=5_000)
+        except BaseException as error:  # noqa: BLE001 - the exception crosses the test thread boundary
+            errors.append(error)
+
+    thread = threading.Thread(target=capture)
+    thread.start()
+    marker_deadline = time.monotonic() + 5
+    while not wedge_file.is_file() and thread.is_alive() and time.monotonic() < marker_deadline:
+        time.sleep(0.01)
+    if errors and isinstance(errors[0], BrowserUnavailableError):
+        pytest.skip(f"Chromium cannot start in this environment: {type(errors[0]).__name__}")
+    assert wedge_file.is_file(), errors
+
+    worker_pid = int(wedge_file.read_text())
+    launched = {
+        pid: label
+        for pid in _descendant_pids({worker_pid})
+        if "chrome" in (label := _process_label(pid)).casefold() or "headless_shell" in label.casefold()
+    }
+    assert launched, {pid: _process_label(pid) for pid in _descendant_pids({worker_pid})}
+
+    thread.join(timeout=7)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], TimeoutError)
+    survival_deadline = time.monotonic() + 2
+    survivors = launched
+    while survivors and time.monotonic() < survival_deadline:
+        survivors = {pid: label for pid, label in launched.items() if _process_label(pid) == label}
+        if survivors:
+            time.sleep(0.02)
+    assert not survivors
+    assert not output.exists() and not output.with_suffix(".part.png").exists()
 
 
 def test_user_screenshot_is_copied_and_gets_word_timed_marker_boxes(tmp_path):
