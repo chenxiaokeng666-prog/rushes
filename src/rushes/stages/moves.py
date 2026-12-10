@@ -106,9 +106,18 @@ def move_edits(ctx: Ctx) -> list:
     return [p]
 
 
+def _covered(ctx: Ctx) -> list:
+    """``[f0, f1, id]`` of every B-roll span (work/broll.json): the A-roll is not on screen there."""
+    from .broll import load_spans  # noqa: PLC0415
+
+    return [[int(s["f0"]), int(s["f1"]), str(s["id"])] for s in load_spans(ctx)]
+
+
 def _inputs(ctx: Ctx) -> list:
     # move_edits writes work/edits_moves.json while the key is computed (as captions does with edits_captions.json)
-    return [ctx.w(f"{n}.json") for n in INPUTS] + move_edits(ctx)
+    from .broll import broll_input  # noqa: PLC0415
+
+    return [ctx.w(f"{n}.json") for n in INPUTS] + move_edits(ctx) + broll_input(ctx)
 
 
 @stage(
@@ -133,6 +142,7 @@ def moves(ctx: Ctx) -> None:
         "over_headroom": str(ctx.p("moves.over_headroom", "cap")),
         "headroom": head,
         "vetoes": (_read(ctx, "edits_moves") or {}).get("moves") or [],
+        "covered": _covered(ctx),
     }
     if style != "off":
         kb = M.STYLES[style].kb

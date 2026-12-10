@@ -177,7 +177,7 @@
    "properties": {
     "main": {
      "type": "string",
-     "description": "Glob (relative to the take folder) for the main video; empty = the largest video file."
+     "description": "Glob (relative to the take folder) for the main video; empty = the largest video file (B-roll files of broll.inserts never count)."
     },
     "cam": {
      "type": "string",
@@ -987,6 +987,102 @@
     "engine": {
      "type": "string",
      "description": "graphics engine id, or auto (the first allowed engine whose backend probe passes)."
+    }
+   }
+  },
+  "broll": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "broll: lay the inserts of broll.inserts over the A-roll where their phrases are spoken (the voice goes on). Nothing happens without inserts."
+    },
+    "inserts": {
+     "type": "object",
+     "description": "Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. \"map\" = { file = \"screen-*\", phrases = [\"the map\"] }. file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen (B-roll only).",
+     "additionalProperties": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "file",
+       "phrases"
+      ],
+      "properties": {
+       "file": {
+        "type": "string"
+       },
+       "phrases": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "min_s": {
+        "type": "number",
+        "minimum": 0.5
+       },
+       "max_s": {
+        "type": "number",
+        "minimum": 0.5
+       },
+       "playback": {
+        "type": "string",
+        "enum": [
+         "restart",
+         "continue"
+        ]
+       },
+       "overrun": {
+        "type": "string",
+        "enum": [
+         "hold",
+         "loop"
+        ]
+       },
+       "layout": {
+        "type": "string",
+        "enum": [
+         "screen+cam",
+         "screen"
+        ]
+       }
+      }
+     }
+    },
+    "max_per_min": {
+     "type": "number",
+     "description": "broll: at most this many spans start in any 60 s (0 = no cap).",
+     "minimum": 0,
+     "maximum": 30
+    },
+    "min_gap_s": {
+     "type": "number",
+     "description": "broll: seconds at least between the end of one span and the start of the next.",
+     "minimum": 0
+    },
+    "lead_s": {
+     "type": "number",
+     "description": "broll: a span starts this long before its phrase.",
+     "minimum": 0,
+     "maximum": 2
+    },
+    "merge_gap_s": {
+     "type": "number",
+     "description": "broll: spans of one insert this close (or overlapping) become one.",
+     "minimum": 0
+    },
+    "join_guard_s": {
+     "type": "number",
+     "description": "broll: a span never starts within this many seconds of a cut join (it moves to just after it).",
+     "minimum": 0,
+     "maximum": 2
+    },
+    "transition_s": {
+     "type": "number",
+     "description": "broll: crossfade in and out of each span (seconds, inside the span).",
+     "minimum": 0,
+     "maximum": 2
     }
    }
   },

@@ -761,7 +761,7 @@ def captions(ctx: Ctx) -> None:
         for ci, c in enumerate(chunks)
     ]
     analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
-    ovs = overlays_mod.load(ctx)
+    ovs = overlays_mod.floating(overlays_mod.load(ctx))  # a B-roll (base layer) is picture, not a box to avoid
     auto = C.get("place", "auto") == "auto"
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
     segs = load_segments(ctx)  # the base picture's camera moves: faces sit where the moved frame shows them

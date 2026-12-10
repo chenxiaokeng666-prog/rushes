@@ -68,6 +68,13 @@
     "frame_rate_probe": {
       "type": "object",
       "additionalProperties": true
+    },
+    "broll": {
+      "type": "object",
+      "description": "B-roll insert name -> its file as probed (broll.inserts): file, duration, fps, frames, width, height, has_audio, muted",
+      "additionalProperties": {
+        "type": "object"
+      }
     }
   },
   "additionalProperties": true

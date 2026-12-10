@@ -74,6 +74,8 @@ def register(
     z: int,
     content: tuple[float, float, float, float] | None = None,
     style: str | None = None,
+    layer: str | None = None,
+    fade: tuple[float, float] | None = None,
 ) -> None:
     """Add (or replace, by ``id``) an overlay of the running stage shown from output time ``out0`` to ``out1`` in ``box``
     (x, y, w, h, each 0..1 of the frame). ``clip`` is a video or a still image, or None when the file comes later. A
@@ -103,6 +105,10 @@ def register(
         extra["content"] = {"x": cx, "y": cy, "w": cw, "h": ch}
     if style is not None:
         extra["style"] = str(style)
+    if layer is not None:
+        extra["layer"] = str(layer)  # "base": part of the picture (a B-roll), not a floating box to keep clear of
+    if fade:
+        extra["fade"] = {"in": max(0.0, float(fade[0])), "out": max(0.0, float(fade[1]))}  # alpha fades, seconds
     entry = {
         "id": id,
         "kind": kind,
@@ -118,14 +124,20 @@ def register(
     write_artifact(f, "overlays", {"owner": owner, "overlays": items})
 
 
+def floating(ovs: list[dict]) -> list[dict]:
+    """The overlays that float over the picture (camera card, graphics): base-layer ones (``layer = "base"``, a
+    B-roll replacing the picture) are left out, so captions, graphics and qa never keep clear of the whole frame."""
+    return [o for o in ovs if o.get("layer") != "base"]
+
+
 def active(ctx: "Ctx", t: float) -> list[dict]:
-    """Overlays shown at output time ``t`` (``out0 <= t < out1``), bottom to top (z, then id)."""
-    on = [o for o in load(ctx) if o["out0"] <= t < o["out1"]]
+    """Floating overlays shown at output time ``t`` (``out0 <= t < out1``), bottom to top (z, then id)."""
+    on = [o for o in floating(load(ctx)) if o["out0"] <= t < o["out1"]]
     return sorted(on, key=lambda o: (int(o.get("z", 0) or 0), str(o["id"])))
 
 
 def boxes_between(ctx: "Ctx", t0: float, t1: float) -> list[tuple]:
-    """Boxes ``(x, y, w, h)`` of overlays visible at any time in ``[t0, t1)``, bottom to top."""
-    on = [o for o in load(ctx) if o["out0"] < t1 and t0 < o["out1"] and o.get("box")]
+    """Boxes ``(x, y, w, h)`` of floating overlays visible at any time in ``[t0, t1)``, bottom to top."""
+    on = [o for o in floating(load(ctx)) if o["out0"] < t1 and t0 < o["out1"] and o.get("box")]
     on.sort(key=lambda o: (int(o.get("z", 0) or 0), str(o["id"])))
     return [(o["box"]["x"], o["box"]["y"], o["box"]["w"], o["box"]["h"]) for o in on]

@@ -44,7 +44,7 @@ from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, _ord_key, assign_ids, can
 from .timeline import _EPS, Piece, from_dicts, output_fps
 from .util import jload
 
-KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound")
+KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll")
 PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
@@ -162,6 +162,7 @@ def pack(
     sound: list[dict] | None = None,
     trims: list[dict] | None = None,
     moves: list[dict] | None = None,
+    broll: list[dict] | None = None,
 ) -> dict:
     """The review pack of one edit (pure: no file access).
 
@@ -443,8 +444,32 @@ def pack(
             snd.append(e)
         snd.sort(key=lambda e: (e["out0"] or 0.0, e["kind"]))
         out["sound"] = snd
+    if broll:  # B-roll spans (work/broll.json): the same ids the broll stage gave them
+        bl = []
+        for b in broll:
+            e = entry(
+                list(b["key"]),
+                [int(b["f1"]) - int(b["f0"]), b["layout"], b["playback"], b["overrun"]],
+                "take",
+                kind=str(b["insert"]),
+                insert=str(b["insert"]),
+                phrase=str(b.get("phrase", "")),
+                layout=str(b["layout"]),
+                out0=_r(b["out0"]),
+                out1=_r(b["out1"]),
+                src=_r(b["src"]),
+                reason=str(b.get("reason", "")),
+                ref=str(b.get("id", "")),
+                stale="broll" in stale,
+                _ord=[int(b["f0"])],
+            )
+            bl.append(e)
+        bl.sort(key=lambda e: e["out0"])
+        out["broll"] = bl
     for name, entries in out.items():
-        if name == "moves":
+        if name == "broll":
+            assign_ids(entries, lambda e: "broll")
+        elif name == "moves":
             assign_ids(entries, lambda e: "move")
         elif name == "sound":
             assign_ids(entries, lambda e: e["kind"])
@@ -591,6 +616,9 @@ def build(
     mvs = read_artifact(work / "moves.json", "moves") if (work / "moves.json").exists() else None
     if mvs and mvs.get("moves"):
         inputs.append("work/moves.json")
+    brs = read_artifact(work / "broll.json", "broll") if (work / "broll.json").exists() else None
+    if brs and brs.get("spans"):
+        inputs.append("work/broll.json")
     edits_cut: set[int] = set()
     if take is not None and (Path(take) / "edits.json").exists():
         edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
@@ -634,12 +662,14 @@ def build(
             check("work/audio.json", "sound:beds", "music and ambience choices")
         if any(d["kind"] == "sfx" for d in sound):
             check("work/sfx.json", "sound:sfx", "sound effects")
+    if brs and brs.get("spans"):
+        check("work/broll.json", "broll", "B-roll spans")
     placement = ((cap or {}).get("placement") or {}).get("cues") or None
     ovs = []
     odir = work / "overlays"
     for f in sorted(odir.glob("*.json")) if odir.is_dir() else []:
-        if f.stem == "graphics" or (live is not None and not live(f.stem)):
-            continue  # graphics are listed from graphics.json, with their template and text
+        if f.stem in ("graphics", "broll") or (live is not None and not live(f.stem)):
+            continue  # graphics and B-roll are listed from graphics.json and broll.json, with their own ids
         rel = f"work/overlays/{f.name}"
         inputs.append(rel)
         got = [dict(o, owner=o.get("owner") or f.stem) for o in read_artifact(f, "overlays").get("overlays") or []]
@@ -661,6 +691,7 @@ def build(
         sound=sound or None,
         trims=(trims or {}).get("items") if trims else None,
         moves=(mvs or {}).get("moves") or None,
+        broll=(brs or {}).get("spans") or None,
     )
     sj = run / "out" / "shorts.json"
     if sj.exists():  # derived from a passed master: listed when the shorts stage ran
@@ -863,6 +894,14 @@ def markdown(p: dict) -> str:
         [
             [e["n"], _idc(e), "-" if e["out0"] is None else _tc(e["out0"]), f"{e['kind']}: {e['choice']}", e["reason"]]
             for e in p.get("sound") or []
+        ],
+    )
+    table(
+        "B-roll",
+        ["n", "id", "output", "insert", "why"],
+        [
+            [e["n"], _idc(e), f"{_tc(e['out0'])}-{_tc(e['out1'])}", f"{e['insert']} ({e['layout']})", e["reason"]]
+            for e in p.get("broll") or []
         ],
     )
     table(
