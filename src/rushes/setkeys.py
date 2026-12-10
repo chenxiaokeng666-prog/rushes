@@ -57,6 +57,18 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "audio.duck_hold",
         "audio.joins",
         "audio.crossfade_ms",
+        # the soundscape (sound.library is a path and stays out): bed, ambience and SFX choices
+        "sound.music",
+        "sound.music_mood",
+        "sound.music_sections",
+        "sound.music_under_db",
+        "sound.music_gap_db",
+        "sound.beat_align",
+        "sound.ambience",
+        "sound.ambience_db",
+        "sound.sfx",
+        "sound.sfx_max_per_min",
+        "sound.sfx_mute",
         # matte, skin, bokeh
         "matte.enabled",
         "skin.enabled",

@@ -23,6 +23,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import soundfile as sf
@@ -469,12 +470,17 @@ def sfx_bus(events: list[dict], n: int, sr: int, ref_m: float) -> tuple[np.ndarr
 # ---- the chain --------------------------------------------------------------------------------------------------------
 
 
-def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
+BedsFn = Callable[[np.ndarray, int, Words], tuple[list[np.ndarray], dict]]
+
+
+def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | None = None) -> dict:
     """Run the voice finish chain on ``voice`` (mono or mixed down) and write ``work/mix.wav``.
 
     ``words`` are the voice's words in its own time (for the room-tone floor and the ducking). ``cfg`` holds ``[audio]``
-    keys (``DEFAULTS`` fill the rest) plus ``sfx``: ``[{path, t, under_db}]``. Also writes ``voice_bus.wav`` and
-    ``fx_bus.wav``. Returns every stage's measurements; gates are the caller's.
+    keys (``DEFAULTS`` fill the rest) plus ``sfx``: ``[{path, t, under_db}]``. ``beds_fn(voice_bus, sr, words)``
+    returns more stereo beds for the master bus (the soundscape's music and ambience) and their report (``sound``);
+    with beds on, the pause floor is the voice's own (``voice_floor_in_master``), not the bed's. Also writes
+    ``voice_bus.wav`` and ``fx_bus.wav``. Returns every stage's measurements; gates are the caller's.
     """
     C = {**DEFAULTS, **cfg}
     work = Path(work)
@@ -550,6 +556,12 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
             f"music bed {S['music']['file']} (stereo), ducked {S['music']['duck_db']:g} dB under speech, "
             f"held through pauses under {S['music']['duck_hold']:g} s"
         )
+    if beds_fn is not None:
+        extra, S["sound"] = beds_fn(vbus, sr, words)
+        beds += [b for b in extra if b is not None]
+        for b in extra:
+            if b is not None:
+                steps.append(f"soundscape bed ({b.shape[1]} ch)")
     fx, S["fx"] = sfx_bus(list(C["sfx"] or []), len(vbus), sr, vm95)
     sf.write(work / "fx_bus.wav", fx, sr, subtype="FLOAT")
     mix = mix_bus(vbus, beds, fx)
@@ -567,7 +579,11 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     rep["limiter_share"] = round(share, 4)
     rep["voice"] = measure(work / "voice_bus.wav", words or None)
     rep["out"] = measure(work / "mix.wav", words or None)
+    rep["beds"] = len(beds)
     fo = rep["out"].get("floor_pause")
+    if beds and rep["voice"].get("floor_pause") is not None:  # the beds fill the pauses by design: gate the voice
+        fo = round(rep["voice"]["floor_pause"] + gm - CENTRE_DB, 1)
+        rep["voice_floor_in_master"] = fo
     if fo is not None and fo > max_floor:  # report honestly what the gate would need and what the chain could give
         total = floor0 + gv + gm - CENTRE_DB - max_floor  # room tone at the working level, brought to the output level
         can = plan["denoise_db"] + plan["expander_max_db"]

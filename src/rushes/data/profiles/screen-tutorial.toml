@@ -31,3 +31,12 @@ position = 0.94
 
 [package]
 category = "27"
+
+[sound]                     # very light: a focus bed 24 dB under the voice, room ambience, subtle SFX on transitions
+music = "auto"
+music_mood = "focus"
+music_sections = false
+music_under_db = 24.0
+music_gap_db = 14.0
+ambience = "auto"
+sfx = "subtle"

@@ -130,6 +130,20 @@ duck_hold = 1.2
 joins = "crossfade"
 crossfade_ms = 10.0
 
+[sound]                      # off in base; talking-head and screen-tutorial turn it on (docs/stages/soundscape.md)
+library = ""
+music = "none"
+music_mood = "auto"
+music_sections = true
+music_under_db = 20.0
+music_gap_db = 10.0
+beat_align = false
+ambience = "none"
+ambience_db = -48.0
+sfx = "off"
+sfx_max_per_min = 0
+sfx_mute = []
+
 [matte]
 enabled = false
 engine = "matte/birefnet"
