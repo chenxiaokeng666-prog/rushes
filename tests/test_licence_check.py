@@ -57,7 +57,9 @@ def test_licence_of_sources():
 
 
 def test_serve_extra_passes(capsys):
-    pytest.importorskip("starlette")
+    # The dev group pulls in starlette (via mcp), so skip unless the whole extra is installed.
+    for mod in ("starlette", "uvicorn", "websockets", "segno"):
+        pytest.importorskip(mod)
     assert lc.main(["serve"]) == 0
     assert "licence check passed" in capsys.readouterr().out
 

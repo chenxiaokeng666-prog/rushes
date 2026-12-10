@@ -126,8 +126,13 @@ def faster_whisper(ctx: Ctx, wav16: Path) -> list[dict]:
         log(f"transcribe: {device} failed ({e}); falling back to CPU")
         model = WhisperModel(ctx.p("transcribe.model", "small"), device="cpu", compute_type="int8", download_root=root)
     lang = ctx.p("transcribe.language", "en")
+    # Decode here and hand over samples: given a path, faster-whisper decodes through PyAV, whose
+    # keyword API changed under it (av 19 dropped metadata_errors) and broke clean installs.
+    import soundfile as sf  # noqa: PLC0415
+
+    audio, _sr = sf.read(str(wav16), dtype="float32", always_2d=True)
     segs, _ = model.transcribe(
-        str(wav16),
+        audio.mean(axis=1),
         language=None if lang == "auto" else lang,
         word_timestamps=True,
         vad_filter=False,
@@ -137,7 +142,7 @@ def faster_whisper(ctx: Ctx, wav16: Path) -> list[dict]:
     for s in segs:
         for w in s.words or []:
             if w.word.strip():
-                words.append({"w": w.word.strip(), "t0": round(w.start, 3), "t1": round(w.end, 3)})
+                words.append({"w": w.word.strip(), "t0": round(float(w.start), 3), "t1": round(float(w.end), 3)})
     return words
 
 
