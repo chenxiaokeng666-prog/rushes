@@ -132,3 +132,19 @@ describe('run model and other event types', () => {
     expect(s.order).toEqual(['a']);
   });
 });
+
+describe('withStatus', () => {
+  it('fills the stepper with the stages a partial run left out, from rushes status', async () => {
+    const { reduceAll, withStatus } = await import('../../src/lib/runModel');
+    const r = reduceAll([
+      { schema: 'rushes.event/1', type: 'run_start', seq: 0, t: 1, run: 'x', take: 't', profile: 'p', stages: ['render'] },
+      { schema: 'rushes.event/1', type: 'start', seq: 1, t: 2, run: 'x', stage: 'render', layer: 'picture', index: 0, of: 1 },
+    ] as never);
+    const v = withStatus(r, { ingest: { status: 'done', secs: 1 }, render: { status: 'failed' }, qa: { status: 'failed' } });
+    expect(v.order).toEqual(['ingest', 'render', 'qa']);
+    expect(v.stages.ingest.status).toBe('done');
+    expect(v.stages.render.status).toBe('running');
+    expect(v.stages.qa.status).toBe('failed');
+    expect(withStatus(r, null)).toBe(r);
+  });
+});

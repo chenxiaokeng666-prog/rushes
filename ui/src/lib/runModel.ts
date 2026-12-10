@@ -240,3 +240,27 @@ export function fmtTime(t: number, cs = false): string {
   const s = t - m * 60;
   return cs ? `${m}:${s.toFixed(2).padStart(5, '0')}` : `${m}:${String(Math.floor(s)).padStart(2, '0')}`;
 }
+
+/**
+ * The whole pipeline for the stepper: the run's own stages, plus the stages a partial run (`--only`, a re-run)
+ * left out, taken from `rushes status` (done / failed from the last time they ran). The run's state wins.
+ */
+export function withStatus(r: RunView, stages: Record<string, { status: string; secs?: number }> | null | undefined): RunView {
+  const names = Object.keys(stages ?? {});
+  if (!names.length || names.every((n) => r.stages[n])) return r;
+  const order = [...new Set([...names, ...r.order])];
+  const out: Record<string, StageView> = {};
+  order.forEach((n, i) => {
+    const mine = r.stages[n];
+    if (mine) {
+      out[n] = { ...mine, index: i };
+      return;
+    }
+    const st = stages?.[n];
+    const s = stage(n, i);
+    if (st?.status === 'done' || st?.status === 'failed') s.status = st.status;
+    if (typeof st?.secs === 'number') s.secs = st.secs;
+    out[n] = s;
+  });
+  return { ...r, order, stages: out };
+}

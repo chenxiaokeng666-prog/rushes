@@ -3,7 +3,7 @@
   import { app } from '../lib/app.svelte';
   import type { Session } from '../lib/session.svelte';
   import { bindKeys } from '../lib/keys';
-  import { deviceLabel, fmtSecs, headline, runEta } from '../lib/runModel';
+  import { deviceLabel, fmtSecs, headline, runEta, withStatus } from '../lib/runModel';
   import Stepper from '../components/Stepper.svelte';
   import LiveFrame from '../components/LiveFrame.svelte';
   import Ring from '../components/Ring.svelte';
@@ -90,7 +90,7 @@
 {:else}
   <div class="run">
     {#if r.order.length}
-      <Stepper run={r} {selected} onselect={(n) => (selected = selected === n ? null : n)} />
+      <Stepper run={withStatus(r, s.status?.stages)} {selected} onselect={(n) => (selected = selected === n ? null : n)} />
     {:else if s.conn === 'live' || s.conn === 'norun'}
       <div class="panel norun">No run yet for this profile: the pipeline's stages appear here as soon as it starts.</div>
     {:else}
