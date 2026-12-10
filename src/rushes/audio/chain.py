@@ -46,6 +46,7 @@ from ..audiolab import (
     speech_dynamics,
     speech_hf_ratio,
     speech_level_series,
+    speech_phrases,
 )
 from ..util import log, which
 from .dsp import (
@@ -374,15 +375,12 @@ def air_shelf(x: np.ndarray, sr: int, gain_db: float, hz: float = AIR_HZ) -> tup
     return y, {"hz": float(hz), "db": float(gain_db)}
 
 
-def _word_mask(n: int, sr: int, words: Words | None, x: np.ndarray) -> np.ndarray:
-    """Sample-rate VAD: exact word spans when present, else the chain's level-based speech activity."""
-    if words:
-        active = np.zeros(n, bool)
-        for a, b in words:
-            active[max(0, round(a * sr)) : min(n, round(b * sr))] = True
-        return active
-    step = step_of(sr)
-    return np.repeat(speech_activity(x, sr, None, pad=0.0), step)[:n]
+def _phrase_mask(n: int, sr: int, words: Words) -> np.ndarray:
+    """Sample-rate speech phrases: nearby word spans share one continuous gain ride."""
+    active = np.zeros(n, bool)
+    for a, b in speech_phrases(words):
+        active[max(0, round(a * sr)) : min(n, max(round(b * sr), round(a * sr) + 1))] = True
+    return active
 
 
 def _rate_limited_gain(target: np.ndarray, step_s: float) -> np.ndarray:
@@ -407,10 +405,23 @@ def speech_leveller(
 ) -> tuple[np.ndarray, dict]:
     """Slow, VAD-gated gain riding toward a speech-only LRA target.
 
-    The detector uses three seconds of K-weighted active speech and ignores pauses. It only reduces excess LRA (an
-    already-even voice is not expanded), caps the ride at ``+-max_db``, and moves at no more than 3 dB/s. Gain returns
-    to unity *inside* each speech edge; pauses are copied exactly, so positive gain can never lift room tone.
+    The detector uses three seconds of K-weighted active speech and ignores long pauses. It only reduces excess LRA
+    (an already-even voice is not expanded), caps the ride at ``+-max_db``, and moves at no more than 3 dB/s. Words up
+    to 0.5 seconds apart form a phrase with one continuous ride; gain returns to unity inside each phrase edge and
+    samples outside confirmed timed phrases are copied exactly. Without word timings, levelling is skipped.
     """
+    if not words:
+        return x.astype(np.float32, copy=True), {
+            "target_lra": float(target_lra),
+            "before_lra": 0.0,
+            "after_lra": 0.0,
+            "gain_min_db": 0.0,
+            "gain_max_db": 0.0,
+            "max_slope_db_s": 0.0,
+            "attack_s": SPEECH_LEVEL_ATTACK,
+            "release_s": SPEECH_LEVEL_RELEASE,
+            "skipped": "no word timings; speech not confirmed",
+        }
     before = speech_dynamics(x, sr, words)
     lra = float(before["voice_lra"])
     base_info = {
@@ -435,14 +446,14 @@ def speech_leveller(
     count = max(1, -(-len(x) // max(1, round(control_s * sr))))
     times = (np.arange(count) + 0.5) * control_s
     target = np.interp(times, centres, desired, left=0.0, right=0.0)
-    active = _word_mask(len(x), sr, words, x)
+    active = _phrase_mask(len(x), sr, words)
     control_active = active[np.minimum((times * sr).astype(int), len(active) - 1)]
     target[~control_active] = 0.0
     control = _rate_limited_gain(target, control_s)
     gain = np.interp(np.arange(len(x)) / sr, times, control, left=0.0, right=0.0)
 
-    # Anchor every speech run to 0 dB at both edges. The distance cap has exactly the same slope as the slew limiter,
-    # and positive gain is identically zero outside the VAD mask.
+    # Anchor every phrase to 0 dB at both edges. The distance cap has exactly the same slope as the slew limiter, and
+    # gain is identically zero outside confirmed timed phrases.
     edges = np.flatnonzero(np.diff(np.concatenate([[False], active, [False]]).astype(np.int8)))
     gain[~active] = 0.0
     for a, b in edges.reshape(-1, 2):
@@ -938,10 +949,16 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
     if level_lra > 0:
         x, S["speech_leveller"] = speech_leveller(x, sr, words, level_lra)
         x = _finite(x, "speech leveller", S)
-        steps.append(
-            f"speech leveller to {level_lra:g} LU LRA, {S['speech_leveller']['gain_min_db']:+g} to "
-            f"{S['speech_leveller']['gain_max_db']:+g} dB"
-        )
+        if reason := S["speech_leveller"].get("skipped"):
+            message = f"speech leveller skipped: {reason}"
+            steps.append(message)
+            warn.append(message)
+            log("audio: WARNING: " + message)
+        else:
+            steps.append(
+                f"speech leveller to {level_lra:g} LU LRA, {S['speech_leveller']['gain_min_db']:+g} to "
+                f"{S['speech_leveller']['gain_max_db']:+g} dB"
+            )
     if C["compress"]:
         x, S["leveler"] = leveler(x, sr, WORK_LUFS)
         x = _finite(x, "leveler", S)

@@ -43,6 +43,20 @@ def varied_speech(seed: int = 62) -> tuple[np.ndarray, list[tuple[float, float]]
     return x, words
 
 
+def realistic_word_spans(phrases: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """300 ms words separated by ordinary 80-200 ms within-phrase gaps."""
+    gaps = (0.08, 0.14, 0.2)
+    words = []
+    for a, b in phrases:
+        t = a
+        i = 0
+        while t + 0.3 <= b:
+            words.append((t, t + 0.3))
+            t += 0.3 + gaps[i % len(gaps)]
+            i += 1
+    return words
+
+
 def _band_power(x: np.ndarray, lo: float, hi: float) -> float:
     f, p = signal.welch(x.astype(np.float64), SR, nperseg=8192)
     return float(p[(f >= lo) & (f < hi)].sum())
@@ -66,7 +80,7 @@ def test_speech_leveller_moves_lra_toward_target_without_raising_pauses():
     active = np.zeros(len(x), bool)
     for a, b in words:
         active[round(a * SR) : round(b * SR)] = True
-    # Positive riding gain is gated to the words. Room tone in every pause is bit-for-bit unchanged.
+    # Positive riding gain is gated to the timed phrases. Room tone in every long pause is bit-for-bit unchanged.
     assert np.array_equal(y[~active], x[~active])
 
 
@@ -89,6 +103,72 @@ def test_speech_leveller_gain_curve_has_a_bounded_slope():
     adjacent = on[1:] & on[:-1]
     assert np.max(np.abs(np.diff(g)[adjacent])) / 0.01 <= SPEECH_LEVEL_MAX_SLOPE + 0.5
     assert info["max_slope_db_s"] <= SPEECH_LEVEL_MAX_SLOPE + 0.05
+
+
+def test_speech_leveller_rides_realistic_words_as_phrases_without_word_rate_modulation():
+    from rushes.audio.chain import SPEECH_LEVEL_MAX_SLOPE, speech_leveller
+
+    x, phrases = varied_speech(seed=68)
+    words = realistic_word_spans(phrases)
+    y, _info = speech_leveller(x, SR, words, target_lra=4.0)
+
+    # Recover the applied gain from 10 ms block energies. It must build to a useful correction in the middle of the
+    # loud final phrase, then stay slew-limited through the ordinary gaps between its 300 ms words.
+    block = round(0.01 * SR)
+    xb = x.reshape(-1, block).astype(np.float64)
+    yb = y.reshape(-1, block).astype(np.float64)
+    gain = 10 * np.log10(((yb**2).mean(1) + 1e-24) / ((xb**2).mean(1) + 1e-24))
+    a, b = phrases[-1]
+    mid = round(((a + b) / 2) / 0.01)
+    assert gain[mid] < -1.0
+    within = gain[round(a / 0.01) : round(b / 0.01)]
+    assert np.max(np.abs(np.diff(within))) / 0.01 <= SPEECH_LEVEL_MAX_SLOPE + 0.5
+
+
+def test_speech_leveller_skips_music_without_word_timings(tmp_path):
+    from rushes.audio.chain import finish, speech_leveller
+
+    t = np.arange(16 * SR) / SR
+    sweep = signal.chirp(t, 110.0, t[-1], 6000.0).astype(np.float32)
+    envelope = np.repeat(np.asarray([0.02, 0.15, 0.035, 0.2], np.float32), 4 * SR)
+    music = sweep * envelope
+
+    levelled, info = speech_leveller(music, SR, None, target_lra=4.0)
+    assert np.array_equal(levelled, music)
+    assert info["skipped"] == "no word timings; speech not confirmed"
+
+    src = tmp_path / "tone-sweep.wav"
+    sf.write(src, music, SR, subtype="FLOAT")
+    rep = finish(
+        src,
+        [],
+        {
+            "target_lufs": -16.0,
+            "true_peak": -1.5,
+            "highpass": 0.0,
+            "deplosive": False,
+            "denoise": "off",
+            "expander": False,
+            "warmth": False,
+            "deesser": False,
+            "level_lra": 4.0,
+            "compress": False,
+            "tone_match": False,
+        },
+        tmp_path / "work",
+    )
+    assert rep["stages"]["speech_leveller"]["skipped"] == "no word timings; speech not confirmed"
+    assert any("speech leveller skipped" in warning for warning in rep["warnings"])
+
+
+def test_speech_dynamics_uses_frame_overlap_for_short_and_zero_duration_words():
+    from rushes.audiolab import speech_level_series
+
+    t = np.arange(round(0.4 * SR)) / SR
+    x = (0.1 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    centres, levels = speech_level_series(x, SR, [(0.099, 0.101), (0.2, 0.2)])
+    assert centres == pytest.approx([0.05, 0.15, 0.25])
+    assert len(levels) == 3 and np.isfinite(levels).all()
 
 
 def test_air_shelf_raises_only_air_not_presence():
@@ -162,6 +242,19 @@ def test_qa_reports_voice_lra_and_per_30s_p90_spread_without_a_gate(ctx_factory)
     assert info["speech_p90_spread_db"] > 0
     assert len(info["speech_p90_30s_lufs"]) == 2
     assert r.gates == {}
+
+
+def test_qa_skips_voice_dynamics_without_word_timings(ctx_factory):
+    from rushes.stages import qa
+
+    x, _phrases = varied_speech(seed=69)
+    ctx = ctx_factory()
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    sf.write(ctx.w("voice_bus.wav"), x, SR, subtype="FLOAT")
+    r = qa.QARun(ctx=ctx, Q={}, master=Path("unused.mp4"), probe={})
+    qa.voice_dynamics_info(r)
+    assert r.info["voice_dynamics"] == "not measured (no word timings; speech not confirmed)"
+    assert any("speech not confirmed" in notice for notice in r.notices)
 
 
 def test_profile_defaults_enable_level_only_for_spoken_formats_and_keep_beds_under_voice():

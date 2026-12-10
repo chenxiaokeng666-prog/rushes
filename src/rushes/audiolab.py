@@ -149,13 +149,30 @@ def momentary_series(path: str | Path) -> list[float]:
 SPEECH_FRAME_S = 0.1
 SPEECH_SHORT_S = 3.0
 SPEECH_REPORT_S = 30.0
+SPEECH_PHRASE_GAP_S = 0.5
+
+
+def speech_phrases(words: list[tuple[float, float]], max_gap: float = SPEECH_PHRASE_GAP_S) -> list[tuple[float, float]]:
+    """Ordered word spans joined across ordinary within-phrase gaps of at most ``max_gap`` seconds."""
+    spans = sorted((min(float(a), float(b)), max(float(a), float(b))) for a, b in words)
+    phrases: list[tuple[float, float]] = []
+    for a, b in spans:
+        # A point-aligned word still overlaps the frame/sample beginning at its timestamp.
+        if b == a:
+            b = float(np.nextafter(b, np.inf))
+        if phrases and a - phrases[-1][1] <= max_gap:
+            phrases[-1] = (phrases[-1][0], max(phrases[-1][1], b))
+        else:
+            phrases.append((a, b))
+    return phrases
 
 
 def _speech_frames(x: np.ndarray, sr: int, words: list[tuple[float, float]] | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Centres, K-weighted powers and a VAD mask for non-overlapping 100 ms frames.
 
-    Word times are the deterministic VAD when present. Without them, frames within 30 dB of loud speech are active.
-    The powers remain in wall-clock order; callers can select ``active`` to make pause-free speech time.
+    Word times, joined into phrases across ordinary pauses, are the deterministic VAD when present. A frame is active
+    when its extent overlaps a phrase, so short and point-aligned words are not lost between frame centres. Without
+    timings, frames within 30 dB of loud speech are active. The powers remain in wall-clock order.
     """
     from scipy import signal  # noqa: PLC0415
 
@@ -172,8 +189,10 @@ def _speech_frames(x: np.ndarray, sr: int, words: list[tuple[float, float]] | No
     centres = (np.arange(count) + 0.5) * n / sr
     if words:
         active = np.zeros(count, bool)
-        for a, b in words:
-            active |= (centres >= float(a)) & (centres <= float(b))
+        starts = np.arange(count) * n / sr
+        ends = starts + n / sr
+        for a, b in speech_phrases(words):
+            active |= (starts < b) & (ends > a)
     else:
         level = -0.691 + 10 * np.log10(power + 1e-30)
         active = level > np.percentile(level, 95) - 30
@@ -182,10 +201,10 @@ def _speech_frames(x: np.ndarray, sr: int, words: list[tuple[float, float]] | No
 
 
 def speech_level_series(x: np.ndarray, sr: int, words: list[tuple[float, float]] | None) -> tuple[np.ndarray, np.ndarray]:
-    """Centres in wall time and 3 s short-term loudness for VAD-active speech frames, with pauses removed.
+    """Centres in wall time and 3 s short-term loudness for active speech phrases, with long pauses removed.
 
-    Each short-term window contains up to three seconds of *speech*, not wall time, so a pause cannot widen the voice
-    LRA or pull a leveller upward. The signal is K-weighted as in BS.1770.
+    Each short-term window contains up to three seconds of timed phrases, not wall time, so a between-phrase pause
+    cannot widen the voice LRA or pull a leveller upward. The signal is K-weighted as in BS.1770.
     """
     from scipy.ndimage import uniform_filter1d  # noqa: PLC0415
 

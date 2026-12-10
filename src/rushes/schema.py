@@ -342,8 +342,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         "level_lra": (
             F,
             "voice chain: slow VAD-gated gain riding before the compressor, toward this speech-only LRA in LU; "
-            "three-second speech windows ignore pauses, gain is capped at +-6 dB and never raises room tone. 0 = off; "
-            "3-5 = on (4 is a natural, even spoken-voice target).",
+            "timed words up to 0.5 s apart share a phrase ride, gain is capped at +-6 dB, and untimed audio is never "
+            "ridden. 0 = off; 3-5 = on (4 is a natural, even spoken-voice target).",
             {"anyOf": [{"const": 0}, {"minimum": 3, "maximum": 5}]},
         ),
         "air_db": (

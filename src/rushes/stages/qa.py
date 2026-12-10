@@ -187,8 +187,13 @@ def voice_dynamics_info(r: QARun) -> None:
         return
     x, sr = sf.read(str(voice), dtype="float32", always_2d=True)
     words = [(float(w[0]), float(w[1])) for w in r.words_out]
-    r.info["voice_dynamics"] = speech_dynamics(x, sr, words or None) | {
-        "note": "informational; VAD-gated speech only, pauses excluded"
+    if not words:
+        note = "not measured (no word timings; speech not confirmed)"
+        r.info["voice_dynamics"] = note
+        r.notices.append(f"voice dynamics: {note}")
+        return
+    r.info["voice_dynamics"] = speech_dynamics(x, sr, words) | {
+        "note": "informational; timed speech phrases only, between-phrase pauses excluded"
     }
 
 
