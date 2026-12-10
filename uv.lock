@@ -2829,6 +2829,9 @@ dependencies = [
 agent = [
     { name = "mcp" },
 ]
+align = [
+    { name = "onnxruntime" },
+]
 all = [
     { name = "auto-editor" },
     { name = "faster-whisper" },
@@ -2918,6 +2921,7 @@ requires-dist = [
     { name = "mediapipe", marker = "extra == 'face'", specifier = ">=0.10.14" },
     { name = "mediapipe", marker = "extra == 'matte'", specifier = ">=0.10.14" },
     { name = "numpy", specifier = ">=1.26" },
+    { name = "onnxruntime", marker = "extra == 'align'", specifier = ">=1.18" },
     { name = "onnxruntime", marker = "extra == 'apple'", specifier = ">=1.18" },
     { name = "onnxruntime", marker = "extra == 'face'", specifier = ">=1.18" },
     { name = "onnxruntime", marker = "extra == 'graphics'", specifier = ">=1.18" },
@@ -2932,7 +2936,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rapidocr", marker = "extra == 'graphics'", specifier = ">=3.0" },
     { name = "rapidocr", marker = "extra == 'ocr'", specifier = ">=3.0" },
-    { name = "rushes", extras = ["asr", "cut", "audio", "ocr", "matte", "face", "graphics", "publish"], marker = "extra == 'all'" },
+    { name = "rushes", extras = ["asr", "align", "cut", "audio", "ocr", "matte", "face", "graphics", "publish"], marker = "extra == 'all'" },
     { name = "scipy", specifier = ">=1.11" },
     { name = "segno", marker = "extra == 'serve'", specifier = ">=1.6" },
     { name = "soundfile", specifier = ">=0.12" },
@@ -2940,7 +2944,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'serve'", specifier = ">=0.34" },
     { name = "websockets", marker = "extra == 'serve'", specifier = ">=14" },
 ]
-provides-extras = ["asr", "cut", "audio", "matte", "ocr", "face", "graphics", "publish", "llm-anthropic", "agent", "cuda", "rocm", "directml", "apple", "all", "serve"]
+provides-extras = ["asr", "cut", "audio", "matte", "ocr", "align", "face", "graphics", "publish", "llm-anthropic", "agent", "cuda", "rocm", "directml", "apple", "all", "serve"]
 
 [package.metadata.requires-dev]
 dev = [

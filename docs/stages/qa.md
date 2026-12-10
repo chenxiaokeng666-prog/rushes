@@ -41,6 +41,8 @@ Every gate is a measurement against a number, so the same master always gets the
 | `lint` | No hard match from `lint.banned` in the caption text. Soft matches (`lint.soft`) are reported only. |
 | `matte_stability` | Only when the matte stage matted pieces: each piece's matte flickers at most `qa.matte_stability` (share of pixels crossing alpha 0.5 per frame, static-camera frames). |
 | `matte_empty` | Only when the matte stage matted pieces: the subject covers at least `qa.matte_min_area` of the frame where the face track has a face. |
+| `matte_refine_area` | Only when the matte stage refined pieces (`matte.refine`): the refinement lost at most 1 % of the coarse matte's subject inside its box (pixels that were at least 0.5 and fell below it, plus alpha lowered where the coarse matte was above 0.9). |
+| `matte_refine_blocks` | Only when pieces were refined: the refinement added no block structure (blockiness, the gradient energy on 2/4/8/16 px tile borders against inside the tiles in the soft band, at most 1.5 over the coarse matte's own). |
 | `skin_change_mean` | Only when the skin stage retouched pieces: mean change inside skin at most 1.0/255 per piece (the limit is stated at the default strength and scaled by strength / 0.5 above it). |
 | `skin_texture` | Only when skin ran: Laplacian variance of the luma in skin at least 98 % of the source's (pores kept). |
 | `skin_shimmer` | Only when skin ran: mean frame-to-frame change of the retouch layer in skin at most 0.25/255 at every strength, measured motion-compensated (the previous frame's layer warped by a landmark affine fit; the fixed-position number is reported as `shimmer_static`, not gated). |
@@ -51,7 +53,7 @@ Every gate is a measurement against a number, so the same master always gets the
 | `bokeh_band_range` | Only when bokeh ran: on every frame, at most 1e-4 of the soft band's pixels (0.02 <= alpha < 1) outside the local range of subject and blurred-background luma by more than 0.05, or clipped. |
 | `overlay_captions` | Only when overlays are registered and captions are burned: no caption cue box (`captions.json` placement) overlaps an overlay box while both are on screen. |
 | `overlay_overlap` | Only with overlays: no two overlay boxes (camera picture-in-picture, graphics) overlap while both are on screen. A full-frame overlay is exempt from the overlay gates. |
-| `overlay_safe` | Only with overlays: every overlay's visible part (its registered `content`, else its whole box; a camera card's shadow room may reach the frame edge) keeps `qa.overlay_margin` of the frame clear on each side and, on a vertical master, clear of each vertical platform's `safe_bottom_px` / `safe_right_px` band (stated at 1080x1920). |
+| `overlay_safe` | Only with overlays: every overlay's visible part (its registered `content`, else its whole box; a camera card's shadow room may reach the frame edge) keeps `qa.overlay_margin` of the frame clear on each side and, on a vertical master, clear of each vertical platform's `safe_bottom_px` / `safe_right_px` band (stated at 1080x1920). A `cutout` camera stands on the bottom edge by design: its bottom keeps no margin (the platform band still applies). |
 | `bokeh_subject` | Only when bokeh ran: no stored sample of an alpha-1 pixel differs from the base in the delivered piece (outside the face-sharpen ellipse when that is on); skipped for a ProRes mezzanine. |
 
 Alternatives:

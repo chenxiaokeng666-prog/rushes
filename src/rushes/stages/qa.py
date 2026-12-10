@@ -411,17 +411,21 @@ def overlay_gates(
 ) -> tuple[Gates, dict]:
     """``overlay_captions`` (no caption cue box over an overlay box while both show), ``overlay_overlap`` (no two
     overlays over each other at the same time) and ``overlay_safe`` (every overlay's visible ``content``, or its whole
-    box when it registered none, inside ``safe_zone``; a camera card's shadow room may reach the frame edge). Times are
-    output seconds, boxes normalised ``(x, y, w, h)``. A full-frame overlay (a picture replacing the base) is exempt.
-    No overlays, no gates."""
+    box when it registered none, inside ``safe_zone``; a camera card's shadow room may reach the frame edge). A
+    ``cutout`` camera (``style`` in the manifest) stands the person on the bottom edge by design, so its bottom keeps no
+    margin; it still keeps clear of a vertical platform's bottom UI band, and its other edges keep the margin. Times
+    are output seconds, boxes normalised ``(x, y, w, h)``. A full-frame overlay (a picture replacing the base) is
+    exempt. No overlays, no gates."""
     ovs = [o for o in overlays if o.get("box") and not _full_frame(_box(o["box"]))]
     if not ovs:
         return {}, {}
     sx0, sy0, sx1, sy1 = safe_zone(W, H, margin, platforms)
+    floor = safe_zone(W, H, 0.0, platforms)[3]  # the bottom a cut-out may stand on: the frame edge or the UI band
     unsafe = []
     for o in ovs:
         x, y, w, h = _box(o.get("content") or o["box"])
-        if x < sx0 - EPS_EDGE or y < sy0 - EPS_EDGE or x + w > sx1 + EPS_EDGE or y + h > sy1 + EPS_EDGE:
+        bottom = floor if o.get("kind") == "camera" and o.get("style") == "cutout" else sy1
+        if x < sx0 - EPS_EDGE or y < sy0 - EPS_EDGE or x + w > sx1 + EPS_EDGE or y + h > bottom + EPS_EDGE:
             unsafe.append(o["id"])
     overlaps = []
     for i, a in enumerate(ovs):

@@ -50,7 +50,8 @@ their cards clear of the camera box and of faces; captions pick a baseline clear
 on screen. Then qa checks the master: `overlay_captions` (no burned caption over an overlay while both show),
 `overlay_overlap` (no two overlays over each other) and `overlay_safe` (the visible card inside the title-safe margin
 and the platform's UI bands; its soft shadow may run to the edge). A failure there fails the run. The `cutout` style
-stands on the bottom edge on purpose, so `overlay_safe` flags it today; use `rounded` or `circle` when qa must pass.
+stands the person on the bottom edge on purpose, so `overlay_safe` lets a cut-out camera's bottom reach the frame edge;
+its other edges keep the margin, and on a vertical master it still keeps clear of the platform's bottom UI band.
 
 ## When the camera is not shown
 

@@ -138,6 +138,37 @@ def test_safe_zone_reads_the_visible_content_not_the_shadow_room():
     assert overlay_gates([bare], [], 1920, 1080, 0.02, [])[0]["overlay_safe"] is False
 
 
+def _cam(id_, style, x, y, w, h):
+    return {**_ov(id_, 0.0, 9.0, x, y, w, h), "kind": "camera", "owner": "camoverlay", "style": style}
+
+
+def test_cutout_camera_may_stand_on_the_bottom_edge():
+    """The cut-out style stands the person on the bottom edge by design: overlay_safe skips the bottom margin for a
+    cut-out camera only. Its other edges keep the margin; other styles and graphics keep every edge."""
+    from rushes.stages.qa import overlay_gates
+
+    standing = _cam("cam-0000", "cutout", 0.70, 0.62, 0.27, 0.38)  # bottom at 1.0, 3 % from the right
+    g, info = overlay_gates([standing], [], 1920, 1080, 0.02, [])
+    assert g["overlay_safe"] is True and info["overlays"]["unsafe"] == []
+    side = _cam("cam-0001", "cutout", 0.72, 0.62, 0.275, 0.38)  # also 0.5 % from the right edge
+    assert overlay_gates([side], [], 1920, 1080, 0.02, [])[0]["overlay_safe"] is False
+    top = _cam("cam-0002", "cutout", 0.70, 0.005, 0.27, 0.995)  # reaches the top
+    assert overlay_gates([top], [], 1920, 1080, 0.02, [])[0]["overlay_safe"] is False
+    for style in ("rounded", "circle"):
+        assert overlay_gates([_cam("cam-9", style, 0.70, 0.62, 0.27, 0.38)], [], 1920, 1080, 0.02, [])[0]["overlay_safe"] is False
+    graphic = _ov("g1", 0.0, 1.0, 0.70, 0.62, 0.27, 0.38)
+    assert overlay_gates([dict(graphic, style="cutout")], [], 1920, 1080, 0.02, [])[0]["overlay_safe"] is False
+
+
+def test_cutout_on_a_vertical_master_still_keeps_clear_of_the_platform_ui():
+    from rushes.stages.qa import overlay_gates
+
+    plats = [{"aspect": "9:16", "safe_bottom_px": 300, "safe_right_px": 120}]
+    standing = _cam("cam-0000", "cutout", 0.30, 0.60, 0.40, 0.40)
+    assert overlay_gates([standing], [], 1080, 1920, 0.02, [])[0]["overlay_safe"] is True
+    assert overlay_gates([standing], [], 1080, 1920, 0.02, plats)[0]["overlay_safe"] is False
+
+
 def test_no_overlays_no_overlay_gates():
     from rushes.stages.qa import overlay_gates
 

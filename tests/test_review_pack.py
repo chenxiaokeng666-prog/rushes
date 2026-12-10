@@ -21,7 +21,7 @@ from rushes.timeline import from_dicts, to_output, to_take
 
 from .conftest import has_ffmpeg
 
-KINDS = ("cuts", "removed", "chapters", "captions", "graphics", "overlays")
+KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays")
 VOCAB = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima"]
 BOX = {"x": 0.05, "y": 0.75, "w": 0.3, "h": 0.15}
 
@@ -784,6 +784,7 @@ def test_build_writes_draft_review_from_work_files(tmp_path):
     assert doc["counts"] == {
         "cuts": n_kept,
         "removed": n_sent - n_kept,
+        "trims": 0,
         "chapters": n_kept,
         "captions": len(inp["cues"]),
         "graphics": 2,

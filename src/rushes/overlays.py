@@ -73,12 +73,15 @@ def register(
     clip: Path | None,
     z: int,
     content: tuple[float, float, float, float] | None = None,
+    style: str | None = None,
 ) -> None:
     """Add (or replace, by ``id``) an overlay of the running stage shown from output time ``out0`` to ``out1`` in ``box``
     (x, y, w, h, each 0..1 of the frame). ``clip`` is a video or a still image, or None when the file comes later. A
     still is told apart by file extension (.png .jpg .jpeg .webp .bmp) and looped at the output rate by the render.
     ``content`` is the visible element inside ``box`` when the box also holds transparent room (a camera card's soft
     shadow); qa's safe zone holds ``content``, while caption avoidance and overlap keep using the whole ``box``.
+    ``style`` is the element's look (a camera's ``rounded``, ``circle`` or ``cutout``); qa lets a ``cutout`` camera stand
+    on the bottom edge.
 
     Read-modify-write of the stage's own file: one stage registers at a time."""
     owner = ctx.stage
@@ -98,6 +101,8 @@ def register(
         if not (cw > 0 and ch > 0 and x - e <= cx and y - e <= cy and cx + cw <= x + w + e and cy + ch <= y + h + e):
             raise RushesError("internal", f"overlay {id!r}: content {content} must lie inside its box {box}")
         extra["content"] = {"x": cx, "y": cy, "w": cw, "h": ch}
+    if style is not None:
+        extra["style"] = str(style)
     entry = {
         "id": id,
         "kind": kind,
