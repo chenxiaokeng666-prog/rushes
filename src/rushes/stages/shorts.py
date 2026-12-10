@@ -186,8 +186,15 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
 def drop_mezzanine(ctx: Ctx) -> None:
     """The mezzanine qa kept for the reframe (``qa.shorts_need_mezzanine``) goes once the shorts stage is through
-    with it: after a run, and on a cache hit or ``stages.skip`` (``idle``), unless ``render.keep_mezzanine``."""
-    if not ctx.p("render.keep_mezzanine", False):
+    with it: after a run, and on a cache hit or ``stages.skip`` (``idle``), unless ``render.keep_mezzanine``. Only
+    after a passed master: a failed or ungated one keeps it for the re-render (``--only shorts`` hits included)."""
+    if ctx.p("render.keep_mezzanine", False):
+        return
+    try:
+        passed = read_artifact(ctx.o("qa.json"), "qa").get("pass") is True
+    except (OSError, ValueError, RushesError):  # no verdict (yet), or an unreadable one: keep it
+        passed = False
+    if passed:
         shutil.rmtree(ctx.w(mezzanine.DIR), ignore_errors=True)
 
 

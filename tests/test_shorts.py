@@ -602,6 +602,12 @@ def test_punched_in_master_short_keeps_the_face_and_never_moves_twice(tmp_path):
 MZ = (0x80, 0x30, 0x80)  # the "retouched" background the mezzanine writer leaves (magenta), vs the source's grey
 
 
+def _qa_verdict(ctx, passed: bool) -> None:
+    from rushes.artifacts import write_artifact
+
+    write_artifact(ctx.o("qa.json"), "qa", {"pass": passed, "gates": {"frames": passed}, "failed": [] if passed else ["frames"]})
+
+
 def _write_mezzanine(ctx) -> None:
     from rushes import mezzanine
     from rushes.artifacts import read_artifact, write_artifact
@@ -631,6 +637,7 @@ def test_reframe_reads_the_mezzanine_qa_kept_and_falls_back_when_it_is_gone(tmp_
     ctx = _take_ctx(tmp_path)
     ctx.profile.values["skin.enabled"] = True
     _write_mezzanine(ctx)
+    _qa_verdict(ctx, True)
     assert shorts_need_mezzanine(ctx)
     cleanup_after_pass(ctx)  # what qa does after a passed master
     assert (ctx.w(mezzanine.DIR) / "0000.mkv").exists()  # kept: the reframed Short needs it
@@ -653,6 +660,7 @@ def test_the_shorts_stage_drops_the_mezzanine_on_a_cache_hit_and_on_skip(tmp_pat
 
     st_ = load_stages()["shorts"]
     ctx = _take_ctx(tmp_path)
+    _qa_verdict(ctx, True)
     ctx.profile.values["shorts.count"] = 0
     assert run_stage(ctx, st_)  # a miss: the stage itself drops it
     ctx.w(mezzanine.DIR).mkdir(parents=True, exist_ok=True)
@@ -663,6 +671,25 @@ def test_the_shorts_stage_drops_the_mezzanine_on_a_cache_hit_and_on_skip(tmp_pat
     ctx.w(mezzanine.DIR).mkdir(parents=True, exist_ok=True)
     ctx.profile.values["render.keep_mezzanine"] = True
     assert run_stage(ctx, st_) and ctx.w(mezzanine.DIR).exists()  # kept on request
+
+
+@ffmpeg_only
+def test_a_failed_or_ungated_master_keeps_its_mezzanine_for_the_re_render(tmp_path):
+    from rushes import mezzanine
+    from rushes.pipeline import load_stages, run_stage
+
+    st_ = load_stages()["shorts"]
+    ctx = _take_ctx(tmp_path)
+    ctx.profile.values["shorts.count"] = 0
+    _qa_verdict(ctx, False)
+    ctx.w(mezzanine.DIR).mkdir(parents=True, exist_ok=True)
+    assert run_stage(ctx, st_) and ctx.w(mezzanine.DIR).exists()  # a run after a failed master
+    assert run_stage(ctx, st_) and ctx.w(mezzanine.DIR).exists()  # a --only shorts cache hit
+    ctx.o("qa.json").unlink()
+    ctx.profile.values["stages.skip"] = ["shorts"]
+    assert run_stage(ctx, st_) and ctx.w(mezzanine.DIR).exists()  # no verdict yet (a new master)
+    _qa_verdict(ctx, True)
+    assert run_stage(ctx, st_) and not ctx.w(mezzanine.DIR).exists()  # passed: it goes
 
 
 @ffmpeg_only
