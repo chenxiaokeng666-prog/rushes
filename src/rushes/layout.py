@@ -64,7 +64,7 @@ MU = 50.0  # value lost per second of screen over max_screen_s: a stretch is bro
 HOLD = 2.0  # value lost by a face segment of max_s, growing with its square: shorter appearances, more of them
 SWITCH = 1e-6  # value lost per segment: of two equal plans, the one with fewer switches
 PULL = 0.25  # value lost per second of face time off the target share, among the plans inside its band
-REACH = 3.0  # a screen stretch is searched back this many max_screen_s (and to every forbidden run start)
+REPAIR_SPAN = 3  # a repair step flips one sentence, or two at most this many apart
 BUCKETS = 4000  # face time is counted in at most this many buckets (one frame each on short videos)
 NUMBERS = (
     "share", "share_band", "min_s", "max_s", "target_gap_s", "max_screen_s", "min_screen_s", "first_beat_s", "hook_s",
@@ -372,7 +372,7 @@ def solve(
         best = max(tail, key=lambda u: (u.value, u.f0))
         best.pinned = True
     hook = units[0]
-    if c["mode"] == "auto" and c["hook_s"] > 0 and hook.forbidden is None and hook.out0 < c["hook_s"]:
+    if c["mode"] == "auto" and c["hook_s"] > 0 and hook.forbidden is None:  # wherever the first sentence starts
         # the face opens the video: the first kept sentence is a hard beat (alone when the next one would pass max_s)
         hook.pinned = True
     if c["mode"] == "auto" and any(u.pinned for u in units) and _search(units, fps, c, total) is None:
@@ -409,8 +409,9 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
     """The best plan whose face share lies in ``share +/- share_band`` (by objective, less ``PULL`` per second off
     the target), else the plan whose share is nearest the target: a dynamic programme over (unit boundary, face time
     so far), so no legal in-band plan is missed. Face time is counted in buckets of ``g`` frames: one frame (exact)
-    when the video has at most ``BUCKETS`` frames; above that each beat rounds to its bucket, so a plan within
-    ``beats x g`` frames of a band edge may be missed (every pick is checked on its exact frames). None when no
+    when the video has at most ``BUCKETS`` frames; above that each beat rounds to its bucket, so the pick is checked on its exact frames
+    (the next candidate when it falls out of the band) and then repaired a sentence or two at a time (``_repair``):
+    near-exact, not a guarantee. None when no
     plan holds the pins."""
     n = len(units)
     g = max(1, math.ceil(total / BUCKETS))
@@ -425,8 +426,6 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
     mn, mx = c["min_s"], c["max_s"]
     gap, over, tgap = c["min_screen_s"], c["max_screen_s"], max(1.0, c["target_gap_s"])
     NEG = -1e18
-    forb = np.array([u.forbidden is not None for u in units])
-    runs0 = np.flatnonzero(forb & ~np.concatenate([[False], forb[:-1]]))  # first unit of each forbidden run
     start = np.full(K, NEG)
     start[0] = 0.0
     zero = np.zeros(K)
@@ -458,10 +457,7 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
         best[best < NEG / 2] = NEG
         F[j], Fi[j], OF[j] = best, arg, bo
         # screen [i, j): after a face segment ending at i (or the start); short only at either end
-        # starts within REACH x max_screen_s, the start of the video and the start of each forbidden run (a
-        # longer stretch is only ever forced by sentences that may not show the face, and starts at their run)
-        lo = int(np.searchsorted(B, B[j] - REACH * over, side="left"))
-        i = np.unique(np.concatenate([[0], runs0[runs0 < lo], np.arange(lo, j)])).astype(np.int64)
+        i = np.arange(j)  # every start: the least screen over max_screen_s is exact
         dur = B[j] - B[i]
         ok = (pin[j] - pin[i] == 0) & ((dur >= gap - 1e-9) | (i == 0) | (j == n))
         inner = (i > 0) & (j < n)
@@ -511,8 +507,67 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
         segs, face = plan(int(kk))
         first = first or segs
         if not inband[kk] or abs(face / total - c["share"]) <= c["share_band"] + 1e-9:
-            return segs
-    return first
+            return segs if g == 1 else _repair(units, fr, segs, c, fps, total)
+    return _repair(units, fr, first, c, fps, total)
+
+
+def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fps: float, total: int) -> list:  # noqa: ANN001
+    """Coarse buckets (videos over ``BUCKETS`` frames) can miss the band: move the plan into it one sentence at a time
+    (extend, shrink, add or drop a beat) or two within ``REPAIR_SPAN`` (a beat moves), each step legal, never adding screen over ``max_screen_s``, taking the step
+    nearest the band (ties: the higher value, then the earlier sentence), until it is in or no step helps."""
+    n = len(units)
+    face = np.zeros(n, bool)
+    for i, j, lay in segs:
+        face[i:j] = lay == "face"
+    forb = np.array([u.forbidden is not None for u in units])
+    pin = np.array([u.pinned for u in units])
+    val = np.array([u.value for u in units]) * np.diff(fr) / fps
+    lo, hi = (c["share"] - c["share_band"]) * total, (c["share"] + c["share_band"]) * total
+
+    def check(m: np.ndarray) -> tuple[bool, int, int]:
+        edges = np.flatnonzero(np.diff(m.astype(np.int8))) + 1
+        cuts = [0, *edges.tolist(), n]
+        over = 0
+        for r in range(len(cuts) - 1):
+            i, j = cuts[r], cuts[r + 1]
+            dur = (fr[j] - fr[i]) / fps
+            if m[i]:
+                if not (c["min_s"] - 1e-9 <= dur <= c["max_s"] + 1e-9) or forb[i:j].any():
+                    return False, 0, 0
+            else:
+                if pin[i:j].any() or (0 < r < len(cuts) - 2 and dur < c["min_screen_s"] - 1e-9):
+                    return False, 0, 0
+                over += max(0, round((dur - c["max_screen_s"]) * fps))
+        return True, over, int(np.diff(fr)[m].sum())
+
+    def off(f: int) -> float:
+        return max(0.0, lo - f, f - hi)
+
+    ok, over, f = check(face)
+    while ok and off(f) > 1e-9:
+        best = None
+        for k in range(n):
+            for k2 in range(k, min(n, k + 1 + REPAIR_SPAN)):  # one sentence, or two near each other (a beat moves)
+                m = face.copy()
+                m[k] = not m[k]
+                if k2 > k:
+                    m[k2] = not m[k2]
+                ok2, over2, f2 = check(m)
+                if ok2 and over2 <= over and off(f2) < off(f) - 1e-9:
+                    key = (off(f2), -float(val[m].sum()), k, k2)
+                    if best is None or key < best[0]:
+                        best = (key, m, over2, f2)
+        if best is None:
+            break
+        _, face, over, f = best
+    out, k = [], 0
+    while k < n:
+        m = k
+        while m < n and face[m] == face[k]:
+            m += 1
+        out.append((k, m, "face" if face[k] else "screen"))
+        k = m
+    return out
 
 
 def _emit(res: Result, units: list[Unit], segs: list, fps: float, c: dict, total: int, vetoes: list[dict] | None) -> None:

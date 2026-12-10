@@ -290,11 +290,11 @@ def test_in_band_before_strong_cues():
     assert abs(res.share - 0.10) <= 0.03 + 1e-9, res.share
 
 
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=150, deadline=None)
 @given(
-    durs=st.lists(st.floats(min_value=4.0, max_value=9.0), min_size=6, max_size=9),
+    durs=st.lists(st.floats(min_value=4.0, max_value=9.0), min_size=6, max_size=11),
     share=st.sampled_from([0.2, 0.33, 0.5]),
-    buckets=st.sampled_from([50, 200, 400]),
+    buckets=st.sampled_from([200, 400]),  # g = 2-15 frames, as a 5-60 min video
 )
 def test_long_takes_in_band_with_coarse_buckets(durs, share, buckets):
     """Takes longer than the bucket count (face time rounded into buckets): still in band whenever a plan is."""
@@ -309,10 +309,8 @@ def test_long_takes_in_band_with_coarse_buckets(durs, share, buckets):
     c = L.config(cfg)
     total = round(runtime * FPS)
     assert total > buckets
-    g = -(-total // buckets)
-    # each beat rounds to a bucket of g frames, so two plans sharing a bucket differ by up to beats x g frames
-    err = len(durs) * g / total
-    band = [s for s in legal_shares(res.units, FPS, c, total) if abs(s - share) <= c["share_band"] - err]
+    # each beat rounds to a bucket, so the bucket DP alone can miss an in-band plan; the repair finds it
+    band = [s for s in legal_shares(res.units, FPS, c, total) if abs(s - share) <= c["share_band"] + 1e-9]
     if band:
         assert abs(res.share - share) <= c["share_band"] + 1e-9, (res.share, sorted(band))
 
@@ -367,3 +365,70 @@ def test_the_face_opens_the_video():
     # no hook beat when the face may not open the video
     res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "hook_s": 0.0}, blocked=[(0.0, 12.0, "x")])
     assert all(a["out0"] > 1.0 for a in res.appearances)
+
+
+def legal_overruns(units, fps: float, c: dict, total: int) -> list[int]:
+    """Every whole-sentence plan's frames of screen over max_screen_s (exhaustive; small cases only)."""
+    import itertools
+
+    n = len(units)
+    B = [0] + [u.f1 for u in units[:-1]] + [total]
+    out = []
+    for mask in itertools.product((0, 1), repeat=n):
+        runs, k = [], 0
+        while k < n:
+            m = k
+            while m < n and mask[m] == mask[k]:
+                m += 1
+            runs.append((k, m, mask[k]))
+            k = m
+        ok, over = True, 0.0
+        for r, (i, j, face) in enumerate(runs):
+            dur = (B[j] - B[i]) / fps
+            if face:
+                ok &= c["min_s"] - 1e-9 <= dur <= c["max_s"] + 1e-9 and not any(u.forbidden for u in units[i:j])
+            else:
+                ok &= not any(u.pinned for u in units[i:j])
+                if 0 < r < len(runs) - 1:
+                    ok &= dur >= c["min_screen_s"] - 1e-9
+                over += max(0.0, dur - c["max_screen_s"])
+        if ok:
+            out.append(round(over * fps))
+    return out
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    durs=st.lists(st.floats(min_value=0.5, max_value=9.0), min_size=3, max_size=11),
+    blocked=st.lists(st.integers(min_value=0, max_value=10), max_size=4),
+    max_screen=st.sampled_from([3.0, 4.0, 6.0, 10.0]),
+    min_s=st.sampled_from([3.0, 6.0, 9.0]),
+)
+def test_least_screen_over_max_is_exact(durs, blocked, max_screen, min_s):
+    """The first rank: no legal plan has less screen over max_screen_s than the result (long forced stretches too)."""
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+    t = [0.0]
+    for d in durs:
+        t.append(t[-1] + d)
+    block = [(t[k] + 0.05, t[k + 1] - 0.05, "x") for k in sorted(set(blocked)) if k < len(durs)]
+    cfg = {**TUTORIAL, "max_screen_s": max_screen, "min_screen_s": 2.0, "hook_s": 0.0, "min_s": min_s, "max_s": 10.0}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=block)
+    c = L.config(cfg)
+    total = round(runtime * FPS)
+    got = sum(max(0.0, (s["f1"] - s["f0"]) / FPS - max_screen) for s in res.timeline if s["layout"] == "screen")
+    best = min(legal_overruns(res.units, FPS, c, total))
+    assert round(got * FPS) <= best + 1, (round(got * FPS), best)
+
+
+def test_hook_pinned_after_a_long_lead_in():
+    """A kept lead-in puts the first sentence after hook_s: it is still the hook beat (hook_s does not gate the pin)."""
+    words, sentences, pieces, runtime = take(filler(10, 4.5))
+    shift = 12.0  # the first word at 12 s, as after a retained lead-in
+    for x in (*words, *sentences):
+        x["t0"] += shift
+        x["t1"] += shift
+    pieces = frame_pieces([(0.0, runtime + shift)], FPS)
+    runtime = pieces[-1].out1
+    cfg = {"share": 0.2, "first_beat_s": 0.0, "max_s": 20.0, "hook_s": 10.0}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    assert res.appearances and res.appearances[0]["sids"][0] == res.units[0].sid, [a["out0"] for a in res.appearances]

@@ -60,7 +60,9 @@ All of it is `rushes.layout.solve`: pure, deterministic, no model.
    pick is in order: the least screen over `max_screen_s`, then a share inside `share +/- share_band`, then the best
    value with a small pull towards `share`. So the result leaves the band only when no whole-sentence plan fits it
    (or one would need a longer screen stretch), however strong the cues elsewhere. Face time is exact up to 4000
-   frames; on longer videos it is counted in buckets of a few frames and every pick is checked on its exact frames.
+   frames (about 2 min); on longer videos it is counted in buckets of a few frames, the pick is checked on its exact
+   frames, and a plan that still falls outside the band is moved into it a sentence or two at a time (never adding
+   screen over `max_screen_s`). That is near-exact rather than a guarantee: qa says when the share misses the band.
    With `close_beat`, the best allowed unit of the last `outro_share` is pinned first, so the close always has a
    beat. With `hook_s` above 0 and the face allowed on the first kept sentence (`first_beat_s = 0`, a face in the
    camera), that sentence is pinned as well: the face opens the video, ahead of every other rule; the beat holds the
