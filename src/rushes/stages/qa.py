@@ -442,6 +442,9 @@ def picture_layer_gates(ctx: Ctx, Q: dict) -> tuple[Gates, dict]:
             info.setdefault("picture_gates", {})[e.artifact] = f"not checked ({e.module}.{e.fn} unavailable: {err})"
             continue
         doc = read_artifact(f, e.artifact) if e.artifact in artifact_names() else json.loads(f.read_text())
+        if e.artifact == "moves":  # a cut inside a presenter card is covered only by camoverlay's card dissolve
+            cam = ctx.w("camoverlay.json")
+            doc = {**doc, "_camoverlay": json.loads(cam.read_text()) if cam.exists() else {}}
         sg, sinfo = fn(doc, *e.args(Q))
         g.update(sg)
         info.update(sinfo)

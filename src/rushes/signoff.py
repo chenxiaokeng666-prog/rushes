@@ -30,8 +30,8 @@ GROUPS: dict[str, tuple[str, ...]] = {
     # look and sound: grade/picture plan, the mix (audio; its key holds the qa loudness thresholds it checks), matte,
     # skin, bokeh, camera overlay
     "look": ("picture", "audio", "matte", "skin", "bokeh", "camoverlay"),
-    # what is packaged before the master: graphics and captions
-    "package": ("graphics", "captions"),
+    # what is packaged before the master: graphics, the chapter strip and captions
+    "package": ("graphics", "chapterstrip", "captions"),
 }
 DRAFTS: dict[str, tuple[str, ...]] = {"package": ("package", "thumbnails")}  # after the master: recorded, not gating
 GATED_STAGE = "render"

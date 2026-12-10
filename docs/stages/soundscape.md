@@ -5,12 +5,16 @@
 The soundscape is three layers under the finished voice. Each layer is a reviewable choice, and each asset carries a
 licence on record.
 
+The default taste rule is **sound supports, never distracts**. Beds disappear beneath the voice, and sound design is
+reserved for a rare, meaningful graphic beat—not routine camera motion.
+
 - **Music bed** (mixed in `audio`). The edit is split into intro, body and outro. Edits under 60 s, or with
   `sound.music_sections = false`, get one section. Each section scores the licensed tracks on mood and tempo. The body
   is chosen first, and the intro and outro get a bonus for keeping the body's track, so the track changes only when
   another one clearly fits better. `none` is always a candidate.
   - **Level.** The bed sits `sound.music_gap_db` (12 dB) under the voice's loudness between phrases, and
-    `sound.music_under_db` (20 dB, usual spoken-word range 20-30) under it while the voice speaks.
+    `sound.music_under_db` (20 dB in base; 24 dB for talking-head and screen-tutorial, usual range 18-25) under it
+    while the voice speaks.
   - **Duck.** The duck uses the voice chain's `audio.duck_attack` / `duck_release`. It holds through pauses shorter than
     `audio.duck_hold`, and starts four attack constants before each word, so the bed is fully down when the word
     starts.
@@ -23,20 +27,17 @@ licence on record.
   - **Beat alignment.** With `sound.beat_align`, the incoming track starts on the phase that puts one of its beats on
     the crossfade centre. The beats come from the licence file's `bpm` and `beat0`, or from a small built-in tracker
     (spectral flux onset envelope, autocorrelation tempo, comb phase).
-- **Room ambience** (mixed in `audio`). A continuous stereo bed at `sound.ambience_db` (-48 dBFS RMS per channel),
-  far below a normally levelled voice and never ducked, so no cut drops to digital silence. A profile may lower this
-  floor for a closer, quieter recording without changing the music-under-voice relationship.
+- **Room ambience** (mixed in `audio`). A continuous stereo bed at `sound.ambience_db` (-58 dBFS RMS per channel in
+  gaps), ducked a further 24 dB under actual speech with a fast envelope. This is just below the `pause_floor`
+  ceiling of -55 dBFS: enough to keep a gap or cut above digital silence without sounding like a bed.
   - `auto` uses the take's own room tone (`chain.room_tone`: its quietest pause frames, two decorrelated loops) when at
     most 12 dB of gain reaches the level. Otherwise it uses the starter pack's `room-air`.
   - `roomtone` and `pack` force one source; `none` turns the bed off.
-- **Sound design** (the `sfx` stage, after `captions`). Soft whooshes go on graphic entrances, and a soft swish on
-  screen transitions (camera-overlay entrances). A soft click goes on punch-ins (from `work/moves.json` when the moves
-  stage wrote one).
-  - `energetic` also sounds push-ins and Ken Burns moves, a little louder: 11 dB under the voice's 95th-percentile
-    momentary loudness instead of 16.
-  - **Limits.** At most `sound.sfx_max_per_min` sounds in any 60 s (0 means the style's own cap: 4 subtle, 8 energetic),
-    and never two within 1.5 s. Priority: graphic, then transition, then punch-in, then move. A plain cut never gets a
-    sound.
+- **Sound design** (the `sfx` stage, after `captions`). `sound.sfx_on` chooses which event groups may carry sound.
+  The shipped default is `["graphics"]`: camera moves and camera-overlay transitions are silent. Opt-in `moves`
+  permits punch-ins with `subtle`; `energetic` also permits push-ins and Ken Burns moves, a little louder.
+  - **Limits.** The shipped profiles allow at most one sound in any 60 s, and never two within 1.5 s. Priority is
+    graphic, then transition, then punch-in, then move. A plain cut never gets a sound.
   - **Mix.** The sounds go in centred, then the master true-peak limiter runs again. The result is `work/mix_sfx.wav`,
     which the render muxes. With nothing placed, the render keeps `work/mix.wav` itself.
 
@@ -129,8 +130,8 @@ master can end a few tenths of a LU under the target, never with the limiter pum
 | Profile | Music | Ambience | SFX |
 |---|---|---|---|
 | base | none | none | off |
-| talking-head | auto (light bed, 20 dB under speech) | auto | subtle |
-| screen-tutorial | auto, focus mood, one track, 24 dB under speech (very light) | auto | subtle |
+| talking-head | auto (light bed, 24 dB under speech) | auto at -58 dBFS, ducked under speech | subtle, graphics only, max 1/min |
+| screen-tutorial | auto, focus mood, one track, 24 dB under speech (very light) | auto at -58 dBFS, ducked under speech | subtle, graphics only, max 1/min |
 | podcast-2cam | none | none | off |
 
 ## Profile keys
@@ -147,9 +148,10 @@ master can end a few tenths of a LU under the target, never with the limiter pum
 | `sound.music_gap_db` | `12.0` | Music under the voice's loudness between phrases (dB). At least 10 keeps the gaps under the loudness gate's relative threshold; more than `music_under_db` is clamped to it, with a notice. |
 | `sound.beat_align` | `false` | Section changes on a beat of the incoming track. |
 | `sound.ambience` | `"none"` | auto, roomtone, pack, none. |
-| `sound.ambience_db` | `-48.0` | Ambience level, dBFS RMS per channel. |
+| `sound.ambience_db` | `-58.0` | Ambience level in gaps, dBFS RMS per channel; ducked another 24 dB under speech. |
 | `sound.sfx` | `"off"` | subtle, energetic, off. |
-| `sound.sfx_max_per_min` | `0` | Cap per 60 s (0 = the style's). |
+| `sound.sfx_on` | `["graphics"]` | Event groups allowed to carry sound: graphics, transitions, moves. |
+| `sound.sfx_max_per_min` | `1` | Cap per 60 s (0 = the style's). |
 | `sound.sfx_mute` | `[]` | SFX decision ids to leave out. |
 
 ## Inputs and outputs

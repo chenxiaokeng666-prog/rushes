@@ -61,14 +61,26 @@ If no engine is available the stage writes an empty transcript and logs a warnin
 Whisper drops most fillers and stretches the neighbouring words over them; on the README demo take (52.3 s, 11
 fillers, 2 false starts) whisper.cpp large-v3-turbo wrote 0 fillers and drifted up to 1.4 s from the audio. With
 `transcribe.verbatim` it wrote all 11, and the CTC alignment put every word back on its onset. Both are what
-`cut.fillers = "remove"` needs, so both switch on with it (`auto`). Alignment needs the model and onnxruntime:
+`cut.fillers = "remove"` needs, so both switch on with it (`auto`). Alignment needs onnxruntime (the `align`
+extra, also in `rushes[all]`) and the model, which is in the core set:
 
 ```
 pip install "rushes[align]"
-rushes models fetch wav2vec2-base-960h-onnx      # 378 MB, Apache-2.0
+rushes models fetch --core      # includes wav2vec2-base-960h-onnx (378 MB, Apache-2.0)
 ```
 
-Without them the transcript keeps the recogniser's times, `cut` lists the trims and keeps them (`why: unaligned`).
+`rushes doctor` reports whether filler cuts can run (`filler_alignment` in `--json`). Without the model and
+onnxruntime the transcript keeps the recogniser's times, and `cut` lists the trims and keeps them (`why: unaligned`).
+That is never silent: transcribe (or cut, when the transcript comes from the cache) logs one `WARNING` and emits a
+`notice` event whose fix names only what is missing (the model, onnxruntime, or `transcribe.align`), and
+`work/transcribe.json` records it (`align`: `problem`, `fix`, `rerun`, `level`, and `missing` model ids when the
+model is what is missing; the notice's `models` lists only those). With
+`models.auto_fetch_core = true` a missing model is fetched on first need instead. While the install cannot align,
+the transcribe key holds one token for it, so the next run after the fix re-transcribes and aligns by itself. A take
+in another language gets one info notice (no aligner yet; `cut.fillers = "keep"` drops it) and no key change,
+whatever `transcribe.align` says. With `models.auto_fetch_core` the model is fetched even when onnxruntime is
+missing too; the notice then names only onnxruntime. If that fetch fails, its warning and notice are the only pair
+for the degraded alignment outcome; missing onnxruntime does not add another notice.
 Only English has an alignment model so far; `transcribe.align = ctc` on another language stops (before the recogniser runs) with a fix that names
 it (use `auto` and the trims stay in, or a `transcript.json` sidecar with exact times).
 

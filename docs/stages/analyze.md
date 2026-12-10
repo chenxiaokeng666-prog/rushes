@@ -54,9 +54,19 @@ It also reads `[face] params`, `plugins.allow` and `hardware.accel` (engine choi
 
 ## GPU and hardware
 
-CPU. The cost is decoding each rush once; face finding on the 5 fps proxy is small next to it. The proxy (MJPEG,
-about 50-100 kB a sample at 960 px) needs roughly 1-2 GB per hour of rush in the run folder while the stage runs and is
-deleted after it.
+The proxy decode uses the GPU when `hardware.accel` allows it (`auto`, the default): CUDA (`scale_cuda`) on an NVIDIA
+card, VAAPI (`scale_vaapi`) where there is a render node (AMD, Intel). Only the sampled frames are scaled, on the GPU, so
+the CPU never touches a full-size frame. A decoder that fails falls back to the next one and finally to a threaded CPU
+decode; a rotated rush always decodes on the CPU. `state.json` `stages.analyze.decode` records the decoder each rush
+used. The samples are the same whatever the decoder (the fps filter on the same timestamps), so the stage key does not
+depend on it. The face engines run on the CPU.
+
+With 8 GB of RAM or more, the main and camera rushes decode side by side; the face engine runs on one rush at a time
+(the other rush decodes meanwhile). The proxy (MJPEG, about 50-100 kB a sample at 960 px) needs roughly 1-2 GB per
+hour of rush in the run folder while the stage runs and is deleted after it.
+
+Progress: the stage reports samples done for each rush and step (`main: decode 1200/2787`, `cam: face 400/2787`)
+as `progress` events; the fraction covers decode and face steps of every rush.
 
 ## How to drive it
 

@@ -1,10 +1,9 @@
 """sfx: subtle sound design on picture events, mixed after the picture layers exist (PLAN v0.3 SC3).
 
 The audio stage runs before moves and graphics (and the draft tier shares it), so it cannot hear their events. This
-pass runs after captions: it reads the events the run placed (graphic entrances in ``work/graphics.json``, screen
-transitions as camera-overlay entrances in ``work/camoverlay.json``, punch-ins and other moves in
-``work/moves.json`` when the moves stage wrote one), keeps the ones the style sounds and the cap allows
-(``soundscape.cap_events``), places each SFX centred under the voice and re-applies the master's true-peak limiter,
+pass runs after captions: it reads the events the run placed, keeps only the event groups allowed by
+``sound.sfx_on`` (graphics only by default), then applies the cap (``soundscape.cap_events``), places each SFX
+centred under the voice and re-applies the master's true-peak limiter,
 and writes ``work/mix_sfx.wav``. ``work/sfx.json`` (``rushes.sfx/1``) records every SFX with its R2 decision id
 (``sfx:<h>``: event kind + rush + the take time of the event), the asset with its licence, and ``mix``: the master
 audio the render muxes. With nothing placed ``mix`` is ``work/mix.wav`` itself, so ``sound.sfx = "off"`` delivers
@@ -53,12 +52,20 @@ def _anchor(pieces: list, t: float) -> tuple[str, int] | None:
 
 @stage(
     "sfx",
-    reads=["sound.sfx", "sound.sfx_max_per_min", "sound.sfx_mute", "sound.library", "plugins.allow", "audio.true_peak"],
+    reads=[
+        "sound.sfx",
+        "sound.sfx_on",
+        "sound.sfx_max_per_min",
+        "sound.sfx_mute",
+        "sound.library",
+        "plugins.allow",
+        "audio.true_peak",
+    ],
     inputs=_inputs,
     outputs=["work/sfx.json"],  # and work/mix_sfx.wav when SFX are placed (state "made": missing = re-run)
 )
 def sfx(ctx: Ctx) -> None:
-    """Subtle SFX on graphic entrances, screen transitions and moves (``sound.sfx``), capped per minute; never on a plain cut."""
+    """Rare SFX on the picture-event groups allowed by ``sound.sfx_on``; never on a plain cut."""
     style = str(ctx.p("sound.sfx", "off") or "off")
     ctx.w(OUT).unlink(missing_ok=True)
     ctx.state.setdefault("stages", {}).setdefault("sfx", {})["made"] = []  # set when the SFX master is written
@@ -68,12 +75,13 @@ def sfx(ctx: Ctx) -> None:
         log(f"sfx: off (sound.sfx = {style})")
         return
     P = ss.SFX_STYLES[style]
-    cap = int(ctx.p("sound.sfx_max_per_min", 0) or 0) or int(P["cap"])
+    cap = int(ctx.p("sound.sfx_max_per_min", 1) or 0) or int(P["cap"])
     doc["cap"] = cap
     edl = read_artifact(ctx.w("edl.json"), "edl")
     pieces = from_dicts(edl["pieces"], output_fps(edl))
     cams = [o for o in _opt(ctx, "camoverlay", "overlays") if float(o["out0"]) > 0.05]  # an entrance, not the opening
-    cands = ss.sfx_candidates(_opt(ctx, "graphics", "cues"), cams, _opt(ctx, "moves", "moves"), style)
+    on = {str(x) for x in (ctx.p("sound.sfx_on") or [])}
+    cands = ss.sfx_candidates(_opt(ctx, "graphics", "cues"), cams, _opt(ctx, "moves", "moves"), style, on)
     for e in cands:
         at = _anchor(pieces, e["t"])
         e["key"] = [e["kind"], at[0], at[1]] if at else [e["kind"], "out", ms(e["t"])]

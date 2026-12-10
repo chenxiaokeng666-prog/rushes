@@ -25,10 +25,19 @@ def load_segments(ctx: Any) -> list[Seg]:
     return move_segments(read_artifact(f, "moves").get("moves") or [])
 
 
+def load_dissolves(ctx: Any) -> frozenset[int]:
+    """The output frames that start a piece the previous one dissolves into (cut covers, work/moves.json
+    ``dissolves``); empty without the file or a dissolve."""
+    f = ctx.w(FILE)
+    if not f.exists():
+        return frozenset()
+    return frozenset(int(d["f"]) for d in read_artifact(f, "moves").get("dissolves") or [])
+
+
 def moves_input(ctx: Any) -> list[Path]:
     """``[work/moves.json]`` for the input list of a stage that follows the moves, when it places a move; else
     nothing, so ``moves.style = off`` leaves that stage's key as it was."""
     try:
-        return [ctx.w(FILE)] if load_segments(ctx) else []
+        return [ctx.w(FILE)] if load_segments(ctx) or load_dissolves(ctx) else []
     except Exception:  # noqa: BLE001 - a broken artifact is reported when the stage reads it
         return [ctx.w(FILE)]

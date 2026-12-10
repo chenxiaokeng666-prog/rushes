@@ -201,3 +201,101 @@ def test_an_overlay_hit_ranks_strictly_above_a_face_hit_at_a_broll_span_edge():
     [c] = place_cues([c0], f, [card], None, CFG, W, H)
     assert inter(c["box"], (0.72, 0.54, 0.28, 0.46)) == 0, c
     assert c["baseline"] == 0.16
+
+
+# ---- #47: over a B-roll span the caption keeps the bottom lane (the picture is the content)
+CARD = (0.70, 0.55, 0.27, 0.45)  # the speaker's cut-out card, bottom right, reaching into the caption lane
+SPAN = [(3.84, 13.88)]
+
+
+def test_a_cue_over_a_broll_span_keeps_the_bottom_baseline_and_shifts_clear_of_the_card():
+    c0 = cue(5.0, 6.0, "a caption line of thirty-two char")
+    assert inter(cue_box(c0, 0.915, CFG, W, H), CARD) > 0  # centred, it would touch the card
+    [free] = place_cues([c0], {"samples": []}, [overlay(CARD, 3.84, 13.88, "cam-b0000")], None, CFG, W, H)
+    assert free["baseline"] != CFG["position"]  # off a span the old rule lifts it (here: mid-frame or top)
+    [c] = place_cues([c0], {"samples": []}, [overlay(CARD, 3.84, 13.88, "cam-b0000")], None, CFG, W, H, pinned=SPAN)
+    assert c["baseline"] == CFG["position"]
+    assert inter(c["box"], CARD) == 0
+    assert c["cx"] < 0.5  # moved left, away from the card
+    assert c["box"][0] >= 0.05 - 1e-9  # inside the side margin
+    assert not c.get("warning")
+
+
+def test_a_cue_over_a_span_stays_centred_when_the_lane_is_clear():
+    [c] = place_cues([cue(5.0, 6.0)], {"samples": []}, [], None, CFG, W, H, pinned=SPAN)
+    assert c["baseline"] == CFG["position"] and c["cx"] == 0.5
+
+
+def test_a_busy_map_does_not_lift_a_cue_over_a_span():
+    busy = lambda t0, t1, box: {"busy": 0.5, "luma": 90.0}  # noqa: E731  (a data map is busy everywhere)
+    [c] = place_cues([cue(5.0, 6.0)], {"samples": []}, [], busy, CFG, W, H, pinned=SPAN)
+    assert c["baseline"] == CFG["position"]
+
+
+def test_a_cue_too_wide_to_shift_is_narrowed_onto_more_rows_at_the_bottom():
+    wide = (0.08, 0.80, 0.30, 0.20)  # a card on the left too: no shift clears both
+    c0 = cue(5.0, 6.0, "a caption line of thirty-two char")
+    ovs = [overlay(CARD, 3.84, 13.88, "cam-b0000"), overlay(wide, 3.84, 13.88, "gfx-1")]
+    words = c0["text"].split()
+
+    def rewrap(i, m):
+        rows, cur = [], ""
+        for w in words:
+            if cur and len(cur) + 1 + len(w) > m:
+                rows.append(cur)
+                cur = w
+            else:
+                cur = f"{cur} {w}".strip()
+        return rows + [cur]
+
+    [c] = place_cues([c0], {"samples": []}, ovs, None, CFG, W, H, pinned=SPAN, rewrap=rewrap)
+    assert c["baseline"] == CFG["position"]
+    assert c.get("wrap") and c["wrap"] < 32
+    assert all(inter(c["box"], b) == 0 for b in (CARD, wide)), c
+    assert len(c["lines"]) == 2
+
+
+def test_a_cue_over_a_span_never_leaves_the_bottom_even_when_nothing_is_clear():
+    full = (0.0, 0.80, 1.0, 0.20)  # a lower band across the frame
+    [c] = place_cues([cue(5.0, 6.0)], {"samples": []}, [overlay(full, 3.84, 13.88)], None, CFG, W, H, pinned=SPAN)
+    assert c["baseline"] == CFG["position"]
+    assert "B-roll" in c["warning"]
+
+
+def test_a_cue_off_the_span_is_placed_as_before():
+    c0 = cue(20.0, 21.0, "a caption line of thirty-two char")
+    ov = overlay((0.25, 0.78, 0.5, 0.22), 0.0, 30.0)
+    [a] = place_cues([c0], {"samples": []}, [ov], None, CFG, W, H)
+    [b] = place_cues([c0], {"samples": []}, [ov], None, CFG, W, H, pinned=SPAN)
+    assert a["baseline"] == b["baseline"] != CFG["position"]
+
+
+def test_a_pinned_cue_also_keeps_clear_of_the_face_in_a_crossfade():
+    """At a span's entry the A-roll face still shows through the fade: a bottom cue steps clear of it too."""
+    f = face((0.40, 0.80, 0.12, 0.20), t0=3.6, t1=4.4, step=0.1)  # a low face, under the centred cue
+    c0 = cue(3.8, 4.4, "a caption line of thirty-two char")
+    words = c0["text"].split()
+
+    def rewrap(i, m):
+        rows, cur = [], ""
+        for w in words:
+            if cur and len(cur) + 1 + len(w) > m:
+                rows.append(cur)
+                cur = w
+            else:
+                cur = f"{cur} {w}".strip()
+        return rows + [cur]
+
+    ov = [overlay(CARD, 3.84, 13.88, "cam-b0000")]
+    [c] = place_cues([c0], f, ov, None, CFG, W, H, pinned=SPAN, rewrap=rewrap)
+    assert c["baseline"] == CFG["position"]
+    assert inter(c["box"], CARD) == 0 and inter(c["box"], (0.39, 0.79, 0.14, 0.22)) == 0, c
+    assert not c.get("warning")
+
+
+def test_a_pinned_cue_ranks_the_overlay_above_the_face():
+    f = face((0.0, 0.70, 0.70, 0.30), t0=3.6, t1=4.4, step=0.1)  # a face across the left and middle
+    c0 = cue(3.8, 4.4, "a caption line of thirty-two char")
+    [c] = place_cues([c0], f, [overlay(CARD, 3.84, 13.88, "cam-b0000")], None, CFG, W, H, pinned=SPAN)
+    assert c["baseline"] == CFG["position"] and inter(c["box"], CARD) == 0
+    assert "face" in c["warning"]

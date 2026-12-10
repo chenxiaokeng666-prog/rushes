@@ -77,8 +77,9 @@ non-interactive, every result is a file, and every model output is checked by co
 ## Quickstart
 
 ```bash
-pip install "rushes[asr]"          # adds faster-whisper; or use whisper.cpp (docs/stages/transcribe.md)
-                                   # extras: matte, face, graphics, ocr, publish (docs/hardware.md)
+pip install "rushes[asr,align]"    # faster-whisper (or whisper.cpp, docs/stages/transcribe.md) + the filler aligner
+                                   # extras: matte, face, graphics, ocr, publish, or all (docs/hardware.md)
+rushes models fetch --core         # the core models (about 400 MB): face finding, the filler-cut aligner
 rushes doctor                      # ffmpeg, encoders that actually work, GPUs, optional tools
 rushes run ./my-take --profile talking-head
 ```
