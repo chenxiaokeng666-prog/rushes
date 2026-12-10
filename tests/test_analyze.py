@@ -451,6 +451,37 @@ def test_proxy_command_caps_decoder_filter_and_encoder_threads(tmp_path):
         assert all(args[i + 1] == "1" for i, arg in enumerate(args) if arg == option)
 
 
+@pytest.mark.parametrize(("live", "expected"), [(1, 12), (2, 6)])
+def test_proxy_command_uses_cpu_share_per_live_rush(tmp_path, live, expected):
+    from rushes.stages import analyze as A
+
+    args = A.proxy_args(tmp_path / "in.mp4", tmp_path / "out.mkv", 5.0, (320, 180), "cpu", A.proxy_threads(12, live))
+    input_at, codec_at = args.index("-i"), args.index("-c:v")
+    assert args[args.index("-threads") + 1] == str(expected)
+    assert args[args.index("-filter_threads", input_at, codec_at) + 1] == str(expected)
+    assert args[args.index("-threads", codec_at) + 1] == "1"
+
+
+def test_proxy_decode_restarts_an_unfinished_tail_with_the_released_share(monkeypatch):
+    from rushes.stages import analyze as A
+
+    monkeypatch.setattr(A, "DECODE_TAIL_GRACE_S", 0)
+    calls = []
+
+    def decode(role, threads, cancel):
+        calls.append((role, threads))
+        if role == "cam" and sum(r == "cam" for r, _ in calls) == 1:
+            assert cancel.wait(2)
+            raise A._RestartDecode
+        return {"role": role}
+
+    assert A._decode_roles(["main", "cam"], 12, 2, decode) == {
+        "main": {"role": "main"},
+        "cam": {"role": "cam"},
+    }
+    assert calls == [("main", (6, 6, 1)), ("cam", (6, 6, 1)), ("cam", (12, 12, 1))]
+
+
 def test_sample_count_matches_ffmpeg_fps_rounding_for_fractional_duration(tmp_path, monkeypatch):
     from rushes.stages import analyze as A
 

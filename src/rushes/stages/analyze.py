@@ -25,8 +25,9 @@ import os  # noqa: F401 - compatibility for callers/tests that patch analyze.os.
 import shutil
 import subprocess
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 
@@ -56,6 +57,11 @@ GATE = 0.5
 ANALYZE_JOB_MEMORY_GB = 2.0  # one source decoder plus its scaled frames and FFmpeg buffers
 FFMPEG_THREADS = 1  # concurrency is controlled at stage level, not multiplied inside each FFmpeg process
 ROLE_CACHE = "analyze-roles"
+DECODE_TAIL_GRACE_S = 0.25  # do not restart a peer that is completing on the same progress-poll interval
+
+
+class _RestartDecode(Exception):
+    pass
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
@@ -382,6 +388,7 @@ def _proxy(
     expected_samples: int,
     slots: threading.Semaphore,
     threads: int | tuple[int, int, int] = FFMPEG_THREADS,
+    cancel: threading.Event | None = None,
 ) -> Path:
     """One decode of the rush: ``fps`` samples at ``size``, MJPEG 4:2:0 at high quality (about 50-100 kB a sample at
     960 px, so a one-hour rush needs 1-2 GB in the run folder while the stage runs; removed after). The decoder used
@@ -391,11 +398,14 @@ def _proxy(
     errors = []
     for dec in decoders("cpu"):
         with slots:
-            r = ffprogress.run(proxy_args(rush, out, fps, size, dec, threads), text=True, scratch=ctx.w("scratch"))
+            r = ffprogress.run(proxy_args(rush, out, fps, size, dec, threads), text=True, scratch=ctx.w("scratch"), cancel=cancel)
             if r.returncode == 0 and out.is_file() and out.stat().st_size > 0:
                 validate_proxy(out, expected_samples=expected_samples, fps=fps)
                 tried.append(dec)
                 return out
+            if cancel is not None and cancel.is_set():
+                out.unlink(missing_ok=True)
+                raise _RestartDecode
         errors.append(f"{dec}: {(r.stderr or '').strip()[-300:]}")
     raise StageFailed(f"ffmpeg failed in analyze: {'; '.join(errors)[-600:]}", fix="check that the rush plays; re-run ingest")
 
@@ -416,12 +426,13 @@ class _Progress:
 
         def send(msg: dict) -> None:
             with self.lock:
-                self.done[(role, what)] = min(n, int(msg.get("frames") or 0))
+                key = (role, what)
+                self.done[key] = max(self.done.get(key, 0), min(n, int(msg.get("frames") or 0)))
                 done = sum(self.done.values())
             self.ctx.events.progress(
                 fraction=done / self.total,
                 frames=done,
-                message=f"{role}: {what} {self.done[(role, what)]}/{n}",
+                message=f"{role}: {what} {self.done[key]}/{n}",
                 stage=self.stage,
             )
 
@@ -510,6 +521,7 @@ def _decode_rush(
     prog: _Progress,
     slots: threading.Semaphore,
     ffmpeg_threads: int | tuple[int, int, int] = FFMPEG_THREADS,
+    cancel: threading.Event | None = None,
 ) -> dict:
     fps, width = float(ctx.p("analyze.fps")), int(ctx.p("analyze.width"))
     vs = video_stream(probe(rush))
@@ -519,7 +531,7 @@ def _decode_rush(
     size = proxy_size(disp, width)
     used: list[str] = []
     with prog.step(role, "decode"):
-        proxy = _proxy(ctx, rush, role, fps, size, used, expected_samples, slots, ffmpeg_threads)
+        proxy = _proxy(ctx, rush, role, fps, size, used, expected_samples, slots, ffmpeg_threads, cancel)
     prog.finish(role, "decode")
     return {
         "rush": rush,
@@ -529,6 +541,61 @@ def _decode_rush(
         "size": size,
         "decoder": used[0],
     }
+
+
+def proxy_threads(cpu_share: int, live_decodes: int) -> tuple[int, int, int]:
+    """Decoder, filter and encoder caps for one proxy among the decodes that are live in this wave."""
+    per_decode = max(1, int(cpu_share) // max(1, int(live_decodes)))
+    return per_decode, per_decode, FFMPEG_THREADS
+
+
+def _decode_roles(
+    roles: list[str],
+    cpu_share: int,
+    max_jobs: int,
+    decode: Callable[[str, tuple[int, int, int], threading.Event], dict],
+) -> dict[str, dict]:
+    """Decode roles concurrently, restarting a real unfinished tail with the CPU released by completed peers."""
+    remaining = list(roles)
+    prepared: dict[str, dict] = {}
+    while remaining:
+        live = min(max(1, max_jobs), len(remaining))
+        wave = remaining[:live]
+        caps = proxy_threads(cpu_share, live)
+        cancel = {role: threading.Event() for role in wave}
+        with ThreadPoolExecutor(max_workers=live) as pool:
+            futures = {pool.submit(decode, role, caps, cancel[role]): role for role in wave}
+            done, unfinished = wait(futures, return_when=FIRST_COMPLETED)
+            error: BaseException | None = None
+            for future in done:
+                try:
+                    prepared[futures[future]] = future.result()
+                except BaseException as exc:  # preserve the original decode failure after stopping its peers
+                    error = exc
+                    break
+            if error is None and unfinished:
+                near_done, unfinished = wait(unfinished, timeout=DECODE_TAIL_GRACE_S)
+                for future in near_done:
+                    try:
+                        prepared[futures[future]] = future.result()
+                    except BaseException as exc:
+                        error = exc
+                        break
+            for future in unfinished:
+                cancel[futures[future]].set()
+            for future in unfinished:
+                try:
+                    result = future.result()
+                except _RestartDecode:
+                    pass
+                except BaseException as exc:
+                    error = error or exc
+                else:
+                    prepared[futures[future]] = result
+            if error is not None:
+                raise error
+        remaining = [role for role in remaining if role not in prepared]
+    return prepared
 
 
 def _sample_count(rush: Path, fps: float) -> int:
@@ -657,7 +724,8 @@ def analyze(ctx: Ctx) -> None:
     jobs = analysis_workers(ctx)
     from ..compute import split  # noqa: PLC0415 - resource sizing is outside the stage fingerprint
 
-    per_job = max(1, ctx.compute_threads() // jobs)
+    cpu_share = ctx.compute_threads()
+    per_job = max(1, cpu_share // jobs)
     _, *ffmpeg_threads = split((1, 1, 1, 1), total=per_job)
     ffmpeg_threads = tuple(ffmpeg_threads)
     slots = threading.BoundedSemaphore(jobs)
@@ -676,13 +744,12 @@ def analyze(ctx: Ctx) -> None:
             bound.note_engine(ctx, bound.backend)
             prog.finish(role, "face")
 
-    def decode_role(role: str) -> dict:
-        return _decode_rush(ctx, Path(ing[role]), role, plan[role][0], prog, slots, ffmpeg_threads)
+    def decode_role(role: str, threads: tuple[int, int, int], cancel: threading.Event) -> dict:
+        return _decode_rush(ctx, Path(ing[role]), role, plan[role][0], prog, slots, threads, cancel)
 
     prepared: dict[str, dict] = {}
     if pending:
-        with ThreadPoolExecutor(max_workers=min(jobs, len(pending))) as decode_pool:
-            prepared = dict(zip(pending, decode_pool.map(decode_role, pending)))
+        prepared = _decode_roles(pending, cpu_share, jobs, decode_role)
 
     rec = ctx.state.setdefault("stages", {}).setdefault("analyze", {})
     decode_state = rec.setdefault("decode", {})
