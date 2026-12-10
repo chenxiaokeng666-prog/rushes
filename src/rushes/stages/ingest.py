@@ -238,11 +238,16 @@ def ingest(ctx: Ctx) -> None:
     if main is None:
         rest = [v for v in videos if v != cam]
         if not rest:
-            raise StageFailed("only a camera file matched; set [ingest] main")
-        # An OBS-style program*.* file is the finished composite (camera already in it): it is the base only when
-        # nothing else is left, so a cam + screen + program take puts the screen under the camera, not the camera twice.
-        raw = [v for v in rest if not v.name.lower().startswith("program")]
-        main = max(raw or rest, key=lambda f: f.stat().st_size)
+            if ctx.p("ingest.cam_as_main_when_alone", False):
+                # Opt-in for formats where the camera may be either a presenter rush or the whole A-roll.
+                main, cam = cam, None
+            else:
+                raise StageFailed("only a camera file matched; set [ingest] main")
+        else:
+            # An OBS-style program*.* file is the finished composite (camera already in it): it is the base only when
+            # nothing else is left, so a cam + screen + program take puts the screen under the camera, not the camera twice.
+            raw = [v for v in rest if not v.name.lower().startswith("program")]
+            main = max(raw or rest, key=lambda f: f.stat().st_size)
     if cam == main:
         cam = None
     ext_audio = pick([f for f in files if f not in inserts], aud_pat, {main, cam}) if aud_pat else None

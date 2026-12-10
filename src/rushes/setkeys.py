@@ -17,7 +17,8 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "retakes.min_shared_words",
         "retakes.filler_words",
         "retakes.cut_fragments",
-        # which audio stream is the voice (a stream selector: auto, an index or a title substring; never a path)
+        # ingest role/stream choices (the boolean changes no path; audio_track selects an existing stream, never a path)
+        "ingest.cam_as_main_when_alone",
         "ingest.audio_track",
         # chapters
         "plan.chapters",

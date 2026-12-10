@@ -1,0 +1,94 @@
+# news-explainer: a narrated news or analysis explainer led by designed visuals, with occasional presenter beats.
+description = "Narrated news or analysis explainer with source cards, diagrams and periodic presenter beats"
+extends = "base"
+changelog = ["0.1: initial built-in profile from reference explainer measurements", "0.2: presenter appearances use the layout stage"]
+
+[ingest]
+cam = "*cam*"              # the presenter take supplies the narration and occasional on-screen beats
+cam_as_main_when_alone = true # a presenter-only take uses the camera as its A-roll
+
+[cut]
+engine = "words"
+max_pause = 0.35           # tight phrase gaps keep the explanation moving
+pre_roll = 0.15
+post_roll = 0.2
+fillers = "remove"
+false_starts = "remove"
+repeats = "remove"
+
+[picture]
+layout = "single"          # no permanent camera overlay; designed visuals carry most of the picture
+fit = "crop"
+eq = "contrast=1.02:saturation=1.03"
+
+[moves]
+style = "subtle"           # slow push-ins on presenter beats
+max_per_min = 3
+
+[broll]
+enabled = true             # source cards, diagrams and plates come from the take folder
+max_per_min = 14           # about one visual change every four to six seconds
+min_gap_s = 0.0
+lead_s = 0.3               # the visual lands just before the phrase it illustrates
+merge_gap_s = 1.0
+join_guard_s = 0.25
+transition_s = 0.3
+# inserts = { source-card = { file = "card-*", phrases = [], min_s = 2.5, max_s = 8 } } # per-video
+
+[camoverlay]
+enabled = false            # this format uses full-frame presenter beats rather than an overlay
+
+[layout]
+enabled = true             # use the presenter full frame at selected beats when a separate screen picture exists
+share = 0.11
+share_band = 0.03
+first_beat_s = 45.0
+min_s = 3.0
+max_s = 7.5
+target_gap_s = 30.0
+spread = 1.0
+max_screen_s = 40.0
+min_screen_s = 6.0
+outro_share = 0.10
+close_beat = true
+transition = "crossfade"
+transition_s = 0.25
+face_height = 0.28
+
+[graphics]
+enabled = true
+chapter_cards = false      # use small chapter labels rather than full cards
+lower_third = { template = "lower-third/clean", at = "off", title = "", subtitle = "" }
+end_card = { template = "", title = "", subtitle = "" }
+hold = 3.0
+
+[captions]
+burn = false               # emphasis comes from designed cards rather than running captions
+srt = true
+vtt = true
+
+[audio]
+target_lufs = -15.0
+true_peak = -1.4
+compress = true
+
+[sound]
+music = "none"             # speech and quiet room tone carry the format
+ambience = "none"
+sfx = "off"
+
+[render]
+fps = 30
+
+[qa]
+max_pause = 0.8
+
+# not built yet: tilted source cards with perspective, shadow and a dark plate
+# not built yet: timed marker highlights on spoken words
+# not built yet: sticker tags, headline kickers and numbered list cards
+# not built yet: animated motion-graphics diagrams
+# not built yet: a dark cinematic plate library
+# not built yet: web-page capture from supplied source links
+# not built yet: a source caption strip on each source card
+# not built yet: a long end card with a tagline and product marks
+# not built yet: a once-only presenter identity lower third on a presenter beat
