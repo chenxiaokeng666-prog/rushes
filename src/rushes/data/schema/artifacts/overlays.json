@@ -119,6 +119,27 @@
           },
           "z": {
             "type": "integer"
+          },
+          "layer": {
+            "enum": [
+              "base"
+            ],
+            "description": "base: part of the picture (a B-roll over the A-roll), not a floating box; captions, graphics and qa do not keep clear of it"
+          },
+          "fade": {
+            "type": "object",
+            "description": "alpha fade in and out (seconds) inside out0..out1: a crossfade with what lies under it",
+            "properties": {
+              "in": {
+                "type": "number",
+                "minimum": 0
+              },
+              "out": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
           }
         },
         "required": [

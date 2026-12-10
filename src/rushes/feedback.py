@@ -16,6 +16,13 @@ decision            reject                                               change
 ``graphic:<kind>:`` ``graphics`` ``{kind, <anchor>, hide}``              ``params`` merged, ``hold``, ``place``
 ``overlay:<kind>:`` ``profile["<owner>.enabled"] = false`` (every        ``profile["<owner>.<key>"]`` (``params``)
                     overlay of that owner)
+``move:``           ``moves`` ``{kind, t, hide}`` (the moves stage       (not supported)
+                    leaves that move out)
+``sfx:``            ``profile["sound.sfx_mute"]`` gets the id            (not supported)
+``music:``          ``profile["sound.music"] = "none"`` (every section)  (not supported: swap with ``sound.music``)
+``ambience:``       ``profile["sound.ambience"] = "none"``               (not supported: ``sound.ambience``)
+``broll:``          ``broll`` ``{insert, t, hide}`` (the broll stage     (not supported)
+                    leaves that span out)
 ==================  ===================================================  ===============================================
 
 Notes at output times and free text are never applied: they are listed for the agent driving Rushes (``for_agent``),
@@ -39,6 +46,9 @@ FILE = "feedback.json"
 LOG_FILE = "feedback_log.json"
 SECTION = {"cut": "cuts", "removed": "removed", "chapter": "chapters", "caption": "captions", "graphic": "graphics"}
 SECTION["overlay"] = "overlays"
+SECTION["move"] = "moves"
+SECTION |= {"music": "sound", "ambience": "sound", "sfx": "sound"}
+SECTION["broll"] = "broll"
 CHANGE_FIELDS = {
     "cuts": (),
     "removed": (),
@@ -46,6 +56,9 @@ CHANGE_FIELDS = {
     "captions": ("text",),
     "graphics": ("params", "hold", "place"),
     "overlays": ("params",),
+    "moves": (),
+    "sound": (),
+    "broll": (),
 }
 ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place")
 CONFLICT = "changed since you reviewed it"
@@ -226,6 +239,31 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
                     upd[f] = entry[f]
             ed["graphics"] = _upsert(ed.get("graphics") or [], match, upd, drop=("hide",))
         return [{"path": "graphics", "op": "set", "value": {**match, **upd}}], None
+    if sec == "moves":  # a veto in take time: the moves stage leaves out the move of that kind starting there
+        if e.get("src") is None:
+            return [], "the move has no take-time anchor"
+        new = {"kind": str(e["kind"]), "t": round(float(e["src"]), 3), "hide": True}
+        items = [m for m in ed.get("moves") or [] if not (m.get("kind") == new["kind"] and ms(float(m["t"])) == ms(new["t"]))]
+        ed["moves"] = sorted([*items, new], key=lambda m: (float(m["t"]), canon(m)))
+        return [{"path": "moves", "op": "set", "value": new}], None
+    if sec == "sound":  # profile values the audio / sfx stages read: a veto re-runs only audio or sfx and the render
+        prof = ed.setdefault("profile", {})
+        if e["kind"] == "sfx":
+            k, v, scope = "sound.sfx_mute", sorted({*(prof.get("sound.sfx_mute") or []), e["id"]}), "this sound"
+        elif e["kind"] == "music":
+            k, v, scope = "sound.music", "none", "the music under every section"
+        else:
+            k, v, scope = "sound.ambience", "none", "the ambience bed"
+        prof[k] = v
+        ed["profile"] = dict(sorted(prof.items()))
+        return [{"path": f"profile.{k}", "op": "set", "value": v, "scope": scope}], None
+    if sec == "broll":  # a veto in take time: the broll stage leaves out that insert's span anchored there
+        if act != "reject":
+            return [], "a B-roll span takes only approve or reject"
+        new = {"insert": str(e["insert"]), "t": round(float(e["src"]), 3), "hide": True}
+        items = [b for b in ed.get("broll") or [] if not (b.get("insert") == new["insert"] and ms(float(b["t"])) == ms(new["t"]))]
+        ed["broll"] = sorted([*items, new], key=lambda b: (float(b["t"]), canon(b)))
+        return [{"path": "broll", "op": "set", "value": new}], None
     # overlays: profile values of the owner stage (they apply to every overlay of that owner)
     owner = str(e.get("owner") or "")
     prof = ed.setdefault("profile", {})
@@ -238,7 +276,7 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
 def _near(pack: dict, t: float) -> list[str]:
     """Ids of the decisions on screen at output time ``t`` (for a note)."""
     out = []
-    for sec in ("cuts", "captions", "graphics", "overlays"):
+    for sec in ("cuts", "captions", "graphics", "overlays", "moves", "broll"):
         for e in pack.get(sec) or []:
             a, b = (e.get("t0"), e.get("t1")) if sec == "captions" else (e.get("out0"), e.get("out1"))
             if a is not None and b is not None and a <= t < b:
@@ -375,7 +413,7 @@ def propose(provider: Any, pack: dict, for_agent: dict) -> tuple[list[dict], lis
     system = (
         "You turn a reviewer's notes on a video edit into structured decisions. Use only decision ids from the list. "
         "action is approve, reject or change; change takes text (captions), title (chapters), params/hold/place "
-        "(graphics) or params (overlays). Cuts and removed sentences take only approve or reject. Reply with JSON only: "
+        "(graphics) or params (overlays). Cuts, removed sentences, camera moves and B-roll spans take only approve or reject. Reply with JSON only: "
         '{"decisions": [{"id": "...", "action": "...", "why": "..."}]}'
     )
     schema = proposal_schema()

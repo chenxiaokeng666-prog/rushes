@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.broll/1",
+  "title": "B-roll spans (work/broll.json)",
+  "description": "Where the broll stage lays each insert over the A-roll (output frames), why, and what it left out.",
+  "type": "object",
+  "required": [
+    "schema",
+    "spans"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.broll/1"
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "fps": {
+      "type": "number"
+    },
+    "transition_s": {
+      "type": "number"
+    },
+    "inserts": {
+      "type": "object"
+    },
+    "spans": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "key",
+          "insert",
+          "phrase",
+          "src",
+          "f0",
+          "f1",
+          "out0",
+          "out1",
+          "layout",
+          "playback",
+          "overrun",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^broll:[0-9a-f]{10,64}$"
+          },
+          "key": {
+            "type": "array"
+          },
+          "insert": {
+            "type": "string"
+          },
+          "phrase": {
+            "type": "string"
+          },
+          "src": {
+            "type": "number",
+            "description": "take time of the anchor word"
+          },
+          "word_out": {
+            "type": "number"
+          },
+          "f0": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "f1": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "out0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "out1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "layout": {
+            "enum": [
+              "screen+cam",
+              "screen"
+            ]
+          },
+          "playback": {
+            "enum": [
+              "restart",
+              "continue"
+            ]
+          },
+          "overrun": {
+            "enum": [
+              "hold",
+              "loop"
+            ]
+          },
+          "clip_f0": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reason": {
+            "type": "string"
+          },
+          "merged": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "file": {
+            "type": "string"
+          },
+          "clip": {
+            "type": "string"
+          },
+          "overlay": {
+            "type": "string"
+          },
+          "fade": {
+            "type": "number"
+          },
+          "overrun_frames": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "dropped": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    }
+  },
+  "additionalProperties": false
+}

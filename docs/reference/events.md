@@ -80,6 +80,7 @@ New optional fields may be added within version 1. A change to an existing field
 |---|---|---|---|
 | matte, skin, bokeh | every piece (skipped pieces too), with frames; a live `frame` (matte: `kind: matte`) | - | - |
 | render | every window (the first 80 %, with a live `frame`), then the delivery encode; the single-pass fast path reports when its encode ends | `out/master.mp4` | its own failures (`render.frame_count`, `render.av_duration`) |
+| moves | one per move decision (also a `considering` + `decided` pair each, with the `move:` id) | - | - |
 | qa | - | `out/contact.jpg` | every gate, `warn_only` flagged |
 | thumbnails | - | each `out/thumbnail_<n>.jpg` | - |
 | other stages | `start` and `done` / `error` only | | |

@@ -15,7 +15,7 @@ Generated from `components/registry.yaml` by `rushes deps docs`. Do not edit by 
 | [audio](audio.md) | DeepFilterNet3, ffmpeg voice chain, LSP Plugins, pedalboard, ffmpeg-normalize, pyloudnorm, silero-vad, python-audio-separator |
 | [music](music.md) | YouTube Audio Library, ACE-Step 1.5 |
 | [sfx](sfx.md) | Kenney audio packs |
-| [motion](motion.md) | HyperFrames, Remotion, Revideo, Manim Community, MLT / melt, dotlottie-web / lottie-web |
+| [motion](motion.md) | HyperFrames, Node.js, Remotion, Revideo, Manim Community, MLT / melt, dotlottie-web / lottie-web |
 | [captions](captions.md) | pysubs2 + libass, pycaps |
 | [render](render.md) | Hardware encoder auto-select, SVT-AV1 |
 | [qa](qa.md) | ffmpeg detectors, VMAF / ffmpeg-quality-metrics, gitleaks, Microsoft Presidio, RapidOCR, Caption / metadata lint |

@@ -1,0 +1,759 @@
+{
+ "schema": "rushes.review_pack/1",
+ "id_scheme": "rushes.decision-id/1",
+ "out_fps": 30.0,
+ "runtime": 29.1667,
+ "source_duration": 51.033333,
+ "counts": {
+  "cuts": 8,
+  "removed": 4,
+  "chapters": 0,
+  "captions": 19,
+  "graphics": 0,
+  "overlays": 0
+ },
+ "cuts": [
+  {
+   "id": "cut:3589f21b9f",
+   "rev": "db407f11",
+   "n": 1,
+   "anchor": "take",
+   "key": [
+    "main",
+    300,
+    2700
+   ],
+   "rush": "main",
+   "src0": 0.3,
+   "src1": 2.7,
+   "out0": 0.0,
+   "out1": 2.4,
+   "f0": 0,
+   "f1": 72,
+   "frames": 72,
+   "sids": [
+    0
+   ],
+   "stale": false,
+   "text": "Welcome to this short sample take."
+  },
+  {
+   "id": "cut:6b42507e1c",
+   "rev": "043f347c",
+   "n": 2,
+   "anchor": "take",
+   "key": [
+    "main",
+    3600,
+    8833
+   ],
+   "rush": "main",
+   "src0": 3.6,
+   "src1": 8.8333,
+   "out0": 2.4,
+   "out1": 7.6333,
+   "f0": 72,
+   "f1": 229,
+   "frames": 157,
+   "sids": [
+    1
+   ],
+   "stale": false,
+   "text": "Today I want to show you how a raw recording becomes a finished video."
+  },
+  {
+   "id": "cut:67c7441daa",
+   "rev": "a9ae641b",
+   "n": 3,
+   "anchor": "take",
+   "key": [
+    "main",
+    12600,
+    17767
+   ],
+   "rush": "main",
+   "src0": 12.6,
+   "src1": 17.7667,
+   "out0": 7.6333,
+   "out1": 12.8,
+   "f0": 229,
+   "f1": 384,
+   "frames": 155,
+   "sids": [
+    3
+   ],
+   "stale": false,
+   "text": "The first thing you need to know is that every cut lands on a word boundary."
+  },
+  {
+   "id": "cut:3a18bbbb4d",
+   "rev": "f61d0f7a",
+   "n": 4,
+   "anchor": "take",
+   "key": [
+    "main",
+    30733,
+    34600
+   ],
+   "rush": "main",
+   "src0": 30.7333,
+   "src1": 34.6,
+   "out0": 12.8,
+   "out1": 16.6667,
+   "f0": 384,
+   "f1": 500,
+   "frames": 116,
+   "sids": [
+    7
+   ],
+   "stale": false,
+   "text": "Long silences are tightened, so the pacing stays natural."
+  },
+  {
+   "id": "cut:836c591fdb",
+   "rev": "c5d72503",
+   "n": 5,
+   "anchor": "take",
+   "key": [
+    "main",
+    35233,
+    40300
+   ],
+   "rush": "main",
+   "src0": 35.2333,
+   "src1": 40.3,
+   "out0": 16.6667,
+   "out1": 21.7334,
+   "f0": 500,
+   "f1": 652,
+   "frames": 152,
+   "sids": [
+    8
+   ],
+   "stale": false,
+   "text": "Captions come from the same words, and the audio is leveled to a loudness target."
+  },
+  {
+   "id": "cut:088dfb57b6",
+   "rev": "cdeb7c05",
+   "n": 6,
+   "anchor": "take",
+   "key": [
+    "main",
+    40800,
+    45500
+   ],
+   "rush": "main",
+   "src0": 40.8,
+   "src1": 45.5,
+   "out0": 21.7334,
+   "out1": 26.4334,
+   "f0": 652,
+   "f1": 793,
+   "frames": 141,
+   "sids": [
+    9
+   ],
+   "stale": false,
+   "text": "Then the master goes through quality gates before anything is published."
+  },
+  {
+   "id": "cut:2148ee2031",
+   "rev": "9817b1a5",
+   "n": 7,
+   "anchor": "take",
+   "key": [
+    "main",
+    46400,
+    47833
+   ],
+   "rush": "main",
+   "src0": 46.4,
+   "src1": 47.8333,
+   "out0": 26.4334,
+   "out1": 27.8667,
+   "f0": 793,
+   "f1": 836,
+   "frames": 43,
+   "sids": [
+    10
+   ],
+   "stale": false,
+   "text": "That is the whole idea."
+  },
+  {
+   "id": "cut:55bffde66f",
+   "rev": "18356880",
+   "n": 8,
+   "anchor": "take",
+   "key": [
+    "main",
+    48000,
+    49300
+   ],
+   "rush": "main",
+   "src0": 48.0,
+   "src1": 49.3,
+   "out0": 27.8667,
+   "out1": 29.1667,
+   "f0": 836,
+   "f1": 875,
+   "frames": 39,
+   "sids": [
+    11
+   ],
+   "stale": false,
+   "text": "Thanks for watching."
+  }
+ ],
+ "removed": [
+  {
+   "id": "removed:fac181517e",
+   "rev": "15342ae0",
+   "n": 1,
+   "anchor": "take",
+   "key": [
+    9420,
+    11070
+   ],
+   "sid": 2,
+   "src0": 9.42,
+   "src1": 11.07,
+   "text": "The first thing you need to know is that.",
+   "reasons": [
+    "retake"
+   ],
+   "stale": false
+  },
+  {
+   "id": "removed:734e3dc8b4",
+   "rev": "2ed439b9",
+   "n": 2,
+   "anchor": "take",
+   "key": [
+    18680,
+    18680
+   ],
+   "sid": 4,
+   "src0": 18.68,
+   "src1": 18.68,
+   "text": "Um.",
+   "reasons": [
+    "filler"
+   ],
+   "stale": false
+  },
+  {
+   "id": "removed:b06157b4f7",
+   "rev": "fffcfc0c",
+   "n": 3,
+   "anchor": "take",
+   "key": [
+    20820,
+    25380
+   ],
+   "sid": 5,
+   "src0": 20.82,
+   "src1": 25.38,
+   "text": "Long silences are tightened, so the pacing feels natural instead of rushed.",
+   "reasons": [
+    "retake"
+   ],
+   "stale": false
+  },
+  {
+   "id": "removed:f9e8595043",
+   "rev": "9f3111c0",
+   "n": 4,
+   "anchor": "take",
+   "key": [
+    27900,
+    29240
+   ],
+   "sid": 6,
+   "src0": 27.9,
+   "src1": 29.24,
+   "text": "Oops, let me say that again.",
+   "reasons": [
+    "editor"
+   ],
+   "stale": false
+  }
+ ],
+ "chapters": [],
+ "captions": [
+  {
+   "id": "caption:ad30f9b8c7",
+   "rev": "d8827dc8",
+   "n": 1,
+   "anchor": "take",
+   "key": [
+    560
+   ],
+   "t0": 0.26,
+   "t1": 2.25,
+   "src": 0.56,
+   "text": "Welcome to this short sample take.",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.230452,
+     0.87,
+     0.539096,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:0bbcd4eecb",
+   "rev": "5c5a0ffe",
+   "n": 2,
+   "anchor": "take",
+   "key": [
+    3880
+   ],
+   "t0": 2.68,
+   "t1": 4.67,
+   "src": 3.88,
+   "text": "Today I want to show you how",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.278019,
+     0.87,
+     0.443961,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:de2eb195e5",
+   "rev": "42ab026b",
+   "n": 3,
+   "anchor": "take",
+   "key": [
+    5890
+   ],
+   "t0": 4.69,
+   "t1": 6.39,
+   "src": 5.89,
+   "text": "a raw recording becomes",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.317659,
+     0.87,
+     0.364682,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:2ec400af1a",
+   "rev": "ba4c3a02",
+   "n": 4,
+   "anchor": "take",
+   "key": [
+    7610
+   ],
+   "t0": 6.41,
+   "t1": 7.47,
+   "src": 7.61,
+   "text": "a finished video.",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.365226,
+     0.87,
+     0.269548,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:0d837f2e9c",
+   "rev": "63b8acde",
+   "n": 5,
+   "anchor": "take",
+   "key": [
+    12860
+   ],
+   "t0": 7.893,
+   "t1": 9.013,
+   "src": 12.86,
+   "text": "The first thing you need to know",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.246308,
+     0.87,
+     0.507384,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:ed1a2dc781",
+   "rev": "ac9b4e04",
+   "n": 6,
+   "anchor": "take",
+   "key": [
+    14000
+   ],
+   "t0": 9.033,
+   "t1": 10.523,
+   "src": 14.0,
+   "text": "is that every cut lands",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.317659,
+     0.87,
+     0.364682,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:e747200675",
+   "rev": "6b9db26a",
+   "n": 7,
+   "anchor": "take",
+   "key": [
+    15510
+   ],
+   "t0": 10.543,
+   "t1": 11.833,
+   "src": 15.51,
+   "text": "on a word",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.428649,
+     0.87,
+     0.142702,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:46edb59257",
+   "rev": "15b1dd31",
+   "n": 8,
+   "anchor": "take",
+   "key": [
+    17070
+   ],
+   "t0": 12.103,
+   "t1": 12.643,
+   "src": 17.07,
+   "text": "boundary.",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.428649,
+     0.87,
+     0.142702,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:7a69d88c40",
+   "rev": "512141d4",
+   "n": 9,
+   "anchor": "take",
+   "key": [
+    31000
+   ],
+   "t0": 13.067,
+   "t1": 13.117,
+   "src": 31.0,
+   "text": "Long silences",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.396938,
+     0.87,
+     0.206125,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:7a69d88c40-2",
+   "rev": "b14343c6",
+   "n": 10,
+   "anchor": "take",
+   "key": [
+    31000
+   ],
+   "t0": 13.067,
+   "t1": 14.197,
+   "src": 31.0,
+   "text": "are tightened,",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.38901,
+     0.87,
+     0.221981,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:ad158e99ea",
+   "rev": "0e453586",
+   "n": 11,
+   "anchor": "take",
+   "key": [
+    32150
+   ],
+   "t0": 14.217,
+   "t1": 16.527,
+   "src": 32.15,
+   "text": "so the pacing stays natural.",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.278019,
+     0.87,
+     0.443961,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:20c5ec0958",
+   "rev": "c60ca9c7",
+   "n": 12,
+   "anchor": "take",
+   "key": [
+    35500
+   ],
+   "t0": 16.933,
+   "t1": 17.853,
+   "src": 35.5,
+   "text": "Captions come from the same",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.285947,
+     0.87,
+     0.428105,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:2f21d9c385",
+   "rev": "611b1bd9",
+   "n": 13,
+   "anchor": "take",
+   "key": [
+    36440
+   ],
+   "t0": 17.873,
+   "t1": 20.013,
+   "src": 36.44,
+   "text": "words, and the audio is leveled",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.254236,
+     0.87,
+     0.491528,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:dfb8fed897",
+   "rev": "0ed7a48c",
+   "n": 14,
+   "anchor": "take",
+   "key": [
+    38600
+   ],
+   "t0": 20.033,
+   "t1": 21.573,
+   "src": 38.6,
+   "text": "to a loudness target.",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.333515,
+     0.87,
+     0.332971,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:cc4a54d6c0",
+   "rev": "964a1702",
+   "n": 15,
+   "anchor": "take",
+   "key": [
+    41060
+   ],
+   "t0": 21.993,
+   "t1": 22.723,
+   "src": 41.06,
+   "text": "Then the master goes",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.341442,
+     0.87,
+     0.317115,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:28af82ff06",
+   "rev": "a7cdabf4",
+   "n": 16,
+   "anchor": "take",
+   "key": [
+    41920
+   ],
+   "t0": 22.853,
+   "t1": 24.483,
+   "src": 41.92,
+   "text": "through quality gates before",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.278019,
+     0.87,
+     0.443961,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:7acda528db",
+   "rev": "e110e748",
+   "n": 17,
+   "anchor": "take",
+   "key": [
+    43570
+   ],
+   "t0": 24.503,
+   "t1": 26.293,
+   "src": 43.57,
+   "text": "anything is published.",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.325587,
+     0.87,
+     0.348827,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:390953aad2",
+   "rev": "e40a22ea",
+   "n": 18,
+   "anchor": "take",
+   "key": [
+    46680
+   ],
+   "t0": 26.713,
+   "t1": 27.723,
+   "src": 46.68,
+   "text": "That is the whole idea.",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.317659,
+     0.87,
+     0.364682,
+     0.0549
+    ]
+   }
+  },
+  {
+   "id": "caption:2227e5213d",
+   "rev": "9e305297",
+   "n": 19,
+   "anchor": "take",
+   "key": [
+    48280
+   ],
+   "t0": 28.147,
+   "t1": 29.007,
+   "src": 48.28,
+   "text": "Thanks for watching.",
+   "stale": false,
+   "placement": {
+    "baseline": 0.915,
+    "style": "plain",
+    "box": [
+     0.341442,
+     0.87,
+     0.317115,
+     0.0549
+    ]
+   }
+  }
+ ],
+ "graphics": [],
+ "overlays": [],
+ "warnings": [],
+ "inputs": [
+  "work/edl.json",
+  "work/words.json",
+  "work/sentences.json",
+  "work/plan.json",
+  "work/flags.json",
+  "work/captions.json",
+  "work/graphics.json"
+ ],
+ "missing": [],
+ "links": {
+  "draft": null,
+  "review": null
+ }
+}

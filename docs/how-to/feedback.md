@@ -33,6 +33,10 @@ Copy ids (and, to be safe, `rev` and `key`) from `work/draft/review.json`:
 | `caption:` | hides the cue (`captions` `{t, hide}`) | `text` |
 | `graphic:<kind>:` | hides the card (`graphics` `{kind, anchor, hide}`) | `params` (merged into the card's text), `hold` (seconds), `place` (`top-left`, `top-right`, `bottom-left`, `bottom-right`, `top-center`, `bottom-center`, `center`) |
 | `overlay:<kind>:` | turns the owner stage off (`profile` `"<owner>.enabled": false`): every overlay of that stage | `params`: keys of the owner's profile section, e.g. `{"style": "circle"}` (again for every overlay of that stage) |
+| `move:` | vetoes the camera move: edits.json `moves` `{kind, t, hide}`; the moves stage leaves it out (a vetoed punch-in leaves its jump cut uncovered) | not supported |
+| `sfx:` | mutes that sound: `profile` `"sound.sfx_mute"` gets the id | not supported |
+| `music:` | no music: `profile` `"sound.music": "none"` (every section; to swap a track, set `sound.music`) | not supported |
+| `ambience:` | no ambience bed: `profile` `"sound.ambience": "none"` | not supported |
 
 `approve` changes nothing; it is recorded. The schema is `src/rushes/data/schema/artifacts/feedback.json`.
 

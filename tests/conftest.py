@@ -68,6 +68,7 @@ def _isolated_user_cache(tmp_path, monkeypatch, request):
         monkeypatch.setenv("RUSHES_HYPERFRAMES_DIR", str(_REAL_HYPERFRAMES))
     else:
         monkeypatch.setenv("RUSHES_HYPERFRAMES_DIR", str(tmp_path / "no-hyperframes"))
+        monkeypatch.setenv("RUSHES_DATA", str(tmp_path / "user-data"))  # no private Node of the developer's
 
 
 @pytest.fixture

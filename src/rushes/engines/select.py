@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import difflib
 import shutil
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import jsonschema
@@ -58,8 +59,18 @@ def _refuse_installed_plugin(family: str, choice: str, allow: set[str], engines:
         )
 
 
-def _resolve(port: Port, choice: str, allow: set[str], accel: str, stage: str | None, caps: dict | None = None):  # noqa: ANN202
-    """The one resolver: (engine, probed backends) for a family, or a RushesError saying why not."""
+def _resolve(  # noqa: ANN202
+    port: Port,
+    choice: str,
+    allow: set[str],
+    accel: str,
+    stage: str | None,
+    caps: dict | None = None,
+    offered: Callable[[Engine], bool] | None = None,
+):
+    """The one resolver: (engine, probed backends) for a family, or a RushesError saying why not. ``offered(engine)``
+    (a configured remote worker advertises it, `remote.offers`) makes an engine with no local backend a candidate too;
+    its local backends are then ``()``."""
     family = port.family
     engines = port.engines()
     _refuse_installed_plugin(family, choice, allow, engines, stage)
@@ -92,7 +103,7 @@ def _resolve(port: Port, choice: str, allow: set[str], accel: str, stage: str | 
         if caps is not None:  # doctor: also honour what detection found on this machine
             have = set(available_backends(caps))
             backends = tuple(b for b in backends if b in have or b not in ENGINE_BACKENDS)
-        if backends:
+        if backends or (offered is not None and offered(eng)):
             return eng, backends
         unavailable.append(eng.manifest.id)
     if blocked and not unavailable:
@@ -112,16 +123,17 @@ def _resolve(port: Port, choice: str, allow: set[str], accel: str, stage: str | 
     )
 
 
-def plan_family(port: Port, profile, caps: dict | None = None):  # noqa: ANN001, ANN201
+def plan_family(port: Port, profile, caps: dict | None = None, offered: Callable[[Engine], bool] | None = None):  # noqa: ANN001, ANN201
     """(engine id, probed backends, manifest) a run would use for this port: what `rushes doctor` reports.
 
     Same licence gate, ``plugins.allow``, ``<family>.engine`` and ``hardware.accel`` rules as `select`; with ``caps``
-    (from `hardware.detect`) backends the machine does not offer are dropped too.
+    (from `hardware.detect`) backends the machine does not offer are dropped too. ``offered``: as in `_resolve` (an
+    engine a healthy remote worker advertises counts even with no local backend).
     """
     allow = set(profile.get("plugins.allow") or [])
     choice = profile.get(f"{port.family}.engine", "auto") or "auto"
     accel = profile.get("hardware.accel", "auto") or "auto"
-    eng, backends = _resolve(port, choice, allow, accel, None, caps)
+    eng, backends = _resolve(port, choice, allow, accel, None, caps, offered)
     return eng.manifest.id, backends, eng.manifest
 
 
@@ -147,25 +159,42 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = Fa
         )
     choice = ctx.p(f"{family}.engine", "auto") or "auto"
     accel = ctx.p("hardware.accel", "auto") or "auto"
-    eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
-    from .remote import policy_from, wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
+    from .remote import offers, policy_from, wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
 
     remote = remote or ctx.p("hardware.remote", "auto") or "auto"
+    families = ctx.p("hardware.remote_families") or None
+    eng, backends = _resolve(
+        port, choice, allow, accel, ctx.stage, offered=lambda e: offers(e, accel, remote=remote, families=families)
+    )
+    worker_only = not backends
     notices: list[dict] = []
     eng, backends = wrap(
         eng,
         backends,
         accel,
         remote=remote,
-        families=ctx.p("hardware.remote_families") or None,
+        families=families,
         policy=policy_from(ctx.p),  # hardware.remote_busy: never part of a stage key (the result does not depend on it)
         notify=lambda s: ctx.events.progress(message=s),
         notices=notices,
         probe=probe,
     )
+    if not backends:  # chosen for the worker only, and the worker is not usable now: the local choice after all
+        eng, backends = _resolve(port, choice, allow, accel, ctx.stage)
+        for n in notices:  # the busy notice could not name where the work goes: another engine, on this machine
+            if n.get("to") == "a local engine":
+                n["to"] = f"{eng.manifest.id} on {backends[0]}"
     bound = BoundEngine(eng, backends)
     bound.notices = notices
     check_params(port, bound, ctx)
+    if worker_only and backends and not probe:  # the worker may still refuse at run time: keep the local choice
+        try:
+            leng, lbackends = _resolve(port, choice, allow, accel, ctx.stage)
+            local = BoundEngine(leng, lbackends)
+            check_params(port, local, ctx)
+            bound.local = local
+        except RushesError:
+            pass  # nothing runs here: a refusal fails the stage, as before
     return bound
 
 

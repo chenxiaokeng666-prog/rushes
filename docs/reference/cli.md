@@ -16,10 +16,10 @@ minor release.
 | `status` | stable | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | stage table for a take |
 | `stages` | beta | - | `--json` | list stages |
 | `profile` | stable | `action` `name` `other` | `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate or create profiles |
-| `doctor` | stable | - | `--accel` `--json` `--profile` | detect hardware, accelerators and tools |
+| `doctor` | stable | - | `--accel` `--json` `--profile` `--wake-remote` | detect hardware, accelerators and tools |
 | `deps` | beta | `action` `ids` | `--dir` `--fail-outdated` `--json` `--tier` `--to` | component registry: check for updates, bump pins, generate docs |
-| `models` | beta | `action` `id` | `--accept-licence` `--json` | model weights: list, fetch (the only network use, hash-verified), path |
-| `tools` | beta | `action` `tool` | `--force` `--json` | pinned Node tools: install (the only network use besides models fetch) or status |
+| `models` | beta | `action` `id` | `--accept-licence` `--core` `--json` | model weights: list, fetch (the only network use, hash-verified), path |
+| `tools` | beta | `action` `tool` | `--force` `--json` `--yes` | pinned Node tools: install (the only network use besides models fetch) or status |
 | `publish` | stable | `take` | `--confirm-public` `--dry-run` `--hardware` `--json` `--out` `--privacy` `--profile` `--profile-path` `--set` `--short` `-p` | upload the passed master (private by default; privacy read back) |
 | `review` | beta | `take` | `--frames` `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | write out/review/: contact sheet, a filmstrip + waveform at each cut, gate table, transcript |
 | `signoff` | beta | `action` `take` | `--hardware` `--json` `--note` `--out` `--profile` `--profile-path` `--sample` `--set` `-p` | sign off cut, look, then package for the current stage keys (the render gate), or show status |
@@ -73,4 +73,5 @@ With `--events -` stdout holds the events, then the envelope as the last line, o
 | `error` | terminal: `kind` (an error kind above), `message`, `fix`, `secs` |
 | `frame` | a live frame: `path` (work/live/<stage>.jpg), `kind` (frame / matte / overlay), `t_out`, `piece` |
 | `device` | where the stage's engine runs: `backend` (cpu, gpu:<backend>, remote:<machine>), `engine` |
+| `notice` | the stage goes on degraded: `kind` (warning / notice), `message`, `fix` (one command), `models` |
 | `run_end` | `ok`, `failed` (the stage, or null), `secs`; a run that could not start (`locked`): `kind`, `message`, `fix` |

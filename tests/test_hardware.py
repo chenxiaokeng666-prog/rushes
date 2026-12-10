@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import types
+from pathlib import Path
 
 import pytest
 from hypothesis import given
@@ -240,6 +241,80 @@ def test_memory_detection_respects_cgroup_limit(tmp_path, monkeypatch):
     assert hardware.total_ram_gb(str(tmp_path)) == pytest.approx(64.0)
 
 
+def _cgroup_tree(tmp_path, levels: dict[str, dict[str, str]], path: str = "/a/b/c"):
+    """A fake cgroup v2 mount under tmp_path/cg with ``levels`` {relpath: {file: text}} and a /proc/self/cgroup."""
+    root = tmp_path / "cg"
+    (root / path.strip("/")).mkdir(parents=True, exist_ok=True)
+    for rel, files in levels.items():
+        d = root / rel.strip("/") if rel.strip("/") else root
+        d.mkdir(parents=True, exist_ok=True)
+        for name, text in files.items():
+            (d / name).write_text(text + "\n")
+    proc = tmp_path / "proc-self-cgroup"
+    proc.write_text(f"0::{path}\n")
+    return str(proc), str(root)
+
+
+GB = 1024**3
+
+
+def test_cgroup_limit_walks_up_and_takes_the_lowest_of_max_and_high(tmp_path):
+    proc, root = _cgroup_tree(
+        tmp_path,
+        {
+            "": {"memory.max": "max"},  # the root has no limit files on a real host; "max" means none either
+            "a": {"memory.max": str(26 * GB), "memory.high": str(22 * GB)},
+            "a/b": {"memory.max": "max", "memory.high": "max"},
+            "a/b/c": {"memory.max": str(30 * GB)},
+        },
+    )
+    gb, where = hardware.cgroup_limit_gb(proc, root)
+    assert gb == pytest.approx(22.0) and where.endswith("/a/memory.high")
+
+
+def test_cgroup_limit_none_when_unlimited_or_absent(tmp_path):
+    proc, root = _cgroup_tree(tmp_path, {"a/b/c": {"memory.max": "max", "memory.high": "max"}})
+    assert hardware.cgroup_limit_gb(proc, root) is None
+    assert hardware.cgroup_limit_gb(str(tmp_path / "no-such-proc"), str(tmp_path / "no-such-root")) is None
+
+
+def test_cgroup_limit_ignores_v1_lines_and_reads_the_v2_one(tmp_path):
+    proc, root = _cgroup_tree(tmp_path, {"x/y": {"memory.high": str(3 * GB)}}, path="/x/y")
+    Path(proc).write_text("12:memory:/legacy\n0::/x/y\n")
+    assert hardware.cgroup_limit_gb(proc, root)[0] == pytest.approx(3.0)
+
+
+def test_budget_inside_a_cgroup_is_sixty_percent_of_the_cgroup_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(hardware.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(hardware.os, "sysconf", lambda k: {"SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": 64 * GB // 4096}[k])
+    proc, root = _cgroup_tree(tmp_path, {"a": {"memory.high": str(10 * GB)}})
+    monkeypatch.setattr(hardware, "PROC_CGROUP", proc)
+    monkeypatch.setattr(hardware, "CGROUP_ROOT", root)
+    assert hardware.total_ram_gb() == pytest.approx(10.0)
+    assert hardware.max_memory_gb(0) == pytest.approx(6.0)
+    assert hardware.memory_source()[1].endswith("/a/memory.high")
+    big = _cgroup_tree(tmp_path / "big", {"a": {"memory.max": str(128 * GB)}})  # a limit above the host: the host wins
+    monkeypatch.setattr(hardware, "PROC_CGROUP", big[0])
+    monkeypatch.setattr(hardware, "CGROUP_ROOT", big[1])
+    assert hardware.total_ram_gb() == pytest.approx(64.0)
+    assert hardware.memory_source()[1] == "host RAM"
+
+
+def test_doctor_names_the_cgroup_behind_the_budget(capsys, monkeypatch):
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
+    monkeypatch.setattr(hardware, "memory_source", lambda *a: (10.0, "cgroup /sys/fs/cgroup/a/memory.high"))
+    main(["doctor", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert env["data"]["max_memory_gb"] == pytest.approx(6.0)
+    assert env["data"]["memory_limit"] == {"gb": 10.0, "source": "cgroup /sys/fs/cgroup/a/memory.high"}
+    monkeypatch.setattr(
+        hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, ffmpeg={"present": False}, tools={}, python={}, node="")
+    )
+    main(["doctor"])
+    out = capsys.readouterr().out
+    assert "memory budget per stage: 6.0 GB" in out and "cgroup /sys/fs/cgroup/a/memory.high" in out
+
+
 def test_memory_detection_falls_back_and_logs(monkeypatch):
     logged = []
     monkeypatch.setattr(hardware, "log", logged.append)
@@ -257,3 +332,145 @@ def test_memory_detection_macos_sysctl(monkeypatch):
 
 def test_max_memory_key_in_schema():
     assert load("talking-head").get("hardware.max_memory_gb") == 0
+
+
+# ------------------------------------------------------------------------------------------------ encoder probe cache
+@pytest.fixture
+def probe_env(tmp_path, monkeypatch):
+    """Fake GPU device nodes, group ids and ffmpeg: counts the test encodes the probe runs."""
+    dev = tmp_path / "dev"
+    (dev / "dri").mkdir(parents=True)
+    node = dev / "dri" / "renderD128"
+    node.write_text("")
+    state = {"access": {str(node): False}, "groups": [100], "probes": 0}
+    monkeypatch.setattr(hardware, "GPU_DEVICE_GLOBS", (str(dev / "dri" / "renderD*"), str(dev / "nvidia*")))
+    monkeypatch.setattr(hardware, "_dev_access", lambda p: state["access"].get(str(p), False))
+    monkeypatch.setattr(hardware, "_group_ids", lambda: sorted(state["groups"]))
+    monkeypatch.setattr(hardware, "_is_char_device", lambda p: not Path(p).is_dir())  # fake nodes are plain files
+    monkeypatch.setattr(hardware, "render_node", lambda: str(node))
+    monkeypatch.setattr(hardware, "_cmd", lambda args, timeout=10: "ffmpeg version 7.1-test\n")
+
+    def fake_run(cmd, **k):
+        state["probes"] += 1
+        ok = state["access"][str(node)]
+        return types.SimpleNamespace(returncode=0 if ok else 1)
+
+    monkeypatch.setattr(hardware.subprocess, "run", fake_run)
+    state["node"] = node
+    state["dev"] = dev
+    return state
+
+
+def test_encoder_probe_is_cached(probe_env):
+    assert hardware.working_encoders(["h264_vaapi"]) == {"h264_vaapi": False}
+    assert hardware.working_encoders(["h264_vaapi"]) == {"h264_vaapi": False}
+    assert probe_env["probes"] == 1
+
+
+def test_encoder_probe_reruns_when_device_access_changes(probe_env):
+    assert hardware.working_encoders(["h264_vaapi"]) == {"h264_vaapi": False}
+    probe_env["access"][str(probe_env["node"])] = True  # the user was added to the render group and logged in again
+    assert hardware.working_encoders(["h264_vaapi"]) == {"h264_vaapi": True}
+    assert probe_env["probes"] == 2
+
+
+def test_encoder_probe_reruns_when_groups_change(probe_env):
+    hardware.working_encoders(["h264_vaapi"])
+    probe_env["groups"].append(105)
+    hardware.working_encoders(["h264_vaapi"])
+    assert probe_env["probes"] == 2
+
+
+def test_encoder_probe_reruns_when_a_device_appears(probe_env):
+    hardware.working_encoders(["h264_vaapi"])
+    (probe_env["dev"] / "nvidia0").write_text("")
+    hardware.working_encoders(["h264_vaapi"])
+    assert probe_env["probes"] == 2
+
+
+def test_encoder_probe_expires_after_seven_days(probe_env, monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr(hardware, "_wall", lambda: now[0])
+    hardware.working_encoders(["h264_vaapi"])
+    now[0] += 6 * 86400
+    hardware.working_encoders(["h264_vaapi"])
+    assert probe_env["probes"] == 1
+    now[0] += 2 * 86400
+    hardware.working_encoders(["h264_vaapi"])
+    assert probe_env["probes"] == 2
+
+
+def test_an_old_cache_without_the_new_key_is_reprobed(probe_env):
+    hardware.encoder_probe_file().parent.mkdir(parents=True, exist_ok=True)
+    hardware.encoder_probe_file().write_text(json.dumps({"key": "old", "result": {"h264_vaapi": False}}))
+    hardware.working_encoders(["h264_vaapi"])
+    assert probe_env["probes"] == 1
+
+
+def test_device_hint_names_the_devices_group(probe_env, monkeypatch):
+    node = probe_env["node"]
+    monkeypatch.setattr(hardware, "_dev_group", lambda p: ("render", 992))
+    devs = hardware.gpu_devices()
+    assert devs == [{"path": str(node), "access": False, "group": "render", "gid": 992, "in_group": False}]
+    hints = hardware.device_hints(devs)
+    assert len(hints) == 1
+    h = hints[0]
+    assert "VAAPI" in h and str(node) in h and "not in group render" in h and "sudo usermod -aG render $USER" in h
+    probe_env["access"][str(node)] = True
+    assert hardware.device_hints(hardware.gpu_devices()) == []
+
+
+def test_nvidia_hint_and_a_group_member_without_access(probe_env, monkeypatch):
+    nv = probe_env["dev"] / "nvidia0"
+    nv.write_text("")
+    monkeypatch.setattr(hardware, "_dev_group", lambda p: ("video", 44))
+    probe_env["groups"].append(44)
+    hints = hardware.device_hints(hardware.gpu_devices())
+    assert any("NVENC" in h and str(nv) in h for h in hints)
+    assert all("usermod" not in h for h in hints)  # already in the group: the permissions are the problem
+
+
+def test_doctor_prints_the_device_hint(capsys, monkeypatch):
+    hint = "VAAPI unavailable: /dev/dri/renderD128 is not accessible (not in group render): sudo usermod -aG render $USER"
+    caps = dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}, gpu_devices=[], device_hints=[hint])
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: caps)
+    main(["doctor", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert hint in env["warnings"]
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(caps, ffmpeg={"present": False}, tools={}, node=""))
+    main(["doctor"])
+    assert hint in capsys.readouterr().out
+
+
+def test_nvidia_caps_directory_is_not_a_device(probe_env, monkeypatch):
+    """Review round 1: /dev/nvidia* also matches the /dev/nvidia-caps directory (root:root): not a device node."""
+    (probe_env["dev"] / "nvidia-caps").mkdir()
+    monkeypatch.setattr(hardware, "_dev_group", lambda p: ("root", 0))
+    assert [d["path"] for d in hardware.gpu_devices()] == [str(probe_env["node"])]
+
+
+def test_char_device_check_uses_the_file_mode(tmp_path):
+    f = tmp_path / "plain"
+    f.write_text("")
+    assert hardware._is_char_device(str(f)) is False and hardware._is_char_device(str(tmp_path)) is False
+    import os
+
+    if os.path.exists("/dev/null"):
+        assert hardware._is_char_device("/dev/null") is True
+
+
+def test_never_suggests_joining_the_root_group(probe_env, monkeypatch):
+    monkeypatch.setattr(hardware, "_dev_group", lambda p: ("root", 0))
+    (h,) = hardware.device_hints(hardware.gpu_devices())
+    assert "usermod" not in h and "check its permissions" in h
+
+
+def test_cgroup_v1_reads_the_process_memory_path(tmp_path):
+    root = tmp_path / "cg"
+    d = root / "memory" / "user" / "job"
+    d.mkdir(parents=True)
+    (d / "memory.limit_in_bytes").write_text(str(5 * GB))
+    proc = tmp_path / "proc-cgroup"
+    proc.write_text("7:memory:/user/job\n3:cpu:/user/job\n")
+    gb, where = hardware.cgroup_limit_gb(str(proc), str(root))
+    assert gb == pytest.approx(5.0) and where.endswith("memory/user/job/memory.limit_in_bytes")

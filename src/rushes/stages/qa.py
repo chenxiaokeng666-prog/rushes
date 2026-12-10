@@ -10,11 +10,15 @@ family function there, or, for a picture-layer stage with its own ``<stage>_gate
   delivered audio against the spliced source voice, within half a frame; measured after the intro when one is joined),
   and with ``audio.chain = "voice"`` the voice dynamics gates (``crest``, ``pause_floor`` on the delivered AAC,
   ``limiter`` from work/audio.json).
+- ``sound_licence_gates``: ``sound_licence``, every music / ambience / SFX asset of the master licensed for publishing
+  (work/audio.json, work/sfx.json), with a fix text; the asset records in ``info.sound_assets``. With music or
+  ambience beds, ``pause_floor`` gates the voice's own floor (the beds fill pauses by design).
 - ``picture_detector_gates``: no black runs, optional frozen-picture check.
 - ``edit_gates``: no long pauses, platform duration limits, EDL valid, scan clean (blurred on-screen hits listed under
-  ``info.redactions``, masked), caption lint, content lint on the captions.
+  ``info.redactions``, masked), caption lint, caption reading timing (``caption_timing``: cue duration, gaps, reading
+  speed), content lint on the captions.
 - ``picture_layer_gates``: each picture stage's own gate function on its artifact when that stage ran (matte, skin,
-  bokeh); never re-implemented here.
+  bokeh, moves: ``moves_smooth``, ``moves_softness``, ``moves_jump_cuts``); never re-implemented here.
 - ``notice_family``: notices a stage reports (camoverlay; skin and bokeh when on but nothing was processed), listed
   under ``notices``, never a failure.
 - ``overlay_gates``: no overlay over a burned caption, no two overlays over each other at the same time, every overlay
@@ -41,8 +45,9 @@ from pathlib import Path
 from typing import Any
 
 from ..artifacts import artifact_names, read_artifact, write_artifact
-from ..audiolab import dynamics_gates, lag_samples, measure
-from ..lint import lint_text
+from ..audiolab import dynamics_gates, lag_samples, measure, tone_ratios
+from ..gatehelp import failure, track_hint
+from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
 from ..timeline import from_dicts, output_fps
@@ -169,6 +174,61 @@ def audio_offset_check(r: QARun, wav: Path) -> None:
         r.gates["audio_offset"] = off is not None and abs(off) <= tol
 
 
+DULL_BELOW = -2.5  # dB: a voice this much darker above 5 kHz than its source gets a notice (never a failure)
+
+
+def harshness_check(r: QARun, wav: Path) -> None:
+    """The tone gates: the finished voice (work/voice_bus.wav, the voice chain's output before any music bed or SFX)
+    against its source (work/voice_edit.wav), on speech frames (``audiolab.tone_ratios``):
+
+    - ``harshness``: at most ``qa.max_harshness`` dB brighter (energy above 5 kHz relative to the whole band); more than
+      2.5 dB darker is a notice ("may sound dull"), never a failure;
+    - ``lowmid``: the 150-400 Hz share within ``qa.max_lowmid`` dB of the source's, either way (warmth not mud, not thin);
+    - ``boom``: the share under 150 Hz at or under ``qa.max_boom`` dB, or not over the source's + 1 dB (a boomy source
+      the chain did not make boomier passes).
+
+    The voice bus, not the delivered mix: a music bed under the voice adds its own highs and lows, which say nothing
+    about how the voice was treated. The delivered audio's ratios (after any intro) are recorded as information
+    (``info.tone.mix``). Every number and delta goes to ``info.tone`` (``info.harshness`` keeps the harshness numbers);
+    with no spliced voice, no voice bus or too little speech they are recorded as not checked."""
+    import soundfile as sf  # noqa: PLC0415
+
+    voice, bus = r.ctx.w("voice_edit.wav"), r.ctx.w("voice_bus.wav")
+    if not voice.exists() or not bus.exists():
+        r.info["harshness"] = r.info["tone"] = f"not checked (no {'spliced voice' if not voice.exists() else 'voice bus'})"
+        return
+    x, sr = sf.read(str(voice), dtype="float32", always_2d=True)
+    b, srb = sf.read(str(bus), dtype="float32", always_2d=True)
+    src, out = tone_ratios(x, sr), tone_ratios(b, srb)
+    if src["hf_ratio"] is None or out["hf_ratio"] is None:
+        r.info["harshness"] = r.info["tone"] = "not checked (too little speech)"
+        return
+    delta = {k: round(out[k] - src[k], 2) for k in src if out[k] is not None and src[k] is not None}
+    lim = {k: float(r.Q.get(k, d)) for k, d in (("max_harshness", 1.0), ("max_lowmid", 3.0), ("max_boom", -6.0))}
+    r.info["tone"] = {"source": src, "voice": out, "delta": delta, "limits": lim}
+    skip = audio_offset_skip(r.master_json, r.fps) if r.ctx.w("edl.json").exists() else 0.0
+    if not isinstance(skip, str):
+        y, sr2 = sf.read(str(wav), dtype="float32", always_2d=True)
+        mix = tone_ratios(y[int(round(skip * sr2)) :], sr2)
+        r.info["tone"]["mix"] = mix | {"note": "delivered audio, music and SFX included: information only"}
+    r.info["harshness"] = {
+        "source_hf_ratio": src["hf_ratio"],
+        "voice_hf_ratio": out["hf_ratio"],
+        "delta_db": delta["hf_ratio"],
+        "max_db": lim["max_harshness"],
+    }
+    r.gates["harshness"] = delta["hf_ratio"] <= lim["max_harshness"]
+    if delta["hf_ratio"] < DULL_BELOW:
+        r.notices.append(
+            f"harshness: the voice may sound dull ({delta['hf_ratio']:+.1f} dB above 5 kHz against its source); if it "
+            "does, set audio.deesser = false or add a gentle bell around 6 kHz with audio.eq"
+        )
+    if "lowmid_ratio" in delta:
+        r.gates["lowmid"] = abs(delta["lowmid_ratio"]) <= lim["max_lowmid"]
+    if out["sub150_ratio"] is not None:
+        r.gates["boom"] = out["sub150_ratio"] <= lim["max_boom"] or delta.get("sub150_ratio", 99.0) <= 1.0
+
+
 def sound_gates(r: QARun) -> None:
     ctx, Q = r.ctx, r.Q
     wav = ctx.w("qa_audio.wav")
@@ -176,6 +236,7 @@ def sound_gates(r: QARun) -> None:
     ow = r.words_out
     m = measure(wav, [(w[0], w[1]) for w in ow] or None)
     audio_offset_check(r, wav)
+    harshness_check(r, wav)
     wav.unlink()
     target = float(ctx.p("audio.target_lufs"))
     r.info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {
@@ -187,6 +248,11 @@ def sound_gates(r: QARun) -> None:
     if ctx.p("audio.chain") == "voice":  # the voice dynamics gates, on the delivered AAC
         aj = r.art("work/audio.json", "audio", {})
         share = aj.get("limiter_share")
+        vf = aj.get("voice_floor_in_master")
+        if vf is not None:  # music or ambience beds fill the pauses by design: the voice's own floor is gated
+            r.info["loudness"]["floor_pause_master"] = m.get("floor_pause")
+            m = {**m, "floor_pause": vf}
+            r.info["loudness"]["floor_pause"] = vf
         r.gates |= dynamics_gates(m, share, float(Q["min_crest"]), float(Q["max_limiter_share"]), float(Q["max_pause_floor"]))
         r.info["loudness"] |= {
             "crest999": m.get("crest999"),
@@ -219,6 +285,73 @@ def picture_detector_gates(r: QARun) -> None:
 # ------------------------------------------------------------------------------------------------ edit, scan, text
 
 
+def caption_timing_gate(ctx: Ctx, fps: float, runtime: float | None = None) -> tuple[bool, dict]:
+    """``caption_timing``: every cue in ``work/captions.json`` within ``captions.min_duration``..``max_duration``
+    (shorter only when flagged ``short``), at least ``captions.min_gap_frames`` frames after the previous one, at most
+    ``captions.max_cps`` unless flagged ``fast``, at most ``captions.max_late`` after its first word, and inside the
+    edit's ``runtime``. Lists ``info.caption_fast``, ``caption_late``, ``caption_short`` and ``caption_fast_share``
+    (flagged fast cues over all cues; informational)."""
+    p = lambda k, d: ctx.p(f"captions.{k}", d)  # noqa: E731
+    path = ctx.w("captions.json")
+    cues = ((read_artifact(path, "captions") or {}).get("cues") or []) if path.exists() else []
+    fps = float(fps or 30.0)
+    max_cps = float(p("max_cps", 17.0))
+    gap_s = int(p("min_gap_frames", 2)) / fps
+    errs = caption_timing(
+        cues,
+        float(p("min_duration", 0.83)),
+        float(p("max_duration", 7.0)),
+        max_cps,
+        gap_s,
+        max_late=float(p("max_late", 0.25)),
+        runtime=runtime,
+        frame_s=1 / fps,
+        min_flash_s=MIN_FLASH_S,
+    )
+    flagged = lambda f: [c for c in cues if f in (c.get("flags") or [])]  # noqa: E731
+    cps = lambda c: round(len(str(c["text"]).replace("\n", " ")) / max(c["t1"] - c["t0"], 1e-3), 1)  # noqa: E731
+    info = {
+        "caption_timing": errs[:20],
+        "caption_fast": [{"t0": c["t0"], "cps": cps(c)} for c in flagged("fast")][:20],
+        "caption_late": [{"t0": c["t0"], "late_s": round(c["t0"] - c.get("word_t0", c["t0"]), 3)} for c in flagged("late")][:20],
+        "caption_short": [{"t0": c["t0"], "dur": round(c["t1"] - c["t0"], 3)} for c in flagged("short")][:20],
+        "caption_fast_share": round(len(flagged("fast")) / len(cues), 3) if cues else 0.0,
+        "caption_fast_count": len(flagged("fast")),
+        "caption_rows": [  # cues wrapped past lines + 1 rows: phrases too close to show apart (captions stage)
+            {"t0": c["t0"], "rows": str(c["text"]).count("\n") + 1}
+            for c in cues
+            if str(c["text"]).count("\n") + 1 > int(p("lines", 1)) + 1
+        ][:20],
+    }
+    return not errs, info
+
+
+def caption_fast_notice(info: dict, max_cps: float) -> str | None:
+    """The plain-language warning for cues flagged ``fast`` (``caption_timing_gate`` info), or None."""
+    n = int(info.get("caption_fast_count") or 0)
+    if not n:
+        return None
+    first = info["caption_fast"][0]["t0"]
+    return (
+        f"captions: {n} caption{'s' if n > 1 else ''} (first at {first:.1f}s) {'are' if n > 1 else 'is'} on screen for "
+        f"less time than it takes to read at {max_cps:g} characters a second, because the speech there is faster than "
+        "that. They stay in sync with the voice instead of falling behind; tighten the wording or slow that part down "
+        "if it matters."
+    )
+
+
+def caption_rows_notice(info: dict, lines: int) -> str | None:
+    """The plain-language note for cues that wrap past ``lines + 1`` rows (``caption_timing_gate`` info), or None."""
+    rows = info.get("caption_rows") or []
+    if not rows:
+        return None
+    where = ", ".join(f"{c['t0']:.1f}s ({c['rows']} rows)" for c in rows[:5])
+    return (
+        f"caption_rows: {len(rows)} caption{'s' if len(rows) > 1 else ''} wrap past {lines + 1} rows at {where}: the "
+        "words there come too close together to show as separate captions. Check they still fit the frame."
+    )
+
+
 def edit_gates(r: QARun) -> None:
     ctx, Q, ow = r.ctx, r.Q, r.words_out
     W, H = r.size
@@ -237,6 +370,13 @@ def edit_gates(r: QARun) -> None:
     r.info["caption_lint"] = cj.get("lint", [])[:20]
     r.info["caption_placement_warnings"] = (cj.get("placement") or {}).get("warnings", [])[:20]
     r.gates["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
+    ok, tinfo = caption_timing_gate(ctx, r.fps, float(r.edl.get("runtime") or 0.0) or None)
+    r.info.update(tinfo)
+    r.gates["caption_timing"] = ok
+    if note := caption_fast_notice(tinfo, float(ctx.p("captions.max_cps", 17.0))):
+        r.notices.append(note)  # a warning, never a failure: the speech itself outruns the reading speed
+    if note := caption_rows_notice(tinfo, int(ctx.p("captions.lines", 1))):
+        r.notices.append(note)
     text = " ".join(w[2] for w in ow)
     hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
     r.info["lint_hard"], r.info["lint_soft"] = hard, soft
@@ -262,6 +402,7 @@ PICTURE_LAYER_GATES: list[StageGates] = [
     ),
     StageGates("skin", "rushes.stages.skin", "skin_gates"),
     StageGates("bokeh", "rushes.stages.bokeh", "bokeh_gates"),
+    StageGates("moves", "rushes.stages.moves", "moves_gates"),  # jitter, softness, jump-cut framing (PF1)
 ]
 
 
@@ -300,6 +441,7 @@ NOTICE_SOURCES: list[StageGates] = [
     StageGates("camoverlay", "rushes.stages.camoverlay", "notices"),
     StageGates("skin", "rushes.stages.skin", "notices"),
     StageGates("bokeh", "rushes.stages.bokeh", "notices"),
+    StageGates("moves", "rushes.stages.moves", "notices"),
 ]
 
 
@@ -419,7 +561,7 @@ def overlay_gates(
 def overlay_family(r: QARun) -> None:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
-    ovs = overlays_mod.load(r.ctx)
+    ovs = overlays_mod.floating(overlays_mod.load(r.ctx))  # B-roll (base layer): picture, not a floating box
     if not ovs:
         return
     cues: list[dict] = []
@@ -538,9 +680,37 @@ def vmaf_family(r: QARun) -> None:
 
 # ------------------------------------------------------------------------------------------------ the registry
 
+LICENCE_FIX = (
+    "put a <name>.licence.json next to the file (licence: CC0-1.0, public domain, or the licence with its terms; source; "
+    "author; title; kind) - see docs/stages/soundscape.md - or choose another track (sound.music = auto or a licensed "
+    "id) or none (sound.music = none, sound.sfx = off)"
+)
+
+
+def sound_licence_gates(r: QARun) -> None:
+    """``sound_licence``: every music, ambience and SFX asset in the master has a licence that allows publishing
+    (recorded in work/audio.json and work/sfx.json, the provenance); the records go to ``info.sound_assets``."""
+    aj = r.art("work/audio.json", "audio", {}) or {}
+    assets = list(((aj.get("sound") or {}).get("assets")) or [])
+    sj = r.art("work/sfx.json", "sfx", None)
+    if sj and sj.get("mix") == "work/mix_sfx.wav" and "sfx" not in (r.ctx.p("stages.skip") or []):
+        assets += list(sj.get("assets") or [])
+    if not assets:
+        return
+    r.info["sound_assets"] = assets
+    bad = [a for a in assets if not a.get("licensed")]
+    r.gates["sound_licence"] = not bad
+    if bad:
+        r.info["sound_licence"] = {
+            "refused": [f"{a.get('id')} ({a.get('file') or a.get('origin')}): {a.get('problem', 'no licence')}" for a in bad],
+            "fix": LICENCE_FIX,
+        }
+
+
 GATE_FAMILIES: list[Callable[[QARun], None]] = [
     master_gates,
     sound_gates,
+    sound_licence_gates,
     picture_detector_gates,
     edit_gates,
     picture_layer_family,
@@ -708,21 +878,68 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     )
 
 
+def _tone_facts(t: object) -> dict:
+    if not isinstance(t, dict):
+        return {}
+    return {
+        "lowmid_delta": t["delta"].get("lowmid_ratio"),
+        "sub150": t["voice"].get("sub150_ratio"),
+        "max_boom": t["limits"].get("max_boom"),
+    }
+
+
+def _facts(r: QARun) -> dict:
+    """The measured numbers the plain-language failure texts (``rushes.gatehelp``) fill in."""
+    lo = r.info.get("loudness") or {}
+    h = r.info.get("harshness") if isinstance(r.info.get("harshness"), dict) else {}
+    off = r.info.get("audio_offset_ms")
+    ing = r.ctx.w("ingest.json")
+    return {
+        **{k: v for k, v in lo.items() if not isinstance(v, (dict, list))},
+        "min_crest": r.Q.get("min_crest"),
+        "delta_db": h.get("delta_db"),
+        **_tone_facts(r.info.get("tone")),
+        "audio_offset_ms": off.get("value") if isinstance(off, dict) else None,
+        "track_hint": track_hint(read_artifact(ing, "ingest") if ing.exists() else None),
+    }
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
-    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
-    present = [p for f in ("work/words_out.json", "work/voice_edit.wav") if (p := ctx.outdir / f).exists()]
+    present = [p for f in ("work/words_out.json", "work/voice_edit.wav", "work/voice_bus.wav") if (p := ctx.outdir / f).exists()]
     return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
+
+
+def shorts_need_mezzanine(ctx: Ctx) -> bool:
+    """A reframed Short (``shorts.fit = "reframe"``) is built from the mezzanine: keep it for the shorts stage."""
+    return (
+        ctx.p("shorts.enabled", True) is not False
+        and int(ctx.p("shorts.count", 0) or 0) > 0
+        and ctx.p("shorts.fit", "reframe") == "reframe"
+        and "shorts" not in (ctx.p("stages.skip") or [])
+    )
+
+
+def cleanup_after_pass(ctx: Ctx) -> None:
+    """ADR 0006: the render's parts go once the master passed, and so does the mezzanine, unless
+    ``render.keep_mezzanine`` is set or a reframed Short still needs it (the shorts stage removes it at its end)."""
+    shutil.rmtree(ctx.w("render"), ignore_errors=True)
+    if not ctx.p("render.keep_mezzanine", False) and not shorts_need_mezzanine(ctx):
+        shutil.rmtree(ctx.w(MEZZ_DIR), ignore_errors=True)
 
 
 @stage(
     "qa",
     reads=[
         *("qa", "audio.target_lufs", "render.width", "render.height", "captions.max_chars", "lint", "platforms"),
+        *("captions.min_duration", "captions.max_duration", "captions.max_cps", "captions.min_gap_frames"),
+        "captions.max_late",
         "render.keep_mezzanine",
+        *("shorts.enabled", "shorts.count", "shorts.fit", "stages.skip"),
         "audio.chain",
     ],
     inputs=_inputs,
@@ -750,13 +967,9 @@ def qa(ctx: Ctx) -> None:
     if r.notices:
         res["notices"] = r.notices
     write_artifact(ctx.o("qa.json"), "qa", res)
-    if not failed and not ctx.p("render.keep_mezzanine", False):  # ADR 0006: the mezzanine goes once the master passed
-        for d in (MEZZ_DIR, "render"):
-            shutil.rmtree(ctx.w(d), ignore_errors=True)
+    if not failed:
+        cleanup_after_pass(ctx)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
-        raise StageFailed(
-            f"QA gates failed: {failed} (details: out/qa.json). Nothing is derived from a failing master.",
-            kind="gate_failed",
-            fix="read out/qa.json, adjust the profile keys of the failing gate, re-run",
-        )
+        msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing is derived from a failing master")
+        raise StageFailed(msg, kind="gate_failed", fix=fix + " Then re-run.")

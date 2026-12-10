@@ -35,7 +35,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "max_memory_gb": (
             F,
-            "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM).",
+            "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower).",
             {"minimum": 0},
         ),
         "remote": (
@@ -82,11 +82,32 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"minimum": 0},
         ),
     },
+    "models": {
+        "auto_fetch_core": (
+            B,
+            "Fetch a missing permissive model a stage needs (the core set: `rushes models fetch --core`; the thumbnail "
+            "cut-out's BiRefNet) on first need, with progress events, instead of degrading with a warning. Off by "
+            "default: runs never touch the network unless this is on.",
+            {},
+        ),
+    },
     "ingest": {
-        "main": (S, "Glob (relative to the take folder) for the main video; empty = the largest video file.", {}),
+        "main": (
+            S,
+            "Glob (relative to the take folder) for the main video; empty = the largest video file (B-roll files of "
+            "broll.inserts never count).",
+            {},
+        ),
         "cam": (S, "Glob for a separate camera file (picture-in-picture layouts); empty = none.", {}),
         "audio": (S, "Glob for a separate audio recorder file to use as the master audio; empty = the main file's audio.", {}),
-        "audio_track": (I, "Audio stream index in the main file to use as the voice (0 = first).", {"minimum": 0}),
+        "audio_track": (
+            [I, S],
+            "Which audio stream of the main file (or of the ingest.audio file) is the voice: auto reads the stream "
+            "titles and takes the one marked edit, raw, mic or voice (in that order), never one marked mix, desktop, "
+            "game or music, else the first; a number is the stream index (0 = first); other text picks the first "
+            "stream whose title contains it. ingest.json records the choice and why.",
+            {"minimum": 0, "minLength": 1},
+        ),
         "sync": (
             S,
             "How extra files are synced to the main file: xcorr (audio cross-correlation) or none.",
@@ -320,7 +341,45 @@ SPEC: dict[str, dict[str, tuple]] = {
         "deesser": (
             B,
             "voice chain: split-band de-esser on the take's own sibilance band (found from its most sibilant frames), "
-            "acting 6 dB under loud speech, 3:1, at most -8 dB. (audio.deess is the simple chain's.)",
+            "acting 6 dB under loud speech or where the band dominates the voice (an s), 3:1, at most -8 dB; the rest of "
+            "the spectrum passes untouched. (audio.deess is the simple chain's.)",
+            {},
+        ),
+        "warmth": (
+            B,
+            "voice chain: warmth, on by default: a broad bell (warmth_shelf_db) on the chest, centred at 1.25 x "
+            "the voice's own median pitch (120-200 Hz; 150 Hz when no pitch is measurable), a mud cut at 300 Hz only on "
+            "measured excess, and opt-in saturation and parallel compression (both 0 by default). qa's lowmid and boom gates keep it from turning boxy or boomy.",
+            {},
+        ),
+        "warmth_shelf_db": (
+            F,
+            "voice chain, with audio.warmth: the chest bell's gain (dB); 1.5-3 is tasteful.",
+            {"minimum": 0, "maximum": 4},
+        ),
+        "warmth_mud_cut": (
+            B,
+            "voice chain, with audio.warmth: cut at 300 Hz when the 150-400 Hz share sits more than 1 dB over the "
+            "source's (at most 4 dB).",
+            {},
+        ),
+        "warmth_saturation": (
+            F,
+            "voice chain, with audio.warmth: light tube-style saturation (wet share 0-1; 4x oversampled, no aliasing); "
+            "0 = off. 0.2-0.4 adds richness.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "warmth_parallel": (
+            F,
+            "voice chain, with audio.warmth: parallel (New York) compression, the share of a fast 4:1 copy mixed under "
+            "the voice (0-1); 0 = off.",
+            {"minimum": 0, "maximum": 1},
+        ),
+        "tone_match": (
+            B,
+            "voice chain: when the processed voice comes out brighter than its source (energy above 5 kHz, more than "
+            "0.5 dB over), a high shelf takes the excess back (at most 4 dB). Never boosts; the chain has no presence "
+            "or treble boost unless audio.eq adds one.",
             {},
         ),
         "duck_db": (
@@ -331,6 +390,86 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "duck_attack": (F, "voice chain: music ducking attack (s).", {"minimum": 0.001, "maximum": 2}),
         "duck_release": (F, "voice chain: music ducking release (s).", {"minimum": 0.01, "maximum": 5}),
+    },
+    "sound": {
+        "library": (
+            S,
+            "Folder of your own music, ambience and SFX (searched recursively); each audio needs a <name>.licence.json "
+            "next to it (licence, source, author, title, kind, optional mood, bpm, beat0). Empty = the bundled CC0 "
+            "starter pack only.",
+            {},
+        ),
+        "music": (
+            S,
+            'The music bed: "auto" = chosen per section (intro / body / outro) by mood and tempo from the library and '
+            'the starter pack; "none" = no music; or a track id (a licence file\'s id, else the name without its '
+            "extension) for the whole video.",
+            {"pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+        ),
+        "music_mood": (
+            S,
+            "The mood the bed is chosen for; auto = an upbeat intro, a calm body and a warm outro.",
+            {"enum": ["auto", "calm", "warm", "upbeat", "focus"]},
+        ),
+        "music_sections": (
+            B,
+            "Let the intro and outro have their own track (they change only when another track clearly fits better); "
+            "false = one track for the whole video.",
+            {},
+        ),
+        "music_where": (
+            S,
+            "Where the music plays: all = the whole video; bookends = under the intro and the outro only (the body gets "
+            "none; the bed fades out in the first word gap after the intro and back in for the outro; an edit under 60 "
+            "s gets no music).",
+            {"enum": ["all", "bookends"]},
+        ),
+        "bookend_max_s": (
+            F,
+            "With music_where = bookends: the intro and the outro last at most this long (s).",
+            {"minimum": 8, "maximum": 60},
+        ),
+        "music_under_db": (
+            F,
+            "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range).",
+            {"minimum": 12, "maximum": 40},
+        ),
+        "music_gap_db": (
+            F,
+            "How far the music sits under the voice's loudness in the gaps between phrases (dB); the duck is "
+            "music_under_db - music_gap_db (attack, release and hold: audio.duck_*). At least 10 keeps the gaps under "
+            "the loudness gate's relative threshold; more than music_under_db is clamped to it, with a notice.",
+            {"minimum": 0, "maximum": 30},
+        ),
+        "beat_align": (
+            B,
+            "Start each section's track on the phase that puts one of its beats on the crossfade (beats from the "
+            "licence file's bpm and beat0, else a built-in beat tracker).",
+            {},
+        ),
+        "ambience": (
+            S,
+            "A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's "
+            "own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
+            {"enum": ["auto", "roomtone", "pack", "none"]},
+        ),
+        "ambience_db": (F, "Level of the ambience bed (dBFS RMS per channel).", {"minimum": -60, "maximum": -40}),
+        "sfx": (
+            S,
+            "Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a "
+            "click on punch-ins; energetic = also on push-ins, a little louder; off.",
+            {"enum": ["subtle", "energetic", "off"]},
+        ),
+        "sfx_max_per_min": (
+            I,
+            "At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8).",
+            {"minimum": 0, "maximum": 30},
+        ),
+        "sfx_mute": (
+            L,
+            'SFX decision ids to leave out (from the review pack, e.g. "sfx:0123456789").',
+            {"items": {"type": S, "pattern": "^sfx:[0-9a-f]{10,64}(-[0-9]+)?$"}},
+        ),
     },
     "matte": {
         "enabled": (
@@ -457,6 +596,77 @@ SPEC: dict[str, dict[str, tuple]] = {
         "min_gap": (F, "Seconds at least between two link cards (a mention too soon waits for the next one).", {"minimum": 0}),
         "hold": (F, "Seconds a card stays, clamped to its template's hold window.", {"minimum": 0.5, "maximum": 60}),
     },
+    "broll": {
+        "enabled": (
+            B,
+            "broll: lay the inserts of broll.inserts over the A-roll where their phrases are spoken (the voice goes "
+            "on). Nothing happens without inserts.",
+            {},
+        ),
+        "inserts": (
+            D,
+            'Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. "map" = { file = '
+            '"screen-*", phrases = ["the map"] }. file: glob in the take folder (kept out of ingest.main and '
+            "ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / "
+            "max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; "
+            "overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the "
+            "camoverlay card over it) or screen (B-roll only).",
+            {
+                "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["file", "phrases"],
+                    "properties": {
+                        "file": {"type": S},
+                        "phrases": {"type": L, "items": {"type": S}},
+                        "min_s": {"type": F, "minimum": 0.5},
+                        "max_s": {"type": F, "minimum": 0.5},
+                        "playback": {"type": S, "enum": ["restart", "continue"]},
+                        "overrun": {"type": S, "enum": ["hold", "loop"]},
+                        "layout": {"type": S, "enum": ["screen+cam", "screen"]},
+                    },
+                }
+            },
+        ),
+        "max_per_min": (F, "broll: at most this many spans start in any 60 s (0 = no cap).", {"minimum": 0, "maximum": 30}),
+        "min_gap_s": (F, "broll: seconds at least between the end of one span and the start of the next.", {"minimum": 0}),
+        "lead_s": (F, "broll: a span starts this long before its phrase.", {"minimum": 0, "maximum": 2}),
+        "merge_gap_s": (F, "broll: spans of one insert this close (or overlapping) become one.", {"minimum": 0}),
+        "join_guard_s": (
+            F,
+            "broll: a span never starts within this many seconds of a cut join (it moves to just after it).",
+            {"minimum": 0, "maximum": 2},
+        ),
+        "transition_s": (F, "broll: crossfade in and out of each span (seconds, inside the span).", {"minimum": 0, "maximum": 2}),
+    },
+    "moves": {
+        "style": (
+            S,
+            "moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle "
+            "punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale "
+            "ranges, durations, max_per_min and max_upscale.",
+            {"enum": ["subtle", "energetic", "off"]},
+        ),
+        "max_per_min": (
+            F,
+            "moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow "
+            "the cut). 0 = the style's preset (subtle 3, energetic 8).",
+            {"minimum": 0, "maximum": 30},
+        ),
+        "max_upscale": (
+            F,
+            "moves: the largest effective upscale (scale / source pixels per output pixel) a move may add past the "
+            "source resolution; qa fails above it. 0 = the style's preset (subtle 1.10, energetic 1.15). A 4K source "
+            "on a 1080p master has 2x headroom, so its moves stay lossless.",
+            {"minimum": 0, "maximum": 2},
+        ),
+        "over_headroom": (
+            S,
+            "moves: cap (scale at most headroom x max_upscale) or warn (keep the planned scale; qa reports the "
+            "upscale and fails above max_upscale).",
+            {"enum": ["cap", "warn"]},
+        ),
+    },
     "camoverlay": {
         "enabled": (
             B,
@@ -523,7 +733,26 @@ SPEC: dict[str, dict[str, tuple]] = {
         "outline": (F, "Outline width as a share of the font size.", {"minimum": 0, "maximum": 0.3}),
         "srt": (B, "Write captions.srt for platform caption tracks.", {}),
         "vtt": (B, "Write captions.vtt.", {}),
-        "max_cps": (F, "Lint: maximum reading speed in characters per second.", {"minimum": 5}),
+        "max_cps": (
+            F,
+            "Maximum reading speed in characters per second (spaces count): short cues extend into the gap or merge with "
+            "a neighbour to meet it; a cue whose speech is faster still is flagged fast. qa gate caption_timing.",
+            {"minimum": 5},
+        ),
+        "min_duration": (
+            F,
+            "Shortest caption cue (s); shorter cues extend into the gap or merge.",
+            {"minimum": 0.1, "maximum": 5},
+        ),
+        "max_duration": (F, "Longest caption cue (s); longer cues split.", {"minimum": 1, "maximum": 30}),
+        "min_gap_frames": (I, "Smallest gap between consecutive cues, in output frames.", {"minimum": 0, "maximum": 30}),
+        "pause_split": (F, "A pause longer than this (s) ends a caption phrase.", {"minimum": 0.1, "maximum": 5}),
+        "max_late": (
+            F,
+            "Longest a cue may start after its first word (s); past it the previous cue gives way (ends early, flagged "
+            "short). qa gate caption_timing.",
+            {"minimum": 0, "maximum": 2},
+        ),
         "place": (
             S,
             "auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then "
@@ -596,6 +825,24 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Voice chain limiter gate: the master limiter may be in gain reduction (> 0.5 dB) at most this share of the "
             "time (0.05 = 5 %).",
             {"minimum": 0, "maximum": 1},
+        ),
+        "max_harshness": (
+            F,
+            "Harshness gate: the finished voice (work/voice_bus.wav) may be at most this many dB brighter than its source voice (speech "
+            "energy above 5 kHz relative to the whole band).",
+            {"minimum": 0},
+        ),
+        "max_lowmid": (
+            F,
+            "Low-mid gate: the finished voice's 150-400 Hz share (relative to the whole band) within this many dB of "
+            "its source's, either way.",
+            {"minimum": 0},
+        ),
+        "max_boom": (
+            F,
+            "Boom gate: the finished voice's share under 150 Hz (dB relative to the whole band) at most this, unless "
+            "it is no more than 1 dB over its source's.",
+            {"maximum": 0},
         ),
         "max_pause_floor": (
             F,
@@ -674,12 +921,36 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "shorts": {
+        "enabled": (B, "Cut vertical Shorts from the master (false: none, and qa drops the mezzanine at once).", {}),
         "count": (I, "How many vertical clips to cut from the master (0 = none).", {"minimum": 0, "maximum": 10}),
         "min_s": (F, "Shortest clip (s).", {"minimum": 3}),
         "max_s": (F, "Longest clip (s).", {"minimum": 5}),
         "width": (I, "Clip width.", {"minimum": 16}),
         "height": (I, "Clip height.", {"minimum": 16}),
-        "fit": (S, "How the landscape source fills the vertical frame.", {"enum": ["crop", "blur", "pad"]}),
+        "fit": (
+            S,
+            "How the landscape master fills the vertical frame: reframe = the master's picture (overlays, blur and "
+            "retouch kept) cropped 9:16 on the face, overlays and captions re-placed for vertical; blur = the source "
+            "letterboxed on a blurred fill; crop = a centre crop; pad = bars.",
+            {"enum": ["reframe", "blur", "crop", "pad"]},
+        ),
+        "group_s": (
+            F,
+            "reframe: sentences are grouped until a group lasts this long; the crop holds still per group (s).",
+            {"minimum": 0},
+        ),
+        "move_s": (
+            F,
+            "reframe: shortest eased move between groups (s); on an edit cut the crop reframes instantly.",
+            {"minimum": 0.05},
+        ),
+        "max_speed": (
+            F,
+            "reframe: fastest crop move, in source frame widths per second (a longer ease when needed, else a cut).",
+            {"exclusiveMinimum": 0},
+        ),
+        "target_lufs": (F, "Integrated loudness of each Short (LUFS), renormalised from the master's mix.", {"maximum": 0}),
+        "true_peak": (F, "True-peak ceiling of each Short (dBTP).", {"maximum": 0}),
     },
     "publish": {
         "target": (S, "Where `rushes publish` uploads.", {"enum": ["youtube", "none"]}),

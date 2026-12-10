@@ -1,14 +1,28 @@
 """captions: output-time words -> readable caption chunks -> styled ASS (burn-in via libass) + SRT/VTT tracks.
 
-Chunking rules (deterministic): phrases split at punctuation and natural pauses (> 0.28 s); at most max_chars per line;
-a chunk never ends on a function word (it moves to the next chunk); tiny or function-word-only chunks join a neighbour.
+Chunking rules (deterministic): phrases split at punctuation and natural pauses (> ``pause_split``, 0.5 s); at most
+max_chars per line; a chunk never ends on a function word (it moves to the next chunk); tiny or function-word-only chunks
+join a neighbour.
+
+Reading rules (``Reading``, after chunking): a cue lasts at least ``min_duration`` (0.83 s) and at most
+``max_duration`` (7 s); consecutive cues are at least ``min_gap_frames`` (2) frames apart, and smaller gaps (under
+``Reading.chain_s``) close to exactly that (chained cues, no fade between them); reading speed is at most ``max_cps``
+(17). A chunk too long is split; a chunk whose window cannot hold its minimum or its characters at the limit merges with
+a neighbour when the result still fits; the rest extends into the gap. A cue that still reads faster than the limit is
+the speech itself outrunning it: it keeps its words and is flagged ``fast`` (``late`` when a neighbour's minimum pushed
+its start), never hidden.
+
 The take's edits.json ``captions`` overrides (``{t, text?, hide?}``, `apply_overrides`) then change or hide single cues.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from fractions import Fraction
 from pathlib import Path
 
 import pysubs2
@@ -17,10 +31,14 @@ from .. import overlays as overlays_mod
 from ..artifacts import read_artifact, schema_id, write_artifact
 from ..captions_place import frame_activity, place_cues
 from ..contract import RushesError
+from ..lint import MIN_FLASH_S
 from ..lint import captions as lint_captions
 from ..pipeline import Ctx, stage
+from ..render.camera import moved_box
+from ..render.moves_io import load_segments, moves_input
 from ..timeline import from_dicts, output_fps, to_take, words_in_pieces
 from ..util import log
+from .broll import broll_input, load_spans
 
 STOP = set(
     "and the of to my i a an in on at for with but or so that this is was it as from by be are like your our their his her".split()
@@ -35,7 +53,7 @@ def output_words(words: list[dict], pieces: list[dict], trimmed: set[int] | froz
     """[[t0, t1, text]] in output time for every word at least half inside kept pieces (timeline.words_in_pieces),
     except the words a word-level trim removed (the EDL's ``trimmed_words``)."""
     words = [w for k, w in enumerate(words) if int(w.get("i", k)) not in trimmed] if trimmed else words
-    ow = [[round(t0, 3), round(t1, 3), w] for t0, t1, w in words_in_pieces(words, from_dicts(pieces))]
+    ow = [[t0, t1, w] for t0, t1, w in words_in_pieces(words, from_dicts(pieces))]  # to the microsecond (timeline)
     for i, w in enumerate(ow[:-1]):  # a word before a long break (cut tail) closes the sentence
         if ow[i + 1][0] - w[1] > 1.0 and not re.search(r"[.?!,;:]$", w[2]) and ow[i + 1][2][:1].isupper():
             w[2] += "."
@@ -54,35 +72,319 @@ def source_indices(words: list[dict], pieces: list[dict]) -> list[int]:
     return [int(w.get("i", k)) for k, w in enumerate(words) if words_in_pieces([w], ps)]
 
 
+@dataclass(frozen=True)
+class Reading:
+    """Caption reading rules (Netflix / BBC subtitle practice). Times in seconds; gaps in frames of ``fps``."""
+
+    min_s: float = 0.83  # shortest cue (5/6 s)
+    max_s: float = 7.0  # longest cue
+    max_cps: float = 17.0  # reading speed, characters per second (spaces count)
+    gap_frames: int = 2  # smallest gap between consecutive cues
+    fps: float = 30.0  # output frame rate: cue times snap to its frames
+    pause_s: float = 0.5  # a pause longer than this ends a phrase
+    hold_s: float = 0.18  # a cue holds this long after its last word when there is room
+    chain_s: float = 0.5  # a gap shorter than this closes to gap_frames (back-to-back cues)
+    max_late_s: float = 0.25  # a cue never starts more than this after its first word
+
+
+MERGE_GAP = 1.2  # never merge two cues across a pause longer than this (s)
+# Output word times are stored to the microsecond, so a piece shifted by a frame moves its words' differences by up to
+# 2 us. Every grouping decision in seconds compares with this tolerance, always in the same direction, so a time that
+# sits exactly on a threshold (a 0.5 s pause, a 1.2 s gap) is decided the same way before and after the shift.
+EPS_T = 1e-5
+
+
+def flash_frames(fps: float) -> int:
+    return max(1, math.ceil(MIN_FLASH_S * fps - 1e-6))
+
+
+def reading_rules(C: dict, fps: float | None = None) -> Reading:
+    """The reading rules from a ``[captions]`` profile section (missing keys keep the defaults) at ``fps``."""
+    d = Reading()
+    r = Reading(
+        min_s=float(C.get("min_duration", d.min_s)),
+        max_s=float(C.get("max_duration", d.max_s)),
+        max_cps=float(C.get("max_cps", d.max_cps)),
+        gap_frames=int(C.get("min_gap_frames", d.gap_frames)),
+        fps=float(fps or d.fps),
+        pause_s=float(C.get("pause_split", d.pause_s)),
+        max_late_s=float(C.get("max_late", d.max_late_s)),
+    )
+    if r.min_s > r.max_s:
+        raise RushesError(
+            "profile_invalid",
+            f"captions.min_duration ({r.min_s}) is longer than captions.max_duration ({r.max_s})",
+            fix="set captions.min_duration at or below captions.max_duration",
+        )
+    return r
+
+
+def frame_ms(f: int, fps: float) -> int:
+    """The ASS time (ms, a whole centisecond) for an event edge on output frame ``f``. ffmpeg's ``ass`` filter renders
+    frame k at its time in whole milliseconds (truncated) and an event shows while start <= t < end; a time 2-12 ms
+    before the exact frame time therefore lands frame k on the right side of the edge and frame k-1 on the other, for
+    any rate up to 60 fps, through pysubs2's and libass's centisecond rounding."""
+    exact = Fraction(f * 1000) / Fraction(fps).limit_denominator(1001000)
+    return max(0, (math.floor(exact) - 2) // 10 * 10)
+
+
+def _txt(c: list[list]) -> str:
+    return " ".join(x[2] for x in c)
+
+
+def _need_f(chars: int, r: Reading) -> int:
+    """Frames a cue of ``chars`` characters needs: its minimum duration, or its characters at the reading limit."""
+    return max(math.ceil(r.min_s * r.fps - 1e-6), math.ceil(chars / r.max_cps * r.fps - 1e-6))
+
+
+def _too_long(c: list[list], r: Reading) -> bool:
+    return len(c) > 1 and (c[-1][1] + r.hold_s - c[0][0] > r.max_s + EPS_T or len(_txt(c)) / r.max_cps > r.max_s)
+
+
+def _split_point(c: list[list]) -> int:
+    """Where to split an over-long chunk: after punctuation first, then at the widest pause; never after a function
+    word unless nothing else is possible."""
+    ok = [j for j in range(1, len(c)) if bare(c[j - 1][2]) not in STOP]
+    if not ok:
+        return len(c) // 2
+    return max(ok, key=lambda j: (bool(re.search(r"[.?!,;:]$", c[j - 1][2])), round(c[j][0] - c[j - 1][1], 3), -j))
+
+
+def fits(c: list[list], max_chars: int, lines: int) -> bool:
+    """The chunk lays out in at most ``lines`` rows of at most ``max_chars`` (``split_lines``), or is one word."""
+    if len(c) <= 1:
+        return True
+    rows = split_lines(c, max_chars, lines)
+    return len(rows) <= lines and all(len(_txt(row)) <= max_chars for row in rows)
+
+
+def fit_reading(
+    chunks: list[list[list]],
+    max_chars: int,
+    lines: int,
+    r: Reading,
+    cuts: Sequence[float] = (),
+    runtime: float | None = None,
+) -> list[list[list]]:
+    """Split chunks longer than ``max_s`` (or needing more than ``max_s`` at ``max_cps``); merge a chunk whose window
+    up to the next cue cannot hold ``max(min_s, chars / max_cps)`` with the neighbour across the smaller pause, when the
+    merged text still fits the lines, the merged cue fits ``max_s`` and the pause is under ``MERGE_GAP``.
+
+    ``cuts`` (output times of the joins between pieces) are hard edges: no merge across one, and a window that ends at
+    one never asks for a merge (the cue gives way to the next instead, ``cue_times``). Trimming a cut by a frame then
+    never regroups captions, so review-pack caption ids stay stable. Decisions use seconds, not frames, for the same
+    reason.
+
+    Forced merges, whatever the text length, because the cue could not be shown otherwise (a flash under
+    ``MIN_FLASH_S``, or the next cue later than ``max_late_s``):
+
+    - inside a piece, a chunk whose next chunk starts within ``gap_frames + flash_frames`` frames (decided in seconds
+      with a frame of margin: a piece shifted by whole frames keeps its grouping);
+    - across a cut, or at the end of the edit, only where ``cue_frames`` shows the cue could not be shown: the next one
+      would start too late, or a cue would still flash. A cut trimmed by a frame regroups captions only in that
+      degenerate case (phrases a few frames apart across the cut), where it must.
+
+    A forced merge may wrap onto one extra row (``lines + 1``) for that cue only, each row still within ``max_chars``.
+    Past that the phrases stay separate cues (the later one starts up to ``max_late_s`` late) or, across a cut, the
+    pair is re-split at another word; a cue that then cannot hold its text at ``max_cps`` is flagged ``fast``. Only
+    when no split can be shown at all (phrases a frame or two apart) does a cue wrap onto more rows."""
+    out: list[list[list]] = []
+    todo = list(chunks)
+    while todo:
+        c = todo.pop(0)
+        if _too_long(c, r):
+            j = _split_point(c)
+            todo[0:0] = [c[:j], c[j:]]
+        else:
+            out.append(c)
+    mid = lambda w: (w[0] + w[1]) / 2  # noqa: E731
+    across = lambda a: any(mid(out[a][-1]) < c <= mid(out[a + 1][0]) for c in cuts)  # noqa: E731
+    # a cue whose words straddle a cut: its window to the next cue moves when that cut is trimmed, so it never asks
+    # for a merge either (it gives way, ``cue_frames``)
+    spans = lambda a: any(mid(out[a][0]) < c <= mid(out[a][-1]) for c in cuts)  # noqa: E731
+    room = (r.gap_frames + flash_frames(r.fps) + 1) / r.fps
+    wrap = max(lines, 1) + 1
+    i = 0
+    while i + 1 < len(out):  # inside a piece: no room for a readable cue and the gap before the next cue
+        m = out[i] + out[i + 1]
+        free = not across(i) and not spans(i)
+        if free and out[i + 1][0][0] - out[i][0][0] < room - EPS_T and fits(m, max_chars, wrap):
+            out[i : i + 2] = [m]
+            continue
+        i += 1
+
+    def short(i: int) -> bool:
+        if i + 1 >= len(out) or across(i) or spans(i):
+            return False  # the last cue extends freely; a cue before or over a cut gives way rather than merges
+        room = out[i + 1][0][0] - out[i][0][0] - r.gap_frames / r.fps
+        return room < max(r.min_s, len(_txt(out[i])) / r.max_cps) - EPS_T
+
+    def can_merge(a: int) -> bool:
+        m = out[a] + out[a + 1]
+        gap_ok = out[a + 1][0][0] - out[a][-1][1] <= MERGE_GAP + EPS_T and not across(a)
+        return gap_ok and fits(m, max_chars, lines) and not _too_long(m, r)
+
+    i = 0
+    while i < len(out):
+        if short(i):
+            pause = lambda a: round(out[a + 1][0][0] - out[a][-1][1], 4)  # noqa: E731  (us jitter never flips the pick)
+            cands = [(pause(a), a) for a in (i - 1, i) if 0 <= a < len(out) - 1 and can_merge(a)]
+            if cands:
+                a = min(cands)[1]
+                out[a : a + 2] = [out[a] + out[a + 1]]
+                i = max(a - 1, 0)  # the merged cue (and the one before it) are re-checked
+                continue
+        i += 1
+    _merge_unshowable(out, r, runtime, max_chars, wrap)  # last: every earlier step can change a cue's length
+    return out
+
+
+def _violation(out: list[list[list]], r: Reading, runtime: float | None) -> int | None:
+    """A cue ``cue_frames`` can show only late (more than ``max_late_s`` after its first word) or as a flash: the
+    first such cue of the forward pass, else (the runtime walk-back moved cues earlier to end by the runtime) the last
+    cue the walk-back squeezed to a flash, where the crowding at the end starts."""
+    late_f = max(0, math.floor(r.max_late_s * r.fps + 1e-6))
+    flash_f = flash_frames(r.fps)
+    for k, (f0, f1, _) in enumerate(cue_frames(out, r)):
+        if (k and f0 > round(out[k][0][0] * r.fps) + late_f) or f1 - f0 < flash_f:
+            return k
+    if runtime is None:
+        return None
+    floor_f = min(flash_f, max(1, math.floor(runtime * r.fps + 1e-6)))
+    bad = [k for k, (f0, f1, _) in enumerate(cue_frames(out, r, runtime)) if f1 - f0 < floor_f]
+    return bad[-1] if bad else None
+
+
+def _merge_unshowable(out: list[list[list]], r: Reading, runtime: float | None, max_chars: int, wrap: int) -> None:
+    """Fix, in place, each cue ``cue_frames`` can only show late or as a flash (a cue after a cut, a run of fast
+    phrases, the end of the edit): merge it into the cue before when that fits ``wrap`` rows, else move the boundary
+    between the two to the latest word that can be shown, else (phrases a frame or two apart) merge it whatever the
+    rows. Each step merges two cues or moves the first problem later, so the loop ends."""
+    for _ in range(4 * len(out) + 8):
+        k = _violation(out, r, runtime)
+        if k is None or len(out) < 2:
+            return
+        k = max(k, 1)
+        u = out[k - 1] + out[k]
+        if fits(u, max_chars, wrap):
+            out[k - 1 : k + 1] = [u]
+            continue
+        for j in range(len(out[k - 1]) - 1, 0, -1):  # the later cue starts a word earlier each time
+            a, b = u[:j], u[j:]
+            if fits(a, max_chars, wrap) and fits(b, max_chars, wrap):
+                trial = out[: k - 1] + [a, b] + out[k + 1 :]
+                v = _violation(trial, r, runtime)
+                if v is None or v > k:
+                    out[:] = trial
+                    break
+        else:
+            out[k - 1 : k + 1] = [u]
+    while len(out) > 1 and (k := _violation(out, r, runtime)) is not None:  # bounded above: merge whatever the rows
+        k = max(k, 1)
+        out[k - 1 : k + 1] = [out[k - 1] + out[k]]
+
+
+def cue_frames(
+    chunks: list[list[list]],
+    r: Reading = Reading(),  # noqa: B008
+    runtime: float | None = None,
+) -> list[tuple[int, int, list[str]]]:
+    """``(f0, f1, flags)`` per chunk in output frames of ``r.fps`` (the cue shows on frames f0 .. f1 - 1).
+
+    - ``f0`` is the first word, or ``gap_frames`` after the previous cue when that one runs long; never more than
+      ``max_late_s`` after the first word: past that the previous cue gives way (it ends early, flagged ``short`` when
+      that takes it under ``min_s``), so lateness never builds up over a run of short phrases or jump cuts.
+    - ``f1`` is the latest of last word + hold, ``f0 + min_s`` and ``f0 + chars / max_cps``, capped ``gap_frames``
+      before the next cue's first word and at ``f0 + max_s``; a gap under ``chain_s`` closes to ``gap_frames``.
+    - With ``runtime`` (the edit's output length) every cue ends by it and starts before it: cues near the end move
+      earlier (never later), keeping their gaps.
+    - Flags: ``fast`` (the shown reading speed still exceeds ``max_cps``: the speech outruns the limit), ``late`` (starts
+      more than a frame after its first word), ``short`` (under ``min_s``: it gave way to the next cue or the end)."""
+    fps, g = r.fps, r.gap_frames
+    fr = lambda t: round(t * fps)  # noqa: E731
+    min_f, max_f = math.ceil(r.min_s * fps - 1e-6), math.floor(r.max_s * fps + 1e-6)
+    chain_f, late_f = round(r.chain_s * fps), max(0, math.floor(r.max_late_s * fps + 1e-6))
+    rt = math.floor(runtime * fps + 1e-6) if runtime is not None else None
+    flash_f = flash_frames(fps)
+    floor_f = min(flash_f, max(1, rt)) if rt is not None else flash_f  # an edit shorter than a flash: the whole edit
+    fs: list[list[int]] = []
+    for i, c in enumerate(chunks):
+        w0 = fr(c[0][0])
+        if fs:
+            p = fs[-1]
+            if p[1] + g > w0 + late_f:  # the previous cue would push this one too late: it gives way
+                p[1] = max(p[0] + flash_f, w0 + late_f - g)  # starts are >= g + flash_f apart (fit_reading): the cap holds
+            f0 = max(w0, p[1] + g)
+        else:
+            f0 = w0
+        f1 = max(fr(c[-1][1] + r.hold_s), f0 + _need_f(len(_txt(c)), r))
+        if i + 1 < len(chunks):
+            limit = fr(chunks[i + 1][0][0]) - g
+            if limit - f1 < chain_f:  # close a small gap (chain), or stop before the next cue
+                f1 = limit
+        fs.append([f0, max(min(f1, f0 + max_f), f0 + min_f)])
+    if rt is not None:  # end by the runtime: walk back, moving cues earlier and keeping the gaps
+        nxt = rt + g
+        for p in reversed(fs):
+            p[1] = min(p[1], nxt - g)
+            p[0] = max(0, min(p[0], p[1] - floor_f))
+            p[1] = max(p[1], p[0] + 1)
+            nxt = p[0]
+    out = []
+    for (f0, f1), c in zip(fs, chunks):
+        chars, w0 = len(_txt(c)), fr(c[0][0])
+        flags = (["late"] if f0 > w0 + 1 else []) + (["fast"] if chars * fps / (f1 - f0) > r.max_cps + 1e-9 else [])
+        out.append((f0, f1, flags + (["short"] if f1 - f0 < min_f else [])))
+    return out
+
+
+def cue_times(
+    chunks: list[list[list]],
+    r: Reading = Reading(),  # noqa: B008
+    runtime: float | None = None,
+) -> list[tuple[float, float, list[str]]]:
+    """``(t0, t1, flags)`` per chunk in output seconds (millisecond-rounded frame edges of ``cue_frames``)."""
+    return [(round(f0 / r.fps, 3), round(f1 / r.fps, 3), fl) for f0, f1, fl in cue_frames(chunks, r, runtime)]
+
+
+def cue_records(
+    chunks: list[list[list]],
+    src_idx: list[int],
+    max_chars: int,
+    lines: int,
+    rules: Reading = Reading(),  # noqa: B008
+    runtime: float | None = None,
+    spans: list[tuple] | None = None,
+) -> list[dict]:
+    """One record per cue for ``captions.json``: output ``t0``/``t1``, the shown ``text`` (rows joined by a newline),
+    ``word_t0`` (the first word's output start, for qa's lateness check) and ``w0``/``w1``, the first and last source
+    word (``words.json`` ``i``), which the review pack anchors on; ``flags`` (``fast``, ``late``, ``short``) when a
+    reading rule could not be met. ``spans`` (from ``apply_overrides``) gives each chunk its source words when
+    overrides changed the chunks."""
+    spans = spans if spans is not None else chunk_spans(chunks, src_idx)
+    out = []
+    for c, (t0, t1, flags), (w0, w1) in zip(chunks, cue_times(chunks, rules, runtime), spans):
+        rows = split_lines(c, int(max_chars), int(lines))
+        rec = {
+            "t0": t0,
+            "t1": t1,
+            "text": "\n".join(" ".join(x[2] for x in ln) for ln in rows),
+            "word_t0": c[0][0],
+            "w0": w0,
+            "w1": w1,
+        }
+        if flags:
+            rec["flags"] = flags
+        out.append(rec)
+    return out
+
+
 def chunk_spans(chunks: list[list[list]], src_idx: list[int]) -> list[tuple[int | None, int | None]]:
     """``(w0, w1)`` per chunk: the first and last source word (``words.json`` ``i``) behind it."""
     out, k = [], 0
     for c in chunks:
         out.append((src_idx[k] if k < len(src_idx) else None, src_idx[k + len(c) - 1] if k + len(c) - 1 < len(src_idx) else None))
         k += len(c)
-    return out
-
-
-def cue_records(
-    chunks: list[list[list]], src_idx: list[int], max_chars: int, lines: int, spans: list[tuple] | None = None
-) -> list[dict]:
-    """One record per cue for ``captions.json``: output ``t0``/``t1``, the shown ``text`` (rows joined by a newline)
-    and ``w0``/``w1``, the first and last source word (``words.json`` ``i``), which the review pack anchors on.
-    ``spans`` (from ``apply_overrides``) gives each chunk its source words when overrides changed the chunks."""
-    spans = spans if spans is not None else chunk_spans(chunks, src_idx)
-    out = []
-    for ci, c in enumerate(chunks):
-        rows = split_lines(c, int(max_chars), int(lines))
-        w0, w1 = spans[ci]
-        out.append(
-            {
-                "t0": c[0][0],
-                "t1": cue_end(chunks, ci),
-                "text": "\n".join(" ".join(x[2] for x in ln) for ln in rows),
-                "w0": w0,
-                "w1": w1,
-            }
-        )
     return out
 
 
@@ -122,17 +424,36 @@ def apply_overrides(
     return out_c, out_s
 
 
-def chunk_words(words: list[list], max_chars: int = 32, lines: int = 1) -> list[list[list]]:
+def chunk_words(
+    words: list[list],
+    max_chars: int = 32,
+    lines: int = 1,
+    rules: Reading = Reading(),  # noqa: B008
+    cuts: Sequence[float] = (),
+    runtime: float | None = None,
+) -> list[list[list]]:
+    """Readable chunks of output words: phrase rules (no row longer than ``max_chars`` unless it is one word), then the
+    reading rules (``fit_reading``; ``cuts`` are the output times of the joins between pieces, ``runtime`` the edit's
+    output length)."""
     lim = max_chars * lines
     txt = lambda c: " ".join(x[2] for x in c)
+    # a pause across a cut is the editor's, not the speaker's: it ends a phrase only past MERGE_GAP (a silence left in
+    # the edit), so trimming a tight cut by a frame cannot regroup the rest of the sentence (review-pack caption ids)
+    cut_between = lambda a, b: any((a[0] + a[1]) / 2 < c <= (b[0] + b[1]) / 2 for c in cuts)  # noqa: E731
+    ok = lambda c: fits(c, max_chars, lines)  # noqa: E731
     chunks: list[list[list]] = []
     cur: list[list] = []
     for i, w in enumerate(words):
         nxt = words[i + 1] if i + 1 < len(words) else None
         cur.append(w)
         t = txt(cur)
-        brk = nxt is None or re.search(r"[.?!;:]$", w[2]) or (nxt[0] - w[1] > 0.28) or (w[2].endswith(",") and len(t) >= 12)
-        if not brk and nxt and len(t + " " + nxt[2]) > lim:
+        brk = (
+            nxt is None
+            or re.search(r"[.?!;:]$", w[2])
+            or (nxt[0] - w[1] > (MERGE_GAP if cut_between(w, nxt) else rules.pause_s) + EPS_T)
+            or (w[2].endswith(",") and len(t) >= 12)
+        )
+        if not brk and nxt and (len(t + " " + nxt[2]) > lim or not ok(cur + [nxt])):
             brk = True
         if brk:
             carry = []
@@ -151,13 +472,13 @@ def chunk_words(words: list[list], max_chars: int = 32, lines: int = 1) -> list[
             weak
             and not re.search(r"[.?!]$", c[-1][2])
             and k + 1 < len(chunks)
-            and len(t + " " + txt(chunks[k + 1])) <= lim + 4
+            and ok(c + chunks[k + 1])
             and chunks[k + 1][0][0] - c[-1][1] < 1.2
         ):
             chunks[k + 1] = c + chunks[k + 1]
             chunks.pop(k)
             continue
-        if weak and k > 0 and not re.search(r"[.?!]$", chunks[k - 1][-1][2]) and len(txt(chunks[k - 1]) + " " + t) <= lim + 4:
+        if weak and k > 0 and not re.search(r"[.?!]$", chunks[k - 1][-1][2]) and ok(chunks[k - 1] + c):
             chunks[k - 1] += c
             chunks.pop(k)
             continue
@@ -167,38 +488,68 @@ def chunk_words(words: list[list], max_chars: int = 32, lines: int = 1) -> list[
             chunks[k + 1].insert(0, chunks[k].pop())
     chunks = [c for c in chunks if c]
     out = []
-    for c in chunks:  # re-split anything that grew past the limit at the best non-stopword point
-        while len(txt(c)) > lim + 4:
-            cuts = [j for j in range(1, len(c)) if bare(c[j - 1][2]) not in STOP and len(txt(c[:j])) <= lim]
-            if not cuts:
-                break
-            j = max(cuts, key=lambda j: (bool(re.search(r"[,;:]$", c[j - 1][2])), j))
+    for c in chunks:  # re-split anything that grew past the lines, at the best non-function-word point
+        while not ok(c):
+            fit = [j for j in range(1, len(c)) if ok(c[:j])]
+            good = [j for j in fit if bare(c[j - 1][2]) not in STOP] or fit or [1]
+            j = max(good, key=lambda j: (bool(re.search(r"[,;:]$", c[j - 1][2])), j))
             out.append(c[:j])
             c = c[j:]
         out.append(c)
-    return out
+    return fit_reading(out, max_chars, lines, rules, cuts, runtime)
 
 
 def split_lines(c: list[list], max_chars: int, lines: int) -> list[list[list]]:
+    """Rows of a chunk: one, or (``lines`` = 2) the balanced split that keeps both rows within ``max_chars``, never
+    ending the first row on a function word when another split fits. A chunk that fits no such layout (only a forced
+    merge, ``fit_reading``) wraps onto the fewest extra balanced rows that keep every row within ``max_chars``."""
+    ok = lambda rs: all(len(_txt(r)) <= max_chars or len(r) == 1 for r in rs)  # noqa: E731  (a lone long word is kept)
+    rows = _split_rows(c, max_chars, lines)
+    if len(c) < 2 or ok(rows):
+        return rows
+    for n in range(max(lines, 1) + 1, len(c) + 1):
+        wrapped = _balanced_rows(c, n)
+        if ok(wrapped):
+            return wrapped
+    return rows
+
+
+def _balanced_rows(c: list[list], n: int) -> list[list[list]]:
+    """``c`` in ``n`` contiguous rows with the shortest longest row (dynamic programming over the split points)."""
+    L = [len(x[2]) for x in c]
+    width = lambda i, j: sum(L[i:j]) + (j - i - 1)  # noqa: E731
+    best: dict[tuple[int, int], tuple[int, list[int]]] = {}
+
+    def go(i: int, k: int) -> tuple[int, list[int]]:  # rows for c[i:] in k rows
+        if (i, k) in best:
+            return best[(i, k)]
+        if k == 1:
+            res = (width(i, len(c)), [])
+        else:
+            res = min(((max(width(i, j), go(j, k - 1)[0]), [j, *go(j, k - 1)[1]]) for j in range(i + 1, len(c) - k + 2)))
+        best[(i, k)] = res
+        return res
+
+    cuts = [0, *go(0, n)[1], len(c)]
+    return [c[a:b] for a, b in zip(cuts, cuts[1:])]
+
+
+def _split_rows(c: list[list], max_chars: int, lines: int) -> list[list[list]]:
     if lines < 2 or len(" ".join(x[2] for x in c)) <= max_chars or len(c) < 2:
         return [c]
     best = None
     for k in range(1, len(c)):
-        if bare(c[k - 1][2]) in STOP:
-            continue
-        sc = max(len(" ".join(x[2] for x in c[:k])), len(" ".join(x[2] for x in c[k:])))
-        if best is None or sc < best[0]:
-            best = (sc, k)
+        a, b = len(" ".join(x[2] for x in c[:k])), len(" ".join(x[2] for x in c[k:]))
+        key = (max(a, b) > max_chars, bare(c[k - 1][2]) in STOP, max(a, b))
+        if best is None or key < best[0]:
+            best = (key, k)
     k = best[1] if best else len(c) // 2
     return [c[:k], c[k:]]
 
 
-def cue_end(chunks: list[list[list]], i: int, hold: float = 0.18) -> float:
-    """A cue holds a beat after its last word but never overlaps the next cue."""
-    end = chunks[i][-1][1] + hold
-    if i + 1 < len(chunks):
-        end = min(end, chunks[i + 1][0][0] - 0.02)
-    return max(end, chunks[i][0][0] + 0.05)
+def cue_end(chunks: list[list[list]], i: int, rules: Reading = Reading()) -> float:  # noqa: B008
+    """The end of cue ``i`` under the reading rules (``cue_times``)."""
+    return cue_times(chunks, rules)[i][1]
 
 
 def _color(hexs: str, alpha: int = 0) -> pysubs2.Color:
@@ -206,10 +557,27 @@ def _color(hexs: str, alpha: int = 0) -> pysubs2.Color:
     return pysubs2.Color(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
 
 
-def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int, placed: list[dict] | None = None) -> pysubs2.SSAFile:
+def build_subs(
+    chunks: list[list[list]],
+    ctx_cfg: dict,
+    W: int,
+    H: int,
+    placed: list[dict] | None = None,
+    rules: Reading | None = None,
+    runtime: float | None = None,
+    cx: int | None = None,
+) -> pysubs2.SSAFile:
     """ASS for the chunks. ``placed`` (one dict per chunk from ``captions_place.place_cues``) gives each cue its own
-    baseline and style (``halo`` = wide soft dark glow); without it every cue sits at ``captions.position``."""
+    baseline and style (``halo`` = wide soft dark glow); without it every cue sits at ``captions.position``. Cue times
+    follow ``rules`` (default: the ``[captions]`` keys at 30 fps). The clean style fades a cue in only at the start of a
+    chained block and out only at its end: back-to-back cues cut, they never dip. Event edges sit on output frames
+    (``frame_ms``), so the gap libass shows between cues is exactly the frames ``cue_frames`` planned. ``cx`` centres the
+    block elsewhere than the middle (a Short keeps it clear of the right-hand platform buttons)."""
     C, B = ctx_cfg["captions"], ctx_cfg["brand"]
+    rules = rules or reading_rules(C)
+    frs = cue_frames(chunks, rules, runtime)
+    touch = [frs[k + 1][0] - frs[k][1] <= rules.gap_frames for k in range(len(frs) - 1)]
+    ms = lambda f: frame_ms(f, rules.fps)  # noqa: E731
     subs = pysubs2.SSAFile()
     subs.info.update({"PlayResX": str(W), "PlayResY": str(H), "WrapStyle": "2", "ScaledBorderAndShadow": "yes"})
     fs = int(round(H * C["size"]))
@@ -239,33 +607,39 @@ def build_subs(chunks: list[list[list]], ctx_cfg: dict, W: int, H: int, placed: 
         p = placed[ci] if placed else None
         y = int(H * (p["baseline"] if p else C["position"]))
         glow = bool(p) and p.get("style") == "halo"
-        return f"{{\\an2\\pos({W // 2},{y}){blur if glow else ''}}}", "CapHalo" if glow else "Cap"
+        return f"{{\\an2\\pos({W // 2 if cx is None else cx},{y}){blur if glow else ''}}}", "CapHalo" if glow else "Cap"
 
-    accent = (B.get("accent_color") or "#FFFFFF").lstrip("#")
-    acc_ass = f"&H00{accent[4:6]}{accent[2:4]}{accent[0:2]}&"
+    ass_c = lambda h: f"&H00{h[4:6]}{h[2:4]}{h[0:2]}&"  # noqa: E731  (ASS colours are BGR)
+    acc_ass = ass_c((B.get("accent_color") or "#FFFFFF").lstrip("#"))
+    txt_ass = ass_c((B.get("text_color") or "#FFFFFF").lstrip("#"))
     esc = lambda s: s.replace("{", "(").replace("}", ")").replace("\\", "/")
     for ci, c in enumerate(chunks):
         lines = split_lines(c, C["max_chars"], C["lines"])
-        t0, t1 = c[0][0], cue_end(chunks, ci)
+        f0, f1 = frs[ci][0], frs[ci][1]
         pos, sty = at(ci)
         if C["style"] == "clean":
             text = "\\N".join(esc(" ".join(x[2] for x in ln)) for ln in lines)
-            subs.append(pysubs2.SSAEvent(start=int(t0 * 1000), end=int(t1 * 1000), style=sty, text=pos + "{\\fad(80,80)}" + text))
+            fin = 0 if ci > 0 and touch[ci - 1] else 80
+            fout = 0 if ci < len(touch) and touch[ci] else 80
+            fad = f"{{\\fad({fin},{fout})}}" if fin or fout else ""
+            subs.append(pysubs2.SSAEvent(start=ms(f0), end=ms(f1), style=sty, text=pos + fad + text))
             continue
         flat = [w for ln in lines for w in ln]
-        for i, w in enumerate(flat):
-            s0 = t0 if i == 0 else w[0]
-            s1 = flat[i + 1][0] if i + 1 < len(flat) else t1
+        at_f = lambda t: min(max(round(t * rules.fps), f0), f1)  # noqa: E731,B023  (word edges inside the cue's frames)
+        for i, w in enumerate(flat):  # word states inside the cue (a late cue starts after its first words)
+            s0 = f0 if i == 0 else at_f(w[0])
+            s1 = at_f(flat[i + 1][0]) if i + 1 < len(flat) else f1
             if s1 <= s0:
                 continue
             parts, k = [], 0
             for ln in lines:
                 seg = []
                 for x in ln:
-                    seg.append(f"{{\\1c{acc_ass}\\b1}}{esc(x[2])}{{\\1c&H00FFFFFF&\\b0}}" if k == i else esc(x[2]))
+                    # colour only, same weight: a bold active word is wider and reflows the centred line (jitter)
+                    seg.append(f"{{\\1c{acc_ass}}}{esc(x[2])}{{\\1c{txt_ass}}}" if k == i else esc(x[2]))
                     k += 1
                 parts.append(" ".join(seg))
-            subs.append(pysubs2.SSAEvent(start=int(s0 * 1000), end=int(s1 * 1000), style=sty, text=pos + "\\N".join(parts)))
+            subs.append(pysubs2.SSAEvent(start=ms(s0), end=ms(s1), style=sty, text=pos + "\\N".join(parts)))
     return subs
 
 
@@ -286,6 +660,8 @@ PROBE_WIDTH = 320
 
 def _inputs(ctx: Ctx) -> list[Path]:
     paths = [ctx.w("edl.json"), ctx.w("words.json"), ctx.w("ingest.json"), ctx.w("analysis.json"), *overlays_mod.files(ctx)]
+    paths += moves_input(ctx)  # faces move with the camera moves (only when one is placed)
+    paths += broll_input(ctx)  # the A-roll face is off screen under a B-roll span (only when one is placed)
     paths.append(_caption_edits(ctx))  # caption overrides only: other edits reach captions through the EDL
     try:
         main = json.loads(ctx.w("ingest.json").read_text()).get("main")
@@ -309,14 +685,40 @@ def _caption_edits(ctx: Ctx) -> Path:
     return p
 
 
-def faces_in_output(analysis: dict | None, pieces: list, role: str = "main") -> dict:
-    """The face track of one rush in output time: ``{"samples": [{"t", "box"}]}`` for the kept pieces (boxes normalised)."""
+def broll_hidden(spans: list[dict]) -> list[tuple[float, float]]:
+    """Output intervals where a B-roll span hides the A-roll: its opaque part, inside the crossfades (``fade``), since
+    the face still shows through a fade."""
+    out = []
+    for b in spans:
+        fade = float(b.get("fade") or 0.0)
+        a, z = float(b["out0"]) + fade, float(b["out1"]) - fade
+        if z > a:
+            out.append((a, z))
+    return out
+
+
+def faces_in_output(
+    analysis: dict | None, pieces: list, role: str = "main", segs: list | None = None, hidden: list | None = None
+) -> dict:
+    """The face track of one rush in output time: ``{"samples": [{"t", "box"}]}`` for the kept pieces (boxes normalised).
+    ``segs``: the camera moves of the main picture; each box is where the moved frame shows it (``moved_box``).
+    ``hidden``: output intervals ``(out0, out1)`` where the rush is off screen (B-roll spans): no face there (the
+    speaker's card over a span is an overlay, avoided as one)."""
     track = (((analysis or {}).get("rushes") or {}).get(role) or {}).get("faces") or []
     out = []
     for p in pieces:
+        rate = p.frames / max(1e-9, p.out1 - p.out0)
         for s in track:
             if s.get("box") and p.src0 <= s["t"] < p.src1:
-                out.append({"t": round(p.out0 + s["t"] - p.src0, 4), "box": s["box"][:4]})
+                box = s["box"][:4]
+                if segs:
+                    box = moved_box(box, segs, p.f0 + int(round((s["t"] - p.src0) * rate)))
+                    if box is None:
+                        continue
+                t = round(p.out0 + s["t"] - p.src0, 4)
+                if any(a <= t < b for a, b in hidden or []):
+                    continue
+                out.append({"t": t, "box": box})
     return {"samples": sorted(out, key=lambda x: x["t"])}
 
 
@@ -360,33 +762,44 @@ def captions(ctx: Ctx) -> None:
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
     cfg = caption_cfg(ctx, W, H)
     C = cfg["captions"]
-    chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]))
+    ing_ok = ctx.w("ingest.json").exists()
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") if ing_ok else None
+    fps = output_fps(edl, ing)
+    rules = reading_rules(C, fps)
+    pieces = from_dicts(edl["pieces"], fps)
+    runtime = float(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)) or None
+    chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]), rules, [p.out1 for p in pieces[:-1]], runtime)
     ov = ctx.edits().get("captions") or []  # edits.json caption overrides (rushes feedback apply writes them)
     chunks, spans = apply_overrides(chunks, source_indices(words, edl["pieces"]), words, ov)
+    frs = cue_frames(chunks, rules, runtime)
+    times = cue_times(chunks, rules, runtime)
     cue_list = [
         {
-            "t0": c[0][0],
-            "t1": cue_end(chunks, ci),
+            "t0": times[ci][0],
+            "t1": times[ci][1],
             "lines": [" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"])],
         }
         for ci, c in enumerate(chunks)
     ]
-    ing_ok = ctx.w("ingest.json").exists()
-    ing = read_artifact(ctx.w("ingest.json"), "ingest") if ing_ok else None
-    pieces = from_dicts(edl["pieces"], output_fps(edl, ing))
     analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
-    ovs = overlays_mod.load(ctx)
+    ovs = overlays_mod.floating(overlays_mod.load(ctx))  # a B-roll (base layer) is picture, not a box to avoid
     auto = C.get("place", "auto") == "auto"
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
-    placed = place_cues(cue_list, faces_in_output(analysis, pieces), ovs, activity, C, W, H) if auto else None
-    subs = build_subs(chunks, cfg, W, H, placed)
+    hidden = broll_hidden(load_spans(ctx))
+    segs = load_segments(ctx)  # the base picture's camera moves: faces sit where the moved frame shows them
+    placed = (
+        place_cues(cue_list, faces_in_output(analysis, pieces, segs=segs, hidden=hidden), ovs, activity, C, W, H)
+        if auto
+        else None
+    )
+    subs = build_subs(chunks, cfg, W, H, placed, rules, runtime)
     subs.save(str(ctx.w("captions.ass")))
     plain = pysubs2.SSAFile()
     for ci, c in enumerate(chunks):
         plain.append(
             pysubs2.SSAEvent(
-                start=int(c[0][0] * 1000),
-                end=int(cue_end(chunks, ci) * 1000),
+                start=frame_ms(frs[ci][0], fps),
+                end=frame_ms(frs[ci][1], fps),
                 text="\\N".join(" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"])),
             )
         )
@@ -395,10 +808,23 @@ def captions(ctx: Ctx) -> None:
     if C["vtt"]:
         plain.save(str(ctx.o("captions.vtt")), format_="vtt")
     cues = [
-        (c[0][0], cue_end(chunks, ci), "\n".join(" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"])))
+        (times[ci][0], times[ci][1], "\n".join(" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"])))
         for ci, c in enumerate(chunks)
     ]
-    probs = lint_captions(cues, int(C["max_chars"]), float(C["max_cps"]), int(C["lines"]))
+    # reading speed is a timing rule now (fast cues are flagged in the cue records; qa gate caption_timing)
+    # a forced merge (``fit_reading``) may wrap onto extra rows by design: its row count is checked against its own layout
+    n_lines = int(C["lines"])
+    probs = [
+        e
+        for cue, c in zip(cues, chunks)
+        for e in lint_captions(
+            [cue],
+            int(C["max_chars"]),
+            float(C["max_cps"]),
+            max(n_lines, cue[2].count("\n") + 1) if not fits(c, int(C["max_chars"]), n_lines) else n_lines,
+            check_cps=False,
+        )
+    ]
     ends = sum(bare(c[-1][2]) in STOP for c in chunks[:-1])
     write_artifact(
         ctx.w("captions.json"),
@@ -408,7 +834,11 @@ def captions(ctx: Ctx) -> None:
             "lint": probs,
             "ends_on_function_word": ends,
             "max_line": max((len(ln) for _, _, t in cues for ln in t.split("\n")), default=0),
-            "cues": cue_records(chunks, [], int(C["max_chars"]), int(C["lines"]), spans=spans),
+            "cues": cue_records(chunks, [], int(C["max_chars"]), int(C["lines"]), rules, runtime, spans=spans),
+            "reading": asdict(rules),
+            "fast": sum("fast" in f for *_, f in times),
+            "late": sum("late" in f for *_, f in times),
+            "short": sum("short" in f for *_, f in times),
             "placement": {
                 "mode": "auto" if auto else "off",
                 "lifted": sum(1 for p in placed or [] if p["baseline"] != float(C["position"])),
@@ -422,4 +852,5 @@ def captions(ctx: Ctx) -> None:
             },
         },
     )
-    log(f"captions: {len(ow)} words, {len(chunks)} cues, {len(probs)} lint notes")
+    n_fast = sum("fast" in f for *_, f in times)
+    log(f"captions: {len(ow)} words, {len(chunks)} cues, {len(probs)} lint notes, {n_fast} faster than {rules.max_cps:g} chars/s")

@@ -29,7 +29,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `accel` | string | `auto`, `cpu`, `cuda`, `rocm`, `coreml`, `directml`, `openvino`, `mps`, `vulkan`, `vaapi`, `qsv`, `amf`, `metal`, `videotoolbox` | Compute backend: auto picks the fastest working one per stage and falls back to CPU. |
 | `codec` | string | `h264`, `hevc`, `av1` | Delivery video codec for the master. |
 | `quality` | integer | 0..51 | Encoder quality (CRF/CQ/QP scale, lower = better). 18-22 is visually lossless for most footage. |
-| `max_memory_gb` | number | 0.. | Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM). |
+| `max_memory_gb` | number | 0.. | Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower). |
 | `remote` | string | `auto`, `off` | Remote GPU worker (docs/remote-workers.md): auto uses the worker named by RUSHES_REMOTE_URL when one is set; off keeps every engine on this machine, whatever the environment says. The URL and token stay in environment variables, never in a profile. |
 | `remote_families` | array |  | Engine families the remote worker may run, e.g. ["matte"]. Empty = every family with a GPU backend; RUSHES_REMOTE_FAMILIES, when set, restricts further (a family must be in both). |
 | `remote_busy` | string | `wait`, `fallback`, `fail` | What a run does when the remote worker is busy (its owner is using the GPU): wait = retry until it is free, for at most hardware.remote_wait_max seconds per run, then run on this machine with a warning; fallback = run on this machine at once, with a warning, a notice in state.json and qa.json and a time estimate; fail = stop the stage (engine_unavailable). Never part of a stage key. |
@@ -47,14 +47,20 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 |---|---|---|---|
 | `range_max_gb` | number | 0.. | Size cap, in GB, of the per-piece range cache that heavy engines (matte, depth, ...) share in the user cache folder; least-recently-used entries are pruned past it. `rushes cache gc` prunes on demand. |
 
+## [models]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `auto_fetch_core` | boolean |  | Fetch a missing permissive model a stage needs (the core set: `rushes models fetch --core`; the thumbnail cut-out's BiRefNet) on first need, with progress events, instead of degrading with a warning. Off by default: runs never touch the network unless this is on. |
+
 ## [ingest]
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `main` | string |  | Glob (relative to the take folder) for the main video; empty = the largest video file. |
+| `main` | string |  | Glob (relative to the take folder) for the main video; empty = the largest video file (B-roll files of broll.inserts never count). |
 | `cam` | string |  | Glob for a separate camera file (picture-in-picture layouts); empty = none. |
 | `audio` | string |  | Glob for a separate audio recorder file to use as the master audio; empty = the main file's audio. |
-| `audio_track` | integer | 0.. | Audio stream index in the main file to use as the voice (0 = first). |
+| `audio_track` | integer or string | 0.. | Which audio stream of the main file (or of the ingest.audio file) is the voice: auto reads the stream titles and takes the one marked edit, raw, mic or voice (in that order), never one marked mix, desktop, game or music, else the first; a number is the stream index (0 = first); other text picks the first stream whose title contains it. ingest.json records the choice and why. |
 | `sync` | string | `xcorr`, `none` | How extra files are synced to the main file: xcorr (audio cross-correlation) or none. |
 
 ## [analyze]
@@ -163,10 +169,35 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `eq` | array |  | voice chain: static EQ bells as [Hz, Q, gain dB], e.g. [[250, 1.0, -2.0]] for a 2 dB cut at 250 Hz. Flat by default: measure the take's band balance first (the bands in work/audio.json) before adding any. |
 | `deplosive` | boolean |  | voice chain: dip the band under 150 Hz when it bursts 6 dB over its own 95th percentile (p/b pops); vowels, whose fundamental lives in that band too, are not touched. |
 | `expander` | boolean |  | voice chain: downward expander (2:1, at most -8 dB) below 12 dB over the measured room tone; quieter pauses without a gate's chop. |
-| `deesser` | boolean |  | voice chain: split-band de-esser on the take's own sibilance band (found from its most sibilant frames), acting 6 dB under loud speech, 3:1, at most -8 dB. (audio.deess is the simple chain's.) |
+| `deesser` | boolean |  | voice chain: split-band de-esser on the take's own sibilance band (found from its most sibilant frames), acting 6 dB under loud speech or where the band dominates the voice (an s), 3:1, at most -8 dB; the rest of the spectrum passes untouched. (audio.deess is the simple chain's.) |
+| `warmth` | boolean |  | voice chain: warmth, on by default: a broad bell (warmth_shelf_db) on the chest, centred at 1.25 x the voice's own median pitch (120-200 Hz; 150 Hz when no pitch is measurable), a mud cut at 300 Hz only on measured excess, and opt-in saturation and parallel compression (both 0 by default). qa's lowmid and boom gates keep it from turning boxy or boomy. |
+| `warmth_shelf_db` | number | 0..4 | voice chain, with audio.warmth: the chest bell's gain (dB); 1.5-3 is tasteful. |
+| `warmth_mud_cut` | boolean |  | voice chain, with audio.warmth: cut at 300 Hz when the 150-400 Hz share sits more than 1 dB over the source's (at most 4 dB). |
+| `warmth_saturation` | number | 0..1 | voice chain, with audio.warmth: light tube-style saturation (wet share 0-1; 4x oversampled, no aliasing); 0 = off. 0.2-0.4 adds richness. |
+| `warmth_parallel` | number | 0..1 | voice chain, with audio.warmth: parallel (New York) compression, the share of a fast 4:1 copy mixed under the voice (0-1); 0 = off. |
+| `tone_match` | boolean |  | voice chain: when the processed voice comes out brighter than its source (energy above 5 kHz, more than 0.5 dB over), a high shelf takes the excess back (at most 4 dB). Never boosts; the chain has no presence or treble boost unless audio.eq adds one. |
 | `duck_db` | number | 0..40 | voice chain: how far the music bed dips while the voice speaks (dB); between phrases it sits music_duck_db - duck_db under the voice. |
 | `duck_attack` | number | 0.001..2 | voice chain: music ducking attack (s). |
 | `duck_release` | number | 0.01..5 | voice chain: music ducking release (s). |
+
+## [sound]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `library` | string |  | Folder of your own music, ambience and SFX (searched recursively); each audio needs a <name>.licence.json next to it (licence, source, author, title, kind, optional mood, bpm, beat0). Empty = the bundled CC0 starter pack only. |
+| `music` | string |  | The music bed: "auto" = chosen per section (intro / body / outro) by mood and tempo from the library and the starter pack; "none" = no music; or a track id (a licence file's id, else the name without its extension) for the whole video. |
+| `music_mood` | string | `auto`, `calm`, `warm`, `upbeat`, `focus` | The mood the bed is chosen for; auto = an upbeat intro, a calm body and a warm outro. |
+| `music_sections` | boolean |  | Let the intro and outro have their own track (they change only when another track clearly fits better); false = one track for the whole video. |
+| `music_where` | string | `all`, `bookends` | Where the music plays: all = the whole video; bookends = under the intro and the outro only (the body gets none; the bed fades out in the first word gap after the intro and back in for the outro; an edit under 60 s gets no music). |
+| `bookend_max_s` | number | 8..60 | With music_where = bookends: the intro and the outro last at most this long (s). |
+| `music_under_db` | number | 12..40 | How far the music sits under the voice while it speaks (dB; 18-25 is the usual range). |
+| `music_gap_db` | number | 0..30 | How far the music sits under the voice's loudness in the gaps between phrases (dB); the duck is music_under_db - music_gap_db (attack, release and hold: audio.duck_*). At least 10 keeps the gaps under the loudness gate's relative threshold; more than music_under_db is clamped to it, with a notice. |
+| `beat_align` | boolean |  | Start each section's track on the phase that puts one of its beats on the crossfade (beats from the licence file's bpm and beat0, else a built-in beat tracker). |
+| `ambience` | string | `auto`, `roomtone`, `pack`, `none` | A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none. |
+| `ambience_db` | number | -60..-40 | Level of the ambience bed (dBFS RMS per channel). |
+| `sfx` | string | `subtle`, `energetic`, `off` | Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a click on punch-ins; energetic = also on push-ins, a little louder; off. |
+| `sfx_max_per_min` | integer | 0..30 | At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8). |
+| `sfx_mute` | array |  | SFX decision ids to leave out (from the review pack, e.g. "sfx:0123456789"). |
 
 ## [matte]
 
@@ -208,6 +239,28 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `min_gap` | number | 0.. | Seconds at least between two link cards (a mention too soon waits for the next one). |
 | `hold` | number | 0.5..60 | Seconds a card stays, clamped to its template's hold window. |
 
+## [broll]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `enabled` | boolean |  | broll: lay the inserts of broll.inserts over the A-roll where their phrases are spoken (the voice goes on). Nothing happens without inserts. |
+| `inserts` | object |  | Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. "map" = { file = "screen-*", phrases = ["the map"] }. file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen (B-roll only). |
+| `max_per_min` | number | 0..30 | broll: at most this many spans start in any 60 s (0 = no cap). |
+| `min_gap_s` | number | 0.. | broll: seconds at least between the end of one span and the start of the next. |
+| `lead_s` | number | 0..2 | broll: a span starts this long before its phrase. |
+| `merge_gap_s` | number | 0.. | broll: spans of one insert this close (or overlapping) become one. |
+| `join_guard_s` | number | 0..2 | broll: a span never starts within this many seconds of a cut join (it moves to just after it). |
+| `transition_s` | number | 0..2 | broll: crossfade in and out of each span (seconds, inside the span). |
+
+## [moves]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `style` | string | `subtle`, `energetic`, `off` | moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min and max_upscale. |
+| `max_per_min` | number | 0..30 | moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow the cut). 0 = the style's preset (subtle 3, energetic 8). |
+| `max_upscale` | number | 0..2 | moves: the largest effective upscale (scale / source pixels per output pixel) a move may add past the source resolution; qa fails above it. 0 = the style's preset (subtle 1.10, energetic 1.15). A 4K source on a 1080p master has 2x headroom, so its moves stay lossless. |
+| `over_headroom` | string | `cap`, `warn` | moves: cap (scale at most headroom x max_upscale) or warn (keep the planned scale; qa reports the upscale and fails above max_upscale). |
+
 ## [camoverlay]
 
 | Key | Type | Allowed | What it does |
@@ -237,7 +290,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `outline` | number | 0..0.3 | Outline width as a share of the font size. |
 | `srt` | boolean |  | Write captions.srt for platform caption tracks. |
 | `vtt` | boolean |  | Write captions.vtt. |
-| `max_cps` | number | 5.. | Lint: maximum reading speed in characters per second. |
+| `max_cps` | number | 5.. | Maximum reading speed in characters per second (spaces count): short cues extend into the gap or merge with a neighbour to meet it; a cue whose speech is faster still is flagged fast. qa gate caption_timing. |
+| `min_duration` | number | 0.1..5 | Shortest caption cue (s); shorter cues extend into the gap or merge. |
+| `max_duration` | number | 1..30 | Longest caption cue (s); longer cues split. |
+| `min_gap_frames` | integer | 0..30 | Smallest gap between consecutive cues, in output frames. |
+| `pause_split` | number | 0.1..5 | A pause longer than this (s) ends a caption phrase. |
+| `max_late` | number | 0..2 | Longest a cue may start after its first word (s); past it the previous cue gives way (ends early, flagged short). qa gate caption_timing. |
 | `place` | string | `auto`, `off` | auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then candidates); off = every cue at position. |
 | `candidates` | array |  | Alternative baselines (shares of the frame height) tried after position, in order. |
 | `busy` | number | 0..1 | Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only). |
@@ -271,6 +329,9 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `warn_only` | array |  | Gate names that warn instead of failing. |
 | `min_crest` | number | 0.. | Voice chain crest gate: the voice's crest (sample peak and 400 ms window median over speech RMS) must be at least this (dB). Natural speech is 13-16; limiter-flattened speech 8-10. |
 | `max_limiter_share` | number | 0..1 | Voice chain limiter gate: the master limiter may be in gain reduction (> 0.5 dB) at most this share of the time (0.05 = 5 %). |
+| `max_harshness` | number | 0.. | Harshness gate: the finished voice (work/voice_bus.wav) may be at most this many dB brighter than its source voice (speech energy above 5 kHz relative to the whole band). |
+| `max_lowmid` | number | 0.. | Low-mid gate: the finished voice's 150-400 Hz share (relative to the whole band) within this many dB of its source's, either way. |
+| `max_boom` | number | ..0 | Boom gate: the finished voice's share under 150 Hz (dB relative to the whole band) at most this, unless it is no more than 1 dB over its source's. |
 | `max_pause_floor` | number | ..0 | Voice chain pause-floor gate: room tone in the pauses (10th percentile of frames 120 ms from any word) must be at or below this (dBFS, per channel: the stereo mix and the delivered master carry the voice centred, 3 dB under its mono level). |
 | `matte_stability` | number | 0..1 | matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses 0.5 per frame on static-camera frames (0.010 = 1 %). |
 | `matte_min_area` | number | 0..1 | matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face. |
@@ -307,12 +368,18 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
+| `enabled` | boolean |  | Cut vertical Shorts from the master (false: none, and qa drops the mezzanine at once). |
 | `count` | integer | 0..10 | How many vertical clips to cut from the master (0 = none). |
 | `min_s` | number | 3.. | Shortest clip (s). |
 | `max_s` | number | 5.. | Longest clip (s). |
 | `width` | integer | 16.. | Clip width. |
 | `height` | integer | 16.. | Clip height. |
-| `fit` | string | `crop`, `blur`, `pad` | How the landscape source fills the vertical frame. |
+| `fit` | string | `reframe`, `blur`, `crop`, `pad` | How the landscape master fills the vertical frame: reframe = the master's picture (overlays, blur and retouch kept) cropped 9:16 on the face, overlays and captions re-placed for vertical; blur = the source letterboxed on a blurred fill; crop = a centre crop; pad = bars. |
+| `group_s` | number | 0.. | reframe: sentences are grouped until a group lasts this long; the crop holds still per group (s). |
+| `move_s` | number | 0.05.. | reframe: shortest eased move between groups (s); on an edit cut the crop reframes instantly. |
+| `max_speed` | number |  | reframe: fastest crop move, in source frame widths per second (a longer ease when needed, else a cut). |
+| `target_lufs` | number | ..0 | Integrated loudness of each Short (LUFS), renormalised from the master's mix. |
+| `true_peak` | number | ..0 | True-peak ceiling of each Short (dBTP). |
 
 ## [publish]
 

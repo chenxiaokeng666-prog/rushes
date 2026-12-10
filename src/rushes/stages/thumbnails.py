@@ -28,6 +28,7 @@ from ..artifacts import read_artifact, write_artifact
 from ..contract import RushesError
 from ..engines.ports import BoundEngine
 from ..engines.thumbnail_render import ThumbReq, font_file
+from ..models import degraded
 from ..phrases import NEUTRAL_TITLE
 from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..templates import BUILTIN_DIR, FONTS_DIR, load_spec, resolve
@@ -45,11 +46,51 @@ FACE_NEAR_S = 0.6  # a pick uses the face track sample at most this far away
 MATTE_FP = "thumbs_matte.fp"  # the cut-out's matte engine fingerprint, as a key input (see `_matte_fp_file`)
 
 
+def _cutout_local_gap(ctx: Ctx) -> str:
+    """Why this machine cannot cut out a subject itself with the profile's matte engine (BiRefNet without onnxruntime
+    or without its model), or "" when it can (or the engine is not BiRefNet: its own probe decides)."""
+    choice = ctx.p("matte.engine", "auto") or "auto"
+    if choice not in ("auto", "birefnet", "matte/birefnet"):
+        return ""
+    from ..engines.matte_birefnet import unavailable_reason  # noqa: PLC0415
+
+    return unavailable_reason(str(ctx.p("matte.params.model", "auto") or "auto"), "cpu")
+
+
 def _cutout_matte(ctx: Ctx) -> BoundEngine:
     """The matte engine for the cut-out. With ``matte.enabled = false`` the profile never asked for matting, so a
-    remote worker is not consulted (``hardware.remote`` off for this selection): one still per candidate is cheap on
-    the local machine. With matte on, the profile's own remote settings apply, as for the matte stage."""
-    return ctx.engines.select("matte", remote=None if ctx.p("matte.enabled", False) else "off")
+    remote worker is consulted only when it helps: when this machine cannot run the cut-out itself (`_cutout_local_gap`:
+    BiRefNet's runtime or model missing), the profile's remote settings apply; otherwise one still per candidate is
+    cheap here (``hardware.remote`` off for this selection). With matte on, the profile's own remote settings apply,
+    as for the matte stage."""
+    helps = ctx.p("matte.enabled", False) or bool(_cutout_local_gap(ctx))
+    return ctx.engines.select("matte", remote=None if helps else "off")
+
+
+def _cutout_missing(ctx: Ctx, matte: BoundEngine) -> str | None:
+    """The model id the cut-out's local BiRefNet run needs and does not have (a download fixes it), else None."""
+    if matte.manifest.id != "matte/birefnet":
+        return None
+    from ..engines.matte_birefnet import missing_model  # noqa: PLC0415
+
+    local = next((b for b in matte.backends if not b.startswith("remote:")), "cpu")
+    return missing_model(str(matte.params(ctx, local, record=False).get("model") or "auto"), local)
+
+
+def _cutout_engine(ctx: Ctx) -> tuple[BoundEngine | None, str | None]:
+    """``(matte engine, None)`` for the cut-out, or ``(None, reason)``. A configured worker that offers the engine
+    goes first (`_cutout_matte`). When the work stays here and BiRefNet's model is missing, `models.degraded` fetches
+    it (``models.auto_fetch_core``) or warns once with the fix and a ``notice`` event, and the cut-out is skipped."""
+    try:
+        matte = _cutout_matte(ctx)
+    except RushesError as e:
+        return None, f"no matte engine: {e.message}"
+    if matte.backend.startswith("remote:"):
+        return matte, None
+    mid = _cutout_missing(ctx, matte)
+    if mid and not degraded(ctx, [mid], "thumbnails: no subject cut-out (text layouts only)"):
+        return None, f"model {mid} is not downloaded"
+    return matte, None
 
 
 def _cutout_unused(ctx: Ctx) -> str | None:
@@ -207,6 +248,7 @@ def _grab(src: str, t: float, dst: Path) -> Path:
         "hardware.accel",
         "hardware.remote",
         "hardware.remote_families",
+        "models.auto_fetch_core",
     ],
     inputs=_inputs,
     outputs=["out/thumbnails.json"],
@@ -260,10 +302,7 @@ def thumbnails(ctx: Ctx) -> None:
     face_track = [s for s in main.get("faces") or [] if s.get("box")]
     matte, matte_reason = None, None
     if face_track and picks:
-        try:
-            matte = _cutout_matte(ctx)
-        except RushesError as e:
-            matte_reason = f"no matte engine: {e.message}"
+        matte, matte_reason = _cutout_engine(ctx)
     base_reason = main.get("face_reason") or ("no face in the kept footage" if not face_track else None)
     cuts: dict[float, tuple[Path, dict] | None] = {}
     cards = []
@@ -289,6 +328,9 @@ def thumbnails(ctx: Ctx) -> None:
                         except RushesError as e:
                             cuts[t] = None
                             log(f"thumbnails: cut-out at {t:.2f} s failed: {e.message}")
+                            mid = _cutout_missing(ctx, matte)  # the worker fell back here, where the model is missing
+                            if mid:
+                                degraded(ctx, [mid], "thumbnails: no subject cut-out (text layouts only)")
                     got = cuts[t]
                     if got is None or got[1].get("reason"):
                         reason = (got[1].get("reason") if got else None) or "the cut-out failed"

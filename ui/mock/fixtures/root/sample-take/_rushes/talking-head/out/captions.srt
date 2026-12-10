@@ -1,0 +1,76 @@
+1
+00:00:00,260 --> 00:00:01,730
+Welcome to this short sample
+
+2
+00:00:01,730 --> 00:00:02,070
+take.
+
+3
+00:00:02,680 --> 00:00:03,910
+Today I want to show
+
+4
+00:00:03,910 --> 00:00:05,330
+you how a raw recording
+
+5
+00:00:05,330 --> 00:00:07,290
+becomes a finished video.
+
+6
+00:00:07,893 --> 00:00:08,403
+The first thing you need
+
+7
+00:00:08,403 --> 00:00:10,133
+to know is that every
+
+8
+00:00:10,133 --> 00:00:11,653
+cut lands on a word
+
+9
+00:00:12,103 --> 00:00:12,463
+boundary.
+
+10
+00:00:13,067 --> 00:00:14,397
+Long silences are tightened, so
+
+11
+00:00:14,397 --> 00:00:16,347
+the pacing stays natural.
+
+12
+00:00:16,933 --> 00:00:17,873
+Captions come from the same
+
+13
+00:00:17,873 --> 00:00:19,453
+words, and the audio is
+
+14
+00:00:19,473 --> 00:00:21,393
+leveled to a loudness target.
+
+15
+00:00:21,993 --> 00:00:23,083
+Then the master goes through
+
+16
+00:00:23,133 --> 00:00:25,383
+quality gates before anything is
+
+17
+00:00:25,383 --> 00:00:26,113
+published.
+
+18
+00:00:26,713 --> 00:00:27,543
+That is the whole idea.
+
+19
+00:00:28,147 --> 00:00:28,827
+Thanks for watching.
+

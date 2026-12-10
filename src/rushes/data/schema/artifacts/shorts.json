@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.shorts/2",
   "title": "Shorts (out/shorts.json)",
-  "description": "Windows, layout and gates per short.",
+  "description": "Windows, layout, loudness, review ids and (reframe) the crop path per Short.",
   "type": "object",
   "required": [
     "schema",
@@ -28,6 +28,274 @@
           },
           "dur": {
             "type": "number"
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^short:",
+            "description": "Review id: short:<h>, anchored on the take time of the first sentence."
+          },
+          "rev": {
+            "type": "string"
+          },
+          "key": {
+            "type": "array"
+          },
+          "from": {
+            "type": "integer"
+          },
+          "to": {
+            "type": "integer"
+          },
+          "fit": {
+            "enum": [
+              "reframe",
+              "blur",
+              "crop",
+              "pad"
+            ]
+          },
+          "frames": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "audio": {
+            "type": "object",
+            "required": [
+              "target",
+              "gain_db",
+              "lufs",
+              "true_peak"
+            ],
+            "properties": {
+              "target": {
+                "type": "number"
+              },
+              "gain_db": {
+                "type": "number"
+              },
+              "lufs": {
+                "type": "number"
+              },
+              "true_peak": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          },
+          "crop": {
+            "type": "object",
+            "required": [
+              "size",
+              "groups",
+              "moves"
+            ],
+            "properties": {
+              "size": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "y": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "source": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "groups": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "f0",
+                    "f1",
+                    "x",
+                    "reason"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^crop:"
+                    },
+                    "f0": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "f1": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "x": {
+                      "type": "integer"
+                    },
+                    "face": {
+                      "type": "boolean"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "group": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "take_ms": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "out0": {
+                      "type": "number"
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              },
+              "moves": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "kind",
+                    "f0",
+                    "f1",
+                    "x0",
+                    "x1",
+                    "reason"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "ease",
+                        "cut"
+                      ]
+                    },
+                    "f0": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "f1": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "x0": {
+                      "type": "integer"
+                    },
+                    "x1": {
+                      "type": "integer"
+                    },
+                    "reason": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "faces": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          },
+          "overlays": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "px"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "owner": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "px": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "minItems": 4,
+                  "maxItems": 4
+                }
+              },
+              "additionalProperties": true
+            }
+          },
+          "overlays_skipped": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "reason"
+              ],
+              "additionalProperties": true
+            }
+          },
+          "safe": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 4,
+            "maxItems": 4
+          },
+          "captions": {
+            "type": "object",
+            "required": [
+              "baseline",
+              "cx",
+              "top"
+            ],
+            "properties": {
+              "baseline": {
+                "type": "number"
+              },
+              "cx": {
+                "type": "integer"
+              },
+              "top": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          },
+          "mezzanine_writer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mezzanine_fallback": {
+            "type": "string"
+          },
+          "pip": {
+            "type": "string"
           }
         },
         "required": [

@@ -28,8 +28,9 @@ import numpy as np
 
 from ..artifacts import read_artifact, write_artifact
 from ..contract import RushesError
-from ..engines.face import FaceReq, decode, display_size, proxy_size, unavailable_reason
+from ..engines.face import FaceReq, decode, display_size, missing_models, proxy_size, unavailable_reason
 from ..media import fps_of, fps_rational, probe, video_stream
+from ..models import degraded
 from ..pipeline import Ctx, StageFailed, stage
 from ..util import log, run
 
@@ -302,7 +303,15 @@ def analyze_rush(ctx: Ctx, rush: Path, role: str, offset: float, bound, reason: 
 
 @stage(
     "analyze",
-    reads=["analyze", "face", "plugins.allow", "hardware.accel", "hardware.remote", "hardware.remote_families"],
+    reads=[
+        "analyze",
+        "face",
+        "plugins.allow",
+        "hardware.accel",
+        "hardware.remote",
+        "hardware.remote_families",
+        "models.auto_fetch_core",
+    ],
     inputs=_inputs,
     outputs=["work/analysis.json"],
     tool="ffmpeg",
@@ -312,6 +321,10 @@ def analyze(ctx: Ctx) -> None:
     """Face track (face port) and screen activity per rush with picture, on a low-rate proxy."""
     ing = read_artifact(ctx.w("ingest.json"), "ingest")
     bound, reason = _select_face(ctx)
+    if reason and (ctx.p("face.engine", "auto") or "auto") == "auto":
+        need = missing_models()
+        if need and degraded(ctx, need, "analyze: no face engine, face tracks stay empty"):
+            bound, reason = _select_face(ctx)  # models.auto_fetch_core fetched them
     if reason:
         log(f"analyze: no face engine ({reason}); face tracks stay empty")
         ctx.state.setdefault("stages", {}).setdefault("analyze", {})["face_reason"] = reason

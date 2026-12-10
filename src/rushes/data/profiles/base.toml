@@ -24,11 +24,14 @@ allow = []
 [cache]
 range_max_gb = 20
 
+[models]
+auto_fetch_core = false
+
 [ingest]
 main = ""
 cam = ""
 audio = ""
-audio_track = 0
+audio_track = "auto"
 sync = "xcorr"
 
 [analyze]
@@ -132,12 +135,34 @@ eq = []
 deplosive = true
 expander = true
 deesser = true
+tone_match = true
+warmth = true                # chest bell from the voice's pitch + mud cut on excess; saturation/parallel opt-in
+warmth_shelf_db = 2.0
+warmth_mud_cut = true
+warmth_saturation = 0.0
+warmth_parallel = 0.0
 duck_db = 12.0
 duck_attack = 0.05
 duck_release = 0.5
 duck_hold = 1.2
 joins = "crossfade"
 crossfade_ms = 10.0
+
+[sound]                      # off in base; talking-head and screen-tutorial turn it on (docs/stages/soundscape.md)
+library = ""
+music = "none"
+music_mood = "auto"
+music_sections = true
+music_where = "all"
+bookend_max_s = 20.0
+music_under_db = 20.0
+music_gap_db = 12.0
+beat_align = false
+ambience = "none"
+ambience_db = -48.0
+sfx = "off"
+sfx_max_per_min = 0
+sfx_mute = []
 
 [matte]
 enabled = false
@@ -164,6 +189,23 @@ face_sharpen = 0.0
 [depth]
 engine = "depth/flat"
 
+[broll]
+enabled = true
+max_per_min = 2.0
+min_gap_s = 15.0
+lead_s = 0.2
+merge_gap_s = 2.0
+join_guard_s = 0.3
+transition_s = 0.4
+
+[broll.inserts]
+
+[moves]
+style = "subtle"
+max_per_min = 0.0
+max_upscale = 0.0
+over_headroom = "cap"
+
 [graphics]
 enabled = false
 engine = "graphics/hyperframes"
@@ -187,7 +229,12 @@ position = 0.915
 outline = 0.035
 srt = true
 vtt = true
-max_cps = 21.0
+max_cps = 17.0
+min_duration = 0.83
+max_duration = 7.0
+min_gap_frames = 2
+pause_split = 0.5
+max_late = 0.25
 place = "auto"
 candidates = [0.82, 0.7, 0.16]
 busy = 0.06
@@ -216,6 +263,9 @@ warn_only = ["pause_floor"]  # pause_floor: until real-take evidence (VMAF is in
 min_crest = 9.0
 max_limiter_share = 0.05
 max_pause_floor = -55.0
+max_harshness = 1.0
+max_lowmid = 3.0
+max_boom = -6.0
 matte_stability = 0.010
 matte_min_area = 0.02
 overlay_margin = 0.02
@@ -243,12 +293,18 @@ face_range = [0.20, 0.55]
 min_contrast = 4.5
 
 [shorts]
+enabled = true
 count = 1
 min_s = 20.0
 max_s = 60.0
 width = 1080
 height = 1920
-fit = "blur"
+fit = "reframe"         # the master's picture cropped 9:16 on the face; "blur" letterboxes the source
+group_s = 6.0
+move_s = 0.5
+max_speed = 0.6
+target_lufs = -14.0
+true_peak = -1.0
 
 [publish]
 target = "youtube"

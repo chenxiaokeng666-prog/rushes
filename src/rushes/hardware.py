@@ -15,6 +15,7 @@ import os
 import platform
 import re
 import subprocess
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,7 +154,10 @@ def detect(probe_encoders: bool = True) -> dict:
             ct2_cuda = ctranslate2.get_cuda_device_count()
         except Exception:  # noqa: BLE001
             ct2_cuda = 0
+    devices = gpu_devices()
     return {
+        "gpu_devices": devices,
+        "device_hints": device_hints(devices),
         "os": sysname,
         "machine": mach,
         "cpu_count": os.cpu_count(),
@@ -169,16 +173,100 @@ def detect(probe_encoders: bool = True) -> dict:
     }
 
 
+# GPU device nodes the hardware encoders open: VAAPI / QSV through a DRM render node, NVENC through the NVIDIA nodes.
+GPU_DEVICE_GLOBS: tuple[str, ...] = ("/dev/dri/renderD*", "/dev/nvidia*")
+PROBE_TTL_S = 7 * 86400.0  # the encoder probe is redone at least weekly (drivers and groups change under it)
+_wall = time.time  # the probe cache's clock (tests replace it)
+
+
+def _dev_access(path: str) -> bool:
+    return os.access(path, os.R_OK | os.W_OK)
+
+
+def _group_ids() -> list[int]:
+    try:
+        return sorted(set(os.getgroups()) | {os.getegid()})
+    except (OSError, AttributeError):  # not on Unix
+        return []
+
+
+def _is_char_device(path: str) -> bool:
+    """A character device node (a GPU node), not a directory such as /dev/nvidia-caps or a stray file."""
+    import stat  # noqa: PLC0415
+
+    try:
+        return stat.S_ISCHR(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _dev_group(path: str) -> tuple[str, int | None]:
+    """The owning group of a device node: (name, gid); ("", None) when unknown."""
+    try:
+        gid = os.stat(path).st_gid
+    except OSError:
+        return "", None
+    try:
+        import grp  # noqa: PLC0415 - Unix only
+
+        return grp.getgrgid(gid).gr_name, gid
+    except (ImportError, KeyError):
+        return str(gid), gid
+
+
+def gpu_devices() -> list[dict]:
+    """Each GPU device node (`GPU_DEVICE_GLOBS`) with whether this user may read and write it, its group and whether
+    the user is in that group (by the process's group ids: a group added since login counts after the next login)."""
+    import glob  # noqa: PLC0415
+
+    groups = set(_group_ids())
+    out = []
+    for pattern in GPU_DEVICE_GLOBS:
+        for path in sorted(glob.glob(pattern)):
+            if not _is_char_device(path):
+                continue
+            name, gid = _dev_group(path)
+            out.append({"path": path, "access": _dev_access(path), "group": name, "gid": gid, "in_group": gid in groups})
+    return out
+
+
+def device_hints(devices: list[dict]) -> list[str]:
+    """Why a hardware encoder cannot work although its device exists: one line per node this user cannot open."""
+    hints = []
+    for d in devices:
+        if d["access"]:
+            continue
+        what = "NVENC" if "/nvidia" in d["path"] else "VAAPI / QSV"
+        if d["group"] and d["gid"] not in (0, None) and not d["in_group"]:  # never suggest joining root
+            hints.append(
+                f"{what} unavailable: {d['path']} is not accessible (not in group {d['group']}): "
+                f"sudo usermod -aG {d['group']} $USER, then log out and back in"
+            )
+        else:
+            hints.append(f"{what} unavailable: {d['path']} is not accessible; check its permissions (ls -l {d['path']})")
+    return hints
+
+
+def _probe_key(ver: list[str], listed: list[str]) -> str:
+    """What the encoder probe result depends on: the ffmpeg build, the listed encoders, the render node, which GPU
+    device nodes this user can open, and the user's groups."""
+    devs = [[d["path"], d["access"]] for d in gpu_devices()]
+    return json.dumps([ver, listed, render_node(), devs, _group_ids()])
+
+
 def working_encoders(listed: list[str]) -> dict[str, bool]:
-    """Probe each listed hardware encoder with a 0.2 s test encode (listing != working). Cached per ffmpeg build."""
+    """Probe each listed hardware encoder with a 0.2 s test encode (listing != working). Cached per ffmpeg build, GPU
+    device access and group ids (`_probe_key`), for at most `PROBE_TTL_S`."""
     ver = _cmd(["ffmpeg", "-version"]).splitlines()[:1]
-    key = json.dumps([ver, listed, render_node()])
+    key = _probe_key(ver, listed)
     cf = encoder_probe_file()
     try:
         c = json.loads(cf.read_text())
-        if c.get("key") == key:
+        saved = c.get("saved_at")
+        fresh = isinstance(saved, (int, float)) and 0 <= _wall() - saved < PROBE_TTL_S
+        if c.get("key") == key and fresh:
             return c["result"]
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         pass
     res = {}
     for enc in listed:
@@ -207,7 +295,7 @@ def working_encoders(listed: list[str]) -> dict[str, bool]:
             res[enc] = False
     try:
         cf.parent.mkdir(parents=True, exist_ok=True)
-        cf.write_text(json.dumps({"key": key, "result": res}))
+        cf.write_text(json.dumps({"key": key, "saved_at": _wall(), "result": res}))
     except OSError:
         pass
     return res
@@ -327,8 +415,56 @@ def _read_int(path: str) -> int | None:
         return None
 
 
-def total_ram_gb(cgroup_root: str = "/sys/fs/cgroup") -> float:
-    """Physical RAM in GB (Linux: also capped by a cgroup v2 `memory.max` / v1 limit); 8 GB, logged, when unknown."""
+def cgroup_limit_gb(proc_cgroup: str | None = None, root: str | None = None) -> tuple[float, str] | None:
+    """The memory limit of this process's cgroup v2 in GB and the file it comes from, or None (no limit, not Linux,
+    no cgroup v2): the path from ``proc_cgroup`` (``/proc/self/cgroup``, its ``0::<path>`` line), then ``memory.max``
+    and ``memory.high`` at that path under ``root`` (``/sys/fs/cgroup``) and at every parent up to ``root``, the
+    lowest value that is not ``max``. Under cgroup v1, ``memory/<path>/memory.limit_in_bytes`` for the process's own
+    ``N:memory:<path>`` line and its parents counts too."""
+    proc_cgroup = proc_cgroup or PROC_CGROUP
+    base = Path(root or CGROUP_ROOT)
+    rel, rel_v1 = "", ""
+    try:
+        for line in Path(proc_cgroup).read_text().splitlines():
+            if line.startswith("0::"):
+                rel = line[3:].strip()
+            parts_v1 = line.split(":", 2)
+            if len(parts_v1) == 3 and "memory" in parts_v1[1].split(","):
+                rel_v1 = parts_v1[2].strip()
+    except OSError:
+        rel, rel_v1 = "", ""
+    parts = [p for p in rel.split("/") if p and p not in (".", "..")]
+    found: list[tuple[int, str]] = []
+    for depth in range(len(parts), -1, -1):
+        d = base.joinpath(*parts[:depth])
+        for name in ("memory.max", "memory.high"):
+            v = _read_int(str(d / name))
+            if v:
+                found.append((v, str(d / name)))
+    v1_parts = [p for p in rel_v1.split("/") if p and p not in (".", "..")]
+    for depth in range(len(v1_parts), -1, -1):  # cgroup v1: the process's own memory cgroup, then its parents
+        v1 = base.joinpath("memory", *v1_parts[:depth], "memory.limit_in_bytes")
+        v = _read_int(str(v1))
+        if v and v < 1 << 60:  # v1 reports "no limit" as a huge number
+            found.append((v, str(v1)))
+    if not found:
+        return None
+    v, where = min(found)
+    return v / 1024**3, where
+
+
+PROC_CGROUP = "/proc/self/cgroup"
+CGROUP_ROOT = "/sys/fs/cgroup"
+
+
+def total_ram_gb(cgroup_root: str | None = None) -> float:
+    """RAM this process may use in GB: physical RAM, capped by its cgroup's limit (`cgroup_limit_gb`); 8 GB, logged,
+    when unknown."""
+    return memory_source(cgroup_root)[0]
+
+
+def memory_source(cgroup_root: str | None = None) -> tuple[float, str]:
+    """``(GB, where it comes from)``: ``"host RAM"`` or ``"cgroup <file>"`` when the cgroup limit is lower."""
     sysname = platform.system()
     host: float | None = None
     try:
@@ -363,15 +499,15 @@ def total_ram_gb(cgroup_root: str = "/sys/fs/cgroup") -> float:
         log("hardware: could not detect physical RAM; assuming 8 GB (set hardware.max_memory_gb to override)")
         host = 8.0
     if sysname == "Linux":
-        limits = [_read_int(f"{cgroup_root}/memory.max"), _read_int(f"{cgroup_root}/memory/memory.limit_in_bytes")]
-        caps = [v / 1024**3 for v in limits if v and v / 1024**3 < host]
-        if caps:
-            return min(caps)
-    return host
+        lim = cgroup_limit_gb(None, cgroup_root)
+        if lim is not None and lim[0] < host:
+            return lim[0], f"cgroup {lim[1]}"
+    return host, "host RAM"
 
 
 def max_memory_gb(configured: float | None = 0, total_gb: float | None = None) -> float:
-    """`hardware.max_memory_gb`; 0 or unset means 60 % of physical RAM (or of the container's limit)."""
+    """`hardware.max_memory_gb`; 0 or unset means 60 % of the RAM this process may use (`total_ram_gb`: physical RAM,
+    or its cgroup's ``memory.max`` / ``memory.high`` when lower)."""
     if configured and configured > 0:
         return float(configured)
     return 0.6 * (total_gb if total_gb is not None else total_ram_gb())
@@ -550,26 +686,51 @@ SLOW_ON_CPU = {
 PLACEHOLDER_FAMILIES: dict[str, dict] = {}
 
 
-def stage_plan(profile, caps: dict) -> dict[str, dict]:  # noqa: ANN001
-    """Per family: the engine id and backend this machine would use, workers and warnings (DESIGN 8.7)."""
+def stage_plan(profile, caps: dict, remote=None) -> dict[str, dict]:  # noqa: ANN001
+    """Per family: the engine id and backend this machine would use, workers and warnings (DESIGN 8.7).
+
+    ``remote`` (a `rushes.engines.remote.RemoteStatus` from `doctor_probe`): when its state is ``ok``, a family the
+    worker would run shows ``remote:<backend>`` with a ``remote`` block (worker address, GPU name, GPU memory) and an
+    ``estimate`` from the DESIGN 13 budgets instead of the CPU warning; otherwise the local plan."""
     from .contract import RushesError  # noqa: PLC0415
     from .engines import PORTS  # noqa: PLC0415
     from .engines.select import plan_family  # noqa: PLC0415
 
     cap_mem = max_memory_gb(profile.get("hardware.max_memory_gb", 0))
     cpus = int(caps.get("cpu_count") or os.cpu_count() or 1)
+    worker = remote if remote is not None and remote.state == "ok" and remote.client is not None else None
+    order = None
+    if worker is not None:
+        from .engines import remote as rm  # noqa: PLC0415
+
+        accel = profile.get("hardware.accel", "auto") or "auto"
+        opts = {
+            "remote": profile.get("hardware.remote", "auto") or "auto",
+            "families": profile.get("hardware.remote_families") or None,
+        }
+
+        def order(eng, backends):  # noqa: ANN001, ANN202
+            return rm.plan_backends(eng, backends, accel, worker.client, **opts)
+
     plan: dict[str, dict] = {}
     for fam, prt in PORTS.items():
         if not prt.core or not prt.engines():
             continue
         try:
-            eid, backends, man = plan_family(prt, profile, caps)
+            offered = (lambda e, o=order: any(b.startswith("remote:") for b in o(e, ()))) if order else None
+            eid, backends, man = plan_family(prt, profile, caps, offered)
             eng = prt.engines()[eid]
+            if order is not None:
+                backends = order(eng, backends)
+                if backends and backends[0].startswith("remote:"):
+                    eng = rm.RemoteEngine(eng, worker.client)
             section = {k[len(fam) + 7 :]: v for k, v in profile.values.items() if k.startswith(f"{fam}.params.")}
             props = (man.params_schema or {}).get("properties") or {}
             params = {**man.param_defaults(), **{k: v for k, v in section.items() if k in props}}
             resolved, why = getattr(eng, "resolve_params", lambda p, b: (p, ""))(params, backends[0])
             plan[fam] = _entry(eid, backends[0], man.mem_gb, cap_mem, cpus)
+            if backends[0].startswith("remote:"):
+                plan[fam] |= _remote_entry(eid, backends[0], worker)
             if why:
                 plan[fam]["params"] = {k: v for k, v in resolved.items() if params.get(k) != v}
                 plan[fam]["why"] = why
@@ -585,6 +746,35 @@ def stage_plan(profile, caps: dict) -> dict[str, dict]:  # noqa: ANN001
         backend = avail[0] if accel == "auto" else (accel if accel in avail else "cpu")
         plan[fam] = _entry(eid, backend, ph["mem_gb"], cap_mem, cpus)
     return plan
+
+
+# DESIGN 13 budget classes, as doctor names them.
+_CLASS_NAMES = {"cpu": "CPU", "igpu": "integrated GPU", "dgpu": "discrete GPU"}
+
+
+def _remote_entry(engine_id: str, backend: str, worker) -> dict:  # noqa: ANN001
+    """The plan fields of a family the remote worker runs: where, on what GPU, and how fast at its budget."""
+    from .engines.budgets import BUDGETS  # noqa: PLC0415
+
+    b = backend.removeprefix("remote:")
+    mem = worker.device_memory_gb.get(b)
+    out: dict = {
+        "workers": 1,  # the worker runs one job at a time
+        "remote": {
+            "worker": worker.worker,
+            "machine": worker.machine,
+            "device_memory_gb": mem if isinstance(mem, (int, float)) and not isinstance(mem, bool) else None,
+        },
+    }
+    cls = "cpu" if b == "cpu" else ("dgpu" if b in ("cuda", "directml") else "igpu")
+    rtf = (BUDGETS.get(engine_id) or {}).get(cls)
+    if rtf is not None:
+        out["estimate"] = {
+            "rtf": rtf,
+            "class": cls,
+            "text": f"about {rtf:g}x real time (DESIGN 13 budget for a {_CLASS_NAMES[cls]}; not measured here)",
+        }
+    return out
 
 
 def _entry(engine_id: str, backend: str, mem_gb: float, cap_mem: float, cpus: int) -> dict:

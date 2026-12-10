@@ -23,3 +23,8 @@ deess = true                # loudness: the platform's (base: youtube, -14 LUFS 
 count = 3
 min_s = 25.0
 max_s = 60.0
+
+[sound]                     # conversation: no music, no ambience bed, no SFX
+music = "none"
+ambience = "none"
+sfx = "off"
