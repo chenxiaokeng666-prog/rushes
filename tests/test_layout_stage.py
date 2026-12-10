@@ -176,6 +176,20 @@ def test_camoverlay_hands_over_with_a_morph(ctx_factory, tmp_path):
     assert all(ovs[m["id"]]["layer"] == "base" for m in co["morphs"])
 
 
+@ffmpeg_only
+def test_camoverlay_skips_a_morph_wholly_inside_an_intro_gap(ctx_factory, tmp_path):
+    from rushes.stages.camoverlay import _morphs
+    from rushes.timeline import load_pieces
+
+    ctx, edl = _ctx(ctx_factory, tmp_path)
+    placed = load_pieces(ctx, "cam")
+    edge = int(edl["pieces"][-1]["f1"])
+    beat = {"id": "layout:intro-gap", "f0": 0, "f1": edge + 9, "transition_frames": [0, 9]}
+    lay = {"crop": [0, 0, 320, 180], "cam_size": [320, 180]}
+    got = _morphs(ctx, [beat], lay, {}, {}, placed, FPS, (640, 360), ctx.w("camoverlay"))
+    assert got == [] and not list(ctx.w("camoverlay").glob("morph-*"))
+
+
 def test_morph_frame_runs_from_the_card_to_the_full_frame():
     from rushes.picture import camoverlay as C
 

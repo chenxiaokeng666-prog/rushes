@@ -465,6 +465,12 @@ def _morphs(
                             "range": col.src_range,
                         }
                     )
+            # An after-hook intro is a deliberate hole between EDL pieces.  The layout solver's sentence-sized beat
+            # may reach into that hole, but the sting itself is rendered separately and must not ask the camera for
+            # frames which do not exist on the edit timeline.
+            if not sources:
+                log(f"camoverlay: {b['id']} {direction} transition falls inside a non-camera timeline span; skipped")
+                continue
             oid = f"morph-{i:04d}-{direction}"
             dst = out_dir / f"{oid}.mov"
             run = {"size": list(size), "fps": fps, "frames": z - a, "direction": direction, "sources": sources}
