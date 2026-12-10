@@ -42,5 +42,5 @@ know which layout is on screen when.
 - One more stage, a no-op when off (base) or without a camera rush. Talking-head profiles leave it off.
 - `work/layout.json` is a small public interface: moves (punch-ins on the face), captions and bokeh can follow it
   without knowing the solver.
-- The defaults are placeholders until the reference measurement is folded in; they are profile keys, safe to set
-  from the GUI.
+- The base defaults are a measured reference explainer's pattern (11 % share, short beats, none in the hook, one at
+  the close); a creator's profile sets its own share and opening. All are profile keys, safe to set from the GUI.
