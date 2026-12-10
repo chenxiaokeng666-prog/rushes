@@ -301,6 +301,33 @@ def _intro_run(ctx: Ctx, edl: dict, f0: int, f1: int) -> tuple[int, Source] | No
     return a - f0, Source(str(clip), a - span[0], b - a)
 
 
+def _fit_redactions(
+    boxes: list[dict], t0: float, t1: float, f0: int, f1: int, intro: tuple[int, int] | None, fps: float
+) -> tuple[list[dict], float]:
+    """Map output-time redactions onto the legacy fit path's A-roll-only stream.
+
+    That stream has an intersecting after-hook sting removed until the fitted A-roll and sting are joined. Split a
+    box at the removed span and shift its post-sting frames left; source-frame box coordinates stay unchanged.
+    """
+    if intro is None:
+        return boxes, t1
+    n = f1 - f0
+    a, b = max(0, intro[0] - f0), min(n, intro[1] - f0)
+    if b <= a:
+        return boxes, t1
+    gap = b - a
+    mapped = []
+    for box in boxes:
+        q0 = max(0, round((float(box["t0"]) - t0) * fps))
+        q1 = min(n, round((float(box["t1"]) - t0) * fps))
+        for x0, x1, shift in ((q0, min(q1, a), 0), (max(q0, b), q1, gap)):
+            if x1 > x0:
+                hit = dict(box)
+                hit["t0"], hit["t1"] = t0 + (x0 - shift) / fps, t0 + (x1 - shift) / fps
+                mapped.append(hit)
+    return mapped, t0 + (n - gap) / fps
+
+
 def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
     """The v0.1 single pass from the source: ``shorts.fit`` blur (letterbox on a blurred fill), crop or pad."""
     S = ctx.profile.section("shorts")
@@ -341,7 +368,9 @@ def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
     fd = ctx.p("brand_values.font_dir")
     main_off = float(ing.get("offsets", {}).get("main", 0.0))
     sp = frame_pieces([(x["src0"], x["src1"]) for x in sub], fps)  # frame-exact, like the master
-    blur = redact_mod.short_graph(boxes, "bin", "bout", *src_size, T0, T1, fps)
+    intro = _intro_run(ctx, edl, F0, F1)
+    fit_boxes, fit_t1 = _fit_redactions(boxes, T0, T1, F0, F1, intro_frame_range(edl), f)
+    blur = redact_mod.short_graph(fit_boxes, "bin", "bout", *src_size, T0, fit_t1, fps)
     pre = "".join("," + x for x in plan["pre"])
     graph = (  # redaction blurs run on the source frame, before the plan and the fit
         cut_chain("0:v", piece_starts(sp, fps, main_off), fps, "cut", "m")
@@ -350,7 +379,6 @@ def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
     )
     inputs = [["-i", ing["main"]]]
     last = "out"
-    intro = _intro_run(ctx, edl, F0, F1)
     if intro is not None:
         at, src = intro
         before, after = at, sum(x.frames for x in sp) - at

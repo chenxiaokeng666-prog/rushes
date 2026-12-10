@@ -85,7 +85,7 @@ Alternatives:
 
 Intro and outro clips are conformed to the master size, frame rate and colour as lossless parts and go through the same single delivery encode.
 
-Set `intro.place = "after_hook"` to open on speech. The audio stage makes the EDL's sting span part of the finished mix timeline, so music starts once under the hook and ambience, captions and later cues keep their final output times. Render replaces that span—not the whole mix—with the conformed intro's audio and picture.
+Set `intro.place = "after_hook"` to open on speech. The audio stage makes the EDL's sting span part of the mix timeline and replaces that span—not the whole mix—with the conformed intro audio before finishing, so music starts once under the hook and ambience, captions and later cues keep their final output times. Render inserts the conformed intro picture into the same span and muxes the already-finished mix.
 
 ## Inputs and outputs
 

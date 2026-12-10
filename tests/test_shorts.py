@@ -598,6 +598,33 @@ def test_short_crossing_after_hook_sting_has_its_picture_audio_and_caption_gap(t
     assert post and min(ev.start for ev in post) >= round(b * 1000)
 
 
+@ffmpeg_only
+@pytest.mark.parametrize("fit", ["blur", "crop", "pad"])
+def test_fit_short_remaps_post_sting_redaction_to_collapsed_aroll(tmp_path, monkeypatch, fit):
+    from rushes.artifacts import write_artifact
+    from rushes.stages import shorts as shorts_mod
+
+    ctx = _take_ctx(tmp_path, fit=fit)
+    _add_after_hook_sting(ctx, tmp_path)
+    write_artifact(
+        ctx.w("redact.json"),
+        "redact",
+        {"boxes": [{"rush": "main", "t0": 7.5, "t1": 8.5, "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}]},
+    )
+    captured = {}
+
+    def fake_encode(_ctx, graph, _inputs, _aud, _fps, _frames, _dst, _colour):
+        captured["graph"] = graph
+        return "fake"
+
+    monkeypatch.setattr(shorts_mod, "encode", fake_encode)
+    monkeypatch.setattr(shorts_mod, "_check", lambda *_args: None)
+    shorts_mod.render_fit(ctx, 1, 0.0, 12.0, ctx.w("mix.wav"))
+
+    assert "between(n,180,209)" in captured["graph"]
+    assert "between(n,225,254)" not in captured["graph"]
+
+
 # ---- review: every Short and crop hold has a stable id, listed in the review pack ---------------------------------------
 
 

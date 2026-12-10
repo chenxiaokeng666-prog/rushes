@@ -58,7 +58,7 @@ Alternatives:
 | `plan.chapter_min_gap` | `10.0` | Chapters closer than this are dropped. |
 | `plan.min_chapters` | `3` | Fewer chapters than this are dropped entirely, with a warning. |
 | `render.export_timeline` | `true` | Also write an editable timeline next to the master. |
-| `intro.place` | `"start"` | `start` keeps the existing head placement; `after_hook` inserts the intro after a complete 4-20 s hook. |
+| `intro.place` | `"after_hook"` | `after_hook` inserts the intro after a complete 4-20 s hook; `start` explicitly keeps the head placement. |
 
 ## Inputs and outputs
 
