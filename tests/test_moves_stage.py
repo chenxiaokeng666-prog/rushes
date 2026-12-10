@@ -142,3 +142,32 @@ def test_review_pack_lists_moves_with_the_stage_ids(tmp_path):
     assert [e["id"] for e in p["moves"]] == [m["id"] for m in doc["moves"]]
     assert p["counts"]["moves"] == len(doc["moves"]) and all(e["reason"] for e in p["moves"])
     assert "## Camera moves" in markdown(p)
+
+
+@pytest.mark.parametrize(
+    ("src", "size"),
+    [((1280, 720), (1920, 1080)), ((1920, 1080), (1080, 1920)), ((3840, 2160), (1920, 1080))],
+)
+def test_draft_plans_the_same_moves_as_the_master(tmp_path, src, size):
+    """The draft renders at 480p, but the moves are planned against the master's size, so it previews them as is."""
+    from rushes.draft import draft_profile
+
+    over = [f"render.width={size[0]}", f"render.height={size[1]}"]
+    ctx = _run_folder(tmp_path, over, src=src)
+    _events(ctx)
+    master = read_artifact(ctx.w("moves.json"), "moves")
+    ctx.profile = draft_profile(ctx.profile)
+    assert int(ctx.p("render.height")) == 480 or size[1] <= 480
+    _events(ctx)
+    draft = read_artifact(ctx.w("moves.json"), "moves")
+    assert draft["headroom"] == master["headroom"]
+    assert draft["moves"] == master["moves"] and draft["cuts"] == master["cuts"]
+
+
+@pytest.mark.parametrize("rotation", [90, -90, 270])
+def test_rotated_phone_footage_uses_the_decoded_size(tmp_path, rotation):
+    ctx = _run_folder(tmp_path, ["render.width=1080", "render.height=1920"], src=(1920, 1080))
+    ing = read_artifact(ctx.w("ingest.json"), "ingest") | {"rotation": rotation}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    _events(ctx)
+    assert read_artifact(ctx.w("moves.json"), "moves")["headroom"] == 1.0  # 1080x1920 decoded into 1080x1920

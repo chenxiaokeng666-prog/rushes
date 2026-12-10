@@ -76,8 +76,11 @@ def draft_profile(prof: Profile, height: int = DEFAULT_HEIGHT) -> Profile:
     for k in HEAVY_STAGES:
         values[f"{k}.enabled"] = False
         source[f"{k}.enabled"] = "draft tier"
+    full = [int(prof.get("render.width")), int(prof.get("render.height"))]
     values["render.width"], values["render.height"] = w, h
     source["render.width"] = source["render.height"] = "draft tier"
+    # the moves stage plans against the master's frame (headroom), so the draft shows the master's moves
+    values["moves.headroom_size"], source["moves.headroom_size"] = full, "draft tier"
     return Profile(prof.name, prof.path, values, source, list(prof.chain), dict(prof.platforms))
 
 

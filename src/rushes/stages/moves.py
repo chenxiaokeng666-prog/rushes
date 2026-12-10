@@ -19,6 +19,7 @@ from ..pipeline import Ctx, stage
 from ..timeline import output_fps
 from ..util import log
 
+HEADROOM_SIZE = "moves.headroom_size"  # set by the draft tier only: the master's frame, so the draft plans its moves
 LEGIBLE_PX = 18.0  # on-screen text lines shorter than this (output pixels) keep Ken Burns inside the headroom
 INPUTS = ["ingest", "edl", "analysis", "words", "sentences", "flags", "picture", "scan"]
 
@@ -44,6 +45,34 @@ def _line_px(scan: dict | None, src_h: int, head: float) -> float | None:
     return hs[len(hs) // 2] * src_h / max(1e-9, head)
 
 
+def master_size(ctx: Ctx) -> tuple[int, int]:
+    """The frame the moves are planned for: the master's, also in the draft tier (which renders smaller and sets
+    ``moves.headroom_size``), so a draft shows exactly the moves the master will have."""
+    hs = ctx.p(HEADROOM_SIZE)
+    if hs:
+        return int(hs[0]), int(hs[1])
+    return int(ctx.p("render.width")), int(ctx.p("render.height"))
+
+
+def decoded_size(ing: dict) -> tuple[int, int]:
+    """The main rush as the render decodes it, after its rotation (phone footage): ffmpeg's own display size when the
+    file is there (it also reads a display matrix), else ingest's size swapped for a quarter turn."""
+    from pathlib import Path  # noqa: PLC0415
+
+    main = Path(str(ing.get("main") or ""))
+    if ing.get("main") and main.is_file():
+        try:
+            from ..redact import frame_size  # noqa: PLC0415
+
+            w, h = frame_size(main)
+            if w and h:
+                return int(w), int(h)
+        except Exception as e:  # noqa: BLE001 - the stored size and rotation below are the fallback
+            log(f"moves: no display size for {main.name} ({type(e).__name__}); using ingest's size and rotation")
+    w, h = int(ing.get("width") or 0), int(ing.get("height") or 0)
+    return (h, w) if int(ing.get("rotation") or 0) % 180 == 90 else (w, h)
+
+
 def moves_gates(doc: dict) -> tuple[dict, dict]:
     """qa's picture-layer gates on work/moves.json (nothing to check when the style is off)."""
     if doc.get("style") == "off":
@@ -66,9 +95,9 @@ def moves(ctx: Ctx) -> None:
     style = str(ctx.p("moves.style", "subtle"))
     ing, edl = _read(ctx, "ingest"), _read(ctx, "edl")
     fps = output_fps(edl, ing)
-    W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
+    W, H = master_size(ctx)
     pic = _read(ctx, "picture") or {}
-    src = (int(ing.get("width") or 0), int(ing.get("height") or 0))
+    src = decoded_size(ing)
     head = M.headroom(src, (W, H), str(pic.get("fit", "pad")))
     cfg = {
         "style": style,
