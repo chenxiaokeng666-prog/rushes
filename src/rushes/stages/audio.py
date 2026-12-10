@@ -196,11 +196,19 @@ def _insert_timeline_gaps(path: Path, pieces: list[dict]) -> None:
     sf.write(str(path), x, sr, subtype="FLOAT")
 
 
-def _insert_intro_audio(path: Path, clip: Path, edl: dict, fps: float) -> None:
-    """Replace an after-hook EDL gap with the sting's audio, cut or padded to its one planned frame count."""
+def _insert_intro_audio(
+    path: Path,
+    clip: Path,
+    edl: dict,
+    fps: float,
+    transition_s: float = 0.3,
+    presenter: Path | None = None,
+) -> None:
+    """Fill the exact after-hook slot and let the presenter's natural post-word tail finish under the sting."""
     span = intro_frame_range(edl)
     if span is None:
         return
+    intro = edl.get("intro") or {}
     from ..media import audio_streams, probe  # noqa: PLC0415
     from ..render.compose import join_audio  # noqa: PLC0415
 
@@ -209,6 +217,25 @@ def _insert_intro_audio(path: Path, clip: Path, edl: dict, fps: float) -> None:
     channels = int((audio_streams(probe(path)) or [{}])[0].get("channels") or 1)
     tmp = path.with_name(path.stem + "_intro.wav")
     join_audio([(path, a, 0), (clip, n, 0), (path, total - b, b)], fps, tmp, channels)
+    if presenter is not None and presenter.exists() and transition_s > 0 and intro.get("at_take") is not None:
+        import soundfile as sf  # noqa: PLC0415
+
+        y, sr = sf.read(str(tmp), dtype="float32", always_2d=True)
+        voice, vsr = sf.read(str(presenter), dtype="float32", always_2d=True)
+        if vsr != sr:
+            from scipy import signal  # noqa: PLC0415
+
+            voice = signal.resample_poly(voice, sr, vsr, axis=0).astype(np.float32)
+        start = round(float(intro["at_take"]) * sr)
+        slot = round(a * sr / fps)
+        count = min(round(float(transition_s) * sr), round(n * sr / fps) // 2, max(0, len(voice) - start), len(y) - slot)
+        if count > 0:
+            tail = voice[start : start + count]
+            if tail.shape[1] != y.shape[1]:
+                tail = np.repeat(tail.mean(1, keepdims=True), y.shape[1], axis=1)
+            theta = (np.arange(count, dtype=np.float32) + 0.5) / count * np.pi / 2
+            y[slot : slot + count] = y[slot : slot + count] * np.sin(theta[:, None]) + tail * np.cos(theta[:, None])
+            sf.write(str(tmp), np.clip(y, -1.0, 1.0), sr, subtype="FLOAT")
     tmp.replace(path)
 
 
@@ -402,7 +429,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
             "sound.ambience_db",
             "plugins.allow",
         ),
-        *("intro.place", "render.intro"),
+        *("intro.place", "render.intro", "render.bumper_transition_s"),
     ],
     inputs=_inputs,
     outputs=["work/mix.wav", "work/audio.json", "work/voice_bus.wav", "work/fx_bus.wav"],
@@ -437,7 +464,14 @@ def audio(ctx: Ctx) -> None:
     )
     intro_file = str(ctx.p("render.intro") or "")
     if (edl.get("intro") or {}).get("place") == "after_hook" and intro_file:
-        _insert_intro_audio(edit, Path(intro_file).expanduser(), edl, output_fps(edl))
+        _insert_intro_audio(
+            edit,
+            Path(intro_file).expanduser(),
+            edl,
+            output_fps(edl),
+            float(ctx.p("render.bumper_transition_s", 0.3)),
+            ctx.w("voice.wav"),
+        )
     words = _words_out(ctx, edl["pieces"], set(edl.get("trimmed_words") or []))
     if A.get("chain", "simple") == "voice":
         return _voice(ctx, A, edit, words, edl)

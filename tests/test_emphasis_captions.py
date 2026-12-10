@@ -41,6 +41,19 @@ def test_quantity_candidates_include_bare_numbers_and_percent_or_times_suffixes(
     assert all(len(c["words"]) >= 2 for c in quantities)
 
 
+def test_always_on_phrase_variants_normalise_before_selection_and_junk_numbers_are_dropped():
+    from rushes.stages.captions import emphasis_candidates
+
+    for phrase in ("24 -7,", "24-7", "24 7", "twenty four seven"):
+        dropped = []
+        got = emphasis_candidates(words(phrase), dropped=dropped)
+        assert any(c["text"] == "24/7" and c["rule"] == "quantity" for c in got), (phrase, got, dropped)
+    dropped = []
+    assert emphasis_candidates(words("24,"), dropped=dropped) == []
+    assert dropped == [{"text": "24", "reason": "bare number is not a usable quantity"}]
+    assert any(c["text"] == "20 AGENTS" for c in emphasis_candidates(words("20 agents")))
+
+
 def test_salience_reasons_make_key_term_candidates():
     from rushes.stages.captions import emphasis_candidates
 
@@ -167,7 +180,7 @@ def _cfg(**captions):
     }
 
 
-def test_emphasis_render_is_uppercase_boxless_and_accents_exactly_one_keyword():
+def test_emphasis_render_is_uppercase_opaque_backed_and_accents_exactly_one_keyword():
     from rushes.stages.captions import build_emphasis_subs, emphasis_candidates
 
     ws = words("We reached 42 percent today.")
@@ -176,11 +189,12 @@ def test_emphasis_render_is_uppercase_boxless_and_accents_exactly_one_keyword():
     [event] = list(subs)
     style = subs.styles["Emphasis"]
 
-    assert style.bold and style.borderstyle == 1 and style.shadow > 0
+    assert style.bold and style.borderstyle == 3 and style.outline >= 4 and style.outlinecolor.a == 0
     assert "42 PERCENT" not in event.text  # one word is wrapped in an ASS colour override
     assert event.text.count("\\1c&H0034AB12&") == 1
     assert "42" in event.text and "PERCENT" in event.text
     assert event.start == round(card["t0"] * 1000)
+    assert "\\fad(100,100)" in event.text
 
 
 def test_emphasis_render_uses_contrasting_fallback_accent_without_a_brand_colour():

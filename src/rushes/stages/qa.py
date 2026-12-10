@@ -56,7 +56,7 @@ from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
 from ..screen import frame_gates, ocr_boxes
-from ..timeline import from_dicts, output_fps
+from ..timeline import from_dicts, master_offset_s, output_fps
 from ..util import log, out, run, stderr_of
 
 Gates = dict[str, bool]
@@ -300,6 +300,77 @@ def sound_gates(r: QARun) -> None:
 # ------------------------------------------------------------------------------------------------ picture detectors
 
 
+def flat_frame_indices(frames: np.ndarray, max_std: float = 1.5, max_range: float = 5.0) -> list[int]:
+    """Indices of blank/near-uniform RGB or gray frames at a small QA proxy size."""
+    if frames.size == 0:
+        return []
+    flat = frames.reshape(len(frames), -1).astype(np.float32)
+    spread = np.percentile(flat, 99, axis=1) - np.percentile(flat, 1, axis=1)
+    return np.flatnonzero((flat.std(axis=1) <= max_std) & (spread <= max_range)).astype(int).tolist()
+
+
+def soft_edge_metric(frames: np.ndarray, boundary: int, radius: int) -> dict:
+    """Difference spike at one insert boundary; a dissolve spreads change across its neighbourhood."""
+    lo, hi = max(0, boundary - radius), min(len(frames), boundary + radius)
+    sample = frames[lo:hi].astype(np.float32)
+    diffs = np.mean(np.abs(np.diff(sample, axis=0)), axis=tuple(range(1, sample.ndim))) if len(sample) > 1 else np.array([])
+    k = boundary - lo - 1
+    at = float(diffs[k]) if 0 <= k < len(diffs) else math.inf
+    nearby = np.delete(diffs, k) if 0 <= k < len(diffs) else diffs
+    baseline = float(np.median(nearby)) if nearby.size else 0.0
+    spread = int(np.count_nonzero(diffs >= max(6.0, at * 0.45))) if math.isfinite(at) else 0
+    hard = not math.isfinite(at) or (at > max(12.0, baseline * 2.5 + 2.0) and spread < 2)
+    return {"frame": boundary, "difference": round(at, 3), "nearby_median": round(baseline, 3), "hard": hard}
+
+
+def _qa_gray_frames(path: Path, width: int = 96) -> np.ndarray:
+    """Decode one small gray frame per master frame for blank and insert-edge gates."""
+    v = video_stream(probe(path)) or {}
+    sw, sh = int(v.get("width") or 0), int(v.get("height") or 0)
+    if not sw or not sh:
+        return np.empty((0, 0, 0), np.uint8)
+    height = max(2, round(sh * width / sw / 2) * 2)
+    raw = run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            path,
+            "-map",
+            "0:v:0",
+            "-an",
+            "-vf",
+            f"scale={width}:{height}:flags=area,format=gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+        capture_output=True,
+    ).stdout
+    n = len(raw) // (width * height)
+    return np.frombuffer(raw[: n * width * height], np.uint8).reshape(n, height, width)
+
+
+def insert_picture_gates(r: QARun, frames: np.ndarray) -> None:
+    edges = list(r.master_json.get("insert_edges") or [])
+    blank = flat_frame_indices(frames)
+    boundaries = [int(e["frame"]) for e in edges]
+    near = [i for i in blank if any(abs(i - b) <= round(0.5 * r.fps) for b in boundaries)]
+    r.gates["no_blank_frames"] = not blank
+    r.info["blank_frames"] = {
+        "count": len(blank),
+        "first": [{"frame": i, "time": round(i / r.fps, 3)} for i in blank[:20]],
+        "near_insert": near[:20],
+    }
+    if not edges:
+        return
+    requested_hard = float(r.master_json.get("bumper_transition_s") or 0.0) <= 0
+    measured = [soft_edge_metric(frames, int(e["frame"]), max(3, int(e.get("transition_frames") or 2))) for e in edges]
+    r.gates["soft_insert_edges"] = requested_hard or all(not m["hard"] and not e.get("hard") for m, e in zip(measured, edges))
+    r.info["insert_edges"] = {"requested_hard": requested_hard, "measured": measured}
+
+
 def picture_detector_gates(r: QARun) -> None:
     Q = r.Q
     vf = f"scale=320:-2,blackdetect=d={max(0.1, float(Q['max_black'])):.2f}:pix_th=0.06"
@@ -313,6 +384,7 @@ def picture_detector_gates(r: QARun) -> None:
         fr = [float(x) for x in re.findall(r"freeze_start: ([\d.]+)", e)]
         r.info["freeze_starts"] = fr
         r.gates["no_freeze"] = not fr
+    insert_picture_gates(r, _qa_gray_frames(r.master))
 
 
 def _screen_sample(path: Path, t: float, width: int = 960):  # noqa: ANN202
@@ -352,6 +424,123 @@ def _screen_sample(path: Path, t: float, width: int = 960):  # noqa: ANN202
         return Image.frombytes("RGB", (w, h), raw) if len(raw) == w * h * 3 else None
     except Exception:  # noqa: BLE001 - record unmeasured evidence rather than crashing on one sample
         return None
+
+
+def _normal_ocr_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text).casefold())
+
+
+def caption_contrast_ratio(rgb: np.ndarray) -> float:
+    """Robust WCAG-like light/dark ratio inside a tight caption box (glyphs against its opaque plate)."""
+    if rgb.size == 0:
+        return 0.0
+    x = rgb.astype(np.float32) / 255.0
+    x = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+    lum = x[..., 0] * 0.2126 + x[..., 1] * 0.7152 + x[..., 2] * 0.0722
+    dark, light = np.percentile(lum, (10, 99))
+    return float((light + 0.05) / (dark + 0.05))
+
+
+def caption_plate_crop(image):  # noqa: ANN001, ANN202
+    """Tight crop of the opaque dark plate, excluding busy-screen text inside the conservative placement box."""
+    from scipy import ndimage as ndi  # noqa: PLC0415
+
+    rgb = np.asarray(image.convert("RGB"))
+    if rgb.size == 0:
+        return image
+    mask = rgb.astype(np.float32).mean(axis=2) < 70
+    labels, count = ndi.label(mask)
+    if count <= 0:
+        return image
+    ids, sizes = np.unique(labels[labels > 0], return_counts=True)
+    chosen = int(ids[int(np.argmax(sizes))])
+    yy, xx = np.where(labels == chosen)
+    if len(xx) < max(4, round(rgb.shape[0] * rgb.shape[1] * 0.05)):
+        return image
+    return image.crop((int(xx.min()), int(yy.min()), int(xx.max()) + 1, int(yy.max()) + 1))
+
+
+@functools.lru_cache(maxsize=1)
+def _rapidocr_engine():  # noqa: ANN202
+    try:
+        from rapidocr import RapidOCR  # noqa: PLC0415
+
+        return RapidOCR()
+    except (ImportError, RuntimeError):
+        return None
+
+
+def caption_ocr_text(image) -> tuple[str, str | None]:  # noqa: ANN001
+    """OCR text and engine, or ``("", None)`` when neither optional OCR backend is available."""
+    engine = _rapidocr_engine()
+    if engine is not None:
+        try:
+            result = engine(np.asarray(image.convert("RGB")))
+            if hasattr(result, "txts"):
+                texts = result.txts or []
+                if texts:
+                    return " ".join(str(x) for x in texts), "rapidocr"
+            else:
+                rows = result[0] if isinstance(result, tuple) else result
+                texts = [str(row[1]) for row in rows or [] if len(row) > 1]
+                if texts:
+                    return " ".join(texts), "rapidocr"
+        except Exception:  # noqa: BLE001 - fall through to the other optional backend
+            pass
+    boxes, backend = ocr_boxes(image)
+    if backend == "tesseract":
+        return " ".join(str(b.get("text") or "") for b in boxes), backend
+    return "", None
+
+
+def captions_render_gate(r: QARun, captions: dict) -> None:
+    """Sample every emphasis card's opaque hold: measured contrast always; intended OCR when an extra is available."""
+    if captions.get("mode") != "emphasis" or not captions.get("cues"):
+        return
+    cues = captions.get("cues") or []
+    placed = (captions.get("placement") or {}).get("cues") or []
+    offset = master_offset_s(r.edl, r.master_json)
+    minimum = float(r.Q.get("caption_min_contrast", 4.5))
+    checks = []
+    for k, cue in enumerate(cues):
+        if k >= len(placed) or not placed[k].get("box"):
+            checks.append({"text": cue.get("text"), "pass": False, "problem": "no rendered card region"})
+            continue
+        t0, t1 = float(cue["t0"]), float(cue["t1"])
+        frame = _screen_sample(r.master, offset + (t0 + t1) / 2)
+        if frame is None:
+            checks.append({"text": cue.get("text"), "pass": False, "problem": "hold frame did not decode"})
+            continue
+        x, y, w, h = (float(v) for v in placed[k]["box"])
+        crop = frame.crop(
+            (
+                max(0, round(x * frame.width)),
+                max(0, round(y * frame.height)),
+                min(frame.width, round((x + w) * frame.width)),
+                min(frame.height, round((y + h) * frame.height)),
+            )
+        )
+        ocr_crop = caption_plate_crop(crop)
+        ratio = caption_contrast_ratio(np.asarray(ocr_crop.convert("RGB")))
+        if 0 < ocr_crop.height < 96:
+            from PIL import Image  # noqa: PLC0415
+
+            ocr_crop = ocr_crop.resize((max(1, round(ocr_crop.width * 96 / ocr_crop.height)), 96), Image.Resampling.LANCZOS)
+        got, engine = caption_ocr_text(ocr_crop)
+        intended = _normal_ocr_text(str(cue.get("text") or ""))
+        matched = engine is None or (bool(intended) and intended == _normal_ocr_text(got))
+        checks.append(
+            {
+                "text": cue.get("text"),
+                "time": round(offset + (t0 + t1) / 2, 3),
+                "contrast": round(ratio, 2),
+                "minimum": minimum,
+                "ocr": {"engine": engine or "skipped (OCR extra not installed)", "text": got, "match": matched},
+                "pass": ratio >= minimum and matched,
+            }
+        )
+    r.gates["captions_render"] = bool(checks) and all(c["pass"] for c in checks)
+    r.info["captions_render"] = checks
 
 
 def screen_master_gates(r: QARun) -> None:
@@ -471,6 +660,7 @@ def edit_gates(r: QARun) -> None:
     r.info["caption_lint"] = cj.get("lint", [])[:20]
     r.info["caption_placement_warnings"] = (cj.get("placement") or {}).get("warnings", [])[:20]
     r.gates["captions"] = len(cj.get("lint", [])) <= max(2, cj.get("chunks", 0) // 20)
+    captions_render_gate(r, cj)
     ok, tinfo = caption_timing_gate(ctx, r.fps, float(r.edl.get("runtime") or 0.0) or None)
     r.info.update(tinfo)
     r.gates["caption_timing"] = ok

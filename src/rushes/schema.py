@@ -1191,6 +1191,11 @@ SPEC: dict[str, dict[str, tuple]] = {
         "audio_bitrate": (S, "AAC bitrate of the master (stereo; YouTube recommends 384k).", {}),
         "intro": (S, "Path to an intro clip joined before the edit (empty = none).", {}),
         "outro": (S, "Path to an outro clip joined after the edit (empty = none).", {}),
+        "bumper_transition_s": (
+            F,
+            "Picture dissolve and presenter-tail overlap at intro/outro sting edges (s); 0 explicitly asks for hard cuts.",
+            {"minimum": 0, "maximum": 1},
+        ),
         "export_timeline": (
             B,
             "Also write an editable timeline (OpenTimelineIO .otio when installed, else an EDL) next to the master.",
@@ -1225,6 +1230,11 @@ SPEC: dict[str, dict[str, tuple]] = {
             F,
             "edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word.",
             {"minimum": 0},
+        ),
+        "caption_min_contrast": (
+            F,
+            "captions_render gate: minimum measured contrast of an emphasis card's glyphs against its backing plate.",
+            {"minimum": 1, "maximum": 21},
         ),
         "contact_sheet": (B, "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance.", {}),
         "warn_only": (L, "Gate names that warn instead of failing.", {"items": {"type": S}}),
