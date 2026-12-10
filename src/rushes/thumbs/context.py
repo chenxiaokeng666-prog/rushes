@@ -23,9 +23,13 @@ MIN_CONTENT_SHARE = 0.55
 SCAN_W = 640
 GRID = (17, 11)
 CHROME_WORD = re.compile(
-    r"(?:https?://|www\.|localhost|new\s+tab|address|bookmarks?|extensions?|file|edit|view|history|window|help)", re.I
+    r"(?:https?://|www\.|localhost|new\s+tab|address|bookmarks?|extensions?|file|edit|view|history|window|help|downloads?)",
+    re.I,
 )
 CLOCK = re.compile(r"^(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[ap]m)?$", re.I)
+SYSTEM_READOUT = re.compile(
+    r"(?:\b(?:cpu|gpu|ram|memory|mem|disk|swap|uptime|load)\b|\b\d+(?:\.\d+)?\s*(?:gb|mb|mhz|ghz)\b)", re.I
+)
 
 
 @functools.cache
@@ -167,6 +171,8 @@ def chrome_present(img: Image.Image, boxes: list[dict] | None = None) -> tuple[b
             reasons.append(f"browser text: {text}")
         if y + h / 2 > img.height * 0.86 and CLOCK.match(text):
             reasons.append(f"OS clock: {text}")
+        if SYSTEM_READOUT.search(text):
+            reasons.append(f"system readout: {text}")
     gray, _ = _proxy(img)
     edge = _edge_map(gray)
     for name, band in (
@@ -176,6 +182,32 @@ def chrome_present(img: Image.Image, boxes: list[dict] | None = None) -> tuple[b
         if band.size and float((band > 55).mean()) > 0.28 and float(np.std(band.mean(1))) > 10:
             reasons.append(name)
     return bool(reasons), reasons
+
+
+def grade_screen(img: Image.Image) -> tuple[Image.Image, dict[str, Any]]:
+    """A restrained deterministic lift/stretch that makes a cropped UI read at feed size without changing its content."""
+    a = np.asarray(img.convert("RGB"), np.float32)
+    before = a @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    lo, hi = (float(v) for v in np.percentile(before, (10, 90)))
+    contrast = float(np.clip(78.0 / max(hi - lo, 1.0), 1.0, 1.28))
+    mid = float(np.median(before))
+    lifted = np.clip((a - mid) * contrast + mid, 0, 255)
+    mean = float((lifted @ np.array([0.2126, 0.7152, 0.0722], np.float32)).mean())
+    gain = float(np.clip(112.0 / max(mean, 1.0), 1.0, 1.22))
+    lifted = np.clip(lifted * gain, 0, 255)
+    after = lifted @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    alo, ahi = (float(v) for v in np.percentile(after, (10, 90)))
+    info = {
+        "mean_before": round(float(before.mean()), 2),
+        "mean_after": round(float(after.mean()), 2),
+        "range_before": round(hi - lo, 2),
+        "range_after": round(ahi - alo, 2),
+        "contrast_gain": round(contrast, 3),
+        "brightness_gain": round(gain, 3),
+        "bright": bool(float(after.mean()) >= 92.0),
+        "high_contrast": bool(ahi - alo >= 58.0),
+    }
+    return Image.fromarray(np.rint(lifted).astype(np.uint8), "RGB"), info
 
 
 def salient_crop(img: Image.Image, zoom: float = 2.4, aspect: float = 16 / 9) -> tuple[Image.Image, dict[str, Any]]:
@@ -191,13 +223,18 @@ def salient_crop(img: Image.Image, zoom: float = 2.4, aspect: float = 16 / 9) ->
         target_w = min(cw, max(8, round(target_h * aspect)))
     gray = np.asarray(img.convert("L"), np.float32)
     edge = _edge_map(gray)
-    # UI density: stable local edge energy; OCR boxes and tiny high-contrast cursor-like islands get extra weight.
+    # UI density: stable local edge energy; useful OCR and tiny high-contrast cursor-like islands get extra weight.
     density = ndi.uniform_filter(np.clip(edge, 0, 160), size=(max(3, img.height // 90), max(3, img.width // 160)))
     sal = density + 0.25 * ndi.uniform_filter(np.abs(gray - ndi.uniform_filter(gray, 11)), size=5)
+    forbidden = []
     for word in boxes:
         x, y, w, h = word["box"]
         if y >= cy and y + h <= cy + ch:
-            sal[max(cy, y - 3) : min(cy + ch, y + h + 3), max(cx, x - 3) : min(cx + cw, x + w + 3)] += 55
+            if SYSTEM_READOUT.search(str(word.get("text") or "")):
+                forbidden.append(word)
+                sal[max(cy, y - 8) : min(cy + ch, y + h + 8), max(cx, x - 12) : min(cx + cw, x + w + 12)] -= 180
+            else:
+                sal[max(cy, y - 3) : min(cy + ch, y + h + 3), max(cx, x - 3) : min(cx + cw, x + w + 3)] += 55
     # A small bright/dark island often is the pointer; it is useful but cannot outweigh readable UI.
     local = np.abs(gray - ndi.uniform_filter(gray, size=15))
     sal += 0.18 * np.clip(local - 45, 0, 120)
@@ -208,8 +245,10 @@ def salient_crop(img: Image.Image, zoom: float = 2.4, aspect: float = 16 / 9) ->
     for y in sorted(set(ys)):
         for x in sorted(set(xs)):
             score = _window(ii, x, y, target_w, target_h) / max(1, target_w * target_h)
-            inside = sum(_contains(w["box"], [x, y, target_w, target_h]) for w in boxes)
+            inside = sum(_contains(w["box"], [x, y, target_w, target_h]) for w in boxes if w not in forbidden)
+            blocked = sum(_contains(w["box"], [x, y, target_w, target_h]) for w in forbidden)
             score += min(inside, 12) * 1.8
+            score -= blocked * 60.0
             if best is None or score > best[0]:
                 best = (score, x, y)
     assert best is not None
@@ -230,6 +269,7 @@ def salient_crop(img: Image.Image, zoom: float = 2.4, aspect: float = 16 / 9) ->
         sub = sal[y : y + target_h, x : x + target_w]
         fy, fx = np.unravel_index(int(np.argmax(ndi.gaussian_filter(sub, max(2, target_h / 36)))), sub.shape)
         focus = [round(fx / target_w, 4), round(fy / target_h, 4)]
+    crop, grade = grade_screen(crop)
     info = {
         "zoom": round(img.width / target_w, 3),
         "region": region,
@@ -240,5 +280,7 @@ def salient_crop(img: Image.Image, zoom: float = 2.4, aspect: float = 16 / 9) ->
         "chrome": chrome,
         "chrome_present": bad,
         "chrome_reasons": reasons,
+        "system_readouts": [w["text"] for w in crop_boxes if SYSTEM_READOUT.search(str(w.get("text") or ""))],
+        "grade": grade,
     }
     return crop, info

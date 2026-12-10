@@ -12,6 +12,8 @@
 - ``words``: the headline's word count (pass: at most ``spec["max_words"]``).
 - ``face_h``: face height / frame height from ``spec["face_box"]`` (``[x, y, w, h]`` px), None for a text layout
   (pass: inside ``spec["face_range"]``).
+- ``head_margin``: conservative full-head bounds from the face box and the chin's distance from the lower edge. A
+  cropped crown/side or chin within 6 % of the edge fails before a candidate can be selected.
 - ``corner_clear``: no word box reaches into the bottom-right corner where platforms print the duration.
 - ``greyscale_ok``: every word still reaches ``GREY_MIN`` contrast in the greyscale picture (a colour-only contrast
   fails).
@@ -198,6 +200,51 @@ def hash_distance(a: str, b: str) -> int:
     return (int(a, 16) ^ int(b, 16)).bit_count()
 
 
+def layout_signature(face_box: list[float] | None, text_box: dict, width: int, height: int) -> dict:
+    """Normalised face/text geometry used alongside pHash to reject template-shaped near duplicates."""
+    face = None
+    if face_box:
+        x, y, w, h = (float(v) for v in face_box)
+        face = [round((x + w / 2) / width, 4), round((y + h / 2) / height, 4), round(w / width, 4), round(h / height, 4)]
+    tx, ty, tw, th = (float(text_box.get(k, 0.0)) for k in ("x", "y", "w", "h"))
+    text = [round(tx + tw / 2, 4), round(ty + th / 2, 4), round(tw, 4), round(th, 4)]
+    return {"face": face, "text": text}
+
+
+def layout_distance(a: dict, b: dict) -> float:
+    """Weighted distance of face/text boxes; zero is the same composition even when pixels differ."""
+    if a.get("face") is None or b.get("face") is None:
+        face = 0.0 if a.get("face") is b.get("face") else 1.0
+    else:
+        face = sum(abs(float(x) - float(y)) for x, y in zip(a["face"], b["face"]))
+    text = sum(abs(float(x) - float(y)) for x, y in zip(a.get("text") or [], b.get("text") or []))
+    return round(0.65 * face + 0.35 * text, 4)
+
+
+def head_margin(face_box: list[float] | None, width: int, height: int, *, shoulder_crop: bool = False) -> dict | None:
+    """Conservative full-head/chin margin gate inferred from a detector's forehead-to-chin face box."""
+    if not face_box:
+        return None
+    x, y, w, h = (float(v) for v in face_box)
+    # Face detectors sit inside hair/ears. Expand enough to cover a typical full head, while the detected bottom is
+    # the chin proxy. A declared shoulder crop relaxes only the chin margin; it never permits a clipped face/head.
+    hx0, hy0, hx1 = x - 0.16 * w, y - 0.26 * h, x + 1.16 * w
+    top = hy0 / height
+    left, right = hx0 / width, (width - hx1) / width
+    chin = (height - (y + h)) / height
+    minimum_chin = 0.02 if shoulder_crop else 0.06
+    ok = top >= 0.015 and left >= 0.01 and right >= 0.01 and chin >= minimum_chin
+    return {
+        "pass": bool(ok),
+        "top": round(top, 4),
+        "left": round(left, 4),
+        "right": round(right, 4),
+        "chin": round(chin, 4),
+        "minimum_chin": minimum_chin,
+        "shoulder_crop": bool(shoulder_crop),
+    }
+
+
 # ------------------------------------------------------------------------------------------------- the card
 def clutter(im: Image.Image) -> float:
     W, H = im.size
@@ -249,6 +296,7 @@ def scorecard(png: Path, words: list[dict], spec: dict) -> dict:
     corner_clear = not any(w["box"][2] > cx and w["box"][3] > cy for w in words)
     fb = spec.get("face_box")
     face_h = round(float(fb[3]) / H, 4) if fb else None
+    margin = head_margin(fb, W, H, shoulder_crop=bool(spec.get("shoulder_crop")))
     clut = clutter(im)
     card: dict[str, Any] = {
         "ocr_320": round(ocr, 3),
@@ -258,6 +306,7 @@ def scorecard(png: Path, words: list[dict], spec: dict) -> dict:
         "contrast_min": round(min(cons), 2) if cons else (None if not want else 0.0),
         "words": len(text.split()),
         "face_h": face_h,
+        "head_margin": margin,
         "corner_clear": bool(corner_clear),
         "greyscale_ok": bool(min(greys) >= GREY_MIN) if greys else not want,
         "clutter": round(clut, 4),
@@ -275,6 +324,8 @@ def scorecard(png: Path, words: list[dict], spec: dict) -> dict:
         fails.append("face_present")
     elif face_h is not None and not lo <= face_h <= hi:
         fails.append("face_h")
+    if margin is not None and not margin["pass"]:
+        fails.append("head_margin")
     if not corner_clear:
         fails.append("corner_clear")
     if not card["greyscale_ok"]:

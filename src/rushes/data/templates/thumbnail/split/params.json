@@ -3,7 +3,7 @@
   "kind": "thumbnail",
   "concept": "brand-face",
   "licence": "Apache-2.0",
-  "description": "A polished presenter cut-out and tucked curiosity line on a clean dark brand-colour background.",
+  "description": "A large centre-left presenter with huge text on the right over a clean dark brand background.",
   "params": {
     "headline": {
       "type": "string",
@@ -18,21 +18,21 @@
   },
   "layout": {
     "face": {
-      "cx": 0.73,
+      "cx": 0.34,
       "cy": 0.56,
-      "h": 0.48
+      "h": 0.52
     },
     "text": {
-      "x": 0.05,
+      "x": 0.56,
       "y": 0.08,
-      "w": 0.48,
+      "w": 0.39,
       "h": 0.68,
-      "max_size": 0.2,
+      "max_size": 0.22,
       "lines": 2,
-      "align": "left",
+      "align": "right",
       "valign": "center"
     },
-    "depth": "behind",
+    "depth": "flat",
     "tuck": 0.3
   },
   "colors": {
