@@ -320,3 +320,123 @@ def test_ws_drops_a_runaway_line(root, monkeypatch):
     (work / "events.ndjson").write_text(_ev("r1", 0, "run_start", None) + "x" * 5000 + "\n" + _ev("r1", 1))
     with make_client(root).websocket_connect("/api/events/take1", headers=WS) as ws:
         assert [json.loads(ws.receive_text())["seq"] for _ in range(2)] == [0, 1]
+
+
+# ------------------------------------------------------------------------------------------------ fix round 2
+
+# The leader exits on SIGTERM; its child (same process group) ignores SIGTERM and lives on.
+LEADER = r"""
+import os, signal, sys, time
+pid = os.fork()
+if pid == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    fd = os.open(os.devnull, os.O_RDWR)
+    for i in (0, 1, 2):
+        os.dup2(fd, i)
+    time.sleep(60)
+    os._exit(0)
+open(os.environ["CHILD_PID"], "w").write(str(pid))
+signal.signal(signal.SIGTERM, lambda *a: os._exit(1))
+time.sleep(60)
+"""
+
+
+def _alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split(") ")[1][0] != "Z"
+    except FileNotFoundError:
+        return False
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="POSIX process groups and /proc (Linux)")
+def test_cancel_kills_children_that_outlive_the_leader(root, tmp_path, monkeypatch):
+    script = tmp_path / "leader.py"
+    script.write_text(LEADER)
+    pid_file = tmp_path / "child.pid"
+    monkeypatch.setenv("CHILD_PID", str(pid_file))
+    c = make_client(root)
+    runs = c.app.state.runs
+    runs.prefix = [sys.executable, str(script)]
+    run = runs.start("take1", "talking-head", root / "take1" / "_rushes" / "talking-head", ["run"])
+    t0 = time.time()
+    while not pid_file.exists() or not pid_file.read_text():
+        assert time.time() - t0 < 10
+        time.sleep(0.05)
+    child = int(pid_file.read_text())
+    runs.cancel(run, grace_s=30)  # the leader exits at once on SIGTERM; the kill timer would be far too late
+    assert run.done.wait(10) and run.state == "cancelled"
+    t0 = time.time()
+    while _alive(child) and time.time() - t0 < 5:
+        time.sleep(0.05)
+    assert not _alive(child)
+
+
+def test_shutdown_survives_a_failing_cancel(root, fake, monkeypatch):
+    c = make_client(root)
+    fake(c)
+    runs = c.app.state.runs
+    a = runs.start("take1", "talking-head", root / "take1" / "_rushes" / "talking-head", ["run"])
+    (root / "take2").mkdir()
+    b = runs.start("take2", "talking-head", root / "take2" / "_rushes" / "talking-head", ["run"])
+    real = runs.cancel
+    calls = []
+
+    def flaky(run, grace_s=5.0):
+        calls.append(run.run_id)
+        if len(calls) == 1:
+            raise OSError("boom")
+        return real(run, grace_s=grace_s)
+
+    monkeypatch.setattr(runs, "cancel", flaky)
+    runs.shutdown()  # the first cancel raises; the other run is still cancelled
+    assert len(calls) == 2
+    other, failed = runs.get(calls[1]), runs.get(calls[0])
+    assert other.done.wait(10) and other.state == "cancelled"
+    real(failed, grace_s=0.5)
+    assert failed.done.wait(10) and {a.run_id, b.run_id} == set(calls)
+
+
+def test_pruned_run_view_is_safe(root, fake, monkeypatch):
+    """A run record still held by a caller after pruning (its log closed) still renders its stderr tail."""
+    import rushes.serve.runs as R
+
+    monkeypatch.setattr(R, "KEEP_ENDED", 0)
+    monkeypatch.setenv("FAKE_SLEEP", "0")
+    c = make_client(root)
+    fake(c)
+    runs = c.app.state.runs
+    first = runs.start("take1", "talking-head", root / "take1" / "_rushes" / "talking-head", ["run"])
+    assert first.done.wait(10)
+    second = runs.start("take1", "talking-head", root / "take1" / "_rushes" / "talking-head", ["run"])
+    assert runs.get(first.run_id) is None and first.log.closed
+    assert isinstance(first.view()["stderr_tail"], str)
+    assert second.done.wait(10)
+
+
+def test_ws_refused_without_a_run_folder_and_capped_globally(root, monkeypatch):
+    from contextlib import ExitStack
+
+    from starlette.websockets import WebSocketDisconnect
+
+    import rushes.serve.app as A
+
+    c = make_client(root)
+    with pytest.raises(WebSocketDisconnect) as e:  # take1 has never run: no _rushes/talking-head
+        with c.websocket_connect("/api/events/take1", headers=WS) as ws:
+            ws.receive_text()
+    assert e.value.code == 4404
+    monkeypatch.setattr(A, "WS_TOTAL", 3)
+    c = make_client(root)
+    for i in range(4):
+        take = root / f"t{i}"
+        (take / "_rushes" / "talking-head" / "work").mkdir(parents=True)
+        (take / "_rushes" / "talking-head" / "work" / "events.ndjson").write_text(_ev("r", 0, "run_start", None))
+    with ExitStack() as stack:
+        for i in range(3):
+            ws = stack.enter_context(c.websocket_connect(f"/api/events/t{i}", headers=WS))
+            ws.receive_text()
+        with pytest.raises(WebSocketDisconnect) as e:
+            with c.websocket_connect("/api/events/t3", headers=WS) as ws:
+                ws.receive_text()
+        assert e.value.code == 1013

@@ -49,6 +49,10 @@ class Run:
     # but before it is reaped, so its pid and process group cannot have been reused while ``exited`` is false.
     lock: threading.Lock = field(default_factory=threading.Lock)
     exited: bool = False
+    # ``reaped`` is set (under the lock) just before the leader is reaped. Until then the zombie leader keeps its process
+    # group id reserved, so the group may still be signalled: children that outlive the leader are killed on cancel.
+    reaped: bool = False
+    tail: str = ""  # the stderr tail kept when the log is closed (an ended run pruned from the list)
 
     def view(self) -> dict:
         return {
@@ -69,8 +73,8 @@ class Run:
         }
 
     def stderr_tail(self, n: int = 4000) -> str:
-        if self.log is None:
-            return ""
+        if self.log is None or self.log.closed:
+            return self.tail
         fd = self.log.fileno()
         size = os.fstat(fd).st_size
         return os.pread(fd, n, max(0, size - n)).decode(errors="replace")
@@ -148,6 +152,7 @@ class Runs:
         for r in ended[: max(0, len(ended) - KEEP_ENDED)]:
             del self._runs[r.run_id]
             if r.log is not None:
+                r.tail = r.stderr_tail()
                 r.log.close()
 
     def _events(self, run: Run, fd: int) -> None:
@@ -169,6 +174,9 @@ class Runs:
                 pass
         with run.lock:
             run.exited = True
+            if run.cancelled and os.name == "posix":  # children that ignored SIGTERM die with the run
+                self._signal(run, signal.SIGKILL)
+            run.reaped = True
         rc = run.proc.wait()
         for t in readers:
             t.join(timeout=10)
@@ -182,8 +190,9 @@ class Runs:
             run.done.set()
 
     def _signal(self, run: Run, sig: int) -> None:
-        """Signal the run's process group; the caller holds ``run.lock``. Never after the process exited."""
-        if run.exited:
+        """Signal the run's process group; the caller holds ``run.lock``. Never once the leader is reaped (the group id
+        could then be reused)."""
+        if run.reaped:
             return
         try:
             os.killpg(run.proc.pid, sig)
@@ -239,4 +248,7 @@ class Runs:
         """Server exit: cancel every live run so no orphan keeps the folder locked."""
         for r in self.list():
             if r.state in LIVE:
-                self.cancel(r, grace_s=2.0)
+                try:
+                    self.cancel(r, grace_s=2.0)
+                except Exception as e:  # noqa: BLE001 (one run that cannot be cancelled must not keep others alive)
+                    print(f"rushes serve: could not cancel run {r.run_id}: {e}", file=sys.stderr)
