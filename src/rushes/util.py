@@ -30,6 +30,20 @@ def user_cache_dir() -> Path:
     return Path.home() / ".cache" / "rushes"
 
 
+def user_data_dir() -> Path:
+    """Rushes' user data folder (a private Node runtime): ``RUSHES_DATA``, else ``$XDG_DATA_HOME/rushes``, else the
+    platform's user data folder (``~/.local/share/rushes`` on Linux)."""
+    if os.environ.get("RUSHES_DATA"):
+        return Path(os.environ["RUSHES_DATA"])
+    if os.environ.get("XDG_DATA_HOME"):
+        return Path(os.environ["XDG_DATA_HOME"]) / "rushes"
+    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / "rushes" / "data"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "rushes"
+    return Path.home() / ".local" / "share" / "rushes"
+
+
 def log(*a: Any) -> None:
     if not QUIET:
         print(f"[{time.strftime('%H:%M:%S')}]", *a, file=sys.stderr, flush=True)

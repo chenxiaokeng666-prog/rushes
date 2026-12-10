@@ -423,3 +423,34 @@ def test_chapter_card_without_a_sentence_has_no_anchor(ctx_factory):
     )
     cards = [c for c in cues(ctx) if c["kind"] == "chapter-card"]
     assert cards and "anchor" not in cards[0]
+
+
+# ------------------------------------------------------------------------------------------------- HyperFrames missing
+def test_graphics_on_without_hyperframes_is_a_loud_notice_not_silence(ctx_factory, monkeypatch):
+    """Clean-install finding 32: graphics enabled, cues to draw, HyperFrames not ready (Node 20): a `notice` event (kind
+    warning) with the fix, a WARNING, and the record says why; never a silent empty result."""
+    import io
+
+    from rushes.events import Events
+    from rushes.stages import graphics as gstage
+
+    monkeypatch.setattr(tools, "node_candidates", lambda d=None: [("/usr/bin/node", (20, 19, 2))])
+    logs: list[str] = []
+    monkeypatch.setattr(gstage, "log", logs.append)
+    sents = [{"id": 0, "t0": 1.0, "t1": 4.0, "text": "Hello there."}]
+    lt = {"template": "lower-third/clean", "at": "first_sentence", "title": "Title", "subtitle": ""}
+    ctx = _ctx(ctx_factory, sentences=sents, runtime=12.0, **{"graphics.engine": "auto", "graphics.lower_third": lt})
+    sink = io.StringIO()
+    ctx.events = Events(sinks=[sink], throttle_s=0.0, work_file=False)
+    ctx.events.start_run(ctx.outdir, ["graphics"], take="take", profile="t")
+    ctx.events.stage_start("graphics")
+    ctx.stage = "graphics"
+    gstage.graphics(ctx)
+    evs = [json.loads(x) for x in sink.getvalue().splitlines() if x.strip()]
+    (n,) = [e for e in evs if e["type"] == "notice"]
+    assert n["kind"] == "warning" and n["fix"] == "rushes tools install hyperframes"
+    assert "Node 20 is too old (need 22.19+)" in n["message"]
+    assert any(x.startswith("WARNING") and "rushes tools install hyperframes" in x for x in logs)
+    doc = read_artifact(ctx.w("graphics.json"), "graphics")
+    assert doc["cues"] == [] and "Node 20 is too old" in doc["reason"]
+    assert [s["kind"] for s in doc["skipped"]] == ["lower-third"]

@@ -327,6 +327,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "hyperframes": _hyperframes_status(),
         "remote": remote.as_dict(),
     }
+    data["graphics"] = _graphics_status(data["hyperframes"])
     if args.json:
         if not caps["tools"]["ffmpeg"]:
             err = RushesError("missing_tool", "ffmpeg not found", fix="install ffmpeg 6+ and put it on PATH")
@@ -359,6 +360,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"hyperframes {hf['pin']}: "
         + ("installed, telemetry off" if hf["ok"] else f"not ready ({hf['reason']}); run: rushes tools install hyperframes")
     )
+    g = data["graphics"]
+    L.append("graphics: on" if g["on"] else f"graphics: off, {g['reason']}; run `{g['fix']}`")
     L.extend(core_warn or ["core models: all fetched"])
     L.append("python extras: " + ", ".join(f"{k}{'' if v else ' (-)'}" for k, v in caps["python"].items()))
     if caps["onnxruntime_providers"]:
@@ -457,10 +460,43 @@ def _hyperframes_status() -> dict:
     return tools.hyperframes_status()
 
 
+def _graphics_status(hf: dict) -> dict:
+    from . import tools  # noqa: PLC0415
+
+    return tools.graphics_status(hf)
+
+
+def _offer_private_node(args: argparse.Namespace, why: str) -> None:
+    """No Node >= 22.19 here: fetch Rushes' pinned private Node with ``--yes`` or after a yes on a terminal; otherwise
+    stop with ``missing_tool`` and the exact command (no terminal to ask on)."""
+    from . import tools  # noqa: PLC0415
+
+    pin = tools.node_pin()
+    plat = tools.node_platform()  # a platform without a pinned build: missing_tool naming RUSHES_NODE
+    where = tools.private_node_dir(pin["version"])
+    offer = f"Rushes can fetch its own pinned Node {pin['version']} ({plat}, sha256-checked) into {where}"
+    if not args.yes:
+        if args.json or not sys.stdin.isatty():
+            raise RushesError(
+                "missing_tool",
+                f"{tools.node_problem() or why}. {offer}: run `{tools.INSTALL_YES_CMD}` (or set RUSHES_NODE)",
+                fix=tools.INSTALL_YES_CMD,
+            )
+        print(f"{tools.node_problem() or why}.\n{offer}. Fetch it now? [y/N] ", end="", file=sys.stderr, flush=True)
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            raise RushesError(
+                "missing_tool", f"no Node {tools.NODE_NEED}: not fetched", fix=f"{tools.INSTALL_YES_CMD} (or set RUSHES_NODE)"
+            )
+    tools.fetch_node(pin=pin, plat=plat)
+
+
 def cmd_tools(args: argparse.Namespace) -> int:
     from . import tools  # noqa: PLC0415
 
     if args.action == "install":
+        node, why = tools.find_node(tools.install_dir())
+        if node is None:
+            _offer_private_node(args, why)
         st = tools.install_hyperframes(force=args.force)
     else:
         st = tools.hyperframes_status()
@@ -992,6 +1028,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("action", choices=["install", "status"])
     p.add_argument("tool", choices=["hyperframes"])
     p.add_argument("--force", action="store_true", help="install: reinstall even when the pinned install is complete")
+    p.add_argument(
+        "--yes",
+        action="store_true",
+        help="install: without Node 22.19+, fetch Rushes' pinned private Node without asking",
+    )
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_tools)
 

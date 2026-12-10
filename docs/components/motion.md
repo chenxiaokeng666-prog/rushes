@@ -14,6 +14,18 @@ Generated from `components/registry.yaml`. Licence tiers: **core** (may be a har
 
 HTML/CSS/GSAP seeked in headless Chrome + ffmpeg. ~450 blocks; Apache skills. Corporate open-core (HeyGen); media-use skill has PostHog telemetry and provider hooks: disable. Needs Node >= 22.19 (check with rushes doctor). Not yet benchmarked inside Rushes.
 
+## Node.js (a private runtime for HyperFrames)
+
+- **Tier:** core
+- **Licence:** MIT
+- **Pinned:** `v22.24.0`  **Update source:** `manual:nodejs/node (the 22.x LTS line; https://nodejs.org/dist/index.json)`
+- **Repo:** https://github.com/nodejs/node  **Home:** https://nodejs.org
+- **Install:** `rushes tools install hyperframes --yes   (fetches the pinned build below only when no Node >= 22.19 is found)`
+- **Used by:** motion, captions, thumbnail  **Formats:** all  **Hardware:** cpu
+- **Fallback:** the system Node when it is 22.19 or newer; RUSHES_NODE names any other
+
+HyperFrames needs Node >= 22.19 and Debian 13 ships Node 20, so `rushes tools install hyperframes` offers this pinned build, verified against the sha256 above and unpacked into the user data folder (~/.local/share/rushes/node/<version>). RUSHES_NODE always wins; then the node recorded at install, this private build, node on PATH.
+
 ## Remotion
 
 - **Tier:** plugin (flags: source-available)
