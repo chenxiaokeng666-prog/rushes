@@ -827,7 +827,7 @@ class Client:
         try:
             with self._req("DELETE", f"/v1/jobs/{job}", timeout=30) as r:
                 r.read()
-        except EngineError:
+        except (EngineError, OSError, http.client.HTTPException):
             pass  # the worker also deletes jobs nobody collected
 
     def heartbeat_job(self, job: str) -> None:
@@ -841,9 +841,10 @@ class Client:
                 with self._req("DELETE", f"/v1/jobs/{job}", timeout=10) as r:
                     r.read()
                 return
-            except EngineError as e:
+            except (EngineError, OSError, http.client.HTTPException) as e:  # a dead worker resets the connection
                 action = "retrying once" if attempt == 0 else "giving up"
-                log(f"remote: cancelling job {job} failed ({e.message}); {action}")
+                reason = e.message if isinstance(e, EngineError) else f"{type(e).__name__}: {e}"
+                log(redact_url(f"remote: cancelling job {job} failed ({reason}); {action}"))
 
     def cancel_all(self, cancelled: threading.Event | None = None) -> None:
         """Cancel one owner's current jobs and atomically close registration for calls sharing ``cancelled``."""
