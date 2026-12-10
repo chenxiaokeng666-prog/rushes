@@ -541,7 +541,16 @@ def render_frame(
 def _decode(src: dict, crop: Sequence[int], size: tuple[int, int], fps: float, pix: str) -> Iterator[np.ndarray]:
     """``src["frames"]`` frames of ``src["path"]`` from frame ``src["f0"]`` on the file conformed to ``fps`` (render's
     grid, as `rushes.engines.matte.decode_range`), cropped to ``crop`` and scaled to ``size``: RGB uint8 (``rgb24``,
-    converted with ``src["matrix"]``/``src["range"]``) or alpha float 0..1 (``gray16le``)."""
+    converted with ``src["matrix"]``/``src["range"]``) or alpha float 0..1 (``gray16le``). ``hold`` repeats the one
+    selected frame for the requested count."""
+    if src.get("hold"):
+        one = {**src, "frames": 1}
+        one.pop("hold")
+        frame = next(_decode(one, crop, size, fps, pix))
+        for _ in range(int(src["frames"])):
+            yield frame
+        return
+
     from ..engines.matte import PREROLL_S, TAIL_CLONE  # noqa: PLC0415
     from ..media import cfr_filter  # noqa: PLC0415
     from .skin import SWS_FLAGS  # noqa: PLC0415
@@ -755,7 +764,7 @@ def render_morph(run: dict, dst: Path) -> None:
     """Write one card <-> full-frame morph as an alpha clip (ProRes 4444, the full frame, exactly ``run["frames"]``).
 
     ``run``: ``size`` [W, H]; ``fps``; ``frames``; ``direction`` (``in``: card -> face, ``out``: face -> card);
-    ``sources`` (camera ``{path, f0, frames, matrix?, range?}`` in output order); ``cam_size`` [w, h];
+    ``sources`` (camera ``{path, f0, frames, matrix?, range?, hold?}`` in output order); ``cam_size`` [w, h];
     ``full_crop`` [x, y, w, h] (camera px); ``card`` ``{style, crop, rect, shadow}`` or None (a fade)."""
     from ..media import count_frames, fps_rational  # noqa: PLC0415
 
