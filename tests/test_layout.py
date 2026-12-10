@@ -411,6 +411,57 @@ def test_tutorial_spacing_cannot_replace_opinion_and_address_cues():
     assert _cue_face_time(res) >= 51.226667  # quadratic objective
 
 
+def test_point_15_cues_with_equal_733_frame_scores_use_spacing():
+    """The reviewer's repro: float accumulation makes equal 0.15-value, 733-frame plans look unequal. Exact cue
+    ranking must let the substantially better spacing plan win."""
+    import numpy as np
+
+    frames = [132, 211, 201, 190, 30, 186, 156, 115, 92, 216, 113, 210]
+    bounds = np.array([0, *np.cumsum(frames)], np.int64)
+    units = []
+    for sid, (f0, f1) in enumerate(zip(bounds, bounds[1:])):
+        units.append(
+            L.Unit(
+                sid,
+                f0 / FPS,
+                f1 / FPS,
+                f0 / FPS,
+                f1 / FPS,
+                "you",
+                ["you"],
+                f0=int(f0),
+                f1=int(f1),
+                value=0.15,
+                cue_int=150,
+                pinned=sid in (0, 11),
+            )
+        )
+    good_runs = [(0, 1), (4, 5), (6, 7), (8, 9), (10, 12)]
+    bad_runs = [(0, 1), (2, 4), (11, 12)]
+    floating_gain = np.concatenate([[0.0], np.cumsum(np.full(len(frames), 0.15) * np.diff(bounds / FPS))])
+    assert sum(floating_gain[j] - floating_gain[i] for i, j in good_runs) == 3.6649999999999996
+    assert sum(floating_gain[j] - floating_gain[i] for i, j in bad_runs) == 3.6650000000000005
+    assert sum(units[i].cue_int * frames[i] for i in [0, 4, 6, 8, 10, 11]) == 150 * 733
+    assert sum(units[i].cue_int * frames[i] for i in [0, 2, 3, 11]) == 150 * 733
+
+    total = int(bounds[-1])
+    cfg = L.config(
+        {
+            "share": 733 / total,
+            "share_band": 0.0,
+            "min_s": 1.0,
+            "max_s": 20.0,
+            "min_screen_s": 1.0,
+            "target_gap_s": 10.0,
+            "max_screen_s": 600.0,
+            "spread": 1.0,
+        }
+    )
+    plan = L._search(units, FPS, cfg, total)
+    assert plan is not None
+    assert [u.sid for i, j, lay in plan if lay == "face" for u in units[i:j]] == [0, 4, 6, 8, 10, 11]
+
+
 def test_the_face_opens_the_video():
     """The proof take's shape: a 12.3 s opener, a no-face cutaway in the middle forcing a long screen stretch. The hook
     beat is held on the first sentence (alone: with the next one it would pass max_s) instead of moving to shorten
@@ -721,18 +772,38 @@ def test_hook_pinned_after_a_long_lead_in():
     assert res.appearances and res.appearances[0]["sids"][0] == res.units[0].sid, [a["out0"] for a in res.appearances]
 
 
-def test_a_stronger_spread_evens_the_gaps():
-    """screen-tutorial's spread 10: never a larger largest gap than spread 1, the share still in band, the hook kept."""
+def test_a_stronger_spread_strictly_evens_an_equal_cue_fixture():
+    """Spread 10 never enlarges the largest gap and strictly improves at least one equal-cue fixture."""
     import random
 
+    largest = []
     for seed in range(4):
         rnd = random.Random(seed)
-        words, sentences, pieces, runtime = take([(rnd.choice(CUED), rnd.uniform(2.5, 7.0)) for _ in range(30)])
-        cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "target_gap_s": 20.0, "max_screen_s": 40.0}
+        words, sentences, pieces, runtime = take([("a word goes there now.", rnd.uniform(2.0, 8.0)) for _ in range(16)])
+        cfg = {
+            "share": 0.25,
+            "share_band": 0.03,
+            "first_beat_s": 0.0,
+            "hook_s": 10.0,
+            "close_beat": False,
+            "outro_share": 0.0,
+            "min_s": 3.0,
+            "max_s": 8.0,
+            "min_screen_s": 2.0,
+            "target_gap_s": 20.0,
+            "max_screen_s": 1000.0,
+        }
+        blocked = [(sentences[-1]["t0"] + 0.01, sentences[-1]["t1"] - 0.01, "x")]
         big = []
+        cue_scores = []
         for spread in (1.0, 10.0):
-            res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "spread": spread})
+            res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "spread": spread}, blocked=blocked)
             aps = res.appearances
-            assert aps[0]["out0"] == 0.0 and abs(res.share - 0.33) <= 0.03 + 1e-9
+            assert aps[0]["out0"] == 0.0 and abs(res.share - 0.25) <= 0.03 + 1e-9
+            face = {sid for appearance in aps for sid in appearance["sids"]}
+            cue_scores.append(sum(u.cue_int * (u.f1 - u.f0) for u in res.units if u.sid in face))
             big.append(max(b["out0"] - a["out1"] for a, b in zip(aps, aps[1:])))
+        assert cue_scores[0] == cue_scores[1], (seed, cue_scores)
         assert big[1] <= big[0] + 1e-6, (seed, big)
+        largest.append(big)
+    assert any(stronger < base - 1e-6 for base, stronger in largest), largest
