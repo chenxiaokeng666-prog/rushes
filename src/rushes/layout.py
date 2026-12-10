@@ -543,9 +543,10 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
 
 def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fps: float, total: int) -> list:  # noqa: ANN001
     """Coarse buckets (videos over ``BUCKETS`` frames) can miss the band: move the plan into it one sentence at a time
-    (extend, shrink, add or drop a beat) or two within ``REPAIR_SPAN`` (a beat moves), each step legal, never adding screen over ``max_screen_s``, taking the step
-    nearest the band (ties: the higher value, then the earlier sentence). If those local moves get stuck, an exact
-    bitset search finds a globally reachable in-band total without adding any screen over ``max_screen_s``."""
+    (extend, shrink, add or drop a beat) or two within ``REPAIR_SPAN`` (a beat moves), each step legal, never adding
+    screen over ``max_screen_s``, taking the step nearest the band (ties: the higher value, then the earlier
+    sentence). If those local moves get stuck, an exact DP finds the best-scoring globally reachable in-band total
+    at the same minimum screen overrun."""
     n = len(units)
     face = np.zeros(n, bool)
     for i, j, lay in segs:
@@ -575,6 +576,7 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
         return max(0.0, lo - f, f - hi)
 
     ok, over, f = check(face)
+    min_over = over
     while ok and off(f) > 1e-9:
         best = None
         for k in range(n):
@@ -591,8 +593,8 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
         if best is None:
             break
         _, face, over, f = best
-    if off(f) > 1e-9 and over == 0:
-        exact = _band_plan(units, fr, c, fps, total)
+    if off(f) > 1e-9:
+        exact = _band_plan(units, fr, c, fps, total, min_over)
         if exact is not None:
             return exact
     out, k = [], 0
@@ -605,72 +607,91 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
     return out
 
 
-def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int) -> list[tuple[int, int, str]] | None:  # noqa: ANN001
-    """An exact-frame in-band plan with no screen time over ``max_screen_s``, or ``None`` when none is reachable.
+def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over: int) -> list[tuple[int, int, str]] | None:  # noqa: ANN001
+    """The best exact-frame in-band plan with at most ``max_over`` frames of screen overrun.
 
-    Each bit in ``F[j]`` / ``S[j]`` is a reachable exact face-frame total at boundary ``j`` after a face / screen
-    segment. This fallback runs only when coarse buckets and local repair missed the band; limiting totals to the
-    band's upper edge keeps its memory proportional to the target face time rather than the number of plans.
+    ``F[j]`` / ``S[j]`` carry the least overrun and then the best objective for every reachable exact face-frame
+    total at boundary ``j`` after a face / screen segment. Limiting totals to the band's upper edge keeps the state
+    space polynomial in sentence count x share buckets and proportional to the target face time.
     """
     n = len(units)
     lo = max(0, math.ceil((c["share"] - c["share_band"]) * total - 1e-9))
     hi = min(total, math.floor((c["share"] + c["share_band"]) * total + 1e-9))
     if lo > hi:
         return None
-    limit = (1 << (hi + 1)) - 1
-    F, S = [0] * (n + 1), [0] * (n + 1)
+    unit_frames = np.diff(fr)
+    if int(unit_frames[[u.forbidden is None for u in units]].sum()) < lo:
+        return None
+    if int(unit_frames[[u.pinned for u in units]].sum()) > hi:
+        return None
+    State = tuple[int, float, int]  # screen overrun, objective, preceding boundary
+    F: list[dict[int, State]] = [{} for _ in range(n + 1)]
+    S: list[dict[int, State]] = [{} for _ in range(n + 1)]
+    B = fr / fps
+    val = np.array([u.value for u in units], float)
+    gain = np.concatenate([[0.0], np.cumsum(val * np.diff(B))])
     bad = np.concatenate([[0], np.cumsum([u.forbidden is not None for u in units])])
     pin = np.concatenate([[0], np.cumsum([u.pinned for u in units])])
+    cap = int(round(c["max_screen_s"] * fps))
+    mx, gap, tgap = c["max_s"], c["min_screen_s"], max(1.0, c["target_gap_s"])
 
     def face_ok(i: int, j: int) -> bool:
-        dur = (fr[j] - fr[i]) / fps
-        return c["min_s"] - 1e-9 <= dur <= c["max_s"] + 1e-9 and bad[j] == bad[i]
+        dur = B[j] - B[i]
+        return c["min_s"] - 1e-9 <= dur <= mx + 1e-9 and bad[j] == bad[i]
 
     def screen_ok(i: int, j: int) -> bool:
-        dur = (fr[j] - fr[i]) / fps
+        dur = B[j] - B[i]
         inner = i > 0 and j < n
-        return (
-            pin[j] == pin[i]
-            and (not inner or dur >= c["min_screen_s"] - 1e-9)
-            and max(0, round((dur - c["max_screen_s"]) * fps)) == 0
-        )
+        return pin[j] == pin[i] and (not inner or dur >= gap - 1e-9)
+
+    def keep(states: dict[int, State], face: int, candidate: State) -> None:
+        old = states.get(face)
+        if (
+            old is None
+            or candidate[0] < old[0]
+            or (candidate[0] == old[0] and (candidate[1] > old[1] or (candidate[1] == old[1] and candidate[2] < old[2])))
+        ):
+            states[face] = candidate
 
     for j in range(1, n + 1):
         for i in range(j):
             if face_ok(i, j):
-                prev = 1 if i == 0 else S[i]
-                F[j] |= (prev << int(fr[j] - fr[i])) & limit
+                frames = int(fr[j] - fr[i])
+                dur = B[j] - B[i]
+                bonus = (gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH
+                prev = {0: (0, 0.0, 0)} if i == 0 else S[i]
+                for face, (over, score, _) in prev.items():
+                    if face + frames <= hi:
+                        keep(F[j], face + frames, (over, score + bonus, i))
             if screen_ok(i, j):
-                S[j] |= 1 if i == 0 else F[i]
+                dur = B[j] - B[i]
+                excess = max(0, int(fr[j] - fr[i]) - cap)
+                cost = (c["spread"] * (dur / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH
+                prev = {0: (0, 0.0, 0)} if i == 0 else F[i]
+                for face, (over, score, _) in prev.items():
+                    if over + excess <= max_over:
+                        keep(S[j], face, (over + excess, score - cost, i))
 
-    reachable = (F[n] | S[n]) & (limit ^ ((1 << lo) - 1))
-    if not reachable:
+    choices = []
+    target = c["share"] * total
+    for lay, states in (("screen", S[n]), ("face", F[n])):
+        for face, (over, score, _) in states.items():
+            if lo <= face <= hi:
+                adjusted = score - PULL * abs(face - target) / fps
+                choices.append(((over, -adjusted, face, lay == "face"), face, lay))
+    if not choices:
         return None
-    target = round(c["share"] * total)
-    below = reachable & ((1 << (min(target, hi) + 1)) - 1)
-    lower = below.bit_length() - 1 if below else None
-    above_bits = reachable >> max(lo, target)
-    upper = max(lo, target) + (above_bits & -above_bits).bit_length() - 1 if above_bits else None
-    face = min((x for x in (lower, upper) if x is not None), key=lambda x: (abs(x - target), x))
+    _, face, lay = min(choices)
 
     out: list[tuple[int, int, str]] = []
-    j, lay = n, "face" if (F[n] >> face) & 1 else "screen"
+    j = n
     while j:
-        found = None
-        for i in range(j):
-            if lay == "face" and face_ok(i, j):
-                dur = int(fr[j] - fr[i])
-                if face >= dur and ((i == 0 and face == dur) or (i > 0 and (S[i] >> (face - dur)) & 1)):
-                    found = i
-                    face -= dur
-                    break
-            elif lay == "screen" and screen_ok(i, j) and ((i == 0 and face == 0) or (i > 0 and (F[i] >> face) & 1)):
-                found = i
-                break
-        if found is None:  # the reachability bit above always has a predecessor
-            return None
-        out.append((found, j, lay))
-        j, lay = found, ("screen" if lay == "face" else "face")
+        states = F if lay == "face" else S
+        i = states[j][face][2]
+        out.append((i, j, lay))
+        if lay == "face":
+            face -= int(fr[j] - fr[i])
+        j, lay = i, ("screen" if lay == "face" else "face")
     out.reverse()
     return out
 

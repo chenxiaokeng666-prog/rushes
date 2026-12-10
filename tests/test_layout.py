@@ -412,6 +412,69 @@ def legal_overruns(units, fps: float, c: dict, total: int) -> list[int]:
 CUED = ["a word goes there now.", "I think this matters a lot.", "click here to see 42 of them.", "honestly you will love it."]
 
 
+def test_coarse_global_band_search_keeps_the_minimum_unavoidable_overrun():
+    """An in-band exact plan wins at the coarse search's minimum overrun even when that overrun is nonzero."""
+    durs = [3, 7, 5, 3, 8, 9, 9, 10, 2, 5]
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+    blocked = [(sentences[k]["t0"] + 0.05, sentences[k]["t1"] - 0.05, "x") for k in [3, 5, 6, 8]]
+    cfg = {
+        **TUTORIAL,
+        "share": 0.3,
+        "share_band": 0.03,
+        "max_screen_s": 10.0,
+        "min_screen_s": 2.0,
+        "min_s": 2.0,
+        "max_s": 10.0,
+        "hook_s": 0.0,
+    }
+    old = L.BUCKETS
+    L.BUCKETS = 30
+    try:
+        res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=blocked)
+    finally:
+        L.BUCKETS = old
+    total = round(runtime * FPS)
+    c = L.config(cfg)
+    got = round(
+        sum(max(0.0, (s["f1"] - s["f0"]) / FPS - c["max_screen_s"]) for s in res.timeline if s["layout"] == "screen") * FPS
+    )
+    assert got == min(legal_overruns(res.units, FPS, c, total)) == 648
+    assert abs(res.share - c["share"]) <= c["share_band"] + 1e-9, res.share
+
+
+def test_exact_band_search_keeps_the_best_objective_per_state():
+    """Equal-share fallback plans retain cue/spread scores instead of the first reachable predecessor."""
+    durs = [9, 8, 9, 4, 9, 4, 8, 9]
+    texts = [
+        "honestly you will love it.",
+        "a word goes there now.",
+        "a word goes there now.",
+        "I think this matters a lot.",
+        "honestly you will love it.",
+        "click here to see 42 of them.",
+        "click here to see 42 of them.",
+        "a word goes there now.",
+    ]
+    words, sentences, pieces, runtime = take(list(zip(texts, durs)))
+    cfg = {
+        **TUTORIAL,
+        "share": 0.4,
+        "min_s": 3.0,
+        "max_s": 12.0,
+        "min_screen_s": 2.0,
+        "hook_s": 10.0,
+        "spread": 10.0,
+    }
+    old = L.BUCKETS
+    L.BUCKETS = 30
+    try:
+        res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    finally:
+        L.BUCKETS = old
+    assert res.share == 0.427215
+    assert [a["sids"] for a in res.appearances] == [[0], [4], [6]]
+
+
 @settings(max_examples=200, deadline=None)
 @given(
     sents=st.lists(st.tuples(st.sampled_from(CUED), st.floats(min_value=0.5, max_value=9.0)), min_size=3, max_size=11),
