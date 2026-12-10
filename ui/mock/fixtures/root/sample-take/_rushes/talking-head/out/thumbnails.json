@@ -1,0 +1,26 @@
+{
+ "schema": "rushes.thumbnails/2",
+ "items": [
+  {
+   "file": "out/thumbnail_1.jpg",
+   "score": 4.7,
+   "pass": true,
+   "text": "Sample take"
+  },
+  {
+   "file": "out/thumbnail_2.jpg",
+   "score": 4.1,
+   "pass": true,
+   "text": "Sample take"
+  },
+  {
+   "file": "out/thumbnail_3.jpg",
+   "score": 3.2,
+   "pass": false,
+   "fails": [
+    "contrast"
+   ],
+   "text": "Sample take"
+  }
+ ]
+}

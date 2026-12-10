@@ -1,0 +1,157 @@
+{
+ "schema": "rushes.qa/2",
+ "pass": true,
+ "gates": {
+  "resolution": true,
+  "av_sync": true,
+  "frame_count": true,
+  "audio_offset": true,
+  "loudness": true,
+  "true_peak": true,
+  "no_clipping": true,
+  "crest": true,
+  "limiter": true,
+  "pause_floor": true,
+  "no_black": true,
+  "pauses": true,
+  "platform_youtube": true,
+  "edl_valid": true,
+  "scan_clean": true,
+  "captions": true,
+  "lint": true
+ },
+ "failed": [],
+ "warned": [],
+ "info": {
+  "resolution": [
+   1920,
+   1080
+  ],
+  "durations": [
+   29.167,
+   29.166
+  ],
+  "frame_count": {
+   "value": 875,
+   "expected": 875,
+   "runtime_frames": 875
+  },
+  "audio_offset_ms": {
+   "value": 0.0,
+   "tolerance": 16.7,
+   "after_intro_s": 0.0
+  },
+  "loudness": {
+   "I": -16.0,
+   "TP": -1.8,
+   "LRA": 1.5,
+   "crest": 13.53,
+   "crest_med": 13.08,
+   "floor_pause": -56.8,
+   "clipped": 0,
+   "target": -16.0,
+   "crest999": 13.03,
+   "limiter_share": 0.0
+  },
+  "black_runs": [],
+  "long_pauses": [],
+  "caption_lint": [],
+  "caption_placement_warnings": [],
+  "lint_hard": [],
+  "lint_soft": [],
+  "vmaf": "not available (this ffmpeg has no libvmaf filter); not a failure"
+ },
+ "file": "./out/master.mp4",
+ "engines": [
+  {
+   "stage": "ingest",
+   "engine": "ffmpeg",
+   "backend": "external program",
+   "version": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+   "licence": "LGPL-2.1+ (GPL-2+ when built with x264/x265, as Debian does)",
+   "isolation": "program"
+  },
+  {
+   "stage": "analyze",
+   "engine": "ffmpeg",
+   "backend": "external program",
+   "version": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+   "licence": "LGPL-2.1+ (GPL-2+ when built with x264/x265, as Debian does)",
+   "isolation": "program"
+  },
+  {
+   "stage": "transcribe",
+   "backend": null,
+   "version": "unrecorded",
+   "licence": "n/a (the take's own transcript file)",
+   "isolation": "inproc",
+   "engine": "sidecar"
+  },
+  {
+   "stage": "transcribe",
+   "engine": "ffmpeg",
+   "backend": "external program",
+   "version": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+   "licence": "LGPL-2.1+ (GPL-2+ when built with x264/x265, as Debian does)",
+   "isolation": "program"
+  },
+  {
+   "stage": "cut",
+   "backend": null,
+   "version": "unrecorded",
+   "licence": "Apache-2.0 (built into Rushes)",
+   "isolation": "inproc",
+   "engine": "words"
+  },
+  {
+   "stage": "cut",
+   "engine": "ffmpeg",
+   "backend": "external program",
+   "version": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+   "licence": "LGPL-2.1+ (GPL-2+ when built with x264/x265, as Debian does)",
+   "isolation": "program"
+  },
+  {
+   "stage": "scan",
+   "engine": "ffmpeg",
+   "backend": "external program",
+   "version": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+   "licence": "LGPL-2.1+ (GPL-2+ when built with x264/x265, as Debian does)",
+   "isolation": "program"
+  },
+  {
+   "stage": "picture",
+   "engine": "ffmpeg",
+   "backend": "external program",
+   "version": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+   "licence": "LGPL-2.1+ (GPL-2+ when built with x264/x265, as Debian does)",
+   "isolation": "program"
+  },
+  {
+   "stage": "audio",
+   "engine": "ffmpeg",
+   "backend": "external program",
+   "version": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+   "licence": "LGPL-2.1+ (GPL-2+ when built with x264/x265, as Debian does)",
+   "isolation": "program"
+  },
+  {
+   "stage": "render",
+   "backend": "encoder h264_vaapi",
+   "version": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+   "licence": "LGPL-2.1+ (GPL-2+ when built with x264/x265, as Debian does)",
+   "isolation": "program",
+   "engine": "ffmpeg",
+   "role": "delivery encode"
+  },
+  {
+   "stage": "qa",
+   "engine": "ffmpeg",
+   "backend": "external program",
+   "version": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+   "licence": "LGPL-2.1+ (GPL-2+ when built with x264/x265, as Debian does)",
+   "isolation": "program"
+  }
+ ],
+ "plugins": []
+}

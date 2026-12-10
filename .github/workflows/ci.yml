@@ -41,6 +41,27 @@ jobs:
           name: e2e-${{ matrix.python }}
           path: /tmp/pytest-of-*/**/out/out/*.json
           if-no-files-found: ignore
+  ui:
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    defaults: {run: {working-directory: ui}}
+    env: {DO_NOT_TRACK: "1", npm_config_fund: "false", npm_config_audit: "false", npm_config_update_notifier: "false"}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: "22.24.0", cache: npm, cache-dependency-path: ui/package-lock.json}
+      - name: Install (lockfile, no install scripts)
+        run: npm ci --ignore-scripts
+      - name: Licence check (production dependencies must be permissive)
+        run: node ../scripts/licence_check_js.mjs --lock package-lock.json
+      - name: Type check
+        run: npx svelte-check --tsconfig ./tsconfig.json --fail-on-warnings
+      - name: Unit and component tests
+        run: npx vitest run --maxWorkers 2
+      - name: Build
+        run: npx vite build
+      - name: Browser smoke tests against the mock server
+        run: npx playwright install --with-deps chromium && npx playwright test
   secrets:
     runs-on: ubuntu-latest
     permissions: {contents: read, pull-requests: read}  # gitleaks-action lists a PR's commits
