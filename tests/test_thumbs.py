@@ -20,10 +20,11 @@ from rushes.engines.ports import BoundEngine
 from rushes.engines.thumbnail_render import THUMBS, ThumbReq, decode_words
 from rushes.templates import BUILTIN_DIR, FONTS_DIR
 from rushes.templates.lint import lint_template
+from rushes.thumbs.context import salient_crop
 from rushes.thumbs.cutout import cutout, upscale
 from rushes.thumbs.layout import draw_mask, occlusion
 from rushes.thumbs.pick import pick_frames
-from rushes.thumbs.score import scorecard
+from rushes.thumbs.score import hash_distance, perceptual_hash, scorecard
 
 from .conftest import has_ffmpeg
 
@@ -66,11 +67,54 @@ def test_scorecard_fails_unreadable_small_text(tmp_path):
     big, words = _text_image(text, 110, (60, 80))
     big.save(tmp_path / "big.png")
     card = scorecard(tmp_path / "big.png", words, _spec(text))
-    assert card["ocr_320"] == 1
+    assert card["ocr_320"] == 1 and card["ocr_168"] == 1
     assert card["contrast_min"] >= 4.5 and card["corner_clear"] and card["greyscale_ok"]
     assert card["words"] == 3 and card["pass"] is True
-    for k in ("ocr_320", "contrast_min", "words", "face_h", "corner_clear", "greyscale_ok", "clutter", "pass", "score"):
+    for k in (
+        "ocr_320",
+        "ocr_168",
+        "contrast_min",
+        "words",
+        "face_h",
+        "corner_clear",
+        "greyscale_ok",
+        "clutter",
+        "pass",
+        "score",
+    ):
         assert k in card
+
+
+def test_salient_screen_crop_removes_synthetic_browser_and_taskbar(monkeypatch):
+    import rushes.thumbs.context as context
+
+    monkeypatch.setattr(context, "tesseract_available", lambda: False)
+    im = Image.new("RGB", (1280, 720), (25, 29, 36))
+    d = ImageDraw.Draw(im)
+    d.rectangle((0, 0, 1279, 92), fill=(224, 226, 230))
+    d.line((0, 92, 1279, 92), fill=(0, 0, 0), width=5)
+    for x in range(24, 800, 92):
+        d.rectangle((x, 22, x + 64, 66), fill=(70, 75, 82))
+    d.rectangle((0, 672, 1279, 719), fill=(12, 15, 20))
+    d.line((0, 671, 1279, 671), fill=(245, 245, 245), width=4)
+    for x in range(24, 440, 58):
+        d.rectangle((x, 684, x + 28, 712), fill=(185, 190, 198))
+    d.rectangle((310, 180, 1030, 580), fill=(243, 245, 248))
+    for y in range(225, 530, 45):
+        d.rectangle((360, y, 930, y + 15), fill=(35, 42, 55))
+    crop, info = salient_crop(im, zoom=2.4)
+    x, y, w, h = info["region"]
+    assert 2.0 <= info["zoom"] <= 3.0 and y >= 90 and y + h <= 674
+    assert crop.size == (w, h) and info["chrome_present"] is False
+
+
+def test_perceptual_hash_distinguishes_different_concepts():
+    a = Image.new("RGB", (320, 180), "black")
+    b = a.copy()
+    ImageDraw.Draw(b).ellipse((40, 20, 260, 170), fill="white")
+    ah, _ = perceptual_hash(a)
+    bh, _ = perceptual_hash(b)
+    assert hash_distance(ah, ah) == 0 and hash_distance(ah, bh) >= 10
 
 
 def test_contrast_measured_behind_glyphs(tmp_path):
@@ -194,7 +238,7 @@ def _clip(tmp_path: Path, seconds: int = 40) -> Path:
 
 
 def test_expression_ear_and_mar_from_landmarks():
-    from rushes.thumbs.pick import LEFT_EYE, RIGHT_EYE, expression
+    from rushes.thumbs.pick import LEFT_EYE, RIGHT_EYE, expression, expression_distance
 
     p = np.zeros((478, 2), np.float32)
 
@@ -209,6 +253,11 @@ def test_expression_ear_and_mar_from_landmarks():
     p[78], p[308], p[13], p[14] = (0, 80), (50, 80), (25, 78), (25, 83)
     m = expression(p, {"mouthSmileLeft": 0.4, "mouthSmileRight": 0.6})
     assert m["ear"] == pytest.approx(3 / 30) and m["mar"] == pytest.approx(5 / 50) and m["smile"] == pytest.approx(0.5)
+    q = p.copy()
+    q[13, 1] -= 4
+    q[14, 1] += 4
+    surprised = expression(q, {"eyeWideLeft": 0.9, "eyeWideRight": 0.9, "browInnerUp": 0.8, "jawOpen": 0.8})
+    assert surprised["surprise"] > 0.8 and expression_distance(m, surprised) > 0.08
 
 
 @ffmpeg_only
@@ -245,6 +294,21 @@ def test_cutout_rgba_and_face_box(tmp_path):
     x0, y0, x1, y1 = info["bbox"]
     assert x0 > 150 and x1 < 490 and y0 >= 0
     assert "face" in info and info["engine"] == "matte/fake-thumbs"
+
+
+def test_thumbnail_skin_finish_stays_faint_and_adds_only_a_soft_rim():
+    from rushes.thumbs.cutout import finish_subject
+
+    rgb = np.full((180, 240, 3), (172, 126, 108), np.uint8)
+    rgb[60:66, 95:145] = (80, 55, 48)  # synthetic eye detail that must survive
+    alpha = np.zeros((180, 240), np.float32)
+    yy, xx = np.mgrid[:180, :240]
+    alpha[((xx - 120) / 70) ** 2 + ((yy - 100) / 95) ** 2 <= 1] = 1.0
+    out, finished_alpha, info = finish_subject(rgb, alpha, [75, 20, 90, 125], 0.12, "#5965f2")
+    delta = np.abs(out.astype(int) - rgb.astype(int))
+    assert info["skin_strength"] == 0.12 and info["relight"] == "broad-key-5pct"
+    assert 0 < delta[alpha > 0.5].mean() < 18 and out[62, 120].mean() < out[90, 120].mean()
+    assert finished_alpha.max() <= 1.0 and (finished_alpha > alpha).sum() < 0.08 * alpha.size
 
 
 # ------------------------------------------------------------------------------------------------- templates + engines
@@ -443,6 +507,16 @@ def _stage_ctx(ctx_factory, tmp_path: Path, face: bool, **values):  # noqa: ANN0
     rush["face_stats"] = {"samples": len(rows), "found": float(face), "present": float(face), "median_box": box, "jitter": 0.0}
     rush["frontal"] = {"share": float(face), "of_faces": float(face), "yaw_max": 0.35, "pitch_max": 0.5}
     write_artifact(ctx.w("analysis.json"), "analysis", {"fps": 2.0, "width": 320, "rushes": {"main": rush}})
+    write_artifact(
+        ctx.w("words.json"),
+        "words",
+        [
+            {"w": "Only", "t0": 1.0, "t1": 1.2},
+            {"w": "3", "t0": 1.3, "t1": 1.4},
+            {"w": "steps", "t0": 1.5, "t1": 1.8},
+            {"w": "needed.", "t0": 1.9, "t1": 2.2},
+        ],
+    )
     return ctx
 
 
@@ -459,9 +533,13 @@ def test_thumbnails_without_face_use_text_layout(ctx_factory, tmp_path):
         assert c["layout"] == "text" and c["face_h"] is None and c["cutout"] is None
         assert c["face_reason"]
         assert Path(c["file"]).is_file() and Path(c["feed"]).is_file()
+        assert Path(c["phone"]).is_file() and Image.open(c["phone"]).size[0] == 168
         assert Image.open(c["feed"]).size[0] == 320
         assert c["engine"] == "thumbnails/pillow"
-        assert {"ocr_320", "contrast_min", "corner_clear", "greyscale_ok", "clutter", "score"} <= set(c)
+        assert {"ocr_320", "ocr_168", "contrast_min", "corner_clear", "greyscale_ok", "clutter", "score"} <= set(c)
+        assert {"face_present", "face_size", "depth_layered", "no_os_chrome", "text_unique", "distinct_pattern"} <= set(
+            c["gates"]
+        )
     assert [c["file"] for c in cards] == [str(ctx.o(f"thumbnail_{i}.jpg")) for i in (1, 2, 3)]
     scores = [(c["pass"], c["score"]) for c in cards]
     assert scores == sorted(scores, reverse=True)  # ranked: thumbnail_1 is the best candidate
@@ -524,8 +602,15 @@ def test_screen_main_thumbnails_use_the_camera_presenter_over_screen_context(ctx
         MATTE._engines.pop(eng.manifest.id, None)  # noqa: SLF001
     cards = read_artifact(ctx.o("thumbnails.json"), "thumbnails")
     assert {c["template"] for c in cards} == {f"thumbnail/{t}" for t in TEMPLATES}
+    assert {c["concept"] for c in cards} == {"brand-face", "screen-callout", "reaction-stat"}
     assert all(c["layout"] == "subject" and c["subject_role"] == "cam" for c in cards)
-    assert all(c["source_t"] is not None and c["context_t"] is not None and c["cutout"] for c in cards)
+    assert all(c["source_t"] is not None and c["cutout"] for c in cards)
+    assert len({c["text"].lower() for c in cards}) == 3
+    screen = next(c for c in cards if c["concept"] == "screen-callout")
+    stat = next(c for c in cards if c["concept"] == "reaction-stat")
+    assert screen["context_t"] is not None and 2.0 <= screen["context"]["zoom"] <= 3.0
+    assert screen["gates"]["no_os_chrome"] and screen["marker"]
+    assert stat["text"].startswith("3 ") and stat["gates"]["stat_grounded"]
 
 
 def test_still_templates_are_exempt_from_the_exit_rule(tmp_path):
@@ -608,7 +693,7 @@ def test_expression_weight_prefers_a_closed_mouth_and_rejects_blinks():
     closed = expression_weight({"ear": 0.30, "mar": 0.05, "smile": None}, ear, mar)
     usual = expression_weight({"ear": 0.30, "mar": 0.20, "smile": None}, ear, mar)
     wide = expression_weight({"ear": 0.30, "mar": 0.35, "smile": None}, ear, mar)
-    assert closed > usual > wide > 0
+    assert closed > usual > wide and wide == 0
     assert expression_weight({"ear": 0.20, "mar": 0.05, "smile": None}, ear, mar) == 0.0  # under 0.75 x median: blink
 
 
@@ -676,14 +761,12 @@ def test_thumbs_key_selects_no_matte_when_no_cutout_can_run(ctx_factory, monkeyp
     assert calls == [] and ctx.w(T.MATTE_FP).read_text().startswith("matte unused")
 
 
-def test_thumbs_cutout_stays_local_unless_matte_is_enabled(ctx_factory, monkeypatch):
-    """matte.enabled = false: the cut-out (key and run) selects with the remote worker off; enabled: the profile's own
-    hardware.remote decides."""
+def test_thumbs_cutout_can_use_configured_remote_when_matte_stage_is_off(ctx_factory, monkeypatch):
+    """The portrait cut-out always lets the matte selector consult a configured remote quality engine."""
     face = [{"t": 1.0, "box": [0.4, 0.2, 0.2, 0.3]}]
     T, ctx, calls, _ = _key_ctx(ctx_factory, monkeypatch, faces=face)
-    monkeypatch.setattr(T, "_cutout_local_gap", lambda c: "")  # this machine can cut out itself
     T._inputs(ctx)
-    assert calls == [{"family": "matte", "remote": "off"}]
+    assert calls == [{"family": "matte", "remote": None}]
     T, ctx, calls, _ = _key_ctx(ctx_factory, monkeypatch, faces=face, **{"matte.enabled": True})
     T._inputs(ctx)
     assert calls == [{"family": "matte", "remote": None}]
@@ -700,17 +783,6 @@ def test_thumbs_matte_fp_names_the_resolved_model(ctx_factory, monkeypatch):
     T._inputs(ctx)
     b = ctx.w(T.MATTE_FP).read_text()
     assert "portrait" in a and "general-lite" in b and a != b
-
-
-# ------------------------------------------------------------------------------------------------- CI2: a missing model
-def test_thumbs_cutout_asks_the_worker_when_this_machine_cannot_cut_out(ctx_factory, monkeypatch):
-    """matte.enabled = false but BiRefNet cannot run here (its model or runtime is missing): the configured worker is
-    consulted after all (the profile's hardware.remote decides), for the key and the run alike."""
-    face = [{"t": 1.0, "box": [0.4, 0.2, 0.2, 0.3]}]
-    T, ctx, calls, _ = _key_ctx(ctx_factory, monkeypatch, faces=face)
-    monkeypatch.setattr(T, "_cutout_local_gap", lambda c: "matte/birefnet needs its model: rushes models fetch x")
-    T._inputs(ctx)
-    assert calls == [{"family": "matte", "remote": None}]
 
 
 def _local_birefnet(ctx_factory, monkeypatch, **values):

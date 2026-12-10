@@ -138,9 +138,9 @@ def plan_family(port: Port, profile, caps: dict | None = None, offered: Callable
 
 
 def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = False) -> BoundEngine:
-    """The engine for ``family`` with its probed backends. ``remote`` overrides ``hardware.remote`` (``"off"``: never
-    ask a remote worker, for a use the profile did not switch on, such as the thumbnails cut-out with matte off).
-    ``probe`` is for cache keys: a busy remote worker is neither waited for nor failed on, and stays in front."""
+    """The engine for ``family`` with its probed backends. ``remote`` overrides ``hardware.remote`` (``"off"`` never
+    asks a remote worker). ``probe`` is for cache keys: a busy worker is neither waited for nor failed on, and stays
+    in front."""
     allow = set(ctx.p("plugins.allow") or [])
     if allow:
         from .subprocess_adapter import discover  # noqa: PLC0415

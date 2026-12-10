@@ -4,7 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
-- Screen-main thumbnails now prefer the analyzed camera presenter as a large cut-out over dimmed salient screen context (`thumbnails.presenter_source`, default `auto`) across split, text-behind and screen-callout templates.
+- Professional thumbnails now select three flattering, distinct CAM expressions across the take, apply a faint deterministic skin/grade/rim finish and portrait matte, crop chrome-free salient screen details at 2-3x, generate unique complementary copy, render brand-face, UI-callout and transcript-stat concepts, and regenerate against recorded face-size, chrome, 320/168 OCR, WCAG contrast and pHash gates.
 - Screen-main edit cuts are always covered outside the decorative move budget by alternating screen reframes with camera-card pulses, or by `layout.transition_s` crossfades when no safe zoom fits (`moves.cover_screen_cuts`, default `true`).
 - The live run view now derives speed and stage ETA from elapsed progress when frames are unavailable, and run ETA from prior stage durations with cold-start cost estimates.
 - Performance: one CPU budget is shared by the stages that run at once and by the decoder, filter, encoder and inference pools inside each stage (`hardware.threads`; thread settings never change cache keys). The analyze proxy decode uses its whole share again (4K analyze about twice as fast as 0.3.0rc1 on the synthetic screen-and-camera bench), face detection in analyze runs in parallel, and each run report records per-stage CPU and GPU utilization (`artifacts/utilization.json`; `rushes bench --utilization`).

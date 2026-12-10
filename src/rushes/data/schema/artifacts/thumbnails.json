@@ -67,6 +67,25 @@
             "minimum": 0,
             "maximum": 1
           },
+          "ocr_168": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "concept": {
+            "enum": [
+              "brand-face",
+              "screen-callout",
+              "reaction-stat"
+            ]
+          },
+          "gates": {
+            "type": "object",
+            "description": "Per-candidate hard gates, including face, depth layering, chrome, unique copy, dual-size OCR, contrast and pattern distance.",
+            "additionalProperties": {
+              "type": "boolean"
+            }
+          },
           "contrast_min": {
             "type": [
               "number",

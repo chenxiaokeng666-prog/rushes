@@ -520,6 +520,7 @@ def build(
     accent: str | None = None,
     detect: Callable[[Image.Image], list | None] | None = None,
     face_max: float = 0.55,
+    focus: list[float] | None = None,
 ) -> tuple[dict, dict[str, Path]]:
     """The scene of one candidate and its canvas files (in ``workdir``). ``frame`` is the real frame (None: a plain
     surface, used when no frame may be shown), ``subject`` its cut-out (RGBA, same size) or None for a text layout,
@@ -553,6 +554,26 @@ def build(
     else:
         s, ox, oy = transform(frame.size, W, H, face, L.get("face") or {})
     bg = place(frame.convert("RGB"), W, H, s, ox, oy)
+    marker = None
+    if focus is not None and L.get("marker"):
+        mx = float(focus[0]) * frame.width * s + ox
+        my = float(focus[1]) * frame.height * s + oy
+        radius = float((L.get("marker") or {}).get("radius", 0.085)) * H
+        line = max(4, round(H * 0.009))
+        d = ImageDraw.Draw(bg)
+        color = hex_rgba(colors["accent"])[:3]
+        d.ellipse((mx - radius, my - radius, mx + radius, my + radius), outline=color, width=line)
+        start = (max(0.04 * W, mx - 2.0 * radius), max(0.08 * H, my - 1.65 * radius))
+        end = (mx - 0.72 * radius, my - 0.70 * radius)
+        d.line((start, end), fill=color, width=line)
+        ux, uy = end[0] - start[0], end[1] - start[1]
+        norm = max(1.0, float(np.hypot(ux, uy)))
+        ux, uy = ux / norm, uy / norm
+        head = 0.28 * radius
+        left = (end[0] - head * ux + 0.55 * head * uy, end[1] - head * uy - 0.55 * head * ux)
+        right = (end[0] - head * ux - 0.55 * head * uy, end[1] - head * uy + 0.55 * head * ux)
+        d.polygon((end, left, right), fill=color)
+        marker = {"kind": "circle-arrow", "x": round(mx, 1), "y": round(my, 1), "radius": round(radius, 1)}
     assets["bg.png"] = workdir / "bg.png"
     bg.save(assets["bg.png"])
     face_out = (
@@ -638,6 +659,7 @@ def build(
         "subject": "subject.png" if use_subject else None,
         "callout": callout,
         "callout_reason": callout_reason,
+        "marker": marker,
         "text_box": tb,
         "panel": panel,
         "lines": lines,

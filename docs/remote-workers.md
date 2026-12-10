@@ -210,8 +210,8 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   probes and wakes a worker at most once, not once per cache key. The command line starts a new process per run, so
   this never goes stale there. A long-lived program that uses Rushes as a library (a service, a notebook) and wants a
   fresh answer after the worker came back or changed calls `rushes.engines.remote.reset_clients()`.
-- **Only stages that asked.** A disabled stage's cache key never contacts the worker, and the thumbnails cut-out uses
-  the worker only when `matte.enabled = true`; with matte off it runs its one still per candidate locally.
+- **Only work that is needed.** A disabled stage's cache key never contacts the worker. The thumbnail cut-out is an
+  independent portrait-matte consumer and may use a configured worker even when the full-video matte stage is off.
 - **One job at a time** per worker. A second client waits for the GPU.
 - **Sleep.** On Windows the worker holds a "system required" power request while a job runs and releases it when the
   job ends, so the machine cannot sleep mid-job and an idle worker never keeps it awake. If it sleeps or the worker

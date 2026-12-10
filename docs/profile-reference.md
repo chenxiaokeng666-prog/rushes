@@ -447,9 +447,13 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `height` | integer | 64.. | Thumbnail height. |
 | `text` | string |  | Text on the thumbnail: a fixed string, "auto" (from the package stage) or "" for none. |
 | `max_words` | integer | 0.. | Scorecard: maximum words of text. |
-| `presenter_source` | string | `auto`, `main`, `cam` | Presenter source for thumbnail cut-outs: auto uses a camera rush with a usable face track when the primary rush has no face, main uses the primary rush, and cam requests the camera but falls back to main when it is unavailable. |
-| `templates` | array |  | Thumbnail templates, one per candidate in turn (<kind>/<style>; built-in: thumbnail/split, thumbnail/text-behind, thumbnail/screen-callout). |
-| `face_range` | array |  | Scorecard: face height as a share of the thumbnail height, [min, max], when a face is shown. |
+| `presenter_source` | string | `auto`, `main`, `cam` | Presenter source for thumbnail cut-outs: auto prefers a dedicated camera rush with a usable face track, main uses the primary rush, and cam requests the camera but falls back to main when it is unavailable. |
+| `templates` | array |  | Thumbnail templates, one per candidate in turn (<kind>/<style>). The professional built-ins are thumbnail/split (face + brand background), thumbnail/screen-callout (chrome-free 2-3x UI crop), and thumbnail/text-behind (reaction + transcript number). |
+| `attempts` | integer | 1..24 | Maximum frame/crop/copy combinations tried for each candidate before keeping its best failed option. |
+| `context_zoom` | array |  | Minimum and maximum screen-context zoom. Chrome is removed before a salient crop in this 2-3x range is chosen. |
+| `skin_finish` | number | 0..0.2 | Very faint thumbnail-only reuse of the deterministic skin smoothing (0 = off; capped at 0.2, never generative). |
+| `min_phash_distance` | integer | 1..64 | Minimum 64-bit perceptual-hash Hamming distance from an earlier candidate; lower refuses near-identical patterns. |
+| `face_range` | array |  | Hard gate: presenter face height as a share of thumbnail height, [min, max] (professional default starts at 40%). |
 | `min_contrast` | number | 1..21 | Scorecard: minimum WCAG contrast of the text against the pixels behind its glyphs. |
 
 ## [shorts]

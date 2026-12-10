@@ -1,27 +1,27 @@
 """thumbnails: real frames, real cut-outs, HTML templates, a feed-size scorecard (DESIGN 10.17, ADR 0010).
 
-1. **Pick** (`rushes.thumbs.pick`): frames inside the kept pieces with eye contact relative to the take's median pose,
-   a good face size and sharpness, from the analyze stage's face track; frames inside a redaction window
-   (``work/redact.json``, when present) are never candidates. With no face in the take, sharp, well-exposed frames.
+1. **Pick** (`rushes.thumbs.pick`): flattering, distinct expressions across the whole presenter rush, scored for
+   eye contact, open eyes, a resting mouth, sharpness, exposure, motion clarity and transcript pauses. Redacted
+   moments are never candidates.
 2. **Cut out** (`rushes.thumbs.cutout`): the subject of each picked frame through the ``matte`` port on one still,
    when the frame has a face and a matte engine can run; otherwise the candidate is a text layout (the reason is
    recorded).
-3. **Compose** (`rushes.thumbs.layout`) one candidate per template in ``thumbnails.templates`` (different templates
-   for different candidates), rendered by the ``thumbnails`` port (``thumbnails.engine``: HyperFrames still, else
-   Pillow) with a mask pass that locates every glyph.
-4. **Score** (`rushes.thumbs.score`) at full size and at 320 px; candidates are ranked (passing first, then score) and
-   written as ``out/thumbnail_1.jpg`` (the best) ... with ``out/thumbnails.json``. Faces are never generated,
-   restored, relit or upscaled.
+3. **Compose** (`rushes.thumbs.layout`) three different concepts: a clean brand surface, a 2--3x chrome-free screen
+   detail with a marker, and a transcript-backed reaction/stat. Text is depth-layered with the real cut-out.
+4. **Gate** (`rushes.thumbs.score`) face size, chrome, unique copy, OCR at 320/168 px, local contrast and pHash
+   distance; a failing concept retries the next frame/crop/copy and records every attempt in ``thumbnails.json``.
+   Faces are never generated or restored.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageEnhance
+from PIL import Image
 
 from .. import redact
 from ..artifacts import read_artifact, write_artifact
@@ -29,42 +29,27 @@ from ..contract import RushesError
 from ..engines.ports import BoundEngine
 from ..engines.thumbnail_render import ThumbReq, font_file
 from ..models import degraded
-from ..phrases import NEUTRAL_TITLE
 from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..templates import BUILTIN_DIR, FONTS_DIR, load_spec, resolve
 from ..templates.lint import lint_template
+from ..thumbs.context import salient_crop, tesseract_available
 from ..thumbs.cutout import cutout
 from ..thumbs.layout import build, decode_words, occlusion, public_words
 from ..thumbs.pick import pick_frames
-from ..thumbs.score import FEED_W, plain, scorecard
+from ..thumbs.score import FEED_W, hash_distance, perceptual_hash, plain, scorecard
 from ..util import log, run
 
 DIR = "thumbs"
 FACE_NEAR_S = 0.6  # a pick uses the face track sample at most this far away
+NUMBER = re.compile(r"^(?:[$€£]?\d[\d,.]*(?:%|x)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand)$", re.I)
 
 
 MATTE_FP = "thumbs_matte.fp"  # the cut-out's matte engine fingerprint, as a key input (see `_matte_fp_file`)
 
 
-def _cutout_local_gap(ctx: Ctx) -> str:
-    """Why this machine cannot cut out a subject itself with the profile's matte engine (BiRefNet without onnxruntime
-    or without its model), or "" when it can (or the engine is not BiRefNet: its own probe decides)."""
-    choice = ctx.p("matte.engine", "auto") or "auto"
-    if choice not in ("auto", "birefnet", "matte/birefnet"):
-        return ""
-    from ..engines.matte_birefnet import unavailable_reason  # noqa: PLC0415
-
-    return unavailable_reason(str(ctx.p("matte.params.model", "auto") or "auto"), "cpu")
-
-
 def _cutout_matte(ctx: Ctx) -> BoundEngine:
-    """The matte engine for the cut-out. With ``matte.enabled = false`` the profile never asked for matting, so a
-    remote worker is consulted only when it helps: when this machine cannot run the cut-out itself (`_cutout_local_gap`:
-    BiRefNet's runtime or model missing), the profile's remote settings apply; otherwise one still per candidate is
-    cheap here (``hardware.remote`` off for this selection). With matte on, the profile's own remote settings apply,
-    as for the matte stage."""
-    helps = ctx.p("matte.enabled", False) or bool(_cutout_local_gap(ctx))
-    return ctx.engines.select("matte", remote=None if helps else "off")
+    """Best configured matte engine for a portrait still, including a configured remote BiRefNet worker."""
+    return ctx.engines.select("matte", remote=None)
 
 
 def _cutout_missing(ctx: Ctx, matte: BoundEngine) -> str | None:
@@ -175,8 +160,16 @@ def usable(t: float, pieces: list[dict], redacted: list[tuple[float, float]], ma
     return kept and not any(a - margin <= t <= b + margin for a, b in redacted)
 
 
-def candidate_analysis(ctx: Ctx, edl: dict, ing: dict, redacted: list[tuple[float, float]], role: str = "main") -> dict:
-    """One rush's analysis limited to usable times (kept, not redacted); a 1 s grid when there is no analysis."""
+def candidate_analysis(
+    ctx: Ctx,
+    edl: dict,
+    ing: dict,
+    redacted: list[tuple[float, float]],
+    role: str = "main",
+    *,
+    whole_take: bool = False,
+) -> dict:
+    """One rush's analysis; presenter portraits use the whole take, screen context stays in kept footage."""
     ana = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else {}
     main = dict(((ana.get("rushes") or {}).get(role)) or {})
     off = float((ing.get("offsets") or {}).get(role, main.get("offset", 0.0)) or 0.0)
@@ -184,19 +177,23 @@ def candidate_analysis(ctx: Ctx, edl: dict, ing: dict, redacted: list[tuple[floa
     if not main:
         grid = [{"t": round(t, 3), "value": 0.0} for p in pieces for t in np.arange(p["src0"] + 0.5, p["src1"], 1.0)]
         main = {"rush": Path(ing[role]).name, "offset": off, "faces": [], "activity": grid, "face_reason": "no analysis"}
-    main["faces"] = [s for s in main.get("faces") or [] if usable(float(s["t"]), pieces, redacted)]
-    main["activity"] = [a for a in main.get("activity") or [] if usable(float(a["t"]), pieces, redacted)]
+    if whole_take:
+        main["faces"] = [s for s in main.get("faces") or [] if not any(a - 0.2 <= float(s["t"]) <= b + 0.2 for a, b in redacted)]
+        main["activity"] = [
+            a for a in main.get("activity") or [] if not any(x - 0.2 <= float(a["t"]) <= y + 0.2 for x, y in redacted)
+        ]
+    else:
+        main["faces"] = [s for s in main.get("faces") or [] if usable(float(s["t"]), pieces, redacted)]
+        main["activity"] = [a for a in main.get("activity") or [] if usable(float(a["t"]), pieces, redacted)]
     return {"fps": ana.get("fps", 1.0), "rushes": {role: main}}
 
 
 def presenter_role(ctx: Ctx, ing: dict, ana: dict) -> str:
-    """The rush that supplies the cut-out. Auto uses cam when main has no face; an explicit cam request falls back."""
+    """The rush that supplies the cut-out. Auto prefers the dedicated camera whenever it has a face track."""
     source = str(ctx.p("thumbnails.presenter_source", "auto") or "auto")
-    main = (ana.get("rushes") or {}).get("main") or {}
     cam = (ana.get("rushes") or {}).get("cam") or {}
-    main_ok = any(s.get("box") for s in main.get("faces") or [])
     cam_ok = bool(ing.get("cam")) and any(s.get("box") for s in cam.get("faces") or [])
-    return "cam" if cam_ok and (source == "cam" or (source == "auto" and not main_ok)) else "main"
+    return "cam" if cam_ok and source in ("auto", "cam") else "main"
 
 
 def context_frames(analysis: dict, rush: Path, n: int, words: list[dict] | None = None) -> list[float]:
@@ -233,20 +230,87 @@ def _face_at(track: list[dict], take_t: float) -> list[float] | None:
     return min(near, key=lambda s: abs(float(s["t"]) - take_t))["box"] if near else None
 
 
-def _text(ctx: Ctx, T: dict) -> str:
-    text = str(T["text"])
+def _title(ctx: Ctx) -> str:
+    meta = read_artifact(ctx.o("meta.json"), "meta") if ctx.o("meta.json").exists() else {}
+    return str((meta.get("snippet") or {}).get("title") or "")
+
+
+def _text_options(ctx: Ctx, T: dict, title: str) -> tuple[list[str], str | None]:
+    """Distinct 2--4 word proposals; a configured override is first but may be assigned to only one concept."""
+    configured = None
     ed = (ctx.edits().get("thumbnail") or {}) if (ctx.take / "edits.json").exists() else {}
     if ed.get("text"):
-        text = str(ed["text"])
-    elif text == "auto":
-        tt = read_artifact(ctx.w("thumb_text.json"), "thumb_text") if ctx.w("thumb_text.json").exists() else []
-        if tt:
-            text = tt[0]
-        else:  # no text from package: the title, if short enough to read at feed size (never the neutral title)
-            meta = read_artifact(ctx.o("meta.json"), "meta") if ctx.o("meta.json").exists() else {}
-            title = (meta.get("snippet") or {}).get("title", "")
-            text = title if len(title.split()) <= int(T["max_words"]) and title != NEUTRAL_TITLE else ""
-    return " ".join(text.split()[: int(T["max_words"])])
+        configured = str(ed["text"])
+    elif str(T["text"]) not in ("", "auto"):
+        configured = str(T["text"])
+    proposed = read_artifact(ctx.w("thumb_text.json"), "thumb_text") if ctx.w("thumb_text.json").exists() else []
+    raw = ([configured] if configured else []) + list(proposed)
+    title_words = {w.lower() for w in re.findall(r"[\w'-]+", title)} - {"a", "the", "i", "my", "to", "of"}
+    out = []
+    for text in raw:
+        clean = " ".join(str(text).split()[: int(T["max_words"])])
+        words = re.findall(r"[\w$€£%.'-]+", clean)
+        if not 2 <= len(words) <= int(T["max_words"]):
+            continue
+        if {w.lower() for w in words} & title_words and clean != configured:
+            continue
+        if clean.lower() not in {x.lower() for x in out}:
+            out.append(clean)
+    # Package normally supplies four; this keeps direct stage tests and old cached artifacts deterministic.
+    for text in ("Look closer", "The key detail", "What changed", "The real result", "Before you start"):
+        if len(out) >= 6:
+            break
+        words = set(re.findall(r"[\w'-]+", text.lower()))
+        if words & title_words or text.lower() in {x.lower() for x in out}:
+            continue
+        out.append(text)
+    return out, (" ".join(configured.split()[: int(T["max_words"])]) if configured else None)
+
+
+def quantity_text(words: list[dict], title: str, max_words: int = 4) -> tuple[str | None, dict | None]:
+    """A 2--4 word phrase beginning with a quantity actually spoken in the transcript."""
+    title_words = {w.lower() for w in re.findall(r"[\w$€£%.,'-]+", title)}
+    for i, row in enumerate(words):
+        token = str(row.get("w") or "").strip("!?;:")
+        bare = token.rstrip(".")
+        if not NUMBER.match(bare) or bare.lower() in title_words:
+            continue
+        phrase = [bare]
+        for nxt in words[i + 1 : i + max_words]:
+            word = str(nxt.get("w") or "").strip()
+            clean = word.strip(".,!?;:")
+            if clean:
+                phrase.append(clean)
+            if word.endswith((".", "?", "!")) or len(phrase) >= max_words:
+                break
+        if len(phrase) >= 2:
+            text = " ".join(phrase[:max_words])
+            return text, {"word": str(row.get("w") or ""), "t0": row.get("t0"), "t1": row.get("t1")}
+    return None, None
+
+
+def brand_background(size: tuple[int, int], accent: str | None, variant: int = 0) -> Image.Image:
+    """Clean dark surface with a restrained brand-colour glow; no source desktop is visible."""
+    W, H = size
+    h = (accent or "#5965f2").lstrip("#")
+    color = np.array([int(h[i : i + 2], 16) for i in (0, 2, 4)], np.float32)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    cx = (0.82 if variant % 2 == 0 else 0.18) * W
+    cy = (0.22 if variant % 3 == 0 else 0.78) * H
+    glow = np.exp(-(((xx - cx) / max(1, 0.55 * W)) ** 2 + ((yy - cy) / max(1, 0.75 * H)) ** 2))
+    base = np.array([9, 12, 20], np.float32)
+    arr = base + glow[..., None] * (0.20 * color + 5) + (yy / max(1, H - 1))[..., None] * 5
+    return Image.fromarray(np.clip(np.rint(arr), 0, 255).astype(np.uint8), "RGB")
+
+
+def readable_accent(accent: str | None) -> str:
+    """Lift a brand accent enough to remain legible on the dark surface while preserving its hue."""
+    h = str(accent or "#5965f2").lstrip("#")
+    if len(h) != 6:
+        h = "5965f2"
+    color = np.array([int(h[i : i + 2], 16) for i in (0, 2, 4)], np.float32)
+    lifted = np.rint(color * 0.38 + 255 * 0.62).astype(int)
+    return "#" + "".join(f"{v:02x}" for v in lifted)
 
 
 def assign_frames(specs: list[dict], picks: list[float], track: list[dict], off: float) -> list[float | None]:
@@ -306,9 +370,9 @@ def _grab(src: str, t: float, dst: Path) -> Path:
     writes=["work/thumbs/**", f"work/{MATTE_FP}", "out/thumbnail_*.jpg"],
 )
 def thumbnails(ctx: Ctx) -> None:
-    """Real frames, real cut-outs, HTML templates; every candidate scored at feed size and ranked."""
+    """Three distinct professional concepts, regenerated through the next frame/crop/copy option until their gates pass."""
     T = ctx.profile.section("thumbnails")
-    n = int(T["count"])
+    n, attempts = int(T["count"]), int(T.get("attempts", 6))
     work = ctx.w(DIR)
     shutil.rmtree(work, ignore_errors=True)
     for old in ctx.o("thumbnails.json").parent.glob("thumbnail_*.jpg"):
@@ -322,27 +386,33 @@ def thumbnails(ctx: Ctx) -> None:
     redacted = redaction_windows(ctx, edl["pieces"])
     raw_ana = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else {}
     role = presenter_role(ctx, ing, raw_ana)
-    ana = candidate_analysis(ctx, edl, ing, redacted, role)
+    ana = candidate_analysis(ctx, edl, ing, redacted, role, whole_take=True)
     presenter = ana["rushes"][role]
     off = float(presenter.get("offset") or 0.0)
     rush = Path(ing[role])
     context_ana = candidate_analysis(ctx, edl, ing, redacted, "main")
     context_rush = Path(ing["main"])
-    words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else None
-    picks = pick_frames(ana, rush, n, words=words)
-    backgrounds = context_frames(context_ana, context_rush, n, words=words)
+    transcript = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
+    pool_n = max(n, n * attempts)
+    picks = pick_frames(ana, rush, pool_n, words=transcript)
+    backgrounds = context_frames(context_ana, context_rush, pool_n, words=transcript)
     ed = (ctx.edits().get("thumbnail") or {}) if (ctx.take / "edits.json").exists() else {}
-    if ed.get("frame") is not None and usable(float(ed["frame"]), edl["pieces"], redacted):
-        picks = [float(ed["frame"]) + off, *[p for p in picks if abs(p - float(ed["frame"]) - off) > 0.5]][:n]
+    if ed.get("frame") is not None and not any(a <= float(ed["frame"]) <= b for a, b in redacted):
+        manual = float(ed["frame"]) + off
+        picks = [manual, *[p for p in picks if abs(p - manual) > 0.5]][:pool_n]
     no_frame_reason = None
     if not picks:
-        no_frame_reason = "every candidate frame is inside a redaction window" if redacted else "no usable frame"
-        log(f"thumbnails: {no_frame_reason}; text layouts on a plain surface")
-    text = _text(ctx, T)
+        no_frame_reason = "every presenter frame is inside a redaction window" if redacted else "no usable presenter frame"
+        log(f"WARNING: thumbnails: {no_frame_reason}; face gates will fail")
+    title = _title(ctx)
+    texts, configured = _text_options(ctx, T, title)
+    stat_text, stat_source = quantity_text(transcript, title, int(T["max_words"]))
     B = ctx.profile.section("brand_values")
     family, fdir = str(B.get("font") or ""), str(B.get("font_dir") or "")
     font = font_file(family, fdir)
-    accent = B.get("accent_color") or None
+    brand_accent = B.get("accent_color") or "#5965f2"
+    accent = readable_accent(brand_accent)
+    main_size = (max(1, int(ing.get("width") or W)), max(1, int(ing.get("height") or H)))
     names = list(T["templates"])
     if not names:
         raise RushesError("profile_invalid", "thumbnails.templates is empty", fix='e.g. ["thumbnail/split"]')
@@ -355,103 +425,216 @@ def thumbnails(ctx: Ctx) -> None:
         tdirs.append((name, d, load_spec(d)))
     engine = ctx.engines.select("thumbnails")
     face_track = [s for s in presenter.get("faces") or [] if s.get("box")]
-    matte, matte_reason = None, None
+    matte, matte_reason = (None, None)
+    matte_params: dict[str, dict] = {}
     if face_track and picks:
         matte, matte_reason = _cutout_engine(ctx)
-    base_reason = presenter.get("face_reason") or ("no face in the kept footage" if not face_track else None)
+        if matte is not None:
+            matte_params = {backend: matte.params(ctx, backend) for backend in matte.backends}
+            if matte.local is not None:
+                matte_params.update({backend: matte.local.params(ctx, backend) for backend in matte.local.backends})
+    base_reason = presenter.get("face_reason") or ("no face in the whole camera take" if not face_track else None)
+    if not tesseract_available():
+        log("WARNING: thumbnails: pytesseract/Tesseract unavailable; screen chrome and text density use geometry heuristics")
+    if stat_text is None:
+        log(
+            "WARNING: thumbnails: transcript has no usable quantity; the reaction-stat concept uses a non-numeric fallback and fails stat_grounded"
+        )
     cuts: dict[float, tuple[Path, dict] | None] = {}
+    chosen_hashes: list[str] = []
+    chosen_texts: set[str] = set()
     cards = []
-    order = assign_frames([tdirs[i % len(tdirs)][2] for i in range(n)], picks, face_track, off)
-    context_order = [backgrounds[i % len(backgrounds)] if backgrounds else None for i in range(n)]
+    zooms = [float(v) for v in T.get("context_zoom", [2.0, 3.0])]
+    min_hash = int(T.get("min_phash_distance", 10))
     for i in range(n):
         name, tdir, spec = tdirs[i % len(tdirs)]
-        t, context_t = order[i], context_order[i]
-        cdir = work / f"cand_{i + 1}"
-        frame_img, subject, face_px, cut_info, reason = None, None, None, None, no_frame_reason or base_reason
-        if t is not None:
-            fpath = _grab(str(rush), t, work / f"{role}_{t:.3f}.png")
-            bg_path = _grab(str(context_rush), context_t, work / f"main_{context_t:.3f}.png") if context_t is not None else fpath
-            frame_img = Image.open(bg_path).convert("RGB")
-            if role == "cam":
-                frame_img = ImageEnhance.Brightness(frame_img).enhance(0.72)
-            subject_frame = Image.open(fpath).convert("RGB")
-            fw, fh = subject_frame.size
-            box = _face_at(face_track, t - off)
-            if box is not None:
-                face_px = [box[0] * fw, box[1] * fh, box[2] * fw, box[3] * fh]
-                if matte is None:
-                    reason = matte_reason or "no matte engine"
-                else:
-                    if t not in cuts:
-                        try:
-                            cuts[t] = cutout(fpath, matte)
-                        except RushesError as e:
-                            cuts[t] = None
-                            log(f"thumbnails: cut-out at {t:.2f} s failed: {e.message}")
-                            mid = _cutout_missing(ctx, matte)  # the worker fell back here, where the model is missing
-                            if mid:
-                                degraded(ctx, [mid], "thumbnails: no subject cut-out (text layouts only)")
-                    got = cuts[t]
-                    if got is None or got[1].get("reason"):
-                        reason = (got[1].get("reason") if got else None) or "the cut-out failed"
+        concept = str(spec.get("concept") or ("brand-face", "screen-callout", "reaction-stat")[i % 3])
+        pool = [x for x in texts if configured is None or i == 0 or x != configured]
+        if concept == "reaction-stat" and stat_text:
+            pool = [stat_text, *[x for x in pool if x.lower() != stat_text.lower()]]
+        if not pool:
+            pool = [""]
+        history, best = [], None
+        for attempt in range(max(1, attempts)):
+            t = picks[(i + attempt * max(1, n)) % len(picks)] if picks else None
+            context_t = backgrounds[(i + attempt) % len(backgrounds)] if backgrounds else None
+            text = stat_text if concept == "reaction-stat" and stat_text else pool[(i + attempt) % len(pool)]
+            cdir = work / f"cand_{i + 1}" / f"attempt_{attempt + 1}"
+            frame_img = subject = face_px = cut_info = context_info = focus = None
+            reason = no_frame_reason or base_reason
+            subject_frame = None
+            if t is not None:
+                fpath = _grab(str(rush), t, work / f"{role}_{t:.3f}.png")
+                subject_frame = Image.open(fpath).convert("RGB")
+                fw, fh = subject_frame.size
+                box = _face_at(face_track, t - off)
+                if box is not None:
+                    face_px = [box[0] * fw, box[1] * fh, box[2] * fw, box[3] * fh]
+                    if matte is None:
+                        reason = matte_reason or "no matte engine"
                     else:
-                        subject = Image.open(got[0])
-                        cut_info = {k: v for k, v in got[1].items() if k != "file"} | {"file": str(got[0])}
-                        if got[1].get("face"):
-                            face_px = got[1]["face"]
-                        if role != "main" or subject.size != frame_img.size:
-                            subject, face_px = subject_on_frame(subject, face_px, frame_img.size)
-                        reason = None
-            elif not reason:
-                reason = "no face at this frame"
-        face_max = float(T["face_range"][1])
-        scene, assets = build(spec, frame_img, subject, face_px, text, cdir, W, H, font=font, accent=accent, face_max=face_max)
-        if scene["reasons"].get("layout"):
-            reason = scene["reasons"]["layout"]
-        res = engine.run(ThumbReq(tdir, scene, assets, W, H, family, fdir), ctx)
-        words = decode_words(res.mask, scene)
-        png = cdir / "thumb.png"
-        shutil.copyfile(res.png, png)
-        shutil.rmtree(Path(res.png).parent, ignore_errors=True)
-        spec_s = {"text": text, "max_words": T["max_words"], "min_contrast": T["min_contrast"], "face_range": T["face_range"]}
-        card = scorecard(png, words, spec_s | {"face_box": scene["face_box"]})
-        sub_a = np.asarray(Image.open(assets["subject.png"]))[..., 3] / 255.0 if scene.get("subject") else None
-        occ = occlusion(words, sub_a) if scene["depth"] == "behind" else scene["occlusion"]
-        if occ["max_letter_hidden"] > 0.30 or occ["first_letter_hidden"] > 0:
-            card["pass"] = False
-            card["fails"].append("occlusion")
-        feed = cdir / "feed_320.jpg"
-        im = Image.open(png)
-        im.resize((FEED_W, round(H * FEED_W / W)), Image.LANCZOS).save(feed, quality=92)
-        card.update(
-            template=name,
-            layout=scene["layout"],
-            depth=scene["depth"],
-            depth_reason=scene["reasons"].get("depth"),
-            occlusion=occ,
-            engine=engine.manifest.id,
-            text=text,
-            source_t=round(t, 3) if t is not None else None,
-            context_t=round(context_t, 3) if context_t is not None else None,
-            subject_role=role if scene["layout"] == "subject" else None,
-            cutout=cut_info,
-            face_reason=reason if scene["layout"] == "text" else None,
-            callout=scene.get("callout"),
-            word_boxes=public_words(words),
-            _png=str(png),
-            _feed=str(feed),
-        )
-        cards.append(card)
+                        if t not in cuts:
+                            try:
+                                cuts[t] = cutout(
+                                    fpath,
+                                    matte,
+                                    face_box=face_px,
+                                    skin_strength=float(T.get("skin_finish", 0.12)),
+                                    accent=brand_accent,
+                                    engine_params=matte_params,
+                                )
+                            except RushesError as e:
+                                cuts[t] = None
+                                log(f"thumbnails: cut-out at {t:.2f} s failed: {e.message}")
+                                mid = _cutout_missing(ctx, matte)
+                                if mid:
+                                    degraded(ctx, [mid], "thumbnails: no professional subject cut-out")
+                        got = cuts[t]
+                        if got is None or got[1].get("reason"):
+                            reason = (got[1].get("reason") if got else None) or "the cut-out failed"
+                        else:
+                            subject = Image.open(got[0]).convert("RGBA")
+                            cut_info = {k: v for k, v in got[1].items() if k != "file"} | {"file": str(got[0])}
+                            face_px = got[1].get("face") or face_px
+                            reason = None
+                elif not reason:
+                    reason = "no face at this frame"
+            if concept == "screen-callout" and context_t is not None:
+                bg_path = _grab(str(context_rush), context_t, work / f"main_{context_t:.3f}.png")
+                source = Image.open(bg_path).convert("RGB")
+                lo, hi = min(zooms), max(zooms)
+                zoom = lo + (hi - lo) * (attempt % max(1, attempts)) / max(1, attempts - 1)
+                frame_img, context_info = salient_crop(source, zoom=zoom, aspect=W / H)
+                frame_img = frame_img.resize(main_size, Image.LANCZOS)
+                focus = context_info["focus"]
+            elif subject_frame is not None:
+                frame_img = brand_background(main_size, brand_accent, i + attempt)
+            else:
+                frame_img = brand_background(main_size, brand_accent, i + attempt)
+            if subject is not None and face_px is not None and subject.size != frame_img.size:
+                subject, face_px = subject_on_frame(subject, face_px, frame_img.size)
+            scene, assets = build(
+                spec,
+                frame_img,
+                subject,
+                face_px,
+                text,
+                cdir,
+                W,
+                H,
+                font=font,
+                accent=accent,
+                face_max=float(T["face_range"][1]),
+                focus=focus,
+            )
+            if scene["reasons"].get("layout"):
+                reason = scene["reasons"]["layout"]
+            res = engine.run(ThumbReq(tdir, scene, assets, W, H, family, fdir), ctx)
+            rendered_words = decode_words(res.mask, scene)
+            png = cdir / "thumb.png"
+            shutil.copyfile(res.png, png)
+            shutil.rmtree(Path(res.png).parent, ignore_errors=True)
+            spec_s = {
+                "text": text,
+                "max_words": T["max_words"],
+                "min_contrast": T["min_contrast"],
+                "face_range": T["face_range"],
+                "face_box": scene["face_box"],
+                "require_face": True,
+            }
+            card = scorecard(png, rendered_words, spec_s)
+            sub_a = np.asarray(Image.open(assets["subject.png"]))[..., 3] / 255.0 if scene.get("subject") else None
+            occ = occlusion(rendered_words, sub_a) if scene["depth"] == "behind" else scene["occlusion"]
+            if occ["max_letter_hidden"] > 0.30 or occ["first_letter_hidden"] > 0:
+                card["fails"].append("occlusion")
+            phash, phash_engine = perceptual_hash(png)
+            distances = [hash_distance(phash, old) for old in chosen_hashes]
+            normalized = " ".join(re.findall(r"[\w$€£%'-]+", text.lower()))
+            title_words = set(re.findall(r"[\w$€£%'-]+", title.lower())) - {"a", "the", "i", "my", "to", "of"}
+            text_words = set(normalized.split())
+            gates = {
+                "face_present": scene["layout"] == "subject" and scene["face_box"] is not None,
+                "face_size": card["face_h"] is not None
+                and float(T["face_range"][0]) <= card["face_h"] <= float(T["face_range"][1]),
+                "depth_layered": scene["depth"] == "behind"
+                and 0.05 <= occ["max_letter_hidden"] <= 0.30
+                and occ["first_letter_hidden"] == 0.0,
+                "no_os_chrome": context_info is None or not context_info["chrome_present"],
+                "screen_context": concept != "screen-callout" or context_info is not None,
+                "text_2_to_4_words": 2 <= len(normalized.split()) <= int(T["max_words"]),
+                "text_unique": bool(normalized) and normalized not in chosen_texts,
+                "complements_title": not bool(text_words & title_words),
+                "ocr_320": card["ocr_320"] == 1.0,
+                "ocr_168": card["ocr_168"] == 1.0,
+                "text_contrast": (card["contrast_min"] or 0.0) >= float(T["min_contrast"]),
+                "distinct_pattern": not distances or min(distances) >= min_hash,
+                "stat_grounded": concept != "reaction-stat"
+                or (stat_source is not None and NUMBER.match(text.split()[0]) is not None),
+            }
+            extra_fails = [k for k, ok in gates.items() if not ok]
+            card["fails"] = list(dict.fromkeys([*card["fails"], *extra_fails]))
+            card["pass"] = not card["fails"]
+            card.update(
+                template=name,
+                concept=concept,
+                layout=scene["layout"],
+                depth=scene["depth"],
+                depth_reason=scene["reasons"].get("depth"),
+                occlusion=occ,
+                engine=engine.manifest.id,
+                text=text,
+                source_t=round(t, 3) if t is not None else None,
+                context_t=round(context_t, 3) if context_t is not None and concept == "screen-callout" else None,
+                subject_role=role if scene["layout"] == "subject" else None,
+                cutout=cut_info,
+                face_reason=reason if scene["layout"] == "text" else None,
+                context=context_info,
+                marker=scene.get("marker"),
+                stat_source=stat_source if concept == "reaction-stat" else None,
+                gates=gates,
+                perceptual_hash=phash,
+                perceptual_hash_engine=phash_engine,
+                perceptual_hash_distances=distances,
+                word_boxes=public_words(rendered_words),
+                _png=str(png),
+            )
+            history.append(
+                {
+                    "attempt": attempt + 1,
+                    "source_t": card["source_t"],
+                    "context_t": card["context_t"],
+                    "text": text,
+                    "gates": gates,
+                    "fails": card["fails"],
+                    "score": card["score"],
+                }
+            )
+            quality = (sum(gates.values()), card["score"])
+            if best is None or quality > best[0]:
+                best = (quality, card)
+            if card["pass"]:
+                best = (quality, card)
+                break
+        assert best is not None
+        chosen = best[1]
+        chosen["attempts"] = history
+        chosen["regenerated"] = len(history) - 1
+        cards.append(chosen)
+        chosen_hashes.append(chosen["perceptual_hash"])
+        chosen_texts.add(" ".join(re.findall(r"[\w$€£%'-]+", chosen["text"].lower())))
     cards.sort(key=lambda c: (c["pass"], c["score"]), reverse=True)
     for k, c in enumerate(cards, 1):
         dst = ctx.o(f"thumbnail_{k}.jpg")
-        Image.open(c.pop("_png")).convert("RGB").save(dst, quality=92)
+        im = Image.open(c.pop("_png")).convert("RGB")
+        im.save(dst, quality=92)
         feed = ctx.w(DIR) / f"thumbnail_{k}_320.jpg"
-        shutil.move(c.pop("_feed"), feed)
-        c["file"], c["feed"] = str(dst), str(feed)
+        phone = ctx.w(DIR) / f"thumbnail_{k}_168.jpg"
+        im.resize((FEED_W, round(H * FEED_W / W)), Image.LANCZOS).save(feed, quality=92)
+        im.resize((168, round(H * 168 / W)), Image.LANCZOS).save(phone, quality=92)
+        c["file"], c["feed"], c["phone"] = str(dst), str(feed), str(phone)
         ctx.events.preview(dst)
     write_artifact(ctx.o("thumbnails.json"), "thumbnails", plain(cards))
     passed = sum(c["pass"] for c in cards)
     log(
-        f"thumbnails: {len(cards)} candidates ({passed} pass), engine {engine.manifest.id}" + (f", text '{text}'" if text else "")
+        f"thumbnails: {len(cards)} distinct concepts ({passed} pass), engine {engine.manifest.id}, {sum(c['regenerated'] for c in cards)} regeneration(s)"
     )
