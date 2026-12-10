@@ -267,6 +267,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 |---|---|---|---|
 | `enabled` | boolean |  | Place the camera over the screen in a bottom corner that keeps clear of the action (screen formats); registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on. |
 | `style` | string | `rounded`, `circle`, `cutout` | camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte stage, falls back to rounded per sentence group without one). |
+| `corner` | string | `auto`, `bottom-left`, `bottom-right`, `top-left`, `top-right`, `left`, `right` | camoverlay: auto uses the speaker's face yaw, with screen busyness as the tie-break and move rule; an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the corresponding bottom corner. |
 | `size` | number | 0.05..0.6 | camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across). |
 | `margin` | number | 0..0.2 | camoverlay: gap to the frame edges as a share of the frame width. |
 | `face_share` | number | 0.1..0.9 | camoverlay: face height as a share of the rounded frame's height (the framing is relative to the face). |

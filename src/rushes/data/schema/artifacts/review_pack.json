@@ -799,6 +799,23 @@
           "ref": {
             "type": "string",
             "description": "the owning stage's overlay id (work/overlays/<owner>.json)"
+          },
+          "corner": {
+            "enum": [
+              "bottom-left",
+              "bottom-right",
+              "top-left",
+              "top-right"
+            ],
+            "description": "The camera overlay corner chosen for this span, when the owner records one."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the owner chose this placement."
+          },
+          "params": {
+            "type": "object",
+            "description": "Profile values a review change can use to override this overlay decision."
           }
         },
         "additionalProperties": false

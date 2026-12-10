@@ -32,7 +32,10 @@ from ..ffpipe import Pipe
 
 STYLES = ("rounded", "circle", "cutout")
 SIDES = ("right", "left")
+CORNER_VALUES = ("auto", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right")
+CORNERS = ("bottom-left", "bottom-right", "top-left", "top-right")
 DEFAULT_SIDE = "right"
+GAZE_YAW = 0.1  # below this magnitude the pose is effectively frontal, so screen busyness breaks the tie
 
 # Framing, relative to the median face box (so it fits any person, camera and distance).
 ROUNDED_ASPECT = 16 / 9
@@ -128,12 +131,20 @@ def corner_size(style: str, crop: Sequence[float], size: float, W: int, H: int) 
     return w, h
 
 
-def corner_xy(style: str, side: str, w: int, h: int, margin: float, W: int, H: int) -> tuple[int, int]:
-    """Top-left of the overlay in a bottom corner, ``margin`` of the frame width from the edges; the cut-out stands on
-    the bottom edge."""
+def normalise_corner(corner: str) -> str:
+    """Canonical explicit corner; the short aliases mean bottom-left / bottom-right."""
+    return {"left": "bottom-left", "right": "bottom-right"}.get(str(corner), str(corner))
+
+
+def corner_xy(style: str, corner: str, w: int, h: int, margin: float, W: int, H: int) -> tuple[int, int]:
+    """Top-left of the overlay in a corner, ``margin`` of the frame width from the edges. ``left`` / ``right`` are
+    bottom-corner aliases kept for callers and artifacts written before ``camoverlay.corner`` existed."""
+    corner = normalise_corner(corner)
+    if corner not in CORNERS:
+        raise ValueError(f"unknown camera overlay corner {corner!r}")
     m = int(round(margin * W))
-    x = W - m - w if side == "right" else m
-    y = H - h if style == "cutout" else H - m - h
+    x = W - m - w if corner.endswith("right") else m
+    y = m if corner.startswith("top") else (H - h if style == "cutout" else H - m - h)
     return x, y
 
 
@@ -165,31 +176,71 @@ def sentence_groups(pieces: Sequence[dict]) -> list[dict]:
     return groups
 
 
-def choose_corners(groups: list[dict], scores: dict[str, list[float]], cfg: dict) -> list[str]:
+def _gaze_side(face_track: dict) -> tuple[str | None, float | None]:
+    """Dominant horizontal look from the analyze face track. Negative yaw is image-left, positive is image-right."""
+    yaws = [float(s["yaw"]) for s in face_track.get("faces") or [] if s.get("box") is not None and s.get("yaw") is not None]
+    if not yaws:
+        return None, None
+    yaw = float(np.median(np.asarray(yaws, float)))
+    return ("left" if yaw <= -GAZE_YAW else "right" if yaw >= GAZE_YAW else None), yaw
+
+
+def corner_decisions(groups: list[dict], scores: dict[str, list[float]], cfg: dict, face_track: dict | None = None) -> list[dict]:
+    """Per-group corner plus an auditable reason. Explicit corners are pinned: busyness never moves or hides them.
+
+    In ``auto``, the median face yaw chooses the initial side when it is directional. A frontal or missing pose keeps
+    the historical bottom-right default, and the existing deterministic busyness rules break ties and move later
+    groups when warranted.
+    """
+    configured = str(cfg.get("corner", "auto"))
+    if configured != "auto":
+        corner = normalise_corner(configured)
+        if corner not in CORNERS:
+            raise ValueError(f"unknown camera overlay corner {configured!r}")
+        reason = f"camoverlay.corner = {configured!r} pins {corner}"
+        return [{"corner": corner, "reason": reason} for _ in groups]
+
+    gaze, yaw = _gaze_side(face_track or {})
+    side = gaze or DEFAULT_SIDE
+    if gaze:
+        initial_reason = f"median face yaw {yaw:+.2f} looks {gaze}; starts on the {gaze}"
+    elif yaw is not None:
+        initial_reason = f"median face yaw {yaw:+.2f} is frontal; screen busyness breaks the tie from bottom-right"
+    else:
+        initial_reason = "no usable face yaw; screen busyness breaks the tie from bottom-right"
+
+    busy, calm = float(cfg["busy"]), float(cfg["calm_ratio"])
+    hide, dwell = float(cfg["hide_busy"]), float(cfg["min_dwell"])
+    placed = None
+    out: list[dict] = []
+    for i, g in enumerate(groups):
+        s = {sd: float(scores[sd][i]) for sd in SIDES}
+        if min(s.values()) > hide:
+            out.append({"corner": "hidden", "reason": f"both sides are busier than hide_busy ({hide:g})"})
+            continue
+        other = "left" if side == "right" else "right"
+        wants = s[side] > busy and s[other] < calm * s[side]
+        reason = initial_reason if placed is None else f"stays {side}; busyness does not justify a move"
+        if placed is None:
+            if wants:
+                reason = f"{initial_reason}; {side} is busy ({s[side]:.5g}) and {other} is calmer ({s[other]:.5g})"
+                side = other
+            placed = float(g["t0"])
+        elif wants and float(g["t0"]) - placed >= dwell:
+            reason = f"moves {side} to {other}: {s[side]:.5g} is busy and {s[other]:.5g} is below calm_ratio"
+            side, placed = other, float(g["t0"])
+        out.append({"corner": side, "reason": reason})
+    return out
+
+
+def choose_corners(groups: list[dict], scores: dict[str, list[float]], cfg: dict, face_track: dict | None = None) -> list[str]:
     """Per sentence group: ``"right"``, ``"left"`` or ``"hidden"``.
 
     Hidden when both corners score above ``hide_busy``. Otherwise the overlay stays where it is unless its corner
     scores above ``busy`` and the other below ``calm_ratio`` of it; then the first shown group simply starts there (no
     visible move), and a later group moves there only ``min_dwell`` seconds or more after the last placement. The
     corner held while hidden is kept, so reappearing never skips the dwell."""
-    busy, calm = float(cfg["busy"]), float(cfg["calm_ratio"])
-    hide, dwell = float(cfg["hide_busy"]), float(cfg["min_dwell"])
-    side, placed = DEFAULT_SIDE, None  # placed: output time of the last placement (None before the first shown group)
-    out: list[str] = []
-    for i, g in enumerate(groups):
-        s = {sd: float(scores[sd][i]) for sd in SIDES}
-        if min(s.values()) > hide:
-            out.append("hidden")
-            continue
-        other = "left" if side == "right" else "right"
-        wants = s[side] > busy and s[other] < calm * s[side]
-        if placed is None:
-            side = other if wants else side
-            placed = float(g["t0"])
-        elif wants and float(g["t0"]) - placed >= dwell:
-            side, placed = other, float(g["t0"])
-        out.append(side)
-    return out
+    return [d["corner"] for d in corner_decisions(groups, scores, cfg, face_track)]
 
 
 def spans(groups: list[dict], corners: list[str], styles: list[str]) -> list[dict]:

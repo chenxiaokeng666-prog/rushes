@@ -123,6 +123,10 @@
             "enum": [
               "right",
               "left",
+              "bottom-right",
+              "bottom-left",
+              "top-right",
+              "top-left",
               "hidden"
             ]
           },
@@ -138,6 +142,10 @@
             "additionalProperties": {
               "type": "number"
             }
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why this corner was selected (face yaw, busyness, or an explicit profile override)."
           }
         }
       }
@@ -170,7 +178,11 @@
           "corner": {
             "enum": [
               "right",
-              "left"
+              "left",
+              "bottom-right",
+              "bottom-left",
+              "top-right",
+              "top-left"
             ]
           },
           "style": {
@@ -204,6 +216,9 @@
             "items": {
               "type": "integer"
             }
+          },
+          "reason": {
+            "type": "string"
           }
         }
       }

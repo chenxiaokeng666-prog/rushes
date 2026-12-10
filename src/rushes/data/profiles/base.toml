@@ -111,6 +111,7 @@ plugins = []
 [camoverlay]
 enabled = false
 style = "rounded"
+corner = "auto"
 size = 0.22
 margin = 0.025
 face_share = 0.5

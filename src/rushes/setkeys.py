@@ -104,6 +104,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         # camera overlay
         "camoverlay.enabled",
         "camoverlay.style",
+        "camoverlay.corner",
         "camoverlay.size",
         "camoverlay.margin",
         "camoverlay.face_share",

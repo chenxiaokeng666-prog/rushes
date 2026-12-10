@@ -140,6 +140,23 @@
               }
             },
             "additionalProperties": false
+          },
+          "corner": {
+            "enum": [
+              "bottom-left",
+              "bottom-right",
+              "top-left",
+              "top-right"
+            ],
+            "description": "A camera overlay's chosen corner."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the producing stage chose this placement."
+          },
+          "params": {
+            "type": "object",
+            "description": "Safe owner profile values that can override this review decision."
           }
         },
         "required": [

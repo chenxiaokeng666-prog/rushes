@@ -277,6 +277,29 @@ def test_overlay_without_a_box_has_no_box():
     jsonschema.validate({"schema": "rushes.review_pack/1", **p}, _schema())
 
 
+def test_camoverlay_corner_decision_and_reason_appear_in_review_pack():
+    pieces = place([{"src0": 1.0, "src1": 2.0, "sids": []}], 30.0)
+    ov = {
+        "id": "cam-0000",
+        "kind": "camera",
+        "owner": "camoverlay",
+        "out0": 0.0,
+        "out1": 1.0,
+        "box": BOX,
+        "z": 10,
+        "corner": "bottom-left",
+        "reason": "median face yaw -0.40 looks left; starts on the left",
+        "params": {"corner": "bottom-left"},
+    }
+    p = pack({"fps": 30.0, "pieces": pieces}, overlays=[ov])
+    decision = p["overlays"][0]
+    assert decision["id"].startswith("overlay:camera:")
+    assert decision["corner"] == "bottom-left"
+    assert decision["reason"] == ov["reason"]
+    assert decision["params"] == {"corner": "bottom-left"}
+    jsonschema.validate({"schema": "rushes.review_pack/1", **p}, _schema())
+
+
 # ------------------------------------------------------------------------------------------------ properties
 @settings(max_examples=60, deadline=None)
 @given(edits())

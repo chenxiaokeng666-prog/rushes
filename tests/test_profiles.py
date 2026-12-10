@@ -30,6 +30,11 @@ def test_schema_file_in_sync():
     assert committed == json_schema(), "run: rushes profile schema > src/rushes/data/schema/profile.schema.json"
 
 
+def test_camoverlay_corner_schema_accepts_auto_corners_and_side_aliases():
+    prop = json_schema()["properties"]["camoverlay"]["properties"]["corner"]
+    assert prop["enum"] == ["auto", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right"]
+
+
 def test_reference_doc_in_sync():
     assert (ROOT / "docs" / "profile-reference.md").read_text() == reference_markdown(), (
         "run: rushes profile schema --markdown > docs/profile-reference.md"

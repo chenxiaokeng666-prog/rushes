@@ -18,7 +18,15 @@ from .conftest import has_ffmpeg
 
 ffmpeg_only = pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
 
-CFG = {"busy": 0.05, "calm_ratio": 0.5, "min_dwell": 4.0, "hide_busy": 0.25, "morph_s": 0.35, "shadow": True}
+CFG = {
+    "corner": "auto",
+    "busy": 0.05,
+    "calm_ratio": 0.5,
+    "min_dwell": 4.0,
+    "hide_busy": 0.25,
+    "morph_s": 0.35,
+    "shadow": True,
+}
 
 
 def _track(box, n=20, missing=()):  # noqa: ANN001
@@ -67,6 +75,30 @@ def test_sentence_groups_join_pieces_that_share_a_sentence():
 
 
 # ------------------------------------------------------------------------------------------------- corner choice
+@pytest.mark.parametrize(("yaw", "side"), [(-0.4, "left"), (0.4, "right")])
+def test_speaker_yaw_sets_the_auto_corner(yaw, side):
+    track = _track([0.4, 0.2, 0.2, 0.4])
+    for face in track["faces"]:
+        face["yaw"] = yaw
+    groups = [{"t0": 0.0, "t1": 3.0}]
+    calm = {"right": [0.01], "left": [0.01]}
+    decisions = C.corner_decisions(groups, calm, CFG, track)
+    assert decisions[0]["corner"] == side
+    assert f"yaw {yaw:+.2f}" in decisions[0]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("configured", "corner"),
+    [("left", "bottom-left"), ("right", "bottom-right"), ("top-left", "top-left"), ("top-right", "top-right")],
+)
+def test_explicit_corner_is_never_moved_or_hidden_by_busyness(configured, corner):
+    groups = [{"t0": float(i * 5), "t1": float(i * 5 + 5)} for i in range(3)]
+    scores = {"right": [1.0, 0.0, 1.0], "left": [0.0, 1.0, 1.0]}
+    decisions = C.corner_decisions(groups, scores, {**CFG, "corner": configured}, {})
+    assert [d["corner"] for d in decisions] == [corner] * 3
+    assert all(d["reason"] == f"camoverlay.corner = {configured!r} pins {corner}" for d in decisions)
+
+
 def test_moves_to_the_calmer_corner_only_when_its_own_is_busy():
     groups = [{"t0": float(i * 5), "t1": float(i * 5 + 5)} for i in range(4)]
     calm = {"right": [0.01] * 4, "left": [0.01] * 4}
