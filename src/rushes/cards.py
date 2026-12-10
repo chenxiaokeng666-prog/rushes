@@ -7,7 +7,6 @@ timing, marker and review decisions can be tested without a browser or network.
 from __future__ import annotations
 
 import hashlib
-import http.client
 import importlib
 import ipaddress
 import json
@@ -16,14 +15,14 @@ import queue
 import re
 import signal
 import socket
+import ssl
 import threading
 import time
 import zlib
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any, cast
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from PIL import Image
 
@@ -41,6 +40,7 @@ MAX_CARD_BYTES = 15 * 1024 * 1024
 MAX_REQUEST_SECONDS = 10.0
 MAX_CARD_SECONDS = 30.0
 _READ_CHUNK_BYTES = 64 * 1024
+_H11_MAX_INCOMPLETE_EVENT_SIZE = MAX_RESPONSE_BYTES
 _NON_PUBLIC_NAMES = ("localhost", ".localhost", ".local", ".internal", ".home", ".lan")
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _HOP_HEADERS = {
@@ -147,7 +147,7 @@ def safe_error(error: object) -> str:
         return "network port blocked"
     if "card responses exceed" in message or "card byte" in message:
         return "card responses exceed the total limit"
-    if "response exceeds" in message or "header limit" in message or "gzip" in message:
+    if "response exceeds" in message or "header limit" in message or "receive buffer too long" in message or "gzip" in message:
         return "response exceeds the byte limit"
     if "redirect" in message:
         return "redirect blocked"
@@ -186,11 +186,6 @@ class _ResolvedTarget:
     family: int
     address: str
 
-    @property
-    def request_target(self) -> str:
-        parsed = urlsplit(self.url)
-        return urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
-
 
 @dataclass(frozen=True)
 class _FetchedResponse:
@@ -207,72 +202,33 @@ class _FetchedResponse:
         return _mapping_response_head_bytes(self.status, self.headers) + len(self.body)
 
 
+class _CardByteBudget:
+    def __init__(self, limit: int):
+        self.limit = limit
+        self._total = 0
+        self._lock = threading.Lock()
+
+    @property
+    def total(self) -> int:
+        with self._lock:
+            return self._total
+
+    def remaining_bytes(self) -> int:
+        return max(0, self.limit - self.total)
+
+    def charge(self, amount: int) -> None:
+        with self._lock:
+            self._total += amount
+            if self._total > self.limit:
+                raise ValueError(f"card responses exceed the {self.limit}-byte total limit")
+
+
 def _mapping_response_head_bytes(status: int, headers: dict[str, str]) -> int:
     head = len(f"HTTP/1.1 {int(status)}\r\n".encode("ascii")) + 2
     return head + sum(
         len(str(name).encode("latin-1", "replace")) + len(str(value).encode("latin-1", "replace")) + 4
         for name, value in headers.items()
     )
-
-
-def _response_head_bytes(response, headers: list[tuple[object, object]]) -> int:  # noqa: ANN001
-    version = {9: "HTTP/0.9", 10: "HTTP/1.0", 11: "HTTP/1.1"}.get(getattr(response, "version", 11), "HTTP/1.1")
-    status = int(getattr(response, "status", 0))
-    reason = str(getattr(response, "reason", "") or "")
-    size = len(f"{version} {status} {reason}\r\n".encode("latin-1", "replace")) + 2
-    return size + sum(
-        len(str(name).encode("latin-1", "replace")) + len(str(value).encode("latin-1", "replace")) + 4 for name, value in headers
-    )
-
-
-class _CountingReader:
-    """Charge bytes consumed beneath HTTPResponse, including chunk framing and trailers."""
-
-    def __init__(self, reader, max_bytes: int, charge_bytes=None):  # noqa: ANN001
-        self._reader = reader
-        self._max_bytes = max_bytes
-        self._charge_bytes = charge_bytes
-        self.total = 0
-
-    def _charge(self, data: bytes) -> bytes:
-        self.charge(len(data))
-        return data
-
-    def charge(self, amount: int) -> None:
-        self.total += amount
-        if self._charge_bytes is not None:
-            self._charge_bytes(amount)
-        if self.total > self._max_bytes:
-            raise ValueError(f"response exceeds the {self._max_bytes}-byte limit")
-
-    def read(self, *args, **kwargs) -> bytes:  # noqa: ANN002, ANN003
-        return self._charge(self._reader.read(*args, **kwargs))
-
-    def read1(self, *args, **kwargs) -> bytes:  # noqa: ANN002, ANN003
-        return self._charge(self._reader.read1(*args, **kwargs))
-
-    def readline(self, *args, **kwargs) -> bytes:  # noqa: ANN002, ANN003
-        return self._charge(self._reader.readline(*args, **kwargs))
-
-    def __getattr__(self, name: str):  # noqa: ANN201
-        return getattr(self._reader, name)
-
-
-class _CountingSocket:
-    """Make HTTPResponse's file count every byte read from the response socket."""
-
-    def __init__(self, sock, max_bytes: int, charge_bytes=None):  # noqa: ANN001
-        self._sock = sock
-        self._max_bytes = max_bytes
-        self._charge_bytes = charge_bytes
-        self.reader = None
-
-    def makefile(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
-        self.reader = _CountingReader(self._sock.makefile(*args, **kwargs), self._max_bytes, self._charge_bytes)
-        return self.reader
-
-    def __getattr__(self, name: str):  # noqa: ANN201
-        return getattr(self._sock, name)
 
 
 def _credential_header(name: object) -> bool:
@@ -364,22 +320,32 @@ def _literal_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address
         return _legacy_ipv4_literal(host)
 
 
-def _public_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if address.is_multicast:
+def _public_address(raw: object) -> bool:
+    """Allow only globally routable addresses, including the effective address inside IPv6 transition formats."""
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
         return False
     if isinstance(address, ipaddress.IPv6Address):
         if address in ipaddress.IPv6Network("64:ff9b:1::/48"):
             return False
         embedded = address.ipv4_mapped or address.sixtofour
-        if embedded is None and address in ipaddress.IPv6Network("::/96"):
-            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
         if embedded is None and address in ipaddress.IPv6Network("64:ff9b::/96"):
             embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
-        if embedded is not None and not _public_address(embedded):
-            return False
-        if address.teredo is not None and any(not _public_address(item) for item in address.teredo):
-            return False
-    return address.is_global
+        if embedded is not None:
+            return _public_address(embedded)
+        if address.teredo is not None:
+            return all(_public_address(item) for item in address.teredo)
+    return address.is_global and not any(
+        (
+            address.is_multicast,
+            getattr(address, "is_site_local", False),
+            address.is_reserved,
+            address.is_unspecified,
+            address.is_loopback,
+            address.is_link_local,
+        )
+    )
 
 
 def _resolve_with_deadline(resolver, host: str, port: int, deadline: float | None, clock):  # noqa: ANN001
@@ -456,48 +422,139 @@ def validate_public_url(raw: str, *, resolver=socket.getaddrinfo) -> str:  # noq
     return clean_url(raw)
 
 
-def _connected_socket(target: _ResolvedTarget, timeout_s: float):
-    sock = socket.socket(target.family, socket.SOCK_STREAM)
-    sock.settimeout(timeout_s)
-    endpoint = (target.address, target.port, 0, 0) if target.family == socket.AF_INET6 else (target.address, target.port)
-    try:
-        sock.connect(endpoint)
-    except BaseException:
-        sock.close()
-        raise
-    return sock
+class _ResponseByteCounter:
+    def __init__(self, max_bytes: int, charge_bytes=None):  # noqa: ANN001
+        self.max_bytes = max_bytes
+        self.charge_bytes = charge_bytes
+        self.total = 0
+
+    def read_size(self, requested: int) -> int:
+        remaining = self.max_bytes - self.total
+        owner = getattr(self.charge_bytes, "__self__", self.charge_bytes)
+        shared_remaining = getattr(owner, "remaining_bytes", None)
+        if callable(shared_remaining):
+            remaining = min(remaining, shared_remaining())
+        return min(requested, max(1, remaining + 1))
+
+    def add(self, data: bytes) -> bytes:
+        self.add_size(len(data))
+        return data
+
+    def add_size(self, amount: int) -> None:
+        self.total += amount
+        if self.charge_bytes is not None:
+            self.charge_bytes(amount)
+        if self.total > self.max_bytes:
+            raise ValueError(f"response exceeds the {self.max_bytes}-byte limit")
 
 
-class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, target: _ResolvedTarget, timeout_s: float):
-        super().__init__(target.host, target.port, timeout=timeout_s)
-        self._target = target
+def _charge_shared_bytes(charge_bytes, amount: int) -> None:  # noqa: ANN001
+    if charge_bytes is None or amount <= 0:
+        return
+    owner = getattr(charge_bytes, "__self__", charge_bytes)
+    remaining = getattr(owner, "remaining_bytes", None)
+    available = remaining() if callable(remaining) else None
+    if available is not None and amount > available:
+        charge_bytes(available + 1)
+        raise ValueError("card byte limit exceeded")
+    charge_bytes(amount)
 
-    def connect(self) -> None:
-        if self.timeout is None:
-            raise TimeoutError("HTTP connection has no timeout")
-        self.sock = _connected_socket(self._target, self.timeout)
+
+def _host_header(target: _ResolvedTarget) -> str:
+    host = f"[{target.host}]" if ":" in target.host else target.host
+    default_port = 443 if urlsplit(target.url).scheme == "https" else 80
+    return host if target.port == default_port else f"{host}:{target.port}"
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, target: _ResolvedTarget, timeout_s: float):
-        super().__init__(target.host, target.port, timeout=timeout_s)
-        self._target = target
+class _SocketOwner:
+    """Own the current raw/TLS socket so a deadline watchdog can interrupt any blocking operation."""
 
-    def connect(self) -> None:
-        if self.timeout is None:
-            raise TimeoutError("HTTPS connection has no timeout")
-        raw = _connected_socket(self._target, self.timeout)
+    def __init__(self):
+        self._socket = None
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def replace(self, sock) -> None:  # noqa: ANN001
+        with self._lock:
+            if self._closed:
+                try:
+                    sock.close()
+                finally:
+                    raise TimeoutError("request wall-clock deadline exceeded") from None
+            self._socket = sock
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            sock = self._socket
+            self._socket = None
+        if sock is None:
+            return
         try:
-            self.sock = cast(Any, self)._context.wrap_socket(raw, server_hostname=self._target.host)
-        except BaseException:
-            raw.close()
-            raise
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
-def _pinned_connection(target: _ResolvedTarget, timeout_s: float):
-    cls = _PinnedHTTPSConnection if urlsplit(target.url).scheme == "https" else _PinnedHTTPConnection
-    return cls(target, timeout_s)
+def _request_target(url: str) -> bytes:
+    parsed = urlsplit(url)
+    path = quote(parsed.path or "/", safe="/%:@!$&'()*+,;=-._~")
+    query = quote(parsed.query, safe="/%?:@!$&'()*+,;=-._~")
+    return (path + (f"?{query}" if query else "")).encode("ascii")
+
+
+def _socket_timeout(sock, deadline: float, clock) -> float:  # noqa: ANN001
+    remaining = _remaining_seconds(deadline, clock)
+    sock.settimeout(remaining)
+    return remaining
+
+
+def _open_pinned_socket(
+    target: _ResolvedTarget,
+    *,
+    deadline: float,
+    clock,  # noqa: ANN001
+    owner: _SocketOwner,
+    socket_factory=None,  # noqa: ANN001
+    ssl_context_factory=None,  # noqa: ANN001
+):
+    address = ipaddress.ip_address(target.address)
+    if (
+        not _public_address(address)
+        or target.family not in (socket.AF_INET, socket.AF_INET6)
+        or (target.family == socket.AF_INET) != (address.version == 4)
+    ):
+        raise ValueError("pinned transport refused an unvalidated connection target")
+    make_socket = socket_factory or socket.socket
+    sock = make_socket(target.family, socket.SOCK_STREAM)
+    owner.replace(sock)
+    endpoint = (target.address, target.port, 0, 0) if target.family == socket.AF_INET6 else (target.address, target.port)
+    _socket_timeout(sock, deadline, clock)
+    sock.connect(endpoint)
+    if urlsplit(target.url).scheme != "https":
+        return sock
+
+    make_context = ssl_context_factory or ssl.create_default_context
+    context = make_context()
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    _socket_timeout(sock, deadline, clock)
+    tls_sock = context.wrap_socket(sock, server_hostname=target.host, do_handshake_on_connect=False)
+    owner.replace(tls_sock)
+    _socket_timeout(tls_sock, deadline, clock)
+    tls_sock.do_handshake()
+    return tls_sock
+
+
+def _send_h11(sock, connection, event, deadline: float, clock) -> None:  # noqa: ANN001
+    data = connection.send(event)
+    if data:
+        _socket_timeout(sock, deadline, clock)
+        sock.sendall(data)
 
 
 def _remaining_seconds(deadline: float, clock) -> float:  # noqa: ANN001
@@ -507,33 +564,7 @@ def _remaining_seconds(deadline: float, clock) -> float:  # noqa: ANN001
     return remaining
 
 
-def _set_connection_timeout(connection, timeout_s: float) -> None:  # noqa: ANN001
-    sock = getattr(connection, "sock", None)
-    if sock is not None:
-        sock.settimeout(timeout_s)
-
-
-def _deadline_watchdog(connection, deadline: float, clock):  # noqa: ANN001
-    """Interrupt a real socket when an upstream stalls while an HTTP parser is still reading."""
-    if clock is not time.monotonic:
-        return None
-
-    def expire() -> None:
-        sock = getattr(connection, "sock", None)
-        if sock is None:
-            return
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-
-    timer = threading.Timer(max(0.0, deadline - clock()), expire)
-    timer.daemon = True
-    timer.start()
-    return timer
-
-
-def _zlib_decode(data: bytes, *, wbits: int, max_bytes: int) -> bytes:
+def _zlib_decode(data: bytes, *, wbits: int, max_bytes: int, on_size=None) -> bytes:  # noqa: ANN001
     decoder = zlib.decompressobj(wbits)
     chunks: list[bytes] = []
     size = 0
@@ -543,11 +574,15 @@ def _zlib_decode(data: bytes, *, wbits: int, max_bytes: int) -> bytes:
             chunk = decoder.decompress(pending, max_bytes + 1 - size)
             pending = decoder.unconsumed_tail
             size += len(chunk)
+            if on_size is not None:
+                on_size(size)
             if size > max_bytes or pending and size >= max_bytes:
                 raise ValueError(f"response exceeds the {max_bytes}-byte limit")
             chunks.append(chunk)
     tail = decoder.flush(max_bytes + 1 - size)
     size += len(tail)
+    if on_size is not None:
+        on_size(size)
     if size > max_bytes:
         raise ValueError(f"response exceeds the {max_bytes}-byte limit")
     if not decoder.eof or decoder.unused_data:
@@ -556,7 +591,7 @@ def _zlib_decode(data: bytes, *, wbits: int, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def _decode_response_body(body: bytes, content_encoding: str, max_bytes: int) -> bytes:
+def _decode_response_body(body: bytes, content_encoding: str, max_bytes: int, on_size=None) -> bytes:  # noqa: ANN001
     encodings = [item.strip().casefold() for item in content_encoding.split(",") if item.strip()]
     decoded = body
     for encoding in reversed(encodings):
@@ -564,15 +599,15 @@ def _decode_response_body(body: bytes, content_encoding: str, max_bytes: int) ->
             continue
         if encoding in ("gzip", "x-gzip"):
             try:
-                decoded = _zlib_decode(decoded, wbits=16 + zlib.MAX_WBITS, max_bytes=max_bytes)
+                decoded = _zlib_decode(decoded, wbits=16 + zlib.MAX_WBITS, max_bytes=max_bytes, on_size=on_size)
             except zlib.error:
                 raise ValueError("invalid response content encoding") from None
         elif encoding == "deflate":
             try:
-                decoded = _zlib_decode(decoded, wbits=zlib.MAX_WBITS, max_bytes=max_bytes)
+                decoded = _zlib_decode(decoded, wbits=zlib.MAX_WBITS, max_bytes=max_bytes, on_size=on_size)
             except zlib.error:
                 try:
-                    decoded = _zlib_decode(decoded, wbits=-zlib.MAX_WBITS, max_bytes=max_bytes)
+                    decoded = _zlib_decode(decoded, wbits=-zlib.MAX_WBITS, max_bytes=max_bytes, on_size=on_size)
                 except zlib.error:
                     raise ValueError("invalid response content encoding") from None
         else:
@@ -589,85 +624,164 @@ def _fetch_once(
     timeout_s: float,
     resolver=socket.getaddrinfo,  # noqa: ANN001
     resolved: _ResolvedTarget | None = None,
-    connection_factory=_pinned_connection,  # noqa: ANN001
+    socket_factory=None,  # noqa: ANN001
+    ssl_context_factory=None,  # noqa: ANN001
     max_bytes: int = MAX_RESPONSE_BYTES,
     charge_bytes=None,  # noqa: ANN001
     deadline: float | None = None,
     clock=time.monotonic,  # noqa: ANN001
 ) -> _FetchedResponse:
     """Fetch one IP-pinned HTTP hop within a decoded response-size and wall-clock limit."""
-    deadline = min(deadline or float("inf"), clock() + max(float(timeout_s), 0.001))
-    target = resolved or _resolve_public_target(url, resolver=resolver, deadline=deadline, clock=clock)
-    _remaining_seconds(deadline, clock)
-    request_url, _host, _port = _normalize_request_url(url)
-    if request_url != target.url:
-        target = _resolve_public_target(url, resolver=resolver, deadline=deadline, clock=clock)
-    clean_headers = _sanitize_request_headers(headers)
-    clean_headers["Accept-Encoding"] = "identity"
-    connection = None
+    import h11
+
+    deadline = min(deadline if deadline is not None else float("inf"), clock() + max(float(timeout_s), 0.001))
+    owner = _SocketOwner()
+    expired = threading.Event()
     watchdog = None
+    caught: Exception | None = None
+    result: _FetchedResponse | None = None
+
+    def expire() -> None:
+        expired.set()
+        owner.close()
+
+    if clock is time.monotonic:
+        watchdog = threading.Timer(max(0.0, deadline - clock()), expire)
+        watchdog.daemon = True
+        watchdog.start()
     try:
-        connection = connection_factory(target, _remaining_seconds(deadline, clock))
-        watchdog = _deadline_watchdog(connection, deadline, clock)
-        connection.request(str(method or "GET").upper(), target.request_target, body=body, headers=clean_headers)
-        _set_connection_timeout(connection, _remaining_seconds(deadline, clock))
-        counting_socket = None
-        sock = getattr(connection, "sock", None)
-        if sock is not None and hasattr(sock, "makefile"):
-            counting_socket = _CountingSocket(sock, max_bytes, charge_bytes)
-            connection.sock = counting_socket
-        response = connection.getresponse()
-        _remaining_seconds(deadline, clock)
-        raw_headers = list(response.getheaders())
-        raw_reader = counting_socket.reader if counting_socket is not None else None
-        if raw_reader is None:
-            header_bytes = _response_head_bytes(response, raw_headers)
-            raw_reader = _CountingReader(getattr(response, "fp", None), max_bytes, charge_bytes)
-            raw_reader.charge(header_bytes)
-            if getattr(response, "fp", None) is not None:
-                response.fp = raw_reader
-        header_bytes = raw_reader.total
+        target = resolved or _resolve_public_target(url, resolver=resolver, deadline=deadline, clock=clock)
+        request_url, _host, _port = _normalize_request_url(url)
+        if request_url != target.url:
+            target = _resolve_public_target(url, resolver=resolver, deadline=deadline, clock=clock)
+        sock = _open_pinned_socket(
+            target,
+            deadline=deadline,
+            clock=clock,
+            owner=owner,
+            socket_factory=socket_factory,
+            ssl_context_factory=ssl_context_factory,
+        )
+        connection = h11.Connection(h11.CLIENT, max_incomplete_event_size=_H11_MAX_INCOMPLETE_EVENT_SIZE)
+        clean_headers = _sanitize_request_headers(headers)
+        clean_headers["Accept-Encoding"] = "identity"
+        request_headers = [(str(name), str(value)) for name, value in clean_headers.items()]
+        request_headers.extend((("Host", _host_header(target)), ("Connection", "close")))
+        if body is not None:
+            request_headers.append(("Content-Length", str(len(body))))
+        _send_h11(
+            sock,
+            connection,
+            h11.Request(
+                method=str(method or "GET").upper(),
+                target=_request_target(target.url),
+                headers=request_headers,
+            ),
+            deadline,
+            clock,
+        )
+        if body:
+            _send_h11(sock, connection, h11.Data(data=body), deadline, clock)
+        _send_h11(sock, connection, h11.EndOfMessage(), deadline, clock)
+
+        counter = _ResponseByteCounter(max_bytes, charge_bytes)
+        status = None
         response_headers: dict[str, str] = {}
-        for name, value in raw_headers:
-            key = str(name).casefold()
-            if key not in _RESPONSE_BLOCK_HEADERS - {"content-length"} and not _credential_header(name):
-                if key == "content-encoding" and key in response_headers:
-                    response_headers[key] += ", " + str(value)
-                else:
-                    response_headers[key] = str(value)
-        try:
-            content_length = int(response_headers.get("content-length", ""))
-        except ValueError:
-            content_length = -1
-        body_limit = max_bytes - header_bytes
-        if content_length > body_limit:
-            raise ValueError(f"response exceeds the {max_bytes}-byte limit")
-        chunks: list[bytes] = []
-        size = 0
-        while True:
-            _set_connection_timeout(connection, _remaining_seconds(deadline, clock))
-            chunk = response.read1(min(_READ_CHUNK_BYTES, max_bytes + 1 - raw_reader.total))
-            _remaining_seconds(deadline, clock)
-            if not chunk:
-                break
-            if counting_socket is None and getattr(response, "fp", None) is None:
-                raw_reader._charge(chunk)
-            size += len(chunk)
-            if size > body_limit:
+        encoded_chunks: list[bytes] = []
+        complete = False
+        eof = False
+        while not complete:
+            event = connection.next_event()
+            if event is h11.NEED_DATA:
+                if eof:
+                    raise ValueError("upstream closed before completing its response")
+                _socket_timeout(sock, deadline, clock)
+                data = sock.recv(counter.read_size(_READ_CHUNK_BYTES))
+                counter.add(data)
+                _remaining_seconds(deadline, clock)
+                if not data:
+                    eof = True
+                connection.receive_data(data)
+                continue
+            if isinstance(event, h11.InformationalResponse):
+                if event.status_code == 101:
+                    raise ValueError("upstream returned an unsupported protocol switch")
+                continue
+            if isinstance(event, h11.Response):
+                if status is not None:
+                    raise ValueError("upstream returned multiple final responses")
+                status = int(event.status_code)
+                for raw_name, raw_value in event.headers:
+                    name = raw_name.decode("ascii", "strict")
+                    value = raw_value.decode("latin-1")
+                    key = name.casefold()
+                    if key not in _RESPONSE_BLOCK_HEADERS - {"content-length"} and not _credential_header(name):
+                        if key == "content-encoding" and key in response_headers:
+                            response_headers[key] += ", " + value
+                        else:
+                            response_headers[key] = value
+                try:
+                    content_length = int(response_headers.get("content-length", ""))
+                except ValueError:
+                    content_length = -1
+                if content_length > max_bytes:
+                    raise ValueError(f"response exceeds the {max_bytes}-byte limit")
+                continue
+            if isinstance(event, h11.Data):
+                if status is None:
+                    raise ValueError("upstream sent response data before response headers")
+                encoded_chunks.append(bytes(event.data))
+                continue
+            if isinstance(event, h11.EndOfMessage):
+                if status is None:
+                    raise ValueError("upstream response has no final status")
+                complete = True
+                continue
+            if isinstance(event, h11.ConnectionClosed):
+                raise ValueError("upstream closed before completing its response")
+            if event is h11.PAUSED:
+                raise ValueError("upstream attempted an unsupported HTTP protocol transition")
+            raise ValueError("upstream returned an unsupported HTTP event")
+
+        _remaining_seconds(deadline, clock)
+        encoded = b"".join(encoded_chunks)
+        raw_total = counter.total
+        wire_overhead = max(0, raw_total - len(encoded))
+        accounted = raw_total
+
+        def account_decoded_size(size: int) -> None:
+            nonlocal accounted
+            desired = max(raw_total, wire_overhead + size)
+            if desired > max_bytes:
                 raise ValueError(f"response exceeds the {max_bytes}-byte limit")
-            chunks.append(chunk)
-        encoded = b"".join(chunks)
-        decoded = _decode_response_body(encoded, response_headers.get("content-encoding", "identity"), body_limit)
+            _charge_shared_bytes(charge_bytes, desired - accounted)
+            accounted = desired
+
+        decoded = _decode_response_body(
+            encoded,
+            response_headers.get("content-encoding", "identity"),
+            max_bytes - wire_overhead,
+            on_size=account_decoded_size,
+        )
+        account_decoded_size(len(decoded))
         fulfilled_headers = _sanitize_response_headers(response_headers)
-        accounted = max(raw_reader.total, header_bytes + len(decoded))
-        return _FetchedResponse(int(response.status), fulfilled_headers, decoded, accounted)
+        assert status is not None
+        result = _FetchedResponse(status, fulfilled_headers, decoded, accounted)
     except Exception as e:
-        raise RuntimeError(safe_error(e)) from None
+        caught = e
     finally:
         if watchdog is not None:
             watchdog.cancel()
-        if connection is not None:
-            connection.close()
+        owner.close()
+        if watchdog is not None and watchdog is not threading.current_thread():
+            watchdog.join()
+    if expired.is_set() or clock() >= deadline:
+        caught = TimeoutError("request wall-clock deadline exceeded")
+    if caught is not None:
+        raise RuntimeError(safe_error(caught)) from None
+    if result is None:
+        raise RuntimeError("source card operation failed")
+    return result
 
 
 def _guarded_goto(
@@ -683,9 +797,8 @@ def _guarded_goto(
     """Fulfill browser requests from bounded Python fetches; Chromium receives no redirects or network path."""
     failure: dict[str, tuple[str, str]] = {}
     fetch = fetcher or _fetch_once
-    card_deadline = min(card_deadline or float("inf"), clock() + MAX_CARD_SECONDS)
-    card_bytes = 0
-    budget_lock = threading.Lock()
+    card_deadline = min(card_deadline if card_deadline is not None else float("inf"), clock() + MAX_CARD_SECONDS)
+    budget = _CardByteBudget(MAX_CARD_BYTES)
     fetch_lock = threading.Lock()
 
     def fail(kind: str, error: object) -> None:
@@ -694,15 +807,7 @@ def _guarded_goto(
     def block_websocket(websocket) -> None:  # noqa: ANN001
         websocket.close()
 
-    def charge_card_bytes(amount: int) -> None:
-        nonlocal card_bytes
-        with budget_lock:
-            card_bytes += amount
-            if card_bytes > MAX_CARD_BYTES:
-                raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
-
     def fetch_terminal(request_url: str, *, method: str, headers: dict, body: bytes | None) -> _FetchedResponse:
-        nonlocal card_bytes
         current_url = request_url
         current_method = method
         current_body = body
@@ -711,9 +816,9 @@ def _guarded_goto(
             request_deadline = min(card_deadline, clock() + MAX_REQUEST_SECONDS)
             _remaining_seconds(request_deadline, clock)
             resolved = _resolve_public_target(current_url, resolver=resolver, deadline=request_deadline, clock=clock)
-            if card_bytes >= MAX_CARD_BYTES:
+            if budget.total >= MAX_CARD_BYTES:
                 raise ValueError(f"card responses exceed the {MAX_CARD_BYTES}-byte total limit")
-            attempt_start = card_bytes
+            attempt_start = budget.total
             response = fetch(
                 current_url,
                 method=current_method,
@@ -723,14 +828,14 @@ def _guarded_goto(
                 resolver=resolver,
                 resolved=resolved,
                 max_bytes=MAX_RESPONSE_BYTES,
-                charge_bytes=charge_card_bytes,
+                charge_bytes=budget.charge,
                 deadline=request_deadline,
                 clock=clock,
             )
             _remaining_seconds(request_deadline, clock)
             if response.size > MAX_RESPONSE_BYTES:
                 raise ValueError(f"response exceeds the {MAX_RESPONSE_BYTES}-byte limit")
-            charge_card_bytes(max(0, response.size - (card_bytes - attempt_start)))
+            budget.charge(max(0, response.size - (budget.total - attempt_start)))
             if not (300 <= response.status < 400):
                 return response
             location = response.headers.get("location")

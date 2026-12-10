@@ -48,7 +48,7 @@ face = ["onnxruntime>=1.18", "mediapipe>=0.10.14"]  # MIT, Apache-2.0 (YuNet run
 # graphics: the thumbnail and card scorecard's feed-size OCR. HyperFrames itself is a pinned Node program, installed by
 # `rushes tools install hyperframes` (Node >= 22.19), never a Python dependency.
 graphics = ["rapidocr>=3.0", "onnxruntime>=1.18"]  # Apache-2.0, MIT
-cards = ["playwright>=1.49"]                       # Apache-2.0; browser installed explicitly by the user
+cards = ["playwright>=1.49", "h11>=0.14,<1"]       # Apache-2.0, MIT; browser installed explicitly by the user
 publish = ["google-api-python-client>=2.100", "google-auth-oauthlib>=1.2"]  # Apache-2.0
 llm-anthropic = ["anthropic>=0.40"]                 # MIT
 agent = ["mcp>=2.3,<3"]                             # MIT (tree: MIT/BSD/Apache-2.0); `rushes mcp`, agent adapters (spike)

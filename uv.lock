@@ -2934,6 +2934,7 @@ all = [
     { name = "ffmpeg-normalize" },
     { name = "google-api-python-client" },
     { name = "google-auth-oauthlib" },
+    { name = "h11" },
     { name = "mediapipe" },
     { name = "onnxruntime" },
     { name = "playwright" },
@@ -2951,6 +2952,7 @@ audio = [
     { name = "pyloudnorm" },
 ]
 cards = [
+    { name = "h11" },
     { name = "playwright" },
 ]
 cuda = [
@@ -3016,6 +3018,7 @@ requires-dist = [
     { name = "ffmpeg-normalize", marker = "extra == 'audio'", specifier = ">=1.30" },
     { name = "google-api-python-client", marker = "extra == 'publish'", specifier = ">=2.100" },
     { name = "google-auth-oauthlib", marker = "extra == 'publish'", specifier = ">=1.2" },
+    { name = "h11", marker = "extra == 'cards'", specifier = ">=0.14,<1" },
     { name = "jsonschema", specifier = ">=4.20" },
     { name = "mcp", marker = "extra == 'agent'", specifier = ">=2.3,<3" },
     { name = "mediapipe", marker = "extra == 'face'", specifier = ">=0.10.14" },

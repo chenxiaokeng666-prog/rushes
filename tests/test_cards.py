@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import gzip
-import http.client
-import io
 import json
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -26,6 +25,71 @@ FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "source_cards"
 
 def _public_resolver(host, port, **_kwargs):  # noqa: ANN001
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+
+class _WireSocket:
+    def __init__(self, chunks):  # noqa: ANN001
+        self.chunks = [bytearray(chunk) for chunk in chunks]
+        self.writes: list[bytes] = []
+        self.connections: list[tuple] = []
+        self.timeouts: list[float] = []
+        self.recv_calls = 0
+        self.closed = False
+
+    def settimeout(self, timeout):  # noqa: ANN001
+        self.timeouts.append(timeout)
+
+    def connect(self, endpoint):  # noqa: ANN001
+        self.connections.append(endpoint)
+
+    def recv(self, max_bytes):
+        self.recv_calls += 1
+        if self.closed or not self.chunks:
+            return b""
+        chunk = self.chunks[0]
+        data = bytes(chunk[:max_bytes])
+        del chunk[:max_bytes]
+        if not chunk:
+            self.chunks.pop(0)
+        return data
+
+    def sendall(self, buffer):  # noqa: ANN001
+        self.writes.append(bytes(buffer))
+
+    def do_handshake(self):
+        pass
+
+    def shutdown(self, _how):  # noqa: ANN001
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class _WireBackend:
+    def __init__(self, chunks, socket_class=_WireSocket):  # noqa: ANN001
+        self.stream = socket_class(chunks)
+        self.sni: list[str | None] = []
+        self.check_hostname = None
+        self.verify_mode = None
+
+    def socket(self, family, kind):  # noqa: ANN001
+        assert family in (socket.AF_INET, socket.AF_INET6)
+        assert kind == socket.SOCK_STREAM
+        return self.stream
+
+    def ssl_context(self):
+        return self
+
+    def wrap_socket(self, stream, *, server_hostname, do_handshake_on_connect):  # noqa: ANN001
+        assert stream is self.stream
+        assert do_handshake_on_connect is False
+        self.sni.append(server_hostname)
+        return stream
+
+    @property
+    def fetch_args(self) -> dict:
+        return {"socket_factory": self.socket, "ssl_context_factory": self.ssl_context}
 
 
 def _words(text: str, start: float = 0.0, step: float = 0.5) -> list[dict]:
@@ -142,20 +206,33 @@ def test_public_url_validation_rejects_non_public_targets(url, address):
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("address", "allowed"),
     [
-        "http://224.0.0.1/private",
-        "http://239.255.255.250/private",
-        "http://[ff02::1]/private",
-        "http://[ff0e::1]/private",
-        "http://[64:ff9b:1::a00:1]/private",
+        ("224.0.0.1", False),
+        ("ff02::1", False),
+        ("fec0::1", False),
+        ("64:ff9b:1::a00:1", False),
+        ("64:ff9b:1::808:808", False),
+        ("::ffff:10.0.0.1", False),
+        ("2002:0a00:0001::1", False),
+        ("2001:0000:0808:0808:0000:0000:f5ff:fffe", False),
+        ("0.0.0.0", False),
+        ("100.64.0.1", False),
+        ("198.18.0.1", False),
+        ("8.8.8.8", True),
+        ("1.1.1.1", True),
+        ("2606:4700:4700::1111", True),
+        ("2001:4860:4860::8888", True),
+        ("::ffff:8.8.8.8", True),
+        ("2002:0808:0808::1", True),
+        ("2001:0000:0808:0808:0000:0000:f7f7:f7f7", True),
+        ("64:ff9b::808:808", True),
     ],
 )
-def test_public_url_validation_rejects_multicast_and_local_use_nat64(url):
-    from rushes.cards import validate_public_url
+def test_address_allowlist_rejects_everything_except_effectively_global_unicast(address, allowed):
+    from rushes.cards import _public_address
 
-    with pytest.raises(ValueError, match="non-public"):
-        validate_public_url(url, resolver=lambda *_args, **_kwargs: [])
+    assert _public_address(address) is allowed
 
 
 @pytest.mark.parametrize(
@@ -475,37 +552,14 @@ def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypa
 def test_python_fetch_pins_the_connection_to_the_validated_ip_during_rebinding():
     from rushes.cards import _fetch_once
 
-    resolutions, connections = [], []
+    resolutions = []
 
     def rebinding_resolver(host, port, **_kwargs):  # noqa: ANN001
         resolutions.append((host, port))
         address = "93.184.216.34" if len(resolutions) == 1 else "169.254.169.254"
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
 
-    class Response:
-        status = 200
-
-        def getheaders(self):
-            return [("Content-Type", "text/plain")]
-
-        chunks = iter((b"public response", b""))
-
-        def read1(self, _size):
-            return next(self.chunks)
-
-    class Connection:
-        def request(self, *_args, **_kwargs):
-            pass
-
-        def getresponse(self):
-            return Response()
-
-        def close(self):
-            pass
-
-    def connection_factory(target, timeout):  # noqa: ANN001
-        connections.append((target.host, target.address, target.port, timeout))
-        return Connection()
+    backend = _WireBackend([b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 15\r\n\r\npublic response"])
 
     got = _fetch_once(
         "https://example.com/a?token=secret",
@@ -514,31 +568,18 @@ def test_python_fetch_pins_the_connection_to_the_validated_ip_during_rebinding()
         body=None,
         timeout_s=4.0,
         resolver=rebinding_resolver,
-        connection_factory=connection_factory,
+        **backend.fetch_args,
     )
     assert got.body == b"public response"
     assert resolutions == [("example.com", 443)]
-    assert connections[0][:3] == ("example.com", "93.184.216.34", 443)
-    assert connections[0][3] == pytest.approx(4.0, rel=0.01)
+    assert backend.stream.connections == [("93.184.216.34", 443)]
+    assert backend.stream.timeouts[0] == pytest.approx(4.0, rel=0.01)
 
 
 def test_python_fetch_refuses_an_oversize_response_before_reading_its_body():
     from rushes.cards import MAX_RESPONSE_BYTES, _fetch_once
 
-    class Response:
-        status = 200
-
-        def getheaders(self):
-            return [("Content-Length", str(MAX_RESPONSE_BYTES + 1))]
-
-        def read1(self, _size):
-            raise AssertionError("oversize response body must not be read")
-
-    connection = SimpleNamespace(
-        request=lambda *_args, **_kwargs: None,
-        getresponse=lambda: Response(),
-        close=lambda: None,
-    )
+    backend = _WireBackend([f"HTTP/1.1 200 OK\r\nContent-Length: {MAX_RESPONSE_BYTES + 1}\r\n\r\n".encode()])
     with pytest.raises(RuntimeError, match="response exceeds"):
         _fetch_once(
             "https://example.com/large",
@@ -547,27 +588,15 @@ def test_python_fetch_refuses_an_oversize_response_before_reading_its_body():
             body=None,
             timeout_s=10.0,
             resolver=_public_resolver,
-            connection_factory=lambda _target, _timeout: connection,
+            **backend.fetch_args,
         )
+    assert backend.stream.recv_calls == 1
 
 
 def test_python_fetch_counts_a_response_header_flood_before_reading_the_body():
     from rushes.cards import MAX_RESPONSE_BYTES, _fetch_once
 
-    class Response:
-        status = 200
-
-        def getheaders(self):
-            return [("X-Flood", "x" * MAX_RESPONSE_BYTES)]
-
-        def read1(self, _size):
-            raise AssertionError("a response whose headers exceed the cap must not read its body")
-
-    connection = SimpleNamespace(
-        request=lambda *_args, **_kwargs: None,
-        getresponse=lambda: Response(),
-        close=lambda: None,
-    )
+    backend = _WireBackend([b"HTTP/1.1 200 OK\r\nX-Flood: " + b"x" * MAX_RESPONSE_BYTES + b"\r\n\r\nbody"])
     with pytest.raises(RuntimeError, match="response exceeds"):
         _fetch_once(
             "https://example.com/header-flood",
@@ -576,39 +605,18 @@ def test_python_fetch_counts_a_response_header_flood_before_reading_the_body():
             body=None,
             timeout_s=10.0,
             resolver=_public_resolver,
-            connection_factory=lambda _target, _timeout: connection,
+            **backend.fetch_args,
         )
 
 
 def test_python_fetch_counts_a_100_continue_header_flood_before_http_parsing():
-    from rushes.cards import _fetch_once
+    from rushes.cards import MAX_RESPONSE_BYTES, _fetch_once
 
     flood_line = b"X-Flood: " + b"x" * 65_000 + b"\r\n"
-    wire = b"HTTP/1.1 100 Continue\r\n" + flood_line * 81 + b"\r\nHTTP/1.1 200 OK\r\n\r\n"
+    interim = b"HTTP/1.1 100 Continue\r\n" + flood_line + b"\r\n"
+    wire = interim * 81 + b"HTTP/1.1 200 OK\r\n\r\n"
 
-    class Socket:
-        def makefile(self, *_args, **_kwargs):
-            return io.BytesIO(wire)
-
-        def settimeout(self, _timeout):
-            pass
-
-        def close(self):
-            pass
-
-    class Connection:
-        sock = Socket()
-
-        def request(self, *_args, **_kwargs):
-            pass
-
-        def getresponse(self):
-            response = http.client.HTTPResponse(self.sock)
-            response.begin()
-            return response
-
-        def close(self):
-            self.sock.close()
+    charged = []
 
     with pytest.raises(RuntimeError, match="response exceeds"):
         _fetch_once(
@@ -618,44 +626,40 @@ def test_python_fetch_counts_a_100_continue_header_flood_before_http_parsing():
             body=None,
             timeout_s=10.0,
             resolver=_public_resolver,
-            connection_factory=lambda _target, _timeout: Connection(),
+            **_WireBackend([wire]).fetch_args,
+            charge_bytes=charged.append,
         )
+    assert sum(charged) == MAX_RESPONSE_BYTES + 1
 
 
-def test_raw_http_reader_counts_chunk_framing_and_trailers():
-    from rushes.cards import _CountingReader
+def test_h11_transport_counts_chunk_framing_and_trailers_below_the_parser():
+    from rushes.cards import _fetch_once
 
-    wire = iter((b"1;extension=value\r\n", b"x\r\n", b"0\r\n", b"X-Trailer: value\r\n", b"\r\n"))
-    reader = SimpleNamespace(readline=lambda *_args, **_kwargs: next(wire))
-    counted = _CountingReader(reader, len(b"1;extension=value\r\nx\r\n0\r\n") + 1)
-    assert counted.readline() == b"1;extension=value\r\n"
-    assert counted.readline() == b"x\r\n"
-    assert counted.readline() == b"0\r\n"
-    with pytest.raises(ValueError, match="response exceeds"):
-        counted.readline()
+    body_wire = b"1;extension=value\r\nx\r\n0\r\nX-Trailer: value\r\n\r\n"
+    wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + body_wire
+    charged = []
+    backend = _WireBackend([wire])
+    response = _fetch_once(
+        "https://example.com/chunked",
+        method="GET",
+        headers={},
+        body=None,
+        timeout_s=10.0,
+        resolver=_public_resolver,
+        **backend.fetch_args,
+        charge_bytes=charged.append,
+    )
+    assert response.body == b"x"
+    assert sum(charged) == len(wire)
 
 
 def test_python_fetch_requests_identity_and_stops_a_gzip_bomb_during_expansion():
     from rushes.cards import MAX_RESPONSE_BYTES, _fetch_once
 
     compressed = gzip.compress(b"x" * (MAX_RESPONSE_BYTES + 1))
-    sent = []
+    wire = f"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {len(compressed)}\r\n\r\n".encode() + compressed
+    backend = _WireBackend([wire])
 
-    class Response:
-        status = 200
-        chunks = iter((compressed, b""))
-
-        def getheaders(self):
-            return [("Content-Encoding", "gzip"), ("Content-Length", str(len(compressed)))]
-
-        def read1(self, _size):
-            return next(self.chunks)
-
-    connection = SimpleNamespace(
-        request=lambda *args, **kwargs: sent.append((args, kwargs)),
-        getresponse=lambda: Response(),
-        close=lambda: None,
-    )
     with pytest.raises(RuntimeError, match="response exceeds"):
         _fetch_once(
             "https://example.com/gzip-bomb",
@@ -664,11 +668,11 @@ def test_python_fetch_requests_identity_and_stops_a_gzip_bomb_during_expansion()
             body=None,
             timeout_s=10.0,
             resolver=_public_resolver,
-            connection_factory=lambda _target, _timeout: connection,
+            **backend.fetch_args,
         )
-    request_headers = sent[0][1]["headers"]
-    assert request_headers["Accept-Encoding"] == "identity"
-    assert not any(name.casefold() == "cookie" for name in request_headers)
+    request = b"".join(backend.stream.writes)
+    assert b"Accept-Encoding: identity\r\n" in request
+    assert b"cookie" not in request.lower()
 
 
 def test_python_fetch_decodes_an_unexpected_gzip_response_before_fulfillment():
@@ -676,26 +680,11 @@ def test_python_fetch_decodes_an_unexpected_gzip_response_before_fulfillment():
 
     plain = b"<html><body>decoded in Python</body></html>"
     compressed = gzip.compress(plain)
+    wire = (
+        f"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {len(compressed)}\r\n\r\n"
+    ).encode() + compressed
+    backend = _WireBackend([wire])
 
-    class Response:
-        status = 200
-        chunks = iter((compressed, b""))
-
-        def getheaders(self):
-            return [
-                ("Content-Type", "text/html"),
-                ("Content-Encoding", "gzip"),
-                ("Content-Length", str(len(compressed))),
-            ]
-
-        def read1(self, _size):
-            return next(self.chunks)
-
-    connection = SimpleNamespace(
-        request=lambda *_args, **_kwargs: None,
-        getresponse=lambda: Response(),
-        close=lambda: None,
-    )
     response = _fetch_once(
         "https://example.com/compressed",
         method="GET",
@@ -703,7 +692,7 @@ def test_python_fetch_decodes_an_unexpected_gzip_response_before_fulfillment():
         body=None,
         timeout_s=10.0,
         resolver=_public_resolver,
-        connection_factory=lambda _target, _timeout: connection,
+        **backend.fetch_args,
     )
     assert response.body == plain
     assert "content-encoding" not in response.headers
@@ -713,23 +702,17 @@ def test_python_fetch_decodes_an_unexpected_gzip_response_before_fulfillment():
 def test_python_fetch_stops_an_unbounded_stream_at_one_byte_over_the_response_cap():
     from rushes.cards import MAX_RESPONSE_BYTES, _fetch_once
 
-    class Response:
-        status = 200
+    class EndlessBody(_WireSocket):
         body_bytes = 0
 
-        def getheaders(self):
-            return []
+        def recv(self, max_bytes):
+            if self.chunks:
+                return super().recv(max_bytes)
+            self.recv_calls += 1
+            self.body_bytes += max_bytes
+            return b"x" * max_bytes
 
-        def read1(self, size):
-            self.body_bytes += size
-            return b"x" * size
-
-    response = Response()
-    connection = SimpleNamespace(
-        request=lambda *_args, **_kwargs: None,
-        getresponse=lambda: response,
-        close=lambda: None,
-    )
+    backend = _WireBackend([b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"], socket_class=EndlessBody)
     with pytest.raises(RuntimeError, match="response exceeds"):
         _fetch_once(
             "https://example.com/unbounded",
@@ -738,9 +721,9 @@ def test_python_fetch_stops_an_unbounded_stream_at_one_byte_over_the_response_ca
             body=None,
             timeout_s=10.0,
             resolver=_public_resolver,
-            connection_factory=lambda _target, _timeout: connection,
+            **backend.fetch_args,
         )
-    assert response.body_bytes <= MAX_RESPONSE_BYTES
+    assert backend.stream.body_bytes <= MAX_RESPONSE_BYTES
 
 
 def test_python_fetch_cuts_off_a_slow_drip_at_the_absolute_request_deadline():
@@ -754,24 +737,18 @@ def test_python_fetch_cuts_off_a_slow_drip_at_the_absolute_request_deadline():
 
     clock = Clock()
 
-    class Response:
-        status = 200
+    class SlowBody(_WireSocket):
         reads = 0
 
-        def getheaders(self):
-            return []
-
-        def read1(self, _size):
+        def recv(self, max_bytes):
+            if self.chunks:
+                return super().recv(max_bytes)
+            self.recv_calls += 1
             self.reads += 1
             clock.now += 1.1
             return b"x"
 
-    response = Response()
-    connection = SimpleNamespace(
-        request=lambda *_args, **_kwargs: None,
-        getresponse=lambda: response,
-        close=lambda: None,
-    )
+    backend = _WireBackend([b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"], socket_class=SlowBody)
     with pytest.raises(RuntimeError, match="wall-clock deadline exceeded"):
         _fetch_once(
             "https://example.com/slow",
@@ -780,44 +757,64 @@ def test_python_fetch_cuts_off_a_slow_drip_at_the_absolute_request_deadline():
             body=None,
             timeout_s=10.0,
             resolver=_public_resolver,
-            connection_factory=lambda _target, _timeout: connection,
+            **backend.fetch_args,
             clock=clock,
         )
-    assert response.reads == 10
+    assert backend.stream.reads == 10
+    assert len(backend.stream.timeouts) >= backend.stream.recv_calls
 
 
-def test_pinned_connection_sends_the_hostname_as_http_host_and_tls_sni(monkeypatch):
-    from rushes import cards
+def test_python_fetch_watchdog_interrupts_a_close_delimited_slow_body():
+    from rushes.cards import _fetch_once
 
-    target = cards._ResolvedTarget("https://example.com/path", "example.com", 443, socket.AF_INET, "93.184.216.34")
-    connected, sent, sni = [], [], []
+    released = threading.Event()
 
-    class Wire:
-        def sendall(self, data):
-            sent.append(data)
+    class SlowCloseDelimitedStream(_WireSocket):
+        def recv(self, max_bytes):
+            if self.chunks:
+                return super().recv(max_bytes)
+            released.wait(1.0)
+            return b""
 
         def close(self):
-            pass
+            super().close()
+            released.set()
 
-    wire = Wire()
+    backend = _WireBackend([b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nx"], socket_class=SlowCloseDelimitedStream)
 
-    def connected_socket(got, timeout):  # noqa: ANN001
-        connected.append((got.address, got.port, timeout))
-        return wire
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="wall-clock deadline exceeded"):
+        _fetch_once(
+            "https://example.com/slow-close",
+            method="GET",
+            headers={},
+            body=None,
+            timeout_s=0.05,
+            resolver=_public_resolver,
+            **backend.fetch_args,
+        )
+    assert released.is_set()
+    assert time.monotonic() - started < 0.5
 
-    monkeypatch.setattr(cards, "_connected_socket", connected_socket)
 
-    class TLSContext:
-        def wrap_socket(self, raw, *, server_hostname):  # noqa: ANN001
-            sni.append((raw, server_hostname))
-            return raw
+def test_pinned_h11_transport_sends_the_hostname_as_http_host_and_tls_sni():
+    from rushes.cards import _fetch_once
 
-    https = cards._PinnedHTTPSConnection(target, 3.0)
-    https._context = TLSContext()
-    https.request("GET", "/path")
-    assert b"Host: example.com\r\n" in b"".join(sent)
-    assert connected == [("93.184.216.34", 443, 3.0)]
-    assert sni == [(wire, "example.com")]
+    backend = _WireBackend([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"])
+    _fetch_once(
+        "https://example.com/path",
+        method="GET",
+        headers={},
+        body=None,
+        timeout_s=3.0,
+        resolver=_public_resolver,
+        **backend.fetch_args,
+    )
+    assert b"Host: example.com\r\n" in b"".join(backend.stream.writes)
+    assert backend.stream.connections == [("93.184.216.34", 443)]
+    assert backend.sni == ["example.com"]
+    assert backend.check_hostname is True
+    assert backend.verify_mode is ssl.CERT_REQUIRED
 
 
 def test_two_hop_public_redirect_chain_to_private_ip_is_never_fulfilled_to_chromium():
