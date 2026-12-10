@@ -67,10 +67,12 @@ def video_graph(
     moves: list[Seg] | None = None,
     dissolves: frozenset[int] = frozenset(),
     fades: list[str] | None = None,
+    start_pad_frames: int = 0,
 ) -> str:
     """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``. ``moves`` apply to the
     main picture only, never to the camera picture-in-picture or the captions. ``fades``: ``compose.edge_fades``
-    filters, the last step before the pixel format (captions fade with the picture)."""
+    filters, the last step before the pixel format (captions fade with the picture). ``start_pad_frames`` prepends
+    clones of the uncaptioned first frame; captions stay on the edit branch and are shifted once by the concat."""
     W, H = plan["width"], plan["height"]
     total = sum(p.frames for p in pieces)
     mv = move_filter(moves or [], 0, total)  # on output frames, after the picture plan, before the fit (window path)
@@ -90,7 +92,23 @@ def video_graph(
         g.append(f"[camcut]scale={cw}:-2:flags=lanczos[cam]")
         g.append(f"[out][cam]overlay={x}:{y}:eof_action=pass[pip]")
         last = "pip"
-    tail = [ass_filter(ass, fontsdir)] if ass is not None else []
+    tail = []
+    if start_pad_frames and ass is not None:
+        rate = fps_rational(fps)
+        g.append(f"[{last}]split=2[padfirst][edit]")
+        g.append(
+            f"[padfirst]trim=end_frame=1,setpts=PTS-STARTPTS,"
+            f"tpad=stop_mode=clone:stop={start_pad_frames - 1},"
+            f"setpts=N/({rate.numerator}/{rate.denominator})/TB[hold]"
+        )
+        g.append(f"[edit]{ass_filter(ass, fontsdir)}[captioned]")
+        g.append("[hold][captioned]concat=n=2:v=1:a=0[padded]")
+        last = "padded"
+    else:
+        if start_pad_frames:
+            tail.append(f"tpad=start_mode=clone:start={start_pad_frames}")
+        if ass is not None:
+            tail.append(ass_filter(ass, fontsdir))
     tail += fades or []
     tail.append("format=yuv420p")
     g.append(f"[{last}]" + ",".join(tail) + "[v]")

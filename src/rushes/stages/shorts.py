@@ -30,6 +30,7 @@ import shutil
 from pathlib import Path
 
 import numpy as np
+import pysubs2
 
 from .. import mezzanine
 from .. import overlays as overlays_mod
@@ -46,9 +47,10 @@ from ..shorts_layout import caption_band, place_overlays, safe_box
 from ..shorts_reframe import crop_path, crop_y, sendcmd_lines
 from ..timeline import frame_pieces, from_dicts, intro_frame_range, output_fps
 from ..util import log, norm_words
-from .captions import build_subs, caption_cfg, chunk_words, faces_in_output, reading_rules
+from .captions import build_emphasis_subs, build_subs, caption_cfg, chunk_words, faces_in_output, reading_rules
 from .cut import out_time
 from .picture import fit_chain
+from .render import caption_fontsdir
 
 CONN = re.compile(r"^(and|so|but|this|that|it|which|also|then|or|because)\b", re.I)
 REFS = re.compile(r"\b(as i said|earlier|like i mentioned|that one|this one|these|those)\b", re.I)
@@ -174,12 +176,21 @@ def vertical_platforms(ctx: Ctx) -> list[dict]:
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    fixed = ["edl.json", "ingest.json", "words_out.json", "mix.wav", "picture.json", "sentences.json", "redact.json"]
+    fixed = [
+        "edl.json",
+        "ingest.json",
+        "words_out.json",
+        "captions.json",
+        "mix.wav",
+        "picture.json",
+        "sentences.json",
+        "redact.json",
+    ]
     fixed.append("analysis.json")
     if mezzanine_writer(ctx):
         fixed.append(mezzanine.MANIFEST)
     try:
-        clips = [Path(o["clip"]) for o in overlays_mod.load(ctx) if o.get("clip")]
+        clips = [Path(o["clip"]) for o in overlays_mod.composited(overlays_mod.load(ctx)) if o.get("clip")]
     except Exception:  # noqa: BLE001 - a broken manifest is reported by the stage itself
         clips = []
     intro = [Path(str(ctx.p("render.intro"))).expanduser()] if ctx.p("render.intro") else []
@@ -220,7 +231,10 @@ def drop_mezzanine(ctx: Ctx) -> None:
     idle=drop_mezzanine,
     # the reframe reads the mezzanine qa keeps for it and qa's verdict, so shorts follow qa (ADR 0020)
     needs=[
-        *(f"work/{f}" for f in ("edl.json", "ingest.json", "words_out.json", "mix.wav", "picture.json", "sentences.json")),
+        *(
+            f"work/{f}"
+            for f in ("edl.json", "ingest.json", "words_out.json", "captions.json", "mix.wav", "picture.json", "sentences.json")
+        ),
         *("work/redact.json", "work/analysis.json", "work/mezz.json", "work/mezz/**", "work/overlays/*.json"),
         *("work/camoverlay/**", "work/graphics/**", "work/broll/**", "work/layout/**", "out/qa.json"),
     ],
@@ -289,6 +303,47 @@ def _face_band(samples: list[dict], sh: int, ch: int, H: int, y0: int = 0) -> tu
 def _caption_words(ctx: Ctx, T0: float, T1: float) -> list[list]:
     ow = read_artifact(ctx.w("words_out.json"), "words_out")
     return [[w[0] - T0, w[1] - T0, w[2]] for w in ow if T0 <= w[0] and w[1] <= T1]
+
+
+def short_caption_subs(
+    ctx: Ctx,
+    T0: float,
+    T1: float,
+    cfg: dict,
+    W: int,
+    H: int,
+    joins: list[float],
+    runtime: float,
+    *,
+    rules=None,  # noqa: ANN001
+    cx: int | None = None,
+) -> pysubs2.SSAFile:
+    """Caption events for one Short, respecting the long-form caption mode and using Short-local times."""
+    mode = str(ctx.p("captions.mode", "running"))
+    if mode == "off":
+        return pysubs2.SSAFile()
+    if mode == "emphasis":
+        report = read_artifact(ctx.w("captions.json"), "captions") if ctx.w("captions.json").exists() else {}
+        cards = []
+        for cue in report.get("cues") or []:
+            if float(cue["t0"]) >= T1 or float(cue["t1"]) <= T0 or not cue.get("words"):
+                continue
+            words = [[float(w[0]) - T0, float(w[1]) - T0, str(w[2])] for w in cue["words"]]
+            cards.append(
+                {
+                    **cue,
+                    "t0": max(0.0, float(cue["t0"]) - T0),
+                    "t1": min(runtime, float(cue["t1"]) - T0),
+                    "words": words,
+                    "accent_i": int(cue.get("accent_i", 0)),
+                }
+            )
+        local_cfg = {**cfg, "captions": {**cfg["captions"], "emphasis_position": cfg["captions"]["position"]}}
+        return build_emphasis_subs(cards, local_cfg, W, H, cx=cx)
+    rules = rules or reading_rules(cfg["captions"])
+    words = _caption_words(ctx, T0, T1)
+    chunks = chunk_words(words, int(cfg["captions"]["max_chars"]), int(cfg["captions"]["lines"]), rules, joins, runtime)
+    return build_subs(chunks, cfg, W, H, rules=rules, runtime=runtime, cx=cx)
 
 
 def _check(dst: Path, frames: int, fps: float) -> None:
@@ -377,10 +432,8 @@ def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
     )
     ass = ctx.w(f"short{k}.ass")
     rules, rt = reading_rules(cfg["captions"], f), T1 - T0
-    build_subs(
-        chunk_words(_caption_words(ctx, T0, T1), 18, 2, rules, sorted(joins), rt), cfg, W, H, rules=rules, runtime=rt
-    ).save(str(ass))
-    fd = ctx.p("brand_values.font_dir")
+    short_caption_subs(ctx, T0, T1, cfg, W, H, sorted(joins), rt, rules=rules).save(str(ass))
+    fd = caption_fontsdir(ctx)
     main_off = float(ing.get("offsets", {}).get("main", 0.0))
     sp = frame_pieces([(x["src0"], x["src1"]) for x in sub], fps)  # frame-exact, like the master
     intro = _intro_run(ctx, edl, F0, F1)
@@ -493,7 +546,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     band = caption_band(safe, W, H, CAP_SIZE, 2)
     master = (int(plan["width"]), int(plan["height"]))
     shown = []
-    for o in overlays_mod.load(ctx):
+    for o in overlays_mod.composited(overlays_mod.load(ctx)):
         if o.get("owner") == "chapterstrip":  # the long-form current-chapter label is never carried into a Short
             continue
         a, b = overlay_frames(o, f, round(float(edl["runtime"]) * f))
@@ -522,8 +575,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     ass = ctx.w(f"short{k}.ass")
     rules, rt = reading_rules(cfg["captions"], f), N / f  # cue edges on the Short's own (output) frames
     joins = [c / f for c in cuts if 0 < c < N]  # the edit's cuts inside the Short
-    words = _caption_words(ctx, T0, S1 / f)
-    subs = build_subs(chunk_words(words, CAP_CHARS, 2, rules, joins, rt), cfg, W, H, rules=rules, runtime=rt, cx=band["cx"])
+    subs = short_caption_subs(ctx, T0, S1 / f, cfg, W, H, joins, rt, rules=rules, cx=band["cx"])
     subs.save(str(ass))
     src_pix = video_stream(probe(ing["main"])).get("pix_fmt")
     enc = mezzanine_encoder("ffv1", mezzanine_pix_fmt(src_pix))
@@ -537,7 +589,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
         overlays=ovs,
         pre=list(plan.get("pre") or []),
         fit="pad",
-        fontsdir=ctx.p("brand_values.font_dir") or None,
+        fontsdir=caption_fontsdir(ctx),
         colour=colour,
         base_size=(sw, sh),  # no camera moves: Shorts ignore work/moves.json (the base picture, reframed here)
         post=post,

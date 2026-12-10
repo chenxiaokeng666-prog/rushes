@@ -971,7 +971,22 @@ SPEC: dict[str, dict[str, tuple]] = {
         "shadow": (B, "camoverlay: soft two-layer drop shadow under the overlay.", {}),
     },
     "captions": {
+        "mode": (
+            S,
+            "running = full readable captions (the existing default); emphasis = sparse exact spoken-word cards; off = no captions.",
+            {"enum": ["running", "emphasis", "off"]},
+        ),
         "burn": (B, "Burn captions into the master.", {}),
+        "clean_repeats": (
+            B,
+            "Conservative stutter cleanup: only for resolved English (configured English, or the detected language "
+            "when transcribe.language is auto), collapse an immediate case-insensitive repeat of a, an, the, and, "
+            "but, or, I, we, he, she, they, our or your (never prepositions, so, it, you or my, which can "
+            "legitimately double: sign in in Chrome). Both tokens "
+            "must be punctuation-free, in the same cue and sentence, no more than 0.3 s apart, with no edit cut "
+            "between them. Every other word is kept. Caption text overrides stay verbatim.",
+            {},
+        ),
         "style": (
             S,
             "clean = phrase appears; highlight = active word emphasised (vertical formats).",
@@ -986,6 +1001,18 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"minimum": 0.1, "maximum": 0.98},
         ),
         "outline": (F, "Outline width as a share of the font size.", {"minimum": 0, "maximum": 0.3}),
+        "bold": (B, "Bold captions (the whole line; the highlight style still changes colour only).", {}),
+        "shadow": (
+            F,
+            "Soft drop shadow depth as a share of the font size (0 = none); with the outline it keeps white text readable "
+            "over bright backgrounds.",
+            {"minimum": 0, "maximum": 0.3},
+        ),
+        "box": (
+            F,
+            "Opacity of a translucent dark box behind each caption line (0 = no box: the soft outline and shadow only).",
+            {"minimum": 0, "maximum": 1},
+        ),
         "srt": (B, "Write captions.srt for platform caption tracks.", {}),
         "vtt": (B, "Write captions.vtt.", {}),
         "max_cps": (
@@ -1029,6 +1056,18 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline.",
             {"minimum": 0, "maximum": 255},
         ),
+        "emphasis_build": (B, "Emphasis mode: reveal the exact phrase one spoken word at a time.", {}),
+        "emphasis_overlays": (
+            B,
+            "Emphasis mode: allow a card during graphics cards or B-roll; false keeps those picture moments clear.",
+            {},
+        ),
+        "emphasis_max_per_min": (
+            F,
+            "Emphasis mode: maximum cards per minute of edited runtime (the total is rounded down, with one allowed in a short edit).",
+            {"minimum": 0, "maximum": 12},
+        ),
+        "emphasis_min_gap": (F, "Emphasis mode: minimum seconds between card starts.", {"minimum": 0, "maximum": 600}),
     },
     "intro": {
         "place": (

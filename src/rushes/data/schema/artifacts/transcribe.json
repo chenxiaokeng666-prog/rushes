@@ -20,6 +20,10 @@
     },
     "sentences": {
       "type": "integer"
+    },
+    "language": {
+      "type": "string",
+      "description": "Resolved transcript language. For auto, the recogniser's detected language; empty when unavailable."
     }
   },
   "additionalProperties": true
