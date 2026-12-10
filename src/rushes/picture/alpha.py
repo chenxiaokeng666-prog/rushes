@@ -274,18 +274,25 @@ class MattePost:
         dst.reshape(-1)[flat] = vals[mask]
         return mask
 
-    def push(self, alpha_lo: np.ndarray, luma: np.ndarray, g_lo: np.ndarray | None = None) -> np.ndarray:
-        """The next frame's quantised alpha (uint16, ``hi_shape``) for a low-resolution alpha and the frame's luma."""
+    def prepare(self, alpha_lo: np.ndarray, g_lo: np.ndarray) -> tuple[np.ndarray, dict]:
+        """The low-resolution half of a frame: the guided filter's maps and the constant tiles. Independent of other
+        frames and thread-safe, so a pipeline runs it ahead on a pool; `push` takes the result."""
+        a = np.clip(np.asarray(alpha_lo, dtype=np.float32), 0.0, 1.0)
+        coef, off, mn, mx = guided_lo(a, g_lo, self.r, self.eps)
+        return np.stack([coef, off, mn, mx], axis=-1), self._flat(mn, mx)  # (lo_h, lo_w, 4): one gather per tap
+
+    def push(
+        self, alpha_lo: np.ndarray, luma: np.ndarray, g_lo: np.ndarray | None = None, prepared: tuple | None = None
+    ) -> np.ndarray:
+        """The next frame's quantised alpha (uint16, ``hi_shape``) for a low-resolution alpha and the frame's luma
+        (``prepared``: `prepare`'s result for them, else computed here)."""
         import time  # noqa: PLC0415
 
         t0 = time.perf_counter()
-        a = np.clip(np.asarray(alpha_lo, dtype=np.float32), 0.0, 1.0)
         l = np.asarray(luma, dtype=np.float32)
-        if g_lo is None:
-            g_lo = self.g_lo(l)
-        coef, off, mn, mx = guided_lo(a, g_lo, self.r, self.eps)
-        maps = np.stack([coef, off, mn, mx], axis=-1)  # (lo_h, lo_w, 4): one gather per bilinear tap
-        flat = self._flat(mn, mx)
+        if prepared is None:
+            prepared = self.prepare(alpha_lo, self.g_lo(l) if g_lo is None else g_lo)
+        maps, flat = prepared
         H, W = self.hi
         first = self.prev_a is None
         out = np.empty(self.hi, np.float32)

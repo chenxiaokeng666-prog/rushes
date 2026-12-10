@@ -583,9 +583,16 @@ def _finish(
     with ThreadPoolExecutor(n_thr, thread_name_prefix="rushes-matte") as pool:
         post = MattePost((H, W), (lo[1], lo[0]), r, GUIDED_EPS, strength, px, pool, timings=t.d)
 
+        def prepared(item: tuple) -> tuple:
+            a16, y, g = item
+            s = time.perf_counter()
+            pre = post.prepare(a16.astype(np.float32) / np.float32(65535), g)
+            t.add("lo", time.perf_counter() - s)
+            return y, pre
+
         def frames() -> Iterator[np.ndarray]:
-            for a16, y, g in lows(pool, t):
-                yield post.push(a16.astype(np.float32) / np.float32(65535), y, g)
+            for y, pre in omap(pool, prepared, lows(pool, t), 3):
+                yield post.push(None, y, prepared=pre)  # type: ignore[arg-type]
 
         def written() -> Iterator[np.ndarray]:
             it = prefetch(frames(), 2)
@@ -812,8 +819,10 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
     if n == 0:
         raise EngineError("bad_input", f"{Path(req.rush).name} has no frames in {req.f0}..{req.f1}")
     t.bytes["upload"] = proxy.stat().st_size
-    res = send(MatteLowReq(proxy=proxy, width=lo[0], height=lo[1], fps=req.fps), t)
-    proxy.unlink(missing_ok=True)
+    try:
+        res = send(MatteLowReq(proxy=proxy, width=lo[0], height=lo[1], fps=req.fps), t)
+    finally:
+        proxy.unlink(missing_ok=True)
     if res.frames != n:
         raise EngineError("failed", f"remote worker returned {res.frames} low-resolution frames for {n}")
     t.bytes["download"] = Path(res.alpha).stat().st_size
