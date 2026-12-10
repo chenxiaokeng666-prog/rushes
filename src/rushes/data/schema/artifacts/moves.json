@@ -221,6 +221,10 @@
           "jump_px": {
             "type": "number",
             "description": "How far the face jumps across this cut, px at 1080p (cuts with a face on both sides); qa fails a cut that says 'no visible jump' with 6 px or more."
+          },
+          "card": {
+            "type": "string",
+            "description": "The B-roll span whose presenter card shows the A-roll across this cut without the camera moves; camoverlay dissolves the card there (camoverlay.json dissolves) and qa fails the cut without it."
           }
         },
         "additionalProperties": false

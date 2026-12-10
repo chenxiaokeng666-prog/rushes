@@ -260,3 +260,48 @@ def test_a_presenter_card_span_hides_no_cut_and_the_setting_is_part_of_the_key(t
     assert {c[2] for c in _covered(off)} == {"broll:x", "broll:y"}
     stage = load_stages()["moves"]
     assert cache_key(on, stage) != cache_key(off, stage)
+
+
+def test_qa_wants_the_card_dissolve_for_a_cut_tagged_inside_a_presenter_card(tmp_path):
+    import json  # noqa: PLC0415
+
+    from rushes.stages.qa import picture_layer_gates  # noqa: PLC0415
+
+    ctx = _run_folder(tmp_path, src=(1920, 1080))
+    _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    cut = next(c for c in doc["cuts"] if c["exempt"] is None)
+    cut["card"] = "broll:x"  # the planner's tag for a covered cut under a screen+cam span
+    write_artifact(ctx.w("moves.json"), "moves", doc)
+    Q = ctx.profile.section("qa")
+    assert picture_layer_gates(ctx, Q)[0]["moves_jump_cuts"] is False  # camoverlay has not dissolved it
+    cam = {"schema": "rushes.camoverlay/1", "reason": None, "style": "rounded", "rush": "main.mp4", "role": "main", "framing": {},
+           "pieces": {}, "groups": [], "overlays": [], "dissolves": [{"f": cut["f"], "broll": "broll:x", "overlay": None, "frames": 0}]}  # fmt: skip
+    ctx.w("camoverlay.json").write_text(json.dumps(cam))
+    assert picture_layer_gates(ctx, Q)[0]["moves_jump_cuts"] is True
+
+
+def test_the_cards_are_the_screen_cam_spans_while_camoverlay_draws_them_from_the_aroll(tmp_path, monkeypatch):
+    from rushes.stages import broll as SB  # noqa: PLC0415
+    from rushes.stages.moves import _cards  # noqa: PLC0415
+
+    sp = {"id": "broll:x", "f0": 100, "f1": 400, "layout": "screen+cam"}
+    monkeypatch.setattr(SB, "load_spans", lambda _ctx: [sp, {**sp, "id": "broll:y", "layout": "screen"}])
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    assert _cards(_run_folder(tmp_path / "a", ["camoverlay.enabled=true"])) == [[100, 400, "broll:x"]]
+    assert _cards(_run_folder(tmp_path / "b")) == []
+
+
+def test_camoverlay_reads_the_card_cuts_from_the_moves_artifact(tmp_path):
+    from rushes.stages.camoverlay import _card_cuts  # noqa: PLC0415
+
+    ctx = _run_folder(tmp_path)
+    _events(ctx)
+    assert _card_cuts(ctx) == {}
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    cuts = [c for c in doc["cuts"] if c["exempt"] is None]
+    for c in cuts[:2]:
+        c["card"] = "broll:x"
+    write_artifact(ctx.w("moves.json"), "moves", doc)
+    assert _card_cuts(ctx) == {"broll:x": {c["f"] for c in cuts[:2]}}

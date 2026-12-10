@@ -482,14 +482,38 @@ def _decode(src: dict, crop: Sequence[int], size: tuple[int, int], fps: float, p
         yield last if last is not None else (np.zeros(shape, np.uint8) if pix == "rgb24" else np.zeros(shape, np.float32))
 
 
+DISSOLVE_FRAMES = 2  # the cut cover's length (rushes.picture.moves.DISSOLVE_FRAMES)
+
+
+def dissolve_joins(streams: Iterable[tuple[Iterator[np.ndarray], bool]]) -> Iterator[np.ndarray]:
+    """The frames of consecutive ``(frames, dissolve)`` runs as one stream; where ``dissolve`` is set the last frame of the
+    run before and the first of this one are mixed 2/3 + 1/3 and 1/3 + 2/3 (the base picture's cut cover), so no frame
+    is added or lost."""
+    held = None
+    for frames, flag in streams:
+        first = True
+        for f in frames:
+            if first and flag and held is not None:
+                a, b = held.astype(np.float32), f.astype(np.float32)
+                yield np.rint(a * (2 / 3) + b * (1 / 3)).astype(np.uint8)
+                held = np.rint(a * (1 / 3) + b * (2 / 3)).astype(np.uint8)
+            else:
+                if held is not None:
+                    yield held
+                held = f
+            first = False
+    if held is not None:
+        yield held
+
+
 def render_run(run: dict, cfg: dict, dst: Path) -> None:
     """Write one span as an alpha clip: ProRes 4444 (10-bit 4:4:4 with a 16-bit alpha plane, BT.709 tagged) with
     exactly ``sum(source frames)`` frames at ``run["fps"]``, the size of the registered box.
 
     ``run``: ``style``; ``size`` [W, H] of the output frame; ``fps``; ``box`` [x, y, w, h] (output px, the clip's
     extent); ``overlay`` [x, y, w, h] (the camera picture inside the box); ``crop`` [x, y, w, h] (camera px);
-    ``sources`` [{path, f0, frames, matrix?, range?, alpha?, alpha_f0?}] in output order (``alpha``: the matte file
-    for the cut-out, read from its frame ``alpha_f0``, default 0); ``enter`` / ``exit`` (pop in / out). ``cfg``: ``morph_s``, ``shadow``."""
+    ``sources`` [{path, f0, frames, matrix?, range?, alpha?, alpha_f0?, dissolve?}] in output order (``alpha``: the matte file
+    for the cut-out, read from its frame ``alpha_f0``, default 0; ``dissolve``: a cut cover, the join with the source before is mixed); ``enter`` / ``exit`` (pop in / out). ``cfg``: ``morph_s``, ``shadow``."""
     from ..media import count_frames, fps_rational  # noqa: PLC0415
 
     W = int(run["size"][0])
@@ -511,17 +535,21 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
     assert enc.stdin is not None
     dur, k = n / fps, 0
     try:
-        for src in run["sources"]:
-            frames = _decode(src, run["crop"], (ow, oh), fps, "rgb24")
-            mattes = None
-            if style == "cutout":
+
+        def mattes_of() -> Iterator[np.ndarray]:
+            for src in run["sources"]:
                 alpha = {"path": src["alpha"], "f0": int(src.get("alpha_f0", 0)), "frames": src["frames"]}
-                mattes = _decode(alpha, run["crop"], (ow, oh), fps, "gray16le")
-            for cam in frames:
-                vis = visibility(k / fps, dur, bool(run.get("enter")), bool(run.get("exit")), float(cfg.get("morph_s", 0.35)))
-                m = next(mattes) if mattes is not None else None
-                enc.stdin.write(styler.frame(cam, vis, m).tobytes())
-                k += 1
+                yield from _decode(alpha, run["crop"], (ow, oh), fps, "gray16le")
+
+        mattes = mattes_of() if style == "cutout" else None
+        cams = dissolve_joins(
+            (_decode(src, run["crop"], (ow, oh), fps, "rgb24"), bool(src.get("dissolve"))) for src in run["sources"]
+        )
+        for cam in cams:
+            vis = visibility(k / fps, dur, bool(run.get("enter")), bool(run.get("exit")), float(cfg.get("morph_s", 0.35)))
+            m = next(mattes) if mattes is not None else None
+            enc.stdin.write(styler.frame(cam, vis, m).tobytes())
+            k += 1
     except BaseException:
         enc.abort()
         tmp.unlink(missing_ok=True)

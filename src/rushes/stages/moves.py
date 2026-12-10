@@ -123,6 +123,16 @@ def _covered(ctx: Ctx) -> list:
     ]
 
 
+def _cards(ctx: Ctx) -> list:
+    """``[f0, f1, id]`` of every ``screen+cam`` B-roll span whose presenter card camoverlay draws from the A-roll (a take
+    without a camera rush): the card shows the A-roll's own cuts, which camoverlay dissolves where moves covered them."""
+    from .broll import load_spans  # noqa: PLC0415
+
+    if not ctx.p("camoverlay.enabled", False) or (_read(ctx, "ingest") or {}).get("cam"):
+        return []
+    return [[int(s["f0"]), int(s["f1"]), str(s["id"])] for s in load_spans(ctx) if s.get("layout") == "screen+cam"]
+
+
 def _voice_16k(path):  # noqa: ANN001, ANN202
     """The voice track as mono float32 at 16 kHz, read in blocks (a long take at 48 kHz is never held as float64)."""
     import numpy as np  # noqa: PLC0415
@@ -191,6 +201,7 @@ def moves(ctx: Ctx) -> None:
         "headroom": head,
         "vetoes": (_read(ctx, "edits_moves") or {}).get("moves") or [],
         "covered": _covered(ctx),
+        "cards": _cards(ctx),
     }
     if style != "off":
         kb = M.STYLES[style].kb

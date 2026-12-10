@@ -479,6 +479,9 @@ def plan(
             cut["jump_px"] = round(_face_jump(prev["edge1"], i["edge0"]), 1)
         if f in dis_at and why is None:
             cut["cover"] = "dissolve"
+        card = next((str(c[2]) for c in cfg.get("cards") or [] if int(c[0]) < f < int(c[1])), None)
+        if card and why is None:
+            cut["card"] = card  # the presenter card shows the A-roll here, without the camera moves: camoverlay dissolves it
         out.cuts.append(cut)
         if why is not None and why != NO_COVER and k not in seen:
             _record_uncovered(out, pieces[k], why, lo_p)
@@ -843,7 +846,9 @@ def gates(doc: dict) -> tuple[dict[str, bool], dict]:
         if str(c.get("exempt") or "").startswith("no visible jump")
         and not float(c.get("jump_px", math.inf)) < SEE_PX  # no measurement is no proof
     ]
-    same = sorted({*same, *liars})
+    drawn_card = {int(d["f"]) for d in (doc.get("_camoverlay") or {}).get("dissolves") or []}
+    bare_card = [c["f"] for c in doc.get("cuts") or [] if c.get("card") and c["f"] not in drawn_card]  # card cut, no dissolve
+    same = sorted({*same, *liars, *bare_card})
     g = {"moves_smooth": smooth, "moves_softness": up <= max_up + 1e-9, "moves_jump_cuts": not same}
     info = {
         "moves": {

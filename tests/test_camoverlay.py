@@ -774,3 +774,30 @@ def test_qa_reports_camoverlay_notices_without_failing(ctx_factory):
     r = qa.QARun(ctx=ctx, Q={}, master=Path("unused.mp4"), probe={})
     qa.notice_family(r)
     assert r.notices == ["camoverlay: camera lost for 80 % of the edit"] and r.gates == {}
+
+
+# ------------------------------------------------------------------------------------------------- card dissolves
+def test_joins_with_the_flag_mix_the_two_frames_around_the_cut_and_keep_the_count():
+    def run(v, n):  # a run of n identical frames of value v
+        return iter([np.full((2, 2, 3), v, np.uint8) for _ in range(n)])
+
+    out = list(C.dissolve_joins([(run(0, 5), False), (run(90, 4), True), (run(90, 3), False), (run(30, 3), True)]))
+    assert len(out) == 15  # nothing added or lost
+    vals = [int(f[0, 0, 0]) for f in out]
+    assert vals[:4] == [0, 0, 0, 0] and vals[4] == 30 and vals[5] == 60  # 2/3 old + 1/3 new, then 1/3 old + 2/3 new
+    assert vals[6:11] == [90, 90, 90, 90, 90]  # the unflagged join is a plain cut
+    assert vals[11] == 70 and vals[12] == 50 and vals[13:] == [30, 30]
+
+
+@ffmpeg_only
+def test_render_run_dissolves_a_flagged_join_and_keeps_the_frame_count(tmp_path):
+    cam = tmp_path / "cam.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30", "-t", 2, "-pix_fmt", "yuv420p", cam)
+    run = {
+        "style": "rounded", "size": [640, 360], "fps": 30.0, "box": [400, 230, 220, 120], "overlay": [20, 20, 140, 80],
+        "crop": [40, 0, 240, 136], "enter": True, "exit": True,
+        "sources": [{"path": str(cam), "f0": 5, "frames": 20}, {"path": str(cam), "f0": 40, "frames": 13, "dissolve": True}],
+    }  # fmt: skip
+    dst = tmp_path / "cam-0000.mov"
+    C.render_run(run, CFG, dst)
+    assert count_frames(dst) == 33

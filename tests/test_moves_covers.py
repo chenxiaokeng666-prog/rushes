@@ -255,3 +255,17 @@ def test_the_gate_wants_a_dissolve_record_behind_a_dissolve_cut_and_a_jump_figur
     for c in q["cuts"]:
         c.pop("jump_px", None)  # an "invisible" claim with no measurement
     assert not M.gates(q)[0]["moves_jump_cuts"]
+
+
+def test_a_covered_cut_inside_a_presenter_card_is_tagged_and_the_gate_wants_the_card_dissolve():
+    pieces = make_pieces([3.0] * 4)
+    span = [pieces[1]["f0"] - 10, pieces[2]["f1"] + 10, "broll:card"]
+    p = plan(pieces, [box(), box(0.03), box(0.03), box(0.03)], cards=[span])
+    doc = p.doc()
+    tagged = {c["f"]: c.get("card") for c in doc["cuts"]}
+    assert tagged[pieces[1]["f0"]] == "broll:card" and tagged[pieces[2]["f0"]] == "broll:card"
+    assert tagged[pieces[3]["f0"]] is None  # outside the span
+    assert not M.gates(doc)[0]["moves_jump_cuts"]  # the card still shows the raw jump
+    dissolves = [{"f": pieces[1]["f0"], "broll": "broll:card"}, {"f": pieces[2]["f0"], "broll": "broll:card"}]
+    assert M.gates({**doc, "_camoverlay": {"dissolves": dissolves}})[0]["moves_jump_cuts"]
+    assert not M.gates({**doc, "_camoverlay": {"dissolves": dissolves[:1]}})[0]["moves_jump_cuts"]
