@@ -310,7 +310,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             stages = stage_plan(prof, caps, remote=remote)
             plan_warnings += [w for v in stages.values() for w in v["warnings"]]
         except ProfileError as e:
-            plan_warnings = [f"per-stage plan unavailable: profile {args.profile or 'talking-head'} is invalid: {e}"]
+            plan_warnings += [f"per-stage plan unavailable: profile {args.profile or 'talking-head'} is invalid: {e}"]
     core_missing = _missing_core_models()
     core_warn = [f"core models missing ({', '.join(core_missing)}): {CORE_CMD}"] if core_missing else []
     mem_gb, mem_from = memory_source()
@@ -1000,8 +1000,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--wake-remote",
         action="store_true",
-        help="wake the remote worker's machine (RUSHES_REMOTE_WAKE) and wait the full probe timeout; "
-        "by default doctor asks the worker once with a short timeout",
+        help="wake the remote worker's machine (RUSHES_REMOTE_WAKE) and use the configured probe timeout; this can take "
+        "up to 600 s for the wake command plus RUSHES_REMOTE_WAKE_TIMEOUT (default 180 s) of retries. By default doctor "
+        "asks the worker once with a 5 s timeout per network step and wakes nothing",
     )
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_doctor)

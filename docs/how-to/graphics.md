@@ -14,7 +14,8 @@ rushes tools status hyperframes
 ```
 
 No Node 22.19 or newer (Debian 13 ships Node 20)? The install offers to fetch a pinned private Node, checked against
-its sha256 from nodejs.org, into `~/.local/share/rushes/node/<version>`, and uses it from then on. `--yes` fetches
+its sha256 from nodejs.org, into `~/.local/share/rushes/node/<version>` (`$XDG_DATA_HOME/rushes/node/...` when
+`XDG_DATA_HOME` is set; `RUSHES_DATA` moves the whole folder), and uses it from then on. `--yes` fetches
 without asking (scripts, no terminal); without a terminal and without `--yes` it stops and prints the command:
 
 ```bash

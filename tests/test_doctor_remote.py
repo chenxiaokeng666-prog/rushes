@@ -188,3 +188,59 @@ def test_doctor_probe_states_without_a_worker():
 )
 def test_display_url_drops_credentials_query_and_fragment(url, shown):
     assert rm.display_url(url) == shown
+
+
+# ---------------------------------------------------------------------------------------------- review fixes
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("user:secret@host:8000", "host:8000"),  # no scheme: parses as scheme "user"
+        ("192.168.1.5:8000/?token=abc", "192.168.1.5:8000"),
+        ("u:pw@10.255.255.1:8792", "10.255.255.1:8792"),
+        ("ftp://bob:pw@gpu.lan/x?k=v", "gpu.lan"),
+        ("::::", "(not an http(s) URL)"),
+    ],
+)
+def test_display_url_of_a_non_http_url_shows_only_host_and_port(url, shown):
+    assert rm.display_url(url) == shown
+
+
+@pytest.mark.parametrize(
+    "url", ["user:secret@host:8000", "192.168.1.5:8000/?token=abc", "u:pw@10.255.255.1:8792", "ftp://bob:pw@h/x?token=abc"]
+)
+def test_doctor_invalid_url_never_leaks_credentials(matte_port, cpu_box, monkeypatch, capsys, url):  # noqa: F811
+    monkeypatch.setenv("RUSHES_REMOTE_URL", url)
+    main(["doctor", "--json"])
+    out = capsys.readouterr().out
+    assert json.loads(out)["data"]["remote"]["state"] == "invalid"
+    text = _doctor_text(capsys)
+    for secret in ("secret", "token=abc", "pw", "abc", "bob"):
+        assert secret not in out and secret not in text, secret
+
+
+def test_doctor_keeps_the_remote_warning_when_the_plan_fails(matte_port, cpu_box, monkeypatch, capsys):  # noqa: F811
+    from rushes.profiles import ProfileError
+
+    def broken(*a, **k):  # noqa: ANN002, ANN003, ANN202
+        raise ProfileError("bad key")
+
+    monkeypatch.setattr(hardware, "stage_plan", broken)
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")
+    env = _doctor_json(capsys)
+    assert any("remote worker not used" in w for w in env["warnings"])
+    assert any("per-stage plan unavailable" in w for w in env["warnings"])
+
+
+def test_doctor_strips_control_characters_from_worker_text(matte_port, cpu_box, worker_factory, monkeypatch, capsys):  # noqa: F811
+    w = worker_factory(busy_check=lambda: "gaming\x1b[2J\x07\nnow")
+    w.worker._machine = "RTX\x1b[31m 5080\r"  # noqa: SLF001
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    env = _doctor_json(capsys)
+    r = env["data"]["remote"]
+    assert r["state"] == "busy"
+    for s in (r["reason"], r["machine"]):
+        assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in s), s
+    assert "gaming" in r["reason"] and "5080" in r["machine"]
+    text = _doctor_text(capsys)
+    assert "\x1b" not in text and "\x07" not in text and "\r" not in text

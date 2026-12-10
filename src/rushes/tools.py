@@ -209,7 +209,8 @@ def _extract(archive: Path, dest: Path, zip_: bool) -> None:
         root = dest.resolve()
         for m in tf.getmembers():  # Python without extraction filters (3.11 before 3.11.4)
             target = (dest / m.name).resolve()
-            link = (target.parent / m.linkname).resolve() if m.issym() or m.islnk() else root
+            # a symlink's target is relative to its folder; a hard link's names another member, from the archive root
+            link = (target.parent / m.linkname).resolve() if m.issym() else (dest / m.linkname).resolve() if m.islnk() else root
             if not target.is_relative_to(root) or not link.is_relative_to(root) or m.isdev():
                 raise RushesError("stage_failed", f"the Node archive has an unsafe member {m.name!r}; nothing stored")
         tf.extractall(dest)  # noqa: S202 - every member checked above
@@ -240,6 +241,7 @@ def fetch_node(*, pin: dict[str, Any] | None = None, plat: str | None = None) ->
     tag = uuid.uuid4().hex
     part = dest.parent / f".{ver}-{tag}.part"
     tmp = dest.parent / f".{ver}-{tag}.tmp"
+    old = dest.parent / f".{ver}-{tag}.old"
     try:
         log(f"node {ver}: downloading {f['url']}")
         h = hashlib.sha256()
@@ -255,22 +257,36 @@ def fetch_node(*, pin: dict[str, Any] | None = None, plat: str | None = None) ->
                 fix="retry; if it persists, the download is not the pinned build (a proxy or a changed file)",
             )
         tmp.mkdir()
-        _extract(part, tmp, zip_=f["url"].endswith(".zip"))
+        try:
+            _extract(part, tmp, zip_=f["url"].endswith(".zip"))
+        except (tarfile.TarError, zipfile.BadZipFile, EOFError) as e:
+            raise RushesError(
+                "stage_failed",
+                f"node {ver} ({plat}): the archive cannot be unpacked ({type(e).__name__}: {e}); nothing stored",
+                fix="retry; if it persists, the download is not the pinned build",
+            ) from e
         tops = [p for p in tmp.iterdir()]
         top = tops[0] if len(tops) == 1 and tops[0].is_dir() else tmp
         got = top / exe.relative_to(dest)
         if not got.is_file():
             raise RushesError("stage_failed", f"node {ver} ({plat}): the archive has no {exe.relative_to(dest)}; nothing stored")
+        if dest.exists() and not exe.is_file():  # a leftover without the binary (an interrupted manual unpack)
+            os.replace(dest, old)
         try:
             os.replace(top, dest)
         except OSError:
             if not exe.is_file():  # another process put it there first: keep theirs
                 raise
     except OSError as e:
-        raise RushesError("stage_failed", f"node {ver}: download or unpack failed: {e}", fix="retry") from e
+        raise RushesError(
+            "stage_failed",
+            f"node {ver}: download or unpack failed: {e}",
+            fix=f"retry; if it keeps failing, remove {dest} and retry",
+        ) from e
     finally:
         part.unlink(missing_ok=True)
         shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(old, ignore_errors=True)
     log(f"node {ver}: ready in {dest}")
     return exe
 

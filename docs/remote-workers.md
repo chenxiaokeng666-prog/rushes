@@ -77,7 +77,8 @@ machine without any GPU:
   busy mark next to the kept health answer (`remote-health/<id>.busy`) until its `retry_after` (300 s without one,
   at most 1 h) has passed; a job the worker runs clears it.
 - Logged worker URLs never carry `user:password@`.
-- `rushes doctor` probes the worker once with a short timeout (at most 5 s, no wake command unless `--wake-remote`) and
+- `rushes doctor` probes the worker once with a short timeout (5 s per network step, no wake command unless
+  `--wake-remote`, which can wait up to 600 s for the wake command plus `RUSHES_REMOTE_WAKE_TIMEOUT`) and
   shows each family it would run as `remote:<backend>` with the worker's GPU name and a speed estimate, or why the
   worker is not used (unreachable, refused token, busy) and the local plan. See [hardware.md](hardware.md#another-machines-gpu).
 

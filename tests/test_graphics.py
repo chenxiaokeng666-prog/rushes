@@ -454,3 +454,21 @@ def test_graphics_on_without_hyperframes_is_a_loud_notice_not_silence(ctx_factor
     doc = read_artifact(ctx.w("graphics.json"), "graphics")
     assert doc["cues"] == [] and "Node 20 is too old" in doc["reason"]
     assert [s["kind"] for s in doc["skipped"]] == ["lower-third"]
+
+
+def test_graphics_other_engine_unavailable_is_not_blamed_on_hyperframes(ctx_factory, monkeypatch):
+    from rushes.stages import graphics as gstage
+
+    eng = fake_engine("graphics/nope")
+    eng.prober(lambda b: False)  # registered, but no backend passes here
+    GRAPHICS.register(eng)
+    try:
+        sents = [{"id": 0, "t0": 1.0, "t1": 4.0, "text": "Hello there."}]
+        lt = {"template": "lower-third/clean", "at": "first_sentence", "title": "Title", "subtitle": ""}
+        ctx = _ctx(ctx_factory, sentences=sents, runtime=12.0, **{"graphics.engine": "graphics/nope", "graphics.lower_third": lt})
+        ctx.stage = "graphics"
+        with pytest.raises(Exception) as e:
+            gstage.graphics(ctx)
+        assert "graphics/nope" in str(e.value) and "Node" not in str(e.value)
+    finally:
+        GRAPHICS._engines.pop("graphics/nope", None)  # noqa: SLF001

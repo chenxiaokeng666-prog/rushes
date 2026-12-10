@@ -61,8 +61,10 @@ A box without a good GPU can send heavy engines (matting, depth) to a desktop's 
 back to local backends. `hardware.remote = "off"` in a profile keeps that profile local even with the variable set, and
 `hardware.remote_families` limits which families go out. See [remote-workers.md](remote-workers.md).
 
-`rushes doctor` asks a configured worker's health once (at most 5 s, without waking its machine unless you pass
-`--wake-remote`) and plans with it. A family the worker would run shows its backend, the worker and its GPU, and a speed
+`rushes doctor` asks a configured worker's health once, with a 5 s timeout on each network step (connect, each
+read; a slow answer can take longer in total) and without waking its machine, and plans with it. `--wake-remote` runs
+`RUSHES_REMOTE_WAKE` and uses the configured probe timeout instead: that can take up to 600 s for the wake command
+plus `RUSHES_REMOTE_WAKE_TIMEOUT` (default 180 s) of retries. A family the worker would run shows its backend, the worker and its GPU, and a speed
 estimate from the DESIGN 13 budgets, instead of this machine's CPU estimate:
 
 ```text
@@ -76,7 +78,8 @@ A worker that is unreachable, refuses the token or is busy is named with the rea
 local one a run would fall back to. `rushes doctor --json` carries the same as `data.remote` (`state`: `none`, `ok`,
 `busy`, `unreachable`, `refused`, `protocol`, `off` or `invalid`; `reason`, `worker`, `machine`, `engines`,
 `device_memory_gb`) and, per remote family, `stage_plan.<family>.remote` and `.estimate`. The token and any
-`user:password@`, query or fragment of the URL are never printed.
+`user:password@`, query or fragment of the URL are never printed; a value that is not an http(s) URL shows only its
+`host:port`. Text the worker sends (its GPU name, a busy reason) is printed without control characters.
 
 ## Notes
 
@@ -84,7 +87,8 @@ local one a run would fall back to. `rushes doctor --json` carries the same as `
 - Debian's ffmpeg has no `libvmaf`; the informational VMAF score in qa needs a static ffmpeg build.
 - HyperFrames motion graphics need Node 22.19 or newer (Debian 13 ships Node 20). `rushes doctor` says so plainly
   ("graphics: off, Node 20 is too old (need 22.19+)") and names `rushes tools install hyperframes`, which offers to fetch a
-  pinned private Node (sha256-checked) into `~/.local/share/rushes/node/<version>`; `--yes` fetches without asking.
+  pinned private Node (sha256-checked) into `<user data>/node/<version>`: `~/.local/share/rushes` on Linux,
+  `$XDG_DATA_HOME/rushes` when that is set, or the folder `RUSHES_DATA` names. `--yes` fetches without asking.
   `RUSHES_NODE` still names any other Node. `data.graphics` (`on`, `reason`, `fix`) in `rushes doctor --json`.
 - Heavy stages are memory-bounded by design (streamed ffmpeg filters, no per-pixel Python); a 4K master renders in a few
   GB of RAM.

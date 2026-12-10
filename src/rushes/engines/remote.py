@@ -1128,13 +1128,21 @@ def _order(rb: tuple[str, ...], backends: tuple[str, ...], acc: str) -> tuple[st
 
 
 # ------------------------------------------------------------------------------------------------- rushes doctor
-DOCTOR_PROBE_S = 5.0  # the longest `rushes doctor` waits for the worker's health without --wake-remote
+# `rushes doctor`'s socket timeout for the worker's health without --wake-remote: each network step (connect, each
+# read) gets this long, so a slow trickling answer can take longer in total.
+DOCTOR_PROBE_S = 5.0
+NOT_HTTP = "(not an http(s) URL)"
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_ENGINE_ID = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
-def display_url(url: str) -> str:
-    """The worker's address as doctor shows it: scheme, host, port and path; never ``user:password@``, a query or a
-    fragment (where a token could hide)."""
-    p = urllib.parse.urlsplit(str(url).strip())
+def printable(text: Any, limit: int = 300) -> str:
+    """``text`` with control characters (escape sequences, bells, carriage returns, newlines) replaced by a space,
+    stripped and cut to ``limit``: what a worker says may be printed to a terminal."""
+    return _CONTROL.sub(" ", str(text)).strip()[:limit]
+
+
+def _host_port(p: urllib.parse.SplitResult) -> str:
     host = p.hostname or ""
     if ":" in host:
         host = f"[{host}]"
@@ -1142,7 +1150,23 @@ def display_url(url: str) -> str:
         port = f":{p.port}" if p.port else ""
     except ValueError:
         port = ""
-    return f"{p.scheme}://{host}{port}{p.path.rstrip('/')}" if p.scheme else redact_url(url)
+    return host + port if host else ""
+
+
+def display_url(url: str) -> str:
+    """The worker's address as doctor shows it: scheme, host, port and path; never ``user:password@``, a query or a
+    fragment (where a token could hide). Anything that is not an http(s) URL (no scheme, another scheme) shows only
+    ``host:port`` from a parse that forces it to be an authority, or `NOT_HTTP` when none is found."""
+    raw = str(url).strip()
+    p = urllib.parse.urlsplit(raw)
+    if p.scheme.lower() in ("http", "https") and p.netloc:
+        return f"{p.scheme.lower()}://{_host_port(p)}{p.path.rstrip('/')}"
+    rest = raw.split("://", 1)[1] if "://" in raw else raw
+    try:
+        hp = _host_port(urllib.parse.urlsplit("//" + rest))
+    except ValueError:
+        hp = ""
+    return printable(hp, 120) if hp else NOT_HTTP
 
 
 @dataclass
@@ -1197,7 +1221,7 @@ def doctor_probe(env: Mapping[str, str] = os.environ, *, remote: str = "auto", w
     client = Client(cfg)
 
     def clean(msg: str) -> str:
-        return re.sub(r"(?i)https?://\S+", lambda m: display_url(m.group(0)), redact_url(msg))
+        return printable(re.sub(r"(?i)https?://\S+", lambda m: display_url(m.group(0)), redact_url(msg)))
 
     try:
         h = client.health()
@@ -1207,13 +1231,19 @@ def doctor_probe(env: Mapping[str, str] = os.environ, *, remote: str = "auto", w
         state = "refused" if "token" in e.message else ("protocol" if e.kind == "protocol" else "unreachable")
         return RemoteStatus(state, clean(e.message), worker=shown, client=client)
     m = h.get("machine")
+    engines = {}
+    for eid, info in (h.get("engines") if isinstance(h.get("engines"), dict) else {}).items():
+        if isinstance(eid, str) and _ENGINE_ID.match(eid) and isinstance(info, dict):  # worker text reaches a terminal
+            bs = [b for b in info.get("backends") or [] if b in ENGINE_BACKENDS]
+            engines[eid] = {"version": printable(info.get("version") or "", 80), "backends": bs}
+    mem = h.get("device_memory_gb") if isinstance(h.get("device_memory_gb"), dict) else {}
     st = RemoteStatus(
         "ok",
         worker=shown,
-        machine=m.strip()[:80] if isinstance(m, str) else "",
-        version=str(h.get("version") or ""),
-        engines=h.get("engines") if isinstance(h.get("engines"), dict) else {},
-        device_memory_gb=h.get("device_memory_gb") if isinstance(h.get("device_memory_gb"), dict) else {},
+        machine=printable(m, 80) if isinstance(m, str) else "",
+        version=printable(h.get("version") or "", 40),
+        engines=engines,
+        device_memory_gb={b: v for b, v in mem.items() if b in ENGINE_BACKENDS},
         client=client,
     )
     busy = h.get("busy") or client.busy_mark()

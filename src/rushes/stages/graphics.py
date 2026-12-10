@@ -403,9 +403,11 @@ def graphics(ctx: Ctx) -> None:
     try:
         eng = ctx.engines.select("graphics")
     except EngineError as e:
+        choice = ctx.p("graphics.engine", "auto") or "auto"
         st = tools.hyperframes_status()
-        if e.kind != "unavailable" or st["ok"]:
-            raise
+        if e.kind != "unavailable" or st["ok"] or choice not in ("auto", "hyperframes", "graphics/hyperframes"):
+            raise  # another engine's problem: its own error, not HyperFrames'
+
         g = tools.graphics_status(st)  # HyperFrames not ready (Node too old, not installed): loud, never silent
         msg = f"graphics: off, {g['reason']}; {len(todo)} card(s) not drawn"
         log(f"WARNING: {msg}; run: {g['fix']}")

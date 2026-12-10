@@ -209,6 +209,40 @@ def test_fetch_node_zip_for_windows(server, data_home):
     assert exe == data_home / "node" / VERSION / "node.exe" and exe.read_bytes() == b"MZ"
 
 
+@posix_only
+def test_fetch_node_replaces_an_incomplete_leftover_folder(server, data_home):
+    left = data_home / "node" / VERSION
+    (left / "lib").mkdir(parents=True)
+    (left / "lib" / "half.js").write_text("partial")  # an earlier unpack interrupted by hand: no bin/node
+    exe = tools.fetch_node(pin=_pin(server, _tarball(VERSION), "linux-x64"), plat="linux-x64")
+    assert exe.is_file() and not (left / "lib" / "half.js").exists()
+    assert sorted(p.name for p in (data_home / "node").iterdir()) == [VERSION]
+
+
+@pytest.mark.parametrize(("name", "plat"), [("node.tar.xz", "linux-x64"), ("node.zip", "win-x64")])
+def test_fetch_node_corrupt_archive_is_a_plain_error(server, data_home, name, plat):
+    pin = _pin(server, b"this is not an archive" * 100, plat, name=name)
+    with pytest.raises(RushesError) as e:
+        tools.fetch_node(pin=pin, plat=plat)
+    assert e.value.kind == "stage_failed" and "archive" in e.value.message
+    assert not any((data_home / "node").iterdir())
+
+
+def test_old_python_tar_check_resolves_hard_links_from_the_archive_root(tmp_path, monkeypatch):
+    """Without tarfile's extraction filters, a hard link's name is relative to the archive root (not to its folder)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        d = tarfile.TarInfo("top/a/b")
+        d.type, d.linkname = tarfile.LNKTYPE, "../escaped.txt"  # inside if read from top/a/, outside from the root
+        tf.addfile(d)
+    arc = tmp_path / "x.tar"
+    arc.write_bytes(buf.getvalue())
+    monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    (tmp_path / "out").mkdir()
+    with pytest.raises(RushesError):
+        tools._extract(arc, tmp_path / "out", zip_=False)  # noqa: SLF001
+
+
 # ---------------------------------------------------------------------------------------------- using it
 @posix_only
 def test_private_node_is_used_after_the_fetch_and_rushes_node_still_wins(
