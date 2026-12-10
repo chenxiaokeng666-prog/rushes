@@ -59,6 +59,7 @@ MAX_UNHEARD_LETTER_P = 0.05  # above this letter probability in a word's own ASR
 MAX_UNHEARD_ENERGY_RATIO = 1.05  # interval must stay within 5 % of the take's quiet-frame RMS floor
 ENERGY_EPS = 1e-7  # float-audio tolerance above that floor
 MIN_ROOM_S = 0.02  # an unaligned word needs at least this much room between the aligned words around it
+MIN_ANCHOR_S = 0.001  # a contained unheard anchor still has a positive interval
 VOCAB = ["<pad>", "<s>", "</s>", "<unk>", "|", *"ETAONIHSRDLUMWCFGYPBVK", "'", *"XJQZ"]
 _IDX = {c: i for i, c in enumerate(VOCAB)}
 BLANK = 0
@@ -252,26 +253,54 @@ def _unheard(
     return []
 
 
+def _normalize_unheard_anchors(out: list[dict], done: list[bool], fixed: list[bool]) -> None:
+    """Put unheard anchors in output order before any other word is placed.
+
+    Each anchor keeps at least the part of its original interval not protected by an earlier anchor. If it must move
+    forward to clear an earlier anchor and the ordinary words between them, that marginal duration moves with it;
+    thus the union of protected time never gets shorter. An anchor wholly covered by earlier anchors keeps a minimal
+    positive interval at the end.
+    """
+    covered: list[tuple[float, float]] = []  # disjoint union of the original anchors seen so far
+    prev_k = -1
+    prev_t1 = 0.0
+    for k, is_fixed in enumerate(fixed):
+        if not is_fixed:
+            continue
+        original_t0 = float(out[k]["asr_t0"])
+        original_t1 = max(original_t0, float(out[k]["asr_t1"]))
+        overlap = sum(max(0.0, min(original_t1, b) - max(original_t0, a)) for a, b in covered)
+        marginal = max(0.0, original_t1 - original_t0 - overlap)
+
+        merged: list[tuple[float, float]] = []
+        for a, b in sorted([*covered, (original_t0, original_t1)]):
+            if merged and a <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        covered = merged
+
+        between = k if prev_k < 0 else k - prev_k - 1
+        t0 = max(original_t0, prev_t1 + between * MIN_ROOM_S)
+        t1 = max(original_t1, t0 + max(marginal, MIN_ANCHOR_S))
+        out[k]["t0"], out[k]["t1"] = t0, t1
+        done[k] = out[k]["aligned"] = False
+        prev_k, prev_t1 = k, t1
+
+
 def _place_unaligned(out: list[dict], done: list[bool]) -> None:
     """Every run of words that did not align (failed chunk, low local score, no letters) sits between the aligned
     words around it, so the words keep the recogniser's order, never overlap an aligned word and never end before
     they start. Each keeps its recogniser times clamped into that room; with less than ``MIN_ROOM_S`` a word, the
     aligned words around the run give up their places (they join the run) until there is room; a run whose clamped
-    times collapse is spread evenly over its room. Unheard words are fixed at their recogniser intervals so they
-    continue to protect the cut; overlapping consecutive unheard intervals are made disjoint by clipping the later
-    start to the earlier end (and extending it by 1 ms when wholly contained). Aligned words that conflict with
-    those intervals give up their places."""
+    times collapse is spread evenly over its room. Unheard words are normalized first as ordered fixed anchors, with
+    room for every ordinary word between them and without shortening their protected union. Aligned words that
+    conflict with those intervals give up their places."""
     n = len(out)
     letters = [bool(tokens_of(w["w"])) for w in out]
     had = list(done)
     fixed = [bool(w.get("unheard")) for w in out]
-    for k in range(n):
-        if fixed[k]:
-            out[k]["t0"], out[k]["t1"] = out[k]["asr_t0"], out[k]["asr_t1"]
-            if k > 0 and fixed[k - 1] and out[k]["t0"] < out[k - 1]["t1"]:
-                out[k]["t0"] = out[k - 1]["t1"]
-                out[k]["t1"] = max(out[k]["t1"], out[k]["t0"] + 0.001)
-            done[k] = out[k]["aligned"] = False
+    _normalize_unheard_anchors(out, done, fixed)
 
     next_fixed_t0 = None
     next_fixed = [None] * n
@@ -338,7 +367,7 @@ def _place_unaligned(out: list[dict], done: list[bool]) -> None:
             step = (hi - lo) / len(run)
             placed = [(lo + step * i, lo + step * (i + 1)) for i in range(len(run))]
         for (t0, t1), j in zip(placed, run):
-            out[j]["t0"], out[j]["t1"] = round(t0, 3), round(t1, 3)
+            out[j]["t0"], out[j]["t1"] = t0, t1
             if not letters[j]:  # a number between two words that aligned counts as aligned
                 out[j]["aligned"] = 0 < j < n - 1 and had[j - 1] and had[j + 1] and done[j - 1] and done[j + 1]
         k = b + 1

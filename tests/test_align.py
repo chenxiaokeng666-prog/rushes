@@ -475,6 +475,84 @@ def test_overlapping_unheard_intervals_are_clipped_without_shrinking_their_union
     assert all(x["t1"] <= y["t0"] for x, y in zip(out, out[1:]))
 
 
+def _span_union(spans):
+    merged = []
+    for t0, t1 in sorted(spans):
+        if merged and t0 <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], t1))
+        else:
+            merged.append((t0, t1))
+    return sum(t1 - t0 for t0, t1 in merged)
+
+
+def test_overlapping_unheard_anchors_leave_room_for_an_intervening_word():
+    """Review example: fixed [1, 2], an ordinary word, fixed [1.8, 2.1] must never place as [2, 1.8]."""
+    intervals = [(1.0, 2.0), (1.4, 1.6), (1.8, 2.1)]
+    out = [
+        {
+            "i": k,
+            "w": word,
+            "t0": t0,
+            "t1": t1,
+            "asr_t0": t0,
+            "asr_t1": t1,
+            "aligned": False,
+            **({"unheard": True} if k != 1 else {}),
+        }
+        for k, (word, (t0, t1)) in enumerate(zip(("first", "middle", "last"), intervals))
+    ]
+
+    align._place_unaligned(out, [False] * len(out))
+
+    assert [w["i"] for w in out] == [0, 1, 2]
+    assert all(a["t1"] <= b["t0"] for a, b in zip(out, out[1:]))
+    assert all(w["t1"] > w["t0"] for w in out)
+    assert (out[2]["t0"], out[2]["t1"]) == pytest.approx((2.02, 2.12))
+    assert _span_union((out[k]["t0"], out[k]["t1"]) for k in (0, 2)) >= _span_union(intervals[k] for k in (0, 2))
+
+
+@settings(max_examples=500, deadline=None)
+@given(
+    st.lists(
+        st.tuples(
+            st.floats(0.0, 10.0, allow_nan=False, allow_infinity=False),
+            st.floats(0.001, 3.0, allow_nan=False, allow_infinity=False),
+            st.booleans(),
+        ),
+        min_size=1,
+        max_size=20,
+    )
+)
+def test_property_unheard_anchor_normalization_keeps_every_word(spec):
+    """Arbitrary ordered words may have out-of-order, overlapping or contained recogniser intervals and random
+    unheard flags; normalization and placement preserve their order, positive durations and protected union."""
+    out = []
+    original_unheard = []
+    for k, (t0, duration, unheard) in enumerate(spec):
+        t1 = t0 + duration
+        word = {
+            "i": k,
+            "w": "word",
+            "t0": t0,
+            "t1": t1,
+            "asr_t0": t0,
+            "asr_t1": t1,
+            "aligned": False,
+        }
+        if unheard:
+            word["unheard"] = True
+            original_unheard.append((t0, t1))
+        out.append(word)
+
+    align._place_unaligned(out, [False] * len(out))
+
+    assert [w["i"] for w in out] == list(range(len(spec)))
+    assert all(a["t1"] <= b["t0"] for a, b in zip(out, out[1:]))
+    assert all(w["t1"] > w["t0"] for w in out if align.tokens_of(w["w"]))
+    placed_unheard = [(w["t0"], w["t1"]) for w in out if w.get("unheard")]
+    assert _span_union(placed_unheard) + 1e-9 >= _span_union(original_unheard)
+
+
 def test_a_misheard_word_is_never_dropped():
     """A substitution (the audio holds a word there, the recogniser wrote another) is not an insertion: dropping it
     would leave speech unexplained, so it stays (aligned: false, the recogniser's times)."""
