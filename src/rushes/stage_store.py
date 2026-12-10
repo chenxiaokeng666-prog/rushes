@@ -131,7 +131,9 @@ _DIRFLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
 
 class _Dirs:
     """Directory handles below one trusted root, by relative parent path ("" is the root): descriptors on POSIX,
-    checked Paths elsewhere. ``create`` makes missing directories (never following a link)."""
+    checked Paths elsewhere. ``create`` makes missing directories (never following a link). The root itself is the
+    trust anchor (the take folder, the run folder, a private temporary folder); everything below it is walked one name
+    at a time."""
 
     def __init__(self, root: Path, create: bool):
         self.root, self.create = Path(root), create
@@ -187,9 +189,25 @@ def _open_read(dirs: _Dirs, rel: str) -> int:
     base = dirs.get(parent)
     if _FD:
         return os.open(leaf, os.O_RDONLY | _NOFOLLOW, dir_fd=base)
-    if os.path.islink(base / leaf):
-        raise OSError(f"{rel} is a link")
-    return os.open(base / leaf, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    # Windows: open, then prove the open file is the plain file at that name (same file id, no link or reparse
+    # point) and that every parent is still a plain directory: a swap before the open is caught after it
+    before = os.lstat(base / leaf)
+    _check_plain_file(before, rel)
+    fd = os.open(base / leaf, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        st = os.fstat(fd)
+        if (st.st_ino, st.st_dev) != (before.st_ino, before.st_dev):
+            raise OSError(f"{rel} changed while it was opened")
+        dirs.recheck()
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _check_plain_file(st: os.stat_result, rel: str) -> None:
+    if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+        raise OSError(f"{rel} is not a plain file")
 
 
 def _open_write(dirs: _Dirs, rel: str) -> int:
@@ -222,11 +240,11 @@ def _move(src: _Dirs, src_rel: str, dst: _Dirs, dst_rel: str) -> None:
         os.replace(sb / sl, db / dl)
 
 
-def _copy_in(store: _Dirs, tmp: _Dirs, plan: list[tuple[str, dict]], name: str) -> bool:
-    """Copy each planned file from the store into the private temporary tree, hashing as it goes (one read). True when
-    every file is a regular file of the manifest's size and SHA-256."""
+def _copy_in(store: _Dirs, tmp: _Dirs, plan: list[tuple[str, dict]], name: str, below: str) -> bool:
+    """Copy each planned file from the store (``below`` its root) into the private temporary tree, hashing as it goes
+    (one read). True when every file is a regular file of the manifest's size and SHA-256."""
     for rel, f in plan:
-        fi = _open_read(store, rel)
+        fi = _open_read(store, f"{below}/{rel}")
         try:
             st = os.fstat(fi)
             if not stat.S_ISREG(st.st_mode) or st.st_size != f.get("size"):
@@ -243,17 +261,17 @@ def _copy_in(store: _Dirs, tmp: _Dirs, plan: list[tuple[str, dict]], name: str) 
     return True
 
 
-def _commit(tmp: _Dirs, out: _Dirs, rels: list[str]) -> None:
+def _commit(tmp: _Dirs, bak: _Dirs, out: _Dirs, rels: list[str]) -> None:
     """Move every staged file into the run folder; on any failure, undo the moves already made (each file a restore
-    replaced comes back from its backup in the temporary tree) and raise."""
-    done: list[tuple[str, str | None]] = []  # (rel, backup rel in tmp or None)
+    replaced comes back from its backup) and raise. Backups live in their own temporary folder (``bak``), apart from
+    the staged tree, so no restored path can name one."""
+    done: list[tuple[str, str | None]] = []  # (rel, backup name in bak or None)
     try:
         for i, rel in enumerate(rels):
             backup = None
             if _exists(out, rel):
-                backup = f".backup/{i}"
-                tmp.get(".backup")
-                _move(out, rel, tmp, backup)
+                backup = str(i)
+                _move(out, rel, bak, backup)
             done.append((rel, backup))
             _move(tmp, rel, out, rel)
     except BaseException:
@@ -264,7 +282,7 @@ def _commit(tmp: _Dirs, out: _Dirs, rels: list[str]) -> None:
                     base = out.get(parent)
                     os.unlink(leaf, dir_fd=base) if _FD else os.unlink(base / leaf)
                 else:
-                    _move(tmp, backup, out, rel)
+                    _move(bak, backup, out, rel)
             except OSError as e:
                 log(f"take store: could not undo the restore of {rel} ({e})")
         raise
@@ -288,21 +306,25 @@ def restore(ctx: Ctx, name: str, key: str) -> dict | None:
                     log(f"{name}: the take store's manifest names {f.get('path')!r}, outside the run folder; ignored")
                     return None
                 plan.append((rel, f))
-            if os.path.islink(d / "files"):
-                return None
+            # the store is walked from the take folder down (_rushes/.stages/<stage>/<key>/files/...), never following a
+            # link, so no folder of it swapped after a check can point the restore at another tree
+            below = (d / "files").relative_to(ctx.take).as_posix()
             out.mkdir(parents=True, exist_ok=True)
             tmp_path = Path(tempfile.mkdtemp(prefix=".store-", dir=out))
-            store = _Dirs(d / "files", create=False)
-            tmp = _Dirs(tmp_path, create=True)
-            dest = _Dirs(out, create=True)
+            bak_path = Path(tempfile.mkdtemp(prefix=".store-bak-", dir=out))
+            hs = [_Dirs(Path(ctx.take), create=False), _Dirs(tmp_path, create=True), _Dirs(bak_path, create=False)]
+            store, tmp, bak = hs
             try:
-                if not _copy_in(store, tmp, plan, name):
+                dest = _Dirs(out, create=True)
+                hs.append(dest)
+                if not _copy_in(store, tmp, [(rel, f) for rel, f in plan], name, below):
                     return None
-                _commit(tmp, dest, [rel for rel, _ in plan])
+                _commit(tmp, bak, dest, [rel for rel, _ in plan])
             finally:
-                for h in (store, tmp, dest):
+                for h in hs:
                     h.close()
                 shutil.rmtree(tmp_path, ignore_errors=True)
+                shutil.rmtree(bak_path, ignore_errors=True)
             (d / MANIFEST).touch()  # most recently used
             return dict(man.get("record") or {})
     except (OSError, ValueError, KeyError, TypeError) as e:

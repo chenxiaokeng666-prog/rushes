@@ -259,3 +259,39 @@ def test_a_failed_commit_rolls_back_every_file_it_moved(ctx_factory, monkeypatch
     assert (ctx.outdir / "work" / "a.bin").read_bytes() == b"old-a"
     assert not (ctx.outdir / "work" / "b.bin").exists()
     assert [p.name for p in ctx.outdir.iterdir() if p.name.startswith(".store-")] == []
+
+
+def test_a_restored_path_never_collides_with_the_rollback_backups(ctx_factory):
+    """Re-review: a manifest file named like a backup (".backup/0") keeps its own verified bytes."""
+    ctx = ctx_factory()
+    _plant(ctx, "k1", {"work/a.bin": b"new-a", ".backup/0": b"verified"})
+    (ctx.outdir / "work").mkdir(parents=True)
+    (ctx.outdir / "work" / "a.bin").write_bytes(b"old-a")
+    assert stage_store.restore(ctx, "analyze", "k1") == {}
+    assert (ctx.outdir / ".backup" / "0").read_bytes() == b"verified"
+    assert (ctx.outdir / "work" / "a.bin").read_bytes() == b"new-a"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="O_NOFOLLOW")
+@pytest.mark.parametrize("swap", ["files", "key", "stage"])
+def test_a_store_folder_swapped_for_a_link_after_the_check_is_never_followed(ctx_factory, tmp_path, monkeypatch, swap):
+    """Re-review: the store's own folders (files/, the key, the stage) are walked without following links too, from
+    the take folder down, so a swap after any check cannot point the restore at another tree."""
+    import shutil
+
+    ctx = ctx_factory()
+    d = _plant(ctx, "k1", {"work/a.bin": b"x"})
+    target = {"files": d / "files", "key": d, "stage": d.parent}[swap]
+    elsewhere = tmp_path / "elsewhere"
+    shutil.copytree(target, elsewhere, symlinks=True)
+    real = stage_store._safe_rel
+
+    def swapped(rel):  # after the manifest is read, before any store folder is opened
+        if not target.is_symlink():
+            shutil.rmtree(target)
+            target.symlink_to(elsewhere)
+        return real(rel)
+
+    monkeypatch.setattr(stage_store, "_safe_rel", swapped)
+    assert stage_store.restore(ctx, "analyze", "k1") is None
+    assert not (ctx.outdir / "work" / "a.bin").exists()
