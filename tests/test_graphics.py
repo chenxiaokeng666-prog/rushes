@@ -204,6 +204,45 @@ def test_subscribe_without_salience_snaps_thirty_percent_to_sentence_end(ctx_fac
     assert "30%" in cue["why"]
 
 
+def test_subscribe_ignores_cut_sentences(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    sents = [
+        {"id": 0, "t0": 27.0, "t1": 30.0, "text": "This sentence is cut."},
+        {"id": 1, "t0": 37.0, "t1": 40.0, "text": "This sentence is kept."},
+    ]
+    ctx = _ctx(ctx_factory, sentences=sents, runtime=100.0, **{"graphics.subscribe": True})
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    edl["cut_sentences"] = [0]
+    edl["kept_sentences"] = [1]
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+
+    (cue,) = [c for c in cues(ctx) if c["kind"] == "subscribe"]
+    assert cue["out0"] == pytest.approx(40.0)
+    assert cue["anchor"] == {"sid": 1}
+
+
+def test_subscribe_requires_pause_after_sentence_end(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    sents = [
+        {"id": 0, "t0": 27.0, "t1": 30.0, "text": "A sentence boundary without a pause."},
+        {"id": 1, "t0": 30.05, "t1": 34.0, "text": "Speech continues immediately."},
+        {"id": 2, "t0": 38.0, "t1": 40.0, "text": "Then there is a pause."},
+    ]
+    words = [
+        {"w": "boundary", "t0": 29.7, "t1": 30.0},
+        {"w": "speech", "t0": 30.05, "t1": 30.3},
+        {"w": "immediately", "t0": 33.7, "t1": 34.0},
+        {"w": "pause", "t0": 39.7, "t1": 40.0},
+    ]
+    ctx = _ctx(ctx_factory, words=words, sentences=sents, runtime=100.0, **{"graphics.subscribe": True})
+
+    (cue,) = [c for c in cues(ctx) if c["kind"] == "subscribe"]
+    assert cue["out0"] == pytest.approx(34.0)
+    assert cue["anchor"] == {"sid": 1}
+
+
 def test_subscribe_moves_past_broll_and_other_graphics(ctx_factory):
     from rushes.stages.graphics import cues
 
@@ -266,6 +305,29 @@ def test_subscribe_feedback_time_override_moves_same_anchor(ctx_factory):
     (cue,) = [c for c in cues(ctx) if c["kind"] == "subscribe"]
     assert cue["out0"] == pytest.approx(42.5)
     assert cue["anchor"] == {"sid": 0}
+
+
+def test_subscribe_edits_overlay_suppresses_automatic_cue(ctx_factory):
+    from rushes.stages.graphics import cues
+
+    sents = [
+        {"id": 0, "t0": 18.0, "t1": 22.0, "text": "An explicit subscribe point."},
+        {"id": 1, "t0": 27.0, "t1": 30.0, "text": "The automatic target."},
+        {"id": 2, "t0": 38.0, "t1": 40.0, "text": "A later point."},
+    ]
+    ctx = _ctx(ctx_factory, sentences=sents, runtime=100.0, **{"graphics.subscribe": True})
+    (ctx.take / "edits.json").write_text(
+        json.dumps(
+            {
+                "schema": "rushes.edits/2",
+                "overlays": [{"sid": 0, "kind": "subscribe", "params": {}}],
+            }
+        )
+    )
+
+    got = [c for c in cues(ctx) if c["kind"] == "subscribe"]
+    assert len(got) == 1
+    assert got[0]["anchor"] == {"sid": 0, "k": 0}
 
 
 @ffmpeg_only

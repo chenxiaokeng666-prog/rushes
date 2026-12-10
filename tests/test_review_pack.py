@@ -444,6 +444,22 @@ def test_editing_a_decision_keeps_its_id_and_changes_its_rev(e, what, data):
     assert len(changed) == 1 and changed[0].split(":")[0] == what.split("-")[0]
 
 
+def test_moving_a_graphic_keeps_its_id_and_changes_its_rev():
+    e = list(_fixed_edit())
+    e[6] = [(0, 0, 90, "link-card", "docs", False)]
+    base = build_inputs(tuple(e))
+    moved = copy.deepcopy(base)
+    g = moved["graphics"][0]
+    g["f0"] += 375
+    g["f1"] += 375
+    g["out0"] = round(g["f0"] / moved["edl"]["out_fps"], 6)
+    g["out1"] = round(g["f1"] / moved["edl"]["out_fps"], 6)
+
+    before, after = pack(**base)["graphics"][0], pack(**moved)["graphics"][0]
+    assert before["id"] == after["id"]
+    assert before["rev"] != after["rev"]
+
+
 def _said_take(spans):
     """Words and sentences of a take: ``spans`` lists each sentence's (start, words) and words are 0.123 s long with
     0.05 s gaps (as ``make_take`` makes them)."""

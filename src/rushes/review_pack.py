@@ -348,6 +348,8 @@ def pack(
                     str(g.get("template", "")),
                     g.get("params") or {},
                     _box(box),
+                    int(g["f0"]),
+                    _r(g["out0"]),
                     int(g["f1"]) - int(g["f0"]),
                     str(g.get("reason") or ""),
                 ],

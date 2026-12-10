@@ -157,15 +157,23 @@ def _salience(ctx: Ctx) -> dict[int, float]:
 
 
 def _subscribe_points(sents: list[dict], words: list[dict], pieces: list[Piece]) -> list[dict]:
-    """Kept sentence ends, or speech pauses when no sentence timing is available, in output time."""
+    """Kept sentence ends followed by a measured pause, or word pauses without sentence timing, in output time."""
     points = []
-    for s in sents:
-        t = to_output(pieces, float(s["t1"]))
-        if t is not None:
-            points.append({"t": float(t), "sid": int(s["id"])})
+    ow = words_in_pieces(words, pieces)
+    sentence_times = sorted(
+        (float(t0), float(t1), int(s["id"]))
+        for s in sents
+        if (t0 := to_output(pieces, float(s["t0"]))) is not None and (t1 := to_output(pieces, float(s["t1"]))) is not None
+    )
+    for i, (_start, end, sid) in enumerate(sentence_times):
+        if ow:
+            next_speech = next((float(w[0]) for w in ow if float(w[0]) >= end - 1e-9), None)
+        else:
+            next_speech = sentence_times[i + 1][0] if i + 1 < len(sentence_times) else None
+        if next_speech is None or next_speech - end >= 0.35:
+            points.append({"t": end, "sid": sid})
     if points:
         return sorted(points, key=lambda p: (p["t"], p["sid"]))
-    ow = words_in_pieces(words, pieces)
     for i, word in enumerate(ow):
         end = float(word[1])
         if i == len(ow) - 1 or float(ow[i + 1][0]) - end >= 0.35:
@@ -384,8 +392,10 @@ def _cues(ctx: Ctx) -> tuple[list[dict], list[dict]]:
         anchor = {"sid": sid, "k": k}
         add(kind, template, params, _sentence_start(sents, pieces, sid), f"edits.json sentence {sid}", anchor)
 
-    if ctx.p("graphics.subscribe", False):
-        picked, why = _subscribe_cue(ctx, runtime, pieces, sents, out)
+    if ctx.p("graphics.subscribe", False) and not any(c["kind"] == "subscribe" for c in out):
+        kept = {int(sid) for sid in edl.get("kept_sentences") or []}
+        subscribe_sents = [s for s in sents if int(s["id"]) in kept] if "kept_sentences" in edl else sents
+        picked, why = _subscribe_cue(ctx, runtime, pieces, subscribe_sents, out)
         if picked is None:
             skipped.append({"kind": "subscribe", "reason": why})
         else:
