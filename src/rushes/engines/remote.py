@@ -14,7 +14,8 @@ The wire protocol mirrors the subprocess protocol (JSON lines, files for bulk da
     HEAD   /v1/blobs/<sha256>               -> 200 if the worker has the file, 404 if not
     PUT    /v1/blobs/<sha256>?offset=N[&final=1]  body = the next chunk; final checks the sha256
     POST   /v1/run   {"rushes_worker": 1, "engine", "backend", "params", "req"}
-           -> JSON lines: {"log": "..."} ... then {"ok": true, "job", "res"} or {"ok": false, "error": {kind, message}}
+           -> JSON lines: {"log": "..."} and {"frames": n} (frames done, throttled; older clients skip them) ...
+              then {"ok": true, "job", "res"} or {"ok": false, "error": {kind, message}}
     GET    /v1/jobs/<job>/files/<relpath>   -> a result file
     DELETE /v1/jobs/<job>
 
@@ -71,6 +72,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..contract import RushesError
+from ..events import tick
 from ..util import log, user_cache_dir
 from .ports import ENGINE_BACKENDS, ENGINE_ERROR_KINDS, Engine, EngineCtx, EngineError, Manifest
 
@@ -609,6 +611,8 @@ class Client:
                 if "ok" not in obj:
                     if isinstance(obj.get("log"), str):
                         on_log(obj["log"])
+                    elif isinstance(obj.get("frames"), int) and not isinstance(obj["frames"], bool):
+                        tick(obj["frames"])  # the worker's progress inside the piece (rushes.events.relay)
                     continue
                 if obj["ok"] is True:
                     return obj

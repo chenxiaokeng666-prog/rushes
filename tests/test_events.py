@@ -363,7 +363,7 @@ from .test_matte import fake_matte  # noqa: E402, F401 (fixture)
 from .test_skin import fake_models  # noqa: E402, F401 (fixture)
 
 
-def _piece_events(ctx, stage: str) -> list[dict]:
+def _stage_events(ctx, stage: str) -> list[dict]:
     from rushes.pipeline import load_stages, run_stage
 
     buf = io.StringIO()
@@ -373,13 +373,41 @@ def _piece_events(ctx, stage: str) -> list[dict]:
     ctx.events.end_run(True, None)
     evs = _lines(buf)
     assert check_sequence(evs) == []
-    return [e for e in evs if e["type"] == "progress"]
+    return evs
+
+
+def _piece_events(ctx, stage: str) -> list[dict]:
+    return [e for e in _stage_events(ctx, stage) if e["type"] == "progress" and e.get("piece") is not None]
 
 
 def _assert_two_pieces(prog: list[dict]) -> None:
+    """One event per finished piece; the fraction counts frames (so in-piece progress never runs backwards)."""
     assert [(e["piece"], e["pieces"]) for e in prog] == [(0, 2), (1, 2)]
-    assert prog[0]["fraction"] == 0.5 and prog[-1]["fraction"] == 1.0
-    assert prog[-1]["frames"] > prog[0]["frames"] > 0
+    assert prog[-1]["fraction"] == 1.0 and prog[-1]["frames"] > prog[0]["frames"] > 0
+    assert prog[0]["fraction"] == round(prog[0]["frames"] / prog[-1]["frames"], 4)
+
+
+def _assert_in_piece(evs: list[dict], *, live: bool = True) -> None:
+    """D2-progress: progress (fraction and frames, no piece) arrives inside the pieces, never backwards, and live frames
+    of the frames just made (t_out inside the piece)."""
+    prog = [e for e in evs if e["type"] == "progress"]
+    inner = [e for e in prog if e.get("piece") is None]
+    assert inner, "no progress inside a piece"
+    fr = [e["fraction"] for e in prog if e.get("fraction") is not None]
+    assert fr == sorted(fr), fr
+    assert all(0 < e["frames"] for e in inner)
+    if live:
+        frames = [e for e in evs if e["type"] == "frame"]
+        assert len(frames) > 2 and all(f.get("t_out") is not None for f in frames)
+
+
+@pytest.fixture
+def every_tick(monkeypatch):
+    """No throttles: every frame of a piece reports (a slow engine, compressed in time)."""
+    import rushes.events as E
+
+    monkeypatch.setattr(E, "PIECE_EVERY_S", 0.0)
+    monkeypatch.setattr(E, "FRAME_EVERY_S", 0.0)
 
 
 @pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
@@ -544,3 +572,30 @@ def test_dead_reader_on_a_real_pipe_never_fails_the_run(sample_run, capfd):
         os.close(w)
     assert rc == 0 and json.loads(capfd.readouterr().out)["ok"] is True
     assert check_sequence(_read_events(sample_run.out)) == []  # the work file is complete
+
+
+# ------------------------------------------------------------------------------------------------ D2-progress
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_matte_reports_progress_inside_a_piece(ctx_factory, tmp_path, fake_matte, every_tick):  # noqa: F811
+    fake_matte()
+    main = test_matte._ramp_clip(tmp_path / "take.mp4")
+    ctx, _ = test_matte._ctx(ctx_factory, main, 2.0, [(0.2, 0.8), (1.2, 1.9)], present=lambda t: t < 1.0)
+    evs = _stage_events(ctx, "matte")
+    _assert_in_piece(evs)
+    assert any(f["kind"] == "matte" for f in evs if f["type"] == "frame")
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_skin_reports_progress_inside_a_piece(ctx_factory, tmp_path, fake_models, every_tick):  # noqa: F811
+    main = test_skin._face_clip(tmp_path / "take.mkv", 30)
+    ctx, _ = test_skin._ctx(ctx_factory, main, 1.0, [(0.0, 0.4), (0.6, 1.0)], present=lambda t: t < 0.5)
+    _assert_in_piece(_stage_events(ctx, "skin"))
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_bokeh_reports_progress_inside_a_piece(ctx_factory, tmp_path, every_tick):
+    main = test_bokeh._clip(tmp_path / "take.mkv", 30)
+    ctx, _ = test_bokeh._ctx(ctx_factory, main, 1.0, [(0.1, 0.5), (0.6, 0.9)], face=lambda t: t < 0.55)
+    _assert_in_piece(_stage_events(ctx, "bokeh"))

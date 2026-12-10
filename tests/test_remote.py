@@ -52,7 +52,11 @@ if "remotetest/copy" not in PORT.engines():
         version="1",
     )
     def copy_engine(req: CopyReq, ctx: EngineCtx) -> CopyRes:
+        from rushes.events import tick
+
         RUNS.append(ctx.backend)
+        for n in range(1, 6):  # frames done, as a real engine's loop reports them (a no-op outside a piece)
+            tick(n * 10)
         if req.times < 0:
             raise EngineError("bad_input", "times must be >= 0")
         if req.times == 99:  # escape attempt: a result outside the job folder
@@ -207,6 +211,26 @@ def test_remote_run_returns_downloaded_files(worker_factory, src, tmp_path):
     assert isinstance(res, CopyRes) and res.backend == "cuda"  # ran on the worker's CUDA backend
     assert res.out.parent.is_relative_to(ctx.scratch) and res.out.read_bytes() == b"abc" * 2000 + b"!"
     assert not any((w.worker.root / "jobs").iterdir())  # the worker deleted the job after the download
+
+
+def test_remote_run_relays_frame_counts(worker_factory, src, tmp_path, monkeypatch):
+    """D2-progress: an engine's ticks on the worker come back as {"frames": n} lines and become progress here."""
+    import io
+    import json
+
+    import rushes.events as E
+
+    monkeypatch.setattr(E, "PIECE_EVERY_S", 0.0)
+    w = worker_factory()
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    sink = io.StringIO()
+    ev = E.Events(sinks=[sink], throttle_s=0.0, work_file=False)
+    ev.start_run(tmp_path / "run", ["matte"], take="t", profile="p")
+    ev.stage_start("matte", "picture")
+    with ev.piece(piece=0, pieces=1, before=0, frames=50, total=100):
+        eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+    prog = [json.loads(x) for x in sink.getvalue().splitlines() if '"progress"' in x]
+    assert [e["frames"] for e in prog] == [10, 20, 30, 40, 50] and prog[-1]["fraction"] == 0.5
 
 
 def test_remote_engine_runs_local_backends_in_process(worker_factory, src, tmp_path):

@@ -27,6 +27,7 @@ from typing import ClassVar
 
 import numpy as np
 
+from ..events import tick
 from ..ffpipe import Pipe
 from ..media import cfr_filter, fps_rational, probe, video_stream
 from ..picture.alpha import feather, guided_upsample, temporal_filter
@@ -371,10 +372,12 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer, work_width: int) -> M
     strength = float(ctx.params.get("temporal", TEMPORAL["temporal"]["default"]))
 
     def lifted() -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        for rgb in decode_range(req.rush, req.f0, req.f1, req.fps):
+        for i, rgb in enumerate(decode_range(req.rush, req.f0, req.f1, req.fps)):
             y = luma(rgb)
             a = np.clip(resize(infer(rgb), lo), 0.0, 1.0)
-            yield guided_upsample(a, y, r, GUIDED_EPS), y
+            up = guided_upsample(a, y, r, GUIDED_EPS)
+            tick(i + 1, image=rgb, alpha=up)  # progress inside the piece (throttled; a no-op outside a run)
+            yield up, y
 
     # temporal_filter zips (alphas, lumas) left to right: the luma of the alpha just pulled is handed over through
     # ``cur``, so no frame is buffered (itertools.tee keeps whole 57-item blocks alive: about 1 MB a frame at 270p).

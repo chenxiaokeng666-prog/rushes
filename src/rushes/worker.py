@@ -43,6 +43,7 @@ from typing import Any
 from . import __version__
 from .engines.ports import PORTS, EngineCtx, EngineError
 from .engines.remote import PROTOCOL, SHA_RE, decode_value, encode_value, safe_relpath
+from .events import relay
 
 HEARTBEAT_S = 15.0
 MAX_CHUNK = 256 << 20
@@ -315,7 +316,8 @@ class Worker:
                 self.stats["runs"] += 1
                 t0 = time.monotonic()
                 try:
-                    res = eng.run(req, ctx)
+                    with relay(emit):  # frame counts inside the engine go to the client as {"frames": n} lines
+                        res = eng.run(req, ctx)
                 except EngineError:
                     raise
                 except MemoryError as e:
