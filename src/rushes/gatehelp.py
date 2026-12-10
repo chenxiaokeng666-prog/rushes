@@ -237,6 +237,11 @@ GATE_HELP: dict[str, GateHelp] = {
         "if the detected content rectangle is wrong.",
     ),
     # ---- overlays
+    "overlays_not_blank": GateHelp(
+        "A graphic shows an empty box (flat, edgeless) at its intro, middle or outro: the card appears before its content.",
+        "Hands-off trims the blank head or tail once and re-renders; if it stays blank, check the graphic's source in "
+        "work/overlays and raise qa.overlay_min_variance only if the design is intentionally flat.",
+    ),
     "overlay_captions": GateHelp(
         "An overlay covers a burned caption.",
         "Move the captions (captions.position) or the overlay (picture.pip_corner, camoverlay.style).",

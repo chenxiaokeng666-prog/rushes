@@ -65,7 +65,8 @@ def _cutout(profile: object) -> bool:
 
 def _needs(profile: object) -> list[str]:
     base = ["work/ingest.json", "work/edl.json", "work/analysis.json", "work/moves.json", "work/broll.json", "work/layout.json"]
-    if bool(profile.get("skin.enabled", False)):  # type: ignore[attr-defined]
+    on = bool(profile.get("camoverlay.enabled", False))  # type: ignore[attr-defined]
+    if on and bool(profile.get("skin.enabled", False)):  # type: ignore[attr-defined]  # the card shows skin's camera
         base += ["work/skin.json", "work/skin/**"]
     return base + (["work/matte.json", "work/matte/**"] if _cutout(profile) else [])
 
@@ -75,7 +76,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     # whenever its alpha files can, so the piece files need no fingerprint of their own. Only the cut-out reads it.
     paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json")]
     paths += [ctx.w("matte.json")] if _cutout(ctx.profile) else []
-    paths += [ctx.w("skin.json")] if ctx.p("skin.enabled", False) else []
+    paths += [ctx.w("skin.json")] if ctx.p("camoverlay.enabled", False) and ctx.p("skin.enabled", False) else []
     paths += moves_input(ctx)  # the corner scores follow the camera moves (only when one is placed)
     paths += broll_input(ctx)  # B-roll spans (only when one is placed): the A-roll drawn over them
     paths += layout_input(ctx)  # face beats (only when one is placed): no card inside one, the morph next to it

@@ -377,6 +377,7 @@ def _grab(src: str, t: float, dst: Path) -> Path:
     engine="thumbnails",
     needs=[
         *(f"work/{n}.json" for n in ("edl", "ingest", "analysis", "thumb_text", "redact", "words")),
+        "work/copy.json",  # package's scores and tier for each line (same producer as thumb_text)
         "out/meta.json",
     ],
     writes=["work/thumbs/**", f"work/{MATTE_FP}", "out/thumbnail_*.jpg"],

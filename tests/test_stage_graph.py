@@ -57,12 +57,16 @@ def test_owner_examples_hold_on_the_derived_graph(stages):
         # shorts reframe from the mezzanine qa keeps for them (0.3): they follow qa; splitting the selection out to
         # run before the master is a follow-up (ADR 0020, streaming scope)
         assert _waits(g, "shorts", "qa"), name
-        # captions after cut + transcribe; never waits for skin or bokeh
+        # captions after cut + transcribe; never waits for bokeh. The camera card shows skin's retouched camera, so
+        # captions (placed around the card) wait for skin only when both the card and skin are on
         assert _waits(g, "captions", "cut") and _waits(g, "captions", "transcribe")
-        assert not _waits(g, "captions", "skin") and not _waits(g, "captions", "bokeh"), name
+        prof = _profile(*over)
+        card_skin = bool(prof.get("camoverlay.enabled")) and bool(prof.get("skin.enabled"))
+        assert _waits(g, "captions", "skin") == card_skin and not _waits(g, "captions", "bokeh"), name
         # audio and captions never wait for the matte unless the cut-out needs it
         assert not _waits(g, "audio", "matte"), name
-        assert _waits(g, "captions", "matte") == (name == "cutout"), name
+        # (or when the card shows skin's camera and skin bounds its mask by the matte)
+        assert _waits(g, "captions", "matte") == (name == "cutout" or (card_skin and bool(prof.get("matte.enabled")))), name
         # everything that reads the EDL waits for scan, which may rewrite it
         for s in ("audio", "captions", "matte", "render", "thumbnails", "shorts", "package"):
             assert _waits(g, s, "scan"), (name, s)
