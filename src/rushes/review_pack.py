@@ -2,8 +2,8 @@
 
 The pack is ``work/draft/review.json`` (``rushes.review_pack/1``) plus ``review.md``, a readable summary. It lists the
 kept pieces (``cut:``), the sentences the edit left out (``removed:``), chapters (``chapter:``), caption cues
-(``caption:``), graphics (``graphic:<kind>:``) and the other overlays (``overlay:<kind>:``), each with its source and
-output times. Feedback refers to decisions by these ids.
+(``caption:``), graphics (``graphic:<kind>:``), the other overlays (``overlay:<kind>:``) and, when the moves stage
+placed any, the camera moves (``move:``; push-in, punch-in, ken-burns), each with its source and output times. Feedback refers to decisions by these ids.
 
 Scheme ``rushes.decision-id/1`` (docs/reference/review-pack.md). Every entry has two hashes:
 
@@ -11,7 +11,7 @@ Scheme ``rushes.decision-id/1`` (docs/reference/review-pack.md). Every entry has
   the decision's ``key``, a take-time anchor only (never output time, never list position):
   cut = rush + source span; removed = the sentence's span; chapter = the plan's sentence (its start word);
   caption = the source word it starts on; graphic = kind + the word (or sentence, or the end) it is tied to;
-  overlay = owner + kind + source start.
+  overlay = owner + kind + source start; move = kind + rush + the Take time of its first frame.
 - ``rev`` answers *what it is now*: 8 hex digits over everything a person can change about it (text, title, params,
   box, placement, duration, end ...). Editing a caption's text keeps its id and changes its rev.
 
@@ -220,6 +220,7 @@ def pack(
     flags: dict | None = None,
     edits_cut: set[int] | None = None,
     stale: set[str] | None = None,
+    moves: list[dict] | None = None,
 ) -> dict:
     """The review pack of one edit (pure: no file access).
 
@@ -421,8 +422,34 @@ def pack(
     ovs.sort(key=lambda e: (e["out0"], e["owner"], canon(e["key"])))
 
     out = {"cuts": cuts, "removed": removed, "chapters": chapters, "captions": captions, "graphics": gfx, "overlays": ovs}
+    if moves:  # camera moves (work/moves.json): the same ids the moves stage gave them
+        mv = []
+        for m in moves:
+            src = m.get("src0")
+            key = m.get("key") or [m["kind"], m.get("rush", "main"), ms(float(src)) if src is not None else None]
+            e = entry(
+                key,
+                [m["scale0"], m["scale1"], m["ease"], int(m["f1"]) - int(m["f0"]), m["centre"]],
+                "take" if src is not None else "out",
+                kind=str(m["kind"]),
+                out0=_r(m["out0"]),
+                out1=_r(m["out1"]),
+                src=_r(src) if src is not None else None,
+                scale0=float(m["scale0"]),
+                scale1=float(m["scale1"]),
+                ease=str(m["ease"]),
+                reason=str(m.get("reason", "")),
+                ref=str(m.get("id", "")),
+                stale="moves" in stale,
+                _ord=[int(m["f0"])],
+            )
+            mv.append(e)
+        mv.sort(key=lambda e: e["out0"])
+        out["moves"] = mv
     for name, entries in out.items():
-        if name in PREFIX:
+        if name == "moves":
+            assign_ids(entries, lambda e: "move")
+        elif name in PREFIX:
             assign_ids(entries, lambda e, p=PREFIX[name]: p)
         else:
             base = "graphic" if name == "graphics" else "overlay"
@@ -525,6 +552,9 @@ def build(
     flags = _opt(work, "flags", "flags", inputs, missing, "removed sentences carry no retake reasons")
     cap = _opt(work, "captions", "captions", inputs, missing, "no caption cues or placement")
     gfx = _opt(work, "graphics", "graphics", inputs, missing, "no graphics")
+    mvs = read_artifact(work / "moves.json", "moves") if (work / "moves.json").exists() else None
+    if mvs and mvs.get("moves"):
+        inputs.append("work/moves.json")
     edits_cut: set[int] = set()
     if take is not None and (Path(take) / "edits.json").exists():
         edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
@@ -559,6 +589,8 @@ def build(
         check(cap_src, "captions", "captions")
     if gfx and gfx.get("cues"):
         check("work/graphics.json", "graphics", "graphics")
+    if mvs and mvs.get("moves"):
+        check("work/moves.json", "moves", "camera moves")
     placement = ((cap or {}).get("placement") or {}).get("cues") or None
     ovs = []
     odir = work / "overlays"
@@ -583,6 +615,7 @@ def build(
         flags=flags,
         edits_cut=edits_cut,
         stale=stale,
+        moves=(mvs or {}).get("moves") or None,
     )
     dest = Path(dest) if dest else work / DRAFT_DIR
     draft = sorted((work / DRAFT_DIR).glob("*.mp4")) if (work / DRAFT_DIR).is_dir() else []
@@ -691,6 +724,20 @@ def markdown(p: dict) -> str:
                 ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
             ]
             for e in p["overlays"]
+        ],
+    )
+    table(
+        "Camera moves",
+        ["n", "id", "output", "move", "why"],
+        [
+            [
+                e["n"],
+                _idc(e),
+                f"{_tc(e['out0'])}-{_tc(e['out1'])}",
+                f"{e['kind']} {e['scale0']:.2f}-{e['scale1']:.2f}x",
+                e["reason"],
+            ]
+            for e in p.get("moves") or []
         ],
     )
     table(

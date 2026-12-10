@@ -106,3 +106,39 @@ def test_moves_keys_change_no_other_stage_key(tmp_path):
     for n in upstream:
         assert cache_key(a, stages[n]) == cache_key(b, stages[n]), n
     assert cache_key(a, stages["moves"]) != cache_key(b, stages["moves"])
+
+
+def test_qa_runs_the_moves_gates_and_notices(tmp_path):
+    from rushes.stages.qa import NOTICE_SOURCES, picture_layer_gates
+
+    ctx = _run_folder(tmp_path, src=(1920, 1080))  # 1080p on 1080p: punch-ins past the headroom, within max_upscale
+    _events(ctx)
+    gates, info = picture_layer_gates(ctx, ctx.profile.section("qa"))
+    assert gates == {"moves_smooth": True, "moves_softness": True, "moves_jump_cuts": True}
+    assert 1.0 < info["moves"]["max_upscale"] <= 1.10
+    assert any(e.artifact == "moves" for e in NOTICE_SOURCES)
+    from rushes.stages.moves import notices
+
+    assert any("effective upscale" in n for n in notices(read_artifact(ctx.w("moves.json"), "moves")))
+
+
+def test_4k_source_moves_are_lossless(tmp_path):
+    from rushes.stages.moves import notices
+
+    ctx = _run_folder(tmp_path, src=(3840, 2160))
+    _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    assert doc["headroom"] == 2.0 and doc["moves"] and all(m["upscale"] <= 1.0 for m in doc["moves"])
+    assert not notices(doc)
+
+
+def test_review_pack_lists_moves_with_the_stage_ids(tmp_path):
+    from rushes.review_pack import build, markdown
+
+    ctx = _run_folder(tmp_path)
+    _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    p = build(ctx.outdir, tmp_path / "pack")
+    assert [e["id"] for e in p["moves"]] == [m["id"] for m in doc["moves"]]
+    assert p["counts"]["moves"] == len(doc["moves"]) and all(e["reason"] for e in p["moves"])
+    assert "## Camera moves" in markdown(p)
