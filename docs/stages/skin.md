@@ -107,7 +107,8 @@ head motion, face about 200 px wide), compensated shimmer is 0.138/255 at 0.5, 0
 
 ## Speed
 
-On a 1080p interview (face about 200 px wide) one CPU process takes roughly 120-150 ms a frame (mask about 25 ms,
-retouch about 25 ms, landmarks about 25 ms, decode, encode and measurements the rest), about 4x real time. Pieces run
-one after another in one process (no piece-level parallelism yet); memory stays under 0.5 GB. The outside check
-decodes each written piece and its source range once more.
+The low-frequency correction field is computed at no more than 480 px of face width, then expanded and applied
+through the original full-resolution mask; smaller faces keep the prior path. On the synthetic 3840x2160 benchmark
+with a 960 px face, skin/4's retouch takes 1.43 fps and skin/5 takes 4.84 fps. Face masks and landmarks are outside
+that micro-benchmark. Pieces still run one after another, and the outside check decodes each written piece and its
+source range once more.

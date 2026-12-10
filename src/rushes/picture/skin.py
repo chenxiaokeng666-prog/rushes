@@ -30,6 +30,7 @@ __all__ = [
     "luma",
     "retouch",
     "retouch_layer",
+    "retouch_layer_reference",
     "rgb_in_filter",
     "rgb_out_filter",
     "skin_mask",
@@ -69,6 +70,7 @@ MASK_FLOOR = 1.0 / 512  # mask values below this are 0 (also after the temporal 
 # The change layer (tone and redness deltas) is blended with the previous frame's, moved with the face, by this weight:
 # the guided filter answers to the camera's grain frame by frame, so without it the evening flickers slightly.
 CARRY = 0.5
+RETOUCH_WORK_FACE = 480  # cap low-frequency filter work; the full-resolution mask still bounds and applies the change
 
 # ffmpeg colour conversion flags for every yuv <-> rgb step: swscale's default rounding darkens each round trip by
 # about 1.3 levels; with these the round trip of natural footage stays within 0.1 level.
@@ -159,6 +161,18 @@ def _resize2(a: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
         ],
         -1,
     ).astype(np.float32)
+
+
+def _resize2_fast(a: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """OpenCV acceleration for the skin/5 scale boundary, with `_resize2` as the core-only fallback."""
+    H, W = shape
+    try:
+        import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        out = np.asarray(cv2.resize(np.asarray(a, np.float32), (W, H), interpolation=cv2.INTER_LINEAR), np.float32)
+        return out[..., None] if a.ndim == 3 and out.ndim == 2 else out
+    except ImportError:
+        return _resize2(a, shape)
 
 
 def _mix(x: np.ndarray, m: np.ndarray) -> np.ndarray:
@@ -298,7 +312,32 @@ def _guided(I: np.ndarray, r: int, eps: float) -> np.ndarray:
 Carry = tuple[np.ndarray, tuple[int, int, int, int]]  # a frame's change layer (h, w, 6) [tone, redness] and its box
 
 
-def retouch_layer(
+def _retouch_deltas(I: np.ndarray, mt: np.ndarray, mr: np.ndarray, fw: float, redness: float) -> np.ndarray:
+    """The smooth tone/redness change fields for one already-cropped, 0..1 float RGB face region."""
+    st = max(SPLIT_MIN, TEXTURE_SPLIT * fw)
+    r = max(2, int(GUIDED_R * fw))
+    low = ndi.gaussian_filter(I, (st, st, 0), mode="reflect")  # I - low (pores, stubble, lashes) is never modified
+    lo2 = _guided(low, r, GUIDED_EPS)
+    d_tone = ndi.gaussian_filter(lo2 - low, (st, st, 0), mode="reflect")  # only the blotch scale: no grain
+    lab = _lab(lo2)
+    a = lab[..., 1]
+    wgt = mr[..., 0] + 1e-4
+    sig = RED_SIGMA * fw
+    den = _blur(wgt, sig)
+    amean, lmean = _blur(a * wgt, sig) / den, _blur(lab[..., 0] * wgt, sig) / den
+    exc = np.maximum(a - amean - 0.5, 0)  # only redder than the skin around it: spots and blotches, never the whole face
+    d_red = np.zeros_like(lo2)
+    red = (exc > 0) & (mr[..., 0] > 0)
+    if red.any():
+        lab1 = lab[red]
+        lab2 = lab1.copy()
+        lab2[:, 1] -= exc[red] * np.float32(redness)
+        lab2[:, 0] += 0.5 * np.maximum(lmean[red] - lab1[:, 0] - 1.5, 0) * np.clip(exc[red] / 4, 0, 1)
+        d_red[red] = _rgb(lab2) - _rgb(lab1)
+    return np.concatenate([d_tone, d_red], -1).astype(np.float32)
+
+
+def _retouch_layer(
     frame: np.ndarray,
     mask: np.ndarray,
     face_w: float,
@@ -306,6 +345,7 @@ def retouch_layer(
     redness: float,
     prev: Carry | None = None,
     carry: float = 0.0,
+    work_face: int | None = RETOUCH_WORK_FACE,
 ) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int], Carry | None]:
     """``retouch`` plus the unrounded change it added (float32, frame units, over the returned box) for measurements,
     and this frame's carry state. ``prev``: the previous frame's state (its box already moved with the face, or as
@@ -330,25 +370,15 @@ def retouch_layer(
     roi = frame[y0:y1, x0:x1].astype(np.float32)
     mt, mr = m[y0:y1, x0:x1, 0:1], m[y0:y1, x0:x1, 1:2]
     I = roi / np.float32(full)
-    low = ndi.gaussian_filter(I, (st, st, 0), mode="reflect")  # I - low (pores, stubble, lashes) is never modified
-    lo2 = _guided(low, r, GUIDED_EPS)
-    d_tone = ndi.gaussian_filter(lo2 - low, (st, st, 0), mode="reflect")  # only the blotch scale: no grain
-    lab = _lab(lo2)
-    a = lab[..., 1]
-    wgt = mr[..., 0] + 1e-4
-    sig = RED_SIGMA * fw
-    den = _blur(wgt, sig)
-    amean, lmean = _blur(a * wgt, sig) / den, _blur(lab[..., 0] * wgt, sig) / den
-    exc = np.maximum(a - amean - 0.5, 0)  # only redder than the skin around it: spots and blotches, never the whole face
-    d_red = np.zeros_like(lo2)
-    red = (exc > 0) & (mr[..., 0] > 0)
-    if red.any():
-        lab1 = lab[red]
-        lab2 = lab1.copy()
-        lab2[:, 1] -= exc[red] * np.float32(redness)
-        lab2[:, 0] += 0.5 * np.maximum(lmean[red] - lab1[:, 0] - 1.5, 0) * np.clip(exc[red] / 4, 0, 1)  # red, darker: lift
-        d_red[red] = _rgb(lab2) - _rgb(lab1)
-    d = np.concatenate([d_tone, d_red], -1).astype(np.float32)
+    if work_face is not None and fw > work_face:
+        scale = float(work_face) / fw
+        shape = (max(2, round(I.shape[0] * scale)), max(2, round(I.shape[1] * scale)))
+        Is = _resize2_fast(I, shape)
+        mts = _resize2_fast(mt, shape)
+        mrs = _resize2_fast(mr, shape)
+        d = _resize2_fast(_retouch_deltas(Is, mts, mrs, fw * scale, redness), I.shape[:2])
+    else:
+        d = _retouch_deltas(I, mt, mr, fw, redness)
     if prev is not None and carry > 0:
         pd, (px0, py0, px1, py1) = prev
         ix0, iy0, ix1, iy1 = max(x0, px0), max(y0, py0), min(x1, px1), min(y1, py1)
@@ -359,6 +389,32 @@ def retouch_layer(
     layer = (np.float32(full * strength) * (mt * d[..., :3] + mr * d[..., 3:])).astype(np.float32)
     out[y0:y1, x0:x1] = np.clip(np.rint(roi + layer), 0, full).astype(frame.dtype)
     return out, layer, (x0, y0, x1, y1), (d, (x0, y0, x1, y1))
+
+
+def retouch_layer(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    face_w: float,
+    strength: float,
+    redness: float,
+    prev: Carry | None = None,
+    carry: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int], Carry | None]:
+    """Retouch with the smooth correction field computed at no more than `RETOUCH_WORK_FACE` pixels face width."""
+    return _retouch_layer(frame, mask, face_w, strength, redness, prev, carry, RETOUCH_WORK_FACE)
+
+
+def retouch_layer_reference(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    face_w: float,
+    strength: float,
+    redness: float,
+    prev: Carry | None = None,
+    carry: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray | None, tuple[int, int, int, int], Carry | None]:
+    """The skin/4 full-resolution filter path, retained as the equivalence and benchmark oracle."""
+    return _retouch_layer(frame, mask, face_w, strength, redness, prev, carry, None)
 
 
 def retouch(frame: np.ndarray, mask: np.ndarray, face_w: float, strength: float, redness: float) -> np.ndarray:

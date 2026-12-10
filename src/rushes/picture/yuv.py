@@ -18,7 +18,18 @@ from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ["Layout", "layout", "planar_fmt", "rgb_to_yuv", "splice", "split_planes", "join_planes", "yuv_to_rgb"]
+__all__ = [
+    "Layout",
+    "join_planes",
+    "layout",
+    "planar_fmt",
+    "rgb_to_yuv",
+    "rgb_to_yuv_resized",
+    "splice",
+    "split_planes",
+    "yuv_to_rgb",
+    "yuv_to_rgb_resized",
+]
 
 # Kr, Kb per matrix name (ffmpeg's colorspace names)
 _K = {
@@ -109,6 +120,23 @@ def _down(c: np.ndarray, lay: Layout) -> np.ndarray:
     return c.reshape(ph // by, by, pw // bx, bx).mean(axis=(1, 3))
 
 
+def _resize(a: np.ndarray, size: tuple[int, int], *, area: bool = False) -> np.ndarray:
+    """Fast deterministic plane resize; OpenCV comes with the matte extra, with Pillow as the core-only fallback."""
+    if (a.shape[1], a.shape[0]) == size:
+        return np.asarray(a, np.float32)
+    x = np.asarray(a, np.float32)
+    try:
+        import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        how = cv2.INTER_AREA if area else cv2.INTER_LINEAR
+        return np.asarray(cv2.resize(x, size, interpolation=how), np.float32)
+    except ImportError:
+        from PIL import Image  # noqa: PLC0415
+
+        how = Image.Resampling.BOX if area else Image.Resampling.BILINEAR
+        return np.asarray(Image.fromarray(x, "F").resize(size, how), np.float32)
+
+
 def yuv_to_rgb(y: np.ndarray, u: np.ndarray, v: np.ndarray, matrix: str, rng: str, lay: Layout) -> np.ndarray:
     """Stored planes -> RGB float32 in [0, 1] (H, W, 3)."""
     kr, kb = _K.get(matrix, _K["bt709"])
@@ -118,6 +146,27 @@ def yuv_to_rgb(y: np.ndarray, u: np.ndarray, v: np.ndarray, matrix: str, rng: st
     Y = (y.astype(np.float32) - yo) / yr
     Cb = (_up(u, lay, w, h).astype(np.float32) - co) / cr
     Cr = (_up(v, lay, w, h).astype(np.float32) - co) / cr
+    R = Y + 2.0 * (1.0 - kr) * Cr
+    B = Y + 2.0 * (1.0 - kb) * Cb
+    G = (Y - kr * R - kb * B) / kg
+    return np.clip(np.dstack([R, G, B]), 0.0, 1.0).astype(np.float32)
+
+
+def yuv_to_rgb_resized(
+    y: np.ndarray, u: np.ndarray, v: np.ndarray, matrix: str, rng: str, lay: Layout, size: tuple[int, int]
+) -> np.ndarray:
+    """Stored planes -> an RGB float32 proxy of ``size`` without materialising full-resolution RGB.
+
+    The conversion matrix is linear, so resizing its three input components before the matrix gives the same
+    bilinear result (within float rounding) as converting then resizing.  Chroma is interpolated instead of repeated,
+    which removes the block steps a downscaled proxy cannot represent usefully.
+    """
+    kr, kb = _K.get(matrix, _K["bt709"])
+    kg = 1.0 - kr - kb
+    yo, yr, co, cr = _scale(lay, rng)
+    Y = (_resize(y, size, area=True) - yo) / yr
+    Cb = (_resize(u, size) - co) / cr
+    Cr = (_resize(v, size) - co) / cr
     R = Y + 2.0 * (1.0 - kr) * Cr
     B = Y + 2.0 * (1.0 - kb) * Cb
     G = (Y - kr * R - kb * B) / kg
@@ -140,6 +189,32 @@ def rgb_to_yuv(rgb: np.ndarray, matrix: str, rng: str, lay: Layout) -> tuple[np.
         return np.clip(np.rint(off + span * x), 0, full).astype(lay.dtype)
 
     return q(Y, yo, yr), q(Cb, co, cr), q(Cr, co, cr)
+
+
+def rgb_to_yuv_resized(
+    rgb: np.ndarray, size: tuple[int, int], matrix: str, rng: str, lay: Layout
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A low-resolution RGB background converted and bilinearly expanded straight into full-size stored planes.
+
+    Conversion precedes expansion in float: both are linear, and quantisation happens only at the destination.  This
+    avoids the roughly 100 MB full-resolution RGB temporary made by ``resize`` + `rgb_to_yuv` at 4K.
+    """
+    kr, kb = _K.get(matrix, _K["bt709"])
+    kg = 1.0 - kr - kb
+    yo, yr, co, cr = _scale(lay, rng)
+    full = (1 << lay.bits) - 1
+    x = np.asarray(rgb, np.float32)
+    R, G, B = x[..., 0], x[..., 1], x[..., 2]
+    Y = kr * R + kg * G + kb * B
+    Cb = (B - Y) / (2.0 * (1.0 - kb))
+    Cr = (R - Y) / (2.0 * (1.0 - kr))
+    w, h = size
+    cw, ch = lay.chroma_size(w, h)
+
+    def q(a: np.ndarray, shape: tuple[int, int], off: float, span: float) -> np.ndarray:
+        return np.clip(np.rint(off + span * _resize(a, shape)), 0, full).astype(lay.dtype)
+
+    return q(Y, (w, h), yo, yr), q(Cb, (cw, ch), co, cr), q(Cr, (cw, ch), co, cr)
 
 
 def splice(

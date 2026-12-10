@@ -58,10 +58,29 @@ from ..engines.matte import PREROLL_S, TAIL_CLONE, read_alpha
 from ..ffpipe import Pipe
 from ..hardware import mezzanine_encoder, mezzanine_pix_fmt
 from ..media import cfr_filter, fps_rational, output_colour, probe, video_stream
-from ..picture.bokeh import band_range, defocus, edge_composite, grain_sigma, layered_blur, sharpen_face
+from ..picture.bokeh import (
+    band_range_luma,
+    composite_yuv,
+    composite_yuv_backgrounds,
+    defocus,
+    edge_composite,
+    grain_sigma_luma,
+    layered_blur,
+    sharpen_face,
+)
 from ..picture.halo import halo_deviations
-from ..picture.plate import clean_plate, fill_background, grow_for, hole_mask, resize
-from ..picture.yuv import Layout, join_planes, layout, planar_fmt, rgb_to_yuv, splice, split_planes, yuv_to_rgb
+from ..picture.plate import HOLE_ALPHA, clean_plate, fill_background, grow_for, hole_mask, resize
+from ..picture.yuv import (
+    Layout,
+    join_planes,
+    layout,
+    planar_fmt,
+    rgb_to_yuv,
+    splice,
+    split_planes,
+    yuv_to_rgb,
+    yuv_to_rgb_resized,
+)
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, stage, writes_mezzanine
 from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
 from ..timeline import load_pieces, output_fps
@@ -70,7 +89,7 @@ from .broll import broll_input, load_spans
 from .matte import _coverage, _frame_flags, _has_face, rush_frames
 
 DIR = "bokeh"
-ALGO = "bokeh/2"  # bump when the plate, blur, composite or splice changes the pixels (range cache key)
+ALGO = "bokeh/3"  # low-res RGB -> planar YUV composite; bump when its pixels change (range cache key)
 WORK_WIDTH = 960  # plate, depth, blur and the flicker measurements at most this wide (the blur hides the resolution)
 PLATE_SAMPLES = 48  # frames spread over a piece that build its clean plate
 MAX_COC_SHARE = 0.025  # the largest blur disc's diameter at strength 1, as a share of the frame width
@@ -221,21 +240,27 @@ def _bokeh_piece(
     picks = set(np.linspace(0, frames - 1, min(frames, PLATE_SAMPLES)).round().astype(int).tolist())
     gpicks = set(np.linspace(0, frames - 1, min(frames, GRAIN_SAMPLES)).round().astype(int).tolist())
     rgb_of = lambda pl: yuv_to_rgb(*pl, colour.matrix, colour.src_range, lay)  # noqa: E731
+    small_of = lambda pl: yuv_to_rgb_resized(*pl, colour.matrix, colour.src_range, lay, work)  # noqa: E731
+
+    def y_of(y: np.ndarray) -> np.ndarray:
+        scale = float(1 << (lay.bits - 8))
+        off, span = (0.0, float((1 << lay.bits) - 1)) if colour.src_range == "pc" else (16.0 * scale, 219.0 * scale)
+        return np.clip((y.astype(np.float32) - off) / span, 0.0, 1.0)
 
     # pass 1: plate samples, grain, the source's background flicker
     samples, sample_a, sigmas = [], [], []
     src_flicker = _Flicker()
-    prev = None
+    prev_y = None
     for i, (pl, a) in enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha))):
-        rgb = rgb_of(pl)
-        small, a_s = resize(rgb, work), resize(a, work)
+        small, a_s = small_of(pl), resize(a, work)
         if i in picks:
             samples.append(small)
             sample_a.append(a_s)
         if i in gpicks and p["grain"]:
-            pair = prev is not None and i < len(static) and static[i] and static[i - 1]
-            sigmas.append(grain_sigma(rgb * 255.0, a, prev * 255.0 if pair else None))
-        prev = rgb if p["grain"] and (i + 1) in gpicks else None
+            pair = prev_y is not None and i < len(static) and static[i] and static[i - 1]
+            now_y = y_of(pl[0]) * 255.0
+            sigmas.append(grain_sigma_luma(now_y, a, prev_y if pair else None))
+        prev_y = y_of(pl[0]) * 255.0 if p["grain"] and (i + 1) in gpicks else None
         src_flicker.add(small, ~hole_mask(a_s, grow), bool(static[i]) if i < len(static) else True)
     still = sum(1 for s in static[:frames] if s) >= STATIC_SHARE * frames
     plate = clean_plate(samples, sample_a, grow) if still and samples else None
@@ -254,10 +279,90 @@ def _bokeh_piece(
     focus = None
     n = 0
     maps = read_depth(depth) if depth is not None else None
+    static_blurred = layered_blur(plate, None, max_coc) if plate is not None and maps is None else None
+    static_backgrounds = (
+        composite_yuv_backgrounds(static_blurred, plate, size, colour.matrix, colour.src_range, lay)
+        if static_blurred is not None
+        else None
+    )
     try:
-        for i, (pl, a) in enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha))):
-            rgb = rgb_of(pl)
-            small, a_s = resize(rgb, work), resize(a, work)
+        fast_static = static_blurred is not None and p["face_sharpen"] <= 0
+        if fast_static:
+            from collections import deque  # noqa: PLC0415
+            from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+            try:
+                import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
+
+                cv2.setNumThreads(1)  # frame workers own parallelism; nested OpenCV pools oversubscribe this box
+            except ImportError:
+                pass
+            from ..picture.yuv import _resize  # noqa: PLC0415
+
+            rec709 = np.array([0.2126, 0.7152, 0.0722], np.float32)
+            scale = float(1 << (lay.bits - 8))
+            off, span = (0.0, float((1 << lay.bits) - 1)) if colour.src_range == "pc" else (16.0 * scale, 219.0 * scale)
+
+            def prepare(item):  # noqa: ANN001, ANN202
+                i, (pl, a) = item
+                a_s = resize(a, work)
+                planes = composite_yuv(
+                    pl,
+                    a,
+                    static_blurred,
+                    plate,
+                    size,
+                    colour.matrix,
+                    colour.src_range,
+                    lay,
+                    keep=a >= 1.0,
+                    backgrounds=static_backgrounds,
+                )
+                qa_out = np.clip((_resize(planes[0], work, area=True) - off) / span, 0.0, 1.0)
+                qa_src = np.clip((_resize(pl[0], work, area=True) - off) / span, 0.0, 1.0)
+                bad = band_range_luma(qa_out, a_s, static_blurred @ rec709, qa_src, quantum=1.0 / span)
+                if sigma > 0.0:
+                    rng = np.random.default_rng([s0 + i, 7])
+                    g = rng.normal(0.0, sigma, (H, W)).astype(np.float32) * (1.0 - a)
+                    Y = np.clip(np.rint(planes[0].astype(np.float32) + g * span / 255.0), 0, (1 << lay.bits) - 1)
+                    planes = (Y.astype(lay.dtype), planes[1], planes[2])
+                halo = None
+                if i % HALO_EVERY == 0:
+                    halo = halo_deviations(a_s, qa_out), halo_deviations(a_s, qa_src)
+                return i, planes, a_s, bad, halo
+
+            source = enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha)))
+            workers = min(6, os.cpu_count() or 1)
+            with ThreadPoolExecutor(workers, thread_name_prefix="rushes-bokeh") as pool:
+                pending = deque()
+                for item in source:
+                    pending.append(pool.submit(prepare, item))
+                    if len(pending) < workers * 2:
+                        continue
+                    i, planes, a_s, counts, halo = pending.popleft().result()
+                    bad, nb, clipped = counts
+                    band_bad, band_px, band_clipped = band_bad + bad, band_px + nb, band_clipped + clipped
+                    plate_flicker.add(static_blurred, a_s < HOLE_ALPHA, bool(static[i]) if i < len(static) else True)
+                    if halo is not None and halo[0] is not None and halo[1] is not None:
+                        halos.append(halo[0])
+                        halos_src.append(halo[1])
+                    proc.stdin.write(join_planes(*planes))
+                    n += 1
+                while pending:
+                    i, planes, a_s, counts, halo = pending.popleft().result()
+                    bad, nb, clipped = counts
+                    band_bad, band_px, band_clipped = band_bad + bad, band_px + nb, band_clipped + clipped
+                    plate_flicker.add(static_blurred, a_s < HOLE_ALPHA, bool(static[i]) if i < len(static) else True)
+                    if halo is not None and halo[0] is not None and halo[1] is not None:
+                        halos.append(halo[0])
+                        halos_src.append(halo[1])
+                    proc.stdin.write(join_planes(*planes))
+                    n += 1
+
+        source = [] if fast_static else enumerate(zip(_planes(base, b0, b0 + frames, fps, lay, size), read_alpha(alpha)))
+        for i, (pl, a) in source:
+            a_s = resize(a, work)
+            small = None if static_blurred is not None else small_of(pl)
             t = near = None
             if maps is not None:
                 d = next(maps, None)
@@ -265,36 +370,74 @@ def _bokeh_piece(
                     raise StageFailed(f"bokeh: the depth map of {dst.stem} ends at frame {i}; the piece has {frames}")
                 t, near, focus = defocus(resize(d, work), a_s, p["keep_sharp"], focus)
             subject = a_s if near is None else np.maximum(a_s, near)
-            bg = fill_background(small, subject, plate, grow)
-            blurred = layered_blur(bg, t, max_coc)
+            bg = plate if static_blurred is not None else fill_background(small, subject, plate, grow)
+            blurred = static_blurred if static_blurred is not None else layered_blur(bg, t, max_coc)
             plate_flicker.add(blurred, ~hole_mask(a_s, grow), bool(static[i]) if i < len(static) else True)
-            out_bg = resize(blurred, size)
             if near is not None and (near > 0).any():
-                sw = resize(near, size)[..., None]
-                out_bg = sw * rgb + (1.0 - sw) * out_bg
+                assert small is not None
+                sw = near[..., None]
+                blurred = sw * small + (1.0 - sw) * blurred
             else:
                 sw = None
-            out, a_used = edge_composite(rgb, a, out_bg, resize(bg, size))
-            bad, nb, clipped = band_range(out, a, out_bg, raw=out, frame=rgb)
+            keep = a >= 1.0
+            from ..picture.yuv import _resize  # noqa: PLC0415
+
+            if p["face_sharpen"] > 0:
+                # Face sharpen is opt-in and needs full-resolution RGB.  Keep the bokeh/2 path for it; the default
+                # path below never materialises a full float RGB frame.
+                rgb = rgb_of(pl)
+                out_bg = resize(blurred, size)
+                out, a_used = edge_composite(rgb, a, out_bg, resize(bg, size))
+                m = _face_mask(_nearest_box(track, t0 + i / fps), size)
+                if m is not None:
+                    out = sharpen_face(out, m, p["face_sharpen"])
+                    keep &= m <= 0
+                out = np.clip(out, 0.0, 1.0)
+                planes = rgb_to_yuv(out, colour.matrix, colour.src_range, lay)
+                rec709 = np.array([0.2126, 0.7152, 0.0722], np.float32)
+                out_y, blur_y, src_y = out @ rec709, out_bg @ rec709, y_of(pl[0])
+                qa_out, qa_blur, qa_src, qa_a = out_y, blur_y, src_y, a
+                spliced = False
+            else:
+                a_used = a
+                planes = composite_yuv(
+                    pl,
+                    a,
+                    blurred,
+                    bg,
+                    size,
+                    colour.matrix,
+                    colour.src_range,
+                    lay,
+                    keep=keep,
+                    backgrounds=static_backgrounds,
+                )
+                scale = float(1 << (lay.bits - 8))
+                off, span = (0.0, float((1 << lay.bits) - 1)) if colour.src_range == "pc" else (16.0 * scale, 219.0 * scale)
+                qa_out = np.clip((_resize(planes[0], work, area=True) - off) / span, 0.0, 1.0)
+                qa_src = np.clip((_resize(pl[0], work, area=True) - off) / span, 0.0, 1.0)
+                qa_blur = np.asarray(blurred, np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+                qa_a = a_s
+                src_y = None
+                spliced = True
+            quantum = 1.0 / span if spliced else 0.0
+            bad, nb, clipped = band_range_luma(qa_out, qa_a, qa_blur, qa_src, quantum=quantum)
             band_bad += bad
             band_px += nb
             band_clipped += clipped
             if sigma > 0.0:
                 rng = np.random.default_rng([s0 + i, 7])
-                g = rng.normal(0.0, sigma / 255.0, (H, W)).astype(np.float32) * (1.0 - a_used)
-                out = out + (g if sw is None else g * (1.0 - sw[..., 0]))[..., None]
-            keep = a >= 1.0
-            if p["face_sharpen"] > 0:
-                m = _face_mask(_nearest_box(track, t0 + i / fps), size)
-                if m is not None:
-                    out = sharpen_face(out, m, p["face_sharpen"])
-                    keep &= m <= 0
-            out = np.clip(out, 0.0, 1.0)
-            planes = splice(rgb_to_yuv(out, colour.matrix, colour.src_range, lay), pl, keep, lay)
+                g = rng.normal(0.0, sigma, (H, W)).astype(np.float32) * (1.0 - a_used)
+                if sw is not None:
+                    g *= 1.0 - _resize(sw[..., 0], size)
+                scale = float(1 << (lay.bits - 8))
+                span = float((1 << lay.bits) - 1) if colour.src_range == "pc" else 219.0 * scale
+                Y = np.clip(np.rint(planes[0].astype(np.float32) + g * span / 255.0), 0, (1 << lay.bits) - 1)
+                planes = (Y.astype(lay.dtype), planes[1], planes[2])
+            if not spliced:
+                planes = splice(planes, pl, keep, lay)
             if i % HALO_EVERY == 0:
-                from ..picture.skin import luma  # noqa: PLC0415
-
-                ho, hs = halo_deviations(a, luma(out * 255.0) / 255.0), halo_deviations(a, luma(rgb * 255.0) / 255.0)
+                ho, hs = halo_deviations(a, y_of(planes[0])), halo_deviations(a, y_of(pl[0]))
                 if ho is not None and hs is not None:
                     halos.append(ho)
                     halos_src.append(hs)
@@ -352,8 +495,14 @@ def _subject_changed(
                 keep &= m <= 0
         if not keep.any():
             continue
-        exp = splice(po, pb, keep, lay)
-        changed += sum(int(np.count_nonzero(x != y)) for x, y in zip(po, exp))
+        changed += int(np.count_nonzero(po[0][keep] != pb[0][keep]))
+        by, bx = 1 << lay.sy, 1 << lay.sx
+        H, W = keep.shape
+        ph, pw = -(-H // by) * by, -(-W // bx) * bx
+        block = np.pad(keep, ((0, ph - H), (0, pw - W)), mode="edge") if (ph, pw) != (H, W) else keep
+        block = block.reshape(ph // by, by, pw // bx, bx).any((1, 3))
+        changed += int(np.count_nonzero(po[1][block] != pb[1][block]))
+        changed += int(np.count_nonzero(po[2][block] != pb[2][block]))
     return changed
 
 

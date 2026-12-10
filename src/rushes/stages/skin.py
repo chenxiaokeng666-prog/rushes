@@ -60,7 +60,7 @@ from ..util import log
 from .matte import _coverage, _has_face, rush_frames
 
 DIR = "skin"
-ALGO = "skin/4"  # bump when the retouch or the mask changes the pixels (range cache key)
+ALGO = "skin/5"  # low-frequency correction at capped face resolution; bump when retouch/mask pixels change
 LANDMARKER_MODEL = "mediapipe-face-landmarker"
 SEGMENTER_MODEL = "mediapipe-selfie-multiclass"
 _SHA = {LANDMARKER_MODEL: "64184e229b26", SEGMENTER_MODEL: "c6748b1253a9"}
