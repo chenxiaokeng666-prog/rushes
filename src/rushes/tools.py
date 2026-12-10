@@ -7,8 +7,11 @@ manages, downloaded by the pinned ``@puppeteer/browsers`` into the same folder).
 ``rushes run`` never downloads: the browser path is fixed by ``HYPERFRAMES_BROWSER_PATH`` and every invocation runs
 with telemetry, update checks and automatic installs turned off (`hyperframes_env`). Never ``npx <pkg>@latest``.
 
-Node comes from ``RUSHES_NODE`` (a path to the ``node`` binary), else the node recorded at install time, else ``node``
-on ``PATH``; it must be at least 22.19.
+Node comes from ``RUSHES_NODE`` (a path to the ``node`` binary), else the node recorded at install time, else Rushes'
+private Node, else ``node`` on ``PATH``; it must be at least 22.19. When none is (Debian 13 ships Node 20), ``rushes
+tools install hyperframes`` offers to fetch the private Node: the build pinned in the component registry (``node``:
+version, and a url and sha256 per platform from nodejs.org, ADR 0015), verified and unpacked atomically into
+``<user data>/node/<version>`` (`fetch_node`). ``--yes`` fetches without asking.
 """
 
 from __future__ import annotations
@@ -16,14 +19,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
-from pathlib import Path
+import tarfile
+import urllib.request
+import uuid
+import zipfile
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .contract import RushesError
-from .util import log, user_cache_dir
+from .util import log, user_cache_dir, user_data_dir
 
 HYPERFRAMES_PIN = "0.10.25"
 CHROME_PIN = "158.0.8127.107"  # chrome-headless-shell HyperFrames 0.10.25 manages (its CHROME_VERSION)
@@ -39,6 +47,9 @@ CHROME_DIGESTS = frozenset(
     }
 )
 NODE_MIN = (22, 19, 0)
+NODE_NEED = "22.19+"
+INSTALL_CMD = "rushes tools install hyperframes"
+INSTALL_YES_CMD = "rushes tools install hyperframes --yes"
 LOCK_DIR = Path(__file__).resolve().parent / "data" / "node" / "hyperframes"
 MANIFEST = "rushes-install.json"
 
@@ -85,19 +96,210 @@ def _manifest(d: Path) -> dict[str, Any]:
         return {}
 
 
+def _private_candidate() -> str | None:
+    try:
+        exe = private_node_bin(node_pin()["version"], node_platform())
+    except (RushesError, OSError, KeyError, ValueError):
+        return None
+    return str(exe) if exe.is_file() else None
+
+
+def node_candidates(d: Path | None = None) -> list[tuple[str, tuple[int, int, int] | None]]:
+    """Every node Rushes would consider, in order, with its version (None: not runnable): ``RUSHES_NODE``, the node
+    recorded at install time, the private Node (`fetch_node`), ``node`` on ``PATH``."""
+    cands = [os.environ.get("RUSHES_NODE"), _manifest(d or install_dir()).get("node"), _private_candidate(), shutil.which("node")]
+    out: list[tuple[str, tuple[int, int, int] | None]] = []
+    for c in dict.fromkeys(c for c in cands if c):
+        out.append((c, _version(c)))
+    return out
+
+
 def find_node(d: Path | None = None) -> tuple[str | None, str]:
     """``(path to a node >= 22.19, "")`` or ``(None, why not)``."""
-    cands = [os.environ.get("RUSHES_NODE"), _manifest(d or install_dir()).get("node"), shutil.which("node")]
     seen = []
-    for c in [c for c in cands if c]:
-        v = _version(c)
+    for c, v in node_candidates(d):
         if v and v >= NODE_MIN:
             return c, ""
         seen.append(f"{c} ({'.'.join(map(str, v)) if v else 'not runnable'})")
     need = ".".join(map(str, NODE_MIN))
     return None, (f"Node >= {need} needed; found {', '.join(seen)}" if seen else f"Node >= {need} not found") + (
-        " (set RUSHES_NODE to its path)"
+        f" (run: {INSTALL_CMD}, which can fetch a private Node; or set RUSHES_NODE to its path)"
     )
+
+
+def node_problem(d: Path | None = None) -> str:
+    """What is wrong with Node, in a few words ("Node 20 is too old (need 22.19+)"); "" when a good one is found."""
+    cands = node_candidates(d)
+    if any(v and v >= NODE_MIN for _, v in cands):
+        return ""
+    vs = [v for _, v in cands if v]
+    if vs:
+        return f"Node {max(vs)[0]} is too old (need {NODE_NEED})"
+    return f"Node not found (need {NODE_NEED})" if not cands else f"Node is not runnable (need {NODE_NEED})"
+
+
+def graphics_status(st: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``{on, reason, fix}``: whether motion graphics can render here (HyperFrames ready), and if not why, in the
+    words doctor and the graphics stage use."""
+    st = st if st is not None else hyperframes_status()
+    if st["ok"]:
+        return {"on": True, "reason": "", "fix": ""}
+    reason = (node_problem() if st.get("node") is None else "") or st["reason"]
+    return {"on": False, "reason": reason, "fix": INSTALL_CMD}
+
+
+# ------------------------------------------------------------------------------------------------- private Node
+_ARCH = {"x86_64": "x64", "amd64": "x64", "x64": "x64", "aarch64": "arm64", "arm64": "arm64"}
+_OS = {"linux": "linux", "darwin": "darwin", "windows": "win"}
+
+
+def node_pin(registry: list[dict] | None = None) -> dict[str, Any]:
+    """The pinned Node from the component registry: ``{version, files: {platform: {url, sha256}}}``."""
+    from . import deps  # noqa: PLC0415
+
+    comps = deps.load() if registry is None else registry
+    c = next((c for c in comps if c.get("id") == "node"), None)
+    if c is None or not c.get("files"):
+        raise RushesError("internal", "the component registry has no pinned Node (id: node)", fix="reinstall rushes")
+    return {"version": str(c["pinned_version"]), "files": dict(c["files"])}
+
+
+def node_platform(system: str | None = None, machine: str | None = None) -> str:
+    """This machine as nodejs.org names its builds (``linux-x64``, ``darwin-arm64``, ``win-x64`` ...); a platform
+    without a pinned build is ``missing_tool`` naming the way out."""
+    sysname = (system or platform.system()).lower()
+    mach = (machine or platform.machine()).lower()
+    plat = f"{_OS.get(sysname, sysname)}-{_ARCH.get(mach, mach)}"
+    if plat not in ("linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win-x64"):
+        raise RushesError(
+            "missing_tool",
+            f"no pinned Node build for {system or platform.system()} {machine or platform.machine()}",
+            fix=f"install Node {NODE_NEED} yourself (nodejs.org) and set RUSHES_NODE to its node binary",
+        )
+    return plat
+
+
+def private_node_dir(version: str) -> Path:
+    """Where the private Node of ``version`` lives: ``<user data>/node/<version>`` (`rushes.util.user_data_dir`)."""
+    return user_data_dir() / "node" / version
+
+
+def private_node_bin(version: str, plat: str) -> Path:
+    d = private_node_dir(version)
+    return d / "node.exe" if plat.startswith("win") else d / "bin" / "node"
+
+
+def _extract(archive: Path, dest: Path, zip_: bool) -> None:
+    """Unpack ``archive`` into ``dest``; a member that would land outside it (or a link that points outside) fails."""
+    if zip_:
+        with zipfile.ZipFile(archive) as z:
+            for n in z.namelist():
+                pp = PurePosixPath(n.replace("\\", "/"))
+                if pp.is_absolute() or ".." in pp.parts or re.match(r"^[A-Za-z]:", n):
+                    raise RushesError("stage_failed", f"the Node archive has an unsafe member {n!r}; nothing stored")
+            z.extractall(dest)
+        return
+    with tarfile.open(archive) as tf:
+        if hasattr(tarfile, "data_filter"):
+            try:
+                tf.extractall(dest, filter="data")
+            except tarfile.FilterError as e:
+                raise RushesError("stage_failed", f"the Node archive has an unsafe member ({e}); nothing stored") from e
+            return
+        root = dest.resolve()
+        for m in tf.getmembers():  # Python without extraction filters (3.11 before 3.11.4)
+            target = (dest / m.name).resolve()
+            # a symlink's target is relative to its folder; a hard link's names another member, from the archive root
+            link = (target.parent / m.linkname).resolve() if m.issym() else (dest / m.linkname).resolve() if m.islnk() else root
+            if not target.is_relative_to(root) or not link.is_relative_to(root) or m.isdev():
+                raise RushesError("stage_failed", f"the Node archive has an unsafe member {m.name!r}; nothing stored")
+        tf.extractall(dest)  # noqa: S202 - every member checked above
+
+
+def _remove(p: Path) -> None:
+    """Remove ``p`` whatever it is: a link or a file is unlinked (a link's target is never touched), a folder removed."""
+    try:
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+        elif p.is_dir():
+            shutil.rmtree(p)
+    except OSError as e:
+        log(f"node: could not remove {p} ({e}); remove it by hand")
+
+
+def fetch_node(*, pin: dict[str, Any] | None = None, plat: str | None = None) -> Path:
+    """Download the pinned Node for ``plat`` (default this machine), check its sha256, unpack it into a temp folder
+    beside `private_node_dir` and rename it into place: a failure at any step stores nothing. A complete private Node
+    is kept (no download). Returns the node binary. The only network use besides ``models fetch`` and the HyperFrames
+    install itself."""
+    from .models import _check_url  # noqa: PLC0415 - the same https rule as model downloads
+
+    pin = pin or node_pin()
+    plat = plat or node_platform()
+    ver = pin["version"]
+    exe = private_node_bin(ver, plat)
+    if exe.is_file():
+        return exe
+    f = (pin.get("files") or {}).get(plat)
+    if not f:
+        raise RushesError("missing_tool", f"no pinned Node build for {plat}", fix=f"install Node {NODE_NEED}; set RUSHES_NODE")
+    try:
+        _check_url(f["url"])
+    except RushesError as e:
+        raise RushesError("usage", f"refusing to fetch Node over {f['url']}: https only", fix=e.fix) from e
+    dest = private_node_dir(ver)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tag = uuid.uuid4().hex
+    part = dest.parent / f".{ver}-{tag}.part"
+    tmp = dest.parent / f".{ver}-{tag}.tmp"
+    old = dest.parent / f".{ver}-{tag}.old"
+    try:
+        log(f"node {ver}: downloading {f['url']}")
+        h = hashlib.sha256()
+        req = urllib.request.Request(f["url"], headers={"User-Agent": "rushes-tools"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as out:  # noqa: S310 - checked above
+            for chunk in iter(lambda: r.read(1 << 20), b""):
+                h.update(chunk)
+                out.write(chunk)
+        if h.hexdigest() != f["sha256"]:
+            raise RushesError(
+                "stage_failed",
+                f"node {ver} ({plat}): sha256 {h.hexdigest()[:16]}... is not the pinned {f['sha256'][:16]}...; nothing stored",
+                fix="retry; if it persists, the download is not the pinned build (a proxy or a changed file)",
+            )
+        tmp.mkdir()
+        try:
+            _extract(part, tmp, zip_=f["url"].endswith(".zip"))
+        except (tarfile.TarError, zipfile.BadZipFile, EOFError) as e:
+            raise RushesError(
+                "stage_failed",
+                f"node {ver} ({plat}): the archive cannot be unpacked ({type(e).__name__}: {e}); nothing stored",
+                fix="retry; if it persists, the download is not the pinned build",
+            ) from e
+        tops = [p for p in tmp.iterdir()]
+        top = tops[0] if len(tops) == 1 and tops[0].is_dir() else tmp
+        got = top / exe.relative_to(dest)
+        if not got.is_file():
+            raise RushesError("stage_failed", f"node {ver} ({plat}): the archive has no {exe.relative_to(dest)}; nothing stored")
+        if (dest.exists() or dest.is_symlink()) and not exe.is_file():  # a leftover without the binary
+            os.replace(dest, old)
+        try:
+            os.replace(top, dest)
+        except OSError:
+            if not exe.is_file():  # another process put it there first: keep theirs
+                raise
+    except OSError as e:
+        raise RushesError(
+            "stage_failed",
+            f"node {ver}: download or unpack failed: {e}",
+            fix=f"retry; if it keeps failing, remove {dest} and retry",
+        ) from e
+    finally:
+        part.unlink(missing_ok=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+        _remove(old)
+    log(f"node {ver}: ready in {dest}")
+    return exe
 
 
 def chrome_path(d: Path) -> Path | None:
