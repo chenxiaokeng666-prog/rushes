@@ -72,3 +72,15 @@ test('Run again asks before starting a replacement run', async ({ page }) => {
   await page.getByRole('button', { name: 'Run again' }).click();
   expect(prompt).toContain('Run finished-take again?');
 });
+
+test('completed take detail asks before starting another run', async ({ page }) => {
+  await page.goto('#/take/sample-take/talking-head/run');
+  await expect(page.getByText('Idle', { exact: true })).toBeVisible();
+  let prompt = '';
+  page.once('dialog', async (d) => {
+    prompt = d.message();
+    await d.dismiss();
+  });
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  expect(prompt).toBe('Run sample-take again? A new full run may replace outputs for talking-head.');
+});

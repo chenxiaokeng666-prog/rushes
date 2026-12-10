@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { emptyRun, reduce, reduceAll, runEta, headline, deviceLabel, leadStage, overallProgress } from '../../src/lib/runModel';
+import { emptyRun, reduce, reduceAll, runEta, headline, deviceLabel, leadStage, overallProgress, withSchedStatus } from '../../src/lib/runModel';
 import type { RushesEvent } from '../../src/lib/types';
 
 let seq = 0;
@@ -115,6 +115,39 @@ describe('run model', () => {
     expect(runEta(emptyRun(), {})).toBeNull();
   });
 
+  it('ETA follows the critical path through parallel dependency branches', () => {
+    seq = 0;
+    const s = withSchedStatus(
+      reduceAll([start(['root', 'left', 'right', 'join']), st('root', 0, 4), { ...base(), type: 'progress', stage: 'root', eta_s: 10 }]),
+      {
+        root: { waits_on: [] },
+        left: { waits_on: ['root'] },
+        right: { waits_on: ['root'] },
+        join: { waits_on: ['left', 'right'] },
+      },
+    );
+    expect(runEta(s, { left: 5, right: 7, join: 3 })).toBe(20);
+  });
+
+  it('ETA stays estimating when a running stage has no duration estimate', () => {
+    seq = 0;
+    const s = withSchedStatus(reduceAll([start(['root', 'after']), st('root', 0, 2)]), {
+      root: { waits_on: [] },
+      after: { waits_on: ['root'] },
+    });
+    expect(runEta(s, { after: 5 })).toBeNull();
+  });
+
+  it('ETA does not increase only because time passes during a known stage', () => {
+    seq = 0;
+    const first = reduceAll([start(['root']), st('root', 0, 1), { ...base(), type: 'progress', stage: 'root', eta_s: 12 }]);
+    const initial = runEta(first, {});
+    const later = reduce(first, { ...base(), t: (first.lastT ?? 0) + 4, type: 'device', stage: 'root', backend: 'cpu' });
+    expect(initial).toBe(12);
+    expect(runEta(later, {})).toBe(8);
+    expect(runEta(later, {})).toBeLessThanOrEqual(initial!);
+  });
+
   it('keeps the longest parallel stage in front and weights progress by expected time', () => {
     seq = 0;
     const s = reduceAll([
@@ -126,7 +159,7 @@ describe('run model', () => {
     ]);
     expect(s.current).toBe('matte');
     expect(leadStage(s, { matte: 400, thumbnails: 10 })?.name).toBe('matte');
-    expect(runEta(s, { matte: 400, thumbnails: 10, qa: 20 })).toBe(320);
+    expect(runEta(s, { matte: 400, thumbnails: 10, qa: 20 })).toBe(318);
     expect(overallProgress(s, { matte: 400, thumbnails: 10, qa: 20 })).toBeCloseTo((100 + 8) / 430);
     const after = reduce(s, done('thumbnails', 4));
     expect(after.current).toBe('matte');

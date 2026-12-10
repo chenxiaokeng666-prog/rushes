@@ -55,6 +55,12 @@
       busy = false;
     }
   }
+  async function startFromHeader() {
+    if (!runs.loaded) await runs.refresh();
+    const completed = runs.row(profile)?.status === 'done' || (s.run.ended && s.run.ok === true);
+    if (completed && !confirm(`Run ${take} again? A new full run may replace outputs for ${profile}.`)) return;
+    await startRun();
+  }
   async function control(action: 'pause' | 'resume' | 'cancel') {
     if (!s.active) return;
     busy = true;
@@ -115,7 +121,7 @@
     <button class="btn sm" disabled={busy} onclick={() => control(paused ? 'resume' : 'pause')}><Icon name={paused ? 'play' : 'pause'} size={14} />{paused ? 'Resume' : 'Pause'}</button>
     <button class="btn sm danger" disabled={busy} onclick={cancelRun}><Icon name="stop" size={14} />Cancel</button>
   {:else if !s.loadError}
-    <button class="btn sm primary" disabled={busy} onclick={startRun}><Icon name="play" size={14} />Run</button>
+    <button class="btn sm primary" disabled={busy} onclick={startFromHeader}><Icon name="play" size={14} />Run</button>
   {/if}
   {#if app.caps.open_folder}<button class="btn sm ghost" onclick={openOut} title="Open the output folder (O)"><Icon name="folder" />Output</button>{/if}
   <button class="btn sm ghost icon" aria-label="Keyboard shortcuts" onclick={() => (app.sheet = true)}><Icon name="keyboard" /></button>

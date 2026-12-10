@@ -27,6 +27,7 @@ test('run view follows a live run: stages, frame, device, pause and cancel', asy
   // This mock serves capabilities.signoff: hands-on sends `signoff: true` and the server takes it.
   await page.getByRole('radio', { name: 'Hands-on' }).click();
   const req = page.waitForRequest((r) => r.method() === 'POST' && /\/api\/takes\/[^/]+\/run/.test(r.url()));
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   expect((await req).postDataJSON()).toEqual({ profile: 'talking-head', signoff: true });
   await expect(page.getByText('Live', { exact: true })).toBeVisible();
@@ -58,6 +59,7 @@ test('run view follows a live run: stages, frame, device, pause and cancel', asy
 test('agent panel: deciding between, and pick this instead', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/run');
   await waitIdle(page);
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   const deciding = page.getByRole('region', { name: 'Deciding between' });
   await expect(deciding).toBeVisible({ timeout: 20_000 });
@@ -81,6 +83,7 @@ test('look sliders render a draft (polled, no events) and switch the player to i
 test('live scrub: scrub back through rendered frames, then go live; lanes show what runs where and what waits', async ({ page }) => {
   await page.goto('#/take/sample-take/talking-head/run');
   await waitIdle(page);
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   const lanes = page.getByRole('region', { name: 'Machine lanes' });
   await expect(lanes).toBeVisible({ timeout: 20_000 });

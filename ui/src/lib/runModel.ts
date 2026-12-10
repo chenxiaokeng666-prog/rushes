@@ -14,6 +14,7 @@ export interface StageView {
   frames: number | null;
   fps: number | null;
   eta_s: number | null;
+  eta_updated: number | null;
   message: string | null;
   secs: number | null;
   cache: 'hit' | 'miss' | 'skip' | null;
@@ -27,6 +28,8 @@ export interface StageView {
   lane: string | null;
   /** SCHED: what the stage waits on before it can start (stage names or short reasons); empty when not waiting. */
   waits_on: string[];
+  /** Whether the scheduler supplied `waits_on`, including an explicit empty list for a root stage. */
+  waits_known: boolean;
 }
 
 export interface Gate {
@@ -84,8 +87,8 @@ export function emptyRun(): RunView {
 function stage(name: string, index: number): StageView {
   return {
     name, status: 'waiting', layer: layerOf(LAYERS[name]), index, fraction: null, piece: null, pieces: null,
-    frames: null, fps: null, eta_s: null, message: null, secs: null, cache: null, backend: null, engine: null,
-    started: null, frame: null, previews: [], error: null, lane: null, waits_on: [],
+    frames: null, fps: null, eta_s: null, eta_updated: null, message: null, secs: null, cache: null, backend: null, engine: null,
+    started: null, frame: null, previews: [], error: null, lane: null, waits_on: [], waits_known: false,
   };
 }
 
@@ -150,7 +153,10 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       else if (ev.piece != null && ev.pieces) st.fraction = Math.max(st.fraction ?? 0, (ev.piece + 1) / ev.pieces);
       if (ev.frames != null) st.frames = Math.max(st.frames ?? 0, ev.frames);
       if (ev.fps != null) st.fps = ev.fps;
-      if (ev.eta_s != null) st.eta_s = ev.eta_s;
+      if (ev.eta_s != null) {
+        st.eta_s = ev.eta_s;
+        st.eta_updated = ev.t;
+      }
       if (ev.message != null) st.message = ev.message;
       if (ev.piece != null && ev.pieces) next.log = log(s, ev, `piece ${ev.piece + 1}/${ev.pieces}`);
       break;
@@ -179,6 +185,7 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       st.cache = ev.cache;
       st.fraction = 1;
       st.eta_s = 0;
+      st.eta_updated = ev.t;
       next.doneCount = s.doneCount + (prev.status === 'done' ? 0 : 1);
       next.log = log(s, ev, ev.cache === 'hit' ? 'cached' : ev.cache === 'skip' ? 'skipped' : `done in ${fmtSecs(ev.secs)}`);
       break;
@@ -215,6 +222,24 @@ function remaining(st: StageView, now: number, lastSecs: Record<string, number>)
   return st.started == null ? 0 : Math.max(0, now - st.started);
 }
 
+/** A stage duration from this instant. Unlike lead selection, an unknown running duration stays unknown. */
+function etaRemaining(st: StageView, now: number, lastSecs: Record<string, number>): number | null {
+  if (st.status === 'done') return 0;
+  if (st.status === 'waiting') {
+    const expected = lastSecs[st.name];
+    return expected != null && Number.isFinite(expected) ? Math.max(0, expected) : null;
+  }
+  if (st.status !== 'running') return null;
+  if (st.eta_s != null && Number.isFinite(st.eta_s)) {
+    return Math.max(0, st.eta_s - Math.max(0, now - (st.eta_updated ?? now)));
+  }
+  const expected = lastSecs[st.name];
+  if (expected == null || !Number.isFinite(expected)) return null;
+  const byClock = st.started == null ? expected : Math.max(0, expected - Math.max(0, now - st.started));
+  const byProgress = Math.max(0, expected * (1 - (st.fraction ?? 0)));
+  return Math.min(byClock, byProgress);
+}
+
 /** The running stage with the most work left. With no estimates yet, the one running longest leads. */
 export function leadStage(s: RunView, lastSecs: Record<string, number> = {}): StageView | null {
   const running = s.order.map((n) => s.stages[n]).filter((st) => st?.status === 'running');
@@ -224,19 +249,53 @@ export function leadStage(s: RunView, lastSecs: Record<string, number> = {}): St
 }
 
 /**
- * Seconds left in the whole run: the longest parallel running stage plus the stages still waiting. Null when a
- * waiting stage has no known duration, so the UI says "estimating" instead of inventing one.
+ * Seconds left in the whole run. Scheduler dependencies form a DAG, so parallel branches contribute their critical
+ * path rather than being added together. Older servers without dependency metadata retain the sequential fallback.
+ * Null means at least one unfinished stage has no estimate, so the UI says "estimating".
  */
 export function runEta(s: RunView, lastSecs: Record<string, number>): number | null {
   if (!s.run || s.ended) return null;
-  const running = s.order.map((n) => s.stages[n]).filter((st) => st.status === 'running');
-  let total = running.length ? Math.max(...running.map((st) => remaining(st, s.lastT ?? 0, lastSecs))) : 0;
-  for (const n of s.order) {
-    const st = s.stages[n];
-    if (st.status !== 'waiting') continue;
-    const secs = lastSecs[n];
+  const now = s.lastT ?? 0;
+  const unfinished = s.order.filter((n) => s.stages[n].status === 'running' || s.stages[n].status === 'waiting');
+  const durations = new Map<string, number>();
+  for (const n of unfinished) {
+    const secs = etaRemaining(s.stages[n], now, lastSecs);
     if (secs == null) return null;
-    total += secs;
+    durations.set(n, secs);
+  }
+
+  if (!s.order.some((n) => s.stages[n].waits_known)) {
+    const running = unfinished.filter((n) => s.stages[n].status === 'running');
+    const waiting = unfinished.filter((n) => s.stages[n].status === 'waiting');
+    return (running.length ? Math.max(...running.map((n) => durations.get(n)!)) : 0) + waiting.reduce((sum, n) => sum + durations.get(n)!, 0);
+  }
+
+  const finish = new Map<string, number>();
+  const visiting = new Set<string>();
+  const completion = (name: string): number | null => {
+    if (s.stages[name]?.status === 'done') return 0;
+    if (!durations.has(name)) return 0;
+    const known = finish.get(name);
+    if (known != null) return known;
+    if (visiting.has(name)) return null;
+    visiting.add(name);
+    let dependency = 0;
+    for (const parent of s.stages[name].waits_on) {
+      if (!s.stages[parent]) continue; // scheduler reasons such as "worker busy" are not graph edges
+      const parentDone = completion(parent);
+      if (parentDone == null) return null;
+      dependency = Math.max(dependency, parentDone);
+    }
+    visiting.delete(name);
+    const value = dependency + durations.get(name)!;
+    finish.set(name, value);
+    return value;
+  };
+  let total = 0;
+  for (const n of unfinished) {
+    const value = completion(n);
+    if (value == null) return null;
+    total = Math.max(total, value);
   }
   return total;
 }
@@ -337,7 +396,10 @@ export function waitsList(v: unknown): string[] {
 function withSched(st: StageView, ev: unknown): StageView {
   const e = ev as Record<string, unknown>;
   if (typeof e.lane === 'string' && e.lane) st.lane = e.lane;
-  if ('waits_on' in e) st.waits_on = waitsList(e.waits_on);
+  if ('waits_on' in e) {
+    st.waits_on = waitsList(e.waits_on);
+    st.waits_known = true;
+  }
   return st;
 }
 
@@ -349,10 +411,12 @@ export function withSchedStatus(r: RunView, stages: Record<string, Record<string
     const st = r.stages[n];
     if (!st || !v || (!('lane' in v) && !('waits_on' in v))) continue;
     const lane = st.lane ?? (typeof v.lane === 'string' && v.lane ? v.lane : null);
-    const waits = st.status === 'waiting' ? waitsList(v.waits_on) : st.waits_on;
-    if (lane === st.lane && waits.join('|') === st.waits_on.join('|')) continue;
+    const hasWaits = 'waits_on' in v;
+    const waits = st.status === 'waiting' && hasWaits ? waitsList(v.waits_on) : st.waits_on;
+    const waitsKnown = st.waits_known || hasWaits;
+    if (lane === st.lane && waits.join('|') === st.waits_on.join('|') && waitsKnown === st.waits_known) continue;
     out ??= { ...r.stages };
-    out[n] = { ...st, lane, waits_on: waits };
+    out[n] = { ...st, lane, waits_on: waits, waits_known: waitsKnown };
   }
   return out ? { ...r, stages: out } : r;
 }
