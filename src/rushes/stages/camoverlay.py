@@ -1,8 +1,8 @@
 """camoverlay: the camera over the primary rush in a bottom corner that keeps clear of the action (DESIGN 10.9).
 
 The camera is the take's ``cam`` rush. A take without one is skipped with a recorded reason (``needs a camera
-rush``): the primary rush is never drawn over itself. The skin stage retouches only ``main``, so the camera is always
-read from its own rush.
+rush``): the primary rush is never drawn over itself. When skin retouched the presenter rush, the card reads that
+piece instead of the raw camera.
 
 Per kept piece: skipped with a reason when the camera rush does not cover it or the analyze face track shows no face
 in it (screen-only or camera turned away), never drawn as an empty frame. When fewer than half the pieces are drawn,
@@ -65,6 +65,8 @@ def _cutout(profile: object) -> bool:
 
 def _needs(profile: object) -> list[str]:
     base = ["work/ingest.json", "work/edl.json", "work/analysis.json", "work/moves.json", "work/broll.json", "work/layout.json"]
+    if bool(profile.get("skin.enabled", False)):  # type: ignore[attr-defined]
+        base += ["work/skin.json", "work/skin/**"]
     return base + (["work/matte.json", "work/matte/**"] if _cutout(profile) else [])
 
 
@@ -73,6 +75,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     # whenever its alpha files can, so the piece files need no fingerprint of their own. Only the cut-out reads it.
     paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json")]
     paths += [ctx.w("matte.json")] if _cutout(ctx.profile) else []
+    paths += [ctx.w("skin.json")] if ctx.p("skin.enabled", False) else []
     paths += moves_input(ctx)  # the corner scores follow the camera moves (only when one is placed)
     paths += broll_input(ctx)  # B-roll spans (only when one is placed): the A-roll drawn over them
     paths += layout_input(ctx)  # face beats (only when one is placed): no card inside one, the morph next to it
@@ -336,7 +339,7 @@ def planned_matte_ranges(ctx: Ctx, role: str, placed: list, fps: float) -> list[
 
 @stage(
     "camoverlay",
-    reads=["camoverlay", "render.width", "render.height", "picture.fit"],
+    reads=["camoverlay", "skin.enabled", "render.width", "render.height", "picture.fit"],
     inputs=_inputs,
     outputs=["work/camoverlay.json"],
     tool="ffmpeg",
@@ -399,7 +402,16 @@ def camoverlay(ctx: Ctx) -> None:
             log(f"camoverlay: piece {key} not drawn ({reason})")
             continue
         s0, _ = piece_range(p, fps, fps, offset=cam_off)
-        src = {"path": str(cam_path), "f0": s0, "frames": p.frames, "matrix": col.matrix, "range": col.src_range}
+        from .skin import skinned_piece  # noqa: PLC0415
+
+        retouched = skinned_piece(ctx, role, key)
+        src = {
+            "path": str(retouched or cam_path),
+            "f0": 0 if retouched is not None else s0,
+            "frames": p.frames,
+            "matrix": col.matrix,
+            "range": col.src_range,
+        }
         rec: dict = {"frames": p.frames}
         rec["src"] = src
         recs[key] = rec
@@ -600,13 +612,16 @@ def _morphs(
             if z <= a:
                 continue
             covered = []
-            for p, _, _ in placed:
+            for k, (p, _, _) in enumerate(placed):
                 aa, zz = max(a, p.f0), min(z, p.f1)
                 if zz > aa:
                     s0, _ = piece_range(p, fps, fps, offset=cam_off)
+                    from .skin import skinned_piece  # noqa: PLC0415
+
+                    retouched = skinned_piece(ctx, "cam", f"{k:04d}")
                     src = {
-                        "path": str(cam_path),
-                        "f0": s0 + (aa - p.f0),
+                        "path": str(retouched or cam_path),
+                        "f0": (aa - p.f0) if retouched is not None else s0 + (aa - p.f0),
                         "frames": zz - aa,
                         "matrix": col.matrix,
                         "range": col.src_range,
@@ -725,7 +740,17 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
             if z <= a:
                 continue
             s0, _ = piece_range(p, fps, fps, offset=main_off)
-            src = {"path": str(main_path), "f0": s0 + (a - p.f0), "frames": z - a, "matrix": col.matrix, "range": col.src_range}
+            key = f"{k:04d}"
+            from .skin import skinned_piece  # noqa: PLC0415
+
+            retouched = skinned_piece(ctx, role, key)
+            src = {
+                "path": str(retouched or main_path),
+                "f0": (a - p.f0) if retouched is not None else s0 + (a - p.f0),
+                "frames": z - a,
+                "matrix": col.matrix,
+                "range": col.src_range,
+            }
             if a in cut_cards.get(str(b["id"]), ()) and srcs:  # a covered cut: the card dissolves it like the base would
                 src["dissolve"] = True
             srcs.append(src)

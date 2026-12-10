@@ -97,6 +97,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         # matte, skin, bokeh
         "matte.enabled",
         "skin.enabled",
+        "skin.rushes",
         "skin.strength",
         "skin.redness",
         "skin.protect_beard",

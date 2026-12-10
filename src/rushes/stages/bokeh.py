@@ -1,7 +1,7 @@
 """bokeh: clean-plate layered background blur with edge decontamination (DESIGN 10.8, ADR 0009, ADR 0010).
 
-Per kept piece of the ``main`` rush that has a subject matte, at the **output rate** on the grid render cuts on (as
-matte and skin). The base picture is ``work/skin/<piece>.mkv`` when skin retouched that piece, else the rush itself
+Per kept piece of the presenter rush that has a subject matte, at the **output rate** on the grid render cuts on (as
+matte and skin). The base picture is skin's piece when skin retouched it, else the rush itself
 (`range_cache.piece_range(p, out_fps, out_fps, offset)` through `media.cfr_filter`), so the retouch is never lost.
 The base is decoded as its stored YUV planes (`rushes.picture.yuv`), never through an ffmpeg RGB round trip.
 
@@ -34,10 +34,11 @@ on **every** frame: soft-band pixels outside the local range of subject and blur
 ``subject_changed`` (stored samples of alpha-1 pixels that differ from the base, counted on the **delivered file**;
 null for a ProRes mezzanine, which is not checked).
 
-Pass-through with a recorded reason, never a failure (review focus 2): pieces without a matte (matte off, a matte for
-a separate camera rush, or a piece the matte skipped: no face, outside the rush) and pieces outside the rush. A
+Pass-through with a recorded reason, never a failure (review focus 2): pieces without a matte (matte off or a piece
+the matte skipped: no face, outside the rush) and pieces outside the rush. A
 passed-through piece that skin retouched still reaches the mezzanine: its skin file is delivered as it is.
-Off by default (``bokeh.enabled = false``): then only an empty record is written.
+With a separate camera, only layout's full-frame face bodies consume the camera bokeh files; camera cards keep skin's
+unblurred-background files. Off in the base profile: then only an empty record is written.
 """
 
 from __future__ import annotations
@@ -109,13 +110,54 @@ FLICKER_EPS = 0.05 / 255
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json", "matte.json", "skin.json")]
+    paths = [ctx.w(n) for n in ("ingest.json", "edl.json", "analysis.json", "layout.json", "matte.json", "skin.json")]
     try:
         ing = json.loads(ctx.w("ingest.json").read_text())
     except (OSError, ValueError):
         return paths
     paths += broll_input(ctx)  # B-roll spans (only when one is placed): pieces hidden under one are skipped
-    return paths + ([Path(ing["main"])] if ing.get("main") and Path(ing["main"]).is_file() else [])
+    role = _role(ing)
+    return paths + ([Path(ing[role])] if ing.get(role) and Path(ing[role]).is_file() else [])
+
+
+def _role(ing: dict) -> str:
+    return "cam" if ing.get("cam") else "main"
+
+
+def piece_file(ctx: Ctx, role: str, key: str) -> Path:
+    """Blurred piece path. Main keeps the original flat path; camera pieces live below ``work/bokeh/cam``."""
+    return ctx.w(DIR) / (f"{key}.mkv" if role == "main" else f"{role}/{key}.mkv")
+
+
+def bokeh_piece(ctx: Ctx, role: str, key: str, doc: dict | None = None) -> Path | None:
+    """A completed bokeh piece for ``role``/EDL piece ``key``, or None when that source passes through."""
+    if not ctx.p("bokeh.enabled", False):
+        return None
+    if doc is None:
+        f = ctx.w("bokeh.json")
+        doc = read_artifact(f, "bokeh") if f.exists() else None
+    rec = ((doc or {}).get("pieces") or {}).get(key)
+    path = piece_file(ctx, role, key)
+    return path if (doc or {}).get("role") == role and rec and not rec.get("skipped") and path.is_file() else None
+
+
+def output_ranges(ctx: Ctx) -> list[tuple[int, int]]:
+    """Output-frame spans bokeh can visibly own: all main talking-head pieces, or layout's full-frame camera bodies."""
+    if not ctx.p("bokeh.enabled", False) or not ctx.p("matte.enabled", False):
+        return []
+    try:
+        ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    except (OSError, ValueError):
+        return []
+    if _role(ing) == "main":
+        return [(p.f0, p.f1) for p, _, _ in load_pieces(ctx, "main") if p.f1 > p.f0]
+    from .layout import load as load_layout  # noqa: PLC0415
+
+    return [
+        (int(body[0]), int(body[1]))
+        for a in (load_layout(ctx) or {}).get("appearances") or []
+        if (body := a.get("body") or [a.get("f0", 0), a.get("f1", 0)])[1] > body[0]
+    ]
 
 
 def _hidden_by_broll(spans: list[dict], f0: int, f1: int, fps: float) -> str | None:
@@ -686,25 +728,20 @@ def bokeh_gates(doc: dict) -> tuple[dict[str, bool], dict]:
 
 
 # ------------------------------------------------------------------------------------------------- the stage
-def _skin_piece(ctx: Ctx, skin_doc: dict | None, key: str) -> Path | None:
-    """work/skin/<piece>.mkv when skin retouched this piece (skin on, the piece not skipped, the file there)."""
-    if not skin_doc or skin_doc.get("reason") or not ctx.p("skin.enabled", False):
-        return None
-    rec = (skin_doc.get("pieces") or {}).get(key)
-    f = ctx.w("skin") / f"{key}.mkv"
-    return f if rec and not rec.get("skipped") and f.is_file() else None
+def _skin_piece(ctx: Ctx, skin_doc: dict | None, role: str, key: str) -> Path | None:
+    """Skin's completed piece for the same presenter rush, when there is one."""
+    from .skin import skinned_piece  # noqa: PLC0415
+
+    return skinned_piece(ctx, role, key, skin_doc)
 
 
-def _matte_reason(matte_doc: dict | None) -> str | None:
+def _matte_reason(matte_doc: dict | None, role: str = "main") -> str | None:
     if matte_doc is None:
-        return "no subject matte (work/matte.json is missing: turn matte.enabled on)"
+        return "needs matte (work/matte.json is missing; turn matte.enabled on)"
     if matte_doc.get("reason"):
-        return f"no subject matte ({matte_doc['reason']})"
-    if matte_doc.get("role") != "main":
-        return (
-            f"the matte is of the {matte_doc.get('role')} rush, not the main picture (bokeh blurs the main picture only; "
-            "the camera overlay's background is not blurred)"
-        )
+        return f"needs matte ({matte_doc['reason']})"
+    if matte_doc.get("role") != role:
+        return f"needs matte for the {role} presenter rush (the available matte is for {matte_doc.get('role')})"
     return None
 
 
@@ -719,10 +756,10 @@ def _matte_reason(matte_doc: dict | None) -> str | None:
     tool="ffmpeg",
     engine="depth",
     needs=[
-        *("work/ingest.json", "work/edl.json", "work/analysis.json", "work/matte.json", "work/matte/**"),
+        *("work/ingest.json", "work/edl.json", "work/analysis.json", "work/layout.json", "work/matte.json", "work/matte/**"),
         *("work/skin.json", "work/skin/**", "work/broll.json"),
     ],
-    writes=["work/bokeh/**", "work/mezz/**", "work/mezz.json"],
+    writes=["work/bokeh/**", "work/layout/**", "work/mezz/**", "work/mezz.json"],
     cpu_cost=4,
 )
 def bokeh(ctx: Ctx) -> None:
@@ -735,15 +772,16 @@ def bokeh(ctx: Ctx) -> None:
         return
     ing = read_artifact(ctx.w("ingest.json"), "ingest")
     edl = read_artifact(ctx.w("edl.json"), "edl")
-    placed = load_pieces(ctx, "main")
-    rush_path, offset = (placed[0][1], placed[0][2]) if placed else (Path(ing["main"]), 0.0)
+    role = _role(ing)
+    placed = load_pieces(ctx, role)
+    rush_path, offset = (placed[0][1], placed[0][2]) if placed else (Path(ing[role]), 0.0)
     vs = video_stream(probe(rush_path))
     if vs is None:
         raise StageFailed(f"bokeh: {rush_path.name} has no video stream", fix="check the camera file; re-run ingest")
     out_fps = output_fps(edl, ing)
     n_rush = rush_frames(rush_path, out_fps)
     analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
-    track = ((analysis or {}).get("rushes") or {}).get("main")
+    track = ((analysis or {}).get("rushes") or {}).get(role)
     matte_doc = read_artifact(ctx.w("matte.json"), "matte") if ctx.w("matte.json").exists() else None
     skin_doc = read_artifact(ctx.w("skin.json"), "skin") if ctx.w("skin.json").exists() else None
     from ..engines.face import display_size  # noqa: PLC0415
@@ -763,9 +801,10 @@ def bokeh(ctx: Ctx) -> None:
         "face_sharpen": float(ctx.p("bokeh.face_sharpen", 0.0)),
     }
     writer = writes_mezzanine(ctx, "bokeh")
-    global_reason = _matte_reason(matte_doc)
+    global_reason = _matte_reason(matte_doc, role)
     if global_reason:
         log(f"bokeh: {global_reason}; every piece passes through")
+    shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     cap = ctx.p("cache.range_max_gb")
     cache = RangeCache(default_root(), DEFAULT_MAX_GB if cap is None else float(cap))
@@ -775,20 +814,25 @@ def bokeh(ctx: Ctx) -> None:
     rhash = None
     total = sum(q.frames for q, _, _ in placed)
     before = 0
+    visible_ranges = output_ranges(ctx)
     try:
         bspans = load_spans(ctx)
         for k, (p, _, _) in enumerate(placed):
             key = mezzanine.piece_name(k)
             raw0 = round((p.src0 + offset) * out_fps)
             s0, s1 = piece_range(p, out_fps, out_fps, offset=offset)
-            dst = out_dir / f"{key}.mkv"
-            skin_file = _skin_piece(ctx, skin_doc, key)
+            dst = piece_file(ctx, role, key)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            skin_file = _skin_piece(ctx, skin_doc, role, key)
             reason = global_reason
             if reason is None:
-                reason = _coverage(p, raw0, n_rush, "main", out_fps) if p.frames > 0 else "empty piece"
+                reason = _coverage(p, raw0, n_rush, role, out_fps) if p.frames > 0 else "empty piece"
             if reason is None and _has_face(track, p.src0, p.src1) is False:
                 reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
-            if reason is None and p.frames > 0:
+            shown = [[max(p.f0, a), min(p.f1, z)] for a, z in visible_ranges if max(p.f0, a) < min(p.f1, z)]
+            if reason is None and role == "cam" and not shown:
+                reason = "camera is not full frame in this piece (overlay backgrounds stay unchanged)"
+            if reason is None and role == "main" and p.frames > 0:
                 hid = _hidden_by_broll(bspans, p.f0, p.f1, out_fps)
                 if hid:
                     reason = f"under a B-roll span ({hid}): the A-roll is not on screen"
@@ -816,7 +860,7 @@ def bokeh(ctx: Ctx) -> None:
             if reason:
                 dst.unlink(missing_ok=True)
                 recs[key] = {"frames": p.frames, "src": [s0, s1], "skipped": reason}
-                if writer and skin_file is not None:
+                if writer and role == "main" and skin_file is not None:
                     material = {"passthrough": "skin", "skin": _sha(skin_file)}
                     mezz[key] = mezzanine.write_piece(ctx, k, skin_file, p.frames, out_fps, material) | {"passthrough": "skin"}
                 elif writer:
@@ -847,6 +891,8 @@ def bokeh(ctx: Ctx) -> None:
             hit = cache.get(ckey)
             meta = (cache.record(ckey) or {}).get("meta") if hit else None
             rec = {"frames": p.frames, "src": [s0, s1], "base": "skin" if skin_file else "source"}
+            if role == "cam":
+                rec["output"] = shown
             rec |= {"depth": bound.manifest.id, "backend": bound.backend}
             if hit is not None and meta:
                 _link(hit, dst)
@@ -869,8 +915,12 @@ def bokeh(ctx: Ctx) -> None:
                     ckey, scratch, meta={k_: rec[k_] for k_ in rec if k_ not in ("frames", "src", "base", "depth", "backend")}
                 )
             recs[key] = rec
-            if writer:
+            if writer and role == "main":
                 mezz[key] = mezzanine.write_piece(ctx, k, dst, p.frames, out_fps, material | {"bokeh_key": ckey})
+            elif writer:
+                mezz[key] = mezzanine.skip_piece(
+                    p.frames, "bokeh applies only while the camera is full frame; the main screen stays unchanged"
+                )
             log(
                 f"bokeh: piece {key} {p.frames} frames ({rec['base']}, {rec['plate']} plate, {bound.manifest.id}): halo "
                 f"{rec['halo']} (source {rec['halo_source']}), flicker {rec['plate_flicker']} (source "
@@ -881,12 +931,24 @@ def bokeh(ctx: Ctx) -> None:
             ctx.events.progress(piece=k, pieces=len(placed), frames=before, fraction=before / max(1, total))
     finally:
         release_models()
-    for f in out_dir.glob("*.mkv"):
+    for f in out_dir.rglob("*.mkv"):
         if f.stem not in recs or recs[f.stem].get("skipped"):
             f.unlink(missing_ok=True)
-    doc = {"rush": rush_path.name, "reason": None, "params": params, "depth": bound.manifest.id if bound else None}
+    doc_reason = global_reason if global_reason and "needs matte" in global_reason else None
+    doc = {
+        "rush": rush_path.name,
+        "role": role,
+        "reason": doc_reason,
+        "params": params,
+        "depth": bound.manifest.id if bound else None,
+    }
+    doc["ranges"] = [[a, z] for a, z in visible_ranges]
     doc["pieces"] = recs
     write_artifact(ctx.w("bokeh.json"), "bokeh", doc)
+    if role == "cam" and any(not p.get("skipped") for p in recs.values()):
+        from .layout import refresh_face_clips  # noqa: PLC0415
+
+        refresh_face_clips(ctx, "bokeh")
     if writer:
         mezzanine.write_manifest(ctx, out_fps, mezz)
     done = sum(1 for r in recs.values() if not r.get("skipped"))

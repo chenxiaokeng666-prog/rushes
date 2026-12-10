@@ -393,6 +393,7 @@ def test_skin_stage_writes_exact_frames_and_gates(ctx_factory, tmp_path, fake_mo
     ctx, edl = _ctx(ctx_factory, main, 1.0, [(0.1, 0.5), (0.6, 0.9)])
     assert run_stage(ctx, load_stages()["skin"])
     doc = read_artifact(ctx.w("skin.json"), "skin")
+    assert doc["role"] == "main"  # a single-camera talking head keeps the original main-rush behavior
     for k, p in enumerate(from_dicts(edl["pieces"], FPS)):
         rec = doc["pieces"][f"{k:04d}"]
         f = ctx.w("mezz") / f"{k:04d}.mkv"
@@ -434,6 +435,51 @@ def test_skin_stage_writes_exact_frames_and_gates(ctx_factory, tmp_path, fake_mo
     assert np.abs(a[:40, :40] - b[:40, :40]).mean() < 0.1
     state = json.loads((ctx.outdir / "state.json").read_text())["stages"]["skin"]
     assert state["status"] == "done"
+
+
+@ffmpeg_only
+def test_screen_camera_skin_retouches_cam_and_leaves_main_mezzanine_alone(ctx_factory, tmp_path, fake_models):
+    from rushes.engines.matte import write_alpha
+
+    screen = _face_clip(tmp_path / "screen.mkv", 12, blank_from=0)
+    cam = _face_clip(tmp_path / "cam.mkv", 12)
+    ctx, edl = _ctx(
+        ctx_factory,
+        screen,
+        0.4,
+        [(0.0, 0.4)],
+        **{"skin.strength": 0.35, "skin.protect_beard": True},
+    )
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    ing["cam"] = str(cam)
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    analysis = read_artifact(ctx.w("analysis.json"), "analysis")
+    analysis["rushes"]["cam"] = analysis["rushes"]["main"] | {"rush": cam.name}
+    write_artifact(ctx.w("analysis.json"), "analysis", analysis)
+    p = from_dicts(edl["pieces"], FPS)[0]
+    ctx.w("matte").mkdir(parents=True)
+    write_alpha(ctx.w("matte") / "0000.mkv", [np.ones((SIZE, SIZE), np.float32)] * p.frames, (SIZE, SIZE), FPS)
+    mrec = {"engine": "matte/fake", "backend": "cpu", "fps": FPS, "frames": p.frames, "src": [0, p.frames]}
+    mrec |= {"stability": 0.0, "area": 1.0}
+    matte = {
+        "rush": cam.name,
+        "role": "cam",
+        "engine": "matte/fake",
+        "reason": None,
+        "face_track": True,
+        "pieces": {"0000": mrec},
+    }
+    write_artifact(ctx.w("matte.json"), "matte", matte)
+
+    assert run_stage(ctx, load_stages()["skin"])
+    doc = read_artifact(ctx.w("skin.json"), "skin")
+    assert doc["role"] == "cam" and doc["rush"] == cam.name
+    assert doc["params"] == {"strength": 0.35, "redness": 0.7, "protect_beard": True}
+    assert doc["pieces"]["0000"]["matte"] is True
+    assert count_frames(ctx.w("skin") / "cam" / "0000.mkv") == p.frames
+    assert not (ctx.w("skin") / "0000.mkv").exists()
+    man = read_artifact(ctx.w("mezz.json"), "mezz")
+    assert "camera rush" in man["pieces"]["0000"]["skipped"] and not (ctx.w("mezz") / "0000.mkv").exists()
 
 
 def test_skin_gates_fail_on_a_bad_piece():

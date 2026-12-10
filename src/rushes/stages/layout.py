@@ -207,16 +207,68 @@ def transition_frames(f0: int, f1: int, total: int, secs: float, fps: float) -> 
     return (0 if f0 <= 0 else n), (0 if f1 >= total else n)
 
 
-def cam_sources(placed: list, f0: int, f1: int, fps: float, cam_path: Path, cam_off: float, col) -> list[dict]:  # noqa: ANN001
+def cam_sources(
+    placed: list,
+    f0: int,
+    f1: int,
+    fps: float,
+    cam_path: Path,
+    cam_off: float,
+    col,
+    ctx: Ctx | None = None,
+    prefer: str | None = None,
+) -> list[dict]:  # noqa: ANN001
     """The camera frames of output frames ``[f0, f1)``: one source per piece it crosses."""
     out = []
-    for p, _, _ in placed:
+    for k, (p, _, _) in enumerate(placed):
         a, z = max(f0, p.f0), min(f1, p.f1)
         if z <= a:
             continue
         s0, _ = piece_range(p, fps, fps, offset=cam_off)
-        out.append({"path": str(cam_path), "f0": s0 + (a - p.f0), "frames": z - a, "matrix": col.matrix, "range": col.src_range})
+        source, source_f0 = cam_path, s0 + (a - p.f0)
+        if ctx is not None and prefer:
+            processed = None
+            if prefer == "bokeh":
+                from .bokeh import bokeh_piece  # noqa: PLC0415
+
+                processed = bokeh_piece(ctx, "cam", f"{k:04d}")
+            if processed is None:
+                from .skin import skinned_piece  # noqa: PLC0415
+
+                processed = skinned_piece(ctx, "cam", f"{k:04d}")
+            if processed is not None:
+                source, source_f0 = processed, a - p.f0
+        out.append({"path": str(source), "f0": source_f0, "frames": z - a, "matrix": col.matrix, "range": col.src_range})
     return out
+
+
+def refresh_face_clips(ctx: Ctx, prefer: str) -> None:
+    """Rebuild layout's full-frame camera clips from completed skin/bokeh pieces, preserving its timing and crop."""
+    doc = load(ctx) or {}
+    appearances = list(doc.get("appearances") or [])
+    if not appearances:
+        return
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    if not ing.get("cam"):
+        return
+    edl = read_artifact(ctx.w("edl.json"), "edl")
+    fps = output_fps(edl, ing)
+    placed = load_pieces(ctx, "cam")
+    cam_path, cam_off = placed[0][1], placed[0][2]
+    vs = video_stream(probe(cam_path))
+    if vs is None:
+        raise StageFailed(f"layout: {cam_path.name} has no video stream", fix="check the camera file; re-run ingest")
+    col = output_colour(vs)
+    size = (int(ctx.p("render.width")), int(ctx.p("render.height")))
+    crop = tuple(doc["crop"])
+    for n, appearance in enumerate(appearances):
+        b0, b1 = (int(v) for v in appearance.get("body") or (appearance["f0"], appearance["f1"]))
+        if b1 <= b0:
+            continue
+        dst = Path(appearance.get("clip") or ctx.w(DIR) / f"face-{n:04d}.mkv")
+        sources = cam_sources(placed, b0, b1, fps, cam_path, cam_off, col, ctx=ctx, prefer=prefer)
+        render_face(sources, crop, size, fps, col, dst)
+    log(f"layout: refreshed {len(appearances)} full-frame camera clip(s) from {prefer}")
 
 
 @stage(

@@ -210,12 +210,20 @@ def test_reference_doc_independent_of_port_registration_order():
     assert list(json_schema()["properties"]) == list(schema_before["properties"])
 
 
-def test_bokeh_without_matte_is_a_profile_error():
-    """bokeh blurs behind the subject matte: on without matte it would pass every piece through, so refuse it."""
-    with pytest.raises(P.ProfileError) as e:
-        P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=false"])
-    assert "bokeh.enabled" in str(e.value) and "matte.enabled = true" in str(e.value)
+def test_bokeh_without_matte_is_valid_and_skips_at_runtime():
+    """A profile may switch matte off without also finding and switching off bokeh; the stage reports the skip."""
+    prof = P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=false"])
+    assert not P.validate(prof)
     assert not P.validate(P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=true"]))
+
+
+@pytest.mark.parametrize("name", ["talking-head", "screen-tutorial"])
+def test_presenter_finish_defaults(name):
+    prof = P.load(name)
+    assert prof.get("matte.enabled") is True
+    assert prof.get("skin.enabled") is True and prof.get("skin.rushes") == "auto"
+    assert prof.get("skin.strength") == 0.35 and prof.get("skin.protect_beard") is True
+    assert prof.get("bokeh.enabled") is True and prof.get("bokeh.strength") == 0.45
 
 
 MEDIAPIPE_BOKEH = ["bokeh.enabled=true", "matte.enabled=true", 'matte.engine="matte/mediapipe"']
