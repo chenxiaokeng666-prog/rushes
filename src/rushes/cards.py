@@ -1324,6 +1324,8 @@ def capture_page(
         got = json.loads(record.read_text())
         if got.get("url") == target and got.get("date_key") == today and got.get("phrase") == phrase:
             return {**got, "image": str(image), "cached": True}
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError(NETWORK_CAPTURE_LINUX_ERROR)
 
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / "page.part.png"

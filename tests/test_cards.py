@@ -511,6 +511,8 @@ def test_non_linux_network_fetch_fails_cleanly_but_cached_capture_still_works(tm
         root=tmp_path / "cache",
     )
     assert cached["cached"] is True
+    with pytest.raises(RuntimeError, match=NETWORK_CAPTURE_LINUX_ERROR):
+        capture_page("https://example.com/page", "field note", day="2026-12-11", root=tmp_path / "cache")
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="network capture is Linux-only")
