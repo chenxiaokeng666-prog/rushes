@@ -596,8 +596,10 @@ def test_cut_fingerprint_leaves_out_the_review_pack():
 
     mods = fingerprint_modules("rushes.stages.cut")
     assert "rushes.review_pack" not in mods and "rushes.decision_id" in mods
-    # 28 on main ec2dbe3 (26 + rushes.trims + rushes.decision_id); 34 when trims imported the review pack
-    assert len(mods) <= 30
+    # what cut fingerprints beyond the common core every stage has (ingest's set): its own module, the lint it
+    # always used, and W1's two leaves; an absolute count breaks whenever main grows the core
+    extra = set(mods) - set(fingerprint_modules("rushes.stages.ingest"))
+    assert extra <= {"rushes.stages.cut", "rushes.lint", "rushes.trims", "rushes.decision_id"}, extra
     import rushes.decision_id as leaf
 
     assert "from ." not in Path(leaf.__file__).read_text()  # a leaf: standard library only
