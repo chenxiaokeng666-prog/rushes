@@ -29,6 +29,7 @@ A wrong hash or size stores nothing (`stage_failed`). A plugin-tier model is ref
 | video-depth-anything-small-onnx | Apache-2.0 | core | 117 MB |
 | video-depth-anything-small | Apache-2.0 | core | 116 MB |
 | depth-anything-v2-small | Apache-2.0 | core | 99 MB |
+| wav2vec2-base-960h-onnx | Apache-2.0 | core | 378 MB |
 
 Deliberately not registered: rembg's default `u2net` and `bria-rmbg` (non-commercial), and Video Depth Anything
 Base/Large (CC-BY-NC-4.0). Video Depth Anything publishes PyTorch weights only; Depth Anything V2 Small has an ONNX export.

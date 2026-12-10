@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from ..review_pack import decision_key
+from ..decision_id import decision_key
 from . import soundpack
 from . import soundscape as ss
 

@@ -165,6 +165,9 @@ class Stage:
     module: str = ""
     tool: str | None = None  # external program whose version is part of the key (e.g. "ffmpeg")
     engine: str | None = None  # engine family whose fingerprint is part of the key
+    # the profile values as they enter the key, given the ones the stage reads: "auto" values resolved, so two settings
+    # that resolve alike share a key (None: the values as they are)
+    key_values: Callable[["Ctx", dict], dict] | None = None
 
     def input_paths(self, ctx: "Ctx") -> list[Path]:
         if callable(self.inputs):
@@ -183,6 +186,7 @@ def stage(
     version: int = 1,
     tool: str | None = None,
     engine: str | None = None,
+    key_values: Callable | None = None,
 ) -> Callable:
     def deco(fn: Callable) -> Callable:
         doc = (inspect.getdoc(fn) or "").splitlines()
@@ -198,6 +202,7 @@ def stage(
             fn.__module__,
             tool,
             engine,
+            key_values,
         )
         return fn
 
@@ -369,13 +374,14 @@ def _run_inputs(ctx: Ctx, st: Stage) -> dict[str, str]:
 
 
 def cache_key(ctx: Ctx, st: Stage) -> str:
+    values = ctx.profile.subset(st.reads)
     return stage_key(
         st.name,
         st.version,
         st.module or "rushes.pipeline",
         _engine_fp(ctx, st),
         tool_fingerprint(st.tool),
-        ctx.profile.subset(st.reads),
+        st.key_values(ctx, values) if st.key_values else values,
         _input_fps(ctx, st.input_paths(ctx), st.name),
     )
 

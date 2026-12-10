@@ -116,6 +116,19 @@ SPEC: dict[str, dict[str, tuple]] = {
         "whisper_cpp_model": (S, "Path to a ggml model for whisper.cpp (env RUSHES_WHISPER_MODEL overrides).", {}),
         "language": (S, "Spoken language code, or auto.", {}),
         "sentence_gap": (F, "A pause longer than this (s) also ends a sentence once it has 4+ words.", {"minimum": 0}),
+        "verbatim": (
+            S,
+            "Ask the recogniser to keep fillers (uh, um) with a disfluent initial prompt. auto = on when cut.fillers, "
+            "cut.repeats or cut.false_starts is remove.",
+            {"enum": ["auto", "on", "off"]},
+        ),
+        "align": (
+            S,
+            "Word times: ctc = force-align the words on the audio (wav2vec2-base-960h on onnxruntime, English; "
+            "rushes models fetch wav2vec2-base-960h-onnx); none = the recogniser's times; auto = ctc when word-level "
+            "trims are on and the model is fetched.",
+            {"enum": ["auto", "ctc", "none"]},
+        ),
     },
     "retakes": {
         "enabled": (B, "Detect retakes, false starts, pure filler and editor talk, and cut them.", {}),
@@ -157,6 +170,34 @@ SPEC: dict[str, dict[str, tuple]] = {
         "fade_ms": (I, "Audio fade at every cut, in ms (avoids clicks).", {"minimum": 0, "maximum": 500}),
         "silence_db": (F, "silence/auto-editor engines: level (dBFS) below which audio counts as silence.", {"maximum": 0}),
         "max_cuts_per_min": (F, "Warn when there are more jump cuts per minute than this.", {"minimum": 0, "maximum": 600}),
+        "fillers": (
+            S,
+            "Filler sounds inside kept sentences (uh, um, er; per language): remove = cut them at word boundaries "
+            "(needs aligned word times, see transcribe.align); keep = list them in work/trims.json only.",
+            {"enum": ["keep", "remove"]},
+        ),
+        "repeats": (S, 'Immediate repeats ("the the"): keep or remove.', {"enum": ["keep", "remove"]}),
+        "false_starts": (
+            S,
+            'False starts (an abandoned phrase restarted: "if you are, if you have"): keep or remove.',
+            {"enum": ["keep", "remove"]},
+        ),
+        "filler_words": (
+            L,
+            'Extra words that count as fillers for this speaker (e.g. "basically"); the built-in lists hold sounds only.',
+            {"items": {"type": S}},
+        ),
+        "max_false_start_words": (
+            I,
+            "Longest abandoned run (words) that counts as a false start.",
+            {"minimum": 1, "maximum": 12},
+        ),
+        "min_trim": (F, "Word-level removals shorter than this (s) are not worth a cut and stay.", {"minimum": 0}),
+        "min_gap": (
+            F,
+            "Quiet (s) left at a word-level join, half on each side, so the words do not run together.",
+            {"minimum": 0, "maximum": 1},
+        ),
     },
     "scan": {
         "enabled": (B, "Scan the kept transcript for secrets and personal data before any picture work.", {}),
@@ -358,6 +399,15 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, "
             "bokeh and cut-out camera overlays; heavy (see matte.engine).",
             {},
+        ),
+        "refine": (
+            S,
+            "Experimental, off by default: on the benchmark clip it does not lower bokeh_band_range (worse on the benchmark windows) and leaves visible seams and "
+            "carved holes on the head, hands and shoulders. Alpha refinement before the matte is stored: colour = re-estimate the soft band from the local subject and "
+            "background colours of the frame (for coarse, low-resolution mattes); off = the engine's alpha as it is; "
+            "auto = colour over a coarse engine (matte/mediapipe), off over every other (BiRefNet's alphas and cache keys "
+            "stay as they were).",
+            {"enum": ["auto", "off", "colour"]},
         ),
     },
     "skin": {

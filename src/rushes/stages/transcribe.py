@@ -12,6 +12,80 @@ from ..hardware import asr_device
 from ..pipeline import Ctx, StageFailed, stage
 from ..util import jload, log, run, which
 
+# Disfluent initial prompts: a recogniser primed with fillers writes them down instead of dropping them and stretching
+# the neighbouring words over them (OpenAI's prompting guide; measured on whisper.cpp large-v3-turbo: 0 -> 11 fillers
+# on the README demo take). Sounds only; words with meaning are never primed.
+VERBATIM_PROMPTS = {
+    "en": "So, uh, we, um, we use the, uh, data, and, um, it's, uh, it's basically, uh, the same.",
+    "de": "Also, äh, wir, ähm, wir nehmen die, äh, Daten, und, ähm, das ist, äh, das ist eigentlich, äh, dasselbe.",
+    "fr": "Alors, euh, on, euh, on prend les, euh, données, et, euh, c'est, euh, c'est en fait, euh, pareil.",
+    "es": "Entonces, eh, nosotros, em, usamos los, eh, datos, y, em, es, eh, es básicamente, eh, lo mismo.",
+    "it": "Allora, ehm, noi, eh, usiamo i, ehm, dati, e, eh, è, ehm, è praticamente, eh, uguale.",
+    "pt": "Então, hum, a gente, é, usa os, hum, dados, e, ahn, é, hum, é basicamente, hum, o mesmo.",
+    "nl": "Dus, eh, we, ehm, we gebruiken de, eh, data, en, ehm, het is, eh, het is eigenlijk, eh, hetzelfde.",
+}
+TRIM_KEYS = ("cut.fillers", "cut.repeats", "cut.false_starts")
+
+
+def trims_wanted(ctx: Ctx) -> bool:
+    return any(ctx.p(k, "keep") == "remove" for k in TRIM_KEYS)
+
+
+def verbatim_prompt(ctx: Ctx, align: str = "none") -> str | None:
+    """The disfluent prompt, or None. ``auto``: only when trims are on AND the words will be aligned (``align`` is
+    ``ctc``): unaligned fillers can never be cut, so priming for them would only put uh/um in the captions. ``on``
+    always (the user asked)."""
+    mode = str(ctx.p("transcribe.verbatim", "auto"))
+    if mode == "off" or (mode == "auto" and (not trims_wanted(ctx) or align != "ctc")):
+        return None
+    lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
+    return VERBATIM_PROMPTS.get(lang)  # none for auto: a prompt in one language would steer the detection
+
+
+def sidecar_timing(path: Path) -> str:
+    """``sidecar`` for word-timed JSON (transcript.json, words.json): exact times. ``asr`` for .srt/.vtt, whose words are
+    spread evenly over each cue: never exact enough to cut inside a sentence on."""
+    return "sidecar" if path.suffix.lower() == ".json" else "asr"
+
+
+def align_mode(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str]:
+    """(``ctc`` | ``none``, why). auto aligns recogniser output (and cue-spread .srt/.vtt sidecar words) when word-level
+    trims are on and alignment can run; ``exact``: the words already have exact times (a JSON sidecar)."""
+    from .. import align  # noqa: PLC0415
+    from ..models import _entry, status  # noqa: PLC0415
+
+    mode = str(ctx.p("transcribe.align", "auto"))
+    if mode == "none" or engine == "none":
+        return "none", "off"
+    if mode == "auto" and ((engine == "sidecar" and exact) or not trims_wanted(ctx)):
+        return "none", "not needed"
+    lang = str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
+    import importlib.util  # noqa: PLC0415
+
+    problem, fix = None, f"rushes models fetch {align.MODEL_ID}"
+    if lang not in align.LANGS:
+        problem = f"no alignment model for language {lang!r} (have: {', '.join(align.LANGS)})"
+        fix = (
+            f"set transcribe.align = auto (or none) for this {lang!r} take: word-level trims then stay in; "
+            "or give exact word times in a transcript.json sidecar"
+        )
+    elif not importlib.util.find_spec("onnxruntime"):
+        problem, fix = 'onnxruntime is not installed (pip install "rushes[align]")', 'pip install "rushes[align]"'
+    elif status(_entry(align.MODEL_ID, None)) != "fetched":
+        problem = f"model not fetched (rushes models fetch {align.MODEL_ID})"
+    if problem:
+        if mode == "ctc":
+            raise StageFailed(f"transcribe.align = ctc: {problem}", kind="missing_tool", fix=fix)
+        log(f"transcribe: word-level trims want aligned word times, but {problem}; trims stay in")
+        return "none", problem
+    return "ctc", "ok"
+
+
+def asr_plan(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str | None]:
+    """(align mode, verbatim prompt), decided before the recogniser runs."""
+    amode, _why = align_mode(ctx, engine, exact)
+    return amode, verbatim_prompt(ctx, amode)
+
 
 def sentences_from_words(words: list[dict], gap: float = 1.6) -> list[dict]:
     """End a sentence on . ? ! or on a long pause after at least 4 words (unscripted speech runs on)."""
@@ -74,7 +148,7 @@ def read_sidecar(p: Path) -> list[dict]:
     return words
 
 
-def whisper_cpp(ctx: Ctx, wav16: Path) -> list[dict]:
+def whisper_cpp(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
     model = os.environ.get("RUSHES_WHISPER_MODEL") or ctx.p("transcribe.whisper_cpp_model")
     binp = os.environ.get("RUSHES_WHISPER_BIN") or which("whisper-cli")
     if not binp or not model or not Path(model).expanduser().exists():
@@ -83,7 +157,8 @@ def whisper_cpp(ctx: Ctx, wav16: Path) -> list[dict]:
         )
     lang = ctx.p("transcribe.language", "en")
     run(
-        [binp, "-m", Path(model).expanduser(), "-f", wav16, "-ojf", "-ml", "1", "-sow", "-l", lang, "-of", ctx.w("whisper")],
+        [binp, "-m", Path(model).expanduser(), "-f", wav16, "-ojf", "-ml", "1", "-sow", "-l", lang, "-of", ctx.w("whisper")]
+        + (["--prompt", prompt] if prompt else []),
         capture_output=True,
     )
     d = json.loads(ctx.w("whisper.json").read_text())
@@ -106,7 +181,7 @@ def whisper_cpp(ctx: Ctx, wav16: Path) -> list[dict]:
     return words
 
 
-def faster_whisper(ctx: Ctx, wav16: Path) -> list[dict]:
+def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
     try:
         from faster_whisper import WhisperModel  # noqa: PLC0415
     except ImportError as e:
@@ -137,6 +212,7 @@ def faster_whisper(ctx: Ctx, wav16: Path) -> list[dict]:
         word_timestamps=True,
         vad_filter=False,
         condition_on_previous_text=False,
+        initial_prompt=prompt,
     )
     words = []
     for s in segs:
@@ -146,6 +222,23 @@ def faster_whisper(ctx: Ctx, wav16: Path) -> list[dict]:
     return words
 
 
+def align_ctc(ctx: Ctx, wav16: Path, words: list[dict]) -> list[dict]:
+    """Force-align the recogniser's words on the 16 kHz voice (``rushes.align``)."""
+    import soundfile as sf  # noqa: PLC0415
+
+    from .. import align  # noqa: PLC0415
+    from ..models import model_path  # noqa: PLC0415
+
+    if not wav16.exists():
+        run(["ffmpeg", "-v", "error", "-y", "-i", ctx.w("voice.wav"), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav16])
+    x, rate = sf.read(str(wav16), dtype="float32")
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    out, n = align.align_words(x, words, align.onnx_emitter(model_path(align.MODEL_ID)), rate)
+    log(f"transcribe: aligned {n} of {len(words)} words ({align.MODEL_ID})")
+    return out  # in the recogniser's order: align_words keeps the times monotonic
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     side = _sidecar(ctx.take)
     return [ctx.w("voice.wav")] + ([side] if side else [])
@@ -153,7 +246,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
 @stage(
     "transcribe",
-    reads=["transcribe", "hardware.accel", "lint.proper"],
+    reads=["transcribe", "hardware.accel", "lint.proper", *TRIM_KEYS],
     inputs=_inputs,
     outputs=["work/words.json", "work/sentences.json"],
     tool="ffmpeg",
@@ -179,18 +272,23 @@ def transcribe(ctx: Ctx) -> None:
     wav16 = ctx.w("voice16.wav")
     if eng in ("whisper.cpp", "faster-whisper"):
         run(["ffmpeg", "-v", "error", "-y", "-i", ctx.w("voice.wav"), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav16])
+    exact = eng == "sidecar" and side is not None and sidecar_timing(side) == "sidecar"
+    amode, prompt = asr_plan(ctx, eng, exact)  # before the recogniser: the prompt depends on it
     if eng == "sidecar":
         if not side:
             raise StageFailed("engine sidecar: put transcript.json / transcript.srt / transcript.vtt in the take folder")
         words = read_sidecar(side)
     elif eng == "whisper.cpp":
-        words = whisper_cpp(ctx, wav16)
+        words = whisper_cpp(ctx, wav16, prompt)
     elif eng == "faster-whisper":
-        words = faster_whisper(ctx, wav16)
+        words = faster_whisper(ctx, wav16, prompt)
     else:
         words = []
         log("transcribe: no ASR available; word-based stages fall back to silence detection (install rushes[asr] or whisper.cpp)")
-    words.sort(key=lambda w: w["t0"])
+    words.sort(key=lambda w: w["t0"])  # the recogniser's order; alignment keeps it (never re-sorted after)
+    timing = "sidecar" if exact else "asr" if words else "none"
+    if amode == "ctc" and words:
+        words, timing = align_ctc(ctx, wav16, words), "aligned"
     for i, w in enumerate(words):
         w["i"] = i
     proper = ctx.p("lint.proper") or {}
@@ -202,5 +300,9 @@ def transcribe(ctx: Ctx) -> None:
     write_artifact(ctx.w("words.json"), "words", words)
     write_artifact(ctx.w("sentences.json"), "sentences", sents)
     ctx.w("transcript.txt").write_text("\n".join(f"[{s['id']}] {s['t0']:.1f}-{s['t1']:.1f} {s['text']}" for s in sents))
-    write_artifact(ctx.w("transcribe.json"), "transcribe", {"engine": eng, "words": len(words), "sentences": len(sents)})
+    write_artifact(
+        ctx.w("transcribe.json"),
+        "transcribe",
+        {"engine": eng, "words": len(words), "sentences": len(sents), "timing": timing, "verbatim": bool(prompt)},
+    )
     log(f"transcribe: {len(words)} words, {len(sents)} sentences")
