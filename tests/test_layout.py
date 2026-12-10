@@ -207,3 +207,74 @@ def test_invariants(durs, share):
         assert a["f1"] == b["f0"]
     for a in res.appearances:
         assert 3 - 1e-6 <= (a["f1"] - a["f0"]) / FPS <= 25 + 1e-6
+
+
+# ------------------------------------------------------------------------------------------------ share: exhaustive check
+# max_screen_s is a soft rule that outranks the share band; out of reach here, so the band decides
+TUTORIAL = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "close_beat": False, "max_screen_s": 600.0}
+
+
+def legal_shares(units, fps: float, c: dict, total: int) -> list[float]:
+    """Every face share a whole-sentence plan can reach under the hard rules (exhaustive; small cases only)."""
+    import itertools
+
+    n = len(units)
+    out = []
+    for mask in itertools.product((0, 1), repeat=n):
+        runs, k = [], 0
+        while k < n:  # maximal runs of one layout
+            m = k
+            while m < n and mask[m] == mask[k]:
+                m += 1
+            runs.append((k, m, mask[k]))
+            k = m
+        ok = True
+        for r, (i, j, face) in enumerate(runs):
+            dur = (units[j - 1].f1 - units[i].f0) / fps
+            if face:
+                ok &= c["min_s"] - 1e-9 <= dur <= c["max_s"] + 1e-9 and not any(u.forbidden for u in units[i:j])
+            else:
+                ok &= any(u.pinned for u in units[i:j]) is False
+                if 0 < r < len(runs) - 1:
+                    ok &= dur >= c["min_screen_s"] - 1e-9
+        if ok:
+            out.append(sum(units[j - 1].f1 - units[i].f0 for i, j, f in runs if f) / total)
+    return out
+
+
+def test_codex_case_lands_in_band():
+    durs = [2.02, 7.61, 7.65, 3.84, 2.01, 1.17, 1.75, 7.08, 7.94]
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, TUTORIAL)
+    assert abs(res.share - 0.33) <= 0.03 + 1e-9, res.share
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    durs=st.lists(st.floats(min_value=0.8, max_value=9.0), min_size=2, max_size=9),
+    share=st.sampled_from([0.11, 0.2, 0.33, 0.5]),
+)
+def test_in_band_whenever_a_legal_plan_is(durs, share):
+    words, sentences, pieces, runtime = take([("a word goes there now.", d) for d in durs])
+    cfg = {**TUTORIAL, "share": share}
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    c = L.config(cfg)
+    total = round(runtime * FPS)
+    band = [s for s in legal_shares(res.units, FPS, c, total) if abs(s - share) <= c["share_band"] + 1e-9]
+    if band:
+        assert abs(res.share - share) <= c["share_band"] + 1e-9, (res.share, sorted(band))
+
+
+def test_no_beat_says_why():
+    """share > 0 and no beat placed: a warning names the rule that ruled the units out, with counts."""
+    words, sentences, pieces, runtime = take(filler(8, 4.0))
+    res = L.solve(
+        words, sentences, pieces, [], runtime, FPS, {"share": 0.2}, blocked=[(0.0, runtime, "under a B-roll span (broll:1)")]
+    )
+    assert not res.appearances
+    what = " ".join(w["what"] for w in res.warnings)
+    assert "no face beat" in what and "8 sentence(s)" in what and "under a B-roll span: 8" in what, what
+    res = L.solve([], [], pieces, [], runtime, FPS, {"share": 0.2})
+    assert any("no face beat" in w["what"] and "no kept sentence" in w["what"] for w in res.warnings), res.warnings
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, {"share": 0.0})
+    assert not any(w["what"].startswith(("no face beat (", "no face beat:")) for w in res.warnings)

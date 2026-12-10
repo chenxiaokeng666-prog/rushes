@@ -755,3 +755,14 @@ def test_contract_help_says_conflicts_exit_zero():
     from rushes.contract import contract
 
     assert "data.conflicts" in contract(build_parser())["commands"]["feedback"]["help"]
+
+
+def test_feedback_file_takes_broll_and_layout_ids(tmp_path):
+    import json
+
+    from rushes import feedback as FB
+
+    fb = {"schema": "rushes.feedback/1", "decisions": [{"id": "broll:0123456789", "action": "reject"}]}
+    fb["decisions"].append({"id": "layout:abcdef0123", "action": "change", "move": {"out0": 1.0, "out1": 4.0}})
+    (tmp_path / "feedback.json").write_text(json.dumps(fb))
+    assert [d["id"] for d in FB.load(tmp_path)["decisions"]] == ["broll:0123456789", "layout:abcdef0123"]

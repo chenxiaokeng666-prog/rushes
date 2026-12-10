@@ -19,21 +19,23 @@ profile sets its own (``share``, ``first_beat_s``).
    ``busy`` (screen activity above ``busy``), much stronger together (the presenter is demonstrating). A unit's value
    is the sum. The phrase lists are profile keys (``layout.opinion``, ``address``, ``demo``, ``cta``, ``visual``), so
    other languages bring their own. Units that start before ``first_beat_s`` are not allowed the face.
-3. **Solve** (``auto``). A dynamic programme over unit boundaries chooses alternating face / screen segments that
-   maximise ``sum over face units of (value - lam) * seconds - sum over screen segments of (MU * seconds over
-   max_screen_s + SPREAD * (seconds / target_gap_s) ** 2, the square only between two beats) - sum over face segments of HOLD * (seconds / max_s) ** 2 -
-   SWITCH * segments`` (the squares spread the beats out and keep each one short): a face segment lasts
-   ``min_s``..``max_s`` and holds no forbidden unit; a screen segment between two faces lasts at least
-   ``min_screen_s`` and holds no pinned unit. ``lam``, the price of a face second, is bisected so the face share is
-   as close to ``share`` as possible (ties: the smaller share). Ties between plans go to the higher value, then fewer
-   segments (``SWITCH``), then the earliest segment start (the first maximum). With ``close_beat``, the best allowed
-   unit of the last ``outro_share`` is pinned first, so the close always has a beat. ``face`` mode shows every
-   allowed unit, ``screen`` none.
+3. **Solve** (``auto``). A dynamic programme over (unit boundary, face time so far) chooses alternating face / screen
+   segments that maximise ``sum over face units of value * seconds - sum over screen segments of (MU * seconds over
+   max_screen_s + SPREAD * (seconds / target_gap_s) ** 2, the square only between two beats) - sum over face segments
+   of HOLD * (seconds / max_s) ** 2 - SWITCH * segments`` (the squares spread the beats out and keep each one short):
+   a face segment lasts ``min_s``..``max_s`` and holds no forbidden unit; a screen segment between two faces lasts at
+   least ``min_screen_s`` and holds no pinned unit. Every reachable face total is kept, so the pick is exact: the best
+   plan less ``PULL`` per second off the ``share`` target, less ``MISS`` outside ``share +/- share_band`` (a second of
+   screen over ``max_screen_s`` costs more than missing the band). So whenever a whole-sentence plan lands in the band,
+   the result does. Ties go to the smaller face total, then fewer segments (``SWITCH``), then the earliest segment
+   start. With ``close_beat``, the best allowed unit of the last ``outro_share`` is pinned first, so the close always
+   has a beat. ``face`` mode shows every allowed unit, ``screen`` none.
 4. **Vetoes** (edits.json ``layout`` ``{t, hide}``) come off after the solve, so every other appearance keeps its
    place and id; **pins** (``{t0, t1, layout}`` in take time) enter it: ``face`` units must show the face, ``screen``
    units must not.
 5. **Warnings** (qa notices, each with the decision ids): the share outside ``share_band``, a screen stretch over
-   ``max_screen_s`` that could not be broken, no beat in the last ``outro_share``.
+   ``max_screen_s`` that could not be broken, no beat in the last ``outro_share``, and no beat at all while ``share``
+   is above 0 (with the sentences each rule ruled out, or "no kept sentence" without a transcript).
 
 Ids are R2 decision ids, ``layout:<hash>`` over ``["face", ms(take time of the appearance's first word)]``.
 """
@@ -59,7 +61,10 @@ MU = 50.0  # value lost per second of screen over max_screen_s: a stretch is bro
 SPREAD = 1.0  # value lost by a screen stretch of target_gap_s, growing with its square: appearances spread out evenly
 HOLD = 2.0  # value lost by a face segment of max_s, growing with its square: shorter appearances, more of them
 SWITCH = 1e-6  # value lost per segment: of two equal plans, the one with fewer switches
-LAM_LO, LAM_HI, BISECT = -4.0, 4.0, 48
+MISS = 25.0  # value lost by a plan outside the share band (a second over max_screen_s costs MU, more)
+PULL = 0.25  # value lost per second of face time off the target share, among the plans inside its band
+REACH = 3.0  # a screen stretch is searched back this many max_screen_s (and to every forbidden run start)
+BUCKETS = 1500  # face time is counted in at most this many buckets (one frame each on short videos)
 NUMBERS = (
     "share", "share_band", "min_s", "max_s", "target_gap_s", "max_screen_s", "min_screen_s", "first_beat_s", "hook_s",
     "outro_share", "busy", "face_height",
@@ -132,7 +137,6 @@ class Unit:
 class Result:
     mode: str
     share: float = 0.0
-    lam: float | None = None
     timeline: list[dict] = field(default_factory=list)
     appearances: list[dict] = field(default_factory=list)
     dropped: list[dict] = field(default_factory=list)
@@ -293,51 +297,6 @@ def cue_units(
 
 
 # ------------------------------------------------------------------------------------------------- the solver
-def _dp(units: list[Unit], fps: float, cfg: dict, lam: float) -> tuple[float, list[tuple[int, int, str]]]:
-    """Best plan at face price ``lam``: ``(objective, [(i, j, "face"|"screen")])`` segments over unit indices."""
-    n = len(units)
-    B = np.array([units[0].f0] + [u.f1 for u in units], float) / fps  # boundary times
-    d = np.diff(B)
-    val = np.array([u.value for u in units], float)
-    gain = np.concatenate([[0.0], np.cumsum((val - lam) * d)])
-    bad = np.concatenate([[0], np.cumsum([u.forbidden is not None for u in units])])
-    pin = np.concatenate([[0], np.cumsum([u.pinned for u in units])])
-    mn, mx = cfg["min_s"], cfg["max_s"]
-    gap, over, tgap = cfg["min_screen_s"], cfg["max_screen_s"], max(1.0, cfg["target_gap_s"])
-    NEG = -1e18
-    F = np.full(n + 1, NEG)  # best ending at boundary j with a face segment
-    S = np.full(n + 1, NEG)  # ... with a screen segment
-    Fi = np.zeros(n + 1, int)
-    Si = np.zeros(n + 1, int)
-    for j in range(1, n + 1):
-        i = np.arange(j)
-        dur = B[j] - B[i]
-        # face [i, j): after a screen segment ending at i, or the start
-        prev = np.where(i == 0, 0.0, S[i])
-        ok = (dur >= mn - 1e-9) & (dur <= mx + 1e-9) & (bad[j] - bad[i] == 0) & (prev > NEG / 2)
-        cand = np.where(ok, prev + (gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH, NEG)
-        k = int(np.argmax(cand))
-        F[j], Fi[j] = cand[k], k
-        # screen [i, j): after a face segment ending at i, or the start; short only at either end
-        prev = np.where(i == 0, 0.0, F[i])
-        ok = (pin[j] - pin[i] == 0) & (prev > NEG / 2) & ((dur >= gap - 1e-9) | (i == 0) | (j == n))
-        inner = (i > 0) & (j < n)  # the opening and the ending screen stretch are not gaps between beats
-        cost = MU * np.maximum(0.0, dur - over) + np.where(inner, SPREAD * (dur / tgap) ** 2, 0.0)
-        cand = np.where(ok, prev - cost - SWITCH, NEG)
-        k = int(np.argmax(cand))
-        S[j], Si[j] = cand[k], k
-    best = "F" if F[n] > S[n] else "S"  # equal: the screen (no appearance for nothing)
-    obj = float(max(F[n], S[n]))
-    segs: list[tuple[int, int, str]] = []
-    j, cur = n, best
-    while j > 0:
-        i = int(Fi[j] if cur == "F" else Si[j])
-        segs.append((i, j, "face" if cur == "F" else "screen"))
-        j, cur = i, ("S" if cur == "F" else "F")
-    segs.reverse()
-    return obj, segs
-
-
 def _share(units: list[Unit], segs: list[tuple[int, int, str]], total: int) -> float:
     face = sum(units[j - 1].f1 - units[i].f0 for i, j, lay in segs if lay == "face")
     return face / total if total else 0.0
@@ -379,6 +338,10 @@ def solve(
     if total <= 0 or not units:
         res.timeline = [{"layout": "screen", "f0": 0, "f1": max(0, total), "out0": 0.0, "out1": round(max(0, total) / fps, 6)}]
         res.notes.append("no kept sentence: the screen throughout")
+        if total > 0 and c["mode"] == "auto" and c["share"] > 0:
+            res.warnings.append(
+                {"what": "no face beat: no kept sentence (beats are whole sentences; is there a transcript?)", "ids": []}
+            )
         return res
     frame_units(units, pieces, runtime, fps)
     cue_units(units, c, float(runtime), chapters, salience, activity)
@@ -406,7 +369,7 @@ def solve(
         # the close always gets a beat: the best allowed unit of the last outro_share (ties: the last one)
         best = max(tail, key=lambda u: (u.value, u.f0))
         best.pinned = True
-    if c["mode"] == "auto" and any(u.pinned for u in units) and _dp(units, fps, c, 0.0)[0] < -1e17:
+    if c["mode"] == "auto" and any(u.pinned for u in units) and _search(units, fps, c, total) is None:
         for u in units:  # pins no plan can hold (a pinned run longer than max_s, or too close together): dropped
             u.pinned = False
         res.notes.append("the pinned beats cannot all be held within layout.min_s / max_s / min_screen_s: pins ignored")
@@ -415,67 +378,106 @@ def solve(
     elif c["mode"] == "face":
         segs = _runs(units, lambda u: u.forbidden is None)
     else:
-        segs = _search(units, fps, c, total, res)
+        segs = _search(units, fps, c, total) or [(0, len(units), "screen")]
     _emit(res, units, segs, fps, c, total, vetoes)
+    if c["mode"] == "auto" and c["share"] > 0 and not res.appearances:
+        res.warnings.append({"what": _why_none(units, c), "ids": []})
     return res
 
 
-def _search(units: list[Unit], fps: float, c: dict, total: int, res: Result) -> list[tuple[int, int, str]]:
-    """Bisect the face price so the share lands nearest ``share`` (ties: the smaller share, i.e. the higher price)."""
-    target = c["share"]
-    seen: dict[float, tuple[float, list]] = {}
+def _why_none(units: list[Unit], c: dict) -> str:
+    """Why no beat was placed: the units each rule ruled out, and those the cues count against."""
+    from collections import Counter  # noqa: PLC0415
 
-    def at(lam: float) -> tuple[float, list]:
-        lam = round(lam, 9)
-        if lam not in seen:
-            _, segs = _dp(units, fps, c, lam)
-            seen[lam] = (_share(units, segs, total), segs)
-        return seen[lam]
-
-    lo, hi = LAM_LO, LAM_HI
-    for _ in range(BISECT):
-        mid = (lo + hi) / 2
-        if at(mid)[0] > target:
-            lo = mid
-        else:
-            hi = mid
-    best = min(seen.items(), key=lambda kv: (abs(kv[1][0] - target), kv[1][0], -kv[0]))
-    res.lam = best[0]
-    return _trim(units, list(best[1][1]), fps, c, total)
+    rules = Counter((u.forbidden or "").split(" (")[0] for u in units if u.forbidden)
+    free = [u for u in units if u.forbidden is None]
+    why = [f"{r}: {k}" for r, k in sorted(rules.items(), key=lambda x: (-x[1], x[0]))]
+    if free:
+        why.append(f"allowed: {len(free)} ({sum(u.value < 0 for u in free)} with cues against the face)")
+    return f"no face beat (target {c['share']:.0%}) over {len(units)} sentence(s); " + "; ".join(why)
 
 
-def _trim(units: list[Unit], segs: list[tuple[int, int, str]], fps: float, c: dict, total: int) -> list:
-    """Over the share band (the price can jump past it when many sentences are alike): drop the weakest beats, one
-    at a time, while the share stays above the target and the screen stretch a drop makes stays within
-    ``max_screen_s``. Weakest: the lowest value per second, then the later beat. Pinned beats stay."""
-    target, band = c["share"], c["share_band"]
-
-    def secs(i: int, j: int) -> float:
-        return ((total if j == len(units) else units[j - 1].f1) - (0 if i == 0 else units[i].f0)) / fps
-
-    while _share(units, segs, total) > target + band + 1e-9:
-        cands = []
-        for k, (i, j, lay) in enumerate(segs):
-            if lay != "face" or any(u.pinned for u in units[i:j]):
+def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[int, int, str]] | None:
+    """The best plan whose face share lies in ``share +/- share_band`` (by objective, less ``PULL`` per second off
+    the target), else the plan whose share is nearest the target: a dynamic programme over (unit boundary, face time
+    so far), so no legal in-band plan is missed. Face time is counted in buckets of ``g`` frames (one frame when the
+    video has at most ``BUCKETS`` frames). None when no plan holds the pins."""
+    n = len(units)
+    g = max(1, math.ceil(total / BUCKETS))
+    K = total // g + 2
+    fr = np.array([units[0].f0] + [u.f1 for u in units], np.int64)
+    fr[0], fr[-1] = 0, total
+    B = fr / fps
+    val = np.array([u.value for u in units], float)
+    gain = np.concatenate([[0.0], np.cumsum(val * np.diff(B))])
+    bad = np.concatenate([[0], np.cumsum([u.forbidden is not None for u in units])])
+    pin = np.concatenate([[0], np.cumsum([u.pinned for u in units])])
+    mn, mx = c["min_s"], c["max_s"]
+    gap, over, tgap = c["min_screen_s"], c["max_screen_s"], max(1.0, c["target_gap_s"])
+    NEG = -1e18
+    forb = np.array([u.forbidden is not None for u in units])
+    runs0 = np.flatnonzero(forb & ~np.concatenate([[False], forb[:-1]]))  # first unit of each forbidden run
+    start = np.full(K, NEG)
+    start[0] = 0.0
+    F = np.full((n + 1, K), NEG)  # best ending at boundary j with a face segment, by face buckets so far
+    S = np.full((n + 1, K), NEG)  # ... with a screen segment
+    Fi = np.zeros((n + 1, K), np.int32)
+    Si = np.zeros((n + 1, K), np.int32)
+    for j in range(1, n + 1):
+        # face [i, j): after a screen segment ending at i (or the start); its frames move the bucket on
+        best, arg = np.full(K, NEG), np.zeros(K, np.int32)
+        for i in range(j - 1, -1, -1):
+            dur = B[j] - B[i]
+            if dur > mx + 1e-9:
+                break
+            if dur < mn - 1e-9 or bad[j] - bad[i]:
                 continue
-            a = segs[k - 1] if k > 0 else None
-            b = segs[k + 1] if k + 1 < len(segs) else None
-            merged = secs(a[0] if a else i, b[1] if b else j)
-            if merged > c["max_screen_s"] + 1e-9:
+            prev = start if i == 0 else S[i]
+            sh = int(round((fr[j] - fr[i]) / g))
+            if sh >= K:
                 continue
-            left = _share(units, segs, total) - secs(i, j) * fps / total
-            if left < target - 1e-9:
-                continue
-            v = sum(u.value * (u.f1 - u.f0) for u in units[i:j]) / max(1, units[j - 1].f1 - units[i].f0)
-            cands.append((round(v, 9), -i, k))
-        if not cands:
-            break
-        _, _, k = min(cands)
-        i, j, _ = segs[k]
-        a = segs[k - 1] if k > 0 else None
-        b = segs[k + 1] if k + 1 < len(segs) else None
-        lo, hi = (a[0] if a else i), (b[1] if b else j)
-        segs = segs[: k - (1 if a else 0)] + [(lo, hi, "screen")] + segs[k + (2 if b else 1) :]
+            cand = np.full(K, NEG)
+            cand[sh:] = prev[: K - sh] + (gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH
+            better = cand >= best  # ties: the earlier start (i runs backwards)
+            best, arg = np.where(better, cand, best), np.where(better, i, arg)
+        best[best < NEG / 2] = NEG
+        F[j], Fi[j] = best, arg
+        # screen [i, j): after a face segment ending at i (or the start); short only at either end
+        # starts within REACH x max_screen_s, the start of the video and the start of each forbidden run (a
+        # longer stretch is only ever forced by sentences that may not show the face, and starts at their run)
+        lo = int(np.searchsorted(B, B[j] - REACH * over, side="left"))
+        i = np.unique(np.concatenate([[0], runs0[runs0 < lo], np.arange(lo, j)])).astype(np.int64)
+        dur = B[j] - B[i]
+        ok = (pin[j] - pin[i] == 0) & ((dur >= gap - 1e-9) | (i == 0) | (j == n))
+        inner = (i > 0) & (j < n)
+        cost = MU * np.maximum(0.0, dur - over) + np.where(inner, SPREAD * (dur / tgap) ** 2, 0.0) + SWITCH
+        prev = np.where((i == 0)[:, None], start[None, :], F[i])  # row: what precedes a screen segment starting at i
+        cand = np.where(ok[:, None], prev - cost[:, None], NEG)
+        k = np.argmax(cand, axis=0)  # ties: the earliest start
+        S[j], Si[j] = cand[k, np.arange(K)], i[k]
+        S[j][S[j] < NEG / 2] = NEG
+    # pick the face total: in the band by objective less the pull to the target, else the nearest share
+    end = np.maximum(F[n], S[n])
+    face_s = np.arange(K) * g / fps
+    shares = np.arange(K) * g / total
+    target_s = c["share"] * total / fps
+    live = end > NEG / 2
+    if not live.any():
+        return None
+    inband = live & (np.abs(shares - c["share"]) <= c["share_band"] + 1e-9)
+    # a stretch over max_screen_s (MU a second, inside ``end``) outranks the band (MISS), which outranks the pull
+    score = np.where(live, end - PULL * np.abs(face_s - target_s) - np.where(inband, 0.0, MISS), -np.inf)
+    kk = int(np.argmax(score))  # ties: the smaller face total
+    cur = "F" if F[n][kk] > S[n][kk] else "S"
+    segs: list[tuple[int, int, str]] = []
+    j, k = n, kk
+    while j > 0:
+        i = int(Fi[j][k] if cur == "F" else Si[j][k])
+        segs.append((i, j, "face" if cur == "F" else "screen"))
+        if cur == "F":
+            k -= int(round((fr[j] - fr[i]) / g))
+        j, cur = i, ("S" if cur == "F" else "F")
+    segs.reverse()
     return segs
 
 

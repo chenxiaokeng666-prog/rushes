@@ -50,17 +50,17 @@ All of it is `rushes.layout.solve`: pure, deterministic, no model.
 
    The phrase lists are whole words, case-insensitive, and are profile keys: a profile for another language brings
    its own.
-3. **Not allowed** the face: a unit under a B-roll span, in a piece the camera rush does not cover or where its face
-   track sees no face, one that starts before `first_beat_s`, and one longer than `max_s`.
-4. **Solve.** A dynamic programme over the boundaries picks alternating face and screen segments. A face segment lasts
-   `min_s` to `max_s`; a screen segment between two beats lasts at least `min_screen_s`. It maximises the face
-   units' `(value - price) x seconds`, minus a large cost per second of screen over `max_screen_s`, minus
-   `(gap / target_gap_s)^2` for each gap between two beats (beats spread out) and `2 x (beat / max_s)^2` for each
-   beat (beats stay short). The price of a face second is bisected so the share lands nearest `layout.share`; when
-   many sentences are alike the share can jump past it, and the weakest beats (lowest value per second, then the
-   later one) are dropped while the share stays above the target and no gap exceeds `max_screen_s`. With
+3. **Not allowed** the face: a unit under a B-roll span, in a piece the camera rush does not cover, or where the
+   camera's face track sees no face (sample by sample, so a presenter who leaves partway through a piece is caught), one that starts before `first_beat_s`, and one longer than `max_s`.
+4. **Solve.** A dynamic programme over the boundaries, and over the face time used so far, picks alternating face
+   and screen segments. A face segment lasts `min_s` to `max_s`; a screen segment between two beats lasts at least
+   `min_screen_s`. It maximises the face units' `value x seconds`, minus a large cost per second of screen over
+   `max_screen_s`, minus `(gap / target_gap_s)^2` for each gap between two beats (beats spread out) and
+   `2 x (beat / max_s)^2` for each beat (beats stay short). Every reachable face total is kept, so the pick is exact:
+   the best plan inside `share +/- share_band`, with a small pull towards `share` itself; outside the band only when
+   no whole-sentence plan fits it (or keeping in it would leave a screen stretch over `max_screen_s`). With
    `close_beat`, the best allowed unit of the last `outro_share` is pinned first, so the close always has a beat.
-   Ties: the higher value, then fewer switches, then the earlier start.
+   Ties: the smaller face total, then fewer switches, then the earlier start.
 5. **Reasons.** Each beat's reason is its strongest cue ("face for the hook", "face for an opinion: 'I think ...'",
    "face to close the section before 'Setup'", "face for the close"), else the screen stretch it breaks ("face after
    64 s of screen"), else "face to keep the presenter in view (layout.share)".
@@ -100,7 +100,9 @@ Transitions:
 - **bokeh** and **matte** work on `main` only; a blurred background on the full-frame face would need a matte of the
   camera rush (not done yet).
 - **qa** lists `layout.json` `warnings` as notices: the share outside its band, a screen stretch over `max_screen_s`
-  that no allowed sentence could break, no beat in the close. Each names the beat ids to move or drop.
+  that no allowed sentence could break, no beat in the close, and no beat at all while `share` is above 0 (the
+  sentences each rule ruled out, e.g. "under a B-roll span: 12", or "no kept sentence" when there is no transcript).
+  Each names the beat ids to move or drop.
 
 ## Review
 

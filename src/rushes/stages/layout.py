@@ -121,7 +121,7 @@ def _empty(ctx: Ctx, reason: str, mode: str | None = None) -> None:
 
 def blocked_intervals(ctx: Ctx, ing: dict, fps: float, track: dict | None) -> list[tuple[float, float, str]]:
     """Output intervals where the face may not show: B-roll spans, pieces the camera rush does not cover, pieces
-    with no face in the camera's face track."""
+    with no face in the camera's face track and, inside the others, every run of face track samples with no face."""
     out = [(float(b["out0"]), float(b["out1"]), f"under a B-roll span ({b['id']})") for b in load_spans(ctx)]
     placed = load_pieces(ctx, "cam")
     if not placed:
@@ -136,7 +136,28 @@ def blocked_intervals(ctx: Ctx, ing: dict, fps: float, track: dict | None) -> li
             why = "no face in the camera"
         if why:
             out.append((p.out0, p.out1, why))
+        elif track and track.get("face_engine"):  # the presenter may leave the camera partway through a piece
+            out += [
+                (p.out0 + a - p.src0, p.out0 + b - p.src0, "no face in the camera") for a, b in no_face(track, p.src0, p.src1)
+            ]
     return out
+
+
+def no_face(track: dict, t0: float, t1: float) -> list[tuple[float, float]]:
+    """Take-time runs inside ``[t0, t1)`` whose face track samples have no face; each sample stands for the time
+    half way to its neighbours (the first and last reach the ends of the span)."""
+    faces = sorted((s for s in track.get("faces") or [] if t0 <= s["t"] < t1), key=lambda s: s["t"])
+    runs: list[tuple[float, float]] = []
+    for k, smp in enumerate(faces):
+        if smp["box"] is not None:
+            continue
+        a = t0 if k == 0 else (faces[k - 1]["t"] + smp["t"]) / 2
+        b = t1 if k == len(faces) - 1 else (smp["t"] + faces[k + 1]["t"]) / 2
+        if runs and abs(runs[-1][1] - a) < 1e-9:
+            runs[-1] = (runs[-1][0], b)
+        else:
+            runs.append((a, b))
+    return runs
 
 
 def render_face(sources: list[dict], crop: tuple, size: tuple[int, int], fps: float, colour, dst: Path) -> None:  # noqa: ANN001
@@ -295,7 +316,6 @@ def layout(ctx: Ctx) -> None:
         "runtime": runtime,
         "target_share": cfg["share"],
         "share": res.share,
-        "lam": res.lam,
         "cfg": {k: cfg[k] for k in KEYS},
         "transition": "morph" if morph else "crossfade",
         "transition_s": xfade,

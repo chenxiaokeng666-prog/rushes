@@ -25,7 +25,7 @@ def _ff(*args) -> None:  # noqa: ANN002
     subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True, capture_output=True)
 
 
-def _ctx(ctx_factory, tmp_path, *, cam=True, sents=None, **values):  # noqa: ANN001
+def _ctx(ctx_factory, tmp_path, *, cam=True, sents=None, present=lambda t: True, **values):  # noqa: ANN001
     from rushes.artifacts import write_artifact
     from rushes.stages.cut import timeline
 
@@ -36,7 +36,7 @@ def _ctx(ctx_factory, tmp_path, *, cam=True, sents=None, **values):  # noqa: ANN
     _ff("-f", "lavfi", "-i", "smptebars=s=320x180:r=30", "-t", SECS, "-pix_fmt", "yuv420p", camf)
     vals = {f"layout.{k}": v for k, v in LAY.DEFAULTS.items()}
     vals |= {"layout.enabled": True, "layout.transition": "crossfade", "layout.transition_s": 0.25}
-    vals |= {"layout.first_beat_s": 0.0, "layout.share": 0.3, "layout.max_s": 12.0}
+    vals |= {"layout.first_beat_s": 0.0, "layout.share": 0.25, "layout.max_s": 12.0}
     vals |= {"render.width": 640, "render.height": 360, "picture.fit": "pad", "stages.skip": [], "camoverlay.enabled": False}
     ctx = ctx_factory(**{**vals, **values})
     ctx.stage = "layout"
@@ -54,7 +54,10 @@ def _ctx(ctx_factory, tmp_path, *, cam=True, sents=None, **values):  # noqa: ANN
     edl |= {"reject": [], "warnings": []}
     write_artifact(ctx.w("edl.json"), "edl", edl)
     n = SECS * 5
-    faces = [{"t": i / 5, "box": FACE, "score": 0.9, "yaw": None, "pitch": None, "frontal": True, "n": 1} for i in range(n)]
+    faces = [
+        {"t": i / 5, "box": FACE if present(i / 5) else None, "score": 0.9, "yaw": None, "pitch": None, "frontal": True, "n": 1}
+        for i in range(n)
+    ]
     rec = {"rush": "x", "offset": 0.0, "samples": n, "size": [320, 180], "face_engine": "face/fake", "face_reason": None}
     rec |= {"faces": faces, "scenes": [], "activity": []}
     rec["face_stats"] = {"samples": n, "found": 1.0, "present": 1.0, "median_box": FACE, "jitter": 0.0}
@@ -213,14 +216,18 @@ def test_review_pack_lists_beats_and_feedback_moves_them(ctx_factory, tmp_path):
     assert [e["id"] for e in beats] == [a["id"] for a in doc["appearances"]]
     assert all(e["reason"] and e["kind"] == "face" for e in beats)
     first = beats[1]
+    import json
+
     fb = {"schema": "rushes.feedback/1", "decisions": [{"id": first["id"], "action": "reject"}]}
-    res = FB.apply(p, fb, {})
+    (ctx.take / "feedback.json").write_text(json.dumps(fb))
+    res = FB.apply(p, FB.load(ctx.take), {})  # through the validated loader, as `rushes feedback apply` reads it
     assert res["edits"]["layout"] == [{"t": round(first["src"], 3), "hide": True}]
     fb = {
         "schema": "rushes.feedback/1",
         "decisions": [{"id": first["id"], "action": "change", "move": {"out0": 30.0, "out1": 34.0}}],
     }
-    res = FB.apply(p, fb, {})
+    (ctx.take / "feedback.json").write_text(json.dumps(fb))
+    res = FB.apply(p, FB.load(ctx.take), {})
     pins = [x for x in res["edits"]["layout"] if "t0" in x]
     assert pins and pins[0]["layout"] == "face" and 29.9 < pins[0]["t0"] < 30.1
     # the stage follows the edits: the vetoed beat is gone, the others keep their ids
@@ -235,3 +242,13 @@ def test_review_pack_lists_beats_and_feedback_moves_them(ctx_factory, tmp_path):
     doc2 = _run_layout(ctx)
     assert [a["id"] for a in doc2["appearances"]] == [a["id"] for a in doc["appearances"] if a["id"] != first["id"]]
     assert read_artifact(ctx.w("edits_layout.json"), "edits_layout")["layout"]
+
+
+@ffmpeg_only
+def test_no_beat_where_the_presenter_left_the_camera(ctx_factory, tmp_path):
+    """One long piece; the presenter leaves the camera after 12 s: no beat there, not even the close."""
+    ctx, _ = _ctx(ctx_factory, tmp_path, present=lambda t: t < 12.0, **{"layout.share": 0.2})
+    doc = _run_layout(ctx)
+    assert doc["appearances"]
+    assert all(a["out1"] <= 12.0 + 1.0 for a in doc["appearances"]), [(a["out0"], a["out1"]) for a in doc["appearances"]]
+    assert any(d.get("dropped") == "no face in the camera" for d in doc["dropped"])
