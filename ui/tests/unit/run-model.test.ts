@@ -148,3 +148,24 @@ describe('withStatus', () => {
     expect(withStatus(r, null)).toBe(r);
   });
 });
+
+describe('in-piece progress (D2-progress)', () => {
+  it('keeps the piece count and message through piece-null events and never runs backwards', async () => {
+    const { reduceAll } = await import('../../src/lib/runModel');
+    const base = { schema: 'rushes.event/1', run: 'x', stage: 'matte' };
+    const r = reduceAll([
+      { ...base, type: 'run_start', seq: 0, t: 1, take: 't', profile: 'p', stages: ['matte'], stage: undefined },
+      { ...base, type: 'start', seq: 1, t: 1, layer: 'picture', index: 0, of: 1 },
+      { ...base, type: 'progress', seq: 2, t: 2, fraction: 0.25, piece: 0, pieces: 4, frames: 200, message: 'piece 1' },
+      { ...base, type: 'progress', seq: 3, t: 3, fraction: 0.3, piece: null, pieces: null, frames: 240, fps: 30, eta_s: 9, message: null },
+      { ...base, type: 'progress', seq: 4, t: 4, fraction: 0.28, piece: null, pieces: null, frames: 230, fps: 29, eta_s: 9, message: null },
+    ] as never);
+    const st = r.stages.matte;
+    expect(st.pieces).toBe(4);
+    expect(st.piece).toBe(0);
+    expect(st.message).toBe('piece 1');
+    expect(st.fraction).toBe(0.3);
+    expect(st.frames).toBe(240);
+    expect(st.fps).toBe(29);
+  });
+});

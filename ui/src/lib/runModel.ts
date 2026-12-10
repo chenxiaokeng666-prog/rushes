@@ -126,15 +126,17 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       next.log = log(s, ev, `start (${ev.index + 1} of ${ev.of})`);
       break;
     case 'progress':
-      if (ev.piece !== undefined) st.piece = ev.piece;
-      if (ev.pieces !== undefined) st.pieces = ev.pieces;
-      if (ev.fraction !== undefined) st.fraction = ev.fraction;
-      else if (ev.piece !== undefined && ev.pieces) st.fraction = (ev.piece + 1) / ev.pieces;
-      if (ev.frames !== undefined) st.frames = ev.frames;
-      if (ev.fps !== undefined) st.fps = ev.fps;
-      if (ev.eta_s !== undefined) st.eta_s = ev.eta_s;
-      if (ev.message !== undefined) st.message = ev.message;
-      if (ev.piece !== undefined && ev.pieces) next.log = log(s, ev, `piece ${ev.piece + 1}/${ev.pieces}`);
+      // In-piece progress (D2-progress) has piece/pieces/message null: keep the last piece count and message;
+      // a non-null piece means that piece just finished. Fraction and frames only grow within a stage.
+      if (ev.piece != null) st.piece = ev.piece;
+      if (ev.pieces != null) st.pieces = ev.pieces;
+      if (ev.fraction != null) st.fraction = Math.max(st.fraction ?? 0, ev.fraction);
+      else if (ev.piece != null && ev.pieces) st.fraction = Math.max(st.fraction ?? 0, (ev.piece + 1) / ev.pieces);
+      if (ev.frames != null) st.frames = Math.max(st.frames ?? 0, ev.frames);
+      if (ev.fps != null) st.fps = ev.fps;
+      if (ev.eta_s != null) st.eta_s = ev.eta_s;
+      if (ev.message != null) st.message = ev.message;
+      if (ev.piece != null && ev.pieces) next.log = log(s, ev, `piece ${ev.piece + 1}/${ev.pieces}`);
       break;
     case 'device':
       st.backend = ev.backend;
