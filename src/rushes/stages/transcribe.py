@@ -215,13 +215,13 @@ def _quiet_hub() -> Iterator[None]:
     set on entry miss some; instead every record of a ``huggingface_hub*`` logger that names the token is dropped
     where ``logging.Logger.handle`` starts, before any filter or handler sees it, for as long as a context is open."""
     global _hub_depth
-    # Stages overlap (ADR 0020): warnings.catch_warnings swaps the process-wide filter list and, entered and left in
-    # another order by two threads, leaks one context's list. One filter is added by the first context open and
-    # removed by the last, under the same lock as the logging patch.
+    # The warnings side is one permanent filter, added when missing and never removed: stages overlap (ADR 0020), and
+    # a scoped change of the process-wide filter list either leaks (catch_warnings, left out of order) or removes an
+    # identical filter an embedding app installed. Only the targeted logging patch is scoped, under its lock.
     with _hub_lock:
+        _ensure_hub_filter()
         if _hub_depth == 0:
             logging.Logger.handle = _quiet_handle  # type: ignore[method-assign]
-            warnings.filterwarnings("ignore", message=_HUB_WARNING)
         _hub_depth += 1
     try:
         yield
@@ -230,18 +230,21 @@ def _quiet_hub() -> Iterator[None]:
             _hub_depth -= 1
             if _hub_depth == 0:
                 logging.Logger.handle = _ORIG_HANDLE  # type: ignore[method-assign]
-                _drop_hub_filter()
 
 
+# huggingface_hub's token nag as a Python warning: never shown, process-wide, set once. It names only a token Rushes
+# never reads or asks for; every other warning is untouched.
 _HUB_WARNING = r"(?is).*(HF_TOKEN|unauthenticated requests)"
 
 
-def _drop_hub_filter() -> None:
-    for f in list(warnings.filters):
-        if f[0] == "ignore" and f[1] is not None and getattr(f[1], "pattern", None) == _HUB_WARNING:
-            warnings.filters.remove(f)
-            break
-    getattr(warnings, "_filters_mutated", lambda: None)()  # drop the cached "already warned" decisions
+def _ensure_hub_filter() -> None:
+    """Add the permanent filter unless an identical one is there (an import inside someone's catch_warnings, such as a
+    test runner's collection, loses one set at import time)."""
+    if not any(f[0] == "ignore" and getattr(f[1], "pattern", None) == _HUB_WARNING for f in warnings.filters):
+        warnings.filterwarnings("ignore", message=_HUB_WARNING)
+
+
+_ensure_hub_filter()
 
 
 def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:

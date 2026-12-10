@@ -167,6 +167,8 @@ def test_quiet_hub_is_safe_when_stages_overlap():
 
     from rushes.stages.transcribe import _quiet_hub
 
+    with _quiet_hub():  # the permanent filter is in place from the first load on
+        pass
     before = list(warnings.filters)
     a_in, b_in, a_out = threading.Event(), threading.Event(), threading.Event()
 
@@ -188,3 +190,17 @@ def test_quiet_hub_is_safe_when_stages_overlap():
     for t in ts:
         t.join(10)
     assert list(warnings.filters) == before
+
+
+def test_quiet_hub_never_removes_a_filter_the_embedding_app_installed():
+    """Review: an app that installed the same HF_TOKEN filter keeps it after a model load."""
+    import warnings
+
+    from rushes.stages import transcribe
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"(?is).*(HF_TOKEN|unauthenticated requests)")
+        before = list(warnings.filters)
+        with transcribe._quiet_hub():
+            assert list(warnings.filters) == before  # nothing scoped: one permanent filter, set at import
+        assert list(warnings.filters) == before
