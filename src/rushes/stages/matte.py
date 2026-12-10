@@ -277,6 +277,14 @@ def _scope_ranges(ctx: Ctx, role: str, placed: list, fps: float, rush: dict | No
                 covered = any(ab and ab[0] <= p.f0 and p.f1 <= ab[1] for ab in hidden)
                 if not covered:
                     ranges.append({"piece": k, "f0": p.f0, "f1": p.f1, "consumer": "bokeh"})
+        else:  # a camera rush: bokeh owns only layout's full-frame camera bodies, never the cut-out overlay
+            from .bokeh import output_ranges  # noqa: PLC0415
+
+            for a, z in output_ranges(ctx):
+                for k, (p, _, _) in enumerate(placed):
+                    lo, hi = max(a, p.f0), min(z, p.f1)
+                    if lo < hi:
+                        ranges.append({"piece": k, "f0": p.f0, "f1": p.f1, "consumer": "bokeh"})
     cutout = (
         "camoverlay" not in skip and ctx.p("camoverlay.enabled", False) and str(ctx.p("camoverlay.style", "rounded")) == "cutout"
     )

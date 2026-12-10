@@ -838,7 +838,7 @@ def bokeh(ctx: Ctx) -> None:
                     reason = f"under a B-roll span ({hid}): the A-roll is not on screen"
             alpha = None
             if reason is None:
-                alpha, alpha_f0, matte_why = matte_asset(ctx, matte_doc, "main", k, p.f0, p.f1, p.f0, p.frames)
+                alpha, alpha_f0, matte_why = matte_asset(ctx, matte_doc, role, k, p.f0, p.f1, p.f0, p.frames)
                 if matte_why:
                     records = (matte_doc or {}).get("pieces") or {}
                     live = [

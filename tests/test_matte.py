@@ -1505,3 +1505,19 @@ def test_worker_half_memory_at_the_largest_accepted_geometry(tmp_path, monkeypat
         tracemalloc.stop()
     assert res.frames == 10
     assert peak <= mt.matte_budget() + mt._low_bytes(S, lo[0] * lo[1]).frame, peak / 2**20
+
+
+def test_scope_counts_camera_bokeh_full_frame_bodies(monkeypatch):
+    from types import SimpleNamespace
+
+    from rushes.stages import bokeh as B
+    from rushes.stages import matte as M
+
+    values = {"stages.skip": [], "bokeh.enabled": True, "camoverlay.enabled": False}
+    ctx = SimpleNamespace(p=lambda k, d=None: values.get(k, d))
+    placed = [(SimpleNamespace(f0=0, f1=30), None, 0.0), (SimpleNamespace(f0=30, f1=60), None, 0.0)]
+    monkeypatch.setattr(B, "output_ranges", lambda ctx: [(35, 50)])
+
+    ranges = M._scope_ranges(ctx, "cam", placed, 30.0, None)
+
+    assert [(r["piece"], r["f0"], r["f1"], r["consumers"]) for r in ranges] == [(1, 30, 60, ["bokeh"])]
