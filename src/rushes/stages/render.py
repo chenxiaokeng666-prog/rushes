@@ -21,6 +21,7 @@ from ..hardware import EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt
 from ..media import Colour, audio_streams, count_frames, fps_rational, output_colour, probe, video_stream
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_writer, stage
 from ..render import fastpath
+from ..render.camera import Seg
 from ..render.compose import (
     Source,
     WindowSources,
@@ -30,6 +31,7 @@ from ..render.compose import (
     encode_delivery,
     join_audio,
 )
+from ..render.moves_io import load_segments, moves_input
 from ..render.windows import limit_runs, split_windows
 from ..timeline import from_dicts, output_fps
 from ..util import log
@@ -43,10 +45,16 @@ def load_overlays(ctx: Ctx) -> list[dict]:
     return overlays_mod.load(ctx)
 
 
+def load_moves(ctx: Ctx) -> list[Seg]:
+    """The camera moves of work/moves.json as renderer segments (``stages.moves.load_segments``)."""
+    return load_segments(ctx)
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "redact.json"]
     if mezzanine_writer(ctx):  # keyed on the writer's manifest, never on what happens to sit in work/mezz
         fixed.append(mezzanine.MANIFEST)
+    fixed += [p.name for p in moves_input(ctx)]  # only when a move is placed: off leaves the render key as it was
     clips = []
     try:
         clips = [Path(o["clip"]) for o in load_overlays(ctx) if o.get("clip")]
@@ -149,6 +157,7 @@ def window_path(
         pip=plan.get("pip") if cam else None,
         fontsdir=ctx.p("brand_values.font_dir") or None,
         colour=colour,
+        moves=load_moves(ctx),
     )
     rd = ctx.w(RENDER_DIR)
     for old in [*rd.glob("window_*"), *rd.glob("intro*"), *rd.glob("outro*"), *rd.glob("joined*"), *rd.glob("audio*")]:
@@ -239,6 +248,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         cam,
         float(ing.get("offsets", {}).get("main", 0.0)),
         colour,
+        load_moves(ctx),
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)
     used = fastpath.encode(ctx, graph, inputs, ctx.w("mix.wav"), fps, frames, ctx.o("master.mp4"), colour)

@@ -368,7 +368,7 @@ def test_propose_only_validated_proposals():
 def feedback_for(draw, p):
     """Random feedback over a pack: some decisions, each with an action its section takes and valid change fields,
     sometimes pinned to the current rev and key."""
-    entries = [e for sec in fb.KINDS for e in p[sec]]
+    entries = [e for sec in fb.KINDS for e in p.get(sec) or []]  # moves: only when placed
     chosen = draw(st.lists(st.sampled_from(entries), unique_by=lambda e: e["id"], max_size=8)) if entries else []
     out = []
     for e in chosen:
