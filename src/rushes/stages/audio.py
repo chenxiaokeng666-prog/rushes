@@ -4,7 +4,7 @@
 (numpy/scipy; DESIGN 10.5), gated on loudness, true peak, voice crest, master-limiter share, pause floor and clipping.
 
 ``audio.chain = "simple"`` (the v0.1 chain, unchanged): high-pass -> denoise (DeepFilterNet when installed, else ffmpeg afftdn; only when the room tone needs it) ->
-optional de-esser -> gentle 2:1 leveller -> optional ducked music bed -> two-pass loudness normalisation with a true-peak
+optional de-esser -> gentle 2:1 compressor -> optional ducked music bed -> two-pass loudness normalisation with a true-peak
 ceiling (ffmpeg-normalize when installed, else ffmpeg loudnorm) -> measured and gated.
 """
 

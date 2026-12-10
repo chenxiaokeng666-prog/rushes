@@ -1,4 +1,5 @@
 [
+ "audio.air_db",
  "audio.chain",
  "audio.compress",
  "audio.crossfade_ms",
@@ -14,6 +15,7 @@
  "audio.expander",
  "audio.highpass",
  "audio.joins",
+ "audio.level_lra",
  "audio.music_duck_db",
  "audio.target_lufs",
  "audio.tone_match",

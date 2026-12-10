@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from ..artifacts import artifact_names, read_artifact, write_artifact
-from ..audiolab import dynamics_gates, lag_samples, measure, tone_ratios
+from ..audiolab import dynamics_gates, lag_samples, measure, speech_dynamics, tone_ratios
 from ..gatehelp import failure, track_hint
 from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
@@ -177,6 +177,21 @@ def audio_offset_check(r: QARun, wav: Path) -> None:
 DULL_BELOW = -2.5  # dB: a voice this much darker above 5 kHz than its source gets a notice (never a failure)
 
 
+def voice_dynamics_info(r: QARun) -> None:
+    """Report speech-only voice LRA and the spread of p90 speech level across 30 s windows; never add a gate."""
+    import soundfile as sf  # noqa: PLC0415
+
+    voice = r.ctx.w("voice_bus.wav")
+    if not voice.exists():
+        r.info["voice_dynamics"] = "not measured (no voice bus)"
+        return
+    x, sr = sf.read(str(voice), dtype="float32", always_2d=True)
+    words = [(float(w[0]), float(w[1])) for w in r.words_out]
+    r.info["voice_dynamics"] = speech_dynamics(x, sr, words or None) | {
+        "note": "informational; VAD-gated speech only, pauses excluded"
+    }
+
+
 def harshness_check(r: QARun, wav: Path) -> None:
     """The tone gates: the finished voice (work/voice_bus.wav, the voice chain's output before any music bed or SFX)
     against its source (work/voice_edit.wav), on speech frames (``audiolab.tone_ratios``):
@@ -237,6 +252,7 @@ def sound_gates(r: QARun) -> None:
     m = measure(wav, [(w[0], w[1]) for w in ow] or None)
     audio_offset_check(r, wav)
     harshness_check(r, wav)
+    voice_dynamics_info(r)
     wav.unlink()
     target = float(ctx.p("audio.target_lufs"))
     r.info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {

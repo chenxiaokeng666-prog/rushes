@@ -25,14 +25,16 @@ Two chains, picked by `audio.chain`:
    - `audio.warmth_parallel` (0-1, default 0, opt-in): parallel compression, a fast 4:1 copy mixed under the voice.
 
    The high-pass (`audio.highpass`, 70 Hz) still removes rumble under the bell. qa's `lowmid` and `boom` gates (below) keep warmth from turning boxy or boomy, and tone match and `harshness` catch any brightness the saturation adds.
-7. De-esser (`audio.deesser`, on by default): a split band, **adaptive, not a fixed 5-9 kHz**. The band is centred on the spectral centroid (3-12 kHz, clamped to 4.5-8 kHz) of the take's own most sibilant frames, ±0.43 octave, so it spans from 4.5 kHz up to about 10.8 kHz (at most 0.45 x the sample rate). Its lower edge never goes under 4.5 kHz, so a voice with few sibilants keeps its presence band. Only that band is turned down; the rest of the spectrum passes untouched. It acts where the band exceeds loud speech minus 6 dB, or comes within 3 dB of the broadband level at that moment (the band dominating the voice: an "s", however quiet the take). Ratio 3:1, at most -8 dB. On the NASA interview excerpt it takes at most about 2 dB, and the voice ends about 1 dB darker above 5 kHz than the raw source (denoise removes part of that as hiss).
-8. Leveler (`audio.compress`): a slow RMS 2:1 at the working level (20 ms attack, 300 ms release, soft knee).
-9. Tone match (`audio.tone_match`, on by default): leveling and peak catching lift consonants against vowels, which can make the voice brighter than its source. When the processed voice's energy above 5 kHz, relative to the whole band, is more than 0.5 dB over the source's, a high shelf at 4 kHz takes the excess back (at most 4 dB). It never boosts. The chain has no presence or treble boost anywhere unless `audio.eq` adds one.
-10. Peak catcher: a look-ahead limiter set so that peaks end 16 dB over the loudness that is left, or less where the true-peak ceiling needs it (at -14 LUFS and -1.5 dBTP, about 14.9 dB). Its gain reduction is reported (`gr_max_db`, `gr_p99_db`); on the NASA interview excerpt it takes at most 2.4 dB.
-11. Linear gain to `audio.target_lufs` (no dynamic loudness normalisation, so nothing pumps).
-12. Music bed (`audio.music`, kept stereo; a mono file goes on both channels): looped to length, sitting `music_duck_db - duck_db` under the voice. It ducks another `duck_db` while the voice speaks, using the words as the speech mask. Pauses between words shorter than `duck_hold` (1.2 s, measured between the words, not the padded speech mask) are held ducked, so the bed does not swell in every breath; it rises only in real gaps. Then the `duck_attack` and `duck_release` ballistics.
-13. SFX bus: each event is measured on its own (max momentary loudness) and placed a set distance under the voice's 95th-percentile momentary loudness.
-14. Master: a stereo bus, with the mono voice and SFX centred at -3 dB per channel (the same pan law ffmpeg uses, so loudness is unchanged) and the beds as they are. Then a linear gain solved with the limiter in the loop, so it lands within 0.05 LU of the target, then a linked 4x-oversampled look-ahead true-peak limiter at `audio.true_peak` - 0.1 dB as a safety that should rarely act.
+7. De-esser (`audio.deesser`, on by default): a split band, **adaptive, not a fixed 5-9 kHz**. The band is centred on the spectral centroid (3-12 kHz, clamped to 4.5-8 kHz) of the take's own most sibilant frames, ±0.43 octave, so it spans from 4.5 kHz up to about 10.8 kHz (at most 0.45 x the sample rate). Its lower edge never goes under 4.5 kHz, so a voice with few sibilants keeps its presence band. Only that band is turned down; the rest of the spectrum passes untouched. It acts where the band exceeds loud speech minus 6 dB, or comes within 3 dB of the broadband level at that moment (the band dominating the voice: an "s", however quiet the take). Ratio 3:1, at most -8 dB.
+8. AIR (`audio.air_db`, off by default): after de-essing, an optional 10 kHz high shelf adds 1-2 dB in the top octave. It does not boost the 2-5 kHz presence band. Tone match treats this explicit top-octave lift as intentional while continuing to correct accidental brightness elsewhere.
+9. Speech leveller (`audio.level_lra`): slow gain riding before the compressor. It measures K-weighted three-second windows of VAD-active speech, with pauses removed, and reduces excess variation toward the target LRA. Gain is capped at ±6 dB and moves no faster than 3 dB/s (0.6 s attack, 1.5 s release). Every positive-gain ramp returns to unity inside the word edge, and samples outside speech are copied unchanged, so room tone is never lifted. `0` is off; spoken-format profiles use `4.0` LU because it makes phrase levels even while the existing crest, limiter-share, pause-floor and tone gates still pass.
+10. Compressor (`audio.compress`): RMS 2:1 at the working level (20 ms attack, 300 ms release, soft knee). This catches syllable-scale variation after the slower phrase riding.
+11. Tone match (`audio.tone_match`, on by default): compression and peak catching lift consonants against vowels, which can make the voice brighter than its source. When the processed voice's energy above 5 kHz, relative to the whole band, is more than 0.5 dB over the source (plus any explicit AIR shelf), a high shelf at 4 kHz takes the excess back (at most 4 dB). It never boosts.
+12. Peak catcher: a look-ahead limiter set so that peaks end 16 dB over the loudness that is left, or less where the true-peak ceiling needs it (at -14 LUFS and -1.5 dBTP, about 14.9 dB). Its gain reduction is reported (`gr_max_db`, `gr_p99_db`).
+13. Linear gain to `audio.target_lufs` (no dynamic loudness normalisation, so nothing pumps).
+14. Music bed (`audio.music`, kept stereo; a mono file goes on both channels): looped to length, sitting `music_duck_db - duck_db` under the voice. It ducks another `duck_db` while the voice speaks, using the words as the speech mask. Pauses between words shorter than `duck_hold` (1.2 s, measured between the words, not the padded speech mask) are held ducked, so the bed does not swell in every breath; it rises only in real gaps. Then the `duck_attack` and `duck_release` ballistics.
+15. SFX bus: each event is measured on its own (max momentary loudness) and placed a set distance under the voice's 95th-percentile momentary loudness.
+16. Master: a stereo bus, with the mono voice and SFX centred at -3 dB per channel (the same pan law ffmpeg uses, so loudness is unchanged) and the beds as they are. Then a linear gain solved with the limiter in the loop, so it lands within 0.05 LU of the target, then a linked 4x-oversampled look-ahead true-peak limiter at `audio.true_peak` - 0.1 dB as a safety that should rarely act.
 
 Loudness is measured with ITU-R BS.1770-4 in numpy and checked against pyloudnorm in the tests.
 
@@ -64,6 +66,11 @@ With the voice chain, `audio` gates the finished mix (and `qa` gates the deliver
 - `boom`: the share under 150 Hz at most `qa.max_boom` (-6 dB), or no more than 1 dB over the source's.
 
 `out/qa.json` `info.tone` holds the source, voice and mix ratios and the deltas; `info.harshness` holds the harshness numbers.
+
+`out/qa.json` `info.voice_dynamics` is informational, never a gate. `voice_lra` is p95-p10 of the VAD-gated
+three-second speech series. `speech_p90_30s_lufs` lists that series' p90 for every 30-second wall-clock window that
+contains speech, and `speech_p90_spread_db` is the spread between those values. Pauses do not count toward either
+measurement.
 
 `qa` also checks `audio_offset` for both chains. It cross-correlates the delivered audio against the spliced source voice (`work/voice_edit.wav`), which is in sync with the picture by construction, and allows half a frame. It is skipped when an intro or outro is joined.
 
@@ -115,12 +122,14 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 | `audio.highpass` | `70.0` | High-pass filter in Hz for rumble; 0 is off. |
 | `audio.chain` | `"voice"` | `voice` (measured finish chain) or `simple` (v0.1). |
 | `audio.denoise` | `"auto"` | `auto`, `off`, `deepfilternet` or `afftdn`. |
-| `audio.compress` | `true` | Gentle 2:1 speech leveller (both chains). |
+| `audio.compress` | `true` | Gentle 2:1 speech compressor (both chains). |
 | `audio.deess` | `false` | simple chain: ffmpeg de-esser on the voice. |
 | `audio.deplosive` | `true` | voice chain: dynamic dip under 150 Hz on pops. |
 | `audio.expander` | `true` | voice chain: downward expander for quieter pauses. |
 | `audio.eq` | `[]` | voice chain: static EQ bells `[Hz, Q, gain dB]`; flat by default. |
 | `audio.deesser` | `true` | voice chain: split-band de-esser on the take's own sibilance band. |
+| `audio.level_lra` | `0.0` | voice chain: speech-only LRA target for slow gain riding before compression; 0 off, 3-5 on. Spoken-format profiles set 4.0. |
+| `audio.air_db` | `0.0` | voice chain: 10 kHz AIR shelf after de-essing; 0 off, 1-2 dB on. |
 | `audio.warmth` | `true` | voice chain: chest bell from the voice's pitch + mud cut on measured excess. |
 | `audio.warmth_shelf_db` | `2.0` | voice chain, with warmth: chest bell gain (dB, 0-4). |
 | `audio.warmth_mud_cut` | `true` | voice chain, with warmth: cut 300 Hz only on measured excess over the source. |
@@ -147,7 +156,7 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 
 - Input: `work/voice.wav`, `work/edl.json`, and `work/words.json` if present (used to measure room tone in pauses).
 - `work/mix.wav`: the finished audio, 48 kHz; stereo, the voice centred at -3 dB per channel (both chains). `render` delivers stereo AAC (`-ac 2`, `render.audio_bitrate` 384k); any mono audio is upmixed at -3 dB per channel, so its loudness is kept.
-- `work/audio.json`: measurements before and after (integrated loudness, true peak, loudness range, crest, crest999, window crest, band balance, room-tone floor, clipped samples), every chain stage's numbers (`stages`), the master limiter's share of time in gain reduction (`limiter_share`), the steps applied, and the gate results.
+- `work/audio.json`: measurements before and after (integrated loudness, true peak, loudness range, crest, crest999, window crest, band balance, room-tone floor, clipped samples), every chain stage's numbers (`stages`, including the speech leveller's before/after LRA, gain range and maximum slope), the master limiter's share of time in gain reduction (`limiter_share`), the steps applied, and the gate results.
 - Intermediate files: `work/voice_edit.wav`; voice chain: `work/voice_bus.wav`, `work/fx_bus.wav`; simple chain: `work/voice_clean.wav`, `work/voice_music.wav`.
 
 ## GPU and hardware
@@ -160,6 +169,7 @@ CPU only. The hardware table lists `cpu` as the single backend for this stage.
 rushes run <take> --profile talking-head --only audio
 rushes run <take> --profile talking-head --set audio.target_lufs=-16 --only audio
 rushes run <take> --profile talking-head --set audio.denoise=deepfilternet --only audio
+rushes run <take> --profile talking-head --set audio.level_lra=4 --set audio.air_db=1.5 --only audio
 rushes run <take> --profile talking-head --set audio.chain='"simple"' --only audio
 rushes run <take> --profile talking-head --set audio.music=./bed.wav --set audio.music_duck_db=16 --only audio
 ```

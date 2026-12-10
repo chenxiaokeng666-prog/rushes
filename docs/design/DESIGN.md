@@ -662,8 +662,10 @@ Kept from v0.1 with these changes:
   optional auto from a measured F0); de-plosive (sub-150 Hz band dip above its own 95th percentile + 6 dB); conditional
   denoise (DeepFilterNet only if the pause floor exceeds -62 dBFS, capped 4-12 dB; else ffmpeg `afftdn` or none);
   downward expander (2:1, max -8 dB, threshold from the measured floor); static EQ (profile list, flat by default);
-  band-limited de-esser (5-9 kHz, relative to speech RMS); leveler (`acompressor` 2:1); peak catcher (`alimiter` 4x
-  oversampled); linear gain to the target; optional music bed ducked with a VAD-driven envelope (-12 to -18 dB, about
+  band-limited de-esser (5-9 kHz, relative to speech RMS); optional AIR shelf above 10 kHz (never presence at 2-5
+  kHz); slow VAD-gated gain riding over 3 s speech windows toward about 4 LU LRA (pauses ignored, +-6 dB, no room-tone
+  lift); compressor (`acompressor` 2:1); peak catcher (`alimiter` 4x oversampled); linear gain to the target; optional
+  music bed ducked with a VAD-driven envelope (-12 to -18 dB, about
   50 ms attack, 300-800 ms release); SFX bus placed relative to the voice's 95th-percentile momentary loudness; master
   limiter after the gain solve, re-solved until integrated loudness is within 0.3 LU.
 - **Tools:** ffmpeg filters, numpy/scipy, DeepFilterNet (MIT/Apache), pyloudnorm (MIT), silero-vad (MIT) for ducking;
@@ -671,8 +673,12 @@ Kept from v0.1 with these changes:
 - **Gates:** integrated loudness within `qa.loudness_tolerance` of target (default -16 LUFS speech; -14 for music
   formats); true peak <= -1.0 dBTP on the *delivered AAC*; voice crest >= 9 dB (sample peak and 400 ms window median);
   master limiter active < 5 % of the time; pause floor <= -55 dBFS; zero clipped samples.
-- **Tests:** synthetic speech-like signal (noise bursts with known crest) through the chain; oracle: pyloudnorm on the
-  output within 0.3 LU of target; gate unit tests with failing inputs.
+- **Information:** qa reports the voice's VAD-gated 3 s LRA and the spread of speech-p90 levels between 30 s windows;
+  these describe consistency but never fail a run.
+- **Tests:** synthetic speech-like signals (modulated noise bursts at varied levels, with pauses) through the chain;
+  slow levelling moves speech LRA toward target without lifting pauses and with bounded gain slope; AIR rises above
+  10 kHz while 2-5 kHz stays flat; oracle: pyloudnorm on the output within 0.3 LU of target; gate unit tests with
+  failing inputs.
 - **Gap?** The chain is home-built from mature filters (no mature open spoken-word finishing tool exists with these
   gates); port.
 

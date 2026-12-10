@@ -6,7 +6,9 @@ Voice bus   pre-gain to a -23 LUFS working level (so every threshold below means
             level is above -62 dBFS (DeepFilterNet when installed, else ffmpeg afftdn; reduction capped 4-12 dB, scaled
             to the excess) -> downward expander (2:1, at most -8 dB, threshold 12 dB over the measured room tone) ->
             static EQ (``audio.eq`` bells, flat by default) -> de-esser (band found from the take's own sibilants,
-            acting 6 dB under loud speech or where the band dominates the voice, 3:1, at most -8 dB) -> leveler (RMS 2:1 at the working level, 20/300 ms)
+            acting 6 dB under loud speech or where the band dominates the voice, 3:1, at most -8 dB) -> optional AIR
+            shelf above 10 kHz -> slow VAD-gated speech leveller toward ``audio.level_lra`` -> compressor (RMS 2:1 at
+            the working level, 20/300 ms)
             -> tone match (a high shelf only when the voice came out brighter than its source)
             -> peak catcher (look-ahead limiter 16 dB over the levelled loudness, or less when the true peak needs it) -> linear gain to the target.
 Music bed   (``audio.music``) set ``music_duck_db - duck_db`` under the voice and ducked ``duck_db`` while the voice speaks
@@ -41,7 +43,9 @@ from ..audiolab import (
     limiter_share,
     measure,
     pause_mask,
+    speech_dynamics,
     speech_hf_ratio,
+    speech_level_series,
 )
 from ..util import log, which
 from .dsp import (
@@ -81,6 +85,11 @@ SIB_LOW = 4500.0  # Hz: the de-esser band never reaches under this (the presence
 DEESS_REL = -3.0  # dB: the de-esser also acts where its band comes within this of the broadband level (an "s")
 TONE_TOL = 0.5  # dB: tone match leaves the voice alone while it is at most this much brighter than the source
 TONE_MAX = 4.0  # dB: the most the tone-match shelf may take
+AIR_HZ = 10000.0  # Hz: the optional AIR shelf starts above presence
+SPEECH_LEVEL_MAX_DB = 6.0  # dB: gain-riding range in either direction
+SPEECH_LEVEL_MAX_SLOPE = 3.0  # dB/s: slow enough not to ride syllables or pump room tone
+SPEECH_LEVEL_ATTACK = 0.6  # s: toward more gain change
+SPEECH_LEVEL_RELEASE = 1.5  # s: back toward unity
 
 DEFAULTS: dict = {
     "target_lufs": -16.0,
@@ -91,6 +100,8 @@ DEFAULTS: dict = {
     "expander": True,
     "eq": [],
     "deesser": True,
+    "level_lra": 0.0,
+    "air_db": 0.0,
     "tone_match": True,
     "warmth": True,
     "warmth_shelf_db": 2.0,
@@ -353,6 +364,106 @@ def deesser(
         "ms_active": int((g < -1).sum() * STEP_S * 1000),
         "max_db": round(float(-g.min()), 1),
     }
+
+
+def air_shelf(x: np.ndarray, sr: int, gain_db: float, hz: float = AIR_HZ) -> tuple[np.ndarray, dict]:
+    """A gentle high shelf for air above 10 kHz, after de-essing; the 2-5 kHz presence band stays flat."""
+    if gain_db <= 0:
+        return x, {"hz": float(hz), "db": 0.0}
+    y = signal.sosfilt(highshelf_sos(float(hz), float(gain_db), sr), x).astype(np.float32)
+    return y, {"hz": float(hz), "db": float(gain_db)}
+
+
+def _word_mask(n: int, sr: int, words: Words | None, x: np.ndarray) -> np.ndarray:
+    """Sample-rate VAD: exact word spans when present, else the chain's level-based speech activity."""
+    if words:
+        active = np.zeros(n, bool)
+        for a, b in words:
+            active[max(0, round(a * sr)) : min(n, round(b * sr))] = True
+        return active
+    step = step_of(sr)
+    return np.repeat(speech_activity(x, sr, None, pad=0.0), step)[:n]
+
+
+def _rate_limited_gain(target: np.ndarray, step_s: float) -> np.ndarray:
+    """Slow attack/release smoothing followed by an exact dB/s slew bound."""
+    out = np.zeros(len(target), np.float64)
+    state = 0.0
+    max_step = SPEECH_LEVEL_MAX_SLOPE * step_s
+    for i, want in enumerate(target.tolist()):
+        tau = SPEECH_LEVEL_ATTACK if abs(want) > abs(state) else SPEECH_LEVEL_RELEASE
+        smooth = np.exp(-step_s / tau) * state + (1 - np.exp(-step_s / tau)) * want
+        state += float(np.clip(smooth - state, -max_step, max_step))
+        out[i] = state
+    return out
+
+
+def speech_leveller(
+    x: np.ndarray,
+    sr: int,
+    words: Words | None,
+    target_lra: float,
+    max_db: float = SPEECH_LEVEL_MAX_DB,
+) -> tuple[np.ndarray, dict]:
+    """Slow, VAD-gated gain riding toward a speech-only LRA target.
+
+    The detector uses three seconds of K-weighted active speech and ignores pauses. It only reduces excess LRA (an
+    already-even voice is not expanded), caps the ride at ``+-max_db``, and moves at no more than 3 dB/s. Gain returns
+    to unity *inside* each speech edge; pauses are copied exactly, so positive gain can never lift room tone.
+    """
+    before = speech_dynamics(x, sr, words)
+    lra = float(before["voice_lra"])
+    base_info = {
+        "target_lra": float(target_lra),
+        "before_lra": lra,
+        "gain_min_db": 0.0,
+        "gain_max_db": 0.0,
+        "max_slope_db_s": 0.0,
+        "attack_s": SPEECH_LEVEL_ATTACK,
+        "release_s": SPEECH_LEVEL_RELEASE,
+    }
+    if target_lra <= 0 or lra <= target_lra or not len(x):
+        return x.astype(np.float32, copy=True), base_info | {"after_lra": lra}
+
+    centres, level = speech_level_series(x, sr, words)
+    if not len(level):
+        return x.astype(np.float32, copy=True), base_info | {"after_lra": lra}
+    strength = 1.0 - float(target_lra) / lra
+    desired = np.clip((np.median(level) - level) * strength, -float(max_db), float(max_db))
+
+    control_s = 0.01
+    count = max(1, -(-len(x) // max(1, round(control_s * sr))))
+    times = (np.arange(count) + 0.5) * control_s
+    target = np.interp(times, centres, desired, left=0.0, right=0.0)
+    active = _word_mask(len(x), sr, words, x)
+    control_active = active[np.minimum((times * sr).astype(int), len(active) - 1)]
+    target[~control_active] = 0.0
+    control = _rate_limited_gain(target, control_s)
+    gain = np.interp(np.arange(len(x)) / sr, times, control, left=0.0, right=0.0)
+
+    # Anchor every speech run to 0 dB at both edges. The distance cap has exactly the same slope as the slew limiter,
+    # and positive gain is identically zero outside the VAD mask.
+    edges = np.flatnonzero(np.diff(np.concatenate([[False], active, [False]]).astype(np.int8)))
+    gain[~active] = 0.0
+    for a, b in edges.reshape(-1, 2):
+        distance = np.minimum(np.arange(b - a), np.arange(b - a)[::-1]) / sr
+        cap = SPEECH_LEVEL_MAX_SLOPE * distance
+        gain[a:b] = np.sign(gain[a:b]) * np.minimum(np.abs(gain[a:b]), cap)
+    gain = np.clip(gain, -float(max_db), float(max_db))
+
+    y = x.astype(np.float32, copy=True)
+    y[active] *= np.asarray(undb(gain[active]), dtype=np.float32)
+    one_ms = max(1, round(0.001 * sr))
+    sampled = gain[::one_ms]
+    slope = float(np.max(np.abs(np.diff(sampled))) / (one_ms / sr)) if len(sampled) > 1 else 0.0
+    after = speech_dynamics(y, sr, words)
+    info = base_info | {
+        "after_lra": float(after["voice_lra"]),
+        "gain_min_db": round(float(gain.min()), 2),
+        "gain_max_db": round(float(gain.max()), 2),
+        "max_slope_db_s": round(slope, 3),
+    }
+    return y, info
 
 
 def voice_f0(x: np.ndarray, sr: int, frame_s: float = 0.04, fmin: float = 70.0, fmax: float = 400.0) -> float | None:
@@ -734,6 +845,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
     warn: list[str] = []
     x = _finite(x, "input", S)
     src_hf = speech_hf_ratio(x, sr)
+    tone_ref = src_hf
     x_in = x
     rep: dict = {"chain": "voice", "in": measure(voice, words or None), "stages": S, "steps": steps, "warnings": warn}
     target, tp = float(C["target_lufs"]), float(C["true_peak"])
@@ -814,12 +926,28 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
         x, S["deesser"] = deesser(x, sr)
         x = _finite(x, "de-esser", S)
         steps.append(f"de-esser {S['deesser']['band'][0]}-{S['deesser']['band'][1]} Hz")
+    air_db = float(C.get("air_db", 0.0))
+    if air_db > 0:
+        x, S["air"] = air_shelf(x, sr, air_db)
+        x = _finite(x, "air shelf", S)
+        # Tone matching still corrects accidental brightness, but treats this explicit top-octave lift as intentional.
+        air_ref, _ = air_shelf(x_in, sr, air_db)
+        tone_ref = speech_hf_ratio(air_ref, sr)
+        steps.append(f"air shelf {air_db:+g} dB at {AIR_HZ / 1000:g} kHz")
+    level_lra = float(C.get("level_lra", 0.0))
+    if level_lra > 0:
+        x, S["speech_leveller"] = speech_leveller(x, sr, words, level_lra)
+        x = _finite(x, "speech leveller", S)
+        steps.append(
+            f"speech leveller to {level_lra:g} LU LRA, {S['speech_leveller']['gain_min_db']:+g} to "
+            f"{S['speech_leveller']['gain_max_db']:+g} dB"
+        )
     if C["compress"]:
         x, S["leveler"] = leveler(x, sr, WORK_LUFS)
         x = _finite(x, "leveler", S)
-        steps.append(f"leveler RMS 2:1 at {WORK_LUFS:.0f} dBFS")
+        steps.append(f"compressor RMS 2:1 at {WORK_LUFS:.0f} dBFS")
     if C.get("tone_match", True):
-        x, S["tone_match"] = tone_match(x, sr, src_hf)
+        x, S["tone_match"] = tone_match(x, sr, tone_ref)
         x = _finite(x, "tone match", S)
         if S["tone_match"]["shelf_db"]:
             steps.append(f"tone match: high shelf {S['tone_match']['shelf_db']:+.1f} dB at {HF_CUT * 0.8 / 1000:g} kHz")

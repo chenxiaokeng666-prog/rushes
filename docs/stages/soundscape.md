@@ -10,7 +10,7 @@ licence on record.
   is chosen first, and the intro and outro get a bonus for keeping the body's track, so the track changes only when
   another one clearly fits better. `none` is always a candidate.
   - **Level.** The bed sits `sound.music_gap_db` (12 dB) under the voice's loudness between phrases, and
-    `sound.music_under_db` (20 dB, usual range 18-25) under it while the voice speaks.
+    `sound.music_under_db` (20 dB, usual spoken-word range 20-30) under it while the voice speaks.
   - **Duck.** The duck uses the voice chain's `audio.duck_attack` / `duck_release`. It holds through pauses shorter than
     `audio.duck_hold`, and starts four attack constants before each word, so the bed is fully down when the word
     starts.
@@ -24,7 +24,8 @@ licence on record.
     the crossfade centre. The beats come from the licence file's `bpm` and `beat0`, or from a small built-in tracker
     (spectral flux onset envelope, autocorrelation tempo, comb phase).
 - **Room ambience** (mixed in `audio`). A continuous stereo bed at `sound.ambience_db` (-48 dBFS RMS per channel),
-  never ducked, so no cut drops to digital silence.
+  far below a normally levelled voice and never ducked, so no cut drops to digital silence. A profile may lower this
+  floor for a closer, quieter recording without changing the music-under-voice relationship.
   - `auto` uses the take's own room tone (`chain.room_tone`: its quietest pause frames, two decorrelated loops) when at
     most 12 dB of gain reaches the level. Otherwise it uses the starter pack's `room-air`.
   - `roomtone` and `pack` force one source; `none` turns the bed off.

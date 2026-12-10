@@ -339,6 +339,19 @@ SPEC: dict[str, dict[str, tuple]] = {
             "the spectrum passes untouched. (audio.deess is the simple chain's.)",
             {},
         ),
+        "level_lra": (
+            F,
+            "voice chain: slow VAD-gated gain riding before the compressor, toward this speech-only LRA in LU; "
+            "three-second speech windows ignore pauses, gain is capped at +-6 dB and never raises room tone. 0 = off; "
+            "3-5 = on (4 is a natural, even spoken-voice target).",
+            {"anyOf": [{"const": 0}, {"minimum": 3, "maximum": 5}]},
+        ),
+        "air_db": (
+            F,
+            "voice chain: optional high shelf at 10 kHz after the de-esser, lifting air above 10 kHz without lifting "
+            "2-5 kHz presence. 0 = off; 1-2 dB = on.",
+            {"anyOf": [{"const": 0}, {"minimum": 1, "maximum": 2}]},
+        ),
         "warmth": (
             B,
             "voice chain: warmth, on by default: a broad bell (warmth_shelf_db) on the chest, centred at 1.25 x "

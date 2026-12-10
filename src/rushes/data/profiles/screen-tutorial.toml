@@ -31,6 +31,9 @@ chapter_cards = false      # the chapter list is in the description; set true fo
 size = 0.04
 position = 0.94
 
+[audio]
+level_lra = 4.0             # steady narration, gain-ridden before the compressor without lifting pauses
+
 [package]
 category = "27"
 

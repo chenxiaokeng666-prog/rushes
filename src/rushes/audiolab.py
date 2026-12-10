@@ -14,7 +14,8 @@ clipped                samples at full scale
 
 Also: ``momentary_series`` (400 ms loudness every 100 ms), ``window_crest``, ``band_balance``, ``limiter_share`` (share of
 time a limiter is in gain reduction, from its input and output), ``lag_samples`` (audio offset by cross-correlation) and
-``dynamics_gates`` (crest, limiter, pause floor; a value that was not measured fails).
+``dynamics_gates`` (crest, limiter, pause floor; a value that was not measured fails), and ``speech_dynamics``
+(speech-only 3 s LRA and the spread of speech p90 levels between 30 s windows).
 """
 
 from __future__ import annotations
@@ -143,6 +144,82 @@ def speech_hf_ratio(x: np.ndarray, sr: int) -> float | None:
 def momentary_series(path: str | Path) -> list[float]:
     """Momentary loudness (400 ms) every 100 ms, LUFS (ffmpeg ebur128)."""
     return r128(path)["M"]
+
+
+SPEECH_FRAME_S = 0.1
+SPEECH_SHORT_S = 3.0
+SPEECH_REPORT_S = 30.0
+
+
+def _speech_frames(x: np.ndarray, sr: int, words: list[tuple[float, float]] | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Centres, K-weighted powers and a VAD mask for non-overlapping 100 ms frames.
+
+    Word times are the deterministic VAD when present. Without them, frames within 30 dB of loud speech are active.
+    The powers remain in wall-clock order; callers can select ``active`` to make pause-free speech time.
+    """
+    from scipy import signal  # noqa: PLC0415
+
+    from .audio.dsp import k_weight_sos  # noqa: PLC0415
+
+    y = np.asarray(x, np.float32)
+    y = y.mean(1) if y.ndim > 1 else y
+    n = max(1, round(SPEECH_FRAME_S * sr))
+    count = len(y) // n
+    if count == 0:
+        return np.zeros(0), np.zeros(0), np.zeros(0, bool)
+    weighted = signal.sosfilt(k_weight_sos(sr), y.astype(np.float64))[: count * n].reshape(count, n)
+    power = np.maximum((weighted**2).mean(1), 0.0)
+    centres = (np.arange(count) + 0.5) * n / sr
+    if words:
+        active = np.zeros(count, bool)
+        for a, b in words:
+            active |= (centres >= float(a)) & (centres <= float(b))
+    else:
+        level = -0.691 + 10 * np.log10(power + 1e-30)
+        active = level > np.percentile(level, 95) - 30
+    active &= power > 1e-12
+    return centres, power, active
+
+
+def speech_level_series(x: np.ndarray, sr: int, words: list[tuple[float, float]] | None) -> tuple[np.ndarray, np.ndarray]:
+    """Centres in wall time and 3 s short-term loudness for VAD-active speech frames, with pauses removed.
+
+    Each short-term window contains up to three seconds of *speech*, not wall time, so a pause cannot widen the voice
+    LRA or pull a leveller upward. The signal is K-weighted as in BS.1770.
+    """
+    from scipy.ndimage import uniform_filter1d  # noqa: PLC0415
+
+    centres, power, active = _speech_frames(x, sr, words)
+    p = power[active]
+    if not len(p):
+        return centres[active], np.zeros(0)
+    win = min(len(p), max(1, round(SPEECH_SHORT_S / SPEECH_FRAME_S)))
+    short = uniform_filter1d(p, win, mode="nearest")
+    return centres[active], -0.691 + 10 * np.log10(short + 1e-30)
+
+
+def speech_dynamics(x: np.ndarray, sr: int, words: list[tuple[float, float]] | None = None) -> dict:
+    """Informational speech consistency: speech-only LRA and 30 s-window speech-p90 spread.
+
+    ``voice_lra`` is p95 - p10 of the 3 s VAD-gated loudness series. ``speech_p90_30s_lufs`` is that series' p90
+    in each wall-clock 30 s window that contains speech; ``speech_p90_spread_db`` is max - min of those
+    values. These are measurements, not gates.
+    """
+    short_t, short = speech_level_series(x, sr, words)
+    lra = float(np.percentile(short, 95) - np.percentile(short, 10)) if len(short) else 0.0
+    p90: list[float] = []
+    if len(short_t):
+        for start in np.arange(0.0, short_t[-1] + SPEECH_REPORT_S, SPEECH_REPORT_S):
+            take = (short_t >= start) & (short_t < start + SPEECH_REPORT_S)
+            if take.any():
+                p90.append(round(float(np.percentile(short[take], 90)), 2))
+    spread = max(p90) - min(p90) if p90 else 0.0
+    return {
+        "voice_lra": round(lra, 2),
+        "speech_p90_spread_db": round(float(spread), 2),
+        "speech_p90_30s_lufs": p90,
+        "speech_short_windows": int(len(short_t)),
+    }
 
 
 def limiter_share(before: np.ndarray, after: np.ndarray, sr: int, ms: float = 1.0) -> float:
