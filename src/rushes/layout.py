@@ -20,7 +20,7 @@ profile sets its own (``share``, ``first_beat_s``).
    is the sum. The phrase lists are profile keys (``layout.opinion``, ``address``, ``demo``, ``cta``, ``visual``), so
    other languages bring their own. Units that start before ``first_beat_s`` are not allowed the face.
 3. **Solve** (``auto``). A dynamic programme over (unit boundary, face time so far) proposes alternating face / screen
-   segments. The final ordering is exact and lexicographic: (1) the minimum achievable sum of screen
+   segments. Within the exact-work budget, the final ordering is exact and lexicographic: (1) the minimum achievable sum of screen
    frames over the shared, rounded ``max_screen_s`` cap; (2) among only those plans, an exact face-frame total inside
    ``share +/- share_band`` when one is reachable, otherwise the exact total nearest that band; (3) the best
    integer cue score, ``sum(cue_int * face frames)``; then (4) the best spacing score, including
@@ -28,11 +28,13 @@ profile sets its own (``share``, ``first_beat_s``).
    and switch costs, and a small pull toward the target share. Thus spacing cannot displace a cue, while ``spread``
    changes the relative weight of even gaps in the spacing tie-break. A face segment lasts ``min_s``..``max_s`` and holds no
    forbidden unit; a screen segment between two faces lasts at least ``min_screen_s`` and holds no pinned unit. A
-   typical takes (up to ``EXACT_GRAPH_UNIT_BUDGET`` sentence units) search the unpruned legal graph. Larger takes use
-   screen-edge pruning only when both the face and separating-screen minima round to at least one frame; otherwise they
-   fall back to the unpruned graph. A screen stretch only starts where a face segment can legally end. An exact suffix
-   DAG computes rank (1); backward bitsets restricted to that overrun compute rank (2); above the work budget, bucketed
-   score candidates are checked against both exact ranks. The score includes ``PULL`` per second
+   cheap up-front estimate counts the legal graph transitions across their possible face-frame states. Within its
+   budget the unpruned legal graph is searched exactly. Above it, screen edges are pruned only when both the face and
+   separating-screen minima round to at least one frame; otherwise the graph remains unpruned. A screen stretch only
+   starts where a face segment can legally end. An exact suffix DAG computes rank (1), and backward bitsets restricted
+   to that overrun compute rank (2). Above the budget only those two ranks remain exact: cue and spacing selection is
+   approximate, using the best bucketed hint validated against the exact overrun and share ranks (or a validated
+   reachable plan when no hint qualifies). The exact score includes ``PULL`` per second
    off the target, with the smaller face total breaking score ties. So whenever a
    whole-sentence plan lands in the band without a longer screen stretch, the result does, however strong the cues
    elsewhere. Within a plan, ties go to fewer segments (``SWITCH``), then the earliest segment start. With
@@ -73,7 +75,7 @@ SWITCH = 1e-6  # value lost per segment: of two equal plans, the one with fewer 
 PULL = 0.25  # value lost per second of face time off the target share, among the plans inside its band
 BUCKETS = 4000  # face time is counted in at most this many buckets (one frame each on short videos)
 FAST_BUCKETS = 1000  # above the exact-graph budget, bound the score-hint DP without changing either exact leading rank
-EXACT_GRAPH_UNIT_BUDGET = 99  # the former exact-score cutoff was 100 units; units through this count stay unpruned
+EXACT_WORK_BUDGET = 600_000  # calibrated to keep exact cue/spacing search near 1.5 CPU seconds on the reference box
 CUE_SCALE = 1000  # cue values are ranked in exact thousandths times integer face frames
 NUMBERS = (
     "share", "share_band", "min_s", "max_s", "target_gap_s", "max_screen_s", "min_screen_s", "first_beat_s", "hook_s",
@@ -450,10 +452,12 @@ def _why_none(units: list[Unit], c: dict) -> str:
     return f"no face beat (target {c['share']:.0%}) over {len(units)} sentence(s); " + "; ".join(why)
 
 
-def _coarse_plans(units: list[Unit], fps: float, c: dict, total: int, limit: int = 512) -> list[list[tuple[int, int, str]]]:
+def _coarse_plans(
+    units: list[Unit], fps: float, c: dict, total: int, limit: int = 512, *, fast: bool = False
+) -> list[list[tuple[int, int, str]]]:
     """Bucketed tuple-score hints. Quantized share and overrun never decide the returned plan."""
     n = len(units)
-    bucket_limit = min(BUCKETS, FAST_BUCKETS) if len(units) > EXACT_GRAPH_UNIT_BUDGET else BUCKETS
+    bucket_limit = min(BUCKETS, FAST_BUCKETS) if fast else BUCKETS
     g = max(1, math.ceil(total / bucket_limit))
     K = total // g + 2
     fr = np.array([units[0].f0] + [u.f1 for u in units], np.int64)
@@ -599,10 +603,10 @@ def _coarse_plan(units: list[Unit], fps: float, c: dict, total: int) -> list[tup
 
 def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[int, int, str]] | None:
     """Return the lexicographic winner, using the unpruned reference graph throughout the exact work budget."""
-    exact = len(units) <= EXACT_GRAPH_UNIT_BUDGET
-    hints = [] if exact else _coarse_plans(units, fps, c, total)
     fr = np.array([units[0].f0] + [u.f1 for u in units], np.int64)
     fr[0], fr[-1] = 0, total
+    exact = _exact_work_estimate(units, fr, c, fps) <= EXACT_WORK_BUDGET
+    hints = [] if exact else _coarse_plans(units, fps, c, total, fast=True)
     return _band_plan(units, fr, c, fps, total, total, hints=hints, prune=not exact, accept_hint=not exact)
 
 
@@ -615,6 +619,42 @@ class _PlanGraph:
     gain: np.ndarray
     face_ends: list[list[int]]
     screen_ends: list[list[int]]
+
+
+def _exact_work_estimate(units: list[Unit], fr: np.ndarray, c: dict, fps: float) -> int:
+    """Cheap upper estimate of exact lane relaxations: legal transitions across frame-domain states.
+
+    At boundary ``i``, either lane can have used any integer face total from zero through ``fr[i]``. Each legal
+    outgoing edge may therefore be relaxed once for every one of those states. Count the edges without allocating the
+    unpruned graph; this stays quadratic in unit boundaries rather than in video frames.
+    """
+    n = len(units)
+    bad = np.concatenate([[0], np.cumsum([unit.forbidden is not None for unit in units])])
+    pin = np.concatenate([[0], np.cumsum([unit.pinned for unit in units])])
+    min_frames, max_frames = _frame_limit(c["min_s"], fps), _frame_limit(c["max_s"], fps)
+    min_screen_frames = _frame_limit(c["min_screen_s"], fps)
+    face_out = [0] * (n + 1)
+    can_end_face = [False] * (n + 1)
+    for j in range(1, n + 1):
+        first = int(np.searchsorted(fr, fr[j] - max_frames, side="left"))
+        last = int(np.searchsorted(fr, fr[j] - min_frames, side="right"))
+        for i in range(first, min(j, last)):
+            frames = int(fr[j] - fr[i])
+            if frames >= min_frames and frames <= max_frames and bad[j] == bad[i]:
+                face_out[i] += 1
+                can_end_face[j] = True
+
+    screen_out = [0] * (n + 1)
+    for j in range(1, n + 1):
+        if j < n and not face_out[j]:
+            continue
+        for i in range(j):
+            if i and not can_end_face[i]:
+                continue
+            frames = int(fr[j] - fr[i])
+            if pin[j] == pin[i] and (frames >= min_screen_frames or i == 0 or j == n):
+                screen_out[i] += 1
+    return sum((int(fr[i]) + 1) * (face_out[i] + screen_out[i]) for i in range(n))
 
 
 def _plan_graph(units: list[Unit], fr: np.ndarray, c: dict, fps: float, *, prune: bool = False) -> _PlanGraph:
@@ -1272,8 +1312,9 @@ def _band_plan(
 
 def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fps: float, total: int) -> list:  # noqa: ANN001
     """Compatibility entry point using the same exact-budget boundary as production."""
-    exact = len(units) <= EXACT_GRAPH_UNIT_BUDGET
-    hints = [segs] if exact else [segs, *_coarse_plans(units, fps, c, total)]
+    frame_array = np.asarray(fr, dtype=np.int64)
+    exact = _exact_work_estimate(units, frame_array, c, fps) <= EXACT_WORK_BUDGET
+    hints = [segs] if exact else [segs, *_coarse_plans(units, fps, c, total, fast=True)]
     return (
         _band_plan(
             units,

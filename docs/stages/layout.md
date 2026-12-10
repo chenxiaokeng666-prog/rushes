@@ -54,7 +54,7 @@ All of it is `rushes.layout.solve`: pure, deterministic, no model.
    camera's face track sees no face (sample by sample, so a presenter who leaves partway through a piece is caught), one that starts before `first_beat_s`, and one longer than `max_s`.
 4. **Solve.** A dynamic programme over the boundaries, and over the face time used so far, proposes alternating face
    and screen segments. A face segment lasts `min_s` to `max_s`; a screen segment between two beats lasts at least
-   `min_screen_s`. The final pick is ordered exactly: first
+   `min_screen_s`. Within the exact-work budget, the final pick is ordered exactly: first
    the minimum achievable screen overrun in frames, using one rounded `max_screen_s` frame cap everywhere; then,
    among only those plans, an exact face-frame share inside `share +/- share_band` if one exists, otherwise the exact
    share nearest the band; then the largest integer cue score, with each unit's value quantized to exact thousandths
@@ -62,11 +62,14 @@ All of it is `rushes.layout.solve`: pure, deterministic, no model.
    `(spread * x^2 + x^4 / 4)`, where
    `x = gap / target_gap_s`, for each gap between two beats (beats spread evenly
    over the video), minus `2 x (beat / max_s)^2` for each beat (beats stay short), and a small pull towards `share`.
-   `spread` is therefore a relative weight inside the spacing tie-break: no spacing gain can replace a cue. An exact
-   suffix DAG proves the first rank, exact backward-reachability bitsets restricted to that overrun prove the second,
-   and a reachability-pruned lexicographic tuple search handles the cue and spacing ranks. The bucketed programme only
-   supplies hints; quantized share and quantized overrun never accept or reject a plan. So the result leaves the band
-   only when no minimum-overrun whole-sentence plan fits it, however strong the cues elsewhere.
+   `spread` is therefore a relative weight inside the spacing tie-break: no spacing gain can replace a cue. A cheap
+   up-front estimate counts legal graph transitions across their possible face-frame states. Within its budget, an
+   exact suffix DAG proves the first rank, exact backward-reachability bitsets restricted to that overrun prove the
+   second, and a reachability-pruned lexicographic tuple search handles the cue and spacing ranks. Above the budget,
+   only overrun and share remain exact. Cue and spacing selection is approximate: the best bucketed hint validated
+   against those two exact ranks is used, or a validated reachable plan when no hint qualifies. Quantized share and
+   quantized overrun never accept or reject a plan. So the result leaves the band only when no minimum-overrun
+   whole-sentence plan fits it, however strong the cues elsewhere.
    With `close_beat`, the best allowed unit of the last `outro_share` is pinned first, so the close always has a
    beat. With `hook_s` above 0 and the face allowed on the first kept sentence (`first_beat_s = 0`, a face in the
    camera), that sentence is pinned as well: the face opens the video, ahead of every other rule; the beat holds the

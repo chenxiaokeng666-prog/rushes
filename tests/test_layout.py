@@ -879,13 +879,12 @@ def test_global_band_fallback_is_bounded_on_a_long_zero_band_take(monkeypatch):
     assert elapsed < 5.0, elapsed
 
 
-def test_ten_minute_exact_budget_stays_unpruned(monkeypatch):
-    """The largest in-budget sentence count uses neither graph pruning nor quantized score hints."""
+def test_exact_work_budget_stays_unpruned(monkeypatch):
+    """An inexpensive frame-domain graph uses neither graph pruning nor quantized score hints."""
     import numpy as np
 
-    n = L.EXACT_GRAPH_UNIT_BUDGET
-    lengths = [18000 // n] * n
-    lengths[-1] += 18000 - sum(lengths)
+    n = 20
+    lengths = [180] * n
     fr = np.array([0, *np.cumsum(lengths)], np.int64)
     units = [
         L.Unit(k, fr[k] / FPS, fr[k + 1] / FPS, fr[k] / FPS, fr[k + 1] / FPS, "x", ["x"], fr[k], fr[k + 1]) for k in range(n)
@@ -898,8 +897,49 @@ def test_ten_minute_exact_budget_stays_unpruned(monkeypatch):
 
     monkeypatch.setattr(L, "_band_plan", band_plan)
     monkeypatch.setattr(L, "_coarse_plans", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("quantized")))
-    assert L._search(units, FPS, L.config({"first_beat_s": 0.0}), 18000) == [(0, n, "screen")]
+    cfg = L.config({"first_beat_s": 0.0})
+    assert L._exact_work_estimate(units, fr, cfg, FPS) <= L.EXACT_WORK_BUDGET
+    assert L._search(units, FPS, cfg, int(fr[-1])) == [(0, n, "screen")]
     assert seen["prune"] is False and seen["accept_hint"] is False and seen["hints"] == []
+
+
+def test_reviewer_99_sentence_workload_uses_the_bounded_regime():
+    """The 600.4 s cutoff-cliff workload is routed by estimated work and completes without mocking the solver."""
+    import random
+    import time
+
+    import numpy as np
+
+    n = 99
+    rnd = random.Random(0)
+    raw = [rnd.uniform(4.0, 8.0) for _ in range(n)]
+    scale = (600.0 - 0.4 * (n - 1)) / sum(raw)
+    words, sentences, pieces, runtime = take([(rnd.choice(CUED), duration * scale) for duration in raw])
+    cfg = {
+        "share": 0.33,
+        "share_band": 0.03,
+        "first_beat_s": 0.0,
+        "hook_s": 0.0,
+        "close_beat": False,
+        "min_s": 3.0,
+        "max_s": 20.0,
+        "min_screen_s": 2.0,
+        "target_gap_s": 20.0,
+        "max_screen_s": 40.0,
+    }
+    units = L.units_of(words, sentences, pieces)
+    L.frame_units(units, pieces, runtime, FPS)
+    fr = np.array([units[0].f0, *(unit.f1 for unit in units)], np.int64)
+    fr[0], fr[-1] = 0, round(runtime * FPS)
+    estimate = L._exact_work_estimate(units, fr, L.config(cfg), FPS)
+    assert abs(runtime - 600.4) < 1e-9
+    assert estimate == 31_635_419 and estimate > L.EXACT_WORK_BUDGET
+
+    started = time.process_time()
+    result = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    elapsed = time.process_time() - started
+    assert elapsed < 5.0, elapsed
+    assert result.share == 0.35976 and len(result.appearances) == 26
 
 
 def test_repair_uses_the_rounded_screen_frame_limit():
