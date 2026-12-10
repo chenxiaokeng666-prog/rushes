@@ -159,9 +159,10 @@ music_under_db = 20.0
 music_gap_db = 12.0
 beat_align = false
 ambience = "none"
-ambience_db = -48.0
+ambience_db = -58.0
 sfx = "off"
-sfx_max_per_min = 0
+sfx_on = ["graphics"]
+sfx_max_per_min = 1
 sfx_mute = []
 
 [matte]

@@ -18,6 +18,38 @@ def test_builtin_profiles_valid(name):
     assert prof.get("publish.privacy") == "private"
 
 
+@pytest.mark.parametrize("name", BUILTINS)
+def test_builtin_profiles_default_to_no_move_sfx(name):
+    prof = P.load(name)
+    assert "moves" not in prof.get("sound.sfx_on")
+    if prof.get("sound.sfx") != "off":
+        assert prof.get("sound.sfx_on") == ["graphics"]
+        assert 0 < prof.get("sound.sfx_max_per_min") <= 1
+
+
+def test_default_soundscape_keeps_beds_well_below_voice():
+    talking = P.load("talking-head")
+    tutorial = P.load("screen-tutorial")
+    assert talking.get("sound.ambience_db") == tutorial.get("sound.ambience_db") == -58.0
+    assert talking.get("sound.music_under_db") >= 24.0
+
+
+def test_legacy_profile_with_only_subtle_sfx_uses_safe_defaults(tmp_path):
+    (tmp_path / "legacy.toml").write_text('[sound]\nsfx = "subtle"\n')
+    prof = P.load("legacy", [str(tmp_path)])
+    assert not P.validate(prof)
+    assert prof.get("sound.sfx") == "subtle"
+    assert prof.get("sound.sfx_on") == ["graphics"]
+    assert prof.get("sound.sfx_max_per_min") == 1
+
+
+@pytest.mark.parametrize("name", ["example-tutorials", "nasa-interview"])
+def test_shipped_example_profiles_inherit_silent_camera_moves(name):
+    prof = P.load(name, [str(ROOT / "examples" / "profiles")])
+    assert prof.get("sound.sfx_on") == ["graphics"]
+    assert prof.get("sound.sfx_max_per_min") == 1
+
+
 def test_base_has_every_schema_key():
     base = tomllib.loads((P.BUILTIN / "base.toml").read_text())
     for sec, keys in SPEC.items():

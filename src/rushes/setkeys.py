@@ -77,6 +77,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "sound.ambience",
         "sound.ambience_db",
         "sound.sfx",
+        "sound.sfx_on",
         "sound.sfx_max_per_min",
         "sound.sfx_mute",
         # matte, skin, bokeh

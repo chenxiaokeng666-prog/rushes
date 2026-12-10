@@ -760,7 +760,7 @@
     },
     "music_under_db": {
      "type": "number",
-     "description": "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range).",
+     "description": "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range; talking-head and screen-tutorial default to 24).",
      "minimum": 12,
      "maximum": 40
     },
@@ -776,7 +776,7 @@
     },
     "ambience": {
      "type": "string",
-     "description": "A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
+     "description": "A continuous room bed in gaps, ducked another 24 dB under actual speech, so no cut drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
      "enum": [
       "auto",
       "roomtone",
@@ -786,22 +786,35 @@
     },
     "ambience_db": {
      "type": "number",
-     "description": "Level of the ambience bed (dBFS RMS per channel).",
+     "description": "Level of the ambience bed in gaps (dBFS RMS per channel; base defaults to -58, just below the -55 pause-floor ceiling).",
      "minimum": -60,
      "maximum": -40
     },
     "sfx": {
      "type": "string",
-     "description": "Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a click on punch-ins; energetic = also on push-ins, a little louder; off.",
+     "description": "Sound design on the picture-event groups allowed by sfx_on. Taste rule: sound supports, never distracts. subtle uses soft whooshes and clicks; energetic also supports push-ins and Ken Burns moves; off.",
      "enum": [
       "subtle",
       "energetic",
       "off"
      ]
     },
+    "sfx_on": {
+     "type": "array",
+     "description": "Picture-event groups allowed to carry SFX: graphics, transitions (camera-overlay entrances), or moves (punch-ins, push-ins and Ken Burns). The default is graphics only; camera moves stay silent.",
+     "items": {
+      "type": "string",
+      "enum": [
+       "graphics",
+       "transitions",
+       "moves"
+      ]
+     },
+     "uniqueItems": true
+    },
     "sfx_max_per_min": {
      "type": "integer",
-     "description": "At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8).",
+     "description": "At most this many SFX in any 60 s (base defaults to 1; 0 = the style's: subtle 4, energetic 8).",
      "minimum": 0,
      "maximum": 30
     },
