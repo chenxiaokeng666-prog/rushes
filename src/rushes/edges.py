@@ -22,7 +22,7 @@ plus a margin, so a quiet room and a noisy one are judged alike.
 from __future__ import annotations
 
 import re
-from typing import Protocol
+from typing import Callable, Protocol
 
 import numpy as np
 
@@ -174,25 +174,70 @@ def _complete(word: str) -> bool:
 
 DANGLING = frozenset(
     "a an the and but or so if of in on at to for with from by as than that which who whose is are was were be been "
-    "we i you he she it they my our your his her their its this these those not no into onto about over under".split()
-)  # a sentence that stops on one of these has not finished its thought, whatever the pause after it
+    "because while when where we i he she they my our your his its into onto about over under".split()
+)  # a sentence that stops on one of these has not finished its thought, whatever the punctuation or pause after it
+SOURCE_END_S = 0.5  # the recording stops this soon after a sentence's last word: it may have been cut off
 
 
-def sentence_complete(sents: list[dict], k: int, words: list[dict], end_t: float | None = None, min_gap: float = 0.4) -> bool:
-    """Did the sentence ``sents[k]`` end its thought? Terminal punctuation (not an ellipsis) says yes. The recogniser
-    often leaves the full stop out, so without one it counts as ended when its last word is not a dangling one ("in",
-    "of", "the" ...) and a pause of ``min_gap`` or more follows it (or, as the recording's last words, ``end_t`` lies that
-    far after it)."""
+def pitch_track(y: np.ndarray, rate: int, t0: float, t1: float, win: float = 0.04, hop_s: float = 0.02) -> list[float]:
+    """Fundamental frequency (Hz) of the voiced frames of ``y`` between ``t0`` and ``t1`` (autocorrelation, 60-400 Hz,
+    a frame counts when its peak is at least 0.3 of the energy). A helper for the ending's fall, not a pitch tracker."""
+    out: list[float] = []
+    n, step = int(win * rate), int(hop_s * rate)
+    lo, hi = int(rate / 400), int(rate / 60)
+    a, b = max(0, int(t0 * rate)), min(len(y), int(t1 * rate))
+    for k in range(a, b - n, step):
+        x = y[k : k + n].astype(np.float64)
+        x = x - x.mean()
+        e = float(np.dot(x, x))
+        if e < 1e-9:
+            continue
+        ac = np.correlate(x, x, "full")[n - 1 :]
+        lag = lo + int(np.argmax(ac[lo:hi]))
+        if ac[lag] / e >= 0.3:
+            out.append(rate / lag)
+    return out
+
+
+def pitch_falls(y: np.ndarray, rate: int, t0: float, t1: float) -> bool | None:
+    """Does the pitch fall over the last word (``t0``..``t1``)? The median of its last third against the median of
+    the rest: lower by 3 % or more is a fall. ``None`` = not enough voiced frames to say (never a reason to call the
+    sentence unfinished)."""
+    f = pitch_track(y, rate, t0, t1)
+    if len(f) < 6:
+        return None
+    k = len(f) // 3
+    return float(np.median(f[-k:])) <= 0.97 * float(np.median(f[:-k]))
+
+
+def sentence_complete(
+    sents: list[dict],
+    k: int,
+    words: list[dict],
+    end_t: float | None = None,
+    min_gap: float = 0.4,
+    falls: bool | None = None,
+) -> bool:
+    """Did the sentence ``sents[k]`` end its thought? No when its last word is a dangling one ("in", "of", "the" ...,
+    even with a full stop after it), when the recording stops within ``SOURCE_END_S`` of it (``end_t``), or when ``falls``
+    (the pitch over its last word, ``pitch_falls``) is ``False`` for a statement. Otherwise terminal punctuation (not an
+    ellipsis) says yes; the recogniser often leaves the full stop out, so without one it counts as ended when a pause of
+    ``min_gap`` or more follows (or, as the recording's last words, ``end_t`` lies that far after it)."""
     w = words[sents[k]["w1"]]
+    txt = w["w"].rstrip().rstrip("\"')]")
+    bare = txt.rstrip(".?!,;:-\u2026").lower()
+    nxt = words[sents[k]["w1"] + 1] if sents[k]["w1"] + 1 < len(words) else None
+    if bare in DANGLING or txt.endswith(("...", "\u2026", ",", ";", ":", "-")):
+        return False
+    if nxt is None and end_t is not None and end_t - w["t1"] < SOURCE_END_S:
+        return False
+    if falls is False and not txt.endswith("?"):
+        return False
     if _complete(w["w"]):
         return True
-    txt = w["w"].rstrip().rstrip("\"')]")
-    if txt.endswith(("...", "\u2026")) or txt.strip(",;:-").lower() in DANGLING or txt.endswith((",", ";", ":", "-")):
-        return False
-    nxt = words[sents[k]["w1"] + 1] if sents[k]["w1"] + 1 < len(words) else None
     if nxt is not None:
         return nxt["t0"] - w["t1"] >= min_gap
-    return end_t is not None and end_t - w["t1"] >= 0.5
+    return end_t is not None and end_t - w["t1"] >= SOURCE_END_S
 
 
 def incomplete_ending(
@@ -203,6 +248,7 @@ def incomplete_ending(
     keep: set[int] | frozenset[int] = frozenset(),
     cut: set[int] | frozenset[int] = frozenset(),
     end_t: float | None = None,
+    falls: Callable[[dict], bool | None] | None = None,
 ) -> list[int]:
     """Ids of the trailing kept sentences to drop so the edit ends on a complete sentence (``sentence_complete``: terminal
     punctuation, or a finished thought followed by a pause). When the last kept sentence is incomplete and an earlier
@@ -213,6 +259,8 @@ def incomplete_ending(
         return []
     pos = {s["id"]: k for k, s in enumerate(sents)}
     done = [sentence_complete(sents, pos[s["id"]], words, end_t) for s in live]
+    if done[-1] and falls is not None:  # the last sentence must also end on a falling pitch
+        done[-1] = sentence_complete(sents, pos[live[-1]["id"]], words, end_t, falls=falls(words[live[-1]["w1"]]))
     if done[-1]:
         return []
     end_t1 = words[live[-1]["w1"]]["t1"]

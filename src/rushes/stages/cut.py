@@ -550,8 +550,24 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
             )
             cut.add(sid)
     if eng == "words":  # never end mid-sentence when a complete sentence is in reach
+        falls = None
+        if ctx.w("voice.wav").exists():
+            import soundfile as sf  # noqa: PLC0415
+
+            y, rate = sf.read(ctx.w("voice.wav"), dtype="float32", always_2d=False)
+            y = y if y.ndim == 1 else y.mean(axis=1)
+
+            def falls(w: dict) -> bool | None:
+                return edgelib.pitch_falls(y, rate, w["t0"], w["t1"])
+
         trimmed = edgelib.incomplete_ending(
-            sents, words, within=float(ctx.p("cut.end_complete_within_s", 0)), keep=keep_ids, cut=cut, end_t=ing["duration"]
+            sents,
+            words,
+            within=float(ctx.p("cut.end_complete_within_s", 0)),
+            keep=keep_ids,
+            cut=cut,
+            end_t=ing["duration"],
+            falls=falls,
         )
         if trimmed:
             last = next(x for x in sents if x["id"] == trimmed[-1])

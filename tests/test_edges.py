@@ -421,7 +421,8 @@ def _cut_ctx(tmp_path, spec, voiced, duration, edits=None, scenes=None, aligned=
     x = 0.0005 * np.random.default_rng(0).standard_normal(len(t))
     for a, b in voiced:
         m = (t >= a) & (t < b)
-        x[m] += 0.3 * np.sin(2 * np.pi * 140 * t[m])
+        u = (t[m] - a) / (b - a)
+        x[m] += 0.3 * np.sin(2 * np.pi * (a * 0 + (t[m] - a) * (150 - 30 * u)))  # a falling pitch: a statement's end
     for a, b in silent:  # digital silence: a black card's sound
         x[(t >= a) & (t < b)] = 0.0
     sf.write(ctx.w("voice.wav"), x.astype(np.float32), rate)
@@ -981,7 +982,8 @@ def test_runon_speech_after_the_last_word_gets_a_tail_pad(tmp_path):
         ("everyone.", 3.0, 3.6),
         ("We're", 3.64, 3.9),
         ("seeing", 4.0, 4.4),
-        ("those", 4.5, 4.9),
+        ("impacts", 4.5, 4.7),
+        ("in", 4.75, 4.9),
     ]
     ctx = _cut_ctx(tmp_path, spec, [(2.0, 4.9)], 10.0)
     edl = build_edl(ctx)
@@ -1045,3 +1047,90 @@ def test_an_unpunctuated_sentence_followed_by_a_pause_is_complete():
     # the last words of a recording count as ended when the source stays quiet after them
     assert edges.sentence_complete(sents[:2], 1, words[:8], end_t=9.0) is True
     assert edges.sentence_complete(sents[:2], 1, words[:8], end_t=7.0) is False
+
+
+# ------------------------------------------------------------------ endings: function words, source end, pitch
+
+
+def _nasa_with(last_in="in.", end_t=None):
+    spec = [(w, a, b) for w, a, b in NASA_END[:13]]
+    spec[-1] = (last_in, 56.4, 56.46)  # the recogniser punctuates the fragment
+    words = words_of(spec)
+    sents = [{"id": 0, "w0": 0, "w1": 7}, {"id": 1, "w0": 8, "w1": 12}]
+    return words, sents
+
+
+def test_the_real_nasa_ending_is_never_impacts_in_even_with_a_full_stop_and_a_source_end_right_after():
+    words, sents = _nasa_with("in.")
+    for end_t in (None, 56.9, 60.0):
+        assert edges.sentence_complete(sents, 1, words, end_t) is False  # "in." is a preposition
+        assert edges.incomplete_ending(sents, words, within=15.0, end_t=end_t) == [1]
+    assert edges.sentence_complete(sents, 0, words, 60.0) is True  # "...of those." is the last complete sentence
+
+
+@pytest.mark.parametrize(
+    "w",
+    [
+        "in",
+        "to",
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "but",
+        "of",
+        "for",
+        "with",
+        "at",
+        "on",
+        "from",
+        "that",
+        "which",
+        "because",
+        "is",
+        "are",
+        "was",
+    ],
+)
+def test_property_a_function_word_never_ends_a_sentence(w):
+    words = words_of([("Fine.", 1.0, 1.5), ("This", 3.0, 3.3), (w + ".", 3.4, 3.7), ("Next", 6.0, 6.3)])
+    sents = [{"id": 0, "w0": 0, "w1": 0}, {"id": 1, "w0": 1, "w1": 2}, {"id": 2, "w0": 3, "w1": 3}]
+    assert edges.sentence_complete(sents, 1, words) is False
+    assert edges.incomplete_ending(sents, words, within=15.0, cut={2}) == [1]
+
+
+@settings(max_examples=40, deadline=None)
+@given(st.floats(0.0, 0.49))
+def test_property_a_source_that_ends_within_half_a_second_of_the_last_word_is_unfinished(gap):
+    words = words_of([("Fine.", 1.0, 1.5), ("All", 3.0, 3.3), ("done.", 3.4, 3.7)])
+    sents = [{"id": 0, "w0": 0, "w1": 0}, {"id": 1, "w0": 1, "w1": 2}]
+    assert edges.sentence_complete(sents, 1, words, end_t=3.7 + gap) is False
+    assert edges.incomplete_ending(sents, words, within=15.0, end_t=3.7 + gap) == [1]
+    assert edges.sentence_complete(sents, 1, words, end_t=3.7 + 0.6) is True
+
+
+def _tone(f0, f1, secs=0.5, rate=16000):
+    t = np.arange(int(secs * rate)) / rate
+    return (0.3 * np.sin(2 * np.pi * (f0 * t + (f1 - f0) * t * t / (2 * secs)))).astype(np.float32), rate
+
+
+@settings(max_examples=25, deadline=None)
+@given(st.floats(110.0, 220.0), st.floats(0.12, 0.35))
+def test_property_pitch_fall_and_rise(f0, drop):
+    y, r = _tone(f0, f0 * (1 - drop))
+    assert edges.pitch_falls(y, r, 0.0, 0.5) is True
+    y2, r = _tone(f0, f0 * (1 + drop))
+    assert edges.pitch_falls(y2, r, 0.0, 0.5) is False
+    assert edges.pitch_falls(np.zeros(8000, np.float32), 16000, 0.0, 0.5) is None  # silence: no verdict
+
+
+def test_a_flat_pitch_ending_is_unfinished_unless_it_is_a_question():
+    words = words_of([("Fine.", 1.0, 1.5), ("All", 3.0, 3.3), ("done.", 3.4, 3.7), ("Next", 6.0, 6.3)])
+    sents = [{"id": 0, "w0": 0, "w1": 0}, {"id": 1, "w0": 1, "w1": 2}, {"id": 2, "w0": 3, "w1": 3}]
+    assert edges.sentence_complete(sents, 1, words, falls=False) is False
+    assert edges.sentence_complete(sents, 1, words, falls=True) is True
+    assert edges.sentence_complete(sents, 1, words, falls=None) is True  # no verdict: punctuation decides
+    assert edges.incomplete_ending(sents, words, within=15.0, cut={2}, falls=lambda w: False) == [1]
+    q = words_of([("Fine.", 1.0, 1.5), ("Why", 3.0, 3.3), ("ready?", 3.4, 3.7), ("Next", 6.0, 6.3)])
+    assert edges.sentence_complete(sents, 1, q, falls=False) is True
