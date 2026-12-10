@@ -186,3 +186,18 @@ def test_width_estimate_has_a_margin_and_missing_probe_is_recorded():
     assert b[2] >= 20 * 0.045 * 0.58 * 1.08 * H / W - 1e-6
     [c] = place_cues([cue()], {"samples": []}, [], None, CFG, W, H)
     assert c["luma"] is None  # no picture probe: the stage counts these as no_luma_probe
+
+
+def test_an_overlay_hit_ranks_strictly_above_a_face_hit_at_a_broll_span_edge():
+    """A cue straddling a B-roll span's start: the speaker's card (an overlay, a qa gate) appears at 3.84 s, the
+    A-roll face still shows through the crossfade. Every position touches something; the cue must take the one clear
+    of the card even when it covers more face than the bottom ones cover card."""
+    card = overlay((0.72, 0.54, 0.28, 0.46), out0=3.84, out1=13.88, id="cam-b0000")
+    f = face((0.25, 0.05, 0.5, 0.6), t0=3.0, t1=4.2, step=0.1)  # the A-roll face, in the crossfade
+    c0 = cue(3.6, 4.2, "a caption line of thirty-two char")
+    from rushes.captions_place import cue_box
+
+    assert inter(cue_box(c0, 0.915, CFG, W, H), (0.72, 0.54, 0.28, 0.46)) > 0  # the default position touches the card
+    [c] = place_cues([c0], f, [card], None, CFG, W, H)
+    assert inter(c["box"], (0.72, 0.54, 0.28, 0.46)) == 0, c
+    assert c["baseline"] == 0.16

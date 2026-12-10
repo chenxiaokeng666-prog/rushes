@@ -1,6 +1,6 @@
 # Rushes web UI
 
-The browser UI for `rushes serve` (ADR 0017): Svelte 5, Vite and TypeScript. It talks to the serve API only through
+The browser UI for `rushes serve` (ADR 0019): Svelte 5, Vite and TypeScript. It talks to the serve API only through
 relative URLs, with the session token from the page URL, so the same build works on loopback and from another
 machine on the LAN.
 

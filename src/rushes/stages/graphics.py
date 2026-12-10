@@ -25,6 +25,8 @@ skipped with the reason. Each clip is rendered by the ``graphics`` port at the b
 alpha, exactly the cue's frames at the output rate), copied to ``work/graphics/<id>.mov`` and registered in
 ``work/overlays/graphics.json`` (z 20) so the render composites it and captions keep clear of it. Every template used
 passes the template lint first. Off by default (``graphics.enabled = false``): then only an empty record is written.
+On, with cues, but HyperFrames not ready (no Node 22.19+, not installed): a ``notice`` event (kind warning, fix
+``rushes tools install hyperframes``), a WARNING, and every cue skipped with the reason; never silently empty.
 """
 
 from __future__ import annotations
@@ -34,9 +36,10 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from .. import overlays
+from .. import overlays, tools
 from ..artifacts import read_artifact, write_artifact
 from ..engines.graphics import GraphicsReq
+from ..engines.ports import EngineError
 from ..media import count_frames
 from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
 from ..render.camera import moved_box
@@ -397,7 +400,21 @@ def graphics(ctx: Ctx) -> None:
             raise StageFailed(
                 f"template {tdir} fails the lint: {'; '.join(errs[:5])}", kind="gate_failed", fix="fix the template"
             )
-    eng = ctx.engines.select("graphics")
+    try:
+        eng = ctx.engines.select("graphics")
+    except EngineError as e:
+        choice = ctx.p("graphics.engine", "auto") or "auto"
+        st = tools.hyperframes_status()
+        if e.kind != "unavailable" or st["ok"] or choice not in ("auto", "hyperframes", "graphics/hyperframes"):
+            raise  # another engine's problem: its own error, not HyperFrames'
+
+        g = tools.graphics_status(st)  # HyperFrames not ready (Node too old, not installed): loud, never silent
+        msg = f"graphics: off, {g['reason']}; {len(todo)} card(s) not drawn"
+        log(f"WARNING: {msg}; run: {g['fix']}")
+        ctx.events.notice("warning", msg, fix=g["fix"])
+        skipped += [{"kind": c["kind"], "reason": f"{c['why']}: {g['reason']}", "t": c["out0"]} for c in todo]
+        _record(ctx, {"engine": None, "reason": msg, "cues": [], "skipped": skipped})
+        return
     brand = ctx.profile.section("brand_values")
     extra: dict[str, Any] = {"scale": H / 1080}
     if brand.get("accent_color"):

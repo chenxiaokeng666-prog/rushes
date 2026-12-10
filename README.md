@@ -17,7 +17,7 @@ You steer every decision alongside the agent, or hand it the whole run.</p>
 </p>
 
 <p align="center">
-  <a href="#examples">Examples</a> ·
+  <a href="#example">Example</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#profiles">Profiles</a> ·
   <a href="#tools-per-stage">Tools</a> ·
@@ -26,7 +26,7 @@ You steer every decision alongside the agent, or hand it the whole run.</p>
 </p>
 
 > [!NOTE]
-> **Example videos coming soon:** see [Examples](#examples). Until then, `examples/sample-take/`
+> **Example videos coming soon:** see [Example](#example). Until then, `examples/sample-take/`
 > is a 51-second CC0 take with deliberate retakes, filler and long pauses; Rushes turns it into a 29-second captioned
 > master, a vertical short and thumbnails in about a minute on a laptop CPU.
 
@@ -36,19 +36,17 @@ rushes doctor                                       # what your machine can acce
 rushes run examples/sample-take --profile talking-head
 ```
 
-## Examples
+## Example
 
-Three full videos, each edited by Rushes from about ten minutes of free public raw footage, one per format.
-Each is linked to its unedited source and licence.
+One full video edited by Rushes from a raw public-domain interview (about ten minutes of footage with a data-map
+B-roll), linked to its unedited source and licence. Re-make it with the profile in `examples/profiles/`.
 
-<!-- Placeholder: each slot gets an embedded video (thumbnail linked to the video), the profile used,
-     raw minutes in vs. minutes out, and an attribution line copied from the footage's SOURCE.md. -->
+<!-- Placeholder: an embedded video (thumbnail linked to the video), its build-up reel, the profile used,
+     raw minutes in vs. minutes out, and the attribution line copied from the footage's SOURCE.md. -->
 
-| | Format | Profile | Video | Source footage and licence |
+| Format | Profile | Video | Build-up reel | Source footage and licence |
 |---|---|---|---|---|
-| 1 | _coming soon_ | | | _attribution goes here_ |
-| 2 | _coming soon_ | | | _attribution goes here_ |
-| 3 | _coming soon_ | | | _attribution goes here_ |
+| interview with screen B-roll | _coming soon_ | | | _attribution goes here_ |
 
 ## What it is
 

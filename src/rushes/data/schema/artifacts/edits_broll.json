@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.edits_broll/1",
+  "title": "B-roll vetoes of the take (work/edits_broll.json)",
+  "description": "The broll field of <take>/edits.json alone, copied by the broll stage (only when it holds a veto) so its key follows the vetoes and not every other edit.",
+  "type": "object",
+  "required": [
+    "schema",
+    "broll"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.edits_broll/1"
+    },
+    "broll": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "insert": {
+            "type": "string",
+            "description": "the insert name (the review pack's broll insert)"
+          },
+          "t": {
+            "type": "number",
+            "minimum": 0,
+            "description": "take time (s) of the span's anchor word (the review pack's broll src)"
+          },
+          "hide": {
+            "const": true,
+            "description": "veto the span: the broll stage leaves it out"
+          }
+        },
+        "required": [
+          "insert",
+          "t",
+          "hide"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

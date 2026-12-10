@@ -1,4 +1,4 @@
-# 0017: The UI is a Svelte 5 web app served by `rushes serve`; web first, a desktop shell later
+# 0019: The UI is a Svelte 5 web app served by `rushes serve`; web first, a desktop shell later
 
 ## Status
 Proposed.

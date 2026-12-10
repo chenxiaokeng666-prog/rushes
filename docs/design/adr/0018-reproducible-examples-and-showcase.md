@@ -7,8 +7,8 @@ Proposed
 2026-12-09
 
 ## Context
-The README shows three example videos, each a different format edited from about ten minutes of free public raw
-footage. A video that only says "Rushes made this" proves little. Readers should be able to re-make each example on
+The README shows one example video, an interview edited from about ten minutes of free public raw footage with a
+screen B-roll. A video that only says "Rushes made this" proves little. Readers should be able to re-make each example on
 their own machine and see why every edit happened. Three constraints shape this:
 
 - Raw footage is large (gigabytes per example) and must never be committed to git (ADR 0016, repository size).

@@ -123,16 +123,17 @@ def _resolve(  # noqa: ANN202
     )
 
 
-def plan_family(port: Port, profile, caps: dict | None = None):  # noqa: ANN001, ANN201
+def plan_family(port: Port, profile, caps: dict | None = None, offered: Callable[[Engine], bool] | None = None):  # noqa: ANN001, ANN201
     """(engine id, probed backends, manifest) a run would use for this port: what `rushes doctor` reports.
 
     Same licence gate, ``plugins.allow``, ``<family>.engine`` and ``hardware.accel`` rules as `select`; with ``caps``
-    (from `hardware.detect`) backends the machine does not offer are dropped too.
+    (from `hardware.detect`) backends the machine does not offer are dropped too. ``offered``: as in `_resolve` (an
+    engine a healthy remote worker advertises counts even with no local backend).
     """
     allow = set(profile.get("plugins.allow") or [])
     choice = profile.get(f"{port.family}.engine", "auto") or "auto"
     accel = profile.get("hardware.accel", "auto") or "auto"
-    eng, backends = _resolve(port, choice, allow, accel, None, caps)
+    eng, backends = _resolve(port, choice, allow, accel, None, caps, offered)
     return eng.manifest.id, backends, eng.manifest
 
 

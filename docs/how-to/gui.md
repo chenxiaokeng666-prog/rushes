@@ -43,3 +43,8 @@ cd ui && npm ci && npm run build
 ```
 
 or point `--ui` (or `RUSHES_UI_DIR`) at a built `dist` folder.
+
+Building a wheel (`uv build`) runs the same two npm steps with a private npm cache (`~/.cache/rushes-npm`, or under
+`XDG_CACHE_HOME`), so a `~/.npm` holding root-owned files from an earlier `sudo npm` cannot fail it. Your own
+`npm_config_cache` is respected. If npm still fails, the build names the fix: `npm_config_cache=<a folder you own> uv
+build`, or `sudo chown -R $USER ~/.npm`.

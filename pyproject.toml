@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rushes"
-version = "0.2.0"
+version = "0.3.0rc1"
 description = "Raw footage in, finished video out: a deterministic-first, profile-driven video pipeline for any kind of video, driven by a CLI or an AI agent."
 readme = "README.md"
 requires-python = ">=3.11"

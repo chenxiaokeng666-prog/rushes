@@ -31,3 +31,8 @@ enabled = false            # gentle skin evening, never generative (strength is 
 
 [bokeh]
 enabled = false            # background blur from the matte (needs matte.enabled = true)
+
+[sound]                     # a light bed, ducked 20 dB under the voice; room ambience; subtle SFX on graphics and moves
+music = "auto"
+ambience = "auto"
+sfx = "subtle"

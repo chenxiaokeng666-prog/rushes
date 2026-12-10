@@ -56,6 +56,10 @@ class WindowSources:
     colour: Colour | None = None  # decided once per render; None: untagged default for the output height
     redact: dict[str, dict] = field(default_factory=dict)  # id -> blur box (redact.as_windows), box in source coordinates
     src_size: tuple[int, int] | None = None  # source frame size the redaction boxes are normalised to
+    # a derived picture (a Short): the fit makes the base ``base_size`` (default width x height), then ``post`` (filters
+    # on the assembled base, frames stamped in output time) makes it width x height before overlays and captions
+    base_size: tuple[int, int] | None = None
+    post: list[str] = field(default_factory=list)
     moves: list[Seg] = field(default_factory=list)  # camera moves on the base picture only (output frames)
 
     @property
@@ -99,6 +103,19 @@ def run_chain(inp: str, start: int, frames: int, fps: float, out: str, colour: C
 def output_pts(rate: str, f0: int) -> str:
     """Frame N of a window that starts on output frame ``f0`` is stamped with its output time (captions, overlays)."""
     return f"setpts=(N+{f0})/({rate})/TB"
+
+
+def fade_filters(o: dict) -> str:
+    """Alpha fades of an overlay (``fade = {in, out}`` seconds, inside ``[out0, out1)``), in output time: a crossfade
+    with what lies under it. "" without fades, so every other overlay's graph is unchanged."""
+    fd = o.get("fade") or {}
+    a, b = float(fd.get("in") or 0), float(fd.get("out") or 0)
+    out = ""
+    if a > 0:
+        out += f",fade=t=in:st={float(o['out0']):.6f}:d={a:.6f}:alpha=1"
+    if b > 0:
+        out += f",fade=t=out:st={float(o['out1']) - b:.6f}:d={b:.6f}:alpha=1"
+    return out
 
 
 STILL_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -160,10 +177,13 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         return (
             ";".join([*head, f"[{last}]null{pre}{',' + mv if mv else ''}[pre]"])
             + ";"
-            + fit_chain(S.fit, W, H).replace("[in]", "[pre]")
+            + fit_chain(S.fit, *(S.base_size or (W, H))).replace("[in]", "[pre]")
         )
 
     cur = picture("base", base_chain)
+    if S.post:
+        g.append(f"[{cur}]" + ",".join(S.post) + "[post]")
+        cur = "post"
     if S.cam and S.pip:
         pp = S.pip
         cw = int(W * pp["size"]) // 2 * 2
@@ -185,7 +205,7 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         bx, by = round(float(box["x"]) * W), round(float(box["y"]) * H)
         g.append(
             f"[{i}:v]{cfr_filter(fps)},trim=start_pts={k0}:end_pts={k0 + n},{output_pts(S.rate, w.f0)},"
-            f"scale={bw}:{bh}:flags=lanczos:{S.col.to_rgb_overlay()},format=yuva420p[ov{k}]"
+            f"scale={bw}:{bh}:flags=lanczos:{S.col.to_rgb_overlay()},format=yuva420p{fade_filters(o)}[ov{k}]"
         )
         g.append(f"[{cur}][ov{k}]overlay={bx}:{by}:eof_action=pass:format=auto[c{k}]")
         cur = f"c{k}"
