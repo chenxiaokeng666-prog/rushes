@@ -62,6 +62,13 @@
           "score": {
             "type": "number"
           },
+          "text": {
+            "type": "string"
+          },
+          "text_source": {
+            "type": "string",
+            "description": "configured, local/hosted model tier, transcript-grounded statistic, or deterministic rules."
+          },
           "ocr_320": {
             "type": "number",
             "minimum": 0,
@@ -97,6 +104,24 @@
               "number",
               "null"
             ]
+          },
+          "head_margin": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Full-head side/top margins and chin distance from the lower edge, including the hard pass gate."
+          },
+          "frame_scores": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Auditable picker components: eye-contact method/score, expression energy, pause, sharpness, exposure and motion clarity."
+          },
+          "layout_signature": {
+            "type": "object",
+            "description": "Normalised face and text boxes used with the perceptual hash by the distinct-pattern gate."
           },
           "corner_clear": {
             "type": "boolean"

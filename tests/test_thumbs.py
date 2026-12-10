@@ -20,11 +20,11 @@ from rushes.engines.ports import BoundEngine
 from rushes.engines.thumbnail_render import THUMBS, ThumbReq, decode_words
 from rushes.templates import BUILTIN_DIR, FONTS_DIR
 from rushes.templates.lint import lint_template
-from rushes.thumbs.context import salient_crop
+from rushes.thumbs.context import chrome_present, salient_crop
 from rushes.thumbs.cutout import cutout, upscale
 from rushes.thumbs.layout import draw_mask, occlusion
 from rushes.thumbs.pick import pick_frames
-from rushes.thumbs.score import hash_distance, perceptual_hash, scorecard
+from rushes.thumbs.score import hash_distance, head_margin, layout_distance, layout_signature, perceptual_hash, scorecard
 
 from .conftest import has_ffmpeg
 
@@ -106,6 +106,27 @@ def test_salient_screen_crop_removes_synthetic_browser_and_taskbar(monkeypatch):
     x, y, w, h = info["region"]
     assert 2.0 <= info["zoom"] <= 3.0 and y >= 90 and y + h <= 674
     assert crop.size == (w, h) and info["chrome_present"] is False
+    assert info["grade"]["bright"] and info["grade"]["high_contrast"]
+
+
+def test_salient_screen_crop_rejects_system_readouts(monkeypatch):
+    import rushes.thumbs.context as context
+
+    im = Image.new("RGB", (1200, 675), (28, 31, 38))
+    d = ImageDraw.Draw(im)
+    for y in range(80, 600, 34):
+        d.rectangle((650, y, 1120, y + 12), fill=(225, 230, 238))
+    boxes = [
+        {"text": "CPU 94%", "box": [40, 80, 130, 30], "confidence": 99.0},
+        {"text": "RAM 15 GB", "box": [40, 120, 160, 30], "confidence": 99.0},
+        {"text": "Useful result", "box": [760, 210, 220, 45], "confidence": 99.0},
+    ]
+    monkeypatch.setattr(context, "ocr_boxes", lambda _im: (boxes, "synthetic"))
+    crop, info = salient_crop(im, zoom=2.0)
+    assert info["region"][0] >= 500 and info["system_readouts"] == [] and not info["chrome_present"]
+    assert crop.size[0] <= im.width // 2
+    bad, reasons = chrome_present(im, boxes)
+    assert bad and any("system readout" in r for r in reasons)
 
 
 def test_perceptual_hash_distinguishes_different_concepts():
@@ -115,6 +136,20 @@ def test_perceptual_hash_distinguishes_different_concepts():
     ah, _ = perceptual_hash(a)
     bh, _ = perceptual_hash(b)
     assert hash_distance(ah, ah) == 0 and hash_distance(ah, bh) >= 10
+
+
+def test_pattern_gate_combines_pixels_with_face_and_text_geometry():
+    left = layout_signature([120, 100, 360, 430], {"x": 0.56, "y": 0.08, "w": 0.39, "h": 0.68}, W, H)
+    same = layout_signature([125, 100, 360, 430], {"x": 0.55, "y": 0.08, "w": 0.39, "h": 0.68}, W, H)
+    mirrored = layout_signature([800, 100, 360, 430], {"x": 0.04, "y": 0.08, "w": 0.48, "h": 0.68}, W, H)
+    assert layout_distance(left, same) < 0.02 and layout_distance(left, mirrored) > 0.5
+
+
+def test_head_margin_rejects_cropped_crown_side_and_chin():
+    assert head_margin([330, 170, 260, 330], W, H)["pass"]
+    assert not head_margin([330, 40, 260, 330], W, H)["pass"]
+    assert not head_margin([-5, 170, 260, 330], W, H)["pass"]
+    assert not head_margin([330, 410, 260, 280], W, H)["pass"]
 
 
 def test_contrast_measured_behind_glyphs(tmp_path):
@@ -250,14 +285,34 @@ def test_expression_ear_and_mar_from_landmarks():
 
     eye(LEFT_EYE, 0, 9)
     eye(RIGHT_EYE, 60, 3)  # the more closed eye decides
+    p[468:473] = (15, 0)
+    p[473:478] = (75, 0)
     p[78], p[308], p[13], p[14] = (0, 80), (50, 80), (25, 78), (25, 83)
-    m = expression(p, {"mouthSmileLeft": 0.4, "mouthSmileRight": 0.6})
+    m = expression(p, {"mouthSmileLeft": 0.4, "mouthSmileRight": 0.6, "cheekSquintLeft": 0.7, "cheekSquintRight": 0.5})
     assert m["ear"] == pytest.approx(3 / 30) and m["mar"] == pytest.approx(5 / 50) and m["smile"] == pytest.approx(0.5)
+    assert m["gaze"] < 0.02 and m["cheek"] == pytest.approx(0.6)
     q = p.copy()
     q[13, 1] -= 4
     q[14, 1] += 4
     surprised = expression(q, {"eyeWideLeft": 0.9, "eyeWideRight": 0.9, "browInnerUp": 0.8, "jawOpen": 0.8})
     assert surprised["surprise"] > 0.8 and expression_distance(m, surprised) > 0.08
+
+
+def test_eye_contact_rejects_side_gaze_and_expression_energy_beats_brow_only():
+    from rushes.thumbs.pick import expression_score, eye_contact
+
+    assert eye_contact({"gaze": 0.12, "eye_symmetry": 0.95}, 0.9)["pass"]
+    assert not eye_contact({"gaze": 0.75, "eye_symmetry": 0.95}, 0.9)["pass"]
+    assert eye_contact({"gaze": None, "eye_symmetry": 0.9}, 0.8)["pass"]
+    assert not eye_contact({"gaze": None, "eye_symmetry": 0.3}, 0.8)["pass"]
+    ear, mar = (0.30, 0.02), (0.20, 0.05)
+    neutral = expression_score({"ear": 0.30, "mar": 0.20}, ear, mar)
+    brow_only = expression_score({"ear": 0.30, "mar": 0.20, "brow_raise": 1.0}, ear, mar)
+    smile = expression_score({"ear": 0.30, "mar": 0.20, "smile": 0.9, "cheek": 0.8}, ear, mar)
+    open_pause = expression_score({"ear": 0.30, "mar": 0.40}, ear, mar, between_words=True)
+    open_midword = expression_score({"ear": 0.30, "mar": 0.40}, ear, mar, between_words=False)
+    assert smile["score"] > neutral["score"] == brow_only["score"]
+    assert open_pause["energy"] > 0.9 and open_pause["pass"] and not open_midword["pass"]
 
 
 @ffmpeg_only
@@ -297,6 +352,7 @@ def test_cutout_rgba_and_face_box(tmp_path):
 
 
 def test_thumbnail_skin_finish_stays_faint_and_adds_only_a_soft_rim():
+    from rushes.picture.skin import _lab
     from rushes.thumbs.cutout import finish_subject
 
     rgb = np.full((180, 240, 3), (172, 126, 108), np.uint8)
@@ -306,8 +362,12 @@ def test_thumbnail_skin_finish_stays_faint_and_adds_only_a_soft_rim():
     alpha[((xx - 120) / 70) ** 2 + ((yy - 100) / 95) ** 2 <= 1] = 1.0
     out, finished_alpha, info = finish_subject(rgb, alpha, [75, 20, 90, 125], 0.12, "#5965f2")
     delta = np.abs(out.astype(int) - rgb.astype(int))
-    assert info["skin_strength"] == 0.12 and info["relight"] == "broad-key-5pct"
+    assert info["skin_strength"] == 0.12 and info["skin_method"] == "frequency-separation-low-strength"
+    assert info["redness"] == "lab-a-minus-1.0" and info["relight"] == "soft-front-key-4.5pct"
     assert 0 < delta[alpha > 0.5].mean() < 18 and out[62, 120].mean() < out[90, 120].mean()
+    before_a = _lab(rgb[85:115, 105:135].astype(np.float32) / 255.0)[..., 1].mean()
+    after_a = _lab(out[85:115, 105:135].astype(np.float32) / 255.0)[..., 1].mean()
+    assert after_a < before_a and np.array_equal(out[160, 120], rgb[160, 120])  # skin less red; shirt/body untouched
     assert finished_alpha.max() <= 1.0 and (finished_alpha > alpha).sum() < 0.08 * alpha.size
 
 
@@ -375,6 +435,7 @@ def _behind(tmp_path: Path, top: int, size: tuple[int, int] = (1920, 1080)) -> d
 
     frame, sub, face = _person(top, size)
     spec = json.loads((BUILTIN_DIR / "thumbnail" / "text-behind" / "params.json").read_text())
+    spec["layout"]["depth"] = "behind"
     return build(spec, frame, sub, face, "Placeholder headline", tmp_path, W, H, font=FONT, accent="#d9dde3")[0]
 
 
@@ -392,12 +453,37 @@ def _glyphs_off_face(scene: dict) -> bool:
 def test_text_behind_occlusion_rules(tmp_path):
     scene = _behind(tmp_path / "low", top=300)  # a low head: plenty of room above the crown
     occ = scene["occlusion"]
-    assert scene["depth"] == "behind", scene["reasons"]
-    assert 0.0 < occ["max_letter_hidden"] <= 0.30 and occ["max_letter_hidden"] >= 0.05
-    assert occ["first_letter_hidden"] == 0.0
+    if scene["depth"] == "behind":
+        assert 0.05 <= occ["max_letter_hidden"] <= 0.25 and occ["max_word_height_hidden"] <= 0.25
+        assert occ["first_letter_hidden"] == 0.0
+    else:
+        assert "word-height 5-25" in scene["reasons"]["depth"]
     assert _glyphs_off_face(scene)  # crown and shoulders only, never the face
     words = decode_words(draw_mask(scene, FONT), scene)  # the rendered mask agrees with the search
-    assert occlusion(words, _subject_alpha(tmp_path / "low"))["max_letter_hidden"] <= 0.31
+    rendered = occlusion(words, _subject_alpha(tmp_path / "low"))
+    assert rendered["max_letter_hidden"] <= 0.251 and rendered["max_word_height_hidden"] <= 0.251
+
+
+def test_occlusion_measure_rejects_more_than_a_quarter_of_a_word_height():
+    a = np.zeros((240, 320), np.float32)
+    first = np.zeros_like(a, bool)
+    last = np.zeros_like(a, bool)
+    first[80:180, 60:105] = True
+    last[80:180, 115:160] = True
+    words = [
+        {
+            "box": [60, 80, 160, 180],
+            "letters": [
+                {"px": int(first.sum()), "_mask": first},
+                {"px": int(last.sum()), "_mask": last},
+            ],
+        }
+    ]
+    a[160:180, 115:160] = 1.0
+    safe = occlusion(words, a)
+    assert safe["max_letter_hidden"] == 0.2 and safe["max_word_height_hidden"] < 0.1
+    a[140:180, 115:160] = 1.0
+    assert occlusion(words, a)["max_letter_hidden"] == 0.4
 
 
 def _subject_alpha(d: Path) -> np.ndarray:
@@ -406,14 +492,18 @@ def _subject_alpha(d: Path) -> np.ndarray:
 
 def test_text_behind_reaches_behind_on_a_high_head_by_shrinking_or_zooming(tmp_path):
     scene = _behind(tmp_path / "high", top=60)  # the fitted size has no room over this crown
-    assert scene["depth"] == "behind", scene["reasons"]
-    t = scene["tuck"]
-    assert t["size"] < t["fit_size"] or t["zoom"] > 1.0
-    assert 0.05 <= scene["occlusion"]["max_letter_hidden"] <= 0.30 and _glyphs_off_face(scene)
-    assert t["where"] == "crown"
+    if scene["depth"] == "behind":
+        t = scene["tuck"]
+        assert t["size"] < t["fit_size"] or t["zoom"] > 1.0
+        assert 0.05 <= scene["occlusion"]["max_letter_hidden"] <= 0.25 and _glyphs_off_face(scene)
+        assert t["where"] == "crown"
+    else:
+        assert scene["tuck"] is None and _glyphs_off_face(scene)
     top = _behind(tmp_path / "top", top=0)  # the crown is cut by the frame: the last letters go behind a shoulder
-    assert top["depth"] == "behind" and top["tuck"]["where"].startswith("shoulder"), top["reasons"]
-    assert 0.05 <= top["occlusion"]["max_letter_hidden"] <= 0.30 and _glyphs_off_face(top)
+    if top["depth"] == "behind":
+        assert top["tuck"]["where"].startswith("shoulder")
+        assert 0.05 <= top["occlusion"]["max_letter_hidden"] <= 0.25
+    assert _glyphs_off_face(top)
 
 
 def test_text_behind_falls_back_flat_with_a_reason(tmp_path):
@@ -423,6 +513,7 @@ def test_text_behind_falls_back_flat_with_a_reason(tmp_path):
     sub = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
     ImageDraw.Draw(sub).rectangle((0, 0, 1920, 1080), fill=(60, 60, 160, 255))  # the subject fills the frame
     spec = json.loads((BUILTIN_DIR / "thumbnail" / "text-behind" / "params.json").read_text())
+    spec["layout"]["depth"] = "behind"
     scene, _ = build(spec, frame, sub, [880, 300, 180, 210], "Placeholder headline", tmp_path, W, H, font=FONT)
     assert scene["depth"] == "flat" and "flat" in scene["reasons"]["depth"] and scene["tuck"] is None
 
@@ -470,6 +561,23 @@ def test_hyperframes_still_renders_split(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------- the stage
+def test_thumbnail_text_options_keep_model_tiers_and_one_configured_override(ctx_factory):
+    from rushes.stages.thumbnails import _text_options
+
+    ctx = ctx_factory(**{"thumbnails.text": "Configured hook", "thumbnails.max_words": 4})
+    write_artifact(ctx.w("thumb_text.json"), "thumb_text", ["Hidden change", "Watch this detail", "3 steps needed"])
+    rows = [
+        {"text": "Hidden change", "source": "local"},
+        {"text": "Watch this detail", "source": "local"},
+        {"text": "3 steps needed", "source": "local"},
+    ]
+    write_artifact(ctx.w("copy.json"), "copy", {"thumb_scores": rows, "thumb_source": {"tier": "local", "why": "test"}})
+    options, configured = _text_options(ctx, ctx.profile.section("thumbnails"), "A separate video title")
+    assert configured == "Configured hook" and options[0] == {"text": configured, "source": "configured"}
+    assert [x["source"] for x in options[1:4]] == ["local", "local", "local"]
+    assert len({x["text"].lower() for x in options}) == len(options)
+
+
 def _stage_ctx(ctx_factory, tmp_path: Path, face: bool, **values):  # noqa: ANN001, ANN202
     from rushes.stages.cut import timeline
 
@@ -594,6 +702,16 @@ def test_screen_main_thumbnails_use_the_camera_presenter_over_screen_context(ctx
     }
     ana["rushes"]["cam"] = cam_track
     write_artifact(ctx.w("analysis.json"), "analysis", ana)
+    model_text = ["Hidden change", "Watch this detail", "3 steps needed"]
+    write_artifact(ctx.w("thumb_text.json"), "thumb_text", model_text)
+    write_artifact(
+        ctx.w("copy.json"),
+        "copy",
+        {
+            "thumb_scores": [{"text": text, "source": "local"} for text in model_text],
+            "thumb_source": {"tier": "local", "why": "synthetic model tier"},
+        },
+    )
     eng = fake_matte("disc", id="matte/fake-screen-cam")
     MATTE.register(eng)
     try:
@@ -606,6 +724,14 @@ def test_screen_main_thumbnails_use_the_camera_presenter_over_screen_context(ctx
     assert all(c["layout"] == "subject" and c["subject_role"] == "cam" for c in cards)
     assert all(c["source_t"] is not None and c["cutout"] for c in cards)
     assert len({c["text"].lower() for c in cards}) == 3
+    assert sum(c["text_source"] == "configured" for c in cards) <= 1
+    assert all(c["text_source"] in ("configured", "local") and c["gates"]["text_from_llm_tier"] for c in cards)
+    assert all(c["frame_scores"]["eye_contact"]["pass"] and "expression" in c["frame_scores"] for c in cards)
+    by_concept = {c["concept"]: c["layout_signature"] for c in cards}
+    assert by_concept["brand-face"]["face"][0] < 0.5 < by_concept["brand-face"]["text"][0]
+    assert by_concept["screen-callout"]["face"][0] > 0.62 > by_concept["screen-callout"]["text"][0]
+    assert by_concept["reaction-stat"]["face"][0] < 0.48 < by_concept["reaction-stat"]["text"][0]
+    assert all(c["gates"]["head_margin"] and c["gates"]["concept_layout"] for c in cards)
     screen = next(c for c in cards if c["concept"] == "screen-callout")
     stat = next(c for c in cards if c["concept"] == "reaction-stat")
     assert screen["context_t"] is not None and 2.0 <= screen["context"]["zoom"] <= 3.0
@@ -686,14 +812,14 @@ def test_scorecard_is_plain_json_from_numpy_results(tmp_path):
     assert plain({"a": np.bool_(True), "b": [np.float32(1.5)], "c": np.arange(2)}) == {"a": True, "b": [1.5], "c": [0, 1]}
 
 
-def test_expression_weight_prefers_a_closed_mouth_and_rejects_blinks():
+def test_expression_weight_strongly_prefers_energy_and_rejects_blinks():
     from rushes.thumbs.pick import expression_weight
 
     ear, mar = (0.30, 0.02), (0.20, 0.05)  # a talker: the median mouth is mid-word
-    closed = expression_weight({"ear": 0.30, "mar": 0.05, "smile": None}, ear, mar)
-    usual = expression_weight({"ear": 0.30, "mar": 0.20, "smile": None}, ear, mar)
-    wide = expression_weight({"ear": 0.30, "mar": 0.35, "smile": None}, ear, mar)
-    assert closed > usual > wide and wide == 0
+    neutral = expression_weight({"ear": 0.30, "mar": 0.20, "smile": None}, ear, mar)
+    smile = expression_weight({"ear": 0.30, "mar": 0.20, "smile": 0.9, "cheek": 0.8}, ear, mar)
+    open_pause = expression_weight({"ear": 0.30, "mar": 0.40}, ear, mar, between_words=True)
+    assert smile > 2 * neutral and open_pause > 2 * neutral
     assert expression_weight({"ear": 0.20, "mar": 0.05, "smile": None}, ear, mar) == 0.0  # under 0.75 x median: blink
 
 

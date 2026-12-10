@@ -35,8 +35,8 @@ from ..templates.lint import lint_template
 from ..thumbs.context import salient_crop, tesseract_available
 from ..thumbs.cutout import cutout
 from ..thumbs.layout import build, decode_words, occlusion, public_words
-from ..thumbs.pick import pick_frames
-from ..thumbs.score import FEED_W, hash_distance, perceptual_hash, plain, scorecard
+from ..thumbs.pick import pick_frame_scores, pick_frames
+from ..thumbs.score import FEED_W, hash_distance, layout_distance, layout_signature, perceptual_hash, plain, scorecard
 from ..util import log, run
 
 DIR = "thumbs"
@@ -126,7 +126,14 @@ def _inputs(ctx: Ctx) -> list[Path]:
     fd = ctx.p("brand_values.font_dir")
     tpl += sorted(p for p in Path(fd).iterdir() if p.is_file()) if fd and Path(fd).is_dir() else []
     extra = [_matte_fp_file(ctx)] if int(ctx.p("thumbnails.count", 0) or 0) > 0 else []
-    return [ctx.w(f"{n}.json") for n in names] + [ctx.o("meta.json"), ctx.take / TAKE_EDITS.removeprefix("<take>/")] + tpl + extra
+    optional = [ctx.w("copy.json")] if ctx.w("copy.json").is_file() else []
+    return (
+        [ctx.w(f"{n}.json") for n in names]
+        + optional
+        + [ctx.o("meta.json"), ctx.take / TAKE_EDITS.removeprefix("<take>/")]
+        + tpl
+        + extra
+    )
 
 
 # ------------------------------------------------------------------------------------------------- which times
@@ -235,8 +242,8 @@ def _title(ctx: Ctx) -> str:
     return str((meta.get("snippet") or {}).get("title") or "")
 
 
-def _text_options(ctx: Ctx, T: dict, title: str) -> tuple[list[str], str | None]:
-    """Distinct 2--4 word proposals; a configured override is first but may be assigned to only one concept."""
+def _text_options(ctx: Ctx, T: dict, title: str) -> tuple[list[dict], str | None]:
+    """Distinct 2--4 word proposals with their package/model tier; configured copy is a separate one-use source."""
     configured = None
     ed = (ctx.edits().get("thumbnail") or {}) if (ctx.take / "edits.json").exists() else {}
     if ed.get("text"):
@@ -244,26 +251,31 @@ def _text_options(ctx: Ctx, T: dict, title: str) -> tuple[list[str], str | None]
     elif str(T["text"]) not in ("", "auto"):
         configured = str(T["text"])
     proposed = read_artifact(ctx.w("thumb_text.json"), "thumb_text") if ctx.w("thumb_text.json").exists() else []
-    raw = ([configured] if configured else []) + list(proposed)
+    copy = read_artifact(ctx.w("copy.json"), "copy") if ctx.w("copy.json").exists() else {}
+    sources = {str(row.get("text") or "").lower(): str(row.get("source") or "rules") for row in copy.get("thumb_scores") or []}
+    raw = ([{"text": configured, "source": "configured"}] if configured else []) + [
+        {"text": text, "source": sources.get(str(text).lower(), str((copy.get("thumb_source") or {}).get("tier") or "rules"))}
+        for text in proposed
+    ]
     title_words = {w.lower() for w in re.findall(r"[\w'-]+", title)} - {"a", "the", "i", "my", "to", "of"}
     out = []
-    for text in raw:
-        clean = " ".join(str(text).split()[: int(T["max_words"])])
+    for row in raw:
+        clean = " ".join(str(row["text"]).split()[: int(T["max_words"])])
         words = re.findall(r"[\w$€£%.'-]+", clean)
         if not 2 <= len(words) <= int(T["max_words"]):
             continue
         if {w.lower() for w in words} & title_words and clean != configured:
             continue
-        if clean.lower() not in {x.lower() for x in out}:
-            out.append(clean)
+        if clean.lower() not in {x["text"].lower() for x in out}:
+            out.append({"text": clean, "source": row["source"]})
     # Package normally supplies four; this keeps direct stage tests and old cached artifacts deterministic.
     for text in ("Look closer", "The key detail", "What changed", "The real result", "Before you start"):
         if len(out) >= 6:
             break
         words = set(re.findall(r"[\w'-]+", text.lower()))
-        if words & title_words or text.lower() in {x.lower() for x in out}:
+        if words & title_words or text.lower() in {x["text"].lower() for x in out}:
             continue
-        out.append(text)
+        out.append({"text": text, "source": "rules"})
     return out, (" ".join(configured.split()[: int(T["max_words"])]) if configured else None)
 
 
@@ -386,7 +398,7 @@ def thumbnails(ctx: Ctx) -> None:
     redacted = redaction_windows(ctx, edl["pieces"])
     raw_ana = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else {}
     role = presenter_role(ctx, ing, raw_ana)
-    ana = candidate_analysis(ctx, edl, ing, redacted, role, whole_take=True)
+    ana = candidate_analysis(ctx, edl, ing, redacted, role, whole_take=role == "cam")
     presenter = ana["rushes"][role]
     off = float(presenter.get("offset") or 0.0)
     rush = Path(ing[role])
@@ -394,12 +406,15 @@ def thumbnails(ctx: Ctx) -> None:
     context_rush = Path(ing["main"])
     transcript = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
     pool_n = max(n, n * attempts)
-    picks = pick_frames(ana, rush, pool_n, words=transcript)
+    pick_rows = pick_frame_scores(ana, rush, pool_n, words=transcript)
+    picks = [float(row["t"]) for row in pick_rows]
+    pick_scores = {round(float(row["t"]), 3): row for row in pick_rows}
     backgrounds = context_frames(context_ana, context_rush, pool_n, words=transcript)
     ed = (ctx.edits().get("thumbnail") or {}) if (ctx.take / "edits.json").exists() else {}
     if ed.get("frame") is not None and not any(a <= float(ed["frame"]) <= b for a, b in redacted):
         manual = float(ed["frame"]) + off
         picks = [manual, *[p for p in picks if abs(p - manual) > 0.5]][:pool_n]
+        pick_scores.setdefault(round(manual, 3), {"t": round(manual, 3), "manual": True})
     no_frame_reason = None
     if not picks:
         no_frame_reason = "every presenter frame is inside a redaction window" if redacted else "no usable presenter frame"
@@ -442,23 +457,35 @@ def thumbnails(ctx: Ctx) -> None:
         )
     cuts: dict[float, tuple[Path, dict] | None] = {}
     chosen_hashes: list[str] = []
+    chosen_signatures: list[dict] = []
     chosen_texts: set[str] = set()
+    configured_used = 0
     cards = []
     zooms = [float(v) for v in T.get("context_zoom", [2.0, 3.0])]
     min_hash = int(T.get("min_phash_distance", 10))
     for i in range(n):
         name, tdir, spec = tdirs[i % len(tdirs)]
         concept = str(spec.get("concept") or ("brand-face", "screen-callout", "reaction-stat")[i % 3])
-        pool = [x for x in texts if configured is None or i == 0 or x != configured]
+        llm_active = any(x["source"] in ("local", "hosted") for x in texts)
+        pool = [x for x in texts if x["source"] != "configured" or (i == 0 and configured_used == 0)]
+        if concept != "reaction-stat" and stat_text:
+            pool = [x for x in pool if x["text"].lower() != stat_text.lower()]
         if concept == "reaction-stat" and stat_text:
-            pool = [stat_text, *[x for x in pool if x.lower() != stat_text.lower()]]
+            matched = next((x for x in texts if x["text"].lower() == stat_text.lower()), None)
+            stat_record = matched or {"text": stat_text, "source": "transcript"}
+            pool = [stat_record, *[x for x in pool if x["text"].lower() != stat_text.lower()]]
+        else:
+            stat_record = None
+        pool = [x for x in pool if " ".join(re.findall(r"[\w$€£%'-]+", x["text"].lower())) not in chosen_texts]
         if not pool:
-            pool = [""]
+            pool = [{"text": "", "source": "none"}]
         history, best = [], None
         for attempt in range(max(1, attempts)):
             t = picks[(i + attempt * max(1, n)) % len(picks)] if picks else None
+            frame_score = pick_scores.get(round(t, 3)) if t is not None else None
             context_t = backgrounds[(i + attempt) % len(backgrounds)] if backgrounds else None
-            text = stat_text if concept == "reaction-stat" and stat_text else pool[(i + attempt) % len(pool)]
+            text_record = stat_record if stat_record is not None else pool[(i + attempt) % len(pool)]
+            text, text_source = text_record["text"], text_record["source"]
             cdir = work / f"cand_{i + 1}" / f"attempt_{attempt + 1}"
             frame_img = subject = face_px = cut_info = context_info = focus = None
             reason = no_frame_reason or base_reason
@@ -541,33 +568,59 @@ def thumbnails(ctx: Ctx) -> None:
                 "face_range": T["face_range"],
                 "face_box": scene["face_box"],
                 "require_face": True,
+                "shoulder_crop": concept == "reaction-stat",
             }
             card = scorecard(png, rendered_words, spec_s)
             sub_a = np.asarray(Image.open(assets["subject.png"]))[..., 3] / 255.0 if scene.get("subject") else None
             occ = occlusion(rendered_words, sub_a) if scene["depth"] == "behind" else scene["occlusion"]
-            if occ["max_letter_hidden"] > 0.30 or occ["first_letter_hidden"] > 0:
+            if occ["max_letter_hidden"] > 0.25 or occ["max_word_height_hidden"] > 0.25 or occ["first_letter_hidden"] > 0:
                 card["fails"].append("occlusion")
             phash, phash_engine = perceptual_hash(png)
             distances = [hash_distance(phash, old) for old in chosen_hashes]
+            signature = layout_signature(scene["face_box"], scene["text_box"], W, H)
+            signature_distances = [layout_distance(signature, old) for old in chosen_signatures]
             normalized = " ".join(re.findall(r"[\w$€£%'-]+", text.lower()))
             title_words = set(re.findall(r"[\w$€£%'-]+", title.lower())) - {"a", "the", "i", "my", "to", "of"}
             text_words = set(normalized.split())
+            fb = signature["face"]
+            tb = signature["text"]
+            concept_layout = bool(
+                fb
+                and (
+                    (concept == "brand-face" and fb[0] < 0.50 and tb[0] > 0.60)
+                    or (concept == "screen-callout" and fb[0] > 0.62 and tb[0] < 0.62)
+                    or (concept == "reaction-stat" and fb[0] < 0.48 and tb[0] > 0.58)
+                )
+            )
+            configured_ok = text_source != "configured" or configured_used == 0
+            tier_ok = not llm_active or text_source in ("local", "hosted", "configured")
+            grade = (context_info or {}).get("grade") or {}
             gates = {
                 "face_present": scene["layout"] == "subject" and scene["face_box"] is not None,
                 "face_size": card["face_h"] is not None
                 and float(T["face_range"][0]) <= card["face_h"] <= float(T["face_range"][1]),
-                "depth_layered": scene["depth"] == "behind"
-                and 0.05 <= occ["max_letter_hidden"] <= 0.30
-                and occ["first_letter_hidden"] == 0.0,
+                "head_margin": bool((card.get("head_margin") or {}).get("pass")),
+                "depth_layered": scene["depth"] == "flat"
+                or (
+                    0.05 <= occ["max_letter_hidden"] <= 0.25
+                    and occ["max_word_height_hidden"] <= 0.25
+                    and occ["first_letter_hidden"] == 0.0
+                ),
                 "no_os_chrome": context_info is None or not context_info["chrome_present"],
-                "screen_context": concept != "screen-callout" or context_info is not None,
+                "screen_context": concept != "screen-callout"
+                or (context_info is not None and 2.0 <= context_info["zoom"] <= 3.0),
+                "screen_grade": concept != "screen-callout" or bool(grade.get("bright") and grade.get("high_contrast")),
                 "text_2_to_4_words": 2 <= len(normalized.split()) <= int(T["max_words"]),
                 "text_unique": bool(normalized) and normalized not in chosen_texts,
+                "configured_text_once": configured_ok,
+                "text_from_llm_tier": tier_ok,
                 "complements_title": not bool(text_words & title_words),
                 "ocr_320": card["ocr_320"] == 1.0,
                 "ocr_168": card["ocr_168"] == 1.0,
                 "text_contrast": (card["contrast_min"] or 0.0) >= float(T["min_contrast"]),
-                "distinct_pattern": not distances or min(distances) >= min_hash,
+                "distinct_pattern": (not distances or min(distances) >= min_hash)
+                and (not signature_distances or min(signature_distances) >= 0.18),
+                "concept_layout": concept_layout,
                 "stat_grounded": concept != "reaction-stat"
                 or (stat_source is not None and NUMBER.match(text.split()[0]) is not None),
             }
@@ -583,18 +636,22 @@ def thumbnails(ctx: Ctx) -> None:
                 occlusion=occ,
                 engine=engine.manifest.id,
                 text=text,
+                text_source=text_source,
                 source_t=round(t, 3) if t is not None else None,
                 context_t=round(context_t, 3) if context_t is not None and concept == "screen-callout" else None,
                 subject_role=role if scene["layout"] == "subject" else None,
                 cutout=cut_info,
                 face_reason=reason if scene["layout"] == "text" else None,
                 context=context_info,
+                frame_scores=frame_score,
                 marker=scene.get("marker"),
                 stat_source=stat_source if concept == "reaction-stat" else None,
                 gates=gates,
                 perceptual_hash=phash,
                 perceptual_hash_engine=phash_engine,
                 perceptual_hash_distances=distances,
+                layout_signature=signature,
+                layout_signature_distances=signature_distances,
                 word_boxes=public_words(rendered_words),
                 _png=str(png),
             )
@@ -604,6 +661,8 @@ def thumbnails(ctx: Ctx) -> None:
                     "source_t": card["source_t"],
                     "context_t": card["context_t"],
                     "text": text,
+                    "text_source": text_source,
+                    "frame_scores": frame_score,
                     "gates": gates,
                     "fails": card["fails"],
                     "score": card["score"],
@@ -621,7 +680,10 @@ def thumbnails(ctx: Ctx) -> None:
         chosen["regenerated"] = len(history) - 1
         cards.append(chosen)
         chosen_hashes.append(chosen["perceptual_hash"])
+        chosen_signatures.append(chosen["layout_signature"])
         chosen_texts.add(" ".join(re.findall(r"[\w$€£%'-]+", chosen["text"].lower())))
+        if chosen["text_source"] == "configured":
+            configured_used += 1
     cards.sort(key=lambda c: (c["pass"], c["score"]), reverse=True)
     for k, c in enumerate(cards, 1):
         dst = ctx.o(f"thumbnail_{k}.jpg")

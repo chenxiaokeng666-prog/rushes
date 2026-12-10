@@ -5,24 +5,26 @@ time** (the analysis track is in take time; the rush's ``offset`` is added back)
 
 With a face track (the ``analyze`` stage):
 
-1. **Eye contact relative to this take's median pose.** A camera beside the screen gives a speaker a constant yaw,
-   so "looking at the viewer" is the pose the speaker holds most, not yaw 0. Each face sample's distance from the
-   median yaw and pitch, in units of the take's own spread (MAD, floored at ``POSE_FLOOR``), gives a Gaussian
-   ``look``; samples under ``MIN_LOOK`` are dropped.
+1. **Eye contact, as a hard gate.** Iris position inside both eye outlines is used when Face Landmarker provides it.
+   Otherwise head yaw/pitch is combined with bilateral eye-region symmetry; pose-only is the last deterministic
+   fallback. A camera beside the screen may give the take a small constant yaw, so pose combines absolute frontalness
+   with distance from the take's usual lens pose. A frame that fails eye contact is never returned.
 2. **Candidates spread over the take:** the take is cut into ``CANDIDATES`` time bins and each bin keeps its best
    sample (look, face size, and a bonus when the moment is a pause between words or just after a sentence end, from
    ``words``, where the mouth is at rest); a candidate within ``GAP_SNAP_S`` of a word gap moves into it.
-3. **Eyes open, mouth at rest, relative to the take.** ``measure(t, rgb)`` returns ``{ear, mar, smile}`` for a
+3. **Eyes open and an energetic expression, relative to the take.** ``measure(t, rgb)`` returns EAR, MAR, iris gaze,
+   eye symmetry, smile, cheek raise and surprise/open-mouth energy. The take's medians make this speaker's normal
+   expression the baseline. A blink is rejected. A wide mouth during speech is rejected, but an open mouth in a real
+   transcript pause is treated as animation; smile and raised cheeks are strongly preferred. Raised brows alone do
+   not count as energy.
    decoded frame. EAR is the smaller eye aspect ratio of the two eyes (the six-point formula on MediaPipe Face
    Landmarker points 33/160/158/133/153/144 and 362/385/387/263/373/380), MAR the inner-lip gap over the mouth width
    (points 13-14 over 78-308), smile the landmarker's mouthSmile blendshapes. The take's median and MAD of EAR and MAR
    come from a sparse sample of ``SAMPLE`` face frames plus the candidates. A candidate with EAR under ``EAR_REJECT``
    x median is rejected (a blink or a squint), the rest are weighted by ``clip(EAR / median, 0, 1)``; MAR above
-   median + 2 robust spreads (mid-word, mouth wide) is rejected, and below that the mouth term rises as the mouth
-   closes (``MOUTH_SLOPE`` per spread, between ``MOUTH_MIN`` and ``MOUTH_MAX``: a talker's median mouth is mid-word, so
-   "at rest" is below it); smile adds up to ``SMILE_BONUS``. Each candidate first moves to the best of ``NUDGE_S``
-   offsets by this weight (a mouth closes and opens within a word).
-4. Ranked by near-frontal pose x eyes x mouth x smile/surprise x pause x sharpness x exposure x motion clarity. The
+   median + three robust spreads is rejected unless it falls in a transcript pause. Each candidate first moves to
+   the best of ``NUDGE_S`` offsets by this weight.
+4. Ranked by eye-contact squared x expression-energy squared x pause x sharpness x exposure x motion clarity. The
    first pass keeps expressions apart by a normalised landmark/blendshape embedding as well as ``MIN_GAP_S``; only
    when the take has no three distinct expressions does it fill from the remaining flattering frames. Each pick is
    then refined to the best of the ``REFINE`` source frames on either side by EAR (mouth penalty kept).
@@ -53,12 +55,8 @@ SAMPLE = 16  # face frames sampled across the take for the EAR / MAR medians
 SCORE_W = 320  # sharpness is measured at this width
 MEASURE_W = 960  # frames are decoded this wide for the landmarker
 EAR_REJECT = 0.75
-MOUTH_SLOPE = 0.25  # per robust spread: a closed mouth gains, an open one loses (a talker's median is mid-word)
-MOUTH_MIN, MOUTH_MAX = 0.5, 1.5
 MOUTH_SPREAD_FLOOR = 0.005  # landmark noise must not make a nearly constant mouth's MAD hypersensitive
 NUDGE_S = (-0.4, -0.2, 0.0, 0.2, 0.4)  # each candidate also tries these offsets (mouths change within a word)
-SMILE_BONUS = 0.2
-SURPRISE_BONUS = 0.12
 PAUSE_BONUS = 1.25
 GAP_MIN_S = 0.12  # a pause between words at least this long counts
 SENTENCE_TAIL_S = 0.6  # this long after a sentence-ending word counts as a pause
@@ -67,6 +65,8 @@ REFINE = 2  # source frames on either side tried when refining a pick
 EXPRESSION_DISTANCE = 0.08  # RMS distance of normalised landmark/blendshape vectors
 YAW_FRONTAL = 0.35
 PITCH_FRONTAL = 0.5
+IRIS_GAZE_MAX = 0.42  # iris-centre displacement in eye-half-widths; beyond this is a definite side-look
+EYE_SYMMETRY_MIN = 0.55
 
 LEFT_EYE = (33, 160, 158, 133, 153, 144)
 RIGHT_EYE = (362, 385, 387, 263, 373, 380)
@@ -128,21 +128,50 @@ def ear6(p: np.ndarray, idx: tuple[int, ...]) -> float:
 
 
 def expression(points: np.ndarray, blend: dict[str, float] | None = None) -> dict:
-    """EAR, MAR, smile/surprise and a scale-free expression embedding from Face Landmarker points."""
-    ear = min(ear6(points, LEFT_EYE), ear6(points, RIGHT_EYE))
+    """Eye/mouth geometry, iris gaze, expressive blendshapes and a scale-free landmark embedding."""
+    ears = (ear6(points, LEFT_EYE), ear6(points, RIGHT_EYE))
+    ear = min(ears)
     width = float(np.linalg.norm(points[78] - points[308]))
     mar = float(np.linalg.norm(points[13] - points[14])) / width if width > 1e-6 else 0.0
-    smile = surprise = None
+    symmetry = min(ears) / max(ears) if max(ears) > 1e-6 else None
+    gaze = None
+    if len(points) >= 478:
+        offsets = []
+        for eye, iris in ((LEFT_EYE, range(468, 473)), (RIGHT_EYE, range(473, 478))):
+            a, b = points[eye[0]], points[eye[3]]
+            half = 0.5 * float(np.linalg.norm(a - b))
+            if half <= 1e-6:
+                continue
+            centre = (a + b + points[eye[1]] + points[eye[2]] + points[eye[4]] + points[eye[5]]) / 6
+            ic = points[list(iris)].mean(0)
+            offsets.append(float(np.linalg.norm(ic - centre)) / half)
+        if len(offsets) == 2:
+            gaze = float(np.mean(offsets))
+    smile = surprise = cheek = jaw_open = brow_raise = None
     if blend:
         smile = (blend.get("mouthSmileLeft", 0.0) + blend.get("mouthSmileRight", 0.0)) / 2
+        cheek = (blend.get("cheekSquintLeft", 0.0) + blend.get("cheekSquintRight", 0.0)) / 2
         eye_wide = (blend.get("eyeWideLeft", 0.0) + blend.get("eyeWideRight", 0.0)) / 2
-        surprise = (eye_wide + blend.get("browInnerUp", 0.0) + blend.get("jawOpen", 0.0)) / 3
+        jaw_open = blend.get("jawOpen", 0.0)
+        brow_raise = blend.get("browInnerUp", 0.0)
+        surprise = (eye_wide + jaw_open) / 2  # raised brows alone are not an expressive thumbnail
     centre = (points[33] + points[263]) / 2
     scale = max(1e-6, float(np.linalg.norm(points[33] - points[263])))
     idx = (10, 33, 133, 159, 145, 263, 362, 386, 374, 61, 291, 78, 308, 13, 14, 152)
     embedding = ((points[list(idx)] - centre) / scale).reshape(-1).astype(float).tolist()
-    embedding += [float(smile or 0.0), float(surprise or 0.0)]
-    return {"ear": ear, "mar": mar, "smile": smile, "surprise": surprise, "embedding": embedding}
+    embedding += [float(smile or 0.0), float(cheek or 0.0), float(surprise or 0.0)]
+    return {
+        "ear": ear,
+        "mar": mar,
+        "gaze": gaze,
+        "eye_symmetry": symmetry,
+        "smile": smile,
+        "cheek": cheek,
+        "jaw_open": jaw_open,
+        "brow_raise": brow_raise,
+        "surprise": surprise,
+        "embedding": embedding,
+    }
 
 
 def _landmarker_measure() -> Measure | None:
@@ -199,7 +228,8 @@ def _yunet_measure() -> Measure | None:
             patch = g[max(0, y - r) : y + r, max(0, x - r) : x + r]
             if patch.size:
                 opens.append(float(np.abs(np.diff(patch, axis=0)).mean()))  # lids and iris: vertical luma steps
-        return {"ear": min(opens) if opens else None, "mar": None, "smile": None}
+        symmetry = min(opens) / max(opens) if len(opens) == 2 and max(opens) > 1e-6 else None
+        return {"ear": min(opens) if opens else None, "mar": None, "gaze": None, "eye_symmetry": symmetry, "smile": None}
 
     measure.name = "yunet-points"  # type: ignore[attr-defined]
     return measure
@@ -317,27 +347,69 @@ def _src_fps(rush: str) -> float:
         return 25.0
 
 
-def expression_weight(m: dict | None, ear: tuple | None, mar: tuple | None) -> float:
-    """0 = rejected (eyes closing), else the eyes x mouth x smile weight relative to the take."""
+def eye_contact(m: dict | None, pose: float) -> dict:
+    """Hard eye-contact decision and score: iris first, pose plus eye symmetry as the fallback."""
+    symmetry = None if not m else m.get("eye_symmetry")
+    gaze = None if not m else m.get("gaze")
+    if gaze is not None:
+        score = float(np.exp(-0.5 * (float(gaze) / 0.26) ** 2) * np.sqrt(max(0.0, pose)))
+        return {
+            "pass": bool(float(gaze) <= IRIS_GAZE_MAX and pose >= 0.20),
+            "score": score,
+            "method": "iris-landmarks",
+            "iris_offset": round(float(gaze), 4),
+            "eye_symmetry": None if symmetry is None else round(float(symmetry), 4),
+        }
+    sym_ok = symmetry is None or float(symmetry) >= EYE_SYMMETRY_MIN
+    sym_score = 0.82 if symmetry is None else float(np.clip(symmetry, 0.0, 1.0))
+    return {
+        "pass": bool(pose >= MIN_LOOK and sym_ok),
+        "score": float(pose * sym_score),
+        "method": "pose-eye-symmetry" if symmetry is not None else "pose-only",
+        "iris_offset": None,
+        "eye_symmetry": None if symmetry is None else round(float(symmetry), 4),
+    }
+
+
+def expression_score(m: dict | None, ear: tuple | None, mar: tuple | None, *, between_words: bool = False) -> dict:
+    """Expression gate and strong energy score; neutral is valid but deliberately loses to animation."""
     if not m:
-        return 1.0
-    w = 1.0
+        return {"pass": True, "score": 0.72, "energy": 0.0, "eyes": None, "mouth_rel": None}
+    eyes = 1.0
     if ear and m.get("ear") is not None:
         r = m["ear"] / ear[0] if ear[0] > 1e-9 else 1.0
         if r < EAR_REJECT:
-            return 0.0
-        w *= float(np.clip(r, 0.0, 1.0))
+            return {"pass": False, "score": 0.0, "energy": 0.0, "eyes": round(float(r), 4), "mouth_rel": None}
+        eyes = float(np.clip(r, 0.0, 1.0))
+    mouth_rel = None
+    mouth_energy = 0.0
     if mar and m.get("mar") is not None:
         spread = max(mar[1], MOUTH_SPREAD_FLOOR, 0.05 * mar[0])
         rel = (m["mar"] - mar[0]) / spread  # 0 = this speaker's usual mouth, negative = more closed
-        w *= float(np.clip(1.0 - MOUTH_SLOPE * rel, MOUTH_MIN, MOUTH_MAX))
-        if rel > 2:
-            return 0.0  # hard reject: a thumbnail never keeps a clearly mid-word mouth merely for diversity
-    if m.get("smile") is not None:
-        w *= 1.0 + SMILE_BONUS * float(np.clip(m["smile"], 0.0, 1.0))
-    if m.get("surprise") is not None:
-        w *= 1.0 + SURPRISE_BONUS * float(np.clip(m["surprise"], 0.0, 1.0))
-    return w
+        mouth_rel = float(rel)
+        if rel > 3.0 and not between_words:
+            return {"pass": False, "score": 0.0, "energy": 0.0, "eyes": round(eyes, 4), "mouth_rel": round(rel, 4)}
+        if between_words:
+            mouth_energy = float(np.clip((rel - 0.2) / 2.3, 0.0, 1.0))
+    energy = max(
+        float(np.clip(m.get("smile") or 0.0, 0.0, 1.0)),
+        float(np.clip(m.get("cheek") or 0.0, 0.0, 1.0)),
+        float(np.clip(m.get("surprise") or 0.0, 0.0, 1.0)),
+        mouth_energy,
+    )
+    score = eyes * (0.72 + 1.28 * energy)
+    return {
+        "pass": True,
+        "score": float(score),
+        "energy": round(energy, 4),
+        "eyes": round(eyes, 4),
+        "mouth_rel": None if mouth_rel is None else round(mouth_rel, 4),
+    }
+
+
+def expression_weight(m: dict | None, ear: tuple | None, mar: tuple | None, *, between_words: bool = False) -> float:
+    """Compatibility scalar for callers/tests; ``expression_score`` supplies the auditable components."""
+    return float(expression_score(m, ear, mar, between_words=between_words)["score"])
 
 
 def expression_distance(a: dict | None, b: dict | None) -> float | None:
@@ -357,9 +429,16 @@ def expression_distance(a: dict | None, b: dict | None) -> float | None:
 def pick_frames(
     analysis: dict, rush: Path, n: int, words: list[dict] | None = None, measure: Measure | None | bool = True
 ) -> list[float]:
-    """Up to ``n`` rush times of eyes-to-camera, eyes-open, mouth-at-rest, sharp real frames (see the module doc).
+    """Up to ``n`` rush times of eyes-to-camera, eyes-open, energetic sharp real frames (see the module doc).
     ``words``: the take's words (take time) for pause preference; ``measure``: an expression measure, ``True`` for
     `default_measure`, ``None``/``False`` for none."""
+    return [float(row["t"]) for row in pick_frame_scores(analysis, rush, n, words, measure)]
+
+
+def pick_frame_scores(
+    analysis: dict, rush: Path, n: int, words: list[dict] | None = None, measure: Measure | None | bool = True
+) -> list[dict]:
+    """The same picks as :func:`pick_frames`, with the auditable components used to rank every returned frame."""
     if n <= 0:
         return []
     r = _rush_entry(analysis, rush)
@@ -382,10 +461,21 @@ def pick_frames(
     scores = frame_scores(rush, [round(t + off, 3) for t in cand])
     bonus = {round(t + off, 3): (PAUSE_BONUS if pause_at(t, words) else 1.0) for t in cand}
     ranked = sorted(scores, key=lambda t: -scores[t]["q"] * bonus.get(t, 1.0))
-    return _spaced(ranked, n, MIN_GAP_S) or ranked[:1]
+    selected = _spaced(ranked, n, MIN_GAP_S) or ranked[:1]
+    return [
+        {
+            "t": round(t, 3),
+            "total": round(scores[t]["q"] * bonus.get(t, 1.0), 4),
+            "eye_contact": {"pass": False, "score": 0.0, "method": "no-face"},
+            "expression": {"pass": False, "score": 0.0, "energy": 0.0},
+            "pause": bonus.get(t, 1.0) > 1.0,
+            **{k: round(float(scores[t][k]), 4) for k in ("sharpness", "exposure", "motion_clarity")},
+        }
+        for t in selected
+    ]
 
 
-def _pick_faces(faces: list[dict], rush: Path, n: int, off: float, words: list[dict] | None, meas: Measure | None) -> list[float]:
+def _pick_faces(faces: list[dict], rush: Path, n: int, off: float, words: list[dict] | None, meas: Measure | None) -> list[dict]:
     looks = look_scores(faces)
     t0, t1 = float(faces[0]["t"]), float(faces[-1]["t"])
     span = max(1e-6, t1 - t0)
@@ -425,51 +515,68 @@ def _pick_faces(faces: list[dict], rush: Path, n: int, off: float, words: list[d
         ms = [m_at(t) for t in sample]
         ear = _stats([m["ear"] for m in ms if m and m.get("ear") is not None])
         mar = _stats([m["mar"] for m in ms if m and m.get("mar") is not None])
+
+    def scored(t: float, lk: float) -> tuple[float, dict, dict | None]:
+        m = m_at(t)
+        contact = eye_contact(m, lk)
+        pause = pause_at(t, words)
+        expr = expression_score(m, ear, mar, between_words=pause)
+        rgb = frame(t)
+        if rgb is None or not contact["pass"] or not expr["pass"]:
+            return 0.0, {}, m
+        q = quality(rgb)
+        pause_weight = PAUSE_BONUS if pause else 1.0
+        total = contact["score"] ** 2 * expr["score"] ** 2 * pause_weight * max(0.01, q["q"])
+        record = {
+            "t": round(t + off, 3),
+            "total": round(float(total), 4),
+            "pose": round(float(lk), 4),
+            "eye_contact": contact,
+            "expression": expr,
+            "pause": pause,
+            **{k: round(float(q[k]), 4) for k in ("sharpness", "exposure", "motion_clarity")},
+        }
+        return float(total), record, m
+
     if meas and ear:
         nudged = []
         for lk, t in cand:
             opts = [round(t + d, 3) for d in NUDGE_S if t + d >= 0]
-            best = max(
-                opts,
-                key=lambda u: (expression_weight(m_at(u), ear, mar) * (PAUSE_BONUS if pause_at(u, words) else 1.0), -abs(u - t)),
-            )
+            best = max(opts, key=lambda u: (scored(u, lk)[0], -abs(u - t)))
             nudged.append((lk, best))
         cand = nudged
     ranked = []
     for lk, t in cand:
-        rgb = frame(t)
-        if rgb is None:
+        total, record, measured_at = scored(t, lk)
+        if total <= 0:
             continue
-        w = expression_weight(m_at(t), ear, mar)
-        if w <= 0:
-            continue
-        pause = PAUSE_BONUS if pause_at(t, words) else 1.0
-        ranked.append((lk * w * pause * quality(rgb)["q"], t, m_at(t)))
+        ranked.append((total, t, measured_at, record, lk))
     ranked.sort(key=lambda x: -x[0])
     # First keep both time and expression apart. A second pass fills from the remaining flattering frames when the
     # speaker simply did not make enough different expressions; absence of landmarks never costs a candidate.
-    picks: list[float] = []
+    picks: list[tuple[float, dict, float]] = []
     picked_m: list[dict | None] = []
-    for _score, t, m in ranked:
+    for _score, t, m, record, lk in ranked:
         distances = [expression_distance(m, old) for old in picked_m]
-        if all(abs(t - old) >= MIN_GAP_S for old in picks) and all(d is None or d >= EXPRESSION_DISTANCE for d in distances):
-            picks.append(t)
+        if all(abs(t - old[0]) >= MIN_GAP_S for old in picks) and all(d is None or d >= EXPRESSION_DISTANCE for d in distances):
+            picks.append((t, record, lk))
             picked_m.append(m)
         if len(picks) == n:
             break
     if len(picks) < n:
-        for _score, t, m in ranked:
-            if t not in picks and all(abs(t - old) >= MIN_GAP_S for old in picks):
-                picks.append(t)
+        for _score, t, m, record, lk in ranked:
+            if all(t != old[0] for old in picks) and all(abs(t - old[0]) >= MIN_GAP_S for old in picks):
+                picks.append((t, record, lk))
                 picked_m.append(m)
             if len(picks) == n:
                 break
     if meas and ear:
         dt = 1.0 / _src_fps(str(rush))
         refined = []
-        for t in picks:
+        for t, record, lk in picks:
             opts = [t + k * dt for k in range(-REFINE, REFINE + 1)]
-            best = max(opts, key=lambda u: (expression_weight(m_at(u), ear, mar), -abs(u - t)))
-            refined.append(round(best, 3) if expression_weight(m_at(best), ear, mar) > 0 else t)
+            best = max(opts, key=lambda u: (scored(u, lk)[0], -abs(u - t)))
+            total, better, _m = scored(best, lk)
+            refined.append((best, better, lk) if total > 0 else (t, record, lk))
         picks = refined
-    return [round(t + off, 3) for t in picks]
+    return [record for _t, record, _lk in picks]

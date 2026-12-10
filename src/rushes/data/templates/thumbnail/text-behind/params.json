@@ -3,7 +3,7 @@
   "kind": "thumbnail",
   "concept": "reaction-stat",
   "licence": "Apache-2.0",
-  "description": "A distinct reaction close-up with one transcript-backed number or statistic tucked behind the shoulder.",
+  "description": "A close-up reaction face on the left with one huge transcript-backed number or statistic on the right.",
   "params": {
     "headline": {
       "type": "string",
@@ -18,26 +18,26 @@
   },
   "layout": {
     "face": {
-      "cx": 0.5,
-      "cy": 0.62,
-      "h": 0.4
+      "cx": 0.28,
+      "cy": 0.57,
+      "h": 0.54
     },
     "text": {
-      "x": 0.04,
-      "y": 0.04,
-      "w": 0.92,
-      "h": 0.4,
-      "max_size": 0.24,
+      "x": 0.53,
+      "y": 0.08,
+      "w": 0.42,
+      "h": 0.68,
+      "max_size": 0.27,
       "lines": 2,
-      "align": "center",
-      "valign": "top"
+      "align": "right",
+      "valign": "center"
     },
     "panel": {
-      "side": "top",
-      "from": 0.1,
-      "to": 0.55
+      "side": "right",
+      "from": 0.38,
+      "to": 0.7
     },
-    "depth": "behind",
+    "depth": "flat",
     "tuck": 0.35
   },
   "colors": {

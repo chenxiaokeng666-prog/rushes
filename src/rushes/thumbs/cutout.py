@@ -8,8 +8,9 @@ the filmed pixels. ``info``: ``engine``, ``backend``,
 ``coverage`` (subject share of the frame), ``bbox`` (``[x0, y0, x1, y1]`` px of alpha > 0.5, None when empty),
 ``face`` (``[x, y, w, h]`` px of the largest face found on the still by the first available ``face`` engine, else
 None) and ``reason`` when there is no usable subject. Thumbnail callers may request ``skin_strength``: the skin
-stage's deterministic frequency-separation retouch is then reused at a deliberately faint strength, followed by a
-small exposure/saturation grade and an alpha-derived rim. These are ordinary pixel operations, never face synthesis.
+stage's deterministic frequency-separation retouch is then reused at a deliberately faint strength. A mild Lab a*
+pull, warm grade and soft frontal key are masked to the face; the rest of the subject is unchanged apart from an
+alpha-derived rim. These are ordinary pixel operations, never face synthesis.
 
 ``upscale(img, factor, detect)`` is the only way Rushes enlarges a picture for a thumbnail (a screenshot region in a
 callout card): plain Lanczos, no model, and it refuses (``RushesError``) a picture in which ``detect`` finds a face,
@@ -94,6 +95,16 @@ def _face_skin_mask(shape: tuple[int, int], face: list[float], alpha: np.ndarray
     return np.clip(out * alpha, 0.0, 1.0)
 
 
+def _face_oval_mask(shape: tuple[int, int], face: list[float], alpha: np.ndarray) -> np.ndarray:
+    """Soft full-face mask for the grade/key; unlike the skin mask it includes eyes and lips but never shirt/background."""
+    H, W = shape
+    x, y, w, h = (float(v) for v in face)
+    m = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(m).ellipse((x + 0.02 * w, y - 0.06 * h, x + 0.98 * w, y + 1.02 * h), fill=255)
+    out = ndi.gaussian_filter(np.asarray(m, np.float32) / 255.0, max(0.8, 0.018 * w))
+    return np.clip(out * alpha, 0.0, 1.0)
+
+
 def finish_subject(
     rgb: np.ndarray,
     alpha: np.ndarray,
@@ -101,30 +112,45 @@ def finish_subject(
     skin_strength: float,
     accent: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Faint skin finish, gentle grade/relight and an alpha-derived rim for a real filmed subject."""
-    out = np.asarray(rgb, np.uint8)
+    """Faint frequency-separation skin finish and face-only colour/key, plus an alpha-derived rim."""
+    out = np.asarray(rgb, np.uint8).copy()
     strength = float(np.clip(skin_strength, 0.0, THUMB_SKIN_MAX))
     skin_used = False
+    skin = oval = None
     if face is not None and strength > 0:
-        from ..picture.skin import retouch  # noqa: PLC0415
+        from ..picture.skin import _lab, _rgb, retouch  # noqa: PLC0415
 
-        mask = _face_skin_mask(alpha.shape, face, alpha)
-        if mask.max() > 0:
-            out = retouch(out, np.dstack([mask, 0.65 * mask]), max(1.0, float(face[2])), strength, 0.25)
+        skin = _face_skin_mask(alpha.shape, face, alpha)
+        oval = _face_oval_mask(alpha.shape, face, alpha)
+        if skin.max() > 0:
+            out = retouch(out, np.dstack([skin, 0.65 * skin]), max(1.0, float(face[2])), strength, 0.25)
             skin_used = True
-    f = out.astype(np.float32) / 255.0
-    solid = alpha > 0.35
-    mean = float((f[solid] @ np.array([0.2126, 0.7152, 0.0722])).mean()) if solid.any() else 0.5
-    gain = float(np.clip(0.48 / max(mean, 1e-3), 0.94, 1.08))
-    f = np.clip((f - 0.5) * 1.035 + 0.5, 0, 1) * gain
-    luma = f @ np.array([0.2126, 0.7152, 0.0722])
-    f = np.clip(luma[..., None] + 1.035 * (f - luma[..., None]), 0, 1)
-    # A five-percent broad key light, strongest on the upper-left, preserves all local face detail.
-    yy, xx = np.mgrid[0 : alpha.shape[0], 0 : alpha.shape[1]].astype(np.float32)
-    relight = 1.0 + 0.05 * (1.0 - 0.6 * xx / max(1, alpha.shape[1] - 1) - 0.4 * yy / max(1, alpha.shape[0] - 1))
-    f = np.clip(f * relight[..., None], 0, 1)
-    graded = np.rint(f * 255).astype(np.uint8)
-    out = np.where(solid[..., None], graded, out)
+    gain = 1.0
+    if face is not None and oval is not None and oval.max() > 0:
+        f = out.astype(np.float32) / 255.0
+        weight = float(oval.sum())
+        mean = float(((f @ np.array([0.2126, 0.7152, 0.0722])) * oval).sum() / max(weight, 1e-6))
+        gain = float(np.clip(0.50 / max(mean, 1e-3), 0.97, 1.05))
+        graded = np.clip((f - 0.5) * 1.02 + 0.5, 0, 1) * gain
+        warm = _lab(np.clip(graded, 0, 1))
+        warm[..., 2] += 0.6  # warmth in b*, without adding the redness the following a* pull removes
+        graded = np.clip(_rgb(warm), 0, 1)
+        # A soft, centred frontal key: no invented eye glint or face content, only a broad <= 4.5 % lift.
+        x, y, w, h = (float(v) for v in face)
+        yy, xx = np.mgrid[0 : alpha.shape[0], 0 : alpha.shape[1]].astype(np.float32)
+        key = np.exp(-(((xx - (x + 0.5 * w)) / max(1.0, 0.72 * w)) ** 2 + ((yy - (y + 0.43 * h)) / max(1.0, 0.82 * h)) ** 2))
+        graded = np.clip(graded * (1.0 + 0.045 * key[..., None]), 0, 1)
+        f = f * (1 - oval[..., None]) + graded * oval[..., None]
+        out = np.rint(f * 255).astype(np.uint8)
+    if skin_used and skin is not None:
+        # Apply the explicit a* pull after the warm/key grade so every skin pixel ends with a mild redness reduction.
+        f = out.astype(np.float32) / 255.0
+        lab = _lab(f)
+        a_pull = min(1.2, 1.0 * strength / 0.12)
+        lab[..., 1] -= skin * a_pull
+        corrected = np.clip(_rgb(lab), 0, 1)
+        f = f * (1 - skin[..., None]) + corrected * skin[..., None]
+        out = np.rint(f * 255).astype(np.uint8)
     grow = ndi.maximum_filter(alpha, size=max(3, 2 * round(alpha.shape[0] / 240) + 1))
     rim = ndi.gaussian_filter(np.clip(grow - alpha, 0, 1), max(0.8, alpha.shape[0] / 720)) * 0.32
     color = np.array(ImageColor.getrgb(accent or "#ffffff"), np.float32)
@@ -136,8 +162,12 @@ def finish_subject(
         rim_alpha.astype(np.float32),
         {
             "skin_strength": round(strength, 3) if skin_used else 0.0,
+            "skin_method": "frequency-separation-low-strength" if skin_used else "off",
+            "redness": "lab-a-minus-1.0" if skin_used else "off",
+            "warmth": "face-only-lab-b-plus-0.6" if skin_used else "off",
             "grade_gain": round(gain, 3),
-            "relight": "broad-key-5pct",
+            "relight": "soft-front-key-4.5pct" if skin_used else "off",
+            "region": "face-only" if skin_used else "none",
             "rim": "alpha-32pct",
         },
     )

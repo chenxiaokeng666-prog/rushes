@@ -40,7 +40,7 @@
       "from": 0.3,
       "to": 0.62
     },
-    "depth": "behind",
+    "depth": "flat",
     "tuck": 0.25
   },
   "colors": {
