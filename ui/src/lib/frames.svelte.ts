@@ -1,7 +1,7 @@
 // Store of the live scrub (#22): the frames each stage of the current run rendered so far, by output time.
 //
 // Two sources, by capability:
-// - `frame_history` (GUI2 ask, not in serve yet): the server keeps every live frame and lists them, so a page opened
+// - `frame_history` (serve since GUI3): the server keeps every live frame and lists them, so a page opened
 //   mid-run can scrub from the start. On each new frame the list is re-read (debounced).
 // - Without it: each frame is copied into a blob as its `frame` event arrives (serve overwrites work/live/<stage>.jpg),
 //   so the page can scrub back through what it saw. Frames replayed on connect are older than the file on disk and

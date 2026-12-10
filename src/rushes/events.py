@@ -14,9 +14,12 @@ line; it never fails the run. Outside a run every call is a no-op, so stages can
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import io
 import json
 import os
+import stat
 import sys
 import threading
 import time
@@ -38,6 +41,7 @@ NOTICE_KINDS = ("warning", "notice")
 LIVE_DIR = "live"  # work/live/<stage>.jpg: the latest live frame of each stage
 LIVE_WIDTH = 480
 LIVE_QUALITY = 70
+KEEP_MAX = 600  # live frames kept per stage and run (work/live/<stage>/<k>.jpg, about 30 KB each) for the studio's scrub
 FRAME_EVERY_S = 1.5  # at most one live frame per stage in this many seconds
 _IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 _VIDEO = {".mp4", ".mkv", ".mov", ".webm"}
@@ -107,6 +111,74 @@ def open_target(spec: str) -> TextIO:
         raise RushesError("usage", f"--events {spec}: cannot write ({e.strerror})", fix=fix) from None
 
 
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+# Live frames are written only where folders can be walked without following links (openat-style, POSIX). Elsewhere
+# (Windows) there are no live frames: writing or clearing them by path could be sent outside the run by a link.
+LIVE_SAFE = bool(_NOFOLLOW and _DIRECTORY and os.open in os.supports_dir_fd and os.mkdir in os.supports_dir_fd)
+
+
+def _own_dir(parent: int, name: str, *, replace_link: bool) -> int:
+    """A descriptor of the folder ``name`` in the folder ``parent``, never following a link: made when missing; a
+    link (or a file) there is removed and replaced by a real folder when ``replace_link``, else ``OSError``."""
+    try:
+        st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        if not replace_link:
+            raise OSError(f"{name} is not a folder of the run (a link?)")
+        os.unlink(name, dir_fd=parent)  # the link itself, never what it points to
+        st = None
+    if st is None:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, dir_fd=parent)
+    return os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=parent)
+
+
+def _live_fd(outdir: Path) -> int:
+    """A descriptor of ``<outdir>/work/live``, walked from the run folder without following a link: a linked
+    ``work/`` is refused (``OSError``: no live frames for that run), a linked ``work/live`` is replaced (the live
+    folder is the engine's own)."""
+    run = os.open(outdir, os.O_RDONLY | _DIRECTORY)
+    try:
+        work = _own_dir(run, "work", replace_link=False)
+    finally:
+        os.close(run)
+    try:
+        return _own_dir(work, LIVE_DIR, replace_link=True)
+    finally:
+        os.close(work)
+
+
+def _write_at(dfd: int, name: str, data: bytes) -> None:
+    """Write ``data`` as ``name`` in the folder ``dfd``: a temporary file then a rename over it (a link named
+    ``name`` is replaced, never written through)."""
+    tmp = f".{name}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o644, dir_fd=dfd)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+    finally:
+        os.close(fd)
+    os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+
+
+def _keep_copy(live: int, stage: str, data: bytes, k: int) -> None:
+    """``data`` as ``live/<stage>/<k>.jpg`` (k 0 first clears the folder's older ``*.jpg``), all through descriptors
+    that follow no link: a ``<stage>`` link is replaced by a real folder."""
+    dfd = _own_dir(live, stage, replace_link=True)
+    try:
+        if k == 0:
+            for old in os.listdir(dfd):
+                if old.endswith(".jpg"):
+                    os.unlink(old, dir_fd=dfd)  # unlinks a link itself; never follows it
+        _write_at(dfd, f"{k}.jpg", data)
+    finally:
+        os.close(dfd)
+
+
 class Events:
     """The emitter a run's ``Ctx`` carries. Thread-safe; every method is a no-op outside a run."""
 
@@ -126,6 +198,7 @@ class Events:
         self._started = 0
         self._last_progress = float("-inf")
         self._last_frame: dict[str, float] = {}
+        self._kept: dict[str, int] = {}  # frames kept so far per stage in this run (the frame history)
         self._devices: set[tuple] = set()
 
     # ------------------------------------------------------------------------------------------------ transport
@@ -194,7 +267,7 @@ class Events:
                     self._work = None
             self._run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
             self._seq, self._t_run, self._stages, self._stage, self._started = 0, _clock(), list(stages), None, 0
-            self._last_frame, self._devices = {}, set()
+            self._last_frame, self._devices, self._kept = {}, set(), {}
             self.emit("run_start", None, stages=list(stages), take=take, outdir=str(outdir), profile=profile)
 
     def refused(self, outdir: Path, stages: list[str], err: RushesError, *, take: str, profile: str) -> None:
@@ -359,18 +432,44 @@ class Events:
                 return
             self._last_frame[stage] = now
         dst = outdir / "work" / LIVE_DIR / f"{stage}.jpg"
+        if not LIVE_SAFE:
+            return
         try:
             img = _live_image(source, t, alpha, t if alpha_t is None else alpha_t)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
-            img.save(tmp, "JPEG", quality=LIVE_QUALITY)
-            os.replace(tmp, dst)
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=LIVE_QUALITY)
+            data = buf.getvalue()
+            live = _live_fd(outdir)
         except Exception as e:  # noqa: BLE001 (a live frame is a convenience)
             log(f"events: no live frame for {stage} ({type(e).__name__}: {e})")
             return
+        try:
+            try:
+                _write_at(live, f"{stage}.jpg", data)
+            except OSError as e:
+                log(f"events: no live frame for {stage} ({e})")
+                return
+            kept = self._keep(live, stage, data)
+        finally:
+            os.close(live)
         with self._lock:
             if self._stage == stage:
-                self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece)
+                extra = {"kept": kept} if kept is not None else {}
+                self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece, **extra)
+
+    def _keep(self, live: int, stage: str, data: bytes) -> int | None:
+        """Keep a copy of a live frame as work/live/<stage>/<k>.jpg (k from 0 per stage and run; the first frame of a
+        stage in a run clears the stage's older copies), at most ``KEEP_MAX`` per stage. Returns k, or None."""
+        k = self._kept.get(stage, 0)
+        if k >= KEEP_MAX:
+            return None
+        try:
+            _keep_copy(live, stage, data, k)
+        except OSError as e:
+            log(f"events: live frame of {stage} not kept ({e})")
+            return None
+        self._kept[stage] = k + 1
+        return k
 
     def considering(self, message: str, candidates: list, criteria: list[str] | None = None, scores: list | None = None) -> None:
         """Agent mind (DESIGN North Star): options the running stage is weighing, the criteria and a score per option."""

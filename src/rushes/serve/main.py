@@ -1,11 +1,12 @@
 """``rushes serve``: the local API and web UI (v0.3 D2). Needs the ``serve`` extra (``pip install 'rushes[serve]'``).
 
-Binds 127.0.0.1 (or, opt-in, a private LAN address), requires a per-process session token on every request, checks
-Host and Origin, confines every path under ``--root``, and makes no network call. See docs/reference/serve.md.
+Binds 127.0.0.1 (or, opt-in, a private LAN address), requires a root-scoped session token on every request, checks Host
+and Origin, confines every path under ``--root``, and makes no network call. See docs/reference/serve.md.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -14,7 +15,22 @@ import sys
 from pathlib import Path
 
 from ..contract import RushesError
+from ..util import user_data_dir
 from .guard import TOKEN_BYTES, allowed_hosts, check_bind, is_lan
+from .tokens import load_or_create
+
+
+def token_path(root: Path) -> Path:
+    """Private token file for the canonical served root, named by its path digest rather than leaking the path."""
+    canonical = os.path.normcase(os.path.realpath(root))
+    root_id = hashlib.sha256(os.fsencode(canonical)).hexdigest()
+    return user_data_dir() / "serve" / "tokens" / root_id
+
+
+def server_token(root: Path, *, new: bool = False) -> str:
+    """Load this root's stable server token, or atomically create/rotate it with mode 0600."""
+    path = token_path(root)
+    return load_or_create(path, new=new, generate=lambda: secrets.token_urlsafe(TOKEN_BYTES))
 
 
 def ui_dir(given: str | None) -> Path | None:
@@ -68,12 +84,13 @@ def serve(args) -> int:  # noqa: ANN001
         raise RushesError("usage", f"cannot bind {host}:{args.port} ({e.strerror})", fix="pick another --port, or 0") from None
     sock.listen(64)
     port = sock.getsockname()[1]
-    token = secrets.token_urlsafe(TOKEN_BYTES)
+    token = server_token(root, new=args.new_token)
     hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     url = f"http://{hp}/?t={token}"
     cfg = Config(
         root=root,
         token=token,
+        token_file=token_path(root),
         hosts=allowed_hosts(host, port),
         port=port,
         ui_dir=ui_dir(args.ui),

@@ -123,6 +123,10 @@
             "enum": [
               "right",
               "left",
+              "bottom-right",
+              "bottom-left",
+              "top-right",
+              "top-left",
               "hidden"
             ]
           },
@@ -138,6 +142,10 @@
             "additionalProperties": {
               "type": "number"
             }
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why this corner was selected (face yaw, busyness, or an explicit profile override)."
           }
         }
       }
@@ -170,7 +178,11 @@
           "corner": {
             "enum": [
               "right",
-              "left"
+              "left",
+              "bottom-right",
+              "bottom-left",
+              "top-right",
+              "top-left"
             ]
           },
           "style": {
@@ -204,6 +216,9 @@
             "items": {
               "type": "integer"
             }
+          },
+          "reason": {
+            "type": "string"
           }
         }
       }
@@ -215,6 +230,37 @@
     "score_error": {
       "type": "string",
       "description": "Why the screen could not be read for corner scoring (every corner then counts as calm)."
+    },
+    "dissolves": {
+      "type": "array",
+      "description": "Cuts inside a B-roll presenter card that got the 2-frame dissolve (the cut covers the moves planned under a screen+cam span).",
+      "items": {
+        "type": "object",
+        "required": [
+          "f",
+          "broll"
+        ],
+        "properties": {
+          "f": {
+            "type": "integer",
+            "description": "Output frame of the first frame after the cut."
+          },
+          "broll": {
+            "type": "string"
+          },
+          "overlay": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The card clip it is drawn in; null when no card is drawn there (nothing to cover)."
+          },
+          "frames": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false
+      }
     }
   }
 }

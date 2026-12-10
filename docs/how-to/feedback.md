@@ -31,14 +31,27 @@ Copy ids (and, to be safe, `rev` and `key`) from `work/draft/review.json`:
 | `removed:` (a sentence left out) | keeps it (`keep`, and out of `cut`) | nothing |
 | `chapter:` | drops it from the chapter list (no chapters left: `plan.chapters = false`) | `title` |
 | `caption:` | hides the cue (`captions` `{t, hide}`) | `text` |
-| `graphic:<kind>:` | hides the card (`graphics` `{kind, anchor, hide}`) | `params` (merged into the card's text), `hold` (seconds), `place` (`top-left`, `top-right`, `bottom-left`, `bottom-right`, `top-center`, `bottom-center`, `center`) |
+| `graphic:<kind>:` | hides the card (`graphics` `{kind, anchor, hide}`) | `params` (merged into the card's text), `hold` (seconds), `place` (`top-left`, `top-right`, `bottom-left`, `bottom-right`, `top-center`, `bottom-center`, `center`), `time` (output seconds) |
 | `overlay:<kind>:` | turns the owner stage off (`profile` `"<owner>.enabled": false`): every overlay of that stage | `params`: keys of the owner's profile section, e.g. `{"style": "circle"}` (again for every overlay of that stage) |
-| `move:` | vetoes the camera move: edits.json `moves` `{kind, t, hide}`; the moves stage leaves it out (a vetoed punch-in leaves its jump cut uncovered) | not supported |
+| `move:` | vetoes the camera move: edits.json `moves` `{kind, t, hide}`; the moves stage leaves it out (a vetoed punch-in leaves its jump cut uncovered) | `params`: `{"centre": [x, y], "scale": s}` (either or both; x, y 0-1 of the picture, s 1-3): edits.json `moves` `{kind, t, centre, scale}`. The moves stage keeps the move and its id and frames it there, within the source's headroom and inside the picture; a push-in or Ken Burns changes only its end framing |
 | `sfx:` | mutes that sound: `profile` `"sound.sfx_mute"` gets the id | not supported |
 | `music:` | no music: `profile` `"sound.music": "none"` (every section; to swap a track, set `sound.music`) | not supported |
 | `ambience:` | no ambience bed: `profile` `"sound.ambience": "none"` | not supported |
 
 `approve` changes nothing; it is recorded. The schema is `src/rushes/data/schema/artifacts/feedback.json`.
+
+A top-level `profile` sets per-take profile values, for example `{"captions.position": 0.82}` (where the captions'
+last line sits, as a share of the height). Only the keys the studio may set (`rushes.setkeys.SAFE_SET_KEYS`) are
+taken; they go to edits.json `profile`.
+
+`edits.json` belongs to the take, so every profile shares it: `rushes feedback apply` waits for no one. It answers
+`locked` while a run of the take (any profile) or another apply is using it; run it again when that is done. The
+lock is `<take>/.edits.lock` with a reader file per run in `<take>/.edits.lock.d/` (a file left by a run that died
+is removed by the next apply).
+
+`rushes feedback save my-take --file feedback.json` (or `--file -` for stdin, at most 1 MiB) checks a document before writing it:
+the schema, each id once, every decision against the current review pack and the profile keys and values. `rushes
+feedback show my-take` prints the current one. The studio writes feedback this way.
 
 ## 2. Apply it
 
@@ -88,9 +101,9 @@ You can write them by hand too:
 
 - `captions: [{"t": 1.53, "text": "New words"}, {"t": 7.2, "hide": true}]`: `t` is the take time of the source word
   the cue starts on (the pack's caption `src`). The cue keeps its source words, so its id stays and its rev changes.
-- `graphics: [{"kind": "link-card", "t": 20.6, "hide": true}, {"kind": "lower-third", "sid": 0, "hold": 3.0}]`:
+- `graphics: [{"kind": "link-card", "t": 20.6, "hide": true}, {"kind": "lower-third", "sid": 0, "hold": 3.0}, {"kind": "subscribe", "sid": 4, "time": 42.5}]`:
   matched by kind and the graphics stage's anchor (`sid` with `k` for a card from `overlays`, `t` for a spoken link,
-  `"end": true` for the end card).
+  `"end": true` for the end card). `time` moves the graphic in output time without changing that anchor.
 - `profile: {"camoverlay.style": "circle"}`: per-take profile values, layered after `--set` for every command on the
   take (overriding a `--set` key logs a warning). edits.json may come from an agent or someone else, so only the
   reviewed creative and quality keys in `rushes.setkeys.SAFE_SET_KEYS` are accepted (the same list agents and serve

@@ -27,7 +27,7 @@ export class TakeRuns {
     } catch {
       return;
     }
-    // serve does not send `updated` yet (GUI2 ask A1): read each run's stage times once from its status.
+    // an older serve does not send `updated`: read each run's stage times once from its status.
     // Status is always asked for a named profile (#17: serve answers a bare status for "talking-head").
     await Promise.all(
       this.rows.map(async (r) => {

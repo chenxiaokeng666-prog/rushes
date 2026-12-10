@@ -53,7 +53,7 @@ Times are seconds. `src*` is take (source) time, `out*` and `t*` are output time
 | `trims` | a word-level trim inside a kept sentence (`work/trims.json`: filler, repeat, false start), cut or kept | `rush`, `reason`, `text` (its words), `action` (`cut`/`keep`), `why`, `src0`, `src1` (the words), `cut0`, `cut1` (the span removed, cut only), `ref` (the `trim:<rush>:<ms0>-<ms1>` anchor) |
 | `chapters` | a chapter | `t`, `title`, `plan_sid` (the planned sentence, its anchor), `sid` (the kept sentence it opens on), `src` |
 | `captions` | a caption cue | `t0`, `t1`, `text` (one line per row), `src`, `placement` (`baseline`, `style`, `box`) when placed |
-| `graphics` | a graphics card | `kind`, `template`, `params`, `out0`, `out1`, `f0`, `f1`, `src`, `box`, `clip`, `ref` (the stage's own `gfx-NNN-kind` id) |
+| `graphics` | a graphics card | `kind`, `template`, `params`, `reason`, `out0`, `out1`, `f0`, `f1`, `src`, `box`, `clip`, `ref` (the stage's own `gfx-NNN-kind` id) |
 | `overlays` | an overlay of another stage (the camera card) | `kind`, `owner`, `out0`, `out1`, `src0`, `src1`, `box`, `ref` |
 | `sound` | a soundscape choice (only when the soundscape made any): the music per section, the ambience bed, each SFX | `kind` (`music`, `ambience`, `sfx`), `choice` (track, source or SFX asset; `none`), `out0`, `out1`, `reason`, `ref` (the id in `work/audio.json` or `work/sfx.json`), `candidates` (what was weighed) |
 | `broll` | a B-roll span (`work/broll.json`), present when the broll stage placed any | `kind` and `insert` (the insert name), `phrase`, `layout`, `out0`, `out1`, `src` (take time of the anchor word), `reason`, `ref` (the stage's own id) |
@@ -72,7 +72,7 @@ Where the entries come from:
 - **A caption's `src`** is the take-time start of the source word the cue starts on. When that word starts before its
   piece (the cut clips its head), `src` is the word's real start, before the piece.
 - **Graphics** come from `work/graphics.json`, not from their overlay file, so each card is listed once with its
-  template and text. The graphics stage records what each card is tied to (`anchor`: a sentence, with the card's
+  template, text and placement reason. The graphics stage records what each card is tied to (`anchor`: a sentence, with the card's
   ordinal there for an `edits.json` card; the take time of a spoken word; or the end). A card with nothing to tie it
   to has no `anchor` and is snapped (below).
 - **Overlays** of a stage that the profile switches off are left out, as the render leaves them out. An overlay

@@ -229,6 +229,7 @@ class Worker:
             have = part.stat().st_size if part.exists() else 0
             if offset != have:
                 raise EngineError("bad_input", f"upload offset {offset} but {have} bytes received so far")
+            self._room(sha, have + len(data), part)
             with open(part, "ab") as f:
                 f.write(data)
             self.stats["chunks"] += 1
@@ -245,11 +246,33 @@ class Worker:
             self._evict(keep=sha)
             return done.stat().st_size
 
-    def _evict(self, keep: str) -> None:
+    def _room(self, sha: str, size: int, part: Path) -> None:
+        """Make room for ``sha`` growing to ``size`` bytes: completed and partial uploads together stay within
+        ``max_blob_gb`` (older completed blobs are evicted first); otherwise the upload is refused."""
+        cap = self.max_blob_bytes
+        if size > cap:
+            part.unlink(missing_ok=True)
+            raise EngineError("bad_input", f"file is larger than the worker's blob store (max_blob_gb = {cap / 1e9:g})")
+
+        def used() -> int:
+            return sum(p.stat().st_size for p in self.blobs.iterdir() if p != part and p.is_file())
+
+        if used() + size <= cap:
+            return
+        have = part.stat().st_size if part.exists() else 0
+        self._evict(keep=sha, budget=cap - (size - have))  # its counted total includes this part's ``have`` bytes
+        if used() + size > cap:
+            raise EngineError(
+                "unavailable", f"worker blob store full: other uploads in progress use it (max_blob_gb = {cap / 1e9:g})"
+            )
+
+    def _evict(self, keep: str, budget: int | None = None) -> None:
         files = sorted((p for p in self.blobs.iterdir() if SHA_RE.match(p.name)), key=lambda p: p.stat().st_mtime)
-        total = sum(p.stat().st_size for p in files)
+        parts = sum(p.stat().st_size for p in self.blobs.iterdir() if p.name.endswith(".part") and p.is_file())
+        total = sum(p.stat().st_size for p in files) + parts  # partial uploads count, and are not evicted here
+        limit = self.max_blob_bytes if budget is None else budget
         for p in files:
-            if total <= self.max_blob_bytes:
+            if total <= limit:
                 break
             if p.name == keep:
                 continue
@@ -312,6 +335,9 @@ class Worker:
         ctx = EngineCtx(backend=backend, scratch=out, params=params, log=lambda s: emit({"log": str(s)[:500]}))
         try:
             with self.gpu, self.keep_awake():
+                reason = self.busy_check()  # again: the owner may have started a GPU program while this job waited
+                if reason:
+                    raise EngineError("unavailable", f"worker busy: {reason}")
                 self.stats["runs"] += 1
                 t0 = time.monotonic()
                 try:

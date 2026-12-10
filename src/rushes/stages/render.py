@@ -31,7 +31,7 @@ from ..render.compose import (
     encode_delivery,
     join_audio,
 )
-from ..render.moves_io import load_segments, moves_input
+from ..render.moves_io import load_dissolves, load_segments, moves_input
 from ..render.windows import limit_runs, split_windows
 from ..timeline import from_dicts, output_fps
 from ..util import log
@@ -174,6 +174,7 @@ def window_path(
         fontsdir=ctx.p("brand_values.font_dir") or None,
         colour=colour,
         moves=load_moves(ctx),
+        dissolves=load_dissolves(ctx),
     )
     rd = ctx.w(RENDER_DIR)
     for old in [*rd.glob("window_*"), *rd.glob("intro*"), *rd.glob("outro*"), *rd.glob("joined*"), *rd.glob("audio*")]:
@@ -265,6 +266,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         float(ing.get("offsets", {}).get("main", 0.0)),
         colour,
         load_moves(ctx),
+        load_dissolves(ctx),
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)
     used = fastpath.encode(ctx, graph, inputs, master_audio(ctx), fps, frames, ctx.o("master.mp4"), colour)

@@ -42,7 +42,8 @@ def test_safe_set_keys_are_reviewed_creative_keys():
             for word in ("path", "url", "environment", "glob", "template", "ffmpeg", "file"):
                 assert not re.search(r"\b" + word, desc.lower()), (key, word)
         elif typ == "array":
-            assert extra.get("items", {}).get("type") in ("number", "array"), key
+            items = extra.get("items", {})
+            assert items.get("type") in ("number", "array") or (items.get("type") == "string" and items.get("enum")), key
 
 
 @pytest.mark.parametrize(

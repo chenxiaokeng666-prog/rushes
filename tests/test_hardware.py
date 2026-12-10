@@ -143,6 +143,9 @@ def test_ort_session_disables_cpu_arena(monkeypatch, tmp_path):
     class Opts:
         enable_cpu_mem_arena = True
 
+        def add_session_config_entry(self, k, v):
+            pass
+
     class Sess:
         def __init__(self, path, sess_options=None, providers=None):
             seen.update(path=path, arena=sess_options.enable_cpu_mem_arena, providers=providers)
@@ -167,21 +170,55 @@ def test_ort_session_disables_cpu_arena(monkeypatch, tmp_path):
     assert seen["providers"] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
-def _fake_ort(monkeypatch, available: list[str], active: list[str] | None):
-    """A fake onnxruntime whose sessions report ``active`` providers (None: whatever was requested)."""
+def _fake_ort(monkeypatch, available: list[str], active: list[str] | None, raises: str = ""):
+    """A fake onnxruntime whose sessions report ``active`` providers (None: whatever was requested); ``raises``: the
+    error session creation fails with when CPU fallback is disabled. Returns the options of the last session."""
+    last = {}
 
     class Opts:
         enable_cpu_mem_arena = True
 
+        def __init__(self):
+            self.config = {}
+            last["opts"] = self
+
+        def add_session_config_entry(self, k, v):
+            self.config[k] = v
+
     class Sess:
         def __init__(self, path, sess_options=None, providers=None):
+            if raises and sess_options.config.get("session.disable_cpu_ep_fallback") == "1":
+                raise RuntimeError(raises)
             self.providers = list(providers or [])
+            self.opts = sess_options
+            self.runs = 0
+            last["sess"] = self
+
+        def run(self, outputs, feeds):
+            self.runs += 1
+            return ["out"]
+
+        def end_profiling(self):
+            """The profile of the runs so far: ``last["profile"](runs)`` gives each run's node events."""
+            events, ts = [], 0
+            for _ in range(self.runs):
+                nodes, dur = last["profile"]()
+                events.append({"cat": "Session", "name": "model_run", "ts": ts, "dur": dur})
+                for name, provider, d in nodes:
+                    events.append({"cat": "Node", "name": f"{name}_kernel_time", "ts": ts + 1, "dur": d,
+                                   "args": {"op_name": name.split("_")[0], "provider": provider}})  # fmt: skip
+                ts += dur + 10
+            path = Path(last["dir"]) / f"profile-{id(self)}.json"
+            path.write_text(json.dumps(events))
+            last["profiled"] = True
+            return str(path)
 
         def get_providers(self):
             return list(active) if active is not None else self.providers
 
     fake = types.SimpleNamespace(SessionOptions=Opts, InferenceSession=Sess, get_available_providers=lambda: available)
     monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    return last
 
 
 def test_ort_session_silent_cpu_fallback_is_unavailable(monkeypatch, tmp_path):
@@ -474,3 +511,83 @@ def test_cgroup_v1_reads_the_process_memory_path(tmp_path):
     proc.write_text("7:memory:/user/job\n3:cpu:/user/job\n")
     gb, where = hardware.cgroup_limit_gb(str(proc), str(root))
     assert gb == pytest.approx(5.0) and where.endswith("memory/user/job/memory.limit_in_bytes")
+
+
+def _profiled(monkeypatch, tmp_path, nodes, dur=1000):
+    """A CUDA session whose runs place ``nodes`` [(name, provider, us)] and take ``dur`` us each; returns (sess, logs)."""
+    last = _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], None)
+    last.update(dir=tmp_path, profile=lambda: (nodes, dur))
+    logs: list[str] = []
+    monkeypatch.setattr(hardware, "log", logs.append)
+    return hardware.ort_session(tmp_path / "m.onnx", ["cuda"]), logs, last
+
+
+G, C = "CUDAExecutionProvider", "CPUExecutionProvider"
+
+
+def test_ort_gpu_session_allows_a_few_cpu_nodes_and_names_them(monkeypatch, tmp_path):
+    """CUDA listed first can still put nodes on the CPU. A small share of the run time is allowed but logged with the
+    node names; the profile is read once (the second run, past warm-up) and profiling then stops."""
+    for k in ("RUSHES_ORT_CPU_NODES", "RUSHES_ORT_MAX_CPU_SHARE"):
+        monkeypatch.delenv(k, raising=False)
+    sess, logs, last = _profiled(monkeypatch, tmp_path, [("Conv_1", G, 700), ("Shape_2", C, 20), ("Gather_3", C, 10)])
+    assert last["opts"].enable_profiling is True
+    for _ in range(4):
+        assert sess.run(None, {}) == ["out"]
+    assert last.get("profiled") and not list(tmp_path.glob("profile-*.json"))  # read, then removed
+    assert any("Shape_2" in s and "Gather_3" in s and "3.0 %" in s for s in logs), logs
+    sess, logs, _ = _profiled(monkeypatch, tmp_path, [("Conv_1", G, 700)])
+    for _ in range(3):
+        sess.run(None, {})
+    assert not any("CPU" in s for s in logs), logs
+
+
+def test_ort_gpu_session_with_too_much_cpu_time_is_unavailable(monkeypatch, tmp_path):
+    """Above ``RUSHES_ORT_MAX_CPU_SHARE`` (default 5 % of the run time) the GPU session fails as ``unavailable``;
+    the share is configurable, and ``RUSHES_ORT_CPU_NODES=1`` lifts the limit."""
+    for k in ("RUSHES_ORT_CPU_NODES", "RUSHES_ORT_MAX_CPU_SHARE"):
+        monkeypatch.delenv(k, raising=False)
+    nodes = [("Conv_1", G, 500), ("GridSample_2", C, 200)]
+    sess, _, _ = _profiled(monkeypatch, tmp_path, nodes)
+    sess.run(None, {})
+    with pytest.raises(EngineError) as e:
+        sess.run(None, {})
+    assert e.value.kind == "unavailable" and "GridSample_2" in str(e.value) and "20" in str(e.value)
+    assert "RUSHES_ORT_MAX_CPU_SHARE" in (e.value.fix or "")
+    monkeypatch.setenv("RUSHES_ORT_MAX_CPU_SHARE", "0.25")
+    sess, _, _ = _profiled(monkeypatch, tmp_path, nodes)
+    for _ in range(3):
+        sess.run(None, {})
+    monkeypatch.delenv("RUSHES_ORT_MAX_CPU_SHARE")
+    monkeypatch.setenv("RUSHES_ORT_CPU_NODES", "1")
+    sess, logs, _ = _profiled(monkeypatch, tmp_path, nodes)
+    for _ in range(3):
+        sess.run(None, {})
+    assert any("GridSample_2" in s for s in logs)
+
+
+def test_ort_gpu_session_with_every_node_on_the_cpu_always_fails(monkeypatch, tmp_path):
+    """A whole-graph CPU fallback is never a GPU run, whatever the override says."""
+    monkeypatch.setenv("RUSHES_ORT_CPU_NODES", "1")
+    sess, _, _ = _profiled(monkeypatch, tmp_path, [("Conv_1", C, 600), ("Relu_2", C, 100)])
+    sess.run(None, {})
+    with pytest.raises(EngineError) as e:
+        sess.run(None, {})
+    assert e.value.kind == "unavailable" and "every node" in str(e.value)
+
+
+def test_ort_gpu_session_run_once_leaves_no_profile(monkeypatch, tmp_path):
+    import gc
+
+    sess, _, last = _profiled(monkeypatch, tmp_path, [("Conv_1", G, 700)])
+    sess.run(None, {})
+    del sess
+    gc.collect()
+    assert last.get("profiled") and not list(tmp_path.glob("profile-*.json"))
+
+
+def test_ort_cpu_session_is_not_profiled(monkeypatch, tmp_path):
+    last = _fake_ort(monkeypatch, ["CUDAExecutionProvider", "CPUExecutionProvider"], None)
+    sess = hardware.ort_session(tmp_path / "m.onnx", ["cpu"])
+    assert not getattr(last["opts"], "enable_profiling", False)
+    assert sess is last["sess"]
