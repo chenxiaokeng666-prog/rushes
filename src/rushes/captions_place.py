@@ -82,15 +82,17 @@ def place_cues(
     out = []
     for c in cues:
         t0, t1 = float(c["t0"]), float(c["t1"])
-        avoid = _overlay_boxes(overlays, t0, t1) + _face_boxes(faces, t0, t1)
-        has_face = bool(_face_boxes(faces, t0, t1))
+        ov_boxes, face_boxes = _overlay_boxes(overlays, t0, t1), _face_boxes(faces, t0, t1)
+        has_face = bool(face_boxes)
         rows = []
         for base in cands if auto else cands[:1]:
             box = cue_box(c, base, cfg, W, H)
-            hit = sum(intersection(box, b) for b in avoid) / max(box[2] * box[3], EPS)
+            area = max(box[2] * box[3], EPS)
+            ov_hit = sum(intersection(box, b) for b in ov_boxes) / area
+            face_hit = sum(intersection(box, b) for b in face_boxes) / area
             info = activity(t0, t1, box) if activity is not None else {}
             busy = float(info.get("busy") or 0.0)
-            rows.append((base, box, hit, busy, info.get("luma")))
+            rows.append((base, box, ov_hit + face_hit, busy, info.get("luma"), ov_hit, face_hit))
         warning = None
         if not auto:
             pick = rows[0]
@@ -102,9 +104,14 @@ def place_cues(
             elif clear:
                 pick = clear[0]
             else:
-                pick = min(rows, key=lambda r: (r[2], r[3]))  # least overlap; ties keep candidate order
-                warning = f"no clear caption position at {t0:.2f}-{t1:.2f} s: least overlap {pick[2]:.0%} of the caption box"
-        base, box, hit, busy, luma = pick
+                # an overlay hit (a qa gate: overlay_captions) ranks strictly above a face hit; then least face
+                # overlap, then the calmer picture; ties keep candidate order
+                pick = min(rows, key=lambda r: (r[5] > EPS, r[5], r[6], r[3]))
+                what = "an overlay" if pick[5] > EPS else "the face"
+                warning = (
+                    f"no clear caption position at {t0:.2f}-{t1:.2f} s: least overlap {pick[2]:.0%} of the caption box ({what})"
+                )
+        base, box, hit, busy, luma = pick[:5]
         d = dict(c)
         d.update(
             {"baseline": base, "box": box, "luma": luma, "style": "halo" if luma is not None and luma > halo_above else "plain"}

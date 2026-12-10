@@ -713,26 +713,51 @@ SLOW_ON_CPU = {
 PLACEHOLDER_FAMILIES: dict[str, dict] = {}
 
 
-def stage_plan(profile, caps: dict) -> dict[str, dict]:  # noqa: ANN001
-    """Per family: the engine id and backend this machine would use, workers and warnings (DESIGN 8.7)."""
+def stage_plan(profile, caps: dict, remote=None) -> dict[str, dict]:  # noqa: ANN001
+    """Per family: the engine id and backend this machine would use, workers and warnings (DESIGN 8.7).
+
+    ``remote`` (a `rushes.engines.remote.RemoteStatus` from `doctor_probe`): when its state is ``ok``, a family the
+    worker would run shows ``remote:<backend>`` with a ``remote`` block (worker address, GPU name, GPU memory) and an
+    ``estimate`` from the DESIGN 13 budgets instead of the CPU warning; otherwise the local plan."""
     from .contract import RushesError  # noqa: PLC0415
     from .engines import PORTS  # noqa: PLC0415
     from .engines.select import plan_family  # noqa: PLC0415
 
     cap_mem = max_memory_gb(profile.get("hardware.max_memory_gb", 0))
     cpus = int(caps.get("cpu_count") or os.cpu_count() or 1)
+    worker = remote if remote is not None and remote.state == "ok" and remote.client is not None else None
+    order = None
+    if worker is not None:
+        from .engines import remote as rm  # noqa: PLC0415
+
+        accel = profile.get("hardware.accel", "auto") or "auto"
+        opts = {
+            "remote": profile.get("hardware.remote", "auto") or "auto",
+            "families": profile.get("hardware.remote_families") or None,
+        }
+
+        def order(eng, backends):  # noqa: ANN001, ANN202
+            return rm.plan_backends(eng, backends, accel, worker.client, **opts)
+
     plan: dict[str, dict] = {}
     for fam, prt in PORTS.items():
         if not prt.core or not prt.engines():
             continue
         try:
-            eid, backends, man = plan_family(prt, profile, caps)
+            offered = (lambda e, o=order: any(b.startswith("remote:") for b in o(e, ()))) if order else None
+            eid, backends, man = plan_family(prt, profile, caps, offered)
             eng = prt.engines()[eid]
+            if order is not None:
+                backends = order(eng, backends)
+                if backends and backends[0].startswith("remote:"):
+                    eng = rm.RemoteEngine(eng, worker.client)
             section = {k[len(fam) + 7 :]: v for k, v in profile.values.items() if k.startswith(f"{fam}.params.")}
             props = (man.params_schema or {}).get("properties") or {}
             params = {**man.param_defaults(), **{k: v for k, v in section.items() if k in props}}
             resolved, why = getattr(eng, "resolve_params", lambda p, b: (p, ""))(params, backends[0])
             plan[fam] = _entry(eid, backends[0], man.mem_gb, cap_mem, cpus)
+            if backends[0].startswith("remote:"):
+                plan[fam] |= _remote_entry(eid, backends[0], worker)
             if why:
                 plan[fam]["params"] = {k: v for k, v in resolved.items() if params.get(k) != v}
                 plan[fam]["why"] = why
@@ -748,6 +773,35 @@ def stage_plan(profile, caps: dict) -> dict[str, dict]:  # noqa: ANN001
         backend = avail[0] if accel == "auto" else (accel if accel in avail else "cpu")
         plan[fam] = _entry(eid, backend, ph["mem_gb"], cap_mem, cpus)
     return plan
+
+
+# DESIGN 13 budget classes, as doctor names them.
+_CLASS_NAMES = {"cpu": "CPU", "igpu": "integrated GPU", "dgpu": "discrete GPU"}
+
+
+def _remote_entry(engine_id: str, backend: str, worker) -> dict:  # noqa: ANN001
+    """The plan fields of a family the remote worker runs: where, on what GPU, and how fast at its budget."""
+    from .engines.budgets import BUDGETS  # noqa: PLC0415
+
+    b = backend.removeprefix("remote:")
+    mem = worker.device_memory_gb.get(b)
+    out: dict = {
+        "workers": 1,  # the worker runs one job at a time
+        "remote": {
+            "worker": worker.worker,
+            "machine": worker.machine,
+            "device_memory_gb": mem if isinstance(mem, (int, float)) and not isinstance(mem, bool) else None,
+        },
+    }
+    cls = "cpu" if b == "cpu" else ("dgpu" if b in ("cuda", "directml") else "igpu")
+    rtf = (BUDGETS.get(engine_id) or {}).get(cls)
+    if rtf is not None:
+        out["estimate"] = {
+            "rtf": rtf,
+            "class": cls,
+            "text": f"about {rtf:g}x real time (DESIGN 13 budget for a {_CLASS_NAMES[cls]}; not measured here)",
+        }
+    return out
 
 
 def _entry(engine_id: str, backend: str, mem_gb: float, cap_mem: float, cpus: int) -> dict:

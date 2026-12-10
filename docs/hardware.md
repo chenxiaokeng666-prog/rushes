@@ -7,6 +7,7 @@ automatically if a GPU path fails at run time. `rushes doctor` shows what was de
 ```bash
 rushes doctor                 # GPUs, ffmpeg hwaccels, encoders that work, missing core models, memory budget, the per-stage plan
 rushes doctor --accel cuda    # what a forced backend would give you
+rushes doctor --wake-remote   # also wake a sleeping remote worker (RUSHES_REMOTE_WAKE) before planning
 rushes run ./take --hardware nvidia      # overlay a hardware preset
 rushes run ./take --set hardware.accel=\"cpu\"
 ```
@@ -80,11 +81,35 @@ A box without a good GPU can send heavy engines (matting, depth, speech recognit
 back to local backends. `hardware.remote = "off"` in a profile keeps that profile local even with the variable set, and
 `hardware.remote_families` limits which families go out. See [remote-workers.md](remote-workers.md).
 
+`rushes doctor` asks a configured worker's health once, with a 5 s timeout on each network step (connect, each
+read; a slow answer can take longer in total) and without waking its machine, and plans with it. `--wake-remote` runs
+`RUSHES_REMOTE_WAKE` and uses the configured probe timeout instead: that can take up to 600 s for the wake command
+plus `RUSHES_REMOTE_WAKE_TIMEOUT` (default 180 s) of retries. A family the worker would run shows its backend, the worker and its GPU, and a speed
+estimate from the DESIGN 13 budgets, instead of this machine's CPU estimate:
+
+```text
+remote worker: http://192.168.1.20:8792: ok (NVIDIA GeForce RTX 5080, 15.9 GB); offers matte/birefnet on cuda
+per-stage plan:
+  matte: matte/birefnet on remote:cuda (worker http://192.168.1.20:8792, NVIDIA GeForce RTX 5080)
+    speed: about 1.5x real time (DESIGN 13 budget for a discrete GPU; not measured here)
+```
+
+A worker that is unreachable, refuses the token or is busy is named with the reason, and the plan below it is the
+local one a run would fall back to. `rushes doctor --json` carries the same as `data.remote` (`state`: `none`, `ok`,
+`busy`, `unreachable`, `refused`, `protocol`, `off` or `invalid`; `reason`, `worker`, `machine`, `engines`,
+`device_memory_gb`) and, per remote family, `stage_plan.<family>.remote` and `.estimate`. The token and any
+`user:password@`, query or fragment of the URL are never printed; a value that is not an http(s) URL is shown only as
+"(not an http(s) URL)". Text the worker sends (its GPU name, a busy reason) is printed without control characters.
+
 ## Notes
 
 - Debian/Ubuntu's ffmpeg builds include VAAPI, NVENC and QSV wrappers; the probe tells you which actually work.
 - Debian's ffmpeg has no `libvmaf`; the informational VMAF score in qa needs a static ffmpeg build.
-- HyperFrames motion graphics (roadmap) need Node 22.19 or newer; `rushes doctor` prints your Node version.
+- HyperFrames motion graphics need Node 22.19 or newer (Debian 13 ships Node 20). `rushes doctor` says so plainly
+  ("graphics: off, Node 20 is too old (need 22.19+)") and names `rushes tools install hyperframes`, which offers to fetch a
+  pinned private Node (sha256-checked) into `<user data>/node/<version>`: `~/.local/share/rushes` on Linux,
+  `$XDG_DATA_HOME/rushes` when that is set, or the folder `RUSHES_DATA` names. `--yes` fetches without asking.
+  `RUSHES_NODE` still names any other Node. `data.graphics` (`on`, `reason`, `fix`) in `rushes doctor --json`.
 - Heavy stages are memory-bounded by design (streamed ffmpeg filters, no per-pixel Python); a 4K master renders in a few
   GB of RAM.
 - The per-stage memory budget (`hardware.max_memory_gb`, 0 = auto) is 60 % of the RAM Rushes may use: physical RAM, or
