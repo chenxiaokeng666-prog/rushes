@@ -831,14 +831,18 @@ def test_fast_run_matte_matches_the_old_path(tmp_path, monkeypatch, pattern):
 @pytest.mark.parametrize(
     ("H", "W", "lo"), [(2160, 3840, (360, 640)), (90, 160, (45, 80)), (100, 150, (37, 64)), (64, 64, (64, 64))]
 )
-def test_luma_lo_matches_whole_frame_luma_and_block_mean(H, W, lo):
+def test_luma_lo_is_the_block_mean_of_the_whole_frame_luma(H, W, lo):
+    """`luma_lo` (in cache-sized bands, no full-resolution luma kept) is the block mean of `_luma_rgb`, bit for bit;
+    `_luma_rgb` (element by element, so a tile's luma equals the frame's) is `luma` to float32 rounding."""
     from rushes.engines.matte import luma, luma_lo
-    from rushes.picture.alpha import _block_mean
+    from rushes.picture.alpha import _block_mean, _luma_rgb
 
     rgb = np.random.default_rng(1).integers(0, 256, (H, W, 3), dtype=np.uint8)
-    y, g = luma_lo(rgb, lo)
-    ref = luma(rgb)
-    assert np.array_equal(y, ref) and np.array_equal(g, _block_mean(ref, lo))
+    ref = _luma_rgb(rgb)
+    assert np.array_equal(luma_lo(rgb, lo), _block_mean(ref, lo))
+    assert np.abs(ref - luma(rgb)).max() <= 2e-7
+    tile = rgb[5:30, 7:40]
+    assert np.array_equal(_luma_rgb(tile), ref[5:30, 7:40])
 
 
 @ffmpeg_only
@@ -860,3 +864,23 @@ def test_mediapipe_parallel_segmenters_match_one(tmp_path, monkeypatch):
         res = mm.mediapipe_matte.fn(MatteReq(clip, 0, 24, FPS), EngineCtx("cpu", scratch, {"temporal": 0.6}, lambda s: None))
         outs.append([a.tobytes() for a in read_alpha(res.alpha, raw=True)])
     assert len(outs[0]) == 24 and outs[0] == outs[1]
+
+
+def test_timings_line_round_trips_through_the_bench_parser():
+    """`Timings.line` carries wall seconds, bytes and CPU ms per frame; `rushes.matte_bench.parse` reads them back."""
+    from rushes.engines.matte import Timings
+    from rushes.matte_bench import parse, table
+
+    t = Timings()
+    t.add("decode", 1.5)
+    t.add("luma", 2.0, 0.5)
+    with t.span("feather"):
+        sum(range(1000))
+    t.bytes["upload"] = 2_000_000
+    t.note = "26 % of tiles computed, 8 threads"
+    got = parse("remote: " + t.line(10, 4.0))
+    assert got is not None and got["frames"] == 10 and got["wall"] == 4.0
+    assert got["stages"]["decode"] == 1.5 and got["stages"]["luma"] == 2.0 and "feather" in got["stages"]
+    assert got["cpu"]["luma"] == 50.0 and "decode" not in got["cpu"] and "feather" in got["cpu"]
+    assert got["bytes"] == {"upload": 2.0}
+    assert "cpu ms/frame" in table(got, None)

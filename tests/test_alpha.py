@@ -150,17 +150,38 @@ def matte_clips(draw):
     return alphas, lumas
 
 
-@settings(deadline=None, max_examples=60)
-@given(matte_clips(), st.floats(0, 1), st.sampled_from([0.0, 0.5, 1.6]), st.sampled_from([2, 3]), st.sampled_from([16, 24]))
-def test_mattepost_matches_whole_frame_path(clip, s, px, r, tile):
+@settings(deadline=None, max_examples=80)
+@given(
+    matte_clips(),
+    st.floats(0, 1),
+    st.sampled_from([0.0, 0.5, 1.6]),
+    st.sampled_from([2, 3]),
+    st.sampled_from([16, 24]),
+    st.booleans(),
+    st.booleans(),
+)
+def test_mattepost_matches_whole_frame_path(clip, s, px, r, tile, opencv, rgb):
     """Tiled, partly skipped post-processing gives the whole-frame result: at most one 16-bit level apart anywhere (the
-    temporal box blur's running sum rounds by where it starts), and nearly always identical."""
+    box blur and the Gaussian round differently by where a line starts, or in OpenCV's SIMD order), and nearly always
+    identical. With and without OpenCV, and given the frame's luma or its RGB (the luma then computed per tile)."""
+    import rushes.picture.alpha as alpha_mod
     from rushes.picture.alpha import MattePost
 
+    if opencv and alpha_mod._cv2 is None:
+        return
     alphas, lumas = clip
+    frames = lumas
+    if rgb:  # an RGB frame whose luma is the clip's (to float32 rounding): grey levels
+        frames = [np.repeat(np.rint(y * 255).astype(np.uint8)[..., None], 3, axis=2) for y in lumas]
+        lumas = [alpha_mod._luma_rgb(f) for f in frames]
     ref = _reference(alphas, lumas, r, 1e-3, s, px)
-    post = MattePost(lumas[0].shape, alphas[0].shape, r, 1e-3, s, px, tile=tile)
-    got = [post.push(a, y) for a, y in zip(alphas, lumas)]
+    saved = alpha_mod._cv2
+    try:
+        alpha_mod._cv2 = saved if opencv else None
+        post = MattePost(lumas[0].shape, alphas[0].shape, r, 1e-3, s, px, tile=tile)
+        got = [post.push(a, y) for a, y in zip(alphas, frames)]
+    finally:
+        alpha_mod._cv2 = saved
     for g, e in zip(got, ref):
         assert g.dtype == np.dtype("<u2") and g.shape == e.shape
         assert np.abs(g.astype(np.int32) - e.astype(np.int32)).max() <= 1

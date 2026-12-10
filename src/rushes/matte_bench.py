@@ -40,7 +40,12 @@ def parse(line: str) -> dict | None:
         return None
     stages: dict[str, float] = {}
     mb: dict[str, float] = {}
+    cpu: dict[str, float] = {}
     body = re.sub(r" \([^)]*\)$", "", m.group(3))
+    body, _, cpart = body.partition("; cpu ms/frame: ")
+    for part in filter(None, cpart.split(", ")):
+        k, _, v = part.rpartition(" ")
+        cpu[k] = float(v)
     for part in body.split(", "):
         k, _, v = part.rpartition(" ")
         if v.endswith("s") and k:
@@ -48,16 +53,18 @@ def parse(line: str) -> dict | None:
         elif v == "MB":
             k2, _, num = k.rpartition(" ")
             mb[k2] = float(num)
-    return {"frames": int(m.group(1)), "wall": float(m.group(2)), "stages": stages, "bytes": mb}
+    return {"frames": int(m.group(1)), "wall": float(m.group(2)), "stages": stages, "bytes": mb, "cpu": cpu}
 
 
 def table(client: dict | None, worker: dict | None) -> str:
-    rows = ["stage                    seconds      fps"]
+    rows = ["stage                    seconds      fps  cpu ms/frame"]
 
     def add(prefix: str, t: dict) -> None:
         n = t["frames"]
         for k, v in t["stages"].items():
-            rows.append(f"{prefix + k:<22} {v:9.2f} {n / v if v > 0 else float('inf'):9.1f}")
+            c = t.get("cpu", {}).get(k)
+            cpu = f" {c:13.1f}" if c is not None else ""
+            rows.append(f"{prefix + k:<22} {v:9.2f} {n / v if v > 0 else float('inf'):9.1f}{cpu}")
         for k, v in t["bytes"].items():
             rows.append(f"{prefix + k + ' MB':<22} {v:9.1f}")
         rows.append(f"{prefix + 'wall':<22} {t['wall']:9.2f} {n / t['wall'] if t['wall'] > 0 else 0:9.1f}")

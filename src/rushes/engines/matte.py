@@ -347,24 +347,23 @@ def luma(rgb: np.ndarray) -> np.ndarray:
     return (rgb.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)) / np.float32(255)
 
 
-def luma_lo(rgb: np.ndarray, lo_shape: tuple[int, int], band: int = 32) -> tuple[np.ndarray, np.ndarray]:
-    """``(luma(rgb), _block_mean(luma, lo_shape))`` computed in bands of rows that stay in the CPU cache (the 4K frame
-    as float32 is 100 MB): the block mean adds each band's samples in the same order as the whole-frame one."""
-    from ..picture.alpha import _block_mean  # noqa: PLC0415
+def luma_lo(rgb: np.ndarray, lo_shape: tuple[int, int], band: int = 32) -> np.ndarray:
+    """The frame's luma at the low resolution: ``_block_mean(_luma_rgb(rgb), lo_shape)``, computed in bands of rows
+    that stay in the CPU cache, without keeping the full-resolution luma (the 4K frame as float32 is 33 MB). The block
+    mean adds each band's samples in the same order as the whole-frame one, so the result is bit-identical."""
+    from ..picture.alpha import _block_mean, _luma_rgb  # noqa: PLC0415
 
     H, W = rgb.shape[:2]
     lh, lw = lo_shape
     fh, fw = H // lh, W // lw
-    y = np.empty((H, W), np.float32)
-    integer = fh >= 1 and fw >= 1 and (H, W) == (lh * fh, lw * fw)
-    step = max(1, band // fh) * fh if integer else band
-    g = np.empty(lo_shape, np.float32) if integer else None
+    if not (fh >= 1 and fw >= 1 and (H, W) == (lh * fh, lw * fw)):
+        return _block_mean(_luma_rgb(rgb), lo_shape)
+    step = max(1, band // fh) * fh
+    g = np.empty(lo_shape, np.float32)
     for r in range(0, H, step):
-        yb = luma(rgb[r : r + step])
-        y[r : r + step] = yb
-        if g is not None:
-            g[r // fh : (r + len(yb)) // fh] = _block_mean(yb, (len(yb) // fh, lw))
-    return y, (g if g is not None else _block_mean(y, lo_shape))
+        yb = _luma_rgb(rgb[r : r + step])
+        g[r // fh : (r + len(yb)) // fh] = _block_mean(yb, (len(yb) // fh, lw))
+    return g
 
 
 def resize(a: np.ndarray, size: tuple[int, int]) -> np.ndarray:
@@ -441,13 +440,31 @@ class Timings:
         import threading  # noqa: PLC0415
 
         self.d: dict[str, float] = {}
+        self.c: dict[str, float] = {}  # CPU seconds of the threads that ran a stage (load-independent; not ffmpeg's)
         self.bytes: dict[str, int] = {}
         self.note = ""
         self._lock = threading.Lock()
 
-    def add(self, k: str, dt: float) -> None:
+    def add(self, k: str, dt: float, cpu: float | None = None) -> None:
         with self._lock:
             self.d[k] = self.d.get(k, 0.0) + dt
+            if cpu is not None:
+                self.c[k] = self.c.get(k, 0.0) + cpu
+
+    def span(self, k: str):  # noqa: ANN201 - a context manager
+        """Time a stage's step on this thread: wall and this thread's CPU seconds."""
+        import contextlib  # noqa: PLC0415
+        import time  # noqa: PLC0415
+
+        @contextlib.contextmanager
+        def cm():  # noqa: ANN202
+            w, c = time.perf_counter(), time.thread_time()
+            try:
+                yield
+            finally:
+                self.add(k, time.perf_counter() - w, time.thread_time() - c)
+
+        return cm()
 
     def line(self, frames: int, wall: float) -> str:
         keys = [k for k in self.ORDER if k in self.d] + sorted(k for k in self.d if k not in self.ORDER)
@@ -455,7 +472,11 @@ class Timings:
         parts += [f"{k} {v / 1e6:.1f} MB" for k, v in self.bytes.items()]
         fps = frames / wall if wall > 0 else 0.0
         note = f" ({self.note})" if self.note else ""
-        return f"timings for {frames} frames: wall {wall:.2f}s = {fps:.1f} fps; " + ", ".join(parts) + note
+        cpu = ""
+        if self.c and frames:
+            ck = [k for k in keys if k in self.c]
+            cpu = "; cpu ms/frame: " + ", ".join(f"{k} {1000 * self.c[k] / frames:.1f}" for k in ck)
+        return f"timings for {frames} frames: wall {wall:.2f}s = {fps:.1f} fps; " + ", ".join(parts) + cpu + note
 
 
 def threads() -> int:
@@ -574,7 +595,7 @@ def _geometry(req: MatteReq, ctx: EngineCtx, work_width: int) -> tuple[int, int,
 def _finish(
     req: MatteReq, ctx: EngineCtx, work_width: int, lows: Callable[[object, Timings], Iterable[tuple]], t: Timings, t0: float
 ) -> MatteRes:
-    """Lift, smooth, feather and encode the low-resolution alphas ``lows(pool, t)`` yields as ``(alpha_u16, luma,
+    """Lift, smooth, feather and encode the low-resolution alphas ``lows(pool, t)`` yields as ``(alpha_u16, frame RGB,
     luma_lo)`` per frame, in order."""
     import time  # noqa: PLC0415
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
@@ -585,13 +606,12 @@ def _finish(
     n_thr = threads()
     out = ctx.scratch / "alpha.mkv"
     with ThreadPoolExecutor(n_thr, thread_name_prefix="rushes-matte") as pool:
-        post = MattePost((H, W), (lo[1], lo[0]), r, GUIDED_EPS, strength, px, pool, timings=t.d, near=FILL_NEAR)
+        post = MattePost((H, W), (lo[1], lo[0]), r, GUIDED_EPS, strength, px, pool, timings=t.d, near=FILL_NEAR, cpu=t.c)
 
         def prepared(item: tuple) -> tuple:
             a16, y, g = item
-            s = time.perf_counter()
-            pre = post.prepare(a16.astype(np.float32) / np.float32(65535), g)
-            t.add("lo", time.perf_counter() - s)
+            with t.span("lo"):
+                pre = post.prepare(a16.astype(np.float32) / np.float32(65535), g)
             return y, pre
 
         def frames() -> Iterator[np.ndarray]:
@@ -628,19 +648,16 @@ def _finish(
 
 
 def _luma_task(lo: tuple[int, int], in_size: tuple[int, int] | None, t: Timings, pre: Callable | None = None):  # noqa: ANN202
-    """Per decoded frame, on the pool: (luma, luma at the low resolution, the model's prepared input or None)."""
-    import time  # noqa: PLC0415
+    """Per decoded frame, on the pool: (the frame, its luma at the low resolution, the model's input or None)."""
 
     def task(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, object]:
-        s = time.perf_counter()
-        y, g = luma_lo(rgb, (lo[1], lo[0]))
-        s1 = time.perf_counter()
+        with t.span("luma"):
+            g = luma_lo(rgb, (lo[1], lo[0]))
         x = None
         if pre is not None:
-            x = pre(prep(rgb, in_size))
-        t.add("luma", s1 - s)
-        t.add("resize", time.perf_counter() - s1)
-        return y, g, x
+            with t.span("resize"):
+                x = pre(prep(rgb, in_size))
+        return rgb, g, x  # the full-resolution luma is computed per tile, only where needed (`MattePost`)
 
     return task
 
@@ -669,25 +686,25 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
 
         def one(item: tuple) -> tuple:
             y, g, x = item
-            s = time.perf_counter()
-            out = model.run(x)
-            t.add("infer", time.perf_counter() - s)
+            with t.span("infer"):
+                out = model.run(x)
             return out, y, g
+
+        fed = _timed(pres, t, "starved")  # time the model waits for its next input (0 when infer is the wall)
 
         def ran() -> Iterator[tuple]:
             if model.parallel <= 1:
-                for item in pres:
+                for item in fed:
                     yield one(item)
                 return
             with ThreadPoolExecutor(model.parallel, thread_name_prefix="rushes-matte-infer") as ipool:
-                yield from omap(ipool, one, pres, model.parallel + 1)
+                yield from omap(ipool, one, fed, model.parallel + 1)
 
         lift = _lift(model, lo)
 
         def lifted(item: tuple) -> tuple:
-            s = time.perf_counter()
-            a = lift(item[0])
-            t.add("lift", time.perf_counter() - s)
+            with t.span("lift"):
+                a = lift(item[0])
             return a, item[1], item[2]
 
         return prefetch(omap(pool, lifted, ran(), ahead), ahead)
