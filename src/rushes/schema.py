@@ -554,7 +554,26 @@ SPEC: dict[str, dict[str, tuple]] = {
         "outline": (F, "Outline width as a share of the font size.", {"minimum": 0, "maximum": 0.3}),
         "srt": (B, "Write captions.srt for platform caption tracks.", {}),
         "vtt": (B, "Write captions.vtt.", {}),
-        "max_cps": (F, "Lint: maximum reading speed in characters per second.", {"minimum": 5}),
+        "max_cps": (
+            F,
+            "Maximum reading speed in characters per second (spaces count): short cues extend into the gap or merge with "
+            "a neighbour to meet it; a cue whose speech is faster still is flagged fast. qa gate caption_timing.",
+            {"minimum": 5},
+        ),
+        "min_duration": (
+            F,
+            "Shortest caption cue (s); shorter cues extend into the gap or merge.",
+            {"minimum": 0.1, "maximum": 5},
+        ),
+        "max_duration": (F, "Longest caption cue (s); longer cues split.", {"minimum": 1, "maximum": 30}),
+        "min_gap_frames": (I, "Smallest gap between consecutive cues, in output frames.", {"minimum": 0, "maximum": 30}),
+        "pause_split": (F, "A pause longer than this (s) ends a caption phrase.", {"minimum": 0.1, "maximum": 5}),
+        "max_late": (
+            F,
+            "Longest a cue may start after its first word (s); past it the previous cue gives way (ends early, flagged "
+            "short). qa gate caption_timing.",
+            {"minimum": 0, "maximum": 2},
+        ),
         "place": (
             S,
             "auto = each cue takes the first baseline clear of faces, registered overlays and busy UI (position, then "

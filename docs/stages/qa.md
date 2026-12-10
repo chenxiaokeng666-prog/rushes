@@ -37,6 +37,7 @@ Every gate is a measurement against a number, so the same master always gets the
 | `edl_valid` | The edit list has no validator rejections. |
 | `scan_clean` | `scan` left nothing to review. |
 | `captions` | Caption lint notes stay at or below max(2, one per 20 cues). |
+| `caption_timing` | Every cue in `captions.json` lasts `captions.min_duration`..`max_duration` (shorter only when the captions stage flagged it `short`, and never under 0.25 s except the one cue of an edit shorter than that), starts at least `captions.min_gap_frames` frames after the previous one, at most `captions.max_late` after its first word and before the edit's runtime, and reads at most `captions.max_cps` unless flagged `fast` (the speech outruns the limit). Flagged cues are listed under `info.caption_fast`, `caption_late` and `caption_short`; `info.caption_fast_share` is the share of fast cues and `caption_fast_count` their number (informational); fast cues also get a plain-language warning in `notices`, never a failure. `info.caption_rows` lists cues wrapped past `captions.lines` + 1 rows (`t0`, row count), with a `caption_rows` notice. |
 | `lint` | No hard match from `lint.banned` in the caption text. Soft matches (`lint.soft`) are reported only. |
 | `matte_stability` | Only when the matte stage matted pieces: each piece's matte flickers at most `qa.matte_stability` (share of pixels crossing alpha 0.5 per frame, static-camera frames). |
 | `matte_empty` | Only when the matte stage matted pieces: the subject covers at least `qa.matte_min_area` of the frame where the face track has a face. |
@@ -65,7 +66,7 @@ Alternatives:
 
 ## Profile keys it reads
 
-`[qa]`, `audio.target_lufs`, `render.width`, `render.height`, `captions.max_chars`, `lint`, `platforms`.
+`[qa]`, `audio.target_lufs`, `render.width`, `render.height`, `captions.max_chars`, `captions.min_duration`, `captions.max_duration`, `captions.max_cps`, `captions.min_gap_frames`, `captions.max_late`, `lint`, `platforms`.
 
 | Key | Default | Meaning |
 |---|---|---|
