@@ -115,7 +115,12 @@ def _covered(ctx: Ctx) -> list:
 
     edl = _read(ctx, "edl") or {}
     fps = output_fps(edl, _read(ctx, "ingest"))
-    return [[*ab, str(s["id"]), 0] for s in load_spans(ctx) if (ab := opaque_frames(s, fps))]
+    card = bool(ctx.p("camoverlay.enabled", False))  # a screen+cam span shows the A-roll in a presenter card: it hides nothing
+    return [
+        [*ab, str(s["id"]), 0]
+        for s in load_spans(ctx)
+        if not (card and s.get("layout") == "screen+cam") and (ab := opaque_frames(s, fps))
+    ]
 
 
 def _voice_16k(path):  # noqa: ANN001, ANN202
@@ -163,7 +168,7 @@ def _inputs(ctx: Ctx) -> list:
 
 @stage(
     "moves",
-    reads=["moves", "render.width", "render.height"],
+    reads=["moves", "render.width", "render.height", "camoverlay.enabled"],
     inputs=_inputs,
     outputs=["work/moves.json"],
 )

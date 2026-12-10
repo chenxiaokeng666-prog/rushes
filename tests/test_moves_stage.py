@@ -242,3 +242,21 @@ def test_the_moves_stage_hides_cuts_only_under_the_opaque_frames_of_a_span(tmp_p
     (a, b, sid, fade) = _covered(ctx)[0]
     assert (a, b) == B.opaque_frames(sp, fps) and sid == "broll:x" and fade == 0
     assert a > 100 + round(0.4 * fps)  # past the rounded-fade estimate: two frames of entry margin
+
+
+def test_a_presenter_card_span_hides_no_cut_and_the_setting_is_part_of_the_key(tmp_path, monkeypatch):
+    """screen+cam B-roll shows the A-roll in its card (camoverlay draws it without the moves): its cuts stay visible."""
+    from rushes.stages import broll as SB  # noqa: PLC0415
+    from rushes.stages.moves import _covered  # noqa: PLC0415
+
+    sp = {"id": "broll:x", "f0": 100, "f1": 400, "out0": 100 / 30, "out1": 400 / 30, "fade": 0.4, "layout": "screen+cam"}
+    monkeypatch.setattr(SB, "load_spans", lambda _ctx: [sp, {**sp, "id": "broll:y", "layout": "screen", "f0": 500, "f1": 800,
+                                                              "out0": 500 / 30, "out1": 800 / 30}])  # fmt: skip
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    on = _run_folder(tmp_path / "a", ["camoverlay.enabled=true"])
+    off = _run_folder(tmp_path / "b")
+    assert [c[2] for c in _covered(on)] == ["broll:y"]  # the card span is left out, the plain screen span stays
+    assert {c[2] for c in _covered(off)} == {"broll:x", "broll:y"}
+    stage = load_stages()["moves"]
+    assert cache_key(on, stage) != cache_key(off, stage)
