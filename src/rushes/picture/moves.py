@@ -353,7 +353,12 @@ def plan(
     for m in moves:
         under = next((i for a, b, i in covered if a < m["f1"] and m["f0"] < b), None)
         if under is not None:
-            out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under a B-roll span ({under})"))
+            p = pieces[m["piece"]]
+            out.considered.append(_skip(p, m["kind"], f"under a B-roll span ({under})"))
+            if m["kind"] == "punch-in":  # as a veto: this cut and the next one keep the wide framing
+                _exempt(out, p, f"its punch-in would run under a B-roll span ({under})", lo_p)
+                if m["piece"] + 1 < len(pieces):
+                    _exempt(out, pieces[m["piece"] + 1], f"after a punch-in left out under a B-roll span ({under})", lo_p)
             continue
         if not vetoed(m["kind"], m["src0"]):
             kept.append(m)
@@ -365,6 +370,10 @@ def plan(
             if m["piece"] + 1 < len(pieces):
                 _exempt(out, pieces[m["piece"] + 1], "after a vetoed punch-in", lo_p)
     moves = kept
+    for a, b, i in covered:  # a jump cut the B-roll hides is never seen: nothing to cover
+        for p in pieces:
+            if a <= int(p["f0"]) <= b:
+                _exempt(out, p, f"hidden under a B-roll span ({i})", lo_p)
     for m in moves:
         m.pop("_ord", None)
         crit = (

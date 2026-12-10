@@ -38,6 +38,7 @@ from ..render.camera import moved_box
 from ..render.moves_io import load_segments, moves_input
 from ..timeline import from_dicts, output_fps, to_take, words_in_pieces
 from ..util import log
+from .broll import broll_input, load_spans
 
 STOP = set(
     "and the of to my i a an in on at for with but or so that this is was it as from by be are like your our their his her".split()
@@ -658,6 +659,7 @@ PROBE_WIDTH = 320
 def _inputs(ctx: Ctx) -> list[Path]:
     paths = [ctx.w("edl.json"), ctx.w("words.json"), ctx.w("ingest.json"), ctx.w("analysis.json"), *overlays_mod.files(ctx)]
     paths += moves_input(ctx)  # faces move with the camera moves (only when one is placed)
+    paths += broll_input(ctx)  # the A-roll face is off screen under a B-roll span (only when one is placed)
     paths.append(_caption_edits(ctx))  # caption overrides only: other edits reach captions through the EDL
     try:
         main = json.loads(ctx.w("ingest.json").read_text()).get("main")
@@ -681,9 +683,13 @@ def _caption_edits(ctx: Ctx) -> Path:
     return p
 
 
-def faces_in_output(analysis: dict | None, pieces: list, role: str = "main", segs: list | None = None) -> dict:
+def faces_in_output(
+    analysis: dict | None, pieces: list, role: str = "main", segs: list | None = None, hidden: list | None = None
+) -> dict:
     """The face track of one rush in output time: ``{"samples": [{"t", "box"}]}`` for the kept pieces (boxes normalised).
-    ``segs``: the camera moves of the main picture; each box is where the moved frame shows it (``moved_box``)."""
+    ``segs``: the camera moves of the main picture; each box is where the moved frame shows it (``moved_box``).
+    ``hidden``: output intervals ``(out0, out1)`` where the rush is off screen (B-roll spans): no face there (the
+    speaker's card over a span is an overlay, avoided as one)."""
     track = (((analysis or {}).get("rushes") or {}).get(role) or {}).get("faces") or []
     out = []
     for p in pieces:
@@ -695,7 +701,10 @@ def faces_in_output(analysis: dict | None, pieces: list, role: str = "main", seg
                     box = moved_box(box, segs, p.f0 + int(round((s["t"] - p.src0) * rate)))
                     if box is None:
                         continue
-                out.append({"t": round(p.out0 + s["t"] - p.src0, 4), "box": box})
+                t = round(p.out0 + s["t"] - p.src0, 4)
+                if any(a <= t < b for a, b in hidden or []):
+                    continue
+                out.append({"t": t, "box": box})
     return {"samples": sorted(out, key=lambda x: x["t"])}
 
 
@@ -762,8 +771,13 @@ def captions(ctx: Ctx) -> None:
     ovs = overlays_mod.floating(overlays_mod.load(ctx))  # a B-roll (base layer) is picture, not a box to avoid
     auto = C.get("place", "auto") == "auto"
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
+    hidden = [(float(b["out0"]), float(b["out1"])) for b in load_spans(ctx)]
     segs = load_segments(ctx)  # the base picture's camera moves: faces sit where the moved frame shows them
-    placed = place_cues(cue_list, faces_in_output(analysis, pieces, segs=segs), ovs, activity, C, W, H) if auto else None
+    placed = (
+        place_cues(cue_list, faces_in_output(analysis, pieces, segs=segs, hidden=hidden), ovs, activity, C, W, H)
+        if auto
+        else None
+    )
     subs = build_subs(chunks, cfg, W, H, placed, rules, runtime)
     subs.save(str(ctx.w("captions.ass")))
     plain = pysubs2.SSAFile()

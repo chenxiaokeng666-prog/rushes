@@ -198,6 +198,13 @@ def test_moves_planner_places_no_move_under_a_broll_span():
     assert m["id"] not in {x["id"] for x in under.moves}
     assert {x["id"] for x in under.moves} == {x["id"] for x in base.moves} - {m["id"]}
     assert any("under a B-roll span (broll:abc)" in c["reason"] for c in under.considered)
+    # a jump cut under (or next to the left-out punch-in of) a span is exempt, never a same-framing failure
+    whole = M.plan(pieces, words, faces, 30.0, cfg | {"covered": [[300, 500, "broll:abc"]]})
+    cut = next(c for c in whole.cuts if c["f"] == 360)
+    assert cut["exempt"] and "B-roll" in cut["exempt"]
+    assert not any(x["f0"] < 500 and 300 < x["f1"] for x in whole.moves)
+    gates, _ = M.gates(whole.doc())
+    assert gates.get("moves_jump_cuts", True), gates
 
 
 def test_example_nasa_interview_profile_loads_and_validates():
@@ -213,3 +220,13 @@ def test_example_nasa_interview_profile_loads_and_validates():
     assert p.values["graphics.links"]["temperature anomalies"]["label"] == "GISTEMP data"
     assert p.values["graphics.lower_third"]["template"] == ""
     assert "NASA does not endorse Rushes" in p.values["package.description"]
+
+
+def test_captions_see_no_aroll_face_under_a_broll_span():
+    from rushes.stages.captions import faces_in_output
+
+    pieces = frame_pieces([(0.0, 10.0)], FPS)
+    an = {"rushes": {"main": {"faces": [{"t": t / 2, "box": [0.4, 0.2, 0.2, 0.4]} for t in range(20)]}}}
+    all_ = faces_in_output(an, pieces)["samples"]
+    some = faces_in_output(an, pieces, hidden=[(3.0, 6.0)])["samples"]
+    assert len(all_) == 20 and all(not 3.0 <= s["t"] < 6.0 for s in some) and len(some) == 14
