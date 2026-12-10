@@ -296,7 +296,10 @@ def fit_edges(
     p0, pn = pieces[0], pieces[-1]
     w0 = next((w for w in kw if w["t1"] > p0["src0"]), kw[0])
     scene = max((x for x in scene_starts if x <= w0["t0"] + 0.01), default=0.0)
-    lo = max([scene, 0.0] + [voice_end(env, b, floor, hop=hop) + 0.03 for _a, b in forbidden if b <= w0["t0"]])
+    # cut speech before the first word ends where its voice does (its word time can run early), but never later than
+    # the first word itself (a trim's cut ends right at the next word)
+    lo = max([scene, 0.0] + [voice_end(env, b, floor, hi=w0["t0"], hop=hop) + 0.03 for _a, b in forbidden if b <= w0["t0"]])
+    lo = min(lo, w0["t0"])
     onset = onset_back(env, w0["t0"], floor, lo=lo, hop=hop)
     p0["src0"] = max(lo, min(p0["src0"], onset - lead_in))
     wl = kw[-1]
@@ -333,6 +336,14 @@ def edge_report(pieces: list[dict], info: dict, duration: float) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ the gate
+
+
+def bus_threshold(bus: np.ndarray) -> float:
+    """Voice activity on the finished voice (``voice_bus.wav``): over the floor + 6 dB and within 20 dB of the speech's own
+    median level (the chain lifts the room noise a long way, so the floor alone would call a decaying room tone voice)."""
+    floor = floor_db(bus)
+    voiced = bus[bus > floor + VOICED_DB]
+    return max(floor + VOICED_DB, float(np.median(voiced)) - 20.0 if len(voiced) else floor + VOICED_DB)
 
 
 def edges_gate(
@@ -373,7 +384,7 @@ def edges_gate(
         "scene_ok": src0 >= float(e.get("scene_start", 0.0)) - 1e-3,
     }
     if bus_env is not None and len(bus_env):
-        bthr = floor_db(bus_env) + VOICED_DB
+        bthr = bus_threshold(bus_env)
         start["bus_ok"] = lead_pad_s >= BUS_HEAD_S or bool(np.max(bus_env[: max(1, int(round(BUS_HEAD_S / hop)))]) <= bthr)
     if black_ok is not None:
         start["black_ok"] = bool(black_ok)
@@ -388,7 +399,7 @@ def edges_gate(
         "quiet_ok": bool(len(env) == 0 or np.any(env[a:b] <= thr)) or override,
     }
     if bus_env is not None and len(bus_env):
-        bthr = floor_db(bus_env) + VOICED_DB
+        bthr = bus_threshold(bus_env)
         end["bus_ok"] = bool(np.max(bus_env[-max(1, int(round(BUS_TAIL_S / hop))) :]) <= bthr) or override
     end["ok"] = all(v for k, v in end.items() if k.endswith("_ok"))
     return bool(start["ok"] and end["ok"]), {"start": start, "end": end, "override": override}

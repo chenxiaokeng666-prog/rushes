@@ -627,3 +627,25 @@ def test_snapping_never_eats_a_kept_word(sentences, fps, data):
     for x in w:
         if sent_of[x["i"]] in kept:
             assert any(p["src0"] <= x["t0"] + 1 / fps and x["t1"] <= p["src1"] + 1 / fps for p in pieces)
+
+
+def test_a_removed_filler_right_before_the_first_word_does_not_push_the_start_into_it():
+    w = words_of([("uh", 1.0, 1.3), ("hello", 1.4, 1.9), ("there.", 2.0, 2.5)])
+    s = sentences_from_words(w)
+    e = env_of(6.0, [(1.0, 2.55)])  # the filler runs straight into the word
+    pieces = build_pieces(w, {0}, s, E)
+    edges.fit_edges(
+        pieces,
+        w,
+        {0},
+        s,
+        e,
+        edges.floor_db(e),
+        duration=6.0,
+        scene_starts=[],
+        lead_in=0.8,
+        tail=0.7,
+        post_roll=0.45,
+        forbidden=[(1.0, 1.4)],
+    )
+    assert pieces[0]["src0"] <= 1.4
