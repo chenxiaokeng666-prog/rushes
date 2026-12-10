@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import importlib.metadata
 import ipaddress
 import json
@@ -43,6 +44,7 @@ MAX_CARD_BYTES = 15 * 1024 * 1024
 MAX_REQUEST_SECONDS = 10.0
 MAX_CARD_SECONDS = 30.0
 NETWORK_CAPTURE_LINUX_ERROR = "network capture needs Linux in this release"
+NETWORK_CAPTURE_NAMESPACE_ERROR = "network capture needs unprivileged user namespaces"
 _READ_CHUNK_BYTES = 64 * 1024
 _H11_MAX_INCOMPLETE_EVENT_SIZE = MAX_RESPONSE_BYTES
 _NON_PUBLIC_NAMES = ("localhost", ".localhost", ".local", ".internal", ".home", ".lan")
@@ -103,6 +105,12 @@ _DISABLED_SPECULATIVE_FEATURES = (
     "SpeculationRulesPrefetchProxy",
     "SpeculationRulesPrefetchWithSubresources",
 )
+_RESOURCE_HINT_RELS = frozenset(("preconnect", "dns-prefetch", "prefetch", "prerender", "modulepreload"))
+_LINK_TAG_RE = re.compile(rb"<link\b(?:[^\"'>]|\"[^\"]*\"|'[^']*')*>", re.IGNORECASE)
+_REL_ATTRIBUTE_RE = re.compile(
+    rb"(?:\s|<)rel\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+))",
+    re.IGNORECASE,
+)
 
 
 class BrowserUnavailableError(RuntimeError):
@@ -144,9 +152,29 @@ def _sanitize_text_urls(raw: object) -> str:
     return URL_RE.sub(replace, str(raw))
 
 
+_SAFE_ERRORS = {
+    m.casefold(): m
+    for m in (
+        "request wall-clock deadline exceeded",
+        "non-public address blocked",
+        "network port blocked",
+        "card responses exceed the total limit",
+        "response exceeds the byte limit",
+        "redirect blocked",
+        "response encoding blocked",
+        "invalid request URL",
+        "source phrase not found",
+    )
+}
+
+
 def safe_error(error: object) -> str:
     """Map an exception to the fixed source-card error vocabulary used by artifacts and logs."""
     message = str(error).casefold()
+    if message in _SAFE_ERRORS:  # already in the vocabulary (e.g. relayed from the browser worker)
+        return _SAFE_ERRORS[message]
+    if NETWORK_CAPTURE_NAMESPACE_ERROR.casefold() in message:
+        return NETWORK_CAPTURE_NAMESPACE_ERROR
     if NETWORK_CAPTURE_LINUX_ERROR.casefold() in message:
         return NETWORK_CAPTURE_LINUX_ERROR
     if isinstance(error, TimeoutError) or "deadline" in message or "timed out" in message or "timeout" in message:
@@ -268,6 +296,30 @@ def _sanitize_response_headers(headers: dict[str, str]) -> dict[str, str]:
         for name, value in headers.items()
         if str(name).casefold() not in _RESPONSE_BLOCK_HEADERS | {"content-encoding"} and not _credential_header(name)
     }
+
+
+def _strip_resource_hints(body: bytes, headers: dict[str, str]) -> bytes:
+    """Remove HTML resource hints that can open sockets without a routable request."""
+    content_type = next(
+        (
+            str(value).partition(";")[0].strip().casefold()
+            for name, value in headers.items()
+            if str(name).casefold() == "content-type"
+        ),
+        "",
+    )
+    if content_type not in ("text/html", "application/xhtml+xml"):
+        return body
+
+    def strip(tag: re.Match[bytes]) -> bytes:
+        for attribute in _REL_ATTRIBUTE_RE.finditer(tag.group(0)):
+            value = next(group for group in attribute.groups() if group is not None)
+            rels = html.unescape(value.decode("ascii", "ignore")).casefold().split()
+            if _RESOURCE_HINT_RELS.intersection(rels):
+                return b""
+        return tag.group(0)
+
+    return _LINK_TAG_RE.sub(strip, body)
 
 
 def _normalize_request_url(raw: str) -> tuple[str, str, int]:
@@ -854,7 +906,7 @@ def _guarded_goto(
             route.fulfill(
                 status=response.status,
                 headers=_sanitize_response_headers(response.headers),
-                body=response.body,
+                body=_strip_resource_hints(response.body, response.headers),
             )
         except (TypeError, ValueError) as e:
             fail("value", e)
@@ -1183,7 +1235,7 @@ def _serve_browser_fetch(
         if content_encoding and str(content_encoding).strip().casefold() != "identity":
             raise ValueError("unsupported response content encoding")
         body_path = root / f"response-{request_id}.body"
-        body_path.write_bytes(response.body)
+        body_path.write_bytes(_strip_resource_hints(response.body, response.headers))
         _remaining_seconds(deadline, time.monotonic)
         return {
             "type": "fetch_response",

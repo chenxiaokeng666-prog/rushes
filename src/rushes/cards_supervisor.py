@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+import errno
+import json
 import os
 import signal
 import subprocess
@@ -10,12 +12,51 @@ import sys
 import time
 from pathlib import Path
 
+_CLONE_NEWUSER = 0x10000000
+_CLONE_NEWNET = 0x40000000
+
 
 def _become_child_subreaper() -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
+
+
+def _isolate_browser_network() -> None:
+    """Enter a fresh user-owned network namespace containing only loopback."""
+    flags = _CLONE_NEWUSER | _CLONE_NEWNET
+    unshare = getattr(os, "unshare", None)
+    if callable(unshare):
+        unshare(flags)
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        libc_unshare = libc.unshare
+    except AttributeError:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS)) from None
+    libc_unshare.argtypes = [ctypes.c_int]
+    libc_unshare.restype = ctypes.c_int
+    if libc_unshare(flags) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _write_namespace_failure(path: Path) -> None:
+    from .cards import NETWORK_CAPTURE_NAMESPACE_ERROR
+
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(
+            {
+                "ok": False,
+                "error_kind": "runtime",
+                "error": NETWORK_CAPTURE_NAMESPACE_ERROR,
+                "playwright_error": False,
+            }
+        )
+    )
+    temporary.replace(path)
 
 
 def _descendants() -> set[int]:
@@ -55,6 +96,11 @@ def _kill_and_reap_descendants() -> None:
 
 def main() -> int:
     _become_child_subreaper()
+    try:
+        _isolate_browser_network()
+    except OSError:
+        _write_namespace_failure(Path(sys.argv[2]))
+        return 0
     stopping = False
 
     def stop(_signum, _frame) -> None:  # noqa: ANN001

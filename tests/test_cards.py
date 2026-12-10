@@ -556,6 +556,29 @@ def test_capture_deadline_kills_a_wedged_browser_start_process_group(tmp_path, m
     assert "playwright.sync_api" not in sys.modules
 
 
+def test_supervisor_reports_unavailable_user_namespaces_without_starting_browser(tmp_path, monkeypatch):
+    from rushes import cards_supervisor
+    from rushes.cards import NETWORK_CAPTURE_NAMESPACE_ERROR
+
+    result_path = tmp_path / "result.json"
+    monkeypatch.setattr(cards_supervisor, "_become_child_subreaper", lambda: None)
+    monkeypatch.setattr(
+        cards_supervisor,
+        "_isolate_browser_network",
+        lambda: (_ for _ in ()).throw(PermissionError("user namespaces disabled")),
+    )
+    monkeypatch.setattr(cards_supervisor.sys, "argv", ["cards_supervisor", str(tmp_path / "request.json"), str(result_path)])
+    monkeypatch.setattr(cards_supervisor.subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("browser worker started"))
+
+    assert cards_supervisor.main() == 0
+    assert json.loads(result_path.read_text()) == {
+        "ok": False,
+        "error_kind": "runtime",
+        "error": NETWORK_CAPTURE_NAMESPACE_ERROR,
+        "playwright_error": False,
+    }
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux subreaper containment")
 def test_browser_worker_exit_kills_a_detached_child(tmp_path, monkeypatch):
     from rushes.cards import _run_browser
@@ -1195,13 +1218,106 @@ def test_browser_proxy_drops_request_credentials_and_response_auth_or_speculatio
     assert fulfilled[0]["headers"] == {"content-type": "text/html"}
 
 
+def test_html_resource_hints_are_removed_before_browser_fulfillment():
+    from rushes.cards import _strip_resource_hints
+
+    body = b"""<!doctype html><head>
+      <link href="/style.css" rel="stylesheet">
+      <LINK REL='PRECONNECT stylesheet' href='http://127.0.0.1'>
+      <link href=/dns rel=dns-prefetch>
+      <link rel="pre&#x63;onnect" href=/encoded>
+      <link rel=prefetch href=/prefetch>
+      <link rel=prerender href=/prerender>
+      <link rel=modulepreload href=/module.js>
+    </head><main>kept</main>"""
+    cleaned = _strip_resource_hints(body, {"Content-Type": "text/html; charset=utf-8"})
+
+    assert b"stylesheet" in cleaned and b"<main>kept</main>" in cleaned
+    assert b"127.0.0.1" not in cleaned
+    assert b"dns-prefetch" not in cleaned
+    assert b"encoded" not in cleaned
+    assert b"prefetch" not in cleaned
+    assert b"prerender" not in cleaned
+    assert b"modulepreload" not in cleaned
+    assert _strip_resource_hints(body, {"content-type": "application/octet-stream"}) == body
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="network capture is Linux-only")
+def test_browser_network_namespace_cannot_reach_test_process_loopback(tmp_path, monkeypatch):
+    from rushes import cards
+    from rushes.cards import BrowserUnavailableError, _FetchedResponse, browser_info, capture_page
+
+    info = browser_info()
+    if info["playwright"] == "missing" or not info["chromium_exists"]:
+        pytest.skip("Playwright Chromium is not installed")
+
+    accepted = threading.Event()
+    stopped = threading.Event()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(0.05)
+        port = listener.getsockname()[1]
+
+        def accept_connections() -> None:
+            while not stopped.is_set():
+                try:
+                    connection, _address = listener.accept()
+                except TimeoutError:
+                    continue
+                with connection:
+                    accepted.set()
+                return
+
+        acceptor = threading.Thread(target=accept_connections)
+        acceptor.start()
+        endpoint = f"127.0.0.1:{port}"
+        html = f"""<!doctype html><html><head>
+          <link rel="preconnect" href="http://{endpoint}">
+          <link rel="dns-prefetch" href="//{endpoint}">
+        </head><body>
+          <main>network namespace field note</main>
+          <img src="http://{endpoint}/pixel.png">
+          <script>
+            fetch("http://{endpoint}/fetch");
+            new WebSocket("ws://{endpoint}/socket");
+          </script>
+        </body></html>""".encode()
+        monkeypatch.setattr(
+            cards,
+            "_fetch_once",
+            lambda _url, **_kwargs: _FetchedResponse(200, {"content-type": "text/html"}, html),
+        )
+        try:
+            try:
+                capture_page(
+                    "https://example.com/page",
+                    "network namespace field note",
+                    day="2026-12-10",
+                    root=tmp_path / "cache",
+                    timeout_ms=5000,
+                    resolver=_public_resolver,
+                )
+            except BrowserUnavailableError as error:
+                pytest.skip(f"Chromium is unavailable: {type(error).__name__}")
+            except ValueError as error:
+                assert cards.safe_error(error) == "network port blocked"
+        finally:
+            stopped.set()
+            acceptor.join(timeout=1)
+
+    assert not acceptor.is_alive()
+    assert not accepted.is_set()
+
+
 def test_persisted_card_errors_use_only_the_fixed_vocabulary():
-    from rushes.cards import NETWORK_CAPTURE_LINUX_ERROR, safe_error
+    from rushes.cards import NETWORK_CAPTURE_LINUX_ERROR, NETWORK_CAPTURE_NAMESPACE_ERROR, safe_error
 
     raw = RuntimeError("https://user:password@example.com/path?token=secret Authorization: Bearer secret")
     assert safe_error(raw) == "source card operation failed"
     assert safe_error(RuntimeError("response encoding blocked")) == "response encoding blocked"
     assert safe_error(RuntimeError(NETWORK_CAPTURE_LINUX_ERROR)) == NETWORK_CAPTURE_LINUX_ERROR
+    assert safe_error(RuntimeError(NETWORK_CAPTURE_NAMESPACE_ERROR)) == NETWORK_CAPTURE_NAMESPACE_ERROR
 
 
 def test_context_route_blocks_a_private_popup_request():
@@ -1482,3 +1598,12 @@ def test_review_pack_defensively_sanitizes_a_legacy_card_phrase_and_reason():
     got = pack(edl, cards=[card])
     assert "secret" not in json.dumps(got)
     assert "secret" not in markdown(got)
+
+
+def test_safe_error_is_idempotent_on_its_vocabulary():
+    """A message already in the vocabulary (relayed from the browser worker) maps to itself, not the catch-all."""
+    from rushes import cards
+
+    for message in ("network port blocked", "non-public address blocked", "redirect blocked", "source phrase not found"):
+        assert cards.safe_error(ValueError(message)) == message
+        assert cards.safe_error(ValueError(cards.safe_error(ValueError(message)))) == message
