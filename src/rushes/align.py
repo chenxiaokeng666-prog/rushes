@@ -377,18 +377,51 @@ def _place_unaligned(out: list[dict], done: list[bool]) -> None:
     words around it, so the words keep the recogniser's order, never overlap an aligned word and never end before
     they start. Each keeps its recogniser times clamped into that room; with less than ``MIN_ROOM_S`` a word, the
     aligned words around the run give up their places (they join the run) until there is room; a run whose clamped
-    times collapse is spread evenly over its room."""
+    times collapse is spread evenly over its room. Unheard words are fixed at their recogniser intervals so they
+    continue to protect the cut; overlapping consecutive unheard intervals are made disjoint by clipping the later
+    start to the earlier end (and extending it by 1 ms when wholly contained). Aligned words that conflict with
+    those intervals give up their places."""
     n = len(out)
     letters = [bool(tokens_of(w["w"])) for w in out]
     had = list(done)
+    fixed = [bool(w.get("unheard")) for w in out]
+    for k in range(n):
+        if fixed[k]:
+            out[k]["t0"], out[k]["t1"] = out[k]["asr_t0"], out[k]["asr_t1"]
+            if k > 0 and fixed[k - 1] and out[k]["t0"] < out[k - 1]["t1"]:
+                out[k]["t0"] = out[k - 1]["t1"]
+                out[k]["t1"] = max(out[k]["t1"], out[k]["t0"] + 0.001)
+            done[k] = out[k]["aligned"] = False
+
+    next_fixed_t0 = None
+    next_fixed = [None] * n
+    for k in range(n - 1, -1, -1):
+        if fixed[k]:
+            next_fixed_t0 = out[k]["t0"]
+        else:
+            next_fixed[k] = next_fixed_t0
+    prev_fixed_t1 = None
+    for k in range(n):
+        if fixed[k]:
+            prev_fixed_t1 = out[k]["t1"]
+        elif done[k] and (
+            (prev_fixed_t1 is not None and out[k]["t0"] < prev_fixed_t1)
+            or (next_fixed[k] is not None and out[k]["t1"] > next_fixed[k])
+        ):
+            done[k] = out[k]["aligned"] = False
+            out[k]["t0"], out[k]["t1"] = out[k]["asr_t0"], out[k]["asr_t1"]
+
+    def settled(k: int) -> bool:
+        return done[k] or fixed[k]
+
     k = 0
     while k < n:
-        if done[k]:
+        if settled(k):
             k += 1
             continue
         a = k
         b = k
-        while b + 1 < n and not done[b + 1]:
+        while b + 1 < n and not settled(b + 1):
             b += 1
         while True:
             lo = out[a - 1]["t1"] if a > 0 else 0.0
@@ -398,16 +431,21 @@ def _place_unaligned(out: list[dict], done: list[bool]) -> None:
                 hi = max(hi, lo + need)
             if hi - lo >= need - 1e-9 or (a == 0 and b + 1 >= n):
                 break
-            if a > 0:  # no room: the aligned words around the run join it
+            grew = False
+            if a > 0 and not fixed[a - 1]:  # no room: the aligned words around the run join it
                 a -= 1
                 done[a] = out[a]["aligned"] = False
-                while a > 0 and not done[a - 1]:
+                while a > 0 and not settled(a - 1):
                     a -= 1
-            if b + 1 < n:
+                grew = True
+            if b + 1 < n and not fixed[b + 1]:
                 b += 1
                 done[b] = out[b]["aligned"] = False
-                while b + 1 < n and not done[b + 1]:
+                while b + 1 < n and not settled(b + 1):
                     b += 1
+                grew = True
+            if not grew:
+                break  # fixed recogniser intervals are never moved, even when they leave no room between them
         run = range(a, b + 1)
         t = lo
         placed = []
@@ -563,6 +601,9 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
                 break
             for k in gone:
                 out[k]["unheard"] = True
+                done[k] = out[k]["aligned"] = False
+                out[k]["t0"], out[k]["t1"] = out[k]["asr_t0"], out[k]["asr_t1"]
+                end_f.pop(k, None)
             idx = [k for k in idx if k not in gone]
             path = _force(logp[f0:f1], words, idx)
             ok = _path_ok(logp[f0:f1], words, path)  # _unheard checked this path passes
@@ -584,9 +625,5 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
         if spans:
             floor_f = max(floor_f, max(fr[-1] for fr in spans.values()) + 1)
     _place_unaligned(out, done)
-    for w in out:
-        if w.get("unheard"):
-            # Canonical words retain candidates so cuts and plans protect the recogniser's original audio interval.
-            w["t0"], w["t1"] = w["asr_t0"], w["asr_t1"]
     _spread_fillers(out, done)
     return out, sum(done)
