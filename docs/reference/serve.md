@@ -91,11 +91,11 @@ machine, or inside your LAN when you ask for it.
   a new network). Names are refused too: they resolve to whatever the resolver says.
 - **Token.** Each process makes a random token with `secrets.token_urlsafe(32)`. Every request carries it, the
   static UI included, in one of three ways: `Authorization: Bearer`, a `t=` query, or the `rushes_t_<port>` cookie.
-  A valid `t=` sets the cookie (HttpOnly, SameSite=Strict, Path=/), so the UI's relative asset, media and WebSocket
+  A valid `t=` sets the cookie (HttpOnly, SameSite=Lax, Path=/), so the UI's relative asset, media and WebSocket
   URLs work after the first load. The cookie is named per port because browsers send a host's cookies to every port
   on it: another service on 127.0.0.1 never receives it, and two servers do not overwrite each other's. It has no
   `Secure` flag on purpose: the server speaks plain http on loopback or a LAN, where a `Secure` cookie would never be
-  sent; HttpOnly keeps it from page scripts and SameSite=Strict from other sites. A page load (a GET with
+  sent; HttpOnly keeps it from page scripts. It is SameSite=Lax, not Strict: a Strict cookie is not sent when the URL is opened from a link on another site (a chat, a mail), so the user would land on a 401. Lax sends it only on top-level GET navigations, and every state change is a POST, which must be `application/json` (a preflight that the Origin check refuses). A page load (a GET with
   `Sec-Fetch-Mode: navigate`, or an `Accept` with `text/html` from an older client) carrying a valid `t=` answers 303
   to the same URL without `t`, with the cookie set, so the token leaves the address bar, the history and bookmarks at
   once. Other requests (a fetch, `<video>`, `<img>`) still accept `t=` as a fallback. Tokens are compared in
@@ -106,8 +106,8 @@ machine, or inside your LAN when you ask for it.
   WebSocket handshakes are checked the same way. There is no CORS for any other origin (no `--allow-origin`): the
   desktop shell loads the UI from the server's own URL, so it is same-origin and needs none, and a preflight from
   anywhere else is refused (403) before the token check. Every POST must be `Content-Type: application/json` (else
-  415), which a cross-site form cannot send without a preflight. The SameSite=Strict cookie is not sent on
-  cross-site requests either.
+  415, the media type compared exactly, parameters such as charset allowed), which a cross-site form cannot send
+  without a preflight. The SameSite=Lax cookie is not sent on cross-site subrequests or POSTs either.
 - **Paths.** A take is one path segment naming a folder directly under the root. Profiles, stages and media names
   are single safe segments, and profiles are names, never paths. Every file path is resolved with symlinks followed
   and must stay inside the root (or the run folder, for media). A symlink that leaves it answers 404, the same as a
@@ -122,12 +122,16 @@ machine, or inside your LAN when you ask for it.
   stage list, `--set=KEY=VALUE` and `--note=<text>` as single arguments (a value starting with `-` stays a value).
   No shell is ever used. Each run has its own lock: pause, resume and cancel check under it that the process has
   not exited (the exit is seen before the process is reaped), so a signal never reaches a reused process group.
-  Ended runs past the last 50 are dropped and their logs closed. The open-folder endpoint runs `xdg-open`, `open`
+  When a cancelled run's leader exits, the rest of its process group is killed before the leader is reaped
+  (children that ignore SIGTERM do not outlive the run). Ended runs past the last 50 are dropped and their logs closed
+  (the stderr tail is kept). The open-folder endpoint runs `xdg-open`, `open`
   or `explorer` with the path as one argument, and only for a client on the same machine (loopback).
 - **Load.** Work that runs ffmpeg on a GET (before / after frames, the first waveform) runs at most two at a time.
-  Waveform peaks are decoded once at 20000 buckets into `work/peaks.json` and folded to each request's `n`. A take
-  and profile accept up to 8 event WebSockets (the next one closes with 1013, try again later), and an events line
-  longer than 1 MiB is dropped rather than buffered.
+  Waveform peaks are decoded once at 20000 buckets into `work/peaks.json` and folded to each request's `n`; the
+  cache is written through a fresh `mkstemp` file and `os.replace`, so a planted link is never written through. A
+  take and profile accept up to 8 event WebSockets and the server 32 in all (the next one closes with 1013, try
+  again later). A take that has never run with the profile has no run folder: its socket closes with 4404 (connect
+  again once a run has started). An events line longer than 1 MiB is dropped rather than buffered.
 - **No network, no telemetry.** The server only listens. ffmpeg reads local files. Nothing is fetched or reported.
 
 ### On a LAN

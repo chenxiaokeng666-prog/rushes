@@ -2,7 +2,7 @@
 #
 # Changes from the shared sketch (.superpowers gui-api-sketch), and why:
 #  1. Token: besides `Authorization: Bearer` and `?t=`, a valid `?t=` on any GET sets the cookie `rushes_t_<port>`
-#     (HttpOnly, SameSite=Strict, Path=/; no Secure: plain http on loopback / LAN), so the UI's relative asset, media
+#     (HttpOnly, SameSite=Lax, Path=/; no Secure: plain http on loopback / LAN), so the UI's relative asset, media
 #     and WebSocket URLs work without repeating the token. A page load (Sec-Fetch-Mode: navigate, or Accept text/html)
 #     with a valid ?t= answers 303 to the same URL without t. Every route, the static UI included, needs one of the
 #     three (web-first ruling). Every POST needs Content-Type: application/json (415 otherwise; `{}` for no body).
@@ -27,7 +27,7 @@
 #     no xdg-open. capabilities.open_folder is set per request.
 # 16. run / rerun `set` takes only rushes.setkeys.SAFE_SET_KEYS (400 naming any other key). No CORS for any other
 #     origin (no --allow-origin): the desktop shell loads the UI from the server's URL. Event sockets: 8 per take and
-#     profile (close 1013 past that). Ended runs past 50 are dropped from /api/runs.
+#     profile and 32 in all (close 1013 past that); 4404 when the take has no run folder for the profile yet. Ended runs past 50 are dropped from /api/runs.
 # 14. Events (rushes.event/1, additive): `frame` {stage, path: work/live/<stage>.jpg, kind: frame|matte|overlay,
 #     t_out?, piece?} and `device` {stage, backend: cpu|gpu:<name>|remote:<machine>, engine?}, both in-stage.
 # 15. GET /api/takes items carry `sources` (file, role, numbers); /status stays the CLI's `rushes status` envelope.
