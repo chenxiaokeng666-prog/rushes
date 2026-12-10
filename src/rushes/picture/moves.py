@@ -16,8 +16,11 @@ peak: ``rushes.picture.prosody``) reaches the style's ``min_salience``:
   sentence is said, capped where on-screen text would go soft (``text_cap``, from OCR line heights); without that
   evidence only lossless moves (scale up to the headroom), so an equal-size screen gets none.
 
-Every cut that no move changes the framing across is left as it is and recorded as ``NO_MOMENT`` (or a structural
-reason): qa's ``moves_jump_cuts`` only checks cuts with no exemption. Each move's ``reason`` quotes the moment
+A jump cut no move changes the framing across gets a **cut cover** (the quiet category, ``COVER_KINDS``, id prefix
+``cover:``; never animated, no SFX, outside ``max_per_min`` and ``min_gap_s``) where the face visibly jumps: a static
+reframe (alternating wide and ``Style.cover``) or, for a small jump or no room, a short dissolve. A jump the face does
+not make (under ``SEE_PX``) stays as it is, with the reason in ``cuts``. qa's ``moves_jump_cuts`` only checks cuts with
+no exemption and no dissolve. Each move's ``reason`` quotes the moment
 ("punch-in on a key point: 'The key thing to take away...'", "push-in before the number '1.5 degrees'") and carries a
 ``moment`` record. Without salience (or a face engine) nothing is placed.
 
@@ -40,7 +43,12 @@ from ..render.camera import Seg, clamp_centre, move_segments, sample
 from .prosody import LIFT_WEIGHT, SAL_FLOOR
 
 MIN_STEP = 0.04  # the smallest scale change that reads as a new framing at a jump cut
-NO_MOMENT = "no salient moment to cut in on"  # a jump cut left as it is: nothing said there is worth a move
+NO_COVER = "no room for a cut cover here"  # a visible jump nothing could cover (a one-frame piece, no neighbour room)
+COVER_KINDS = ("cut-cover", "dissolve")  # the quiet category: never animated, no SFX, outside max_per_min / min_gap_s
+SEE_PX = 6.0  # a face that moves less than this across a cut (px at 1080p) makes an invisible jump: left as it is
+STATIC_PX = 30.0  # from this much a jump gets a static reframe; between SEE_PX and this, a short dissolve
+DISSOLVE_FRAMES = 2  # the two frames around the cut are mixed (a morph cut): no frame is added or lost
+EDGE_S = 1.0  # the face is compared over this long before and after the cut
 OPEN_S = 2.5  # a cut-in lands on a salient sentence that starts within this many seconds of the piece start
 PUSH_LEAD_S = 1.0  # a push-in starts at least this long before the salient sentence it builds toward
 COVER_SCORE = 0.3  # a cut after a retake / filler / false start with nothing salient: covered, but after every real moment
@@ -64,6 +72,7 @@ class Style:
     min_gap_s: float  # least seconds between the starts of two moves
     min_salience: float  # least salience (plus delivery lift) a moment needs to get a move
     max_upscale: float  # effective upscale allowed past the headroom
+    cover: float = 1.07  # the static reframe of a cut cover (alternates with 1.00)
 
 
 STYLES: dict[str, Style] = {
@@ -100,6 +109,7 @@ class Plan:
     cuts: list[dict] = field(default_factory=list)
     considered: list[dict] = field(default_factory=list)  # agent-mind records (``considering`` / ``decided``)
     warnings: list[str] = field(default_factory=list)
+    dissolves: list[dict] = field(default_factory=list)  # cut covers by a short dissolve (applied by render)
 
     def doc(self) -> dict:
         """The body of ``work/moves.json`` (``rushes.moves/1``)."""
@@ -116,6 +126,7 @@ class Plan:
             "frames": self.frames,
             "moves": self.moves,
             "cuts": self.cuts,
+            "dissolves": self.dissolves,
             "warnings": self.warnings,
         }
 
@@ -239,6 +250,8 @@ def plan(
         a, b = float(p["src0"]), float(p["src1"])
         box, frontal = _face(faces, a, b)
         kind = "face" if box else "screen"
+        edge0 = _face(faces, a, min(b, a + EDGE_S))[0] or box  # the face just after the cut / just before the next one
+        edge1 = _face(faces, max(a, b - EDGE_S), b)[0] or box
         pw = [w for w in W if a - 1e-6 <= float(w["t0"]) < b]
         after = None
         if k > 0:
@@ -251,7 +264,7 @@ def plan(
         o0, o1 = float(p["out0"]), float(p["out1"])
         chapter = k > 0 and any(o0 - 1e-6 <= t < o1 for t in chap_t)
         info.append({"k": k, "box": box, "frontal": frontal, "kind": kind, "after": after, "chapter": chapter, "words": pw,
-                     "a": a, "b": b, "o0": o0, "o1": o1})  # fmt: skip
+                     "a": a, "b": b, "o0": o0, "o1": o1, "edge0": edge0, "edge1": edge1})  # fmt: skip
 
     # what is said (salience) and how (prosody): every scored sentence is a moment; the salient ones drive the moves
     moments = _moments(S_of, sal, pro)
@@ -383,6 +396,8 @@ def plan(
             m["moment"] = {key: mo[key] for key in ("sid", "score", "reason", "cues", "text", "delivery", "source")}
         moves.append(m)
 
+    covers, dissolves, seen = _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head, punch_ok)
+    moves += covers
     moves.sort(key=lambda m: m["f0"])
     for m in moves:  # R2 ids: the move kind and its Take-time start
         p = pieces[m["piece"]]
@@ -392,7 +407,11 @@ def plan(
         m["key"] = [m["kind"], m["rush"], ms(src)]
         m["rev"] = rev_of([m["scale0"], m["scale1"], m["ease"], m["f1"] - m["f0"], m["centre"]])
         m["_ord"] = [m["f0"]]
-    assign_ids(moves, lambda m: "move")
+    for d in dissolves:
+        _anchor(d, pieces[d["piece"]], fps, rev_of, ms)
+    assign_ids([m for m in moves if m["kind"] not in COVER_KINDS], lambda m: "move")
+    assign_ids([m for m in moves if m["kind"] in COVER_KINDS], lambda m: "cover")
+    assign_ids(dissolves, lambda m: "cover")
     # review vetoes come off last: the plan (framing, push end scales, per-minute slots, ids) stays as if every
     # move were placed, so rejecting one move removes exactly that id and changes no other move
     # B-roll spans (work/broll.json) hide the A-roll only in their opaque part, inside the crossfades
@@ -402,6 +421,7 @@ def plan(
     opaque = opaque_ranges(cfg.get("covered") or [])
     kept = []
     vetoed_punch: set[int] = set()
+    vetoed_dissolve: set[int] = set()
     for m in moves:
         under = next((i for a, b, i in opaque if a < m["f0"] and m["f1"] < b), None)
         if under is not None:
@@ -411,9 +431,22 @@ def plan(
             kept.append(m)
             continue
         out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"vetoed in review ({m['id']})"))
-        if m["kind"] == "punch-in":  # the vetoed piece shows wide, and so does the next one: neither cut reframes
+        if m["kind"] in ("punch-in", "cut-cover"):  # the vetoed piece shows wide, and so does the next: no cut reframes
             vetoed_punch.add(m["piece"])
     moves = kept
+    opaque_cut = lambda f: hidden_cut(opaque, f)  # noqa: E731
+    kept_d = []
+    for d in dissolves:
+        hid = opaque_cut(d["f"])
+        if hid is not None:
+            out.considered.append(_skip(pieces[d["piece"]], "dissolve", f"under a B-roll span ({hid})"))
+        elif vetoed("dissolve", d["src0"]):
+            out.considered.append(_skip(pieces[d["piece"]], "dissolve", f"vetoed in review ({d['id']})"))
+            vetoed_dissolve.add(d["piece"])
+        else:
+            kept_d.append(d)
+    dissolves = kept_d
+    dis_at = {d["f"] for d in dissolves}
 
     # the jump cuts: covered when the framing changes by MIN_STEP across the cut (qa's moves_jump_cuts), else the
     # reason it is left as it is. Most cuts have nothing salient to land on; that is by design, not a failure.
@@ -434,12 +467,19 @@ def plan(
             why = "vetoed in review"
         elif k - 1 in vetoed_punch:
             why = "after a vetoed punch-in"
+        elif k in vetoed_dissolve:
+            why = "vetoed in review"
         elif hidden_cut(opaque, f) is not None and f not in starts:  # never seen; a kept punch-in covers its own cut
             why = f"hidden under a B-roll span ({hidden_cut(opaque, f)})"
+        elif f in dis_at:
+            pass  # a dissolve covers it
         elif step < MIN_STEP - 1e-9:
-            why = NO_MOMENT
-        out.cuts.append({"f": f, "out": _round(pieces[k]["out0"]), "exempt": why})
-        if why is not None and why != NO_MOMENT:
+            why = seen.get(k, NO_COVER)
+        cut = {"f": f, "out": _round(pieces[k]["out0"]), "exempt": why}
+        if f in dis_at and why is None:
+            cut["cover"] = "dissolve"
+        out.cuts.append(cut)
+        if why is not None and why != NO_COVER and k not in seen:
             _record_uncovered(out, pieces[k], why, lo_p)
     for m in moves:
         m.pop("_ord", None)
@@ -447,6 +487,8 @@ def plan(
             ["what is said at the cut (salience)", "how it is said (pause, loudness, pitch)", "minimum gap and per-minute cap",
              "differs from the previous punch-in", "within the headroom cap"]
             if m["kind"] == "punch-in"
+            else ["the face jumps across the cut", "room for a static reframe (neighbouring framing)", "headroom cap", "B-roll opaque part"]
+            if m["kind"] == "cut-cover"
             else ["what is said (salience)", "how it is said (pause, loudness, pitch)", "per-minute cap and minimum gap",
                   "headroom / legibility cap"]
         )  # fmt: skip
@@ -467,8 +509,108 @@ def plan(
                 "decision_id": m["id"],
             }
         )
+    for d in dissolves:
+        for key in ("_ord",):
+            d.pop(key, None)
+        out.considered.append(
+            {
+                "subject": f"dissolve at {d['out0']:.2f} s",
+                "candidates": [{"scale": 1.0, "score": 0.0}, {"scale": 1.0, "score": round(d["score"], 3)}],
+                "criteria": [
+                    "the face jumps across the cut",
+                    "no room for a static reframe",
+                    "B-roll opaque part",
+                    "review vetoes",
+                ],
+                "scores": [0.0, round(d["score"], 3)],
+                "chosen": {"kind": "dissolve", "frames": d["frames"]},
+                "reason": d["reason"],
+                "rejected": [{"kind": "static reframe"}],
+                "confidence": round(min(1.0, 0.5 + d["score"] / 2), 3),
+                "decision_id": d["id"],
+            }
+        )
     out.moves = moves
+    out.dissolves = dissolves
     return out
+
+
+# ------------------------------------------------------------------------------------------------ cut covers
+
+
+def _face_jump(a: list[float] | None, b: list[float] | None) -> float:
+    """How far the face moves across a cut, in pixels at 1080p (the largest of the eye-line position, the horizontal
+    centre and the width change); 0 without a face on both sides."""
+    if not a or not b:
+        return 0.0
+    (ax, ay), (bx, by) = _target(a), _target(b)
+    return max(abs(ax - bx) * 1920, abs(ay - by) * 1080, abs(a[2] - b[2]) * 1920)
+
+
+def _anchor(d: dict, p: dict, fps: float, rev_of, ms) -> None:  # noqa: ANN001
+    """The R2 anchor of a dissolve: its kind and the Take time of the cut frame."""
+    src = float(p["src0"])
+    d["rush"] = str(p.get("rush", "main"))
+    d["src0"] = _round(src)
+    d["key"] = [d["kind"], d["rush"], ms(src)]
+    d["rev"] = rev_of([d["kind"], d["frames"], d["f"]])
+    d["_ord"] = [d["f0"]]
+
+
+def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head, punch_ok):  # noqa: ANN001, ANN202, PLR0913
+    """Cut covers, the quiet category (never animated, no SFX, not counted in ``max_per_min`` / ``min_gap_s``): at a
+    jump cut the moves leave unchanged, where the face visibly jumps (``_face_jump``), a static reframe alternates the
+    piece between wide and ``S.cover`` (centred on the face, no animation); where the room for that is missing, or the
+    jump is small, a short dissolve (``DISSOLVE_FRAMES``); under ``SEE_PX`` the jump is invisible and stays as it is.
+    Returns ``(static cover moves, dissolves, {piece: why a cut stays as it is})``."""
+    n = len(pieces)
+    total = max([frames, *(g.f1 for g in segments(moves))]) if frames else 0
+    sc, _, _ = sample(segments(moves), total) if moves and total else ([1.0] * total, [], [])
+    start = [sc[int(p["f0"])] if int(p["f0"]) < len(sc) else 1.0 for p in pieces]
+    end = [sc[int(p["f1"]) - 1] if 0 < int(p["f1"]) <= len(sc) else 1.0 for p in pieces]
+    fixed = {m["piece"] for m in moves}
+    cov = min(S.cover, cap)
+    static_ok = cov >= 1.0 + MIN_STEP - 1e-9
+    covers: list[dict] = []
+    dissolves: list[dict] = []
+    seen: dict[int, str] = {}
+    for k in range(1, n):
+        i, prev = info[k], info[k - 1]
+        if i["chapter"] or i["kind"] != "face" or prev["kind"] != "face" or not punch_ok:
+            continue
+        if abs(start[k] - end[k - 1]) >= MIN_STEP - 1e-9:
+            continue  # the framing already changes across this cut
+        delta = _face_jump(prev["edge1"], i["edge0"])
+        if delta < SEE_PX:
+            seen[k] = f"no visible jump (the face moves {delta:.0f} px at 1080p)"
+            continue
+        p = pieces[k]
+        nxt_clash = k + 1 < n and k + 1 in fixed and abs(start[k + 1] - cov) < MIN_STEP - 1e-9
+        room = static_ok and k not in fixed and not nxt_clash and abs(cov - end[k - 1]) >= MIN_STEP - 1e-9
+        score = min(1.0, delta / (2 * STATIC_PX))
+        if delta >= STATIC_PX and room:
+            c = _centre(i["box"], cov)
+            why = f"static reframe {cov:.2f}x: the face jumps {delta:.0f} px at the cut (1080p)"
+            m = _move("cut-cover", k, p, int(p["f0"]), int(p["f1"]), cov, cov, c, c, "hold", why, score, head)
+            m["cover"], m["jump_px"] = "static", round(delta, 1)
+            covers.append(m)
+            fixed.add(k)
+            start[k] = end[k] = cov
+            continue
+        f = int(p["f0"])
+        if int(p["f1"]) - f < 3 or int(pieces[k - 1]["f1"]) - int(pieces[k - 1]["f0"]) < 3:  # a run too short to mix
+            seen[k] = NO_COVER
+            continue
+        why = f"{DISSOLVE_FRAMES}-frame dissolve: the face jumps {delta:.0f} px at the cut (1080p)" + (
+            "" if delta < STATIC_PX else ", no room for a static reframe next to the neighbouring framing"
+        )
+        o = float(p["out0"])
+        dissolves.append(
+            {"kind": "dissolve", "piece": k, "f": f, "f0": f - 1, "f1": f + 1, "frames": DISSOLVE_FRAMES,
+             "out0": _round(o - 1 / fps), "out1": _round(o + 1 / fps), "reason": why, "score": round(score, 3),
+             "jump_px": round(delta, 1)}
+        )  # fmt: skip
+    return covers, dissolves, seen
 
 
 # ------------------------------------------------------------------------------------------------ moments + reasons
@@ -593,7 +735,7 @@ def hidden_cut(opaque: list[tuple[int, int, str]], f: int) -> str | None:
 
 def _record_uncovered(out: Plan, piece: dict, why: str, lo_p: float) -> None:
     """Record a jump cut left uncovered for a structural reason as a decision (no move, no id). A cut with nothing
-    salient to land on (``NO_MOMENT``) is the default for most cuts and only appears in ``cuts``."""
+    salient to land on is no longer a reason: cut covers handle those cuts (``_plan_covers``)."""
     out.considered.append(
         {
             "subject": f"jump cut at {float(piece['out0']):.2f} s",
@@ -688,7 +830,9 @@ def gates(doc: dict) -> tuple[dict[str, bool], dict]:
     total = max([int(doc.get("frames") or 0), *(g.f1 for m in moves for g in segments([m]))])
     sc, _, _ = sample(segments(moves), total) if total else ([], [], [])
     same = [
-        c["f"] for c in doc.get("cuts") or [] if c.get("exempt") is None and abs(sc[c["f"]] - sc[c["f"] - 1]) < MIN_STEP - 1e-9
+        c["f"]
+        for c in doc.get("cuts") or []
+        if c.get("exempt") is None and c.get("cover") != "dissolve" and abs(sc[c["f"]] - sc[c["f"] - 1]) < MIN_STEP - 1e-9
     ]
     g = {"moves_smooth": smooth, "moves_softness": up <= max_up + 1e-9, "moves_jump_cuts": not same}
     info = {

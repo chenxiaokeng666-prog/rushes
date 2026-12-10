@@ -61,6 +61,7 @@ class WindowSources:
     base_size: tuple[int, int] | None = None
     post: list[str] = field(default_factory=list)
     moves: list[Seg] = field(default_factory=list)  # camera moves on the base picture only (output frames)
+    dissolves: frozenset[int] = frozenset()  # output frames that start a piece the previous one dissolves into (cut covers)
 
     @property
     def col(self) -> Colour:
@@ -74,6 +75,38 @@ class WindowSources:
             if b > a:
                 out.append(Source(s.path, s.start + (a - at), b - a))
         return out
+
+
+def dissolve_pair(a: str, b: str, na: int, tag: str) -> tuple[list[str], str, str]:
+    """A morph-cut style dissolve across the join of two runs (``a`` ends, ``b`` starts, both ``[label]``): the last
+    frame of ``a`` and the first of ``b`` are mixed 2/3 + 1/3 and 1/3 + 2/3, so the join passes through two blended
+    frames and no frame is added or lost. Returns the graph lines and the new labels of ``a`` and ``b``."""
+    n = f"{tag}"
+    lines = [
+        f"{a}split=2[{n}a0][{n}a1]",
+        f"{b}split=2[{n}b0][{n}b1]",
+        f"[{n}a0]trim=end_frame={na - 1},setpts=PTS-STARTPTS[{n}head]",
+        f"[{n}a1]trim=start_frame={na - 1},setpts=PTS-STARTPTS,split=2[{n}al0][{n}al1]",
+        f"[{n}b0]trim=end_frame=1,setpts=PTS-STARTPTS,split=2[{n}bf0][{n}bf1]",
+        f"[{n}b1]trim=start_frame=1,setpts=PTS-STARTPTS[{n}tail]",
+        f"[{n}al0][{n}bf0]blend=all_expr='A*0.66667+B*0.33333'[{n}m0]",
+        f"[{n}al1][{n}bf1]blend=all_expr='A*0.33333+B*0.66667'[{n}m1]",
+        f"[{n}head][{n}m0]concat=n=2:v=1:a=0[{n}A]",
+        f"[{n}m1][{n}tail]concat=n=2:v=1:a=0[{n}B]",
+    ]
+    return lines, f"[{n}A]", f"[{n}B]"
+
+
+def apply_dissolves(g: list[str], labels: list[str], frames: list[int], at: int, cuts: frozenset[int], tag: str) -> list[str]:
+    """Dissolve the joins of consecutive runs (output frame of each join in ``cuts``; runs of at least 3 frames)."""
+    labels = list(labels)
+    pos = at
+    for k in range(len(labels) - 1):
+        pos += frames[k]
+        if pos in cuts and frames[k] >= 3 and frames[k + 1] >= 3:
+            lines, labels[k], labels[k + 1] = dissolve_pair(labels[k], labels[k + 1], frames[k], f"{tag}d{k}_")
+            g += lines
+    return labels
 
 
 def _labels(chain: str, prefix: str) -> str:
@@ -146,14 +179,17 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         runs = S.runs(which, w.f0, w.f1)
         if sum(r.frames for r in runs) != n:
             raise StageFailed(f"window {w.f0}-{w.f1}: the {which} runs cover {sum(r.frames for r in runs)} of {n} frames")
-        labels = []
+        labels, counts = [], []
         at = w.f0
         for k, r in enumerate(runs):  # per run: exact frames, then the plan (fit, LUT...) to a common W x H for concat
             i, pfx = add(r.path, r.start), f"{which}{k}_"
             g.append(run_chain(f"{i}:v", r.start, r.frames, fps, f"{pfx}in", S.col))
             g.append(_labels(per_run(at, r.frames) if callable(per_run) else per_run, pfx))
             labels.append(f"[{pfx}out]")
+            counts.append(r.frames)
             at += r.frames
+        if which == "base" and S.dissolves:  # cut covers: the camera picture never dissolves
+            labels = apply_dissolves(g, labels, counts, w.f0, S.dissolves, "base")
         joined = "".join(labels)
         if len(labels) > 1:
             g.append(f"{joined}concat=n={len(labels)}:v=1:a=0[{which}c]")

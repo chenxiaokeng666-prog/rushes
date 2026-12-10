@@ -34,11 +34,9 @@ Every move records its moment (`moment`: sentence id, score, salience reason, cu
   are never neighbours (the cut after a punch-in is already covered by the return to wide). A chapter start resets to
   wide and is never punched. A push-in's end scale stays 0.04 below the next punch-in, so that cut still changes
   framing.
-- **Uncovered cuts are a design choice.** Most jump cuts have nothing salient to land on, and a cut that does not change
-  the framing by 0.04 is recorded in `cuts` with the reason `no salient moment to cut in on` (or `chapter start`, `no
-  face`, `no headroom`, `hidden under a B-roll span`, `vetoed in review`). `moves_jump_cuts` only checks cuts with no
-  exemption, so the gate stays as it was: it still fails when a planned cover does not change the framing. Only the
-  structural exemptions are also emitted as decisions.
+- **Jump cuts are covered by the quiet category, not by more moves.** Moves are rare on purpose, so the jump cuts
+  between them are handled by **cut covers** (below). `moves_jump_cuts` only checks cuts with no exemption and no
+  dissolve, so the gate stays honest: it still fails when a planned cover does not change the framing.
 - **Ken Burns text cap.** Capped where on-screen text would go soft. With OCR line heights (scan) under 18 output
   pixels the move stays lossless; without that evidence it is lossless only, up to the headroom: a 4K or 1440p screen
   on a 1080p master still moves, an equal-size screen gets no Ken Burns.
@@ -47,6 +45,28 @@ Every move records its moment (`moment`: sentence id, score, salience reason, cu
   share of the crop-width change, so every frame's rectangle mixes the start and end ones: a face at the picture's
   edge is never cropped mid-push. Without a face engine no move is placed and the reason is recorded; without
   `work/salience.json` none is placed either (nothing says where a point is).
+
+### Cut covers (the quiet category)
+
+A jump cut is hidden the standard editing way, separately from the moves: never animated, no SFX, not counted in
+`max_per_min` or `min_gap_s`. For each jump cut that no move already reframes, the planner compares the face box over
+the second before the cut with the second after it (analyze track; eye line, horizontal centre and width, in pixels
+at 1080p) and chooses:
+
+| Face jump | Cover | Decision id and reason (examples) |
+|---|---|---|
+| under 6 px | none: the cut is invisible and stays as it is, with the reason in `cuts` | `no visible jump (the face moves 3 px at 1080p)` |
+| 6-30 px | a **2-frame dissolve** (a morph cut): the last frame before and the first after the cut are mixed 2/3 + 1/3 and 1/3 + 2/3; no frame is added or lost, audio sync is untouched | `cover:...` `2-frame dissolve: the face jumps 11 px at the cut (1080p)` |
+| 30 px and up | a **static reframe**: the piece after the cut is held at a fixed scale (subtle 1.07x, energetic 1.10x, within the headroom cap), centred on the face, then the next cut returns to wide, so framings alternate; no animation | `cover:...` `static reframe 1.07x: the face jumps 58 px at the cut (1080p)` |
+
+A static reframe needs room: a piece that already has a move, a neighbour whose framing would then match, or a scale
+cap under 1.04x fall back to a dissolve. Chapter starts, screen pieces and cuts hidden under the opaque part of a
+B-roll span get no cover (a cover under a span's opaque part is dropped; a hidden cut is exempt as before). Covers are
+decisions with ids `cover:<hash>`, listed in the review pack's moves section next to the moves; rejecting one writes
+the usual `moves` veto (`kind` `cut-cover` or `dissolve`) and removes exactly that cover. Static covers sit in
+`moves.json` `moves` (kind `cut-cover`, `ease` `hold`, so captions, graphics and the camera overlay keep clear of the
+framed face like any move); dissolves are listed in `dissolves` and a `cuts` entry carries `cover: "dissolve"`.
+Render applies the dissolves to the base picture in both the fast path and the window path.
 
 ### Density: why these defaults
 

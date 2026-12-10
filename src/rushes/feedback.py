@@ -16,8 +16,8 @@ decision            reject                                               change
 ``graphic:<kind>:`` ``graphics`` ``{kind, <anchor>, hide}``              ``params`` merged, ``hold``, ``place``
 ``overlay:<kind>:`` ``profile["<owner>.enabled"] = false`` (every        ``profile["<owner>.<key>"]`` (``params``)
                     overlay of that owner)
-``move:``           ``moves`` ``{kind, t, hide}`` (the moves stage       (not supported)
-                    leaves that move out)
+``move:`` ``cover:`` ``moves`` ``{kind, t, hide}`` (the moves stage       (not supported)
+                    leaves that move or cut cover out)
 ``sfx:``            ``profile["sound.sfx_mute"]`` gets the id            (not supported)
 ``music:``          ``profile["sound.music"] = "none"`` (every section)  (not supported: swap with ``sound.music``)
 ``ambience:``       ``profile["sound.ambience"] = "none"``               (not supported: ``sound.ambience``)
@@ -46,7 +46,7 @@ FILE = "feedback.json"
 LOG_FILE = "feedback_log.json"
 SECTION = {"cut": "cuts", "removed": "removed", "chapter": "chapters", "caption": "captions", "graphic": "graphics"}
 SECTION["overlay"] = "overlays"
-SECTION["move"] = "moves"
+SECTION["move"] = SECTION["cover"] = "moves"
 SECTION |= {"music": "sound", "ambience": "sound", "sfx": "sound"}
 SECTION["broll"] = "broll"
 CHANGE_FIELDS = {

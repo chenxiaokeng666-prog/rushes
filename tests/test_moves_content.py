@@ -15,11 +15,11 @@ def plan(pieces, scores, reasons=None, texts=None, prosody=None, **kw):
                   salience=sal, prosody=prosody)  # fmt: skip
 
 
-def test_no_salient_sentence_means_no_moves_and_the_cuts_stay_uncovered_by_the_gate_design():
+def test_no_salient_sentence_means_no_moves_and_a_still_face_needs_no_cover():
     pieces = make_pieces([3.0] * 6)
     p = plan(pieces, [0.0] * 6)
-    assert p.moves == []
-    assert all(c["exempt"] == M.NO_MOMENT for c in p.cuts)
+    assert p.moves == [] and p.dissolves == []
+    assert all(str(c["exempt"]).startswith("no visible jump") for c in p.cuts)
     assert all(M.gates(p.doc())[0].values())
 
 

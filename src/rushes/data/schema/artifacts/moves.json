@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.moves/1",
   "title": "Camera moves (work/moves.json)",
-  "description": "Moves the render applies to the base picture before the overlays (DESIGN 10.10b): push-in, punch-in (jump-cut cover, PF1) and ken-burns, each an R2 decision (move:<hash>) with a reason. cuts: every jump cut with the reason it is exempt from the framing change (null: covered). Read by render (camera crop + one scale), qa (moves_smooth, moves_softness, moves_jump_cuts) and the review pack.",
+  "description": "Moves the render applies to the base picture before the overlays (DESIGN 10.10b): push-in, punch-in (on a salient moment) and ken-burns, each an R2 decision (move:<hash>) with a reason, plus the quiet cut covers (static reframe in moves with kind cut-cover, dissolves in dissolves; decision ids cover:<hash>). cuts: every jump cut with the reason it is exempt from the framing change (null: covered). Read by render (camera crop + one scale), qa (moves_smooth, moves_softness, moves_jump_cuts) and the review pack.",
   "type": "object",
   "required": [
     "schema",
@@ -75,13 +75,14 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^move:[0-9a-f]{10,}(-[0-9]+)?$"
+            "pattern": "^(move|cover):[0-9a-f]{10,}(-[0-9]+)?$"
           },
           "kind": {
             "enum": [
               "push-in",
               "punch-in",
-              "ken-burns"
+              "ken-burns",
+              "cut-cover"
             ]
           },
           "piece": {
@@ -173,6 +174,16 @@
             "type": "object",
             "description": "What the move is on: the salient sentence (id, score 0-1 with its delivery lift, salience reason, cues, text, delivery cues such as 'after a 0.8 s pause' and the salience source). Absent for a cover of a visible jump cut after a retake, filler or false start.",
             "additionalProperties": true
+          },
+          "cover": {
+            "enum": [
+              "static"
+            ],
+            "description": "A cut cover (kind cut-cover): a static reframe of the piece after a jump cut where the face visibly jumps; never animated, outside max_per_min and min_gap_s."
+          },
+          "jump_px": {
+            "type": "number",
+            "description": "How far the face jumped across the cut it covers, px at 1080p."
           }
         },
         "additionalProperties": true
@@ -200,6 +211,12 @@
               "string",
               "null"
             ]
+          },
+          "cover": {
+            "enum": [
+              "dissolve"
+            ],
+            "description": "The cut is covered by a short dissolve (render mixes the frames around it) instead of a framing change."
           }
         },
         "additionalProperties": false
@@ -221,6 +238,77 @@
       "minimum": 0,
       "maximum": 1,
       "description": "Least salience (plus delivery lift) a sentence needed to get a move."
+    },
+    "dissolves": {
+      "type": "array",
+      "description": "Cut covers by a short dissolve (a morph cut): the frames around the cut are mixed, nothing is added or lost.",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "piece",
+          "f",
+          "frames",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^cover:[0-9a-f]{10,}(-[0-9]+)?$"
+          },
+          "kind": {
+            "const": "dissolve"
+          },
+          "piece": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "f": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The first frame after the cut."
+          },
+          "f0": {
+            "type": "integer"
+          },
+          "f1": {
+            "type": "integer"
+          },
+          "out0": {
+            "type": "number"
+          },
+          "out1": {
+            "type": "number"
+          },
+          "frames": {
+            "type": "integer",
+            "minimum": 2
+          },
+          "reason": {
+            "type": "string"
+          },
+          "score": {
+            "type": "number"
+          },
+          "jump_px": {
+            "type": "number"
+          },
+          "rush": {
+            "type": "string"
+          },
+          "src0": {
+            "type": "number"
+          },
+          "key": {
+            "type": "array"
+          },
+          "rev": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
     }
   },
   "additionalProperties": false
