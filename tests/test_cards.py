@@ -466,6 +466,70 @@ def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypa
     assert calls == before
 
 
+def test_non_linux_network_fetch_fails_cleanly_but_cached_capture_still_works(tmp_path, monkeypatch):
+    from rushes import cards
+    from rushes.cards import NETWORK_CAPTURE_LINUX_ERROR, _CardByteBudget, _serve_browser_fetch, capture_page
+
+    fetched = []
+    monkeypatch.setattr(cards.sys, "platform", "darwin")
+    response = _serve_browser_fetch(
+        {"type": "fetch", "id": 0, "url": "https://example.com/page", "method": "GET", "headers": {}, "body": None},
+        root=tmp_path,
+        resolver=_public_resolver,
+        fetcher=lambda *_args, **_kwargs: fetched.append(True),
+        deadline=time.monotonic() + 1,
+        budget=_CardByteBudget(cards.MAX_CARD_BYTES),
+    )
+    assert response == {
+        "type": "fetch_response",
+        "id": 0,
+        "ok": False,
+        "error_kind": "runtime",
+        "error": NETWORK_CAPTURE_LINUX_ERROR,
+    }
+    assert fetched == []
+
+    folder = cards.cache_path("https://example.com/page", "2026-12-10", tmp_path / "cache")
+    folder.mkdir(parents=True)
+    Image.new("RGB", (3840, 2160), "white").save(folder / "page.png")
+    (folder / "capture.json").write_text(
+        json.dumps(
+            {
+                "url": "https://example.com/page",
+                "phrase": "field note",
+                "date_key": "2026-12-10",
+                "width": 3840,
+                "height": 2160,
+            }
+        )
+    )
+    monkeypatch.setattr(cards, "_run_browser", lambda *_args, **_kwargs: pytest.fail("cached capture started browser"))
+    cached = capture_page(
+        "https://example.com/page",
+        "field note",
+        day="2026-12-10",
+        root=tmp_path / "cache",
+    )
+    assert cached["cached"] is True
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="network capture is Linux-only")
+def test_wedged_dns_worker_is_killed_by_deadline_without_leaking_a_thread_or_process(tmp_path, monkeypatch):
+    from rushes.cards import _resolve_public_target
+
+    pid_file = tmp_path / "dns-pid"
+    monkeypatch.setenv("_RUSHES_TEST_CARDS_WEDGE_DNS", str(pid_file))
+    threads_before = set(threading.enumerate())
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="deadline"):
+        _resolve_public_target("https://example.com/page", deadline=started + 0.1)
+    assert time.monotonic() - started < 1.1
+    pid = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert set(threading.enumerate()) == threads_before
+
+
 def test_capture_deadline_kills_a_wedged_browser_start_process_group(tmp_path, monkeypatch):
     from rushes.cards import capture_page
 
@@ -1130,11 +1194,12 @@ def test_browser_proxy_drops_request_credentials_and_response_auth_or_speculatio
 
 
 def test_persisted_card_errors_use_only_the_fixed_vocabulary():
-    from rushes.cards import safe_error
+    from rushes.cards import NETWORK_CAPTURE_LINUX_ERROR, safe_error
 
     raw = RuntimeError("https://user:password@example.com/path?token=secret Authorization: Bearer secret")
     assert safe_error(raw) == "source card operation failed"
     assert safe_error(RuntimeError("response encoding blocked")) == "response encoding blocked"
+    assert safe_error(RuntimeError(NETWORK_CAPTURE_LINUX_ERROR)) == NETWORK_CAPTURE_LINUX_ERROR
 
 
 def test_context_route_blocks_a_private_popup_request():

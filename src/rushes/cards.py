@@ -12,7 +12,6 @@ import importlib.metadata
 import ipaddress
 import json
 import os
-import queue
 import re
 import selectors
 import signal
@@ -43,6 +42,7 @@ MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 MAX_CARD_BYTES = 15 * 1024 * 1024
 MAX_REQUEST_SECONDS = 10.0
 MAX_CARD_SECONDS = 30.0
+NETWORK_CAPTURE_LINUX_ERROR = "network capture needs Linux in this release"
 _READ_CHUNK_BYTES = 64 * 1024
 _H11_MAX_INCOMPLETE_EVENT_SIZE = MAX_RESPONSE_BYTES
 _NON_PUBLIC_NAMES = ("localhost", ".localhost", ".local", ".internal", ".home", ".lan")
@@ -147,6 +147,8 @@ def _sanitize_text_urls(raw: object) -> str:
 def safe_error(error: object) -> str:
     """Map an exception to the fixed source-card error vocabulary used by artifacts and logs."""
     message = str(error).casefold()
+    if NETWORK_CAPTURE_LINUX_ERROR.casefold() in message:
+        return NETWORK_CAPTURE_LINUX_ERROR
     if isinstance(error, TimeoutError) or "deadline" in message or "timed out" in message or "timeout" in message:
         return "request wall-clock deadline exceeded"
     if "non-public" in message:
@@ -360,29 +362,51 @@ def _public_address(raw: object) -> bool:
 
 
 def _resolve_with_deadline(resolver, host: str, port: int, deadline: float | None, clock):  # noqa: ANN001
-    if deadline is None or clock is not time.monotonic:
+    if resolver is not socket.getaddrinfo or clock is not time.monotonic:
         answers = resolver(host, port, type=socket.SOCK_STREAM)
         if deadline is not None:
             _remaining_seconds(deadline, clock)
         return answers
 
-    result = queue.Queue(maxsize=1)
-
-    def resolve() -> None:
+    effective_deadline = deadline if deadline is not None else clock() + MAX_REQUEST_SECONDS
+    with tempfile.TemporaryDirectory(prefix="rushes-card-dns-") as folder:
+        result_path = Path(folder) / "result.json"
+        worker = subprocess.Popen(  # noqa: S603 - fixed interpreter and package-owned resolver module
+            [sys.executable, "-m", "rushes.cards_resolver", host, str(port), str(result_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
+        )
         try:
-            result.put((True, resolver(host, port, type=socket.SOCK_STREAM)))
-        except BaseException as error:  # DNS backends can surface platform-specific exception classes.
-            result.put((False, error))
-
-    worker = threading.Thread(target=resolve, name="rushes-card-dns", daemon=True)
-    worker.start()
-    try:
-        succeeded, value = result.get(timeout=_remaining_seconds(deadline, clock))
-    except queue.Empty:
-        raise TimeoutError("request wall-clock deadline exceeded during host resolution") from None
-    if not succeeded:
-        raise value
-    return value
+            try:
+                worker.wait(timeout=_remaining_seconds(effective_deadline, clock))
+            except subprocess.TimeoutExpired:
+                if os.name == "posix":
+                    try:
+                        os.killpg(worker.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:  # pragma: no cover - network capture is Linux-only
+                    worker.kill()
+                worker.wait()
+                raise TimeoutError("request wall-clock deadline exceeded during host resolution") from None
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait()
+        _remaining_seconds(effective_deadline, clock)
+        if worker.returncode or not result_path.is_file():
+            raise OSError("host resolution failed")
+        result = json.loads(result_path.read_text())
+        if not isinstance(result, dict) or not result.get("ok"):
+            detail = result.get("error", "host resolution failed") if isinstance(result, dict) else "host resolution failed"
+            raise OSError(str(detail))
+        answers = result.get("answers")
+        if not isinstance(answers, list):
+            raise OSError("host resolution returned an invalid result")
+        return answers
 
 
 def _resolve_public_target(
@@ -1131,6 +1155,8 @@ def _serve_browser_fetch(
 ) -> dict:  # noqa: ANN001
     request_id = message.get("id")
     try:
+        if not sys.platform.startswith("linux"):
+            raise RuntimeError(NETWORK_CAPTURE_LINUX_ERROR)
         if not isinstance(request_id, int) or request_id < 0:
             raise TypeError("browser request id is invalid")
         headers = message.get("headers", {})

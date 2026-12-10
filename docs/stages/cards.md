@@ -14,6 +14,10 @@ pip install 'rushes[cards]' && playwright install chromium
 When that extra or browser is unavailable, the stage emits a warning notice containing that exact fix and writes no
 cards. It never skips silently.
 
+External network capture is Linux-only in this release, where the browser supervisor can contain and reap the whole
+process tree. On other platforms a cache miss is skipped with `network capture needs Linux in this release`. Existing
+daily capture-cache screenshots and local HTML/screenshot-based graphics still render without a network fetch.
+
 ## Choose sources
 
 Directly spoken `http://` and `https://` addresses are detected. Phrases such as “on the repository”, “the paper”, or
