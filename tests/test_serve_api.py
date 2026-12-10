@@ -73,7 +73,7 @@ def test_token_by_header_query_and_cookie(root):
     assert c.get("/api/takes", headers=AUTH).status_code == 200
     r = c.get(f"/api/takes?t={TOKEN}")  # a fetch (not a page load) with ?t= is answered and sets the cookie
     assert r.status_code == 200 and f"rushes_t_{PORT}=" in r.headers["set-cookie"]
-    assert "HttpOnly" in r.headers["set-cookie"] and "SameSite=Strict" in r.headers["set-cookie"]
+    assert "HttpOnly" in r.headers["set-cookie"] and "SameSite=Lax" in r.headers["set-cookie"]
     assert r.headers["referrer-policy"] == "no-referrer" and r.headers["x-content-type-options"] == "nosniff"
     assert c.get("/api/takes").status_code == 200  # the cookie now carries it
 
@@ -435,3 +435,34 @@ def test_symlinked_run_folder_parts_refused(root, tmp_path):
     os.symlink(secret, run / "work")
     r = make_client(root).get("/media/take1/talking-head/live/x.jpg", headers=AUTH)
     assert r.status_code == 404 and b"SECRET" not in r.content
+
+
+# ------------------------------------------------------------------------------------------------ fix round 2
+
+
+def test_post_content_type_parsed_exactly(root):
+    c = make_client(root)
+    for ct in ("application/jsonp", "application/json-patch+json", "application/jsonx; charset=utf-8", "text/json"):
+        r = c.post("/api/takes/take1/feedback", content=b"{}", headers={**AUTH, "Content-Type": ct})
+        assert r.status_code == 415, ct
+    for ct in ("application/json", "Application/JSON; charset=utf-8", "application/json ;charset=UTF-8"):
+        r = c.post("/api/takes/take1/feedback", content=b"{}", headers={**AUTH, "Content-Type": ct})
+        assert r.status_code == 501, ct  # past the guard
+
+
+def test_open_confines_only_the_chosen_target(root, tmp_path, monkeypatch):
+    """what=take opens the take even when its run folder is a link out of the root (which itself stays refused)."""
+    import rushes.serve.app as A
+
+    opened = []
+    monkeypatch.setattr(A, "launch_folder", lambda p: opened.append(p))
+    outside = tmp_path / "elsewhere"
+    (outside / "out").mkdir(parents=True)
+    (root / "take1" / "_rushes").mkdir(parents=True, exist_ok=True)
+    os.symlink(outside, root / "take1" / "_rushes" / "talking-head")
+    c = make_client(root)
+    r = c.post("/api/takes/take1/open", json={"what": "take"}, headers=AUTH)
+    assert r.status_code == 200 and opened == [(root / "take1").resolve()]
+    for what in ("run", "out"):
+        assert c.post("/api/takes/take1/open", json={"what": what}, headers=AUTH).status_code == 404, what
+    assert c.post("/api/takes/take1/open", json={"what": "nope"}, headers=AUTH).status_code == 400

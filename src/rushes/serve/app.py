@@ -38,6 +38,7 @@ DEFAULT_PROFILE = "talking-head"
 FOLLOW_POLL_S = 0.15
 HEAVY_JOBS = 2
 WS_PER_TAKE = 8  # event sockets per take and profile
+WS_TOTAL = 32  # event sockets in all
 WS_MAX_LINE = 1 << 20  # a partial events line longer than this is dropped (a broken writer must not grow memory)
 # The page URL carries ?t=<token>: never leak it in a Referer; no MIME sniffing; no framing by other sites.
 SECURITY_HEADERS = ((b"referrer-policy", b"no-referrer"), (b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"))
@@ -111,11 +112,11 @@ class Guard:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         method = scope["method"]
-        if method == "POST" and not headers.get("content-type", "").lower().startswith("application/json"):
+        if method == "POST" and not _is_json(headers.get("content-type")):
             return await self._refuse(scope, receive, send, 415, "a POST must have Content-Type: application/json")
         add = list(SECURITY_HEADERS)
         if token_ok(given_q, token) and not token_ok(given_c, token):
-            add.append((b"set-cookie", f"{name}={token}; Path=/; HttpOnly; SameSite=Strict".encode()))
+            add.append((b"set-cookie", f"{name}={token}; Path=/; HttpOnly; SameSite=Lax".encode()))
         if token_ok(given_q, token) and method == "GET" and _navigation(headers):
             # a page load with ?t=: set the cookie and send the browser to the same URL without the token, so it never
             # sits in the address bar, the history or a bookmark
@@ -248,13 +249,15 @@ def build_app(cfg: Config) -> Starlette:
         body = await _body(request)
         prof = profile_of(body.get("profile"))
         what = body.get("what") or "out"
-        t, run = run_dir(take, prof)
-        try:
-            target = {"take": t, "run": run, "out": confine(run, "out")}[what]
-        except KeyError:
-            raise RushesError("usage", f"what {what!r}", fix='"what": "out", "run" or "take"') from None
-        except Refused:
-            raise _NotFound(f"{take}/{prof}/{what}") from None
+        if what not in ("take", "run", "out"):
+            raise RushesError("usage", f"what {what!r}", fix='"what": "out", "run" or "take"')
+        if what == "take":  # confine only the folder asked for
+            target = take_dir(take)
+        else:
+            _, run = run_dir(take, prof)
+            target = (
+                run if what == "run" else in_run(run, "out", f"{rerun_cmd(take, prof)} (the folder is made by the first run)")
+            )
         if not target.is_dir():
             raise _NotFound(str(target), f"{rerun_cmd(take, prof)} (the folder is made by the first run)")
         try:
@@ -529,7 +532,10 @@ def build_app(cfg: Config) -> Starlette:
         except (_NotFound, RushesError):
             await ws.close(code=1008)
             return
-        if sockets.get(run, 0) >= WS_PER_TAKE:
+        if not run.is_dir():  # never run with this profile: nothing to follow (reconnect after starting a run)
+            await ws.close(code=4404)
+            return
+        if sockets.get(run, 0) >= WS_PER_TAKE or sum(sockets.values()) >= WS_TOTAL:
             await ws.close(code=1013)  # try again later
             return
         sockets[run] = sockets.get(run, 0) + 1
@@ -636,6 +642,11 @@ async def _follow(ws: WebSocket, path: Path) -> None:
                 buf, skipping = b"", True  # a runaway partial line: dropped up to its newline
         if len(chunk) < WS_MAX_LINE:
             await anyio.sleep(FOLLOW_POLL_S)
+
+
+def _is_json(content_type: str | None) -> bool:
+    """The media type is exactly application/json (parameters such as charset allowed)."""
+    return (content_type or "").split(";", 1)[0].strip().lower() == "application/json"
 
 
 def _navigation(headers: dict[str, str]) -> bool:

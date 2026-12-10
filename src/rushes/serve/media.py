@@ -4,9 +4,12 @@ Every path comes through ``guard.confine``: the source the EDL names must lie un
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -153,10 +156,22 @@ def peaks(run: Path, n: int, rerun: str) -> dict:
             doc = None
     if doc is None:
         doc = _base_peaks(src, rel, stamp)
-        tmp = cache.with_name(".peaks.json.tmp")
-        tmp.write_text(json.dumps(doc, separators=(",", ":")))
-        tmp.replace(cache)
+        _write_new(cache, json.dumps(doc, separators=(",", ":")))
     return {k: v for k, v in doc.items() if k != "stamp"} | {"peaks": fold(doc["peaks"], n)}
+
+
+def _write_new(dest: Path, text: str) -> None:
+    """Write ``dest`` atomically through a fresh temporary file (O_EXCL: never an existing name, never a link), then
+    replace. ``os.replace`` swaps the name itself: a link at ``dest`` is replaced, not followed."""
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".peaks-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def fold(base: list[list[float]], n: int) -> list[list[float]]:

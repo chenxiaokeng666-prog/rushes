@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 
 import pytest
 
@@ -214,3 +215,18 @@ def test_media_range_on_a_large_sparse_file(tmp_path):
     assert peak < 64 << 20, peak  # the response holds about one range, never the 4 GiB file
     r = c.head(f"{M}/master", headers=AUTH)  # a full GET would stream the whole size; HEAD shows it is offered
     assert r.status_code == 200 and int(r.headers["content-length"]) == size and r.headers["accept-ranges"] == "bytes"
+
+
+def test_peaks_cache_write_never_follows_a_planted_link(served, tmp_path):
+    """A link at the temporary name (or the old fixed one) must not make a GET write outside the root."""
+    run = served / "take" / "_rushes" / "talking-head"
+    target = tmp_path / "victim.txt"
+    target.write_text("untouched")
+    work = run / "work"
+    (work / "peaks.json").unlink(missing_ok=True)
+    os.symlink(target, work / ".peaks.json.tmp")
+    r = make_client(served).get("/api/takes/take/data/peaks", params={"n": 200}, headers=AUTH)
+    assert r.status_code == 200, r.text[:200]
+    assert target.read_text() == "untouched"
+    assert (work / "peaks.json").is_file() and not (work / "peaks.json").is_symlink()
+    assert not [p for p in work.iterdir() if p.name.startswith(".peaks") and p.name != ".peaks.json.tmp"]  # no tmp left
