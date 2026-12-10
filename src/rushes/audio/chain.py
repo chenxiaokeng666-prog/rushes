@@ -62,7 +62,8 @@ FLOOR_MARGIN = 1.0  # dB: aim this far under the pause-floor gate
 CENTRE = float(np.sqrt(0.5))  # the mono voice centred in the stereo master: -3 dB per channel, loudness unchanged
 SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
 CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
-DEESS_REL = -4.5  # dB: the de-esser also acts where its band comes within this of the broadband level (an "s")
+SIB_LOW = 4500.0  # Hz: the de-esser band never reaches under this (the presence band stays whole)
+DEESS_REL = -3.0  # dB: the de-esser also acts where its band comes within this of the broadband level (an "s")
 TONE_TOL = 0.5  # dB: tone match leaves the voice alone while it is at most this much brighter than the source
 TONE_MAX = 4.0  # dB: the most the tone-match shelf may take
 
@@ -288,7 +289,7 @@ def sibilance_band(x: np.ndarray, sr: int) -> tuple[float, float]:
         if p[sel].sum() > 0:
             c = float((f[sel] * p[sel]).sum() / p[sel].sum())
     c = float(np.clip(c, 4500, 8000))
-    return round(max(4000.0, c / 1.35)), round(min(c * 1.35, nyq))
+    return round(max(SIB_LOW, c / 1.35)), round(min(c * 1.35, nyq))
 
 
 def deesser(

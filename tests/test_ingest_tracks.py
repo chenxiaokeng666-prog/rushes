@@ -158,3 +158,32 @@ def test_audio_track_is_a_reviewed_safe_set_key():
     assert is_safe_set_key("ingest.audio_track")
     typ, _desc, _extra = SPEC["ingest"]["audio_track"]
     assert typ == ["integer", "string"]
+
+
+@ffmpeg_only
+def test_track_decision_events_validate_against_the_event_schema(tmp_path, monkeypatch):
+    import io
+    import json as _json
+
+    from rushes.events import Events, check_sequence
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages.ingest import ingest
+
+    monkeypatch.setenv("RUSHES_VALIDATE_ARTIFACTS", "1")
+    take = tmp_path / "take"
+    take.mkdir()
+    _multitrack(take / "program.mkv", OBS, [300, 700, 1100, 1500])
+    buf = io.StringIO()
+    ev = Events([buf], work_file=False)
+    ctx = Ctx(take=take, outdir=tmp_path / "run", profile=load("talking-head", hardware="cpu"), events=ev)
+    ev.start_run(ctx.outdir, ["ingest"], take=str(take), profile="talking-head")
+    ev.stage_start("ingest")
+    ctx.stage = "ingest"
+    ingest(ctx)
+    ev.done("miss")
+    ev.end_run(True, None)
+    events = [_json.loads(line) for line in buf.getvalue().splitlines()]
+    assert not check_sequence(events)
+    dec = [e for e in events if e["type"] == "decided"]
+    assert len(dec) == 1 and dec[0]["decision_id"].startswith("track:") and dec[0]["chosen"]["index"] == 1

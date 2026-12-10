@@ -242,20 +242,18 @@ def ingest(ctx: Ctx) -> None:
         ]
         cands = [{"index": c["index"], "title": c["title"]} for c in choice.candidates]
         scores = [c["score"] for c in choice.candidates]
-        if hasattr(ev, "considering"):  # the agent-mind events (MV1); older emitters skip them
-            ev.considering(f"track: which audio stream of {src_audio.name} is the voice", cands, crit, scores)
-        if hasattr(ev, "decided"):
-            ev.decided(
-                f"track: audio stream {track} ('{choice.title or 'untitled'}') is the voice",
-                choice.reason,
-                chosen={"index": track, "title": choice.title},
-                decision_id=info["audio_track"]["decision_id"],
-                candidates=cands,
-                criteria=crit,
-                scores=scores,
-                rejected=[c for c in cands if c["index"] != track],
-                confidence=1.0 if choice.mode != "auto" else (0.9 if max(scores) > 0 else 0.4),
-            )
+        ev.considering(f"track: which audio stream of {src_audio.name} is the voice", cands, crit, scores)
+        ev.decided(
+            f"track: audio stream {track} ('{choice.title or 'untitled'}') is the voice",
+            choice.reason,
+            chosen={"index": track, "title": choice.title},
+            decision_id=info["audio_track"]["decision_id"],
+            candidates=cands,
+            criteria=crit,
+            scores=scores,
+            rejected=[c for c in cands if c["index"] != track],
+            confidence=1.0 if choice.mode != "auto" else (0.9 if max(scores) > 0 else 0.4),
+        )
     run(
         [
             "ffmpeg",

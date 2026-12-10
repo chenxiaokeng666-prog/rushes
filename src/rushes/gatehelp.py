@@ -195,6 +195,21 @@ GATE_HELP: dict[str, GateHelp] = {
         "The blur's edge band around the person is too wide or too narrow in places.",
         "Lower bokeh.strength, or turn it off with bokeh.enabled = false.",
     ),
+    # ---- camera moves
+    "moves_smooth": GateHelp(
+        "A camera move steps or reverses instead of gliding.",
+        'Re-run from the moves stage; if it persists, set moves.style = "subtle" or turn moves off with '
+        'moves.style = "off", and report it with work/moves.json.',
+    ),
+    "moves_softness": GateHelp(
+        "A camera move zooms past what the source resolution allows: the picture turns soft.",
+        'Keep moves.over_headroom = "cap", lower moves.max_upscale, use a sharper (higher-resolution) source, or set '
+        'moves.style = "subtle".',
+    ),
+    "moves_jump_cuts": GateHelp(
+        "A jump cut keeps the same framing on both sides, so the cut shows as a jump.",
+        "Keep moves.style on (subtle or energetic) so punch-ins alternate; check moves.max_upscale leaves room to zoom.",
+    ),
     # ---- overlays
     "overlay_captions": GateHelp(
         "An overlay covers a burned caption.",
@@ -256,12 +271,17 @@ def failure(prefix: str, failed: list[str], facts: dict | None = None, details: 
 
 
 def track_hint(ingest: dict | None) -> str:
-    """Which other audio stream to try, from ingest.json's track choice: the best-scoring other stream with a title that
-    marks a voice, else any other stream, else a raw microphone recording."""
+    """Which other audio stream to try, from ingest.json's track choice: the best other stream whose title marks a voice
+    (positive score; never a mix, desktop or game track). With none, ``ingest.audio_track`` set by hand, with the streams
+    listed."""
     t = (ingest or {}).get("audio_track") or {}
-    others = [c for c in t.get("candidates") or [] if c.get("index") != t.get("index")]
+    cands = t.get("candidates") or []
+    others = [c for c in cands if c.get("index") != t.get("index") and c.get("score", 0) > 0]
     if others:
         best = max(others, key=lambda c: (c.get("score", 0), -c["index"]))
         title = f" ('{best['title']}')" if best.get("title") else ""
         return f"ingest.audio_track = {best['index']}{title}"
+    if len(cands) > 1:
+        listing = ", ".join(f"{c['index']}: {c.get('title') or '(untitled)'}" for c in cands)
+        return f"setting ingest.audio_track by hand to the stream that holds only the microphone ({listing})"
     return "a raw microphone recording of the voice (ingest.audio_track, or ingest.audio for a separate file)"

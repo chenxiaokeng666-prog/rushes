@@ -93,6 +93,7 @@ def _qa_run(ctx_factory, tmp_path, master: np.ndarray, source: np.ndarray, **Q):
     ctx = ctx_factory()
     ctx.w("x").parent.mkdir(parents=True, exist_ok=True)
     sf.write(ctx.w("voice_edit.wav"), source, SR, subtype="FLOAT")
+    sf.write(ctx.w("voice_bus.wav"), master, SR, subtype="FLOAT")  # the gates read the voice bus
     wav = tmp_path / "delivered.wav"
     sf.write(wav, np.stack([master, master], 1), SR, subtype="FLOAT")
     r = qa.QARun(ctx=ctx, Q={"max_harshness": 1.0, **Q}, master=Path("unused.mp4"), probe={})
@@ -105,7 +106,7 @@ def test_qa_harshness_gate_fails_a_brighter_master_and_logs_both_numbers(ctx_fac
     r = _qa_run(ctx_factory, tmp_path, _bright(x, 6.0), x)
     assert r.gates["harshness"] is False
     h = r.info["harshness"]
-    assert h["delta_db"] == pytest.approx(h["master_hf_ratio"] - h["source_hf_ratio"], abs=0.02) and h["delta_db"] > 1.0
+    assert h["delta_db"] == pytest.approx(h["voice_hf_ratio"] - h["source_hf_ratio"], abs=0.02) and h["delta_db"] > 1.0
     ok = _qa_run(ctx_factory, tmp_path, x * np.float32(2.0), x)  # louder, same tone
     assert ok.gates["harshness"] is True
 
@@ -117,3 +118,52 @@ def test_qa_harshness_without_a_spliced_voice_is_not_checked(ctx_factory, tmp_pa
     r = qa.QARun(ctx=ctx, Q={}, master=Path("unused.mp4"), probe={})
     qa.harshness_check(r, tmp_path / "none.wav")
     assert "harshness" not in r.gates and r.info["harshness"].startswith("not checked")
+
+
+def test_qa_tone_gates_read_the_voice_bus_not_a_mix_with_a_music_bed(ctx_factory, tmp_path):
+    """A bright music bed 18 dB under the voice moves the delivered mix's ratios by several dB; the gates judge the voice
+    chain (voice_bus vs voice_edit), so a neutral chain passes and a brightened voice bus still fails. The mix's
+    numbers are recorded as information."""
+    from rushes.audio.chain import finish
+    from rushes.stages import qa
+
+    x, words = speechlike(10.0, seed=9, room_db=-75.0, level=0.1, sib=False)  # a dark voice, like a real one
+    rng = np.random.default_rng(2)
+    t = np.arange(len(x)) / SR
+    bed = 0.05 * (np.sin(2 * np.pi * 220 * t) + 0.5 * np.sin(2 * np.pi * 330 * t)) + 0.3 * signal.sosfilt(
+        signal.butter(2, 6000, "highpass", fs=SR, output="sos"), rng.standard_normal(len(t))
+    )  # a chord with a bright shimmer: far brighter than the voice above 5 kHz
+    music = tmp_path / "bed.wav"
+    sf.write(music, np.stack([bed, bed], 1).astype(np.float32), SR, subtype="FLOAT")
+    ctx = ctx_factory()
+    ctx.work.mkdir(parents=True, exist_ok=True)
+    sf.write(ctx.w("voice_edit.wav"), x, SR, subtype="FLOAT")
+    finish(ctx.w("voice_edit.wav"), words, {"music": str(music), "music_duck_db": 18.0, "duck_db": 0.0}, ctx.work)
+    r = qa.QARun(ctx=ctx, Q={"max_harshness": 1.0}, master=Path("unused.mp4"), probe={})
+    qa.harshness_check(r, ctx.w("mix.wav"))
+    t_ = r.info["tone"]
+    assert t_["mix"]["hf_ratio"] - t_["voice"]["hf_ratio"] > 1.0  # the bed alone moves the mix past the gate's limit
+    assert r.gates["harshness"] is True, t_
+    b, _ = sf.read(ctx.w("voice_bus.wav"), dtype="float32")
+    sf.write(ctx.w("voice_bus.wav"), _bright(b, 6.0), SR, subtype="FLOAT")
+    r2 = qa.QARun(ctx=ctx, Q={"max_harshness": 1.0}, master=Path("unused.mp4"), probe={})
+    qa.harshness_check(r2, ctx.w("mix.wav"))
+    assert r2.gates["harshness"] is False
+
+
+def test_a_much_darker_voice_is_a_dull_notice_not_a_failure(ctx_factory, tmp_path):
+    x, _ = speechlike(6.0, seed=8, level=0.1)
+    r = _qa_run(ctx_factory, tmp_path, _bright(x, -8.0), x)
+    assert r.gates["harshness"] is True
+    assert any("dull" in n and "audio.deesser" in n for n in r.notices)
+
+
+def test_deesser_band_never_reaches_under_4500_hz():
+    """Vowel-only input (no sibilants to find): the band's lower edge stays at or over 4.5 kHz, so the presence band
+    (2-4.5 kHz) is never dulled."""
+    from rushes.audio.chain import SIB_LOW, sibilance_band
+
+    t = np.arange(4 * SR) / SR
+    vowel = sum(np.sin(2 * np.pi * 150 * k * t) / k for k in range(1, 30)).astype(np.float32) * 0.3
+    lo, hi = sibilance_band(vowel, SR)
+    assert lo >= SIB_LOW == 4500.0 and hi <= 0.45 * SR

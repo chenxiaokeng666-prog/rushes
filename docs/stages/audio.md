@@ -25,7 +25,7 @@ Two chains, picked by `audio.chain`:
    - `audio.warmth_parallel` (0-1): parallel compression, a fast 4:1 copy mixed under the voice.
 
    The high-pass (`audio.highpass`, 70 Hz) still removes rumble under the bell. qa's `lowmid` and `boom` gates (below) keep warmth from turning boxy or boomy, and tone match and `harshness` catch any brightness the saturation adds.
-7. De-esser (`audio.deesser`, on by default): a split band found from the take's own most sibilant frames (their spectral centroid, about ±0.43 octave, inside 4-12 kHz). Only that band is turned down; the rest of the spectrum passes untouched. It acts where the band exceeds loud speech minus 6 dB, or comes within 4.5 dB of the broadband level at that moment (the band dominating the voice: an "s", however quiet the take). Ratio 3:1, at most -8 dB.
+7. De-esser (`audio.deesser`, on by default): a split band, **adaptive, not a fixed 5-9 kHz**. The band is centred on the spectral centroid (3-12 kHz, clamped to 4.5-8 kHz) of the take's own most sibilant frames, ±0.43 octave, so it spans from 4.5 kHz up to about 10.8 kHz (at most 0.45 x the sample rate). Its lower edge never goes under 4.5 kHz, so a voice with few sibilants keeps its presence band. Only that band is turned down; the rest of the spectrum passes untouched. It acts where the band exceeds loud speech minus 6 dB, or comes within 3 dB of the broadband level at that moment (the band dominating the voice: an "s", however quiet the take). Ratio 3:1, at most -8 dB. On the NASA interview excerpt it takes at most about 2 dB, and the voice ends about 1 dB darker above 5 kHz than the raw source (denoise removes part of that as hiss).
 8. Leveler (`audio.compress`): a slow RMS 2:1 at the working level (20 ms attack, 300 ms release, soft knee).
 9. Tone match (`audio.tone_match`, on by default): leveling and peak catching lift consonants against vowels, which can make the voice brighter than its source. When the processed voice's energy above 5 kHz, relative to the whole band, is more than 0.5 dB over the source's, a high shelf at 4 kHz takes the excess back (at most 4 dB). It never boosts. The chain has no presence or treble boost anywhere unless `audio.eq` adds one.
 10. Peak catcher: a look-ahead limiter set so that peaks end 16 dB over the loudness that is left, or less where the true-peak ceiling needs it (at -14 LUFS and -1.5 dBTP, about 14.9 dB). Its gain reduction is reported (`gr_max_db`, `gr_p99_db`); on the NASA interview excerpt it takes at most 2.4 dB.
@@ -53,7 +53,13 @@ With the voice chain, `audio` gates the finished mix (and `qa` gates the deliver
 | `pause_floor` | Room tone in the pauses (10th percentile of 50 ms frames at least 120 ms from any word) is at or below the limit. | `qa.max_pause_floor` |
 | `no_clipping` | No sample reaches full scale. | |
 
-`qa` also gates the tone, on both chains (numbers in `out/qa.json` `info.tone`: source, master and delta of each ratio): `lowmid` (the 150-400 Hz share within `qa.max_lowmid`, 3 dB, of the source's, either way) and `boom` (the share under 150 Hz at most `qa.max_boom`, -6 dB, or no more than 1 dB over the source's). `qa` also has `harshness` (both chains): the delivered voice may be at most `qa.max_harshness` (1 dB) brighter than its source. Brightness is the speech frames' energy above 5 kHz relative to the whole band (`audiolab.hf_ratio`), measured on the delivered audio after any intro and on `work/voice_edit.wav`. `out/qa.json` `info.harshness` holds both numbers and the delta.
+`qa` also gates the tone of the finished voice, on both chains. It compares `work/voice_bus.wav` (the voice chain's output, before any music bed or SFX) with `work/voice_edit.wav` (the spliced source), on speech frames. The voice bus is used, not the delivered mix: a bed 18 dB under the voice moves the mix's ratios by several dB without saying anything about the voice. The delivered audio's ratios are recorded as information only (`info.tone.mix`).
+
+- `harshness`: the voice may be at most `qa.max_harshness` (1 dB) brighter than its source. Brightness is the speech frames' energy above 5 kHz relative to the whole band (`audiolab.hf_ratio`). A voice more than 2.5 dB darker than its source gets a notice ("may sound dull", naming `audio.deesser` and `audio.eq`), never a failure.
+- `lowmid`: the 150-400 Hz share within `qa.max_lowmid` (3 dB) of the source's, either way.
+- `boom`: the share under 150 Hz at most `qa.max_boom` (-6 dB), or no more than 1 dB over the source's.
+
+`out/qa.json` `info.tone` holds the source, voice and mix ratios and the deltas; `info.harshness` holds the harshness numbers.
 
 `qa` also checks `audio_offset` for both chains. It cross-correlates the delivered audio against the spliced source voice (`work/voice_edit.wav`), which is in sync with the picture by construction, and allows half a frame. It is skipped when an intro or outro is joined.
 
@@ -129,9 +135,9 @@ Rushes looks for a `deep-filter` executable on `PATH`. Download the prebuilt bin
 | `qa.min_crest` | `9.0` | voice chain: minimum voice crest (dB). |
 | `qa.max_limiter_share` | `0.05` | voice chain: most time the master limiter may be in gain reduction. |
 | `qa.max_pause_floor` | `-55.0` | voice chain: loudest allowed room tone in the pauses (dBFS). |
-| `qa.max_lowmid` | `3.0` | Delivered 150-400 Hz share within this many dB of the source's. |
-| `qa.max_boom` | `-6.0` | Delivered share under 150 Hz at most this (dB), unless no boomier than the source. |
-| `qa.max_harshness` | `1.0` | Delivered voice at most this many dB brighter than its source (energy above 5 kHz). |
+| `qa.max_lowmid` | `3.0` | Finished voice 150-400 Hz share within this many dB of the source's. |
+| `qa.max_boom` | `-6.0` | Finished voice share under 150 Hz at most this (dB), unless no boomier than the source. |
+| `qa.max_harshness` | `1.0` | Finished voice (voice bus) at most this many dB brighter than its source (energy above 5 kHz). |
 
 ## Inputs and outputs
 

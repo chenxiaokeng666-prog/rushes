@@ -675,19 +675,19 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "max_harshness": (
             F,
-            "Harshness gate: the delivered voice may be at most this many dB brighter than its source voice (speech "
+            "Harshness gate: the finished voice (work/voice_bus.wav) may be at most this many dB brighter than its source voice (speech "
             "energy above 5 kHz relative to the whole band).",
             {"minimum": 0},
         ),
         "max_lowmid": (
             F,
-            "Low-mid gate: the delivered voice's 150-400 Hz share (relative to the whole band) within this many dB of "
+            "Low-mid gate: the finished voice's 150-400 Hz share (relative to the whole band) within this many dB of "
             "its source's, either way.",
             {"minimum": 0},
         ),
         "max_boom": (
             F,
-            "Boom gate: the delivered voice's share under 150 Hz (dB relative to the whole band) at most this, unless "
+            "Boom gate: the finished voice's share under 150 Hz (dB relative to the whole band) at most this, unless "
             "it is no more than 1 dB over its source's.",
             {"maximum": 0},
         ),

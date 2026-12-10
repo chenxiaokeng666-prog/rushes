@@ -116,6 +116,7 @@ def _qa(ctx_factory, tmp_path, master: np.ndarray, source: np.ndarray, **Q):  # 
     ctx = ctx_factory()
     ctx.w("x").parent.mkdir(parents=True, exist_ok=True)
     sf.write(ctx.w("voice_edit.wav"), source, SR, subtype="FLOAT")
+    sf.write(ctx.w("voice_bus.wav"), master, SR, subtype="FLOAT")  # the gates read the voice bus
     wav = tmp_path / "d.wav"
     sf.write(wav, np.stack([master, master], 1), SR, subtype="FLOAT")
     r = qa.QARun(ctx=ctx, Q={"max_harshness": 1.0, "max_lowmid": 3.0, "max_boom": -6.0, **Q}, master=Path("u.mp4"), probe={})
@@ -130,7 +131,7 @@ def test_qa_lowmid_and_boom_gates(ctx_factory, tmp_path):
     ok = _qa(ctx_factory, tmp_path, x, x)
     assert ok.gates["lowmid"] and ok.gates["boom"] and ok.gates["harshness"]
     t = ok.info["tone"]
-    assert {"source", "master", "delta"} <= set(t) and "lowmid_ratio" in t["master"] and "sub150_ratio" in t["master"]
+    assert {"source", "voice", "delta"} <= set(t) and "lowmid_ratio" in t["voice"] and "sub150_ratio" in t["voice"] and "mix" in t
     muddy = signal.sosfilt(peaking_sos(250, 0.8, 9.0, SR), x).astype(np.float32)
     assert _qa(ctx_factory, tmp_path, muddy, x).gates["lowmid"] is False
     boomy = signal.sosfilt(peaking_sos(90, 0.8, 14.0, SR), x).astype(np.float32)

@@ -292,9 +292,9 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `warn_only` | array |  | Gate names that warn instead of failing. |
 | `min_crest` | number | 0.. | Voice chain crest gate: the voice's crest (sample peak and 400 ms window median over speech RMS) must be at least this (dB). Natural speech is 13-16; limiter-flattened speech 8-10. |
 | `max_limiter_share` | number | 0..1 | Voice chain limiter gate: the master limiter may be in gain reduction (> 0.5 dB) at most this share of the time (0.05 = 5 %). |
-| `max_harshness` | number | 0.. | Harshness gate: the delivered voice may be at most this many dB brighter than its source voice (speech energy above 5 kHz relative to the whole band). |
-| `max_lowmid` | number | 0.. | Low-mid gate: the delivered voice's 150-400 Hz share (relative to the whole band) within this many dB of its source's, either way. |
-| `max_boom` | number | ..0 | Boom gate: the delivered voice's share under 150 Hz (dB relative to the whole band) at most this, unless it is no more than 1 dB over its source's. |
+| `max_harshness` | number | 0.. | Harshness gate: the finished voice (work/voice_bus.wav) may be at most this many dB brighter than its source voice (speech energy above 5 kHz relative to the whole band). |
+| `max_lowmid` | number | 0.. | Low-mid gate: the finished voice's 150-400 Hz share (relative to the whole band) within this many dB of its source's, either way. |
+| `max_boom` | number | ..0 | Boom gate: the finished voice's share under 150 Hz (dB relative to the whole band) at most this, unless it is no more than 1 dB over its source's. |
 | `max_pause_floor` | number | ..0 | Voice chain pause-floor gate: room tone in the pauses (10th percentile of frames 120 ms from any word) must be at or below this (dBFS, per channel: the stereo mix and the delivered master carry the voice centred, 3 dB under its mono level). |
 | `matte_stability` | number | 0..1 | matte_stability gate: the most a piece's matte may flicker, as the mean share of pixels whose alpha crosses 0.5 per frame on static-camera frames (0.010 = 1 %). |
 | `matte_min_area` | number | 0..1 | matte_empty gate: the least share of the frame the subject must cover (alpha >= 0.5) on frames where the face track has a face. |

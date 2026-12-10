@@ -95,6 +95,18 @@ def test_track_hint_suggests_the_best_other_stream():
     }
     assert track_hint(ing) == "ingest.audio_track = 1 ('Mic raw (edit)')"
     assert "raw microphone" in track_hint({})
+    # never a mix, desktop or game track: with no positive candidate, set it by hand, streams listed
+    ing["audio_track"] = {
+        "index": 1,
+        "candidates": [
+            {"index": 0, "title": "Mix (polished)", "score": -16},
+            {"index": 1, "title": "Mic raw (edit)", "score": 14},
+            {"index": 2, "title": "Desktop", "score": -16},
+            {"index": 3, "title": "Game", "score": -16},
+        ],
+    }
+    h = track_hint(ing)
+    assert "ingest.audio_track = " not in h and "by hand" in h and "0: Mix (polished)" in h and "3: Game" in h
 
 
 # ---- the audio stage: a non-finite bus fails early and plainly; a failed gate gives cause + fix ------------------------
