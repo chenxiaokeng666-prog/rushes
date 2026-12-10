@@ -71,7 +71,7 @@ on a window edge (an overlay edge, or the split at eight runs) is still drawn: e
 frame, mixes it in and drops it, so the windows together equal one window. With no headroom for a punch-in the visible
 jump cuts still get a dissolve (it needs no scale); qa fails a `cover: "dissolve"` cut with no record in `dissolves`
 and a `no visible jump` cut with no measured `jump_px`. B-roll hides a cut only in a span's opaque frames
-(`rushes.broll.opaque_frames`); a `screen+cam` span, whose presenter card shows the A-roll without the moves, hides no cut while `camoverlay.enabled` is on (that setting is part of the moves key). A covered cut inside such a card is tagged `cuts[].card`; camoverlay then mixes the 2-frame dissolve into the card's own pieces (same frame count, `camoverlay.json` `dissolves`), and `moves_jump_cuts` counts the cut as covered only when that record exists.
+(`rushes.broll.opaque_frames`); a `screen+cam` span, whose presenter card shows the A-roll without the moves, hides no cut while `camoverlay.enabled` is on (that setting is part of the moves key). A covered cut inside such a card is tagged `cuts[].card`; camoverlay then mixes the 2-frame dissolve into the card's own pieces (the styled RGBA frames: picture, cut-out silhouette and shadow alike) (same frame count, `camoverlay.json` `dissolves`), and `moves_jump_cuts` counts the cut as covered only when that record exists.
 
 ### Density: why these defaults
 

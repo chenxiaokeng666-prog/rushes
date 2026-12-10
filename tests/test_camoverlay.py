@@ -801,3 +801,45 @@ def test_render_run_dissolves_a_flagged_join_and_keeps_the_frame_count(tmp_path)
     dst = tmp_path / "cam-0000.mov"
     C.render_run(run, CFG, dst)
     assert count_frames(dst) == 33
+
+
+def test_styled_rgba_frames_dissolve_alpha_and_colour_with_the_same_weights():
+    """A cut-out's silhouette (alpha) and shadow move with the picture: the mix is of premultiplied RGBA."""
+
+    def run(rgb, alpha, n):
+        f = np.zeros((2, 2, 4), np.uint8)
+        f[..., :3], f[..., 3] = rgb, alpha
+        return iter([f.copy() for _ in range(n)])
+
+    out = list(C.dissolve_joins([(run((200, 0, 0), 255, 3), False), (run((0, 0, 200), 0, 3), True)]))
+    assert len(out) == 6
+    a2, b0 = out[2], out[3]  # the last frame before and the first after the cut
+    assert int(a2[0, 0, 3]) == 170 and int(b0[0, 0, 3]) == 85  # alpha: 2/3 * 255 + 1/3 * 0, then 1/3 * 255 + 2/3 * 0
+    assert tuple(int(v) for v in a2[0, 0, :3]) == (200, 0, 0)  # colour stays the visible picture's, not darkened
+    assert int(b0[0, 0, 0]) == 200 and int(b0[0, 0, 2]) == 0
+    assert int(out[1][0, 0, 3]) == 255 and int(out[4][0, 0, 3]) == 0  # the frames either side are untouched
+
+    both = list(C.dissolve_joins([(run((90, 90, 90), 255, 2), False), (run((30, 30, 30), 255, 2), True)]))
+    assert [int(f[0, 0, 0]) for f in both] == [90, 70, 50, 30] and all(int(f[0, 0, 3]) == 255 for f in both)
+
+
+@ffmpeg_only
+def test_a_cutout_card_dissolves_its_silhouette_across_a_covered_cut(tmp_path):
+    cam = tmp_path / "cam.mp4"
+    _ff("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30", "-t", 2, "-pix_fmt", "yuv420p", cam)
+    left, right = tmp_path / "left.mkv", tmp_path / "right.mkv"
+    for path, x in ((left, 0), (right, 160)):
+        _ff("-f", "lavfi", "-i", f"color=c=black:s=320x180:r=30:d=2,drawbox=x={x}:y=0:w=160:h=180:color=white:t=fill",
+            "-c:v", "ffv1", path)  # fmt: skip
+    run = {
+        "style": "cutout", "size": [640, 360], "fps": 30.0, "box": [0, 0, 160, 90], "overlay": [0, 0, 160, 90],
+        "crop": [0, 0, 320, 180], "enter": False, "exit": False,
+        "sources": [{"path": str(cam), "f0": 0, "frames": 10, "alpha": str(left)},
+                    {"path": str(cam), "f0": 10, "frames": 10, "alpha": str(right), "dissolve": True}],
+    }  # fmt: skip
+    dst = tmp_path / "cut.mov"
+    C.render_run(run, {**CFG, "shadow": False}, dst)
+    assert count_frames(dst) == 20
+    left_px = [int(_alpha_of(dst, 160, 90, f)[45, 40]) for f in (8, 9, 10, 11)]  # inside the left half of the card
+    assert left_px[0] > 250 and left_px[3] < 5  # silhouette: there, then gone
+    assert 150 < left_px[1] < 190 and 75 < left_px[2] < 95  # 2/3 and 1/3, not a hard switch

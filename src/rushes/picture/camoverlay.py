@@ -485,18 +485,32 @@ def _decode(src: dict, crop: Sequence[int], size: tuple[int, int], fps: float, p
 DISSOLVE_FRAMES = 2  # the cut cover's length (rushes.picture.moves.DISSOLVE_FRAMES)
 
 
+def _mix(a: np.ndarray, b: np.ndarray, wa: float) -> np.ndarray:
+    """``wa`` of ``a`` and the rest of ``b``: RGB frames plainly, straight-alpha RGBA frames as premultiplied colour (so a
+    silhouette and its shadow mix like the picture, and a clear pixel does not darken the colour)."""
+    x, y = a.astype(np.float32), b.astype(np.float32)
+    if x.shape[-1] != 4:
+        return np.rint(x * wa + y * (1 - wa)).astype(np.uint8)
+    pa, pb = x[..., 3:] / 255, y[..., 3:] / 255
+    alpha = pa * wa + pb * (1 - wa)
+    col = (x[..., :3] * pa * wa + y[..., :3] * pb * (1 - wa)) / np.maximum(alpha, 1e-6)
+    out = np.empty(x.shape, np.uint8)
+    out[..., :3] = np.clip(np.rint(col), 0, 255)
+    out[..., 3:] = np.rint(alpha * 255)
+    return out
+
+
 def dissolve_joins(streams: Iterable[tuple[Iterator[np.ndarray], bool]]) -> Iterator[np.ndarray]:
-    """The frames of consecutive ``(frames, dissolve)`` runs as one stream; where ``dissolve`` is set the last frame of the
-    run before and the first of this one are mixed 2/3 + 1/3 and 1/3 + 2/3 (the base picture's cut cover), so no frame
-    is added or lost."""
+    """The frames (RGB, or the styled RGBA frames of a card) of consecutive ``(frames, dissolve)`` runs as one stream;
+    where ``dissolve`` is set the last frame of the run before and the first of this one are mixed 2/3 + 1/3 and
+    1/3 + 2/3 (the base picture's cut cover), so no frame is added or lost."""
     held = None
     for frames, flag in streams:
         first = True
         for f in frames:
             if first and flag and held is not None:
-                a, b = held.astype(np.float32), f.astype(np.float32)
-                yield np.rint(a * (2 / 3) + b * (1 / 3)).astype(np.uint8)
-                held = np.rint(a * (1 / 3) + b * (2 / 3)).astype(np.uint8)
+                yield _mix(held, f, 2 / 3)
+                held = _mix(held, f, 1 / 3)
             else:
                 if held is not None:
                     yield held
@@ -535,20 +549,25 @@ def render_run(run: dict, cfg: dict, dst: Path) -> None:
     assert enc.stdin is not None
     dur, k = n / fps, 0
     try:
+        starts, at = [], 0
+        for src in run["sources"]:
+            starts.append(at)
+            at += int(src["frames"])
+        morph = float(cfg.get("morph_s", 0.35))
 
-        def mattes_of() -> Iterator[np.ndarray]:
-            for src in run["sources"]:
+        def styled(src: dict, base: int) -> Iterator[np.ndarray]:
+            """The source's frames drawn in the style (pop-in by the span's frame number), RGBA."""
+            mattes = None
+            if style == "cutout":
                 alpha = {"path": src["alpha"], "f0": int(src.get("alpha_f0", 0)), "frames": src["frames"]}
-                yield from _decode(alpha, run["crop"], (ow, oh), fps, "gray16le")
+                mattes = _decode(alpha, run["crop"], (ow, oh), fps, "gray16le")
+            for j, cam in enumerate(_decode(src, run["crop"], (ow, oh), fps, "rgb24")):
+                vis = visibility((base + j) / fps, dur, bool(run.get("enter")), bool(run.get("exit")), morph)
+                yield styler.frame(cam, vis, next(mattes) if mattes is not None else None)
 
-        mattes = mattes_of() if style == "cutout" else None
-        cams = dissolve_joins(
-            (_decode(src, run["crop"], (ow, oh), fps, "rgb24"), bool(src.get("dissolve"))) for src in run["sources"]
-        )
-        for cam in cams:
-            vis = visibility(k / fps, dur, bool(run.get("enter")), bool(run.get("exit")), float(cfg.get("morph_s", 0.35)))
-            m = next(mattes) if mattes is not None else None
-            enc.stdin.write(styler.frame(cam, vis, m).tobytes())
+        # a covered cut is dissolved on the styled RGBA frames, so the silhouette and shadow mix with the picture
+        for fr in dissolve_joins((styled(src, base), bool(src.get("dissolve"))) for src, base in zip(run["sources"], starts)):
+            enc.stdin.write(fr.tobytes())
             k += 1
     except BaseException:
         enc.abort()
