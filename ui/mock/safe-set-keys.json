@@ -21,6 +21,7 @@
  "audio.tone_match",
  "audio.true_peak",
  "audio.warmth",
+ "audio.warmth_guard",
  "audio.warmth_mud_cut",
  "audio.warmth_parallel",
  "audio.warmth_saturation",

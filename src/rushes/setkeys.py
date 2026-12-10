@@ -60,6 +60,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "audio.air_db",
         "audio.tone_match",
         "audio.warmth",
+        "audio.warmth_guard",
         "audio.warmth_shelf_db",
         "audio.warmth_mud_cut",
         "audio.warmth_saturation",
