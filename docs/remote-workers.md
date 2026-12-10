@@ -230,6 +230,15 @@ GPU per backend it offers (`null` when unknown), which the client uses to resolv
   boundaries restart at every piece, including pieces sharing one transport job. The effective width is included in
   the range-cache engine fingerprint and recorded in `state.json` as `engines[].cache_material.inference_batch`, so
   different widths never share cached bytes. A fixed-batch ONNX export safely falls back to one-frame calls.
+- **CUDA precision is explicit and guarded.** `matte.params.precision = "auto"` resolves to fp16 on a CUDA worker
+  that advertises `onnxconverter-common`, otherwise fp32; the concrete precision and converter version enter the
+  range-cache fingerprint and `state.json` beside `inference_batch`. The worker caches the converted ONNX beside the
+  source model by source SHA and converter version. On its first frame it compares fp16 with a low-memory CPU fp32
+  reference (avoiding two resident CUDA sessions) and falls back to fp32 CUDA when maximum drift exceeds 4/255 or mean
+  drift exceeds 0.5/255. `matte.params.cuda_algo` selects exhaustive or heuristic cuDNN search.
+  `matte.params.trt = true` opts into TensorRT and its models-cache engine cache; leave it off unless minutes of
+  first-build latency are acceptable. Verify the worker stream contains `onnxruntime providers`, `effective precision`,
+  and `fp16 numerics check`, and verify `state.json` `engines[].cache_material.precision`.
 - **Inputs once.** Files in a request are uploaded in chunks under their sha256 and reused by later requests, so an
   input (a whole file for other engines) is sent once even when it is processed in many ranges.
 - **Results as files.** The worker returns the result with file references, the client downloads them into the

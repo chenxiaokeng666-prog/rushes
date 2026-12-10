@@ -41,7 +41,7 @@ dependencies = [
 asr = ["faster-whisper>=1.1"]                       # MIT; CPU int8 or CUDA
 cut = ["auto-editor>=29"]                           # Unlicense
 audio = ["ffmpeg-normalize>=1.30", "pyloudnorm>=0.1.1"]  # MIT, MIT
-matte = ["onnxruntime>=1.18", "mediapipe>=0.10.14"]  # MIT, Apache-2.0 (BiRefNet ONNX on onnxruntime; never rembg)
+matte = ["onnxruntime>=1.18", "onnxconverter-common>=1.16", "mediapipe>=0.10.14"]  # MIT x2, Apache-2.0
 ocr = ["rapidocr>=3.0", "onnxruntime>=1.18"]        # Apache-2.0, MIT
 align = ["onnxruntime>=1.18"]                       # MIT; CTC word alignment (wav2vec2-base-960h ONNX, Apache-2.0)
 face = ["onnxruntime>=1.18", "mediapipe>=0.10.14"]  # MIT, Apache-2.0 (YuNet runs on onnxruntime; no OpenCV needed)

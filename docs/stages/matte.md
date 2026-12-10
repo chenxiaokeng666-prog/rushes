@@ -56,7 +56,7 @@ face engine installed) every piece is matted.
 
 | Engine | Licence | Needs | Note |
 |---|---|---|---|
-| `matte/birefnet` | MIT (code and weights) | `onnxruntime` (`pip install 'rushes[matte]'`) and `rushes models fetch birefnet-<model>` | Default. `matte.params.model`: `auto` (default, see below), `hr-matting` (2048 px input, best hair, very heavy), `portrait` or `general-lite` (1024 px). Always a BiRefNet model; rembg and its non-commercial default model are never used. Slow on CPU (about 6.5 s a frame with general-lite); a GPU backend (CUDA, ROCm, CoreML, DirectML) is used when ONNX Runtime offers it. |
+| `matte/birefnet` | MIT (code, weights and fp16 converter) | `onnxruntime` + `onnxconverter-common` (`pip install 'rushes[matte]'`) and `rushes models fetch birefnet-<model>` | Default. `matte.params.model`: `auto` (default, see below), `hr-matting` (2048 px input, best hair, very heavy), `portrait` or `general-lite` (1024 px). Always a BiRefNet model; rembg and its non-commercial default model are never used. Slow on CPU (about 6.5 s a frame with general-lite); a GPU backend (CUDA, ROCm, CoreML, DirectML) is used when ONNX Runtime offers it. |
 | `matte/mediapipe` | Apache-2.0 | `mediapipe` (same extra) and `rushes models fetch mediapipe-selfie-multiclass` | Fast on CPU; softer at hair. Good enough for a small corner camera overlay. `matte.params.mediapipe_model`: `multiclass` (default) or `selfie`. |
 
 Memory per worker on CPU (measured at 1080p): `matte/mediapipe` about 0.5 GB; `matte/birefnet` 6-8 GB with the
@@ -82,6 +82,22 @@ and `RUSHES_MATTE_BUDGET_MB` reduce that limit to a deterministic effective widt
 piece even when tiny pieces share a transport job. The effective width is part of the range-cache engine fingerprint
 and is recorded in `state.json` as `engines[].cache_material.inference_batch`.
 
+CUDA uses full ONNX Runtime graph optimisation, TF32, `kSameAsRequested` arena growth and explicit input/output
+binding. `matte.params.cuda_algo = "exhaustive"` (default) lets cuDNN benchmark convolution algorithms for the best
+steady-state speed; use `"heuristic"` when worker startup time matters more. `matte.params.precision = "auto"` builds
+one fp16 ONNX copy next to the downloaded model when the converter is installed, while keeping float32 inputs and
+outputs. Its name is keyed by the source SHA-256 and converter version, and a `.sha256` sidecar verifies the converted
+file. This is CUDA-only; other backends resolve to fp32. On a worker, the first fp16 frame is also inferred with a
+low-memory CPU fp32 reference, so full fp16 and fp32 CUDA arenas never coexist. Rushes keeps fp16 only when maximum
+alpha drift is at most 4/255 and mean drift at most 0.5/255; otherwise the worker logs the measured drift, releases
+fp16 and uses fp32 CUDA for that model and device. The resolved precision and converter version are in the range-cache
+fingerprint and `state.json` `engines[].cache_material`.
+
+`matte.params.trt = true` puts TensorRT EP ahead of CUDA when ONNX Runtime exposes it, enables its engine cache below
+the Rushes models cache, and follows the selected precision. It is off by default because the first engine build can
+take minutes. To verify a run, inspect the worker log for `onnxruntime providers`, `effective precision`, and the fp16
+numerics check, then inspect `state.json` for `engines[].cache_material.precision` (and `tensorrt`).
+
 ## Profile keys it reads
 
 | Key | Default | Meaning |
@@ -90,6 +106,9 @@ and is recorded in `state.json` as `engines[].cache_material.inference_batch`.
 | `matte.engine` | `matte/birefnet` | Engine id. |
 | `matte.refine` | `off` | Experimental. `off`, `colour`, or `auto` (`colour` over `matte/mediapipe`, `off` over every other engine). |
 | `matte.params.model` | `auto` | BiRefNet model (`auto`, `hr-matting`, `portrait`, `general-lite`). |
+| `matte.params.precision` | `auto` | `auto` uses fp16 on CUDA when conversion is available; `fp32` or `fp16` pins it. Non-CUDA backends use fp32. |
+| `matte.params.cuda_algo` | `exhaustive` | cuDNN convolution search on CUDA: `exhaustive` or faster-starting `heuristic`. |
+| `matte.params.trt` | `false` | Use TensorRT EP when available; its first engine build can take minutes. |
 | `matte.params.temporal` | `0.6` | Temporal filter strength, 0..1. |
 | `matte.params.mediapipe_model` | `multiclass` | MediaPipe segmenter. |
 | `cache.range_max_gb` | `20` | Range cache cap. |

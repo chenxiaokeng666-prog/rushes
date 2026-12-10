@@ -62,6 +62,18 @@ Last commit 2025-10. Only the Small model is permissive; gate Base/Large behind 
 
 Face landmarks + blendshapes for skin masks, expression picking and reframing.
 
+## ONNX Converter Common
+
+- **Tier:** core
+- **Licence:** MIT
+- **Pinned:** `v1.16.0`  **Update source:** `pypi:onnxconverter-common`
+- **Repo:** https://github.com/microsoft/onnxconverter-common  **Home:** https://github.com/microsoft/onnxconverter-common
+- **Install:** `pip install onnxconverter-common`
+- **Used by:** matte  **Formats:** all  **Hardware:** cuda
+- **Fallback:** fp32 ONNX inference
+
+Builds a keep-IO-types fp16 copy of BiRefNet once; the source hash, converter version and converted hash guard its cache.
+
 ## colour-science + ffmpeg lut3d (+ OpenColorIO)
 
 - **Tier:** core

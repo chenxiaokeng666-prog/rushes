@@ -1187,8 +1187,9 @@ class RemoteEngine:
     def resolve_params(self, params: dict, backend: str) -> tuple[dict, str]:
         """The wrapped engine's resolver. For a ``remote:<b>`` backend it chooses for the worker's GPU: the device
         memory its health reports stands in for this machine's (`hardware.assume_device_memory`), and unknown memory
-        is the resolver's own unknown-memory choice. So ``model = "auto"`` is a concrete model before the cache key,
-        the stage record and the request exist; the worker never resolves it on its own."""
+        is the resolver's own unknown-memory choice. An engine-specific remote resolver may also consume advertised
+        capabilities (BiRefNet uses the worker's fp16 converter availability). Thus ``"auto"`` values are concrete
+        before the cache key, stage record and request exist; the worker never resolves them on its own."""
         resolve = getattr(self.inner, "resolve_params", None)
         if resolve is None:
             return dict(params), ""
@@ -1198,7 +1199,11 @@ class RemoteEngine:
 
         b = backend[len(PREFIX) :]
         with hardware.assume_device_memory(b, device_memory_gb(self.client, b)):
-            out, why = resolve(params, b)
+            remote_resolve = getattr(self.inner, "remote_resolve_params", None)
+            if callable(remote_resolve):
+                out, why = remote_resolve(params, b, self.cache_material(backend))
+            else:
+                out, why = resolve(params, b)
         return out, (f"{machine_label(self.client)}: {why}" if why else "")
 
     def cache_material(self, backend: str) -> dict[str, Any]:

@@ -197,6 +197,9 @@ refine = "off"
 
 [matte.params]
 model = "auto"
+precision = "auto"
+cuda_algo = "exhaustive"
+trt = false
 temporal = 0.6
 
 [skin]

@@ -686,7 +686,9 @@ def test_health_advertises_the_effective_remote_matte_batch(tmp_path, monkeypatc
         device_memory=lambda backend: 32.0,
     )
     info = worker.health()["engines"]["matte/birefnet"]
-    assert info["cache_material"] == {"cuda": {"inference_batch_limit": 6, "frame_budget": MATTE_FRAME_BUDGET}}
+    material = info["cache_material"]["cuda"]
+    assert material["inference_batch_limit"] == 6 and material["frame_budget"] == MATTE_FRAME_BUDGET
+    assert material["precision"] in ("fp16", "fp32") and isinstance(material["tensorrt_available"], bool)
     monkeypatch.delenv("RUSHES_MATTE_BATCH")
     automatic = Worker(
         token=TOKEN,
@@ -695,7 +697,9 @@ def test_health_advertises_the_effective_remote_matte_batch(tmp_path, monkeypatc
         device_memory=lambda backend: 32.0,
     )
     auto_info = automatic.health()["engines"]["matte/birefnet"]
-    assert auto_info["cache_material"] == {"cuda": {"inference_batch_limit": 8, "frame_budget": MATTE_FRAME_BUDGET}}
+    auto_material = auto_info["cache_material"]["cuda"]
+    assert auto_material["inference_batch_limit"] == 8 and auto_material["frame_budget"] == MATTE_FRAME_BUDGET
+    assert auto_material["precision"] == material["precision"]
 
 
 @pytest.mark.parametrize(("gb", "model"), [(16.0, "big"), (8.0, "small"), (None, "small")])
