@@ -545,8 +545,8 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
     """Coarse buckets (videos over ``BUCKETS`` frames) can miss the band: move the plan into it one sentence at a time
     (extend, shrink, add or drop a beat) or two within ``REPAIR_SPAN`` (a beat moves), each step legal, never adding
     screen over ``max_screen_s``, taking the step nearest the band (ties: the higher value, then the earlier
-    sentence). If those local moves get stuck, an exact DP finds the best-scoring globally reachable in-band total
-    at the same minimum screen overrun."""
+    sentence). If those local moves get stuck, a bucketed global DP finds the best-scoring reachable in-band total
+    at the same minimum screen overrun and checks its reconstructed exact frames."""
     n = len(units)
     face = np.zeros(n, bool)
     for i, j, lay in segs:
@@ -608,11 +608,11 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
 
 
 def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over: int) -> list[tuple[int, int, str]] | None:  # noqa: ANN001
-    """The best exact-frame in-band plan with at most ``max_over`` frames of screen overrun.
+    """The best in-band plan with at most ``max_over`` frames of screen overrun.
 
-    ``F[j]`` / ``S[j]`` carry the least overrun and then the best objective for every reachable exact face-frame
-    total at boundary ``j`` after a face / screen segment. Limiting totals to the band's upper edge keeps the state
-    space polynomial in sentence count x share buckets and proportional to the target face time.
+    ``F[j]`` / ``S[j]`` keep the least overrun and best objective per quantized face-share state at boundary ``j``.
+    Each winning state also carries its exact face frames and predecessor bucket, so reconstruction and the final
+    band check remain frame-exact. Segment starts are limited by the same face / screen stretch proof as ``_search``.
     """
     n = len(units)
     lo = max(0, math.ceil((c["share"] - c["share_band"]) * total - 1e-9))
@@ -624,7 +624,15 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
         return None
     if int(unit_frames[[u.pinned for u in units]].sum()) > hi:
         return None
-    State = tuple[int, float, int]  # screen overrun, objective, preceding boundary
+    share_step = 0.005 if c["share_band"] <= 0 else min(0.005, c["share_band"] / 4)
+    quantum = max(1, math.floor(total * share_step + 1e-9))
+
+    def bucket(face: int) -> int:
+        # Anchoring buckets at the lower band edge prevents one from straddling it. With a zero-width band, the
+        # exactly feasible total gets its own bucket instead of sharing with a nearby approximate total.
+        return (face - lo) // quantum
+
+    State = tuple[int, float, int, int, int]  # overrun, objective, previous boundary/bucket, exact face frames
     F: list[dict[int, State]] = [{} for _ in range(n + 1)]
     S: list[dict[int, State]] = [{} for _ in range(n + 1)]
     B = fr / fps
@@ -635,65 +643,94 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
     cap = int(round(c["max_screen_s"] * fps))
     mx, gap, tgap = c["max_s"], c["min_screen_s"], max(1.0, c["target_gap_s"])
 
-    def face_ok(i: int, j: int) -> bool:
-        dur = B[j] - B[i]
-        return c["min_s"] - 1e-9 <= dur <= mx + 1e-9 and bad[j] == bad[i]
-
-    def screen_ok(i: int, j: int) -> bool:
-        dur = B[j] - B[i]
-        inner = i > 0 and j < n
-        return pin[j] == pin[i] and (not inner or dur >= gap - 1e-9)
-
-    def keep(states: dict[int, State], face: int, candidate: State) -> None:
-        old = states.get(face)
+    def keep(states: dict[int, State], key: int, candidate: State) -> None:
+        old = states.get(key)
         if (
             old is None
             or candidate[0] < old[0]
-            or (candidate[0] == old[0] and (candidate[1] > old[1] or (candidate[1] == old[1] and candidate[2] < old[2])))
+            or (
+                candidate[0] == old[0]
+                and (
+                    candidate[1] > old[1]
+                    or (candidate[1] == old[1] and (candidate[2] < old[2] or (candidate[2] == old[2] and candidate[4] < old[4])))
+                )
+            )
         ):
-            states[face] = candidate
+            states[key] = candidate
+
+    initial_key = bucket(0)
+    initial = {initial_key: (0, 0.0, 0, initial_key, 0)}
+    # A screen stretch longer than max_screen_s is useful only when no legal face beat fits inside it. Once a beat
+    # can fit with min_screen_s on both sides, starting before that room can only add overrun. This is the bounded
+    # transition window used by the main search as well.
+    e0 = np.searchsorted(B, B[:-1] + c["min_s"] - 1e-9, side="left")
+    e0c = np.minimum(e0, n)
+    room = (e0 <= n) & (B[e0c] - B[:-1] <= mx + 1e-9) & (bad[e0c] == bad[:-1])
+    a_s, b_s = B[:-1][room], B[e0c][room]
+    order = np.argsort(b_s, kind="stable")
+    a_s, b_s = np.maximum.accumulate(a_s[order]) if len(order) else a_s, b_s[order]
+    live_face = np.zeros(n + 1, bool)
+    live_face[0] = True
 
     for j in range(1, n + 1):
-        for i in range(j):
-            if face_ok(i, j):
-                frames = int(fr[j] - fr[i])
-                dur = B[j] - B[i]
-                bonus = (gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH
-                prev = {0: (0, 0.0, 0)} if i == 0 else S[i]
-                for face, (over, score, _) in prev.items():
-                    if face + frames <= hi:
-                        keep(F[j], face + frames, (over, score + bonus, i))
-            if screen_ok(i, j):
-                dur = B[j] - B[i]
-                excess = max(0, int(fr[j] - fr[i]) - cap)
-                cost = (c["spread"] * (dur / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH
-                prev = {0: (0, 0.0, 0)} if i == 0 else F[i]
-                for face, (over, score, _) in prev.items():
-                    if over + excess <= max_over:
-                        keep(S[j], face, (over + excess, score - cost, i))
+        first_face = int(np.searchsorted(B, B[j] - mx - 1e-9, side="left"))
+        last_face = int(np.searchsorted(B, B[j] - c["min_s"] + 1e-9, side="right"))
+        for i in range(first_face, min(j, last_face)):
+            dur = B[j] - B[i]
+            if dur < c["min_s"] - 1e-9 or dur > mx + 1e-9 or bad[j] != bad[i]:
+                continue
+            frames = int(fr[j] - fr[i])
+            bonus = (gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH
+            prev = initial if i == 0 else S[i]
+            for prev_key, (over, score, _, _, exact) in prev.items():
+                face = exact + frames
+                if face <= hi:
+                    keep(F[j], bucket(face), (over, score + bonus, i, prev_key, face))
+        live_face[j] = bool(F[j])
+
+        first_screen = int(np.searchsorted(B, B[j] - c["max_screen_s"] - 1e-9, side="left"))
+        k = int(np.searchsorted(b_s, B[j] - gap - 1e-9, side="right"))
+        if k:
+            first_screen = min(first_screen, int(np.searchsorted(B, a_s[k - 1] - gap - 1e-9, side="left")))
+        else:
+            first_screen = 0
+        # A single stretch cannot consume more than the entire remaining overrun allowance.
+        first_screen = max(first_screen, int(np.searchsorted(fr, fr[j] - cap - max_over, side="left")))
+        starts = first_screen + np.flatnonzero(live_face[first_screen:j])
+        for raw_i in starts:
+            i = int(raw_i)
+            dur = B[j] - B[i]
+            if pin[j] != pin[i] or (i > 0 and j < n and dur < gap - 1e-9):
+                continue
+            excess = max(0, int(fr[j] - fr[i]) - cap)
+            cost = (c["spread"] * (dur / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH
+            prev = initial if i == 0 else F[i]
+            for prev_key, (over, score, _, _, face) in prev.items():
+                if over + excess <= max_over:
+                    keep(S[j], bucket(face), (over + excess, score - cost, i, prev_key, face))
 
     choices = []
     target = c["share"] * total
     for lay, states in (("screen", S[n]), ("face", F[n])):
-        for face, (over, score, _) in states.items():
+        for key, (over, score, _, _, face) in states.items():
             if lo <= face <= hi:
                 adjusted = score - PULL * abs(face - target) / fps
-                choices.append(((over, -adjusted, face, lay == "face"), face, lay))
+                choices.append(((over, -adjusted, face, lay == "face"), key, lay))
     if not choices:
         return None
-    _, face, lay = min(choices)
+    _, key, lay = min(choices)
 
     out: list[tuple[int, int, str]] = []
     j = n
     while j:
         states = F if lay == "face" else S
-        i = states[j][face][2]
+        state = states[j][key]
+        i, previous_key = state[2], state[3]
         out.append((i, j, lay))
-        if lay == "face":
-            face -= int(fr[j] - fr[i])
-        j, lay = i, ("screen" if lay == "face" else "face")
+        j, key, lay = i, previous_key, ("screen" if lay == "face" else "face")
     out.reverse()
-    return out
+    exact_face = sum(int(fr[j] - fr[i]) for i, j, lay in out if lay == "face")
+    return out if lo <= exact_face <= hi else None
 
 
 def _emit(res: Result, units: list[Unit], segs: list, fps: float, c: dict, total: int, vetoes: list[dict] | None) -> None:

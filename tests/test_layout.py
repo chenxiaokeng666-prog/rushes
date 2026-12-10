@@ -475,6 +475,52 @@ def test_exact_band_search_keeps_the_best_objective_per_state():
     assert [a["sids"] for a in res.appearances] == [[0], [4], [6]]
 
 
+def test_global_band_fallback_is_bounded_on_a_long_zero_band_take(monkeypatch):
+    """The global repair itself stays bounded on a 200-sentence take and reconstructs its exact zero-band target."""
+    import random
+    import time
+
+    import numpy as np
+
+    rnd = random.Random(15)
+    words, sentences, pieces, runtime = take([("a word goes there now.", rnd.uniform(3.5, 9.5)) for _ in range(200)])
+    units = L.units_of(words, sentences, pieces)
+    L.frame_units(units, pieces, runtime, FPS)
+    total = round(runtime * FPS)
+    fr = np.array([units[0].f0] + [u.f1 for u in units], np.int64)
+    target_frames = sum(fr[k + 1] - fr[k] for k in range(2, len(units), 3))
+    c = L.config(
+        {
+            **TUTORIAL,
+            "share": target_frames / total,
+            "share_band": 0.0,
+            "max_s": 12.0,
+            "min_screen_s": 2.0,
+            "max_screen_s": 40.0,
+            "hook_s": 0.0,
+            "spread": 0.0,
+        }
+    )
+    L.cue_units(units, c, runtime, [])
+    called = 0
+    band_plan = L._band_plan
+
+    def counted(*args, **kwargs):
+        nonlocal called
+        called += 1
+        return band_plan(*args, **kwargs)
+
+    monkeypatch.setattr(L, "_band_plan", counted)
+    monkeypatch.setattr(L, "REPAIR_SPAN", -1)  # skip local flips so this regression necessarily reaches the fallback
+    started = time.perf_counter()
+    plan = L._repair(units, fr, [(0, len(units), "screen")], c, FPS, total)
+    elapsed = time.perf_counter() - started
+    exact_frames = sum(fr[j] - fr[i] for i, j, lay in plan if lay == "face")
+    assert called == 1
+    assert exact_frames == target_frames
+    assert elapsed < 5.0, elapsed
+
+
 @settings(max_examples=200, deadline=None)
 @given(
     sents=st.lists(st.tuples(st.sampled_from(CUED), st.floats(min_value=0.5, max_value=9.0)), min_size=3, max_size=11),
