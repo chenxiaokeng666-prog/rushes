@@ -818,3 +818,36 @@ def test_end_to_end_kept_words_stay_whole_after_fit_merge_and_snap(sentences, fp
     snap(pieces, fps, duration)
     rej, _ = validate(pieces, w, kept, s, Ec)
     assert not rej, rej
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    st.sampled_from([24.0, 29.97, 30.0, 59.94]),
+    st.floats(0.0, 1.5),
+    st.floats(5.0, 600.0),
+    st.lists(st.floats(0.0, 1.0), max_size=5),
+)
+def test_draft_and_full_agree_on_master_time_cues_chapters_and_runtime(fps, pad, runtime, chapter_fracs):
+    """Draft and full render the same EDL and both join ``lead_pad_frames`` held frames: master-time cues, chapters and
+    runtime are identical between them, and equal to the plan (a rendered master.json never moves them), with or without
+    a held lead (pad 0)."""
+    from rushes.stages.render import lead_pad_frames
+    from rushes.timeline import master_chapters, master_offset_s, master_runtime
+
+    edl = {
+        "out_fps": fps,
+        "runtime": runtime,
+        "lead_pad_s": round(round(pad * fps) / fps, 4),
+        "chapters": [{"t": round(f * runtime, 3), "title": f"c{i}"} for i, f in enumerate(sorted(chapter_fracs))],
+    }
+    n = lead_pad_frames(edl, fps)
+    full, draft = {"intro_frames": n, "bumper_frames": n}, {"intro_frames": n}
+    cues = [(0.5, 1.5), (runtime - 1.0, runtime - 0.2)]
+    for master in (None, full, draft):
+        assert master_offset_s(edl, master) == pytest.approx(n / fps, abs=1e-5)
+        assert master_runtime(edl, master) == pytest.approx(runtime + n / fps, abs=1e-3)
+    shifted = [[(a + master_offset_s(edl, m), b + master_offset_s(edl, m)) for a, b in cues] for m in (None, full, draft)]
+    assert shifted[0] == shifted[1] == shifted[2]
+    assert master_chapters(edl, full) == master_chapters(edl, draft) == master_chapters(edl, None)
+    if n == 0:
+        assert master_chapters(edl, None) == edl["chapters"] and master_runtime(edl) == pytest.approx(runtime, abs=1e-3)

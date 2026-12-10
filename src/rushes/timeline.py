@@ -108,6 +108,17 @@ def master_offset_s(edl: dict, master: dict | None = None) -> float:
     return round(round(float(edl.get("master_offset_s", edl.get("lead_pad_s") or 0.0)) * fps) / fps, 6)
 
 
+def master_chapters(edl: dict, master: dict | None = None) -> list[dict]:
+    """The EDL's chapters in master time (each ``t`` plus ``master_offset_s``)."""
+    off = master_offset_s(edl, master)
+    return [{**c, "t": round(float(c["t"]) + off, 3)} for c in edl.get("chapters", [])]
+
+
+def master_runtime(edl: dict, master: dict | None = None) -> float:
+    """The edit's runtime plus what the master carries in front of it."""
+    return round(float(edl["runtime"]) + master_offset_s(edl, master), 3)
+
+
 # Older EDLs named the main rush "primary"; pieces now carry the ingest role ("main", "cam").
 RUSH_ALIASES = {"primary": "main"}
 
