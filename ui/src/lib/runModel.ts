@@ -139,7 +139,6 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       st.index = ev.index;
       st.started = ev.t;
       st.fraction = 0;
-      next.current = name;
       next.log = log(s, ev, `start (${ev.index + 1} of ${ev.of})`);
       break;
     case 'progress':
@@ -181,7 +180,6 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       st.fraction = 1;
       st.eta_s = 0;
       next.doneCount = s.doneCount + (prev.status === 'done' ? 0 : 1);
-      if (s.current === name) next.current = null;
       next.log = log(s, ev, ev.cache === 'hit' ? 'cached' : ev.cache === 'skip' ? 'skipped' : `done in ${fmtSecs(ev.secs)}`);
       break;
     case 'notice': {
@@ -197,10 +195,12 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       st.status = 'failed';
       st.error = { kind: ev.kind, message: ev.message, fix: ev.fix };
       if (ev.secs !== undefined) st.secs = ev.secs;
-      if (s.current === name) next.current = null;
       next.log = log(s, ev, `${ev.kind}: ${ev.message}`);
       break;
   }
+  // Parallel stages can start and finish in any order. Keep `current` on the running stage with the most work left,
+  // rather than whichever stage most recently emitted a start event.
+  next.current = leadStage(next)?.name ?? null;
   return next;
 }
 
@@ -208,18 +208,29 @@ export function reduceAll(events: RushesEvent[], s: RunView = emptyRun()): RunVi
   return events.reduce(reduce, s);
 }
 
+function remaining(st: StageView, now: number, lastSecs: Record<string, number>): number {
+  if (st.eta_s != null) return st.eta_s;
+  const expected = lastSecs[st.name];
+  if (expected != null) return Math.max(0, expected * (1 - (st.fraction ?? 0)));
+  return st.started == null ? 0 : Math.max(0, now - st.started);
+}
+
+/** The running stage with the most work left. With no estimates yet, the one running longest leads. */
+export function leadStage(s: RunView, lastSecs: Record<string, number> = {}): StageView | null {
+  const running = s.order.map((n) => s.stages[n]).filter((st) => st?.status === 'running');
+  if (!running.length) return null;
+  const now = s.lastT ?? 0;
+  return running.reduce((best, st) => (remaining(st, now, lastSecs) > remaining(best, now, lastSecs) ? st : best));
+}
+
 /**
- * Seconds left in the whole run: the current stage's ETA plus each remaining stage's last known duration
- * (from `rushes status`). Null when any of them is unknown, so the UI says "estimating" instead of guessing.
+ * Seconds left in the whole run: the longest parallel running stage plus the stages still waiting. Null when a
+ * waiting stage has no known duration, so the UI says "estimating" instead of inventing one.
  */
 export function runEta(s: RunView, lastSecs: Record<string, number>): number | null {
   if (!s.run || s.ended) return null;
-  let total = 0;
-  const cur = s.current ? s.stages[s.current] : null;
-  if (cur) {
-    if (cur.eta_s == null) return null;
-    total += cur.eta_s;
-  }
+  const running = s.order.map((n) => s.stages[n]).filter((st) => st.status === 'running');
+  let total = running.length ? Math.max(...running.map((st) => remaining(st, s.lastT ?? 0, lastSecs))) : 0;
   for (const n of s.order) {
     const st = s.stages[n];
     if (st.status !== 'waiting') continue;
@@ -228,6 +239,22 @@ export function runEta(s: RunView, lastSecs: Record<string, number>): number | n
     total += secs;
   }
   return total;
+}
+
+/** Time-weighted run progress; a multi-hour stage no longer counts the same as a one-second stage. */
+export function overallProgress(s: RunView, lastSecs: Record<string, number>): number | null {
+  if (!s.order.length) return s.run && !s.ended ? null : 0;
+  const known = Object.values(lastSecs).filter((v) => Number.isFinite(v) && v > 0);
+  const fallback = known.length ? known.reduce((a, b) => a + b, 0) / known.length : 1;
+  let total = 0;
+  let done = 0;
+  for (const n of s.order) {
+    const st = s.stages[n];
+    const weight = Math.max(0.001, lastSecs[n] ?? st.secs ?? fallback);
+    total += weight;
+    done += weight * (st.status === 'done' ? 1 : st.status === 'running' ? (st.fraction ?? 0) : 0);
+  }
+  return total ? Math.min(1, done / total) : 0;
 }
 
 const HEADLINES: Record<string, string> = {
@@ -249,6 +276,7 @@ export function deviceLabel(backend: string | null | undefined): { kind: 'cpu' |
   const name = rest.join(':') || kind;
   if (kind === 'remote') return { kind: 'remote', name };
   if (kind === 'gpu') return { kind: 'gpu', name };
+  if (/[-_ ]/.test(backend)) return { kind: laneKind(backend), name: laneLabel(backend) };
   return { kind: 'cpu', name: backend };
 }
 

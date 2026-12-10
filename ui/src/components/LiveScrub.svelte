@@ -103,7 +103,7 @@
       <span class="done" style="left:{pct(a)};width:max(4px, calc({pct(b)} - {pct(a)}))" aria-hidden="true"></span>
     {/each}
     {#each frames as f (f.seq)}<i class="tick" style="left:{pct(f.t_out)}" aria-hidden="true"></i>{/each}
-    <span class="head" class:live={following && dragT === null} style="left:{pct(headT)}" aria-hidden="true"></span>
+    <span class="head" class:following={following && dragT === null} style="left:{pct(headT)}" aria-hidden="true"></span>
   </div>
   <span class="tc mono num" aria-hidden="true">{fmtTime(headT, true)}<small>&nbsp;/ {fmtTime(last, true)} rendered</small></span>
 </div>
@@ -120,12 +120,17 @@
   .done { background: color-mix(in srgb, var(--c-picture) 55%, transparent); }
   .tick { position: absolute; top: 50%; width: 2px; height: 14px; margin: -7px 0 0 -1px; border-radius: 1px; background: var(--c-picture); opacity: 0.8; }
   .head { position: absolute; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5); transition: left var(--m-fast) var(--m-ease); }
-  .head.live { box-shadow: 0 0 0 4px color-mix(in srgb, var(--c-accent) 45%, transparent), 0 1px 6px rgba(0, 0, 0, 0.5); }
+  .head.following { box-shadow: 0 0 0 4px color-mix(in srgb, var(--c-accent) 45%, transparent), 0 1px 6px rgba(0, 0, 0, 0.5); }
   .track:active .head { transition: none; }
   .tc { flex: none; min-width: 150px; text-align: right; font-size: var(--fs-sm); color: var(--c-text); }
   .tc small { color: var(--c-muted); font-size: var(--fs-xs); }
   @media (prefers-reduced-motion: reduce) {
     .head { transition: none; }
     .live.on i { animation: none; }
+  }
+  @media (max-width: 600px) {
+    .scrub { gap: 8px; }
+    .live { min-width: 96px; padding: 0 10px; }
+    .tc { display: none; }
   }
 </style>

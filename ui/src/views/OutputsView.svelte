@@ -71,7 +71,9 @@
 
   const meta = $derived.by(() => {
     try {
-      return texts['out/meta.json'] ? (JSON.parse(texts['out/meta.json']) as { title?: string; description?: string; tags?: string[] }) : null;
+      if (!texts['out/meta.json']) return null;
+      const raw = JSON.parse(texts['out/meta.json']) as { title?: string; description?: string; tags?: string[]; snippet?: { title?: string; description?: string; tags?: string[] } };
+      return { title: raw.title ?? raw.snippet?.title, description: raw.description ?? raw.snippet?.description, tags: raw.tags ?? raw.snippet?.tags ?? [] };
     } catch {
       return null;
     }
@@ -207,6 +209,7 @@
           <div class="acts">
             <button class="btn" onclick={() => copy(title, 'the title')}><Icon name="copy" size={14} />Copy title</button>
             <button class="btn" onclick={() => copy(body, 'the description')}><Icon name="copy" size={14} />Copy description</button>
+            {#if meta?.tags?.length}<button class="btn" onclick={() => copy(meta.tags.join(', '), 'the tags')}><Icon name="copy" size={14} />Copy tags</button>{/if}
           </div>
           <ul class="rows">{#each g.words ?? [] as f (f.path)}{@render row(f)}{/each}</ul>
         {:else if g.words?.length}
@@ -288,7 +291,7 @@
   .cap small { color: var(--c-muted); font-size: var(--fs-xs); }
   .cap small.bad { color: var(--c-warn); }
   h3 { margin: 0; font-size: var(--fs-lg); }
-  .desc { margin: 0; color: var(--c-muted); font-size: var(--fs-sm); line-height: 1.5; max-height: 7.5em; overflow-y: auto; white-space: pre-wrap; }
+  .desc { margin: 0; color: var(--c-muted); font-size: var(--fs-sm); line-height: 1.5; white-space: pre-wrap; }
   .tags { margin: 0; display: flex; flex-wrap: wrap; gap: 6px; }
   .rows, .names { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
   .row { display: flex; align-items: center; gap: 10px; min-height: 48px; }
@@ -307,5 +310,17 @@
     .seg { gap: 8px; }
     .seg button { min-height: 44px; min-width: 44px; }
     .rows { gap: 8px; }
+  }
+  @media (max-width: 1099px) {
+    .outputs { display: flex; flex-direction: column; overflow: visible; }
+    .main, .thumbs, .side { min-height: auto; }
+    .main .player { flex: none; aspect-ratio: 16 / 9; }
+    .side { overflow: visible; padding: 0; }
+  }
+  @media (max-width: 600px) {
+    .panel { padding: 12px; }
+    header, footer { flex-wrap: wrap; }
+    .th { width: min(260px, calc(100vw - 58px)); }
+    .row { align-items: flex-start; flex-wrap: wrap; }
   }
 </style>

@@ -135,8 +135,12 @@ export function agentReduce(s: AgentView, ev: { type: string; run?: string }): A
       const considering = closes ? null : s.considering;
       return { ...s, seen: true, considering, decisions: [d, ...s.decisions] };
     }
-    case 'waiting':
-      return { ...s, seen: true, waiting: { on: str(e.on, 'user'), text: str(e.text) } };
+    case 'waiting': {
+      // Scheduler waits carry `waits_on` and mean that a stage is waiting for input files. They are not requests for
+      // a person; only an event that explicitly names what the agent is waiting on belongs in this panel.
+      const on = str(e.on);
+      return on ? { ...s, seen: true, waiting: { on, text: str(e.text) } } : s;
+    }
     case 'uncertain':
     case 'assumption':
       return {

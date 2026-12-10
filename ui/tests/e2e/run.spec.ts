@@ -37,7 +37,21 @@ test('run view follows a live run: stages, frame, device, pause and cancel', asy
   await expect(page.getByText('Paused', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Resume' }).click();
   await expect(page.getByText('Live', { exact: true })).toBeVisible();
+  let keyPrompt = '';
+  page.once('dialog', async (d) => {
+    keyPrompt = d.message();
+    await d.dismiss();
+  });
+  await page.keyboard.press('P');
+  expect(keyPrompt).toContain('Pause this run?');
+  await expect(page.getByText('Live', { exact: true })).toBeVisible();
+  let cancelPrompt = '';
+  page.once('dialog', async (d) => {
+    cancelPrompt = d.message();
+    await d.accept();
+  });
   await page.getByRole('button', { name: 'Cancel' }).click();
+  expect(cancelPrompt).toContain('Cancel the run for sample-take?');
   await expect(page.getByRole('button', { name: 'Run', exact: true })).toBeVisible({ timeout: 10_000 });
 });
 
@@ -49,6 +63,7 @@ test('agent panel: deciding between, and pick this instead', async ({ page }) =>
   await expect(deciding).toBeVisible({ timeout: 20_000 });
   await deciding.getByRole('button', { name: 'Pick this instead' }).first().click();
   await expect(page.getByRole('status').filter({ hasText: 'Asked the agent to use' })).toBeVisible();
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Cancel' }).click();
 });
 
@@ -107,6 +122,7 @@ test('live scrub: scrub back through rendered frames, then go live; lanes show w
   const tl = (await page.locator('.tl.panel').first().boundingBox())!;
   for (const b of [await slider.boundingBox(), await lanes.boundingBox()]) expect(b!.y + b!.height).toBeLessThanOrEqual(tl.y + 1);
   await page.getByRole('button', { name: 'Resume' }).click();
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByRole('button', { name: 'Run', exact: true })).toBeVisible({ timeout: 10_000 });
 });

@@ -50,6 +50,12 @@ describe('agent model', () => {
     const s = fold([e('run_start', { stage: null }), e('start'), e('progress'), e('done')]);
     expect(s.seen).toBe(false);
   });
+
+  it('does not turn a scheduler input wait into waiting on the user', () => {
+    const s = fold([e('run_start', { stage: null }), e('now', { text: 'Matting the speaker', stage: 'matte' }), e('waiting', { stage: 'render', waits_on: ['matte'] })]);
+    expect(s.waiting).toBeNull();
+    expect(s.now?.stage).toBe('matte');
+  });
 });
 
 describe('agent after the run', () => {

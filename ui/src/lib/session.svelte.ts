@@ -34,6 +34,7 @@ export class Session {
   peaks = $state<Peaks | null>(null);
   active = $state<Run | null>(null);
   lastSecs = $state<Record<string, number>>({});
+  loadError = $state<{ status: number; message: string; fix: string } | null>(null);
   /** #22 live scrub: frames each stage rendered so far in this run. */
   readonly frames: FrameHistory;
 
@@ -80,7 +81,7 @@ export class Session {
   }
 
   private connect(): void {
-    if (this.closed) return;
+    if (this.closed || this.loadError) return;
     this.conn = this.retry ? 'retrying' : 'connecting';
     let ws: WebSocket;
     try {
@@ -145,7 +146,7 @@ export class Session {
   }
 
   private reconnect(): void {
-    if (this.closed) return;
+    if (this.closed || this.loadError) return;
     this.conn = 'retrying';
     const delay = Math.min(8000, 500 * 2 ** this.retry++);
     setTimeout(() => this.connect(), delay);
@@ -160,20 +161,30 @@ export class Session {
       c.peaks(this.take, this.profile, 1600),
       c.takes(),
     ]);
-    if (takes.status === 'fulfilled') {
-      const t = takes.value.find((x) => x.take === this.take);
-      if (t) this.sources = takeSources(t);
-    }
+    const knownTake = takes.status === 'fulfilled' ? takes.value.find((x) => x.take === this.take) : undefined;
+    if (knownTake) this.sources = takeSources(knownTake);
+    else if (takes.status === 'fulfilled') this.failLoad(new ApiError(404, null), `No take called ${this.take}`);
     if (status.status === 'fulfilled') {
       this.status = status.value;
       const secs: Record<string, number> = {};
       for (const [k, v] of Object.entries(status.value.stages ?? {})) if (typeof v.secs === 'number') secs[k] = v.secs;
       this.lastSecs = secs;
+      this.loadError = null;
+    } else if (status.reason instanceof ApiError && status.reason.status === 400) {
+      this.failLoad(status.reason, `No profile called ${this.profile}`);
+    } else if (status.reason instanceof ApiError && status.reason.status === 404 && takes.status === 'fulfilled' && !knownTake) {
+      this.failLoad(status.reason, `No take called ${this.take}`);
     }
     if (words.status === 'fulfilled') this.words = words.value;
     if (edl.status === 'fulfilled') this.edl = edl.value;
     if (peaks.status === 'fulfilled') this.peaks = peaks.value;
     await this.refreshRun();
+  }
+
+  private failLoad(e: ApiError, fallback: string): void {
+    this.loadError = { status: e.status, message: e.envelope?.error?.message || fallback, fix: e.fix };
+    this.conn = 'closed';
+    this.ws?.close();
   }
 
   async refreshRun(): Promise<void> {

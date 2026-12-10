@@ -21,6 +21,7 @@ test('no SCHED fields: device card, no lanes; scrub from captured frames', async
   await expect(page.getByRole('region', { name: 'Machine lanes' })).toHaveCount(0);
   await expect(page.getByText('Device', { exact: true })).toBeVisible();
   await expect(page.getByRole('slider', { name: /^Scrub rendered (matte|skin|bokeh|render) frames$/ })).toBeVisible({ timeout: 30_000 });
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Cancel' }).click().catch(() => {});
 });
 
@@ -37,6 +38,7 @@ test('without capabilities.signoff, Hands-on is off: a tap explains, and the run
   const req = page.waitForRequest((r) => r.method() === 'POST' && /\/api\/takes\/[^/]+\/run/.test(r.url()));
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   expect((await req).postDataJSON()).toEqual({ profile: 'talking-head' });
+  page.once('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Cancel' }).click();
 });
 

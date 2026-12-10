@@ -123,7 +123,10 @@ def _json(env: dict, status: int | None = None) -> Response:
 
 
 def _err(command: str, kind: str, message: str, fix: str, status: int | None = None) -> Response:
-    return _json(envelope(command, False, {}, RushesError(kind, message, fix=fix)), status)
+    # ``not_found`` is an HTTP API classification, not a CLI error kind/exit status.
+    error = RushesError("usage" if kind == "not_found" else kind, message, fix=fix)
+    error.envelope_kind = kind
+    return _json(envelope(command, False, {}, error), status)
 
 
 def _ok(command: str, data: object, status: int = 200) -> Response:
@@ -134,8 +137,8 @@ class _NotFound(Exception):
     """404. ``what`` names the missing thing (``not found: take x``); ``plain`` messages are whole sentences already
     (a media file's "no master yet") and go out as they are."""
 
-    def __init__(self, what: str, fix: str = "list takes with GET /api/takes", plain: bool = False):
-        self.what, self.fix, self.plain = what, fix, plain
+    def __init__(self, what: str, fix: str = "list takes with GET /api/takes", plain: bool = False, kind: str = "usage"):
+        self.what, self.fix, self.plain, self.kind = what, fix, plain, kind
 
 
 # ------------------------------------------------------------------------------------------------ guard middleware
@@ -176,7 +179,9 @@ class Guard:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         method = scope["method"]
-        if method == "POST" and not _is_json(headers.get("content-type")):
+        empty = headers.get("content-length") in (None, "0") and "transfer-encoding" not in headers
+        control = empty and "/api/runs/" in scope["path"] and scope["path"].rsplit("/", 1)[-1] in {"cancel", "pause", "resume"}
+        if method == "POST" and not _is_json(headers.get("content-type")) and not control:
             return await self._refuse(scope, receive, send, 415, "a POST must have Content-Type: application/json")
         add = list(SECURITY_HEADERS)
         if token_ok(given_q, token) and not token_ok(given_c, token):
@@ -284,7 +289,7 @@ def build_app(cfg: Config) -> Starlette:
                 try:
                     return await fn(request)
                 except _NotFound as e:
-                    return _err(command, "usage", e.what if e.plain else f"not found: {e.what}", e.fix, 404)
+                    return _err(command, e.kind, e.what if e.plain else f"not found: {e.what}", e.fix, 404)
                 except RushesError as e:
                     return _json(envelope(command, False, {}, e))
                 except ProfileError as e:  # as `rushes` reports it (cli._as_error)
@@ -600,7 +605,7 @@ def build_app(cfg: Config) -> Starlette:
     def _run_of(request: Request):  # noqa: ANN202
         run = runs.get(request.path_params["run_id"])
         if run is None:
-            raise _NotFound(f"run {request.path_params['run_id']!r}", "list runs with GET /api/runs")
+            raise _NotFound(f"run {request.path_params['run_id']!r}", "list runs with GET /api/runs", kind="not_found")
         return run
 
     @handle("serve runs")

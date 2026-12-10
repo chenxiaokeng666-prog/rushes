@@ -19,6 +19,9 @@ describe('serve client', () => {
     expect(h['Content-Type']).toBe('application/json');
     expect(r.calls[0].init.body).toBe('{}');
     expect(r.calls[0].url).toBe('http://10.0.0.5:8765/ui/api/runs/abc/pause');
+    await c.control('abc', 'cancel');
+    expect(r.calls[1].init.body).toBe('{}');
+    expect(r.calls[1].url).toBe('http://10.0.0.5:8765/ui/api/runs/abc/cancel');
   });
   it('works on the cookie alone after the ?t= redirect: no token, no Authorization, no t on media', async () => {
     const r = recorder();

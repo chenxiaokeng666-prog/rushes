@@ -726,4 +726,20 @@
     .note input { min-height: 44px; }
     .zoomer .btn { min-width: 44px; min-height: 44px; }
   }
+  @media (max-width: 1099px) {
+    .review { height: auto; grid-template-rows: auto auto auto; }
+    .toolbar { flex-wrap: wrap; }
+    .grid { grid-template-columns: minmax(0, 1fr); }
+    .left { overflow: visible; }
+    .left > .player { min-height: 0; }
+    .stage { width: 100%; flex: none; }
+  }
+  @media (max-width: 600px) {
+    .toolbar > .sp { display: none; }
+    .ctrl { flex-wrap: wrap; gap: 6px; }
+    .ctrl > .sp { display: none; }
+    .zoom { margin-left: auto; }
+    .note { flex-wrap: wrap; padding: 8px; }
+    .note input { min-width: 160px; }
+  }
 </style>

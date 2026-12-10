@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { emptyRun, reduce, reduceAll, runEta, headline, deviceLabel } from '../../src/lib/runModel';
+import { emptyRun, reduce, reduceAll, runEta, headline, deviceLabel, leadStage, overallProgress } from '../../src/lib/runModel';
 import type { RushesEvent } from '../../src/lib/types';
 
 let seq = 0;
@@ -115,6 +115,23 @@ describe('run model', () => {
     expect(runEta(emptyRun(), {})).toBeNull();
   });
 
+  it('keeps the longest parallel stage in front and weights progress by expected time', () => {
+    seq = 0;
+    const s = reduceAll([
+      start(['matte', 'thumbnails', 'qa']),
+      st('matte', 0, 3),
+      { ...base(), type: 'progress', stage: 'matte', fraction: 0.25, fps: 2.4, eta_s: 300 },
+      st('thumbnails', 1, 3),
+      { ...base(), type: 'progress', stage: 'thumbnails', fraction: 0.8, eta_s: 5 },
+    ]);
+    expect(s.current).toBe('matte');
+    expect(leadStage(s, { matte: 400, thumbnails: 10 })?.name).toBe('matte');
+    expect(runEta(s, { matte: 400, thumbnails: 10, qa: 20 })).toBe(320);
+    expect(overallProgress(s, { matte: 400, thumbnails: 10, qa: 20 })).toBeCloseTo((100 + 8) / 430);
+    const after = reduce(s, done('thumbnails', 4));
+    expect(after.current).toBe('matte');
+  });
+
   it('plain headlines and device labels', () => {
     expect(headline('matte')).toBe('Matting the speaker');
     expect(headline('unknown-stage')).toBe('Running unknown-stage');
@@ -122,6 +139,7 @@ describe('run model', () => {
     expect(deviceLabel('gpu:Radeon 890M')).toEqual({ kind: 'gpu', name: 'Radeon 890M' });
     expect(deviceLabel('cpu')).toEqual({ kind: 'cpu', name: 'CPU' });
     expect(deviceLabel(undefined)).toEqual({ kind: 'cpu', name: 'CPU' });
+    expect(deviceLabel('worker-5080')).toEqual({ kind: 'remote', name: '5080 worker' });
   });
 });
 

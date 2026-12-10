@@ -36,6 +36,10 @@
       starting = null;
     }
   }
+  function startFromCard(take: string, profile: string, again: boolean) {
+    if (again && !confirm(`Run ${take} again? A new full run may replace outputs for ${profile}.`)) return;
+    void start(take, profile);
+  }
 
   const statusText: Record<string, string> = { done: 'Finished', failed: 'Failed', partial: 'Part done', none: 'Not run' };
   const thumb = (t: Take, p: string) => app.client.preview(t.take, p, 'out/thumbnail_1.jpg');
@@ -119,7 +123,7 @@
               <button class="btn sm" disabled={!run.master && !run.draft} onclick={() => app.go({ view: 'review', take: t.take, profile: run.profile })}>Review</button>
             {/if}
             <div class="sp"></div>
-            <button class="btn sm primary" disabled={!!run?.running || starting === t.take} onclick={() => start(t.take, run?.profile ?? 'talking-head')}>
+            <button class="btn sm primary" disabled={!!run?.running || starting === t.take} onclick={() => startFromCard(t.take, run?.profile ?? 'talking-head', !!run && run.status !== 'none')}>
               <Icon name="play" size={14} />{run && run.status !== 'none' ? 'Run again' : 'Run'}
             </button>
           </div>

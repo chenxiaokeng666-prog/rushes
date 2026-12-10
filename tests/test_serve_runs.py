@@ -10,6 +10,7 @@ import pytest
 pytest.importorskip("starlette")
 
 from rushes.cache import RunLock  # noqa: E402
+from rushes.serve.runs import Run  # noqa: E402
 
 from .conftest import has_ffmpeg  # noqa: E402
 from .test_serve_api import AUTH, BASE, PORT, TOKEN, make_client  # noqa: E402, F401
@@ -123,7 +124,8 @@ def test_pause_resume_cancel(root, fake):
     assert state() == "T"
     assert c.post(f"/api/runs/{rid}/resume", json={}, headers=AUTH).json()["data"]["state"] == "running"
     c.post(f"/api/runs/{rid}/pause", json={}, headers=AUTH)
-    r = c.post(f"/api/runs/{rid}/cancel", json={}, headers=AUTH)  # a paused run is continued so it can take the SIGTERM
+    # Control endpoints accept a genuinely empty POST as well as the JSON body used by the browser client.
+    r = c.post(f"/api/runs/{rid}/cancel", headers=AUTH)  # a paused run is continued so it can take the SIGTERM
     assert r.status_code == 200 and r.json()["data"]["state"] == "cancelled"
     v = _wait(c, rid, lambda v: v["ended"] is not None)
     assert v["state"] == "cancelled" and v["exit_code"] != 0
@@ -132,6 +134,24 @@ def test_pause_resume_cancel(root, fake):
     assert c.post(f"/api/runs/{rid}/cancel", json={}, headers=AUTH).status_code == 409
     assert c.post(f"/api/runs/{rid}/pause", json={}, headers=AUTH).status_code == 409
     assert c.get("/api/runs/nope", headers=AUTH).status_code == 404
+
+
+def test_cancel_route_accepts_a_bodyless_post(root, monkeypatch):
+    """The guard accepts an empty control POST for both missing and real runs."""
+    c = make_client(root)
+    r = c.post("/api/runs/nope/cancel", headers=AUTH)
+    assert r.status_code == 404 and r.json()["error"]["kind"] == "not_found"
+
+    stub = Run("stub", "take1", "talking-head", root / "take1" / "_rushes" / "talking-head", [])
+    c.app.state.runs._runs[stub.run_id] = stub
+
+    def cancel(run):
+        assert run is stub
+        run.state = "cancelled"
+
+    monkeypatch.setattr(c.app.state.runs, "cancel", cancel)
+    r = c.post("/api/runs/stub/cancel", headers=AUTH)
+    assert r.status_code == 200 and r.json()["data"]["state"] == "cancelled"
 
 
 def test_cancel_kills_a_group_that_ignores_sigterm(root, tmp_path):
