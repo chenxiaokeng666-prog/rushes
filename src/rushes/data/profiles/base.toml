@@ -203,6 +203,8 @@ transition_s = 0.4
 [moves]
 style = "subtle"
 max_per_min = 0.0
+min_gap_s = 0.0
+min_salience = 0.0
 max_upscale = 0.0
 over_headroom = "cap"
 

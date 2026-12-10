@@ -41,15 +41,40 @@ def words_for(pieces: list[dict], first: dict[int, str] | None = None) -> list[d
     return ws
 
 
+def sentences_for(pieces: list[dict], texts: dict[int, str] | None = None) -> list[dict]:
+    """One sentence per piece (id = piece index), starting 0.1 s into it."""
+    return [
+        {"id": k, "t0": round(p["src0"] + 0.1, 6), "t1": round(p["src1"] - 0.1, 6), "text": (texts or {}).get(k, "so we can see")}
+        for k, p in enumerate(pieces)
+    ]
+
+
+def salience_for(pieces, scores, reasons=None, cues=None) -> list[dict]:
+    """rushes.salience/1 sentences: score per piece's sentence, reason ``key_point`` unless given."""
+    return [
+        {"id": k, "score": float(s), "reason": (reasons or {}).get(k, "key_point" if s >= 0.15 else "none"),
+         "cues": (cues or {}).get(k, []), "source": "rules"}
+        for k, s in enumerate(scores)
+    ]  # fmt: skip
+
+
 def cfg(style="subtle", headroom=2.0, **kw) -> dict:
     c = {"style": style, "max_per_min": 0, "max_upscale": 0, "over_headroom": "cap", "headroom": headroom}
     c.update(kw)
     return c
 
 
+def plan_(pieces, words, faces, fps, c, **kw):
+    """``M.plan`` on an edit where every piece's sentence is a point (so moves depend on the geometry under test),
+    with no minimum gap unless the test sets one."""
+    kw.setdefault("sentences", sentences_for(pieces))
+    kw.setdefault("salience", salience_for(pieces, [0.9] * len(pieces)))
+    return M.plan(pieces, words, faces, fps, {"min_gap_s": 0} | c, **kw)
+
+
 def run(pieces, faces="track", words=None, chapters=None, **kw):
     fz = face_track(pieces) if faces == "track" else faces
-    return M.plan(pieces, words if words is not None else words_for(pieces), fz, FPS, cfg(**kw), chapters=chapters or [])
+    return plan_(pieces, words if words is not None else words_for(pieces), fz, FPS, cfg(**kw), chapters=chapters or [])
 
 
 def scale_track(plan: M.Plan, pieces: list[dict]) -> list[float]:
@@ -108,23 +133,26 @@ def test_jump_cuts_alternate_and_reset_at_chapters():
     assert ex[pieces[3]["f0"]] == "chapter start"
 
 
-def test_emphasis_and_after_retake_take_the_larger_punch():
+def test_a_strong_moment_takes_the_larger_punch_and_two_in_a_row_differ():
     pieces = make_pieces([3.0] * 5)
-    words = words_for(pieces, first={1: "never", 3: "so"})
-    plan = M.plan(pieces, words, face_track(pieces), FPS, cfg(), chapters=[])
+    sal = salience_for(pieces, [0, 0.9, 0, 0.9, 0])
+    plan = plan_(pieces, words_for(pieces), face_track(pieces), FPS, cfg(), chapters=[], salience=sal)
     punch = {m["piece"]: m for m in plan.moves if m["kind"] == "punch-in"}
-    assert punch[1]["scale0"] == M.STYLES["subtle"].punch[1] and "emphasis" in punch[1]["reason"]
+    assert punch[1]["scale0"] == M.STYLES["subtle"].punch[1]
     assert punch[3]["scale0"] != punch[1]["scale0"]  # never the same scale twice in a row
+    weak = plan_(pieces, words_for(pieces), face_track(pieces), FPS, cfg(), chapters=[],
+                 salience=salience_for(pieces, [0, 0.6, 0, 0, 0]))  # fmt: skip
+    assert weak.moves[0]["scale0"] == M.STYLES["subtle"].punch[0]
 
 
-def test_after_retake_cut_scores_higher():
+def test_a_visible_cut_after_a_retake_is_covered_even_with_nothing_salient_said():
     pieces = make_pieces([3.0] * 3)
     flags = {"9": ["retake"]}
-    sents = [{"id": 9, "t0": pieces[1]["src0"] - 0.8, "t1": pieces[1]["src0"] - 0.1}]
-    plan = M.plan(pieces, words_for(pieces), face_track(pieces), FPS, cfg(), chapters=[], flags=flags, sentences=sents,
-                  cut_sids=[9])  # fmt: skip
-    m = next(m for m in plan.moves if m["kind"] == "punch-in")
-    assert "after a retake cut" in m["reason"] and m["scale0"] == M.STYLES["subtle"].punch[1]
+    sents = [*sentences_for(pieces), {"id": 9, "t0": pieces[1]["src0"] - 0.8, "t1": pieces[1]["src0"] - 0.1}]
+    plan = plan_(pieces, words_for(pieces), face_track(pieces), FPS, cfg(), chapters=[], flags=flags, sentences=sents,
+                 cut_sids=[9], salience=salience_for(pieces, [0, 0, 0]))  # fmt: skip
+    (m,) = [m for m in plan.moves if m["kind"] == "punch-in"]
+    assert "where a retake was cut" in m["reason"] and m["scale0"] == M.STYLES["subtle"].punch[1] and "moment" not in m
 
 
 def test_push_in_on_long_wide_piece_toward_the_face():
@@ -148,7 +176,7 @@ def test_no_face_engine_places_nothing_and_says_why():
 def test_screen_pieces_get_ken_burns_with_text_cap():
     pieces = make_pieces([10.0, 10.0])
     fz = [{"t": i / 2, "box": None} for i in range(60)]
-    plan = M.plan(pieces, words_for(pieces), fz, FPS, cfg(text_cap=1.02), chapters=[])
+    plan = plan_(pieces, words_for(pieces), fz, FPS, cfg(text_cap=1.02), chapters=[])
     kb = [m for m in plan.moves if m["kind"] == "ken-burns"]
     assert kb and all(m["scale1"] <= 1.02 + 1e-9 for m in kb)
     assert all(c["exempt"] == "no face" for c in plan.cuts)
@@ -238,7 +266,7 @@ def test_off_plans_nothing():
 def test_screen_without_ocr_evidence_gets_no_ken_burns_at_headroom_1():
     pieces = make_pieces([10.0, 10.0])
     fz = [{"t": i / 2, "box": None} for i in range(60)]
-    plan = M.plan(pieces, words_for(pieces), fz, FPS, cfg(headroom=1.0), chapters=[])
+    plan = plan_(pieces, words_for(pieces), fz, FPS, cfg(headroom=1.0), chapters=[])
     assert not [m for m in plan.moves if m["kind"] == "ken-burns"]
     assert any(c["reason"].startswith("no ken-burns") for c in plan.considered)
 
@@ -246,7 +274,7 @@ def test_screen_without_ocr_evidence_gets_no_ken_burns_at_headroom_1():
 def test_screen_without_ocr_evidence_moves_losslessly_with_headroom():
     pieces = make_pieces([10.0, 10.0])
     fz = [{"t": i / 2, "box": None} for i in range(60)]
-    plan = M.plan(pieces, words_for(pieces), fz, FPS, cfg(headroom=1.333), chapters=[])  # 1440p into 1080p
+    plan = plan_(pieces, words_for(pieces), fz, FPS, cfg(headroom=1.333), chapters=[])  # 1440p into 1080p
     kb = [m for m in plan.moves if m["kind"] == "ken-burns"]
     assert kb and all(m["upscale"] <= 1.0 + 1e-9 and m["scale1"] <= M.STYLES["subtle"].kb + 1e-9 for m in kb)
 
@@ -292,7 +320,7 @@ def test_properties_mixed_face_and_screen_with_overrides(e, style, head, per_min
     d, has_face, box = e
     pieces = make_pieces(d)
     c = cfg(style=style, headroom=head, max_per_min=per_min, max_upscale=max_up, text_cap=text_cap)
-    plan = M.plan(pieces, words_for(pieces), mixed_track(pieces, has_face, box), FPS, c, chapters=[])
+    plan = plan_(pieces, words_for(pieces), mixed_track(pieces, has_face, box), FPS, c, chapters=[])
     S = M.STYLES[style]
     allowed = max_up or S.max_upscale
     cap_n = per_min or S.max_per_min
@@ -347,11 +375,11 @@ def test_rejecting_any_one_move_removes_exactly_that_id(e, style, head, per_min,
     pieces = make_pieces(d)
     track = mixed_track(pieces, has_face, box)
     c = cfg(style=style, headroom=head, max_per_min=per_min)
-    first = M.plan(pieces, words_for(pieces), track, FPS, c, chapters=[])
+    first = plan_(pieces, words_for(pieces), track, FPS, c, chapters=[])
     if not first.moves:
         return
     v = first.moves[pick % len(first.moves)]
     veto = [{"kind": v["kind"], "t": round(v["src0"], 3), "hide": True}]
-    plan = M.plan(pieces, words_for(pieces), track, FPS, c | {"vetoes": veto}, chapters=[])
+    plan = plan_(pieces, words_for(pieces), track, FPS, c | {"vetoes": veto}, chapters=[])
     assert {(m["id"], m["rev"]) for m in plan.moves} == {(m["id"], m["rev"]) for m in first.moves if m["id"] != v["id"]}
     assert all(M.gates(plan.doc())[0].values())

@@ -1,22 +1,29 @@
 """Plan the camera moves on the base picture (DESIGN 10.10b; PF1 hide jump cuts). Pure: no files, no ffmpeg.
 
-Three kinds, all on the output frame grid, rendered by ``rushes.render.camera``:
+Three kinds, all on the output frame grid, rendered by ``rushes.render.camera``, each placed only on a moment the
+speaker stresses (intentional, driven by the content, and few). A moment is a sentence whose salience
+(``work/salience.json``) plus up to ``prosody.LIFT_WEIGHT`` for how it is said (a pause before it, a loudness or pitch
+peak: ``rushes.picture.prosody``) reaches the style's ``min_salience``:
 
-- **punch-in** (PF1): inside a chapter the framing alternates wide (1.00x) and tight at every jump cut (each boundary
-  between two kept pieces), starting wide; chapter starts reset to wide. The tight scale is the style's larger one
-  when the piece opens on an emphasis word or is a sentence start right after a cut retake / filler / false start,
-  else the smaller; two tight pieces in a row never share a scale. Punch-ins are cut cover, bounded by the cut's own
-  ``cut.max_cuts_per_min``, not by ``moves.max_per_min``.
-- **push-in**: a slow eased push (``ease-in-out``) toward the face on a wide piece long enough for it, ending on the
-  piece's last frame (it resets at the cut). Its end scale stays ``MIN_STEP`` below the next tight scale, so the cut
-  after it still changes framing.
-- **ken-burns**: the same slow push, centred, on screen pieces (a face track that shows no face), capped where
-  on-screen text would go soft (``text_cap``, from OCR line heights); without that evidence only lossless moves
-  (scale up to the headroom), so an equal-size screen gets none.
+- **punch-in** (cut-in, PF1): a salient sentence starts within ``OPEN_S`` of a jump cut (a piece start): that piece is
+  framed tight (a style scale, the larger for a strong moment) and the cut back to wide is covered by the same change.
+  Two punch-ins are never neighbours; a chapter start resets to wide. A cut after a retake / filler / false start with
+  nothing salient is still covered, ranked after every real moment.
+- **push-in**: on a face piece long enough for it, a slow eased push (``ease-in-out``) toward the face that starts at
+  least ``PUSH_LEAD_S`` before a salient sentence and ends on the piece's last frame (it resets at the cut). Its end
+  scale stays ``MIN_STEP`` below the next punch-in, so the cut after it still changes framing.
+- **ken-burns**: the same slow push, centred, on screen pieces (a face track that shows no face) while a salient
+  sentence is said, capped where on-screen text would go soft (``text_cap``, from OCR line heights); without that
+  evidence only lossless moves (scale up to the headroom), so an equal-size screen gets none.
+
+Every cut that no move changes the framing across is left as it is and recorded as ``NO_MOMENT`` (or a structural
+reason): qa's ``moves_jump_cuts`` only checks cuts with no exemption. Each move's ``reason`` quotes the moment
+("punch-in on a key point: 'The key thing to take away...'", "push-in before the number '1.5 degrees'") and carries a
+``moment`` record. Without salience (or a face engine) nothing is placed.
 
 The subject is the piece's median face box (analyze track, main rush, Take time); the crop puts the eye line on the
-upper third of the crop, clamped inside the picture. Without a face engine nothing is placed (no subject is known).
-Push-ins and Ken Burns are accepted best first while every 60 s window holds at most ``max_per_min`` of them.
+upper third of the crop, clamped inside the picture. Moves are accepted best first (highest moment score) while every
+60 s window holds at most ``max_per_min`` of them (all kinds) and starts are at least ``min_gap_s`` apart.
 
 Headroom = source pixels per output pixel. Effective upscale = scale / headroom. ``over_headroom = "cap"`` limits the
 scale to ``headroom x max_upscale``; ``"warn"`` keeps it (qa then fails above ``max_upscale``). Every move gets an R2
@@ -30,8 +37,14 @@ import re
 from dataclasses import dataclass, field
 
 from ..render.camera import Seg, clamp_centre, move_segments, sample
+from .prosody import LIFT_WEIGHT, SAL_FLOOR
 
 MIN_STEP = 0.04  # the smallest scale change that reads as a new framing at a jump cut
+NO_MOMENT = "no salient moment to cut in on"  # a jump cut left as it is: nothing said there is worth a move
+OPEN_S = 2.5  # a cut-in lands on a salient sentence that starts within this many seconds of the piece start
+PUSH_LEAD_S = 1.0  # a push-in starts at least this long before the salient sentence it builds toward
+COVER_SCORE = 0.3  # a cut after a retake / filler / false start with nothing salient: covered, but after every real moment
+STRONG = 0.75  # a moment at least this strong takes the larger punch-in scale
 PUNCH_GAP = 0.02  # two punch-in scales differ by at least this
 EYE_LINE = 0.4  # eyes sit this far down the face box
 THIRD = 1 / 3  # where the eye line lands in the crop
@@ -39,12 +52,6 @@ JITTER_RATIO = 0.5  # largest second difference / largest first difference of a 
 WINDOW_S = 60.0
 VETO_TOL = 0.0015  # a veto's take time (3 decimals in edits.json) matches the move starting within this
 CUT_FLAGS = {"retake", "filler", "false_start", "fragment"}
-# A short, neutral list of words speakers lean on; numbers and superlatives count too.
-EMPHASIS = {
-    "never", "always", "every", "only", "most", "least", "best", "worst", "key", "important", "really", "huge",
-    "exactly", "must", "nothing", "everything", "all", "no", "first", "last", "why", "how", "actually", "secret",
-    "zero", "one", "two", "three", "ten", "hundred", "thousand", "million", "billion",
-}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -53,13 +60,33 @@ class Style:
     push_dur: tuple[float, float]  # push-in length range, seconds (shorter pieces get no push)
     punch: tuple[float, float]  # the two punch-in scales (smaller, larger)
     kb: float  # Ken Burns end scale
-    max_per_min: float  # push-ins + Ken Burns per 60 s window
+    max_per_min: float  # moves (all kinds) per 60 s window
+    min_gap_s: float  # least seconds between the starts of two moves
+    min_salience: float  # least salience (plus delivery lift) a moment needs to get a move
     max_upscale: float  # effective upscale allowed past the headroom
 
 
 STYLES: dict[str, Style] = {
-    "subtle": Style(push=(1.03, 1.05), push_dur=(6.0, 12.0), punch=(1.08, 1.10), kb=1.04, max_per_min=3, max_upscale=1.10),
-    "energetic": Style(push=(1.05, 1.08), push_dur=(4.0, 8.0), punch=(1.11, 1.15), kb=1.06, max_per_min=8, max_upscale=1.15),
+    "subtle": Style(
+        push=(1.03, 1.05),
+        push_dur=(6.0, 12.0),
+        punch=(1.08, 1.10),
+        kb=1.04,
+        max_per_min=3,
+        min_gap_s=12.0,
+        min_salience=0.5,
+        max_upscale=1.10,
+    ),
+    "energetic": Style(
+        push=(1.05, 1.08),
+        push_dur=(4.0, 8.0),
+        punch=(1.11, 1.15),
+        kb=1.06,
+        max_per_min=6,
+        min_gap_s=6.0,
+        min_salience=0.4,
+        max_upscale=1.15,
+    ),
 }
 
 
@@ -82,6 +109,8 @@ class Plan:
             "over_headroom": c.get("over_headroom", "cap"),
             "max_upscale": float(c.get("_max_upscale", 1.0)),
             "max_per_min": float(c.get("_max_per_min", 0.0)),
+            "min_gap_s": float(c.get("_min_gap_s", 0.0)),
+            "min_salience": float(c.get("_min_salience", 0.0)),
             "headroom": round(float(c.get("headroom", 1.0)), 6),
             "fps": self.fps,
             "frames": self.frames,
@@ -130,14 +159,6 @@ def _centre(box: list[float] | None, s: float) -> tuple[float, float]:
     return clamp_centre((cx, eye + (0.5 - THIRD) / s), s)
 
 
-def _word_text(w: dict) -> str:
-    return re.sub(r"[^\w]", "", str(w.get("w", "")).lower())
-
-
-def _emphatic(text: str) -> bool:
-    return bool(text) and (text in EMPHASIS or text.isdigit() or (len(text) > 4 and text.endswith("est")))
-
-
 def _round(x: float) -> float:
     return round(float(x), 6)
 
@@ -156,9 +177,13 @@ def plan(
     flags: dict | None = None,
     sentences: list[dict] | None = None,
     cut_sids: list[int] | None = None,
+    salience: list[dict] | None = None,
+    prosody: dict | None = None,
 ) -> Plan:
     """Plan the moves of one edit. ``cfg``: ``style``, ``max_per_min`` (0 = style), ``max_upscale`` (0 = style),
-    ``over_headroom``, ``headroom`` and optionally ``text_cap`` (largest legible Ken Burns scale)."""
+    ``over_headroom``, ``headroom``, ``min_gap_s`` / ``min_salience`` (None = style) and optionally ``text_cap``
+    (largest legible Ken Burns scale). ``salience`` is work/salience.json's sentences, ``prosody`` the delivery cues
+    per sentence id (``rushes.picture.prosody``)."""
     from ..review_pack import assign_ids, ms, rev_of  # noqa: PLC0415 (ids follow R2's decision-id scheme)
 
     style = str(cfg.get("style", "subtle"))
@@ -169,7 +194,10 @@ def plan(
     S = STYLES[style]
     per_min = float(cfg.get("max_per_min") or 0) or S.max_per_min
     max_up = float(cfg.get("max_upscale") or 0) or S.max_upscale
+    gap_s = S.min_gap_s if cfg.get("min_gap_s") is None else float(cfg["min_gap_s"])
+    thr = S.min_salience if cfg.get("min_salience") is None else float(cfg["min_salience"])
     out.cfg["_max_per_min"], out.cfg["_max_upscale"] = per_min, max_up
+    out.cfg["_min_gap_s"], out.cfg["_min_salience"] = gap_s, thr
     # floored to the 6 decimals moves.json stores: the gate sees the same cap, and it never exceeds the true headroom
     head = math.floor(float(cfg.get("headroom") or 1.0) * 1e6) / 1e6
     out.cfg["headroom"] = head
@@ -178,6 +206,11 @@ def plan(
     if faces is None:
         out.warnings.append("no face track (no face engine): no subject is known, so no moves were placed")
         return out
+    if salience is None:
+        out.warnings.append("no salience (work/salience.json): moves follow what is said, so none were placed")
+        return out
+    sal = {int(x["id"]): x for x in salience}
+    pro = {int(k): v for k, v in (prosody or {}).items()}
 
     def capped(s: float) -> float:
         return min(s, cap)
@@ -207,8 +240,6 @@ def plan(
         box, frontal = _face(faces, a, b)
         kind = "face" if box else "screen"
         pw = [w for w in W if a - 1e-6 <= float(w["t0"]) < b]
-        first = [_word_text(w) for w in pw[:3]]
-        emph = next((t for t in first if _emphatic(t)), None)
         after = None
         if k > 0:
             gap0, gap1 = float(pieces[k - 1]["src1"]), a
@@ -219,100 +250,126 @@ def plan(
                     break
         o0, o1 = float(p["out0"]), float(p["out1"])
         chapter = k > 0 and any(o0 - 1e-6 <= t < o1 for t in chap_t)
-        info.append({"k": k, "box": box, "frontal": frontal, "kind": kind, "emph": emph, "after": after,
-                     "chapter": chapter, "words": pw})  # fmt: skip
+        info.append({"k": k, "box": box, "frontal": frontal, "kind": kind, "after": after, "chapter": chapter, "words": pw,
+                     "a": a, "b": b, "o0": o0, "o1": o1})  # fmt: skip
 
-    # PF1: framing per piece (1.0 wide, or a punch scale), and the jump cuts
+    # what is said (salience) and how (prosody): every scored sentence is a moment; the salient ones drive the moves
+    moments = _moments(S_of, sal, pro)
+    salient = [m for m in moments if m["score"] >= thr]
+
+    def opening(i: dict) -> dict | None:  # a salient sentence the cut lands on: it starts within OPEN_S of the piece start
+        c = [m for m in salient if m["t0"] <= i["a"] + OPEN_S and m["t1"] > i["a"] + 0.3 and m["t0"] < i["b"]]
+        return max(c, key=lambda m: m["score"], default=None)
+
+    def inside(i: dict) -> dict | None:  # a salient sentence that starts inside the piece, early enough to build toward
+        c = [m for m in salient if i["a"] - 1e-6 <= m["t0"] < i["b"] - 1.0]
+        return max(c, key=lambda m: m["score"], default=None)
+
+    def over(i: dict) -> dict | None:
+        c = [m for m in salient if m["t0"] < i["b"] and m["t1"] > i["a"]]
+        return max(c, key=lambda m: m["score"], default=None)
+
+    # candidates, one per piece and kind
+    cands: list[dict] = []
+    for k, i in enumerate(info):
+        p = pieces[k]
+        dur = i["o1"] - i["o0"]
+        if i["kind"] == "face":
+            if k > 0 and not i["chapter"] and punch_ok and info[k - 1]["kind"] == "face":
+                mo = opening(i)
+                if mo:
+                    cands.append({"kind": "punch-in", "k": k, "score": mo["score"], "mo": mo, "t": i["o0"]})
+                elif i["after"]:  # a visible jump (a retake, filler or false start was cut here) with nothing salient
+                    cands.append({"kind": "punch-in", "k": k, "score": COVER_SCORE, "mo": None, "t": i["o0"]})
+            mo = inside(i)
+            if mo and dur >= S.push_dur[0]:
+                t_m = i["o0"] + (mo["t0"] - i["a"])
+                length = max(S.push_dur[0], min(dur, i["o1"] - (t_m - PUSH_LEAD_S)))
+                if length > S.push_dur[1] + 1e-9:
+                    out.considered.append(
+                        _skip(
+                            p, "push-in", f"the point ({_quote(mo['text'])}) comes more than {S.push_dur[1]:g} s before the cut"
+                        )
+                    )
+                else:
+                    cands.append({"kind": "push-in", "k": k, "score": mo["score"], "mo": mo, "t": i["o1"] - length,
+                                  "length": length})  # fmt: skip
+        else:
+            mo = over(i)
+            if mo and dur >= S.push_dur[0]:
+                cands.append({"kind": "ken-burns", "k": k, "score": mo["score"], "mo": mo, "t": i["o1"] - min(dur, S.push_dur[1]),
+                              "length": min(dur, S.push_dur[1])})  # fmt: skip
+
+    # accepted best first under: moves.max_per_min in any 60 s, the minimum gap, one move per piece, no two punch-ins
+    # side by side (a punch-in is covered back to wide by the next cut), a push-in keeps room under the next punch-in
+    taken: list[float] = []
+    chosen: dict[int, dict] = {}
+    used: set[int] = set()  # one move per moment
+    push_room = S.push[0] <= lo_p - MIN_STEP + 1e-9
+    for c in sorted(cands, key=lambda c: (-c["score"], c["t"])):
+        k, kd = c["k"], c["kind"]
+        why = None
+        trial = sorted([*taken, c["t"]])
+        if k in chosen:
+            why = "another move already covers this piece"
+        elif kd == "punch-in" and any(j in chosen and chosen[j]["kind"] == "punch-in" for j in (k - 1, k + 1)):
+            why = "a punch-in right next to it already covers the cut"
+        elif kd == "punch-in" and k - 1 in chosen and chosen[k - 1]["kind"] == "push-in" and not push_room:
+            why = "no room for a push-in before the punch-in"
+        elif kd == "push-in" and k + 1 in chosen and chosen[k + 1]["kind"] == "punch-in" and not push_room:
+            why = "no room for a push-in before the next punch-in"
+        elif c["mo"] is not None and c["mo"]["sid"] in used:
+            why = "that moment already has a move"
+        elif any(abs(c["t"] - u) < gap_s - 1e-9 for u in taken):
+            why = f"closer than {gap_s:g} s to another move"
+        elif not all(sum(a <= b < a + WINDOW_S for b in trial) <= per_min for a in trial):
+            why = f"over moves.max_per_min ({per_min:g} per minute)"
+        if why:
+            if c["mo"] is not None:
+                out.considered.append(_skip(pieces[k], kd, why))
+            continue
+        taken = trial
+        chosen[k] = c
+        if c["mo"] is not None:
+            used.add(c["mo"]["sid"])
+
+    # framing per piece: a punch scale on the chosen punch-in pieces, wide elsewhere
     scale = [1.0] * len(pieces)
     last_tight = None
-    for k, i in enumerate(info):
-        if k == 0:
+    for k in sorted(chosen):
+        c = chosen[k]
+        if c["kind"] != "punch-in":
             continue
-        prev = info[k - 1]
-        exempt = None
-        if i["chapter"]:
-            exempt = "chapter start"
-        elif i["kind"] != "face" or prev["kind"] != "face":
-            exempt = "no face"
-        elif not punch_ok:
-            exempt = "no headroom"
-        if exempt is None and scale[k - 1] == 1.0:
-            score = (0.5 if i["after"] else 0.0) + (0.3 if i["emph"] else 0.0) + 0.2
-            want = hi_p if score >= 0.5 else lo_p
-            why = []
-            if i["emph"]:
-                why.append(f"emphasis '{i['emph']}'")
-            if i["after"]:
-                why.append(f"sentence start after a {i['after']} cut")
-            alt = lo_p if want == hi_p else hi_p
-            chosen = want if last_tight is None or abs(want - last_tight) > 1e-9 else alt
-            if chosen != want:
-                why.append(f"the previous punch-in was {last_tight:.2f}x")
-            scale[k] = chosen
-            last_tight = chosen
-            i["punch"] = {
-                "score": round(score, 3),
-                "why": why or ["covers the jump cut"],
-                "cands": [{"scale": round(lo_p, 4), "score": round(1 - score, 3)}, {"scale": round(hi_p, 4), "score": round(score, 3)}],
-            }  # fmt: skip
-        elif exempt is not None:
-            scale[k] = 1.0
-        out.cuts.append({"f": int(pieces[k]["f0"]), "out": _round(pieces[k]["out0"]), "exempt": None})
-        if exempt is not None:
-            _exempt(out, pieces[k], exempt, lo_p)
+        want = hi_p if (c["score"] >= STRONG or info[k]["after"]) else lo_p
+        alt = lo_p if want == hi_p else hi_p
+        scale[k] = want if last_tight is None or abs(want - last_tight) > 1e-9 else alt
+        last_tight = scale[k]
 
-    # moves: punch-ins hold their scale over the piece
-    moves: list[dict] = []
-    for k, i in enumerate(info):
-        p = pieces[k]
-        if scale[k] > 1.0:
-            c = _centre(i["box"], scale[k])
-            pu = i["punch"]
-            moves.append(
-                _move(
-                    "punch-in",
-                    k,
-                    p,
-                    int(p["f0"]),
-                    int(p["f1"]),
-                    scale[k],
-                    scale[k],
-                    c,
-                    c,
-                    "hold",
-                    f"{scale[k]:.2f}x punch-in at the jump cut: " + "; ".join(pu["why"]),
-                    pu["score"],
-                    head,
-                )  # fmt: skip
-            )
-            i["cands"] = pu["cands"]
-
-    # push-ins (face, wide) and Ken Burns (screen) as candidates, accepted best first under the per-minute cap
     text_cap = cfg.get("text_cap")
-    cands = []
-    for k, i in enumerate(info):
-        p = pieces[k]
-        dur = float(p["out1"]) - float(p["out0"])
-        if scale[k] != 1.0 or dur < S.push_dur[0]:
-            continue
-        length = min(dur, S.push_dur[1])
+    moves: list[dict] = []
+    for k in sorted(chosen):
+        c, i, p = chosen[k], info[k], pieces[k]
+        mo = c["mo"]
+        dur = i["o1"] - i["o0"]
         f1 = int(p["f1"])
-        f0 = max(int(p["f0"]), f1 - round(length * fps))
         span = (dur - S.push_dur[0]) / max(1e-9, S.push_dur[1] - S.push_dur[0])
-        if i["kind"] == "face":
-            nxt = scale[k + 1] if k + 1 < len(pieces) and out_cut(out.cuts, pieces[k + 1]) is None else math.inf
+        if c["kind"] == "punch-in":
+            ctr = _centre(i["box"], scale[k])
+            why = _say("punch-in", mo, W) if mo else _cover_say(i, S_of, p)
+            m = _move("punch-in", k, p, int(p["f0"]), f1, scale[k], scale[k], ctr, ctr, "hold", why, c["score"], head)
+            m["cands"] = [{"scale": round(lo_p, 4), "score": round(1 - c["score"], 3)}, {"scale": round(hi_p, 4), "score": round(c["score"], 3)}]  # fmt: skip
+        elif c["kind"] == "push-in":
+            f0 = max(int(p["f0"]), f1 - round(c["length"] * fps))
+            nxt = scale[k + 1] if k + 1 < len(pieces) and scale[k + 1] > 1.0 else math.inf  # room under a next punch-in
             s1 = min(S.push[0] + (S.push[1] - S.push[0]) * min(1.0, span), nxt - MIN_STEP, capped(S.push[1]))
             if s1 < S.push[0] - 1e-9:
                 out.considered.append(_skip(p, "push-in", f"no room for a push-in (scale cap {min(cap, nxt - MIN_STEP):.3f})"))
                 continue
-            emph = any(_emphatic(_word_text(w)) for w in i["words"])
-            score = 0.5 * min(1.0, dur / S.push_dur[1]) + (0.3 if emph else 0.0) + 0.2 * i["frontal"]
             c0, c1 = _centre(i["box"], 1.0), _centre(i["box"], s1)
-            why = f"{(s1 - 1) * 100:.0f}% push-in over {(f1 - f0) / fps:.1f} s toward the face" + (
-                " during a key line" if emph else ""
-            )
-            cands.append(_move("push-in", k, p, f0, f1, 1.0, s1, c0, c1, "ease-in-out", why, score, head))
+            why = _say("push-in", mo, W, (f1 - f0) / fps, s1)
+            m = _move("push-in", k, p, f0, f1, 1.0, s1, c0, c1, "ease-in-out", why, c["score"], head)
         else:
+            f0 = max(int(p["f0"]), f1 - round(c["length"] * fps))
             # no OCR line heights known: lossless only (a 4K or 1440p screen still moves; an equal-size one does not)
             legible = float(text_cap) if text_cap else max(1.0, head)
             lim = min(S.kb, legible, capped(S.kb))
@@ -320,19 +377,11 @@ def plan(
                 out.considered.append(_skip(p, "ken-burns", f"text would go soft (cap {lim:.3f})"))
                 continue
             s1 = 1.0 + (lim - 1.0) * max(0.5, min(1.0, span))
-            why = f"{(s1 - 1) * 100:.0f}% Ken Burns on the screen over {(f1 - f0) / fps:.1f} s (text-legibility cap {lim:.2f}x)"
-            cands.append(
-                _move("ken-burns", k, p, f0, f1, 1.0, s1, (0.5, 0.5), (0.5, 0.5), "ease-in-out", why, 0.5 * span + 0.3, head)
-            )
-    taken: list[float] = []
-    for m in sorted(cands, key=lambda m: (-m["score"], m["f0"])):
-        t = m["out0"]
-        trial = sorted([*taken, t])
-        if all(sum(a <= b < a + WINDOW_S for b in trial) <= per_min for a in trial):
-            taken = trial
-            moves.append(m)
-        else:
-            out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"over moves.max_per_min ({per_min:g} per minute)", m))
+            why = _say("ken-burns", mo, W, (f1 - f0) / fps, s1, lim)
+            m = _move("ken-burns", k, p, f0, f1, 1.0, s1, (0.5, 0.5), (0.5, 0.5), "ease-in-out", why, c["score"], head)
+        if mo:
+            m["moment"] = {key: mo[key] for key in ("sid", "score", "reason", "cues", "text", "delivery", "source")}
+        moves.append(m)
 
     moves.sort(key=lambda m: m["f0"])
     for m in moves:  # R2 ids: the move kind and its Take-time start
@@ -344,7 +393,7 @@ def plan(
         m["rev"] = rev_of([m["scale0"], m["scale1"], m["ease"], m["f1"] - m["f0"], m["centre"]])
         m["_ord"] = [m["f0"]]
     assign_ids(moves, lambda m: "move")
-    # review vetoes come off last: the plan (alternation, push end scales, per-minute slots, ids) stays as if every
+    # review vetoes come off last: the plan (framing, push end scales, per-minute slots, ids) stays as if every
     # move were placed, so rejecting one move removes exactly that id and changes no other move
     # B-roll spans (work/broll.json) hide the A-roll only in their opaque part, inside the crossfades
     # (``cfg["covered"]``: ``[f0, f1, id, fade_frames]`` output frames). A move that lies wholly in it (and the frame
@@ -352,6 +401,7 @@ def plan(
     # planned. Applied after the plan, so every other move keeps its id.
     opaque = opaque_ranges(cfg.get("covered") or [])
     kept = []
+    vetoed_punch: set[int] = set()
     for m in moves:
         under = next((i for a, b, i in opaque if a < m["f0"] and m["f1"] < b), None)
         if under is not None:
@@ -360,28 +410,47 @@ def plan(
         if not vetoed(m["kind"], m["src0"]):
             kept.append(m)
             continue
-        p = pieces[m["piece"]]
-        out.considered.append(_skip(p, m["kind"], f"vetoed in review ({m['id']})"))
+        out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"vetoed in review ({m['id']})"))
         if m["kind"] == "punch-in":  # the vetoed piece shows wide, and so does the next one: neither cut reframes
-            _exempt(out, p, "vetoed in review", lo_p)
-            if m["piece"] + 1 < len(pieces):
-                _exempt(out, pieces[m["piece"] + 1], "after a vetoed punch-in", lo_p)
+            vetoed_punch.add(m["piece"])
     moves = kept
+
+    # the jump cuts: covered when the framing changes by MIN_STEP across the cut (qa's moves_jump_cuts), else the
+    # reason it is left as it is. Most cuts have nothing salient to land on; that is by design, not a failure.
+    total = max([frames, *(g.f1 for g in segments(moves))]) if moves else frames
+    sc, _, _ = sample(segments(moves), total) if moves and total else ([], [], [])
     starts = {int(m["f0"]) for m in moves if m["kind"] == "punch-in"}
-    for p in pieces:  # a jump cut the B-roll hides (both its frames opaque) is never seen; a kept punch-in covers its own
-        hid = hidden_cut(opaque, int(p["f0"]))
-        if hid is not None and int(p["f0"]) not in starts:
-            _exempt(out, p, f"hidden under a B-roll span ({hid})", lo_p)
+    for k in range(1, len(pieces)):
+        i, prev, f = info[k], info[k - 1], int(pieces[k]["f0"])
+        step = abs(sc[f] - sc[f - 1]) if sc and 0 < f < len(sc) else 0.0
+        why = None
+        if i["chapter"]:
+            why = "chapter start"
+        elif i["kind"] != "face" or prev["kind"] != "face":
+            why = "no face"
+        elif not punch_ok:
+            why = "no headroom"
+        elif k in vetoed_punch:
+            why = "vetoed in review"
+        elif k - 1 in vetoed_punch:
+            why = "after a vetoed punch-in"
+        elif hidden_cut(opaque, f) is not None and f not in starts:  # never seen; a kept punch-in covers its own cut
+            why = f"hidden under a B-roll span ({hidden_cut(opaque, f)})"
+        elif step < MIN_STEP - 1e-9:
+            why = NO_MOMENT
+        out.cuts.append({"f": f, "out": _round(pieces[k]["out0"]), "exempt": why})
+        if why is not None and why != NO_MOMENT:
+            _record_uncovered(out, pieces[k], why, lo_p)
     for m in moves:
         m.pop("_ord", None)
         crit = (
-            ["covers the jump cut", "emphasis word at the start", "sentence start after a retake/filler cut",
+            ["what is said at the cut (salience)", "how it is said (pause, loudness, pitch)", "minimum gap and per-minute cap",
              "differs from the previous punch-in", "within the headroom cap"]
             if m["kind"] == "punch-in"
-            else ["piece length", "emphasis in the piece", "frontal face share", "per-minute cap", "headroom / legibility cap"]
+            else ["what is said (salience)", "how it is said (pause, loudness, pitch)", "per-minute cap and minimum gap",
+                  "headroom / legibility cap"]
         )  # fmt: skip
-        i = info[m["piece"]]
-        cands_ = i.get("cands") or [
+        cands_ = m.pop("cands", None) or [
             {"scale": 1.0, "score": round(1 - m["score"], 3)},
             {"scale": m["scale1"], "score": m["score"]},
         ]
@@ -390,16 +459,119 @@ def plan(
                 "subject": f"{m['kind']} at {m['out0']:.2f} s",
                 "candidates": cands_,
                 "criteria": crit,
-                "scores": [c["score"] for c in cands_],
+                "scores": [x["score"] for x in cands_],
                 "chosen": {"kind": m["kind"], "scale0": m["scale0"], "scale1": m["scale1"]},
                 "reason": m["reason"],
-                "rejected": [c for c in cands_ if abs(c["scale"] - m["scale1"]) > 1e-9],
+                "rejected": [x for x in cands_ if abs(x["scale"] - m["scale1"]) > 1e-9],
                 "confidence": round(min(1.0, 0.5 + m["score"] / 2), 3),
                 "decision_id": m["id"],
             }
         )
     out.moves = moves
     return out
+
+
+# ------------------------------------------------------------------------------------------------ moments + reasons
+
+
+def _moments(S_of: dict[int, dict], sal: dict[int, dict], pro: dict[int, dict]) -> list[dict]:
+    """Every scored sentence as a moment: its salience, plus a delivery lift when it is already a candidate."""
+    out = []
+    for sid, s in S_of.items():
+        r = sal.get(sid)
+        if r is None:
+            continue
+        base = float(r.get("score") or 0.0)
+        pr = pro.get(sid) or {}
+        lift = float(pr.get("lift") or 0.0) if base >= SAL_FLOOR else 0.0
+        out.append(
+            {
+                "sid": sid,
+                "t0": float(s["t0"]),
+                "t1": float(s["t1"]),
+                "text": str(s.get("text") or ""),
+                "score": round(min(1.0, base + LIFT_WEIGHT * lift), 3),
+                "reason": str(r.get("reason") or "none"),
+                "cues": [str(c) for c in r.get("cues") or []],
+                "delivery": [str(c) for c in pr.get("cues") or []] if lift > 0 else [],
+                "source": str(r.get("source") or "rules"),
+            }
+        )
+    return sorted(out, key=lambda m: m["t0"])
+
+
+def _quote(text: str, n: int = 6) -> str:
+    """The first ``n`` words of a sentence for a reason, ``...`` when cut short."""
+    w = text.split()
+    s = " ".join(w[:n]).rstrip(",;:.!?-")
+    return s + ("..." if len(w) > n else "")
+
+
+def _norm(w: str) -> str:
+    return re.sub(r"^[^\w]+|[^\w]+$", "", w.lower())
+
+
+_BIG = {"hundred", "hundreds", "thousand", "thousands", "million", "millions", "billion", "billions", "dozen", "half",
+        "twice", "double", "triple"}  # fmt: skip
+
+
+def _figure(mo: dict, words: list[dict]) -> tuple[str, str]:
+    """What a ``number`` sentence is about as said, with its noun: ``("number", "1.5 degrees")`` for a figure (the first
+    digit cue, with the next word when that is another cue, a unit), ``("quantity", "decades")`` for a quantity word."""
+    cues = [c.split(":", 1)[1].strip().lower() for c in mo["cues"] if c.startswith("number:")]
+    if not cues:
+        return "number", _quote(mo["text"], 3)
+    pick = next((c for c in cues if any(ch.isdigit() for ch in c) or c in _BIG), cues[0])
+    noun = "number" if any(ch.isdigit() for ch in pick) or pick in _BIG else "quantity"
+    ws = [w for w in words if mo["t0"] - 1e-6 <= float(w["t0"]) < mo["t1"] + 1e-6]
+    for j, w in enumerate(ws):
+        said = _norm(str(w.get("w", "")))
+        if said == pick or (pick.isdigit() and said.replace(",", "").startswith(pick) and said[0].isdigit()):
+            if said != pick:
+                pick = said  # '2,000' is one word for the speaker, two cues for the rules
+            nxt = _norm(str(ws[j + 1].get("w", ""))) if j + 1 < len(ws) else ""
+            if nxt and nxt != pick and nxt in cues:
+                return noun, f"{pick} {nxt}"
+            break
+    return noun, pick
+
+
+_LABEL = {
+    "key_point": "a key point",
+    "emphasis": "an emphasis line",
+    "punchline": "the punchline",
+    "turn": "a turn in the argument",
+    "number": "a number",
+    "none": "a point",
+}
+
+
+def _say(kind: str, mo: dict, words: list[dict], secs: float = 0.0, s1: float = 1.0, lim: float = 0.0) -> str:
+    """The human reason of a move: what it is on, in the speaker's words, and the delivery that backs it."""
+    q = _quote(mo["text"])
+    label = _LABEL.get(mo["reason"], "a point")
+    if mo["reason"] == "number":
+        noun, n = _figure(mo, words)
+        text = f"push-in before the {noun} '{n}'" if kind == "push-in" else f"{kind} on the {noun} '{n}'"
+    elif kind == "push-in":
+        text = f"push-in toward {label}: '{q}'"
+    elif kind == "ken-burns":
+        text = f"ken-burns on the screen during {label}: '{q}'"
+    else:
+        text = f"punch-in on {label}: '{q}'"
+    if mo["delivery"]:
+        text += f" ({', '.join(mo['delivery'])})"
+    if kind == "push-in":
+        text += f"; {(s1 - 1) * 100:.0f}% over {secs:.1f} s toward the face"
+    elif kind == "ken-burns":
+        text += f"; {(s1 - 1) * 100:.0f}% over {secs:.1f} s (text-legibility cap {lim:.2f}x)"
+    return text
+
+
+def _cover_say(i: dict, S_of: dict[int, dict], p: dict) -> str:
+    first = next((S_of[s] for s in p.get("sids") or [] if s in S_of), None)
+    q = f": '{_quote(str(first.get('text') or ''))}'" if first else ""
+    return f"punch-in covering the jump cut where a {i['after']} was cut{q}"
 
 
 def opaque_ranges(covered: list) -> list[tuple[int, int, str]]:
@@ -419,33 +591,22 @@ def hidden_cut(opaque: list[tuple[int, int, str]], f: int) -> str | None:
     return next((i for a, b, i in opaque if a <= f - 1 and f < b), None)
 
 
-def _exempt(out: Plan, piece: dict, why: str, lo_p: float) -> None:
-    """Mark the jump cut into ``piece`` uncovered (once, the first reason kept) and record it as a decision: a cut
-    left uncovered is a decision too (no move, no id)."""
-    for c in out.cuts:
-        if c["f"] == int(piece["f0"]) and c["exempt"] is None:
-            c["exempt"] = why
-            out.considered.append(
-                {
-                    "subject": f"jump cut at {float(piece['out0']):.2f} s",
-                    "candidates": [{"scale": 1.0, "score": 1.0}, {"scale": round(lo_p, 4), "score": 0.0}],
-                    "criteria": ["chapter start", "a face on both sides", "headroom for a punch-in", "review vetoes"],
-                    "scores": [1.0, 0.0],
-                    "chosen": None,
-                    "reason": f"jump cut left uncovered: {why}",
-                    "rejected": [{"kind": "punch-in"}],
-                    "confidence": 1.0,
-                    "decision_id": None,
-                }
-            )
-
-
-def out_cut(cuts: list[dict], piece: dict) -> str | None:
-    """The exemption of the jump cut into ``piece`` (None: a covered cut, or no cut recorded)."""
-    for c in cuts:
-        if c["f"] == int(piece["f0"]):
-            return c["exempt"]
-    return None
+def _record_uncovered(out: Plan, piece: dict, why: str, lo_p: float) -> None:
+    """Record a jump cut left uncovered for a structural reason as a decision (no move, no id). A cut with nothing
+    salient to land on (``NO_MOMENT``) is the default for most cuts and only appears in ``cuts``."""
+    out.considered.append(
+        {
+            "subject": f"jump cut at {float(piece['out0']):.2f} s",
+            "candidates": [{"scale": 1.0, "score": 1.0}, {"scale": round(lo_p, 4), "score": 0.0}],
+            "criteria": ["chapter start", "a face on both sides", "headroom for a punch-in", "review vetoes"],
+            "scores": [1.0, 0.0],
+            "chosen": None,
+            "reason": f"jump cut left uncovered: {why}",
+            "rejected": [{"kind": "punch-in"}],
+            "confidence": 1.0,
+            "decision_id": None,
+        }
+    )
 
 
 def _move(kind, k, p, f0, f1, s0, s1, c0, c1, ease_, reason, score, head) -> dict:  # noqa: ANN001, PLR0913

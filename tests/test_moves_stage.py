@@ -10,13 +10,14 @@ from rushes.events import Events, check_sequence
 from rushes.pipeline import Ctx, cache_key, load_stages, run_stage
 from rushes.profiles import load
 
-from .test_moves import face_track, make_pieces, words_for
+from .test_moves import face_track, make_pieces, salience_for, sentences_for, words_for
 
 
 def _run_folder(tmp_path, overrides=(), profile="talking-head", src=(1920, 1080)):
     take = tmp_path / "take"
     take.mkdir(exist_ok=True)
-    prof = load(profile, hardware="cpu", overrides=["render.width=1920", "render.height=1080", *overrides])
+    over = ["render.width=1920", "render.height=1080", "moves.min_gap_s=1"]  # 3 s pieces: no style gap in the fixture
+    prof = load(profile, hardware="cpu", overrides=[*over, *overrides])
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     pieces = make_pieces([12.0, 3.0, 3.0, 4.0, 3.0])
     ing = {"main": str(take / "main.mp4"), "duration": 40.0, "fps": 30.0, "offsets": {}, "width": src[0], "height": src[1]}
@@ -34,6 +35,10 @@ def _run_folder(tmp_path, overrides=(), profile="talking-head", src=(1920, 1080)
     an = {"fps": 2.0, "width": 480, "rushes": {"main": rush}}
     write_artifact(ctx.w("analysis.json"), "analysis", an)
     write_artifact(ctx.w("words.json"), "words", words_for(pieces, first={1: "never"}))
+    sents = sentences_for(pieces)
+    write_artifact(ctx.w("sentences.json"), "sentences", sents)
+    sal = salience_for(pieces, [0.9] * len(pieces))
+    write_artifact(ctx.w("salience.json"), "salience", {"source": "rules", "why": "test", "dropped": [], "sentences": sal})
     write_artifact(
         ctx.w("picture.json"), "picture", {"layout": "single", "fit": "crop", "pre": [], "width": 1920, "height": 1080}
     )
@@ -171,3 +176,29 @@ def test_rotated_phone_footage_uses_the_decoded_size(tmp_path, rotation):
     write_artifact(ctx.w("ingest.json"), "ingest", ing)
     _events(ctx)
     assert read_artifact(ctx.w("moves.json"), "moves")["headroom"] == 1.0  # 1080x1920 decoded into 1080x1920
+
+
+def test_without_salience_no_move_is_placed_and_it_says_why(tmp_path):
+    ctx = _run_folder(tmp_path)
+    ctx.w("salience.json").unlink()
+    _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    assert doc["moves"] == [] and any("salience" in w for w in doc["warnings"])
+
+
+def test_the_reasons_name_the_moment_and_the_density_keys_are_recorded(tmp_path):
+    ctx = _run_folder(tmp_path, ["moves.min_salience=0.6", "moves.min_gap_s=2"])
+    _events(ctx)
+    doc = read_artifact(ctx.w("moves.json"), "moves")
+    assert doc["min_salience"] == 0.6 and doc["min_gap_s"] == 2.0 and doc["max_per_min"] == 3.0
+    assert doc["moves"] and all("'so we can see'" in m["reason"] and m["moment"]["score"] >= 0.6 for m in doc["moves"])
+
+
+def test_the_stage_reads_delivery_from_the_voice_track(tmp_path):
+    import numpy as np
+    import soundfile as sf
+
+    ctx = _run_folder(tmp_path)
+    sf.write(str(ctx.w("voice.wav")), (0.1 * np.random.default_rng(1).standard_normal(16000 * 40)).astype("float32"), 16000)
+    _events(ctx)
+    assert read_artifact(ctx.w("moves.json"), "moves")["moves"]

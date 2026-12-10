@@ -642,16 +642,29 @@ SPEC: dict[str, dict[str, tuple]] = {
     "moves": {
         "style": (
             S,
-            "moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle "
-            "punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale "
-            "ranges, durations, max_per_min and max_upscale.",
+            "moves: camera moves on the base picture (never on overlays or captions), placed only on what the speaker "
+            "stresses (key points, numbers, turns, punchlines): subtle (slow push-ins, gentle punch-ins), energetic "
+            "(bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min, min_gap_s, "
+            "min_salience and max_upscale.",
             {"enum": ["subtle", "energetic", "off"]},
         ),
         "max_per_min": (
             F,
-            "moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow "
-            "the cut). 0 = the style's preset (subtle 3, energetic 8).",
+            "moves: at most this many moves (punch-ins, push-ins, Ken Burns) in any 60 s. 0 = the style's preset "
+            "(subtle 3, energetic 6).",
             {"minimum": 0, "maximum": 30},
+        ),
+        "min_gap_s": (
+            F,
+            "moves: least seconds between the starts of two moves. 0 = the style's preset (subtle 12, energetic 6).",
+            {"minimum": 0, "maximum": 120},
+        ),
+        "min_salience": (
+            F,
+            "moves: the least salience (work/salience.json score, plus up to 0.15 for a pause, loudness or pitch peak) a "
+            "sentence needs to get a move. Higher = fewer, stronger moments. 0 = the style's preset (subtle 0.5, "
+            "energetic 0.4).",
+            {"minimum": 0, "maximum": 1},
         ),
         "max_upscale": (
             F,

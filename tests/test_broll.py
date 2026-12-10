@@ -196,7 +196,11 @@ def _mv_plan(covered=None):  # noqa: ANN001, ANN202
     words = [{"w": f"w{k}", "t0": k * 0.5, "t1": k * 0.5 + 0.4, "i": k} for k in range(80)]
     faces = [{"t": t / 2, "box": [0.4, 0.2, 0.2, 0.3], "frontal": True} for t in range(80)]
     cfg = {"style": "subtle", "max_per_min": 0.0, "max_upscale": 0.0, "over_headroom": "cap", "headroom": 2.0, "vetoes": []}
-    p = M.plan(pieces, words, faces, 30.0, cfg | ({"covered": covered} if covered is not None else {}))
+    cfg |= {"min_gap_s": 0}
+    sents = [{"id": k, "t0": k * 13.0 + 0.1, "t1": k * 13.0 + 11.9, "text": "so we can see"} for k in range(3)]
+    sal = [{"id": k, "score": 0.9, "reason": "key_point", "cues": [], "source": "rules"} for k in range(3)]
+    p = M.plan(pieces, words, faces, 30.0, cfg | ({"covered": covered} if covered is not None else {}),
+               sentences=sents, salience=sal)  # fmt: skip
     return p, M.gates(p.doc())[0]
 
 

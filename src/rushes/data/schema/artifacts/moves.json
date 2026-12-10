@@ -168,6 +168,11 @@
           },
           "rev": {
             "type": "string"
+          },
+          "moment": {
+            "type": "object",
+            "description": "What the move is on: the salient sentence (id, score 0-1 with its delivery lift, salience reason, cues, text, delivery cues such as 'after a 0.8 s pause' and the salience source). Absent for a cover of a visible jump cut after a retake, filler or false start.",
+            "additionalProperties": true
           }
         },
         "additionalProperties": true
@@ -205,6 +210,17 @@
       "items": {
         "type": "string"
       }
+    },
+    "min_gap_s": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Least seconds between the starts of two moves (the style's preset unless the profile sets it)."
+    },
+    "min_salience": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Least salience (plus delivery lift) a sentence needed to get a move."
     }
   },
   "additionalProperties": false
