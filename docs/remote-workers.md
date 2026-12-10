@@ -218,8 +218,9 @@ stays local. Update Rushes on both machines together.
 
 ## Measure it
 
-`python -m rushes.matte_bench` runs one matte piece and prints seconds and frames per second per stage, plus the
-bytes moved:
+`python -m rushes.matte_bench` runs one matte piece and prints seconds and frames per second per stage, the CPU
+milliseconds per frame of the stages that run in Python threads (the same however busy the machine is), and the
+bytes moved. `starved` is how long the model waited for its next input; near 0 means inference is the slowest step:
 
 ```bash
 # on the client, through the worker (the worker's --busy-cmd still decides whether it takes the job)
