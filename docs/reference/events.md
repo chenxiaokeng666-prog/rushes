@@ -65,6 +65,8 @@ Every event has `schema`, `type`, `seq`, `t` (Unix seconds), `run` and `stage` (
 | `gate` | `gate` (the name in `out/qa.json`, or `render.frame_count` / `render.av_duration`), `ok`, `warn_only` |
 | `frame` | a live frame: `path` (`work/live/<stage>.jpg`, run-relative), `kind` (`frame`, `matte`: the source with the mask laid over it, `overlay`), and when known `t_out` (output seconds) and `piece` |
 | `device` | where the stage's engine runs: `backend` (`cpu`, `gpu:<backend>` such as `gpu:vulkan`, or `remote:<machine>`, the worker's own label, never a host name) and `engine` (`<family>/<name>`); once per engine and backend in a stage, so a fallback shows as a second `device` |
+| `considering` | agent mind: `message` (what is being decided), `candidates`, `criteria`, `scores` (one per candidate) |
+| `decided` | agent mind: `message`, `reason`, `chosen` (null: nothing placed), `rejected`, `confidence` (0-1), `decision_id` (the R2 id, e.g. `move:0123456789`) |
 | `done` | `secs`, `cache`: `hit` (cached result reused), `miss` (the stage ran), `skip` (`stages.skip`); `note` |
 | `error` | `kind` (an [error kind](cli.md#error-kinds-and-exit-codes)), `message`, `fix`, `secs` |
 | `run_end` | `ok`, `failed` (the stage, or `null`), `secs`; when the run could not start: `kind` (`locked`), `message`, `fix` |
