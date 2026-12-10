@@ -94,8 +94,8 @@ class Reading:
 
 
 MERGE_GAP = 1.2  # never merge two cues across a pause longer than this (s)
-CLEAN_REPEAT_MAX_GAP = 0.6  # only collapse a stutter with no meaningful pause between its words
-CLEAN_REPEAT_NON_EN_MAX_GAP = 0.3
+CLEAN_REPEAT_MAX_GAP = 0.3
+CLEAN_REPEAT_WORDS = frozenset("a an the and but or so i we you he she it they to of in on at for with my our your".split())
 _SENTENCE_END = re.compile(r"""[.?!]["'\N{RIGHT SINGLE QUOTATION MARK}\N{RIGHT DOUBLE QUOTATION MARK}»›)\]}>」』】〕〉》]*$""")
 # Output word times are stored to the microsecond, so a piece shifted by a frame moves its words' differences by up to
 # 2 us. Every grouping decision in seconds compares with this tolerance, always in the same direction, so a time that
@@ -115,6 +115,14 @@ def _ends_sentence(text: str) -> bool:
 def _has_punctuation(text: str) -> bool:
     """Whether a token contains anything other than letters or digits."""
     return any(not char.isalnum() for char in text)
+
+
+def resolved_transcript_language(configured: str, transcribe_record: dict) -> str:
+    """Configured language, or the recogniser's detected language when configured as ``auto``."""
+    lang = (configured or "").split("-")[0].lower()
+    if lang != "auto":
+        return lang
+    return str(transcribe_record.get("language") or "").split("-")[0].lower()
 
 
 def reading_rules(C: dict, fps: float | None = None) -> Reading:
@@ -411,42 +419,23 @@ def clean_caption_chunks(
     chunks: list[list[list]],
     src_idx: list[int],
     words: list[dict],
-    trims: list[dict],
     *,
-    filler_mode: str = "keep",
     lang: str = "en",
     overrides: list[dict] | None = None,
     cuts: Sequence[float] = (),
 ) -> tuple[list[list[list]], list[tuple[int | None, int | None]]]:
-    """Clean-verbatim display words while retaining each cue's original source span.
+    """Conservatively collapse English function-word stutters, retaining each cue's original source span.
 
-    Kept repeat and false-start decisions are hidden; kept fillers are hidden when the profile itself keeps fillers.
-    Immediate duplicate display words are also collapsed within a sentence when they are close and no edit cut lies
-    between them. English and auto-detected speech preserve known grammatical doubles. Other languages require an
-    especially short gap and punctuation-free tokens. An unpunctuated hidden filler is transparent to this rule;
-    every other hidden word breaks contiguity, and sentence-final punctuation still ends the sentence. A cue made only
-    of hidden words retains its final word, so every cue remains renderable. An explicit caption text override protects
-    its cue here; ``apply_overrides`` replaces it afterward exactly as written.
+    The two tokens must be adjacent in the source and in one cue and sentence, punctuation-free, at most 0.3 seconds
+    apart and separated by no edit cut. Only :data:`CLEAN_REPEAT_WORDS` may collapse. Other words and languages stay
+    verbatim, as does a cue protected by an explicit caption text override.
     """
     spans = chunk_spans(chunks, src_idx)
-    word_i = [int(w.get("i", k)) for k, w in enumerate(words)]
-    hidden: dict[int, set[str]] = {}
-    for item in trims:
-        reason = item.get("reason")
-        clean = reason in ("repeat", "false_start") or (reason == "filler" and filler_mode == "keep")
-        if item.get("action") == "keep" and clean:
-            a, b = int(item["w0"]), int(item.get("w1", item["w0"]))
-            for k in range(max(0, a), min(len(word_i), b + 1)):
-                hidden.setdefault(word_i[k], set()).add(reason)
-
     from ..review_pack import ms  # noqa: PLC0415
 
     by_i = {int(w.get("i", k)): w for k, w in enumerate(words)}
     override_starts = {ms(float(o["t"])) for o in overrides or [] if o.get("text") is not None}
-    lng = (lang or "").split("-")[0].lower()
-    english_rules = lng in {"en", "auto"}
-    doubles = trims_mod._DOUBLES["en"] if english_rules else set()
-    max_gap = CLEAN_REPEAT_MAX_GAP if english_rules else CLEAN_REPEAT_NON_EN_MAX_GAP
+    english = (lang or "").split("-")[0].lower() == "en"
     out: list[list[list]] = []
     at = 0
     for chunk, span in zip(chunks, spans):
@@ -455,33 +444,33 @@ def clean_caption_chunks(
         protected = span[0] in by_i and ms(float(by_i[span[0]]["t0"])) in override_starts
         cleaned: list[list] = []
         previous: list | None = None
+        previous_i: int | None = None
         for token, source_i in zip(chunk, indices):
             n = trims_mod.norm(token[2])
-            if not protected and source_i in hidden:
-                if _has_punctuation(token[2]) or hidden[source_i] != {"filler"}:
-                    previous = None
-                continue
             repeated = (
-                not protected
+                english
+                and not protected
                 and previous is not None
-                and n
+                and previous_i is not None
+                and source_i == previous_i + 1
+                and n in CLEAN_REPEAT_WORDS
                 and n == trims_mod.norm(previous[2])
-                and n not in doubles
-                and not _ends_sentence(previous[2])
-                and token[0] - previous[1] <= max_gap + EPS_T
-                and (english_rules or not (_has_punctuation(previous[2]) or _has_punctuation(token[2])))
+                and not (_has_punctuation(previous[2]) or _has_punctuation(token[2]))
+                and token[0] - previous[1] <= CLEAN_REPEAT_MAX_GAP + EPS_T
                 and not any((previous[0] + previous[1]) / 2 < cut <= (token[0] + token[1]) / 2 for cut in cuts)
             )
             if repeated:
-                previous = None if _ends_sentence(token[2]) else token
+                cleaned[-1] = token
+                previous = token
+                previous_i = source_i
                 continue
             cleaned.append(token)
-            if _ends_sentence(token[2]) or not n:
+            if _ends_sentence(token[2]) or not n or _has_punctuation(token[2]):
                 previous = None
+                previous_i = None
             else:
                 previous = token
-        if not cleaned:  # a cue is never empty
-            cleaned = [chunk[-1]]
+                previous_i = source_i
         out.append(cleaned)
     return out, spans
 
@@ -786,7 +775,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
     paths = [
         ctx.w("edl.json"),
         ctx.w("words.json"),
-        ctx.w("trims.json"),
+        ctx.w("transcribe.json"),
         ctx.w("ingest.json"),
         ctx.w("analysis.json"),
         *overlays_mod.files(ctx),
@@ -880,7 +869,7 @@ def _probe(ctx: Ctx, cues: list[dict], pieces: list):  # noqa: ANN202
 
 @stage(
     "captions",
-    reads=["captions", "cut.fillers", "transcribe.language", "brand_values", "render.width", "render.height", "platforms"],
+    reads=["captions", "transcribe.language", "brand_values", "render.width", "render.height", "platforms"],
     inputs=_inputs,
     outputs=["work/words_out.json", "work/captions.ass"],
 )
@@ -906,15 +895,12 @@ def captions(ctx: Ctx) -> None:
     spans = chunk_spans(chunks, src_idx)
     legacy_spans = chunk_spans(chunks, legacy_src_idx)
     if C.get("clean_repeats", True):
-        trim_doc = read_artifact(ctx.w("trims.json"), "trims") if ctx.w("trims.json").exists() else {}
-        trim_items = trim_doc.get("items") or []
+        transcribe_record = read_artifact(ctx.w("transcribe.json"), "transcribe") if ctx.w("transcribe.json").exists() else {}
         chunks, spans = clean_caption_chunks(
             chunks,
             src_idx,
             words,
-            trim_items,
-            filler_mode=str(ctx.p("cut.fillers", "keep")),
-            lang=str(ctx.p("transcribe.language", "en")),
+            lang=resolved_transcript_language(str(ctx.p("transcribe.language", "en")), transcribe_record),
             overrides=ov,
             cuts=[p.out1 for p in pieces[:-1]],
         )

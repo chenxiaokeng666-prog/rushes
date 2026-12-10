@@ -153,7 +153,7 @@ def read_sidecar(p: Path) -> list[dict]:
     return words
 
 
-def whisper_cpp(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
+def whisper_cpp(ctx: Ctx, wav16: Path, prompt: str | None = None, *, language_out: dict[str, str] | None = None) -> list[dict]:
     model = os.environ.get("RUSHES_WHISPER_MODEL") or ctx.p("transcribe.whisper_cpp_model")
     binp = os.environ.get("RUSHES_WHISPER_BIN") or which("whisper-cli")
     if not binp or not model or not Path(model).expanduser().exists():
@@ -167,6 +167,9 @@ def whisper_cpp(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
         capture_output=True,
     )
     d = json.loads(ctx.w("whisper.json").read_text())
+    detected = str((d.get("result") or {}).get("language") or d.get("language") or "").split("-")[0].lower()
+    if language_out is not None and detected:
+        language_out["language"] = detected
     words: list[dict] = []
     for sg in d["transcription"]:
         for t in sg.get("tokens", []):
@@ -229,7 +232,7 @@ def _quiet_hub() -> Iterator[None]:
                 logging.Logger.handle = _ORIG_HANDLE  # type: ignore[method-assign]
 
 
-def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dict]:
+def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None, *, language_out: dict[str, str] | None = None) -> list[dict]:
     try:
         from faster_whisper import WhisperModel  # noqa: PLC0415
     except ImportError as e:
@@ -256,7 +259,7 @@ def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dic
     import soundfile as sf  # noqa: PLC0415
 
     audio, _sr = sf.read(str(wav16), dtype="float32", always_2d=True)
-    segs, _ = model.transcribe(
+    segs, info = model.transcribe(
         audio.mean(axis=1),
         language=None if lang == "auto" else lang,
         word_timestamps=True,
@@ -264,6 +267,9 @@ def faster_whisper(ctx: Ctx, wav16: Path, prompt: str | None = None) -> list[dic
         condition_on_previous_text=False,
         initial_prompt=prompt,
     )
+    detected = str(getattr(info, "language", "") or "").split("-")[0].lower()
+    if language_out is not None and detected:
+        language_out["language"] = detected
     words = []
     for s in segs:
         for w in s.words or []:
@@ -324,14 +330,16 @@ def transcribe(ctx: Ctx) -> None:
         run(["ffmpeg", "-v", "error", "-y", "-i", ctx.w("voice.wav"), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav16])
     exact = eng == "sidecar" and side is not None and sidecar_timing(side) == "sidecar"
     amode, prompt = asr_plan(ctx, eng, exact)  # before the recogniser: the prompt depends on it
+    configured_language = str(ctx.p("transcribe.language", "en"))
+    language_record: dict[str, str] = {}
     if eng == "sidecar":
         if not side:
             raise StageFailed("engine sidecar: put transcript.json / transcript.srt / transcript.vtt in the take folder")
         words = read_sidecar(side)
     elif eng == "whisper.cpp":
-        words = whisper_cpp(ctx, wav16, prompt)
+        words = whisper_cpp(ctx, wav16, prompt, language_out=language_record)
     elif eng == "faster-whisper":
-        words = faster_whisper(ctx, wav16, prompt)
+        words = faster_whisper(ctx, wav16, prompt, language_out=language_record)
     else:
         words = []
         log("transcribe: no ASR available; word-based stages fall back to silence detection (install rushes[asr] or whisper.cpp)")
@@ -369,6 +377,11 @@ def transcribe(ctx: Ctx) -> None:
             "timing": timing,
             "verbatim": bool(prompt),
             "unheard": unheard,
+            **(
+                {"language": language_record.get("language", "")}
+                if configured_language.split("-")[0].lower() == "auto"
+                else {"language": configured_language.split("-")[0].lower()}
+            ),
         },
     )
     log(f"transcribe: {len(words)} words, {len(sents)} sentences")

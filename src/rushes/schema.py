@@ -713,9 +713,11 @@ SPEC: dict[str, dict[str, tuple]] = {
         "burn": (B, "Burn captions into the master.", {}),
         "clean_repeats": (
             B,
-            "Clean-verbatim display: omit kept repeats, kept false starts and profile-kept fillers, and collapse "
-            "unlisted immediate duplicate words only within one cue and sentence, without an edit cut or pause over "
-            "0.6 s, except grammatical doubles. Caption text overrides stay verbatim.",
+            "Conservative stutter cleanup: only for resolved English (configured English, or the detected language "
+            "when transcribe.language is auto), collapse an immediate case-insensitive repeat of a, an, the, and, "
+            "but, or, so, I, we, you, he, she, it, they, to, of, in, on, at, for, with, my, our or your. Both tokens "
+            "must be punctuation-free, in the same cue and sentence, no more than 0.3 s apart, with no edit cut "
+            "between them. Every other word is kept. Caption text overrides stay verbatim.",
             {},
         ),
         "style": (
