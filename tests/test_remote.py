@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import threading
 import time
 from dataclasses import dataclass
@@ -875,6 +876,75 @@ def test_logged_worker_url_never_carries_userinfo(ctx_factory, monkeypatch, cpu_
     select("fake", ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "auto"}))
     assert logs and not [x for x in logs if "s3cret" in x or "someone" in x]
     assert rm.redact_url("see https://a:b@host:1/x and http://h/y") == "see https://host:1/x and http://h/y"
+
+
+def test_redact_url_redacts_tokens_without_redacting_hyphenated_paths():
+    key = "sk-" + "A1_" * 7
+    bearer = "remote-token-0123456789"
+    harmless = "/srv/dev-disk-by-uuid-1234/x/task-runner/desk-notes"
+    text = f"{harmless} {key} Authorization: Bearer {bearer} https://host/x?token=abc&next=1"
+    redacted = rm.redact_url(text)
+    assert harmless in redacted
+    assert key not in redacted and bearer not in redacted and "token=abc" not in redacted
+    assert rm.redact_url(f"prefix{key} sk-short") == f"prefix{key} sk-short"
+
+
+def test_redact_url_redacts_full_bearer_token_charset():
+    text = "request failed: Authorization: Bearer AAAA+TAILSECRET/xyz=="
+    assert rm.redact_url(text) == "request failed: Authorization: Bearer [redacted]"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ("token", "key", "api_key", "apikey", "secret", "password", "pass", "pwd", "access_token", "auth", "sig", "signature"),
+)
+def test_redact_url_redacts_credential_query_parameters_case_insensitively(name):
+    name = name.swapcase()
+    assert rm.redact_url(f"https://host/x?{name}=abc&next=1") == f"https://host/x?{name}=[redacted]&next=1"
+    assert rm.redact_url("https://host/x?monkey=abc&compassion=def") == "https://host/x?monkey=abc&compassion=def"
+
+
+def test_redact_url_redacts_mixed_case_query_credentials():
+    assert rm.redact_url("https://host/x?Key=abc&PASSWORD=def") == ("https://host/x?Key=[redacted]&PASSWORD=[redacted]")
+
+
+@pytest.mark.parametrize(
+    "secret",
+    (
+        "AKIA0123456789ABCDEF",
+        "ghp_" + "a" * 36,
+        "xoxb-1234567890-abcd",
+        "sk-Z9_Z9_Z9_Z9_Z9_Z9_Z9_",
+        "AIza" + "a" * 35,
+        "-----BEGIN PRIVATE KEY-----",
+        "eyJ" + "a" * 10 + "." + "b" * 10 + "." + "c" * 10,
+        "my api key is extremely-secret",
+    ),
+)
+def test_redact_url_uses_every_scan_secret_signature_anywhere(secret):
+    text = f"before/segment/{secret}/after"
+    assert secret not in rm.redact_url(text)
+
+
+def test_worker_log_and_protocol_error_text_are_redacted():
+    key = "sk-Z9_Z9_Z9_Z9_Z9_Z9_Z9_"
+
+    class Reply:
+        def __enter__(self):
+            return iter((json.dumps({"log": f"at /api/{key}"}).encode(), b'{"ok": true, "job": "abcd1234"}'))
+
+        def __exit__(self, *args):
+            return None
+
+    client = rm.Client(cfg("https://worker.test"))
+    client._req = lambda *args, **kwargs: Reply()
+    logs = []
+    client.run({}, logs.append)
+    assert logs == ["at /api/[redacted]"]
+
+    with pytest.raises(EngineError) as error:
+        list(rm._lines(iter((f"not-json /api/{key}".encode(),))))
+    assert key not in error.value.message and "[redacted]" in error.value.message
 
 
 # ---------------------------------------------------------------------------------------------- matte split (W43)

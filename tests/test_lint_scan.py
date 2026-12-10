@@ -35,6 +35,13 @@ def test_scan_secrets_and_pii():
     assert not scan_text("nothing to see here, just 42 apples")
 
 
+def test_openai_style_key_requires_a_separator_and_key_length():
+    key = "sk-" + "A1_" * 7
+    assert any(h["rule"] == "openai-style-key" and h["match"] == key for h in scan_text(f"key={key}"))
+    assert not scan_text("/srv/dev-disk-by-uuid-1234/x task-runner desk-notes sk-short")
+    assert not scan_text("prefix" + key)
+
+
 def test_luhn():
     assert luhn("4111 1111 1111 1111") and not luhn("4111 1111 1111 1112")
 
