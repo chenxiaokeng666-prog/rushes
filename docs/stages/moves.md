@@ -98,9 +98,9 @@ and a `no visible jump` cut with no measured `jump_px`. B-roll hides a cut only 
 With `moves.cover_screen_cuts = true` (the default), every visible cut between screen pieces gets deterministic
 coverage even though the main rush has no face. The planner alternates wide screen framing with a subtle zoom toward
 the known salient region (centred when none is known), capped by `moves.max_upscale`. When the camera overlay is
-visible on both sides, its card also pulses 1.00 -> 1.06 -> 1.00 over about 0.3 s. If no safe framing change fits, the
+visible it remains unchanged: the screen reframe alone covers the screen cut. If no safe framing change fits, the
 base picture crossfades for `layout.transition_s`. These covers remain outside `max_per_min` and `min_gap_s`, and
-`cuts[].coverage` records `cam-overlay-pop+screen-zoom`, `screen-zoom`, or `crossfade` for QA and review. This safety
+`cuts[].coverage` records `screen-zoom`, `screen-reframe`, or `crossfade` for QA and review. This safety
 switch remains active when `moves.style = "off"`; set `moves.cover_screen_cuts = false` to disable it explicitly.
 
 ### Density: why these defaults

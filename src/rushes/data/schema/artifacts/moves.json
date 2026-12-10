@@ -229,30 +229,10 @@
               "framing-change",
               "dissolve",
               "screen-zoom",
-              "cam-overlay-pop+screen-zoom",
               "screen-reframe",
               "crossfade"
             ],
             "description": "The visible treatment that prevents this cut from being bare."
-          },
-          "overlay_pop": {
-            "type": "object",
-            "required": [
-              "scale",
-              "duration_s"
-            ],
-            "properties": {
-              "scale": {
-                "type": "number",
-                "exclusiveMinimum": 1
-              },
-              "duration_s": {
-                "type": "number",
-                "exclusiveMinimum": 0
-              }
-            },
-            "additionalProperties": false,
-            "description": "Camera-overlay scale pulse centred on this covered screen cut."
           },
           "jump_px": {
             "type": "number",

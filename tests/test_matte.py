@@ -414,6 +414,40 @@ def test_stability_gate_fails_on_flicker(tmp_path):
     assert matte_gates(empty, max_flicker=0.010, min_area=0.02)[0]["matte_empty"] is False
 
 
+def test_static_foreground_mask_keeps_an_attached_microphone_but_not_room_texture():
+    from rushes.stages.matte import static_foreground_mask
+
+    samples = []
+    for i in range(8):
+        alpha = np.zeros((90, 160), np.float32)
+        alpha[18:86, 55:105] = 1.0  # seated presenter
+        alpha[57:61, 100:145] = 0.18 if i % 2 else 0.72  # microphone arm touches the presenter and flickers
+        alpha[50:54, 10:30] = 0.4  # stationary false positive, detached in the room
+        samples.append(alpha)
+    mask = static_foreground_mask(samples)
+    assert mask[59, 135] > 0.5
+    assert mask[52, 20] < 0.1
+
+
+@ffmpeg_only
+def test_static_foreground_region_is_clamped_without_alpha_flicker(tmp_path):
+    from rushes.stages.matte import _stabilize_foreground, static_foreground_mask
+
+    frames = []
+    for i in range(10):
+        alpha = np.zeros((90, 160), np.float32)
+        alpha[18:86, 55:105] = 1.0
+        alpha[57:61, 100:145] = 0.15 if i % 2 else 0.75
+        frames.append(alpha)
+    mask = static_foreground_mask(frames)
+    src, dst = tmp_path / "raw.mkv", tmp_path / "stable.mkv"
+    write_alpha(src, frames, (160, 90), FPS)
+    stats = _stabilize_foreground(src, dst, mask, (160, 90), FPS, [True] * 10, [True] * 10)
+    arm = [float(a[59, 135]) for a in read_alpha(dst)]
+    assert stats["frames"] == 10 and stats["foreground_flicker"] == 0.0
+    assert min(arm) > 0.5 and max(arm) - min(arm) < 1e-6
+
+
 def _sample_clip(tmp_path: Path) -> Path:
     return _ramp_clip(tmp_path / "sample.mp4", 0.2)
 

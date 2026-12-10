@@ -131,6 +131,7 @@ plugins = []
 
 [camoverlay]
 enabled = false
+consistent = true
 style = "rounded"
 corner = "auto"
 size = 0.22
@@ -142,6 +143,7 @@ min_dwell = 4.0
 hide_busy = 0.25
 morph_s = 0.35
 shadow = true
+keep_foreground = "auto"
 
 [audio]
 target_lufs = "platform"     # the first listed platform's loudness_reference_lufs (youtube: -14)

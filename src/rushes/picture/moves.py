@@ -50,8 +50,6 @@ COVER_KINDS = ("cut-cover", "dissolve")  # the quiet category: never animated, n
 SEE_PX = 6.0  # a face that moves less than this across a cut (px at 1080p) makes an invisible jump: left as it is
 STATIC_PX = 30.0  # from this much a jump gets a static reframe; between SEE_PX and this, a short dissolve
 DISSOLVE_FRAMES = 2  # the two frames around the cut are mixed (a morph cut): no frame is added or lost
-CAM_POP_SCALE = 1.06  # the presenter's corner card briefly grows this much at a covered screen cut
-CAM_POP_S = 0.30  # full 1.00 -> CAM_POP_SCALE -> 1.00 pulse, centred on the cut
 EDGE_S = 1.0  # the face is compared over this long before and after the cut
 OPEN_S = 2.5  # a cut-in lands on a salient sentence that starts within this many seconds of the piece start
 PUSH_LEAD_S = 1.0  # a push-in starts at least this long before the salient sentence it builds toward
@@ -519,11 +517,7 @@ def plan(
             cut["cover"] = "dissolve"
             cut["coverage"] = "crossfade" if screen_cut else "dissolve"
         elif screen_cut and why is None:
-            if f in {int(x) for x in cfg.get("cam_cuts") or []}:
-                cut["coverage"] = "cam-overlay-pop+screen-zoom"
-                cut["overlay_pop"] = {"scale": CAM_POP_SCALE, "duration_s": CAM_POP_S}
-            else:
-                cut["coverage"] = "screen-zoom"
+            cut["coverage"] = "screen-zoom"
         elif why is None:
             cut["coverage"] = "framing-change"
         card = next((str(c[2]) for c in cfg.get("cards") or [] if int(c[0]) < f < int(c[1])), None)
@@ -669,8 +663,6 @@ def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head):  # noqa: 
             if room:
                 centre = tuple((cfg.get("screen_centres") or {}).get(k, (0.5, 0.5)))
                 why = f"screen reframe {screen_cov:.2f}x: alternates the framing across the edit cut"
-                if int(p["f0"]) in {int(x) for x in cfg.get("cam_cuts") or []}:
-                    why += f"; camera overlay pops to {CAM_POP_SCALE:.2f}x for {CAM_POP_S:.2f} s"
                 m = _move(
                     "cut-cover",
                     k,

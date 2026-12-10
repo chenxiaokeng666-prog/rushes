@@ -79,22 +79,21 @@ def test_covers_are_not_counted_in_the_move_budget_and_never_use_sfx_kinds():
     assert all(M.gates(p.doc())[0].values())
 
 
-def test_screen_cuts_alternate_zoom_and_camera_pop_outside_the_decorative_budget():
+def test_screen_cuts_alternate_zoom_without_resizing_the_camera_overlay():
     pieces = make_pieces([3.0] * 8)
     faces = [{"t": i / 2, "box": None} for i in range(60)]
-    cuts = [int(p["f0"]) for p in pieces[1:]]
     p = M.plan(
         pieces,
         words_for(pieces),
         faces,
         FPS,
-        cfg(max_per_min=1, min_gap_s=60, cover_screen_cuts=True, cam_cuts=cuts, transition_s=0.4),
+        cfg(max_per_min=1, min_gap_s=60, cover_screen_cuts=True, transition_s=0.4),
         chapters=[],
         sentences=sentences_for(pieces),
         salience=salience_for(pieces, [0.0] * len(pieces)),
     )
-    assert all(c["exempt"] is None and c["coverage"] == "cam-overlay-pop+screen-zoom" for c in p.cuts)
-    assert all(c["overlay_pop"] == {"scale": 1.06, "duration_s": 0.3} for c in p.cuts)
+    assert all(c["exempt"] is None and c["coverage"] == "screen-zoom" for c in p.cuts)
+    assert not any("overlay_pop" in c for c in p.cuts)
     assert [m["piece"] for m in p.moves if m.get("cover") == "screen-zoom"] == [1, 3, 5, 7]
     assert all(M.gates(p.doc())[0].values())
 

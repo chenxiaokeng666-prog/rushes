@@ -71,6 +71,44 @@
       ],
       "description": "Configured matte.stride; each range records the resolved integer."
     },
+    "foreground": {
+      "type": "object",
+      "description": "Take-wide stationary foreground mask used by cut-out overlays, cached by rush and sampled segmentation pixels.",
+      "required": [
+        "mode",
+        "algorithm",
+        "file",
+        "samples",
+        "pixels",
+        "cache"
+      ],
+      "properties": {
+        "mode": {
+          "const": "auto"
+        },
+        "algorithm": {
+          "type": "string"
+        },
+        "file": {
+          "const": "foreground.mkv"
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pixels": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache": {
+          "enum": [
+            "hit",
+            "miss"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "pieces": {
       "type": "object",
       "propertyNames": {
@@ -188,6 +226,16 @@
           "type": "number",
           "minimum": 0,
           "description": "Refined pieces: the worst block structure the refinement added, 1 = none (qa matte_refine_blocks)."
+        },
+        "foreground_flicker": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Mean frame-to-frame alpha change in the take-wide static foreground region after clamping."
+        },
+        "foreground_pixels": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Full-resolution pixels clamped by the static foreground mask."
         },
         "skipped": {
           "type": "string",

@@ -20,6 +20,13 @@ per range in the user cache folder, keyed on the planned rush-frame bounds (whic
 changes), the resolved stride and the engine fingerprint. Changing an unrelated overlay span therefore does not
 invalidate another range (`cache.range_max_gb` caps the cache).
 
+For a cut-out overlay with `camoverlay.keep_foreground = "auto"`, matte also samples up to 12 of the planned overlay
+alphas and their camera pixels across the take. Pixels that stay visually stationary, have recurring segmentation
+confidence and belong to a component attached to the stable presenter become one low-resolution static foreground mask. The mask is slightly dilated and feathered, cached
+per rush and sampled alpha content, then unioned into only the scoped files consumed by camoverlay. Marked pixels are
+clamped to the same alpha on every frame, so a stationary microphone or boom arm cannot turn translucent or flicker.
+`work/matte/foreground.mkv` is the one-frame cached mask; no full unscoped take alpha is created.
+
 A piece must lie on the camera rush: one that starts before the rush does (a camera started after the main
 recording) or ends more than 2 frames after its last frame is **skipped** with a reason. Up to 2 frames past the end
 are clones of the last frame, as render clones them.
@@ -126,13 +133,15 @@ numerics check, then inspect `state.json` for `engines[].cache_material.precisio
 | `matte.params.trt` | `false` | Use TensorRT EP when available; its first engine build can take minutes. |
 | `matte.params.temporal` | `0.6` | Temporal filter strength, 0..1. |
 | `matte.params.mediapipe_model` | `multiclass` | MediaPipe segmenter. |
+| `camoverlay.keep_foreground` | `auto` | Build and clamp the cached static attached-foreground mask for cut-out consumers; `off` skips it. |
 | `cache.range_max_gb` | `20` | Range cache cap. |
 
 ## Writes
 
 `work/matte/<range>.mkv` and `work/matte.json` (`rushes.matte/1`): per range the original piece, output and rush frame
 bounds, consumers, resolved stride, engine, backend, rate (`fps`), frames, `stability` and `area`, or `skipped` with
-the reason. A whole-piece range retains the historical four-digit file name.
+the reason. Foreground-clamped ranges also record `foreground_flicker` and `foreground_pixels`; the top-level
+`foreground` record names its algorithm, sample count and cache hit/miss. A whole-piece range retains the historical four-digit file name.
 
 - **Static shot** (what `stability` counts): a pair of consecutive frames where no scene cut from analyze falls between
   them and the analyze activity (mean absolute luma difference per second, 0..1) of the rush second holding the frame
@@ -148,6 +157,7 @@ the reason. A whole-piece range retains the historical four-digit file name.
 
 - `matte_stability`: every piece's stability at most `qa.matte_stability` (default 0.010, 1 % of pixels per frame).
 - `matte_empty`: every piece with a face covers at least `qa.matte_min_area` (default 0.02) of the frame.
+- `overlay_alpha_stable` (through camoverlay): static attached-foreground alpha flicker at most 0.002 per frame.
 - `matte_refine_area`, `matte_refine_blocks` (only when `matte.refine` refined a piece): the refinement lost at most
   1 % of the coarse subject in its box, and added no tile-border structure (blockiness at most 1.5 over the coarse
   matte's own).

@@ -566,6 +566,7 @@ PICTURE_LAYER_GATES: list[StageGates] = [
     ),
     StageGates("skin", "rushes.stages.skin", "skin_gates"),
     StageGates("bokeh", "rushes.stages.bokeh", "bokeh_gates"),
+    StageGates("camoverlay", "rushes.stages.camoverlay", "camoverlay_gates"),
     StageGates("moves", "rushes.stages.moves", "moves_gates"),  # jitter, softness, jump-cut framing (PF1)
 ]
 

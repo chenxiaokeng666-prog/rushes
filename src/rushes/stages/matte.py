@@ -32,6 +32,10 @@ crosses 0.5 between consecutive frames, counted only over **static** pairs (no s
 the analyze activity of the rush second holding the frame at most ``STATIC_ACTIVITY``; with no analyze record every
 frame counts as static), and ``area``, the mean share of the frame with alpha >= 0.5 over frames whose nearest face
 track sample has a face (every frame without a face track).
+
+For cut-out overlays, ``camoverlay.keep_foreground = "auto"`` samples scoped alphas and matching camera pixels across
+the take, caches one stationary attached-foreground mask per rush, unions it into those alphas and clamps its marked
+pixels over time. This keeps desk microphones and arms opaque without widening the matte stage's scoped ranges.
 """
 
 from __future__ import annotations
@@ -81,6 +85,9 @@ AUTO_LOW_FACE_SPEED = 0.015  # normalized frame diagonals per second
 AUTO_HIGH_FACE_SPEED = 0.08
 CHECK_EVERY = 5  # the refinement's blockiness is measured on every 5th frame (its area loss on every frame)
 REFINE_ALGO = "matte-refine/2"  # bump when picture.refine changes its pixels (range cache key of refined pieces)
+FOREGROUND_ALGO = "matte-static-foreground/1"
+FOREGROUND_SAMPLES = 12
+FOREGROUND_WIDTH = 640
 PIPELINE_AHEAD = 2  # the piece being posted plus at most two upload/infer pieces
 PIPELINE_FRAMES = 16  # useful queue depth per concurrent piece; each task's internal plan is capped to its share
 
@@ -105,13 +112,58 @@ def _role(ing: dict) -> str:
 
 
 # ------------------------------------------------------------------------------------------------- measurements
-def alpha_stats(path: Path, static: list[bool], face: list[bool]) -> dict:
+def _resize_alpha(alpha: np.ndarray, width: int = FOREGROUND_WIDTH) -> np.ndarray:
+    """A bounded working copy for the take-wide static-mask solve."""
+    if alpha.shape[1] <= width:
+        return np.asarray(alpha, np.float32)
+    from PIL import Image  # noqa: PLC0415
+
+    height = max(1, round(alpha.shape[0] * width / alpha.shape[1]))
+    return np.asarray(Image.fromarray(np.asarray(alpha, np.float32), "F").resize((width, height), Image.Resampling.BILINEAR))
+
+
+def static_foreground_mask(samples: list[np.ndarray], frames: list[np.ndarray] | None = None) -> np.ndarray:
+    """A fixed mask for consistently segmented foreground attached to the presenter.
+
+    The matte engine is the general-purpose segmentation pass sampled here. Low-confidence pixels that recur in at
+    least 60% of samples and belong to a component touching the stable subject are treated as a stationary foreground
+    object. A small dilation and feather keeps thin microphone arms and their edges; unrelated room pixels are not
+    connected to the subject seed and stay out.
+    """
+    if not samples:
+        return np.zeros((1, 1), np.float32)
+    from scipy.ndimage import binary_dilation, binary_propagation, gaussian_filter  # noqa: PLC0415
+
+    stack = np.stack([np.asarray(a, np.float32) for a in samples])
+    recurring = np.mean(stack >= 0.08, axis=0) >= 0.60
+    confidence = np.quantile(stack, 0.75, axis=0)
+    candidate = recurring & (confidence >= 0.12)
+    if frames and len(frames) == len(samples):
+        rgb = np.stack([np.asarray(f, np.float32) / 255.0 for f in frames])
+        median = np.median(rgb, axis=0)
+        variation = np.quantile(np.max(np.abs(rgb - median), axis=-1), 0.8, axis=0)
+        candidate &= variation <= 0.08
+    core = np.mean(stack >= 0.70, axis=0) >= 0.60
+    near_subject = binary_dilation(core, iterations=max(2, round(stack.shape[2] / 80)))
+    seeds = candidate & near_subject
+    attached = binary_propagation(seeds, mask=candidate) if np.any(seeds) else np.zeros_like(candidate)
+    solid = binary_dilation(attached, iterations=max(1, round(stack.shape[2] / 320)))
+    feathered = gaussian_filter(solid.astype(np.float32), sigma=max(0.7, stack.shape[2] / 640))
+    return np.clip(feathered / 0.95, 0.0, 1.0).astype(np.float32)
+
+
+def _alpha_stats_samples(
+    path: Path, static: list[bool], face: list[bool], wanted: set[int] | None = None
+) -> tuple[dict, list[np.ndarray]]:
     """``stability`` (pixels crossing 0.5 per frame, over consecutive pairs of static frames) and ``area`` (share with
     alpha >= 0.5, over frames with a face) of an alpha file; None where no frame qualifies. Rounded to 5 places."""
     flips: list[float] = []
     areas: list[float] = []
     prev = None
+    samples = []
     for i, a in enumerate(read_alpha(path)):
+        if wanted and i in wanted:
+            samples.append(_resize_alpha(a))
         on = a >= 0.5
         if i < len(face) and face[i]:
             areas.append(float(on.mean()))
@@ -121,6 +173,89 @@ def alpha_stats(path: Path, static: list[bool], face: list[bool]) -> dict:
     return {
         "stability": round(float(np.mean(flips)), 5) if flips else None,
         "area": round(float(np.mean(areas)), 5) if areas else None,
+    }, samples
+
+
+def alpha_stats(path: Path, static: list[bool], face: list[bool]) -> dict:
+    """``stability`` and ``area`` for one alpha file; see ``_alpha_stats_samples``."""
+    return _alpha_stats_samples(path, static, face)[0]
+
+
+def _foreground_sample_plan(work: list[tuple]) -> dict[str, set[int]]:
+    """At most ``FOREGROUND_SAMPLES`` evenly spaced alpha frames from ranges the cut-out will actually consume."""
+    eligible = [(str(item[1]), int(item[3].frames)) for item in work if item[7] is None and "camoverlay" in item[9]]
+    total = sum(n for _key, n in eligible)
+    if total <= 0:
+        return {}
+    targets = set(int(v) for v in np.linspace(0, total - 1, min(FOREGROUND_SAMPLES, total)))
+    out: dict[str, set[int]] = {}
+    before = 0
+    for key, frames in eligible:
+        local = {t - before for t in targets if before <= t < before + frames}
+        if local:
+            out[key] = local
+        before += frames
+    return out
+
+
+def _foreground_source_samples(rush: Path, work: list[tuple], plan: dict[str, set[int]], fps: float) -> list[np.ndarray]:
+    """Camera pixels at the alpha sample positions, used to require that a recovered object is stationary."""
+    from PIL import Image  # noqa: PLC0415
+
+    out = []
+    for item in work:
+        key, s0 = str(item[1]), int(item[5])
+        for local in sorted(plan.get(key) or []):
+            frame = next(decode_range(rush, s0 + local, s0 + local + 1, fps))
+            if frame.shape[1] > FOREGROUND_WIDTH:
+                height = max(1, round(frame.shape[0] * FOREGROUND_WIDTH / frame.shape[1]))
+                frame = np.asarray(Image.fromarray(frame, "RGB").resize((FOREGROUND_WIDTH, height), Image.Resampling.BILINEAR))
+            out.append(frame)
+    return out
+
+
+def _stabilize_foreground(
+    src: Path,
+    dst: Path,
+    mask: np.ndarray,
+    size: tuple[int, int],
+    fps: float,
+    static: list[bool],
+    face: list[bool],
+) -> dict:
+    """Union a static mask into one scoped alpha and clamp its marked pixels to the same value on every frame."""
+    from PIL import Image  # noqa: PLC0415
+
+    w, h = size
+    full = np.asarray(Image.fromarray(mask, "F").resize((w, h), Image.Resampling.BILINEAR), np.float32)
+    marked = full >= 0.5
+    flips: list[float] = []
+    areas: list[float] = []
+    flicker: list[float] = []
+    previous_on = previous_alpha = None
+
+    def frames():  # noqa: ANN202
+        nonlocal previous_on, previous_alpha
+        for i, alpha in enumerate(read_alpha(src)):
+            out = np.maximum(alpha, full)
+            out[marked] = full[marked]
+            on = out >= 0.5
+            if i < len(face) and face[i]:
+                areas.append(float(on.mean()))
+            if previous_on is not None and i < len(static) and static[i] and static[i - 1]:
+                flips.append(float(np.count_nonzero(on != previous_on)) / on.size)
+            if previous_alpha is not None and np.any(marked):
+                flicker.append(float(np.mean(np.abs(out[marked] - previous_alpha[marked]))))
+            previous_on, previous_alpha = on, out
+            yield out
+
+    n = write_alpha(dst, frames(), size, fps)
+    return {
+        "frames": n,
+        "stability": round(float(np.mean(flips)), 5) if flips else None,
+        "area": round(float(np.mean(areas)), 5) if areas else None,
+        "foreground_flicker": round(float(np.mean(flicker)), 7) if flicker else 0.0,
+        "foreground_pixels": int(np.count_nonzero(marked)),
     }
 
 
@@ -402,6 +537,54 @@ def _sha(path: Path) -> str:
     return h.hexdigest()
 
 
+def _foreground_mask_cached(
+    ctx: Ctx,
+    cache: RangeCache,
+    rhash: str,
+    n_rush: int,
+    fps: float,
+    samples: list[np.ndarray],
+    frames: list[np.ndarray],
+    engine: str,
+    backend: str,
+) -> tuple[np.ndarray, dict]:
+    """Build or load the one-frame take-wide foreground mask, keyed by the rush and sampled segmentation pixels."""
+    digest = hashlib.blake2b(digest_size=16)
+    for sample in samples:
+        digest.update(np.rint(np.clip(sample, 0, 1) * 65535).astype("<u2").tobytes())
+    for frame in frames:
+        digest.update(np.asarray(frame, np.uint8).tobytes())
+    material = {
+        "algo": FOREGROUND_ALGO,
+        "mode": str(ctx.p("camoverlay.keep_foreground", "auto")),
+        "engine": engine,
+        "backend": backend,
+        "samples": len(samples),
+        "sample_alpha": digest.hexdigest(),
+    }
+    key = cache.key(rhash, 0, n_rush, FOREGROUND_ALGO, material, engine="matte-static-foreground")
+    hit = cache.get(key)
+    cached = hit is not None
+    if hit is not None:
+        mask = next(read_alpha(hit))
+    else:
+        mask = static_foreground_mask(samples, frames)
+        scratch = ctx.w("scratch") / f"foreground-{os.getpid()}.mkv"
+        scratch.parent.mkdir(parents=True, exist_ok=True)
+        write_alpha(scratch, [mask], (mask.shape[1], mask.shape[0]), fps)
+        hit = cache.put(key, scratch, meta={"samples": len(samples), "pixels": int(np.count_nonzero(mask >= 0.5))})
+    _link(hit, ctx.w(DIR) / "foreground.mkv")
+    rec = {
+        "mode": str(ctx.p("camoverlay.keep_foreground", "auto")),
+        "algorithm": FOREGROUND_ALGO,
+        "file": "foreground.mkv",
+        "samples": len(samples),
+        "pixels": int(np.count_nonzero(mask >= 0.5)),
+        "cache": "hit" if cached else "miss",
+    }
+    return mask, rec
+
+
 def _refine_piece(
     ctx: Ctx, cache: RangeCache, rhash: str, rush: Path, s0: int, s1: int, fps: float, dst: Path, method: str
 ) -> tuple[bool, dict]:
@@ -545,21 +728,32 @@ def matte(ctx: Ctx) -> None:
     runnable = [item for item in work if item[7] is None]
     bound = ctx.engines.select("matte")
     method = resolve_refine(ctx.p("matte.refine", "off"), bound.manifest.id)
+    foreground_enabled = (
+        str(ctx.p("camoverlay.keep_foreground", "auto")) == "auto"
+        and bool(ctx.p("camoverlay.enabled", False))
+        and str(ctx.p("camoverlay.style", "rounded")) == "cutout"
+        and any("camoverlay" in item[9] for item in runnable)
+    )
     cache = rhash = None
     counts: dict[str, int] = {}
-    if method != "off":
+    foreground_record: dict | None = None
+    if method != "off" or foreground_enabled:
         cap = ctx.p("cache.range_max_gb")
         cache = RangeCache(default_root(), DEFAULT_MAX_GB if cap is None else float(cap))
         rhash = rush_hash(rush_path, hashes_memo(ctx.outdir))
+    if method != "off":
         counts = bound.record(ctx).setdefault("refine_cache", {"hits": 0, "misses": 0})
         log(f"matte: refine {method} over {bound.manifest.id} (matte.refine = {ctx.p('matte.refine', 'off')})")
     width, height = int(stream["width"]), int(stream["height"])
     fallback_lock = threading.Lock()
 
     def run_all(active: BoundEngine) -> None:
-        nonlocal counts
+        nonlocal counts, foreground_record
         recs.clear()
-        if cache is not None:
+        foreground_record = None
+        foreground_samples: list[np.ndarray] = []
+        sample_plan = _foreground_sample_plan(work) if foreground_enabled else {}
+        if method != "off":
             counts = active.record(ctx).setdefault("refine_cache", {"hits": 0, "misses": 0})
         client = getattr(active.engine, "client", None) if active.backend.startswith("remote:") else None
         cancel_remote = getattr(active.engine, "cancel_all", None) or (client.cancel_all if client is not None else None)
@@ -671,14 +865,16 @@ def matte(ctx: Ctx) -> None:
                 if int(res.frames) != p.frames:
                     raise StageFailed(f"matte: piece {key} has {res.frames} alpha frames; the piece has {p.frames}")
                 _link(Path(res.alpha), dst)
-                if cache is not None:
+                if method != "off":
+                    assert cache is not None
                     hit, checks = _refine_piece(ctx, cache, rhash or "", rush_path, s0, s1, out_fps, dst, method)
                     counts["hits" if hit else "misses"] += 1
                 static, face = _frame_flags(rush, s0, p.frames, out_fps, offset)
-                stats = alpha_stats(dst, static, face)
+                stats, sampled = _alpha_stats_samples(dst, static, face, sample_plan.get(key))
+                foreground_samples += sampled
                 recs[key] = {"engine": active.manifest.id, "backend": active.backend, "fps": out_fps, "frames": p.frames}
                 recs[key] |= {**scope, "src": [s0, s1], **stats}
-                if cache is not None:
+                if method != "off":
                     recs[key] |= {"refine": method, "refine_area_loss": checks["area_loss"]}
                     recs[key]["refine_blockiness"] = checks["blockiness"]
                 log(f"matte: piece {key} {p.frames} frames, stability {stats['stability']}, area {stats['area']}")
@@ -694,6 +890,41 @@ def matte(ctx: Ctx) -> None:
                 )
                 done = before + p.frames
                 ctx.events.progress(piece=ordinal, pieces=len(work), frames=done, fraction=done / max(1, total))
+            if foreground_enabled and foreground_samples:
+                assert cache is not None and rhash is not None
+                foreground_frames = _foreground_source_samples(rush_path, work, sample_plan, out_fps)
+                mask, foreground_record = _foreground_mask_cached(
+                    ctx,
+                    cache,
+                    rhash,
+                    n_rush,
+                    out_fps,
+                    foreground_samples,
+                    foreground_frames,
+                    active.manifest.id,
+                    active.backend,
+                )
+                fg_counts = active.record(ctx).setdefault("foreground_cache", {"hits": 0, "misses": 0})
+                fg_counts["hits" if foreground_record["cache"] == "hit" else "misses"] += 1
+                by_key = {str(item[1]): item for item in work}
+                for key, rec in recs.items():
+                    if rec.get("skipped") or "camoverlay" not in rec.get("consumers", []):
+                        continue
+                    item = by_key[key]
+                    p, s0 = item[3], int(item[5])
+                    static, face = _frame_flags(rush, s0, p.frames, out_fps, offset)
+                    src = out_dir / f"{key}.mkv"
+                    tmp = ctx.w("scratch") / f"foreground-{os.getpid()}-{key}.mkv"
+                    result = _stabilize_foreground(src, tmp, mask, (width, height), out_fps, static, face)
+                    if result.pop("frames") != p.frames:
+                        tmp.unlink(missing_ok=True)
+                        raise StageFailed(f"matte: foreground clamp for {key} did not preserve {p.frames} frames")
+                    _link(tmp, src)
+                    rec.update(result)
+                log(
+                    f"matte: static foreground mask from {foreground_record['samples']} samples, "
+                    f"{foreground_record['pixels']} marked pixels ({foreground_record['cache']})"
+                )
             pipeline_ok = True
         finally:
             if executor is not None:
@@ -745,6 +976,8 @@ def matte(ctx: Ctx) -> None:
     if cache is not None:
         cache.gc()
     for f in out_dir.glob("*.mkv"):
+        if f.stem == "foreground" and foreground_record is not None:
+            continue
         if f.stem not in recs or recs[f.stem].get("skipped"):
             f.unlink(missing_ok=True)
     doc = {
@@ -756,6 +989,8 @@ def matte(ctx: Ctx) -> None:
         "scope_version": 1,
         "stride": ctx.p("matte.stride", "auto"),
     }
+    if foreground_record is not None:
+        doc["foreground"] = foreground_record
     doc["pieces"] = recs
     write_artifact(ctx.w("matte.json"), "matte", doc)
     done = sum(1 for r in recs.values() if not r.get("skipped"))
