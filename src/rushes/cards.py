@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import ipaddress
 import json
 import re
+import socket
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -25,15 +27,114 @@ from .util import user_cache_dir
 CARD_BOX = (0.06, 0.22, 0.88, 0.70)
 VETO_TOL = 0.0015
 URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+MAX_REDIRECTS = 5
+_NON_PUBLIC_NAMES = ("localhost", ".localhost", ".local", ".internal", ".home", ".lan")
 
 
 def clean_url(raw: str) -> str:
-    """A capture URL stripped of punctuation speech-to-text commonly attaches to it."""
+    """A credential-free HTTP(S) URL with punctuation, query and fragment removed."""
     url = str(raw).strip().rstrip(".,!?;:)]}\"'")
-    p = urlsplit(url)
-    if p.scheme.casefold() not in ("http", "https") or not p.netloc or p.username or p.password:
+    try:
+        p = urlsplit(url)
+        host = (p.hostname or "").rstrip(".").casefold()
+        port = p.port
+    except ValueError:
         return ""
-    return urlunsplit((p.scheme.casefold(), p.netloc, p.path or "", p.query, ""))
+    if p.scheme.casefold() not in ("http", "https") or not host or p.username or p.password:
+        return ""
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return ""
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc += f":{port}"
+    return urlunsplit((p.scheme.casefold(), netloc, p.path or "", "", ""))
+
+
+def safe_url(raw: str) -> str:
+    """A URL label safe for artifacts and logs; it never contains a query string or fragment."""
+    return clean_url(raw) or "invalid HTTP(S) URL"
+
+
+def safe_error(error: object) -> str:
+    """Strip query strings and fragments from every HTTP(S) URL embedded in an exception message."""
+
+    def replace(match: re.Match) -> str:
+        return safe_url(match.group(0))
+
+    return URL_RE.sub(replace, str(error))
+
+
+def validate_public_url(raw: str, *, resolver=socket.getaddrinfo) -> str:  # noqa: ANN001
+    """Return the clean URL after resolving its host and requiring every address to be globally routable."""
+    target = clean_url(raw)
+    if not target:
+        raise ValueError("invalid credential-free HTTP(S) URL")
+    p = urlsplit(target)
+    host = p.hostname or ""
+    folded = host.casefold()
+    if folded == _NON_PUBLIC_NAMES[0] or any(folded.endswith(suffix) for suffix in _NON_PUBLIC_NAMES[1:]):
+        raise ValueError(f"{target}: non-public host")
+    port = p.port or (443 if p.scheme == "https" else 80)
+    try:
+        literal = ipaddress.ip_address(host)
+        addresses = [literal]
+    except ValueError:
+        try:
+            answers = resolver(host, port, type=socket.SOCK_STREAM)
+        except OSError as e:
+            raise ValueError(f"{target}: host resolution failed: {safe_error(e)}") from None
+        addresses = []
+        for answer in answers:
+            try:
+                addresses.append(ipaddress.ip_address(answer[4][0].split("%", 1)[0]))
+            except (IndexError, TypeError, ValueError):
+                raise ValueError(f"{target}: resolver returned an invalid address") from None
+    if not addresses:
+        raise ValueError(f"{target}: host resolved to no addresses")
+    if any(not address.is_global for address in addresses):
+        raise ValueError(f"{target}: host resolves to a non-public address")
+    return target
+
+
+def _redirect_count(request) -> int:  # noqa: ANN001
+    count, previous = 0, getattr(request, "redirected_from", None)
+    while previous is not None:
+        count += 1
+        previous = getattr(previous, "redirected_from", None)
+    return count
+
+
+def _guarded_goto(page, target: str, timeout_ms: int, resolver) -> None:  # noqa: ANN001
+    """Navigate with every HTTP(S) request DNS-checked before Chromium is allowed to send it."""
+    failure: dict[str, str] = {}
+
+    def guard(route, request) -> None:  # noqa: ANN001
+        try:
+            p = urlsplit(str(request.url))
+            if p.scheme.casefold() in ("http", "https"):
+                validate_public_url(str(request.url), resolver=resolver)
+            navigation = (
+                request.is_navigation_request() if callable(request.is_navigation_request) else request.is_navigation_request
+            )
+            if navigation and _redirect_count(request) > MAX_REDIRECTS:
+                raise ValueError(f"too many redirects (maximum {MAX_REDIRECTS})")
+        except (TypeError, ValueError) as e:
+            failure["message"] = safe_error(e)
+            route.abort("blockedbyclient")
+            return
+        route.continue_()
+
+    page.route("**/*", guard)
+    try:
+        page.goto(target, wait_until="domcontentloaded", timeout=timeout_ms)
+    except Exception as e:  # noqa: BLE001 - Playwright wraps route aborts in its own error type
+        if failure:
+            raise ValueError(failure["message"]) from None
+        raise RuntimeError(safe_error(e)) from None
+    if failure:
+        raise ValueError(failure["message"])
 
 
 def _phrase_matches(words: list[dict], phrase: str) -> list[tuple[int, int]]:
@@ -122,11 +223,13 @@ def capture_page(
     day: str | None = None,
     root: Path | None = None,
     timeout_ms: int = 15000,
+    resolver=socket.getaddrinfo,  # noqa: ANN001
 ) -> dict:
     """Capture a page with a fresh, credential-free Playwright context, or return today's cached capture."""
     target = clean_url(url)
     if not target:
-        raise ValueError(f"not a credential-free HTTP(S) URL: {url!r}")
+        raise ValueError("not a credential-free HTTP(S) URL")
+    validate_public_url(target, resolver=resolver)
     today = day or date.today().isoformat()
     folder = cache_path(target, today, root)
     image = folder / "page.png"
@@ -151,12 +254,13 @@ def capture_page(
                 locale="en-US",
                 java_script_enabled=True,
                 storage_state=None,
+                service_workers="block",
             )
             try:
                 context.clear_cookies()
                 page = context.new_page()
                 page.set_default_timeout(timeout_ms)
-                page.goto(target, wait_until="domcontentloaded", timeout=timeout_ms)
+                _guarded_goto(page, target, timeout_ms, resolver)
                 page.screenshot(path=str(tmp), full_page=True, animations="disabled")
                 boxes = page.evaluate(_BOXES_JS, {"phrase": phrase, "scale": 2})
                 meta = page.evaluate(
@@ -271,6 +375,17 @@ def plan(
         for i in range(int(sentence["w0"]), int(sentence["w1"]) + 1):
             sent_of[i] = sentence
     out = Plan()
+    for source in sources or []:
+        phrase = str(source.get("phrase") or source.get("trigger") or "").strip()
+        if phrase and not clean_url(source.get("url", "")):
+            out.dropped.append(
+                {
+                    "phrase": phrase,
+                    "url": safe_url(source.get("url", "")),
+                    "source": "explicit",
+                    "reason": "invalid source URL; expected a credential-free HTTP(S) URL",
+                }
+            )
     total = round(float(runtime) * fps)
     for hit in detect(words, sources):
         first = by_i.get(int(words[hit["w0"]].get("i", hit["w0"])))
@@ -312,6 +427,19 @@ def plan(
         )
         if hidden:
             card["reason"] = f"vetoed in review ({card['id']})"
+            out.dropped.append(card)
+            out.considered.append(_record(card, False))
+            continue
+        conflict = next(
+            (
+                placed
+                for placed in out.cards
+                if placed["f0"] < card["f1"] and card["f0"] < placed["f1"] and placed.get("box") == card.get("box")
+            ),
+            None,
+        )
+        if conflict is not None:
+            card["reason"] = f"overlaps source card {conflict['id']} at the same position"
             out.dropped.append(card)
             out.considered.append(_record(card, False))
             continue

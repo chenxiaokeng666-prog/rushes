@@ -43,7 +43,8 @@ never tilted or turned into a card. The registered card box also makes caption a
 
 The stage launches a fresh browser context with no saved state, clears cookies, requests dark mode, and uses a
 1920x1080 viewport at device scale 2. Navigation has a timeout. It never loads credentials or an existing browser
-profile. A successful capture is cached by the full URL and the current date.
+profile. A successful capture is cached by the query- and fragment-free URL and the current date. Every destination
+must resolve only to public addresses, including each redirect hop.
 
 The browser finds the trigger phrase in visible page text with a fuzzy token match and returns each word's rectangle.
 Those rectangles become the marker sweep. A page where the phrase cannot be located is skipped with a warning rather
@@ -58,4 +59,3 @@ card while leaving the explicit source mapping intact.
 The stage writes `work/cards.json`, rendered alpha clips under `work/cards/`, captures in the daily user cache, and
 entries in `work/overlays.json`. The source capture is an external page only: B-roll and the take's screen recording
 continue through their own stages unchanged.
-

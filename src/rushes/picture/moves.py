@@ -335,43 +335,50 @@ def plan(
             out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"over moves.max_per_min ({per_min:g} per minute)", m))
 
     moves.sort(key=lambda m: m["f0"])
-    for m in moves:  # R2 ids: the move kind and its Take-time start
+    for m in moves:  # R2 keys: the move kind and its Take-time start
         p = pieces[m["piece"]]
         src = float(p["src0"]) + (m["f0"] - int(p["f0"])) / fps
         m["rush"] = str(p.get("rush", "main"))
         m["src0"] = _round(src)
         m["key"] = [m["kind"], m["rush"], ms(src)]
-        m["rev"] = rev_of([m["scale0"], m["scale1"], m["ease"], m["f1"] - m["f0"], m["centre"]])
         m["_ord"] = [m["f0"]]
-    assign_ids(moves, lambda m: "move")
-    # review vetoes come off last: the plan (alternation, push end scales, per-minute slots, ids) stays as if every
-    # move were placed, so rejecting one move removes exactly that id and changes no other move
+    # Review vetoes and covered ranges come off after selection, so alternation, end scales and per-minute slots stay
+    # as planned. Split source-card crossings receive deterministic ids below.
     # B-roll spans (work/broll.json) hide the A-roll only in their opaque part, inside the crossfades
-    # (``cfg["covered"]``: ``[f0, f1, id, fade_frames]`` output frames). A move that lies wholly in it (and the frame
-    # after it too, so the next cut is hidden as well) is left out; every move that shows, even partly, stays as
-    # planned. Applied after the plan, so every other move keeps its id.
+    # (``cfg["covered"]``: ``[f0, f1, id, fade_frames]`` output frames). Source cards also own their opaque interval:
+    # a crossing move is split around it, so no camera transform keeps running beneath the card.
     opaque = opaque_ranges(cfg.get("covered") or [])
     kept = []
     for m in moves:
-        under = next((i for a, b, i in opaque if a < m["f0"] and m["f1"] < b), None)
+        under = next((i for a, b, i in opaque if not i.startswith("card:") and a < m["f0"] and m["f1"] < b), None)
         if under is not None:
             out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under a B-roll span ({under})"))
             continue
-        if not vetoed(m["kind"], m["src0"]):
-            kept.append(m)
+        parts = split_around_cards(m, opaque, fps)
+        if not parts:
+            card = next((i for a, b, i in opaque if i.startswith("card:") and a < m["f1"] and m["f0"] < b), "card")
+            out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under a source card ({card})"))
             continue
-        p = pieces[m["piece"]]
-        out.considered.append(_skip(p, m["kind"], f"vetoed in review ({m['id']})"))
-        if m["kind"] == "punch-in":  # the vetoed piece shows wide, and so does the next one: neither cut reframes
-            _exempt(out, p, "vetoed in review", lo_p)
-            if m["piece"] + 1 < len(pieces):
-                _exempt(out, pieces[m["piece"] + 1], "after a vetoed punch-in", lo_p)
+        for part in parts:
+            if not vetoed(part["kind"], part["src0"]):
+                kept.append(part)
+                continue
+            p = pieces[part["piece"]]
+            out.considered.append(_skip(p, part["kind"], "vetoed in review"))
+            if part["kind"] == "punch-in":  # both sides of a vetoed punch-in show wide
+                _exempt(out, p, "vetoed in review", lo_p)
+                if part["piece"] + 1 < len(pieces):
+                    _exempt(out, pieces[part["piece"] + 1], "after a vetoed punch-in", lo_p)
     moves = kept
+    for m in moves:
+        m["rev"] = rev_of([m["scale0"], m["scale1"], m["ease"], m["f1"] - m["f0"], m["centre"], m.get("path")])
+    assign_ids(moves, lambda m: "move")
     starts = {int(m["f0"]) for m in moves if m["kind"] == "punch-in"}
     for p in pieces:  # a jump cut the B-roll hides (both its frames opaque) is never seen; a kept punch-in covers its own
         hid = hidden_cut(opaque, int(p["f0"]))
         if hid is not None and int(p["f0"]) not in starts:
-            _exempt(out, p, f"hidden under a B-roll span ({hid})", lo_p)
+            owner = "source card" if hid.startswith("card:") else "B-roll span"
+            _exempt(out, p, f"hidden under a {owner} ({hid})", lo_p)
     for m in moves:
         m.pop("_ord", None)
         crit = (
@@ -412,6 +419,52 @@ def opaque_ranges(covered: list) -> list[tuple[int, int, str]]:
         if b - fade > a + fade:
             out.append((a + fade, b - fade, i))
     return out
+
+
+def split_around_cards(move: dict, opaque: list[tuple[int, int, str]], fps: float) -> list[dict]:
+    """Return the portions of ``move`` outside opaque source-card ranges, preserving its sampled path exactly."""
+    blocked = sorted(
+        (max(int(move["f0"]), a), min(int(move["f1"]), b), i)
+        for a, b, i in opaque
+        if i.startswith("card:") and a < int(move["f1"]) and int(move["f0"]) < b
+    )
+    if not blocked:
+        return [move]
+    visible = []
+    cursor = int(move["f0"])
+    for a, b, _i in blocked:
+        if cursor < a:
+            visible.append((cursor, a))
+        cursor = max(cursor, b)
+    if cursor < int(move["f1"]):
+        visible.append((cursor, int(move["f1"])))
+    source = move_segments([move])[0]
+    parts = []
+    ids = ", ".join(dict.fromkeys(i for _a, _b, i in blocked))
+    for n, (a, b) in enumerate(visible):
+        if b <= a:
+            continue
+        path = []
+        for frame in range(a, b):
+            scale, cx, cy = source.at(frame)
+            path.append([frame, _round(scale), _round(cx), _round(cy)])
+        part = dict(move)
+        part.update(
+            {
+                "f0": a,
+                "f1": b,
+                "out0": _round(float(move["out0"]) + (a - int(move["f0"])) / fps),
+                "out1": _round(float(move["out0"]) + (b - int(move["f0"])) / fps),
+                "scale0": path[0][1],
+                "scale1": path[-1][1],
+                "centre": [path[0][2:], path[-1][2:]],
+                **({"path": path, "ease": "linear"} if len(path) > 1 else {"ease": "hold"}),
+                "reason": f"{move['reason']}; split around source card ({ids})",
+                "_ord": [int(move["_ord"][0]), n],
+            }
+        )
+        parts.append(part)
+    return parts
 
 
 def hidden_cut(opaque: list[tuple[int, int, str]], f: int) -> str | None:

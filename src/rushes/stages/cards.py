@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import importlib.util
 import json
@@ -16,7 +17,7 @@ from ..engines.graphics import GraphicsReq
 from ..engines.ports import EngineError
 from ..media import count_frames
 from ..pipeline import Ctx, StageFailed, stage
-from ..templates import fill_params, load_spec, resolve
+from ..templates import FONTS_DIR, RUNTIME_DIR, fill_params, load_spec, resolve
 from ..templates.lint import lint_template
 from ..timeline import from_dicts, output_fps
 from ..util import log
@@ -31,10 +32,36 @@ def playwright_available() -> bool:
         return False
 
 
+def browser_info() -> dict:
+    """Cache-safe Playwright/Chromium identity without launching the browser."""
+    try:
+        installed = importlib.metadata.version("playwright")
+    except importlib.metadata.PackageNotFoundError:
+        installed = "missing"
+    info = {"playwright": installed, "chromium_exists": False}
+    if not playwright_available():
+        return info
+    try:
+        sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
+        with sync_playwright() as pw:
+            executable = Path(pw.chromium.executable_path)
+    except Exception as e:  # noqa: BLE001 - an incomplete optional install is a cache input, not a crash
+        return info | {"chromium_error": type(e).__name__}
+    info["chromium_path"] = hashlib.sha256(str(executable).encode()).hexdigest()[:16]
+    info["chromium_exists"] = executable.is_file()
+    if executable.is_file():
+        stat = executable.stat()
+        info["chromium_file"] = [stat.st_size, stat.st_mtime_ns]
+    return info
+
+
 def cards_edits(ctx: Ctx) -> list[Path]:
     """A keyed copy of edits.json's source-card entries and vetoes, isolated from unrelated edit changes."""
     path = ctx.w("edits_cards.json")
-    items = ctx.edits().get("cards") or []
+    items = [
+        ({**item, "url": C.safe_url(item.get("url", ""))} if "url" in item else dict(item))
+        for item in (ctx.edits().get("cards") or [])
+    ]
     if not items:
         path.unlink(missing_ok=True)
         return []
@@ -57,20 +84,27 @@ def _inputs(ctx: Ctx) -> list[Path]:
         daily.parent.mkdir(parents=True, exist_ok=True)
         daily.write_text(today)
     dependency = ctx.w("cards_playwright.txt")
-    try:
-        installed = importlib.metadata.version("playwright")
-    except importlib.metadata.PackageNotFoundError:
-        installed = "missing"
-    stamp = installed + "\n"
+    stamp = json.dumps(browser_info(), sort_keys=True) + "\n"
     if not dependency.exists() or dependency.read_text() != stamp:
         dependency.write_text(stamp)
-    return [
-        ctx.w("edl.json"),
-        ctx.w("words.json"),
-        ctx.w("sentences.json"),
-        daily,
-        dependency,
-    ] + cards_edits(ctx)
+    template = resolve("source-card/clean")
+    assets = sorted(p for p in template.rglob("*") if p.is_file())
+    assets += sorted(p for p in RUNTIME_DIR.iterdir() if p.is_file())
+    assets += sorted(p for p in FONTS_DIR.iterdir() if p.is_file())
+    font_dir = ctx.p("brand_values.font_dir")
+    if font_dir and Path(font_dir).is_dir():
+        assets += sorted(p for p in Path(font_dir).iterdir() if p.is_file())
+    return (
+        [
+            ctx.w("edl.json"),
+            ctx.w("words.json"),
+            ctx.w("sentences.json"),
+            daily,
+            dependency,
+        ]
+        + cards_edits(ctx)
+        + assets
+    )
 
 
 def _record(ctx: Ctx, reason: str | None, cards: list[dict] | None = None, dropped: list[dict] | None = None, **extra) -> None:  # noqa: ANN003
@@ -158,16 +192,18 @@ def cards(ctx: Ctx) -> None:
         _events(ctx, p.considered)
         _record(ctx, "no source trigger placed a card", dropped=p.dropped)
         return
-    if not playwright_available():
-        msg = f"cards: Playwright is not installed; {len(p.cards)} source card(s) skipped"
+    browser = browser_info()
+    if browser["playwright"] == "missing" or not browser["chromium_exists"]:
+        missing = "Playwright is not installed" if browser["playwright"] == "missing" else "Chromium is not installed"
+        msg = f"cards: {missing}; {len(p.cards)} source card(s) skipped"
         _notice(ctx, msg, INSTALL_FIX)
         _record(
             ctx,
             msg,
-            dropped=p.dropped + [{**c, "reason": "Playwright is not installed"} for c in p.cards],
+            dropped=p.dropped + [{**c, "reason": missing} for c in p.cards],
             notice={"message": msg, "fix": INSTALL_FIX},
         )
-        return
+        raise StageFailed(msg, fix=INSTALL_FIX)
     try:
         engine = ctx.engines.select("graphics")
     except EngineError as e:
@@ -194,6 +230,7 @@ def cards(ctx: Ctx) -> None:
     folder = ctx.w("cards")
     folder.mkdir(parents=True, exist_ok=True)
     done, dropped = [], list(p.dropped)
+    browser_failure = None
     today = date.today().isoformat()
     for n, card in enumerate(p.cards):
         try:
@@ -259,15 +296,22 @@ def cards(ctx: Ctx) -> None:
         except (EngineError, StageFailed):
             raise
         except Exception as e:  # noqa: BLE001 - one unreachable page does not lose the rest of the cards
-            reason = f"capture/render failed: {type(e).__name__}: {e}"
+            detail = C.safe_error(e)
+            reason = f"capture/render failed: {type(e).__name__}: {detail}"
             dropped.append(card | {"reason": reason})
-            browser_missing = any(word in f"{type(e).__name__}: {e}".lower() for word in ("playwright", "browser", "executable"))
+            browser_missing = any(
+                word in f"{type(e).__name__}: {detail}".lower() for word in ("playwright", "browser", "executable")
+            )
+            if browser_missing:
+                browser_failure = reason
             _notice(
                 ctx,
-                f"cards: {card['url']} skipped ({e})",
+                f"cards: {C.safe_url(card['url'])} skipped ({detail})",
                 INSTALL_FIX if browser_missing else "check the URL and try again",
             )
     _events(ctx, [c for c in p.considered if c.get("decision_id") in {d["id"] for d in done}])
     reason = None if done else "no source page could be captured and rendered"
     _record(ctx, reason, done, dropped, engine=engine.manifest.id, fps=fps)
+    if browser_failure:
+        raise StageFailed(f"cards: browser unavailable: {browser_failure}", fix=INSTALL_FIX)
     log(f"cards: {len(done)} placed, {len(dropped)} skipped")

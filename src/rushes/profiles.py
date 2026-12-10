@@ -61,7 +61,7 @@ def search_path(extra: list[str] | None = None) -> list[Path]:
 # local files into the video and stay allowed, so the user's own profiles keep working.
 # hardware.remote = "off" only keeps work on this machine, so it stays allowed. publish.* is not guarded: publishing
 # needs its own command, which no agent tool offers.
-AGENT_GUARDED_SECTIONS = ("llm",)
+AGENT_GUARDED_SECTIONS = ("llm", "cards")
 AGENT_GUARDED_KEYS = ("hardware.remote", "hardware.remote_families")
 AGENT_ALLOWED_VALUES = {"hardware.remote": "off"}
 

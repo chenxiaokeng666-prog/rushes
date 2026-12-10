@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import socket
 import sys
 from types import ModuleType, SimpleNamespace
 
+import pytest
 from PIL import Image
 
 from rushes.captions_place import place_cues
 from rushes.timeline import frame_pieces
 
 FPS = 30.0
+
+
+def _public_resolver(host, port, **_kwargs):  # noqa: ANN001
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
 
 
 def _words(text: str, start: float = 0.0, step: float = 0.5) -> list[dict]:
@@ -29,6 +35,55 @@ def test_detects_explicit_source_and_a_spoken_url():
     ]
 
 
+def test_clean_url_strips_secrets_and_malformed_urls_do_not_crash_planning():
+    from rushes.cards import clean_url, plan
+
+    assert clean_url("https://EXAMPLE.com/note?token=secret#fragment") == "https://example.com/note"
+    assert clean_url("https://[") == ""
+    got = plan(
+        _words("the field note remains useful for this example today"),
+        [{"id": 0, "w0": 0, "w1": 8}],
+        frame_pieces([(0.0, 8.0)], FPS),
+        8.0,
+        FPS,
+        [{"phrase": "the field note", "url": "https://["}],
+    )
+    assert got.cards == [] and len(got.dropped) == 1
+    assert got.dropped[0]["url"] == "invalid HTTP(S) URL"
+    assert "invalid source URL" in got.dropped[0]["reason"]
+
+
+def test_public_url_validation_checks_every_resolved_address():
+    from rushes.cards import validate_public_url
+
+    def mixed(host, port, **_kwargs):  # noqa: ANN001
+        assert host == "example.com"
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port)),
+        ]
+
+    with pytest.raises(ValueError, match="non-public"):
+        validate_public_url("https://example.com/path?token=secret", resolver=mixed)
+
+
+@pytest.mark.parametrize(
+    ("url", "address"),
+    [
+        ("http://localhost/a", "127.0.0.1"),
+        ("http://router.local/a", "192.168.1.1"),
+        ("http://example.com/a", "10.0.0.8"),
+        ("http://metadata.google.internal/compute", "169.254.169.254"),
+    ],
+)
+def test_public_url_validation_rejects_non_public_targets(url, address):
+    from rushes.cards import validate_public_url
+
+    resolver = lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+    with pytest.raises(ValueError):
+        validate_public_url(url, resolver=resolver)
+
+
 def test_card_timing_is_three_to_six_seconds_and_sentence_bounded():
     from rushes.cards import plan
 
@@ -45,6 +100,25 @@ def test_card_timing_is_three_to_six_seconds_and_sentence_bounded():
     assert card["f0"] == round(card["out0"] * FPS)
     assert card["f1"] == round(card["out1"] * FPS)
     assert card["reason"] == "trigger phrase 'the field note' names https://example.com/note"
+
+
+def test_two_cards_at_the_same_position_are_never_scheduled_on_top_of_each_other():
+    from rushes.cards import plan
+
+    words = _words("the first source and the second source are both useful today", start=1.0)
+    got = plan(
+        words,
+        [{"id": 0, "w0": 0, "w1": len(words) - 1}],
+        frame_pieces([(0.0, 12.0)], FPS),
+        12.0,
+        FPS,
+        [
+            {"phrase": "the first source", "url": "https://example.com/one"},
+            {"phrase": "the second source", "url": "https://example.com/two"},
+        ],
+    )
+    assert len(got.cards) == 1 and len(got.dropped) == 1
+    assert "overlaps" in got.dropped[0]["reason"] and got.cards[0]["id"] in got.dropped[0]["reason"]
 
 
 def test_short_sentence_drops_instead_of_crossing_its_boundary():
@@ -125,11 +199,17 @@ def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypa
     )
 
     class Page:
+        def route(self, _pattern, handler):
+            self.handler = handler
+
         def set_default_timeout(self, timeout):
             calls.append(("timeout", timeout))
 
         def goto(self, url, **kwargs):
             calls.append(("goto", url, kwargs))
+            request = SimpleNamespace(url=url, redirected_from=None, resource_type="document", is_navigation_request=lambda: True)
+            route = SimpleNamespace(continue_=lambda: None, abort=lambda *_args: None)
+            self.handler(route, request)
             self.html = fixture.read_text()  # mocked navigation is fulfilled from a local static file
 
         def screenshot(self, *, path, **kwargs):
@@ -182,20 +262,152 @@ def test_capture_uses_a_fresh_4k_dark_context_and_daily_cache(tmp_path, monkeypa
         day="2026-10-22",
         root=tmp_path,
         timeout_ms=4321,
+        resolver=_public_resolver,
     )
     assert got["width"] == 3840 and got["height"] == 2160
     assert got["boxes"] == [{"x": 20, "y": 40, "w": 160, "h": 32}]
     context = next(value for name, value in calls if name == "context")
     assert context["viewport"] == {"width": 1920, "height": 1080}
     assert context["device_scale_factor"] == 2 and context["color_scheme"] == "dark"
-    assert context["storage_state"] is None and ("clear_cookies",) in calls
+    assert context["storage_state"] is None and context["service_workers"] == "block" and ("clear_cookies",) in calls
     assert ("timeout", 4321) in calls
     assert next(call[1] for call in calls if call[0] == "goto") == "https://example.com/note"
 
     before = list(calls)
-    cached = capture_page("https://example.com/note", "field note", day="2026-10-22", root=tmp_path)
+    cached = capture_page("https://example.com/note", "field note", day="2026-10-22", root=tmp_path, resolver=_public_resolver)
     assert cached["cached"] is True
     assert calls == before
+
+
+def test_capture_rechecks_redirects_and_caps_the_chain_without_network(tmp_path, monkeypatch):
+    from rushes.cards import MAX_REDIRECTS, capture_page
+
+    resolved, visited = [], []
+
+    def resolver(host, port, **_kwargs):  # noqa: ANN001
+        resolved.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    class Request:
+        resource_type = "document"
+
+        def __init__(self, url, previous=None):
+            self.url, self.redirected_from = url, previous
+
+        def is_navigation_request(self):
+            return True
+
+    class Page:
+        def route(self, _pattern, handler):
+            self.handler = handler
+
+        def set_default_timeout(self, _timeout):
+            pass
+
+        def goto(self, _url, **_kwargs):
+            previous = None
+            for n in range(MAX_REDIRECTS + 2):
+                request = Request(f"https://hop{n}.example/path?token=secret", previous)
+                route = SimpleNamespace(
+                    continue_=lambda request=request: visited.append(request.url),
+                    abort=lambda *_args: visited.append("aborted"),
+                )
+                self.handler(route, request)
+                previous = request
+            raise RuntimeError("navigation aborted at https://hop6.example/path?token=secret")
+
+        def screenshot(self, **_kwargs):
+            raise AssertionError("redirect failure must stop before a screenshot")
+
+        def evaluate(self, *_args):
+            raise AssertionError("redirect failure must stop before evaluation")
+
+    page = Page()
+    context = SimpleNamespace(clear_cookies=lambda: None, new_page=lambda: page, close=lambda: None)
+    browser = SimpleNamespace(new_context=lambda **_kwargs: context, close=lambda: None)
+    playwright = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_kwargs: browser))
+
+    class Manager:
+        def __enter__(self):
+            return playwright
+
+        def __exit__(self, *_args):
+            return None
+
+    api = ModuleType("playwright.sync_api")
+    api.sync_playwright = Manager
+    monkeypatch.setitem(sys.modules, "playwright", ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
+    with pytest.raises(ValueError, match="too many redirects") as error:
+        capture_page("https://start.example/path", "phrase", root=tmp_path, resolver=resolver)
+    assert visited.count("aborted") == 1
+    assert resolved == ["start.example", *[f"hop{n}.example" for n in range(MAX_REDIRECTS + 2)]]
+    assert "token" not in str(error.value)
+
+
+def test_browser_stamp_and_card_cache_key_follow_chromium_templates_and_fonts(ctx_factory, tmp_path, monkeypatch):
+    from rushes.pipeline import cache_key, load_stages
+    from rushes.stages import cards as stage
+
+    executable = tmp_path / "chromium"
+    fake_pw = SimpleNamespace(chromium=SimpleNamespace(executable_path=str(executable)))
+
+    class Manager:
+        def __enter__(self):
+            return fake_pw
+
+        def __exit__(self, *_args):
+            return None
+
+    api = ModuleType("playwright.sync_api")
+    api.sync_playwright = Manager
+    monkeypatch.setitem(sys.modules, "playwright", ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", api)
+    monkeypatch.setattr(stage, "playwright_available", lambda: True)
+    monkeypatch.setattr(stage.importlib.metadata, "version", lambda _name: "1.2.3")
+    missing = stage.browser_info()
+    executable.write_bytes(b"browser")
+    present = stage.browser_info()
+    assert missing != present and not missing["chromium_exists"] and present["chromium_exists"]
+
+    template = tmp_path / "template"
+    runtime = tmp_path / "runtime"
+    fonts = tmp_path / "fonts"
+    brand = tmp_path / "brand"
+    for folder in (template, runtime, fonts, brand):
+        folder.mkdir()
+    (template / "index.html").write_text("v1")
+    (template / "params.json").write_text("{}")
+    (runtime / "rushes-motion.js").write_text("v1")
+    (fonts / "Inter.ttf").write_bytes(b"v1")
+    (brand / "Brand.ttf").write_bytes(b"v1")
+    monkeypatch.setattr(stage, "resolve", lambda _name: template)
+    monkeypatch.setattr(stage, "RUNTIME_DIR", runtime)
+    monkeypatch.setattr(stage, "FONTS_DIR", fonts)
+    monkeypatch.setattr(stage, "browser_info", lambda: present)
+    ctx = ctx_factory(**{"cards.enabled": True, "brand_values.font_dir": str(brand)})
+    st = load_stages()["cards"]
+    key = cache_key(ctx, st)
+    (template / "index.html").write_text("v2")
+    template_key = cache_key(ctx, st)
+    assert template_key != key
+    (brand / "Brand.ttf").write_bytes(b"v2")
+    assert cache_key(ctx, st) != template_key
+
+
+def test_cards_edits_copy_never_persists_a_url_query_token(ctx_factory, monkeypatch):
+    from rushes.artifacts import read_artifact
+    from rushes.stages.cards import cards_edits
+
+    ctx = ctx_factory()
+    monkeypatch.setattr(
+        ctx,
+        "edits",
+        lambda: {"cards": [{"phrase": "field note", "url": "https://example.com/note?token=secret#part"}]},
+    )
+    [path] = cards_edits(ctx)
+    assert "secret" not in path.read_text()
+    assert read_artifact(path, "edits_cards")["cards"] == [{"phrase": "field note", "url": "https://example.com/note"}]
 
 
 def test_missing_playwright_skips_with_exact_notice(ctx_factory, monkeypatch):
@@ -242,7 +454,7 @@ def test_missing_playwright_skips_with_exact_notice(ctx_factory, monkeypatch):
         },
     )
     monkeypatch.setattr(stage, "playwright_available", lambda: False)
-    assert run_stage(ctx, load_stages()["cards"])
+    assert not run_stage(ctx, load_stages()["cards"])
     doc = read_artifact(ctx.w("cards.json"), "cards")
     assert doc["cards"] == []
     assert doc["notice"]["fix"] == "pip install 'rushes[cards]' && playwright install chromium"

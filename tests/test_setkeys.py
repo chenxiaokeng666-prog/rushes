@@ -54,6 +54,14 @@ def test_dangerous_keys_are_not_safe(key):
     assert not is_safe_set_key(key)
 
 
+def test_source_card_network_keys_are_not_safe_for_remote_callers():
+    """Remote callers cannot activate cards or provide their external source URLs."""
+    from rushes.setkeys import is_safe_set_key
+
+    assert not is_safe_set_key("cards.enabled")
+    assert not is_safe_set_key("cards.sources")
+
+
 def test_sound_keys_are_safe_and_the_library_path_is_not():
     from rushes.schema import SPEC
     from rushes.setkeys import is_safe_set_key
