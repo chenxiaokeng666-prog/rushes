@@ -338,3 +338,30 @@ def test_mix_sfx_places_each_sound_on_its_event(pack):
     nz = np.flatnonzero(np.abs(out[:, 0]) > 1e-6)
     assert abs(nz[0] / SR - 2.0) < 0.002 and recs[0]["gain_db"] < 0
     assert np.allclose(out[:, 0], out[:, 1])
+
+
+def test_small_room_tone_pool_falls_back_to_the_pack(pack):
+    """A take with almost no clean pauses would loop a few grains into an audible cycle: the pack's air instead."""
+    dur = 12.0
+    words = [(round(0.1 + 0.4 * i, 3), round(0.1 + 0.4 * i + 0.36, 3)) for i in range(28)]  # gaps of 40 ms only
+    rng = np.random.default_rng(5)
+    voice = _speechy(words, dur) + (rng.standard_normal(round(dur * SR)) * 10 ** (-50 / 20)).astype(np.float32)
+    amb = sf.read(str(pack / "room-air.flac"), dtype="float32", always_2d=True)[0]
+    _, info = ss.ambience_bed("auto", voice, SR, words, -48.0, amb)
+    assert info["source"] == "pack" and "clean room tone" in info["fallback"]
+
+
+def test_seeded_room_tone_has_no_fixed_cycle():
+    from rushes.audio.chain import room_tone
+
+    rng = np.random.default_rng(2)
+    x = (rng.standard_normal(SR * 4) * 0.01).astype(np.float32)
+    x[: SR // 2] *= 0.1  # a quiet half second: the pool
+    a = room_tone(x, SR, None, seconds=6.0)
+    b = room_tone(x, SR, None, seconds=6.0, seed=7)
+    info: dict = {}
+    room_tone(x, SR, None, seconds=1.0, info=info)
+    period = info["grains"] * round(0.025 * SR)  # time order: the pool repeats exactly
+    assert np.allclose(a[SR : SR + 4800], a[SR + period : SR + period + 4800])
+    assert not np.allclose(b[SR : SR + 4800], b[SR + period : SR + period + 4800])
+    assert abs(ss.rms_db(a) - ss.rms_db(b)) < 1.0

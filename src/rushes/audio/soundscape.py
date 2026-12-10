@@ -36,6 +36,7 @@ XFADE_MAX = 2.0  # s: the longest crossfade between section tracks
 WORD_CLEAR = 0.05  # s: fades keep this far from a word
 LOOKAHEAD_TAU = 4.0  # the duck starts this many attack time constants before a word: fully down when it starts
 ROOMTONE_MAX_GAIN = 12.0  # dB: the most the take's own room tone may be raised to the ambience level
+ROOMTONE_MIN_POOL = 1.0  # s: less unique room tone than this loops with an audible cycle: the pack's air instead
 
 SFX_STYLES = {
     "subtle": {
@@ -512,17 +513,24 @@ def ambience_bed(
         return None, info | {"source": None}
     src = None
     if mode in ("auto", "roomtone"):
-        rt = room_tone(voice, sr, words or None, seconds=n / sr)
+        pool: dict = {}
+        rt = room_tone(voice, sr, words or None, seconds=n / sr, seed=7, info=pool)
         lv = rms_db(rt) if rt.any() else -120.0
         gain = level_db - lv
-        info |= {"roomtone_dbfs": round(lv, 1), "roomtone_gain_db": round(gain, 1)}
-        if mode == "roomtone" or gain <= ROOMTONE_MAX_GAIN:
+        info |= {"roomtone_dbfs": round(lv, 1), "roomtone_gain_db": round(gain, 1), "roomtone_pool_s": pool.get("unique_s", 0.0)}
+        small = pool.get("unique_s", 0.0) < ROOMTONE_MIN_POOL
+        if mode == "roomtone" or (gain <= ROOMTONE_MAX_GAIN and not small):
             g = min(gain, ROOMTONE_MAX_GAIN) if mode == "roomtone" else gain
             r = np.roll(rt, len(rt) // 2) if len(rt) > 1 else rt
             src = np.stack([rt, r], 1) * undb(g)
             info["source"] = "roomtone"
             if g < gain:
                 info["short_db"] = round(gain - g, 1)
+        elif small:
+            info["fallback"] = (
+                f"the take has only {pool.get('unique_s', 0.0):g} s of clean room tone (a loop needs {ROOMTONE_MIN_POOL:g} s "
+                "without an audible cycle)"
+            )
         else:
             info["fallback"] = f"the take's room tone sits {gain:.0f} dB under the level (at most {ROOMTONE_MAX_GAIN:g})"
     if src is None:
