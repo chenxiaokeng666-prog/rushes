@@ -29,6 +29,7 @@ from ..contract import RushesError
 from ..engines.ports import BoundEngine
 from ..engines.thumbnail_render import ThumbReq, font_file
 from ..models import degraded
+from ..phrases import NEUTRAL_TITLE
 from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..templates import BUILTIN_DIR, FONTS_DIR, load_spec, resolve
 from ..templates.lint import lint_template
@@ -196,10 +197,10 @@ def _text(ctx: Ctx, T: dict) -> str:
         tt = read_artifact(ctx.w("thumb_text.json"), "thumb_text") if ctx.w("thumb_text.json").exists() else []
         if tt:
             text = tt[0]
-        else:  # no model copy: the title, if short enough to read at feed size
+        else:  # no text from package: the title, if short enough to read at feed size (never the neutral title)
             meta = read_artifact(ctx.o("meta.json"), "meta") if ctx.o("meta.json").exists() else {}
             title = (meta.get("snippet") or {}).get("title", "")
-            text = title if len(title.split()) <= int(T["max_words"]) else ""
+            text = title if len(title.split()) <= int(T["max_words"]) and title != NEUTRAL_TITLE else ""
     return " ".join(text.split()[: int(T["max_words"])])
 
 
@@ -253,6 +254,11 @@ def _grab(src: str, t: float, dst: Path) -> Path:
     outputs=["out/thumbnails.json"],
     tool="ffmpeg",
     engine="thumbnails",
+    needs=[
+        *(f"work/{n}.json" for n in ("edl", "ingest", "analysis", "thumb_text", "redact", "words")),
+        "out/meta.json",
+    ],
+    writes=["work/thumbs/**", f"work/{MATTE_FP}", "out/thumbnail_*.jpg"],
 )
 def thumbnails(ctx: Ctx) -> None:
     """Real frames, real cut-outs, HTML templates; every candidate scored at feed size and ranked."""

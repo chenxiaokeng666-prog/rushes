@@ -11,26 +11,28 @@ minor release.
 
 | Command | Tier | Arguments | Flags | What it does |
 |---|---|---|---|---|
-| `run` | stable | `take` | `--events` `--force` `--from` `--hardware` `--height` `--json` `--no-signoff` `--only` `--out` `--profile` `--profile-path` `--set` `--tier` `--to` `-p` | run the pipeline on a take folder |
+| `run` | stable | `take` | `--events` `--force` `--from` `--hardware` `--height` `--json` `--no-signoff` `--only` `--out` `--profile` `--profile-path` `--serial` `--set` `--tier` `--to` `-p` | run the pipeline on a take folder |
 | `draft` | beta | `take` | `--force` `--hardware` `--height` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | fast review proxy (480p/720p, no matte/skin/bokeh, placeholder graphics) in work/draft/, never out/ |
 | `status` | stable | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | stage table for a take |
 | `stages` | beta | - | `--json` | list stages |
-| `profile` | stable | `action` `name` `other` | `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate or create profiles |
-| `doctor` | stable | - | `--accel` `--json` `--profile` `--wake-remote` | detect hardware, accelerators and tools |
+| `profile` | stable | `action` `name` `other` | `--answers` `--ask` `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate, create or suggest profiles |
+| `doctor` | stable | `run` | `--accel` `--json` `--profile` `--wake-remote` | detect hardware, accelerators and tools |
 | `deps` | beta | `action` `ids` | `--dir` `--fail-outdated` `--json` `--tier` `--to` | component registry: check for updates, bump pins, generate docs |
 | `models` | beta | `action` `id` | `--accept-licence` `--core` `--json` | model weights: list, fetch (the only network use, hash-verified), path |
+| `showcase` | beta | `run` | `--json` `--layers` `--length` `--out` | build a deterministic layer-by-layer reel from a passed run |
+| `examples` | beta | `action` `slug` `run` | `--json` | reproducible examples: list, fetch public media by hash, or check a run |
 | `tools` | beta | `action` `tool` | `--force` `--json` `--yes` | pinned Node tools: install (the only network use besides models fetch) or status |
 | `publish` | stable | `take` | `--confirm-public` `--dry-run` `--hardware` `--json` `--out` `--privacy` `--profile` `--profile-path` `--set` `--short` `-p` | upload the passed master (private by default; privacy read back) |
 | `review` | beta | `take` | `--frames` `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | write out/review/: contact sheet, a filmstrip + waveform at each cut, gate table, transcript |
 | `signoff` | beta | `action` `take` | `--hardware` `--json` `--note` `--out` `--profile` `--profile-path` `--sample` `--set` `-p` | sign off cut, look, then package for the current stage keys (the render gate), or show status |
 | `review-pack` | beta | `take` | `--dest` `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | write work/draft/review.json + review.md: cuts, chapters, captions, graphics, overlays with stable decision ids |
-| `feedback` | beta | `action` `take` | `--dry-run` `--force` `--hardware` `--json` `--out` `--profile` `--profile-path` `--propose` `--set` `-p` | apply <take>/feedback.json (approve / reject / change by decision id) to edits.json, each change with its id; a decision changed since review is a conflict: exit 0, listed in data.conflicts (check it) |
+| `feedback` | beta | `action` `take` | `--dry-run` `--file` `--force` `--hardware` `--json` `--out` `--profile` `--profile-path` `--propose` `--set` `-p` | apply <take>/feedback.json (approve / reject / change by decision id) to edits.json, each change with its id; a decision changed since review is a conflict: exit 0, listed in data.conflicts (check it). save --file checks a feedback document and writes it; show prints the current one |
 | `cache` | beta | `action` | `--hardware` `--json` `--max-gb` `--profile` `--profile-path` `--set` `-p` | per-piece range cache of heavy engines: info, or gc (prune least recently used) |
 | `bench` | beta | `stage` | `--backend` `--clip` `--crop` `--engines` `--frame` `--json` `--no-remote` `--out` `--seconds` `--seed-mask` `--sheet` `--start` | benchmark every engine and backend of a stage on a clip (matte: speed, memory, stability, halo) |
 | `qa` | beta | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | the QA verdict of a take's run (out/qa.json): pass, failed and warned gates |
 | `mcp` | beta | - | `--json` `--list` `--root` | serve the Rushes tools to an agent over MCP on stdio (spike; needs rushes[agent]) |
 | `agent` | beta | - | `--adapter` `--cwd` `--json` `--max-turns` `--model` `--prompt` `--script` `--timeout` | run your own logged-in agent CLI with the Rushes tools (spike) |
-| `serve` | beta | - | `--host` `--json` `--open` `--port` `--profile-path` `--root` `--ui` | local API and web UI for a folder of takes: 127.0.0.1 (or a private LAN address), session token |
+| `serve` | beta | - | `--host` `--json` `--new-token` `--open` `--port` `--profile-path` `--root` `--ui` | local API and web UI for a folder of takes: 127.0.0.1 (or a private LAN address), session token |
 | `contract` | beta | - | `--json` `--markdown` | the JSON contract: commands, flags, error kinds, exit codes |
 
 `rushes run --tier draft --json` is `rushes draft --json` under the `run` command: its `data` is the draft record
@@ -40,6 +42,7 @@ minor release.
 
 | Kind | Exit code | Meaning |
 |---|---|---|
+| `bad_input` | 2 | an input file, manifest or downloaded file failed validation |
 | `engine_unavailable` | 1 | no backend of the chosen engine can run here |
 | `gate_failed` | 1 | a quality gate failed; nothing is derived from the master |
 | `internal` | 1 | a bug: please report it |
@@ -62,8 +65,8 @@ With `--events -` stdout holds the events, then the envelope as the last line, o
 
 | Type | Fields |
 |---|---|
-| `run_start` | `stages` (in order), `take`, `outdir`, `profile` |
-| `start` | a stage starts: `stage`, `layer`, `index` of `of` |
+| `run_start` | `stages` (in order), `take`, `outdir`, `profile`, `mode` (serial / dag), `deps` (stage -> stages it waits for) |
+| `start` | a stage starts: `stage`, `layer`, `index` of `of`, `lane` (cpu, gpu:<backend>, remote:<machine>) |
 | `progress` | `fraction`, `piece` of `pieces`, `frames`, `fps`, `eta_s`, `message` (each when known) |
 | `preview` | a file to look at: `path` (relative to the run folder), `kind` (image / video), `piece` |
 | `gate` | one quality gate: `gate`, `ok`, `warn_only` |
@@ -74,4 +77,5 @@ With `--events -` stdout holds the events, then the envelope as the last line, o
 | `frame` | a live frame: `path` (work/live/<stage>.jpg), `kind` (frame / matte / overlay), `t_out`, `piece` |
 | `device` | where the stage's engine runs: `backend` (cpu, gpu:<backend>, remote:<machine>), `engine` |
 | `notice` | the stage goes on degraded: `kind` (warning / notice), `message`, `fix` (one command), `models` |
+| `waiting` | a stage cannot start yet: `waits_on` (missing inputs, `slot:<lane>`, `memory` or `placement`), `lane` |
 | `run_end` | `ok`, `failed` (the stage, or null), `secs`; a run that could not start (`locked`): `kind`, `message`, `fix` |

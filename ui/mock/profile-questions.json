@@ -1,0 +1,175 @@
+[
+ {
+  "id": "name",
+  "label": "Profile name",
+  "kind": "text",
+  "choices": [],
+  "default": "My Channel",
+  "help": "A name for this channel or video format."
+ },
+ {
+  "id": "base_profile",
+  "label": "Base profile",
+  "kind": "choice",
+  "choices": [
+   "talking-head",
+   "screen-tutorial",
+   "podcast-2cam",
+   "vlog",
+   "gameplay",
+   "short-vertical"
+  ],
+  "default": "talking-head",
+  "help": "The built-in format closest to the videos you make."
+ },
+ {
+  "id": "description",
+  "label": "Description",
+  "kind": "text",
+  "choices": [],
+  "default": "",
+  "help": "Optional one-line description of this profile."
+ },
+ {
+  "id": "brand_font_family",
+  "label": "Brand font family",
+  "kind": "text",
+  "choices": [],
+  "default": "",
+  "help": "Installed font family used by captions and thumbnails."
+ },
+ {
+  "id": "brand_font_file",
+  "label": "Brand font file",
+  "kind": "file",
+  "choices": [],
+  "default": "",
+  "help": "Optional .ttf, .otf or .ttc file; its containing folder becomes the profile font folder."
+ },
+ {
+  "id": "accent_colour",
+  "label": "Accent colour",
+  "kind": "colour",
+  "choices": [],
+  "default": "#ffd400",
+  "help": "Highlight colour as #RRGGBB."
+ },
+ {
+  "id": "caption_position",
+  "label": "Caption position",
+  "kind": "choice",
+  "choices": [
+   "top",
+   "middle",
+   "bottom"
+  ],
+  "default": "bottom",
+  "help": "Where captions sit."
+ },
+ {
+  "id": "caption_style",
+  "label": "Caption style",
+  "kind": "choice",
+  "choices": [
+   "clean",
+   "highlight"
+  ],
+  "default": "clean",
+  "help": "Clean phrases or active-word highlighting."
+ },
+ {
+  "id": "camoverlay_style",
+  "label": "Camera style",
+  "kind": "choice",
+  "choices": [
+   "rounded",
+   "circle",
+   "cutout"
+  ],
+  "default": "rounded",
+  "help": "Shape of the camera overlay when the base profile uses one."
+ },
+ {
+  "id": "camoverlay_corner",
+  "label": "Camera corner",
+  "kind": "choice",
+  "choices": [
+   "auto",
+   "left",
+   "right"
+  ],
+  "default": "auto",
+  "help": "Auto avoids busy screen areas; left or right holds that bottom corner."
+ },
+ {
+  "id": "audio_track",
+  "label": "Audio track",
+  "kind": "text",
+  "choices": [],
+  "default": "auto",
+  "help": "Audio stream title text or a zero-based stream index."
+ },
+ {
+  "id": "ambience",
+  "label": "Room ambience",
+  "kind": "boolean",
+  "choices": [
+   true,
+   false
+  ],
+  "default": true,
+  "help": "Keep a light automatic room ambience bed."
+ },
+ {
+  "id": "pacing",
+  "label": "Pacing",
+  "kind": "choice",
+  "choices": [
+   "calm",
+   "natural",
+   "tight"
+  ],
+  "default": "natural",
+  "help": "How firmly pauses are tightened."
+ },
+ {
+  "id": "intro",
+  "label": "Intro",
+  "kind": "file",
+  "choices": [],
+  "default": "",
+  "help": "Optional intro clip path."
+ },
+ {
+  "id": "outro",
+  "label": "Outro",
+  "kind": "file",
+  "choices": [],
+  "default": "",
+  "help": "Optional outro clip path."
+ },
+ {
+  "id": "render_fps",
+  "label": "Frame rate",
+  "kind": "number",
+  "choices": [],
+  "default": null,
+  "help": "Optional output frame rate; blank follows the base profile."
+ },
+ {
+  "id": "render_width",
+  "label": "Width",
+  "kind": "integer",
+  "choices": [],
+  "default": null,
+  "help": "Optional output width in pixels."
+ },
+ {
+  "id": "render_height",
+  "label": "Height",
+  "kind": "integer",
+  "choices": [],
+  "default": null,
+  "help": "Optional output height in pixels."
+ }
+]

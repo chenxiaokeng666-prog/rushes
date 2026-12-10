@@ -1,0 +1,6 @@
+{
+  "decisions": [
+    {"id": "cut:1111111111", "stage": "cut"},
+    {"id": "move:2222222222", "stage": "moves"}
+  ]
+}

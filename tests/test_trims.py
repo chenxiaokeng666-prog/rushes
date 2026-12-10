@@ -219,7 +219,7 @@ def takes(draw):
 
 
 def run_cut(words, duration, fps=30.0):
-    from rushes.stages.cut import merge_small, place, snap
+    from rushes.stages.cut import drop_slivers, merge_small, place, snap
     from rushes.stages.transcribe import sentences_from_words
 
     E = {"max_pause": 0.75, "pre_roll": 0.25, "post_roll": 0.32, "min_piece": 0.6, "max_cuts_per_min": 99}
@@ -233,9 +233,10 @@ def run_cut(words, duration, fps=30.0):
     trims.annotate(found, "main")
     trims.refine(found, words, env, 0.01, min_gap=0.12, max_pause=0.75)
     pieces, removed = trims.apply(words, kept, sents, E, found, duration)
-    pieces = merge_small(pieces, E, [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"])
+    forbidden = [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
+    pieces = merge_small(pieces, E, forbidden)
     snap(pieces, fps, duration)
-    pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
+    pieces = drop_slivers(pieces, [w for w in words if w["i"] not in removed], fps, duration, forbidden)
     pieces = place(pieces, fps) if pieces else []
     return found, pieces, removed
 
@@ -342,6 +343,45 @@ def test_cut_removes_filler_and_writes_trims(tmp_path):
     assert tr["kinds"] == ["filler"] and tr["removed_s"] > 0.4
 
 
+@pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="needs ffmpeg")
+def test_cut_plans_intro_frames_from_the_conformed_video_not_an_audio_tail(tmp_path):
+    import subprocess
+
+    from rushes.stages.cut import build_edl
+
+    intro = tmp_path / "intro.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x36:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            str(intro),
+        ],
+        check=True,
+    )
+    ctx = make_ctx(
+        tmp_path,
+        **{"intro.place": "after_hook", "render.intro": str(intro), "render.export_timeline": False},
+    )
+    edl = build_edl(ctx)
+    assert edl["intro"]["frames"] == 60
+
+
 def test_veto_in_edits_keeps_that_filler(tmp_path):
     from rushes.artifacts import read_artifact
     from rushes.stages.cut import build_edl
@@ -380,6 +420,112 @@ def test_unaligned_words_never_cut_inside_sentences(tmp_path):
     assert len(edl["pieces"]) == 1
 
 
+def test_unaligned_trims_warn_with_a_notice_and_the_fix(tmp_path):
+    """Findings #34/#37: a filler cut skipped for want of aligned word times is a loud notice, never a silent log. The
+    fix comes from transcribe.json ``align`` (what blocked the aligner); without it, the re-run is named."""
+    import io
+
+    from rushes.events import Events
+    from rushes.stages.cut import build_edl
+
+    def notices(ctx):
+        sink = io.StringIO()
+        ctx.events = Events(sinks=[sink], throttle_s=0.0, work_file=False)
+        ctx.events.start_run(ctx.outdir, ["cut"], take="take", profile="t")
+        ctx.events.stage_start("cut")
+        ctx.stage = "cut"
+        build_edl(ctx)
+        build_edl(ctx)  # twice in one run: one notice
+        evs = [json.loads(x) for x in sink.getvalue().splitlines() if x.strip()]
+        return [e for e in evs if e["type"] == "notice"]
+
+    ctx = make_ctx(tmp_path / "a", timing="asr", **{"cut.fillers": "remove"})
+    (n,) = notices(ctx)
+    assert n["kind"] == "warning" and n["stage"] == "cut" and "filler" in n["message"]
+    assert "--from transcribe" in n["fix"] and "doctor" in n["fix"]  # a transcript from before the record
+    assert "pip" not in n["fix"] and "models fetch" not in n["fix"]  # #37: never name what may not be missing
+    ctx = make_ctx(tmp_path / "b", timing="asr", **{"cut.fillers": "remove"})
+    rec = {"missing": ["wav2vec2-base-960h-onnx"], "problem": "model not fetched", "fix": "rushes models fetch --core"}
+    rec |= {"rerun": True, "level": "warning"}
+    tr = {"schema": "rushes.transcribe/1", "engine": "whisper.cpp", "timing": "asr", "align": rec}
+    ctx.w("transcribe.json").write_text(json.dumps(tr))
+    (n,) = notices(ctx)
+    assert n["fix"].startswith("rushes models fetch --core, then") and n["models"] == rec["missing"]
+    assert "pip" not in n["fix"]  # #37: only the model is missing, so only the model is named
+    assert "model not fetched" in n["message"]
+    ctx = make_ctx(tmp_path / "c", timing="asr", **{"cut.fillers": "remove"})
+    ctx.w("transcribe.json").write_text(json.dumps(tr))
+    ctx.model_notices.add("rushes models fetch --core")  # analyze's face-model notice: same fix, other subject
+    assert len(notices(ctx)) == 1
+    ctx = make_ctx(tmp_path / "d", timing="asr", **{"cut.fillers": "remove"})
+    rec = {"problem": "no word aligner for language 'de'", "fix": 'set cut.fillers = "keep"'}
+    rec |= {"rerun": False, "level": "notice"}
+    ctx.w("transcribe.json").write_text(json.dumps({**tr, "align": rec}))
+    (n,) = notices(ctx)
+    assert n["kind"] == "notice" and n["fix"] == rec["fix"]  # nothing to re-run: the fix as recorded
+    assert "models" not in n  # no model is missing
+
+
+def test_unaligned_trims_advice_follows_the_setting_without_a_record(tmp_path):
+    """Review: an older cached transcript has no ``align`` record; the advice must fit transcribe.align and the
+    language, not always say pip install."""
+    import io
+
+    from rushes.events import Events
+    from rushes.stages.cut import build_edl
+
+    def notice(**values):
+        ctx = make_ctx(tmp_path / str(len(list(tmp_path.iterdir()))), timing="asr", **{"cut.fillers": "remove", **values})
+        sink = io.StringIO()
+        ctx.events = Events(sinks=[sink], throttle_s=0.0, work_file=False)
+        ctx.events.start_run(ctx.outdir, ["cut"], take="take", profile="t")
+        ctx.events.stage_start("cut")
+        ctx.stage = "cut"
+        build_edl(ctx)
+        (n,) = [e for e in (json.loads(x) for x in sink.getvalue().splitlines() if x.strip()) if e["type"] == "notice"]
+        return n
+
+    n = notice(**{"transcribe.align": "none"})
+    assert 'transcribe.align = "auto"' in n["fix"] and "pip install" not in n["fix"] and "doctor" in n["fix"]
+    n = notice(**{"transcribe.language": "de", "cut.filler_words": ["uh"]})  # German lists no "uh"
+    assert n["kind"] == "notice" and 'cut.fillers = "keep"' in n["fix"] and "pip" not in n["fix"]
+    n = notice(**{"transcribe.language": "de", "transcribe.align": "none", "cut.filler_words": ["uh"]})
+    assert n["kind"] == "notice" and "transcribe.align" not in n["fix"]  # review round 3: the language comes first
+    n = notice(**{"transcribe.language": "en"})
+    assert n["kind"] == "warning" and "--from transcribe" in n["fix"] and "pip" not in n["fix"]
+
+
+def test_unaligned_trims_recomputes_incomplete_legacy_record(tmp_path):
+    """An old align record does not override the current language, but its model id remains event metadata."""
+    import io
+
+    from rushes import align
+    from rushes.events import Events
+    from rushes.stages.cut import build_edl
+
+    ctx = make_ctx(
+        tmp_path,
+        timing="asr",
+        **{"cut.fillers": "remove", "cut.filler_words": ["uh"], "transcribe.align": "none", "transcribe.language": "de"},
+    )
+    legacy = {
+        "schema": "rushes.transcribe/1",
+        "engine": "whisper.cpp",
+        "timing": "asr",
+        "align": {"problem": "transcribe.align = none", "fix": 'set transcribe.align = "auto"', "model": align.MODEL_ID},
+    }
+    ctx.w("transcribe.json").write_text(json.dumps(legacy))
+    sink = io.StringIO()
+    ctx.events = Events(sinks=[sink], throttle_s=0.0, work_file=False)
+    ctx.events.start_run(ctx.outdir, ["cut"], take="take", profile="t")
+    ctx.events.stage_start("cut")
+    ctx.stage = "cut"
+    build_edl(ctx)
+    (notice,) = [e for e in (json.loads(x) for x in sink.getvalue().splitlines() if x.strip()) if e["type"] == "notice"]
+    assert notice["kind"] == "notice" and "transcribe.align" not in notice["fix"]
+    assert notice["models"] == [align.MODEL_ID]
+
+
 def test_sample_take_keys_off_unchanged(sample_take, tmp_path, monkeypatch):
     """The CC0 sample take with the base keys: trims are listed but the EDL is what the cut built before W1."""
     from rushes.pipeline import Ctx
@@ -389,6 +535,7 @@ def test_sample_take_keys_off_unchanged(sample_take, tmp_path, monkeypatch):
 
     prof = load("talking-head", hardware="cpu")
     prof.values.update(KEYS_OFF)
+    prof.values.update({"cut.max_pause": 0.75, "cut.pre_roll": 0.25, "cut.post_roll": 0.32})  # the pacing of that golden
     ctx = Ctx(take=sample_take, outdir=tmp_path / "run", profile=prof)
     words = read_sidecar(sample_take / "transcript.json")
     for i, w in enumerate(words):
@@ -558,11 +705,27 @@ def test_trim_joins_count_apart_from_cuts_per_minute():
     assert any("cuts per minute" in w for w in validate(pieces, words, set(range(14)), sents, E, removed, spans)[1])
 
 
+def test_frame_snap_drops_pause_sliver_from_random_subset_regression():
+    from rushes.stages.cut import drop_slivers, snap, validate
+    from rushes.stages.transcribe import sentences_from_words
+
+    words = words_of([("we", 0.27 + 0.52 * i, 0.77 + 0.52 * i) for i in range(6)])
+    duration = 3.87
+    sents = sentences_from_words(words)
+    removed = set(range(5))
+    pieces = [{"src0": 0.0, "src1": 0.07, "sids": [0]}, {"src0": 2.84, "src1": 3.69, "sids": [0]}]
+    snap(pieces, 30.0, duration)
+    pieces = drop_slivers(pieces, [words[5]], 30.0, duration, forbidden=[(0.07, 2.84)])
+    assert pieces == [{"src0": 2.8333, "src1": 3.7, "sids": [0]}]
+    E = {"max_pause": 0.75, "max_cuts_per_min": 99}
+    assert validate(pieces, words, {0}, sents, E, removed)[0] == []
+
+
 @settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(takes(), st.data())
 def test_property_random_kept_subsets_validate(take, data):
     """Any subset of kept sentences, trims on: the validator finds nothing to reject."""
-    from rushes.stages.cut import merge_small, place, snap, validate
+    from rushes.stages.cut import drop_slivers, merge_small, place, snap, validate
     from rushes.stages.transcribe import sentences_from_words
 
     words, duration = take
@@ -583,7 +746,8 @@ def test_property_random_kept_subsets_validate(take, data):
     forbidden += [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
     pieces = merge_small(pieces, E, forbidden)
     snap(pieces, 30.0, duration)
-    pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
+    kept_words = [w for w in words if sent_of.get(w["i"]) in kept and w["i"] not in removed]
+    pieces = drop_slivers(pieces, kept_words, 30.0, duration, forbidden)
     if not pieces:
         return
     pieces = place(pieces, 30.0)
@@ -599,7 +763,9 @@ def test_cut_fingerprint_leaves_out_the_review_pack():
     # what cut fingerprints beyond the common core every stage has (ingest's set): its own module, the lint it
     # always used, and W1's two leaves; an absolute count breaks whenever main grows the core
     extra = set(mods) - set(fingerprint_modules("rushes.stages.ingest"))
-    assert extra <= {"rushes.stages.cut", "rushes.lint", "rushes.trims", "rushes.decision_id"}, extra
+    assert extra <= {"rushes.stages.cut", "rushes.lint", "rushes.trims", "rushes.edges", "rushes.decision_id", "rushes.intro"}, (
+        extra
+    )
     import rushes.decision_id as leaf
 
     assert "from ." not in Path(leaf.__file__).read_text()  # a leaf: standard library only

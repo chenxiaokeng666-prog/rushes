@@ -1,6 +1,6 @@
 # Stage reference
 
-Rushes turns raw footage into a finished video in 18 stages plus an explicit `publish` command. Each stage has one job, reads a fixed set of profile keys, writes named files, and is cached on exactly those inputs. Edit one key and re-run: only the stages that read it (and the stages downstream of their outputs) run again.
+Rushes turns raw footage into a finished video in ordered stages plus an explicit `publish` command. Each stage has one job, reads a fixed set of profile keys, writes named files, and is cached on exactly those inputs. Edit one key and re-run: only the stages that read it (and the stages downstream of their outputs) run again.
 
 Every run writes to `<take>/_rushes/<profile>/`:
 
@@ -25,15 +25,17 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | scan | safety | Looks for secrets and personal data in what the edit keeps. | Simple | [scan](scan.md) |
 | picture | picture | Plans layout, fit, denoise, LUT and grade. | Simple | [picture](picture.md) |
 | broll | picture | B-roll inserts: short clips (a screen recording, a data animation) over the A-roll where their phrases are spoken; the voice goes on, the speaker can sit in the camoverlay card over them. Each span a vetoable `broll:` decision. | Full (v0.3) | [broll](broll.md) |
+| layout | picture | Presenter appearances: the camera full frame for the hook, opinions, section edges and the close of a screen recording, the screen with the card elsewhere; whole sentences, a target share, every beat a vetoable, movable `layout:` decision. | Full (v0.3) | [layout](layout.md) |
 | audio | picture | Cuts, cleans and levels the voice to a loudness target; mixes the soundscape's music and ambience beds ([soundscape](soundscape.md)). | Full (with roadmap items) | [audio](audio.md) |
 | matte | picture | Soft subject alpha per kept piece with a face (matte port: BiRefNet or MediaPipe + temporal filter). Off by default. | Full (v0.2) | [matte](matte.md) |
 | skin | picture | Very faint deterministic skin evening on the face (frequency separation, guided filter, redness pull; never generative). Off by default. | Full (v0.2) | [skin](skin.md) |
 | bokeh | picture | Background blur behind the subject like a fast lens: clean plate, disc kernels in linear light, edge decontamination, subject bit-exact. Off by default. | Full (v0.2) | [bokeh](bokeh.md) |
 | moves | picture | Camera moves on the base picture: slow push-ins toward the face, punch-ins that hide jump cuts (alternating framing), Ken Burns on screen pieces; crop + one scale, sub-pixel, never on overlays. `subtle` by default. | Full (v0.3) | [moves](moves.md) |
-| camoverlay | picture | The camera over the screen in the calmer bottom corner (rounded, circle or cut-out), registered as overlays so captions and graphics avoid it. Off by default; on in screen-tutorial. | Full (v0.2) | [camoverlay](camoverlay.md) |
+| camoverlay | picture | The camera over the screen, placed from face direction with a busyness tie-break or pinned to an explicit corner (rounded, circle or cut-out), registered as overlays so captions and graphics avoid it. Off by default; on in screen-tutorial. | Full (v0.2) | [camoverlay](camoverlay.md) |
 | graphics | picture | Lower third, link, chapter and end cards as alpha clips (HyperFrames, pinned, telemetry off) placed clear of the face. Off by default; on in screen-tutorial. | Full (v0.2) | [graphics](graphics.md) |
+| chapterstrip | picture | Small current-chapter label in a selected corner, hidden for the opening hook, cards, full-screen B-roll and Shorts. Off by default. | Full (v0.3) | [chapter strip](chapter-strip.md) |
 | captions | picture | Readable caption chunks, styled ASS for burn-in, SRT and VTT. | Full | [captions](captions.md) |
-| sfx | picture | Soft SFX on graphic entrances, screen transitions and punch-ins, capped per minute, licence-checked; mixed after the picture layers exist. Off in base; subtle in talking-head and screen-tutorial. | Full (v0.3) | [soundscape](soundscape.md) |
+| sfx | picture | Soft SFX limited to configured picture-event groups, licence-checked and mixed after the picture layers exist. Off in base; talking-head and screen-tutorial default to graphics only, capped at one per minute. | Full (v0.3) | [soundscape](soundscape.md) |
 | render | picture | Renders the master in one ffmpeg pass. | Full | [render](render.md) |
 | qa | gate | Deterministic gates on the master. | Full | [qa](qa.md) |
 | package | derived | Title variants, description, chapters, tags, upload metadata. | Simple | [package](package.md) |
@@ -48,7 +50,7 @@ Stages run in this order, most fundamental first.
 1. **source**: ingest, analyze.
 2. **words**: transcribe, retakes, plan, cut. These decide what is said and what is kept.
 3. **safety**: scan. It runs on what is kept, before any picture work.
-4. **picture**: picture, audio, matte, skin, bokeh, camoverlay, graphics, captions, render. These build the master.
+4. **picture**: picture, broll, audio, matte, skin, bokeh, moves, camoverlay, graphics, chapterstrip, captions, sfx, render. These build the master.
 5. **gate**: qa. A failed gate stops the run.
 6. **derived**: package, thumbnails, shorts. `publish` is a separate command and never runs by itself.
 

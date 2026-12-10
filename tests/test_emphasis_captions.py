@@ -50,6 +50,17 @@ def test_salience_reasons_make_key_term_candidates():
     assert "central recommendation" in card["reason"] and "ROLLOUT" in card["text"]
 
 
+def test_plan_salience_cues_make_key_term_candidates():
+    from rushes.stages.captions import emphasis_candidates
+
+    ws = words("But it turns out the rollout works")
+    got = emphasis_candidates(
+        ws,
+        salience=[{"id": 4, "score": 0.7, "reason": "turn", "cues": ["turns out"], "source": "rules"}],
+    )
+    assert any(c["rule"] == "salience" and c["accent"] == "turns" and c["reason"] == "salience: turn" for c in got)
+
+
 def test_density_spacing_and_card_blockers_are_deterministic():
     from rushes.stages.captions import select_emphasis
 

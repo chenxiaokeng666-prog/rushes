@@ -86,6 +86,19 @@
       "videotoolbox"
      ]
     },
+    "encode": {
+     "type": "string",
+     "description": "Delivery encoder, apart from hardware.accel (which places models): auto = the best working encoder on this machine (an encoder-only accel such as vaapi first), whatever hardware.accel says; cpu = libx264/libx265/SVT-AV1; a named one falls back to the CPU when its probe fails.",
+     "enum": [
+      "auto",
+      "cpu",
+      "cuda",
+      "vaapi",
+      "qsv",
+      "amf",
+      "videotoolbox"
+     ]
+    },
     "codec": {
      "type": "string",
      "description": "Delivery video codec for the master.",
@@ -104,6 +117,19 @@
     "max_memory_gb": {
      "type": "number",
      "description": "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower).",
+     "minimum": 0
+    },
+    "schedule": {
+     "type": "string",
+     "description": "How a run orders its stages (ADR 0020): dag = each stage starts as soon as its inputs exist, independent stages run at once; serial = one at a time in the listed order (debugging). rushes run --serial and RUSHES_SERIAL=1 also force serial.",
+     "enum": [
+      "dag",
+      "serial"
+     ]
+    },
+    "parallel": {
+     "type": "integer",
+     "description": "Stages that may run at once on this machine's CPU (a local GPU and each remote worker run one at a time; hardware.max_memory_gb bounds the sum). 0 = auto: a quarter of the cores, 1 to 4.",
      "minimum": 0
     },
     "remote": {
@@ -182,6 +208,10 @@
     "cam": {
      "type": "string",
      "description": "Glob for a separate camera file (picture-in-picture layouts); empty = none."
+    },
+    "cam_as_main_when_alone": {
+     "type": "boolean",
+     "description": "Use a file matched by ingest.cam as the main video when it is the take's only non-B-roll video. Off by default so profiles that require gameplay or screen footage still fail when only a camera file exists."
     },
     "audio": {
      "type": "string",
@@ -337,7 +367,35 @@
     },
     "llm": {
      "type": "boolean",
-     "description": "Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps)."
+     "description": "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose chapters and the topic line; it picks sentence ids, code supplies timestamps and validates every title. No tier or no valid proposal: the rules result."
+    }
+   }
+  },
+  "chapters": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "strip": {
+     "type": "boolean",
+     "description": "Show the current chapter as a small, always-on corner label after the opening hook."
+    },
+    "strip_corner": {
+     "type": "string",
+     "description": "Corner for the chapter strip.",
+     "enum": [
+      "top-left",
+      "top-right",
+      "bottom-left",
+      "bottom-right"
+     ]
+    },
+    "strip_style": {
+     "type": "string",
+     "description": "Chapter strip appearance: a translucent pill or plain text with a soft shadow.",
+     "enum": [
+      "pill",
+      "plain"
+     ]
     }
    }
   },
@@ -369,6 +427,43 @@
      "type": "number",
      "description": "Seconds kept after speech ends (beat).",
      "minimum": 0
+    },
+    "lead_in": {
+     "type": "number",
+     "description": "Quiet kept before the first word of the video (s): the lead-in beat. Taken from the source's room before the voice, never before the scene start; 0 starts on the first breath.",
+     "minimum": 0,
+     "maximum": 5
+    },
+    "tail": {
+     "type": "number",
+     "description": "Quiet kept after the last word of the video (s): the tail beat. Taken from the source after the voice, never into speech the cut removes or past the source's end.",
+     "minimum": 0,
+     "maximum": 5
+    },
+    "lead_pad": {
+     "type": "boolean",
+     "description": "Where the source has less room before the first word than lead_in, hold the first picture (silent) for the rest of the lead-in, joined in front of the edit like an intro. false = fade the picture up instead (edge_fade)."
+    },
+    "key_pause": {
+     "type": "number",
+     "description": "A pause after a key point (a question, a stressed return; the plan's salience when there is one) up to this long (s) is kept whole, so emphasis lands; keep it at or under qa.max_pause.",
+     "minimum": 0
+    },
+    "key_post": {
+     "type": "number",
+     "description": "A longer pause after a key point is tightened to this much quiet after the last word (s), not post_roll.",
+     "minimum": 0
+    },
+    "end_complete_within_s": {
+     "type": "number",
+     "description": "The edit never ends on a sentence without terminal punctuation (the source stopped mid-sentence) when a complete sentence ended within this many seconds before it: it ends there instead, plus the tail beat, and says so in the review warnings. 0 = off.",
+     "minimum": 0
+    },
+    "edge_fade": {
+     "type": "number",
+     "description": "Where the source has less room than lead_in or tail, the picture fades up from / down to black over this long (s) instead; 0 = never fade.",
+     "minimum": 0,
+     "maximum": 5
     },
     "min_piece": {
      "type": "number",
@@ -760,7 +855,7 @@
     },
     "music_under_db": {
      "type": "number",
-     "description": "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range).",
+     "description": "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range; talking-head and screen-tutorial default to 24).",
      "minimum": 12,
      "maximum": 40
     },
@@ -776,7 +871,7 @@
     },
     "ambience": {
      "type": "string",
-     "description": "A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
+     "description": "A continuous room bed in gaps, ducked another 24 dB under actual speech, so no cut drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
      "enum": [
       "auto",
       "roomtone",
@@ -786,22 +881,35 @@
     },
     "ambience_db": {
      "type": "number",
-     "description": "Level of the ambience bed (dBFS RMS per channel).",
+     "description": "Level of the ambience bed in gaps (dBFS RMS per channel; base defaults to -58, just below the -55 pause-floor ceiling).",
      "minimum": -60,
      "maximum": -40
     },
     "sfx": {
      "type": "string",
-     "description": "Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a click on punch-ins; energetic = also on push-ins, a little louder; off.",
+     "description": "Sound design on the picture-event groups allowed by sfx_on. Taste rule: sound supports, never distracts. subtle uses soft whooshes and clicks; energetic also supports push-ins and Ken Burns moves; off.",
      "enum": [
       "subtle",
       "energetic",
       "off"
      ]
     },
+    "sfx_on": {
+     "type": "array",
+     "description": "Picture-event groups allowed to carry SFX: graphics, transitions (camera-overlay entrances), or moves (punch-ins, push-ins and Ken Burns). The default is graphics only; camera moves stay silent.",
+     "items": {
+      "type": "string",
+      "enum": [
+       "graphics",
+       "transitions",
+       "moves"
+      ]
+     },
+     "uniqueItems": true
+    },
     "sfx_max_per_min": {
      "type": "integer",
-     "description": "At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8).",
+     "description": "At most this many SFX in any 60 s (base defaults to 1; 0 = the style's: subtle 4, energetic 8).",
      "minimum": 0,
      "maximum": 30
     },
@@ -935,7 +1043,7 @@
    "properties": {
     "enabled": {
      "type": "boolean",
-     "description": "Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face."
+     "description": "Designed cards (lower third, link cards, chapter cards, subscribe, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face."
     },
     "style": {
      "type": "string",
@@ -991,6 +1099,10 @@
      "type": "boolean",
      "description": "Show a chapter card at each chapter after the first."
     },
+    "subscribe": {
+     "type": "boolean",
+     "description": "Show one silent, subtle subscribe-and-bell click animation after value has landed, clear of B-roll and other graphics."
+    },
     "end_card": {
      "type": "object",
      "description": "End card over the last graphics.hold seconds: template (\"\" = none), title, subtitle.",
@@ -1034,7 +1146,7 @@
     },
     "inserts": {
      "type": "object",
-     "description": "Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. \"map\" = { file = \"screen-*\", phrases = [\"the map\"] }. file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen (B-roll only).",
+     "description": "Insert name -> { file, phrases, kind, min_s, max_s, min_read_s, window, at_s, years, cumulative, playback, overrun, layout, transition_s }, e.g. \"map\" = { file = \"screen-*\", phrases = [\"the map\"] }. file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); kind: data (a chart or map to read: stays up min_read_s, eased in and out) or footage; min_s / max_s: span length (default 4 / 14); min_read_s: a data span runs on through the next sentences to at least this, or is left out (default 8 for data, -1 = default); window: which part of the clip shows: auto (a time hint, a spoken year, the end of a cumulative animation, else the start), start or end; at_s: clip second the window starts at (-1 = none); years: [first, last] year the clip runs through, so a spoken year or decade picks the window; cumulative: the animation builds up to its end (auto shows the end); playback: restart (from the clip start each time) or continue; overrun: hold (freeze the last frame), slow (stretch the window down to half speed, then hold) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen (B-roll only); transition_s: this insert's crossfade (data: 1 s eased; -1 = default).",
      "additionalProperties": {
       "type": "object",
       "additionalProperties": false,
@@ -1060,6 +1172,45 @@
         "type": "number",
         "minimum": 0.5
        },
+       "kind": {
+        "type": "string",
+        "enum": [
+         "data",
+         "footage"
+        ]
+       },
+       "min_read_s": {
+        "type": "number",
+        "minimum": -1
+       },
+       "window": {
+        "type": "string",
+        "enum": [
+         "auto",
+         "start",
+         "end"
+        ]
+       },
+       "at_s": {
+        "type": "number",
+        "minimum": -1
+       },
+       "years": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        },
+        "minItems": 2,
+        "maxItems": 2
+       },
+       "cumulative": {
+        "type": "boolean"
+       },
+       "transition_s": {
+        "type": "number",
+        "minimum": -1,
+        "maximum": 3
+       },
        "playback": {
         "type": "string",
         "enum": [
@@ -1071,6 +1222,7 @@
         "type": "string",
         "enum": [
          "hold",
+         "slow",
          "loop"
         ]
        },
@@ -1120,13 +1272,162 @@
     }
    }
   },
+  "layout": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "enabled": {
+     "type": "boolean",
+     "description": "layout: presenter appearances in a screen recording with a camera rush: the camera full frame (face) at the hook, opinions, section edges and the close, the screen with the camera card elsewhere. Off in base (a talking-head take is the face throughout); on in screen-tutorial."
+    },
+    "mode": {
+     "type": "string",
+     "description": "layout: auto (solve the beats), screen (never the full-frame face) or face (always, where allowed).",
+     "enum": [
+      "auto",
+      "screen",
+      "face"
+     ]
+    },
+    "share": {
+     "type": "number",
+     "description": "layout: target share of the runtime on the full-frame face (reference explainer 0.11; a creator's own channel ~0.33).",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "share_band": {
+     "type": "number",
+     "description": "layout: a share further than this from layout.share is a qa notice.",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "min_s": {
+     "type": "number",
+     "description": "layout: shortest face beat (seconds; whole sentences).",
+     "minimum": 0.5,
+     "maximum": 60
+    },
+    "max_s": {
+     "type": "number",
+     "description": "layout: longest face beat (seconds; a longer sentence stays on the screen).",
+     "minimum": 1,
+     "maximum": 300
+    },
+    "target_gap_s": {
+     "type": "number",
+     "description": "layout: typical screen stretch between two beats; longer stretches cost more (squared).",
+     "minimum": 1,
+     "maximum": 600
+    },
+    "spread": {
+     "type": "number",
+     "description": "layout: how strongly beats spread evenly: the cost of a screen stretch of target_gap_s (it grows with the square); 0 lets cues alone place them.",
+     "minimum": 0,
+     "maximum": 100
+    },
+    "max_screen_s": {
+     "type": "number",
+     "description": "layout: never longer than this without the face, wherever a sentence allows it.",
+     "minimum": 5,
+     "maximum": 3600
+    },
+    "min_screen_s": {
+     "type": "number",
+     "description": "layout: no two beats closer than this (seconds of screen between them).",
+     "minimum": 0,
+     "maximum": 120
+    },
+    "first_beat_s": {
+     "type": "number",
+     "description": "layout: no face beat before this output time (the hook stays on the screen); 0 lets the face open the video.",
+     "minimum": 0
+    },
+    "hook_s": {
+     "type": "number",
+     "description": "layout: with first_beat_s = 0, sentences starting in the first hook_s seconds count as the hook (a face cue).",
+     "minimum": 0,
+     "maximum": 120
+    },
+    "outro_share": {
+     "type": "number",
+     "description": "layout: the close is the last outro_share of the runtime (a face cue).",
+     "minimum": 0,
+     "maximum": 0.5
+    },
+    "close_beat": {
+     "type": "boolean",
+     "description": "layout: the close always gets one face beat (the best allowed sentence in it)."
+    },
+    "busy": {
+     "type": "number",
+     "description": "layout: screen activity (analyze, mean frame difference 0-1) above this means the screen is busy: stay on it.",
+     "minimum": 0,
+     "maximum": 1
+    },
+    "face_height": {
+     "type": "number",
+     "description": "layout: chest-up framing: the face is this share of the full-frame crop's height (0 = the whole camera picture).",
+     "minimum": 0,
+     "maximum": 0.9
+    },
+    "transition": {
+     "type": "string",
+     "description": "layout: crossfade, or morph (the camoverlay card grows into the full frame; needs camoverlay on).",
+     "enum": [
+      "crossfade",
+      "morph"
+     ]
+    },
+    "transition_s": {
+     "type": "number",
+     "description": "layout: crossfade or morph length (seconds, inside the beat).",
+     "minimum": 0,
+     "maximum": 2
+    },
+    "opinion": {
+     "type": "array",
+     "description": "layout: phrases that mark an opinion or a personal line (face cue; whole words, case-insensitive; your language's own).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "address": {
+     "type": "array",
+     "description": "layout: words of direct address (a weak face cue, ignored when the sentence is about the screen).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "demo": {
+     "type": "array",
+     "description": "layout: phrases that point at the screen (stay on the screen, strongly so while the screen is busy).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "cta": {
+     "type": "array",
+     "description": "layout: call-to-action phrases (face cue).",
+     "items": {
+      "type": "string"
+     }
+    },
+    "visual": {
+     "type": "array",
+     "description": "layout: phrases that need the picture (a quote, a list, a figure); numbers and quotation marks count too.",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
   "moves": {
    "type": "object",
    "additionalProperties": false,
    "properties": {
     "style": {
      "type": "string",
-     "description": "moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min and max_upscale.",
+     "description": "moves: camera moves on the base picture (never on overlays or captions), placed only on what the speaker stresses (key points, numbers, turns, punchlines): subtle (slow push-ins, gentle punch-ins), energetic (bigger, more often) or off. Each style is a preset of scale ranges, durations, max_per_min, min_gap_s, min_salience and max_upscale.",
      "enum": [
       "subtle",
       "energetic",
@@ -1135,9 +1436,21 @@
     },
     "max_per_min": {
      "type": "number",
-     "description": "moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow the cut). 0 = the style's preset (subtle 3, energetic 8).",
+     "description": "moves: at most this many moves (punch-ins, push-ins, Ken Burns) in any 60 s. 0 = the style's preset (subtle 3, energetic 6).",
      "minimum": 0,
      "maximum": 30
+    },
+    "min_gap_s": {
+     "type": "number",
+     "description": "moves: least seconds between the starts of two moves. 0 = the style's preset (subtle 12, energetic 6).",
+     "minimum": 0,
+     "maximum": 120
+    },
+    "min_salience": {
+     "type": "number",
+     "description": "moves: the least salience (work/salience.json score, plus up to 0.15 for a pause, loudness or pitch peak) a sentence needs to get a move. Higher = fewer, stronger moments. 0 = the style's preset (subtle 0.5, energetic 0.4).",
+     "minimum": 0,
+     "maximum": 1
     },
     "max_upscale": {
      "type": "number",
@@ -1170,6 +1483,19 @@
       "rounded",
       "circle",
       "cutout"
+     ]
+    },
+    "corner": {
+     "type": "string",
+     "description": "camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the frontal tie-break; an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the corresponding bottom corner.",
+     "enum": [
+      "auto",
+      "bottom-left",
+      "bottom-right",
+      "top-left",
+      "top-right",
+      "left",
+      "right"
      ]
     },
     "size": {
@@ -1240,6 +1566,10 @@
     "burn": {
      "type": "boolean",
      "description": "Burn captions into the master."
+    },
+    "clean_repeats": {
+     "type": "boolean",
+     "description": "Conservative stutter cleanup: only for resolved English (configured English, or the detected language when transcribe.language is auto), collapse an immediate case-insensitive repeat of a, an, the, and, but, or, I, we, he, she, they, our or your (never prepositions, so, it, you or my, which can legitimately double: sign in in Chrome). Both tokens must be punctuation-free, in the same cue and sentence, no more than 0.3 s apart, with no edit cut between them. Every other word is kept. Caption text overrides stay verbatim."
     },
     "style": {
      "type": "string",
@@ -1389,6 +1719,20 @@
     }
    }
   },
+  "intro": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "place": {
+     "type": "string",
+     "description": "Where the intro sting plays: start keeps the existing head placement; after_hook opens on a complete spoken hook, then inserts the sting at a sentence and word boundary (falling back to start for a short edit).",
+     "enum": [
+      "start",
+      "after_hook"
+     ]
+    }
+   }
+  },
   "render": {
    "type": "object",
    "additionalProperties": false,
@@ -1479,6 +1823,11 @@
      "description": "Longest pause left between words in the master (s).",
      "minimum": 0
     },
+    "min_tail_s": {
+     "type": "number",
+     "description": "edges_clean gate: the master runs at least this long (s) after its last word, so it never ends on the word.",
+     "minimum": 0
+    },
     "contact_sheet": {
      "type": "boolean",
      "description": "Write out/contact.jpg (one frame every few seconds) for a quick human or model glance."
@@ -1553,7 +1902,7 @@
    "properties": {
     "llm": {
      "type": "boolean",
-     "description": "Ask the configured LLM for title variants, a description lead and tags (all validated by code)."
+     "description": "Let the model tier (llm.provider: a detected local server first, then a configured hosted one) propose title variants, a description lead, tags and thumbnail text (all validated by code; rules otherwise)."
     },
     "title": {
      "type": "string",
@@ -1810,8 +2159,9 @@
    "properties": {
     "provider": {
      "type": "string",
-     "description": "none = deterministic only; openai-compatible = any local server (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic.",
+     "description": "auto = a local OpenAI-compatible server when one answers on loopback (llm.base_url, then llm.local_urls), else deterministic only; none = deterministic only; openai-compatible = the server at llm.base_url (llama.cpp, Ollama, vLLM, LM Studio); openai; anthropic. With openai or anthropic a detected local server is still asked first.",
      "enum": [
+      "auto",
       "none",
       "openai-compatible",
       "openai",
@@ -1826,6 +2176,31 @@
      "type": "string",
      "description": "Model name sent to the provider."
     },
+    "detect": {
+     "type": "boolean",
+     "description": "Look for a local OpenAI-compatible server on loopback (one GET /models per candidate, cached per run). false: never probe. RUSHES_LLM_DETECT=0 turns it off for a process."
+    },
+    "local_urls": {
+     "type": "array",
+     "description": "Loopback base URLs to try after llm.base_url (llama.cpp 8080, Ollama 11434, LM Studio 1234); other hosts are never probed.",
+     "items": {
+      "type": "string"
+     }
+    },
+    "local_model": {
+     "type": "string",
+     "description": "Model name for the local tier (empty: the first model the server lists)."
+    },
+    "thinking": {
+     "type": "boolean",
+     "description": "Let a reasoning model think before answering (openai-compatible: chat_template_kwargs.enable_thinking). Off by default: short validated answers do not need it, and thinking can use up llm.max_tokens."
+    },
+    "detect_timeout": {
+     "type": "number",
+     "description": "Seconds to wait for a local server to answer GET /models; a down endpoint costs at most this.",
+     "minimum": 0.05,
+     "maximum": 10
+    },
     "api_key_env": {
      "type": "string",
      "description": "Environment variable holding the API key (never put keys in profiles)."
@@ -1839,6 +2214,16 @@
      "type": "integer",
      "description": "Maximum tokens per reply.",
      "minimum": 64
+    }
+   }
+  },
+  "asr": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "engine": {
+     "type": "string",
+     "description": "asr engine id, or auto (the first allowed engine whose backend probe passes)."
     }
    }
   },

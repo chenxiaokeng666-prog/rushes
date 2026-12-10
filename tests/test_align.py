@@ -24,7 +24,7 @@ def test_tokens_of():
     assert align.tokens_of("Uh,") == [align._IDX["U"], align._IDX["H"]]
     assert align.tokens_of("it's") == [align._IDX[c] for c in "IT'S"]
     assert align.tokens_of("Montréal") == align.tokens_of("MONTREAL")
-    assert align.tokens_of("2023") == []
+    assert align.tokens_of("2023") == align.tokens_of("twenty twenty three")
 
 
 def test_ctc_align_recovers_planted_spikes():
@@ -63,11 +63,21 @@ def test_align_words_moves_drifted_words_and_keeps_asr_times():
 
 
 def test_word_without_letters_sits_between_neighbours():
-    truth = [("in", 1.0), ("2023", 1.5), ("we", 2.0)]
+    truth = [("in", 1.0), ("--", 1.5), ("we", 2.0)]
     asr = [{"w": w, "t0": t, "t1": t + 0.2} for w, t in truth]
     out, n = align.align_words(np.zeros(16000 * 3, dtype=np.float32), asr, fake_emitter(truth, 150))
     assert n == 2
     assert out[0]["t1"] <= out[1]["t0"] <= out[1]["t1"] <= out[2]["t0"]
+
+
+def test_a_number_is_aligned_by_its_spelling():
+    """PACE #53: "2023" has no letters, so it was never aligned and its late recogniser time stood (the take began
+    inside the word). Spelled "twenty twenty three" it is aligned like any word."""
+    truth = [("2023", 1.0), ("was", 2.0), ("the", 2.4)]
+    asr = [{"w": w, "t0": t + 0.6, "t1": t + 0.8} for w, t in truth]  # the recogniser runs 0.6 s late
+    out, n = align.align_words(np.zeros(16000 * 4, dtype=np.float32), asr, fake_emitter(truth, 200))
+    assert n == 3 and out[0]["aligned"]
+    assert out[0]["t0"] == pytest.approx(1.0, abs=0.021)
 
 
 def test_long_takes_align_in_chunks():
@@ -109,11 +119,13 @@ def test_whisper_cpp_gets_the_prompt(ctx_factory, monkeypatch, tmp_path):
 
     def fake_run(cmd, **kw):
         seen["cmd"] = [str(c) for c in cmd]
-        ctx.w("whisper.json").write_text(json.dumps({"transcription": []}))
+        ctx.w("whisper.json").write_text(json.dumps({"result": {"language": "en"}, "transcription": []}))
 
     monkeypatch.setattr(tr, "run", fake_run)
-    tr.whisper_cpp(ctx, tmp_path / "v.wav", "So, uh, we")
+    language = {}
+    tr.whisper_cpp(ctx, tmp_path / "v.wav", "So, uh, we", language_out=language)
     assert seen["cmd"][-2:] == ["--prompt", "So, uh, we"]
+    assert language == {"language": "en"}
     tr.whisper_cpp(ctx, tmp_path / "v.wav", None)
     assert "--prompt" not in seen["cmd"]
 
@@ -130,7 +142,7 @@ def test_align_mode(ctx_factory, monkeypatch):
     assert mode == "none" and ("not fetched" in why or "onnxruntime" in why)
     with pytest.raises(StageFailed):
         align_mode(ctx_factory(**{**base, "transcribe.align": "ctc"}), "whisper.cpp")
-    assert align_mode(ctx_factory(**{**want, "transcribe.language": "fi"}), "whisper.cpp")[1].startswith("no alignment model")
+    assert align_mode(ctx_factory(**{**want, "transcribe.language": "fi"}), "whisper.cpp")[1].startswith("no word aligner")
 
 
 @pytest.mark.slow
@@ -327,13 +339,32 @@ def test_property_alignment_keeps_order(take):
         np.zeros(int(16000 * dur), dtype=np.float32), asr, noisy_emitter(planted_words, T, rng, noise, steps)
     )
     assert [w["w"] for w in out] == [w["w"] for w in asr]
-    assert all(x["t0"] <= y["t0"] + 1e-9 and x["t1"] <= y["t0"] + 1e-9 for x, y in zip(out, out[1:]))
+    # an unheard candidate keeps the recogniser's own interval (it protects the cut), so it may overlap its neighbours
+    heard = [w for w in out if not w.get("unheard")]
+    assert all(x["t0"] <= y["t0"] + 1e-9 and x["t1"] <= y["t0"] + 1e-9 for x, y in zip(heard, heard[1:]))
     placed = [w for w in out if w["aligned"]]
     assert all(x["t1"] <= y["t0"] + 1e-9 for x, y in zip(placed, placed[1:]))
     assert all(w["t1"] > w["t0"] for w in out if align.tokens_of(w["w"]))
     for w in out:
         if "gap_t0" in w:
             assert w["gap_t0"] <= w["t0"] + 1e-9 and w["t1"] <= w["gap_t1"] + 1e-9
+
+
+def test_unheard_interval_does_not_reorder_aligned_words():
+    """Minimal stored Hypothesis example: restoring an unheard word after placement put it before the preceding
+    aligned word. Its recogniser interval stays fixed, while the conflicting word gives up its alignment."""
+    truth = [("one", 5.8), ("one", 6.1), ("three", 7.3), ("one", 7.6)]
+    asr = [
+        {"w": "one", "t0": 6.1, "t1": 6.6},
+        {"w": "three", "t0": 6.3, "t1": 6.8},
+        {"w": "one", "t0": 6.5, "t1": 7.0},
+        {"w": "one", "t0": 7.6, "t1": 8.1},
+    ]
+    out, _n = align.align_words(np.zeros(16000 * 11, dtype=np.float32), asr, fake_emitter(truth, 550))
+
+    assert out[2].get("unheard") and (out[2]["t0"], out[2]["t1"]) == (6.5, 7.0)
+    assert out[1]["aligned"] is False
+    assert all(x["t1"] <= y["t0"] for x, y in zip(out, out[1:]))
 
 
 def test_overlap_word_that_fails_again_is_placed_not_kept():
@@ -443,6 +474,97 @@ def test_inserted_words_the_audio_does_not_hold_are_marked_unheard():
     assert all(w["aligned"] for w in out if not w.get("unheard"))
 
 
+def test_overlapping_unheard_intervals_are_clipped_without_shrinking_their_union():
+    truth, asr = _phantom_take(["But", "it"], 5)
+    asr[6]["t0"], asr[6]["t1"] = 5.9, 6.2
+    asr[7]["t0"], asr[7]["t1"] = 6.0, 6.3
+
+    out, _n = align.align_words(np.zeros(16000 * 26, dtype=np.float32), asr, fake_emitter(truth, 1300))
+
+    assert [w["w"] for w in out] == [w["w"] for w in asr]
+    assert all(out[k].get("unheard") for k in (6, 7))
+    assert [(out[k]["t0"], out[k]["t1"]) for k in (6, 7)] == [(5.9, 6.2), (6.2, 6.3)]
+    assert all(x["t1"] <= y["t0"] for x, y in zip(out, out[1:]))
+
+
+def _span_union(spans):
+    merged = []
+    for t0, t1 in sorted(spans):
+        if merged and t0 <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], t1))
+        else:
+            merged.append((t0, t1))
+    return sum(t1 - t0 for t0, t1 in merged)
+
+
+def test_overlapping_unheard_anchors_leave_room_for_an_intervening_word():
+    """Review example: fixed [1, 2], an ordinary word, fixed [1.8, 2.1] must never place as [2, 1.8]."""
+    intervals = [(1.0, 2.0), (1.4, 1.6), (1.8, 2.1)]
+    out = [
+        {
+            "i": k,
+            "w": word,
+            "t0": t0,
+            "t1": t1,
+            "asr_t0": t0,
+            "asr_t1": t1,
+            "aligned": False,
+            **({"unheard": True} if k != 1 else {}),
+        }
+        for k, (word, (t0, t1)) in enumerate(zip(("first", "middle", "last"), intervals))
+    ]
+
+    align._place_unaligned(out, [False] * len(out))
+
+    assert [w["i"] for w in out] == [0, 1, 2]
+    assert all(a["t1"] <= b["t0"] for a, b in zip(out, out[1:]))
+    assert all(w["t1"] > w["t0"] for w in out)
+    assert (out[2]["t0"], out[2]["t1"]) == pytest.approx((2.02, 2.12))
+    assert _span_union((out[k]["t0"], out[k]["t1"]) for k in (0, 2)) >= _span_union(intervals[k] for k in (0, 2))
+
+
+@settings(max_examples=500, deadline=None)
+@given(
+    st.lists(
+        st.tuples(
+            st.floats(0.0, 10.0, allow_nan=False, allow_infinity=False),
+            st.floats(0.001, 3.0, allow_nan=False, allow_infinity=False),
+            st.booleans(),
+        ),
+        min_size=1,
+        max_size=20,
+    )
+)
+def test_property_unheard_anchor_normalization_keeps_every_word(spec):
+    """Arbitrary ordered words may have out-of-order, overlapping or contained recogniser intervals and random
+    unheard flags; normalization and placement preserve their order, positive durations and protected union."""
+    out = []
+    original_unheard = []
+    for k, (t0, duration, unheard) in enumerate(spec):
+        t1 = t0 + duration
+        word = {
+            "i": k,
+            "w": "word",
+            "t0": t0,
+            "t1": t1,
+            "asr_t0": t0,
+            "asr_t1": t1,
+            "aligned": False,
+        }
+        if unheard:
+            word["unheard"] = True
+            original_unheard.append((t0, t1))
+        out.append(word)
+
+    align._place_unaligned(out, [False] * len(out))
+
+    assert [w["i"] for w in out] == list(range(len(spec)))
+    assert all(a["t1"] <= b["t0"] for a, b in zip(out, out[1:]))
+    assert all(w["t1"] > w["t0"] for w in out if align.tokens_of(w["w"]))
+    placed_unheard = [(w["t0"], w["t1"]) for w in out if w.get("unheard")]
+    assert _span_union(placed_unheard) + 1e-9 >= _span_union(original_unheard)
+
+
 def test_a_misheard_word_is_never_dropped():
     """A substitution (the audio holds a word there, the recogniser wrote another) is not an insertion: dropping it
     would leave speech unexplained, so it stays (aligned: false, the recogniser's times)."""
@@ -463,7 +585,7 @@ def test_transcribe_keeps_unheard_candidates_in_the_cut_stream(ctx_factory, monk
     ctx.w("voice.wav").write_bytes(b"")
     asr = [("and", 0.2), ("it", 0.4), ("But", 0.6), ("it", 0.7), ("turns", 0.8), ("out.", 1.1)]
     monkeypatch.setattr(tr, "run", lambda *a, **k: None)
-    monkeypatch.setattr(tr, "asr_plan", lambda *a, **k: ("ctc", None))
+    monkeypatch.setattr(tr, "align_mode", lambda *a, **k: ("ctc", "ok"))
     monkeypatch.setattr(tr, "faster_whisper", lambda *a, **k: [{"w": w, "t0": t, "t1": t + 0.1} for w, t in asr])
 
     def fake_align(_ctx, _wav, words):
@@ -484,6 +606,25 @@ def test_transcribe_keeps_unheard_candidates_in_the_cut_stream(ctx_factory, monk
     assert [w[2] for w in shown] == ["And", "it", "turns", "out."]
     rec = read_artifact(ctx.w("transcribe.json"), "transcribe")
     assert [u["w"] for u in rec["unheard"]] == ["But", "it"] and rec["words"] == 6
+
+
+def test_transcribe_records_detected_language_for_auto(ctx_factory, monkeypatch):
+    from rushes.artifacts import read_artifact
+    from rushes.stages import transcribe as tr
+
+    ctx = ctx_factory(**{"transcribe.engine": "faster-whisper", "transcribe.language": "auto"})
+    ctx.w("voice.wav").write_bytes(b"")
+    monkeypatch.setattr(tr, "run", lambda *a, **k: None)
+    monkeypatch.setattr(tr, "align_mode", lambda *a, **k: ("none", "off"))
+
+    def fake_asr(*_args, language_out, **_kwargs):
+        language_out["language"] = "ja"
+        return [{"w": "行く。", "t0": 0.0, "t1": 0.2}]
+
+    monkeypatch.setattr(tr, "faster_whisper", fake_asr)
+    tr.transcribe(ctx)
+
+    assert read_artifact(ctx.w("transcribe.json"), "transcribe")["language"] == "ja"
 
 
 @pytest.mark.parametrize("spoken", ["a", "Riya", "twenty", "R2D2"])

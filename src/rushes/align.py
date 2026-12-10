@@ -33,15 +33,19 @@ holds, and words a filler's path sat on.
 
 from __future__ import annotations
 
+import importlib.util
 import math
+import re
 import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 
+from .trims import ALIGN_LANGS
+
 MODEL_ID = "wav2vec2-base-960h-onnx"
-LANGS = ("en",)
+LANGS = ALIGN_LANGS
 RATE = 16000
 HOP = 320  # samples per output frame (20 ms)
 CHUNK_S = 25.0
@@ -59,14 +63,131 @@ MAX_UNHEARD_LETTER_P = 0.05  # above this letter probability in a word's own ASR
 MAX_UNHEARD_ENERGY_RATIO = 1.05  # interval must stay within 5 % of the take's quiet-frame RMS floor
 ENERGY_EPS = 1e-7  # float-audio tolerance above that floor
 MIN_ROOM_S = 0.02  # an unaligned word needs at least this much room between the aligned words around it
+MIN_ANCHOR_S = 0.001  # a contained unheard anchor still has a positive interval
 VOCAB = ["<pad>", "<s>", "</s>", "<unk>", "|", *"ETAONIHSRDLUMWCFGYPBVK", "'", *"XJQZ"]
 _IDX = {c: i for i, c in enumerate(VOCAB)}
 BLANK = 0
 
+
+def have_onnxruntime() -> bool:
+    """The ``align`` extra (onnxruntime) is installed."""
+    return importlib.util.find_spec("onnxruntime") is not None
+
+
+def readiness(registry: list[dict] | None = None) -> tuple[str, str] | None:
+    """Why word alignment (and so word-level trims: fillers, repeats, false starts) cannot run on this install, as
+    ``(problem, fix)`` with one command line that fixes everything missing, or None when it can. Offline: never
+    fetches. The language is separate (`language_note`): it is a fact of the take, not of the install."""
+    from . import models  # noqa: PLC0415
+
+    reg = models.load() if registry is None else registry
+    pip = 'pip install "rushes[align]"'
+    fetch = models.fix_for([MODEL_ID], reg)
+    model_ok = not model_missing(reg)
+    if not have_onnxruntime():
+        return "onnxruntime is not installed (the align extra)", pip if model_ok else f"{pip} && {fetch}"
+    if not model_ok:
+        return "model not fetched", fetch
+    return None
+
+
+def model_missing(registry: list[dict] | None = None) -> bool:
+    """The aligner model is not fetched (offline check)."""
+    from . import models  # noqa: PLC0415
+    from .contract import RushesError  # noqa: PLC0415
+
+    try:
+        return models.status(models._entry(MODEL_ID, registry)) != "fetched"
+    except RushesError:  # a registry without the aligner (a test's toy registry): not fetched
+        return True
+
+
+def language_note(lang: str) -> tuple[str, str] | None:
+    """``(problem, option)`` when there is no aligner for ``lang``, so word-level trims stay in on such a take (no
+    install fixes that), else None."""
+    if lang in LANGS:
+        return None
+    return (
+        f"no word aligner for language {lang!r} (only {', '.join(LANGS)} so far)",
+        'set cut.fillers = "keep" (and cut.repeats, cut.false_starts) to drop this note, or give exact word times '
+        "in a transcript.json sidecar",
+    )
+
+
 Emitter = Callable[[np.ndarray], np.ndarray]  # 16 kHz mono float samples -> (frames, len(VOCAB)) log-probabilities
 
 
+_ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_SCALES = ((10**9, "billion"), (10**6, "million"), (10**3, "thousand"))
+_ORD = {
+    "one": "first",
+    "two": "second",
+    "three": "third",
+    "five": "fifth",
+    "eight": "eighth",
+    "nine": "ninth",
+    "twelve": "twelfth",
+}
+
+
+def _below_hundred(n: int) -> str:
+    if n < 20:
+        return _ONES[n]
+    return _TENS[n // 10] + (" " + _ONES[n % 10] if n % 10 else "")
+
+
+def _below_thousand(n: int) -> str:
+    if n < 100:
+        return _below_hundred(n)
+    return _ONES[n // 100] + " hundred" + (" " + _below_hundred(n % 100) if n % 100 else "")
+
+
+def _cardinal(n: int) -> str:
+    if n < 1000:
+        return _below_thousand(n)
+    parts = []
+    for size, name in _SCALES:
+        if n >= size:
+            parts.append(_below_thousand(n // size) + " " + name)
+            n %= size
+    if n:
+        parts.append(_below_thousand(n))
+    return " ".join(parts)
+
+
+def _integer(digits: str, year: bool = True) -> str:
+    n = int(digits)
+    if year and len(digits) == 4 and 1100 <= n <= 2099 and n % 1000 >= 10 and n % 100 != 0:  # a year: "twenty twenty three"
+        return _below_hundred(n // 100) + " " + (("oh " + _ONES[n % 100]) if n % 100 < 10 else _below_hundred(n % 100))
+    return _cardinal(n)
+
+
+def spell_number(word: str) -> str:
+    """The words a spoken number is made of, for the aligner (the model reads letters, not digits): "2023" ->
+    "twenty twenty three", "10%" -> "ten percent", "3.5" -> "three point five", "3rd" -> "third". A token without
+    digits comes back unchanged."""
+    if not any(c.isdigit() for c in word):
+        return word
+    m = re.fullmatch(r"\W*?(\d[\d,]*)(?:\.(\d+))?(%|st|nd|rd|th)?\W*", word.lower())
+    if not m:
+        return re.sub(r"\d+", lambda d: " " + _integer(d.group()) + " ", word).strip()
+    whole = _integer(m.group(1).replace(",", ""), year="," not in m.group(1) and not m.group(2) and not m.group(3))
+    if m.group(2):
+        whole += " point " + " ".join(_ONES[int(c)] for c in m.group(2))
+    suf = m.group(3)
+    if suf == "%":
+        whole += " percent"
+    elif suf:
+        head, _, last = whole.rpartition(" ")
+        last = _ORD.get(last) or (last[:-1] + "ieth" if last.endswith("y") else last + "th")
+        whole = (head + " " if head else "") + last
+    return whole
+
+
 def tokens_of(word: str) -> list[int]:
+    """The CTC tokens of a word; digits are spelled out first (``spell_number``), so a number is aligned like a word."""
+    word = spell_number(word)
     s = "".join(c for c in unicodedata.normalize("NFKD", word.upper()) if not unicodedata.combining(c))
     return [_IDX[c] for c in s if c in _IDX and c != "|" and len(c) == 1 and (c.isalpha() or c == "'")]
 
@@ -252,23 +373,84 @@ def _unheard(
     return []
 
 
+def _normalize_unheard_anchors(out: list[dict], done: list[bool], fixed: list[bool]) -> None:
+    """Put unheard anchors in output order before any other word is placed.
+
+    Each anchor keeps at least the part of its original interval not protected by an earlier anchor. If it must move
+    forward to clear an earlier anchor and the ordinary words between them, that marginal duration moves with it;
+    thus the union of protected time never gets shorter. An anchor wholly covered by earlier anchors keeps a minimal
+    positive interval at the end.
+    """
+    covered: list[tuple[float, float]] = []  # disjoint union of the original anchors seen so far
+    prev_k = -1
+    prev_t1 = 0.0
+    for k, is_fixed in enumerate(fixed):
+        if not is_fixed:
+            continue
+        original_t0 = float(out[k]["asr_t0"])
+        original_t1 = max(original_t0, float(out[k]["asr_t1"]))
+        overlap = sum(max(0.0, min(original_t1, b) - max(original_t0, a)) for a, b in covered)
+        marginal = max(0.0, original_t1 - original_t0 - overlap)
+
+        merged: list[tuple[float, float]] = []
+        for a, b in sorted([*covered, (original_t0, original_t1)]):
+            if merged and a <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        covered = merged
+
+        between = k if prev_k < 0 else k - prev_k - 1
+        t0 = max(original_t0, prev_t1 + between * MIN_ROOM_S)
+        t1 = max(original_t1, t0 + max(marginal, MIN_ANCHOR_S))
+        out[k]["t0"], out[k]["t1"] = t0, t1
+        done[k] = out[k]["aligned"] = False
+        prev_k, prev_t1 = k, t1
+
+
 def _place_unaligned(out: list[dict], done: list[bool]) -> None:
     """Every run of words that did not align (failed chunk, low local score, no letters) sits between the aligned
     words around it, so the words keep the recogniser's order, never overlap an aligned word and never end before
     they start. Each keeps its recogniser times clamped into that room; with less than ``MIN_ROOM_S`` a word, the
     aligned words around the run give up their places (they join the run) until there is room; a run whose clamped
-    times collapse is spread evenly over its room."""
+    times collapse is spread evenly over its room. Unheard words are normalized first as ordered fixed anchors, with
+    room for every ordinary word between them and without shortening their protected union. Aligned words that
+    conflict with those intervals give up their places."""
     n = len(out)
     letters = [bool(tokens_of(w["w"])) for w in out]
     had = list(done)
+    fixed = [bool(w.get("unheard")) for w in out]
+    _normalize_unheard_anchors(out, done, fixed)
+
+    next_fixed_t0 = None
+    next_fixed = [None] * n
+    for k in range(n - 1, -1, -1):
+        if fixed[k]:
+            next_fixed_t0 = out[k]["t0"]
+        else:
+            next_fixed[k] = next_fixed_t0
+    prev_fixed_t1 = None
+    for k in range(n):
+        if fixed[k]:
+            prev_fixed_t1 = out[k]["t1"]
+        elif done[k] and (
+            (prev_fixed_t1 is not None and out[k]["t0"] < prev_fixed_t1)
+            or (next_fixed[k] is not None and out[k]["t1"] > next_fixed[k])
+        ):
+            done[k] = out[k]["aligned"] = False
+            out[k]["t0"], out[k]["t1"] = out[k]["asr_t0"], out[k]["asr_t1"]
+
+    def settled(k: int) -> bool:
+        return done[k] or fixed[k]
+
     k = 0
     while k < n:
-        if done[k]:
+        if settled(k):
             k += 1
             continue
         a = k
         b = k
-        while b + 1 < n and not done[b + 1]:
+        while b + 1 < n and not settled(b + 1):
             b += 1
         while True:
             lo = out[a - 1]["t1"] if a > 0 else 0.0
@@ -278,16 +460,21 @@ def _place_unaligned(out: list[dict], done: list[bool]) -> None:
                 hi = max(hi, lo + need)
             if hi - lo >= need - 1e-9 or (a == 0 and b + 1 >= n):
                 break
-            if a > 0:  # no room: the aligned words around the run join it
+            grew = False
+            if a > 0 and not fixed[a - 1]:  # no room: the aligned words around the run join it
                 a -= 1
                 done[a] = out[a]["aligned"] = False
-                while a > 0 and not done[a - 1]:
+                while a > 0 and not settled(a - 1):
                     a -= 1
-            if b + 1 < n:
+                grew = True
+            if b + 1 < n and not fixed[b + 1]:
                 b += 1
                 done[b] = out[b]["aligned"] = False
-                while b + 1 < n and not done[b + 1]:
+                while b + 1 < n and not settled(b + 1):
                     b += 1
+                grew = True
+            if not grew:
+                break  # fixed recogniser intervals are never moved, even when they leave no room between them
         run = range(a, b + 1)
         t = lo
         placed = []
@@ -298,9 +485,12 @@ def _place_unaligned(out: list[dict], done: list[bool]) -> None:
             t = t1
         if any(t1 - t0 < MIN_ROOM_S / 2 for (t0, t1), j in zip(placed, run) if letters[j]):
             step = (hi - lo) / len(run)
-            placed = [(lo + step * i, lo + step * (i + 1)) for i in range(len(run))]
+            # Pin the run's outer boundaries: recomputing ``lo + step * len(run)`` can exceed ``hi`` by one ULP,
+            # making the last ordinary word overlap the fixed anchor that supplied ``hi``.
+            edges = [lo, *(lo + step * i for i in range(1, len(run))), hi]
+            placed = list(zip(edges, edges[1:]))
         for (t0, t1), j in zip(placed, run):
-            out[j]["t0"], out[j]["t1"] = round(t0, 3), round(t1, 3)
+            out[j]["t0"], out[j]["t1"] = t0, t1
             if not letters[j]:  # a number between two words that aligned counts as aligned
                 out[j]["aligned"] = 0 < j < n - 1 and had[j - 1] and had[j + 1] and done[j - 1] and done[j + 1]
         k = b + 1
@@ -443,6 +633,9 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
                 break
             for k in gone:
                 out[k]["unheard"] = True
+                done[k] = out[k]["aligned"] = False
+                out[k]["t0"], out[k]["t1"] = out[k]["asr_t0"], out[k]["asr_t1"]
+                end_f.pop(k, None)
             idx = [k for k in idx if k not in gone]
             path = _force(logp[f0:f1], words, idx)
             ok = _path_ok(logp[f0:f1], words, path)  # _unheard checked this path passes
@@ -464,9 +657,5 @@ def align_words(samples: np.ndarray, words: list[dict], emit: Emitter, rate: int
         if spans:
             floor_f = max(floor_f, max(fr[-1] for fr in spans.values()) + 1)
     _place_unaligned(out, done)
-    for w in out:
-        if w.get("unheard"):
-            # Canonical words retain candidates so cuts and plans protect the recogniser's original audio interval.
-            w["t0"], w["t1"] = w["asr_t0"], w["asr_t1"]
     _spread_fillers(out, done)
     return out, sum(done)

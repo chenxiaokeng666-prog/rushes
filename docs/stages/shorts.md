@@ -21,7 +21,7 @@ With `shorts.fit = "reframe"` (the default), each Short is built from the master
 - **Tall sources.** A source taller than 9:16 (a phone frame) is cropped full width, and the crop's height is placed on the face (static for the Short).
 - **The mezzanine.** qa keeps `work/mezz` after a passed master when a reframed Short will need it (`shorts.enabled`, `shorts.count > 0`, `fit = "reframe"`, not skipped). The shorts stage removes it when it is done, and also on a cache hit or `stages.skip`, but only once `out/qa.json` says the master passed (a failed or ungated master keeps it for the re-render) and unless `render.keep_mezzanine` is set. A piece that is gone anyway is linked back from the range cache. If it was pruned there too, the Short is built from the source pieces (no skin or bokeh look): a WARNING in the log, a `notice` event (kind `warning`, with the fix), `mezzanine_fallback` in `shorts.json`, and a warning in the review pack.
 
-`blur` (the source letterboxed on a blurred fill), `crop` (a centre crop) and `pad` (bars) are the v0.1 single pass from the source. They remain available.
+`blur` (the source letterboxed on a blurred fill), `crop` (a centre crop) and `pad` (bars) are the v0.1 single pass from the source. They remain available. When a Short crosses an after-hook sting, source redactions after it are shifted onto the collapsed A-roll stream before the sting picture is inserted, so their frame ranges still match the final timeline.
 
 **Audio.** The finished mix is cut to the window with short fades (50 ms in, 250 ms out), then renormalised to `shorts.target_lufs` / `shorts.true_peak` (default -14 LUFS / -1 dBTP). This uses the audio chain's own gain solver, with the true-peak limiter in the loop.
 

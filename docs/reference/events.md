@@ -45,7 +45,11 @@ run_start
 run_end  (ok, failed)
 ```
 
-Every `start` has exactly one terminal event, `done` or `error`, before the next stage starts. `progress`, `preview`,
+In a `dag` run (the default, ADR 0020) stages overlap: their events interleave, each stage's events still lie between
+its `start` and its terminal event, and a stage starts only after every stage `run_start.deps` lists for it has ended.
+A stage that cannot start yet may say so with `waiting` (`waits_on`: the missing inputs such as `work/words.json`, or
+`slot:<lane>` / `memory` / `placement`). A failure cancels only the stages that depend on it: they never start. In a `serial` run
+(`rushes run --serial`) every `start` has exactly one terminal event, `done` or `error`, before the next stage starts. `progress`, `preview`,
 `gate`, `frame` and `device` appear only between a stage's `start` and its terminal event. `seq` counts from 0 with no gaps, and every
 event of a run carries the same `run` id. A stage that fails ends with `error`, and the run stops there: `run_end` has
 `ok: false` and `failed` names the stage. An interruption (Ctrl-C) or an unexpected exception still gives the open
@@ -58,9 +62,10 @@ Every event has `schema`, `type`, `seq`, `t` (Unix seconds), `run` and `stage` (
 
 | Type | Fields |
 |---|---|
-| `run_start` | `stages` (this run's stages, in order), `take`, `outdir`, `profile` |
-| `start` | `layer` (source, words, safety, picture, gate, derived), `index` of `of` |
-| `progress` | each when known: `fraction` (0-1), `piece` of `pieces` (0-based: the piece just finished), `frames` (done so far), `fps`, `eta_s`, `message` |
+| `run_start` | `stages` (this run's stages, in order), `take`, `outdir`, `profile`, `mode` (`serial` or `dag`), `deps` (stage -> the stages it waits for) |
+| `waiting` | before a stage starts: `waits_on` (missing inputs, or `slot:<lane>` / `memory` / `placement`), `lane` once placed |
+| `start` | `layer` (source, words, safety, picture, gate, derived), `index` of `of`, `lane` (`cpu`, `gpu:<backend>`, `remote:<machine>`) |
+| `progress` | each when known: `fraction` (0-1), `piece` of `pieces` (0-based: the piece just finished; absent on progress inside a piece), `frames` (done so far), `fps`, `eta_s`, `message` |
 | `preview` | `path` (relative to the run folder), `kind` (`image` / `video`), `piece` |
 | `gate` | `gate` (the name in `out/qa.json`, or `render.frame_count` / `render.av_duration`), `ok`, `warn_only` |
 | `frame` | a live frame: `path` (`work/live/<stage>.jpg`, run-relative), `kind` (`frame`, `matte`: the source with the mask laid over it, `overlay`), and when known `t_out` (output seconds) and `piece` |
@@ -78,8 +83,8 @@ New optional fields may be added within version 1. A change to an existing field
 
 | Stage | Progress | Previews | Gates |
 |---|---|---|---|
-| matte, skin, bokeh | every piece (skipped pieces too), with frames; a live `frame` (matte: `kind: matte`) | - | - |
-| render | every window (the first 80 %, with a live `frame`), then the delivery encode; the single-pass fast path reports when its encode ends | `out/master.mp4` | its own failures (`render.frame_count`, `render.av_duration`) |
+| matte, skin, bokeh | every piece (skipped pieces too), with frames, and inside a long piece; a live `frame` of the frame just made (matte: `kind: matte`) | - | - |
+| render | every window (the first 80 %, with a live `frame`) and inside it, then the delivery encode as it runs; the single-pass fast path as its encode runs | `out/master.mp4` | its own failures (`render.frame_count`, `render.av_duration`) |
 | moves | one per move decision (also a `considering` + `decided` pair each, with the `move:` id) | - | - |
 | qa | - | `out/contact.jpg` | every gate, `warn_only` flagged |
 | thumbnails | - | each `out/thumbnail_<n>.jpg` | - |
@@ -88,6 +93,23 @@ New optional fields may be added within version 1. A change to an existing field
 Without a `fraction`, `piece` of `pieces` gives one. `fps` comes from `frames` and the stage's elapsed time, and `eta_s`
 from `fraction` and the elapsed time. Durations, fps, ETA and the throttle use a monotonic clock; only `t` is wall
 time. Progress is throttled to one event every 0.2 s per stage. The last piece and `fraction: 1` always get through.
+The fraction counts frames (frames done of the stage's frames), so it never runs backwards between pieces of
+different lengths.
+
+### Inside a piece
+
+A piece can take minutes (a CPU matte of a long shot), so the long stages also report while a piece runs: `progress`
+with `fraction` and `frames` (and the derived `fps` / `eta_s`) but **no** `piece`, at most every 0.75 s, and a live
+`frame` of the frame just made (with `t_out` and `piece`) at most every 1.5 s. Where the count comes from:
+
+- matte: the engine's frame loop (`rushes.engines.matte.run_matte`, every core engine); a remote worker sends its
+  counts back as `{"frames": n}` lines and the live frame is then the source frame at that point. An out-of-process
+  plugin engine reports per piece only.
+- skin: the retouch loop. bokeh: both passes, the analysis pass as the first quarter of a piece, so `frames` there
+  counts frame-equivalents.
+- render: ffmpeg's own `-progress` output, read while each window, the delivery encode or the fast-path encode runs.
+
+Nothing a stage computes changes: the counts are reporting only, and a stage that is a cache hit sends none.
 
 ## Live frames and devices
 
@@ -135,6 +157,17 @@ for k, piece in enumerate(pieces):
 ctx.events.preview(ctx.o("contact.jpg"))
 ctx.events.gate("frame_count", ok)
 ```
+
+A loop over frames reports inside its piece with `rushes.events.tick`, a no-op outside an open piece, so engines and
+helpers call it on every frame without knowing about runs:
+
+```python
+with ctx.events.piece(piece=k, pieces=len(pieces), before=done_frames, frames=piece.frames, total=all_frames,
+                      t_out0=piece.out0, fps=fps):
+    run_the_piece()            # inside: for i, frame in enumerate(...): tick(i + 1, image=frame)
+```
+
+`image` (and a matte's `alpha`) may be a function: it is called only when a live frame is due.
 
 The runner emits `start`, `done` and `error` itself. Outside a run (unit tests, `rushes review`) every call does
 nothing. A sink that fails, for example a reader that went away, is dropped with a log line and never fails the run.

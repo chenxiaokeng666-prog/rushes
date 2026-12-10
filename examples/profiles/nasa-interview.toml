@@ -13,7 +13,7 @@ changelog = ["v1: talking-head A-roll + screen B-roll inserts (broll), speaker i
 main = "cam*"                 # the interview is the A-roll; B-roll files (broll.inserts) never count as main or cam
 
 [cut]
-max_pause = 0.7               # the silent black question cards between answers go with the pauses
+max_pause = 0.9               # the silent black question cards between answers go with the pauses
 fillers = "remove"
 false_starts = "remove"
 
@@ -42,10 +42,14 @@ min_gap_s = 20.0              # and at least 20 s of the speaker full frame betw
 [broll.inserts.gistemp]
 file = "screen-*"             # glob in the take folder
 phrases = ["temperature anomal", "global temperature", "warming", "the map"]
+kind = "data"                 # a map to read: stays up min_read_s, eases in and out over 1 s
 min_s = 4.0
-max_s = 14.0
+max_s = 16.0
+min_read_s = 8.0              # runs on through the next sentences to at least 8 s, or is left out
+cumulative = true             # the map builds up 1880 -> 2023: show its recent end, not 1880
+years = [1880, 2023]          # a year or decade the speaker names picks that part of the map instead
 playback = "restart"          # from the clip's start each time ("continue" resumes where the last span stopped)
-overrun = "hold"              # a span longer than the clip holds its last frame ("loop" loops with a crossfade)
+overrun = "hold"              # a span longer than the clip holds its last frame ("slow" stretches it first)
 layout = "screen+cam"         # the speaker in the camoverlay card over the B-roll ("screen": the B-roll alone)
 
 [audio]

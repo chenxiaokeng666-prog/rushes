@@ -1,5 +1,6 @@
 """rushes serve: the guard over HTTP, confinement, CLI parity, sign-off, feedback 501, data, open-folder."""
 
+import asyncio
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import pytest
 pytest.importorskip("starlette")
 pytest.importorskip("httpx")
 
+import httpx  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
 from rushes.cli import main  # noqa: E402
@@ -78,6 +80,50 @@ def test_token_by_header_query_and_cookie(root):
     assert c.get("/api/takes").status_code == 200  # the cookie now carries it
 
 
+@pytest.mark.parametrize("rotate_before_guard", [False, True])
+def test_live_server_reloads_rotated_token(root, tmp_path, monkeypatch, rotate_before_guard):
+    from rushes.serve import main as serve_main
+    from rushes.serve.app import Guard
+
+    monkeypatch.setenv("RUSHES_DATA", str(tmp_path / "user-data"))
+    old = serve_main.server_token(root)
+    path = serve_main.token_path(root)
+    cfg = Config(root=root, token=old, token_file=path, hosts=allowed_hosts("127.0.0.1", PORT), port=PORT)
+    new = serve_main.server_token(root, new=True) if rotate_before_guard else None
+
+    async def app(_scope, _receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    guard = Guard(app, cfg)
+
+    async def request(token):
+        sent = []
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/takes",
+            "query_string": b"",
+            "headers": [(b"host", f"127.0.0.1:{PORT}".encode()), (b"authorization", f"Bearer {token}".encode())],
+        }
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        await guard(scope, receive, send)
+        return next(message["status"] for message in sent if message["type"] == "http.response.start")
+
+    if new is None:
+        assert asyncio.run(request(old)) == 200
+        new = serve_main.server_token(root, new=True)
+
+    assert asyncio.run(request(old)) == 401
+    assert asyncio.run(request(new)) == 200
+
+
 def test_cookie_is_named_per_port(root):
     c = make_client(root)
     c.cookies.set("rushes_t", TOKEN)  # the unported name (or another port's) is not this server's cookie
@@ -131,7 +177,7 @@ def test_post_needs_json_content_type(root):
         h = {**AUTH, **({"Content-Type": ct} if ct else {})}
         r = c.post("/api/takes/take1/run", content=b"{}", headers=h)
         assert r.status_code == 415, ct
-    assert c.post("/api/takes/take1/feedback", json={}, headers=AUTH).status_code == 501
+    assert c.post("/api/takes/take1/feedback", json={}, headers=AUTH).status_code == 200  # an empty document
 
 
 def test_lan_bind_hosts(root):
@@ -151,6 +197,70 @@ def test_static_ui_needs_token(tmp_path, root):
     assert c.get("/assets/app.js").status_code == 401
     assert c.get(f"/?t={TOKEN}").text == "<html>ui</html>"
     assert c.get("/assets/app.js").status_code == 200  # cookie
+
+
+def test_profile_builder_endpoints_preview_save_and_confine(tmp_path, root, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    async def scenario():
+        cfg = Config(root=root, token=TOKEN, hosts=allowed_hosts("127.0.0.1", PORT), port=PORT)
+        transport = httpx.ASGITransport(app=build_app(cfg), client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
+            q = await c.get("/api/profile/questions", headers=AUTH)
+            assert q.status_code == 200 and q.json()["data"][0]["id"] == "name"
+            answers = {
+                "name": "My Channel",
+                "base_profile": "talking-head",
+                "brand_font_family": "Inter",
+                "brand_font_file": "",
+                "accent_colour": "#ff8800",
+                "caption_position": "bottom",
+                "caption_style": "clean",
+                "camoverlay_style": "rounded",
+                "camoverlay_corner": "auto",
+                "audio_track": "auto",
+                "ambience": True,
+                "pacing": "natural",
+                "intro": "",
+                "outro": "",
+            }
+            preview = await c.post("/api/profile/draft", json={"answers": answers}, headers=AUTH)
+            assert preview.status_code == 200 and preview.json()["data"]["errors"] == []
+            assert 'name = "My Channel"' in preview.json()["data"]["toml"]
+            bad = await c.post("/api/profile/draft", json={"answers": answers | {"pacing": "frantic"}}, headers=AUTH)
+            assert bad.status_code == 200 and bad.json()["data"]["toml"] is None and bad.json()["data"]["errors"]
+
+            saved = await c.post("/api/profile/save", json={"answers": answers}, headers=AUTH)
+            assert saved.status_code == 200
+            path = Path(saved.json()["data"]["path"])
+            assert path == tmp_path / "home" / ".config" / "rushes" / "profiles" / "my-channel.toml"
+            assert path.stat().st_mode & 0o777 == 0o644
+            again = await c.post("/api/profile/save", json={"answers": answers}, headers=AUTH)
+            assert again.status_code == 409 and again.json()["error"]["kind"] == "locked"
+            overwritten = await c.post("/api/profile/save", json={"answers": answers, "overwrite": True}, headers=AUTH)
+            assert overwritten.status_code == 200
+
+            escaped = await c.post("/api/profile/save", json={"answers": answers | {"name": "../outside"}}, headers=AUTH)
+            assert escaped.status_code == 400
+            assert not (tmp_path / "home" / ".config" / "rushes" / "outside.toml").exists()
+
+    asyncio.run(scenario())
+
+
+def test_profile_builder_endpoints_require_the_normal_token(root):
+    async def scenario():
+        cfg = Config(root=root, token=TOKEN, hosts=allowed_hosts("127.0.0.1", PORT), port=PORT)
+        transport = httpx.ASGITransport(app=build_app(cfg), client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url=BASE) as c:
+            for method, path in (
+                ("get", "/api/profile/questions"),
+                ("post", "/api/profile/draft"),
+                ("post", "/api/profile/save"),
+            ):
+                r = await c.get(path) if method == "get" else await c.post(path, json={})
+                assert r.status_code == 401, path
+
+    asyncio.run(scenario())
 
 
 # ------------------------------------------------------------------------------------------------ confinement
@@ -184,6 +294,93 @@ def test_profile_must_be_a_name(root):
     for p in ("../x", "x.toml", "/etc/passwd"):
         r = c.get("/api/takes/take1/status", params={"profile": p}, headers=AUTH)
         assert r.status_code == 400 and r.json()["error"]["kind"] == "usage", p
+
+
+def test_status_without_profile_uses_running_run(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Run, Runs
+
+    newest = root / "take1" / "_rushes" / "vlog"
+    running = root / "take1" / "_rushes" / "screen-tutorial"
+    newest.mkdir(parents=True)
+    running.mkdir()
+    os.utime(newest, (200, 200))
+    os.utime(running, (100, 100))
+    runs = Runs(root)
+    run = Run("live", "take1", "screen-tutorial", running.resolve(), [])
+    runs._runs[run.run_id] = run
+
+    assert select_status_profile("take1", root / "take1", runs, None) == "screen-tutorial"
+
+
+def test_status_without_profile_uses_run_lock_held_by_another_process(root):
+    from rushes.cache import RunLock
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Runs
+
+    active = root / "take1" / "_rushes" / "screen-tutorial"
+    newest = root / "take1" / "_rushes" / "vlog"
+    active.mkdir(parents=True)
+    newest.mkdir()
+    os.utime(active, (100, 100))
+    os.utime(newest, (200, 200))
+
+    with RunLock(active):
+        os.utime(active, (100, 100))
+        assert select_status_profile("take1", root / "take1", Runs(root), None) == "screen-tutorial"
+
+
+def test_status_without_profile_ignores_stale_unlocked_lock_file(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Runs
+
+    stale = root / "take1" / "_rushes" / "screen-tutorial"
+    newest = root / "take1" / "_rushes" / "vlog"
+    stale.mkdir(parents=True)
+    newest.mkdir()
+    (stale / ".lock").write_text("123")
+    os.utime(stale, (100, 100))
+    os.utime(newest, (200, 200))
+
+    assert select_status_profile("take1", root / "take1", Runs(root), None) == "vlog"
+
+
+def test_status_without_profile_excludes_exited_in_memory_run(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Run, Runs
+
+    exited = root / "take1" / "_rushes" / "screen-tutorial"
+    newest = root / "take1" / "_rushes" / "vlog"
+    exited.mkdir(parents=True)
+    newest.mkdir()
+    os.utime(exited, (100, 100))
+    os.utime(newest, (200, 200))
+    runs = Runs(root)
+    run = Run("exited", "take1", "screen-tutorial", exited.resolve(), [], exited=True)
+    runs._runs[run.run_id] = run
+
+    assert select_status_profile("take1", root / "take1", runs, None) == "vlog"
+
+
+def test_status_without_profile_uses_most_recent_run_folder(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Runs
+
+    old = root / "take1" / "_rushes" / "talking-head"
+    newest = root / "take1" / "_rushes" / "vlog"
+    old.mkdir(parents=True)
+    newest.mkdir()
+    os.utime(old, (100, 100))
+    os.utime(newest, (200, 200))
+
+    assert select_status_profile("take1", root / "take1", Runs(root), None) == "vlog"
+
+
+def test_status_without_profile_uses_default_when_take_has_no_run(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Runs
+
+    assert select_status_profile("take1", root / "take1", Runs(root), None) == "talking-head"
 
 
 def test_preview_only_media_under_out_or_work(root):
@@ -229,13 +426,15 @@ def test_parity_with_cli(served, capsys):
 def test_contract_serve_section(root, capsys):
     env = _cli(["contract"], capsys)
     sv = env["data"]["serve"]
-    assert sv["capabilities"]["feedback"] is False and "draft" in sv["capabilities"]
+    caps = sv["capabilities"]
+    assert caps["feedback"] is True and caps["outputs"] is True and caps["frame_history"] is True and "draft" in caps
     paths = {(e["method"], e["path"]) for e in sv["endpoints"]}
     assert ("GET", "/api/takes/{take}/status") in paths and ("WS", "/api/events/{take}") in paths
     c = make_client(root, client=("192.168.1.30", 5000), host="192.168.1.20")
     assert c.get("/api/contract", headers=AUTH).json()["data"]["serve"]["capabilities"]["open_folder"] is False
     c = make_client(root)
     assert c.get("/api/contract", headers=AUTH).json()["data"]["serve"]["capabilities"]["open_folder"] is True
+    assert c.get("/api/contract", headers=AUTH).json()["data"]["serve"]["capabilities"]["signoff"] is True
 
 
 def test_openapi_lists_every_route(root):
@@ -275,15 +474,11 @@ def test_signoff_post_signs_and_409_when_locked(served):
     assert c.post("/api/takes/take/signoff/nope", json={}, headers=AUTH).status_code == 404
 
 
-def test_feedback_501_with_fix(root):
+def test_feedback_live_and_apply_without_a_file_names_the_fix(root):
     c = make_client(root)
-    for m, path in (
-        ("get", "/api/takes/take1/feedback"),
-        ("post", "/api/takes/take1/feedback"),
-        ("post", "/api/takes/take1/feedback/apply"),
-    ):
-        r = c.get(path, headers=AUTH) if m == "get" else c.post(path, json={}, headers=AUTH)
-        assert r.status_code == 501 and r.json()["error"]["fix"], path
+    assert c.get("/api/takes/take1/feedback", headers=AUTH).status_code == 200
+    r = c.post("/api/takes/take1/feedback/apply", json={}, headers=AUTH)
+    assert r.status_code == 400 and r.json()["error"]["fix"]  # no feedback.json yet (and no run)
 
 
 def test_draft_tier_body_rules(root):
@@ -447,7 +642,7 @@ def test_post_content_type_parsed_exactly(root):
         assert r.status_code == 415, ct
     for ct in ("application/json", "Application/JSON; charset=utf-8", "application/json ;charset=UTF-8"):
         r = c.post("/api/takes/take1/feedback", content=b"{}", headers={**AUTH, "Content-Type": ct})
-        assert r.status_code == 501, ct  # past the guard
+        assert r.status_code == 200, ct  # past the guard: an empty feedback document is saved
 
 
 def test_open_confines_only_the_chosen_target(root, tmp_path, monkeypatch):
@@ -466,3 +661,20 @@ def test_open_confines_only_the_chosen_target(root, tmp_path, monkeypatch):
     for what in ("run", "out"):
         assert c.post("/api/takes/take1/open", json={"what": what}, headers=AUTH).status_code == 404, what
     assert c.post("/api/takes/take1/open", json={"what": "nope"}, headers=AUTH).status_code == 400
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="needs ffmpeg")
+def test_status_serves_lane_and_waits_on_per_stage(served):
+    """ADR 0020: the GUI draws lanes from GET /api/takes/{take}/status: each stage's lane, what it waited on, and the
+    derived graph."""
+    from rushes.pipeline import STAGE_NAMES
+
+    c = make_client(served)
+    r = c.get("/api/takes/take/status", headers=AUTH)
+    assert r.status_code == 200, r.text[:300]
+    data = r.json()["data"]
+    assert data["schedule"]["mode"] == "dag"
+    assert set(data["schedule"]["deps"]["analyze"]) == {"ingest"}
+    for s in STAGE_NAMES:
+        row = data["stages"][s]
+        assert row["lane"] == "cpu" and row["waits_on"] == [] and row["schedule"] == "done", (s, row)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import time
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +18,6 @@ from rushes.draft import (
     SHARED_STAGES,
     SUBTREE_STAGES,
     DraftCtx,
-    cpu_seconds,
     draft_dir,
     draft_profile,
     draft_size,
@@ -96,33 +94,67 @@ def _ctx(take: Path, out: Path, extra: list[str] | None = None) -> Ctx:
     return Ctx(take=take, outdir=out, profile=load("talking-head", hardware="cpu", overrides=[*SAMPLE_SET, *(extra or [])]))
 
 
+_TIMED = """
+import json, sys, time
+from pathlib import Path
+from rushes.draft import cpu_seconds, run_draft
+from rushes.pipeline import Ctx, run
+from rushes.profiles import load
+take, out, overrides = Path(sys.argv[1]), Path(sys.argv[2]), json.loads(sys.argv[3])
+import importlib, pkgutil, rushes  # warm: module imports are paid once per process, not per run (as in a test worker)
+for m in pkgutil.walk_packages(rushes.__path__, "rushes."):
+    if m.name.endswith("__main__"):
+        continue
+    try:
+        importlib.import_module(m.name)
+    except Exception:
+        pass
+ctx = Ctx(take=take, outdir=out, profile=load("talking-head", hardware="cpu", overrides=overrides))
+t0 = time.perf_counter()
+rec = run_draft(ctx)
+secs = time.perf_counter() - t0
+from rushes.pipeline import load_state
+shared_at = {k: v["at"] for k, v in load_state(ctx)["stages"].items()}
+wrote_out = (out / "out").exists()
+t0, c0 = time.perf_counter(), cpu_seconds()
+ok = bool(run(ctx))
+print(json.dumps({"rec": rec, "secs": secs, "ok": ok, "rest": time.perf_counter() - t0,
+                  "rest_cpu": cpu_seconds() - c0, "shared": shared_at, "wrote_out": wrote_out}, default=str))
+"""
+
+
 @e2e
 def test_cold_draft_is_fast_never_writes_out_and_full_run_reuses_it(sample_take, sample_run, tmp_path):
+    """The draft and then the full run, in a process of their own: CPU seconds (`cpu_seconds`, process-wide) count
+    only their own threads and ffmpeg children there. Inside a pytest-xdist worker they also counted whatever other
+    tests left running in that process (the gate once measured a 9.8 CPU s draft as 68 s)."""
+    import sys
+
     ctx = _ctx(sample_take, tmp_path / "run")
-    t0 = time.perf_counter()
-    rec = run_draft(ctx)
-    secs = time.perf_counter() - t0
-    assert not (ctx.outdir / "out").exists(), "the draft wrote out/"
+    p = subprocess.run(  # noqa: S603 - this interpreter
+        [sys.executable, "-c", _TIMED, str(sample_take), str(ctx.outdir), json.dumps(SAMPLE_SET)],
+        capture_output=True, text=True, timeout=1200,
+    )  # fmt: skip
+    assert p.returncode == 0, p.stderr[-2000:]
+    got = json.loads(p.stdout.strip().splitlines()[-1])
+    rec, secs, shared = got["rec"], got["secs"], got["shared"]
+    assert not got["wrote_out"], "the draft wrote out/"
     edl = json.loads((ctx.outdir / "work" / "edl.json").read_text())
     video = Path(rec["video"]["file"])
     assert video == ctx.outdir / "work" / "draft" / "draft.mp4"
-    assert count_frames(video) == sum(p["f1"] - p["f0"] for p in edl["pieces"])  # frame-exact proxy
+    assert count_frames(video) == sum(p["f1"] - p["f0"] for p in edl["pieces"]) + round(
+        float(edl.get("lead_pad_s") or 0) * float(edl["out_fps"])
+    )  # frame-exact proxy
     assert rec["video"]["height"] <= 480 and rec["video"]["captions_burned"]
     assert json.loads((ctx.outdir / "work" / "draft" / "draft.json").read_text())["tier"] == "draft"
-
-    shared = {k: v["at"] for k, v in load_state(ctx)["stages"].items()}
-    assert set(shared) == set(SHARED_STAGES)  # nothing tier-dependent ran in the run folder
-    t0, c0 = time.perf_counter(), cpu_seconds()
-    assert run(ctx)  # the full tier after the draft: every stage, qa included
-    rest, rest_cpu = time.perf_counter() - t0, cpu_seconds() - c0
+    assert set(shared) == set(SHARED_STAGES)  # nothing tier-dependent ran in the run folder (before the full run)
+    assert got["ok"]  # the full tier after the draft: every stage, qa included
     # acceptance: the cold draft takes <= 25 % of the cold full CPU run of the take. A cold full run = the shared stages
-    # (measured inside the draft) + everything the full run did after it. Compared in CPU seconds (this process and its
+    # (measured inside the draft) + everything the full run did after it. Compared in CPU seconds (that process and its
     # ffmpeg children), so parallel tests and other load on the machine do not skew the ratio; wall time is reported.
-    d_cpu, full_cpu = rec["cpu_seconds"]["total"], rec["cpu_seconds"]["shared"] + rest_cpu
-    why = (
-        f"draft {d_cpu:.1f} CPU s / {secs:.1f} s wall vs full {full_cpu:.1f} CPU s / {rec['seconds']['shared'] + rest:.1f} s wall"
-    )
-    assert d_cpu <= 0.25 * full_cpu, why
+    d_cpu, full_cpu = rec["cpu_seconds"]["total"], rec["cpu_seconds"]["shared"] + got["rest_cpu"]
+    why = f"draft {d_cpu:.1f} CPU s / {secs:.1f} s wall vs full {full_cpu:.1f} CPU s / {rec['seconds']['shared'] + got['rest']:.1f} s wall"
+    assert d_cpu <= 0.25 * full_cpu, (why, rec["cpu_seconds"])
     assert json.loads((ctx.outdir / "out" / "qa.json").read_text())["pass"]
     st = load_state(ctx)["stages"]
     for k in SHARED_STAGES:
@@ -130,7 +162,9 @@ def test_cold_draft_is_fast_never_writes_out_and_full_run_reuses_it(sample_take,
     plain = json.loads((sample_run.out / "state.json").read_text())["stages"]
     for k in STAGE_NAMES:
         assert st[k]["key"] == plain[k]["key"], f"{k}: the full run after a draft differs from a plain full run"
-    assert count_frames(ctx.outdir / "out" / "master.mp4") == sum(p["f1"] - p["f0"] for p in edl["pieces"])
+    assert count_frames(ctx.outdir / "out" / "master.mp4") == sum(p["f1"] - p["f0"] for p in edl["pieces"]) + round(
+        float(edl.get("lead_pad_s") or 0) * float(edl["out_fps"])
+    )
     tl = sorted(p.name for p in (ctx.outdir / "out").glob("timeline.*"))
     assert tl and tl == sorted(p.name for p in (sample_run.out / "out").glob("timeline.*"))  # held back, then published
     assert not (ctx.outdir / "work" / "draft" / "held").exists()
@@ -168,7 +202,9 @@ def test_downscaled_draft_matches_the_full_tiers_placements(sample_run, fake_gra
     edl = json.loads(ctx.w("edl.json").read_text())
     W, H = rec["video"]["width"], rec["video"]["height"]
     assert (W, H) == (854, 480)  # downscaled from 1280x720
-    assert count_frames(Path(rec["video"]["file"])) == sum(p["f1"] - p["f0"] for p in edl["pieces"])
+    assert count_frames(Path(rec["video"]["file"])) == sum(p["f1"] - p["f0"] for p in edl["pieces"]) + round(
+        float(edl.get("lead_pad_s") or 0) * float(edl["out_fps"])
+    )
     ph = {p["id"]: p for p in rec["placeholders"]}
     for o in full_ovs:  # same ids, same boxes as the real cards
         b = o["box"]
@@ -276,3 +312,50 @@ def test_run_tier_flag_misuse_is_a_usage_error(tmp_path, capsys, extra):
     take.mkdir()
     assert main(["run", str(take), "--hardware", "cpu", *extra, "--json"]) == 2  # nothing runs
     assert json.loads(capsys.readouterr().out)["error"]["kind"] == "usage"
+
+
+@pytest.mark.parametrize("which", ["shared", "subtree"])
+def test_an_interrupted_draft_holds_its_locks_until_straggling_threads_end(tmp_path, monkeypatch, which):
+    """Re-review: a draft's interrupted _run that leaves a stage thread behind keeps the run folder's lock (and the
+    subtree's) until that thread ends, as rushes run does."""
+    import threading
+    import time as _time
+
+    from rushes import draft
+    from rushes.cache import RunLock
+    from rushes.contract import RushesError
+
+    take = tmp_path / "take"
+    take.mkdir()
+    ctx = _ctx(take, take / "_rushes" / "t")
+    release = threading.Event()
+    stuck = threading.Thread(target=release.wait, daemon=True)
+    stuck.start()
+    calls = []
+
+    def fake_run(c, start, stop, force, only):
+        calls.append(c)
+        if (which == "shared") == (len(calls) == 1):
+            c._shared["stragglers"] = [stuck]
+            raise KeyboardInterrupt
+        return True
+
+    monkeypatch.setattr(draft, "_run", fake_run)
+    monkeypatch.setattr(draft, "seed", lambda *a: None)
+    with pytest.raises(KeyboardInterrupt):
+        draft.run_draft(ctx)
+    locked = [ctx.outdir] + ([draft.draft_dir(ctx)] if which == "subtree" else [])
+    for d in locked:
+        with pytest.raises(RushesError):
+            RunLock(d).__enter__()
+    release.set()
+    stuck.join(5)
+    for d in locked:
+        end = _time.monotonic() + 5
+        while True:
+            try:
+                with RunLock(d):
+                    break
+            except RushesError:
+                assert _time.monotonic() < end, f"{d} never released"
+                _time.sleep(0.05)

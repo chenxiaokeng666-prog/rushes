@@ -6,6 +6,7 @@ and the final envelope, and pauses (SIGSTOP), resumes (SIGCONT) or cancels (SIGT
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -17,10 +18,16 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from ..cache import RunLock
 from ..contract import RushesError
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+    import msvcrt
 
 KILL_GRACE_S = 5.0
 KEEP_ENDED = 50  # ended runs kept for GET /api/runs; older ones are dropped and their logs closed
@@ -88,11 +95,39 @@ def _locked(outdir: Path) -> RushesError | None:
         return e
 
 
+def _lock_held(outdir: Path) -> bool:
+    """Whether an existing run lock is owned; an unlocked stale ``.lock`` is not live."""
+    try:
+        fd = os.open(Path(outdir) / ".lock", os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        if fcntl is None and os.fstat(fd).st_size == 0:
+            return False
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return True
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        else:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return False
+    finally:
+        os.close(fd)
+
+
 class Runs:
     def __init__(self, cwd: Path):
         self.cwd = cwd
         self._runs: dict[str, Run] = {}
         self._lock = threading.Lock()
+        self._held: dict[str, int] = {}  # takes a server-side writer (feedback apply) holds: no run of them starts
         self.prefix = [sys.executable, "-m", "rushes"]  # the CLI (tests put a stand-in here)
 
     def list(self) -> list[Run]:
@@ -105,6 +140,36 @@ class Runs:
     def live_for(self, outdir: Path) -> Run | None:
         return next((r for r in self.list() if r.outdir == outdir and r.state in LIVE), None)
 
+    def live_for_take(self, take: str) -> Run | None:
+        """Newest live run of ``take``, across profiles."""
+        return next((r for r in self.list() if r.take == take and r.state in LIVE and not r.exited), None)
+
+    def lock_held(self, profile: str, take: str) -> bool:
+        return _lock_held(self.cwd / take / "_rushes" / profile)
+
+    @contextlib.contextmanager
+    def hold(self, take: str) -> Iterator[None]:
+        """Hold the take for a writer in this server (feedback apply: ``<take>/edits.json`` is shared by every
+        profile): ``locked`` when a run this server accepted is live for any profile of the take (registered under
+        the same lock as ``start``, so also before its process has taken its locks), and no run of the take starts
+        until the block ends."""
+        with self._lock:
+            mine = next((r for r in self._runs.values() if r.take == take and r.state in LIVE and not r.exited), None)
+            if mine:
+                raise RushesError(
+                    "locked",
+                    f"run {mine.run_id} of this server ({take}, {mine.profile}) is using the take's edits.json",
+                    fix=f"wait, or POST /api/runs/{mine.run_id}/cancel",
+                )
+            self._held[take] = self._held.get(take, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._held[take] -= 1
+                if not self._held[take]:
+                    del self._held[take]
+
     def start(self, take: str, profile: str, outdir: Path, argv: list[str], events: bool = True) -> Run:
         """Start ``rushes <argv> --json --events fd:N``. ``locked`` when this server or any process holds the folder."""
         with self._lock:
@@ -115,6 +180,8 @@ class Runs:
                     f"run {mine.run_id} of this server holds {outdir}",
                     fix=f"wait, or POST /api/runs/{mine.run_id}/cancel",
                 )
+            if take in self._held:
+                raise RushesError("locked", f"feedback is being applied to {take}", fix="wait a moment and start the run again")
             err = _locked(outdir)
             if err:
                 raise err

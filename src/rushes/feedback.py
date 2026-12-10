@@ -13,17 +13,24 @@ decision            reject                                               change
 ``chapter:``        the chapter list without it (none left: chapters     its title in the chapter list (``title``)
                     off, ``plan.chapters = false``)
 ``caption:``        ``captions`` ``{t, hide}``                           ``captions`` ``{t, text}`` (``text``)
-``graphic:<kind>:`` ``graphics`` ``{kind, <anchor>, hide}``              ``params`` merged, ``hold``, ``place``
+``graphic:<kind>:`` ``graphics`` ``{kind, <anchor>, hide}``              ``params`` merged, ``hold``, ``place``, ``time``
 ``overlay:<kind>:`` ``profile["<owner>.enabled"] = false`` (every        ``profile["<owner>.<key>"]`` (``params``)
                     overlay of that owner)
-``move:``           ``moves`` ``{kind, t, hide}`` (the moves stage       (not supported)
-                    leaves that move out)
+``move:``           ``moves`` ``{kind, t, hide}`` (the moves stage       ``moves`` ``{kind, t, centre, scale}`` (``params``:
+                    leaves that move, or a ``cover:`` cut cover, out)    the framing: crop centre and scale; not a cover)
 ``sfx:``            ``profile["sound.sfx_mute"]`` gets the id            (not supported)
 ``music:``          ``profile["sound.music"] = "none"`` (every section)  (not supported: swap with ``sound.music``)
 ``ambience:``       ``profile["sound.ambience"] = "none"``               (not supported: ``sound.ambience``)
 ``broll:``          ``broll`` ``{insert, t, hide}`` (the broll stage     (not supported)
                     leaves that span out)
+``intro:``          ``profile["intro.place"] = "start"``                (not supported)
+``layout:``         ``layout`` ``{t, hide}`` (the beat stays on the      ``move`` ``{out0, out1}`` (output s): the
+                    screen)                                              veto plus a pin ``{t0, t1, layout: face}``
+                                                                         in take time (the beat moves there)
 ==================  ===================================================  ===============================================
+
+A top-level ``profile`` (``{"captions.position": 0.8}``) sets per-take profile values in ``edits.json`` ``profile``;
+only the reviewed keys of ``rushes.setkeys.SAFE_SET_KEYS`` (the captions band dragged in the studio, for one).
 
 Notes at output times and free text are never applied: they are listed for the agent driving Rushes (``for_agent``),
 each note with the decisions on screen at its time. ``propose`` (only on request, ``--propose``) asks the LLM port
@@ -46,22 +53,28 @@ FILE = "feedback.json"
 LOG_FILE = "feedback_log.json"
 SECTION = {"cut": "cuts", "removed": "removed", "chapter": "chapters", "caption": "captions", "graphic": "graphics"}
 SECTION["overlay"] = "overlays"
-SECTION["move"] = "moves"
+SECTION["move"] = SECTION["cover"] = "moves"
 SECTION |= {"music": "sound", "ambience": "sound", "sfx": "sound"}
 SECTION["broll"] = "broll"
+SECTION["intro"] = "intro"
+SECTION["layout"] = "layout"
 CHANGE_FIELDS = {
     "cuts": (),
     "removed": (),
     "chapters": ("title",),
     "captions": ("text",),
-    "graphics": ("params", "hold", "place"),
+    "graphics": ("params", "hold", "place", "time"),
     "overlays": ("params",),
-    "moves": (),
+    "moves": ("params",),
     "sound": (),
     "broll": (),
+    "intro": (),
+    "layout": ("move",),
 }
-ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place")
+ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place", "time", "move")
 CONFLICT = "changed since you reviewed it"
+MOVE_PARAMS = ("centre", "scale")  # a move's framing: crop centre (frame fractions) and scale (zoom, 1 = wide)
+MOVE_SCALE_MAX = 3.0  # the moves stage caps it again by the source's headroom (moves.max_upscale)
 
 
 def path(take: Path) -> Path:
@@ -118,6 +131,8 @@ def check_entry(entry: dict, index: dict[str, tuple[str, dict]]) -> list[str]:
             errs.append(f"decision {i}: change names nothing to change (give {', '.join(allowed)})")
     elif given:
         errs.append(f"decision {i}: {', '.join(given)} only go with action 'change'")
+    if sec == "moves" and act == "change" and "params" in entry:
+        errs += [f"decision {i}: {m}" for m in move_params_errors(entry["params"])]
     if sec == "overlays" and act == "change":
         from .setkeys import is_safe_set_key  # noqa: PLC0415
 
@@ -129,6 +144,38 @@ def check_entry(entry: dict, index: dict[str, tuple[str, dict]]) -> list[str]:
                 "(rushes.setkeys.SAFE_SET_KEYS)"
             )
     return errs
+
+
+def move_params_errors(params: object) -> list[str]:
+    """What is wrong with a move's framing change: ``{"centre": [x, y], "scale": s}`` (either or both); ``centre`` in
+    frame fractions (0-1), ``scale`` the crop zoom (1 = the whole frame, at most ``MOVE_SCALE_MAX``)."""
+    if not isinstance(params, dict) or not params:
+        return ["params must name centre and/or scale"]
+    errs = [f"params.{k} is not a move's framing (it takes {', '.join(MOVE_PARAMS)})" for k in params if k not in MOVE_PARAMS]
+    num = (int, float)
+    if "centre" in params:
+        c = params["centre"]
+        if not (
+            isinstance(c, list) and len(c) == 2 and all(isinstance(v, num) and not isinstance(v, bool) and 0 <= v <= 1 for v in c)
+        ):
+            errs.append("params.centre must be [x, y], each 0-1 (a share of the frame)")
+    if "scale" in params:
+        v = params["scale"]
+        if not (isinstance(v, num) and not isinstance(v, bool) and 1 <= v <= MOVE_SCALE_MAX):
+            errs.append(f"params.scale must be a number 1-{MOVE_SCALE_MAX:g} (1 = the whole frame)")
+    return errs
+
+
+def profile_errors(values: object) -> list[str]:
+    """What is wrong with a feedback file's ``profile``: keys must be reviewed keys (``SAFE_SET_KEYS``); the values are
+    checked against the profile schema when the take's values are layered (``with_take_values``)."""
+    from .setkeys import is_safe_set_key  # noqa: PLC0415
+
+    if not isinstance(values, dict):
+        return ["profile must be an object of profile keys"]
+    return [
+        f"profile: {k}: not a profile key a take may set (rushes.setkeys.SAFE_SET_KEYS)" for k in values if not is_safe_set_key(k)
+    ]
 
 
 def _index(pack: dict) -> dict[str, tuple[str, dict]]:
@@ -234,7 +281,7 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
             old = next((g for g in ed.get("graphics") or [] if {k: g.get(k) for k in match} == match), {})
             if "params" in entry:
                 upd["params"] = {**(old.get("params") or {}), **entry["params"]}
-            for f in ("hold", "place"):
+            for f in ("hold", "place", "time"):
                 if f in entry:
                     upd[f] = entry[f]
             ed["graphics"] = _upsert(ed.get("graphics") or [], match, upd, drop=("hide",))
@@ -242,7 +289,15 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
     if sec == "moves":  # a veto in take time: the moves stage leaves out the move of that kind starting there
         if e.get("src") is None:
             return [], "the move has no take-time anchor"
-        new = {"kind": str(e["kind"]), "t": round(float(e["src"]), 3), "hide": True}
+        new: dict[str, Any] = {"kind": str(e["kind"]), "t": round(float(e["src"]), 3)}
+        if act == "reject":
+            new["hide"] = True
+        else:  # a framing: the moves stage gives the move this crop centre and scale (capped by the headroom)
+            prm = entry["params"]
+            if "centre" in prm:
+                new["centre"] = [round(float(v), 4) for v in prm["centre"]]
+            if "scale" in prm:
+                new["scale"] = round(float(prm["scale"]), 4)
         items = [m for m in ed.get("moves") or [] if not (m.get("kind") == new["kind"] and ms(float(m["t"])) == ms(new["t"]))]
         ed["moves"] = sorted([*items, new], key=lambda m: (float(m["t"]), canon(m)))
         return [{"path": "moves", "op": "set", "value": new}], None
@@ -257,6 +312,10 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
         prof[k] = v
         ed["profile"] = dict(sorted(prof.items()))
         return [{"path": f"profile.{k}", "op": "set", "value": v, "scope": scope}], None
+    if sec == "intro":
+        ed.setdefault("profile", {})["intro.place"] = "start"
+        ed["profile"] = dict(sorted(ed["profile"].items()))
+        return [{"path": "profile.intro.place", "op": "set", "value": "start"}], None
     if sec == "broll":  # a veto in take time: the broll stage leaves out that insert's span anchored there
         if act != "reject":
             return [], "a B-roll span takes only approve or reject"
@@ -264,6 +323,24 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
         items = [b for b in ed.get("broll") or [] if not (b.get("insert") == new["insert"] and ms(float(b["t"])) == ms(new["t"]))]
         ed["broll"] = sorted([*items, new], key=lambda b: (float(b["t"]), canon(b)))
         return [{"path": "broll", "op": "set", "value": new}], None
+    if sec == "layout":  # a veto in take time (the beat stays on the screen); a move = the veto plus a pin there
+        veto = {"t": round(float(e["src"]), 3), "hide": True}
+        items = [x for x in ed.get("layout") or [] if not ("t" in x and ms(float(x["t"])) == ms(veto["t"]))]
+        changes = [{"path": "layout", "op": "set", "value": veto}]
+        if act == "change":
+            pl = entry.get("move") or {}
+            try:
+                o0, o1 = float(pl["out0"]), float(pl["out1"])
+            except (KeyError, TypeError, ValueError):
+                return [], "move takes {out0, out1}: where the beat should be, in output seconds"
+            t0, t1 = _to_take(pack, o0), _to_take(pack, max(o0, o1 - 1e-3))
+            if t0 is None or t1 is None or t1 < t0:
+                return [], f"move {o0:g}-{o1:g} s is not inside the kept edit"
+            pin = {"t0": round(t0, 3), "t1": round(t1 + 1e-3, 3), "layout": "face"}
+            items = [x for x in items if not ("t0" in x and ms(float(x["t0"])) == ms(pin["t0"]))] + [pin]
+            changes.append({"path": "layout", "op": "set", "value": pin})
+        ed["layout"] = sorted([*items, veto], key=lambda x: (float(x.get("t", x.get("t0", 0.0))), canon(x)))
+        return changes, None
     # overlays: profile values of the owner stage (they apply to every overlay of that owner)
     owner = str(e.get("owner") or "")
     prof = ed.setdefault("profile", {})
@@ -273,10 +350,18 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
     return [{"path": f"profile.{k}", "op": "set", "value": v, "scope": f"every {owner} overlay"} for k, v in vals.items()], None
 
 
+def _to_take(pack: dict, t: float) -> float | None:
+    """Output time ``t`` -> take time, through the pack's kept pieces (``cuts``), or None between them."""
+    for c in pack.get("cuts") or []:
+        if float(c["out0"]) - 1e-6 <= t < float(c["out1"]) + 1e-6:
+            return float(c["src0"]) + (t - float(c["out0"]))
+    return None
+
+
 def _near(pack: dict, t: float) -> list[str]:
     """Ids of the decisions on screen at output time ``t`` (for a note)."""
     out = []
-    for sec in ("cuts", "captions", "graphics", "overlays", "moves", "broll"):
+    for sec in ("cuts", "captions", "graphics", "overlays", "moves", "broll", "layout"):
         for e in pack.get(sec) or []:
             a, b = (e.get("t0"), e.get("t1")) if sec == "captions" else (e.get("out0"), e.get("out1"))
             if a is not None and b is not None and a <= t < b:
@@ -360,6 +445,16 @@ def apply(
             c["source"] = i
         applied.append({**rec, "changes": ch})
         changes += ch
+    if feedback.get("profile"):
+        bad = profile_errors(feedback["profile"])
+        if bad:
+            raise _usage(f"{where}: " + "; ".join(bad), fix="drop the key, or set it in the profile file", where=where)
+        prof = ed.setdefault("profile", {})
+        for k, v in sorted(feedback["profile"].items()):
+            if prof.get(k) != v or k not in prof:
+                prof[k] = v
+                changes.append({"path": f"profile.{k}", "op": "set", "value": v, "scope": "this take", "source": "profile"})
+        ed["profile"] = dict(sorted(prof.items()))
     notes = [{**n, "near": _near(pack, float(n["t"]))} for n in feedback.get("notes") or []]
     text = feedback.get("text") or None
     return {
@@ -413,7 +508,7 @@ def propose(provider: Any, pack: dict, for_agent: dict) -> tuple[list[dict], lis
     system = (
         "You turn a reviewer's notes on a video edit into structured decisions. Use only decision ids from the list. "
         "action is approve, reject or change; change takes text (captions), title (chapters), params/hold/place "
-        "(graphics) or params (overlays). Cuts, removed sentences, camera moves and B-roll spans take only approve or reject. Reply with JSON only: "
+        "(graphics), params (overlays) or move {out0, out1} (face beats, layout: ids). Cuts, removed sentences, camera moves and B-roll spans take only approve or reject. Reply with JSON only: "
         '{"decisions": [{"id": "...", "action": "...", "why": "..."}]}'
     )
     schema = proposal_schema()
@@ -446,7 +541,7 @@ def apply_to_run(ctx: Any, base_profile: Any, *, force: bool = False, dry_run: b
     without the take's own values (they are checked again on top of it). Returns the command's data."""
     from . import review_pack  # noqa: PLC0415
     from .artifacts import _check, schema_id, write_artifact  # noqa: PLC0415
-    from .cache import RunLock  # noqa: PLC0415
+    from .cache import EditsLock, RunLock  # noqa: PLC0415
     from .overlays import live  # noqa: PLC0415
     from .profiles import with_take_values  # noqa: PLC0415
     from .signoff import where  # noqa: PLC0415
@@ -454,7 +549,7 @@ def apply_to_run(ctx: Any, base_profile: Any, *, force: bool = False, dry_run: b
 
     take, run = Path(ctx.take), Path(ctx.outdir)
     doc = load(take)
-    with RunLock(run):
+    with RunLock(run), EditsLock(take, shared=False):  # edits.json is the take's: every profile shares it
         pack = review_pack.build(
             run,
             take=take,
@@ -505,3 +600,66 @@ def apply_to_run(ctx: Any, base_profile: Any, *, force: bool = False, dry_run: b
         "next": f"rushes run {where(ctx)}" if changed else None,
         "warnings": res["warnings"] + conflicts + pwarn,
     }
+
+
+MAX_BYTES = 1 << 20  # a feedback file written over the API stays small (it holds ids, votes and short notes)
+
+
+def read_doc(take: Path) -> dict:
+    """``<take>/feedback.json`` as it is, or an empty file's content when there is none yet (``rushes feedback show``)."""
+    p = path(take)
+    if not p.exists():
+        return {"schema": "rushes.feedback/1", "decisions": [], "notes": []}
+    return read_artifact(p, "feedback")
+
+
+def save(take: Path, run: Path, doc: object, base_profile: Any) -> dict:
+    """Check a whole feedback file and write it to ``<take>/feedback.json`` (``rushes feedback save``; the studio's
+    POST /feedback). Checked like ``apply`` checks it, before anything is written: the schema, one entry per decision
+    id, each entry against the review pack the reviewer saw (``<run>/work/draft/review.json``, when there is one: an
+    unknown id, a change the decision does not take, an overlay or move value that is not allowed), and ``profile``
+    keys against ``SAFE_SET_KEYS`` and their values against the profile schema. Nothing is applied here."""
+    import json  # noqa: PLC0415
+
+    from .artifacts import _check, write_artifact  # noqa: PLC0415
+    from .profiles import with_take_values  # noqa: PLC0415
+
+    where = str(path(take))
+    if not isinstance(doc, dict):
+        raise _usage("feedback must be a JSON object", fix='{"schema": "rushes.feedback/1", "decisions": []}', where=where)
+    doc = {"schema": "rushes.feedback/1", **{k: v for k, v in doc.items() if k != "schema"}}
+    if len(json.dumps(doc)) > MAX_BYTES:
+        raise _usage(f"feedback is over {MAX_BYTES // 1024} KB", fix="send ids, votes and short notes only", where=where)
+    _check("feedback", doc, where)
+    seen: set[str] = set()
+    for n, entry in enumerate(doc.get("decisions") or []):
+        if entry["id"] in seen:
+            raise _usage(f"{where}: decision {entry['id']} appears twice", fix="keep one entry per decision id", where=where)
+        seen.add(entry["id"])
+        sec = _section(str(entry["id"]))
+        if entry.get("action") == "change" and sec == "moves" and "params" in entry:
+            bad = move_params_errors(entry["params"])
+            if bad:
+                raise _usage(f"{where}: decisions/{n}: " + "; ".join(bad), fix="send a centre [x, y] and a scale", where=where)
+    rp = Path(run) / "work" / "draft" / "review.json"
+    try:
+        pack = read_artifact(rp, "review_pack") if doc.get("decisions") and rp.is_file() else None
+    except RushesError:
+        pack = None  # a pack from an older build is a cache: apply checks against a fresh one
+    if pack is not None:
+        index = _index(pack)
+        for n, entry in enumerate(doc["decisions"]):
+            errs = check_entry(entry, index)
+            if errs:
+                raise _usage(
+                    f"{where}: decisions/{n}: " + "; ".join(errs),
+                    fix="use the ids and fields of the current review pack (GET review-pack, or rushes review-pack <take>)",
+                    where=where,
+                )
+    if doc.get("profile"):
+        bad = profile_errors(doc["profile"])
+        if bad:
+            raise _usage(f"{where}: " + "; ".join(bad), fix="drop the key; a take may set only SAFE_SET_KEYS", where=where)
+        with_take_values(base_profile, doc["profile"], where)  # a value the schema refuses is a usage error now
+    write_artifact(path(take), "feedback", doc)
+    return {"path": where, **doc}

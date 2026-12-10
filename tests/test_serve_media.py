@@ -60,7 +60,7 @@ def test_live_frame(served):
     c = make_client(served)
     assert c.get(f"{M}/live/matte.jpg", headers=AUTH).status_code == 404
     live = served / "take" / "_rushes" / "talking-head" / "work" / "live"
-    live.mkdir(parents=True)
+    live.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (480, 270)).save(live / "matte.jpg")
     r = c.get(f"{M}/live/matte.jpg", headers=AUTH)
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store" and r.content[:2] == b"\xff\xd8"

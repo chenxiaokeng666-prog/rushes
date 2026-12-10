@@ -48,6 +48,16 @@ B-roll), linked to its unedited source and licence. Re-make it with the profile 
 |---|---|---|---|---|
 | interview with screen B-roll | _coming soon_ | | | _attribution goes here_ |
 
+When the first example lands, reproduce it without putting footage in the checkout:
+
+```bash
+rushes examples fetch <slug>   # public source files -> verified user cache
+rushes showcase <run>          # deterministic 60-90 s layer-by-layer reel
+```
+
+Then compare the run's decisions and QA measurements with the recorded result: `rushes examples check <slug> <run>`.
+See the [example reproduction guide](docs/how-to/reproduce-examples.md).
+
 ## What it is
 
 Making a video from raw takes means a dozen separate jobs: sync, transcribe, cut silences and retakes, fix the sound,
@@ -77,8 +87,9 @@ non-interactive, every result is a file, and every model output is checked by co
 ## Quickstart
 
 ```bash
-pip install "rushes[asr]"          # adds faster-whisper; or use whisper.cpp (docs/stages/transcribe.md)
-                                   # extras: matte, face, graphics, ocr, publish (docs/hardware.md)
+pip install "rushes[asr,align]"    # faster-whisper (or whisper.cpp, docs/stages/transcribe.md) + the filler aligner
+                                   # extras: matte, face, graphics, ocr, publish, or all (docs/hardware.md)
+rushes models fetch --core         # the core models (about 400 MB): face finding, the filler-cut aligner
 rushes doctor                      # ffmpeg, encoders that actually work, GPUs, optional tools
 rushes run ./my-take --profile talking-head
 ```
@@ -154,6 +165,8 @@ target_lufs = -14.0
 | `short-vertical` | 9:16 short-form, punchy pacing, word-highlight captions; removes fillers and false starts |
 | `podcast-2cam` | two-person podcast (v0.1: wide shot only, camera switching on the roadmap) |
 | `gameplay` | commentary over game capture (v0.1: silence tightening and captions) |
+| `news-explainer` | narrated news or analysis with designed visuals and periodic presenter beats |
+| `voiceover-essay` | narration over illustrative footage with a chapter strip |
 
 ```bash
 rushes profile new my-tutorials --extends screen-tutorial   # start your own

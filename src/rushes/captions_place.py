@@ -30,6 +30,9 @@ BOX_PAD = 0.22  # libass BorderStyle 3 padding, as a share of the font size
 FACE_PAD = 0.01  # a face box is grown by this much of the frame on every side
 FACE_SLACK = 0.25  # a face sample counts for a cue within this many seconds of it
 EPS = 1e-9
+SIDE = 0.05  # a cue shifted sideways keeps this much of the frame width clear at the edge
+GAP = 0.01  # and this much between it and the overlay it steps around
+NARROW = (0.8, 0.65, 0.5)  # a pinned cue that cannot step aside rewraps at these shares of its longest row
 EDGE_STRONG = 32  # gradient magnitude (0..255) that counts as an edge pixel in the busy-UI measure
 
 Box = tuple[float, float, float, float]
@@ -41,9 +44,10 @@ def _lines(cue: dict) -> list[str]:
     return str(cue.get("text", "")).split("\n")
 
 
-def cue_box(cue: dict, baseline: float, cfg: dict, W: int, H: int) -> Box:
-    """Rendered box of ``cue`` with its last baseline at ``baseline`` (share of frame height), centred on frame.
-    It includes the largest outline, shadow, blur, halo or box padding that the configured ASS styles can draw."""
+def cue_box(cue: dict, baseline: float, cfg: dict, W: int, H: int, cx: float = 0.5) -> Box:
+    """Rendered box of ``cue`` with its last baseline at ``baseline`` (share of frame height), centred on ``cx`` (share
+    of the frame width; the middle by default). It includes the largest outline, shadow, blur, halo or box padding that
+    the configured ASS styles can draw."""
     fs = float(cfg["size"])  # share of H
     lines = _lines(cue)
     cw = CHAR_W * (BOLD_W if cfg.get("bold") else 1.0)
@@ -56,7 +60,7 @@ def cue_box(cue: dict, baseline: float, cfg: dict, W: int, H: int) -> Box:
         plain = max(float(cfg.get("outline", 0.0)), float(cfg.get("shadow", 0.0))) + SOFT_BLUR
         effect = max(plain, HALO_OUTLINE + HALO_BLUR)
     py, px = fs * effect, fs * effect * H / W
-    x0, x1 = max(0.0, (1 - w) / 2 - px), min(1.0, (1 + w) / 2 + px)
+    x0, x1 = max(0.0, cx - w / 2 - px), min(1.0, cx + w / 2 + px)
     y0, y1 = max(0.0, top - py), min(1.0, bottom + py)
     return (round(x0, 6), round(y0, 6), round(x1 - x0, 6), round(y1 - y0, 6))
 
@@ -84,19 +88,96 @@ def _overlay_boxes(overlays: list[dict], t0: float, t1: float) -> list[Box]:
     ]
 
 
+def _shifts(box: Box, hits: list[Box]) -> list[float]:
+    """Centres that move ``box`` sideways clear of each box in ``hits`` (left or right of it), inside the side
+    margins, nearest the middle first."""
+    w = box[2]
+    xs = set()
+    for b in hits:
+        xs.add(round(b[0] - GAP - w / 2, 6))
+        xs.add(round(b[0] + b[2] + GAP + w / 2, 6))
+    return sorted((x for x in xs if x - w / 2 >= SIDE - EPS and x + w / 2 <= 1 - SIDE + EPS), key=lambda x: abs(x - 0.5))
+
+
+def _pinned(c: dict, ci: int, base: float, ov_boxes: list[Box], face_boxes: list[Box], cfg, W, H, rewrap) -> dict:  # noqa: ANN001
+    """A cue over a B-roll span: the bottom baseline only (the picture is the content). Centred if clear, else stepped
+    sideways, else rewrapped narrower (``rewrap``) and centred or stepped. Clear of overlays and of the A-roll face
+    still showing through a crossfade first; failing that, clear of overlays alone (a qa gate, so it ranks above the
+    face; with a warning); else centred with a warning."""
+    t0, t1 = float(c["t0"]), float(c["t1"])
+    layouts = [(None, c)]
+    if rewrap is not None:
+        longest = max((len(x) for x in _lines(c)), default=0)
+        for f in NARROW:
+            m = max(1, int(longest * f))
+            lines = rewrap(ci, m)
+            if len(lines) <= max(1, int(cfg.get("lines", 1))) + 1:
+                layouts.append((m, {**c, "lines": list(lines)}))
+    for blockers, note in ((ov_boxes + face_boxes, None), (ov_boxes, "the face")):
+        if note and not face_boxes:
+            break
+        hit = lambda box: sum(intersection(box, b) for b in blockers)  # noqa: E731,B023
+        for m, cc in layouts:
+            box = cue_box(cc, base, cfg, W, H)
+            xs = [0.5] + (_shifts(box, [b for b in blockers if intersection(box, b) > EPS]) if hit(box) > EPS else [])
+            for x in xs:
+                bx = cue_box(cc, base, cfg, W, H, x)
+                if hit(bx) <= EPS:
+                    d = {"baseline": base, "box": bx, "cx": x}
+                    if m is not None:
+                        d |= {"wrap": m, "lines": cc["lines"]}
+                    if note:
+                        d["warning"] = (
+                            f"no clear caption position at {t0:.2f}-{t1:.2f} s over a B-roll span: clear of the "
+                            "overlays, over the face showing through the crossfade"
+                        )
+                    return d
+    box = cue_box(c, base, cfg, W, H)
+    area = max(box[2] * box[3], EPS)
+    ov = sum(intersection(box, b) for b in ov_boxes)
+    return {
+        "baseline": base,
+        "box": box,
+        "cx": 0.5,
+        "warning": f"no clear caption position at {t0:.2f}-{t1:.2f} s over a B-roll span: kept at the bottom, "
+        f"{ov / area:.0%} of the caption box over an overlay",
+    }
+
+
 def place_cues(
-    cues: list[dict], faces: dict | None, overlays: list[dict], activity: Callable | None, cfg: dict, W: int, H: int
+    cues: list[dict],
+    faces: dict | None,
+    overlays: list[dict],
+    activity: Callable | None,
+    cfg: dict,
+    W: int,
+    H: int,
+    pinned: list[tuple[float, float]] | None = None,
+    rewrap: Callable[[int, int], list[str]] | None = None,
 ) -> list[dict]:
-    """Copies of ``cues`` (``t0``, ``t1``, ``text`` or ``lines``) with ``baseline`` (share of H), ``style`` (``plain`` or
-    ``halo``), ``box`` and, when nothing was clear, ``warning``. ``place = "off"`` keeps the fixed position."""
+    """Copies of ``cues`` (``t0``, ``t1``, ``text`` or ``lines``) with ``baseline`` (share of H), ``cx`` (centre, share
+    of W), ``style`` (``plain`` or ``halo``), ``box`` and, when nothing was clear, ``warning``. ``place = "off"`` keeps
+    the fixed position.
+
+    ``pinned``: output intervals (B-roll spans) where the picture is the content: a cue touching one keeps the
+    default (bottom) baseline and steps sideways around overlays, or rewraps narrower via ``rewrap(cue index,
+    max_chars) -> lines`` (then ``wrap`` and ``lines`` are set), never moving up over the visual."""
     default = float(cfg["position"])
     cands = [default] + [float(c) for c in cfg.get("candidates") or [] if float(c) != default]
     auto = str(cfg.get("place", "auto")) == "auto"
     busy_max, halo_above = float(cfg.get("busy", 0.06)), float(cfg.get("halo_above", 150))
     out = []
-    for c in cues:
+    for ci, c in enumerate(cues):
         t0, t1 = float(c["t0"]), float(c["t1"])
         ov_boxes, face_boxes = _overlay_boxes(overlays, t0, t1), _face_boxes(faces, t0, t1)
+        if auto and any(a < t1 and t0 < b for a, b in pinned or []):
+            p = _pinned(c, ci, default, ov_boxes, face_boxes, cfg, W, H, rewrap)
+            info = activity(t0, t1, p["box"]) if activity is not None else {}
+            luma = info.get("luma")
+            d = dict(c) | p
+            d |= {"luma": luma, "style": "halo" if luma is not None and luma > halo_above else "plain", "pinned": True}
+            out.append(d)
+            continue
         has_face = bool(face_boxes)
         rows = []
         for base in cands if auto else cands[:1]:
@@ -128,7 +209,13 @@ def place_cues(
         base, box, hit, busy, luma = pick[:5]
         d = dict(c)
         d.update(
-            {"baseline": base, "box": box, "luma": luma, "style": "halo" if luma is not None and luma > halo_above else "plain"}
+            {
+                "baseline": base,
+                "cx": 0.5,
+                "box": box,
+                "luma": luma,
+                "style": "halo" if luma is not None and luma > halo_above else "plain",
+            }
         )
         if warning:
             d["warning"] = warning

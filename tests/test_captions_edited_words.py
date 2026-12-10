@@ -2,6 +2,7 @@
 raw transcript. Property: for random takes, EDLs and trims, every caption word is a kept word, in take order, each
 kept word is shown once, and every cue's source range (w0..w1) holds exactly its words and no removed word."""
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -11,13 +12,269 @@ from rushes.stages.captions import (
     bare,
     chunk_spans,
     chunk_words,
+    clean_caption_chunks,
     cue_records,
+    cue_times,
     output_words,
+    resolved_transcript_language,
     source_indices,
 )
 from rushes.timeline import frame_pieces, from_dicts, words_in_pieces
 
 VOCAB = ["so", "the", "warming", "and", "it", "but", "turns", "out", "that", "if", "you", "look", "um", "data", "is"]
+
+
+def test_clean_verbatim_only_collapses_eligible_immediate_repeats():
+    words = [
+        {"i": i, "w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.2}
+        for i, w in enumerate("And And then um I started, I finished.".split())
+    ]
+    chunks = [[[w["t0"], w["t1"], w["w"]] for w in words]]
+    cleaned, spans = clean_caption_chunks(chunks, list(range(len(words))), words)
+    assert [w[2] for w in cleaned[0]] == ["And", "then", "um", "I", "started,", "I", "finished."]
+    assert [(w[0], w[1]) for w in cleaned[0]] == [(words[i]["t0"], words[i]["t1"]) for i in (1, 2, 3, 4, 5, 6, 7)]
+    assert spans == [(0, 7)]  # edits.json still addresses the original cue
+    assert cleaned[0][0][0] == 0.3
+
+
+def test_clean_verbatim_keeps_a_single_filler_cue():
+    words = [{"i": 0, "w": "um", "t0": 0.0, "t1": 0.2}]
+    chunks = [[[0.0, 0.2, "Um."]]]
+    cleaned, spans = clean_caption_chunks(chunks, [0], words)
+    assert cleaned == chunks and spans == [(0, 0)]
+
+
+def test_clean_verbatim_respects_grammatical_doubles_and_caption_override_text():
+    words = [{"i": i, "w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.2} for i, w in enumerate("had had Go go now".split())]
+    chunks = [[[w["t0"], w["t1"], w["w"]] for w in words]]
+    overrides = [{"t": 0.0, "text": "Go go exactly as written"}]
+    cleaned, spans = clean_caption_chunks(chunks, list(range(5)), words, overrides=overrides)
+    changed, changed_spans = apply_overrides(cleaned, list(range(5)), words, overrides, spans=spans)
+    assert [w[2] for w in changed[0]] == ["Go", "go", "exactly", "as", "written"]
+    assert changed_spans == [(0, 4)]
+
+
+def _clean_words(texts, times=None, *, chunks=None, cuts=(), lang="en"):
+    times = times or [(i * 0.3, i * 0.3 + 0.2) for i in range(len(texts))]
+    words = [{"i": i, "w": w, "t0": t0, "t1": t1} for i, (w, (t0, t1)) in enumerate(zip(texts, times))]
+    tokens = [[t0, t1, w] for w, (t0, t1) in zip(texts, times)]
+    chunks = chunks or [tokens]
+    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words, cuts=cuts, lang=lang)
+    return cleaned
+
+
+def test_clean_verbatim_keeps_repeat_after_sentence_end():
+    cleaned = _clean_words(["And.", "And", "then", "continue."])
+    assert [w[2] for w in cleaned[0]] == ["And.", "And", "then", "continue."]
+
+
+@pytest.mark.parametrize("ending", ['And."', "And?)", "And!]", "And.’"])
+def test_clean_verbatim_keeps_repeat_after_sentence_end_before_closing_punctuation(ending):
+    cleaned = _clean_words([ending, "And", "then."])
+    assert [w[2] for w in cleaned[0]] == [ending, "And", "then."]
+
+
+def test_clean_verbatim_keeps_repeat_after_standalone_sentence_punctuation():
+    cleaned = _clean_words(["And", ".", "And", "then."])
+    assert [w[2] for w in cleaned[0]] == ["And", ".", "And", "then."]
+
+
+def test_clean_verbatim_collapses_short_repeat_inside_a_sentence():
+    cleaned = _clean_words(["Please", "and", "and", "then", "continue."])
+    assert [w[2] for w in cleaned[0]] == ["Please", "and", "then", "continue."]
+
+
+def test_clean_verbatim_keeps_punctuated_filler():
+    texts = ["Go", "um.", "Go", "now."]
+    words = [{"i": i, "w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.2} for i, w in enumerate(texts)]
+    chunks = [[[w["t0"], w["t1"], w["w"]] for w in words]]
+    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words)
+
+    assert [w[2] for w in cleaned[0]] == texts
+
+
+@pytest.mark.parametrize("middle", ['um."', "um?)", "."])
+def test_clean_verbatim_keeps_filler_and_repeat_around_sentence_punctuation(middle):
+    texts = ["Go", middle, "Go", "now."]
+    cleaned = _clean_words(texts)
+    assert [w[2] for w in cleaned[0]] == texts
+
+
+@pytest.mark.parametrize(
+    ("texts", "lang"),
+    [
+        (["Go,", "go!"], "en"),
+        (["Go...", "go", "now."], "en"),
+        (["And,", "and", "continue."], "en"),
+        (["And...", "and", "continue."], "en"),
+        (["行く。", "行く", "今。"], "ja"),
+        ("People who work work hard.".split(), "en"),
+        ("Weil Fliegen fliegen koennen.".split(), "de"),
+        ("I had had enough.".split(), "en"),
+        ("I know that that works.".split(), "en"),
+        ("Sign in in Chrome.".split(), "en"),
+        ("Leave it on on Monday.".split(), "en"),
+        ("What is that for for this test?".split(), "en"),
+        ("It is so so good.".split(), "en"),
+        ("What makes you you is your integrity.".split(), "en"),
+        ("Oh my my look at that.".split(), "en"),
+    ],
+)
+def test_clean_verbatim_keeps_review_round_5_and_6_words(texts, lang):
+    cleaned = _clean_words(texts, lang=lang)
+    assert [w[2] for w in cleaned[0]] == texts
+
+
+@pytest.mark.parametrize("texts", [["and", "and"], ["the", "the"], ["I", "I"]])
+def test_clean_verbatim_collapses_closed_list_stutters(texts):
+    cleaned = _clean_words(texts)
+    assert [w[2] for w in cleaned[0]] == [texts[0]]
+
+
+def test_resolved_transcript_language_uses_detection_only_for_auto():
+    assert resolved_transcript_language("en-US", {"language": "ja"}) == "en"
+    assert resolved_transcript_language("de", {"language": "en"}) == "de"
+    assert resolved_transcript_language("auto", {"language": "en"}) == "en"
+    assert resolved_transcript_language("auto", {"language": "ja"}) == "ja"
+    assert resolved_transcript_language("auto", {}) == ""
+
+
+def test_auto_collapses_only_when_transcribe_detected_english():
+    english = resolved_transcript_language("auto", {"language": "en"})
+    japanese = resolved_transcript_language("auto", {"language": "ja"})
+    assert [w[2] for w in _clean_words(["and", "and"], lang=english)[0]] == ["and"]
+    assert [w[2] for w in _clean_words(["and", "and"], lang=japanese)[0]] == ["and", "and"]
+
+
+def test_clean_verbatim_keeps_non_immediate_repeat_around_a_filler():
+    texts = ["and", "um", "and"]
+    words = [{"i": i, "w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.2} for i, w in enumerate(texts)]
+    chunks = [[[w["t0"], w["t1"], w["w"]] for w in words]]
+    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words)
+
+    assert [w[2] for w in cleaned[0]] == ["and", "um", "and"]
+
+
+def test_clean_verbatim_keeps_punctuated_filler_between_repeated_words():
+    texts = ["and", "um,", "and"]
+    cleaned = _clean_words(texts)
+    assert [w[2] for w in cleaned[0]] == ["and", "um,", "and"]
+
+
+def test_clean_verbatim_keeps_false_start_between_repeated_words():
+    texts = ["Go", "well", "Go"]
+    words = [{"i": i, "w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.2} for i, w in enumerate(texts)]
+    chunks = [[[w["t0"], w["t1"], w["w"]] for w in words]]
+    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words)
+
+    assert [w[2] for w in cleaned[0]] == ["Go", "well", "Go"]
+
+
+def test_clean_verbatim_keeps_repeat_across_an_edit_cut():
+    cleaned = _clean_words(["And", "and", "continue."], cuts=(0.25,))
+    assert [w[2] for w in cleaned[0]] == ["And", "and", "continue."]
+
+
+def test_clean_verbatim_keeps_repeat_after_a_long_pause():
+    cleaned = _clean_words(["And", "and", "continue."], times=[(0.0, 0.2), (0.51, 0.7), (0.8, 1.0)])
+    assert [w[2] for w in cleaned[0]] == ["And", "and", "continue."]
+
+
+def test_clean_verbatim_keeps_cue_timing_when_nothing_is_dropped():
+    tokens = [[0.0, 0.2, "And"], [0.3, 0.5, "and"], [0.6, 0.8, "later."]]
+    chunks = [[tokens[0]], tokens[1:]]
+    cleaned = _clean_words([w[2] for w in tokens], times=[(w[0], w[1]) for w in tokens], chunks=chunks)
+    assert cleaned == chunks
+    assert cue_times(cleaned) == cue_times(chunks)
+
+
+def test_caption_stage_uses_clean_text_for_ass_srt_vtt_and_shared_transcript(tmp_path):
+    import json
+
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages.captions import captions
+
+    take, out = tmp_path / "take", tmp_path / "out"
+    take.mkdir()
+    profile = load(
+        "base",
+        hardware="cpu",
+        overrides=["captions.place=off", "render.width=640", "render.height=360"],
+    )
+    ctx = Ctx(take=take, outdir=out, profile=profile)
+    words = [
+        {"i": 0, "w": "And", "t0": 0.0, "t1": 0.2},
+        {"i": 1, "w": "And", "t0": 0.3, "t1": 0.5},
+        {"i": 2, "w": "then", "t0": 0.6, "t1": 0.8},
+        {"i": 3, "w": "look.", "t0": 0.9, "t1": 1.2},
+    ]
+    write_artifact(ctx.w("words.json"), "words", words)
+    write_artifact(
+        ctx.w("ingest.json"),
+        "ingest",
+        {"main": str(take / "missing.mp4"), "duration": 2.0, "width": 640, "height": 360, "fps": 30.0},
+    )
+    write_artifact(
+        ctx.w("edl.json"),
+        "edl",
+        {
+            "engine": "words",
+            "fps": 30.0,
+            "out_fps": 30.0,
+            "source": str(take / "missing.mp4"),
+            "pieces": [{"rush": "main", "src0": 0.0, "src1": 2.0, "out0": 0.0, "out1": 2.0, "f0": 0, "f1": 60}],
+            "runtime": 2.0,
+            "source_duration": 2.0,
+            "cut_sentences": [],
+            "kept_sentences": [0],
+            "chapters": [],
+            "reject": [],
+            "warnings": [],
+        },
+    )
+    write_artifact(
+        ctx.w("trims.json"),
+        "trims",
+        {
+            "timing": "sidecar",
+            "kinds": [],
+            "items": [
+                {
+                    "anchor": "trim:main:0-200",
+                    "id": "trim:0000000000",
+                    "rush": "main",
+                    "reason": "repeat",
+                    "w0": 0,
+                    "w1": 0,
+                    "t0": 0.0,
+                    "t1": 0.2,
+                    "words": ["And"],
+                    "action": "keep",
+                    "why": "profile",
+                }
+            ],
+        },
+    )
+    captions(ctx)
+    expected = "And then look."
+    assert expected in ctx.w("captions.ass").read_text()
+    assert expected in ctx.o("captions.srt").read_text() and expected in ctx.o("captions.vtt").read_text()
+    assert [w[2] for w in read_artifact(ctx.w("words_out.json"), "words_out")] == ["And", "then", "look."]
+    [cue] = json.loads(ctx.w("captions.json").read_text())["cues"]
+    assert cue["text"] == expected and cue["t0"] == 0.3 and cue["word_t0"] == 0.3
+
+
+@settings(max_examples=100, deadline=None)
+@given(st.lists(st.sampled_from(["and", "the", "look", "work", "had", "that"]), min_size=1, max_size=40))
+def test_only_closed_list_immediate_duplicates_collapse(tokens):
+    words = [{"i": i, "w": w, "t0": i * 0.2, "t1": i * 0.2 + 0.1} for i, w in enumerate(tokens)]
+    chunks = [[[(i * 0.2), (i * 0.2 + 0.1), w] for i, w in enumerate(tokens)]]
+    cleaned, _ = clean_caption_chunks(chunks, list(range(len(words))), words)
+    shown = [bare(w[2]) for chunk in cleaned for w in chunk]
+    assert shown
+    assert all(a != b or a not in {"and", "the"} for a, b in zip(shown, shown[1:]))
 
 
 @st.composite

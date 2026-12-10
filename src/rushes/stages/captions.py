@@ -29,6 +29,7 @@ from pathlib import Path
 import pysubs2
 
 from .. import overlays as overlays_mod
+from .. import trims as trims_mod
 from ..artifacts import read_artifact, schema_id, write_artifact
 from ..captions_place import BOX_PAD, HALO_BLUR, HALO_OUTLINE, SOFT_BLUR, cue_box, frame_activity, place_cues
 from ..contract import RushesError
@@ -37,9 +38,11 @@ from ..lint import captions as lint_captions
 from ..pipeline import Ctx, stage
 from ..render.camera import moved_box
 from ..render.moves_io import load_segments, moves_input
-from ..timeline import from_dicts, output_fps, to_take, words_in_pieces
+from ..timeline import from_dicts, master_offset_s, output_fps, to_take, words_in_pieces
 from ..util import log
 from .broll import broll_input, load_spans
+from .layout import layout_input
+from .layout import load as load_layout
 
 STOP = set(
     "and the of to my i a an in on at for with but or so that this is was it as from by be are like your our their his her".split()
@@ -202,12 +205,14 @@ def emphasis_candidates(words: list[list], topic_terms: Sequence[str] = (), sali
     salience_terms: dict[str, str] = {}
     for item in salience or ():
         if isinstance(item, str):
-            term, why = item, "salience analysis"
+            terms, why = [item], "salience analysis"
         else:
-            term = str(item.get("term") or item.get("word") or item.get("text") or item.get("phrase") or "")
+            direct = item.get("term") or item.get("word") or item.get("text") or item.get("phrase")
+            terms = ([str(direct)] if direct else []) + [str(cue) for cue in item.get("cues") or [] if cue != "model pick"]
             why = str(item.get("reason") or item.get("why") or "salience analysis")
-        for term_word in re.findall(r"[A-Za-z0-9']+", term.casefold()):
-            salience_terms[term_word] = why
+        for term in terms:
+            for term_word in re.findall(r"[A-Za-z0-9']+", term.casefold()):
+                salience_terms[term_word] = why
     for i, word in enumerate(norms):
         if word in salience_terms:
             a, b = _emphasis_window(words, i)
@@ -341,6 +346,11 @@ class Reading:
 
 
 MERGE_GAP = 1.2  # never merge two cues across a pause longer than this (s)
+CLEAN_REPEAT_MAX_GAP = 0.3
+# never prepositions, so, it, you or my: they can double legitimately
+# ("sign in in Chrome", "what makes you you", "my my, look at that")
+CLEAN_REPEAT_WORDS = frozenset("a an the and but or i we he she they our your".split())
+_SENTENCE_END = re.compile(r"""[.?!]["'\N{RIGHT SINGLE QUOTATION MARK}\N{RIGHT DOUBLE QUOTATION MARK}»›)\]}>」』】〕〉》]*$""")
 # Output word times are stored to the microsecond, so a piece shifted by a frame moves its words' differences by up to
 # 2 us. Every grouping decision in seconds compares with this tolerance, always in the same direction, so a time that
 # sits exactly on a threshold (a 0.5 s pause, a 1.2 s gap) is decided the same way before and after the shift.
@@ -349,6 +359,24 @@ EPS_T = 1e-5
 
 def flash_frames(fps: float) -> int:
     return max(1, math.ceil(MIN_FLASH_S * fps - 1e-6))
+
+
+def _ends_sentence(text: str) -> bool:
+    """Whether terminal sentence punctuation is optionally followed only by closing punctuation."""
+    return bool(_SENTENCE_END.search(text))
+
+
+def _has_punctuation(text: str) -> bool:
+    """Whether a token contains anything other than letters or digits."""
+    return any(not char.isalnum() for char in text)
+
+
+def resolved_transcript_language(configured: str, transcribe_record: dict) -> str:
+    """Configured language, or the recogniser's detected language when configured as ``auto``."""
+    lang = (configured or "").split("-")[0].lower()
+    if lang != "auto":
+        return lang
+    return str(transcribe_record.get("language") or "").split("-")[0].lower()
 
 
 def reading_rules(C: dict, fps: float | None = None) -> Reading:
@@ -641,12 +669,74 @@ def chunk_spans(chunks: list[list[list]], src_idx: list[int]) -> list[tuple[int 
     return out
 
 
+def clean_caption_chunks(
+    chunks: list[list[list]],
+    src_idx: list[int],
+    words: list[dict],
+    *,
+    lang: str = "en",
+    overrides: list[dict] | None = None,
+    cuts: Sequence[float] = (),
+) -> tuple[list[list[list]], list[tuple[int | None, int | None]]]:
+    """Conservatively collapse English function-word stutters, retaining each cue's original source span.
+
+    The two tokens must be adjacent in the source and in one cue and sentence, punctuation-free, at most 0.3 seconds
+    apart and separated by no edit cut. Only :data:`CLEAN_REPEAT_WORDS` may collapse. Other words and languages stay
+    verbatim, as does a cue protected by an explicit caption text override.
+    """
+    spans = chunk_spans(chunks, src_idx)
+    from ..review_pack import ms  # noqa: PLC0415
+
+    by_i = {int(w.get("i", k)): w for k, w in enumerate(words)}
+    override_starts = {ms(float(o["t"])) for o in overrides or [] if o.get("text") is not None}
+    english = (lang or "").split("-")[0].lower() == "en"
+    out: list[list[list]] = []
+    at = 0
+    for chunk, span in zip(chunks, spans):
+        indices = src_idx[at : at + len(chunk)]
+        at += len(chunk)
+        protected = span[0] in by_i and ms(float(by_i[span[0]]["t0"])) in override_starts
+        cleaned: list[list] = []
+        previous: list | None = None
+        previous_i: int | None = None
+        for token, source_i in zip(chunk, indices):
+            n = trims_mod.norm(token[2])
+            repeated = (
+                english
+                and not protected
+                and previous is not None
+                and previous_i is not None
+                and source_i == previous_i + 1
+                and n in CLEAN_REPEAT_WORDS
+                and n == trims_mod.norm(previous[2])
+                and not (_has_punctuation(previous[2]) or _has_punctuation(token[2]))
+                and token[0] - previous[1] <= CLEAN_REPEAT_MAX_GAP + EPS_T
+                and not any((previous[0] + previous[1]) / 2 < cut <= (token[0] + token[1]) / 2 for cut in cuts)
+            )
+            if repeated:
+                cleaned[-1] = token
+                previous = token
+                previous_i = source_i
+                continue
+            cleaned.append(token)
+            if _ends_sentence(token[2]) or not n or _has_punctuation(token[2]):
+                previous = None
+                previous_i = None
+            else:
+                previous = token
+                previous_i = source_i
+        out.append(cleaned)
+    return out, spans
+
+
 def apply_overrides(
     chunks: list[list[list]],
     src_idx: list[int],
     words: list[dict],
     overrides: list[dict],
     legacy_src_idx: list[int] | None = None,
+    spans: list[tuple] | None = None,
+    legacy_spans: list[tuple] | None = None,
 ) -> tuple[list[list[list]], list[tuple]]:
     """edits.json ``captions`` (``{t, text?, hide?}``) applied to the chunks. An override matches the cue whose first
     source word starts at take time ``t`` (to the millisecond, as the review pack's caption ``src``). ``hide`` drops
@@ -654,14 +744,20 @@ def apply_overrides(
     SRT/VTT, the lint and the cue list agree. The cue keeps its source span (``w0``/``w1``): its review-pack id
     stays, its rev changes. ``legacy_src_idx`` accepts overrides saved before trimmed words were removed from source
     ranges; the corrected anchor always wins. Returns the chunks and their spans (for ``cue_records``)."""
-    spans = chunk_spans(chunks, src_idx)
+    spans = spans if spans is not None else chunk_spans(chunks, src_idx)
     if not overrides:
         return chunks, spans
     from ..review_pack import ms  # noqa: PLC0415
 
     start = {int(w.get("i", k)): ms(float(w["t0"])) for k, w in enumerate(words)}
     by_t = {ms(float(o["t"])): o for o in overrides}
-    legacy_spans = chunk_spans(chunks, legacy_src_idx) if legacy_src_idx is not None else [(None, None)] * len(chunks)
+    legacy_spans = (
+        legacy_spans
+        if legacy_spans is not None
+        else chunk_spans(chunks, legacy_src_idx)
+        if legacy_src_idx is not None
+        else [(None, None)] * len(chunks)
+    )
     corrected_t = {start[sp[0]] for sp in spans if sp[0] in start}
     out_c, out_s = [], []
     for c, sp, old_sp in zip(chunks, spans, legacy_spans):
@@ -946,21 +1042,23 @@ def build_subs(
         halo.shadow = 0
         halo.outlinecolor = _color(B.get("outline_color") or "#101010", 0x50)
     subs.styles["CapHalo"] = halo
-    blur = f"\\blur{round(fs * HALO_BLUR, 1)}"
+    blur = f"\\blur{round(fs * HALO_BLUR, 1)}" if box <= 0 else ""
     soft = f"\\blur{round(fs * SOFT_BLUR, 1)}" if box <= 0 else ""  # a soft edge on the outline and shadow, not a sticker
 
     def at(ci: int) -> tuple[str, str]:
         p = placed[ci] if placed else None
         y = int(H * (p["baseline"] if p else C["position"]))
         glow = bool(p) and p.get("style") == "halo"
-        return f"{{\\an2\\pos({W // 2 if cx is None else cx},{y}){blur if glow else soft}}}", "CapHalo" if glow else "Cap"
+        x = round(W * float(p["cx"])) if p and p.get("cx", 0.5) != 0.5 else (W // 2 if cx is None else cx)
+        return f"{{\\an2\\pos({x},{y}){blur if glow else soft}}}", "CapHalo" if glow else "Cap"
 
     ass_c = lambda h: f"&H00{h[4:6]}{h[2:4]}{h[0:2]}&"  # noqa: E731  (ASS colours are BGR)
     acc_ass = ass_c((B.get("accent_color") or "#FFFFFF").lstrip("#"))
     txt_ass = ass_c((B.get("text_color") or "#FFFFFF").lstrip("#"))
     esc = lambda s: s.replace("{", "(").replace("}", ")").replace("\\", "/")
     for ci, c in enumerate(chunks):
-        lines = split_lines(c, C["max_chars"], C["lines"])
+        wrap = (placed[ci].get("wrap") if placed else None) or C["max_chars"]  # a cue narrowed beside a B-roll card
+        lines = split_lines(c, wrap, C["lines"])
         f0, f1 = frs[ci][0], frs[ci][1]
         pos, sty = at(ci)
         if C["style"] == "clean":
@@ -1006,9 +1104,17 @@ PROBE_WIDTH = 320
 
 def _inputs(ctx: Ctx) -> list[Path]:
     other_overlays = [p for p in overlays_mod.files(ctx) if p.stem != "captions"]  # never key a stage on its own output
-    paths = [ctx.w("edl.json"), ctx.w("words.json"), ctx.w("ingest.json"), ctx.w("analysis.json"), *other_overlays]
+    paths = [
+        ctx.w("edl.json"),
+        ctx.w("words.json"),
+        ctx.w("transcribe.json"),
+        ctx.w("ingest.json"),
+        ctx.w("analysis.json"),
+        *other_overlays,
+    ]
     paths += moves_input(ctx)  # faces move with the camera moves (only when one is placed)
     paths += broll_input(ctx)  # the A-roll face is off screen under a B-roll span (only when one is placed)
+    paths += layout_input(ctx)  # inside a face beat the camera face is the face to keep clear of
     paths.append(_caption_edits(ctx))  # caption overrides only: other edits reach captions through the EDL
     try:
         main = json.loads(ctx.w("ingest.json").read_text()).get("main")
@@ -1034,15 +1140,49 @@ def _caption_edits(ctx: Ctx) -> Path:
     return p
 
 
-def broll_hidden(spans: list[dict]) -> list[tuple[float, float]]:
+def broll_hidden(spans: list[dict], fps: float | None = None) -> list[tuple[float, float]]:
     """Output intervals where a B-roll span hides the A-roll: its opaque part, inside the crossfades (``fade``), since
-    the face still shows through a fade."""
+    the face still shows through a fade. With ``fps`` (and the span's frames): the opaque frames of
+    ``rushes.broll.opaque_frames``, the same rule moves and bokeh use."""
+    from ..broll import opaque_frames  # noqa: PLC0415
+
     out = []
     for b in spans:
+        if fps and "f0" in b:
+            ab = opaque_frames(b, fps)
+            if ab:
+                out.append((ab[0] / fps, ab[1] / fps))
+            continue
         fade = float(b.get("fade") or 0.0)
         a, z = float(b["out0"]) + fade, float(b["out1"]) - fade
         if z > a:
             out.append((a, z))
+    return out
+
+
+def face_beats(doc: dict | None) -> list[tuple[float, float]]:
+    """Output intervals of the face beats in a layout.json document (the main picture is off screen there)."""
+    return [(float(a["out0"]), float(a["out1"])) for a in (doc or {}).get("appearances") or []]
+
+
+def beat_faces(analysis: dict | None, pieces: list, doc: dict | None) -> list[dict]:
+    """The camera's face samples inside the face beats, as the full-frame face shows them (through the layout crop)."""
+    beats = face_beats(doc)
+    crop, size = (doc or {}).get("crop"), (doc or {}).get("cam_size")
+    if not beats or not crop or not size:
+        return []
+    cx, cy, cw, ch = (float(v) for v in crop)
+    sw, sh = (float(v) for v in size)
+    out = []
+    for s in faces_in_output(analysis, pieces, role="cam")["samples"]:
+        if not any(a <= s["t"] < b for a, b in beats):
+            continue
+        x, y, w, h = s["box"][:4]
+        x0, y0 = (x * sw - cx) / cw, (y * sh - cy) / ch
+        x1, y1 = ((x + w) * sw - cx) / cw, ((y + h) * sh - cy) / ch
+        x0, y0, x1, y1 = (min(1.0, max(0.0, v)) for v in (x0, y0, x1, y1))
+        if x1 > x0 and y1 > y0:
+            out.append({"t": s["t"], "box": [x0, y0, x1 - x0, y1 - y0]})
     return out
 
 
@@ -1137,7 +1277,7 @@ def _empty_captions(ctx: Ctx, C: dict) -> None:
 
 
 def _salience_reasons(ctx: Ctx) -> list[dict | str]:
-    """Optional work/salience.json reasons, deliberately loose because the future salience stage owns its schema."""
+    """Terms and cues from the plan stage's salience artifact, with legacy loose-list shapes accepted."""
     p = ctx.w("salience.json")
     if not p.exists():
         return []
@@ -1147,7 +1287,7 @@ def _salience_reasons(ctx: Ctx) -> list[dict | str]:
         return []
     if isinstance(doc, list):
         return doc
-    for key in ("reasons", "terms", "items", "salience"):
+    for key in ("sentences", "reasons", "terms", "items", "salience"):
         if isinstance(doc.get(key), list):
             return doc[key]
     return []
@@ -1302,9 +1442,16 @@ def _emphasis_captions(
 
 @stage(
     "captions",
-    reads=["captions", "brand_values", "render.width", "render.height", "platforms"],
+    reads=["captions", "transcribe.language", "brand_values", "render.width", "render.height", "platforms"],
     inputs=_inputs,
     outputs=["work/words_out.json", "work/captions.ass"],
+    needs=[
+        *("work/edl.json", "work/words.json", "work/transcribe.json", "work/ingest.json", "work/analysis.json"),
+        *("work/plan.json", "work/salience.json", "work/moves.json", "work/broll.json"),
+        *("work/layout.json", "work/overlays/*.json"),
+    ],
+    writes=["work/captions.json", "work/edits_captions.json", "out/captions.srt", "out/captions.vtt"],
+    mem_gb=0.5,
 )
 def captions(ctx: Ctx) -> None:
     """Output-time words, readable chunks, styled ASS for burn-in (placed clear of faces and overlays), SRT/VTT tracks and a lint report."""
@@ -1312,7 +1459,6 @@ def captions(ctx: Ctx) -> None:
     words = read_artifact(ctx.w("words.json"), "words") if ctx.w("words.json").exists() else []
     trimmed = set(edl.get("trimmed_words") or [])  # one word source for the text and its source indices
     ow = output_words(words, edl["pieces"], trimmed)
-    write_artifact(ctx.w("words_out.json"), "words_out", ow)
     W, H = int(ctx.p("render.width")), int(ctx.p("render.height"))
     cfg = caption_cfg(ctx, W, H)
     C = cfg["captions"]
@@ -1323,6 +1469,8 @@ def captions(ctx: Ctx) -> None:
     pieces = from_dicts(edl["pieces"], fps)
     runtime = float(edl.get("runtime") or (pieces[-1].out1 if pieces else 0.0)) or None
     mode = str(C.get("mode", "running"))
+    if mode != "running":
+        write_artifact(ctx.w("words_out.json"), "words_out", ow)
     if mode == "off":
         _empty_captions(ctx, C)
         return
@@ -1342,13 +1490,30 @@ def captions(ctx: Ctx) -> None:
         )
         return
     chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]), rules, [p.out1 for p in pieces[:-1]], runtime)
+    src_idx = source_indices(words, edl["pieces"], trimmed)
+    legacy_src_idx = source_indices(words, edl["pieces"])
     ov = ctx.edits().get("captions") or []  # edits.json caption overrides (rushes feedback apply writes them)
+    spans = chunk_spans(chunks, src_idx)
+    legacy_spans = chunk_spans(chunks, legacy_src_idx)
+    if C.get("clean_repeats", True):
+        transcribe_record = read_artifact(ctx.w("transcribe.json"), "transcribe") if ctx.w("transcribe.json").exists() else {}
+        chunks, spans = clean_caption_chunks(
+            chunks,
+            src_idx,
+            words,
+            lang=resolved_transcript_language(str(ctx.p("transcribe.language", "en")), transcribe_record),
+            overrides=ov,
+            cuts=[p.out1 for p in pieces[:-1]],
+        )
+    write_artifact(ctx.w("words_out.json"), "words_out", [word for chunk in chunks for word in chunk])
     chunks, spans = apply_overrides(
         chunks,
-        source_indices(words, edl["pieces"], trimmed),
+        src_idx,
         words,
         ov,
-        legacy_src_idx=source_indices(words, edl["pieces"]),
+        legacy_src_idx=legacy_src_idx,
+        spans=spans,
+        legacy_spans=legacy_spans,
     )
     frs = cue_frames(chunks, rules, runtime)
     times = cue_times(chunks, rules, runtime)
@@ -1364,13 +1529,16 @@ def captions(ctx: Ctx) -> None:
     ovs = overlays_mod.floating(overlays_mod.load(ctx))  # a B-roll (base layer) is picture, not a box to avoid
     auto = C.get("place", "auto") == "auto"
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
-    hidden = broll_hidden(load_spans(ctx))
+    lay = load_layout(ctx)
+    bspans = load_spans(ctx)
+    hidden = broll_hidden(bspans, fps) + face_beats(lay)
+    pinned = [(float(b["out0"]), float(b["out1"])) for b in bspans]  # the B-roll is the content: captions stay low
     segs = load_segments(ctx)  # the base picture's camera moves: faces sit where the moved frame shows them
-    placed = (
-        place_cues(cue_list, faces_in_output(analysis, pieces, segs=segs, hidden=hidden), ovs, activity, C, W, H)
-        if auto
-        else None
-    )
+    rewrap = lambda ci, m: [" ".join(x[2] for x in ln) for ln in split_lines(chunks[ci], m, C["lines"])]  # noqa: E731
+    faces = faces_in_output(analysis, pieces, segs=segs, hidden=hidden)
+    if lay and lay.get("appearances"):  # inside a face beat: the camera face, full frame
+        faces = {"samples": sorted(faces["samples"] + beat_faces(analysis, pieces, lay), key=lambda x: x["t"])}
+    placed = place_cues(cue_list, faces, ovs, activity, C, W, H, pinned=pinned, rewrap=rewrap) if auto else None
     subs = build_subs(chunks, cfg, W, H, placed, rules, runtime)
     subs.save(str(ctx.w("captions.ass")))
     plain = pysubs2.SSAFile()
@@ -1382,6 +1550,9 @@ def captions(ctx: Ctx) -> None:
                 text="\\N".join(" ".join(x[2] for x in ln) for ln in split_lines(c, C["max_chars"], C["lines"])),
             )
         )
+    off_ms = round(master_offset_s(edl) * 1000)
+    if off_ms:  # the master starts with a held lead-in picture: external cue files are in master time
+        plain.shift(ms=off_ms)
     if C["srt"]:
         plain.save(str(ctx.o("captions.srt")))
     if C["vtt"]:
@@ -1426,6 +1597,9 @@ def captions(ctx: Ctx) -> None:
                 "warnings": [p["warning"] for p in placed or [] if p.get("warning")],
                 "cues": [
                     {"t0": p["t0"], "t1": p["t1"], "baseline": p["baseline"], "style": p["style"], "box": list(p["box"])}
+                    | ({"cx": p["cx"]} if p.get("cx", 0.5) != 0.5 else {})
+                    | ({"wrap": p["wrap"]} if p.get("wrap") else {})
+                    | ({"over_broll": True} if p.get("pinned") else {})
                     for p in placed or []
                 ],
             },

@@ -55,6 +55,84 @@ def _floor_db(x: np.ndarray) -> float:
     return float(20 * np.log10(np.sqrt((x[: int(0.15 * SR)].astype(np.float64) ** 2).mean())))
 
 
+def test_after_hook_sting_audio_replaces_the_timeline_gap(tmp_path):
+    from rushes.stages.audio import _insert_intro_audio
+
+    t = np.arange(round(4.5 * SR)) / SR
+    edit = (0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    edit[SR : round(2.5 * SR)] = 0
+    mix = tmp_path / "edit.wav"
+    sf.write(mix, edit, SR, subtype="FLOAT")
+    sting_t = np.arange(round(1.5 * SR)) / SR
+    sting = tmp_path / "sting.wav"
+    sf.write(sting, (0.1 * np.sin(2 * np.pi * 880 * sting_t)).astype(np.float32), SR, subtype="FLOAT")
+    edl = {
+        "intro": {"place": "after_hook", "at_frame": 30, "frames": 45},
+        "runtime": 4.5,
+    }
+
+    _insert_intro_audio(mix, sting, edl, 30.0)
+
+    got, sr = sf.read(mix, dtype="float32")
+    assert sr == SR and len(got) == len(edit)
+    mid = got[round(1.1 * SR) : round(2.4 * SR)]
+    peak = np.fft.rfftfreq(len(mid), 1 / SR)[np.argmax(np.abs(np.fft.rfft(mid)))]
+    assert peak == pytest.approx(880, abs=2)
+    np.testing.assert_allclose(got[: round(0.9 * SR)], edit[: round(0.9 * SR)], atol=1e-6)
+
+
+def test_audio_stage_sends_a_sting_bearing_timeline_to_the_finish_chain(tmp_path, ctx_factory, monkeypatch):
+    import shutil
+
+    from rushes.artifacts import write_artifact
+    from rushes.stages import audio as audio_stage
+
+    sting_t = np.arange(round(1.5 * SR)) / SR
+    sting = tmp_path / "sting.wav"
+    sf.write(sting, (0.1 * np.sin(2 * np.pi * 880 * sting_t)).astype(np.float32), SR, subtype="FLOAT")
+    ctx = ctx_factory(**{"intro.place": "after_hook", "render.intro": str(sting), "audio.chain": "voice"})
+    voice_t = np.arange(3 * SR) / SR
+    sf.write(ctx.w("voice.wav"), (0.05 * np.sin(2 * np.pi * 220 * voice_t)).astype(np.float32), SR, subtype="FLOAT")
+    edl = {
+        "engine": "none",
+        "fps": 30.0,
+        "out_fps": 30.0,
+        "source": "take.mp4",
+        "runtime": 4.5,
+        "source_duration": 3.0,
+        "cut_sentences": [],
+        "kept_sentences": [],
+        "chapters": [],
+        "reject": [],
+        "warnings": [],
+        "pieces": [
+            {"rush": "main", "src0": 0.0, "src1": 1.0, "out0": 0.0, "out1": 1.0, "f0": 0, "f1": 30},
+            {"rush": "main", "src0": 1.0, "src1": 3.0, "out0": 2.5, "out1": 4.5, "f0": 75, "f1": 135},
+        ],
+        "intro": {
+            "place": "after_hook",
+            "requested": "after_hook",
+            "fallback": False,
+            "at_frame": 30,
+            "frames": 45,
+            "duration": 1.5,
+            "reason": "test sting",
+        },
+    }
+    write_artifact(ctx.w("edl.json"), "edl", edl)
+    write_artifact(ctx.w("words.json"), "words", [])
+
+    def finish(stage_ctx, _cfg, edit, _words, _edl):
+        shutil.copyfile(edit, stage_ctx.w("mix.wav"))
+
+    monkeypatch.setattr(audio_stage, "_voice", finish)
+    audio_stage.audio(ctx)
+    got, sr = sf.read(ctx.w("mix.wav"), dtype="float32")
+    mid = got[round(1.1 * sr) : round(2.4 * sr)]
+    peak = np.fft.rfftfreq(len(mid), 1 / sr)[np.argmax(np.abs(np.fft.rfft(mid)))]
+    assert peak == pytest.approx(880, abs=2)
+
+
 # ---- PF2: joins -------------------------------------------------------------------------------------------------------
 
 

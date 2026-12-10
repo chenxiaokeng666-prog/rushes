@@ -4,17 +4,20 @@
   rushes draft <take-dir> --profile talking-head    fast 480p/720p review proxy in work/draft/ (never out/)
   rushes status <take-dir> --profile talking-head   stage table
   rushes stages                                     the stages, their layer and the profile keys each reads
-  rushes profile list|show|explain|diff|validate|new|schema
+  rushes profile list|show|explain|diff|validate|new|suggest|schema
   rushes doctor                                     hardware, accelerators and installed tools
   rushes deps check|bump|docs                       component registry and update tracker
   rushes models list|fetch|path [id] [--core]       hash-verified model weights (fetch is the only download)
+  rushes examples list|fetch <slug>                 list offline; fetch public media by size and sha256
   rushes review <take-dir> --profile ...            review pack for agents: strips at each cut, gate table
   rushes signoff cut|look|package|status <take-dir>  staged sign-off before the final render (review.signoff)
   rushes review-pack <take-dir> --profile ...       every decision of the edit with a stable id (work/draft/review.json)
   rushes feedback apply <take-dir> --profile ...    map <take>/feedback.json (decisions by id) onto edits.json
+  rushes feedback save <take-dir> --file F          check a feedback file against the pack and write it (show reads it)
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
   rushes tools install|status hyperframes           pinned Node tools (install is a network use; run never is)
+  rushes showcase <run>                             deterministic layer-by-layer reel from a passed run
 
   rushes bench matte --clip PATH [--engines ...]    speed, memory, stability and halo per engine and backend
 
@@ -32,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 import traceback
 from pathlib import Path
@@ -89,7 +93,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     for s in (args.from_, args.to, *(args.only or [])):
         if s and s not in STAGE_NAMES:
             raise RushesError("usage", f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", fix="use one of `rushes stages`")
-    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof, no_signoff=args.no_signoff)
+    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof, no_signoff=args.no_signoff, serial=args.serial)
     from .profiles import warnings as profile_warnings  # noqa: PLC0415
     from .util import log  # noqa: PLC0415
 
@@ -172,13 +176,28 @@ def cmd_draft(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    from .pipeline import STAGE_NAMES, Ctx, load_state  # noqa: PLC0415
+    from .pipeline import STAGE_NAMES, Ctx, load_schedule, load_state  # noqa: PLC0415
 
     take = Path(args.take).resolve()
     prof = _load(args)
-    st = load_state(Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof))
+    outdir = _outdir(take, prof.name, args.out)
+    st = load_state(Ctx(take=take, outdir=outdir, profile=prof))
+    # the lanes of the last (or the running) run, for the GUI (ADR 0020): lane, what it waits on, its schedule state
+    sched = load_schedule(outdir)
+    for k, rec in (sched.get("stages") or {}).items():
+        row = st["stages"].setdefault(k, {})
+        row.update(lane=rec.get("lane"), waits_on=rec.get("waits_on") or [], schedule=rec.get("state"))
+    if sched:
+        st["schedule"] = {"mode": sched.get("mode"), "deps": sched.get("deps") or {}}
     rows = [(k, st["stages"].get(k, {})) for k in STAGE_NAMES]
-    _out(args, st, "\n".join(f"{k:<11} {s.get('status', '-'):<8} {s.get('at', ''):<21} {s.get('secs', '')}" for k, s in rows))
+    _out(
+        args,
+        st,
+        "\n".join(
+            f"{k:<11} {s.get('status', '-'):<8} {s.get('at', ''):<21} {s.get('secs', ''):<7} {s.get('lane') or ''}"
+            for k, s in rows
+        ),
+    )
     return 0
 
 
@@ -212,7 +231,25 @@ def cmd_profile(args: argparse.Namespace) -> int:
 
         sys.stdout.write(reference_markdown() if args.markdown else json.dumps(json_schema(), indent=1) + "\n")
         return 0
+    if a == "suggest":
+        from .profile_builder import ProfileBuilderError, suggest_from_reference  # noqa: PLC0415
+
+        if not args.name:
+            raise ProfileBuilderError("Reference video is required: rushes profile suggest <video>")
+        proposals = suggest_from_reference(args.name)
+        _out(args, proposals, json.dumps(proposals, indent=2))
+        return 0
     if a == "new":
+        if args.ask or args.answers:
+            from .profile_builder import save_profile, user_profiles_dir  # noqa: PLC0415
+
+            answers = _profile_builder_answers(args)
+            dest = Path(args.dir).expanduser() if args.dir else user_profiles_dir()
+            p = save_profile(answers, directory=dest)
+            _out(args, {"path": str(p)}, str(p))
+            return 0
+        if not args.name:
+            raise RushesError("usage", "profile name required", fix="rushes profile new <name>, or rushes profile new --ask")
         dest = Path(args.dir or "profiles")
         p = P.new(args.name, args.extends or "talking-head", dest, args.description or "")
         _out(args, {"path": str(p)}, str(p))
@@ -260,6 +297,58 @@ def cmd_profile(args: argparse.Namespace) -> int:
     raise RushesError("usage", f"unknown profile action {a}")
 
 
+def _profile_builder_answers(args: argparse.Namespace) -> dict:
+    from .profile_builder import ProfileBuilderError, defaults, questions  # noqa: PLC0415
+
+    initial: dict = {}
+    if args.answers:
+        try:
+            initial = json.loads(Path(args.answers).read_text())
+        except OSError as e:
+            raise ProfileBuilderError(f"Could not read answers file: {e}") from e
+        except json.JSONDecodeError as e:
+            raise ProfileBuilderError(f"Answers file is not valid JSON: line {e.lineno}, column {e.colno}: {e.msg}") from e
+        if not isinstance(initial, dict):
+            raise ProfileBuilderError("Answers file must contain one JSON object")
+    if args.name:
+        initial.setdefault("name", args.name)
+    if args.extends:
+        initial.setdefault("base_profile", args.extends)
+    if args.description:
+        initial.setdefault("description", args.description)
+    if args.answers:
+        return initial
+
+    answer = defaults() | initial
+    for q in questions():
+        default = answer[q["id"]]
+        choices = "/".join(str(x).lower() for x in q["choices"])
+        shown = "" if default is None else ("yes" if default is True else "no" if default is False else str(default))
+        prompt = q["label"] + (f" ({choices})" if choices else "") + f" [{shown}]: "
+        raw = input(prompt).strip()
+        if not raw:
+            continue
+        if q["kind"] == "boolean":
+            if raw.lower() not in ("y", "yes", "on", "true", "n", "no", "off", "false"):
+                raise ProfileBuilderError(f"{q['label']} must be yes or no")
+            answer[q["id"]] = raw.lower() in ("y", "yes", "on", "true")
+        elif q["kind"] == "integer":
+            try:
+                answer[q["id"]] = int(raw)
+            except ValueError:
+                raise ProfileBuilderError(f"{q['label']} must be an integer") from None
+        elif q["kind"] == "number":
+            try:
+                answer[q["id"]] = float(raw)
+            except ValueError:
+                raise ProfileBuilderError(f"{q['label']} must be a number") from None
+        elif q["id"] == "audio_track" and raw.isdigit():
+            answer[q["id"]] = int(raw)
+        else:
+            answer[q["id"]] = raw
+    return answer
+
+
 def _missing_core_models() -> list[str]:
     """Core-set model ids not downloaded yet (offline); [] when the registry cannot be read."""
     from . import models  # noqa: PLC0415
@@ -270,15 +359,35 @@ def _missing_core_models() -> list[str]:
         return []
 
 
+def _filler_alignment(prof) -> tuple[dict, list[str]]:  # noqa: ANN001 - rushes.profiles.Profile or None
+    """Whether word-level trims (cut.fillers, cut.repeats, cut.false_starts) can be cut here: the CTC aligner needs
+    onnxruntime and its core model (`align.readiness`), and a language it has a model for (`align.language_note`). A
+    warning only when the profile removes any of them and the install is what blocks it."""
+    from . import align  # noqa: PLC0415
+    from .stages.transcribe import TRIM_KEYS  # noqa: PLC0415
+
+    lang = str(prof.get("transcribe.language", "en") if prof else "en").split("-")[0].lower()
+    note = align.language_note(lang)
+    blocked = note or align.readiness()
+    data = {"ready": blocked is None, "model": align.MODEL_ID, "problem": None, "fix": None}
+    if blocked is None:
+        return data, []
+    data["problem"], data["fix"] = blocked
+    wanted = prof is not None and any(prof.get(k, "keep") == "remove" for k in TRIM_KEYS)
+    if note or not wanted:
+        return data, []
+    return data, [f"filler cuts stay in: word alignment not ready ({blocked[0]}): {blocked[1]}"]
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     from .hardware import (  # noqa: PLC0415
         STAGE_BACKENDS,
         asr_device,
+        delivery_encoder,
         detect,
         max_memory_gb,
         memory_source,
         ort_providers,
-        pick_encoder,
         stage_plan,
         suggest_profile,
     )
@@ -287,7 +396,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     caps = detect(probe_encoders=True)
     accel = args.accel or "auto"
-    enc = pick_encoder(accel, "h264", caps)
+    try:  # the encoder the render will use: hardware.encode apart from accel (ADR 0020, finding 23)
+        encode = str(load(args.profile or "talking-head").get("hardware.encode", "auto") or "auto")
+    except ProfileError:
+        encode = "auto"
+    enc = delivery_encoder(encode, accel, "h264", caps)
     plan = {
         "render/shorts encode": f"{enc[1]} ({enc[0]})",
         "transcribe (faster-whisper)": "/".join(asr_device(accel, caps)),
@@ -313,6 +426,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             plan_warnings += [f"per-stage plan unavailable: profile {args.profile or 'talking-head'} is invalid: {e}"]
     core_missing = _missing_core_models()
     core_warn = [f"core models missing ({', '.join(core_missing)}): {CORE_CMD}"] if core_missing else []
+    fillers, fill_warn = _filler_alignment(prof)
     mem_gb, mem_from = memory_source()
     budget = max_memory_gb(prof.get("hardware.max_memory_gb", 0) if prof else 0, total_gb=mem_gb)
     data = {
@@ -324,15 +438,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "max_memory_gb": round(budget, 1),
         "memory_limit": {"gb": round(mem_gb, 1), "source": mem_from},
         "core_models": {"missing": core_missing, "fix": CORE_CMD},
+        "filler_alignment": fillers,
         "hyperframes": _hyperframes_status(),
         "remote": remote.as_dict(),
     }
+    if getattr(args, "run", None):
+        from .examples_check import example_hint  # noqa: PLC0415
+
+        data["example_check"] = example_hint(Path(args.run))
     data["graphics"] = _graphics_status(data["hyperframes"])
     if args.json:
         if not caps["tools"]["ffmpeg"]:
             err = RushesError("missing_tool", "ffmpeg not found", fix="install ffmpeg 6+ and put it on PATH")
             return emit(envelope("doctor", False, data, err))
-        _out(args, data, "", warnings=list(caps.get("device_hints") or []) + core_warn + plan_warnings)
+        _out(args, data, "", warnings=list(caps.get("device_hints") or []) + core_warn + fill_warn + plan_warnings)
         return 0
     L = [f"rushes {__version__} on {caps['os']} {caps['machine']}, {caps['cpu_count']} CPUs"]
     L.append("GPUs: " + (", ".join(f"{k}: {'; '.join(v['devices'])}" for k, v in caps["gpus"].items()) or "none (CPU baseline)"))
@@ -363,6 +482,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     g = data["graphics"]
     L.append("graphics: on" if g["on"] else f"graphics: off, {g['reason']}; run `{g['fix']}`")
     L.extend(core_warn or ["core models: all fetched"])
+    L.append(
+        "filler cuts (word alignment): "
+        + (
+            "ready"
+            if fillers["ready"]
+            else f"not ready ({fillers['problem']}); run: {fillers['fix']}"
+            if fill_warn or "language" not in fillers["problem"]
+            else f"{fillers['problem']}; fillers stay in ({fillers['fix']})"
+        )
+    )
     L.append("python extras: " + ", ".join(f"{k}{'' if v else ' (-)'}" for k, v in caps["python"].items()))
     if caps["onnxruntime_providers"]:
         L.append(f"onnxruntime providers: {', '.join(caps['onnxruntime_providers'])}")
@@ -375,6 +504,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"{mem_gb:.1f} GB from {mem_from})"
     )
     L.append(_remote_line(remote))
+    if data.get("example_check"):
+        L.append(f"example check: {data['example_check']['command']}")
     L.append("per-stage plan:")
     L.extend(f"  warning: {w}" for w in plan_warnings if not stages)
     for fam, e in stages.items():
@@ -537,6 +668,66 @@ def cmd_models(args: argparse.Namespace) -> int:
     p = models.fetch(args.id, accept_licence=args.accept_licence)
     _out(args, {"id": args.id, "path": str(p)}, str(p))
     return 0
+
+
+def cmd_showcase(args: argparse.Namespace) -> int:
+    from .showcase import build_showcase  # noqa: PLC0415
+
+    requested = [part.strip() for part in (args.layers or "").split(",") if part.strip()] or None
+    data = build_showcase(Path(args.run), length=args.length, requested=requested, out=Path(args.out) if args.out else None)
+    _out(args, data, f"showcase: {data['file']} ({len(data['layers'])} layers)")
+    return 0
+
+
+def cmd_examples(args: argparse.Namespace) -> int:
+    from . import examples  # noqa: PLC0415
+
+    if args.action == "list":
+        rows = examples.listing()
+        _out(
+            args,
+            rows,
+            "\n".join(f"{row['slug']:<24} {row['licence']:<16} {'fetched' if row['fetched'] else 'not fetched'}" for row in rows)
+            or "No downloadable examples are registered yet.",
+        )
+        return 0
+    if args.action == "check":
+        from .examples_check import compare, overall  # noqa: PLC0415
+
+        manifest = examples.load_manifest(args.slug)
+        expected = examples.EXAMPLES_DIR / manifest.slug / "expected"
+        results = compare(expected, Path(args.run))
+        data = {
+            "schema": "rushes.examples_check/1",
+            "slug": args.slug,
+            "run": str(Path(args.run).resolve()),
+            "overall": overall(results),
+            "results": [result.as_dict() for result in results],
+        }
+        text = "\n".join(f"{result.stage:<14} {result.status:<8} {result.cause}" for result in results)
+        _out(args, data, text)
+        return 0
+    shown: dict[str, int] = {}
+
+    def progress(name: str, done: int, total: int) -> None:
+        pct = int(100 * done / total) if total else 100
+        if pct >= shown.get(name, -10) + 10 or done >= total:
+            shown[name] = pct
+            print(f"{name}: {done / 1e6:.1f}/{total / 1e6:.1f} MB ({pct}%)", file=sys.stderr, flush=True)
+
+    path = examples.fetch(args.slug, progress=progress)
+    _out(args, {"slug": args.slug, "path": str(path)}, str(path))
+    return 0
+
+
+def _showcase_length(value: str) -> int:
+    try:
+        length = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number from 60 to 90") from None
+    if not 60 <= length <= 90:
+        raise argparse.ArgumentTypeError("must be from 60 to 90 seconds")
+    return length
 
 
 def _models_fetch_core(args: argparse.Namespace) -> int:
@@ -870,6 +1061,23 @@ def cmd_feedback(args: argparse.Namespace) -> int:
     if not take.is_dir():
         raise RushesError("usage", f"take folder not found: {take}", fix="pass the folder that holds the take's video file")
     prof = _load(args)
+    if args.action == "show":
+        d = feedback.read_doc(take)
+        _out(args, d, json.dumps(d, indent=2))
+        return 0
+    if args.action == "save":
+        if not args.file:
+            raise RushesError(
+                "usage", "feedback save needs --file", fix="rushes feedback save <take> --file feedback.json (- reads stdin)"
+            )
+        raw = _read_bounded(args.file, feedback.MAX_BYTES)
+        try:
+            doc = json.loads(raw)
+        except ValueError as e:
+            raise RushesError("usage", f"{args.file}: not valid JSON ({e})", fix="fix the JSON") from None
+        d = feedback.save(take, _outdir(take, prof.name, args.out), doc, prof)
+        _out(args, d, f"feedback saved: {d['path']} ({len(d.get('decisions') or [])} decision(s))")
+        return 0
     ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
     d = feedback.apply_to_run(ctx, prof, force=args.force, dry_run=args.dry_run, llm=args.propose)
     lines = [f"{'would apply' if d['dry_run'] else 'applied'} {len(d['applied'])}, approved {len(d['approved'])}, "]
@@ -951,6 +1159,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--no-signoff", action="store_true", help="render without the sign-offs review.signoff asks for")
     p.add_argument(
+        "--serial", action="store_true", help="one stage at a time in the layer order (default: stages run as a graph)"
+    )
+    p.add_argument(
         "--tier", choices=["full", "draft"], default="full", help="full (default) or draft: the same as `rushes draft`"
     )
     p.add_argument("--height", type=int, choices=[480, 720], help="--tier draft: proxy height (default 480)")
@@ -976,8 +1187,8 @@ def build_parser() -> argparse.ArgumentParser:
     common(p, profile=False)
     p.set_defaults(fn=cmd_stages)
 
-    p = sub.add_parser("profile", help="list, show, explain, diff, validate or create profiles")
-    p.add_argument("action", choices=["list", "show", "explain", "diff", "validate", "new", "schema"])
+    p = sub.add_parser("profile", help="list, show, explain, diff, validate, create or suggest profiles")
+    p.add_argument("action", choices=["list", "show", "explain", "diff", "validate", "new", "suggest", "schema"])
     p.add_argument("name", nargs="?")
     p.add_argument("other", nargs="?", help="second profile for diff")
     p.add_argument("--profile-path", action="append", default=[])
@@ -985,13 +1196,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--set", action="append", default=[])
     p.add_argument("--keys", nargs="+", help="explain: only these keys/sections")
     p.add_argument("--extends", help="new: base profile (default talking-head)")
-    p.add_argument("--dir", help="new: destination folder (default ./profiles)")
+    p.add_argument("--dir", help="new: destination folder (hand-written default: ./profiles; --ask default: user profiles)")
     p.add_argument("--description")
+    p.add_argument("--ask", action="store_true", help="new: ask first-run questions (default destination: user profiles folder)")
+    p.add_argument("--answers", help="new: read the first-run answers from a JSON object instead of prompting")
     p.add_argument("--markdown", action="store_true", help="schema: print the reference as markdown")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_profile)
 
     p = sub.add_parser("doctor", help="detect hardware, accelerators and tools")
+    p.add_argument("run", nargs="?", help="run folder: show an examples check hint when it belongs to a known example")
     p.add_argument(
         "--accel",
         choices=["auto", "cpu", "cuda", "rocm", "vulkan", "vaapi", "qsv", "amf", "metal", "videotoolbox", "directml", "openvino"],
@@ -1024,6 +1238,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--core", action="store_true", help="fetch: every missing model of the core set (small, permissive)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_models)
+
+    p = sub.add_parser("showcase", help="build a deterministic layer-by-layer reel from a passed run")
+    p.add_argument("run", help="finished run folder (contains state.json, work/ and a passing out/qa.json)")
+    p.add_argument("--length", type=_showcase_length, default=75, metavar="SECONDS", help="target length, 60-90 (default 75)")
+    p.add_argument("--layers", help="comma-separated layer ids (default: every enabled layer)")
+    p.add_argument("--out", help="output video (default <run>/out/showcase.mp4)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_showcase)
+
+    p = sub.add_parser("examples", help="reproducible examples: list, fetch public media by hash, or check a run")
+    example_commands = p.add_subparsers(dest="action", required=True)
+    q = example_commands.add_parser("list", help="list registered examples and licences without network access")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(fn=cmd_examples)
+    q = example_commands.add_parser("fetch", help="fetch one example into the user cache by size and sha256")
+    q.add_argument("slug")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(fn=cmd_examples)
+    q = example_commands.add_parser("check", help="compare one run with an example's recorded decisions and QA")
+    q.add_argument("slug")
+    q.add_argument("run", help="run folder to compare")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(fn=cmd_examples)
 
     p = sub.add_parser("tools", help="pinned Node tools: install (the only network use besides models fetch) or status")
     p.add_argument("action", choices=["install", "status"])
@@ -1080,12 +1317,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "feedback",
         help="apply <take>/feedback.json (approve / reject / change by decision id) to edits.json, each change with its "
-        "id; a decision changed since review is a conflict: exit 0, listed in data.conflicts (check it)",
+        "id; a decision changed since review is a conflict: exit 0, listed in data.conflicts (check it). save --file "
+        "checks a feedback document and writes it; show prints the current one",
     )
-    p.add_argument("action", choices=["apply"])
+    p.add_argument("action", choices=["apply", "save", "show"])
     p.add_argument("take")
     common(p)
     p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.add_argument("--file", help="save: the feedback JSON to check and write as <take>/feedback.json (- reads stdin)")
     p.add_argument("--force", action="store_true", help="apply decisions whose rev changed since they were reviewed")
     p.add_argument("--dry-run", action="store_true", help="report what would change, write nothing")
     p.add_argument("--propose", action="store_true", help="ask the LLM port for proposals from notes and text (never applied)")
@@ -1144,6 +1383,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--root", default=".", help="folder whose subfolders are takes (default: the current folder)")
     p.add_argument("--host", default="127.0.0.1", help="bind address: loopback (default) or a private LAN address")
     p.add_argument("--port", type=int, default=0, help="port (default 0: a free one)")
+    p.add_argument("--new-token", action="store_true", help="replace this root's saved server token")
     p.add_argument("--open", action="store_true", help="open the default browser on the tokenised URL")
     p.add_argument("--ui", help="folder of the built web UI (default: the packaged one, else a placeholder page)")
     p.add_argument("--profile-path", action="append", default=[], help="extra profile directory (repeatable)")
@@ -1171,6 +1411,26 @@ def main(argv: list[str] | None = None) -> int:
     prefix = {"profile_invalid": "profile error: ", "publish_refused": "publish refused: "}.get(err.kind, "")
     print(prefix + err.message, file=sys.stderr)
     return EXIT[err.envelope_kind]
+
+
+def _read_bounded(name: str, limit: int) -> bytes:
+    """``name`` (``-``: stdin) read whole, refused once it is known to pass ``limit`` bytes: a regular file by its
+    size before reading, any stream by reading at most ``limit + 1`` bytes."""
+    too_big = RushesError("usage", f"{name} is too large (over {limit} bytes)", fix="keep feedback to ids, votes and short notes")
+    try:
+        if name == "-":
+            raw = sys.stdin.buffer.read(limit + 1)
+        else:
+            with open(name, "rb") as f:
+                st = os.fstat(f.fileno())
+                if stat.S_ISREG(st.st_mode) and st.st_size > limit:
+                    raise too_big
+                raw = f.read(limit + 1)
+    except OSError as e:
+        raise RushesError("usage", f"cannot read {name} ({e.strerror})", fix="pass a readable JSON file") from None
+    if len(raw) > limit:
+        raise too_big
+    return raw
 
 
 def _as_error(e: BaseException) -> RushesError:
