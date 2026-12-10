@@ -594,8 +594,6 @@ def analyze_rush(
         "plugins.allow",
         "hardware.accel",
         "hardware.max_memory_gb",
-        "hardware.threads",
-        "hardware.reserve_cores",
         "hardware.remote",
         "hardware.remote_families",
         "models.auto_fetch_core",

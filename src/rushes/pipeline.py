@@ -366,8 +366,8 @@ class Ctx:
 
     def compute_threads(self) -> int:
         """This run's affinity/cgroup-capped CPU budget, with its configured host reserve."""
-        from .compute import thread_count  # noqa: PLC0415
-
+        # Pool sizing changes throughput, not results, so keep its implementation outside stage code fingerprints.
+        thread_count = importlib.import_module(".compute", __package__).thread_count
         return thread_count(self.p("hardware.threads", 0), reserve=self.p("hardware.reserve_cores", 1))
 
     def remote_utilization(self, worker: str, sample: dict) -> None:
@@ -1046,8 +1046,8 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
     )
     recorder = None
     if bool(ctx.p("hardware.utilization", True)):
-        from .utilization import Recorder  # noqa: PLC0415
-
+        # Sampling is run diagnostics, not stage output or stage-key material.
+        Recorder = importlib.import_module(".utilization", __package__).Recorder
         recorder = Recorder(allotted=ctx.compute_threads())
         ctx._shared["utilization_recorder"] = recorder
         recorder.start()

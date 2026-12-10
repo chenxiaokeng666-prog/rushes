@@ -297,8 +297,6 @@ def _refine_piece(
         "hardware.accel",
         "hardware.remote",
         "hardware.remote_families",
-        "hardware.threads",
-        "hardware.reserve_cores",
         "cache.range_max_gb",
     ],
     inputs=_inputs,

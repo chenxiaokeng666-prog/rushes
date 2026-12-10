@@ -1,3 +1,5 @@
+import numpy as np
+
 from rushes import compute
 
 
@@ -24,3 +26,18 @@ def test_thread_count_reserves_and_caps(monkeypatch):
     assert compute.thread_count(reserve=2) == 22
     assert compute.thread_count(40) == 24
     assert compute.thread_count(6) == 6
+
+
+def test_bokeh_pixels_are_identical_across_thread_counts(monkeypatch):
+    from rushes.picture import bokeh
+
+    rng = np.random.default_rng(4)
+    frame = rng.random((40, 40, 3), dtype=np.float32)
+    alpha = np.zeros((40, 40), np.float32)
+    alpha[3:37, 3:37] = rng.uniform(0.1, 0.9, (34, 34))
+    blurred = rng.random((40, 40, 3), dtype=np.float32)
+    plate = rng.random((40, 40, 3), dtype=np.float32)
+    monkeypatch.setattr(bokeh, "EDGE_TILE", 8)  # several independent tiles even in a small unit-test image
+    one = bokeh.edge_composite(frame, alpha, blurred, plate, workers=1)
+    four = bokeh.edge_composite(frame, alpha, blurred, plate, workers=4)
+    assert all(np.array_equal(a, b) for a, b in zip(one, four))

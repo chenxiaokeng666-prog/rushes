@@ -688,8 +688,6 @@ def _link(src: Path, dst: Path) -> None:
         *MEZZANINE_KEYS,
         "render.mezzanine",
         "cache.range_max_gb",
-        "hardware.threads",
-        "hardware.reserve_cores",
     ],
     inputs=_inputs,
     outputs=["work/skin.json"],

@@ -679,8 +679,6 @@ def _matte_reason(matte_doc: dict | None) -> str | None:
     reads=[
         *("bokeh", "depth", *MEZZANINE_KEYS, "render.mezzanine", "cache.range_max_gb"),
         *("plugins.allow", "hardware.accel", "hardware.remote", "hardware.remote_families"),
-        "hardware.threads",
-        "hardware.reserve_cores",
     ],
     inputs=_inputs,
     outputs=["work/bokeh.json"],

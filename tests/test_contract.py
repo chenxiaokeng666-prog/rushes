@@ -257,11 +257,16 @@ def test_contract_lists_draft():
 
 def test_stage_fingerprints_leave_out_the_cli():
     """A stage key holds the code of its module and what it imports: never the CLI (and through it the draft tier), so
-    editing a command's flags or the draft renderer re-keys no stage."""
+    editing a command's flags, diagnostics or compute sizing re-keys no stage."""
     from rushes.cache import fingerprint_modules
+    from rushes.pipeline import load_stages
 
-    for stage in ("ingest", "cut", "render", "shorts"):
+    stages = load_stages()
+    for stage in stages:
         mods = fingerprint_modules(f"rushes.stages.{stage}")
         assert "rushes.cli" not in mods and "rushes.draft" not in mods, stage
+        assert "rushes.compute" not in mods and "rushes.utilization" not in mods, stage
+    for stage in ("analyze", "matte", "skin", "bokeh"):
+        assert not {"hardware.threads", "hardware.reserve_cores"} & set(stages[stage].reads)
     # 24 at v0.3 R1 (58 with the CLI edge); 31 with the scheduler and the take store (ADR 0020); 33 with rushes.secrets
     assert len(fingerprint_modules("rushes.stages.ingest")) <= 33
