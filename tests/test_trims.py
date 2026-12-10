@@ -405,12 +405,12 @@ def test_unaligned_trims_warn_with_a_notice_and_the_fix(tmp_path):
     assert "--from transcribe" in n["fix"] and "doctor" in n["fix"]  # a transcript from before the record
     assert "pip" not in n["fix"] and "models fetch" not in n["fix"]  # #37: never name what may not be missing
     ctx = make_ctx(tmp_path / "b", timing="asr", **{"cut.fillers": "remove"})
-    rec = {"model": "wav2vec2-base-960h-onnx", "problem": "model not fetched", "fix": "rushes models fetch --core"}
+    rec = {"missing": ["wav2vec2-base-960h-onnx"], "problem": "model not fetched", "fix": "rushes models fetch --core"}
     rec |= {"rerun": True, "level": "warning"}
     tr = {"schema": "rushes.transcribe/1", "engine": "whisper.cpp", "timing": "asr", "align": rec}
     ctx.w("transcribe.json").write_text(json.dumps(tr))
     (n,) = notices(ctx)
-    assert n["fix"].startswith("rushes models fetch --core, then") and n["models"] == [rec["model"]]
+    assert n["fix"].startswith("rushes models fetch --core, then") and n["models"] == rec["missing"]
     assert "pip" not in n["fix"]  # #37: only the model is missing, so only the model is named
     assert "model not fetched" in n["message"]
     ctx = make_ctx(tmp_path / "c", timing="asr", **{"cut.fillers": "remove"})
@@ -418,11 +418,12 @@ def test_unaligned_trims_warn_with_a_notice_and_the_fix(tmp_path):
     ctx.model_notices.add("rushes models fetch --core")  # analyze's face-model notice: same fix, other subject
     assert len(notices(ctx)) == 1
     ctx = make_ctx(tmp_path / "d", timing="asr", **{"cut.fillers": "remove"})
-    rec = {"model": "m", "problem": "no word aligner for language 'de'", "fix": 'set cut.fillers = "keep"'}
+    rec = {"problem": "no word aligner for language 'de'", "fix": 'set cut.fillers = "keep"'}
     rec |= {"rerun": False, "level": "notice"}
     ctx.w("transcribe.json").write_text(json.dumps({**tr, "align": rec}))
     (n,) = notices(ctx)
     assert n["kind"] == "notice" and n["fix"] == rec["fix"]  # nothing to re-run: the fix as recorded
+    assert "models" not in n  # no model is missing
 
 
 def test_unaligned_trims_advice_follows_the_setting_without_a_record(tmp_path):
@@ -448,6 +449,8 @@ def test_unaligned_trims_advice_follows_the_setting_without_a_record(tmp_path):
     assert 'transcribe.align = "auto"' in n["fix"] and "pip install" not in n["fix"] and "doctor" in n["fix"]
     n = notice(**{"transcribe.language": "de", "cut.filler_words": ["uh"]})  # German lists no "uh"
     assert n["kind"] == "notice" and 'cut.fillers = "keep"' in n["fix"] and "pip" not in n["fix"]
+    n = notice(**{"transcribe.language": "de", "transcribe.align": "none", "cut.filler_words": ["uh"]})
+    assert n["kind"] == "notice" and "transcribe.align" not in n["fix"]  # review round 3: the language comes first
     n = notice(**{"transcribe.language": "en"})
     assert n["kind"] == "warning" and "--from transcribe" in n["fix"] and "pip" not in n["fix"]
 

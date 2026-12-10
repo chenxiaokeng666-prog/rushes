@@ -80,21 +80,25 @@ def align_mode(ctx: Ctx, engine: str, exact: bool = False) -> tuple[str, str]:
                 fix=f"set transcribe.align = auto (or none) for this {lang!r} take: word-level trims then stay in; "
                 "or give exact word times in a transcript.json sidecar",
             )
-        _unaligned_notice(ctx, "notice", f"{ALIGN_WHAT} ({note[0]})", note[1])
+        _unaligned_notice(ctx, "notice", f"{ALIGN_WHAT} ({note[0]})", note[1], None)
         log(f"transcribe: {note[0]}; word-level trims stay in")
         return "none", note[0]
+    auto_fetch = bool(ctx.p("models.auto_fetch_core", False))
+    if auto_fetch and align.model_missing():  # checked on its own: onnxruntime missing too must not stop the fetch
+        degraded(ctx, [align.MODEL_ID], ALIGN_WHAT)  # fetched, or (the fetch failed) warned with the model's fix
     blocked = align.readiness()
-    if blocked and blocked[0] == "model not fetched" and degraded(ctx, [align.MODEL_ID], ALIGN_WHAT):
-        blocked = align.readiness()  # models.auto_fetch_core fetched it
     ctx.model_notices.add(ALIGN_RAN_BLOCKED if blocked else ALIGN_RAN_READY)
     if blocked:
         problem, fix = blocked
         if mode == "ctc":
             raise StageFailed(f"transcribe.align = ctc: {problem}", kind="missing_tool", fix=fix)
-        if problem == "model not fetched":
-            ctx.model_notices.add(UNALIGNED_TOLD)  # degraded warned (or had warned for this subject already)
+        if problem == "model not fetched":  # only the model: degraded's notice (dedup on subject and fix)
+            if not auto_fetch:
+                degraded(ctx, [align.MODEL_ID], ALIGN_WHAT)
+            ctx.model_notices.add(UNALIGNED_TOLD)
         else:
-            _unaligned_notice(ctx, "warning", f"{ALIGN_WHAT} ({problem})", fix)
+            missing = [align.MODEL_ID] if align.model_missing() else None
+            _unaligned_notice(ctx, "warning", f"{ALIGN_WHAT} ({problem})", fix, missing)
         log(f"transcribe: word-level trims want aligned word times, but {problem}; trims stay in")
         return "none", problem
     return "ctc", "ok"
@@ -111,36 +115,36 @@ def _lang(ctx: Ctx) -> str:
     return str(ctx.p("transcribe.language", "en")).split("-")[0].lower()
 
 
-def _unaligned_notice(ctx: Ctx, kind: str, msg: str, fix: str) -> None:
-    """One log line and one ``notice`` event per run: word-level trims are on but cannot be cut."""
-    from .. import align  # noqa: PLC0415
-
+def _unaligned_notice(ctx: Ctx, kind: str, msg: str, fix: str, missing: list[str] | None) -> None:
+    """One log line and one ``notice`` event per run: word-level trims are on but cannot be cut. ``missing``: the
+    model ids that are missing (the event's ``models``), None when onnxruntime, a setting or the language blocks."""
     if UNALIGNED_TOLD in ctx.model_notices:
         return
     ctx.model_notices.add(UNALIGNED_TOLD)
     log(f"{'WARNING' if kind == 'warning' else 'note'}: {msg}; {fix if kind != 'warning' else 'run: ' + fix}")
-    ctx.events.notice(kind, msg, fix=fix, models=[align.MODEL_ID])
+    ctx.events.notice(kind, msg, fix=fix, models=missing)
 
 
 def _align_record(ctx: Ctx, why: str) -> dict:
-    """``{"align": {model, problem, fix, rerun, level}}`` for transcribe.json when trims wanted alignment and it could
-    not run, else ``{}``. Cut names the fix from it without importing the aligner; ``rerun``: once the fix is in, the
-    next run re-transcribes and aligns (false for a language without an aligner); ``level``: warning or notice."""
+    """``{"align": {problem, fix, rerun, level[, missing]}}`` for transcribe.json when trims wanted alignment and it
+    could not run, else ``{}``. Cut names the fix from it without importing the aligner; ``rerun``: once the fix is
+    in, the next run re-transcribes and aligns (false for a language without an aligner, which comes first: no
+    setting or install aligns it); ``level``: warning or notice; ``missing``: the model ids not fetched, if any."""
     from .. import align  # noqa: PLC0415
 
-    base = {"model": align.MODEL_ID}
-    if why == "off" and trims_wanted(ctx) and str(ctx.p("transcribe.align", "auto")) == "none":
-        blocked = None if align.language_note(_lang(ctx)) else align.readiness()
-        fix = 'set transcribe.align = "auto"' + (f" and {blocked[1]}" if blocked else "")
-        return {"align": {**base, "problem": "transcribe.align = none", "fix": fix, "rerun": True, "level": "warning"}}
-    if why in ("ok", "off", "not needed"):
+    align_none = why == "off" and trims_wanted(ctx) and str(ctx.p("transcribe.align", "auto")) == "none"
+    if why in ("ok", "off", "not needed") and not align_none:
         return {}
     note = align.language_note(_lang(ctx))
     if note:
-        return {"align": {**base, "problem": note[0], "fix": note[1], "rerun": False, "level": "notice"}}
+        return {"align": {"problem": note[0], "fix": note[1], "rerun": False, "level": "notice"}}
     blocked = align.readiness()
+    missing = {"missing": [align.MODEL_ID]} if align.model_missing() else {}
+    if align_none:
+        fix = 'set transcribe.align = "auto"' + (f" and {blocked[1]}" if blocked else "")
+        return {"align": {"problem": "transcribe.align = none", "fix": fix, "rerun": True, "level": "warning", **missing}}
     fix = blocked[1] if blocked else f"rushes models fetch {align.MODEL_ID}"
-    return {"align": {**base, "problem": why, "fix": fix, "rerun": True, "level": "warning"}}
+    return {"align": {"problem": why, "fix": fix, "rerun": True, "level": "warning", **missing}}
 
 
 def _key_values(ctx: Ctx, values: dict) -> dict:

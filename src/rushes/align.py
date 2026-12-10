@@ -60,20 +60,27 @@ def readiness(registry: list[dict] | None = None) -> tuple[str, str] | None:
     ``(problem, fix)`` with one command line that fixes everything missing, or None when it can. Offline: never
     fetches. The language is separate (`language_note`): it is a fact of the take, not of the install."""
     from . import models  # noqa: PLC0415
-    from .contract import RushesError  # noqa: PLC0415
 
     reg = models.load() if registry is None else registry
     pip = 'pip install "rushes[align]"'
     fetch = models.fix_for([MODEL_ID], reg)
-    try:
-        model_ok = models.status(models._entry(MODEL_ID, reg)) == "fetched"
-    except RushesError:  # a registry without the aligner (a test's toy registry): not fetched
-        model_ok = False
+    model_ok = not model_missing(reg)
     if not have_onnxruntime():
         return "onnxruntime is not installed (the align extra)", pip if model_ok else f"{pip} && {fetch}"
     if not model_ok:
         return "model not fetched", fetch
     return None
+
+
+def model_missing(registry: list[dict] | None = None) -> bool:
+    """The aligner model is not fetched (offline check)."""
+    from . import models  # noqa: PLC0415
+    from .contract import RushesError  # noqa: PLC0415
+
+    try:
+        return models.status(models._entry(MODEL_ID, registry)) != "fetched"
+    except RushesError:  # a registry without the aligner (a test's toy registry): not fetched
+        return True
 
 
 def language_note(lang: str) -> tuple[str, str] | None:

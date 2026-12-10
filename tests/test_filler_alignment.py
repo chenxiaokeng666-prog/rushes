@@ -224,15 +224,26 @@ def test_align_record(ctx_factory, ort, fetched):
     ort(True)
     ctx = ctx_factory(**TRIMS)
     rec = _align_record(ctx, "model not fetched")["align"]
-    assert rec == {"model": align.MODEL_ID, "problem": "model not fetched", "fix": CORE_CMD, "rerun": True, "level": "warning"}
+    want = {"missing": [align.MODEL_ID], "problem": "model not fetched", "fix": CORE_CMD, "rerun": True, "level": "warning"}
+    assert rec == want
     assert _align_record(ctx, "ok") == {} and _align_record(ctx, "not needed") == {}
     off = _align_record(ctx_factory(**{**TRIMS, "transcribe.align": "none"}), "off")["align"]
     assert off["fix"] == f'set transcribe.align = "auto" and {CORE_CMD}' and off["rerun"] is True  # aligner missing too
     fetched["on"] = True
     off = _align_record(ctx_factory(**{**TRIMS, "transcribe.align": "none"}), "off")["align"]
     assert off["fix"] == 'set transcribe.align = "auto"'
+    assert "missing" not in off  # the setting blocks, not a missing model
     de = _align_record(ctx_factory(**{**TRIMS, "transcribe.language": "de"}), "no aligner")["align"]
     assert de["rerun"] is False and de["level"] == "notice" and 'cut.fillers = "keep"' in de["fix"]
+    assert "missing" not in de
+    fetched["on"] = False
+    de_off = _align_record(ctx_factory(**{**TRIMS, "transcribe.language": "de", "transcribe.align": "none"}), "off")
+    de_off = de_off["align"]  # review round 3: the language comes first; "auto" would not align a German take either
+    assert de_off["level"] == "notice" and de_off["rerun"] is False and "transcribe.align" not in de_off["fix"]
+    ort(False)
+    fetched["on"] = True
+    rec = _align_record(ctx_factory(**TRIMS), "onnxruntime is not installed (the align extra)")["align"]
+    assert rec["fix"] == PIP and "missing" not in rec  # only onnxruntime is missing: no model id
 
 
 def test_transcribe_writes_the_align_record(ctx_factory, ort, fetched):
@@ -246,3 +257,64 @@ def test_transcribe_writes_the_align_record(ctx_factory, ort, fetched):
     tr.transcribe(ctx)
     rec = read_artifact(ctx.w("transcribe.json"), "transcribe")["align"]
     assert rec["problem"] == "model not fetched" and rec["fix"] == CORE_CMD and rec["rerun"] is True
+
+
+def test_both_missing_with_auto_fetch_fetches_the_model_then_names_onnxruntime(ctx_factory, ort, fetched, monkeypatch):
+    """Review round 3: onnxruntime and the model both missing, models.auto_fetch_core on: the model is still fetched
+    (it was never tried because onnxruntime was reported first); the notice then names only onnxruntime."""
+    from rushes.stages.transcribe import align_mode
+
+    ort(False)
+    got: list[str] = []
+
+    def fake_fetch(mid, **k):
+        got.append(mid)
+        fetched["on"] = True
+
+    monkeypatch.setattr(models, "fetch", fake_fetch)
+    ctx, sink = _run_ctx(ctx_factory, **TRIMS, **{"models.auto_fetch_core": True})
+    assert align_mode(ctx, "whisper.cpp")[0] == "none"
+    assert got == [align.MODEL_ID]
+    (n,) = _notices(sink)
+    assert n["fix"] == PIP and "models" not in n  # the model is there now: no model id
+
+
+def test_notice_lists_the_model_only_when_it_is_missing(ctx_factory, ort, fetched):
+    """Review round 3: ``models`` lists missing model ids (event schema); onnxruntime or a language is not one."""
+    from rushes.stages.transcribe import align_mode
+
+    ort(False)
+    fetched["on"] = True
+    ctx, sink = _run_ctx(ctx_factory, **TRIMS)
+    align_mode(ctx, "whisper.cpp")
+    (n,) = _notices(sink)
+    assert "models" not in n
+    ctx, sink = _run_ctx(ctx_factory, **{**TRIMS, "transcribe.language": "de"})
+    align_mode(ctx, "whisper.cpp")
+    (n,) = _notices(sink)
+    assert "models" not in n
+    ort(True)
+    fetched["on"] = False
+    ctx, sink = _run_ctx(ctx_factory, **TRIMS)
+    align_mode(ctx, "whisper.cpp")
+    (n,) = _notices(sink)
+    assert n["models"] == [align.MODEL_ID]
+
+
+def test_run_scoped_markers_do_not_leak_into_the_next_run(ctx_factory, monkeypatch):
+    """Review round 3: one Ctx reused for two in-process runs; the second starts with no notices, no failed
+    auto-fetch and no align-ran marker from the first (a stale blocked key after the fix)."""
+    from rushes import pipeline
+
+    ctx = ctx_factory(**TRIMS)
+    seen: list[set[str]] = []
+
+    def fake_run_stage(c, st, force=False):
+        seen.append(set(c.model_notices))
+        c.model_notices.update({"align-ran:blocked", "fetch-failed:x", "notice:word-trims-unaligned"})
+        return True
+
+    monkeypatch.setattr(pipeline, "run_stage", fake_run_stage)
+    for _ in range(2):
+        assert pipeline._run(ctx, None, None, False, ["transcribe"]) is True
+    assert seen == [set(), set()]

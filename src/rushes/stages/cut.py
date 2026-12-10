@@ -354,7 +354,7 @@ def unaligned_notice(ctx: Ctx, tr: dict) -> None:
     """Trims the profile removes stay in because the word times are not aligned: one log line and one ``notice``
     event per run (findings #34/#37: never a silent skip), unless transcribe already said so this run. The hint names
     only what is missing: transcribe.json ``align`` records it (problem, fix, ``rerun``: the next run after the fix
-    re-transcribes and aligns, ``level``). A transcript without the record predates it: the advice then follows
+    re-transcribes and aligns, ``level``, ``missing`` model ids: the event's ``models``). A transcript without the record predates it: the advice then follows
     transcribe.align and the language, and `rushes doctor` names what the install lacks."""
     if trimlib.UNALIGNED_TOLD in ctx.model_notices:
         return
@@ -364,12 +364,12 @@ def unaligned_notice(ctx: Ctx, tr: dict) -> None:
     if rec.get("fix"):
         problem = str(rec.get("problem") or "")
         fix = str(rec["fix"]) + (", then run the take again (transcribe re-runs and aligns)" if rec.get("rerun") else "")
+    elif lang not in trimlib.ALIGN_LANGS:  # first: no setting or install aligns this language
+        level, problem = "notice", f"no word aligner for language {lang!r}"
+        fix = 'set cut.fillers = "keep" (and cut.repeats, cut.false_starts) to drop this note'
     elif str(ctx.p("transcribe.align", "auto")) == "none":
         problem = "transcribe.align = none"
         fix = 'set transcribe.align = "auto" (rushes doctor shows whether alignment can run here)'
-    elif lang not in trimlib.ALIGN_LANGS:
-        level, problem = "notice", f"no word aligner for language {lang!r}"
-        fix = 'set cut.fillers = "keep" (and cut.repeats, cut.false_starts) to drop this note'
     else:
         problem = "this transcript was made without alignment"
         fix = "rushes doctor names what filler cuts need here; then rushes run <take> --from transcribe"
@@ -377,7 +377,7 @@ def unaligned_notice(ctx: Ctx, tr: dict) -> None:
     msg = f"cut: filler, repeat and false-start cuts stay in: word times are not aligned (timing {tr.get('timing') or 'asr'}"
     msg += f"; {problem})" if problem else ")"
     log(f"{'WARNING' if level == 'warning' else 'note'}: {msg}; {fix}")
-    ctx.events.notice(level, msg, fix=fix, models=[str(rec["model"])] if rec.get("model") else None)
+    ctx.events.notice(level, msg, fix=fix, models=[str(m) for m in rec.get("missing") or []] or None)
 
 
 def word_trims(
