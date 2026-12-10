@@ -341,6 +341,9 @@ def audio(ctx: Ctx) -> None:
         return _voice(ctx, A, edit, words, edl)
     before = measure(edit, words)
     rep: dict = {"in": before, "steps": []}
+    S = soundrun.section(ctx)
+    if S.get("music", "none") != "none" or S.get("ambience", "none") != "none":
+        rep["sound"] = {"decisions": [], "assets": [], "skipped": ["the soundscape's beds need audio.chain = voice"]}
     cur = edit
     filters = []
     if A["highpass"] > 0:
