@@ -786,3 +786,21 @@ def test_an_engine_nobody_can_run_is_still_unavailable(ctx_factory, monkeypatch,
 def test_worker_goes_first_only_when_its_backend_ranks_at_least_as_high(remote, local, want):
     rem = object()
     assert rm._front(ENGINE, rem, remote, local, "auto") == (rem, want)
+
+
+def test_thumbnail_cutout_goes_to_a_worker_that_has_birefnet(worker_factory, ctx_factory, monkeypatch):
+    """CI2 (#26): BiRefNet cannot run here (no runtime or model) and matte is off: the cut-out still goes to the
+    configured worker that offers matte/birefnet, instead of silently losing the subject."""
+    import rushes.engines.matte_birefnet  # noqa: F401 - registers matte/birefnet
+    from rushes.stages import thumbnails as T
+
+    biref = PORTS["matte"].engines()["matte/birefnet"]
+    monkeypatch.setattr(biref, "_probe", lambda b: threading.current_thread() is not threading.main_thread())
+    monkeypatch.setattr(T, "_cutout_local_gap", lambda c: "matte/birefnet needs its model: rushes models fetch x")
+    rm.reset_clients()
+    w = worker_factory(engines=["matte/birefnet"], busy_check=lambda: "")
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"matte.engine": "matte/birefnet", "matte.enabled": False})
+    matte, reason = T._cutout_engine(ctx)
+    assert reason is None and matte.backend == "remote:cuda" and matte.manifest.id == "matte/birefnet"

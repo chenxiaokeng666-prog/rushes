@@ -82,6 +82,15 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"minimum": 0},
         ),
     },
+    "models": {
+        "auto_fetch_core": (
+            B,
+            "Fetch a missing permissive model a stage needs (the core set: `rushes models fetch --core`; the thumbnail "
+            "cut-out's BiRefNet) on first need, with progress events, instead of degrading with a warning. Off by "
+            "default: runs never touch the network unless this is on.",
+            {},
+        ),
+    },
     "ingest": {
         "main": (S, "Glob (relative to the take folder) for the main video; empty = the largest video file.", {}),
         "cam": (S, "Glob for a separate camera file (picture-in-picture layouts); empty = none.", {}),

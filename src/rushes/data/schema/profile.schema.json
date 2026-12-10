@@ -161,6 +161,16 @@
     }
    }
   },
+  "models": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "auto_fetch_core": {
+     "type": "boolean",
+     "description": "Fetch a missing permissive model a stage needs (the core set: `rushes models fetch --core`; the thumbnail cut-out's BiRefNet) on first need, with progress events, instead of degrading with a warning. Off by default: runs never touch the network unless this is on."
+    }
+   }
+  },
   "ingest": {
    "type": "object",
    "additionalProperties": false,

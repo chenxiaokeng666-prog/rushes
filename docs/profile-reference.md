@@ -47,6 +47,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 |---|---|---|---|
 | `range_max_gb` | number | 0.. | Size cap, in GB, of the per-piece range cache that heavy engines (matte, depth, ...) share in the user cache folder; least-recently-used entries are pruned past it. `rushes cache gc` prunes on demand. |
 
+## [models]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `auto_fetch_core` | boolean |  | Fetch a missing permissive model a stage needs (the core set: `rushes models fetch --core`; the thumbnail cut-out's BiRefNet) on first need, with progress events, instead of degrading with a warning. Off by default: runs never touch the network unless this is on. |
+
 ## [ingest]
 
 | Key | Type | Allowed | What it does |

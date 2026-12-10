@@ -5,12 +5,27 @@ file with a sha256 and a size. Downloading is a separate, explicit step; `rushes
 
 ```
 rushes models list                  # id, tier, licence, size, status (fetched | missing | unavailable)
+rushes models fetch --core          # every missing model of the core set (about 21 MB), with progress
 rushes models fetch <id>            # download, verify size and sha256, then atomically move into place
 rushes models fetch <id> --accept-licence   # plugin-tier (non-permissive) models only
 rushes models path <id>             # the verified local file; exit "missing_tool" with the fetch command if absent
 ```
 
 Store: `$RUSHES_MODELS`, else `<user cache>/models/<id>/` (`$XDG_CACHE_HOME/rushes/models` on Linux).
+
+## The core set
+
+A fresh install has no models. The **core set** (`core_set: true` in the registry) is the small, permissively
+licensed models a default run uses: face finding (`yunet`, `mediapipe-face-detector`), face landmarks
+(`mediapipe-face-landmarker`) and the MediaPipe segmenters. `rushes models fetch --core` fetches all of them, and
+`rushes doctor` prints that command while any is missing.
+
+`rushes run` still never downloads by default (runs stay offline-safe). When a stage degrades because a model is
+missing (analyze finds no face engine; the thumbnail cut-out has no BiRefNet model and no remote worker offers it),
+the run logs one `WARNING` per run naming the command, and emits a `notice` event (`kind`, `message`, `fix`,
+`models`) the GUI can show with a fix button. To fetch instead, set `models.auto_fetch_core = true` in the profile:
+the model is fetched on first need (verified as usual, with progress events), permissive models only. That covers the
+core set and the thumbnail cut-out's BiRefNet model (`birefnet-general-lite`, 224 MB, not in the core set).
 
 A wrong hash or size stores nothing (`stage_failed`). A plugin-tier model is refused without `--accept-licence`
 (`licence_blocked`). If upstream removes a file, the entry is marked `unavailable: true` and engines report

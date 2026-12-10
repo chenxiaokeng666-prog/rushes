@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
 import re
+import warnings
+from collections.abc import Iterator
 from pathlib import Path
 
 from ..artifacts import write_artifact
@@ -106,6 +110,33 @@ def whisper_cpp(ctx: Ctx, wav16: Path) -> list[dict]:
     return words
 
 
+_HUB_NOISE = re.compile(r"HF_TOKEN|unauthenticated requests", re.IGNORECASE)
+
+
+class _HubNoise(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _HUB_NOISE.search(record.getMessage())
+
+
+@contextlib.contextmanager
+def _quiet_hub() -> Iterator[None]:
+    """huggingface_hub's "unauthenticated requests ... set a HF_TOKEN" warning (faster-whisper fetches or checks its
+    model through the hub) never reaches the user's log: dropped from the hub's loggers and from ``warnings`` while
+    the model loads. Rushes never reads or asks for a token; other hub messages still show."""
+    f = _HubNoise()
+    names = ["huggingface_hub", *(n for n in logging.root.manager.loggerDict if n.startswith("huggingface_hub."))]
+    loggers = [logging.getLogger(n) for n in names]
+    for lg in loggers:
+        lg.addFilter(f)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r"(?is).*(HF_TOKEN|unauthenticated requests)")
+            yield
+    finally:
+        for lg in loggers:
+            lg.removeFilter(f)
+
+
 def faster_whisper(ctx: Ctx, wav16: Path) -> list[dict]:
     try:
         from faster_whisper import WhisperModel  # noqa: PLC0415
@@ -119,12 +150,14 @@ def faster_whisper(ctx: Ctx, wav16: Path) -> list[dict]:
     root = os.environ.get("RUSHES_MODELS")
     log(f"transcribe: faster-whisper {ctx.p('transcribe.model')} on {device}/{ctype}")
     try:
-        model = WhisperModel(ctx.p("transcribe.model", "small"), device=device, compute_type=ctype, download_root=root)
+        with _quiet_hub():
+            model = WhisperModel(ctx.p("transcribe.model", "small"), device=device, compute_type=ctype, download_root=root)
     except Exception as e:  # noqa: BLE001  GPU init failure -> CPU fallback
         if device == "cpu":
             raise
         log(f"transcribe: {device} failed ({e}); falling back to CPU")
-        model = WhisperModel(ctx.p("transcribe.model", "small"), device="cpu", compute_type="int8", download_root=root)
+        with _quiet_hub():
+            model = WhisperModel(ctx.p("transcribe.model", "small"), device="cpu", compute_type="int8", download_root=root)
     lang = ctx.p("transcribe.language", "en")
     # Decode here and hand over samples: given a path, faster-whisper decodes through PyAV, whose
     # keyword API changed under it (av 19 dropped metadata_errors) and broke clean installs.

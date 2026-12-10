@@ -638,6 +638,7 @@ def test_thumbs_cutout_stays_local_unless_matte_is_enabled(ctx_factory, monkeypa
     hardware.remote decides."""
     face = [{"t": 1.0, "box": [0.4, 0.2, 0.2, 0.3]}]
     T, ctx, calls, _ = _key_ctx(ctx_factory, monkeypatch, faces=face)
+    monkeypatch.setattr(T, "_cutout_local_gap", lambda c: "")  # this machine can cut out itself
     T._inputs(ctx)
     assert calls == [{"family": "matte", "remote": "off"}]
     T, ctx, calls, _ = _key_ctx(ctx_factory, monkeypatch, faces=face, **{"matte.enabled": True})
@@ -656,3 +657,60 @@ def test_thumbs_matte_fp_names_the_resolved_model(ctx_factory, monkeypatch):
     T._inputs(ctx)
     b = ctx.w(T.MATTE_FP).read_text()
     assert "portrait" in a and "general-lite" in b and a != b
+
+
+# ------------------------------------------------------------------------------------------------- CI2: a missing model
+def test_thumbs_cutout_asks_the_worker_when_this_machine_cannot_cut_out(ctx_factory, monkeypatch):
+    """matte.enabled = false but BiRefNet cannot run here (its model or runtime is missing): the configured worker is
+    consulted after all (the profile's hardware.remote decides), for the key and the run alike."""
+    face = [{"t": 1.0, "box": [0.4, 0.2, 0.2, 0.3]}]
+    T, ctx, calls, _ = _key_ctx(ctx_factory, monkeypatch, faces=face)
+    monkeypatch.setattr(T, "_cutout_local_gap", lambda c: "matte/birefnet needs its model: rushes models fetch x")
+    T._inputs(ctx)
+    assert calls == [{"family": "matte", "remote": None}]
+
+
+def _local_birefnet(ctx_factory, monkeypatch, **values):
+    """A ctx whose cut-out would run BiRefNet on this machine's CPU, with onnxruntime there and no model downloaded."""
+    import io
+
+    from rushes.engines import matte_birefnet as MB
+    from rushes.events import Events
+    from rushes.stages import thumbnails as T
+
+    biref = MATTE.engines()["matte/birefnet"]
+    monkeypatch.setattr(biref, "_probe", lambda b: b == "cpu")
+    real = MB.importlib.util.find_spec
+    monkeypatch.setattr(MB.importlib.util, "find_spec", lambda n, *a: object() if n == "onnxruntime" else real(n, *a))
+    ctx = ctx_factory(**{"matte.engine": "matte/birefnet", "matte.enabled": False, **values})
+    sink = io.StringIO()
+    ctx.events = Events(sinks=[sink], throttle_s=0.0, work_file=False)
+    ctx.events.start_run(ctx.outdir, ["thumbnails"], take="take", profile="t")
+    ctx.events.stage_start("thumbnails")
+    ctx.stage = "thumbnails"
+    return T, ctx, sink
+
+
+def test_thumbs_cutout_without_its_model_degrades_with_a_notice(ctx_factory, monkeypatch):
+    from rushes import models
+
+    logs: list[str] = []
+    monkeypatch.setattr(models, "log", logs.append)
+    T, ctx, sink = _local_birefnet(ctx_factory, monkeypatch)
+    matte, reason = T._cutout_engine(ctx)
+    assert matte is None and reason == "model birefnet-general-lite is not downloaded"
+    evs = [json.loads(x) for x in sink.getvalue().splitlines()]
+    (n,) = [e for e in evs if e["type"] == "notice"]
+    assert n["fix"] == "rushes models fetch birefnet-general-lite" and n["models"] == ["birefnet-general-lite"]
+    assert any(x.startswith("WARNING: thumbnails: no subject cut-out") for x in logs)
+
+
+def test_thumbs_cutout_fetches_its_model_under_auto_fetch_core(ctx_factory, monkeypatch):
+    from rushes import models
+
+    fetched: list[str] = []
+    monkeypatch.setattr(models, "fetch", lambda mid, **k: fetched.append(mid) or Path("/x"))
+    T, ctx, sink = _local_birefnet(ctx_factory, monkeypatch, **{"models.auto_fetch_core": True})
+    matte, reason = T._cutout_engine(ctx)
+    assert reason is None and matte.manifest.id == "matte/birefnet" and fetched == ["birefnet-general-lite"]
+    assert not [x for x in sink.getvalue().splitlines() if '"notice"' in x]

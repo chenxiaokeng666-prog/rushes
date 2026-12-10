@@ -24,6 +24,9 @@ allow = []
 [cache]
 range_max_gb = 20
 
+[models]
+auto_fetch_core = false
+
 [ingest]
 main = ""
 cam = ""

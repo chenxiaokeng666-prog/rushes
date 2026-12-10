@@ -2099,6 +2099,7 @@ components:
 
 # Model weights fetched by `rushes models fetch <id>` (never hosted by Rushes; every file is an upstream release with a
 # sha256 and size pin; a wrong hash stores nothing). tier: core = permissive licence; plugin = needs --accept-licence.
+# core_set: true = the small permissive models a default run uses; `rushes models fetch --core` fetches them all.
 # unavailable: true marks an entry whose upstream file has disappeared. Verified by download 2026-12-09.
 # Not registered on purpose: rembg's default u2net and bria-rmbg (CC BY-NC), Video Depth Anything Base/Large (CC-BY-NC).
 models:
@@ -2106,6 +2107,7 @@ models:
   name: MediaPipe selfie multiclass segmenter (256x256, float32)
   licence: Apache-2.0
   tier: core
+  core_set: true
   used_by: matte; hair/face/body/clothes classes
   files:
   - name: selfie_multiclass_256x256.tflite
@@ -2117,6 +2119,7 @@ models:
   name: MediaPipe selfie segmenter (float16)
   licence: Apache-2.0
   tier: core
+  core_set: true
   used_by: matte; the light CPU fallback
   files:
   - name: selfie_segmenter.tflite
@@ -2128,6 +2131,7 @@ models:
   name: YuNet face detector 2023mar (OpenCV Zoo)
   licence: MIT
   tier: core
+  core_set: true
   used_by: face finding, framing, skip-without-face
   files:
   - name: face_detection_yunet_2023mar.onnx
@@ -2139,6 +2143,7 @@ models:
   name: MediaPipe face detector (BlazeFace short range, float16)
   licence: Apache-2.0
   tier: core
+  core_set: true
   used_by: face finding (face/mediapipe engine)
   files:
   - name: blaze_face_short_range.tflite
@@ -2150,6 +2155,7 @@ models:
   name: MediaPipe face landmarker (478-point mesh with iris, float16)
   licence: Apache-2.0
   tier: core
+  core_set: true
   used_by: skin; places the skin mask (eyes, brows, lips, nostrils cut out)
   files:
   - name: face_landmarker.task

@@ -218,6 +218,7 @@ class Ctx:
     stage: str | None = None  # the stage running now
     failed: str | None = None  # the stage that failed in this run (``run`` stops there)
     events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
+    model_notices: set[str] = field(default_factory=set)  # missing-model fixes already announced in this run
     no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
 
     def __post_init__(self) -> None:

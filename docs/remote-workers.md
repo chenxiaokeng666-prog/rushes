@@ -73,6 +73,10 @@ machine without any GPU:
   `planned_key`. While the worker stays busy a re-run is a cache hit (no CPU re-run every time); once the worker is
   free the stage runs again on it.
 
+- The thumbnail cut-out (one matte per candidate still) stays on this machine while `matte.enabled = false`, unless
+  this machine cannot run it (BiRefNet's runtime or model missing): then it goes to a worker that offers
+  `matte/birefnet`.
+
 `hardware.accel = "cpu"` keeps everything local. `hardware.accel = "cuda"` (or another model backend) uses the worker
 only when it offers that backend.
 

@@ -5,7 +5,7 @@ default) picks, per stage, the fastest backend that is installed **and passes a 
 automatically if a GPU path fails at run time. `rushes doctor` shows what was detected and what each stage will use.
 
 ```bash
-rushes doctor                 # GPUs, ffmpeg hwaccels, encoders that actually work, Python extras, the per-stage plan
+rushes doctor                 # GPUs, ffmpeg hwaccels, encoders that work, missing core models, memory budget, the per-stage plan
 rushes doctor --accel cuda    # what a forced backend would give you
 rushes run ./take --hardware nvidia      # overlay a hardware preset
 rushes run ./take --set hardware.accel=\"cpu\"
