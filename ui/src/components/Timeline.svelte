@@ -32,7 +32,7 @@
     words?: WordsOut | null;
     pieces?: EdlPiece[];
     markers?: Marker[];
-    notes?: { t_out: number; text: string }[];
+    notes?: { t: number; text: string }[];
     /** Words up to this output time are lit (the run view: how far captions/words are aligned). */
     wordsLit?: number | null;
     stagesLane?: Snippet;
@@ -162,7 +162,7 @@
         {/each}
       {/if}
       {#each notes as n, i (i)}
-        <i class="pin" style="left:{pct(n.t_out)}" title={n.text}></i>
+        <i class="pin" style="left:{pct(n.t)}" title={n.text}></i>
       {/each}
     </div>
 

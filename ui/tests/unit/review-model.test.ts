@@ -61,17 +61,18 @@ describe('feedback', () => {
     s = addNote(s, 5, '   ');
     expect(s.dirty).toBe(true);
     const fb = toFeedback(s);
-    expect(fb.entries).toEqual([{ id: a.id, rev: a.rev, action: 'approve' }]);
+    expect(fb.schema).toBe('rushes.feedback/1');
+    expect(fb.decisions).toEqual([{ id: a.id, rev: a.rev, action: 'approve' }]);
     expect(fb.notes).toEqual([
-      { t_out: 2, text: 'lower third too long' },
-      { t_out: 12.346, text: 'tighten this' },
+      { t: 2, text: 'lower third too long' },
+      { t: 12.346, text: 'tighten this' },
     ]);
     expect(toFeedback(removeNote(s, 0)).notes).toHaveLength(1);
     expect(tally(s, list)).toEqual({ approved: 1, rejected: 0, open: list.length - 1 });
   });
 
   it('round-trips and flags a vote on an older rev', () => {
-    const s = fromFeedback({ entries: [{ id: a.id, rev: 'deadbeef', action: 'reject' }], notes: [] });
+    const s = fromFeedback({ decisions: [{ id: a.id, rev: 'deadbeef', action: 'reject' }], notes: [] });
     expect(s.votes[a.id].action).toBe('reject');
     expect(outdated(s, a)).toBe(true);
     expect(outdated(vote(emptyFeedback(), a, 'approve'), a)).toBe(false);
