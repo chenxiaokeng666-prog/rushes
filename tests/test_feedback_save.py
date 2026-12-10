@@ -7,6 +7,7 @@ import pytest
 
 from rushes import feedback as fb
 from rushes.artifacts import read_artifact
+from rushes.cache import _AT as _OPENAT
 from rushes.contract import RushesError
 from rushes.profiles import load
 
@@ -176,7 +177,39 @@ def test_edits_lock_shared_side_needs_no_shared_os_lock(tmp_path, monkeypatch):
     (take / ".edits.lock.d" / "999999-dead.lock").write_text("")  # a crashed run's file: not locked
     with EditsLock(take, shared=False):
         pass
-    assert list((take / ".edits.lock.d").iterdir()) == []
+    # removed where it can be done relative to the checked folder; kept (harmless) without openat (Windows)
+    assert [p.name for p in (take / ".edits.lock.d").iterdir()] == ([] if _OPENAT else ["999999-dead.lock"])
+
+
+def test_edits_lock_without_openat_keeps_stale_readers_and_refuses_links(tmp_path, monkeypatch):
+    """The Windows path (no openat), run here by turning it off: a stale reader file never blocks apply and is never
+    deleted; a linked reader folder is refused and nothing behind it is touched."""
+    import os
+
+    import rushes.cache as C
+
+    monkeypatch.setattr(C, "_AT", False)
+    take = tmp_path / "take"
+    take.mkdir()
+    with C.EditsLock(take, shared=True):
+        with pytest.raises(RushesError):
+            C.EditsLock(take, shared=False).__enter__()
+    (take / ".edits.lock.d" / "1-dead.lock").write_text("")
+    with C.EditsLock(take, shared=False):
+        pass
+    assert [p.name for p in (take / ".edits.lock.d").iterdir()] == ["1-dead.lock"]
+    for p in (take / ".edits.lock.d").iterdir():
+        p.unlink()
+    (take / ".edits.lock.d").rmdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "precious.lock").write_text("keep")
+    os.symlink(elsewhere, take / ".edits.lock.d")
+    for shared in (False, True):
+        with pytest.raises(RushesError) as e:
+            C.EditsLock(take, shared=shared).__enter__()
+        assert e.value.kind == "locked"
+    assert [p.name for p in elsewhere.iterdir()] == ["precious.lock"]
 
 
 def test_edits_lock_never_follows_a_linked_reader_folder_or_gate(tmp_path):
@@ -208,6 +241,7 @@ def test_edits_lock_never_follows_a_linked_reader_folder_or_gate(tmp_path):
     assert not gate_target.exists()
 
 
+@pytest.mark.skipif(not _OPENAT, reason="needs openat (POSIX); without it stale readers are kept")
 def test_edits_lock_reader_files_are_handled_inside_the_checked_folder(tmp_path, monkeypatch):
     """The reader folder is opened once (no link) and every reader file is listed, opened and removed relative to
     that descriptor: swapping the folder for a link afterwards changes nothing."""
