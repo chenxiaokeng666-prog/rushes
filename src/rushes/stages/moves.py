@@ -108,13 +108,16 @@ def move_edits(ctx: Ctx) -> list:
 
 
 def _covered(ctx: Ctx) -> list:
-    """``[a, b, id, 0]`` of every B-roll span (work/broll.json) and face beat (work/layout.json): their opaque frames
-    (``rushes.broll.opaque_frames``, frame-exact against the render's fades; a face beat's morph frames are camoverlay's
-    and not opaque), where the A-roll is off screen."""
+    """``[a, b, id, fade_frames]`` for B-roll, source-card and face-beat ranges that hide the moving A-roll.
+
+    B-roll and layout ranges are already reduced to their frame-exact opaque intervals; source cards carry their fade
+    length so ``rushes.picture.moves.opaque_ranges`` can remove the translucent edges.
+    """
     import math  # noqa: PLC0415
 
-    from ..broll import opaque_frames  # noqa: PLC0415
+    from ..broll import opaque_frames as broll_opaque_frames  # noqa: PLC0415
     from .broll import load_spans  # noqa: PLC0415
+    from .cards import opaque_frames as card_opaque_frames  # noqa: PLC0415
     from .layout import face_spans  # noqa: PLC0415
 
     edl = _read(ctx, "edl") or {}
@@ -123,8 +126,9 @@ def _covered(ctx: Ctx) -> list:
     out = [
         [*ab, str(s["id"]), 0]
         for s in load_spans(ctx)
-        if not (card and s.get("layout") == "screen+cam") and (ab := opaque_frames(s, fps))
+        if not (card and s.get("layout") == "screen+cam") and (ab := broll_opaque_frames(s, fps))
     ]
+    out.extend(card_opaque_frames(ctx))
     for f in face_spans(ctx):
         f0, f1 = int(f["f0"]), int(f["f1"])
         n_in, n_out = (int(x) for x in f.get("transition_frames") or [0, 0])
@@ -184,10 +188,13 @@ def delivery(ctx: Ctx, sentences: list[dict], words: list[dict]) -> dict[int, di
 def _inputs(ctx: Ctx) -> list:
     # move_edits writes work/edits_moves.json while the key is computed (as captions does with edits_captions.json)
     from .broll import broll_input  # noqa: PLC0415
+    from .cards import cards_input  # noqa: PLC0415
     from .layout import layout_input  # noqa: PLC0415
 
     voice = [ctx.w("voice.wav")] if ctx.w("voice.wav").exists() else []  # the delivery cues read the voice track
-    return [ctx.w(f"{n}.json") for n in INPUTS] + voice + move_edits(ctx) + broll_input(ctx) + layout_input(ctx)
+    return (
+        [ctx.w(f"{n}.json") for n in INPUTS] + voice + move_edits(ctx) + broll_input(ctx) + cards_input(ctx) + layout_input(ctx)
+    )
 
 
 @stage(
@@ -195,7 +202,7 @@ def _inputs(ctx: Ctx) -> list:
     reads=["moves", "render.width", "render.height", "camoverlay.enabled"],
     inputs=_inputs,
     outputs=["work/moves.json"],
-    needs=[*(f"work/{n}.json" for n in (*INPUTS, "broll", "layout")), "work/voice.wav"],  # voice.wav: the delivery cues
+    needs=[*(f"work/{n}.json" for n in (*INPUTS, "broll", "cards", "layout")), "work/voice.wav"],
     writes=["work/edits_moves.json"],
 )
 def moves(ctx: Ctx) -> None:

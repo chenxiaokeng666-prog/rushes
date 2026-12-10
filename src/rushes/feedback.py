@@ -23,6 +23,8 @@ decision            reject                                               change
 ``ambience:``       ``profile["sound.ambience"] = "none"``               (not supported: ``sound.ambience``)
 ``broll:``          ``broll`` ``{insert, t, hide}`` (the broll stage     (not supported)
                     leaves that span out)
+``card:``           ``cards`` ``{url, t, hide}`` (the cards stage        (not supported)
+                    leaves that source card out)
 ``intro:``          ``profile["intro.place"] = "start"``                (not supported)
 ``layout:``         ``layout`` ``{t, hide}`` (the beat stays on the      ``move`` ``{out0, out1}`` (output s): the
                     screen)                                              veto plus a pin ``{t0, t1, layout: face}``
@@ -56,6 +58,7 @@ SECTION["overlay"] = "overlays"
 SECTION["move"] = SECTION["cover"] = "moves"
 SECTION |= {"music": "sound", "ambience": "sound", "sfx": "sound"}
 SECTION["broll"] = "broll"
+SECTION["card"] = "cards"
 SECTION["intro"] = "intro"
 SECTION["layout"] = "layout"
 CHANGE_FIELDS = {
@@ -68,6 +71,7 @@ CHANGE_FIELDS = {
     "moves": ("params",),
     "sound": (),
     "broll": (),
+    "cards": (),
     "intro": (),
     "layout": ("move",),
 }
@@ -287,9 +291,15 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
             ed["graphics"] = _upsert(ed.get("graphics") or [], match, upd, drop=("hide",))
         return [{"path": "graphics", "op": "set", "value": {**match, **upd}}], None
     if sec == "moves":  # a veto in take time: the moves stage leaves out the move of that kind starting there
-        if e.get("src") is None:
+        key = e.get("key") or []
+        if len(key) >= 3 and key[2] is not None:
+            kind, anchor_ms = str(key[0]), int(key[2])
+            t = anchor_ms / 1000
+        elif e.get("src") is not None:  # older packs without the canonical move key
+            kind, t = str(e["kind"]), float(e["src"])
+        else:
             return [], "the move has no take-time anchor"
-        new: dict[str, Any] = {"kind": str(e["kind"]), "t": round(float(e["src"]), 3)}
+        new: dict[str, Any] = {"kind": kind, "t": round(t, 3)}
         if act == "reject":
             new["hide"] = True
         else:  # a framing: the moves stage gives the move this crop centre and scale (capped by the headroom)
@@ -323,6 +333,17 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
         items = [b for b in ed.get("broll") or [] if not (b.get("insert") == new["insert"] and ms(float(b["t"])) == ms(new["t"]))]
         ed["broll"] = sorted([*items, new], key=lambda b: (float(b["t"]), canon(b)))
         return [{"path": "broll", "op": "set", "value": new}], None
+    if sec == "cards":
+        if act != "reject":
+            return [], "a source card takes only approve or reject"
+        new = {"url": str(e["url"]), "t": round(float(e["src"]), 3), "hide": True}
+        items = [
+            c
+            for c in ed.get("cards") or []
+            if "t" not in c or not (c.get("url") == new["url"] and ms(float(c["t"])) == ms(new["t"]))
+        ]
+        ed["cards"] = sorted([*items, new], key=canon)
+        return [{"path": "cards", "op": "set", "value": new}], None
     if sec == "layout":  # a veto in take time (the beat stays on the screen); a move = the veto plus a pin there
         veto = {"t": round(float(e["src"]), 3), "hide": True}
         items = [x for x in ed.get("layout") or [] if not ("t" in x and ms(float(x["t"])) == ms(veto["t"]))]
@@ -361,7 +382,7 @@ def _to_take(pack: dict, t: float) -> float | None:
 def _near(pack: dict, t: float) -> list[str]:
     """Ids of the decisions on screen at output time ``t`` (for a note)."""
     out = []
-    for sec in ("cuts", "captions", "graphics", "overlays", "moves", "broll", "layout"):
+    for sec in ("cuts", "captions", "graphics", "overlays", "moves", "broll", "cards", "layout"):
         for e in pack.get(sec) or []:
             a, b = (e.get("t0"), e.get("t1")) if sec == "captions" else (e.get("out0"), e.get("out1"))
             if a is not None and b is not None and a <= t < b:
@@ -508,7 +529,8 @@ def propose(provider: Any, pack: dict, for_agent: dict) -> tuple[list[dict], lis
     system = (
         "You turn a reviewer's notes on a video edit into structured decisions. Use only decision ids from the list. "
         "action is approve, reject or change; change takes text (captions), title (chapters), params/hold/place "
-        "(graphics), params (overlays) or move {out0, out1} (face beats, layout: ids). Cuts, removed sentences, camera moves and B-roll spans take only approve or reject. Reply with JSON only: "
+        "(graphics), params (overlays) or move {out0, out1} (face beats, layout: ids). Cuts, removed sentences, camera "
+        "moves, B-roll spans and source cards take only approve or reject. Reply with JSON only: "
         '{"decisions": [{"id": "...", "action": "...", "why": "..."}]}'
     )
     schema = proposal_schema()

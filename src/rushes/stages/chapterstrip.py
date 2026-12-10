@@ -24,7 +24,7 @@ FONTS = Path(__file__).resolve().parents[1] / "data" / "fonts"
 FONT = FONTS / "Inter-400.woff2"
 CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
 STYLES = ("pill", "plain")
-_PRIOR_OVERLAY_OWNERS = frozenset({"broll", "camoverlay", "graphics"})
+_PRIOR_OVERLAY_OWNERS = frozenset({"broll", "cards", "camoverlay", "graphics"})
 
 
 def _empty(ctx: Ctx, reason: str) -> None:
@@ -41,7 +41,7 @@ def _covered(o: dict) -> bool:
     """Whether an existing overlay should replace the quiet always-on label."""
     if o.get("layer") == "base":
         return True
-    if o.get("owner") == "graphics":
+    if o.get("owner") in ("cards", "graphics"):
         return True
     if str(o.get("kind", "")).endswith("-card"):
         return True

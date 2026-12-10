@@ -61,7 +61,7 @@ def search_path(extra: list[str] | None = None) -> list[Path]:
 # local files into the video and stay allowed, so the user's own profiles keep working.
 # hardware.remote = "off" only keeps work on this machine, so it stays allowed. publish.* is not guarded: publishing
 # needs its own command, which no agent tool offers.
-AGENT_GUARDED_SECTIONS = ("llm",)
+AGENT_GUARDED_SECTIONS = ("llm", "cards")
 AGENT_GUARDED_KEYS = ("hardware.remote", "hardware.remote_families")
 AGENT_ALLOWED_VALUES = {"hardware.remote": "off"}
 
@@ -381,6 +381,8 @@ def validate(prof: Profile) -> list[str]:
         )
     if prof.get("shorts.min_s", 0) > prof.get("shorts.max_s", 1e9):
         errs.append("shorts.min_s is larger than shorts.max_s")
+    if prof.get("cards.min_s", 0) > prof.get("cards.max_s", 1e9):
+        errs.append("cards.min_s is larger than cards.max_s")
     return errs
 
 

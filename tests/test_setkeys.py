@@ -57,6 +57,14 @@ def test_dangerous_keys_are_not_safe(key):
     assert not is_safe_set_key(key)
 
 
+def test_source_card_local_file_keys_are_not_safe_for_remote_callers():
+    """The source-card section can carry local paths, so it stays off every untrusted set-key surface."""
+    from rushes.schema import SPEC
+    from rushes.setkeys import is_safe_set_key
+
+    assert not any(is_safe_set_key(f"cards.{name}") for name in SPEC["cards"])
+
+
 def test_sound_keys_are_safe_and_the_library_path_is_not():
     from rushes.schema import SPEC
     from rushes.setkeys import is_safe_set_key

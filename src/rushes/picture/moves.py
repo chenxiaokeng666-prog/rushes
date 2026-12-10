@@ -402,38 +402,44 @@ def plan(
     covers, dissolves, seen = _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head)
     moves += covers
     moves.sort(key=lambda m: m["f0"])
-    for m in moves:  # R2 ids: the move kind and its Take-time start
-        p = pieces[m["piece"]]
-        src = float(p["src0"]) + (m["f0"] - int(p["f0"])) / fps
-        m["rush"] = str(p.get("rush", "main"))
-        m["src0"] = _round(src)
-        m["key"] = [m["kind"], m["rush"], ms(src)]
-        fr = next((v for v in framings if v["kind"] == m["kind"] and abs(float(v["t"]) - m["src0"]) < VETO_TOL), None)
-        if fr is not None and m["kind"] not in COVER_KINDS:  # a cut cover is vetoed, never reframed
-            reframe(m, fr, cap, head)
-        m["rev"] = rev_of([m["scale0"], m["scale1"], m["ease"], m["f1"] - m["f0"], m["centre"]])
+    for m in moves:
+        _move_anchor(m, pieces[m["piece"]], fps, ms)
         m["_ord"] = [m["f0"]]
     for d in dissolves:
         _anchor(d, pieces[d["piece"]], fps, rev_of, ms)
-    assign_ids([m for m in moves if m["kind"] not in COVER_KINDS], lambda m: "move")
-    assign_ids([m for m in moves if m["kind"] in COVER_KINDS], lambda m: "cover")
-    assign_ids(dissolves, lambda m: "cover")
-    # review vetoes come off last: the plan (framing, push end scales, per-minute slots, ids) stays as if every
-    # move were placed, so rejecting one move removes exactly that id and changes no other move
-    # B-roll spans (work/broll.json) hide the A-roll only in their opaque part, inside the crossfades
-    # (``cfg["covered"]``: ``[f0, f1, id, fade_frames]`` output frames). A move that lies wholly in it (and the frame
-    # after it too, so the next cut is hidden as well) is left out; every move that shows, even partly, stays as
-    # planned. Applied after the plan, so every other move keeps its id.
+    # Covered ranges come off after selection, so alternation, end scales and per-minute slots stay as planned. B-roll
+    # and face beats remove a wholly hidden move; source-card crossings split it while preserving its sampled path.
     opaque = opaque_ranges(cfg.get("covered") or [])
-    kept = []
-    vetoed_punch: set[int] = set()
-    vetoed_dissolve: set[int] = set()
+    visible = []
     for m in moves:
-        under = next((i for a, b, i in opaque if a < m["f0"] and m["f1"] < b), None)
+        under = next((i for a, b, i in opaque if not i.startswith("card:") and a < m["f0"] and m["f1"] < b), None)
         if under is not None:
             what = "a face beat" if under.startswith("layout:") else "a B-roll span"
             out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under {what} ({under})"))
             continue
+        parts = split_around_cards(m, opaque, fps)
+        if not parts:
+            card = next((i for a, b, i in opaque if i.startswith("card:") and a < m["f1"] and m["f0"] < b), "card")
+            out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under a source card ({card})"))
+            continue
+        for part in parts:
+            _move_anchor(part, pieces[part["piece"]], fps, ms)
+        visible.extend(parts)
+    moves = visible
+    for m in moves:
+        fr = next((v for v in framings if v["kind"] == m["kind"] and abs(float(v["t"]) - m["src0"]) < VETO_TOL), None)
+        if fr is not None and m["kind"] not in COVER_KINDS:  # a cut cover is vetoed, never reframed
+            reframe(m, fr, cap, head)
+        m["rev"] = rev_of([m["scale0"], m["scale1"], m["ease"], m["f1"] - m["f0"], m["centre"], m.get("path")])
+    assign_ids([m for m in moves if m["kind"] not in COVER_KINDS], lambda m: "move")
+    assign_ids([m for m in moves if m["kind"] in COVER_KINDS], lambda m: "cover")
+    assign_ids(dissolves, lambda m: "cover")
+
+    # Review vetoes come off last: the plan and all other deterministic ids stay unchanged.
+    kept = []
+    vetoed_punch: set[int] = set()
+    vetoed_dissolve: set[int] = set()
+    for m in moves:
         if not vetoed(m["kind"], m["src0"]):
             kept.append(m)
             continue
@@ -446,7 +452,10 @@ def plan(
     for d in dissolves:
         hid = opaque_cut(d["f"])
         if hid is not None:
-            out.considered.append(_skip(pieces[d["piece"]], "dissolve", f"under a B-roll span ({hid})"))
+            owner = (
+                "a source card" if hid.startswith("card:") else "a face beat" if hid.startswith("layout:") else "a B-roll span"
+            )
+            out.considered.append(_skip(pieces[d["piece"]], "dissolve", f"under {owner} ({hid})"))
         elif vetoed("dissolve", d["src0"]):
             out.considered.append(_skip(pieces[d["piece"]], "dissolve", f"vetoed in review ({d['id']})"))
             vetoed_dissolve.add(d["piece"])
@@ -475,7 +484,10 @@ def plan(
         elif k in vetoed_dissolve:
             why = "vetoed in review"
         elif (hid := hidden_cut(opaque, f)) is not None and f not in starts:  # never seen; a kept punch-in covers its own
-            why = f"hidden under {'a face beat' if hid.startswith('layout:') else 'a B-roll span'} ({hid})"
+            owner = (
+                "a source card" if hid.startswith("card:") else "a face beat" if hid.startswith("layout:") else "a B-roll span"
+            )
+            why = f"hidden under {owner} ({hid})"
         elif f in dis_at:
             pass  # a dissolve covers it
         elif step < MIN_STEP - 1e-9:
@@ -547,8 +559,9 @@ def plan(
 
 def reframe(m: dict, fr: dict, cap: float, head: float) -> None:
     """A reviewer's framing (edits.json moves ``centre`` / ``scale``) on a planned move, in place: a punch-in holds the
-    new scale and centre, a push-in or Ken Burns ends on them (its start stays wide). The scale is kept within
+    new scale and centre, a push-in or Ken Burns ends on them (its start stays as planned). The scale is kept within
     1..``cap`` (the headroom cap the plan used) and the centre is clamped so the crop stays inside the picture."""
+    m.pop("path", None)  # an explicit sampled path would override the reviewed scale and centre in the renderer
     s1 = min(max(1.0, float(fr.get("scale", m["scale1"]))), max(1.0, cap))
     c1 = fr.get("centre", m["centre"][1])
     c1 = clamp_centre((float(c1[0]), float(c1[1])), s1)
@@ -583,6 +596,14 @@ def _anchor(d: dict, p: dict, fps: float, rev_of, ms) -> None:  # noqa: ANN001
     d["key"] = [d["kind"], d["rush"], ms(src)]
     d["rev"] = rev_of([d["kind"], d["frames"], d["f"]])
     d["_ord"] = [d["f0"]]
+
+
+def _move_anchor(d: dict, p: dict, fps: float, ms) -> None:  # noqa: ANN001
+    """Anchor a move or source-card fragment on the Take time of its first output frame."""
+    src = float(p["src0"]) + (int(d["f0"]) - int(p["f0"])) / fps
+    d["rush"] = str(p.get("rush", "main"))
+    d["src0"] = _round(src)
+    d["key"] = [d["kind"], d["rush"], ms(src)]
 
 
 def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head):  # noqa: ANN001, ANN202, PLR0913
@@ -753,6 +774,52 @@ def opaque_ranges(covered: list) -> list[tuple[int, int, str]]:
         if b - fade > a + fade:
             out.append((a + fade, b - fade, i))
     return out
+
+
+def split_around_cards(move: dict, opaque: list[tuple[int, int, str]], fps: float) -> list[dict]:
+    """Return the portions of ``move`` outside opaque source-card ranges, preserving its sampled path exactly."""
+    blocked = sorted(
+        (max(int(move["f0"]), a), min(int(move["f1"]), b), i)
+        for a, b, i in opaque
+        if i.startswith("card:") and a < int(move["f1"]) and int(move["f0"]) < b
+    )
+    if not blocked:
+        return [move]
+    visible = []
+    cursor = int(move["f0"])
+    for a, b, _i in blocked:
+        if cursor < a:
+            visible.append((cursor, a))
+        cursor = max(cursor, b)
+    if cursor < int(move["f1"]):
+        visible.append((cursor, int(move["f1"])))
+    source = move_segments([move])[0]
+    parts = []
+    ids = ", ".join(dict.fromkeys(i for _a, _b, i in blocked))
+    for n, (a, b) in enumerate(visible):
+        if b <= a:
+            continue
+        path = []
+        for frame in range(a, b):
+            scale, cx, cy = source.at(frame)
+            path.append([frame, _round(scale), _round(cx), _round(cy)])
+        part = dict(move)
+        part.update(
+            {
+                "f0": a,
+                "f1": b,
+                "out0": _round(float(move["out0"]) + (a - int(move["f0"])) / fps),
+                "out1": _round(float(move["out0"]) + (b - int(move["f0"])) / fps),
+                "scale0": path[0][1],
+                "scale1": path[-1][1],
+                "centre": [path[0][2:], path[-1][2:]],
+                **({"path": path, "ease": "linear"} if len(path) > 1 else {"ease": "hold"}),
+                "reason": f"{move['reason']}; split around source card ({ids})",
+                "_ord": [int(move["_ord"][0]), n],
+            }
+        )
+        parts.append(part)
+    return parts
 
 
 def hidden_cut(opaque: list[tuple[int, int, str]], f: int) -> str | None:

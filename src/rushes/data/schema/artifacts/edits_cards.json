@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.edits_cards/1",
+  "title": "Source-card entries and vetoes copied from edits.json",
+  "type": "object",
+  "required": ["schema", "cards"],
+  "properties": {
+    "schema": {"const": "rushes.edits_cards/1"},
+    "cards": {"type": "array", "items": {"type": "object"}}
+  },
+  "additionalProperties": false
+}

@@ -38,7 +38,7 @@ BUILTIN_DIR = DATA / "templates"
 RUNTIME_DIR = BUILTIN_DIR / "_runtime"
 FONTS_DIR = DATA / "fonts"  # bundled OFL fonts (Inter 400/700, OFL-inter.txt)
 ENGINE_FILES = ("fonts.css", "vars.js", "rushes-motion.js")  # written next to index.html by the engine
-KINDS = ("lower-third", "link-card", "chapter-card", "end-card", "subscribe")
+KINDS = ("lower-third", "link-card", "chapter-card", "end-card", "source-card", "subscribe")
 
 
 def resolve(name: str, extra: Iterable[Path | str] = ()) -> Path:

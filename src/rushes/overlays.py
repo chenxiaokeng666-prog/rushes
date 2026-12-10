@@ -83,6 +83,7 @@ def register(
     style: str | None = None,
     layer: str | None = None,
     fade: tuple[float, float] | None = None,
+    plate: dict | None = None,
     corner: str | None = None,
     reason: str | None = None,
     params: dict | None = None,
@@ -121,8 +122,13 @@ def register(
         extra["layer"] = str(layer)
     if fade:
         extra["fade"] = {"in": max(0.0, float(fade[0])), "out": max(0.0, float(fade[1]))}  # alpha fades, seconds
-        if ease and ease != "linear":
-            extra["fade"]["ease"] = ease  # smoothstep instead of a straight line
+    if plate:
+        extra["plate"] = {
+            "blur": max(0.0, min(100.0, float(plate.get("blur", 18.0)))),
+            "dim": max(0.0, min(1.0, float(plate.get("dim", 0.45)))),
+        }
+    if ease and ease != "linear" and "fade" in extra:
+        extra["fade"]["ease"] = ease  # smoothstep instead of a straight line
     if corner is not None:
         extra["corner"] = str(corner)
     if reason is not None:

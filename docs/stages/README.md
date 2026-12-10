@@ -25,6 +25,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | scan | safety | Looks for secrets and personal data in what the edit keeps. | Simple | [scan](scan.md) |
 | picture | picture | Plans layout, fit, denoise, LUT and grade. | Simple | [picture](picture.md) |
 | broll | picture | B-roll inserts: short clips (a screen recording, a data animation) over the A-roll where their phrases are spoken; the voice goes on, the speaker can sit in the camoverlay card over them. Each span a vetoable `broll:` decision. | Full (v0.3) | [broll](broll.md) |
+| cards | picture | Experimental, off by default: presents local HTML, screenshots, or Linux-only network captures as tilted, vetoable source cards with a word-timed marker, source caption and blurred A-roll plate. | Full (v0.3) | [cards](cards.md) |
 | layout | picture | Presenter appearances: the camera full frame for the hook, opinions, section edges and the close of a screen recording, the screen with the card elsewhere; whole sentences, a target share, every beat a vetoable, movable `layout:` decision. | Full (v0.3) | [layout](layout.md) |
 | audio | picture | Cuts, cleans and levels the voice to a loudness target; mixes the soundscape's music and ambience beds ([soundscape](soundscape.md)). | Full (with roadmap items) | [audio](audio.md) |
 | matte | picture | Soft subject alpha per kept piece with a face (matte port: BiRefNet or MediaPipe + temporal filter). Off by default. | Full (v0.2) | [matte](matte.md) |
@@ -50,7 +51,7 @@ Stages run in this order, most fundamental first.
 1. **source**: ingest, analyze.
 2. **words**: transcribe, retakes, plan, cut. These decide what is said and what is kept.
 3. **safety**: scan. It runs on what is kept, before any picture work.
-4. **picture**: picture, broll, audio, matte, skin, bokeh, moves, camoverlay, graphics, chapterstrip, captions, sfx, render. These build the master.
+4. **picture**: picture, broll, cards, layout, audio, matte, skin, bokeh, moves, camoverlay, graphics, chapterstrip, captions, sfx, render. These build the master.
 5. **gate**: qa. A failed gate stops the run.
 6. **derived**: package, thumbnails, shorts. `publish` is a separate command and never runs by itself.
 
@@ -73,12 +74,13 @@ rushes status <take>                            # stage table for a take
 A file named `edits.json` in the take folder lets a human or an agent override decisions without touching the profile:
 
 ```json
-{"cut": [12, 13], "keep": [4], "chapters": [{"id": 0, "title": "Intro"}, {"id": 21, "title": "Setup"}]}
+{"cut": [12, 13], "keep": [4], "chapters": [{"id": 0, "title": "Intro"}, {"id": 21, "title": "Setup"}], "cards": [{"phrase": "the field note", "url": "https://example.com/note", "screenshot": "sources/note.png"}]}
 ```
 
 - `cut`: sentence ids to drop from the edit (read by `cut`).
 - `keep`: sentence ids to keep even if a stage flagged them (read by `cut`; it wins over `cut` and over flags).
 - `chapters`: replaces generated chapters; ids are sentence ids (read by `plan`).
+- `cards`: adds explicit source phrase/URL mappings or vetoes one reviewed source card (read by `cards`).
 
 Sentence ids are the numbers in `work/transcript.txt` and `work/sentences.json`. The cache keys of `plan`, `cut` and `scan` include `edits.json`, so changing it re-runs them.
 

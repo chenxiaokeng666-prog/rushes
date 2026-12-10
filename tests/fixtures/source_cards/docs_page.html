@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="application-name" content="Example Docs">
+  <meta name="title" content="Profile layers">
+  <title>Profile layers — Example Docs</title>
+  <style>
+    body { margin: 0; color: #20242a; background: #fff; font: 17px/1.6 system-ui, sans-serif; }
+    header { padding: 18px 4%; color: #fff; background: #24324a; font-size: 20px; }
+    .layout { display: grid; grid-template-columns: 240px minmax(0, 760px); gap: 44px; width: 92%; margin: 34px auto; }
+    aside { color: #56606d; border-right: 1px solid #d9dee7; }
+    aside strong, aside span { display: block; margin: 10px 0; }
+    h1 { color: #172033; font-size: 36px; }
+    .note { padding: 14px 18px; background: #eef5ff; border-left: 4px solid #3874c8; }
+    pre { padding: 16px; overflow: hidden; color: #eef4ff; background: #172033; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <header>Example Docs <small> / Configuration</small></header>
+  <div class="layout">
+    <aside><strong>Configuration</strong><span>Profile layers</span><span>Validation</span><span>Commands</span></aside>
+    <main>
+      <h1>Profile layers</h1>
+      <p>Deterministic profile layers combine defaults with project settings in a fixed order.</p>
+      <div class="note">Unknown keys are rejected before a pipeline stage starts.</div>
+      <h2>Example</h2>
+      <pre>[output]
+width = 1920
+height = 1080</pre>
+    </main>
+  </div>
+</body>
+</html>

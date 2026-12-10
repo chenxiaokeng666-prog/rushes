@@ -665,6 +665,45 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"minimum": 0, "maximum": 1},
         ),
     },
+    "cards": {
+        "enabled": (
+            B,
+            "Experimental, off by default: show named local HTML, screenshot, or network page captures as tilted "
+            "source cards over a blurred, dim A-roll plate. Browser capture needs the optional cards extra and "
+            "Chromium; network capture is Linux-only.",
+            {},
+        ),
+        "tilt_deg": (F, "Clockwise source-card tilt in degrees.", {"minimum": 3, "maximum": 6}),
+        "min_s": (F, "Minimum source-card duration in seconds.", {"minimum": 3, "maximum": 6}),
+        "max_s": (F, "Maximum source-card duration in seconds.", {"minimum": 3, "maximum": 6}),
+        "accent": (
+            S,
+            "Marker-sweep accent as a six-digit CSS hex colour.",
+            {"pattern": "^#[0-9a-fA-F]{6}$"},
+        ),
+        "sources": (
+            L,
+            "Named sources: each entry has an HTTP(S) URL and the phrase that triggers its card. An optional local "
+            "html or screenshot path supplies offline material; without one, the URL is captured from the network "
+            "on Linux.",
+            {
+                "items": {
+                    "type": D,
+                    "additionalProperties": False,
+                    "required": ["url"],
+                    "not": {"required": ["html", "screenshot"]},
+                    "properties": {
+                        "url": {"type": S, "pattern": "^https?://"},
+                        "phrase": {"type": S, "minLength": 1},
+                        "trigger": {"type": S, "minLength": 1},
+                        "html": {"type": S, "minLength": 1},
+                        "screenshot": {"type": S, "minLength": 1},
+                    },
+                    "anyOf": [{"required": ["phrase"]}, {"required": ["trigger"]}],
+                }
+            },
+        ),
+    },
     "graphics": {
         "enabled": (
             B,

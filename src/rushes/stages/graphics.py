@@ -469,7 +469,7 @@ def _faces(ctx: Ctx, pieces: list[Piece], out0: float, out1: float, segs: list |
 
 
 # ------------------------------------------------------------------------------------------------- the stage
-_PRIOR_OVERLAY_OWNERS = frozenset({"broll", "camoverlay"})
+_PRIOR_OVERLAY_OWNERS = frozenset({"broll", "cards", "camoverlay"})
 
 
 def _overlay_files(ctx: Ctx) -> list[Path]:

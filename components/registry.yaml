@@ -1320,8 +1320,8 @@ components:
   - cpu
   notes: TRUE GAP. No open checker for caption CPS/line length, chapter rules (00:00, >=3, >=10 s), title<=100, description<=5000, tags<=500 chars, no < > in title/description, platform caption limits.
 - id: playwright
-  stage: thumbnail
-  name: Playwright (HTML/CSS template render)
+  stage: cards
+  name: Playwright (external page capture)
   repo: https://github.com/microsoft/playwright
   homepage: https://playwright.dev
   licence: Apache-2.0
@@ -1329,17 +1329,17 @@ components:
   licence_fit_for_core: core
   pinned_version: v1.65.2
   update_source:
-    type: npm
+    type: pypi
     id: playwright
-  install: npm i playwright && npx playwright install chromium
+  install: pip install 'rushes[cards]' && playwright install chromium
   used_by:
-  - thumbnail
-  fallback: Satori (MPL-2.0, 0.64.3) / Takumi (MIT/Apache) for fixed templates without a browser; HyperFrames still frame
+  - cards
+  fallback: skip source cards with a warning notice and the exact install command
   format_coverage:
   - all
   hardware_profiles:
   - cpu
-  notes: Real-photo cut-out (BiRefNet) + one focal object + <=4 words; layouts live in the user's profile.
+  notes: Fresh credential-free browser context per capture; 4K device scale, dark mode, timeout; cached by URL and date.
 - id: deepgaze-iie
   stage: thumbnail
   name: DeepGaze IIE (saliency)

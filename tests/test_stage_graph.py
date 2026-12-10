@@ -75,6 +75,12 @@ def test_render_waits_for_every_picture_layer(stages):
     assert _waits(g, "qa", "render")
 
 
+def test_render_waits_for_source_cards_when_enabled(stages):
+    prof = _profile("cards.enabled=true")
+    assert "work/cards/**" in stages["render"].need_list(prof)
+    assert _waits(stage_graph(prof, stages), "render", "cards")
+
+
 def test_concurrent_stages_never_write_the_same_file(stages):
     """Two stages may share a file in their footprints only when the graph orders them."""
     g = stage_graph(_profile(*PROFILES["picture"]), stages)

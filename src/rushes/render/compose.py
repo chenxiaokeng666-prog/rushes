@@ -307,6 +307,14 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         cur = "pip"
     for k, oid in enumerate(i for i in w.overlays if i not in S.redact):
         o = S.overlays[oid]
+        plate = o.get("plate") or {}
+        if plate:
+            sigma = float(plate.get("blur") or 0.0)
+            dim = float(plate.get("dim") or 0.0)
+            gain = max(0.0, 1.0 - dim)
+            blur = f",gblur=sigma={sigma:.3f}:steps=2" if sigma > 0 else ""
+            g.append(f"[{cur}]colorchannelmixer=rr={gain:.4f}:gg={gain:.4f}:bb={gain:.4f}{blur}[plate{k}]")
+            cur = f"plate{k}"
         clip = o.get("clip")
         if not clip or not Path(clip).exists():
             raise StageFailed(f"overlay {oid!r}: clip {clip!r} not found", fix="re-run the stage that registered the overlay")

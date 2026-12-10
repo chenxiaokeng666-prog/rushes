@@ -261,6 +261,17 @@ def test_a_cut_at_a_span_edge_or_in_its_crossfade_is_visible_and_stays_covered(s
     assert gates["moves_jump_cuts"]
 
 
+def test_a_move_crossing_a_source_card_is_split_around_its_opaque_interval():
+    base, _ = _mv_plan()
+    push = next(m for m in base.moves if m["kind"] == "push-in")
+    a, b = push["f0"] + 30, push["f0"] + 90
+    p, gates = _mv_plan([[a, b, "card:0123456789", 0]])
+    parts = [m for m in p.moves if m["kind"] == "push-in" and m["piece"] == push["piece"]]
+    assert [(m["f0"], m["f1"]) for m in parts] == [(push["f0"], a), (b, push["f1"])]
+    assert all(m["f1"] <= a or m["f0"] >= b for m in p.moves)
+    assert gates["moves_smooth"]
+
+
 def test_a_span_hiding_a_whole_piece_drops_its_move_and_exempts_only_its_hidden_cuts():
     base, _ = _mv_plan()
     p, gates = _mv_plan([[300, 800, "broll:x", 12]])  # opaque 312..788: cuts 360 and 720 hidden, punch-in inside

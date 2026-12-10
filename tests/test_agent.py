@@ -279,6 +279,17 @@ def test_agent_guard_refuses_egress_keys_in_non_builtin_layers(tmp_path, monkeyp
     assert profiles.load("talking-head").get("llm.provider") == "auto"  # built-in layers are trusted (loopback only)
 
 
+def test_agent_guard_refuses_source_card_keys_in_non_builtin_layers(tmp_path, monkeypatch):
+    from rushes import profiles
+
+    (tmp_path / "cards.toml").write_text('extends = "talking-head"\n[cards]\nenabled = true\naccent = "#112233"\n')
+    monkeypatch.setenv("RUSHES_PROFILE_SEARCH", "builtin,extra")
+    monkeypatch.setenv("RUSHES_AGENT_GUARD", "1")
+    with pytest.raises(profiles.ProfileError, match=r"cards\.enabled") as error:
+        profiles.load("cards", [str(tmp_path)])
+    assert "cards.accent" in str(error.value)
+
+
 @needs_mcp
 def test_root_and_cwd_profiles_cannot_reach_llm(tmp_path):
     """The re-review's attack: a root evil.toml setting llm.*, and a cwd/profiles shadow of talking-head."""
