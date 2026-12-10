@@ -58,7 +58,7 @@ class TrackChoice:
     candidates: list[dict] = field(default_factory=list)  # [{index, title, score, words}]
 
     def record(self, file: Path) -> dict:
-        from ..review_pack import decision_key  # noqa: PLC0415
+        from ..decision_id import decision_key  # noqa: PLC0415
 
         return {
             "file": file.name,
