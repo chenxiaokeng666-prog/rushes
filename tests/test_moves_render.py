@@ -37,8 +37,9 @@ def test_fast_graph_moves_only_the_main_picture():
     g = fastpath.video_graph(pieces, 30.0, plan, None, None, True, moves=segs)
     parts = g.split(";")
     moved = [p for p in parts if "perspective=" in p]
-    assert len(moved) == 1 and moved[0].startswith("[mm1]") and moved[0].endswith("[mp1]")
-    assert not any("perspective" in p for p in parts if "camcut" in p or p.startswith("[c"))
+    # one move on the joined main picture, after the picture plan (as in the window path), before the fit
+    assert len(moved) == 1 and moved[0].startswith("[cut]null,eq=contrast=1.02,perspective=") and moved[0].endswith("[in]")
+    assert not any("perspective" in p for p in parts if "camcut" in p or p.startswith(("[cs", "[1:v]")))
     # the move sits before the fit's scale and the camera overlay
     assert g.index("perspective=") < g.index("force_original_aspect_ratio") < g.index("overlay=")
 
@@ -93,3 +94,20 @@ def test_render_keys_on_moves_only_when_moves_are_placed(tmp_path):
     m |= {"scale1": 1.1, "centre": [[0.5, 0.45], [0.5, 0.45]], "ease": "hold", "reason": "test"}
     write_artifact(ctx.w("moves.json"), "moves", doc | {"style": "subtle", "moves": [m]})
     assert ctx.w("moves.json") in _inputs(ctx) and load_moves(ctx)[0].s0 == 1.1
+
+
+def test_fast_graph_move_runs_on_output_frames():
+    """The move after the concat counts output frames: a segment on frames 60-119 is active exactly there."""
+    pieces = frame_pieces([(0.0, 2.0), (3.0, 5.0)], 30.0)
+    g = fastpath.video_graph(pieces, 30.0, PLAN, None, None, False, moves=[Seg(60, 120, 1.1, 1.1, ease="hold")])
+    assert "between(in-1,60,119)" in g
+
+
+def test_shorts_ignore_the_moves():
+    """Shorts rebuild from the base pieces (PF6): their graph never carries a move, whatever moves.json holds."""
+    import inspect
+
+    from rushes.stages import shorts
+
+    src = inspect.getsource(shorts)
+    assert "load_moves" not in src and "load_segments" not in src and "moves=" not in src
