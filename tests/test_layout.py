@@ -461,3 +461,20 @@ def test_hook_pinned_after_a_long_lead_in():
     cfg = {"share": 0.2, "first_beat_s": 0.0, "max_s": 20.0, "hook_s": 10.0}
     res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
     assert res.appearances and res.appearances[0]["sids"][0] == res.units[0].sid, [a["out0"] for a in res.appearances]
+
+
+def test_a_stronger_spread_evens_the_gaps():
+    """screen-tutorial's spread 10: never a larger largest gap than spread 1, the share still in band, the hook kept."""
+    import random
+
+    for seed in range(4):
+        rnd = random.Random(seed)
+        words, sentences, pieces, runtime = take([(rnd.choice(CUED), rnd.uniform(2.5, 7.0)) for _ in range(30)])
+        cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "target_gap_s": 20.0, "max_screen_s": 40.0}
+        big = []
+        for spread in (1.0, 10.0):
+            res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "spread": spread})
+            aps = res.appearances
+            assert aps[0]["out0"] == 0.0 and abs(res.share - 0.33) <= 0.03 + 1e-9
+            big.append(max(b["out0"] - a["out1"] for a, b in zip(aps, aps[1:])))
+        assert big[1] <= big[0] + 1e-6, (seed, big)

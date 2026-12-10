@@ -80,7 +80,7 @@ The `base` defaults are a measured reference explainer's pattern: 11 % of the ru
 +/- 3 points), beats of 3 to 7.5 s (median about 5.4 s), a typical gap of 30 s and never more than 67 s, no two beats
 within 6 s, no beat before 45 s (the hook stays on the screen), one beat in the last 10 %, 0.25 s dissolves, chest-up
 framing (the face about 28 % of the frame height). A creator's own channel usually wants more of the creator:
-`screen-tutorial` sets `share = 0.33`, `first_beat_s = 0` (the presenter is the hook), `max_s = 20`, `target_gap_s = 20`, `max_screen_s = 40` (a third on the face, spread over the whole video) and the morph.
+`screen-tutorial` sets `share = 0.33`, `first_beat_s = 0` (the presenter is the hook), `max_s = 20`, `target_gap_s = 20`, `max_screen_s = 40`, `spread = 10` (a third on the face, evenly spread over the whole video) and the morph.
 
 ## Rendering
 

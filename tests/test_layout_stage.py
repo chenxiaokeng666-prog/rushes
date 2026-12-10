@@ -97,6 +97,8 @@ def test_profiles_off_in_base_and_on_in_screen_tutorial():
     assert base.get("layout.enabled") is False and base.get("layout.share") == 0.11 and base.get("layout.first_beat_s") == 45.0
     st = load("screen-tutorial", hardware="cpu")
     assert st.get("layout.enabled") is True and st.get("layout.share") == 0.33 and st.get("layout.first_beat_s") == 0.0
+    assert st.get("layout.spread") == 10.0 and st.get("layout.max_screen_s") == 40.0  # a third, spread evenly
+    assert base.get("layout.spread") == 1.0
 
 
 @ffmpeg_only
