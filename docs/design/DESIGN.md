@@ -318,8 +318,8 @@ No network is used by `rushes run` except an LLM endpoint the profile names (usu
 configures one, a **remote worker** (8.7). Model downloads, update checks and publishing are separate commands.
 
 The remote worker is the second, opt-in exception: with `RUSHES_REMOTE_URL` set in the environment (never in a
-profile; `hardware.remote = "off"` overrides it), engines with a GPU backend send their inputs, whole rush files
-included, to `python -m rushes.worker serve` on another machine and fetch the results. The token travels in an
+profile; `hardware.remote = "off"` overrides it), engines with a GPU backend send their inputs (whole rush files,
+except matting, which sends a lossless proxy of each range at the model's input size: protocol 2), to `python -m rushes.worker serve` on another machine and fetch the results. The token travels in an
 `Authorization` header over plain HTTP unless a TLS proxy sits in front of the worker, so the worker belongs on a
 trusted local network (ADR 0011 addendum, docs/remote-workers.md).
 
@@ -497,7 +497,7 @@ adds per-engine backend probes and a scheduler:
   running the same Rushes version, and the usual fallback moves to local backends when it is unreachable, busy or
   fails. The client resolves `"auto"` parameters against the device memory the worker's health reports, so cache keys
   and records name the concrete model. A run probes (and wakes) each worker at most once. This is a network exception
-  to 8.1: inputs, whole rush files included, are uploaded to the worker, and the bearer token crosses the network in
+  to 8.1: inputs (whole rush files; for matting a proxy of each range) are uploaded to the worker, and the bearer token crosses the network in
   plain HTTP unless a TLS proxy is in front (docs/remote-workers.md).
 
 ### 8.8 LLM provider

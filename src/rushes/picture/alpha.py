@@ -80,24 +80,29 @@ def guided_upsample(alpha_lo: np.ndarray, guide_hi: np.ndarray, r: int, eps: flo
     a = np.clip(np.asarray(alpha_lo, dtype=np.float32), 0.0, 1.0)
     g_hi = _luma(guide_hi)
     hi_shape = g_hi.shape
-    lo_shape = a.shape
-    g_lo = _block_mean(g_hi, lo_shape)
+    coef, off, mn, mx = guided_lo(a, _block_mean(g_hi, a.shape), r, eps)
+    q = _resize(coef, hi_shape) * g_hi + _resize(off, hi_shape)
+    lo = _resize(mn, hi_shape)
+    hi = _resize(mx, hi_shape)
+    return np.clip(q, lo, hi).astype(np.float32)
 
+
+def guided_lo(a: np.ndarray, g_lo: np.ndarray, r: int, eps: float) -> tuple[np.ndarray, ...]:
+    """The low-resolution half of `guided_upsample`: ``(coef, off, min3, max3)`` for a clipped alpha ``a`` and the
+    luma ``g_lo`` at its size; the full-resolution half is ``clip(R(coef) * luma + R(off), R(min3), R(max3))``."""
     size = 2 * int(r) + 1
 
     def box(x: np.ndarray) -> np.ndarray:
         return ndi.uniform_filter(x, size=size, mode="nearest")
 
+    a = np.asarray(a, dtype=np.float32)
     mi, mp = box(g_lo), box(a)
     cov = box(g_lo * a) - mi * mp
     var = box(g_lo * g_lo) - mi * mi
     coef = cov / (var + np.float32(eps))
     off = mp - coef * mi
     coef, off = box(coef), box(off)
-    q = _resize(coef, hi_shape) * g_hi + _resize(off, hi_shape)
-    lo = _resize(ndi.minimum_filter(a, size=3, mode="nearest"), hi_shape)
-    hi = _resize(ndi.maximum_filter(a, size=3, mode="nearest"), hi_shape)
-    return np.clip(q, lo, hi).astype(np.float32)
+    return coef, off, ndi.minimum_filter(a, size=3, mode="nearest"), ndi.maximum_filter(a, size=3, mode="nearest")
 
 
 def temporal_filter(alphas: Iterable[np.ndarray], lumas: Iterable[np.ndarray], strength: float) -> Iterator[np.ndarray]:
@@ -130,3 +135,267 @@ def feather(alpha: np.ndarray, px: float) -> np.ndarray:
     if px <= 0:
         return a
     return np.clip(ndi.gaussian_filter(a, sigma=float(px), mode="nearest"), 0.0, 1.0).astype(np.float32)
+
+
+# ------------------------------------------------------------------------------------------------- tiled, streaming
+TILE = 64  # px per side of a `MattePost` tile (measured at 4K: 64 beats 128 and 256 with 4-8 threads)
+
+
+def _quant(a: np.ndarray) -> np.ndarray:
+    """`rushes.engines.matte.write_alpha`'s quantisation of a 0..1 float map to uint16."""
+    return np.rint(np.clip(a, 0.0, 1.0) * 65535.0).astype("<u2")
+
+
+def _window_reduce(op, x: np.ndarray, rwin: np.ndarray, cwin: np.ndarray, pad: float) -> np.ndarray:  # noqa: ANN001
+    """``op`` (np.minimum / np.maximum) over ``x[ra:rb+1, ca:cb+1]`` for every pair of row and column windows (inclusive,
+    possibly overlapping): reduceat over interleaved start / end indices, keeping the even results."""
+    xp = np.pad(np.asarray(x, np.float32), ((0, 1), (0, 1)), constant_values=pad)
+    ri = np.stack([rwin[:, 0], rwin[:, 1] + 1], axis=1).ravel()
+    ci = np.stack([cwin[:, 0], cwin[:, 1] + 1], axis=1).ravel()
+    rows = op.reduceat(xp, ri, axis=0)[::2]
+    return op.reduceat(rows, ci, axis=1)[:, ::2]
+
+
+class MattePost:
+    """`guided_upsample` -> `temporal_filter` -> `feather` -> 16-bit quantisation, one frame at a time, in tiles.
+
+    The same result as the three functions applied to whole frames (`rushes.engines.matte.run_matte` before 0.3.0rc2),
+    much faster at 4K:
+
+    - A tile whose result is provably constant is filled, not computed. It is constant when the 3x3 min and max of the
+      low-resolution matte under its bilinear taps are one value ``c``: the guided result is clamped to ``[c, c]``; if
+      the previous frame's tile was ``c`` too, the temporal blend gives ``c``, and a Gaussian of a constant region is
+      that constant. Most of a frame (solid subject, empty background) is such tiles.
+    - The other tiles are gathered into stacks (border tiles padded by repeating the edge, which is the filters'
+      ``nearest`` mode) and computed with a few large array operations per chunk of tiles, chunks in parallel on
+      ``pool`` (large numpy and scipy operations release the GIL; per-tile calls would not scale).
+
+    Exactness: the guided upsample and the feather run the same float32 operations per element (the bilinear taps of
+    `_resize`, column pass then row pass; the Gaussian's row pass then column pass with a full halo), so they are
+    bit-identical. The temporal filter's 9x9 box blur is `scipy.ndimage.uniform_filter`, a running sum whose rounding
+    depends on where a line starts, so a tile's blur can differ from the whole frame's in the last float32 bit: an
+    output sample moves by at most one 16-bit level (tested)."""
+
+    def __init__(
+        self,
+        hi_shape: tuple[int, int],
+        lo_shape: tuple[int, int],
+        r: int,
+        eps: float,
+        strength: float,
+        px: float,
+        pool=None,  # noqa: ANN001 - a concurrent.futures executor, or None (all here)
+        tile: int = TILE,
+        timings: dict[str, float] | None = None,
+        chunks: int = 0,
+    ):
+        self.hi, self.lo = tuple(hi_shape), tuple(lo_shape)
+        self.r, self.eps = int(r), float(eps)
+        self.s = float(np.clip(strength, 0.0, 1.0))
+        self.px = float(px)
+        self.rad = int(4.0 * self.px + 0.5) if self.px > 0 else 0  # gaussian_filter's radius (truncate 4.0)
+        self.halo_t = _MOTION_BLUR // 2
+        self.pool = pool
+        self.chunks = int(chunks) or (getattr(pool, "_max_workers", 1) * 2 if pool is not None else 1)
+        self.tile = T = max(16, int(tile), self.rad, self.halo_t)  # a feather halo reaches the next tiles only
+        H, W = self.hi
+        lh, lw = self.lo
+        self.interp = self.lo != self.hi  # `_resize` interpolates unless the shapes are equal
+        if self.interp:
+            self.r0, self.r1, self.rw = _axis_weights(lh, H)
+            self.c0, self.c1, self.cw = _axis_weights(lw, W)
+        self.ys = list(range(0, H, T))
+        self.xs = list(range(0, W, T))
+        if self.interp:  # low-resolution rows / columns each tile's taps read (inclusive)
+            self.lo_rows = [(int(self.r0[y]), int(self.r1[min(y + T, H) - 1])) for y in self.ys]
+            self.lo_cols = [(int(self.c0[x]), int(self.c1[min(x + T, W) - 1])) for x in self.xs]
+        else:
+            self.lo_rows = [(y, min(y + T, H) - 1) for y in self.ys]
+            self.lo_cols = [(x, min(x + T, W) - 1) for x in self.xs]
+        self._rwin = np.array(self.lo_rows, np.intp)
+        self._cwin = np.array(self.lo_cols, np.intp)
+        self.prev_l: np.ndarray | None = None
+        self.prev_a: np.ndarray | None = None
+        self.prev_c: dict[tuple[int, int], float] = {}
+        self.t = timings if timings is not None else {}
+        self.computed = 0  # tiles computed in the feather pass (the rest filled), for the profile
+        self.tiles = 0
+
+    def _add(self, k: str, dt: float) -> None:
+        self.t[k] = self.t.get(k, 0.0) + dt
+
+    def _chunked(self, fn, keys: list) -> list:  # noqa: ANN001
+        """``fn(chunk)`` over ``keys`` split into chunks, on the pool; results in order."""
+        if not keys:
+            return []
+        n = max(1, min(self.chunks, len(keys)))
+        step = -(-len(keys) // n)
+        parts = [keys[i : i + step] for i in range(0, len(keys), step)]
+        if self.pool is None or len(parts) == 1:
+            return [fn(p) for p in parts]
+        return list(self.pool.map(fn, parts))
+
+    def g_lo(self, luma: np.ndarray) -> np.ndarray:
+        """The luma at the low resolution, as `guided_upsample` takes it (`_block_mean`). Thread-safe."""
+        return _block_mean(np.asarray(luma, np.float32), self.lo)
+
+    def _flat(self, mn: np.ndarray, mx: np.ndarray) -> dict[tuple[int, int], float | None]:
+        """Per tile, the constant ``c`` its guided result is clamped to (min3 == max3 == c over its taps), else None."""
+        lo_min = _window_reduce(np.minimum, mn, self._rwin, self._cwin, np.inf)
+        hi_max = _window_reduce(np.maximum, mx, self._rwin, self._cwin, -np.inf)
+        same = lo_min == hi_max
+        return {(i, j): (float(lo_min[i, j]) if same[i, j] else None) for i in range(len(self.ys)) for j in range(len(self.xs))}
+
+    def _idx(self, keys: list[tuple[int, int]], halo: int) -> tuple[np.ndarray, np.ndarray]:
+        """Row and column indices (n, T + 2 halo) of each tile and its halo, clamped to the frame (``nearest``)."""
+        T, (H, W) = self.tile, self.hi
+        off = np.arange(-halo, T + halo)
+        ry = np.clip(np.array([self.ys[i] for i, _ in keys])[:, None] + off, 0, H - 1)
+        cx = np.clip(np.array([self.xs[j] for _, j in keys])[:, None] + off, 0, W - 1)
+        return ry, cx
+
+    def _gather(self, img: np.ndarray, ry: np.ndarray, cx: np.ndarray) -> np.ndarray:
+        """The tiles ``img[ry[k]][:, cx[k]]`` stacked (one vectorised take: per-tile Python loops would hold the GIL)."""
+        return np.take(img.reshape(-1), ry[:, :, None] * img.shape[1] + cx[:, None, :])
+
+    def _valid(self, keys: list[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray]:
+        """Per tile, the mask of its pixels inside the frame (border tiles are padded) and their flat frame indices."""
+        T, (H, W) = self.tile, self.hi
+        off = np.arange(T)
+        ry = np.array([self.ys[i] for i, _ in keys])[:, None] + off
+        cx = np.array([self.xs[j] for _, j in keys])[:, None] + off
+        mask = (ry < H)[:, :, None] & (cx < W)[:, None, :]
+        flat = ry[:, :, None] * W + cx[:, None, :]
+        return mask, flat[mask]
+
+    def _put(self, dst: np.ndarray, keys: list[tuple[int, int]], vals: np.ndarray) -> np.ndarray:
+        """Write each tile's pixels inside the frame into ``dst``; returns the mask (tile padding left out)."""
+        mask, flat = self._valid(keys)
+        dst.reshape(-1)[flat] = vals[mask]
+        return mask
+
+    def push(self, alpha_lo: np.ndarray, luma: np.ndarray, g_lo: np.ndarray | None = None) -> np.ndarray:
+        """The next frame's quantised alpha (uint16, ``hi_shape``) for a low-resolution alpha and the frame's luma."""
+        import time  # noqa: PLC0415
+
+        t0 = time.perf_counter()
+        a = np.clip(np.asarray(alpha_lo, dtype=np.float32), 0.0, 1.0)
+        l = np.asarray(luma, dtype=np.float32)
+        if g_lo is None:
+            g_lo = self.g_lo(l)
+        coef, off, mn, mx = guided_lo(a, g_lo, self.r, self.eps)
+        maps = np.stack([coef, off, mn, mx], axis=-1)  # (lo_h, lo_w, 4): one gather per bilinear tap
+        flat = self._flat(mn, mx)
+        H, W = self.hi
+        first = self.prev_a is None
+        out = np.empty(self.hi, np.float32)
+        keys = [(i, j) for i in range(len(self.ys)) for j in range(len(self.xs))]
+        consts: dict[tuple[int, int], float] = {}
+        todo = []
+        for ij in keys:
+            c = flat[ij]
+            if c is not None and (first or self.prev_c.get(ij) == c):
+                consts[ij] = c
+            else:
+                todo.append(ij)
+        for ij, c in consts.items():
+            i, j = ij
+            out[self.ys[i] : self.ys[i] + self.tile, self.xs[j] : self.xs[j] + self.tile] = np.float32(c)
+        self._add("lo", time.perf_counter() - t0)
+        h = 0 if first else self.halo_t
+        prev_l, prev_a = self.prev_l, self.prev_a
+
+        def stage1(chunk: list[tuple[int, int]]) -> tuple[list, float, float]:
+            s0 = time.perf_counter()
+            ry, cx = self._idx(chunk, h)
+            iy, ix = (ry[:, h : h + self.tile], cx[:, h : h + self.tile]) if h else (ry, cx)
+            if self.interp:  # `_resize`: column pass on the two tap rows, then the row pass, per element
+                r0, r1, rw = self.r0[iy][:, :, None], self.r1[iy][:, :, None], self.rw[iy][:, :, None, None]
+                c0, c1, cw = self.c0[ix][:, None, :], self.c1[ix][:, None, :], self.cw[ix][:, None, :, None]
+                lw = maps.shape[1]
+                flat4 = maps.reshape(-1, 4)
+                top = np.take(flat4, r0 * lw + c0, axis=0)
+                d = np.take(flat4, r0 * lw + c1, axis=0)
+                d -= top
+                d *= cw
+                top += d
+                bot = np.take(flat4, r1 * lw + c0, axis=0)
+                d = np.take(flat4, r1 * lw + c1, axis=0)
+                d -= bot
+                d *= cw
+                bot += d
+                bot -= top
+                bot *= rw
+                top += bot
+                m = top
+            else:
+                m = maps[iy[:, :, None], ix[:, None, :]]
+            lt = self._gather(l, iy, ix)
+            q = m[..., 0] * lt + m[..., 1]
+            at = np.clip(q, m[..., 2], m[..., 3]).astype(np.float32)
+            s1 = time.perf_counter()
+            at = np.clip(at, 0.0, 1.0)  # temporal_filter's own clip (a no-op here, kept for parity)
+            if first:
+                ot = at
+            else:
+                diff = np.abs(self._gather(l, ry, cx) - self._gather(prev_l, ry, cx))
+                dd = ndi.uniform_filter(diff, size=(1, _MOTION_BLUR, _MOTION_BLUR), mode="nearest")[:, h:-h, h:-h]
+                w = np.clip(_W_MIN + _W_GAIN * dd, _W_MIN, 1.0)
+                w = 1.0 - self.s * (1.0 - w)
+                pa = self._gather(prev_a, iy, ix)
+                ot = np.clip(pa + w * (at - pa), 0.0, 1.0).astype(np.float32)
+            mask = self._put(out, chunk, ot)
+            v = np.where(mask, ot, ot[:, :1, :1])  # the padding takes the tile's first pixel, always inside
+            v0, v1 = v.min(axis=(1, 2)), v.max(axis=(1, 2))
+            res = [float(x) if x == y else None for x, y in zip(v0.tolist(), v1.tolist())]
+            return res, s1 - s0, time.perf_counter() - s1
+
+        for chunk_res in self._chunked(lambda c: (c, stage1(c)), todo):
+            chunk, (res, tu, tt) = chunk_res
+            self._add("upsample", tu)
+            self._add("temporal", tt)
+            for ij, c in zip(chunk, res):
+                if c is not None:
+                    consts[ij] = c
+        q16 = np.empty(self.hi, "<u2")
+        ni, nj = len(self.ys), len(self.xs)
+        cache: dict[float, np.ndarray] = {}
+        fill, todo2 = [], []
+        for ij in keys:
+            i, j = ij
+            c = consts.get(ij)
+            if c is not None and all(
+                consts.get((a_, b_)) == c
+                for a_ in range(max(0, i - 1), min(ni, i + 2))
+                for b_ in range(max(0, j - 1), min(nj, j + 2))
+            ):
+                fill.append((ij, c))
+            else:
+                todo2.append(ij)
+        for ij, c in fill:
+            if c not in cache:  # a Gaussian of a constant region, exactly as gaussian_filter computes it
+                one = np.full((1, 1), np.float32(c), np.float32)
+                if self.px > 0:
+                    one = np.clip(ndi.gaussian_filter(one, sigma=self.px, mode="nearest"), 0.0, 1.0).astype(np.float32)
+                cache[c] = _quant(one)[0, 0]
+            i, j = ij
+            q16[self.ys[i] : self.ys[i] + self.tile, self.xs[j] : self.xs[j] + self.tile] = cache[c]
+
+        def stage2(chunk: list[tuple[int, int]]) -> float:
+            s0 = time.perf_counter()
+            hf = self.rad
+            ry, cx = self._idx(chunk, hf)
+            blk = self._gather(out, ry, cx)
+            if self.px > 0:
+                g = ndi.gaussian_filter(blk, sigma=(0.0, self.px, self.px), mode="nearest")
+                ft = np.clip(g[:, hf : hf + self.tile, hf : hf + self.tile], 0.0, 1.0).astype(np.float32)
+            else:
+                ft = blk
+            self._put(q16, chunk, _quant(ft))
+            return time.perf_counter() - s0
+
+        self._add("feather", float(sum(self._chunked(stage2, todo2))))
+        self.tiles += len(keys)
+        self.computed += len(todo2)
+        self.prev_l, self.prev_a, self.prev_c = l, out, consts
+        return q16

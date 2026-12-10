@@ -291,17 +291,18 @@ def test_short_engine_name_resolves_to_the_family_id(ctx_factory, fake_matte):
 
 @ffmpeg_only
 def test_matte_pipeline_streams_frames(tmp_path):
-    """Memory does not grow with the range: frames go one by one from the decoder into the FFV1 pipe."""
+    """Memory does not grow with the range: frames stream from the decoder into the FFV1 pipe, at most a bounded window
+    of them in flight (the pipeline's look-ahead), so both ranges are longer than the window."""
     import tracemalloc
 
     from rushes.engines import EngineCtx
 
     graph = "testsrc2=size=480x270:rate=30"
     clip = tmp_path / "long.mp4"
-    _ff("-f", "lavfi", "-i", graph, "-t", 2, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", clip)
+    _ff("-f", "lavfi", "-i", graph, "-t", 5, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", clip)
     eng = fake_engine()
     peaks = []
-    for n in (8, 56):
+    for n in (48, 144):
         scratch = tmp_path / f"s{n}"
         scratch.mkdir()
         tracemalloc.start()
@@ -310,7 +311,7 @@ def test_matte_pipeline_streams_frames(tmp_path):
         tracemalloc.stop()
         assert res.frames == n
     frame = 480 * 270 * 4  # one float32 alpha
-    assert peaks[1] < peaks[0] + 4 * frame, peaks  # 48 more frames would add 48 alphas (and lumas) if kept
+    assert peaks[1] < peaks[0] + 4 * frame, peaks  # 96 more frames would add 96 alphas (and lumas) if kept
 
 
 _PEAK = """
@@ -770,3 +771,91 @@ def test_refine_harm_gates():
     tiles = {"pieces": {"0000": base | {"refine": "colour", "refine_area_loss": 0.0, "refine_blockiness": 3.2}}}
     gates, info = matte_gates(tiles, 0.01, 0.02)
     assert not gates["matte_refine_blocks"] and info["matte"]["refine_blocky"] == ["0000"]
+
+
+# ------------------------------------------------------------------------------------------------- W43: fast path
+def _old_run_matte(req, infer, work_width, strength, q16=False):
+    """`run_matte` as it was before 0.3.0rc2 (whole frames, one at a time), as the reference for the fast path."""
+    from rushes.engines.face import display_size
+    from rushes.engines.matte import FEATHER_PX_AT_1080P, GUIDED_EPS, GUIDED_R_DIV, decode_range, low_size, luma, resize
+    from rushes.picture.alpha import feather, guided_upsample, temporal_filter
+
+    W, H = display_size(req.rush)
+    lo = low_size((W, H), work_width)
+    r = max(2, round(lo[0] / GUIDED_R_DIV))
+    px = FEATHER_PX_AT_1080P * W / 1920.0
+    ups, ys = [], []
+    for rgb in decode_range(req.rush, req.f0, req.f1, req.fps):
+        y = luma(rgb)
+        a = np.clip(resize(infer(rgb), lo), 0.0, 1.0)
+        if q16:  # the 16-bit grid the fast path puts it on
+            a = np.rint(a * 65535.0).astype("<u2").astype(np.float32) / np.float32(65535)
+        ups.append(guided_upsample(a, y, r, GUIDED_EPS))
+        ys.append(y)
+    return [np.rint(np.clip(feather(a, px), 0.0, 1.0) * 65535.0).astype("<u2") for a in temporal_filter(ups, ys, strength)]
+
+
+@ffmpeg_only
+@pytest.mark.parametrize("pattern", ["disc", "luma"])
+def test_fast_run_matte_matches_the_old_path(tmp_path, monkeypatch, pattern):
+    """The pipelined, tiled `run_matte` against the old whole-frame loop on a synthetic clip. The one deliberate change
+    is the low-resolution alpha on the 16-bit grid (as it crosses the wire to and from a remote worker), which moves an
+    output sample by at most 10 16-bit levels (1.5e-4; the guided filter amplifies a 7.6e-6 step by at most
+    1 + 1 / (2 sqrt(eps)) = 16.8); the tiled post-processing itself adds at most 1 level."""
+    from rushes.engines import EngineCtx
+    from rushes.engines.matte import luma
+
+    monkeypatch.setenv("RUSHES_MATTE_THREADS", "3")
+    clip = tmp_path / "c.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=size=480x270:rate=30", "-t", 1, "-c:v", "libx264", "-preset", "ultrafast", clip)
+    req = MatteReq(clip, 2, 26, FPS)
+    res = fake_engine(pattern).fn(req, EngineCtx("cpu", tmp_path, {"temporal": 0.6}, lambda s: None))
+    got = list(read_alpha(res.alpha, raw=True))
+
+    def disc(rgb):
+        h, w = rgb.shape[:2]
+        yy, xx = np.mgrid[0:h, 0:w]
+        return ((((xx - w / 2) / (0.2 * w)) ** 2 + ((yy - h / 2) / (0.4 * h)) ** 2) <= 1).astype(np.float32)
+
+    infer = luma if pattern == "luma" else disc
+    old = _old_run_matte(req, infer, 160, 0.6)
+    q16 = _old_run_matte(req, infer, 160, 0.6, q16=True)
+    assert len(got) == len(old) == 24
+    for g, o, q in zip(got, old, q16):
+        d = np.abs(g.astype(np.int32) - o.astype(np.int32))
+        assert d.max() <= 10, d.max()
+        assert np.abs(g.astype(np.int32) - q.astype(np.int32)).max() <= 1
+
+
+@pytest.mark.parametrize(
+    ("H", "W", "lo"), [(2160, 3840, (360, 640)), (90, 160, (45, 80)), (100, 150, (37, 64)), (64, 64, (64, 64))]
+)
+def test_luma_lo_matches_whole_frame_luma_and_block_mean(H, W, lo):
+    from rushes.engines.matte import luma, luma_lo
+    from rushes.picture.alpha import _block_mean
+
+    rgb = np.random.default_rng(1).integers(0, 256, (H, W, 3), dtype=np.uint8)
+    y, g = luma_lo(rgb, lo)
+    ref = luma(rgb)
+    assert np.array_equal(y, ref) and np.array_equal(g, _block_mean(ref, lo))
+
+
+@ffmpeg_only
+def test_mediapipe_parallel_segmenters_match_one(tmp_path, monkeypatch):
+    """The segmenters run in IMAGE mode (no state between frames), so three in parallel give exactly the frames, in
+    order, that one gives."""
+    from rushes.engines import EngineCtx
+    from rushes.engines import matte_mediapipe as mm
+
+    if mm.unavailable_reason():
+        pytest.skip(mm.unavailable_reason())
+    clip = tmp_path / "moving.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-t", 1, "-c:v", "libx264", "-preset", "ultrafast", clip)
+    outs = []
+    for n in (1, 3):
+        monkeypatch.setattr(mm, "SEGMENTERS", n)
+        scratch = tmp_path / f"n{n}"
+        scratch.mkdir()
+        res = mm.mediapipe_matte.fn(MatteReq(clip, 0, 24, FPS), EngineCtx("cpu", scratch, {"temporal": 0.6}, lambda s: None))
+        outs.append([a.tobytes() for a in read_alpha(res.alpha, raw=True)])
+    assert len(outs[0]) == 24 and outs[0] == outs[1]

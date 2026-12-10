@@ -9,19 +9,25 @@ is gaming) or fails on its GPU, the run moves on to the local backends, CPU last
 The wire protocol mirrors the subprocess protocol (JSON lines, files for bulk data), over HTTP:
 
     GET    /v1/ping                         -> {"ok": true}                          (no token: a liveness check)
-    GET    /v1/health                       -> {"rushes_worker": 1, "version", "busy", "machine",
+    GET    /v1/health                       -> {"rushes_worker": 2, "version", "busy", "machine",
                                                 "engines": {id: {version, backends}}, "device_memory_gb": {backend: GB}}
     HEAD   /v1/blobs/<sha256>               -> 200 if the worker has the file, 404 if not
     PUT    /v1/blobs/<sha256>?offset=N[&final=1]  body = the next chunk; final checks the sha256
-    POST   /v1/run   {"rushes_worker": 1, "engine", "backend", "params", "req"}
+    POST   /v1/run   {"rushes_worker": 2, "engine", "backend", "params", "req"}
            -> JSON lines: {"log": "..."} ... then {"ok": true, "job", "res"} or {"ok": false, "error": {kind, message}}
     GET    /v1/jobs/<job>/files/<relpath>   -> a result file
     DELETE /v1/jobs/<job>
 
 Every request but ping carries ``Authorization: Bearer <token>``. Inputs travel once: a file in the request is uploaded
-under its sha256 (in chunks, so proxies never hold a whole rush) and reused by later ranges. Requests and results are
+under its sha256 (in chunks, so proxies never hold a whole file) and reused by later ranges. Requests and results are
 dataclasses; ``Path`` fields become ``{"$blob": sha, "name"}`` going out and ``{"$file": relpath}`` coming back, and
 the client downloads result files into the engine's scratch folder, so the result looks exactly like a local one.
+
+Protocol 2: an engine may split its work (``remote_split``). ``matte/birefnet`` does: the client makes a lossless
+proxy of just the requested range (each frame as the model is given it: squashed to the model's S x S input) and
+sends a ``rushes.engines.matte:MatteLowReq``; the worker returns the 16-bit low-resolution alpha, and the client lifts
+it onto its own full-resolution frames (guided upsample, temporal filter, feather, encode). Whole rush files are no
+longer sent for it. A protocol 1 worker or client refuses the other at the health check (a clear protocol error).
 
 The worker must run the same engine **version** (it is part of the cache fingerprint); a mismatch fails the probe.
 A remote GPU result counts as the ``gpu`` backend class, like a local GPU result (ADR 0011).
@@ -79,7 +85,7 @@ from ..contract import RushesError
 from ..util import log, user_cache_dir
 from .ports import ENGINE_BACKENDS, ENGINE_ERROR_KINDS, Engine, EngineCtx, EngineError, Manifest
 
-PROTOCOL = 1
+PROTOCOL = 2  # 2 (0.3.0rc2): matte/birefnet sends a proxy and gets the low-resolution alpha back (MatteLowReq)
 PREFIX = "remote:"
 CHUNK_BYTES = 32 << 20
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -976,13 +982,25 @@ class RemoteEngine:
             raise
 
     def _run_remote(self, req: Any, ctx: EngineCtx, wait_s: int) -> Any:
+        """Send ``req`` to the worker. An engine with a ``remote_split`` (``matte/birefnet``) sends its own, smaller
+        request through it instead (only the proxy and the low-resolution result cross the network)."""
+        split = getattr(self.inner, "remote_split", None)
+        if callable(split):
+            return split(req, ctx, lambda r, timings: self._send(r, ctx, wait_s, timings))
+        return self._send(req, ctx, wait_s, None)
+
+    def _send(self, req: Any, ctx: EngineCtx, wait_s: int, timings: Any) -> Any:
+        """``timings`` (a `rushes.engines.matte.Timings` or None) gets the upload and download seconds."""
         m = self.manifest
         blobs: dict[str, Path] = {}
         wire = encode_value(req, blobs)
+        t0 = time.perf_counter()
         for sha, path in blobs.items():
             if not self.client.has_blob(sha):
                 ctx.log(f"uploading {path.name} ({path.stat().st_size / 1e6:.1f} MB) to the remote worker")
                 self.client.put_blob(sha, path)
+        if timings is not None:
+            timings.add("upload", time.perf_counter() - t0)
         msg = {
             "rushes_worker": PROTOCOL,
             "engine": m.id,
@@ -1011,7 +1029,11 @@ class RemoteEngine:
                     self.client.get_file(job, rel.as_posix(), local)
                 return local
 
-            return decode_value(r.get("res"), fetch, self.trusted)
+            t1 = time.perf_counter()
+            res = decode_value(r.get("res"), fetch, self.trusted)
+            if timings is not None:
+                timings.add("download", time.perf_counter() - t1)
+            return res
         finally:
             self.client.delete_job(job)
 

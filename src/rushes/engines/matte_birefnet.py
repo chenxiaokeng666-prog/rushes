@@ -6,10 +6,16 @@ addendum), or one named explicitly, which always wins: ``hr-matting`` (2048 px s
 ONNX exports (``rushes models fetch birefnet-general-lite``). rembg is not used: its default model (BRIA RMBG) is
 non-commercial and it downloads its own weights; neither may ever happen implicitly (ADR 0009).
 
-Per frame: the RGB frame squashed to the model's square input, ImageNet-normalised, one inference, a sigmoid, then
+Per frame: the RGB frame squashed to the model's square input, ImageNet-normalised, one inference, a sigmoid
+(`birefnet_model`; the CPU steps run on a thread pool so the session never waits), then
 `rushes.engines.matte.run_matte` restores the aspect ratio at the model's width (at most the source width), lifts the
 matte onto the full-resolution luma and smooths it over time. Needs the ``matte`` extra (onnxruntime). The ONNX
 session is kept between pieces and released at the end of the stage (`rushes.engines.matte.release_models`).
+
+On a remote worker (protocol 2) only the squashed S x S frames travel, as a lossless proxy made by the client, and
+only the low-resolution alpha comes back (`rushes.engines.matte.run_matte_remote`); the client lifts it onto its own
+full-resolution frames. The session's providers are logged with every piece; a GPU backend that onnxruntime cannot
+really run on is ``unavailable`` (`rushes.hardware.ort_session`), never a silent CPU run.
 """
 
 from __future__ import annotations
@@ -21,7 +27,22 @@ from pathlib import Path
 
 import numpy as np
 
-from .matte import MATTE, OVERLAP_S, TEMPORAL, Infer, MatteReq, MatteRes, on_release, run_matte
+from .matte import (
+    MATTE,
+    OVERLAP_S,
+    TEMPORAL,
+    Infer,
+    MatteLowReq,
+    MatteLowRes,
+    MatteReq,
+    MatteRes,
+    Model,
+    on_release,
+    prep,
+    run_matte,
+    run_matte_low,
+    run_matte_remote,
+)
 from .ports import EngineCtx, EngineError
 
 # params.model -> registry model id; the sha256 prefix pins the weights into the engine fingerprint
@@ -107,21 +128,48 @@ def _session(model: str, backend: str):  # noqa: ANN202
 on_release(_session.cache_clear)
 
 
-def birefnet_infer(sess, default_size: int = 1024) -> tuple[Infer, int]:  # noqa: ANN001
-    """(``rgb (H, W, 3) uint8 -> alpha (S, S) float32``, S) for a BiRefNet session with a square input S: the one the
-    model declares, else ``default_size`` (the model's `INPUT_SIZE`)."""
-    from PIL import Image  # noqa: PLC0415
-
+def birefnet_model(sess, default_size: int = 1024) -> tuple[Model, int]:  # noqa: ANN001
+    """(`Model`, S) for a BiRefNet session with a square input S (the one the model declares, else ``default_size``,
+    the model's `INPUT_SIZE`). The model is given the frame already squashed to S x S (``in_size``); ``pre`` normalises
+    it (ImageNet), ``run`` is one inference, ``post`` the sigmoid: the CPU steps run on the matte pool, so the session
+    (the GPU) never waits for them. The exports have a fixed batch of 1, so frames go one by one."""
     inp = sess.get_inputs()[0]
     size = int(inp.shape[-1]) if isinstance(inp.shape[-1], int) else int(default_size)
 
-    def infer(rgb: np.ndarray) -> np.ndarray:
-        x = np.asarray(Image.fromarray(rgb).resize((size, size), Image.BILINEAR), np.float32) / np.float32(255)
-        x = ((x - _MEAN) / _STD).transpose(2, 0, 1)[None]
-        out = sess.run(None, {inp.name: np.ascontiguousarray(x, np.float32)})[0][0, 0]
+    def pre(rgb: np.ndarray) -> np.ndarray:
+        x = np.asarray(rgb, np.float32) / np.float32(255)
+        return np.ascontiguousarray(((x - _MEAN) / _STD).transpose(2, 0, 1)[None], np.float32)
+
+    def run(x: np.ndarray) -> np.ndarray:
+        return sess.run(None, {inp.name: x})[0][0, 0]
+
+    def post(out: np.ndarray) -> np.ndarray:
         return (1.0 / (1.0 + np.exp(-out))).astype(np.float32)
 
+    return Model(run=run, pre=pre, post=post), size
+
+
+def birefnet_infer(sess, default_size: int = 1024) -> tuple[Infer, int]:  # noqa: ANN001
+    """(``rgb (H, W, 3) uint8 -> alpha (S, S) float32``, S): `birefnet_model` as one call on a frame of any size."""
+    model, size = birefnet_model(sess, default_size)
+
+    def infer(rgb: np.ndarray) -> np.ndarray:
+        return model.post(model.run(model.pre(prep(rgb, (size, size)))))
+
     return infer, size
+
+
+def _name(ctx: EngineCtx) -> str:
+    name = str(ctx.params.get("model") or "")
+    if name == "auto":  # BoundEngine.params resolves it; a direct call (tests, plugins) resolves here
+        name = auto_model(ctx.backend)[0]
+    if name not in MODELS:
+        raise EngineError(
+            "bad_input",
+            f"matte/birefnet: model {name!r} is not allowed; name one of {', '.join(MODELS)} explicitly",
+            fix='set matte.params.model, e.g. "hr-matting" (rembg\'s default model is non-commercial and never used)',
+        )
+    return name
 
 
 @MATTE.engine(
@@ -134,18 +182,27 @@ def birefnet_infer(sess, default_size: int = 1024) -> tuple[Infer, int]:  # noqa
     weights=tuple(f"{MODELS[k]}:{v}" for k, v in _SHA.items()),
     mem_gb=MEM_GB,
 )
-def birefnet(req: MatteReq, ctx: EngineCtx) -> MatteRes:
-    name = str(ctx.params.get("model") or "")
-    if name == "auto":  # BoundEngine.params resolves it; a direct call (tests, plugins) resolves here
-        name = auto_model(ctx.backend)[0]
-    if name not in MODELS:
-        raise EngineError(
-            "bad_input",
-            f"matte/birefnet: model {name!r} is not allowed; name one of {', '.join(MODELS)} explicitly",
-            fix='set matte.params.model, e.g. "hr-matting" (rembg\'s default model is non-commercial and never used)',
-        )
-    infer, size = birefnet_infer(_session(str(_model(name)), ctx.backend), INPUT_SIZE[name])
-    return run_matte(req, ctx, infer, work_width=size)
+def birefnet(req: MatteReq | MatteLowReq, ctx: EngineCtx) -> MatteRes | MatteLowRes:
+    name = _name(ctx)
+    sess = _session(str(_model(name)), ctx.backend)
+    get = getattr(sess, "get_providers", None)
+    ctx.log(f"onnxruntime providers on {ctx.backend}: {', '.join(get()) if callable(get) else 'unknown'}")
+    model, size = birefnet_model(sess, INPUT_SIZE[name])
+    if isinstance(req, MatteLowReq):  # a remote worker's half (protocol 2): the client sent the S x S proxy
+        return run_matte_low(req, ctx, model)
+    return run_matte(req, ctx, model, work_width=size, in_size=lambda w, h: (size, size))
+
+
+def _remote_split(req: object, ctx: EngineCtx, send) -> object:  # noqa: ANN001
+    """`rushes.engines.remote.RemoteEngine` calls this instead of sending ``req`` whole: only the S x S proxy goes to
+    the worker and only the low-resolution alpha comes back (`run_matte_remote`)."""
+    if not isinstance(req, MatteReq):
+        return send(req, None)
+    size = INPUT_SIZE[_name(ctx)]
+    return run_matte_remote(req, ctx, send, work_width=size, in_size=lambda w, h: (size, size))
+
+
+birefnet.remote_split = _remote_split  # type: ignore[attr-defined]
 
 
 @birefnet.prober

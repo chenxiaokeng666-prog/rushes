@@ -117,3 +117,73 @@ def test_feather_blurs_and_preserves_range():
     assert f.dtype == np.float32 and 0 <= f.min() and f.max() <= 1
     assert 0 < f[16, 15] < 1 and abs(f.sum() - a.sum()) < 1.0
     assert np.array_equal(feather(a, 0), a)
+
+
+# ---------------------------------------------------------------------------------------- MattePost (tiled, W43)
+def _reference(alphas, lumas, r, eps, s, px):
+    """The whole-frame path `run_matte` used before 0.3.0rc2: guided_upsample -> temporal_filter -> feather -> uint16."""
+    ups = [guided_upsample(a, y, r, eps) for a, y in zip(alphas, lumas)]
+    return [np.rint(np.clip(feather(x, px), 0.0, 1.0) * 65535.0).astype("<u2") for x in temporal_filter(ups, lumas, s)]
+
+
+@st.composite
+def matte_clips(draw):
+    """Low-resolution mattes with solid regions (0, 1, or another level), a soft band and noise, over a noisy luma."""
+    lh, lw = draw(st.integers(4, 12)), draw(st.integers(4, 16))
+    fy, fx = draw(st.sampled_from([1, 2, 3])), draw(st.sampled_from([1, 2, 3, 4]))
+    H, W = lh * fy + draw(st.integers(0, 2)), lw * fx + draw(st.integers(0, 3))
+    n = draw(st.integers(1, 4))
+    seed = draw(st.integers(0, 2**31 - 1))
+    level = draw(st.sampled_from([0.0, 1.0, 0.25]))
+    rng = np.random.default_rng(seed)
+    alphas, lumas = [], []
+    base = np.full((lh, lw), level, np.float32)
+    base[: lh // 2, : lw // 2] = 1.0 - level
+    for _ in range(n):
+        a = base.copy()
+        if draw(st.booleans()):
+            i, j = rng.integers(0, lh), rng.integers(0, lw)
+            a[i, j] = rng.random()
+        alphas.append(a)
+        y = (0.3 + 0.4 * rng.random((H, W))).astype(np.float32)
+        lumas.append(y)
+    return alphas, lumas
+
+
+@settings(deadline=None, max_examples=60)
+@given(matte_clips(), st.floats(0, 1), st.sampled_from([0.0, 0.5, 1.6]), st.sampled_from([2, 3]), st.sampled_from([16, 24]))
+def test_mattepost_matches_whole_frame_path(clip, s, px, r, tile):
+    """Tiled, partly skipped post-processing gives the whole-frame result: at most one 16-bit level apart anywhere (the
+    temporal box blur's running sum rounds by where it starts), and nearly always identical."""
+    from rushes.picture.alpha import MattePost
+
+    alphas, lumas = clip
+    ref = _reference(alphas, lumas, r, 1e-3, s, px)
+    post = MattePost(lumas[0].shape, alphas[0].shape, r, 1e-3, s, px, tile=tile)
+    got = [post.push(a, y) for a, y in zip(alphas, lumas)]
+    for g, e in zip(got, ref):
+        assert g.dtype == np.dtype("<u2") and g.shape == e.shape
+        assert np.abs(g.astype(np.int32) - e.astype(np.int32)).max() <= 1
+
+
+def test_mattepost_skips_constant_tiles_exactly():
+    """A matte that is solid subject on the left and empty on the right computes only the tiles near the edge, and
+    every filled tile equals the whole-frame result bit for bit, with a thread pool."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rushes.picture.alpha import MattePost
+
+    rng = np.random.default_rng(3)
+    lo = np.zeros((36, 64), np.float32)
+    lo[:, :30] = 1.0
+    lo[:, 30] = 0.6
+    alphas = [lo] * 4
+    lumas = [(0.2 + 0.6 * rng.random((144, 256))).astype(np.float32) for _ in alphas]
+    ref = _reference(alphas, lumas, 2, 1e-3, 0.6, 0.8)
+    with ThreadPoolExecutor(4) as pool:
+        post = MattePost((144, 256), (36, 64), 2, 1e-3, 0.6, 0.8, pool, tile=16)
+        got = [post.push(a, y) for a, y in zip(alphas, lumas)]
+    assert post.computed < post.tiles / 3
+    for g, e in zip(got, ref):
+        assert np.abs(g.astype(np.int32) - e.astype(np.int32)).max() <= 1
+        assert np.array_equal(g[:, :96], e[:, :96]) and np.array_equal(g[:, 160:], e[:, 160:])

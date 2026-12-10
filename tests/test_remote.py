@@ -376,7 +376,7 @@ def test_worker_dying_mid_run_is_unavailable(src, tmp_path):
             data = conn.recv(65536)
             if data.startswith(b"GET /v1/health"):
                 body = (
-                    b'{"rushes_worker": 1, "version": "x", "busy": false, "engines": {"remotetest/copy": '
+                    b'{"rushes_worker": 2, "version": "x", "busy": false, "engines": {"remotetest/copy": '
                     b'{"version": "1", "backends": ["cuda", "cpu"]}}}'
                 )
                 conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
@@ -816,3 +816,97 @@ def test_logged_worker_url_never_carries_userinfo(ctx_factory, monkeypatch, cpu_
     select("fake", ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "auto"}))
     assert logs and not [x for x in logs if "s3cret" in x or "someone" in x]
     assert rm.redact_url("see https://a:b@host:1/x and http://h/y") == "see https://host:1/x and http://h/y"
+
+
+# ---------------------------------------------------------------------------------------------- matte split (W43)
+def _split_engine():
+    """A matte engine with BiRefNet's remote shape (square proxy, `remote_split`) and a cheap deterministic model."""
+    import numpy as np
+
+    from rushes.engines import matte as mt
+
+    if "matte/fakesplit" in mt.MATTE.engines():
+        return mt.MATTE.engines()["matte/fakesplit"]
+    S = 48
+
+    def model() -> mt.Model:
+        def run(x):
+            y = x.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32) / np.float32(255)
+            return np.clip((y - 0.35) * 4.0, 0.0, 1.0)
+
+        return mt.Model(run=run, pre=lambda x: np.ascontiguousarray(x), post=lambda y: y.astype(np.float32))
+
+    @mt.MATTE.engine(
+        "matte/fakesplit", licence="MIT", backends=("cuda", "cpu"), params=dict(mt.TEMPORAL), unit="range", version="1"
+    )
+    def fakesplit(req, ctx):
+        if isinstance(req, mt.MatteLowReq):
+            return mt.run_matte_low(req, ctx, model())
+        return mt.run_matte(req, ctx, model(), work_width=40, in_size=lambda w, h: (S, S))
+
+    def split(req, ctx, send):
+        if not isinstance(req, mt.MatteReq):
+            return send(req, None)
+        return mt.run_matte_remote(req, ctx, send, work_width=40, in_size=lambda w, h: (S, S))
+
+    fakesplit.remote_split = split
+    return fakesplit
+
+
+@pytest.fixture
+def clip(tmp_path) -> Path:
+    import subprocess
+
+    p = tmp_path / "rush.mp4"
+    graph = "testsrc2=size=160x90:rate=30"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", graph, "-t", "1", "-c:v", "libx264", "-preset",
+         "ultrafast", "-pix_fmt", "yuv420p", str(p)],
+        check=True,
+    )  # fmt: skip
+    return p
+
+
+def test_matte_split_sends_a_proxy_and_matches_the_local_run(worker_factory, clip, tmp_path):
+    """Protocol 2: the worker gets the model-sized proxy of the range (never the rush) and returns the low-resolution
+    alpha; the client's lift gives exactly the alpha of a local run on the same model."""
+    import numpy as np
+
+    from rushes.engines.matte import MatteReq, read_alpha
+    from rushes.engines.remote import sha256_file
+
+    eng = _split_engine()
+    w = worker_factory(engines=["matte/fakesplit"])
+    remote = rm.RemoteEngine(eng, rm.Client(cfg(w.url)))
+    req = MatteReq(rush=clip, f0=3, f1=21, fps=30.0)
+    logs: list[str] = []
+    rctx = EngineCtx("remote:cuda", tmp_path / "r", {"temporal": 0.6}, logs.append)
+    rctx.scratch.mkdir()
+    got = remote.run(req, rctx)
+    lctx = EngineCtx("cpu", tmp_path / "l", {"temporal": 0.6}, lambda s: None)
+    lctx.scratch.mkdir()
+    want = eng.run(req, lctx)
+    assert got.frames == want.frames == 18
+    for a, b in zip(read_alpha(got.alpha, raw=True), read_alpha(want.alpha, raw=True), strict=True):
+        assert a.shape == (90, 160) and np.array_equal(a, b)
+    blobs = [p for p in (w.worker.root / "blobs").iterdir()]
+    assert len(blobs) == 1 and blobs[0].name != sha256_file(clip)  # the proxy, not the rush
+    assert any("timings for 18 frames" in s and "upload" in s and "download" in s for s in logs), logs
+    assert any(s.startswith("remote: timings for 18 frames") and "infer" in s for s in logs), logs  # the worker's
+
+
+def test_a_protocol_1_worker_is_refused_with_a_clear_error(worker_factory, monkeypatch):
+    import rushes.worker as wk
+
+    w = worker_factory()
+    monkeypatch.setattr(wk, "PROTOCOL", 1)
+    with pytest.raises(EngineError) as e:
+        rm.Client(cfg(w.url)).health()
+    assert e.value.kind == "protocol" and "protocol 1, not 2" in e.value.message
+
+
+def test_a_protocol_1_client_is_refused_by_the_worker(worker_factory):
+    w = worker_factory()
+    with pytest.raises(EngineError) as e:
+        w.worker.run({"rushes_worker": 1, "engine": "remotetest/copy"}, lambda d: None)
+    assert e.value.kind == "protocol" and "is not 2" in e.value.message
