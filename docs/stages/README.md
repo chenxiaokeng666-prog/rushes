@@ -1,6 +1,6 @@
 # Stage reference
 
-Rushes turns raw footage into a finished video in 18 stages plus an explicit `publish` command. Each stage has one job, reads a fixed set of profile keys, writes named files, and is cached on exactly those inputs. Edit one key and re-run: only the stages that read it (and the stages downstream of their outputs) run again.
+Rushes turns raw footage into a finished video in ordered stages plus an explicit `publish` command. Each stage has one job, reads a fixed set of profile keys, writes named files, and is cached on exactly those inputs. Edit one key and re-run: only the stages that read it (and the stages downstream of their outputs) run again.
 
 Every run writes to `<take>/_rushes/<profile>/`:
 
@@ -32,6 +32,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | moves | picture | Camera moves on the base picture: slow push-ins toward the face, punch-ins that hide jump cuts (alternating framing), Ken Burns on screen pieces; crop + one scale, sub-pixel, never on overlays. `subtle` by default. | Full (v0.3) | [moves](moves.md) |
 | camoverlay | picture | The camera over the screen, placed from face direction with a busyness tie-break or pinned to an explicit corner (rounded, circle or cut-out), registered as overlays so captions and graphics avoid it. Off by default; on in screen-tutorial. | Full (v0.2) | [camoverlay](camoverlay.md) |
 | graphics | picture | Lower third, link, chapter and end cards as alpha clips (HyperFrames, pinned, telemetry off) placed clear of the face. Off by default; on in screen-tutorial. | Full (v0.2) | [graphics](graphics.md) |
+| chapterstrip | picture | Small current-chapter label in a selected corner, hidden for the opening hook, cards, full-screen B-roll and Shorts. Off by default. | Full (v0.3) | [chapter strip](chapter-strip.md) |
 | captions | picture | Readable caption chunks, styled ASS for burn-in, SRT and VTT. | Full | [captions](captions.md) |
 | sfx | picture | Soft SFX limited to configured picture-event groups, licence-checked and mixed after the picture layers exist. Off in base; talking-head and screen-tutorial default to graphics only, capped at one per minute. | Full (v0.3) | [soundscape](soundscape.md) |
 | render | picture | Renders the master in one ffmpeg pass. | Full | [render](render.md) |
@@ -48,7 +49,7 @@ Stages run in this order, most fundamental first.
 1. **source**: ingest, analyze.
 2. **words**: transcribe, retakes, plan, cut. These decide what is said and what is kept.
 3. **safety**: scan. It runs on what is kept, before any picture work.
-4. **picture**: picture, audio, matte, skin, bokeh, camoverlay, graphics, captions, render. These build the master.
+4. **picture**: picture, broll, audio, matte, skin, bokeh, moves, camoverlay, graphics, chapterstrip, captions, sfx, render. These build the master.
 5. **gate**: qa. A failed gate stops the run.
 6. **derived**: package, thumbnails, shorts. `publish` is a separate command and never runs by itself.
 

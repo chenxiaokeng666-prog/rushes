@@ -335,10 +335,23 @@ def _faces(ctx: Ctx, pieces: list[Piece], out0: float, out1: float, segs: list |
 
 
 # ------------------------------------------------------------------------------------------------- the stage
+_PRIOR_OVERLAY_OWNERS = frozenset({"broll", "camoverlay"})
+
+
+def _overlay_files(ctx: Ctx) -> list[Path]:
+    """Overlay manifests produced before graphics; later stale manifests must not affect its key."""
+    return [f for f in overlays.files(ctx) if f.stem in _PRIOR_OVERLAY_OWNERS]
+
+
+def _overlay_boxes(ctx: Ctx, out0: float, out1: float) -> list[tuple]:
+    """Overlay boxes produced before graphics; later stale manifests must not move cards."""
+    return overlays.boxes_between(ctx, out0, out1, owners=_PRIOR_OVERLAY_OWNERS)
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     names = ("edl", "words", "sentences", "analysis", "ingest", "plan")
     tpl = sorted(p for p in BUILTIN_DIR.rglob("*") if p.is_file()) + sorted(p for p in FONTS_DIR.iterdir() if p.is_file())
-    others = [f for f in overlays.files(ctx) if f.stem != "graphics"]
+    others = _overlay_files(ctx)
     fd = ctx.p("brand_values.font_dir")
     brand_fonts = sorted(p for p in Path(fd).iterdir() if p.is_file()) if fd and Path(fd).is_dir() else []
     edits = [ctx.take / TAKE_EDITS.removeprefix("<take>/")]
@@ -425,7 +438,7 @@ def graphics(ctx: Ctx) -> None:
     segs = load_segments(ctx)  # cards keep clear of the face where the camera moves put it
     done = []
     for c in todo:
-        others = overlays.boxes_between(ctx, c["out0"], c["out1"])
+        others = _overlay_boxes(ctx, c["out0"], c["out1"])
         box = place(c, _faces(ctx, pieces, c["out0"], c["out1"], segs), others, W, H)
         if box is None:
             skipped.append({"kind": c["kind"], "reason": f"{c['why']}: no anchor clear of the face and overlays", "t": c["out0"]})

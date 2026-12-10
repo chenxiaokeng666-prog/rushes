@@ -398,6 +398,8 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     master = (int(plan["width"]), int(plan["height"]))
     shown = []
     for o in overlays_mod.load(ctx):
+        if o.get("owner") == "chapterstrip":  # the long-form current-chapter label is never carried into a Short
+            continue
         a, b = overlay_frames(o, f, round(float(edl["runtime"]) * f))
         if min(b, S1) > max(a, S0):
             shown.append({**o, "out0": float(o["out0"]) - T0, "out1": float(o["out1"]) - T0})

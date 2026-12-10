@@ -178,6 +178,19 @@ SPEC: dict[str, dict[str, tuple]] = {
         "min_chapters": (I, "Fewer chapters than this means none are published (YouTube needs 3).", {"minimum": 0}),
         "llm": (B, "Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps).", {}),
     },
+    "chapters": {
+        "strip": (B, "Show the current chapter as a small, always-on corner label after the opening hook.", {}),
+        "strip_corner": (
+            S,
+            "Corner for the chapter strip.",
+            {"enum": ["top-left", "top-right", "bottom-left", "bottom-right"]},
+        ),
+        "strip_style": (
+            S,
+            "Chapter strip appearance: a translucent pill or plain text with a soft shadow.",
+            {"enum": ["pill", "plain"]},
+        ),
+    },
     "cut": {
         "engine": (
             S,
