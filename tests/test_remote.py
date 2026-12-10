@@ -675,3 +675,114 @@ def test_worker_refuses_an_oversized_run_body(worker_factory):
     r = conn.getresponse()
     assert r.status == 413 and json.loads(r.read())["error"]["kind"] == "bad_input"
     conn.close()
+
+
+# ---------------------------------------------------------------------------------------------- accel = auto, CPU-only box
+@pytest.fixture
+def cpu_only_box(monkeypatch):
+    """This machine has no GPU: every local GPU probe of the fake engine fails, only CPU passes. The in-process worker
+    (its server threads) stands for another machine whose CUDA probe passes."""
+    eng = PORTS["fake"].engines()["fake/flaky-gpu"]
+    monkeypatch.setattr(eng, "_probe", lambda b: b == "cpu" or threading.current_thread() is not threading.main_thread())
+    return eng
+
+
+def test_auto_on_a_cpu_only_box_uses_a_healthy_worker_advertising_cuda(worker_factory, ctx_factory, monkeypatch, cpu_only_box):
+    rm.reset_clients()
+    w = worker_factory(busy_check=lambda: "")
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "auto"})
+    assert select("fake", ctx).backends == ("remote:cuda", "cpu")
+
+
+def test_auto_cache_key_records_the_remote_backend(worker_factory, ctx_factory, monkeypatch, cpu_only_box):
+    """The stage key sees the same choice as the run (K2: `select(probe=True)` keeps the remote backend in front)."""
+    from rushes.pipeline import Stage, cache_key
+
+    st = Stage("fake", lambda c: None, ["fake"], [], [], "", module="rushes.pipeline", engine="fake")
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "auto"})
+    ctx.stage = "fake"
+    local_key = cache_key(ctx, st)
+    rm.reset_clients()
+    w = worker_factory(busy_check=lambda: "")
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    assert select("fake", ctx, probe=True).backends[0] == "remote:cuda"
+    assert cache_key(ctx, st) != local_key
+
+
+def test_auto_with_an_unreachable_worker_stays_local_and_says_so(ctx_factory, monkeypatch, cpu_only_box):
+    logs: list[str] = []
+    monkeypatch.setattr(rm, "log", logs.append)
+    rm.reset_clients()
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")  # discard port: nothing answers
+    monkeypatch.setenv("RUSHES_REMOTE_PROBE_TIMEOUT", "2")
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "auto"})
+    assert select("fake", ctx).backends == ("cpu",)
+    select("fake", ctx)
+    said = [s for s in logs if "worker not used" in s]
+    assert len(said) == 1 and "unreachable" in said[0] and "locally on cpu" in said[0]  # once per process
+
+
+def test_auto_with_an_unhealthy_worker_stays_local(worker_factory, ctx_factory, monkeypatch, cpu_only_box):
+    logs: list[str] = []
+    monkeypatch.setattr(rm, "log", logs.append)
+    rm.reset_clients()
+    w = worker_factory(token="another-token-0123456789")  # refuses our token: not usable
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "auto"})
+    assert select("fake", ctx).backends == ("cpu",)
+    assert any("worker not used" in s and "token" in s for s in logs)
+
+
+def test_explicit_cpu_stays_local_with_a_healthy_worker(worker_factory, ctx_factory, monkeypatch, cpu_only_box):
+    rm.reset_clients()
+    w = worker_factory(busy_check=lambda: "")
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "cpu"})
+    assert select("fake", ctx).backends == ("cpu",)
+
+
+@pytest.fixture
+def no_local_runtime(monkeypatch):
+    """This machine cannot run the fake engine at all (its runtime or weights are missing); the worker can."""
+    eng = PORTS["fake"].engines()["fake/flaky-gpu"]
+    monkeypatch.setattr(eng, "_probe", lambda b: threading.current_thread() is not threading.main_thread())
+    return eng
+
+
+def test_auto_selects_an_engine_only_the_worker_can_run(worker_factory, ctx_factory, monkeypatch, no_local_runtime):
+    rm.reset_clients()
+    w = worker_factory(busy_check=lambda: "")
+    monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
+    monkeypatch.setenv("RUSHES_REMOTE_TOKEN", TOKEN)
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "auto"})
+    assert select("fake", ctx).backends == ("remote:cuda",)
+    assert select("fake", ctx, probe=True).backends == ("remote:cuda",)  # the key sees the same choice
+
+
+def test_an_engine_nobody_can_run_is_still_unavailable(ctx_factory, monkeypatch, no_local_runtime):
+    rm.reset_clients()
+    monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("RUSHES_REMOTE_PROBE_TIMEOUT", "2")
+    ctx = ctx_factory(**{"fake.engine": "fake/flaky-gpu", "hardware.accel": "auto"})
+    with pytest.raises(EngineError) as e:
+        select("fake", ctx)
+    assert e.value.kind == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("remote", "local", "want"),
+    [
+        (("remote:cuda",), ("cpu",), ("remote:cuda", "cpu")),
+        (("remote:cuda",), ("cuda", "cpu"), ("remote:cuda", "cuda", "cpu")),  # equal rank: the worker first (as K2)
+        (("remote:cuda",), ("rocm", "cpu"), ("remote:cuda", "rocm", "cpu")),  # cuda beats rocm
+        (("remote:openvino",), ("cuda", "cpu"), ("cuda", "remote:openvino", "cpu")),  # a local GPU that is better stays first
+    ],
+)
+def test_worker_goes_first_only_when_its_backend_ranks_at_least_as_high(remote, local, want):
+    rem = object()
+    assert rm._front(ENGINE, rem, remote, local, "auto") == (rem, want)

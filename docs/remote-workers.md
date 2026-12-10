@@ -57,6 +57,18 @@ rushes run ./take
 | `RUSHES_REMOTE_WAKE` | A command that wakes the worker's machine and starts the worker (Wake-on-LAN, a supervisor call). Run once when the worker does not answer; health is then retried. |
 | `RUSHES_REMOTE_WAKE_TIMEOUT` | Seconds to keep retrying after the wake command (default 180). |
 
+With `hardware.accel = "auto"` (the default) a configured, healthy worker is used whenever it helps, also on a
+machine without any GPU:
+
+- A model stage goes to the worker first when the worker advertises a GPU backend for its engine that ranks at least
+  as high as this machine's best backend (order: cuda, rocm, coreml, directml, openvino, mps, CPU last). A worker GPU
+  that ranks below a local GPU comes after the local GPU, still before CPU.
+- An engine this machine cannot run at all (its runtime or weights are missing here) is still chosen when the worker
+  offers it.
+- A worker that is unreachable or refuses the token is logged once (`remote: worker not used (...); ... run locally`)
+  and the run stays on this machine.
+- The stage cache key records the same choice (a busy worker keeps its key from its last known health answer).
+
 `hardware.accel = "cpu"` keeps everything local. `hardware.accel = "cuda"` (or another model backend) uses the worker
 only when it offers that backend.
 

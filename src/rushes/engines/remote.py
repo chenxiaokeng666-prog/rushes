@@ -37,8 +37,13 @@ Configuration (environment; the token never goes in a profile):
                                  run once when the health check fails, then health is retried until
     RUSHES_REMOTE_WAKE_TIMEOUT   seconds (default 180). A machine that does not come up means local backends.
 
-``hardware.accel = "cpu"`` keeps everything local; ``hardware.accel = "cuda"`` (or another model backend) uses the
-worker only for that backend. The profile can switch the worker off (``hardware.remote = "off"``, which wins over the
+``hardware.accel = "auto"`` (the default) uses a configured, healthy worker whenever it helps: for a model stage
+whose engine the worker advertises with a GPU backend that ranks at least as high as this machine's best one (the
+`MODEL_BACKENDS <rushes.hardware.MODEL_BACKENDS>` order, CPU last), that stage goes to the worker first; a worker GPU
+that ranks below a local GPU comes after it, before CPU. An engine this machine cannot run at all (its runtime or
+weights missing) still counts when the worker offers it (`offers`). A worker that is unreachable or refuses the token
+is logged once and the run stays local. ``hardware.accel = "cpu"`` keeps everything local;
+``hardware.accel = "cuda"`` (or another model backend) uses the worker only for that backend. The profile can switch the worker off (``hardware.remote = "off"``, which wins over the
 environment) or name the families it may run (``hardware.remote_families``, intersected with RUSHES_REMOTE_FAMILIES).
 
 A **busy** worker (``WorkerBusy``: the worker's ``--busy-cmd`` refused the job, or a GPU gate in front of it answered
@@ -377,6 +382,7 @@ class Client:
         self._health: tuple[float, dict] | None = None
         self._down: EngineError | None = None  # the worker did not answer health (after the wake): not asked again
         self._have: set[str] = set()
+        self.said_local = False  # a worker that is not used (unreachable, refused) was already logged
 
     def _req(self, method: str, path: str, body: bytes | None = None, *, timeout: float, auth: bool = True, wait_s: int = 0):  # noqa: ANN202
         headers = {"User-Agent": "rushes-remote/1"}
@@ -719,6 +725,53 @@ def _lines(r: Any) -> Iterator[dict]:
 
 
 # ------------------------------------------------------------------------------------------------- the engine
+def _gate(
+    engine: Engine, accel: str, env: Mapping[str, str], remote: str, families: Sequence[str] | None
+) -> tuple[RemoteConfig, str] | None:
+    """``(config, model backend of accel)`` when a configured worker may run ``engine`` at all, else None: the profile
+    did not switch it off, ``RUSHES_REMOTE_URL`` is set, the family is allowed (environment and profile), the engine
+    is in-process with a GPU backend and ``hardware.accel`` is not ``cpu``."""
+    if remote == "off":
+        return None
+    try:
+        cfg = config_from_env(env)
+    except ValueError:
+        return None
+    m = engine.manifest
+    if cfg is None or m.isolation != "inproc" or (cfg.families is not None and m.family not in cfg.families):
+        return None
+    if families and m.family not in families:
+        return None
+    if not any(b != "cpu" for b in m.backends):
+        return None  # a CPU-only engine gains nothing remotely
+    from ..hardware import model_backend  # noqa: PLC0415
+
+    acc = model_backend(accel or "auto")
+    if acc == "cpu":
+        return None
+    return cfg, acc
+
+
+def offers(
+    engine: Engine,
+    accel: str,
+    env: Mapping[str, str] = os.environ,
+    *,
+    remote: str = "auto",
+    families: Sequence[str] | None = None,
+) -> bool:
+    """The configured worker advertises a GPU backend for ``engine`` (same id and version) that ``hardware.accel``
+    allows (any under ``auto``; only that one when it names a model backend). Engine selection counts such an engine
+    as available even when no local backend passes its probe. Never waits and never raises: a busy worker answers from
+    its last known health (K2), so a cache key and the run choose the same engine."""
+    g = _gate(engine, accel, env, remote, families)
+    if g is None:
+        return False
+    cfg, acc = g
+    rb = all_remote_backends(engine, shared_client(cfg))
+    return bool(rb if acc not in ENGINE_BACKENDS else [b for b in rb if b == PREFIX + acc])
+
+
 def all_remote_backends(engine: Engine, client: Client) -> tuple[str, ...]:
     """Every ``remote:<b>`` backend the worker offers for this engine (same id and version), GPU only, or ``()``."""
     try:
@@ -928,24 +981,11 @@ def wrap(
     ``probe`` (cache keys, `pipeline._engine_fp`): ask the health once, never wait, never fail. A busy worker keeps
     its remote backend in front, from its last known health answer (or as ``remote:<accel or gpu>`` without one), so
     a busy worker never changes a stage key: a cached re-run stays a hit, whatever the policy."""
-    if remote == "off":
+    g = _gate(engine, accel, env, remote, families)
+    if g is None:
         return engine, backends
-    try:
-        cfg = config_from_env(env)
-    except ValueError:
-        return engine, backends
+    cfg, acc = g
     m = engine.manifest
-    if cfg is None or m.isolation != "inproc" or (cfg.families is not None and m.family not in cfg.families):
-        return engine, backends
-    if families and m.family not in families:
-        return engine, backends
-    if not any(b != "cpu" for b in m.backends):
-        return engine, backends  # a CPU-only engine gains nothing remotely
-    from ..hardware import model_backend  # noqa: PLC0415
-
-    acc = model_backend(accel or "auto")
-    if acc == "cpu":
-        return engine, backends
     pol = policy or BusyPolicy(mode="fallback")
     say = notify or (lambda s: None)
     rem = RemoteEngine(engine, shared_client(cfg), policy=pol, notify=say, local=backends)
@@ -955,7 +995,8 @@ def wrap(
         except WorkerBusy:
             if rem.client.known() is None:  # nothing kept: still a GPU backend in the key
                 return _front(engine, rem, (PREFIX + (acc if acc in ENGINE_BACKENDS else "gpu"),), backends, acc)
-        except EngineError:
+        except EngineError as e:
+            _say_local(rem.client, m.id, e, backends)
             return engine, backends
         return _front(engine, rem, remote_backends(engine, rem.client), backends, acc)
     try:
@@ -963,7 +1004,8 @@ def wrap(
     except WorkerBusy as e:
         if pol.mode == "fail":
             raise busy_failure(e) from e
-        n = busy_notice(m.id, None, PREFIX + (acc if acc in ENGINE_BACKENDS else "gpu"), backends[0], e, pol, rem.client.waited)
+        to = backends[0] if backends else "a local engine"
+        n = busy_notice(m.id, None, PREFIX + (acc if acc in ENGINE_BACKENDS else "gpu"), to, e, pol, rem.client.waited)
         if notices is not None:
             notices.append(n)
         if not rem.client.warned:
@@ -971,16 +1013,42 @@ def wrap(
             log(f"WARNING: {m.id}: {n['message']}")
             say(n["message"])
         return engine, backends
-    except EngineError:
-        return engine, backends  # unreachable or refused: local backends, as before
+    except EngineError as e:
+        _say_local(rem.client, m.id, e, backends)  # unreachable or refused: local backends, said once
+        return engine, backends
     return _front(engine, rem, remote_backends(engine, rem.client), backends, acc)
+
+
+def _say_local(client: Client, engine_id: str, e: EngineError, backends: tuple[str, ...]) -> None:
+    """Log once per worker and process why a configured worker is not used and that the run stays on this machine."""
+    if client.said_local:
+        return
+    client.said_local = True
+    where = f"on {backends[0]}" if backends else "on this machine"
+    log(f"remote: worker not used ({e.message}); {engine_id} and later model stages run locally {where}")
 
 
 def _front(
     engine: Engine, rem: RemoteEngine, rb: tuple[str, ...], backends: tuple[str, ...], acc: str
 ) -> tuple[Engine, tuple[str, ...]]:
-    """The remote backends ``rb`` (only ``remote:<acc>`` when ``hardware.accel`` names a model backend) in front of
-    the local ``backends``, through ``rem``; the plain engine when none is left."""
+    """The remote backends ``rb`` (only ``remote:<acc>`` when ``hardware.accel`` names a model backend) with the local
+    ``backends``, through ``rem``; the plain engine when none is left.
+
+    In front when the worker's best backend ranks at least as high as the best local one (`_rank`: the
+    ``MODEL_BACKENDS`` order, CPU last); under ``auto`` a worker GPU that ranks below a local GPU goes after the local
+    GPU backends, still before CPU."""
     if acc in ENGINE_BACKENDS:
         rb = tuple(b for b in rb if b == PREFIX + acc)
-    return (rem, rb + backends) if rb else (engine, backends)
+    if not rb:
+        return engine, backends
+    if not backends or _rank(rb[0][len(PREFIX) :]) <= _rank(backends[0]):
+        return rem, rb + backends
+    gpu = tuple(b for b in backends if b != "cpu")
+    return rem, gpu + rb + tuple(b for b in backends if b == "cpu")
+
+
+def _rank(backend: str) -> int:
+    from ..hardware import MODEL_BACKENDS, model_backend  # noqa: PLC0415
+
+    b = model_backend(backend)
+    return MODEL_BACKENDS.index(b) if b in MODEL_BACKENDS else 0  # "gpu" (a busy worker's key placeholder): a GPU
