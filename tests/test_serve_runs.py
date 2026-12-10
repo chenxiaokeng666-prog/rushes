@@ -440,3 +440,22 @@ def test_ws_refused_without_a_run_folder_and_capped_globally(root, monkeypatch):
             with c.websocket_connect("/api/events/t3", headers=WS) as ws:
                 ws.receive_text()
         assert e.value.code == 1013
+
+
+def test_signoff_field_turns_the_render_gate_on(root, fake, monkeypatch):
+    """Hands-on mode: `signoff: true` asks for review.signoff without opening the set allowlist to a gate key."""
+    monkeypatch.setenv("FAKE_SLEEP", "0")
+    c = make_client(root)
+    argv_file = fake(c)
+    r = c.post("/api/takes/take1/run", json={"signoff": True}, headers=AUTH)
+    assert r.status_code == 202, r.text
+    _wait(c, r.json()["data"]["run_id"], lambda v: v["state"] == "done")
+    assert "--set=review.signoff=true" in json.loads(argv_file.read_text())
+    r = c.post("/api/takes/take1/rerun", json={"stage": "cut", "signoff": True}, headers=AUTH)
+    assert r.status_code == 202, r.text
+    _wait(c, r.json()["data"]["run_id"], lambda v: v["state"] == "done")
+    assert "--set=review.signoff=true" in json.loads(argv_file.read_text())
+    for body in ({"signoff": False}, {"signoff": "true"}, {"signoff": 1}, {"signoff": True, "no_signoff": True}):
+        r = c.post("/api/takes/take1/run", json=body, headers=AUTH)
+        assert r.status_code == 400, body
+    assert c.post("/api/takes/take1/run", json={"set": ["review.signoff=true"]}, headers=AUTH).status_code == 400

@@ -118,6 +118,8 @@ machine, or inside your LAN when you ask for it.
   plugin or gate keys. Anything else is a 400 naming the key. Without this a client could, for example, set
   `llm.base_url` to its own server and `llm.api_key_env` to any environment variable of the serve host and receive
   it. The command line is yours and stays unrestricted: put other keys in the profile or use `rushes run --set`.
+  `review.signoff` is a gate key, so it is not on the list either: a run body turns sign-off on with `"signoff": true`
+  (only `true`; it sets `review.signoff=true`), and `"no_signoff": true` renders without it.
 - **Processes.** Runs are `rushes run` with an argument list built from validated fields: stage names from the
   stage list, `--set=KEY=VALUE` and `--note=<text>` as single arguments (a value starting with `-` stays a value).
   No shell is ever used. Each run has its own lock: pause, resume and cancel check under it that the process has

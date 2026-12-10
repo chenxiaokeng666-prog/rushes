@@ -131,6 +131,7 @@ paths:
                 stage: {type: string, description: one of `rushes stages`}
                 set: {type: array, items: {type: string, description: "KEY=VALUE; KEY from rushes.setkeys.SAFE_SET_KEYS only"}}
                 no_signoff: {type: boolean}
+                signoff: {const: true, description: "hands-on: the render waits for sign-off (review.signoff=true). Only true (else 400), not with no_signoff; no_signoff renders without"}
       responses:
         "202": {$ref: "#/components/responses/RunStarted"}
         "400": {$ref: "#/components/responses/Error"}
@@ -474,6 +475,7 @@ components:
         set: {type: array, items: {type: string, description: "KEY=VALUE; KEY from rushes.setkeys.SAFE_SET_KEYS only"}}
         force: {type: boolean}
         no_signoff: {type: boolean}
+        signoff: {const: true, description: "hands-on: the render waits for sign-off (review.signoff=true). Only true (else 400), not with no_signoff; no_signoff renders without"}
     Run:
       type: object
       required: [run_id, state, take, profile]
