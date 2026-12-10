@@ -53,7 +53,7 @@ and `contract`. The HTTP status follows the error kind:
 
 | Endpoint | Mirrors |
 |---|---|
-| `GET /api/contract` | `rushes contract` (with `serve.capabilities`: `feedback`, `draft`, `pause`, `open_folder`) |
+| `GET /api/contract` | `rushes contract` (with `serve.capabilities`: `feedback`, `draft`, `pause`, `open_folder`, `signoff`: run bodies take `"signoff": true`) |
 | `GET /api/takes` | the takes under the root, their run folders and states |
 | `GET /api/takes/{take}/status?profile=` | `rushes status` |
 | `POST /api/takes/{take}/run` | `rushes run ... --events fd:N` in a subprocess (202 with `run_id`; 409 when locked) |
