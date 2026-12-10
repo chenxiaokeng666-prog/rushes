@@ -321,15 +321,50 @@ route('GET', '/api/takes/{take}/review-pack', (req, res, p, url) => {
 });
 const fbKey = (p, url) => `${p.take}/${prof(url)}`;
 const notYet = (res, cmd) => fail(res, 501, cmd, 'usage', 'feedback is not available yet (R3)', 'it comes with the R3 feedback step');
+// The rushes.feedback/1 shape (schema/artifacts/feedback.json), checked as strictly as the real file: no unknown keys.
+const FB_ID = /^(cut|removed|chapter|caption|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$/;
+const FB_DEC_KEYS = new Set(['id', 'action', 'rev', 'key', 'text', 'title', 'params', 'hold', 'place', 'note']);
+const FB_PLACES = new Set(['top-left', 'top-right', 'bottom-left', 'bottom-right', 'top-center', 'bottom-center', 'center']);
+const FB_CHANGE = { caption: ['text'], chapter: ['title'], graphic: ['params', 'hold', 'place'], overlay: ['params'] };
+function feedbackErrors(b) {
+  const errs = [];
+  if (!b || typeof b !== 'object') return ['not an object'];
+  for (const k of Object.keys(b)) if (!['schema', 'decisions', 'notes', 'text'].includes(k)) errs.push(`unknown key ${k}`);
+  if (b.schema !== undefined && b.schema !== 'rushes.feedback/1') errs.push('schema must be rushes.feedback/1');
+  for (const [i, d] of (b.decisions ?? []).entries()) {
+    for (const k of Object.keys(d)) if (!FB_DEC_KEYS.has(k)) errs.push(`decision ${i}: unknown key ${k}`);
+    if (!FB_ID.test(d.id ?? '')) errs.push(`decision ${i}: id ${d.id} is not a review-pack id`);
+    if (!['approve', 'reject', 'change'].includes(d.action)) errs.push(`decision ${i}: action ${d.action}`);
+    if (d.place !== undefined && !FB_PLACES.has(d.place)) errs.push(`decision ${i}: place ${d.place}`);
+    const given = ['text', 'title', 'params', 'hold', 'place'].filter((f) => f in d);
+    if (d.action === 'change') {
+      const allowed = FB_CHANGE[String(d.id).split(':', 1)[0]] ?? [];
+      if (!given.length || given.some((f) => !allowed.includes(f))) errs.push(`decision ${i}: change ${given.join(',') || '(nothing)'} not taken by ${d.id}`);
+      if (d.params && String(d.id).startsWith('overlay:camera'))
+        for (const k of Object.keys(d.params)) if (!MOCK_CAM_KEYS.has(k)) errs.push(`decision ${i}: camoverlay.${k} is not a safe key`);
+    } else if (given.length) errs.push(`decision ${i}: ${given.join(',')} only go with change`);
+  }
+  for (const [i, n] of (b.notes ?? []).entries()) {
+    for (const k of Object.keys(n)) if (!['t', 'text'].includes(k)) errs.push(`note ${i}: unknown key ${k}`);
+    if (typeof n.t !== 'number' || n.t < 0 || typeof n.text !== 'string') errs.push(`note ${i}: needs t and text`);
+  }
+  if (b.text !== undefined && typeof b.text !== 'string') errs.push('text must be a string');
+  return errs;
+}
+// camoverlay keys a take may set (SAFE_SET_KEYS), plus `corner`.
+// MOCK-ONLY: not in serve yet (GUI2 ask): camoverlay.corner = auto | bottom-left | bottom-right as a safe key the stage honours.
+const MOCK_CAM_KEYS = new Set(['size', 'margin', 'style', 'shadow', 'face_share', 'busy', 'calm_ratio', 'min_dwell', 'hide_busy', 'morph_s', 'enabled', 'corner']);
+
 route('GET', '/api/takes/{take}/feedback', (req, res, p, url) => {
   if (!CAPS.feedback) return notYet(res, 'feedback');
-  send(res, 200, env('feedback', feedback.get(fbKey(p, url)) ?? { schema: 'rushes.feedback/1', entries: [], notes: [] }));
+  send(res, 200, env('feedback', feedback.get(fbKey(p, url)) ?? { schema: 'rushes.feedback/1', decisions: [], notes: [] }));
 });
 route('POST', '/api/takes/{take}/feedback', async (req, res, p, url) => {
   if (!CAPS.feedback) return notYet(res, 'feedback');
   const b = await body(req);
-  if (!b || !Array.isArray(b.entries ?? [])) return fail(res, 400, 'feedback', 'usage', 'bad feedback', 'entries and notes');
-  const fb = { schema: 'rushes.feedback/1', entries: b.entries ?? [], notes: b.notes ?? [] };
+  const bad = feedbackErrors(b);
+  if (bad.length) return fail(res, 400, 'feedback', 'usage', `bad feedback: ${bad.join('; ')}`, 'see src/rushes/data/schema/artifacts/feedback.json');
+  const fb = { schema: 'rushes.feedback/1', decisions: b.decisions ?? [], notes: b.notes ?? [], ...(b.text ? { text: b.text } : {}) };
   feedback.set(fbKey(p, url), fb);
   send(res, 200, env('feedback', { path: path.join(runDir(p.take, prof(url)), 'work', 'feedback.json'), ...fb }));
 });

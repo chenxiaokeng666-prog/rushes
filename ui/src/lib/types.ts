@@ -314,20 +314,32 @@ export interface SignoffStatus {
 }
 
 // ---- rushes.feedback/1 (R3)
-export interface FeedbackEntry {
+// ---- rushes.feedback/1 (<take>/feedback.json; src/rushes/data/schema/artifacts/feedback.json)
+/** What a `change` decision may carry: captions take text, chapters title, graphics params / hold / place,
+ * overlays params (the owner's profile values, safe keys only). */
+export interface ChangeFields {
+  text?: string;
+  title?: string;
+  params?: Record<string, unknown>;
+  hold?: number;
+  place?: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' | 'top-center' | 'bottom-center' | 'center';
+}
+export interface FeedbackDecision extends ChangeFields {
   id: string;
   rev?: string;
+  key?: unknown[];
   action: 'approve' | 'reject' | 'change';
-  value?: unknown;
   note?: string;
 }
 export interface FeedbackNote {
-  t_out: number;
+  t: number;
   text: string;
 }
 export interface Feedback {
-  entries: FeedbackEntry[];
-  notes: FeedbackNote[];
+  schema?: 'rushes.feedback/1';
+  decisions?: FeedbackDecision[];
+  notes?: FeedbackNote[];
+  text?: string;
 }
 
 // ---- data endpoints

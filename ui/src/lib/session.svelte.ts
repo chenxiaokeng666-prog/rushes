@@ -1,6 +1,7 @@
 // One take + profile: its live event stream (WebSocket, reconnecting), the run model, and the run data the views
 // draw from (status, words, EDL, peaks, the live run). Created by a view, closed when it unmounts.
 import { app } from './app.svelte';
+import { changesFrom, plainText, withChanges, type Change } from './changes';
 import { emptyRun, reduce, type RunView } from './runModel';
 import { agentReduce, emptyAgent, type AgentView } from './agentModel';
 import type { Edl, Feedback, Peaks, Run, RushesEvent, Source, Status, WordsOut } from './types';
@@ -26,8 +27,10 @@ export class Session {
 
   // Feedback on the review pack (R3), shared by the review view and the agent panel, with undo / redo.
   fb = $state<FeedbackState>(emptyFeedback());
-  /** Edits the feedback file cannot hold as approve / reject: proposed changes (cut points, caption timing, boxes). */
-  changes = $state<{ id: string; rev?: string; value: unknown; label: string }[]>([]);
+  /** Proposed changes beyond approve / reject (lib/changes.ts says how each reaches the feedback file). */
+  changes = $state<Change[]>([]);
+  /** The feedback file's own free text (not proposed changes), kept as it was. */
+  private fbText = '';
   fbAvailable = $state<boolean | null>(null);
   private undoStack: { fb: FeedbackState; changes: Session['changes'] }[] = [];
   private redoStack: { fb: FeedbackState; changes: Session['changes'] }[] = [];
@@ -192,7 +195,8 @@ export class Session {
     try {
       const f = await app.client.feedback(this.take, this.profile);
       this.fb = fromFeedback(f);
-      this.changes = (f.entries ?? []).filter((e) => e.action === 'change').map((e) => ({ id: e.id, rev: e.rev, value: e.value, label: e.note ?? 'change' }));
+      this.changes = changesFrom(f);
+      this.fbText = plainText(f);
       this.fbAvailable = true;
     } catch (e) {
       this.fbAvailable = e instanceof ApiError && e.notYet ? false : null;
@@ -201,8 +205,7 @@ export class Session {
 
   feedbackFile(): Feedback {
     const f = toFeedback(this.fb);
-    for (const c of this.changes) f.entries.push({ id: c.id, ...(c.rev ? { rev: c.rev } : {}), action: 'change', value: c.value, note: c.label });
-    return f;
+    return withChanges(this.fbText ? { ...f, text: this.fbText } : f, this.changes);
   }
 
   async saveFeedback(): Promise<boolean> {

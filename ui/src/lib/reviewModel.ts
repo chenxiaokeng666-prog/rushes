@@ -1,5 +1,6 @@
 // The review pack (R2) as one decision list in output time, plus the feedback a person gives on it. Pure.
-import type { Feedback, FeedbackEntry, FeedbackNote, ReviewPack, SignoffGroup } from './types';
+import type { Feedback, FeedbackDecision, FeedbackNote, ReviewPack, SignoffGroup } from './types';
+import { PROPOSED } from './changes';
 
 export type DecisionKind = 'chapter' | 'cut' | 'removed' | 'graphic' | 'overlay' | 'caption';
 
@@ -99,10 +100,10 @@ export function vote(s: FeedbackState, d: Decision, action: 'approve' | 'reject'
   return { ...s, votes, dirty: true };
 }
 
-export function addNote(s: FeedbackState, t_out: number, text: string): FeedbackState {
+export function addNote(s: FeedbackState, t: number, text: string): FeedbackState {
   const clean = text.trim();
   if (!clean) return s;
-  const notes = [...s.notes, { t_out: Math.round(t_out * 1000) / 1000, text: clean }].sort((a, b) => a.t_out - b.t_out);
+  const notes = [...s.notes, { t: Math.round(t * 1000) / 1000, text: clean }].sort((a, b) => a.t - b.t);
   return { ...s, notes, dirty: true };
 }
 
@@ -111,19 +112,19 @@ export function removeNote(s: FeedbackState, index: number): FeedbackState {
 }
 
 export function toFeedback(s: FeedbackState): Feedback {
-  const entries: FeedbackEntry[] = Object.entries(s.votes)
+  const decisions: FeedbackDecision[] = Object.entries(s.votes)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([id, v]) => ({ id, rev: v.rev, action: v.action, ...(v.note ? { note: v.note } : {}) }));
-  return { entries, notes: s.notes };
+    .map(([id, v]) => ({ id, ...(v.rev ? { rev: v.rev } : {}), action: v.action, ...(v.note ? { note: v.note } : {}) }));
+  return { schema: 'rushes.feedback/1', decisions, notes: s.notes };
 }
 
 export function fromFeedback(fb: Feedback | null | undefined): FeedbackState {
   const s = emptyFeedback();
   if (!fb) return s;
-  for (const e of fb.entries ?? []) {
+  for (const e of fb.decisions ?? []) {
     if (e.action === 'approve' || e.action === 'reject') s.votes[e.id] = { action: e.action, rev: e.rev ?? '', note: e.note };
   }
-  s.notes = [...(fb.notes ?? [])];
+  s.notes = (fb.notes ?? []).filter((n) => !n.text.startsWith(PROPOSED));
   return s;
 }
 

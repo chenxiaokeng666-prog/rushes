@@ -32,7 +32,7 @@
       const shift = ((prev?.value as { shift?: number } | undefined)?.shift ?? 0) + dt;
       return {
         fb,
-        changes: [...changes.filter((c) => c.id !== d.id), { id: d.id, rev: d.rev, value: { shift: Math.round(shift * 1000) / 1000 }, label: `move caption ${shift >= 0 ? '+' : ''}${shift.toFixed(2)} s` }],
+        changes: [...changes.filter((c) => c.id !== d.id), { id: d.id, rev: d.rev, value: { shift: Math.round(shift * 1000) / 1000 }, t: d.t0, stage: 'captions', label: `move caption ${shift >= 0 ? '+' : ''}${shift.toFixed(2)} s` }],
       };
     });
   }

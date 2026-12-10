@@ -150,7 +150,7 @@
     s.edit((fb, changes) => {
       const prev = changes.find((c) => c.id === piece.id)?.value as { in?: number; out?: number } | undefined;
       const value = { ...(prev ?? {}), [edge]: Math.round(((prev?.[edge] ?? 0) + delta) * 1000) / 1000 };
-      return { fb, changes: [...changes.filter((c) => c.id !== piece.id), { id: piece.id, rev: piece.rev, value, label: `piece ${piece.n} ${edge === 'in' ? 'start' : 'end'} ${delta >= 0 ? '+' : ''}${delta.toFixed(2)} s` }] };
+      return { fb, changes: [...changes.filter((c) => c.id !== piece.id), { id: piece.id, rev: piece.rev, value, t: edge === 'in' ? piece.out0 : piece.out1, stage: 'cut', label: `piece ${piece.n} ${edge === 'in' ? 'start' : 'end'} ${delta >= 0 ? '+' : ''}${delta.toFixed(2)} s` }] };
     });
   }
 
@@ -271,7 +271,7 @@
         {#if s.fb.notes.length}
           <ul class="notes">
             {#each s.fb.notes as n, i (i)}
-              <li><button class="at mono num" onclick={() => seek(n.t_out)}>{fmtTime(n.t_out, true)}</button><span>{n.text}</span><button class="btn ghost icon sm" aria-label="Remove note" onclick={() => s.edit((fb, ch) => ({ fb: removeNote(fb, i), changes: ch }))}><Icon name="x" size={12} /></button></li>
+              <li><button class="at mono num" onclick={() => seek(n.t)}>{fmtTime(n.t, true)}</button><span>{n.text}</span><button class="btn ghost icon sm" aria-label="Remove note" onclick={() => s.edit((fb, ch) => ({ fb: removeNote(fb, i), changes: ch }))}><Icon name="x" size={12} /></button></li>
             {/each}
           </ul>
         {/if}
