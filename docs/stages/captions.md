@@ -26,7 +26,8 @@ The picture probe samples the main rush at 2 frames a second at 320 px wide, onl
 - **pysubs2** (MIT) writes ASS. **libass** (ISC) burns it through the ffmpeg `ass` filter, so there is no browser or extra renderer.
 - The chunking rules are deterministic and tuned for speech:
   - phrases split at sentence punctuation and at natural pauses longer than `captions.pause_split` (0.5 s); a gap
-    across a cut is the editor's, not a pause, and never splits a phrase;
+    across a cut is the editor's, not a pause, and splits a phrase only when it is longer than 1.2 s (a silence left
+    in the edit);
   - a line never exceeds `max_chars`;
   - a chunk never ends on a function word ("and", "the", "of"); the word moves to the next chunk;
   - tiny or function-word-only chunks join a neighbour;

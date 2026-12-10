@@ -394,6 +394,55 @@ def test_qa_fails_late_and_past_runtime_and_reports_fast_share(ctx_factory):
     note = caption_fast_notice(info, 17.0)
     assert note.startswith("captions: 1 caption (first at 2.0s) is on screen for less time than it takes to read")
     assert caption_fast_notice({"caption_fast": [], "caption_fast_count": 0}, 17.0) is None
+    assert info["caption_rows"] == []
+
+
+def test_qa_notes_a_cue_wrapped_past_one_extra_row(ctx_factory):
+    from rushes.artifacts import write_artifact
+    from rushes.stages.qa import caption_rows_notice, caption_timing_gate
+
+    ctx = ctx_factory(**{"captions.lines": 1, "captions.max_cps": 17.0})
+    two = {"t0": 0.0, "t1": 1.5, "text": "a.\naaaaaaaaa.", "w0": 0, "w1": 1, "word_t0": 0.0}
+    three = {"t0": 2.0, "t1": 4.0, "text": "really.\nabsolutely.\nabsolutely.", "w0": 2, "w1": 4, "word_t0": 2.0}
+    write_artifact(ctx.w("captions.json"), "captions", {"chunks": 2, "lint": [], "cues": [two, three]})
+    _, info = caption_timing_gate(ctx, 30.0, 10.0)
+    assert info["caption_rows"] == [{"t0": 2.0, "rows": 3}]  # lines + 1 = 2 rows is allowed; 3 is noted
+    assert caption_rows_notice(info, 1).startswith("caption_rows: 1 caption wrap past 2 rows at 2.0s (3 rows)")
+    assert caption_rows_notice({"caption_rows": []}, 1) is None
+
+
+def test_a_long_silence_across_a_cut_still_ends_the_phrase():
+    """A pause across a cut is the editor's and never splits a phrase, except a silence left in the edit longer than
+    MERGE_GAP: then the words after it must not show seconds early."""
+    from rushes.stages.captions import MERGE_GAP
+
+    ws = [[0, 0.3, "We"], [0.35, 0.6, "went"], [3.6, 3.9, "out"], [3.95, 4.3, "there."]]
+    chunks = chunk_words(ws, 32, 1, R, cuts=[2.0], runtime=5)
+    assert [text(c) for c in chunks] == ["We went", "out there."]
+    (_, _, _), (t0, _, _) = cue_times(chunks, R, 5)
+    assert t0 >= 3.6 - 1e-3  # not on screen before its words
+    tight = [[0, 0.3, "We"], [0.35, 0.6, "went"], [0.6 + MERGE_GAP - 0.2, 0.6 + MERGE_GAP + 0.1, "out"]]
+    assert len(chunk_words(tight, 32, 1, R, cuts=[0.9], runtime=3)) == 1  # under MERGE_GAP across a cut: one phrase
+
+
+@pytest.mark.parametrize("frames_moved", [-2, -1, 1, 2])
+def test_trimming_a_cut_near_the_silence_threshold_regroups_only_there(frames_moved):
+    """A cut whose output pause sits within 2 frames of MERGE_GAP: trimming it may split or join the phrase at that cut,
+    and nothing else changes: the cues before the cut and after the next sentence end are the same."""
+    from rushes.stages.captions import MERGE_GAP
+
+    d = frames_moved / R.fps
+    before = [[0.0, 0.3, "So"], [0.35, 0.7, "then."], [1.0, 1.3, "We"], [1.35, 1.6, "went"]]
+    gap = MERGE_GAP + 0.01  # just over: split before the trim
+    after = [[1.6 + gap, 1.9 + gap, "out"], [1.95 + gap, 2.3 + gap, "there."], [3.4 + gap, 3.8 + gap, "Done."]]
+    a = chunk_words(before + after, 32, 1, R, cuts=[1.7], runtime=5.0 + gap)
+    moved = [[round(w[0] + d, 6), round(w[1] + d, 6), w[2]] for w in after]
+    b = chunk_words(before + moved, 32, 1, R, cuts=[1.7], runtime=5.0 + gap + d)
+    assert [text(c) for c in a] == ["So then.", "We went", "out there.", "Done."]
+    if gap + d > MERGE_GAP:
+        assert [text(c) for c in b] == [text(c) for c in a]
+    else:
+        assert [text(c) for c in b] == ["So then.", "We went out there.", "Done."]
 
 
 def test_lint_exempts_the_one_cue_of_an_edit_shorter_than_a_flash():

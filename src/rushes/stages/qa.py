@@ -252,6 +252,11 @@ def caption_timing_gate(ctx: Ctx, fps: float, runtime: float | None = None) -> t
         "caption_short": [{"t0": c["t0"], "dur": round(c["t1"] - c["t0"], 3)} for c in flagged("short")][:20],
         "caption_fast_share": round(len(flagged("fast")) / len(cues), 3) if cues else 0.0,
         "caption_fast_count": len(flagged("fast")),
+        "caption_rows": [  # cues wrapped past lines + 1 rows: phrases too close to show apart (captions stage)
+            {"t0": c["t0"], "rows": str(c["text"]).count("\n") + 1}
+            for c in cues
+            if str(c["text"]).count("\n") + 1 > int(p("lines", 1)) + 1
+        ][:20],
     }
     return not errs, info
 
@@ -267,6 +272,18 @@ def caption_fast_notice(info: dict, max_cps: float) -> str | None:
         f"less time than it takes to read at {max_cps:g} characters a second, because the speech there is faster than "
         "that. They stay in sync with the voice instead of falling behind; tighten the wording or slow that part down "
         "if it matters."
+    )
+
+
+def caption_rows_notice(info: dict, lines: int) -> str | None:
+    """The plain-language note for cues that wrap past ``lines + 1`` rows (``caption_timing_gate`` info), or None."""
+    rows = info.get("caption_rows") or []
+    if not rows:
+        return None
+    where = ", ".join(f"{c['t0']:.1f}s ({c['rows']} rows)" for c in rows[:5])
+    return (
+        f"caption_rows: {len(rows)} caption{'s' if len(rows) > 1 else ''} wrap past {lines + 1} rows at {where}: the "
+        "words there come too close together to show as separate captions. Check they still fit the frame."
     )
 
 
@@ -293,6 +310,8 @@ def edit_gates(r: QARun) -> None:
     r.gates["caption_timing"] = ok
     if note := caption_fast_notice(tinfo, float(ctx.p("captions.max_cps", 17.0))):
         r.notices.append(note)  # a warning, never a failure: the speech itself outruns the reading speed
+    if note := caption_rows_notice(tinfo, int(ctx.p("captions.lines", 1))):
+        r.notices.append(note)
     text = " ".join(w[2] for w in ow)
     hard, soft = lint_text(text, ctx.p("lint.banned") or [], ctx.p("lint.soft") or [])
     r.info["lint_hard"], r.info["lint_soft"] = hard, soft

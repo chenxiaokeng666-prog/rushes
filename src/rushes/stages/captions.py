@@ -434,8 +434,8 @@ def chunk_words(
     output length)."""
     lim = max_chars * lines
     txt = lambda c: " ".join(x[2] for x in c)
-    # a pause across a cut is the editor's, not the speaker's: it never ends a phrase, so trimming that cut by a frame
-    # cannot regroup the rest of the sentence (review-pack caption ids)
+    # a pause across a cut is the editor's, not the speaker's: it ends a phrase only past MERGE_GAP (a silence left in
+    # the edit), so trimming a tight cut by a frame cannot regroup the rest of the sentence (review-pack caption ids)
     cut_between = lambda a, b: any((a[0] + a[1]) / 2 < c <= (b[0] + b[1]) / 2 for c in cuts)  # noqa: E731
     ok = lambda c: fits(c, max_chars, lines)  # noqa: E731
     chunks: list[list[list]] = []
@@ -447,7 +447,7 @@ def chunk_words(
         brk = (
             nxt is None
             or re.search(r"[.?!;:]$", w[2])
-            or (nxt[0] - w[1] > rules.pause_s + EPS_T and not cut_between(w, nxt))
+            or (nxt[0] - w[1] > (MERGE_GAP if cut_between(w, nxt) else rules.pause_s) + EPS_T)
             or (w[2].endswith(",") and len(t) >= 12)
         )
         if not brk and nxt and (len(t + " " + nxt[2]) > lim or not ok(cur + [nxt])):
