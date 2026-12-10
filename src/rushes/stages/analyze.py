@@ -296,10 +296,12 @@ def proxy_args(rush: Path, out: Path, fps: float, size: tuple[int, int], dec: st
         "-map",
         "0:v:0",
         "-an",
+        "-filter_threads",
+        str(FFMPEG_THREADS),
         "-vf",
         vf,
     ]
-    return [*head, "-c:v", "mjpeg", "-q:v", "2", str(out)]
+    return [*head, "-c:v", "mjpeg", "-q:v", "2", "-threads", str(FFMPEG_THREADS), str(out)]
 
 
 def validate_proxy(path: Path, *, expected_samples: int, fps: float) -> None:
@@ -488,15 +490,14 @@ def _decode_rush(
 
 
 def _sample_count(rush: Path, fps: float) -> int:
-    """Samples on the source stream's duration, excluding a non-zero container start timestamp."""
+    """Samples on the source duration, using the fps filter's default nearest rounding."""
     pr = probe(rush)
     vs = video_stream(pr) or {}
     raw = vs.get("duration")
     if raw in (None, "N/A"):
         fmt = pr.get("format") or {}
-        start = vs.get("start_time") if vs.get("start_time") not in (None, "N/A") else fmt.get("start_time")
-        raw = max(0.0, float(fmt.get("duration") or 0.0) - max(0.0, float(start or 0.0)))
-    return max(1, math.ceil(float(raw) * fps))
+        raw = fmt.get("duration") or 0.0
+    return max(1, math.floor(float(raw) * fps + 0.5))
 
 
 def analyze_rush(

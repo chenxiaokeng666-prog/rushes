@@ -348,6 +348,39 @@ def test_proxy_command_fails_on_decode_errors_and_normalizes_range(tmp_path):
     assert "in_range=auto" in vf and "out_range=full" in vf and "flags=area" in vf
 
 
+def test_proxy_command_caps_decoder_filter_and_encoder_threads(tmp_path):
+    from rushes.stages import analyze as A
+
+    args = A.proxy_args(tmp_path / "in.mp4", tmp_path / "out.mkv", 5.0, (320, 180), "cpu")
+    input_at, codec_at = args.index("-i"), args.index("-c:v")
+    assert args[:input_at].count("-threads") == 1
+    assert args[input_at:codec_at].count("-filter_threads") == 1
+    assert args[codec_at:].count("-threads") == 1
+    for option in ("-threads", "-filter_threads"):
+        assert all(args[i + 1] == "1" for i, arg in enumerate(args) if arg == option)
+
+
+def test_sample_count_matches_ffmpeg_fps_rounding_for_fractional_duration(tmp_path, monkeypatch):
+    from rushes.stages import analyze as A
+
+    monkeypatch.setattr(A, "probe", lambda path: {"streams": [{"codec_type": "video", "duration": "51.033333"}]})
+    assert A._sample_count(tmp_path / "in.mp4", 5.0) == 255
+
+
+def test_sample_count_format_duration_does_not_subtract_nonzero_start(tmp_path, monkeypatch):
+    from rushes.stages import analyze as A
+
+    monkeypatch.setattr(
+        A,
+        "probe",
+        lambda path: {
+            "streams": [{"codec_type": "video", "duration": "N/A", "start_time": "1.5"}],
+            "format": {"duration": "4.0", "start_time": "1.5"},
+        },
+    )
+    assert A._sample_count(tmp_path / "in.mkv", 5.0) == 20
+
+
 def test_proxy_validation_rejects_successful_truncated_output(tmp_path):
     from rushes.pipeline import StageFailed
     from rushes.stages import analyze as A
