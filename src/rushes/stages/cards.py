@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import importlib.metadata
-import importlib.util
 import json
 import shutil
 from datetime import date
@@ -25,34 +22,8 @@ from ..util import log
 INSTALL_FIX = "pip install 'rushes[cards]' && playwright install chromium"
 
 
-def playwright_available() -> bool:
-    try:
-        return importlib.util.find_spec("playwright.sync_api") is not None
-    except (ImportError, ModuleNotFoundError):
-        return False
-
-
-def browser_info() -> dict:
-    """Cache-safe Playwright/Chromium identity without launching the browser."""
-    try:
-        installed = importlib.metadata.version("playwright")
-    except importlib.metadata.PackageNotFoundError:
-        installed = "missing"
-    info = {"playwright": installed, "chromium_exists": False}
-    if not playwright_available():
-        return info
-    try:
-        sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
-        with sync_playwright() as pw:
-            executable = Path(pw.chromium.executable_path)
-    except Exception:  # noqa: BLE001 - an incomplete optional install is a cache input, not a crash
-        return info | {"chromium_error": "browser inspection failed"}
-    info["chromium_path"] = hashlib.sha256(str(executable).encode()).hexdigest()[:16]
-    info["chromium_exists"] = executable.is_file()
-    if executable.is_file():
-        stat = executable.stat()
-        info["chromium_file"] = [stat.st_size, stat.st_mtime_ns]
-    return info
+def browser_info(*, timeout_ms: int = 15_000) -> dict:
+    return C.browser_info(timeout_ms=timeout_ms)
 
 
 def cards_edits(ctx: Ctx) -> list[Path]:

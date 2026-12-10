@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-import importlib
+import hashlib
+import importlib.metadata
+import json
 import os
 import re
 import shutil
 import signal
-import threading
+import subprocess
+import sys
+import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import date
 from html.parser import HTMLParser
@@ -47,6 +52,10 @@ _DISABLED_BROWSER_FEATURES = (
 _CSS_COMMENTS_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)'\"]*?))\s*\)", re.IGNORECASE)
 _CSS_IMPORT_RE = re.compile(r"@import\s+(?:url\(\s*)?(?:\"([^\"]*)\"|'([^']*)'|([^\s;)'\"]+))", re.IGNORECASE)
+
+
+class BrowserUnavailableError(RuntimeError):
+    """The isolated Playwright worker could not use its browser installation."""
 
 
 def _url_parts(raw: object) -> tuple[str, str, str] | None:
@@ -397,164 +406,97 @@ def _local_route(html: Path, notice=None):  # noqa: ANN001
     return guard
 
 
-def _close_quietly(owner) -> None:  # noqa: ANN001
-    close = getattr(owner, "close", None)
-    if callable(close):
-        try:
-            close()
-        except Exception:  # noqa: BLE001 - preserve the capture error that caused cleanup
-            pass
+def browser_executable_info(executable: Path) -> dict:
+    info = {
+        "chromium_path": hashlib.sha256(str(executable).encode()).hexdigest()[:16],
+        "chromium_exists": executable.is_file(),
+    }
+    if executable.is_file():
+        stat = executable.stat()
+        info["chromium_file"] = [stat.st_size, stat.st_mtime_ns]
+    return info
 
 
-def _driver_process(*owners):  # noqa: ANN001, ANN202
-    for owner in owners:
-        if owner is None:
-            continue
-        implementation = getattr(owner, "_impl_obj", owner)
-        connection = getattr(implementation, "_connection", None) or getattr(owner, "_connection", None)
-        transport = getattr(connection, "_transport", None)
-        process = getattr(transport, "_proc", None)
-        if process is not None:
-            return process
-    return None
-
-
-def _descendant_pids(pid: int) -> list[int]:
-    found: list[int] = []
-    pending = [pid]
-    while pending:
-        parent = pending.pop()
-        try:
-            children = [int(value) for value in Path(f"/proc/{parent}/task/{parent}/children").read_text().split()]
-        except (OSError, ValueError):
-            children = []
-        found.extend(children)
-        pending.extend(children)
-    return found
-
-
-def _kill_playwright(*owners) -> None:  # noqa: ANN002
-    """Kill the Playwright driver and its Chromium process tree after the card deadline."""
-    process = _driver_process(*owners)
-    if process is None:
-        return
-    pid = int(process.pid)
+def _kill_browser_group(process: subprocess.Popen) -> None:
     if os.name == "posix":
         try:
-            os.kill(pid, signal.SIGSTOP)
+            os.killpg(process.pid, signal.SIGKILL)
         except OSError:
             pass
-        for child in reversed(_descendant_pids(pid)):
-            try:
-                os.kill(child, signal.SIGKILL)
-            except OSError:
-                pass
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    else:  # pragma: no cover - Playwright's process handle is the portable fallback
+    else:  # pragma: no cover - CI exercises POSIX process groups
         try:
             process.kill()
         except OSError:
             pass
+    process.communicate()
 
 
-def _stop_quietly(*owners) -> None:  # noqa: ANN002
-    for owner in owners:
-        stop = getattr(owner, "stop", None)
-        if callable(stop):
-            try:
-                stop()
-            except Exception:  # noqa: BLE001 - a killed driver makes stop fail normally
-                pass
-            return
+def _run_browser(request: dict, timeout_ms: int) -> dict:
+    deadline = time.monotonic() + timeout_ms / 1000
+    with tempfile.TemporaryDirectory(prefix="rushes-card-browser-") as folder:
+        root = Path(folder)
+        request_path = root / "request.json"
+        result_path = root / "result.json"
+        request_path.write_text(json.dumps(request))
+        process = subprocess.Popen(  # noqa: S603 - fixed interpreter and package-owned module
+            [sys.executable, "-m", "rushes.cards_browser", str(request_path), str(result_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,  # type: ignore[attr-defined]
+        )
+        try:
+            process.communicate(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _kill_browser_group(process)
+            raise TimeoutError(f"local HTML card exceeded its {timeout_ms} ms deadline") from None
+        if process.returncode or not result_path.is_file():
+            raise RuntimeError("local HTML browser worker failed")
+        result = json.loads(result_path.read_text())
+        if not result.get("ok"):
+            detail = result.get("error_type") or "browser error"
+            if result.get("playwright_error"):
+                raise BrowserUnavailableError(f"local HTML browser worker failed ({detail})")
+            raise RuntimeError(f"local HTML browser worker failed ({detail})")
+        return result["value"]
+
+
+def browser_info(*, timeout_ms: int = 15_000) -> dict:
+    """Inspect Playwright and Chromium in a disposable process with a wall-clock deadline."""
+    try:
+        installed = importlib.metadata.version("playwright")
+    except importlib.metadata.PackageNotFoundError:
+        installed = "missing"
+    try:
+        return _run_browser({"operation": "info"}, timeout_ms)
+    except TimeoutError:
+        return {"playwright": installed, "chromium_exists": False, "chromium_error": "browser inspection timed out"}
 
 
 def capture_html(html: Path, phrase: str, image: Path, *, timeout_ms: int = 15_000) -> dict:
-    """Render one bounded local HTML page in an offline browser with one wall-clock deadline."""
+    """Render bounded local HTML in an isolated browser process with a wall-clock deadline."""
     allowed = local_page_files(html)
     if not allowed:
         raise FileNotFoundError("local HTML file does not exist or is not allowed")
     source = allowed[0]
     phrase = safe_phrase(phrase)
-    sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
     image.parent.mkdir(parents=True, exist_ok=True)
     tmp = image.with_suffix(".part.png")
-    manager = sync_playwright()
-    pw = browser = context = None
-    finished = threading.Event()
-    expired = threading.Event()
-
-    def expire() -> None:
-        if not finished.wait(timeout_ms / 1000):
-            expired.set()
-            _kill_playwright(manager, pw, browser)
-
-    watchdog = threading.Thread(target=expire, name="rushes-card-browser-deadline", daemon=True)
-    watchdog.start()
-    failure: Exception | None = None
     try:
-        pw = manager.start()
-        browser = pw.chromium.launch(
-            headless=True,
-            timeout=timeout_ms,
-            args=[
-                "--disable-background-networking",
-                "--disable-preconnect",
-                "--disable-webrtc",
-                "--dns-prefetch-disable",
-                f"--disable-features={','.join(_DISABLED_BROWSER_FEATURES)}",
-                "--enforce-webrtc-ip-permission-check",
-                "--host-resolver-rules=MAP * ~NOTFOUND",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-            ],
+        result = _run_browser(
+            {
+                "operation": "capture",
+                "html": str(source),
+                "image": str(tmp),
+                "phrase": phrase,
+                "timeout_ms": timeout_ms,
+            },
+            timeout_ms,
         )
-        context = browser.new_context(
-            viewport={"width": 1920, "height": 1080},
-            device_scale_factor=2,
-            color_scheme="dark",
-            locale="en-US",
-            java_script_enabled=False,
-            storage_state=None,
-            service_workers="block",
-        )
-        context.clear_cookies()
-        clear_permissions = getattr(context, "clear_permissions", None)
-        if callable(clear_permissions):
-            clear_permissions()
-        page = context.new_page()
-        page.set_default_timeout(timeout_ms)
-        page.route("**/*", _local_route(source))
-        page.route_web_socket("**/*", lambda websocket: websocket.close())
-        page.goto(source.as_uri(), wait_until="domcontentloaded", timeout=timeout_ms)
-        page.screenshot(path=str(tmp), full_page=True, animations="disabled", timeout=timeout_ms)
-        boxes = page.evaluate(_BOXES_JS, {"phrase": phrase, "scale": 2})
-        metadata = page.evaluate(
-            """() => {
-              const content = sels => { for (const s of sels) { const e = document.querySelector(s); if (e && e.content) return e.content; } return ''; };
-              return {
-                title: content(['meta[property="og:title"]', 'meta[name="title"]']) || document.title || '',
-                publisher: content(['meta[property="og:site_name"]', 'meta[name="publisher"]', 'meta[name="application-name"]']),
-                date: content(['meta[property="article:published_time"]', 'meta[name="date"]', 'meta[name="publication_date"]'])
-              };
-            }"""
-        )
-    except Exception as error:  # noqa: BLE001 - translate an expired browser session after cleanup
-        failure = error
-    finally:
-        _close_quietly(context)
-        _close_quietly(browser)
-        _stop_quietly(pw, manager)
-        finished.set()
-        watchdog.join(timeout=0.1)
-    if expired.is_set():
+    except Exception:
         tmp.unlink(missing_ok=True)
-        raise TimeoutError(f"local HTML card exceeded its {timeout_ms} ms deadline")
-    if failure is not None:
-        tmp.unlink(missing_ok=True)
-        raise failure
+        raise
     tmp.replace(image)
     with Image.open(image) as opened:
         width, height = opened.size
@@ -563,8 +505,8 @@ def capture_html(html: Path, phrase: str, image: Path, *, timeout_ms: int = 15_0
         "width": width,
         "height": height,
         "phrase": phrase,
-        "boxes": boxes,
-        "metadata": safe_card_data(metadata),
+        "boxes": result["boxes"],
+        "metadata": result["metadata"],
         "kind": "html",
     }
 

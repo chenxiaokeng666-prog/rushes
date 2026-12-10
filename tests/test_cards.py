@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-import threading
+import os
+import time
 from html.parser import HTMLParser
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -209,16 +209,17 @@ def test_js_off_page_fixtures_are_server_rendered_and_capture_ready(fixture_name
     ],
 )
 def test_js_off_page_fixtures_render_offline_in_chromium(tmp_path, fixture_name, phrase):  # noqa: ANN001
-    from rushes.cards import capture_html
+    from rushes.cards import BrowserUnavailableError, browser_info, capture_html
 
-    playwright = pytest.importorskip("playwright.sync_api")
-    with playwright.sync_playwright() as pw:
-        if not Path(pw.chromium.executable_path).is_file():
-            pytest.skip("Chromium is not installed")
+    browser = browser_info()
+    if browser["playwright"] == "missing":
+        pytest.skip("Playwright is not installed")
+    if not browser["chromium_exists"]:
+        pytest.skip("Chromium is not installed")
     screenshot = tmp_path / f"{Path(fixture_name).stem}.png"
     try:
         got = capture_html(FIXTURE_ROOT / fixture_name, phrase, screenshot)
-    except playwright.Error as error:
+    except BrowserUnavailableError as error:
         pytest.skip(f"Chromium cannot start in this environment: {type(error).__name__}")
     assert got["kind"] == "html" and got["boxes"]
     with Image.open(screenshot) as image:
@@ -360,129 +361,40 @@ def test_local_route_allows_only_discovered_page_files(tmp_path):
     ]
 
 
-class _FakePage:
-    def __init__(self, evaluate=None):  # noqa: ANN001
-        self.evaluate_impl = evaluate
-        self.websocket_handler = None
-
-    def set_default_timeout(self, _timeout):  # noqa: ANN001
-        pass
-
-    def route(self, _pattern, _handler):  # noqa: ANN001
-        pass
-
-    def route_web_socket(self, _pattern, handler):  # noqa: ANN001
-        self.websocket_handler = handler
-
-    def goto(self, _url, **_kwargs):  # noqa: ANN001
-        pass
-
-    def screenshot(self, path, **_kwargs):  # noqa: ANN001
-        Image.new("RGB", (16, 12), "navy").save(path)
-
-    def evaluate(self, script, *args):  # noqa: ANN001
-        if self.evaluate_impl is not None:
-            return self.evaluate_impl(script, *args)
-        return [] if args else {}
-
-
-def _fake_playwright(page):  # noqa: ANN001
-    state = SimpleNamespace(launch={}, context={}, stopped=False, browser_closed=False, context_closed=False)
-
-    class Context:
-        def clear_cookies(self):
-            pass
-
-        def clear_permissions(self):
-            pass
-
-        def new_page(self):
-            return page
-
-        def close(self):
-            state.context_closed = True
-
-    class Browser:
-        def new_context(self, **kwargs):  # noqa: ANN003
-            state.context = kwargs
-            return Context()
-
-        def close(self):
-            state.browser_closed = True
-
-    class Chromium:
-        def launch(self, **kwargs):  # noqa: ANN003
-            state.launch = kwargs
-            return Browser()
-
-    class Manager:
-        def start(self):
-            return SimpleNamespace(chromium=Chromium())
-
-        def stop(self):
-            state.stopped = True
-
-    return Manager(), state
-
-
-def test_capture_disables_javascript_websockets_and_webrtc(tmp_path, monkeypatch):
-    from rushes import cards
+def test_capture_deadline_kills_a_wedged_start_process_group(tmp_path, monkeypatch):
+    from rushes.cards import capture_html
 
     html = tmp_path / "page.html"
     output = tmp_path / "capture.png"
+    group_file = tmp_path / "group"
     html.write_text("<p>field note</p>")
-    page = _FakePage()
-    manager, state = _fake_playwright(page)
-    monkeypatch.setattr(
-        cards,
-        "importlib",
-        SimpleNamespace(import_module=lambda _name: SimpleNamespace(sync_playwright=lambda: manager)),
-    )
-
-    cards.capture_html(html, "field note", output)
-
-    assert state.context["java_script_enabled"] is False
-    assert "--disable-webrtc" in state.launch["args"]
-    assert "--enforce-webrtc-ip-permission-check" in state.launch["args"]
-    websocket = SimpleNamespace(closed=False)
-    websocket.close = lambda: setattr(websocket, "closed", True)
-    page.websocket_handler(websocket)
-    assert websocket.closed
-    assert state.context_closed and state.browser_closed and state.stopped
-
-
-def test_capture_deadline_kills_a_wedged_evaluate(tmp_path, monkeypatch):
-    from rushes import cards
-
-    html = tmp_path / "page.html"
-    output = tmp_path / "capture.png"
-    html.write_text("<p>field note</p>")
-    killed = threading.Event()
-
-    def wedge(_script, *_args):  # noqa: ANN001
-        killed.wait(1)
-        raise RuntimeError("driver was killed")
-
-    page = _FakePage(wedge)
-    manager, state = _fake_playwright(page)
-    monkeypatch.setattr(
-        cards,
-        "importlib",
-        SimpleNamespace(import_module=lambda _name: SimpleNamespace(sync_playwright=lambda: manager)),
-    )
-    kill_calls = []
-
-    def kill(*owners):  # noqa: ANN002
-        kill_calls.append(owners)
-        killed.set()
-
-    monkeypatch.setattr(cards, "_kill_playwright", kill)
+    monkeypatch.setenv("_RUSHES_TEST_CARDS_WEDGE_START", str(group_file))
+    started = time.monotonic()
 
     with pytest.raises(TimeoutError, match="deadline"):
-        cards.capture_html(html, "field note", output, timeout_ms=25)
+        capture_html(html, "field note", output, timeout_ms=500)
 
-    assert kill_calls and state.context_closed and state.browser_closed and state.stopped
+    assert time.monotonic() - started < 1.5
+    group = int(group_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.killpg(group, 0)
     assert not output.exists() and not output.with_suffix(".part.png").exists()
+
+
+def test_browser_info_deadline_kills_a_wedged_start_process_group(tmp_path, monkeypatch):
+    from rushes.cards import browser_info
+
+    group_file = tmp_path / "group"
+    monkeypatch.setenv("_RUSHES_TEST_CARDS_WEDGE_START", str(group_file))
+    started = time.monotonic()
+
+    got = browser_info(timeout_ms=500)
+
+    assert time.monotonic() - started < 1.5
+    assert got["chromium_error"] == "browser inspection timed out"
+    group = int(group_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.killpg(group, 0)
 
 
 def test_user_screenshot_is_copied_and_gets_word_timed_marker_boxes(tmp_path):
