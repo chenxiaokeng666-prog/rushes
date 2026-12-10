@@ -140,14 +140,24 @@ class Unit:
     pinned: bool = False
 
 
-def _screen_cap(max_screen_s: float, fps: float) -> int:
-    """The exact rounded frame cap shared by every screen-overrun calculation."""
-    return round(max_screen_s * fps)
+def _frame_limit(seconds: float, fps: float) -> int:
+    """A seconds limit in the frame domain used by every duration comparison."""
+    return round(seconds * fps)
+
+
+def _frames_at_most(frames, seconds: float, fps: float):  # noqa: ANN001, ANN202
+    """Whether frame durations/positions are at most a rounded seconds limit."""
+    return frames <= _frame_limit(seconds, fps)
+
+
+def _frames_at_least(frames, seconds: float, fps: float):  # noqa: ANN001, ANN202
+    """Whether frame durations/positions are at least a rounded seconds limit."""
+    return frames >= _frame_limit(seconds, fps)
 
 
 def _screen_overrun(frames, max_screen_s: float, fps: float):  # noqa: ANN001, ANN202
     """Frames in a screen stretch beyond its rounded frame limit."""
-    return np.maximum(0, frames - _screen_cap(max_screen_s, fps))
+    return np.maximum(0, frames - _frame_limit(max_screen_s, fps))
 
 
 @dataclass
@@ -245,6 +255,7 @@ def cue_units(
     cfg: dict,
     runtime: float,
     chapters: list[dict],
+    fps: float,
     salience: dict[int, dict] | None = None,
     activity: list[tuple[float, float]] | None = None,
 ) -> None:
@@ -263,7 +274,7 @@ def cue_units(
     outro = runtime * (1 - cfg["outro_share"])
     for k, u in enumerate(units):
         cues: list[dict] = []
-        if cfg["first_beat_s"] <= 0 and (u.out0 < cfg["hook_s"] or k == 0):
+        if _frame_limit(cfg["first_beat_s"], fps) <= 0 and (u.f0 < _frame_limit(cfg["hook_s"], fps) or k == 0):
             w = W_OPEN if k == 0 else W_HOOK  # the presenter opens the video
             cues.append({"cue": "hook", "w": w, "why": "face for the hook"})
         if k == len(units) - 1:
@@ -361,15 +372,15 @@ def solve(
             )
         return res
     frame_units(units, pieces, runtime, fps)
-    cue_units(units, c, float(runtime), chapters, salience, activity)
+    cue_units(units, c, float(runtime), chapters, fps, salience, activity)
     for u in units:
         a, b = u.f0 / fps, u.f1 / fps
         hit = next((w for x, y, w in blocked or [] if x < b - 1e-9 and a < y - 1e-9), None)
         if hit:
             u.forbidden = hit
-        elif c["mode"] == "auto" and u.f0 / fps < c["first_beat_s"] - 1e-9:
+        elif c["mode"] == "auto" and not _frames_at_least(u.f0, c["first_beat_s"], fps):
             u.forbidden = f"before layout.first_beat_s ({c['first_beat_s']:g} s): the opening stays on the screen"
-        elif (u.f1 - u.f0) / fps > c["max_s"] + 1e-9 and c["mode"] == "auto":
+        elif c["mode"] == "auto" and not _frames_at_most(u.f1 - u.f0, c["max_s"], fps):
             u.forbidden = f"the sentence is longer than layout.max_s ({c['max_s']:g} s)"
     for p in pins or []:
         t0, t1, lay = float(p["t0"]), float(p["t1"]), str(p.get("layout", "face"))
@@ -387,7 +398,9 @@ def solve(
         best = max(tail, key=lambda u: (u.value, u.f0))
         best.pinned = True
     hook = units[0]
-    if c["mode"] == "auto" and c["hook_s"] > 0 and hook.forbidden is None:  # wherever the first sentence starts
+    if (
+        c["mode"] == "auto" and _frame_limit(c["hook_s"], fps) > 0 and hook.forbidden is None
+    ):  # wherever the first sentence starts
         # the face opens the video: the first kept sentence is a hard beat (alone when the next one would pass max_s)
         hook.pinned = True
     auto_plan = None
@@ -439,6 +452,8 @@ def _coarse_plans(units: list[Unit], fps: float, c: dict, total: int, limit: int
     pin = np.concatenate([[0], np.cumsum([u.pinned for u in units])])
     mn, mx = c["min_s"], c["max_s"]
     gap, over, tgap = c["min_screen_s"], c["max_screen_s"], max(1.0, c["target_gap_s"])
+    mn_frames, mx_frames = _frame_limit(mn, fps), _frame_limit(mx, fps)
+    gap_frames, over_frames = _frame_limit(gap, fps), _frame_limit(over, fps)
     NEG, DEAD = -1e18, np.int32(2**30)
     start = np.full(K, NEG)
     start[0] = 0.0
@@ -455,22 +470,23 @@ def _coarse_plans(units: list[Unit], fps: float, c: dict, total: int, limit: int
     # min_screen_s clear of both ends) is never best: splitting it there is legal and leaves less screen over the
     # limit. So a long stretch ending at j starts after the last such room: thr[j] (the start of the room's
     # beat, less min_screen_s); shorter stretches start anywhere.
-    e0 = np.searchsorted(B, B[:-1] + mn - 1e-9, side="left")  # the shortest beat from each boundary
+    e0 = np.searchsorted(fr, fr[:-1] + mn_frames, side="left")  # the shortest beat from each boundary
     e0c = np.minimum(e0, n)
-    room = (e0 <= n) & (B[e0c] - B[:-1] <= mx + 1e-9) & (bad[e0c] == bad[:-1])
-    a_s, b_s = B[:-1][room], B[e0c][room]
-    o = np.argsort(b_s, kind="stable")
-    a_s, b_s = np.maximum.accumulate(a_s[o]) if len(o) else a_s, b_s[o]
+    room = (e0 <= n) & (fr[e0c] - fr[:-1] <= mx_frames) & (bad[e0c] == bad[:-1])
+    a_f, b_f = fr[:-1][room], fr[e0c][room]
+    o = np.argsort(b_f, kind="stable")
+    a_f, b_f = np.maximum.accumulate(a_f[o]) if len(o) else a_f, b_f[o]
     liveF = np.zeros(n + 1, bool)  # a face segment can end at this boundary (the start counts as one)
     liveF[0] = True
     for j in range(1, n + 1):
         # face [i, j): after a screen segment ending at i (or the start); its frames move the bucket on
         best, arg, bo = np.full(K, NEG), np.zeros(K, idx), np.full(K, DEAD, np.int32)
         for i in range(j - 1, -1, -1):
+            frames = fr[j] - fr[i]
             dur = B[j] - B[i]
-            if dur > mx + 1e-9:
+            if frames > mx_frames:
                 break
-            if dur < mn - 1e-9 or bad[j] - bad[i]:
+            if frames < mn_frames or bad[j] - bad[i]:
                 continue
             prev, po = (start, ostart) if i == 0 else (S[i], OS[i])
             sh = int(round((fr[j] - fr[i]) / g))
@@ -485,17 +501,17 @@ def _coarse_plans(units: list[Unit], fps: float, c: dict, total: int, limit: int
         F[j], Fi[j], OF[j] = best, arg, bo
         liveF[j] = bool((bo < DEAD).any())
         # screen [i, j): after a face segment ending at i (or the start); short only at either end
-        lo = int(np.searchsorted(B, B[j] - over - 1e-9, side="left"))  # from here on: not over max_screen_s
-        k = int(np.searchsorted(b_s, B[j] - gap - 1e-9, side="right"))
+        lo = int(np.searchsorted(fr, fr[j] - over_frames, side="left"))  # from here on: not over max_screen_s
+        k = int(np.searchsorted(b_f, fr[j] - gap_frames, side="right"))
         if k:
-            lo = min(lo, int(np.searchsorted(B, a_s[k - 1] - gap - 1e-9, side="left")))
+            lo = min(lo, int(np.searchsorted(fr, a_f[k - 1] - gap_frames, side="left")))
         else:
             lo = 0
         i = lo + np.flatnonzero(liveF[lo:j])  # only where a face segment can end (or the start): a no-face hour
         if not len(i):  # searches one start, not every boundary before it
             continue
         dur = B[j] - B[i]
-        ok = (pin[j] - pin[i] == 0) & ((dur >= gap - 1e-9) | (i == 0) | (j == n))
+        ok = (pin[j] - pin[i] == 0) & ((fr[j] - fr[i] >= gap_frames) | (i == 0) | (j == n))
         inner = (i > 0) & (j < n)
         excess = _screen_overrun(fr[j] - fr[i], over, fps)
         cost = np.where(inner, c["spread"] * (dur / tgap) ** 2, 0.0) + SWITCH
@@ -579,16 +595,21 @@ def _plan_graph(units: list[Unit], fr: np.ndarray, c: dict, fps: float) -> _Plan
     gain = np.concatenate([[0.0], np.cumsum(values * np.diff(seconds))])
     bad = np.concatenate([[0], np.cumsum([unit.forbidden is not None for unit in units])])
     pin = np.concatenate([[0], np.cumsum([unit.pinned for unit in units])])
+    min_frames, max_frames = _frame_limit(c["min_s"], fps), _frame_limit(c["max_s"], fps)
+    min_screen_frames = _frame_limit(c["min_screen_s"], fps)
+    max_screen_frames = _frame_limit(c["max_screen_s"], fps)
 
     face_starts: list[list[int]] = [[] for _ in range(n + 1)]
     face_ends: list[list[int]] = [[] for _ in range(n + 1)]
     for j in range(1, n + 1):
-        first = int(np.searchsorted(seconds, seconds[j] - c["max_s"] - 1e-9, side="left"))
-        last = int(np.searchsorted(seconds, seconds[j] - c["min_s"] + 1e-9, side="right"))
+        first = int(np.searchsorted(fr, fr[j] - max_frames, side="left"))
+        last = int(np.searchsorted(fr, fr[j] - min_frames, side="right"))
         face_starts[j] = [
             i
             for i in range(first, min(j, last))
-            if c["min_s"] - 1e-9 <= seconds[j] - seconds[i] <= c["max_s"] + 1e-9 and bad[j] == bad[i]
+            if _frames_at_least(fr[j] - fr[i], c["min_s"], fps)
+            and _frames_at_most(fr[j] - fr[i], c["max_s"], fps)
+            and bad[j] == bad[i]
         ]
         for i in face_starts[j]:
             face_ends[i].append(j)
@@ -596,10 +617,10 @@ def _plan_graph(units: list[Unit], fr: np.ndarray, c: dict, fps: float) -> _Plan
     # Once a legal beat fits with min_screen_s clear on both sides, a longer screen edge cannot be part of the
     # minimum-overrun rank: inserting that beat strictly lowers its overrun. This is the same bounded proof used by
     # the coarse hint, but all retained edges and every rank below use exact frames.
-    shortest = np.searchsorted(seconds, seconds[:-1] + c["min_s"] - 1e-9, side="left")
+    shortest = np.searchsorted(fr, fr[:-1] + min_frames, side="left")
     clipped = np.minimum(shortest, n)
-    room = (shortest <= n) & (seconds[clipped] - seconds[:-1] <= c["max_s"] + 1e-9) & (bad[clipped] == bad[:-1])
-    room_starts, room_ends = seconds[:-1][room], seconds[clipped][room]
+    room = (shortest <= n) & (fr[clipped] - fr[:-1] <= max_frames) & (bad[clipped] == bad[:-1])
+    room_starts, room_ends = fr[:-1][room], fr[clipped][room]
     order = np.argsort(room_ends, kind="stable")
     room_starts = np.maximum.accumulate(room_starts[order]) if len(order) else room_starts
     room_ends = room_ends[order]
@@ -609,20 +630,19 @@ def _plan_graph(units: list[Unit], fr: np.ndarray, c: dict, fps: float) -> _Plan
     for j in range(1, n + 1):
         if j < n and not face_ends[j]:
             continue
-        first = int(np.searchsorted(seconds, seconds[j] - c["max_screen_s"] - 1e-9, side="left"))
-        k = int(np.searchsorted(room_ends, seconds[j] - c["min_screen_s"] - 1e-9, side="right"))
+        first = int(np.searchsorted(fr, fr[j] - max_screen_frames, side="left"))
+        k = int(np.searchsorted(room_ends, fr[j] - min_screen_frames, side="right"))
         if k:
             first = min(
                 first,
-                int(np.searchsorted(seconds, room_starts[k - 1] - c["min_screen_s"] - 1e-9, side="left")),
+                int(np.searchsorted(fr, room_starts[k - 1] - min_screen_frames, side="left")),
             )
         else:
             first = 0
         for i in range(first, j):
-            duration = seconds[j] - seconds[i]
             if i and not can_end_face[i]:
                 continue
-            if pin[j] != pin[i] or (i > 0 and j < n and duration < c["min_screen_s"] - 1e-9):
+            if pin[j] != pin[i] or (i > 0 and j < n and not _frames_at_least(fr[j] - fr[i], c["min_screen_s"], fps)):
                 continue
             screen_ends[i].append(j)
     return _PlanGraph(fr, seconds, gain, face_ends, screen_ends)
@@ -1108,7 +1128,7 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
 def _emit(res: Result, units: list[Unit], segs: list, fps: float, c: dict, total: int, vetoes: list[dict] | None) -> None:
     vs = [float(v["t"]) for v in vetoes or [] if v.get("hide", True) and v.get("t") is not None]
     timeline: list[dict] = []
-    prev_screen = 0.0
+    prev_screen_frames = 0
     for i, j, lay in segs:
         f0 = 0 if i == 0 else units[i].f0
         f1 = total if j == len(units) else units[j - 1].f1
@@ -1127,14 +1147,14 @@ def _emit(res: Result, units: list[Unit], segs: list, fps: float, c: dict, total
                 "text": " ".join(u.text for u in seg_units),
             }
             app["id"] = decision_key("layout", app["key"])
-            app["reason"], app["cues"] = _reason(seg_units, prev_screen, c)
+            app["reason"], app["cues"] = _reason(seg_units, prev_screen_frames, c, fps)
             if any(abs(t - src) < VETO_TOL for t in vs):
                 res.dropped.append(app | {"dropped": f"vetoed in review ({app['id']})"})
                 lay = "screen"
             else:
                 res.appearances.append(app)
         if lay == "screen":
-            prev_screen = (f1 - f0) / fps
+            prev_screen_frames = f1 - f0
         if timeline and timeline[-1]["layout"] == lay:
             timeline[-1]["f1"] = f1
         else:
@@ -1145,8 +1165,10 @@ def _emit(res: Result, units: list[Unit], segs: list, fps: float, c: dict, total
     face_frames = sum(a["f1"] - a["f0"] for a in res.appearances)
     exact_share = face_frames / total if total else 0.0
     res.share = round(exact_share, 6)
-    longest = max((s["f1"] - s["f0"] for s in timeline if s["layout"] == "screen"), default=0) / fps
-    if c["mode"] == "auto" and longest > c["max_screen_s"] + 1e-6:
+    longest_frames = max((s["f1"] - s["f0"] for s in timeline if s["layout"] == "screen"), default=0)
+    longest = longest_frames / fps
+    over_screen_limit = not _frames_at_most(longest_frames, c["max_screen_s"], fps)
+    if c["mode"] == "auto" and over_screen_limit:
         res.notes.append(
             f"a screen stretch of {longest:.0f} s is over layout.max_screen_s ({c['max_screen_s']:g} s): no allowed "
             "sentence to break it (B-roll, no face in the camera, or a review veto)"
@@ -1157,7 +1179,7 @@ def _emit(res: Result, units: list[Unit], segs: list, fps: float, c: dict, total
             res.warnings.append(
                 {"what": f"face share {res.share:.0%} is outside {c['share']:.0%} +/- {c['share_band']:.0%}", "ids": ids}
             )
-        if longest > c["max_screen_s"] + 1e-6:
+        if over_screen_limit:
             res.warnings.append({"what": res.notes[-1], "ids": ids})
         if c["close_beat"] and not any(a["f1"] / fps > float(total / fps) * (1 - c["outro_share"]) for a in res.appearances):
             res.warnings.append({"what": f"no face beat in the last {c['outro_share']:.0%} of the runtime", "ids": ids[-1:]})
@@ -1171,15 +1193,15 @@ def _emit(res: Result, units: list[Unit], segs: list, fps: float, c: dict, total
             res.considered.append(_record(a, False))
 
 
-def _reason(seg: list[Unit], prev_screen: float, c: dict) -> tuple[str, list[str]]:
+def _reason(seg: list[Unit], prev_screen_frames: int, c: dict, fps: float) -> tuple[str, list[str]]:
     """The appearance's reason: its strongest positive cue, else the screen stretch it breaks, else the share."""
     pos = [(cue["w"], -k, cue) for k, u in enumerate(seg) for cue in u.cues if cue["w"] > 0]
     cues = sorted({cue["cue"] for u in seg for cue in u.cues})
     best = max(pos, key=lambda x: (x[0], x[1]))[2] if pos else None
     if best is not None and best["w"] >= 0.3:
         return best["why"], cues
-    if prev_screen >= c["target_gap_s"]:
-        return f"face after {prev_screen:.0f} s of screen", cues
+    if _frames_at_least(prev_screen_frames, c["target_gap_s"], fps):
+        return f"face after {prev_screen_frames / fps:.0f} s of screen", cues
     if best is not None:
         return best["why"], cues
     return "face to keep the presenter in view (layout.share)", cues

@@ -31,6 +31,13 @@ def filler(n: int, dur: float = 5.0) -> list[tuple[str, float]]:
     return [(f"the {names[k % 10]} setting changes the output value.", dur) for k in range(n)]
 
 
+def non_frame_limit(frame_counts: list[int]):
+    """Seconds limits deliberately 0.4..0.6 frames away from an integer boundary."""
+    return st.tuples(st.sampled_from(frame_counts), st.integers(min_value=4, max_value=6)).map(
+        lambda pair: (pair[0] + pair[1] / 10) / FPS
+    )
+
+
 OPEN = {"first_beat_s": 0, "share": 0.33, "max_s": 25.0}  # a creator profile: the face opens, a third of the runtime
 
 
@@ -230,13 +237,14 @@ def legal_shares(units, fps: float, c: dict, total: int) -> list[float]:
             k = m
         ok = True
         for r, (i, j, face) in enumerate(runs):
-            dur = (units[j - 1].f1 - units[i].f0) / fps
+            frames = units[j - 1].f1 - units[i].f0
             if face:
-                ok &= c["min_s"] - 1e-9 <= dur <= c["max_s"] + 1e-9 and not any(u.forbidden for u in units[i:j])
+                ok &= L._frames_at_least(frames, c["min_s"], fps)
+                ok &= L._frames_at_most(frames, c["max_s"], fps) and not any(u.forbidden for u in units[i:j])
             else:
                 ok &= any(u.pinned for u in units[i:j]) is False
                 if 0 < r < len(runs) - 1:
-                    ok &= dur >= c["min_screen_s"] - 1e-9
+                    ok &= L._frames_at_least(frames, c["min_screen_s"], fps)
         if ok:
             out.append(sum(units[j - 1].f1 - units[i].f0 for i, j, f in runs if f) / total)
     return out
@@ -396,14 +404,15 @@ def legal_overruns(units, fps: float, c: dict, total: int) -> list[int]:
             k = m
         ok, over = True, 0
         for r, (i, j, face) in enumerate(runs):
-            dur = (B[j] - B[i]) / fps
+            frames = B[j] - B[i]
             if face:
-                ok &= c["min_s"] - 1e-9 <= dur <= c["max_s"] + 1e-9 and not any(u.forbidden for u in units[i:j])
+                ok &= L._frames_at_least(frames, c["min_s"], fps)
+                ok &= L._frames_at_most(frames, c["max_s"], fps) and not any(u.forbidden for u in units[i:j])
             else:
                 ok &= not any(u.pinned for u in units[i:j])
                 if 0 < r < len(runs) - 1:
-                    ok &= dur >= c["min_screen_s"] - 1e-9
-                over += int(L._screen_overrun(B[j] - B[i], c["max_screen_s"], fps))
+                    ok &= L._frames_at_least(frames, c["min_screen_s"], fps)
+                over += int(L._screen_overrun(frames, c["max_screen_s"], fps))
         if ok:
             out.append(over)
     return out
@@ -444,6 +453,27 @@ def test_coarse_share_never_displaces_the_exact_minimum_overrun():
         )
         == 174
     )
+
+
+def test_rounded_screen_cap_keeps_the_all_screen_plan_in_band():
+    """A 2.32 s cap rounds to 70 frames, so a 70-frame screen stretch has no overrun and must stay in-band."""
+    lengths = [20, 30, 20]
+    words, sentences, pieces, runtime = take([("a word goes there now.", frames / FPS) for frames in lengths], pause=0.0)
+    cfg = {
+        "share": 0.0,
+        "share_band": 0.0,
+        "first_beat_s": 0.0,
+        "hook_s": 0.0,
+        "close_beat": False,
+        "max_screen_s": 2.32,
+    }
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+
+    assert [unit.f1 - unit.f0 for unit in res.units] == lengths
+    assert [(span["layout"], span["f1"] - span["f0"]) for span in res.timeline] == [("screen", 70)]
+    assert res.share == 0.0
+    assert not res.notes
+    assert not res.warnings
 
 
 def test_coarse_global_band_search_keeps_the_minimum_unavoidable_overrun():
@@ -496,13 +526,14 @@ def exhaustive_plans(units, fps: float, c: dict, total: int) -> list[tuple[int, 
             frames = bounds[j] - bounds[i]
             duration = frames / fps
             if face:
-                legal &= c["min_s"] - 1e-9 <= duration <= c["max_s"] + 1e-9
+                legal &= L._frames_at_least(frames, c["min_s"], fps)
+                legal &= L._frames_at_most(frames, c["max_s"], fps)
                 legal &= not any(unit.forbidden for unit in units[i:j])
                 face_frames += frames
                 score += sum(values[i:j]) - L.HOLD * (duration / c["max_s"]) ** 2 - L.SWITCH
             else:
                 legal &= not any(unit.pinned for unit in units[i:j])
-                legal &= r in (0, len(runs) - 1) or duration >= c["min_screen_s"] - 1e-9
+                legal &= r in (0, len(runs) - 1) or L._frames_at_least(frames, c["min_screen_s"], fps)
                 overrun += int(L._screen_overrun(frames, c["max_screen_s"], fps))
                 score -= c["spread"] * (duration / max(1.0, c["target_gap_s"])) ** 2 if r not in (0, len(runs) - 1) else 0.0
                 score -= L.SWITCH
@@ -518,10 +549,10 @@ def exhaustive_plans(units, fps: float, c: dict, total: int) -> list[tuple[int, 
     blocked=st.lists(st.integers(min_value=0, max_value=9), max_size=4),
     share=st.sampled_from([0.0, 0.2, 0.33, 0.5, 0.8]),
     band=st.sampled_from([0.0, 0.03, 0.08]),
-    min_s=st.sampled_from([0.5, 2.0, 4.0]),
-    max_s=st.sampled_from([4.0, 8.0, 12.0]),
-    min_screen=st.sampled_from([0.5, 2.0, 5.0]),
-    max_screen=st.sampled_from([2.0, 5.0, 10.0]),
+    min_s=non_frame_limit([15, 60, 120]),
+    max_s=non_frame_limit([120, 240, 360]),
+    min_screen=non_frame_limit([15, 60, 150]),
+    max_screen=non_frame_limit([60, 150, 300]),
     spread=st.sampled_from([0.0, 1.0, 10.0]),
     buckets=st.sampled_from([20, 40, 4000]),
 )
@@ -622,7 +653,7 @@ def test_global_band_fallback_is_bounded_on_a_long_zero_band_take(monkeypatch):
             "spread": 0.0,
         }
     )
-    L.cue_units(units, c, runtime, [])
+    L.cue_units(units, c, runtime, [], FPS)
     called = 0
     band_plan = L._band_plan
 
