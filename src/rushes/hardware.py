@@ -384,7 +384,12 @@ def delivery_encoder(encode: str, accel: str, codec: str = "h264", caps: dict | 
     encoder from the probe cache whatever ``accel`` says; an encoder-only ``accel`` (vaapi, qsv, amf, videotoolbox: the
     hardware profiles) is tried first, a model backend (cuda for a remote worker) is not a wish for its encoder."""
     if encode and encode != "auto":
-        return pick_encoder(encode, codec, caps)
+        got = pick_encoder(encode, codec, caps)
+        if got[0] != encode:
+            from .util import log  # noqa: PLC0415
+
+            log(f"hardware.encode = {encode}: its {codec} encoder failed this machine's probe; encoding with {got[1]}")
+        return got
     caps = caps if caps is not None else detect()
     working = caps.get("ffmpeg", {}).get("working_encoders", {})
     order = list(STAGE_BACKENDS["render"]["encode"])

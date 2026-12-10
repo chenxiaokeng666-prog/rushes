@@ -289,11 +289,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from .hardware import (  # noqa: PLC0415
         STAGE_BACKENDS,
         asr_device,
+        delivery_encoder,
         detect,
         max_memory_gb,
         memory_source,
         ort_providers,
-        pick_encoder,
         stage_plan,
         suggest_profile,
     )
@@ -302,7 +302,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     caps = detect(probe_encoders=True)
     accel = args.accel or "auto"
-    enc = pick_encoder(accel, "h264", caps)
+    try:  # the encoder the render will use: hardware.encode apart from accel (ADR 0020, finding 23)
+        encode = str(load(args.profile or "talking-head").get("hardware.encode", "auto") or "auto")
+    except ProfileError:
+        encode = "auto"
+    enc = delivery_encoder(encode, accel, "h264", caps)
     plan = {
         "render/shorts encode": f"{enc[1]} ({enc[0]})",
         "transcribe (faster-whisper)": "/".join(asr_device(accel, caps)),

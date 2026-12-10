@@ -51,3 +51,26 @@ def test_the_cpu_hardware_profile_keeps_the_encode_on_the_cpu():
     prof = load("talking-head", hardware="cpu")
     assert prof.get("hardware.accel") == "cpu" and prof.get("hardware.encode") == "cpu"
     assert load("talking-head").get("hardware.encode") == "auto"
+
+
+def test_a_named_encoder_that_fails_its_probe_says_it_falls_back(capsys, monkeypatch):
+    """Review: ADR 0020 promises the fallback is logged, not silent."""
+    monkeypatch.setattr("rushes.util.QUIET", False)
+    assert delivery_encoder("vaapi", "auto", "h264", _caps(h264_vaapi=False)) == ("cpu", "libx264")
+    err = capsys.readouterr().err
+    assert "hardware.encode = vaapi" in err and "libx264" in err
+
+
+def test_doctor_reports_the_encoder_the_render_will_use(monkeypatch, capsys):
+    """Review: doctor --accel cuda on a VAAPI box shows VAAPI encode (hardware.encode = auto), as the render does."""
+    import json
+
+    from rushes import hardware
+    from rushes.cli import main
+
+    real = hardware.detect(probe_encoders=False)
+    fake = {**real, "ffmpeg": {**real.get("ffmpeg", {}), "working_encoders": VAAPI_ONLY["ffmpeg"]["working_encoders"]}}
+    monkeypatch.setattr(hardware, "detect", lambda **k: fake)
+    assert main(["doctor", "--accel", "cuda", "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)["data"]["plan"]
+    assert plan["render/shorts encode"] == "h264_vaapi (vaapi)"
