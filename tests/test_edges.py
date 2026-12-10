@@ -1171,3 +1171,59 @@ def test_restoring_an_unpunctuated_ending_near_the_source_end_passes_edges_clean
         edl2, _env_for(ctx2), min_tail_s=0.3, master_s=edl2["runtime"], last_word_out_s=edl2["runtime"] - 0.2
     )
     assert info["override"] is True and ok, info
+
+
+def test_sting_in_the_timeline_and_a_lead_in_beat_share_one_master_offset(tmp_path):
+    import subprocess
+
+    from rushes import timeline
+    from rushes.stages.cut import build_edl
+
+    clip = tmp_path / "sting.mp4"
+    r = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x36:r=30:d=1.0",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("needs ffmpeg")
+    spec = [("Hello", 0.3, 0.7), ("there", 0.8, 1.2), ("everyone", 1.3, 4.6), ("today.", 4.7, 5.3),
+            ("Here", 7.0, 7.3), ("is", 7.4, 7.5), ("the", 7.6, 7.7), ("second", 7.8, 8.2), ("point.", 8.3, 8.9)]  # fmt: skip
+    ctx = _cut_ctx(tmp_path, spec, [(0.3, 5.3), (7.0, 8.9)], 12.0)
+    ctx.profile.values["render.intro"] = str(clip)
+    ctx.profile.values["intro.place"] = "after_hook"
+    edl = build_edl(ctx)
+    sting = edl["intro"]
+    assert sting["place"] == "after_hook" and sting["frames"] == 30
+    assert edl["lead_pad_s"] > 0.3  # no room before the first word: the render holds the first picture
+    # one offset: the held picture only. The sting is inside runtime and every cue time, so it adds nothing a second time
+    assert edl["master_offset_s"] == pytest.approx(edl["lead_pad_s"]) and edl["master_tail_s"] == pytest.approx(
+        edl.get("tail_pad_s", 0.0)
+    )
+    off = timeline.master_offset_s(edl)
+    assert off == pytest.approx(edl["lead_pad_s"], abs=1 / 30)
+    assert timeline.master_runtime(edl) == pytest.approx(edl["runtime"] + off + edl["master_tail_s"], abs=1e-3)
+    rendered = {"intro_frames": round(off * 30), "timeline_intro_frames": 30, "bumper_frames": round(off * 30) + 30}
+    assert timeline.master_offset_s(edl, rendered) == pytest.approx(off, abs=1e-6)
+    assert timeline.master_tail_s(edl, rendered) == 0.0  # the sting is not a tail
+    assert timeline.master_runtime(edl, rendered) == pytest.approx(edl["runtime"] + off, abs=1e-3)
+    assert [c["t"] for c in timeline.master_chapters({**edl, "chapters": [{"t": 3.0, "title": "x"}]}, rendered)] == [
+        round(3.0 + off, 3)
+    ]
+    cmx = ctx.o("timeline.edl")
+    assert cmx.exists()
+    text = cmx.read_text()  # the CMX record times start at the same offset, the sting is an event of its own
+    assert "sting.mp4" in text and text.count("AX       AA/V") == len(edl["pieces"]) + 1
+    first = text.splitlines()[3].split()
+    assert first[-2] == f"00:00:{int(off):02d}:{round((off % 1) * 30):02d}"

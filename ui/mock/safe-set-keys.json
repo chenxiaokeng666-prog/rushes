@@ -79,6 +79,7 @@
  "graphics.min_gap",
  "graphics.subscribe",
  "ingest.audio_track",
+ "intro.place",
  "layout.address",
  "layout.busy",
  "layout.close_beat",

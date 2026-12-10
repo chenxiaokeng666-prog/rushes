@@ -1,10 +1,10 @@
 """Timeline: the kept pieces of a take placed on the output, frame-exact (ADR 0006).
 
 Time model (v0.2): every piece plays at 1:1 speed. ``src0``/``src1`` are take (source) seconds, ``out0``/``out1`` are
-output seconds, cumulative over the kept pieces, and ``f0``/``f1`` are frame indices at the **output** frame rate:
-``f0 = round(out0 * fps)``, ``f1 = round(out1 * fps)``. Consecutive pieces share their boundary (``out1`` of one is
-``out0`` of the next), so frame counts ``f1 - f0`` telescope and always sum to ``round(runtime * fps)``: rendering
-pieces separately and concatenating them never drifts against the voice.
+output seconds, and ``f0``/``f1`` are frame indices at the **output** frame rate: ``f0 = round(out0 * fps)``,
+``f1 = round(out1 * fps)``. Consecutive speech pieces normally share their boundary. An after-hook intro is the one
+deliberate gap: its conformed frame count separates the pieces around the hook, and the EDL records that insertion.
+Stored output frames are authoritative, so separately rendered parts never drift against the voice.
 
 A word belongs to the output when at least ``min_share`` (default half) of its duration lies inside kept pieces; its
 output times are clipped to the piece(s) it lands in. A word that spans a cut between two kept pieces maps to one
@@ -100,8 +100,8 @@ def output_fps(edl: dict, ing: dict | None = None) -> float:
 def master_offset_s(edl: dict, master: dict | None = None) -> float:
     """Seconds the master carries in front of the edit: the one frame-exact edit-to-master offset every external track
     adds (SRT/VTT, published chapters, runtime, CMX/OTIO exports). Today the held lead-in picture (``edl.json``
-    ``lead_pad_s``); anything else that inserts time before the edit (an intro, a sting) adds to ``master_offset_s`` in
-    the EDL, and a rendered ``master.json`` (``intro_frames``, what was actually joined) wins over the plan."""
+    ``lead_pad_s``) or an intro clip joined in front; an after-hook sting is part of the edit's own timeline (its
+    ``runtime`` and every cue time already include it), so it adds nothing here, and a rendered ``master.json`` (``intro_frames``, what was actually joined) wins over the plan."""
     fps = output_fps(edl)
     if master is not None and "intro_frames" in master:
         return round(int(master["intro_frames"]) / fps, 6)
@@ -110,16 +110,18 @@ def master_offset_s(edl: dict, master: dict | None = None) -> float:
 
 def planned_bumpers(intro: str | None, outro: str | None, fps: float) -> tuple[float, float]:
     """``(intro_s, outro_s)``: how long the configured ``render.intro`` / ``render.outro`` clips will make the master at
-    ``fps`` (probed length, whole frames), so the exports made before the render are already in master time. A clip that
-    is missing counts 0 here (the render stops with its own error)."""
+    ``fps`` (conformed frame count), so the exports made before the render are already in master time. ``intro`` is
+    only what is joined IN FRONT of the edit: pass ``None`` for an after-hook sting, which sits inside the edit's own
+    timeline (``edl.json`` ``intro``, already in ``runtime`` and every cue time). A clip that is missing counts 0 here
+    (the render stops with its own error)."""
     from pathlib import Path
 
-    from .media import duration
+    from .media import conformed_frame_count
 
     out = []
     for v in (intro, outro):
         p = Path(v).expanduser() if v else None
-        out.append(round(round(duration(p) * fps) / fps, 4) if p is not None and p.exists() else 0.0)
+        out.append(round(conformed_frame_count(p, fps) / fps, 4) if p is not None and p.exists() else 0.0)
     return out[0], out[1]
 
 
@@ -127,7 +129,8 @@ def master_tail_s(edl: dict, master: dict | None = None) -> float:
     """Seconds the master carries after the edit (an outro): what was joined, else what the cut planned."""
     fps = output_fps(edl)
     if master is not None and "bumper_frames" in master and "intro_frames" in master:
-        return round((int(master["bumper_frames"]) - int(master["intro_frames"])) / fps, 6)
+        after = int(master["bumper_frames"]) - int(master["intro_frames"]) - int(master.get("timeline_intro_frames") or 0)
+        return round(after / fps, 6)  # an after-hook sting is inside the edit's timeline, not after it
     return round(float(edl.get("master_tail_s") or 0.0), 6)
 
 
@@ -140,6 +143,15 @@ def master_chapters(edl: dict, master: dict | None = None) -> list[dict]:
 def master_runtime(edl: dict, master: dict | None = None) -> float:
     """The edit's runtime plus what the master carries in front of it (and after it: an outro)."""
     return round(float(edl["runtime"]) + master_offset_s(edl, master) + master_tail_s(edl, master), 3)
+
+
+def intro_frame_range(edl: dict) -> tuple[int, int] | None:
+    """The after-hook sting's output frame range, reading its duration only from the EDL placement decision."""
+    intro = edl.get("intro") or {}
+    if intro.get("place") != "after_hook":
+        return None
+    a = int(intro["at_frame"])
+    return a, a + int(intro["frames"])
 
 
 # Older EDLs named the main rush "primary"; pieces now carry the ingest role ("main", "cam").

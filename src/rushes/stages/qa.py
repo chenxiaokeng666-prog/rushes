@@ -145,6 +145,8 @@ def audio_offset_ms(ref: Path, delivered: Path, skip_s: float = 0.0) -> float | 
 
 def audio_offset_skip(master_json: dict, fps: float) -> float | str:
     """Seconds of intro at the head of the master (0 without bumpers), or why the offset cannot be measured."""
+    if master_json.get("intro_place") == "after_hook":
+        return 0.0
     if not master_json.get("bumper_frames"):
         return 0.0
     if "intro_frames" not in master_json:
@@ -171,7 +173,9 @@ def audio_offset_check(r: QARun, wav: Path) -> None:
         r.info["audio_offset_ms"] = {"value": off, "tolerance": round(tol, 1), "after_intro_s": round(skip, 3)}
         if r.master_json.get("bumper_frames"):
             r.info["audio_offset_ms"]["bumpers"] = (
-                "measured on the edit after the intro; the intro and outro audio themselves are not checked"
+                "measured from the opening hook; the inserted intro and outro audio themselves are not checked"
+                if r.master_json.get("intro_place") == "after_hook"
+                else "measured on the edit after the intro; the intro and outro audio themselves are not checked"
             )
         r.gates["audio_offset"] = off is not None and abs(off) <= tol
 
@@ -357,7 +361,15 @@ def caption_rows_notice(info: dict, lines: int) -> str | None:
 def edit_gates(r: QARun) -> None:
     ctx, Q, ow = r.ctx, r.Q, r.words_out
     W, H = r.size
-    pauses = [round(b[0] - a_[1], 2) for a_, b in zip(ow, ow[1:]) if b[0] - a_[1] > float(Q["max_pause"])]
+    intro = r.edl.get("intro") or {}
+    sting = (float(intro["at"]), float(intro["at"]) + float(intro["duration"])) if intro.get("place") == "after_hook" else None
+    pauses = []
+    for a_, b in zip(ow, ow[1:]):
+        gap = float(b[0]) - float(a_[1])
+        if sting:
+            gap -= max(0.0, min(float(b[0]), sting[1]) - max(float(a_[1]), sting[0]))
+        if gap > float(Q["max_pause"]):
+            pauses.append(round(gap, 2))
     r.info["long_pauses"] = pauses[:20]
     r.gates["pauses"] = not pauses
     for name, plat in ctx.profile.platforms.items():
@@ -396,7 +408,8 @@ def edges_gates(r: QARun) -> None:
     bus = trimlib.envelope_file(bus_p, edgelib.HOP) if bus_p.exists() else None
     pad = float(edl.get("lead_pad_s") or 0.0)  # the render's own held first picture is not a bumper
     tpad = float(edl.get("tail_pad_s") or 0.0)  # the held last picture is not a bumper either
-    bumpers = int(r.master_json.get("bumper_frames") or 0) - round(pad * r.fps) - round(tpad * r.fps)
+    sting = int(r.master_json.get("timeline_intro_frames") or 0)  # an after-hook sting is inside the edit, not a bumper
+    bumpers = int(r.master_json.get("bumper_frames") or 0) - round(pad * r.fps) - round(tpad * r.fps) - sting
     black_ok = None
     if bumpers <= 0:  # an intro joined in front is not the edit's own start
         e = stderr_of(
@@ -713,12 +726,12 @@ def vmaf_scores(r: QARun) -> list[float]:
         return []
     W, H = r.size
     entries = man.get("pieces") or {}
-    start = int(r.master_json.get("intro_frames") or 0)
+    head = int(r.master_json.get("intro_frames") or 0)
     scores: list[float] = []
     for k, p in enumerate(from_dicts(r.edl["pieces"], r.fps)):
         if p.frames <= 0:
             continue
-        a, start = start, start + p.frames
+        a = head + p.f0
         e = entries.get(piece_name(k)) or {}
         ref = r.ctx.w(MEZZ_DIR) / str(e.get("file") or "")
         if e.get("skipped") or not e.get("file") or not ref.exists():

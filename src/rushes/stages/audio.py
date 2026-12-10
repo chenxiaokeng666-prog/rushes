@@ -23,7 +23,7 @@ from ..audio.chain import room_tone
 from ..audiolab import dynamics_gates, measure
 from ..gatehelp import explain, failure, track_hint
 from ..pipeline import Ctx, StageFailed, stage
-from ..timeline import from_dicts, words_in_pieces
+from ..timeline import from_dicts, intro_frame_range, output_fps, words_in_pieces
 from ..util import log, run, stderr_of, which
 
 
@@ -166,6 +166,7 @@ def splice(
                 dst,
             ]
         )
+        _insert_timeline_gaps(dst, pieces)
         return
     import soundfile as sf  # noqa: PLC0415
 
@@ -176,7 +177,39 @@ def splice(
 
         x, sr = signal.resample_poly(x, 48000, sr).astype(np.float32), 48000
     y = splice_pcm(x, sr, pieces, mode=joins, crossfade_ms=crossfade_ms, fade_ms=fade_ms, words=words)
+    gaps = [max(0, round((float(b["out0"]) - float(a["out1"])) * sr)) for a, b in zip(pieces, pieces[1:])]
+    for i, n in reversed([(i, n) for i, n in enumerate(gaps) if n]):
+        at = sum(round((float(p["src1"]) - float(p["src0"])) * sr) for p in pieces[: i + 1])
+        y = np.concatenate((y[:at], np.zeros(n, np.float32), y[at:]))
     sf.write(str(dst), y, sr, subtype="FLOAT")
+
+
+def _insert_timeline_gaps(path: Path, pieces: list[dict]) -> None:
+    """Insert silence where EDL output pieces are separated."""
+    import soundfile as sf  # noqa: PLC0415
+
+    x, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    gaps = [max(0, round((float(b["out0"]) - float(a["out1"])) * sr)) for a, b in zip(pieces, pieces[1:])]
+    for i, n in reversed([(i, n) for i, n in enumerate(gaps) if n]):
+        at = sum(round((float(p["src1"]) - float(p["src0"])) * sr) for p in pieces[: i + 1])
+        x = np.concatenate((x[:at], np.zeros((n, x.shape[1]), np.float32), x[at:]))
+    sf.write(str(path), x, sr, subtype="FLOAT")
+
+
+def _insert_intro_audio(path: Path, clip: Path, edl: dict, fps: float) -> None:
+    """Replace an after-hook EDL gap with the sting's audio, cut or padded to its one planned frame count."""
+    span = intro_frame_range(edl)
+    if span is None:
+        return
+    from ..media import audio_streams, probe  # noqa: PLC0415
+    from ..render.compose import join_audio  # noqa: PLC0415
+
+    a, b = span
+    n, total = b - a, round(float(edl["runtime"]) * fps)
+    channels = int((audio_streams(probe(path)) or [{}])[0].get("channels") or 1)
+    tmp = path.with_name(path.stem + "_intro.wav")
+    join_audio([(path, a, 0), (clip, n, 0), (path, total - b, b)], fps, tmp, channels)
+    tmp.replace(path)
 
 
 def loudnorm_2pass(src: Path, dst: Path, I: float, TP: float, pre: str = "") -> dict:
@@ -341,7 +374,10 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]], edl:
 
 def _inputs(ctx: Ctx) -> list[Path]:
     """The cut's files, and the sound library's files the beds may use (hashed: a changed track re-runs audio)."""
-    return [ctx.w(f) for f in ("voice.wav", "edl.json", "words.json")] + soundrun.library_files(ctx)
+    files = [ctx.w(f) for f in ("voice.wav", "edl.json", "words.json")] + soundrun.library_files(ctx)
+    if ctx.p("intro.place", "after_hook") == "after_hook" and ctx.p("render.intro"):
+        files.append(Path(str(ctx.p("render.intro"))).expanduser())
+    return files
 
 
 @stage(
@@ -359,6 +395,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
             "sound.ambience_db",
             "plugins.allow",
         ),
+        *("intro.place", "render.intro"),
     ],
     inputs=_inputs,
     outputs=["work/mix.wav", "work/audio.json", "work/voice_bus.wav", "work/fx_bus.wav"],
@@ -382,6 +419,9 @@ def audio(ctx: Ctx) -> None:
         crossfade_ms=float(A.get("crossfade_ms", 10.0)),
         words=src_words,
     )
+    intro_file = str(ctx.p("render.intro") or "")
+    if (edl.get("intro") or {}).get("place") == "after_hook" and intro_file:
+        _insert_intro_audio(edit, Path(intro_file).expanduser(), edl, output_fps(edl))
     words = _words_out(ctx, edl["pieces"], set(edl.get("trimmed_words") or []))
     if A.get("chain", "simple") == "voice":
         return _voice(ctx, A, edit, words, edl)

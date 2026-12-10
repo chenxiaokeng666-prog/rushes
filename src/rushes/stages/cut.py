@@ -20,8 +20,10 @@ from pathlib import Path
 from .. import edges as edgelib
 from .. import trims as trimlib
 from ..artifacts import read_artifact, write_artifact
+from ..intro import place_intro
 from ..lint import chapters as lint_chapters
-from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
+from ..media import conformed_frame_count, probe, video_stream
+from ..pipeline import Ctx, StageFailed, stage
 from ..timeline import frame_pieces, from_dicts, master_offset_s, planned_bumpers, to_output
 from ..util import jload, log, run, stderr_of, which
 
@@ -356,7 +358,9 @@ def plan_sentence(ch: dict, plan: list[dict], kept: set[int]) -> int | None:
     return best if best is not None else int(sid)
 
 
-def write_cmx_edl(pieces: list[dict], fps: float, reel: str, path: Path, offset: float = 0.0) -> None:
+def write_cmx_edl(
+    pieces: list[dict], fps: float, reel: str, path: Path, intro: dict | None = None, intro_file: str = "", offset: float = 0.0
+) -> None:
     """``offset``: seconds the master carries before the edit (``timeline.master_offset_s``): record times start there."""
 
     def tc(t: float) -> str:
@@ -365,15 +369,21 @@ def write_cmx_edl(pieces: list[dict], fps: float, reel: str, path: Path, offset:
         return f"{f // (3600 * r):02d}:{f // (60 * r) % 60:02d}:{f // r % 60:02d}:{f % r:02d}"
 
     lines = ["TITLE: rushes edit", "FCM: NON-DROP FRAME", ""]
-    for i, p in enumerate(pieces, 1):
+    events = [(float(p["out0"]), p, reel) for p in pieces]
+    if intro and intro.get("place") == "after_hook":
+        a, b = float(intro["at"]), float(intro["at"]) + float(intro["duration"])
+        events.append((a, {"src0": 0, "src1": intro["duration"], "out0": a, "out1": b}, Path(intro_file).name))
+    for i, (_at, p, clip_name) in enumerate(sorted(events, key=lambda x: x[0]), 1):
         lines.append(
             f"{i:03d}  AX       AA/V  C        {tc(p['src0'])} {tc(p['src1'])} {tc(p['out0'] + offset)} {tc(p['out1'] + offset)}"
         )
-        lines.append(f"* FROM CLIP NAME: {reel}")
+        lines.append(f"* FROM CLIP NAME: {clip_name}")
     path.write_text("\n".join(lines) + "\n")
 
 
-def write_otio(pieces: list[dict], fps: float, src: str, path: Path, offset: float = 0.0) -> bool:
+def write_otio(
+    pieces: list[dict], fps: float, src: str, path: Path, intro: dict | None = None, intro_file: str = "", offset: float = 0.0
+) -> bool:
     try:
         import opentimelineio as otio  # noqa: PLC0415
     except ImportError:
@@ -389,12 +399,35 @@ def write_otio(pieces: list[dict], fps: float, src: str, path: Path, offset: flo
                 )
             )
         )
+    intro_at = int(intro["at_frame"]) if intro and intro.get("place") == "after_hook" else None
+    added_intro = False
     for p in pieces:
+        if intro_at is not None and not added_intro and int(p["f0"]) >= intro_at + int(intro["frames"]):
+            tr.append(
+                otio.schema.Clip(
+                    name=Path(intro_file).name,
+                    media_reference=otio.schema.ExternalReference(target_url=intro_file),
+                    source_range=otio.opentime.TimeRange(
+                        otio.opentime.RationalTime(0, fps), otio.opentime.RationalTime(intro["frames"], fps)
+                    ),
+                )
+            )
+            added_intro = True
         rng = otio.opentime.TimeRange(
             otio.opentime.RationalTime(p["src0"] * fps, fps), otio.opentime.RationalTime((p["src1"] - p["src0"]) * fps, fps)
         )
         tr.append(
             otio.schema.Clip(name=Path(src).name, media_reference=otio.schema.ExternalReference(target_url=src), source_range=rng)
+        )
+    if intro_at is not None and not added_intro:
+        tr.append(
+            otio.schema.Clip(
+                name=Path(intro_file).name,
+                media_reference=otio.schema.ExternalReference(target_url=intro_file),
+                source_range=otio.opentime.TimeRange(
+                    otio.opentime.RationalTime(0, fps), otio.opentime.RationalTime(intro["frames"], fps)
+                ),
+            )
         )
     otio.adapters.write_to_file(tl, str(path))
     return True
@@ -715,6 +748,29 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         )
     if edge_info and edge_info["tail_s"] < tail_beat - 0.05:
         warn.append(f"tail beat {edge_info['tail_s']:.2f}s, under cut.tail {tail_beat}s: the source ends or speech follows")
+    intro = None
+    intro_file = str(ctx.p("render.intro") or "")
+    if ctx.p("intro.place", "after_hook") == "after_hook" and intro_file:
+        ip = Path(intro_file).expanduser()
+        if not ip.exists():
+            raise StageFailed(f"intro clip not found: {ip}", fix="fix render.intro or set it to an empty string")
+        pr = probe(ip)
+        if video_stream(pr) is None:
+            raise StageFailed(f"intro clip has no video stream: {ip}")
+        intro_frames = conformed_frame_count(ip, out_fps)
+        if intro_frames <= 0:
+            raise StageFailed(f"intro clip has no video frames after conforming to {out_fps:g} fps: {ip}")
+        salience = jload(ctx.w("salience.json")) if ctx.w("salience.json").exists() else None
+        pieces, intro = place_intro(words, sents, pieces, out_fps, intro_frames, requested="after_hook", salience=salience)
+        total = max(p["out1"] for p in pieces)
+        ctx.events.decided(
+            "intro placement",
+            intro["reason"],
+            chosen=intro["place"],
+            decision_id=intro.get("id"),
+            rejected=["start"] if intro["place"] == "after_hook" else ["after_hook"],
+            confidence=1.0,
+        )
     chs, ch_probs = chapters_out(plan, pieces, sents, kept, total, ctx) if plan.get("chapters") else ([], [])
     if ch_probs:
         warn.append("chapters dropped: " + "; ".join(ch_probs))
@@ -740,7 +796,10 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         edl["lead_s"], edl["tail_s"] = edge_info["lead_s"], edge_info["tail_s"]
         short_lead, short_tail = edge_info["lead_s"] < lead_in - 0.05, edge_info["tail_s"] < tail_beat - 0.05
         pad = round((lead_in - edge_info["lead_s"]) * out_fps) / out_fps if short_lead and ctx.p("cut.lead_pad", True) else 0.0
-        intro_s, outro_s = planned_bumpers(ctx.p("render.intro"), ctx.p("render.outro"), out_fps)
+        prefix_intro = (
+            intro_file if intro is None or intro.get("place") != "after_hook" else None
+        )  # an after-hook sting is in the timeline
+        intro_s, outro_s = planned_bumpers(prefix_intro, ctx.p("render.outro"), out_fps)
         pad = 0.0 if intro_s else pad  # the render joins the user's intro instead of holding a picture
         edl["lead_pad_s"] = round(pad, 4)  # the render holds the first picture this long in front of the edit
         edl["master_offset_s"] = round(intro_s or pad, 4)  # everything the master carries in front of the edit
@@ -754,9 +813,14 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         edl["fade_out_s"] = fade if fade and short_tail and not tail_pad else 0.0  # a tail pad is silent and still
         edl["master_tail_s"] = round(outro_s + tail_pad, 4)  # everything the master carries after the edit
     else:
-        intro_s, outro_s = planned_bumpers(ctx.p("render.intro"), ctx.p("render.outro"), out_fps)
+        prefix_intro = (
+            intro_file if intro is None or intro.get("place") != "after_hook" else None
+        )  # an after-hook sting is in the timeline
+        intro_s, outro_s = planned_bumpers(prefix_intro, ctx.p("render.outro"), out_fps)
         if intro_s or outro_s:
             edl["master_offset_s"], edl["master_tail_s"] = intro_s, outro_s
+    if intro is not None:
+        edl["intro"] = intro
     if removed:
         edl["trimmed_words"] = sorted(removed)  # word-level trims (work/trims.json): captions leave these words out
     write_artifact(ctx.w("edl.json"), "edl", edl)
@@ -765,8 +829,8 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
     write_trims(ctx, found, timing, joins, unmatched, share)
     if ctx.p("render.export_timeline", True):
         off = master_offset_s(edl)
-        if not write_otio(pieces, ing["fps"], ing["main"], ctx.o("timeline.otio"), off):
-            write_cmx_edl(pieces, ing["fps"], Path(ing["main"]).name, ctx.o("timeline.edl"), off)
+        if not write_otio(pieces, out_fps, ing["main"], ctx.o("timeline.otio"), intro, intro_file, off):
+            write_cmx_edl(pieces, out_fps, Path(ing["main"]).name, ctx.o("timeline.edl"), intro, intro_file, off)
     log(
         f"cut ({eng}): {len(pieces)} pieces, {ing['duration']:.1f}s -> {total:.1f}s, {len(cut)} sentences cut, "
         f"{len(chs)} chapters"
@@ -794,29 +858,44 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
     return edl
 
 
+def _cut_inputs(ctx: Ctx) -> list[Path]:
+    files = [
+        ctx.w(f)
+        for f in (
+            "ingest.json",
+            "words.json",
+            "sentences.json",
+            "flags.json",
+            "plan.json",
+            "analysis.json",
+            "transcribe.json",
+            "voice.wav",
+        )
+    ]
+    files += [ctx.w("salience.json"), ctx.take / "edits.json"]
+    if ctx.p("intro.place", "after_hook") == "after_hook" and ctx.p("render.intro"):
+        files.append(Path(str(ctx.p("render.intro"))).expanduser())
+    elif ctx.p("render.intro"):  # joined in front: its length is the master offset
+        files.append(Path(str(ctx.p("render.intro"))).expanduser())
+    if ctx.p("render.outro"):
+        files.append(Path(str(ctx.p("render.outro"))).expanduser())
+    return files
+
+
 @stage(
     "cut",
     reads=[
         "cut",
         "plan.chapter_min_gap",
         "plan.min_chapters",
-        "render.export_timeline",
-        "render.fps",
+        "intro.place",
         "render.intro",
         "render.outro",
+        "render.export_timeline",
+        "render.fps",
         "transcribe.language",
     ],
-    inputs=[
-        "work/ingest.json",
-        "work/words.json",
-        "work/sentences.json",
-        "work/flags.json",
-        "work/plan.json",
-        "work/analysis.json",
-        "work/transcribe.json",
-        "work/voice.wav",
-        TAKE_EDITS,
-    ],
+    inputs=_cut_inputs,
     outputs=["work/edl.json", "work/trims.json"],
     tool="ffmpeg",
 )
