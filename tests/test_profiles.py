@@ -161,7 +161,8 @@ def test_builtin_qualified_profile_ignores_search_path_shadow(tmp_path):
     (tmp_path / "talking-head.toml").write_text("[cut]\nmax_pause = 9.0\n")
     prof = P.load("builtin:talking-head", [str(tmp_path)])
     assert prof.path == (P.BUILTIN / "talking-head.toml").resolve()
-    assert prof.get("cut.max_pause") == 0.75
+    builtin = tomllib.loads((P.BUILTIN / "talking-head.toml").read_text())
+    assert prof.get("cut.max_pause") == builtin["cut"]["max_pause"] != 9.0
 
 
 def test_brand_file(tmp_path):
