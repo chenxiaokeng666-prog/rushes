@@ -41,6 +41,7 @@ def rule_chapters(sents: list[dict], cut: set[int], every: float) -> list[dict]:
     reads=["plan", "llm", "retakes.enabled"],
     inputs=["work/sentences.json", "work/flags.json", TAKE_EDITS],
     outputs=["work/plan.json"],
+    writes=["work/plan_llm.json"],
 )
 def plan(ctx: Ctx) -> None:
     """Chapters and topic. The LLM (optional) picks sentence ids and titles; code supplies timestamps and enforces the rules."""

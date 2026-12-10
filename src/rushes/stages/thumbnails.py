@@ -253,6 +253,11 @@ def _grab(src: str, t: float, dst: Path) -> Path:
     outputs=["out/thumbnails.json"],
     tool="ffmpeg",
     engine="thumbnails",
+    needs=[
+        *(f"work/{n}.json" for n in ("edl", "ingest", "analysis", "thumb_text", "redact", "words")),
+        "out/meta.json",
+    ],
+    writes=["work/thumbs/**", f"work/{MATTE_FP}", "out/thumbnail_*.jpg"],
 )
 def thumbnails(ctx: Ctx) -> None:
     """Real frames, real cut-outs, HTML templates; every candidate scored at feed size and ranked."""

@@ -129,6 +129,8 @@ def _inputs(ctx: Ctx) -> list:
     reads=["moves", "render.width", "render.height"],
     inputs=_inputs,
     outputs=["work/moves.json"],
+    needs=[f"work/{n}.json" for n in (*INPUTS, "broll")],
+    writes=["work/edits_moves.json"],
 )
 def moves(ctx: Ctx) -> None:
     """Plan camera moves on the base picture: push-ins, punch-ins at jump cuts, Ken Burns (applied by render)."""

@@ -714,7 +714,7 @@ def test_a_source_fallback_is_a_warning_event_and_a_review_pack_warning(tmp_path
     ctx.profile.values["skin.enabled"] = True  # a writer, but no mezzanine anywhere: the source fallback
     seen = []
     monkeypatch.setattr(ctx.events, "emit", lambda type_, stage, **f: seen.append({"type": type_, "stage": stage, **f}))
-    monkeypatch.setattr(ctx.events, "_stage", "shorts")  # inside the shorts stage of a run
+    monkeypatch.setattr(ctx.events, "_current", lambda stage=None: "shorts")  # inside the shorts stage of a run
     it = _run_shorts(ctx)[0]
     notes = [e for e in seen if e["type"] == "notice"]
     assert it["mezzanine_fallback"] and len(notes) == 1, seen

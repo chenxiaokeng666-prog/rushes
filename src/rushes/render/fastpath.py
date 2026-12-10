@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..hardware import ENCODERS, EncoderChoice, pick_encoder
+from ..hardware import ENCODERS, EncoderChoice, delivery_encoder
 from ..media import Colour, fps_rational
 from ..pipeline import Ctx, StageFailed
 from ..stages.picture import fit_chain
@@ -90,10 +90,13 @@ def video_graph(
 
 
 def delivery_choices(ctx: Ctx) -> list[EncoderChoice]:
-    """The profile's delivery encoders: ``hardware.accel`` picks the first, CPU follows a GPU encoder as the fallback."""
+    """The profile's delivery encoders: ``hardware.encode`` picks the first (``auto``: the best working local encoder,
+    whatever ``hardware.accel`` says, ADR 0020), CPU follows a GPU encoder as the fallback."""
     codec = ctx.p("hardware.codec", "h264")
     q = int(ctx.p("hardware.quality", 20))
-    accel, enc = pick_encoder(ctx.p("hardware.accel", "auto"), codec, ctx.caps)
+    accel, enc = delivery_encoder(
+        str(ctx.p("hardware.encode", "auto") or "auto"), str(ctx.p("hardware.accel", "auto")), codec, ctx.caps
+    )
     tries = [EncoderChoice.delivery(accel, enc, q)]
     if accel != "cpu":
         tries.append(EncoderChoice.delivery("cpu", ENCODERS["cpu"][codec], q))
@@ -119,7 +122,7 @@ def encode(
         choices = delivery_choices(ctx)
     r = fps_rational(fps)
     rate = f"{r.numerator}/{r.denominator}"
-    gf = ctx.w("render.filter")
+    gf = ctx.w(f"{dst.stem}.filter")  # one per output: the master and the shorts encode at the same time (ADR 0020)
     tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
     last_err = ""
     for ch in choices:

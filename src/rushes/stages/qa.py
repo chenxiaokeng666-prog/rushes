@@ -1,4 +1,5 @@
-"""qa: deterministic gates on the master. A failed gate stops the run: nothing is derived from a failing master.
+"""qa: deterministic gates on the master. A failed gate fails the run, and `rushes publish` refuses it (ADR 0007; the
+derivatives are prepared beside the master and released only by this gate, ADR 0020).
 
 The gates come in families, one function each, run in order from ``GATE_FAMILIES`` (a stage that adds gates adds a
 family function there, or, for a picture-layer stage with its own ``<stage>_gates(doc, ...)``, an entry to
@@ -456,12 +457,26 @@ def notice_family(r: QARun) -> None:
         log(f"qa: notice: {n}")
 
 
+def master_records(ctx: Ctx, state: dict) -> dict:
+    """The stage records qa reports on: qa's own and those of the stages it depends on (ADR 0020), in stage order.
+    In a DAG run a derivative (thumbnails, package) may finish before qa; it never enters out/qa.json, so the file is
+    the same whichever stages happened to finish first, and the same as in a serial run."""
+    from ..pipeline import stage_graph  # noqa: PLC0415
+    from ..sched import ancestors  # noqa: PLC0415
+
+    g = stage_graph(ctx.profile, load_stages())
+    drop = set(g) - ancestors(g, "qa") - {"qa"}  # a record of a stage outside the graph (a plugin's) stays
+    recs = state.get("stages") or {}
+    order = [*STAGE_NAMES, *(n for n in recs if n not in STAGE_NAMES)]
+    return {n: recs[n] for n in order if n in recs and n not in drop}
+
+
 def engine_notice_family(r: QARun) -> None:
     """Notices engines recorded in the stage records (``state.json`` ``stages.<name>.notices``, e.g. ``remote_busy``:
     a busy remote worker made a stage run on this machine): each message under ``notices`` (``<stage>: ...``) and the
     full records under ``info.engine_notices``. Never a failure."""
     found = []
-    for name, rec in (load_state(r.ctx).get("stages") or {}).items():
+    for name, rec in master_records(r.ctx, load_state(r.ctx)).items():
         for n in rec.get("notices") or []:
             if isinstance(n, dict) and n.get("message"):
                 found.append({"stage": name, **n})
@@ -841,6 +856,7 @@ def _idle_stages(r: QARun) -> set[str]:
 def _engines(r: QARun) -> dict:
     state = load_state(r.ctx)
     state.setdefault("stages", {})["qa"] = {"status": "done", **(r.ctx.state.get("stages", {}).get("qa") or {})}
+    state["stages"] = master_records(r.ctx, state)
     tools = {n: s.tool for n, s in load_stages().items()}
     extras = _stage_extras(r)
     # render's encoder row replaces its plain ffmpeg row
@@ -876,6 +892,16 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
             dst,
         ]
     )
+
+
+def _needs(profile: object) -> list[str]:
+    """What qa reads in the run folder (ADR 0020): the master, the stage records its gates and notices read, the
+    mezzanine it compares against, the overlays."""
+    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json"]
+    fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
+    fixed += ["work/sfx.json", "work/mix_sfx.wav", "work/voice_bus.wav"]
+    return [*fixed, "work/graphics.json", "work/words_out.json", "work/voice_edit.wav", "work/overlays/*.json", "work/mezz/**"]
 
 
 def _tone_facts(t: object) -> dict:
@@ -945,6 +971,9 @@ def cleanup_after_pass(ctx: Ctx) -> None:
     inputs=_inputs,
     outputs=["out/qa.json"],
     tool="ffmpeg",
+    needs=_needs,
+    # on a pass it also removes work/mezz/ and work/render/: a removal, not a write (nothing after qa reads them)
+    writes=["out/contact.jpg", "work/qa_audio.wav"],
 )
 def qa(ctx: Ctx) -> None:
     """Deterministic gates on the master (picture, sound, sync, pauses, platform limits, scan, captions, lint, picture
@@ -971,5 +1000,5 @@ def qa(ctx: Ctx) -> None:
         cleanup_after_pass(ctx)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
-        msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing is derived from a failing master")
+        msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing made from a failing master can be published")
         raise StageFailed(msg, kind="gate_failed", fix=fix + " Then re-run.")

@@ -735,14 +735,21 @@ def _normalise(p: Path, subs: dict[str, str]) -> bytes:
             t = t.replace(a, z)
         if p.name == "events.ndjson":
             # the progress event stream (D1): same events in the same order; clocks, the run id and time-throttled
-            # progress events left out
+            # progress events left out, as are waits (what a stage waited on depends on which sibling finished first)
             evs = [json.loads(line) for line in t.splitlines() if line.strip()]
             keep = [
                 {k: v for k, v in e.items() if k not in ("t", "secs", "eta_s", "fps", "run", "seq")}
                 for e in evs
-                if e.get("type") != "progress"
+                if e.get("type") not in ("progress", "waiting")  # waits depend on timing
             ]
-            t = "\n".join(json.dumps(e, sort_keys=True) for e in keep)
+            # stages run concurrently (ADR 0020): the same events, in any interleaving
+            t = "\n".join(sorted(json.dumps(e, sort_keys=True) for e in keep))
+        if p.name == "schedule.json":
+            sch = json.loads(t)
+            for s in sch.get("stages", {}).values():
+                s.pop("start", None)
+                s.pop("end", None)
+            t = json.dumps(sch, sort_keys=True)
         if p.name == "state.json":
             # run times are not results: drop the clock (created, at, secs) and each file's id ([size, mtime]; the size
             # of a JSON file holds the length of the absolute run folder; every file's content is compared anyway)
@@ -753,6 +760,10 @@ def _normalise(p: Path, subs: dict[str, str]) -> bytes:
                     s.pop(k, None)
             for f in st_.get("files", {}).values():
                 f.pop("id", None)
+            # concurrent stages finish in any order
+            st_["history"] = sorted(st_.get("history", []), key=lambda h: json.dumps(h, sort_keys=True))
+            if "notes" in st_:
+                st_["notes"] = sorted(st_["notes"])
             t = json.dumps(st_, sort_keys=True)
         b = t.encode()
     return b

@@ -5,6 +5,11 @@ A run is ``run_start``, then per stage ``start``, any number of ``progress`` / `
 terminal event (``done`` with the cache outcome, or ``error`` with the kind and fix), and finally ``run_end``. The
 schema is ``data/schema/event.schema.json``, also served by ``rushes contract --json`` under ``events``.
 
+Stages run concurrently in a ``dag`` run (ADR 0020): their events interleave, each stage's events still lie between
+its ``start`` and its terminal event, and a stage may announce ``waiting`` (``waits_on``: the missing inputs, or the
+``slot:<lane>`` / ``memory`` it waits for) before it starts. The stage an in-stage call belongs to is the one the
+calling thread started.
+
 Stages never see the transport: they call ``ctx.events.progress(...)``, ``ctx.events.preview(path)`` and
 ``ctx.events.gate(name, ok)``; the runner (``rushes.pipeline``) emits the stage and run events. An ``Events`` writes to
 ``work/events.ndjson`` of the run (truncated when a run starts, so a late reader gets the whole current run) and to any
@@ -35,6 +40,7 @@ WORK_FILE = "events.ndjson"  # work/events.ndjson
 TERMINAL = ("done", "error")
 IN_STAGE = ("progress", "preview", "gate", "frame", "device", "notice", "considering", "decided")
 NOTICE_KINDS = ("warning", "notice")
+MODES = ("serial", "dag")
 LIVE_DIR = "live"  # work/live/<stage>.jpg: the latest live frame of each stage
 LIVE_WIDTH = 480
 LIVE_QUALITY = 70
@@ -121,10 +127,12 @@ class Events:
         self._stages: list[str] = []
         self._seq = 0
         self._t_run = 0.0
-        self._stage: str | None = None  # the open stage (start emitted, no terminal yet)
-        self._t_stage = 0.0
+        self._open: dict[str, float] = {}  # open stages (start emitted, no terminal yet) -> their start clock
+        self._lane: dict[str, str] = {}  # open stage -> its lane
+        self._mine = threading.local()  # .stage: the stage the calling thread started
+        self._mode: str | None = None  # run_start's mode: "dag" lets stages overlap
         self._started = 0
-        self._last_progress = float("-inf")
+        self._last_progress: dict[str, float] = {}
         self._last_frame: dict[str, float] = {}
         self._devices: set[tuple] = set()
 
@@ -136,7 +144,24 @@ class Events:
 
     @property
     def open_stage(self) -> str | None:
-        return self._stage
+        """The stage this thread's in-stage calls go to: the one it started, else the only open one."""
+        with self._lock:
+            return self._current()
+
+    @property
+    def open_stages(self) -> list[str]:
+        with self._lock:
+            return list(self._open)
+
+    def _current(self, stage: str | None = None) -> str | None:
+        if stage is not None:
+            return stage if stage in self._open else None
+        mine = getattr(self._mine, "stage", None)
+        if mine is not None and mine in self._open:
+            return mine
+        if self._mode == "dag":  # stages overlap: only a thread that started a stage speaks for it
+            return None
+        return next(iter(self._open)) if len(self._open) == 1 else None
 
     def _write(self, line: str) -> None:
         for s in [*([self._work] if self._work else []), *self.sinks]:
@@ -179,7 +204,16 @@ class Events:
 
     # ------------------------------------------------------------------------------------------------ the runner's calls
 
-    def start_run(self, outdir: Path, stages: list[str], *, take: str, profile: str) -> None:
+    def start_run(
+        self,
+        outdir: Path,
+        stages: list[str],
+        *,
+        take: str,
+        profile: str,
+        mode: str | None = None,
+        deps: dict[str, list[str]] | None = None,
+    ) -> None:
         with self._lock:
             self._outdir = Path(outdir)
             if self.work_file:
@@ -193,9 +227,14 @@ class Events:
                     log(f"events: cannot write work/{WORK_FILE} ({e}); continuing without it")
                     self._work = None
             self._run = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
-            self._seq, self._t_run, self._stages, self._stage, self._started = 0, _clock(), list(stages), None, 0
+            self._seq, self._t_run, self._stages, self._started = 0, _clock(), list(stages), 0
+            self._open, self._lane, self._last_progress = {}, {}, {}
             self._last_frame, self._devices = {}, set()
-            self.emit("run_start", None, stages=list(stages), take=take, outdir=str(outdir), profile=profile)
+            self._mode = mode
+            graph = {k: list(v) for k, v in deps.items()} if deps is not None else None
+            self.emit(
+                "run_start", None, stages=list(stages), take=take, outdir=str(outdir), profile=profile, mode=mode, deps=graph
+            )
 
     def refused(self, outdir: Path, stages: list[str], err: RushesError, *, take: str, profile: str) -> None:
         """The run could not start (``locked``: another run holds the folder): ``run_start`` + ``run_end`` with the
@@ -211,47 +250,73 @@ class Events:
             finally:
                 self.work_file = keep_work
 
-    def stage_start(self, name: str, layer: str | None = None) -> None:
+    def stage_start(self, name: str, layer: str | None = None, lane: str | None = None) -> None:
+        """``name`` starts in the calling thread (its in-stage calls are this stage's). In a serial run a stage still
+        open gets an ``internal`` error first; in a ``dag`` run stages overlap."""
         with self._lock:
             if self._run is None:
                 return
-            if self._stage is not None:
-                self.error("internal", f"{self._stage} never finished before {name} started")
+            if self._mode != "dag":
+                for other in list(self._open):
+                    self.error("internal", f"{other} never finished before {name} started", stage=other)
             index = self._stages.index(name) if name in self._stages else self._started
-            self.emit("start", name, layer=layer, index=index, of=max(len(self._stages), index + 1))
-            self._stage, self._t_stage, self._started = name, _clock(), self._started + 1
-            self._last_progress = float("-inf")
+            self.emit("start", name, layer=layer, index=index, of=max(len(self._stages), index + 1), lane=lane)
+            self._open[name] = _clock()
+            if lane:
+                self._lane[name] = lane
+            self._started += 1
+            self._last_progress[name] = float("-inf")
+            self._mine.stage = name
 
-    def done(self, cache: str, note: str | None = None) -> None:
+    def waiting(self, name: str, waits_on: list[str], lane: str | None = None) -> None:
+        """``name`` has not started: it waits for ``waits_on`` (missing inputs, ``slot:<lane>`` or ``memory``)."""
         with self._lock:
-            if self._stage is None:
+            if self._run is None or name in self._open:
                 return
-            self.emit("done", self._stage, secs=self._secs(self._t_stage), cache=cache, note=note)
-            self._stage = None
+            self.emit("waiting", name, waits_on=list(waits_on), lane=lane)
 
-    def error(self, kind: str, message: str, fix: str = "") -> None:
+    def _close(self, stage: str) -> float:
+        t0 = self._open.pop(stage)
+        self._lane.pop(stage, None)
+        if getattr(self._mine, "stage", None) == stage:
+            self._mine.stage = None
+        return self._secs(t0)
+
+    def done(self, cache: str, note: str | None = None, *, stage: str | None = None) -> None:
         with self._lock:
-            if self._stage is None:
+            s = self._current(stage)
+            if s is None:
+                return
+            lane = self._lane.get(s)
+            self.emit("done", s, secs=self._close(s), cache=cache, note=note, lane=lane)
+
+    def error(self, kind: str, message: str, fix: str = "", *, stage: str | None = None) -> None:
+        with self._lock:
+            s = self._current(stage)
+            if s is None:
                 return
             kind = kind if kind in ERROR_KINDS else "internal"
-            self.emit("error", self._stage, kind=kind, message=(message or kind)[:2000], fix=fix, secs=self._secs(self._t_stage))
-            self._stage = None
+            lane = self._lane.get(s)
+            self.emit("error", s, kind=kind, message=(message or kind)[:2000], fix=fix, secs=self._close(s), lane=lane)
 
     def abort(self, exc: BaseException) -> None:
-        """An exception left the runner while a stage was open: give that stage its ``error`` event."""
+        """An exception left the runner while stages were open: give every open stage its ``error`` event."""
         if isinstance(exc, RushesError):
-            self.error(exc.envelope_kind, exc.message, exc.fix)
+            kind, message, fix = exc.envelope_kind, exc.message, exc.fix
         elif isinstance(exc, KeyboardInterrupt):
-            self.error("interrupted", "interrupted (Ctrl-C)", "re-run; finished stages stay cached")
+            kind, message, fix = "interrupted", "interrupted (Ctrl-C)", "re-run; finished stages stay cached"
         else:
-            self.error("internal", f"{type(exc).__name__}: {exc}", "read the traceback in state.json, then report a bug")
+            kind, message, fix = "internal", f"{type(exc).__name__}: {exc}", "read the traceback in state.json, then report a bug"
+        with self._lock:
+            for s in list(self._open):
+                self.error(kind, message, fix, stage=s)
 
     def end_run(self, ok: bool, failed: str | None) -> None:
         with self._lock:
             if self._run is None:
                 return
-            if self._stage is not None:
-                self.error("internal", f"{self._stage} never finished")
+            for s in list(self._open):
+                self.error("internal", f"{s} never finished", stage=s)
             self.emit("run_end", None, ok=ok, failed=None if ok else failed, secs=self._secs(self._t_run))
             self._run = None
             if self._work:
@@ -278,16 +343,17 @@ class Events:
         finished) gives it; without ``fps`` / ``eta_s``, frames and the stage's elapsed time give them. Throttled to
         one event per ``throttle_s``; the last piece and fraction 1 always pass."""
         with self._lock:
-            if self._stage is None:
+            stage = self._current()
+            if stage is None:
                 return
             now = _clock()
             if fraction is None and piece is not None and pieces:
                 fraction = (piece + 1) / pieces
             final = (fraction is not None and fraction >= 1) or (piece is not None and pieces and piece >= pieces - 1)
-            if not final and now - self._last_progress < self.throttle_s:
+            if not final and now - self._last_progress.get(stage, float("-inf")) < self.throttle_s:
                 return
-            self._last_progress = now
-            elapsed = now - self._t_stage
+            self._last_progress[stage] = now
+            elapsed = now - self._open[stage]
             if fraction is not None:
                 fraction = min(1.0, max(0.0, float(fraction)))
             if fps is None and frames and elapsed > 0:
@@ -295,44 +361,49 @@ class Events:
             if eta_s is None and fraction and elapsed > 0:
                 eta_s = round(elapsed * (1 - fraction) / fraction, 1)
             fields = {"fraction": None if fraction is None else round(fraction, 4), "piece": piece, "pieces": pieces}
-            self.emit("progress", self._stage, **fields, frames=frames, fps=fps, eta_s=eta_s, message=message)
+            lane = self._lane.get(stage)
+            self.emit("progress", stage, **fields, frames=frames, fps=fps, eta_s=eta_s, message=message, lane=lane)
 
     def preview(self, path: str | Path, kind: str | None = None, piece: int | None = None) -> None:
         """A file the running stage wrote for people to look at (a still, a contact sheet, a short clip)."""
         with self._lock:
-            if self._stage is None:
+            stage = self._current()
+            if stage is None:
                 return
             p = Path(path)
             if self._outdir is not None and p.is_absolute() and p.is_relative_to(self._outdir):
                 p = p.relative_to(self._outdir)
             suf = p.suffix.lower()
             kind = kind or ("image" if suf in _IMAGE else "video" if suf in _VIDEO else None)
-            self.emit("preview", self._stage, path=p.as_posix(), kind=kind, piece=piece)
+            self.emit("preview", stage, path=p.as_posix(), kind=kind, piece=piece)
 
     def gate(self, name: str, ok: bool, *, warn_only: bool = False) -> None:
         """One quality gate's result in the running stage."""
         with self._lock:
-            if self._stage is None:
+            stage = self._current()
+            if stage is None:
                 return
-            self.emit("gate", self._stage, gate=name, ok=bool(ok), warn_only=bool(warn_only))
+            self.emit("gate", stage, gate=name, ok=bool(ok), warn_only=bool(warn_only))
 
     def notice(self, kind: str, message: str, *, fix: str = "", models: list[str] | None = None) -> None:
         """Something the user should know or fix while the running stage goes on in a degraded way (a missing model):
         ``kind`` warning or notice, ``message``, ``fix`` (one command, for the GUI to offer), ``models`` it names."""
         with self._lock:
-            if self._stage is None:
+            stage = self._current()
+            if stage is None:
                 return
             extra = {"models": list(models)} if models else {}
-            self.emit("notice", self._stage, kind=kind, message=message[:2000], fix=fix, **extra)
+            self.emit("notice", stage, kind=kind, message=message[:2000], fix=fix, **extra)
 
     def device(self, backend: str, engine: str | None = None) -> None:
         """Where the running stage's engine runs (``cpu``, ``gpu:<backend>``, ``remote:<machine>``); once per engine
         and backend within the stage. Called by the engine layer when an engine runs (``BoundEngine.note_engine``)."""
         with self._lock:
-            if self._stage is None or (self._stage, engine, backend) in self._devices:
+            stage = self._current()
+            if stage is None or (stage, engine, backend) in self._devices:
                 return
-            self._devices.add((self._stage, engine, backend))
-            self.emit("device", self._stage, backend=backend, engine=engine)
+            self._devices.add((stage, engine, backend))
+            self.emit("device", stage, backend=backend, engine=engine)
 
     def frame(
         self,
@@ -351,7 +422,7 @@ class Events:
         PIL image or an RGB array; ``alpha`` (a matte video, at ``alpha_t``) is laid over it (kind ``matte``). A
         frame that cannot be made is logged and skipped: it never fails the run."""
         with self._lock:
-            stage, outdir = self._stage, self._outdir
+            stage, outdir = self._current(), self._outdir
             if stage is None or outdir is None:
                 return
             now = _clock()
@@ -369,15 +440,16 @@ class Events:
             log(f"events: no live frame for {stage} ({type(e).__name__}: {e})")
             return
         with self._lock:
-            if self._stage == stage:
+            if stage in self._open:
                 self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece)
 
     def considering(self, message: str, candidates: list, criteria: list[str] | None = None, scores: list | None = None) -> None:
         """Agent mind (DESIGN North Star): options the running stage is weighing, the criteria and a score per option."""
         with self._lock:
-            if self._stage is None:
+            stage = self._current()
+            if stage is None:
                 return
-            self.emit("considering", self._stage, message=message, candidates=list(candidates), criteria=criteria, scores=scores)
+            self.emit("considering", stage, message=message, candidates=list(candidates), criteria=criteria, scores=scores)
 
     def decided(
         self,
@@ -394,18 +466,23 @@ class Events:
     ) -> None:
         """Agent mind: what the running stage chose, why, the rejected options, confidence and the R2 decision id."""
         with self._lock:
-            if self._stage is None:
+            stage = self._current()
+            if stage is None:
                 return
             fields = {"candidates": candidates, "criteria": criteria, "scores": scores, "rejected": rejected}
             ev = {"message": message, "reason": reason, "confidence": confidence, **fields}
-            self.emit("decided", self._stage, chosen=chosen, decision_id=decision_id, **ev)
+            self.emit("decided", stage, chosen=chosen, decision_id=decision_id, **ev)
 
 
 def check_sequence(events: list[dict]) -> list[str]:
     """Problems with one run's events (empty: well formed). Every event validates; ``run_start`` first, ``run_end``
-    last, one run id, ``seq`` 0, 1, 2 ...; stages start in ``run_start.stages`` order, never overlap, and each has
-    exactly one terminal event; ``progress`` / ``preview`` / ``gate`` only inside their open stage; ``run_end.ok`` is
-    false exactly when a stage errored, and then names it."""
+    last, one run id, ``seq`` 0, 1, 2 ...; each stage starts at most once and has exactly one terminal event;
+    ``progress`` / ``preview`` / ``gate`` only inside their open stage, ``waiting`` only before it starts; ``run_end.ok``
+    is false exactly when a stage errored, and then names one that did.
+
+    Serial runs (``mode`` absent or ``serial``): stages never overlap and start in ``run_start.stages`` order. ``dag``
+    runs (ADR 0020): stages may overlap, and a stage starts only after every stage ``run_start.deps`` lists for it has
+    its terminal event."""
     out: list[str] = []
     if not events:
         return ["no events"]
@@ -422,35 +499,50 @@ def check_sequence(events: list[dict]) -> list[str]:
         out.append("first event is not run_start")
     if events[-1].get("type") != "run_end":
         out.append("last event is not run_end")
-    open_: str | None = None
+    dag = events[0].get("mode") == "dag"
+    deps: dict[str, list[str]] = events[0].get("deps") or {}
+    open_: list[str] = []
     started: list[str] = []
+    ended: set[str] = set()
     errored: list[str] = []
     for i, e in enumerate(events[1:-1], 1):
         t, s = e.get("type"), e.get("stage")
         if t in ("run_start", "run_end"):
             out.append(f"#{i}: {t} inside the run")
         elif t == "start":
-            if open_ is not None:
-                out.append(f"#{i}: {s} starts while {open_} is open")
-            open_ = s
+            if s in started:
+                out.append(f"#{i}: {s} starts twice")
+            if open_ and not dag:
+                out.append(f"#{i}: {s} starts while {open_[-1]} is open")
+            early = [d for d in deps.get(s, []) if d in (events[0].get("stages") or []) and d not in ended]
+            if dag and early:
+                out.append(f"#{i}: {s} starts before {early} ended")
+            open_.append(s)
             started.append(s)
+        elif t == "waiting":
+            if s in started:
+                out.append(f"#{i}: waiting for {s} after it started")
         elif t in IN_STAGE + TERMINAL:
-            if open_ is None or s != open_:
-                out.append(f"#{i}: {t} for {s} outside its stage (open: {open_})")
-            if t in TERMINAL:
+            if s not in open_:
+                out.append(f"#{i}: {t} for {s} outside its stage (open: {open_ or None})")
+            if t in TERMINAL and s in open_:
                 if t == "error":
                     errored.append(s)
-                open_ = None
-    if open_ is not None:
-        out.append(f"{open_} has no terminal event")
+                open_.remove(s)
+                ended.add(s)
+    for s in open_:
+        out.append(f"{s} has no terminal event")
     planned = events[0].get("stages") or []
-    if started != planned[: len(started)]:
+    if not dag and started != planned[: len(started)]:
         out.append(f"stages started {started}, planned {planned}")
+    if dag and set(started) - set(planned):
+        out.append(f"stages started {sorted(set(started) - set(planned))} that were not planned")
     end = events[-1]
     if end.get("type") == "run_end":
-        if end.get("ok") and (errored or started != planned):
+        all_ran = sorted(started) == sorted(planned) if dag else started == planned
+        if end.get("ok") and (errored or not all_ran):
             out.append("run_end ok although a stage errored or did not run")
-        if errored and (end.get("ok") or end.get("failed") != errored[-1]):
+        if errored and (end.get("ok") or end.get("failed") not in (errored if dag else errored[-1:])):
             out.append(f"run_end does not report the failed stage {errored[-1]}")
     return out
 

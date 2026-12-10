@@ -27,6 +27,7 @@ or rewrite one.
 | [0017](0017-sound-design-after-the-picture.md) | Music and ambience beds in the audio stage; SFX in a post-graphics `sfx` pass | Proposed |
 | [0018](0018-reproducible-examples-and-showcase.md) | Examples fetched by hash, compared by tolerance; `rushes showcase` built from stage outputs | Proposed |
 | [0019](0019-web-ui-svelte-web-first.md) | The UI is a Svelte 5 web app served by `rushes serve`; web first, a desktop shell later | Proposed |
+| [0020](0020-stage-graph-and-placement.md) | Stage graph from declared data dependencies; a DAG scheduler places stages on lanes | Proposed |
 
 "Accepted" records what v0.1 already does. "Proposed" becomes "Accepted" when the maintainer approves
 [DESIGN.md](../DESIGN.md).
