@@ -286,6 +286,7 @@ route('GET', '/api/takes/{take}/status', (req, res, p, url) => {
   const f = path.join(runDir(p.take, prof(url)), 'state.json');
   return exists(f) ? send(res, 200, env('status', readJson(f))) : fail(res, 404, 'status', 'usage', 'no run yet', `rushes run ${p.take}`);
 });
+const MOCK_SAFE_SET = new Set(['skin.strength', 'bokeh.strength']);
 async function startFrom(req, res, p, filterFn) {
   const b = await body(req);
   if (!b) return fail(res, 400, 'serve run', 'usage', 'bad JSON', 'send a JSON body');
@@ -294,6 +295,9 @@ async function startFrom(req, res, p, filterFn) {
   if (b.tier === 'draft' && !CAPS.draft) return fail(res, 501, 'serve run', 'usage', 'draft renders are not available yet (R1)', 'run the full tier');
   const busy = [...runs.values()].find((x) => x.take === p.take && x.profile === profile && ['running', 'paused'].includes(x.state));
   if (busy) return fail(res, 409, 'run', 'locked', 'another run holds the run folder', `wait for run ${busy.run_id} or cancel it`);
+  // Like serve: `set` takes only reviewed keys (rushes.setkeys.SAFE_SET_KEYS); this is the subset the UI sends.
+  const bad = (b.set ?? []).map((x) => String(x).split('=')[0]).find((k) => !MOCK_SAFE_SET.has(k));
+  if (bad) return fail(res, 400, 'serve run', 'usage', `--set ${bad} is not allowed here`, 'use a reviewed key (rushes.setkeys)');
   if (b.tier === 'draft') {
     // R1: a draft run streams no events; it is polled through GET /api/runs/{id}.
     if (['from', 'to', 'only', 'no_signoff'].some((k) => b[k] != null)) return fail(res, 400, 'serve run', 'usage', 'a draft run takes no from/to/only/no_signoff', 'send tier, height and set only');
@@ -424,7 +428,7 @@ const server = http.createServer(async (req, res) => {
   // Like serve: a page load with ?t= sets the cookie and redirects (303) to the same URL without the token.
   if (url.searchParams.get('t') && req.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/media/')) {
     url.searchParams.delete('t');
-    res.writeHead(303, { 'Set-Cookie': `${COOKIE}=${encodeURIComponent(TOKEN)}; HttpOnly; SameSite=Strict; Path=/`, Location: url.pathname + url.search, 'Cache-Control': 'no-store' });
+    res.writeHead(303, { 'Set-Cookie': `${COOKIE}=${encodeURIComponent(TOKEN)}; HttpOnly; SameSite=Lax; Path=/`, Location: url.pathname + url.search, 'Cache-Control': 'no-store' });
     return res.end();
   }
   if (req.method === 'POST' && !/^application\/json\b/i.test(req.headers['content-type'] ?? '')) {
@@ -465,6 +469,9 @@ server.on('upgrade', (req, socket, head) => {
   const profile = url.searchParams.get('profile') ?? 'talking-head';
   if (!SAFE.test(take) || !exists(path.join(ROOT, take))) return socket.destroy();
   wss.handleUpgrade(req, socket, head, (ws) => {
+    // Like serve: 4404 when this take never ran with this profile (no run folder, no live run).
+    const live = [...runs.values()].some((x) => x.take === take && x.profile === profile && ['running', 'paused'].includes(x.state));
+    if (!live && !exists(runDir(take, profile))) return ws.close(4404, 'no run yet');
     const s = stream(take, profile);
     for (const e of s.events) ws.send(JSON.stringify(e));
     s.sockets.add(ws);

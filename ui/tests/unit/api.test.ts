@@ -44,3 +44,12 @@ describe('serve client', () => {
     expect((e as ApiError).notYet).toBe(true);
   });
 });
+
+describe('autonomy dial', () => {
+  it('maps to the run body: hands-off no_signoff, hands-on signoff, never a gate key in set', async () => {
+    const { runRequestFor } = await import('../../src/lib/autonomy.svelte');
+    expect(runRequestFor('p', 'hands-off')).toEqual({ profile: 'p', no_signoff: true });
+    expect(runRequestFor('p', 'guided')).toEqual({ profile: 'p' });
+    expect(runRequestFor('p', 'hands-on')).toEqual({ profile: 'p', signoff: true });
+  });
+});

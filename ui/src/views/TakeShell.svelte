@@ -83,8 +83,8 @@
     <button role="tab" aria-selected={app.route.view === 'run'} class:on={app.route.view === 'run'} onclick={() => app.go({ view: 'run' })}>Progress <span class="kbd">1</span></button>
     <button role="tab" aria-selected={app.route.view === 'review'} class:on={app.route.view === 'review'} onclick={() => app.go({ view: 'review' })}>Review <span class="kbd">2</span></button>
   </div>
-  <span class="conn {s.conn}" title={s.conn === 'live' ? 'Connected to the event stream' : 'Reconnecting to Rushes'}>
-    <i></i>{s.conn === 'live' ? (live ? (paused ? 'Paused' : 'Live') : 'Idle') : s.conn === 'retrying' ? 'Reconnecting' : 'Connecting'}
+  <span class="conn {s.conn === 'norun' ? 'live' : s.conn}" title={s.conn === 'live' || s.conn === 'norun' ? 'Connected to Rushes' : s.conn === 'busy' ? 'Too many open windows on this take; retrying' : 'Reconnecting to Rushes'}>
+    <i></i>{s.conn === 'live' ? (live ? (paused ? 'Paused' : 'Live') : 'Idle') : s.conn === 'norun' ? 'No run yet' : s.conn === 'busy' ? 'Busy' : s.conn === 'retrying' ? 'Reconnecting' : 'Connecting'}
   </span>
   <div class="sp"></div>
   <AutonomyDial />

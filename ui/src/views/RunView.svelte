@@ -78,17 +78,20 @@
   import SourceList from '../components/SourceList.svelte';
 </script>
 
-{#if !r.run && s.conn === 'live' && !s.status}
+{#if !r.run && (s.conn === 'live' || s.conn === 'norun') && !s.status}
   <div class="panel fill">
     <EmptyState icon="play" title="This take has not run yet">
       <p>Press <b>Run</b> at the top right. Every stage, its frames and the agent's choices appear here while it works.</p>
+      {#if s.sources.length}
+        <div class="srcs" aria-label="Sources of this take"><SourceList sources={s.sources} /></div>
+      {/if}
     </EmptyState>
   </div>
 {:else}
   <div class="run">
     {#if r.order.length}
       <Stepper run={r} {selected} onselect={(n) => (selected = selected === n ? null : n)} />
-    {:else if s.conn === 'live'}
+    {:else if s.conn === 'live' || s.conn === 'norun'}
       <div class="panel norun">No run yet for this profile: the pipeline's stages appear here as soon as it starts.</div>
     {:else}
       <div class="panel skeleton" style="height:76px"></div>
@@ -247,4 +250,5 @@
   .seg.running::after { content: ''; position: absolute; inset: 0 auto 0 0; width: calc(var(--f) * 100%); background: var(--c); transition: width var(--m-slow) var(--m-ease); }
   .seg.running { box-shadow: inset 0 0 0 1px var(--c); }
   .norun { min-height: 76px; display: flex; align-items: center; padding: 0 20px; color: var(--c-muted); font-size: var(--fs-sm); }
+  .srcs { margin: 16px auto 0; width: min(440px, 100%); text-align: left; }
 </style>

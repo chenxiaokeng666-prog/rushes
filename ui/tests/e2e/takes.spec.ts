@@ -33,3 +33,13 @@ test('the tokenised URL redirects to drop ?t= and the page runs on the per-port 
   const bad = await page.request.post('api/takes/sample-take/run', { headers: { 'Content-Type': 'text/plain' }, data: '{}' });
   expect(bad.status()).toBe(415);
 });
+
+test('a take that never ran: the event stream is refused (4404) and the run view says so calmly', async ({ page }) => {
+  await page.goto('#/take/obs-take/screen-tutorial/run');
+  await expect(page.getByText('No run yet', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'This take has not run yet' })).toBeVisible();
+  const src = page.getByLabel('Sources of this take');
+  await expect(src).toContainText('Camera');
+  await expect(src).toContainText('Screen');
+  await expect(src).toContainText('Program');
+});

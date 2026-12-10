@@ -8,7 +8,9 @@ import { takeSources } from './sources';
 import { emptyFeedback, fromFeedback, toFeedback, type FeedbackState } from './reviewModel';
 import { ApiError } from './api';
 
-export type Conn = 'connecting' | 'live' | 'retrying' | 'closed';
+/** norun: serve closed the stream with 4404 (this take never ran with this profile); it reconnects once a run starts.
+ *  busy: 1013, too many event sockets; it retries slowly. */
+export type Conn = 'connecting' | 'live' | 'retrying' | 'norun' | 'busy' | 'closed';
 
 export class Session {
   run = $state<RunView>(emptyRun());
@@ -81,7 +83,20 @@ export class Session {
       // Batch a replay burst into one state change per frame.
       if (!this.raf) this.raf = requestAnimationFrame(() => this.flush());
     };
-    ws.onclose = () => this.reconnect();
+    ws.onclose = (e) => {
+      if (this.ws !== ws) return;
+      if (e.code === 4404) {
+        this.conn = 'norun';
+        this.retry = 0;
+        return;
+      }
+      if (e.code === 1013) {
+        this.conn = 'busy';
+        if (!this.closed) setTimeout(() => this.connect(), 15000);
+        return;
+      }
+      this.reconnect();
+    };
   }
 
   private flush(): void {
@@ -137,6 +152,8 @@ export class Session {
     try {
       const runs = await app.client.runs();
       this.active = runs.find((r) => r.take === this.take && r.profile === this.profile && (r.state === 'running' || r.state === 'paused')) ?? null;
+      // The stream was refused because nothing had run yet: open it now that a run exists.
+      if (this.active && this.conn === 'norun') this.connect();
     } catch {
       /* the socket shows the connection state */
     }

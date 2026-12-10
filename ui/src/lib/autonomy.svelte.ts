@@ -2,7 +2,8 @@
 // no capability the CLI lacks:
 //   hands-off  -> rushes run --no-signoff            (never stops; the agent's choices are still all visible)
 //   guided     -> rushes run                         (the profile decides; the default)
-//   hands-on   -> rushes run --set review.signoff=true (holds the render until cut, look and package are signed)
+//   hands-on   -> run body `signoff: true` = rushes run --set review.signoff=true (holds the render until cut, look
+//                 and package are signed; review.signoff is a gate key, so serve takes it as its own field, not in set)
 // Per-gate overrides (sign a group automatically) are kept here for the R4/R6 auto-sign endpoint; until it exists
 // they are shown as coming soon.
 import type { RunRequest } from './types';
@@ -26,6 +27,6 @@ export const autonomy = new AutonomyState();
 
 export function runRequestFor(profile: string, level: Autonomy = autonomy.level): RunRequest {
   if (level === 'hands-off') return { profile, no_signoff: true };
-  if (level === 'hands-on') return { profile, set: ['review.signoff=true'] };
+  if (level === 'hands-on') return { profile, signoff: true };
   return { profile };
 }

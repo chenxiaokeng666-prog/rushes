@@ -87,6 +87,8 @@ export interface RunRequest {
   set?: string[];
   force?: boolean;
   no_signoff?: boolean;
+  /** Hands-on: hold the render for the sign-offs (serve maps it to review.signoff=true; only true is accepted). */
+  signoff?: true;
 }
 
 export interface StageState {
