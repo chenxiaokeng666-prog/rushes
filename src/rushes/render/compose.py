@@ -347,6 +347,38 @@ def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, c
     tmp.replace(dst)
 
 
+def trim_audio(src: Path, start: float, frames: int, fps: float, dst: Path) -> None:
+    """Cut one output-frame range from ``src`` to PCM, padding its tail so delivery gets exactly ``frames / fps``.
+
+    Showcase uses this beside :func:`compose_window`: picture keeps its original output timestamps while the selected
+    audio range starts at zero for the range delivery encode.
+    """
+    duration = frames / fps
+    tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    result = ff.ffmpeg(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-ss",
+            f"{start:.9f}",
+            "-i",
+            str(src),
+            "-af",
+            f"apad,atrim=end={duration:.9f},asetpts=N/SR/TB",
+            "-c:a",
+            "pcm_f32le",
+            str(tmp),
+        ]
+    )
+    if result.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"trimming {src.name} for a render range failed:\n{result.stderr[-1500:]}")
+    tmp.replace(dst)
+
+
 def encode_delivery(
     src: Path,
     audio: Path,

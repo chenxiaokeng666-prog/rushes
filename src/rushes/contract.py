@@ -19,6 +19,7 @@ CONTRACT_VERSION = 1
 ERROR_KINDS: frozenset[str] = frozenset(
     {
         "usage",
+        "bad_input",
         "profile_invalid",
         "missing_tool",
         "stage_failed",
@@ -41,6 +42,7 @@ EXIT: dict[str, int] = {
     "licence_blocked": 1,
     "internal": 1,
     "usage": 2,
+    "bad_input": 2,
     "profile_invalid": 2,
     "outdated": 3,
     "publish_refused": 4,
@@ -105,15 +107,22 @@ STABLE = {"run", "status", "profile", "doctor", "publish"}
 
 def _command_info(p: argparse.ArgumentParser) -> dict:
     flags, positionals = [], []
-    for a in p._actions:  # noqa: SLF001
-        if a.option_strings:
-            flags.extend(a.option_strings)
-        elif a.dest not in ("help", argparse.SUPPRESS):
-            positionals.append(a.dest)
+
+    def collect(parser: argparse.ArgumentParser) -> None:
+        for a in parser._actions:  # noqa: SLF001
+            if a.option_strings:
+                flags.extend(a.option_strings)
+            elif a.dest not in ("help", argparse.SUPPRESS):
+                positionals.append(a.dest)
+            if isinstance(a, argparse._SubParsersAction):  # noqa: SLF001
+                for child in a.choices.values():
+                    collect(child)
+
+    collect(p)
     return {
         "help": p.description or "",
-        "positionals": positionals,
-        "flags": sorted(flags),
+        "positionals": list(dict.fromkeys(positionals)),
+        "flags": sorted(set(flags)),
         "tier": "stable" if p.prog.split()[-1] in STABLE else "beta",
     }
 
@@ -179,6 +188,7 @@ _EVENT_MEANING = {
 
 _KIND_MEANING = {
     "usage": "bad arguments or a missing file named on the command line",
+    "bad_input": "an input file, manifest or downloaded file failed validation",
     "profile_invalid": "a profile key or value is wrong (the message names it, with a did-you-mean)",
     "missing_tool": "an external program is not installed (ffmpeg, Node for HyperFrames ...)",
     "stage_failed": "a stage could not finish",

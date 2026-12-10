@@ -30,9 +30,10 @@ from ..render.compose import (
     conform_bumper,
     encode_delivery,
     join_audio,
+    trim_audio,
 )
 from ..render.moves_io import load_segments, moves_input
-from ..render.windows import limit_runs, split_windows
+from ..render.windows import Window, limit_runs, split_windows
 from ..timeline import from_dicts, output_fps
 from ..util import log
 
@@ -118,11 +119,14 @@ def window_path(
     dst: Path | None = None,
     choices: list[EncoderChoice] | None = None,
     audio_bitrate: str | None = None,
+    frame_range: tuple[int, int] | None = None,
 ) -> dict:
     """Mezzanine/source pieces -> windows (overlays, captions last) -> FFV1 parts (+ bumper parts) -> one encode.
 
     ``dst`` (default ``out/master.mp4``), ``choices`` (default the profile's delivery encoders) and ``audio_bitrate``
-    (default ``render.audio_bitrate``) let the draft tier (``rushes.draft``) render the same windows to its own proxy."""
+    (default ``render.audio_bitrate``) let the draft tier (``rushes.draft``) render the same windows to its own proxy.
+    ``frame_range`` renders only that original output-frame interval (showcase); overlays, captions and moves keep
+    their original timestamps while its delivery starts at zero."""
     master = dst or ctx.o("master.mp4")
     fps = output_fps(edl, ing)
     r = fps_rational(fps)
@@ -184,6 +188,19 @@ def window_path(
     sources.redact = {str(o["id"]): o for o in blur}
     windows = split_windows(float(edl["runtime"]), fps, [*overlays, *blur])
     windows = limit_runs(windows, [p.f0 for p in pieces], fps, int(MAX_RUNS))  # bounded decoders per window
+    selected = None
+    if frame_range is not None:
+        lo, hi = (int(value) for value in frame_range)
+        total = round(float(edl["runtime"]) * fps)
+        lo, hi = max(0, lo), min(total, hi)
+        if hi <= lo:
+            raise StageFailed(f"render range {lo}-{hi} is empty", kind="gate_failed")
+        selected = (lo, hi)
+        windows = [
+            Window(max(lo, w.f0) / fps, min(hi, w.f1) / fps, max(lo, w.f0), min(hi, w.f1), w.overlays)
+            for w in windows
+            if w.f0 < hi and lo < w.f1
+        ]
     edit_frames = sum(w.frames for w in windows)
     parts: list[tuple[Path, int]] = []
     for i, w in enumerate(windows):
@@ -195,7 +212,7 @@ def window_path(
         ctx.events.progress(fraction=0.8 * done / max(1, edit_frames), piece=i, pieces=len(windows), frames=done)
     audio_segments: list[tuple[Path | None, int]] = [(master_audio(ctx), edit_frames)]
     bumper_frames = intro_frames = 0
-    for role, clip in _bumpers(ctx):  # intro/outro: lossless parts at the head/tail, audio joined as PCM
+    for role, clip in [] if selected else _bumpers(ctx):  # a selected edit range never includes delivery bumpers
         n = conform_bumper(clip, sources, enc, rd / f"{role}.mkv")
         bumper_frames += n
         if role == "intro":
@@ -206,6 +223,10 @@ def window_path(
             parts.append((rd / f"{role}.mkv", n))
             audio_segments.append((clip, n))
     audio = master_audio(ctx)
+    if selected:
+        ranged = rd / "audio_range.wav"
+        trim_audio(audio, selected[0] / fps, edit_frames, fps, ranged)
+        audio = ranged
     if bumper_frames:
         ch = int((audio_streams(probe(audio)) or [{}])[0].get("channels") or 1)
         audio = rd / "audio_full.wav"
@@ -235,7 +256,7 @@ def window_path(
     if used is None:
         raise last or StageFailed("delivery encode failed")
     ctx.events.progress(fraction=1.0, frames=frames, message="delivery encode")
-    return {
+    result = {
         "encoder": used,
         "path": "windows",
         "windows": len(windows),
@@ -246,6 +267,9 @@ def window_path(
         "bumper_frames": bumper_frames,
         "intro_frames": intro_frames,
     }
+    if selected:
+        result["frame_range"] = list(selected)
+    return result
 
 
 def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colour: Colour) -> dict:

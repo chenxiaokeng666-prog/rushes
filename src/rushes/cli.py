@@ -8,6 +8,7 @@
   rushes doctor                                     hardware, accelerators and installed tools
   rushes deps check|bump|docs                       component registry and update tracker
   rushes models list|fetch|path [id] [--core]       hash-verified model weights (fetch is the only download)
+  rushes examples list|fetch <slug>                 list offline; fetch public media by size and sha256
   rushes review <take-dir> --profile ...            review pack for agents: strips at each cut, gate table
   rushes signoff cut|look|package|status <take-dir>  staged sign-off before the final render (review.signoff)
   rushes review-pack <take-dir> --profile ...       every decision of the edit with a stable id (work/draft/review.json)
@@ -16,6 +17,7 @@
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
   rushes tools install|status hyperframes           pinned Node tools (install is a network use; run never is)
+  rushes showcase <run>                             deterministic layer-by-layer reel from a passed run
 
   rushes bench matte --clip PATH [--engines ...]    speed, memory, stability and halo per engine and backend
 
@@ -351,6 +353,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "hyperframes": _hyperframes_status(),
         "remote": remote.as_dict(),
     }
+    if getattr(args, "run", None):
+        from .examples_check import example_hint  # noqa: PLC0415
+
+        data["example_check"] = example_hint(Path(args.run))
     data["graphics"] = _graphics_status(data["hyperframes"])
     if args.json:
         if not caps["tools"]["ffmpeg"]:
@@ -409,6 +415,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"{mem_gb:.1f} GB from {mem_from})"
     )
     L.append(_remote_line(remote))
+    if data.get("example_check"):
+        L.append(f"example check: {data['example_check']['command']}")
     L.append("per-stage plan:")
     L.extend(f"  warning: {w}" for w in plan_warnings if not stages)
     for fam, e in stages.items():
@@ -571,6 +579,66 @@ def cmd_models(args: argparse.Namespace) -> int:
     p = models.fetch(args.id, accept_licence=args.accept_licence)
     _out(args, {"id": args.id, "path": str(p)}, str(p))
     return 0
+
+
+def cmd_showcase(args: argparse.Namespace) -> int:
+    from .showcase import build_showcase  # noqa: PLC0415
+
+    requested = [part.strip() for part in (args.layers or "").split(",") if part.strip()] or None
+    data = build_showcase(Path(args.run), length=args.length, requested=requested, out=Path(args.out) if args.out else None)
+    _out(args, data, f"showcase: {data['file']} ({len(data['layers'])} layers)")
+    return 0
+
+
+def cmd_examples(args: argparse.Namespace) -> int:
+    from . import examples  # noqa: PLC0415
+
+    if args.action == "list":
+        rows = examples.listing()
+        _out(
+            args,
+            rows,
+            "\n".join(f"{row['slug']:<24} {row['licence']:<16} {'fetched' if row['fetched'] else 'not fetched'}" for row in rows)
+            or "No downloadable examples are registered yet.",
+        )
+        return 0
+    if args.action == "check":
+        from .examples_check import compare, overall  # noqa: PLC0415
+
+        manifest = examples.load_manifest(args.slug)
+        expected = examples.EXAMPLES_DIR / manifest.slug / "expected"
+        results = compare(expected, Path(args.run))
+        data = {
+            "schema": "rushes.examples_check/1",
+            "slug": args.slug,
+            "run": str(Path(args.run).resolve()),
+            "overall": overall(results),
+            "results": [result.as_dict() for result in results],
+        }
+        text = "\n".join(f"{result.stage:<14} {result.status:<8} {result.cause}" for result in results)
+        _out(args, data, text)
+        return 0
+    shown: dict[str, int] = {}
+
+    def progress(name: str, done: int, total: int) -> None:
+        pct = int(100 * done / total) if total else 100
+        if pct >= shown.get(name, -10) + 10 or done >= total:
+            shown[name] = pct
+            print(f"{name}: {done / 1e6:.1f}/{total / 1e6:.1f} MB ({pct}%)", file=sys.stderr, flush=True)
+
+    path = examples.fetch(args.slug, progress=progress)
+    _out(args, {"slug": args.slug, "path": str(path)}, str(path))
+    return 0
+
+
+def _showcase_length(value: str) -> int:
+    try:
+        length = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number from 60 to 90") from None
+    if not 60 <= length <= 90:
+        raise argparse.ArgumentTypeError("must be from 60 to 90 seconds")
+    return length
 
 
 def _models_fetch_core(args: argparse.Namespace) -> int:
@@ -1043,6 +1111,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_profile)
 
     p = sub.add_parser("doctor", help="detect hardware, accelerators and tools")
+    p.add_argument("run", nargs="?", help="run folder: show an examples check hint when it belongs to a known example")
     p.add_argument(
         "--accel",
         choices=["auto", "cpu", "cuda", "rocm", "vulkan", "vaapi", "qsv", "amf", "metal", "videotoolbox", "directml", "openvino"],
@@ -1075,6 +1144,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--core", action="store_true", help="fetch: every missing model of the core set (small, permissive)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_models)
+
+    p = sub.add_parser("showcase", help="build a deterministic layer-by-layer reel from a passed run")
+    p.add_argument("run", help="finished run folder (contains state.json, work/ and a passing out/qa.json)")
+    p.add_argument("--length", type=_showcase_length, default=75, metavar="SECONDS", help="target length, 60-90 (default 75)")
+    p.add_argument("--layers", help="comma-separated layer ids (default: every enabled layer)")
+    p.add_argument("--out", help="output video (default <run>/out/showcase.mp4)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_showcase)
+
+    p = sub.add_parser("examples", help="reproducible examples: list, fetch public media by hash, or check a run")
+    example_commands = p.add_subparsers(dest="action", required=True)
+    q = example_commands.add_parser("list", help="list registered examples and licences without network access")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(fn=cmd_examples)
+    q = example_commands.add_parser("fetch", help="fetch one example into the user cache by size and sha256")
+    q.add_argument("slug")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(fn=cmd_examples)
+    q = example_commands.add_parser("check", help="compare one run with an example's recorded decisions and QA")
+    q.add_argument("slug")
+    q.add_argument("run", help="run folder to compare")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(fn=cmd_examples)
 
     p = sub.add_parser("tools", help="pinned Node tools: install (the only network use besides models fetch) or status")
     p.add_argument("action", choices=["install", "status"])

@@ -505,6 +505,7 @@ def load_state(ctx: Ctx) -> dict:
         "schema": STATE_SCHEMA,
         "take": str(ctx.take),
         "profile": ctx.profile.name,
+        "profile_values": ctx.profile.values,
         "created": now(),
         "stages": {},
         "history": [],
@@ -519,6 +520,9 @@ def load_state(ctx: Ctx) -> dict:
     if st.get("schema") not in (STATE_SCHEMA, 2):
         note = f"state schema {st.get('schema', 1)} -> {STATE_SCHEMA}: every stage re-runs"
         return {**fresh, "created": st.get("created", fresh["created"]), "history": st.get("history", []), "notes": [note]}
+    # A later showcase must use the effective values of this run, including --set and per-take edits. The profile name
+    # alone cannot reproduce a custom path or command-line override.
+    st["profile_values"] = ctx.profile.values
     return st
 
 

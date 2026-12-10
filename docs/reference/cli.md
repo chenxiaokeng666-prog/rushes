@@ -16,9 +16,11 @@ minor release.
 | `status` | stable | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | stage table for a take |
 | `stages` | beta | - | `--json` | list stages |
 | `profile` | stable | `action` `name` `other` | `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate or create profiles |
-| `doctor` | stable | - | `--accel` `--json` `--profile` `--wake-remote` | detect hardware, accelerators and tools |
+| `doctor` | stable | `run` | `--accel` `--json` `--profile` `--wake-remote` | detect hardware, accelerators and tools |
 | `deps` | beta | `action` `ids` | `--dir` `--fail-outdated` `--json` `--tier` `--to` | component registry: check for updates, bump pins, generate docs |
 | `models` | beta | `action` `id` | `--accept-licence` `--core` `--json` | model weights: list, fetch (the only network use, hash-verified), path |
+| `showcase` | beta | `run` | `--json` `--layers` `--length` `--out` | build a deterministic layer-by-layer reel from a passed run |
+| `examples` | beta | `action` `slug` `run` | `--json` | reproducible examples: list, fetch public media by hash, or check a run |
 | `tools` | beta | `action` `tool` | `--force` `--json` `--yes` | pinned Node tools: install (the only network use besides models fetch) or status |
 | `publish` | stable | `take` | `--confirm-public` `--dry-run` `--hardware` `--json` `--out` `--privacy` `--profile` `--profile-path` `--set` `--short` `-p` | upload the passed master (private by default; privacy read back) |
 | `review` | beta | `take` | `--frames` `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | write out/review/: contact sheet, a filmstrip + waveform at each cut, gate table, transcript |
@@ -40,6 +42,7 @@ minor release.
 
 | Kind | Exit code | Meaning |
 |---|---|---|
+| `bad_input` | 2 | an input file, manifest or downloaded file failed validation |
 | `engine_unavailable` | 1 | no backend of the chosen engine can run here |
 | `gate_failed` | 1 | a quality gate failed; nothing is derived from the master |
 | `internal` | 1 | a bug: please report it |

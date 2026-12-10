@@ -22,7 +22,7 @@ def test_unknown_error_kind_rejected():
 
 
 def test_exit_codes_and_kinds():
-    assert len(ERROR_KINDS) == 11 and "interrupted" in ERROR_KINDS
+    assert len(ERROR_KINDS) == 12 and {"bad_input", "interrupted"} <= ERROR_KINDS
     assert EXIT["ok"] == 0 and EXIT["usage"] == 2 and EXIT["outdated"] == 3 and EXIT["interrupted"] == 130
     assert EXIT["missing_tool"] == 127 and EXIT["locked"] == 5 and EXIT["publish_refused"] == 4
     assert all(k in EXIT for k in ERROR_KINDS)
