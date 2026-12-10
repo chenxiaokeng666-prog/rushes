@@ -394,9 +394,10 @@ def edges_gates(r: QARun) -> None:
         return
     bus_p = ctx.w("voice_bus.wav")
     bus = trimlib.envelope_file(bus_p, edgelib.HOP) if bus_p.exists() else None
-    bumpers = int(r.master_json.get("bumper_frames") or 0)
+    pad = float(edl.get("lead_pad_s") or 0.0)  # the render's own held first picture is not a bumper
+    bumpers = int(r.master_json.get("bumper_frames") or 0) - round(pad * r.fps)
     black_ok = None
-    if not bumpers:  # an intro joined in front is not the edit's own start
+    if bumpers <= 0:  # an intro joined in front is not the edit's own start
         e = stderr_of(
             [
                 "ffmpeg",
@@ -422,8 +423,9 @@ def edges_gates(r: QARun) -> None:
         min_tail_s=float(r.Q.get("min_tail_s", 0.3)),
         master_s=runtime,
         last_word_out_s=float(ow[-1][1]) if ow else runtime,
-        bus_env=None if bumpers else bus,
+        bus_env=None if bumpers > 0 else bus,
         black_ok=black_ok,
+        lead_pad_s=pad,
     )
     r.info["edges"] = info
     r.gates["edges_clean"] = ok

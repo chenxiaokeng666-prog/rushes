@@ -30,6 +30,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "cut.pre_roll",
         "cut.post_roll",
         "cut.lead_in",
+        "cut.lead_pad",
         "cut.tail",
         "cut.key_pause",
         "cut.key_post",

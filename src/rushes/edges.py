@@ -178,6 +178,25 @@ def split_open_tail(
     return sents
 
 
+def silent_sentences(
+    words: list[dict], sents: list[dict], env: np.ndarray, floor: float, hop: float = HOP, max_voiced: float = 0.2
+) -> list[int]:
+    """Sentences that cannot have been spoken: every word unaligned (the aligner found no letters there) and the voice
+    envelope over floor + 6 dB for at most ``max_voiced`` of their span (a recogniser's hallucination over a silent card)."""
+    out = []
+    if not len(env):
+        return out
+    thr = floor + VOICED_DB
+    for s in sents:
+        ws = words[s["w0"] : s["w1"] + 1]
+        if not ws or any(w.get("aligned", True) for w in ws):
+            continue
+        a, b = _i(s["t0"], len(env), hop), _i(s["t1"], len(env), hop) + 1
+        if b > a and float(np.mean(env[a:b] > thr)) <= max_voiced:
+            out.append(s["id"])
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ key points
 
 
@@ -319,6 +338,7 @@ def edges_gate(
     last_word_out_s: float,
     bus_env: np.ndarray | None = None,
     black_ok: bool | None = None,
+    lead_pad_s: float = 0.0,
     hop: float = HOP,
 ) -> tuple[bool, dict]:
     """The qa gate ``edges_clean`` on the finished edit; ``env`` is the source voice's envelope, ``bus_env`` the finished
@@ -326,7 +346,8 @@ def edges_gate(
     after the scene start, the first 0.15 s of the voice are quiet, no black frames in the first 0.2 s. End: the last kept
     word is a sentence end at least ``MIN_SOURCE_END`` before the source end, the level drops under floor + 6 dB within the
     tail, the master runs at least ``min_tail_s`` past the word, the last 0.25 s of the voice are quiet. A fragment the user
-    kept (``edits.json`` ``keep``; ``edges.override``) is reported, not failed."""
+    kept (``edits.json`` ``keep``; ``edges.override``) is reported, not failed. ``lead_pad_s``: the render holds the first
+    picture, silent, that long in front of the edit: it counts to the lead and covers the voice bus's head."""
     e = edl.get("edges") or {}
     pieces = edl["pieces"]
     floor = floor_db(env)
@@ -341,13 +362,13 @@ def edges_gate(
         onset = onset_after(env, src0, floor, hop=hop)
         lead = float("inf") if onset is None else onset - src0
     start = {
-        "lead_s": None if lead == float("inf") else round(lead, 3),
-        "lead_ok": lead >= MIN_START_LEAD - 1e-6,
+        "lead_s": None if lead == float("inf") else round(lead + lead_pad_s, 3),
+        "lead_ok": lead + lead_pad_s >= MIN_START_LEAD - 1e-6,
         "scene_ok": src0 >= float(e.get("scene_start", 0.0)) - 1e-3,
     }
     if bus_env is not None and len(bus_env):
         bthr = floor_db(bus_env) + VOICED_DB
-        start["bus_ok"] = bool(np.max(bus_env[: max(1, int(round(BUS_HEAD_S / hop)))]) <= bthr)
+        start["bus_ok"] = lead_pad_s >= BUS_HEAD_S or bool(np.max(bus_env[: max(1, int(round(BUS_HEAD_S / hop)))]) <= bthr)
     if black_ok is not None:
         start["black_ok"] = bool(black_ok)
     start["ok"] = all(v for k, v in start.items() if k.endswith("_ok"))

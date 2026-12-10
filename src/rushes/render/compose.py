@@ -279,6 +279,23 @@ def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: P
     return n
 
 
+def hold_frame(one: Path, dst: Path, frames: int, fps: float, enc: EncoderChoice, col: Colour) -> None:
+    """``frames`` copies of the single frame in ``one``, as a lossless part like the windows (the lead-in hold)."""
+    r = fps_rational(fps)
+    rate = f"{r.numerator}/{r.denominator}"
+    vf = f"loop=loop={frames - 1}:size=1:start=0,setpts=N/({rate})/TB"
+    tmp = dst.with_name(dst.stem + ".part" + dst.suffix)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(one), "-vf", vf, "-an", "-frames:v", str(frames), *enc.cargs, *col.args()]
+    res = ff.ffmpeg([*cmd, "-pix_fmt", enc.pix_fmt or "yuv420p", "-r", rate, str(tmp)])
+    if res.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"holding the first frame failed:\n{res.stderr[-1500:]}")
+    if count_frames(tmp) != frames:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(f"the held first frame has the wrong length (need {frames} frames)")
+    tmp.replace(dst)
+
+
 def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, channels: int = 1) -> None:
     """PCM audio for the whole master: each segment (a bumper's audio, the finished mix; None = silence) padded or cut
     to exactly its frames' duration, sample boundaries placed cumulatively so nothing drifts. Encoded once later."""

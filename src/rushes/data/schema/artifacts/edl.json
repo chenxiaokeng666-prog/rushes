@@ -39,6 +39,7 @@
     "edges": {"type": "object", "description": "how the edit begins and ends (cut, words engine): onset, scene_start, first_word_t0, voice_end, last_word_t1, sentence_end, lead_s, tail_s, source_end_s, and override (an edge fragment kept by edits.json keep)"},
     "lead_s": {"type": "number", "minimum": 0, "description": "quiet before the first word in the edit (s)"},
     "tail_s": {"type": "number", "description": "from the last word to the end of the last piece (s)"},
+    "lead_pad_s": {"type": "number", "minimum": 0, "description": "seconds the render holds the first picture (silent) in front of the edit, joined like an intro (master.json intro_frames), where the source had no room for cut.lead_in"},
     "fade_in_s": {"type": "number", "minimum": 0, "description": "picture fade-up (s) where the source had no room for cut.lead_in; 0 = none"},
     "fade_out_s": {"type": "number", "minimum": 0, "description": "picture fade-down (s) where the source had no room for cut.tail; 0 = none"},
     "reject": {"type": "array", "items": {"type": "string"}},

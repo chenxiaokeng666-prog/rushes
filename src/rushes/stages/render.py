@@ -10,6 +10,7 @@ lossless FFV1 parts joined with explicit durations, one delivery encode. Both ar
 from __future__ import annotations
 
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 from .. import mezzanine
@@ -30,6 +31,7 @@ from ..render.compose import (
     conform_bumper,
     edge_fades,
     encode_delivery,
+    hold_frame,
     join_audio,
 )
 from ..render.moves_io import load_segments, moves_input
@@ -93,6 +95,11 @@ def _gate_fail(ctx: Ctx, gate: str, message: str, fix: str) -> None:
     write_artifact(ctx.o("qa.json"), "qa", res | {"file": str(ctx.o("master.mp4"))})
     ctx.events.gate(gate, False)
     raise StageFailed(message, kind="gate_failed", fix=fix)
+
+
+def lead_pad_frames(edl: dict, fps: float) -> int:
+    """Frames of the held first picture the render puts in front of the edit (``edl.json`` ``lead_pad_s``)."""
+    return max(0, round(float(edl.get("lead_pad_s") or 0.0) * fps))
 
 
 def _bumpers(ctx: Ctx) -> list[tuple[str, Path]]:
@@ -196,6 +203,16 @@ def window_path(
         ctx.events.progress(fraction=0.8 * done / max(1, edit_frames), piece=i, pieces=len(windows), frames=done)
     audio_segments: list[tuple[Path | None, int]] = [(master_audio(ctx), edit_frames)]
     bumper_frames = intro_frames = 0
+    pad_n = lead_pad_frames(edl, fps)
+    if pad_n and windows and not any(role == "intro" for role, _ in _bumpers(ctx)):  # no room before the first word
+        one, hold = rd / "intro_pad_one.mkv", rd / "intro_pad.mkv"
+        w0 = windows[0]  # its first frame, plan and overlays included, without captions: held, in front of the edit
+        compose_window(replace(w0, out1=w0.out0 + 1 / fps, f1=w0.f0 + 1), sources, None, enc, one)
+        hold_frame(one, hold, pad_n, fps, enc, sources.col)
+        bumper_frames += pad_n
+        intro_frames = pad_n
+        parts.insert(0, (hold, pad_n))
+        audio_segments.insert(0, (None, pad_n))
     for role, clip in _bumpers(ctx):  # intro/outro: lossless parts at the head/tail, audio joined as PCM
         n = conform_bumper(clip, sources, enc, rd / f"{role}.mkv")
         bumper_frames += n
@@ -313,6 +330,7 @@ def render(ctx: Ctx) -> None:
         and not load_overlays(ctx)
         and not redact_mod.load(ctx)
         and not _bumpers(ctx)
+        and not lead_pad_frames(edl, output_fps(edl, ing))
         and in_source_order(edl["pieces"])
     )
     rd = ctx.w(RENDER_DIR)

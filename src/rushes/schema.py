@@ -199,6 +199,12 @@ SPEC: dict[str, dict[str, tuple]] = {
             "never into speech the cut removes or past the source's end.",
             {"minimum": 0, "maximum": 5},
         ),
+        "lead_pad": (
+            B,
+            "Where the source has less room before the first word than lead_in, hold the first picture (silent) for the "
+            "rest of the lead-in, joined in front of the edit like an intro. false = fade the picture up instead (edge_fade).",
+            {},
+        ),
         "key_pause": (
             F,
             "A pause after a key point (a question, a stressed return; the plan's salience when there is one) up to this "

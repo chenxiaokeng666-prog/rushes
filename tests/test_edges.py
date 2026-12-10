@@ -470,7 +470,7 @@ def test_cut_never_starts_before_the_scene_start(tmp_path):
     ctx = _cut_ctx(tmp_path, TAKE, VOICE, 12.0, scenes=[1.9])
     edl = build_edl(ctx)
     assert edl["pieces"][0]["src0"] >= 1.9 - 1e-6 and edl["edges"]["scene_start"] == 1.9
-    assert edl["lead_s"] < 0.8 and edl["fade_in_s"] > 0  # no room: the picture fades up instead
+    assert edl["lead_s"] < 0.8 and edl["lead_pad_s"] > 0.6  # no room: the first picture is held for the rest
 
 
 def test_a_late_first_word_time_starts_at_the_real_onset(tmp_path):
@@ -508,3 +508,62 @@ def test_gate_help_names_the_problem():
     cause, fix = explain("edges_clean", {"edges_problem": edges_problem(info)})
     assert "less than 0.1 s before the first word" in cause and "qa.min_tail_s" in cause
     assert "cut.lead_in" in fix and "cut.tail" in fix
+
+
+def test_lead_pad_counts_as_lead_and_covers_the_bus_head():
+    edl = _edl()
+    edl["pieces"][0]["src0"] = 10.0  # the source has no room: the voice starts with the piece
+    bus = env_of(11.0, [(0.0, 10.0)])
+    ok, info = edges_gate_pad(edl, bus, 0.0)
+    assert not ok and info["start"]["lead_ok"] is False
+    ok, info = edges_gate_pad(edl, bus, 0.8)
+    assert ok and info["start"]["lead_s"] == pytest.approx(0.8)
+
+
+def edges_gate_pad(edl, bus, pad):
+    return edges.edges_gate(edl, _env(), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3, bus_env=bus, lead_pad_s=pad)
+
+
+def test_cut_holds_the_first_picture_where_the_source_has_no_room(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    ctx = _cut_ctx(tmp_path, TAKE, VOICE, 12.0, scenes=[1.97])
+    edl = build_edl(ctx)
+    assert edl["lead_pad_s"] == pytest.approx(0.8 - edl["lead_s"], abs=0.04) and edl["fade_in_s"] == 0.0
+    ctx2 = _cut_ctx(tmp_path / "b", TAKE, VOICE, 12.0, scenes=[1.97])
+    ctx2.profile.values["cut.lead_pad"] = False
+    edl2 = build_edl(ctx2)
+    assert edl2["lead_pad_s"] == 0.0 and edl2["fade_in_s"] > 0
+
+
+def _silent_dup_ctx(tmp_path):
+    import json
+
+    spec = [*TAKE[:3], ("So", 4.0, 4.2), ("why", 4.3, 4.5), ("2023", 4.6, 4.7), ("special?", 4.75, 4.9), *TAKE[3:8]]
+    ctx = _cut_ctx(tmp_path, spec, [(2.0, 3.6), (5.0, 7.0)], 12.0)
+    words = json.loads(ctx.w("words.json").read_text())["words"]
+    for w in words[3:7]:
+        w["aligned"] = False  # the recogniser made it up over a silent card
+    ctx.w("words.json").write_text(json.dumps({"schema": "rushes.words/1", "words": words}))
+    return ctx
+
+
+def test_a_sentence_over_silence_is_dropped_not_a_failed_run(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    edl = build_edl(_silent_dup_ctx(tmp_path))
+    assert not edl["reject"] and 1 not in edl["kept_sentences"]
+    assert any("no_voice" in w for w in edl["warnings"])
+
+
+def test_a_partly_kept_sentence_degrades_to_a_drop(tmp_path):
+    """Even when the no_voice rule is vetoed, the validator's "partly kept" never fails the run: the sentence goes."""
+    import json
+
+    from rushes.stages.cut import build_edl
+
+    ctx = _silent_dup_ctx(tmp_path)
+    (tmp_path / "edits.json").write_text(json.dumps({"keep": [1]}))
+    edl = build_edl(ctx)
+    assert not edl["reject"]
+    assert 1 in edl["kept_sentences"] or any("only partly kept" in w for w in edl["warnings"])

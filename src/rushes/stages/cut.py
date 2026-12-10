@@ -469,7 +469,10 @@ def scene_starts(ctx: Ctx) -> list[float]:
         return []
 
 
-def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
+PARTLY_KEPT = re.compile(r"sentence (\d+) is only partly kept")
+
+
+def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str, ...] = ()) -> dict:
     ing = read_artifact(ctx.w("ingest.json"), "ingest")
     words = read_artifact(ctx.w("words.json"), "words")
     sents = read_artifact(ctx.w("sentences.json"), "sentences")
@@ -508,6 +511,13 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
                 f"keep it with edits.json keep: [{sid}]"
             )
     cut |= edge_cut
+    if env is not None:  # a sentence over no voice at all, never aligned: the recogniser made it up (flag no_voice)
+        for sid in edgelib.silent_sentences(words, sents, env, floor):
+            if sid not in keep_ids and sid not in cut:
+                cut.add(sid)
+                warn_edges.append(
+                    f"dropped sentence {sid} (no_voice): no voice under it and no word aligned; keep it with edits.json keep: [{sid}]"
+                )
     cut -= keep_ids
     kept = {s["id"] for s in sents if s["id"] not in cut}
     db = float(ctx.p("cut.silence_db", -35))
@@ -553,7 +563,7 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     edge_info = edgelib.edge_report(pieces, edge_info, ing["duration"]) if edge_info else {}
     if edge_info and any(v in keep_ids for v in frag.values() if v is not None):
         edge_info["override"] = True
-    warn += warn_edges
+    warn += warn_edges + list(_degraded)
     if edge_info and edge_info["lead_s"] < lead_in - 0.05:
         warn.append(
             f"lead-in beat {edge_info['lead_s']:.2f}s, under cut.lead_in {lead_in}s: the source has no room before the first word"
@@ -583,10 +593,11 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         fade = float(ctx.p("cut.edge_fade", 0.0))
         edl["edges"] = edge_info
         edl["lead_s"], edl["tail_s"] = edge_info["lead_s"], edge_info["tail_s"]
-        edl["fade_in_s"] = (
-            fade if fade and edge_info["lead_s"] < lead_in - 0.05 else 0.0
-        )  # picture fades where the source has no room
-        edl["fade_out_s"] = fade if fade and edge_info["tail_s"] < tail_beat - 0.05 else 0.0
+        short_lead, short_tail = edge_info["lead_s"] < lead_in - 0.05, edge_info["tail_s"] < tail_beat - 0.05
+        pad = round((lead_in - edge_info["lead_s"]) * out_fps) / out_fps if short_lead and ctx.p("cut.lead_pad", True) else 0.0
+        edl["lead_pad_s"] = round(pad, 4)  # the render holds the first picture this long in front of the edit
+        edl["fade_in_s"] = fade if fade and short_lead and not pad else 0.0  # else the picture fades up from black
+        edl["fade_out_s"] = fade if fade and short_tail else 0.0
     if removed:
         edl["trimmed_words"] = sorted(removed)  # word-level trims (work/trims.json): captions leave these words out
     write_artifact(ctx.w("edl.json"), "edl", edl)
@@ -603,6 +614,12 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         + (f", {share:.0%} of words aligned" if share is not None else "")
         + (f"; warnings: {warn}" if warn else "")
     )
+    bad = {int(x) for r_ in rej for x in PARTLY_KEPT.findall(r_)} - set(extra_cut or ())
+    if bad and not _degraded and eng == "words":  # never fail a whole run on one sentence: drop it, say so, re-cut once
+        log(f"cut: sentences {sorted(bad)} are only partly kept; dropping them and cutting again")
+        return build_edl(
+            ctx, (extra_cut or set()) | bad, (f"dropped sentences {sorted(bad)}: only partly kept (no voice under part of them)",)
+        )
     if rej:
         raise StageFailed("EDL rejected by the validator:\n  " + "\n  ".join(rej))
     return edl
