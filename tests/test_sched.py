@@ -386,3 +386,46 @@ def test_a_stage_that_ends_after_a_cancel_is_never_recorded_done(ctx_factory):
     assert rec["status"] == "failed" and rec["kind"] == "interrupted" and rec.get("key") is None
     assert seen == []
     assert pipeline.cancelled(ctx.for_stage("late"))
+
+
+def test_a_cpu_engine_stage_claims_its_engine_memory_not_a_notional_pool(ctx_factory, monkeypatch):
+    """Proof finding (27-scheduler): thumbnails (one in-process engine, 1 GB) claimed mem x workers_for(...), the
+    whole 16.8 GB budget under a 28 GB cgroup on a 24-CPU box, so sfx waited on "memory" for 36 s and render behind
+    it. No engine runs a pool of that size (threads inside one process share the model): the claim is mem_gb."""
+    import types
+
+    from rushes import hardware, pipeline
+
+    monkeypatch.setattr(pipeline.os, "cpu_count", lambda: 24)
+    monkeypatch.setattr(hardware, "max_memory_gb", lambda v=0: 16.8)
+    ctx = ctx_factory()
+    bound = types.SimpleNamespace(engine=None, manifest=types.SimpleNamespace(mem_gb=1.0))
+    pl = pipeline.backend_placement(ctx, bound, "cpu")
+    assert pl.lane == "cpu" and pl.mem_gb == pytest.approx(1.0)
+
+
+def test_the_cpu_lane_runs_several_stages_and_a_gpu_stage_beside_them_under_the_budget():
+    """A 24-CPU box: four CPU slots (hardware.parallel = 0), 16.8 GB budget. thumbnails, sfx and two more CPU stages
+    run at once, and render on gpu:vaapi starts as soon as its own dependency (sfx) is done, while thumbnails runs."""
+    live: set[str] = set()
+    peak: list[int] = []
+    overlapped: list[str] = []
+    lock = threading.Lock()
+
+    def run_one(n, pl):
+        with lock:
+            live.add(n)
+            peak.append(len(live))
+            if n == "render" and "thumbnails" in live:
+                overlapped.append(n)
+        time.sleep(0.6 if n == "thumbnails" else 0.15)
+        with lock:
+            live.discard(n)
+        return True
+
+    place = {"thumbnails": Placement("cpu", 1.0), "sfx": Placement("cpu", 1.0), "a": Placement("cpu", 1.0),
+             "b": Placement("cpu", 1.0), "render": Placement("gpu:vaapi", 2.0)}  # fmt: skip
+    ex = Executor(list(place), {"render": {"sfx"}}, place.__getitem__, run_one, slots=lambda lane: 4 if lane == "cpu" else 1,
+                  budget_gb=16.8, poll_s=0.02)  # fmt: skip
+    assert ex.run().ok
+    assert max(peak) >= 4 and overlapped == ["render"]

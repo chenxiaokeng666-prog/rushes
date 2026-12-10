@@ -854,18 +854,16 @@ def placement(ctx: Ctx, st: Stage):  # noqa: ANN201 - rushes.sched.Placement
 
 def backend_placement(ctx: Ctx, bound: Any, backend: str):  # noqa: ANN201 - rushes.sched.Placement
     """The lane and the local memory claim of ``bound`` (a BoundEngine) running on ``backend``: a remote worker's lane
-    claims almost nothing here; the CPU what its worker pool will use; a local GPU the model's memory."""
+    claims almost nothing here; a local backend the engine's own peak (``mem_gb``). An engine runs in one process (its
+    threads share the model), so the claim is never multiplied by a worker count: ``workers_for`` is only the doctor's
+    estimate, and claiming ``mem_gb`` times it took the whole budget and held every other CPU stage back."""
     from .engines.ports import device_label  # noqa: PLC0415
-    from .hardware import max_memory_gb, workers_for  # noqa: PLC0415
     from .sched import Placement  # noqa: PLC0415
 
     if backend.startswith("remote:"):
         return Placement(device_label(bound.engine, backend), 0.25)
     mem = float(bound.manifest.mem_gb)
-    if backend == "cpu":
-        budget = max_memory_gb(ctx.p("hardware.max_memory_gb", 0))
-        return Placement("cpu", min(budget, mem * workers_for(mem, budget, os.cpu_count() or 1)))
-    return Placement(f"gpu:{backend}", mem)
+    return Placement("cpu" if backend == "cpu" else f"gpu:{backend}", mem)
 
 
 def cancel_run(ctx: Ctx) -> None:

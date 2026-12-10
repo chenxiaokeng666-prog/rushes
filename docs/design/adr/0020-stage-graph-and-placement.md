@@ -65,7 +65,9 @@ keys every stage by the files it reads, so the pipeline knows those files; it ju
 - **Admission**: each lane has slots (`cpu`: `hardware.parallel`, 0 = a quarter of the cores, 1 to 4; a local GPU and
   each remote worker: one, as a worker runs one job at a time), and every local stage claims its memory estimate
   against `hardware.max_memory_gb` (60 % of RAM, or of the cgroup limit when the process runs in one). An engine
-  stage on the CPU claims what its worker pool will use (engine `mem_gb` times its workers). A stage on a remote lane
+  stage claims its engine's `mem_gb` (its peak in one process; threads share the model). It was first engine
+  `mem_gb` times the doctor's worker estimate, which is no pool any engine runs: on a 24-CPU box under a 28 GB cgroup
+  thumbnails claimed the whole budget and held sfx, render and qa back (the 27-scheduler proof). A stage on a remote lane
   claims 0.25 GB. When the worker refuses at run time (busy, unreachable) and a local backend, or another local
   engine, takes the stage, the engine layer reports that backend before it runs (`Ctx.on_backend`): the stage gives
   up its remote slot and is re-admitted, like any stage, on the new lane with that backend's claim, so a fallback
