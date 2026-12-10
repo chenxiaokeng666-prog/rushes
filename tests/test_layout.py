@@ -360,6 +360,57 @@ def test_a_third_spreads_over_the_runtime(n, seed):
     assert max(gaps) <= 3 * min(gaps) + 12.0, gaps  # roughly even, not piled at the ends
 
 
+def _cue_face_time(res) -> float:  # noqa: ANN001
+    """Cue value-seconds selected for the face, the first rank below the share band."""
+    face = {sid for appearance in res.appearances for sid in appearance["sids"]}
+    return round(sum(unit.value * (unit.f1 - unit.f0) / FPS for unit in res.units if unit.sid in face), 6)
+
+
+def _layout_profile(name: str) -> dict:
+    from rushes.profiles import load
+
+    profile = load(name, hardware="cpu")
+    return {key: profile.get(f"layout.{key}") for key in (*L.NUMBERS, "close_beat", "mode", *L.CUE_LISTS)}
+
+
+def test_base_spacing_cannot_replace_opinion_and_address_cues():
+    """Inherited spread 1 on a 7.4 min take preserves at least the quadratic solver's cue-weighted face time."""
+    import random
+
+    rnd = random.Random(1)
+    sents = [
+        (
+            "I think you should choose this approach." if rnd.random() < 0.24 else "the alpha setting changes the output value.",
+            rnd.uniform(3.2, 5.8) + 0.05,
+        )
+        for _ in range(90)
+    ]
+    words, sentences, pieces, runtime = take(sents)
+    cfg = _layout_profile("talking-head")
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    assert round(runtime, 3) == 444.209 and cfg["spread"] == 1.0
+    assert _cue_face_time(res) >= 43.476667  # quadratic objective
+
+
+def test_tutorial_spacing_cannot_replace_opinion_and_address_cues():
+    """Screen-tutorial spread 10 preserves at least the quadratic solver's cue-weighted face time."""
+    import random
+
+    rnd = random.Random(9)
+    sents = [
+        (
+            "I think you should choose this approach." if rnd.random() < 0.22 else "the alpha setting changes the output value.",
+            rnd.uniform(3.2, 5.8),
+        )
+        for _ in range(45)
+    ]
+    words, sentences, pieces, runtime = take(sents)
+    cfg = _layout_profile("screen-tutorial")
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    assert cfg["spread"] == 10.0
+    assert _cue_face_time(res) >= 51.226667  # quadratic objective
+
+
 def test_the_face_opens_the_video():
     """The proof take's shape: a 12.3 s opener, a no-face cutaway in the middle forcing a long screen stretch. The hook
     beat is held on the first sentence (alone: with the next one it would pass max_s) instead of moving to shorten

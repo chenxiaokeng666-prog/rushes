@@ -20,17 +20,17 @@ profile sets its own (``share``, ``first_beat_s``).
    is the sum. The phrase lists are profile keys (``layout.opinion``, ``address``, ``demo``, ``cta``, ``visual``), so
    other languages bring their own. Units that start before ``first_beat_s`` are not allowed the face.
 3. **Solve** (``auto``). A dynamic programme over (unit boundary, face time so far) chooses alternating face / screen
-   segments. First, in every state of the programme, the least screen over ``max_screen_s`` (frames); then the most
-   ``sum over face units of value * seconds - sum over screen segments of spread * (x ** 2 + x ** 4 / 4), where
-   x = seconds / target_gap_s
-   (only between two beats) - sum over face segments of HOLD * (seconds / max_s) ** 2 - SWITCH * segments`` (the
-   convex gap cost spreads the beats out; the hold cost keeps each one short). A face segment lasts ``min_s``..``max_s`` and holds no
+   segments. In every state it ranks the least screen over ``max_screen_s`` (frames), then the most cue-weighted face
+   time (``sum over face units of value * seconds``), then the most
+   ``- sum over screen segments of spread * (x ** 2 + x ** 4 / 4), where x = seconds / target_gap_s
+   (only between two beats) - sum over face segments of HOLD * (seconds / max_s) ** 2 - SWITCH * segments``. Thus
+   spacing cannot displace a cue; among equally cue-valued plans the convex gap cost spreads the beats out and the hold cost keeps each one short. A face segment lasts ``min_s``..``max_s`` and holds no
    forbidden unit; a screen segment between two faces lasts at least ``min_screen_s`` and holds no pinned unit. A
    screen stretch over ``max_screen_s`` with room for a beat inside it is never searched (splitting it there is legal
    and leaves less over the limit), and a screen stretch only starts where a face segment can end, which keeps the
    search near linear (an hour of speech, with the face everywhere, nowhere or in a few islands: a few seconds). Every reachable face total is kept and the
    pick is lexicographic: the least screen over ``max_screen_s``, then a share inside ``share +/- share_band`` (checked on the exact frames),
-   then the objective less ``PULL`` per second off the target, then the smaller face total. So whenever a
+   then cue-weighted face time, then the spacing objective less ``PULL`` per second off the target, then the smaller face total. So whenever a
    whole-sentence plan lands in the band without a longer screen stretch, the result does, however strong the cues
    elsewhere. Within a plan, ties go to fewer segments (``SWITCH``), then the earliest segment start. With
    ``close_beat``, the best allowed unit of the last ``outro_share`` is pinned first, so the close always has a beat.
@@ -410,8 +410,8 @@ def _why_none(units: list[Unit], c: dict) -> str:
 
 
 def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[int, int, str]] | None:
-    """The best plan whose face share lies in ``share +/- share_band`` (by objective, less ``PULL`` per second off
-    the target), else the plan whose share is nearest the target: a dynamic programme over (unit boundary, face time
+    """The best plan whose face share lies in ``share +/- share_band`` (by cue score, then spacing less ``PULL`` per
+    second off the target), else the plan whose share is nearest the target: a dynamic programme over (unit boundary, face time
     so far), so no legal in-band plan is missed. Face time is counted in buckets of ``g`` frames: one frame (exact)
     when the video has at most ``BUCKETS`` frames; above that each beat rounds to its bucket, so the pick is checked on its exact frames
     (the next candidate when it falls out of the band) and then repaired a sentence or two at a time (``_repair``):
@@ -433,11 +433,15 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
     cap = int(round(over * fps))  # frames of screen allowed in one stretch
     start = np.full(K, NEG)
     start[0] = 0.0
+    estart = np.full(K, NEG, np.float32)
+    estart[0] = 0.0
     ostart = np.full(K, DEAD, np.int32)
     ostart[0] = 0
     idx = np.int16 if n < 2**15 else np.int32
-    F = np.full((n + 1, K), NEG)  # best ending at boundary j with a face segment, by face buckets so far
+    F = np.full((n + 1, K), NEG)  # best cue score ending at boundary j with a face segment, by face buckets so far
     S = np.full((n + 1, K), NEG)  # ... with a screen segment
+    EF = np.full((n + 1, K), NEG, np.float32)  # spacing/hold score for the cue winner
+    ES = np.full((n + 1, K), NEG, np.float32)
     OF = np.full((n + 1, K), DEAD, np.int32)  # frames of screen over max_screen_s on that path (ranked first)
     OS = np.full((n + 1, K), DEAD, np.int32)
     Fi = np.zeros((n + 1, K), idx)
@@ -456,24 +460,26 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
     liveF[0] = True
     for j in range(1, n + 1):
         # face [i, j): after a screen segment ending at i (or the start); its frames move the bucket on
-        best, arg, bo = np.full(K, NEG), np.zeros(K, idx), np.full(K, DEAD, np.int32)
+        best, even, arg, bo = np.full(K, NEG), np.full(K, NEG, np.float32), np.zeros(K, idx), np.full(K, DEAD, np.int32)
         for i in range(j - 1, -1, -1):
             dur = B[j] - B[i]
             if dur > mx + 1e-9:
                 break
             if dur < mn - 1e-9 or bad[j] - bad[i]:
                 continue
-            prev, po = (start, ostart) if i == 0 else (S[i], OS[i])
+            prev, pe, po = (start, estart, ostart) if i == 0 else (S[i], ES[i], OS[i])
             sh = int(round((fr[j] - fr[i]) / g))
             if sh >= K:
                 continue
-            cand = prev[: K - sh] + ((gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH)
+            cand = prev[: K - sh] + (gain[j] - gain[i])
+            ce = pe[: K - sh] - HOLD * (dur / mx) ** 2 - SWITCH
             co = po[: K - sh]
-            bs, ao, bt = best[sh:], bo[sh:], arg[sh:]  # views: updated in place
-            better = (co < ao) | ((co == ao) & (cand >= bs))  # ties: the earlier start (i runs backwards)
-            bs[better], ao[better], bt[better] = cand[better], co[better], i
+            bs, be, ao, bt = best[sh:], even[sh:], bo[sh:], arg[sh:]  # views: updated in place
+            better = (co < ao) | ((co == ao) & ((cand > bs) | ((cand == bs) & (ce >= be))))
+            bs[better], be[better], ao[better], bt[better] = cand[better], ce[better], co[better], i
         best[bo == DEAD] = NEG
-        F[j], Fi[j], OF[j] = best, arg, bo
+        even[bo == DEAD] = NEG
+        F[j], EF[j], Fi[j], OF[j] = best, even, arg, bo
         liveF[j] = bool((bo < DEAD).any())
         # screen [i, j): after a face segment ending at i (or the start); short only at either end
         lo = int(np.searchsorted(B, B[j] - over - 1e-9, side="left"))  # from here on: not over max_screen_s
@@ -492,32 +498,38 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
         scaled = dur / tgap
         cost = np.where(inner, c["spread"] * (scaled**2 + scaled**4 / 4), 0.0) + SWITCH
         if i[0]:  # what precedes a screen segment starting at i: a face segment ending there
-            prev, po = F[i], OF[i]
+            prev, pe, po = F[i], EF[i], OF[i]
         else:  # ... or the start of the video
-            prev, po = np.vstack([start[None, :], F[i[1:]]]), np.vstack([ostart[None, :], OF[i[1:]]])
+            prev = np.vstack([start[None, :], F[i[1:]]])
+            pe = np.vstack([estart[None, :], EF[i[1:]]])
+            po = np.vstack([ostart[None, :], OF[i[1:]]])
         oc = np.where(ok[:, None] & (po < DEAD), po + excess[:, None].astype(np.int32), DEAD)
         omin = oc.min(axis=0)
-        cand = np.where(oc == omin[None, :], prev - cost[:, None], NEG)
+        cues = np.where(oc == omin[None, :], prev, NEG)
+        best_cue = cues.max(axis=0)
+        cand = np.where((oc == omin[None, :]) & (cues == best_cue[None, :]), pe - cost[:, None], NEG)
         cand[:, omin >= DEAD] = NEG
-        r = np.argmax(cand, axis=0)  # the least over the limit, then the best value; ties: the earliest start
+        r = np.argmax(cand, axis=0)  # least overrun, most cue value, then evenness; ties: earliest start
         cols = np.arange(K)
-        S[j], Si[j], OS[j] = cand[r, cols], i[r], np.minimum(omin, DEAD)
+        S[j], ES[j], Si[j], OS[j] = cues[r, cols], cand[r, cols], i[r], np.minimum(omin, DEAD)
         S[j][OS[j] >= DEAD] = NEG
-    endF = (OF[n] < OS[n]) | ((OF[n] == OS[n]) & (F[n] > S[n]))
-    end = np.where(endF, F[n], S[n])
+        ES[j][OS[j] >= DEAD] = NEG
+    endF = (OF[n] < OS[n]) | ((OF[n] == OS[n]) & ((F[n] > S[n]) | ((F[n] == S[n]) & (EF[n] > ES[n]))))
+    cue = np.where(endF, F[n], S[n])
+    even = np.where(endF, EF[n], ES[n])
     o_end = np.where(endF, OF[n], OS[n])
     live = o_end < DEAD
     if not live.any():
         return None
     shares = np.arange(K) * g / total
     inband = np.abs(shares - c["share"]) <= c["share_band"] + 1e-9
-    score = end - PULL * np.abs(shares - c["share"]) * total / fps
+    score = even - PULL * np.abs(shares - c["share"]) * total / fps
     dist = (np.abs(shares - c["share"]) - c["share_band"]) * total / g  # buckets off the band
     off = np.where(inband, 0, 1 + np.floor(np.maximum(0.0, dist)))
     # lexicographic: the least screen over max_screen_s (in frames), then the nearest the band (inside it: 0), then
-    # the objective less the pull to the target, then the smaller face total
+    # the cue score, then the spacing objective less the pull to the target, then the smaller face total
     ks = np.flatnonzero(live)
-    order = ks[np.lexsort((ks, -score[ks], off[ks], o_end[ks]))]
+    order = ks[np.lexsort((ks, -score[ks], -cue[ks], off[ks], o_end[ks]))]
 
     def plan(kk: int) -> tuple[list[tuple[int, int, str]], int]:
         cur = "F" if endF[kk] else "S"
@@ -677,17 +689,24 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
     def bucket(face: int) -> int:
         return face if exact else (face - lo) // quantum
 
-    State = tuple[int, float, int, int, int]  # overrun, objective, previous boundary/face total, exact face frames
+    State = tuple[
+        int, float, float, int, int, int
+    ]  # overrun, cue/spacing scores, previous boundary/face total, exact face frames
     Store = dict[int, dict[int, State]]  # bucket -> exact face frames -> state
     F: list[Store] = [{} for _ in range(n + 1)]
     S: list[Store] = [{} for _ in range(n + 1)]
 
     def rank(item: tuple[int, State]) -> tuple:
         face, state = item
-        return state[0], -state[1], state[2], face
+        return state[0], -state[1], -state[2], state[3], face
+
+    def combined_rank(item: tuple[int, State]) -> tuple:
+        """The pre-lexicographic score lane also preserves exact totals through coarse buckets."""
+        face, state = item
+        return state[0], -(state[1] + state[2]), state[3], face
 
     def keep(states: Store, candidate: State) -> None:
-        face = candidate[4]
+        face = candidate[5]
         group = states.setdefault(bucket(face), {})
         old = group.get(face)
         if old is not None and rank((face, old)) <= rank((face, candidate)):
@@ -701,7 +720,7 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
             (item for item in group.items() if item[0] != near_lo),
             key=lambda item: (abs(item[0] - hi), rank(item)),
         )[0]
-        best = min(group.items(), key=rank)[0]
+        best = min(group.items(), key=combined_rank)[0]
         wanted = {near_lo, near_hi, best}
         states[bucket(face)] = {value: group[value] for value in wanted}
 
@@ -712,35 +731,50 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
         return states[bucket(face)][face]
 
     initial: Store = {}
-    keep(initial, (0, 0.0, 0, 0, 0))
+    keep(initial, (0, 0.0, 0.0, 0, 0, 0))
     # Advance the score representative through its own lane. Letting an edge representative replace it upstream can
     # improve one approximate bucket locally while losing the score path that reaches a later exact total.
-    best_initial = {bucket(0): (0, 0.0, 0, 0, 0)}
+    best_initial = {bucket(0): (0, 0.0, 0.0, 0, 0, 0)}
     best_F: list[dict[int, State]] = [{} for _ in range(n + 1)]
     best_S: list[dict[int, State]] = [{} for _ in range(n + 1)]
+    combined_F: list[dict[int, State]] = [{} for _ in range(n + 1)]
+    combined_S: list[dict[int, State]] = [{} for _ in range(n + 1)]
 
     def keep_best(states: dict[int, State], candidate: State) -> None:
-        key = bucket(candidate[4])
+        key = bucket(candidate[5])
         old = states.get(key)
-        if old is None or rank((candidate[4], candidate)) < rank((old[4], old)):
+        if old is None or rank((candidate[5], candidate)) < rank((old[5], old)):
             states[key] = candidate
 
-    def protect_best(states: Store, best_states: dict[int, State]) -> None:
+    def keep_combined(states: dict[int, State], candidate: State) -> None:
+        key = bucket(candidate[5])
+        old = states.get(key)
+        if old is None or combined_rank((candidate[5], candidate)) < combined_rank((old[5], old)):
+            states[key] = candidate
+
+    def protect_best(states: Store, best_states: dict[int, State], combined_states: dict[int, State]) -> None:
         if exact:
             return
-        for key, candidate in best_states.items():
-            face = candidate[4]
+        for key in best_states.keys() | combined_states.keys():
+            candidate = best_states.get(key)
+            combined_candidate = combined_states.get(key)
+            face = candidate[5] if candidate is not None else combined_candidate[5]
             group = states.setdefault(key, {})
-            old = group.get(face)
-            if old is None or rank((face, candidate)) < rank((face, old)):
-                group[face] = candidate
+            for lane, lane_rank in ((candidate, rank), (combined_candidate, combined_rank)):
+                if lane is None:
+                    continue
+                lane_face = lane[5]
+                old = group.get(lane_face)
+                if old is None or lane_rank((lane_face, lane)) < lane_rank((lane_face, old)):
+                    group[lane_face] = lane
             near_lo = min(group.items(), key=lambda item: (abs(item[0] - lo), rank(item)))[0]
             near_hi = min(
                 (item for item in group.items() if item[0] != near_lo),
                 key=lambda item: (abs(item[0] - hi), rank(item)),
                 default=(near_lo, group[near_lo]),
             )[0]
-            wanted = {near_lo, near_hi, face}
+            combined_face = combined_candidate[5] if combined_candidate is not None else face
+            wanted = {near_lo, near_hi, face, combined_face}
             states[key] = {value: group[value] for value in wanted}
 
     live_face = np.zeros(n + 1, bool)
@@ -750,19 +784,25 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
         for i in face_starts[j]:
             dur = B[j] - B[i]
             frames = int(fr[j] - fr[i])
-            bonus = (gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH
+            cue_bonus = gain[j] - gain[i]
+            even_bonus = -HOLD * (dur / mx) ** 2 - SWITCH
             prev = initial if i == 0 else S[i]
-            for previous_face, (over, score, _, _, previous_exact) in entries(prev):
+            for previous_face, (over, cue, even, _, _, previous_exact) in entries(prev):
                 face = previous_exact + frames
                 if face <= hi:
-                    keep(F[j], (over, score + bonus, i, previous_face, face))
+                    keep(F[j], (over, cue + cue_bonus, even + even_bonus, i, previous_face, face))
             if not exact:
                 best_prev = best_initial if i == 0 else best_S[i]
-                for over, score, _, _, previous_face in best_prev.values():
+                for over, cue, even, _, _, previous_face in best_prev.values():
                     face = previous_face + frames
                     if face <= hi:
-                        keep_best(best_F[j], (over, score + bonus, i, previous_face, face))
-        protect_best(F[j], best_F[j])
+                        keep_best(best_F[j], (over, cue + cue_bonus, even + even_bonus, i, previous_face, face))
+                combined_prev = best_initial if i == 0 else combined_S[i]
+                for over, cue, even, _, _, previous_face in combined_prev.values():
+                    face = previous_face + frames
+                    if face <= hi:
+                        keep_combined(combined_F[j], (over, cue + cue_bonus, even + even_bonus, i, previous_face, face))
+        protect_best(F[j], best_F[j], combined_F[j])
         live_face[j] = bool(F[j])
 
         for i in screen_starts[j]:
@@ -773,23 +813,27 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
             scaled = dur / tgap
             cost = (c["spread"] * (scaled**2 + scaled**4 / 4) if i > 0 and j < n else 0.0) + SWITCH
             prev = initial if i == 0 else F[i]
-            for face, (over, score, _, _, _) in entries(prev):
+            for face, (over, cue, even, _, _, _) in entries(prev):
                 if over + excess <= max_over:
-                    keep(S[j], (over + excess, score - cost, i, face, face))
+                    keep(S[j], (over + excess, cue, even - cost, i, face, face))
             if not exact:
                 best_prev = best_initial if i == 0 else best_F[i]
-                for over, score, _, _, face in best_prev.values():
+                for over, cue, even, _, _, face in best_prev.values():
                     if over + excess <= max_over:
-                        keep_best(best_S[j], (over + excess, score - cost, i, face, face))
-        protect_best(S[j], best_S[j])
+                        keep_best(best_S[j], (over + excess, cue, even - cost, i, face, face))
+                combined_prev = best_initial if i == 0 else combined_F[i]
+                for over, cue, even, _, _, face in combined_prev.values():
+                    if over + excess <= max_over:
+                        keep_combined(combined_S[j], (over + excess, cue, even - cost, i, face, face))
+        protect_best(S[j], best_S[j], combined_S[j])
 
     choices = []
     target = c["share"] * total
     for lay, states in (("screen", S[n]), ("face", F[n])):
-        for face, (over, score, _, _, _) in entries(states):
+        for face, (over, cue, even, _, _, _) in entries(states):
             if lo <= face <= hi:
-                adjusted = score - PULL * abs(face - target) / fps
-                choices.append(((over, -adjusted, face, lay == "face"), face, lay))
+                adjusted = even - PULL * abs(face - target) / fps
+                choices.append(((over, -cue, -adjusted, face, lay == "face"), face, lay))
     if not choices:
         return None
     _, face, lay = min(choices)
@@ -799,7 +843,7 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
     while j:
         states = F if lay == "face" else S
         state = state_at(states[j], face)
-        i, previous_face = state[2], state[3]
+        i, previous_face = state[3], state[4]
         out.append((i, j, lay))
         j, face, lay = i, previous_face, ("screen" if lay == "face" else "face")
     out.reverse()
