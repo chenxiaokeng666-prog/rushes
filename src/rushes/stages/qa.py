@@ -457,12 +457,26 @@ def notice_family(r: QARun) -> None:
         log(f"qa: notice: {n}")
 
 
+def master_records(ctx: Ctx, state: dict) -> dict:
+    """The stage records qa reports on: qa's own and those of the stages it depends on (ADR 0020), in stage order.
+    In a DAG run a derivative (thumbnails, package) may finish before qa; it never enters out/qa.json, so the file is
+    the same whichever stages happened to finish first, and the same as in a serial run."""
+    from ..pipeline import stage_graph  # noqa: PLC0415
+    from ..sched import ancestors  # noqa: PLC0415
+
+    g = stage_graph(ctx.profile, load_stages())
+    drop = set(g) - ancestors(g, "qa") - {"qa"}  # a record of a stage outside the graph (a plugin's) stays
+    recs = state.get("stages") or {}
+    order = [*STAGE_NAMES, *(n for n in recs if n not in STAGE_NAMES)]
+    return {n: recs[n] for n in order if n in recs and n not in drop}
+
+
 def engine_notice_family(r: QARun) -> None:
     """Notices engines recorded in the stage records (``state.json`` ``stages.<name>.notices``, e.g. ``remote_busy``:
     a busy remote worker made a stage run on this machine): each message under ``notices`` (``<stage>: ...``) and the
     full records under ``info.engine_notices``. Never a failure."""
     found = []
-    for name, rec in (load_state(r.ctx).get("stages") or {}).items():
+    for name, rec in master_records(r.ctx, load_state(r.ctx)).items():
         for n in rec.get("notices") or []:
             if isinstance(n, dict) and n.get("message"):
                 found.append({"stage": name, **n})
@@ -842,6 +856,7 @@ def _idle_stages(r: QARun) -> set[str]:
 def _engines(r: QARun) -> dict:
     state = load_state(r.ctx)
     state.setdefault("stages", {})["qa"] = {"status": "done", **(r.ctx.state.get("stages", {}).get("qa") or {})}
+    state["stages"] = master_records(r.ctx, state)
     tools = {n: s.tool for n, s in load_stages().items()}
     extras = _stage_extras(r)
     # render's encoder row replaces its plain ffmpeg row

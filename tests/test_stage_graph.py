@@ -118,3 +118,25 @@ def test_recorded_access_matches_declarations(sample_run, stages):
         problems += [f"{name} read {r}" for r in acc["read"] if not any(matches(d, r) for d in allowed_read)]
         problems += [f"{name} wrote {w}" for w in acc["write"] if not any(matches(d, w) for d in allowed_write)]
     assert not problems, "\n".join(problems)
+
+
+@pytest.mark.e2e
+def test_qa_provenance_lists_only_what_the_master_came_from(sample_run):
+    """Review: out/qa.json is the same in a serial and a DAG run, whichever stages happened to finish before qa: its
+    engines, programs and notices cover qa and the stages qa depends on, never a derivative that ran beside it."""
+    qa = json.loads((sample_run.out / "out" / "qa.json").read_text())
+    stages = load_stages()
+    prof = load("talking-head", hardware="cpu", overrides=["render.width=640", "render.height=360"])
+    allowed = ancestors(stage_graph(prof, stages), "qa") | {"qa"}
+    listed = {row["stage"] for row in qa["engines"]} | {row.get("stage") for row in qa.get("plugins") or []} - {None}
+    assert listed and listed <= allowed, sorted(listed - allowed)
+
+
+def test_qa_reads_only_the_records_of_the_stages_it_depends_on(ctx_factory):
+    """Review: a derivative that finished before qa in a DAG run (thumbnails, package) never enters qa's provenance."""
+    from rushes.stages.qa import master_records
+
+    ctx = ctx_factory()
+    done = {"status": "done", "engines": [{"engine": "x/y", "backend": "cpu"}], "notices": [{"message": "m"}]}
+    state = {"stages": {n: dict(done) for n in ("thumbnails", "render", "package", "ingest", "shorts", "qa")}}
+    assert list(master_records(ctx, state)) == ["ingest", "render", "qa"]
