@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from ..artifacts import artifact_names, read_artifact, write_artifact
-from ..audiolab import dynamics_gates, lag_samples, measure
+from ..audiolab import dynamics_gates, lag_samples, measure, speech_hf_ratio
 from ..lint import lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
@@ -169,6 +169,30 @@ def audio_offset_check(r: QARun, wav: Path) -> None:
         r.gates["audio_offset"] = off is not None and abs(off) <= tol
 
 
+def harshness_check(r: QARun, wav: Path) -> None:
+    """The ``harshness`` gate: the delivered voice may be at most ``qa.max_harshness`` dB brighter than its source.
+
+    Brightness = speech-frame energy above 5 kHz relative to the whole band (``audiolab.hf_ratio``), on the delivered
+    audio (after any intro) and on the spliced source voice (work/voice_edit.wav). Both numbers and the delta go to
+    ``info.harshness``; with no spliced voice or too little speech it is recorded as not checked."""
+    import soundfile as sf  # noqa: PLC0415
+
+    voice = r.ctx.w("voice_edit.wav")
+    skip = audio_offset_skip(r.master_json, r.fps) if r.ctx.w("edl.json").exists() else 0.0
+    if not voice.exists() or isinstance(skip, str):
+        r.info["harshness"] = "not checked (no spliced voice)" if not voice.exists() else skip
+        return
+    x, sr = sf.read(str(voice), dtype="float32", always_2d=True)
+    y, sr2 = sf.read(str(wav), dtype="float32", always_2d=True)
+    src, out = speech_hf_ratio(x, sr), speech_hf_ratio(y[int(round(skip * sr2)) :], sr2)
+    if src is None or out is None:
+        r.info["harshness"] = "not checked (too little speech)"
+        return
+    lim = float(r.Q.get("max_harshness", 1.0))
+    r.info["harshness"] = {"source_hf_ratio": src, "master_hf_ratio": out, "delta_db": round(out - src, 2), "max_db": lim}
+    r.gates["harshness"] = out - src <= lim
+
+
 def sound_gates(r: QARun) -> None:
     ctx, Q = r.ctx, r.Q
     wav = ctx.w("qa_audio.wav")
@@ -176,6 +200,7 @@ def sound_gates(r: QARun) -> None:
     ow = r.words_out
     m = measure(wav, [(w[0], w[1]) for w in ow] or None)
     audio_offset_check(r, wav)
+    harshness_check(r, wav)
     wav.unlink()
     target = float(ctx.p("audio.target_lufs"))
     r.info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {

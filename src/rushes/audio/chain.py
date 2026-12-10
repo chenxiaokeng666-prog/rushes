@@ -6,8 +6,9 @@ Voice bus   pre-gain to a -23 LUFS working level (so every threshold below means
             level is above -62 dBFS (DeepFilterNet when installed, else ffmpeg afftdn; reduction capped 4-12 dB, scaled
             to the excess) -> downward expander (2:1, at most -8 dB, threshold 12 dB over the measured room tone) ->
             static EQ (``audio.eq`` bells, flat by default) -> de-esser (band found from the take's own sibilants,
-            acting 6 dB under loud speech, 3:1, at most -8 dB) -> leveler (RMS 2:1 at the working level, 20/300 ms)
-            -> peak catcher (look-ahead limiter 14 dB over the levelled loudness) -> linear gain to the target.
+            acting 6 dB under loud speech or where the band dominates the voice, 3:1, at most -8 dB) -> leveler (RMS 2:1 at the working level, 20/300 ms)
+            -> tone match (a high shelf only when the voice came out brighter than its source)
+            -> peak catcher (look-ahead limiter 16 dB over the levelled loudness, or less when the true peak needs it) -> linear gain to the target.
 Music bed   (``audio.music``) set ``music_duck_db - duck_db`` under the voice and ducked ``duck_db`` while the voice speaks
             (speech activity from the words, else from the voice level; pauses under ``duck_hold`` s held ducked),
             ``duck_attack`` / ``duck_release`` ballistics. Stereo: the bed keeps its image.
@@ -28,13 +29,14 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
-from ..audiolab import frames, lag_samples, limiter_share, measure, pause_mask
+from ..audiolab import HF_CUT, frames, lag_samples, limiter_share, measure, pause_mask, speech_hf_ratio
 from ..util import log, which
 from .dsp import (
     STEP_S,
     ballistics,
     band,
     ctrl,
+    highshelf_sos,
     integrated_loudness,
     limit,
     momentary,
@@ -48,7 +50,7 @@ from .dsp import (
 
 WORK_LUFS = -23.0  # internal working level of the voice bus
 DENOISE_ABOVE = -62.0  # denoise only when the pause floor at the working level is above this (dBFS)
-PEAK_OVER = 14.0  # peak catcher ceiling over the levelled loudness (dB): consonant transients only
+PEAK_OVER = 16.0  # peak catcher ceiling over the levelled loudness (dB), capped by the true-peak room: transients only
 SFX_UNDER = 14.0  # default SFX placement under the voice's 95th-percentile momentary loudness (dB)
 SOLVE_TOL = 0.05  # LU
 _MAX_LAG = 8192  # samples: the most latency an external denoiser may add
@@ -59,6 +61,9 @@ FLOOR_MARGIN = 1.0  # dB: aim this far under the pause-floor gate
 CENTRE = float(np.sqrt(0.5))  # the mono voice centred in the stereo master: -3 dB per channel, loudness unchanged
 SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
 CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
+DEESS_REL = -4.5  # dB: the de-esser also acts where its band comes within this of the broadband level (an "s")
+TONE_TOL = 0.5  # dB: tone match leaves the voice alone while it is at most this much brighter than the source
+TONE_MAX = 4.0  # dB: the most the tone-match shelf may take
 
 DEFAULTS: dict = {
     "target_lufs": -16.0,
@@ -69,6 +74,7 @@ DEFAULTS: dict = {
     "expander": True,
     "eq": [],
     "deesser": True,
+    "tone_match": True,
     "compress": True,
     "music": "",
     "music_duck_db": 18.0,
@@ -286,14 +292,21 @@ def deesser(
     over: float = 6.0,
     ratio: float = 3.0,
     max_db: float = 8.0,
+    rel: float = DEESS_REL,
 ) -> tuple[np.ndarray, dict]:
-    """Split-band de-esser: the sibilance band only, when it exceeds loud speech (90th percentile RMS) - ``over`` dB."""
+    """Split-band de-esser: only the sibilance band is turned down, the rest passes untouched (``x - (1 - g) * band``).
+
+    It acts where the band exceeds loud speech (90th percentile RMS) - ``over`` dB, or comes within ``rel`` dB of the
+    broadband level at that moment (the band dominating the voice: an "s", however quiet the take), ``ratio``:1 on the
+    excess, at most ``max_db``; never on the band's own noise (40 dB under loud speech)."""
     step = step_of(sr)
     lo, hi = band_hz or sibilance_band(x, sr)
     hf = band(x, sr, lo, hi)
     w = round(0.01 * sr)
     ref = np.percentile(rms_env_db(x, w)[::w], 90)
-    o = ctrl(rms_env_db(hf, round(0.005 * sr)) - (ref - over), step)
+    hb = rms_env_db(hf, round(0.005 * sr))
+    o = np.maximum(hb - (ref - over), hb - (rms_env_db(x, round(0.005 * sr)) + rel))
+    o = ctrl(np.where(hb > ref - 40, o, 0.0), step)
     g = ballistics(-np.clip(o * (1 - 1 / ratio), 0, max_db), STEP_S, 0.001, 0.06)
     y = (x - (1 - undb(to_samples(g, len(x), step))) * hf).astype(np.float32)
     return y, {
@@ -301,6 +314,28 @@ def deesser(
         "ms_active": int((g < -1).sum() * STEP_S * 1000),
         "max_db": round(float(-g.min()), 1),
     }
+
+
+def tone_match(
+    x: np.ndarray, sr: int, ref: float | None, tol: float = TONE_TOL, cap: float = TONE_MAX
+) -> tuple[np.ndarray, dict]:
+    """Put the voice's brightness back to its source's: when the speech's energy above 5 kHz relative to the whole band
+    (``audiolab.hf_ratio``) is more than ``tol`` dB over the source's ``ref``, a high shelf at 5 kHz takes the excess
+    (re-measured, at most ``cap`` dB). Leveling and peak catching lift consonants against vowels; this never boosts."""
+    now = speech_hf_ratio(x, sr)
+    info: dict = {"source_hf_ratio": ref, "before_hf_ratio": now, "shelf_db": 0.0}
+    if ref is None or now is None or now - ref <= tol:
+        info["after_hf_ratio"] = now
+        return x, info
+    y, cut = x, 0.0
+    for _ in range(4):
+        cut = float(np.clip(cut + (now - ref) * 1.3, 0.0, cap))  # the shelf reaches a little under 5 kHz: undershoots
+        y = signal.sosfilt(highshelf_sos(HF_CUT * 0.8, -cut, sr), x).astype(np.float32)
+        now = speech_hf_ratio(y, sr)
+        if now is None or now - ref <= tol / 2 or cut >= cap:
+            break
+    info |= {"shelf_db": round(-cut, 2), "after_hf_ratio": now}
+    return y, info
 
 
 def leveler(
@@ -344,7 +379,14 @@ def peak_catcher(x: np.ndarray, sr: int, over: float = PEAK_OVER) -> tuple[np.nd
         y, gr = y1, gr1
         slope = float(np.clip((p1 - p0) / (c1 - c0), 0.1, 1.0)) if c1 != c0 else 1.0
         c0, p0, c1 = c1, p1, c1 + (over - p1) / slope
-    return y, {"ceiling_dbfs": round(c0, 1), "over_db": round(p0, 2), "pct_active": round(float((gr > 0.5).mean() * 100), 2)}
+    act = gr[gr > 0.05]
+    return y, {
+        "ceiling_dbfs": round(c0, 1),
+        "over_db": round(p0, 2),
+        "pct_active": round(float((gr > 0.5).mean() * 100), 2),
+        "gr_max_db": round(float(gr.max()) if gr.size else 0.0, 2),
+        "gr_p99_db": round(float(np.percentile(act, 99)) if act.size else 0.0, 2),
+    }
 
 
 # ---- master -----------------------------------------------------------------------------------------------------------
@@ -509,6 +551,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     steps: list[str] = []
     warn: list[str] = []
     x = _finite(x, "input", S)
+    src_hf = speech_hf_ratio(x, sr)
     rep: dict = {"chain": "voice", "in": measure(voice, words or None), "stages": S, "steps": steps, "warnings": warn}
     target, tp = float(C["target_lufs"]), float(C["true_peak"])
 
@@ -578,6 +621,11 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
         x, S["leveler"] = leveler(x, sr, WORK_LUFS)
         x = _finite(x, "leveler", S)
         steps.append(f"leveler RMS 2:1 at {WORK_LUFS:.0f} dBFS")
+    if C.get("tone_match", True):
+        x, S["tone_match"] = tone_match(x, sr, src_hf)
+        x = _finite(x, "tone match", S)
+        if S["tone_match"]["shelf_db"]:
+            steps.append(f"tone match: high shelf {S['tone_match']['shelf_db']:+.1f} dB at {HF_CUT * 0.8 / 1000:g} kHz")
     x, S["peak_catcher"] = peak_catcher(x, sr, min(PEAK_OVER, tp - 0.6 - target + CENTRE_DB))  # centred: under the ceiling
     x = _finite(x, "peak catcher", S)
     steps.append(f"peak catcher at {S['peak_catcher']['ceiling_dbfs']} dBFS")

@@ -172,6 +172,17 @@ def peaking_sos(f: float, q: float, gain_db: float, sr: int) -> np.ndarray:
     return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]])
 
 
+def highshelf_sos(f: float, gain_db: float, sr: int, s: float = 1.0) -> np.ndarray:
+    """RBJ high shelf (slope ``s`` = 1: the steepest without overshoot), ``gain_db`` above ``f``."""
+    a = 10 ** (gain_db / 40)
+    w = 2 * np.pi * f / sr
+    al = np.sin(w) / 2 * np.sqrt((a + 1 / a) * (1 / s - 1) + 2)
+    c, r = np.cos(w), 2 * np.sqrt(a) * al
+    b0, b1, b2 = a * ((a + 1) + (a - 1) * c + r), -2 * a * ((a - 1) + (a + 1) * c), a * ((a + 1) + (a - 1) * c - r)
+    a0, a1, a2 = (a + 1) - (a - 1) * c + r, 2 * ((a - 1) - (a + 1) * c), (a + 1) - (a - 1) * c - r
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]])
+
+
 # ---- limiter ----------------------------------------------------------------------------------------------------------
 
 

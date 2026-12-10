@@ -650,7 +650,11 @@
     },
     "deesser": {
      "type": "boolean",
-     "description": "voice chain: split-band de-esser on the take's own sibilance band (found from its most sibilant frames), acting 6 dB under loud speech, 3:1, at most -8 dB. (audio.deess is the simple chain's.)"
+     "description": "voice chain: split-band de-esser on the take's own sibilance band (found from its most sibilant frames), acting 6 dB under loud speech or where the band dominates the voice (an s), 3:1, at most -8 dB; the rest of the spectrum passes untouched. (audio.deess is the simple chain's.)"
+    },
+    "tone_match": {
+     "type": "boolean",
+     "description": "voice chain: when the processed voice comes out brighter than its source (energy above 5 kHz, more than 0.5 dB over), a high shelf takes the excess back (at most 4 dB). Never boosts; the chain has no presence or treble boost unless audio.eq adds one."
     },
     "duck_db": {
      "type": "number",
@@ -1151,6 +1155,11 @@
      "description": "Voice chain limiter gate: the master limiter may be in gain reduction (> 0.5 dB) at most this share of the time (0.05 = 5 %).",
      "minimum": 0,
      "maximum": 1
+    },
+    "max_harshness": {
+     "type": "number",
+     "description": "Harshness gate: the delivered voice may be at most this many dB brighter than its source voice (speech energy above 5 kHz relative to the whole band).",
+     "minimum": 0
     },
     "max_pause_floor": {
      "type": "number",

@@ -4,6 +4,8 @@ I / LRA / TP / M_max   EBU R128 integrated loudness, loudness range, true peak, 
 crest, crest_med       transient peak vs speech RMS; crest_med = median over 400 ms speech windows. Natural close-mic
                        speech: 14-20 dB raw, 10-14 dB well processed, < 8 dB sounds squashed
 crest999               like crest, with the 99.9th percentile of |x| in speech frames as the peak (robust to one stray peak)
+hf_ratio               speech-frame energy above 5 kHz relative to the whole band (dB): brightness / harshness; the qa
+                       ``harshness`` gate compares the master's with the source voice's
 bands                  speech-frame energy per band relative to the 400-1k band (dB): boom < 120 Hz ... air 9-16 kHz
 floor, floor_pause     noise floor (quietest 10 % of 50 ms frames); floor_pause = room tone away from any word
 clipped                samples at full scale
@@ -78,6 +80,33 @@ def band_balance(sp: np.ndarray, sr: int) -> dict[str, float]:
     e = {k: float(p[(f >= a) & (f < b)].sum()) for k, a, b in BANDS if b <= sr / 2}
     body = e.get("body", 0.0) + 1e-30
     return {k: round(float(10 * np.log10(v / body + 1e-20)), 1) for k, v in e.items()}
+
+
+HF_CUT = 5000.0  # Hz: the high band of ``hf_ratio`` (sibilance and air)
+
+
+def hf_ratio(sp: np.ndarray, sr: int, cut: float = HF_CUT) -> float | None:
+    """Energy above ``cut`` Hz relative to the whole band (dB) of ``sp`` (speech frames, joined); None when too short or
+    silent. A voice made brighter by processing reads higher than its source."""
+    from scipy import signal  # noqa: PLC0415
+
+    if sp.size < 4096:
+        return None
+    f, p = signal.welch(sp.astype(np.float64), sr, nperseg=4096)
+    tot = float(p.sum())
+    if not np.isfinite(tot) or tot <= 0:
+        return None
+    return round(float(10 * np.log10(float(p[f >= cut].sum()) / tot + 1e-20)), 2)
+
+
+def speech_hf_ratio(x: np.ndarray, sr: int) -> float | None:
+    """``hf_ratio`` of the speech frames of ``x`` (mono or ``(n, channels)``), picked as ``measure`` picks them."""
+    x = x.mean(1) if x.ndim > 1 else x
+    fr, _n = frames(np.asarray(x, np.float32), sr)
+    if len(fr) == 0:
+        return None
+    fdb = 20 * np.log10(np.sqrt((fr.astype(np.float64) ** 2).mean(1)) + 1e-12)
+    return hf_ratio(fr[fdb > np.percentile(fdb, 95) - 30].ravel(), sr)
 
 
 def momentary_series(path: str | Path) -> list[float]:
@@ -172,6 +201,7 @@ def measure(path: str | Path, words: list[tuple[float, float]] | None = None) ->
     if cm is not None:
         res["crest_med"] = cm
     res["bands"] = band_balance(sp, sr)
+    res["hf_ratio"] = hf_ratio(sp, sr)
     if words:
         pm = pause_mask(len(frms), n, sr, words) & (frms > 1e-5)
         res["floor_pause"] = round(float(np.percentile(fdb[pm], 10)), 1) if pm.sum() >= 4 else None

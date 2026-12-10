@@ -51,6 +51,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "audio.deplosive",
         "audio.expander",
         "audio.deesser",
+        "audio.tone_match",
         "audio.duck_db",
         "audio.duck_attack",
         "audio.duck_release",
