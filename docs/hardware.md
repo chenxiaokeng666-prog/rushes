@@ -5,7 +5,7 @@ default) picks, per stage, the fastest backend that is installed **and passes a 
 automatically if a GPU path fails at run time. `rushes doctor` shows what was detected and what each stage will use.
 
 ```bash
-rushes doctor                 # GPUs, ffmpeg hwaccels, encoders that actually work, Python extras, the per-stage plan
+rushes doctor                 # GPUs, ffmpeg hwaccels, encoders that work, missing core models, memory budget, the per-stage plan
 rushes doctor --accel cuda    # what a forced backend would give you
 rushes run ./take --hardware nvidia      # overlay a hardware preset
 rushes run ./take --set hardware.accel=\"cpu\"
@@ -33,8 +33,13 @@ Hardware presets (`src/rushes/data/profiles/hardware/*.toml`): `cpu`, `nvidia`, 
 | picture plugins (roadmap) | PyTorch device | CUDA, ROCm (HIP), MPS, CPU |
 | audio | ffmpeg filters, DeepFilterNet | CPU (real-time on one core) |
 
-Encoders are probed with a 0.2 s test encode and the result is cached per ffmpeg build
-(`~/.cache/rushes/encoder_probe.json`): an encoder that ffmpeg lists but the driver cannot open is never chosen.
+Encoders are probed with a 0.2 s test encode and the result is cached (`~/.cache/rushes/encoder_probe.json`): an
+encoder that ffmpeg lists but the driver cannot open is never chosen. The cache is keyed on the ffmpeg build, which GPU
+device nodes (`/dev/dri/renderD*`, `/dev/nvidia*`) your user can read and write, and your group ids, and it expires
+after 7 days. So after `sudo usermod -aG render $USER` and a new login, the next run probes again and picks up VAAPI.
+When a device node exists but your user cannot open it, `rushes doctor` says so and names the node's group, for
+example `VAAPI / QSV unavailable: /dev/dri/renderD128 is not accessible (not in group render): sudo usermod -aG render
+$USER, then log out and back in`.
 
 ## By vendor
 
@@ -62,3 +67,7 @@ back to local backends. `hardware.remote = "off"` in a profile keeps that profil
 - HyperFrames motion graphics (roadmap) need Node 22.19 or newer; `rushes doctor` prints your Node version.
 - Heavy stages are memory-bounded by design (streamed ffmpeg filters, no per-pixel Python); a 4K master renders in a few
   GB of RAM.
+- The per-stage memory budget (`hardware.max_memory_gb`, 0 = auto) is 60 % of the RAM Rushes may use: physical RAM, or
+  the limit of its cgroup when that is lower (a container, a systemd slice). Rushes reads its cgroup v2 path from
+  `/proc/self/cgroup` and takes the lowest `memory.max` or `memory.high` at that path and every parent. `rushes doctor`
+  prints the budget and where it comes from (`host RAM` or the cgroup file).
