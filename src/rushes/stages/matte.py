@@ -297,6 +297,8 @@ def _refine_piece(
     tool="ffmpeg",
     engine="matte",
     key_values=_key_values,
+    needs=["work/ingest.json", "work/edl.json", "work/analysis.json"],
+    writes=["work/matte/**"],
 )
 def matte(ctx: Ctx) -> None:
     """Soft subject alpha per kept piece with a face (matte port), cached per source range."""

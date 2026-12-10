@@ -260,6 +260,13 @@ def in_source_order(pieces: list[dict]) -> bool:
     inputs=_inputs,
     outputs=["out/master.mp4"],
     tool="ffmpeg",
+    needs=[
+        *(f"work/{f}" for f in ("edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "redact.json")),
+        *("work/words_out.json", "work/mezz.json", "work/mezz/**", "work/overlays/*.json"),
+        *("work/camoverlay/**", "work/graphics/**"),  # the overlay clips the manifests name
+    ],
+    writes=["out/master.json", "out/qa.json", "work/render/**"],  # qa.json: removed (a new master is ungated) or failed
+    mem_gb=2.0,
 )
 def render(ctx: Ctx) -> None:
     """Render the master: kept pieces frame-exact, picture plan, overlays, captions last, one delivery encode."""

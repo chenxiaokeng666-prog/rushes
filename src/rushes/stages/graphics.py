@@ -359,6 +359,8 @@ def _record(ctx: Ctx, doc: dict) -> None:
     outputs=["work/graphics.json"],
     engine="graphics",
     tool="ffmpeg",
+    needs=[*(f"work/{n}.json" for n in ("edl", "words", "sentences", "analysis", "ingest", "plan")), "work/overlays/*.json"],
+    writes=["work/graphics/**", "work/overlays/graphics.json"],
 )
 def graphics(ctx: Ctx) -> None:
     """Designed cards (lower third, link, chapter, end) as alpha clips placed clear of the face and other overlays."""

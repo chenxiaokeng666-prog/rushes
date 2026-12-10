@@ -250,6 +250,9 @@ def _inputs(ctx: Ctx) -> list[Path]:
     inputs=_inputs,
     outputs=["work/words.json", "work/sentences.json"],
     tool="ffmpeg",
+    needs=["work/voice.wav"],
+    writes=["work/transcribe.json", "work/transcript.txt", "work/voice16.wav", "work/whisper*"],
+    share=True,
 )
 def transcribe(ctx: Ctx) -> None:
     """Word-timed transcript in master-audio time: whisper.cpp, faster-whisper, or a sidecar transcript from the take folder."""

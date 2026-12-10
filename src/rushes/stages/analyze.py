@@ -307,6 +307,9 @@ def analyze_rush(ctx: Ctx, rush: Path, role: str, offset: float, bound, reason: 
     outputs=["work/analysis.json"],
     tool="ffmpeg",
     engine="face",
+    needs=["work/ingest.json"],
+    writes=["work/analyze/**"],
+    share=True,
 )
 def analyze(ctx: Ctx) -> None:
     """Face track (face port) and screen activity per rush with picture, on a low-rate proxy."""

@@ -1,4 +1,5 @@
-"""qa: deterministic gates on the master. A failed gate stops the run: nothing is derived from a failing master.
+"""qa: deterministic gates on the master. A failed gate fails the run, and `rushes publish` refuses it (ADR 0007; the
+derivatives are prepared beside the master and released only by this gate, ADR 0017).
 
 The gates come in families, one function each, run in order from ``GATE_FAMILIES`` (a stage that adds gates adds a
 family function there, or, for a picture-layer stage with its own ``<stage>_gates(doc, ...)``, an entry to
@@ -708,6 +709,15 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     )
 
 
+def _needs(profile: object) -> list[str]:
+    """What qa reads in the run folder (ADR 0017): the master, the stage records its gates and notices read, the
+    mezzanine it compares against, the overlays."""
+    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json"]
+    fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
+    return [*fixed, "work/words_out.json", "work/voice_edit.wav", "work/overlays/*.json", "work/mezz/**"]
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
@@ -728,6 +738,9 @@ def _inputs(ctx: Ctx) -> list[Path]:
     inputs=_inputs,
     outputs=["out/qa.json"],
     tool="ffmpeg",
+    needs=_needs,
+    # on a pass it also removes work/mezz/ and work/render/: a removal, not a write (nothing after qa reads them)
+    writes=["out/contact.jpg", "work/qa_audio.wav"],
 )
 def qa(ctx: Ctx) -> None:
     """Deterministic gates on the master (picture, sound, sync, pauses, platform limits, scan, captions, lint, picture
@@ -756,7 +769,7 @@ def qa(ctx: Ctx) -> None:
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
         raise StageFailed(
-            f"QA gates failed: {failed} (details: out/qa.json). Nothing is derived from a failing master.",
+            f"QA gates failed: {failed} (details: out/qa.json). Nothing made from a failing master can be published.",
             kind="gate_failed",
             fix="read out/qa.json, adjust the profile keys of the failing gate, re-run",
         )

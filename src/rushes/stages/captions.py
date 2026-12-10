@@ -350,6 +350,9 @@ def _probe(ctx: Ctx, cues: list[dict], pieces: list):  # noqa: ANN202
     reads=["captions", "brand_values", "render.width", "render.height", "platforms"],
     inputs=_inputs,
     outputs=["work/words_out.json", "work/captions.ass"],
+    needs=["work/edl.json", "work/words.json", "work/ingest.json", "work/analysis.json", "work/overlays/*.json"],
+    writes=["work/captions.json", "work/edits_captions.json", "out/captions.srt", "out/captions.vtt"],
+    mem_gb=0.5,
 )
 def captions(ctx: Ctx) -> None:
     """Output-time words, readable chunks, styled ASS for burn-in (placed clear of faces and overlays), SRT/VTT tracks and a lint report."""

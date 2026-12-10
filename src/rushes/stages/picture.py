@@ -38,6 +38,7 @@ def fit_chain(fit: str, w: int, h: int) -> str:
     inputs=["work/ingest.json"],
     outputs=["work/picture.json"],
     tool="ffmpeg",
+    mem_gb=0.5,
 )
 def picture(ctx: Ctx) -> None:
     """Plan the look: layout, fit, denoise, LUT and grade, applied by render in a single ffmpeg pass."""

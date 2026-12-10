@@ -165,11 +165,32 @@ class Stage:
     # the profile values as they enter the key, given the ones the stage reads: "auto" values resolved, so two settings
     # that resolve alike share a key (None: the values as they are)
     key_values: Callable[["Ctx", dict], dict] | None = None
+    # ADR 0017: the run-folder artefacts the stage reads (globs allowed; a function of the profile for edges a setting
+    # creates). None: the run-folder entries of a list ``inputs``. The stage graph is derived from these.
+    needs: Callable[[Profile], list[str]] | list[str] | None = None
+    writes: list[str] = field(default_factory=list)  # files and folders it may write besides ``outputs`` (globs)
+    share: bool = False  # its result depends only on the take and its key: kept in the take-level store (ADR 0017)
+    mem_gb: float = 1.0  # peak memory on this machine when it runs here without an engine (the scheduler's estimate)
 
     def input_paths(self, ctx: "Ctx") -> list[Path]:
         if callable(self.inputs):
             return list(self.inputs(ctx))
         return [ctx.take / p.removeprefix("<take>/") if p.startswith("<take>/") else ctx.outdir / p for p in self.inputs]
+
+    def need_list(self, profile: Profile) -> list[str]:
+        """The declared needs for ``profile`` (run-folder relative globs)."""
+        if callable(self.needs):
+            return list(self.needs(profile))
+        if self.needs is not None:
+            return list(self.needs)
+        if callable(self.inputs):
+            return []
+        return [p for p in self.inputs if not p.startswith("<take>/")]
+
+    @property
+    def footprint(self) -> list[str]:
+        """Everything the stage may write: its outputs and its declared ``writes``."""
+        return [*self.outputs, *self.writes]
 
 
 REGISTRY: dict[str, Stage] = {}
@@ -184,6 +205,10 @@ def stage(
     tool: str | None = None,
     engine: str | None = None,
     key_values: Callable | None = None,
+    needs: Callable | list[str] | None = None,
+    writes: list[str] | None = None,
+    share: bool = False,
+    mem_gb: float = 1.0,
 ) -> Callable:
     def deco(fn: Callable) -> Callable:
         doc = (inspect.getdoc(fn) or "").splitlines()
@@ -200,6 +225,10 @@ def stage(
             tool,
             engine,
             key_values,
+            needs=needs,
+            writes=list(writes or []),
+            share=share,
+            mem_gb=mem_gb,
         )
         return fn
 
@@ -210,6 +239,15 @@ def load_stages() -> dict[str, Stage]:
     for m in MODULES.values():
         importlib.import_module(f"rushes.stages.{m}")
     return {n: REGISTRY[n] for n in STAGE_NAMES}
+
+
+def stage_graph(profile: Profile, stages: dict[str, Stage] | None = None) -> dict[str, set[str]]:
+    """``stage -> the stages it depends on``, derived from the declarations (ADR 0017): B depends on A when one of B's
+    needs matches a file in A's footprint."""
+    from .sched import derive_deps  # noqa: PLC0415
+
+    stages = stages or load_stages()
+    return derive_deps({n: st.need_list(profile) for n, st in stages.items()}, {n: st.footprint for n, st in stages.items()})
 
 
 @dataclass
