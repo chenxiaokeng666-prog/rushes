@@ -1,0 +1,380 @@
+// Folds the rushes.event/1 stream (docs/reference/events.md) into what the run view shows. Pure: no DOM, no I/O.
+import type { RushesEvent } from './types';
+
+export type StageStatus = 'waiting' | 'running' | 'done' | 'failed';
+
+export interface StageView {
+  name: string;
+  status: StageStatus;
+  layer: string;
+  index: number;
+  fraction: number | null;
+  piece: number | null;
+  pieces: number | null;
+  frames: number | null;
+  fps: number | null;
+  eta_s: number | null;
+  message: string | null;
+  secs: number | null;
+  cache: 'hit' | 'miss' | 'skip' | null;
+  backend: string | null;
+  engine: string | null;
+  started: number | null;
+  frame: { path: string; kind: string; t_out: number | null; seq: number } | null;
+  previews: { path: string; kind: string; seq: number }[];
+  error: { kind: string; message: string; fix: string } | null;
+  /** SCHED: the machine lane the stage runs on (`local-cpu`, `local-vaapi`, `worker-5080`), when the API says. */
+  lane: string | null;
+  /** SCHED: what the stage waits on before it can start (stage names or short reasons); empty when not waiting. */
+  waits_on: string[];
+}
+
+export interface Gate {
+  stage: string;
+  gate: string;
+  ok: boolean;
+  warn_only: boolean;
+}
+
+export interface RunView {
+  run: string | null;
+  take: string | null;
+  profile: string | null;
+  order: string[];
+  stages: Record<string, StageView>;
+  current: string | null;
+  doneCount: number;
+  gates: Gate[];
+  previews: { stage: string; path: string; kind: string; seq: number }[];
+  log: { t: number; stage: string | null; text: string }[];
+  started: number | null;
+  lastT: number | null;
+  ended: boolean;
+  ok: boolean | null;
+  failed: string | null;
+  secs: number | null;
+  endError: { kind: string; message: string; fix: string } | null;
+  /** Stages that went on degraded (notice events), newest last; one per stage and message. */
+  notices: { stage: string; kind: string; message: string; fix: string | null; t: number }[];
+}
+
+/** The default layer of each stage, used before its `start` event says so. */
+export const LAYERS: Record<string, string> = {
+  ingest: 'source', analyze: 'source', transcribe: 'words', retakes: 'words', plan: 'words', cut: 'words',
+  scan: 'safety', picture: 'picture', audio: 'picture', matte: 'picture', skin: 'picture', bokeh: 'picture',
+  camoverlay: 'picture', graphics: 'picture', captions: 'picture', render: 'picture', qa: 'gate', package: 'derived',
+  thumbnails: 'derived', shorts: 'derived',
+};
+
+/** The layer names the theme has colours for (--c-<layer>); anything else an event says is drawn as picture, so an
+ * event never picks an arbitrary CSS variable. */
+export const LAYER_NAMES = new Set(['source', 'words', 'safety', 'picture', 'gate', 'derived']);
+export const layerOf = (v: unknown): string => (typeof v === 'string' && LAYER_NAMES.has(v) ? v : 'picture');
+
+const LOG_MAX = 200;
+const STAGE_EVENTS = new Set(['start', 'progress', 'device', 'frame', 'preview', 'gate', 'done', 'error', 'notice']);
+
+export function emptyRun(): RunView {
+  return {
+    run: null, take: null, profile: null, order: [], stages: {}, current: null, doneCount: 0, gates: [], previews: [],
+    log: [], started: null, lastT: null, ended: false, ok: null, failed: null, secs: null, endError: null, notices: [],
+  };
+}
+
+function stage(name: string, index: number): StageView {
+  return {
+    name, status: 'waiting', layer: layerOf(LAYERS[name]), index, fraction: null, piece: null, pieces: null,
+    frames: null, fps: null, eta_s: null, message: null, secs: null, cache: null, backend: null, engine: null,
+    started: null, frame: null, previews: [], error: null, lane: null, waits_on: [],
+  };
+}
+
+function log(s: RunView, ev: RushesEvent, text: string): RunView['log'] {
+  const next = [{ t: ev.t, stage: ev.stage, text }, ...s.log];
+  return next.length > LOG_MAX ? next.slice(0, LOG_MAX) : next;
+}
+
+/** One event in, the next state out (a new object; unchanged parts are shared). */
+export function reduce(s: RunView, ev: RushesEvent): RunView {
+  if (ev.type === 'run_start') {
+    const fresh = emptyRun();
+    fresh.run = ev.run;
+    fresh.take = ev.take;
+    fresh.profile = ev.profile;
+    fresh.order = [...ev.stages];
+    fresh.started = ev.t;
+    fresh.lastT = ev.t;
+    ev.stages.forEach((n, i) => (fresh.stages[n] = stage(n, i)));
+    fresh.log = [{ t: ev.t, stage: null, text: `run started (${ev.stages.length} stages)` }];
+    return fresh;
+  }
+  if (s.run !== null && ev.run !== s.run) return s;
+  const next: RunView = { ...s, lastT: ev.t };
+  if (ev.type === 'run_end') {
+    next.ended = true;
+    next.ok = ev.ok;
+    next.failed = ev.failed;
+    next.secs = ev.secs ?? null;
+    next.current = null;
+    if (ev.kind) next.endError = { kind: ev.kind, message: ev.message ?? '', fix: ev.fix ?? '' };
+    next.log = log(s, ev, ev.ok ? `run finished in ${fmtSecs(ev.secs ?? 0)}` : `run stopped${ev.failed ? ` at ${ev.failed}` : ''}`);
+    return next;
+  }
+  const name = ev.stage;
+  if (name && (ev as { type: string }).type === 'considering' && s.stages[name] && hasSched(ev)) {
+    // A scheduling choice (SCHED): the agent event carries the lane and what the stage waits on.
+    next.stages = { ...s.stages, [name]: withSched({ ...s.stages[name] }, ev) };
+    return next;
+  }
+  if (!name || !STAGE_EVENTS.has(ev.type)) return next;
+  const prev = s.stages[name] ?? stage(name, s.order.length);
+  const st: StageView = { ...prev };
+  if (!s.stages[name]) next.order = [...s.order, name];
+  next.stages = { ...s.stages, [name]: st };
+  if (hasSched(ev)) withSched(st, ev);
+  switch (ev.type) {
+    case 'start':
+      st.status = 'running';
+      st.layer = layerOf(ev.layer);
+      st.index = ev.index;
+      st.started = ev.t;
+      st.fraction = 0;
+      next.current = name;
+      next.log = log(s, ev, `start (${ev.index + 1} of ${ev.of})`);
+      break;
+    case 'progress':
+      // In-piece progress (D2-progress) has piece/pieces/message null: keep the last piece count and message;
+      // a non-null piece means that piece just finished. Fraction and frames only grow within a stage.
+      if (ev.piece != null) st.piece = ev.piece;
+      if (ev.pieces != null) st.pieces = ev.pieces;
+      if (ev.fraction != null) st.fraction = Math.max(st.fraction ?? 0, ev.fraction);
+      else if (ev.piece != null && ev.pieces) st.fraction = Math.max(st.fraction ?? 0, (ev.piece + 1) / ev.pieces);
+      if (ev.frames != null) st.frames = Math.max(st.frames ?? 0, ev.frames);
+      if (ev.fps != null) st.fps = ev.fps;
+      if (ev.eta_s != null) st.eta_s = ev.eta_s;
+      if (ev.message != null) st.message = ev.message;
+      if (ev.piece != null && ev.pieces) next.log = log(s, ev, `piece ${ev.piece + 1}/${ev.pieces}`);
+      break;
+    case 'device':
+      st.backend = ev.backend;
+      if (ev.engine) st.engine = ev.engine;
+      next.log = log(s, ev, `on ${ev.backend}${ev.engine ? ` (${ev.engine})` : ''}`);
+      break;
+    case 'frame':
+      st.frame = { path: ev.path, kind: ev.kind, t_out: ev.t_out ?? null, seq: ev.seq };
+      break;
+    case 'preview': {
+      const p = { path: ev.path, kind: ev.kind, seq: ev.seq };
+      st.previews = [...st.previews, p];
+      next.previews = [...s.previews, { stage: name, ...p }];
+      next.log = log(s, ev, `preview ${ev.path}`);
+      break;
+    }
+    case 'gate':
+      next.gates = [...s.gates, { stage: name, gate: ev.gate, ok: ev.ok, warn_only: ev.warn_only }];
+      if (!ev.ok) next.log = log(s, ev, `gate ${ev.gate} ${ev.warn_only ? 'warns' : 'failed'}`);
+      break;
+    case 'done':
+      st.status = 'done';
+      st.secs = ev.secs;
+      st.cache = ev.cache;
+      st.fraction = 1;
+      st.eta_s = 0;
+      next.doneCount = s.doneCount + (prev.status === 'done' ? 0 : 1);
+      if (s.current === name) next.current = null;
+      next.log = log(s, ev, ev.cache === 'hit' ? 'cached' : ev.cache === 'skip' ? 'skipped' : `done in ${fmtSecs(ev.secs)}`);
+      break;
+    case 'notice': {
+      if (typeof ev.message !== 'string') break;
+      const kind = ev.kind === 'warning' ? 'warning' : 'notice';
+      const fix = typeof ev.fix === 'string' && ev.fix ? ev.fix : null;
+      const keep = s.notices.filter((n) => !(n.stage === name && n.message === ev.message));
+      next.notices = [...keep, { stage: name, kind, message: ev.message, fix, t: ev.t }].slice(-20);
+      next.log = log(s, ev, `${kind}: ${ev.message}`);
+      break;
+    }
+    case 'error':
+      st.status = 'failed';
+      st.error = { kind: ev.kind, message: ev.message, fix: ev.fix };
+      if (ev.secs !== undefined) st.secs = ev.secs;
+      if (s.current === name) next.current = null;
+      next.log = log(s, ev, `${ev.kind}: ${ev.message}`);
+      break;
+  }
+  return next;
+}
+
+export function reduceAll(events: RushesEvent[], s: RunView = emptyRun()): RunView {
+  return events.reduce(reduce, s);
+}
+
+/**
+ * Seconds left in the whole run: the current stage's ETA plus each remaining stage's last known duration
+ * (from `rushes status`). Null when any of them is unknown, so the UI says "estimating" instead of guessing.
+ */
+export function runEta(s: RunView, lastSecs: Record<string, number>): number | null {
+  if (!s.run || s.ended) return null;
+  let total = 0;
+  const cur = s.current ? s.stages[s.current] : null;
+  if (cur) {
+    if (cur.eta_s == null) return null;
+    total += cur.eta_s;
+  }
+  for (const n of s.order) {
+    const st = s.stages[n];
+    if (st.status !== 'waiting') continue;
+    const secs = lastSecs[n];
+    if (secs == null) return null;
+    total += secs;
+  }
+  return total;
+}
+
+const HEADLINES: Record<string, string> = {
+  ingest: 'Reading the footage', analyze: 'Looking at the picture', transcribe: 'Transcribing the words',
+  retakes: 'Finding retakes', plan: 'Planning the edit', cut: 'Cutting on the words', scan: 'Scanning the screen',
+  picture: 'Planning the picture', audio: 'Mixing the sound', matte: 'Matting the speaker', skin: 'Evening the skin',
+  bokeh: 'Softening the background', camoverlay: 'Placing the camera', graphics: 'Drawing the graphics',
+  captions: 'Placing the captions', render: 'Rendering the video', qa: 'Checking the result',
+  package: 'Writing title and description', thumbnails: 'Making thumbnails', shorts: 'Cutting the shorts',
+};
+
+export function headline(stage: string): string {
+  return HEADLINES[stage] ?? `Running ${stage}`;
+}
+
+export function deviceLabel(backend: string | null | undefined): { kind: 'cpu' | 'gpu' | 'remote'; name: string } {
+  if (!backend || backend === 'cpu') return { kind: 'cpu', name: 'CPU' };
+  const [kind, ...rest] = backend.split(':');
+  const name = rest.join(':') || kind;
+  if (kind === 'remote') return { kind: 'remote', name };
+  if (kind === 'gpu') return { kind: 'gpu', name };
+  return { kind: 'cpu', name: backend };
+}
+
+export function fmtSecs(s: number | null | undefined): string {
+  if (s == null || !isFinite(s)) return '';
+  if (s < 10) return `${s.toFixed(1)}s`;
+  if (s < 60) return `${Math.round(s)}s`;
+  const m = Math.floor(s / 60);
+  const r = Math.round(s % 60);
+  return m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m` : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+/** Media time as m:ss.cc */
+export function fmtTime(t: number, cs = false): string {
+  if (!isFinite(t) || t < 0) t = 0;
+  const m = Math.floor(t / 60);
+  const s = t - m * 60;
+  return cs ? `${m}:${s.toFixed(2).padStart(5, '0')}` : `${m}:${String(Math.floor(s)).padStart(2, '0')}`;
+}
+
+/**
+ * The whole pipeline for the stepper: the run's own stages, plus the stages a partial run (`--only`, a re-run)
+ * left out, taken from `rushes status` (done / failed from the last time they ran). The run's state wins.
+ */
+export function withStatus(r: RunView, stages: Record<string, { status: string; secs?: number }> | null | undefined): RunView {
+  const names = Object.keys(stages ?? {});
+  if (!names.length || names.every((n) => r.stages[n])) return r;
+  const order = [...new Set([...names, ...r.order])];
+  const out: Record<string, StageView> = {};
+  order.forEach((n, i) => {
+    const mine = r.stages[n];
+    if (mine) {
+      out[n] = { ...mine, index: i };
+      return;
+    }
+    const st = stages?.[n];
+    const s = stage(n, i);
+    if (st?.status === 'done' || st?.status === 'failed') s.status = st.status;
+    if (typeof st?.secs === 'number') s.secs = st.secs;
+    out[n] = s;
+  });
+  return { ...r, order, stages: out };
+}
+
+// ---- SCHED lanes (GUI2). `lane` / `waits_on` arrive on progress and considering events and in run state.
+
+function hasSched(ev: unknown): boolean {
+  const e = ev as Record<string, unknown>;
+  return 'lane' in e || 'waits_on' in e;
+}
+
+/** `waits_on` as a list: the API may send one string, a list, or null (nothing). */
+export function waitsList(v: unknown): string[] {
+  if (Array.isArray(v)) return v.filter((x): x is string => typeof x === 'string' && x.length > 0);
+  return typeof v === 'string' && v ? [v] : [];
+}
+
+function withSched(st: StageView, ev: unknown): StageView {
+  const e = ev as Record<string, unknown>;
+  if (typeof e.lane === 'string' && e.lane) st.lane = e.lane;
+  if ('waits_on' in e) st.waits_on = waitsList(e.waits_on);
+  return st;
+}
+
+/** Lane and waits from `rushes status` (run state) for stages the stream has not placed yet; the stream wins. */
+export function withSchedStatus(r: RunView, stages: Record<string, Record<string, unknown>> | null | undefined): RunView {
+  if (!stages) return r;
+  let out: Record<string, StageView> | null = null;
+  for (const [n, v] of Object.entries(stages)) {
+    const st = r.stages[n];
+    if (!st || !v || (!('lane' in v) && !('waits_on' in v))) continue;
+    const lane = st.lane ?? (typeof v.lane === 'string' && v.lane ? v.lane : null);
+    const waits = st.status === 'waiting' ? waitsList(v.waits_on) : st.waits_on;
+    if (lane === st.lane && waits.join('|') === st.waits_on.join('|')) continue;
+    out ??= { ...r.stages };
+    out[n] = { ...st, lane, waits_on: waits };
+  }
+  return out ? { ...r, stages: out } : r;
+}
+
+export interface LaneRow {
+  id: string;
+  label: string;
+  kind: 'cpu' | 'gpu' | 'remote';
+  running: StageView[];
+  queued: StageView[];
+  done: number;
+}
+
+const LANE_ORDER = ['cpu', 'vaapi', 'gpu', 'worker', '5080'];
+
+/** A lane id for people: `local-cpu` -> `local CPU`, `local-vaapi` -> `local VAAPI`, `worker-5080` -> `5080 worker`. */
+export function laneLabel(id: string): string {
+  const parts = id.split(/[-_ ]+/).filter(Boolean);
+  const up = (p: string) => (/^(cpu|gpu|vaapi|cuda|rocm|npu|qsv|nvenc)$/i.test(p) ? p.toUpperCase() : p);
+  if (parts[0]?.toLowerCase() === 'worker' && parts.length > 1) return `${parts.slice(1).map(up).join(' ')} worker`;
+  return parts.map(up).join(' ');
+}
+
+export function laneKind(id: string): LaneRow['kind'] {
+  const s = id.toLowerCase();
+  if (/worker|remote|5080|4090|cuda/.test(s)) return 'remote';
+  if (/vaapi|gpu|rocm|qsv|nvenc|npu/.test(s)) return 'gpu';
+  return 'cpu';
+}
+
+/** Lanes in a stable order (CPU, then the local GPU, then workers), each with its running and queued stages. */
+export function lanes(r: RunView): LaneRow[] {
+  const by = new Map<string, LaneRow>();
+  for (const n of r.order) {
+    const st = r.stages[n];
+    if (!st?.lane) continue;
+    let row = by.get(st.lane);
+    if (!row) by.set(st.lane, (row = { id: st.lane, label: laneLabel(st.lane), kind: laneKind(st.lane), running: [], queued: [], done: 0 }));
+    if (st.status === 'running') row.running.push(st);
+    else if (st.status === 'waiting') row.queued.push(st);
+    else if (st.status === 'done') row.done++;
+  }
+  const rank = (id: string) => {
+    const i = LANE_ORDER.findIndex((k) => id.toLowerCase().includes(k));
+    return i < 0 ? LANE_ORDER.length : i;
+  };
+  return [...by.values()].sort((a, b) => rank(a.id) - rank(b.id) || a.id.localeCompare(b.id));
+}
+
+/** One wait reason for people: a stage name reads "for <stage>", anything else is shown as sent. */
+export function waitText(w: string, r: RunView): string {
+  return r.stages[w] ? `for ${w}` : w;
+}

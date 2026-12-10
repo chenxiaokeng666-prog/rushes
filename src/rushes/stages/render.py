@@ -45,13 +45,29 @@ def load_overlays(ctx: Ctx) -> list[dict]:
     return overlays_mod.load(ctx)
 
 
+def master_audio(ctx: Ctx, strict: bool = True) -> Path:
+    """The audio the master carries: the sfx stage's ``work/mix_sfx.wav`` when its record names it (SFX placed), else
+    the audio stage's ``work/mix.wav`` (no SFX: exactly the audio a run without the sfx stage delivers). ``strict``:
+    a named file that is missing fails (the render); otherwise its path is returned (the cache key: a miss)."""
+    rec = ctx.w("sfx.json")
+    if rec.exists() and "sfx" not in (ctx.p("stages.skip") or []):
+        mix = str(read_artifact(rec, "sfx").get("mix") or "")
+        if mix.startswith("work/") and mix != "work/mix.wav":
+            if strict and not (ctx.outdir / mix).exists():  # never a silent fallback to the master without its SFX
+                raise StageFailed(f"{mix} is missing, but work/sfx.json says the master carries it", fix="rushes run --from sfx")
+            return ctx.outdir / mix
+    return ctx.w("mix.wav")
+
+
 def load_moves(ctx: Ctx) -> list[Seg]:
     """The camera moves of work/moves.json as renderer segments (``stages.moves.load_segments``)."""
     return load_segments(ctx)
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "redact.json"]
+    fixed = ["edl.json", "picture.json", "captions.ass", "ingest.json", "redact.json"]
+    master = master_audio(ctx, strict=False)  # sfx.json keys the render only when it carries SFX (mix_sfx.wav)
+    audio = [master] + ([ctx.w("sfx.json")] if master != ctx.w("mix.wav") else [])
     if mezzanine_writer(ctx):  # keyed on the writer's manifest, never on what happens to sit in work/mezz
         fixed.append(mezzanine.MANIFEST)
     fixed += [p.name for p in moves_input(ctx)]  # only when a move is placed: off leaves the render key as it was
@@ -62,7 +78,7 @@ def _inputs(ctx: Ctx) -> list[Path]:
         clips = []
     bumpers = [Path(v).expanduser() for v in (ctx.p("render.intro"), ctx.p("render.outro")) if v]
     return (
-        [ctx.w(f) for f in fixed] + overlays_mod.files(ctx) + clips + bumpers + [ctx.take / "edits.json"]
+        [ctx.w(f) for f in fixed] + audio + overlays_mod.files(ctx) + clips + bumpers + [ctx.take / "edits.json"]
     )  # edits.json: redaction boxes are scan's (redact.json), keyed above
 
 
@@ -177,7 +193,7 @@ def window_path(
         ctx.events.frame(dst, t=w.frames / 2 / fps, piece=i, t_out=w.out0 + w.frames / 2 / fps)  # live, throttled
         done = sum(n for _, n in parts)  # windows are most of the work; the delivery encode is the last fifth
         ctx.events.progress(fraction=0.8 * done / max(1, edit_frames), piece=i, pieces=len(windows), frames=done)
-    audio_segments: list[tuple[Path | None, int]] = [(ctx.w("mix.wav"), edit_frames)]
+    audio_segments: list[tuple[Path | None, int]] = [(master_audio(ctx), edit_frames)]
     bumper_frames = intro_frames = 0
     for role, clip in _bumpers(ctx):  # intro/outro: lossless parts at the head/tail, audio joined as PCM
         n = conform_bumper(clip, sources, enc, rd / f"{role}.mkv")
@@ -189,7 +205,7 @@ def window_path(
         else:
             parts.append((rd / f"{role}.mkv", n))
             audio_segments.append((clip, n))
-    audio = ctx.w("mix.wav")
+    audio = master_audio(ctx)
     if bumper_frames:
         ch = int((audio_streams(probe(audio)) or [{}])[0].get("channels") or 1)
         audio = rd / "audio_full.wav"
@@ -251,7 +267,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         load_moves(ctx),
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)
-    used = fastpath.encode(ctx, graph, inputs, ctx.w("mix.wav"), fps, frames, ctx.o("master.mp4"), colour)
+    used = fastpath.encode(ctx, graph, inputs, master_audio(ctx), fps, frames, ctx.o("master.mp4"), colour)
     ctx.events.progress(fraction=1.0, frames=frames, message="single-pass encode")
     return {"encoder": used, "path": "fast", "frames": frames, "bumper_frames": 0, "intro_frames": 0}
 
@@ -282,7 +298,7 @@ def in_source_order(pieces: list[dict]) -> bool:
         *(f"work/{f}" for f in ("edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "redact.json")),
         *("work/words_out.json", "work/mezz.json", "work/mezz/**", "work/overlays/*.json"),
         *("work/camoverlay/**", "work/graphics/**"),  # the overlay clips the manifests name
-        "work/moves.json",
+        *("work/moves.json", "work/broll/**", "work/sfx.json", "work/mix_sfx.wav"),
     ],
     writes=[
         "out/master.json",

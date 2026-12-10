@@ -5,7 +5,7 @@ Stages are listed in layers, most fundamental first (the display order, and the 
   1 source   ingest -> analyze (face track, screen activity)
   2 words    transcribe -> retakes -> plan -> cut (EDL, validated)
   3 safety   scan (secrets / personal data on what is kept) before any pixels are finished
-  4 picture  picture -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> render (the master)
+  4 picture  picture -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> sfx -> render (the master)
   5 gate     qa (deterministic gates on the master)
   6 derived  package -> thumbnails -> shorts        (publish is a separate, explicit command)
 
@@ -54,6 +54,7 @@ STAGE_NAMES = [
     "cut",
     "scan",
     "picture",
+    "broll",
     "audio",
     "matte",
     "skin",
@@ -62,6 +63,7 @@ STAGE_NAMES = [
     "camoverlay",
     "graphics",
     "captions",
+    "sfx",
     "render",
     "qa",
     "package",
@@ -77,6 +79,7 @@ LAYERS = {
     "cut": "words",
     "scan": "safety",
     "picture": "picture",
+    "broll": "picture",
     "audio": "picture",
     "matte": "picture",
     "skin": "picture",
@@ -85,6 +88,7 @@ LAYERS = {
     "camoverlay": "picture",
     "graphics": "picture",
     "captions": "picture",
+    "sfx": "picture",
     "render": "picture",
     "qa": "gate",
     "package": "derived",
@@ -100,6 +104,7 @@ MODULES = {
     "cut": "cut",
     "scan": "scan",
     "picture": "picture",
+    "broll": "broll",
     "audio": "audio",
     "matte": "matte",
     "skin": "skin",
@@ -108,6 +113,7 @@ MODULES = {
     "camoverlay": "camoverlay",
     "graphics": "graphics",
     "captions": "captions",
+    "sfx": "sfx",
     "render": "render",
     "qa": "qa",
     "package": "package",
@@ -164,8 +170,9 @@ def running_stage() -> str | None:
 # that calls ``ctx.edits()`` declares it, so editing edits.json re-runs exactly those stages.
 TAKE_EDITS = "<take>/edits.json"
 # edits.json sections a stage reads through its own keyed copy, left out of the file's key for every other stage:
-# a camera-move veto (``moves``, the moves stage's work/edits_moves.json) re-runs no stage that reads the rest
-EDITS_KEY_EXCLUDED = ("moves",)
+# a camera-move veto (``moves``, the moves stage's work/edits_moves.json) or a B-roll veto (``broll``, the broll
+# stage's work/edits_broll.json) re-runs no stage that reads the rest
+EDITS_KEY_EXCLUDED = ("moves", "broll")
 
 
 class StageFailed(RushesError):
@@ -198,6 +205,7 @@ class Stage:
     share: bool = False  # its result depends only on the take and its key: kept in the take-level store (ADR 0020)
     mem_gb: float = 1.0  # peak memory on this machine when it runs here without an engine (the scheduler's estimate)
     uses_engine: Callable[["Ctx"], bool] | None = None  # whether this run's settings use ``engine`` (None: always)
+    idle: Callable[["Ctx"], Any] | None = None  # called when the stage does not run (cache hit, stages.skip)
 
     def input_paths(self, ctx: "Ctx") -> list[Path]:
         if callable(self.inputs):
@@ -237,6 +245,7 @@ def stage(
     share: bool = False,
     mem_gb: float = 1.0,
     uses_engine: Callable | None = None,
+    idle: Callable | None = None,
 ) -> Callable:
     def deco(fn: Callable) -> Callable:
         doc = (inspect.getdoc(fn) or "").splitlines()
@@ -258,6 +267,7 @@ def stage(
             share=share,
             mem_gb=mem_gb,
             uses_engine=uses_engine,
+            idle=idle,
         )
         return fn
 
@@ -647,6 +657,8 @@ def _run_stage(ctx: Ctx, st: Stage, force: bool, lane: str | None) -> bool:
         overlays.clear(ctx, st.name)  # a skipped stage shows no overlay
         mark(ctx, st.name, "skipped", note="stages.skip")
         log(f"{st.name}: skipped (profile stages.skip)")
+        if st.idle:
+            st.idle(ctx)
         ctx.events.done("skip", note="stages.skip")
         return True
     key = cache_key(ctx, st)
@@ -656,6 +668,7 @@ def _run_stage(ctx: Ctx, st: Stage, force: bool, lane: str | None) -> bool:
     if prev.get("planned_key") == key and prev.get("key") != key and _planned_worker_busy(ctx, st):
         key = prev["key"]
     have_outputs = all((ctx.outdir / o).exists() for o in st.outputs)
+    have_outputs &= all((ctx.outdir / o).exists() for o in prev.get("made") or [])  # outputs a run chose to write
     if have_outputs and prev.get("status") == "done" and prev.get("key") == key and not force:
         bad = [r for o in st.outputs if (r := stale_reason(ctx.outdir / o))]
         if bad:  # a corrupt or invalid artifact is a cache miss, not a failure
@@ -664,6 +677,8 @@ def _run_stage(ctx: Ctx, st: Stage, force: bool, lane: str | None) -> bool:
             log(f"{st.name}: output unusable ({bad[0]}); re-running")
     if not force and prev.get("status") == "done" and prev.get("key") == key and have_outputs:
         log(f"{st.name}: cached")
+        if st.idle:
+            st.idle(ctx)
         ctx.events.done("hit")
         return True
     if st.share and not force and _from_store(ctx, st, key):

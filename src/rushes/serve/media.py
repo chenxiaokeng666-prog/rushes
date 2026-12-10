@@ -62,14 +62,15 @@ def piece_at(edl: dict, at: float) -> tuple[int, dict]:
     )
 
 
-def _need(run: Path, rel: str, what: str, fix: str) -> Path:
-    """``run/rel`` resolved inside the run folder (a symlink out of it counts as missing), when it is a file."""
+def _need(run: Path, rel: str, what: str, fix: str, why: str | None = None) -> Path:
+    """``run/rel`` resolved inside the run folder (a symlink out of it counts as missing), when it is a file.
+    ``why`` says why it is missing when that is by design (else the message reads "no <what> yet")."""
     try:
         p = confine(run, rel)
     except Refused:
         raise NotThere(f"no {what}", fix) from None
     if not p.is_file():
-        raise NotThere(f"no {what} yet", fix)
+        raise NotThere(f"no {what}: {why}" if why else f"no {what} yet", fix)
     return p
 
 
@@ -105,8 +106,13 @@ def before_after(root: Path, run: Path, stage: str, at: float, view: str, height
     elif stage == "draft":
         after, t_after = _need(run, "work/draft/draft.mp4", "draft", f"{rerun} --tier draft"), at
     else:
-        after = _need(run, f"work/mezz/{k:04d}.mkv", f"{stage} picture for piece {k} (work/mezz is removed after a passed master)",
-                      f"{rerun} --force --only {stage} --set render.keep_mezzanine=true")  # fmt: skip
+        after = _need(
+            run,
+            f"work/mezz/{k:04d}.mkv",
+            f"{stage} picture for piece {k}",
+            f"{rerun} --force --only {stage} --set render.keep_mezzanine=true",
+            why="the stage pictures (work/mezz) are removed once the master passes QA",
+        )
         t_after = (round(at * fps) - int(piece["f0"])) / fps
     if view == "before":
         return frame_png(src, t_src, height)

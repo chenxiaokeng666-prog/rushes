@@ -346,8 +346,15 @@ def plan(
     assign_ids(moves, lambda m: "move")
     # review vetoes come off last: the plan (alternation, push end scales, per-minute slots, ids) stays as if every
     # move were placed, so rejecting one move removes exactly that id and changes no other move
+    # B-roll spans (work/broll.json) replace the A-roll picture: no move is placed under one (``cfg["covered"]``,
+    # ``[f0, f1, id]`` output frames), also after the plan, so every other move keeps its id
+    covered = [(int(a), int(b), str(i)) for a, b, i in cfg.get("covered") or []]
     kept = []
     for m in moves:
+        under = next((i for a, b, i in covered if a < m["f1"] and m["f0"] < b), None)
+        if under is not None:
+            out.considered.append(_skip(pieces[m["piece"]], m["kind"], f"under a B-roll span ({under})"))
+            continue
         if not vetoed(m["kind"], m["src0"]):
             kept.append(m)
             continue

@@ -66,6 +66,7 @@ from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, stage, writes_mezzanine
 from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
 from ..timeline import load_pieces, output_fps
 from ..util import log
+from .broll import broll_input, load_spans
 from .matte import _coverage, _frame_flags, _has_face, rush_frames
 
 DIR = "bokeh"
@@ -91,7 +92,17 @@ def _inputs(ctx: Ctx) -> list[Path]:
         ing = json.loads(ctx.w("ingest.json").read_text())
     except (OSError, ValueError):
         return paths
+    paths += broll_input(ctx)  # B-roll spans (only when one is placed): pieces hidden under one are skipped
     return paths + ([Path(ing["main"])] if ing.get("main") and Path(ing["main"]).is_file() else [])
+
+
+def _hidden_by_broll(spans: list[dict], f0: int, f1: int, fps: float) -> str | None:
+    """The id of a B-roll span whose opaque part (inside its crossfades) hides output frames ``[f0, f1)`` whole."""
+    for s in spans:
+        fade = round(float(s.get("fade") or 0.0) * fps)
+        if int(s["f0"]) + fade <= f0 and f1 <= int(s["f1"]) - fade:
+            return str(s["id"])
+    return None
 
 
 def _sha(path: Path) -> str:
@@ -457,7 +468,7 @@ def _matte_reason(matte_doc: dict | None) -> str | None:
     engine="depth",
     needs=[
         *("work/ingest.json", "work/edl.json", "work/analysis.json", "work/matte.json", "work/matte/**"),
-        *("work/skin.json", "work/skin/**"),
+        *("work/skin.json", "work/skin/**", "work/broll.json"),
     ],
     writes=["work/bokeh/**", "work/mezz/**", "work/mezz.json"],
 )
@@ -510,6 +521,7 @@ def bokeh(ctx: Ctx) -> None:
     bound = None
     rhash = None
     try:
+        bspans = load_spans(ctx)
         for k, (p, _, _) in enumerate(placed):
             key = mezzanine.piece_name(k)
             raw0 = round((p.src0 + offset) * out_fps)
@@ -521,6 +533,10 @@ def bokeh(ctx: Ctx) -> None:
                 reason = _coverage(p, raw0, n_rush, "main", out_fps) if p.frames > 0 else "empty piece"
             if reason is None and _has_face(track, p.src0, p.src1) is False:
                 reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
+            if reason is None and p.frames > 0:
+                hid = _hidden_by_broll(bspans, p.f0, p.f1, out_fps)
+                if hid:
+                    reason = f"under a B-roll span ({hid}): the A-roll is not on screen"
             mrec = ((matte_doc or {}).get("pieces") or {}).get(key)
             alpha = ctx.w("matte") / f"{key}.mkv"
             if reason is None:

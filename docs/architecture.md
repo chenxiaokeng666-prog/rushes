@@ -35,7 +35,7 @@ The layers are the display order and the order of `rushes run --serial`. They ar
 The run order is a graph derived from the declarations: stage B depends on stage A when one of B's `needs` matches a
 file A writes (`rushes.pipeline.stage_graph`). `rushes run` executes it (`rushes.sched`): every stage starts as soon
 as its dependencies have finished, so analyze and transcribe run together right after ingest, package and thumbnails
-are made while the picture layers work, captions run beside matte, skin and bokeh, and shorts encode beside the master.
+are made while the picture layers work, captions run beside matte, skin and bokeh. Shorts reframe from the mezzanine qa keeps, so they follow qa.
 
 Each stage gets a **lane**: `cpu` (this machine), `gpu:<backend>` (a local GPU encoder or model backend, such as
 `gpu:vaapi`) or `remote:<machine>` (a [remote worker](remote-workers.md)). An engine stage takes the lane its engine

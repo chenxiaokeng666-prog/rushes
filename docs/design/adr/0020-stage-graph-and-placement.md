@@ -88,8 +88,9 @@ terminal event and that it starts only after its dependencies' terminal events. 
 - package reads the transcript through the EDL itself (it no longer needs captions' `words_out.json`) and the plan; it
   no longer waits for `out/qa.json`. thumbnails need the analysis, the package copy, the EDL, the words and the scan's
   redactions: they start long before the render.
-- shorts need the mix, the caption words, the picture plan and the redactions, not the master or its gate: they choose
-  and render their clips while the master renders.
+- shorts reframe each Short from the master's own picture (`shorts.fit = "reframe"`, 0.3): they read the mezzanine
+  that qa keeps for them and qa's verdict, so they follow qa. Choosing the Shorts before the master render needs the
+  selection split into its own stage (a follow-up below); until then shorts are the one derivative after the gate.
 - captions need the cut, the words, the analysis and the overlays that are live: with the default camera overlay
   (rounded) they run beside matte, skin and bokeh. With the cut-out style camoverlay needs the matte, so captions wait
   for it (a follow-up below removes that wait).
@@ -97,11 +98,11 @@ terminal event and that it starts only after its dependencies' terminal events. 
   runs audio and captions on its CPU lane.
 
 ### Derivatives before the gate (amends 0007)
-0007 said derived stages never run on a failed master. Preparing them early is now the default: package, thumbnails
-and shorts run as soon as their inputs exist. What 0007 protects still holds: qa runs on every master and a failed gate
+0007 said derived stages never run on a failed master. Preparing them early is now the default: package and thumbnails
+run as soon as their inputs exist (shorts read the gate's mezzanine and follow qa). What 0007 protects still holds: qa runs on every master and a failed gate
 fails the run; `rushes publish` refuses a run whose `out/qa.json` does not pass (it re-checks the master's hash); the
-derivatives' own gates are unchanged. The cost is derived work wasted when the master then fails, a few seconds of
-encode for shorts against minutes saved on every passing run.
+derivatives' own gates are unchanged. The cost is derived work wasted when the master then fails, seconds against
+minutes saved on every passing run.
 
 ### Streaming the render: scope
 In this change the render starts when every picture layer has finished and encodes the windows in order. Streaming,

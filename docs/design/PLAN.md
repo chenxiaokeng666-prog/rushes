@@ -718,7 +718,7 @@ independent subsystem). Tasks and acceptance tests:
 ### v0.3 track: reproducible examples (after the v0.3 feature merges)
 
 Plan: [plans/v0.3-EX.md](plans/v0.3-EX.md); decision: [ADR 0018](adr/0018-reproducible-examples-and-showcase.md).
-Three README examples in three formats, each from about ten minutes of free public raw footage, reproducible by any
+One README example (an interview with a screen B-roll), from about ten minutes of free public raw footage, reproducible by any
 user (`rushes examples fetch <slug>` + `rushes run` + `rushes examples check`), each with a build-up reel made by
 `rushes showcase` from the stage outputs.
 
@@ -727,7 +727,7 @@ user (`rushes examples fetch <slug>` + `rushes run` + `rushes examples check`), 
 | EX1 fetch | `media.toml` + `rushes examples list|fetch`, sha256-verified, mirror fallback, user cache only | fake server: good hash, bad hash, mirror fallback; nothing written in the repository |
 | EX2 compare | `rushes examples check` with per-stage tolerances | recorded runs: match / close / differs as specified |
 | EX3 showcase | `rushes showcase <run>`: raw, then one layer at a time with labels and transitions, then the final | synthetic take: length, layer order, labels, cache reuse |
-| EX4 examples | three `examples/<slug>/` folders with profile, SOURCE, media manifest, expected outputs, readable README | fresh run on the reference machine checks as match |
+| EX4 example | one `examples/<slug>/` folder with profile, SOURCE, media manifest, expected outputs, readable README | fresh run on the reference machine checks as match |
 | EX5 renders | full edits and reels rendered in the web app, published private/unlisted after review, embedded in the README | attribution lines match SOURCE.md; nothing published before review |
 
 ### v0.3 track: review loop (fast drafts and sign-off)

@@ -3,8 +3,9 @@
 The pack is ``work/draft/review.json`` (``rushes.review_pack/1``) plus ``review.md``, a readable summary. It lists the
 kept pieces (``cut:``), the sentences the edit left out (``removed:``), the word-level trims inside kept sentences
 (``trim:``: fillers, repeats, false starts, cut or kept), chapters (``chapter:``), caption cues
-(``caption:``), graphics (``graphic:<kind>:``), the other overlays (``overlay:<kind>:``) and, when the moves stage
-placed any, the camera moves (``move:``; push-in, punch-in, ken-burns), each with its source and output times.
+(``caption:``), graphics (``graphic:<kind>:``), the other overlays (``overlay:<kind>:``), when the moves stage placed
+any, the camera moves (``move:``; push-in, punch-in, ken-burns), and the soundscape's choices (``sound``: ``music:``
+per section, ``ambience:``, ``sfx:`` per sound), each with its source and output times.
 Feedback refers to decisions by these ids.
 
 Scheme ``rushes.decision-id/1`` (docs/reference/review-pack.md). Every entry has two hashes:
@@ -13,7 +14,9 @@ Scheme ``rushes.decision-id/1`` (docs/reference/review-pack.md). Every entry has
   the decision's ``key``, a take-time anchor only (never output time, never list position):
   cut = rush + source span; removed = the sentence's span; trim = rush + the removed words' span; chapter = the plan's sentence (its start word);
   caption = the source word it starts on; graphic = kind + the word (or sentence, or the end) it is tied to;
-  overlay = owner + kind + source start; move = kind + rush + the Take time of its first frame.
+  overlay = owner + kind + source start; move = kind + rush + the Take time of its first frame;
+  music = its section (intro / body / outro); ambience = the bed (one); sfx = the event kind + rush + the take time
+  of the event.
 - ``rev`` answers *what it is now*: 8 hex digits over everything a person can change about it (text, title, params,
   box, placement, duration, end ...). Editing a caption's text keeps its id and changes its rev.
 
@@ -30,7 +33,6 @@ The pack reads only files a run already wrote; it never runs a stage. Entries fr
 from __future__ import annotations
 
 import bisect
-import json
 import math
 import re
 from pathlib import Path
@@ -38,11 +40,11 @@ from typing import Callable
 
 from .artifacts import read_artifact, write_artifact
 from .contract import RushesError
-from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, canon, decision_key, digest, ms, rev_of  # noqa: F401
+from .decision_id import HASH_LEN, ID_SCHEME, REV_LEN, _ord_key, assign_ids, canon, decision_key, digest, ms, rev_of  # noqa: F401
 from .timeline import _EPS, Piece, from_dicts, output_fps
 from .util import jload
 
-KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves")
+KINDS = ("cuts", "removed", "trims", "chapters", "captions", "graphics", "overlays", "moves", "sound", "broll")
 PREFIX = {"cuts": "cut", "removed": "removed", "trims": "trim", "chapters": "chapter", "captions": "caption"}
 SNAP_TOL = 0.005  # a take time within 5 ms of a word start is that word
 DRAFT_DIR = "draft"  # work/draft/: where the draft tier (R1) writes, and the pack's default home
@@ -140,49 +142,6 @@ def caption_cues(words_out: list[list], max_chars: int, lines: int, cuts: list[f
 
 
 # ------------------------------------------------------------------------------------------------ ids
-def _ord_key(o: object) -> tuple:
-    """Sort key of an ordinal, value by value: numbers as numbers (never as JSON text, where 10 sorts before 1), and
-    None, numbers, text and anything else in that order where they meet in one place."""
-    items = o if isinstance(o, (list, tuple)) else [o]
-    out = []
-    for x in items:
-        if x is None:
-            out.append((0, 0.0, ""))
-        elif isinstance(x, (int, float)) and not isinstance(x, bool):
-            out.append((1, float(x), ""))
-        elif isinstance(x, str):
-            out.append((2, 0.0, x))
-        else:
-            out.append((3, 0.0, canon(x)))
-    return tuple(out)
-
-
-def assign_ids(entries: list[dict], prefix_of: Callable[[dict], str]) -> None:
-    """Give each entry ``id`` from its ``key``. Distinct keys get the shortest hash (at least HASH_LEN digits) that
-    tells them apart from every other key under the same prefix. Identical keys (true duplicates) are numbered in
-    the order of their ``_ord``, a stable ordinal nobody edits (where they start on the output, the stage's own
-    id), so editing one duplicate never moves a ``-N`` to the other; ``rev`` only breaks a full tie."""
-    groups: dict[tuple[str, str], list[dict]] = {}
-    for e in entries:
-        groups.setdefault((prefix_of(e), canon(e["key"])), []).append(e)
-    full = {g: digest(json.loads(g[1])) for g in groups}
-    n = dict.fromkeys(groups, HASH_LEN)
-    while True:
-        seen: dict[tuple[str, str], list[tuple[str, str]]] = {}
-        for g in groups:
-            seen.setdefault((g[0], full[g][: n[g]]), []).append(g)
-        clash = [gs for gs in seen.values() if len(gs) > 1]
-        if not clash:
-            break
-        for gs in clash:
-            for g in gs:
-                n[g] += 1
-    for g, es in groups.items():
-        base = f"{g[0]}:{full[g][: n[g]]}"
-        for k, e in enumerate(sorted(es, key=lambda e: (_ord_key(e.get("_ord")), e["rev"])), 1):
-            e["id"] = base if k == 1 else f"{base}-{k}"
-
-
 def _r(x: float) -> float:
     return round(float(x), 6)
 
@@ -200,8 +159,10 @@ def pack(
     flags: dict | None = None,
     edits_cut: set[int] | None = None,
     stale: set[str] | None = None,
+    sound: list[dict] | None = None,
     trims: list[dict] | None = None,
     moves: list[dict] | None = None,
+    broll: list[dict] | None = None,
 ) -> dict:
     """The review pack of one edit (pure: no file access).
 
@@ -461,9 +422,57 @@ def pack(
             mv.append(e)
         mv.sort(key=lambda e: e["out0"])
         out["moves"] = mv
+    if sound:  # the soundscape (work/audio.json sound.decisions, work/sfx.json events): ids as the stages gave them
+        snd = []
+        for d in sound:
+            kind = str(d["kind"])
+            key = list(d["key"])
+            e = entry(
+                key,
+                [d.get("choice"), d.get("t0"), d.get("t1")],
+                "take" if kind == "sfx" and "out" not in key else ("out" if kind == "sfx" else "section"),
+                kind=kind,
+                choice=str(d.get("choice") or "none"),
+                out0=None if d.get("t0") is None else _r(d["t0"]),
+                out1=None if d.get("t1") is None else _r(d["t1"]),
+                reason=str(d.get("reason") or ""),
+                ref=str(d.get("ref") or ""),
+                stale=f"sound:{'sfx' if kind == 'sfx' else 'beds'}" in stale,
+                _ord=[d.get("t0") or 0.0, kind],
+                **({"candidates": [str(c) for c in d["candidates"]]} if d.get("candidates") else {}),
+            )
+            snd.append(e)
+        snd.sort(key=lambda e: (e["out0"] or 0.0, e["kind"]))
+        out["sound"] = snd
+    if broll:  # B-roll spans (work/broll.json): the same ids the broll stage gave them
+        bl = []
+        for b in broll:
+            e = entry(
+                list(b["key"]),
+                [int(b["f1"]) - int(b["f0"]), b["layout"], b["playback"], b["overrun"]],
+                "take",
+                kind=str(b["insert"]),
+                insert=str(b["insert"]),
+                phrase=str(b.get("phrase", "")),
+                layout=str(b["layout"]),
+                out0=_r(b["out0"]),
+                out1=_r(b["out1"]),
+                src=_r(b["src"]),
+                reason=str(b.get("reason", "")),
+                ref=str(b.get("id", "")),
+                stale="broll" in stale,
+                _ord=[int(b["f0"])],
+            )
+            bl.append(e)
+        bl.sort(key=lambda e: e["out0"])
+        out["broll"] = bl
     for name, entries in out.items():
-        if name == "moves":
+        if name == "broll":
+            assign_ids(entries, lambda e: "broll")
+        elif name == "moves":
             assign_ids(entries, lambda e: "move")
+        elif name == "sound":
+            assign_ids(entries, lambda e: e["kind"])
         elif name in PREFIX:
             assign_ids(entries, lambda e, p=PREFIX[name]: p)
         else:
@@ -501,6 +510,38 @@ def _opt(work: Path, name: str, artifact: str, inputs: list[str], missing: list[
         return None
     inputs.append(f"work/{name}.json")
     return read_artifact(p, artifact)
+
+
+def _sound(work: Path, inputs: list[str]) -> list[dict]:
+    """The soundscape's decisions: music sections and the ambience (work/audio.json), each placed SFX (work/sfx.json)."""
+    out: list[dict] = []
+    if (work / "audio.json").exists():
+        for d in (read_artifact(work / "audio.json", "audio").get("sound") or {}).get("decisions") or []:
+            cands = [c["id"] if isinstance(c, dict) else c for c in d.get("candidates") or []]
+            out.append(
+                {
+                    "kind": d["kind"],
+                    "key": d["key"],
+                    "choice": d.get("chosen"),
+                    "t0": d.get("t0"),
+                    "t1": d.get("t1"),
+                    "reason": d.get("reason"),
+                    "ref": d.get("id"),
+                    "candidates": cands,
+                }  # fmt: skip
+            )
+        if out:
+            inputs.append("work/audio.json")
+    if (work / "sfx.json").exists():
+        evs = read_artifact(work / "sfx.json", "sfx").get("events") or []
+        for e in evs:
+            reason = f"{e['asset']} on the {e['kind']} ({e.get('ref') or 'event'})"
+            out.append(
+                {"kind": "sfx", "key": e["key"], "choice": e["asset"], "t0": e["t"], "t1": None, "reason": reason, "ref": e["id"]}
+            )
+        if evs:
+            inputs.append("work/sfx.json")
+    return out
 
 
 def _state(run: Path) -> dict:
@@ -567,6 +608,7 @@ def build(
     flags = _opt(work, "flags", "flags", inputs, missing, "removed sentences carry no retake reasons")
     cap = _opt(work, "captions", "captions", inputs, missing, "no caption cues or placement")
     gfx = _opt(work, "graphics", "graphics", inputs, missing, "no graphics")
+    sound = _sound(work, inputs)
     trims = None  # optional and quiet when absent: runs cut before word-level trims existed have none to list
     if (work / "trims.json").exists():
         trims = read_artifact(work / "trims.json", "trims")
@@ -574,6 +616,9 @@ def build(
     mvs = read_artifact(work / "moves.json", "moves") if (work / "moves.json").exists() else None
     if mvs and mvs.get("moves"):
         inputs.append("work/moves.json")
+    brs = read_artifact(work / "broll.json", "broll") if (work / "broll.json").exists() else None
+    if brs and brs.get("spans"):
+        inputs.append("work/broll.json")
     edits_cut: set[int] = set()
     if take is not None and (Path(take) / "edits.json").exists():
         edits_cut = {int(x) for x in read_artifact(Path(take) / "edits.json", "edits").get("cut") or []}
@@ -612,12 +657,19 @@ def build(
         check("work/graphics.json", "graphics", "graphics")
     if mvs and mvs.get("moves"):
         check("work/moves.json", "moves", "camera moves")
+    if sound:
+        if any(d["kind"] != "sfx" for d in sound):
+            check("work/audio.json", "sound:beds", "music and ambience choices")
+        if any(d["kind"] == "sfx" for d in sound):
+            check("work/sfx.json", "sound:sfx", "sound effects")
+    if brs and brs.get("spans"):
+        check("work/broll.json", "broll", "B-roll spans")
     placement = ((cap or {}).get("placement") or {}).get("cues") or None
     ovs = []
     odir = work / "overlays"
     for f in sorted(odir.glob("*.json")) if odir.is_dir() else []:
-        if f.stem == "graphics" or (live is not None and not live(f.stem)):
-            continue  # graphics are listed from graphics.json, with their template and text
+        if f.stem in ("graphics", "broll") or (live is not None and not live(f.stem)):
+            continue  # graphics and B-roll are listed from graphics.json and broll.json, with their own ids
         rel = f"work/overlays/{f.name}"
         inputs.append(rel)
         got = [dict(o, owner=o.get("owner") or f.stem) for o in read_artifact(f, "overlays").get("overlays") or []]
@@ -636,9 +688,22 @@ def build(
         flags=flags,
         edits_cut=edits_cut,
         stale=stale,
+        sound=sound or None,
         trims=(trims or {}).get("items") if trims else None,
         moves=(mvs or {}).get("moves") or None,
+        broll=(brs or {}).get("spans") or None,
     )
+    sj = run / "out" / "shorts.json"
+    if sj.exists():  # derived from a passed master: listed when the shorts stage ran
+        p["shorts"] = shorts_entries(read_artifact(sj, "shorts"))
+        inputs.append("out/shorts.json")
+        if any(e.get("legacy") for e in p["shorts"]):
+            warnings.append("out/shorts.json was written by an older rushes (no review ids): re-run the shorts stage")
+        for e in read_artifact(sj, "shorts"):
+            if e.get("mezzanine_fallback"):
+                warnings.append(
+                    f"short {e.get('id') or e.get('file')}: built from the source, not the mezzanine ({e['mezzanine_fallback']})"
+                )
     dest = Path(dest) if dest else work / DRAFT_DIR
     draft = sorted((work / DRAFT_DIR).glob("*.mp4")) if (work / DRAFT_DIR).is_dir() else []
     review_md = run / "out" / "review" / "review.md"
@@ -653,6 +718,35 @@ def build(
     write_artifact(dest / "review.json", "review_pack", p)
     (dest / "review.md").write_text(markdown(p))
     return {**p, "path": str(dest / "review.json"), "summary": str(dest / "review.md")}
+
+
+def shorts_entries(items: list[dict]) -> list[dict]:
+    """Review entries for the Shorts (``short:<h>``, with each crop hold's ``crop:<h>``) from ``out/shorts.json``."""
+    out = []
+    for k, it in enumerate(items, 1):
+        f = Path(str(it.get("file", "")))
+        e = {
+            "n": k,
+            "id": it.get("id") or f"short:legacy-{k}",
+            "rev": it.get("rev") or "",
+            "key": it.get("key") or [],
+            "anchor": "take",
+            "from": it.get("from"),
+            "to": it.get("to"),
+            "out0": _r(float(it["t0"])),
+            "out1": _r(float(it["t1"])),
+            "fit": it.get("fit", "blur"),
+            "file": f"out/{f.name}",  # the Shorts live in the run's out/ (never an absolute path: the pack moves)
+            "text": it.get("text", ""),
+        }
+        if not it.get("id"):
+            e["legacy"] = True
+        crop = it.get("crop") or {}
+        if crop:
+            e["crop"] = [{k2: g.get(k2) for k2 in ("id", "out0", "x", "face", "reason")} for g in crop.get("groups") or []]
+            e["moves"] = [{k2: m.get(k2) for k2 in ("kind", "f0", "f1", "reason")} for m in crop.get("moves") or []]
+        out.append(e)
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ summary
@@ -764,6 +858,23 @@ def markdown(p: dict) -> str:
         ],
     )
     table(
+        "Shorts",
+        ["n", "id", "output", "fit", "crop holds", "text"],
+        [
+            [e["n"], _idc(e), f"{_tc(e['out0'])}-{_tc(e['out1'])}", e["fit"], len(e.get("crop") or []), e["text"]]
+            for e in p.get("shorts") or []
+        ],
+    )
+    table(
+        "Short crop holds",
+        ["short", "id", "from (output)", "crop x", "why"],
+        [
+            [e["n"], f"`{g['id']}`", _tc(g["out0"]), g["x"], g["reason"]]
+            for e in p.get("shorts") or []
+            for g in e.get("crop") or []
+        ],
+    )
+    table(
         "Camera moves",
         ["n", "id", "output", "move", "why"],
         [
@@ -775,6 +886,22 @@ def markdown(p: dict) -> str:
                 e["reason"],
             ]
             for e in p.get("moves") or []
+        ],
+    )
+    table(
+        "Sound",
+        ["n", "id", "output", "choice", "why"],
+        [
+            [e["n"], _idc(e), "-" if e["out0"] is None else _tc(e["out0"]), f"{e['kind']}: {e['choice']}", e["reason"]]
+            for e in p.get("sound") or []
+        ],
+    )
+    table(
+        "B-roll",
+        ["n", "id", "output", "insert", "why"],
+        [
+            [e["n"], _idc(e), f"{_tc(e['out0'])}-{_tc(e['out1'])}", f"{e['insert']} ({e['layout']})", e["reason"]]
+            for e in p.get("broll") or []
         ],
     )
     table(
