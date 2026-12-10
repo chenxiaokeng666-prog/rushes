@@ -25,6 +25,7 @@ or rewrite one.
 | [0015](0015-component-registry-and-nightly-bumps.md) | One component registry; nightly bump PRs gated on golden takes, with a cooldown | Accepted |
 | [0016](0016-no-personal-data-in-the-repository.md) | Nothing personal in the repository; private use lives in a separate overlay | Accepted |
 | [0017](0017-sound-design-after-the-picture.md) | Music and ambience beds in the audio stage; SFX in a post-graphics `sfx` pass | Proposed |
+| [0018](0018-reproducible-examples-and-showcase.md) | Examples fetched by hash, compared by tolerance; `rushes showcase` built from stage outputs | Proposed |
 
 "Accepted" records what v0.1 already does. "Proposed" becomes "Accepted" when the maintainer approves
 [DESIGN.md](../DESIGN.md).
