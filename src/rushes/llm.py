@@ -1,16 +1,30 @@
 """Pluggable LLM providers. Optional: with provider = "none" every stage uses its deterministic fallback.
 
-Every model output is parsed and validated by code before it is used (see validate_json and each caller). Providers:
-  openai-compatible  any local server with /v1/chat/completions: llama.cpp server, Ollama, vLLM, LM Studio (default)
+Every model output is parsed and validated by code before it is used (see ask_json and each caller). Providers:
+  auto               (default) a local OpenAI-compatible server when one answers on the loopback interface, else none
+  openai-compatible  any server with /v1/chat/completions: llama.cpp server, Ollama, vLLM, LM Studio
   openai             api.openai.com with the key in [llm] api_key_env
   anthropic          the official Anthropic SDK (pip install "rushes[llm-anthropic]"), key in api_key_env or the SDK's own auth
+
+Text tiers (ADR 0002): rules run first and always give a result; then ``tiers`` lists who may propose, in order: a
+**local** endpoint (``llm.base_url`` when the provider is openai-compatible, or one detected on loopback), then a
+**hosted** provider when ``llm.provider`` names one. ``ask_tiers`` asks each in turn and returns the first proposal
+that validates, with a record of every attempt. Detection is one ``GET <url>/models`` per loopback candidate with
+``llm.detect_timeout``, cached per process and opt-out (``llm.detect = false`` or ``RUSHES_LLM_DETECT=0``). A local
+tier is probed the same way before each request, so a down endpoint falls back at once. The detected local tier never
+reads ``api_key_env`` and never sends an authorization header; attempt records and logs never hold headers or keys.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import threading
+import urllib.error
+import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import jsonschema
@@ -28,12 +42,20 @@ class Provider:
 
     @property
     def enabled(self) -> bool:
-        return self.cfg.get("provider", "none") != "none"
+        p = self.cfg.get("provider", "none")
+        if p == "auto":
+            return detect_local(self.cfg)[0] is not None
+        return p != "none"
 
     def complete(self, system: str, user: str) -> str:
         p = self.cfg.get("provider", "none")
         if p == "none":
             raise LLMError('no LLM provider configured ([llm] provider = "none")')
+        if p == "auto":
+            url, model, why = detect_local(self.cfg)
+            if url is None:
+                raise LLMError(f"no LLM provider: llm.provider = auto and {why}")
+            return Provider(local_cfg(self.cfg, url, model)).complete(system, user)
         if p in ("openai-compatible", "openai"):
             return self._openai(system, user, p)
         if p == "anthropic":
@@ -61,8 +83,9 @@ class Provider:
         if key:
             headers["authorization"] = f"Bearer {key}"
         req = urllib.request.Request(f"{base}/chat/completions", data=body, headers=headers)
+        opener = _DIRECT if is_loopback(base) else urllib.request.build_opener()
         try:
-            with urllib.request.urlopen(req, timeout=int(self.cfg.get("timeout", 300))) as r:
+            with opener.open(req, timeout=int(self.cfg.get("timeout", 300))) as r:
                 return json.loads(r.read())["choices"][0]["message"]["content"]
         except Exception as e:  # noqa: BLE001
             raise LLMError(f"{p} request to {base} failed: {e}") from e
@@ -120,3 +143,167 @@ def ask_json(
             + "\n- ".join(problems[:10])
         )
     raise LLMError(f"LLM output failed validation: {last[:5]}")
+
+
+# ------------------------------------------------------------------------------------------------------- text tiers
+DETECT_ENV = "RUSHES_LLM_DETECT"  # "0" turns loopback detection off for the process (the test suite sets it)
+DEFAULT_LOCAL_URLS = ("http://127.0.0.1:8080/v1", "http://127.0.0.1:11434/v1", "http://127.0.0.1:1234/v1")
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # loopback never goes through a proxy
+_PROBES: dict[tuple[str, bool], tuple[bool, str | None]] = {}
+_PROBE_LOCK = threading.Lock()
+
+
+def reset_probes() -> None:
+    """Forget cached endpoint answers (tests; a long-lived server process after an endpoint comes up)."""
+    with _PROBE_LOCK:
+        _PROBES.clear()
+
+
+def is_loopback(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def probe(base_url: str, timeout: float, *, strict: bool) -> tuple[bool, str | None]:
+    """(up, first model id) for an OpenAI-compatible base URL: one ``GET <base>/models``, cached per process.
+    ``strict`` (detection): only a JSON model list counts; otherwise any HTTP answer means the server is up."""
+    base = base_url.rstrip("/")
+    key = (base, strict)
+    with _PROBE_LOCK:
+        if key in _PROBES:
+            return _PROBES[key]
+    opener = _DIRECT if is_loopback(base) else urllib.request.build_opener()
+    up, model = False, None
+    try:
+        req = urllib.request.Request(f"{base}/models", headers={"accept": "application/json"})
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read(1 << 16)
+        try:
+            doc = json.loads(raw)
+            data = doc.get("data") if isinstance(doc, dict) else None
+            ids = [m.get("id") for m in data or [] if isinstance(m, dict) and isinstance(m.get("id"), str)]
+            up, model = (isinstance(data, list) or not strict), (ids[0] if ids else None)
+        except ValueError:
+            up = not strict
+    except urllib.error.HTTPError:
+        up = not strict
+    except Exception:  # noqa: BLE001 - refused, timed out, unreachable: down
+        up = False
+    with _PROBE_LOCK:
+        _PROBES[key] = (up, model)
+    return up, model
+
+
+def detect_timeout(cfg: dict[str, Any]) -> float:
+    return max(0.05, float(cfg.get("detect_timeout", 0.5)))
+
+
+def detect_local(cfg: dict[str, Any]) -> tuple[str | None, str | None, str]:
+    """(base_url, model id, why) of the first loopback OpenAI-compatible endpoint that answers; (None, None, why)
+    when detection is off or nothing answers. Candidates: ``llm.base_url`` then ``llm.local_urls``; any that is not
+    on the loopback interface is skipped (detection never reaches another machine)."""
+    if os.environ.get(DETECT_ENV, "1").strip().lower() in ("0", "false", "no", "off"):
+        return None, None, f"local detection off ({DETECT_ENV}=0)"
+    if cfg.get("detect", True) is False:
+        return None, None, "local detection off (llm.detect = false)"
+    urls = cfg.get("local_urls")
+    cands = [cfg.get("base_url") or ""] + list(DEFAULT_LOCAL_URLS if urls is None else urls)
+    seen: list[str] = []
+    for u in cands:
+        u = str(u).rstrip("/")
+        if u and u not in seen and is_loopback(u):
+            seen.append(u)
+    t = detect_timeout(cfg)
+    for u in seen:
+        up, model = probe(u, t, strict=True)
+        if up:
+            return u, model, f"local endpoint answered at {u}"
+    return None, None, f"no local endpoint answered ({', '.join(seen) or 'no loopback candidates'})"
+
+
+def local_cfg(cfg: dict[str, Any], url: str, model: str | None) -> dict[str, Any]:
+    """The provider settings of a detected local tier: openai-compatible at ``url``, no key."""
+    name = cfg.get("local_model") or (cfg.get("model") if cfg.get("provider") in ("auto", "openai-compatible") else "")
+    return {**cfg, "provider": "openai-compatible", "base_url": url, "api_key_env": "", "model": name or model or "local"}
+
+
+@dataclass
+class Tier:
+    name: str  # "local" or "hosted"
+    provider: Provider
+    why: str  # how this tier was chosen (never a key)
+    url: str | None = None  # probed before each request (local tiers)
+
+
+def tiers(cfg: dict[str, Any]) -> tuple[list[Tier], str]:
+    """(model tiers in the order they may propose, why there is no local tier or no tier at all)."""
+    p = cfg.get("provider", "auto")
+    if p == "none":
+        return [], "llm.provider = none"
+    out: list[Tier] = []
+    note = ""
+    if p == "openai-compatible":
+        base = (cfg.get("base_url") or "").rstrip("/")
+        out.append(Tier("local", Provider(cfg), f"llm.provider = openai-compatible at {base}", base or None))
+    else:
+        url, model, why = detect_local(cfg)
+        if url:
+            out.append(Tier("local", Provider(local_cfg(cfg, url, model)), why, url))
+        else:
+            note = why
+        if p in ("openai", "anthropic"):
+            out.append(Tier("hosted", Provider(cfg), f"llm.provider = {p}"))
+    return out, note
+
+
+@dataclass
+class TierAnswer:
+    data: Any  # the validated proposal, or None (callers keep their rules result)
+    tier: str | None  # "local" / "hosted", or None
+    why: str
+    attempts: list[dict] = field(default_factory=list)  # {tier, why, ok, error}
+
+    def record(self) -> dict:
+        return {"tier": self.tier or "rules", "why": self.why, "attempts": self.attempts}
+
+
+def ask_tiers(
+    cfg: dict[str, Any],
+    system: str,
+    user: str,
+    schema: dict,
+    check: Callable[[Any], list[str]] | None = None,
+    *,
+    label: str = "llm",
+) -> TierAnswer:
+    """Ask each tier in order for a proposal that passes ``schema`` and ``check`` (one repair round each); the first
+    valid one wins. No tier, every tier down or every reply rejected: ``data`` is None and ``why`` says so."""
+    ts, note = tiers(cfg)
+    attempts: list[dict] = []
+    if not ts:
+        return TierAnswer(None, None, f"no model tier ({note})", attempts)
+    for t in ts:
+        if t.url:
+            up, model = probe(t.url, detect_timeout(cfg), strict=False)
+            if not up:
+                attempts.append({"tier": t.name, "why": t.why, "ok": False, "error": f"endpoint down at {t.url}"})
+                log(f"{label}: {t.name} tier skipped (endpoint down at {t.url})")
+                continue
+            if model and not t.provider.cfg.get("model"):
+                t.provider.cfg = {**t.provider.cfg, "model": model}
+        try:
+            data = ask_json(t.provider, system, user, schema, check)
+        except LLMError as e:
+            msg = str(e)[:300]
+            attempts.append({"tier": t.name, "why": t.why, "ok": False, "error": msg})
+            log(f"{label}: {t.name} tier proposal rejected ({msg})")
+            continue
+        attempts.append({"tier": t.name, "why": t.why, "ok": True})
+        return TierAnswer(data, t.name, f"{t.name} tier proposal passed validation ({t.why})", attempts)
+    fails = "; ".join(f"{a['tier']}: {a['error']}" for a in attempts)
+    return TierAnswer(None, None, f"no valid model proposal ({fails})" + (f"; {note}" if note else ""), attempts)

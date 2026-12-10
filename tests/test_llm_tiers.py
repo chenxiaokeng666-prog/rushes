@@ -1,0 +1,122 @@
+"""The text model tier (rushes.llm): loopback detection, tier order, validated proposals, fast fallback, no keys."""
+
+import json
+import time
+
+import pytest
+
+from rushes import llm
+from tests.fake_llm import FakeLLM, closed_port_url
+
+SCHEMA = {"type": "object", "required": ["topic"], "properties": {"topic": {"type": "string"}}}
+
+
+def _check(d):
+    return [] if len(d["topic"].split()) >= 3 else ["topic needs 3+ words"]
+
+
+@pytest.fixture
+def detect_on(monkeypatch):
+    monkeypatch.setenv(llm.DETECT_ENV, "1")
+    llm.reset_probes()
+    yield
+    llm.reset_probes()
+
+
+@pytest.fixture
+def fake():
+    f = FakeLLM()
+    yield f
+    f.close()
+
+
+def test_suite_runs_with_detection_off():
+    """CI stays deterministic: the test session turns loopback detection off unless a test turns it on."""
+    assert llm.detect_local({"provider": "auto"})[0] is None
+    assert llm.tiers({"provider": "auto"}) == ([], f"local detection off ({llm.DETECT_ENV}=0)")
+
+
+def test_detects_a_loopback_endpoint_and_is_opt_out(detect_on, fake, monkeypatch):
+    cfg = {"provider": "auto", "base_url": closed_port_url(), "local_urls": [fake.url]}
+    url, model, why = llm.detect_local(cfg)
+    assert (url, model) == (fake.url, "fake-local") and "answered" in why
+    assert llm.Provider(cfg).enabled
+    assert llm.detect_local({**cfg, "detect": False})[0] is None
+    assert llm.tiers({**cfg, "provider": "none"})[0] == []
+    monkeypatch.setenv(llm.DETECT_ENV, "0")
+    assert llm.detect_local(cfg)[0] is None
+
+
+def test_detection_never_leaves_the_machine(detect_on, monkeypatch):
+    seen = []
+    monkeypatch.setattr(llm, "probe", lambda u, t, strict: seen.append(u) or (True, None))
+    cfg = {"provider": "auto", "base_url": "http://192.0.2.10:8080/v1", "local_urls": ["http://example.invalid/v1"]}
+    assert llm.detect_local(cfg)[0] is None and seen == []
+    assert llm.is_loopback("http://localhost:8080/v1") and llm.is_loopback("http://127.0.0.2:1/v1")
+    assert not llm.is_loopback("http://127.example.org/v1")
+
+
+def test_detection_is_cheap_when_nothing_listens(detect_on):
+    t0 = time.perf_counter()
+    cfg = {"provider": "auto", "base_url": closed_port_url(), "local_urls": [closed_port_url(), closed_port_url()]}
+    assert llm.detect_local(cfg)[0] is None
+    assert llm.detect_local(cfg)[0] is None  # cached: no second round of probes
+    assert time.perf_counter() - t0 < 1.0
+
+
+def test_local_proposal_accepted_without_any_key(detect_on, fake, monkeypatch):
+    monkeypatch.setenv("SOME_PROVIDER_KEY", "planted-secret-value")
+    fake.replies = [json.dumps({"topic": "Tracking temperature anomalies"})]
+    cfg = {"provider": "anthropic", "model": "claude-x", "api_key_env": "SOME_PROVIDER_KEY", "base_url": fake.url,
+           "local_urls": [], "timeout": 300}  # fmt: skip
+    ans = llm.ask_tiers(cfg, "sys", "user", SCHEMA, _check)
+    assert ans.data == {"topic": "Tracking temperature anomalies"} and ans.tier == "local"
+    assert [a["tier"] for a in ans.attempts] == ["local"] and ans.attempts[0]["ok"]
+    (req,) = fake.completions
+    assert req["body"]["model"] == "fake-local"  # the hosted model name is never sent to the local server
+    assert not {k.lower() for k in req["headers"]} & {"authorization", "x-api-key"}
+    assert "planted-secret-value" not in json.dumps(ans.record())
+
+
+def test_bad_local_proposal_is_rejected_then_next_tier(detect_on, fake, monkeypatch):
+    fake.replies = [json.dumps({"topic": "have what"})]
+    hosted = []
+    monkeypatch.setattr(llm.Provider, "_anthropic", lambda self, s, u: hosted.append(u) or '{"topic": "A real topic line"}')
+    cfg = {"provider": "anthropic", "model": "claude-x", "base_url": fake.url, "local_urls": []}
+    ans = llm.ask_tiers(cfg, "sys", "user", SCHEMA, _check)
+    assert len(fake.completions) == 2  # one repair round with the validator's reasons
+    assert "rejected by the validator" in fake.completions[1]["body"]["messages"][1]["content"]
+    assert ans.tier == "hosted" and ans.data["topic"] == "A real topic line" and len(hosted) == 1
+    assert [(a["tier"], a["ok"]) for a in ans.attempts] == [("local", False), ("hosted", True)]
+    assert "failed validation" in ans.attempts[0]["error"]
+
+
+def test_bad_proposal_with_no_other_tier_keeps_rules(detect_on, fake):
+    fake.replies = [json.dumps({"topic": "nope"})]
+    ans = llm.ask_tiers({"provider": "auto", "base_url": fake.url, "local_urls": []}, "s", "u", SCHEMA, _check)
+    assert ans.data is None and ans.tier is None and "no valid model proposal" in ans.why
+    assert ans.record()["tier"] == "rules"
+
+
+def test_endpoint_down_falls_back_without_delay(detect_on):
+    """An explicitly configured local endpoint that is down costs one short probe, not llm.timeout."""
+    cfg = {"provider": "openai-compatible", "base_url": closed_port_url(), "timeout": 300, "detect_timeout": 0.5}
+    t0 = time.perf_counter()
+    ans = llm.ask_tiers(cfg, "s", "u", SCHEMA, _check)
+    assert time.perf_counter() - t0 < 1.0
+    assert ans.data is None and "endpoint down" in ans.attempts[0]["error"]
+
+
+def test_hosted_only_when_configured(detect_on):
+    assert [t.name for t in llm.tiers({"provider": "auto", "local_urls": [], "base_url": ""})[0]] == []
+    ts, _ = llm.tiers({"provider": "anthropic", "model": "m", "local_urls": [], "base_url": ""})
+    assert [t.name for t in ts] == ["hosted"]
+
+
+def test_auto_provider_serves_other_callers(detect_on, fake):
+    """retakes and feedback use Provider directly: provider = auto talks to the detected local endpoint."""
+    fake.replies = ['{"ok": true}']
+    p = llm.Provider({"provider": "auto", "base_url": fake.url, "local_urls": []})
+    assert p.enabled and p.complete("s", "u") == '{"ok": true}'
+    with pytest.raises(llm.LLMError, match="no LLM provider"):
+        llm.Provider({"provider": "auto", "base_url": closed_port_url(), "local_urls": []}).complete("s", "u")
