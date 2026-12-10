@@ -1,10 +1,10 @@
 """Timeline: the kept pieces of a take placed on the output, frame-exact (ADR 0006).
 
 Time model (v0.2): every piece plays at 1:1 speed. ``src0``/``src1`` are take (source) seconds, ``out0``/``out1`` are
-output seconds, cumulative over the kept pieces, and ``f0``/``f1`` are frame indices at the **output** frame rate:
-``f0 = round(out0 * fps)``, ``f1 = round(out1 * fps)``. Consecutive pieces share their boundary (``out1`` of one is
-``out0`` of the next), so frame counts ``f1 - f0`` telescope and always sum to ``round(runtime * fps)``: rendering
-pieces separately and concatenating them never drifts against the voice.
+output seconds, and ``f0``/``f1`` are frame indices at the **output** frame rate: ``f0 = round(out0 * fps)``,
+``f1 = round(out1 * fps)``. Consecutive speech pieces normally share their boundary. An after-hook intro is the one
+deliberate gap: its conformed frame count separates the pieces around the hook, and the EDL records that insertion.
+Stored output frames are authoritative, so separately rendered parts never drift against the voice.
 
 A word belongs to the output when at least ``min_share`` (default half) of its duration lies inside kept pieces; its
 output times are clipped to the piece(s) it lands in. A word that spans a cut between two kept pieces maps to one

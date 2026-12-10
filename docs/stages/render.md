@@ -26,7 +26,8 @@ frames, so the master always has `sum(f1 - f0) = round(runtime x fps)` frames (c
   its pieces through the picture plan, adds the camera picture-in-picture, blurs the redaction boxes of `work/redact.json` active in the window on each source piece before the picture plan and fit (24x down, up, Gaussian; windows also split where a box starts or ends), composites only its own overlays bottom to
   top (each shifted so its own frame 0 lands on its start), burns the captions last in output time, and is written as
   a lossless FFV1 part (always FFV1; `render.mezzanine` only sets what the pixel stages write). Intro and outro clips
-  are conformed to FFV1 parts at the head and tail (plan size, exact rate, the master's colour) and their audio is
+  are conformed to FFV1 parts (plan size, exact rate, the master's colour). The intro is at the head by default or in
+  the EDL's frame-exact gap after the hook; the outro remains at the tail. Their audio is
   joined to the mix as PCM. The parts are read as one ffconcat list with explicit durations and encoded once for
   delivery; audio and picture must end within one frame of each other.
 
@@ -71,7 +72,7 @@ Alternatives:
 | `render.height` | `1080` | Master height in pixels. |
 | `render.fps` | `0.0` | Master frame rate; 0 keeps the source rate. |
 | `render.audio_bitrate` | `"320k"` | AAC bitrate. |
-| `render.intro` | `""` | Intro clip joined before the edit. |
+| `render.intro` | `""` | Intro clip; joined before the edit unless `intro.place = "after_hook"`. |
 | `render.outro` | `""` | Outro clip joined after the edit. |
 | `render.export_timeline` | `true` | Read by `cut`, which writes the timeline. |
 | `render.mezzanine` | `"ffv1"` | Mezzanine and window-part codec: `ffv1` (lossless) or `prores` (ProRes 422 HQ, one more near-lossless generation). |
@@ -83,6 +84,8 @@ Alternatives:
 | `brand_values.font_dir` | from the brand file | Font folder passed to libass. |
 
 Intro and outro clips are conformed to the master size, frame rate and colour as lossless parts and go through the same single delivery encode.
+
+Set `intro.place = "after_hook"` to open on speech. The audio stage makes the EDL's sting span part of the finished mix timeline, so music starts once under the hook and ambience, captions and later cues keep their final output times. Render replaces that span—not the whole mix—with the conformed intro's audio and picture.
 
 ## Inputs and outputs
 
@@ -108,6 +111,7 @@ rushes run <take> --profile talking-head --only render
 rushes run <take> --profile talking-head --set hardware.accel=cpu --only render
 rushes run <take> --profile talking-head --set hardware.codec=hevc --set hardware.quality=22 --only render
 rushes run <take> --profile talking-head --set render.intro=./intro.mp4 --set render.outro=./outro.mp4 --only render
+rushes run <take> --profile talking-head --set render.intro=./intro.mp4 --set intro.place=after_hook --from cut
 rushes run <take> --profile vlog --set render.width=3840 --set render.height=2160 --only picture captions render
 ```
 

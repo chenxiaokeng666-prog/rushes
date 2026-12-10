@@ -599,7 +599,7 @@ def test_cut_fingerprint_leaves_out_the_review_pack():
     # what cut fingerprints beyond the common core every stage has (ingest's set): its own module, the lint it
     # always used, and W1's two leaves; an absolute count breaks whenever main grows the core
     extra = set(mods) - set(fingerprint_modules("rushes.stages.ingest"))
-    assert extra <= {"rushes.stages.cut", "rushes.lint", "rushes.trims", "rushes.decision_id"}, extra
+    assert extra <= {"rushes.stages.cut", "rushes.lint", "rushes.trims", "rushes.decision_id", "rushes.intro"}, extra
     import rushes.decision_id as leaf
 
     assert "from ." not in Path(leaf.__file__).read_text()  # a leaf: standard library only

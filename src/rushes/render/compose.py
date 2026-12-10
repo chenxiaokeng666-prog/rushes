@@ -279,7 +279,7 @@ def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: P
     return n
 
 
-def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, channels: int = 1) -> None:
+def join_audio(segments: list[tuple], fps: float, dst: Path, channels: int = 1) -> None:
     """PCM audio for the whole master: each segment (a bumper's audio, the finished mix; None = silence) padded or cut
     to exactly its frames' duration, sample boundaries placed cumulatively so nothing drifts. Encoded once later."""
     sr = 48000
@@ -287,7 +287,9 @@ def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, c
     cmd = ["ffmpeg", "-v", "error", "-y"]
     g, labels, done, k = [], [], 0, 0
     total = 0
-    for path, frames in segments:
+    for segment in segments:
+        path, frames = segment[:2]
+        start_frame = int(segment[2]) if len(segment) > 2 else 0
         total += frames
         end = round(total * sr / fps)
         ns, done = end - done, end
@@ -295,9 +297,10 @@ def join_audio(segments: list[tuple[Path | None, int]], fps: float, dst: Path, c
             cmd += ["-i", str(path)]
         else:
             cmd += ["-f", "lavfi", "-i", f"anullsrc=r={sr}:cl={layout}"]
+        start_sample = round(start_frame * sr / fps)
         g.append(
             f"[{k}:a]aresample={sr},aformat=sample_fmts=flt:sample_rates={sr}:channel_layouts={layout},"
-            f"apad,atrim=end_sample={ns},asetpts=N/SR/TB[a{k}]"
+            f"apad,atrim=start_sample={start_sample}:end_sample={start_sample + ns},asetpts=N/SR/TB[a{k}]"
         )
         labels.append(f"[a{k}]")
         k += 1

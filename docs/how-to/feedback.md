@@ -30,6 +30,7 @@ Copy ids (and, to be safe, `rev` and `key`) from `work/draft/review.json`:
 | `cut:` (a kept piece) | cuts its sentences (`edits.json` `cut`, and out of `keep`) | nothing: reject it, or keep a removed sentence |
 | `removed:` (a sentence left out) | keeps it (`keep`, and out of `cut`) | nothing |
 | `chapter:` | drops it from the chapter list (no chapters left: `plan.chapters = false`) | `title` |
+| `intro:` | sets `intro.place = "start"` | — |
 | `caption:` | hides the cue (`captions` `{t, hide}`) | `text` |
 | `graphic:<kind>:` | hides the card (`graphics` `{kind, anchor, hide}`) | `params` (merged into the card's text), `hold` (seconds), `place` (`top-left`, `top-right`, `bottom-left`, `bottom-right`, `top-center`, `bottom-center`, `center`) |
 | `overlay:<kind>:` | turns the owner stage off (`profile` `"<owner>.enabled": false`): every overlay of that stage | `params`: keys of the owner's profile section, e.g. `{"style": "circle"}` (again for every overlay of that stage) |

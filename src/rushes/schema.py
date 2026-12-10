@@ -769,6 +769,14 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"minimum": 0, "maximum": 255},
         ),
     },
+    "intro": {
+        "place": (
+            S,
+            "Where the intro sting plays: start keeps the existing head placement; after_hook opens on a complete "
+            "spoken hook, then inserts the sting at a sentence and word boundary (falling back to start for a short edit).",
+            {"enum": ["start", "after_hook"]},
+        ),
+    },
     "render": {
         "width": (I, "Master width in pixels.", {"minimum": 16, "maximum": 7680}),
         "height": (I, "Master height in pixels.", {"minimum": 16, "maximum": 4320}),

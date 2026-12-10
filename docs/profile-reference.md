@@ -301,6 +301,12 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `busy` | number | 0..1 | Share of strong-edge pixels behind the caption above which the spot counts as busy UI (screen content only). |
 | `halo_above` | number | 0..255 | Mean background luma (0-255) behind the caption above which it gets a soft dark halo instead of the plain outline. |
 
+## [intro]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `place` | string | `start`, `after_hook` | Where the intro sting plays: start keeps the existing head placement; after_hook opens on a complete spoken hook, then inserts the sting at a sentence and word boundary (falling back to start for a short edit). |
+
 ## [render]
 
 | Key | Type | Allowed | What it does |

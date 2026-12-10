@@ -23,6 +23,7 @@ decision            reject                                               change
 ``ambience:``       ``profile["sound.ambience"] = "none"``               (not supported: ``sound.ambience``)
 ``broll:``          ``broll`` ``{insert, t, hide}`` (the broll stage     (not supported)
                     leaves that span out)
+``intro:``          ``profile["intro.place"] = "start"``                (not supported)
 ==================  ===================================================  ===============================================
 
 Notes at output times and free text are never applied: they are listed for the agent driving Rushes (``for_agent``),
@@ -49,6 +50,7 @@ SECTION["overlay"] = "overlays"
 SECTION["move"] = "moves"
 SECTION |= {"music": "sound", "ambience": "sound", "sfx": "sound"}
 SECTION["broll"] = "broll"
+SECTION["intro"] = "intro"
 CHANGE_FIELDS = {
     "cuts": (),
     "removed": (),
@@ -59,6 +61,7 @@ CHANGE_FIELDS = {
     "moves": (),
     "sound": (),
     "broll": (),
+    "intro": (),
 }
 ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place")
 CONFLICT = "changed since you reviewed it"
@@ -257,6 +260,10 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
         prof[k] = v
         ed["profile"] = dict(sorted(prof.items()))
         return [{"path": f"profile.{k}", "op": "set", "value": v, "scope": scope}], None
+    if sec == "intro":
+        ed.setdefault("profile", {})["intro.place"] = "start"
+        ed["profile"] = dict(sorted(ed["profile"].items()))
+        return [{"path": "profile.intro.place", "op": "set", "value": "start"}], None
     if sec == "broll":  # a veto in take time: the broll stage leaves out that insert's span anchored there
         if act != "reject":
             return [], "a B-roll span takes only approve or reject"

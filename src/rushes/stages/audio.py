@@ -166,6 +166,7 @@ def splice(
                 dst,
             ]
         )
+        _insert_timeline_gaps(dst, pieces)
         return
     import soundfile as sf  # noqa: PLC0415
 
@@ -176,7 +177,23 @@ def splice(
 
         x, sr = signal.resample_poly(x, 48000, sr).astype(np.float32), 48000
     y = splice_pcm(x, sr, pieces, mode=joins, crossfade_ms=crossfade_ms, fade_ms=fade_ms, words=words)
+    gaps = [max(0, round((float(b["out0"]) - float(a["out1"])) * sr)) for a, b in zip(pieces, pieces[1:])]
+    for i, n in reversed([(i, n) for i, n in enumerate(gaps) if n]):
+        at = sum(round((float(p["src1"]) - float(p["src0"])) * sr) for p in pieces[: i + 1])
+        y = np.concatenate((y[:at], np.zeros(n, np.float32), y[at:]))
     sf.write(str(dst), y, sr, subtype="FLOAT")
+
+
+def _insert_timeline_gaps(path: Path, pieces: list[dict]) -> None:
+    """Insert silence where EDL output pieces are separated (the render replaces an intro gap with the sting audio)."""
+    import soundfile as sf  # noqa: PLC0415
+
+    x, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    gaps = [max(0, round((float(b["out0"]) - float(a["out1"])) * sr)) for a, b in zip(pieces, pieces[1:])]
+    for i, n in reversed([(i, n) for i, n in enumerate(gaps) if n]):
+        at = sum(round((float(p["src1"]) - float(p["src0"])) * sr) for p in pieces[: i + 1])
+        x = np.concatenate((x[:at], np.zeros((n, x.shape[1]), np.float32), x[at:]))
+    sf.write(str(path), x, sr, subtype="FLOAT")
 
 
 def loudnorm_2pass(src: Path, dst: Path, I: float, TP: float, pre: str = "") -> dict:
