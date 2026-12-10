@@ -216,7 +216,7 @@
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="stage" onpointermove={boxMove} onpointerup={boxUp}>
             {#if source === 'ba'}
-              <BeforeAfter take={s.take} profile={s.profile} stage={baStage} at={t} />
+              <BeforeAfter take={s.take} profile={s.profile} stage={baStage} at={t} onstage={(n) => (baStage = n)} />
             {:else}
               <!-- svelte-ignore a11y_media_has_caption -->
               <video

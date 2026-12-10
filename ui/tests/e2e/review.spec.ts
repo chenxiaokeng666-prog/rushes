@@ -48,3 +48,14 @@ test('direction box proposes an edit before it is applied', async ({ page }) => 
   await page.getByRole('button', { name: 'Propose' }).click();
   await expect(page.getByText('direction: Tighter cut in the intro')).toBeVisible();
 });
+
+test('before / after without the stage pictures shows the server reason, the fix, and the master instead', async ({ page }) => {
+  await page.getByRole('tab', { name: 'Before / after' }).click();
+  await page.getByLabel('Stage to compare').selectOption('skin');
+  const why = page.getByRole('status').filter({ hasText: 'work/mezz is removed' });
+  await expect(why).toBeVisible();
+  await expect(why).toContainText('render.keep_mezzanine=true');
+  await why.getByRole('button', { name: 'Compare with the master instead' }).click();
+  await expect(page.getByLabel('Stage to compare')).toHaveValue('render');
+  await expect(page.getByRole('slider', { name: 'Before / after wipe' })).toBeVisible();
+});

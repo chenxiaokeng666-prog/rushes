@@ -401,6 +401,9 @@ route('GET', '/media/{take}/{profile}/beforeafter/{stage}', (req, res, p, url) =
   const viewName = url.searchParams.get('view') ?? 'side';
   const dir = path.join(runDir(p.take, p.profile), 'mock', 'beforeafter');
   const f = path.join(dir, `${p.stage}-${viewName}.png`);
+  if (p.stage === 'skin')
+    // The mock's skin pictures stand for a real run whose passed master removed work/mezz: answer as the server does.
+    return fail(res, 404, 'serve media', 'not_there', 'skin picture for piece 3 (work/mezz is removed after a passed master)', 'rushes run <take> --force --only skin --set render.keep_mezzanine=true');
   if (!exists(f)) return fail(res, 404, 'serve media', 'usage', `no picture for ${p.stage}`, 'stages with a picture: skin, bokeh, render');
   sendFile(req, res, f);
 });

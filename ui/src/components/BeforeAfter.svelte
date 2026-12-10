@@ -2,7 +2,9 @@
   import { app } from '../lib/app.svelte';
   import { fmtTime } from '../lib/runModel';
 
-  let { take, profile, stage, at, compact = false }: { take: string; profile: string; stage: string; at: number; compact?: boolean } = $props();
+  let {
+    take, profile, stage, at, compact = false, onstage,
+  }: { take: string; profile: string; stage: string; at: number; compact?: boolean; onstage?: (stage: string) => void } = $props();
 
   // Ask for a new pair only when the playhead rests (a request extracts frames with ffmpeg).
   let t = $state(0);
@@ -13,7 +15,7 @@
   });
   let wipe = $state(50);
   let loaded = $state(0);
-  let failed = $state<string | null>(null);
+  let failed = $state<{ message: string; fix: string } | null>(null);
   const h = $derived(compact ? 360 : 720);
   const before = $derived(app.client.beforeAfter(take, profile, stage, t, 'before', h));
   const after = $derived(app.client.beforeAfter(take, profile, stage, t, 'after', h));
@@ -22,8 +24,21 @@
     loaded = 0;
     failed = null;
   });
-  function onerr() {
-    failed = `No before / after for ${stage} at ${fmtTime(t, true)}.`;
+  // An <img> error carries no body: ask once more with fetch to show the server's reason and fix
+  // (on a real run the stage pictures are removed once the master passes; the server says how to keep them).
+  async function onerr() {
+    const url = after;
+    const fallback = { message: `No before / after for ${stage} at ${fmtTime(t, true)}.`, fix: '' };
+    if (failed) return;
+    failed = fallback;
+    try {
+      const r = await fetch(url, { headers: { Accept: 'application/json' } });
+      if (r.ok || url !== after) return;
+      const env = await r.json();
+      if (env?.error?.message) failed = { message: env.error.message, fix: env.error.fix ?? '' };
+    } catch {
+      /* keep the plain message */
+    }
   }
   function key(e: KeyboardEvent) {
     if (e.key === 'ArrowLeft') wipe = Math.max(0, wipe - 5);
@@ -41,7 +56,15 @@
 
 <div class="ba" class:compact data-stage={stage}>
   {#if failed}
-    <p class="msg">{failed}</p>
+    <div class="stack empty" role="status">
+      <div class="why">
+        <p class="m">{failed.message}</p>
+        {#if failed.fix}<p class="fix">To keep them: <code class="mono">{failed.fix}</code></p>{/if}
+        {#if onstage && stage !== 'render'}
+          <button class="btn sm" onclick={() => onstage('render')}>Compare with the master instead</button>
+        {/if}
+      </div>
+    </div>
   {:else}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="stack" class:ready={loaded >= 2} onpointerdown={drag} onpointermove={drag}>
@@ -66,5 +89,9 @@
   .tag.l { left: 8px; }
   .tag.r { right: 8px; }
   .cover { position: absolute; inset: 0; border-radius: 0; }
-  .msg { color: var(--c-muted); font-size: var(--fs-sm); padding: 10px; background: var(--c-raised); border-radius: var(--r-md); }
+  .empty { display: grid; place-items: center; cursor: default; background: var(--c-raised); }
+  .why { max-width: 70%; text-align: center; display: grid; gap: 10px; justify-items: center; }
+  .why .m { color: var(--c-text); font-size: var(--fs-sm); margin: 0; }
+  .why .fix { color: var(--c-muted); font-size: var(--fs-xs); margin: 0; }
+  .why code { word-break: break-all; }
 </style>
