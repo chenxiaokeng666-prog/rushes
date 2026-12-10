@@ -240,7 +240,7 @@
                 </div>
               {/each}
             {/if}
-            <span class="srcchip chip">{source === 'ba' ? `before / after · ${baStage}` : source === 'draft' && draftOk ? 'draft' : 'master'}</span>
+            {#if source !== 'ba'}<span class="srcchip chip">{source === 'draft' && draftOk ? 'draft' : 'master'}</span>{/if}
           </div>
           <div class="ctrl">
             <button class="btn icon play" onclick={toggle} aria-label={playing ? 'Pause' : 'Play'} disabled={source === 'ba'}><Icon name={playing ? 'pause' : 'play'} /></button>
