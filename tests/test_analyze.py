@@ -591,6 +591,8 @@ def test_face_scans_follow_stable_role_order_after_parallel_proxy_decode(ctx_fac
         return out
 
     monkeypatch.setattr(A, "_proxy", delayed_proxy)
+    # two decodes must run at once whatever the host's core count (a 4-core runner allows one by default)
+    monkeypatch.setattr(A, "analysis_workers", lambda ctx: 2)
     try:
         assert run_stage(ctx, load_stages()["analyze"])
     finally:
