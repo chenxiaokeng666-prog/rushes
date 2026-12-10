@@ -97,6 +97,15 @@ def output_fps(edl: dict, ing: dict | None = None) -> float:
     return float(edl.get("out_fps") or edl.get("fps") or (ing or {}).get("fps") or 30.0)
 
 
+def intro_frame_range(edl: dict) -> tuple[int, int] | None:
+    """The after-hook sting's output frame range, reading its duration only from the EDL placement decision."""
+    intro = edl.get("intro") or {}
+    if intro.get("place") != "after_hook":
+        return None
+    a = int(intro["at_frame"])
+    return a, a + int(intro["frames"])
+
+
 # Older EDLs named the main rush "primary"; pieces now carry the ingest role ("main", "cam").
 RUSH_ALIASES = {"primary": "main"}
 

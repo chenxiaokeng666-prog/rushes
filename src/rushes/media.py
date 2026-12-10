@@ -110,6 +110,36 @@ def cfr_filter(fps: float) -> str:
     return f"fps={r.numerator}/{r.denominator}"
 
 
+def conformed_frame_count(path: str | Path, fps: float) -> int:
+    """Frames produced by the same CFR conform used by every picture renderer.
+
+    Decode timestamps are authoritative: a container duration can include a longer audio stream, and VFR frame
+    timestamps do not in general reduce to ``round(stream_duration * fps)``.
+    """
+    progress = out(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            path,
+            "-map",
+            "0:v:0",
+            "-vf",
+            cfr_filter(fps),
+            "-an",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            "-f",
+            "null",
+            "-",
+        ]
+    )
+    frames = [int(x) for x in re.findall(r"(?m)^frame=(\d+)$", progress)]
+    return frames[-1] if frames else 0
+
+
 # colour space -> (primaries, transfer, scale matrix name); the defaults when only the matrix is tagged
 _SPACES = {
     "bt709": ("bt709", "bt709", "bt709"),

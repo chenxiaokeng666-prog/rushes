@@ -17,7 +17,17 @@ from pathlib import Path
 
 from .. import redact as redact_mod
 from ..hardware import EncoderChoice
-from ..media import Colour, audio_streams, cfr_filter, count_frames, fps_rational, output_colour, probe, video_stream
+from ..media import (
+    Colour,
+    audio_streams,
+    cfr_filter,
+    conformed_frame_count,
+    count_frames,
+    fps_rational,
+    output_colour,
+    probe,
+    video_stream,
+)
 from ..pipeline import StageFailed
 from ..stages.picture import fit_chain
 from . import ff
@@ -252,6 +262,7 @@ def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: P
     colour and pixel format. A YUV clip is converted from its own matrix (its tags, or the HD/SD convention when
     untagged), an RGB one with the master's. Returns its frame count (counted, not assumed)."""
     S = sources
+    planned = conformed_frame_count(src, S.fps)
     W, H = S.width, S.height
     vs = video_stream(probe(src)) or {}
     conv = S.col.to_rgb_overlay()
@@ -275,6 +286,12 @@ def conform_bumper(src: Path, sources: WindowSources, enc: EncoderChoice, dst: P
     if n <= 0:
         tmp.unlink(missing_ok=True)
         raise StageFailed(f"{src.name} has no video frames")
+    if n != planned:
+        tmp.unlink(missing_ok=True)
+        raise StageFailed(
+            f"conforming {src.name} wrote {n} frames; the shared CFR count is {planned}",
+            kind="gate_failed",
+        )
     tmp.replace(dst)
     return n
 

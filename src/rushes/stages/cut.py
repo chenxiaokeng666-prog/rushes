@@ -20,7 +20,7 @@ from .. import trims as trimlib
 from ..artifacts import read_artifact, write_artifact
 from ..intro import place_intro
 from ..lint import chapters as lint_chapters
-from ..media import probe, video_stream
+from ..media import conformed_frame_count, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..timeline import frame_pieces, from_dicts, to_output
 from ..util import jload, log, run, stderr_of, which
@@ -524,15 +524,16 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
         kept = {s["id"] for s in sents if any(p["src0"] - 0.01 <= s["t0"] and s["t1"] <= p["src1"] + 0.01 for p in pieces)}
     intro = None
     intro_file = str(ctx.p("render.intro") or "")
-    if ctx.p("intro.place", "start") == "after_hook" and intro_file:
+    if ctx.p("intro.place", "after_hook") == "after_hook" and intro_file:
         ip = Path(intro_file).expanduser()
         if not ip.exists():
             raise StageFailed(f"intro clip not found: {ip}", fix="fix render.intro or set it to an empty string")
         pr = probe(ip)
         if video_stream(pr) is None:
             raise StageFailed(f"intro clip has no video stream: {ip}")
-        duration = float(pr.get("format", {}).get("duration") or 0.0)
-        intro_frames = max(1, round(duration * out_fps))
+        intro_frames = conformed_frame_count(ip, out_fps)
+        if intro_frames <= 0:
+            raise StageFailed(f"intro clip has no video frames after conforming to {out_fps:g} fps: {ip}")
         salience = jload(ctx.w("salience.json")) if ctx.w("salience.json").exists() else None
         pieces, intro = place_intro(words, sents, pieces, out_fps, intro_frames, requested="after_hook", salience=salience)
         total = max(p["out1"] for p in pieces)
@@ -592,7 +593,7 @@ def _cut_inputs(ctx: Ctx) -> list[Path]:
         for f in ("ingest.json", "words.json", "sentences.json", "flags.json", "plan.json", "transcribe.json", "voice.wav")
     ]
     files += [ctx.w("salience.json"), ctx.take / "edits.json"]
-    if ctx.p("intro.place", "start") == "after_hook" and ctx.p("render.intro"):
+    if ctx.p("intro.place", "after_hook") == "after_hook" and ctx.p("render.intro"):
         files.append(Path(str(ctx.p("render.intro"))).expanduser())
     return files
 

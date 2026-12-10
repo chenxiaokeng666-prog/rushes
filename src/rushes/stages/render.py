@@ -33,7 +33,7 @@ from ..render.compose import (
 )
 from ..render.moves_io import load_segments, moves_input
 from ..render.windows import Window, limit_runs, split_windows
-from ..timeline import from_dicts, output_fps
+from ..timeline import from_dicts, intro_frame_range, output_fps
 from ..util import log
 
 RENDER_DIR = "render"  # work/render/: window parts, the joined picture, filter scripts
@@ -42,9 +42,10 @@ MAX_RUNS = 8  # pieces (open decoders) per window part
 
 def _without_intro_gap(windows: list[Window], intro: dict | None, fps: float) -> list[Window]:
     """Split composite windows around an after-hook sting and leave its frames for the conformed intro part."""
-    if not intro or intro.get("place") != "after_hook":
+    span = intro_frame_range({"intro": intro})
+    if span is None:
         return windows
-    a, b = int(intro["at_frame"]), int(intro["at_frame"]) + int(intro["frames"])
+    a, b = span
     out = []
     for w in windows:
         for x, y in ((w.f0, min(w.f1, a)), (max(w.f0, b), w.f1)):
@@ -209,7 +210,8 @@ def window_path(
         done = sum(n for _, n in parts)  # windows are most of the work; the delivery encode is the last fifth
         ctx.events.progress(fraction=0.8 * done / max(1, edit_frames), piece=i, pieces=len(windows), frames=done)
     mix = master_audio(ctx)
-    audio_segments: list[tuple] = [(mix, edit_frames)]
+    timeline_frames = round(float(edl["runtime"]) * f)
+    audio_segments: list[tuple] = [(mix, timeline_frames)]
     bumper_frames = intro_frames = timeline_intro_frames = 0
     for role, clip in _bumpers(ctx):  # intro/outro: lossless parts at the head/tail, audio joined as PCM
         n = conform_bumper(clip, sources, enc, rd / f"{role}.mkv")
@@ -223,11 +225,9 @@ def window_path(
                         kind="gate_failed",
                         fix="re-run cut so the intro duration and output frame rate are current",
                     )
-                a, b = int(intro_decision["at_frame"]), int(intro_decision["at_frame"]) + n
+                a, b = intro_frame_range(edl) or (0, 0)
                 k = sum(w.f1 <= a for w in windows)
                 parts.insert(k, (rd / f"{role}.mkv", n))
-                total = round(float(edl["runtime"]) * fps)
-                audio_segments = [(mix, a, 0), (clip, n, 0), (mix, total - b, b)]
                 timeline_intro_frames = n
             else:
                 intro_frames = n

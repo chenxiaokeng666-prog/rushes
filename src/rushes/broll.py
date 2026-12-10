@@ -171,7 +171,8 @@ def plan(
     for s in sentences or []:
         for i in range(int(s["w0"]), int(s["w1"]) + 1):
             sent_of[i] = int(s["id"])
-    joins = [p.out0 for p in pieces[1:]]
+    joins = sorted({edge for a, b in zip(pieces, pieces[1:]) for edge in (a.out1, b.out0)})
+    gaps = [(a.f1, b.f0) for a, b in zip(pieces, pieces[1:]) if b.f0 > a.f1]
     ch_starts = sorted(float(ch["t"]) for ch in chapters or [])
 
     def chapter_end(t: float) -> float:
@@ -193,6 +194,7 @@ def plan(
                 start = f0 / fps
                 end = min(max(end, start + ic["min_s"]), start + ic["max_s"], chapter_end(start), float(runtime))
                 f1 = min(total, round(end * fps))
+                f1 = min([f1, *(a for a, _b in gaps if f0 < a < f1)])
                 cand = {"insert": name, "phrase": phrase, "src": round(w.src, 6), "word_out": round(w.out0, 6)}
                 cand |= {
                     "f0": f0,
@@ -223,7 +225,8 @@ def plan(
     merged: list[dict] = []
     for x in uniq:
         last = next((m for m in reversed(merged) if m["insert"] == x["insert"]), None)
-        if last is not None and x["f0"] <= last["f1"] + round(merge_gap * fps):
+        across_gap = last is not None and any(last["f1"] <= a and b <= x["f0"] for a, b in gaps)
+        if last is not None and not across_gap and x["f0"] <= last["f1"] + round(merge_gap * fps):
             last["f1"] = min(max(last["f1"], x["f1"]), last["f0"] + last["max_f"])
             last["out1"] = round(last["f1"] / fps, 6)
             last.setdefault("merged", []).append(x["id"])

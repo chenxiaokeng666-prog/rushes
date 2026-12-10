@@ -7,7 +7,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from rushes import broll as B
-from rushes.timeline import frame_pieces
+from rushes.timeline import Piece, frame_pieces
 
 FPS = 30.0
 GIS = {"phrases": ["temperature anomal", "the map"], "min_s": 4.0, "max_s": 10.0}
@@ -79,6 +79,32 @@ def test_nearby_spans_of_one_insert_merge_and_spacing_drops_the_rest():
     p = _plan(words, s, [(0.0, 40.0)], merge_gap_s=2.0, min_gap_s=15.0, max_per_min=4)
     assert len(p.spans) == 1 and p.spans[0].get("merged")  # "the map" 2.8 s later merged into the first span
     assert any("min_gap_s" in d["reason"] for d in p.dropped)  # "the map again" 17 s in: too close after the span
+
+
+def test_sting_edges_stop_spans_and_prevent_merging_across_the_gap():
+    words = [
+        {"w": "warming", "t0": 4.0, "t1": 4.3, "i": 0},
+        {"w": "warming", "t0": 5.1, "t1": 5.4, "i": 1},
+    ]
+    sents = _sents(words, [0, 1])
+    pieces = [
+        Piece("main", 0.0, 5.0, 0.0, 5.0, 0, 150),
+        Piece("main", 5.0, 10.0, 6.5, 11.5, 195, 345),
+    ]
+    inserts = {"w": {"phrases": ["warming"], "min_s": 1.0, "max_s": 4.0}}
+    got = B.plan(
+        words,
+        sents,
+        pieces,
+        [],
+        11.5,
+        FPS,
+        inserts,
+        {"merge_gap_s": 2.0, "min_gap_s": 0.0, "max_per_min": 10, "join_guard_s": 0.0, "lead_s": 0.0},
+    )
+    assert [(s["f0"], s["f1"]) for s in got.spans] == [(120, 150), (198, 228)]
+    assert all(not (s["f0"] < 150 and s["f1"] > 150) for s in got.spans)
+    assert all(not (s["f0"] < 195 and s["f1"] > 195) for s in got.spans)
 
 
 def test_max_per_min():
