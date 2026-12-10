@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Fixed: thumbnail hands-off selection hard-rejects mid-syllable and furrowed expressions, strengthens texture-preserving local skin tone evening and matte-edge decontamination, gives every concept real screen context, sources distinct complementary copy from an eight-option model pass, and retries failed frame/crop/copy/grade combinations before warning on the best fallback.
 - Fixed: remote workers keep one model configuration on the GPU at a time (a different one queues, then the old sessions are released), log each job's timings and GPU memory, and keep fp16 when only a few matte-edge pixels differ from fp32.
 - Performance: BiRefNet matte uses a cached, numerics-checked fp16 ONNX model on CUDA, tuned CUDA EP options and I/O binding; optional TensorRT remains off by default.
 - Performance: matte now plans only alpha ranges consumed by visible cut-out overlays or bokeh and supports cache-keyed `matte.stride` keyframes with DIS-flow reconstruction, adaptive exact-frame refinement, and client-side remote proxy thinning.

@@ -372,9 +372,9 @@ presenter_source = "auto"
 templates = ["thumbnail/split", "thumbnail/screen-callout", "thumbnail/text-behind"]
 attempts = 6
 context_zoom = [2.0, 3.0]
-skin_finish = 0.12
+skin_finish = 0.18
 min_phash_distance = 10
-face_range = [0.40, 0.65]
+face_range = [0.40, 0.68]
 min_contrast = 4.5
 
 [shorts]

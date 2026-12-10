@@ -276,7 +276,7 @@ def scorecard(png: Path, words: list[dict], spec: dict) -> dict:
     text = str(spec.get("text") or "")
     want = norm_words(text)
     min_c = float(spec.get("min_contrast", 4.5))
-    lo, hi = (float(v) for v in spec.get("face_range", (0.20, 0.55)))
+    lo, hi = (float(v) for v in spec.get("face_range", (0.40, 0.68)))
     max_words = int(spec.get("max_words", 4))
 
     def readability(width: int, min_glyph: float) -> tuple[float, str]:

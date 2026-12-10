@@ -374,6 +374,21 @@ def _overlaps(a: list[float], b: list[float]) -> bool:
     return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
 
 
+def keep_head_inside(
+    face: list[float], s: float, ox: float, oy: float, W: int, H: int, *, shoulder_crop: bool = False
+) -> tuple[float, float]:
+    """Shift a freely placed cut-out just enough to keep the inferred full head and chin inside safe margins."""
+    x, y, w, h = (float(v) for v in face)
+    left = 0.015 * W - (x - 0.16 * w) * s
+    right = 0.985 * W - (x + 1.16 * w) * s
+    top = 0.02 * H - (y - 0.26 * h) * s
+    bottom_margin = 0.02 if shoulder_crop else 0.06
+    bottom = (1.0 - bottom_margin) * H - (y + h) * s
+    ox = (left + right) / 2 if left > right else float(np.clip(ox, left, right))
+    oy = (top + bottom) / 2 if top > bottom else float(np.clip(oy, top, bottom))
+    return ox, oy
+
+
 def clear_of_face(
     text: str, font: str, tb: dict, face: list[float], W: int, H: int, blocks: list[dict]
 ) -> tuple[dict, list, int]:
@@ -589,33 +604,39 @@ def build(
         s, ox, oy = tucked["s"], tucked["ox"], tucked["oy"]
     else:
         s, ox, oy = transform(frame.size, W, H, face, L.get("face") or {}, free_subject=use_subject)
+        if use_subject and face is not None:
+            ox, oy = keep_head_inside(face, s, ox, oy, W, H, shoulder_crop=spec.get("concept") == "reaction-stat")
     bg_s, bg_ox, bg_oy = transform(frame.size, W, H, None, {})
     bg = place(frame.convert("RGB"), W, H, bg_s, bg_ox, bg_oy)
+    face_out = (
+        [round(face[0] * s + ox, 1), round(face[1] * s + oy, 1), round(face[2] * s, 1), round(face[3] * s, 1)] if face else None
+    )
     marker = None
     if focus is not None and L.get("marker"):
         mx = float(focus[0]) * frame.width * bg_s + bg_ox
         my = float(focus[1]) * frame.height * bg_s + bg_oy
         radius = float((L.get("marker") or {}).get("radius", 0.085)) * H
         line = max(4, round(H * 0.009))
-        d = ImageDraw.Draw(bg)
-        color = hex_rgba(colors["accent"])[:3]
-        d.ellipse((mx - radius, my - radius, mx + radius, my + radius), outline=color, width=line)
         start = (max(0.04 * W, mx - 2.0 * radius), max(0.08 * H, my - 1.65 * radius))
         end = (mx - 0.72 * radius, my - 0.70 * radius)
-        d.line((start, end), fill=color, width=line)
-        ux, uy = end[0] - start[0], end[1] - start[1]
-        norm = max(1.0, float(np.hypot(ux, uy)))
-        ux, uy = ux / norm, uy / norm
-        head = 0.28 * radius
-        left = (end[0] - head * ux + 0.55 * head * uy, end[1] - head * uy - 0.55 * head * ux)
-        right = (end[0] - head * ux - 0.55 * head * uy, end[1] - head * uy + 0.55 * head * ux)
-        d.polygon((end, left, right), fill=color)
-        marker = {"kind": "circle-arrow", "x": round(mx, 1), "y": round(my, 1), "radius": round(radius, 1)}
+        marker_box = [min(start[0], mx - radius), min(start[1], my - radius), 0.0, 0.0]
+        marker_box[2] = max(start[0], mx + radius) - marker_box[0]
+        marker_box[3] = max(start[1], my + radius) - marker_box[1]
+        if not face_out or not _overlaps(marker_box, _pad(face_out, 0.08)):
+            d = ImageDraw.Draw(bg)
+            color = hex_rgba(colors["accent"])[:3]
+            d.ellipse((mx - radius, my - radius, mx + radius, my + radius), outline=color, width=line)
+            d.line((start, end), fill=color, width=line)
+            ux, uy = end[0] - start[0], end[1] - start[1]
+            norm = max(1.0, float(np.hypot(ux, uy)))
+            ux, uy = ux / norm, uy / norm
+            head = 0.28 * radius
+            left = (end[0] - head * ux + 0.55 * head * uy, end[1] - head * uy - 0.55 * head * ux)
+            right = (end[0] - head * ux - 0.55 * head * uy, end[1] - head * uy + 0.55 * head * ux)
+            d.polygon((end, left, right), fill=color)
+            marker = {"kind": "circle-arrow", "x": round(mx, 1), "y": round(my, 1), "radius": round(radius, 1)}
     assets["bg.png"] = workdir / "bg.png"
     bg.save(assets["bg.png"])
-    face_out = (
-        [round(face[0] * s + ox, 1), round(face[1] * s + oy, 1), round(face[2] * s, 1), round(face[3] * s, 1)] if face else None
-    )
     if use_subject:
         sub = place(subject.convert("RGBA"), W, H, s, ox, oy)
         assets["subject.png"] = workdir / "subject.png"

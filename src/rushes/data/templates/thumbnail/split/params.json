@@ -1,9 +1,9 @@
 {
   "name": "thumbnail/split",
   "kind": "thumbnail",
-  "concept": "brand-face",
+  "concept": "screen-grid",
   "licence": "Apache-2.0",
-  "description": "A large centre-left presenter with huge text on the right over a clean dark brand background.",
+  "description": "A large presenter and headline over a zoomed, blurred and dimmed salient card or grid from the real screen.",
   "params": {
     "headline": {
       "type": "string",
@@ -31,6 +31,11 @@
       "lines": 2,
       "align": "right",
       "valign": "center"
+    },
+    "panel": {
+      "side": "right",
+      "from": 0.42,
+      "to": 0.72
     },
     "depth": "flat",
     "tuck": 0.3

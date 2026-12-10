@@ -6,8 +6,9 @@
 2. **Cut out** (`rushes.thumbs.cutout`): the subject of each picked frame through the ``matte`` port on one still,
    when the frame has a face and a matte engine can run; otherwise the candidate is a text layout (the reason is
    recorded).
-3. **Compose** (`rushes.thumbs.layout`) three different concepts: a clean brand surface, a 2--3x chrome-free screen
-   detail with a marker, and a transcript-backed reaction/stat. Text is depth-layered with the real cut-out.
+3. **Compose** (`rushes.thumbs.layout`) three different concepts, all with real screen context: a dimmed card/grid,
+   a 2--3x chrome-free detail with a marker, and a transcript-backed reaction/stat. Text is depth-layered with the
+   real cut-out, whose full face stays inside the canvas with margin.
 4. **Gate** (`rushes.thumbs.score`) face size, chrome, unique copy, OCR at 320/168 px, local contrast and pHash
    distance; a failing concept retries the next frame/crop/copy and records every attempt in ``thumbnails.json``.
    Faces are never generated or restored.
@@ -32,7 +33,7 @@ from ..models import degraded
 from ..pipeline import TAKE_EDITS, Ctx, stage
 from ..templates import BUILTIN_DIR, FONTS_DIR, load_spec, resolve
 from ..templates.lint import lint_template
-from ..thumbs.context import salient_crop, tesseract_available
+from ..thumbs.context import salient_crop, screen_backdrop, tesseract_available
 from ..thumbs.cutout import cutout
 from ..thumbs.layout import build, decode_words, occlusion, public_words
 from ..thumbs.pick import pick_frame_scores, pick_frames
@@ -52,14 +53,51 @@ def _cutout_matte(ctx: Ctx) -> BoundEngine:
     return ctx.engines.select("matte", remote=None)
 
 
-def _cutout_missing(ctx: Ctx, matte: BoundEngine) -> str | None:
+def _worker_models(matte: BoundEngine) -> set[str]:
+    """Registry model ids the selected worker advertises for this matte engine (empty for local/older workers)."""
+    client = getattr(matte.engine, "client", None)
+    if client is None:
+        return set()
+    try:
+        info = (client.health_or_known().get("engines") or {}).get(matte.manifest.id) or {}
+    except (AttributeError, RushesError):
+        return set()
+    return {str(x) for x in info.get("models") or []}
+
+
+def _quality_matte_model(matte: BoundEngine, backend: str) -> str | None:
+    """Best BiRefNet still model: HR when the worker advertises it, portrait everywhere else."""
+    if matte.manifest.id != "matte/birefnet":
+        return None
+    if backend.startswith("remote:") and "birefnet-hr-matting" in _worker_models(matte):
+        return "hr-matting"
+    return "portrait"
+
+
+def _thumbnail_matte_params(ctx: Ctx, matte: BoundEngine) -> dict[str, dict]:
+    """Resolved engine params per backend, upgraded from video-auto to the quality still model."""
+    out = {}
+    for backend in matte.backends:
+        params = matte.params(ctx, backend)
+        model = _quality_matte_model(matte, backend)
+        out[backend] = {**params, **({"model": model} if model else {})}
+    if matte.local is not None:
+        for backend in matte.local.backends:
+            params = matte.local.params(ctx, backend)
+            model = _quality_matte_model(matte.local, backend)
+            out[backend] = {**params, **({"model": model} if model else {})}
+    return out
+
+
+def _cutout_missing(ctx: Ctx, matte: BoundEngine, model: str | None = None) -> str | None:
     """The model id the cut-out's local BiRefNet run needs and does not have (a download fixes it), else None."""
     if matte.manifest.id != "matte/birefnet":
         return None
     from ..engines.matte_birefnet import missing_model  # noqa: PLC0415
 
     local = next((b for b in matte.backends if not b.startswith("remote:")), "cpu")
-    return missing_model(str(matte.params(ctx, local, record=False).get("model") or "auto"), local)
+    chosen = model or str(matte.params(ctx, local, record=False).get("model") or "auto")
+    return missing_model(chosen, local)
 
 
 def _cutout_engine(ctx: Ctx) -> tuple[BoundEngine | None, str | None]:
@@ -72,7 +110,7 @@ def _cutout_engine(ctx: Ctx) -> tuple[BoundEngine | None, str | None]:
         return None, f"no matte engine: {e.message}"
     if matte.backend.startswith("remote:"):
         return matte, None
-    mid = _cutout_missing(ctx, matte)
+    mid = _cutout_missing(ctx, matte, _quality_matte_model(matte, matte.backend))
     if mid and not degraded(ctx, [mid], "thumbnails: no subject cut-out (text layouts only)"):
         return None, f"model {mid} is not downloaded"
     return matte, None
@@ -107,8 +145,10 @@ def _matte_fp_file(ctx: Ctx) -> Path:
     else:
         try:
             bound = _cutout_matte(ctx)
-            changed = bound.resolved_changes(ctx)
-            body = f"matte {bound.fingerprint()} {json.dumps(changed, sort_keys=True)}\n"
+            params = (
+                _thumbnail_matte_params(ctx, bound) if hasattr(bound, "backends") else {"resolved": bound.resolved_changes(ctx)}
+            )
+            body = f"matte {bound.fingerprint()} {json.dumps(params, sort_keys=True)}\n"
         except RushesError as e:
             body = f"matte unavailable:{e.kind}\n"
     f = ctx.w(MATTE_FP)
@@ -252,6 +292,7 @@ def _text_options(ctx: Ctx, T: dict, title: str) -> tuple[list[dict], str | None
         configured = str(T["text"])
     proposed = read_artifact(ctx.w("thumb_text.json"), "thumb_text") if ctx.w("thumb_text.json").exists() else []
     copy = read_artifact(ctx.w("copy.json"), "copy") if ctx.w("copy.json").exists() else {}
+    llm_configured = bool((copy.get("thumb_source") or {}).get("llm_configured"))
     sources = {str(row.get("text") or "").lower(): str(row.get("source") or "rules") for row in copy.get("thumb_scores") or []}
     raw = ([{"text": configured, "source": "configured"}] if configured else []) + [
         {"text": text, "source": sources.get(str(text).lower(), str((copy.get("thumb_source") or {}).get("tier") or "rules"))}
@@ -269,7 +310,9 @@ def _text_options(ctx: Ctx, T: dict, title: str) -> tuple[list[dict], str | None
         if clean.lower() not in {x["text"].lower() for x in out}:
             out.append({"text": clean, "source": row["source"]})
     # Package normally supplies four; this keeps direct stage tests and old cached artifacts deterministic.
-    for text in ("Look closer", "The key detail", "What changed", "The real result", "Before you start"):
+    for text in (
+        () if llm_configured else ("Look closer", "The key detail", "What changed", "The real result", "Before you start")
+    ):
         if len(out) >= 6:
             break
         words = set(re.findall(r"[\w'-]+", text.lower()))
@@ -421,6 +464,8 @@ def thumbnails(ctx: Ctx) -> None:
         log(f"WARNING: thumbnails: {no_frame_reason}; face gates will fail")
     title = _title(ctx)
     texts, configured = _text_options(ctx, T, title)
+    copy_record = read_artifact(ctx.w("copy.json"), "copy") if ctx.w("copy.json").exists() else {}
+    llm_configured = bool((copy_record.get("thumb_source") or {}).get("llm_configured"))
     stat_text, stat_source = quantity_text(transcript, title, int(T["max_words"]))
     B = ctx.profile.section("brand_values")
     family, fdir = str(B.get("font") or ""), str(B.get("font_dir") or "")
@@ -445,9 +490,7 @@ def thumbnails(ctx: Ctx) -> None:
     if face_track and picks:
         matte, matte_reason = _cutout_engine(ctx)
         if matte is not None:
-            matte_params = {backend: matte.params(ctx, backend) for backend in matte.backends}
-            if matte.local is not None:
-                matte_params.update({backend: matte.local.params(ctx, backend) for backend in matte.local.backends})
+            matte_params = _thumbnail_matte_params(ctx, matte)
     base_reason = presenter.get("face_reason") or ("no face in the whole camera take" if not face_track else None)
     if not tesseract_available():
         log("WARNING: thumbnails: pytesseract/Tesseract unavailable; screen chrome and text density use geometry heuristics")
@@ -465,15 +508,21 @@ def thumbnails(ctx: Ctx) -> None:
     min_hash = int(T.get("min_phash_distance", 10))
     for i in range(n):
         name, tdir, spec = tdirs[i % len(tdirs)]
-        concept = str(spec.get("concept") or ("brand-face", "screen-callout", "reaction-stat")[i % 3])
-        llm_active = any(x["source"] in ("local", "hosted") for x in texts)
+        concept = str(spec.get("concept") or ("screen-grid", "screen-callout", "reaction-stat")[i % 3])
+        llm_active = llm_configured or any(x["source"] in ("local", "hosted") for x in texts)
         pool = [x for x in texts if x["source"] != "configured" or (i == 0 and configured_used == 0)]
         if concept != "reaction-stat" and stat_text:
             pool = [x for x in pool if x["text"].lower() != stat_text.lower()]
         if concept == "reaction-stat" and stat_text:
-            matched = next((x for x in texts if x["text"].lower() == stat_text.lower()), None)
-            stat_record = matched or {"text": stat_text, "source": "transcript"}
-            pool = [stat_record, *[x for x in pool if x["text"].lower() != stat_text.lower()]]
+            number = stat_text.split()[0].lower()
+            model_stats = [x for x in pool if x["text"].split() and x["text"].split()[0].lower() == number]
+            if llm_active:
+                stat_record = None
+                pool = model_stats or pool
+            else:
+                matched = next((x for x in texts if x["text"].lower() == stat_text.lower()), None)
+                stat_record = matched or {"text": stat_text, "source": "transcript"}
+                pool = [stat_record, *[x for x in pool if x["text"].lower() != stat_text.lower()]]
         else:
             stat_record = None
         pool = [x for x in pool if " ".join(re.findall(r"[\w$€£%'-]+", x["text"].lower())) not in chosen_texts]
@@ -506,14 +555,14 @@ def thumbnails(ctx: Ctx) -> None:
                                     fpath,
                                     matte,
                                     face_box=face_px,
-                                    skin_strength=float(T.get("skin_finish", 0.12)),
+                                    skin_strength=float(T.get("skin_finish", 0.18)),
                                     accent=brand_accent,
                                     engine_params=matte_params,
                                 )
                             except RushesError as e:
                                 cuts[t] = None
                                 log(f"thumbnails: cut-out at {t:.2f} s failed: {e.message}")
-                                mid = _cutout_missing(ctx, matte)
+                                mid = _cutout_missing(ctx, matte, _quality_matte_model(matte, matte.backend))
                                 if mid:
                                     degraded(ctx, [mid], "thumbnails: no professional subject cut-out")
                         got = cuts[t]
@@ -526,16 +575,24 @@ def thumbnails(ctx: Ctx) -> None:
                             reason = None
                 elif not reason:
                     reason = "no face at this frame"
-            if concept == "screen-callout" and context_t is not None:
+            backdrop_info = None
+            if context_t is not None:
                 bg_path = _grab(str(context_rush), context_t, work / f"main_{context_t:.3f}.png")
                 source = Image.open(bg_path).convert("RGB")
                 lo, hi = min(zooms), max(zooms)
                 zoom = lo + (hi - lo) * (attempt % max(1, attempts)) / max(1, attempts - 1)
-                frame_img, context_info = salient_crop(source, zoom=zoom, aspect=W / H)
+                frame_img, context_info = salient_crop(
+                    source,
+                    zoom=zoom,
+                    aspect=W / H,
+                    grade_variant=attempt % 3,
+                    focus_max_x=0.58 if concept == "screen-callout" else None,
+                )
+                if concept != "screen-callout":
+                    frame_img, backdrop_info = screen_backdrop(frame_img, stat=concept == "reaction-stat")
+                    context_info["backdrop"] = backdrop_info
                 frame_img = frame_img.resize(main_size, Image.LANCZOS)
-                focus = context_info["focus"]
-            elif subject_frame is not None:
-                frame_img = brand_background(main_size, brand_accent, i + attempt)
+                focus = context_info["focus"] if concept == "screen-callout" else None
             else:
                 frame_img = brand_background(main_size, brand_accent, i + attempt)
             if subject is not None and face_px is not None and subject.size != frame_img.size:
@@ -587,9 +644,9 @@ def thumbnails(ctx: Ctx) -> None:
             concept_layout = bool(
                 fb
                 and (
-                    (concept == "brand-face" and fb[0] < 0.50 and tb[0] > 0.60)
+                    (concept == "screen-grid" and fb[0] < 0.50 and tb[0] > 0.60)
                     or (concept == "screen-callout" and fb[0] > 0.62 and tb[0] < 0.62)
-                    or (concept == "reaction-stat" and fb[0] < 0.48 and tb[0] > 0.58)
+                    or (concept == "reaction-stat" and fb[0] > 0.58 and tb[0] < 0.52)
                 )
             )
             configured_ok = text_source != "configured" or configured_used == 0
@@ -607,9 +664,9 @@ def thumbnails(ctx: Ctx) -> None:
                     and occ["first_letter_hidden"] == 0.0
                 ),
                 "no_os_chrome": context_info is None or not context_info["chrome_present"],
-                "screen_context": concept != "screen-callout"
-                or (context_info is not None and 2.0 <= context_info["zoom"] <= 3.0),
-                "screen_grade": concept != "screen-callout" or bool(grade.get("bright") and grade.get("high_contrast")),
+                "screen_context": context_info is not None and 2.0 <= context_info["zoom"] <= 3.0,
+                "screen_grade": bool(grade.get("bright") and grade.get("high_contrast")),
+                "callout_clear": concept != "screen-callout" or scene.get("marker") is not None,
                 "text_2_to_4_words": 2 <= len(normalized.split()) <= int(T["max_words"]),
                 "text_unique": bool(normalized) and normalized not in chosen_texts,
                 "configured_text_once": configured_ok,
@@ -622,7 +679,11 @@ def thumbnails(ctx: Ctx) -> None:
                 and (not signature_distances or min(signature_distances) >= 0.18),
                 "concept_layout": concept_layout,
                 "stat_grounded": concept != "reaction-stat"
-                or (stat_source is not None and NUMBER.match(text.split()[0]) is not None),
+                or (
+                    stat_source is not None
+                    and bool(text.split())
+                    and text.split()[0].lower() == str(stat_text or "").split()[0].lower()
+                ),
             }
             extra_fails = [k for k, ok in gates.items() if not ok]
             card["fails"] = list(dict.fromkeys([*card["fails"], *extra_fails]))
@@ -638,7 +699,7 @@ def thumbnails(ctx: Ctx) -> None:
                 text=text,
                 text_source=text_source,
                 source_t=round(t, 3) if t is not None else None,
-                context_t=round(context_t, 3) if context_t is not None and concept == "screen-callout" else None,
+                context_t=round(context_t, 3) if context_t is not None else None,
                 subject_role=role if scene["layout"] == "subject" else None,
                 cutout=cut_info,
                 face_reason=reason if scene["layout"] == "text" else None,
@@ -678,6 +739,10 @@ def thumbnails(ctx: Ctx) -> None:
         chosen = best[1]
         chosen["attempts"] = history
         chosen["regenerated"] = len(history) - 1
+        if not chosen["pass"]:
+            failed = ", ".join(chosen["fails"])
+            chosen["warning"] = f"all {len(history)} hands-off attempts failed; shipping the best-scoring option ({failed})"
+            log(f"WARNING: thumbnails: slot {i + 1}: {chosen['warning']}")
         cards.append(chosen)
         chosen_hashes.append(chosen["perceptual_hash"])
         chosen_signatures.append(chosen["layout_signature"])
