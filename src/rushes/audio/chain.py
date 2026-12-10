@@ -6,7 +6,9 @@ Voice bus   pre-gain to a -23 LUFS working level (so every threshold below means
             level is above -62 dBFS (DeepFilterNet when installed, else ffmpeg afftdn; reduction capped 4-12 dB, scaled
             to the excess) -> downward expander (2:1, at most -8 dB, threshold 12 dB over the measured room tone) ->
             static EQ (``audio.eq`` bells, flat by default) -> de-esser (band found from the take's own sibilants,
-            acting 6 dB under loud speech or where the band dominates the voice, 3:1, at most -8 dB) -> leveler (RMS 2:1 at the working level, 20/300 ms)
+            acting 6 dB under loud speech or where the band dominates the voice, 3:1, at most -8 dB) -> optional AIR
+            shelf above 10 kHz -> slow VAD-gated speech leveller toward ``audio.level_lra`` -> compressor (RMS 2:1 at
+            the working level, 20/300 ms)
             -> tone match (a high shelf only when the voice came out brighter than its source)
             -> peak catcher (look-ahead limiter 16 dB over the levelled loudness, or less when the true peak needs it) -> linear gain to the target.
 Music bed   (``audio.music``) set ``music_duck_db - duck_db`` under the voice and ducked ``duck_db`` while the voice speaks
@@ -33,6 +35,7 @@ from scipy.ndimage import minimum_filter1d
 
 from ..audiolab import (
     BOOM_CUT,
+    BOOM_SOURCE_RISE,
     HF_CUT,
     LOWMID,
     band_ratio,
@@ -41,7 +44,10 @@ from ..audiolab import (
     limiter_share,
     measure,
     pause_mask,
+    speech_dynamics,
     speech_hf_ratio,
+    speech_level_series,
+    speech_phrases,
 )
 from ..util import log, which
 from .dsp import (
@@ -76,11 +82,21 @@ BED_HEADROOM = 1.0  # dB: with soundscape beds, the most master gain over what t
 SPEECH_PAD = 0.1  # s: speech activity is the words widened by this on each side
 CENTRE_DB = 3.01  # dB: how much lower each channel's level (and peak) sits than the mono voice's
 BELL_LOW = 160.0  # Hz: the warmth bell's lowest centre, above qa's boom band (under 150 Hz)
-BOOM_RISE = 0.2  # dB: the warmth bell lifts the speech share under 150 Hz at most this (qa boom allows 1 over the source)
+BOOM_RISE = 0.2  # dB: reserve for the later de-esser and dynamics stages to reshape the sub-150 share
+BOOM_SAFETY = 0.05  # dB: measurement headroom under the QA boom limits
+BOOM_MAX = -6.0  # dB: default qa.max_boom, overridden internally when the profile changes it
+BOOM_F0 = 110.0  # Hz: only a voice well below a normal male pitch is inherently at risk from the chest bell
+BOOM_LOWMID = -3.0  # dB relative to the whole: the 150-400 Hz band already holds at least half the voice energy
+GUARDED_BELL_MAX = 1.5  # dB: initial easing for a voice that meets either boom-risk test
 SIB_LOW = 4500.0  # Hz: the de-esser band never reaches under this (the presence band stays whole)
 DEESS_REL = -3.0  # dB: the de-esser also acts where its band comes within this of the broadband level (an "s")
 TONE_TOL = 0.5  # dB: tone match leaves the voice alone while it is at most this much brighter than the source
 TONE_MAX = 4.0  # dB: the most the tone-match shelf may take
+AIR_HZ = 10000.0  # Hz: the optional AIR shelf starts above presence
+SPEECH_LEVEL_MAX_DB = 6.0  # dB: gain-riding range in either direction
+SPEECH_LEVEL_MAX_SLOPE = 3.0  # dB/s: slow enough not to ride syllables or pump room tone
+SPEECH_LEVEL_ATTACK = 0.6  # s: toward more gain change
+SPEECH_LEVEL_RELEASE = 1.5  # s: back toward unity
 
 DEFAULTS: dict = {
     "target_lufs": -16.0,
@@ -91,8 +107,11 @@ DEFAULTS: dict = {
     "expander": True,
     "eq": [],
     "deesser": True,
+    "level_lra": 0.0,
+    "air_db": 0.0,
     "tone_match": True,
     "warmth": True,
+    "warmth_guard": True,
     "warmth_shelf_db": 2.0,
     "warmth_mud_cut": True,
     "warmth_saturation": 0.0,
@@ -355,6 +374,122 @@ def deesser(
     }
 
 
+def air_shelf(x: np.ndarray, sr: int, gain_db: float, hz: float = AIR_HZ) -> tuple[np.ndarray, dict]:
+    """A gentle high shelf for air above 10 kHz, after de-essing; the 2-5 kHz presence band stays flat."""
+    if gain_db <= 0:
+        return x, {"hz": float(hz), "db": 0.0}
+    y = signal.sosfilt(highshelf_sos(float(hz), float(gain_db), sr), x).astype(np.float32)
+    return y, {"hz": float(hz), "db": float(gain_db)}
+
+
+def _phrase_mask(n: int, sr: int, words: Words) -> np.ndarray:
+    """Sample-rate speech phrases: nearby word spans share one continuous gain ride."""
+    active = np.zeros(n, bool)
+    for a, b in speech_phrases(words):
+        active[max(0, round(a * sr)) : min(n, max(round(b * sr), round(a * sr) + 1))] = True
+    return active
+
+
+def _rate_limited_gain(target: np.ndarray, step_s: float) -> np.ndarray:
+    """Slow attack/release smoothing followed by an exact dB/s slew bound."""
+    out = np.zeros(len(target), np.float64)
+    state = 0.0
+    max_step = SPEECH_LEVEL_MAX_SLOPE * step_s
+    for i, want in enumerate(target.tolist()):
+        tau = SPEECH_LEVEL_ATTACK if abs(want) > abs(state) else SPEECH_LEVEL_RELEASE
+        smooth = np.exp(-step_s / tau) * state + (1 - np.exp(-step_s / tau)) * want
+        state += float(np.clip(smooth - state, -max_step, max_step))
+        out[i] = state
+    return out
+
+
+def speech_leveller(
+    x: np.ndarray,
+    sr: int,
+    words: Words | None,
+    target_lra: float,
+    max_db: float = SPEECH_LEVEL_MAX_DB,
+) -> tuple[np.ndarray, dict]:
+    """Slow, VAD-gated gain riding toward a speech-only LRA target.
+
+    The detector uses three seconds of K-weighted active speech and ignores long pauses. It only reduces excess LRA
+    (an already-even voice is not expanded), caps the ride at ``+-max_db``, and moves at no more than 3 dB/s. Words up
+    to 0.5 seconds apart form a phrase with one continuous ride; gain returns to unity inside each phrase edge and
+    samples outside confirmed timed phrases are copied exactly. Without word timings, levelling is skipped.
+    """
+    if not words:
+        return x.astype(np.float32, copy=True), {
+            "target_lra": float(target_lra),
+            "before_lra": 0.0,
+            "after_lra": 0.0,
+            "gain_min_db": 0.0,
+            "gain_max_db": 0.0,
+            "max_slope_db_s": 0.0,
+            "attack_s": SPEECH_LEVEL_ATTACK,
+            "release_s": SPEECH_LEVEL_RELEASE,
+            "skipped": "no word timings; speech not confirmed",
+        }
+    before = speech_dynamics(x, sr, words)
+    lra = float(before["voice_lra"])
+    base_info = {
+        "target_lra": float(target_lra),
+        "before_lra": lra,
+        "gain_min_db": 0.0,
+        "gain_max_db": 0.0,
+        "max_slope_db_s": 0.0,
+        "attack_s": SPEECH_LEVEL_ATTACK,
+        "release_s": SPEECH_LEVEL_RELEASE,
+    }
+    if target_lra <= 0 or lra <= target_lra or not len(x):
+        return x.astype(np.float32, copy=True), base_info | {"after_lra": lra}
+
+    centres, level = speech_level_series(x, sr, words)
+    if not len(level):
+        return x.astype(np.float32, copy=True), base_info | {"after_lra": lra}
+    strength = 1.0 - float(target_lra) / lra
+    desired = np.clip((np.median(level) - level) * strength, -float(max_db), float(max_db))
+
+    control_s = 0.01
+    count = max(1, -(-len(x) // max(1, round(control_s * sr))))
+    times = (np.arange(count) + 0.5) * control_s
+    target = np.interp(times, centres, desired, left=0.0, right=0.0)
+    active = _phrase_mask(len(x), sr, words)
+    control_active = active[np.minimum((times * sr).astype(int), len(active) - 1)]
+    target[~control_active] = 0.0
+    control = _rate_limited_gain(target, control_s)
+    duration = len(x) / sr
+    inside = times < duration
+    gain = np.interp(
+        np.arange(len(x)) / sr,
+        np.concatenate(([0.0], times[inside], [duration])),
+        np.concatenate(([0.0], control[inside], [0.0])),
+    )
+
+    # Anchor every phrase to 0 dB at both edges. The distance cap has exactly the same slope as the slew limiter, and
+    # gain is identically zero outside confirmed timed phrases.
+    edges = np.flatnonzero(np.diff(np.concatenate([[False], active, [False]]).astype(np.int8)))
+    gain[~active] = 0.0
+    for a, b in edges.reshape(-1, 2):
+        distance = np.minimum(np.arange(b - a), np.arange(b - a)[::-1]) / sr
+        cap = SPEECH_LEVEL_MAX_SLOPE * distance
+        gain[a:b] = np.sign(gain[a:b]) * np.minimum(np.abs(gain[a:b]), cap)
+    gain = np.clip(gain, -float(max_db), float(max_db))
+
+    y = x.astype(np.float32, copy=True)
+    y[active] *= np.asarray(undb(gain[active]), dtype=np.float32)
+    one_ms = max(1, round(0.001 * sr))
+    sampled = gain[::one_ms]
+    slope = float(np.max(np.abs(np.diff(sampled))) / (one_ms / sr)) if len(sampled) > 1 else 0.0
+    after = speech_dynamics(y, sr, words)
+    info = base_info | {
+        "after_lra": float(after["voice_lra"]),
+        "gain_min_db": round(float(gain.min()), 2),
+        "gain_max_db": round(float(gain.max()), 2),
+        "max_slope_db_s": round(slope, 3),
+    }
+    return y, info
+
+
 def voice_f0(x: np.ndarray, sr: int, frame_s: float = 0.04, fmin: float = 70.0, fmax: float = 400.0) -> float | None:
     """The voice's median fundamental (Hz): normalised autocorrelation of each loud frame (within 25 dB of the loudest
     10 %), its first peak between ``fmin`` and ``fmax`` taken when it is at least 0.5 (voiced), parabolic-interpolated.
@@ -400,10 +535,16 @@ def warmth(
     ref: np.ndarray | None = None,
     f0: float | None = None,
     mud_max: float = 4.0,
+    guard: bool = True,
+    max_boom: float = BOOM_MAX,
 ) -> tuple[np.ndarray, dict]:
     """Body without boom or mud (on by default: ``audio.warmth``): a broad bell (Q 0.8) of ``shelf_db`` on the chest,
-    centred at 1.25 x the voice's median f0 (``voice_f0``; 120-200 Hz; 150 with ``bell_reason`` recorded when there is
-    no measurable pitch), so a low voice gets it lower; then, with ``mud_cut``, a
+    centred at 1.25 x the voice's median f0 (``voice_f0``; 160-200 Hz; 160 with ``bell_reason`` recorded when there is
+    no measurable pitch). With ``guard``, every tentative bell is measured. A voice is guarded when its pitch is under
+    110 Hz, its 150-400 Hz share is already above -3 dB, its source or tentative output exceeds ``max_boom``, or the
+    tentative output rises over 1 dB above the source under 150 Hz. The guarded bell is reduced until the finished
+    sub-150 Hz share is safely inside either QA limit: the absolute cap or the source-relative allowance. Its local
+    contribution also stays under 0.2 dB, reserving room for the later dynamics stages. Then, with ``mud_cut``, a
     bell at 300 Hz takes back any 150-400 Hz energy (relative to the whole band, speech frames) that sits more than 1 dB
     over the source ``ref`` (or over the input when no ``ref``), at most ``mud_max`` dB. The high-pass already removed
     the rumble under it."""
@@ -413,16 +554,64 @@ def warmth(
     reasons = []
     if not f0:  # no pitch to centre on (too few voiced frames): the middle of the chest range, and say so
         reasons.append(f"no measurable pitch (fewer than 5 voiced frames): the default centre, {BELL_LOW:g} Hz")
-    if shelf_db:  # never boomier: a bell that lifts the share under 150 Hz by more than BOOM_RISE is eased
-        b0 = band_ratio(_speech_of(x, sr), sr, 0.0, BOOM_CUT)  # the bell's own lift, over its input
-        b1 = band_ratio(_speech_of(y, sr), sr, 0.0, BOOM_CUT)
-        if b0 is not None and b1 is not None and b1 - b0 > BOOM_RISE:
-            eased = round(float(shelf_db) * BOOM_RISE / (b1 - b0), 2)
-            reasons.append(
-                f"bell eased from {float(shelf_db):g} to {eased:g} dB: it lifted the share under 150 Hz by {b1 - b0:.1f} dB"
+    speech = _speech_of(x, sr)
+    lowmid = band_ratio(speech, sr, *LOWMID)
+    low_voice = f0 is not None and f0 < BOOM_F0
+    body_heavy = lowmid is not None and lowmid > BOOM_LOWMID
+    input_boom = band_ratio(speech, sr, 0.0, BOOM_CUT) if guard and shelf_db else None
+    source_boom_ratio = (
+        band_ratio(_speech_of(x if ref is None else ref, sr), sr, 0.0, BOOM_CUT) if input_boom is not None else None
+    )
+    b1 = band_ratio(_speech_of(y, sr), sr, 0.0, BOOM_CUT) if input_boom is not None else None
+    source_rise = b1 - source_boom_ratio if source_boom_ratio is not None and b1 is not None else None
+    source_boom = source_boom_ratio is not None and source_boom_ratio > max_boom
+    output_boom = b1 is not None and b1 > max_boom - BOOM_SAFETY
+    excess_rise = source_rise is not None and source_rise > BOOM_SOURCE_RISE - BOOM_SAFETY
+    at_risk = low_voice or body_heavy or source_boom or output_boom or excess_rise
+    if guard and shelf_db and at_risk:
+        eased = min(float(shelf_db), GUARDED_BELL_MAX) if low_voice or body_heavy or source_boom else float(shelf_db)
+
+        def bell_at(gain: float) -> tuple[np.ndarray, float | None]:
+            candidate = x if gain == 0 else signal.sosfilt(peaking_sos(hz, 0.8, gain, sr), x).astype(np.float32)
+            boom = band_ratio(_speech_of(candidate, sr), sr, 0.0, BOOM_CUT)
+            return candidate, boom
+
+        def boom_safe(boom: float) -> bool:
+            qa_safe = boom <= max_boom - BOOM_SAFETY or (
+                source_boom_ratio is not None and boom - source_boom_ratio <= BOOM_SOURCE_RISE - BOOM_SAFETY
             )
+            local_safe = input_boom is not None and boom - input_boom <= BOOM_RISE - BOOM_SAFETY
+            return qa_safe and local_safe
+
+        candidate, candidate_boom = bell_at(eased)
+        candidate_ok = candidate_boom is not None and boom_safe(candidate_boom)
+        if candidate_boom is not None and not candidate_ok:
+            lo, hi = 0.0, eased
+            for _ in range(12):
+                mid = (lo + hi) / 2
+                _candidate, mid_boom = bell_at(mid)
+                if mid_boom is not None and boom_safe(mid_boom):
+                    lo = mid
+                else:
+                    hi = mid
+            eased = np.floor(lo * 100) / 100
+            candidate, candidate_boom = bell_at(eased)
+        eased = float(eased)
+        if eased < float(shelf_db):
+            risks = []
+            if low_voice:
+                risks.append(f"f0 {f0:g} Hz is below {BOOM_F0:g} Hz")
+            if body_heavy:
+                risks.append(f"150-400 Hz share is {lowmid:g} dB")
+            if source_boom:
+                risks.append(f"source share under 150 Hz is {source_boom_ratio:g} dB, over the {max_boom:g} dB cap")
+            elif output_boom:
+                risks.append(f"the tentative bell put the share under 150 Hz at {b1:g} dB, over the {max_boom:g} dB cap")
+            if excess_rise:
+                risks.append(f"the tentative chain lifted the share under 150 Hz by {source_rise:.1f} dB")
+            reasons.append(f"bell eased from {float(shelf_db):g} to {eased:g} dB: " + "; ".join(risks))
             shelf_db = eased
-            y = signal.sosfilt(peaking_sos(hz, 0.8, shelf_db, sr), x).astype(np.float32)
+            y = candidate
     info: dict = {"f0_hz": f0, "bell_hz": round(hz, 1), "bell_db": float(shelf_db), "mud_db": 0.0}
     if reasons:
         info["bell_reason"] = "; ".join(reasons)
@@ -734,6 +923,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
     warn: list[str] = []
     x = _finite(x, "input", S)
     src_hf = speech_hf_ratio(x, sr)
+    tone_ref = src_hf
     x_in = x
     rep: dict = {"chain": "voice", "in": measure(voice, words or None), "stages": S, "steps": steps, "warnings": warn}
     target, tp = float(C["target_lufs"]), float(C["true_peak"])
@@ -797,7 +987,15 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
         x = _finite(eq(x, sr, C["eq"]), "eq", S)
         steps.append("eq " + ", ".join(f"{f:g} Hz Q{q:g} {g:+g} dB" for f, q, g in C["eq"]))
     if C.get("warmth"):
-        x, w = warmth(x, sr, float(C["warmth_shelf_db"]), bool(C["warmth_mud_cut"]), ref=x_in)
+        x, w = warmth(
+            x,
+            sr,
+            float(C["warmth_shelf_db"]),
+            bool(C["warmth_mud_cut"]),
+            ref=x_in,
+            guard=bool(C["warmth_guard"]),
+            max_boom=float(C.get("max_boom", BOOM_MAX)),
+        )
         x = _finite(x, "warmth", S)
         sat, par = float(C["warmth_saturation"]), float(C["warmth_parallel"])
         if sat > 0:
@@ -814,12 +1012,34 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path, beds_fn: BedsFn | N
         x, S["deesser"] = deesser(x, sr)
         x = _finite(x, "de-esser", S)
         steps.append(f"de-esser {S['deesser']['band'][0]}-{S['deesser']['band'][1]} Hz")
+    air_db = float(C.get("air_db", 0.0))
+    if air_db > 0:
+        x, S["air"] = air_shelf(x, sr, air_db)
+        x = _finite(x, "air shelf", S)
+        # Tone matching still corrects accidental brightness, but treats this explicit top-octave lift as intentional.
+        air_ref, _ = air_shelf(x_in, sr, air_db)
+        tone_ref = speech_hf_ratio(air_ref, sr)
+        steps.append(f"air shelf {air_db:+g} dB at {AIR_HZ / 1000:g} kHz")
+    level_lra = float(C.get("level_lra", 0.0))
+    if level_lra > 0:
+        x, S["speech_leveller"] = speech_leveller(x, sr, words, level_lra)
+        x = _finite(x, "speech leveller", S)
+        if reason := S["speech_leveller"].get("skipped"):
+            message = f"speech leveller skipped: {reason}"
+            steps.append(message)
+            warn.append(message)
+            log("audio: WARNING: " + message)
+        else:
+            steps.append(
+                f"speech leveller to {level_lra:g} LU LRA, {S['speech_leveller']['gain_min_db']:+g} to "
+                f"{S['speech_leveller']['gain_max_db']:+g} dB"
+            )
     if C["compress"]:
         x, S["leveler"] = leveler(x, sr, WORK_LUFS)
         x = _finite(x, "leveler", S)
-        steps.append(f"leveler RMS 2:1 at {WORK_LUFS:.0f} dBFS")
+        steps.append(f"compressor RMS 2:1 at {WORK_LUFS:.0f} dBFS")
     if C.get("tone_match", True):
-        x, S["tone_match"] = tone_match(x, sr, src_hf)
+        x, S["tone_match"] = tone_match(x, sr, tone_ref)
         x = _finite(x, "tone match", S)
         if S["tone_match"]["shelf_db"]:
             steps.append(f"tone match: high shelf {S['tone_match']['shelf_db']:+.1f} dB at {HF_CUT * 0.8 / 1000:g} kHz")
