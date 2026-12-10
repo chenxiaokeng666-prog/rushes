@@ -240,6 +240,24 @@
      "type": "number",
      "description": "A pause longer than this (s) also ends a sentence once it has 4+ words.",
      "minimum": 0
+    },
+    "verbatim": {
+     "type": "string",
+     "description": "Ask the recogniser to keep fillers (uh, um) with a disfluent initial prompt. auto = on when cut.fillers, cut.repeats or cut.false_starts is remove.",
+     "enum": [
+      "auto",
+      "on",
+      "off"
+     ]
+    },
+    "align": {
+     "type": "string",
+     "description": "Word times: ctc = force-align the words on the audio (wav2vec2-base-960h on onnxruntime, English; rushes models fetch wav2vec2-base-960h-onnx); none = the recogniser's times; auto = ctc when word-level trims are on and the model is fetched.",
+     "enum": [
+      "auto",
+      "ctc",
+      "none"
+     ]
     }
    }
   },
@@ -359,6 +377,54 @@
      "description": "Warn when there are more jump cuts per minute than this.",
      "minimum": 0,
      "maximum": 600
+    },
+    "fillers": {
+     "type": "string",
+     "description": "Filler sounds inside kept sentences (uh, um, er; per language): remove = cut them at word boundaries (needs aligned word times, see transcribe.align); keep = list them in work/trims.json only.",
+     "enum": [
+      "keep",
+      "remove"
+     ]
+    },
+    "repeats": {
+     "type": "string",
+     "description": "Immediate repeats (\"the the\"): keep or remove.",
+     "enum": [
+      "keep",
+      "remove"
+     ]
+    },
+    "false_starts": {
+     "type": "string",
+     "description": "False starts (an abandoned phrase restarted: \"if you are, if you have\"): keep or remove.",
+     "enum": [
+      "keep",
+      "remove"
+     ]
+    },
+    "filler_words": {
+     "type": "array",
+     "description": "Extra words that count as fillers for this speaker (e.g. \"basically\"); the built-in lists hold sounds only.",
+     "items": {
+      "type": "string"
+     }
+    },
+    "max_false_start_words": {
+     "type": "integer",
+     "description": "Longest abandoned run (words) that counts as a false start.",
+     "minimum": 1,
+     "maximum": 12
+    },
+    "min_trim": {
+     "type": "number",
+     "description": "Word-level removals shorter than this (s) are not worth a cut and stay.",
+     "minimum": 0
+    },
+    "min_gap": {
+     "type": "number",
+     "description": "Quiet (s) left at a word-level join, half on each side, so the words do not run together.",
+     "minimum": 0,
+     "maximum": 1
     }
    }
   },
@@ -613,6 +679,15 @@
     "enabled": {
      "type": "boolean",
      "description": "Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, bokeh and cut-out camera overlays; heavy (see matte.engine)."
+    },
+    "refine": {
+     "type": "string",
+     "description": "Experimental, off by default: on the benchmark clip it does not lower bokeh_band_range (worse on the benchmark windows) and leaves visible seams and carved holes on the head, hands and shoulders. Alpha refinement before the matte is stored: colour = re-estimate the soft band from the local subject and background colours of the frame (for coarse, low-resolution mattes); off = the engine's alpha as it is; auto = colour over a coarse engine (matte/mediapipe), off over every other (BiRefNet's alphas and cache keys stay as they were).",
+     "enum": [
+      "auto",
+      "off",
+      "colour"
+     ]
     },
     "engine": {
      "type": "string",

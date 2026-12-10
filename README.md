@@ -17,6 +17,7 @@ You steer every decision alongside the agent, or hand it the whole run.</p>
 </p>
 
 <p align="center">
+  <a href="#examples">Examples</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#profiles">Profiles</a> ·
   <a href="#tools-per-stage">Tools</a> ·
@@ -25,7 +26,7 @@ You steer every decision alongside the agent, or hand it the whole run.</p>
 </p>
 
 > [!NOTE]
-> **Demo coming soon:** a before/after clip made from public-domain footage goes here. Until then, `examples/sample-take/`
+> **Example videos coming soon:** see [Examples](#examples). Until then, `examples/sample-take/`
 > is a 51-second CC0 take with deliberate retakes, filler and long pauses; Rushes turns it into a 29-second captioned
 > master, a vertical short and thumbnails in about a minute on a laptop CPU.
 
@@ -34,6 +35,20 @@ pip install rushes                                  # Python 3.11+, needs ffmpeg
 rushes doctor                                       # what your machine can accelerate
 rushes run examples/sample-take --profile talking-head
 ```
+
+## Examples
+
+Three full videos, each edited by Rushes from about ten minutes of free public raw footage, one per format.
+Each is linked to its unedited source and licence.
+
+<!-- Placeholder: each slot gets an embedded video (thumbnail linked to the video), the profile used,
+     raw minutes in vs. minutes out, and an attribution line copied from the footage's SOURCE.md. -->
+
+| | Format | Profile | Video | Source footage and licence |
+|---|---|---|---|---|
+| 1 | _coming soon_ | | | _attribution goes here_ |
+| 2 | _coming soon_ | | | _attribution goes here_ |
+| 3 | _coming soon_ | | | _attribution goes here_ |
 
 ## What it is
 
@@ -135,10 +150,10 @@ target_lufs = -14.0
 
 | Built-in profile | For |
 |---|---|
-| `talking-head` | one person talking to camera |
-| `screen-tutorial` | screen recording with voice-over, optional webcam picture-in-picture |
+| `talking-head` | one person talking to camera; removes fillers and false starts inside sentences |
+| `screen-tutorial` | screen recording with voice-over, optional webcam picture-in-picture; removes fillers and false starts |
 | `vlog` | handheld footage with speech, looser pacing |
-| `short-vertical` | 9:16 short-form, punchy pacing, word-highlight captions |
+| `short-vertical` | 9:16 short-form, punchy pacing, word-highlight captions; removes fillers and false starts |
 | `podcast-2cam` | two-person podcast (v0.1: wide shot only, camera switching on the roadmap) |
 | `gameplay` | commentary over game capture (v0.1: silence tightening and captions) |
 

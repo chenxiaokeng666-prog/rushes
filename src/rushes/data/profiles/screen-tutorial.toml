@@ -1,7 +1,7 @@
 # screen-tutorial: a screen recording with narration, optionally with a camera in the corner.
 description = "Screen recording with voice-over, optional webcam picture-in-picture"
 extends = "base"
-changelog = ["0.1: initial built-in profile", "0.2: camera overlay and the graphics lower third on"]
+changelog = ["0.1: initial built-in profile", "0.2: camera overlay and the graphics lower third on", "0.3: cut.fillers and cut.false_starts = remove (word-level trims)"]
 
 [ingest]
 cam = "*cam*"
@@ -9,6 +9,8 @@ cam = "*cam*"
 [cut]
 max_pause = 0.9            # viewers need a beat to read the screen
 post_roll = 0.45
+fillers = "remove"         # word-level trims (v0.3): each stays a vetoable trim: decision
+false_starts = "remove"
 
 [picture]
 layout = "pip"             # falls back to single when no camera file is found

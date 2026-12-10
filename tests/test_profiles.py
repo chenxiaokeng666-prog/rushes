@@ -125,6 +125,43 @@ def test_bokeh_without_matte_is_a_profile_error():
     assert not P.validate(P.load("talking-head", overrides=["bokeh.enabled=true", "matte.enabled=true"]))
 
 
+MEDIAPIPE_BOKEH = ["bokeh.enabled=true", "matte.enabled=true", 'matte.engine="matte/mediapipe"']
+
+
+def test_bokeh_over_mediapipe_warns_not_errors():
+    """Blur over the coarse CPU matte risks the bokeh_band_range gate: a warning that names the gate and the fix, never
+    a profile error (the profile loads and validates)."""
+    prof = P.load("talking-head", overrides=MEDIAPIPE_BOKEH)
+    assert not P.validate(prof)
+    ws = P.warnings(prof)
+    assert len(ws) == 1
+    w = ws[0]
+    assert "bokeh_band_range" in w and "matte/mediapipe" in w
+    assert "matte/birefnet" in w and "GPU" in w and "remote worker" in w
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        ["bokeh.enabled=true", "matte.enabled=true"],  # birefnet (the default engine)
+        ["bokeh.enabled=false", "matte.enabled=true", 'matte.engine="matte/mediapipe"'],  # no blur: the matte is fine
+        [],
+    ],
+)
+def test_no_bokeh_warning_over_birefnet_or_without_bokeh(overrides):
+    assert P.warnings(P.load("talking-head", overrides=overrides)) == []
+
+
+def test_profile_validate_json_carries_the_warning(capsys):
+    from rushes.cli import main
+
+    rc = main(["profile", "validate", "talking-head", *[x for o in MEDIAPIPE_BOKEH for x in ("--set", o)], "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert rc == 0 and env["ok"] is True and env["data"]["errors"] == []
+    assert any("bokeh_band_range" in w for w in env["warnings"])
+    assert env["data"]["warnings"] == env["warnings"]
+
+
 # ---- PF7: long-form loudness comes from the platform file --------------------------------------------------------------
 
 
@@ -177,3 +214,12 @@ def test_platform_word_is_the_only_string_allowed(tmp_path):
     (tmp_path / "bad.toml").write_text('[audio]\ntarget_lufs = "loud"\n')
     errs = P.validate(P.load("bad", [str(tmp_path)], validate_it=False))
     assert any("audio.target_lufs" in e for e in errs)
+
+
+def test_turning_refine_on_warns():
+    from rushes.profiles import load, warnings
+
+    prof = load("talking-head", overrides=["matte.enabled=true", "matte.refine=colour"])
+    assert any("matte.refine = colour" in w and "experimental" in w for w in warnings(prof))
+    off = load("talking-head", overrides=["matte.enabled=true"])
+    assert not any("matte.refine" in w for w in warnings(off))
