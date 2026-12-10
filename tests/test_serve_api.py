@@ -1,5 +1,6 @@
 """rushes serve: the guard over HTTP, confinement, CLI parity, sign-off, feedback 501, data, open-folder."""
 
+import asyncio
 import json
 import os
 import shutil
@@ -76,6 +77,50 @@ def test_token_by_header_query_and_cookie(root):
     assert "HttpOnly" in r.headers["set-cookie"] and "SameSite=Lax" in r.headers["set-cookie"]
     assert r.headers["referrer-policy"] == "no-referrer" and r.headers["x-content-type-options"] == "nosniff"
     assert c.get("/api/takes").status_code == 200  # the cookie now carries it
+
+
+@pytest.mark.parametrize("rotate_before_guard", [False, True])
+def test_live_server_reloads_rotated_token(root, tmp_path, monkeypatch, rotate_before_guard):
+    from rushes.serve import main as serve_main
+    from rushes.serve.app import Guard
+
+    monkeypatch.setenv("RUSHES_DATA", str(tmp_path / "user-data"))
+    old = serve_main.server_token(root)
+    path = serve_main.token_path(root)
+    cfg = Config(root=root, token=old, token_file=path, hosts=allowed_hosts("127.0.0.1", PORT), port=PORT)
+    new = serve_main.server_token(root, new=True) if rotate_before_guard else None
+
+    async def app(_scope, _receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    guard = Guard(app, cfg)
+
+    async def request(token):
+        sent = []
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/takes",
+            "query_string": b"",
+            "headers": [(b"host", f"127.0.0.1:{PORT}".encode()), (b"authorization", f"Bearer {token}".encode())],
+        }
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        await guard(scope, receive, send)
+        return next(message["status"] for message in sent if message["type"] == "http.response.start")
+
+    if new is None:
+        assert asyncio.run(request(old)) == 200
+        new = serve_main.server_token(root, new=True)
+
+    assert asyncio.run(request(old)) == 401
+    assert asyncio.run(request(new)) == 200
 
 
 def test_cookie_is_named_per_port(root):
@@ -184,6 +229,93 @@ def test_profile_must_be_a_name(root):
     for p in ("../x", "x.toml", "/etc/passwd"):
         r = c.get("/api/takes/take1/status", params={"profile": p}, headers=AUTH)
         assert r.status_code == 400 and r.json()["error"]["kind"] == "usage", p
+
+
+def test_status_without_profile_uses_running_run(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Run, Runs
+
+    newest = root / "take1" / "_rushes" / "vlog"
+    running = root / "take1" / "_rushes" / "screen-tutorial"
+    newest.mkdir(parents=True)
+    running.mkdir()
+    os.utime(newest, (200, 200))
+    os.utime(running, (100, 100))
+    runs = Runs(root)
+    run = Run("live", "take1", "screen-tutorial", running.resolve(), [])
+    runs._runs[run.run_id] = run
+
+    assert select_status_profile("take1", root / "take1", runs, None) == "screen-tutorial"
+
+
+def test_status_without_profile_uses_run_lock_held_by_another_process(root):
+    from rushes.cache import RunLock
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Runs
+
+    active = root / "take1" / "_rushes" / "screen-tutorial"
+    newest = root / "take1" / "_rushes" / "vlog"
+    active.mkdir(parents=True)
+    newest.mkdir()
+    os.utime(active, (100, 100))
+    os.utime(newest, (200, 200))
+
+    with RunLock(active):
+        os.utime(active, (100, 100))
+        assert select_status_profile("take1", root / "take1", Runs(root), None) == "screen-tutorial"
+
+
+def test_status_without_profile_ignores_stale_unlocked_lock_file(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Runs
+
+    stale = root / "take1" / "_rushes" / "screen-tutorial"
+    newest = root / "take1" / "_rushes" / "vlog"
+    stale.mkdir(parents=True)
+    newest.mkdir()
+    (stale / ".lock").write_text("123")
+    os.utime(stale, (100, 100))
+    os.utime(newest, (200, 200))
+
+    assert select_status_profile("take1", root / "take1", Runs(root), None) == "vlog"
+
+
+def test_status_without_profile_excludes_exited_in_memory_run(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Run, Runs
+
+    exited = root / "take1" / "_rushes" / "screen-tutorial"
+    newest = root / "take1" / "_rushes" / "vlog"
+    exited.mkdir(parents=True)
+    newest.mkdir()
+    os.utime(exited, (100, 100))
+    os.utime(newest, (200, 200))
+    runs = Runs(root)
+    run = Run("exited", "take1", "screen-tutorial", exited.resolve(), [], exited=True)
+    runs._runs[run.run_id] = run
+
+    assert select_status_profile("take1", root / "take1", runs, None) == "vlog"
+
+
+def test_status_without_profile_uses_most_recent_run_folder(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Runs
+
+    old = root / "take1" / "_rushes" / "talking-head"
+    newest = root / "take1" / "_rushes" / "vlog"
+    old.mkdir(parents=True)
+    newest.mkdir()
+    os.utime(old, (100, 100))
+    os.utime(newest, (200, 200))
+
+    assert select_status_profile("take1", root / "take1", Runs(root), None) == "vlog"
+
+
+def test_status_without_profile_uses_default_when_take_has_no_run(root):
+    from rushes.serve.app import select_status_profile
+    from rushes.serve.runs import Runs
+
+    assert select_status_profile("take1", root / "take1", Runs(root), None) == "talking-head"
 
 
 def test_preview_only_media_under_out_or_work(root):

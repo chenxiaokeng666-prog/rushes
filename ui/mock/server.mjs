@@ -12,6 +12,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { statusProfile } from './status-profile.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -343,8 +344,9 @@ function takeOk(res, take, profile = 'talking-head') {
 const prof = (url) => url.searchParams.get('profile') ?? 'talking-head';
 
 route('GET', '/api/takes/{take}/status', (req, res, p, url) => {
-  if (!takeOk(res, p.take, prof(url))) return;
-  const f = path.join(runDir(p.take, prof(url)), 'state.json');
+  const profile = statusProfile(ROOT, runs, p.take, url);
+  if (!takeOk(res, p.take, profile)) return;
+  const f = path.join(runDir(p.take, profile), 'state.json');
   return exists(f) ? send(res, 200, env('status', schedStatus(readJson(f)))) : fail(res, 404, 'status', 'usage', 'no run yet', `rushes run ${p.take}`);
 });
 // The same reviewed keys as serve (rushes.setkeys.SAFE_SET_KEYS; tests/test_ui_mock_keys.py keeps them equal).
