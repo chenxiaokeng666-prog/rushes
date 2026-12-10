@@ -12,7 +12,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { PROFILE_QUESTIONS, profileDraft, profileSlug, validateSaveBody } from './profile-builder.mjs';
+import { PROFILE_QUESTIONS, profileDraft, profileSlug, validateDraftBody, validateSaveBody } from './profile-builder.mjs';
 import { statusProfile } from './status-profile.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -343,7 +343,9 @@ route('GET', '/api/profile/questions', (req, res) => send(res, 200, env('profile
 route('POST', '/api/profile/draft', async (req, res) => {
   const b = await body(req);
   if (!b) return fail(res, 400, 'profile draft', 'usage', 'bad JSON', 'send a JSON body');
-  send(res, 200, env('profile draft', profileDraft('answers' in b ? b.answers : b)));
+  const draft = validateDraftBody(b);
+  if (draft.error) return fail(res, 400, 'profile draft', 'usage', draft.error, 'send an object of profile answers');
+  send(res, 200, env('profile draft', profileDraft(draft.answers)));
 });
 route('POST', '/api/profile/save', async (req, res) => {
   const b = await body(req);

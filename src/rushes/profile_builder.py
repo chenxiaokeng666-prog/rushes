@@ -7,6 +7,7 @@ base, and validated with the normal profile validator before TOML is returned.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -297,8 +298,165 @@ def user_profiles_dir() -> Path:
     return Path.home() / ".config" / "rushes" / "profiles"
 
 
+_PROFILE_DIR_FD_SUPPORTED = (
+    os.name != "nt"
+    and all(function in os.supports_dir_fd for function in (os.open, os.link, os.unlink, os.rename, os.stat))
+    and os.stat in os.supports_follow_symlinks
+)
+
+
+def _supports_profile_dir_fd() -> bool:
+    """Whether every dir-fd operation used by the hardened POSIX publisher is available."""
+    return _PROFILE_DIR_FD_SUPPORTED
+
+
+def _write_profile_file(path: Path, text: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            raise ProfileBuilderError("Could not create a private regular temporary profile")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            fd = -1
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _rename_noreplace(
+    source: str | Path,
+    destination: str | Path,
+    *,
+    src_dir_fd: int | None = None,
+    dst_dir_fd: int | None = None,
+) -> bool:
+    """Use Linux renameat2 when available; return false when the primitive is unsupported."""
+    if _is_windows():
+        return False
+    try:
+        import ctypes  # noqa: PLC0415
+
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except (AttributeError, OSError):
+        return False
+    source_fd = -100 if src_dir_fd is None else src_dir_fd
+    destination_fd = -100 if dst_dir_fd is None else dst_dir_fd
+    result = renameat2(
+        source_fd,
+        os.fsencode(source),
+        destination_fd,
+        os.fsencode(destination),
+        1,  # RENAME_NOREPLACE
+    )
+    if result == 0:
+        return True
+    error = ctypes.get_errno()
+    if error == errno.EEXIST:
+        raise FileExistsError(error, os.strerror(error), destination)
+    unsupported = {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP}
+    if hasattr(errno, "EOPNOTSUPP"):
+        unsupported.add(errno.EOPNOTSUPP)
+    if error in unsupported:
+        return False
+    raise OSError(error, os.strerror(error), destination)
+
+
+def _publish_with_path_lock(temporary: Path, candidate: Path, slug: str) -> None:
+    """No genuine no-replace primitive here (no hard links, no renameat2): refuse rather than risk overwriting a
+    profile another writer creates between a check and a replacing rename."""
+    raise ProfileBuilderError(
+        f"Could not save profile '{slug}': this filesystem supports neither hard links nor an atomic no-replace "
+        "rename, so a new profile cannot be published safely here; save to another folder"
+    )
+
+
+def _publish_no_replace_by_path(temporary: Path, candidate: Path, slug: str) -> None:
+    try:
+        os.link(temporary, candidate, follow_symlinks=False)
+        return
+    except FileExistsError as e:
+        raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+    except OSError:
+        pass
+    try:
+        if _is_windows():
+            os.rename(temporary, candidate)
+            return
+        if _rename_noreplace(temporary, candidate):
+            return
+        _publish_with_path_lock(temporary, candidate, slug)
+    except FileExistsError as e:
+        raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+
+
+def _save_profile_by_path(root: Path, filename: str, slug: str, text: str, overwrite: bool) -> None:
+    """Publish without dir-fd operations, for Windows and Python/platform combinations that lack them."""
+    candidate = root / filename
+    temporary = root / f".{slug}.{secrets.token_hex(12)}.tmp"
+    try:
+        _write_profile_file(temporary, text)
+        if overwrite:
+            os.replace(temporary, candidate)
+            return
+        _publish_no_replace_by_path(temporary, candidate, slug)
+    except ProfileExistsError:
+        raise
+    except OSError as e:
+        raise ProfileBuilderError(f"Could not save profile '{slug}': {e.strerror or e}") from e
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _publish_with_dir_fd_lock(temporary: str, filename: str, slug: str, directory_fd: int) -> None:
+    """No genuine no-replace primitive here (no hard links, no renameat2): refuse rather than risk overwriting a
+    profile another writer creates between a check and a replacing rename."""
+    raise ProfileBuilderError(
+        f"Could not save profile '{slug}': this filesystem supports neither hard links nor an atomic no-replace "
+        "rename, so a new profile cannot be published safely here; save to another folder"
+    )
+
+
+def _publish_no_replace_by_dir_fd(temporary: str, filename: str, slug: str, directory_fd: int) -> None:
+    try:
+        os.link(
+            temporary,
+            filename,
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+            follow_symlinks=False,
+        )
+        return
+    except FileExistsError as e:
+        raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+    except OSError:
+        pass
+    try:
+        if _rename_noreplace(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd):
+            return
+        _publish_with_dir_fd_lock(temporary, filename, slug, directory_fd)
+    except FileExistsError as e:
+        raise ProfileExistsError(f"Profile '{slug}' already exists") from e
+
+
 def save_profile(given: dict[str, Any], *, overwrite: bool = False, directory: Path | None = None) -> Path:
-    """Atomically publish a validated draft with mode 0644 inside one opened profiles directory."""
+    """Atomically publish a validated draft with mode 0644 in the profiles directory."""
     text = build_profile(given)
     slug = profile_slug(given.get("name"))
     root = (directory or user_profiles_dir()).expanduser()
@@ -306,6 +464,9 @@ def save_profile(given: dict[str, Any], *, overwrite: bool = False, directory: P
     root = root.resolve()
     filename = f"{slug}.toml"
     candidate = root / filename
+    if not _supports_profile_dir_fd():
+        _save_profile_by_path(root, filename, slug, text, overwrite)
+        return candidate
     directory_flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
         directory_flags |= os.O_DIRECTORY
@@ -340,13 +501,7 @@ def save_profile(given: dict[str, Any], *, overwrite: bool = False, directory: P
             if overwrite:
                 os.replace(temporary, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             else:
-                os.link(
-                    temporary,
-                    filename,
-                    src_dir_fd=directory_fd,
-                    dst_dir_fd=directory_fd,
-                    follow_symlinks=False,
-                )
+                _publish_no_replace_by_dir_fd(temporary, filename, slug, directory_fd)
         except FileExistsError as e:
             raise ProfileExistsError(f"Profile '{slug}' already exists") from e
         except OSError as e:

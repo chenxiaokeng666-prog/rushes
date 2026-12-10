@@ -147,6 +147,11 @@ export function profileSlug(name) {
   return name.trim().toLowerCase().replace(/[-_ ]+/g, '-');
 }
 
+export function validateDraftBody(body) {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return { error: 'Answers must be a JSON object' };
+  return { answers: 'answers' in body ? body.answers : body, error: null };
+}
+
 export function validateSaveBody(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: 'Answers must be a JSON object' };
   if ('answers' in body) {

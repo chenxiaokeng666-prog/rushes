@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { profileDraft, validateSaveBody } from './profile-builder.mjs';
+import { profileDraft, validateDraftBody, validateSaveBody } from './profile-builder.mjs';
 
 const valid = {
   name: 'My Channel',
@@ -67,4 +67,9 @@ test('mock save validates envelope and overwrite types', () => {
   assert.equal(validateSaveBody({ answers: valid, overwrite: 'yes' }).error, 'overwrite must be true or false');
   assert.match(validateSaveBody({ answers: valid, surprise: true }).error, /unknown profile save field/);
   assert.equal(validateSaveBody({ ...valid, overwrite: false }).answers.name, 'My Channel');
+});
+
+test('mock draft rejects non-object JSON before inspecting the answers envelope', () => {
+  for (const value of ['answers', [], 42, true, false, null])
+    assert.equal(validateDraftBody(value).error, 'Answers must be a JSON object', JSON.stringify(value));
 });

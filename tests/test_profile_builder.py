@@ -1,5 +1,6 @@
 """First-run profile builder: deterministic drafts, reference proposals and CLI flows."""
 
+import errno
 import json
 import os
 import threading
@@ -238,6 +239,87 @@ def test_save_profile_symlink_destination_never_touches_its_target(tmp_path):
     assert destination.is_file() and not destination.is_symlink()
 
 
+def test_save_profile_windows_branch_uses_path_operations(tmp_path, monkeypatch):
+    import rushes.profile_builder as builder
+
+    profiles_dir = tmp_path / "profiles"
+    monkeypatch.setattr(builder, "_supports_profile_dir_fd", lambda: False)
+
+    saved = builder.save_profile(answers(), directory=profiles_dir)
+    assert saved.is_file()
+    with pytest.raises(builder.ProfileExistsError):
+        builder.save_profile(answers(), directory=profiles_dir)
+
+    def unsupported_link(*_args, **_kwargs):
+        raise OSError(errno.ENOTSUP, "no links")
+
+    real_link = os.link
+    monkeypatch.setattr(os, "link", unsupported_link)
+    monkeypatch.setattr(builder, "_is_windows", lambda: True)
+    real_rename = os.rename
+    rename_calls = []
+
+    def windows_rename(src, dst, **kwargs):
+        rename_calls.append((src, dst))
+        assert src.read_text().endswith("\n")
+        assert not dst.exists()
+        return real_rename(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "rename", windows_rename)
+    fallback = builder.save_profile(answers(name="Fallback Profile"), directory=profiles_dir)
+    assert fallback.is_file()
+    assert len(rename_calls) == 1
+    assert rename_calls[0][1] == fallback
+    monkeypatch.setattr(os, "link", real_link)
+
+    builder.save_profile(answers(description="replacement"), overwrite=True, directory=profiles_dir)
+    assert 'description = "replacement"' in saved.read_text()
+    assert sorted(path.suffix for path in profiles_dir.iterdir()) == [".toml", ".toml"]
+
+
+def test_save_profile_path_fallback_uses_rename_noreplace(tmp_path, monkeypatch):
+    import rushes.profile_builder as builder
+
+    profiles_dir = tmp_path / "profiles"
+    monkeypatch.setattr(builder, "_supports_profile_dir_fd", lambda: False)
+    monkeypatch.setattr(builder, "_is_windows", lambda: False)
+    monkeypatch.setattr(os, "link", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "no links")))
+    real_rename = os.rename
+    calls = []
+
+    def rename_noreplace(src, dst, **kwargs):
+        calls.append((src, dst, kwargs))
+        assert src.read_text().endswith("\n")
+        assert not dst.exists()
+        real_rename(src, dst)
+        return True
+
+    monkeypatch.setattr(builder, "_rename_noreplace", rename_noreplace)
+
+    saved = builder.save_profile(answers(), directory=profiles_dir)
+
+    assert saved.is_file()
+    assert calls == [(calls[0][0], saved, {})]
+    assert sorted(path.name for path in profiles_dir.iterdir()) == ["my-channel.toml"]
+
+
+def test_save_profile_failed_locked_rename_leaves_no_destination(tmp_path, monkeypatch):
+    import rushes.profile_builder as builder
+
+    profiles_dir = tmp_path / "profiles"
+    monkeypatch.setattr(builder, "_supports_profile_dir_fd", lambda: False)
+    monkeypatch.setattr(builder, "_is_windows", lambda: False)
+    monkeypatch.setattr(os, "link", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "no links")))
+    monkeypatch.setattr(builder, "_rename_noreplace", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(os, "rename", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError(errno.EIO, "write error")))
+
+    with pytest.raises(builder.ProfileBuilderError, match="Could not save profile"):
+        builder.save_profile(answers(), directory=profiles_dir)
+
+    assert not (profiles_dir / "my-channel.toml").exists()
+    assert list(profiles_dir.iterdir()) == []
+
+
 def test_save_profile_uses_open_directory_when_path_is_swapped(tmp_path, monkeypatch):
     from rushes.profile_builder import save_profile
 
@@ -309,3 +391,25 @@ def test_concurrent_overwrites_publish_only_complete_drafts(tmp_path, monkeypatc
     assert not errors
     assert (profiles_dir / "my-channel.toml").read_text() in expected
     assert sorted(path.name for path in profiles_dir.iterdir()) == ["my-channel.toml"]
+
+
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_save_profile_refuses_without_a_no_replace_primitive(tmp_path, monkeypatch, dir_fd):
+    """No hard links and no renameat2: a new profile is refused (never a check-then-replace race), nothing left over."""
+    import rushes.profile_builder as builder
+
+    profiles_dir = tmp_path / "profiles"
+    if not dir_fd:
+        monkeypatch.setattr(builder, "_supports_profile_dir_fd", lambda: False)
+    monkeypatch.setattr(builder, "_is_windows", lambda: False)
+    monkeypatch.setattr(os, "link", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "no links")))
+    monkeypatch.setattr(builder, "_rename_noreplace", lambda *_args, **_kwargs: False)
+    renamed = []
+    monkeypatch.setattr(os, "rename", lambda *a, **k: renamed.append(a))
+
+    with pytest.raises(builder.ProfileBuilderError, match="no-replace"):
+        builder.save_profile(answers(), directory=profiles_dir)
+
+    assert renamed == []
+    assert not (profiles_dir / "my-channel.toml").exists()
+    assert list(profiles_dir.iterdir()) == []
