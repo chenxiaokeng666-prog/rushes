@@ -834,6 +834,23 @@
       },
       "additionalProperties": false
     },
+    "shorts": {
+      "type": "array",
+      "description": "The Shorts of out/shorts.json (when the shorts stage ran): id short:<h> anchored on the take time of the first sentence, and each crop hold of a reframed Short with its own crop:<h> id.",
+      "items": {
+        "type": "object",
+        "required": [
+          "n",
+          "id",
+          "rev",
+          "key",
+          "anchor",
+          "out0",
+          "out1"
+        ],
+        "additionalProperties": true
+      }
+    },
     "moves": {
       "type": "array",
       "description": "camera moves of the moves stage (work/moves.json), present when it placed any; ids are the stage's own (move:<hash> over kind, rush and the Take time of the first frame)",

@@ -564,12 +564,14 @@ def build_subs(
     placed: list[dict] | None = None,
     rules: Reading | None = None,
     runtime: float | None = None,
+    cx: int | None = None,
 ) -> pysubs2.SSAFile:
     """ASS for the chunks. ``placed`` (one dict per chunk from ``captions_place.place_cues``) gives each cue its own
     baseline and style (``halo`` = wide soft dark glow); without it every cue sits at ``captions.position``. Cue times
     follow ``rules`` (default: the ``[captions]`` keys at 30 fps). The clean style fades a cue in only at the start of a
     chained block and out only at its end: back-to-back cues cut, they never dip. Event edges sit on output frames
-    (``frame_ms``), so the gap libass shows between cues is exactly the frames ``cue_frames`` planned."""
+    (``frame_ms``), so the gap libass shows between cues is exactly the frames ``cue_frames`` planned. ``cx`` centres the
+    block elsewhere than the middle (a Short keeps it clear of the right-hand platform buttons)."""
     C, B = ctx_cfg["captions"], ctx_cfg["brand"]
     rules = rules or reading_rules(C)
     frs = cue_frames(chunks, rules, runtime)
@@ -604,7 +606,7 @@ def build_subs(
         p = placed[ci] if placed else None
         y = int(H * (p["baseline"] if p else C["position"]))
         glow = bool(p) and p.get("style") == "halo"
-        return f"{{\\an2\\pos({W // 2},{y}){blur if glow else ''}}}", "CapHalo" if glow else "Cap"
+        return f"{{\\an2\\pos({W // 2 if cx is None else cx},{y}){blur if glow else ''}}}", "CapHalo" if glow else "Cap"
 
     ass_c = lambda h: f"&H00{h[4:6]}{h[2:4]}{h[0:2]}&"  # noqa: E731  (ASS colours are BGR)
     acc_ass = ass_c((B.get("accent_color") or "#FFFFFF").lstrip("#"))

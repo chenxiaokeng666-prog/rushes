@@ -257,12 +257,18 @@ face_range = [0.20, 0.55]
 min_contrast = 4.5
 
 [shorts]
+enabled = true
 count = 1
 min_s = 20.0
 max_s = 60.0
 width = 1080
 height = 1920
-fit = "blur"
+fit = "reframe"         # the master's picture cropped 9:16 on the face; "blur" letterboxes the source
+group_s = 6.0
+move_s = 0.5
+max_speed = 0.6
+target_lufs = -14.0
+true_peak = -1.0
 
 [publish]
 target = "youtube"

@@ -719,12 +719,36 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
     },
     "shorts": {
+        "enabled": (B, "Cut vertical Shorts from the master (false: none, and qa drops the mezzanine at once).", {}),
         "count": (I, "How many vertical clips to cut from the master (0 = none).", {"minimum": 0, "maximum": 10}),
         "min_s": (F, "Shortest clip (s).", {"minimum": 3}),
         "max_s": (F, "Longest clip (s).", {"minimum": 5}),
         "width": (I, "Clip width.", {"minimum": 16}),
         "height": (I, "Clip height.", {"minimum": 16}),
-        "fit": (S, "How the landscape source fills the vertical frame.", {"enum": ["crop", "blur", "pad"]}),
+        "fit": (
+            S,
+            "How the landscape master fills the vertical frame: reframe = the master's picture (overlays, blur and "
+            "retouch kept) cropped 9:16 on the face, overlays and captions re-placed for vertical; blur = the source "
+            "letterboxed on a blurred fill; crop = a centre crop; pad = bars.",
+            {"enum": ["reframe", "blur", "crop", "pad"]},
+        ),
+        "group_s": (
+            F,
+            "reframe: sentences are grouped until a group lasts this long; the crop holds still per group (s).",
+            {"minimum": 0},
+        ),
+        "move_s": (
+            F,
+            "reframe: shortest eased move between groups (s); on an edit cut the crop reframes instantly.",
+            {"minimum": 0.05},
+        ),
+        "max_speed": (
+            F,
+            "reframe: fastest crop move, in source frame widths per second (a longer ease when needed, else a cut).",
+            {"exclusiveMinimum": 0},
+        ),
+        "target_lufs": (F, "Integrated loudness of each Short (LUFS), renormalised from the master's mix.", {"maximum": 0}),
+        "true_peak": (F, "True-peak ceiling of each Short (dBTP).", {"maximum": 0}),
     },
     "publish": {
         "target": (S, "Where `rushes publish` uploads.", {"enum": ["youtube", "none"]}),
