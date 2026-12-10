@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Fixed: live preview frames read back from a video are made in the background, so they no longer stall a stage (remote matte on long 4K recordings ran at 1-2 fps while the GPU idled).
 - Changed: hands-off is the default in the web UI (runs go straight through; the agent's choices stay visible). Hands-on adds sign-off stops; a level you chose before is kept.
 - Performance: one CPU budget is shared by the stages that run at once and by the decoder, filter, encoder and inference pools inside each stage (`hardware.threads`; thread settings never change cache keys). The analyze proxy decode uses its whole share again (4K analyze about twice as fast as 0.3.0rc1 on the synthetic screen-and-camera bench), face detection in analyze runs in parallel, and each run report records per-stage CPU and GPU utilization (`artifacts/utilization.json`; `rushes bench --utilization`).
 - Project logo: the Rushes mark, wordmark and lockups with favicons, app icons and a link preview image in `docs/assets/brand/` (usage rules in its README). The README header uses the horizontal lockup (white in dark mode); the web UI shows the mark in its header in the theme's text colour and has a favicon that follows the browser's light or dark tab strip, an apple-touch icon and an `og:image`.
