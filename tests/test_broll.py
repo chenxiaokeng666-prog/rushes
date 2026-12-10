@@ -198,3 +198,18 @@ def test_moves_planner_places_no_move_under_a_broll_span():
     assert m["id"] not in {x["id"] for x in under.moves}
     assert {x["id"] for x in under.moves} == {x["id"] for x in base.moves} - {m["id"]}
     assert any("under a B-roll span (broll:abc)" in c["reason"] for c in under.considered)
+
+
+def test_example_nasa_interview_profile_loads_and_validates():
+    from pathlib import Path
+
+    from rushes.profiles import load
+
+    ex = Path(__file__).resolve().parents[1] / "examples" / "profiles"
+    p = load("nasa-interview", extra=[str(ex)], hardware="cpu")
+    assert p.values["ingest.main"] == "cam*" and p.values["camoverlay.enabled"] is True
+    ins = p.values["broll.inserts"]["gistemp"]
+    assert ins["layout"] == "screen+cam" and "temperature anomal" in ins["phrases"]
+    assert p.values["graphics.links"]["temperature anomalies"]["label"] == "GISTEMP data"
+    assert p.values["graphics.lower_third"]["template"] == ""
+    assert "NASA does not endorse Rushes" in p.values["package.description"]

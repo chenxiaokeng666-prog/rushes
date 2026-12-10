@@ -255,3 +255,42 @@ def test_layout_screen_draws_no_card(tmp_path):
     out = _run(tmp_path, _take(tmp_path, layout="screen"), "camoverlay.enabled=true")
     co = read_artifact(out / "work" / "camoverlay.json", "camoverlay")
     assert co["overlays"] == [] and "camera rush" in co["reason"]
+
+
+@ffmpeg_only
+def test_review_pack_lists_the_span_and_a_reject_vetoes_exactly_it(tmp_path, monkeypatch):
+    import json
+
+    from rushes import feedback as fb
+    from rushes.artifacts import read_artifact
+    from rushes.pipeline import Ctx, _input_fps, load_stages
+    from rushes.profiles import load
+    from rushes.review_pack import build
+    from rushes.stages.broll import broll
+
+    monkeypatch.setenv("RUSHES_VALIDATE_ARTIFACTS", "1")
+    take = _take(tmp_path)
+    out = _run(tmp_path, take)
+    sp = read_artifact(out / "work" / "broll.json", "broll")["spans"][0]
+    p = build(out, tmp_path / "pack")
+    assert [e["id"] for e in p["broll"]] == [sp["id"]] and p["counts"]["broll"] == 1
+    assert not any(e.get("owner") == "broll" for e in p["overlays"])  # listed once, as broll:, never as overlay:
+    e = p["broll"][0]
+    doc = {"schema": "rushes.feedback/1", "decisions": [{"id": e["id"], "action": "reject", "rev": e["rev"]}]}
+    r = fb.apply(p, doc, {}, graphics_anchors={})
+    assert r["edits"]["broll"] == [{"insert": "map", "t": round(sp["src"], 3), "hide": True}]
+    assert fb.apply(p, doc, r["edits"], graphics_anchors={})["edits"] == r["edits"]  # idempotent
+    errs = fb.check_entry({"id": e["id"], "action": "change", "params": {}}, fb._index(p))
+    assert errs and "approve or reject" in " ".join(errs)
+
+    ctx = Ctx(take=take, outdir=out, profile=load(str(tmp_path / "br.toml"), hardware="cpu"))
+    st = load_stages()
+    (take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "cut": []}))
+    before = {n: _input_fps(ctx, st[n].input_paths(ctx), n) for n in ("cut", "broll", "graphics")}
+    (take / "edits.json").write_text(json.dumps({"schema": "rushes.edits/2", "cut": [], **r["edits"]}))
+    after = {n: _input_fps(ctx, st[n].input_paths(ctx), n) for n in ("cut", "broll", "graphics")}
+    assert after["broll"] != before["broll"] and after["cut"] == before["cut"] and after["graphics"] == before["graphics"]
+    ctx.stage = "broll"
+    broll(ctx)
+    doc2 = read_artifact(out / "work" / "broll.json", "broll")
+    assert doc2["spans"] == [] and any(d["reason"].startswith(f"vetoed in review ({sp['id']})") for d in doc2["dropped"])

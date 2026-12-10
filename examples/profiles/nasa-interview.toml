@@ -1,0 +1,74 @@
+# Example: an interview (one speaker, full frame) with a data animation laid over it as B-roll.
+# A hybrid of talking-head (the A-roll) and screen-tutorial (the screen B-roll with the speaker in a card over it).
+# Made for the NASA public-domain example take (docs/design/demo-plan.md section 3):
+#   take/cam.mp4             the interview: 4K 29.97 fps, with the voice, black question cards between answers
+#   take/screen-gistemp.mp4  the B-roll: a 30 s global temperature anomaly map, no audio
+# Run with:
+#   rushes run ./take --profile nasa-interview --profile-path examples/profiles
+description = "Example: interview with a data-animation B-roll"
+extends = "talking-head"
+changelog = ["v1: talking-head A-roll + screen B-roll inserts (broll), speaker in the cut-out over the B-roll"]
+
+[ingest]
+main = "cam*"                 # the interview is the A-roll; B-roll files (broll.inserts) never count as main or cam
+
+[cut]
+max_pause = 0.7               # the silent black question cards between answers go with the pauses
+fillers = "remove"
+false_starts = "remove"
+
+[moves]
+style = "subtle"              # slow push-ins and punch-ins on the A-roll only (never under a B-roll span)
+
+[captions]
+burn = true
+
+[matte]
+enabled = true                # the subject matte: the bokeh and the cut-out card over the B-roll use it
+
+[bokeh]
+enabled = true                # the real background stays, softly blurred (full-frame parts: no cut-out)
+strength = 0.5
+
+[camoverlay]
+enabled = true                # used for the B-roll spans: the speaker (the A-roll itself) in the cut-out over the map
+style = "cutout"
+
+[broll]
+enabled = true
+max_per_min = 2.0             # at most two spans start in any minute
+min_gap_s = 20.0              # and at least 20 s of the speaker full frame between two spans
+
+[broll.inserts.gistemp]
+file = "screen-*"             # glob in the take folder
+phrases = ["temperature anomal", "global temperature", "warming", "the map"]
+min_s = 4.0
+max_s = 14.0
+playback = "restart"          # from the clip's start each time ("continue" resumes where the last span stopped)
+overrun = "hold"              # a span longer than the clip holds its last frame ("loop" loops with a crossfade)
+layout = "screen+cam"         # the speaker in the camoverlay card over the B-roll ("screen": the B-roll alone)
+
+[audio]
+# Soundscape: room ambience auto, music only on the intro and outro. The key arrives with the soundscape work:
+# music_where = "bookends"    # (sound.music_where) uncomment once your Rushes has it
+# Warmth: not set here, so it inherits the built-in default.
+
+[graphics]
+enabled = true
+lower_third = { template = "", at = "off", title = "", subtitle = "" }  # no names, no titles, no brand
+link_cards = true
+chapter_cards = false
+end_card = { template = "", title = "", subtitle = "" }
+
+[graphics.links]
+"temperature anomalies" = { label = "GISTEMP data", url = "https://data.giss.nasa.gov/gistemp/" }
+
+[package]
+description = """{lead}
+
+{chapters}
+
+{links}
+
+Footage: NASA Goddard Space Flight Center / Scientific Visualization Studio (public domain). NASA does not endorse Rushes."""
+tags = ["climate", "interview"]

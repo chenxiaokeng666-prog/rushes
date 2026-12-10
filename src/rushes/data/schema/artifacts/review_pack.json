@@ -82,6 +82,10 @@
         "moves": {
           "type": "integer",
           "minimum": 0
+        },
+        "broll": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -924,6 +928,92 @@
           "ref": {
             "type": "string",
             "description": "the id in work/moves.json"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "broll": {
+      "type": "array",
+      "description": "B-roll spans of the broll stage (work/broll.json), present when it placed any; ids are the stage's own (broll:<hash> over the insert name and the Take time of the anchor word)",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "rev",
+          "n",
+          "anchor",
+          "key",
+          "stale",
+          "kind",
+          "insert",
+          "phrase",
+          "layout",
+          "out0",
+          "out1",
+          "src",
+          "reason",
+          "ref"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^broll:[0-9a-f]{10,64}(-[0-9]+)?$"
+          },
+          "rev": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}$"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "anchor": {
+            "enum": [
+              "take",
+              "out"
+            ]
+          },
+          "key": {
+            "type": "array",
+            "minItems": 1
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string",
+            "description": "the insert name"
+          },
+          "insert": {
+            "type": "string"
+          },
+          "phrase": {
+            "type": "string"
+          },
+          "layout": {
+            "enum": [
+              "screen+cam",
+              "screen"
+            ]
+          },
+          "out0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "out1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "src": {
+            "type": "number",
+            "description": "take time of the anchor word (what a reject vetoes)"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
           }
         },
         "additionalProperties": false
