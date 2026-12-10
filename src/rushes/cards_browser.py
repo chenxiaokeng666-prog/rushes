@@ -213,7 +213,18 @@ def _browser_info() -> dict:
 
 
 def _chromium_launch_options(timeout_ms: int, proxy_port: int) -> dict:
-    from .cards import _DISABLED_BROWSER_FEATURES, _PLAYWRIGHT_DISABLED_BROWSER_FEATURES  # noqa: PLC0415
+    from .cards import (  # noqa: PLC0415
+        _DISABLED_BROWSER_FEATURES,
+        _PLAYWRIGHT_DEFAULTS_MINOR,
+        _PLAYWRIGHT_DISABLED_BROWSER_FEATURES,
+        UNSUPPORTED_PLAYWRIGHT_ERROR,
+    )
+
+    installed = importlib.metadata.version("playwright")
+    minor = tuple(int(part) for part in installed.split(".")[:2] if part.isdigit())
+    inside_namespace = sys.platform.startswith("linux") and os.environ.get("_RUSHES_CARDS_NETWORK_NAMESPACE") == "1"
+    if minor != _PLAYWRIGHT_DEFAULTS_MINOR and not inside_namespace:
+        raise RuntimeError(UNSUPPORTED_PLAYWRIGHT_ERROR)
 
     default_disable_features = f"--disable-features={','.join(_PLAYWRIGHT_DISABLED_BROWSER_FEATURES)}"
     return {
@@ -336,10 +347,13 @@ def _work(request_path: Path, result_path: Path) -> int:
             value = _browser_info() if request["operation"] == "info" else _capture(request)
         result = {"ok": True, "value": value}
     except Exception as error:  # noqa: BLE001 - errors cross the process boundary as inert data
+        from .cards import UNSUPPORTED_PLAYWRIGHT_ERROR  # noqa: PLC0415
+
         result = {
             "ok": False,
             "error_type": type(error).__name__,
             "playwright_error": type(error).__module__.startswith("playwright."),
+            "error": UNSUPPORTED_PLAYWRIGHT_ERROR if str(error) == UNSUPPORTED_PLAYWRIGHT_ERROR else None,
         }
     _write_result(result_path, result)
     return 0

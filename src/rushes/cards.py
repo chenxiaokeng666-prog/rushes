@@ -36,6 +36,7 @@ _MAX_BOX_PHRASE_WORDS = 24
 _MAX_BOX_TEXT_NODES = 20_000
 LOCAL_PAGE_MAX_FILES = 200
 LOCAL_PAGE_MAX_BYTES = 50 * 1024 * 1024
+UNSUPPORTED_PLAYWRIGHT_ERROR = "unsupported Playwright version for offline isolation"
 LOCAL_PAGE_EXTENSIONS = frozenset(
     {".html", ".htm", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".woff", ".woff2", ".ttf"}
 )
@@ -57,6 +58,7 @@ _PLAYWRIGHT_DISABLED_BROWSER_FEATURES = (
     "msForceBrowserSignIn",
     "msEdgeUpdateLaunchServicesPreferredVersion",
 )
+_PLAYWRIGHT_DEFAULTS_MINOR = (1, 65)
 _RUSHES_DISABLED_BROWSER_FEATURES = (
     "NetworkPrediction",
     "NoStatePrefetch",
@@ -128,6 +130,8 @@ def _sanitize_text_urls(raw: object) -> str:
 def safe_error(error: object) -> str:
     """Map local capture exceptions to a short artifact-safe vocabulary."""
     message = str(error).casefold()
+    if message == UNSUPPORTED_PLAYWRIGHT_ERROR.casefold():
+        return UNSUPPORTED_PLAYWRIGHT_ERROR
     if "deadline" in message or "timed out" in message:
         return "local HTML capture timed out"
     if "phrase" in message and "not found" in message:
@@ -691,6 +695,8 @@ def _run_browser(request: dict, timeout_ms: int) -> dict:
             raise RuntimeError("local HTML browser worker failed")
         result = json.loads(result_path.read_text())
         if not result.get("ok"):
+            if result.get("error") == UNSUPPORTED_PLAYWRIGHT_ERROR:
+                raise BrowserUnavailableError(UNSUPPORTED_PLAYWRIGHT_ERROR)
             detail = result.get("error_type") or "browser error"
             if result.get("playwright_error"):
                 raise BrowserUnavailableError(f"local HTML browser worker failed ({detail})")
