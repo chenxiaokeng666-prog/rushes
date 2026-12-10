@@ -18,7 +18,7 @@ HTML/CSS/GSAP seeked in headless Chrome + ffmpeg. ~450 blocks; Apache skills. Co
 
 - **Tier:** core
 - **Licence:** MIT
-- **Pinned:** `v22.24.0`  **Update source:** `manual:nodejs/node (the 22.x LTS line; https://nodejs.org/dist/index.json)`
+- **Pinned:** `v22.23.5`  **Update source:** `manual:nodejs/node (the 22.x LTS line; https://nodejs.org/dist/index.json)`
 - **Repo:** https://github.com/nodejs/node  **Home:** https://nodejs.org
 - **Install:** `rushes tools install hyperframes --yes   (fetches the pinned build below only when no Node >= 22.19 is found)`
 - **Used by:** motion, captions, thumbnail  **Formats:** all  **Hardware:** cpu
