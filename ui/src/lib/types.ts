@@ -21,6 +21,8 @@ export interface Capabilities {
   feedback: boolean;
   draft: boolean;
   open_folder: boolean;
+  /** GUI2 ask, not in serve yet: every live frame of the run kept and listed (frame-strip index), for the live scrub. */
+  frame_history?: boolean;
 }
 
 export interface TakeRun {
@@ -358,4 +360,29 @@ export interface Peaks {
   duration: number;
   rate: number;
   peaks: [number, number][];
+}
+
+// ---- GUI2 (#22 live scrub, SCHED lanes). Fields below are not in serve yet: the mock fakes them (MOCK-ONLY), and the
+// UI works without them.
+
+/** SCHED: where a stage runs and what it waits on. The API adds `lane` and `waits_on` to progress and considering
+ * events and a per-stage field in run state (`rushes status` stages). Values are lane ids such as `local-cpu`,
+ * `local-vaapi`, `worker-5080`; `waits_on` lists stage names or short reasons. */
+export interface SchedFields {
+  lane?: string | null;
+  waits_on?: string[] | string | null;
+}
+
+/** GUI2 ask (#22): GET /api/takes/{take}/frames?profile=&stage= lists every live frame the current run kept, oldest
+ * first (envelope data); each is served at /media/{take}/{profile}/live/{stage}/{k}.jpg. Capability: `frame_history`. */
+export interface FrameIndexEntry {
+  k: number;
+  seq: number;
+  t_out: number | null;
+  piece?: number | null;
+  kind?: string;
+}
+export interface FrameIndex {
+  stage: string;
+  frames: FrameIndexEntry[];
 }

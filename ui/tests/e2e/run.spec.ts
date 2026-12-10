@@ -52,3 +52,52 @@ test('look sliders render a draft (polled, no events) and switch the player to i
   await expect(page.getByRole('status').filter({ hasText: 'Draft ready' })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole('tab', { name: /Draft/ })).toHaveAttribute('aria-selected', 'true');
 });
+
+// GUI2: #22 live scrub and the SCHED lane view (the mock adds lane / waits_on and keeps every live frame: MOCK-ONLY).
+test('live scrub: scrub back through rendered frames, then go live; lanes show what runs where and what waits', async ({ page }) => {
+  await page.goto('#/take/sample-take/talking-head/run');
+  await waitIdle(page);
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  const lanes = page.getByRole('region', { name: 'Machine lanes' });
+  await expect(lanes).toBeVisible({ timeout: 20_000 });
+  await expect(lanes.getByLabel('Lane local CPU')).toBeVisible();
+  await expect(lanes.getByLabel('Lane 5080 worker')).toBeVisible();
+  await expect(lanes).toContainText('waits for');
+  const slider = page.getByRole('slider', { name: /^Scrub rendered (matte|skin|bokeh|render) frames$/ });
+  await expect(slider).toBeVisible({ timeout: 30_000 });
+  await expect.poll(() => slider.locator('i.tick').count(), { timeout: 20_000 }).toBeGreaterThan(1);
+  await page.getByRole('button', { name: 'Pause' }).click();
+  await expect(page.getByText('Paused', { exact: true })).toBeVisible();
+  // Lanes hold while paused: a stage runs on one of them.
+  await expect(lanes.locator('.run').first()).toBeVisible();
+
+  // Touch first: 44 px targets.
+  const edge = page.getByRole('button', { name: 'Live edge' });
+  await expect(edge).toHaveAttribute('aria-pressed', 'true');
+  expect((await edge.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  const box = (await slider.boundingBox())!;
+  expect(box.height).toBeGreaterThanOrEqual(44);
+
+  // Drag to the start: the frame pins to the earliest rendered frame.
+  await page.mouse.move(box.x + box.width * 0.5, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 2, box.y + box.height / 2, { steps: 4 });
+  await page.mouse.up();
+  const frame = page.getByLabel('Live frame');
+  await expect(frame).toContainText('rendered frame');
+  const goLive = page.getByRole('button', { name: 'Go live' });
+  await expect(goLive).toHaveAttribute('aria-pressed', 'false');
+  const t0 = await slider.getAttribute('aria-valuenow');
+  await slider.press('ArrowRight');
+  await expect(slider).not.toHaveAttribute('aria-valuenow', t0 ?? '');
+  await goLive.click();
+  await expect(page.getByRole('button', { name: 'Live edge' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(frame).not.toContainText('rendered frame');
+
+  // The scrub and the lanes never sit on the timeline.
+  const tl = (await page.locator('.tl.panel').first().boundingBox())!;
+  for (const b of [await slider.boundingBox(), await lanes.boundingBox()]) expect(b!.y + b!.height).toBeLessThanOrEqual(tl.y + 1);
+  await page.getByRole('button', { name: 'Resume' }).click();
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.getByRole('button', { name: 'Run', exact: true })).toBeVisible({ timeout: 10_000 });
+});

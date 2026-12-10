@@ -26,6 +26,10 @@ const TOKEN = opt('--token', crypto.randomBytes(24).toString('base64url'));
 const SPEED = Number(opt('--speed', 4));
 const UI = path.resolve(opt('--ui', path.join(HERE, '..', 'dist')));
 const CAPS = { feedback: !argv.includes('--no-feedback'), draft: !argv.includes('--no-draft'), open_folder: !argv.includes('--no-open') };
+// MOCK-ONLY: not in serve yet (GUI2 ask). `frame_history` keeps and lists every live frame (#22 live scrub);
+// `--no-frame-history` turns it off. `--no-sched` drops the SCHED lane fields (lane / waits_on) the mock adds.
+CAPS.frame_history = !argv.includes('--no-frame-history');
+const SCHED = !argv.includes('--no-sched');
 const SAFE = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/;
 
 // ---------------------------------------------------------------- helpers
@@ -186,7 +190,7 @@ function startRun(take, profile, argvList, filter) {
     const e = run._evs[run._i];
     if (!e) return finish(run, 'done', true);
     const { _hold, ...rest } = e;
-    const out = { ...rest, run: id, seq: run._i, t: Date.now() / 1000 };
+    const out = schedFields({ ...rest, run: id, seq: run._i, t: Date.now() / 1000 });
     if (out.type === 'run_start') out.take = take;
     if (out.type === 'run_end' && filter) out.failed = null;
     emit(s, out);
@@ -231,9 +235,43 @@ function signoffData(take, profile, signed = null) {
   return { path: path.join(runDir(take, profile), 'signoff.json'), enforced: false, signed, groups };
 }
 
+// ---------------------------------------------------------------- GUI2 (MOCK-ONLY: not in serve yet (GUI2 ask))
+// SCHED lanes: the API will add `lane` and `waits_on` to progress and considering events and a per-stage field in
+// run state. The lane ids and the waits below are the mock's guess, for the UI to show; the real ones come from SCHED.
+const MOCK_LANES = { matte: 'worker-5080', skin: 'worker-5080', bokeh: 'worker-5080', render: 'local-vaapi', thumbnails: 'local-vaapi', shorts: 'local-vaapi' };
+const MOCK_WAITS = { matte: ['analyze'], skin: ['matte'], bokeh: ['matte', 'worker-5080 busy'], camoverlay: ['bokeh'], render: ['captions', 'camoverlay'], qa: ['render'], package: ['render'], thumbnails: ['render'], shorts: ['render'] };
+const laneOf = (stage) => MOCK_LANES[stage] ?? 'local-cpu';
+function schedFields(e) {
+  if (!SCHED || e.type !== 'progress' || !e.stage) return e;
+  return { ...e, lane: laneOf(e.stage), waits_on: [] };
+}
+function schedStatus(st) {
+  if (!SCHED) return st;
+  const stages = {};
+  for (const [n, v] of Object.entries(st.stages ?? {})) stages[n] = { ...v, lane: laneOf(n), waits_on: MOCK_WAITS[n] ?? [] };
+  return { ...st, stages };
+}
 // ---------------------------------------------------------------- routes
 const routes = [];
 const route = (method, pattern, fn) => routes.push({ method, re: new RegExp(`^${pattern.replace(/\{(\w+)\}/g, '(?<$1>[^/]+)')}$`), fn });
+
+// MOCK-ONLY: not in serve yet (GUI2 ask). // #22 frame history: every live frame of the run, listed (envelope) and served by index.
+route('GET', '/api/takes/{take}/frames', (req, res, p, url) => {
+  if (!takeOk(res, p.take, prof(url))) return;
+  if (!CAPS.frame_history) return fail(res, 501, 'serve frames', 'usage', 'frame history is not available yet (GUI2 ask)', 'use the live frame');
+  const stage = url.searchParams.get('stage') ?? '';
+  const evs = stream(p.take, prof(url)).events.filter((e) => e.type === 'frame' && e.stage === stage);
+  send(res, 200, env('serve frames', { stage, frames: evs.map((e, k) => ({ k, seq: e.seq, t_out: e.t_out ?? null, piece: e.piece ?? null, kind: e.kind })) }));
+});
+route('GET', '/media/{take}/{profile}/live/{stage}/{file}', (req, res, p) => {
+  if (!takeOk(res, p.take, p.profile)) return;
+  if (!CAPS.frame_history) return fail(res, 404, 'serve media', 'usage', 'no frame history', 'use the live frame');
+  const k = parseInt(p.file, 10);
+  const dir = path.join(runDir(p.take, p.profile), 'mock', 'live', p.stage);
+  const files = exists(dir) ? fs.readdirSync(dir).filter((x) => x.endsWith('.jpg')).sort((a, b) => parseInt(a) - parseInt(b)) : [];
+  if (!files.length || !Number.isFinite(k)) return fail(res, 404, 'serve media', 'usage', `no kept frame ${p.file} for ${p.stage}`, 'list them first');
+  sendFile(req, res, path.join(dir, files[k % files.length]), { 'Cache-Control': 'no-store' });
+});
 
 route('GET', '/api/contract', (req, res) => {
   const loop = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
@@ -284,7 +322,7 @@ const prof = (url) => url.searchParams.get('profile') ?? 'talking-head';
 route('GET', '/api/takes/{take}/status', (req, res, p, url) => {
   if (!takeOk(res, p.take, prof(url))) return;
   const f = path.join(runDir(p.take, prof(url)), 'state.json');
-  return exists(f) ? send(res, 200, env('status', readJson(f))) : fail(res, 404, 'status', 'usage', 'no run yet', `rushes run ${p.take}`);
+  return exists(f) ? send(res, 200, env('status', schedStatus(readJson(f)))) : fail(res, 404, 'status', 'usage', 'no run yet', `rushes run ${p.take}`);
 });
 const MOCK_SAFE_SET = new Set(['skin.strength', 'bokeh.strength']);
 async function startFrom(req, res, p, filterFn) {
