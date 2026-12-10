@@ -188,3 +188,18 @@ describe('events the model does not know', () => {
     expect(s.stages.render.status).toBe('waiting');
   });
 });
+
+describe('notice events', () => {
+  it('lists each degraded stage once with its fix, and logs it', () => {
+    seq = 0;
+    const n = (message: string, kind = 'warning'): RushesEvent =>
+      ({ ...base(), type: 'notice', stage: 'moves', kind, message, fix: 'rushes run t --only analyze' }) as RushesEvent;
+    const s = reduceAll([start(['moves']), st('moves', 0, 1), n('no face track'), n('no face track'), n('slow path', 'other'), { ...base(), type: 'notice', stage: 'moves', message: 7 } as unknown as RushesEvent]);
+    expect(s.notices.map((x) => [x.kind, x.message, x.fix])).toEqual([
+      ['warning', 'no face track', 'rushes run t --only analyze'],
+      ['notice', 'slow path', 'rushes run t --only analyze'],
+    ]);
+    expect(s.log[0].text).toBe('notice: slow path');
+    expect(s.stages.moves.status).toBe('running');
+  });
+});

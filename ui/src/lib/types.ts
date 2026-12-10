@@ -193,7 +193,16 @@ export interface DeviceEvent extends EventBase {
   backend: string;
   engine?: string;
 }
+/** notice: the stage goes on degraded (a warning or a plain notice), with one command that fixes it. */
+export interface NoticeEvent extends EventBase {
+  type: 'notice';
+  stage: string;
+  kind: string;
+  message: string;
+  fix?: string | null;
+}
 export type RushesEvent =
+  | NoticeEvent
   | RunStartEvent
   | StartEvent
   | ProgressEvent
@@ -238,6 +247,27 @@ export interface RemovedEntry extends EntryBase {
   src1: number;
   text: string;
   reasons: string[];
+}
+/** trim: a word-level trim inside a kept sentence (W1): filler, repeat or false start, cut or kept. Take time. */
+export interface TrimEntry extends EntryBase {
+  rush?: string;
+  reason: string;
+  text: string;
+  action: string;
+  why?: string | null;
+  src0: number;
+  src1: number;
+  cut0?: number | null;
+  cut1?: number | null;
+}
+/** move: a camera move the moves stage placed (push-in, punch-in, ken-burns). Output time. */
+export interface MoveEntry extends EntryBase {
+  kind: string;
+  out0: number;
+  out1: number;
+  scale0: number;
+  scale1: number;
+  reason: string;
 }
 export interface ChapterEntry extends EntryBase {
   t: number;
@@ -289,6 +319,8 @@ export interface ReviewPack {
   captions: CaptionEntry[];
   graphics: GraphicEntry[];
   overlays: OverlayEntry[];
+  trims?: TrimEntry[];
+  moves?: MoveEntry[];
   warnings: string[];
   links: { draft: string | null; review: string | null };
   path?: string;

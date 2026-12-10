@@ -10,7 +10,7 @@
 import type { ChangeFields, Feedback, FeedbackDecision, FeedbackNote } from './types';
 
 export const PROPOSED = '[proposed] ';
-export const DECISION_ID = /^(cut|removed|chapter|caption|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$/;
+export const DECISION_ID = /^(cut|removed|chapter|caption|move|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$/;
 
 export interface Change {
   id: string;

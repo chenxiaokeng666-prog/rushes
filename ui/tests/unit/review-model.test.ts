@@ -90,3 +90,32 @@ describe('sign-off', () => {
     expect(nextToSign([g('cut', 'signed', true), g('look', 'unsigned', false)])).toBeNull();
   });
 });
+
+describe('trims and camera moves (W1, MV1)', () => {
+  const p = {
+    ...(pack as unknown as ReviewPack),
+    trims: [
+      { id: 'trim:0123456789', rev: 'aaaaaaaa', n: 1, stale: false, reason: 'filler', text: 'um', action: 'cut', why: null, src0: 1.0, src1: 1.3 },
+      { id: 'trim:9876543210', rev: 'bbbbbbbb', n: 2, stale: false, reason: 'repeat', text: 'the the', action: 'kept', why: 'emphasis', src0: 99, src1: 99.4 },
+      { id: 'trim:bad', rev: 'cccccccc', n: 3, stale: false, src0: 'x' },
+    ],
+    moves: [{ id: 'move:5c1e0a9b2d', rev: 'dddddddd', n: 1, stale: false, kind: 'punch-in', out0: 12.4, out1: 13.4, scale0: 1, scale1: 1.12, reason: 'covers the jump cut' }],
+  } as unknown as ReviewPack;
+  const list = decisions(p);
+  it('places a trim at its output time, read-only, and a move as a votable decision', () => {
+    const tr = list.filter((d) => d.kind === 'trim');
+    expect(tr.map((d) => d.id)).toEqual(['trim:0123456789', 'trim:9876543210']);
+    expect(tr[0].t0).toBeCloseTo(0.7, 5); // the first piece starts at src 0.3, out 0
+    expect(tr[0].text).toBe('Cut filler: “um”');
+    expect(tr[1].text).toBe('Kept repeat: “the the” (emphasis)');
+    expect(tr.every((d) => !d.votable)).toBe(true);
+    const mv = list.find((d) => d.kind === 'move')!;
+    expect(mv).toMatchObject({ t0: 12.4, t1: 13.4, label: 'Camera punch in', votable: true });
+    expect(mv.text).toBe('1.00→1.12x · covers the jump cut');
+  });
+  it('a move vote is valid feedback; trims never count as open', () => {
+    const fb = vote(emptyFeedback(), list.find((d) => d.kind === 'move')!, 'reject');
+    expect(toFeedback(fb).decisions).toEqual([{ id: 'move:5c1e0a9b2d', rev: 'dddddddd', action: 'reject' }]);
+    expect(tally(emptyFeedback(), list).open).toBe(list.filter((d) => d.kind !== 'trim').length);
+  });
+});

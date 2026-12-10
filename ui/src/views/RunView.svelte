@@ -152,6 +152,17 @@
           </div>
         </section>
 
+        {#if r.notices.length}
+          <section class="panel card notices" aria-label="Notices">
+            <header><span class="label">Going on degraded</span><div class="sp"></div><span class="num muted">{r.notices.length}</span></header>
+            <ul>
+              {#each r.notices.slice(-4) as n (n.stage + n.message)}
+                <li class={n.kind}><i></i><div><b>{n.stage}</b> {n.message}{#if n.fix}<span class="mono">{n.fix}</span>{/if}</div></li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
+
         <section class="panel card">
           <header><span class="label">Device</span><div class="sp"></div><span class="chip dev {nowDevice.kind}">{nowDevice.kind === 'remote' ? 'remote' : nowDevice.kind === 'gpu' ? 'GPU' : 'CPU'}</span></header>
           <div class="devrow">
@@ -210,6 +221,11 @@
   .sp { flex: 1; }
   .muted { color: var(--c-muted); }
   .small { font-size: var(--fs-sm); }
+  .notices ul { list-style: none; display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; }
+  .notices li { display: grid; grid-template-columns: 8px minmax(0, 1fr); gap: 10px; font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .notices li i { width: 8px; height: 8px; border-radius: 50%; margin-top: 6px; background: var(--c-muted); }
+  .notices li.warning i { background: var(--c-warn, var(--c-safety)); }
+  .notices .mono { display: block; color: var(--c-muted); margin-top: 2px; }
   .now { display: grid; grid-template-columns: auto 1fr; gap: 14px 16px; align-items: center; }
   .now h2 { font-size: var(--fs-xl); }
   .now p { color: var(--c-muted); font-size: var(--fs-sm); margin-top: 2px; }

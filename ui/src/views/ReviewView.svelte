@@ -115,6 +115,7 @@
     t = video.currentTime;
   }
   function onvote(d: Decision, a: 'approve' | 'reject') {
+    if (!d.votable) return app.toast('info', 'A word trim is shown for context; feedback cannot approve or reject it.');
     s.edit((fb, changes) => ({ fb: vote(fb, d, a), changes }));
   }
   function note() {

@@ -50,6 +50,8 @@ export interface RunView {
   failed: string | null;
   secs: number | null;
   endError: { kind: string; message: string; fix: string } | null;
+  /** Stages that went on degraded (notice events), newest last; one per stage and message. */
+  notices: { stage: string; kind: string; message: string; fix: string | null; t: number }[];
 }
 
 /** The default layer of each stage, used before its `start` event says so. */
@@ -66,12 +68,12 @@ export const LAYER_NAMES = new Set(['source', 'words', 'safety', 'picture', 'gat
 export const layerOf = (v: unknown): string => (typeof v === 'string' && LAYER_NAMES.has(v) ? v : 'picture');
 
 const LOG_MAX = 200;
-const STAGE_EVENTS = new Set(['start', 'progress', 'device', 'frame', 'preview', 'gate', 'done', 'error']);
+const STAGE_EVENTS = new Set(['start', 'progress', 'device', 'frame', 'preview', 'gate', 'done', 'error', 'notice']);
 
 export function emptyRun(): RunView {
   return {
     run: null, take: null, profile: null, order: [], stages: {}, current: null, doneCount: 0, gates: [], previews: [],
-    log: [], started: null, lastT: null, ended: false, ok: null, failed: null, secs: null, endError: null,
+    log: [], started: null, lastT: null, ended: false, ok: null, failed: null, secs: null, endError: null, notices: [],
   };
 }
 
@@ -172,6 +174,15 @@ export function reduce(s: RunView, ev: RushesEvent): RunView {
       if (s.current === name) next.current = null;
       next.log = log(s, ev, ev.cache === 'hit' ? 'cached' : ev.cache === 'skip' ? 'skipped' : `done in ${fmtSecs(ev.secs)}`);
       break;
+    case 'notice': {
+      if (typeof ev.message !== 'string') break;
+      const kind = ev.kind === 'warning' ? 'warning' : 'notice';
+      const fix = typeof ev.fix === 'string' && ev.fix ? ev.fix : null;
+      const keep = s.notices.filter((n) => !(n.stage === name && n.message === ev.message));
+      next.notices = [...keep, { stage: name, kind, message: ev.message, fix, t: ev.t }].slice(-20);
+      next.log = log(s, ev, `${kind}: ${ev.message}`);
+      break;
+    }
     case 'error':
       st.status = 'failed';
       st.error = { kind: ev.kind, message: ev.message, fix: ev.fix };

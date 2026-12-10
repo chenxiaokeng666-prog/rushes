@@ -4,8 +4,8 @@ import DecisionList from '../../../src/components/DecisionList.svelte';
 import { emptyFeedback, type Decision } from '../../../src/lib/reviewModel';
 
 const list = [
-  { id: 'cut:1', rev: 'a', kind: 'cut', label: 'Piece 1', text: 'Hello there', t0: 0, t1: 2, stale: false },
-  { id: 'cap:1', rev: 'b', kind: 'caption', label: 'Caption', text: 'Hello', t0: 0, t1: 1, stale: true },
+  { id: 'cut:1', rev: 'a', kind: 'cut', label: 'Piece 1', text: 'Hello there', t0: 0, t1: 2, stale: false, votable: true },
+  { id: 'cap:1', rev: 'b', kind: 'caption', label: 'Caption', text: 'Hello', t0: 0, t1: 1, stale: true, votable: true },
 ] as unknown as Decision[];
 
 describe('DecisionList', () => {

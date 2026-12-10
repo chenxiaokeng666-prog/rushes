@@ -1,8 +1,8 @@
 // The review pack (R2) as one decision list in output time, plus the feedback a person gives on it. Pure.
 import type { Feedback, FeedbackDecision, FeedbackNote, ReviewPack, SignoffGroup } from './types';
-import { PROPOSED } from './changes';
+import { DECISION_ID, PROPOSED } from './changes';
 
-export type DecisionKind = 'chapter' | 'cut' | 'removed' | 'graphic' | 'overlay' | 'caption';
+export type DecisionKind = 'chapter' | 'cut' | 'removed' | 'trim' | 'graphic' | 'overlay' | 'move' | 'caption';
 
 export interface Decision {
   id: string;
@@ -14,14 +14,16 @@ export interface Decision {
   label: string;
   text: string;
   stale: boolean;
+  /** Whether feedback can approve / reject it (rushes.feedback/1 ids; a word trim is shown, not voted on). */
+  votable: boolean;
 }
 
 export const KIND_COLOR: Record<DecisionKind, string> = {
   cut: 'var(--c-source)', removed: 'var(--c-safety)', chapter: 'var(--c-derived)', graphic: 'var(--c-derived)',
-  overlay: 'var(--c-picture)', caption: 'var(--c-words)',
+  overlay: 'var(--c-picture)', caption: 'var(--c-words)', trim: 'var(--c-safety)', move: 'var(--c-picture)',
 };
 
-const ORDER: Record<DecisionKind, number> = { chapter: 0, cut: 1, removed: 2, graphic: 3, overlay: 4, caption: 5 };
+const ORDER: Record<DecisionKind, number> = { chapter: 0, cut: 1, removed: 2, trim: 3, graphic: 4, overlay: 5, move: 6, caption: 7 };
 
 function trim(s: string, n = 140): string {
   const t = s.replace(/\s+/g, ' ').trim();
@@ -32,23 +34,40 @@ export function decisions(pack: ReviewPack): Decision[] {
   const out: Decision[] = [];
   const cuts = [...pack.cuts].sort((a, b) => a.out0 - b.out0);
   for (const c of cuts)
-    out.push({ id: c.id, rev: c.rev, kind: 'cut', t0: c.out0, t1: c.out1, label: `Piece ${c.n}`, text: trim(c.text), stale: c.stale });
+    out.push({ id: c.id, rev: c.rev, kind: 'cut', t0: c.out0, t1: c.out1, label: `Piece ${c.n}`, text: trim(c.text), stale: c.stale, votable: true });
   for (const r of pack.removed) {
     // Where it was cut out: the output start of the first kept piece after it (the end of the video otherwise).
     const after = cuts.find((c) => c.src0 >= r.src1 - 1e-6);
     const t = after ? after.out0 : pack.runtime;
-    out.push({ id: r.id, rev: r.rev, kind: 'removed', t0: t, t1: t, label: 'Removed', text: `${trim(r.text)}${r.reasons.length ? ` — ${r.reasons.join(', ')}` : ''}`, stale: r.stale });
+    out.push({ id: r.id, rev: r.rev, kind: 'removed', t0: t, t1: t, label: 'Removed', text: `${trim(r.text)}${r.reasons.length ? ` — ${r.reasons.join(', ')}` : ''}`, stale: r.stale, votable: true });
+  }
+  // Trims are in take time: placed where that source time plays in the output (a cut trim, at its junction).
+  const outAt = (src: number): number => {
+    const c = cuts.find((x) => x.src0 - 1e-6 <= src && src <= x.src1 + 1e-6) ?? cuts.find((x) => x.src0 >= src - 1e-6);
+    return c ? Math.max(c.out0, Math.min(c.out1, c.out0 + (src - c.src0))) : pack.runtime;
+  };
+  for (const tr of Array.isArray(pack.trims) ? pack.trims : []) {
+    if (typeof tr?.src0 !== 'number') continue;
+    const t = outAt(tr.src0);
+    const what = `${tr.action === 'cut' ? 'Cut' : 'Kept'} ${tr.reason || 'trim'}`;
+    out.push({ id: tr.id, rev: tr.rev, kind: 'trim', t0: t, t1: t, label: 'Trim', text: trim(`${what}: “${tr.text}”${tr.why ? ` (${tr.why})` : ''}`), stale: !!tr.stale, votable: false });
+  }
+  for (const m of Array.isArray(pack.moves) ? pack.moves : []) {
+    if (typeof m?.out0 !== 'number') continue;
+    const zoom = typeof m.scale0 === 'number' && typeof m.scale1 === 'number' ? ` ${m.scale0.toFixed(2)}→${m.scale1.toFixed(2)}x` : '';
+    out.push({ id: m.id, rev: m.rev, kind: 'move', t0: m.out0, t1: typeof m.out1 === 'number' ? m.out1 : m.out0, label: `Camera ${String(m.kind).replace(/[-_]+/g, ' ')}`, text: trim(`${zoom.trim()}${m.reason ? `${zoom ? ' · ' : ''}${m.reason}` : ''}`), stale: !!m.stale, votable: true });
   }
   for (const c of pack.chapters)
-    out.push({ id: c.id, rev: c.rev, kind: 'chapter', t0: c.t, t1: c.t, label: 'Chapter', text: c.title, stale: c.stale });
+    out.push({ id: c.id, rev: c.rev, kind: 'chapter', t0: c.t, t1: c.t, label: 'Chapter', text: c.title, stale: c.stale, votable: true });
   for (const g of pack.graphics) {
     const p = Object.values(g.params ?? {}).filter((v) => typeof v === 'string').join(' · ');
-    out.push({ id: g.id, rev: g.rev, kind: 'graphic', t0: g.out0, t1: g.out1, label: titleCase(g.kind), text: trim(p || g.template), stale: g.stale });
+    out.push({ id: g.id, rev: g.rev, kind: 'graphic', t0: g.out0, t1: g.out1, label: titleCase(g.kind), text: trim(p || g.template), stale: g.stale, votable: true });
   }
   for (const o of pack.overlays)
-    out.push({ id: o.id, rev: o.rev, kind: 'overlay', t0: o.out0, t1: o.out1, label: `${titleCase(o.kind)} overlay`, text: `${o.owner}`, stale: o.stale });
+    out.push({ id: o.id, rev: o.rev, kind: 'overlay', t0: o.out0, t1: o.out1, label: `${titleCase(o.kind)} overlay`, text: `${o.owner}`, stale: o.stale, votable: true });
   for (const c of pack.captions)
-    out.push({ id: c.id, rev: c.rev, kind: 'caption', t0: c.t0, t1: c.t1, label: 'Caption', text: trim(c.text), stale: c.stale });
+    out.push({ id: c.id, rev: c.rev, kind: 'caption', t0: c.t0, t1: c.t1, label: 'Caption', text: trim(c.text), stale: c.stale, votable: true });
+  for (const d of out) if (d.votable) d.votable = DECISION_ID.test(d.id);
   return out.sort((a, b) => a.t0 - b.t0 || ORDER[a.kind] - ORDER[b.kind] || a.id.localeCompare(b.id));
 }
 
@@ -137,6 +156,7 @@ export function outdated(s: FeedbackState, d: Decision): boolean {
 export function tally(s: FeedbackState, list: Decision[]): { approved: number; rejected: number; open: number } {
   let approved = 0;
   let rejected = 0;
+  list = list.filter((d) => d.votable);
   for (const d of list) {
     const v = s.votes[d.id];
     if (v?.action === 'approve') approved++;

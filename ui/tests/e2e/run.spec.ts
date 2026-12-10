@@ -7,6 +7,11 @@ test('agent panel shows decisions with reasons from a recorded run (audit view)'
   const agent = page.getByRole('complementary', { name: 'Agent' });
   await expect(agent).toContainText('Keep the second attempt');
   await expect(agent).toContainText('not: First attempt (false start)');
+  // serve's own shapes (events.py): decided with message / chosen / reason / decision_id, and a notice
+  await expect(agent).toContainText('punch-in at 12.40 s');
+  await expect(agent).toContainText('covers the jump cut at 12.40 s');
+  await expect(agent).toContainText('move:5c1e0a9b2d');
+  await expect(page.getByRole('region', { name: 'Notices' })).toContainText('no face track on piece 4');
   await expect(agent.getByRole('button', { name: 'Let the agent decide' })).toBeVisible();
 });
 

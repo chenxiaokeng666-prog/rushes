@@ -176,7 +176,7 @@ const AGENT = exists(path.join(HERE, 'fixtures', 'agent-events.json')) ? readJso
 // Fixture agent-mind events go in right after their stage starts, until the backend emits its own.
 function withAgent(evs) {
   if (evs.some((e) => ['now', 'decided', 'considering'].includes(e.type))) return evs;
-  return evs.flatMap((e) => (e.type === 'start' && Array.isArray(AGENT[e.stage]) ? [e, ...AGENT[e.stage].map((x) => ({ ...x, stage: e.stage, t: e.t }))] : [e]));
+  return evs.flatMap((e) => (e.type === 'start' && Array.isArray(AGENT[e.stage]) ? [e, ...AGENT[e.stage].map((x) => ({ schema: e.schema, run: e.run, seq: e.seq, ...x, stage: e.stage, t: e.t }))] : [e]));
 }
 
 function startRun(take, profile, argvList, filter) {
@@ -344,7 +344,7 @@ route('GET', '/api/takes/{take}/review-pack', (req, res, p, url) => {
 const fbKey = (p, url) => `${p.take}/${prof(url)}`;
 const notYet = (res, cmd) => fail(res, 501, cmd, 'usage', 'feedback is not available yet (R3)', 'it comes with the R3 feedback step');
 // The rushes.feedback/1 shape (schema/artifacts/feedback.json), checked as strictly as the real file: no unknown keys.
-const FB_ID = /^(cut|removed|chapter|caption|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$/;
+const FB_ID = /^(cut|removed|chapter|caption|move|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$/;
 const FB_DEC_KEYS = new Set(['id', 'action', 'rev', 'key', 'text', 'title', 'params', 'hold', 'place', 'note']);
 const FB_PLACES = new Set(['top-left', 'top-right', 'bottom-left', 'bottom-right', 'top-center', 'bottom-center', 'center']);
 const FB_CHANGE = { caption: ['text'], chapter: ['title'], graphic: ['params', 'hold', 'place'], overlay: ['params'] };
