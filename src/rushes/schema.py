@@ -572,7 +572,7 @@ SPEC: dict[str, dict[str, tuple]] = {
     "graphics": {
         "enabled": (
             B,
-            "Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics "
+            "Designed cards (lower third, link cards, chapter cards, subscribe, end card) rendered as alpha clips by the graphics "
             "engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face.",
             {},
         ),
@@ -605,6 +605,11 @@ SPEC: dict[str, dict[str, tuple]] = {
             },
         ),
         "chapter_cards": (B, "Show a chapter card at each chapter after the first.", {}),
+        "subscribe": (
+            B,
+            "Show one silent, subtle subscribe-and-bell click animation after value has landed, clear of B-roll and other graphics.",
+            {},
+        ),
         "end_card": (
             D,
             'End card over the last graphics.hold seconds: template ("" = none), title, subtitle.',

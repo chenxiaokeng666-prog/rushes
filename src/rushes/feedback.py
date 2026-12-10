@@ -13,7 +13,7 @@ decision            reject                                               change
 ``chapter:``        the chapter list without it (none left: chapters     its title in the chapter list (``title``)
                     off, ``plan.chapters = false``)
 ``caption:``        ``captions`` ``{t, hide}``                           ``captions`` ``{t, text}`` (``text``)
-``graphic:<kind>:`` ``graphics`` ``{kind, <anchor>, hide}``              ``params`` merged, ``hold``, ``place``
+``graphic:<kind>:`` ``graphics`` ``{kind, <anchor>, hide}``              ``params`` merged, ``hold``, ``place``, ``time``
 ``overlay:<kind>:`` ``profile["<owner>.enabled"] = false`` (every        ``profile["<owner>.<key>"]`` (``params``)
                     overlay of that owner)
 ``move:``           ``moves`` ``{kind, t, hide}`` (the moves stage       (not supported)
@@ -54,13 +54,13 @@ CHANGE_FIELDS = {
     "removed": (),
     "chapters": ("title",),
     "captions": ("text",),
-    "graphics": ("params", "hold", "place"),
+    "graphics": ("params", "hold", "place", "time"),
     "overlays": ("params",),
     "moves": (),
     "sound": (),
     "broll": (),
 }
-ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place")
+ALL_CHANGE_FIELDS = ("text", "title", "params", "hold", "place", "time")
 CONFLICT = "changed since you reviewed it"
 
 
@@ -234,7 +234,7 @@ def _map(sec: str, e: dict, entry: dict, ed: dict, pack: dict, graphics_anchors:
             old = next((g for g in ed.get("graphics") or [] if {k: g.get(k) for k in match} == match), {})
             if "params" in entry:
                 upd["params"] = {**(old.get("params") or {}), **entry["params"]}
-            for f in ("hold", "place"):
+            for f in ("hold", "place", "time"):
                 if f in entry:
                     upd[f] = entry[f]
             ed["graphics"] = _upsert(ed.get("graphics") or [], match, upd, drop=("hide",))

@@ -220,6 +220,7 @@ style = "clean"
 lower_third = { template = "lower-third/clean", at = "first_sentence", title = "", subtitle = "" }
 link_cards = true
 chapter_cards = true
+subscribe = false
 end_card = { template = "", title = "", subtitle = "" }
 min_gap = 20.0
 hold = 5.0

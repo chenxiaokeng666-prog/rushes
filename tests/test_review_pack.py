@@ -94,6 +94,7 @@ def make_graphics(words, sents, pieces, out_fps, specs):
                 "box": dict(BOX),
                 "clip": f"work/graphics/gfx-{i:03d}-{kind}.mov",
                 "anchor": anchor,
+                "reason": "placed after value landed",
             }
         )
     return out
@@ -466,6 +467,22 @@ def test_editing_a_decision_keeps_its_id_and_changes_its_rev(e, what, data):
     assert len(changed) == 1 and changed[0].split(":")[0] == what.split("-")[0]
 
 
+def test_moving_a_graphic_keeps_its_id_and_changes_its_rev():
+    e = list(_fixed_edit())
+    e[6] = [(0, 0, 90, "link-card", "docs", False)]
+    base = build_inputs(tuple(e))
+    moved = copy.deepcopy(base)
+    g = moved["graphics"][0]
+    g["f0"] += 375
+    g["f1"] += 375
+    g["out0"] = round(g["f0"] / moved["edl"]["out_fps"], 6)
+    g["out1"] = round(g["f1"] / moved["edl"]["out_fps"], 6)
+
+    before, after = pack(**base)["graphics"][0], pack(**moved)["graphics"][0]
+    assert before["id"] == after["id"]
+    assert before["rev"] != after["rev"]
+
+
 def _said_take(spans):
     """Words and sentences of a take: ``spans`` lists each sentence's (start, words) and words are 0.123 s long with
     0.05 s gaps (as ``make_take`` makes them)."""
@@ -816,6 +833,7 @@ def test_build_writes_draft_review_from_work_files(tmp_path):
     }
     assert [o["owner"] for o in doc["overlays"]] == ["camoverlay"]  # graphics come from graphics.json, once
     assert {g["ref"] for g in doc["graphics"]} == {"gfx-000-link-card", "gfx-001-lower-third"}
+    assert {g["reason"] for g in doc["graphics"]} == {"placed after value landed"}
     assert doc["missing"] == [] and doc["warnings"] == [] and doc["links"] == {"draft": None, "review": None}
     assert not any(x["stale"] for k in KINDS for x in doc[k])
     text = md.read_text()

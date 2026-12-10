@@ -344,11 +344,20 @@ def pack(
         gfx.append(
             entry(
                 key,
-                [str(g.get("template", "")), g.get("params") or {}, _box(box), int(g["f1"]) - int(g["f0"])],
+                [
+                    str(g.get("template", "")),
+                    g.get("params") or {},
+                    _box(box),
+                    int(g["f0"]),
+                    _r(g["out0"]),
+                    int(g["f1"]) - int(g["f0"]),
+                    str(g.get("reason") or ""),
+                ],
                 anchor=anchor,
                 kind=kind,
                 template=str(g.get("template", "")),
                 params=g.get("params") or {},
+                reason=str(g.get("reason") or ""),
                 out0=_r(g["out0"]),
                 out1=_r(g["out1"]),
                 f0=int(g["f0"]),
@@ -841,7 +850,7 @@ def markdown(p: dict) -> str:
     table("Chapters", ["n", "id", "output", "title"], [[e["n"], _idc(e), _tc(e["t"]), e["title"]] for e in p["chapters"]])
     table(
         "Graphics",
-        ["n", "id", "output", "template", "text"],
+        ["n", "id", "output", "template", "text", "reason"],
         [
             [
                 e["n"],
@@ -849,6 +858,7 @@ def markdown(p: dict) -> str:
                 f"{_tc(e['out0'])}-{_tc(e['out1'])}",
                 e["template"],
                 " / ".join(str(v) for v in e["params"].values()),
+                e["reason"],
             ]
             for e in p["graphics"]
         ],

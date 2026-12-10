@@ -609,6 +609,10 @@
           "params": {
             "type": "object"
           },
+          "reason": {
+            "type": "string",
+            "description": "why the graphic was placed at this time"
+          },
           "out0": {
             "type": "number",
             "minimum": 0

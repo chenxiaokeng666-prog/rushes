@@ -627,6 +627,8 @@ def sfx_candidates(
     ev = []
     if "graphics" in on:
         for g in graphics:
+            if g.get("kind") == "subscribe":  # the on-screen cursor supplies the click visually; this cue is always silent
+                continue
             ev.append({"kind": "graphic", "t": float(g["out0"]), "ref": str(g.get("id", ""))})
     if "transitions" in on:
         for o in transitions:
