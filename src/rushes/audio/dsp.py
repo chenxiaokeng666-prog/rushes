@@ -58,7 +58,7 @@ def _block_power(x: np.ndarray, sr: int, win_s: float, hop_s: float) -> np.ndarr
         return np.zeros(0)
     c = np.concatenate([[0.0], np.cumsum(y * y)])
     starts = np.arange(0, len(y) - win + 1, hop)
-    return (c[starts + win] - c[starts]) / win
+    return np.maximum((c[starts + win] - c[starts]) / win, 0.0)  # cumsum differences can dip under 0 (see mean_square)
 
 
 def integrated_loudness(x: np.ndarray, sr: int) -> float:
@@ -112,9 +112,18 @@ def true_peak_db(x: np.ndarray, sr: int) -> float:
 # ---- envelopes and ballistics -----------------------------------------------------------------------------------------
 
 
+def mean_square(x: np.ndarray, n: int) -> np.ndarray:
+    """Centred moving mean square over ``n`` samples, never negative.
+
+    ``uniform_filter1d`` keeps a running sum, so after loud audio a run of digital silence comes out slightly *negative*
+    (about -1e-15 of the loud part's power): ``log10`` of that is NaN, and one NaN through ``ballistics`` spoils every
+    later sample (finding 12, the de-esser on a hot OBS mic track). Clamped at 0 here, for every caller."""
+    return np.maximum(uniform_filter1d(x.astype(np.float64) ** 2, max(1, n), mode="constant"), 0.0)
+
+
 def rms_env_db(x: np.ndarray, n: int) -> np.ndarray:
-    """Centred moving RMS over ``n`` samples, dB."""
-    return 10 * np.log10(uniform_filter1d(x.astype(np.float64) ** 2, max(1, n), mode="constant") + 1e-24)
+    """Centred moving RMS over ``n`` samples, dB (-240 dB for digital silence, never NaN)."""
+    return 10 * np.log10(mean_square(x, n) + 1e-24)
 
 
 def ctrl(xdb: np.ndarray, step: int) -> np.ndarray:

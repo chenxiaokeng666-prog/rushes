@@ -29,7 +29,7 @@ import soundfile as sf
 from scipy import signal
 
 from ..audiolab import frames, lag_samples, limiter_share, measure, pause_mask
-from ..util import which
+from ..util import log, which
 from .dsp import (
     STEP_S,
     ballistics,
@@ -80,6 +80,29 @@ DEFAULTS: dict = {
 }
 
 Words = list[tuple[float, float]]
+NONFINITE_MAX = 1e-3  # share of samples: at most this many stray NaN/Inf are zeroed (with a warning); more fails
+
+
+class NonFiniteAudio(RuntimeError):
+    """A step of the voice chain produced (or the input held) more NaN/Inf samples than ``NONFINITE_MAX``."""
+
+    def __init__(self, step: str, bad: int, n: int):
+        self.step, self.bad, self.n = step, bad, n
+        super().__init__(f"{step}: {bad} of {n} samples are not finite numbers (NaN/Inf)")
+
+
+def _finite(x: np.ndarray, step: str, S: dict) -> np.ndarray:
+    """``x`` with every sample finite: a few stray NaN/Inf (at most ``NONFINITE_MAX`` of the samples) become 0, logged
+    and recorded under ``stages.nonfinite``; more raise ``NonFiniteAudio`` (the step is broken: never pass it on)."""
+    ok = np.isfinite(x)
+    if ok.all():
+        return x
+    bad = int((~ok).sum())
+    if bad > max(1, int(len(x) * NONFINITE_MAX)):
+        raise NonFiniteAudio(step, bad, len(x))
+    S.setdefault("nonfinite", []).append({"step": step, "samples": bad})
+    log(f"audio: WARNING: {step}: {bad} non-finite sample(s) set to 0")
+    return np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
 def _gain_curve(x: np.ndarray, g_db: np.ndarray, step: int) -> np.ndarray:
@@ -484,19 +507,38 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     x = x.mean(1)
     S: dict = {}
     steps: list[str] = []
-    rep: dict = {"chain": "voice", "in": measure(voice, words or None), "stages": S, "steps": steps}
+    warn: list[str] = []
+    x = _finite(x, "input", S)
+    rep: dict = {"chain": "voice", "in": measure(voice, words or None), "stages": S, "steps": steps, "warnings": warn}
     target, tp = float(C["target_lufs"]), float(C["true_peak"])
+
+    # Float input over full scale (a hot OBS track keeps its overs in float): scaled to peak 1.0 before anything else.
+    # A pre-scale, not a declip: the flat tops of real clipping are not rebuilt; the pre-gain below sets the level.
+    pk = float(np.abs(x).max()) if len(x) else 0.0
+    clipped = int(rep["in"].get("clipped") or 0)
+    if pk > 1.0:
+        x = (x / pk).astype(np.float32)
+        S["input_prescale_db"] = round(-20 * np.log10(pk), 2)
+        steps.append(f"pre-scale {S['input_prescale_db']:+.2f} dB (input peaks over full scale)")
+    if clipped:
+        warn.append(
+            f"the input voice is clipped: {clipped} sample(s) at or over full scale (peak {20 * np.log10(max(pk, 1e-12)):+.1f}"
+            " dBFS); the chain cannot rebuild clipped peaks. A raw microphone track (ingest.audio_track) is usually not"
+            " clipped."
+        )
+        log("audio: WARNING: " + warn[-1])
 
     i0 = integrated_loudness(x, sr)
     g0 = WORK_LUFS - i0 if i0 > -70 else 0.0
-    x = (x * undb(g0)).astype(np.float32)
+    x = _finite((x * undb(g0)).astype(np.float32), "pre-gain", S)
     S["pregain_db"] = round(g0, 2)
     steps.append(f"pre-gain {g0:+.2f} dB to {WORK_LUFS:.0f} LUFS")
     if float(C["highpass"]) > 0:
-        x = highpass(x, sr, float(C["highpass"]))
+        x = _finite(highpass(x, sr, float(C["highpass"])), "high-pass", S)
         steps.append(f"high-pass {float(C['highpass']):g} Hz, 18 dB/oct")
     if C["deplosive"]:
         x, S["deplosive"] = deplosive(x, sr)
+        x = _finite(x, "de-plosive", S)
         steps.append("de-plosive < 150 Hz")
     floor = floor0 = pause_floor(x, sr, words)
     S["floor_at_work"] = round(floor, 1)
@@ -511,6 +553,7 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     if den != "off":
         cap = float(np.clip(max(need, floor - (DENOISE_ABOVE - 8)), 4, DENOISE_MAX))
         x, desc = denoise(x, sr, floor, den, work, cap)
+        x = _finite(x, "denoise", S)
         S["denoise"] = desc
         steps.append(desc)
         floor = pause_floor(x, sr, words)
@@ -522,21 +565,25 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
     S["floor_plan"] = plan
     if C["expander"]:
         x, S["expander"] = expander(x, sr, words, floor, range_db=EXPANDER_MAX)
+        x = _finite(x, "expander", S)
         steps.append(f"expander 2:1 under {S['expander']['threshold_dbfs']} dBFS, at most -8 dB")
     if C["eq"]:
-        x = eq(x, sr, C["eq"])
+        x = _finite(eq(x, sr, C["eq"]), "eq", S)
         steps.append("eq " + ", ".join(f"{f:g} Hz Q{q:g} {g:+g} dB" for f, q, g in C["eq"]))
     if C["deesser"]:
         x, S["deesser"] = deesser(x, sr)
+        x = _finite(x, "de-esser", S)
         steps.append(f"de-esser {S['deesser']['band'][0]}-{S['deesser']['band'][1]} Hz")
     if C["compress"]:
         x, S["leveler"] = leveler(x, sr, WORK_LUFS)
+        x = _finite(x, "leveler", S)
         steps.append(f"leveler RMS 2:1 at {WORK_LUFS:.0f} dBFS")
     x, S["peak_catcher"] = peak_catcher(x, sr, min(PEAK_OVER, tp - 0.6 - target + CENTRE_DB))  # centred: under the ceiling
+    x = _finite(x, "peak catcher", S)
     steps.append(f"peak catcher at {S['peak_catcher']['ceiling_dbfs']} dBFS")
 
     gv = target - integrated_loudness(x, sr)
-    vbus = (x * undb(gv)).astype(np.float32)
+    vbus = _finite((x * undb(gv)).astype(np.float32), "voice bus", S)
     sf.write(work / "voice_bus.wav", vbus, sr, subtype="FLOAT")
     vm = momentary(vbus, sr)
     vm95 = float(np.percentile(vm[vm > -70], 95)) if (vm > -70).any() else target
@@ -559,7 +606,8 @@ def finish(voice: Path, words: Words, cfg: dict, work: Path) -> dict:
 
     gm = solve_gain(mix, sr, target, tp)
     pre = mix * np.float32(undb(gm))
-    y, gr = master_limit(pre, sr, tp)
+    y, gr = master_limit(_finite(pre, "master gain", S), sr, tp)
+    y = _finite(y, "master limiter", S)
     share = limiter_share(pre, y, sr)
     sf.write(work / "mix.wav", y, sr, subtype="FLOAT")
     S["master"] = {"gain_db": round(gm, 2), "limiter_share": round(share, 4), "limiter_max_db": round(float(gr.max()), 2)}
