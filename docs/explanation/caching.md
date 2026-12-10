@@ -39,11 +39,15 @@ run on another NVIDIA card reuses results, a CPU fallback does not. A machine wh
 
 Run folders are per profile (`<take>/_rushes/<profile>/`), but some results depend only on the take and the stage's
 own key: ingest, analyze and transcribe (`@stage(share=True)`). They keep a copy of what they produced in
-`<take>/_rushes/stages/<stage>/<key>/`. When another profile of the same take misses in its own folder, it looks there
+`<take>/_rushes/.stages/<stage>/<key>/`. When another profile of the same take misses in its own folder, it looks there
 first: a stored result with the same key is copied in, recorded as that stage's under that key (so everything after it
 keys exactly as in the first profile) and reported as a cache hit with the note `take store`. Switching from one
 profile to another never re-runs a 13-minute analyze unless a key it reads changed. Files are copied, never linked
-(some writers truncate in place); the three newest keys per stage are kept. Delete `_rushes/` to clear it.
+(some writers truncate in place); the three newest keys per stage are kept. The store sits in the take whatever
+`--out` says, under a dot name no profile can take (the GUI never lists it). A save copies into a private temporary
+folder under a per-stage lock and renames it into place, so two profiles saving one key at once both succeed; the
+manifest records each file's size and SHA-256, and a stored file that no longer matches is a miss. Delete `_rushes/`
+to clear it.
 
 ## Running at once without confusing the cache
 

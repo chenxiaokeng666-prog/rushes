@@ -57,7 +57,7 @@ thumbnails, shorts). A rush is hashed in full; a file a stage wrote is keyed by 
 `state.json` `files` (a file changed since, by hand, falls back to size + first/last MiB). A stage re-runs when its key
 changes or an output is missing. Changing `captions.max_chars` therefore re-runs captions, render, qa and the derived
 stages, but not transcription, cut or audio. `--force` ignores the cache; `--only`, `--from` and `--to` select stages.
-Ingest, analyze and transcribe also keep their results in the take (`<take>/_rushes/stages/`), so another profile of
+Ingest, analyze and transcribe also keep their results in the take (`<take>/_rushes/.stages/`), so another profile of
 the same take reuses them when their key is the same (see [caching](explanation/caching.md)).
 
 ## Determinism and models
