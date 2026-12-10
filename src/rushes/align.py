@@ -365,7 +365,10 @@ def _place_unaligned(out: list[dict], done: list[bool]) -> None:
             t = t1
         if any(t1 - t0 < MIN_ROOM_S / 2 for (t0, t1), j in zip(placed, run) if letters[j]):
             step = (hi - lo) / len(run)
-            placed = [(lo + step * i, lo + step * (i + 1)) for i in range(len(run))]
+            # Pin the run's outer boundaries: recomputing ``lo + step * len(run)`` can exceed ``hi`` by one ULP,
+            # making the last ordinary word overlap the fixed anchor that supplied ``hi``.
+            edges = [lo, *(lo + step * i for i in range(1, len(run))), hi]
+            placed = list(zip(edges, edges[1:]))
         for (t0, t1), j in zip(placed, run):
             out[j]["t0"], out[j]["t1"] = t0, t1
             if not letters[j]:  # a number between two words that aligned counts as aligned
