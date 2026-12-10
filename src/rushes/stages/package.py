@@ -12,6 +12,7 @@ from ..artifacts import read_artifact, write_artifact
 from ..lint import lint_text, youtube_metadata
 from ..llm import LLMError, Provider, ask_json
 from ..pipeline import Ctx, StageFailed, stage
+from ..timeline import master_offset_s
 from ..util import log, mmss, norm_words
 
 DOCTRINE = (
@@ -120,9 +121,10 @@ def package(ctx: Ctx) -> None:
     sents = re.split(r"(?<=[.!?])\s+", transcript)
     lead = copy.get("lead") or " ".join(sents[:2])[:300]
     B = ctx.profile.section("brand_values")
-    desc = describe(
-        P["description"], lead, edl.get("chapters", []), B.get("links") or {}, B.get("credits", ""), P.get("hashtags") or []
-    )
+    mj = ctx.o("master.json")
+    off = master_offset_s(edl, read_artifact(mj, "master") if mj.exists() else None)  # the master's own timeline
+    chapters = [{**c, "t": round(float(c["t"]) + off, 3)} for c in edl.get("chapters", [])]
+    desc = describe(P["description"], lead, chapters, B.get("links") or {}, B.get("credits", ""), P.get("hashtags") or [])
     proper = ctx.p("lint.proper") or {}
     for k, v in proper.items():
         title = re.sub(rf"\b{re.escape(k)}\b", v, title, flags=re.I)
@@ -166,8 +168,8 @@ def package(ctx: Ctx) -> None:
         "status": status,
         "paidProductPlacementDetails": {"hasPaidProductPlacement": bool(ctx.p("publish.paid_placement"))},
         "playlist": ctx.p("publish.playlist") or None,
-        "chapters": edl.get("chapters", []),
-        "runtime": edl["runtime"],
+        "chapters": chapters,
+        "runtime": round(float(edl["runtime"]) + off, 3),
     }
     write_artifact(ctx.o("meta.json"), "meta", meta)
     ctx.o("description.txt").write_text(title + "\n\n" + desc + "\n")

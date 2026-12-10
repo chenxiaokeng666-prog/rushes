@@ -649,3 +649,172 @@ def test_a_removed_filler_right_before_the_first_word_does_not_push_the_start_in
         forbidden=[(1.0, 1.4)],
     )
     assert pieces[0]["src0"] <= 1.4
+
+
+# ------------------------------------------------------------------ review round (Codex findings 1-5)
+
+
+def test_voice_at_the_first_frame_is_open_whatever_the_recogniser_says():
+    # speech starts mid-word at frame 0; the recogniser puts its first word at 0.60
+    w = words_of([("rest", 0.6, 0.9), ("of.", 0.95, 1.2), ("New", 3.0, 3.3), ("one.", 3.4, 3.8)])
+    s = sentences_from_words(w)
+    e = env_of(6.0, [(0.0, 1.25), (3.0, 3.85)])
+    assert edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e))["start"] == 0
+
+
+def test_an_open_start_fails_the_gate_until_keep_says_it_is_whole(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    spec = [("Hello", 0.0, 0.3), ("there.", 0.35, 0.7), *TAKE[3:8]]
+    ctx = _cut_ctx(tmp_path, spec, [(0.0, 0.75), (5.0, 7.0)], 12.0)
+    edl = build_edl(ctx)
+    assert 0 in edl["kept_sentences"]  # never dropped: a clean "Hello there." looks the same as a cut-off word
+    assert edl["edges"]["start_open"] and not edl["edges"]["start_keep"]
+    assert any("first frame" in x for x in edl["warnings"])
+    ok, info = edges.edges_gate(
+        edl, _env_for(ctx), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3, lead_pad_s=edl["lead_pad_s"]
+    )
+    assert not ok and info["start"]["open_ok"] is False  # the held picture does not rescue it
+    ctx2 = _cut_ctx(tmp_path / "k", spec, [(0.0, 0.75), (5.0, 7.0)], 12.0, edits={"keep": [0]})
+    edl2 = build_edl(ctx2)
+    assert edl2["edges"]["start_keep"]
+    ok2, info2 = edges.edges_gate(
+        edl2, _env_for(ctx2), min_tail_s=0.3, master_s=11.0, last_word_out_s=10.3, lead_pad_s=edl2["lead_pad_s"]
+    )
+    assert info2["start"]["open_ok"] is True
+
+
+def _env_for(ctx):
+    from rushes import trims
+
+    return trims.envelope_file(ctx.w("voice.wav"), 0.01)
+
+
+def test_an_edit_that_ends_before_unrecognised_speech_fails_the_gate(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    spec = [("We", 1.0, 1.2), ("need", 1.3, 1.5), ("to", 1.6, 1.8)]  # "fix it" at 2.6-3.2 was missed
+    ctx = _cut_ctx(tmp_path, spec, [(1.0, 1.85), (2.6, 3.2)], 6.0)
+    edl = build_edl(ctx)
+    assert edl["edges"]["unaccounted_s"] >= 0.5 and not edl["edges"]["sentence_end"]
+    ok, info = edges.edges_gate(edl, _env_for(ctx), min_tail_s=0.3, master_s=edl["runtime"], last_word_out_s=edl["runtime"] - 0.5)
+    assert not ok and not info["end"]["complete_ok"]
+
+
+def test_cut_speech_that_starts_before_its_word_time_is_accounted_for(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    ctx = _cut_ctx(tmp_path, TAKE, VOICE, 9.02)  # the dropped fragment is voiced, with a late word time
+    assert build_edl(ctx)["edges"]["unaccounted_s"] < 0.3
+
+
+def test_quiet_unaligned_speech_is_kept_and_reviewed(tmp_path):
+    import json
+
+    from rushes.stages.cut import build_edl
+
+    ctx = _silent_dup_ctx(tmp_path)
+    # real speech at -45 dBFS in a -50 dBFS room: nothing aligned, but it is sound, so never dropped
+    import soundfile as sf
+
+    rate = 16000
+    t = np.arange(int(12.0 * rate)) / rate
+    x = 0.003 * np.random.default_rng(1).standard_normal(len(t))
+    for a, b in [(2.0, 3.6), (4.0, 4.9), (5.0, 7.0)]:
+        m = (t >= a) & (t < b)
+        x[m] += 0.0056 * np.sin(2 * np.pi * 140 * t[m]) + 0.3 * (a == 5.0) * np.sin(2 * np.pi * 140 * t[m])
+    sf.write(ctx.w("voice.wav"), x.astype(np.float32), rate)
+    edl = build_edl(ctx)
+    assert 1 in edl["kept_sentences"] and not any("no_voice" in w for w in edl["warnings"])
+    assert json.loads(ctx.w("edl.json").read_text())["reject"] == []
+
+
+def test_a_retake_ending_where_the_next_word_starts_keeps_that_word_whole(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    spec = [
+        ("Bad", 1.0, 1.4),
+        ("one.", 1.45, 1.79),
+        ("Good", 1.80, 2.2),
+        ("one.", 2.25, 2.7),
+        ("Next", 4.0, 4.4),
+        ("up.", 4.45, 4.9),
+    ]
+    ctx = _cut_ctx(tmp_path, spec, [(1.0, 2.75), (4.0, 4.95)], 8.0, edits={"cut": [0]})
+    edl = build_edl(ctx)
+    assert not edl["reject"] and not any("dropped sentences" in w for w in edl["warnings"])
+    assert 1 in edl["kept_sentences"] and any(p["src0"] <= 1.80 for p in edl["pieces"])
+
+
+def test_a_partly_kept_sentence_with_sound_fails_loudly_instead_of_being_dropped(tmp_path):
+    from rushes.stages import cut as cut_mod
+
+    ctx = _silent_dup_ctx(tmp_path)
+    (tmp_path / "edits.json").write_text('{"keep": [1]}')
+    real = cut_mod.validate
+    cut_mod.validate = lambda *a, **k: (["sentence 1 is only partly kept (word 'we' at 4.60s)"], [])
+    try:
+        with pytest.raises(Exception, match="partly kept|rejected"):
+            cut_mod.build_edl(ctx)
+    finally:
+        cut_mod.validate = real
+
+
+def test_master_offset_is_one_frame_exact_number(tmp_path):
+    from rushes.stages.cut import write_cmx_edl
+    from rushes.timeline import master_offset_s
+
+    edl = {"out_fps": 30.0, "lead_pad_s": 0.7667}
+    assert master_offset_s(edl) == pytest.approx(23 / 30, abs=1e-6)
+    assert master_offset_s(edl, {"intro_frames": 30}) == 1.0  # the rendered master wins over the plan
+    assert master_offset_s({"out_fps": 30.0}) == 0.0
+    assert master_offset_s({"out_fps": 30.0, "lead_pad_s": 0.5, "master_offset_s": 1.0}) == 1.0  # an intro/sting adds here
+    pieces = [{"src0": 2.0, "src1": 4.0, "out0": 0.0, "out1": 2.0}]
+    write_cmx_edl(pieces, 30.0, "r", tmp_path / "a.edl", 1.0)
+    assert "00:00:01:00 00:00:03:00" in (tmp_path / "a.edl").read_text()  # record times start at the offset
+
+
+@settings(max_examples=120, deadline=None)
+@given(
+    st.lists(st.tuples(st.integers(2, 4), st.floats(0.0, 1.2)), min_size=3, max_size=6),
+    st.sampled_from([24.0, 29.97, 30.0, 59.94]),
+    st.floats(0.0, 1.0),
+    st.data(),
+)
+def test_end_to_end_kept_words_stay_whole_after_fit_merge_and_snap(sentences, fps, lead_in, data):
+    """Fit the edges, merge, snap: every kept word is still whole inside a kept piece, any cut sentence, any pacing."""
+    from rushes.stages.cut import merge_small, snap, validate
+
+    spec, t = [], 1.0
+    for n, gap in sentences:
+        for k in range(n):
+            spec.append((f"w{len(spec)}" + ("." if k == n - 1 else ""), round(t, 3), round(t + 0.17, 3)))
+            t += 0.17 + (gap if k == n - 1 else 0.0)
+    w = words_of(spec)
+    s = sentences_from_words(w)
+    cut = data.draw(st.integers(0, len(s) - 1))
+    kept = {x["id"] for x in s} - {cut}
+    duration = t + 2.0
+    Ec = {**E, "frame": 1 / fps, "max_pause": 5.0}
+    pieces = build_pieces(w, kept, s, Ec)
+    sent_of = {i: x["id"] for x in s for i in range(x["w0"], x["w1"] + 1)}
+    forbidden = [(x["t0"], x["t1"]) for x in w if sent_of[x["i"]] not in kept]
+    e = env_of(duration, [(x["t0"], x["t1"]) for x in w])
+    edges.fit_edges(
+        pieces,
+        w,
+        kept,
+        s,
+        e,
+        edges.floor_db(e),
+        duration=duration,
+        scene_starts=[],
+        lead_in=lead_in,
+        tail=0.7,
+        post_roll=0.45,
+        forbidden=forbidden,
+    )
+    pieces = merge_small(pieces, Ec, forbidden)
+    snap(pieces, fps, duration)
+    rej, _ = validate(pieces, w, kept, s, Ec)
+    assert not rej, rej

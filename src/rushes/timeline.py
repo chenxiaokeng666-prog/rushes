@@ -97,6 +97,17 @@ def output_fps(edl: dict, ing: dict | None = None) -> float:
     return float(edl.get("out_fps") or edl.get("fps") or (ing or {}).get("fps") or 30.0)
 
 
+def master_offset_s(edl: dict, master: dict | None = None) -> float:
+    """Seconds the master carries in front of the edit: the one frame-exact edit-to-master offset every external track
+    adds (SRT/VTT, published chapters, runtime, CMX/OTIO exports). Today the held lead-in picture (``edl.json``
+    ``lead_pad_s``); anything else that inserts time before the edit (an intro, a sting) adds to ``master_offset_s`` in
+    the EDL, and a rendered ``master.json`` (``intro_frames``, what was actually joined) wins over the plan."""
+    fps = output_fps(edl)
+    if master is not None and "intro_frames" in master:
+        return round(int(master["intro_frames"]) / fps, 6)
+    return round(round(float(edl.get("master_offset_s", edl.get("lead_pad_s") or 0.0)) * fps) / fps, 6)
+
+
 # Older EDLs named the main rush "primary"; pieces now carry the ingest role ("main", "cam").
 RUSH_ALIASES = {"primary": "main"}
 

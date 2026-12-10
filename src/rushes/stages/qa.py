@@ -415,6 +415,9 @@ def edges_gates(r: QARun) -> None:
             ]
         )
         black_ok = not [x for x in re.findall(r"black_start:([\d.]+)", e) if float(x) < 0.2]
+    hold_ok = None
+    if pad > 0:  # what the render really joined in front, not what the cut planned
+        hold_ok = int(r.master_json.get("intro_frames") or 0) == round(pad * r.fps)
     ow = r.words_out
     runtime = float(edl.get("runtime") or r.duration)
     ok, info = edgelib.edges_gate(
@@ -426,6 +429,7 @@ def edges_gates(r: QARun) -> None:
         bus_env=None if bumpers > 0 else bus,
         black_ok=black_ok,
         lead_pad_s=pad,
+        hold_ok=hold_ok,
     )
     r.info["edges"] = info
     r.gates["edges_clean"] = ok
@@ -942,6 +946,9 @@ EDGE_WORDS = {
     "scene_ok": "it starts before the scene start (a title or black card)",
     "bus_ok": "the voice is already sounding at the very first or last instant",
     "black_ok": "the first frames are black",
+    "open_ok": "the voice is already sounding at the first frame of the recording, so its first word may be cut (keep the sentence in edits.json to say it is whole)",
+    "hold_ok": "the held lead-in picture is not what the cut planned",
+    "complete_ok": "voice follows the edit that the transcript does not account for (it may end mid-sentence)",
     "tail_ok": "it ends less than qa.min_tail_s after the last word",
     "source_end_ok": "the last word runs into the end of the recording",
     "sentence_ok": "it ends before a sentence is finished",

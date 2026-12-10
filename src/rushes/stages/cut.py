@@ -21,7 +21,7 @@ from .. import trims as trimlib
 from ..artifacts import read_artifact, write_artifact
 from ..lint import chapters as lint_chapters
 from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
-from ..timeline import frame_pieces, from_dicts, to_output
+from ..timeline import frame_pieces, from_dicts, master_offset_s, to_output
 from ..util import jload, log, run, stderr_of, which
 
 CUT_FLAGS = {"retake", "filler", "editor", "fragment", "false_start", "tangent", "aside_to_editor", "scan"}
@@ -329,7 +329,9 @@ def plan_sentence(ch: dict, plan: list[dict], kept: set[int]) -> int | None:
     return best if best is not None else int(sid)
 
 
-def write_cmx_edl(pieces: list[dict], fps: float, reel: str, path: Path) -> None:
+def write_cmx_edl(pieces: list[dict], fps: float, reel: str, path: Path, offset: float = 0.0) -> None:
+    """``offset``: seconds the master carries before the edit (``timeline.master_offset_s``): record times start there."""
+
     def tc(t: float) -> str:
         f = int(round(t * fps))
         r = int(round(fps))
@@ -337,12 +339,14 @@ def write_cmx_edl(pieces: list[dict], fps: float, reel: str, path: Path) -> None
 
     lines = ["TITLE: rushes edit", "FCM: NON-DROP FRAME", ""]
     for i, p in enumerate(pieces, 1):
-        lines.append(f"{i:03d}  AX       AA/V  C        {tc(p['src0'])} {tc(p['src1'])} {tc(p['out0'])} {tc(p['out1'])}")
+        lines.append(
+            f"{i:03d}  AX       AA/V  C        {tc(p['src0'])} {tc(p['src1'])} {tc(p['out0'] + offset)} {tc(p['out1'] + offset)}"
+        )
         lines.append(f"* FROM CLIP NAME: {reel}")
     path.write_text("\n".join(lines) + "\n")
 
 
-def write_otio(pieces: list[dict], fps: float, src: str, path: Path) -> bool:
+def write_otio(pieces: list[dict], fps: float, src: str, path: Path, offset: float = 0.0) -> bool:
     try:
         import opentimelineio as otio  # noqa: PLC0415
     except ImportError:
@@ -350,6 +354,14 @@ def write_otio(pieces: list[dict], fps: float, src: str, path: Path) -> bool:
     tl = otio.schema.Timeline(name="rushes edit")
     tr = otio.schema.Track(name="V1")
     tl.tracks.append(tr)
+    if offset > 0:  # the held lead-in picture: a gap, so the timeline matches the master
+        tr.append(
+            otio.schema.Gap(
+                source_range=otio.opentime.TimeRange(
+                    otio.opentime.RationalTime(0, fps), otio.opentime.RationalTime(offset * fps, fps)
+                )
+            )
+        )
     for p in pieces:
         rng = otio.opentime.TimeRange(
             otio.opentime.RationalTime(p["src0"] * fps, fps), otio.opentime.RationalTime((p["src1"] - p["src0"]) * fps, fps)
@@ -516,26 +528,35 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         float(ctx.p("cut.key_pause", E["max_pause"])),
         float(ctx.p("cut.key_post", E["post_roll"])),
     )
-    edge_cut = {v for v in frag.values() if v is not None}
     for side, sid in frag.items():
         if sid is None:
             continue
         txt = next(x["text"] for x in sents if x["id"] == sid)
-        if sid in keep_ids:
-            warn_edges.append(f"kept sentence {sid} ({txt!r}) although the recording cuts it off at its {side} (edits.json keep)")
+        if side == "start":  # indeterminate: never dropped; edges_clean fails until keep says the first word is whole
+            warn_edges.append(
+                f"the voice already sounds at the first frame of the recording: sentence {sid} ({txt!r}) may begin mid-word; "
+                f"if it is whole, say so with edits.json keep: [{sid}]"
+            )
+        elif sid in keep_ids:
+            warn_edges.append(f"kept sentence {sid} ({txt!r}) although the recording cuts it off at its end (edits.json keep)")
         else:
             warn_edges.append(
-                f"dropped sentence {sid} ({txt!r}): the recording cuts it off at its {side} with the voice still sounding; "
+                f"dropped sentence {sid} ({txt!r}): the recording cuts it off at its end with the voice still sounding; "
                 f"keep it with edits.json keep: [{sid}]"
             )
-    cut |= edge_cut
-    if env is not None:  # a sentence over no voice at all, never aligned: the recogniser made it up (flag no_voice)
-        for sid in edgelib.silent_sentences(words, sents, env, floor):
+            cut.add(sid)
+    if env is not None:
+        drop, review = edgelib.silent_sentences(words, sents, env, floor)
+        for sid in drop:  # no sound at all under words nothing aligned: the recogniser made them up (flag no_voice)
             if sid not in keep_ids and sid not in cut:
                 cut.add(sid)
                 warn_edges.append(
-                    f"dropped sentence {sid} (no_voice): no voice under it and no word aligned; keep it with edits.json keep: [{sid}]"
+                    f"dropped sentence {sid} (no_voice): no sound under it and no word aligned; keep it with edits.json keep: [{sid}]"
                 )
+        for sid in review:  # only quiet next to the floor: may be real quiet speech the aligner missed; never dropped
+            warn_edges.append(
+                f"review sentence {sid}: no word aligned and its voice is very quiet (kept; cut it with edits.json cut if it is not speech)"
+            )
     cut -= keep_ids
     kept = {s["id"] for s in sents if s["id"] not in cut}
     db = float(ctx.p("cut.silence_db", -35))
@@ -580,8 +601,11 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         rej, warn = [], []
         kept = {s["id"] for s in sents if any(p["src0"] - 0.01 <= s["t0"] and s["t1"] <= p["src1"] + 0.01 for p in pieces)}
     edge_info = edgelib.edge_report(pieces, edge_info, ing["duration"]) if edge_info else {}
-    if edge_info and any(v in keep_ids for v in frag.values() if v is not None):
-        edge_info["override"] = True
+    if edge_info:
+        if frag["end"] is not None and frag["end"] in keep_ids:
+            edge_info["override"] = True
+        edge_info["start_open"] = frag["start"] is not None
+        edge_info["start_keep"] = frag["start"] is not None and frag["start"] in keep_ids
     warn += warn_edges + list(_degraded)
     if edge_info and edge_info["lead_s"] < lead_in - 0.05:
         warn.append(
@@ -624,8 +648,9 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
     share = aligned_share(words)
     write_trims(ctx, found, timing, joins, unmatched, share)
     if ctx.p("render.export_timeline", True):
-        if not write_otio(pieces, ing["fps"], ing["main"], ctx.o("timeline.otio")):
-            write_cmx_edl(pieces, ing["fps"], Path(ing["main"]).name, ctx.o("timeline.edl"))
+        off = master_offset_s(edl)
+        if not write_otio(pieces, ing["fps"], ing["main"], ctx.o("timeline.otio"), off):
+            write_cmx_edl(pieces, ing["fps"], Path(ing["main"]).name, ctx.o("timeline.edl"), off)
     log(
         f"cut ({eng}): {len(pieces)} pieces, {ing['duration']:.1f}s -> {total:.1f}s, {len(cut)} sentences cut, "
         f"{len(chs)} chapters"
@@ -633,14 +658,23 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         + (f", {share:.0%} of words aligned" if share is not None else "")
         + (f"; warnings: {warn}" if warn else "")
     )
-    bad = {int(x) for r_ in rej for x in PARTLY_KEPT.findall(r_)} - set(extra_cut or ())
-    if bad and not _degraded and eng == "words":  # never fail a whole run on one sentence: drop it, say so, re-cut once
-        log(f"cut: sentences {sorted(bad)} are only partly kept; dropping them and cutting again")
-        return build_edl(
-            ctx, (extra_cut or set()) | bad, (f"dropped sentences {sorted(bad)}: only partly kept (no voice under part of them)",)
-        )
+    bad = {int(x) for r_ in rej for x in PARTLY_KEPT.findall(r_)}
+    if bad and eng == "words" and env is not None and len(_degraded) < 5:
+        # a sentence the validator cannot keep whole goes only when there is no sound under it (verified missing audio);
+        # the cut is retried until nothing new fails. A sentence edits.json keeps, or with sound, fails the run.
+        gone = edgelib.absolutely_silent(sents, bad - keep_ids, env)
+        if gone:
+            log(f"cut: sentences {sorted(gone)} have no sound under them and are only partly kept; dropping them")
+            return build_edl(
+                ctx,
+                (extra_cut or set()) | gone,
+                (*_degraded, f"dropped sentences {sorted(gone)}: no sound under them (only partly kept)"),
+            )
     if rej:
-        raise StageFailed("EDL rejected by the validator:\n  " + "\n  ".join(rej))
+        raise StageFailed(
+            "EDL rejected by the validator:\n  " + "\n  ".join(rej),
+            fix="a word is only partly inside the edit: check edits.json keep/cut for that sentence, or raise cut.pre_roll",
+        )
     return edl
 
 
