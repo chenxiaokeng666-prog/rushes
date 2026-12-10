@@ -52,7 +52,7 @@ def score_title(t: str, keywords: list[str], max_len: int) -> tuple[float, list[
     return round(s, 3), why
 
 
-def fallback_title(ctx: Ctx, topic: str, sentences: list[str] | None = None) -> tuple[str, str, str]:
+def fallback_title(ctx: Ctx, topic: str, sentences: list[str] | None = None, topic_tier: str = "rules") -> tuple[str, str, str]:
     """(title, tier, why) without a model: ``package.title``; the folder name when it reads like a title; the plan
     topic when it is a phrase; the best transcript phrase; else the neutral title."""
     fixed = ctx.p("package.title") or ""
@@ -62,16 +62,19 @@ def fallback_title(ctx: Ctx, topic: str, sentences: list[str] | None = None) -> 
     if named:
         return named, "folder", "the take folder name reads like a title"
     if topic and not proposal_problems(topic, "topic"):
-        return sentence_case(topic), "rules", "the plan topic phrase"
+        tier = topic_tier if topic_tier in ("local", "hosted") else "rules"
+        return sentence_case(topic), tier, f"the plan topic phrase ({tier})"
     title, why = rules_title(sentences or [])
     return title, ("neutral" if title == NEUTRAL_TITLE else "rules"), why
 
 
-def rules_thumb_text(sentences: list[str], max_words: int) -> list[str]:
-    """A short transcript phrase for the thumbnail (2 to ``max_words`` words), or none."""
+def rules_thumb_text(sentences: list[str], max_words: int, title: str = "") -> list[str]:
+    """A short transcript phrase for the thumbnail (2 to ``max_words`` words) that shares no word with the title (it
+    complements the title, never repeats it), or none."""
     if max_words < 1:
         return []
-    p = pick_phrase(sentences, min_words=min(2, max_words), max_words=max_words, max_chars=40)
+    avoid = {w.lower() for w in tokens(title)}
+    p = pick_phrase(sentences, min_words=min(2, max_words), max_words=max_words, max_chars=40, avoid=avoid)
     return [sentence_case(p.text)] if p else []
 
 
@@ -151,17 +154,17 @@ def package(ctx: Ctx) -> None:
                 copy["dropped_titles"] = dropped
         else:
             log(f"package: deterministic copy ({ans.why})")
-    det, det_tier, det_why = fallback_title(ctx, plan.get("topic", ""), sents)
-    cands = [] if P["title"] else [{"title": t, "tier": tier["tier"]} for t in copy.get("titles", [])]
+    det, det_tier, det_why = fallback_title(ctx, plan.get("topic", ""), sents, plan.get("topic_source", "rules"))
+    cands = [] if P["title"] else [{"title": t, "tier": tier["tier"], "source": tier["why"]} for t in copy.get("titles", [])]
     if not cands or det_tier != "neutral":
-        cands.append({"title": det, "tier": det_tier})
+        cands.append({"title": det, "tier": det_tier, "source": det_why})
     scored = sorted(
         ({**c, **dict(zip(("score", "why"), score_title(c["title"], keywords, int(P["title_max"]))))} for c in cands),
         key=lambda x: -x["score"],
     )
     write_artifact(ctx.w("titles.json"), "titles", scored)
     title, title_tier = scored[0]["title"], scored[0]["tier"]
-    title_why = det_why if title_tier == det_tier and title == det else tier["why"]
+    title_why = scored[0]["source"]
     lead = copy.get("lead") or " ".join(sents[:2])[:300]
     B = ctx.profile.section("brand_values")
     desc = describe(
@@ -189,7 +192,7 @@ def package(ctx: Ctx) -> None:
         if title_tier != "neutral" and 0 < len(tokens(title)) <= max_words:
             thumb, thumb_tier, thumb_why = [title], "title", f"no model text; the title fits in {max_words} words"
         else:
-            thumb = rules_thumb_text(sents, max_words)
+            thumb = rules_thumb_text(sents, max_words, title)
             thumb_tier = "rules" if thumb else "none"
             thumb_why = "transcript phrase" if thumb else "no model text and no short transcript phrase"
     write_artifact(ctx.w("thumb_text.json"), "thumb_text", thumb)

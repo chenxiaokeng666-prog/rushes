@@ -223,3 +223,11 @@ def test_package_endpoint_down_falls_back_without_delay(sample_run, tmp_path, mo
     assert time.perf_counter() - t0 < 3.0
     copy = read_artifact(ctx.w("copy.json"), "copy")
     assert copy["text_tier"]["tier"] == "rules" and "endpoint down" in copy["text_tier"]["attempts"][0]["error"]
+
+
+def test_rules_thumb_text_complements_the_title():
+    from rushes.stages.package import rules_thumb_text
+
+    tt = rules_thumb_text(SENTS, 4, "Why NASA tracks temperature anomalies")
+    assert all(not {w.lower() for w in tokens(t)} & {"temperature", "anomalies"} and len(tokens(t)) <= 4 for t in tt)
+    assert rules_thumb_text(SENTS, 0, "") == []

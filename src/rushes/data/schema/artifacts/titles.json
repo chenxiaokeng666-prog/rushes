@@ -32,6 +32,10 @@
           "tier": {
             "type": "string",
             "description": "Who proposed it: local, hosted, rules, folder, profile or neutral."
+          },
+          "source": {
+            "type": "string",
+            "description": "Why this candidate exists (which tier or rule produced it)."
           }
         },
         "required": [
