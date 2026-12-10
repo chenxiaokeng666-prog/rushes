@@ -242,7 +242,7 @@ def render_draft(dctx: Ctx) -> dict:
     from . import redact as redact_mod  # noqa: PLC0415
     from .render import fastpath  # noqa: PLC0415
     from .render.compose import edge_fades  # noqa: PLC0415
-    from .stages.render import RENDER_DIR, _bumpers, in_source_order, load_moves, window_path  # noqa: PLC0415
+    from .stages.render import RENDER_DIR, _bumpers, in_source_order, lead_pad_frames, load_moves, window_path  # noqa: PLC0415
     from .timeline import from_dicts, output_fps  # noqa: PLC0415
 
     ing = read_artifact(dctx.w("ingest.json"), "ingest")
@@ -253,7 +253,13 @@ def render_draft(dctx: Ctx) -> dict:
     colour = output_colour(video_stream(probe(ing["main"])))
     fps = output_fps(edl, ing)
     dst = dctx.outdir / VIDEO
-    fast = not overlays.load(dctx) and not redact_mod.load(dctx) and not _bumpers(dctx) and in_source_order(edl["pieces"])
+    fast = (
+        not overlays.load(dctx)
+        and not redact_mod.load(dctx)
+        and not _bumpers(dctx)
+        and not lead_pad_frames(edl, fps)
+        and in_source_order(edl["pieces"])
+    )
     try:
         if fast:
             pieces = from_dicts(edl["pieces"], fps)
