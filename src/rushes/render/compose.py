@@ -298,7 +298,7 @@ def encode_delivery(
     *,
     fps: float,
     frames: int,
-    audio_bitrate: str = "320k",
+    audio_bitrate: str = "384k",
     colour: Colour | None = None,
 ) -> None:
     """The single lossy encode: the lossless picture (an ffconcat list of parts, or one file), re-stamped on the
@@ -310,7 +310,7 @@ def encode_delivery(
     demux = ["-f", "concat", "-safe", "0"] if Path(src).suffix == ".ffconcat" else []
     cmd = ["ffmpeg", "-v", "error", "-y", *enc.pre, *demux, "-i", str(src), "-i", str(audio), "-map", "0:v", "-map", "1:a"]
     cmd += ["-vf", ",".join(vf), *enc.cargs, *(colour.args() if colour else []), "-r", rate, "-frames:v", str(frames)]
-    cmd += ["-af", "apad", "-c:a", "aac", "-b:a", audio_bitrate, "-ar", "48000", "-t", f"{frames / float(r):.6f}"]
+    cmd += ["-af", "apad", "-c:a", "aac", "-b:a", audio_bitrate, "-ar", "48000", "-ac", "2", "-t", f"{frames / float(r):.6f}"]
     cmd += ["-movflags", "+faststart", str(tmp)]
     res = ff.ffmpeg(cmd)
     if res.returncode != 0:

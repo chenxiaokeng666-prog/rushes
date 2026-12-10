@@ -240,7 +240,7 @@ def test_simple_chain_unchanged(ctx_factory, monkeypatch):
     from rushes.pipeline import load_stages, run_stage
 
     x, words = speechlike(6.0, seed=1, room_db=-75.0)
-    ctx = _stage_ctx(ctx_factory, x, words, **{"audio.chain": "simple"})
+    ctx = _stage_ctx(ctx_factory, x, words, **{"audio.chain": "simple", "audio.joins": "fade"})  # the v0.1 splice too
     calls: list[list] = []
     real = stage_mod.run
 
@@ -265,7 +265,9 @@ def test_simple_chain_unchanged(ctx_factory, monkeypatch):
     from rushes.audiolab import lag_samples
 
     e, _ = sf.read(ctx.w("voice_edit.wav"), dtype="float32")
-    m, _ = sf.read(ctx.w("mix.wav"), dtype="float32")
+    m, _ = sf.read(ctx.w("mix.wav"), dtype="float32", always_2d=True)
+    assert m.shape[1] == 2 and np.array_equal(m[:, 0], m[:, 1])  # stereo, centred, like the voice chain
+    m = m[:, 0]
     assert len(m) == len(e) and lag_samples(e, m, SR) == 0  # afftdn's 25 ms latency is taken back
     assert set(rep["gates"]) == {"integrated", "true_peak", "no_clipping"}
     assert rep["pass"]

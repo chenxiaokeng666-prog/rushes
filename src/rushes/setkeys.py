@@ -54,6 +54,9 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "audio.duck_db",
         "audio.duck_attack",
         "audio.duck_release",
+        "audio.duck_hold",
+        "audio.joins",
+        "audio.crossfade_ms",
         # matte, skin, bokeh
         "matte.enabled",
         "skin.enabled",

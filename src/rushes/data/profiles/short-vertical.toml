@@ -24,7 +24,7 @@ size = 0.05
 position = 0.72
 
 [audio]
-target_lufs = -14.0
+target_lufs = -14.0          # its platforms publish no loudness reference
 
 [plan]
 chapters = false
@@ -37,3 +37,6 @@ count = 0
 
 [moves]
 style = "energetic"         # vertical pacing: bigger punch-ins, more pushes (the 9:16 crop of 16:9 has headroom)
+
+[qa]
+max_true_peak = -1.0
