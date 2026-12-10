@@ -445,6 +445,59 @@ def _run_shorts(ctx) -> dict:
     return read_artifact(ctx.o("shorts.json"), "shorts")
 
 
+def test_short_caption_modes_turn_off_or_shift_selected_emphasis(ctx_factory):
+    from rushes.artifacts import write_artifact
+    from rushes.stages.shorts import short_caption_subs
+
+    ctx = ctx_factory(**{"captions.mode": "off"})
+    cfg = {
+        "captions": {
+            "mode": "off",
+            "size": 0.05,
+            "position": 0.72,
+            "emphasis_position": 0.72,
+            "emphasis_build": False,
+        },
+        "brand": {"accent_color": "#12AB34", "text_color": "#FFFFFF"},
+    }
+    assert list(short_caption_subs(ctx, 10.0, 20.0, cfg, 540, 960, [], 10.0)) == []
+
+    ctx.profile.values["captions.mode"] = "emphasis"
+    cfg["captions"]["mode"] = "emphasis"
+    write_artifact(
+        ctx.w("captions.json"),
+        "captions",
+        {
+            "mode": "emphasis",
+            "chunks": 2,
+            "lint": [],
+            "cues": [
+                {
+                    "t0": 12.0,
+                    "t1": 13.5,
+                    "text": "42 CUSTOMERS",
+                    "words": [[12.0, 12.3, "42"], [12.4, 12.8, "customers"]],
+                    "accent_i": 0,
+                    "w0": 0,
+                    "w1": 1,
+                },
+                {
+                    "t0": 25.0,
+                    "t1": 26.0,
+                    "text": "OUTSIDE SHORT",
+                    "words": [[25.0, 25.3, "outside"], [25.4, 25.8, "short"]],
+                    "accent_i": 1,
+                    "w0": 2,
+                    "w1": 3,
+                },
+            ],
+        },
+    )
+    [event] = list(short_caption_subs(ctx, 10.0, 20.0, cfg, 540, 960, [], 10.0))
+    assert event.start == 2000 and event.end == 3500
+    assert "42" in event.text and "CUSTOMERS" in event.text and "OUTSIDE" not in event.text
+
+
 def _frames(path: Path, w: int, h: int, fmt: str = "rgb24") -> np.ndarray:
     raw = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", fmt, "-"], capture_output=True, check=True

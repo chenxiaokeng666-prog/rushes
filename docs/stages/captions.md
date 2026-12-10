@@ -14,8 +14,9 @@ Maps the transcript words onto output time, groups them into readable caption ch
 
 ## Emphasis mode
 
-`captions.mode = "emphasis"` scores deterministic candidates from the edited `work/words_out.json`: numbers with
-their units, superlatives, opinion/problem markers, repeated content terms, the plan's topic keywords, and optional
+`captions.mode = "emphasis"` scores deterministic candidates from the edited `work/words_out.json`: every numeric
+token with a neighbouring word (including `%` and `x` suffixes), number/unit pairs, superlatives, opinion/problem
+markers, repeated content terms, the plan's topic keywords, and optional
 `work/salience.json` terms with their reasons. It takes at most `captions.emphasis_max_per_min` (2 by default), keeps
 starts at least `captions.emphasis_min_gap` (20 s) apart, and leaves out graphics cards and B-roll unless
 `captions.emphasis_overlays` is true.
@@ -23,13 +24,18 @@ starts at least `captions.emphasis_min_gap` (20 s) apart, and leaves out graphic
 Each selected card is an exact consecutive 2-3-word echo from the edited words, upper-cased without rewriting. It
 starts on the first word, holds 1.0-2.8 s, and can reveal one word at a time with `captions.emphasis_build`. The look is
 lower-centre, boxless white text in heavy Inter Bold (bundled under OFL-1.1; a configured brand font still wins), with
-a soft shadow and exactly one keyword in `brand_values.accent_color`. No model is needed for selection; any future
+a soft shadow and exactly one keyword in `brand_values.accent_color` (warm yellow `#FFD34D` when no brand accent is
+configured). No model is needed for selection; any future
 model ranking or phrase proposal must pass the same exact-substring validator before it can affect a card.
 
 Cards are caption review decisions with their deterministic reason. Rejecting a `caption:` decision writes the normal
 caption `hide` edit and vetoes that card on the next run. Their time and box are also registered in
 `work/overlays/captions.json` with `layer = "caption"`; this is metadata for review/coordination, not a second clip for
-the renderer to composite.
+the renderer to composite. Emphasis cards use the normal placement candidates to stay clear of faces, floating
+camera overlays and graphics; the chosen baseline drives both the ASS event and registered box.
+
+`captions.mode = "off"` writes the empty burn-in ASS file but removes SRT/VTT tracks, including stale tracks from an
+earlier mode, so publishing cannot mistake an empty caption track for an upload.
 
 ## Placement
 
@@ -139,8 +145,8 @@ For vertical frames, a platform profile's `safe_bottom_px` moves the caption pos
 - Input: `work/edl.json`, `work/words.json`, `work/analysis.json` (faces), `work/ingest.json`, `work/overlays/*.json`; emphasis mode also reads `work/plan.json` and optional `work/salience.json`.
 - `work/words_out.json`: `{schema, words: [[start, end, text]]}` in output time.
 - `work/captions.ass`: styled captions for burn-in.
-- `out/captions.srt`, `out/captions.vtt`: caption tracks.
-- `work/captions.json`: chunk count, lint notes, count of chunks ending on a function word, longest line, `cues` (output `t0`/`t1`, `text`, the first word's output start `word_t0`, source words `w0`/`w1`, `flags`), `reading` (the rules used), `fast`, `late` and `short` counts, `placement` (mode, lifted and halo counts, warnings, each cue's baseline, style and box).
+- `out/captions.srt`, `out/captions.vtt`: caption tracks when the selected mode produces cues and the corresponding output is enabled; absent in `off` mode.
+- `work/captions.json`: chunk count, lint notes, count of chunks ending on a function word, longest line, `cues` (output `t0`/`t1`, `text`, the first word's output start `word_t0`, source words `w0`/`w1`, `flags`; emphasis cues also carry exact `words` and `accent_i` for Shorts), `reading` (the rules used), `fast`, `late` and `short` counts, `placement` (mode, lifted and halo counts, warnings, each cue's baseline, style and box).
 - `work/overlays/captions.json`: emphasis-card timing and boxes (`layer = "caption"`); absent in running/off mode.
 
 ## GPU and hardware

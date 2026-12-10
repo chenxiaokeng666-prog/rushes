@@ -44,6 +44,7 @@ from .broll import broll_input, load_spans
 STOP = set(
     "and the of to my i a an in on at for with but or so that this is was it as from by be are like your our their his her".split()
 )
+EMPHASIS_ACCENT = "#FFD34D"
 
 EMPHASIS_UNITS = {
     "%",
@@ -166,15 +167,15 @@ def emphasis_candidates(words: list[list], topic_terms: Sequence[str] = (), sali
             }
         )
 
-    # Quantities include their unit. A symbol-prefixed or bare number without a known unit keeps one neighbouring word.
+    # Quantities include their unit. Every other recognised number keeps one neighbouring word.
     for i, word in enumerate(norms):
         raw = str(words[i][2])
-        numeric = bool(re.fullmatch(r"[$£€]?\d[\d,.]*(?:st|nd|rd|th)?", raw.strip(".,!?;:"))) or word in NUMBER_WORDS
+        numeric = bool(re.fullmatch(r"[$£€]?\d[\d,.]*(?:(?:st|nd|rd|th)|[%xX])?", raw.strip(".,!?;:"))) or word in NUMBER_WORDS
         if not numeric:
             continue
         if i + 1 < len(words) and norms[i + 1] in EMPHASIS_UNITS:
             add(i, i + 2, "quantity", 100, i, f"number or quantity with unit: {_echo_text(words[i : i + 2])}")
-        elif raw[:1] in "$£€" or word in NUMBER_WORDS:
+        else:
             a, b = _emphasis_window(words, i)
             add(a, b, "quantity", 95, i, f"number or quantity: {_echo_text(words[a:b])}")
 
@@ -819,7 +820,9 @@ def _color(hexs: str, alpha: int = 0) -> pysubs2.Color:
     return pysubs2.Color(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
 
 
-def build_emphasis_subs(cards: list[dict], ctx_cfg: dict, W: int, H: int) -> pysubs2.SSAFile:
+def build_emphasis_subs(
+    cards: list[dict], ctx_cfg: dict, W: int, H: int, placed: list[dict] | None = None, cx: int | None = None
+) -> pysubs2.SSAFile:
     """Boxless lower-centre emphasis cards. Bundled OFL Inter Bold is the heavy squared fallback; a configured brand
     font takes precedence. Exactly one word receives the brand accent.
     With ``emphasis_build`` each word starts a new cumulative state at that edited word's start time."""
@@ -843,10 +846,14 @@ def build_emphasis_subs(cards: list[dict], ctx_cfg: dict, W: int, H: int) -> pys
         marginv=0,
     )
     subs.styles["Emphasis"] = st
-    y = int(H * float(C.get("emphasis_position", min(float(C.get("position", 0.915)), 0.86))))
-    pos = f"{{\\an2\\pos({W // 2},{y})\\blur{max(1.0, round(fs * 0.045, 1))}}}"
+    default_y = float(C.get("emphasis_position", min(float(C.get("position", 0.915)), 0.86)))
+
+    def pos(k: int) -> str:
+        baseline = float(placed[k]["baseline"]) if placed else default_y
+        return f"{{\\an2\\pos({W // 2 if cx is None else cx},{int(H * baseline)})\\blur{max(1.0, round(fs * 0.045, 1))}}}"
+
     ass_c = lambda h: f"&H00{h[4:6]}{h[2:4]}{h[0:2]}&"  # noqa: E731  (ASS colours are BGR)
-    accent = ass_c((B.get("accent_color") or "#FFFFFF").lstrip("#"))
+    accent = ass_c((B.get("accent_color") or EMPHASIS_ACCENT).lstrip("#"))
     text = ass_c((B.get("text_color") or "#FFFFFF").lstrip("#"))
     esc = lambda s: str(s).replace("{", "(").replace("}", ")").replace("\\", "/")  # noqa: E731
 
@@ -858,7 +865,7 @@ def build_emphasis_subs(cards: list[dict], ctx_cfg: dict, W: int, H: int) -> pys
             parts.append(f"{{\\1c{accent}}}{word}{{\\1c{text}}}" if i == accent_i else word)
         return " ".join(parts)
 
-    for card in cards:
+    for k, card in enumerate(cards):
         ws = card["words"]
         if not ws:
             continue
@@ -868,7 +875,7 @@ def build_emphasis_subs(cards: list[dict], ctx_cfg: dict, W: int, H: int) -> pys
                     start=round(float(card["t0"]) * 1000),
                     end=round(float(card["t1"]) * 1000),
                     style="Emphasis",
-                    text=pos + "{\\fad(60,100)}" + shown(card, len(ws)),
+                    text=pos(k) + "{\\fad(60,100)}" + shown(card, len(ws)),
                 )
             )
             continue
@@ -882,7 +889,7 @@ def build_emphasis_subs(cards: list[dict], ctx_cfg: dict, W: int, H: int) -> pys
                     start=round(start * 1000),
                     end=round(end * 1000),
                     style="Emphasis",
-                    text=pos + ("{\\fad(60,0)}" if i == 0 else "") + shown(card, i + 1),
+                    text=pos(k) + ("{\\fad(60,0)}" if i == 0 else "") + shown(card, i + 1),
                 )
             )
     return subs
@@ -1091,6 +1098,10 @@ def _probe(ctx: Ctx, cues: list[dict], pieces: list):  # noqa: ANN202
 
 def _plain_tracks(ctx: Ctx, cues: list[dict], C: dict) -> None:
     """Sparse emphasis cues (or none) as the optional platform subtitle tracks."""
+    if not cues:
+        ctx.o("captions.srt").unlink(missing_ok=True)
+        ctx.o("captions.vtt").unlink(missing_ok=True)
+        return
     plain = pysubs2.SSAFile()
     for c in cues:
         plain.append(pysubs2.SSAEvent(start=round(float(c["t0"]) * 1000), end=round(float(c["t1"]) * 1000), text=str(c["text"])))
@@ -1152,6 +1163,8 @@ def _emphasis_captions(
     runtime: float,
     W: int,
     H: int,
+    pieces: list,
+    ingest_exists: bool,
 ) -> None:
     plan = {}
     try:
@@ -1173,8 +1186,6 @@ def _emphasis_captions(
         allow_cards=bool(C.get("emphasis_overlays", False)),
     )
     cards = apply_emphasis_vetoes(cards, words, ctx.edits().get("captions") or [])
-    subs = build_emphasis_subs(cards, cfg, W, H)
-    subs.save(str(ctx.w("captions.ass")))
 
     baseline = float(C.get("emphasis_position", min(float(C.get("position", 0.915)), 0.86)))
     box_cfg = C | {
@@ -1183,11 +1194,33 @@ def _emphasis_captions(
         "box": 0.0,
         "outline": 0.0,
         "shadow": 0.065,
+        "position": baseline,
     }
-    placed = []
+    analysis = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else None
+    auto = C.get("place", "auto") == "auto"
+    activity = _probe(ctx, cards, pieces) if auto and ingest_exists and cards else None
+    hidden = broll_hidden(load_spans(ctx))
+    segs = load_segments(ctx)
+    placed = (
+        place_cues(
+            cards,
+            faces_in_output(analysis, pieces, segs=segs, hidden=hidden),
+            overlays_mod.floating(blockers),
+            activity,
+            box_cfg,
+            W,
+            H,
+        )
+        if auto
+        else [
+            {**c, "baseline": baseline, "style": "plain", "box": cue_box(c, baseline, box_cfg, W, H), "luma": None} for c in cards
+        ]
+    )
+    subs = build_emphasis_subs(cards, cfg, W, H, placed)
+    subs.save(str(ctx.w("captions.ass")))
+
     for k, c in enumerate(cards):
-        box = cue_box({"text": c["text"]}, baseline, box_cfg, W, H)
-        placed.append({"t0": c["t0"], "t1": c["t1"], "baseline": baseline, "style": "emphasis", "box": list(box)})
+        box = placed[k]["box"]
         if ctx.stage:
             overlays_mod.register(
                 ctx,
@@ -1208,6 +1241,8 @@ def _emphasis_captions(
             "t1": round(float(c["t1"]), 3),
             "text": str(c["text"]),
             "word_t0": float(c["words"][0][0]),
+            "words": [list(w) for w in c["words"]],
+            "accent_i": int(c.get("accent_i", 0)),
             "w0": c.get("w0"),
             "w1": c.get("w1"),
             "reason": str(c["reason"]),
@@ -1237,11 +1272,21 @@ def _emphasis_captions(
             "short": 0,
             "placement": {
                 "mode": "emphasis",
-                "lifted": 0,
+                "lifted": sum(1 for p in placed if p["baseline"] != baseline),
                 "halo": 0,
-                "no_luma_probe": 0,
-                "warnings": [],
-                "cues": placed,
+                "no_luma_probe": sum(1 for p in placed if p.get("luma") is None),
+                "warnings": [p["warning"] for p in placed if p.get("warning")],
+                "cues": [
+                    {
+                        "t0": p["t0"],
+                        "t1": p["t1"],
+                        "baseline": p["baseline"],
+                        "style": "emphasis",
+                        "box": list(p["box"]),
+                    }
+                    | ({"warning": p["warning"]} if p.get("warning") else {})
+                    for p in placed
+                ],
             },
             "emphasis": {
                 "candidate_count": len(candidates),
@@ -1292,6 +1337,8 @@ def captions(ctx: Ctx) -> None:
             float(runtime or 0.0),
             W,
             H,
+            pieces,
+            ing_ok,
         )
         return
     chunks = chunk_words(ow, int(C["max_chars"]), int(C["lines"]), rules, [p.out1 for p in pieces[:-1]], runtime)

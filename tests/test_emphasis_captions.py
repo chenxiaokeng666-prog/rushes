@@ -28,6 +28,19 @@ def test_candidate_rules_cover_quantities_superlatives_opinions_and_key_terms():
     assert all(c["text"] == " ".join(w[2] for w in c["words"]).upper() for c in got)
 
 
+def test_quantity_candidates_include_bare_numbers_and_percent_or_times_suffixes():
+    from rushes.stages.captions import emphasis_candidates
+
+    ws = words("We served 42 customers and grew 42% at 3x speed.")
+    quantities = [c for c in emphasis_candidates(ws) if c["rule"] == "quantity"]
+    texts = {c["text"] for c in quantities}
+
+    assert "42 CUSTOMERS" in texts
+    assert any("42%" in text for text in texts)
+    assert any("3X" in text for text in texts)
+    assert all(len(c["words"]) >= 2 for c in quantities)
+
+
 def test_salience_reasons_make_key_term_candidates():
     from rushes.stages.captions import emphasis_candidates
 
@@ -106,6 +119,19 @@ def test_emphasis_render_is_uppercase_boxless_and_accents_exactly_one_keyword():
     assert event.text.count("\\1c&H0034AB12&") == 1
     assert "42" in event.text and "PERCENT" in event.text
     assert event.start == round(card["t0"] * 1000)
+
+
+def test_emphasis_render_uses_contrasting_fallback_accent_without_a_brand_colour():
+    from rushes.stages.captions import build_emphasis_subs, emphasis_candidates
+
+    ws = words("We reached 42 percent today.")
+    [card] = [c for c in emphasis_candidates(ws) if c["rule"] == "quantity"]
+    cfg = _cfg()
+    cfg["brand"].pop("accent_color")
+    [event] = list(build_emphasis_subs([card], cfg, 1920, 1080))
+
+    assert event.text.count("\\1c&H004DD3FF&") == 1
+    assert "\\1c&H00FFFFFF&" in event.text
 
 
 def test_word_build_adds_one_exact_spoken_word_at_a_time():
@@ -213,15 +239,71 @@ def test_stage_writes_sparse_cues_and_caption_overlay_metadata(tmp_path):
     assert "42" in ctx.w("captions.ass").read_text() and "BIGGEST" in ctx.w("captions.ass").read_text()
 
 
-def test_off_mode_writes_empty_caption_outputs(ctx_factory):
+def test_emphasis_stage_places_cards_clear_of_floating_overlays(tmp_path):
+    from rushes import overlays
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.pipeline import Ctx
+    from rushes.profiles import load
+    from rushes.stages.captions import captions
+
+    take, out = tmp_path / "take", tmp_path / "out"
+    take.mkdir()
+    prof = load(
+        "talking-head",
+        hardware="cpu",
+        overrides=[
+            'captions.mode="emphasis"',
+            "captions.emphasis_min_gap=0",
+            "render.width=640",
+            "render.height=360",
+        ],
+    )
+    prof.values["camoverlay.enabled"] = True
+    ctx = Ctx(take=take, outdir=out, profile=prof)
+    source = [{"i": i, "w": w[2], "t0": w[0], "t1": w[1]} for i, w in enumerate(words("We saved 42 percent.", start=1.0))]
+    write_artifact(ctx.w("words.json"), "words", source)
+    write_artifact(
+        ctx.w("edl.json"),
+        "edl",
+        {
+            "engine": "words",
+            "fps": 30.0,
+            "out_fps": 30.0,
+            "source": "fixture.mp4",
+            "pieces": [{"rush": "main", "src0": 0.0, "src1": 10.0, "out0": 0.0, "out1": 10.0, "f0": 0, "f1": 300}],
+            "runtime": 10.0,
+            "source_duration": 10.0,
+            "cut_sentences": [],
+            "kept_sentences": [],
+            "chapters": [],
+            "reject": [],
+            "warnings": [],
+        },
+    )
+    ctx.stage = "camoverlay"
+    overlays.register(ctx, "cam-1", "camera", 0.0, 10.0, (0.0, 0.75, 1.0, 0.25), None, 10)
+    ctx.stage = "captions"
+
+    captions(ctx)
+
+    placement = read_artifact(ctx.w("captions.json"), "captions")["placement"]
+    [card] = placement["cues"]
+    assert placement["lifted"] == 1 and card["baseline"] < 0.75
+    assert card["box"][1] + card["box"][3] <= 0.75
+    assert f"\\pos(320,{int(card['baseline'] * 360)})" in ctx.w("captions.ass").read_text()
+
+
+def test_off_mode_removes_platform_caption_tracks(ctx_factory):
     import pysubs2
 
     from rushes.artifacts import read_artifact
     from rushes.stages.captions import _empty_captions
 
     ctx = ctx_factory()
+    ctx.o("captions.srt").write_text("stale")
+    ctx.o("captions.vtt").write_text("stale")
     _empty_captions(ctx, {"srt": True, "vtt": True})
     assert list(pysubs2.load(str(ctx.w("captions.ass")))) == []
-    assert ctx.o("captions.srt").read_text() == "" and ctx.o("captions.vtt").exists()
+    assert not ctx.o("captions.srt").exists() and not ctx.o("captions.vtt").exists()
     report = read_artifact(ctx.w("captions.json"), "captions")
     assert report["mode"] == "off" and report["cues"] == []
