@@ -29,8 +29,9 @@ HOP_S = 0.02
 
 def pitch_track(x: np.ndarray, rate: int, hop_s: float = HOP_S, chunk_frames: int = 1500) -> np.ndarray:
     """Hz per ``hop_s`` (0 where unvoiced): normalised autocorrelation per window, voiced above 0.45 and above a floor
-    a tenth of the speech level. The lowest local peak within 10 % of the best wins, so a strong second harmonic
-    is not read as an octave-high pitch. Frames are processed ``chunk_frames`` at a time (bounded memory on a long take;
+    a tenth of the speech level. The autocorrelation is corrected for the analysis window's own decay, so a period
+    and its repeats score alike, and among peaks within 1 % of the best the shortest lag wins; a faint fundamental under a
+    strong second harmonic still reads as the fundamental. Frames are processed ``chunk_frames`` at a time (bounded memory on a long take;
     the answer does not depend on the chunk size). A cheap estimate, used only through z-scores over a whole take."""
     x = np.asarray(x, dtype=np.float32)
     if x.ndim > 1:
@@ -45,17 +46,20 @@ def pitch_track(x: np.ndarray, rate: int, hop_s: float = HOP_S, chunk_frames: in
     floor = max(1e-4, 0.1 * float(np.percentile(rms, 95)))  # well under the speech level, over room noise
     size = 1 << (2 * n - 1).bit_length()
     win = np.hanning(n).astype(np.float32)
+    wspec = np.fft.rfft(win, size)
+    wac = np.fft.irfft(wspec * np.conj(wspec), size)[: hi + 1]
+    wac = np.maximum(wac / wac[0], 0.2)
     out = []
     for v in _chunks(view, chunk_frames):
         f = v - v.mean(axis=1, keepdims=True)
         spec = np.fft.rfft(f * win, size, axis=1)
         ac = np.fft.irfft(spec * np.conj(spec), size, axis=1)[:, : hi + 1]
-        ac = ac / np.maximum(ac[:, :1], 1e-12)
+        ac = ac / np.maximum(ac[:, :1], 1e-12) / wac  # divided by the window's own decay: a period and its half score alike
         seg = ac[:, lo : hi + 1]
         best = seg.max(axis=1)
         pad = np.pad(seg, ((0, 0), (1, 1)), constant_values=-1.0)
-        top = (seg >= pad[:, :-2]) & (seg >= pad[:, 2:]) & (seg >= 0.9 * best[:, None])  # local maxima near the best
-        lag = lo + top.argmax(axis=1)  # the first (lowest) one: the fundamental, not its octave
+        top = (seg >= pad[:, :-2]) & (seg >= pad[:, 2:]) & (seg >= 0.99 * best[:, None])  # local maxima tied with the best
+        lag = lo + top.argmax(axis=1)  # the shortest of the tied: a period, not its repeats
         peak = ac[np.arange(len(ac)), lag]
         out.append((peak, lag))
     peak = np.concatenate([p for p, _ in out])

@@ -15,7 +15,7 @@ placed on something the speaker says, and its reason says what, in his words:
   (subtle 0.5) to get a move; everything under it is left alone.
 - **How it is said** (`rushes.picture.prosody`, cheap and CPU only: the cut stage's RMS envelope plus a short
   autocorrelation pitch estimate on `voice.wav`, a stage input, resampled to 16 kHz in blocks and processed in chunks; the
-  lowest strong autocorrelation peak wins, so a loud second harmonic is not read as an octave error): a pause of 0.4 s or more before the sentence, a loudness peak and
+  autocorrelation is corrected for the analysis window's own decay and the shortest peak within 1 % of the best wins, so a loud second harmonic is not read as an octave error): a pause of 0.4 s or more before the sentence, a loudness peak and
   a pitch peak (each at least 0.75 standard deviations above the take's usual sentence). The strongest cue adds up to
   0.15 to the salience, and only when the salience is already 0.2 or more: delivery can tip a borderline point over the
   line, never make a flat sentence a point. The cues that did are named in the reason.
@@ -66,7 +66,12 @@ decisions with ids `cover:<hash>`, listed in the review pack's moves section nex
 the usual `moves` veto (`kind` `cut-cover` or `dissolve`) and removes exactly that cover. Static covers sit in
 `moves.json` `moves` (kind `cut-cover`, `ease` `hold`, so captions, graphics and the camera overlay keep clear of the
 framed face like any move); dissolves are listed in `dissolves` and a `cuts` entry carries `cover: "dissolve"`.
-Render applies the dissolves to the base picture in both the fast path and the window path.
+Render applies the dissolves to the base picture in both the fast path and the window path. A covered cut that falls
+on a window edge (an overlay edge, or the split at eight runs) is still drawn: each window reads the one neighbouring
+frame, mixes it in and drops it, so the windows together equal one window. With no headroom for a punch-in the visible
+jump cuts still get a dissolve (it needs no scale); qa fails a `cover: "dissolve"` cut with no record in `dissolves`
+and a `no visible jump` cut with no measured `jump_px`. B-roll hides a cut only in a span's opaque frames
+(`rushes.broll.opaque_frames`).
 
 ### Density: why these defaults
 

@@ -208,11 +208,16 @@ def test_softness_info_below_max_fails_above():
     assert not gates["moves_softness"] and info["moves"]["max_upscale"] == pytest.approx(1.15)
 
 
-def test_cap_too_small_for_two_punch_scales_exempts_cuts():
+def test_cap_too_small_for_punch_ins_still_dissolves_the_visible_jumps():
+    """No room to punch in is no reason to leave a visible jump bare: a dissolve needs no scale headroom."""
+    from .test_moves_covers import box, plan  # noqa: PLC0415
+
     pieces = make_pieces([3.0] * 4)
-    plan = run(pieces, headroom=1.0, max_upscale=1.03)
-    assert not [m for m in plan.moves if m["kind"] == "punch-in"]
-    assert all(c["exempt"] == "no headroom" for c in plan.cuts)
+    p = plan(pieces, [box(), box(0.03), box(), box(0.03)], headroom=1.0, max_upscale=1.03)
+    assert not [m for m in p.moves if m["kind"] == "punch-in"]
+    assert not any(c["exempt"] == "no headroom" for c in p.cuts)
+    assert {d["piece"] for d in p.dissolves} == {1, 2, 3} and all(c["exempt"] is None for c in p.cuts)
+    assert all(M.gates(p.doc())[0].values())
 
 
 def test_jitter_gate_catches_stepped_path():

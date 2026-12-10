@@ -64,6 +64,14 @@ def test_a_strong_second_harmonic_is_not_an_octave_high_pitch():
     assert len(v) and abs(float(np.median(v)) - 120.0) < 8
 
 
+def test_a_dominant_second_harmonic_over_a_faint_fundamental_still_reads_the_fundamental():
+    t = np.arange(RATE) / RATE
+    x = 0.05 * np.sin(2 * np.pi * 120 * t) + 0.5 * np.sin(4 * np.pi * 120 * t)
+    v = P.pitch_track(x, RATE)
+    v = v[v > 0]
+    assert len(v) and abs(float(np.median(v)) - 120.0) < 8
+
+
 def test_a_nan_in_the_envelope_does_not_disable_the_take_wide_scores():
     from rushes.trims import envelope
 

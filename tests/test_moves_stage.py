@@ -226,3 +226,19 @@ def test_delivery_reads_a_48k_voice_track_in_blocks(tmp_path):
     sf.write(str(p), (0.3 * np.sin(2 * np.pi * 200 * t)).astype("float32"), 48000)
     x = _voice_16k(p)
     assert abs(len(x) - 16000 * 3) <= 2 and x.dtype == np.float32
+
+
+def test_the_moves_stage_hides_cuts_only_under_the_opaque_frames_of_a_span(tmp_path, monkeypatch):
+    """The frame-exact opaque part (rushes.broll.opaque_frames), not a rounded fade: at 29.97 a frame in the entry
+    fade is still translucent."""
+    from rushes import broll as B  # noqa: PLC0415
+    from rushes.stages import broll as SB  # noqa: PLC0415
+    from rushes.stages.moves import _covered  # noqa: PLC0415
+
+    ctx = _run_folder(tmp_path)
+    fps = 30.0
+    sp = {"id": "broll:x", "f0": 100, "f1": 400, "out0": 100 / fps, "out1": 400 / fps, "fade": 0.4}
+    monkeypatch.setattr(SB, "load_spans", lambda _ctx: [sp])
+    (a, b, sid, fade) = _covered(ctx)[0]
+    assert (a, b) == B.opaque_frames(sp, fps) and sid == "broll:x" and fade == 0
+    assert a > 100 + round(0.4 * fps)  # past the rounded-fade estimate: two frames of entry margin

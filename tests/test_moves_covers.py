@@ -181,7 +181,7 @@ def test_rejecting_a_cover_vetoes_exactly_it(tmp_path):
     assert a_ids == b_ids - {c["id"]}
 
 
-# ------------------------------------------------------------------ review findings (Codex, 01ae85f)
+# ------------------------------------------------------------------ review findings
 
 
 def test_a_cut_after_a_retake_is_always_covered_whatever_the_density():
@@ -241,3 +241,17 @@ def test_ken_burns_on_a_sentence_split_across_a_cut():
     for m in (m for m in p.moves if m["kind"] == "ken-burns"):
         assert pieces[m["piece"]]["f0"] <= m["f0"] < m["f1"] <= pieces[m["piece"]]["f1"]
         assert m["f1"] - m["f0"] >= 6 * FPS - 1
+
+
+def test_the_gate_wants_a_dissolve_record_behind_a_dissolve_cut_and_a_jump_figure_behind_an_invisible_one():
+    pieces = make_pieces([3.0] * 3)
+    p = plan(pieces, [box(), box(0.004), box(0.004)])
+    doc = p.doc()
+    assert all(M.gates(doc)[0].values())
+    bare = {**doc, "dissolves": []}  # cover: "dissolve" with nothing drawn behind it
+    assert not M.gates(bare)[0]["moves_jump_cuts"]
+    q = plan(pieces, [box(), box(0.001), box(0.001)]).doc()
+    assert all(M.gates(q)[0].values())
+    for c in q["cuts"]:
+        c.pop("jump_px", None)  # an "invisible" claim with no measurement
+    assert not M.gates(q)[0]["moves_jump_cuts"]

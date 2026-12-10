@@ -133,9 +133,8 @@ def test_a_dissolve_mixes_the_two_frames_around_the_cut_and_loses_no_frame():
     assert 150 < first[9][0] < 180 and 70 < first[9][2] < 100  # 2/3 old + 1/3 new
     assert 70 < first[10][0] < 100 and 150 < first[10][2] < 180  # 1/3 old + 2/3 new
     assert first[11][2] > 240
-    # too short a run, or a join that is not a cut cover, is left alone
+    # a join that is not a cut cover is left alone
     h = ["[x]", "[y]"]
-    assert apply_dissolves([], h, [2, 8], 0, frozenset({2}), "t") == h
     assert apply_dissolves([], h, [10, 8], 0, frozenset({7}), "t") == h
 
 
@@ -159,3 +158,34 @@ def test_the_window_path_dissolves_the_join_of_two_runs_and_keeps_the_frame_coun
     assert at(28)[0] > 200 and at(31)[2] > 200  # untouched either side
     assert 100 < at(29)[0] < 200 and 40 < at(29)[2] < 140  # mixed, mostly red
     assert 40 < at(30)[0] < 140 and 100 < at(30)[2] < 200  # mixed, mostly blue
+
+
+@ffmpeg_only
+def test_a_dissolve_on_a_window_boundary_is_drawn_across_both_windows(tmp_path):
+    """Overlay edges and the eight-run split can put a covered cut between two windows: each side still carries its
+    blended frame, and the windows together equal one window over the same frames."""
+    from rushes.hardware import mezzanine_encoder
+    from rushes.render.compose import Source, WindowSources, compose_window
+
+    red, blue = tmp_path / "red.mkv", tmp_path / "blue.mkv"
+    _ff("-f", "lavfi", "-i", "color=c=red:s=64x36:r=30:d=2", "-c:v", "ffv1", red)
+    _ff("-f", "lavfi", "-i", "color=c=blue:s=64x36:r=30:d=2", "-c:v", "ffv1", blue)
+    runs = [(0, Source(str(red), 0, 30)), (30, Source(str(blue), 0, 30))]
+    src = WindowSources(30.0, "30", 64, 36, "rgb24", runs, dissolves=frozenset({30}))
+    enc = mezzanine_encoder("ffv1", "rgb24")
+    px = 64 * 36 * 3
+
+    def frames(a, b, name):
+        dst = tmp_path / name
+        compose_window(Window(a / 30, b / 30, a, b, ()), src, None, enc, dst)
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(dst), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                             capture_output=True, check=True).stdout  # fmt: skip
+        assert len(raw) == (b - a) * px
+        return raw
+
+    whole = frames(0, 60, "whole.mkv")
+    parts = frames(0, 30, "a.mkv") + frames(30, 60, "b.mkv")
+    assert parts == whole
+    # a cut a few frames inside one run, and one run too short to hold a third frame
+    assert frames(0, 12, "c.mkv") + frames(12, 31, "d.mkv") + frames(31, 60, "e.mkv") == whole
+    assert frames(0, 29, "f.mkv") + frames(29, 30, "g.mkv") + frames(30, 31, "h.mkv") + frames(31, 60, "i.mkv") == whole

@@ -233,7 +233,7 @@ def plan(
         lo_p = hi_p - PUNCH_GAP
     punch_ok = lo_p >= 1.0 + MIN_STEP - 1e-9
     if not punch_ok:
-        out.warnings.append(f"no headroom for punch-ins (scale cap {cap:.3f}); jump cuts stay uncovered")
+        out.warnings.append(f"no headroom for punch-ins (scale cap {cap:.3f}); visible jump cuts get a dissolve")
 
     vetoes = [(str(v["kind"]), float(v["t"])) for v in cfg.get("vetoes") or []]  # edits.json moves (review rejects)
 
@@ -397,7 +397,7 @@ def plan(
             m["moment"] = {key: mo[key] for key in ("sid", "score", "reason", "cues", "text", "delivery", "source")}
         moves.append(m)
 
-    covers, dissolves, seen = _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head, punch_ok)
+    covers, dissolves, seen = _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head)
     moves += covers
     moves.sort(key=lambda m: m["f0"])
     for m in moves:  # R2 ids: the move kind and its Take-time start
@@ -462,8 +462,6 @@ def plan(
             why = "chapter start"
         elif i["kind"] != "face" or prev["kind"] != "face":
             why = "no face"
-        elif not punch_ok:
-            why = "no headroom"
         elif k in vetoed_punch:
             why = "vetoed in review"
         elif k - 1 in vetoed_punch:
@@ -560,7 +558,7 @@ def _anchor(d: dict, p: dict, fps: float, rev_of, ms) -> None:  # noqa: ANN001
     d["_ord"] = [d["f0"]]
 
 
-def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head, punch_ok):  # noqa: ANN001, ANN202, PLR0913
+def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head):  # noqa: ANN001, ANN202, PLR0913
     """Cut covers, the quiet category (never animated, no SFX, not counted in ``max_per_min`` / ``min_gap_s``): at a
     jump cut the moves leave unchanged, where the face visibly jumps (``_face_jump``), a static reframe alternates the
     piece between wide and ``S.cover`` (centred on the face, no animation); where the room for that is missing, or the
@@ -579,7 +577,7 @@ def _plan_covers(out, pieces, info, moves, fps, frames, S, cap, head, punch_ok):
     seen: dict[int, str] = {}
     for k in range(1, n):
         i, prev = info[k], info[k - 1]
-        if i["chapter"] or i["kind"] != "face" or prev["kind"] != "face" or not punch_ok:
+        if i["chapter"] or i["kind"] != "face" or prev["kind"] != "face":
             continue
         if abs(start[k] - end[k - 1]) >= MIN_STEP - 1e-9:
             continue  # the framing already changes across this cut
@@ -831,15 +829,19 @@ def gates(doc: dict) -> tuple[dict[str, bool], dict]:
     up = peak / head if peak is not None else 1.0  # the upscale a move adds; the fit's own is not a move's
     total = max([int(doc.get("frames") or 0), *(g.f1 for m in moves for g in segments([m]))])
     sc, _, _ = sample(segments(moves), total) if total else ([], [], [])
+    drawn = {int(d["f"]) for d in doc.get("dissolves") or []}  # a dissolve cut counts only with its record behind it
     same = [
         c["f"]
         for c in doc.get("cuts") or []
-        if c.get("exempt") is None and c.get("cover") != "dissolve" and abs(sc[c["f"]] - sc[c["f"] - 1]) < MIN_STEP - 1e-9
+        if c.get("exempt") is None
+        and not (c.get("cover") == "dissolve" and c["f"] in drawn)
+        and abs(sc[c["f"]] - sc[c["f"] - 1]) < MIN_STEP - 1e-9
     ]
     liars = [  # a cut recorded as invisible must be one: no cut with a visible face jump may hide behind that reason
         c["f"]
         for c in doc.get("cuts") or []
-        if str(c.get("exempt") or "").startswith("no visible jump") and float(c.get("jump_px") or 0) >= SEE_PX
+        if str(c.get("exempt") or "").startswith("no visible jump")
+        and not float(c.get("jump_px", math.inf)) < SEE_PX  # no measurement is no proof
     ]
     same = sorted({*same, *liars})
     g = {"moves_smooth": smooth, "moves_softness": up <= max_up + 1e-9, "moves_jump_cuts": not same}

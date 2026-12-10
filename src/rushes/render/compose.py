@@ -77,36 +77,60 @@ class WindowSources:
         return out
 
 
-def dissolve_pair(a: str, b: str, na: int, tag: str) -> tuple[list[str], str, str]:
+def _fan(src: str, names: list[str]) -> str:
+    return f"{src}split={len(names)}" + "".join(f"[{x}]" for x in names) if len(names) > 1 else f"{src}null[{names[0]}]"
+
+
+def dissolve_pair(a: str, b: str, na: int, tag: str, nb: int = 2, keep: str = "both") -> tuple[list[str], str | None, str | None]:
     """A morph-cut style dissolve across the join of two runs (``a`` ends, ``b`` starts, both ``[label]``): the last
     frame of ``a`` and the first of ``b`` are mixed 2/3 + 1/3 and 1/3 + 2/3, so the join passes through two blended
-    frames and no frame is added or lost. Returns the graph lines and the new labels of ``a`` and ``b``."""
-    n = f"{tag}"
-    lines = [
-        f"{a}split=2[{n}a0][{n}a1]",
-        f"{b}split=2[{n}b0][{n}b1]",
-        f"[{n}a0]trim=end_frame={na - 1},setpts=PTS-STARTPTS[{n}head]",
-        f"[{n}a1]trim=start_frame={na - 1},setpts=PTS-STARTPTS,split=2[{n}al0][{n}al1]",
-        f"[{n}b0]trim=end_frame=1,setpts=PTS-STARTPTS,split=2[{n}bf0][{n}bf1]",
-        f"[{n}b1]trim=start_frame=1,setpts=PTS-STARTPTS[{n}tail]",
-        f"[{n}al0][{n}bf0]blend=all_expr='A*0.66667+B*0.33333'[{n}m0]",
-        f"[{n}al1][{n}bf1]blend=all_expr='A*0.33333+B*0.66667'[{n}m1]",
-        f"[{n}head][{n}m0]concat=n=2:v=1:a=0[{n}A]",
-        f"[{n}m1][{n}tail]concat=n=2:v=1:a=0[{n}B]",
-    ]
-    return lines, f"[{n}A]", f"[{n}B]"
+    frames and no frame is added or lost. ``keep`` is ``"a"`` or ``"b"`` when only one side is wanted (a window edge:
+    the other run is one neighbouring frame read only to be mixed in). Returns the graph lines and the new labels of
+    ``a`` and ``b`` (None for a side not kept)."""
+    n = tag
+    use_a, use_b = keep in ("both", "a"), keep in ("both", "b")
+    head, tail = use_a and na > 1, use_b and nb > 1
+    last = [f"{n}al{i}" for i, u in enumerate((use_a, use_b)) if u]
+    first = [f"{n}bf{i}" for i, u in enumerate((use_a, use_b)) if u]
+    lines = [_fan(a, ([f"{n}ah"] if head else []) + [f"{n}al"]), _fan(b, [f"{n}bf"] + ([f"{n}bt"] if tail else []))]
+    if head:
+        lines.append(f"[{n}ah]trim=end_frame={na - 1},setpts=PTS-STARTPTS[{n}head]")
+    lines.append(f"[{n}al]trim=start_frame={na - 1},setpts=PTS-STARTPTS,{_fan('', last).lstrip()}")
+    lines.append(f"[{n}bf]trim=end_frame=1,setpts=PTS-STARTPTS,{_fan('', first).lstrip()}")
+    if tail:
+        lines.append(f"[{n}bt]trim=start_frame=1,setpts=PTS-STARTPTS[{n}tail]")
+    if use_a:
+        lines.append(f"[{n}al0][{n}bf0]blend=all_expr='A*0.66667+B*0.33333'[{n}m0]")
+    if use_b:
+        lines.append(f"[{n}al1][{n}bf1]blend=all_expr='A*0.33333+B*0.66667'[{n}m1]")
+    out_a = out_b = None
+    if use_a:
+        lines.append(f"[{n}head][{n}m0]concat=n=2:v=1:a=0[{n}A]" if head else f"[{n}m0]null[{n}A]")
+        out_a = f"[{n}A]"
+    if use_b:
+        lines.append(f"[{n}m1][{n}tail]concat=n=2:v=1:a=0[{n}B]" if tail else f"[{n}m1]null[{n}B]")
+        out_b = f"[{n}B]"
+    return lines, out_a, out_b
 
 
-def apply_dissolves(g: list[str], labels: list[str], frames: list[int], at: int, cuts: frozenset[int], tag: str) -> list[str]:
-    """Dissolve the joins of consecutive runs (output frame of each join in ``cuts``; runs of at least 3 frames)."""
+def apply_dissolves(
+    g: list[str], labels: list[str], frames: list[int], at: int, cuts: frozenset[int], tag: str,
+    drop_first: bool = False, drop_last: bool = False,
+) -> list[str]:  # fmt: skip
+    """Dissolve the joins of consecutive runs (output frame of each join in ``cuts``). ``drop_first`` / ``drop_last``:
+    the first / last run is a single neighbouring frame read only for its join, and is not part of the result."""
     labels = list(labels)
     pos = at
+    last = len(labels) - 2
     for k in range(len(labels) - 1):
         pos += frames[k]
-        if pos in cuts and frames[k] >= 3 and frames[k + 1] >= 3:
-            lines, labels[k], labels[k + 1] = dissolve_pair(labels[k], labels[k + 1], frames[k], f"{tag}d{k}_")
+        if pos in cuts:
+            keep = "b" if drop_first and k == 0 else "a" if drop_last and k == last else "both"
+            lines, la, lb = dissolve_pair(labels[k], labels[k + 1], frames[k], f"{tag}d{k}_", frames[k + 1], keep)
             g += lines
-    return labels
+            labels[k] = la or labels[k]
+            labels[k + 1] = lb or labels[k + 1]
+    return labels[int(drop_first) : len(labels) - int(drop_last)]
 
 
 def _labels(chain: str, prefix: str) -> str:
@@ -176,11 +200,16 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         return len(inputs) - 1
 
     def picture(which: str, per_run: str | Callable[[int, int], str]) -> str:
-        runs = S.runs(which, w.f0, w.f1)
-        if sum(r.frames for r in runs) != n:
-            raise StageFailed(f"window {w.f0}-{w.f1}: the {which} runs cover {sum(r.frames for r in runs)} of {n} frames")
+        # a covered cut on a window edge: read the one neighbouring frame too, mix it in, and drop it again
+        lo = w.f0 - 1 if which == "base" and 0 < w.f0 and w.f0 in S.dissolves else w.f0
+        hi = w.f1 + 1 if which == "base" and w.f1 in S.dissolves else w.f1
+        runs = S.runs(which, lo, hi)
+        if sum(r.frames for r in runs) != hi - lo:
+            raise StageFailed(f"window {w.f0}-{w.f1}: the {which} runs cover {sum(r.frames for r in runs)} of {hi - lo} frames")
+        if (lo < w.f0 and runs[0].frames != 1) or (hi > w.f1 and runs[-1].frames != 1):
+            raise StageFailed(f"window {w.f0}-{w.f1}: a dissolve join is not on a run edge", kind="internal")
         labels, counts = [], []
-        at = w.f0
+        at = lo
         for k, r in enumerate(runs):  # per run: exact frames, then the plan (fit, LUT...) to a common W x H for concat
             i, pfx = add(r.path, r.start), f"{which}{k}_"
             g.append(run_chain(f"{i}:v", r.start, r.frames, fps, f"{pfx}in", S.col))
@@ -189,7 +218,7 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
             counts.append(r.frames)
             at += r.frames
         if which == "base" and S.dissolves:  # cut covers: the camera picture never dissolves
-            labels = apply_dissolves(g, labels, counts, w.f0, S.dissolves, "base")
+            labels = apply_dissolves(g, labels, counts, lo, S.dissolves, "base", lo < w.f0, hi > w.f1)
         joined = "".join(labels)
         if len(labels) > 1:
             g.append(f"{joined}concat=n={len(labels)}:v=1:a=0[{which}c]")
