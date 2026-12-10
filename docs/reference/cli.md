@@ -15,7 +15,7 @@ minor release.
 | `draft` | beta | `take` | `--force` `--hardware` `--height` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | fast review proxy (480p/720p, no matte/skin/bokeh, placeholder graphics) in work/draft/, never out/ |
 | `status` | stable | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | stage table for a take |
 | `stages` | beta | - | `--json` | list stages |
-| `profile` | stable | `action` `name` `other` | `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate or create profiles |
+| `profile` | stable | `action` `name` `other` | `--answers` `--ask` `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate, create or suggest profiles |
 | `doctor` | stable | - | `--accel` `--json` `--profile` `--wake-remote` | detect hardware, accelerators and tools |
 | `deps` | beta | `action` `ids` | `--dir` `--fail-outdated` `--json` `--tier` `--to` | component registry: check for updates, bump pins, generate docs |
 | `models` | beta | `action` `id` | `--accept-licence` `--core` `--json` | model weights: list, fetch (the only network use, hash-verified), path |

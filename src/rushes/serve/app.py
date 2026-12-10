@@ -256,6 +256,47 @@ def build_app(cfg: Config) -> Starlette:
             env["data"]["serve"]["capabilities"]["open_folder"] = _loopback(request)
         return _json(env)
 
+    @handle("profile questions")
+    async def profile_questions_ep(request: Request) -> Response:
+        from ..profile_builder import questions  # noqa: PLC0415
+
+        return _ok("profile questions", questions())
+
+    @handle("profile draft")
+    async def profile_draft_ep(request: Request) -> Response:
+        from ..profile_builder import ProfileBuilderError, build_profile  # noqa: PLC0415
+
+        body = await _body(request)
+        answers = body.get("answers", body)
+        try:
+            text = build_profile(answers)
+        except ProfileBuilderError as e:
+            return _ok("profile draft", {"toml": None, "errors": [str(e)]})
+        return _ok("profile draft", {"toml": text, "errors": []})
+
+    @handle("profile save")
+    async def profile_save_ep(request: Request) -> Response:
+        from ..profile_builder import ProfileBuilderError, ProfileExistsError, save_profile  # noqa: PLC0415
+
+        body = await _body(request)
+        if "answers" in body:
+            unknown = sorted(set(body) - {"answers", "overwrite"})
+            if unknown:
+                raise RushesError("usage", f"unknown profile save field {unknown[0]!r}", fix="send answers and overwrite only")
+        answers = body.get("answers", body)
+        overwrite = body.get("overwrite", False)
+        if not isinstance(overwrite, bool):
+            raise RushesError("usage", "overwrite must be true or false", fix='send "overwrite": true or false')
+        if answers is body and "overwrite" in answers:
+            answers = {key: value for key, value in answers.items() if key != "overwrite"}
+        try:
+            path = save_profile(answers, overwrite=overwrite)
+        except ProfileExistsError as e:
+            raise RushesError("locked", str(e), fix='send "overwrite": true to replace it') from e
+        except ProfileBuilderError as e:
+            raise RushesError("usage", str(e), fix="fix the profile answers and preview them again") from e
+        return _ok("profile save", {"path": str(path), "name": path.stem})
+
     @handle("serve open")
     async def open_ep(request: Request) -> Response:
         if not _loopback(request):  # nothing about the serve host's folders goes to another machine
@@ -585,6 +626,9 @@ def build_app(cfg: Config) -> Starlette:
 
     routes = [
         Route("/api/contract", contract_ep),
+        Route("/api/profile/questions", profile_questions_ep),
+        Route("/api/profile/draft", profile_draft_ep, methods=["POST"]),
+        Route("/api/profile/save", profile_save_ep, methods=["POST"]),
         Route("/api/takes", takes_ep),
         Route("/api/takes/{take}/status", status_ep),
         Route("/api/takes/{take}/run", run_ep, methods=["POST"]),

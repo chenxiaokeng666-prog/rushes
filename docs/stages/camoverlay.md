@@ -15,7 +15,7 @@ the camera instead.
   so it never wobbles), sized relative to the face: the face is `face_share` (default 50 %) of the height of a 16:9
   rounded frame, 42 % of a circle; the cut-out takes a wide crop from above the head down to the bottom of the picture. Without a face track
   (analyze skipped, no face engine) the whole picture is used.
-- **Corner**: kept pieces are joined into sentence groups (a new group starts where a piece shares no sentence with
+- **Corner**: with `corner = "auto"`, kept pieces are joined into sentence groups (a new group starts where a piece shares no sentence with
   the one before). Each group's two bottom corners are scored on the screen under them (edge density plus 4 x frame
   difference, 4 samples a second, 480 px wide, mapped through `picture.fit`). All groups are scored in one decode of
   the screen, which stops after the last kept piece; a screen that cannot be read is recorded in `score_error` and
@@ -24,6 +24,8 @@ the camera instead.
   its corner scores above `busy`, the other scores below `calm_ratio` of it, and at least `min_dwell` seconds have
   passed since it was placed. A group where both corners score above `hide_busy` shows no overlay. The corner and the
   last placement time carry through skipped pieces and hidden groups, so `min_dwell` holds across them.
+  `corner = "left"` or `"right"` holds that side instead; the overlay still hides when both corners exceed
+  `hide_busy`.
 - **Size**: the rounded and cut-out overlays are `size` of the frame width across; the circle is 0.7 x that, about the
   same area as the rounded frame.
 - **Styles**: `rounded` (default; an analytic anti-aliased rounded rectangle with a faint 1.5 px inset ring at 1080p
@@ -50,6 +52,7 @@ Clips are not range-cached; they are rendered again whenever the stage re-runs.
 | Key | Default | Meaning |
 |---|---|---|
 | `camoverlay.enabled` | `false` | Run the stage (`true` in `screen-tutorial`). |
+| `camoverlay.corner` | `"auto"` | Avoid busy corners automatically, or hold `left` or `right`. |
 | `camoverlay.style` | `"rounded"` | `rounded`, `circle` or `cutout` (needs `matte.enabled`). |
 | `camoverlay.size` | `0.22` | Overlay width as a share of the frame width. |
 | `camoverlay.margin` | `0.025` | Gap to the frame edges as a share of the frame width. |

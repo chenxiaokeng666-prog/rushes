@@ -668,6 +668,11 @@ SPEC: dict[str, dict[str, tuple]] = {
             "registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on.",
             {},
         ),
+        "corner": (
+            S,
+            "camoverlay: auto moves between bottom corners to avoid busy screen areas; left or right holds that corner.",
+            {"enum": ["auto", "left", "right"]},
+        ),
         "style": (
             S,
             "camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte "

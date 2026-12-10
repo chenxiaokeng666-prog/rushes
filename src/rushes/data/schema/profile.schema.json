@@ -1163,6 +1163,15 @@
      "type": "boolean",
      "description": "Place the camera over the screen in a bottom corner that keeps clear of the action (screen formats); registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on."
     },
+    "corner": {
+     "type": "string",
+     "description": "camoverlay: auto moves between bottom corners to avoid busy screen areas; left or right holds that corner.",
+     "enum": [
+      "auto",
+      "left",
+      "right"
+     ]
+    },
     "style": {
      "type": "string",
      "description": "camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte stage, falls back to rounded per sentence group without one).",

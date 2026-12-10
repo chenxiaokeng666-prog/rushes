@@ -79,6 +79,13 @@ def test_moves_to_the_calmer_corner_only_when_its_own_is_busy():
     assert C.choose_corners(groups[:2], first_busy, CFG) == ["left", "left"]
 
 
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_fixed_profile_corner_does_not_move(side):
+    groups = _groups([5.0] * 4)
+    scores = {"left": [0.0, 1.0, 0.0, 1.0], "right": [1.0, 0.0, 1.0, 0.0]}
+    assert C.choose_corners(groups, scores, CFG | {"corner": side, "hide_busy": 2.0}) == [side] * 4
+
+
 def _groups(durs: list[float]) -> list[dict]:
     t, out = 0.0, []
     for d in durs:

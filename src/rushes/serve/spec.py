@@ -6,6 +6,9 @@ from __future__ import annotations
 # a test keeps the two and the app's routes in step.
 ENDPOINTS: list[tuple[str, str, str | None]] = [
     ("GET", "/api/contract", "contract"),
+    ("GET", "/api/profile/questions", None),
+    ("POST", "/api/profile/draft", None),
+    ("POST", "/api/profile/save", None),
     ("GET", "/api/takes", None),
     ("GET", "/api/takes/{take}/status", "status"),
     ("POST", "/api/takes/{take}/run", "run"),

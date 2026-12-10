@@ -172,9 +172,11 @@ def choose_corners(groups: list[dict], scores: dict[str, list[float]], cfg: dict
     scores above ``busy`` and the other below ``calm_ratio`` of it; then the first shown group simply starts there (no
     visible move), and a later group moves there only ``min_dwell`` seconds or more after the last placement. The
     corner held while hidden is kept, so reappearing never skips the dwell."""
+    forced = str(cfg.get("corner", "auto"))
     busy, calm = float(cfg["busy"]), float(cfg["calm_ratio"])
     hide, dwell = float(cfg["hide_busy"]), float(cfg["min_dwell"])
-    side, placed = DEFAULT_SIDE, None  # placed: output time of the last placement (None before the first shown group)
+    side, placed = (forced if forced in SIDES else DEFAULT_SIDE), None
+    # placed: output time of the last placement (None before the first shown group)
     out: list[str] = []
     for i, g in enumerate(groups):
         s = {sd: float(scores[sd][i]) for sd in SIDES}
@@ -182,7 +184,7 @@ def choose_corners(groups: list[dict], scores: dict[str, list[float]], cfg: dict
             out.append("hidden")
             continue
         other = "left" if side == "right" else "right"
-        wants = s[side] > busy and s[other] < calm * s[side]
+        wants = forced == "auto" and s[side] > busy and s[other] < calm * s[side]
         if placed is None:
             side = other if wants else side
             placed = float(g["t0"])

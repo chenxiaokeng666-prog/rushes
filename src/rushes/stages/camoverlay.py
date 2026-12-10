@@ -69,7 +69,19 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
 
 def _cfg(ctx: Ctx) -> dict:
-    keys = ("style", "size", "margin", "face_share", "busy", "calm_ratio", "min_dwell", "hide_busy", "morph_s", "shadow")
+    keys = (
+        "corner",
+        "style",
+        "size",
+        "margin",
+        "face_share",
+        "busy",
+        "calm_ratio",
+        "min_dwell",
+        "hide_busy",
+        "morph_s",
+        "shadow",
+    )
     return {k: ctx.p(f"camoverlay.{k}") for k in keys}
 
 
