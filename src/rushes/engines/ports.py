@@ -189,6 +189,12 @@ def engine_cache_material(engine: Any, backend: str, *, params: dict[str, Any] |
             raise TypeError("engine request_cache_material must return a dict")
         if specific:
             material = specific
+    request_material = getattr(req, "engine_cache_material", None)
+    if req is not None and callable(request_material):
+        specific = request_material()
+        if not isinstance(specific, dict):
+            raise TypeError("request engine_cache_material must return a dict")
+        material = {**material, **specific}
     json.dumps(material, sort_keys=True)
     return material
 

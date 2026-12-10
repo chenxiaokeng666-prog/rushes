@@ -4,17 +4,21 @@
 
 ## What it does
 
-For every kept piece of the edit, a soft alpha of the person on camera: `work/matte/<piece>.mkv`, FFV1 `gray16le`,
-exactly the piece's frames at the **output rate**, at the rush's own size (0 = background, 65535 = subject). Skin retouch, background blur
-(bokeh), cut-out camera overlays and thumbnail cut-outs read it. The camera rush is the take's camera file when it has
-one, else the main file; pieces are mapped to it with its sync offset.
+For the kept ranges that a picture stage will actually consume, a soft alpha of the person on camera:
+`work/matte/<range>.mkv`, FFV1 `gray16le`, exactly that range's frames at the **output rate**, at the rush's own size
+(0 = background, 65535 = subject). Bokeh consumes whole visible main-picture pieces. A cut-out camera overlay consumes
+only its shown sentence groups outside full-face layout beats; its ranges are expanded on both sides by
+`camoverlay.morph_s + layout.transition_s`. Hidden groups and the rest of the full-frame camera beats are not matted.
+Thumbnail cut-outs infer their selected still independently, and skin does not read alpha. The camera rush is the
+take's camera file when it has one, else the main file; ranges are mapped to it with its sync offset.
 
-Per piece, the engine is asked for the piece's frames on the camera rush **conformed to the output rate** from the
+Per planned range, the engine is asked for those frames on the camera rush **conformed to the output rate** from the
 rush's start: the same constant-frame-rate grid render cuts on, so alpha frame `i` is the picture of output frame
 `f0 + i` whatever the rush's own rate (a 25 fps camera in a 30 fps edit, a variable-frame-rate phone recording). The
 range is padded by half a second on each side so the temporal filter is warm at the first frame. Results are cached
-per range in the user cache folder, keyed on rush positions (which do not move when an earlier piece changes), so
-after an edit only the changed pieces are matted again (`cache.range_max_gb` caps the cache).
+per range in the user cache folder, keyed on the planned rush-frame bounds (which do not move when an earlier piece
+changes), the resolved stride and the engine fingerprint. Changing an unrelated overlay span therefore does not
+invalidate another range (`cache.range_max_gb` caps the cache).
 
 A piece must lie on the camera rush: one that starts before the rush does (a camera started after the main
 recording) or ends more than 2 frames after its last frame is **skipped** with a reason. Up to 2 frames past the end
@@ -24,6 +28,15 @@ Every engine's raw matte goes through the same steps: inference at low resolutio
 full-resolution luma that may only move the edge inside the low-resolution matte's own 3x3 band (no dark-hair smear),
 the motion-adaptive temporal filter (still pixels average over frames, moving pixels follow at once; strength
 `matte.params.temporal`), and a 0.8 px feather at 1920 px wide.
+
+`matte.stride` controls low-resolution inference. `1` infers every frame. `2` or `3` infers the first, last and every
+stride-th frame; an in-between alpha is reconstructed before temporal smoothing by warping both neighbouring keyframe
+alphas into it with OpenCV DIS flow on low-resolution luma, then blending by temporal distance. If the 95th percentile
+of the two warped alphas' absolute disagreement exceeds 0.12, that frame is inferred too. `auto` resolves per range:
+stride 1 when analyze activity reaches 0.08 or normalized face-centre speed reaches 0.08 frame diagonals/s; stride 3
+when the available measures stay at or below 0.012 and 0.015/s respectively; otherwise stride 2 (including missing
+analysis). The resolved stride and adaptive inference count are recorded. On a remote run the client sends only the
+scheduled keyframes and adaptive refinements in its lossless proxy; the worker simply infers the frames it receives.
 
 **Refinement for coarse mattes** (`matte.refine`, default `off`; experimental). A low-resolution matte
 (`matte/mediapipe`) has a wide soft edge: a little alpha over plain background next to the person, too little inside
@@ -88,6 +101,7 @@ and is recorded in `state.json` as `engines[].cache_material.inference_batch`.
 |---|---|---|
 | `matte.enabled` | `false` | Run the stage. |
 | `matte.engine` | `matte/birefnet` | Engine id. |
+| `matte.stride` | `auto` | `auto`, 1, 2 or 3; inference spacing with flow reconstruction and adaptive refinement. |
 | `matte.refine` | `off` | Experimental. `off`, `colour`, or `auto` (`colour` over `matte/mediapipe`, `off` over every other engine). |
 | `matte.params.model` | `auto` | BiRefNet model (`auto`, `hr-matting`, `portrait`, `general-lite`). |
 | `matte.params.temporal` | `0.6` | Temporal filter strength, 0..1. |
@@ -96,8 +110,9 @@ and is recorded in `state.json` as `engines[].cache_material.inference_batch`.
 
 ## Writes
 
-`work/matte/<piece>.mkv` and `work/matte.json` (`rushes.matte/1`): per piece the engine, backend, rate (`fps`, the
-output rate), frames, rush frame range, `stability` and `area`, or `skipped` with the reason.
+`work/matte/<range>.mkv` and `work/matte.json` (`rushes.matte/1`): per range the original piece, output and rush frame
+bounds, consumers, resolved stride, engine, backend, rate (`fps`), frames, `stability` and `area`, or `skipped` with
+the reason. A whole-piece range retains the historical four-digit file name.
 
 - **Static shot** (what `stability` counts): a pair of consecutive frames where no scene cut from analyze falls between
   them and the analyze activity (mean absolute luma difference per second, 0..1) of the rush second holding the frame

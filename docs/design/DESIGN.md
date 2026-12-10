@@ -357,7 +357,7 @@ Every JSON artifact carries `"schema": "rushes.<name>/<n>"` and has a JSON Schem
 | `work/plan.json` | `rushes.plan/1` | plan | chapters by sentence id, layout hints, proposals and their validation result |
 | `work/edl.json` | `rushes.edl/2` | cut (+ scan) | pieces `{rush, src0, src1, out0, out1, f0, f1}`, kept and cut sentence ids with reasons, chapters in output time, fps, runtime |
 | `work/scan.json`, `work/redact.json` | `rushes.scan/1`, `rushes.redact/1` | scan | hits with source and action; blur boxes `{rush, t0, t1, x, y, w, h}` |
-| `work/matte/<piece>.mkv` | | matte | FFV1 gray16 alpha per piece (also in the range cache) |
+| `work/matte/<range>.mkv` | | matte | FFV1 gray16 alpha per consumer-scoped piece range (also in the range cache) |
 | `work/mezz/<piece>.mkv` | | last enabled pixel stage (skin, bokeh) | processed picture per piece, FFV1, exactly `f1 - f0` frames |
 | `work/overlays/<stage>.json` | `rushes.overlays/1` | camoverlay, graphics, chapterstrip, zoom | overlay manifest: `{id, kind, out0, out1, box (normalised), clip, z}` |
 | `work/audio.json`, `work/mix.wav` | `rushes.audio/2` | audio | every chain step's measurements and the audio gates |

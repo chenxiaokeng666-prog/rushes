@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Performance: matte now plans only alpha ranges consumed by visible cut-out overlays or bokeh and supports cache-keyed `matte.stride` keyframes with DIS-flow reconstruction, adaptive exact-frame refinement, and client-side remote proxy thinning.
 - Fixed: live preview frames read back from a video are made in the background, so they no longer stall a stage (remote matte on long 4K recordings ran at 1-2 fps while the GPU idled).
 - Fixed: heavy-stage run preflight waits up to `hardware.remote_cold_start_s` for a configured worker, resolves and verifies every remote/local model (fetching when allowed), and exposes the planned lane, model and wait in doctor, status and `run_start` instead of failing late or silently taking CPU.
 - Changed: hands-off is the default in the web UI (runs go straight through; the agent's choices stay visible). Hands-on adds sign-off stops; a level you chose before is kept.

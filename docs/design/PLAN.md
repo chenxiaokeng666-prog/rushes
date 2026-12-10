@@ -459,9 +459,9 @@ def test_guided_upsample_respects_clamp(): ...
 (`birefnet` model files with sha256; `mediapipe-selfie` model), schema/`base.toml` (`[matte] enabled = false`,
 `engine = "birefnet"`, `[matte.params] model = "hr-matting"`, `temporal = 0.6`), `qa.py` gates.
 
-**Interfaces:** `MatteReq(rush: Path, f0: int, f1: int, fps: float, seed_mask: Path | None)`;
-`MatteRes(alpha: Path, frames: int)` (FFV1 gray16le); stage writes `work/matte/<piece>.mkv` and
-`work/matte.json` (`{piece: {engine, backend, frames, stability, area}}`).
+**Interfaces:** `MatteReq(rush: Path, f0: int, f1: int, fps: float, seed_mask: Path | None, stride: int = 1)`;
+`MatteRes(alpha: Path, frames: int)` (FFV1 gray16le); stage writes consumer-scoped `work/matte/<range>.mkv` files and
+`work/matte.json` (`{range: {piece, out, consumers, stride, engine, backend, frames, stability, area}}`).
 
 **Gates (in qa):** `matte_stability` (default max 0.010), `matte_empty` (subject area >= 0.02 where the face track has a
 face).

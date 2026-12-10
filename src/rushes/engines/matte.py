@@ -1,6 +1,6 @@
 """The ``matte`` port: a rush range in, a soft subject alpha out (DESIGN 8.6, 10.6, ADR 0009).
 
-``MatteReq(rush, f0, f1, fps, seed_mask)`` -> ``MatteRes(alpha, frames)``. ``f0``/``f1`` index the rush's frames
+``MatteReq(rush, f0, f1, fps, seed_mask, stride)`` -> ``MatteRes(alpha, frames)``. ``f0``/``f1`` index the rush's frames
 **after the constant frame rate conform at** ``fps`` (end exclusive): the grid render cuts on. The matte stage asks
 at the output rate, ``rushes.range_cache.piece_range(piece, out_fps, out_fps, offset)``: rush positions, not output
 positions, which shift whenever an earlier piece changes, so a cached range survives edits elsewhere. ``alpha`` is an
@@ -10,8 +10,9 @@ of the rush, cloned as render's ``tpad`` clones them); 0 = background, 65535 = s
 Matte engines are ``unit = "range"``: ``BoundEngine.run`` pads the request by ``overlap_s`` so the temporal filter is
 warm at a piece's first frame, serves cached ranges and trims the result to exactly ``f1 - f0`` frames.
 
-Every core engine shares `run_matte`: decode the range at full size, ``infer`` a low-resolution alpha per frame (put
-on the 16-bit grid), lift it onto the full-resolution luma (`rushes.picture.alpha.guided_upsample`), smooth it over
+Every core engine shares `run_matte`: decode the range at full size and ``infer`` low-resolution keyframe alphas (put
+on the 16-bit grid). With stride 2 or 3, intervening frames are DIS-flow reconstructed and high-disagreement frames
+are inferred adaptively. The low alpha is lifted onto full-resolution luma (`rushes.picture.alpha.guided_upsample`), smooth it over
 time (``temporal_filter``, strength ``params.temporal``), feather 0.8 px at 1920 px wide (scaled to the width) and
 encode. The stages overlap on a thread pool and the post-processing runs in tiles that skip provably constant regions
 (`rushes.picture.alpha.MattePost`, the same result as the three whole-frame functions within one 16-bit level); per
@@ -52,6 +53,8 @@ TAIL_CLONE = 2  # frames cloned past the end of a rush, as render's run_chain (t
 # the subject, so exact constancy alone computes about 3/4 of every 4K frame. Invisible: a 10-bit picture step is 64.
 FILL_NEAR = 4 / 65535
 PREROLL_S = 1.0  # decode starts this long before a range, so the conform grid is settled at its first frame
+WARP_DISAGREEMENT = 0.12  # refine when the 95th percentile of the two warped key alphas differs by more than this
+WARP_DISAGREEMENT_SHARE = 0.05  # equivalent guard: more than this share differs by WARP_DISAGREEMENT
 
 TEMPORAL = {
     "temporal": {
@@ -76,6 +79,11 @@ class MatteReq:
     f1: int
     fps: float
     seed_mask: Path | None = None
+    stride: int = 1
+
+    def engine_cache_material(self) -> dict[str, int]:
+        """Output-affecting temporal sampling, folded into local and remote engine fingerprints."""
+        return {"stride": int(self.stride)}
 
 
 @dataclass(frozen=True)
@@ -715,6 +723,68 @@ def _lift(model: Model, lo: tuple[int, int]) -> Callable[[object], np.ndarray]:
     return lift
 
 
+def _flow_reconstruct(
+    previous: np.ndarray,
+    following: np.ndarray,
+    previous_luma: np.ndarray,
+    luma_: np.ndarray,
+    following_luma: np.ndarray,
+    weight: float,
+    dis: object | None = None,
+) -> tuple[np.ndarray, float]:
+    """Warp neighbouring low-resolution alphas into one frame and blend them by temporal distance.
+
+    DIS is asked for target-to-neighbour flow, which is directly usable as a remap from each neighbour into target
+    coordinates. Disagreement is the share of warped-alpha pixels farther apart than `WARP_DISAGREEMENT`; testing it
+    against 5% is the guard that their 95th percentile exceeds that threshold, without computing a quantile.
+    """
+    try:
+        import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
+    except ImportError as e:
+        raise EngineError("unavailable", "matte stride reconstruction needs OpenCV DIS (install the matte extra)") from e
+
+    if dis is None:
+        cv2.setNumThreads(1)
+        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+    target = np.ascontiguousarray(np.rint(np.clip(luma_, 0.0, 1.0) * 255.0).astype(np.uint8))
+    h, w = target.shape
+    yy, xx = np.mgrid[:h, :w].astype(np.float32)
+
+    def warped(alpha: np.ndarray, source_luma: np.ndarray) -> np.ndarray:
+        source = np.ascontiguousarray(np.rint(np.clip(source_luma, 0.0, 1.0) * 255.0).astype(np.uint8))
+        flow = dis.calc(target, source, None)  # type: ignore[attr-defined]
+        return cv2.remap(
+            np.asarray(alpha, np.float32) / np.float32(65535),
+            xx + flow[..., 0],
+            yy + flow[..., 1],
+            cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+
+    a, b = warped(previous, previous_luma), warped(following, following_luma)
+    disagreement = float(np.count_nonzero(np.abs(a - b) > WARP_DISAGREEMENT)) / a.size
+    return _quant_lo((1.0 - weight) * a + weight * b), disagreement
+
+
+def _dis_flow() -> object:
+    try:
+        import cv2  # type: ignore[import-not-found]  # noqa: PLC0415
+    except ImportError as e:
+        raise EngineError("unavailable", "matte stride reconstruction needs OpenCV DIS (install the matte extra)") from e
+    cv2.setNumThreads(1)
+    return cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+
+
+def _keyframes(frames: int, stride: int) -> list[int]:
+    """Scheduled inference frames, always including both ends of a non-empty range."""
+    if frames <= 0:
+        return []
+    out = list(range(0, frames, max(1, int(stride))))
+    if out[-1] != frames - 1:
+        out.append(frames - 1)
+    return out
+
+
 def _geometry(req: MatteReq, ctx: EngineCtx, work_width: int) -> tuple[int, int, tuple[int, int], int, float, float]:
     if req.f1 <= req.f0 or req.f0 < 0:
         raise EngineError("bad_input", f"bad range {req.f0}..{req.f1}")
@@ -787,7 +857,8 @@ def _finish(
     wall = time.perf_counter() - t0
     ctx.log(f"{n} frames {req.f0}..{req.f0 + n} at {W}x{H} (low-res {lo[0]}x{lo[1]}, temporal {strength:g})")
     if post.tiles:
-        t.note = f"{100.0 * post.computed / post.tiles:.0f} % of tiles computed, {n_thr} threads"
+        tile_note = f"{100.0 * post.computed / post.tiles:.0f} % of tiles computed, {n_thr} threads"
+        t.note = f"{t.note}; {tile_note}" if t.note else tile_note
     ctx.log(t.line(n, wall))
     return MatteRes(alpha=out, frames=n)
 
@@ -831,8 +902,10 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
         ctx.log(f"warning: a {W}x{H} matte does not fit the {matte_budget() / 2**20:.0f} MiB frame budget; "
                 f"using {plan.budget / 2**20:.0f} MiB (the smallest pipeline) for this run")  # fmt: skip
 
+    stride = max(1, min(3, int(req.stride)))
+
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
-        task = _luma_task(lo, size, t, model.pre)
+        task = _luma_task(lo, size, t, None if stride > 1 else model.pre)
         decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode"), plan.decode)
         pres = omap(pool, task, decoded, plan.ahead)
 
@@ -841,6 +914,74 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
             with t.span("infer"):
                 out = model.run(x)
             return out, y, g
+
+        if stride > 1:
+            dis = _dis_flow()
+            inferred = refined = total = 0
+
+            def model_input(y: np.ndarray, x: object | None) -> object:
+                if x is not None:
+                    return x
+                with t.span("resize"):
+                    return model.pre(prep(y, size))
+
+            def key(item: tuple[int, tuple]) -> tuple[int, np.ndarray, np.ndarray, object, np.ndarray]:
+                nonlocal inferred
+                i, (y, g, x) = item
+                x = model_input(y, x)
+                with t.span("infer"):
+                    out = model.run(x)
+                with t.span("lift"):
+                    alpha = _lift(model, lo)(out)
+                inferred += 1
+                return i, y, g, x, alpha
+
+            def gap(
+                left: tuple[int, np.ndarray, np.ndarray, object, np.ndarray],
+                middle: list[tuple[int, np.ndarray, np.ndarray, object]],
+                right: tuple[int, np.ndarray, np.ndarray, object, np.ndarray],
+            ) -> Iterator[tuple]:
+                nonlocal inferred, refined
+                yield left[4], left[1], left[2]
+                width = right[0] - left[0]
+                for i, y, g, x in middle:
+                    with t.span("flow"):
+                        alpha, disagreement = _flow_reconstruct(
+                            left[4], right[4], left[2], g, right[2], (i - left[0]) / width, dis
+                        )
+                    if disagreement > WARP_DISAGREEMENT_SHARE:
+                        x = model_input(y, x)
+                        with t.span("infer"):
+                            out = model.run(x)
+                        with t.span("lift"):
+                            alpha = _lift(model, lo)(out)
+                        inferred += 1
+                        refined += 1
+                    yield alpha, y, g
+
+            source = enumerate(pres)
+            first = next(source, None)
+            if first is None:
+                return
+            left = key(first)
+            middle: list[tuple[int, np.ndarray, np.ndarray, object]] = []
+            for item in source:
+                total = item[0] + 1
+                if item[0] % stride:
+                    middle.append((item[0], *item[1]))
+                    continue
+                right = key(item)
+                yield from gap(left, middle, right)
+                left, middle = right, []
+            if middle:
+                right_item = middle.pop()
+                right = key((right_item[0], right_item[1:]))
+                yield from gap(left, middle, right)
+                left = right
+            yield left[4], left[1], left[2]
+            total = max(total, left[0] + 1)
+            t.note = f"stride {stride}, inferred {inferred}/{total}, adaptive {refined}"
+            return
 
         fed = _timed(pres, t, "starved")  # time the model waits for its next input (0 when infer is the wall)
 
@@ -859,7 +1000,7 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
                 a = lift(item[0])
             return a, item[1], item[2]
 
-        return omap(pool, lifted, ran(), plan.lift)
+        yield from omap(pool, lifted, ran(), plan.lift)
 
     return _finish(
         req,
@@ -1216,6 +1357,7 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
         ctx.log(f"warning: a {W}x{H} matte does not fit the {matte_budget() / 2**20:.0f} MiB frame budget; "
                 f"using {plan.budget / 2**20:.0f} MiB (the smallest pipeline) for this run")  # fmt: skip
     proxy = ctx.scratch / f"proxy-{req.f0}-{req.f1}.mkv"
+    stride = max(1, min(3, int(req.stride)))
 
     def prepped(rgb: np.ndarray) -> np.ndarray:
         s = time.perf_counter()
@@ -1223,36 +1365,134 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
         t.add("resize", time.perf_counter() - s)
         return x
 
-    s = time.perf_counter()
-    with ThreadPoolExecutor(nthreads, thread_name_prefix="rushes-matte") as pool:
-        frames = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode"), plan.decode)
-        gen = omap(pool, prepped, frames, plan.ahead)
+    batch = int(ctx.cache_material.get("inference_batch") or 0)
+
+    def make_proxy(path: Path, wanted: set[int] | None = None) -> int:
+        s = time.perf_counter()
+        with ThreadPoolExecutor(nthreads, thread_name_prefix="rushes-matte") as pool:
+            decoded = _timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode")
+            frames = prefetch((f for i, f in enumerate(decoded) if wanted is None or i in wanted), plan.decode)
+            gen = omap(pool, prepped, frames, plan.ahead)
+            try:
+                count, _ = write_rgb(path, gen, req.fps, encode_threads)
+            finally:
+                gen.close()
+                frames.close()
+        t.add("proxy", time.perf_counter() - s)
+        return count
+
+    candidate: Path | None = None
+    adaptive: MatteLowRes | None = None
+    refine_indices: list[int] = []
+    if stride == 1:
+        n = make_proxy(proxy)
+        if n == 0:
+            raise EngineError("bad_input", f"{Path(req.rush).name} has no frames in {req.f0}..{req.f1}")
+        t.bytes["upload"] = proxy.stat().st_size
+        t.frames = n
         try:
-            n, _ = write_rgb(proxy, gen, req.fps, encode_threads)
+            res = send(MatteLowReq(proxy=proxy, width=lo[0], height=lo[1], fps=req.fps, batch=batch), t)
         finally:
-            gen.close()
-            frames.close()
-    t.add("proxy", time.perf_counter() - s)
-    if n == 0:
-        raise EngineError("bad_input", f"{Path(req.rush).name} has no frames in {req.f0}..{req.f1}")
-    t.bytes["upload"] = proxy.stat().st_size
-    t.frames = n
-    try:
-        batch = int(ctx.cache_material.get("inference_batch") or 0)
-        res = send(MatteLowReq(proxy=proxy, width=lo[0], height=lo[1], fps=req.fps, batch=batch), t)
-    finally:
-        proxy.unlink(missing_ok=True)
-    if res.frames != n:
-        raise EngineError("failed", f"remote worker returned {res.frames} low-resolution frames for {n}")
-    t.bytes["download"] = Path(res.alpha).stat().st_size
+            proxy.unlink(missing_ok=True)
+        if res.frames != n:
+            raise EngineError("failed", f"remote worker returned {res.frames} low-resolution frames for {n}")
+        t.bytes["download"] = Path(res.alpha).stat().st_size
+    else:
+        total = req.f1 - req.f0
+        key_indices = _keyframes(total, stride)
+        wanted = set(key_indices)
+        n = make_proxy(proxy, wanted)
+        if n != len(key_indices):
+            proxy.unlink(missing_ok=True)
+            raise EngineError("bad_input", f"{Path(req.rush).name} yielded {n} of {len(key_indices)} matte keyframes")
+        t.bytes["upload"] = proxy.stat().st_size
+        t.frames = n
+        try:
+            keys = send(MatteLowReq(proxy=proxy, width=lo[0], height=lo[1], fps=req.fps, batch=batch), t)
+        finally:
+            proxy.unlink(missing_ok=True)
+        if keys.frames != n:
+            raise EngineError("failed", f"remote worker returned {keys.frames} low-resolution keyframes for {n}")
+        t.bytes["download"] = Path(keys.alpha).stat().st_size
+
+        dis = _dis_flow()
+        key_alphas = read_alpha(Path(keys.alpha), raw=True, threads_=alpha_threads)
+        candidate = ctx.scratch / f"alpha-candidate-{req.f0}-{req.f1}.mkv"
+
+        def candidates() -> Iterator[np.ndarray]:
+            with ThreadPoolExecutor(nthreads, thread_name_prefix="rushes-matte") as pool:
+                task = _luma_task(lo, None, t)
+                decoded = prefetch(
+                    _timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode"), plan.decode
+                )
+                source = enumerate(omap(pool, task, decoded, plan.ahead))
+                first = next(source, None)
+                if first is None:
+                    return
+                left = (first[0], first[1][1], next(key_alphas))
+                middle: list[tuple[int, np.ndarray]] = []
+                for i, (_y, g, _x) in source:
+                    if i not in wanted:
+                        middle.append((i, g))
+                        continue
+                    right = (i, g, next(key_alphas))
+                    yield left[2]
+                    width = right[0] - left[0]
+                    for j, target_luma in middle:
+                        with t.span("flow"):
+                            alpha, disagreement = _flow_reconstruct(
+                                left[2], right[2], left[1], target_luma, right[1], (j - left[0]) / width, dis
+                            )
+                        if disagreement > WARP_DISAGREEMENT_SHARE:
+                            refine_indices.append(j)
+                        yield alpha
+                    left, middle = right, []
+                if middle:
+                    raise EngineError("failed", "matte keyframe plan did not include the final frame")
+                yield left[2]
+
+        try:
+            wrote = write_alpha(candidate, candidates(), lo, req.fps, raw=True, threads_=encode_threads)
+        finally:
+            key_alphas.close()
+        if wrote != total:
+            raise EngineError("failed", f"matte reconstruction made {wrote} low-resolution frames for {total}")
+        if refine_indices:
+            refine_proxy = ctx.scratch / f"proxy-refine-{req.f0}-{req.f1}.mkv"
+            refine_set = set(refine_indices)
+            count = make_proxy(refine_proxy, refine_set)
+            if count != len(refine_indices):
+                refine_proxy.unlink(missing_ok=True)
+                raise EngineError("failed", f"matte refinement proxy has {count} frames, expected {len(refine_indices)}")
+            t.bytes["upload"] += refine_proxy.stat().st_size
+            t.frames = count
+            try:
+                adaptive = send(MatteLowReq(refine_proxy, lo[0], lo[1], req.fps, batch), t)
+            finally:
+                refine_proxy.unlink(missing_ok=True)
+            if adaptive.frames != count:
+                raise EngineError("failed", f"remote worker returned {adaptive.frames} adaptive frames for {count}")
+            t.bytes["download"] += Path(adaptive.alpha).stat().st_size
+        t.note = f"stride {stride}, inferred {len(key_indices) + len(refine_indices)}/{total}, adaptive {len(refine_indices)}"
+        res = MatteLowRes(candidate, total)
 
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
         task = _luma_task(lo, None, t)
         decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps, decode_threads), t, "decode"), plan.decode)
         pres = omap(pool, task, decoded, plan.ahead)
         alphas = read_alpha(Path(res.alpha), raw=True, threads_=alpha_threads)
-        for (y, g, _), a in zip(pres, alphas):
-            yield a, y, g
+        replacements = read_alpha(Path(adaptive.alpha), raw=True, threads_=alpha_threads) if adaptive is not None else None
+        refine_set = set(refine_indices)
+        try:
+            for i, ((y, g, _), a) in enumerate(zip(pres, alphas)):
+                if i in refine_set:
+                    assert replacements is not None
+                    a = next(replacements)
+                yield a, y, g
+        finally:
+            alphas.close()
+            if replacements is not None:
+                replacements.close()
 
     return _finish(
         req,

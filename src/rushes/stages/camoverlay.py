@@ -14,9 +14,9 @@ the last group; the corner region mapped through ``picture.fit``; a screen that 
 ``calm_ratio``, ``min_dwell``, ``hide_busy``; side and placement time carry through skipped pieces), and consecutive
 groups on one corner in one style, back to back, become one span.
 
-Styles: ``rounded``, ``circle`` and ``cutout``. The cut-out uses the matte stage's alpha (``work/matte/<piece>.mkv``,
-made on the same rush); a sentence group with any piece lacking a matte falls back to ``rounded`` with the reason in
-``pieces[*].fallback``. The picture is only cropped and scaled (ADR 0010).
+Styles: ``rounded``, ``circle`` and ``cutout``. The cut-out uses the matte stage's alpha (``work/matte/<range>.mkv``,
+made on the same rush); a sentence group with any required range lacking a matte falls back to ``rounded`` with the
+reason in ``pieces[*].fallback``. The picture is only cropped and scaled (ADR 0010).
 
 Writes one alpha clip per span (``work/camoverlay/cam-NNNN.mov``, ProRes 4444, exactly the span's frames at the
 output rate, the size of its box), registers each through ``overlays.register`` (``work/overlays/camoverlay.json``,
@@ -27,6 +27,7 @@ box = overlay + shadow room, in output time) so graphics and captions keep clear
 from __future__ import annotations
 
 import json
+import math
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -48,7 +49,7 @@ from ..util import log
 from .broll import broll_input, load_spans
 from .layout import layout_input
 from .layout import load as load_layout
-from .matte import _coverage, _has_face, rush_frames
+from .matte import _coverage, _has_face, matte_asset, rush_frames
 
 DIR = "camoverlay"
 SCORE_FPS = 4.0
@@ -83,20 +84,20 @@ def _inputs(ctx: Ctx) -> list[Path]:
 
 
 def _cfg(ctx: Ctx) -> dict:
-    keys = (
-        "style",
-        "corner",
-        "size",
-        "margin",
-        "face_share",
-        "busy",
-        "calm_ratio",
-        "min_dwell",
-        "hide_busy",
-        "morph_s",
-        "shadow",
-    )
-    return {k: ctx.p(f"camoverlay.{k}", "auto" if k == "corner" else None) for k in keys}
+    defaults = {
+        "style": "rounded",
+        "corner": "auto",
+        "size": 0.22,
+        "margin": 0.025,
+        "face_share": 0.5,
+        "busy": 0.05,
+        "calm_ratio": 0.5,
+        "min_dwell": 4.0,
+        "hide_busy": 0.25,
+        "morph_s": 0.35,
+        "shadow": True,
+    }
+    return {k: ctx.p(f"camoverlay.{k}", default) for k, default in defaults.items()}
 
 
 def _empty(ctx: Ctx, reason: str) -> None:
@@ -197,6 +198,142 @@ def notices(doc: dict) -> list[str]:
     return [f"camoverlay: {doc['warning']}"] if doc.get("warning") else []
 
 
+def planned_matte_ranges(ctx: Ctx, role: str, placed: list, fps: float) -> list[dict]:
+    """Output-frame ranges whose cut-out camera pictures read alpha, expanded for their transitions.
+
+    This is the pre-matte half of the ordinary camera-overlay plan: coverage and face gates, sentence groups, the
+    exact corner scores (including planned camera moves), hidden groups, and full-face layout holes. The returned
+    ranges are clipped and merged per EDL piece. No-camera B-roll presenter cards use the same face, score and hidden
+    decisions as their renderer.
+    """
+    skip = set(ctx.p("stages.skip") or [])
+    if (
+        "camoverlay" in skip
+        or not ctx.p("camoverlay.enabled", False)
+        or str(ctx.p("camoverlay.style", "rounded")) != "cutout"
+        or not placed
+    ):
+        return []
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    cfg = _cfg(ctx)
+    analysis = _read(ctx, "analysis") or {}
+    track = (analysis.get("rushes") or {}).get(role)
+    intervals: list[tuple[int, int]] = []
+    eligible_pieces: set[int] | None = None
+    if ing.get("cam"):
+        if role != "cam":
+            return []
+        cam_path, cam_off = placed[0][1], placed[0][2]
+        n_rush = rush_frames(cam_path, fps)
+        drawn = []
+        for k, (p, _, _) in enumerate(placed):
+            why = _coverage(p, round((p.src0 + cam_off) * fps), n_rush, role, fps) if p.frames > 0 else "empty"
+            if why is None and _has_face(track, p.src0, p.src1) is False:
+                why = "no face"
+            if why is None:
+                drawn.append(k)
+        eligible_pieces = set(drawn)
+        runs: list[list[int]] = []
+        for k in drawn:
+            if runs and runs[-1][-1] == k - 1:
+                runs[-1].append(k)
+            else:
+                runs.append([k])
+        edl = read_artifact(ctx.w("edl.json"), "edl")
+        groups: list[dict] = []
+        for run in runs:
+            made = C.sentence_groups(
+                [{"out0": placed[k][0].out0, "out1": placed[k][0].out1, "sids": edl["pieces"][k].get("sids") or []} for k in run]
+            )
+            for group in made:
+                group["pieces"] = [run[i] for i in group["pieces"]]
+            groups += made
+        if groups:
+            W, H = int(ctx.p("render.width", 1920)), int(ctx.p("render.height", 1080))
+            geo = _geometry(track, "cutout", cfg, display_size(cam_path), W, H)
+            regions_out = {side: C.score_region(*geo["cutout"][side], *geo["cutout"]["size"], W, H) for side in C.SIDES}
+            main_placed = load_pieces(ctx, "main")
+            main_path, main_off = main_placed[0][1], main_placed[0][2]
+            mw, mh = display_size(main_path)
+            fit = str(ctx.p("picture.fit") or "pad")
+            regions = {side: to_source(r, (mw, mh), (W, H), fit) for side, r in regions_out.items()}
+            segs = load_segments(ctx)
+            regions = {side: cover_region(r, segs) for side, r in regions.items()} if segs else regions
+            source_spans = [[(placed[k][0].src0, placed[k][0].src1) for k in g["pieces"]] for g in groups]
+            scores, _ = group_scores(main_path, main_off, source_spans, regions)
+            decisions = C.corner_decisions(groups, scores, cfg, track, source_spans)
+            holes = [(int(x["f0"]), int(x["f1"])) for x in (load_layout(ctx) or {}).get("appearances") or []]
+            for group, decision in zip(groups, decisions, strict=True):
+                if decision["corner"] == "hidden":
+                    continue
+                f0 = placed[group["pieces"][0]][0].f0
+                f1 = placed[group["pieces"][-1]][0].f1
+                intervals += C.subtract((f0, f1), holes)
+    else:
+        if role != "main":
+            return []
+        W, H = int(ctx.p("render.width", 1920)), int(ctx.p("render.height", 1080))
+        main_path = placed[0][1]
+        geo = _geometry(track, "cutout", cfg, display_size(main_path), W, H)
+        regions = {side: C.score_region(*geo["cutout"][side], *geo["cutout"]["size"], W, H) for side in C.SIDES}
+        groups: list[dict] = []
+        source_spans: list[list[tuple[float, float]]] = []
+        scores = {side: [] for side in C.SIDES}
+        for b in load_spans(ctx):
+            if b.get("layout") != "screen+cam":
+                continue
+            f0, f1 = int(b["f0"]), int(b["f1"])
+            spans = []
+            pieces = []
+            for k, (p, _, _) in enumerate(placed):
+                a, z = max(f0, p.f0), min(f1, p.f1)
+                if z > a:
+                    spans.append((p.src0 + (a - p.f0) / fps, p.src0 + (z - p.f0) / fps))
+                    pieces.append(k)
+            if track and track.get("face_engine") and not any(_has_face(track, a, z) for a, z in spans):
+                continue
+            groups.append(
+                {
+                    "t0": float(b["out0"]),
+                    "t1": float(b["out1"]),
+                    "f0": f0,
+                    "f1": f1,
+                    "pieces": pieces,
+                }
+            )
+            source_spans.append(spans)
+            clip = Path(str(b.get("clip") or ""))
+            sc, _ = group_scores(clip, 0.0, [[(0.0, (f1 - f0) / fps)]], regions) if clip.is_file() else ({}, None)
+            for side in C.SIDES:
+                scores[side].append((sc.get(side) or [0.0])[0])
+        decisions = C.corner_decisions(groups, scores, cfg, track, source_spans)
+        intervals += [
+            (int(group["f0"]), int(group["f1"]))
+            for group, decision in zip(groups, decisions, strict=True)
+            if decision["corner"] != "hidden"
+        ]
+
+    margin = math.ceil((float(ctx.p("camoverlay.morph_s", 0.35) or 0.0) + float(ctx.p("layout.transition_s", 0.25) or 0.0)) * fps)
+    by_piece: dict[int, list[tuple[int, int]]] = {}
+    for a, z in intervals:
+        for k, (p, _, _) in enumerate(placed):
+            if eligible_pieces is not None and k not in eligible_pieces:
+                continue
+            x, y = max(p.f0, a - margin), min(p.f1, z + margin)
+            if y > x:
+                by_piece.setdefault(k, []).append((x, y))
+    out = []
+    for k, spans in sorted(by_piece.items()):
+        merged: list[list[int]] = []
+        for a, z in sorted(spans):
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], z)
+            else:
+                merged.append([a, z])
+        out += [{"piece": k, "f0": a, "f1": z, "consumer": "camoverlay"} for a, z in merged]
+    return out
+
+
 @stage(
     "camoverlay",
     reads=["camoverlay", "render.width", "render.height", "picture.fit"],
@@ -247,7 +384,6 @@ def camoverlay(ctx: Ctx) -> None:
     if not has_track:
         log("camoverlay: no face track for the camera (analyze skipped or no face engine); framing the whole picture")
     matte = _read(ctx, "matte") if style == "cutout" else None
-    mattes = (matte or {}).get("pieces") or {} if (matte or {}).get("role") == role else {}
 
     # per piece: drawn or skipped, its frames and source
     recs: dict[str, dict] = {}
@@ -265,13 +401,6 @@ def camoverlay(ctx: Ctx) -> None:
         s0, _ = piece_range(p, fps, fps, offset=cam_off)
         src = {"path": str(cam_path), "f0": s0, "frames": p.frames, "matrix": col.matrix, "range": col.src_range}
         rec: dict = {"frames": p.frames}
-        mf = ctx.w("matte") / f"{key}.mkv"
-        if style == "cutout":
-            if mattes.get(key) and not mattes[key].get("skipped") and mf.exists():
-                src["alpha"] = str(mf)
-            else:
-                why = (mattes.get(key) or {}).get("skipped") or ("matte.json has no record" if not mattes else "no matte file")
-                rec["fallback"] = f"no matte for this piece ({why}); drawn rounded"
         rec["src"] = src
         recs[key] = rec
         drawn.append(k)
@@ -317,9 +446,23 @@ def camoverlay(ctx: Ctx) -> None:
     scores, score_error = group_scores(main_path, main_off, spans, regions) if groups else ({s: [] for s in C.SIDES}, None)
     decisions = C.corner_decisions(groups, scores, cfg, track, spans)
     corners = [d["corner"] for d in decisions]
+    lay = load_layout(ctx) or {}
+    beats = list(lay.get("appearances") or [])
+    faces = [(int(x["f0"]), int(x["f1"])) for x in beats]
     styles = []
-    for g in groups:
-        ok = style != "cutout" or all("fallback" not in recs[f"{k:04d}"] for k in g["pieces"])
+    for group_i, g in enumerate(groups):
+        ok = True
+        if style == "cutout" and corners[group_i] != "hidden":
+            for k in g["pieces"]:
+                p = placed[k][0]
+                for a, z in C.subtract((p.f0, p.f1), faces):
+                    _path, _alpha_f0, why = matte_asset(ctx, matte, role, k, a, z, p.f0, p.frames)
+                    if why:
+                        recs[f"{k:04d}"]["fallback"] = f"no matte for this range ({why}); drawn rounded"
+                        ok = False
+                        break
+                if not ok:
+                    break
         styles.append(style if ok else "rounded")
         for k in g["pieces"]:
             r = recs[f"{k:04d}"]
@@ -339,9 +482,6 @@ def camoverlay(ctx: Ctx) -> None:
     out_dir = ctx.w(DIR)
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True)
-    lay = load_layout(ctx) or {}
-    beats = list(lay.get("appearances") or [])
-    faces = [(int(x["f0"]), int(x["f1"])) for x in beats]
     morph = [x for x in beats if x.get("transition") == "camoverlay"]
     starts, ends = {f0 for f0, _ in faces}, {f1 for _, f1 in faces}
     ovs = []
@@ -366,8 +506,11 @@ def camoverlay(ctx: Ctx) -> None:
                 src = dict(recs[f"{k:04d}"]["src"])
                 src["f0"] = int(src["f0"]) + (aa - p.f0)
                 src["frames"] = zz - aa
-                if "alpha" in src:
-                    src["alpha_f0"] = aa - p.f0
+                if s == "cutout":
+                    alpha, alpha_f0, why = matte_asset(ctx, matte, role, k, aa, zz, p.f0, p.frames)
+                    if why or alpha is None:
+                        raise StageFailed(f"camoverlay: planned cut-out range {aa}..{zz} has no matte ({why})")
+                    src["alpha"], src["alpha_f0"] = str(alpha), alpha_f0
                 sources.append(src)
             enter = (sp["enter"] if a == F0 else True) and not (morph and a in ends)
             exit_ = (sp["exit"] if z == F1 else True) and not (morph and z in starts)
@@ -566,36 +709,27 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
     track = ((_read(ctx, "analysis") or {}).get("rushes") or {}).get(role)
     has_track = bool(track and track.get("face_engine"))
     matte = _read(ctx, "matte")
-    mattes = (matte or {}).get("pieces") or {} if (matte or {}).get("role") == role else {}
     geo = _geometry(track, style, cfg, display_size(main_path), W, H)
     regions = {side: C.score_region(*geo[style][side], *geo[style]["size"], W, H) for side in C.SIDES}
-    groups, sources, source_spans, recs, styles, scores = [], [], [], {}, [], {sd: [] for sd in C.SIDES}
+    groups, sources, source_ranges, source_spans = [], [], [], []
+    recs, styles, scores = {}, [], {sd: [] for sd in C.SIDES}
     errors = []
     cut_cards = _card_cuts(ctx)  # {span id: output frames of the covered cuts inside its card}
     joins_of: list[list[int]] = []  # per kept span: its cut-cover joins
     dissolves: list[dict] = []
     for b in bspans:
         f0, f1 = int(b["f0"]), int(b["f1"])
-        srcs, fallback, src_t, ks = [], None, [], []
+        srcs, src_ranges, src_t, ks = [], [], [], []
         for k, (p, _, _) in enumerate(placed):
             a, z = max(f0, p.f0), min(f1, p.f1)
             if z <= a:
                 continue
             s0, _ = piece_range(p, fps, fps, offset=main_off)
             src = {"path": str(main_path), "f0": s0 + (a - p.f0), "frames": z - a, "matrix": col.matrix, "range": col.src_range}
-            key = f"{k:04d}"
-            mf = ctx.w("matte") / f"{key}.mkv"
-            if style == "cutout":
-                if mattes.get(key) and not mattes[key].get("skipped") and mf.exists():
-                    src |= {"alpha": str(mf), "alpha_f0": a - p.f0}
-                else:
-                    why = (mattes.get(key) or {}).get("skipped") or (
-                        "matte.json has no record" if not mattes else "no matte file"
-                    )
-                    fallback = f"no matte for piece {key} ({why}); drawn rounded"
             if a in cut_cards.get(str(b["id"]), ()) and srcs:  # a covered cut: the card dissolves it like the base would
                 src["dissolve"] = True
             srcs.append(src)
+            src_ranges.append((k, a, z, p))
             ks.append(k)
             src_t.append((p.src0 + (a - p.f0) / fps, p.src0 + (z - p.f0) / fps))
         rec = {"frames": f1 - f0, "broll": b["id"]}
@@ -608,16 +742,14 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
             recs[b["id"]] = rec
             log(f"camoverlay: {b['id']} no card ({rec['skipped']})")
             continue
-        if fallback:
-            rec["fallback"] = fallback
-        s = style if not fallback else "rounded"
-        rec["style"] = s
+        rec["style"] = style
         recs[b["id"]] = rec
         groups.append({"t0": float(b["out0"]), "t1": float(b["out1"]), "f0": f0, "f1": f1, "pieces": ks, "broll": b["id"]})
         sources.append(srcs)
+        source_ranges.append(src_ranges)
         source_spans.append(src_t)
         joins_of.append(sorted(cut_cards.get(str(b["id"]), ())))
-        styles.append(s)
+        styles.append(style)
         clip = Path(str(b.get("clip") or ""))
         sc, err = group_scores(clip, 0.0, [[(0.0, (f1 - f0) / fps)]], regions) if clip.is_file() else ({}, "no B-roll clip")
         if err:
@@ -630,7 +762,22 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True)
     ovs, all_groups = [], []
-    for n, (g, c, s, srcs) in enumerate(zip(groups, corners, styles, sources)):
+    for n, (g, c, s, srcs, src_ranges) in enumerate(zip(groups, corners, styles, sources, source_ranges, strict=True)):
+        if c != "hidden" and s == "cutout":
+            fallback = None
+            for src, (k, a, z, p) in zip(srcs, src_ranges, strict=True):
+                alpha, alpha_f0, why = matte_asset(ctx, matte, role, k, a, z, p.f0, p.frames)
+                if why or alpha is None:
+                    fallback = f"no matte for piece {k:04d} ({why}); drawn rounded"
+                    break
+                src |= {"alpha": str(alpha), "alpha_f0": alpha_f0}
+            if fallback:
+                s = "rounded"
+                recs[g["broll"]]["fallback"] = fallback
+                for src in srcs:
+                    src.pop("alpha", None)
+                    src.pop("alpha_f0", None)
+            recs[g["broll"]]["style"] = s
         all_groups.append({"t0": g["t0"], "t1": g["t1"], "pieces": g["pieces"], "broll": g["broll"], "corner": c, "style": s})
         all_groups[-1]["scores"] = {sd: scores[sd][n] for sd in C.SIDES}
         all_groups[-1]["reason"] = decisions[n]["reason"]

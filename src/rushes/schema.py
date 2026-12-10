@@ -616,9 +616,18 @@ SPEC: dict[str, dict[str, tuple]] = {
     "matte": {
         "enabled": (
             B,
-            "Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, "
-            "bokeh and cut-out camera overlays; heavy (see matte.engine).",
+            "Make soft subject alpha only for the output ranges consumed by bokeh or cut-out camera overlays "
+            "(work/matte/<range>.mkv); heavy (see matte.engine).",
             {},
+        ),
+        "stride": (
+            [S, I],
+            "Matte inference spacing: 1 = every frame; 2 or 3 = infer keyframes and reconstruct intervening low-resolution "
+            "alpha with OpenCV DIS optical flow before the existing temporal filter. A reconstructed frame whose two "
+            "warped neighbours disagree above 0.12 at the 95th percentile is inferred exactly. auto uses 1 when analyze "
+            "activity is at least 0.08 or normalized face-track speed is at least 0.08/s; 3 when available measures are "
+            "at most 0.012 and 0.015/s respectively; otherwise 2.",
+            {"enum": ["auto", 1, 2, 3]},
         ),
         "refine": (
             S,

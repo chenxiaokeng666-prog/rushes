@@ -193,6 +193,7 @@ sfx_mute = []
 [matte]
 enabled = false
 engine = "matte/birefnet"
+stride = "auto"
 refine = "off"
 
 [matte.params]
