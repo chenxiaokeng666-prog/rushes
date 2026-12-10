@@ -28,7 +28,7 @@ range_max_gb = 20
 main = ""
 cam = ""
 audio = ""
-audio_track = 0
+audio_track = "auto"
 sync = "xcorr"
 
 [analyze]

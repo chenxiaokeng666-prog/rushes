@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +16,105 @@ from ..artifacts import write_artifact
 from ..media import AUDIO_EXT, VIDEO_EXT, audio_streams, detect_vfr, fps_of, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..util import log, run
+
+# auto track choice: words in a stream's title (or handler name) that mark the voice to edit, strongest first, and words
+# that mark a track that is not the voice (a finished mix, the desktop, a game, music)
+# (powers of two: a stronger word outranks every weaker one together; one avoided word outweighs them all)
+TRACK_PREFER: tuple[tuple[str, int], ...] = (("edit", 8), ("raw", 4), ("mic", 2), ("voice", 1))
+TRACK_AVOID: tuple[str, ...] = ("mix", "desktop", "game", "music")
+AVOID_SCORE = -16
+_GENERIC_HANDLERS = {"soundhandler", "sound handler", "core media audio"}
+
+
+def _has(word: str, label: str) -> bool:
+    return re.search(r"(?<![a-z])" + word, label) is not None
+
+
+def track_label(stream: dict) -> str:
+    """A stream's title, else its handler name (MP4/MOV), else ''; generic handler names (``SoundHandler``) count as ''."""
+    tags = {k.lower(): str(v) for k, v in (stream.get("tags") or {}).items()}
+    title = tags.get("title", "").strip()
+    if title:
+        return title
+    h = tags.get("handler_name", "").strip()
+    return "" if h.lower() in _GENERIC_HANDLERS else h
+
+
+def track_score(label: str) -> tuple[int, list[str]]:
+    """The auto score of a track label and the words that made it."""
+    low = label.lower()
+    got = [(w, v) for w, v in TRACK_PREFER if _has(w, low)] + [(w, AVOID_SCORE) for w in TRACK_AVOID if _has(w, low)]
+    return sum(v for _w, v in got), [f"{w} {v:+d}" for w, v in got]
+
+
+@dataclass
+class TrackChoice:
+    """Which audio stream of a file is the voice, and why (``ingest.audio_track``)."""
+
+    index: int  # audio stream number (0 = the file's first audio stream; ffmpeg ``0:a:<index>``)
+    title: str
+    mode: str  # auto | index | title
+    reason: str
+    candidates: list[dict] = field(default_factory=list)  # [{index, title, score, words}]
+
+    def record(self, file: Path) -> dict:
+        from ..review_pack import decision_key  # noqa: PLC0415
+
+        return {
+            "file": file.name,
+            "index": self.index,
+            "title": self.title,
+            "mode": self.mode,
+            "reason": self.reason,
+            "candidates": self.candidates,
+            "decision_id": decision_key("track", ["audio", file.name]),
+            "override_key": "ingest.audio_track",
+        }
+
+
+def choose_audio_track(streams: list[dict], setting: object) -> TrackChoice:
+    """The voice stream among ``streams`` (ffprobe audio streams, in order) for ``ingest.audio_track``:
+
+    ``"auto"`` scores each stream's title (else handler name): edit +8, raw +4, mic +2, voice +1, and -16 for each of
+    mix, desktop, game, music; the best positive score wins (ties: the earlier stream), else stream 0. A number (or a number
+    written as text) is the stream index; other text picks the first stream whose title contains it (case-insensitive).
+    An index past the last stream, or text no title contains, is a usage error that lists the streams."""
+    from ..pipeline import StageFailed  # noqa: PLC0415
+
+    labels = [track_label(s) for s in streams]
+    cands = []
+    for i, lab in enumerate(labels):
+        sc, words = track_score(lab)
+        cands.append({"index": i, "title": lab, "score": sc, "words": words})
+    listing = ", ".join(f"{c['index']}: {c['title'] or '(untitled)'}" for c in cands)
+    raw = str(setting).strip() if setting is not None else "auto"
+    if isinstance(setting, bool):
+        raw = "auto"
+    if raw.lower() in ("", "auto"):
+        best = max(cands, key=lambda c: (c["score"], -c["index"])) if cands else None
+        if best is None or best["score"] <= 0:
+            return TrackChoice(
+                0, labels[0] if labels else "", "auto", "no stream title marks a voice track: the first stream", cands
+            )
+        why = f"its title '{best['title']}' marks the voice to edit ({', '.join(best['words'])}; best of {len(cands)})"
+        return TrackChoice(best["index"], best["title"], "auto", why, cands)
+    if isinstance(setting, int) or re.fullmatch(r"\d+", raw):
+        i = int(raw)
+        if i >= len(streams):
+            raise StageFailed(
+                f"ingest.audio_track = {i}, but the file has {len(streams)} audio stream(s) ({listing})",
+                kind="usage",
+                fix=f"set ingest.audio_track to auto, a number from 0 to {len(streams) - 1}, or part of a stream title",
+            )
+        return TrackChoice(i, labels[i], "index", f"ingest.audio_track = {i}", cands)
+    for c in cands:
+        if raw.lower() in c["title"].lower():
+            return TrackChoice(c["index"], c["title"], "title", f"its title contains '{raw}' (ingest.audio_track)", cands)
+    raise StageFailed(
+        f"ingest.audio_track = '{raw}': no audio stream title contains it ({listing})",
+        kind="usage",
+        fix="set ingest.audio_track to auto, a stream number, or part of one of the titles listed",
+    )
 
 
 def media_files(take: Path) -> list[Path]:
@@ -124,7 +225,37 @@ def ingest(ctx: Ctx) -> None:
     src_audio = ext_audio or main
     if not ext_audio and not aud:
         raise StageFailed(f"{main.name} has no audio stream and no [ingest] audio file was found")
-    track = 0 if ext_audio else min(int(ctx.p("ingest.audio_track", 0)), len(aud) - 1)
+    src_streams = audio_streams(probe(ext_audio)) if ext_audio else aud
+    if not src_streams:
+        raise StageFailed(f"{src_audio.name} has no audio stream")
+    choice = choose_audio_track(src_streams, ctx.p("ingest.audio_track", "auto"))
+    track = choice.index
+    info["audio_track"] = choice.record(Path(src_audio))
+    log(f"ingest: audio track {track} of {src_audio.name} ('{choice.title or 'untitled'}'): {choice.reason}")
+    if len(src_streams) > 1:  # agent mind: the GUI shows the choice; ingest.audio_track overrides it
+        ev = ctx.events
+        crit = [
+            "title words: "
+            + ", ".join(f"{w} {v:+d}" for w, v in TRACK_PREFER)
+            + ", "
+            + ", ".join(f"{w} {AVOID_SCORE}" for w in TRACK_AVOID)
+        ]
+        cands = [{"index": c["index"], "title": c["title"]} for c in choice.candidates]
+        scores = [c["score"] for c in choice.candidates]
+        if hasattr(ev, "considering"):  # the agent-mind events (MV1); older emitters skip them
+            ev.considering(f"track: which audio stream of {src_audio.name} is the voice", cands, crit, scores)
+        if hasattr(ev, "decided"):
+            ev.decided(
+                f"track: audio stream {track} ('{choice.title or 'untitled'}') is the voice",
+                choice.reason,
+                chosen={"index": track, "title": choice.title},
+                decision_id=info["audio_track"]["decision_id"],
+                candidates=cands,
+                criteria=crit,
+                scores=scores,
+                rejected=[c for c in cands if c["index"] != track],
+                confidence=1.0 if choice.mode != "auto" else (0.9 if max(scores) > 0 else 0.4),
+            )
     run(
         [
             "ffmpeg",

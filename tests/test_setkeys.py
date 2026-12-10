@@ -6,6 +6,9 @@ import pytest
 
 _FORBIDDEN_SECTIONS = {"llm", "hardware", "publish", "plugins", "cache", "ingest", "stages", "scan", "qa", "lint", "brand"}
 # free text that only ends up in the video, its metadata or a word match (reviewed one by one)
+# reviewed one by one: keys of a forbidden section that are safe (ingest.audio_track picks an audio stream of a file the
+# take already holds, by auto / index / title substring: never a path, glob or file name)
+_REVIEWED_EXCEPTIONS = {"ingest.audio_track"}
 _TEXT_KEYS = {"package.title", "package.tags", "package.hashtags", "thumbnails.text", "retakes.filler_words"}
 
 
@@ -18,7 +21,7 @@ def test_safe_set_keys_are_reviewed_creative_keys():
         sec, _, name = key.partition(".")
         assert sec in SPEC and name in SPEC[sec], f"{key} is not a profile key"
         typ, desc, extra = SPEC[sec][name]
-        assert sec not in _FORBIDDEN_SECTIONS, key
+        assert sec not in _FORBIDDEN_SECTIONS or key in _REVIEWED_EXCEPTIONS, key
         assert not name.endswith("_env") and "env" not in name.split("_"), key
         assert typ != "object", key  # objects can hide paths and URLs (graphics.links, lower_third)
         free = (typ == "string" and "enum" not in extra) or (
@@ -41,3 +44,16 @@ def test_dangerous_keys_are_not_safe(key):
     from rushes.setkeys import is_safe_set_key
 
     assert not is_safe_set_key(key)
+
+
+def test_ingest_audio_track_is_a_stream_selector_not_a_path():
+    """The one reviewed ingest key: integer or text, matched only against the stream titles of a file already chosen by
+    the profile (ingest.main / ingest.audio stay unsafe); its description names no path, glob or file to open."""
+    from rushes.schema import SPEC
+    from rushes.setkeys import is_safe_set_key
+
+    typ, desc, _extra = SPEC["ingest"]["audio_track"]
+    assert typ == ["integer", "string"]
+    for word in ("path", "glob", "url", "environment", "folder"):
+        assert word not in desc.lower(), word
+    assert not any(is_safe_set_key(f"ingest.{k}") for k in SPEC["ingest"] if k != "audio_track")
