@@ -11,6 +11,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from rushes.engines.face import pose
 from rushes.media import count_frames, probe, video_stream
 from rushes.picture import camoverlay as C
 
@@ -82,9 +83,61 @@ def test_speaker_yaw_sets_the_auto_corner(yaw, side):
         face["yaw"] = yaw
     groups = [{"t0": 0.0, "t1": 3.0}]
     calm = {"right": [0.01], "left": [0.01]}
-    decisions = C.corner_decisions(groups, calm, CFG, track)
+    decisions = C.corner_decisions(groups, calm, CFG, track, [[(0.0, 3.0)]])
     assert decisions[0]["corner"] == side
     assert f"yaw {yaw:+.2f}" in decisions[0]["reason"]
+
+
+def test_landmark_yaw_sign_maps_image_left_nose_to_left_corner():
+    yaw, _pitch, _eyes = pose((0.3, 0.3), (0.7, 0.3), (0.4, 0.5), (0.5, 0.7))
+    track = _track([0.4, 0.2, 0.2, 0.4], n=1)
+    track["faces"][0]["yaw"] = yaw
+    decisions = C.corner_decisions([{"t0": 0.0, "t1": 2.0}], {"right": [0.0], "left": [0.0]}, CFG, track, [[(0.0, 2.0)]])
+    assert yaw < 0 and decisions[0]["corner"] == "left"
+
+
+def test_auto_corner_follows_group_yaw_over_time_and_uses_source_spans():
+    track = _track([0.4, 0.2, 0.2, 0.4], n=60)
+    for face in track["faces"]:
+        face["yaw"] = 0.4 if face["t"] < 3.0 else (-0.4 if 6.0 <= face["t"] < 9.0 else 0.0)
+    groups = _groups([3.0, 3.0])
+    calm = {"right": [0.01, 0.01], "left": [0.01, 0.01]}
+    decisions = C.corner_decisions(groups, calm, {**CFG, "min_dwell": 2.0}, track, [[(6, 9)], [(0, 3)]])
+    assert [d["corner"] for d in decisions] == ["left", "right"]
+
+
+def test_confident_gaze_beats_busyness_and_gaze_move_obeys_min_dwell():
+    track = _track([0.4, 0.2, 0.2, 0.4], n=40)
+    for face in track["faces"]:
+        face["yaw"] = -0.4 if face["t"] < 1.0 else 0.4
+    groups = _groups([1.0, 3.0, 2.0])
+    scores = {"left": [0.2, 0.2, 0.2], "right": [0.01, 0.01, 0.01]}
+    spans = [[(0, 1)], [(1, 4)], [(4, 6)]]
+    decisions = C.corner_decisions(groups, scores, {**CFG, "min_dwell": 4.0}, track, spans)
+    assert [d["corner"] for d in decisions] == ["left", "left", "right"]
+
+
+def test_yaw_deadband_does_not_jitter_and_no_face_preserves_side():
+    track = _track([0.4, 0.2, 0.2, 0.4], n=20)
+    yaws = [-0.4] * 5 + [0.07] * 5 + [None] * 5 + [0.4] * 5
+    for face, yaw in zip(track["faces"], yaws):
+        face["yaw"] = yaw
+        if yaw is None:
+            face["box"] = None
+    groups = _groups([1.0, 1.0, 1.0, 1.0])
+    # Busyness would move left -> right in the hysteresis and missing-pose groups if it were allowed to override gaze.
+    scores = {"left": [0.0, 0.2, 0.2, 0.0], "right": [0.0, 0.0, 0.0, 0.0]}
+    spans = [[(i, i + 1)] for i in range(4)]
+    decisions = C.corner_decisions(groups, scores, {**CFG, "min_dwell": 0.0}, track, spans)
+    assert [d["corner"] for d in decisions] == ["left", "left", "left", "right"]
+
+
+def test_frontal_yaw_uses_busyness_as_tiebreak():
+    track = _track([0.4, 0.2, 0.2, 0.4], n=5)
+    for face in track["faces"]:
+        face["yaw"] = 0.0
+    decisions = C.corner_decisions([{"t0": 0.0, "t1": 1.0}], {"right": [0.2], "left": [0.01]}, CFG, track, [[(0.0, 1.0)]])
+    assert decisions[0]["corner"] == "left"
 
 
 @pytest.mark.parametrize(
@@ -483,7 +536,13 @@ def _stage_ctx(
     write_artifact(ctx.w("edl.json"), "edl", edl)
     faces = [{"t": i / 5, "box": FACE if present(i / 5) else None} for i in range(30)]
     for f in faces:
-        f |= {"score": 0.9 if f["box"] else None, "yaw": None, "pitch": None, "frontal": bool(f["box"]), "n": int(bool(f["box"]))}
+        f |= {
+            "score": 0.9 if f["box"] else None,
+            "yaw": 0.0 if f["box"] else None,
+            "pitch": 0.0 if f["box"] else None,
+            "frontal": bool(f["box"]),
+            "n": int(bool(f["box"])),
+        }
     rec = {"rush": "x", "offset": 0.0, "samples": 30, "size": [320, 180], "face_engine": "face/fake", "face_reason": None}
     rec |= {"faces": faces, "scenes": [], "activity": [{"t": float(s), "value": 0.01} for s in range(6)]}
     rec["face_stats"] = {"samples": 30, "found": 1.0, "present": 1.0, "median_box": FACE, "jitter": 0.0}

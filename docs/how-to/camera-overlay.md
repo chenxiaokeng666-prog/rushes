@@ -24,14 +24,15 @@ pip install "rushes[face]" && rushes models fetch yunet     # face track for the
 rushes run ./my-tutorial --profile screen-tutorial
 ```
 
-`screen-tutorial` has `camoverlay.enabled = true`. With the default `camoverlay.corner = "auto"`, the face track's
-median head yaw picks the starting side so you face into the frame. Screen edges and motion break a frontal/unknown
-gaze tie and can move the camera only between sentences, not more often than every `camoverlay.min_dwell` seconds.
+`screen-tutorial` has `camoverlay.enabled = true`. With the default `camoverlay.corner = "auto"`, each sentence
+group's head yaw picks its side so you face into the frame. A deadband keeps small pose changes from making the card
+jitter, and a group with no pose keeps the previous side. Screen edges and motion break a frontal gaze tie. Gaze- and
+busyness-driven moves happen only between sentences and not more often than every `camoverlay.min_dwell` seconds.
 When both bottom corners are busy the automatic overlay ducks out for that group.
 
 To pin it, set `camoverlay.corner` to `bottom-left`, `bottom-right`, `top-left` or `top-right`; screen busyness then
-never moves or hides it. `left` and `right` are shorter aliases for the bottom corners. The web UI's drag placement
-writes this same key.
+never moves or hides it. `left` and `right` are shorter aliases for the bottom corners. In a coming release, the web
+UI's drag-to-place control will write `camoverlay.corner`; for now, set the key directly.
 
 ## 3. Choose a look
 

@@ -15,17 +15,19 @@ the camera instead.
   so it never wobbles), sized relative to the face: the face is `face_share` (default 50 %) of the height of a 16:9
   rounded frame, 42 % of a circle; the cut-out takes a wide crop from above the head down to the bottom of the picture. Without a face track
   (analyze skipped, no face engine) the whole picture is used.
-- **Corner**: with `corner = "auto"`, the median head yaw from the camera's existing analyze face track chooses the
-  starting side: a face looking image-left starts on the left, and a face looking image-right starts on the right, so
-  the speaker faces into the frame. A frontal face or a track without pose starts from the historical right-side tie.
-  Kept pieces are joined into sentence groups (a new group starts where a piece shares no sentence with
+- **Corner**: with `corner = "auto"`, the median head yaw in each sentence group's take-time source spans chooses its
+  side: a face looking image-left goes on the left, and a face looking image-right goes on the right, so the speaker
+  faces into the frame. The values come from the existing, smoothed analyze face track. A deadband and hysteresis
+  suppress pose jitter; missing pose preserves the previous side. Kept pieces are joined into sentence groups (a new
+  group starts where a piece shares no sentence with
   the one before). Each group's two bottom corners are scored on the screen under them (edge density plus 4 x frame
   difference, 4 samples a second, 480 px wide, mapped through `picture.fit`). All groups are scored in one decode of
   the screen, which stops after the last kept piece; a screen that cannot be read is recorded in `score_error` and
-  every corner counts as calm. Screen busyness breaks a gaze tie and may move an automatic placement only between
-  sentence groups, never mid-sentence: when
+  every corner counts as calm. Screen busyness breaks only a frontal gaze tie and may move an automatic placement
+  only between sentence groups, never mid-sentence: when
   its corner scores above `busy`, the other scores below `calm_ratio` of it, and at least `min_dwell` seconds have
-  passed since it was placed. A group where both corners score above `hide_busy` shows no overlay. The corner and the
+  passed since it was placed. Gaze-driven moves observe the same dwell. A group where both corners score above
+  `hide_busy` shows no overlay. The corner and the
   last placement time carry through skipped pieces and hidden groups, so `min_dwell` holds across them. An explicit
   `bottom-left`, `bottom-right`, `top-left` or `top-right` pins the card: busyness neither moves nor hides it. `left`
   and `right` are aliases for the corresponding bottom corner.

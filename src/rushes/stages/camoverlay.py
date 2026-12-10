@@ -299,7 +299,7 @@ def camoverlay(ctx: Ctx) -> None:
         groups += gs
     spans = [[(placed[k][0].src0, placed[k][0].src1) for k in g["pieces"]] for g in groups]
     scores, score_error = group_scores(main_path, main_off, spans, regions) if groups else ({s: [] for s in C.SIDES}, None)
-    decisions = C.corner_decisions(groups, scores, cfg, track)
+    decisions = C.corner_decisions(groups, scores, cfg, track, spans)
     corners = [d["corner"] for d in decisions]
     styles = []
     for g in groups:
@@ -426,7 +426,7 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
     mattes = (matte or {}).get("pieces") or {} if (matte or {}).get("role") == role else {}
     geo = _geometry(track, style, cfg, display_size(main_path), W, H)
     regions = {side: C.score_region(*geo[style][side], *geo[style]["size"], W, H) for side in C.SIDES}
-    groups, sources, recs, styles, scores = [], [], {}, [], {sd: [] for sd in C.SIDES}
+    groups, sources, source_spans, recs, styles, scores = [], [], [], {}, [], {sd: [] for sd in C.SIDES}
     errors = []
     for b in bspans:
         f0, f1 = int(b["f0"]), int(b["f1"])
@@ -463,6 +463,7 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
         recs[b["id"]] = rec
         groups.append({"t0": float(b["out0"]), "t1": float(b["out1"]), "f0": f0, "f1": f1, "pieces": ks, "broll": b["id"]})
         sources.append(srcs)
+        source_spans.append(src_t)
         styles.append(s)
         clip = Path(str(b.get("clip") or ""))
         sc, err = group_scores(clip, 0.0, [[(0.0, (f1 - f0) / fps)]], regions) if clip.is_file() else ({}, "no B-roll clip")
@@ -470,7 +471,7 @@ def _broll_cards(ctx: Ctx, cfg: dict, style: str, ing: dict, bspans: list[dict])
             errors.append(err)
         for sd in C.SIDES:
             scores[sd].append((sc.get(sd) or [0.0])[0])
-    decisions = C.corner_decisions(groups, scores, cfg, track)
+    decisions = C.corner_decisions(groups, scores, cfg, track, source_spans)
     corners = [d["corner"] for d in decisions]
     out_dir = ctx.w(DIR)
     shutil.rmtree(out_dir, ignore_errors=True)

@@ -676,7 +676,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "corner": (
             S,
-            "camoverlay: auto uses the speaker's face yaw, with screen busyness as the tie-break and move rule; "
+            "camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the "
+            "frontal tie-break; "
             "an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the "
             "corresponding bottom corner.",
             {"enum": ["auto", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right"]},

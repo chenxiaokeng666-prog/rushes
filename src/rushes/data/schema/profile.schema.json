@@ -1174,7 +1174,7 @@
     },
     "corner": {
      "type": "string",
-     "description": "camoverlay: auto uses the speaker's face yaw, with screen busyness as the tie-break and move rule; an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the corresponding bottom corner.",
+     "description": "camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the frontal tie-break; an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the corresponding bottom corner.",
      "enum": [
       "auto",
       "bottom-left",
