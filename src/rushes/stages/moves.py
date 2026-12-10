@@ -1,0 +1,174 @@
+"""moves: camera moves on the base picture (DESIGN 10.10b) and jump-cut cover (PF1), planned after the cut.
+
+Reads the EDL, the transcript, the analyze face track of the main rush, the picture plan (fit) and the source size;
+plans slow push-ins, punch-ins at jump cuts and Ken Burns on screen pieces (``rushes.picture.moves``) under
+``moves.style`` (``subtle`` / ``energetic`` / ``off``), ``moves.max_per_min``, ``moves.max_upscale`` and
+``moves.over_headroom``; writes ``work/moves.json`` (``rushes.moves/1``). The render stage applies the moves to the
+base layer only, before the overlays (``rushes.render.camera``); camoverlay, graphics and captions never zoom.
+
+Every move is an R2 decision (``move:<hash>``) with a reason, listed in the review pack, and reported as a
+``considering`` / ``decided`` event pair (the agent mind). qa runs ``moves_gates`` (jitter, softness, jump-cut
+framing) and ``notices`` (effective upscale, planning warnings) on the artifact.
+"""
+
+from __future__ import annotations
+
+from ..artifacts import read_artifact, schema_id, write_artifact
+from ..picture import moves as M
+from ..pipeline import Ctx, stage
+from ..render.moves_io import load_segments, moves_input  # noqa: F401 (re-exported)
+from ..timeline import output_fps
+from ..util import log
+
+HEADROOM_SIZE = "moves.headroom_size"  # set by the draft tier only: the master's frame, so the draft plans its moves
+LEGIBLE_PX = 18.0  # on-screen text lines shorter than this (output pixels) keep Ken Burns inside the headroom
+INPUTS = ["ingest", "edl", "analysis", "words", "sentences", "flags", "picture", "scan"]
+
+
+def _read(ctx: Ctx, name: str):  # noqa: ANN202
+    f = ctx.w(f"{name}.json")
+    return read_artifact(f, name) if f.exists() else None
+
+
+def legible_cap(line_px: float | None, head: float, kb: float) -> float | None:
+    """The largest legible Ken Burns scale from the OCR line height in output pixels (None: no OCR lines known)."""
+    if line_px is None:
+        return None
+    if line_px < LEGIBLE_PX:
+        return max(1.0, min(head, kb))  # small text: lossless only
+    return kb
+
+
+def _line_px(scan: dict | None, src_h: int, head: float) -> float | None:
+    hs = sorted(float(h["box"]["h"]) for h in (scan or {}).get("hits") or [] if h.get("source") == "ocr" and h.get("box"))
+    if not hs or not src_h:
+        return None
+    return hs[len(hs) // 2] * src_h / max(1e-9, head)
+
+
+def master_size(ctx: Ctx) -> tuple[int, int]:
+    """The frame the moves are planned for: the master's, also in the draft tier (which renders smaller and sets
+    ``moves.headroom_size``), so a draft shows exactly the moves the master will have."""
+    hs = ctx.p(HEADROOM_SIZE)
+    if hs:
+        return int(hs[0]), int(hs[1])
+    return int(ctx.p("render.width")), int(ctx.p("render.height"))
+
+
+def decoded_size(ing: dict) -> tuple[int, int]:
+    """The main rush as the render decodes it, after its rotation (phone footage): ffmpeg's own display size when the
+    file is there (it also reads a display matrix), else ingest's size swapped for a quarter turn."""
+    from pathlib import Path  # noqa: PLC0415
+
+    main = Path(str(ing.get("main") or ""))
+    if ing.get("main") and main.is_file():
+        try:
+            from ..redact import frame_size  # noqa: PLC0415
+
+            w, h = frame_size(main)
+            if w and h:
+                return int(w), int(h)
+        except Exception as e:  # noqa: BLE001 - the stored size and rotation below are the fallback
+            log(f"moves: no display size for {main.name} ({type(e).__name__}); using ingest's size and rotation")
+    w, h = int(ing.get("width") or 0), int(ing.get("height") or 0)
+    return (h, w) if int(ing.get("rotation") or 0) % 180 == 90 else (w, h)
+
+
+def moves_gates(doc: dict) -> tuple[dict, dict]:
+    """qa's picture-layer gates on work/moves.json (nothing to check when the style is off)."""
+    if doc.get("style") == "off":
+        return {}, {}
+    return M.gates(doc)
+
+
+def notices(doc: dict) -> list[str]:
+    return M.notices(doc) if doc.get("style") != "off" else []
+
+
+def move_edits(ctx: Ctx) -> list:
+    """``[work/edits_moves.json]``: the take's move vetoes (edits.json ``moves``, written by ``rushes feedback apply``
+    for a rejected ``move:`` id) alone, rewritten only when they change, so the moves key follows them and no other
+    edit; nothing (and no file) without a veto."""
+    import json  # noqa: PLC0415
+
+    p = ctx.w("edits_moves.json")
+    vetoes = ctx.edits().get("moves") or []
+    if not vetoes:
+        p.unlink(missing_ok=True)
+        return []
+    want = {"schema": schema_id("edits_moves"), "moves": vetoes}
+    try:
+        same = json.loads(p.read_text()) == want
+    except (OSError, ValueError):
+        same = False
+    if not same:
+        write_artifact(p, "edits_moves", want)
+    return [p]
+
+
+def _inputs(ctx: Ctx) -> list:
+    # move_edits writes work/edits_moves.json while the key is computed (as captions does with edits_captions.json)
+    return [ctx.w(f"{n}.json") for n in INPUTS] + move_edits(ctx)
+
+
+@stage(
+    "moves",
+    reads=["moves", "render.width", "render.height"],
+    inputs=_inputs,
+    outputs=["work/moves.json"],
+)
+def moves(ctx: Ctx) -> None:
+    """Plan camera moves on the base picture: push-ins, punch-ins at jump cuts, Ken Burns (applied by render)."""
+    style = str(ctx.p("moves.style", "subtle"))
+    ing, edl = _read(ctx, "ingest"), _read(ctx, "edl")
+    fps = output_fps(edl, ing)
+    W, H = master_size(ctx)
+    pic = _read(ctx, "picture") or {}
+    src = decoded_size(ing)
+    head = M.headroom(src, (W, H), str(pic.get("fit", "pad")))
+    cfg = {
+        "style": style,
+        "max_per_min": float(ctx.p("moves.max_per_min", 0) or 0),
+        "max_upscale": float(ctx.p("moves.max_upscale", 0) or 0),
+        "over_headroom": str(ctx.p("moves.over_headroom", "cap")),
+        "headroom": head,
+        "vetoes": (_read(ctx, "edits_moves") or {}).get("moves") or [],
+    }
+    if style != "off":
+        kb = M.STYLES[style].kb
+        cfg["text_cap"] = legible_cap(_line_px(_read(ctx, "scan"), src[1], head), head, kb)
+    an = _read(ctx, "analysis") or {}
+    main = (an.get("rushes") or {}).get("main") or {}
+    faces = main.get("faces") if main.get("face_engine") else None
+    plan = M.plan(
+        edl["pieces"],
+        _read(ctx, "words") or [],
+        faces,
+        fps,
+        cfg,
+        chapters=edl.get("chapters") or [],
+        flags=_read(ctx, "flags") or {},
+        sentences=_read(ctx, "sentences") or [],
+        cut_sids=edl.get("cut_sentences") or [],
+    )
+    for k, c in enumerate(plan.considered):  # agent mind: one considering + decided pair per choice
+        ctx.events.considering(c["subject"], c["candidates"], c["criteria"], c["scores"])
+        ctx.events.decided(
+            c["subject"],
+            c["reason"],
+            chosen=c["chosen"],
+            decision_id=c["decision_id"],
+            rejected=c["rejected"],
+            confidence=c["confidence"],
+        )
+        ctx.events.progress(piece=k, pieces=len(plan.considered))
+    doc = plan.doc()
+    write_artifact(ctx.w("moves.json"), "moves", doc)
+    kinds = {}
+    for m in plan.moves:
+        kinds[m["kind"]] = kinds.get(m["kind"], 0) + 1
+    log(
+        f"moves ({style}): {len(plan.moves)} move(s) {kinds or ''}, headroom {head:.2f}x, "
+        f"{sum(c['exempt'] is None for c in plan.cuts)}/{len(plan.cuts)} jump cuts covered"
+        + (f"; {'; '.join(plan.warnings)}" if plan.warnings else "")
+    )

@@ -1,6 +1,7 @@
 """The progress event stream (``rushes.event/1``): what a run is doing, as one JSON object per line.
 
-A run is ``run_start``, then per stage ``start``, any number of ``progress`` / ``preview`` / ``gate``, exactly one
+A run is ``run_start``, then per stage ``start``, any number of ``progress`` / ``preview`` / ``gate`` (and the agent-mind
+``considering`` / ``decided`` pairs a stage reports about its choices), exactly one
 terminal event (``done`` with the cache outcome, or ``error`` with the kind and fix), and finally ``run_end``. The
 schema is ``data/schema/event.schema.json``, also served by ``rushes contract --json`` under ``events``.
 
@@ -32,7 +33,8 @@ SCHEMA_ID = "rushes.event/1"
 SCHEMA_FILE = Path(__file__).parent / "data" / "schema" / "event.schema.json"
 WORK_FILE = "events.ndjson"  # work/events.ndjson
 TERMINAL = ("done", "error")
-IN_STAGE = ("progress", "preview", "gate", "frame", "device")
+IN_STAGE = ("progress", "preview", "gate", "frame", "device", "notice", "considering", "decided")
+NOTICE_KINDS = ("warning", "notice")
 LIVE_DIR = "live"  # work/live/<stage>.jpg: the latest live frame of each stage
 LIVE_WIDTH = 480
 LIVE_QUALITY = 70
@@ -314,6 +316,15 @@ class Events:
                 return
             self.emit("gate", self._stage, gate=name, ok=bool(ok), warn_only=bool(warn_only))
 
+    def notice(self, kind: str, message: str, *, fix: str = "", models: list[str] | None = None) -> None:
+        """Something the user should know or fix while the running stage goes on in a degraded way (a missing model):
+        ``kind`` warning or notice, ``message``, ``fix`` (one command, for the GUI to offer), ``models`` it names."""
+        with self._lock:
+            if self._stage is None:
+                return
+            extra = {"models": list(models)} if models else {}
+            self.emit("notice", self._stage, kind=kind, message=message[:2000], fix=fix, **extra)
+
     def device(self, backend: str, engine: str | None = None) -> None:
         """Where the running stage's engine runs (``cpu``, ``gpu:<backend>``, ``remote:<machine>``); once per engine
         and backend within the stage. Called by the engine layer when an engine runs (``BoundEngine.note_engine``)."""
@@ -360,6 +371,34 @@ class Events:
         with self._lock:
             if self._stage == stage:
                 self.emit("frame", stage, path=dst.relative_to(outdir).as_posix(), kind=kind, t_out=t_out, piece=piece)
+
+    def considering(self, message: str, candidates: list, criteria: list[str] | None = None, scores: list | None = None) -> None:
+        """Agent mind (DESIGN North Star): options the running stage is weighing, the criteria and a score per option."""
+        with self._lock:
+            if self._stage is None:
+                return
+            self.emit("considering", self._stage, message=message, candidates=list(candidates), criteria=criteria, scores=scores)
+
+    def decided(
+        self,
+        message: str,
+        reason: str,
+        *,
+        chosen: Any = None,
+        decision_id: str | None = None,
+        candidates: list | None = None,
+        criteria: list[str] | None = None,
+        scores: list | None = None,
+        rejected: list | None = None,
+        confidence: float | None = None,
+    ) -> None:
+        """Agent mind: what the running stage chose, why, the rejected options, confidence and the R2 decision id."""
+        with self._lock:
+            if self._stage is None:
+                return
+            fields = {"candidates": candidates, "criteria": criteria, "scores": scores, "rejected": rejected}
+            ev = {"message": message, "reason": reason, "confidence": confidence, **fields}
+            self.emit("decided", self._stage, chosen=chosen, decision_id=decision_id, **ev)
 
 
 def check_sequence(events: list[dict]) -> list[str]:
