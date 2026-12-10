@@ -183,7 +183,7 @@ class FakeClient(Client):
     def put_blob(self, sha, path):  # pragma: no cover - has_blob is always True
         raise AssertionError
 
-    def run(self, msg, on_log, *, wait_s=0):
+    def run(self, msg, on_log, *, wait_s=0, cancelled=None):
         from rushes.engines import EngineCtx
         from rushes.engines.matte import MATTE
         from rushes.engines.remote import decode_value, encode_value

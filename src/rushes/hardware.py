@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import importlib
 import importlib.util
 import json
 import os
@@ -842,7 +843,8 @@ def stage_plan(profile, caps: dict, remote=None) -> dict[str, dict]:  # noqa: AN
     worker = remote if remote is not None and remote.state == "ok" and remote.client is not None else None
     order = None
     if worker is not None:
-        from .engines import remote as rm  # noqa: PLC0415
+        # Remote transport is not stage output code, so keep it out of the static stage fingerprint graph.
+        rm = importlib.import_module("rushes.engines.remote")
 
         accel = profile.get("hardware.accel", "auto") or "auto"
         opts = {

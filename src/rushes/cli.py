@@ -426,6 +426,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     remote = doctor_probe(remote=(prof.get("hardware.remote", "auto") if prof else "auto") or "auto", wake=args.wake_remote)
     if remote.state not in ("none", "ok"):
         plan_warnings.append(f"remote worker not used ({remote.state}: {remote.reason}); model stages run on this machine")
+    plan_warnings += remote.mismatches
     if prof is not None:
         try:
             stages = stage_plan(prof, caps, remote=remote)
@@ -589,7 +590,8 @@ def _remote_line(remote) -> str:  # noqa: ANN001
             f"{eid} on {'/'.join(b for b in (i.get('backends') or []) if b != 'cpu') or 'cpu only'}"
             for eid, i in sorted(remote.engines.items())
         )
-        return f"remote worker: {remote.worker}: ok ({gpu}); offers {offers or 'no engines'}"
+        mismatch = f"; {'; '.join(remote.mismatches)}" if remote.mismatches else ""
+        return f"remote worker: {remote.worker}: ok ({gpu}); offers {offers or 'no engines'}{mismatch}"
     return f"remote worker: {remote.worker}: {remote.state} ({remote.reason}); model stages run on this machine (plan below)"
 
 

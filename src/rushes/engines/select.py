@@ -11,6 +11,7 @@ engine's own params schema checks ``<family>.params`` (``profile_invalid`` on a 
 from __future__ import annotations
 
 import difflib
+import importlib
 import shutil
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -159,22 +160,29 @@ def select(family: str, ctx: Ctx, *, remote: str | None = None, probe: bool = Fa
         )
     choice = ctx.p(f"{family}.engine", "auto") or "auto"
     accel = ctx.p("hardware.accel", "auto") or "auto"
-    from .remote import offers, policy_from, wrap  # noqa: PLC0415 - a configured remote worker (RUSHES_REMOTE_URL) goes first
+    # Transport code is loaded only when selection runs.  Keeping the import out of the static stage-code graph means
+    # an HTTP/lease change does not invalidate cached stage pixels.
+    remote_api = importlib.import_module("rushes.engines.remote")
 
     remote = remote or ctx.p("hardware.remote", "auto") or "auto"
     families = ctx.p("hardware.remote_families") or None
     eng, backends = _resolve(
-        port, choice, allow, accel, ctx.stage, offered=lambda e: offers(e, accel, remote=remote, families=families)
+        port,
+        choice,
+        allow,
+        accel,
+        ctx.stage,
+        offered=lambda e: remote_api.offers(e, accel, remote=remote, families=families),
     )
     worker_only = not backends
     notices: list[dict] = []
-    eng, backends = wrap(
+    eng, backends = remote_api.wrap(
         eng,
         backends,
         accel,
         remote=remote,
         families=families,
-        policy=policy_from(ctx.p),  # hardware.remote_busy: never part of a stage key (the result does not depend on it)
+        policy=remote_api.policy_from(ctx.p),  # busy policy changes where/when work runs, not its result
         notify=lambda s: ctx.events.progress(message=s),
         notices=notices,
         probe=probe,

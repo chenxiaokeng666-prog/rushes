@@ -12,6 +12,7 @@ A port refuses an in-process engine whose licence is not permissive (ADR 0003): 
 from __future__ import annotations
 
 import hashlib
+import importlib
 import inspect
 import json
 import shutil
@@ -175,6 +176,33 @@ def engine_fingerprint(m: Manifest, backend: str) -> str:
     return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def engine_cache_material(engine: Any, backend: str, *, params: dict[str, Any] | None = None, req: Any = None) -> dict[str, Any]:
+    """Deterministic, backend-specific engine choices outside profile params (for example an inference batch size)."""
+    get = getattr(engine, "cache_material", None)
+    material = get(backend) if callable(get) else {}
+    if not isinstance(material, dict):
+        raise TypeError("engine cache_material must return a dict")
+    request_get = getattr(engine, "request_cache_material", None)
+    if req is not None and callable(request_get):
+        specific = request_get(req, backend, params or {}, material)
+        if not isinstance(specific, dict):
+            raise TypeError("engine request_cache_material must return a dict")
+        if specific:
+            material = specific
+    json.dumps(material, sort_keys=True)
+    return material
+
+
+def remote_engine_cache_material(engine: Any, backend: str) -> dict[str, Any]:
+    """Output-affecting choices made only when an engine runs its remote-worker request path."""
+    get = getattr(engine, "remote_cache_material", None)
+    material = get(backend) if callable(get) else {}
+    if not isinstance(material, dict):
+        raise TypeError("engine remote_cache_material must return a dict")
+    json.dumps(material, sort_keys=True)
+    return material
+
+
 @dataclass
 class EngineCtx:
     backend: str
@@ -184,6 +212,9 @@ class EngineCtx:
     take: Path | None = None  # the take folder of a run (None in a bench): user files a param names live inside it
     threads: int = 1  # quota/affinity-aware CPU budget supplied by the run
     utilization: Callable[[str, dict], None] | None = None  # remote worker samples, when the protocol reports them
+    infer_lock: Any = None  # a worker's GPU inference gate; local engines leave it unset
+    cancelled: Callable[[], bool] = lambda: False  # a remote job's lease/cancel flag
+    cache_material: dict[str, Any] = field(default_factory=dict)  # request-specific choices fixed before execution
 
 
 class Engine(Protocol):
@@ -385,9 +416,8 @@ def device_label(engine: Any, backend: str) -> str:
         client = getattr(engine, "client", None)
         if client is None:
             return "remote:remote worker"
-        from .remote import machine_label  # noqa: PLC0415
-
-        return f"remote:{machine_label(client)}"
+        remote_api = importlib.import_module("rushes.engines.remote")
+        return f"remote:{remote_api.machine_label(client)}"
     return f"gpu:{backend}"
 
 
@@ -411,19 +441,26 @@ class BoundEngine:
         self.manifest = self.engine.manifest
         self.backend = self.backend or self.backends[0]
 
-    def fingerprint(self, backend: str | None = None) -> str:
+    def fingerprint(self, backend: str | None = None, *, ctx: Ctx | None = None, req: Any = None) -> str:
         """Engine id, version, weights and the backend class (``backend``, default the current one).
 
         The external tool fingerprint (ADR 0005) is not part of it yet: the manifest has no tool-version field, so an
         engine that depends on an external program's version folds it into ``version``.
         """
-        return engine_fingerprint(self.manifest, backend or self.backend)
+        b = backend or self.backend
+        base = engine_fingerprint(self.manifest, b)
+        params = self.params(ctx, b, record=False) if ctx is not None else None
+        material = engine_cache_material(self.engine, b, params=params, req=req)
+        if not material:
+            return base
+        blob = {"engine": base, "material": material}
+        return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()[:16]
 
     def record(self, ctx: Ctx) -> dict[str, Any]:
         """This stage's in-memory record in ``ctx.state`` (merged into state.json by the runner)."""
         return ctx.state.setdefault("stages", {}).setdefault(ctx.stage or self.manifest.family, {})
 
-    def note_engine(self, ctx: Ctx, backend: str) -> None:
+    def note_engine(self, ctx: Ctx, backend: str, req: Any = None) -> None:
         m = self.manifest
         used = self.record(ctx).setdefault("engines", [])
         entry = {
@@ -436,6 +473,9 @@ class BoundEngine:
         }
         if m.terms:
             entry["terms"] = m.terms
+        material = engine_cache_material(self.engine, backend, params=self.params(ctx, backend), req=req)
+        if material:
+            entry["cache_material"] = material
         if entry not in used:
             used.append(entry)
         ctx.events.device(device_label(self.engine, backend), engine=m.id)
@@ -504,6 +544,7 @@ class BoundEngine:
                 take=getattr(ctx, "take", None),
                 threads=ctx.compute_threads(),
                 utilization=getattr(ctx, "remote_utilization", None),
+                cancelled=lambda: bool(ctx._shared.get("cancelled")),
             )
             hook = getattr(ctx, "on_backend", None)
             if hook is not None:  # the runner re-admits the stage on this backend's lane (ADR 0020)
@@ -527,7 +568,7 @@ class BoundEngine:
             except BaseException:
                 shutil.rmtree(scratch, ignore_errors=True)
                 raise
-            self.note_engine(ctx, b)
+            self.note_engine(ctx, b, req)
             return res, b, scratch
 
     @staticmethod

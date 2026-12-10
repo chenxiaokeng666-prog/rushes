@@ -229,6 +229,16 @@ class Events:
         with self._lock:
             return list(self._open)
 
+    @contextlib.contextmanager
+    def stage_thread(self, stage: str | None) -> Iterator[None]:
+        """Bind a thread started by ``stage`` so its normal in-stage calls are attributed to that open stage."""
+        old = getattr(self._mine, "stage", None)
+        self._mine.stage = stage
+        try:
+            yield
+        finally:
+            self._mine.stage = old
+
     def _current(self, stage: str | None = None) -> str | None:
         if stage is not None:
             return stage if stage in self._open else None

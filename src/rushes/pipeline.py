@@ -573,7 +573,7 @@ def _planned_worker_busy(ctx: Ctx, st: Stage) -> bool:
     ``busy`` (the worker's ``--busy-cmd``). Never waits."""
     if not st.engine:
         return False
-    from .engines.remote import RemoteEngine  # noqa: PLC0415
+    RemoteEngine = importlib.import_module("rushes.engines.remote").RemoteEngine
 
     try:
         bound = ctx.engines.select(st.engine, probe=True)
@@ -972,6 +972,11 @@ def backend_placement(ctx: Ctx, bound: Any, backend: str, *, cost: int = 1):  # 
 def cancel_run(ctx: Ctx) -> None:
     """Mark the run (every stage's view of it) cancelled: a stage that returns afterwards records "interrupted"."""
     ctx._shared["cancelled"] = True
+    for cancel in list(ctx._shared.get("cancel_hooks") or ()):
+        try:
+            cancel()
+        except Exception:  # noqa: BLE001 - one failing cancel hook must not leave the others running
+            pass
 
 
 def cancelled(ctx: Ctx) -> bool:
@@ -1069,6 +1074,7 @@ def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[
     ctx.failed = None
     ctx.model_notices.clear()  # run-scoped: notices told, failed auto-fetches, what transcribe's aligner found
     ctx._shared.pop("cancelled", None)  # a Ctx reused for another run (serve) starts uncancelled
+    ctx._shared.pop("cancel_hooks", None)
     ctx._shared.pop("stragglers", None)
     ctx._shared.pop("utilization", None)
     ctx._shared.pop("utilization_recorder", None)

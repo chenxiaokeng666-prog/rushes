@@ -373,7 +373,7 @@ def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
             more = port_key(dataclasses.replace(req, f0=p0, f1=p1), ectx, m)
             if more:
                 material["prepared"] = more
-        return cache.key(rh, f0, f1, bound.fingerprint(backend), material, engine=m.id)
+        return cache.key(rh, f0, f1, bound.fingerprint(backend, ctx=ctx, req=req), material, engine=m.id)
 
     def lookup(backend: str) -> Any | None:
         k = key_for(backend)
@@ -390,7 +390,7 @@ def run_range(bound: BoundEngine, req: Any, ctx: Ctx) -> Any:
             log(f"{m.id}: cache entry {k} was pruned while being read; running the range again")
             return None
         counts["hits"] += 1
-        bound.note_engine(ctx, str(meta.get("backend", backend)))
+        bound.note_engine(ctx, str(meta.get("backend", backend)), req)
         return dataclasses.replace(res, **{type(res).range_field: mine})
 
     res, backend, scratch = bound.attempt(dataclasses.replace(req, f0=p0, f1=p1), ctx, lookup=lookup)

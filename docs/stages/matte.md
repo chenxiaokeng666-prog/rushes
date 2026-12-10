@@ -76,6 +76,12 @@ different GPUs set `CUDA_DEVICE_ORDER=PCI_BUS_ID` so CUDA and `nvidia-smi` numbe
 `matte.engine` names the engine (`matte/birefnet`, or the short name `birefnet`; `auto` takes the first one whose
 runtime is installed). An engine that cannot run fails the stage with the fix.
 
+On a remote worker, dynamic BiRefNet exports infer ordered frames in batches. `RUSHES_MATTE_BATCH` on the worker sets
+the limit (1-32); otherwise it is 4, or 8 on a GPU with at least 24 GB. Before inference, the model/source geometry
+and `RUSHES_MATTE_BUDGET_MB` reduce that limit to a deterministic effective width. Batch boundaries restart at each
+piece even when tiny pieces share a transport job. The effective width is part of the range-cache engine fingerprint
+and is recorded in `state.json` as `engines[].cache_material.inference_batch`.
+
 ## Profile keys it reads
 
 | Key | Default | Meaning |
