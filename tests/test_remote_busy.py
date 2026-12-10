@@ -546,11 +546,11 @@ def test_kept_health_file_is_private_and_stamped(setup, ft):
     [
         "not json",
         '["a list"]',
-        '{"rushes_worker": 1, "engines": ["busytest/auto"], "device_memory_gb": {}, "machine": "x", "saved_at": 1}',
-        '{"rushes_worker": 1, "engines": {}, "device_memory_gb": [16], "machine": "x", "saved_at": 1}',
-        '{"rushes_worker": 1, "engines": {}, "device_memory_gb": {}, "machine": 5, "saved_at": 1}',
-        '{"rushes_worker": 1, "engines": {}, "device_memory_gb": {}, "machine": "x"}',
-        '{"rushes_worker": 2, "engines": {}, "device_memory_gb": {}, "machine": "x", "saved_at": 1}',
+        '{"rushes_worker": 2, "engines": ["busytest/auto"], "device_memory_gb": {}, "machine": "x", "saved_at": 1}',
+        '{"rushes_worker": 2, "engines": {}, "device_memory_gb": [16], "machine": "x", "saved_at": 1}',
+        '{"rushes_worker": 2, "engines": {}, "device_memory_gb": {}, "machine": 5, "saved_at": 1}',
+        '{"rushes_worker": 2, "engines": {}, "device_memory_gb": {}, "machine": "x"}',
+        '{"rushes_worker": 1, "engines": {}, "device_memory_gb": {}, "machine": "x", "saved_at": 1}',  # old protocol
     ],
 )
 def test_a_bad_kept_health_file_is_ignored(setup, ft, monkeypatch, doc):

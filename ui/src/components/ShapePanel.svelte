@@ -112,7 +112,7 @@
   .slider b { color: var(--c-text); font-weight: 600; }
   input[type='range'] { accent-color: var(--c-accent); width: 100%; }
   .soon { margin-left: 6px; font-size: var(--fs-xs); color: var(--c-warn); }
-  .proposed ul { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .proposed ul { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
   .proposed li { display: inline-flex; align-items: center; gap: 4px; padding-left: 10px; border-radius: var(--r-pill); background: var(--c-accent-soft); font-size: var(--fs-sm); }
   .nudge { font-size: var(--fs-sm); color: var(--c-muted); gap: 8px; }
   @media (pointer: coarse) {

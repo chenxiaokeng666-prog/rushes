@@ -318,8 +318,8 @@ No network is used by `rushes run` except an LLM endpoint the profile names (usu
 configures one, a **remote worker** (8.7). Model downloads, update checks and publishing are separate commands.
 
 The remote worker is the second, opt-in exception: with `RUSHES_REMOTE_URL` set in the environment (never in a
-profile; `hardware.remote = "off"` overrides it), engines with a GPU backend send their inputs, whole rush files
-included, to `python -m rushes.worker serve` on another machine and fetch the results. The token travels in an
+profile; `hardware.remote = "off"` overrides it), engines with a GPU backend send their inputs (whole rush files,
+except matting, which sends a lossless proxy of each range at the model's input size: protocol 2), to `python -m rushes.worker serve` on another machine and fetch the results. The token travels in an
 `Authorization` header over plain HTTP unless a TLS proxy sits in front of the worker, so the worker belongs on a
 trusted local network (ADR 0011 addendum, docs/remote-workers.md).
 
@@ -333,7 +333,7 @@ dependencies are linear within the layer and the order is fixed). A failed stage
 | source | ingest, **analyze** | everything else runs in **Take time**; the face track and screen activity are cheap low-resolution passes that later stages share |
 | words | transcribe, retakes, plan, cut | the edit is decided on words before any pixel work |
 | safety | scan (+ **redact** boxes) | secrets and personal data on what is kept are caught or blurred before render |
-| picture | audio, **matte**, **skin**, **bokeh**, **camoverlay**, **zoom** (v0.3), **multicam** (v0.3), picture, **graphics**, captions, render | expensive work runs on kept pieces only; captions after every other overlay is placed; one render |
+| picture | audio, **matte**, **skin**, **bokeh**, **camoverlay**, **zoom** (v0.3), **multicam** (v0.3), picture, **graphics**, **chapterstrip**, captions, render | expensive work runs on kept pieces only; captions after every other overlay is placed; one render |
 | gate | qa | nothing derives from a failing master |
 | derived | package, thumbnails, shorts | only from a passed master |
 
@@ -357,7 +357,7 @@ Every JSON artifact carries `"schema": "rushes.<name>/<n>"` and has a JSON Schem
 | `work/scan.json`, `work/redact.json` | `rushes.scan/1`, `rushes.redact/1` | scan | hits with source and action; blur boxes `{rush, t0, t1, x, y, w, h}` |
 | `work/matte/<piece>.mkv` | | matte | FFV1 gray16 alpha per piece (also in the range cache) |
 | `work/mezz/<piece>.mkv` | | last enabled pixel stage (skin, bokeh) | processed picture per piece, FFV1, exactly `f1 - f0` frames |
-| `work/overlays/<stage>.json` | `rushes.overlays/1` | camoverlay, graphics, zoom | overlay manifest: `{id, kind, out0, out1, box (normalised), clip, z}` |
+| `work/overlays/<stage>.json` | `rushes.overlays/1` | camoverlay, graphics, chapterstrip, zoom | overlay manifest: `{id, kind, out0, out1, box (normalised), clip, z}` |
 | `work/audio.json`, `work/mix.wav` | `rushes.audio/2` | audio | every chain step's measurements and the audio gates |
 | `work/captions.json`, `out/captions.srt`, `.vtt`, `work/captions.ass` | `rushes.captions/1` | captions | cues in output time with chosen baseline and the boxes avoided |
 | `out/master.mp4` | | render | the **Master** |
@@ -497,7 +497,7 @@ adds per-engine backend probes and a scheduler:
   running the same Rushes version, and the usual fallback moves to local backends when it is unreachable, busy or
   fails. The client resolves `"auto"` parameters against the device memory the worker's health reports, so cache keys
   and records name the concrete model. A run probes (and wakes) each worker at most once. This is a network exception
-  to 8.1: inputs, whole rush files included, are uploaded to the worker, and the bearer token crosses the network in
+  to 8.1: inputs (whole rush files; for matting a proxy of each range) are uploaded to the worker, and the bearer token crosses the network in
   plain HTTP unless a TLS proxy is in front (docs/remote-workers.md).
 
 ### 8.8 LLM provider
@@ -816,6 +816,15 @@ of the frame; SFX for card in/out are optional CC0 sounds placed by the audio st
   alpha channel and the exact frame count; text contrast against the frame region behind it >= 4.5.
 - **Tests:** template lint unit tests; render one template with the fake engine (golden PNG) and, in the `node` test
   marker, with HyperFrames (SSIM against a golden still >= 0.98).
+
+### 10.13b chapterstrip (picture) — new, off by default
+
+The cut stage's chapter list is already in output time. When `[chapters] strip = true`, a small current-chapter label
+uses those boundaries in one selected corner (`strip_corner`) as either a translucent pill or plain shadowed text
+(`strip_style`). It leaves the first chapter's first three seconds clean, fades at boundaries, and is suppressed under
+designed cards and full-frame base overlays. Each visible span is a transparent still registered in
+`work/overlays/chapterstrip.json`, so captions avoid it and the normal render composites it. Profiles targeting Shorts
+and derived Shorts omit it. The implementation uses the core image renderer and bundled font, with no graphics engine.
 
 ### 10.14 captions (picture)
 

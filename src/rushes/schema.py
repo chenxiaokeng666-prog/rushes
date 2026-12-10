@@ -178,6 +178,19 @@ SPEC: dict[str, dict[str, tuple]] = {
         "min_chapters": (I, "Fewer chapters than this means none are published (YouTube needs 3).", {"minimum": 0}),
         "llm": (B, "Ask the configured LLM for chapter titles (it picks sentence ids; code supplies timestamps).", {}),
     },
+    "chapters": {
+        "strip": (B, "Show the current chapter as a small, always-on corner label after the opening hook.", {}),
+        "strip_corner": (
+            S,
+            "Corner for the chapter strip.",
+            {"enum": ["top-left", "top-right", "bottom-left", "bottom-right"]},
+        ),
+        "strip_style": (
+            S,
+            "Chapter strip appearance: a translucent pill or plain text with a soft shadow.",
+            {"enum": ["pill", "plain"]},
+        ),
+    },
     "cut": {
         "engine": (
             S,
@@ -467,7 +480,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "music_under_db": (
             F,
-            "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range).",
+            "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range; talking-head and "
+            "screen-tutorial default to 24).",
             {"minimum": 12, "maximum": 40},
         ),
         "music_gap_db": (
@@ -485,20 +499,32 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "ambience": (
             S,
-            "A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's "
-            "own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
+            "A continuous room bed in gaps, ducked another 24 dB under actual speech, so no cut drops to digital "
+            "silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; "
+            "roomtone; pack; none.",
             {"enum": ["auto", "roomtone", "pack", "none"]},
         ),
-        "ambience_db": (F, "Level of the ambience bed (dBFS RMS per channel).", {"minimum": -60, "maximum": -40}),
+        "ambience_db": (
+            F,
+            "Level of the ambience bed in gaps (dBFS RMS per channel; base defaults to -58, just below the -55 "
+            "pause-floor ceiling).",
+            {"minimum": -60, "maximum": -40},
+        ),
         "sfx": (
             S,
-            "Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a "
-            "click on punch-ins; energetic = also on push-ins, a little louder; off.",
+            "Sound design on the picture-event groups allowed by sfx_on. Taste rule: sound supports, never distracts. "
+            "subtle uses soft whooshes and clicks; energetic also supports push-ins and Ken Burns moves; off.",
             {"enum": ["subtle", "energetic", "off"]},
+        ),
+        "sfx_on": (
+            L,
+            "Picture-event groups allowed to carry SFX: graphics, transitions (camera-overlay entrances), or moves "
+            "(punch-ins, push-ins and Ken Burns). The default is graphics only; camera moves stay silent.",
+            {"items": {"type": S, "enum": ["graphics", "transitions", "moves"]}, "uniqueItems": True},
         ),
         "sfx_max_per_min": (
             I,
-            "At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8).",
+            "At most this many SFX in any 60 s (base defaults to 1; 0 = the style's: subtle 4, energetic 8).",
             {"minimum": 0, "maximum": 30},
         ),
         "sfx_mute": (
@@ -588,7 +614,7 @@ SPEC: dict[str, dict[str, tuple]] = {
     "graphics": {
         "enabled": (
             B,
-            "Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics "
+            "Designed cards (lower third, link cards, chapter cards, subscribe, end card) rendered as alpha clips by the graphics "
             "engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face.",
             {},
         ),
@@ -621,6 +647,11 @@ SPEC: dict[str, dict[str, tuple]] = {
             },
         ),
         "chapter_cards": (B, "Show a chapter card at each chapter after the first.", {}),
+        "subscribe": (
+            B,
+            "Show one silent, subtle subscribe-and-bell click animation after value has landed, clear of B-roll and other graphics.",
+            {},
+        ),
         "end_card": (
             D,
             'End card over the last graphics.hold seconds: template ("" = none), title, subtitle.',
@@ -641,12 +672,19 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "inserts": (
             D,
-            'Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. "map" = { file = '
-            '"screen-*", phrases = ["the map"] }. file: glob in the take folder (kept out of ingest.main and '
-            "ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / "
-            "max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; "
-            "overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the "
-            "camoverlay card over it) or screen (B-roll only).",
+            "Insert name -> { file, phrases, kind, min_s, max_s, min_read_s, window, at_s, years, cumulative, "
+            'playback, overrun, layout, transition_s }, e.g. "map" = { file = "screen-*", phrases = ["the map"] }. '
+            "file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place "
+            "it (case-insensitive, the last word a prefix); kind: data (a chart or map to read: stays up min_read_s, "
+            "eased in and out) or footage; min_s / max_s: span length (default 4 / 14); min_read_s: a data span runs "
+            "on through the next sentences to at least this, or is left out (default 8 for data, -1 = default); "
+            "window: which part of the clip shows: auto (a time hint, a spoken year, the end of a cumulative "
+            "animation, else the start), start or end; at_s: clip second the window starts at (-1 = none); years: "
+            "[first, last] year the clip runs through, so a spoken year or decade picks the window; cumulative: the "
+            "animation builds up to its end (auto shows the end); playback: restart (from the clip start each time) "
+            "or continue; overrun: hold (freeze the last frame), slow (stretch the window down to half speed, then "
+            "hold) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen "
+            "(B-roll only); transition_s: this insert's crossfade (data: 1 s eased; -1 = default).",
             {
                 "additionalProperties": {
                     "type": "object",
@@ -657,8 +695,15 @@ SPEC: dict[str, dict[str, tuple]] = {
                         "phrases": {"type": L, "items": {"type": S}},
                         "min_s": {"type": F, "minimum": 0.5},
                         "max_s": {"type": F, "minimum": 0.5},
+                        "kind": {"type": S, "enum": ["data", "footage"]},
+                        "min_read_s": {"type": F, "minimum": -1},
+                        "window": {"type": S, "enum": ["auto", "start", "end"]},
+                        "at_s": {"type": F, "minimum": -1},
+                        "years": {"type": L, "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+                        "cumulative": {"type": B},
+                        "transition_s": {"type": F, "minimum": -1, "maximum": 3},
                         "playback": {"type": S, "enum": ["restart", "continue"]},
-                        "overrun": {"type": S, "enum": ["hold", "loop"]},
+                        "overrun": {"type": S, "enum": ["hold", "slow", "loop"]},
                         "layout": {"type": S, "enum": ["screen+cam", "screen"]},
                     },
                 }
@@ -715,6 +760,14 @@ SPEC: dict[str, dict[str, tuple]] = {
             "camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte "
             "stage, falls back to rounded per sentence group without one).",
             {"enum": ["rounded", "circle", "cutout"]},
+        ),
+        "corner": (
+            S,
+            "camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the "
+            "frontal tie-break; "
+            "an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the "
+            "corresponding bottom corner.",
+            {"enum": ["auto", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right"]},
         ),
         "size": (
             F,

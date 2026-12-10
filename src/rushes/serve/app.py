@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import json
+import mimetypes
 import os
 import subprocess
 import sys
@@ -26,12 +27,35 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..contract import RushesError, envelope
+from ..profiles import ProfileError
 from ..setkeys import is_safe_set_key
+from . import guard
 from .guard import Refused, check_host, check_origin, confine, cookie_name, safe_name, token_ok
 from .runs import Runs
+from .tokens import TokenReader
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mts"}
 AUDIO_EXT = {".wav", ".flac", ".m4a", ".mp3", ".aac", ".ogg", ".opus"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+# out/ files served as text/plain (never as a page); anything else that is not media is application/octet-stream
+TEXT_EXT = {
+    ".txt",
+    ".srt",
+    ".vtt",
+    ".ass",
+    ".ssa",
+    ".md",
+    ".csv",
+    ".tsv",
+    ".edl",
+    ".log",
+    ".xml",
+    ".fcpxml",
+    ".otio",
+    ".yaml",
+    ".yml",
+    ".toml",
+}
 MEDIA_EXT = VIDEO_EXT | {".jpg", ".jpeg", ".png", ".webp", ".gif", ".wav", ".m4a", ".mp3"}
 STATUS = {"usage": 400, "profile_invalid": 400, "locked": 409, "gate_failed": 409, "missing_tool": 503}
 DEFAULT_PROFILE = "talking-head"
@@ -56,11 +80,35 @@ SECURITY_HEADERS = (
 )
 
 
+def select_status_profile(take: str, take_dir: Path, runs: Runs, requested: str | None) -> str:
+    """Requested profile, else the newest live run, newest safe run folder, or the default profile."""
+    if requested:
+        return requested
+    if live := runs.live_for_take(take):
+        return live.profile
+    try:
+        rr = confine(take_dir, "_rushes")
+    except Refused:
+        rr = None
+    candidates: list[tuple[int, str]] = []
+    if rr is not None and rr.is_dir():
+        for entry in rr.iterdir():
+            try:
+                run = confine(rr, entry.name) if safe_name(entry.name) and "." not in entry.name else None
+                if run is not None and run.is_dir():
+                    candidates.append((run.stat().st_mtime_ns, entry.name))
+            except (OSError, Refused):
+                continue
+    held = [candidate for candidate in candidates if runs.lock_held(candidate[1], take)]
+    return max(held or candidates)[1] if candidates else DEFAULT_PROFILE
+
+
 @dataclass
 class Config:
     root: Path
     token: str
     hosts: frozenset[str]
+    token_file: Path | None = None
     port: int = 0
     ui_dir: Path | None = None
     profile_paths: tuple[str, ...] = ()
@@ -98,6 +146,7 @@ class Guard:
 
     def __init__(self, app, cfg: Config):  # noqa: ANN001
         self.app, self.cfg = app, cfg
+        self.token_reader = TokenReader(cfg.token, cfg.token_file)
 
     async def __call__(self, scope, receive, send):  # noqa: ANN001
         if scope["type"] not in ("http", "websocket"):
@@ -121,7 +170,7 @@ class Guard:
                 given_c = c[name].value if name in c else None
             except Exception:  # noqa: BLE001 (a malformed cookie header is no token)
                 given_c = None
-        token = self.cfg.token
+        token = self.token_reader.current()
         if not any(token_ok(g, token) for g in (given_h, given_q, given_c)):
             return await self._refuse(scope, receive, send, 401, "missing or wrong session token")
         if scope["type"] != "http":
@@ -238,6 +287,9 @@ def build_app(cfg: Config) -> Starlette:
                     return _err(command, "usage", e.what if e.plain else f"not found: {e.what}", e.fix, 404)
                 except RushesError as e:
                     return _json(envelope(command, False, {}, e))
+                except ProfileError as e:  # as `rushes` reports it (cli._as_error)
+                    fix = "run `rushes profile validate <name>` or `rushes profile explain <name>`"
+                    return _json(envelope(command, False, {}, RushesError("profile_invalid", str(e), fix=fix)))
                 except NotImplementedError as e:
                     return _err(command, "usage", str(e), "not available on this platform", 501)
 
@@ -289,7 +341,8 @@ def build_app(cfg: Config) -> Starlette:
     async def status_ep(request: Request) -> Response:
         take = request.path_params["take"]
         t = take_dir(take)
-        return await cli(["status", str(t), "--profile", profile_of(request.query_params.get("profile")), *profile_flags()])
+        prof = profile_of(select_status_profile(take, t, runs, request.query_params.get("profile")))
+        return await cli(["status", str(t), "--profile", prof, *profile_flags()])
 
     @handle("review-pack")
     async def review_pack_ep(request: Request) -> Response:
@@ -323,15 +376,102 @@ def build_app(cfg: Config) -> Starlette:
                 argv.append(f"--{k}={_text(body[k], k)}")  # one token: a value starting with - stays a value
         return await cli(argv)
 
-    @handle("feedback")
-    async def feedback_ep(request: Request) -> Response:
-        take_dir(request.path_params["take"])
-        return _err(
-            "feedback",
-            "usage",
-            "feedback (R3) is not in this build",
-            "wait for the R3 merge; GET /api/contract data.serve.capabilities.feedback says when it is live",
-            501,
+    def profile_dirs() -> list[str]:
+        return [*cfg.profile_paths, *([str(root / "profiles")] if (root / "profiles").is_dir() else [])]
+
+    @handle("feedback show")
+    async def feedback_get_ep(request: Request) -> Response:
+        t = take_dir(request.path_params["take"])
+        return await cli(
+            ["feedback", "show", str(t), "--profile", profile_of(request.query_params.get("profile")), *profile_flags()]
+        )
+
+    @handle("feedback save")
+    async def feedback_post_ep(request: Request) -> Response:
+        """The studio's feedback, checked and written as <take>/feedback.json: the code of `rushes feedback save`
+        (the body is the file; nothing is applied)."""
+        from .. import feedback  # noqa: PLC0415
+        from ..profiles import load  # noqa: PLC0415
+
+        take = request.path_params["take"]
+        t = take_dir(take)
+        prof = profile_of(request.query_params.get("profile"))
+        _, run = run_dir(take, prof)
+        doc = _parse(await _bounded_body(request, feedback.MAX_BYTES, "the feedback body"))
+
+        def save() -> dict:
+            return feedback.save(t, run, doc, load(prof, profile_dirs(), None, None))
+
+        return _ok("feedback save", await anyio.to_thread.run_sync(save))
+
+    @handle("feedback apply")
+    async def feedback_apply_ep(request: Request) -> Response:
+        take = request.path_params["take"]
+        t = take_dir(take)
+        body = await _body(request)
+        prof = profile_of(request.query_params.get("profile") or body.get("profile"))
+        _, run = run_dir(take, prof)
+        argv = ["feedback", "apply", str(t), "--profile", prof]
+        if body.get("force") is True:
+            argv.append("--force")
+        if body.get("dry_run") is True:
+            argv.append("--dry-run")
+        # edits.json is the take's: a run of any profile this server accepted holds it from the moment it is
+        # registered (before its process takes its locks), and no run of the take starts while apply holds it
+        with runs.hold(take):
+            return await cli([*argv, *profile_flags()])
+
+    # -------------------------------------------------------------------------------- outputs and frame history
+
+    @handle("serve outputs")
+    async def outputs_ep(request: Request) -> Response:
+        take = request.path_params["take"]
+        prof = profile_of(request.query_params.get("profile"))
+        _, run = run_dir(take, prof)
+        files = [  # regular files only: a link (even one inside the run), a folder or an odd name is not listed
+            {"path": f"out/{name}", "size": st.st_size, "mtime": round(st.st_mtime, 3), "kind": _kind(name)}
+            for name, st in await anyio.to_thread.run_sync(guard.files_beneath, run, "out")
+            if safe_name(name)
+        ]
+        return _ok("serve outputs", {"take": take, "profile": prof, "running": runs.live_for(run) is not None, "files": files})
+
+    @handle("serve media")
+    async def file_ep(request: Request) -> Response:
+        take, prof, run = _media(request)
+        name = request.path_params["name"]
+        if not safe_name(name) or name.startswith("."):
+            raise _NotFound(f"file {name!r}", "a file name directly under out/")
+        headers = {"Cache-Control": "no-store"}
+        if request.query_params.get("download"):
+            headers["Content-Disposition"] = f'attachment; filename="{name}"'
+        return _send_beneath(
+            run, f"out/{name}", (f"out/{name} is not there yet", "wait for the stage that writes it"), headers, _media_type(name)
+        )
+
+    @handle("serve frames")
+    async def frames_ep(request: Request) -> Response:
+        take = request.path_params["take"]
+        prof = profile_of(request.query_params.get("profile"))
+        stage = request.query_params.get("stage") or ""
+        if not safe_name(stage):
+            raise RushesError("usage", f"stage {stage!r}", fix="?stage=<a stage name>, e.g. matte")
+        _, run = run_dir(take, prof)
+        ev = in_run(run, "work/events.ndjson", rerun_cmd(take, prof))
+        frames = await anyio.to_thread.run_sync(_kept_frames, run, ev, stage)
+        return _ok("serve frames", {"stage": stage, "frames": frames})
+
+    @handle("serve media")
+    async def kept_frame_ep(request: Request) -> Response:
+        take, prof, run = _media(request)
+        stage, k = request.path_params["stage"], request.path_params["k"]
+        if not safe_name(stage) or not k.isdigit() or len(k) > 6:
+            raise _NotFound(f"kept frame {stage}/{k}", "list them with GET /api/takes/{take}/frames?stage=")
+        return _send_beneath(
+            run,
+            f"work/live/{stage}/{int(k)}.jpg",
+            (f"kept frame {k} of {stage}", "list them with GET /api/takes/{take}/frames?stage="),
+            {"Cache-Control": "no-store"},
+            "image/jpeg",
         )
 
     # -------------------------------------------------------------------------------- runs
@@ -596,8 +736,11 @@ def build_app(cfg: Config) -> Starlette:
         Route("/api/runs/{run_id}/resume", _control("resume"), methods=["POST"]),
         WebSocketRoute("/api/events/{take}", events_ws),
         Route("/api/takes/{take}/review-pack", review_pack_ep),
-        Route("/api/takes/{take}/feedback", feedback_ep, methods=["GET", "POST"]),
-        Route("/api/takes/{take}/feedback/apply", feedback_ep, methods=["POST"]),
+        Route("/api/takes/{take}/feedback", feedback_get_ep, methods=["GET"]),
+        Route("/api/takes/{take}/feedback", feedback_post_ep, methods=["POST"]),
+        Route("/api/takes/{take}/feedback/apply", feedback_apply_ep, methods=["POST"]),
+        Route("/api/takes/{take}/outputs", outputs_ep),
+        Route("/api/takes/{take}/frames", frames_ep),
         Route("/api/takes/{take}/signoff", signoff_status_ep),
         Route("/api/takes/{take}/signoff/{group}", signoff_ep, methods=["POST"]),
         Route("/api/takes/{take}/qa", qa_ep),
@@ -607,6 +750,8 @@ def build_app(cfg: Config) -> Starlette:
         Route("/media/{take}/{profile}/draft", draft_ep),
         Route("/media/{take}/{profile}/preview/{path:path}", preview_ep),
         Route("/media/{take}/{profile}/live/{stage}.jpg", live_ep),
+        Route("/media/{take}/{profile}/live/{stage}/{k}.jpg", kept_frame_ep),
+        Route("/media/{take}/{profile}/file/{name}", file_ep),
         Route("/media/{take}/{profile}/beforeafter/{stage}", beforeafter_ep),
     ]
     if cfg.ui_dir is not None and (cfg.ui_dir / "index.html").is_file():
@@ -657,6 +802,148 @@ async def _follow(ws: WebSocket, path: Path) -> None:
                 buf, skipping = b"", True  # a runaway partial line: dropped up to its newline
         if len(chunk) < WS_MAX_LINE:
             await anyio.sleep(FOLLOW_POLL_S)
+
+
+def _kind(name: str) -> str:
+    """video | image | audio | json | text | other, by extension."""
+    ext = Path(name).suffix.lower()
+    for kind, exts in (("video", VIDEO_EXT), ("image", IMAGE_EXT), ("audio", AUDIO_EXT), ("json", {".json"}), ("text", TEXT_EXT)):
+        if ext in exts:
+            return kind
+    return "other"
+
+
+def _media_type(name: str) -> str:
+    """Text as text/plain and JSON as JSON (never rendered as a page; nosniff comes from the guard), media by type,
+    anything else (HTML and SVG included) as application/octet-stream."""
+    kind = _kind(name)
+    if kind in ("text", "json"):
+        return f"{'application/json' if kind == 'json' else 'text/plain'}; charset=utf-8"
+    if kind == "other":
+        return "application/octet-stream"
+    return mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
+def _send_beneath(run: Path, rel: str, missing: tuple[str, str], headers: dict, media_type: str) -> Response:
+    """Send ``run/rel`` from one descriptor opened without following a link in any part of ``rel``: that descriptor
+    is what is streamed (a part swapped for a link after the check is never followed, and the path is never opened
+    again). A link, a folder or a missing file is 404."""
+    try:
+        fd = guard.open_beneath(run, rel)
+    except Refused:
+        raise _NotFound(*missing, plain=True) from None
+    return FdResponse(fd, media_type, headers)
+
+
+def _read_at(fd: int, n: int, pos: int) -> bytes:
+    if hasattr(os, "pread"):
+        return os.pread(fd, n, pos)
+    os.lseek(fd, pos, os.SEEK_SET)  # Windows: one reader per descriptor, so seek + read is safe
+    return os.read(fd, n)
+
+
+class FdResponse(Response):
+    """A file sent from an open descriptor, which it always closes (every path: a full send, a range, HEAD, a bad or
+    unsatisfiable Range, a client gone). One ``bytes=a-b`` / ``a-`` / ``-n`` range answers 206; an unsatisfiable
+    one 416; several ranges or an If-Range are answered with the whole file (RFC 9110 allows ignoring Range). ETag
+    and Last-Modified as Starlette's FileResponse makes them."""
+
+    chunk = 64 * 1024
+
+    def __init__(self, fd: int, media_type: str, headers: dict | None = None):
+        import hashlib  # noqa: PLC0415
+        from email.utils import formatdate  # noqa: PLC0415
+
+        self.fd = fd
+        st = os.fstat(fd)
+        self.size = st.st_size
+        super().__init__(None, 200, headers, media_type)
+        etag = hashlib.md5(f"{st.st_mtime}-{st.st_size}".encode(), usedforsecurity=False).hexdigest()
+        self.headers.setdefault("etag", f'"{etag}"')
+        self.headers.setdefault("last-modified", formatdate(st.st_mtime, usegmt=True))
+        self.headers["accept-ranges"] = "bytes"
+
+    def _range(self, header: str | None) -> tuple[int, int] | None | bool:
+        """(start, end) inclusive; None for the whole file; False when unsatisfiable."""
+        if not header or not header.startswith("bytes=") or "," in header:
+            return None
+        a, _, b = header[6:].strip().partition("-")
+        try:
+            if a == "":
+                n = int(b)
+                return (max(0, self.size - n), self.size - 1) if n > 0 and self.size else False
+            start = int(a)
+            end = int(b) if b else self.size - 1
+        except ValueError:
+            return None
+        if start < 0 or start >= self.size or end < start:
+            return False
+        return start, min(end, self.size - 1)
+
+    async def __call__(self, scope, receive, send) -> None:  # noqa: ANN001
+        try:
+            hdrs = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+            rng = None if "if-range" in hdrs else self._range(hdrs.get("range"))
+            if rng is False:
+                self.status_code = 416
+                self.headers["content-range"] = f"bytes */{self.size}"
+                self.headers["content-length"] = "0"
+                start, end = 0, -1
+            elif rng is None:
+                start, end = 0, self.size - 1
+                self.headers["content-length"] = str(self.size)
+            else:
+                start, end = rng
+                self.status_code = 206
+                self.headers["content-range"] = f"bytes {start}-{end}/{self.size}"
+                self.headers["content-length"] = str(end - start + 1)
+            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            if scope.get("method") == "HEAD" or self.status_code == 416:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+                return
+            pos = start
+            while pos <= end:
+                n = min(self.chunk, end - pos + 1)
+                data = await anyio.to_thread.run_sync(_read_at, self.fd, n, pos)
+                if not data:
+                    break
+                pos += len(data)
+                await send({"type": "http.response.body", "body": data, "more_body": pos <= end})
+            if pos <= end or start > end:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            os.close(self.fd)
+
+
+def _kept_frames(run: Path, events: Path, stage: str) -> list[dict]:
+    """The kept live frames of ``stage`` in the run's latest events (``frame`` events with ``kept``), oldest first,
+    each only while its file is still there."""
+    out: list[dict] = []
+    if not events.is_file():
+        return out
+    with open(events, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(e, dict):
+                continue
+            if e.get("type") == "run_start":
+                out = []  # one run per file, but a truncated-and-rewritten file starts over
+            elif e.get("type") == "frame" and e.get("stage") == stage and isinstance(e.get("kept"), int):
+                out.append(
+                    {"k": e["kept"], "seq": e.get("seq"), "t_out": e.get("t_out"), "piece": e.get("piece"), "kind": e.get("kind")}
+                )
+    return [x for x in out if _regular_beneath(run, f"work/live/{stage}/{x['k']}.jpg")]
+
+
+def _regular_beneath(base: Path, rel: str) -> bool:
+    try:
+        os.close(guard.open_beneath(base, rel))
+    except Refused:
+        return False
+    return True
 
 
 def _is_json(content_type: str | None) -> bool:
@@ -726,6 +1013,7 @@ def _takes(root: Path, runs: Runs) -> list[dict]:
                     "master": bool((f := _inside(od, "out/master.mp4")) and f.is_file()),
                     "draft": bool((f := _inside(od, "work/draft/draft.mp4")) and f.is_file()),
                     "running": live.run_id if live else None,
+                    "updated": _updated(od),
                 }
             )
         ingest = next((f for od in runs_dirs.values() if (f := _inside(od, "work/ingest.json")) and f.is_file()), None)
@@ -800,6 +1088,15 @@ def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
     return out
 
 
+def _updated(od: Path) -> float | None:
+    """When the run folder last changed (epoch seconds): its state.json, else the folder itself."""
+    p = _inside(od, "state.json")
+    try:
+        return round((p if p is not None and p.is_file() else od).stat().st_mtime, 3)
+    except OSError:
+        return None
+
+
 def _state(od: Path) -> str:
     p = _inside(od, "state.json")
     if p is None or not p.is_file():
@@ -813,8 +1110,26 @@ def _state(od: Path) -> str:
     return "done" if (f := _inside(od, "out/master.mp4")) and f.is_file() else "partial"
 
 
+async def _bounded_body(request: Request, limit: int, what: str) -> bytes:
+    """The request body, refused as soon as it is known to pass ``limit`` bytes (Content-Length, or while it streams):
+    never buffered past ``limit + 1``."""
+    too_big = RushesError("usage", f"{what} is too large (over {limit} bytes)", fix="send ids, votes and short notes only")
+    n = request.headers.get("content-length")
+    if n is not None and (not n.isdigit() or int(n) > limit):
+        raise too_big
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk[: limit + 1 - len(buf)]  # never more than limit + 1 bytes held
+        if len(buf) > limit:
+            raise too_big
+    return bytes(buf)
+
+
 async def _body(request: Request) -> dict:
-    raw = await request.body()
+    return _parse(await request.body())
+
+
+def _parse(raw: bytes) -> dict:
     if not raw.strip():
         return {}
     try:

@@ -17,6 +17,7 @@ rushes serve --root ~/videos --open         # 127.0.0.1, a free port; opens the 
 | `--root DIR` | `.` | the folder whose subfolders are takes (a take is a folder with a video file or a `_rushes/` run folder) |
 | `--host ADDR` | `127.0.0.1` | the bind address: loopback, or a private LAN address (see [LAN](#on-a-lan)) |
 | `--port N` | `0` | `0` picks a free port |
+| `--new-token` | off | replace this root's saved server token (existing browser sessions must reopen the printed URL) |
 | `--open` | off | open the default browser on the URL with the token |
 | `--ui DIR` | packaged UI | the built web UI (`index.html` and its assets). Without one, `/` is a placeholder page |
 | `--profile-path DIR` | - | extra profile folders. `<root>/profiles/` is always searched |
@@ -45,7 +46,7 @@ and `contract`. The HTTP status follows the error kind:
 | 401 / 421 / 403 | no or wrong token / foreign Host / foreign Origin |
 | 404 | not there yet (the `fix` names the command that makes it), or outside the root |
 | 409 | `locked` (a run holds the folder), `gate_failed` |
-| 501 | not in this build: feedback (R3) until it merges, pause on Windows |
+| 501 | not in this build: pause on Windows |
 | 503 | `missing_tool` (ffmpeg, or no `xdg-open` for the open-folder endpoint) |
 | 415 | a POST without `Content-Type: application/json` |
 
@@ -53,9 +54,9 @@ and `contract`. The HTTP status follows the error kind:
 
 | Endpoint | Mirrors |
 |---|---|
-| `GET /api/contract` | `rushes contract` (with `serve.capabilities`: `feedback`, `draft`, `pause`, `open_folder`) |
+| `GET /api/contract` | `rushes contract` (with `serve.capabilities`: `feedback`, `draft`, `pause`, `open_folder`, `outputs`, `frame_history`, `cam_corner`) |
 | `GET /api/takes` | the takes under the root, their run folders and states |
-| `GET /api/takes/{take}/status?profile=` | `rushes status` |
+| `GET /api/takes/{take}/status?profile=` | `rushes status`; without `profile`, the take's running run, newest run folder, then `talking-head` |
 | `POST /api/takes/{take}/run` | `rushes run ... --events fd:N` in a subprocess (202 with `run_id`; 409 when locked) |
 | `POST /api/takes/{take}/rerun {profile, stage}` | `rushes run --force --only <stage>` |
 | `GET /api/runs`, `GET /api/runs/{id}` | the runs this server started: `running`, `paused`, `done`, `failed`, `cancelled` |
@@ -63,13 +64,17 @@ and `contract`. The HTTP status follows the error kind:
 | `WS /api/events/{take}?profile=` | `work/events.ndjson`: replayed from the top, then followed |
 | `GET /api/takes/{take}/review-pack` | `rushes review-pack` |
 | `GET /api/takes/{take}/signoff`, `POST .../signoff/{cut,look,package}` | `rushes signoff status`, `rushes signoff <group>` |
-| `GET, POST /api/takes/{take}/feedback`, `POST .../feedback/apply` | R3, 501 until it merges |
+| `GET, POST /api/takes/{take}/feedback`, `POST .../feedback/apply {force?, dry_run?}` | `rushes feedback show`, `rushes feedback save` (checked, then written to `<take>/feedback.json`), `rushes feedback apply` (starts no run) |
+| `GET /api/takes/{take}/outputs?profile=` | the files directly under `out/`: path, size, mtime, kind |
+| `GET /api/takes/{take}/frames?stage=` | the stage's kept live frames (`work/live/<stage>/<k>.jpg`, the `kept` of its `frame` events) |
 | `GET /api/takes/{take}/qa` | `out/qa.json` |
 | `GET /api/takes/{take}/data/{words,edl,peaks}` | `work/words_out.json`, `work/edl.json`, audio peaks (cached in `work/peaks.json`) |
 | `POST /api/takes/{take}/open {profile, what}` | open the out, run or take folder in the file manager on the serve host |
 | `GET /media/{take}/{profile}/master`, `/draft` | `out/master.mp4`, `work/draft/draft.mp4`, with HTTP Range |
 | `GET /media/{take}/{profile}/preview/{path}` | a file a `preview` event names (images and videos under `out/` or `work/`) |
 | `GET /media/{take}/{profile}/live/{stage}.jpg` | the stage's latest live frame (`frame` events) |
+| `GET /media/{take}/{profile}/live/{stage}/{k}.jpg` | a kept live frame, for scrubbing a running stage |
+| `GET /media/{take}/{profile}/file/{name}` | a file directly under `out/`; text as `text/plain`, JSON as `application/json`, `?download=1` to save it |
 | `GET /media/{take}/{profile}/beforeafter/{stage}?at=&view=&h=` | PNG: the source frame against the stage's picture at output time `at` |
 
 A run started over the API is `rushes run` itself, in its own process group. Its output goes to the run folder as
@@ -89,7 +94,11 @@ machine, or inside your LAN when you ask for it.
   172.16.0.0/12, 192.168.0.0/16, fc00::/7; not link-local fe80::/10, whose zone id a browser URL cannot carry). `0.0.0.0` and `::` are refused rather than checked
   interface by interface: a wildcard bind also listens on any public interface the machine has or gets later (a VPN,
   a new network). Names are refused too: they resolve to whatever the resolver says.
-- **Token.** Each process makes a random token with `secrets.token_urlsafe(32)`. Every request carries it, the
+- **Token.** Each served root has a random token made with `secrets.token_urlsafe(32)`, stored under the Rushes user
+  data directory (`RUSHES_DATA`, then `$XDG_DATA_HOME/rushes`, then the platform default). The root path is hashed for
+  the filename; the file is written atomically with mode 0600 and contains no other credential. The token survives
+  restarts so an open browser keeps working. Creation and rotation are serialised across servers for the same root;
+  `--new-token` rotates it and running servers immediately reject the old token. Every request carries it, the
   static UI included, in one of three ways: `Authorization: Bearer`, a `t=` query, or the `rushes_t_<port>` cookie.
   A valid `t=` sets the cookie (HttpOnly, SameSite=Lax, Path=/), so the UI's relative asset, media and WebSocket
   URLs work after the first load. The cookie is named per port because browsers send a host's cookies to every port

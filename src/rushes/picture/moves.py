@@ -190,7 +190,9 @@ def plan(
     if not punch_ok:
         out.warnings.append(f"no headroom for punch-ins (scale cap {cap:.3f}); jump cuts stay uncovered")
 
-    vetoes = [(str(v["kind"]), float(v["t"])) for v in cfg.get("vetoes") or []]  # edits.json moves (review rejects)
+    # edits.json moves: review rejects (hide) and framings (a crop centre and / or scale a reviewer set in the studio)
+    vetoes = [(str(v["kind"]), float(v["t"])) for v in cfg.get("vetoes") or [] if v.get("hide")]
+    framings = [v for v in cfg.get("vetoes") or [] if not v.get("hide") and ("centre" in v or "scale" in v)]
 
     def vetoed(kind: str, src: float) -> bool:
         return any(k == kind and abs(t - src) < VETO_TOL for k, t in vetoes)
@@ -341,6 +343,9 @@ def plan(
         m["rush"] = str(p.get("rush", "main"))
         m["src0"] = _round(src)
         m["key"] = [m["kind"], m["rush"], ms(src)]
+        fr = next((v for v in framings if v["kind"] == m["kind"] and abs(float(v["t"]) - m["src0"]) < VETO_TOL), None)
+        if fr is not None:
+            reframe(m, fr, cap, head)
         m["rev"] = rev_of([m["scale0"], m["scale1"], m["ease"], m["f1"] - m["f0"], m["centre"]])
         m["_ord"] = [m["f0"]]
     assign_ids(moves, lambda m: "move")
@@ -400,6 +405,24 @@ def plan(
         )
     out.moves = moves
     return out
+
+
+def reframe(m: dict, fr: dict, cap: float, head: float) -> None:
+    """A reviewer's framing (edits.json moves ``centre`` / ``scale``) on a planned move, in place: a punch-in holds the
+    new scale and centre, a push-in or Ken Burns ends on them (its start stays wide). The scale is kept within
+    1..``cap`` (the headroom cap the plan used) and the centre is clamped so the crop stays inside the picture."""
+    s1 = min(max(1.0, float(fr.get("scale", m["scale1"]))), max(1.0, cap))
+    c1 = fr.get("centre", m["centre"][1])
+    c1 = clamp_centre((float(c1[0]), float(c1[1])), s1)
+    if m["kind"] == "punch-in":
+        m["scale0"] = m["scale1"] = _round(s1)
+        m["centre"] = [[_round(c1[0]), _round(c1[1])], [_round(c1[0]), _round(c1[1])]]
+    else:
+        m["scale1"] = _round(max(s1, float(m["scale0"])))
+        c0 = clamp_centre((float(m["centre"][0][0]), float(m["centre"][0][1])), float(m["scale0"]))
+        m["centre"] = [[_round(c0[0]), _round(c0[1])], [_round(c1[0]), _round(c1[1])]]
+    m["upscale"] = _round(max(float(m["scale0"]), float(m["scale1"])) / head)
+    m["reason"] = f"{m['reason']}; framed in review"
 
 
 def opaque_ranges(covered: list) -> list[tuple[int, int, str]]:

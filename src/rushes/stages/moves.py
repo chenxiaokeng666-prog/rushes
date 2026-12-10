@@ -107,12 +107,14 @@ def move_edits(ctx: Ctx) -> list:
 
 
 def _covered(ctx: Ctx) -> list:
-    """``[f0, f1, id, fade_frames]`` of every B-roll span (work/broll.json): the A-roll is off screen inside the fades."""
+    """``[a, b, id, 0]`` of every B-roll span (work/broll.json): its opaque frames (``rushes.broll.opaque_frames``,
+    frame-exact against the render's fades), where the A-roll is off screen."""
+    from ..broll import opaque_frames  # noqa: PLC0415
     from .broll import load_spans  # noqa: PLC0415
 
     edl = _read(ctx, "edl") or {}
     fps = output_fps(edl, _read(ctx, "ingest"))
-    return [[int(s["f0"]), int(s["f1"]), str(s["id"]), round(float(s.get("fade") or 0.0) * fps)] for s in load_spans(ctx)]
+    return [[*ab, str(s["id"]), 0] for s in load_spans(ctx) if (ab := opaque_frames(s, fps))]
 
 
 def _inputs(ctx: Ctx) -> list:

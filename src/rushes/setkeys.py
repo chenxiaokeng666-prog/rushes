@@ -24,6 +24,9 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "plan.chapter_every",
         "plan.chapter_min_gap",
         "plan.min_chapters",
+        "chapters.strip",
+        "chapters.strip_corner",
+        "chapters.strip_style",
         # cut
         "cut.engine",
         "cut.max_pause",
@@ -84,6 +87,7 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "sound.ambience",
         "sound.ambience_db",
         "sound.sfx",
+        "sound.sfx_on",
         "sound.sfx_max_per_min",
         "sound.sfx_mute",
         # matte, skin, bokeh
@@ -106,11 +110,13 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "graphics.enabled",
         "graphics.link_cards",
         "graphics.chapter_cards",
+        "graphics.subscribe",
         "graphics.min_gap",
         "graphics.hold",
         # camera overlay
         "camoverlay.enabled",
         "camoverlay.style",
+        "camoverlay.corner",
         "camoverlay.size",
         "camoverlay.margin",
         "camoverlay.face_share",

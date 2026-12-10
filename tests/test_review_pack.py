@@ -94,6 +94,7 @@ def make_graphics(words, sents, pieces, out_fps, specs):
                 "box": dict(BOX),
                 "clip": f"work/graphics/gfx-{i:03d}-{kind}.mov",
                 "anchor": anchor,
+                "reason": "placed after value landed",
             }
         )
     return out
@@ -277,6 +278,29 @@ def test_overlay_without_a_box_has_no_box():
     jsonschema.validate({"schema": "rushes.review_pack/1", **p}, _schema())
 
 
+def test_camoverlay_corner_decision_and_reason_appear_in_review_pack():
+    pieces = place([{"src0": 1.0, "src1": 2.0, "sids": []}], 30.0)
+    ov = {
+        "id": "cam-0000",
+        "kind": "camera",
+        "owner": "camoverlay",
+        "out0": 0.0,
+        "out1": 1.0,
+        "box": BOX,
+        "z": 10,
+        "corner": "bottom-left",
+        "reason": "median face yaw -0.40 looks left; starts on the left",
+        "params": {"corner": "bottom-left"},
+    }
+    p = pack({"fps": 30.0, "pieces": pieces}, overlays=[ov])
+    decision = p["overlays"][0]
+    assert decision["id"].startswith("overlay:camera:")
+    assert decision["corner"] == "bottom-left"
+    assert decision["reason"] == ov["reason"]
+    assert decision["params"] == {"corner": "bottom-left"}
+    jsonschema.validate({"schema": "rushes.review_pack/1", **p}, _schema())
+
+
 # ------------------------------------------------------------------------------------------------ properties
 @settings(max_examples=60, deadline=None)
 @given(edits())
@@ -441,6 +465,22 @@ def test_editing_a_decision_keeps_its_id_and_changes_its_rev(e, what, data):
     ra, rb = revs(a), revs(b)
     changed = [k for k in ra if ra[k] != rb[k]]
     assert len(changed) == 1 and changed[0].split(":")[0] == what.split("-")[0]
+
+
+def test_moving_a_graphic_keeps_its_id_and_changes_its_rev():
+    e = list(_fixed_edit())
+    e[6] = [(0, 0, 90, "link-card", "docs", False)]
+    base = build_inputs(tuple(e))
+    moved = copy.deepcopy(base)
+    g = moved["graphics"][0]
+    g["f0"] += 375
+    g["f1"] += 375
+    g["out0"] = round(g["f0"] / moved["edl"]["out_fps"], 6)
+    g["out1"] = round(g["f1"] / moved["edl"]["out_fps"], 6)
+
+    before, after = pack(**base)["graphics"][0], pack(**moved)["graphics"][0]
+    assert before["id"] == after["id"]
+    assert before["rev"] != after["rev"]
 
 
 def _said_take(spans):
@@ -793,6 +833,7 @@ def test_build_writes_draft_review_from_work_files(tmp_path):
     }
     assert [o["owner"] for o in doc["overlays"]] == ["camoverlay"]  # graphics come from graphics.json, once
     assert {g["ref"] for g in doc["graphics"]} == {"gfx-000-link-card", "gfx-001-lower-third"}
+    assert {g["reason"] for g in doc["graphics"]} == {"placed after value landed"}
     assert doc["missing"] == [] and doc["warnings"] == [] and doc["links"] == {"draft": None, "review": None}
     assert not any(x["stale"] for k in KINDS for x in doc[k])
     text = md.read_text()

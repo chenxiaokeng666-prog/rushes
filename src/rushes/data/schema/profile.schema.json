@@ -341,6 +341,34 @@
     }
    }
   },
+  "chapters": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "strip": {
+     "type": "boolean",
+     "description": "Show the current chapter as a small, always-on corner label after the opening hook."
+    },
+    "strip_corner": {
+     "type": "string",
+     "description": "Corner for the chapter strip.",
+     "enum": [
+      "top-left",
+      "top-right",
+      "bottom-left",
+      "bottom-right"
+     ]
+    },
+    "strip_style": {
+     "type": "string",
+     "description": "Chapter strip appearance: a translucent pill or plain text with a soft shadow.",
+     "enum": [
+      "pill",
+      "plain"
+     ]
+    }
+   }
+  },
   "cut": {
    "type": "object",
    "additionalProperties": false,
@@ -797,7 +825,7 @@
     },
     "music_under_db": {
      "type": "number",
-     "description": "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range).",
+     "description": "How far the music sits under the voice while it speaks (dB; 18-25 is the usual range; talking-head and screen-tutorial default to 24).",
      "minimum": 12,
      "maximum": 40
     },
@@ -813,7 +841,7 @@
     },
     "ambience": {
      "type": "string",
-     "description": "A continuous room bed under the whole voice, so no cut ever drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
+     "description": "A continuous room bed in gaps, ducked another 24 dB under actual speech, so no cut drops to digital silence: auto = the take's own room tone when it is within 12 dB of the level, else the pack's room air; roomtone; pack; none.",
      "enum": [
       "auto",
       "roomtone",
@@ -823,22 +851,35 @@
     },
     "ambience_db": {
      "type": "number",
-     "description": "Level of the ambience bed (dBFS RMS per channel).",
+     "description": "Level of the ambience bed in gaps (dBFS RMS per channel; base defaults to -58, just below the -55 pause-floor ceiling).",
      "minimum": -60,
      "maximum": -40
     },
     "sfx": {
      "type": "string",
-     "description": "Sound design on picture events: subtle = soft whooshes on graphic entrances and screen transitions and a click on punch-ins; energetic = also on push-ins, a little louder; off.",
+     "description": "Sound design on the picture-event groups allowed by sfx_on. Taste rule: sound supports, never distracts. subtle uses soft whooshes and clicks; energetic also supports push-ins and Ken Burns moves; off.",
      "enum": [
       "subtle",
       "energetic",
       "off"
      ]
     },
+    "sfx_on": {
+     "type": "array",
+     "description": "Picture-event groups allowed to carry SFX: graphics, transitions (camera-overlay entrances), or moves (punch-ins, push-ins and Ken Burns). The default is graphics only; camera moves stay silent.",
+     "items": {
+      "type": "string",
+      "enum": [
+       "graphics",
+       "transitions",
+       "moves"
+      ]
+     },
+     "uniqueItems": true
+    },
     "sfx_max_per_min": {
      "type": "integer",
-     "description": "At most this many SFX in any 60 s (0 = the style's: subtle 4, energetic 8).",
+     "description": "At most this many SFX in any 60 s (base defaults to 1; 0 = the style's: subtle 4, energetic 8).",
      "minimum": 0,
      "maximum": 30
     },
@@ -972,7 +1013,7 @@
    "properties": {
     "enabled": {
      "type": "boolean",
-     "description": "Designed cards (lower third, link cards, chapter cards, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face."
+     "description": "Designed cards (lower third, link cards, chapter cards, subscribe, end card) rendered as alpha clips by the graphics engine (HyperFrames: Node >= 22.19 and `rushes tools install hyperframes`) and placed clear of the face."
     },
     "style": {
      "type": "string",
@@ -1028,6 +1069,10 @@
      "type": "boolean",
      "description": "Show a chapter card at each chapter after the first."
     },
+    "subscribe": {
+     "type": "boolean",
+     "description": "Show one silent, subtle subscribe-and-bell click animation after value has landed, clear of B-roll and other graphics."
+    },
     "end_card": {
      "type": "object",
      "description": "End card over the last graphics.hold seconds: template (\"\" = none), title, subtitle.",
@@ -1071,7 +1116,7 @@
     },
     "inserts": {
      "type": "object",
-     "description": "Insert name -> { file, phrases, min_s, max_s, playback, overrun, layout }, e.g. \"map\" = { file = \"screen-*\", phrases = [\"the map\"] }. file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); min_s / max_s: span length (default 4 / 14); playback: restart (from the clip start each time) or continue; overrun: hold (freeze the last frame) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen (B-roll only).",
+     "description": "Insert name -> { file, phrases, kind, min_s, max_s, min_read_s, window, at_s, years, cumulative, playback, overrun, layout, transition_s }, e.g. \"map\" = { file = \"screen-*\", phrases = [\"the map\"] }. file: glob in the take folder (kept out of ingest.main and ingest.cam); phrases: spoken words that place it (case-insensitive, the last word a prefix); kind: data (a chart or map to read: stays up min_read_s, eased in and out) or footage; min_s / max_s: span length (default 4 / 14); min_read_s: a data span runs on through the next sentences to at least this, or is left out (default 8 for data, -1 = default); window: which part of the clip shows: auto (a time hint, a spoken year, the end of a cumulative animation, else the start), start or end; at_s: clip second the window starts at (-1 = none); years: [first, last] year the clip runs through, so a spoken year or decade picks the window; cumulative: the animation builds up to its end (auto shows the end); playback: restart (from the clip start each time) or continue; overrun: hold (freeze the last frame), slow (stretch the window down to half speed, then hold) or loop (crossfaded); layout: screen+cam (the speaker in the camoverlay card over it) or screen (B-roll only); transition_s: this insert's crossfade (data: 1 s eased; -1 = default).",
      "additionalProperties": {
       "type": "object",
       "additionalProperties": false,
@@ -1097,6 +1142,45 @@
         "type": "number",
         "minimum": 0.5
        },
+       "kind": {
+        "type": "string",
+        "enum": [
+         "data",
+         "footage"
+        ]
+       },
+       "min_read_s": {
+        "type": "number",
+        "minimum": -1
+       },
+       "window": {
+        "type": "string",
+        "enum": [
+         "auto",
+         "start",
+         "end"
+        ]
+       },
+       "at_s": {
+        "type": "number",
+        "minimum": -1
+       },
+       "years": {
+        "type": "array",
+        "items": {
+         "type": "integer"
+        },
+        "minItems": 2,
+        "maxItems": 2
+       },
+       "cumulative": {
+        "type": "boolean"
+       },
+       "transition_s": {
+        "type": "number",
+        "minimum": -1,
+        "maximum": 3
+       },
        "playback": {
         "type": "string",
         "enum": [
@@ -1108,6 +1192,7 @@
         "type": "string",
         "enum": [
          "hold",
+         "slow",
          "loop"
         ]
        },
@@ -1207,6 +1292,19 @@
       "rounded",
       "circle",
       "cutout"
+     ]
+    },
+    "corner": {
+     "type": "string",
+     "description": "camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the frontal tie-break; an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the corresponding bottom corner.",
+     "enum": [
+      "auto",
+      "bottom-left",
+      "bottom-right",
+      "top-left",
+      "top-right",
+      "left",
+      "right"
      ]
     },
     "size": {

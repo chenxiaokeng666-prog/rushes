@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import time
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +18,6 @@ from rushes.draft import (
     SHARED_STAGES,
     SUBTREE_STAGES,
     DraftCtx,
-    cpu_seconds,
     draft_dir,
     draft_profile,
     draft_size,
@@ -96,13 +94,51 @@ def _ctx(take: Path, out: Path, extra: list[str] | None = None) -> Ctx:
     return Ctx(take=take, outdir=out, profile=load("talking-head", hardware="cpu", overrides=[*SAMPLE_SET, *(extra or [])]))
 
 
+_TIMED = """
+import json, sys, time
+from pathlib import Path
+from rushes.draft import cpu_seconds, run_draft
+from rushes.pipeline import Ctx, run
+from rushes.profiles import load
+take, out, overrides = Path(sys.argv[1]), Path(sys.argv[2]), json.loads(sys.argv[3])
+import importlib, pkgutil, rushes  # warm: module imports are paid once per process, not per run (as in a test worker)
+for m in pkgutil.walk_packages(rushes.__path__, "rushes."):
+    if m.name.endswith("__main__"):
+        continue
+    try:
+        importlib.import_module(m.name)
+    except Exception:
+        pass
+ctx = Ctx(take=take, outdir=out, profile=load("talking-head", hardware="cpu", overrides=overrides))
+t0 = time.perf_counter()
+rec = run_draft(ctx)
+secs = time.perf_counter() - t0
+from rushes.pipeline import load_state
+shared_at = {k: v["at"] for k, v in load_state(ctx)["stages"].items()}
+wrote_out = (out / "out").exists()
+t0, c0 = time.perf_counter(), cpu_seconds()
+ok = bool(run(ctx))
+print(json.dumps({"rec": rec, "secs": secs, "ok": ok, "rest": time.perf_counter() - t0,
+                  "rest_cpu": cpu_seconds() - c0, "shared": shared_at, "wrote_out": wrote_out}, default=str))
+"""
+
+
 @e2e
 def test_cold_draft_is_fast_never_writes_out_and_full_run_reuses_it(sample_take, sample_run, tmp_path):
+    """The draft and then the full run, in a process of their own: CPU seconds (`cpu_seconds`, process-wide) count
+    only their own threads and ffmpeg children there. Inside a pytest-xdist worker they also counted whatever other
+    tests left running in that process (the gate once measured a 9.8 CPU s draft as 68 s)."""
+    import sys
+
     ctx = _ctx(sample_take, tmp_path / "run")
-    t0 = time.perf_counter()
-    rec = run_draft(ctx)
-    secs = time.perf_counter() - t0
-    assert not (ctx.outdir / "out").exists(), "the draft wrote out/"
+    p = subprocess.run(  # noqa: S603 - this interpreter
+        [sys.executable, "-c", _TIMED, str(sample_take), str(ctx.outdir), json.dumps(SAMPLE_SET)],
+        capture_output=True, text=True, timeout=1200,
+    )  # fmt: skip
+    assert p.returncode == 0, p.stderr[-2000:]
+    got = json.loads(p.stdout.strip().splitlines()[-1])
+    rec, secs, shared = got["rec"], got["secs"], got["shared"]
+    assert not got["wrote_out"], "the draft wrote out/"
     edl = json.loads((ctx.outdir / "work" / "edl.json").read_text())
     video = Path(rec["video"]["file"])
     assert video == ctx.outdir / "work" / "draft" / "draft.mp4"
@@ -111,20 +147,14 @@ def test_cold_draft_is_fast_never_writes_out_and_full_run_reuses_it(sample_take,
     )  # frame-exact proxy
     assert rec["video"]["height"] <= 480 and rec["video"]["captions_burned"]
     assert json.loads((ctx.outdir / "work" / "draft" / "draft.json").read_text())["tier"] == "draft"
-
-    shared = {k: v["at"] for k, v in load_state(ctx)["stages"].items()}
-    assert set(shared) == set(SHARED_STAGES)  # nothing tier-dependent ran in the run folder
-    t0, c0 = time.perf_counter(), cpu_seconds()
-    assert run(ctx)  # the full tier after the draft: every stage, qa included
-    rest, rest_cpu = time.perf_counter() - t0, cpu_seconds() - c0
+    assert set(shared) == set(SHARED_STAGES)  # nothing tier-dependent ran in the run folder (before the full run)
+    assert got["ok"]  # the full tier after the draft: every stage, qa included
     # acceptance: the cold draft takes <= 25 % of the cold full CPU run of the take. A cold full run = the shared stages
-    # (measured inside the draft) + everything the full run did after it. Compared in CPU seconds (this process and its
+    # (measured inside the draft) + everything the full run did after it. Compared in CPU seconds (that process and its
     # ffmpeg children), so parallel tests and other load on the machine do not skew the ratio; wall time is reported.
-    d_cpu, full_cpu = rec["cpu_seconds"]["total"], rec["cpu_seconds"]["shared"] + rest_cpu
-    why = (
-        f"draft {d_cpu:.1f} CPU s / {secs:.1f} s wall vs full {full_cpu:.1f} CPU s / {rec['seconds']['shared'] + rest:.1f} s wall"
-    )
-    assert d_cpu <= 0.25 * full_cpu, why
+    d_cpu, full_cpu = rec["cpu_seconds"]["total"], rec["cpu_seconds"]["shared"] + got["rest_cpu"]
+    why = f"draft {d_cpu:.1f} CPU s / {secs:.1f} s wall vs full {full_cpu:.1f} CPU s / {rec['seconds']['shared'] + got['rest']:.1f} s wall"
+    assert d_cpu <= 0.25 * full_cpu, (why, rec["cpu_seconds"])
     assert json.loads((ctx.outdir / "out" / "qa.json").read_text())["pass"]
     st = load_state(ctx)["stages"]
     for k in SHARED_STAGES:

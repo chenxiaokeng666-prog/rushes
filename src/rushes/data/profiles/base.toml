@@ -70,6 +70,11 @@ chapter_min_gap = 10.0
 min_chapters = 3
 llm = false
 
+[chapters]
+strip = false
+strip_corner = "top-left"
+strip_style = "pill"
+
 [cut]
 engine = "words"
 max_pause = 0.9              # a natural rhythm, not maximum tightness: shorter pauses stay as spoken
@@ -118,6 +123,7 @@ plugins = []
 [camoverlay]
 enabled = false
 style = "rounded"
+corner = "auto"
 size = 0.22
 margin = 0.025
 face_share = 0.5
@@ -166,9 +172,10 @@ music_under_db = 20.0
 music_gap_db = 12.0
 beat_align = false
 ambience = "none"
-ambience_db = -48.0
+ambience_db = -58.0
 sfx = "off"
-sfx_max_per_min = 0
+sfx_on = ["graphics"]
+sfx_max_per_min = 1
 sfx_mute = []
 
 [matte]
@@ -220,6 +227,7 @@ style = "clean"
 lower_third = { template = "lower-third/clean", at = "first_sentence", title = "", subtitle = "" }
 link_cards = true
 chapter_cards = true
+subscribe = false
 end_card = { template = "", title = "", subtitle = "" }
 min_gap = 20.0
 hold = 5.0

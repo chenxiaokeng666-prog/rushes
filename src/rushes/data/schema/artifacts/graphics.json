@@ -36,6 +36,7 @@
             }
           },
           "clip": {"type": "string"},
+          "reason": {"type": "string", "description": "Why this graphic was placed at this time."},
           "anchor": {
             "description": "What the cue is tied to in take time: a sentence (sid: lower third, chapter card on the plan's sentence, an edits.json overlay with its ordinal k), the take time of a spoken word (t: link card) or the end of the video (end). Absent when the cue has nothing to tie it to. The review pack anchors the graphic's decision id on it.",
             "oneOf": [

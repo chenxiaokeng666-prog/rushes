@@ -49,7 +49,7 @@
   import SourceList from '../components/SourceList.svelte';
   import { leadRun, runTime, type RunRow } from '../lib/runs';
 
-  // #16: a card leads with the running run, else the newest. serve does not send `updated` yet (GUI2 ask A1), so a
+  // #16: a card leads with the running run, else the newest. An older serve does not send `updated`, so a
   // take with several run folders reads each one's stage times once (status, always for a named profile: #17).
   let times = $state<Record<string, Record<string, number | null>>>({});
   const asked = new Set<string>();

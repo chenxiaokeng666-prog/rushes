@@ -346,11 +346,20 @@ def pack(
         gfx.append(
             entry(
                 key,
-                [str(g.get("template", "")), g.get("params") or {}, _box(box), int(g["f1"]) - int(g["f0"])],
+                [
+                    str(g.get("template", "")),
+                    g.get("params") or {},
+                    _box(box),
+                    int(g["f0"]),
+                    _r(g["out0"]),
+                    int(g["f1"]) - int(g["f0"]),
+                    str(g.get("reason") or ""),
+                ],
                 anchor=anchor,
                 kind=kind,
                 template=str(g.get("template", "")),
                 params=g.get("params") or {},
+                reason=str(g.get("reason") or ""),
                 out0=_r(g["out0"]),
                 out1=_r(g["out1"]),
                 f0=int(g["f0"]),
@@ -372,10 +381,11 @@ def pack(
         box = o.get("box")
         kind, owner = norm_kind(o.get("kind", "overlay")), str(o.get("owner", ""))
         key = [owner, kind, a0[0], a0[1]] if a0 else [owner, kind, "out", f0]
+        decision = {k: o[k] for k in ("corner", "reason", "params") if k in o}
         ovs.append(
             entry(
                 key,
-                [list(a1) if a1 else ["out", f1], _box(box), _box(o.get("content"))],
+                [list(a1) if a1 else ["out", f1], _box(box), _box(o.get("content")), decision],
                 "take" if a0 else "out",
                 kind=kind,
                 owner=owner,
@@ -387,6 +397,7 @@ def pack(
                 ref=str(o.get("id", "")),
                 stale=f"overlays:{owner}" in stale,
                 _ord=[_r(o["out0"]), str(o.get("id", ""))],
+                **decision,
             )
         )
     ovs.sort(key=lambda e: (e["out0"], e["owner"], canon(e["key"])))
@@ -421,6 +432,8 @@ def pack(
                 stale="moves" in stale,
                 _ord=[int(m["f0"])],
             )
+            if m.get("centre"):  # the framing, so the studio can draw and drag the crop
+                e["centre"] = [[_r(c[0]), _r(c[1])] for c in m["centre"]]
             mv.append(e)
         mv.sort(key=lambda e: e["out0"])
         out["moves"] = mv
@@ -451,7 +464,15 @@ def pack(
         for b in broll:
             e = entry(
                 list(b["key"]),
-                [int(b["f1"]) - int(b["f0"]), b["layout"], b["playback"], b["overrun"]],
+                # rev: everything a person can change; the window (which part of the clip shows) and its speed too
+                [
+                    int(b["f1"]) - int(b["f0"]),
+                    b["layout"],
+                    b["playback"],
+                    b["overrun"],
+                    int(b.get("clip_f0") or 0),
+                    float(b.get("speed") or 1.0),
+                ],
                 "take",
                 kind=str(b["insert"]),
                 insert=str(b["insert"]),
@@ -835,7 +856,7 @@ def markdown(p: dict) -> str:
     table("Chapters", ["n", "id", "output", "title"], [[e["n"], _idc(e), _tc(e["t"]), e["title"]] for e in p["chapters"]])
     table(
         "Graphics",
-        ["n", "id", "output", "template", "text"],
+        ["n", "id", "output", "template", "text", "reason"],
         [
             [
                 e["n"],
@@ -843,20 +864,22 @@ def markdown(p: dict) -> str:
                 f"{_tc(e['out0'])}-{_tc(e['out1'])}",
                 e["template"],
                 " / ".join(str(v) for v in e["params"].values()),
+                e["reason"],
             ]
             for e in p["graphics"]
         ],
     )
     table(
         "Overlays",
-        ["n", "id", "output", "owner", "box"],
+        ["n", "id", "output", "owner", "placement", "why"],
         [
             [
                 e["n"],
                 _idc(e),
                 f"{_tc(e['out0'])}-{_tc(e['out1'])}",
                 e["owner"],
-                ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
+                e.get("corner") or ", ".join(f"{e['box'].get(k, 0):.2f}" for k in "xywh"),
+                e.get("reason", ""),
             ]
             for e in p["overlays"]
         ],

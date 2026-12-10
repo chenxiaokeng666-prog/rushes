@@ -33,7 +33,7 @@ from .contract import ERROR_KINDS, RushesError
 from .draft_held import DIR, HELD, draft_dir
 from .hardware import EncoderChoice
 from .media import count_frames, output_colour, probe, video_stream
-from .pipeline import Ctx, StageFailed, _file_id, _run, load_state, state_path
+from .pipeline import Ctx, StageFailed, _edits_lock, _file_id, _run, load_state, state_path
 from .profiles import Profile
 from .templates import FONTS_DIR
 from .util import jsave, log, now
@@ -53,6 +53,7 @@ SUBTREE_STAGES = [
     "broll",
     "moves",
     "camoverlay",
+    "chapterstrip",
     "captions",
 ]  # + graphics placeholders and the draft render (always run)
 
@@ -334,7 +335,7 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
     timings: dict[str, float] = {}
     cpu: dict[str, float] = {}
     c0 = cpu_seconds()
-    with RunLock(ctx.outdir):
+    with RunLock(ctx.outdir), _edits_lock(ctx):
         for stale in (VIDEO, RECORD):  # a failed draft leaves no older proxy (or its record) behind as if current
             (dctx.outdir / stale).unlink(missing_ok=True)
         t, c = time.perf_counter(), cpu_seconds()
@@ -352,7 +353,7 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
             full_size = (int(ctx.p("render.width")), int(ctx.p("render.height")))
             ctx.failed = "draft:graphics"  # a failure below is reported under this name (the envelope's stage)
             placeholders = place_placeholders(dctx, full_size)
-            if not _run(dctx, None, None, force, ["captions"]):
+            if not _run(dctx, None, None, force, ["chapterstrip", "captions"]):
                 _raise_failed(dctx, dctx.failed, ctx)
             timings["subtree"] = round(time.perf_counter() - t, 2)
             t = time.perf_counter()

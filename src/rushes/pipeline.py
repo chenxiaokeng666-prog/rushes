@@ -5,7 +5,7 @@ Stages run in layers, most fundamental first, and nothing is derived from a mast
   1 source   ingest -> analyze (face track, screen activity)
   2 words    transcribe -> retakes -> plan -> cut (EDL, validated)
   3 safety   scan (secrets / personal data on what is kept) before any pixels are finished
-  4 picture  picture -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> sfx -> render (the master)
+  4 picture  picture -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> chapterstrip -> captions -> sfx -> render (the master)
   5 gate     qa (deterministic gates on the master)
   6 derived  package -> thumbnails -> shorts        (publish is a separate, explicit command)
 
@@ -15,6 +15,7 @@ profile key and re-run: only the stages that read it (and the stages whose input
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import importlib
@@ -54,6 +55,7 @@ STAGE_NAMES = [
     "moves",
     "camoverlay",
     "graphics",
+    "chapterstrip",
     "captions",
     "sfx",
     "render",
@@ -79,6 +81,7 @@ LAYERS = {
     "moves": "picture",
     "camoverlay": "picture",
     "graphics": "picture",
+    "chapterstrip": "picture",
     "captions": "picture",
     "sfx": "picture",
     "render": "picture",
@@ -104,6 +107,7 @@ MODULES = {
     "moves": "moves",
     "camoverlay": "camoverlay",
     "graphics": "graphics",
+    "chapterstrip": "chapterstrip",
     "captions": "captions",
     "sfx": "sfx",
     "render": "render",
@@ -240,7 +244,7 @@ class Ctx:
     stage: str | None = None  # the stage running now
     failed: str | None = None  # the stage that failed in this run (``run`` stops there)
     events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
-    model_notices: set[str] = field(default_factory=set)  # missing-model fixes already announced in this run
+    model_notices: set[str] = field(default_factory=set)  # this run's model notices and markers (cleared by _run)
     no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
 
     def __post_init__(self) -> None:
@@ -647,18 +651,28 @@ def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool
         ctx.events.refused(ctx.outdir, names, e, take=str(ctx.take), profile=ctx.profile.name)
         raise
     try:
-        from .draft_held import promote_held  # noqa: PLC0415 - out/ files a draft held back (v0.3 R1)
+        # the take's edits.json, shared with every profile: no feedback apply rewrites it while this run reads it
+        with _edits_lock(ctx):
+            from .draft_held import promote_held  # noqa: PLC0415 - out/ files a draft held back (v0.3 R1)
 
-        promote_held(ctx)
-        return _run(ctx, start, stop, force, only)
+            promote_held(ctx)
+            return _run(ctx, start, stop, force, only)
     finally:
         lock.__exit__(None, None, None)
+
+
+def _edits_lock(ctx: Ctx) -> contextlib.AbstractContextManager:
+    """``EditsLock`` shared on the take folder (none when the take is not a folder)."""
+    from .cache import EditsLock  # noqa: PLC0415
+
+    return EditsLock(ctx.take, shared=True) if Path(ctx.take).is_dir() else contextlib.nullcontext()
 
 
 def _run(ctx: Ctx, start: str | None, stop: str | None, force: bool, only: list[str] | None) -> bool:
     stages = load_stages()
     names = only or STAGE_NAMES[STAGE_NAMES.index(start or STAGE_NAMES[0]) : STAGE_NAMES.index(stop or STAGE_NAMES[-1]) + 1]
     ctx.failed = None
+    ctx.model_notices.clear()  # run-scoped: notices told, failed auto-fetches, what transcribe's aligner found
     ctx.events.start_run(ctx.outdir, names, take=str(ctx.take), profile=ctx.profile.name)
     ok = False
     try:
