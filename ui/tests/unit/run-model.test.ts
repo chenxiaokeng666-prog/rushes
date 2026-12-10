@@ -4,7 +4,9 @@ import type { RushesEvent } from '../../src/lib/types';
 
 let seq = 0;
 const base = (run = 'r1') => ({ schema: 'rushes.event/1' as const, seq: seq++, t: 1000 + seq, run });
-const start = (stages: string[], run = 'r1'): RushesEvent => ({ ...base(run), type: 'run_start', stage: null, stages, take: 'take', outdir: 'out', profile: 'talking-head' });
+const start = (stages: string[], run = 'r1', deps?: Record<string, string[]>): RushesEvent => ({
+  ...base(run), type: 'run_start', stage: null, stages, deps, take: 'take', outdir: 'out', profile: 'talking-head',
+});
 const st = (stage: string, index: number, of: number, layer = 'picture'): RushesEvent => ({ ...base(), type: 'start', stage, layer, index, of });
 const done = (stage: string, secs = 1, cache: 'hit' | 'miss' | 'skip' = 'miss'): RushesEvent => ({ ...base(), type: 'done', stage, secs, cache });
 
@@ -115,27 +117,44 @@ describe('run model', () => {
     expect(runEta(emptyRun(), {})).toBeNull();
   });
 
-  it('ETA follows the critical path through parallel dependency branches', () => {
+  it('ETA follows the emitted DAG critical path through matte, camoverlay and render', () => {
     seq = 0;
-    const s = withSchedStatus(
-      reduceAll([start(['root', 'left', 'right', 'join']), st('root', 0, 4), { ...base(), type: 'progress', stage: 'root', eta_s: 10 }]),
-      {
-        root: { waits_on: [] },
-        left: { waits_on: ['root'] },
-        right: { waits_on: ['root'] },
-        join: { waits_on: ['left', 'right'] },
-      },
-    );
-    expect(runEta(s, { left: 5, right: 7, join: 3 })).toBe(20);
+    const stages = ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render', 'qa', 'package', 'thumbnails', 'shorts'];
+    const deps = {
+      matte: [], skin: ['matte'], bokeh: ['matte'], camoverlay: ['matte'], graphics: [], captions: [],
+      render: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions'],
+      qa: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render'],
+      package: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render'],
+      thumbnails: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render'],
+      shorts: ['matte', 'skin', 'bokeh', 'camoverlay', 'graphics', 'captions', 'render'],
+    };
+    const s = reduceAll([
+      start(stages, 'r1', deps),
+      st('matte', 0, stages.length),
+      { ...base(), type: 'progress', stage: 'matte', eta_s: 10, waits_on: ['work/picture.json'] } as RushesEvent,
+    ]);
+    expect(s.deps).toEqual(deps);
+    expect(runEta(s, {
+      skin: 6, bokeh: 7, camoverlay: 15, graphics: 20, captions: 5, render: 12,
+      qa: 4, package: 2, thumbnails: 3, shorts: 6,
+    })).toBe(43);
   });
 
-  it('ETA stays estimating when a running stage has no duration estimate', () => {
+  it('takes the DAG from status when an older run_start omitted it', () => {
     seq = 0;
-    const s = withSchedStatus(reduceAll([start(['root', 'after']), st('root', 0, 2)]), {
-      root: { waits_on: [] },
-      after: { waits_on: ['root'] },
-    });
+    const r = reduceAll([start(['matte', 'camoverlay', 'render']), st('matte', 0, 3), { ...base(), type: 'progress', stage: 'matte', eta_s: 10 }]);
+    const s = withSchedStatus(r, null, { matte: [], camoverlay: ['matte'], render: ['camoverlay'] });
+    expect(s.deps).toEqual({ matte: [], camoverlay: ['matte'], render: ['camoverlay'] });
+    expect(runEta(s, { camoverlay: 5, render: 7 })).toBe(22);
+  });
+
+  it('ETA stays estimating when a running or waiting stage has no duration estimate', () => {
+    seq = 0;
+    const deps = { root: [], after: ['root'] };
+    const s = reduceAll([start(['root', 'after'], 'r1', deps), st('root', 0, 2)]);
     expect(runEta(s, { after: 5 })).toBeNull();
+    const live = reduce(s, { ...base(), type: 'progress', stage: 'root', eta_s: 10 });
+    expect(runEta(live, {})).toBeNull();
   });
 
   it('ETA does not increase only because time passes during a known stage', () => {

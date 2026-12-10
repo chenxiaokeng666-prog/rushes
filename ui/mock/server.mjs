@@ -31,7 +31,7 @@ const CAPS = { feedback: !argv.includes('--no-feedback'), draft: !argv.includes(
 // --no-outputs: behave like an older serve, without the outputs listing and the out/ file endpoint (GUI3 added them).
 const NO_OUTPUTS = argv.includes('--no-outputs');
 // Like serve (GUI3): `frame_history` lists the kept live frames (#22 live scrub; serve keeps work/live/<stage>/<k>.jpg);
-// `--no-frame-history` acts as an older serve. `--no-sched` drops the SCHED lane fields (lane / waits_on) the mock adds.
+// `--no-frame-history` acts as an older serve. `--no-sched` drops the SCHED graph and lane fields the mock adds.
 CAPS.frame_history = !argv.includes('--no-frame-history');
 const SCHED = !argv.includes('--no-sched');
 // Like serve (GUI3): outputs listing, frame history and feedback are live; `cam_corner` says camoverlay.corner is a
@@ -171,7 +171,7 @@ function stream(take, profile) {
   if (!streams.has(k)) {
     const f = path.join(runDir(take, profile), 'work', 'events.ndjson');
     const recorded = exists(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
-    const events = withAgent(recorded).map(({ _hold, ...e }, i) => ({ ...e, seq: i }));
+    const events = withAgent(recorded).map(({ _hold, ...e }, i) => schedFields({ ...e, seq: i }));
     const s = { take, profile, events: [], sockets: new Set(), liveCount: {}, kept: {}, keptStill: {} };
     for (const e of events) keep(s, e, take, profile, false); // recorded: `kept` as the engine wrote it, never invented
     s.events = events;
@@ -296,16 +296,33 @@ function signoffData(take, profile, signed = null) {
 // guess, for the UI to show.
 const MOCK_LANES = { matte: 'worker-5080', skin: 'worker-5080', bokeh: 'worker-5080', render: 'local-vaapi', thumbnails: 'local-vaapi', shorts: 'local-vaapi' };
 const MOCK_WAITS = { matte: ['analyze'], skin: ['matte'], bokeh: ['matte', 'worker-5080 busy'], camoverlay: ['bokeh'], render: ['captions', 'camoverlay'], qa: ['render'], package: ['render'], thumbnails: ['render'], shorts: ['render'] };
+const MOCK_DEPS = {
+  ingest: [], analyze: ['ingest'], transcribe: ['ingest'], retakes: ['transcribe'], plan: ['analyze', 'retakes'],
+  cut: ['plan'], scan: ['ingest'], picture: ['cut', 'scan'], audio: ['cut'], matte: ['picture'], skin: ['picture'],
+  bokeh: ['matte'], moves: ['picture'], camoverlay: ['matte'], graphics: ['cut'], captions: ['cut'], sfx: ['audio'],
+  render: ['audio', 'bokeh', 'camoverlay', 'graphics', 'captions'], qa: ['render'], package: ['render'],
+  thumbnails: ['render'], shorts: ['render'],
+};
 const laneOf = (stage) => MOCK_LANES[stage] ?? 'local-cpu';
+const depsFor = (stages) => {
+  const selected = new Set(stages);
+  const ancestors = (stage, found = new Set()) => {
+    for (const dep of MOCK_DEPS[stage] ?? []) if (!found.has(dep)) ancestors(dep, found.add(dep));
+    return found;
+  };
+  return Object.fromEntries(stages.map((stage) => [stage, [...ancestors(stage)].filter((dep) => selected.has(dep)).sort()]));
+};
 function schedFields(e) {
-  if (!SCHED || e.type !== 'progress' || !e.stage) return e;
+  if (!SCHED) return e;
+  if (e.type === 'run_start') return { ...e, deps: depsFor(e.stages) };
+  if (e.type !== 'progress' || !e.stage) return e;
   return { ...e, lane: laneOf(e.stage), waits_on: [] };
 }
 function schedStatus(st) {
   if (!SCHED) return st;
   const stages = {};
   for (const [n, v] of Object.entries(st.stages ?? {})) stages[n] = { ...v, lane: laneOf(n), waits_on: MOCK_WAITS[n] ?? [] };
-  return { ...st, stages };
+  return { ...st, stages, schedule: { mode: 'dag', deps: depsFor(Object.keys(stages)) } };
 }
 // ---------------------------------------------------------------- routes
 const routes = [];
