@@ -567,3 +567,31 @@ def test_a_partly_kept_sentence_degrades_to_a_drop(tmp_path):
     edl = build_edl(ctx)
     assert not edl["reject"]
     assert 1 in edl["kept_sentences"] or any("only partly kept" in w for w in edl["warnings"])
+
+
+def test_floor_ignores_digital_silence():
+    e = env_of(10.0, [(5.0, 9.0)], floor=-50.0)
+    e[:300] = -180.0  # a black card: digital silence
+    assert edges.floor_db(e) == pytest.approx(-50.0)
+
+
+def test_the_tail_stops_before_cut_speech_that_starts_earlier_than_its_word_time():
+    w = words_of([("Hello", 1.0, 1.4), ("there.", 1.5, 2.0), ("And", 3.3, 3.5), ("so", 3.6, 4.0)], aligned=False)
+    s = sentences_from_words(w)
+    e = env_of(6.0, [(1.0, 2.05), (2.8, 4.0)])  # the next speech really starts at 2.8, its word time says 3.3
+    pieces = build_pieces(w, {0}, s, E)
+    info = edges.fit_edges(
+        pieces,
+        w,
+        {0},
+        s,
+        e,
+        edges.floor_db(e),
+        duration=6.0,
+        scene_starts=[],
+        lead_in=0.8,
+        tail=0.7,
+        post_roll=0.45,
+        forbidden=[(3.3, 4.0)],
+    )
+    assert pieces[0]["src1"] <= 2.8 - 0.03 + 1e-9 and info["tail_s"] > 0.5

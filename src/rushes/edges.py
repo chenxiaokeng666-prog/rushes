@@ -27,6 +27,7 @@ from typing import Protocol
 import numpy as np
 
 HOP = 0.01  # envelope frame (s)
+DIGITAL_SILENCE = -90.0  # frames under this are digital silence (a black card), not a quiet room
 FLOOR_MIN = -70.0  # the quiet level is never taken lower than this (digital silence reads -180)
 VOICED_DB = 6.0  # voiced = floor + this
 FRAGMENT_DB = 10.0  # a fragment's voice is still this far over the floor at the source edge
@@ -45,7 +46,9 @@ def floor_db(env: np.ndarray) -> float:
     voiced nearly throughout (the 10th percentile within 10 dB of a median over -45 dBFS), never below ``FLOOR_MIN``."""
     if len(env) == 0:
         return FLOOR_MIN
-    x = np.maximum(np.asarray(env, dtype=float), FLOOR_MIN)
+    x = np.asarray(env, dtype=float)
+    live = x[x > DIGITAL_SILENCE]  # a black card's digital silence says nothing about the room's noise floor
+    x = np.maximum(live if len(live) >= len(x) // 10 else x, FLOOR_MIN)
     p10, med = float(np.percentile(x, 10)), float(np.median(x))
     return max(FLOOR_MIN, p10 if med - p10 >= 10.0 or med <= -45.0 else med - 25.0)
 
@@ -293,12 +296,15 @@ def fit_edges(
     p0, pn = pieces[0], pieces[-1]
     w0 = next((w for w in kw if w["t1"] > p0["src0"]), kw[0])
     scene = max((x for x in scene_starts if x <= w0["t0"] + 0.01), default=0.0)
-    lo = max([scene, 0.0] + [b + 0.03 for _a, b in forbidden if b <= w0["t0"]])
+    lo = max([scene, 0.0] + [voice_end(env, b, floor, hop=hop) + 0.03 for _a, b in forbidden if b <= w0["t0"]])
     onset = onset_back(env, w0["t0"], floor, lo=lo, hop=hop)
     p0["src0"] = max(lo, min(p0["src0"], onset - lead_in))
     wl = kw[-1]
     ve = voice_end(env, wl["t1"], floor, hi=duration, hop=hop)
-    hi = min([duration] + [a - 0.03 for a, _b in forbidden if a >= wl["t1"] - 1e-6])
+    # cut speech after the last word starts where the voice does (its word time can run late): walk back to it, but
+    # never into the voice that ends the last word
+    nxt_cut = [onset_back(env, a, floor, lo=ve, hop=hop) for a, _b in forbidden if a >= wl["t1"] - 1e-6]
+    hi = min([duration] + [max(ve, a - 0.03) for a in nxt_cut])
     pn["src1"] = min(hi, max(pn["src1"], ve + max(post_roll, tail)))
     nxt = words[wl["i"] + 1] if wl["i"] + 1 < len(words) else None
     text = next((s["text"] for s in sents if s["id"] == sent_of[wl["i"]]), "")
