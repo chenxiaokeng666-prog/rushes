@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from rushes.artifacts import read_artifact, write_artifact
 from rushes.engines.matte import write_alpha
@@ -273,6 +275,103 @@ def test_composite_is_bounded_when_the_old_background_is_wrong():
     assert (out >= 0.85 * 0.85 - 1e-6).all() and (out <= 0.15 + 0.85 * 0.85 + 1e-6).all()
 
 
+def test_planar_composite_matches_bokeh2_with_stated_soft_edge_tolerance():
+    """bokeh/3 deliberately moves the edge equation into stored YUV and omits bokeh/2's RGB clamp/refinement.  On a
+    small synthetic speaker it stays within 14 stored 8-bit levels at the soft edge; 99 % of all samples are exact."""
+    from rushes.picture.bokeh import composite_yuv, edge_composite_reference, layered_blur
+    from rushes.picture.yuv import layout, rgb_to_yuv, splice
+
+    frame8, a = _frame(8)
+    frame = frame8.astype(np.float32) / 255.0
+    plate = (_background(8) / 255.0).astype(np.float32)
+    blurred = layered_blur(plate, None, 0.8 * 0.0125 * W)
+    lay = layout("yuv420p")
+    assert lay is not None
+    base = rgb_to_yuv(frame, "bt709", "tv", lay)
+    reference, _ = edge_composite_reference(frame, a, blurred, plate)
+    old = splice(rgb_to_yuv(reference, "bt709", "tv", lay), base, a >= 1.0, lay)
+    new = composite_yuv(base, a, blurred, plate, (W, H), "bt709", "tv", lay, keep=a >= 1.0)
+    delta = np.concatenate([np.abs(x.astype(np.int16) - y.astype(np.int16)).ravel() for x, y in zip(old, new)])
+    assert delta.max() <= 14
+    assert np.percentile(delta, 99) == 0
+
+
+@settings(max_examples=30, deadline=None)
+@given(
+    alpha=st.floats(min_value=0.1, max_value=0.95, allow_nan=False, allow_infinity=False),
+    foreground=st.floats(min_value=0.15, max_value=0.85, allow_nan=False, allow_infinity=False),
+    old_bg=st.floats(min_value=0.1, max_value=0.9, allow_nan=False, allow_infinity=False),
+    new_bg=st.floats(min_value=0.1, max_value=0.9, allow_nan=False, allow_infinity=False),
+)
+def test_planar_composite_edge_band_recovers_the_premultiplied_foreground(alpha, foreground, old_bg, new_bg):
+    """On every soft-band alpha, the YUV fast path obeys I=aF+(1-a)Bold -> aF+(1-a)Bnew to quantisation."""
+    from rushes.picture.bokeh import composite_yuv
+    from rushes.picture.yuv import layout, rgb_to_yuv
+
+    shape = (8, 8, 3)
+    a = np.full(shape[:2], alpha, np.float32)
+    old = np.full(shape, old_bg, np.float32)
+    new = np.full(shape, new_bg, np.float32)
+    source = np.full(shape, alpha * foreground + (1.0 - alpha) * old_bg, np.float32)
+    expected = np.full(shape, alpha * foreground + (1.0 - alpha) * new_bg, np.float32)
+    lay = layout("yuv444p")
+    assert lay is not None
+    base = rgb_to_yuv(source, "bt709", "tv", lay)
+    got = composite_yuv(base, a, new, old, (8, 8), "bt709", "tv", lay)
+    want = rgb_to_yuv(expected, "bt709", "tv", lay)
+    assert max(int(np.abs(x.astype(np.int16) - y.astype(np.int16)).max()) for x, y in zip(got, want)) <= 2
+
+
+def test_planar_composite_keeps_constant_regions_exact():
+    from rushes.picture.bokeh import composite_yuv
+    from rushes.picture.yuv import layout, rgb_to_yuv
+
+    a = np.zeros((16, 32), np.float32)
+    a[:, 12:20] = np.linspace(0.02, 0.99, 8, dtype=np.float32)
+    a[:, 20:] = 1.0
+    frame = np.full((16, 32, 3), [0.7, 0.3, 0.2], np.float32)
+    old = np.full_like(frame, [0.2, 0.4, 0.6])
+    new = np.full_like(frame, [0.1, 0.2, 0.3])
+    lay = layout("yuv444p")
+    assert lay is not None
+    base = rgb_to_yuv(frame, "bt709", "tv", lay)
+    out, background = composite_yuv(base, a, new, old, (32, 16), "bt709", "tv", lay, keep=a >= 1.0, return_background=True)
+    assert np.array_equal(out[0][a < 0.02], background[0][a < 0.02])
+    assert np.array_equal(out[0][a >= 1.0], base[0][a >= 1.0])
+
+
+def test_planar_composite_clamps_changed_samples_to_tv_range():
+    """A limited-range composite may not create superblack/superwhite luma or chroma in its changed region."""
+    from rushes.picture.bokeh import composite_yuv
+    from rushes.picture.yuv import layout
+
+    lay = layout("yuv444p")
+    assert lay is not None
+    shape = (8, 8)
+    alpha = np.full(shape, 0.5, np.float32)
+    base = tuple(np.full(shape, value, np.uint8) for value in (255, 255, 0))
+    new = tuple(np.full(shape, value, np.uint8) for value in (235, 240, 16))
+    old = tuple(np.full(shape, value, np.uint8) for value in (16, 16, 240))
+    y, u, v = composite_yuv(
+        base, alpha, np.zeros((*shape, 3)), np.zeros((*shape, 3)), (8, 8), "bt709", "tv", lay, backgrounds=(new, old)
+    )
+    assert 16 <= int(y.min()) <= int(y.max()) <= 235
+    assert 16 <= int(u.min()) <= int(u.max()) <= 240
+    assert 16 <= int(v.min()) <= int(v.max()) <= 240
+
+
+def test_grain_clamps_luma_to_tv_range():
+    from rushes.picture.yuv import layout
+    from rushes.stages.bokeh import _grain_luma
+
+    lay = layout("yuv420p")
+    assert lay is not None
+    y = np.array([[16, 235]], np.uint8)
+    grain = np.array([[-100.0, 100.0]], np.float32)
+    got = _grain_luma(y, grain, "tv", lay)
+    assert got.tolist() == [[16, 235]]
+
+
 def _pocket_scene():
     """A bright wall (0.9), a mid-grey subject (alpha 1, 0.5) on the right, a 3 px dark chair strip (0.05) in the
     background right next to the subject's soft edge, and a dark pocket in the edge band: alpha 0.15 over the chair."""
@@ -304,6 +403,64 @@ def test_band_range_gate_catches_a_dark_pocket():
     out, _ = edge_composite(I, a, B_new, plate_bg)
     bad, total, clipped = band_range(out, a, B_new, raw=out, frame=I)
     assert (bad + clipped) / total <= 1e-4
+
+
+def test_band_range_luma_accounts_for_stored_luma_rounding_only():
+    """A code-value tie is not a range failure, but a real excursion beyond that rounding uncertainty still is."""
+    from rushes.picture.bokeh import EDGE_LO, RANGE_TOL, band_range_luma
+
+    a = np.full((32, 64), EDGE_LO, np.float32)
+    source = np.full_like(a, 0.4)
+    blurred = np.full_like(a, 0.4)
+    quantum = 1.0 / 219.0
+    tied = np.full_like(a, 0.4 + RANGE_TOL + quantum)
+    assert band_range_luma(tied, a, blurred, source, quantum=quantum)[0] == 0
+    outside = tied + np.float32(1e-4)
+    assert band_range_luma(outside, a, blurred, source, quantum=quantum)[0] == a.size
+
+
+def test_band_range_luma_reports_clipped_band_pixels():
+    from rushes.picture.bokeh import EDGE_LO, band_range_luma
+
+    a = np.full((32, 64), EDGE_LO, np.float32)
+    luma = np.full_like(a, 0.4)
+    clipped = np.zeros_like(a, bool)
+    clipped[10:12, 20:23] = True
+    bad, total, n_clipped = band_range_luma(luma, a, luma, luma, clipped=clipped)
+    assert total == a.size and bad == n_clipped == 6
+
+
+def test_band_range_proxy_uses_the_stored_matrix_luma():
+    """BT.601 red is about 0.299 luma, not Rec.709's 0.213; QA uses the already matrix-coded background plane."""
+    from rushes.picture.bokeh import composite_yuv_backgrounds
+    from rushes.picture.yuv import layout
+    from rushes.stages.bokeh import _qa_luma_planes
+
+    lay = layout("yuv444p")
+    assert lay is not None
+    red = np.zeros((8, 16, 3), np.float32)
+    red[..., 0] = 1.0
+    backgrounds = composite_yuv_backgrounds(red, red, (16, 8), "bt601", "tv", lay)
+    alpha = np.full((8, 16), 0.5, np.float32)
+    out, source, background, qa_alpha, qa_clipped = _qa_luma_planes(
+        backgrounds[0][0], backgrounds[0][0], backgrounds[0][0], alpha, None, (8, 4), "tv", lay
+    )
+    assert np.allclose(out, (81 - 16) / 219, atol=1 / 219)
+    assert np.array_equal(source, out) and np.array_equal(background, out)
+    assert qa_alpha.shape == qa_clipped.shape == (4, 8) and not qa_clipped.any()
+
+
+def test_bokeh_pool_pending_count_scales_with_frame_layout(monkeypatch):
+    from rushes.picture.yuv import layout
+    from rushes.stages import bokeh
+
+    yuv420 = layout("yuv420p")
+    yuv444 = layout("yuv444p10le")
+    assert yuv420 is not None and yuv444 is not None
+    monkeypatch.setattr(bokeh, "frame_workers", lambda: 6)
+    monkeypatch.setattr(bokeh.hardware, "mem_headroom_bytes", lambda: 64 * 2**30)
+    assert bokeh._pool_limits((1920, 1080), (960, 540), yuv420) == (6, 12)
+    assert bokeh._pool_limits((7680, 4320), (960, 540), yuv444) == (6, 1)
 
 
 def test_refine_alpha_keeps_a_dark_edge_the_matte_missed():
