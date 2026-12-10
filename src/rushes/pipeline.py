@@ -225,6 +225,18 @@ class Ctx:
     events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
     no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
 
+    def __post_init__(self) -> None:
+        """Per-take profile values (edits.json ``profile``, written by ``rushes feedback apply`` or by hand) are
+        layered over the profile here, so every command on this take (run, status, signoff, review-pack) sees the same
+        values and the stage keys follow them through the normal cache."""
+        f = Path(self.take) / "edits.json"
+        if f.exists():
+            values = read_artifact(f, "edits").get("profile") or {}
+            if values:
+                from .profiles import with_take_values  # noqa: PLC0415
+
+                self.profile = with_take_values(self.profile, values, "edits.json")
+
     @property
     def engines(self) -> "Engines":
         """``ctx.engines.select(family)``: profile picks the engine, licence gate applies, hardware picks the backend."""
@@ -299,7 +311,7 @@ def _engine_fp(ctx: Ctx, st: Stage) -> str | None:
     if not st.engine or not stage_enabled(ctx, st):
         return None
     try:
-        bound = ctx.engines.select(st.engine)
+        bound = ctx.engines.select(st.engine, probe=True)  # never waits for (or fails on) a busy remote worker
         fp = bound.fingerprint()
         changed = bound.resolved_changes(ctx)  # "auto" values as resolved for the backend in front (remote included)
         return f"{fp}:{json.dumps(changed, sort_keys=True)}" if changed else fp
@@ -540,6 +552,9 @@ def run(ctx: Ctx, start: str | None = None, stop: str | None = None, force: bool
         ctx.events.refused(ctx.outdir, names, e, take=str(ctx.take), profile=ctx.profile.name)
         raise
     try:
+        from .draft_held import promote_held  # noqa: PLC0415 - out/ files a draft held back (v0.3 R1)
+
+        promote_held(ctx)
         return _run(ctx, start, stop, force, only)
     finally:
         lock.__exit__(None, None, None)

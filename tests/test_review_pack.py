@@ -4,11 +4,12 @@
 import copy
 import json
 import os
+import random
 import re
 
 import jsonschema
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
 from rushes import review_pack as rp
@@ -339,14 +340,39 @@ def _move_anchor(inp: dict, what: str, i: int) -> dict:
         sid = q["edl"]["cut_sentences"][i]
         q["sentences"][sid] = {**q["sentences"][sid], "t0": q["sentences"][sid]["t0"] + 0.01}
     elif what == "overlay":  # starts a frame later
-        o = q["overlays"][i]
-        o["out0"] = round(o["out0"] + 1 / q["edl"]["out_fps"], 6)
+        # On the frame grid, not out0 + 1/fps: the render (render/windows.py) and the pack put an overlay on frame
+        # round(out0 * fps), and a piece's out0 can sit on a half frame (24 fps placed at 30 fps: 2.25 s = frame 67.5).
+        # There out0 + 1/fps rounds to the same frame 68, so the overlay shows on the same frames: not a real move.
+        o, fps = q["overlays"][i], q["edl"]["out_fps"]
+        o["out0"] = round((round(o["out0"] * fps) + 1) / fps, 6)
     return q
 
 
+def _take(spans: list[tuple[float, float]], ends: list[int]) -> tuple[list[dict], list[dict]]:
+    """Words and sentences from explicit (t0, t1) spans; ``ends`` are the last word index of each sentence."""
+    words = [{"w": "alpha" + ("." if i in ends else ""), "t0": a, "t1": b, "i": i} for i, (a, b) in enumerate(spans)]
+    sents, w0 = [], 0
+    for sid, w1 in enumerate(ends):
+        text = " ".join(w["w"] for w in words[w0 : w1 + 1])
+        sents.append({"id": sid, "w0": w0, "w1": w1, "t0": spans[w0][0], "t1": spans[w1][1], "text": text})
+        w0 = w1 + 1
+    return words, sents
+
+
+# Hypothesis counterexample: a 24 fps take rendered at 30 fps puts piece 2's start (the overlay's out0) on a half
+# output frame, 2.25 s = frame 67.5. A move of exactly 1/30 s rounded to the same frame 68 (render/windows.py).
+_HALF_FRAME_OVERLAY = _take(
+    [(0.37, 0.493), (0.543, 0.666), (1.316, 1.439), (1.489, 1.612), (1.662, 1.785), (1.835, 1.958), (2.008, 2.131)]
+    + [(2.781, 3.234), (3.284, 3.737), (4.387, 4.51), (4.56, 4.683), (5.333, 5.456), (5.506, 5.629)]
+    + [(6.279, 6.402), (6.452, 6.575)],
+    [1, 6, 8, 10, 12, 14],
+) + (7.225, 24.0, 30.0, [1, 2, 3], [], [2])
+
+
 @settings(max_examples=100, deadline=None)
-@given(edits(), st.sampled_from(ANCHOR_MOVES), st.data())
-def test_perturb_one_anchor_only_its_id_changes(e, what, data):
+@given(edits(), st.sampled_from(ANCHOR_MOVES), st.integers(0, 50))
+@example(e=_HALF_FRAME_OVERLAY, what="overlay", k=0)
+def test_perturb_one_anchor_only_its_id_changes(e, what, k):
     base = build_inputs(e)
     src = {
         "caption": base["cues"][:-1],  # never the last cue: its successor word must exist
@@ -356,7 +382,7 @@ def test_perturb_one_anchor_only_its_id_changes(e, what, data):
         "overlay": base["overlays"],
     }[what]
     assume(src)
-    i = data.draw(st.integers(0, len(src) - 1))
+    i = k % len(src)  # an index, not st.data(), so the counterexample above can be pinned with @example
     if what == "caption":
         assume(base["cues"][i]["w0"] < base["cues"][i]["w1"])  # the next word is in the same cue
     a, b = pack(**base), pack(**_move_anchor(base, what, i))
@@ -416,8 +442,45 @@ def test_editing_a_decision_keeps_its_id_and_changes_its_rev(e, what, data):
     assert len(changed) == 1 and changed[0].split(":")[0] == what.split("-")[0]
 
 
+def _said_take(spans):
+    """Words and sentences of a take: ``spans`` lists each sentence's (start, words) and words are 0.123 s long with
+    0.05 s gaps (as ``make_take`` makes them)."""
+    words, sents = [], []
+    for sid, (t0, ws) in enumerate(spans):
+        w0 = len(words)
+        for k, w in enumerate(ws.split()):
+            a = round(t0 + k * 0.173, 3)
+            words.append({"w": w, "t0": a, "t1": round(a + 0.123, 3), "i": len(words)})
+        text = " ".join(w["w"] for w in words[w0:])
+        sents.append({"id": sid, "w0": w0, "w1": len(words) - 1, "t0": t0, "t1": words[-1]["t1"], "text": text})
+    return words, sents
+
+
+# found on main: cue 0 and three more cues on its start word, cue 0 shuffled to index 1 and a duplicate at index 10;
+# the duplicates were ordered by their ordinal's JSON text, where [.., 10] sorts before [.., 1]
+_TWO_DIGIT_ORDINALS = (
+    *_said_take(
+        [
+            (0.37, "alpha alpha."),
+            (1.316, "alpha alpha."),
+            (2.262, "alpha alpha."),
+            (3.208, "alpha alpha alpha alpha alpha charlie."),
+            (4.846, "alpha alpha alpha alpha alpha charlie."),
+            (6.484, "alpha alpha."),
+        ]
+    ),
+    7.43,
+    24.0,
+    24.0,
+    [0, 1, 2, 3, 4, 5],
+    [],
+    [],
+)
+
+
 @settings(max_examples=60, deadline=None)
 @given(edits(), st.integers(1, 3), st.randoms(use_true_random=False))
+@example(_TWO_DIGIT_ORDINALS, 3, random.Random(0))
 def test_ids_unique_and_independent_of_input_order(e, dup, rnd):
     base = build_inputs(e)
     extra = [dict(base["cues"][0], text=f"{base['cues'][0]['text']} {k}") for k in range(dup)]  # same start word
@@ -470,6 +533,17 @@ def test_identical_keys_are_numbered_by_their_ordinal_not_rev_or_position():
     rp.assign_ids(b, lambda e: "caption")
     by = lambda es: {e["_ord"][1]: e["id"] for e in es}  # noqa: E731
     assert by(a) == by(b) and by(a)["b"] == by(a)["a"] + "-2"
+
+
+def test_duplicate_ordinals_compare_as_numbers():
+    """Ordinals are compared value by value, numbers as numbers: [1] comes before [10] and [2], whatever the text."""
+    es = [{"key": [7], "rev": r, "_ord": o} for r, o in (("c", [0.5, 10]), ("a", [0.5, 1]), ("b", [0.5, 2]))]
+    rp.assign_ids(es, lambda e: "caption")
+    base = es[1]["id"]
+    assert [e["id"] for e in es] == [f"{base}-3", base, f"{base}-2"]
+    mixed = [{"key": [7], "rev": "x", "_ord": [1, None]}, {"key": [7], "rev": "y", "_ord": [1, "gfx-000"]}]
+    rp.assign_ids(mixed, lambda e: "caption")  # None and text in one place: no TypeError, a fixed order
+    assert mixed[1]["id"].endswith("-2")
 
 
 def _with_duplicates(base, n):
@@ -861,9 +935,10 @@ def test_review_pack_cli_json(tmp_path, capsys):
 
 
 def test_contract_lists_review_pack():
+    from rushes.cli import build_parser
     from rushes.contract import contract
 
-    c = contract()["commands"]["review-pack"]
+    c = contract(build_parser())["commands"]["review-pack"]
     assert {"--json", "--dest", "--out", "--profile"} <= set(c["flags"]) and c["positionals"] == ["take"] and c["tier"] == "beta"
 
 

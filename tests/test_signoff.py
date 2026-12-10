@@ -311,9 +311,10 @@ def test_run_cli_refuses_then_renders_once_signed(tmp_path, monkeypatch, capsys)
 
 
 def test_contract_lists_signoff():
+    from rushes.cli import build_parser
     from rushes.contract import contract
 
-    c = contract()["commands"]
+    c = contract(build_parser())["commands"]
     assert "signoff" in c and {"--note", "--sample", "--out", "--json"} <= set(c["signoff"]["flags"])
     assert c["signoff"]["positionals"] == ["action", "take"]
     assert "--no-signoff" in c["run"]["flags"]

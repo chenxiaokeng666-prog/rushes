@@ -160,3 +160,57 @@ def test_profile_validate_json_carries_the_warning(capsys):
     assert rc == 0 and env["ok"] is True and env["data"]["errors"] == []
     assert any("bokeh_band_range" in w for w in env["warnings"])
     assert env["data"]["warnings"] == env["warnings"]
+
+
+# ---- PF7: long-form loudness comes from the platform file --------------------------------------------------------------
+
+
+def test_loudness_target_from_the_platform_file():
+    """base says "platform": YouTube long-form resolves to the platform file's -14 LUFS / -1.0 dBTP, and explain names
+    the platform file as the source (no number duplicated in the profiles)."""
+    for name in ("base", "talking-head", "vlog", "screen-tutorial", "podcast-2cam"):
+        prof = P.load(name)
+        assert prof.get("audio.target_lufs") == -14.0, name
+        assert prof.get("qa.max_true_peak") == -1.0, name
+        assert prof.source["audio.target_lufs"].endswith("platforms/youtube.toml"), prof.source["audio.target_lufs"]
+    yt = tomllib.loads((P.BUILTIN / "platforms" / "youtube.toml").read_text())
+    assert yt["loudness_reference_lufs"] == -14.0 and yt["true_peak_dbtp"] == -1.0
+    assert tomllib.loads((P.BUILTIN / "base.toml").read_text())["audio"]["target_lufs"] == "platform"
+
+
+def test_explicit_loudness_wins_over_the_platform(tmp_path):
+    assert P.load("short-vertical").get("audio.target_lufs") == -14.0
+    prof = P.load("base", overrides=["audio.target_lufs=-16"])
+    assert prof.get("audio.target_lufs") == -16 and prof.source["audio.target_lufs"] == "--set"
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_platform_loudness_without_a_platform_falls_back_with_a_warning(tmp_path, capsys, monkeypatch, strict):
+    """No listed platform gives a loudness: -16 LUFS / -1.0 dBTP, a WARNING naming the fix, never a failure and never a
+    "platform" string left for a stage's float() (the non-strict load too)."""
+    import rushes.util
+
+    monkeypatch.setattr(rushes.util, "QUIET", False)
+    (tmp_path / "noplat.toml").write_text('platforms = ["vimeo"]\n')
+    prof = P.load("noplat", [str(tmp_path)], validate_it=strict)
+    assert prof.get("audio.target_lufs") == -16.0 and prof.get("qa.max_true_peak") == -1.0
+    assert prof.source["audio.target_lufs"].startswith("default")
+    err = capsys.readouterr().err
+    assert "WARNING" in err and "audio.target_lufs" in err and "Set audio.target_lufs to a number" in err
+
+
+def test_loudness_and_true_peak_come_from_the_same_platform(tmp_path):
+    """The platform that sets the LUFS also sets the TP gate; a later platform's TP is never mixed in."""
+    plats = tmp_path / "platforms"
+    plats.mkdir()
+    (plats / "loudonly.toml").write_text('name = "loudonly"\nloudness_reference_lufs = -15.0\n')
+    (tmp_path / "mix.toml").write_text('platforms = ["loudonly", "youtube"]\n')
+    prof = P.load("mix", [str(tmp_path)])
+    assert prof.get("audio.target_lufs") == -15.0
+    assert prof.get("qa.max_true_peak") == -1.0 and prof.source["qa.max_true_peak"].startswith("default")
+
+
+def test_platform_word_is_the_only_string_allowed(tmp_path):
+    (tmp_path / "bad.toml").write_text('[audio]\ntarget_lufs = "loud"\n')
+    errs = P.validate(P.load("bad", [str(tmp_path)], validate_it=False))
+    assert any("audio.target_lufs" in e for e in errs)

@@ -47,7 +47,7 @@ def test_cli_reference_doc_in_sync(capsys):
 
     from rushes.contract import contract_markdown
 
-    md = contract_markdown()
+    md = contract_markdown(build_parser())
     assert "| `run` | stable |" in md and "| `missing_tool` | 127 |" in md and "--confirm-public" in md
     doc = Path(__file__).resolve().parent.parent / "docs" / "reference" / "cli.md"
     assert doc.read_text() == md, "run: rushes contract --markdown > docs/reference/cli.md"
@@ -67,7 +67,7 @@ def test_run_json_failed_stage_has_fix(sample_run, capfd):
 
 
 def test_contract_lists_every_subcommand():
-    c = contract()
+    c = contract(build_parser())
     assert c["rushes_json"] == 1 and c["version"]
     sub = next(a for a in build_parser()._actions if a.choices and hasattr(a, "_name_parser_map"))
     for name, p in sub.choices.items():
@@ -246,3 +246,21 @@ def test_ctrl_c_under_json_emits_interrupted_envelope(tmp_path, monkeypatch, cap
     assert env["ok"] is False and env["error"]["kind"] == "interrupted" and env["command"] == "run"
     st = json.loads((out / "state.json").read_text())["stages"]["ingest"]
     assert st["status"] == "failed" and st["kind"] == "interrupted"  # not left "running"
+
+
+def test_contract_lists_draft():
+    c = contract(build_parser())["commands"]
+    assert c["draft"]["tier"] == "beta" and c["draft"]["positionals"] == ["take"]
+    assert {"--json", "--height", "--out", "--force", "--profile"} <= set(c["draft"]["flags"])
+    assert {"--tier", "--height"} <= set(c["run"]["flags"])  # additive flags on the stable run command
+
+
+def test_stage_fingerprints_leave_out_the_cli():
+    """A stage key holds the code of its module and what it imports: never the CLI (and through it the draft tier), so
+    editing a command's flags or the draft renderer re-keys no stage."""
+    from rushes.cache import fingerprint_modules
+
+    for stage in ("ingest", "cut", "render", "shorts"):
+        mods = fingerprint_modules(f"rushes.stages.{stage}")
+        assert "rushes.cli" not in mods and "rushes.draft" not in mods, stage
+    assert len(fingerprint_modules("rushes.stages.ingest")) <= 30  # 24 at v0.3 R1 (58 with the CLI edge)

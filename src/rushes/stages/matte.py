@@ -43,9 +43,10 @@ import numpy as np
 
 from ..artifacts import read_artifact, write_artifact
 from ..cache import hashes_memo, rush_hash
-from ..engines.matte import COARSE_MATTES, TAIL_CLONE, MatteReq, decode_range, read_alpha, release_models, write_alpha
+from ..engines.matte import TAIL_CLONE, MatteReq, decode_range, read_alpha, release_models, write_alpha
 from ..media import fps_rational, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
+from ..profiles import COARSE_MATTES
 from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
 from ..timeline import load_pieces, output_fps
 from ..util import log

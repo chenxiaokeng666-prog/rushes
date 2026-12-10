@@ -1,6 +1,7 @@
 """End-to-end: the CC0 sample take through every stage on CPU, then the cache behaviour."""
 
 import json
+import os
 from pathlib import Path
 
 import jsonschema
@@ -19,8 +20,10 @@ pytestmark = [pytest.mark.e2e, pytest.mark.skipif(not has_ffmpeg(), reason="need
 def test_sample_take_end_to_end(sample_run):
     out = sample_run.out
     assert sample_run.rc == 0 and sample_run.envelope["ok"], sample_run.envelope.get("error")
-    # DoD v0.2: the sample take end to end on CPU in <= 120 s on CI (the session run, under the suite's own load)
-    assert 0 < sample_run.seconds <= 120.0, f"sample take took {sample_run.seconds:.1f} s"
+    # DoD v0.2: the sample take end to end on CPU in <= 120 s on CI (the session run, under the suite's own load).
+    # RUSHES_E2E_BUDGET_S raises the limit on a shared, already loaded machine; CI never sets it.
+    budget = float(os.environ.get("RUSHES_E2E_BUDGET_S", "120"))
+    assert 0 < sample_run.seconds <= budget, f"sample take took {sample_run.seconds:.1f} s (budget {budget:.0f} s)"
     qa = json.loads((out / "out" / "qa.json").read_text())
     assert qa["pass"], qa["failed"]
     edl = json.loads((out / "work" / "edl.json").read_text())
@@ -29,6 +32,13 @@ def test_sample_take_end_to_end(sample_run):
     assert sum(p["f1"] - p["f0"] for p in edl["pieces"]) == round(edl["runtime"] * edl["out_fps"])
     assert count_frames(out / "out" / "master.mp4") == sum(p["f1"] - p["f0"] for p in edl["pieces"])  # frame-exact master
     assert qa["gates"]["frame_count"]
+    # PF7/PF8: YouTube long-form loudness from the platform file, measured on the delivered master; stereo AAC
+    from rushes.media import audio_streams, probe
+
+    loud = qa["info"]["loudness"]
+    assert loud["target"] == -14.0 and abs(loud["I"] - -14.0) <= 0.5 and loud["TP"] <= -1.0, loud
+    a = audio_streams(probe(out / "out" / "master.mp4"))[0]
+    assert int(a["channels"]) == 2 and a["codec_name"] == "aac", a
     assert edl["runtime"] < edl["source_duration"] * 0.75  # pauses, retakes, filler and editor talk removed
     assert {2, 4, 6} <= set(edl["cut_sentences"])  # the false start, "Um." and "let me say that again"
     meta = json.loads((out / "out" / "meta.json").read_text())

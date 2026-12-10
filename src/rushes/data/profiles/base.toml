@@ -15,6 +15,8 @@ quality = 20
 max_memory_gb = 0
 remote = "auto"
 remote_families = []
+remote_busy = "wait"
+remote_wait_max = 1800
 
 [plugins]
 allow = []
@@ -108,7 +110,7 @@ morph_s = 0.35
 shadow = true
 
 [audio]
-target_lufs = -16.0
+target_lufs = "platform"     # the first listed platform's loudness_reference_lufs (youtube: -14)
 true_peak = -1.5
 highpass = 70.0
 denoise = "auto"
@@ -124,6 +126,9 @@ deesser = true
 duck_db = 12.0
 duck_attack = 0.05
 duck_release = 0.5
+duck_hold = 1.2
+joins = "crossfade"
+crossfade_ms = 10.0
 
 [matte]
 enabled = false
@@ -183,7 +188,7 @@ halo_above = 150
 width = 1920
 height = 1080
 fps = 0.0
-audio_bitrate = "320k"
+audio_bitrate = "384k"
 intro = ""
 outro = ""
 export_timeline = true
@@ -192,7 +197,7 @@ keep_mezzanine = false
 
 [qa]
 loudness_tolerance = 1.0
-max_true_peak = -1.0
+max_true_peak = "platform"   # the first listed platform's true_peak_dbtp (youtube: -1.0)
 max_black = 0.5
 max_freeze = 0.0
 av_sync_ms = 100.0
