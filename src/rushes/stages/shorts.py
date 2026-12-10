@@ -46,7 +46,7 @@ from ..shorts_layout import caption_band, place_overlays, safe_box
 from ..shorts_reframe import crop_path, crop_y, sendcmd_lines
 from ..timeline import frame_pieces, from_dicts, output_fps
 from ..util import log, norm_words
-from .captions import build_subs, caption_cfg, chunk_words, faces_in_output
+from .captions import build_subs, caption_cfg, chunk_words, faces_in_output, reading_rules
 from .cut import out_time
 from .picture import fit_chain
 
@@ -288,11 +288,12 @@ def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
     colour = output_colour(video_stream(probe(ing["main"])))
     boxes = redact_mod.load(ctx)
     src_size = redact_mod.frame_size(ing["main"]) if boxes else (0, 0)
-    sub = []
+    sub, joins = [], []  # joins: the short's own cuts in its output time (the master's pieces run back to back)
     for p in edl["pieces"]:
         a, b = max(p["out0"], T0), min(p["out1"], T1)
         if b - a > 0.04:
             sub.append({"src0": p["src0"] + a - p["out0"], "src1": p["src0"] + b - p["out0"]})
+            joins.append(b - T0)
     cfg = caption_cfg(
         ctx,
         W,
@@ -306,7 +307,10 @@ def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
         },
     )
     ass = ctx.w(f"short{k}.ass")
-    build_subs(chunk_words(_caption_words(ctx, T0, T1), 18, 2), cfg, W, H).save(str(ass))
+    rules, rt = reading_rules(cfg["captions"], ing["fps"]), T1 - T0  # this fit renders at the ingest rate
+    build_subs(chunk_words(_caption_words(ctx, T0, T1), 18, 2, rules, joins[:-1], rt), cfg, W, H, rules=rules, runtime=rt).save(
+        str(ass)
+    )
     fps = ing["fps"]
     fd = ctx.p("brand_values.font_dir")
     main_off = float(ing.get("offsets", {}).get("main", 0.0))
@@ -418,7 +422,11 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     )
     cfg["captions"]["position"] = band["baseline"]
     ass = ctx.w(f"short{k}.ass")
-    build_subs(chunk_words(_caption_words(ctx, T0, S1 / f), CAP_CHARS, 2), cfg, W, H, cx=band["cx"]).save(str(ass))
+    rules, rt = reading_rules(cfg["captions"], f), N / f  # cue edges on the Short's own (output) frames
+    joins = [c / f for c in cuts if 0 < c < N]  # the edit's cuts inside the Short
+    words = _caption_words(ctx, T0, S1 / f)
+    subs = build_subs(chunk_words(words, CAP_CHARS, 2, rules, joins, rt), cfg, W, H, rules=rules, runtime=rt, cx=band["cx"])
+    subs.save(str(ass))
     src_pix = video_stream(probe(ing["main"])).get("pix_fmt")
     enc = mezzanine_encoder("ffv1", mezzanine_pix_fmt(src_pix))
     sources = WindowSources(
@@ -433,8 +441,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
         fit="pad",
         fontsdir=ctx.p("brand_values.font_dir") or None,
         colour=colour,
-        base_size=(sw, sh),
-        moves=[],  # Shorts ignore work/moves.json (the PF6 ruling): the master's pre-move picture, reframed here
+        base_size=(sw, sh),  # no camera moves: Shorts ignore work/moves.json (the base picture, reframed here)
         post=post,
     )
     boxes = redact_mod.load(ctx)
