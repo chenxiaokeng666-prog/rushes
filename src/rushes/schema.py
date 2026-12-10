@@ -35,7 +35,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "max_memory_gb": (
             F,
-            "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM).",
+            "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower).",
             {"minimum": 0},
         ),
         "remote": (

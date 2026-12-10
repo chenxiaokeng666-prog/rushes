@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import types
+from pathlib import Path
 
 import pytest
 from hypothesis import given
@@ -238,6 +239,80 @@ def test_memory_detection_respects_cgroup_limit(tmp_path, monkeypatch):
     assert hardware.total_ram_gb(str(tmp_path)) == pytest.approx(4.0)
     (tmp_path / "memory.max").write_text("max")  # unlimited: host RAM
     assert hardware.total_ram_gb(str(tmp_path)) == pytest.approx(64.0)
+
+
+def _cgroup_tree(tmp_path, levels: dict[str, dict[str, str]], path: str = "/a/b/c"):
+    """A fake cgroup v2 mount under tmp_path/cg with ``levels`` {relpath: {file: text}} and a /proc/self/cgroup."""
+    root = tmp_path / "cg"
+    (root / path.strip("/")).mkdir(parents=True, exist_ok=True)
+    for rel, files in levels.items():
+        d = root / rel.strip("/") if rel.strip("/") else root
+        d.mkdir(parents=True, exist_ok=True)
+        for name, text in files.items():
+            (d / name).write_text(text + "\n")
+    proc = tmp_path / "proc-self-cgroup"
+    proc.write_text(f"0::{path}\n")
+    return str(proc), str(root)
+
+
+GB = 1024**3
+
+
+def test_cgroup_limit_walks_up_and_takes_the_lowest_of_max_and_high(tmp_path):
+    proc, root = _cgroup_tree(
+        tmp_path,
+        {
+            "": {"memory.max": "max"},  # the root has no limit files on a real host; "max" means none either
+            "a": {"memory.max": str(26 * GB), "memory.high": str(22 * GB)},
+            "a/b": {"memory.max": "max", "memory.high": "max"},
+            "a/b/c": {"memory.max": str(30 * GB)},
+        },
+    )
+    gb, where = hardware.cgroup_limit_gb(proc, root)
+    assert gb == pytest.approx(22.0) and where.endswith("/a/memory.high")
+
+
+def test_cgroup_limit_none_when_unlimited_or_absent(tmp_path):
+    proc, root = _cgroup_tree(tmp_path, {"a/b/c": {"memory.max": "max", "memory.high": "max"}})
+    assert hardware.cgroup_limit_gb(proc, root) is None
+    assert hardware.cgroup_limit_gb(str(tmp_path / "no-such-proc"), str(tmp_path / "no-such-root")) is None
+
+
+def test_cgroup_limit_ignores_v1_lines_and_reads_the_v2_one(tmp_path):
+    proc, root = _cgroup_tree(tmp_path, {"x/y": {"memory.high": str(3 * GB)}}, path="/x/y")
+    Path(proc).write_text("12:memory:/legacy\n0::/x/y\n")
+    assert hardware.cgroup_limit_gb(proc, root)[0] == pytest.approx(3.0)
+
+
+def test_budget_inside_a_cgroup_is_sixty_percent_of_the_cgroup_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(hardware.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(hardware.os, "sysconf", lambda k: {"SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": 64 * GB // 4096}[k])
+    proc, root = _cgroup_tree(tmp_path, {"a": {"memory.high": str(10 * GB)}})
+    monkeypatch.setattr(hardware, "PROC_CGROUP", proc)
+    monkeypatch.setattr(hardware, "CGROUP_ROOT", root)
+    assert hardware.total_ram_gb() == pytest.approx(10.0)
+    assert hardware.max_memory_gb(0) == pytest.approx(6.0)
+    assert hardware.memory_source()[1].endswith("/a/memory.high")
+    big = _cgroup_tree(tmp_path / "big", {"a": {"memory.max": str(128 * GB)}})  # a limit above the host: the host wins
+    monkeypatch.setattr(hardware, "PROC_CGROUP", big[0])
+    monkeypatch.setattr(hardware, "CGROUP_ROOT", big[1])
+    assert hardware.total_ram_gb() == pytest.approx(64.0)
+    assert hardware.memory_source()[1] == "host RAM"
+
+
+def test_doctor_names_the_cgroup_behind_the_budget(capsys, monkeypatch):
+    monkeypatch.setattr(hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, tools={"ffmpeg": "/x/ffmpeg"}, python={}))
+    monkeypatch.setattr(hardware, "memory_source", lambda *a: (10.0, "cgroup /sys/fs/cgroup/a/memory.high"))
+    main(["doctor", "--json"])
+    env = json.loads(capsys.readouterr().out)
+    assert env["data"]["max_memory_gb"] == pytest.approx(6.0)
+    assert env["data"]["memory_limit"] == {"gb": 10.0, "source": "cgroup /sys/fs/cgroup/a/memory.high"}
+    monkeypatch.setattr(
+        hardware, "detect", lambda probe_encoders=True: dict(CPU_ONLY, ffmpeg={"present": False}, tools={}, python={}, node="")
+    )
+    main(["doctor"])
+    out = capsys.readouterr().out
+    assert "memory budget per stage: 6.0 GB" in out and "cgroup /sys/fs/cgroup/a/memory.high" in out
 
 
 def test_memory_detection_falls_back_and_logs(monkeypatch):

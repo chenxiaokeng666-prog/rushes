@@ -327,8 +327,50 @@ def _read_int(path: str) -> int | None:
         return None
 
 
-def total_ram_gb(cgroup_root: str = "/sys/fs/cgroup") -> float:
-    """Physical RAM in GB (Linux: also capped by a cgroup v2 `memory.max` / v1 limit); 8 GB, logged, when unknown."""
+def cgroup_limit_gb(proc_cgroup: str | None = None, root: str | None = None) -> tuple[float, str] | None:
+    """The memory limit of this process's cgroup v2 in GB and the file it comes from, or None (no limit, not Linux,
+    no cgroup v2): the path from ``proc_cgroup`` (``/proc/self/cgroup``, its ``0::<path>`` line), then ``memory.max``
+    and ``memory.high`` at that path under ``root`` (``/sys/fs/cgroup``) and at every parent up to ``root``, the
+    lowest value that is not ``max``. A cgroup v1 ``memory/memory.limit_in_bytes`` at ``root`` counts too."""
+    proc_cgroup = proc_cgroup or PROC_CGROUP
+    base = Path(root or CGROUP_ROOT)
+    rel = ""
+    try:
+        for line in Path(proc_cgroup).read_text().splitlines():
+            if line.startswith("0::"):
+                rel = line[3:].strip()
+    except OSError:
+        rel = ""
+    parts = [p for p in rel.split("/") if p and p not in (".", "..")]
+    found: list[tuple[int, str]] = []
+    for depth in range(len(parts), -1, -1):
+        d = base.joinpath(*parts[:depth])
+        for name in ("memory.max", "memory.high"):
+            v = _read_int(str(d / name))
+            if v:
+                found.append((v, str(d / name)))
+    v1 = base / "memory" / "memory.limit_in_bytes"
+    v = _read_int(str(v1))
+    if v and v < 1 << 60:  # v1 reports "no limit" as a huge number
+        found.append((v, str(v1)))
+    if not found:
+        return None
+    v, where = min(found)
+    return v / 1024**3, where
+
+
+PROC_CGROUP = "/proc/self/cgroup"
+CGROUP_ROOT = "/sys/fs/cgroup"
+
+
+def total_ram_gb(cgroup_root: str | None = None) -> float:
+    """RAM this process may use in GB: physical RAM, capped by its cgroup's limit (`cgroup_limit_gb`); 8 GB, logged,
+    when unknown."""
+    return memory_source(cgroup_root)[0]
+
+
+def memory_source(cgroup_root: str | None = None) -> tuple[float, str]:
+    """``(GB, where it comes from)``: ``"host RAM"`` or ``"cgroup <file>"`` when the cgroup limit is lower."""
     sysname = platform.system()
     host: float | None = None
     try:
@@ -363,15 +405,15 @@ def total_ram_gb(cgroup_root: str = "/sys/fs/cgroup") -> float:
         log("hardware: could not detect physical RAM; assuming 8 GB (set hardware.max_memory_gb to override)")
         host = 8.0
     if sysname == "Linux":
-        limits = [_read_int(f"{cgroup_root}/memory.max"), _read_int(f"{cgroup_root}/memory/memory.limit_in_bytes")]
-        caps = [v / 1024**3 for v in limits if v and v / 1024**3 < host]
-        if caps:
-            return min(caps)
-    return host
+        lim = cgroup_limit_gb(None, cgroup_root)
+        if lim is not None and lim[0] < host:
+            return lim[0], f"cgroup {lim[1]}"
+    return host, "host RAM"
 
 
 def max_memory_gb(configured: float | None = 0, total_gb: float | None = None) -> float:
-    """`hardware.max_memory_gb`; 0 or unset means 60 % of physical RAM (or of the container's limit)."""
+    """`hardware.max_memory_gb`; 0 or unset means 60 % of the RAM this process may use (`total_ram_gb`: physical RAM,
+    or its cgroup's ``memory.max`` / ``memory.high`` when lower)."""
     if configured and configured > 0:
         return float(configured)
     return 0.6 * (total_gb if total_gb is not None else total_ram_gb())

@@ -258,6 +258,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         asr_device,
         detect,
         max_memory_gb,
+        memory_source,
         ort_providers,
         pick_encoder,
         stage_plan,
@@ -282,7 +283,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         plan_warnings = [w for v in stages.values() for w in v["warnings"]]
     except ProfileError as e:
         plan_warnings = [f"per-stage plan unavailable: profile {args.profile or 'talking-head'} is invalid: {e}"]
-    budget = max_memory_gb(prof.get("hardware.max_memory_gb", 0) if prof else 0)
+    mem_gb, mem_from = memory_source()
+    budget = max_memory_gb(prof.get("hardware.max_memory_gb", 0) if prof else 0, total_gb=mem_gb)
     data = {
         "caps": caps,
         "suggested_hardware_profile": suggest_profile(caps),
@@ -290,6 +292,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "stage_backends": STAGE_BACKENDS,
         "stage_plan": stages,
         "max_memory_gb": round(budget, 1),
+        "memory_limit": {"gb": round(mem_gb, 1), "source": mem_from},
         "hyperframes": _hyperframes_status(),
     }
     if args.json:
@@ -330,7 +333,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"suggested hardware profile: {data['suggested_hardware_profile']}  (rushes run ... --hardware {data['suggested_hardware_profile']})"
     )
     L.append(f"with accel={accel}: " + "; ".join(f"{k}: {v}" for k, v in plan.items()))
-    L.append(f"memory budget per stage: {budget:.1f} GB (hardware.max_memory_gb, 0 = 60 % of RAM)")
+    L.append(
+        f"memory budget per stage: {budget:.1f} GB (hardware.max_memory_gb, 0 = 60 % of usable RAM: "
+        f"{mem_gb:.1f} GB from {mem_from})"
+    )
     L.append("per-stage plan:")
     L.extend(f"  warning: {w}" for w in plan_warnings if not stages)
     for fam, e in stages.items():

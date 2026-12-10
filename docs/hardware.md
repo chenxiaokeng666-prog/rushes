@@ -62,3 +62,7 @@ back to local backends. `hardware.remote = "off"` in a profile keeps that profil
 - HyperFrames motion graphics (roadmap) need Node 22.19 or newer; `rushes doctor` prints your Node version.
 - Heavy stages are memory-bounded by design (streamed ffmpeg filters, no per-pixel Python); a 4K master renders in a few
   GB of RAM.
+- The per-stage memory budget (`hardware.max_memory_gb`, 0 = auto) is 60 % of the RAM Rushes may use: physical RAM, or
+  the limit of its cgroup when that is lower (a container, a systemd slice). Rushes reads its cgroup v2 path from
+  `/proc/self/cgroup` and takes the lowest `memory.max` or `memory.high` at that path and every parent. `rushes doctor`
+  prints the budget and where it comes from (`host RAM` or the cgroup file).
