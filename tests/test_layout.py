@@ -556,6 +556,44 @@ def test_exact_fallback_keeps_a_feasible_zero_width_band():
     assert sum(fr[j] - fr[i] for i, j, lay in plan if lay == "face") == target_frames
 
 
+def test_quantized_fallback_keeps_a_feasible_zero_width_band():
+    """Structural reachability preserves an exact target after the score DP switches to quantized buckets."""
+    import random
+
+    import numpy as np
+
+    rnd = random.Random(1)
+    sents = [(rnd.choice(CUED), dur) for dur in [rnd.uniform(2.5, 3.8) for _ in range(120)]]
+    words, sentences, pieces, runtime = take(sents)
+    units = L.units_of(words, sentences, pieces)
+    L.frame_units(units, pieces, runtime, FPS)
+    fr = np.array([units[0].f0] + [unit.f1 for unit in units], np.int64)
+    allowed = set(range(1, len(units), 3))
+    chosen = [k for k in sorted(allowed) if rnd.random() < 0.55]
+    target_frames = sum(int(fr[k + 1] - fr[k]) for k in chosen)
+    total = round(runtime * FPS)
+    assert (total, target_frames) == (12825, 2413)
+    cfg = {
+        "share": target_frames / total,
+        "share_band": 0.0,
+        "first_beat_s": 0.0,
+        "hook_s": 0.0,
+        "close_beat": False,
+        "min_s": 0.5,
+        "max_s": 5.0,
+        "min_screen_s": 0.5,
+        "max_screen_s": 3600.0,
+    }
+    blocked = [
+        (sentence["t0"] + 0.05, sentence["t1"] - 0.05, "no face in the camera")
+        for k, sentence in enumerate(sentences)
+        if k not in allowed
+    ]
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg, blocked=blocked)
+    assert sum(appearance["f1"] - appearance["f0"] for appearance in res.appearances) == target_frames
+    assert not res.warnings
+
+
 @settings(max_examples=200, deadline=None)
 @given(
     sents=st.lists(st.tuples(st.sampled_from(CUED), st.floats(min_value=0.5, max_value=9.0)), min_size=3, max_size=11),

@@ -611,11 +611,11 @@ def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fp
 def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over: int) -> list[tuple[int, int, str]] | None:  # noqa: ANN001
     """The best in-band plan with at most ``max_over`` frames of screen overrun.
 
-    The exact, score-carrying DP is used while its possible face-frame states times segment transitions fit
-    ``BAND_WORK``. Longer takes quantize face totals; each bucket keeps the exact totals nearest both band edges plus
-    the best-ranked total. Thus an in-band total survives whenever the band is at least one quantum wide. On an
-    extremely long take whose band is narrower than the quantum, the fallback can still miss by less than one
-    quantum. Segment starts are limited by the same face / screen stretch proof as ``_search``.
+    Exact backward reachability bitsets decide whether the band is feasible among the minimum-overrun plans. The
+    score-carrying DP remains exact while its possible face-frame states times segment transitions fit ``BAND_WORK``
+    and quantizes its objective search on longer takes. Every score state is pruned unless an exact in-band
+    completion remains; if quantization nevertheless loses the final path, the reachability graph reconstructs one
+    greedily. Segment starts are limited by the same face / screen stretch proof as ``_search``.
     """
     n = len(units)
     lo = max(0, math.ceil((c["share"] - c["share_band"]) * total - 1e-9))
@@ -647,6 +647,8 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
 
     face_starts: list[list[int]] = [[] for _ in range(n + 1)]
     screen_starts: list[list[int]] = [[] for _ in range(n + 1)]
+    face_ends: list[list[int]] = [[] for _ in range(n + 1)]
+    screen_ends: list[list[int]] = [[] for _ in range(n + 1)]
     transitions = 0
     for j in range(1, n + 1):
         first_face = int(np.searchsorted(B, B[j] - mx - 1e-9, side="left"))
@@ -666,7 +668,62 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
         screen_starts[j] = [
             i for i in range(first_screen, j) if pin[j] == pin[i] and (i == 0 or j == n or B[j] - B[i] >= gap - 1e-9)
         ]
+        for i in face_starts[j]:
+            face_ends[i].append(j)
+        for i in screen_starts[j]:
+            screen_ends[i].append(j)
         transitions += len(face_starts[j]) + len(screen_starts[j])
+
+    # Restrict reachability to the first objective: globally minimum screen overrun. A suffix of a minimum-overrun
+    # plan is itself a minimum-overrun suffix, so this leaves a boundary-only DAG and needs no overrun dimension.
+    unreachable = total + max_over + 1
+    suffix_face = [unreachable] * (n + 1)
+    suffix_screen = [unreachable] * (n + 1)
+    suffix_face[n] = suffix_screen[n] = 0
+    for i in range(n - 1, -1, -1):
+        suffix_face[i] = min((suffix_screen[j] for j in face_ends[i]), default=unreachable)
+        suffix_screen[i] = min(
+            (max(0, int(fr[j] - fr[i]) - cap) + suffix_face[j] for j in screen_ends[i]),
+            default=unreachable,
+        )
+    minimum_over = min(suffix_face[0], suffix_screen[0])
+    if minimum_over > max_over:
+        return None
+
+    # Bit k means that exactly k more face frames can be placed from this boundary to the end. Values above the
+    # band's upper edge can never complete into the band and are clipped to keep hour-long bitsets small.
+    reach_face = [0] * (n + 1)
+    reach_screen = [0] * (n + 1)
+    reach_face[n] = reach_screen[n] = 1
+    useful = (1 << (hi + 1)) - 1
+    for i in range(n - 1, -1, -1):
+        bits = 0
+        for j in face_ends[i]:
+            if suffix_screen[j] == suffix_face[i]:
+                bits |= reach_screen[j] << int(fr[j] - fr[i])
+        reach_face[i] = bits & useful
+        bits = 0
+        for j in screen_ends[i]:
+            excess = max(0, int(fr[j] - fr[i]) - cap)
+            if excess + suffix_face[j] == suffix_screen[i]:
+                bits |= reach_face[j]
+        reach_screen[i] = bits
+
+    band_mask = ((1 << (hi - lo + 1)) - 1) << lo
+    reach_start = 0
+    if suffix_face[0] == minimum_over:
+        reach_start |= reach_face[0]
+    if suffix_screen[0] == minimum_over:
+        reach_start |= reach_screen[0]
+    if not reach_start & band_mask:
+        return None
+
+    def completes(reach: int, face: int) -> bool:
+        """Whether this exact prefix face total has a suffix that finishes inside the band."""
+        return face <= hi and bool(reach & (band_mask >> face))
+
+    def viable(over: int, face: int, suffix: int, reach: int) -> bool:
+        return over + suffix == minimum_over and completes(reach, face)
 
     exact = (hi + 1) * max(1, transitions) <= BAND_WORK
     share_step = 0.005 if c["share_band"] <= 0 else min(0.005, c["share_band"] / 4)
@@ -752,13 +809,13 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
             prev = initial if i == 0 else S[i]
             for previous_face, (over, score, _, _, previous_exact) in entries(prev):
                 face = previous_exact + frames
-                if face <= hi:
+                if viable(over, face, suffix_screen[j], reach_screen[j]):
                     keep(F[j], (over, score + bonus, i, previous_face, face))
             if not exact:
                 best_prev = best_initial if i == 0 else best_S[i]
                 for over, score, _, _, previous_face in best_prev.values():
                     face = previous_face + frames
-                    if face <= hi:
+                    if viable(over, face, suffix_screen[j], reach_screen[j]):
                         keep_best(best_F[j], (over, score + bonus, i, previous_face, face))
         protect_best(F[j], best_F[j])
         live_face[j] = bool(F[j])
@@ -771,13 +828,15 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
             cost = (c["spread"] * (dur / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH
             prev = initial if i == 0 else F[i]
             for face, (over, score, _, _, _) in entries(prev):
-                if over + excess <= max_over:
-                    keep(S[j], (over + excess, score - cost, i, face, face))
+                next_over = over + excess
+                if viable(next_over, face, suffix_face[j], reach_face[j]):
+                    keep(S[j], (next_over, score - cost, i, face, face))
             if not exact:
                 best_prev = best_initial if i == 0 else best_F[i]
                 for over, score, _, _, face in best_prev.values():
-                    if over + excess <= max_over:
-                        keep_best(best_S[j], (over + excess, score - cost, i, face, face))
+                    next_over = over + excess
+                    if viable(next_over, face, suffix_face[j], reach_face[j]):
+                        keep_best(best_S[j], (next_over, score - cost, i, face, face))
         protect_best(S[j], best_S[j])
 
     choices = []
@@ -788,7 +847,42 @@ def _band_plan(units: list[Unit], fr, c: dict, fps: float, total: int, max_over:
                 adjusted = score - PULL * abs(face - target) / fps
                 choices.append(((over, -adjusted, face, lay == "face"), face, lay))
     if not choices:
-        return None
+        # Quantization is allowed to approximate the objective, never feasibility. Each greedy choice retains an
+        # exact in-band suffix; choosing the best local edge only decides which of those guaranteed paths to return.
+        out: list[tuple[int, int, str]] = []
+        i, face, lay = 0, 0, ""
+        while i < n:
+            candidates = []
+            layouts = ("face", "screen") if not lay else (lay,)
+            for candidate_layout in layouts:
+                if candidate_layout == "face":
+                    state_over = suffix_face[i]
+                    if i == 0 and state_over != minimum_over:
+                        continue
+                    for j in face_ends[i]:
+                        frames = int(fr[j] - fr[i])
+                        if suffix_screen[j] != state_over or not completes(reach_screen[j], face + frames):
+                            continue
+                        dur = B[j] - B[i]
+                        local = (gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH
+                        candidates.append((-local, j, candidate_layout, face + frames))
+                else:
+                    state_over = suffix_screen[i]
+                    if i == 0 and state_over != minimum_over:
+                        continue
+                    for j in screen_ends[i]:
+                        excess = max(0, int(fr[j] - fr[i]) - cap)
+                        if excess + suffix_face[j] != state_over or not completes(reach_face[j], face):
+                            continue
+                        dur = B[j] - B[i]
+                        local = -((c["spread"] * (dur / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH)
+                        candidates.append((-local, j, candidate_layout, face))
+            if not candidates:
+                return None
+            _, j, chosen_layout, face = min(candidates)
+            out.append((i, j, chosen_layout))
+            i, lay = j, ("screen" if chosen_layout == "face" else "face")
+        return out
     _, face, lay = min(choices)
 
     out: list[tuple[int, int, str]] = []
