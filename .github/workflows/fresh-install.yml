@@ -1,0 +1,32 @@
+name: Fresh install
+# Resolves every dependency to its newest allowed release (ignoring uv.lock), as a new user's
+# `pip install "rushes[asr]"` would, so an upstream release that breaks a clean install shows up here
+# before a user hits it. Runs the suite plus a real faster-whisper (tiny) transcription.
+on:
+  push: {branches: [main]}
+  schedule: [{cron: "41 5 * * *"}]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  fresh:
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with: {python-version: "3.13"}
+      - name: System tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fontconfig
+      - name: Install with a fresh resolve (newest allowed versions, no lock)
+        run: uv sync --group dev --extra asr --extra serve --upgrade
+      - name: Installed versions
+        run: uv pip list
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: "22"}
+      - name: Build the wheel (with the web UI) and check it ships rushes/data/ui
+        run: |
+          uv build --wheel -o dist-wheel
+          if [ -f ui/package.json ]; then unzip -l dist-wheel/*.whl | grep -q 'rushes/data/ui/index.html'; fi
+      - name: Tests, with the real ASR smoke test
+        env: {RUSHES_ASR_SMOKE: "1"}
+        run: uv run pytest -q -n auto

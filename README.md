@@ -70,6 +70,10 @@ rushes doctor                      # ffmpeg, encoders that actually work, GPUs, 
 rushes run ./my-take --profile talking-head
 ```
 
+Prefer a window? `pip install "rushes[serve]"`, then `rushes serve --open` opens the studio in your browser: follow the
+run, steer every decision with the agent, and sign off ([docs/how-to/gui.md](docs/how-to/gui.md), including the
+trusted-LAN option).
+
 A take is a folder with your media (one video, optionally a camera file and a separate audio recorder). Output:
 
 ```text
