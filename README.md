@@ -158,7 +158,7 @@ the concept is in [docs/profiles.md](docs/profiles.md).
 | Cut | word-boundary EDL; ffmpeg silencedetect; auto-editor (Unlicense) | | full |
 | Safety scan | built-in patterns, gitleaks (MIT), RapidOCR (Apache-2.0); on-screen secrets blurred | Presidio (roadmap) | full |
 | Audio | ffmpeg voice chain (de-plosive, expander, de-esser, compression, loudness), DeepFilterNet (MIT/Apache), ffmpeg-normalize (MIT) | LSP plugins (plugin) | full |
-| Matte | BiRefNet (MIT, ONNX Runtime; model picked for your hardware), MediaPipe selfie (Apache-2.0) | MatAnyone 2 (plugin, non-commercial; not built yet) | full |
+| Matte | BiRefNet (MIT, ONNX Runtime; model picked for your hardware), MediaPipe selfie (Apache-2.0) | MatAnyone 2 (opt-in plugin in `plugins/rushes-matanyone2`, non-commercial) | full |
 | Skin | Rushes frequency separation on a MediaPipe face mesh (no generative model) | | full |
 | Background blur | Rushes bokeh: clean plate, disc blur in linear light, edge-aware composite; Video Depth Anything Small (Apache-2.0) for depth | | full |
 | Camera overlay | Rushes corner scorer + ffmpeg composite (rounded, circle, cut-out) | | full |

@@ -120,6 +120,20 @@
      "items": {
       "type": "string"
      }
+    },
+    "remote_busy": {
+     "type": "string",
+     "description": "What a run does when the remote worker is busy (its owner is using the GPU): wait = retry until it is free, for at most hardware.remote_wait_max seconds per run, then run on this machine with a warning; fallback = run on this machine at once, with a warning, a notice in state.json and qa.json and a time estimate; fail = stop the stage (engine_unavailable). Never part of a stage key.",
+     "enum": [
+      "wait",
+      "fallback",
+      "fail"
+     ]
+    },
+    "remote_wait_max": {
+     "type": "number",
+     "description": "Seconds a run may wait in total for a busy remote worker (hardware.remote_busy = wait) before it falls back to this machine.",
+     "minimum": 0
     }
    }
   },
@@ -343,7 +357,8 @@
     "max_cuts_per_min": {
      "type": "number",
      "description": "Warn when there are more jump cuts per minute than this.",
-     "minimum": 0
+     "minimum": 0,
+     "maximum": 600
     }
    }
   },
@@ -469,14 +484,18 @@
    "additionalProperties": false,
    "properties": {
     "target_lufs": {
-     "type": "number",
-     "description": "Integrated loudness of the master (LUFS). -14 matches YouTube's reference; -16 keeps more dynamics for speech.",
+     "type": [
+      "number",
+      "string"
+     ],
+     "description": "Integrated loudness of the master (LUFS), or \"platform\": the first listed platform's loudness reference (youtube: -14, its playback reference). -16 keeps more dynamics for speech.",
      "minimum": -31,
-     "maximum": -5
+     "maximum": -5,
+     "pattern": "^platform$"
     },
     "true_peak": {
      "type": "number",
-     "description": "True-peak ceiling (dBTP).",
+     "description": "True-peak ceiling of the mix (dBTP); keep it about 0.5 dB under qa.max_true_peak, the delivered ceiling, for the AAC encode's overshoot.",
      "minimum": -9,
      "maximum": 0
     },
@@ -513,6 +532,27 @@
      "description": "Music level under speech, in dB below the voice.",
      "minimum": 0,
      "maximum": 40
+    },
+    "joins": {
+     "type": "string",
+     "description": "How the kept pieces join: crossfade = equal-power crossfade over the pieces' own handles (room tone never drops at a cut); roomtone = the cut.fade_ms fades with the take's own room tone under them; fade = the v0.1 fades to silence.",
+     "enum": [
+      "crossfade",
+      "roomtone",
+      "fade"
+     ]
+    },
+    "crossfade_ms": {
+     "type": "number",
+     "description": "Length of the equal-power crossfade at each join (ms), audio.joins = crossfade.",
+     "minimum": 2,
+     "maximum": 30
+    },
+    "duck_hold": {
+     "type": "number",
+     "description": "voice chain: pauses in the speech shorter than this (s) keep the music ducked, so the bed does not swell in every breath; 0 = release in every gap.",
+     "minimum": 0,
+     "maximum": 10
     },
     "chain": {
      "type": "string",
@@ -803,8 +843,9 @@
     },
     "busy": {
      "type": "number",
-     "description": "camoverlay: corner score (edge density + 4 x frame difference, 0..) above which the corner under the overlay counts as busy.",
-     "minimum": 0
+     "description": "camoverlay: corner score (edge density + 4 x frame difference, 0..5) above which the corner under the overlay counts as busy.",
+     "minimum": 0,
+     "maximum": 5
     },
     "calm_ratio": {
      "type": "number",
@@ -931,21 +972,24 @@
     "width": {
      "type": "integer",
      "description": "Master width in pixels.",
-     "minimum": 16
+     "minimum": 16,
+     "maximum": 7680
     },
     "height": {
      "type": "integer",
      "description": "Master height in pixels.",
-     "minimum": 16
+     "minimum": 16,
+     "maximum": 4320
     },
     "fps": {
      "type": "number",
      "description": "Master frame rate; 0 = keep the source rate.",
-     "minimum": 0
+     "minimum": 0,
+     "maximum": 240
     },
     "audio_bitrate": {
      "type": "string",
-     "description": "AAC bitrate of the master."
+     "description": "AAC bitrate of the master (stereo; YouTube recommends 384k)."
     },
     "intro": {
      "type": "string",
@@ -983,9 +1027,13 @@
      "minimum": 0
     },
     "max_true_peak": {
-     "type": "number",
-     "description": "Master true peak must be at or below this (dBTP).",
-     "maximum": 0
+     "type": [
+      "number",
+      "string"
+     ],
+     "description": "Master true peak must be at or below this (dBTP), or \"platform\": the first listed platform's true_peak_dbtp (youtube: -1.0).",
+     "maximum": 0,
+     "pattern": "^platform$"
     },
     "max_black": {
      "type": "number",
@@ -1031,7 +1079,7 @@
     },
     "max_pause_floor": {
      "type": "number",
-     "description": "Voice chain pause-floor gate: room tone in the pauses (10th percentile of frames 120 ms from any word) must be at or below this (dBFS).",
+     "description": "Voice chain pause-floor gate: room tone in the pauses (10th percentile of frames 120 ms from any word) must be at or below this (dBFS, per channel: the stereo mix and the delivered master carry the voice centred, 3 dB under its mono level).",
      "maximum": 0
     },
     "matte_stability": {

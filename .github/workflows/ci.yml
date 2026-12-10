@@ -20,7 +20,7 @@ jobs:
       - name: System tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fontconfig
       - name: Install
-        run: uv sync --group dev ${{ matrix.extras }}
+        run: uv sync --group dev --extra serve ${{ matrix.extras }}
       - name: Lint
         run: uv run ruff check src tests
       - name: Format check
@@ -30,6 +30,8 @@ jobs:
         continue-on-error: true
       - name: Scrub check
         run: scripts/scrub_check.sh
+      - name: Licence check (the serve extra's Python dependencies)
+        run: uv run python scripts/licence_check.py serve
       - name: Tests (unit + end-to-end on the CC0 sample take, CPU)
         run: uv run pytest -q -n auto
       - name: Upload e2e artifacts on failure

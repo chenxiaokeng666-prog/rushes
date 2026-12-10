@@ -11,6 +11,7 @@
   rushes review <take-dir> --profile ...            review pack for agents: strips at each cut, gate table
   rushes signoff cut|look|package|status <take-dir>  staged sign-off before the final render (review.signoff)
   rushes review-pack <take-dir> --profile ...       every decision of the edit with a stable id (work/draft/review.json)
+  rushes feedback apply <take-dir> --profile ...    map <take>/feedback.json (decisions by id) onto edits.json
   rushes publish <take-dir> --profile ...           upload (private by default, read back)
   rushes cache info|gc [--max-gb N]                 the per-piece range cache of heavy engines; gc prunes it
   rushes tools install|status hyperframes           pinned Node tools (install is a network use; run never is)
@@ -18,6 +19,10 @@
   rushes bench matte --clip PATH [--engines ...]    speed, memory, stability and halo per engine and backend
 
   rushes contract                                   the JSON contract: commands, flags, error kinds, exit codes
+  rushes qa <take-dir> --profile ...                the QA verdict of a run (out/qa.json)
+  rushes mcp [--list]                               the Rushes tools over MCP on stdio (spike; rushes[agent])
+  rushes agent --prompt ... [--adapter claude-code] run your own logged-in agent CLI with the Rushes tools (spike)
+  rushes serve [--root DIR] [--open]                local API + web UI on 127.0.0.1 (token; extra rushes[serve])
 
 Every command takes --json: one envelope object on stdout, logs on stderr (see docs/agents.md).
 """
@@ -26,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -84,6 +90,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if s and s not in STAGE_NAMES:
             raise RushesError("usage", f"unknown stage {s}; stages: {' '.join(STAGE_NAMES)}", fix="use one of `rushes stages`")
     ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof, no_signoff=args.no_signoff)
+    _sigterm_interrupts()  # a cancelled run (rushes serve, a process manager) still gets its error + run_end events
     human = not args.json
     if args.events == "-":
         args.json = True  # stdout carries only JSON lines: the events, then the compact envelope
@@ -121,6 +128,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         return emit(envelope("run", False, summary, err), compact=args.events == "-")
     print(f"FAILED: {ctx.outdir}\n{name}: {err.message}" + (f"\nfix: {err.fix}" if err.fix else ""), file=sys.stderr)
     return EXIT[err.kind]
+
+
+def _sigterm_interrupts() -> None:
+    import signal  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    def interrupt(signum: int, frame: object) -> None:
+        raise KeyboardInterrupt
+
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, interrupt)
 
 
 def cmd_draft(args: argparse.Namespace) -> int:
@@ -435,6 +453,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         seconds=args.seconds,
         backends=args.backend or None,
         remote="off" if args.no_remote else "auto",
+        seed_mask=Path(args.seed_mask) if args.seed_mask else None,
     )
     if args.sheet:
         crops = {}
@@ -531,6 +550,117 @@ def cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_qa(args: argparse.Namespace) -> int:
+    from .util import jload  # noqa: PLC0415
+
+    take = Path(args.take).resolve()
+    prof = _load(args)
+    qa_p = _outdir(take, prof.name, args.out) / "out" / "qa.json"
+    if not qa_p.exists():
+        raise RushesError(
+            "usage", f"no QA result yet: {qa_p} is missing", fix=f"rushes run {args.take} --profile {prof.name}", file=str(qa_p)
+        )
+    try:
+        qa = jload(qa_p)
+        if not isinstance(qa, dict) or not isinstance(qa.get("pass"), bool):
+            raise ValueError("no boolean `pass`")
+    except (ValueError, OSError) as e:
+        raise RushesError(
+            "stage_failed",
+            f"out/qa.json is unreadable ({e})",
+            stage="qa",
+            file=str(qa_p),
+            fix=f"re-run the qa stage: rushes run {args.take} --profile {prof.name} --only qa",
+        ) from None
+    st_p = qa_p.parent.parent / "state.json"
+    try:
+        stages = jload(st_p).get("stages", {}) if st_p.exists() else {}
+    except (ValueError, OSError, AttributeError):
+        stages = {}
+    q, r = stages.get("qa", {}), stages.get("render", {})
+    # current: the verdict is about the master on disk (qa done after the latest render; same rule as publishing)
+    current = q.get("status") == "done" and r.get("status") == "done" and str(q.get("at", "")) >= str(r.get("at", ""))
+    data = {k: qa.get(k) for k in ("pass", "failed", "warned", "gates", "info")} | {
+        "file": str(qa_p),
+        "qa_status": q.get("status", "not run"),
+        "qa_at": q.get("at"),
+        "render_at": r.get("at"),
+        "current": current,
+    }
+    verdict = "pass" if qa.get("pass") else f"FAIL {qa.get('failed') or []}"
+    stale = "" if current else " (STALE: not checked against the latest render; re-run qa)"
+    _out(args, data, f"qa {verdict} ({qa_p}){stale}" + (f"; warned {qa['warned']}" if qa.get("warned") else ""))
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from .agent.tools import tool_table  # noqa: PLC0415
+
+    if args.list:
+        tools = tool_table()
+        _out(args, {"tools": tools}, "\n".join(f"{t['name']:<24} {t['description']}" for t in tools))
+        return 0
+    if args.json:
+        raise RushesError(
+            "usage", "rushes mcp serves MCP on stdout; --json only goes with --list", fix="rushes mcp --list --json"
+        )
+    from .agent.mcp_server import serve  # noqa: PLC0415
+
+    root = Path(args.root or ".").resolve()
+    if not root.is_dir():
+        raise RushesError("usage", f"--root is not a folder: {root}", fix="rushes mcp --root <session folder>")
+    serve(root)
+    return 0
+
+
+def cmd_agent(args: argparse.Namespace) -> int:
+    from .agent import AgentSession, get_adapter  # noqa: PLC0415
+
+    if args.max_turns < 1:
+        raise RushesError("usage", f"--max-turns must be at least 1, got {args.max_turns}", fix="rushes agent --max-turns 8 ...")
+    if args.script:
+        if (args.adapter or os.environ.get("RUSHES_AGENT") or "") != "fake":
+            raise RushesError("usage", "--script is for the fake adapter", fix="rushes agent --adapter fake --script calls.json")
+        from .agent.fake import FakeAgent  # noqa: PLC0415
+
+        ad = FakeAgent.from_file(Path(args.script))
+    else:
+        ad = get_adapter(args.adapter)
+    why = ad.unavailable()
+    if why:
+        raise RushesError("missing_tool", f"agent adapter {ad.name}: {why}", fix="install it, or pick another with --adapter")
+    if args.timeout <= 0:
+        raise RushesError("usage", f"--timeout must be positive, got {args.timeout}", fix="rushes agent --timeout 3600 ...")
+    session = AgentSession(
+        prompt=args.prompt,
+        cwd=Path(args.cwd or ".").resolve(),
+        max_turns=args.max_turns,
+        model=args.model,
+        timeout_s=args.timeout,
+    )
+
+    def show(ev) -> None:  # noqa: ANN001
+        if args.json:
+            return
+        if ev.kind == "text":
+            print(ev.data["text"])
+        elif ev.kind == "tool_use":
+            print(f"> {ev.data.get('tool') or ev.data.get('name')} {json.dumps(ev.data.get('input'))}", file=sys.stderr)
+
+    res = ad.run(session, on_event=show)
+    data = res.summary(ad.name)
+    if res.ok:
+        _out(args, data, f"agent {ad.name}: done, {len(res.tool_calls)} tool call(s)")
+        return 0
+    err = RushesError(
+        "stage_failed", f"agent {ad.name}: {res.error}", fix="read the events; re-run with a clearer prompt or more --max-turns"
+    )
+    if args.json:
+        return emit(envelope("agent", False, data, err))
+    print(err.message, file=sys.stderr)
+    return EXIT["stage_failed"]
+
+
 def cmd_signoff(args: argparse.Namespace) -> int:
     from . import signoff  # noqa: PLC0415
     from .cache import RunLock  # noqa: PLC0415
@@ -604,6 +734,31 @@ def cmd_review_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_feedback(args: argparse.Namespace) -> int:
+    from . import feedback  # noqa: PLC0415
+    from .pipeline import Ctx  # noqa: PLC0415
+
+    take = Path(args.take).resolve()
+    if not take.is_dir():
+        raise RushesError("usage", f"take folder not found: {take}", fix="pass the folder that holds the take's video file")
+    prof = _load(args)
+    ctx = Ctx(take=take, outdir=_outdir(take, prof.name, args.out), profile=prof)
+    d = feedback.apply_to_run(ctx, prof, force=args.force, dry_run=args.dry_run, llm=args.propose)
+    lines = [f"{'would apply' if d['dry_run'] else 'applied'} {len(d['applied'])}, approved {len(d['approved'])}, "]
+    lines[0] += f"already applied {len(d['already'])}, conflicts {len(d['conflicts'])}"
+    lines += [f"  {c['source']}: {c['op']} {c['path']} {json.dumps(c['value'])}" for c in d["changes"]]
+    fa = d["for_agent"]
+    lines += [f"  conflict {c['id']}: {c['message']}" for c in d["conflicts"]]
+    lines += [f"  not mapped {u['id']}: {u['reason']}" for u in fa["unmapped"]]
+    lines += [f"  note at {n['t']} s ({', '.join(n['near']) or 'nothing on screen'}): {n['text']}" for n in fa["notes"]]
+    lines += [f"  text: {fa['text']}"] if fa["text"] else []
+    lines += [f"  proposed {p['id']}: {p['action']}" for p in d["proposals"]]
+    if d["next"]:
+        lines.append(f"next: {d['next']}")
+    _out(args, d, "\n".join(lines), warnings=d["warnings"])
+    return 0
+
+
 def cmd_contract(args: argparse.Namespace) -> int:
     if getattr(args, "markdown", False):
         from .contract import contract_markdown  # noqa: PLC0415
@@ -618,6 +773,12 @@ def cmd_contract(args: argparse.Namespace) -> int:
         + f"\nerror kinds: {', '.join(c['error_kinds'])}",
     )
     return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .serve.main import serve  # noqa: PLC0415
+
+    return serve(args)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -775,6 +936,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dest", help="folder for review.json and review.md (default <run>/work/draft)")
     p.set_defaults(fn=cmd_review_pack)
 
+    p = sub.add_parser(
+        "feedback",
+        help="apply <take>/feedback.json (approve / reject / change by decision id) to edits.json, each change with its "
+        "id; a decision changed since review is a conflict: exit 0, listed in data.conflicts (check it)",
+    )
+    p.add_argument("action", choices=["apply"])
+    p.add_argument("take")
+    common(p)
+    p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.add_argument("--force", action="store_true", help="apply decisions whose rev changed since they were reviewed")
+    p.add_argument("--dry-run", action="store_true", help="report what would change, write nothing")
+    p.add_argument("--propose", action="store_true", help="ask the LLM port for proposals from notes and text (never applied)")
+    p.set_defaults(fn=cmd_feedback)
+
     p = sub.add_parser("cache", help="per-piece range cache of heavy engines: info, or gc (prune least recently used)")
     p.add_argument("action", choices=["info", "gc"])
     common(p)
@@ -792,11 +967,47 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--start", type=float, default=0.0, help="first second of the sub-range (default 0)")
     p.add_argument("--seconds", type=float, help="length of the sub-range (default: to the end)")
     p.add_argument("--out", help="output folder for bench-<stage>.json and the alphas (default ./bench-out)")
+    p.add_argument("--seed-mask", help="first-frame subject mask (greyscale image) for engines that take one")
     p.add_argument("--sheet", help="also write a labelled side-by-side JPEG of crops from one frame")
     p.add_argument("--frame", type=int, help="sheet: source frame index (default: the middle of the range)")
     p.add_argument("--crop", action="append", help="sheet: name=x,y,w,h as fractions of the frame (repeatable)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(fn=cmd_bench)
+
+    p = sub.add_parser("qa", help="the QA verdict of a take's run (out/qa.json): pass, failed and warned gates")
+    p.add_argument("take")
+    common(p)
+    p.add_argument("--out", help="run folder (default <take>/_rushes/<profile>)")
+    p.set_defaults(fn=cmd_qa)
+
+    p = sub.add_parser("mcp", help="serve the Rushes tools to an agent over MCP on stdio (spike; needs rushes[agent])")
+    p.add_argument("--list", action="store_true", help="print the tool table instead of serving")
+    p.add_argument("--root", help="session folder: every path argument must be inside it (default: the current folder)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_mcp)
+
+    p = sub.add_parser("agent", help="run your own logged-in agent CLI with the Rushes tools (spike)")
+    p.add_argument("--prompt", required=True, help="what to ask the agent")
+    p.add_argument("--adapter", help="claude-code (default; or RUSHES_AGENT) or fake")
+    p.add_argument("--max-turns", type=int, default=8, help="turn limit passed to the agent (default 8)")
+    p.add_argument("--timeout", type=float, default=3600.0, help="stop the session after this many seconds (default 3600)")
+    p.add_argument("--model", help="model name passed to the agent program")
+    p.add_argument("--cwd", help="working folder of the session (default: the current folder)")
+    p.add_argument("--script", help="fake adapter: a JSON list of [tool, arguments] calls to play")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_agent)
+
+    p = sub.add_parser(
+        "serve", help="local API and web UI for a folder of takes: 127.0.0.1 (or a private LAN address), session token"
+    )
+    p.add_argument("--root", default=".", help="folder whose subfolders are takes (default: the current folder)")
+    p.add_argument("--host", default="127.0.0.1", help="bind address: loopback (default) or a private LAN address")
+    p.add_argument("--port", type=int, default=0, help="port (default 0: a free one)")
+    p.add_argument("--open", action="store_true", help="open the default browser on the tokenised URL")
+    p.add_argument("--ui", help="folder of the built web UI (default: the packaged one, else a placeholder page)")
+    p.add_argument("--profile-path", action="append", default=[], help="extra profile directory (repeatable)")
+    p.add_argument("--json", action="store_true", help="errors as a JSON envelope (the ready line is always JSON)")
+    p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("contract", help="the JSON contract: commands, flags, error kinds, exit codes")
     p.add_argument("--json", action="store_true")
@@ -812,22 +1023,49 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(raw)
         return int(args.fn(args) or 0)
-    except ProfileError as e:
-        err = RushesError(
-            "profile_invalid", str(e), fix="run `rushes profile validate <name>` or `rushes profile explain <name>`"
-        )
-    except RushesError as e:
-        err = e
-    except KeyboardInterrupt:
-        err = RushesError("interrupted", "interrupted (Ctrl-C)", fix="re-run the command")
-    except Exception as e:  # noqa: BLE001
-        traceback.print_exc(file=sys.stderr)
-        err = RushesError("internal", str(e), fix="re-run without --json to see the traceback, or report a bug")
+    except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001
+        err = _as_error(e)
     if _Parser.json_mode:
         return emit(envelope(_command(args) if args else _argv_command(raw), False, {}, err), compact=_events_on_stdout(raw))
     prefix = {"profile_invalid": "profile error: ", "publish_refused": "publish refused: "}.get(err.kind, "")
     print(prefix + err.message, file=sys.stderr)
     return EXIT[err.envelope_kind]
+
+
+def _as_error(e: BaseException) -> RushesError:
+    if isinstance(e, ProfileError):
+        return RushesError(
+            "profile_invalid", str(e), fix="run `rushes profile validate <name>` or `rushes profile explain <name>`"
+        )
+    if isinstance(e, RushesError):
+        return e
+    if isinstance(e, KeyboardInterrupt):
+        return RushesError("interrupted", "interrupted (Ctrl-C)", fix="re-run the command")
+    traceback.print_exception(e, file=sys.stderr)
+    return RushesError("internal", str(e), fix="re-run without --json to see the traceback, or report a bug")
+
+
+def call(argv: list[str]) -> tuple[dict, int]:
+    """Run ``rushes <argv> --json`` in this process and return the envelope it would print and its exit code. The
+    local API (``rushes serve``) answers through this, so its JSON is the CLI's JSON by construction."""
+    from .contract import CAPTURE  # noqa: PLC0415
+
+    raw = [*argv, "--json"] if "--json" not in argv else list(argv)
+    _Parser.json_mode = True
+    sink: list[dict] = []
+    token = CAPTURE.set(sink)
+    args = None
+    try:
+        try:
+            args = build_parser().parse_args(raw)
+            rc = int(args.fn(args) or 0)
+        except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001
+            rc = emit(envelope(_command(args) if args else _argv_command(raw), False, {}, _as_error(e)))
+        if not sink:
+            rc = emit(envelope(_argv_command(raw), False, {}, RushesError("internal", "the command printed no envelope")))
+        return sink[-1], rc
+    finally:
+        CAPTURE.reset(token)
 
 
 def _argv_command(raw: list[str]) -> str:

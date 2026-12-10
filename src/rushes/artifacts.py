@@ -34,7 +34,11 @@ WRAP: dict[str, str] = {
     "thumbnails": "items",
     "shorts": "items",
 }
-USER_FILES = {"edits", "signoff"}  # authored by people or agents (signoff: their approvals): errors are usage errors
+USER_FILES = {
+    "edits",
+    "signoff",
+    "feedback",
+}  # authored by people or agents (signoff, feedback: their review): errors are usage errors
 
 
 def validation_on() -> bool:

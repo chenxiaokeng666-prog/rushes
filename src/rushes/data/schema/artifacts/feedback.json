@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.feedback/1",
+  "title": "Feedback file (<take>/feedback.json)",
+  "description": "A reviewer's answer to the review pack: approve / reject / change per decision id (optionally pinned to the rev and key they saw), notes at output times and free text. rushes feedback apply maps the decisions to edits.json; notes and text are listed for the agent, never applied.",
+  "type": "object",
+  "required": [
+    "schema"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.feedback/1"
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "action"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(cut|removed|chapter|caption|graphic:[a-z0-9-]+|overlay:[a-z0-9-]+):[0-9a-f]{7,}(-[0-9]+)?$",
+            "description": "a decision id from the review pack (rushes review-pack)"
+          },
+          "action": {
+            "enum": [
+              "approve",
+              "reject",
+              "change"
+            ]
+          },
+          "rev": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}$",
+            "description": "the rev the reviewer saw: a different rev now is a conflict"
+          },
+          "key": {
+            "type": "array",
+            "description": "the decision's key as the reviewer saw it: a different key now is a usage error"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "description": "change: a caption's new text"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "description": "change: a chapter's new title"
+          },
+          "params": {
+            "type": "object",
+            "description": "change: a graphic's params (merged), or an overlay owner's profile values"
+          },
+          "hold": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "change: a graphic's hold in seconds"
+          },
+          "place": {
+            "enum": [
+              "top-left",
+              "top-right",
+              "bottom-left",
+              "bottom-right",
+              "top-center",
+              "bottom-center",
+              "center"
+            ],
+            "description": "change: a graphic's placement, tried first"
+          },
+          "note": {
+            "type": "string",
+            "description": "why (kept, not applied)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "t",
+          "text"
+        ],
+        "properties": {
+          "t": {
+            "type": "number",
+            "minimum": 0,
+            "description": "output time in seconds"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "text": {
+      "type": "string",
+      "description": "free text for whoever drives rushes"
+    }
+  },
+  "additionalProperties": false
+}
