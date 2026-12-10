@@ -21,6 +21,7 @@ from ..audio import chain as voice_chain
 from ..audio import soundrun
 from ..audio.chain import room_tone
 from ..audiolab import dynamics_gates, measure
+from ..gatehelp import explain, failure, track_hint
 from ..pipeline import Ctx, StageFailed, stage
 from ..timeline import from_dicts, words_in_pieces
 from ..util import log, run, stderr_of, which
@@ -249,6 +250,37 @@ def _buses(voice: Path, ctx: Ctx) -> None:
     sf.write(ctx.w("fx_bus.wav"), x * 0, sr, subtype="FLOAT")
 
 
+BUSES = ("voice_bus", "fx_bus", "mix")
+
+
+def _hint(ctx: Ctx) -> str:
+    f = ctx.w("ingest.json")
+    return track_hint(read_artifact(f, "ingest") if f.exists() else None)
+
+
+def check_buses(ctx: Ctx) -> None:
+    """Fail at once, plainly, when a bus the stage wrote holds a sample that is not a finite number (before any gate
+    reads it as a loudness of NaN)."""
+    import soundfile as sf  # noqa: PLC0415
+
+    for b in BUSES:
+        f = ctx.w(f"{b}.wav")
+        if not f.exists():
+            continue
+        x, _sr = sf.read(str(f), dtype="float32")
+        bad = int((~np.isfinite(x)).sum())
+        if bad:
+            cause, fix = explain("finite", {"bus": f"{b.replace('_', ' ')} (work/{b}.wav)", "track_hint": _hint(ctx)})
+            raise StageFailed(f"audio: {cause} ({bad} of {x.size} samples are not a number)", kind="gate_failed", fix=fix)
+
+
+def _gate_failure(ctx: Ctx, failed: list[str], facts: dict, details: str) -> StageFailed:
+    msg, fix = failure("audio", failed, {**facts, "track_hint": _hint(ctx)}, details)
+    for g in failed:
+        ctx.events.gate(g, False)
+    return StageFailed(msg, kind="gate_failed", fix=fix + " Details: work/audio.json.")
+
+
 def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]], edl: dict) -> None:
     """The measured voice finish chain and its gates (crest on the voice bus; the rest on the finished mix), with the
     soundscape's music and ambience beds (``[sound]``) on the master bus."""
@@ -260,7 +292,12 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]], edl:
         )
     max_floor = float(ctx.p("qa.max_pause_floor", -55.0))
     beds_fn, sound = soundrun.plan_beds(ctx, A, words, edl)
-    rep = voice_chain.finish(edit, words, {**A, "sfx": [], "max_pause_floor": max_floor}, ctx.work, beds_fn=beds_fn)
+    try:
+        rep = voice_chain.finish(edit, words, {**A, "sfx": [], "max_pause_floor": max_floor}, ctx.work, beds_fn=beds_fn)
+    except voice_chain.NonFiniteAudio as e:
+        cause, fix = explain("finite", {"bus": f"voice after the {e.step} step", "track_hint": _hint(ctx)})
+        raise StageFailed(f"audio: {cause} ({e})", kind="gate_failed", fix=fix) from e
+    check_buses(ctx)
     rep["sound"] = soundrun.finish_report(ctx, sound, rep["stages"].pop("sound", None))
     fin, target = rep["out"], float(A["target_lufs"])
     tol, tpmax = float(ctx.p("qa.loudness_tolerance", 1.0)), float(ctx.p("qa.max_true_peak", -1.0))
@@ -293,13 +330,13 @@ def _voice(ctx: Ctx, A: dict, edit: Path, words: list[tuple[float, float]], edl:
         f"pause floor {fin.get('floor_pause')} dBFS"
     )
     if failed:
-        raise StageFailed(
-            f"audio gates failed: {failed} (measured I={fin['I']}, TP={fin['TP']}, crest={v.get('crest')}/"
-            f"{v.get('crest_med')}, limiter={rep['limiter_share']}, pause floor={fin.get('floor_pause')})",
-            kind="gate_failed",
-            fix="read work/audio.json and adjust [audio] (target loudness, true peak, denoise, expander) or the qa "
-            "thresholds, then re-run",
+        facts = {**fin, "target": target, "crest": v.get("crest"), "min_crest": lim["min_crest"]}
+        facts["limiter"] = f"{rep['limiter_share'] * 100:.1f} %"
+        details = (
+            f"measured I={fin['I']}, TP={fin['TP']}, crest={v.get('crest')}/{v.get('crest_med')}, "
+            f"limiter={rep['limiter_share']}, pause floor={fin.get('floor_pause')}"
         )
+        raise _gate_failure(ctx, failed, facts, details)
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
@@ -396,6 +433,7 @@ def audio(ctx: Ctx) -> None:
     else:
         shutil.copy(cur, voice)
     _buses(voice, ctx)
+    check_buses(ctx)
     mixed = voice
     if A["music"]:
         mp = Path(A["music"]).expanduser()
@@ -492,8 +530,5 @@ def audio(ctx: Ctx) -> None:
         f"audio: {before['I']:.1f} -> {fin['I']:.1f} LUFS, TP {fin['TP']:.1f} dBTP, crest {fin.get('crest')} dB, steps {rep['steps']}"
     )
     if not rep["pass"]:
-        raise StageFailed(
-            f"audio gates failed: {rep['gates']} (measured I={fin['I']}, TP={fin['TP']})",
-            kind="gate_failed",
-            fix="read work/audio.json and adjust [audio] (target loudness, true peak, denoise), then re-run",
-        )
+        failed = [k for k, ok in rep["gates"].items() if not ok]
+        raise _gate_failure(ctx, failed, {**fin, "target": target}, f"measured I={fin['I']}, TP={fin['TP']}")

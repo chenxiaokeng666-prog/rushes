@@ -45,7 +45,8 @@ from pathlib import Path
 from typing import Any
 
 from ..artifacts import artifact_names, read_artifact, write_artifact
-from ..audiolab import dynamics_gates, lag_samples, measure
+from ..audiolab import dynamics_gates, lag_samples, measure, tone_ratios
+from ..gatehelp import failure, track_hint
 from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
@@ -173,6 +174,61 @@ def audio_offset_check(r: QARun, wav: Path) -> None:
         r.gates["audio_offset"] = off is not None and abs(off) <= tol
 
 
+DULL_BELOW = -2.5  # dB: a voice this much darker above 5 kHz than its source gets a notice (never a failure)
+
+
+def harshness_check(r: QARun, wav: Path) -> None:
+    """The tone gates: the finished voice (work/voice_bus.wav, the voice chain's output before any music bed or SFX)
+    against its source (work/voice_edit.wav), on speech frames (``audiolab.tone_ratios``):
+
+    - ``harshness``: at most ``qa.max_harshness`` dB brighter (energy above 5 kHz relative to the whole band); more than
+      2.5 dB darker is a notice ("may sound dull"), never a failure;
+    - ``lowmid``: the 150-400 Hz share within ``qa.max_lowmid`` dB of the source's, either way (warmth not mud, not thin);
+    - ``boom``: the share under 150 Hz at or under ``qa.max_boom`` dB, or not over the source's + 1 dB (a boomy source
+      the chain did not make boomier passes).
+
+    The voice bus, not the delivered mix: a music bed under the voice adds its own highs and lows, which say nothing
+    about how the voice was treated. The delivered audio's ratios (after any intro) are recorded as information
+    (``info.tone.mix``). Every number and delta goes to ``info.tone`` (``info.harshness`` keeps the harshness numbers);
+    with no spliced voice, no voice bus or too little speech they are recorded as not checked."""
+    import soundfile as sf  # noqa: PLC0415
+
+    voice, bus = r.ctx.w("voice_edit.wav"), r.ctx.w("voice_bus.wav")
+    if not voice.exists() or not bus.exists():
+        r.info["harshness"] = r.info["tone"] = f"not checked (no {'spliced voice' if not voice.exists() else 'voice bus'})"
+        return
+    x, sr = sf.read(str(voice), dtype="float32", always_2d=True)
+    b, srb = sf.read(str(bus), dtype="float32", always_2d=True)
+    src, out = tone_ratios(x, sr), tone_ratios(b, srb)
+    if src["hf_ratio"] is None or out["hf_ratio"] is None:
+        r.info["harshness"] = r.info["tone"] = "not checked (too little speech)"
+        return
+    delta = {k: round(out[k] - src[k], 2) for k in src if out[k] is not None and src[k] is not None}
+    lim = {k: float(r.Q.get(k, d)) for k, d in (("max_harshness", 1.0), ("max_lowmid", 3.0), ("max_boom", -6.0))}
+    r.info["tone"] = {"source": src, "voice": out, "delta": delta, "limits": lim}
+    skip = audio_offset_skip(r.master_json, r.fps) if r.ctx.w("edl.json").exists() else 0.0
+    if not isinstance(skip, str):
+        y, sr2 = sf.read(str(wav), dtype="float32", always_2d=True)
+        mix = tone_ratios(y[int(round(skip * sr2)) :], sr2)
+        r.info["tone"]["mix"] = mix | {"note": "delivered audio, music and SFX included: information only"}
+    r.info["harshness"] = {
+        "source_hf_ratio": src["hf_ratio"],
+        "voice_hf_ratio": out["hf_ratio"],
+        "delta_db": delta["hf_ratio"],
+        "max_db": lim["max_harshness"],
+    }
+    r.gates["harshness"] = delta["hf_ratio"] <= lim["max_harshness"]
+    if delta["hf_ratio"] < DULL_BELOW:
+        r.notices.append(
+            f"harshness: the voice may sound dull ({delta['hf_ratio']:+.1f} dB above 5 kHz against its source); if it "
+            "does, set audio.deesser = false or add a gentle bell around 6 kHz with audio.eq"
+        )
+    if "lowmid_ratio" in delta:
+        r.gates["lowmid"] = abs(delta["lowmid_ratio"]) <= lim["max_lowmid"]
+    if out["sub150_ratio"] is not None:
+        r.gates["boom"] = out["sub150_ratio"] <= lim["max_boom"] or delta.get("sub150_ratio", 99.0) <= 1.0
+
+
 def sound_gates(r: QARun) -> None:
     ctx, Q = r.ctx, r.Q
     wav = ctx.w("qa_audio.wav")
@@ -180,6 +236,7 @@ def sound_gates(r: QARun) -> None:
     ow = r.words_out
     m = measure(wav, [(w[0], w[1]) for w in ow] or None)
     audio_offset_check(r, wav)
+    harshness_check(r, wav)
     wav.unlink()
     target = float(ctx.p("audio.target_lufs"))
     r.info["loudness"] = {k: m.get(k) for k in ("I", "TP", "LRA", "crest", "crest_med", "floor_pause", "clipped")} | {
@@ -821,13 +878,39 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
     )
 
 
+def _tone_facts(t: object) -> dict:
+    if not isinstance(t, dict):
+        return {}
+    return {
+        "lowmid_delta": t["delta"].get("lowmid_ratio"),
+        "sub150": t["voice"].get("sub150_ratio"),
+        "max_boom": t["limits"].get("max_boom"),
+    }
+
+
+def _facts(r: QARun) -> dict:
+    """The measured numbers the plain-language failure texts (``rushes.gatehelp``) fill in."""
+    lo = r.info.get("loudness") or {}
+    h = r.info.get("harshness") if isinstance(r.info.get("harshness"), dict) else {}
+    off = r.info.get("audio_offset_ms")
+    ing = r.ctx.w("ingest.json")
+    return {
+        **{k: v for k, v in lo.items() if not isinstance(v, (dict, list))},
+        "min_crest": r.Q.get("min_crest"),
+        "delta_db": h.get("delta_db"),
+        **_tone_facts(r.info.get("tone")),
+        "audio_offset_ms": off.get("value") if isinstance(off, dict) else None,
+        "track_hint": track_hint(read_artifact(ing, "ingest") if ing.exists() else None),
+    }
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json"]
     fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
-    present = [p for f in ("work/words_out.json", "work/voice_edit.wav") if (p := ctx.outdir / f).exists()]
+    present = [p for f in ("work/words_out.json", "work/voice_edit.wav", "work/voice_bus.wav") if (p := ctx.outdir / f).exists()]
     return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
 
 
@@ -888,8 +971,5 @@ def qa(ctx: Ctx) -> None:
         cleanup_after_pass(ctx)
     log(f"qa: {'PASS' if not failed else 'FAIL'} " + " ".join(f"{k}={'ok' if ok else 'X'}" for k, ok in g.items()))
     if failed:
-        raise StageFailed(
-            f"QA gates failed: {failed} (details: out/qa.json). Nothing is derived from a failing master.",
-            kind="gate_failed",
-            fix="read out/qa.json, adjust the profile keys of the failing gate, re-run",
-        )
+        msg, fix = failure("QA", failed, _facts(r), "details: out/qa.json; nothing is derived from a failing master")
+        raise StageFailed(msg, kind="gate_failed", fix=fix + " Then re-run.")
