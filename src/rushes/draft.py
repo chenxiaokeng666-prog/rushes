@@ -48,7 +48,7 @@ RECORD = "draft.json"
 PLACEHOLDER_DIR = "placeholders"  # work/draft/work/placeholders/<cue id>.png
 HEAVY_STAGES = ("matte", "skin", "bokeh")  # off in the draft: the slow picture engines
 SHARED_STAGES = ["ingest", "analyze", "transcribe", "retakes", "plan", "cut", "scan", "audio"]
-SUBTREE_STAGES = ["picture", "camoverlay", "captions"]  # + graphics placeholders and the draft render (always run)
+SUBTREE_STAGES = ["picture", "moves", "camoverlay", "captions"]  # + graphics placeholders and the draft render (always run)
 
 # placeholder look: a flat card with an amber edge, so nobody mistakes it for the designed graphic
 FILL = (28, 31, 38, 215)
@@ -227,7 +227,7 @@ def render_draft(dctx: Ctx) -> dict:
     captions last), at the draft size, encoded once with the draft encoder to ``work/draft/draft.mp4``."""
     from . import redact as redact_mod  # noqa: PLC0415
     from .render import fastpath  # noqa: PLC0415
-    from .stages.render import RENDER_DIR, _bumpers, in_source_order, window_path  # noqa: PLC0415
+    from .stages.render import RENDER_DIR, _bumpers, in_source_order, load_moves, window_path  # noqa: PLC0415
     from .timeline import from_dicts, output_fps  # noqa: PLC0415
 
     ing = read_artifact(dctx.w("ingest.json"), "ingest")
@@ -245,7 +245,7 @@ def render_draft(dctx: Ctx) -> dict:
             cam = bool(plan.get("pip") and ing.get("cam"))
             off = float(ing.get("offsets", {}).get("main", 0.0))
             fontsdir = dctx.p("brand_values.font_dir") or None
-            graph = fastpath.video_graph(pieces, fps, plan, ass if burn else None, fontsdir, cam, off, colour)
+            graph = fastpath.video_graph(pieces, fps, plan, ass if burn else None, fontsdir, cam, off, colour, load_moves(dctx))
             inputs = [["-i", ing["main"]]] + ([["-i", ing["cam"]]] if cam else [])
             frames = sum(p.frames for p in pieces if p.frames > 0)
             fastpath.encode(dctx, graph, inputs, dctx.w("mix.wav"), fps, frames, dst, colour, [encoder()], AUDIO_BITRATE)
@@ -314,7 +314,7 @@ def run_draft(ctx: Ctx, height: int = DEFAULT_HEIGHT, force: bool = False) -> di
             t = time.perf_counter()
             ctx.failed = "draft:seed"
             seed(sctx, dctx)
-            if not _run(dctx, None, None, force, ["picture", "camoverlay"]):
+            if not _run(dctx, None, None, force, ["picture", "moves", "camoverlay"]):
                 _raise_failed(dctx, dctx.failed, ctx)
             full_size = (int(ctx.p("render.width")), int(ctx.p("render.height")))
             ctx.failed = "draft:graphics"  # a failure below is reported under this name (the envelope's stage)

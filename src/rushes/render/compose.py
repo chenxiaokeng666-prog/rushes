@@ -2,7 +2,8 @@
 
 Every read conforms to CFR first (``media.cfr_filter``, exact rational rate, so a frame's PTS is its frame index) and
 cuts by frame index with ``trim=start_pts:end_pts``; input seeking (``-ss`` with ``-copyts``) only skips decoding and
-never moves a cut. Inside a window: base picture (mezzanine or source pieces, redaction blurs on the source frame first, then the picture filter plan),
+never moves a cut. Inside a window: base picture (mezzanine or source pieces, redaction blurs on the source frame first, then the picture filter plan,
+then the camera moves of ``work/moves.json`` per run, at source resolution before the fit, ``rushes.render.camera``),
 then the camera picture-in-picture, then the overlays bottom to top, each PTS-shifted so its own frame 0 lands on its
 ``out0``, then captions (ASS, output time) last. Windows are lossless FFV1 parts; the joined picture is encoded once.
 """
@@ -10,6 +11,7 @@ then the camera picture-in-picture, then the overlays bottom to top, each PTS-sh
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from ..media import Colour, audio_streams, cfr_filter, count_frames, fps_rationa
 from ..pipeline import StageFailed
 from ..stages.picture import fit_chain
 from . import ff
+from .camera import Seg, move_filter
 from .windows import Window
 
 SEEK_MARGIN_S = 2.0  # seek this far before the first needed frame: decode only, the frame index decides the cut
@@ -53,6 +56,7 @@ class WindowSources:
     colour: Colour | None = None  # decided once per render; None: untagged default for the output height
     redact: dict[str, dict] = field(default_factory=dict)  # id -> blur box (redact.as_windows), box in source coordinates
     src_size: tuple[int, int] | None = None  # source frame size the redaction boxes are normalised to
+    moves: list[Seg] = field(default_factory=list)  # camera moves on the base picture only (output frames)
 
     @property
     def col(self) -> Colour:
@@ -121,16 +125,18 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         inputs.append(["-loop", "1", "-framerate", S.rate, "-i", path] if still else _input(path, start, fps))
         return len(inputs) - 1
 
-    def picture(which: str, per_run: str) -> str:
+    def picture(which: str, per_run: str | Callable[[int, int], str]) -> str:
         runs = S.runs(which, w.f0, w.f1)
         if sum(r.frames for r in runs) != n:
             raise StageFailed(f"window {w.f0}-{w.f1}: the {which} runs cover {sum(r.frames for r in runs)} of {n} frames")
         labels = []
+        at = w.f0
         for k, r in enumerate(runs):  # per run: exact frames, then the plan (fit, LUT...) to a common W x H for concat
             i, pfx = add(r.path, r.start), f"{which}{k}_"
             g.append(run_chain(f"{i}:v", r.start, r.frames, fps, f"{pfx}in", S.col))
-            g.append(_labels(per_run, pfx))
+            g.append(_labels(per_run(at, r.frames) if callable(per_run) else per_run, pfx))
             labels.append(f"[{pfx}out]")
+            at += r.frames
         joined = "".join(labels)
         if len(labels) > 1:
             g.append(f"{joined}concat=n={len(labels)}:v=1:a=0[{which}c]")
@@ -148,7 +154,15 @@ def compose_window(w: Window, sources: WindowSources, ass: Path | None, enc: Enc
         for k, oid in enumerate(blurs):
             head += redact_mod.blur_filters(last, f"rb{k}", S.redact[oid]["box"], *S.src_size, f"rd{k}")
             last = f"rb{k}"
-    base_chain = ";".join([*head, f"[{last}]null{pre}[pre]"]) + ";" + fit_chain(S.fit, W, H).replace("[in]", "[pre]")
+
+    def base_chain(at: int, frames: int) -> str:  # the move (if any) after the plan, before the fit's one scale
+        mv = move_filter(S.moves, at, frames)
+        return (
+            ";".join([*head, f"[{last}]null{pre}{',' + mv if mv else ''}[pre]"])
+            + ";"
+            + fit_chain(S.fit, W, H).replace("[in]", "[pre]")
+        )
+
     cur = picture("base", base_chain)
     if S.cam and S.pip:
         pp = S.pip

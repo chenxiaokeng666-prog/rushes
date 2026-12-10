@@ -19,8 +19,10 @@ from ..artifacts import read_artifact, write_artifact
 from ..contract import RushesError
 from ..hardware import EncoderChoice, mezzanine_encoder, mezzanine_pix_fmt
 from ..media import Colour, audio_streams, count_frames, fps_rational, output_colour, probe, video_stream
+from ..picture.moves import segments as move_segments
 from ..pipeline import MEZZANINE_KEYS, Ctx, StageFailed, mezzanine_writer, stage
 from ..render import fastpath
+from ..render.camera import Seg
 from ..render.compose import (
     Source,
     WindowSources,
@@ -43,10 +45,24 @@ def load_overlays(ctx: Ctx) -> list[dict]:
     return overlays_mod.load(ctx)
 
 
+def load_moves(ctx: Ctx) -> list[Seg]:
+    """The camera moves of work/moves.json as renderer segments (empty without the file, with ``moves.style = off``
+    or when nothing was placed)."""
+    f = ctx.w("moves.json")
+    if not f.exists():
+        return []
+    return move_segments(read_artifact(f, "moves").get("moves") or [])
+
+
 def _inputs(ctx: Ctx) -> list[Path]:
     fixed = ["edl.json", "picture.json", "captions.ass", "mix.wav", "ingest.json", "redact.json"]
     if mezzanine_writer(ctx):  # keyed on the writer's manifest, never on what happens to sit in work/mezz
         fixed.append(mezzanine.MANIFEST)
+    try:  # keyed on moves.json only when it places a move: moves.style = off leaves the render key as it was
+        if load_moves(ctx):
+            fixed.append("moves.json")
+    except Exception:  # noqa: BLE001 - a broken artifact is reported when the stage reads it
+        fixed.append("moves.json")
     clips = []
     try:
         clips = [Path(o["clip"]) for o in load_overlays(ctx) if o.get("clip")]
@@ -149,6 +165,7 @@ def window_path(
         pip=plan.get("pip") if cam else None,
         fontsdir=ctx.p("brand_values.font_dir") or None,
         colour=colour,
+        moves=load_moves(ctx),
     )
     rd = ctx.w(RENDER_DIR)
     for old in [*rd.glob("window_*"), *rd.glob("intro*"), *rd.glob("outro*"), *rd.glob("joined*"), *rd.glob("audio*")]:
@@ -238,6 +255,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         cam,
         float(ing.get("offsets", {}).get("main", 0.0)),
         colour,
+        load_moves(ctx),
     )
     frames = sum(p.frames for p in pieces if p.frames > 0)
     used = fastpath.encode(ctx, graph, inputs, ctx.w("mix.wav"), fps, frames, ctx.o("master.mp4"), colour)

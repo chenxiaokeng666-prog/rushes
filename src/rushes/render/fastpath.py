@@ -18,6 +18,7 @@ from ..stages.picture import fit_chain
 from ..timeline import Piece
 from ..util import log
 from . import ff
+from .camera import Seg, move_filter
 from .compose import ass_filter, run_chain
 
 
@@ -27,13 +28,29 @@ def piece_starts(pieces: list[Piece], fps: float, offset: float = 0.0) -> list[t
     return [(max(0, round((p.src0 + offset) * f)), p.frames) for p in pieces if p.frames > 0]
 
 
-def cut_chain(inp: str, runs: list[tuple[int, int]], fps: float, out: str, prefix: str, colour: Colour | None = None) -> str:
-    """``[inp]`` -> the runs back to back -> ``[out]`` with PTS N / rate (one decode, split per piece)."""
+def cut_chain(
+    inp: str,
+    runs: list[tuple[int, int]],
+    fps: float,
+    out: str,
+    prefix: str,
+    colour: Colour | None = None,
+    moves: list[Seg] | None = None,
+) -> str:
+    """``[inp]`` -> the runs back to back -> ``[out]`` with PTS N / rate (one decode, split per piece). ``moves``: the
+    camera moves (output frames) applied per run at source resolution (``rushes.render.camera``)."""
     r = fps_rational(fps)
     k = len(runs)
     g = [f"[{inp}]split={k}" + "".join(f"[{prefix}s{i}]" for i in range(k))] if k > 1 else [f"[{inp}]null[{prefix}s0]"]
+    at = 0
     for i, (a, n) in enumerate(runs):
-        g.append(run_chain(f"{prefix}s{i}", a, n, fps, f"{prefix}p{i}", colour))
+        mv = move_filter(moves or [], at, n)
+        if mv:
+            g.append(run_chain(f"{prefix}s{i}", a, n, fps, f"{prefix}m{i}", colour))
+            g.append(f"[{prefix}m{i}]{mv}[{prefix}p{i}]")
+        else:
+            g.append(run_chain(f"{prefix}s{i}", a, n, fps, f"{prefix}p{i}", colour))
+        at += n
     joined = "".join(f"[{prefix}p{i}]" for i in range(k))
     g.append(
         f"{joined}concat=n={k}:v=1:a=0,setpts=N/({r.numerator}/{r.denominator})/TB[{out}]"
@@ -52,11 +69,13 @@ def video_graph(
     cam_input: bool,
     main_offset: float = 0.0,
     colour: Colour | None = None,
+    moves: list[Seg] | None = None,
 ) -> str:
-    """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``."""
+    """The whole fast-path filter graph, ``[0:v]`` (and ``[1:v]`` for the camera) to ``[v]``. ``moves`` apply to the
+    main picture only, never to the camera picture-in-picture or the captions."""
     W, H = plan["width"], plan["height"]
     g = [
-        cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour),
+        cut_chain("0:v", piece_starts(pieces, fps, main_offset), fps, "cut", "m", colour, moves),
         "[cut]null" + "".join("," + x for x in plan["pre"]) + "[in]",
         fit_chain(plan["fit"], W, H),
     ]
