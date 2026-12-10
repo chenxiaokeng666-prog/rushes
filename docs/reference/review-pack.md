@@ -55,6 +55,7 @@ Times are seconds. `src*` is take (source) time, `out*` and `t*` are output time
 | `captions` | a caption cue | `t0`, `t1`, `text` (one line per row), `src`, `placement` (`baseline`, `style`, `box`) when placed |
 | `graphics` | a graphics card | `kind`, `template`, `params`, `out0`, `out1`, `f0`, `f1`, `src`, `box`, `clip`, `ref` (the stage's own `gfx-NNN-kind` id) |
 | `overlays` | an overlay of another stage (the camera card) | `kind`, `owner`, `out0`, `out1`, `src0`, `src1`, `box`, `ref` |
+| `broll` | a B-roll span (`work/broll.json`), present when the broll stage placed any | `kind` and `insert` (the insert name), `phrase`, `layout`, `out0`, `out1`, `src` (take time of the anchor word), `reason`, `ref` (the stage's own id) |
 
 Top level: `id_scheme` (`rushes.decision-id/1`), `out_fps`, `runtime`, `source_duration`, `counts` per key,
 `warnings`, `inputs` (the run files it read), `missing` (optional files that were absent and what that leaves out) and
@@ -96,6 +97,7 @@ no spaces) of the entry's `key`. Graphics and overlays carry their kind, normali
 | `graphic:<kind>:` | kind, and the take-time start of the word it is tied to (a sentence's first word, a spoken link's word), then for a card from `edits.json` its ordinal among the cards at that sentence; or `end` |
 | `overlay:<kind>:` | owner, kind, and the rush and take-time start |
 | `move:` | the move's kind (`push-in`, `punch-in`, `ken-burns`), rush and the take-time start of its first frame; listed under `moves` only when the moves stage placed any (`work/moves.json`, the same ids); feedback `reject` vetoes the move |
+| `broll:` | the insert name and the take-time start of the span's anchor word (the first matched word); the same ids the broll stage writes to `work/broll.json`; feedback `reject` vetoes the span (edits.json `broll`), `change` is not supported |
 
 The rules that make ids stable:
 
