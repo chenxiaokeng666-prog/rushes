@@ -157,12 +157,9 @@ def edge_fragments(
         if duration - last["t1"] <= tol and float(np.mean(env[a:b])) > thr:
             out["end"] = sents[-1]["id"]
     if bool(np.all(env[:3] > thr)):  # a short voiced onset counts: the first 30 ms, not an average over 100 ms
-        first = words[sents[0]["w0"]]
-        text = str(first.get("w") or first.get("word") or "").lstrip("\"'([")
-        # voice from the first frame, a first word that begins a sentence (capital, number) and sits at the start: it looks
-        # whole, so only a note; a lowercase first word, or one the voice precedes by a beat, may be a word cut in half
-        looks_whole = bool(text) and (text[0].isupper() or text[0].isdigit()) and first["t0"] <= START_WHOLE_T0
-        out["start" if not looks_whole else "start_note"] = sents[0]["id"]
+        # voice from the first frame with no silence or ramp before it: a capital letter from the recogniser proves nothing
+        # (a recording can begin mid-word), so the start is open until ``keep`` says the first sentence is whole
+        out["start"] = sents[0]["id"]
     return out
 
 
@@ -230,8 +227,9 @@ def sentence_complete(
     nxt = words[sents[k]["w1"] + 1] if sents[k]["w1"] + 1 < len(words) else None
     if bare in DANGLING or txt.endswith(("...", "\u2026", ",", ";", ":", "-")):
         return False
-    if nxt is None and end_t is not None and end_t - w["t1"] < SOURCE_END_S:
-        return False
+    if nxt is None and end_t is not None and end_t - w["t1"] < SOURCE_END_S:  # the source stops right after it: on its own
+        if not _complete(w["w"]) or falls is False:  # that proves nothing, but with another sign it means cut off
+            return False
     paused = (nxt["t0"] - w["t1"] >= min_gap) if nxt is not None else (end_t is not None and end_t - w["t1"] >= SOURCE_END_S)
     if falls is False and not txt.endswith("?") and not paused:  # a flat voice that runs straight on has not finished
         return False
@@ -298,7 +296,6 @@ def split_open_tail(
     return sents
 
 
-START_WHOLE_T0 = 0.3  # a capitalised first word this close to t = 0 with voice from frame 0 looks whole
 ABS_SILENT_DB = -80.0  # nobody speaks under this: a black card's digital silence, not a quiet voice or a noisy room
 
 
@@ -559,7 +556,7 @@ def edges_gate(
     a, b = _i(t1, len(env), hop), _i(src1, len(env), hop) + 1
     end = {
         "tail_s": round(master_s - last_word_out_s, 3),
-        "tail_ok": master_s - last_word_out_s >= min_tail_s - 1e-6,
+        "tail_ok": master_s - last_word_out_s >= min_tail_s - 1e-6 or override,
         "source_end_ok": float(edl.get("source_duration", 0.0)) - t1 >= MIN_SOURCE_END - 1e-6 or override,
         "sentence_ok": bool(e.get("sentence_end", True)) or override,
         "complete_ok": float(e.get("unaccounted_s", 0.0)) < 0.3 or override,

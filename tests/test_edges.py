@@ -957,12 +957,16 @@ def test_start_open_on_a_one_sentence_take_and_on_a_short_onset():
     assert edges.edge_fragments(w2, sentences_from_words(w2), e2, 6.0, edges.floor_db(e2))["start"] == 0
 
 
-def test_a_capitalised_first_word_at_the_start_is_a_note_not_an_open_start():
+def test_a_capitalised_first_word_does_not_clear_voice_at_frame_zero():
     w = words_of([("Hello", 0.05, 0.4), ("there.", 0.45, 0.9), ("New", 3.0, 3.3), ("one.", 3.4, 3.8)])
     s = sentences_from_words(w)
     e = env_of(6.0, [(0.0, 0.95), (3.0, 3.85)])
-    out = edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e))
-    assert out["start"] is None and out["start_note"] == 0
+    assert edges.edge_fragments(w, s, e, 6.0, edges.floor_db(e))["start"] == 0  # needs keep, whatever the recogniser wrote
+    e2 = env_of(6.0, [(0.0, 0.95), (3.0, 3.85)])
+    e2[:3] = e2[3] - 30  # the onset ramps up from quiet: a real start
+    assert edges.edge_fragments(w, s, e2, 6.0, edges.floor_db(e2))["start"] is None
+    e3 = env_of(6.0, [(0.3, 0.95), (3.0, 3.85)])  # a clean start after a beat of quiet: nothing to flag
+    assert edges.edge_fragments(w, s, e3, 6.0, edges.floor_db(e3))["start"] is None
 
 
 def test_quiet_speech_unaligned_is_never_dropped_as_silence():
@@ -1102,12 +1106,19 @@ def test_property_a_function_word_never_ends_a_sentence(w):
 
 @settings(max_examples=40, deadline=None)
 @given(st.floats(0.0, 0.49))
-def test_property_a_source_that_ends_within_half_a_second_of_the_last_word_is_unfinished(gap):
+def test_property_a_source_end_close_to_the_last_word_counts_only_with_another_sign(gap):
     words = words_of([("Fine.", 1.0, 1.5), ("All", 3.0, 3.3), ("done.", 3.4, 3.7)])
     sents = [{"id": 0, "w0": 0, "w1": 0}, {"id": 1, "w0": 1, "w1": 2}]
-    assert edges.sentence_complete(sents, 1, words, end_t=3.7 + gap) is False
-    assert edges.incomplete_ending(sents, words, within=15.0, end_t=3.7 + gap) == [1]
-    assert edges.sentence_complete(sents, 1, words, end_t=3.7 + 0.6) is True
+    end = 3.7 + gap
+    assert edges.sentence_complete(sents, 1, words, end_t=end) is True  # punctuated: "All done." survives
+    assert edges.sentence_complete(sents, 1, words, end_t=end, falls=True) is True
+    assert edges.incomplete_ending(sents, words, within=15.0, end_t=end, falls=lambda w: True) == []
+    assert edges.sentence_complete(sents, 1, words, end_t=end, falls=False) is False  # flat pitch as well: cut off
+    bare = words_of([("Fine.", 1.0, 1.5), ("All", 3.0, 3.3), ("done", 3.4, 3.7)])  # no full stop as well
+    assert edges.sentence_complete(sents, 1, bare, end_t=end) is False
+    assert edges.incomplete_ending(sents, bare, within=15.0, end_t=end) == [1]
+    ending_in = words_of([("Fine.", 1.0, 1.5), ("Seeing", 3.0, 3.3), ("in.", 3.4, 3.7)])
+    assert edges.sentence_complete(sents, 1, ending_in, end_t=end, falls=True) is False  # a function word, always
 
 
 def _tone(f0, f1, secs=0.5, rate=16000):
@@ -1142,4 +1153,21 @@ def test_a_flat_pitch_does_not_veto_a_last_sentence_the_source_leaves_quiet_afte
     words = words_of([("Fine.", 1.0, 1.5), ("Thanks", 3.0, 3.3), ("watching.", 3.4, 3.7)])
     sents = [{"id": 0, "w0": 0, "w1": 0}, {"id": 1, "w0": 1, "w1": 2}]
     assert edges.sentence_complete(sents, 1, words, end_t=6.0, falls=False) is True
-    assert edges.sentence_complete(sents, 1, words, end_t=3.9, falls=False) is False  # the source stops right after it
+    assert edges.sentence_complete(sents, 1, words, end_t=3.9, falls=False) is False  # the source stops right after it, flat
+
+
+def test_restoring_an_unpunctuated_ending_near_the_source_end_passes_edges_clean(tmp_path):
+    from rushes.stages.cut import build_edl
+
+    spec = [("Hello", 2.0, 2.4), ("there", 2.5, 2.9), ("everyone.", 3.0, 3.6), ("Here", 5.0, 5.3), ("is", 5.4, 5.5), ("the", 5.6, 5.7), ("second", 5.8, 6.2), ("point", 6.3, 6.8)]  # fmt: skip
+    ctx = _cut_ctx(tmp_path, spec, [(2.0, 3.6), (5.0, 6.8)], 7.0)  # no full stop, the source ends 0.2 s after it
+    edl = build_edl(ctx)
+    assert edl["kept_sentences"] == [0] and any("ending trimmed" in w for w in edl["warnings"])
+    (tmp_path / "b").mkdir()
+    ctx2 = _cut_ctx(tmp_path / "b", spec, [(2.0, 3.6), (5.0, 6.8)], 7.0, edits={"keep": [1]})
+    edl2 = build_edl(ctx2)
+    assert 1 in edl2["kept_sentences"] and edl2["edges"]["override"] is True
+    ok, info = edges.edges_gate(
+        edl2, _env_for(ctx2), min_tail_s=0.3, master_s=edl2["runtime"], last_word_out_s=edl2["runtime"] - 0.2
+    )
+    assert info["override"] is True and ok, info

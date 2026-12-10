@@ -600,12 +600,8 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         float(ctx.p("cut.key_pause", E["max_pause"])),
         float(ctx.p("cut.key_post", E["post_roll"])),
     )
-    if frag.get("start_note") is not None:
-        warn_edges.append(
-            f"the voice sounds from the first frame of the recording: sentence {frag['start_note']} looks whole (it starts with a capital and sits at the start), kept as is"
-        )
     for side, sid in frag.items():
-        if sid is None or side == "start_note":
+        if sid is None:
             continue
         txt = next(x["text"] for x in sents if x["id"] == sid)
         if side == "start":  # indeterminate: never dropped; edges_clean fails until keep says the first word is whole
@@ -707,8 +703,9 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None, _degraded: tuple[str,
         kept = {s["id"] for s in sents if any(p["src0"] - 0.01 <= s["t0"] and s["t1"] <= p["src1"] + 0.01 for p in pieces)}
     edge_info = edgelib.edge_report(pieces, edge_info, ing["duration"]) if edge_info else {}
     if edge_info:
-        if frag["end"] is not None and frag["end"] in keep_ids:
-            edge_info["override"] = True
+        last_kept = max(kept) if kept else None
+        if (frag["end"] is not None and frag["end"] in keep_ids) or (last_kept is not None and last_kept in keep_ids):
+            edge_info["override"] = True  # the user confirmed the ending (edits.json keep, or feedback restoring a trimmed one)
         edge_info["start_open"] = frag["start"] is not None
         edge_info["start_keep"] = frag["start"] is not None and frag["start"] in keep_ids
     warn += warn_edges + list(_degraded)
