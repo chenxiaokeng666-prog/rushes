@@ -231,7 +231,8 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `enabled` | boolean |  | Make a soft subject alpha for every kept piece that shows a face (work/matte/<piece>.mkv). Needed by skin, bokeh and cut-out camera overlays; heavy (see matte.engine). |
+| `enabled` | boolean |  | Make soft subject alpha only for the output ranges consumed by bokeh or cut-out camera overlays (work/matte/<range>.mkv); heavy (see matte.engine). |
+| `stride` | string or integer | `auto`, `1`, `2`, `3` | Matte inference spacing: 1 = every frame; 2 or 3 = infer keyframes and reconstruct intervening low-resolution alpha with OpenCV DIS optical flow before the existing temporal filter. A reconstructed frame whose two warped neighbours disagree above 0.12 at the 95th percentile is inferred exactly. auto uses 1 when analyze activity is at least 0.08 or normalized face-track speed is at least 0.08/s; 3 when available measures are at most 0.012 and 0.015/s respectively; otherwise 2. |
 | `refine` | string | `auto`, `off`, `colour` | Experimental, off by default: on the benchmark clip it does not lower bokeh_band_range (worse on the benchmark windows) and leaves visible seams and carved holes on the head, hands and shoulders. Alpha refinement before the matte is stored: colour = re-estimate the soft band from the local subject and background colours of the frame (for coarse, low-resolution mattes); off = the engine's alpha as it is; auto = colour over a coarse engine (matte/mediapipe), off over every other (BiRefNet's alphas and cache keys stay as they were). |
 
 ## [skin]

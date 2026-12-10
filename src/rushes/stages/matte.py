@@ -1,19 +1,21 @@
-"""matte: a soft subject alpha for every kept piece that shows a face (DESIGN 10.6, ADR 0009).
+"""matte: a soft subject alpha for picture ranges that consume one (DESIGN 10.6, ADR 0009).
 
 Runs the ``matte`` port (``matte.engine``; ``birefnet`` by default, ``mediapipe`` for speed) on the camera rush (the
-take's ``cam`` file when it has one, else ``main``), one EDL piece at a time, **at the output rate**: each request is
-the piece's frames on the rush conformed to ``out_fps`` from its start (`rushes.range_cache.piece_range(piece, out_fps,
-out_fps, offset)`, after the rush's sync offset), the grid render cuts on, so alpha frame ``i`` is the picture of output
-frame ``piece.f0 + i`` for any rush rate or VFR source. Rush positions do not move when an earlier piece changes, so the
-range cache serves every piece an edit did not touch. Writes ``work/matte/<piece>.mkv`` (FFV1 gray16le, exactly
-``piece.frames`` frames at ``out_fps``, the rush's size) and ``work/matte.json`` (``rushes.matte/1``, with the rate).
+take's ``cam`` file when it has one, else ``main``), one planned EDL-piece range at a time, **at the output rate**:
+each request is the range's frames on the rush conformed to ``out_fps`` from its start
+(`rushes.range_cache.piece_range(piece, out_fps, out_fps, offset)`, after the rush's sync offset), the grid render cuts
+on, so alpha frame ``i`` is the picture of output
+frame ``range.f0 + i`` for any rush rate or VFR source. The planned ranges are the whole pieces bokeh consumes and the
+visible cut-out camoverlay spans outside full-face layout beats, with transition margin. Rush positions do not move
+when an earlier piece changes, so the range cache serves every untouched range. Writes ``work/matte/<range>.mkv``
+(FFV1 gray16le, exactly the range's frames at ``out_fps``, the rush's size) and ``work/matte.json``.
 
 Skipped with a recorded reason, never matted as an empty subject:
 
-- pieces outside the rush's coverage: starting before the rush does (a camera started late) or ending more than
+- planned ranges outside the rush's coverage: starting before the rush does (a camera started late) or ending more than
   ``TAIL_CLONE`` frames after its last frame (render clones at most that many);
-- pieces where the analyze face track has no face at any sample (screen-only pieces, a camera pointed away). Without a
-  face track (analyze skipped or no face engine) every covered piece is matted.
+- ranges where the analyze face track has no face at any sample (screen-only pictures, a camera pointed away). Without
+  a face track (analyze skipped or no face engine) every covered planned range is matted.
 
 Off by default (``matte.enabled = false``): then only an empty record is written.
 
@@ -65,14 +67,18 @@ from ..media import fps_rational, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..pipeline import cancelled as run_cancelled
 from ..profiles import COARSE_MATTES
-from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
-from ..timeline import load_pieces, output_fps
+from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root
+from ..timeline import Piece, load_pieces, output_fps
 from ..util import log
 
 DIR = "matte"
 # Mean luma difference per second (analyze activity, 0..1) above which the camera counts as moving. A seated talking
 # head measures about 0.005-0.03 on the benchmark clip; a pan or a handheld camera far more.
 STATIC_ACTIVITY = 0.04
+AUTO_LOW_ACTIVITY = 0.012  # analyze mean-luma motion per second: at or below this is very low motion
+AUTO_HIGH_ACTIVITY = 0.08  # at or above this is high motion
+AUTO_LOW_FACE_SPEED = 0.015  # normalized frame diagonals per second
+AUTO_HIGH_FACE_SPEED = 0.08
 CHECK_EVERY = 5  # the refinement's blockiness is measured on every 5th frame (its area loss on every frame)
 REFINE_ALGO = "matte-refine/2"  # bump when picture.refine changes its pixels (range cache key of refined pieces)
 PIPELINE_AHEAD = 2  # the piece being posted plus at most two upload/infer pieces
@@ -86,13 +92,12 @@ def _pipeline_bytes(frames: int, width: int, height: int, overlap: int = 0) -> i
 
 
 def _inputs(ctx: Ctx) -> list[Path]:
-    paths = [ctx.w("ingest.json"), ctx.w("edl.json"), ctx.w("analysis.json")]
+    paths = [ctx.w(f"{n}.json") for n in ("ingest", "edl", "analysis", "broll", "layout", "moves")]
     try:
         ing = json.loads(ctx.w("ingest.json").read_text())
     except (OSError, ValueError):
         return paths
-    role = _role(ing)
-    return paths + ([Path(ing[role])] if ing.get(role) and Path(ing[role]).is_file() else [])
+    return paths + [Path(ing[role]) for role in ("main", "cam") if ing.get(role) and Path(ing[role]).is_file()]
 
 
 def _role(ing: dict) -> str:
@@ -230,6 +235,103 @@ def _has_face(rush: dict | None, t0: float, t1: float) -> bool | None:
     return any(s["box"] is not None for s in inside)
 
 
+def resolve_stride(value: str | int, rush: dict | None, t0: float, t1: float) -> int:
+    """Resolve ``matte.stride`` for one Take-time range from analyze motion and normalized face-track speed.
+
+    Auto uses stride 1 when either maximum activity is at least `AUTO_HIGH_ACTIVITY` or maximum face-centre speed is
+    at least `AUTO_HIGH_FACE_SPEED`; stride 3 when available measures are all at or below the low thresholds; otherwise
+    stride 2. Missing analysis therefore takes the safe middle choice.
+    """
+    if value != "auto":
+        return max(1, min(3, int(value)))
+    activity = [float(a["value"]) for a in (rush or {}).get("activity") or [] if t0 <= float(a["t"]) < t1]
+    faces = [s for s in (rush or {}).get("faces") or [] if t0 <= float(s["t"]) < t1 and s.get("box")]
+    speeds = []
+    for a, b in zip(faces, faces[1:]):
+        dt = float(b["t"]) - float(a["t"])
+        if dt <= 0:
+            continue
+        ac = (float(a["box"][0]) + float(a["box"][2]) / 2, float(a["box"][1]) + float(a["box"][3]) / 2)
+        bc = (float(b["box"][0]) + float(b["box"][2]) / 2, float(b["box"][1]) + float(b["box"][3]) / 2)
+        speeds.append(math.hypot(bc[0] - ac[0], bc[1] - ac[1]) / (math.sqrt(2.0) * dt))
+    motion, face_speed = (max(activity) if activity else None), (max(speeds) if speeds else None)
+    if (motion is not None and motion >= AUTO_HIGH_ACTIVITY) or (face_speed is not None and face_speed >= AUTO_HIGH_FACE_SPEED):
+        return 1
+    measured = motion is not None or face_speed is not None
+    if measured and (motion is None or motion <= AUTO_LOW_ACTIVITY) and (face_speed is None or face_speed <= AUTO_LOW_FACE_SPEED):
+        return 3
+    return 2
+
+
+def _scope_ranges(ctx: Ctx, role: str, placed: list, fps: float, rush: dict | None) -> list[dict]:
+    """Merged per-piece output ranges needed by every pre-matte-known alpha consumer."""
+    skip = set(ctx.p("stages.skip") or [])
+    ranges: list[dict] = []
+    if "bokeh" not in skip and ctx.p("bokeh.enabled", False):
+        if role == "main":
+            from ..broll import opaque_frames  # noqa: PLC0415
+            from .broll import load_spans  # noqa: PLC0415
+
+            hidden = [opaque_frames(s, fps) for s in load_spans(ctx)]
+            for k, (p, _, _) in enumerate(placed):
+                covered = any(ab and ab[0] <= p.f0 and p.f1 <= ab[1] for ab in hidden)
+                if not covered:
+                    ranges.append({"piece": k, "f0": p.f0, "f1": p.f1, "consumer": "bokeh"})
+    cutout = (
+        "camoverlay" not in skip and ctx.p("camoverlay.enabled", False) and str(ctx.p("camoverlay.style", "rounded")) == "cutout"
+    )
+    if cutout:
+        from .camoverlay import planned_matte_ranges  # noqa: PLC0415
+
+        ranges += planned_matte_ranges(ctx, role, placed, fps)
+
+    grouped: dict[int, list[dict]] = {}
+    for item in ranges:
+        grouped.setdefault(int(item["piece"]), []).append(item)
+    out = []
+    for k, items in sorted(grouped.items()):
+        merged: list[dict] = []
+        for item in sorted(items, key=lambda x: (int(x["f0"]), int(x["f1"]))):
+            a, z = int(item["f0"]), int(item["f1"])
+            if merged and a <= merged[-1]["f1"]:
+                merged[-1]["f1"] = max(merged[-1]["f1"], z)
+                merged[-1]["consumers"] = sorted(set(merged[-1]["consumers"]) | {str(item["consumer"])})
+            else:
+                merged.append({"piece": k, "f0": a, "f1": z, "consumers": [str(item["consumer"])]})
+        out += merged
+    return out
+
+
+def matte_asset(
+    ctx: Ctx,
+    doc: dict | None,
+    role: str,
+    piece: int,
+    f0: int,
+    f1: int,
+    piece_f0: int,
+    piece_frames: int,
+) -> tuple[Path | None, int, str | None]:
+    """Matte file and its first frame for an output range, asserting scoped consumers never read outside the plan."""
+    if not doc or doc.get("role") != role:
+        return None, 0, "matte is missing or belongs to another rush"
+    for key, rec in (doc.get("pieces") or {}).items():
+        rec_piece = int(rec.get("piece", int(str(key).split("-", 1)[0])))
+        if rec_piece != piece:
+            continue
+        out = rec.get("out") or [piece_f0, piece_f0 + int(rec.get("frames", piece_frames))]
+        if int(out[0]) <= f0 and f1 <= int(out[1]):
+            if rec.get("skipped"):
+                return None, 0, str(rec["skipped"])
+            if int(rec.get("frames", -1)) != int(out[1]) - int(out[0]):
+                return None, 0, f"matte record {key} has stale frame bounds"
+            path = ctx.w("matte") / f"{key}.mkv"
+            return (path, f0 - int(out[0]), None) if path.is_file() else (None, 0, f"matte file {path.name} is missing")
+    if doc.get("scope_version"):
+        raise AssertionError(f"matte consumer requested piece {piece:04d} output frames {f0}..{f1} outside the planned ranges")
+    return None, 0, "matte.json has no record"
+
+
 def _link(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
@@ -254,7 +356,11 @@ def resolve_refine(value: str | None, engine_id: str) -> str:
 def _key_values(ctx: Ctx, values: dict) -> dict:
     """The stage key's profile values with ``matte.refine`` resolved for the engine in front; dropped when ``off``."""
     raw = values.get("matte.refine")
-    if raw in (None, "off") or not values.get("matte.enabled"):
+    skip = set(values.get("stages.skip") or [])
+    consumer = ("bokeh" not in skip and values.get("bokeh.enabled")) or (
+        "camoverlay" not in skip and values.get("camoverlay.enabled") and values.get("camoverlay.style") == "cutout"
+    )
+    if raw in (None, "off") or not values.get("matte.enabled") or not consumer:
         # off (the default) never selects an engine: key computation stays free and never touches a remote worker
         return {k: v for k, v in values.items() if k != "matte.refine"}
     if raw != "auto":
@@ -266,6 +372,18 @@ def _key_values(ctx: Ctx, values: dict) -> dict:
     method = resolve_refine(values["matte.refine"], engine_id)
     out = {k: v for k, v in values.items() if k != "matte.refine"}
     return out if method == "off" else out | {"matte.refine": method}
+
+
+def _uses_engine(ctx: Ctx) -> bool:
+    """Whether profile settings name a picture consumer; exact empty plans return before selection at run time."""
+    skip = set(ctx.p("stages.skip") or [])
+    bokeh = "bokeh" not in skip and bool(ctx.p("bokeh.enabled", False))
+    cutout = (
+        "camoverlay" not in skip
+        and bool(ctx.p("camoverlay.enabled", False))
+        and str(ctx.p("camoverlay.style", "rounded")) == "cutout"
+    )
+    return bokeh or cutout
 
 
 def _sha(path: Path) -> str:
@@ -323,6 +441,13 @@ def _refine_piece(
     "matte",
     reads=[
         "matte",
+        "bokeh.enabled",
+        "camoverlay",
+        "layout.transition_s",
+        "picture.fit",
+        "render.width",
+        "render.height",
+        "stages.skip",
         "plugins.allow",
         "hardware.accel",
         "hardware.remote",
@@ -334,7 +459,15 @@ def _refine_piece(
     tool="ffmpeg",
     engine="matte",
     key_values=_key_values,
-    needs=["work/ingest.json", "work/edl.json", "work/analysis.json"],
+    uses_engine=_uses_engine,
+    needs=[
+        "work/ingest.json",
+        "work/edl.json",
+        "work/analysis.json",
+        "work/broll.json",
+        "work/layout.json",
+        "work/moves.json",
+    ],
     writes=["work/matte/**"],
     cpu_cost=4,
 )
@@ -362,30 +495,56 @@ def matte(ctx: Ctx) -> None:
     face_track = bool(rush and rush.get("face_engine"))
     if not face_track:
         log("matte: no face track for this rush (analyze skipped or no face engine); matting every covered piece")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    recs: dict[str, dict] = {}
+    scopes = _scope_ranges(ctx, role, placed, out_fps, rush)
+    if not scopes:
+        for old in out_dir.glob("*.mkv"):
+            old.unlink(missing_ok=True)
+        doc = {
+            "rush": rush_path.name,
+            "role": role,
+            "engine": None,
+            "reason": "no planned picture range consumes the matte",
+            "face_track": face_track,
+            "scope_version": 1,
+            "stride": ctx.p("matte.stride", "auto"),
+            "pieces": {},
+        }
+        write_artifact(ctx.w("matte.json"), "matte", doc)
+        log("matte: no planned picture range consumes the matte")
+        return
+    work = []
+    before = 0
+    for ordinal, scope in enumerate(scopes):
+        k = int(scope["piece"])
+        original = placed[k][0]
+        a, z = int(scope["f0"]), int(scope["f1"])
+        rel0, rel1 = a - original.f0, z - original.f0
+        src0, src1 = original.src0 + rel0 / out_fps, original.src0 + rel1 / out_fps
+        p = Piece(original.rush, src0, src1, a / out_fps, z / out_fps, a, z)
+        raw0 = round((original.src0 + offset) * out_fps) + rel0
+        s0, s1 = max(0, raw0), max(0, raw0) + p.frames
+        reason = _coverage(p, raw0, n_rush, role, out_fps)
+        if reason is None and _has_face(rush, p.src0, p.src1) is False:
+            reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
+        key = f"{k:04d}" if (a, z) == (original.f0, original.f1) else f"{k:04d}-{rel0:06d}-{rel1:06d}"
+        stride = resolve_stride(ctx.p("matte.stride", "auto"), rush, p.src0, p.src1)
+        work.append((ordinal, key, k, p, raw0, s0, s1, reason, before, scope["consumers"], stride))
+        before += p.frames
+
+    total = before
+    runnable = [item for item in work if item[7] is None]
     bound = ctx.engines.select("matte")
     method = resolve_refine(ctx.p("matte.refine", "off"), bound.manifest.id)
     cache = rhash = None
+    counts: dict[str, int] = {}
     if method != "off":
         cap = ctx.p("cache.range_max_gb")
         cache = RangeCache(default_root(), DEFAULT_MAX_GB if cap is None else float(cap))
         rhash = rush_hash(rush_path, hashes_memo(ctx.outdir))
         counts = bound.record(ctx).setdefault("refine_cache", {"hits": 0, "misses": 0})
         log(f"matte: refine {method} over {bound.manifest.id} (matte.refine = {ctx.p('matte.refine', 'off')})")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    recs: dict[str, dict] = {}
-    total = sum(q.frames for q, _, _ in placed)
-    work = []
-    before = 0
-    for k, (p, _, _) in enumerate(placed):
-        raw0 = round((p.src0 + offset) * out_fps)
-        s0, s1 = piece_range(p, out_fps, out_fps, offset=offset)
-        reason = _coverage(p, raw0, n_rush, role, out_fps)
-        if reason is None and _has_face(rush, p.src0, p.src1) is False:
-            reason = f"no face in the face track for {p.src0:.2f}-{p.src1:.2f} s"
-        work.append((k, p, raw0, s0, s1, reason, before))
-        before += p.frames
-
-    runnable = [item for item in work if item[5] is None]
     width, height = int(stream["width"]), int(stream["height"])
     fallback_lock = threading.Lock()
 
@@ -411,13 +570,13 @@ def matte(ctx: Ctx) -> None:
         overlap = math.ceil(active.manifest.overlap_s * out_fps - 1e-9)
 
         def run_piece(item):  # noqa: ANN001,ANN202
-            k, p, _, s0, s1, _, before_piece = item
+            ordinal, _key, _piece, p, _raw0, s0, s1, _reason, before_piece, _consumers, stride = item
             if failed.is_set() or run_cancelled(ctx):
                 raise KeyboardInterrupt("matte run cancelled before the remote call")
             with ctx.events.stage_thread(ctx.stage):
                 with ctx.events.piece(
-                    piece=k,
-                    pieces=len(placed),
+                    piece=ordinal,
+                    pieces=len(work),
                     before=before_piece,
                     frames=p.frames,
                     total=total,
@@ -429,7 +588,7 @@ def matte(ctx: Ctx) -> None:
                 ):
                     limit = _pipeline_bytes(p.frames, width, height, overlap) if client is not None else matte_budget()
                     with frame_budget(limit):
-                        req = MatteReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps, seed_mask=None)
+                        req = MatteReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps, seed_mask=None, stride=stride)
                         return active.run(req, ctx)
 
         def stop_peers(future: Future) -> None:
@@ -455,14 +614,14 @@ def matte(ctx: Ctx) -> None:
             budget = matte_budget()
             while submit_at < len(runnable) and len(futures) < 1 + PIPELINE_AHEAD and not failed.is_set():
                 item = runnable[submit_at]
-                k, p = item[0], item[1]
-                span = (item[3], item[4])
+                ordinal, p = item[0], item[3]
+                span = (item[5], item[6])
                 weight = _pipeline_bytes(p.frames, width, height, overlap)
                 if futures and (used + weight > budget or span in active_ranges):
                     break
                 future = executor.submit(run_piece, item)
                 future.add_done_callback(stop_peers)
-                futures[k], weights[k] = future, weight
+                futures[ordinal], weights[ordinal] = future, weight
                 active_ranges.add(span)
                 used += weight
                 submit_at += 1
@@ -470,9 +629,9 @@ def matte(ctx: Ctx) -> None:
         fill()
         pipeline_ok = False
         try:
-            for k, p, raw0, s0, s1, reason, before in work:
-                key = f"{k:04d}"
+            for ordinal, key, piece, p, raw0, s0, s1, reason, before, consumers, stride in work:
                 dst = out_dir / f"{key}.mkv"
+                scope = {"piece": piece, "out": [p.f0, p.f1], "consumers": consumers, "stride": stride}
                 if reason:
                     dst.unlink(missing_ok=True)
                     recs[key] = {
@@ -482,23 +641,23 @@ def matte(ctx: Ctx) -> None:
                         "frames": p.frames,
                         "src": [raw0, raw0 + p.frames],
                     }
-                    recs[key] |= {"stability": None, "area": None, "skipped": reason}
+                    recs[key] |= {**scope, "stability": None, "area": None, "skipped": reason}
                     log(f"matte: piece {key} skipped ({reason})")
                     done = before + p.frames
-                    ctx.events.progress(piece=k, pieces=len(placed), frames=done, fraction=done / max(1, total))
+                    ctx.events.progress(piece=ordinal, pieces=len(work), frames=done, fraction=done / max(1, total))
                     continue
                 if executor is None:
-                    res = run_piece((k, p, raw0, s0, s1, reason, before))
+                    res = run_piece((ordinal, key, piece, p, raw0, s0, s1, reason, before, consumers, stride))
                 else:
                     while True:
                         try:
-                            res = futures[k].result(timeout=0.2)
+                            res = futures[ordinal].result(timeout=0.2)
                             break
                         except TimeoutError:
                             if run_cancelled(ctx):
                                 raise KeyboardInterrupt("matte run cancelled") from None
-                    used -= weights.pop(k)
-                    futures.pop(k)
+                    used -= weights.pop(ordinal)
+                    futures.pop(ordinal)
                     active_ranges.discard((s0, s1))
                     fill()
                 if int(res.frames) != p.frames:
@@ -510,15 +669,23 @@ def matte(ctx: Ctx) -> None:
                 static, face = _frame_flags(rush, s0, p.frames, out_fps, offset)
                 stats = alpha_stats(dst, static, face)
                 recs[key] = {"engine": active.manifest.id, "backend": active.backend, "fps": out_fps, "frames": p.frames}
-                recs[key] |= {"src": [s0, s1], **stats}
+                recs[key] |= {**scope, "src": [s0, s1], **stats}
                 if cache is not None:
                     recs[key] |= {"refine": method, "refine_area_loss": checks["area_loss"]}
                     recs[key]["refine_blockiness"] = checks["blockiness"]
                 log(f"matte: piece {key} {p.frames} frames, stability {stats['stability']}, area {stats['area']}")
                 m = p.frames // 2 / out_fps
-                ctx.events.frame(rush_path, t=s0 / out_fps + m, alpha=dst, alpha_t=m, kind="matte", piece=k, t_out=p.out0 + m)
+                ctx.events.frame(
+                    rush_path,
+                    t=s0 / out_fps + m,
+                    alpha=dst,
+                    alpha_t=m,
+                    kind="matte",
+                    piece=piece,
+                    t_out=p.out0 + m,
+                )
                 done = before + p.frames
-                ctx.events.progress(piece=k, pieces=len(placed), frames=done, fraction=done / max(1, total))
+                ctx.events.progress(piece=ordinal, pieces=len(work), frames=done, fraction=done / max(1, total))
             pipeline_ok = True
         finally:
             if executor is not None:
@@ -572,7 +739,15 @@ def matte(ctx: Ctx) -> None:
     for f in out_dir.glob("*.mkv"):
         if f.stem not in recs or recs[f.stem].get("skipped"):
             f.unlink(missing_ok=True)
-    doc = {"rush": rush_path.name, "role": role, "engine": bound.manifest.id, "reason": None, "face_track": face_track}
+    doc = {
+        "rush": rush_path.name,
+        "role": role,
+        "engine": bound.manifest.id,
+        "reason": None,
+        "face_track": face_track,
+        "scope_version": 1,
+        "stride": ctx.p("matte.stride", "auto"),
+    }
     doc["pieces"] = recs
     write_artifact(ctx.w("matte.json"), "matte", doc)
     done = sum(1 for r in recs.values() if not r.get("skipped"))

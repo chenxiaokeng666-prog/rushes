@@ -142,10 +142,11 @@ def test_refine_off_key_never_selects_an_engine():
         return types.SimpleNamespace(manifest=types.SimpleNamespace(id="matte/mediapipe-selfie"))
 
     ctx = types.SimpleNamespace(engines=types.SimpleNamespace(select=select))
+    consumer = {"matte.enabled": True, "matte.engine": "auto", "bokeh.enabled": True}
     for raw in ("off", None):
-        vals = {"matte.enabled": True, "matte.engine": "auto"} | ({"matte.refine": raw} if raw else {})
+        vals = consumer | ({"matte.refine": raw} if raw else {})
         assert "matte.refine" not in _key_values(ctx, vals)
     assert calls == []
-    assert _key_values(ctx, {"matte.enabled": True, "matte.refine": "colour"})["matte.refine"] == "colour" and calls == []
-    _key_values(ctx, {"matte.enabled": True, "matte.refine": "auto"})
+    assert _key_values(ctx, consumer | {"matte.refine": "colour"})["matte.refine"] == "colour" and calls == []
+    _key_values(ctx, consumer | {"matte.refine": "auto"})
     assert calls == [("matte", True)]  # auto resolves against the engine in front, probing only

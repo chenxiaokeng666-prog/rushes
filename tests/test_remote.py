@@ -634,7 +634,7 @@ def test_disabled_stage_key_makes_no_http_call(worker_factory, ctx_factory, monk
     monkeypatch.setenv("RUSHES_REMOTE_URL", "http://127.0.0.1:9")  # an unreachable worker gives the same key
     assert cache_key(ctx, st) == k1
     monkeypatch.setenv("RUSHES_REMOTE_URL", w.url)
-    ctx = ctx_factory(**{"matte.enabled": True, "fake.engine": "fake/flaky-gpu"})
+    ctx = ctx_factory(**{"matte.enabled": True, "bokeh.enabled": True, "fake.engine": "fake/flaky-gpu"})
     assert cache_key(ctx, st) != k1 and len(calls) == 1  # enabled: the engine (and the worker) is part of the key
 
 
@@ -1099,6 +1099,33 @@ def test_matte_split_sends_a_proxy_and_matches_the_local_run(worker_factory, cli
     assert len(blobs) == 1 and blobs[0].name != sha256_file(clip)  # the proxy, not the rush
     assert any("timings for 18 frames" in s and "upload" in s and "download" in s for s in logs), logs
     assert any(s.startswith("remote: timings for 18 frames") and "infer" in s for s in logs), logs  # the worker's
+
+
+def test_matte_stride_remote_proxy_contains_only_keyframes(worker_factory, clip, tmp_path, monkeypatch):
+    """The client reconstructs the full range; an unchanged worker sees only the scheduled inference frames."""
+    pytest.importorskip("cv2")
+    import numpy as np
+
+    from rushes.engines import matte as mt
+    from rushes.engines.matte import MatteReq, read_alpha
+
+    monkeypatch.setattr(mt, "WARP_DISAGREEMENT", 2.0)  # isolate proxy thinning from adaptive refinement
+    eng = _split_engine()
+    w = worker_factory(engines=["matte/fakesplit"])
+    remote = rm.RemoteEngine(eng, rm.Client(cfg(w.url)))
+    req = MatteReq(rush=clip, f0=3, f1=21, fps=30.0, stride=3)
+    logs: list[str] = []
+    rctx = EngineCtx("remote:cuda", tmp_path / "r-stride", {"temporal": 0.0}, logs.append)
+    rctx.scratch.mkdir()
+    got = remote.run(req, rctx)
+    lctx = EngineCtx("cpu", tmp_path / "l-stride", {"temporal": 0.0}, lambda s: None)
+    lctx.scratch.mkdir()
+    want = eng.run(req, lctx)
+    assert got.frames == want.frames == 18
+    assert any(s.startswith("remote: timings for 7 frames") for s in logs), logs
+    assert any("stride 3, inferred 7/18, adaptive 0" in s for s in logs), logs
+    for a, b in zip(read_alpha(got.alpha, raw=True), read_alpha(want.alpha, raw=True), strict=True):
+        assert np.array_equal(a, b)
 
 
 def test_a_protocol_2_worker_is_refused_with_update_instructions():

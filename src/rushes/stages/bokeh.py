@@ -89,7 +89,7 @@ from ..range_cache import DEFAULT_MAX_GB, RangeCache, default_root, piece_range
 from ..timeline import load_pieces, output_fps
 from ..util import log
 from .broll import broll_input, load_spans
-from .matte import _coverage, _frame_flags, _has_face, rush_frames
+from .matte import _coverage, _frame_flags, _has_face, matte_asset, rush_frames
 
 DIR = "bokeh"
 ALGO = "bokeh/4"  # bokeh/3 + TV-range clamp and band-gate metadata; bump when its pixels change (range cache key)
@@ -792,16 +792,25 @@ def bokeh(ctx: Ctx) -> None:
                 hid = _hidden_by_broll(bspans, p.f0, p.f1, out_fps)
                 if hid:
                     reason = f"under a B-roll span ({hid}): the A-roll is not on screen"
-            mrec = ((matte_doc or {}).get("pieces") or {}).get(key)
-            alpha = ctx.w("matte") / f"{key}.mkv"
+            alpha = None
             if reason is None:
-                if mrec is None:
-                    reason = "no matte for this piece (re-run matte)"
-                elif mrec.get("skipped"):
-                    reason = f"no matte for this piece: {mrec['skipped']}"
-                elif not alpha.is_file() or int(mrec.get("frames", -1)) != p.frames:
+                alpha, alpha_f0, matte_why = matte_asset(ctx, matte_doc, "main", k, p.f0, p.f1, p.f0, p.frames)
+                if matte_why:
+                    records = (matte_doc or {}).get("pieces") or {}
+                    live = [
+                        rec
+                        for rec_key, rec in records.items()
+                        if int(rec.get("piece", int(str(rec_key).split("-", 1)[0]))) == k and not rec.get("skipped")
+                    ]
+                    if live:
+                        raise StageFailed(
+                            f"bokeh: the matte of piece {key} is missing or stale ({matte_why})",
+                            fix="re-run the matte stage: rushes run <take> --from matte --force",
+                        )
+                    reason = f"no matte for this piece: {matte_why}"
+                elif alpha is None or alpha_f0 != 0:
                     raise StageFailed(
-                        f"bokeh: the matte of piece {key} is missing or stale (work/matte/{key}.mkv)",
+                        f"bokeh: the matte of piece {key} is missing, stale, or does not begin at the piece boundary",
                         fix="re-run the matte stage: rushes run <take> --from matte --force",
                     )
             if reason:
@@ -819,6 +828,7 @@ def bokeh(ctx: Ctx) -> None:
             if bound is None:
                 bound = ctx.engines.select("depth")
                 rhash = rush_hash(rush_path, hashes_memo(ctx.outdir))
+            assert alpha is not None
             dres = bound.run(DepthReq(rush=rush_path, f0=s0, f1=s1, fps=out_fps), ctx)
             if int(dres.frames) != p.frames:
                 raise StageFailed(f"bokeh: depth of piece {key} has {dres.frames} frames; the piece has {p.frames}")

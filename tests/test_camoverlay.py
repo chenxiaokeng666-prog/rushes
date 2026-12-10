@@ -577,6 +577,48 @@ def test_stage_is_registered_in_the_picture_layer():
 
 
 @ffmpeg_only
+def test_matte_plan_contains_only_visible_overlay_spans(ctx_factory, tmp_path):
+    from rushes.artifacts import write_artifact
+    from rushes.stages.camoverlay import planned_matte_ranges
+    from rushes.timeline import load_pieces
+
+    ctx, _ = _stage_ctx(
+        ctx_factory,
+        tmp_path,
+        style="cutout",
+        **{
+            "camoverlay.corner": "left",
+            "camoverlay.morph_s": 0.0,
+            "layout.transition_s": 0.0,
+        },
+    )
+    appearance = {
+        "id": "layout:face",
+        "key": [],
+        "f0": 60,
+        "f1": 105,
+        "out0": 2.0,
+        "out1": 3.5,
+        "src": 2.5,
+        "reason": "test face beat",
+    }
+    write_artifact(
+        ctx.w("layout.json"),
+        "layout",
+        {
+            "timeline": [
+                {"layout": "screen", "f0": 0, "f1": 60, "out0": 0.0, "out1": 2.0},
+                {"layout": "face", "f0": 60, "f1": 105, "out0": 2.0, "out1": 3.5},
+                {"layout": "screen", "f0": 105, "f1": 150, "out0": 3.5, "out1": 5.0},
+            ],
+            "appearances": [appearance],
+        },
+    )
+    planned = planned_matte_ranges(ctx, "cam", load_pieces(ctx, "cam"), SFPS)
+    assert [(r["piece"], r["f0"], r["f1"]) for r in planned] == [(0, 0, 60), (2, 105, 150)]
+
+
+@ffmpeg_only
 def test_overlay_registered_for_caption_avoidance(ctx_factory, tmp_path):
     from rushes import overlays as O
 

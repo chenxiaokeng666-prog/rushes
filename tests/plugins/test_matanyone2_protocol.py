@@ -360,7 +360,12 @@ def test_rushes_run_mattes_with_the_plugin_seeded_by_a_builtin_engine(tmp_path, 
         shutil.copy(SAMPLE / f, take / f)
     monkeypatch.setenv("RUSHES_MODELS", str(tmp_path / "models"))  # no BiRefNet / MediaPipe model files here
     monkeypatch.setattr(util, "QUIET", False)
-    sets = ["matte.enabled=true", "matte.engine='matte/matanyone2'", "plugins.allow=['matte/matanyone2']"]
+    sets = [
+        "matte.enabled=true",
+        "bokeh.enabled=true",
+        "matte.engine='matte/matanyone2'",
+        "plugins.allow=['matte/matanyone2']",
+    ]
     args = ["run", str(take), *SAMPLE_ARGS, *[a for kv in sets for a in ("--set", kv)], "--to", "matte"]
     rc = main([*args, "--out", str(tmp_path / "out")])
     err = capfd.readouterr().err
