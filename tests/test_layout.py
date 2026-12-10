@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from rushes import layout as L
@@ -349,7 +349,8 @@ def test_exact_face_frames_up_to_buckets():
             assert abs(res.share - share) <= c["share_band"] + 1e-9, (share, res.share, sorted(band)[:3])
 
 
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=1000, deadline=None)
+@example(n=31, seed=319)
 @given(n=st.integers(min_value=30, max_value=60), seed=st.integers(min_value=0, max_value=10_000))
 def test_a_third_spreads_over_the_runtime(n, seed):
     """share 0.33 on a long take: no gap between beats over max_screen_s, and beats in the middle, not only the ends."""
@@ -365,6 +366,108 @@ def test_a_third_spreads_over_the_runtime(n, seed):
     mid = [a for a in face if runtime / 3 <= (a[0] + a[1]) / 2 <= 2 * runtime / 3]
     assert len(mid) >= 1, face
     assert max(gaps) <= 3 * min(gaps) + 12.0, gaps  # roughly even, not piled at the ends
+
+
+def _cue_face_time(res) -> float:  # noqa: ANN001
+    """Cue value-seconds selected for the face, the first rank below the share band."""
+    face = {sid for appearance in res.appearances for sid in appearance["sids"]}
+    return round(sum(unit.value * (unit.f1 - unit.f0) / FPS for unit in res.units if unit.sid in face), 6)
+
+
+def _layout_profile(name: str) -> dict:
+    from rushes.profiles import load
+
+    profile = load(name, hardware="cpu")
+    return {key: profile.get(f"layout.{key}") for key in (*L.NUMBERS, "close_beat", "mode", *L.CUE_LISTS)}
+
+
+def test_base_spacing_cannot_replace_opinion_and_address_cues():
+    """Inherited spread 1 on a 7.4 min take preserves at least the quadratic solver's cue-weighted face time."""
+    import random
+
+    rnd = random.Random(1)
+    sents = [
+        (
+            "I think you should choose this approach." if rnd.random() < 0.24 else "the alpha setting changes the output value.",
+            rnd.uniform(3.2, 5.8) + 0.05,
+        )
+        for _ in range(90)
+    ]
+    words, sentences, pieces, runtime = take(sents)
+    cfg = _layout_profile("talking-head")
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    assert round(runtime, 3) == 444.209 and cfg["spread"] == 1.0
+    assert _cue_face_time(res) >= 43.476667  # quadratic objective
+
+
+def test_tutorial_spacing_cannot_replace_opinion_and_address_cues():
+    """Screen-tutorial spread 10 preserves at least the quadratic solver's cue-weighted face time."""
+    import random
+
+    rnd = random.Random(9)
+    sents = [
+        (
+            "I think you should choose this approach." if rnd.random() < 0.22 else "the alpha setting changes the output value.",
+            rnd.uniform(3.2, 5.8),
+        )
+        for _ in range(45)
+    ]
+    words, sentences, pieces, runtime = take(sents)
+    cfg = _layout_profile("screen-tutorial")
+    res = L.solve(words, sentences, pieces, [], runtime, FPS, cfg)
+    assert cfg["spread"] == 10.0
+    assert _cue_face_time(res) >= 51.226667  # quadratic objective
+
+
+def test_point_15_cues_with_equal_733_frame_scores_use_spacing():
+    """The reviewer's repro: float accumulation makes equal 0.15-value, 733-frame plans look unequal. Exact cue
+    ranking must let the substantially better spacing plan win."""
+    import numpy as np
+
+    frames = [132, 211, 201, 190, 30, 186, 156, 115, 92, 216, 113, 210]
+    bounds = np.array([0, *np.cumsum(frames)], np.int64)
+    units = []
+    for sid, (f0, f1) in enumerate(zip(bounds, bounds[1:])):
+        units.append(
+            L.Unit(
+                sid,
+                f0 / FPS,
+                f1 / FPS,
+                f0 / FPS,
+                f1 / FPS,
+                "you",
+                ["you"],
+                f0=int(f0),
+                f1=int(f1),
+                value=0.15,
+                cue_int=150,
+                pinned=sid in (0, 11),
+            )
+        )
+    good_runs = [(0, 1), (4, 5), (6, 7), (8, 9), (10, 12)]
+    bad_runs = [(0, 1), (2, 4), (11, 12)]
+    floating_gain = np.concatenate([[0.0], np.cumsum(np.full(len(frames), 0.15) * np.diff(bounds / FPS))])
+    assert sum(floating_gain[j] - floating_gain[i] for i, j in good_runs) == 3.6649999999999996
+    assert sum(floating_gain[j] - floating_gain[i] for i, j in bad_runs) == 3.6650000000000005
+    assert sum(units[i].cue_int * frames[i] for i in [0, 4, 6, 8, 10, 11]) == 150 * 733
+    assert sum(units[i].cue_int * frames[i] for i in [0, 2, 3, 11]) == 150 * 733
+
+    total = int(bounds[-1])
+    cfg = L.config(
+        {
+            "share": 733 / total,
+            "share_band": 0.0,
+            "min_s": 1.0,
+            "max_s": 20.0,
+            "min_screen_s": 1.0,
+            "target_gap_s": 10.0,
+            "max_screen_s": 600.0,
+            "spread": 1.0,
+        }
+    )
+    plan = L._search(units, FPS, cfg, total)
+    assert plan is not None
+    assert [u.sid for i, j, lay in plan if lay == "face" for u in units[i:j]] == [0, 4, 6, 8, 10, 11]
 
 
 def test_the_face_opens_the_video():
@@ -504,14 +607,14 @@ def test_coarse_global_band_search_keeps_the_minimum_unavoidable_overrun():
     assert abs(res.share - c["share"]) <= c["share_band"] + 1e-9, res.share
 
 
-def exhaustive_plans(units, fps: float, c: dict, total: int) -> list[tuple[int, float, float, tuple[bool, ...]]]:
-    """Exact overrun, band distance, adjusted score and mask for every legal plan."""
+def exhaustive_plans(units, fps: float, c: dict, total: int) -> list[tuple[int, float, int, float, tuple[bool, ...]]]:
+    """All four ordering ranks and the mask for every legal plan."""
     import itertools
 
     bounds = [0, *(unit.f1 for unit in units)]
     target = c["share"] * total
     lo, hi = (c["share"] - c["share_band"]) * total, (c["share"] + c["share_band"]) * total
-    values = [unit.value * (unit.f1 - unit.f0) / fps for unit in units]
+    cue_values = [unit.cue_int * (unit.f1 - unit.f0) for unit in units]
     out = []
     for mask in itertools.product((False, True), repeat=len(units)):
         runs, i = [], 0
@@ -521,7 +624,7 @@ def exhaustive_plans(units, fps: float, c: dict, total: int) -> list[tuple[int, 
                 j += 1
             runs.append((i, j, mask[i]))
             i = j
-        legal, overrun, face_frames, score = True, 0, 0, 0.0
+        legal, overrun, face_frames, cue, spacing = True, 0, 0, 0, 0.0
         for r, (i, j, face) in enumerate(runs):
             frames = bounds[j] - bounds[i]
             duration = frames / fps
@@ -530,20 +633,22 @@ def exhaustive_plans(units, fps: float, c: dict, total: int) -> list[tuple[int, 
                 legal &= L._frames_at_most(frames, c["max_s"], fps)
                 legal &= not any(unit.forbidden for unit in units[i:j])
                 face_frames += frames
-                score += sum(values[i:j]) - L.HOLD * (duration / c["max_s"]) ** 2 - L.SWITCH
+                cue += sum(cue_values[i:j])
+                spacing -= L.HOLD * (duration / c["max_s"]) ** 2 + L.SWITCH
             else:
                 legal &= not any(unit.pinned for unit in units[i:j])
                 legal &= r in (0, len(runs) - 1) or L._frames_at_least(frames, c["min_screen_s"], fps)
                 overrun += int(L._screen_overrun(frames, c["max_screen_s"], fps))
-                score -= c["spread"] * (duration / max(1.0, c["target_gap_s"])) ** 2 if r not in (0, len(runs) - 1) else 0.0
-                score -= L.SWITCH
+                spacing -= L._gap_cost(duration, c) if r not in (0, len(runs) - 1) else 0.0
+                spacing -= L.SWITCH
         if legal:
             off = max(0.0, lo - face_frames, face_frames - hi)
-            out.append((overrun, off, score - L.PULL * abs(face_frames - target) / fps, mask))
+            spacing -= L.PULL * abs(face_frames - target) / fps
+            out.append((overrun, off, cue, spacing, mask))
     return out
 
 
-@settings(max_examples=500, deadline=None)
+@settings(max_examples=1000, deadline=None)
 @given(
     sents=st.lists(st.tuples(st.sampled_from(CUED), st.floats(min_value=0.5, max_value=9.0)), min_size=1, max_size=10),
     blocked=st.lists(st.integers(min_value=0, max_value=9), max_size=4),
@@ -559,7 +664,7 @@ def exhaustive_plans(units, fps: float, c: dict, total: int) -> list[tuple[int, 
 def test_exact_order_matches_every_legal_small_plan(
     sents, blocked, share, band, min_s, max_s, min_screen, max_screen, spread, buckets
 ):
-    """The solver's three ranks match exhaustive enumeration, including when its first search is heavily bucketed."""
+    """The solver's four ranks match exhaustive enumeration, including when its first search is heavily bucketed."""
     words, sentences, pieces, runtime = take(sents)
     block = [(sentences[k]["t0"] + 0.05, sentences[k]["t1"] - 0.05, "x") for k in sorted(set(blocked)) if k < len(sentences)]
     cfg = {
@@ -586,12 +691,15 @@ def test_exact_order_matches_every_legal_small_plan(
     assert plans
     best_overrun = min(plan[0] for plan in plans)
     best_off = min(plan[1] for plan in plans if plan[0] == best_overrun)
-    best_score = max(plan[2] for plan in plans if plan[0] == best_overrun and abs(plan[1] - best_off) <= 1e-9)
+    share_winners = [plan for plan in plans if plan[0] == best_overrun and abs(plan[1] - best_off) <= 1e-9]
+    best_cue = max(plan[2] for plan in share_winners)
+    best_spacing = max(plan[3] for plan in share_winners if plan[2] == best_cue)
     mask = tuple(L.layout_at(res.timeline, unit.f0) == "face" for unit in res.units)
-    got = next(plan for plan in plans if plan[3] == mask)
+    got = next(plan for plan in plans if plan[4] == mask)
     assert got[0] == best_overrun
     assert abs(got[1] - best_off) <= 1e-9
-    assert got[2] >= best_score - 1e-9
+    assert got[2] == best_cue
+    assert got[3] >= best_spacing - 1e-9
 
 
 def test_exact_band_search_keeps_the_best_objective_per_state():
@@ -906,18 +1014,38 @@ def test_hook_pinned_after_a_long_lead_in():
     assert res.appearances and res.appearances[0]["sids"][0] == res.units[0].sid, [a["out0"] for a in res.appearances]
 
 
-def test_a_stronger_spread_evens_the_gaps():
-    """screen-tutorial's spread 10: never a larger largest gap than spread 1, the share still in band, the hook kept."""
+def test_a_stronger_spread_strictly_evens_an_equal_cue_fixture():
+    """Spread 10 never enlarges the largest gap and strictly improves at least one equal-cue fixture."""
     import random
 
+    largest = []
     for seed in range(4):
         rnd = random.Random(seed)
-        words, sentences, pieces, runtime = take([(rnd.choice(CUED), rnd.uniform(2.5, 7.0)) for _ in range(30)])
-        cfg = {"share": 0.33, "first_beat_s": 0.0, "max_s": 20.0, "target_gap_s": 20.0, "max_screen_s": 40.0}
+        words, sentences, pieces, runtime = take([("a word goes there now.", rnd.uniform(2.0, 8.0)) for _ in range(16)])
+        cfg = {
+            "share": 0.25,
+            "share_band": 0.03,
+            "first_beat_s": 0.0,
+            "hook_s": 10.0,
+            "close_beat": False,
+            "outro_share": 0.0,
+            "min_s": 3.0,
+            "max_s": 8.0,
+            "min_screen_s": 2.0,
+            "target_gap_s": 20.0,
+            "max_screen_s": 1000.0,
+        }
+        blocked = [(sentences[-1]["t0"] + 0.01, sentences[-1]["t1"] - 0.01, "x")]
         big = []
+        cue_scores = []
         for spread in (1.0, 10.0):
-            res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "spread": spread})
+            res = L.solve(words, sentences, pieces, [], runtime, FPS, {**cfg, "spread": spread}, blocked=blocked)
             aps = res.appearances
-            assert aps[0]["out0"] == 0.0 and abs(res.share - 0.33) <= 0.03 + 1e-9
+            assert aps[0]["out0"] == 0.0 and abs(res.share - 0.25) <= 0.03 + 1e-9
+            face = {sid for appearance in aps for sid in appearance["sids"]}
+            cue_scores.append(sum(u.cue_int * (u.f1 - u.f0) for u in res.units if u.sid in face))
             big.append(max(b["out0"] - a["out1"] for a, b in zip(aps, aps[1:])))
+        assert cue_scores[0] == cue_scores[1], (seed, cue_scores)
         assert big[1] <= big[0] + 1e-6, (seed, big)
+        largest.append(big)
+    assert any(stronger < base - 1e-6 for base, stronger in largest), largest

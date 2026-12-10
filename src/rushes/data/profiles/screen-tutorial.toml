@@ -28,7 +28,7 @@ first_beat_s = 0.0         # the presenter is the hook: the face may open the vi
 max_s = 20.0               # longer beats than the reference's 7.5 s, so a third of the runtime fits
 target_gap_s = 20.0        # a third on the face: beats about every 20 s of screen, spread over the whole video
 max_screen_s = 40.0        # never over 40 s without the face (the reference explainer: 67 s at 11 %)
-spread = 10.0              # beats evenly spaced (proof: largest gap 30 s, not 40, at the same share)
+spread = 10.0              # stronger pressure against uneven gaps among plans with the same cue score
 transition = "morph"       # the camera card grows into the full frame (camoverlay renders it)
 transition_s = 0.4
 

@@ -20,17 +20,18 @@ profile sets its own (``share``, ``first_beat_s``).
    is the sum. The phrase lists are profile keys (``layout.opinion``, ``address``, ``demo``, ``cta``, ``visual``), so
    other languages bring their own. Units that start before ``first_beat_s`` are not allowed the face.
 3. **Solve** (``auto``). A dynamic programme over (unit boundary, face time so far) proposes alternating face / screen
-   segments and their scores. The final ordering is exact and lexicographic: (1) the minimum achievable sum of screen
+   segments. The final ordering is exact and lexicographic: (1) the minimum achievable sum of screen
    frames over the shared, rounded ``max_screen_s`` cap; (2) among only those plans, an exact face-frame total inside
    ``share +/- share_band`` when one is reachable, otherwise the exact total nearest that band; (3) the best
-   ``sum over face units of value * seconds - sum over screen segments of spread * (seconds / target_gap_s) ** 2
-   (only between two beats) - sum over face segments of HOLD * (seconds / max_s) ** 2 - SWITCH * segments`` (the
-   squares spread the beats out and keep each one short). A face segment lasts ``min_s``..``max_s`` and holds no
+   integer cue score, ``sum(cue_int * face frames)``; then (4) the best spacing score, including
+   ``-(spread * x ** 2 + x ** 4 / 4)`` for an interior screen gap where ``x = seconds / target_gap_s``, the face-hold
+   and switch costs, and a small pull toward the target share. Thus spacing cannot displace a cue, while ``spread``
+   changes the relative weight of even gaps in the spacing tie-break. A face segment lasts ``min_s``..``max_s`` and holds no
    forbidden unit; a screen segment between two faces lasts at least ``min_screen_s`` and holds no pinned unit. A
    screen stretch over ``max_screen_s`` with room for a beat inside it is never searched (splitting it there is legal
    and leaves less over the limit), and a screen stretch only starts where a face segment can end, which keeps the
    search near linear. An exact suffix DAG computes rank (1); backward bitsets restricted to that overrun compute rank
-   (2); score hints are checked against both exact ranks and an exact reachability-pruned score search handles any
+   (2); tuple-valued score hints are checked against both exact ranks and an exact reachability-pruned search handles any
    unproved result. Bucketed share or overrun never accepts or rejects a plan. The score includes ``PULL`` per second
    off the target, with the smaller face total breaking score ties. So whenever a
    whole-sentence plan lands in the band without a longer screen stretch, the result does, however strong the cues
@@ -71,6 +72,7 @@ HOLD = 2.0  # value lost by a face segment of max_s, growing with its square: sh
 SWITCH = 1e-6  # value lost per segment: of two equal plans, the one with fewer switches
 PULL = 0.25  # value lost per second of face time off the target share, among the plans inside its band
 BUCKETS = 4000  # face time is counted in at most this many buckets (one frame each on short videos)
+CUE_SCALE = 1000  # cue values are ranked in exact thousandths times integer face frames
 NUMBERS = (
     "share", "share_band", "min_s", "max_s", "target_gap_s", "max_screen_s", "min_screen_s", "first_beat_s", "hook_s",
     "outro_share", "busy", "face_height", "spread",
@@ -136,6 +138,7 @@ class Unit:
     f1: int = 0
     cues: list[dict] = field(default_factory=list)
     value: float = 0.0
+    cue_int: int = 0  # value quantized to CUE_SCALE; plan cue scores are cue_int * face frames
     forbidden: str | None = None
     pinned: bool = False
 
@@ -158,6 +161,12 @@ def _frames_at_least(frames, seconds: float, fps: float):  # noqa: ANN001, ANN20
 def _screen_overrun(frames, max_screen_s: float, fps: float):  # noqa: ANN001, ANN202
     """Frames in a screen stretch beyond its rounded frame limit."""
     return np.maximum(0, frames - _frame_limit(max_screen_s, fps))
+
+
+def _gap_cost(duration: float, c: dict) -> float:
+    """Convex interior-screen cost; spread changes its relative quadratic weight."""
+    scaled = duration / max(1.0, c["target_gap_s"])
+    return c["spread"] * scaled**2 + scaled**4 / 4
 
 
 @dataclass
@@ -322,6 +331,7 @@ def cue_units(
                 cues.append({"cue": r, "w": w, "why": f"face for a {r.replace('_', ' ')}: '{_quote(u, 0)}'"})
         u.cues = cues
         u.value = round(sum(c["w"] for c in cues), 6)
+        u.cue_int = round(u.value * CUE_SCALE)
 
 
 # ------------------------------------------------------------------------------------------------- the solver
@@ -395,7 +405,7 @@ def solve(
     tail = [u for u in units if u.f0 / fps >= outro - 1e-9 and u.forbidden is None]
     if c["mode"] == "auto" and c["close_beat"] and tail and not any(u.pinned for u in tail):
         # the close always gets a beat: the best allowed unit of the last outro_share (ties: the last one)
-        best = max(tail, key=lambda u: (u.value, u.f0))
+        best = max(tail, key=lambda u: (u.cue_int, u.f0))
         best.pinned = True
     hook = units[0]
     if (
@@ -439,29 +449,33 @@ def _why_none(units: list[Unit], c: dict) -> str:
 
 
 def _coarse_plans(units: list[Unit], fps: float, c: dict, total: int, limit: int = 512) -> list[list[tuple[int, int, str]]]:
-    """A bucketed score hint. Its quantized share and overrun never decide the returned plan."""
+    """Bucketed tuple-score hints. Quantized share and overrun never decide the returned plan."""
     n = len(units)
     g = max(1, math.ceil(total / BUCKETS))
     K = total // g + 2
     fr = np.array([units[0].f0] + [u.f1 for u in units], np.int64)
     fr[0], fr[-1] = 0, total
     B = fr / fps
-    val = np.array([u.value for u in units], float)
-    gain = np.concatenate([[0.0], np.cumsum(val * np.diff(B))])
+    val = np.array([u.cue_int for u in units], np.int64)
+    gain = np.concatenate([np.zeros(1, np.int64), np.cumsum(val * np.diff(fr), dtype=np.int64)])
     bad = np.concatenate([[0], np.cumsum([u.forbidden is not None for u in units])])
     pin = np.concatenate([[0], np.cumsum([u.pinned for u in units])])
     mn, mx = c["min_s"], c["max_s"]
     gap, over, tgap = c["min_screen_s"], c["max_screen_s"], max(1.0, c["target_gap_s"])
     mn_frames, mx_frames = _frame_limit(mn, fps), _frame_limit(mx, fps)
     gap_frames, over_frames = _frame_limit(gap, fps), _frame_limit(over, fps)
-    NEG, DEAD = -1e18, np.int32(2**30)
-    start = np.full(K, NEG)
-    start[0] = 0.0
+    CUE_DEAD, NEG, DEAD = np.iinfo(np.int64).min, -1e18, np.int32(2**30)
+    start = np.full(K, CUE_DEAD, np.int64)
+    start[0] = 0
+    estart = np.full(K, NEG, np.float32)
+    estart[0] = 0.0
     ostart = np.full(K, DEAD, np.int32)
     ostart[0] = 0
     idx = np.int16 if n < 2**15 else np.int32
-    F = np.full((n + 1, K), NEG)  # best ending at boundary j with a face segment, by face buckets so far
-    S = np.full((n + 1, K), NEG)  # ... with a screen segment
+    F = np.full((n + 1, K), CUE_DEAD, np.int64)  # exact cue score ending with face, by face buckets so far
+    S = np.full((n + 1, K), CUE_DEAD, np.int64)  # ... with a screen segment
+    EF = np.full((n + 1, K), NEG, np.float32)  # spacing/hold score for the cue winner
+    ES = np.full((n + 1, K), NEG, np.float32)
     OF = np.full((n + 1, K), DEAD, np.int32)  # frames of screen over max_screen_s on that path (ranked first)
     OS = np.full((n + 1, K), DEAD, np.int32)
     Fi = np.zeros((n + 1, K), idx)
@@ -480,7 +494,8 @@ def _coarse_plans(units: list[Unit], fps: float, c: dict, total: int, limit: int
     liveF[0] = True
     for j in range(1, n + 1):
         # face [i, j): after a screen segment ending at i (or the start); its frames move the bucket on
-        best, arg, bo = np.full(K, NEG), np.zeros(K, idx), np.full(K, DEAD, np.int32)
+        best = np.full(K, CUE_DEAD, np.int64)
+        even, arg, bo = np.full(K, NEG, np.float32), np.zeros(K, idx), np.full(K, DEAD, np.int32)
         for i in range(j - 1, -1, -1):
             frames = fr[j] - fr[i]
             dur = B[j] - B[i]
@@ -488,17 +503,21 @@ def _coarse_plans(units: list[Unit], fps: float, c: dict, total: int, limit: int
                 break
             if frames < mn_frames or bad[j] - bad[i]:
                 continue
-            prev, po = (start, ostart) if i == 0 else (S[i], OS[i])
+            prev, pe, po = (start, estart, ostart) if i == 0 else (S[i], ES[i], OS[i])
             sh = int(round((fr[j] - fr[i]) / g))
             if sh >= K:
                 continue
-            cand = prev[: K - sh] + ((gain[j] - gain[i]) - HOLD * (dur / mx) ** 2 - SWITCH)
+            cand = np.full(K - sh, CUE_DEAD, np.int64)
+            reachable = po[: K - sh] < DEAD
+            cand[reachable] = prev[: K - sh][reachable] + (gain[j] - gain[i])
+            ce = pe[: K - sh] - HOLD * (dur / mx) ** 2 - SWITCH
             co = po[: K - sh]
-            bs, ao, bt = best[sh:], bo[sh:], arg[sh:]  # views: updated in place
-            better = (co < ao) | ((co == ao) & (cand >= bs))  # ties: the earlier start (i runs backwards)
-            bs[better], ao[better], bt[better] = cand[better], co[better], i
-        best[bo == DEAD] = NEG
-        F[j], Fi[j], OF[j] = best, arg, bo
+            bs, be, ao, bt = best[sh:], even[sh:], bo[sh:], arg[sh:]  # views: updated in place
+            better = (co < ao) | ((co == ao) & ((cand > bs) | ((cand == bs) & (ce >= be))))
+            bs[better], be[better], ao[better], bt[better] = cand[better], ce[better], co[better], i
+        best[bo == DEAD] = CUE_DEAD
+        even[bo == DEAD] = NEG
+        F[j], EF[j], Fi[j], OF[j] = best, even, arg, bo
         liveF[j] = bool((bo < DEAD).any())
         # screen [i, j): after a face segment ending at i (or the start); short only at either end
         lo = int(np.searchsorted(fr, fr[j] - over_frames, side="left"))  # from here on: not over max_screen_s
@@ -514,34 +533,41 @@ def _coarse_plans(units: list[Unit], fps: float, c: dict, total: int, limit: int
         ok = (pin[j] - pin[i] == 0) & ((fr[j] - fr[i] >= gap_frames) | (i == 0) | (j == n))
         inner = (i > 0) & (j < n)
         excess = _screen_overrun(fr[j] - fr[i], over, fps)
-        cost = np.where(inner, c["spread"] * (dur / tgap) ** 2, 0.0) + SWITCH
+        scaled = dur / tgap
+        cost = np.where(inner, c["spread"] * scaled**2 + scaled**4 / 4, 0.0) + SWITCH
         if i[0]:  # what precedes a screen segment starting at i: a face segment ending there
-            prev, po = F[i], OF[i]
+            prev, pe, po = F[i], EF[i], OF[i]
         else:  # ... or the start of the video
-            prev, po = np.vstack([start[None, :], F[i[1:]]]), np.vstack([ostart[None, :], OF[i[1:]]])
+            prev = np.vstack([start[None, :], F[i[1:]]])
+            pe = np.vstack([estart[None, :], EF[i[1:]]])
+            po = np.vstack([ostart[None, :], OF[i[1:]]])
         oc = np.where(ok[:, None] & (po < DEAD), po + excess[:, None].astype(np.int32), DEAD)
         omin = oc.min(axis=0)
-        cand = np.where(oc == omin[None, :], prev - cost[:, None], NEG)
+        cues = np.where(oc == omin[None, :], prev, CUE_DEAD)
+        best_cue = cues.max(axis=0)
+        cand = np.where((oc == omin[None, :]) & (cues == best_cue[None, :]), pe - cost[:, None], NEG)
         cand[:, omin >= DEAD] = NEG
-        r = np.argmax(cand, axis=0)  # the least over the limit, then the best value; ties: the earliest start
+        r = np.argmax(cand, axis=0)  # least overrun, most cue value, then evenness; ties: earliest start
         cols = np.arange(K)
-        S[j], Si[j], OS[j] = cand[r, cols], i[r], np.minimum(omin, DEAD)
-        S[j][OS[j] >= DEAD] = NEG
-    endF = (OF[n] < OS[n]) | ((OF[n] == OS[n]) & (F[n] > S[n]))
-    end = np.where(endF, F[n], S[n])
+        S[j], ES[j], Si[j], OS[j] = cues[r, cols], cand[r, cols], i[r], np.minimum(omin, DEAD)
+        S[j][OS[j] >= DEAD] = CUE_DEAD
+        ES[j][OS[j] >= DEAD] = NEG
+    endF = (OF[n] < OS[n]) | ((OF[n] == OS[n]) & ((F[n] > S[n]) | ((F[n] == S[n]) & (EF[n] > ES[n]))))
+    cue = np.where(endF, F[n], S[n])
+    even = np.where(endF, EF[n], ES[n])
     o_end = np.where(endF, OF[n], OS[n])
     live = o_end < DEAD
     if not live.any():
         return []
     shares = np.arange(K) * g / total
     inband = np.abs(shares - c["share"]) <= c["share_band"] + 1e-9
-    score = end - PULL * np.abs(shares - c["share"]) * total / fps
+    score = even - PULL * np.abs(shares - c["share"]) * total / fps
     dist = (np.abs(shares - c["share"]) - c["share_band"]) * total / g  # buckets off the band
     off = np.where(inband, 0, 1 + np.floor(np.maximum(0.0, dist)))
     # lexicographic: the least screen over max_screen_s (in frames), then the nearest the band (inside it: 0), then
-    # the objective less the pull to the target, then the smaller face total
+    # the cue score, then the spacing objective less the pull to the target, then the smaller face total
     ks = np.flatnonzero(live)
-    order = ks[np.lexsort((ks, -score[ks], off[ks], o_end[ks]))]
+    order = ks[np.lexsort((ks, -score[ks], -cue[ks], off[ks], o_end[ks]))]
 
     def plan(kk: int) -> tuple[list[tuple[int, int, str]], int]:
         cur = "F" if endF[kk] else "S"
@@ -578,7 +604,7 @@ def _search(units: list[Unit], fps: float, c: dict, total: int) -> list[tuple[in
 
 @dataclass
 class _PlanGraph:
-    """Legal segment edges used by all three exact ordering ranks."""
+    """Legal segment edges used by all four exact ordering ranks."""
 
     fr: np.ndarray
     seconds: np.ndarray
@@ -591,8 +617,8 @@ def _plan_graph(units: list[Unit], fr: np.ndarray, c: dict, fps: float) -> _Plan
     """Build the alternating-segment DAG, retaining every edge that can belong to a minimum-overrun plan."""
     n = len(units)
     seconds = fr / fps
-    values = np.array([unit.value for unit in units], float)
-    gain = np.concatenate([[0.0], np.cumsum(values * np.diff(seconds))])
+    values = np.array([unit.cue_int for unit in units], np.int64)
+    gain = np.concatenate([np.zeros(1, np.int64), np.cumsum(values * np.diff(fr), dtype=np.int64)])
     bad = np.concatenate([[0], np.cumsum([unit.forbidden is not None for unit in units])])
     pin = np.concatenate([[0], np.cumsum([unit.pinned for unit in units])])
     min_frames, max_frames = _frame_limit(c["min_s"], fps), _frame_limit(c["max_s"], fps)
@@ -735,19 +761,51 @@ def _wanted_totals(reachable: int, c: dict, total: int) -> int:
     return sum(1 << face for off, face in choices if abs(off - distance) <= 1e-9)
 
 
-def _plan_metrics(graph: _PlanGraph, segs: list[tuple[int, int, str]], c: dict, fps: float) -> tuple[int, int, float]:
-    """Exact overrun frames, face frames and unpulled objective for a concrete plan."""
+Score = tuple[int, float]
+
+
+_SCORE_DEAD: Score = (-(1 << 100), float("-inf"))
+_SCORE_ZERO: Score = (0, 0.0)
+
+
+def _score_add(left: Score, right: Score) -> Score:
+    """Add cue and spacing lanes without ever collapsing them into one float."""
+    if left == _SCORE_DEAD or right == _SCORE_DEAD:
+        return _SCORE_DEAD
+    return left[0] + right[0], left[1] + right[1]
+
+
+def _score_better(left: Score, right: Score) -> bool:
+    return left[0] > right[0] or (left[0] == right[0] and left[1] > right[1] + 1e-12)
+
+
+def _score_no_better(left: Score, right: Score) -> bool:
+    return left[0] < right[0] or (left[0] == right[0] and left[1] <= right[1] + 1e-12)
+
+
+def _plan_metrics(
+    graph: _PlanGraph,
+    segs: list[tuple[int, int, str]],
+    c: dict,
+    fps: float,
+) -> tuple[int, int, Score]:
+    """Exact overrun frames, face frames, and separate integer-cue/spacing scores for a plan."""
     n = len(graph.fr) - 1
-    overrun, face, score = 0, 0, 0.0
+    overrun, face = 0, 0
+    score = _SCORE_ZERO
     for i, j, layout in segs:
         duration = graph.seconds[j] - graph.seconds[i]
         if layout == "face":
             frames = int(graph.fr[j] - graph.fr[i])
             face += frames
-            score += graph.gain[j] - graph.gain[i] - HOLD * (duration / c["max_s"]) ** 2 - SWITCH
+            local = (
+                int(graph.gain[j] - graph.gain[i]),
+                -HOLD * (duration / c["max_s"]) ** 2 - SWITCH,
+            )
         else:
             overrun += int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps))
-            score -= (c["spread"] * (duration / max(1.0, c["target_gap_s"])) ** 2 if i > 0 and j < n else 0.0) + SWITCH
+            local = (0, -((_gap_cost(duration, c) if i > 0 and j < n else 0.0) + SWITCH))
+        score = _score_add(score, local)
     return overrun, face, score
 
 
@@ -763,41 +821,55 @@ def _best_lane(
     wanted: int,
     sign: int,
     hint: list[tuple[int, int, str]] | None,
-) -> tuple[list[tuple[int, int, str]], float, int] | None:
-    """Exact best score in one linear half of ``abs(face - target)`` using reachability-pruned A*."""
+) -> tuple[list[tuple[int, int, str]], Score, int] | None:
+    """Exact cue/spacing winner in one linear half of the share pull, using reachability-pruned A*."""
     n = len(graph.fr) - 1
-    negative = float("-inf")
     wanted_min = (wanted & -wanted).bit_length() - 1
     wanted_max = wanted.bit_length() - 1
-    best_face = [negative] * (n + 1)
-    best_screen = [negative] * (n + 1)
-    best_face[n] = best_screen[n] = 0.0
     pull = sign * PULL / fps
-    tgap = max(1.0, c["target_gap_s"])
-    for i in range(n - 1, -1, -1):
-        candidates = []
-        for j in graph.face_ends[i]:
-            if suffix_screen[j] != suffix_face[i]:
-                continue
-            duration = graph.seconds[j] - graph.seconds[i]
-            frames = int(graph.fr[j] - graph.fr[i])
-            local = graph.gain[j] - graph.gain[i] - HOLD * (duration / c["max_s"]) ** 2 - SWITCH + pull * frames
-            candidates.append(local + best_screen[j])
-        best_face[i] = max(candidates, default=negative)
-        candidates = []
-        for j in graph.screen_ends[i]:
-            excess = int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps))
-            if excess + suffix_face[j] != suffix_screen[i]:
-                continue
-            duration = graph.seconds[j] - graph.seconds[i]
-            local = -((c["spread"] * (duration / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH)
-            candidates.append(local + best_face[j])
-        best_screen[i] = max(candidates, default=negative)
 
-    # Lagrangian suffix bounds make the exact face-total constraint cheap to prove. For any lambda, the best suffix
-    # after adding lambda per face frame, minus lambda times the required remaining frames, is an upper bound on the
-    # constrained score. Taking the tightest of several such bounds preserves exactness and sharply prunes A*.
-    suffix_bounds = [(0.0, best_face, best_screen)]
+    def face_local(i: int, j: int, lam: float = 0.0) -> Score:
+        duration = graph.seconds[j] - graph.seconds[i]
+        frames = int(graph.fr[j] - graph.fr[i])
+        return (
+            int(graph.gain[j] - graph.gain[i]),
+            -HOLD * (duration / c["max_s"]) ** 2 - SWITCH + (pull + lam) * frames,
+        )
+
+    def screen_local(i: int, j: int) -> Score:
+        duration = graph.seconds[j] - graph.seconds[i]
+        return 0, -((_gap_cost(duration, c) if i > 0 and j < n else 0.0) + SWITCH)
+
+    def suffix_scores(lam: float) -> tuple[list[Score], list[Score]]:
+        best_face = [_SCORE_DEAD] * (n + 1)
+        best_screen = [_SCORE_DEAD] * (n + 1)
+        best_face[n] = best_screen[n] = _SCORE_ZERO
+        for i in range(n - 1, -1, -1):
+            best_face[i] = max(
+                (
+                    _score_add(face_local(i, j, lam), best_screen[j])
+                    for j in graph.face_ends[i]
+                    if suffix_screen[j] == suffix_face[i] and best_screen[j] != _SCORE_DEAD
+                ),
+                default=_SCORE_DEAD,
+            )
+            best_screen[i] = max(
+                (
+                    _score_add(screen_local(i, j), best_face[j])
+                    for j in graph.screen_ends[i]
+                    if int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps)) + suffix_face[j]
+                    == suffix_screen[i]
+                    and best_face[j] != _SCORE_DEAD
+                ),
+                default=_SCORE_DEAD,
+            )
+        return best_face, best_screen
+
+    best_face, best_screen = suffix_scores(0.0)
+
+    # Each tuple bound keeps cue exact and applies its Lagrange multiplier only to spacing. For the maximum-cue lane,
+    # subtracting lambda times the required remaining face frames is an admissible spacing bound.
+    suffix_bounds: list[tuple[float, list[Score], list[Score]]] = [(0.0, best_face, best_screen)]
     for lam in (
         -0.128,
         -0.064,
@@ -816,59 +888,38 @@ def _best_lane(
         0.064,
         0.128,
     ):
-        bound_face = [negative] * (n + 1)
-        bound_screen = [negative] * (n + 1)
-        bound_face[n] = bound_screen[n] = 0.0
-        for i in range(n - 1, -1, -1):
-            candidates = []
-            for j in graph.face_ends[i]:
-                if suffix_screen[j] != suffix_face[i]:
-                    continue
-                duration = graph.seconds[j] - graph.seconds[i]
-                frames = int(graph.fr[j] - graph.fr[i])
-                local = graph.gain[j] - graph.gain[i] - HOLD * (duration / c["max_s"]) ** 2 - SWITCH + (pull + lam) * frames
-                candidates.append(local + bound_screen[j])
-            bound_face[i] = max(candidates, default=negative)
-            candidates = []
-            for j in graph.screen_ends[i]:
-                excess = int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps))
-                if excess + suffix_face[j] != suffix_screen[i]:
-                    continue
-                duration = graph.seconds[j] - graph.seconds[i]
-                local = -((c["spread"] * (duration / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH)
-                candidates.append(local + bound_face[j])
-            bound_screen[i] = max(candidates, default=negative)
+        bound_face, bound_screen = suffix_scores(lam)
         suffix_bounds.append((lam, bound_face, bound_screen))
 
     def crossing_bound(
         lam: float,
-    ) -> tuple[list[float], list[float], int, list[tuple[int, int, str]], float]:
-        bound_face = [negative] * (n + 1)
-        bound_screen = [negative] * (n + 1)
+    ) -> tuple[list[Score], list[Score], int, list[tuple[int, int, str]], Score]:
+        bound_face = [_SCORE_DEAD] * (n + 1)
+        bound_screen = [_SCORE_DEAD] * (n + 1)
         frames_face = [0] * (n + 1)
         frames_screen = [0] * (n + 1)
-        bound_face[n] = bound_screen[n] = 0.0
+        bound_face[n] = bound_screen[n] = _SCORE_ZERO
         for i in range(n - 1, -1, -1):
-            candidates = []
-            for j in graph.face_ends[i]:
-                if suffix_screen[j] != suffix_face[i]:
-                    continue
-                duration = graph.seconds[j] - graph.seconds[i]
-                frames = int(graph.fr[j] - graph.fr[i])
-                local = graph.gain[j] - graph.gain[i] - HOLD * (duration / c["max_s"]) ** 2 - SWITCH + (pull + lam) * frames
-                candidates.append((local + bound_screen[j], frames + frames_screen[j]))
+            candidates = [
+                (
+                    _score_add(face_local(i, j, lam), bound_screen[j]),
+                    int(graph.fr[j] - graph.fr[i]) + frames_screen[j],
+                )
+                for j in graph.face_ends[i]
+                if suffix_screen[j] == suffix_face[i] and bound_screen[j] != _SCORE_DEAD
+            ]
             if candidates:
                 bound_face[i], frames_face[i] = max(candidates)
-            candidates = []
-            for j in graph.screen_ends[i]:
-                excess = int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps))
-                if excess + suffix_face[j] != suffix_screen[i]:
-                    continue
-                duration = graph.seconds[j] - graph.seconds[i]
-                local = -((c["spread"] * (duration / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH)
-                candidates.append((local + bound_face[j], frames_face[j]))
+            candidates = [
+                (_score_add(screen_local(i, j), bound_face[j]), frames_face[j])
+                for j in graph.screen_ends[i]
+                if int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps)) + suffix_face[j]
+                == suffix_screen[i]
+                and bound_face[j] != _SCORE_DEAD
+            ]
             if candidates:
                 bound_screen[i], frames_screen[i] = max(candidates)
+
         starts = []
         if suffix_face[0] == minimum:
             starts.append((bound_face[0], frames_face[0], 0))
@@ -878,33 +929,29 @@ def _best_lane(
         plan = []
         i = 0
         while i < n:
-            candidates = []
             if layout == 0:
-                for j in graph.face_ends[i]:
-                    if suffix_screen[j] != suffix_face[i]:
-                        continue
-                    duration = graph.seconds[j] - graph.seconds[i]
-                    edge_frames = int(graph.fr[j] - graph.fr[i])
-                    local = (
-                        graph.gain[j] - graph.gain[i] - HOLD * (duration / c["max_s"]) ** 2 - SWITCH + (pull + lam) * edge_frames
-                    )
-                    candidates.append((local + bound_screen[j], -j, j, "face"))
+                candidates = [
+                    (_score_add(face_local(i, j, lam), bound_screen[j]), -j, j, "face")
+                    for j in graph.face_ends[i]
+                    if suffix_screen[j] == suffix_face[i] and bound_screen[j] != _SCORE_DEAD
+                ]
             else:
-                for j in graph.screen_ends[i]:
-                    excess = int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps))
-                    if excess + suffix_face[j] != suffix_screen[i]:
-                        continue
-                    duration = graph.seconds[j] - graph.seconds[i]
-                    local = -((c["spread"] * (duration / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH)
-                    candidates.append((local + bound_face[j], -j, j, "screen"))
+                candidates = [
+                    (_score_add(screen_local(i, j), bound_face[j]), -j, j, "screen")
+                    for j in graph.screen_ends[i]
+                    if int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps)) + suffix_face[j]
+                    == suffix_screen[i]
+                    and bound_face[j] != _SCORE_DEAD
+                ]
             _, _, j, chosen = max(candidates)
             plan.append((i, j, chosen))
             i, layout = j, 1 - layout
-        return bound_face, bound_screen, frames, plan, modified - lam * frames
+        unmodified = modified[0], modified[1] - lam * frames
+        return bound_face, bound_screen, frames, plan, unmodified
 
     low, high = -0.5, 0.5
     goal = (wanted_min + wanted_max) // 2
-    dual_hints = []
+    dual_hints: list[tuple[Score, int, list[tuple[int, int, str]]]] = []
     for _ in range(20):
         lam = (low + high) / 2
         bound_face, bound_screen, frames, plan, score = crossing_bound(lam)
@@ -919,22 +966,21 @@ def _best_lane(
     def completes(reach: int, face: int) -> bool:
         return face <= int(graph.fr[-1]) and bool(reach & (wanted >> face))
 
-    incumbent = negative
+    incumbent = _SCORE_DEAD
     incumbent_plan = None
     incumbent_face = 0
     if hint is not None:
         overrun, face, raw = _plan_metrics(graph, hint, c, fps)
         if overrun == minimum and (wanted >> face) & 1:
-            incumbent = raw + pull * face
+            incumbent = _score_add(raw, (0, pull * face))
             incumbent_plan, incumbent_face = hint, face
     if dual_hints:
-        score, face, plan = max(dual_hints)
-        if score > incumbent + 1e-12:
+        score, face, plan = max(dual_hints, key=lambda item: (item[0], -item[1]))
+        if _score_better(score, incumbent):
             incumbent, incumbent_face, incumbent_plan = score, face, plan
 
-    # Seed branch-and-bound with a guaranteed exact-total path. The suffix score is an admissible bound; greedily
-    # following its strongest edge usually proves the coarse incumbent immediately, while reachability keeps every
-    # choice inside this lane's exact totals.
+    # Seed branch-and-bound with an exact-total greedy path. Reachability keeps every step within the wanted totals,
+    # while tuple suffix scores ensure a spacing gain can never compensate for a cue loss.
     starts = []
     if suffix_face[0] == minimum and completes(reach_face[0], 0):
         starts.append((best_face[0], 0))
@@ -944,110 +990,133 @@ def _best_lane(
         _, layout = max(starts)
         greedy: list[tuple[int, int, str]] = []
         i = face = 0
-        score = 0.0
+        score = _SCORE_ZERO
         while i < n:
-            candidates = []
             if layout == 0:
+                candidates = []
                 for j in graph.face_ends[i]:
                     if suffix_screen[j] != suffix_face[i]:
                         continue
-                    duration = graph.seconds[j] - graph.seconds[i]
                     frames = int(graph.fr[j] - graph.fr[i])
                     if not completes(reach_screen[j], face + frames):
                         continue
-                    local = graph.gain[j] - graph.gain[i] - HOLD * (duration / c["max_s"]) ** 2 - SWITCH + pull * frames
-                    candidates.append((local + best_screen[j], -j, j, "face", face + frames, local))
+                    local = face_local(i, j)
+                    candidates.append((_score_add(local, best_screen[j]), -j, j, "face", face + frames, local))
             else:
+                candidates = []
                 for j in graph.screen_ends[i]:
                     excess = int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps))
                     if excess + suffix_face[j] != suffix_screen[i] or not completes(reach_face[j], face):
                         continue
-                    duration = graph.seconds[j] - graph.seconds[i]
-                    local = -((c["spread"] * (duration / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH)
-                    candidates.append((local + best_face[j], -j, j, "screen", face, local))
+                    local = screen_local(i, j)
+                    candidates.append((_score_add(local, best_face[j]), -j, j, "screen", face, local))
             if not candidates:
                 break
             _, _, j, chosen, face, local = max(candidates)
             greedy.append((i, j, chosen))
-            score += local
+            score = _score_add(score, local)
             i, layout = j, 1 - layout
-        if i == n and score > incumbent + 1e-12:
+        if i == n and (_score_better(score, incumbent) or (not _score_better(incumbent, score) and face < incumbent_face)):
             incumbent, incumbent_plan, incumbent_face = score, greedy, face
 
-    # node: parent index, incoming edge, boundary, next layout (0 face / 1 screen), face frames, prefix score
-    nodes: list[tuple[int, tuple[int, int, str] | None, int, int, int, float]] = []
-    heap: list[tuple[float, int, int]] = []
-    seen: dict[tuple[int, int, int], float] = {}
+    # node: parent, incoming edge, boundary, next layout (0 face / 1 screen), face frames, tuple prefix score
+    nodes: list[tuple[int, tuple[int, int, str] | None, int, int, int, Score]] = []
+    heap: list[tuple[int, float, int, int]] = []
+    seen: dict[tuple[int, int, int], Score] = {}
     serial = 0
 
-    def push(parent: int, edge: tuple[int, int, str] | None, i: int, layout: int, face: int, score: float) -> None:
+    def push(
+        parent: int,
+        edge: tuple[int, int, str] | None,
+        i: int,
+        layout: int,
+        face: int,
+        score: Score,
+    ) -> None:
         nonlocal serial
         reach = reach_face[i] if layout == 0 else reach_screen[i]
         possible = reach & (wanted >> face) if face <= int(graph.fr[-1]) else 0
         if not possible:
             return
         suffix = best_face[i] if layout == 0 else best_screen[i]
-        if suffix == negative:
+        if suffix == _SCORE_DEAD:
             return
-        upper = score + suffix
+        upper = _score_add(score, suffix)
         remaining_min = (possible & -possible).bit_length() - 1
         remaining_max = possible.bit_length() - 1
         for lam, bound_face, bound_screen in suffix_bounds[1:]:
             bound = bound_face[i] if layout == 0 else bound_screen[i]
             remaining = remaining_min if lam > 0 else remaining_max
-            upper = min(upper, score + bound - lam * remaining)
-        if upper <= incumbent + 1e-12:
+            combined = _score_add(score, bound)
+            candidate = combined[0], combined[1] - lam * remaining
+            upper = min(upper, candidate)
+        if _score_no_better(upper, incumbent):
             return
         state = (i, layout, face)
-        if seen.get(state, negative) >= score - 1e-12:
+        previous = seen.get(state)
+        if previous is not None and _score_no_better(score, previous):
             return
         seen[state] = score
         nodes.append((parent, edge, i, layout, face, score))
-        heappush(heap, (-upper, serial, len(nodes) - 1))
+        heappush(heap, (-upper[0], -upper[1], serial, len(nodes) - 1))
         serial += 1
 
     if suffix_face[0] == minimum:
-        push(-1, None, 0, 0, 0, 0.0)
+        push(-1, None, 0, 0, 0, _SCORE_ZERO)
     if suffix_screen[0] == minimum:
-        push(-1, None, 0, 1, 0, 0.0)
+        push(-1, None, 0, 1, 0, _SCORE_ZERO)
 
     while heap:
-        neg_upper, _, node_index = heappop(heap)
-        if -neg_upper <= incumbent + 1e-12:
+        neg_cue, neg_spacing, _, node_index = heappop(heap)
+        upper = -neg_cue, -neg_spacing
+        if _score_no_better(upper, incumbent):
             break
         parent, edge, i, layout, face, score = nodes[node_index]
-        if seen.get((i, layout, face), negative) > score + 1e-12:
+        previous = seen.get((i, layout, face), _SCORE_DEAD)
+        if _score_better(previous, score):
             continue
         if i == n:
-            incumbent, incumbent_face = score, face
-            path = []
-            while node_index >= 0:
-                parent, edge, *_ = nodes[node_index]
-                if edge is not None:
-                    path.append(edge)
-                node_index = parent
-            incumbent_plan = list(reversed(path))
+            if _score_better(score, incumbent) or (not _score_better(incumbent, score) and face < incumbent_face):
+                incumbent, incumbent_face = score, face
+                path = []
+                while node_index >= 0:
+                    parent, edge, *_ = nodes[node_index]
+                    if edge is not None:
+                        path.append(edge)
+                    node_index = parent
+                incumbent_plan = list(reversed(path))
             continue
         if layout == 0:
             for j in graph.face_ends[i]:
                 if suffix_screen[j] != suffix_face[i]:
                     continue
-                duration = graph.seconds[j] - graph.seconds[i]
                 frames = int(graph.fr[j] - graph.fr[i])
-                local = graph.gain[j] - graph.gain[i] - HOLD * (duration / c["max_s"]) ** 2 - SWITCH + pull * frames
-                push(node_index, (i, j, "face"), j, 1, face + frames, score + local)
+                push(
+                    node_index,
+                    (i, j, "face"),
+                    j,
+                    1,
+                    face + frames,
+                    _score_add(score, face_local(i, j)),
+                )
         else:
             for j in graph.screen_ends[i]:
                 excess = int(_screen_overrun(int(graph.fr[j] - graph.fr[i]), c["max_screen_s"], fps))
                 if excess + suffix_face[j] != suffix_screen[i]:
                     continue
-                duration = graph.seconds[j] - graph.seconds[i]
-                local = -((c["spread"] * (duration / tgap) ** 2 if i > 0 and j < n else 0.0) + SWITCH)
-                push(node_index, (i, j, "screen"), j, 0, face, score + local)
+                push(
+                    node_index,
+                    (i, j, "screen"),
+                    j,
+                    0,
+                    face,
+                    _score_add(score, screen_local(i, j)),
+                )
     if incumbent_plan is None:
         return None
     constant = -sign * PULL * c["share"] * int(graph.fr[-1]) / fps
-    return incumbent_plan, incumbent + constant, incumbent_face
+    adjusted = incumbent[0], incumbent[1] + constant
+    return incumbent_plan, adjusted, incumbent_face
 
 
 def _band_plan(
@@ -1061,7 +1130,7 @@ def _band_plan(
     hint: list[tuple[int, int, str]] | None = None,
     hints: list[list[tuple[int, int, str]]] | None = None,
 ) -> list[tuple[int, int, str]] | None:  # noqa: ANN001
-    """Exact winner: minimum overrun, exact in-band/nearest share, then best adjusted score."""
+    """Exact winner: minimum overrun, exact in-band/nearest share, integer cue, then spacing."""
     frame_array = np.asarray(fr, dtype=np.int64)
     graph = _plan_graph(units, frame_array, c, fps)
     minimum, suffix_face, suffix_screen = _minimum_overrun(graph, c, fps)
@@ -1075,9 +1144,9 @@ def _band_plan(
     for candidate in hints or ([hint] if hint is not None else []):
         hint_overrun, hint_face, hint_score = _plan_metrics(graph, candidate, c, fps)
         if hint_overrun == minimum and (wanted >> hint_face) & 1:
-            adjusted = hint_score - PULL * abs(hint_face - c["share"] * total) / fps
+            adjusted = hint_score[0], hint_score[1] - PULL * abs(hint_face - c["share"] * total) / fps
             valid_hints.append((adjusted, -hint_face, candidate))
-    hint = max(valid_hints)[2] if valid_hints else hint
+    hint = max(valid_hints, key=lambda item: (item[0], item[1]))[2] if valid_hints else hint
     if valid_hints and len(units) >= 100:
         return hint
     target = c["share"] * total
@@ -1121,7 +1190,7 @@ def _band_plan(
 
 
 def _repair(units: list[Unit], fr, segs: list[tuple[int, int, str]], c: dict, fps: float, total: int) -> list:  # noqa: ANN001
-    """Compatibility entry point: the former local repair is now the exact three-rank search."""
+    """Compatibility entry point: the former local repair is now the exact four-rank search."""
     return _band_plan(units, fr, c, fps, total, total, hint=segs) or segs
 
 
