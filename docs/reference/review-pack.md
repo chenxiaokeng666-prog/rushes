@@ -57,6 +57,7 @@ Times are seconds. `src*` is take (source) time, `out*` and `t*` are output time
 | `overlays` | an overlay of another stage (the camera card) | `kind`, `owner`, `out0`, `out1`, `src0`, `src1`, `box`, `ref` |
 | `sound` | a soundscape choice (only when the soundscape made any): the music per section, the ambience bed, each SFX | `kind` (`music`, `ambience`, `sfx`), `choice` (track, source or SFX asset; `none`), `out0`, `out1`, `reason`, `ref` (the id in `work/audio.json` or `work/sfx.json`), `candidates` (what was weighed) |
 | `broll` | a B-roll span (`work/broll.json`), present when the broll stage placed any | `kind` and `insert` (the insert name), `phrase`, `layout`, `out0`, `out1`, `src` (take time of the anchor word), `reason`, `ref` (the stage's own id) |
+| `layout` | a face beat (`work/layout.json`), present when the layout stage placed any | `kind` (`face`), `out0`, `out1`, `src` (take time of the first word), `text`, `reason`, `cues`, `ref` (the stage's own id) |
 
 Top level: `id_scheme` (`rushes.decision-id/1`), `out_fps`, `runtime`, `source_duration`, `counts` per key,
 `warnings`, `inputs` (the run files it read), `missing` (optional files that were absent and what that leaves out) and
@@ -103,6 +104,7 @@ no spaces) of the entry's `key`. Graphics and overlays carry their kind, normali
 | `ambience:` | `["ambience"]`; feedback `reject` sets `sound.ambience = "none"` |
 | `sfx:` | the event kind (graphic, transition, punch-in ...), rush and the take time of the event in ms; feedback `reject` adds the id to `sound.sfx_mute` |
 | `broll:` | the insert name and the take-time start of the span's anchor word (the first matched word); the same ids the broll stage writes to `work/broll.json`; feedback `reject` vetoes the span (edits.json `broll`), `change` is not supported |
+| `layout:` | `["face", <take-time ms of the beat's first word>]`; the same ids the layout stage writes to `work/layout.json`; feedback `reject` vetoes the beat (edits.json `layout` `{t, hide}`), `change` with `move: {out0, out1}` moves it (a veto plus a pin) |
 
 The rules that make ids stable:
 
