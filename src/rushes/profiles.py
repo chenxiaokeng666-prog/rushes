@@ -241,6 +241,11 @@ def load(
     for f in reversed(chain):
         data = _read(f)
         if "brand" in data:
+            if not isinstance(data["brand"], str):
+                raise ProfileError(
+                    f"{f.name} has a [brand] table, so it is a brand file, not a profile: point a profile at it with "
+                    f'brand = "{f.name}" and validate that profile (rushes profile validate <profile>)'
+                )
             brand_file = (f.parent / data["brand"]).expanduser().resolve()
         _layer(flat, source, data, str(f))
     if brand_file is not None:

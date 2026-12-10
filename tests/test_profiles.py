@@ -175,6 +175,12 @@ def test_brand_file(tmp_path):
     assert prof.get("brand_values.links") == {"Site": "https://example.org"}
 
 
+def test_loading_a_brand_file_as_a_profile_explains_instead_of_crashing(tmp_path):
+    (tmp_path / "brand.toml").write_text('[brand]\nname = "Example Show"\n')
+    with pytest.raises(P.ProfileError, match="brand file, not a profile"):
+        P.load("brand", [str(tmp_path)])
+
+
 def test_diff_and_new(tmp_path):
     rows = P.diff(P.load("talking-head"), P.load("short-vertical"))
     assert any(k == "render.height" for k, _, _ in rows)
