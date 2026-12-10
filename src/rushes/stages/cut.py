@@ -141,6 +141,41 @@ def snap(pieces: list[dict], fps: float, duration: float) -> None:
         p["src0"], p["src1"] = round(p["src0"], 4), round(p["src1"], 4)
 
 
+def drop_slivers(
+    pieces: list[dict], words: list[dict], fps: float, duration: float, forbidden: list[tuple[float, float]] | None = None
+) -> list[dict]:
+    """Drop sub-120 ms pause remnants; keep ones holding a whole word and grow them into safe adjacent gaps."""
+    forbidden = forbidden or []
+    out = [
+        p for p in pieces if p["src1"] - p["src0"] >= 0.12 or any(p["src0"] <= w["t0"] and w["t1"] <= p["src1"] for w in words)
+    ]
+    for k, p in enumerate(out):
+        short = 0.12 - (p["src1"] - p["src0"])
+        if short <= 0:
+            continue
+        lo = out[k - 1]["src1"] if k else 0.0
+        hi = out[k + 1]["src0"] if k + 1 < len(out) else duration
+        for a, b in forbidden:
+            if b <= p["src0"]:
+                lo = max(lo, b)
+            elif a < p["src0"] < b:
+                lo = p["src0"]
+            if a >= p["src1"]:
+                hi = min(hi, a)
+            elif a < p["src1"] < b:
+                hi = p["src1"]
+        need = math.ceil(short * fps - 1e-6)
+        left_avail = max(0, math.floor((p["src0"] - lo) * fps + 1e-6))
+        right_avail = max(0, math.floor((hi - p["src1"]) * fps + 1e-6))
+        left = min(left_avail, need // 2)
+        right = min(right_avail, need - left)
+        left += min(left_avail - left, need - left - right)
+        right += min(right_avail - right, need - left - right)
+        p["src0"] = round(p["src0"] - left / fps, 4)
+        p["src1"] = round(p["src1"] + right / fps, 4)
+    return out
+
+
 def merge_small(pieces: list[dict], E: dict, forbidden: list[tuple[float, float]] | None = None) -> list[dict]:
     """Join abutting pieces; grow pieces shorter than min_piece into the free space around them (never into cut speech)."""
     forbidden = forbidden or []
@@ -525,7 +560,8 @@ def build_edl(ctx: Ctx, extra_cut: set[int] | None = None) -> dict:
     forbidden += [(t["cut0"], t["cut1"]) for t in found if t["action"] == "cut"]
     pieces = merge_small(pieces, E, forbidden)
     snap(pieces, ing["fps"], ing["duration"])
-    pieces = [p for p in pieces if p["src1"] - p["src0"] > 0.04]
+    kept_words = [w for w in words if sent_of.get(w["i"]) in kept and w["i"] not in removed]
+    pieces = drop_slivers(pieces, kept_words, ing["fps"], ing["duration"], forbidden)
     if not pieces:
         raise StageFailed("the edit is empty (everything was cut); check edits.json, [retakes] and the transcript")
     out_fps = float(ctx.p("render.fps", 0) or 0) or float(ing["fps"])  # frame indices at the output rate
