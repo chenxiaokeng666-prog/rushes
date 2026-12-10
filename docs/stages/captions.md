@@ -49,8 +49,12 @@ The picture probe samples the main rush at 2 frames a second at 320 px wide, onl
   - when no rule can fit a cue, the speech itself is faster than the limit: the cue keeps its words and is flagged
     `fast` in `captions.json` (`late` when it starts more than a frame after its first word). qa lists flagged cues and
     fails unflagged violations (`caption_timing`).
-  - no row is longer than `max_chars` unless it is a single word (or a phrase of a few frames that has to merge to be
-    shown at all).
+  - no cue is ever shown for less than 0.25 s, even one flagged `short` (only an edit shorter than that shows its cue
+    for the whole edit). A phrase that starts too soon after the previous one to be shown on its own (within
+    `min_gap_frames` + 0.25 s inside a piece; across a cut or at the end, only when it would otherwise flash or push
+    the next cue too late) joins it, whatever its length;
+  - no row is longer than `max_chars` unless it is a single word. Such a forced merge that does not fit `lines` rows
+    wraps onto one more row (or the fewest that fit) for that cue only.
 - The `clean` style fades a cue in only at the start of a block of chained cues and out only at its end, so
   back-to-back cues cut cleanly instead of dipping.
 - A word is captioned only when at least half of it lies inside kept pieces (its times are clipped to the kept part), so captions follow the cut and a mostly-cut word never leaks in. A word that starts a sentence after a cut gets a capital letter.

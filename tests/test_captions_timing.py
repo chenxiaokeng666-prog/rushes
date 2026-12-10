@@ -6,7 +6,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from rushes.stages.captions import Reading, build_subs, chunk_words, cue_times
+from rushes.stages.captions import Reading, build_subs, chunk_words, cue_times, flash_frames
 
 from .conftest import has_ffmpeg
 
@@ -83,7 +83,8 @@ def test_a_two_cue_flash_sequence_never_overlaps():
     for (_, a1, _), (b0, _, _) in zip(times, times[1:]):
         assert frames(b0) - frames(a1) >= 2
     assert all(t1 - t0 >= 0.83 - 1e-3 or "short" in f for t0, t1, f in times)
-    assert any("fast" in f for *_, f in times)  # 48 chars of speech in 0.25 s: flagged, not hidden
+    assert all(frames(t1) - frames(t0) >= flash_frames(R.fps) for t0, t1, _ in times)  # no flash
+    assert [w for c in chunks for w in c] == ws  # every word shown (0.1 s apart: one wrapped cue with time to read)
 
 
 # ----------------------------------------------------------------------------------------------------- properties
@@ -145,6 +146,10 @@ def _check_bounds(ws, chunks, times, rules=R, runtime=None, late_ok=True):
         assert t1 - t0 <= rules.max_s + 1e-3, (t0, t1, text(c))
         assert t1 - t0 >= rules.min_s - 1e-3 or "short" in flags, (t0, t1, flags, text(c))
         assert t1 > t0
+        floor = flash_frames(rules.fps)  # no flashes; an edit shorter than a flash shows its cue for the whole edit
+        if runtime is not None:
+            floor = min(floor, max(1, math.floor(runtime * rules.fps + 1e-6)))
+        assert frames(t1, rules.fps) - frames(t0, rules.fps) >= floor, (t0, t1, flags, runtime)
         cps = len(text(c)) / (t1 - t0)  # from millisecond-rounded times: the flag itself is decided on exact frames
         assert cps <= rules.max_cps * 1.002 or "fast" in flags
         if "fast" in flags:
@@ -197,16 +202,28 @@ def test_speech_within_the_limit_is_never_flagged(ws):
 @settings(max_examples=300, deadline=None)
 @given(speech(min_dur=0.12), st.sampled_from([(32, 1), (18, 2), (12, 1), (42, 1)]))
 def test_no_line_longer_than_max_chars(ws, shape):
-    """Spoken words (at least 0.12 s each). A cue that could not show for a frame before the next one (a phrase of a
-    few frames) merges whatever its length: that degenerate case is the only one allowed past max_chars."""
-    from rushes.stages.captions import split_lines
+    """Spoken words (at least 0.12 s each). No row is ever longer than max_chars unless it is one word. A cue has more
+    than ``lines`` rows only when it is a forced merge: a phrase that starts too soon after the previous one to be shown
+    on its own (fewer than gap + flash frames) joins it and wraps onto an extra row instead of flashing."""
+    from rushes.stages.captions import fits, split_lines
 
     max_chars, lines = shape
+    g, fl = R.gap_frames, flash_frames(R.fps)
     for c in chunk_words(ws, max_chars, lines):
         rows = split_lines(c, max_chars, lines)
-        assert len(rows) <= lines
         for row in rows:
             assert len(text(row)) <= max_chars or len(row) == 1, (text(row), max_chars)
+        if len(rows) > lines:
+            assert not fits(c, max_chars, lines)
+            assert any(0 < w[0] - c[0][0] < (g + fl + 1) / R.fps for w in c[1:]), text(c)  # a forced merge
+
+
+def test_a_forced_merge_wraps_onto_an_extra_row():
+    from rushes.stages.captions import split_lines
+
+    ws = [[0.0, 0.12, "a."], [0.13, 0.6, "aaaaaaaaa."]]  # the second phrase starts 4 frames after the first
+    (c,) = chunk_words(ws, 12, 1)
+    assert [text(r) for r in split_lines(c, 12, 1)] == ["a.", "aaaaaaaaa."]
 
 
 def test_jump_cut_run_of_single_words_never_drifts_late():
@@ -353,3 +370,13 @@ def test_cue_records_carry_the_first_word_time():
     ws = [[0.5, 0.9, "Hello"], [1.0, 1.4, "there."]]
     recs = cue_records(chunk_words(ws, 32, 1), [0, 1], 32, 1)
     assert recs[0]["word_t0"] == 0.5
+
+
+def test_a_word_squeezed_between_cuts_never_flashes():
+    """Review example (25 fps): words on frames 493, 505 and 508 with cuts between: "here." used to show for 1 frame."""
+    rules = Reading(fps=25.0)
+    ws = [[493 / 25, 504 / 25, "save."], [505 / 25, 507 / 25, "here."], [508 / 25, 520 / 25, "really."]]
+    cuts = [504.5 / 25, 507.5 / 25]
+    chunks = chunk_words(ws, 32, 1, rules=rules, cuts=cuts, runtime=22.0)
+    for t0, t1, _ in cue_times(chunks, rules, 22.0):
+        assert round((t1 - t0) * 25) >= flash_frames(25.0)

@@ -82,6 +82,11 @@ class Reading:
 
 
 MERGE_GAP = 1.2  # never merge two cues across a pause longer than this (s)
+MIN_FLASH_S = 0.25  # no cue is ever shown shorter than this (s), even one flagged short: anything shorter is a flash
+
+
+def flash_frames(fps: float) -> int:
+    return max(1, math.ceil(MIN_FLASH_S * fps - 1e-6))
 
 
 def reading_rules(C: dict, fps: float | None = None) -> Reading:
@@ -110,7 +115,7 @@ def frame_ms(f: int, fps: float) -> int:
     frame k at its time in whole milliseconds (truncated) and an event shows while start <= t < end; a time 2-12 ms
     before the exact frame time therefore lands frame k on the right side of the edge and frame k-1 on the other, for
     any rate up to 60 fps, through pysubs2's and libass's centisecond rounding."""
-    exact = Fraction(f * 1000) / Fraction(fps).limit_denominator(1001)
+    exact = Fraction(f * 1000) / Fraction(fps).limit_denominator(1001000)
     return max(0, (math.floor(exact) - 2) // 10 * 10)
 
 
@@ -137,8 +142,11 @@ def _split_point(c: list[list]) -> int:
 
 
 def fits(c: list[list], max_chars: int, lines: int) -> bool:
-    """Every row of the chunk (as ``split_lines`` lays it out) is at most ``max_chars``, or the chunk is one word."""
-    return len(c) <= 1 or all(len(_txt(row)) <= max_chars for row in split_lines(c, max_chars, lines))
+    """The chunk lays out in at most ``lines`` rows of at most ``max_chars`` (``split_lines``), or is one word."""
+    if len(c) <= 1:
+        return True
+    rows = split_lines(c, max_chars, lines)
+    return len(rows) <= lines and all(len(_txt(row)) <= max_chars for row in rows)
 
 
 def fit_reading(
@@ -158,9 +166,17 @@ def fit_reading(
     never regroups captions, so review-pack caption ids stay stable. Decisions use seconds, not frames, for the same
     reason.
 
-    Two degenerate cases merge whatever the text length or cuts, because the cue could not be shown otherwise: a chunk
-    whose next chunk starts fewer than ``gap_frames + 1`` frames after it (no room for one frame and the gap), and with
-    ``runtime`` a last chunk that starts on or after the last frame."""
+    Forced merges, whatever the text length, because the cue could not be shown otherwise (a flash under
+    ``MIN_FLASH_S``, or the next cue later than ``max_late_s``):
+
+    - inside a piece, a chunk whose next chunk starts within ``gap_frames + flash_frames`` frames (decided in seconds
+      with a frame of margin: a piece shifted by whole frames keeps its grouping);
+    - across a cut, or at the end of the edit, only where ``cue_frames`` shows the cue could not be shown: the next one
+      would start too late, or a cue would still flash. A cut trimmed by a frame regroups captions only in that
+      degenerate case (phrases a few frames apart across the cut), where it must.
+
+    A forced merge that does not fit ``lines`` rows wraps onto extra rows for that cue only (``split_lines``), each row
+    still within ``max_chars``: readable and in sync, rather than a flash or a late cue."""
     out: list[list[list]] = []
     todo = list(chunks)
     while todo:
@@ -170,19 +186,16 @@ def fit_reading(
             todo[0:0] = [c[:j], c[j:]]
         else:
             out.append(c)
-    fr = lambda t: round(t * r.fps)  # noqa: E731
+    mid = lambda w: (w[0] + w[1]) / 2  # noqa: E731
+    across = lambda a: any(mid(out[a][-1]) < c <= mid(out[a + 1][0]) for c in cuts)  # noqa: E731
+    room = (r.gap_frames + flash_frames(r.fps) + 1) / r.fps
     i = 0
-    while i + 1 < len(out):  # flashes: no room for a frame and the gap before the next cue
-        if fr(out[i + 1][0][0]) - fr(out[i][0][0]) < r.gap_frames + 1:
+    while i + 1 < len(out):  # inside a piece: no room for a readable cue and the gap before the next cue
+        if not across(i) and out[i + 1][0][0] - out[i][0][0] < room - 1e-6:
             out[i : i + 2] = [out[i] + out[i + 1]]
             continue
         i += 1
-    if runtime is not None:
-        last = math.floor(runtime * r.fps + 1e-6) - 1
-        while len(out) > 1 and fr(out[-1][0][0]) >= last:
-            out[-2:] = [out[-2] + out[-1]]
-    mid = lambda w: (w[0] + w[1]) / 2  # noqa: E731
-    across = lambda a: any(mid(out[a][-1]) < c <= mid(out[a + 1][0]) for c in cuts)  # noqa: E731
+    _merge_unshowable(out, r, runtime)
 
     def short(i: int) -> bool:
         if i + 1 >= len(out) or across(i):
@@ -208,6 +221,24 @@ def fit_reading(
     return out
 
 
+def _merge_unshowable(out: list[list[list]], r: Reading, runtime: float | None) -> None:
+    """Merge, in place, each cue ``cue_frames`` can only show as a flash or by starting the next one too late (across
+    a cut or at the end of the edit), with its neighbour, until every cue can be shown."""
+    late_f = max(0, math.floor(r.max_late_s * r.fps + 1e-6))
+    floor_f = flash_frames(r.fps)
+    if runtime is not None:
+        floor_f = min(floor_f, max(1, math.floor(runtime * r.fps + 1e-6)))
+    while len(out) > 1:
+        fs = cue_frames(out, r, runtime)
+        bad = next((k for k, (f0, _, _) in enumerate(fs) if k and f0 > round(out[k][0][0] * r.fps) + late_f), None)
+        if bad is None:
+            flash = [k for k, (f0, f1, _) in enumerate(fs) if f1 - f0 < floor_f]
+            if not flash:
+                return
+            bad = max(flash[0], 1)
+        out[bad - 1 : bad + 1] = [out[bad - 1] + out[bad]]
+
+
 def cue_frames(
     chunks: list[list[list]],
     r: Reading = Reading(),  # noqa: B008
@@ -229,13 +260,15 @@ def cue_frames(
     min_f, max_f = math.ceil(r.min_s * fps - 1e-6), math.floor(r.max_s * fps + 1e-6)
     chain_f, late_f = round(r.chain_s * fps), max(0, math.floor(r.max_late_s * fps + 1e-6))
     rt = math.floor(runtime * fps + 1e-6) if runtime is not None else None
+    flash_f = flash_frames(fps)
+    floor_f = min(flash_f, max(1, rt)) if rt is not None else flash_f  # an edit shorter than a flash: the whole edit
     fs: list[list[int]] = []
     for i, c in enumerate(chunks):
         w0 = fr(c[0][0])
         if fs:
             p = fs[-1]
             if p[1] + g > w0 + late_f:  # the previous cue would push this one too late: it gives way
-                p[1] = max(p[0] + 1, w0 + late_f - g)
+                p[1] = max(p[0] + flash_f, w0 + late_f - g)  # starts are >= g + flash_f apart (fit_reading): the cap holds
             f0 = max(w0, p[1] + g)
         else:
             f0 = w0
@@ -249,7 +282,7 @@ def cue_frames(
         nxt = rt + g
         for p in reversed(fs):
             p[1] = min(p[1], nxt - g)
-            p[0] = max(0, min(p[0], p[1] - 1))
+            p[0] = max(0, min(p[0], p[1] - floor_f))
             p[1] = max(p[1], p[0] + 1)
             nxt = p[0]
     out = []
@@ -420,7 +453,40 @@ def chunk_words(
 
 def split_lines(c: list[list], max_chars: int, lines: int) -> list[list[list]]:
     """Rows of a chunk: one, or (``lines`` = 2) the balanced split that keeps both rows within ``max_chars``, never
-    ending the first row on a function word when another split fits."""
+    ending the first row on a function word when another split fits. A chunk that fits no such layout (only a forced
+    merge, ``fit_reading``) wraps onto the fewest extra balanced rows that keep every row within ``max_chars``."""
+    ok = lambda rs: all(len(_txt(r)) <= max_chars or len(r) == 1 for r in rs)  # noqa: E731  (a lone long word is kept)
+    rows = _split_rows(c, max_chars, lines)
+    if len(c) < 2 or ok(rows):
+        return rows
+    for n in range(max(lines, 1) + 1, len(c) + 1):
+        wrapped = _balanced_rows(c, n)
+        if ok(wrapped):
+            return wrapped
+    return rows
+
+
+def _balanced_rows(c: list[list], n: int) -> list[list[list]]:
+    """``c`` in ``n`` contiguous rows with the shortest longest row (dynamic programming over the split points)."""
+    L = [len(x[2]) for x in c]
+    width = lambda i, j: sum(L[i:j]) + (j - i - 1)  # noqa: E731
+    best: dict[tuple[int, int], tuple[int, list[int]]] = {}
+
+    def go(i: int, k: int) -> tuple[int, list[int]]:  # rows for c[i:] in k rows
+        if (i, k) in best:
+            return best[(i, k)]
+        if k == 1:
+            res = (width(i, len(c)), [])
+        else:
+            res = min(((max(width(i, j), go(j, k - 1)[0]), [j, *go(j, k - 1)[1]]) for j in range(i + 1, len(c) - k + 2)))
+        best[(i, k)] = res
+        return res
+
+    cuts = [0, *go(0, n)[1], len(c)]
+    return [c[a:b] for a, b in zip(cuts, cuts[1:])]
+
+
+def _split_rows(c: list[list], max_chars: int, lines: int) -> list[list[list]]:
     if lines < 2 or len(" ".join(x[2] for x in c)) <= max_chars or len(c) < 2:
         return [c]
     best = None
@@ -662,7 +728,19 @@ def captions(ctx: Ctx) -> None:
         for ci, c in enumerate(chunks)
     ]
     # reading speed is a timing rule now (fast cues are flagged in the cue records; qa gate caption_timing)
-    probs = lint_captions(cues, int(C["max_chars"]), float(C["max_cps"]), int(C["lines"]), check_cps=False)
+    # a forced merge (``fit_reading``) may wrap onto extra rows by design: its row count is checked against its own layout
+    n_lines = int(C["lines"])
+    probs = [
+        e
+        for cue, c in zip(cues, chunks)
+        for e in lint_captions(
+            [cue],
+            int(C["max_chars"]),
+            float(C["max_cps"]),
+            max(n_lines, cue[2].count("\n") + 1) if not fits(c, int(C["max_chars"]), n_lines) else n_lines,
+            check_cps=False,
+        )
+    ]
     ends = sum(bare(c[-1][2]) in STOP for c in chunks[:-1])
     write_artifact(
         ctx.w("captions.json"),

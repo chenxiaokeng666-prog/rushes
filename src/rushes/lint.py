@@ -89,6 +89,7 @@ def caption_timing(
     max_late: float | None = None,
     runtime: float | None = None,
     frame_s: float = 1 / 30,
+    min_flash_s: float = 0.25,
 ) -> list[str]:
     """Reading-standard timing of caption cues (``captions.json`` ``cues``: ``t0``, ``t1``, ``text``, ``word_t0``,
     ``flags``): each cue lasts ``min_s``..``max_s`` (shorter only when the captions stage flagged it ``short``: it gave
@@ -105,12 +106,14 @@ def caption_timing(
             errs.append(f"{t0:.2f}s: cue lasts {dur:.2f}s (min {min_s}s)")
         if dur <= 0:
             errs.append(f"{t0:.2f}s: cue has no duration")
+        elif dur < min_flash_s - tol:
+            errs.append(f"{t0:.2f}s: cue flashes for {dur:.2f}s (min {min_flash_s}s, even when short)")
         if dur > max_s + tol:
             errs.append(f"{t0:.2f}s: cue lasts {dur:.2f}s (max {max_s}s)")
         if prev_end is not None and t0 - prev_end < gap_s - tol:
             errs.append(f"{t0:.2f}s: gap of {t0 - prev_end:.3f}s after the previous cue (min {gap_s:.3f}s)")
         cps = len(str(c["text"]).replace("\n", " ")) / max(dur, 1e-3)
-        if cps > max_cps + 1e-6 and "fast" not in flags:
+        if cps > max_cps * 1.002 + 1e-6 and "fast" not in flags:  # stored ms-rounded times vs frame-exact flags
             errs.append(f"{t0:.2f}s: {cps:.1f} chars/s (max {max_cps})")
         if max_late is not None and c.get("word_t0") is not None:
             late = t0 - float(c["word_t0"])
