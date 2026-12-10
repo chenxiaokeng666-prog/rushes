@@ -95,7 +95,7 @@ def test_parallel_compression_lifts_the_quiet_parts():
 
 
 def test_finish_applies_the_warmth_bell_by_default_and_can_be_turned_off(tmp_path):
-    """Warmth is on by default (Jordan's A/B/C pick: B): the bell from the voice's pitch, the mud cut armed, no saturation
+    """Warmth is on by default (the A/B/C listening pick: B): the bell from the voice's pitch, the mud cut armed, no saturation
     and no parallel compression. audio.warmth = false leaves it out."""
     from rushes.audio.chain import finish
 

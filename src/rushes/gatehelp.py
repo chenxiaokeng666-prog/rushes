@@ -195,6 +195,16 @@ GATE_HELP: dict[str, GateHelp] = {
         "The blur's edge band around the person is too wide or too narrow in places.",
         "Lower bokeh.strength, or turn it off with bokeh.enabled = false.",
     ),
+    "caption_timing": GateHelp(
+        "Some captions flash by too fast or land too late against the words (details in out/qa.json).",
+        "Re-run from the captions stage; if it persists, check captions.max_cps and the caption timing keys in "
+        "docs/profile-reference.md, or re-run transcribe so the word times are right.",
+    ),
+    "sound_licence": GateHelp(
+        "A music, ambience or SFX asset in the master has no licence that allows publishing.",
+        "Replace it with a licensed asset (see info.sound_licence in out/qa.json for which and why), or drop it from "
+        "audio.music / the sfx plan.",
+    ),
     # ---- camera moves
     "moves_smooth": GateHelp(
         "A camera move steps or reverses instead of gliding.",
