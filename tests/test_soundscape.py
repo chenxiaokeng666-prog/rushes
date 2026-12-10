@@ -287,17 +287,28 @@ def test_ambience_level_in_window_and_fallback_to_pack(pack):
     assert ss.ambience_bed("none", voice, SR, words, -48.0, amb)[0] is None
 
 
-def test_ambience_is_fully_ducked_under_voice(pack):
-    dur = 20.0
-    words = _words(dur)
-    voice = _speechy(words, dur)
-    amb = sf.read(str(pack / "room-air.flac"), dtype="float32", always_2d=True)[0]
-    bed, info = ss.ambience_bed("pack", voice, SR, words, -58.0, amb)
-    speech = np.zeros(len(voice), bool)
-    for a, b in words:
-        speech[round((a + 0.1) * SR) : round(b * SR)] = True
-    assert info["duck_db"] >= 24.0
-    assert ss.rms_db(voice[speech]) - ss.rms_db(bed[speech]) >= 25.0
+def test_ambience_ducks_24_db_with_fast_attack_and_release():
+    dur = 6.0
+    words = [(2.0, 4.0)]
+    voice = np.zeros(round(dur * SR), np.float32)
+    voice[2 * SR : 4 * SR] = 0.1
+    ambience = np.ones((round(dur * SR), 2), np.float32)
+    bed, info = ss.ambience_bed("pack", voice, SR, words, -58.0, ambience)
+
+    def level(a, b):
+        return ss.rms_db(bed[round(a * SR) : round(b * SR)])
+
+    gap_db = level(1.0, 1.5)
+    speech_db = level(2.3, 3.7)
+    assert gap_db - speech_db == pytest.approx(24.0, abs=0.3)
+    assert info["duck_db"] == pytest.approx(24.0)
+
+    # The 50 ms attack begins before the padded word, so the bed is already fully down at 2.0 s.
+    assert level(1.80, 1.82) < gap_db - 10.0
+    assert level(1.98, 2.00) == pytest.approx(speech_db, abs=0.5)
+    # The matching release is audible just after the padded word, and is effectively complete within 200 ms.
+    assert speech_db + 3.0 < level(4.09, 4.11) < gap_db - 3.0
+    assert level(4.28, 4.30) == pytest.approx(gap_db, abs=0.5)
 
 
 def test_master_never_drops_under_the_ambience(pack):

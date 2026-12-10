@@ -311,6 +311,15 @@ def test_sfx_default_emits_no_camera_move_events(ctx_factory):
     assert doc["events"] == []
 
 
+def test_sfx_on_changes_the_sfx_stage_cache_key(ctx_factory):
+    from rushes.pipeline import cache_key
+
+    stage = load_stages()["sfx"]
+    graphics = _sfx_ctx(ctx_factory, events_at=(), **{"sound.sfx_on": ["graphics"]})
+    moves = _sfx_ctx(ctx_factory, events_at=(), **{"sound.sfx_on": ["moves"]})
+    assert cache_key(graphics, stage) != cache_key(moves, stage)
+
+
 def test_sfx_mute_by_decision_id(ctx_factory):
     ctx = _sfx_ctx(ctx_factory, events_at=(5.0, 15.0), **{"sound.sfx_max_per_min": 2})
     assert run_stage(ctx, load_stages()["sfx"])

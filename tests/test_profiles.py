@@ -34,6 +34,15 @@ def test_default_soundscape_keeps_beds_well_below_voice():
     assert talking.get("sound.music_under_db") >= 24.0
 
 
+def test_legacy_profile_with_only_subtle_sfx_uses_safe_defaults(tmp_path):
+    (tmp_path / "legacy.toml").write_text('[sound]\nsfx = "subtle"\n')
+    prof = P.load("legacy", [str(tmp_path)])
+    assert not P.validate(prof)
+    assert prof.get("sound.sfx") == "subtle"
+    assert prof.get("sound.sfx_on") == ["graphics"]
+    assert prof.get("sound.sfx_max_per_min") == 1
+
+
 @pytest.mark.parametrize("name", ["example-tutorials", "nasa-interview"])
 def test_shipped_example_profiles_inherit_silent_camera_moves(name):
     prof = P.load(name, [str(ROOT / "examples" / "profiles")])

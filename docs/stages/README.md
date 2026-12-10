@@ -33,7 +33,7 @@ Nothing is derived from a master that failed QA. If `qa` fails, `package`, `thum
 | camoverlay | picture | The camera over the screen in the calmer bottom corner (rounded, circle or cut-out), registered as overlays so captions and graphics avoid it. Off by default; on in screen-tutorial. | Full (v0.2) | [camoverlay](camoverlay.md) |
 | graphics | picture | Lower third, link, chapter and end cards as alpha clips (HyperFrames, pinned, telemetry off) placed clear of the face. Off by default; on in screen-tutorial. | Full (v0.2) | [graphics](graphics.md) |
 | captions | picture | Readable caption chunks, styled ASS for burn-in, SRT and VTT. | Full | [captions](captions.md) |
-| sfx | picture | Soft SFX on graphic entrances, screen transitions and punch-ins, capped per minute, licence-checked; mixed after the picture layers exist. Off in base; subtle in talking-head and screen-tutorial. | Full (v0.3) | [soundscape](soundscape.md) |
+| sfx | picture | Soft SFX limited to configured picture-event groups, licence-checked and mixed after the picture layers exist. Off in base; talking-head and screen-tutorial default to graphics only, capped at one per minute. | Full (v0.3) | [soundscape](soundscape.md) |
 | render | picture | Renders the master in one ffmpeg pass. | Full | [render](render.md) |
 | qa | gate | Deterministic gates on the master. | Full | [qa](qa.md) |
 | package | derived | Title variants, description, chapters, tags, upload metadata. | Simple | [package](package.md) |
