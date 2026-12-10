@@ -280,12 +280,53 @@ def test_visibility_pops_in_and_out_over_morph_s(t, expect):
     assert C.visibility(0.1, 0.3, True, True, 0.35) <= 1.0  # short spans: the pops shrink to a third each
 
 
-def test_cut_coverage_pop_is_centred_and_uses_the_recorded_scale_and_duration():
-    pop = {"f": 100, "scale": 1.06, "duration_s": 0.3}
-    assert C.cut_pop_scale(100, [pop], 30.0) == pytest.approx(1.06)
-    assert 1.0 < C.cut_pop_scale(98, [pop], 30.0) < 1.06
-    assert C.cut_pop_scale(95, [pop], 30.0) == 1.0
-    assert C.cut_pop_scale(50, [100], 30.0) == 1.0  # old integer records retain the same defaults
+def test_consistent_geometry_holds_short_salience_and_records_only_a_long_eased_move():
+    groups = _groups([30.0, 10.0, 10.0, 5.0])
+    scores = {"right": [0.01, 0.2, 0.2, 0.2], "left": [0.2, 0.01, 0.01, 0.01]}
+    decisions = C.corner_decisions(groups, scores, {**CFG, "consistent": True})
+    assert [d["corner"] for d in decisions] == ["right", "right", "right", "left"]
+    assert not any("transition" in d for d in decisions[:3])
+    assert decisions[3]["transition"] == {
+        "from": "bottom-right",
+        "to": "bottom-left",
+        "at": 50.0,
+        "duration_s": 0.35,
+        "ease": "cubic-in-out",
+    }
+
+
+def test_consistent_geometry_does_not_count_a_gap_toward_sustained_salience():
+    groups = [{"t0": 0.0, "t1": 30.0}, {"t0": 45.0, "t1": 55.0}, {"t0": 55.0, "t1": 65.0}]
+    scores = {"right": [0.01, 0.2, 0.2], "left": [0.2, 0.01, 0.01]}
+    decisions = C.corner_decisions(groups, scores, {**CFG, "consistent": True})
+    assert [d["corner"] for d in decisions] == ["right", "right", "right"]
+    assert not any("transition" in d for d in decisions)
+
+
+def test_geometry_and_static_alpha_qa_gates_reject_unplanned_changes_and_flicker():
+    from rushes.stages.camoverlay import camoverlay_gates
+
+    overlay = {
+        "id": "cam-0",
+        "out0": 0.0,
+        "box_px": [0, 0, 140, 100],
+        "overlay_px": [20, 10, 100, 80],
+    }
+    doc = {
+        "reason": None,
+        "fps": 30.0,
+        "overlays": [overlay, {**overlay, "id": "cam-1", "out0": 25.0, "box_px": [300, 0, 140, 100]}],
+        "geometry_changes": [],
+        "alpha_stability": {"max_flicker": 0.01},
+    }
+    gates, info = camoverlay_gates(doc)
+    assert gates == {"overlay_geometry_stable": False, "overlay_alpha_stable": False}
+    assert info["overlay_geometry"]["unplanned"]
+    doc["geometry_changes"] = [{"at": 25.0, "duration_s": 0.35, "ease": "cubic-in-out"}]
+    doc["alpha_stability"]["max_flicker"] = 0.0
+    assert all(camoverlay_gates(doc)[0].values())
+    doc["consistent"] = False
+    assert camoverlay_gates(doc)[0] == {"overlay_alpha_stable": True}
 
 
 def test_corner_geometry():
@@ -405,6 +446,18 @@ def test_shapes_ring_and_shadow():
     assert C.render_frame(cam, "rounded", (260, 172), (30, 30), 1920, vis=0.0)[..., 3].max() == 0
     half = C.render_frame(cam, "rounded", (260, 172), (30, 30), 1920, vis=0.5)
     assert 0 < half[86, 130, 3] < 255
+
+
+def test_deliberate_corner_transition_changes_only_position_not_card_size():
+    cam = np.full((40, 60, 3), 120, np.uint8)
+    styler = C.Styler("rounded", (60, 40), (180, 80), (110, 20), 640, shadow=False)
+    frames = [styler.frame(cam, at=(x, 20.0)) for x in (10.0, 60.0, 110.0)]
+    boxes = []
+    for frame in frames:
+        yy, xx = np.where(frame[..., 3] > 127)
+        boxes.append((xx.min(), yy.min(), xx.max() - xx.min(), yy.max() - yy.min()))
+    assert [b[:2] for b in boxes] == [(10, 20), (60, 20), (110, 20)]
+    assert len({b[2:] for b in boxes}) == 1
 
 
 def test_cutout_frame_follows_the_matte():
@@ -695,7 +748,11 @@ def test_busy_screen_corner_sends_the_overlay_to_the_calm_one(ctx_factory, tmp_p
 def test_hidden_groups_register_no_box(ctx_factory, tmp_path):
     from rushes import overlays as O
 
-    ctx, _ = _stage_ctx(ctx_factory, tmp_path, **{"camoverlay.hide_busy": -1.0, "camoverlay.busy": 10.0})
+    ctx, _ = _stage_ctx(
+        ctx_factory,
+        tmp_path,
+        **{"camoverlay.consistent": False, "camoverlay.hide_busy": -1.0, "camoverlay.busy": 10.0},
+    )
     doc = _run(ctx)
     assert {g["corner"] for g in doc["groups"]} == {"hidden"} and O.load(ctx) == []
 
@@ -705,7 +762,7 @@ def test_cutout_style_uses_matte(ctx_factory, tmp_path):
     from rushes.artifacts import write_artifact
     from rushes.engines.matte import write_alpha
 
-    ctx, edl = _stage_ctx(ctx_factory, tmp_path, style="cutout")
+    ctx, edl = _stage_ctx(ctx_factory, tmp_path, style="cutout", **{"camoverlay.consistent": False})
     md = ctx.w("matte")
     md.mkdir(parents=True)
     pieces = {}
@@ -738,6 +795,35 @@ def test_cutout_without_any_matte_falls_back_to_rounded(ctx_factory, tmp_path):
     doc = _run(ctx)
     assert {p["style"] for p in doc["pieces"].values()} == {"rounded"}
     assert all("no matte" in p["fallback"] for p in doc["pieces"].values())
+
+
+@ffmpeg_only
+def test_consistent_cutout_uses_one_fallback_geometry_for_the_take(ctx_factory, tmp_path):
+    from rushes.artifacts import write_artifact
+    from rushes.engines.matte import write_alpha
+
+    ctx, edl = _stage_ctx(ctx_factory, tmp_path, style="cutout")
+    p = edl["pieces"][0]
+    n = round((p["out1"] - p["out0"]) * SFPS)
+    md = ctx.w("matte")
+    md.mkdir(parents=True)
+    write_alpha(md / "0000.mkv", [np.ones((180, 320), np.float32)] * n, (320, 180), SFPS)
+    write_artifact(
+        ctx.w("matte.json"),
+        "matte",
+        {
+            "rush": "cam.mp4",
+            "role": "cam",
+            "engine": "matte/fake",
+            "reason": None,
+            "pieces": {
+                "0000": {"engine": "matte/fake", "backend": "cpu", "fps": SFPS, "frames": n, "stability": 0.0, "area": 1.0}
+            },
+        },
+    )
+    doc = _run(ctx)
+    assert {g["style"] for g in doc["groups"]} == {"rounded"}
+    assert len({tuple(o["overlay_px"][2:]) for o in doc["overlays"]}) == 1
 
 
 @ffmpeg_only
@@ -891,7 +977,13 @@ def test_no_camera_rush_skips_the_stage_with_a_reason(tmp_path):
 def test_dwell_holds_across_a_skipped_piece(ctx_factory, tmp_path, dwell, second):
     """Two runs split by a piece without a face; the second run's right corner is busy. The corner state (side and
     placement time) carries through the gap, so with min_dwell 10 s the overlay may not jump left after it."""
-    ctx, _ = _stage_ctx(ctx_factory, tmp_path, busy=3.8, present=lambda t: not 2.2 <= t < 4.0, **{"camoverlay.min_dwell": dwell})
+    ctx, _ = _stage_ctx(
+        ctx_factory,
+        tmp_path,
+        busy=3.8,
+        present=lambda t: not 2.2 <= t < 4.0,
+        **{"camoverlay.consistent": False, "camoverlay.min_dwell": dwell},
+    )
     doc = _run(ctx)
     assert doc["pieces"]["0001"].get("skipped"), doc["pieces"]
     assert [(g["pieces"], g["corner"]) for g in doc["groups"]] == [([0], "right"), ([2], second)]

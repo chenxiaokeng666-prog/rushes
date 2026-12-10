@@ -349,8 +349,9 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `enabled` | boolean |  | Place the camera over the screen in a bottom corner that keeps clear of the action (screen formats); registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on. |
+| `consistent` | boolean |  | Choose one face-relative crop, size and corner for the take. Automatic placement changes only after at least 20 seconds of sustained obstruction, through a recorded eased transition. |
 | `style` | string | `rounded`, `circle`, `cutout` | camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte stage, falls back to rounded per sentence group without one). |
-| `corner` | string | `auto`, `bottom-left`, `bottom-right`, `top-left`, `top-right`, `left`, `right` | camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the frontal tie-break; an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the corresponding bottom corner. |
+| `corner` | string | `auto`, `bottom-left`, `bottom-right`, `top-left`, `top-right`, `left`, `right` | camoverlay: auto chooses the duration-weighted calmer take-wide corner when consistent is true; with consistent false it follows face yaw per sentence group and uses screen busyness as the frontal tie-break; an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the corresponding bottom corner. |
 | `size` | number | 0.05..0.6 | camoverlay: overlay width as a share of the frame width (a circle is 0.7 x this across). |
 | `margin` | number | 0..0.2 | camoverlay: gap to the frame edges as a share of the frame width. |
 | `face_share` | number | 0.1..0.9 | camoverlay: face height as a share of the rounded frame's height (the framing is relative to the face). |
@@ -360,6 +361,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `hide_busy` | number | 0.. | camoverlay: when both corners score above this, the overlay ducks out for that sentence group. |
 | `morph_s` | number | 0..2 | camoverlay: seconds of the eased pop in and out. |
 | `shadow` | boolean |  | camoverlay: soft two-layer drop shadow under the overlay. |
+| `keep_foreground` | string | `auto`, `off` | cutout: auto builds a rush-cached static mask from consistently segmented foreground attached to the presenter (for example a desk microphone), unions it into every scoped overlay alpha and clamps that region over time; off uses the matte unchanged. |
 
 ## [captions]
 

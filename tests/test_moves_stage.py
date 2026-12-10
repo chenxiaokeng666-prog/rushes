@@ -128,7 +128,7 @@ def test_qa_runs_the_moves_gates_and_notices(tmp_path):
     assert any("effective upscale" in n for n in notices(read_artifact(ctx.w("moves.json"), "moves")))
 
 
-def test_screen_main_stage_covers_every_cut_and_requests_visible_camera_pops(tmp_path):
+def test_screen_main_stage_covers_every_cut_without_moving_the_camera_overlay(tmp_path):
     """A synthetic screen-main/camera take records a visible cover for every screen edit, even above the move cap."""
     ctx = _run_folder(tmp_path, ["moves.max_per_min=1"], profile="screen-tutorial")
     ing = read_artifact(ctx.w("ingest.json"), "ingest")
@@ -154,8 +154,8 @@ def test_screen_main_stage_covers_every_cut_and_requests_visible_camera_pops(tmp
     evs = _events(ctx)
     doc = read_artifact(ctx.w("moves.json"), "moves")
     assert doc["cuts"] and all(c["exempt"] is None for c in doc["cuts"])
-    assert all(c["screen"] and c["coverage"] == "cam-overlay-pop+screen-zoom" for c in doc["cuts"])
-    assert all(c["overlay_pop"] == {"scale": 1.06, "duration_s": 0.3} for c in doc["cuts"])
+    assert all(c["screen"] and c["coverage"] in {"screen-zoom", "screen-reframe"} for c in doc["cuts"])
+    assert not any("overlay_pop" in c for c in doc["cuts"])
     assert not [e for e in evs if e.get("reason", "").startswith("jump cut left uncovered")]
 
 

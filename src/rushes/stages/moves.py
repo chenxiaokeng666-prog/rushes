@@ -164,32 +164,6 @@ def _cards(ctx: Ctx) -> list:
     return [[int(s["f0"]), int(s["f1"]), str(s["id"])] for s in load_spans(ctx) if s.get("layout") == "screen+cam"]
 
 
-def _cam_cut_frames(ctx: Ctx, edl: dict, ing: dict, analysis: dict) -> list[int]:
-    """Screen-cut frames where the separate camera has a face on both shots and no full-face layout hides the card."""
-    if not ctx.p("camoverlay.enabled", False) or not ing.get("cam"):
-        return []
-    cam = (analysis.get("rushes") or {}).get("cam") or {}
-    if not cam.get("face_engine"):
-        return []
-    faces = [s for s in cam.get("faces") or [] if s.get("box")]
-    hidden = [(int(x["f0"]), int(x["f1"])) for x in (_read(ctx, "layout") or {}).get("appearances") or []]
-
-    def shown(a: float, b: float) -> bool:
-        return any(a <= float(s["t"]) < b for s in faces)
-
-    out = []
-    pieces = edl.get("pieces") or []
-    for prev, cur in zip(pieces, pieces[1:]):
-        f = int(cur["f0"])
-        if any(a <= f - 1 and f < b for a, b in hidden):
-            continue
-        if shown(max(float(prev["src0"]), float(prev["src1"]) - 1.0), float(prev["src1"])) and shown(
-            float(cur["src0"]), min(float(cur["src1"]), float(cur["src0"]) + 1.0)
-        ):
-            out.append(f)
-    return out
-
-
 def _voice_16k(path):  # noqa: ANN001, ANN202
     """The voice track as mono float32 at 16 kHz, read in blocks (a long take at 48 kHz is never held as float64)."""
     import numpy as np  # noqa: PLC0415
@@ -570,7 +544,6 @@ def moves(ctx: Ctx) -> None:
     faces = main.get("faces") if main.get("face_engine") else None
     cfg["cover_screen_cuts"] = bool(ctx.p("moves.cover_screen_cuts", True))
     cfg["screen_main"] = not any(s.get("box") for s in main.get("faces") or [])
-    cfg["cam_cuts"] = _cam_cut_frames(ctx, edl, ing, an)
     cfg["transition_s"] = float(ctx.p("layout.transition_s", 0.25) or 0.0)
     words, sentences = _read(ctx, "words") or [], _read(ctx, "sentences") or []
     sal = _read(ctx, "salience")

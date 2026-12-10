@@ -736,14 +736,13 @@ grain measured on flat background and re-added; optional face sharpen (unsharp, 
 
 - **Does:** places the camera over the primary rush in screen formats. Styles: `rounded` (default; analytic
   anti-aliased rounded rectangle, inset ring, two-layer soft shadow), `circle`, `cutout` (uses the matte). Ported
-  framing: a static crop around the median face box (no tracker wobble). Ported smart corner: the corner under the
-  overlay is scored per sentence group by edge density plus frame difference; it moves only between sentence groups,
-  never mid-sentence, after at least `min_dwell` seconds, when the other corner is calmer than `calm_ratio` of the
-  busy one; when both corners are busy it ducks out. Morphs (0.35 s, cubic) between full-frame face and corner when a
-  face piece is adjacent; pops otherwise.
+  framing: one static crop around the median face box over visible spans (no tracker wobble). By default the scored
+  corners choose one take-wide placement; only at least 20 seconds of sustained obstruction permits a recorded cubic
+  move. Cut-outs union a cached stationary attached-foreground mask into their temporally clamped alpha. Morphs
+  (0.35 s, cubic) between full-frame face and corner when a face piece is adjacent; appearances ease otherwise.
 - **Output:** alpha overlay clips per run of screen pieces, boxes registered in `work/overlays/camoverlay.json` for caption avoidance.
-- **Gates:** overlay never overlaps a registered caption box or graphic; no moves mid-sentence; border <= 2 px at
-  1080p equivalent.
+- **Gates:** overlay never overlaps a registered caption box or graphic; geometry is fixed except recorded eased
+  changes; static foreground alpha does not flicker; border <= 2 px at 1080p equivalent.
 - **Tests:** corner chooser property tests (hysteresis: no move within `min_dwell`; deterministic), synthetic render
   of one frame per style compared with a golden still (SSIM >= 0.99).
 

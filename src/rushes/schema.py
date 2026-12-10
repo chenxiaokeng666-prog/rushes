@@ -1038,6 +1038,12 @@ SPEC: dict[str, dict[str, tuple]] = {
             "registered as overlays so graphics and captions avoid it. Replaces picture.layout = pip when on.",
             {},
         ),
+        "consistent": (
+            B,
+            "Choose one face-relative crop, size and corner for the take. Automatic placement changes only after at "
+            "least 20 seconds of sustained obstruction, through a recorded eased transition.",
+            {},
+        ),
         "style": (
             S,
             "camoverlay: rounded (rounded frame), circle, or cutout (the person without the room; needs the matte "
@@ -1046,8 +1052,8 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "corner": (
             S,
-            "camoverlay: auto follows the speaker's face yaw per sentence group, with screen busyness only as the "
-            "frontal tie-break; "
+            "camoverlay: auto chooses the duration-weighted calmer take-wide corner when consistent is true; with "
+            "consistent false it follows face yaw per sentence group and uses screen busyness as the frontal tie-break; "
             "an explicit corner pins the overlay so busyness never moves or hides it. left and right mean the "
             "corresponding bottom corner.",
             {"enum": ["auto", "bottom-left", "bottom-right", "top-left", "top-right", "left", "right"]},
@@ -1086,6 +1092,13 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "morph_s": (F, "camoverlay: seconds of the eased pop in and out.", {"minimum": 0, "maximum": 2}),
         "shadow": (B, "camoverlay: soft two-layer drop shadow under the overlay.", {}),
+        "keep_foreground": (
+            S,
+            "cutout: auto builds a rush-cached static mask from consistently segmented foreground attached to the "
+            "presenter (for example a desk microphone), unions it into every scoped overlay alpha and clamps that "
+            "region over time; off uses the matte unchanged.",
+            {"enum": ["auto", "off"]},
+        ),
     },
     "captions": {
         "mode": (
