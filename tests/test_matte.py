@@ -11,6 +11,7 @@ import pytest
 
 from rushes.artifacts import read_artifact, write_artifact
 from rushes.engines.matte import MATTE, MatteReq, fake_engine, read_alpha, write_alpha
+from rushes.engines.ports import EngineError
 from rushes.engines.testing import engine_contract
 from rushes.media import count_frames, probe, video_stream
 from rushes.pipeline import LAYERS, STAGE_NAMES, load_stages, run_stage
@@ -312,6 +313,39 @@ def test_matte_pipeline_streams_frames(tmp_path):
         assert res.frames == n
     frame = 480 * 270 * 4  # one float32 alpha
     assert peaks[1] < peaks[0] + 4 * frame, peaks  # 96 more frames would add 96 alphas (and lumas) if kept
+
+
+@ffmpeg_only
+def test_4k_matte_frames_in_flight_stay_within_one_budget(tmp_path, monkeypatch):
+    """At 4K every queue of the pipeline together holds at most `MATTE_FRAME_BUDGET` bytes of frames (one RGB frame is
+    25 MB): with 8 threads and three parallel models (MediaPipe's setup), the traced peak stays far below the 1 GiB a
+    MediaPipe matte plans with, model memory aside."""
+    import tracemalloc
+
+    from rushes.engines import EngineCtx
+    from rushes.engines import matte as mt
+
+    monkeypatch.setenv("RUSHES_MATTE_THREADS", "8")
+    clip = tmp_path / "uhd.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=30", "-t", 1.5, "-c:v", "libx264", "-preset", "ultrafast", clip)
+
+    def run(x):
+        h, w = x.shape[:2]
+        yy, xx = np.mgrid[0:h, 0:w]
+        return ((((xx - w / 2) / (0.2 * w)) ** 2 + ((yy - h / 2) / (0.4 * h)) ** 2) <= 1).astype(np.float32)
+
+    model = mt.Model(run=run, parallel=3)
+    tracemalloc.start()
+    try:
+        res = mt.run_matte(MatteReq(clip, 0, 45, FPS), EngineCtx("cpu", tmp_path, {"temporal": 0.6}, lambda s: None),
+                           model, 640, in_size=lambda w, h: (640, 360))  # fmt: skip
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert res.frames == 45
+    frame = 3840 * 2160 * 3
+    assert mt.MATTE_FRAME_BUDGET // frame <= 16
+    assert peak < 640 * 2**20, peak / 2**20  # the frame budget plus the post-processing's few full-size planes
 
 
 _PEAK = """
@@ -902,3 +936,34 @@ def test_timings_line_round_trips_through_the_bench_parser():
     assert got["cpu"]["luma"] == 50.0 and "decode" not in got["cpu"] and "feather" in got["cpu"]
     assert got["bytes"] == {"upload": 2.0}
     assert "cpu ms/frame" in table(got, None)
+
+
+@ffmpeg_only
+def test_the_worker_half_refuses_requests_outside_the_models_geometry(tmp_path, monkeypatch):
+    """An authenticated client is still not trusted with sizes (protocol 2): the proxy must be the model's input size,
+    the low-resolution alpha no wider than it and of a sane shape, the rate finite, the frame count bounded."""
+    from rushes.engines import EngineCtx
+    from rushes.engines import matte as mt
+
+    proxy = tmp_path / "p.mkv"
+    mt.write_rgb(proxy, [np.zeros((32, 32, 3), np.uint8)] * 3, 30.0)
+    ctx = EngineCtx("cpu", tmp_path, {}, lambda s: None)
+
+    def low(**kw):
+        return mt.run_matte_low(mt.MatteLowReq(**{"proxy": proxy, "width": 32, "height": 18, "fps": 30.0, **kw}),
+                                ctx, lambda x: np.zeros(x.shape[:2], np.float32), in_size=(32, 32))  # fmt: skip
+
+    assert low().frames == 3
+    for bad in ({"width": 64}, {"width": 1}, {"height": 32 * 9}, {"fps": float("nan")}, {"fps": 0.0}, {"fps": 1e9}):
+        with pytest.raises(EngineError) as e:
+            low(**bad)
+        assert e.value.kind == "bad_input", bad
+    big = tmp_path / "big.mkv"
+    mt.write_rgb(big, [np.zeros((48, 48, 3), np.uint8)], 30.0)
+    with pytest.raises(EngineError) as e:
+        low(proxy=big)
+    assert e.value.kind == "bad_input" and "48x48" in e.value.message
+    monkeypatch.setattr(mt, "MAX_LOW_FRAMES", 2)
+    with pytest.raises(EngineError) as e:
+        low()
+    assert e.value.kind == "bad_input" and "frames" in e.value.message

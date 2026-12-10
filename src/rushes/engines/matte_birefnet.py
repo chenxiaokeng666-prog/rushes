@@ -189,7 +189,7 @@ def birefnet(req: MatteReq | MatteLowReq, ctx: EngineCtx) -> MatteRes | MatteLow
     ctx.log(f"onnxruntime providers on {ctx.backend}: {', '.join(get()) if callable(get) else 'unknown'}")
     model, size = birefnet_model(sess, INPUT_SIZE[name])
     if isinstance(req, MatteLowReq):  # a remote worker's half (protocol 2): the client sent the S x S proxy
-        return run_matte_low(req, ctx, model)
+        return run_matte_low(req, ctx, model, in_size=(size, size))
     return run_matte(req, ctx, model, work_width=size, in_size=lambda w, h: (size, size))
 
 

@@ -161,9 +161,9 @@ is in the key already). Changing it never re-runs a finished stage. A busy worke
 | `--token-file` | required | The shared token. |
 | `--allow-ip` | any | Only these client addresses (repeatable). Add `127.0.0.1` for a local supervisor's health check. |
 | `--engines` | all core engines | Engine ids to offer. Plugins are never served. |
-| `--busy-cmd` | none | Run before every job: a non-zero exit refuses the job (its first output line is the reason) and the client falls back. Use it to keep the GPU for games or other work. |
+| `--busy-cmd` | none | Run before every job, and again once the job holds the GPU (it may have waited behind another one): a non-zero exit refuses the job (its first output line is the reason) and the client falls back. Use it to keep the GPU for games or other work. |
 | `--idle-exit` | `0` (never) | Exit after this many seconds without a request, so a supervisor can start the worker on demand. |
-| `--max-blob-gb` | `20` | Uploaded input files kept for reuse; the oldest are evicted first. |
+| `--max-blob-gb` | `20` | Uploaded input files kept for reuse, completed and in-progress uploads together; the oldest are evicted first, and a file larger than the store is refused. |
 | `--root` | `<user cache>/rushes/worker` | Work folder: `blobs/` (inputs by sha256) and `jobs/` (one folder per job, deleted after the client fetches the result, or after an hour). |
 
 `GET /v1/health` includes `machine`, the GPU's name when `nvidia-smi` can read it; `rushes bench` uses it to label

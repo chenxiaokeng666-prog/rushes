@@ -258,6 +258,19 @@ def test_busy_worker_refuses_with_reason(worker_factory, src, tmp_path):
     assert e.value.kind == "unavailable" and "a game is running" in e.value.message
 
 
+def test_busy_is_checked_again_once_the_job_holds_the_gpu(worker_factory, src, tmp_path):
+    """A job that waited for the GPU behind another one is checked again before it runs: the owner may have started a
+    game meanwhile (`--busy-cmd` stays in charge)."""
+    holder: dict = {}
+    w = worker_factory(busy_check=lambda: "a game started" if holder["w"].gpu.locked() else "")
+    holder["w"] = w.worker
+    eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
+    with pytest.raises(EngineError) as e:
+        eng.run(CopyReq(src=src, times=1), ectx(tmp_path, "remote:cuda"))
+    assert e.value.kind == "unavailable" and "a game started" in e.value.message
+    assert w.worker.stats["runs"] == 0
+
+
 def test_engine_errors_pass_through(worker_factory, src, tmp_path):
     w = worker_factory()
     eng = rm.RemoteEngine(ENGINE, rm.Client(cfg(w.url)))
@@ -356,6 +369,28 @@ def test_blob_store_is_capped(tmp_path, worker_factory):
         p.write_bytes(bytes([i]) * 1500)
         c.put_blob(rm.sha256_file(p), p)
     assert sum(f.stat().st_size for f in (w.worker.root / "blobs").iterdir()) <= 4000
+
+
+def test_blob_store_cap_counts_partial_uploads_and_the_current_file(worker_factory):
+    """Completed and partial uploads together stay under ``max_blob_gb``: a file larger than the cap is refused while
+    it uploads (not kept as an exempt current blob), and partial uploads that would overflow it are refused too."""
+    import hashlib
+
+    w = worker_factory(max_blob_gb=4000 / 1e9).worker
+    big = bytes(5000)
+    sha = hashlib.sha256(big).hexdigest()
+    w.put_chunk(sha, 0, big[:3000], final=False)
+    with pytest.raises(EngineError) as e:
+        w.put_chunk(sha, 3000, big[3000:], final=True)
+    assert e.value.kind == "bad_input" and "max_blob_gb" in e.value.message
+    assert not any((w.root / "blobs").iterdir())  # the partial upload is dropped
+
+    a, b = bytes([1]) * 2500, bytes([2]) * 2500
+    w.put_chunk(hashlib.sha256(a).hexdigest(), 0, a[:2000], final=False)
+    with pytest.raises(EngineError) as e:
+        w.put_chunk(hashlib.sha256(b).hexdigest(), 0, b[:2500], final=False)
+    assert e.value.kind == "unavailable" and "full" in e.value.message
+    assert sum(f.stat().st_size for f in (w.root / "blobs").iterdir()) <= 4000
 
 
 def test_worker_dying_mid_run_is_unavailable(src, tmp_path):

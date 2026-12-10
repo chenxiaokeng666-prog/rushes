@@ -479,6 +479,22 @@ class Timings:
         return f"timings for {frames} frames: wall {wall:.2f}s = {fps:.1f} fps; " + ", ".join(parts) + cpu + note
 
 
+MATTE_FRAME_BUDGET = 384 * 2**20  # bytes of full-resolution RGB frames all of a matte's queues may hold together
+
+
+def _ahead(W: int, H: int, fixed: int) -> int:
+    """Look-ahead of a matte's per-frame preparation: what `MATTE_FRAME_BUDGET` leaves for it once the other queues
+    (``fixed`` frames: decode, inference, lift, the post-processing's own) are counted; 2 at least, at most the
+    threads + 2 that keep the pool busy. At 4K a frame is 25 MB, so all queues hold at most 16 frames."""
+    frames = max(8, MATTE_FRAME_BUDGET // max(1, W * H * 3))
+    return max(2, min(threads() + 2, frames - fixed))
+
+
+DECODE_AHEAD = 2  # decoded frames waiting for preparation
+POST_AHEAD = 2  # frames (and their low-resolution maps) waiting for the tiled post-processing, plus one in it and the
+# previous one it keeps for the temporal filter
+
+
 def threads() -> int:
     """Threads for a matte's per-frame work: ``RUSHES_MATTE_THREADS``, else min(8, CPUs)."""
     import os  # noqa: PLC0415
@@ -615,7 +631,7 @@ def _finish(
             return y, pre
 
         def frames() -> Iterator[np.ndarray]:
-            for y, pre in omap(pool, prepared, lows(pool, t), 3):
+            for y, pre in omap(pool, prepared, lows(pool, t), POST_AHEAD):
                 yield post.push(None, y, prepared=pre)  # type: ignore[arg-type]
 
         def written() -> Iterator[np.ndarray]:
@@ -678,11 +694,14 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
     W, H, lo, *_ = _geometry(req, ctx, work_width)
     model = _model(infer)
     size = in_size(W, H) if in_size else None
-    ahead = threads() + 2
+    lift_ahead = 2
+    # one frame budget for every queue (`MATTE_FRAME_BUDGET`): decode, inference (``parallel`` + 1), lift, post
+    ahead = _ahead(W, H, DECODE_AHEAD + model.parallel + 1 + lift_ahead + POST_AHEAD + 2)
 
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
         task = _luma_task(lo, size, t, model.pre)
-        pres = omap(pool, task, prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), 4), ahead)
+        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), DECODE_AHEAD)
+        pres = omap(pool, task, decoded, ahead)
 
         def one(item: tuple) -> tuple:
             y, g, x = item
@@ -707,7 +726,7 @@ def run_matte(req: MatteReq, ctx: EngineCtx, infer: Infer | Model, work_width: i
                 a = lift(item[0])
             return a, item[1], item[2]
 
-        return prefetch(omap(pool, lifted, ran(), ahead), ahead)
+        return omap(pool, lifted, ran(), lift_ahead)
 
     return _finish(req, ctx, work_width, lows, t, t0)
 
@@ -754,18 +773,43 @@ def read_rgb(path: Path) -> Iterator[np.ndarray]:
         yield np.frombuffer(buf, np.uint8).reshape(h, w, 3)
 
 
-def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model) -> MatteLowRes:
+MAX_LOW_FRAMES = 100_000  # frames one protocol-2 request may carry (about 55 min at 30 fps; pieces are seconds long)
+MAX_LO_ASPECT = 8  # the low-resolution alpha's height may be at most this many times its width
+
+
+def _check_low(req: MatteLowReq, in_size: tuple[int, int] | None) -> tuple[int, int]:
+    """A protocol-2 request within the model's geometry (an authenticated client is still not trusted with sizes): the
+    proxy is exactly the model's input size, the low-resolution alpha no wider than it (`run_matte_remote` asks for
+    ``work_width`` = the model's size) and at most `MAX_LO_ASPECT` times taller, the rate finite."""
+    import math  # noqa: PLC0415
+
+    w, h = int(req.width), int(req.height)
+    max_w = in_size[0] if in_size else 4096
+    if not (2 <= w <= max_w and 2 <= h <= MAX_LO_ASPECT * w):
+        raise EngineError("bad_input", f"bad low-resolution size {w}x{h} (at most {max_w} wide)")
+    fps = float(req.fps)
+    if not (math.isfinite(fps) and 1.0 <= fps <= 1000.0):
+        raise EngineError("bad_input", f"bad frame rate {req.fps!r}")
+    if in_size is not None:
+        vs = video_stream(probe(req.proxy))
+        got = (int(vs["width"]), int(vs["height"])) if vs else None
+        if got != tuple(in_size):
+            g = f"{got[0]}x{got[1]}" if got else "no video"
+            raise EngineError("bad_input", f"proxy is {g}, not the model's {in_size[0]}x{in_size[1]} input")
+    return w, h
+
+
+def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model, in_size: tuple[int, int] | None = None) -> MatteLowRes:
     """The worker's half (protocol 2): infer every proxy frame and write the 16-bit low-resolution alpha. The model's
-    CPU steps run on a pool and the proxy decodes ahead, so the GPU never waits for the CPU."""
+    CPU steps run on a pool and the proxy decodes ahead, so the GPU never waits for the CPU. ``in_size``: the model's
+    input size, which the proxy must have (`_check_low`)."""
     import time  # noqa: PLC0415
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
     t0 = time.perf_counter()
     t = Timings()
     model = _model(infer)
-    lo = (int(req.width), int(req.height))
-    if lo[0] < 2 or lo[1] < 2:
-        raise EngineError("bad_input", f"bad low-resolution size {lo[0]}x{lo[1]}")
+    lo = _check_low(req, in_size)
     ahead = threads() + 2
     lift = _lift(model, lo)
     out = ctx.scratch / "alpha-lo.mkv"
@@ -783,7 +827,13 @@ def run_matte_low(req: MatteLowReq, ctx: EngineCtx, infer: Infer | Model) -> Mat
             t.add("lift", time.perf_counter() - s)
             return a
 
-        pres = omap(pool, pre, prefetch(_timed(read_rgb(req.proxy), t, "decode"), 4), ahead)
+        def frames() -> Iterator[np.ndarray]:
+            for i, x in enumerate(read_rgb(req.proxy)):
+                if i >= MAX_LOW_FRAMES:
+                    raise EngineError("bad_input", f"proxy has more than {MAX_LOW_FRAMES} frames")
+                yield x
+
+        pres = omap(pool, pre, prefetch(_timed(frames(), t, "decode"), 4), ahead)
 
         def ran() -> Iterator[object]:
             for x in pres:
@@ -818,7 +868,7 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
     t = Timings()
     W, H, lo, *_ = _geometry(req, ctx, work_width)
     size = in_size(W, H)
-    ahead = threads() + 2
+    ahead = _ahead(W, H, DECODE_AHEAD + POST_AHEAD + 2)  # the proxy pass and the lift pass each within the budget
     proxy = ctx.scratch / f"proxy-{req.f0}-{req.f1}.mkv"
 
     def prepped(rgb: np.ndarray) -> np.ndarray:
@@ -829,7 +879,7 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
 
     s = time.perf_counter()
     with ThreadPoolExecutor(threads(), thread_name_prefix="rushes-matte") as pool:
-        frames = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), 4)
+        frames = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), DECODE_AHEAD)
         gen = omap(pool, prepped, frames, ahead)
         try:
             n, _ = write_rgb(proxy, gen, req.fps)
@@ -850,7 +900,8 @@ def run_matte_remote(req: MatteReq, ctx: EngineCtx, send: Send, work_width: int,
 
     def lows(pool, t: Timings) -> Iterator[tuple]:  # noqa: ANN001
         task = _luma_task(lo, None, t)
-        pres = omap(pool, task, prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), 4), ahead)
+        decoded = prefetch(_timed(decode_range(req.rush, req.f0, req.f1, req.fps), t, "decode"), DECODE_AHEAD)
+        pres = omap(pool, task, decoded, ahead)
         alphas = read_alpha(Path(res.alpha), raw=True)
         for (y, g, _), a in zip(pres, alphas):
             yield a, y, g

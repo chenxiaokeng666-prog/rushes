@@ -575,6 +575,7 @@ def ort_session(model: Path, providers: list[str], *, low_memory: bool = False, 
     it does not support there, or the whole graph, on the CPU. ``RUSHES_ORT_CPU_NODES=1`` accepts such a partial
     placement (the GPU provider must still come first)."""
     import os  # noqa: PLC0415
+
     import onnxruntime as ort  # noqa: PLC0415 - optional extra
 
     opts = ort.SessionOptions()
