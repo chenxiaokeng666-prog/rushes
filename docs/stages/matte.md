@@ -1,6 +1,6 @@
 # matte
 
-**Layer:** picture (after audio). Off by default (`[matte] enabled = false`).
+**Layer:** picture (after audio). Off in `base`; on in `talking-head` and `screen-tutorial`.
 
 ## What it does
 

@@ -1,19 +1,19 @@
 # bokeh
 
-**Layer:** picture (after matte and skin, before captions). Off by default (`[bokeh] enabled = false`).
+**Layer:** picture (after matte and skin, before captions). Off in `base`; on in `talking-head` and `screen-tutorial`.
 
 ## What it does
 
 Blurs the background behind the person on camera the way a fast lens would, after the recording: the subject stays
-exactly as it was, the room behind goes soft. It needs the subject matte (`matte.enabled = true`; `bokeh.enabled = true` without it is a profile error) and
-writes the
-**mezzanine** (it is the last pixel stage), on top of skin's retouch when skin is on.
+exactly as it was, the room behind goes soft. It needs the subject matte. When `bokeh.enabled = true` but
+`matte.enabled = false`, the profile remains valid: bokeh records `needs matte`, passes every piece through and does
+not fail the run. On a single-camera take it writes the **mezzanine** (the last pixel stage), on top of skin's retouch.
 
 Blurring a frame that still holds the person smears their colours into the background around them (the glow around
 every webcam blur) and leaves the old background in the hair as a rim. Bokeh avoids both by construction (ADR 0009):
 
-1. **Base.** Per kept piece of the main rush, at the output rate on the grid render cuts on (as [matte](matte.md)):
-   `work/skin/<piece>.mkv` when skin retouched the piece, else the rush. It is decoded as its stored YUV planes.
+1. **Base.** Per kept piece of the presenter rush, at the output rate on the grid render cuts on (as
+   [matte](matte.md)): skin's piece when skin retouched it, else the rush. It is decoded as its stored YUV planes.
 2. **Clean plate.** Up to 48 frames spread over the piece, at most 960 px wide: each pixel is the temporal median of
    the frames on which it was background (outside the subject's alpha, grown by 0.4 % of the width), so wherever the
    subject moved, the real background behind them comes back; the rest is filled by push-pull interpolation from
@@ -47,10 +47,11 @@ retouched is delivered as skin's file, so the retouch is never lost. When no pie
 (`bokeh: enabled but no piece was blurred (<reasons>)`) in `qa.json` `notices`: the master has no bokeh although it
 was asked for.
 
-**Screen plus camera takes.** Bokeh works on the main rush only. When the main rush is a screen recording and the
-person is on a separate camera rush (`screen-tutorial`, the camera shown by [camoverlay](camoverlay.md) or the pip
-layout), bokeh does not touch the camera picture: its pieces pass through (the matte is of the camera rush, or there
-is none), and the overlay shows the camera's background unblurred. Nothing else blurs it either.
+**Screen plus camera takes.** `output_ranges()` reports the frame-exact bodies of layout's full-frame face
+appearances. Those ranges consume camera bokeh; screen ranges and the rounded/circle/cut-out camera card consume skin
+or the raw camera instead. Bokeh may cache a whole intersecting EDL camera piece, but only the reported full-frame
+spans read it. The explicit range report also lets matte range scoping count bokeh as a consumer without treating the
+cut-out card as blurred.
 
 ## Tools
 
@@ -70,7 +71,7 @@ each one's scale and shift is fitted to the previous one, so a piece has one rel
 | Key | Default | Meaning |
 |---|---|---|
 | `bokeh.enabled` | `false` | Run the stage. |
-| `bokeh.strength` | `0.8` | Largest blur disc's diameter as a share of 2.5 % of the frame width. |
+| `bokeh.strength` | `0.8` | Largest blur disc's diameter as a share of 2.5 % of the frame width (`0.45` in the two presenter built-ins). |
 | `bokeh.keep_sharp` | `0.1` | With a depth engine: what is nearer than the subject by this share of the depth span stays sharp. |
 | `bokeh.grain` | `true` | Add the camera's noise back where the blur removed it. |
 | `bokeh.face_sharpen` | `0.0` | Gentle unsharp mask on the face (0.35 is a typical gentle value). |
@@ -83,9 +84,10 @@ each one's scale and shift is fitted to the previous one, so a piece has one rel
 
 ## Reads and writes
 
-- Reads `work/matte.json` and `work/matte/<piece>.mkv`, `work/skin.json` and `work/skin/<piece>.mkv`,
-  `work/analysis.json` (face track, camera activity), the EDL and the main rush.
-- `work/bokeh/<piece>.mkv`: exactly the piece's frames at the output rate, the rush's size, pixel format and colour tags.
+- Reads `work/layout.json`, `work/matte.json` and `work/matte/<piece>.mkv`, `work/skin.json` and skin's piece,
+  `work/analysis.json` (face track, camera activity), the EDL and the presenter rush.
+- `work/bokeh/<piece>.mkv`: exactly the piece's frames at the output rate, the rush's size, pixel format and colour tags
+  (`work/bokeh/cam/<piece>.mkv` for a separate camera).
 - `work/bokeh.json` (`rushes.bokeh/1`): per piece the base (`skin` or `source`), depth engine and backend, plate kind,
   grain, and the gate measurements; or `skipped` with the reason.
 - `work/mezz/<piece>.mkv` and `work/mezz.json` (a passed-through skin piece is listed with `passthrough: "skin"`).

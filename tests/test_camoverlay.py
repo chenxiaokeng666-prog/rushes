@@ -605,6 +605,39 @@ def test_overlay_registered_for_caption_avoidance(ctx_factory, tmp_path):
 
 
 @ffmpeg_only
+def test_overlay_sources_are_the_skinned_camera_pieces(ctx_factory, tmp_path, monkeypatch):
+    from rushes.artifacts import read_artifact, write_artifact
+    from rushes.range_cache import piece_range
+    from rushes.timeline import from_dicts
+
+    ctx, edl = _stage_ctx(ctx_factory, tmp_path, **{"skin.enabled": True})
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    skin_dir = ctx.w("skin") / "cam"
+    skin_dir.mkdir(parents=True)
+    pieces = {}
+    for k, p in enumerate(from_dicts(edl["pieces"], SFPS)):
+        s0, s1 = piece_range(p, SFPS, SFPS)
+        dst = skin_dir / f"{k:04d}.mkv"
+        _ff("-i", ing["cam"], "-vf", f"trim=start_frame={s0}:end_frame={s1},setpts=PTS-STARTPTS", "-c:v", "ffv1", dst)
+        pieces[f"{k:04d}"] = {"frames": p.frames, "src": [s0, s1], "face_frames": p.frames}
+    write_artifact(
+        ctx.w("skin.json"),
+        "skin",
+        {"rush": Path(ing["cam"]).name, "role": "cam", "reason": None, "pieces": pieces},
+    )
+    seen = []
+    original = C.render_run
+
+    def capture(run, cfg, dst):  # noqa: ANN001,ANN202
+        seen.extend(str(s["path"]) for s in run["sources"])
+        return original(run, cfg, dst)
+
+    monkeypatch.setattr(C, "render_run", capture)
+    _run(ctx)
+    assert seen and all(str(skin_dir) in path for path in seen)
+
+
+@ffmpeg_only
 def test_busy_screen_corner_sends_the_overlay_to_the_calm_one(ctx_factory, tmp_path):
     from rushes import overlays as O
 
@@ -730,7 +763,17 @@ def test_render_composites_the_camera_overlay_frame_exact(tmp_path):
         take / "screen.mp4",
     )
     _ff("-f", "lavfi", "-i", "color=c=red:s=320x180:r=30", "-t", 4, "-pix_fmt", "yuv420p", take / "cam.mp4")
-    prof = load("screen-tutorial", hardware="cpu", overrides=["render.width=320", "render.height=180"])
+    prof = load(
+        "screen-tutorial",
+        hardware="cpu",
+        overrides=[
+            "render.width=320",
+            "render.height=180",
+            "matte.enabled=false",
+            "skin.enabled=false",
+            "bokeh.enabled=false",
+        ],
+    )
     ctx = Ctx(take=take, outdir=tmp_path / "run", profile=prof)
     ing = {"main": str(take / "screen.mp4"), "cam": str(take / "cam.mp4"), "duration": 4.0, "fps": 30.0, "offsets": {}}
     ing |= {"width": 320, "height": 180, "codec": "h264", "rotation": 0, "audio_streams": 1, "audio_file": None, "warnings": []}

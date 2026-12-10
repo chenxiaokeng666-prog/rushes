@@ -638,6 +638,13 @@ SPEC: dict[str, dict[str, tuple]] = {
             "rushes models fetch mediapipe-face-landmarker (mediapipe-selfie-multiclass sharpens the mask).",
             {},
         ),
+        "rushes": (
+            S,
+            "Which ingest role carries the presenter face: auto = the separate cam rush when present, otherwise the "
+            "main talking-head rush; main or cam pins that role. Layout and camera overlays consume the matching "
+            "retouched pieces.",
+            {"enum": ["auto", "main", "cam"]},
+        ),
         "strength": (
             F,
             "skin: blend of the retouch (0 = untouched; 0.5 faint, 0.8 the most). Pores and the high-frequency band are "
@@ -661,9 +668,9 @@ SPEC: dict[str, dict[str, tuple]] = {
         "enabled": (
             B,
             "Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge "
-            "decontamination; the subject's pixels are never changed). Needs matte.enabled (on without it is a profile "
-            "error); writes the mezzanine (over "
-            "skin's retouch when skin is on). Depth comes from depth.engine (flat by default).",
+            "decontamination; the subject's pixels are never changed). Uses full-frame presenter spans only when a "
+            "take has a separate camera; camera overlays keep their recorded background. Needs matte.enabled; without "
+            "a matte it reports needs matte and skips without failing. Depth comes from depth.engine (flat by default).",
             {},
         ),
         "strength": (

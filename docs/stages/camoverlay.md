@@ -9,8 +9,8 @@ Places the camera over the primary rush (the screen recording) in a bottom corne
 the camera instead.
 
 - **Camera**: the take's camera rush (`ingest.cam`). A take without one is skipped with the reason `needs a camera
-  rush`: the screen is never drawn over itself. The skin stage retouches only the main rush, so the camera picture is
-  always read from its own rush (untouched).
+  rush`: the screen is never drawn over itself. When skin has a retouched camera piece, the rounded, circle or cut-out
+  card and its morph read that piece; bokeh is reserved for the full-frame face body and never enters the card.
 - **Framing**: a static crop round the median face box of the analyze face track (a camera framing, not a tracker,
   so it never wobbles), sized relative to the face: the face is `face_share` (default 50 %) of the height of a 16:9
   rounded frame, 42 % of a circle; the cut-out takes a wide crop from above the head down to the bottom of the picture. Without a face track

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rushes.skin/1",
   "title": "Skin evening (work/skin.json)",
-  "description": "Per EDL piece (key: the piece index, 4 digits, as in work/skin/<piece>.mkv): the frames written (exactly the piece's frames, at the output rate), how many had a face, and four measurements the qa gates read, in full-scale units (1/255 = one 8-bit level). change_mean: mean absolute change over skin pixels (mask >= 0.5). texture: Laplacian variance of the luma in skin, retouched over source. shimmer: mean frame-to-frame change of the retouch layer over skin pixels, motion-compensated (the previous frame's layer warped to this frame by an affine fit on stable face landmarks). shimmer_static: the same at fixed image positions (informational). outside_changed: samples of the written piece, decoded, that differ from the source decode outside the mask grown by 1 px (0), or null when the mezzanine codec is lossy. A piece outside the rush's coverage or without a face passes through: no file, a reason in skipped.",
+  "description": "Per EDL piece of the presenter role (work/skin/<piece>.mkv for main, work/skin/cam/<piece>.mkv for cam): the frames written (exactly the piece's frames, at the output rate), how many had a face, whether the subject matte bounded the face mask, and four measurements the qa gates read, in full-scale units (1/255 = one 8-bit level). change_mean: mean absolute change over skin pixels (mask >= 0.5). texture: Laplacian variance of the luma in skin, retouched over source. shimmer: mean frame-to-frame change of the retouch layer over skin pixels, motion-compensated (the previous frame's layer warped to this frame by an affine fit on stable face landmarks). shimmer_static: the same at fixed image positions (informational). outside_changed: samples of the written piece, decoded, that differ from the source decode outside the mask grown by 1 px (0), or null when the mezzanine codec is lossy. A piece outside the rush's coverage or without a face passes through: no file, a reason in skipped.",
   "type": "object",
   "required": [
     "schema",
@@ -20,6 +20,18 @@
         "null"
       ],
       "description": "The rush retouched (file name), null when the stage did nothing."
+    },
+    "role": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "main",
+        "cam",
+        null
+      ],
+      "description": "Ingest role retouched: cam for a separate presenter camera, otherwise main."
     },
     "reason": {
       "type": [
@@ -102,6 +114,10 @@
           "type": "integer",
           "minimum": 0,
           "description": "Frames where the landmarker found the face (the others are copied unchanged)."
+        },
+        "matte": {
+          "type": "boolean",
+          "description": "Whether the face mask was additionally bounded by this piece's subject matte."
         },
         "change_mean": {
           "type": "number",

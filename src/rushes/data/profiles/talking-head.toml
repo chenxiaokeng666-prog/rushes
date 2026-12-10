@@ -22,16 +22,18 @@ max_chars = 32
 compress = true             # loudness: the platform's (base: youtube, -14 LUFS / -1.0 dBTP)
 level_lra = 4.0             # slow phrase riding before compression: even, without lifting pauses
 
-# v0.2 picture stages, available but off: they need the `matte` and `face` extras and are slow on CPU
-# (docs/how-to/background-blur.md). Turn them on in your own profile; bokeh needs matte.
+# Presenter finish defaults: deterministic, gentle, and bounded by the subject matte.
 [matte]
-enabled = false            # subject matte (BiRefNet; "auto" picks the model for your hardware)
+enabled = true             # subject matte (BiRefNet; "auto" picks the model for your hardware)
 
 [skin]
-enabled = false            # gentle skin evening, never generative (strength is capped at 0.8)
+enabled = true             # gentle skin evening, never generative (strength is capped at 0.8)
+strength = 0.35
+protect_beard = true
 
 [bokeh]
-enabled = false            # background blur from the matte (needs matte.enabled = true)
+enabled = true             # background blur from the matte; skips with "needs matte" if matte is switched off
+strength = 0.45
 
 [sound]                     # sound supports, never distracts: quiet beds and at most one graphic SFX per minute
 music = "auto"

@@ -4,6 +4,8 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Skin now follows the presenter role (`skin.rushes = "auto"`): a separate camera is retouched once per kept range and its face-layout, rounded/cut-out card and morph sources all reuse those cached pieces; single-camera talking heads retain main-rush mezzanine behavior. Subject mattes bound the face mask when available, beard protection remains texture-preserving, and the talking-head/screen-tutorial defaults are enabled at strength 0.35 with beard protection on (base remains off).
+- Bokeh is enabled at a subtle 0.45 in the talking-head and screen-tutorial defaults with matte; on screen-plus-camera takes only layout's explicit full-frame camera spans consume it, never the camera card. Turning matte off now makes bokeh report `needs matte` and pass through without a profile or run failure.
 - Performance: BiRefNet matte uses a cached, numerics-checked fp16 ONNX model on CUDA, tuned CUDA EP options and I/O binding; optional TensorRT remains off by default.
 - Fixed: live preview frames read back from a video are made in the background, so they no longer stall a stage (remote matte on long 4K recordings ran at 1-2 fps while the GPU idled).
 - Fixed: heavy-stage run preflight waits up to `hardware.remote_cold_start_s` for a configured worker, resolves and verifies every remote/local model (fetching when allowed), and exposes the planned lane, model and wait in doctor, status and `run_start` instead of failing late or silently taking CPU.

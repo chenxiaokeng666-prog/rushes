@@ -204,6 +204,7 @@ temporal = 0.6
 
 [skin]
 enabled = false
+rushes = "auto"
 strength = 0.5
 redness = 0.7
 protect_beard = false

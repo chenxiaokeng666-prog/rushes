@@ -239,6 +239,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
 | `enabled` | boolean |  | Very faint deterministic skin evening on the camera's face (frequency separation, guided filter, redness pull; never generative). Writes the mezzanine unless bokeh is also on. Needs the face extra and rushes models fetch mediapipe-face-landmarker (mediapipe-selfie-multiclass sharpens the mask). |
+| `rushes` | string | `auto`, `main`, `cam` | Which ingest role carries the presenter face: auto = the separate cam rush when present, otherwise the main talking-head rush; main or cam pins that role. Layout and camera overlays consume the matching retouched pieces. |
 | `strength` | number | 0..0.8 | skin: blend of the retouch (0 = untouched; 0.5 faint, 0.8 the most). Pores and the high-frequency band are never changed at any strength. Capped at 0.8: above it the evening's frame-to-frame shimmer on talking footage exceeds the 0.25/255 qa limit. |
 | `redness` | number | 0..1 | skin: share of a red spot's excess a* (over the surrounding skin) removed at full strength. |
 | `protect_beard` | boolean |  | skin: keep the jaw, chin and moustache region out of tone evening (a generic full-beard prior); the hair guard already keeps stubble untouched. |
@@ -247,7 +248,7 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 
 | Key | Type | Allowed | What it does |
 |---|---|---|---|
-| `enabled` | boolean |  | Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge decontamination; the subject's pixels are never changed). Needs matte.enabled (on without it is a profile error); writes the mezzanine (over skin's retouch when skin is on). Depth comes from depth.engine (flat by default). |
+| `enabled` | boolean |  | Blur the background behind the subject like a fast lens (clean plate, disc kernels in linear light, edge decontamination; the subject's pixels are never changed). Uses full-frame presenter spans only when a take has a separate camera; camera overlays keep their recorded background. Needs matte.enabled; without a matte it reports needs matte and skips without failing. Depth comes from depth.engine (flat by default). |
 | `strength` | number | 0..1.5 | bokeh: the largest blur disc's diameter as a share of 2.5 % of the frame width (0 = no blur, 0.8 a fast lens at about a metre, 1.0 stronger). |
 | `keep_sharp` | number | 0..1 | bokeh with a depth engine: objects nearer than the subject by more than this share of the subject-to-background depth span stay sharp (a microphone, a desk edge); unused with depth.engine = flat. |
 | `grain` | boolean |  | bokeh: add the camera's own noise (measured on flat background) back where the blur removed it, so the background does not look plastic next to the face. |

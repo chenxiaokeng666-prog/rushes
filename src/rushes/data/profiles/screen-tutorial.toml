@@ -21,6 +21,18 @@ fit = "pad"                # never crop UI
 [camoverlay]
 enabled = true             # the camera in the calmer bottom corner (replaces the pip layout when a face is found)
 
+[matte]
+enabled = true             # shared by cut-out camera cards, camera skin bounds and full-frame camera bokeh
+
+[skin]
+enabled = true             # the presenter camera, both full frame and in the camera overlay
+strength = 0.35
+protect_beard = true
+
+[bokeh]
+enabled = true             # only full-frame presenter beats; never the camera overlay
+strength = 0.45
+
 [layout]
 enabled = true             # presenter appearances: the camera full frame at the hook, opinions, sections and the close
 share = 0.33               # a creator's own channel: about a third on the face (the reference explainer: 0.11)
