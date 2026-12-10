@@ -35,7 +35,7 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "max_memory_gb": (
             F,
-            "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto (60 % of RAM).",
+            "Peak memory budget per stage in GB; heavy engines get floor(this / their mem_gb) workers. 0 = auto: 60 % of the RAM this process may use (host RAM, or its cgroup v2 memory.max / memory.high when lower).",
             {"minimum": 0},
         ),
         "remote": (
@@ -80,6 +80,15 @@ SPEC: dict[str, dict[str, tuple]] = {
             "Size cap, in GB, of the per-piece range cache that heavy engines (matte, depth, ...) share in the user cache "
             "folder; least-recently-used entries are pruned past it. `rushes cache gc` prunes on demand.",
             {"minimum": 0},
+        ),
+    },
+    "models": {
+        "auto_fetch_core": (
+            B,
+            "Fetch a missing permissive model a stage needs (the core set: `rushes models fetch --core`; the thumbnail "
+            "cut-out's BiRefNet) on first need, with progress events, instead of degrading with a warning. Off by "
+            "default: runs never touch the network unless this is on.",
+            {},
         ),
     },
     "ingest": {
@@ -450,6 +459,34 @@ SPEC: dict[str, dict[str, tuple]] = {
         ),
         "min_gap": (F, "Seconds at least between two link cards (a mention too soon waits for the next one).", {"minimum": 0}),
         "hold": (F, "Seconds a card stays, clamped to its template's hold window.", {"minimum": 0.5, "maximum": 60}),
+    },
+    "moves": {
+        "style": (
+            S,
+            "moves: camera moves on the base picture (never on overlays or captions): subtle (slow push-ins, gentle "
+            "punch-ins that hide jump cuts), energetic (bigger, more often) or off. Each style is a preset of scale "
+            "ranges, durations, max_per_min and max_upscale.",
+            {"enum": ["subtle", "energetic", "off"]},
+        ),
+        "max_per_min": (
+            F,
+            "moves: at most this many push-ins and Ken Burns moves in any 60 s (punch-ins cover jump cuts and follow "
+            "the cut). 0 = the style's preset (subtle 3, energetic 8).",
+            {"minimum": 0, "maximum": 30},
+        ),
+        "max_upscale": (
+            F,
+            "moves: the largest effective upscale (scale / source pixels per output pixel) a move may add past the "
+            "source resolution; qa fails above it. 0 = the style's preset (subtle 1.10, energetic 1.15). A 4K source "
+            "on a 1080p master has 2x headroom, so its moves stay lossless.",
+            {"minimum": 0, "maximum": 2},
+        ),
+        "over_headroom": (
+            S,
+            "moves: cap (scale at most headroom x max_upscale) or warn (keep the planned scale; qa reports the "
+            "upscale and fails above max_upscale).",
+            {"enum": ["cap", "warn"]},
+        ),
     },
     "camoverlay": {
         "enabled": (

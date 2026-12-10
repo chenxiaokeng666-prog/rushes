@@ -11,8 +11,9 @@ Picture (``shorts.fit``):
   every frame) and one lanczos scale. The long-form overlays (camera card, graphics) are re-placed for vertical
   (`shorts_layout`) rather than cropped in half. The vertical word-highlight captions are burned last, in the caption
   band above the platforms' bottom UI zone and clear of the right-hand buttons. Lossless FFV1 parts, one delivery
-  encode. Applying the crop path with ``sendcmd`` on a ``crop`` is this stage's own small renderer; the shared
-  crop+scale renderer of moves (MV1) should replace it once that lands.
+  encode. Applying the crop path with ``sendcmd`` on a ``crop`` is this stage's own small renderer: the moves stage's
+  renderer (``render.camera``) crops at the frame's own aspect, not 9:16. Shorts ignore work/moves.json (no second
+  move on top of the reframe).
 - ``blur`` / ``crop`` / ``pad``: the v0.1 single pass from the source (letterbox on a blurred fill, centre crop, bars).
 
 Audio: the finished mix for the window, with 50 ms / 250 ms fades, renormalised to ``shorts.target_lufs`` /
@@ -351,7 +352,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     except RushesError as e:  # pruned from the range cache, or cleaned up: the source, loudly, rather than no Short
         mezz, fallback = {}, f"{e.message}; the Short is built from the source pieces, without the {writer} stage's look"
         log(f"WARNING: shorts: {fallback} (fix: {e.fix})")
-        ctx.events.gate("shorts_mezzanine", False, warn_only=True)  # the run's event stream shows the fallback
+        ctx.events.notice("warning", f"short {k}: {fallback}", fix=e.fix)  # the run's event stream shows it
     base: list[tuple[int, Source]] = []
     for i, p in enumerate(pieces):
         a, b = max(p.f0, S0), min(p.f1, S1)
@@ -433,6 +434,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
         fontsdir=ctx.p("brand_values.font_dir") or None,
         colour=colour,
         base_size=(sw, sh),
+        moves=[],  # Shorts ignore work/moves.json (the PF6 ruling): the master's pre-move picture, reframed here
         post=post,
     )
     boxes = redact_mod.load(ctx)

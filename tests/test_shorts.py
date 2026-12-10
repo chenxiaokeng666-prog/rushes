@@ -587,6 +587,9 @@ def test_punched_in_master_short_keeps_the_face_and_never_moves_twice(tmp_path):
     a = _run_shorts(ctx)[0]
     plain = _frames(Path(a["file"]), SW, SH).copy()
     ctx.w("moves.json").write_text(json.dumps(_punch_in_moves(round(10.5 * 30))))
+    from rushes.stages.render import load_moves
+
+    assert load_moves(ctx), "the master's renderer reads this punch-in (MV1): the Short must not"
     b = _run_shorts(ctx)[0]
     moved = _frames(Path(b["file"]), SW, SH)
     assert b["frames"] == a["frames"] and b["crop"]["groups"] == a["crop"]["groups"]
@@ -698,10 +701,13 @@ def test_a_source_fallback_is_a_warning_event_and_a_review_pack_warning(tmp_path
 
     ctx = _take_ctx(tmp_path)
     ctx.profile.values["skin.enabled"] = True  # a writer, but no mezzanine anywhere: the source fallback
-    gates = []
-    monkeypatch.setattr(ctx.events, "gate", lambda name, ok, warn_only=False: gates.append((name, ok, warn_only)))
+    seen = []
+    monkeypatch.setattr(ctx.events, "emit", lambda type_, stage, **f: seen.append({"type": type_, "stage": stage, **f}))
+    monkeypatch.setattr(ctx.events, "_stage", "shorts")  # inside the shorts stage of a run
     it = _run_shorts(ctx)[0]
-    assert it["mezzanine_fallback"] and ("shorts_mezzanine", False, True) in gates
+    notes = [e for e in seen if e["type"] == "notice"]
+    assert it["mezzanine_fallback"] and len(notes) == 1, seen
+    assert notes[0]["kind"] == "warning" and it["mezzanine_fallback"] in notes[0]["message"] and notes[0]["fix"]
     pk = build(ctx.outdir)
     assert any(it["id"] in w and "mezzanine" in w for w in pk["warnings"]), pk["warnings"]
 

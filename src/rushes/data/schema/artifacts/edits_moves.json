@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.edits_moves/1",
+  "title": "Camera-move vetoes of the take (work/edits_moves.json)",
+  "description": "The moves field of <take>/edits.json alone, copied by the moves stage (only when it holds a veto) so its key follows the vetoes and not every other edit.",
+  "type": "object",
+  "required": [
+    "schema",
+    "moves"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rushes.edits_moves/1"
+    },
+    "moves": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "enum": [
+              "push-in",
+              "punch-in",
+              "ken-burns"
+            ],
+            "description": "the move kind (the review pack's moves kind)"
+          },
+          "t": {
+            "type": "number",
+            "minimum": 0,
+            "description": "take time (s) the move starts at (the review pack's moves src)"
+          },
+          "hide": {
+            "const": true,
+            "description": "veto the move: the moves stage leaves it out"
+          }
+        },
+        "required": [
+          "kind",
+          "t",
+          "hide"
+        ],
+        "additionalProperties": false
+      },
+      "description": "camera-move vetoes (rushes feedback reject of a move: id): the moves stage leaves out the move of that kind starting at take time t"
+    }
+  },
+  "additionalProperties": false
+}

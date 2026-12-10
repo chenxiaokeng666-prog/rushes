@@ -78,6 +78,10 @@
         "trims": {
           "type": "integer",
           "minimum": 0
+        },
+        "moves": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -845,6 +849,101 @@
           "out1"
         ],
         "additionalProperties": true
+      }
+    },
+    "moves": {
+      "type": "array",
+      "description": "camera moves of the moves stage (work/moves.json), present when it placed any; ids are the stage's own (move:<hash> over kind, rush and the Take time of the first frame)",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "rev",
+          "n",
+          "anchor",
+          "key",
+          "stale",
+          "kind",
+          "out0",
+          "out1",
+          "src",
+          "scale0",
+          "scale1",
+          "ease",
+          "reason",
+          "ref"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^move:[0-9a-f]{10,64}(-[0-9]+)?$"
+          },
+          "rev": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}$",
+            "description": "what the decision is now: a hash of every property a person can change"
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based position (output order; source order for removed); display only, never a reference"
+          },
+          "anchor": {
+            "enum": [
+              "take",
+              "out"
+            ]
+          },
+          "key": {
+            "type": "array",
+            "minItems": 1,
+            "description": "the canonical anchor the id hashes (sha256 of its compact sorted JSON); refuse an id whose key no longer matches"
+          },
+          "stale": {
+            "type": "boolean",
+            "description": "true when the stage that wrote the entry ran on an earlier work/edl.json (its recorded input fingerprint differs; the file's mtime for runs that recorded none)"
+          },
+          "kind": {
+            "enum": [
+              "push-in",
+              "punch-in",
+              "ken-burns"
+            ]
+          },
+          "out0": {
+            "type": "number",
+            "minimum": 0
+          },
+          "out1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "src": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "scale0": {
+            "type": "number",
+            "minimum": 1
+          },
+          "scale1": {
+            "type": "number",
+            "minimum": 1
+          },
+          "ease": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string",
+            "description": "the id in work/moves.json"
+          }
+        },
+        "additionalProperties": false
       }
     }
   },

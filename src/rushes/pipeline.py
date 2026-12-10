@@ -5,7 +5,7 @@ Stages run in layers, most fundamental first, and nothing is derived from a mast
   1 source   ingest -> analyze (face track, screen activity)
   2 words    transcribe -> retakes -> plan -> cut (EDL, validated)
   3 safety   scan (secrets / personal data on what is kept) before any pixels are finished
-  4 picture  picture -> audio -> matte -> skin -> bokeh -> camoverlay -> graphics -> captions -> render (the master)
+  4 picture  picture -> audio -> matte -> skin -> bokeh -> moves -> camoverlay -> graphics -> captions -> render (the master)
   5 gate     qa (deterministic gates on the master)
   6 derived  package -> thumbnails -> shorts        (publish is a separate, explicit command)
 
@@ -16,6 +16,7 @@ profile key and re-run: only the stages that read it (and the stages whose input
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib
 import inspect
 import json
@@ -49,6 +50,7 @@ STAGE_NAMES = [
     "matte",
     "skin",
     "bokeh",
+    "moves",
     "camoverlay",
     "graphics",
     "captions",
@@ -71,6 +73,7 @@ LAYERS = {
     "matte": "picture",
     "skin": "picture",
     "bokeh": "picture",
+    "moves": "picture",
     "camoverlay": "picture",
     "graphics": "picture",
     "captions": "picture",
@@ -93,6 +96,7 @@ MODULES = {
     "matte": "matte",
     "skin": "skin",
     "bokeh": "bokeh",
+    "moves": "moves",
     "camoverlay": "camoverlay",
     "graphics": "graphics",
     "captions": "captions",
@@ -140,6 +144,9 @@ MEZZANINE_KEYS = ["stages.skip", *(f"{n}.enabled" for n in MEZZANINE_STAGES)]
 # A stage input in the take folder: the edits file people and agents write (``inputs=[..., TAKE_EDITS]``). Every stage
 # that calls ``ctx.edits()`` declares it, so editing edits.json re-runs exactly those stages.
 TAKE_EDITS = "<take>/edits.json"
+# edits.json sections a stage reads through its own keyed copy, left out of the file's key for every other stage:
+# a camera-move veto (``moves``, the moves stage's work/edits_moves.json) re-runs no stage that reads the rest
+EDITS_KEY_EXCLUDED = ("moves",)
 
 
 class StageFailed(RushesError):
@@ -226,6 +233,7 @@ class Ctx:
     stage: str | None = None  # the stage running now
     failed: str | None = None  # the stage that failed in this run (``run`` stops there)
     events: Events = field(default_factory=Events)  # progress event stream (``rushes.events``): ctx.events.progress(...)
+    model_notices: set[str] = field(default_factory=set)  # missing-model fixes already announced in this run
     no_signoff: bool = False  # ``rushes run --no-signoff``: the render does not wait for sign-offs (``rushes.signoff``)
 
     def __post_init__(self) -> None:
@@ -340,7 +348,8 @@ def _input_fps(ctx: Ctx, paths: list[Path], consumer: str | None = None) -> list
     hash (matte.json lists work/matte/<piece>.mkv; camoverlay and bokeh read the alphas through it), so an index that
     came out byte-identical over changed alphas must still re-run its consumers. The producer's key vouches for both."""
     paths = [Path(p) for p in paths]
-    is_rush = [p.is_file() and not p.is_relative_to(ctx.outdir) for p in paths]
+    edits = Path(ctx.take) / "edits.json"
+    is_rush = [p.is_file() and not p.is_relative_to(ctx.outdir) and p != edits for p in paths]
     hashes = iter(rush_hashes([p for p, r in zip(paths, is_rush) if r], hashes_memo(ctx.outdir)))
     produced = load_state(ctx).get("files") or {}
     out = []
@@ -348,8 +357,24 @@ def _input_fps(ctx: Ctx, paths: list[Path], consumer: str | None = None) -> list
         if r:
             out.append(f"{p.name}:{next(hashes)}")
             continue
+        if p == edits:
+            out.append(edits_fp(p))
+            continue
         out.append(run_file_fp(ctx.outdir, produced, p, consumer))
     return out
+
+
+def edits_fp(p: Path) -> str:
+    """The key of the take's edits.json: its content without ``EDITS_KEY_EXCLUDED`` (a file that does not parse is
+    keyed whole, so the stage that reads it reports the error)."""
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return fhash([p])
+    if not isinstance(data, dict):
+        return fhash([p])
+    view = {k: v for k, v in data.items() if k not in EDITS_KEY_EXCLUDED}
+    return "edits.json:" + hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def run_file_fp(outdir: Path, produced: dict, p: Path, consumer: str | None = None) -> str:
@@ -373,13 +398,59 @@ def _run_inputs(ctx: Ctx, st: Stage) -> dict[str, str]:
     }
 
 
-def cache_key(ctx: Ctx, st: Stage) -> str:
+def _ran_engine_fp(ctx: Ctx, st: Stage, record: dict) -> str | None:
+    """The engine part of the key for what actually ran, when it is not what the key planned: the planned engine was
+    a remote worker's (``remote:<backend>`` in front) and the stage record says the work ended on another engine or
+    backend (a busy or failing worker: a local fallback, possibly a different local engine). None otherwise. A mixed
+    result (some ranges on the worker, the rest here after a fallback) is keyed by the last engine and backend that
+    ran, so it is redone on the worker once it is free."""
+    if not st.engine:
+        return None
+    used = [e for e in record.get("engines") or [] if e.get("family") == st.engine]
+    if not used:
+        return None
+    last = used[-1]
+    try:
+        planned = ctx.engines.select(st.engine, probe=True)
+    except RushesError:
+        return None
+    if not planned.backend.startswith("remote:"):
+        return None
+    if last.get("engine") == planned.manifest.id and last.get("backend") == planned.backend:
+        return None
+    from .engines.ports import BoundEngine, port  # noqa: PLC0415
+
+    eng = port(st.engine).engines().get(last.get("engine") or "")
+    if eng is None:
+        return f"ran:{last.get('engine')}:{last.get('backend')}"
+    bound = BoundEngine(eng, (str(last.get("backend")),))
+    fp = bound.fingerprint()
+    changed = bound.resolved_changes(ctx)
+    return f"{fp}:{json.dumps(changed, sort_keys=True)}" if changed else fp
+
+
+def _planned_worker_busy(ctx: Ctx, st: Stage) -> bool:
+    """The remote worker the stage key plans for is busy right now: its health answers busy (a gate's 503) or says
+    ``busy`` (the worker's ``--busy-cmd``). Never waits."""
+    if not st.engine:
+        return False
+    from .engines.remote import RemoteEngine  # noqa: PLC0415
+
+    try:
+        bound = ctx.engines.select(st.engine, probe=True)
+    except RushesError:
+        return False
+    return isinstance(bound.engine, RemoteEngine) and bool(bound.engine.client.busy_reason())
+
+
+def cache_key(ctx: Ctx, st: Stage, engine_fp: str | None = None) -> str:
+    """The stage key. ``engine_fp`` replaces the planned engine part (`_engine_fp`) with what actually ran."""
     values = ctx.profile.subset(st.reads)
     return stage_key(
         st.name,
         st.version,
         st.module or "rushes.pipeline",
-        _engine_fp(ctx, st),
+        engine_fp if engine_fp is not None else _engine_fp(ctx, st),
         tool_fingerprint(st.tool),
         st.key_values(ctx, values) if st.key_values else values,
         _input_fps(ctx, st.input_paths(ctx), st.name),
@@ -443,6 +514,7 @@ def load_state(ctx: Ctx) -> dict:
 def mark(ctx: Ctx, name: str, status: str, **info: Any) -> None:
     st = load_state(ctx)
     s = st["stages"].setdefault(name, {})
+    s.pop("planned_key", None)  # set again only by a run whose result is keyed by a fallback (run_stage)
     s.update(status=status, at=now(), **info)
     st["history"].append(
         {"at": now(), "stage": name, "status": status, **{k: v for k, v in info.items() if k in ("note", "error")}}
@@ -465,6 +537,10 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
         return True
     key = cache_key(ctx, st)
     prev = load_state(ctx)["stages"].get(st.name, {})
+    # a result made by a local fallback while the planned remote worker was busy is keyed by what ran; it stands for
+    # the planned key as long as that worker is still busy (no CPU re-run per run), and is redone once it is free
+    if prev.get("planned_key") == key and prev.get("key") != key and _planned_worker_busy(ctx, st):
+        key = prev["key"]
     have_outputs = all((ctx.outdir / o).exists() for o in st.outputs)
     if have_outputs and prev.get("status") == "done" and prev.get("key") == key and not force:
         bad = [r for o in st.outputs if (r := stale_reason(ctx.outdir / o))]
@@ -511,6 +587,10 @@ def run_stage(ctx: Ctx, st: Stage, force: bool = False) -> bool:
     if ok:
         # post-run key: a stage may rewrite an input (scan -> edl)
         key = cache_key(ctx, st)
+        ran = _ran_engine_fp(ctx, st, info)
+        if ran is not None:  # a fallback away from the planned remote worker: key the result by what ran
+            info = {**info, "planned_key": key}
+            key = cache_key(ctx, st, ran)
         mark(ctx, st.name, "done", key=key, secs=secs, inputs=_run_inputs(ctx, st), **info)
         _record_produced(ctx, st.name, key, before)
         log(f"{st.name}: done in {secs}s")

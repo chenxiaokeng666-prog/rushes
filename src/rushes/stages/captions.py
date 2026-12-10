@@ -19,6 +19,8 @@ from ..captions_place import frame_activity, place_cues
 from ..contract import RushesError
 from ..lint import captions as lint_captions
 from ..pipeline import Ctx, stage
+from ..render.camera import moved_box
+from ..render.moves_io import load_segments, moves_input
 from ..timeline import from_dicts, output_fps, to_take, words_in_pieces
 from ..util import log
 
@@ -289,6 +291,7 @@ PROBE_WIDTH = 320
 
 def _inputs(ctx: Ctx) -> list[Path]:
     paths = [ctx.w("edl.json"), ctx.w("words.json"), ctx.w("ingest.json"), ctx.w("analysis.json"), *overlays_mod.files(ctx)]
+    paths += moves_input(ctx)  # faces move with the camera moves (only when one is placed)
     paths.append(_caption_edits(ctx))  # caption overrides only: other edits reach captions through the EDL
     try:
         main = json.loads(ctx.w("ingest.json").read_text()).get("main")
@@ -312,14 +315,21 @@ def _caption_edits(ctx: Ctx) -> Path:
     return p
 
 
-def faces_in_output(analysis: dict | None, pieces: list, role: str = "main") -> dict:
-    """The face track of one rush in output time: ``{"samples": [{"t", "box"}]}`` for the kept pieces (boxes normalised)."""
+def faces_in_output(analysis: dict | None, pieces: list, role: str = "main", segs: list | None = None) -> dict:
+    """The face track of one rush in output time: ``{"samples": [{"t", "box"}]}`` for the kept pieces (boxes normalised).
+    ``segs``: the camera moves of the main picture; each box is where the moved frame shows it (``moved_box``)."""
     track = (((analysis or {}).get("rushes") or {}).get(role) or {}).get("faces") or []
     out = []
     for p in pieces:
+        rate = p.frames / max(1e-9, p.out1 - p.out0)
         for s in track:
             if s.get("box") and p.src0 <= s["t"] < p.src1:
-                out.append({"t": round(p.out0 + s["t"] - p.src0, 4), "box": s["box"][:4]})
+                box = s["box"][:4]
+                if segs:
+                    box = moved_box(box, segs, p.f0 + int(round((s["t"] - p.src0) * rate)))
+                    if box is None:
+                        continue
+                out.append({"t": round(p.out0 + s["t"] - p.src0, 4), "box": box})
     return {"samples": sorted(out, key=lambda x: x["t"])}
 
 
@@ -381,7 +391,8 @@ def captions(ctx: Ctx) -> None:
     ovs = overlays_mod.load(ctx)
     auto = C.get("place", "auto") == "auto"
     activity = _probe(ctx, cue_list, pieces) if auto and ing_ok and cue_list else None
-    placed = place_cues(cue_list, faces_in_output(analysis, pieces), ovs, activity, C, W, H) if auto else None
+    segs = load_segments(ctx)  # the base picture's camera moves: faces sit where the moved frame shows them
+    placed = place_cues(cue_list, faces_in_output(analysis, pieces, segs=segs), ovs, activity, C, W, H) if auto else None
     subs = build_subs(chunks, cfg, W, H, placed)
     subs.save(str(ctx.w("captions.ass")))
     plain = pysubs2.SSAFile()

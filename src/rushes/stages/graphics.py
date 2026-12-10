@@ -39,6 +39,8 @@ from ..artifacts import read_artifact, write_artifact
 from ..engines.graphics import GraphicsReq
 from ..media import count_frames
 from ..pipeline import TAKE_EDITS, Ctx, StageFailed, stage
+from ..render.camera import moved_box
+from ..render.moves_io import load_segments, moves_input
 from ..templates import BUILTIN_DIR, FONTS_DIR, fill_params, load_spec, resolve
 from ..templates.lint import MIN_CONTRAST, accent_is_text, lint_template, surface_contrast
 from ..timeline import Piece, from_dicts, output_fps, to_output, to_take, words_in_pieces
@@ -305,8 +307,9 @@ def place(cue: dict, faces: list, overlays: list, W: int, H: int) -> tuple[float
     return None
 
 
-def _faces(ctx: Ctx, pieces: list[Piece], out0: float, out1: float) -> list[tuple]:
-    """Face boxes of the main rush shown between output times ``out0`` and ``out1`` (analyze face track)."""
+def _faces(ctx: Ctx, pieces: list[Piece], out0: float, out1: float, segs: list | None = None) -> list[tuple]:
+    """Face boxes of the main rush shown between output times ``out0`` and ``out1`` (analyze face track); ``segs``,
+    the base picture's camera moves, put each box where the moved frame shows it."""
     ana = _read(ctx, "analysis", {})
     rush = (ana.get("rushes") or {}).get("main") or {}
     boxes = []
@@ -314,8 +317,17 @@ def _faces(ctx: Ctx, pieces: list[Piece], out0: float, out1: float) -> list[tupl
         if not s.get("box"):
             continue
         t = to_output(pieces, float(s["t"]))
-        if t is not None and out0 - 0.5 <= t <= out1 + 0.5:
-            boxes.append(tuple(float(v) for v in s["box"]))
+        if t is None or not out0 - 0.5 <= t <= out1 + 0.5:
+            continue
+        box = [float(v) for v in s["box"]]
+        if segs:
+            p = next((p for p in pieces if p.src0 <= float(s["t"]) < p.src1), None)
+            if p is not None:
+                rate = p.frames / max(1e-9, p.out1 - p.out0)
+                box = moved_box(box, segs, p.f0 + int(round((float(s["t"]) - p.src0) * rate)))
+                if box is None:
+                    continue
+        boxes.append(tuple(box))
     return boxes
 
 
@@ -326,7 +338,8 @@ def _inputs(ctx: Ctx) -> list[Path]:
     others = [f for f in overlays.files(ctx) if f.stem != "graphics"]
     fd = ctx.p("brand_values.font_dir")
     brand_fonts = sorted(p for p in Path(fd).iterdir() if p.is_file()) if fd and Path(fd).is_dir() else []
-    return [ctx.w(f"{n}.json") for n in names] + [ctx.take / TAKE_EDITS.removeprefix("<take>/")] + others + tpl + brand_fonts
+    edits = [ctx.take / TAKE_EDITS.removeprefix("<take>/")]
+    return [ctx.w(f"{n}.json") for n in names] + moves_input(ctx) + edits + others + tpl + brand_fonts
 
 
 def _extra_for(c: dict, extra: dict) -> dict:
@@ -392,10 +405,11 @@ def graphics(ctx: Ctx) -> None:
     if brand.get("font") and brand.get("font_dir"):
         extra |= {"font_family": brand["font"], "font_dir": str(brand["font_dir"])}
     gdir.mkdir(parents=True, exist_ok=True)
+    segs = load_segments(ctx)  # cards keep clear of the face where the camera moves put it
     done = []
     for c in todo:
         others = overlays.boxes_between(ctx, c["out0"], c["out1"])
-        box = place(c, _faces(ctx, pieces, c["out0"], c["out1"]), others, W, H)
+        box = place(c, _faces(ctx, pieces, c["out0"], c["out1"], segs), others, W, H)
         if box is None:
             skipped.append({"kind": c["kind"], "reason": f"{c['why']}: no anchor clear of the face and overlays", "t": c["out0"]})
             continue
