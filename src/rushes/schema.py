@@ -938,6 +938,26 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"items": {"type": S}},
         ),
     },
+    "screen": {
+        "reframe": (
+            S,
+            "Screen layouts: auto removes stable browser/OS chrome and follows readable cursor, changed-region, OCR "
+            "and transcript salience with held framings and eased pans; off leaves screen framing unchanged.",
+            {"enum": ["auto", "off"]},
+        ),
+        "max_zoom": (
+            F,
+            "Largest absolute screen zoom. Auto also clamps this for source resolution; 2.5 is intended for 4K "
+            "screen captures, which tolerate more upscale than camera footage.",
+            {"minimum": 1, "maximum": 4},
+        ),
+        "crop_chrome": (
+            B,
+            "Crop stable browser tab/address/bookmark bars, window title bars and OS taskbars before choosing the "
+            "salient screen region. The crop keeps the source/output aspect inside the detected content rectangle.",
+            {},
+        ),
+    },
     "moves": {
         "style": (
             S,

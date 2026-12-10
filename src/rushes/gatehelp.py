@@ -226,6 +226,16 @@ GATE_HELP: dict[str, GateHelp] = {
         "A jump cut keeps the same framing on both sides, so the cut shows as a jump.",
         "Keep moves.style on (subtle or energetic) so punch-ins alternate; check moves.max_upscale leaves room to zoom.",
     ),
+    "screen_readable": GateHelp(
+        "Text in screen-layout segments renders below about 1.2% of the frame height, so normal UI copy is hard to read.",
+        'Keep screen.reframe = "auto", raise screen.max_zoom, or use a higher-resolution screen capture; this gate is '
+        "a warning by default.",
+    ),
+    "no_os_chrome": GateHelp(
+        "A browser tab/address band, window title bar or OS taskbar is still visible in sampled screen-layout frames.",
+        'Keep screen.crop_chrome = true and screen.reframe = "auto", then re-run from moves; inspect work/screen.json '
+        "if the detected content rectangle is wrong.",
+    ),
     # ---- overlays
     "overlay_captions": GateHelp(
         "An overlay covers a burned caption.",

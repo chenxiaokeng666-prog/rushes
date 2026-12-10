@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Screen-layout segments now crop stable browser/OS chrome and hold or ease toward readable cursor, changed-region, OCR/transcript-salient UI at a resolution-aware zoom; the cached analysis feeds the single `moves.json` transform path, with `screen_readable` and `no_os_chrome` master gates.
 - Performance: BiRefNet matte uses a cached, numerics-checked fp16 ONNX model on CUDA, tuned CUDA EP options and I/O binding; optional TensorRT remains off by default.
 - Fixed: live preview frames read back from a video are made in the background, so they no longer stall a stage (remote matte on long 4K recordings ran at 1-2 fps while the GPU idled).
 - Fixed: heavy-stage run preflight waits up to `hardware.remote_cold_start_s` for a configured worker, resolves and verifies every remote/local model (fetching when allowed), and exposes the planned lane, model and wait in doctor, status and `run_start` instead of failing late or silently taking CPU.

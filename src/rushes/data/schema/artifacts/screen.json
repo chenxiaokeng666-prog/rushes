@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rushes.screen/1",
+  "title": "Screen reframe analysis (work/screen.json)",
+  "description": "One sampled, cache-keyed analysis of the primary screen rush: median chrome bounds, OCR/geometry readability evidence and the screen transforms stored authoritatively in moves.json.",
+  "type": "object",
+  "required": ["schema", "enabled", "reframe", "crop_chrome", "max_zoom", "source_size", "content_rect", "samples", "segments", "warnings"],
+  "properties": {
+    "schema": {"const": "rushes.screen/1"},
+    "enabled": {"type": "boolean"},
+    "reframe": {"enum": ["auto", "off"]},
+    "crop_chrome": {"type": "boolean"},
+    "max_zoom": {"type": "number", "minimum": 1, "maximum": 4},
+    "source_size": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": {"type": "integer", "minimum": 0}
+    },
+    "content_rect": {
+      "type": "array", "minItems": 4, "maxItems": 4,
+      "items": {"type": "integer", "minimum": 0}
+    },
+    "chrome": {"type": "object", "additionalProperties": true},
+    "ocr_engine": {"enum": ["tesseract", "heuristic"]},
+    "samples": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+    "segments": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+    "warnings": {"type": "array", "items": {"type": "string"}}
+  },
+  "additionalProperties": false
+}

@@ -29,6 +29,28 @@ placed on something the speaker says, and its reason says what, in his words:
 Every move records its moment (`moment`: sentence id, score, salience reason, cues, text, delivery cues) in
 `work/moves.json`.
 
+### Screen reframing (hands-off default)
+
+`screen.reframe = "auto"` is independent of decorative camera moves and remains active with `moves.style = "off"`.
+On screen-layout pieces the stage samples the main screen rush once and writes the evidence to `work/screen.json`:
+the median content rectangle across the samples, OCR availability and line heights, and the exact held/eased segments.
+The main source file is a stage input, so a changed screen recording invalidates this analysis.
+
+- With `screen.crop_chrome = true`, the shared thumbnail/screen detector removes stable browser tab, address and
+  bookmark bars, window title bars, and bottom or side OS taskbars. Optional OCR recognises browser words and clocks;
+  full-width/height separators plus band texture are the offline fallback. The crop fits the output aspect inside the
+  detected content rectangle.
+- The target combines cursor-like high-contrast detail, changed pixels between samples, OCR words matching transcript
+  words within three seconds, and general UI/text density. A camera-overlay box is penalised, so meaningful UI is not
+  placed under the presenter card.
+- Body text is targeted at 1.2% or more of output height. A 4K screen with no OCR evidence starts at 1.6x; the absolute
+  zoom is capped by `screen.max_zoom` (2.5x by default) and scaled down for sources below 4K. Framing holds for about
+  four seconds, with a short eased pan to a stronger target; it never continuously wanders.
+
+These absolute `screen-reframe` holds and pans replace the older decorative Ken Burns/cut-cover transform on the same
+screen piece. They live in `work/moves.json`, so render still has one authoritative transform path and applies one
+source-resolution perspective crop before the picture fit.
+
 - **Punch-in scales and framing.** The scale is the style's larger one for a moment of 0.75 or more (or right after a
   cut retake, filler or false start), otherwise the smaller; two punch-ins in a row never share a scale. Two punch-ins
   are never neighbours (the cut after a punch-in is already covered by the return to wide). A chapter start resets to
@@ -132,6 +154,8 @@ camera overlay scores every screen area a corner can show over the moves. These 
 
 ## Writes
 
+- `work/screen.json` (`rushes.screen/1`): the cache-keyed sampled analysis, median source-pixel `content_rect`, OCR and
+  estimated line-height evidence, warnings, and the screen segments mirrored into the authoritative moves artifact.
 - `work/moves.json` (`rushes.moves/1`): the style and its resolved limits (`max_per_min`, `min_gap_s`, `min_salience`), the headroom, every move (`id`, `kind`,
   `out0`/`out1`, `f0`/`f1`, `scale0`/`scale1`, `centre` start and end, `ease`, `reason`, `moment`, `upscale`, its Take-time
   anchor) and every jump cut with its exemption and coverage choice. Screen cuts may also carry the requested camera
@@ -156,6 +180,10 @@ why.
 - `moves_softness`: effective upscale at most `max_upscale`.
 - `moves_jump_cuts`: every jump cut that is not exempt has a verified framing change or crossfade; this includes
   visible cuts on screen-main takes.
+- `screen_readable`: sampled rendered screen text is estimated at 1.2% or more of master height, from OCR boxes or an
+  edge-component estimate. It warns by default, so uncertain/no-OCR evidence does not stop a hands-off run.
+- `no_os_chrome`: sampled master frames on screen segments contain no detected browser/OS chrome. This is a failure;
+  the default `screen.crop_chrome = true` means a hands-off rerun from moves performs the crop again.
 
 ## How to drive it
 
@@ -164,4 +192,5 @@ rushes run <take> --profile talking-head
 rushes run <take> --set moves.style=energetic --only moves render
 rushes run <take> --set moves.style=off
 rushes run <take> --set moves.over_headroom=warn --set moves.max_upscale=1.15
+rushes run <take> --set screen.reframe=off
 ```

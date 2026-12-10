@@ -320,6 +320,14 @@ built-in `base` profile. `rushes profile explain <name>` prints the effective va
 | `cta` | array |  | layout: call-to-action phrases (face cue). |
 | `visual` | array |  | layout: phrases that need the picture (a quote, a list, a figure); numbers and quotation marks count too. |
 
+## [screen]
+
+| Key | Type | Allowed | What it does |
+|---|---|---|---|
+| `reframe` | string | `auto`, `off` | Screen layouts: auto removes stable browser/OS chrome and follows readable cursor, changed-region, OCR and transcript salience with held framings and eased pans; off leaves screen framing unchanged. |
+| `max_zoom` | number | 1..4 | Largest absolute screen zoom. Auto also clamps this for source resolution; 2.5 is intended for 4K screen captures, which tolerate more upscale than camera footage. |
+| `crop_chrome` | boolean |  | Crop stable browser tab/address/bookmark bars, window title bars and OS taskbars before choosing the salient screen region. The crop keeps the source/output aspect inside the detected content rectangle. |
+
 ## [moves]
 
 | Key | Type | Allowed | What it does |

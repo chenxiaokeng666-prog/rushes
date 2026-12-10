@@ -82,6 +82,7 @@
               "push-in",
               "punch-in",
               "ken-burns",
+              "screen-reframe",
               "cut-cover"
             ]
           },
@@ -229,6 +230,7 @@
               "dissolve",
               "screen-zoom",
               "cam-overlay-pop+screen-zoom",
+              "screen-reframe",
               "crossfade"
             ],
             "description": "The visible treatment that prevents this cut from being bare."
@@ -280,6 +282,12 @@
       "minimum": 0,
       "maximum": 1,
       "description": "Least salience (plus delivery lift) a sentence needed to get a move."
+    },
+    "screen_max_zoom": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 4,
+      "description": "Absolute zoom cap used by automatic screen reframing."
     },
     "dissolves": {
       "type": "array",

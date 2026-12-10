@@ -105,6 +105,10 @@ SAFE_SET_KEYS: frozenset[str] = frozenset(
         "bokeh.keep_sharp",
         "bokeh.grain",
         "bokeh.face_sharpen",
+        # automatic screen framing
+        "screen.reframe",
+        "screen.max_zoom",
+        "screen.crop_chrome",
         # camera moves on the base picture
         "moves.style",
         "moves.max_per_min",
