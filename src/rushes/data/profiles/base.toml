@@ -42,6 +42,12 @@ audio = ""
 audio_track = "auto"
 sync = "xcorr"
 
+[rushes.main]
+video_delay_ms = "auto"
+
+[rushes.cam]
+video_delay_ms = "auto"
+
 [analyze]
 fps = 5
 width = 960

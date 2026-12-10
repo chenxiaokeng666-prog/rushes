@@ -37,6 +37,7 @@ from ..thumbs.cutout import cutout
 from ..thumbs.layout import build, decode_words, occlusion, public_words
 from ..thumbs.pick import pick_frame_scores, pick_frames
 from ..thumbs.score import FEED_W, hash_distance, layout_distance, layout_signature, perceptual_hash, plain, scorecard
+from ..timeline import video_offset_s
 from ..util import log, run
 
 DIR = "thumbs"
@@ -179,7 +180,7 @@ def candidate_analysis(
     """One rush's analysis; presenter portraits use the whole take, screen context stays in kept footage."""
     ana = read_artifact(ctx.w("analysis.json"), "analysis") if ctx.w("analysis.json").exists() else {}
     main = dict(((ana.get("rushes") or {}).get(role)) or {})
-    off = float((ing.get("offsets") or {}).get(role, main.get("offset", 0.0)) or 0.0)
+    off = video_offset_s(ing, role) if ing.get(role) else float(main.get("offset", 0.0) or 0.0)
     pieces = edl["pieces"]
     if not main:
         grid = [{"t": round(t, 3), "value": 0.0} for p in pieces for t in np.arange(p["src0"] + 0.5, p["src1"], 1.0)]

@@ -26,7 +26,7 @@ from ..pipeline import Ctx, stage
 from ..render.camera import clamp_centre
 from ..render.moves_io import load_segments, moves_input  # noqa: F401 (re-exported)
 from ..screen import median_chrome_bounds, ocr_boxes, select_salient_region, smooth_reframes
-from ..timeline import output_fps
+from ..timeline import output_fps, video_offset_s
 from ..util import log, run
 
 HEADROOM_SIZE = "moves.headroom_size"  # set by the draft tier only: the master's frame, so the draft plans its moves
@@ -430,7 +430,7 @@ def screen_plan(
     if not points:
         return base, [], set()
     path = Path(ing["main"])
-    off = float((ing.get("offsets") or {}).get("main") or 0.0)
+    off = video_offset_s(ing, "main")
     frames = [_decode_screen_frame(path, q["src"] + off, src) for q in points]
     valid = [(q, f) for q, f in zip(points, frames) if f is not None]
     if not valid:

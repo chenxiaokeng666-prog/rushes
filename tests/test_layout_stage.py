@@ -90,6 +90,27 @@ def test_stage_is_registered_after_broll():
     assert "layout" in st.reads and st.outputs == ["work/layout.json"]
 
 
+def test_face_clip_reads_picture_offset_at_the_exact_output_frame(tmp_path):
+    from types import SimpleNamespace
+
+    from rushes.stages.layout import cam_sources
+    from rushes.timeline import Piece
+
+    fps = 30.0
+    p = Piece("main", src0=2.0, src1=3.0, out0=3.0, out1=4.0, f0=90, f1=120)
+    source = cam_sources(
+        [(p, tmp_path / "cam.mkv", 0.5)],
+        95,
+        100,
+        fps,
+        tmp_path / "cam.mkv",
+        0.5,
+        SimpleNamespace(matrix="bt709", src_range="tv"),
+    )[0]
+    # output frame N reads round((src0 + audio offset + video delay) * fps) + N - piece f0
+    assert source["f0"] == round((p.src0 + 0.5) * fps) + 95 - p.f0 == 80
+
+
 def test_profiles_off_in_base_and_on_in_screen_tutorial():
     from rushes.profiles import load
 

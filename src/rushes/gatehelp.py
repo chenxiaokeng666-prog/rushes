@@ -91,6 +91,11 @@ GATE_HELP: dict[str, GateHelp] = {
         "The delivered sound runs {audio_offset_ms} ms off the picture.",
         "Re-run the render (rushes run --from render); if it persists, check render.fps and ingest.sync.",
     ),
+    "lip_sync": GateHelp(
+        "The presenter's mouth reads {lip_sync_ms} ms against the voice; an in-sync face reads about "
+        "{lip_sync_target_ms} ms because the mouth naturally leads its sound.",
+        "Set {lip_sync_fix} in the profile, then re-run from ingest; inspect out/qa.json info.lip_sync first.",
+    ),
     "av_sync": GateHelp(
         "The sound and the picture of the master have different lengths (more than qa.av_sync_ms).",
         "Re-run from the cut (rushes run --from cut); if it persists, check render.fps.",

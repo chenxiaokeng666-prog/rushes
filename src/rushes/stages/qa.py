@@ -51,12 +51,13 @@ from .. import edges as edgelib
 from .. import trims as trimlib
 from ..artifacts import artifact_names, read_artifact, write_artifact
 from ..audiolab import BOOM_SOURCE_RISE, dynamics_gates, lag_samples, measure, speech_dynamics, tone_ratios
+from ..contract import RushesError
 from ..gatehelp import failure, track_hint
 from ..lint import MIN_FLASH_S, caption_timing, lint_text
 from ..media import count_frames, detect_runs, probe, video_stream
 from ..pipeline import MEZZ_DIR, STAGE_NAMES, Ctx, StageFailed, load_stages, load_state, stage, tool_fingerprint
 from ..screen import frame_gates, ocr_boxes
-from ..timeline import from_dicts, output_fps
+from ..timeline import from_dicts, master_offset_s, output_fps, video_delay_ms
 from ..util import log, out, run, stderr_of
 
 Gates = dict[str, bool]
@@ -313,6 +314,88 @@ def picture_detector_gates(r: QARun) -> None:
         fr = [float(x) for x in re.findall(r"freeze_start: ([\d.]+)", e)]
         r.info["freeze_starts"] = fr
         r.gates["no_freeze"] = not fr
+
+
+# ------------------------------------------------------------------------------------------------ lip sync on full-frame presenter shots
+
+LIP_SYNC_TOLERANCE_MS = 67  # two frames at 30 fps
+LIP_SYNC_MIN_WINDOW_S = 6.0
+LIP_SYNC_MAX_WINDOW_S = 12.0
+LIP_SYNC_MAX_WINDOWS = 6
+
+
+def lip_sync_ranges(layout: dict, fps: float, master_head_s: float) -> list[tuple[float, float]]:
+    """Up to six >=6 s full-frame layout bodies, in master time, each capped at 12 s around its centre."""
+    out = []
+    for appearance in layout.get("appearances") or []:
+        f0, f1 = (appearance.get("body") or (appearance.get("f0"), appearance.get("f1")))[:2]
+        if f0 is None or f1 is None:
+            continue
+        duration = (int(f1) - int(f0)) / fps
+        if duration + 1e-9 < LIP_SYNC_MIN_WINDOW_S:
+            continue
+        window = min(LIP_SYNC_MAX_WINDOW_S, duration)
+        start = int(f0) / fps + (duration - window) / 2 + master_head_s
+        out.append((start, window))
+        if len(out) >= LIP_SYNC_MAX_WINDOWS:
+            break
+    return out
+
+
+def lip_sync_gate(r: QARun) -> None:
+    """Probe the master's full-frame camera appearances; skip when no suitable face shot or landmarker exists."""
+    layout = r.art("work/layout.json", "layout", {}) or {}
+    ranges = lip_sync_ranges(layout, r.fps, master_offset_s(r.edl, r.master_json))
+    if not ranges:
+        r.info["lip_sync"] = "not checked (no full-frame presenter shot at least 6 s long)"
+        return
+    from ..models import model_path  # noqa: PLC0415
+    from ..sync_probe import LANDMARKER_MODEL, NATURAL_LEAD_MS, measure, measurement_summary  # noqa: PLC0415
+
+    try:
+        landmarker = model_path(LANDMARKER_MODEL)
+    except RushesError as e:
+        r.info["lip_sync"] = f"not checked ({e.message}; {e.fix})"
+        return
+    try:
+        result = measure(r.master, landmarker=landmarker, ranges=ranges, allow_fallback=False)
+    except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+        r.info["lip_sync"] = f"not checked (face-landmarker probe unavailable: {e})"
+        return
+    summary = measurement_summary(result)
+    need = min(2, len(ranges))
+    confident = (
+        result.get("lag_ms") is not None
+        and int(result.get("used") or 0) >= need
+        and result.get("spread_frames") is not None
+        and float(result["spread_frames"]) <= 2
+    )
+    if not confident:
+        r.info["lip_sync"] = summary | {"status": "not checked", "reason": "no confident face/voice lag"}
+        return
+    lag = float(result["lag_ms"])
+    delta = lag - NATURAL_LEAD_MS
+    ok = abs(delta) <= LIP_SYNC_TOLERANCE_MS
+    info = summary | {
+        "value_ms": lag,
+        "target_ms": NATURAL_LEAD_MS,
+        "difference_ms": round(delta),
+        "tolerance_ms": LIP_SYNC_TOLERANCE_MS,
+    }
+    r.gates["lip_sync"] = ok
+    if not ok:
+        ing = r.art("work/ingest.json", "ingest", {}) or {}
+        role = "cam" if ing.get("cam") else "main"
+        current = video_delay_ms(ing, role)
+        residual_frames = round(delta * r.fps / 1000.0)
+        suggested = round(current + residual_frames * 1000.0 / r.fps)
+        setting = f"rushes.{role}.video_delay_ms = {suggested}"
+        info["suggested_override"] = setting
+        log(
+            f"qa: lip_sync failed: master jaw/voice lag {lag:+g} ms, expected {NATURAL_LEAD_MS:+d} +/- "
+            f"{LIP_SYNC_TOLERANCE_MS} ms; try {setting} and re-render"
+        )
+    r.info["lip_sync"] = info
 
 
 def _screen_sample(path: Path, t: float, width: int = 960):  # noqa: ANN202
@@ -894,6 +977,7 @@ GATE_FAMILIES: list[Callable[[QARun], None]] = [
     sound_gates,
     sound_licence_gates,
     picture_detector_gates,
+    lip_sync_gate,
     screen_master_gates,
     edit_gates,
     edges_gates,
@@ -1066,7 +1150,15 @@ def contact_sheet(src: str, dst: str, runtime: float) -> None:
 def _needs(profile: object) -> list[str]:
     """What qa reads in the run folder (ADR 0020): the master, the stage records its gates and notices read, the
     mezzanine it compares against, the overlays."""
-    fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json", "work/screen.json"]
+    fixed = [
+        "out/master.mp4",
+        "out/master.json",
+        "work/edl.json",
+        "work/ingest.json",
+        "work/scan.json",
+        "work/captions.json",
+        "work/screen.json",
+    ]
     fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/picture.json"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     fixed += ["work/sfx.json", "work/mix_sfx.wav", "work/voice_bus.wav", "work/voice.wav"]
@@ -1113,6 +1205,7 @@ def _facts(r: QARun) -> dict:
     lo = r.info.get("loudness") or {}
     h = r.info.get("harshness") if isinstance(r.info.get("harshness"), dict) else {}
     off = r.info.get("audio_offset_ms")
+    lip = r.info.get("lip_sync") if isinstance(r.info.get("lip_sync"), dict) else {}
     ing = r.ctx.w("ingest.json")
     return {
         **{k: v for k, v in lo.items() if not isinstance(v, (dict, list))},
@@ -1121,6 +1214,9 @@ def _facts(r: QARun) -> dict:
         "delta_db": h.get("delta_db"),
         **_tone_facts(r.info.get("tone")),
         "audio_offset_ms": off.get("value") if isinstance(off, dict) else None,
+        "lip_sync_ms": lip.get("value_ms"),
+        "lip_sync_target_ms": lip.get("target_ms"),
+        "lip_sync_fix": lip.get("suggested_override"),
         "track_hint": track_hint(read_artifact(ing, "ingest") if ing.exists() else None),
     }
 
@@ -1129,10 +1225,18 @@ def _inputs(ctx: Ctx) -> list[Path]:
     from .. import overlays as overlays_mod  # noqa: PLC0415
 
     fixed = ["out/master.mp4", "out/master.json", "work/edl.json", "work/scan.json", "work/captions.json", "work/screen.json"]
-    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json", "work/voice.wav"]
+    fixed += ["work/audio.json", "work/transcribe.json", "work/mezz.json", "work/sfx.json", "work/voice.wav", "work/ingest.json"]
     fixed += list(dict.fromkeys(f"work/{e.artifact}.json" for e in (*PICTURE_LAYER_GATES, *NOTICE_SOURCES)))
     present = [p for f in ("work/words_out.json", "work/voice_edit.wav", "work/voice_bus.wav") if (p := ctx.outdir / f).exists()]
-    return [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
+    inputs = [ctx.outdir / f for f in fixed] + present + overlays_mod.files(ctx)
+    try:
+        from ..models import model_path  # noqa: PLC0415
+        from ..sync_probe import LANDMARKER_MODEL  # noqa: PLC0415
+
+        inputs.append(model_path(LANDMARKER_MODEL))
+    except (OSError, ValueError, RushesError):
+        pass
+    return inputs
 
 
 def shorts_need_mezzanine(ctx: Ctx) -> bool:

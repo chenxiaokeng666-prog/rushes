@@ -16,7 +16,7 @@ minor release.
 | `status` | stable | `take` | `--hardware` `--json` `--out` `--profile` `--profile-path` `--set` `-p` | stage table for a take |
 | `stages` | beta | - | `--json` | list stages |
 | `profile` | stable | `action` `name` `other` | `--answers` `--ask` `--description` `--dir` `--extends` `--hardware` `--json` `--keys` `--markdown` `--profile-path` `--set` | list, show, explain, diff, validate, create or suggest profiles |
-| `doctor` | stable | `run` | `--accel` `--json` `--profile` `--wake-remote` | detect hardware, accelerators and tools |
+| `doctor` | stable | `run` `target` | `--accel` `--json` `--landmarker` `--profile` `--rush` `--wake-remote` | detect hardware, accelerators and tools |
 | `deps` | beta | `action` `ids` | `--dir` `--fail-outdated` `--json` `--tier` `--to` | component registry: check for updates, bump pins, generate docs |
 | `models` | beta | `action` `id` | `--accept-licence` `--core` `--json` | model weights: list, fetch (the only network use, hash-verified), path |
 | `showcase` | beta | `run` | `--json` `--layers` `--length` `--out` | build a deterministic layer-by-layer reel from a passed run |

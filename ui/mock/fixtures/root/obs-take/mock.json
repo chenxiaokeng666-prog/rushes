@@ -1,6 +1,6 @@
 {
  "sources": [
-  {"file": "cam.mkv", "role": "cam", "duration": 26.9, "width": 3840, "height": 2160, "fps": 30},
+  {"file": "cam.mkv", "role": "cam", "duration": 26.9, "width": 3840, "height": 2160, "fps": 30, "offset": 0.12, "video_delay_ms": 300, "video_delay_source": "measured"},
   {"file": "screen.mkv", "role": "screen", "duration": 27.4, "width": 1920, "height": 1080, "fps": 30},
   {"file": "program.mkv", "role": "program", "duration": 27.4, "width": 1920, "height": 1080, "fps": 30}
  ]

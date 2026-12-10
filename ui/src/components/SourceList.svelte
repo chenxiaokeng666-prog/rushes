@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Source } from '../lib/types';
-  import { ROLE_LABEL, resolution } from '../lib/sources';
+  import { pictureDelay, ROLE_LABEL, resolution } from '../lib/sources';
   import { fmtTime } from '../lib/runModel';
 
   // Each file of a take with its role (camera, screen, program...), resolution and length.
@@ -14,6 +14,7 @@
       <span class="file" title={s.file}>{s.file.split('/').pop()}</span>
       {#if resolution(s)}<span class="meta num">{resolution(s)}</span>{/if}
       {#if s.offset}<span class="meta mono num" title="Synced to the main recording">{s.offset > 0 ? '+' : ''}{s.offset.toFixed(2)} s</span>{/if}
+      {#if pictureDelay(s)}<span class="meta mono num" title="Picture-only lip-sync correction; audio is unchanged">{pictureDelay(s)}</span>{/if}
       {#if s.duration}<span class="meta mono num">{fmtTime(s.duration)}</span>{/if}
     </li>
   {/each}

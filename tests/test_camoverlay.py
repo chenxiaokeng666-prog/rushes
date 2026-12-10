@@ -647,6 +647,26 @@ def test_overlay_registered_for_caption_avoidance(ctx_factory, tmp_path):
 
 
 @ffmpeg_only
+def test_overlay_source_uses_audio_offset_plus_picture_delay(ctx_factory, tmp_path, monkeypatch):
+    from rushes.artifacts import read_artifact, write_artifact
+
+    ctx, _ = _stage_ctx(ctx_factory, tmp_path)
+    ing = read_artifact(ctx.w("ingest.json"), "ingest")
+    ing["offsets"] = {"cam": 0.1}
+    ing["video_delays"] = {"cam": {"video_delay_ms": 200, "source": "override"}}
+    write_artifact(ctx.w("ingest.json"), "ingest", ing)
+    runs = []
+
+    def capture(run, _cfg, dst):  # noqa: ANN001
+        runs.append(run)
+        dst.touch()
+
+    monkeypatch.setattr("rushes.picture.camoverlay.render_run", capture)
+    _run(ctx)
+    assert runs[0]["sources"][0]["f0"] == round((0.0 + 0.1 + 0.2) * SFPS) == 9
+
+
+@ffmpeg_only
 def test_overlay_sources_are_the_skinned_camera_pieces(ctx_factory, tmp_path, monkeypatch):
     from rushes.artifacts import read_artifact, write_artifact
     from rushes.range_cache import piece_range

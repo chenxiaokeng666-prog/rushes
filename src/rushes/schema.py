@@ -161,6 +161,23 @@ SPEC: dict[str, dict[str, tuple]] = {
             {"enum": ["xcorr", "none"]},
         ),
     },
+    "rushes": {
+        role: (
+            D,
+            f"Per-{role}-rush picture timing. Audio sync stays in ingest.offsets and is never changed here.",
+            {
+                "additionalProperties": False,
+                "properties": {
+                    "video_delay_ms": {
+                        "type": [F, S],
+                        "pattern": "^auto$",
+                        "description": "Picture-only delay in milliseconds. auto measures jawOpen against the rush's own voice at ingest; a number overrides measurement. Positive reads a later picture frame. Audio, transcript and cut times never move.",
+                    }
+                },
+            },
+        )
+        for role in ("main", "cam")
+    },
     "analyze": {
         "workers": (
             I,
@@ -1581,6 +1598,17 @@ def reference_markdown(ports: list[Port] | None = None) -> str:
             if "pattern" in extra and isinstance(t, list):
                 allowed = " or ".join(x for x in (allowed, "`" + extra["pattern"].strip("^$") + "`") if x)
             lines.append(f"| `{k}` | {_tname(t)} | {allowed} | {d.replace('|', '/')} |")
+        if sec == "rushes":
+            for role in ("main", "cam"):
+                delay = keys[role][2]["properties"]["video_delay_ms"]
+                lines += [
+                    "",
+                    f"### [rushes.{role}]",
+                    "",
+                    "| Key | Type | Allowed | What it does |",
+                    "|---|---|---|---|",
+                    f"| `video_delay_ms` | number or string | `auto` | {delay['description']} |",
+                ]
     for port in _ports(ports):
         params = port.params_schema()["properties"]
         if not params:

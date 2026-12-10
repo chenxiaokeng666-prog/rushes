@@ -1122,6 +1122,7 @@ def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
     main). Numbers from ffprobe, cached per file."""
     roles: dict[str, str] = {}
     offsets: dict = {}
+    video_delays: dict = {}
     if ingest is not None:
         try:
             ing = json.loads(ingest.read_text())
@@ -1129,6 +1130,7 @@ def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
                 if ing.get(key):
                     roles[Path(ing[key]).name] = role
             offsets = ing.get("offsets") or {}
+            video_delays = ing.get("video_delays") or {}
         except ValueError:
             pass
     vids = [p for p in media if p.suffix.lower() in VIDEO_EXT]
@@ -1143,6 +1145,10 @@ def _sources(media: list[Path], ingest: Path | None) -> list[dict]:
         row |= _probe(p)
         if role in offsets:
             row["offset"] = offsets[role]
+        if role in video_delays:
+            delay = video_delays[role] or {}
+            row["video_delay_ms"] = delay.get("video_delay_ms", 0)
+            row["video_delay_source"] = delay.get("source", "none")
         out.append(row)
     return out
 

@@ -2285,6 +2285,18 @@ models:
     sha256: 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
     size: 3758596
   notes: Versioned path (float16/1); 'latest' served the same bytes on 2026-12-09.
+- id: face-landmarker
+  name: MediaPipe face landmarker (jawOpen lip-sync signal, float16)
+  licence: Apache-2.0
+  tier: core
+  core_set: true
+  used_by: per-rush picture/audio sync measurement and master lip-sync QA
+  files:
+  - name: face_landmarker.task
+    url: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+    sha256: 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
+    size: 3758596
+  notes: Versioned path (float16/1); the sync probe keeps this separate from the general face-landmark model id.
 - id: birefnet-portrait
   name: BiRefNet portrait ONNX (rembg release v0.0.0, epoch 150)
   licence: MIT

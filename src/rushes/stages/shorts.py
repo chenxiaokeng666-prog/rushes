@@ -45,7 +45,7 @@ from ..render.fastpath import cut_chain, delivery_choices, encode, piece_starts
 from ..render.windows import limit_runs, overlay_frames, split_windows
 from ..shorts_layout import caption_band, place_overlays, safe_box
 from ..shorts_reframe import crop_path, crop_y, sendcmd_lines
-from ..timeline import frame_pieces, from_dicts, intro_frame_range, output_fps
+from ..timeline import frame_pieces, from_dicts, intro_frame_range, output_fps, video_offset_s
 from ..util import log, norm_words
 from .captions import build_emphasis_subs, build_subs, caption_cfg, chunk_words, faces_in_output, reading_rules
 from .cut import out_time
@@ -434,7 +434,7 @@ def render_fit(ctx: Ctx, k: int, T0: float, T1: float, aud: Path) -> dict:
     rules, rt = reading_rules(cfg["captions"], f), T1 - T0
     short_caption_subs(ctx, T0, T1, cfg, W, H, sorted(joins), rt, rules=rules).save(str(ass))
     fd = caption_fontsdir(ctx)
-    main_off = float(ing.get("offsets", {}).get("main", 0.0))
+    main_off = video_offset_s(ing, "main")
     sp = frame_pieces([(x["src0"], x["src1"]) for x in sub], fps)  # frame-exact, like the master
     intro = _intro_run(ctx, edl, F0, F1)
     fit_boxes, fit_t1 = _fit_redactions(boxes, T0, T1, F0, F1, intro_frame_range(edl), f)
@@ -493,7 +493,7 @@ def render_reframe(ctx: Ctx, k: int, win: dict, S0: int, S1: int, spans: list[di
     T0 = S0 / f
     pieces = from_dicts(edl["pieces"], fps)
     colour = output_colour(video_stream(probe(ing["main"])))
-    off = float(ing.get("offsets", {}).get("main", 0.0))
+    off = video_offset_s(ing, "main")
     writer = mezzanine_writer(ctx)
     fallback = None
     try:

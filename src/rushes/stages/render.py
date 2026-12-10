@@ -36,7 +36,7 @@ from ..render.compose import (
 )
 from ..render.moves_io import load_dissolves, load_segments, moves_input
 from ..render.windows import Window, limit_runs, split_windows
-from ..timeline import from_dicts, intro_frame_range, output_fps
+from ..timeline import from_dicts, intro_frame_range, output_fps, video_offset_s
 from ..util import log
 
 RENDER_DIR = "render"  # work/render/: window parts, the joined picture, filter scripts
@@ -164,7 +164,7 @@ def window_path(
     r = fps_rational(fps)
     f = float(r)
     pieces = from_dicts(edl["pieces"], fps)
-    off = float(ing.get("offsets", {}).get("main", 0.0))
+    off = video_offset_s(ing, "main")
     base: list[tuple[int, Source]] = []
     mezz_used = 0
     try:  # work/mezz only when a writer is enabled, and only the pieces its manifest lists
@@ -379,7 +379,7 @@ def fast_path(ctx: Ctx, ing: dict, edl: dict, plan: dict, ass: Path | None, colo
         ass,
         caption_fontsdir(ctx),
         cam,
-        float(ing.get("offsets", {}).get("main", 0.0)),
+        video_offset_s(ing, "main"),
         colour,
         load_moves(ctx),
         load_dissolves(ctx),

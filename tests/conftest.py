@@ -94,7 +94,23 @@ def ctx_factory(tmp_path: Path):
 # builds it under a file lock, the others reuse it). Tests get a private copy of the take and its run folder, so they
 # may re-run, corrupt or re-gate it freely. The run happens with the network blocked (every socket connect is recorded)
 # and an empty model store, so it also proves `rushes run` never downloads.
-SAMPLE_ARGS = ["--profile", "talking-head", "--hardware", "cpu", "--set", "render.width=640", "--set", "render.height=360"]
+SAMPLE_ARGS = [
+    "--profile",
+    "talking-head",
+    "--hardware",
+    "cpu",
+    "--set",
+    "render.width=640",
+    "--set",
+    "render.height=360",
+    # The shared empty-model fixture exercises the classic fast path; presenter-finish stages have their own model tests.
+    "--set",
+    "matte.enabled=false",
+    "--set",
+    "skin.enabled=false",
+    "--set",
+    "bokeh.enabled=false",
+]
 
 
 @dataclass

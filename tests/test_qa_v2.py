@@ -74,6 +74,37 @@ def test_picture_layer_without_its_stage_module_records_a_reason(ctx_factory, mo
     assert g == {} and "not checked" in info["picture_gates"]["fakepic"]
 
 
+@pytest.mark.parametrize(("lag_ms", "passes"), [(-133, True), (-33, False)])
+def test_lip_sync_gate_uses_natural_lead_and_two_frame_tolerance(ctx_factory, monkeypatch, lag_ms, passes):
+    from rushes.stages import qa
+
+    rows = [
+        {"t": i * 7, "duration": 6, "lag_frames": -4, "lag_ms": lag_ms, "corr": 0.4, "peak_ratio": 3, "face": 1} for i in range(2)
+    ]
+    measured = {
+        "windows": rows,
+        "used": 2,
+        "lag_ms": lag_ms,
+        "spread_frames": 0,
+        "signal": "jawOpen",
+        "low_confidence": False,
+    }
+    monkeypatch.setattr("rushes.models.model_path", lambda _name: Path("face-landmarker.task"))
+    monkeypatch.setattr("rushes.sync_probe.measure", lambda *_a, **_k: measured)
+    ctx = ctx_factory()
+    r = qa.QARun(ctx=ctx, Q={}, master=Path("master.mp4"), probe={})
+    r._arts |= {
+        "work/edl.json": {"out_fps": 30.0},
+        "out/master.json": {"intro_frames": 0},
+        "work/layout.json": {"appearances": [{"body": [0, 360]}]},
+        "work/ingest.json": {"main": "main.mp4", "cam": "cam.mp4", "video_delays": {"cam": {"video_delay_ms": 300}}},
+    }
+    qa.lip_sync_gate(r)
+    assert r.gates["lip_sync"] is passes
+    if not passes:
+        assert r.info["lip_sync"]["suggested_override"] == "rushes.cam.video_delay_ms = 400"
+
+
 # ------------------------------------------------------------------------------------------------ overlays
 
 

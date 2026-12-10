@@ -8,8 +8,9 @@ cross-correlates that motion with the voice's RMS envelope over lags of +/- 500 
 rise and fall together, so the lag of the peak is the picture's delay relative to the audio: positive means the
 picture is LATE (shows a word after it is heard). Mouths open slightly before the sound they make, so a file in
 perfect sync reads about -100 to -150 ms with the jawOpen signal (a public interview clip reads -133 ms); compare files
-against each other (the source camera file, the master's face shots) rather than against 0. The median over windows is the file's lip-sync offset; windows
-whose peak is weak are reported but left out.
+against each other (the source camera file, the master's face shots) rather than against 0. Rushes' documented
+``NATURAL_LEAD_MS`` is -133 ms: an in-sync jaw normally leads its voice by four frames at 30 fps. The median over
+windows is the file's lip-sync offset; windows whose peak is weak are reported but left out.
 
 A camera recording whose picture lags its own audio (capture latency) is fixed by a per-rush video delay; a value
 near 0 here rules that out and points at the edit instead. Read-only: it never writes next to the footage.
@@ -21,6 +22,7 @@ import argparse
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +31,15 @@ FPS = 30.0
 WIDTH = 640
 SR = 16000
 MAX_LAG = 15  # frames: +/- 500 ms
+NATURAL_LEAD_MS = -133
+LANDMARKER_MODEL = "face-landmarker"
+STRONG_CORR = 0.15
+STRONG_PEAK_RATIO = 2.0
+STRONG_FACE_SHARE = 0.5
+MIN_STRONG_WINDOWS = 4
+MAX_SPREAD_FRAMES = 2
+
+SignalExtractor = Callable[[np.ndarray], np.ndarray]
 
 
 def _probe_duration(path: Path) -> float:
@@ -168,6 +179,69 @@ def lag_frames(motion: np.ndarray, env: np.ndarray, max_lag: int = MAX_LAG) -> t
     return k - max_lag, scores[k], scores[k] / med
 
 
+def strong_window(row: dict) -> bool:
+    """Whether one decoded window has enough face, correlation and peak separation to trust its lag."""
+    return (
+        float(row.get("corr") or 0.0) >= STRONG_CORR
+        and float(row.get("peak_ratio") or 0.0) >= STRONG_PEAK_RATIO
+        and float(row.get("face") or 0.0) >= STRONG_FACE_SHARE
+    )
+
+
+def _ranges(total: float, start: float, windows: int, window: float) -> list[tuple[float, float]]:
+    """Evenly spread bounded windows that fit wholly inside the file."""
+    available = total - start
+    if windows <= 0 or window <= 0 or available + 0.01 < window:
+        return []
+    count = 1 if available - window < 1 / FPS else windows
+    step = 0.0 if count == 1 else (available - window) / (count - 1)
+    return [(start + i * step, window) for i in range(count)]
+
+
+def _default_landmarker() -> tuple[Path | None, str | None]:
+    """The verified default landmarker, or the offline reason it is unavailable."""
+    from .contract import RushesError  # noqa: PLC0415
+    from .models import model_path  # noqa: PLC0415
+
+    try:
+        return model_path(LANDMARKER_MODEL), None
+    except RushesError as e:
+        return None, f"{e.message}; {e.fix}"
+
+
+def measurement_summary(result: dict) -> dict:
+    """The compact, auditable subset stored in ingest.json and QA."""
+    good = [row for row in result.get("windows") or [] if strong_window(row)]
+    corr = [float(row["corr"]) for row in good]
+    return {
+        "windows": len(result.get("windows") or []),
+        "strong_windows": len(good),
+        "median_corr": round(float(np.median(corr)), 3) if corr else None,
+        "spread_frames": result.get("spread_frames"),
+        "lag_ms": result.get("lag_ms"),
+        "natural_lead_ms": NATURAL_LEAD_MS,
+        "signal": result.get("signal"),
+    }
+
+
+def video_delay_ms(result: dict, fps: float) -> int | None:
+    """A confident measured lag -> correction rounded to whole frames at the rush rate.
+
+    ``None`` means the measurement is not safe to apply. Zero means it was safe but already within one source frame.
+    """
+    if (
+        result.get("low_confidence")
+        or int(result.get("used") or 0) < MIN_STRONG_WINDOWS
+        or result.get("lag_ms") is None
+        or result.get("spread_frames") is None
+        or float(result["spread_frames"]) > MAX_SPREAD_FRAMES
+        or fps <= 0
+    ):
+        return None
+    frames = round((float(result["lag_ms"]) - NATURAL_LEAD_MS) * fps / 1000.0)
+    return round(frames * 1000.0 / fps)
+
+
 def measure(
     video: Path,
     audio: Path | None = None,
@@ -175,27 +249,78 @@ def measure(
     windows: int = 6,
     window: float = 20.0,
     landmarker: Path | None = None,
+    *,
+    ranges: list[tuple[float, float]] | None = None,
+    signal_extractor: SignalExtractor | None = None,
+    allow_fallback: bool = True,
 ) -> dict:
     total = _probe_duration(video)
-    span = max(window, total - start)
-    step = max(window, (span - window) / max(1, windows - 1))
+    fallback_reason = None
+    low_confidence = False
+    if signal_extractor is not None:
+        extractor, signal = signal_extractor, getattr(signal_extractor, "__name__", "injected signal")
+    else:
+        if landmarker is None:
+            landmarker, fallback_reason = _default_landmarker()
+        if landmarker is not None:
+            extractor, signal = lambda fr: _jaw_open(fr, landmarker), "jawOpen"
+        elif allow_fallback:
+            extractor, signal, low_confidence = _mouth_motion, "mouth motion", True
+        else:
+            return {
+                "video": str(video),
+                "audio": str(audio or video),
+                "signal": None,
+                "windows": [],
+                "used": 0,
+                "lag_ms": None,
+                "spread_frames": None,
+                "confidence": "none",
+                "low_confidence": True,
+                "reason": fallback_reason or f"{LANDMARKER_MODEL} is unavailable",
+                "meaning": "positive = picture late (behind the voice)",
+            }
     rows = []
-    for i in range(windows):
-        t = start + i * step
-        if t + window > total + 0.01:
-            break
-        fr = _frames(video, t, window)
-        au = _audio(audio or video, t, window)
-        motion = _jaw_open(fr, landmarker) if landmarker else _mouth_motion(fr)
+    for t, duration in ranges if ranges is not None else _ranges(total, start, windows, window):
+        if t < 0 or duration <= 0 or t + duration > total + 0.01:
+            continue
+        fr = _frames(video, t, duration)
+        au = _audio(audio or video, t, duration)
+        motion = extractor(fr)
         env = _envelope(au, len(fr))
         lag, corr, ratio = lag_frames(motion, env)
         face = float(np.isfinite(motion).mean())
-        rows.append({"t": round(t, 2), "lag_ms": round(lag * 1000 / FPS), "corr": round(corr, 3), "peak_ratio": round(ratio, 2),
-                     "face": round(face, 2)})  # fmt: skip
-    good = [r for r in rows if r["corr"] >= 0.15 and r["peak_ratio"] >= 2.0 and r["face"] >= 0.5]
-    lag = float(np.median([r["lag_ms"] for r in good])) if good else None
-    return {"video": str(video), "audio": str(audio or video), "signal": "jawOpen" if landmarker else "mouth motion", "windows": rows, "used": len(good), "lag_ms": lag,
-            "meaning": "positive = picture late (behind the voice)"}  # fmt: skip
+        rows.append(
+            {
+                "t": round(t, 2),
+                "duration": round(duration, 2),
+                "lag_frames": lag,
+                "lag_ms": round(lag * 1000 / FPS),
+                "corr": round(corr, 3),
+                "peak_ratio": round(ratio, 2),
+                "face": round(face, 2),
+            }
+        )
+    good = [row for row in rows if strong_window(row)]
+    lags = [int(row["lag_frames"]) for row in good]
+    lag = round(float(np.median(lags)) * 1000 / FPS) if good else None
+    spread = max(lags) - min(lags) if good else None
+    confident = not low_confidence and len(good) >= MIN_STRONG_WINDOWS and spread <= MAX_SPREAD_FRAMES
+    result = {
+        "video": str(video),
+        "audio": str(audio or video),
+        "signal": signal,
+        "windows": rows,
+        "used": len(good),
+        "lag_ms": lag,
+        "spread_frames": spread,
+        "confidence": "high" if confident else ("low" if good else "none"),
+        "low_confidence": low_confidence,
+        "meaning": "positive = picture late (behind the voice)",
+    }
+    if fallback_reason:
+        result["reason"] = f"{fallback_reason}; mouth-motion fallback is low-confidence"
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

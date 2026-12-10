@@ -19,6 +19,17 @@ FPS = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60]
 SCHEMA = Path(__file__).resolve().parents[1] / "src" / "rushes" / "data" / "schema" / "artifacts" / "edl.json"
 
 
+def test_video_offset_combines_audio_sync_and_picture_delay_once():
+    from rushes.timeline import video_offset_s
+
+    ing = {
+        "offsets": {"cam": 0.2},
+        "video_delays": {"cam": {"video_delay_ms": 300, "source": "measured"}},
+    }
+    assert video_offset_s(ing, "cam") == pytest.approx(0.5)
+    assert video_offset_s(ing, "main") == 0.0
+
+
 def _spans(parts: list[tuple[float, float]], start: float) -> list[tuple[float, float]]:
     out, t = [], start
     for gap, dur in parts:

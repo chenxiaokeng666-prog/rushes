@@ -4,6 +4,7 @@ All notable changes are listed here. The format follows Keep a Changelog; versio
 
 ## [Unreleased]
 
+- Fixed: ingest now measures and records a conservative per-rush picture-only lip-sync delay (with profile overrides), every picture consumer uses it without moving audio or edit time, `rushes doctor sync` diagnoses sources, QA gates full-frame presenter shots, and Serve shows the correction.
 - Fixed: remote workers keep one model configuration on the GPU at a time (a different one queues, then the old sessions are released), log each job's timings and GPU memory, and keep fp16 when only a few matte-edge pixels differ from fp32.
 - Skin now follows the presenter role (`skin.rushes = "auto"`): a separate camera is retouched once per kept range and its face-layout, rounded/cut-out card and morph sources all reuse those cached pieces; single-camera talking heads retain main-rush mezzanine behavior. Subject mattes bound the face mask when available, beard protection remains texture-preserving, and the talking-head/screen-tutorial defaults are enabled at strength 0.35 with beard protection on (base remains off).
 - Bokeh is enabled at a subtle 0.45 in the talking-head and screen-tutorial defaults with matte; on screen-plus-camera takes only layout's explicit full-frame camera spans consume it, never the camera card. Turning matte off now makes bokeh report `needs matte` and pass through without a profile or run failure.

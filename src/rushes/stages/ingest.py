@@ -5,7 +5,9 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import subprocess
 from dataclasses import dataclass, field
+from numbers import Real
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +15,7 @@ import soundfile as sf
 from scipy.signal import fftconvolve
 
 from ..artifacts import write_artifact
+from ..contract import RushesError
 from ..media import AUDIO_EXT, VIDEO_EXT, audio_streams, detect_vfr, fps_of, probe, video_stream
 from ..pipeline import Ctx, StageFailed, stage
 from ..util import log, run
@@ -137,7 +140,16 @@ def _outside(files: list[Path], take: Path) -> list[Path]:
 def _inputs(ctx: Ctx) -> list[Path]:
     files = media_files(ctx.take)
     bad = set(_outside(files, ctx.take))
-    return [f for f in files if f not in bad]  # never hash a file the stage will refuse
+    inputs = [f for f in files if f not in bad]  # never hash a file the stage will refuse
+    # A model fetched after an earlier no-model ingest must change the stage key and trigger measurement.
+    try:
+        from ..models import model_path  # noqa: PLC0415
+        from ..sync_probe import LANDMARKER_MODEL  # noqa: PLC0415
+
+        inputs.append(model_path(LANDMARKER_MODEL))
+    except (OSError, ValueError, RushesError):
+        pass
+    return inputs
 
 
 def xcorr_offset(a: np.ndarray, b: np.ndarray, sr: int, max_lag_s: float = 10.0) -> tuple[float, float]:
@@ -197,9 +209,97 @@ def broll_info(f: Path) -> dict:
     }
 
 
+def _no_delay(reason: str, measurement: dict | None = None) -> dict:
+    rec = {"video_delay_ms": 0, "source": "none", "reason": reason}
+    if measurement is not None:
+        rec["measurement"] = measurement
+    return rec
+
+
+def delay_record(setting: object, rush: Path, fps: float, landmarker: Path | None, model_reason: str | None = None) -> dict:
+    """Resolve one ``rushes.<role>.video_delay_ms`` setting into its ingest record.
+
+    A numeric override wins without probing. ``auto`` is deliberately conservative: MediaPipe jawOpen, six bounded
+    12-second windows, at least four strong windows, no more than two frames of lag spread, then a whole-rush-frame
+    correction relative to ``NATURAL_LEAD_MS``. The mouth-motion fallback is diagnostic only and is never auto-applied.
+    """
+    if isinstance(setting, Real) and not isinstance(setting, bool):
+        return {"video_delay_ms": float(setting), "source": "override", "reason": "profile override"}
+    if str(setting or "auto").lower() != "auto":
+        raise StageFailed(
+            f"video delay for {rush.name} must be a number or 'auto', got {setting!r}",
+            kind="usage",
+            fix="set rushes.main.video_delay_ms or rushes.cam.video_delay_ms to auto or a number",
+        )
+    if landmarker is None:
+        return _no_delay(model_reason or "face-landmarker model is missing; automatic lip-sync measurement skipped")
+
+    from ..sync_probe import measure, measurement_summary, video_delay_ms  # noqa: PLC0415
+
+    try:
+        result = measure(rush, start=1.0, windows=6, window=12.0, landmarker=landmarker, allow_fallback=False)
+    except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+        return _no_delay(f"face-landmarker probe unavailable: {e}")
+    summary = measurement_summary(result)
+    delay = video_delay_ms(result, fps)
+    if delay is None:
+        face = max((float(row.get("face") or 0.0) for row in result.get("windows") or []), default=0.0)
+        if not result.get("windows"):
+            reason = "no 12-second face window fits in the rush"
+        elif face < 0.5:
+            reason = "no face in enough probe frames"
+        elif int(result.get("used") or 0) < 4:
+            reason = f"only {int(result.get('used') or 0)} strong windows (need 4)"
+        else:
+            reason = f"lag spread {result.get('spread_frames')} frames is over the 2-frame limit"
+        return _no_delay(reason, summary)
+    if delay == 0:
+        return _no_delay("measured correction is less than one rush frame", summary)
+    return {"video_delay_ms": delay, "source": "measured", "measurement": summary}
+
+
+def video_delays(ctx: Ctx, main: Path, cam: Path | None, main_fps: float) -> dict[str, dict]:
+    """Per-presenter-rush delay records. A separate cam is the presenter; otherwise main is probed for a talking head."""
+    from ..sync_probe import LANDMARKER_MODEL  # noqa: PLC0415
+
+    roles = {"main": main} | ({"cam": cam} if cam is not None else {})
+    settings = {role: ctx.p(f"rushes.{role}.video_delay_ms", "auto") for role in roles}
+    auto_roles = [
+        role
+        for role, setting in settings.items()
+        if str(setting or "auto").lower() == "auto" and not (role == "main" and cam is not None)
+    ]
+    landmarker = None
+    model_reason = None
+    if auto_roles:
+        try:
+            from ..models import model_path  # noqa: PLC0415
+
+            landmarker = model_path(LANDMARKER_MODEL)
+        except RushesError as e:
+            model_reason = f"{e.message}; {e.fix}"
+
+    records: dict[str, dict] = {}
+    for role, rush in roles.items():
+        setting = settings[role]
+        if role == "main" and cam is not None and str(setting or "auto").lower() == "auto":
+            rec = _no_delay("separate camera is the presenter rush; main was not probed")
+        else:
+            if role == "main":
+                fps = main_fps
+            else:
+                stream = video_stream(probe(rush)) or {}
+                fps = fps_of(stream) if stream else main_fps
+            rec = delay_record(setting, rush, fps, landmarker, model_reason)
+        records[role] = rec
+        detail = f" ({rec['reason']})" if rec.get("reason") else ""
+        log(f"ingest: {role} picture delay {float(rec['video_delay_ms']):+g} ms [{rec['source']}]{detail}")
+    return records
+
+
 @stage(
     "ingest",
-    reads=["ingest", "broll.enabled", "broll.inserts"],
+    reads=["ingest", "rushes", "broll.enabled", "broll.inserts"],
     inputs=_inputs,
     outputs=["work/ingest.json", "work/voice.wav"],
     tool="ffmpeg",
@@ -391,4 +491,5 @@ def ingest(ctx: Ctx) -> None:
             log(f"ingest: {role} offset {off:+.3f}s (confidence {conf:.1f})" + ("  WARNING: weak peak" if conf < 1.5 else ""))
     else:
         info["offsets"] = {k: 0.0 for k, f in extras.items() if f}
+    info["video_delays"] = video_delays(ctx, main, cam, float(info["fps"]))
     write_artifact(ctx.w("ingest.json"), "ingest", info)

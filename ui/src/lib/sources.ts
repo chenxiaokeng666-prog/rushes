@@ -29,3 +29,9 @@ export function resolution(s: Source): string {
   const h = Math.min(s.width, s.height);
   return h >= 2160 ? '4K' : h >= 1440 ? '1440p' : h >= 1080 ? '1080p' : h >= 720 ? '720p' : `${h}p`;
 }
+
+export function pictureDelay(s: Source): string {
+  if (!s.video_delay_ms) return '';
+  const sign = s.video_delay_ms > 0 ? '+' : '';
+  return `picture ${sign}${s.video_delay_ms.toFixed(0)} ms (${s.video_delay_source ?? 'none'})`;
+}
