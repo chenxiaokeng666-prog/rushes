@@ -26,7 +26,7 @@ size = 0.05
 position = 0.72
 
 [audio]
-target_lufs = -14.0
+target_lufs = -14.0          # its platforms publish no loudness reference
 
 [plan]
 chapters = false
@@ -36,3 +36,6 @@ count = 1
 
 [shorts]
 count = 0
+
+[qa]
+max_true_peak = -1.0

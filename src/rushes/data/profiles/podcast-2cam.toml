@@ -17,8 +17,7 @@ pre_roll = 0.3
 post_roll = 0.4
 
 [audio]
-target_lufs = -16.0
-deess = true
+deess = true                # loudness: the platform's (base: youtube, -14 LUFS / -1.0 dBTP)
 
 [shorts]
 count = 3

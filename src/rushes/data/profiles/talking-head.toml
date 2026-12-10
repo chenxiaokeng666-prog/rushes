@@ -1,4 +1,4 @@
-# talking-head: one person speaking to camera. Tight pause trimming, retakes cut, clean captions, -16 LUFS speech.
+# talking-head: one person speaking to camera. Tight pause trimming, retakes cut, clean captions, the platform's loudness.
 description = "One person talking to camera (vlog-style explainer, commentary, update)"
 extends = "base"
 changelog = ["0.1: initial built-in profile", "0.2: matte, skin and bokeh listed (off; turn them on per show)", "0.3: cut.fillers and cut.false_starts = remove (word-level trims)"]
@@ -19,8 +19,7 @@ style = "clean"
 max_chars = 32
 
 [audio]
-target_lufs = -16.0
-compress = true
+compress = true             # loudness: the platform's (base: youtube, -14 LUFS / -1.0 dBTP)
 
 # v0.2 picture stages, available but off: they need the `matte` and `face` extras and are slow on CPU
 # (docs/how-to/background-blur.md). Turn them on in your own profile; bokeh needs matte.
