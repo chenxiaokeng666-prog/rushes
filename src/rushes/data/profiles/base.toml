@@ -41,6 +41,8 @@ model = "small"
 whisper_cpp_model = ""
 language = "en"
 sentence_gap = 1.6
+verbatim = "auto"
+align = "auto"
 
 [retakes]
 enabled = true
@@ -74,6 +76,13 @@ min_piece = 0.6
 fade_ms = 30
 silence_db = -35.0
 max_cuts_per_min = 12.0
+fillers = "keep"
+repeats = "keep"
+false_starts = "keep"
+filler_words = []
+max_false_start_words = 5
+min_trim = 0.12
+min_gap = 0.2
 
 [scan]
 enabled = true
